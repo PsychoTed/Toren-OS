@@ -18,6 +18,8 @@ on:
       - "Makefile"
       - "limine.conf"
       - "tools/check-apps.py"
+      - "tools/app-ci.py"
+      - "user/check-elf.py"
       - ".github/workflows/apps.yml"
       - "rust-toolchain.toml"
   pull_request:
@@ -37,6 +39,8 @@ on:
       - "Makefile"
       - "limine.conf"
       - "tools/check-apps.py"
+      - "tools/app-ci.py"
+      - "user/check-elf.py"
       - ".github/workflows/apps.yml"
       - "rust-toolchain.toml"
 
@@ -57,6 +61,7 @@ jobs:
           cargo test --locked --manifest-path apps/Cargo.toml
           python3 -I tools/check-i18n.py .
           python3 -I tools/check-apps.py .
+          python3 -I tools/app-ci.py list .
       - name: App API documentation (make app-docs, GUI-084)
         env:
           RUSTDOCFLAGS: "-D warnings"
@@ -67,14 +72,14 @@ jobs:
         run: |
           cargo clippy --locked --manifest-path apps/Cargo.toml --release --target x86_64-unknown-none --all-features -- -D warnings
           cargo build --locked --manifest-path apps/Cargo.toml --release --target x86_64-unknown-none
-          python3 user/check-elf.py apps/target/x86_64-unknown-none/release/calculator
-          stat -c 'calculator: %s bytes' apps/target/x86_64-unknown-none/release/calculator
+          python3 -I tools/app-ci.py elf .
       - uses: ./.github/actions/remove-microsoft-apt-source
-      - name: Run the calculator in Toren
+      # Every app with apps/check-<id>.py, in one ISO with every app's
+      # test-trace feature (tools/app-ci.py; apps/README.md "CI").
+      - name: Run the apps in Toren
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-system-x86 xorriso mtools dosfstools
-          make iso APP_FEATURES=calculator/test-trace
+          make iso APP_FEATURES="$(python3 -I tools/app-ci.py features .)"
           python3 -I tools/check-apps.py --iso-root build/iso_root .
-          python3 apps/check-calculator.py build/toren-x86_64.iso
-          python3 apps/check-calculator.py build/toren-x86_64.iso --scale 125
+          python3 -I tools/app-ci.py qemu build/toren-x86_64.iso .

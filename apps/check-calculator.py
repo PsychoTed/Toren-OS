@@ -14,7 +14,10 @@ x,y,width,height] ...`) after every frame that changed it.
    not leave (the calculator uses Esc), F11 does; a double click on the
    title bar maximizes it to the work area and a second one restores it.
 
-Usage: check-calculator.py ISO [--qemu qemu-system-x86_64]
+Without --scale it runs twice, at display.scale 100 and 125 (what CI runs
+through tools/app-ci.py); --scale N checks one scale.
+
+Usage: check-calculator.py ISO [--scale N] [--qemu qemu-system-x86_64] [--screenshot PNG]
 """
 
 import argparse
@@ -31,8 +34,9 @@ import time
 # The managed desktop opens the first window 16 px below the 40 px top row
 # (user/check-gui-control.py), with the pointer at the top left corner.
 WINDOW_TOP = 40 + 16
-TRACE = re.compile(rb"calculator: semantics((?: \[[A-Za-z]+ \"[^\"]*\" [0-9,]+\])+)\r?\n")
-NODE = re.compile(r'\[([A-Za-z]+) "([^"]*)" ([0-9]+),([0-9]+),([0-9]+),([0-9]+)\]')
+# Bounds may be followed by flags (` focused`, ` selected`, ` disabled`).
+TRACE = re.compile(rb"calculator: semantics((?: \[[A-Za-z]+ \"[^\"]*\" [0-9,]+[a-z ]*\])+)\r?\n")
+NODE = re.compile(r'\[([A-Za-z]+) "([^"]*)" ([0-9]+),([0-9]+),([0-9]+),([0-9]+)[a-z ]*\]')
 
 
 def qmp(path, command, arguments=None):
@@ -242,15 +246,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iso")
     parser.add_argument("--qemu", default="qemu-system-x86_64")
-    parser.add_argument("--scale", type=int, default=100, choices=(100, 125, 150, 175, 200))
+    parser.add_argument("--scale", type=int, choices=(100, 125, 150, 175, 200),
+                        help="check at this display.scale only (default: 100, then 125)")
     parser.add_argument("--screenshot", help="save a PNG of the Swedish window here")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="toren-calc-") as directory:
-        try:
-            check(args, os.path.join(directory, "monitor"))
-        except ValueError as error:
-            print(f"FAIL: {error}")
-            return 1
+    for scale in [args.scale] if args.scale else [100, 125]:
+        args.scale = scale
+        print(f"Calculator: display.scale {scale}", flush=True)
+        with tempfile.TemporaryDirectory(prefix="toren-calc-") as directory:
+            try:
+                check(args, os.path.join(directory, "monitor"))
+            except ValueError as error:
+                print(f"FAIL: {error}")
+                return 1
     print("OK")
     return 0
 

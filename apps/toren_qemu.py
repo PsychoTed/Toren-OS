@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Boot Toren OS in QEMU, start one app and drive it: a harness for app tests.
+
+Nothing here knows a particular app. It needs:
+
+- an ISO built with the app's trace feature, `make iso
+  APP_FEATURES=<id>/test-trace` (the app's `Cargo.toml` has
+  `test-trace = ["toren-app/test-trace"]`). The app then prints its
+  semantic tree on the serial port after every frame that changed it:
+
+      <id>: semantics [Role "name" x,y,width,height flags] ...
+
+  one line per change; the name is a Rust string literal; bounds are
+  **logical pixels relative to the window's content** (below the title bar),
+  the same numbers as `SemanticNode::bounds` in a headless test; flags are
+  any of ` focused`, ` selected`, ` disabled`;
+- `qemu-system-x86_64` (KVM not needed) and, for BIOS boot, nothing else.
+
+How it works, so a check can do the same by hand:
+
+1. QEMU: `-M q35 -cpu max -m 1G -smp 2 -nic none -cdrom ISO -display none
+   -serial stdio -monitor none -qmp unix:SOCKET,server,nowait -no-reboot`.
+   The default boot entry ("Toren OS") boots to the shell on the serial
+   port; no boot menu keys are needed.
+2. Wait for the prompt `toren:/>`, then send `session --desktop
+   gui-control-server <id>` (plus `\\r`): the desktop opens with the app as
+   its only window, with the grants of its manifest. (The Apps menu path is
+   covered by the compositor's own tests and `tools/check-apps.py`; a check
+   of the app itself does not need it.)
+3. The first window's content starts at logical (16, 80): 16 from the
+   left, the 40-pixel top row, 16 more, and the 24-pixel title bar
+   (`user/gui-control-server/src/placement.rs`). The pointer is a PS/2
+   mouse that moves in logical pixels at every `display.scale`, so screen
+   point = (16 + x, 80 + y) for a node's (x, y). `Toren.home()` pushes the
+   pointer into the top left corner (the compositor clamps it), after which
+   relative moves are exact.
+4. Input goes through QMP: `send-key` with QEMU key names (`ret`, `esc`,
+   `kp_add`, `a`, `shift`...), `input-send-event` with `rel` axes and `btn`
+   events. Each event is followed by a short pause so that press, motion and
+   release reach the app as separate events.
+5. Never sleep to wait for a result: under QEMU without KVM a large window
+   can take a second or more per frame, and the trace only changes after a
+   frame. Wait for the tree (`wait`, `wait_for`) with a timeout instead.
+
+A worked example (calculator; any app works the same way):
+
+    from toren_qemu import Toren
+    with Toren("build/toren-x86_64.iso") as toren:
+        toren.start("calculator")
+        toren.click(toren.find("Button", "7"))
+        toren.key("kp_add")
+        toren.click(toren.find("Button", "5"))
+        # Keypad Enter: plain Enter would press the focused button "5" again
+        # (App::key, "Where a key goes").
+        toren.key("kp_enter")
+        toren.wait_for("Status", "12")
+        # Keyboard focus is in the trace too:
+        assert toren.focused().name == "5"
+        # A drag (for a canvas): press on one node, move in steps, release on another.
+        # toren.drag(toren.find("Cell", "Pile 1, 3 cards"), toren.find("Cell", "Pile 2, 0 cards"))
+
+Run on its own it is a smoke test: `apps/toren_qemu.py ISO ID` starts the app
+and prints its first semantic tree.
+"""
+
+import argparse
+import json
+import os
+import re
+import selectors
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from collections import namedtuple
+
+# Where the first window's content starts, in logical pixels
+# (placement.rs: TOP_ROW 40, first window at offset 16, TITLE 24).
+CONTENT = (16, 40 + 16 + 24)
+NODE = re.compile(r'\[([A-Za-z]+) "((?:[^"\\]|\\.)*)" (-?[0-9]+),(-?[0-9]+),([0-9]+),([0-9]+)([a-z ]*)\]')
+PAUSE = 0.15
+
+Node = namedtuple("Node", "role name x y width height flags")
+Node.center = lambda self: (self.x + self.width // 2, self.y + self.height // 2)
+
+
+def unescape(name):
+    """A Rust `{:?}` string's content as text."""
+    return re.sub(r"\\u\{([0-9a-f]+)\}|\\(.)",
+                  lambda m: chr(int(m.group(1), 16)) if m.group(1)
+                  else {"n": "\n", "t": "\t", "r": "\r", "0": "\0"}.get(m.group(2), m.group(2)),
+                  name)
+
+
+def parse(line):
+    """The nodes of one `semantics` line, window first."""
+    return [Node(role, unescape(name), int(x), int(y), int(w), int(h), set(flags.split()))
+            for role, name, x, y, w, h, flags in NODE.findall(line)]
+
+
+class Toren:
+    def __init__(self, iso, qemu="qemu-system-x86_64", scale=100, memory="1G"):
+        self.iso, self.qemu_binary, self.scale, self.memory = iso, qemu, scale, memory
+        self.transcript = bytearray()
+        self.app = None
+        self.cursor = None
+
+    # Lifetime -----------------------------------------------------------
+
+    def __enter__(self):
+        self.directory = tempfile.TemporaryDirectory(prefix="toren-qemu-")
+        self.monitor = os.path.join(self.directory.name, "qmp")
+        self.qemu = subprocess.Popen(
+            [self.qemu_binary, "-M", "q35", "-cpu", "max", "-m", self.memory, "-smp", "2",
+             "-nic", "none", "-cdrom", self.iso, "-display", "none",
+             "-serial", "stdio", "-monitor", "none",
+             "-qmp", f"unix:{self.monitor},server,nowait", "-no-reboot"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.selector = selectors.DefaultSelector()
+        self.selector.register(self.qemu.stdout, selectors.EVENT_READ)
+        try:
+            self.wait_serial(b"toren:/>", timeout=120)
+            if self.scale != 100:
+                self.shell(f"settings set display.scale {self.scale}")
+                self.wait_serial(f"display.scale = {self.scale}".encode())
+        except BaseException:
+            self.__exit__(*sys.exc_info())
+            raise
+        return self
+
+    def __exit__(self, kind, error, trace):
+        if kind is not None:
+            sys.stderr.buffer.write(bytes(self.transcript[-4000:]))
+        self.qemu.kill()
+        self.qemu.wait()
+        self.directory.cleanup()
+        return False
+
+    # Serial -------------------------------------------------------------
+
+    def pump(self):
+        if self.selector.select(timeout=0.1):
+            chunk = os.read(self.qemu.stdout.fileno(), 4096)
+            if not chunk:
+                raise RuntimeError("QEMU exited")
+            self.transcript.extend(chunk)
+
+    def wait_serial(self, text, timeout=60):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.pump()
+            if text in self.transcript:
+                return
+        raise TimeoutError(f"no {text!r} on the serial port")
+
+    def shell(self, line):
+        """A line for the shell on the serial port."""
+        self.qemu.stdin.write(line.encode() + b"\r")
+        self.qemu.stdin.flush()
+
+    # The app --------------------------------------------------------------
+
+    def start(self, app, timeout=90):
+        """Open `app` as the desktop's only window; its first tree."""
+        self.app = app
+        self.shell(f"session --desktop gui-control-server {app}")
+        nodes = self.wait(lambda nodes: True, timeout=timeout)
+        self.home()
+        self.focus()
+        return nodes
+
+    def focus(self):
+        """Give the window keyboard focus: a click on its title bar."""
+        self.point(8, -18)
+        self.button(True)
+        self.button(False)
+        time.sleep(0.5)  # two title clicks within 500 ms would maximize
+
+    def tree(self):
+        """The app's newest semantic tree (window first), or None."""
+        marker = f"{self.app}: semantics".encode()
+        # Only whole lines: the newest one may still be arriving.
+        complete = self.transcript[:self.transcript.rfind(b"\n") + 1]
+        start = complete.rfind(marker)
+        if start < 0:
+            return None
+        line = complete[start:].split(b"\n", 1)[0]
+        return parse(line.decode(errors="replace"))
+
+    def wait(self, check, timeout=30):
+        """Wait until `check(nodes)` is true for the newest tree; the tree."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.pump()
+            if f"{self.app}: FAIL".encode() in self.transcript:
+                raise RuntimeError(f"{self.app} failed")
+            nodes = self.tree()
+            if nodes and check(nodes):
+                return nodes
+        raise TimeoutError(f"timed out; last tree: {self.tree()}")
+
+    def wait_for(self, role, name, flag=None, timeout=30):
+        """Wait until a node with this role and name (and flag) exists."""
+        return self.wait(lambda nodes: any(
+            n.role == role and n.name == name and (flag is None or flag in n.flags)
+            for n in nodes), timeout)
+
+    def find(self, role, name):
+        """The node with this role and exact name in the newest tree."""
+        for node in self.tree() or []:
+            if node.role == role and node.name == name:
+                return node
+        raise LookupError(f"no {role} {name!r} in {self.tree()}")
+
+    def focused(self):
+        return next((n for n in self.tree() or [] if "focused" in n.flags), None)
+
+    # Input ----------------------------------------------------------------
+
+    def qmp(self, command, arguments=None):
+        with socket.socket(socket.AF_UNIX) as monitor:
+            monitor.settimeout(3)
+            monitor.connect(self.monitor)
+            with monitor.makefile("rwb") as stream:
+                json.loads(stream.readline())
+                for name, args in (("qmp_capabilities", None), (command, arguments)):
+                    request = {"execute": name}
+                    if args is not None:
+                        request["arguments"] = args
+                    stream.write(json.dumps(request).encode() + b"\n")
+                    stream.flush()
+                    while True:
+                        response = json.loads(stream.readline())
+                        if "event" in response:
+                            continue
+                        if "return" not in response:
+                            raise RuntimeError(f"QMP {name}: {response}")
+                        break
+                return response["return"]
+
+    def key(self, *names):
+        """One key, or a chord (`key("shift", "f10")`), by QEMU key name."""
+        self.qmp("send-key", {"keys": [{"type": "qcode", "data": n} for n in names]})
+        time.sleep(PAUSE)
+
+    def move(self, dx, dy):
+        """Move the pointer by logical pixels (PS/2 steps of at most 100)."""
+        if self.cursor:
+            self.cursor = (self.cursor[0] + dx, self.cursor[1] + dy)
+        while dx or dy:
+            sx, sy = max(-100, min(100, dx)), max(-100, min(100, dy))
+            self.qmp("input-send-event", {"events": [
+                {"type": "rel", "data": {"axis": axis, "value": delta}}
+                for axis, delta in (("x", sx), ("y", sy)) if delta]})
+            dx, dy = dx - sx, dy - sy
+            time.sleep(0.04)
+        time.sleep(PAUSE)
+
+    def home(self):
+        """The pointer to the screen's top left corner (0, 0)."""
+        self.cursor = None
+        self.move(-4000, -4000)
+        self.cursor = (0, 0)
+
+    def point(self, x, y):
+        """The pointer to (x, y) in the window's content, logical pixels."""
+        tx, ty = CONTENT[0] + x, CONTENT[1] + y
+        cx, cy = self.cursor
+        self.move(tx - cx, ty - cy)
+        self.cursor = (tx, ty)
+
+    def button(self, down, button="left"):
+        self.qmp("input-send-event", {"events": [
+            {"type": "btn", "data": {"button": button, "down": down}}]})
+        time.sleep(PAUSE)
+
+    def click(self, node, button="left"):
+        """Click the middle of a node (`right` for a secondary click)."""
+        self.point(*node.center())
+        self.button(True, button)
+        self.button(False, button)
+
+    def drag(self, source, target, steps=4):
+        """Press on `source`, move to `target` in steps, release there."""
+        (x0, y0), (x1, y1) = source.center(), target.center()
+        self.point(x0, y0)
+        self.button(True)
+        for step in range(1, steps + 1):
+            self.point(x0 + (x1 - x0) * step // steps, y0 + (y1 - y0) * step // steps)
+        self.button(False)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("iso")
+    parser.add_argument("app", help="the app's ID (its folder under apps/)")
+    parser.add_argument("--qemu", default="qemu-system-x86_64")
+    parser.add_argument("--scale", type=int, default=100)
+    args = parser.parse_args()
+    with Toren(args.iso, args.qemu, args.scale) as toren:
+        for node in toren.start(args.app):
+            print(node)
+    print("OK")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

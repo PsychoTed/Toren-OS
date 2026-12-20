@@ -297,14 +297,17 @@ impl<M> Region<M> {
         self
     }
 
-    /// Sent by a primary click, or Enter or Space while it has focus.
+    /// Sent by a primary click (press and release on this region, not
+    /// dragged), or Enter or Space while it has focus. Without it, Enter
+    /// and Space go to [`App::key`](super::App::key).
     pub fn on_press(mut self, message: M) -> Self {
         self.on_press = Some(message);
         self
     }
 
     /// Sent by a secondary click, or the Menu key or Shift+F10 while it has
-    /// focus.
+    /// focus: the place for a region's actions (see "Contextual actions" on
+    /// [`Canvas`]).
     pub fn on_secondary_press(mut self, message: M) -> Self {
         self.on_secondary = Some(message);
         self
@@ -326,14 +329,26 @@ impl<M> Region<M> {
 /// held since a press on the canvas) `x` and `y` may lie outside the
 /// canvas, even be negative.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct CanvasPointer {
     pub x: f32,
     pub y: f32,
     /// What happened: motion, a press or release of a button, or the
     /// pointer leaving the canvas.
     pub event: Pointer,
-    /// The topmost region under the pointer, if any.
+    /// The topmost region under the pointer, if any (during a drag: the
+    /// drop target).
     pub region: Option<u32>,
+    /// The region under the press that started the current capture (the
+    /// drag source), from that press until its release or
+    /// [`Pointer::Cancel`]; `None` outside a capture or when the press
+    /// was not on a region.
+    pub origin: Option<u32>,
+    /// The pointer has moved more than [`DRAG_DISTANCE`](super::DRAG_DISTANCE) logical pixels
+    /// from the press during this capture. It stays true until the
+    /// release: on a `Release` it means a drop, and no region click
+    /// follows.
+    pub dragged: bool,
 }
 
 type PointerHandler<M> = Box<dyn Fn(CanvasPointer) -> Option<M>>;
@@ -417,13 +432,407 @@ type FocusHandler<M> = Box<dyn Fn(u32) -> M>;
 /// opacity, or, only inside a canvas, an explicit colour for content that
 /// is data (a photo's pixels, a chart series the user picked).
 ///
-/// # Pointer
+/// # Pointer: clicks, drags and capture
 ///
 /// Besides region clicks, [`Canvas::on_pointer`] receives every pointer
-/// event over the canvas in canvas units (for a paddle that follows the
-/// mouse, or hovering a chart). A press on the canvas captures the pointer:
-/// motion and the release go to the canvas until the button is released,
-/// even outside it, so dragging works.
+/// event over the canvas in canvas units ([`CanvasPointer`]), before any
+/// region message. The rules:
+///
+/// - **Capture.** A primary or secondary press on the canvas focuses it
+///   (and the region under the pointer, sending [`on_focus`](Self::on_focus))
+///   and captures the pointer: motion and the release go to this canvas
+///   until the button is released, even outside it or the window, with
+///   coordinates that may be negative. Other presses during a capture are
+///   ignored. [`CanvasPointer::origin`] is the region under the press (the
+///   drag source) for the whole capture; [`CanvasPointer::region`] is the
+///   region under the pointer now (the drop target).
+/// - **Click or drag.** Once the pointer has moved more than
+///   [`DRAG_DISTANCE`](super::DRAG_DISTANCE) logical pixels (4) from the
+///   press on either axis, [`CanvasPointer::dragged`] is true until the
+///   release. A release with `dragged` false on the region it was pressed
+///   on is a **click**: after `on_pointer`, the toolkit sends the region's
+///   [`on_press`](Region::on_press) (primary) or
+///   [`on_secondary_press`](Region::on_secondary_press) (secondary). A
+///   dragged release never clicks, even back on its own region, so "drag
+///   it back where it was" does nothing.
+/// - **Cancel.** A capture ends without a release on Esc (the key goes no
+///   further), when the pointer leaves the window, or when the input is
+///   reset: `on_pointer` gets [`Pointer::Cancel`](super::Pointer::Cancel)
+///   at the last position and no click follows. Undo the drag there.
+///   `Pointer::Leave` is only for hovering, never during a capture.
+/// - **No click count.** There is no double click on a canvas; give the
+///   action a key and a button, or a secondary click, instead.
+/// - **Keyboard.** Enter and Space send the focused region's `on_press`,
+///   the Menu key and Shift+F10 its `on_secondary_press`. A region without
+///   `on_press` lets Enter and Space through to [`App::key`](super::App::key):
+///   that is how a click and Enter can do different things.
+///
+/// Every pointer action must have a keyboard way too. The usual pattern
+/// gives a click and Enter the same `on_press` and a drag a keyboard
+/// equivalent (pick up with Enter, move with the arrows, drop with Enter).
+/// This test shows both, plus a click that differs from Enter:
+///
+/// ```
+/// use toren_gui::Size;
+/// use toren_gui::app::{
+///     App, Button, CanvasPointer, Element, Environment, Key, KeyEvent, Layout, MsgId, Named,
+///     Palette, Pointer, Role, Task, Text, Ui, canvas, region, scancode,
+/// };
+///
+/// const PILE: MsgId = MsgId("pile");
+/// const EN: &str = "pile = Pile { $n }, { $count } cards\n";
+///
+/// /// Three piles; pile 2 is home.
+/// struct Piles { count: [u32; 3], cursor: u32, held: Option<u32>, dragging: Option<u32> }
+///
+/// #[derive(Clone, Debug)]
+/// enum Msg { Pointer(CanvasPointer), Cursor(u32), Enter, Escape }
+///
+/// impl Piles {
+///     fn shift(&mut self, from: u32, to: u32) {
+///         if from != to && self.count[from as usize] > 0 {
+///             self.count[from as usize] -= 1;
+///             self.count[to as usize] += 1;
+///         }
+///     }
+/// }
+///
+/// impl App for Piles {
+///     type Message = Msg;
+///     fn title(&self) -> Text { Text::id(PILE).with("n", 0).with("count", 0) }
+///
+///     fn update(&mut self, message: Msg) -> Task {
+///         match message {
+///             Msg::Pointer(e) => match e.event {
+///                 // The drag source; a game draws the card under the pointer
+///                 // from here on.
+///                 Pointer::Press(Button::Primary) => self.dragging = e.origin,
+///                 Pointer::Release(Button::Primary) => {
+///                     self.dragging = None;
+///                     match (e.origin, e.region, e.dragged) {
+///                         // A drop on another pile.
+///                         (Some(from), Some(to), true) => self.shift(from, to),
+///                         // A click (pressed and released here, not
+///                         // dragged): send the top card home.
+///                         (Some(from), Some(to), false) if from == to => self.shift(from, 2),
+///                         _ => {}
+///                     }
+///                 }
+///                 // Esc, or the pointer left the window: put it back.
+///                 Pointer::Cancel => self.dragging = None,
+///                 _ => {}
+///             },
+///             Msg::Cursor(pile) => self.cursor = pile,
+///             // The keyboard's drag: Enter picks up, arrows move, Enter drops.
+///             Msg::Enter => match self.held.take() {
+///                 None => self.held = Some(self.cursor),
+///                 Some(from) => self.shift(from, self.cursor),
+///             },
+///             Msg::Escape => self.held = None,
+///         }
+///         Task::None
+///     }
+///
+///     fn view(&self) -> Element<Msg> {
+///         let mut board = canvas(3.0, 1.0)
+///             .on_pointer(|e| Some(Msg::Pointer(e)))
+///             .on_focus(Msg::Cursor);
+///         for pile in 0..3u32 {
+///             let x = pile as f32;
+///             board = board
+///                 .rounded_rect(x + 0.1, 0.1, 0.8, 0.8, 0.1, Role::SurfaceRaised)
+///                 // No on_press: a click is handled in on_pointer, and
+///                 // Enter reaches App::key.
+///                 .region(
+///                     region(pile, x, 0.0, 1.0, 1.0, Text::id(PILE)
+///                         .with("n", i64::from(pile + 1))
+///                         .with("count", i64::from(self.count[pile as usize])))
+///                     .selected(self.held == Some(pile)),
+///                 );
+///         }
+///         Element::from(board).id("board")
+///     }
+///
+///     fn key(&self, event: &KeyEvent) -> Option<Msg> {
+///         match event.key {
+///             Key::Named(Named::Enter) => Some(Msg::Enter),
+///             Key::Named(Named::Escape) => Some(Msg::Escape),
+///             _ => None,
+///         }
+///     }
+/// }
+///
+/// let environment = Environment {
+///     language: "en", translations: &[("en", EN)], keyboard: Layout::Us,
+///     palette: Palette::NIGHT, fonts: Vec::new(),
+/// };
+/// let piles = Piles { count: [3, 0, 0], cursor: 0, held: None, dragging: None };
+/// let mut ui = Ui::new(piles, environment, Size { width: 300, height: 100 }).unwrap();
+/// // The middle of pile n, in buffer pixels (semantics: window, canvas, piles).
+/// let at = |ui: &Ui<Piles>, n: usize| {
+///     let (x, y) = ui.semantics()[2 + n].bounds.center();
+///     ui.to_buffer(x, y)
+/// };
+///
+/// // A drag from pile 0 to pile 1.
+/// let ((x0, y0), (x1, y1)) = (at(&ui, 0), at(&ui, 1));
+/// ui.pointer(x0, y0, Pointer::Press(Button::Primary));
+/// assert_eq!(ui.app().dragging, Some(0));
+/// ui.pointer(x1, y1, Pointer::Motion);
+/// ui.pointer(x1, y1, Pointer::Release(Button::Primary));
+/// assert_eq!(ui.app().count, [2, 1, 0]);
+///
+/// // A click on pile 0 sends its top card home. A wobble within
+/// // DRAG_DISTANCE is still a click.
+/// ui.pointer(x0, y0, Pointer::Press(Button::Primary));
+/// ui.pointer(x0 + 3, y0 + 2, Pointer::Release(Button::Primary));
+/// assert_eq!(ui.app().count, [1, 1, 1]);
+///
+/// // A cancelled drag: Esc during the drag, then the release moves nothing.
+/// ui.pointer(x1, y1, Pointer::Press(Button::Primary));
+/// ui.pointer(x0, y0, Pointer::Motion);
+/// ui.key(scancode::ESCAPE, true);
+/// ui.key(scancode::ESCAPE, false);
+/// assert_eq!(ui.app().dragging, None);
+/// ui.pointer(x0, y0, Pointer::Release(Button::Primary));
+/// assert_eq!(ui.app().count, [1, 1, 1]);
+///
+/// // The same move by keyboard: focus is on pile 1 (the last press), Enter
+/// // picks up, Left moves, Enter drops on pile 0.
+/// for code in [scancode::ENTER, scancode::ARROW_LEFT, scancode::ENTER] {
+///     ui.key(code, true);
+///     ui.key(code, false);
+/// }
+/// assert_eq!(ui.app().count, [2, 0, 1]);
+/// ```
+///
+/// # Overlapping regions
+///
+/// Regions may overlap (a fanned pile of cards). The rules:
+///
+/// - **Pointer:** the region added last is on top; the pointer hits the
+///   topmost region under it.
+/// - **Arrows:** from the focused region, an arrow goes to the region whose
+///   centre lies that way and scores lowest, where the score is the
+///   distance along the arrow plus twice the distance across it (so a grid
+///   moves to its neighbour). A region whose centre is not strictly that
+///   way is never chosen, so **regions with the same centre as the focused
+///   one cannot be reached by arrows**. Of equal scores the topmost wins.
+/// - **Tab** enters the canvas at its first region; there is no Tab stop
+///   per region.
+/// - **A vanished region:** when the focused region is not in the new view
+///   (the top card went home), the region whose centre is nearest to where
+///   it was takes focus, the topmost of equal ones, and
+///   [`on_focus`](Self::on_focus) tells the app. With no region left, the
+///   canvas itself keeps focus and the next arrow goes to the first region.
+/// - **[`Task::FocusRegion`](super::Task::FocusRegion)** moves focus to any
+///   region, covered or not; it does not send `on_focus` (the app chose it).
+///
+/// So declare what the user can act on: an exposed strip for each card of
+/// a fanned run (distinct centres, so Up and Down walk it), and one region
+/// for a squared stack ("Stock, 24 cards") rather than 24 coincident ones.
+/// Where the cards of a stack must each be reachable, cycle them from
+/// [`App::key`](super::App::key) with `Task::FocusRegion`, Page Up and Page
+/// Down for example (keys the canvas does not use reach the app):
+///
+/// ```
+/// use toren_gui::Size;
+/// use toren_gui::app::{
+///     App, Element, Environment, Key, KeyEvent, Layout, MsgId, Named, Palette, Role, Task,
+///     Text, Ui, canvas, region, scancode,
+/// };
+///
+/// const CARD: MsgId = MsgId("card");
+/// const EN: &str = "card = Card { $n }\n";
+///
+/// /// A fanned run of cards 0..len (0 at the bottom, offset 0.3 down
+/// /// each), and a squared stack of three cards 10, 11, 12 beside it.
+/// struct Table { len: u32, cursor: u32 }
+///
+/// #[derive(Clone, Debug)]
+/// enum Msg { Cursor(u32), Cycle(i32), Take }
+///
+/// impl App for Table {
+///     type Message = Msg;
+///     fn title(&self) -> Text { Text::id(CARD).with("n", 0) }
+///     fn update(&mut self, message: Msg) -> Task {
+///         match message {
+///             Msg::Cursor(id) => self.cursor = id,
+///             // Within the stack: the next card down or up, by the app's
+///             // own order.
+///             Msg::Cycle(step) => {
+///                 let next = (self.cursor as i32 - 10 + step).rem_euclid(3) as u32 + 10;
+///                 self.cursor = next;
+///                 return Task::FocusRegion("table", next);
+///             }
+///             Msg::Take => self.len -= 1,
+///         }
+///         Task::None
+///     }
+///     fn view(&self) -> Element<Msg> {
+///         let name = |n: u32| Text::id(CARD).with("n", i64::from(n));
+///         let mut table = canvas(3.0, 2.0).on_focus(Msg::Cursor);
+///         for n in 0..self.len {
+///             let y = n as f32 * 0.3;
+///             table = table
+///                 .rounded_rect(0.1, y, 0.8, 1.0, 0.1, Role::SurfaceRaised)
+///                 .region(region(n, 0.1, y, 0.8, 1.0, name(n)).on_press(Msg::Take));
+///         }
+///         for n in 10..13 {
+///             table = table.region(region(n, 2.0, 0.0, 0.8, 1.0, name(n)));
+///         }
+///         Element::from(table).id("table")
+///     }
+///     fn key(&self, event: &KeyEvent) -> Option<Msg> {
+///         let in_stack = self.cursor >= 10;
+///         match event.key {
+///             Key::Named(Named::PageDown) if in_stack => Some(Msg::Cycle(1)),
+///             Key::Named(Named::PageUp) if in_stack => Some(Msg::Cycle(-1)),
+///             _ => None,
+///         }
+///     }
+/// }
+///
+/// let environment = Environment {
+///     language: "en", translations: &[("en", EN)], keyboard: Layout::Us,
+///     palette: Palette::NIGHT, fonts: Vec::new(),
+/// };
+/// let mut ui = Ui::new(Table { len: 3, cursor: 0 }, environment,
+///     Size { width: 300, height: 200 }).unwrap();
+/// let tap = |ui: &mut Ui<Table>, code| { ui.key(code, true); ui.key(code, false); };
+///
+/// // Tab enters at card 0; Down walks the fanned run, although the cards
+/// // overlap, because their centres differ.
+/// tap(&mut ui, scancode::TAB);
+/// tap(&mut ui, scancode::ARROW_DOWN);
+/// tap(&mut ui, scancode::ARROW_DOWN);
+/// assert_eq!(ui.focused_region(), Some(2));
+///
+/// // Enter takes the top card: focus goes to the nearest card left (1),
+/// // and on_focus tells the app.
+/// tap(&mut ui, scancode::ENTER);
+/// assert_eq!((ui.focused_region(), ui.app().cursor), (Some(1), 1));
+///
+/// // Right reaches the stack at its topmost card (12, the last added of
+/// // three equal candidates); arrows cannot go deeper, Page Down can.
+/// tap(&mut ui, scancode::ARROW_RIGHT);
+/// assert_eq!(ui.focused_region(), Some(12));
+/// tap(&mut ui, scancode::PAGE_DOWN);
+/// assert_eq!(ui.focused_region(), Some(10));
+/// tap(&mut ui, scancode::PAGE_UP);
+/// assert_eq!(ui.focused_region(), Some(12));
+/// ```
+///
+/// # Contextual actions (a keyboard-accessible context menu)
+///
+/// Popup menus are later work (ADR-0033 section 3). Until then, actions
+/// for one region are shown as a row of ordinary buttons in the view,
+/// which the keyboard and a screen reader already handle. The pattern:
+///
+/// 1. [`on_secondary_press`](Region::on_secondary_press) (secondary click,
+///    Menu key, Shift+F10) stores the target region's id in the state and
+///    returns [`Task::Focus`](super::Task::Focus) to the first action.
+/// 2. The view shows a label naming the target ("Actions for card 7")
+///    and one button per action, each with an [`Element::id`](super::Element::id).
+///    Tab and Shift+Tab move between them, Enter or a click runs one.
+/// 3. An action, or Esc (it reaches [`App::key`](super::App::key) because
+///    buttons do not use it), closes the row and returns
+///    [`Task::FocusRegion`](super::Task::FocusRegion) with the stored id, so
+///    the user is back on the board where they were.
+///
+/// The target is the stored id, not the focus, so it stays put while focus
+/// is on the buttons:
+///
+/// ```
+/// use toren_gui::Size;
+/// use toren_gui::app::{
+///     App, Element, Environment, Key, KeyEvent, Layout, MsgId, Named, Palette, Task, Text, Ui,
+///     WidgetKey, button, canvas, column, label, region, row, scancode,
+/// };
+///
+/// const CARD: MsgId = MsgId("card");
+/// const ACTIONS: MsgId = MsgId("actions");
+/// const HOME: MsgId = MsgId("home");
+/// const CANCEL: MsgId = MsgId("cancel");
+/// const EN: &str = "card = Card { $n }\nactions = Actions for card { $n }\n\
+///                   home = Send home\ncancel = Cancel\n";
+///
+/// #[derive(Default)]
+/// struct Game { menu: Option<u32>, home: Vec<u32> }
+///
+/// #[derive(Clone, Debug)]
+/// enum Msg { Menu(u32), Home, Close }
+///
+/// impl App for Game {
+///     type Message = Msg;
+///     fn title(&self) -> Text { Text::id(CARD).with("n", 0) }
+///     fn update(&mut self, message: Msg) -> Task {
+///         match message {
+///             Msg::Menu(card) => {
+///                 self.menu = Some(card);
+///                 return Task::Focus("action-home");
+///             }
+///             Msg::Home | Msg::Close => {
+///                 let Some(card) = self.menu.take() else { return Task::None };
+///                 if matches!(message, Msg::Home) {
+///                     self.home.push(card);
+///                 }
+///                 return Task::FocusRegion("board", card);
+///             }
+///         }
+///     }
+///     fn view(&self) -> Element<Msg> {
+///         let mut board = canvas(3.0, 1.0);
+///         for card in 0..3 {
+///             board = board.region(
+///                 region(card, card as f32, 0.0, 1.0, 1.0, Text::id(CARD).with("n", i64::from(card)))
+///                     .on_secondary_press(Msg::Menu(card)),
+///             );
+///         }
+///         let mut parts = vec![Element::from(board).id("board")];
+///         if let Some(card) = self.menu {
+///             parts.push(label(Text::id(ACTIONS).with("n", i64::from(card))));
+///             parts.push(row(vec![
+///                 button(Text::id(HOME)).on_press(Msg::Home).id("action-home"),
+///                 button(Text::id(CANCEL)).on_press(Msg::Close).id("action-cancel"),
+///             ]));
+///         }
+///         column(parts)
+///     }
+///     fn key(&self, event: &KeyEvent) -> Option<Msg> {
+///         match event.key {
+///             Key::Named(Named::Escape) if self.menu.is_some() => Some(Msg::Close),
+///             _ => None,
+///         }
+///     }
+/// }
+///
+/// let environment = Environment {
+///     language: "en", translations: &[("en", EN)], keyboard: Layout::Us,
+///     palette: Palette::NIGHT, fonts: Vec::new(),
+/// };
+/// let mut ui = Ui::new(Game::default(), environment, Size { width: 300, height: 200 }).unwrap();
+/// let tap = |ui: &mut Ui<Game>, code| { ui.key(code, true); ui.key(code, false); };
+///
+/// // On card 1, the Menu key opens the actions: focus on "Send home",
+/// // and the label tells a screen reader what they apply to.
+/// tap(&mut ui, scancode::TAB);
+/// tap(&mut ui, scancode::ARROW_RIGHT);
+/// tap(&mut ui, scancode::CONTEXT_MENU);
+/// assert_eq!(ui.focused(), Some(&WidgetKey::Id("action-home")));
+/// assert!(ui.semantics().iter().any(|n| n.name == "Actions for card 1"));
+///
+/// // Esc closes them and puts focus back on card 1.
+/// tap(&mut ui, scancode::ESCAPE);
+/// assert_eq!((ui.focused(), ui.focused_region()), (Some(&WidgetKey::Id("board")), Some(1)));
+///
+/// // Again, and Enter runs the action for card 1, not the focused button's
+/// // neighbour or whatever is focused.
+/// tap(&mut ui, scancode::CONTEXT_MENU);
+/// tap(&mut ui, scancode::ENTER);
+/// assert_eq!(ui.app().home, [1]);
+/// assert_eq!(ui.focused_region(), Some(1));
+/// ```
 ///
 /// Build one with [`canvas`], add shapes and regions, and turn it into an
 /// [`Element`](super::Element) with `.into()` or `Element::from`.
@@ -585,8 +994,9 @@ impl<M> Canvas<M> {
         self.shape(Shape::Image(Area::new(x, y, width, height), image.clone()))
     }
 
-    /// Add a region (see "Regions" above). Later regions are on
-    /// top of earlier ones for the pointer; the keyboard moves by position.
+    /// Add a region (see "Regions" above). Later regions are on top of
+    /// earlier ones for the pointer; the keyboard moves by position (see
+    /// "Overlapping regions" above).
     pub fn region(mut self, region: Region<M>) -> Self {
         self.regions.push(region);
         self
@@ -595,14 +1005,18 @@ impl<M> Canvas<M> {
     /// Every pointer event over the canvas, in canvas units; return a
     /// message or `None`. Region clicks are sent as well (after this
     /// handler's message), so an app does not need both for the same thing.
+    /// Capture, the click/drag rule and [`Pointer::Cancel`] are under
+    /// "Pointer: clicks, drags and capture" above.
     pub fn on_pointer(mut self, handler: impl Fn(CanvasPointer) -> Option<M> + 'static) -> Self {
         self.on_pointer = Some(Box::new(handler));
         self
     }
 
     /// Sent with the region's id whenever keyboard or pointer focus moves to
-    /// another region of this canvas (a game that draws its own cursor
-    /// follows the focus this way).
+    /// another region of this canvas, also when the focused region vanished
+    /// and the nearest one took over (a game that draws its own cursor
+    /// follows the focus this way). Not sent for [`Task::FocusRegion`](super::Task::FocusRegion),
+    /// which the app asked for itself.
     pub fn on_focus(mut self, handler: impl Fn(u32) -> M + 'static) -> Self {
         self.on_focus = Some(Box::new(handler));
         self
@@ -614,6 +1028,20 @@ impl<M> Canvas<M> {
 
     pub(crate) fn region_at(&self, x: f32, y: f32) -> Option<&Region<M>> {
         self.regions.iter().rev().find(|r| r.area.contains(x, y))
+    }
+
+    /// The region whose centre is nearest to (x, y); of equal ones the
+    /// topmost.
+    pub(crate) fn nearest(&self, x: f32, y: f32) -> Option<u32> {
+        self.regions
+            .iter()
+            .rev()
+            .map(|r| {
+                let (cx, cy) = r.area.center();
+                ((cx - x) * (cx - x) + (cy - y) * (cy - y), r.id)
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, id)| id)
     }
 
     pub(crate) fn find(&self, id: u32) -> Option<&Region<M>> {
@@ -628,6 +1056,8 @@ impl<M> Canvas<M> {
         let (cx, cy) = self.find(from)?.area.center();
         self.regions
             .iter()
+            // Reversed, so that of equal candidates the topmost wins.
+            .rev()
             .filter(|r| r.id != from)
             .filter_map(|r| {
                 let (x, y) = r.area.center();
