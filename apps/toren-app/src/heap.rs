@@ -4,12 +4,11 @@
 //! live here). The first 16 MiB are mapped on the first allocation, so an
 //! app may build its state (`Vec`, `String`, `Box`) before it calls
 //! [`run`](crate::run). When an allocation does not fit, the heap maps more
-//! pages right after its top and grows, up to [`RESERVE`]: a window frame
-//! is width x height x 4 bytes (7.6 MiB maximized at 1920x1080, up to the
-//! compositor's 16 MiB window cap on a 4K screen), and a canvas paints into
-//! one more buffer of its own size, so a big window needs more than 16 MiB
-//! (GUI-122). The kernel's per-process page budget is the real limit; a
-//! failed growth is a failed allocation.
+//! pages right after its top and grows, up to [`RESERVE`] (GUI-122). Window
+//! frames are not on the heap: they are painted straight into the shared
+//! buffer, and a canvas straight into the frame (GUI-123), so the heap
+//! does not grow with the window. The kernel's per-process page budget is
+//! the real limit; a failed growth is a failed allocation.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
@@ -20,15 +19,14 @@ use linked_list_allocator::Heap;
 /// `mem_map` flag: writable (docs/ABI.md).
 pub const MAP_WRITE: u64 = 1;
 /// Reserved for the heap in an app's address space, clear of the pixel
-/// arenas (`gui-control-pixels.rs`, 0x1000_0000..0x1200_0000), the UI
+/// arenas (`gui-control-pixels.rs`, 0x5000_0000..0x5600_0000), the UI
 /// thread's and the settings watcher's stacks (0x2200_0000..) and the
 /// powerbox's exit stack (0x2401_0000).
 const BASE: u64 = 0x4000_0000;
 /// Mapped on first use: the font (0.6 MiB), the shaping and glyph caches
-/// and the frames of a window of ordinary size. Also the most one
-/// `mem_map` takes.
+/// and the app's state. Also the most one `mem_map` takes.
 const INITIAL: u64 = 16 * 1024 * 1024;
-/// The most the heap grows to: the kernel's whole per-process budget
+/// The most the heap grows to: the kernel's base per-process budget
 /// (`MAX_PAGES_PER_PROCESS`, 64 MiB with code and stacks), so the budget,
 /// not this range, decides.
 pub const RESERVE: u64 = 64 * 1024 * 1024;

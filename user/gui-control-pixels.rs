@@ -13,9 +13,16 @@ pub const DAMAGE: Damage = Damage {
 
 pub const ROW: usize = DAMAGE.width as usize * 4;
 const PAGE: u64 = 4096;
-const ADDRESS: u64 = 0x1000_0000;
-const ARENA_BYTES: u64 = 4096 * PAGE;
-#[allow(dead_code)] // Only the compositor checks adjacency with the display arena.
+/// Two pixel arenas, each one window buffer of a whole 4K screen (the
+/// kernel's largest memory object, 48 MiB; GUI-123), at
+/// [0x5000_0000, 0x5600_0000): clear of an app's heap (0x4000_0000..) and
+/// of the compositor's composition frame (0x4000_0000..) and window store
+/// (0x6000_0000..).
+const ADDRESS: u64 = 0x5000_0000;
+const ARENA_BYTES: u64 = 12 * 1024 * PAGE;
+#[allow(dead_code)] // Only the compositor checks the arenas against its own ranges.
+pub const MAPPING_START: u64 = ADDRESS;
+#[allow(dead_code)] // Only the compositor checks the arenas against its own ranges.
 pub const MAPPING_END: u64 = ADDRESS + 2 * ARENA_BYTES;
 /// The largest mapping: one arena.
 #[allow(dead_code)] // Only the compositor checks window sizes against it.
@@ -118,6 +125,28 @@ impl Pixels {
             };
         }
         Ok(())
+    }
+
+    /// The whole writable mapping as pixels, to paint in place: no frame
+    /// of the app's own on the heap and no copy (GUI-123: 33 MB at 4K).
+    ///
+    /// # Safety
+    /// No other process may be able to write the object: the caller created
+    /// it and passed on only read rights (ADR-0020 forbids references to
+    /// memory another process can change). Readers such as the compositor
+    /// may see a frame half painted, which is harmless to this process.
+    #[allow(dead_code)] // Only toren-app paints in place.
+    pub unsafe fn pixels_mut(&mut self) -> Result<&mut [[u8; 4]], Error> {
+        if !self.writable {
+            return Err(Error::InvalidArgument);
+        }
+        // SAFETY: `length` bytes are mapped writable at the page-aligned
+        // `address` for as long as `self` lives (`close` consumes it), only
+        // this process writes them (the caller's promise), and the borrow
+        // of `self` keeps any other access in this process out.
+        Ok(unsafe {
+            core::slice::from_raw_parts_mut(self.address as *mut [u8; 4], self.length / 4)
+        })
     }
 
     /// Write one pixel (four bytes) at pixel `index`.

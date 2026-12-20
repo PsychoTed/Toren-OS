@@ -304,7 +304,7 @@ from the start, the app proposes it and the user has the last word.
   side's edge; one whose minimum is wider than half the output stays as it is.
 * **An app without a maximum gets the whole area.** Its buffer follows the window, so maximize, half
   screen and fullscreen fill their area; the terminal sizes its buffer to the window like a toolkit
-  app (up to the 16 MiB buffer limit), and shows the background past its largest text grid.
+  app (up to the buffer limit: 16 MiB, 48 MiB since GUI-123, a whole 4K screen), and shows the background past its largest text grid.
 * **Fullscreen** covers the whole output without decorations, with ADR-0024's indicator that the app
   cannot cover. The user enters it with **F11**, an app can ask for it (op 32, `RequestState`), only
   in answer to a user action (a key or click the app received). Leaving it: **F11 always** (the

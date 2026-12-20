@@ -15,7 +15,7 @@ mod rect;
 mod scale;
 
 mod pixels {
-    pub const MAPPING_END: u64 = 0x1100_0000;
+    pub const MAPPING_START: u64 = 0x5000_0000;
     pub const ROW: usize = 192 * 4;
     pub const BYTES: usize = ROW * 80;
     pub const DAMAGE: toren_gui_proto::Damage = toren_gui_proto::Damage {

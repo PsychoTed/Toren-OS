@@ -161,6 +161,16 @@ pub const MAX_PAGES_PER_PROCESS: u64 = 16 * 1024;
 /// Högst så många sidor i ett `mem_map`.
 pub const MAX_MAP_PAGES: u64 = 4096;
 
+/// The page limit a process starts with: [`MAX_PAGES_PER_PROCESS`] plus
+/// one 4-byte-per-pixel frame of the real screen, so an app can hold a
+/// window the size of the screen and the next one while it resizes at any
+/// resolution (GUI-123: 64 MiB + 8 MB at 1080p, + 33 MB at 4K). An interim
+/// rule: fixed per-process limits are to be replaced by a shared memory
+/// model in a later ADR.
+pub fn default_page_limit() -> u64 {
+    MAX_PAGES_PER_PROCESS.saturating_add(crate::display::frame_pages())
+}
+
 impl Process {
     /// Most pages the process may hold (see the field).
     pub fn page_limit(&self) -> u64 {
@@ -535,7 +545,7 @@ pub fn spawn_filled(
     }
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let caps = crate::cap::Table::with_owner(id).map_err(|_| SpawnError::NoMemory)?;
-    let p = Arc::new(Process { id, name, personality, space, status: AtomicU64::new(0), threads: AtomicU32::new(1), exit_waiter: AtomicU64::new(0), caps, ipc: crate::ipc::Pending::new(), fault: crate::sync::Mutex::new(None), child: crate::sync::Mutex::new(None), tty: crate::sync::Mutex::new(None), page_limit: AtomicU64::new(MAX_PAGES_PER_PROCESS) });
+    let p = Arc::new(Process { id, name, personality, space, status: AtomicU64::new(0), threads: AtomicU32::new(1), exit_waiter: AtomicU64::new(0), caps, ipc: crate::ipc::Pending::new(), fault: crate::sync::Mutex::new(None), child: crate::sync::Mutex::new(None), tty: crate::sync::Mutex::new(None), page_limit: AtomicU64::new(default_page_limit()) });
     let arg = init(&p)?;
     crate::sched::spawn_user(p.clone(), cpu, name, (entry, USER_STACK_TOP, arg), start).map_err(SpawnError::Thread)?;
     Ok(p)

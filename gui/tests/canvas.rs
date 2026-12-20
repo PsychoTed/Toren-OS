@@ -7,7 +7,7 @@ use toren_gui::Size;
 use toren_gui::app::{
     App, Button, CanvasPointer, Element, Environment, Fit, Image, Layout, MsgId, Palette, Pointer,
     Role, SemanticRole, Task, Text, TextStyle, Ui, WidgetKey, canvas, column, label, path, region,
-    scancode,
+    row, scancode,
 };
 
 const EN: &str = "\
@@ -558,4 +558,141 @@ fn a_canvas_without_regions_or_handlers_is_not_focusable() {
     ui.paint(&mut pixels);
     assert_eq!(pixel(&pixels, 50, 25, 25), Palette::NIGHT.accent);
     assert_eq!(ui.semantics()[1].role, SemanticRole::Canvas);
+}
+
+/// A canvas whose shapes and text reach far past its edges, alone in its
+/// window or between labels in a row, so it does not span the window.
+struct Overflow {
+    framed: bool,
+    shapes: bool,
+}
+
+impl App for Overflow {
+    type Message = ();
+    fn title(&self) -> Text {
+        Text::data("Overflow") // i18n: data (test)
+    }
+    fn update(&mut self, _: ()) -> Task {
+        Task::None
+    }
+    fn view(&self) -> Element<()> {
+        let mut board = canvas(2.0, 2.0)
+            .name(Text::data("Overflow")) // i18n: data (test)
+            .fit(Fit::Stretch)
+            .background(Role::Surface);
+        if self.shapes {
+            let image = Image::from_rgba(1, 1, vec![0, 200, 0, 255]).unwrap();
+            board = board
+                .circle(0.0, 0.0, 1.5, Role::Error)
+                .stroke_path(
+                    path().move_to(-4.0, 1.0).line_to(6.0, 1.0),
+                    0.3,
+                    Role::Accent,
+                )
+                .image(1.5, -1.0, 2.0, 4.0, &image)
+                .text(
+                    -2.0,
+                    1.4,
+                    6.0,
+                    1.0,
+                    Text::data("WWWWWWWWWW"), // i18n: data (test)
+                    TextStyle::new(1.0, Role::Text),
+                );
+        }
+        if !self.framed {
+            return board.into();
+        }
+        column(vec![
+            label(Text::data("Above")), // i18n: data (test)
+            row(vec![
+                label(Text::data("Left")), // i18n: data (test)
+                board.into(),
+                label(Text::data("Right")), // i18n: data (test)
+            ]),
+            label(Text::data("Below")), // i18n: data (test)
+        ])
+    }
+}
+
+fn overflow(framed: bool, shapes: bool, size: Size) -> (Vec<[u8; 4]>, toren_gui::app::Rect) {
+    let mut ui = Ui::new(
+        Overflow { framed, shapes },
+        Environment {
+            language: "en",
+            translations: &[("en", "")],
+            keyboard: Layout::Us,
+            palette: Palette::NIGHT,
+            fonts: Vec::new(),
+        },
+        size,
+    )
+    .unwrap();
+    let rect = ui
+        .semantics()
+        .iter()
+        .find(|n| n.role == SemanticRole::Canvas)
+        .unwrap()
+        .bounds;
+    let mut pixels = vec![[0; 4]; size.width * size.height];
+    ui.paint(&mut pixels);
+    (pixels, rect)
+}
+
+/// GUI-123: a canvas is painted straight into the window frame (no buffer
+/// of its own), clipped to its rectangle exactly as before: the same pixels
+/// inside, nothing outside.
+#[test]
+fn a_canvas_is_clipped_to_its_rectangle() {
+    let size = Size {
+        width: 400,
+        height: 300,
+    };
+    let (framed, rect) = overflow(true, true, size);
+    let (plain, _) = overflow(true, false, size);
+    assert!(rect.x > 0 && rect.y > 0, "{rect:?}");
+    assert!(
+        rect.x + rect.width < 400 && rect.y + rect.height < 300,
+        "{rect:?}"
+    );
+    let inside = |x: usize, y: usize| {
+        (rect.x as usize..(rect.x + rect.width) as usize).contains(&x)
+            && (rect.y as usize..(rect.y + rect.height) as usize).contains(&y)
+    };
+    for y in 0..size.height {
+        for x in 0..size.width {
+            if !inside(x, y) {
+                assert_eq!(
+                    framed[y * size.width + x],
+                    plain[y * size.width + x],
+                    "({x}, {y})"
+                );
+            }
+        }
+    }
+    // The same canvas alone in a window its size draws the same pixels, to
+    // within one level: tiny-skia's anti-aliasing where a shape crosses the
+    // clip edge (a mask now, the buffer's edge before) may round apart. (A
+    // slanted line cut at another edge lands a fraction of a pixel apart,
+    // so the line here is level.)
+    let alone = Size {
+        width: rect.width as usize,
+        height: rect.height as usize,
+    };
+    let (solo, solo_rect) = overflow(false, true, alone);
+    assert_eq!(
+        (solo_rect.width, solo_rect.height),
+        (rect.width, rect.height)
+    );
+    for y in 0..alone.height {
+        for x in 0..alone.width {
+            let at = (y + rect.y as usize) * size.width + x + rect.x as usize;
+            let (a, b) = (framed[at], solo[y * alone.width + x]);
+            let close = a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 1);
+            assert!(close, "({x}, {y}): {a:?} {b:?}");
+        }
+    }
+    // Everything drew: red, accent, green and text pixels inside.
+    let night = Palette::NIGHT;
+    let has = |rgb: [u8; 3]| solo.iter().any(|p| [p[0], p[1], p[2]] == rgb);
+    assert!(has(night.error) && has(night.accent) && has([0, 200, 0]));
 }

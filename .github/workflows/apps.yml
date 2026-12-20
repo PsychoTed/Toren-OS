@@ -16,6 +16,8 @@ on:
       - "user/gui-control-server/**"
       - "kernel/src/programs.rs"
       - "kernel/src/session_launcher.rs"
+      - "kernel/src/process.rs"
+      - "kernel/src/mm/memobj.rs"
       - "Makefile"
       - "limine.conf"
       - "tools/check-apps.py"
@@ -38,6 +40,8 @@ on:
       - "user/gui-control-server/**"
       - "kernel/src/programs.rs"
       - "kernel/src/session_launcher.rs"
+      - "kernel/src/process.rs"
+      - "kernel/src/mm/memobj.rs"
       - "Makefile"
       - "limine.conf"
       - "tools/check-apps.py"
@@ -90,6 +94,13 @@ jobs:
           python3 -I tools/app-ci.py qemu build/toren-x86_64.iso .
           # The desktop's crash notice (DOS-202), with the calculator's test build.
           python3 apps/crash-notice.py build/toren-x86_64.iso
+      # GUI-123: maximize and full screen on a 3840x2160 screen (BIOS; the
+      # boot entry asks Limine for 4K, as user.yml's 4K wallpaper check).
+      - name: Run Halo Deal full screen at 4K
+        run: |
+          sed 's|^    path: boot():/boot/kernel$|&\n    resolution: 3840x2160x32|' limine.conf > build/limine-4k.conf
+          make iso LIMINE_CONFIG=build/limine-4k.conf ISO=build/toren-apps-4k.iso USER_FEATURES=gui-control-server/test-menu-trace APP_FEATURES=halo-deal/test-trace
+          python3 apps/check-halo-deal.py --4k build/toren-apps-4k.iso
       # The powerbox is a system service, not an app: its own ISO, where the
       # compositor opens test picks as soon as it connects (ADR-0037 step 4).
       - name: Run the powerbox file dialog in Toren

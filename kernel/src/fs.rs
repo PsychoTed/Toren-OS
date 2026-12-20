@@ -814,7 +814,7 @@ pub fn test_argon2_budget() -> bool {
     ok &= argon2_args(1024 * 1024, &mut buf) == "argon2-kib=1048576";
     ok &= argon2_args(0, &mut buf) == "argon2-kib=0";
     let Some(hello) = crate::programs::find_any("hello") else { return false };
-    let default = crate::process::MAX_PAGES_PER_PROCESS;
+    let default = crate::process::default_page_limit();
     let mut limits = [0; 3];
     let mut status = None;
     // `hello` prints a line: keep it out of the console (and the `--json` output).

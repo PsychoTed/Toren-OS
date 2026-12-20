@@ -2,7 +2,7 @@
 
 use core::cell::Cell;
 
-use super::pixels::{BYTES, DAMAGE, MAPPING_END, ROW};
+use super::pixels::{BYTES, DAMAGE, MAPPING_START, ROW};
 use super::rect::Rect;
 use super::scale;
 use libtoren::{Error, Handle, display_info, mem_map, mem_map_object, mem_unmap};
@@ -19,7 +19,10 @@ const PAGE_BYTES: u64 = 4096;
 // object maps only the actual framebuffer pages into this window.
 const DISPLAY_ARENA_BYTES: u64 = 256 << 20;
 const MAX_DISPLAY_PAGES: u64 = DISPLAY_ARENA_BYTES / PAGE_BYTES;
-const _: () = assert!(MAPPING_END <= ADDRESS as u64);
+const _: () = assert!(ADDRESS as u64 + DISPLAY_ARENA_BYTES <= COMPOSITE);
+// The composition frame stays below the pixel arenas up to 256 MiB (8K is
+// 133 MB).
+const _: () = assert!(COMPOSITE + (256 << 20) <= MAPPING_START);
 
 pub struct Display {
     /// The framebuffer in physical pixels.

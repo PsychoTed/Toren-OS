@@ -7,15 +7,18 @@
 
 use libtoren::{Error, mem_map, mem_unmap};
 
-/// Exclusive virtual window [0x3000_0000, 0x3900_0000): eight window
-/// spans and the staging span, between the wallpaper cache and the
-/// composition arena.
-const BASE: u64 = 0x3000_0000;
-const SPAN: u64 = 16 << 20;
+/// Exclusive virtual window [0x6000_0000, 0x7b00_0000): eight window
+/// spans and the staging span, each as large as a whole 4K screen
+/// (GUI-123), above the pixel arenas.
+const BASE: u64 = 0x6000_0000;
+const SPAN: u64 = 48 << 20;
 const SLOTS: usize = 8;
 const STAGING: u64 = BASE + SLOTS as u64 * SPAN;
 const PAGE: u64 = 4096;
-const _: () = assert!(STAGING + SPAN <= 0x4000_0000);
+/// The most one `mem_map` takes (16 MiB): a larger span maps in steps.
+const MAP_STEP: u64 = 16 << 20;
+const _: () = assert!(super::pixels::MAPPING_END <= BASE);
+const _: () = assert!(STAGING + SPAN <= 0x8000_0000);
 const _: () = assert!(super::placement::MAX_WINDOW_BYTES as u64 <= SPAN);
 const _: () = assert!(super::pixels::MAX_LENGTH as u64 <= SPAN);
 
@@ -41,8 +44,20 @@ impl WindowStore {
         }
         if self.mapped[index] != pages {
             self.release(index)?;
-            // SAFETY: The span belongs to this store alone and is unmapped.
-            unsafe { mem_map(Self::address(index), pages, 1) }?;
+            let mut done = 0;
+            while done < pages {
+                let step = MAP_STEP.min(pages - done);
+                // SAFETY: The span belongs to this store alone and is
+                // unmapped past `done`.
+                if let Err(error) = unsafe { mem_map(Self::address(index) + done, step, 1) } {
+                    if done != 0 {
+                        // SAFETY: only the steps mapped just above.
+                        let _ = unsafe { mem_unmap(Self::address(index), done) };
+                    }
+                    return Err(error);
+                }
+                done += step;
+            }
             self.mapped[index] = pages;
         }
         self.length[index] = length;

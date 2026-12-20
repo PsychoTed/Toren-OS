@@ -91,8 +91,9 @@ list. The current display capability supplies one output at (0, 0), and the
 demo presents on that output.
 
 `gui-control-pixels.rs` contains the demo's audited raw pixel access. In both
-static, single-threaded executables, the demo keeps the 16 MiB range starting
-at `0x1000_0000` free for pixel objects, outside the ELF image and stack.
+static, single-threaded executables, the demo keeps the two 48 MiB arenas
+starting at `0x5000_0000` free for pixel objects, outside the ELF image and
+stack (one window buffer of a whole 4K screen each, GUI-123).
 This is a demo address-layout convention. The range is mapped only on demand
 and the kernel rejects a map that overlaps existing pages. Pixel access uses raw volatile byte operations on the OS mapping and
 never forms Rust references to the shared bytes.
