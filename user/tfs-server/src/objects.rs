@@ -1,0 +1,1040 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Per-object access (ADR-0037): the grant table behind the `tfs-powerbox` endpoint.
+//!
+//! The powerbox asks for a grant on a path it showed the user (`GRANT`); the server records
+//! `{object, kind, rights, app, name}` under a new badge and the caller mints a send capability
+//! carrying that badge (main.rs). Calls through it name no path: the badge selects the row, the
+//! row names a TFS object number. TFS never reuses object numbers, so a grant follows its file
+//! through renames and moves and fails with `ERR_NOT_FOUND` once the file is gone. Badges are
+//! never reused either, so a capability whose row was removed (`REVOKE`, `REVOKE_APP`) fails
+//! with `ERR_REVOKED` forever.
+//!
+//! A save (`REPLACE_*`) stages the new contents in memory, then truncates and rewrites the file
+//! in one TFS transaction: the file keeps its object number (and with it every grant), and a
+//! crash leaves the old or the new contents. A temporary file and `RENAME` would give it a new
+//! object number instead.
+
+use super::{Code, Service, code};
+use crate::access::{self, Access, SETTINGS_ROOTS};
+use crate::protocol::{
+    ERR_BUSY, ERR_DENIED, ERR_GRANTS_FULL, ERR_INTERNAL, ERR_INVALID_NAME, ERR_IS_A_DIRECTORY,
+    ERR_MALFORMED, ERR_NOT_A_DIRECTORY, ERR_NOT_FOUND, ERR_REPLACE_STATE, ERR_REVOKED,
+    ERR_TOO_LARGE, KIND_DIR, KIND_FILE, LIST, MAX_REPLACE, READ, RIGHT_READ, RIGHT_WRITE, WRITE,
+};
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+use tfs::dev::BlockDevice;
+use tfs::fs::{FsError, ObjKind, ROOT_OBJ, check_name};
+
+/// Most grants the server keeps, over all apps. A row is about 100 bytes plus its name.
+pub const MAX_GRANTS: usize = 4096;
+/// Most grants one app may have, so one app opening everything below a folder cannot use up
+/// the table for the others.
+pub const MAX_GRANTS_PER_APP: usize = 1024;
+/// Most bytes all unfinished saves may stage at once.
+pub const REPLACE_BUDGET: usize = 2 * MAX_REPLACE as usize;
+/// Longest relative path `OPEN` takes, in names.
+const MAX_OPEN_DEPTH: usize = 64;
+
+/// One grant: what a badge may reach.
+struct Grant {
+    obj: u64,
+    kind: ObjKind,
+    write: bool,
+    app: u64,
+    /// The name it was granted, opened or created under (`STAT`).
+    name: Vec<u8>,
+    /// An unfinished `REPLACE_*`: the announced size and the bytes so far.
+    staged: Option<(u64, Vec<u8>)>,
+}
+
+/// The grant table.
+#[derive(Default)]
+pub struct Grants {
+    rows: BTreeMap<u64, Grant>,
+    /// The last badge given out; badges count up from 1 and are never reused.
+    last: u64,
+    /// Bytes reserved by unfinished saves.
+    staged: usize,
+}
+
+impl Grants {
+    fn insert(&mut self, grant: Grant) -> Result<u64, Code> {
+        let of_app = self.rows.values().filter(|g| g.app == grant.app).count();
+        if self.rows.len() >= MAX_GRANTS || of_app >= MAX_GRANTS_PER_APP {
+            return Err(ERR_GRANTS_FULL);
+        }
+        let badge = self.last.checked_add(1).ok_or(ERR_GRANTS_FULL)?;
+        self.last = badge;
+        self.rows.insert(badge, grant);
+        Ok(badge)
+    }
+
+    /// Remove the row of `badge`. `false` if there was none.
+    pub fn remove(&mut self, badge: u64) -> bool {
+        match self.rows.remove(&badge) {
+            Some(g) => {
+                self.unstage(&g);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Remove every row of `app`. Returns how many.
+    fn remove_app(&mut self, app: u64) -> u32 {
+        let gone: Vec<u64> = self
+            .rows
+            .iter()
+            .filter(|(_, g)| g.app == app)
+            .map(|(&b, _)| b)
+            .collect();
+        for badge in &gone {
+            self.remove(*badge);
+        }
+        gone.len() as u32
+    }
+
+    fn unstage(&mut self, grant: &Grant) {
+        if let Some((total, _)) = &grant.staged {
+            self.staged -= *total as usize;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+}
+
+/// A request through `tfs-powerbox` answered, maybe with a new grant whose capability the
+/// caller must mint and attach. If that fails, the caller removes the row again
+/// ([`Grants::remove`]).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Answer {
+    pub op: u32,
+    pub len: usize,
+    pub mint: Option<u64>,
+}
+
+fn u64_at(b: &[u8], at: usize) -> Result<u64, Code> {
+    super::u64_at(b, at).ok_or(ERR_MALFORMED)
+}
+
+fn write_right(rights: u8) -> Result<bool, Code> {
+    match rights {
+        RIGHT_READ => Ok(false),
+        r if r == RIGHT_READ | RIGHT_WRITE => Ok(true),
+        _ => Err(ERR_MALFORMED),
+    }
+}
+
+fn kind_byte(kind: ObjKind) -> u8 {
+    match kind {
+        ObjKind::File => KIND_FILE,
+        ObjKind::Dir => KIND_DIR,
+    }
+}
+
+impl<D: BlockDevice> Service<D> {
+    /// The grants, for the caller to remove a row whose capability it could not hand over.
+    pub fn grants(&mut self) -> &mut Grants {
+        &mut self.grants
+    }
+
+    /// Handle one request on `tfs-powerbox`. `badge` 0 is the powerbox itself: the path ops of
+    /// an ordinary client plus `GRANT`, `REVOKE` and `REVOKE_APP`. Any other badge may only use
+    /// the object ops, on its own row.
+    pub fn handle_powerbox(
+        &mut self,
+        badge: u64,
+        op: u32,
+        payload: &[u8],
+        out: &mut [u8],
+        now_ns: u64,
+    ) -> Answer {
+        use crate::protocol::{GRANT, REVOKE, REVOKE_APP};
+        let done = |(op, len)| Answer {
+            op,
+            len,
+            mint: None,
+        };
+        if badge == 0 && !matches!(op, GRANT | REVOKE | REVOKE_APP) {
+            return done(self.handle(Access::General, op, payload, out, now_ns));
+        }
+        if let Some(fs) = &mut self.fs {
+            fs.set_time(now_ns);
+        }
+        let result = if badge == 0 {
+            match op {
+                GRANT => self.grant(payload, out),
+                REVOKE => match <[u8; 8]>::try_from(payload) {
+                    Ok(b) if self.grants.remove(u64::from_le_bytes(b)) => Ok((0, None)),
+                    Ok(_) => Err(ERR_NOT_FOUND),
+                    Err(_) => Err(ERR_MALFORMED),
+                },
+                _ => match <[u8; 8]>::try_from(payload) {
+                    Ok(app) => {
+                        let n = self.grants.remove_app(u64::from_le_bytes(app));
+                        put(out, 0, &n.to_le_bytes()).map(|len| (len, None))
+                    }
+                    Err(_) => Err(ERR_MALFORMED),
+                },
+            }
+        } else {
+            self.object(badge, op, payload, out)
+        };
+        match result {
+            Ok((len, mint)) => Answer { op, len, mint },
+            Err(code) => done(super::failure(out, code)),
+        }
+    }
+
+    /// `GRANT`: record a grant on a path, checked as an ordinary client's request.
+    fn grant(&mut self, payload: &[u8], out: &mut [u8]) -> Result<(usize, Option<u64>), Code> {
+        let rights = *payload.first().ok_or(ERR_MALFORMED)?;
+        let write = write_right(rights)?;
+        let app = u64_at(payload, 1)?;
+        let path = super::path(&payload[9..])?;
+        let (fs, vol) = self.fs()?;
+        let obj = fs.resolve(vol, path).map_err(code)?;
+        let kind = fs.stat(vol, obj).map_err(code)?.kind;
+        // A file as `tfs` would read or write it; a folder as `tfs` would list it. What is
+        // opened or created below a folder is checked against the settings directories by
+        // object ([`Self::settings_objects`]).
+        let as_op = match (kind, write) {
+            (ObjKind::Dir, _) => LIST,
+            (ObjKind::File, false) => READ,
+            (ObjKind::File, true) => WRITE,
+        };
+        access::check(Access::General, as_op, &[path])?;
+        let name = match super::split(path) {
+            Ok((_, name)) => name.to_vec(),
+            Err(_) => b"/".to_vec(),
+        };
+        let badge = self.grants.insert(Grant {
+            obj,
+            kind,
+            write,
+            app,
+            name,
+            staged: None,
+        })?;
+        put(out, 0, &badge.to_le_bytes())?;
+        put(out, 8, &[kind_byte(kind)])?;
+        Ok((9, Some(badge)))
+    }
+
+    /// An object op through the capability carrying `badge`.
+    fn object(
+        &mut self,
+        badge: u64,
+        op: u32,
+        payload: &[u8],
+        out: &mut [u8],
+    ) -> Result<(usize, Option<u64>), Code> {
+        use crate::protocol::{
+            CREATE, LIST_AT, OPEN, READ_AT, REPLACE_BEGIN, REPLACE_CHUNK, REPLACE_COMMIT, STAT,
+        };
+        let row = self.grants.rows.get(&badge).ok_or(ERR_REVOKED)?;
+        let (obj, kind, write, app) = (row.obj, row.kind, row.write, row.app);
+        let need_file = |k| {
+            if k == ObjKind::File {
+                Ok(())
+            } else {
+                Err(ERR_IS_A_DIRECTORY)
+            }
+        };
+        let need_dir = |k| {
+            if k == ObjKind::Dir {
+                Ok(())
+            } else {
+                Err(ERR_NOT_A_DIRECTORY)
+            }
+        };
+        let need_write = if write { Ok(()) } else { Err(ERR_DENIED) };
+        match op {
+            STAT if payload.is_empty() => {
+                let name = row.name.clone();
+                let (fs, vol) = self.fs()?;
+                let inode = fs.stat(vol, obj).map_err(code)?;
+                let rights = if write {
+                    RIGHT_READ | RIGHT_WRITE
+                } else {
+                    RIGHT_READ
+                };
+                let size = if inode.kind == ObjKind::File {
+                    inode.size
+                } else {
+                    0
+                };
+                put(out, 0, &[kind_byte(inode.kind), rights])?;
+                put(out, 2, &size.to_le_bytes())?;
+                put(out, 10, &inode.mtime_ns.to_le_bytes())?;
+                Ok((put(out, 18, &name)?, None))
+            }
+            READ_AT => {
+                need_file(kind)?;
+                let offset = <[u8; 8]>::try_from(payload).map_err(|_| ERR_MALFORMED)?;
+                Ok((self.read_obj(u64::from_le_bytes(offset), obj, out)?, None))
+            }
+            LIST_AT => {
+                need_dir(kind)?;
+                let start = <[u8; 4]>::try_from(payload).map_err(|_| ERR_MALFORMED)?;
+                Ok((
+                    self.list_obj(u32::from_le_bytes(start) as usize, obj, out)?,
+                    None,
+                ))
+            }
+            OPEN => {
+                need_dir(kind)?;
+                let rights = *payload.first().ok_or(ERR_MALFORMED)?;
+                let child_write = write_right(rights)?;
+                if child_write && !write {
+                    return Err(ERR_DENIED);
+                }
+                let (child, child_kind, name) = self.walk(obj, &payload[1..])?;
+                let badge = self.grants.insert(Grant {
+                    obj: child,
+                    kind: child_kind,
+                    write: child_write,
+                    app,
+                    name,
+                    staged: None,
+                })?;
+                Ok((put(out, 0, &[kind_byte(child_kind)])?, Some(badge)))
+            }
+            CREATE => {
+                need_dir(kind)?;
+                need_write?;
+                let (&new_kind, rest) = payload.split_first().ok_or(ERR_MALFORMED)?;
+                let (&rights, name) = rest.split_first().ok_or(ERR_MALFORMED)?;
+                let child_write = write_right(rights)?;
+                check_name(name).map_err(|_| ERR_INVALID_NAME)?;
+                if self.settings_link(obj, name)? {
+                    return Err(ERR_DENIED);
+                }
+                let (fs, vol) = self.fs()?;
+                let (made, child_kind) = match new_kind {
+                    KIND_FILE => (
+                        fs.create_at(vol, obj, name, Some(super::CHUNK_LOG2)),
+                        ObjKind::File,
+                    ),
+                    KIND_DIR => (fs.mkdir(vol, obj, name), ObjKind::Dir),
+                    _ => return Err(ERR_MALFORMED),
+                };
+                let mut child = 0;
+                self.finish(made.map(|c| child = c))?;
+                let badge = self.grants.insert(Grant {
+                    obj: child,
+                    kind: child_kind,
+                    write: child_write,
+                    app,
+                    name: name.to_vec(),
+                    staged: None,
+                })?;
+                Ok((0, Some(badge)))
+            }
+            REPLACE_BEGIN => {
+                need_file(kind)?;
+                need_write?;
+                let total =
+                    u64::from_le_bytes(<[u8; 8]>::try_from(payload).map_err(|_| ERR_MALFORMED)?);
+                if total > MAX_REPLACE {
+                    return Err(ERR_TOO_LARGE);
+                }
+                let grants = &mut self.grants;
+                let row = grants.rows.get_mut(&badge).ok_or(ERR_REVOKED)?;
+                if let Some((old, _)) = row.staged.take() {
+                    grants.staged -= old as usize;
+                }
+                if grants.staged + total as usize > REPLACE_BUDGET {
+                    return Err(ERR_BUSY);
+                }
+                let mut data = Vec::new();
+                data.try_reserve_exact(total as usize)
+                    .map_err(|_| ERR_BUSY)?;
+                grants.staged += total as usize;
+                row.staged = Some((total, data));
+                Ok((0, None))
+            }
+            REPLACE_CHUNK => {
+                let grants = &mut self.grants;
+                let row = grants.rows.get_mut(&badge).ok_or(ERR_REVOKED)?;
+                let fits = match &mut row.staged {
+                    Some((total, data)) if data.len() + payload.len() <= *total as usize => {
+                        data.extend_from_slice(payload);
+                        true
+                    }
+                    _ => false,
+                };
+                if fits {
+                    return Ok((0, None));
+                }
+                if let Some((total, _)) = row.staged.take() {
+                    grants.staged -= total as usize;
+                }
+                Err(ERR_REPLACE_STATE)
+            }
+            REPLACE_COMMIT if payload.is_empty() => {
+                let grants = &mut self.grants;
+                let row = grants.rows.get_mut(&badge).ok_or(ERR_REVOKED)?;
+                let staged = row.staged.take();
+                let (total, data) = staged.ok_or(ERR_REPLACE_STATE)?;
+                grants.staged -= total as usize;
+                if data.len() as u64 != total {
+                    return Err(ERR_REPLACE_STATE);
+                }
+                let (fs, vol) = self.fs()?;
+                let result = fs
+                    .truncate(vol, obj, 0)
+                    .and_then(|()| fs.write(vol, obj, 0, &data));
+                Ok((self.finish(result)?, None))
+            }
+            _ => Err(ERR_MALFORMED),
+        }
+    }
+
+    /// `OPEN`: follow `rel` from the folder `dir`, name by name, never into a settings
+    /// directory. Returns the object, its kind and its last name.
+    fn walk(&mut self, dir: u64, rel: &[u8]) -> Result<(u64, ObjKind, Vec<u8>), Code> {
+        let settings = self.settings_objects()?;
+        let (fs, vol) = self.fs()?;
+        let mut at = (dir, ObjKind::Dir);
+        let mut last: &[u8] = &[];
+        for (i, name) in rel.split(|&b| b == b'/').enumerate() {
+            if i >= MAX_OPEN_DEPTH {
+                return Err(ERR_MALFORMED);
+            }
+            check_name(name).map_err(|_| ERR_INVALID_NAME)?;
+            if at.1 != ObjKind::Dir {
+                return Err(ERR_NOT_A_DIRECTORY);
+            }
+            let entry = fs
+                .lookup(vol, at.0, name)
+                .map_err(code)?
+                .ok_or(ERR_NOT_FOUND)?;
+            if settings.contains(&entry.obj) {
+                return Err(ERR_DENIED);
+            }
+            at = (entry.obj, entry.kind);
+            last = name;
+        }
+        Ok((at.0, at.1, last.to_vec()))
+    }
+
+    /// The objects of the settings directories that exist now (ADR-0028).
+    fn settings_objects(&mut self) -> Result<Vec<u64>, Code> {
+        let (fs, vol) = self.fs()?;
+        let mut objs = Vec::new();
+        for root in SETTINGS_ROOTS {
+            match fs.resolve(vol, root) {
+                Ok(obj) => objs.push(obj),
+                Err(
+                    FsError::NotFound { .. } | FsError::NoSuchName | FsError::NotADirectory { .. },
+                ) => {}
+                Err(e) => return Err(code(e)),
+            }
+        }
+        Ok(objs)
+    }
+
+    /// Would `name` in `dir` be a settings directory or one above it (`/system`, `/user`,
+    /// `/user/settings`)? `CREATE` must not put anything there, as `tfs` may not
+    /// (`access::check`).
+    fn settings_link(&mut self, dir: u64, name: &[u8]) -> Result<bool, Code> {
+        let (fs, vol) = self.fs()?;
+        for root in SETTINGS_ROOTS {
+            let mut at = ROOT_OBJ;
+            for part in root.split(|&b| b == b'/').filter(|p| !p.is_empty()) {
+                if at == dir && part == name {
+                    return Ok(true);
+                }
+                match fs.lookup(vol, at, part).map_err(code)? {
+                    Some(e) if e.kind == ObjKind::Dir => at = e.obj,
+                    _ => break,
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// Copy `bytes` to `out[at..]`; returns the end.
+fn put(out: &mut [u8], at: usize, bytes: &[u8]) -> Result<usize, Code> {
+    let end = at + bytes.len();
+    out.get_mut(at..end)
+        .ok_or(ERR_INTERNAL)?
+        .copy_from_slice(bytes);
+    Ok(end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{
+        CREATE, ERR_EXISTS, FAILURE, GRANT, LIST_AT, MKDIR, OPEN, READ_AT, RENAME, REPLACE_BEGIN,
+        REPLACE_CHUNK, REPLACE_COMMIT, REVOKE, REVOKE_APP, STAT,
+    };
+    use crate::service::{MAX_REPLY, Service};
+    use alloc::vec;
+
+    const RW: u8 = RIGHT_READ | RIGHT_WRITE;
+
+    fn service() -> Service {
+        Service::new(crate::service::POOL_BLOCKS, [7; 32], 1).unwrap()
+    }
+
+    fn call(s: &mut Service, badge: u64, op: u32, payload: &[u8]) -> (Answer, Vec<u8>) {
+        let mut out = vec![0; MAX_REPLY];
+        let answer = s.handle_powerbox(badge, op, payload, &mut out, 2);
+        out.truncate(answer.len);
+        (answer, out)
+    }
+
+    fn code(reply: &(Answer, Vec<u8>)) -> Option<u32> {
+        (reply.0.op == FAILURE).then(|| u32::from_le_bytes(reply.1[..4].try_into().unwrap()))
+    }
+
+    fn ok(s: &mut Service, badge: u64, op: u32, payload: &[u8]) -> Vec<u8> {
+        let reply = call(s, badge, op, payload);
+        assert_eq!(code(&reply), None, "op {op} failed");
+        reply.1
+    }
+
+    fn path_op(s: &mut Service, op: u32, payload: &[u8]) {
+        ok(s, 0, op, payload);
+    }
+
+    fn write_file(s: &mut Service, path: &[u8], data: &[u8]) {
+        let mut p = 0u64.to_le_bytes().to_vec();
+        p.extend_from_slice(&(path.len() as u16).to_le_bytes());
+        p.extend_from_slice(path);
+        p.extend_from_slice(data);
+        path_op(s, crate::protocol::WRITE, &p);
+    }
+
+    fn grant_payload(rights: u8, app: u64, path: &[u8]) -> Vec<u8> {
+        let mut p = vec![rights];
+        p.extend_from_slice(&app.to_le_bytes());
+        p.extend_from_slice(path);
+        p
+    }
+
+    /// Grant `path` and return the badge the caller would mint.
+    fn grant(s: &mut Service, rights: u8, app: u64, path: &[u8]) -> u64 {
+        let reply = call(s, 0, GRANT, &grant_payload(rights, app, path));
+        assert_eq!(code(&reply), None, "grant {path:?}");
+        let badge = u64::from_le_bytes(reply.1[..8].try_into().unwrap());
+        assert_eq!(reply.0.mint, Some(badge));
+        badge
+    }
+
+    fn read_all(s: &mut Service, badge: u64) -> Vec<u8> {
+        let mut data = Vec::new();
+        loop {
+            let reply = ok(s, badge, READ_AT, &(data.len() as u64).to_le_bytes());
+            let size = u64::from_le_bytes(reply[..8].try_into().unwrap());
+            data.extend_from_slice(&reply[8..]);
+            if data.len() as u64 >= size || reply.len() == 8 {
+                return data;
+            }
+        }
+    }
+
+    fn replace(s: &mut Service, badge: u64, data: &[u8]) -> Option<u32> {
+        let begin = call(s, badge, REPLACE_BEGIN, &(data.len() as u64).to_le_bytes());
+        if code(&begin).is_some() {
+            return code(&begin);
+        }
+        for chunk in data.chunks(3000) {
+            let c = call(s, badge, REPLACE_CHUNK, chunk);
+            if code(&c).is_some() {
+                return code(&c);
+            }
+        }
+        code(&call(s, badge, REPLACE_COMMIT, &[]))
+    }
+
+    #[test]
+    fn a_file_grant_reads_replaces_and_follows_renames() {
+        let mut s = service();
+        write_file(&mut s, b"/a.txt", b"old");
+        let b = grant(&mut s, RW, 9, b"/a.txt");
+        let stat = ok(&mut s, b, STAT, &[]);
+        assert_eq!(stat[..2], [KIND_FILE, RW]);
+        assert_eq!(u64::from_le_bytes(stat[2..10].try_into().unwrap()), 3);
+        assert_eq!(&stat[18..], b"a.txt");
+        assert_eq!(read_all(&mut s, b), b"old");
+        // A save larger than one message, in one transaction.
+        let new: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+        assert_eq!(replace(&mut s, b, &new), None);
+        assert_eq!(read_all(&mut s, b), new);
+        // Renamed and moved by someone else: the grant follows the file.
+        path_op(&mut s, MKDIR, b"/docs");
+        let mut mv = (6u16).to_le_bytes().to_vec();
+        mv.extend_from_slice(b"/a.txt/docs/b.txt");
+        path_op(&mut s, RENAME, &mv);
+        assert_eq!(read_all(&mut s, b), new);
+        // A shorter save truncates.
+        assert_eq!(replace(&mut s, b, b"short"), None);
+        assert_eq!(read_all(&mut s, b), b"short");
+        // Deleted: gone, not some other file.
+        path_op(&mut s, crate::protocol::REMOVE, b"/docs/b.txt");
+        assert_eq!(code(&call(&mut s, b, STAT, &[])), Some(ERR_NOT_FOUND));
+    }
+
+    #[test]
+    fn read_only_grants_cannot_change_anything() {
+        let mut s = service();
+        let b = grant(&mut s, RIGHT_READ, 1, b"/readme.txt");
+        assert_eq!(replace(&mut s, b, b"x"), Some(ERR_DENIED));
+        assert!(read_all(&mut s, b).starts_with(b"Welcome"));
+        let root = grant(&mut s, RIGHT_READ, 1, b"/");
+        assert_eq!(
+            code(&call(&mut s, root, CREATE, &[KIND_FILE, RIGHT_READ, b'n'])),
+            Some(ERR_DENIED)
+        );
+        let mut open = vec![RW];
+        open.extend_from_slice(b"readme.txt");
+        assert_eq!(code(&call(&mut s, root, OPEN, &open)), Some(ERR_DENIED));
+        // Rights other than read or read-write are malformed.
+        for rights in [0, RIGHT_WRITE, 4, 0xff] {
+            let g = call(&mut s, 0, GRANT, &grant_payload(rights, 1, b"/readme.txt"));
+            assert_eq!(code(&g), Some(ERR_MALFORMED), "rights {rights}");
+        }
+    }
+
+    #[test]
+    fn folder_grants_list_open_and_create_below_only() {
+        let mut s = service();
+        path_op(&mut s, MKDIR, b"/proj");
+        path_op(&mut s, MKDIR, b"/proj/src");
+        write_file(&mut s, b"/proj/src/main.rs", b"fn main() {}");
+        write_file(&mut s, b"/secret.txt", b"no");
+        let dir = grant(&mut s, RW, 3, b"/proj");
+        let list = ok(&mut s, dir, LIST_AT, &0u32.to_le_bytes());
+        assert_eq!(u32::from_le_bytes(list[..4].try_into().unwrap()), 1);
+        assert!(list.ends_with(b"src"));
+        let mut open = vec![RIGHT_READ];
+        open.extend_from_slice(b"src/main.rs");
+        let reply = call(&mut s, dir, OPEN, &open);
+        assert_eq!(reply.1, [KIND_FILE]);
+        let file = reply.0.mint.unwrap();
+        assert_eq!(read_all(&mut s, file), b"fn main() {}");
+        // Opened read-only: no write through it, though the folder may.
+        assert_eq!(replace(&mut s, file, b"x"), Some(ERR_DENIED));
+        for bad in [
+            &b"../secret.txt"[..],
+            b"src/../../secret.txt",
+            b"/secret.txt",
+            b"./src",
+            b"src//main.rs",
+            b"",
+            b"src/main.rs/x",
+        ] {
+            let mut p = vec![RIGHT_READ];
+            p.extend_from_slice(bad);
+            let r = call(&mut s, dir, OPEN, &p);
+            assert!(code(&r).is_some() && r.0.mint.is_none(), "{bad:?}");
+        }
+        let reply = call(&mut s, dir, CREATE, &[KIND_FILE, RW, b'n', b'.', b't']);
+        assert_eq!(code(&reply), None);
+        let new = reply.0.mint.unwrap();
+        assert_eq!(replace(&mut s, new, b"made"), None);
+        let mut p = vec![RIGHT_READ];
+        p.extend_from_slice(b"n.t");
+        let again = call(&mut s, dir, OPEN, &p).0.mint.unwrap();
+        assert_eq!(read_all(&mut s, again), b"made");
+        assert_eq!(
+            code(&call(
+                &mut s,
+                dir,
+                CREATE,
+                &[KIND_FILE, RW, b'n', b'.', b't']
+            )),
+            Some(ERR_EXISTS)
+        );
+        assert_eq!(
+            code(&call(&mut s, dir, CREATE, &[KIND_DIR, RW, b'.', b'.'])),
+            Some(ERR_INVALID_NAME)
+        );
+        // A file is not a folder and the other way round.
+        assert_eq!(
+            code(&call(&mut s, file, LIST_AT, &0u32.to_le_bytes())),
+            Some(ERR_NOT_A_DIRECTORY)
+        );
+        assert_eq!(
+            code(&call(&mut s, dir, READ_AT, &0u64.to_le_bytes())),
+            Some(ERR_IS_A_DIRECTORY)
+        );
+    }
+
+    #[test]
+    fn settings_directories_stay_out_of_reach() {
+        let mut s = service();
+        // As the settings service would make them.
+        for p in [
+            &b"/system"[..],
+            b"/system/settings",
+            b"/user",
+            b"/user/settings",
+        ] {
+            s.handle(Access::Settings, MKDIR, p, &mut [0; 64], 1);
+        }
+        let mut conf = 0u64.to_le_bytes().to_vec();
+        conf.extend_from_slice(&26u16.to_le_bytes());
+        conf.extend_from_slice(b"/user/settings/secret.conf");
+        conf.extend_from_slice(b"k=v");
+        s.handle(
+            Access::Settings,
+            crate::protocol::WRITE,
+            &conf,
+            &mut [0; 64],
+            1,
+        );
+        for path in [
+            &b"/user/settings/secret.conf"[..],
+            b"/system/settings",
+            b"/user/../user/settings",
+        ] {
+            for rights in [RIGHT_READ, RW] {
+                let g = call(&mut s, 0, GRANT, &grant_payload(rights, 1, path));
+                assert_eq!(code(&g), Some(ERR_DENIED), "{path:?}");
+                assert_eq!(g.0.mint, None);
+            }
+        }
+        // A folder above them may be granted, but not opened into them or used to block them.
+        let root = grant(&mut s, RW, 1, b"/");
+        let user = grant(&mut s, RW, 1, b"/user");
+        for (dir, rel) in [
+            (root, &b"user/settings/secret.conf"[..]),
+            (root, b"system/settings"),
+            (user, b"settings"),
+        ] {
+            let mut p = vec![RIGHT_READ];
+            p.extend_from_slice(rel);
+            assert_eq!(
+                code(&call(&mut s, dir, OPEN, &p)),
+                Some(ERR_DENIED),
+                "{rel:?}"
+            );
+        }
+        let mut p = vec![RIGHT_READ];
+        p.extend_from_slice(b"user");
+        assert_eq!(code(&call(&mut s, root, OPEN, &p)), None);
+        assert_eq!(
+            code(&call(&mut s, user, CREATE, &[KIND_FILE, RW, b's'])),
+            None
+        );
+        let mut blocked = vec![KIND_FILE, RW];
+        blocked.extend_from_slice(b"settings");
+        assert_eq!(
+            code(&call(&mut s, user, CREATE, &blocked)),
+            Some(ERR_DENIED)
+        );
+        // Before the settings directories exist, neither they nor the ones above can be made
+        // through a grant.
+        let mut fresh = service();
+        let root = grant(&mut fresh, RW, 1, b"/");
+        for name in [&b"system"[..], b"user"] {
+            for kind in [KIND_FILE, KIND_DIR] {
+                let mut p = vec![kind, RW];
+                p.extend_from_slice(name);
+                assert_eq!(
+                    code(&call(&mut fresh, root, CREATE, &p)),
+                    Some(ERR_DENIED),
+                    "{name:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn badges_and_the_powerbox_ops_are_kept_apart() {
+        let mut s = service();
+        let b = grant(&mut s, RW, 5, b"/readme.txt");
+        // A badge reaches no path op and no powerbox op.
+        for op in [crate::protocol::LIST, READ, GRANT, REVOKE, REVOKE_APP] {
+            let r = call(&mut s, b, op, &grant_payload(RW, 5, b"/"));
+            assert_eq!(code(&r), Some(ERR_MALFORMED), "op {op}");
+            assert_eq!(r.0.mint, None);
+        }
+        // The powerbox reaches no object op without a badge.
+        for op in [STAT, READ_AT, REPLACE_BEGIN] {
+            assert!(code(&call(&mut s, 0, op, &[])).is_some(), "op {op}");
+        }
+        // An unknown badge is revoked, not someone else's.
+        assert_eq!(code(&call(&mut s, b + 1, STAT, &[])), Some(ERR_REVOKED));
+        // The powerbox keeps the path ops of an ordinary client, never the settings.
+        assert_eq!(
+            code(&call(
+                &mut s,
+                0,
+                crate::protocol::READ,
+                b"\0\0\0\0\0\0\0\0/readme.txt"
+            )),
+            None
+        );
+        let mut bad = 0u64.to_le_bytes().to_vec();
+        bad.extend_from_slice(b"/system/settings/a");
+        assert_eq!(
+            code(&call(&mut s, 0, crate::protocol::READ, &bad)),
+            Some(ERR_DENIED)
+        );
+    }
+
+    #[test]
+    fn revoking_removes_rows_and_badges_are_never_reused() {
+        let mut s = service();
+        let a1 = grant(&mut s, RW, 1, b"/readme.txt");
+        let a2 = grant(&mut s, RIGHT_READ, 1, b"/");
+        let b1 = grant(&mut s, RIGHT_READ, 2, b"/readme.txt");
+        ok(&mut s, 0, REVOKE, &a1.to_le_bytes());
+        assert_eq!(code(&call(&mut s, a1, STAT, &[])), Some(ERR_REVOKED));
+        assert_eq!(
+            code(&call(&mut s, 0, REVOKE, &a1.to_le_bytes())),
+            Some(ERR_NOT_FOUND)
+        );
+        // What a folder grant opened belongs to the same app.
+        let mut p = vec![RIGHT_READ];
+        p.extend_from_slice(b"readme.txt");
+        let a3 = call(&mut s, a2, OPEN, &p).0.mint.unwrap();
+        assert_eq!(
+            ok(&mut s, 0, REVOKE_APP, &1u64.to_le_bytes()),
+            2u32.to_le_bytes()
+        );
+        for b in [a2, a3] {
+            assert_eq!(code(&call(&mut s, b, STAT, &[])), Some(ERR_REVOKED));
+        }
+        assert_eq!(code(&call(&mut s, b1, STAT, &[])), None);
+        let next = grant(&mut s, RW, 1, b"/readme.txt");
+        assert!(next > a3 && next > b1);
+        assert_eq!(s.grants().len(), 2);
+    }
+
+    #[test]
+    fn grant_table_limits_hold() {
+        let mut s = service();
+        for _ in 0..MAX_GRANTS_PER_APP {
+            grant(&mut s, RIGHT_READ, 1, b"/readme.txt");
+        }
+        let full = call(
+            &mut s,
+            0,
+            GRANT,
+            &grant_payload(RIGHT_READ, 1, b"/readme.txt"),
+        );
+        assert_eq!((code(&full), full.0.mint), (Some(ERR_GRANTS_FULL), None));
+        let root = grant(&mut s, RIGHT_READ, 2, b"/");
+        ok(&mut s, 0, REVOKE_APP, &1u64.to_le_bytes());
+        for app in 3..6 {
+            for _ in 0..MAX_GRANTS_PER_APP {
+                grant(&mut s, RIGHT_READ, app, b"/readme.txt");
+            }
+        }
+        let mut p = vec![RIGHT_READ];
+        p.extend_from_slice(b"readme.txt");
+        // App 2 holds 1, apps 3-5 hold 3072: the table has 1023 rows left.
+        for _ in 0..MAX_GRANTS - 1 - 3 * MAX_GRANTS_PER_APP {
+            assert!(call(&mut s, root, OPEN, &p).0.mint.is_some());
+        }
+        let r = call(&mut s, root, OPEN, &p);
+        assert_eq!((code(&r), r.0.mint), (Some(ERR_GRANTS_FULL), None));
+    }
+
+    #[test]
+    fn saves_are_checked_and_bounded() {
+        let mut s = service();
+        write_file(&mut s, b"/a", b"keep");
+        let a = grant(&mut s, RW, 1, b"/a");
+        // Out of order or with the wrong count: the file is untouched.
+        assert_eq!(
+            code(&call(&mut s, a, REPLACE_CHUNK, b"x")),
+            Some(ERR_REPLACE_STATE)
+        );
+        assert_eq!(
+            code(&call(&mut s, a, REPLACE_COMMIT, &[])),
+            Some(ERR_REPLACE_STATE)
+        );
+        ok(&mut s, a, REPLACE_BEGIN, &4u64.to_le_bytes());
+        ok(&mut s, a, REPLACE_CHUNK, b"abc");
+        assert_eq!(
+            code(&call(&mut s, a, REPLACE_COMMIT, &[])),
+            Some(ERR_REPLACE_STATE)
+        );
+        ok(&mut s, a, REPLACE_BEGIN, &2u64.to_le_bytes());
+        assert_eq!(
+            code(&call(&mut s, a, REPLACE_CHUNK, b"abc")),
+            Some(ERR_REPLACE_STATE)
+        );
+        assert_eq!(
+            code(&call(&mut s, a, REPLACE_COMMIT, &[])),
+            Some(ERR_REPLACE_STATE)
+        );
+        assert_eq!(read_all(&mut s, a), b"keep");
+        // An empty save empties the file.
+        assert_eq!(replace(&mut s, a, b""), None);
+        assert_eq!(read_all(&mut s, a), b"");
+        // Size limits, and the staging budget over all saves.
+        assert_eq!(
+            code(&call(
+                &mut s,
+                a,
+                REPLACE_BEGIN,
+                &(MAX_REPLACE + 1).to_le_bytes()
+            )),
+            Some(ERR_TOO_LARGE)
+        );
+        let b = grant(&mut s, RW, 2, b"/a");
+        let c = grant(&mut s, RW, 3, b"/a");
+        ok(&mut s, a, REPLACE_BEGIN, &MAX_REPLACE.to_le_bytes());
+        ok(&mut s, b, REPLACE_BEGIN, &MAX_REPLACE.to_le_bytes());
+        assert_eq!(
+            code(&call(&mut s, c, REPLACE_BEGIN, &1u64.to_le_bytes())),
+            Some(ERR_BUSY)
+        );
+        // Starting again, revoking and failing give the memory back.
+        ok(&mut s, a, REPLACE_BEGIN, &1u64.to_le_bytes());
+        ok(&mut s, 0, REVOKE, &b.to_le_bytes());
+        ok(&mut s, c, REPLACE_BEGIN, &MAX_REPLACE.to_le_bytes());
+        assert_eq!(
+            code(&call(&mut s, a, REPLACE_CHUNK, b"xy")),
+            Some(ERR_REPLACE_STATE)
+        );
+        assert_eq!(s.grants.staged, MAX_REPLACE as usize);
+        ok(&mut s, 0, REVOKE_APP, &3u64.to_le_bytes());
+        assert_eq!(s.grants.staged, 0);
+    }
+
+    #[test]
+    fn a_full_pool_keeps_the_old_contents() {
+        let mut s = Service::new(256, [3; 32], 1).unwrap();
+        write_file(&mut s, b"/a", b"old");
+        let a = grant(&mut s, RW, 1, b"/a");
+        let big: Vec<u8> = (0..MAX_REPLACE as usize)
+            .map(|i| (i * 7 % 255 + 1) as u8)
+            .collect();
+        assert_eq!(
+            replace(&mut s, a, &big),
+            Some(crate::protocol::ERR_NO_SPACE)
+        );
+        assert_eq!(read_all(&mut s, a), b"old");
+        assert_eq!(s.grants.staged, 0);
+        assert_eq!(replace(&mut s, a, b"new"), None);
+        assert_eq!(read_all(&mut s, a), b"new");
+    }
+
+    /// Random requests on random badges (a seeded fuzz run, printed on failure): nothing
+    /// panics, a capability is minted only for `GRANT`, `OPEN` and `CREATE` that succeeded,
+    /// the staging account matches the rows, and nothing reaches the settings file.
+    #[test]
+    fn random_requests_keep_the_invariants() {
+        let seed = std::env::var("TFS_OBJECTS_SEED")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0x005e_ed0b_1ec7_u64);
+        std::println!("seed {seed} (TFS_OBJECTS_SEED)");
+        let mut x = seed | 1;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut s = service();
+        for p in [&b"/user"[..], b"/user/settings"] {
+            s.handle(Access::Settings, MKDIR, p, &mut [0; 64], 1);
+        }
+        let mut conf = 0u64.to_le_bytes().to_vec();
+        conf.extend_from_slice(&21u16.to_le_bytes());
+        conf.extend_from_slice(b"/user/settings/a.conf");
+        conf.extend_from_slice(b"secret");
+        s.handle(
+            Access::Settings,
+            crate::protocol::WRITE,
+            &conf,
+            &mut [0; 64],
+            1,
+        );
+        path_op(&mut s, MKDIR, b"/d");
+        write_file(&mut s, b"/d/f", b"data");
+        let conf_obj = s
+            .fs()
+            .map(|(fs, vol)| fs.resolve(vol, b"/user/settings/a.conf").unwrap())
+            .unwrap();
+        let names: [&[u8]; 8] = [
+            b"/",
+            b"/d",
+            b"/d/f",
+            b"/user",
+            b"user/settings",
+            b"f",
+            b"d",
+            b"a.conf",
+        ];
+        let ops = [
+            GRANT,
+            REVOKE,
+            REVOKE_APP,
+            STAT,
+            READ_AT,
+            LIST_AT,
+            OPEN,
+            CREATE,
+            REPLACE_BEGIN,
+            REPLACE_CHUNK,
+            REPLACE_COMMIT,
+            0,
+            99,
+        ];
+        let mut badges = vec![0u64];
+        for i in 0..20_000 {
+            let op = ops[rnd() as usize % ops.len()];
+            let badge = match rnd() % 4 {
+                0 => 0,
+                1 => rnd() % 64,
+                _ => badges[rnd() as usize % badges.len()],
+            };
+            let mut payload = Vec::new();
+            match rnd() % 3 {
+                0 => {
+                    for _ in 0..rnd() % 24 {
+                        payload.push(rnd() as u8);
+                    }
+                }
+                _ => {
+                    payload.push([RIGHT_READ, RW, KIND_FILE, KIND_DIR][rnd() as usize % 4]);
+                    if rnd() % 2 == 0 {
+                        payload.push([RIGHT_READ, RW][rnd() as usize % 2]);
+                    } else {
+                        payload.extend_from_slice(&(rnd() % 4).to_le_bytes());
+                    }
+                    payload.extend_from_slice(names[rnd() as usize % names.len()]);
+                }
+            }
+            let (answer, reply) = call(&mut s, badge, op, &payload);
+            if let Some(minted) = answer.mint {
+                assert!(matches!(op, GRANT | OPEN | CREATE), "seed {seed} step {i}");
+                assert_eq!(code(&(answer, reply)), None, "seed {seed} step {i}");
+                let row = &s.grants.rows[&minted];
+                assert_ne!(row.obj, conf_obj, "seed {seed} step {i}: settings granted");
+                badges.push(minted);
+            }
+            let staged: usize = s
+                .grants
+                .rows
+                .values()
+                .filter_map(|g| g.staged.as_ref())
+                .map(|(t, _)| *t as usize)
+                .sum();
+            assert_eq!(staged, s.grants.staged, "seed {seed} step {i}");
+        }
+        // The run reached the object ops, not only the parser's refusals.
+        assert!(
+            badges.len() > 40,
+            "seed {seed}: only {} grants",
+            badges.len()
+        );
+    }
+}
