@@ -19,11 +19,12 @@ erased**. The machine's own disks are never written (below).
    - Linux/macOS: `gunzip -c toren-os-hwtest-x86_64.img.gz | sudo dd of=/dev/sdX bs=4M conv=fsync`
      (`/dev/sdX` is the stick, not your disk: check with `lsblk`), or Etcher.
 3. Turn Secure Boot off in the firmware settings and boot from the stick (the boot menu key is
-   often F12, F11, F8 or Esc). UEFI and legacy BIOS both work.
-4. Plug the stick, keyboard and mouse into ports on the machine itself, not into a USB hub,
-   monitor or dock: hubs are not supported yet. On desktops, use the rear ports wired directly
-   to the chipset or CPU (often the blue USB 3 ones; some boards put their black USB 2 ports
-   behind an internal hub).
+   often F12, F11, F8 or Esc). UEFI and legacy BIOS both work. If the one-time boot menu stops
+   at Limine's "Loading executable" (seen on a Gigabyte X570 board), make the stick the first
+   boot device in the firmware settings instead.
+4. Plug the stick, keyboard and mouse into ports on the machine itself. USB 2.0 hubs work,
+   including the internal ones many desktop boards put behind their USB 2 and front-panel ports;
+   a USB 3 hub, monitor or dock is used only through its USB 2 side.
 5. Pick **Toren OS hardware test**. After a few minutes the summary shows `Result PASS` or
    `FAIL`, and "Log saved: TOREN-LOGS\...". If the screen stops or shows red text before that,
    photograph it. If it stops at USB, try **Toren OS hardware test (USB off)** (no log then).
