@@ -503,13 +503,14 @@ pub fn yield_now() {
     }
 }
 
-/// Första tick då minst `ms` millisekunder har gått, räknat från nu.
+/// The first tick at which at least `ms` milliseconds have passed from now (DOS-010).
 ///
-/// Timern ger ett tick var 10:e ms, och vi vet inte hur långt in i det
-/// nuvarande intervallet vi är. Därför ett tick extra: väntan blir minst `ms`
-/// och högst `ms` + 10 ms (plus tid innan tråden får köra) (DOS-010).
+/// Ticks come from the monotonic clock (DOS-222), so the deadline is rounded up from
+/// the exact time: it lies at least `ms` and less than `ms` + 10 ms away. A sleeper is
+/// woken at the first timer interrupt on any core after that, up to one more timer
+/// period (10 ms) later, plus the time until the thread gets to run.
 pub fn deadline_after_ms(ms: u64) -> u64 {
-    crate::time::ticks() + ms.div_ceil(1000 / crate::time::HZ) + 1
+    crate::time::tick_after_ns(ms.saturating_mul(1_000_000))
 }
 
 /// Sov minst `ms` millisekunder (upplösning 10 ms, se `deadline_after_ms`).

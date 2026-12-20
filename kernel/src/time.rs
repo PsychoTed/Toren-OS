@@ -1,21 +1,26 @@
-//! Tid sedan start, räknad i timeravbrott (100 per sekund).
-
-use core::sync::atomic::{AtomicU64, Ordering};
+//! Time since boot. The monotonic clock (`arch::monotonic_ns`, the calibrated TSC on
+//! x86_64, the generic timer on aarch64) is the only source: no CPU's timer interrupt
+//! has to run for time to pass (DOS-222). Ticks are kept as a coarse unit for
+//! deadlines; the scheduler checks them at every core's timer interrupt.
 
 pub const HZ: u64 = 100;
-static TICKS: AtomicU64 = AtomicU64::new(0);
+/// Length of one tick.
+pub const NS_PER_TICK: u64 = 1_000_000_000 / HZ;
 
-/// Anropas från timeravbrottet.
-pub fn tick() {
-    TICKS.fetch_add(1, Ordering::Relaxed);
+/// Ticks since the monotonic clock started. This used to count the BSP's timer
+/// interrupts, so an interrupts-off section on CPU 0 stopped time for every core and
+/// lost the coalesced interrupts (DOS-222).
+pub fn ticks() -> u64 {
+    crate::arch::monotonic_ns() / NS_PER_TICK
 }
 
-pub fn ticks() -> u64 {
-    TICKS.load(Ordering::Relaxed)
+/// The first tick at which at least `ns` nanoseconds have passed from now.
+pub fn tick_after_ns(ns: u64) -> u64 {
+    crate::arch::monotonic_ns().saturating_add(ns).div_ceil(NS_PER_TICK)
 }
 
 pub fn uptime_ms() -> u64 {
-    ticks() * 1000 / HZ
+    crate::arch::monotonic_ns() / 1_000_000
 }
 
 /// Vänta. Med schemaläggaren kör andra trådar under tiden, annars sover
