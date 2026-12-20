@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Drawing widgets into the window buffer: flat rectangles and text shaped
-//! and rasterized by Cosmic Text with Swash.
+//! and rasterized by Cosmic Text with Swash; canvases rasterized by
+//! tiny-skia (no tiny-skia type leaves this module).
 
+use super::canvas::{Area, Mapping, Paint, Segment, Shape};
 use super::layout::{Placed, Rect, Widget};
 use super::theme::{Palette, Role};
 use super::view::Align;
 use crate::Size;
+use alloc::vec;
 use alloc::vec::Vec;
 use cosmic_text::{Attrs, Buffer, Color, FontSystem, Metrics, Shaping, SwashCache, fontdb};
 
@@ -73,6 +76,20 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Copy `pixels` (`rect.width` per row) into `rect`, clipped to the
+    /// buffer.
+    pub fn blit(&mut self, rect: Rect, pixels: &[[u8; 4]]) {
+        let (x0, y0, x1, y1) = self.rows(rect);
+        let stride = rect.width as usize;
+        for y in y0..y1 {
+            let from = (y - y0) * stride;
+            let Some(source) = pixels.get(from..from + (x1 - x0)) else {
+                return;
+            };
+            self.pixels[y * self.width + x0..y * self.width + x1].copy_from_slice(source);
+        }
+    }
+
     /// Blend a coverage value of `rgb` over the opaque pixel at (x, y).
     fn blend(&mut self, x: i32, y: i32, rgb: [u8; 3], alpha: u8) {
         let (Ok(x), Ok(y)) = (usize::try_from(x), usize::try_from(y)) else {
@@ -121,7 +138,9 @@ impl TextEngine {
         }
     }
 
-    /// Draw one line of `text` inside `rect`, vertically centred.
+    /// Draw one line of `text` inside `rect`, vertically centred, at
+    /// `opacity` (255 opaque).
+    #[allow(clippy::too_many_arguments)]
     fn draw(
         &mut self,
         canvas: &mut Canvas<'_>,
@@ -130,6 +149,7 @@ impl TextEngine {
         metrics: (f32, f32),
         align: Align,
         rgb: [u8; 3],
+        opacity: u8,
     ) {
         let mut buffer = Buffer::new(&mut self.fonts, Metrics::new(metrics.0, metrics.1));
         buffer.set_size(Some(rect.width as f32), Some(rect.height as f32));
@@ -154,7 +174,7 @@ impl TextEngine {
             &mut self.cache,
             Color::rgb(rgb[0], rgb[1], rgb[2]),
             |x, y, w, h, color| {
-                let alpha = color.a();
+                let alpha = ((u16::from(color.a()) * u16::from(opacity) + 127) / 255) as u8;
                 for py in 0..h as i32 {
                     for px in 0..w as i32 {
                         canvas.blend(x0 + x + px, y0 + y + py, rgb, alpha);
@@ -218,10 +238,13 @@ pub(crate) fn widget<M>(
                 metrics,
                 placed.align,
                 palette.color(placed.color),
+                255,
             );
         }
-        Widget::Button { on_press } => {
-            let (face, ink) = match (on_press.is_some(), pressed) {
+        // Ui::paint draws canvases with `canvas`.
+        Widget::Canvas(_) => {}
+        Widget::Button { .. } => {
+            let (face, ink) = match (placed.focusable(), pressed) {
                 (false, _) => (Role::Surface, Role::TextDim),
                 (true, true) => (Role::Accent, Role::Background),
                 (true, false) => (Role::SurfaceRaised, Role::TextBright),
@@ -244,7 +267,219 @@ pub(crate) fn widget<M>(
                 metrics,
                 placed.align,
                 palette.color(ink),
+                255,
             );
         }
     }
+}
+
+/// Paint a canvas: its shapes into a buffer of its own (so nothing draws
+/// outside it), then the focus ring, then the buffer into the window.
+/// `focus` is `None` without keyboard focus, `Some(None)` for the canvas
+/// itself, `Some(Some(id))` for one of its regions.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn canvas<M>(
+    scale: u32,
+    window: &mut Canvas<'_>,
+    text: &mut TextEngine,
+    palette: &Palette,
+    localizer: &toren_i18n::Localizer,
+    placed: &Placed<M>,
+    focus: Option<Option<u32>>,
+) {
+    let Widget::Canvas(canvas) = &placed.widget else {
+        return;
+    };
+    let rect = scaled_rect(placed.rect, scale);
+    let (width, height) = (rect.width as usize, rect.height as usize);
+    let Some(length) = width.checked_mul(height).filter(|n| *n > 0) else {
+        return;
+    };
+    let [r, g, b] = palette.background;
+    let mut pixels = vec![[r, g, b, 255]; length];
+    let local = Rect {
+        x: 0,
+        y: 0,
+        width: rect.width,
+        height: rect.height,
+    };
+    let mapping = Mapping::new(canvas, local);
+    let transform =
+        tiny_skia::Transform::from_row(mapping.sx, 0.0, 0.0, mapping.sy, mapping.ox, mapping.oy);
+    let whole = Area {
+        x: 0.0,
+        y: 0.0,
+        width: canvas.width,
+        height: canvas.height,
+    };
+    if let Some(paint) = canvas.background {
+        let shape = Shape::FillRect(whole, paint);
+        draw_shape(&mut pixels, local, transform, palette, &shape);
+    }
+    // Text in canvas units: the smaller axis scale keeps letters upright
+    // under `Fit::Stretch`.
+    let text_scale = mapping.sx.min(mapping.sy);
+    for shape in &canvas.shapes {
+        if let Shape::Text(area, content, style) = shape {
+            let [r, g, b, a] = style.paint.resolve(palette);
+            let size = style.size * text_scale;
+            // Too small to read, or NaN.
+            if size.is_nan() || size < 1.0 {
+                continue;
+            }
+            let content = content.resolve(localizer);
+            let size_px = Size { width, height };
+            text.draw(
+                &mut Canvas::new(&mut pixels, size_px),
+                mapping.to_pixels(*area, local),
+                &content,
+                (size, size * 1.3),
+                style.align,
+                [r, g, b],
+                a,
+            );
+        } else {
+            draw_shape(&mut pixels, local, transform, palette, shape);
+        }
+    }
+    if let Some(focus) = focus {
+        let ring = match focus.and_then(|id| canvas.find(id)) {
+            Some(region) => mapping.to_pixels(region.area, local),
+            None => local,
+        };
+        let thickness = scaled(2, scale).max(2);
+        Canvas::new(&mut pixels, Size { width, height }).border(ring, thickness, palette.accent);
+    }
+    window.blit(rect, &pixels);
+}
+
+/// Rasterize one shape (not text) into `pixels`, `local` large.
+fn draw_shape(
+    pixels: &mut [[u8; 4]],
+    local: Rect,
+    transform: tiny_skia::Transform,
+    palette: &Palette,
+    shape: &Shape,
+) {
+    let Some(mut pixmap) =
+        tiny_skia::PixmapMut::from_bytes(pixels.as_flattened_mut(), local.width, local.height)
+    else {
+        return;
+    };
+    let paint = |p: &Paint| {
+        let [r, g, b, a] = p.resolve(palette);
+        let mut paint = tiny_skia::Paint::default();
+        paint.set_color_rgba8(r, g, b, a);
+        paint.anti_alias = true;
+        paint
+    };
+    let stroke = |width: f32| tiny_skia::Stroke {
+        width,
+        line_join: tiny_skia::LineJoin::Round,
+        ..tiny_skia::Stroke::default()
+    };
+    let rect = |a: &Area| tiny_skia::Rect::from_xywh(a.x, a.y, a.width, a.height);
+    match shape {
+        Shape::FillRect(area, p) => {
+            if let Some(r) = rect(area) {
+                pixmap.fill_rect(r, &paint(p), transform, None);
+            }
+        }
+        Shape::StrokeRect(area, line, p) => {
+            if let Some(r) = rect(area) {
+                let path = tiny_skia::PathBuilder::from_rect(r);
+                pixmap.stroke_path(&path, &paint(p), &stroke(*line), transform, None);
+            }
+        }
+        Shape::RoundedRect(area, radius, p) => {
+            if let Some(path) = rounded(area, *radius) {
+                let rule = tiny_skia::FillRule::Winding;
+                pixmap.fill_path(&path, &paint(p), rule, transform, None);
+            }
+        }
+        Shape::Line(x1, y1, x2, y2, width, p) => {
+            let mut builder = tiny_skia::PathBuilder::new();
+            builder.move_to(*x1, *y1);
+            builder.line_to(*x2, *y2);
+            if let Some(path) = builder.finish() {
+                pixmap.stroke_path(&path, &paint(p), &stroke(*width), transform, None);
+            }
+        }
+        Shape::Circle(cx, cy, radius, p) => {
+            if let Some(path) = tiny_skia::PathBuilder::from_circle(*cx, *cy, *radius) {
+                let rule = tiny_skia::FillRule::Winding;
+                pixmap.fill_path(&path, &paint(p), rule, transform, None);
+            }
+        }
+        Shape::StrokeCircle(cx, cy, radius, line, p) => {
+            if let Some(path) = tiny_skia::PathBuilder::from_circle(*cx, *cy, *radius) {
+                pixmap.stroke_path(&path, &paint(p), &stroke(*line), transform, None);
+            }
+        }
+        Shape::FillPath(segments, p) => {
+            if let Some(path) = build(&segments.0) {
+                let rule = tiny_skia::FillRule::Winding;
+                pixmap.fill_path(&path, &paint(p), rule, transform, None);
+            }
+        }
+        Shape::StrokePath(segments, line, p) => {
+            if let Some(path) = build(&segments.0) {
+                pixmap.stroke_path(&path, &paint(p), &stroke(*line), transform, None);
+            }
+        }
+        Shape::Image(area, image) => {
+            let data = &image.0;
+            let (Some(source), true) = (
+                tiny_skia::PixmapRef::from_bytes(&data.pixels, data.width, data.height),
+                area.width > 0.0 && area.height > 0.0,
+            ) else {
+                return;
+            };
+            let placed = transform.pre_translate(area.x, area.y).pre_scale(
+                area.width / data.width as f32,
+                area.height / data.height as f32,
+            );
+            let quality = tiny_skia::PixmapPaint {
+                quality: tiny_skia::FilterQuality::Bilinear,
+                ..tiny_skia::PixmapPaint::default()
+            };
+            pixmap.draw_pixmap(0, 0, source, &quality, placed, None);
+        }
+        Shape::Text(..) => {}
+    }
+}
+
+fn build(segments: &[Segment]) -> Option<tiny_skia::Path> {
+    let mut builder = tiny_skia::PathBuilder::new();
+    for segment in segments {
+        match *segment {
+            Segment::Move(x, y) => builder.move_to(x, y),
+            Segment::Line(x, y) => builder.line_to(x, y),
+            Segment::Quad(x1, y1, x, y) => builder.quad_to(x1, y1, x, y),
+            Segment::Cubic(x1, y1, x2, y2, x, y) => builder.cubic_to(x1, y1, x2, y2, x, y),
+            Segment::Close => builder.close(),
+        }
+    }
+    builder.finish()
+}
+
+/// A rectangle with corners rounded by quarter circles (cubic curves).
+fn rounded(area: &Area, radius: f32) -> Option<tiny_skia::Path> {
+    let r = radius.max(0.0).min(area.width / 2.0).min(area.height / 2.0);
+    // The control point distance that makes a cubic close to a quarter circle.
+    let k = r * 0.552_284_7;
+    let (x0, y0) = (area.x, area.y);
+    let (x1, y1) = (area.x + area.width, area.y + area.height);
+    let mut b = tiny_skia::PathBuilder::new();
+    b.move_to(x0 + r, y0);
+    b.line_to(x1 - r, y0);
+    b.cubic_to(x1 - r + k, y0, x1, y0 + r - k, x1, y0 + r);
+    b.line_to(x1, y1 - r);
+    b.cubic_to(x1, y1 - r + k, x1 - r + k, y1, x1 - r, y1);
+    b.line_to(x0 + r, y1);
+    b.cubic_to(x0 + r - k, y1, x0, y1 - r + k, x0, y1 - r);
+    b.line_to(x0, y0 + r);
+    b.cubic_to(x0, y0 + r - k, x0 + r - k, y0, x0 + r, y0);
+    b.close();
+    b.finish()
 }

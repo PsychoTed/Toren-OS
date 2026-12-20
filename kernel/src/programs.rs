@@ -224,6 +224,11 @@ fn start_image(
         let arg = process::map_startup(p, &block)?;
         if grants.iter().any(|g| g.under.is_some() && g.name == DISPLAY_CAP) {
             crate::display::bind(p.id);
+            // A full-screen staging frame on top of the usual limit, sized
+            // from the real screen (GUI-097: 33 MB at 4K, 133 MB at 8K),
+            // so the room left for windows is the same at any resolution.
+            // Set before the program runs.
+            p.raise_page_limit(process::MAX_PAGES_PER_PROCESS.saturating_add(crate::display::frame_pages()));
         }
         // A program given a terminal window's console writes there.
         for grant in grants {
@@ -442,11 +447,19 @@ pub fn test_acpi_server() -> bool {
     };
     let nvs = crate::acpi::take_nvs_snapshot();
     let once = crate::acpi::take_aml_snapshot().is_none() && crate::acpi::take_nvs_snapshot().is_none();
+    let threads = crate::sched::list().len();
+    let kept = crate::selftest::kept_frames();
+    let base = (crate::cap::live_nodes(), crate::cap::live_endpoints(), crate::ipc::live_notifications());
     // Captured: the report would otherwise land in the middle of `selftest --json` output.
     let mut status = None;
     let out = crate::syscall::capture_debug_write(|| {
         status = start_acpi_server_with(module, tables.clone(), nvs.clone(), 0, None).and_then(|p| p.wait(20_000));
     });
+    // DOS-212: `wait` returns once the server's threads have stopped, but its address
+    // space and capabilities go only when the reaper drops the last thread. Wait for that
+    // here, so the teardown cannot land inside the next test's leak check (`ipc_demo`).
+    let torn_down = crate::sched::wait_threads(threads, 3000) && crate::selftest::kept_frames() == kept;
+    let after = (crate::cap::live_nodes(), crate::cap::live_endpoints(), crate::ipc::live_notifications());
     crate::acpi::restore_aml_snapshot(tables.0, tables.1);
     let had_nvs = nvs.is_some();
     if let Some((object, len)) = nvs {
@@ -469,6 +482,10 @@ pub fn test_acpi_server() -> bool {
     if status != Some(process::ExitStatus::Exited(0)) || !once || !reported {
         let out = core::str::from_utf8(&out).unwrap_or("(not UTF-8)").trim_end();
         crate::test::line(format_args!("acpi_server status={status:?} nvs={had_nvs} snapshot_taken_once={once} output={out:?}"));
+        return false;
+    }
+    if !torn_down || after != base {
+        crate::test::line(format_args!("acpi_server fail torn_down={torn_down} objects {base:?} -> {after:?}"));
         return false;
     }
     true
@@ -598,13 +615,15 @@ pub fn start_session(compositor: Target, clients: &[Target], managed: bool) -> R
         let gui_grant = Grant { name: SESSION_GUI_CAP, object: Object::Endpoint(gui), rights: rights::SEND | rights::GRANT, under: None, flags: 0 };
         let reconnect_grant = Grant { name: SESSION_RECONNECT_CAP, object: Object::Endpoint(reconnect), rights: rights::SEND, under: None, flags: 0 };
         // The terminal window runs the same shell as the screen, on its own
-        // pseudo-console; it gets its settings in `start_terminal`.
+        // pseudo-console; it gets its settings in `start_terminal`. Any other
+        // client gets what an app manifest may ask for at most (ADR-0036):
+        // settings read access and the keyboard layout. This path starts
+        // the clients its caller names, with no manifest to read.
         let result = if client.name() == session_launcher::TERMINAL {
             session_launcher::start_terminal(m, crate::arch::keymap().code(), &[gui_grant, reconnect_grant])
-        } else if session_launcher::TOOLKIT_APPS.contains(&client.name()) {
-            session_launcher::start_app(m, &[gui_grant, reconnect_grant])
         } else {
-            start_module(m, "", &[gui_grant, reconnect_grant])
+            let grants = session_launcher::GRANT_SETTINGS_READ | session_launcher::GRANT_KEYMAP;
+            session_launcher::start_app(m, grants, &[gui_grant, reconnect_grant])
         };
         match result {
             Ok(p) => {

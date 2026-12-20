@@ -35,46 +35,63 @@ same API** (not both at once).
 
 ### 1. Programming model: state, messages, view
 
-An app is a value with three parts, in the style of Elm and iced:
+An app is a value with three parts, in the style of Elm and iced. As shipped in `toren_gui::app`
+(the toolkit's rustdoc has the whole app as an example that `cargo test` compiles and runs; when this
+section and the rustdoc differ, the rustdoc is right; `make app-docs` builds it, see
+[apps/README.md](../../apps/README.md) "Documentation"):
 
 ```rust
+use toren_gui::app::{App, Element, Task, Text, Timer, WindowSpec, button, column, grid, label};
+
 struct Calculator { entry: Entry }
 
+#[derive(Clone)]
 enum Msg { Digit(u8), Operator(Op), Equals, Clear }
 
-impl toren_gui::App for Calculator {
+impl App for Calculator {
     type Message = Msg;
 
-    fn title(&self) -> Text { Text::id(msg::TITLE) }
+    fn title(&self) -> Text { Text::id(ids::TITLE) }
 
-    fn update(&mut self, message: Msg) -> Task<Msg> {
+    fn update(&mut self, message: Msg) -> Task {
         self.entry.apply(message);
-        Task::none()
+        Task::None
     }
 
-    fn view(&self) -> Element<'_, Msg> {
-        column![
-            label(self.entry.display()).role(Role::Status),
-            grid(4, KEYS.iter().map(|k| button(k.text()).on_press(k.message()))),
-        ]
-        .padding(Space::M)
-        .into()
+    fn view(&self) -> Element<Msg> {
+        column(vec![
+            label(self.entry.display()).status(),
+            grid(4, KEYS.iter().map(|k| button(k.text()).on_press(k.message())).collect()),
+        ])
+        .padding(8)
     }
+
+    // Optional: window size in logical pixels (section 8), timers, keys.
+    fn window(&self) -> WindowSpec { WindowSpec::new(320, 440).min(240, 320) }
 }
 
-fn main() -> toren_gui::Result {
-    toren_gui::run::<Calculator>(Window::new().min_size(240, 320))
-}
+// In the program's entry point (see apps/calculator/src/main.rs):
+// toren_app::run(start, "calculator", Calculator::default(), &TRANSLATIONS)
 ```
 
 - `view` rebuilds a tree of `Element`s from the state; the toolkit compares it with the previous tree,
   keeps focus, scroll position and text-edit state by **widget identity** (position in the tree, or an
   explicit `.id(..)` where items move), lays out, paints only what changed, and rebuilds the semantic
   tree.
-- Input becomes messages through widgets (`on_press`, `on_input`, `on_toggle`) or through a
-  `subscription` (key shortcuts, timers). `update` is the only place state changes.
-- `Task` is how an app asks for work outside `update`: a timer, a file read through a capability
-  (later), closing the window. Work never blocks the event loop; it ends as a message.
+- Input becomes messages through widgets (`on_press` for the primary button, Enter and Space;
+  `on_secondary_press` for the secondary button, the Menu key and Shift+F10; later `on_input`,
+  `on_toggle`), through `App::key` for keys no widget used, or through **timers**. `update` is the
+  only place state changes.
+- **Timers** are declared like the view: `App::timers` returns the timers the current state needs
+  (`every` for a fixed message, `stopwatch` for a message carrying the time since the timer started,
+  `after` for one delayed message). A timer starts when it first appears in the list and stops when it
+  is left out, so cancelling is a state change; the same id with the same kind and duration keeps
+  running across updates. Late ticks are delivered once, never queued; the clock is the backend's
+  monotonic clock (`clock_get` in Toren). This replaces the `subscription` of the first draft
+  (GUI-087).
+- `Task` is how an app asks for work outside `update`: closing the window, moving keyboard focus
+  (`Task::Focus(id)` to the element with that `.id(..)`, `Task::Unfocus` so that every key reaches
+  `App::key`, GUI-093), a file read through a capability later. Work never blocks the event loop; it ends as a message.
 - Why this model: it fits Rust ownership (no shared mutable widget objects, no callbacks holding
   references into the app), it gives keyboard focus and the semantic tree for free because the toolkit
   owns the tree, it makes golden-image tests deterministic (state in, pixels and tree out), and **Rhai
@@ -83,17 +100,25 @@ fn main() -> toren_gui::Result {
 
 ### 2. What is in the 0.7 API
 
+This table is the **plan** for 0.7. Shipped so far (December 2026): `App` with `title`, `update`,
+`view`, `key`, `timers` and `window`; `column`, `row`, `grid`, `label`, `button` (`on_press`,
+`on_secondary_press`); `canvas` with regions (GUI-086; images are drawn inside a canvas); theme roles;
+Fluent texts; the semantic tree. Everything else here (`text_input`, `checkbox`, `list`, `scroll`,
+`tabs`, a stand-alone `image` widget, `stack`, the wheel) is not built yet. The toolkit's rustdoc lists
+exactly what exists (the "What exists" list in `toren_gui::app`).
+
 | Area | 0.7 contents |
 |---|---|
 | App and window | `App`, `run`, `Window` settings (title, minimum and preferred size, resizable), close request with "keep open" for unsaved work (the close flow of PROPOSAL-GUI-API) |
 | Widgets | `label`, `button`, `text_input` (one line), `checkbox`, `list` with `scroll`, `tabs`, `image`, `canvas` |
 | Layout | `row`, `column`, `grid`, `stack`; padding, spacing, alignment, `fill`/`shrink`/fixed lengths; sizes in logical pixels with a scale factor |
-| Input | logical keys (`Key::Character`, `Key::Named(Enter, Escape, Backspace, arrows, ...)`) with modifiers and the text they produce under the user's keyboard layout; pointer motion, press, release, wheel and leave (protocol 9); focus moves with Tab/Shift+Tab and pointer press |
+| Input | logical keys (`Key::Character`, `Key::Named(Enter, Escape, Backspace, arrows, ...)`) with modifiers and the text they produce under the user's keyboard layout; pointer motion, press, release, wheel and leave (protocol 9) with the button (primary, secondary, middle); focus moves with Tab/Shift+Tab and pointer press |
+| Timers | `App::timers` with `every`, `stopwatch` and `after` (section 1) |
 | Theme | colour **roles** only (`Role::Background`, `Surface`, `Text`, `Accent`, `Danger`, ...) from the ADR-0028 theme record, plus spacing steps and text sizes. Apps never name colour values, except inside `canvas` |
 | Text | Cosmic Text with Swash: shaping, bidirectional text, fallback, selection and editing in `text_input`. Strings come from message IDs (ADR-0006) or are passed as plain text where the content is data (a file name, a number) |
 | Language | `Text::id(..)` with arguments, resolved from the app's `.ftl` files in the user's language (section 6); `locale()` for the current language tag; number formatting per language |
 | Accessibility | every widget has a role, a name and a state (pressed, checked, selected, disabled, value). The tree is built for every frame and can be read in tests. The roles are our own enum, modelled on AccessKit's schema so a later adapter is a mapping, not a redesign |
-| Canvas | an app-drawn area for games and charts: fill and stroke rectangles, paths and text with theme roles or explicit colours, images; pointer events in canvas coordinates. tiny-skia draws it |
+| Canvas | an app-drawn area for games and charts, in **canvas units** the app chooses, scaled to the room it gets (`Fit::Contain` keeps the aspect, `Fit::Stretch` fills): fill and stroke rectangles, rounded rectangles, lines, circles, paths, translated text and images, painted with theme roles (with opacity) or explicit colours; pointer events in canvas units with capture during a drag. **Regions** make a drawing accessible from the start: each region is a semantic node (role such as `Cell`, a translated name that states its state, selected, disabled), the arrow keys move between regions, Enter/Space and the Menu key send its messages, a click does the same, and the toolkit draws the focus ring in the accent role. tiny-skia draws it, behind our own types |
 
 `tabs` is in 0.7 because the notes app needs it and because tab strips need the same keyboard and
 semantic-tree rules as everything else.
@@ -253,7 +278,10 @@ from the start, the app proposes it and the user has the last word.
 * **Logical pixels.** Every size in the API and on the wire is in logical pixels. The compositor
   multiplies by the output's scale (`display.scale`, ADR-0028: `auto` or 100-200 %, sent in every
   `Configure` since protocol 11) and
-  configures the buffer in physical pixels; the toolkit lays out and draws at that scale.
+  configures the buffer in physical pixels; the toolkit lays out and draws at that scale. In the
+  toolkit API everything is logical (`WindowSpec`, layout, `Rect`, `SemanticNode::bounds`) except the
+  window buffer and `Ui::pointer`, which are physical: physical = logical × scale / 100, and
+  `Ui::to_buffer` rounds up so the point lands back in the same logical pixel (GUI-092).
 * **The compositor decides.** It clamps the request to the app's minimum and maximum and to the work
   area (between the desktop's top and bottom rows). A request is a wish, never a command: the
   compositor may give less, and an app that gets a smaller size than it asked for still has to draw.
@@ -308,7 +336,7 @@ from the start, the app proposes it and the user has the last word.
   Toren before the 0.7 release.
 - The diff and identity rules are toolkit code we own and must test well; a wrong identity loses focus
   or text being edited.
-- The compositor needs a per-window size (section 8) before the calculator is usable; PR 441 shipped
-  it in the shared 192 × 80 window with keyboard input only.
+- The compositor needed a per-window size (section 8) before the calculator was usable; PR 441 shipped
+  it in a shared 192 × 80 window, and per-window sizes followed in PR 451.
 - `canvas` with explicit colours is the one place apps can ignore the theme; high-contrast themes rely on
   canvas apps using roles.

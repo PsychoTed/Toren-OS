@@ -416,6 +416,9 @@ fn pci_dma_probe(handle: u64) -> ! {
     }
 }
 
+/// How long `pci-revoke` waits for the kernel test before it gives up.
+const REVOKE_BACKSTOP_NS: u64 = 60_000_000_000;
+
 fn pci_probe(handle: u64, wait_for_revoke: bool) -> ! {
     if wait_for_revoke {
         let (status, inspected) = syscall(SYS_NOTIFY_CREATE, 0, 0, 0);
@@ -453,7 +456,7 @@ fn pci_probe(handle: u64, wait_for_revoke: bool) -> ! {
                     }
                     // Keep the address space and handles alive until the
                     // kernel has inspected both revoked PTEs and the grant.
-                    let deadline = syscall(7, 0, 0, 0).1.saturating_add(5_000_000_000);
+                    let deadline = syscall(7, 0, 0, 0).1.saturating_add(REVOKE_BACKSTOP_NS);
                     if syscall(SYS_NOTIFY_WAIT, inspected, deadline, 0) != (0, 1) {
                         fail(74, b"PCI inspection not acknowledged");
                     }
@@ -463,7 +466,13 @@ fn pci_probe(handle: u64, wait_for_revoke: bool) -> ! {
                 0 => {}
                 _ => fail(69, b"unexpected PCI revoke status"),
             }
-            if syscall(7, 0, 0, 0).1.saturating_sub(start) > 5_000_000_000 {
+            // DOS-218: only a backstop for a kernel test that failed before
+            // revoking. Before it revokes, the kernel waits up to 5 s for a
+            // helper thread on another CPU (`under_alias_contention`), so a
+            // 5 s limit here could expire first on a loaded TCG host: this
+            // process then exited, and its exit, not the revocation under
+            // test, took the grant back. The kernel bounds the real wait.
+            if syscall(7, 0, 0, 0).1.saturating_sub(start) > REVOKE_BACKSTOP_NS {
                 fail(69, b"PCI grant was not revoked");
             }
             syscall(2, 0, 0, 0);

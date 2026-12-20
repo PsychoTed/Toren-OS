@@ -65,6 +65,9 @@ pub enum Named {
     Super,
     CapsLock,
     NumLock,
+    /// The Menu (Application) key: opens a context menu, or does what a
+    /// secondary click does.
+    ContextMenu,
 }
 
 /// A logical key: what the key means under the layout, independent of
@@ -306,6 +309,7 @@ impl Keyboard {
             0x151 => named(Named::PageDown),
             0x152 => named(Named::Insert),
             0x153 => named(Named::Delete),
+            0x15d => named(Named::ContextMenu),
             0x37 => (Key::Character('*'), Location::Keypad),
             0x135 => (Key::Character('/'), Location::Keypad),
             0x4a => (Key::Character('-'), Location::Keypad),
@@ -476,6 +480,7 @@ mod tests {
             (0x3b, Named::F(1)),
             (0x58, Named::F(12)),
             (0x153, Named::Delete),
+            (0x15d, Named::ContextMenu),
         ] {
             let event = press(&mut k, code);
             assert_eq!((event.key, event.text), (Key::Named(name), None));

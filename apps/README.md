@@ -7,13 +7,41 @@ Cargo would turn its `app` feature on for every program that uses
 
 | Crate | What it is |
 | --- | --- |
-| `toren-app` | The Toren backend (ADR-0033 step 5): `toren_app::run(start, name, app, translations)` runs one `App` in one compositor window. It owns the heap (16 MiB), a UI thread with a 1 MiB stack, the window protocol (configure, shared pixel buffers, frame credit, close, reconnect after a compositor restart), keys and pointer, and follows the user's theme and language from the settings service live. |
+| `toren-app` | The Toren backend (ADR-0033 step 5): `toren_app::run(start, name, app, translations)` runs one `App` in one compositor window. It owns the heap (16 MiB), a UI thread with a 1 MiB stack, the window protocol (configure, shared pixel buffers, frame credit, close, reconnect after a compositor restart), keys, pointer buttons and app timers, and follows the user's theme and language from the settings service live. |
 | `calculator` | The first app (step 6): exact decimal arithmetic (16 significant digits, no binary floating point), keyboard and keypad, Fluent texts in `i18n/` (en and sv by hand, de and fr machine-translated). |
 
 Every visible text goes through Fluent (CONTRIBUTING rule 6): `i18n/en.ftl`
 is the source, the build script turns its IDs into Rust constants and
 checks every translation's syntax, and `tools/check-i18n.py` checks that
 `sv`, `de` and `fr` have the same IDs.
+
+## Documentation
+
+The app API is the rustdoc of two crates, built with different settings,
+so one command builds both:
+
+```sh
+make app-docs
+# toolkit: gui/target/doc/toren_gui/app/index.html
+# backend: apps/target/x86_64-unknown-none/doc/toren_app/index.html
+```
+
+That runs these two (one `cargo doc` cannot select both packages: they are
+in different workspaces):
+
+```sh
+# The toolkit: widgets, App, Ui, keys, timers. The `app` feature without
+# the headless default.
+cargo doc --manifest-path gui/Cargo.toml -p toren-gui --no-default-features --features app,bundled-font --no-deps
+# The Toren backend: `toren_app::run`, the program template, the heap.
+# It only exists for the Toren target; a host build shows almost nothing.
+cargo doc --manifest-path apps/Cargo.toml -p toren-app --target x86_64-unknown-none --no-deps
+```
+
+Start with `toren_gui::app` (a whole app as a tested example) and the
+crate page of `toren_app` (every file a new app needs: `Cargo.toml`,
+`build.rs`, `main.rs` with the entry point and the generated message IDs).
+ADR-0033 and [docs/API.md](../docs/API.md) explain the design around it.
 
 ## Build, test, run
 
@@ -22,19 +50,77 @@ cargo test --manifest-path apps/Cargo.toml          # logic and toolkit, on the 
 make iso                                            # builds apps/ with the rest
 make iso APP_FEATURES=calculator/test-trace         # apps print their semantic tree
 python3 apps/check-calculator.py build/toren-x86_64.iso
+python3 tools/check-apps.py                         # manifests and workspace agree
 ```
 
-In Toren: `session --desktop gui-control-server calculator`. The kernel
-gives a toolkit app (`TOOLKIT_APPS` in `kernel/src/session_launcher.rs`) its
-window, the keyboard layout as argument and the read-only `settings-read`
-endpoint.
+## Adding an app
+
+`toren_app`'s crate documentation has the program template (`Cargo.toml`,
+`build.rs`, `main.rs`). An app is registered by its manifest alone (ADR-0036): nothing in the kernel,
+the compositor or `limine.conf` names it. For an app with the ID `echo-grid`:
+
+1. **Crate:** `apps/echo-grid/` with `Cargo.toml` (`name = "echo-grid"`, so the
+   binary is `echo-grid`), `build.rs` and `src/` as in `calculator`, and add
+   `"echo-grid"` to `members` in `apps/Cargo.toml`.
+2. **Texts:** `apps/echo-grid/i18n/en.ftl`, `sv.ftl`, `de.ftl`, `fr.ftl` with the
+   same IDs (`tools/check-i18n.py`), including the menu label, for example
+   `echo-grid-title = Echo Grid`.
+3. **Manifest:** `apps/echo-grid/app.conf`:
+
+   ```
+   # App manifest (ADR-0036): a request, never a grant.
+   id = echo-grid
+   label = echo-grid-title
+   category = Game
+   grants = window settings-read keymap
+   ```
+
+   | Key | Meaning |
+   | --- | --- |
+   | `id` | The folder, crate, binary and boot module: 1–24 of `a-z`, `0-9`, `-`. |
+   | `label` | A message ID in the app's own `i18n/*.ftl`: the Apps menu and dock label. English is required. |
+   | `category` | Optional. Where it shows under Programs, a freedesktop main category: `AudioVideo`, `Development`, `Education`, `Game`, `Graphics`, `Network`, `Office`, `Science`, `Settings`, `System`, `Utility`. Left out, the app is listed under Programs itself. Anything else fails the build. |
+   | `grants` | From a closed list: `window` (required), `settings-read` (theme and language, read only), `keymap` (the keyboard layout as the app's argument; `toren_app::run` expects it). |
+
+   Ask only for what the app uses. Anything else (files, network) is not
+   available to apps yet; asking for it fails the build, and adding a grant
+   kind is a kernel change, not a manifest edit.
+4. **Check:** `python3 tools/check-apps.py`, then `make iso`. The Makefile
+   builds every folder with an `app.conf`, copies it to `/boot/user/<id>` and
+   adds its module to every boot entry; the compositor's build script reads the
+   manifests and puts the app in the Apps menu (Programs, under its category;
+   a category with no app has no heading).
+
+### Run and test it in QEMU
+
+```sh
+make iso APP_FEATURES=echo-grid/test-trace     # if the app has a trace feature
+make run                                       # or boot build/toren-x86_64.iso in QEMU
+```
+
+On the desktop (boot entry "Toren OS (GUI)", or `session --desktop
+gui-control-server` from the shell), open the Apps menu (the Toren button or
+Super) and choose the app under Programs. From the shell, `session --desktop
+gui-control-server echo-grid` starts it as the only client of a session, with
+the same grants. `run echo-grid` would start it without a window: apps need the
+desktop. A QEMU check like `apps/check-calculator.py` can boot the ISO, start
+the app this way and read its semantic tree from the serial log.
+
+Apps are only taken from the repository, at build time: there is no folder on a
+running system to drop an app into. Apps from outside the image wait for
+signed packages and the owner's approval (ADR-0027, ADR-0034).
 
 ## Known limits (next steps)
 
-- The window gets the session's shared size (192 x 80 for `session`), too
-  small for the buttons: a per-window size request (protocol op 31) is next.
-- Not in the Apps menu yet; only one launched app at a time today.
-- The loop polls every 16 ms while idle, like the terminal: a parked
-  `WaitEvent` cannot be woken by the settings watcher.
-- `toren_settings::Language` has only en and sv; de and fr files exist but
-  cannot be selected yet.
+- Window sizes: an app proposes its size in logical pixels with
+  `App::window` (`WindowSpec`, default 600 x 400 width x height); the
+  compositor clamps it and the user can resize, maximize and go fullscreen
+  (ADR-0033 section 8).
+- The Apps menu does not scroll yet: a long Programs group makes it taller.
+- The loop polls every 16 ms while idle, like the terminal (a parked
+  `WaitEvent` cannot be woken by the settings watcher). It wakes earlier
+  for an app's timers (`App::timers`).
+- The mouse wheel reaches the backend but no widget uses it yet.
+- `canvas` brings tiny-skia into every app binary, used or not (about
+  0.6 MB without LTO). Release builds use fat LTO with one codegen unit,
+  which drops unused toolkit code: the calculator is 3.13 MB.

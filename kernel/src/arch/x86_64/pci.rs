@@ -147,6 +147,8 @@ pub enum DriverNote {
     Serving,
     /// A storage driver that found no disk and ended.
     NoDisk,
+    /// A storage driver that listed its disks and ended (the hardware test).
+    Listed,
     /// A storage driver that neither served nor reported "no disk" in time.
     NotReady,
     /// The driver ended with `exit(code)` while it held the function.
@@ -3437,6 +3439,7 @@ pub fn snapshot(visit: &mut dyn FnMut(&FunctionInfo)) -> (usize, bool) {
             }
             (None, Some(DriverNote::StartFailed)) => s::DRIVER_START_FAILED,
             (None, Some(DriverNote::NoDisk)) => s::DRIVER_NO_DISK,
+            (None, Some(DriverNote::Listed)) => s::DRIVER_LISTED,
             (None, Some(DriverNote::NotReady)) => s::DRIVER_NOT_READY,
             (None, Some(DriverNote::Exited(code))) => {
                 detail = u64::from(code);
@@ -4605,6 +4608,15 @@ pub fn test_device_grant() -> bool {
     let Ok(live) = programs::start_pci_module(module, bdf, "pci-revoke") else {
         return false;
     };
+    // The driver waits (with a long backstop) for this test to revoke its
+    // grant. End it if the test returns before it gets that far.
+    struct EndOnReturn(alloc::sync::Arc<crate::process::Process>);
+    impl Drop for EndOnReturn {
+        fn drop(&mut self) {
+            self.0.kill();
+        }
+    }
+    let _end = EndOnReturn(live.clone());
     let bar = FUNCTIONS.lock().iter().find(|entry| entry.config == f.config)
         .and_then(|entry| entry.bars[0]);
     let Some(bar) = bar else { return false };
@@ -4702,6 +4714,8 @@ pub fn test_device_grant() -> bool {
             msix_denied, correct_mapping, leaves_removed, read_before_revoke,
             xhci_master_off, live_revoked, handle_revoked, still_busy, driver_exited, reassigned,
         );
+        // DOS-218: a driver that ended early explains revoked=false.
+        crate::println!("TEST: pci_mmio_lifecycle driver_status={:?}", live.status());
         crate::println!("TEST: pci_mmio_layout msix={:?} bars={:?}", function.msix, function.bars);
     }
     if ok && !test_drain_worker(f, module) {

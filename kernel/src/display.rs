@@ -119,6 +119,14 @@ pub fn info() -> Option<DisplayInfo> {
     state().map(|s| s.info)
 }
 
+/// Pages for one 4-byte-per-pixel frame of the screen, as the compositor
+/// stages it (0 without a screen).
+pub fn frame_pages() -> u64 {
+    info().map_or(0, |i| {
+        (u64::from(i.width) * u64::from(i.height) * 4).div_ceil(PAGE_SIZE)
+    })
+}
+
 /// Is `obj` the screen?
 pub fn is_display(obj: &TryArc<MemObject>) -> bool {
     state().is_some_and(|s| TryArc::ptr_eq(&s.obj, obj))

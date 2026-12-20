@@ -17,6 +17,7 @@ on:
       - "kernel/src/session_launcher.rs"
       - "Makefile"
       - "limine.conf"
+      - "tools/check-apps.py"
       - ".github/workflows/apps.yml"
       - "rust-toolchain.toml"
   pull_request:
@@ -35,6 +36,7 @@ on:
       - "kernel/src/session_launcher.rs"
       - "Makefile"
       - "limine.conf"
+      - "tools/check-apps.py"
       - ".github/workflows/apps.yml"
       - "rust-toolchain.toml"
 
@@ -54,6 +56,11 @@ jobs:
           cargo clippy --locked --manifest-path apps/Cargo.toml --all-targets -- -D warnings
           cargo test --locked --manifest-path apps/Cargo.toml
           python3 -I tools/check-i18n.py .
+          python3 -I tools/check-apps.py .
+      - name: App API documentation (make app-docs, GUI-084)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: make app-docs
       - name: Freestanding ELF checks
         env:
           RUSTFLAGS: "-C relocation-model=static -C link-arg=--image-base=0x400000"
@@ -68,5 +75,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-system-x86 xorriso mtools dosfstools
           make iso APP_FEATURES=calculator/test-trace
+          python3 -I tools/check-apps.py --iso-root build/iso_root .
           python3 apps/check-calculator.py build/toren-x86_64.iso
           python3 apps/check-calculator.py build/toren-x86_64.iso --scale 125

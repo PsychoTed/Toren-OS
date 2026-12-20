@@ -115,45 +115,151 @@ fn overlay_rect(
     (x, y, w, h)
 }
 
-/// Compose the bundled layers into tightly packed BGRA using nearest-neighbor
-/// sampling. Each pixel is visited once per layer, outside the repaint path.
-pub fn compose(theme: &Theme<'_>, width: u32, height: u32, visible: u32, frame: &mut [u8]) {
-    let image = theme.base;
-    let (crop_w, crop_h) = fill_crop(image, width, height);
-    let left = (image.width - crop_w) / 2;
-    let top = (image.height - crop_h) / 2;
-    for (y, row) in (0..height).zip(frame.chunks_exact_mut(width as usize * 4)) {
-        let sy = top + ratio(y, crop_h, height);
-        for (x, pixel) in (0..width).zip(row.as_chunks_mut::<4>().0) {
-            let [r, g, b, _] = image.pixel(left + ratio(x, crop_w, width), sy);
-            *pixel = [b, g, r, 0];
+/// Where the layers land on a `width` x `height` screen: the centred crop
+/// of the base image and the overlay's rectangle. Painting then samples
+/// the decoded images directly, so no full-screen copy of the wallpaper is
+/// ever kept (GUI-097: at 4K and 8K that copy alone is 33 or 133 MB).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Plan {
+    pub width: u32,
+    pub height: u32,
+    left: u32,
+    top: u32,
+    crop: (u32, u32),
+    overlay: Option<(u32, u32, u32, u32)>,
+}
+
+impl Plan {
+    pub fn new(theme: &Theme<'_>, width: u32, height: u32, visible: u32) -> Self {
+        let image = theme.base;
+        let crop = fill_crop(image, width, height);
+        let overlay = theme
+            .overlay
+            .as_ref()
+            .filter(|_| visible != 0)
+            .map(|overlay| overlay_rect(overlay, width, height, visible));
+        Self {
+            width,
+            height,
+            left: (image.width - crop.0) / 2,
+            top: (image.height - crop.1) / 2,
+            crop,
+            overlay,
         }
     }
 
-    if let Some(overlay) = &theme.overlay
-        && visible != 0
-    {
-        let (x, y, w, h) = overlay_rect(overlay, width, height, visible);
-        for row in 0..h {
-            let start = ((y + row) as usize * width as usize + x as usize) * 4;
-            let target = &mut frame[start..][..w as usize * 4];
-            for (column, pixel) in (0..w).zip(target.as_chunks_mut::<4>().0) {
-                let [r, g, b, alpha] = overlay.image.pixel(
-                    ratio(column, overlay.image.width, w),
-                    ratio(row, overlay.image.height, h),
-                );
-                for (dst, src) in pixel[..3].iter_mut().zip([b, g, r]) {
-                    let a = u16::from(alpha);
-                    *dst = ((u16::from(src) * a + u16::from(*dst) * (255 - a) + 127) / 255) as u8;
-                }
+    /// Width of the overlay on screen (0 without one).
+    pub fn overlay_width(&self) -> u32 {
+        self.overlay.map_or(0, |(_, _, w, _)| w)
+    }
+
+    /// The source column of every screen column (`columns.len()` = width)
+    /// and of every overlay column (`overlay.len()` = `overlay_width`),
+    /// computed once so painting does no division per pixel.
+    pub fn columns(&self, theme: &Theme<'_>, columns: &mut [u32], overlay: &mut [u32]) {
+        for (x, column) in (0..self.width).zip(columns) {
+            *column = self.left + ratio(x, self.crop.0, self.width);
+        }
+        if let (Some((_, _, w, _)), Some(layer)) = (self.overlay, &theme.overlay) {
+            for (x, column) in (0..w).zip(overlay) {
+                *column = ratio(x, layer.image.width, w);
             }
         }
+    }
+
+    /// Compose screen row `y` from column `from` on into `out` (tightly
+    /// packed BGRA, `out.len() / 4` pixels), nearest-neighbor sampled.
+    /// `columns` and `overlay` come from [`Plan::columns`].
+    pub fn compose_span(
+        &self,
+        theme: &Theme<'_>,
+        columns: &[u32],
+        overlay: &[u32],
+        y: u32,
+        from: u32,
+        out: &mut [u8],
+    ) {
+        let image = theme.base;
+        let sy = self.top + ratio(y, self.crop.1, self.height);
+        let row = (sy as usize) * image.width as usize;
+        let count = out.len() / 4;
+        let span = &columns[from as usize..][..count];
+        for (pixel, &sx) in out.as_chunks_mut::<4>().0.iter_mut().zip(span) {
+            let start = (row + sx as usize) * 4;
+            let [r, g, b, _] = <[u8; 4]>::try_from(&image.rgba[start..start + 4]).unwrap();
+            *pixel = [b, g, r, 0];
+        }
+        let (Some((ox, oy, w, h)), Some(layer)) = (self.overlay, &theme.overlay) else {
+            return;
+        };
+        if y < oy || y >= oy + h {
+            return;
+        }
+        let source_row = ratio(y - oy, layer.image.height, h);
+        let first = ox.max(from);
+        let last = (ox + w).min(from + count as u32);
+        for x in first..last {
+            let [r, g, b, alpha] = layer.image.pixel(overlay[(x - ox) as usize], source_row);
+            let pixel = &mut out[(x - from) as usize * 4..][..3];
+            for (dst, src) in pixel.iter_mut().zip([b, g, r]) {
+                let a = u16::from(alpha);
+                *dst = ((u16::from(src) * a + u16::from(*dst) * (255 - a) + 127) / 255) as u8;
+            }
+        }
+    }
+}
+
+/// The whole screen at once (tests compare spans against it).
+#[cfg(test)]
+pub fn compose(theme: &Theme<'_>, width: u32, height: u32, visible: u32, frame: &mut [u8]) {
+    let plan = Plan::new(theme, width, height, visible);
+    let mut columns = vec![0; width as usize];
+    let mut overlay = vec![0; plan.overlay_width() as usize];
+    plan.columns(theme, &mut columns, &mut overlay);
+    for (y, row) in (0..height).zip(frame.chunks_exact_mut(width as usize * 4)) {
+        plan.compose_span(theme, &columns, &overlay, y, 0, row);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The former whole-frame algorithm, pixel by pixel: the reference the
+    /// span painter must match exactly.
+    fn reference(theme: &Theme<'_>, width: u32, height: u32, visible: u32, frame: &mut [u8]) {
+        let image = theme.base;
+        let (crop_w, crop_h) = fill_crop(image, width, height);
+        let left = (image.width - crop_w) / 2;
+        let top = (image.height - crop_h) / 2;
+        for (y, row) in (0..height).zip(frame.chunks_exact_mut(width as usize * 4)) {
+            let sy = top + ratio(y, crop_h, height);
+            for (x, pixel) in (0..width).zip(row.as_chunks_mut::<4>().0) {
+                let [r, g, b, _] = image.pixel(left + ratio(x, crop_w, width), sy);
+                *pixel = [b, g, r, 0];
+            }
+        }
+        if let Some(overlay) = &theme.overlay
+            && visible != 0
+        {
+            let (x, y, w, h) = overlay_rect(overlay, width, height, visible);
+            for row in 0..h {
+                let start = ((y + row) as usize * width as usize + x as usize) * 4;
+                let target = &mut frame[start..][..w as usize * 4];
+                for (column, pixel) in (0..w).zip(target.as_chunks_mut::<4>().0) {
+                    let [r, g, b, alpha] = overlay.image.pixel(
+                        ratio(column, overlay.image.width, w),
+                        ratio(row, overlay.image.height, h),
+                    );
+                    for (dst, src) in pixel[..3].iter_mut().zip([b, g, r]) {
+                        let a = u16::from(alpha);
+                        *dst =
+                            ((u16::from(src) * a + u16::from(*dst) * (255 - a) + 127) / 255) as u8;
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn decoded_header_must_describe_complete_bounded_images() {
@@ -231,5 +337,60 @@ mod tests {
         let mut output = [0; 8];
         compose(&theme, 2, 1, 1, &mut output);
         assert_eq!(output, [80, 120, 130, 0, 30, 20, 10, 0]);
+    }
+
+    #[test]
+    fn spans_match_the_whole_screen_at_any_clip() {
+        let base: Vec<u8> = (0..7 * 5 * 4).map(|i| (i * 37 % 251) as u8).collect();
+        let layer: Vec<u8> = (0..3 * 2 * 4).map(|i| (i * 91 % 256) as u8).collect();
+        let theme = Theme {
+            base: Image {
+                width: 7,
+                height: 5,
+                rgba: &base,
+            },
+            overlay: Some(Overlay {
+                image: Image {
+                    width: 3,
+                    height: 2,
+                    rgba: &layer,
+                },
+                anchor: Anchor::BottomRight,
+                scale: 40,
+            }),
+        };
+        let (width, height) = (23, 17);
+        let mut whole = vec![0; width * height * 4];
+        reference(
+            &theme,
+            width as u32,
+            height as u32,
+            height as u32,
+            &mut whole,
+        );
+        let mut spans = vec![0; width * height * 4];
+        compose(
+            &theme,
+            width as u32,
+            height as u32,
+            height as u32,
+            &mut spans,
+        );
+        assert_eq!(spans, whole);
+        let plan = Plan::new(&theme, width as u32, height as u32, height as u32);
+        assert!(plan.overlay_width() > 0);
+        let mut columns = vec![0; width];
+        let mut overlay = vec![0; plan.overlay_width() as usize];
+        plan.columns(&theme, &mut columns, &mut overlay);
+        for from in 0..width {
+            for to in from + 1..=width {
+                for y in 0..height {
+                    let mut out = vec![0xaa; (to - from) * 4];
+                    plan.compose_span(&theme, &columns, &overlay, y as u32, from as u32, &mut out);
+                    let expected = &whole[(y * width + from) * 4..(y * width + to) * 4];
+                    assert_eq!(out, expected, "row {y}, columns {from}..{to}");
+                }
+            }
+        }
     }
 }

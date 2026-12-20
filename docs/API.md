@@ -99,7 +99,8 @@ File service codes: `NOT_FOUND` → `NotFound`, `EXISTS` → `AlreadyExists`, `N
 
 | Call | Backed by | Status |
 |---|---|---|
-| `Instant::now()` | `clock_get` (7) | exists |
+| `Instant::now()` | `clock_get` (7): `Result<u64, Error>`, nanoseconds since boot, monotonic | exists |
+| app timers (game clock, delayed message) | toolkit `App::timers` (`every`, `stopwatch`, `after`) on `clock_get` deadlines | exists (toolkit apps) |
 | fast `Instant::now()` without a syscall | time page / vDSO (ADR-0017 req. 4) | missing (kernel) |
 | `SystemTime::now()` (date and time, UTC) | `wall_clock_get` (34) | partial: seconds since midnight only, no date, RTC time zone unknown |
 | time zone, locale | settings service | missing (service) |
@@ -122,11 +123,12 @@ Designed in [PROPOSAL-GUI-API.md](PROPOSAL-GUI-API.md); summary of what an app t
 
 | Call | Backed by | Status |
 |---|---|---|
-| open window, title, close/configure events | GUI control protocol (`gui/proto`, protocol 2) | exists (prototype toolkit `gui/src/ui.rs`) |
+| open window, title, close/configure events | GUI control protocol (`gui/proto`) | exists: app toolkit `toren_gui::app` (ADR-0033) with the `apps/toren-app` backend; rustdoc with `make app-docs` |
+| app-drawn content (game boards, charts) | toolkit `canvas` with accessible regions (ADR-0033 section 2), CPU rendered with tiny-skia | exists (toolkit apps) |
 | draw into a shared buffer, present | memory objects + protocol | exists |
-| keyboard, pointer, wheel events | delivered by the compositor in the protocol; apps never get the raw `input` capability | exists |
+| keyboard, pointer, wheel events | delivered by the compositor in the protocol; apps never get the raw `input` capability. Toolkit apps get them as widget messages: `on_press` (primary button, Enter, Space) and `on_secondary_press` (secondary button, Menu key, Shift+F10); the wheel has no widget yet | exists |
 | text input / IME, clipboard, drag and drop | compositor services | missing (service) |
-| theme colours | settings service (ADR-0028) | missing (service) |
+| theme colours | settings service (ADR-0028); toolkit `Role` values follow the user's theme live | exists (toolkit apps; read-only `settings-read` grant) |
 | desktop notifications | notification service | missing (service) |
 
 ### Settings
@@ -142,7 +144,7 @@ Designed in [PROPOSAL-GUI-API.md](PROPOSAL-GUI-API.md); summary of what an app t
 
 | Call | Backed by | Status |
 |---|---|---|
-| launch an app from the launcher | session launcher endpoint (ABI.md, app index) | partial: compositor only, terminal only |
+| launch an app from the launcher | session launcher endpoint (ABI.md, module name and grant bits from the app manifest, ADR-0036) | partial: compositor only; apps are registered by `apps/<id>/app.conf` ([apps/README.md](../apps/README.md#adding-an-app)) |
 | power off / restart | `power` (35) | partial: compositor only (by design); apps would ask the session, not the kernel |
 | lock screen, log out | session service | missing (service) |
 
