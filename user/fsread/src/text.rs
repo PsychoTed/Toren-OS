@@ -44,8 +44,12 @@ pub enum Command<'a> {
 
 /// A log file name for `putlog`: 1 to 64 of letters, digits, `.`, `-` and `_`, not starting
 /// with a dot.
+/// At most [`MAX_LOG_NAME`] bytes: the kernel's machine name (two 24-character slugs, a hash)
+/// plus `-YYYYMMDD-HHMMSS.txt` stays under it, and FAT/exFAT long names allow 255.
+pub const MAX_LOG_NAME: usize = 128;
+
 pub fn log_name(name: &str) -> bool {
-    (1..=64).contains(&name.len())
+    (1..=MAX_LOG_NAME).contains(&name.len())
         && !name.starts_with('.')
         && name
             .bytes()
@@ -208,6 +212,16 @@ mod tests {
                 name: "asus-x-1234abcd-20261219-1410.txt"
             })
         );
+        // John's X570 (DOS-215): 72 bytes, over the old 64-byte limit.
+        let gigabyte = "gigabyte-technology-co-ltd-x570-aorus-elite-1a2b3c4d-20261220-111203.txt";
+        assert_eq!(
+            parse(&format!("putlog 7 {gigabyte}")),
+            Some(Command::PutLog {
+                size: 7,
+                name: gigabyte
+            })
+        );
+        assert_eq!(parse(&format!("putlog 7 {}", "a".repeat(129))), None);
         assert_eq!(parse("putlog 12 ../a.txt"), None);
         assert_eq!(parse("putlog 12 a/b.txt"), None);
         assert_eq!(parse("putlog x a.txt"), None);
