@@ -197,10 +197,8 @@ mod target {
         // SAFETY: written before the worker started, read-only since.
         let bytes = unsafe { &(&*ARGS.0.get())[..len] };
         let mut out = Out::new();
-        let code = match core::str::from_utf8(bytes)
-            .ok()
-            .and_then(crate::text::parse)
-        {
+        let args = core::str::from_utf8(bytes).ok();
+        let code = match args.and_then(crate::text::parse) {
             Some(command) => match execute(command, &mut out) {
                 Ok(()) => 0,
                 Err(why) => {
@@ -208,6 +206,16 @@ mod target {
                     1
                 }
             },
+            None if args.is_some_and(|a| a.starts_with("putlog ")) => {
+                // The hardware test's own call: say what was wrong, not the user's usage.
+                let _ = writeln!(
+                    out,
+                    "foreign: putlog: invalid size or log name (1-{} of A-Z a-z 0-9 . - _): {}",
+                    crate::text::MAX_LOG_NAME,
+                    Clean(args.unwrap_or(""), false)
+                );
+                1
+            }
             None => {
                 let _ = writeln!(out, "{USAGE}");
                 1

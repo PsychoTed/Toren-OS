@@ -32,6 +32,18 @@ pub(super) const DISABLE_SLOT: u32 = 10;
 const ADDRESS_DEVICE: u32 = 11;
 /// Linux waits 10 ms after SET_ADDRESS before the next request.
 const SET_ADDRESS_SETTLE_NS: u64 = 10_000_000;
+
+/// Let SET_ADDRESS settle before the next request, as Linux does
+/// (hub_port_init: some devices need it).
+fn settle_set_address() -> Result<(), &'static str> {
+    let settle = libtoren::clock_get()
+        .map_err(|_| "clock")?
+        .saturating_add(SET_ADDRESS_SETTLE_NS);
+    while libtoren::clock_get().map_err(|_| "clock")? < settle {
+        libtoren::yield_now().map_err(|_| "settle yield")?;
+    }
+    Ok(())
+}
 const BLOCK_SET_ADDRESS: u32 = 1 << 9;
 const ADDRESS_TIMEOUT_NS: u64 = 5_000_000_000;
 const ADDRESS_ATTEMPTS: u32 = 3;
@@ -428,8 +440,19 @@ impl Endpoint0 {
             // Linux and Windows order: enable EP0 without SET_ADDRESS, read
             // the descriptor header at address 0, then SET_ADDRESS. Some
             // devices do not answer a SET_ADDRESS that comes first (DOS-164).
-            self.address(io, rings, ports, true, false)
+            // Behind a hub the last attempt uses the old order instead
+            // (SET_ADDRESS first, then the header), as Linux alternates the
+            // two schemes on retries (`use_new_scheme`, DOS-213).
+            let old_scheme =
+                place.depth > 0 && attempt + 1 >= u32::from(crate::hub::ADDRESS_ATTEMPTS);
+            self.address(io, rings, ports, !old_scheme, false)
                 .inspect_err(|_| address_failed = true)?;
+            if old_scheme {
+                report(format_args!(
+                    "xhci-driver: {place} addressing with SET_ADDRESS first\n"
+                ));
+                settle_set_address()?;
+            }
             let mut prefix = [0; 8];
             if self
                 .read_descriptor(
@@ -475,28 +498,24 @@ impl Endpoint0 {
                     return Err("evaluate completion for wrong slot");
                 }
             }
-            // SET_ADDRESS. Address Device reloads EP0 from the input
-            // context: point it at the ring's current enqueue position.
-            dma_write(input + 4, 0b11);
-            dma_write_pair(
-                endpoint + 8,
-                (self.dma + TRANSFER_RING + transfer.index * TRB_SIZE) | u64::from(transfer.cycle),
-            );
-            // CI fixture only (`ep0-wrap-probe` argument, QEMU port 2 holds a
-            // USB stick): one forced SET_ADDRESS timeout exercises the retry.
-            let force_timeout = self.wrap_probe && place == Location::root(2) && attempt == 0;
-            self.address(io, rings, ports, false, force_timeout)
-                .inspect_err(|_| address_failed = true)?;
-            if force_timeout {
-                return Err("forced Address Device timeout did not fail");
-            }
-            // Let SET_ADDRESS settle before the next request, as Linux
-            // does (hub_port_init: some devices need it).
-            let settle = libtoren::clock_get()
-                .map_err(|_| "clock")?
-                .saturating_add(SET_ADDRESS_SETTLE_NS);
-            while libtoren::clock_get().map_err(|_| "clock")? < settle {
-                libtoren::yield_now().map_err(|_| "settle yield")?;
+            if !old_scheme {
+                // SET_ADDRESS. Address Device reloads EP0 from the input
+                // context: point it at the ring's current enqueue position.
+                dma_write(input + 4, 0b11);
+                dma_write_pair(
+                    endpoint + 8,
+                    (self.dma + TRANSFER_RING + transfer.index * TRB_SIZE)
+                        | u64::from(transfer.cycle),
+                );
+                // CI fixture only (`ep0-wrap-probe` argument, QEMU port 2 holds a
+                // USB stick): one forced SET_ADDRESS timeout exercises the retry.
+                let force_timeout = self.wrap_probe && place == Location::root(2) && attempt == 0;
+                self.address(io, rings, ports, false, force_timeout)
+                    .inspect_err(|_| address_failed = true)?;
+                if force_timeout {
+                    return Err("forced Address Device timeout did not fail");
+                }
+                settle_set_address()?;
             }
             // Request a larger buffer than the fixed-length descriptor.
             // The data TRB will report a short packet before status completes.
@@ -883,6 +902,22 @@ impl Endpoint0 {
         // A timed-out command leaves an abort pending: give it its own
         // deadline before Disable Slot, so one silent device does not stop
         // enumeration of the other ports.
+        if address_failed && place.depth > 0 {
+            // What the xHC made of the contexts (DOS-213): slot dwords 0-3
+            // (route, speed, root port, TT, address and slot state) and EP0
+            // dwords 0-1 (state, packet size).
+            let output = self.offset + OUTPUT;
+            let endpoint = output + self.context_size;
+            report(format_args!(
+                "xhci-driver: {place} slot context {:08x} {:08x} {:08x} {:08x} EP0 {:08x} {:08x}\n",
+                dma_read(output),
+                dma_read(output + 4),
+                dma_read(output + 8),
+                dma_read(output + 12),
+                dma_read(endpoint),
+                dma_read(endpoint + 4),
+            ));
+        }
         let end = rings
             .abort_deadline
             .map_or(deadline()?, |abort| abort.max(deadline().unwrap_or(abort)));

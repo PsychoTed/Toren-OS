@@ -167,6 +167,13 @@ impl Endpoint0 {
         {
             return Err("hub context completion for wrong slot");
         }
+        report(format_args!(
+            "xhci-driver: {place} hub slot context {:08x} {:08x} {:08x} {:08x}\n",
+            dma_read(output),
+            dma_read(output + 4),
+            dma_read(output + 8),
+            dma_read(output + 12),
+        ));
 
         // Hubs without power switching accept and ignore PORT_POWER.
         let driven = descriptor.ports.min(MAX_HUB_PORTS);
@@ -301,6 +308,12 @@ pub(in crate::target) fn service(
     let busy = !rings.runtime_command_ready()
         || rings.abort_deadline.is_some()
         || slots.iter().flatten().any(ActiveSlot::repairing);
+    // Only one device at address 0 at a time on this controller.
+    let mut resetting = slots
+        .iter()
+        .flatten()
+        .filter_map(ActiveSlot::hub)
+        .any(Hub::any_in_reset);
     for index in 0..MAX_SLOTS {
         let Some(slot) = slots[index].as_mut() else {
             continue;
@@ -326,7 +339,9 @@ pub(in crate::target) fn service(
             state.changed &= !(1 << port);
             let entry = usize::from(port) - 1;
             let step = match slot.read_port(io, rings, ports, port) {
-                Ok(Some((status, change))) => state.states[entry].observe(status, change, now),
+                Ok(Some((status, change))) => {
+                    state.states[entry].observe(status, change, now, !resetting)
+                }
                 Ok(None) => {
                     report(format_args!(
                         "xhci-driver: {location} hub port {port} request stalled\n"
@@ -348,6 +363,7 @@ pub(in crate::target) fn service(
                     detached |= 1 << port;
                 }
                 Step::Reset => {
+                    resetting = true;
                     state.attempts[entry] = 0;
                     match slot.hub_request(
                         io,
