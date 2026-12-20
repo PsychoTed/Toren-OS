@@ -604,6 +604,45 @@ mod tests {
         DEFAULT.iter().map(|g| g.rows.len() as u32).max().unwrap()
     }
 
+    /// Height of the whole default menu. It grows with every app manifest,
+    /// so no test may assume it fits a fixed screen (GUI-105).
+    fn menu_height() -> u32 {
+        rows() * ROW_HEIGHT
+    }
+
+    /// The lowest button top with room for the whole menu above it.
+    fn lowest_fit() -> u32 {
+        TRUST_MARGIN + menu_height() + PANEL_GAP
+    }
+
+    /// A panel low enough for the whole default menu to open above its
+    /// button: 200 px, or lower once the installed apps need it.
+    fn panel() -> u32 {
+        lowest_fit().max(200)
+    }
+
+    /// An output tall enough for the whole menu below the docked button.
+    fn tall() -> u32 {
+        (Menu::BUTTON.1 + ROW_HEIGHT + PANEL_GAP + menu_height()).max(480)
+    }
+
+    /// The row of the built-in terminal in the Programs group.
+    fn terminal_row() -> u32 {
+        DEFAULT[0]
+            .rows
+            .iter()
+            .position(|row| {
+                matches!(
+                    row,
+                    Row::Entry {
+                        target: Target::App("terminal"),
+                        ..
+                    }
+                )
+            })
+            .unwrap() as u32
+    }
+
     fn output(panel_y: u32) -> Output {
         // The space below a button ends at the bottom of the output.
         Output {
@@ -620,10 +659,10 @@ mod tests {
     #[test]
     fn the_docked_button_opens_the_menu_below_itself() {
         let menu = Menu::new(true);
-        let rect = menu.menu_rect(Menu::BUTTON, output(480));
+        let rect = menu.menu_rect(Menu::BUTTON, output(tall()));
         assert_eq!(
             rect,
-            Rect(8, 8 + ROW_HEIGHT + PANEL_GAP, WIDTH, rows() * ROW_HEIGHT)
+            Rect(8, 8 + ROW_HEIGHT + PANEL_GAP, WIDTH, menu_height())
         );
         assert!(rect.intersect(Menu::BUTTON).is_none());
     }
@@ -669,33 +708,45 @@ mod tests {
     #[test]
     fn menu_follows_a_floating_button_and_stays_on_the_output() {
         let menu = Menu::new(true);
-        let rows = ROW_HEIGHT * rows();
+        let rows = menu_height();
+        let lowest = lowest_fit();
+        // Room below every button tested here, however many apps there are.
+        let screen = output((lowest + ROW_HEIGHT + PANEL_GAP + rows).max(456));
         // Room above: open above with the same gap as on the panel.
-        let button = Rect(300, 200, TASK - 1, ROW_HEIGHT);
+        let y = panel();
+        let button = Rect(300, y, TASK - 1, ROW_HEIGHT);
         assert_eq!(
-            menu.menu_rect(button, output(456)),
-            Rect(300, 200 - PANEL_GAP - rows, WIDTH, rows)
+            menu.menu_rect(button, screen),
+            Rect(300, y - PANEL_GAP - rows, WIDTH, rows)
+        );
+        // Just enough room above: the menu touches the trusted margin.
+        let button = Rect(300, lowest, TASK - 1, ROW_HEIGHT);
+        assert_eq!(
+            menu.menu_rect(button, screen),
+            Rect(300, TRUST_MARGIN, WIDTH, rows)
         );
         // Near the top: open below instead of into the trusted margin.
         let button = Rect(300, 8, TASK - 1, ROW_HEIGHT);
-        let below = menu.menu_rect(button, output(456));
+        let below = menu.menu_rect(button, screen);
         assert_eq!(below, Rect(300, 8 + ROW_HEIGHT + PANEL_GAP, WIDTH, rows));
         assert!(below.intersect(button).is_none());
-        // A menu above may not reach into the trusted margin either.
-        let barred = output(456);
-        let button = Rect(300, 80, TASK - 1, ROW_HEIGHT);
-        assert_eq!(
-            menu.menu_rect(button, barred).1,
-            80 + ROW_HEIGHT + PANEL_GAP
-        );
+        // A menu above may not reach into the trusted margin either, not
+        // even by one pixel.
+        for y in [80, lowest - 1] {
+            let button = Rect(300, y, TASK - 1, ROW_HEIGHT);
+            assert_eq!(
+                menu.menu_rect(button, screen),
+                Rect(300, y + ROW_HEIGHT + PANEL_GAP, WIDTH, rows)
+            );
+        }
         // At the right edge the menu shifts left instead of leaving the output.
-        let button = Rect(640 - 71, 200, 71, ROW_HEIGHT);
-        assert_eq!(menu.menu_rect(button, output(456)).0, 640 - WIDTH);
+        let button = Rect(640 - 71, y, 71, ROW_HEIGHT);
+        assert_eq!(menu.menu_rect(button, screen).0, 640 - WIDTH);
     }
 
     #[test]
     fn double_click_on_either_power_action_cannot_confirm_it() {
-        let panel = 200;
+        let panel = panel();
         let open_power = |menu: &mut Menu| {
             menu.visible = true;
             let Rect(x, y, _, _) = menu.menu_rect(bottom_button(panel), output(panel));
@@ -853,13 +904,15 @@ mod tests {
 
     #[test]
     fn menu_leaves_a_gap_before_the_apps_button() {
-        let Rect(_, top, _, height) = Menu::default().menu_rect(bottom_button(200), output(200));
-        assert_eq!(height, rows() * ROW_HEIGHT);
-        assert_eq!(top + height, 196);
+        let panel = panel();
+        let Rect(_, top, _, height) =
+            Menu::default().menu_rect(bottom_button(panel), output(panel));
+        assert_eq!(height, menu_height());
+        assert_eq!(top + height, panel - PANEL_GAP);
         assert!(
             Menu::default()
-                .menu_rect(bottom_button(200), output(200))
-                .intersect(bottom_button(200))
+                .menu_rect(bottom_button(panel), output(panel))
+                .intersect(bottom_button(panel))
                 .is_none()
         );
     }
@@ -910,38 +963,39 @@ mod tests {
     #[test]
     fn click_requires_release_on_the_same_menu_entry() {
         let mut menu = Menu::default();
-        let button = Point(TASK + 2, 201);
-        // The Terminal entry: the last row of Programs, in the right pane.
-        let menu_top = 196 - rows() * ROW_HEIGHT;
-        let terminal = DEFAULT[0].rows.len() as u32 - 1;
+        let panel = panel();
+        let button = Point(TASK + 2, panel + 1);
+        // The Terminal entry of Programs, in the right pane.
+        let menu_top = panel - PANEL_GAP - menu_height();
+        let terminal = terminal_row();
         let app = Point(
             TASK + GROUPS_WIDTH + 2,
             menu_top + terminal * ROW_HEIGHT + 2,
         );
         assert_eq!(
-            menu.pointer(button, bottom_button(200), output(200), true),
+            menu.pointer(button, bottom_button(panel), output(panel), true),
             (true, None)
         );
         assert_eq!(
-            menu.pointer(button, bottom_button(200), output(200), false),
-            (true, None)
-        );
-        assert!(menu.visible);
-        assert_eq!(
-            menu.pointer(app, bottom_button(200), output(200), true),
-            (true, None)
-        );
-        assert_eq!(
-            menu.pointer(Point(0, 0), bottom_button(200), output(200), false),
+            menu.pointer(button, bottom_button(panel), output(panel), false),
             (true, None)
         );
         assert!(menu.visible);
         assert_eq!(
-            menu.pointer(app, bottom_button(200), output(200), true),
+            menu.pointer(app, bottom_button(panel), output(panel), true),
             (true, None)
         );
         assert_eq!(
-            menu.pointer(app, bottom_button(200), output(200), false),
+            menu.pointer(Point(0, 0), bottom_button(panel), output(panel), false),
+            (true, None)
+        );
+        assert!(menu.visible);
+        assert_eq!(
+            menu.pointer(app, bottom_button(panel), output(panel), true),
+            (true, None)
+        );
+        assert_eq!(
+            menu.pointer(app, bottom_button(panel), output(panel), false),
             (
                 true,
                 Some(MenuAction::Launch {
@@ -1114,8 +1168,9 @@ mod tests {
     #[test]
     fn the_default_menu_scrolls_only_when_it_does_not_fit() {
         let menu = Menu::new(true);
-        let output = output(480);
+        let output = output(tall());
         let rect = menu.menu_rect(Menu::BUTTON, output);
+        assert_eq!(rect.3, menu_height());
         assert_eq!(menu.scroll_thumb(rect), None);
         // A top button on a screen too short for the menu: below, clipped.
         let short = Output {

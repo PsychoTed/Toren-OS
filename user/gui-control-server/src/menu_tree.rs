@@ -460,15 +460,27 @@ mod tests {
         }));
         for group in DEFAULT {
             for row in group.rows {
-                if let Row::Entry {
-                    target: Target::App(id) | Target::Place(id) | Target::Settings(id),
-                    ..
-                } = row
-                {
-                    assert!(
-                        id.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'),
+                match row {
+                    // App IDs follow the manifest rule (ADR-0036, build.rs),
+                    // which allows digits.
+                    Row::Entry {
+                        target: Target::App(id),
+                        ..
+                    } => assert!(
+                        !id.is_empty()
+                            && id.bytes().all(|b| {
+                                b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'
+                            }),
                         "{id} is not a plain ID"
-                    );
+                    ),
+                    Row::Entry {
+                        target: Target::Place(id) | Target::Settings(id),
+                        ..
+                    } => assert!(
+                        !id.is_empty() && id.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'),
+                        "{id} is not a plain ID"
+                    ),
+                    _ => {}
                 }
             }
         }
