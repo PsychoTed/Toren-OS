@@ -3,9 +3,12 @@
 //! children across the cross axis; along the main axis a child takes its
 //! natural size, a fixed size, or a share of what is left (`Fill`).
 
+use super::canvas::Canvas;
 use super::text::Text;
 use super::theme::Role;
 use super::view::{Align, Element, Kind, Length, SemanticRole, TextSize};
+use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 /// A rectangle in **logical pixels** (ADR-0033 section 8): what a widget
@@ -66,9 +69,10 @@ pub(crate) enum Widget<M> {
         on_press: Option<M>,
         on_secondary: Option<M>,
     },
+    Canvas(Box<Canvas<M>>),
 }
 
-/// One placed label or button.
+/// One placed label, button or canvas.
 #[derive(Debug)]
 pub(crate) struct Placed<M> {
     pub key: WidgetKey,
@@ -83,16 +87,21 @@ pub(crate) struct Placed<M> {
 
 impl<M> Placed<M> {
     pub fn focusable(&self) -> bool {
-        matches!(
-            self.widget,
+        match &self.widget {
             Widget::Button {
-                on_press: Some(_),
-                ..
-            } | Widget::Button {
-                on_secondary: Some(_),
-                ..
-            }
-        )
+                on_press,
+                on_secondary,
+            } => on_press.is_some() || on_secondary.is_some(),
+            Widget::Canvas(canvas) => canvas.interactive(),
+            Widget::Label { .. } => false,
+        }
+    }
+
+    pub fn canvas(&self) -> Option<&Canvas<M>> {
+        match &self.widget {
+            Widget::Canvas(canvas) => Some(canvas),
+            _ => None,
+        }
     }
 }
 
@@ -111,6 +120,16 @@ fn natural<M>(element: &Element<M>, vertical: bool) -> u32 {
             } else {
                 0
             }
+        }
+        Kind::Canvas(canvas) => {
+            let units = if vertical {
+                canvas.height
+            } else {
+                canvas.width
+            };
+            // Whole logical pixels, rounded up; NaN and huge values clamp.
+            let pixels = units as u32;
+            pixels.saturating_add(u32::from((pixels as f32) < units))
         }
         Kind::Column(c) => {
             let gaps = c
@@ -286,6 +305,19 @@ fn place_into<M>(element: Element<M>, rect: Rect, path: &mut Vec<u16>, out: &mut
             size: element.size,
             color: element.color,
             padding: element.padding,
+        }),
+        Kind::Canvas(canvas) => out.push(Placed {
+            key,
+            rect: inner,
+            text: canvas
+                .name
+                .clone()
+                .unwrap_or_else(|| Text::data(String::new())),
+            widget: Widget::Canvas(canvas),
+            align: element.align,
+            size: element.size,
+            color: element.color,
+            padding: 0,
         }),
         Kind::Button {
             text,

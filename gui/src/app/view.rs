@@ -3,8 +3,10 @@
 //! cheap; the toolkit lays it out, paints it and keeps focus across
 //! rebuilds by widget identity.
 
+use super::canvas::Canvas;
 use super::text::Text;
 use super::theme::Role;
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 /// How much space an element takes along its container's main axis.
@@ -62,6 +64,12 @@ pub enum SemanticRole {
     Status,
     Button,
     Group,
+    /// An app-drawn area ([`canvas`](super::canvas)); its regions follow it.
+    Canvas,
+    /// One cell of a board or table drawn on a canvas.
+    Cell,
+    /// A picture.
+    Image,
 }
 
 #[derive(Debug)]
@@ -87,6 +95,7 @@ pub(crate) enum Kind<M> {
         on_press: Option<M>,
         on_secondary: Option<M>,
     },
+    Canvas(Box<Canvas<M>>),
 }
 
 /// One node of a view.
@@ -230,6 +239,15 @@ pub fn grid<M>(columns: u32, children: Vec<Element<M>>) -> Element<M> {
         },
         Length::Fill,
     )
+}
+
+impl<M> From<Canvas<M>> for Element<M> {
+    /// A canvas as an element: it fills the room it gets (like a grid);
+    /// give it an [`id`](Element::id) so [`Task::Focus`](super::Task::Focus)
+    /// can move focus to it.
+    fn from(canvas: Canvas<M>) -> Self {
+        Element::new(Kind::Canvas(Box::new(canvas)), Length::Fill)
+    }
 }
 
 pub fn label<M>(text: Text) -> Element<M> {

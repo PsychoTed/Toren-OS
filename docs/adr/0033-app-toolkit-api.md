@@ -102,9 +102,10 @@ impl App for Calculator {
 
 This table is the **plan** for 0.7. Shipped so far (December 2026): `App` with `title`, `update`,
 `view`, `key`, `timers` and `window`; `column`, `row`, `grid`, `label`, `button` (`on_press`,
-`on_secondary_press`); theme roles; Fluent texts; the semantic tree. Everything else here (`text_input`,
-`checkbox`, `list`, `scroll`, `tabs`, `image`, `canvas`, `stack`, the wheel) is not built yet. The
-toolkit's rustdoc lists exactly what exists.
+`on_secondary_press`); `canvas` with regions (GUI-086; images are drawn inside a canvas); theme roles;
+Fluent texts; the semantic tree. Everything else here (`text_input`, `checkbox`, `list`, `scroll`,
+`tabs`, a stand-alone `image` widget, `stack`, the wheel) is not built yet. The toolkit's rustdoc lists
+exactly what exists (the "What exists" list in `toren_gui::app`).
 
 | Area | 0.7 contents |
 |---|---|
@@ -117,7 +118,7 @@ toolkit's rustdoc lists exactly what exists.
 | Text | Cosmic Text with Swash: shaping, bidirectional text, fallback, selection and editing in `text_input`. Strings come from message IDs (ADR-0006) or are passed as plain text where the content is data (a file name, a number) |
 | Language | `Text::id(..)` with arguments, resolved from the app's `.ftl` files in the user's language (section 6); `locale()` for the current language tag; number formatting per language |
 | Accessibility | every widget has a role, a name and a state (pressed, checked, selected, disabled, value). The tree is built for every frame and can be read in tests. The roles are our own enum, modelled on AccessKit's schema so a later adapter is a mapping, not a redesign |
-| Canvas | an app-drawn area for games and charts: fill and stroke rectangles, paths and text with theme roles or explicit colours, images; pointer events in canvas coordinates. tiny-skia draws it |
+| Canvas | an app-drawn area for games and charts, in **canvas units** the app chooses, scaled to the room it gets (`Fit::Contain` keeps the aspect, `Fit::Stretch` fills): fill and stroke rectangles, rounded rectangles, lines, circles, paths, translated text and images, painted with theme roles (with opacity) or explicit colours; pointer events in canvas units with capture during a drag. **Regions** make a drawing accessible from the start: each region is a semantic node (role such as `Cell`, a translated name that states its state, selected, disabled), the arrow keys move between regions, Enter/Space and the Menu key send its messages, a click does the same, and the toolkit draws the focus ring in the accent role. tiny-skia draws it, behind our own types |
 
 `tabs` is in 0.7 because the notes app needs it and because tab strips need the same keyboard and
 semantic-tree rules as everything else.
