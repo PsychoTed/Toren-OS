@@ -107,7 +107,7 @@
 //! - layout: [`column()`], [`row()`], [`grid()`]; [`Length`], padding, spacing,
 //!   [`Align`];
 //! - widgets: [`label`] (with [`TextSize`], a colour [`Role`], `.status()`),
-//!   [`button`] (primary and secondary press), [`canvas`] (an app-drawn area
+//!   [`button`] (primary and secondary press), [`checkbox`], [`canvas`] (an app-drawn area
 //!   with [`region`]s for keyboard and screen reader; images are drawn
 //!   inside a canvas with [`Image`]);
 //! - input: keys through widgets and [`App::key`], pointer through widgets
@@ -115,7 +115,7 @@
 //! - the semantic tree ([`Ui::semantics`]), Fluent texts ([`Text`]), theme
 //!   roles ([`Palette`]), logical pixels and output scale.
 //!
-//! Not yet: text input, checkbox, list and scroll, tabs, the wheel.
+//! Not yet: text input, list and scroll, tabs, the wheel.
 //!
 //! # Units
 //!
@@ -143,7 +143,9 @@ pub use toren_i18n::MsgId;
 pub mod scancode;
 pub use timer::{MIN_PERIOD, Timer, after, every, stopwatch};
 pub use toren_keymap::{Key, KeyEvent, Layout, Modifiers, Named};
-pub use view::{Align, Element, Length, SemanticRole, TextSize, button, column, grid, label, row};
+pub use view::{
+    Align, Element, Length, SemanticRole, TextSize, button, checkbox, column, grid, label, row,
+};
 
 use crate::Size;
 use alloc::string::String;
@@ -308,6 +310,8 @@ pub struct SemanticNode {
     pub disabled: bool,
     /// The current choice among its siblings ([`Region::selected`]).
     pub selected: bool,
+    /// A [`checkbox`]'s state; `None` for everything else.
+    pub checked: Option<bool>,
     /// Where it is, in logical pixels (see [`Rect`]). At a scale other than
     /// 100 % the buffer is larger; use [`Ui::to_buffer`] before passing a
     /// point to [`Ui::pointer`].
@@ -1106,16 +1110,24 @@ impl<A: App> Ui<A> {
             focused: false,
             disabled: false,
             selected: false,
+            checked: None,
             bounds: self.logical(),
         });
         for (p, text) in self.placed.iter().zip(&self.texts) {
             let focused = self.focus.as_ref() == Some(&p.key);
-            let (role, disabled, selected) = match &p.widget {
-                Widget::Label { role } => (*role, false, false),
-                Widget::Button { selected, .. } => {
-                    (SemanticRole::Button, !p.focusable(), *selected)
+            let (role, disabled, selected, checked) = match &p.widget {
+                Widget::Label { role } => (*role, false, false, None),
+                Widget::Button {
+                    selected, checked, ..
+                } => {
+                    let role = if checked.is_some() {
+                        SemanticRole::CheckBox
+                    } else {
+                        SemanticRole::Button
+                    };
+                    (role, !p.focusable(), *selected, *checked)
                 }
-                Widget::Canvas(_) => (SemanticRole::Canvas, false, false),
+                Widget::Canvas(_) => (SemanticRole::Canvas, false, false, None),
             };
             nodes.push(SemanticNode {
                 role,
@@ -1123,6 +1135,7 @@ impl<A: App> Ui<A> {
                 focused: focused && self.region.is_none(),
                 disabled,
                 selected,
+                checked,
                 bounds: p.rect,
             });
             if let Widget::Canvas(canvas) = &p.widget {
@@ -1134,6 +1147,7 @@ impl<A: App> Ui<A> {
                         focused: focused && self.region == Some(region.id),
                         disabled: region.disabled,
                         selected: region.selected,
+                        checked: None,
                         bounds: mapping.to_pixels(region.area, p.rect),
                     });
                 }
