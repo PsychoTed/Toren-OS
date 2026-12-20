@@ -76,18 +76,23 @@ impl App for Calculator {
 
 - `view` rebuilds a tree of `Element`s from the state; the toolkit compares it with the previous tree,
   keeps focus, scroll position and text-edit state by **widget identity** (position in the tree, or an
-  explicit `.id(..)` where items move), lays out, paints only what changed, and rebuilds the semantic
-  tree.
+  explicit `.id(..)` where items move), lays out, paints, and rebuilds the semantic tree. *Today it
+  repaints the whole window each frame* (about 2.4 ms for a 480 × 440 game canvas in a host release
+  build, GUI-113); painting only what changed waits until a measurement on hardware asks for it.
 - Input becomes messages through widgets (`on_press` for the primary button, Enter and Space;
   `on_secondary_press` for the secondary button, the Menu key and Shift+F10; later `on_input`,
-  `on_toggle`), through `App::key` for keys no widget used, or through **timers**. `update` is the
-  only place state changes.
+  `on_toggle`), through `App::key` for keys no widget used (presses and repeats) and
+  `App::key_release` for their releases (a release goes where its press went; on focus loss or input
+  reset the toolkit releases every key the app holds, GUI-116), through `App::activity` when the
+  window gains or loses focus or is minimized or restored (protocol 13, GUI-112), or through
+  **timers**. `update` is the only place state changes.
 - **Timers** are declared like the view: `App::timers` returns the timers the current state needs
   (`every` for a fixed message, `stopwatch` for a message carrying the time since the timer started,
   `after` for one delayed message). A timer starts when it first appears in the list and stops when it
   is left out, so cancelling is a state change; the same id with the same kind and duration keeps
   running across updates. Late ticks are delivered once, never queued; the clock is the backend's
-  monotonic clock (`clock_get` in Toren). This replaces the `subscription` of the first draft
+  monotonic clock (`clock_get` in Toren). A timer starts at the last clock reading, or at the first one
+  if it appears before any (a headless test ticks once at its origin first, GUI-117). This replaces the `subscription` of the first draft
   (GUI-087).
 - `Task` is how an app asks for work outside `update`: closing the window, moving keyboard focus
   (`Task::Focus(id)` to the element with that `.id(..)`, `Task::Unfocus` so that every key reaches
@@ -101,7 +106,7 @@ impl App for Calculator {
 ### 2. What is in the 0.7 API
 
 This table is the **plan** for 0.7. Shipped so far (December 2026): `App` with `title`, `update`,
-`view`, `key`, `timers` and `window`; `column`, `row`, `grid`, `label`, `button` (`on_press`,
+`view`, `key`, `key_release`, `activity`, `timers` and `window`; `column`, `row`, `grid`, `label`, `button` (`on_press`,
 `on_secondary_press`); `canvas` with regions (GUI-086; images are drawn inside a canvas); theme roles;
 Fluent texts; the semantic tree. Everything else here (`text_input`, `checkbox`, `list`, `scroll`,
 `tabs`, a stand-alone `image` widget, `stack`, the wheel) is not built yet. The toolkit's rustdoc lists

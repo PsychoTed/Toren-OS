@@ -206,7 +206,47 @@ pub trait App {
     /// button again instead of reaching this method. An app that wants
     /// Enter or Space for itself after a click (a game's board) returns
     /// [`Task::Focus`] or [`Task::Unfocus`] from `update`.
+    ///
+    /// Only presses come here (`pressed` is always true). A key held
+    /// down repeats as more presses, about every 90 ms after half a
+    /// second. An app that needs to know when a key goes up (a game's
+    /// held arrow) also implements [`App::key_release`].
     fn key(&self, _event: &KeyEvent) -> Option<Self::Message> {
+        None
+    }
+
+    /// A key went up whose press came to [`App::key`]. The default does
+    /// nothing, so apps that only react to presses never see releases.
+    ///
+    /// Every press that reached [`App::key`] gets exactly one release
+    /// here (`pressed` false, no `text`), even if a widget took focus
+    /// meanwhile; repeats do not add releases. A key whose press a widget
+    /// or the toolkit used (Tab, Enter on a focused button) has no release
+    /// here. When the window loses focus, or its input is reset (a full
+    /// queue, a compositor restart), the toolkit sends the releases itself,
+    /// so a held key never sticks.
+    ///
+    /// ```
+    /// # use toren_gui::app::{App, Element, Key, KeyEvent, Named, Task, Text, label};
+    /// # struct Game { left: bool }
+    /// #[derive(Clone)]
+    /// enum Msg { Left(bool) }
+    /// # impl App for Game {
+    /// # type Message = Msg;
+    /// # fn title(&self) -> Text { Text::data("Game") } // i18n: data (example)
+    /// # fn update(&mut self, Msg::Left(down): Msg) -> Task { self.left = down; Task::None }
+    /// # fn view(&self) -> Element<Msg> { label(Text::data("")) } // i18n: data (example)
+    /// // Held from the press until the release; repeats change nothing.
+    /// fn key(&self, event: &KeyEvent) -> Option<Msg> {
+    ///     (event.key == Key::Named(Named::ArrowLeft)).then_some(Msg::Left(true))
+    /// }
+    ///
+    /// fn key_release(&self, event: &KeyEvent) -> Option<Msg> {
+    ///     (event.key == Key::Named(Named::ArrowLeft)).then_some(Msg::Left(false))
+    /// }
+    /// # }
+    /// ```
+    fn key_release(&self, _event: &KeyEvent) -> Option<Self::Message> {
         None
     }
 
@@ -251,6 +291,56 @@ pub trait App {
     fn window(&self) -> WindowSpec {
         WindowSpec::DEFAULT
     }
+
+    /// The window gained or lost keyboard focus, or was minimized or
+    /// restored. A game pauses here; an editor may save. The default does
+    /// nothing.
+    ///
+    /// Before this is called for a focus loss, every key the app still
+    /// holds gets its release in [`App::key_release`], so nothing stays "held"
+    /// while another window has the keyboard. A minimized window is never
+    /// focused. Timers keep running in every state: an app that should
+    /// rest stops listing them in [`App::timers`].
+    ///
+    /// ```
+    /// # use toren_gui::app::{Activity, App, Element, Task, Text, label};
+    /// # struct Game { paused: bool }
+    /// #[derive(Clone)]
+    /// enum Msg { Pause }
+    /// # impl App for Game {
+    /// # type Message = Msg;
+    /// # fn title(&self) -> Text { Text::data("Game") } // i18n: data (example)
+    /// # fn update(&mut self, _: Msg) -> Task { self.paused = true; Task::None }
+    /// # fn view(&self) -> Element<Msg> { label(Text::data("")) } // i18n: data (example)
+    /// fn activity(&self, activity: Activity) -> Option<Msg> {
+    ///     // Pause when the player looks away; resuming is their choice.
+    ///     (!activity.focused).then_some(Msg::Pause)
+    /// }
+    /// # }
+    /// ```
+    fn activity(&self, _activity: Activity) -> Option<Self::Message> {
+        None
+    }
+}
+
+/// What a window knows about its place on the desktop
+/// ([`App::activity`], [`Ui::activity`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Activity {
+    /// Keys go to this window.
+    pub focused: bool,
+    /// The user minimized it: it is not shown and never focused.
+    pub minimized: bool,
+}
+
+impl Activity {
+    /// Until the compositor says otherwise, a window counts as focused and
+    /// shown: it gets keys the moment it opens.
+    pub const INITIAL: Self = Self {
+        focused: true,
+        minimized: false,
+    };
 }
 
 /// The window size an app proposes, in logical pixels. The compositor
@@ -405,11 +495,58 @@ pub struct Ui<A: App> {
     /// The canvas with `on_pointer` the pointer is over, for its `Leave`.
     hover: Option<WidgetKey>,
     timers: timer::Timers<A::Message>,
+    /// Keys whose press went to [`App::key`] and are still down, with that
+    /// press: their release goes there too, and a reset or focus loss
+    /// releases them (GUI-116).
+    held: Vec<(u16, KeyEvent)>,
+    /// What the window last heard about itself ([`App::activity`]).
+    activity: Activity,
     closed: bool,
     dirty: bool,
 }
 
 impl<A: App> Ui<A> {
+    /// A window for `app`. `size` is the buffer in physical pixels, and
+    /// the scale starts at 100 %, so at first logical and physical pixels
+    /// are the same. At another scale, set it and give the buffer the
+    /// physical size: a window of `L` logical pixels at `S` % has a buffer
+    /// of `L * S / 100` pixels, which is what the compositor's `Configure`
+    /// carries. A test that plays the compositor does the same:
+    ///
+    /// ```
+    /// # use toren_gui::Size;
+    /// # use toren_gui::app::*;
+    /// # struct Board;
+    /// # impl App for Board {
+    /// #     type Message = ();
+    /// #     fn title(&self) -> Text { Text::data("Board") } // i18n: data (example)
+    /// #     fn update(&mut self, (): ()) -> Task { Task::None }
+    /// #     fn view(&self) -> Element<()> { label(Text::data("")) } // i18n: data (example)
+    /// fn window(&self) -> WindowSpec {
+    ///     WindowSpec::new(480, 440) // logical pixels
+    /// }
+    /// # }
+    /// # let environment = Environment {
+    /// #     language: "en", translations: &[("en", "")], keyboard: Layout::Us,
+    /// #     palette: Palette::NIGHT, fonts: Vec::new(),
+    /// # };
+    /// let logical = Board.window().size;
+    /// let scale = 125;
+    /// let buffer = Size {
+    ///     width: logical.width * scale / 100,   // 600
+    ///     height: logical.height * scale / 100, // 550
+    /// };
+    /// let mut ui = Ui::new(Board, environment, buffer).unwrap();
+    /// ui.set_scale(scale as u32);
+    /// // Layout and semantics are logical: the window is still 480 x 440.
+    /// let root = ui.semantics()[0].bounds;
+    /// assert!(root.x + root.width <= 480 && root.y + root.height <= 440);
+    /// // Pointer input is physical: convert a logical point first.
+    /// assert_eq!(ui.to_buffer(480, 440), (600, 550));
+    /// ```
+    ///
+    /// Giving the logical size as the buffer instead (480 x 440 at 125 %)
+    /// makes a window of only 384 x 352 logical pixels.
     pub fn new(app: A, environment: Environment<'_>, size: Size) -> Result<Self, ParseError> {
         let localizer = Localizer::select(environment.language, environment.translations)?;
         let translations = environment
@@ -438,6 +575,8 @@ impl<A: App> Ui<A> {
             dragged: false,
             refocused: None,
             hover: None,
+            held: Vec::new(),
+            activity: Activity::INITIAL,
             timers: timer::Timers::new(),
             closed: false,
             dirty: true,
@@ -477,7 +616,9 @@ impl<A: App> Ui<A> {
     }
 
     /// The output scale in percent from the compositor's `Configure`
-    /// (100-400; other values are ignored).
+    /// (100-400; other values are ignored). The buffer keeps its size in
+    /// physical pixels, so the logical window shrinks or grows; see
+    /// [`Ui::new`] for setting up a window at a scale.
     pub fn set_scale(&mut self, scale: u32) {
         if (100..=400).contains(&scale) && scale != self.scale {
             self.scale = scale;
@@ -511,6 +652,8 @@ impl<A: App> Ui<A> {
         }
     }
 
+    /// The buffer changed size, in physical pixels like [`Ui::new`]: the
+    /// compositor's `Configure` width and height, as they are.
     pub fn resize(&mut self, size: Size) {
         if size != self.size {
             self.size = size;
@@ -706,6 +849,51 @@ impl<A: App> Ui<A> {
     /// going back) and deliver the timers that are due. A backend calls it
     /// on every pass of its loop and sleeps no longer than [`next_timer`].
     ///
+    /// A timer starts at the last time given here when it appears in
+    /// [`App::timers`]. Before the first `tick` there is no time yet, so a
+    /// timer that appears then (at start, or from a key or click) starts at
+    /// the first `tick` and fires one period later. A headless test ticks
+    /// once at its origin before it acts:
+    ///
+    /// ```
+    /// # use core::time::Duration;
+    /// # use toren_gui::Size;
+    /// # use toren_gui::app::*;
+    /// #[derive(Default)]
+    /// struct Clock { shown: Duration }
+    /// #[derive(Clone)]
+    /// enum Msg { Elapsed(Duration) }
+    /// impl App for Clock {
+    ///     type Message = Msg;
+    ///     fn title(&self) -> Text { Text::data("Clock") } // i18n: data (example)
+    ///     fn update(&mut self, Msg::Elapsed(time): Msg) -> Task {
+    ///         self.shown = time;
+    ///         Task::None
+    ///     }
+    ///     fn view(&self) -> Element<Msg> { label(Text::data("")) } // i18n: data (example)
+    ///     fn timers(&self) -> Vec<Timer<Msg>> {
+    ///         vec![stopwatch("clock", Duration::from_millis(100), Msg::Elapsed)]
+    ///     }
+    /// }
+    /// # let environment = Environment {
+    /// #     language: "en", translations: &[("en", "")], keyboard: Layout::Us,
+    /// #     palette: Palette::NIGHT, fonts: Vec::new(),
+    /// # };
+    /// let mut ui = Ui::new(Clock::default(), environment, Size { width: 100, height: 40 }).unwrap();
+    /// let ms = Duration::from_millis;
+    /// ui.tick(ms(0)); // the origin: the stopwatch starts here
+    /// ui.tick(ms(99));
+    /// assert_eq!(ui.app().shown, ms(0)); // not due yet
+    /// ui.tick(ms(100));
+    /// assert_eq!(ui.app().shown, ms(100)); // first message: one period
+    /// ui.tick(ms(350)); // late: delivered once, with the real time
+    /// assert_eq!(ui.app().shown, ms(350));
+    /// assert_eq!(ui.next_timer(), Some(ms(400)));
+    /// ```
+    ///
+    /// Without the first `tick(ms(0))`, the stopwatch would start at
+    /// `tick(ms(99))` and its first message would come at 199 ms.
+    ///
     /// [`next_timer`]: Self::next_timer
     pub fn tick(&mut self, now: Duration) {
         self.timers.set_time(now);
@@ -810,16 +998,27 @@ impl<A: App> Ui<A> {
     ///
     /// A key the focused widget does not use goes to [`App::key`]: Tab and
     /// Shift+Tab move focus; Enter and Space press the focused button; the
-    /// Menu key and Shift+F10 are its secondary click.
+    /// Menu key and Shift+F10 are its secondary click. A release goes to
+    /// [`App::key_release`] exactly when its press went to [`App::key`];
+    /// the reset sends the releases of every key the app still holds.
     pub fn key(&mut self, code: u16, pressed: bool) {
         let Some(event) = self.keyboard.key(code, pressed) else {
             if code == 0 {
                 self.cancel_capture();
+                self.release_held();
             }
             self.armed = None;
             return;
         };
         if !event.pressed {
+            // A release goes where its press went: to the app if the app
+            // heard the press, nowhere if a widget or the toolkit used it.
+            if let Some(index) = self.held.iter().position(|(held, _)| *held == code) {
+                self.held.swap_remove(index);
+                if let Some(message) = self.app.key_release(&event) {
+                    self.send(message);
+                }
+            }
             return;
         }
         // Esc ends a drag on a canvas (the app hears `Pointer::Cancel`).
@@ -856,8 +1055,56 @@ impl<A: App> Ui<A> {
             }
             _ => {}
         }
+        // A repeat is another press of a key already down: one entry.
+        if !self.held.iter().any(|(held, _)| *held == code) {
+            self.held.push((code, event));
+        }
         if let Some(message) = self.app.key(&event) {
             self.send(message);
+        }
+    }
+
+    /// The window's focus and minimized state, as the compositor last
+    /// told it ([`Activity::INITIAL`] until then).
+    pub fn activity(&self) -> Activity {
+        self.activity
+    }
+
+    /// The compositor says the window gained or lost focus, or was
+    /// minimized or restored (the backend calls this; tests call it to act
+    /// out a focus change). On a focus loss the app first hears the release
+    /// of every key it holds, then [`App::activity`]. Nothing happens if
+    /// the state is unchanged.
+    pub fn set_activity(&mut self, focused: bool, minimized: bool) {
+        let activity = Activity {
+            focused: focused && !minimized,
+            minimized,
+        };
+        if activity == self.activity {
+            return;
+        }
+        if !activity.focused {
+            self.release_held();
+        }
+        self.activity = activity;
+        if let Some(message) = self.app.activity(activity) {
+            self.send(message);
+        }
+    }
+
+    /// Tell the app every key it holds is up: after the reset (code 0) or
+    /// when the window loses focus. The events are its presses with
+    /// `pressed` false and no text.
+    fn release_held(&mut self) {
+        for (_, press) in core::mem::take(&mut self.held) {
+            let release = KeyEvent {
+                pressed: false,
+                text: None,
+                ..press
+            };
+            if let Some(message) = self.app.key_release(&release) {
+                self.send(message);
+            }
         }
     }
 

@@ -161,6 +161,37 @@ smoke test: it starts the app and prints its first tree. That the app is in
 the Apps menu under its category is checked by `tools/check-apps.py` and
 the compositor's tests, not by an app's own check.
 
+**Through the Apps menu**, as a user opens it: `toren.launch("echo-grid")`
+instead of `start`. Build with the compositor's trace too
+(`make iso USER_FEATURES=gui-control-server/test-trace APP_FEATURES=echo-grid/test-trace`):
+after every menu key the compositor prints `gui-menu: <group id> <entry>`,
+such as `gui-menu: programs app:echo-grid` (`app:` + the manifest id for an
+app entry, `gui-menu: closed` once it closes). `launch` opens the full
+desktop, presses Super, Home, then Down until the line names the app,
+then Enter. It never reads pixels or translated text, so the category
+headings, their order and the language do not matter. A menu-launched
+window is placed by the desktop, not at (16, 80): use the keyboard, or
+`home()` and the tree, rather than fixed screen points.
+
+### Measure a frame
+
+A `test-trace` build also prints, every two seconds:
+
+```
+ion-weave: stats 2149 timers=8 frames=9 draw=466 submit=485 trace=511 credit=0
+```
+
+over that many milliseconds: timer passes that delivered a message, frames
+submitted, and milliseconds spent rasterizing (`Ui` to pixels), in the
+Submit call (the compositor copying the frame), printing the semantic tree
+on the serial port, and waiting for the compositor's frame credit
+(`DrawNext`) with a frame ready. Credit near zero means the compositor is
+not what holds the app back. The line above is Ion Weave at a 60 Hz timer
+in QEMU without KVM: about 55 ms each to draw, copy and trace one frame,
+so about 6 frames a second. Measure the app's own cost on the host instead,
+in a release build, with `Ui::tick` and `Ui::paint` in a loop (2.4 ms for
+the same frame); see the canvas rustdoc for the budget.
+
 ## CI: how an app gets tested
 
 The `apps` job (`.github/workflows/apps.yml`) names no app. It finds every

@@ -14,7 +14,7 @@ pub mod toolkit;
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 2;
-pub const VERSION: u16 = 12;
+pub const VERSION: u16 = 13;
 /// The largest message in either direction: a pick request (three words,
 /// a name, a filter label and an extension list).
 pub const MAX_ENCODED: usize = HEADER_SIZE
@@ -184,6 +184,10 @@ pub enum ClientEvent {
     ReadKey,
     WaitEvent,
     SelectPointer,
+    /// Op 42 (protocol 13): tell this window about focus and minimize. The
+    /// answer is the current [`CompositorEvent::Activity`]; every change
+    /// after that comes as one more from `NextEvent` or `WaitEvent`.
+    SelectActivity,
     SetTitle(Title),
     /// Op 31: the app's size wish, first after `Connect` or later.
     RequestSize(SizeSpec),
@@ -247,6 +251,12 @@ pub enum CompositorEvent {
         pressed: bool,
     },
     PointerSelected,
+    /// Op 43 (protocol 13): the window's focus and minimize state, after
+    /// `SelectActivity`. A minimized window is never focused.
+    Activity {
+        focused: bool,
+        minimized: bool,
+    },
     /// Op 33: the size wish was recorded. The size itself arrives in a
     /// `Configure`.
     SizeRequested,
@@ -325,6 +335,7 @@ impl ClientMessage {
             ClientEvent::ReadKey => encode_words(output, 25, &[generation]),
             ClientEvent::WaitEvent => encode_words(output, 27, &[generation]),
             ClientEvent::SelectPointer => encode_words(output, 28, &[generation]),
+            ClientEvent::SelectActivity => encode_words(output, 42, &[generation]),
             ClientEvent::SetTitle(title) => {
                 let text = title.as_str().as_bytes();
                 let len = header(output, PROTOCOL, VERSION, 23, 0, 8 + text.len())?;
@@ -386,13 +397,14 @@ impl ClientMessage {
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let packet = decode_packet(bytes)?;
         match packet.op {
-            1 | 14 | 25 | 27 | 28 => {
+            1 | 14 | 25 | 27 | 28 | 42 => {
                 let [generation] = decode_words(packet.payload)?;
                 let event = match packet.op {
                     1 => ClientEvent::Connect,
                     14 => ClientEvent::NextEvent,
                     25 => ClientEvent::ReadKey,
                     27 => ClientEvent::WaitEvent,
+                    42 => ClientEvent::SelectActivity,
                     _ => ClientEvent::SelectPointer,
                 };
                 Ok(Self { generation, event })
@@ -619,6 +631,9 @@ impl CompositorMessage {
                 encode_words(output, 26, &[g, u64::from(code), u64::from(pressed)])
             }
             CompositorEvent::PointerSelected => encode_words(output, 30, &[g]),
+            CompositorEvent::Activity { focused, minimized } if !(focused && minimized) => {
+                encode_words(output, 43, &[g, u64::from(focused), u64::from(minimized)])
+            }
             CompositorEvent::SizeRequested => encode_words(output, 33, &[g]),
             CompositorEvent::StateRequested => encode_words(output, 34, &[g]),
             CompositorEvent::PickStarted { serial } => {
@@ -695,6 +710,19 @@ impl CompositorMessage {
                         serial,
                         state,
                         scale,
+                    },
+                )
+            }
+            43 => {
+                let [g, focused, minimized] = decode_words(packet.payload)?;
+                if focused > 1 || minimized > 1 || focused + minimized > 1 {
+                    return Err(DecodeError::Value);
+                }
+                (
+                    g,
+                    CompositorEvent::Activity {
+                        focused: focused == 1,
+                        minimized: minimized == 1,
                     },
                 )
             }

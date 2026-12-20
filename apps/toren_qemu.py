@@ -25,9 +25,9 @@ How it works, so a check can do the same by hand:
    port; no boot menu keys are needed.
 2. Wait for the prompt `toren:/>`, then send `session --desktop
    gui-control-server <id>` (plus `\\r`): the desktop opens with the app as
-   its only window, with the grants of its manifest. (The Apps menu path is
-   covered by the compositor's own tests and `tools/check-apps.py`; a check
-   of the app itself does not need it.)
+   its only window, with the grants of its manifest. `Toren.launch` opens it
+   through the Apps menu instead (needs the compositor's `test-trace`, see
+   its docstring).
 3. The first window's content starts at logical (16, 80): 16 from the
    left, the 40-pixel top row, 16 more, and the 24-pixel title bar
    (`user/gui-control-server/src/placement.rs`). The pointer is a PS/2
@@ -170,6 +170,57 @@ class Toren:
         self.home()
         self.focus()
         return nodes
+
+    def launch(self, app, timeout=90):
+        """Open `app` the way a user does: the full desktop, then the Apps
+        menu by keyboard (Super, Home, then Down through Programs until the entry
+        whose manifest id is `app`, then Enter). Needs an ISO whose
+        compositor has `test-trace` (`USER_FEATURES=gui-control-server/test-trace`):
+        it prints `gui-menu: <group id> app:<id>` after every menu key, so the
+        walk never depends on the language, the category order or pixels.
+        Its first tree."""
+        self.app = app
+        mark = len(self.transcript)
+        self.shell("session --desktop gui-control-server")
+        self.wait_serial(b"gui-launcher: ready", timeout=timeout)
+        mark = len(self.transcript)
+        self.key("meta_l")
+        self.wait_menu(after=mark)
+        # The menu opens on the terminal; Home goes to the first entry.
+        mark = len(self.transcript)
+        self.key("home")
+        self.wait_menu(after=mark)
+        target = f"app:{app}"
+        last = None
+        for _ in range(200):
+            line = self.menu_line(after=mark)
+            if line and line.endswith(target):
+                break
+            if line is not None and line == last:
+                raise LookupError(f"{app} is not in the Apps menu ({line})")
+            last = line
+            mark = len(self.transcript)
+            self.key("down")
+            self.wait_menu(after=mark)
+        self.key("ret")
+        nodes = self.wait(lambda nodes: True, timeout=timeout)
+        self.cursor = None
+        return nodes
+
+    def menu_line(self, after=0):
+        """The newest whole `gui-menu:` line after transcript offset `after`."""
+        complete = self.transcript[after:self.transcript.rfind(b"\n") + 1]
+        start = complete.rfind(b"gui-menu: ")
+        if start < 0:
+            return None
+        return complete[start + 10:].split(b"\n", 1)[0].decode().strip()
+
+    def wait_menu(self, after, timeout=10):
+        deadline = time.monotonic() + timeout
+        while self.menu_line(after) is None:
+            if time.monotonic() > deadline:
+                raise TimeoutError("no gui-menu line (compositor without test-trace?)")
+            self.pump()
 
     def focus(self):
         """Give the window keyboard focus: a click on its title bar."""

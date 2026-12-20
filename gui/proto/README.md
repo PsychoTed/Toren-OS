@@ -1,6 +1,6 @@
 # GUI control protocol
 
-Protocol 2, version 12, with the 16-byte little-endian IPC header. Length counts
+Protocol 2, version 13, with the 16-byte little-endian IPC header. Length counts
 bytes after the header. Flags and padding are zero. The first eight payload
 bytes carry the connection generation.
 
@@ -38,6 +38,8 @@ bytes carry the connection generation.
 | 32 | Client to compositor | RequestState | state u64 (Normal 0, Maximized 1, Fullscreen 2) |
 | 33 | Compositor to client | SizeRequested | Empty |
 | 34 | Compositor to client | StateRequested | Empty |
+| 42 | Client to compositor | SelectActivity | Empty |
+| 43 | Compositor to client | Activity | focused u64, minimized u64 (each 0 or 1, never both 1) |
 
 The codec validates message shape. The future compositor still owns geometry,
 validates damage against the registered buffer and associates an endpoint with
@@ -348,3 +350,12 @@ bar (modal over that window, like a dialog) or from Settings > App
 permissions in the Apps menu (on its own). The compositor queues at most
 four pages, one per app, and sends the next with NEXT once no dialog is
 waiting for a window; the terminal has no page.
+
+Version 13 adds window activity (GUI-112). After `SelectActivity` the
+compositor answers with the window's current `Activity` and from then on
+reports every change of focus (keys go to this window) or minimize from
+`NextEvent` and `WaitEvent`, one event per change it sees between passes,
+so only the latest state counts. A minimized window is never focused. Focus
+loss still also queues the key reset (code 0) and a pointer Leave, in the
+input queue; the toolkit releases the app's held keys on either. Clients
+that never send `SelectActivity` see no new event.
