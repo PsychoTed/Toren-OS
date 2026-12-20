@@ -61,6 +61,10 @@ pub enum PickKind {
     OpenFolder = 37,
     /// Op 38: the files the app has a persistent grant to; no dialog.
     RecentFiles = 38,
+    /// Op 44 (protocol 13, GUI-115): the app's own private data folder,
+    /// read-write, created on first use; no dialog and no manifest grant
+    /// (ADR-0038 section 5). The answer is one `FileChosen` folder.
+    AppData = 44,
 }
 
 impl PickKind {
@@ -70,13 +74,14 @@ impl PickKind {
             36 => Self::SaveFile,
             37 => Self::OpenFolder,
             38 => Self::RecentFiles,
+            44 => Self::AppData,
             _ => return None,
         })
     }
 
     /// A dialog the user sees, so only in answer to a user action.
     pub fn shows_dialog(self) -> bool {
-        self != Self::RecentFiles
+        !matches!(self, Self::RecentFiles | Self::AppData)
     }
 }
 
@@ -123,6 +128,14 @@ impl PickRequest {
         }
     }
 
+    pub const fn app_data() -> Self {
+        Self {
+            kind: PickKind::AppData,
+            write: true,
+            multiple: false,
+        }
+    }
+
     /// The combinations the protocol allows, with these texts.
     pub fn valid(&self, texts: &PickTexts<'_>) -> bool {
         let filter = valid_filter(texts.filter)
@@ -138,6 +151,7 @@ impl PickRequest {
             }
             PickKind::OpenFolder => !self.multiple && no_name && no_filter,
             PickKind::RecentFiles => !self.write && !self.multiple && no_name && no_filter,
+            PickKind::AppData => self.write && !self.multiple && no_name && no_filter,
         }
     }
 }

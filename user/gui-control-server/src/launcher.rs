@@ -376,6 +376,26 @@ impl Menu {
             .chain(tree.into_iter().flatten())
     }
 
+    /// One trace line for a test that walks the menu by keyboard
+    /// (`apps/toren_qemu.py` `launch`): `gui-menu: <group> <entry>`, or
+    /// `gui-menu: closed`.
+    #[cfg(any(test, feature = "test-trace"))]
+    pub fn trace(&self, out: &mut [u8; 160]) -> usize {
+        let (group, prefix, entry) = self.tree.selection();
+        let parts: [&str; 5] = if self.visible {
+            ["gui-menu: ", group, " ", prefix, entry]
+        } else {
+            ["gui-menu: closed", "", "", "", ""]
+        };
+        let mut length = 0;
+        for part in parts.iter().chain(&["\n"]) {
+            let end = (length + part.len()).min(out.len());
+            out[length..end].copy_from_slice(&part.as_bytes()[..end - length]);
+            length = end;
+        }
+        length
+    }
+
     fn open(&mut self) {
         self.visible = true;
         self.notice = false;
@@ -1066,6 +1086,24 @@ mod tests {
             rows: g.rows,
         }));
         Box::leak(groups.into_boxed_slice())
+    }
+
+    #[test]
+    fn trace_names_the_group_and_the_app_by_id() {
+        let mut menu = Menu::default();
+        let mut line = [0; 160];
+        let text = |menu: &Menu, line: &mut [u8; 160]| {
+            let length = menu.trace(line);
+            String::from_utf8(line[..length].to_vec()).unwrap()
+        };
+        assert_eq!(text(&menu, &mut line), "gui-menu: closed\n");
+        for pressed in [true, false] {
+            menu.key(KeyEvent {
+                scancode: LEFT_SUPER,
+                pressed,
+            });
+        }
+        assert_eq!(text(&menu, &mut line), "gui-menu: programs app:terminal\n");
     }
 
     fn press(menu: &mut Menu, scancode: u16, button: Rect, output: Output) {

@@ -467,6 +467,58 @@ fn the_keep_box_is_off_by_default_and_names_the_app() {
 }
 
 #[test]
+fn the_apps_private_folders_are_never_listed_or_granted() {
+    let fake = Fake(alloc::vec![(
+        "/user",
+        alloc::vec![("apps", true), ("Documents", true)]
+    )]);
+    let ui = Ui::new(
+        Dialog::new(
+            fake,
+            PickRequest::open_folder(false),
+            "",
+            "",
+            "",
+            b"/user",
+            "Notes",
+            true,
+        ),
+        Environment {
+            language: "en",
+            translations: &crate::TRANSLATIONS,
+            keyboard: Layout::Us,
+            palette: Palette::NIGHT,
+            fonts: Vec::new(),
+        },
+        SIZE,
+    )
+    .unwrap();
+    let names = buttons(&ui);
+    assert!(names.iter().any(|n| n == "Documents/"), "{names:?}");
+    assert!(!names.iter().any(|n| n == "apps/"), "{names:?}");
+    // Whatever the dialog produced, the grant is refused.
+    use crate::appdata::inside_app_data;
+    for path in [&b"/user/apps"[..], b"/user/apps/notes/data", b"/user", b"/"] {
+        assert!(inside_app_data(path), "{path:?}");
+    }
+    for path in [&b"/user/Documents"[..], b"/user/apps.txt", b"/user/appsx/a"] {
+        assert!(!inside_app_data(path), "{path:?}");
+    }
+}
+
+#[test]
+fn an_app_data_path_comes_only_from_a_plain_manifest_id() {
+    use crate::appdata::app_data_path;
+    assert_eq!(
+        app_data_path("ion-weave").as_deref(),
+        Some(&b"/user/apps/ion-weave/data"[..])
+    );
+    for id in ["", "-x", "../notes", "a/b", "Notes", "a b", ".."] {
+        assert_eq!(app_data_path(id), None, "{id:?}");
+    }
+}
+
+#[test]
 fn the_powerbox_private_directory_is_never_listed() {
     let fake = Fake(alloc::vec![
         ("/config", alloc::vec![("powerbox", true), ("other", true)]),

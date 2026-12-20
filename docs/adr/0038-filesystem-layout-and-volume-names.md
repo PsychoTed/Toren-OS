@@ -218,6 +218,12 @@ without eject is reported, and TFS's CoW transactions keep the pool consistent.
 3. `/vol` view and labels in the shell (`vol`, `eject`), then in Files and the powerbox.
 4. Package service with libraries, when apps are installable from outside the image.
 
+*Done before step 1 (GUI-115, 2026-12-20):* each app's data folder exists today as
+`/user/apps/<id>/data` in the one home volume, given to the app as a capability by the powerbox
+(GUI protocol op 44 `AppData`, `toren_app::data`); the file dialog hides and refuses `/user/apps`,
+and no longer grants the home root or `/`. Step 1 moves it to `/home/<user>/apps/<id>/data` without
+an app noticing. `cache` and `/temp/<user>/<id>` are not done yet.
+
 ## Alternatives considered
 
 - **Drive letters (Windows).** Rejected: 26 slots, letters belong to the machine not the disk,

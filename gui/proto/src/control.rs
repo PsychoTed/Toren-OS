@@ -22,6 +22,9 @@ pub enum Request {
     ReadKey,
     WaitEvent,
     SelectPointer,
+    /// The caller replies with the window's current `Activity` and from
+    /// then on queues each change.
+    SelectActivity,
     SetTitle(Title),
     /// Record the app's size wish. Allowed before the first `Configure`, so
     /// the caller can set the initial size with [`Session::set_size`], and
@@ -114,6 +117,9 @@ impl Session {
                 (Startup::Ready, ClientEvent::WaitEvent) => return Request::WaitEvent,
                 (Startup::Ready, ClientEvent::ReadKey) => return Request::ReadKey,
                 (Startup::Ready, ClientEvent::SelectPointer) => return Request::SelectPointer,
+                (Startup::Ready, ClientEvent::SelectActivity) => {
+                    return Request::SelectActivity;
+                }
                 (Startup::Ready, ClientEvent::NextEvent) => {
                     return Request::Poll;
                 }

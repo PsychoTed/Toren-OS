@@ -33,6 +33,40 @@ fn keyboard_events_roundtrip_and_reject_invalid_codes_and_flags() {
     }
 }
 
+#[test]
+fn a_minimized_window_is_never_focused() {
+    let mut bytes = [0; MAX_ENCODED];
+    let message = CompositorMessage {
+        generation: 1,
+        event: CompositorEvent::Activity {
+            focused: true,
+            minimized: true,
+        },
+    };
+    assert_eq!(message.encode(&mut bytes), Err(DecodeError::Value));
+    // The same words, built by hand, do not decode either.
+    let size = CompositorMessage {
+        generation: 1,
+        event: CompositorEvent::Activity {
+            focused: true,
+            minimized: false,
+        },
+    }
+    .encode(&mut bytes)
+    .unwrap();
+    bytes[size - 8] = 1;
+    assert_eq!(
+        CompositorMessage::decode(&bytes[..size]),
+        Err(DecodeError::Value)
+    );
+    bytes[size - 8] = 2;
+    bytes[size - 16] = 0;
+    assert_eq!(
+        CompositorMessage::decode(&bytes[..size]),
+        Err(DecodeError::Value)
+    );
+}
+
 proptest! {
     #[test]
     fn all_operations_roundtrip_and_reject_every_truncation(
@@ -41,7 +75,7 @@ proptest! {
         width in 1u32..10_000, height in 1u32..10_000,
     ) {
         for event in [
-            ClientEvent::Connect, ClientEvent::NextEvent, ClientEvent::ReadKey, ClientEvent::WaitEvent, ClientEvent::SelectPointer, ClientEvent::RegisterBuffer { buffer },
+            ClientEvent::Connect, ClientEvent::NextEvent, ClientEvent::ReadKey, ClientEvent::WaitEvent, ClientEvent::SelectPointer, ClientEvent::SelectActivity, ClientEvent::RegisterBuffer { buffer },
             ClientEvent::GetOutput { index: x },
             ClientEvent::RequestSize(SizeSpec::DEFAULT),
             ClientEvent::RequestSize(SizeSpec {
@@ -84,6 +118,9 @@ proptest! {
             CompositorEvent::Input(Key::Enter), CompositorEvent::Input(Key::Space),
             CompositorEvent::ClientBudgetAvailable, CompositorEvent::BufferRegistered { buffer },
             CompositorEvent::PointerSelected, CompositorEvent::SizeRequested, CompositorEvent::StateRequested,
+            CompositorEvent::Activity { focused: true, minimized: false },
+            CompositorEvent::Activity { focused: false, minimized: false },
+            CompositorEvent::Activity { focused: false, minimized: true },
             CompositorEvent::Rejected(Rejection::NotAllowed),
             CompositorEvent::Pointer { x: -(x as i32), y: y as i32, event: PointerEvent::Motion },
             CompositorEvent::Pointer { x: x as i32, y: -(y as i32), event: PointerEvent::Press(PointerButton::Left) },
@@ -107,7 +144,7 @@ proptest! {
     }
 
     #[test]
-    fn any_unknown_opcode_is_rejected(op in prop_oneof![Just(0u32), 11u32..=12, 35u32..=u32::MAX]) {
+    fn any_unknown_opcode_is_rejected(op in prop_oneof![Just(0u32), 11u32..=12, 45u32..=u32::MAX]) {
         let mut bytes = [0; MAX_ENCODED];
         let size = CompositorMessage { generation: 1, event: CompositorEvent::DrawNext }.encode(&mut bytes).unwrap();
         bytes[8..12].copy_from_slice(&op.to_le_bytes());

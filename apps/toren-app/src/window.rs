@@ -25,7 +25,8 @@ use toren_gui::app::{App, Button, Environment, Layout, Pointer, Ui};
 use toren_gui::{CloseDecision, Size, WindowControl};
 use toren_gui_proto::{
     ClientEvent, ClientMessage, CompositorEvent, CompositorMessage, Damage, MAX_ENCODED,
-    PointerButton, PointerEvent, Rejection, toolkit::WindowEndpoint,
+    ObjectKind, PickRequest, PickTexts, PointerButton, PointerEvent, Rejection,
+    toolkit::WindowEndpoint,
 };
 
 /// Longest sleep between polls of the compositor while nothing happens.
@@ -206,6 +207,8 @@ fn window<A: App>(
         frames: 0,
         #[cfg(feature = "test-trace")]
         traced: String::new(),
+        #[cfg(feature = "test-trace")]
+        stats: Stats::default(),
     };
     loop {
         match session(Endpoint(gui.handle()), &mut ui, &mut state) {
@@ -239,6 +242,68 @@ struct State {
     frames: u64,
     #[cfg(feature = "test-trace")]
     traced: String,
+    #[cfg(feature = "test-trace")]
+    stats: Stats,
+}
+
+/// Where a test build's time goes (GUI-113), printed every two seconds as
+/// `<app>: stats <ms> timers=<n> frames=<n> draw=<ms> submit=<ms>
+/// trace=<ms> credit=<ms>`: timers that fired, frames submitted, time
+/// rasterizing (`Ui` to pixels), in the Submit call (the compositor's copy),
+/// printing the semantic tree (serial, slow under QEMU), and waiting for
+/// the compositor's DrawNext with a frame ready.
+#[cfg(feature = "test-trace")]
+#[derive(Default)]
+struct Stats {
+    since: u64,
+    timers: u32,
+    frames: u32,
+    draw: u64,
+    submit: u64,
+    trace: u64,
+    credit: u64,
+    /// When a frame was ready but the compositor had not asked for one.
+    waiting: Option<u64>,
+}
+
+#[cfg(feature = "test-trace")]
+impl Stats {
+    fn report(&mut self, program: &str, now: u64) {
+        use core::fmt::Write;
+        if self.since == 0 {
+            self.since = now;
+            return;
+        }
+        let window = now.saturating_sub(self.since);
+        if window < 2_000_000_000 {
+            return;
+        }
+        let ms = |ns: u64| ns / 1_000_000;
+        let mut line = String::new();
+        let _ = writeln!(
+            line,
+            "{program}: stats {} timers={} frames={} draw={} submit={} trace={} credit={}",
+            ms(window),
+            self.timers,
+            self.frames,
+            ms(self.draw),
+            ms(self.submit),
+            ms(self.trace),
+            ms(self.credit)
+        );
+        let _ = libtoren::debug_write(&line);
+        *self = Self {
+            since: now,
+            waiting: self.waiting.map(|_| now),
+            ..Self::default()
+        };
+    }
+}
+
+/// The monotonic clock for the statistics, 0 if it cannot be read.
+#[cfg(feature = "test-trace")]
+fn stats_now() -> u64 {
+    clock_get().unwrap_or(0)
 }
 
 fn reconnect(endpoint: Endpoint) -> Result<Option<OwnedHandle>, &'static str> {
@@ -422,6 +487,8 @@ fn input<A: App>(ui: &mut Ui<A>, event: CompositorEvent) -> bool {
                 ui.pointer(x, y, event);
             }
         }
+        // Focus or minimize changed (protocol 13, GUI-112).
+        CompositorEvent::Activity { focused, minimized } => ui.set_activity(focused, minimized),
         _ => return false,
     }
     true
@@ -439,6 +506,25 @@ fn run_window<A: App>(
     active.register(ep)?;
     if request(ep, ClientEvent::SelectPointer)? != CompositorEvent::PointerSelected {
         return Err(Error::InvalidArgument);
+    }
+    // The answer is the window's focus and minimize state now; each change
+    // follows as an event.
+    match request(ep, ClientEvent::SelectActivity)? {
+        CompositorEvent::Activity { focused, minimized } => ui.set_activity(focused, minimized),
+        _ => return Err(Error::InvalidArgument),
+    }
+    // The app's data folder (GUI-115): asked once; again on a new
+    // connection if the old one never answered.
+    let mut data_serial = None;
+    if crate::data::asking() || crate::data::pending() {
+        match ask_data(ep)? {
+            CompositorEvent::PickStarted { serial } => data_serial = Some(serial),
+            // A window the session started itself, or no powerbox.
+            _ => {
+                crate::data::arrived(None);
+                ui.set_data_ready(false);
+            }
+        }
     }
     // The first ReadKey turns on keyboard input for the window.
     if request(ep, ClientEvent::ReadKey)? != CompositorEvent::Rejected(Rejection::NoEvent) {
@@ -462,6 +548,16 @@ fn run_window<A: App>(
         }
         // Timers the app runs (ADR-0033 section 1) fire before input.
         if let Ok(now) = clock_get() {
+            #[cfg(feature = "test-trace")]
+            {
+                if ui
+                    .next_timer()
+                    .is_some_and(|due| due <= Duration::from_nanos(now))
+                {
+                    state.stats.timers += 1;
+                }
+                state.stats.report(state.program, now);
+            }
             ui.tick(Duration::from_nanos(now));
         }
         if ui.title() != title {
@@ -470,13 +566,32 @@ fn run_window<A: App>(
         }
         // Window events (configure, close, frame credit), then input.
         loop {
-            let event = request(ep, ClientEvent::NextEvent)?;
+            let (event, handle) = request_with_handle(ep, ClientEvent::NextEvent)?;
             if input(ui, event) {
                 busy = true;
                 continue;
             }
             match event {
                 CompositorEvent::Rejected(Rejection::NoEvent) => break,
+                // The data folder (the only pick `toren-app` makes yet).
+                CompositorEvent::FileChosen { serial, kind } => {
+                    let handle = handle.ok_or(Error::InvalidArgument)?;
+                    if Some(serial) == data_serial && kind == ObjectKind::Folder {
+                        crate::data::arrived(Some(handle));
+                    } else {
+                        drop(OwnedHandle::from_received(handle));
+                    }
+                }
+                CompositorEvent::PickEnded { serial, .. } => {
+                    if Some(serial) == data_serial {
+                        data_serial = None;
+                        // Ended without a folder: none this session.
+                        if crate::data::pending() {
+                            crate::data::arrived(None);
+                        }
+                        ui.set_data_ready(!crate::data::unavailable());
+                    }
+                }
                 CompositorEvent::CloseRequested { serial } => {
                     // ADR-0033: an app with unsaved work will be asked
                     // first; nothing here keeps state yet.
@@ -512,7 +627,13 @@ fn run_window<A: App>(
                     dirty = candidate.is_some();
                 }
                 CompositorEvent::Presented { .. } | CompositorEvent::Discarded { .. } => {}
-                CompositorEvent::DrawNext => awaiting_frame = false,
+                CompositorEvent::DrawNext => {
+                    awaiting_frame = false;
+                    #[cfg(feature = "test-trace")]
+                    if let Some(since) = state.stats.waiting.take() {
+                        state.stats.credit += stats_now().saturating_sub(since);
+                    }
+                }
                 _ => return Err(Error::InvalidArgument),
             }
             busy = true;
@@ -530,9 +651,21 @@ fn run_window<A: App>(
             return Ok(());
         }
         dirty |= ui.dirty();
+        #[cfg(feature = "test-trace")]
+        if dirty && awaiting_frame && state.stats.waiting.is_none() {
+            state.stats.waiting = Some(stats_now());
+        }
         if dirty && !awaiting_frame && (!resizing || candidate.is_some()) {
             let target = candidate.as_mut().unwrap_or(&mut active);
+            #[cfg(feature = "test-trace")]
+            let started = stats_now();
             target.draw(ui)?;
+            #[cfg(feature = "test-trace")]
+            let drawn = stats_now();
+            #[cfg(feature = "test-trace")]
+            {
+                state.stats.draw += drawn.saturating_sub(started);
+            }
             let submit = ClientEvent::Submit {
                 frame: serial,
                 buffer: target.buffer,
@@ -554,6 +687,11 @@ fn run_window<A: App>(
             if reply != (CompositorEvent::Released { frame: serial }) {
                 return Err(Error::InvalidArgument);
             }
+            #[cfg(feature = "test-trace")]
+            {
+                state.stats.submit += stats_now().saturating_sub(drawn);
+                state.stats.frames += 1;
+            }
             if let Some(mut surface) = candidate.take() {
                 surface.configure = 0;
                 active = surface;
@@ -566,7 +704,11 @@ fn run_window<A: App>(
                 let _ = libtoren::debug_write(": ready\n");
             }
             #[cfg(feature = "test-trace")]
-            trace(ui, state);
+            {
+                let started = stats_now();
+                trace(ui, state);
+                state.stats.trace += stats_now().saturating_sub(started);
+            }
             serial = serial.checked_add(1).ok_or(Error::InvalidArgument)?;
             dirty = false;
             busy = true;
@@ -653,6 +795,46 @@ fn window_error(error: toren_gui_proto::toolkit::Error) -> Error {
 
 fn request(ep: Endpoint, event: ClientEvent) -> Result<CompositorEvent, Error> {
     exchange(ep, event, None)
+}
+
+/// Ask for the app's data folder (a pick of kind `AppData`).
+fn ask_data(ep: Endpoint) -> Result<CompositorEvent, Error> {
+    let mut storage = [0; MAX_ENCODED];
+    let mut message = Message::new(&mut storage)?;
+    ClientMessage::write_pick(&mut message, 0, PickRequest::app_data(), &PickTexts::NONE)
+        .map_err(|_| Error::InvalidArgument)?;
+    ep.call(&mut message, Deadline::Never)?;
+    let reply = CompositorMessage::read_ipc(&message).map_err(|_| Error::InvalidArgument)?;
+    if reply.generation != 0 {
+        return Err(Error::InvalidArgument);
+    }
+    Ok(reply.event)
+}
+
+/// A request whose answer may carry a capability (`FileChosen`); the
+/// caller owns it.
+fn request_with_handle(
+    ep: Endpoint,
+    event: ClientEvent,
+) -> Result<(CompositorEvent, Option<Handle>), Error> {
+    let mut storage = [0; MAX_ENCODED];
+    let mut message = Message::new(&mut storage)?;
+    ClientMessage {
+        generation: 0,
+        event,
+    }
+    .write_ipc(&mut message)
+    .map_err(|_| Error::InvalidArgument)?;
+    ep.call(&mut message, Deadline::Never)?;
+    let (reply, handle) =
+        CompositorMessage::read_with_attachment(&message).map_err(|_| Error::InvalidArgument)?;
+    if reply.generation != 0 {
+        if let Some(handle) = handle {
+            drop(OwnedHandle::from_received(handle));
+        }
+        return Err(Error::InvalidArgument);
+    }
+    Ok((reply.event, handle))
 }
 
 fn exchange(

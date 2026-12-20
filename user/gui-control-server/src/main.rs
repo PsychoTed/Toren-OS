@@ -683,6 +683,14 @@ mod target {
                                     let (handled, app) = menu.key(key);
                                     // Keep the selected row in view.
                                     menu.fit(managed.desktop.apps_rect(), managed.desktop.output());
+                                    #[cfg(feature = "test-trace")]
+                                    if handled && !key.pressed {
+                                        let mut line = [0; 160];
+                                        let length = menu.trace(&mut line);
+                                        if let Ok(line) = core::str::from_utf8(&line[..length]) {
+                                            let _ = debug_write(line);
+                                        }
+                                    }
                                     menu_action = menu_action.or(app);
                                     // Super+Up maximizes the focused window,
                                     // Super+Down restores it and Super+Left or
@@ -1223,6 +1231,12 @@ mod target {
                     let now = clock_get()?;
                     for (index, slot) in slots.iter_mut().enumerate() {
                         if let Some(connection) = slot {
+                            // Keys go to the selected window (GUI-112).
+                            let minimized = pixels
+                                .managed
+                                .as_ref()
+                                .is_some_and(|managed| managed.layout.minimized(index));
+                            connection.client.set_activity(index == selected, minimized);
                             connection.client.expire(now);
                             pixels.sync(&connection.client)?;
                             if connection.wait_ready(compositor) {

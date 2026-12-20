@@ -30,6 +30,26 @@ pub struct Client {
     /// The launched app behind this window; none for windows the session
     /// started itself, which may not ask for files.
     app: Option<AppIdentity>,
+    /// Focus and minimize (protocol 13): what the window is now, and what
+    /// it was last told; `None` until it sent `SelectActivity`.
+    activity: Activity,
+    told: Option<Activity>,
+}
+
+/// Whether keys go to a window and whether it is minimized.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Activity {
+    pub focused: bool,
+    pub minimized: bool,
+}
+
+impl Activity {
+    fn event(self) -> CompositorEvent {
+        CompositorEvent::Activity {
+            focused: self.focused,
+            minimized: self.minimized,
+        }
+    }
 }
 
 impl Client {
@@ -46,6 +66,11 @@ impl Client {
             size_spec: None,
             input_at: None,
             app: None,
+            activity: Activity {
+                focused: false,
+                minimized: false,
+            },
+            told: None,
         })
     }
 
@@ -103,7 +128,20 @@ impl Client {
         self.close
             .event()
             .or_else(|| self.resize.event())
+            .or_else(|| {
+                (self.told.is_some_and(|told| told != self.activity) && !self.closed())
+                    .then(|| self.activity.event())
+            })
             .unwrap_or_else(|| self.follow_up.event())
+    }
+
+    /// Record whether keys go to this window and whether it is minimized.
+    /// A window that selected activity hears the change at its next poll.
+    pub fn set_activity(&mut self, focused: bool, minimized: bool) {
+        self.activity = Activity {
+            focused: focused && !minimized,
+            minimized,
+        };
     }
 
     pub fn id(&self) -> u64 {
@@ -627,6 +665,7 @@ impl<T> Compositor<T> {
                 reply.select_pointer = true;
                 client.session.response(CompositorEvent::PointerSelected)
             }
+            Request::SelectActivity => client.session.response(client.activity.event()),
             Request::RequestSize(spec) => {
                 reply.size_spec = Some(spec);
                 client.session.response(CompositorEvent::SizeRequested)
@@ -814,6 +853,9 @@ impl<T> Compositor<T> {
             }
         }
         client.close.delivered(reply.message.event);
+        if let CompositorEvent::Activity { focused, minimized } = reply.message.event {
+            client.told = Some(Activity { focused, minimized });
+        }
         if let Some((id, memory)) = reply.registration {
             self.buffers
                 .insert(client.id, id, reply.now, memory)
@@ -1111,6 +1153,42 @@ mod tests {
         client.clear_keys();
         assert_eq!(host.call(&mut client, ClientEvent::ReadKey, None), reset);
         assert_eq!(host.call(&mut client, ClientEvent::ReadKey, None), empty);
+    }
+
+    #[test]
+    fn activity_is_opt_in_and_reports_only_the_latest_change() {
+        let mut host = Harness::new();
+        let mut client = ready(&mut host, 0);
+        let empty = CompositorEvent::Rejected(Rejection::NoEvent);
+        let activity = |focused, minimized| CompositorEvent::Activity { focused, minimized };
+        // Not selected: a client that cannot decode the event never sees it.
+        client.set_activity(true, false);
+        assert_eq!(host.call(&mut client, ClientEvent::NextEvent, None), empty);
+        assert_eq!(
+            host.call(&mut client, ClientEvent::SelectActivity, None),
+            activity(true, false)
+        );
+        assert_eq!(host.call(&mut client, ClientEvent::NextEvent, None), empty);
+        // Two changes between polls: only where it ended up.
+        client.set_activity(false, false);
+        client.set_activity(true, true);
+        assert_eq!(
+            host.call(&mut client, ClientEvent::NextEvent, None),
+            activity(false, true)
+        );
+        assert_eq!(host.call(&mut client, ClientEvent::NextEvent, None), empty);
+        // A change and back before a poll is no change.
+        client.set_activity(true, false);
+        client.set_activity(false, true);
+        assert_eq!(host.call(&mut client, ClientEvent::NextEvent, None), empty);
+        // A waiting client is woken by it.
+        client.set_activity(true, false);
+        host.call(&mut client, ClientEvent::ReadKey, None);
+        assert!(!host.prepare(&client, ClientEvent::WaitEvent, None).wait);
+        assert_eq!(
+            host.call(&mut client, ClientEvent::WaitEvent, None),
+            activity(true, false)
+        );
     }
 
     #[test]

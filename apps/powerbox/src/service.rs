@@ -9,6 +9,7 @@
 //! exited app's grants away the moment the compositor reports it, so that
 //! never waits behind an open dialog or page.
 
+use crate::appdata::{APP_DATA, app_data_path, inside_app_data};
 use crate::dialog::{self, Dialog, Entry, Folders, Outcome};
 use crate::page::{self, GRANT_FILES_RW, Grants, Page};
 use crate::state::{Session, Shared};
@@ -276,6 +277,10 @@ fn pick(
     pause: Notification,
 ) -> PickEnd {
     let request = job.request;
+    // The app's own data is not a user file: no switch and no dialog.
+    if request.kind == PickKind::AppData {
+        return app_data(link, ctx, job, pause);
+    }
     let (files_off, write_off) = ctx.switches(job.info.id);
     let wants_write = request.write && request.kind != PickKind::SaveFile;
     if files_off || (wants_write && write_off) {
@@ -314,6 +319,45 @@ fn pick(
                 PickEnd::Unavailable
             }
         },
+    }
+}
+
+/// `AppData` (GUI-115, ADR-0038 section 5): the app's private folder
+/// `APP_DATA/<id>/data`, made on first use, granted read-write to this
+/// app instance only. Not kept and not on the Permissions page: it is the
+/// app's own, and the grant ends when the app does.
+fn app_data(link: &Endpoint, ctx: &mut Ctx<'_>, job: &Job<'_>, pause: Notification) -> PickEnd {
+    let Some(path) = app_data_path(job.info.id) else {
+        return PickEnd::NotAllowed;
+    };
+    let files = ctx.files;
+    // The home (normally there already), `/user/apps`, `/user/apps/<id>`,
+    // then `/user/apps/<id>/data`.
+    let home = &APP_DATA[..APP_DATA.len() - b"/apps".len()];
+    let app = &path[..path.len() - b"/data".len()];
+    let made = [home, APP_DATA, app, &path]
+        .into_iter()
+        .try_for_each(|folder| files.make_folder(folder));
+    let offered = made.map_err(Some).and_then(|()| {
+        offer(
+            link,
+            files,
+            job.serial,
+            ObjectKind::Folder,
+            Some("data"),
+            pause,
+            || files.grant(&path, Access::ReadWrite, job.app),
+        )
+    });
+    match offered {
+        Ok(_) => PickEnd::Done,
+        Err(Some(FileError::Locked)) => PickEnd::Unavailable,
+        Err(why) => {
+            let _ = libtoren::debug_write("powerbox: app data failed: ");
+            let _ = libtoren::debug_write(why.map_or("compositor", FileError::text));
+            let _ = libtoren::debug_write("\n");
+            PickEnd::Unavailable
+        }
     }
 }
 
@@ -384,6 +428,11 @@ fn deliver(
         Outcome::Folder { path } => (path, ObjectKind::Folder),
         Outcome::Cancelled => return Ok(()),
     };
+    // The dialog never lists the apps' private folders; refuse them here
+    // too, whatever path it produced (and `/user` itself, which holds them).
+    if inside_app_data(path) {
+        return Err("app data is private to each app");
+    }
     // A save always writes; an open or a folder as the app asked (the
     // compositor checked `files-rw` for that, the powerbox the switch).
     let write = job.request.write || job.request.kind == PickKind::SaveFile;

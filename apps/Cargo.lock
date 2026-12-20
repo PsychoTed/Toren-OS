@@ -403,6 +403,7 @@ version = "0.1.0"
 dependencies = [
  "libtoren",
  "linked_list_allocator",
+ "toren-fs",
  "toren-gui",
  "toren-gui-proto",
  "toren-settings",

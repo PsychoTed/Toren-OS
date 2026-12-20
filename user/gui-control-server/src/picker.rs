@@ -312,10 +312,14 @@ impl Picker {
     ) -> Result<u64, Rejection> {
         let grants = app.map_or(0, |app| app.grants);
         let needs_rw = request.write && request.kind != PickKind::SaveFile;
-        if grants & GRANT_FILES == 0
-            || (needs_rw && grants & GRANT_FILES_RW == 0)
-            || (request.kind.shows_dialog() && !input_recent)
-        {
+        // Every launched app has its own data folder (ADR-0038 section 5):
+        // no manifest grant, but never a window the session started itself.
+        let allowed = if request.kind == PickKind::AppData {
+            app.is_some()
+        } else {
+            grants & GRANT_FILES != 0 && (!needs_rw || grants & GRANT_FILES_RW != 0)
+        };
+        if !allowed || (request.kind.shows_dialog() && !input_recent) {
             return Err(Rejection::NotAllowed);
         }
         if self.active(client).is_some() {
@@ -445,6 +449,21 @@ mod tests {
             picker.admit(1, Some(EDITOR), false, &PickRequest::recent_files()),
             Ok(1)
         );
+    }
+
+    #[test]
+    fn every_launched_app_may_ask_for_its_data_folder() {
+        let picker = connected();
+        let data = PickRequest::app_data();
+        assert_eq!(
+            picker.admit(1, None, false, &data),
+            Err(Rejection::NotAllowed)
+        );
+        let no_files = AppIdentity {
+            grants: 0b11,
+            ..EDITOR
+        };
+        assert_eq!(picker.admit(1, Some(no_files), false, &data), Ok(1));
     }
 
     #[test]
