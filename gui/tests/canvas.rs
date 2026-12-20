@@ -595,9 +595,9 @@ impl App for Overflow {
                     1.4,
                     6.0,
                     1.0,
-                    Text::data("WWWWWWWWWW"),
+                    Text::data("WWWWWWWWWW"), // i18n: data (test)
                     TextStyle::new(1.0, Role::Text),
-                ); // i18n: data (test)
+                );
         }
         if !self.framed {
             return board.into();
