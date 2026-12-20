@@ -21,15 +21,11 @@ pub const ENTRIES_WIDTH: u32 = 184;
 const WIDTH: u32 = GROUPS_WIDTH + ENTRIES_WIDTH;
 pub const ROW_HEIGHT: u32 = 24;
 const PANEL_GAP: u32 = 4;
-/// Installed apps: (label message ID, launch index). Only the terminal so
-/// far; the dock shows the same label.
-pub const APPS: [(&str, u32); 2] = [("menu-app-terminal", 0), ("menu-app-calculator", 1)];
-/// The app ID of each entry of [`APPS`]; the index is the kernel's
-/// launcher list (`kernel/src/session_launcher.rs`).
-const APP_IDS: [&str; 2] = ["terminal", "calculator"];
+use crate::apps::APPS;
 
+/// An app is installed when the ISO has its manifest (ADR-0036).
 fn installed(app: &str) -> bool {
-    APP_IDS.contains(&app)
+    APPS.iter().any(|a| a.id == app)
 }
 
 /// The window slot that receives keyboard input. While a keyboard launch is
@@ -252,10 +248,10 @@ impl Menu {
                 target: Target::App(app),
                 keyboard,
             } => {
-                let index = APP_IDS.iter().position(|id| *id == app)?;
+                let index = APPS.iter().position(|a| a.id == app)?;
                 self.close();
                 return Some(MenuAction::Launch {
-                    index: APPS[index].1,
+                    index: index as u32,
                     keyboard,
                 });
             }
@@ -415,8 +411,11 @@ mod tests {
     use super::*;
     use crate::placement::TASK;
 
-    /// Places has the most rows (six), so the menu is six rows tall.
-    const ROWS: u32 = 6;
+    /// The menu is as tall as its longest group: Places (six rows) or
+    /// Programs, whose rows come from the app manifests (ADR-0036).
+    fn rows() -> u32 {
+        DEFAULT.iter().map(|g| g.rows.len() as u32).max().unwrap()
+    }
 
     fn output(panel_y: u32) -> Output {
         // The space below a button ends at the bottom of the output.
@@ -437,7 +436,7 @@ mod tests {
         let rect = menu.menu_rect(Menu::BUTTON, output(480));
         assert_eq!(
             rect,
-            Rect(8, 8 + ROW_HEIGHT + PANEL_GAP, WIDTH, ROWS * ROW_HEIGHT)
+            Rect(8, 8 + ROW_HEIGHT + PANEL_GAP, WIDTH, rows() * ROW_HEIGHT)
         );
         assert!(rect.intersect(Menu::BUTTON).is_none());
     }
@@ -483,7 +482,7 @@ mod tests {
     #[test]
     fn menu_follows_a_floating_button_and_stays_on_the_output() {
         let menu = Menu::new(true);
-        let rows = ROW_HEIGHT * ROWS;
+        let rows = ROW_HEIGHT * rows();
         // Room above: open above with the same gap as on the panel.
         let button = Rect(300, 200, TASK - 1, ROW_HEIGHT);
         assert_eq!(
@@ -555,16 +554,34 @@ mod tests {
         menu.key(key(LEFT_SUPER, true));
         menu.key(key(LEFT_SUPER, false));
         assert!(menu.visible);
-        // Up twice from Terminal, past Calculator, selects Files, which is
-        // not installed.
-        assert_eq!(menu.key(key(0x148, true)), (true, None));
-        menu.key(key(0x148, false));
-        assert_eq!(menu.key(key(0x148, true)), (true, None));
+        // Files is not installed. The rows before it depend on the app
+        // manifests (ADR-0036): Home, then Down past the entries above it.
+        let rows = DEFAULT[0].rows;
+        let files = rows
+            .iter()
+            .position(|r| {
+                matches!(
+                    r,
+                    Row::Entry {
+                        target: Target::Place(_) | Target::App("files"),
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        assert_eq!(menu.key(key(0x147, true)), (true, None));
+        for _ in rows[..files]
+            .iter()
+            .filter(|r| matches!(r, Row::Entry { .. }))
+        {
+            menu.key(key(0x150, true));
+            menu.key(key(0x150, false));
+        }
         assert_eq!(menu.key(key(ENTER, true)), (true, None));
         assert!(menu.visible && menu.notice);
         let lines: Vec<Line> = menu.lines().collect();
         assert_eq!(
-            lines[1],
+            lines[files],
             Line::Entry {
                 label: "menu-not-installed",
                 selected: true,
@@ -619,7 +636,7 @@ mod tests {
     #[test]
     fn menu_leaves_a_gap_before_the_apps_button() {
         let Rect(_, top, _, height) = Menu::default().menu_rect(bottom_button(200), output(200));
-        assert_eq!(height, ROWS * ROW_HEIGHT);
+        assert_eq!(height, rows() * ROW_HEIGHT);
         assert_eq!(top + height, 196);
         assert!(
             Menu::default()
@@ -676,9 +693,13 @@ mod tests {
     fn click_requires_release_on_the_same_menu_entry() {
         let mut menu = Menu::default();
         let button = Point(TASK + 2, 201);
-        // The Terminal entry: fifth row of the right pane.
-        let menu_top = 196 - ROWS * ROW_HEIGHT;
-        let app = Point(TASK + GROUPS_WIDTH + 2, menu_top + 4 * ROW_HEIGHT + 2);
+        // The Terminal entry: the last row of Programs, in the right pane.
+        let menu_top = 196 - rows() * ROW_HEIGHT;
+        let terminal = DEFAULT[0].rows.len() as u32 - 1;
+        let app = Point(
+            TASK + GROUPS_WIDTH + 2,
+            menu_top + terminal * ROW_HEIGHT + 2,
+        );
         assert_eq!(
             menu.pointer(button, bottom_button(200), output(200), true),
             (true, None)

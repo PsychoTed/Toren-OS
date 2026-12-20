@@ -47,8 +47,9 @@ USER_PROGRAMS := elftest
 USER_WORKSPACE_PROGRAMS := ipc-demo-server ipc-demo-client gui-control-server gui-control-client gui-control-client-alt xhci-driver virtio-blk-driver ahci-driver nvme-driver part-server tfs-server tfs-client terminal fsread settings-server shell unlock hello ticker acpi-server i2c-hid-driver
 # The commit shown by the boot banner, `ver` and `hwinfo` (hardware reports).
 export TOREN_COMMIT ?= $(shell git rev-parse --short=12 HEAD 2>/dev/null)
-# Apps on the toolkit (ADR-0033): the apps/ workspace (apps/target).
-APP_PROGRAMS := calculator
+# Apps on the toolkit (ADR-0033): the apps/ workspace (apps/target). Every folder with an
+# app manifest (apps/<id>/app.conf, ADR-0036) is one, with a binary and boot module <id>.
+APP_PROGRAMS := $(sort $(patsubst apps/%/app.conf,%,$(wildcard apps/*/app.conf)))
 APP_FEATURES ?=
 USER_TARGET := x86_64-unknown-none
 USER_CARGO_FLAGS ?=
@@ -63,6 +64,9 @@ endif
 # the installer writes: the default entries leave them off the boot line, which would win.
 boot_conf_config = sed -e 's/^\(    cmdline:.*\)lang=en keymap=us */\1/' -e '/^    cmdline: *$$/d' \
 	-e '/^    path: boot():\/boot\/kernel$$/a\    module_path: boot():/toren/boot.conf'
+# Expand the `# apps` line of every boot entry into one module per app manifest.
+apps_config = awk -v apps="$(APP_PROGRAMS)" '/^    \# apps: /{ n = split(apps, a, " "); \
+	for (i = 1; i <= n; i++) print "    module_path: boot():/boot/user/" a[i]; next } 1'
 wallpaper_config = sed $(if $(WALLPAPER_PNG),,-e '/module_path:.*\/wallpaper\.png$$/d' -e '/module_path:.*\/image-decoder$$/d') $(if $(WALLPAPER_OVERLAY),,-e '/module_path:.*\/overlay\.png$$/d') -e ''
 USER_RUSTFLAGS := -C relocation-model=static -C link-arg=--image-base=0x400000
 # The installer (user/installer) carries the ESP image, so it is built after it, on its own.
@@ -92,7 +96,7 @@ esp-image: kernel user $(LIMINE_DIR)
 	mformat -C -i $(ESP_IMAGE) -T 524288 -h 64 -s 32 -F -v TOREN-ESP ::
 	mmd -i $(ESP_IMAGE) ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine ::/boot/user ::/toren
 	mcopy -i $(ESP_IMAGE) $(LIMINE_DIR)/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
-	awk '/^\//{ skip = ($$0 ~ /^\/Install /) } !skip' "$(LIMINE_CONFIG)" | $(wallpaper_config) | $(boot_conf_config) > build/limine-disk.conf
+	awk '/^\//{ skip = ($$0 ~ /^\/Install /) } !skip' "$(LIMINE_CONFIG)" | $(wallpaper_config) | $(apps_config) | $(boot_conf_config) > build/limine-disk.conf
 	python3 -I tools/boot_conf.py build/boot.conf
 	mcopy -i $(ESP_IMAGE) build/boot.conf ::/toren/boot.conf
 	mcopy -i $(ESP_IMAGE) build/limine-disk.conf ::/boot/limine/limine.conf
@@ -121,7 +125,7 @@ define make_iso
 	rm -rf $(2)
 	mkdir -p $(2)/boot/limine $(2)/EFI/BOOT
 	cp $(1) $(2)/boot/kernel
-	$(wallpaper_config) "$(LIMINE_CONFIG)" > $(2)/boot/limine/limine.conf
+	$(wallpaper_config) "$(LIMINE_CONFIG)" | $(apps_config) > $(2)/boot/limine/limine.conf
 	mkdir -p $(2)/boot/user
 	for p in $(USER_PROGRAMS); do cp user/$$p/target/$(USER_TARGET)/release/$$p $(2)/boot/user/ || exit 1; done
 	for p in $(USER_WORKSPACE_PROGRAMS) $(INSTALLER); do cp user/target/$(USER_TARGET)/release/$$p $(2)/boot/user/ || exit 1; done

@@ -598,13 +598,15 @@ pub fn start_session(compositor: Target, clients: &[Target], managed: bool) -> R
         let gui_grant = Grant { name: SESSION_GUI_CAP, object: Object::Endpoint(gui), rights: rights::SEND | rights::GRANT, under: None, flags: 0 };
         let reconnect_grant = Grant { name: SESSION_RECONNECT_CAP, object: Object::Endpoint(reconnect), rights: rights::SEND, under: None, flags: 0 };
         // The terminal window runs the same shell as the screen, on its own
-        // pseudo-console; it gets its settings in `start_terminal`.
+        // pseudo-console; it gets its settings in `start_terminal`. Any other
+        // client gets what an app manifest may ask for at most (ADR-0036):
+        // settings read access and the keyboard layout. This path starts
+        // the clients its caller names, with no manifest to read.
         let result = if client.name() == session_launcher::TERMINAL {
             session_launcher::start_terminal(m, crate::arch::keymap().code(), &[gui_grant, reconnect_grant])
-        } else if session_launcher::TOOLKIT_APPS.contains(&client.name()) {
-            session_launcher::start_app(m, &[gui_grant, reconnect_grant])
         } else {
-            start_module(m, "", &[gui_grant, reconnect_grant])
+            let grants = session_launcher::GRANT_SETTINGS_READ | session_launcher::GRANT_KEYMAP;
+            session_launcher::start_app(m, grants, &[gui_grant, reconnect_grant])
         };
         match result {
             Ok(p) => {

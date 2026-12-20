@@ -119,7 +119,7 @@ Addresses are strings in hex, since JSON numbers above 2^53 lose precision in ma
 
 ## Syscalls in ABI v0 (v0.4, v0.5)
 
-Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). ABI 0.6 (0.5, program loader) adds the startup block, no new syscalls. 21–22 since ABI 0.7 (memory objects); ABI 0.8 adds revocation of mappings (arguments 4 and 5 of 22); 23 since ABI 0.9 (the screen); 24–25 since ABI 0.10 (input); 26 since ABI 0.11 (endpoint binding). ABI 0.12 defines single-use capability admission. 27 since ABI 0.13 (PCI configuration reads), 28 since ABI 0.14 (PCI MMIO). ABI 0.15 distinguishes PCI MMIO probe contention. ABI 0.16 adds assignment-scoped direct DMA allocation (29). ABI 0.17 adds explicit xHCI bus mastering (30). ABI 0.18 adds xHCI MSI binding (31). ABI 0.19 adds keyboard key injection from an `input-source` capability (32); ABI 0.20 adds pointer injection (33) and the wheel axis. ABI 0.21 adds the read-only wall clock (34). ABI 0.22 lets `pci_irq_bind` (31) bind one MSI-X vector on functions without MSI (virtio-blk, DOS-168). ABI 0.23 adds the optional session-launcher startup service without new syscalls. ABI 0.24 adds power-off and restart from a `power` capability (35). ABI 0.25 adds the kernel random generator (36, TFS-026). ABI 0.26 adds user-space process creation (37, 38; ADR-0030). ABI 0.27 adds the `console` capability (39–41) for the shell in user mode. ABI 0.28 adds read-only system information (42) from a `system-info` capability. ABI 0.29 adds the launcher (43) from a `launcher` capability and `process_ctl` op 4 (process id). ABI 0.30 adds the spawn flag `CAPTURE_OUTPUT` with `process_ctl` op 5 (read a child's output), `sys_info` kind 12 (clocks and the RTC date) with console columns and rows in kind 10, and launcher op 8 (the installer). ABI 0.31 lets the caller lend its `console` to the installer (launcher op 8's argument). ABI 0.32 lets launcher op 8 carry the caller's language for the installed disk's `toren/boot.conf` (ADR-0028). ABI 0.33 adds pseudo-consoles for terminal windows: `console_host` (44) on a `console-host` capability (kind 13). ABI 0.34 fills bytes 19 and 20 of `display_info` (23) with the panel's width and height in centimetres from its EDID (0 = unknown). ABI 0.35 adds launcher op 9 (`keytest`). ABI 0.36 adds `irq_line` (45): a firmware-described interrupt line of a device behind an assigned controller (the I2C touchpad's GSI). ABI 0.37 adds kind 1 to `wall_clock_get` (34): nanoseconds since 1970, for file times (DOS-214). Invalid pointers and arguments always return an error code,
+Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). ABI 0.6 (0.5, program loader) adds the startup block, no new syscalls. 21–22 since ABI 0.7 (memory objects); ABI 0.8 adds revocation of mappings (arguments 4 and 5 of 22); 23 since ABI 0.9 (the screen); 24–25 since ABI 0.10 (input); 26 since ABI 0.11 (endpoint binding). ABI 0.12 defines single-use capability admission. 27 since ABI 0.13 (PCI configuration reads), 28 since ABI 0.14 (PCI MMIO). ABI 0.15 distinguishes PCI MMIO probe contention. ABI 0.16 adds assignment-scoped direct DMA allocation (29). ABI 0.17 adds explicit xHCI bus mastering (30). ABI 0.18 adds xHCI MSI binding (31). ABI 0.19 adds keyboard key injection from an `input-source` capability (32); ABI 0.20 adds pointer injection (33) and the wheel axis. ABI 0.21 adds the read-only wall clock (34). ABI 0.22 lets `pci_irq_bind` (31) bind one MSI-X vector on functions without MSI (virtio-blk, DOS-168). ABI 0.23 adds the optional session-launcher startup service without new syscalls. ABI 0.24 adds power-off and restart from a `power` capability (35). ABI 0.25 adds the kernel random generator (36, TFS-026). ABI 0.26 adds user-space process creation (37, 38; ADR-0030). ABI 0.27 adds the `console` capability (39–41) for the shell in user mode. ABI 0.28 adds read-only system information (42) from a `system-info` capability. ABI 0.29 adds the launcher (43) from a `launcher` capability and `process_ctl` op 4 (process id). ABI 0.30 adds the spawn flag `CAPTURE_OUTPUT` with `process_ctl` op 5 (read a child's output), `sys_info` kind 12 (clocks and the RTC date) with console columns and rows in kind 10, and launcher op 8 (the installer). ABI 0.31 lets the caller lend its `console` to the installer (launcher op 8's argument). ABI 0.32 lets launcher op 8 carry the caller's language for the installed disk's `toren/boot.conf` (ADR-0028). ABI 0.33 adds pseudo-consoles for terminal windows: `console_host` (44) on a `console-host` capability (kind 13). ABI 0.34 fills bytes 19 and 20 of `display_info` (23) with the panel's width and height in centimetres from its EDID (0 = unknown). ABI 0.35 adds launcher op 9 (`keytest`). ABI 0.36 adds `irq_line` (45): a firmware-described interrupt line of a device behind an assigned controller (the I2C touchpad's GSI). ABI 0.37 adds kind 1 to `wall_clock_get` (34): nanoseconds since 1970, for file times (DOS-214). ABI 0.38 changes the session launcher request from an app index to a boot-module name with grant bits from the app's manifest (ADR-0036). Invalid pointers and arguments always return an error code,
 never a fault in the kernel.
 
 | No. | Name | Arguments → value |
@@ -578,20 +578,32 @@ grants its compositor a private, non-transferable, SEND-only endpoint named
 launcher UI is implemented. Existing sessions with prestarted clients keep
 their existing startup and reconnect contract.
 
-Call the endpoint with exactly one little-endian `u32` app index, no
-capabilities, and a zero-byte reply buffer. Index 0 is the terminal
-(module `terminal`). On success the reply has no bytes and one non-transferable
-RECEIVE capability for a fresh GUI endpoint. The terminal receives the SEND and
-GRANT side as `gui`, the `console-host` of a new shell on its own
-pseudo-console, its settings grant when available, and the session keyboard
-layout. It gets no file-service grant: its shell has one, as the screen's has. The app list, executable, arguments and grants are
-owned by the supervisor. The caller cannot supply a path, arguments,
-environment or grants.
+Call the endpoint with no capabilities and a request of 5–28 bytes (ABI 0.38;
+before, a `u32` index into a kernel list): a little-endian `u32` of grant bits,
+then the app's boot-module name (1–24 of `a-z`, `0-9`, `-`). The compositor
+takes both from the app's manifest at build time (ADR-0036); the kernel never
+reads a manifest. On success the reply has no bytes and one non-transferable
+RECEIVE capability for a fresh GUI endpoint.
 
-Unknown indices or malformed requests give `INVALID_ARGUMENT`. The supervisor
+| Bit | Grant (manifest name) | The app gets |
+|---|---|---|
+| — | `window` | the SEND and GRANT side of the GUI endpoint as `gui` (always) |
+| 0 | `settings-read` | `settings-read`: get and watch only (GUI-082), when the settings service runs |
+| 1 | `keymap` | the session keyboard layout (`us`, `se`) as its argument; otherwise no argument |
+
+Any other bit gives `INVALID_ARGUMENT`: the set is closed, and a new grant kind
+is a kernel change. The name `terminal` takes no bits and gets its own grants: the
+terminal receives `gui`, the `console-host` of a new shell on its own
+pseudo-console, its settings grant when available, and the session keyboard
+layout. It gets no file-service grant: its shell has one, as the screen's has.
+The caller cannot supply a path, arguments, environment or other grants.
+
+A malformed request (bad length, name or bits) gives `INVALID_ARGUMENT`; a name
+that is no boot module gives `NOT_SUPPORTED` before it counts against the
+interval below. The supervisor
 serializes requests, admits at most one start attempt per 250 ms, and permits
-one launched terminal at a time per session; a request above either limit gives
-`WOULD_BLOCK`. The interval also applies to failed start attempts. A missing or unsupported
+four launched apps at a time per session; a request above either limit gives
+`WOULD_BLOCK`. The interval also applies to failed start attempts. An unsupported
 module gives `NOT_SUPPORTED`; an invalid image gives `INVALID_ARGUMENT`, a W^X
 violation gives `WX_VIOLATION`, and memory exhaustion gives `NO_MEMORY`. A full
 thread or stack table gives `WOULD_BLOCK`. A missing supervisor closes the receive side
@@ -600,7 +612,7 @@ the supervisor drops its receive side and the terminal observes `PEER_DEAD`.
 Window focus remains under the compositor's existing user-action rule.
 
 This is a temporary kernel session service pending the user-space supervisor
-and its ADR-0027 app manifest. An empty managed session gets one compositor
+(ADR-0030); the request format is meant to outlive it (ADR-0036). An empty managed session gets one compositor
 restart on exit status 2. After 60 seconds of uninterrupted compositor uptime,
 the restart allowance is restored. A second exit status 2 before that interval,
 a failed replacement start, or any other exit returns the display to the
