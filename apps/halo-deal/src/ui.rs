@@ -1,9 +1,10 @@
 use crate::{
     game::*,
     ids::{
-        ACTIONS, AUTO, BACK, COLUMN, FACE_0, FACE_1, FACE_2, FACE_3, GOAL, HALO_DEAL_TITLE, HELP,
-        HIDDEN, HOME as HOME_ID, JUMP, KEYS, MODE, MORE, NEW, RESTART, RULES, SEND, STATS,
-        STOCK as STOCK_ID, UNDO, WASTE as WASTE_ID, WON,
+        ACTIONS, AUTO, BACK, COLUMN, COLUMN_0, COLUMN_1, COLUMN_2, COLUMN_3, FACE_0, FACE_1,
+        FACE_2, FACE_3, GOAL, HALO_DEAL_TITLE, HELP, HIDDEN, HOME as HOME_ID, JUMP, KEYS, MODE,
+        MORE, NEW, RANK, RESTART, RULES, SEND, STATS, STOCK as STOCK_ID, UNDO, WASTE as WASTE_ID,
+        WON,
     },
 };
 use Role::{Accent, Ok, Surface, SurfaceRaised, TextBright, TextDim, Warning};
@@ -367,6 +368,18 @@ fn glyph(mut b: Canvas<Msg>, s: usize, x: f32, y: f32, r: f32) -> Canvas<Msg> {
         )
     }
 }
+fn ranked(id: MsgId, c: Card) -> Text {
+    let key = match c.rank() {
+        1 => "ace",
+        11 => "jack",
+        12 => "queen",
+        13 => "king",
+        _ => "number",
+    };
+    Text::id(id)
+        .with("rank", key.to_string())
+        .with("number", c.rank() as i64)
+}
 fn card(mut b: Canvas<Msg>, x: f32, y: f32, c: Card, down: bool, selected: bool) -> Canvas<Msg> {
     let edge = if selected {
         Ok
@@ -402,7 +415,7 @@ fn card(mut b: Canvas<Msg>, x: f32, y: f32, c: Card, down: bool, selected: bool)
         y + 1.,
         32.,
         21.,
-        Text::data(alloc::format!("{}", c.rank())),
+        ranked(RANK, c),
         TextStyle::new(17., TextBright),
     );
     b = glyph(b, s, x + 70., y + 11., 7.);
@@ -427,27 +440,17 @@ impl Table {
             };
             let x = slot as f32 * 100. + 6.;
             let y = if p < 7 { 130. } else { 6. };
-            let key = match p {
-                STOCK => STOCK_ID,
-                WASTE => WASTE_ID,
-                HOME.. => HOME_ID,
-                _ => COLUMN,
-            };
-            let mut name = Text::id(key)
-                .with("n", cards.len() as i64)
-                .with("p", (if p >= HOME { p - HOME } else { p } + 1) as i64);
-            if p < 7
-                && let Some(c) = cards.last()
-            {
-                name = name
-                    .with(
-                        "suit",
-                        ["spades", "hearts", "clubs", "diamonds"][c.suit()].to_string(),
-                    )
-                    .with("rank", c.rank() as i64)
-            } else if p < 7 {
-                name = name.with("suit", "empty".to_string())
+            let name = match p {
+                STOCK => Text::id(STOCK_ID),
+                WASTE => Text::id(WASTE_ID),
+                HOME.. => Text::id(HOME_ID),
+                _ => cards.last().map_or_else(
+                    || Text::id(COLUMN),
+                    |&c| ranked([COLUMN_0, COLUMN_1, COLUMN_2, COLUMN_3][c.suit()], c),
+                ),
             }
+            .with("n", cards.len() as i64)
+            .with("p", (if p >= HOME { p - HOME } else { p } + 1) as i64);
             let id = encode((p, PILE));
             b = b
                 .stroke_rect(x, y, W, H, 1., TextDim)
@@ -479,8 +482,7 @@ impl Table {
                 let name = if down {
                     Text::id(HIDDEN)
                 } else {
-                    Text::id([FACE_0, FACE_1, FACE_2, FACE_3][c.suit()])
-                        .with("rank", c.rank() as i64)
+                    ranked([FACE_0, FACE_1, FACE_2, FACE_3][c.suit()], c)
                 };
                 let id = encode((p, i));
                 let sel = self.held.is_some_and(|(a, j)| p == a && i >= j);
@@ -566,6 +568,26 @@ mod tests {
         table.action('r');
         assert_eq!(table.game.board, board);
         assert_eq!(table.game.moves, 0);
+    }
+    #[test]
+    fn translated_ace_and_tableau() {
+        let mut ui = test_ui();
+        for (locale, name) in [
+            ("en", "ace of spades"),
+            ("sv", "spader ess"),
+            ("de", "Pik Ass"),
+            ("fr", "as de pique"),
+        ] {
+            ui.set_language(locale).unwrap();
+            assert_eq!(
+                ui.semantics()
+                    .iter()
+                    .filter(|n| n.name.contains(name))
+                    .count(),
+                2,
+                "{locale}"
+            );
+        }
     }
     #[test]
     fn drag_back_is_not_a_click() {
