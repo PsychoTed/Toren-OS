@@ -35,6 +35,8 @@ fn tile(mut p: Panel, s: &Scanner, i: usize, x: f32, y: f32, d: f32) -> Panel {
         msg::COVERED
     } else if c.count == 0 {
         msg::EMPTY
+    } else if c.count == 1 {
+        msg::ONE_NEAR
     } else {
         msg::NEAR
     };
@@ -164,7 +166,7 @@ pub(super) fn draw(s: &Scanner) -> Element<Action> {
         Phase::Clear => (msg::CLEAR, Ok),
     };
     let marks = b.cells.iter().filter(|c| c.marked).count();
-    let remaining = b.charges as i64 - marks as i64;
+    let remaining = b.charges.saturating_sub(marks) as i64;
     let percent = (100 * b.cells.iter().filter(|c| c.open && !c.charge).count()
         / (b.cells.len() - b.charges)) as i64;
     let mut p = canvas(width, 620.)
@@ -267,6 +269,10 @@ pub(super) fn draw(s: &Scanner) -> Element<Action> {
                 )
                 .role(SemanticRole::Label),
             )
+            .region(
+                region(503, 24., 519., 852., 3., number(msg::SURVEY, percent))
+                    .role(SemanticRole::Label),
+            )
             .fill_rect(24., 519., 852. * percent as f32 / 100., 3., Accent)
             .text(
                 24.,
@@ -283,6 +289,8 @@ pub(super) fn draw(s: &Scanner) -> Element<Action> {
             .into_iter()
             .enumerate()
         {
+            let restart = id == msg::RESET;
+            let active = !restart && j == s.mode;
             let x = 318. + j as f32 * 141.;
             p = p
                 .rounded_rect(
@@ -291,7 +299,7 @@ pub(super) fn draw(s: &Scanner) -> Element<Action> {
                     134.,
                     40.,
                     8.,
-                    if j == 3 { Accent } else { SurfaceRaised },
+                    if restart { Accent } else { SurfaceRaised },
                 )
                 .text(
                     x,
@@ -301,20 +309,22 @@ pub(super) fn draw(s: &Scanner) -> Element<Action> {
                     Text::id(id),
                     style(
                         16.,
-                        match j {
-                            2 => Accent,
-                            3 => Background,
-                            _ => TextBright,
+                        if restart {
+                            Background
+                        } else if active {
+                            Accent
+                        } else {
+                            TextBright
                         },
                     ),
                 )
                 .region(
                     region(510 + j as u32, x, 534., 134., 40., Text::id(id))
                         .role(SemanticRole::Button)
-                        .selected(j == s.mode)
-                        .on_press(Action::Mode(j.min(2))),
+                        .selected(active)
+                        .on_press(Action::Mode(if restart { s.mode } else { j })),
                 );
-            if j == s.mode {
+            if active {
                 p = p.fill_rect(x + 30., 571., 74., 3., Accent)
             }
         }

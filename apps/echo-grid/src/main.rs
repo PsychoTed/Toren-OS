@@ -225,6 +225,38 @@ mod tests {
         assert_eq!(u.app().seconds, 0);
     }
     #[test]
+    fn wide_progress_and_restart() {
+        let mut u = ui(100, 2);
+        press(&mut u, scancode::SPACE);
+        let b = &u.app().board;
+        let progress =
+            100 * b.cells.iter().filter(|c| c.open).count() / (b.cells.len() - b.charges);
+        u.set_language("sv").unwrap();
+        assert!(
+            u.semantics()
+                .iter()
+                .any(|n| n.name == alloc::format!("Utforskat {progress} %"))
+        );
+        click(&mut u, "Börja om", Button::Primary);
+        assert_eq!(u.app().mode, 2);
+        assert_eq!(u.app().board.phase, Phase::Ready);
+        assert!(u.semantics().iter().any(|n| n.name == "Utforskat 0 %"));
+    }
+    #[test]
+    fn excess_marks_do_not_underflow() {
+        let mut u = ui(100, 0);
+        for i in 0..11 {
+            let name = alloc::format!("Row {}, column {}, covered", i / 9 + 1, i % 9 + 1);
+            click(&mut u, &name, Button::Secondary);
+        }
+        assert_eq!(u.app().board.cells.iter().filter(|c| c.marked).count(), 11);
+        assert!(
+            u.semantics()
+                .iter()
+                .any(|n| n.name == "Charges remaining 0")
+        );
+    }
+    #[test]
     fn scales() {
         for s in [100, 125, 150] {
             let mut u = ui(s, 2);
