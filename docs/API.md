@@ -124,6 +124,7 @@ Designed in [PROPOSAL-GUI-API.md](PROPOSAL-GUI-API.md); summary of what an app t
 | Call | Backed by | Status |
 |---|---|---|
 | open window, title, close/configure events | GUI control protocol (`gui/proto`) | exists: app toolkit `toren_gui::app` (ADR-0033) with the `apps/toren-app` backend; rustdoc with `make app-docs` |
+| app-drawn content (game boards, charts) | toolkit `canvas` with accessible regions (ADR-0033 section 2), CPU rendered with tiny-skia | exists (toolkit apps) |
 | draw into a shared buffer, present | memory objects + protocol | exists |
 | keyboard, pointer, wheel events | delivered by the compositor in the protocol; apps never get the raw `input` capability. Toolkit apps get them as widget messages: `on_press` (primary button, Enter, Space) and `on_secondary_press` (secondary button, Menu key, Shift+F10); the wheel has no widget yet | exists |
 | text input / IME, clipboard, drag and drop | compositor services | missing (service) |

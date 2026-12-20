@@ -121,3 +121,6 @@ signed packages and the owner's approval (ADR-0027, ADR-0034).
   `WaitEvent` cannot be woken by the settings watcher). It wakes earlier
   for an app's timers (`App::timers`).
 - The mouse wheel reaches the backend but no widget uses it yet.
+- `canvas` brings tiny-skia into every app binary, used or not: the
+  calculator grew from 3.41 to 4.03 MB (release, no LTO). Fat LTO with one
+  codegen unit would bring it to 3.13 MB; not switched on yet.

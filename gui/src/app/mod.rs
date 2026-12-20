@@ -100,6 +100,23 @@
 //! assert_eq!(ui.app().taps, 2);
 //! ```
 //!
+//! # What exists
+//!
+//! The toolkit is built in slices (ADR-0033 section 2 has the plan). Today:
+//!
+//! - layout: [`column()`], [`row()`], [`grid()`]; [`Length`], padding, spacing,
+//!   [`Align`];
+//! - widgets: [`label`] (with [`TextSize`], a colour [`Role`], `.status()`),
+//!   [`button`] (primary and secondary press), [`canvas`] (an app-drawn area
+//!   with [`region`]s for keyboard and screen reader; images are drawn
+//!   inside a canvas with [`Image`]);
+//! - input: keys through widgets and [`App::key`], pointer through widgets
+//!   and [`Canvas::on_pointer`], [`App::timers`], focus with [`Task::Focus`];
+//! - the semantic tree ([`Ui::semantics`]), Fluent texts ([`Text`]), theme
+//!   roles ([`Palette`]), logical pixels and output scale.
+//!
+//! Not yet: text input, checkbox, list and scroll, tabs, the wheel.
+//!
 //! # Units
 //!
 //! Sizes in [`WindowSpec`], layout, [`Rect`] and [`SemanticNode::bounds`]
@@ -108,6 +125,7 @@
 //! [`Ui::to_buffer`] for the rounding). Times are [`Duration`]s on the
 //! backend's monotonic clock (in Toren, `clock_get`: nanoseconds since boot).
 
+mod canvas;
 mod layout;
 mod paint;
 mod text;
@@ -115,6 +133,9 @@ mod theme;
 mod timer;
 mod view;
 
+pub use canvas::{
+    Canvas, CanvasPointer, Fit, Image, Paint, Path, Region, TextStyle, canvas, path, region,
+};
 pub use layout::{Rect, WidgetKey};
 pub use text::{Arg, Text};
 pub use theme::{Palette, Role};
@@ -148,6 +169,10 @@ pub enum Task {
     /// Take keyboard focus away from every widget: from now on every key
     /// goes to [`App::key`] until Tab or a click focuses a widget again.
     Unfocus,
+    /// Focus a region of a canvas: the canvas with this [`Element::id`],
+    /// the region with this id (see [`region`]). Nothing changes if either
+    /// does not exist in the new view.
+    FocusRegion(&'static str, u32),
 }
 
 /// An application.
@@ -281,6 +306,8 @@ pub struct SemanticNode {
     pub name: String,
     pub focused: bool,
     pub disabled: bool,
+    /// The current choice among its siblings ([`Region::selected`]).
+    pub selected: bool,
     /// Where it is, in logical pixels (see [`Rect`]). At a scale other than
     /// 100 % the buffer is larger; use [`Ui::to_buffer`] before passing a
     /// point to [`Ui::pointer`].
@@ -297,9 +324,10 @@ pub enum Button {
     Middle,
 }
 
-/// Pointer events as the toolkit uses them, in window pixels. Apps do not
-/// see these: a backend feeds them to [`Ui::pointer`], and widgets turn
-/// them into messages (`on_press`, `on_secondary_press`).
+/// Pointer events as the toolkit uses them. A backend feeds them to
+/// [`Ui::pointer`] in window pixels; widgets turn them into messages
+/// (`on_press`, `on_secondary_press`), and a canvas hands them to its
+/// [`Canvas::on_pointer`] in canvas units ([`CanvasPointer`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Pointer {
@@ -342,6 +370,12 @@ pub struct Ui<A: App> {
     focus: Option<WidgetKey>,
     /// The widget the pointer pressed and with which button, until release.
     armed: Option<(WidgetKey, Button)>,
+    /// The focused region of the focused canvas.
+    region: Option<u32>,
+    /// The region under the pointer when a canvas was armed.
+    armed_region: Option<u32>,
+    /// The canvas with `on_pointer` the pointer is over, for its `Leave`.
+    hover: Option<WidgetKey>,
     timers: timer::Timers<A::Message>,
     closed: bool,
     dirty: bool,
@@ -369,6 +403,9 @@ impl<A: App> Ui<A> {
             title: String::new(),
             focus: None,
             armed: None,
+            region: None,
+            armed_region: None,
+            hover: None,
             timers: timer::Timers::new(),
             closed: false,
             dirty: true,
@@ -485,6 +522,16 @@ impl<A: App> Ui<A> {
         }
         if !alive(&self.armed.as_ref().map(|(key, _)| key.clone())) {
             self.armed = None;
+            self.armed_region = None;
+        }
+        // A focused region survives only in the focused canvas.
+        if let Some(id) = self.region
+            && self.focused_canvas().is_none_or(|c| c.find(id).is_none())
+        {
+            self.region = None;
+        }
+        if !alive(&self.hover) {
+            self.hover = None;
         }
         self.timers.sync(self.app.timers());
         self.dirty = true;
@@ -498,14 +545,21 @@ impl<A: App> Ui<A> {
             Task::Focus(id) => {
                 let key = WidgetKey::Id(id);
                 if self.placed.iter().any(|p| p.key == key && p.focusable()) {
-                    self.focus = Some(key);
-                    self.armed = None;
+                    self.set_focus(Some(key));
                 }
             }
-            Task::Unfocus => {
-                self.focus = None;
-                self.armed = None;
+            Task::FocusRegion(id, region) => {
+                let key = WidgetKey::Id(id);
+                let exists = self
+                    .placed
+                    .iter()
+                    .any(|p| p.key == key && p.canvas().is_some_and(|c| c.find(region).is_some()));
+                if exists {
+                    self.set_focus(Some(key));
+                    self.region = Some(region);
+                }
             }
+            Task::Unfocus => self.set_focus(None),
             Task::None => {}
         }
     }
@@ -513,6 +567,59 @@ impl<A: App> Ui<A> {
     /// The identity of the widget that has keyboard focus, if any.
     pub fn focused(&self) -> Option<&WidgetKey> {
         self.focus.as_ref()
+    }
+
+    /// The focused region of the focused canvas, if any.
+    pub fn focused_region(&self) -> Option<u32> {
+        self.region
+    }
+
+    /// Move focus (a press in progress is cancelled when it moves away).
+    fn set_focus(&mut self, key: Option<WidgetKey>) {
+        if key != self.focus {
+            self.region = None;
+            if self.armed.as_ref().map(|(k, _)| k) != key.as_ref() {
+                self.armed = None;
+                self.armed_region = None;
+            }
+        }
+        self.focus = key;
+        self.dirty = true;
+    }
+
+    fn placed(&self, key: &WidgetKey) -> Option<&Placed<A::Message>> {
+        self.placed.iter().find(|p| p.key == *key)
+    }
+
+    fn focused_canvas(&self) -> Option<&canvas::Canvas<A::Message>> {
+        self.focus
+            .as_ref()
+            .and_then(|key| self.placed(key))
+            .and_then(Placed::canvas)
+    }
+
+    /// Focus a region of the focused canvas and tell the app.
+    fn focus_region(&mut self, id: u32) {
+        if self.region == Some(id) {
+            return;
+        }
+        self.region = Some(id);
+        self.dirty = true;
+        let message = self
+            .focused_canvas()
+            .and_then(|c| c.on_focus.as_ref())
+            .map(|f| f(id));
+        if let Some(message) = message {
+            self.send(message);
+        }
+    }
+
+    /// The message of a region of the focused canvas for a button.
+    fn region_message(&self, id: u32, button: Button) -> Option<A::Message> {
+        self.focused_canvas()
+            .and_then(|c| c.find(id))
+            .and_then(|r| r.message(button))
+            .cloned()
     }
 
     fn message_of(&self, key: &WidgetKey, button: Button) -> Option<A::Message> {
@@ -571,8 +678,53 @@ impl<A: App> Ui<A> {
             (Some(i), false) => (i + 1) % order.len(),
             (Some(i), true) => (i + order.len() - 1) % order.len(),
         };
-        self.focus = Some(order[next].clone());
-        self.dirty = true;
+        self.set_focus(Some(order[next].clone()));
+        // A canvas is entered at its first region, so a screen reader has
+        // something to read at once.
+        let first = self
+            .focused_canvas()
+            .and_then(|c| c.regions.first())
+            .map(|r| r.id);
+        if let Some(first) = first {
+            self.focus_region(first);
+        }
+    }
+
+    /// What the focused widget (or the focused region of a focused canvas)
+    /// sends for a button.
+    fn focused_message(&self, button: Button) -> Option<A::Message> {
+        let focus = self.focus.as_ref()?;
+        if self.focused_canvas().is_some() {
+            self.region.and_then(|id| self.region_message(id, button))
+        } else {
+            self.message_of(focus, button)
+        }
+    }
+
+    /// An arrow key in a focused canvas with regions: move to the nearest
+    /// region that way (from nothing: the first region). True if used.
+    fn arrow(&mut self, key: &Key) -> bool {
+        let (dx, dy) = match key {
+            Key::Named(Named::ArrowLeft) => (-1.0, 0.0),
+            Key::Named(Named::ArrowRight) => (1.0, 0.0),
+            Key::Named(Named::ArrowUp) => (0.0, -1.0),
+            Key::Named(Named::ArrowDown) => (0.0, 1.0),
+            _ => return false,
+        };
+        let Some(canvas) = self.focused_canvas() else {
+            return false;
+        };
+        let target = match self.region {
+            None => canvas.regions.first().map(|r| r.id),
+            Some(from) => canvas.neighbour(from, dx, dy),
+        };
+        if canvas.regions.is_empty() {
+            return false;
+        }
+        if let Some(target) = target {
+            self.focus_region(target);
+        }
+        true
     }
 
     /// A key from the window's input queue: a PC set-1 make code, with
@@ -606,14 +758,13 @@ impl<A: App> Ui<A> {
                 self.move_focus(shift);
                 return;
             }
+            Key::Named(
+                Named::ArrowLeft | Named::ArrowRight | Named::ArrowUp | Named::ArrowDown,
+            ) if plain && !shift && self.arrow(&event.key) => return,
             Key::Named(Named::Enter) | Key::Character(' ')
                 if plain && event.location != toren_keymap::Location::Keypad =>
             {
-                if let Some(message) = self
-                    .focus
-                    .clone()
-                    .and_then(|f| self.message_of(&f, Button::Primary))
-                {
+                if let Some(message) = self.focused_message(Button::Primary) {
                     self.send(message);
                     return;
                 }
@@ -622,11 +773,7 @@ impl<A: App> Ui<A> {
             Key::Named(Named::ContextMenu) | Key::Named(Named::F(10))
                 if plain && shift == (event.key == Key::Named(Named::F(10))) =>
             {
-                if let Some(message) = self
-                    .focus
-                    .clone()
-                    .and_then(|f| self.message_of(&f, Button::Secondary))
-                {
+                if let Some(message) = self.focused_message(Button::Secondary) {
                     self.send(message);
                     return;
                 }
@@ -644,25 +791,53 @@ impl<A: App> Ui<A> {
     /// sends the widget's `on_press` message, the secondary button its
     /// `on_secondary_press` message. Other buttons pressed during a click
     /// are ignored.
+    ///
+    /// Over a canvas, the event also goes to its [`Canvas::on_pointer`] in
+    /// canvas units; a press on a canvas focuses it (and the region under
+    /// the pointer) and captures the pointer until the button is released.
     pub fn pointer(&mut self, x: i32, y: i32, event: Pointer) {
         let logical = |physical: i32| (i64::from(physical) * 100 / i64::from(self.scale)) as i32;
-        let (x, y) = (logical(x), logical(y));
-        let hit = || {
-            self.placed
-                .iter()
-                .find(|p| p.focusable() && p.rect.contains(x, y))
-                .map(|p| p.key.clone())
-        };
+        let (lx, ly) = (logical(x), logical(y));
+        let hit = self
+            .placed
+            .iter()
+            .find(|p| p.focusable() && p.rect.contains(lx, ly))
+            .map(|p| p.key.clone());
+        let is_canvas =
+            |ui: &Self, key: &WidgetKey| ui.placed(key).and_then(Placed::canvas).is_some();
+        // A canvas that was pressed keeps the pointer until the release.
+        let captured = self
+            .armed
+            .as_ref()
+            .map(|(key, _)| key.clone())
+            .filter(|key| is_canvas(self, key));
+        if captured.is_none() {
+            // Hovering: the canvas the pointer left hears about it.
+            let over = hit.clone().filter(|key| {
+                self.placed(key)
+                    .and_then(Placed::canvas)
+                    .is_some_and(|c| c.on_pointer.is_some())
+            });
+            if over != self.hover
+                && let Some(left) = self.hover.take()
+            {
+                self.canvas_pointer(&left, x, y, Pointer::Leave);
+            }
+            self.hover = if event == Pointer::Leave { None } else { over };
+        }
+        if let Some(key) = captured.or_else(|| hit.clone().filter(|k| is_canvas(self, k))) {
+            self.canvas_pointer(&key, x, y, event);
+            return;
+        }
         match event {
             Pointer::Press(Button::Middle) | Pointer::Release(Button::Middle) => {}
             Pointer::Press(button) => {
                 if self.armed.is_some() {
                     return;
                 }
-                let target = hit().filter(|key| self.message_of(key, button).is_some());
+                let target = hit.filter(|key| self.message_of(key, button).is_some());
                 if target.is_some() {
-                    self.focus = target.clone();
-                    self.dirty = true;
+                    self.set_focus(target.clone());
                 }
                 self.armed = target.map(|key| (key, button));
             }
@@ -673,7 +848,7 @@ impl<A: App> Ui<A> {
                 let armed = self.armed.take().map(|(key, _)| key);
                 self.dirty = true;
                 // A click: press and release on the same widget.
-                if let Some(key) = armed.filter(|k| hit().as_ref() == Some(k))
+                if let Some(key) = armed.filter(|k| hit.as_ref() == Some(k))
                     && let Some(message) = self.message_of(&key, button)
                 {
                     self.send(message);
@@ -685,6 +860,79 @@ impl<A: App> Ui<A> {
                 }
             }
             Pointer::Motion => {}
+        }
+    }
+
+    /// A pointer event for the canvas `key` at buffer pixel (x, y).
+    fn canvas_pointer(&mut self, key: &WidgetKey, x: i32, y: i32, event: Pointer) {
+        let scale = self.scale;
+        let Some(placed) = self.placed(key) else {
+            return;
+        };
+        let Some(canvas) = placed.canvas() else {
+            return;
+        };
+        let mapping = canvas::Mapping::new(canvas, paint::scaled_rect(placed.rect, scale));
+        // The middle of the pixel, so that a click lands inside small regions.
+        let (cx, cy) = mapping.to_canvas(x as f32 + 0.5, y as f32 + 0.5);
+        let region = canvas.region_at(cx, cy).map(|r| r.id);
+        let handled = canvas.on_pointer.as_ref().and_then(|handler| {
+            handler(CanvasPointer {
+                x: cx,
+                y: cy,
+                event,
+                region,
+            })
+        });
+        let mut click = None;
+        match event {
+            Pointer::Press(Button::Middle) | Pointer::Release(Button::Middle) | Pointer::Motion => {
+            }
+            Pointer::Press(button) => {
+                if self.armed.is_none() {
+                    self.set_focus(Some(key.clone()));
+                    self.armed = Some((key.clone(), button));
+                    self.armed_region = region;
+                }
+            }
+            Pointer::Release(button) => {
+                if self
+                    .armed
+                    .as_ref()
+                    .is_some_and(|(k, b)| k == key && *b == button)
+                {
+                    self.armed = None;
+                    self.dirty = true;
+                    let pressed = self.armed_region.take();
+                    // A click: press and release on the same region.
+                    if region.is_some() && region == pressed {
+                        click = region.map(|id| (id, button));
+                    }
+                }
+            }
+            Pointer::Leave => {
+                if self.armed.as_ref().is_some_and(|(k, _)| k == key) {
+                    self.armed = None;
+                    self.armed_region = None;
+                    self.dirty = true;
+                }
+            }
+        }
+        if let Some(message) = handled {
+            self.send(message);
+        }
+        // The region under a press gets focus (after the handler's message,
+        // which may have changed the view).
+        if let (Pointer::Press(Button::Primary | Button::Secondary), Some(id)) = (event, region)
+            && self.focus.as_ref() == Some(key)
+            && self.focused_canvas().is_some_and(|c| c.find(id).is_some())
+        {
+            self.focus_region(id);
+        }
+        if let Some((id, button)) = click
+            && let Some(message) = self.region_message(id, button)
+        {
+            self.send(message);
         }
     }
 
@@ -703,6 +951,18 @@ impl<A: App> Ui<A> {
         );
         for (placed, text) in self.placed.iter().zip(&self.texts) {
             let focused = self.focus.as_ref() == Some(&placed.key);
+            if placed.canvas().is_some() {
+                paint::canvas(
+                    self.scale,
+                    &mut canvas,
+                    &mut self.text,
+                    &self.palette,
+                    &self.localizer,
+                    placed,
+                    focused.then_some(self.region),
+                );
+                continue;
+            }
             let pressed = self
                 .armed
                 .as_ref()
@@ -722,28 +982,46 @@ impl<A: App> Ui<A> {
     }
 
     /// The semantic tree: the window, then every widget in reading order.
+    /// A canvas is followed by its regions, in the order the app added them.
     pub fn semantics(&self) -> Vec<SemanticNode> {
-        let window = SemanticNode {
+        let mut nodes = Vec::with_capacity(self.placed.len() + 1);
+        nodes.push(SemanticNode {
             role: SemanticRole::Window,
             name: self.title.clone(),
             focused: false,
             disabled: false,
+            selected: false,
             bounds: self.logical(),
-        };
-        core::iter::once(window)
-            .chain(self.placed.iter().zip(&self.texts).map(|(p, text)| {
-                let (role, disabled) = match &p.widget {
-                    Widget::Label { role } => (*role, false),
-                    Widget::Button { .. } => (SemanticRole::Button, !p.focusable()),
-                };
-                SemanticNode {
-                    role,
-                    name: text.clone(),
-                    focused: self.focus.as_ref() == Some(&p.key),
-                    disabled,
-                    bounds: p.rect,
+        });
+        for (p, text) in self.placed.iter().zip(&self.texts) {
+            let focused = self.focus.as_ref() == Some(&p.key);
+            let (role, disabled) = match &p.widget {
+                Widget::Label { role } => (*role, false),
+                Widget::Button { .. } => (SemanticRole::Button, !p.focusable()),
+                Widget::Canvas(_) => (SemanticRole::Canvas, false),
+            };
+            nodes.push(SemanticNode {
+                role,
+                name: text.clone(),
+                focused: focused && self.region.is_none(),
+                disabled,
+                selected: false,
+                bounds: p.rect,
+            });
+            if let Widget::Canvas(canvas) = &p.widget {
+                let mapping = canvas::Mapping::new(canvas, p.rect);
+                for region in &canvas.regions {
+                    nodes.push(SemanticNode {
+                        role: region.role,
+                        name: region.name.resolve(&self.localizer),
+                        focused: focused && self.region == Some(region.id),
+                        disabled: region.disabled,
+                        selected: region.selected,
+                        bounds: mapping.to_pixels(region.area, p.rect),
+                    });
                 }
-            }))
-            .collect()
+            }
+        }
+        nodes
     }
 }
