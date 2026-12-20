@@ -1740,8 +1740,10 @@ pub fn trigger(crash: Crash) {
         Crash::Wx => unsafe { core::ptr::write_volatile(trigger as *const () as *mut u8, 0xC3) },
         Crash::Relro => {
             // The ISR table lives here; a write must fault, not land.
-            let (start, _) = arch::paging::relro_range();
-            unsafe { core::ptr::write_volatile(start as *mut u8, 0) };
+            let (start, end) = arch::paging::relro_range();
+            if start < end {
+                unsafe { core::ptr::write_volatile(start as *mut u8, 0) };
+            }
         }
         Crash::Hhdm => {
             let code = trigger as *const () as u64;
