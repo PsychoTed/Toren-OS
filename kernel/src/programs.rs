@@ -442,11 +442,19 @@ pub fn test_acpi_server() -> bool {
     };
     let nvs = crate::acpi::take_nvs_snapshot();
     let once = crate::acpi::take_aml_snapshot().is_none() && crate::acpi::take_nvs_snapshot().is_none();
+    let threads = crate::sched::list().len();
+    let kept = crate::selftest::kept_frames();
+    let base = (crate::cap::live_nodes(), crate::cap::live_endpoints(), crate::ipc::live_notifications());
     // Captured: the report would otherwise land in the middle of `selftest --json` output.
     let mut status = None;
     let out = crate::syscall::capture_debug_write(|| {
         status = start_acpi_server_with(module, tables.clone(), nvs.clone(), 0, None).and_then(|p| p.wait(20_000));
     });
+    // DOS-212: `wait` returns once the server's threads have stopped, but its address
+    // space and capabilities go only when the reaper drops the last thread. Wait for that
+    // here, so the teardown cannot land inside the next test's leak check (`ipc_demo`).
+    let torn_down = crate::sched::wait_threads(threads, 3000) && crate::selftest::kept_frames() == kept;
+    let after = (crate::cap::live_nodes(), crate::cap::live_endpoints(), crate::ipc::live_notifications());
     crate::acpi::restore_aml_snapshot(tables.0, tables.1);
     let had_nvs = nvs.is_some();
     if let Some((object, len)) = nvs {
@@ -469,6 +477,10 @@ pub fn test_acpi_server() -> bool {
     if status != Some(process::ExitStatus::Exited(0)) || !once || !reported {
         let out = core::str::from_utf8(&out).unwrap_or("(not UTF-8)").trim_end();
         crate::test::line(format_args!("acpi_server status={status:?} nvs={had_nvs} snapshot_taken_once={once} output={out:?}"));
+        return false;
+    }
+    if !torn_down || after != base {
+        crate::test::line(format_args!("acpi_server fail torn_down={torn_down} objects {base:?} -> {after:?}"));
         return false;
     }
     true
