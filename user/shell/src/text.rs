@@ -251,6 +251,7 @@ pub enum Msg {
     EvSmpStarted,
     EvUserFault,
     EvMemoryRevoked,
+    EvWallpaperUnavailable,
 }
 
 /// The text of `msg` in `lang`.
@@ -691,6 +692,10 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         Msg::EvMemoryRevoked => (
             "Shared memory was revoked: a mapping was zeroed or removed",
             "Delat minne återkallades: en mappning nollades eller togs bort",
+        ),
+        Msg::EvWallpaperUnavailable => (
+            "The desktop wallpaper could not be loaded; using a solid color",
+            "Skrivbordets bakgrundsbild kunde inte läsas in; använder enfärgad bakgrund",
         ),
     };
     match lang {
