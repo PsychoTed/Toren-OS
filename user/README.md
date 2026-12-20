@@ -253,6 +253,14 @@ entries are preserved when the service updates a known entry.
 | --- | --- | --- | --- |
 | `locale.language` | System | `en` | `en`, `sv` |
 | `theme.selected` | User | `night` | `night`, `day`, `high-contrast` |
+| `theme.override.<role>` | User | `inherit` | `#RRGGBB` or `inherit` for any [colour role](../docs/adr/0028-settings-storage-and-themes.md) |
+| `theme.corner_radius` | User | 8 | 0–16 logical pixels |
+| `theme.window_shadow` | User | true | true or false |
+| `theme.glass.mode` | User | wallpaper | off or wallpaper |
+| `theme.glass.tint` | User | inherit | `#RRGGBB` or inherit the surface |
+| `theme.glass.opacity` | User | 70 | 55–90 percent |
+| `theme.glass.strength` | User | medium | light, medium or strong |
+| `theme.glass.surfaces` | User | all except titlebars | unique string array from top_bar, dock, menu, overview, titlebars |
 | `desktop.layout_locked` | Desktop | `false` | `false`, `true` |
 | `desktop.primary.clock.position` | Desktop | `docked` | `docked` or `x,y` |
 | `desktop.primary.apps_button.position` | Desktop | `docked` | `docked` or `x,y` |
@@ -304,6 +312,14 @@ applies until the desktop restarts but is not saved.
 Use `settings get theme.selected` or `settings set theme.selected day`
 in the graphical terminal. These calls update settings storage. Desktop
 component behavior is wired to those settings separately.
+
+Protocol 5 v1 retains the original 32-byte get/set/watch messages and key numbers.
+Op 5 (empty request, general or read) returns op 7 in a 96-byte buffer: the header,
+a little-endian u64 revision and 18 little-endian u32 values. These are ten resolved RGB
+roles in palette order, radius, shadow, effective glass mode, tint, opacity, strength,
+surface bits in table order and language. Op 6 (empty request, general only) resets known
+theme keys in one file replacement and returns the ordinary status reply. Status 5 means
+insufficient contrast and 6 a reserved colour. No kernel ABI change is needed.
 
 A get returns a value and a revision. A watch submits that revision and an
 absolute monotonic deadline, up to ten seconds ahead. The server replies

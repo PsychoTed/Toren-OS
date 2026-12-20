@@ -116,6 +116,8 @@ pub enum Msg {
     SettingsSaved,
     SettingsReset,
     SettingsFailed,
+    ThemeContrast,
+    ThemeReserved,
     SettingsDesktopOnly,
     SettingsChangedMark,
     UnknownTheme,
@@ -421,6 +423,14 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         ),
         Msg::SettingsSaved => ("Saved:", "Sparat:"),
         Msg::SettingsReset => ("Reset to default:", "Återställt till standard:"),
+        Msg::ThemeContrast => (
+            "Insufficient contrast. Check theme overrides.",
+            "För låg kontrast. Kontrollera temats färgval.",
+        ),
+        Msg::ThemeReserved => (
+            "Too close to the reserved system colour.",
+            "För nära systemets reserverade säkerhetsfärg.",
+        ),
         Msg::SettingsFailed => (
             "Settings request failed",
             "Begäran till inställningarna misslyckades",

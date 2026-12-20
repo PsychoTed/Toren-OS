@@ -5,6 +5,9 @@
 use core::fmt;
 use libtoren::{Deadline, Endpoint, Error, Message, wire::Packet};
 
+mod appearance;
+pub use appearance::*;
+
 pub const SCHEMA: u32 = 1;
 const PROTOCOL: u16 = 5;
 const VERSION: u16 = 1;
@@ -26,6 +29,23 @@ pub enum Key {
     DockPosition = 9,
     DisplayScale = 10,
     AutoHide = 11,
+    OverrideBackground = 12,
+    OverrideSurface = 13,
+    OverrideSurfaceRaised = 14,
+    OverrideText = 15,
+    OverrideTextBright = 16,
+    OverrideTextDim = 17,
+    OverrideAccent = 18,
+    OverrideOk = 19,
+    OverrideWarning = 20,
+    OverrideError = 21,
+    CornerRadius = 22,
+    WindowShadow = 23,
+    GlassMode = 24,
+    GlassTint = 25,
+    GlassOpacity = 26,
+    GlassStrength = 27,
+    GlassSurfaces = 28,
 }
 
 /// A movable desktop component (ADR-0028 section 6).
@@ -242,6 +262,7 @@ pub enum Value {
     /// `display.scale`: percent, or `Scale::AUTO` (chosen from the screen).
     Scale(Scale),
     AutoHide(AutoHide),
+    Appearance(Setting),
 }
 
 /// The desktop scale in percent (ADR-0033 section 8): `auto`, or one of
@@ -315,7 +336,7 @@ pub fn auto_scale(width: u32, height: u32, (width_cm, height_cm): (u8, u8)) -> u
 }
 
 impl Key {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 29] = [
         Self::Language,
         Self::Theme,
         Self::LayoutLocked,
@@ -328,6 +349,23 @@ impl Key {
         Self::DockPosition,
         Self::DisplayScale,
         Self::AutoHide,
+        Self::OverrideBackground,
+        Self::OverrideSurface,
+        Self::OverrideSurfaceRaised,
+        Self::OverrideText,
+        Self::OverrideTextBright,
+        Self::OverrideTextDim,
+        Self::OverrideAccent,
+        Self::OverrideOk,
+        Self::OverrideWarning,
+        Self::OverrideError,
+        Self::CornerRadius,
+        Self::WindowShadow,
+        Self::GlassMode,
+        Self::GlassTint,
+        Self::GlassOpacity,
+        Self::GlassStrength,
+        Self::GlassSurfaces,
     ];
 
     /// The component whose placement this key stores.
@@ -358,12 +396,37 @@ impl Key {
             Self::DockPosition => "desktop.primary.dock.position",
             Self::DisplayScale => "display.scale",
             Self::AutoHide => "desktop.autohide",
+            Self::OverrideBackground => "theme.override.background",
+            Self::OverrideSurface => "theme.override.surface",
+            Self::OverrideSurfaceRaised => "theme.override.surface_raised",
+            Self::OverrideText => "theme.override.text",
+            Self::OverrideTextBright => "theme.override.text_bright",
+            Self::OverrideTextDim => "theme.override.text_dim",
+            Self::OverrideAccent => "theme.override.accent",
+            Self::OverrideOk => "theme.override.ok",
+            Self::OverrideWarning => "theme.override.warning",
+            Self::OverrideError => "theme.override.error",
+            Self::CornerRadius => "theme.corner_radius",
+            Self::WindowShadow => "theme.window_shadow",
+            Self::GlassMode => "theme.glass.mode",
+            Self::GlassTint => "theme.glass.tint",
+            Self::GlassOpacity => "theme.glass.opacity",
+            Self::GlassStrength => "theme.glass.strength",
+            Self::GlassSurfaces => "theme.glass.surfaces",
         }
     }
 
     /// Values stored as quoted strings in the settings files.
     pub fn quoted(self) -> bool {
-        !matches!(self, Self::LayoutLocked | Self::RepeatDelay)
+        !matches!(
+            self,
+            Self::LayoutLocked
+                | Self::RepeatDelay
+                | Self::CornerRadius
+                | Self::WindowShadow
+                | Self::GlassOpacity
+                | Self::GlassSurfaces
+        )
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
@@ -399,6 +462,7 @@ impl Key {
             Self::DockPosition => Value::Position(Component::Dock, Placement::Docked),
             Self::DisplayScale => Value::Scale(Scale::AUTO),
             Self::AutoHide => Value::AutoHide(AutoHide::Off),
+            key => Value::Appearance(Setting::default_for(key)),
         }
     }
 
@@ -423,11 +487,15 @@ impl Key {
             (Self::DisplayScale, raw) => Value::Scale(Scale::from_raw(raw)?),
             (Self::AutoHide, 0) => Value::AutoHide(AutoHide::Off),
             (Self::AutoHide, 1) => Value::AutoHide(AutoHide::Maximized),
+            (key, _) if key.is_style() => Value::Appearance(Setting::decode(key, raw)?),
             _ => return None,
         })
     }
 
     pub fn parse(self, text: &str) -> Option<Value> {
+        if self.is_style() {
+            return Setting::parse(self, text).map(Value::Appearance);
+        }
         let raw = match (self, text) {
             (Self::Language, "en") | (Self::Theme, "night") | (Self::LayoutLocked, "false") => 0,
             (Self::Language, "sv") | (Self::Theme, "day") | (Self::LayoutLocked, "true") => 1,
@@ -459,6 +527,7 @@ impl Value {
             Self::ClockLook(_) => Key::ClockLook,
             Self::Scale(_) => Key::DisplayScale,
             Self::AutoHide(_) => Key::AutoHide,
+            Self::Appearance(v) => v.key(),
         }
     }
 
@@ -472,6 +541,7 @@ impl Value {
             Self::ClockLook(look) => look as u32,
             Self::Scale(Scale(percent)) => u32::from(percent),
             Self::AutoHide(mode) => mode as u32,
+            Self::Appearance(v) => v.raw(),
         }
     }
 }
@@ -481,6 +551,7 @@ impl fmt::Display for Value {
         match self {
             Self::Language(Language::English) => text.write_str("en"),
             Self::Language(Language::Swedish) => text.write_str("sv"),
+            Self::Appearance(v) => v.fmt(text),
             Self::Theme(Theme::Night) => text.write_str("night"),
             Self::Theme(Theme::Day) => text.write_str("day"),
             Self::Theme(Theme::HighContrast) => text.write_str("high-contrast"),
@@ -517,6 +588,8 @@ pub enum Authority {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
+    Snapshot,
+    ResetTheme,
     Get(Key),
     Set(Value),
     Watch { after: u64, until: u64 },
@@ -527,6 +600,8 @@ impl Request {
     pub fn authorize(self, authority: Authority) -> Result<Self, Error> {
         let desktop = authority == Authority::Desktop;
         let allowed = match self {
+            Self::Snapshot => !desktop,
+            Self::ResetTheme => authority == Authority::General,
             Self::Set(_) if authority == Authority::Read => false,
             Self::Set(value) => (value.key().scope() == Scope::Desktop) == desktop,
             Self::Get(key) => !desktop || key.scope() == Scope::Desktop,
@@ -537,6 +612,8 @@ impl Request {
 
     fn op(self) -> u32 {
         match self {
+            Self::Snapshot => 5,
+            Self::ResetTheme => 6,
             Self::Get(_) => 1,
             Self::Set(_) => 2,
             Self::Watch { .. } => 3,
@@ -546,6 +623,8 @@ impl Request {
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let packet = packet(bytes)?;
         match (packet.op, packet.payload) {
+            (5, []) => Ok(Self::Snapshot),
+            (6, []) => Ok(Self::ResetTheme),
             (1, [a, b, c, d]) => Key::decode(u32::from_le_bytes([*a, *b, *c, *d]))
                 .map(Self::Get)
                 .ok_or(Error::InvalidArgument),
@@ -566,6 +645,7 @@ impl Request {
 
     fn write(self, buf: &mut [u8; BUFFER]) -> Result<usize, Error> {
         let len = match self {
+            Self::Snapshot | Self::ResetTheme => 0,
             Self::Get(key) => {
                 buf[16..20].copy_from_slice(&(key as u32).to_le_bytes());
                 4
@@ -598,6 +678,8 @@ pub enum Status {
     Storage = 2,
     Busy = 3,
     Expired = 4,
+    Contrast = 5,
+    ReservedColour = 6,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -632,6 +714,8 @@ impl Reply {
             2 => Status::Storage,
             3 => Status::Busy,
             4 => Status::Expired,
+            5 => Status::Contrast,
+            6 => Status::ReservedColour,
             _ => return Err(Error::InvalidArgument),
         };
         let value = match (key, status, p.len()) {
@@ -682,6 +766,10 @@ impl Client {
     pub fn get(self, key: Key, deadline: Deadline) -> Result<(Value, u64), ClientError> {
         let reply = self.call(Request::Get(key), Some(key), deadline)?;
         Ok((reply.value.ok_or(Error::InvalidArgument)?, reply.revision))
+    }
+
+    pub fn reset_theme(self, deadline: Deadline) -> Result<u64, ClientError> {
+        Ok(self.call(Request::ResetTheme, None, deadline)?.revision)
     }
 
     pub fn set(self, value: Value, deadline: Deadline) -> Result<u64, ClientError> {
@@ -777,6 +865,10 @@ mod tests {
                     ("surface_raised", p.surface_raised),
                 ] {
                     let ratio = contrast(colour, back);
+                    assert_eq!(
+                        meets_contrast(colour, back, (minimum * 10.0) as u8),
+                        ratio >= minimum
+                    );
                     let exempt =
                         theme == Theme::Night && (role == "text_dim" || ground != "background");
                     assert!(

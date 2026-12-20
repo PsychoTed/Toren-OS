@@ -1,7 +1,7 @@
 # ADR-0028: Settings storage, desktop content and themes
 
 - **Status:** Decided (John, 2026-12-18), supplemented by [ADR-0038](0038-filesystem-layout-and-volume-names.md) (the System and User tiers move to the `config` volume)
-- **Implementation:** The toolkit and settings service share the Night palette. The desktop uses roles for ordinary titles, controls and the pointer. Secure attention, trusted decorations and close prompts keep fixed colours.
+- **Implementation:** The service validates and persists ten role overrides and style keys. One numeric snapshot supplies live consumers. Theme reset preserves unrelated settings. Standalone theme files remain planned.
 - **Type:** Architecture
 - **Supplements:** [ADR-0006](0006-i18n-and-events.md), [ADR-0016](0016-console-palette.md), [ADR-0019](0019-gui-in-user-mode.md), [ADR-0024](0024-window-decorations.md), [ADR-0027](0027-app-sandboxing-policy.md)
 - **Related:** issue #339 (settings, app storage and permissions)
@@ -142,7 +142,7 @@ imported as one file. "Reset" removes the overrides.
 **Trusted surfaces are not themable.** The trust border, trust-zone labels, the secure attention view,
 the powerbox and the unlock prompt use fixed system colours (with a fixed high-contrast variant chosen
 by `accessibility.high_contrast`). A theme can therefore never make an app window look like a system
-dialog. The compositor clamps theme colours that come too close to trust-zone colours.
+dialog. The service rejects explicit colours within Euclidean RGB distance 32 of the trusted accent. The bundled Night accent stays unchanged. System surfaces keep fixed colours and independent markers.
 
 ### 6. Desktop content and layout
 

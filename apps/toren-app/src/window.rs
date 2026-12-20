@@ -237,7 +237,7 @@ fn window<A: App>(
 struct State {
     program: &'static str,
     notify: Notification,
-    selected: (u8, u8),
+    selected: u32,
     frames: u64,
     #[cfg(feature = "test-trace")]
     traced: String,

@@ -95,20 +95,7 @@ static mut STORAGE: Storage = Storage {
     staging: [0; MAX_FILE],
     message: [0; MAX_MESSAGE],
     endpoint: None,
-    values: [
-        Key::Language.default_value(),
-        Key::Theme.default_value(),
-        Key::LayoutLocked.default_value(),
-        Key::RepeatDelay.default_value(),
-        Key::ClockPosition.default_value(),
-        Key::AppsButtonPosition.default_value(),
-        Key::ClockLook.default_value(),
-        Key::TrayPosition.default_value(),
-        Key::UsagePosition.default_value(),
-        Key::DockPosition.default_value(),
-        Key::DisplayScale.default_value(),
-        Key::AutoHide.default_value(),
-    ],
+    values: toren_settings::defaults(),
     revision: 0,
     watchers: [const { None }; WATCHERS],
 };
@@ -246,7 +233,10 @@ fn initialize(
     store.values = values;
     if cfg!(feature = "test-corrupt") {
         if store.files[Scope::System as usize].inspection != Inspection::Unavailable
-            || store.set(endpoint, Value::Language(toren_settings::Language::Swedish)) != Status::Ok
+            || store.set(
+                endpoint,
+                Some(Value::Language(toren_settings::Language::Swedish)),
+            ) != Status::Ok
             || store.values[Key::Language as usize]
                 != Value::Language(toren_settings::Language::Swedish)
         {
@@ -309,7 +299,26 @@ fn serve(settings: Endpoint, authority: Authority) -> Result<(), Error> {
                     revision,
                     Some(store.values[key as usize]),
                 ),
-                Ok(Request::Set(value)) => {
+                Ok(Request::Snapshot) => {
+                    if token.capacity() >= toren_settings::SNAPSHOT_BYTES
+                        && let Ok(snapshot) = toren_settings::Appearance::resolve(&store.values)
+                    {
+                        let mut bytes = snapshot.encode(revision);
+                        let len = bytes.len();
+                        let mut reply = Message::new(&mut bytes)?;
+                        reply.set_len(len)?;
+                        let mut token = token;
+                        let _ = token.reply(reply);
+                    } else {
+                        respond(token, Status::Malformed, revision, None);
+                    }
+                }
+                Ok(request @ (Request::Set(_) | Request::ResetTheme)) => {
+                    let value = if let Request::Set(v) = request {
+                        Some(v)
+                    } else {
+                        None
+                    };
                     let previous = store.values;
                     let status = store.set(endpoint, value);
                     if store.values != previous {
@@ -400,21 +409,28 @@ impl Storage {
         }
     }
 
-    fn set(&mut self, endpoint: Endpoint, value: Value) -> Status {
-        let key = value.key();
+    fn set(&mut self, endpoint: Endpoint, value: Option<Value>) -> Status {
+        let key = value.map_or(Key::Theme, Value::key);
         let scope = key.scope();
         let index = scope as usize;
         let mut values = self.values;
         if self.files[index].inspection == Inspection::Unavailable {
             self.inspect(endpoint, scope, &mut values);
         }
-        let slot = &mut values[key as usize];
-        let status = match self.files[index].inspection {
-            Inspection::Unavailable => Status::Storage,
-            Inspection::Clean if *slot == value => Status::Ok,
+        let mut candidate = values;
+        if let Some(v) = value {
+            candidate[key as usize] = v;
+        } else {
+            toren_settings::reset_theme(&mut candidate);
+        }
+        let validation = toren_settings::Appearance::resolve(&candidate);
+        let status = match (self.files[index].inspection, validation) {
+            (Inspection::Unavailable, _) => Status::Storage,
+            (Inspection::Clean, _) if candidate == values => Status::Ok,
+            (_, Err(error)) => error,
             _ => match self.save(endpoint, value) {
                 Ok(()) => {
-                    *slot = value;
+                    values = candidate;
                     Status::Ok
                 }
                 Err(_) => Status::Storage,
@@ -424,10 +440,10 @@ impl Storage {
         status
     }
 
-    fn save(&mut self, endpoint: Endpoint, value: Value) -> Result<(), FileError> {
-        let index = value.key().scope() as usize;
+    fn save(&mut self, endpoint: Endpoint, value: Option<Value>) -> Result<(), FileError> {
+        let index = value.map_or(Key::Theme, Value::key).scope() as usize;
         let doc = &mut self.files[index];
-        let len = document::replace(&doc.text[..doc.len], value, &mut self.staging)
+        let len = document::rewrite(&doc.text[..doc.len], value, &mut self.staging)
             .ok_or(FileError::Corrupt)?;
         let backup = doc.inspection == Inspection::Corrupt;
         if let Err(error) = write_document(

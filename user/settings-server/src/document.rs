@@ -7,7 +7,7 @@ pub const MAX_FILE: usize = 64 * 1024;
 const HEADER: &str = "[settings]";
 
 pub fn defaults() -> [Value; Key::ALL.len()] {
-    Key::ALL.map(Key::default_value)
+    toren_settings::defaults()
 }
 
 pub fn parse(bytes: &[u8], scope: Scope) -> Option<[Value; Key::ALL.len()]> {
@@ -56,6 +56,7 @@ pub fn parse(bytes: &[u8], scope: Scope) -> Option<[Value; Key::ALL.len()]> {
             return None;
         }
     }
+    toren_settings::Appearance::resolve(&values).ok()?;
     schema.then_some(values)
 }
 
@@ -122,19 +123,30 @@ impl Write for Output<'_> {
 }
 
 /// Preserve valid unknown entries and comments from the previous file.
+#[cfg(test)]
 pub fn replace(old: &[u8], value: Value, bytes: &mut [u8]) -> Option<usize> {
+    rewrite(old, Some(value), bytes)
+}
+
+/// None resets all known theme keys in one file replacement.
+pub fn rewrite(old: &[u8], change: Option<Value>, bytes: &mut [u8]) -> Option<usize> {
     let mut out = Output { bytes, len: 0 };
-    let key = value.key();
+    let key = change.map_or(Key::Theme, Value::key);
     if old.is_empty() {
         writeln!(out, "{HEADER}\nschema = {SCHEMA}").ok()?;
     } else {
         for line in core::str::from_utf8(old).ok()?.lines() {
-            if !entry(line.trim()).is_some_and(|(name, _)| name == key.name()) {
+            if !entry(line.trim()).is_some_and(|(name, _)| {
+                name == key.name()
+                    || (change.is_none() && Key::from_name(name).is_some_and(Key::is_theme))
+            }) {
                 writeln!(out, "{line}").ok()?;
             }
         }
     }
-    if value != key.default_value() {
+    if let Some(value) = change
+        && value != key.default_value()
+    {
         if key.quoted() {
             writeln!(out, "{} = \"{value}\"", key.name())
         } else {
@@ -224,5 +236,47 @@ mod tests {
             Value::Theme(Theme::HighContrast)
         );
         assert!(replace(old, Value::Theme(Theme::Day), &mut bytes[..8]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::*;
+    #[test]
+    fn reset_preserves_other_and_future_keys() {
+        let old=b"[settings]\nschema = 1\ntheme.selected = \"day\"\ntheme.override.accent = \"#123456\"\ntheme.glass.surfaces = [\"dock\", \"menu\"]\ntheme.future = true\ninput.repeat_delay_ms = 700\n";
+        let v = parse(old, Scope::User).unwrap();
+        assert_eq!(
+            v[Key::GlassSurfaces as usize],
+            Key::GlassSurfaces.parse("[\"dock\",\"menu\"]").unwrap()
+        );
+        let mut out = [0; 512];
+        let len = rewrite(old, None, &mut out).unwrap();
+        assert_eq!(
+            &out[..len],
+            b"[settings]\nschema = 1\ntheme.future = true\ninput.repeat_delay_ms = 700\n"
+        );
+    }
+    #[test]
+    fn contrast_failure_rejected_on_disk_and_write() {
+        let mut out = [0; 512];
+        assert!(rewrite(&[], Key::OverrideAccent.parse("#10141C"), &mut out).is_none());
+        for k in Key::ALL.into_iter().filter(|k| k.is_style()) {
+            let text = match k {
+                Key::GlassMode => "off",
+                Key::GlassStrength => "light",
+                Key::WindowShadow => "false",
+                Key::GlassOpacity => "76",
+                Key::CornerRadius => "12",
+                Key::GlassSurfaces => "[]",
+                Key::OverrideBackground | Key::OverrideSurface | Key::OverrideSurfaceRaised => {
+                    "#000000"
+                }
+                _ => "#FFFFFF",
+            };
+            let value = k.parse(text).unwrap();
+            let len = replace(&[], value, &mut out).unwrap();
+            assert_eq!(parse(&out[..len], Scope::User).unwrap()[k as usize], value);
+        }
     }
 }

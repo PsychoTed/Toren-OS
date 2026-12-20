@@ -2511,7 +2511,8 @@ mod target {
                             let focused = managed.layout.focus() == Some(slot);
                             // A trusted window (the file dialog, ADR-0037)
                             // keeps the trusted colours whatever the theme.
-                            let colours = decoration(trusted, palette());
+                            let selected = palette();
+                            let colours = decoration(trusted, &selected);
                             let title_bg = if focused {
                                 colours.surface_raised
                             } else {
@@ -2610,7 +2611,7 @@ mod target {
                                 let frame = frame.filter(|frame| frame.len() >= length);
                                 if let Some(fill) = slot_fill(
                                     trusted,
-                                    palette(),
+                                    &palette(),
                                     frame.is_some(),
                                     super::scale::percent() != 100,
                                 ) {
@@ -2668,7 +2669,7 @@ mod target {
                     display,
                     managed.layout.cursor(),
                     managed.layout.resize_cursor(),
-                    palette(),
+                    &palette(),
                     0,
                 )
             })

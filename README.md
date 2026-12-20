@@ -46,9 +46,9 @@ and restart ([GUI.md](docs/GUI.md), [ADR-0019](docs/adr/0019-gui-in-user-mode.md
 * **Hardware reports**: `hwinfo` shows one screen to photograph for [HARDWARE.md](docs/HARDWARE.md)
 * **Kernel random generator**: BLAKE2s-seeded ChaCha20 over RDSEED/RDRAND and timing jitter, `random_fill`
 for programs; TFS salts and UUIDs come from it (TFS-026)
-* **Settings plumbing** ([ADR-0028](docs/adr/0028-settings-storage-and-themes.md), proposal): private
-settings directories in the file service, atomic `mv`, and a kernel start path for a settings service
-(the service itself is not written yet)
+* **Desktop settings** ([service](user/README.md#desktop-settings-service), [themes](docs/THEMES.md)):
+the settings service validates changes, saves them atomically and notifies the desktop and apps.
+Bundled themes and individual colour overrides apply live.
 * `make test`: 89 QEMU cases and 75 self-tests, plus GUI checks against QEMU screen dumps. The release kernel is 568 KiB (soft limit 512, hard
 640; the growth is explained in the changelog fragments)
 

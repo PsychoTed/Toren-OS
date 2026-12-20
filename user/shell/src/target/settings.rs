@@ -8,7 +8,7 @@ use super::{BRIGHT, DIM, GREEN, NORMAL, RED, Shell};
 use crate::text::Msg;
 use core::fmt::Write;
 use libtoren::{Deadline, Endpoint, clock_get};
-use toren_settings::{Client, Key, Scope, Theme, Value};
+use toren_settings::{Client, ClientError, Key, Scope, Status, Theme, Value};
 
 macro_rules! out {
     ($s:expr, $($arg:tt)*) => {{ let _ = write!($s.out, $($arg)*); }};
@@ -46,6 +46,15 @@ impl Shell {
                 );
                 true
             }
+            Err(ClientError::Service(status @ (Status::Contrast | Status::ReservedColour))) => {
+                let msg = if status == Status::Contrast {
+                    Msg::ThemeContrast
+                } else {
+                    Msg::ThemeReserved
+                };
+                out!(self, "{RED}{}{NORMAL}\n", self.t(msg));
+                false
+            }
             Err(e) => {
                 out!(
                     self,
@@ -81,7 +90,24 @@ impl Shell {
                     return;
                 }
             },
-            (Some("reset"), None, None) => Key::Theme.default_value(),
+            (Some("reset"), None, None) => {
+                let Some(client) = self.settings_client() else {
+                    return;
+                };
+                match client.reset_theme(Self::deadline(SAVE_NS)) {
+                    Ok(_) => out!(
+                        self,
+                        "{GREEN}{}{NORMAL} theme.selected = night\n",
+                        self.t(Msg::SettingsReset)
+                    ),
+                    Err(e) => out!(
+                        self,
+                        "{RED}{}: {e:?}{NORMAL}\n",
+                        self.t(Msg::SettingsFailed)
+                    ),
+                }
+                return;
+            }
             _ => {
                 out!(
                     self,
@@ -94,12 +120,7 @@ impl Shell {
         let Some(client) = self.settings_client() else {
             return;
         };
-        let done = if args.trim() == "reset" {
-            Msg::SettingsReset
-        } else {
-            Msg::SettingsSaved
-        };
-        self.save(client, value, done);
+        self.save(client, value, Msg::SettingsSaved);
     }
 
     pub(super) fn settings_cmd(&mut self, args: &str) {
@@ -151,6 +172,13 @@ impl Shell {
                 }
             }
             ("set", Some(text)) => {
+                let text = if key.quoted() {
+                    text.strip_prefix('"')
+                        .and_then(|v| v.strip_suffix('"'))
+                        .unwrap_or(text)
+                } else {
+                    text
+                };
                 let Some(value) = key.parse(text) else {
                     out!(self, "{RED}{} {text}{NORMAL}\n", self.t(Msg::InvalidValue));
                     return;
