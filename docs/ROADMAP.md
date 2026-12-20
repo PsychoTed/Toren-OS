@@ -127,4 +127,5 @@ affinity, locked memory), which must land before audio.
   everywhere, or does some machine need a fallback?
 * How much of the toolkit API in 0.7 must be frozen before the first outside apps are written?
   Proposed in [ADR-0033](adr/0033-app-toolkit-api.md): SemVer `0.7.x` keeps the listed surface
-  unbroken; 1.0 only after three real apps, one from outside the project.
+  unbroken; 1.0 only after three real apps, one built only from the public docs (or by an outside
+  contributor), with every doc gap it hit fixed first.

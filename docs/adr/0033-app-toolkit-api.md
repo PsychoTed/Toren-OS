@@ -119,9 +119,13 @@ The answer to ROADMAP's open question "how much must be frozen before outside ap
 - Public enums (`Key`, `Role`, events, errors) are `#[non_exhaustive]`.
 - The crate states the minimum control-protocol version it needs and checks it at connect; protocol
   version, ABI version and crate version stay separate numbers (ADR-0029).
-- **1.0 is not promised in 0.7.** The API is frozen at 1.0 only after at least three real apps,
-  one of them written by someone outside the project, have used it without escaping into unstable
-  features.
+- **1.0 is not promised in 0.7.** The API is frozen at 1.0 only after at least three real apps
+  have used it without escaping into unstable features, and **one of them was built only from the
+  public documentation**: [API.md](../API.md), this ADR and the toolkit's rustdoc. Its builder (for
+  example Codex or a local model) never reads the toolkit source. Every place where that builder got
+  stuck is logged as a finding and fixed in the API or the documentation before the freeze. An app
+  written by an outside contributor also fills this slot; the project does not wait for one. The
+  point is the same either way: the API must be learnable from the docs alone.
 
 ### 5. Crates, linking and fonts
 
