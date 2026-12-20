@@ -42,7 +42,7 @@ the compositor or `limine.conf` names it. For an app with the ID `echo-grid`:
    # App manifest (ADR-0036): a request, never a grant.
    id = echo-grid
    label = echo-grid-title
-   category = games
+   category = Game
    grants = window settings-read keymap
    ```
 
@@ -50,7 +50,7 @@ the compositor or `limine.conf` names it. For an app with the ID `echo-grid`:
    | --- | --- |
    | `id` | The folder, crate, binary and boot module: 1–24 of `a-z`, `0-9`, `-`. |
    | `label` | A message ID in the app's own `i18n/*.ftl`: the Apps menu and dock label. English is required. |
-   | `category` | Where it shows under Programs: `accessories` or `games`. |
+   | `category` | Optional. Where it shows under Programs, a freedesktop main category: `AudioVideo`, `Development`, `Education`, `Game`, `Graphics`, `Network`, `Office`, `Science`, `Settings`, `System`, `Utility`. Left out, the app is listed under Programs itself. Anything else fails the build. |
    | `grants` | From a closed list: `window` (required), `settings-read` (theme and language, read only), `keymap` (the keyboard layout as the app's argument; `toren_app::run` expects it). |
 
    Ask only for what the app uses. Anything else (files, network) is not
@@ -59,7 +59,8 @@ the compositor or `limine.conf` names it. For an app with the ID `echo-grid`:
 4. **Check:** `python3 tools/check-apps.py`, then `make iso`. The Makefile
    builds every folder with an `app.conf`, copies it to `/boot/user/<id>` and
    adds its module to every boot entry; the compositor's build script reads the
-   manifests and puts the app in the Apps menu (Programs, under its category).
+   manifests and puts the app in the Apps menu (Programs, under its category;
+   a category with no app has no heading).
 
 ### Run and test it in QEMU
 

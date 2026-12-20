@@ -166,19 +166,32 @@ mod apps {
     /// (docs/ABI.md, "Session launcher"). `window` is the reason an app is
     /// launched from the desktop at all, so it must be asked for.
     const GRANTS: [(&str, u32); 3] = [("window", 0), ("settings-read", 1 << 0), ("keymap", 1 << 1)];
-    /// Menu sub-groups of Programs, in order, with their heading.
-    const CATEGORIES: [(&str, &str); 2] = [
-        ("accessories", "menu-heading-accessories"),
-        ("games", "menu-heading-games"),
+    /// The freedesktop.org main categories (Desktop Menu Specification),
+    /// in menu order: the sub-groups of Programs, each shown only when it
+    /// has an app. The heading is `menu-heading-<lowercase>`.
+    const CATEGORIES: [&str; 11] = [
+        "AudioVideo",
+        "Development",
+        "Education",
+        "Game",
+        "Graphics",
+        "Network",
+        "Office",
+        "Science",
+        "Settings",
+        "Utility",
+        "System",
     ];
     /// Apps the menu already has a row for (dimmed until installed).
-    const PLACEHOLDERS: [(&str, &str); 2] = [("files", "accessories"), ("settings", "")];
+    const PLACEHOLDERS: [(&str, &str); 2] = [("files", "Utility"), ("settings", "")];
     /// Built into the kernel's launcher, with its own fixed grants.
     const TERMINAL: &str = "terminal";
 
     pub struct App {
         pub id: String,
-        category: String,
+        /// A main category, or none: then the app is listed under Programs
+        /// itself, before the first heading.
+        category: Option<String>,
         grants: u32,
         /// The menu label in each language of `texts::LANGUAGES`.
         pub labels: Vec<String>,
@@ -222,13 +235,13 @@ mod apps {
                 "{name}: {key} given twice"
             );
         }
+        let category = keys.remove("category").map(str::to_string);
         let mut take = |key: &str| {
             keys.remove(key)
                 .unwrap_or_else(|| panic!("{name}: {key} is missing"))
                 .to_string()
         };
-        let (id, label, category, grants) =
-            (take("id"), take("label"), take("category"), take("grants"));
+        let (id, label, grants) = (take("id"), take("label"), take("grants"));
         assert!(
             keys.is_empty(),
             "{name}: unknown keys {:?}",
@@ -244,11 +257,12 @@ mod apps {
             "{name}: id must be the folder name, 1-24 of a-z, 0-9 and -"
         );
         assert!(id != TERMINAL, "{name}: `terminal` is built in");
-        assert!(
-            CATEGORIES.iter().any(|(c, _)| *c == category),
-            "{name}: category must be one of {:?}",
-            CATEGORIES.map(|(c, _)| c)
-        );
+        if let Some(category) = &category {
+            assert!(
+                CATEGORIES.contains(&category.as_str()),
+                "{name}: unknown category {category:?}; use one of {CATEGORIES:?} or leave it out"
+            );
+        }
         let mut bits = 0;
         let mut window = false;
         for grant in grants.split_whitespace() {
@@ -315,26 +329,33 @@ mod apps {
         out.push_str(
             "];\n/// The Programs group of the Apps menu.\npub const PROGRAM_ROWS: &[Row] = &[\n",
         );
-        for (category, heading) in CATEGORIES {
+        let row = |a: &App| format!("app({:?}, {:?})", a.label_id(), a.id);
+        // Apps without a category come first, under Programs itself.
+        for app in apps.iter().filter(|a| a.category.is_none()) {
+            writeln!(out, "    {},", row(app)).unwrap();
+        }
+        for category in CATEGORIES {
             let placeholders = PLACEHOLDERS
                 .iter()
-                .filter(|(id, c)| *c == category && !apps.iter().any(|a| a.id == *id));
-            let rows: Vec<String> = placeholders
-                .map(|(id, _)| format!("app(\"menu-app-{id}\", {id:?})"))
-                .chain(
-                    apps.iter()
-                        .filter(|a| a.category == category)
-                        .map(|a| format!("app({:?}, {:?})", a.label_id(), a.id)),
-                )
-                .collect();
+                .filter(|(id, c)| *c == category && !apps.iter().any(|a| a.id == *id))
+                .map(|(id, _)| format!("app(\"menu-app-{id}\", {id:?})"));
+            let in_category = apps
+                .iter()
+                .filter(|a| a.category.as_deref() == Some(category));
+            let mut rows: Vec<String> = placeholders.chain(in_category.map(row)).collect();
+            // The terminal is built in and always closes the System group.
+            if category == "System" {
+                rows.push(format!("app(\"menu-app-{TERMINAL}\", {TERMINAL:?})"));
+            }
             if !rows.is_empty() {
-                writeln!(out, "    Row::Heading({heading:?}),").unwrap();
+                let heading = category.to_lowercase();
+                writeln!(out, "    Row::Heading(\"menu-heading-{heading}\"),").unwrap();
                 for row in rows {
                     writeln!(out, "    {row},").unwrap();
                 }
             }
         }
-        out.push_str("    Row::Heading(\"menu-heading-system\"),\n    app(\"menu-app-terminal\", \"terminal\"),\n];\n");
+        out.push_str("];\n");
         let target = Path::new(&env::var_os("OUT_DIR").unwrap()).join("apps.rs");
         fs::write(target, out).unwrap();
     }

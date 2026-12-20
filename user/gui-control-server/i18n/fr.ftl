@@ -6,9 +6,18 @@ menu-group-places = Emplacements
 menu-group-settings = Paramètres
 menu-group-power = Alimentation
 
-menu-heading-accessories = Accessoires
+# Program categories (freedesktop main categories, ADR-0036).
+menu-heading-audiovideo = Son et vidéo
+menu-heading-development = Développement
+menu-heading-education = Éducation
+menu-heading-game = Jeux
+menu-heading-graphics = Graphisme
+menu-heading-network = Internet
+menu-heading-office = Bureautique
+menu-heading-science = Sciences
+menu-heading-settings = Paramètres
 menu-heading-system = Système
-menu-heading-games = Jeux
+menu-heading-utility = Accessoires
 
 menu-app-files = Fichiers
 menu-app-terminal = Terminal

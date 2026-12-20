@@ -3,8 +3,9 @@
 """Check the app registration rule of ADR-0036.
 
 1. Every `apps/<id>/app.conf` belongs to a member `<id>` of the apps/
-   workspace, so `make iso` builds the binary the manifest names. (The
-   manifest's keys are checked by the compositor's build script.)
+   workspace, so `make iso` builds the binary the manifest names, and its
+   `category`, if set, is a freedesktop main category. (All keys are
+   checked again by the compositor's build script.)
 2. No app ID appears as a string literal in kernel/src or in the
    compositor (user/gui-control-server/src, apart from the generated
    table's own tests in apps.rs): an app is known only from its manifest.
@@ -17,6 +18,10 @@ Usage: check-apps.py [--iso-root DIR] [repository root]   (exit 1 on any problem
 import pathlib
 import re
 import sys
+
+# freedesktop.org Desktop Menu Specification main categories (ADR-0036).
+CATEGORIES = {"AudioVideo", "Development", "Education", "Game", "Graphics", "Network",
+              "Office", "Science", "Settings", "System", "Utility"}
 
 
 def main(argv):
@@ -33,6 +38,11 @@ def main(argv):
     for app in ids:
         if app not in members:
             problems.append(f"apps/{app}/app.conf: {app} is not a member of apps/Cargo.toml")
+        conf = (root / "apps" / app / "app.conf").read_text(encoding="utf-8")
+        category = re.search(r"^\s*category\s*=\s*(\S+)\s*$", conf, re.M)
+        if category and category.group(1) not in CATEGORIES:
+            problems.append(f"apps/{app}/app.conf: unknown category {category.group(1)!r}; "
+                            f"use one of {sorted(CATEGORIES)} or leave it out")
     sources = list((root / "kernel/src").rglob("*.rs"))
     sources += [p for p in (root / "user/gui-control-server/src").rglob("*.rs") if p.name != "apps.rs"]
     for path in sources:

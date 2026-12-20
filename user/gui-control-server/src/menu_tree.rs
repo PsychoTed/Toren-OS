@@ -499,8 +499,13 @@ mod tests {
 
     #[test]
     fn headings_and_rows_past_the_end_do_nothing() {
+        let heading = DEFAULT[0]
+            .rows
+            .iter()
+            .position(|r| matches!(r, Row::Heading(_)))
+            .unwrap();
         let mut tree = Tree::new(DEFAULT, true);
-        assert_eq!(tree.click_row(0, &|_| true), None);
+        assert_eq!(tree.click_row(heading, &|_| true), None);
         assert_eq!(tree.click_row(99, &|_| true), None);
         assert_eq!((tree.pane(), tree.row()), (Pane::Groups, None));
     }

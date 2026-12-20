@@ -554,14 +554,34 @@ mod tests {
         menu.key(key(LEFT_SUPER, true));
         menu.key(key(LEFT_SUPER, false));
         assert!(menu.visible);
-        // Home selects the first entry, Files, which is not installed. (The
-        // rows between depend on the app manifests, ADR-0036.)
+        // Files is not installed. The rows before it depend on the app
+        // manifests (ADR-0036): Home, then Down past the entries above it.
+        let rows = DEFAULT[0].rows;
+        let files = rows
+            .iter()
+            .position(|r| {
+                matches!(
+                    r,
+                    Row::Entry {
+                        target: Target::Place(_) | Target::App("files"),
+                        ..
+                    }
+                )
+            })
+            .unwrap();
         assert_eq!(menu.key(key(0x147, true)), (true, None));
+        for _ in rows[..files]
+            .iter()
+            .filter(|r| matches!(r, Row::Entry { .. }))
+        {
+            menu.key(key(0x150, true));
+            menu.key(key(0x150, false));
+        }
         assert_eq!(menu.key(key(ENTER, true)), (true, None));
         assert!(menu.visible && menu.notice);
         let lines: Vec<Line> = menu.lines().collect();
         assert_eq!(
-            lines[1],
+            lines[files],
             Line::Entry {
                 label: "menu-not-installed",
                 selected: true,

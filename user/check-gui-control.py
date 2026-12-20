@@ -861,8 +861,10 @@ MENU_GROUPS_WIDTH = 112
 
 def program_rows():
     """The Programs rows of the Apps menu, as the compositor's build script
-    generates them from apps/*/app.conf (ADR-0036): Accessories (Files, then
-    its apps), Games when an app is one, then System (Terminal)."""
+    generates them from apps/*/app.conf (ADR-0036): apps without a category
+    first, then each non-empty freedesktop main category under its heading
+    (Files is a placeholder under Utility; Terminal closes System)."""
+    categories = ["AudioVideo", "Development", "Education", "Game", "Graphics", "Network", "Office", "Science", "Settings", "Utility", "System"]
     apps = {}
     for conf in sorted((Path(__file__).resolve().parent.parent / "apps").glob("*/app.conf")):
         keys = dict(
@@ -870,11 +872,15 @@ def program_rows():
             for k, _, v in (l.partition("=") for l in conf.read_text().splitlines())
             if k.strip() and not k.strip().startswith("#")
         )
-        apps.setdefault(keys["category"], []).append(keys["id"])
-    rows = ["heading", "files"] + apps.get("accessories", [])
-    if apps.get("games"):
-        rows += ["heading"] + apps["games"]
-    return rows + ["heading", "terminal"]
+        apps.setdefault(keys.get("category"), []).append(keys["id"])
+    rows = list(apps.get(None, []))
+    for category in categories:
+        entries = (["files"] if category == "Utility" and "files" not in sum(apps.values(), []) else [])
+        entries += apps.get(category, [])
+        entries += ["terminal"] if category == "System" else []
+        if entries:
+            rows += ["heading"] + entries
+    return rows
 DESKTOP_PANEL = bytes.fromhex("1c2430")
 DESKTOP_BACKGROUND = bytes.fromhex("10141c")
 

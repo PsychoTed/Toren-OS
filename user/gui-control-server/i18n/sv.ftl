@@ -5,9 +5,18 @@ menu-group-places = Platser
 menu-group-settings = Inställningar
 menu-group-power = Ström
 
-menu-heading-accessories = Tillbehör
+# Program categories (freedesktop main categories, ADR-0036).
+menu-heading-audiovideo = Ljud och video
+menu-heading-development = Utveckling
+menu-heading-education = Utbildning
+menu-heading-game = Spel
+menu-heading-graphics = Grafik
+menu-heading-network = Internet
+menu-heading-office = Kontor
+menu-heading-science = Vetenskap
+menu-heading-settings = Inställningar
 menu-heading-system = System
-menu-heading-games = Spel
+menu-heading-utility = Tillbehör
 
 menu-app-files = Filer
 menu-app-terminal = Terminal

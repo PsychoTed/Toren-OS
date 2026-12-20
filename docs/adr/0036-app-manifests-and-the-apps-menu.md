@@ -26,14 +26,18 @@ Each app is a folder `apps/<id>/` in the apps workspace with an `app.conf` besid
 ```
 id = calculator
 label = calculator-title
-category = accessories
+category = Utility
 grants = window settings-read keymap
 ```
 
 - `id`: the folder, the crate, the binary and the boot module, 1–24 of `a-z`, `0-9`, `-`.
 - `label`: a message in the app's own `i18n/<language>.ftl`, shown in the Apps menu and the dock
   (English required; a missing translation falls back to English).
-- `category`: the sub-group of Programs, `accessories` or `games`.
+- `category` (optional): one of the freedesktop.org main categories (Desktop Menu Specification):
+  `AudioVideo`, `Development`, `Education`, `Game`, `Graphics`, `Network`, `Office`, `Science`,
+  `Settings`, `System`, `Utility`. It picks the sub-group of Programs. Without it the app is listed
+  under Programs itself. Using the same IDs as Linux desktop files keeps the menu familiar and maps
+  Linux apps (ADR-0017) without a translation table.
 - `grants`: what the app asks for, from a closed list: `window` (required), `settings-read` (theme
   and language, get and watch only, GUI-082) and `keymap` (the keyboard layout as its argument).
 
@@ -64,8 +68,11 @@ keymap grants adds no authority. A boot module that is not an app gets nothing i
 ### 4. The Apps menu is generated
 
 The compositor's build script generates its app table (terminal first) and the Programs rows of
-the Apps menu from the manifests: Accessories (Files, then its apps by ID), Games when an app is
-one, then System (Terminal). The compositor has no heap and no parser at run time.
+the Apps menu from the manifests: apps without a category first, then each category that has an
+app, in the order above, under its translated heading (`menu-heading-<lowercase>`, e.g. Utility =
+"Accessories"). Files is a placeholder under Utility until a Files app exists; the built-in
+Terminal closes System. Empty categories are not shown. The compositor has no heap and no parser
+at run time.
 
 ## Alternatives considered
 
