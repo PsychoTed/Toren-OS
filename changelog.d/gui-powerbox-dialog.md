@@ -6,8 +6,9 @@
   asking app through `tfs-powerbox` and revokes every grant of an app when the app exits.
 - New powerbox link, protocol 7 (`gui/proto/src/powerbox.rs`): `Next`, `Job` (with the dialog's
   own window endpoint), `AppGone`, `Chosen` (with the capability) and `End`.
-- The compositor hands picks to the powerbox, draws its windows as trusted (trusted colours and an
-  accent bar no app can draw), keeps the dialog modal over the app's window, and delivers
+- The compositor hands picks to the powerbox, draws its windows as trusted (a 3 px trust border in
+  the trusted accent outside the dialog, and "System" plus an accent bar in the title bar), keeps
+  the dialog modal over the app's window with only a close button and no dock entry, and delivers
   `FileChosen` and `PickEnded` to the app.
 - The kernel starts `powerbox` with the managed desktop when the module is on the boot entry
   (link endpoint SEND|GRANT, `tfs-powerbox`, settings read).

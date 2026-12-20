@@ -21,7 +21,7 @@ use toren_gui::app::{
 use toren_gui_proto::{PickKind, PickRequest, pick};
 
 /// Entries shown at once; the selection scrolls the window over the list.
-pub const ROWS: usize = 10;
+pub const ROWS: usize = 7;
 /// Entries read from one folder at most, so a huge folder cannot exhaust
 /// the dialog's memory.
 pub const MAX_ENTRIES: usize = 4096;
@@ -391,9 +391,12 @@ impl<F: Folders> App for Dialog<F> {
                 .color(Role::TextDim),
             );
         }
+        // The list takes the room left between the header and the bottom
+        // rows (a column fills), so the buttons sit at the window's bottom.
+        let mut list = Vec::new();
         let first = self.first_row();
         if first > 0 {
-            items.push(
+            list.push(
                 label(Text::id(ids::MORE_ABOVE).with("count", first as i64)).color(Role::TextDim),
             );
         }
@@ -404,7 +407,7 @@ impl<F: Folders> App for Dialog<F> {
             } else {
                 Text::data(visible(&name)) // i18n: data (file name)
             };
-            items.push(
+            list.push(
                 button(text)
                     .on_press(Msg::Entry(index))
                     .align(Align::Start)
@@ -413,13 +416,14 @@ impl<F: Folders> App for Dialog<F> {
         }
         let below = self.entries.len().saturating_sub(first + ROWS);
         if below > 0 {
-            items.push(
+            list.push(
                 label(Text::id(ids::MORE_BELOW).with("count", below as i64)).color(Role::TextDim),
             );
         }
         if self.entries.is_empty() && self.error.is_none() {
-            items.push(label(Text::id(ids::EMPTY_FOLDER)).color(Role::TextDim));
+            list.push(label(Text::id(ids::EMPTY_FOLDER)).color(Role::TextDim));
         }
+        items.push(column(list).spacing(4));
         if self.kind == PickKind::SaveFile {
             items.push(label(
                 Text::id(ids::FILE_NAME).with("name", alloc::format!("{}_", visible(&self.name))),
@@ -456,7 +460,9 @@ impl<F: Folders> App for Dialog<F> {
     }
 
     fn window(&self) -> WindowSpec {
-        WindowSpec::new(520, 440).min(360, 320).uses_escape()
+        // Tall enough for ROWS entries, both "more" lines, a filter, the
+        // save name and an error at once; the list area takes the rest.
+        WindowSpec::new(520, 560).min(400, 560).uses_escape()
     }
 }
 

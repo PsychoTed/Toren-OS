@@ -153,6 +153,9 @@ pub struct Placement {
     /// above it and focuses the dialog instead, so the parent gets no
     /// input until the dialog closes.
     modal: [Option<usize>; SLOTS],
+    /// Trusted system dialogs (ADR-0037): normal windows with only a close
+    /// button and no dock entry, with or without a parent window.
+    dialogs: [bool; SLOTS],
 }
 
 impl Placement {
@@ -190,6 +193,7 @@ impl Placement {
             title_press: None,
             autohide: false,
             modal: [None; SLOTS],
+            dialogs: [false; SLOTS],
         })
     }
 
@@ -350,10 +354,14 @@ impl Placement {
     }
 
     /// The window if its state may change now: open, not minimized, not
-    /// waiting for a frame, and resizable.
+    /// waiting for a frame, resizable, and not a modal dialog (a dialog
+    /// stays a normal window over its parent).
     fn changeable(&self, slot: usize) -> Option<Window> {
         self.windows[slot].filter(|window| {
-            !window.minimized && window.pending.is_none() && self.limits[slot].resizable()
+            !window.minimized
+                && window.pending.is_none()
+                && self.limits[slot].resizable()
+                && !self.dialogs[slot]
         })
     }
 
@@ -445,10 +453,33 @@ impl Placement {
             .filter(|&slot| self.state(slot) == WindowState::Fullscreen)
     }
 
-    /// Whether the window shows three title-bar buttons (minimize,
-    /// maximize, close) rather than two: only resizable windows maximize.
+    /// Whether the window can be maximized: only resizable windows that
+    /// are not modal dialogs.
     pub fn maximizable(&self, slot: usize) -> bool {
-        self.limits[slot].resizable()
+        self.limits[slot].resizable() && !self.dialogs[slot]
+    }
+
+    /// The title-bar buttons from the right: close, then maximize (if
+    /// [`maximizable`](Self::maximizable)), then minimize. A modal dialog
+    /// only closes: it goes away with its parent, not to the dock.
+    pub fn buttons(&self, slot: usize) -> u32 {
+        if self.dialogs[slot] {
+            1
+        } else if self.maximizable(slot) {
+            3
+        } else {
+            2
+        }
+    }
+
+    /// Whether the window is a modal dialog for another window.
+    pub fn is_dialog(&self, slot: usize) -> bool {
+        self.dialogs[slot]
+    }
+
+    /// The window the dock shows as focused: a dialog's parent.
+    pub fn dock_focus(&self) -> Option<usize> {
+        self.focus.map(|slot| self.modal[slot].unwrap_or(slot))
     }
 
     /// The time of the next pointer button, for double clicks.
@@ -483,13 +514,22 @@ impl Placement {
         }
     }
 
-    /// Make `child` a modal dialog for `parent`, before it opens; `None`
-    /// ends that. A dialog cannot have a dialog of its own.
+    /// Make `child` a dialog, modal for `parent` when that is a window,
+    /// before it opens; `None` ends that. A dialog cannot have a dialog of
+    /// its own.
     pub fn set_modal(&mut self, child: usize, parent: Option<usize>) {
-        if child < SLOTS
-            && parent.is_none_or(|p| p < SLOTS && p != child && self.modal[p].is_none())
-        {
-            self.modal[child] = parent;
+        match parent {
+            _ if child >= SLOTS => {}
+            // A parent that is not a window here (a client without one).
+            Some(p) if p >= SLOTS => {
+                self.dialogs[child] = true;
+                self.modal[child] = None;
+            }
+            Some(p) if p == child || self.modal[p].is_some() || self.dialogs[p] => {}
+            _ => {
+                self.dialogs[child] = parent.is_some();
+                self.modal[child] = parent;
+            }
         }
     }
 
@@ -500,6 +540,7 @@ impl Placement {
 
     pub fn remove(&mut self, slot: usize) {
         self.windows[slot] = None;
+        self.dialogs[slot] = false;
         // A closed dialog gives the focus back to its parent.
         if let Some(parent) = self.modal[slot].take()
             && self.focus == Some(slot)
@@ -735,6 +776,9 @@ impl Placement {
             return match control {
                 Control::Close => Action::Close(slot),
                 Control::Maximize => Action::State(slot, self.toggled(slot)),
+                // A window with an open dialog stays up: the dialog
+                // would float over nothing.
+                Control::Minimize if self.dialog_of(slot).is_some() => Action::None,
                 Control::Minimize => {
                     if let Some(window) = &mut self.windows[slot] {
                         window.minimized = true;
@@ -911,7 +955,7 @@ impl Placement {
         let Point(x, y) = self.cursor;
         let Point(left, top) = self.origin(slot)?;
         let width = self.limits[slot].extent.0;
-        let buttons = if self.maximizable(slot) { 3 } else { 2 };
+        let buttons = self.buttons(slot);
         if y >= top + self.title_height(slot) || x < left + width - buttons * BUTTON {
             return None;
         }
@@ -976,10 +1020,24 @@ mod tests {
         desktop.switch_window();
         assert_ne!(desktop.focus(), Some(0));
         // The dialog closes: the parent gets the focus back.
+        // Only a close button, no state changes, and the parent keeps the
+        // dock focus and cannot minimize under its dialog.
+        assert_eq!(desktop.buttons(2), 1);
+        assert!(desktop.is_dialog(2) && !desktop.is_dialog(0) && !desktop.is_dialog(1));
+        assert!(!desktop.maximizable(2));
+        assert_eq!(desktop.state_frame(2, WindowState::Maximized), None);
+        assert_eq!(desktop.state_frame(2, WindowState::Fullscreen), None);
+        assert_eq!(desktop.half_frame(2, Side::Left), None);
+        assert_eq!(desktop.dock_focus(), Some(0));
         desktop.focus_window(0);
         desktop.remove(2);
         assert_eq!(desktop.focus(), Some(0));
         assert_eq!(desktop.dialog_of(0), None);
+        assert!(!desktop.is_dialog(2));
+        // A dialog for a client without a window is still a dialog.
+        desktop.set_modal(3, Some(99));
+        assert!(desktop.is_dialog(3));
+        assert_eq!(desktop.buttons(3), 1);
         desktop.focus_window(0);
         assert_eq!(desktop.focus(), Some(0));
     }

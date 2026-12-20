@@ -49,3 +49,5 @@ menu-not-installed = Pas encore installé
 # Full-screen indicator (ADR-0024, ADR-0033 section 8).
 window-fullscreen-leave = Plein écran : F11 ou Échap pour quitter
 window-fullscreen-leave-f11 = Plein écran : F11 pour quitter
+# Marker in the title bar of a trusted system dialog (ADR-0024 section 4, ADR-0037).
+window-trusted-mark = Système

@@ -11,7 +11,7 @@ use toren_gui_proto::PickRequest;
 
 const SIZE: Size = Size {
     width: 520,
-    height: 440,
+    height: 560,
 };
 
 /// A volume: `(folder path, [(name, is folder)])`.
@@ -328,4 +328,89 @@ fn the_selection_is_announced_and_moves_with_the_arrows() {
     tap(&mut ui, DOWN);
     tap(&mut ui, DOWN);
     assert_eq!(selected(&ui), ["photo.png"]);
+}
+
+#[test]
+fn the_list_fills_the_dialog_and_the_fullest_dialog_fits() {
+    // Few entries: the buttons still sit at the bottom edge (padding 12).
+    let ui = ui(PickRequest::open_file(false, false), "", "", "");
+    let bottom = |ui: &Ui<Dialog<Fake>>, name: &str| {
+        let node = ui
+            .semantics()
+            .into_iter()
+            .find(|n| n.name == name)
+            .unwrap_or_else(|| panic!("no {name:?}"));
+        node.bounds.y + node.bounds.height
+    };
+    assert_eq!(bottom(&ui, "Open"), SIZE.height as u32 - 12);
+
+    // Everything at once: a filter, more above and below, the save name and
+    // an error. Nothing may leave the window or overlap.
+    // The fake volume takes 'static names: leak 30 short strings (test only).
+    let entries: Vec<(&'static str, bool)> = (0..30)
+        .map(|i| {
+            (
+                &*alloc::boxed::Box::leak(alloc::format!("file{i:02}.txt").into_boxed_str()),
+                false,
+            )
+        })
+        .collect();
+    let mut ui = Ui::new(
+        Dialog::new(
+            Fake(alloc::vec![("/user", entries)]),
+            PickRequest::save_file(),
+            "",
+            "Text",
+            "txt",
+            b"/user",
+        ),
+        Environment {
+            language: "en",
+            translations: &crate::TRANSLATIONS,
+            keyboard: Layout::Us,
+            palette: Palette::NIGHT,
+            fonts: Vec::new(),
+        },
+        SIZE,
+    )
+    .unwrap();
+    for _ in 0..15 {
+        tap(&mut ui, DOWN);
+    }
+    // The selection filled in "file15.txt"; erase it so Save shows the error.
+    for _ in 0.."file15.txt".len() {
+        tap(&mut ui, BACKSPACE);
+    }
+    click(&mut ui, "Save");
+    let nodes = ui.semantics();
+    let texts: Vec<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
+    assert!(texts.iter().any(|t| t.contains("more above")), "{texts:?}");
+    assert!(texts.iter().any(|t| t.contains("more below")), "{texts:?}");
+    assert!(
+        nodes.iter().any(|n| n.role == SemanticRole::Status),
+        "{texts:?}"
+    );
+    let mut boxes: Vec<_> = nodes
+        .iter()
+        .filter(|n| n.role != SemanticRole::Window)
+        .map(|n| {
+            (
+                n.bounds.y,
+                n.bounds.y + n.bounds.height,
+                n.bounds.x,
+                n.name.clone(),
+            )
+        })
+        .collect();
+    boxes.sort();
+    for (top, bottom, _, name) in &boxes {
+        assert!(
+            *bottom <= SIZE.height as u32 - 12,
+            "{name:?} ends at {bottom} (top {top})"
+        );
+    }
+    for pair in boxes.windows(2) {
+        let ((_, end, x0, a), (start, _, x1, b)) = (&pair[0], &pair[1]);
+        assert!(x0 != x1 || end <= start, "{a:?} overlaps {b:?}");
+    }
 }

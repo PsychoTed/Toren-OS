@@ -48,3 +48,5 @@ menu-not-installed = Inte installerad än
 # Full-screen indicator (ADR-0024, ADR-0033 section 8).
 window-fullscreen-leave = Helskärm: tryck F11 eller Esc för att lämna
 window-fullscreen-leave-f11 = Helskärm: tryck F11 för att lämna
+# Marker in the title bar of a trusted system dialog (ADR-0024 section 4, ADR-0037).
+window-trusted-mark = System

@@ -2144,31 +2144,42 @@ mod target {
 
     /// Width of the window border in logical pixels (GUI-098).
     const BORDER: u32 = 1;
+    /// Width of the trust border around a trusted window (ADR-0024
+    /// section 4, ADR-0037): wider than `BORDER` and in the trusted accent,
+    /// outside the client's pixels where no app can draw.
+    const TRUST_BORDER: u32 = 3;
     /// Width of the trusted marker at the left of a trusted title bar.
     const TRUSTED_MARK: u32 = 6;
 
-    /// Draw a `BORDER`-wide frame around `window`, in `surface_raised` like
-    /// the focused title bar so it shows on the plain background, which the
-    /// apps' own backgrounds share. Sides that would leave the screen are
-    /// skipped.
-    fn draw_border(display: &Display, output: Output, window: Rect) -> Result<(), Error> {
+    /// Draw a `thickness`-wide frame in `colour` around `window`: `BORDER`
+    /// in `surface_raised` like the focused title bar so it shows on the
+    /// plain background, which the apps' own backgrounds share, or
+    /// `TRUST_BORDER` in the trusted accent. Sides that would leave the
+    /// screen are skipped.
+    fn draw_border(
+        display: &Display,
+        output: Output,
+        window: Rect,
+        thickness: u32,
+        colour: [u8; 3],
+    ) -> Result<(), Error> {
+        let t = thickness;
         let Rect(x, y, width, height) = window;
-        let colour = palette().surface_raised;
-        let left = x.saturating_sub(BORDER);
-        let right = (x + width + BORDER).min(output.width);
-        let top = y.saturating_sub(BORDER);
-        let bottom = (y + height + BORDER).min(output.height);
-        if y >= BORDER {
-            display.fill_rect(left, top, right - left, BORDER, colour)?;
+        let left = x.saturating_sub(t);
+        let right = (x + width + t).min(output.width);
+        let top = y.saturating_sub(t);
+        let bottom = (y + height + t).min(output.height);
+        if y >= t {
+            display.fill_rect(left, top, right - left, t, colour)?;
         }
-        if y + height + BORDER <= output.height {
-            display.fill_rect(left, y + height, right - left, BORDER, colour)?;
+        if y + height + t <= output.height {
+            display.fill_rect(left, y + height, right - left, t, colour)?;
         }
-        if x >= BORDER {
-            display.fill_rect(left, top, BORDER, bottom - top, colour)?;
+        if x >= t {
+            display.fill_rect(left, top, t, bottom - top, colour)?;
         }
-        if x + width + BORDER <= output.width {
-            display.fill_rect(x + width, top, BORDER, bottom - top, colour)?;
+        if x + width + t <= output.width {
+            display.fill_rect(x + width, top, t, bottom - top, colour)?;
         }
         Ok(())
     }
@@ -2231,13 +2242,15 @@ mod target {
                 return Ok(());
             };
             // Every window rect the callers damage also covers its border,
-            // one pixel outside it (compose_clipped clips to the screen).
+            // up to TRUST_BORDER pixels outside it (compose_clipped clips to
+            // the screen).
             let Rect(x, y, width, height) = damage;
+            let edge = BORDER.max(TRUST_BORDER);
             let damage = Rect(
-                x.saturating_sub(BORDER),
-                y.saturating_sub(BORDER),
-                width.saturating_add(x.min(BORDER) + BORDER),
-                height.saturating_add(y.min(BORDER) + BORDER),
+                x.saturating_sub(edge),
+                y.saturating_sub(edge),
+                width.saturating_add(x.min(edge) + edge),
+                height.saturating_add(y.min(edge) + edge),
             );
             display.compose_clipped(damage, || {
                 managed.desktop.paint_background(display)?;
@@ -2252,11 +2265,17 @@ mod target {
                         // The compositor's border around the whole window
                         // (ADR-0024 sections 2 and 4), outside the client's
                         // pixels; full screen has none.
+                        let trusted = managed.trusted & (1 << slot) != 0;
                         if bar != 0 {
-                            draw_border(display, output, Rect(x, y, width, bar + height))?;
+                            let (thickness, colour) = if trusted {
+                                (TRUST_BORDER, TRUSTED.accent)
+                            } else {
+                                (BORDER, palette().surface_raised)
+                            };
+                            let frame = Rect(x, y, width, bar + height);
+                            draw_border(display, output, frame, thickness, colour)?;
                         }
                         if bar != 0 && damage.intersect(Rect(x, y, width, TITLE)).is_some() {
-                            let trusted = managed.trusted & (1 << slot) != 0;
                             let focused = managed.layout.focus() == Some(slot);
                             // A trusted window (the file dialog, ADR-0037)
                             // keeps the trusted colours whatever the theme.
@@ -2267,7 +2286,8 @@ mod target {
                                 (false, false) => palette().surface,
                             };
                             display.fill_rect(x, y, width, TITLE, title_bg)?;
-                            let buttons = if managed.layout.maximizable(slot) {
+                            let buttons = managed.layout.buttons(slot);
+                            if buttons == 3 {
                                 // Maximize: a box, or two stacked boxes to restore.
                                 let left = x + width - 28;
                                 let outline = |x: u32, y: u32, w: u32, h: u32| {
@@ -2284,18 +2304,27 @@ mod target {
                                     display.fill_rect(left, y + 9, 7, 7, title_bg)?;
                                     outline(left, y + 9, 7, 7)?;
                                 }
-                                3
-                            } else {
-                                2
-                            };
+                            }
                             if trusted {
-                                // The trusted marker: an accent bar no
-                                // app can put in a title bar.
+                                // The trusted marker: an accent bar and the
+                                // word "System" in the accent (never colour
+                                // alone, ADR-0024 section 4), which no app
+                                // can put in a title bar.
                                 display.fill_rect(x, y, TRUSTED_MARK, TITLE, TRUSTED.accent)?;
+                                let mark = super::i18n::text("window-trusted-mark");
+                                let room = width - TRUSTED_MARK - 4 - buttons * 16;
+                                let mark_width = (mark.chars().count() as u32 * 8 + 8).min(room);
                                 display.text_in(
                                     x + TRUSTED_MARK + 4,
                                     y + 4,
-                                    width - TRUSTED_MARK - 4 - buttons * 16,
+                                    mark_width,
+                                    mark,
+                                    TRUSTED.accent,
+                                )?;
+                                display.text_in(
+                                    x + TRUSTED_MARK + 4 + mark_width,
+                                    y + 4,
+                                    room - mark_width,
                                     title,
                                     TRUSTED.text,
                                 )?;
@@ -2307,7 +2336,14 @@ mod target {
                                     title,
                                 )?;
                             }
-                            display.desktop_text(x + width - buttons * 16 + 4, y + 4, 12, "-")?;
+                            if buttons >= 2 {
+                                display.desktop_text(
+                                    x + width - buttons * 16 + 4,
+                                    y + 4,
+                                    12,
+                                    "-",
+                                )?;
+                            }
                             display.desktop_text(x + width - 12, y + 4, 12, "x")?;
                         }
                         let y = y + bar;
