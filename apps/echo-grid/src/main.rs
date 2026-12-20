@@ -34,21 +34,21 @@ fn now() -> u64 {
         42
     }
 }
+mod display;
+use alloc::vec::Vec;
+use core::time::Duration;
 #[derive(Clone)]
 enum Action {
     Mode(usize),
-    Toggle,
-    Click(usize),
-    Probe(bool),
+    Focus(u32),
+    Play(usize, bool),
     Move(isize, isize),
+    Tick(Duration),
 }
 struct Scanner {
     board: Field,
     mode: usize,
     cursor: usize,
-    mark: bool,
-    keyboard: bool,
-    start: u64,
     seconds: u64,
 }
 impl Scanner {
@@ -57,9 +57,6 @@ impl Scanner {
             board: Field::new(mode, now()),
             mode,
             cursor: 0,
-            mark: false,
-            keyboard: false,
-            start: 0,
             seconds: 0,
         }
     }
@@ -67,10 +64,17 @@ impl Scanner {
 impl App for Scanner {
     type Message = Action;
     fn title(&self) -> Text {
-        Text::id(msg::TITLE)
+        Text::id(msg::ECHO_GRID_TITLE)
     }
     fn window(&self) -> WindowSpec {
-        WindowSpec::new(780, 560).min(540, 410)
+        WindowSpec::new(940, 630).min(620, 420)
+    }
+    fn timers(&self) -> Vec<Timer<Action>> {
+        if self.board.phase == Phase::Running {
+            vec![stopwatch("clock", Duration::from_secs(1), Action::Tick)]
+        } else {
+            Vec::new()
+        }
     }
     fn key(&self, e: &KeyEvent) -> Option<Action> {
         if !e.pressed {
@@ -81,32 +85,31 @@ impl App for Scanner {
             Key::Named(Named::ArrowDown) => Action::Move(0, 1),
             Key::Named(Named::ArrowLeft) => Action::Move(-1, 0),
             Key::Named(Named::ArrowRight) => Action::Move(1, 0),
-            Key::Named(Named::Enter) | Key::Character(' ') => Action::Probe(false),
-            Key::Character('f') => Action::Probe(true),
-            Key::Character('r') => Action::Mode(self.mode),
+            Key::Named(Named::Enter) | Key::Character(' ') => Action::Play(self.cursor, false),
+            Key::Character('f' | 'F') => Action::Play(self.cursor, true),
+            Key::Character('r' | 'R') => Action::Mode(self.mode),
             Key::Character(c @ '1'..='3') => Action::Mode(c as usize - '1' as usize),
             _ => return None,
         })
     }
     fn update(&mut self, a: Action) -> Task {
-        let time = now();
-        let phase = self.board.phase;
-        if matches!(a, Action::Toggle | Action::Click(_)) {
-            self.keyboard = false;
-        }
         match a {
-            Action::Mode(m) => {
-                *self = Self::new(m);
+            Action::Mode(m) => *self = Self::new(m),
+            Action::Tick(t) => {
+                self.seconds = t.as_secs();
                 return Task::None;
             }
-            Action::Toggle => self.mark ^= true,
-            Action::Click(i) => {
-                self.cursor = i;
-                self.board.play(i, self.mark)
+            Action::Focus(i) => {
+                if i < self.board.cells.len() as u32 {
+                    self.cursor = i as usize
+                }
+                return Task::None;
             }
-            Action::Probe(m) => self.board.play(self.cursor, m),
+            Action::Play(i, mark) => {
+                self.cursor = i;
+                self.board.play(i, mark)
+            }
             Action::Move(dx, dy) => {
-                self.keyboard = true;
                 let w = self.board.width;
                 let x = (self.cursor % w).saturating_add_signed(dx).min(w - 1);
                 let y = (self.cursor / w)
@@ -115,96 +118,10 @@ impl App for Scanner {
                 self.cursor = y * w + x;
             }
         }
-        if phase == Phase::Ready {
-            self.start = time
-        }
-        if phase == Phase::Running {
-            self.seconds = time.saturating_sub(self.start) / 1_000_000_000
-        }
-        Task::None
+        Task::FocusRegion("scanner", self.cursor as u32)
     }
     fn view(&self) -> Element<Action> {
-        let b = &self.board;
-        let (status, color) = match b.phase {
-            Phase::Ready => (msg::READY, Role::TextBright),
-            Phase::Running => (msg::RUNNING, Role::Accent),
-            Phase::Hit => (msg::HIT, Role::Error),
-            Phase::Clear => (msg::CLEAR, Role::Ok),
-        };
-        let marks = b.cells.iter().filter(|c| c.marked).count();
-        let mut controls: alloc::vec::Vec<_> = [msg::SMALL, msg::MEDIUM, msg::LARGE]
-            .into_iter()
-            .enumerate()
-            .map(|(i, id)| button(Text::id(id)).on_press(Action::Mode(i)))
-            .collect();
-        controls.push(button(Text::id(msg::RESET)).on_press(Action::Mode(self.mode)));
-        controls.push(
-            button(Text::id(if self.mark { msg::PROBE } else { msg::MARK }))
-                .on_press(Action::Toggle),
-        );
-        let cells = b
-            .cells
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let selected = i == self.cursor;
-                let pick = |a, b| Text::id(if selected { a } else { b });
-                let tile = if c.charge && matches!(b.phase, Phase::Hit | Phase::Clear) {
-                    label(Text::id(msg::CHARGE)).color(color)
-                } else if c.open {
-                    let t = match c.count {
-                        0 => pick(msg::SELECTED_EMPTY, msg::EMPTY),
-                        n if selected => Text::id(msg::SELECTED_COUNT).with("n", n.to_string()),
-                        n => Text::data(n.to_string()),
-                    };
-                    label(t).color(if selected {
-                        Role::TextBright
-                    } else {
-                        match c.count {
-                            0 => Role::TextDim,
-                            1 => Role::Accent,
-                            2 => Role::Ok,
-                            _ => Role::Warning,
-                        }
-                    })
-                } else {
-                    let t = if c.marked {
-                        pick(msg::SELECTED_FLAG, msg::FLAG)
-                    } else {
-                        pick(msg::CURSOR, msg::COVERED)
-                    };
-                    button(t).on_press(Action::Click(i))
-                };
-                tile.size(TextSize::Small)
-            })
-            .collect();
-        let content = column(vec![
-            row(controls).spacing(4).length(Length::Fixed(34)),
-            row(vec![
-                label(Text::id(status)).color(color).status(),
-                label(Text::id(msg::CHARGES)),
-                label(Text::data(
-                    (b.charges as isize - marks as isize).to_string(),
-                ))
-                .color(Role::Warning),
-                label(Text::id(msg::TIME)),
-                label(Text::data(self.seconds.to_string())).color(Role::Accent),
-            ])
-            .length(Length::Fixed(28)),
-            grid(b.width as u32, cells).spacing(2).fill(),
-            label(Text::id(msg::HELP))
-                .color(Role::TextDim)
-                .size(TextSize::Small),
-        ])
-        .spacing(4)
-        .padding(6);
-        // Moving the scanner must release button focus or Enter repeats the last click.
-        // A distinct tree path gives keyboard navigation its own focus context.
-        if self.keyboard {
-            column(vec![content.fill()])
-        } else {
-            content
-        }
+        display::draw(self)
     }
 }
 #[cfg(test)]
@@ -222,8 +139,8 @@ mod tests {
                 fonts: vec![],
             },
             Size {
-                width: 780 * scale / 100,
-                height: 560 * scale / 100,
+                width: 940 * scale / 100,
+                height: 630 * scale / 100,
             },
         )
         .unwrap();
@@ -236,9 +153,9 @@ mod tests {
     }
     #[test]
     fn keyboard() {
-        for key in [28, 57] {
+        for key in [scancode::ENTER, scancode::SPACE] {
             let mut u = ui(100, 0);
-            press(&mut u, 333);
+            press(&mut u, scancode::ARROW_RIGHT);
             assert_eq!(u.app().cursor, 1);
             press(&mut u, 33);
             assert!(u.app().board.cells[1].marked);
@@ -247,30 +164,65 @@ mod tests {
             assert!(u.app().board.cells[1].open);
         }
     }
+    fn click(u: &mut Ui<Scanner>, name: &str, button: Button) {
+        let (x, y) = u
+            .semantics()
+            .iter()
+            .find(|n| n.name == name)
+            .unwrap()
+            .bounds
+            .center();
+        let (x, y) = u.to_buffer(x, y);
+        u.pointer(x, y, Pointer::Press(button));
+        u.pointer(x, y, Pointer::Release(button));
+    }
     #[test]
-    fn mouse_mode_and_restart() {
+    fn mouse_and_restart() {
         let mut u = ui(100, 0);
-        for name in ["Mark", "+", "Probe"] {
-            let r = u
-                .semantics()
-                .into_iter()
-                .find(|n| n.name == name)
-                .unwrap()
-                .bounds;
-            for event in [Pointer::Press, Pointer::Release] {
-                u.pointer(
-                    (r.x + r.width / 2) as i32,
-                    (r.y + r.height / 2) as i32,
-                    event,
-                )
+        click(&mut u, "Row 1, column 1, covered", Button::Secondary);
+        assert!(u.app().board.cells[0].marked);
+        press(&mut u, scancode::ARROW_RIGHT);
+        press(&mut u, scancode::ENTER);
+        assert!(u.app().board.cells[1].open);
+        click(&mut u, "Restart", Button::Primary);
+        assert_eq!(u.app().board.phase, Phase::Ready);
+        assert_eq!(u.focused_region(), Some(0));
+    }
+    #[test]
+    fn uppercase_shortcuts_and_help() {
+        for code in [58, scancode::LEFT_SHIFT] {
+            let mut u = ui(100, 0);
+            u.key(code, true);
+            press(&mut u, 33);
+            assert!(u.app().board.cells[0].marked);
+            press(&mut u, 19);
+            assert!(!u.app().board.cells[0].marked);
+            u.key(code, false);
+            for (lang, _) in LANGS {
+                u.set_language(lang).unwrap();
+                assert!(u.semantics().iter().any(|n| n.name.contains("1–3")
+                    && n.name.contains("R ")
+                    && n.name.contains("F ")))
             }
         }
-        assert!(u.app().board.cells[0].marked);
-        press(&mut u, 333);
-        press(&mut u, 28);
-        assert!(u.app().board.cells[1].open);
+    }
+    #[test]
+    fn timer_follows_play() {
+        let mut u = ui(100, 0);
+        u.tick(Duration::from_secs(8));
+        assert_eq!(u.next_timer(), None);
+        press(&mut u, scancode::SPACE);
+        u.tick(Duration::from_secs(11));
+        assert_eq!(u.app().seconds, 3);
+        let i = u.app().board.cells.iter().position(|c| c.charge).unwrap();
+        let name = alloc::format!("Row {}, column {}, covered", i / 9 + 1, i % 9 + 1);
+        click(&mut u, &name, Button::Primary);
+        assert_eq!(u.app().board.phase, Phase::Hit);
+        assert_eq!(u.next_timer(), None);
+        u.tick(Duration::from_secs(15));
+        assert_eq!(u.app().seconds, 3);
         press(&mut u, 19);
-        assert_eq!(u.app().board.phase, Phase::Ready);
+        assert_eq!(u.app().seconds, 0);
     }
     #[test]
     fn scales() {
@@ -278,26 +230,31 @@ mod tests {
             let mut u = ui(s, 2);
             u.set_language("sv").unwrap();
             assert_eq!(u.language(), "sv");
-            let mut pixels = vec![[0; 4]; (780 * s / 100) * (560 * s / 100)];
+            let mut pixels = vec![[0; 4]; (940 * s / 100) * (630 * s / 100)];
             u.paint(&mut pixels);
             let nodes = u.semantics();
-            let tiles: alloc::vec::Vec<_> = nodes.iter().filter(|n| n.name == "·").collect();
-            assert_eq!(tiles.len(), 479);
+            let tiles: Vec<_> = nodes
+                .iter()
+                .filter(|n| n.role == SemanticRole::Cell)
+                .collect();
+            assert_eq!(tiles.len(), 480);
             let last = tiles.last().unwrap().bounds;
             assert!(
                 last.width > 0
                     && last.height > 0
-                    && (last.x + last.width) as usize <= 780
-                    && (last.y + last.height) as usize <= 560
+                    && last.x + last.width <= 940
+                    && last.y + last.height <= 630
             );
-            for event in [Pointer::Press, Pointer::Release] {
-                u.pointer(
-                    ((last.x + last.width / 2) as usize * s / 100) as i32,
-                    ((last.y + last.height / 2) as usize * s / 100) as i32,
-                    event,
-                )
-            }
-            assert!(u.app().board.cells[479].open)
+            click(&mut u, "Rad 16, kolumn 30, outforskad", Button::Secondary);
+            assert!(u.app().board.cells[479].marked);
+            click(&mut u, "Rad 16, kolumn 30, markerad", Button::Secondary);
+            click(&mut u, "Rad 16, kolumn 30, outforskad", Button::Primary);
+            assert!(u.app().board.cells[479].open);
+            assert!(
+                u.semantics()
+                    .iter()
+                    .any(|n| n.name == "Rad 16, kolumn 30, tom")
+            );
         }
     }
 }

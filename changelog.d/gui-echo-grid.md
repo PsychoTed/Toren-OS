@@ -1,3 +1,3 @@
 ### GUI: Echo Grid
 
-- Add a scanner puzzle with three field sizes, safe first probes, keyboard controls and theme colours.
+- Launch Echo Grid from Games. Probe three field sizes on a themed canvas with a safe opening, live timer, secondary-click marking, keyboard controls and localized cell descriptions.
