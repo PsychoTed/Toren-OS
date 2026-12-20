@@ -40,6 +40,7 @@ grants = window settings-read keymap
   Linux apps (ADR-0017) without a translation table.
 - `grants`: what the app asks for, from a closed list: `window` (required), `settings-read` (theme
   and language, get and watch only, GUI-082) and `keymap` (the keyboard layout as its argument).
+  ADR-0037 adds `files` and `files-rw` (may ask for the file dialog).
 
 Unknown keys, grants or categories fail the build with a message that names the file.
 

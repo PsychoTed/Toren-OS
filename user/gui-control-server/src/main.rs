@@ -74,6 +74,8 @@ mod close;
 #[cfg(any(target_os = "none", test))]
 mod compositor;
 #[cfg(any(target_os = "none", test))]
+mod picker;
+#[cfg(any(target_os = "none", test))]
 mod resize;
 
 #[cfg(any(target_os = "none", test))]
@@ -270,6 +272,8 @@ mod target {
                 }),
                 focus_next_launch: false,
                 launch: None,
+                launch_app: 0,
+                app_instances: 0,
                 launched: None,
                 pointer: super::pointer::Route::default(),
                 state_requests: [None; 8],
@@ -967,6 +971,7 @@ mod target {
                                     if let Some(managed) = pixels.managed.as_deref_mut() {
                                         managed.focus_next_launch = keyboard;
                                         managed.launch = Some(slot);
+                                        managed.launch_app = index;
                                     }
                                 }
                                 Err(Error::WouldBlock) => {}
@@ -1005,7 +1010,19 @@ mod target {
                             connection.endpoint.bind(Some((notification, bit))).ok()?;
                             Some((connection, bit))
                         });
-                        if let Some((connection, bit)) = connection {
+                        if let Some((mut connection, bit)) = connection {
+                            // The app's manifest grants decide what it may
+                            // ask for, such as a file pick (ADR-0037).
+                            if let Some(managed) = pixels.managed.as_deref_mut()
+                                && let Some(app) =
+                                    super::apps::APPS.get(managed.launch_app as usize)
+                            {
+                                managed.app_instances += 1;
+                                connection.client.set_app(super::picker::AppIdentity {
+                                    instance: managed.app_instances,
+                                    grants: app.grants,
+                                });
+                            }
                             pixels.visible[slot] = WindowView::Normal;
                             slots[slot] = Some(connection);
                             if let Some(managed) = pixels.managed.as_deref_mut() {
@@ -1636,6 +1653,11 @@ mod target {
         focus_next_launch: bool,
         /// The slot reserved for the launch in progress.
         launch: Option<usize>,
+        /// The app (index into `apps::APPS`) of the launch in progress.
+        launch_app: u32,
+        /// Apps launched so far: names each running app to the powerbox
+        /// (ADR-0037), never reused in a session.
+        app_instances: u64,
         /// The slot of the last launched app, until its first frame.
         launched: Option<usize>,
         pointer: super::pointer::Route,

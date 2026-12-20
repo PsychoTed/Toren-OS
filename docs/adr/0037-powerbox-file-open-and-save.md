@@ -247,6 +247,14 @@ granted objects and returns `PermissionDenied` elsewhere.
    on app exit. Fuzzed like the other parsers.
 3. **GUI protocol** (version bump): `OpenFile`/`SaveFile`/`OpenFolder`/`RecentFiles`, `FileChosen`,
    the trusted window kind, modal parent. Compositor input-recency check reused from `RequestState`.
+
+   *Amended in step 3 (GUI protocol 12, ABI 0.40, 2026-12-20):* the app's request is answered at once
+   with `PickStarted { serial }` or `Rejected` (`NotAllowed`, `PickerBusy`, `Unavailable` while no
+   powerbox runs); the results follow as events: zero or more `FileChosen` (each with one capability),
+   then one `PickEnded { serial, reason }`. `RecentFiles` shows no dialog, so it needs no user input.
+   The compositor records the launched app's instance ID and grant bits per window and keeps the open
+   picks (one per window, eight in all). The trusted window kind, the modal parent and the
+   compositor-to-powerbox transport move to step 4, where the powerbox exists to test them.
 4. **`powerbox`** (new user program) and **`toren-fs`** (L3 client crate). The per-app
    Permissions page (section 5) is drawn by `powerbox` too, opened from the compositor's title-bar
    menu or from Settings, so the grant list has one owner.

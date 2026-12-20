@@ -165,7 +165,13 @@ mod apps {
     /// The grants a manifest may ask for and their bits in a launch request
     /// (docs/ABI.md, "Session launcher"). `window` is the reason an app is
     /// launched from the desktop at all, so it must be asked for.
-    const GRANTS: [(&str, u32); 3] = [("window", 0), ("settings-read", 1 << 0), ("keymap", 1 << 1)];
+    const GRANTS: [(&str, u32); 5] = [
+        ("window", 0),
+        ("settings-read", 1 << 0),
+        ("keymap", 1 << 1),
+        ("files", 1 << 2),
+        ("files-rw", 1 << 3),
+    ];
     /// The freedesktop.org main categories (Desktop Menu Specification),
     /// in menu order: the sub-groups of Programs, each shown only when it
     /// has an app. The heading is `menu-heading-<lowercase>`.
@@ -276,6 +282,10 @@ mod apps {
             bits |= bit;
         }
         assert!(window, "{name}: grants must include `window`");
+        assert!(
+            bits & 1 << 3 == 0 || bits & 1 << 2 != 0,
+            "{name}: `files-rw` needs `files`"
+        );
         let labels = super::texts::LANGUAGES
             .iter()
             .map(|language| {
