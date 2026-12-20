@@ -379,7 +379,7 @@ impl Menu {
     /// One trace line for a test that walks the menu by keyboard
     /// (`apps/toren_qemu.py` `launch`): `gui-menu: <group> <entry>`, or
     /// `gui-menu: closed`.
-    #[cfg(any(test, feature = "test-trace"))]
+    #[cfg(any(test, feature = "test-menu-trace"))]
     pub fn trace(&self, out: &mut [u8; 160]) -> usize {
         let (group, prefix, entry) = self.tree.selection();
         let parts: [&str; 5] = if self.visible {

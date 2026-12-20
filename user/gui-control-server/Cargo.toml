@@ -8,7 +8,12 @@ publish = false
 [features]
 default = ["bundled-wallpaper"]
 bundled-wallpaper = []
-test-trace = []
+# Test builds: traces on the serial port, plus F11 (input overflow) and F12
+# (input failure) injection; not for app checks, which use those keys.
+test-trace = ["test-menu-trace"]
+# Only `gui-menu: <group id> <entry>` after every Apps menu key: what
+# apps/toren_qemu.py Toren.launch needs (GUI-120), with no other change.
+test-menu-trace = []
 test-launcher-start-failure = ["test-trace"]
 test-budget = []
 test-settings-desktop = ["test-trace"]

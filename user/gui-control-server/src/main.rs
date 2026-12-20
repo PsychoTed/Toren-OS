@@ -683,7 +683,7 @@ mod target {
                                     let (handled, app) = menu.key(key);
                                     // Keep the selected row in view.
                                     menu.fit(managed.desktop.apps_rect(), managed.desktop.output());
-                                    #[cfg(feature = "test-trace")]
+                                    #[cfg(feature = "test-menu-trace")]
                                     if handled && !key.pressed {
                                         let mut line = [0; 160];
                                         let length = menu.trace(&mut line);
