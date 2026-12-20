@@ -220,8 +220,8 @@ pub(crate) fn widget<M>(
                 palette.color(placed.color),
             );
         }
-        Widget::Button { on_press } => {
-            let (face, ink) = match (on_press.is_some(), pressed) {
+        Widget::Button { .. } => {
+            let (face, ink) = match (placed.focusable(), pressed) {
                 (false, _) => (Role::Surface, Role::TextDim),
                 (true, true) => (Role::Accent, Role::Background),
                 (true, false) => (Role::SurfaceRaised, Role::TextBright),

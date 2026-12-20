@@ -8,6 +8,12 @@ use super::theme::Role;
 use super::view::{Align, Element, Kind, Length, SemanticRole, TextSize};
 use alloc::vec::Vec;
 
+/// A rectangle in **logical pixels** (ADR-0033 section 8): what a widget
+/// occupies at 100 % scale, whatever the output scale is. Layout, hit
+/// tests and [`SemanticNode::bounds`](super::SemanticNode::bounds) use it.
+/// Only the window buffer and [`Ui::pointer`](super::Ui::pointer) are in
+/// physical (buffer) pixels; [`Ui::to_buffer`](super::Ui::to_buffer)
+/// converts a logical point for it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rect {
     pub x: u32,
@@ -17,6 +23,13 @@ pub struct Rect {
 }
 
 impl Rect {
+    /// The middle point, rounded down (a point inside unless empty).
+    pub fn center(&self) -> (i32, i32) {
+        let half = |start: u32, length: u32| (u64::from(start) + u64::from(length) / 2) as i32;
+        (half(self.x, self.width), half(self.y, self.height))
+    }
+
+    /// Whether the point (in the same units) is inside.
     pub fn contains(&self, x: i32, y: i32) -> bool {
         let (x, y) = (i64::from(x), i64::from(y));
         x >= i64::from(self.x)
@@ -46,8 +59,13 @@ pub enum WidgetKey {
 
 #[derive(Debug)]
 pub(crate) enum Widget<M> {
-    Label { role: SemanticRole },
-    Button { on_press: Option<M> },
+    Label {
+        role: SemanticRole,
+    },
+    Button {
+        on_press: Option<M>,
+        on_secondary: Option<M>,
+    },
 }
 
 /// One placed label or button.
@@ -65,7 +83,16 @@ pub(crate) struct Placed<M> {
 
 impl<M> Placed<M> {
     pub fn focusable(&self) -> bool {
-        matches!(self.widget, Widget::Button { on_press: Some(_) })
+        matches!(
+            self.widget,
+            Widget::Button {
+                on_press: Some(_),
+                ..
+            } | Widget::Button {
+                on_secondary: Some(_),
+                ..
+            }
+        )
     }
 }
 
@@ -260,10 +287,17 @@ fn place_into<M>(element: Element<M>, rect: Rect, path: &mut Vec<u16>, out: &mut
             color: element.color,
             padding: element.padding,
         }),
-        Kind::Button { text, on_press } => out.push(Placed {
+        Kind::Button {
+            text,
+            on_press,
+            on_secondary,
+        } => out.push(Placed {
             key,
             rect,
-            widget: Widget::Button { on_press },
+            widget: Widget::Button {
+                on_press,
+                on_secondary,
+            },
             text,
             align: element.align,
             size: element.size,

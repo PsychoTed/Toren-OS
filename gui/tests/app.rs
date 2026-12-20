@@ -4,8 +4,8 @@
 
 use toren_gui::Size;
 use toren_gui::app::{
-    Align, App, Element, Environment, Layout, MsgId, Palette, Pointer, SemanticRole, Task, Text,
-    TextSize, Ui, button, column, grid, label,
+    Align, App, Button, Element, Environment, Layout, MsgId, Palette, Pointer, SemanticRole, Task,
+    Text, TextSize, Ui, button, column, grid, label,
 };
 
 const EN: &str = "\
@@ -177,17 +177,17 @@ fn a_click_is_press_and_release_on_the_same_button() {
         (add.x + add.width / 2) as i32,
         (add.y + add.height / 2) as i32,
     );
-    ui.pointer(x, y, Pointer::Press);
-    ui.pointer(x, y, Pointer::Release);
+    ui.pointer(x, y, Pointer::Press(Button::Primary));
+    ui.pointer(x, y, Pointer::Release(Button::Primary));
     assert_eq!(ui.app().clicks, 1);
     // Released outside: no click.
-    ui.pointer(x, y, Pointer::Press);
-    ui.pointer(-5, 500, Pointer::Release);
+    ui.pointer(x, y, Pointer::Press(Button::Primary));
+    ui.pointer(-5, 500, Pointer::Release(Button::Primary));
     assert_eq!(ui.app().clicks, 1);
     // Leave cancels a press.
-    ui.pointer(x, y, Pointer::Press);
+    ui.pointer(x, y, Pointer::Press(Button::Primary));
     ui.pointer(0, 0, Pointer::Leave);
-    ui.pointer(x, y, Pointer::Release);
+    ui.pointer(x, y, Pointer::Release(Button::Primary));
     assert_eq!(ui.app().clicks, 1);
 }
 
@@ -294,8 +294,8 @@ fn scale_keeps_the_logical_layout_and_paints_larger() {
         ((add.x + add.width / 2) * 3 / 2) as i32,
         ((add.y + add.height / 2) * 3 / 2) as i32,
     );
-    scaled.pointer(x, y, Pointer::Press);
-    scaled.pointer(x, y, Pointer::Release);
+    scaled.pointer(x, y, Pointer::Press(Button::Primary));
+    scaled.pointer(x, y, Pointer::Release(Button::Primary));
     assert_eq!(scaled.app().clicks, 1);
     // The button face is painted at its physical place.
     let width = SIZE.width * 3 / 2;
@@ -307,4 +307,33 @@ fn scale_keeps_the_logical_layout_and_paints_larger() {
     // Out-of-range scales are ignored.
     scaled.set_scale(99);
     assert_eq!(scaled.scale(), 150);
+}
+
+/// GUI-092: semantic bounds are logical; `to_buffer` turns any point of
+/// them into buffer pixels that hit the same widget at every scale,
+/// including its first and last logical pixel.
+#[test]
+fn logical_bounds_convert_to_buffer_pixels_at_fractional_scales() {
+    for scale in [100u32, 125, 150, 175, 200] {
+        let mut ui = ui("en");
+        ui.resize(Size {
+            width: SIZE.width * scale as usize / 100,
+            height: SIZE.height * scale as usize / 100,
+        });
+        ui.set_scale(scale);
+        let add = ui.semantics()[3].bounds;
+        let last = (
+            (add.x + add.width - 1) as i32,
+            (add.y + add.height - 1) as i32,
+        );
+        for (n, (x, y)) in [add.center(), (add.x as i32, add.y as i32), last]
+            .into_iter()
+            .enumerate()
+        {
+            let (bx, by) = ui.to_buffer(x, y);
+            ui.pointer(bx, by, Pointer::Press(Button::Primary));
+            ui.pointer(bx, by, Pointer::Release(Button::Primary));
+            assert_eq!(ui.app().clicks, n as i64 + 1, "scale {scale} point {n}");
+        }
+    }
 }
