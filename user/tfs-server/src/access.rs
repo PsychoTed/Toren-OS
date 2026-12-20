@@ -5,6 +5,11 @@
 //!   except the settings directories;
 //! - `tfs-settings`, for `settings-server` alone: only the settings directories.
 //!
+//! The powerbox's own sender on `tfs-powerbox` (badge 0, ADR-0037) is an ordinary client that
+//! may also use the powerbox's private directory ([`POWERBOX_ROOT`]), where it keeps the grants
+//! the user made permanent. Nobody else reaches that directory, and the powerbox never reaches
+//! the settings directories.
+//!
 //! The protocol is stateless and a call carries no sender identity, so the endpoint a request
 //! arrived on is what decides. Paths are compared after lexical normalization (`.`, `..` and
 //! repeated or trailing `/` removed). TFS has no symbolic links, the protocol offers no hard
@@ -20,6 +25,15 @@ use crate::protocol::{RENAME, WRITE};
 /// them in `/users/<user>/settings` then).
 pub const SETTINGS_ROOTS: &[&[u8]] = &[b"/system/settings", b"/user/settings"];
 
+/// The powerbox's private directory (ADR-0037 section 4): its permanent grants and the user's
+/// per-app permission switches. `/config` is where ADR-0038 puts the system's records; until
+/// that volume exists it is a directory of the one volume.
+pub const POWERBOX_ROOT: &[u8] = b"/config/powerbox";
+
+/// Every protected directory, for checks that only ask "protected or not" (`OPEN`, `CREATE`
+/// and `GRANT` below a folder never reach any of them).
+pub const PROTECTED_ROOTS: &[&[u8]] = &[b"/system/settings", b"/user/settings", POWERBOX_ROOT];
+
 /// What the endpoint a request came through may do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
@@ -28,14 +42,19 @@ pub enum Access {
     /// `tfs-settings`: only inside the settings directories, plus creating the directories
     /// above them.
     Settings,
+    /// The powerbox's own sender on `tfs-powerbox`: like `General`, plus its private
+    /// directory.
+    Powerbox,
 }
 
-/// Where a path lies relative to the settings directories.
+/// Where a path lies relative to the protected directories.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Place {
     /// A settings directory itself or anything under it.
     Inside,
-    /// A directory above a settings directory (`/system`, `/user`).
+    /// The powerbox's private directory or anything under it.
+    Private,
+    /// A directory above a protected directory (`/system`, `/user`, `/config`).
     Above,
     /// Anything else.
     Outside,
@@ -78,6 +97,12 @@ fn place(path: &[u8]) -> Option<Place> {
         }
         above |= root.starts_with(path);
     }
+    let (root, root_len) = parts(POWERBOX_ROOT)?;
+    let root = &root[..root_len];
+    if path.starts_with(root) {
+        return Some(Place::Private);
+    }
+    above |= root.starts_with(path);
     Some(if above { Place::Above } else { Place::Outside })
 }
 
@@ -92,9 +117,13 @@ pub fn check(access: Access, op: u32, paths: &[&[u8]]) -> Result<(), u32> {
             // removes only empty directories, so never one that holds settings), but not
             // create a file in their place or move them: that would block or move the
             // settings. A file left there by an older version can still be removed.
-            (Access::General, Place::Inside) => false,
-            (Access::General, Place::Above) => matches!(op, LIST | READ | MKDIR | REMOVE),
-            (Access::General, Place::Outside) => true,
+            (Access::General | Access::Powerbox, Place::Inside) => false,
+            (Access::General | Access::Powerbox, Place::Above) => {
+                matches!(op, LIST | READ | MKDIR | REMOVE)
+            }
+            (Access::General | Access::Powerbox, Place::Outside) => true,
+            (Access::General | Access::Settings, Place::Private) => false,
+            (Access::Powerbox, Place::Private) => true,
             // The settings service sees only its own directories; it may create the ones above.
             (Access::Settings, Place::Inside) => true,
             (Access::Settings, Place::Above) => op == MKDIR,
@@ -201,6 +230,41 @@ mod tests {
         assert!(!ok(Access::Settings, RENAME, &[b"/user/settings/a", b"/a"]));
         assert!(!ok(Access::Settings, RENAME, &[b"/a", b"/user/settings/a"]));
         assert!(!ok(Access::Settings, DISKS, &[]));
+    }
+
+    #[test]
+    fn only_the_powerbox_reaches_its_private_directory() {
+        for op in [LIST, READ, WRITE, MKDIR, REMOVE] {
+            for path in [
+                &b"/config/powerbox"[..],
+                b"/config/powerbox/grants",
+                b"/x/../config/./powerbox/grants",
+            ] {
+                assert!(!ok(Access::General, op, &[path]), "op {op} {path:?}");
+                assert!(!ok(Access::Settings, op, &[path]), "op {op} {path:?}");
+                assert!(ok(Access::Powerbox, op, &[path]), "op {op} {path:?}");
+            }
+            // The powerbox never reaches the settings.
+            assert!(!ok(Access::Powerbox, op, &[b"/user/settings/a.conf"]));
+        }
+        assert_eq!(place(b"/config"), Some(Place::Above));
+        assert_eq!(place(b"/config/powerbox2"), Some(Place::Outside));
+        assert!(ok(
+            Access::Powerbox,
+            RENAME,
+            &[b"/config/powerbox/grants.new", b"/config/powerbox/grants"]
+        ));
+        // Nobody else moves anything in, and `/config` stays where it is.
+        assert!(!ok(
+            Access::General,
+            RENAME,
+            &[b"/a", b"/config/powerbox/a"]
+        ));
+        assert!(!ok(Access::General, RENAME, &[b"/config", b"/old"]));
+        assert!(!ok(Access::General, WRITE, &[b"/config"]));
+        assert!(ok(Access::General, MKDIR, &[b"/config"]));
+        assert!(ok(Access::Powerbox, LIST, &[b"/"]));
+        assert!(ok(Access::Powerbox, WRITE, &[b"/user/notes.txt"]));
     }
 
     #[test]

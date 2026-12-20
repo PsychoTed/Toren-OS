@@ -5,7 +5,7 @@
 //! folder, what lies below it). [`Grantor`] is the powerbox's side: it turns a path the user
 //! picked into a handle.
 //!
-//! Wire format: `user/tfs-protocol.rs` (protocol 3, version 2, ops 10-12 and 20-27). Needs no
+//! Wire format: `user/tfs-protocol.rs` (protocol 3, version 3, ops 10-13 and 20-27). Needs no
 //! heap unless the `alloc` feature is on ([`FileHandle::read_to_end`]).
 #![no_std]
 #![forbid(unsafe_code)]
@@ -20,8 +20,9 @@ mod protocol;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE};
 use libtoren::{Deadline, Endpoint, Error, Handle, Message, OwnedHandle, clock_get};
 use protocol::{
-    CREATE, FAILURE, GRANT, KIND_DIR, KIND_FILE, LIST, LIST_AT, OPEN, READ_AT, REPLACE_BEGIN,
-    REPLACE_CHUNK, REPLACE_COMMIT, REVOKE, REVOKE_APP, RIGHT_READ, RIGHT_WRITE, STAT,
+    CREATE, FAILURE, GRANT, GRANT_OBJECT, KIND_DIR, KIND_FILE, LIST, LIST_AT, MKDIR, OPEN, READ_AT,
+    REMOVE, RENAME, REPLACE_BEGIN, REPLACE_CHUNK, REPLACE_COMMIT, REVOKE, REVOKE_APP, RIGHT_READ,
+    RIGHT_WRITE, STAT, WRITE,
 };
 
 pub use protocol::MAX_REPLACE;
@@ -307,12 +308,25 @@ impl FileHandle {
 /// The powerbox's side: the unbadged `tfs-powerbox` capability.
 pub struct Grantor(pub Endpoint);
 
-/// A new grant ([`Grantor::grant`]).
+/// A new grant ([`Grantor::grant`], [`Grantor::grant_object`]).
 pub struct Granted {
     pub handle: FileHandle,
     pub kind: Kind,
     /// The server's name for the grant, for [`Grantor::revoke`].
     pub id: u64,
+    /// The object's TFS number (never reused) and the folder it is in: what
+    /// [`Grantor::grant_object`] takes to grant it again in a later session.
+    pub object: u64,
+    pub parent: u64,
+    name: [u8; MAX_NAME],
+    name_len: u8,
+}
+
+impl Granted {
+    /// The object's name now (`/` for the root). Data, never translated; may not be UTF-8.
+    pub fn name(&self) -> &[u8] {
+        &self.name[..self.name_len as usize]
+    }
 }
 
 impl Grantor {
@@ -325,14 +339,108 @@ impl Grantor {
             GRANT,
             &[&[access.byte()], &app.to_le_bytes(), path],
         )?;
-        let p = reply.payload(&buf);
-        let id = u64_at(p, 0)?;
-        let kind = Kind::from_byte(*p.get(8).ok_or(FileError::Transport)?)?;
-        Ok(Granted {
-            handle: reply.handle.ok_or(FileError::Transport)?,
-            kind,
-            id,
-        })
+        granted(reply, &buf)
+    }
+
+    /// Grant `app` the object an earlier grant named (`object` in `parent`) again, under the
+    /// name it has now. [`FileError::NotFound`] once it was removed or moved to another folder.
+    pub fn grant_object(
+        &self,
+        object: u64,
+        parent: u64,
+        access: Access,
+        app: u64,
+    ) -> Result<Granted, FileError> {
+        let mut buf = [0; MAX_MESSAGE];
+        let reply = call(
+            self.0,
+            &mut buf,
+            GRANT_OBJECT,
+            &[
+                &[access.byte()],
+                &app.to_le_bytes(),
+                &object.to_le_bytes(),
+                &parent.to_le_bytes(),
+            ],
+        )?;
+        granted(reply, &buf)
+    }
+
+    /// The file at `path` (absolute), whole: for the powerbox's own records in its private
+    /// directory, never for an app.
+    #[cfg(feature = "alloc")]
+    pub fn read_file(&self, path: &[u8]) -> Result<alloc::vec::Vec<u8>, FileError> {
+        let mut data = alloc::vec::Vec::new();
+        loop {
+            let mut buf = [0; MAX_MESSAGE];
+            let offset = data.len() as u64;
+            let reply = call(
+                self.0,
+                &mut buf,
+                protocol::READ,
+                &[&offset.to_le_bytes(), path],
+            )?;
+            let p = reply.payload(&buf);
+            let size = u64_at(p, 0)?;
+            let bytes = &p[8..];
+            data.try_reserve(bytes.len())
+                .map_err(|_| FileError::TooLarge)?;
+            data.extend_from_slice(bytes);
+            if data.len() as u64 >= size || bytes.is_empty() {
+                return Ok(data);
+            }
+        }
+    }
+
+    /// Replace the file at `path` with `data` atomically: write `temporary` (created or
+    /// truncated), then rename it over `path` in one transaction.
+    pub fn write_file(&self, path: &[u8], temporary: &[u8], data: &[u8]) -> Result<(), FileError> {
+        let room = MAX_MESSAGE - HEADER_SIZE - 10 - temporary.len();
+        let len = u16::try_from(temporary.len()).map_err(|_| FileError::InvalidName)?;
+        let mut offset = 0;
+        loop {
+            let end = (offset + room).min(data.len());
+            let mut buf = [0; MAX_MESSAGE];
+            call(
+                self.0,
+                &mut buf,
+                WRITE,
+                &[
+                    &(offset as u64).to_le_bytes(),
+                    &len.to_le_bytes(),
+                    temporary,
+                    &data[offset..end],
+                ],
+            )?;
+            offset = end;
+            if offset == data.len() {
+                break;
+            }
+        }
+        let from = u16::try_from(temporary.len()).map_err(|_| FileError::InvalidName)?;
+        let mut buf = [0; MAX_MESSAGE];
+        call(
+            self.0,
+            &mut buf,
+            RENAME,
+            &[&from.to_le_bytes(), temporary, path],
+        )
+        .map(drop)
+    }
+
+    /// Make the folder at `path`; one that exists already is fine.
+    pub fn make_folder(&self, path: &[u8]) -> Result<(), FileError> {
+        let mut buf = [0; MAX_MESSAGE];
+        match call(self.0, &mut buf, MKDIR, &[path]) {
+            Ok(_) | Err(FileError::Exists) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Remove the file (or empty folder) at `path`.
+    pub fn remove(&self, path: &[u8]) -> Result<(), FileError> {
+        let mut buf = [0; MAX_MESSAGE];
+        call(self.0, &mut buf, REMOVE, &[path]).map(drop)
     }
 
     /// The entries of the folder at `path` (absolute) from `start`, as [`FileHandle::list`]:
@@ -348,7 +456,9 @@ impl Grantor {
         entries(reply.payload(&buf), f)
     }
 
-    /// Remove one grant: its handle fails with [`FileError::Revoked`] from now on.
+    /// Remove one grant, and every grant opened or created through it (a
+    /// folder's files): their handles fail with [`FileError::Revoked`] from
+    /// now on.
     pub fn revoke(&self, id: u64) -> Result<(), FileError> {
         let mut buf = [0; MAX_MESSAGE];
         call(self.0, &mut buf, REVOKE, &[&id.to_le_bytes()]).map(drop)
@@ -364,6 +474,30 @@ impl Grantor {
             .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .ok_or(FileError::Transport)
     }
+}
+
+/// A `GRANT` or `GRANT_OBJECT` reply: badge, kind, object, parent, name, and the capability.
+fn granted(reply: Reply, buf: &[u8; MAX_MESSAGE]) -> Result<Granted, FileError> {
+    let p = reply.payload(buf);
+    let id = u64_at(p, 0)?;
+    let kind = Kind::from_byte(*p.get(8).ok_or(FileError::Transport)?)?;
+    let object = u64_at(p, 9)?;
+    let parent = u64_at(p, 17)?;
+    let given = p.get(25..).ok_or(FileError::Transport)?;
+    if given.is_empty() || given.len() > MAX_NAME {
+        return Err(FileError::Transport);
+    }
+    let mut name = [0; MAX_NAME];
+    name[..given.len()].copy_from_slice(given);
+    Ok(Granted {
+        handle: reply.handle.ok_or(FileError::Transport)?,
+        kind,
+        id,
+        object,
+        parent,
+        name,
+        name_len: given.len() as u8,
+    })
 }
 
 /// A `LIST` or `LIST_AT` reply: `u32 total`, then entries.

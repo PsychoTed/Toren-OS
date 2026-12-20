@@ -15,7 +15,7 @@
 //! object number instead.
 
 use super::{Code, Service, code};
-use crate::access::{self, Access, SETTINGS_ROOTS};
+use crate::access::{self, Access, PROTECTED_ROOTS};
 use crate::protocol::{
     ERR_BUSY, ERR_DENIED, ERR_GRANTS_FULL, ERR_INTERNAL, ERR_INVALID_NAME, ERR_IS_A_DIRECTORY,
     ERR_MALFORMED, ERR_NOT_A_DIRECTORY, ERR_NOT_FOUND, ERR_REPLACE_STATE, ERR_REVOKED,
@@ -35,6 +35,8 @@ pub const MAX_GRANTS_PER_APP: usize = 1024;
 pub const REPLACE_BUDGET: usize = 2 * MAX_REPLACE as usize;
 /// Longest relative path `OPEN` takes, in names.
 const MAX_OPEN_DEPTH: usize = 64;
+/// Most folders `GRANT_OBJECT` climbs to reach the root; deeper is refused.
+const MAX_DEPTH: usize = 4096;
 
 /// One grant: what a badge may reach.
 struct Grant {
@@ -42,6 +44,9 @@ struct Grant {
     kind: ObjKind,
     write: bool,
     app: u64,
+    /// The `GRANT` (or `GRANT_OBJECT`) this was opened or created through, 0 for one of those
+    /// itself: `REVOKE` of that grant removes this row too.
+    origin: u64,
     /// The name it was granted, opened or created under (`STAT`).
     name: Vec<u8>,
     /// An unfinished `REPLACE_*`: the announced size and the bytes so far.
@@ -70,7 +75,25 @@ impl Grants {
         Ok(badge)
     }
 
-    /// Remove the row of `badge`. `false` if there was none.
+    /// Remove the row of `badge` and every row opened or created through it. `false` if there
+    /// was none.
+    pub fn revoke(&mut self, badge: u64) -> bool {
+        if !self.rows.contains_key(&badge) {
+            return false;
+        }
+        let below: Vec<u64> = self
+            .rows
+            .iter()
+            .filter(|(_, g)| g.origin == badge)
+            .map(|(&b, _)| b)
+            .collect();
+        for b in below {
+            self.remove(b);
+        }
+        self.remove(badge)
+    }
+
+    /// Remove the row of `badge` alone. `false` if there was none.
     pub fn remove(&mut self, badge: u64) -> bool {
         match self.rows.remove(&badge) {
             Some(g) => {
@@ -143,8 +166,8 @@ impl<D: BlockDevice> Service<D> {
     }
 
     /// Handle one request on `tfs-powerbox`. `badge` 0 is the powerbox itself: the path ops of
-    /// an ordinary client plus `GRANT`, `REVOKE` and `REVOKE_APP`. Any other badge may only use
-    /// the object ops, on its own row.
+    /// an ordinary client (and its private directory) plus `GRANT`, `GRANT_OBJECT`, `REVOKE`
+    /// and `REVOKE_APP`. Any other badge may only use the object ops, on its own row.
     pub fn handle_powerbox(
         &mut self,
         badge: u64,
@@ -153,14 +176,14 @@ impl<D: BlockDevice> Service<D> {
         out: &mut [u8],
         now_ns: u64,
     ) -> Answer {
-        use crate::protocol::{GRANT, REVOKE, REVOKE_APP};
+        use crate::protocol::{GRANT, GRANT_OBJECT, REVOKE, REVOKE_APP};
         let done = |(op, len)| Answer {
             op,
             len,
             mint: None,
         };
-        if badge == 0 && !matches!(op, GRANT | REVOKE | REVOKE_APP) {
-            return done(self.handle(Access::General, op, payload, out, now_ns));
+        if badge == 0 && !matches!(op, GRANT | GRANT_OBJECT | REVOKE | REVOKE_APP) {
+            return done(self.handle(Access::Powerbox, op, payload, out, now_ns));
         }
         if let Some(fs) = &mut self.fs {
             fs.set_time(now_ns);
@@ -168,8 +191,9 @@ impl<D: BlockDevice> Service<D> {
         let result = if badge == 0 {
             match op {
                 GRANT => self.grant(payload, out),
+                GRANT_OBJECT => self.grant_object(payload, out),
                 REVOKE => match <[u8; 8]>::try_from(payload) {
-                    Ok(b) if self.grants.remove(u64::from_le_bytes(b)) => Ok((0, None)),
+                    Ok(b) if self.grants.revoke(u64::from_le_bytes(b)) => Ok((0, None)),
                     Ok(_) => Err(ERR_NOT_FOUND),
                     Err(_) => Err(ERR_MALFORMED),
                 },
@@ -201,28 +225,102 @@ impl<D: BlockDevice> Service<D> {
         let kind = fs.stat(vol, obj).map_err(code)?.kind;
         // A file as `tfs` would read or write it; a folder as `tfs` would list it. What is
         // opened or created below a folder is checked against the settings directories by
-        // object ([`Self::settings_objects`]).
+        // object ([`Self::protected_objects`]).
         let as_op = match (kind, write) {
             (ObjKind::Dir, _) => LIST,
             (ObjKind::File, false) => READ,
             (ObjKind::File, true) => WRITE,
         };
         access::check(Access::General, as_op, &[path])?;
-        let name = match super::split(path) {
-            Ok((_, name)) => name.to_vec(),
-            Err(_) => b"/".to_vec(),
+        let (parent, name) = match super::split(path) {
+            Ok((folder, name)) => (fs.resolve(vol, folder).map_err(code)?, name.to_vec()),
+            Err(_) => (obj, b"/".to_vec()),
         };
+        self.granted(obj, parent, kind, write, app, name, out)
+    }
+
+    /// `GRANT_OBJECT`: grant an object again that an earlier `GRANT` reply named, found by
+    /// number inside the folder it was in. The folder's chain up to the root is checked
+    /// against the protected directories, as `OPEN` checks a path down from a granted folder.
+    fn grant_object(
+        &mut self,
+        payload: &[u8],
+        out: &mut [u8],
+    ) -> Result<(usize, Option<u64>), Code> {
+        if payload.len() != 25 {
+            return Err(ERR_MALFORMED);
+        }
+        let write = write_right(payload[0])?;
+        let app = u64_at(payload, 1)?;
+        let obj = u64_at(payload, 9)?;
+        let parent = u64_at(payload, 17)?;
+        let protected = self.protected_objects()?;
+        let (fs, vol) = self.fs()?;
+        let (kind, name) = if obj == ROOT_OBJ && parent == ROOT_OBJ {
+            (ObjKind::Dir, b"/".to_vec())
+        } else {
+            let entry = fs
+                .read_dir(vol, parent)
+                .map_err(code)?
+                .into_iter()
+                .find(|e| e.obj == obj)
+                .ok_or(ERR_NOT_FOUND)?;
+            (entry.kind, entry.name)
+        };
+        // The object itself, its folder and every folder above it.
+        let mut at = parent;
+        let mut seen = 0;
+        if protected.contains(&obj) {
+            return Err(ERR_DENIED);
+        }
+        loop {
+            if protected.contains(&at) {
+                return Err(ERR_DENIED);
+            }
+            if at == ROOT_OBJ {
+                break;
+            }
+            seen += 1;
+            if seen > MAX_DEPTH {
+                return Err(ERR_DENIED);
+            }
+            at = fs.parent(vol, at).map_err(code)?;
+        }
+        self.granted(obj, parent, kind, write, app, name, out)
+    }
+
+    /// Record a checked grant and write the `GRANT` reply.
+    #[allow(clippy::too_many_arguments)]
+    fn granted(
+        &mut self,
+        obj: u64,
+        parent: u64,
+        kind: ObjKind,
+        write: bool,
+        app: u64,
+        name: Vec<u8>,
+        out: &mut [u8],
+    ) -> Result<(usize, Option<u64>), Code> {
         let badge = self.grants.insert(Grant {
             obj,
             kind,
             write,
             app,
-            name,
+            origin: 0,
+            name: name.clone(),
             staged: None,
         })?;
         put(out, 0, &badge.to_le_bytes())?;
         put(out, 8, &[kind_byte(kind)])?;
-        Ok((9, Some(badge)))
+        put(out, 9, &obj.to_le_bytes())?;
+        put(out, 17, &parent.to_le_bytes())?;
+        match put(out, 25, &name) {
+            Ok(len) => Ok((len, Some(badge))),
+            Err(e) => {
+                self.grants.remove(badge);
+                Err(e)
+            }
+        }
     }
 
     /// An object op through the capability carrying `badge`.
@@ -238,6 +336,8 @@ impl<D: BlockDevice> Service<D> {
         };
         let row = self.grants.rows.get(&badge).ok_or(ERR_REVOKED)?;
         let (obj, kind, write, app) = (row.obj, row.kind, row.write, row.app);
+        // What is opened or created here goes with the grant it came through.
+        let origin = if row.origin == 0 { badge } else { row.origin };
         let need_file = |k| {
             if k == ObjKind::File {
                 Ok(())
@@ -299,6 +399,7 @@ impl<D: BlockDevice> Service<D> {
                     kind: child_kind,
                     write: child_write,
                     app,
+                    origin,
                     name,
                     staged: None,
                 })?;
@@ -330,6 +431,7 @@ impl<D: BlockDevice> Service<D> {
                     kind: child_kind,
                     write: child_write,
                     app,
+                    origin,
                     name: name.to_vec(),
                     staged: None,
                 })?;
@@ -395,10 +497,10 @@ impl<D: BlockDevice> Service<D> {
         }
     }
 
-    /// `OPEN`: follow `rel` from the folder `dir`, name by name, never into a settings
+    /// `OPEN`: follow `rel` from the folder `dir`, name by name, never into a protected
     /// directory. Returns the object, its kind and its last name.
     fn walk(&mut self, dir: u64, rel: &[u8]) -> Result<(u64, ObjKind, Vec<u8>), Code> {
-        let settings = self.settings_objects()?;
+        let settings = self.protected_objects()?;
         let (fs, vol) = self.fs()?;
         let mut at = (dir, ObjKind::Dir);
         let mut last: &[u8] = &[];
@@ -423,11 +525,12 @@ impl<D: BlockDevice> Service<D> {
         Ok((at.0, at.1, last.to_vec()))
     }
 
-    /// The objects of the settings directories that exist now (ADR-0028).
-    fn settings_objects(&mut self) -> Result<Vec<u64>, Code> {
+    /// The objects of the protected directories that exist now: the settings (ADR-0028) and
+    /// the powerbox's private directory.
+    fn protected_objects(&mut self) -> Result<Vec<u64>, Code> {
         let (fs, vol) = self.fs()?;
         let mut objs = Vec::new();
-        for root in SETTINGS_ROOTS {
+        for root in PROTECTED_ROOTS {
             match fs.resolve(vol, root) {
                 Ok(obj) => objs.push(obj),
                 Err(
@@ -439,12 +542,12 @@ impl<D: BlockDevice> Service<D> {
         Ok(objs)
     }
 
-    /// Would `name` in `dir` be a settings directory or one above it (`/system`, `/user`,
-    /// `/user/settings`)? `CREATE` must not put anything there, as `tfs` may not
-    /// (`access::check`).
+    /// Would `name` in `dir` be a protected directory or one above it (`/system`, `/user`,
+    /// `/user/settings`, `/config`, `/config/powerbox`)? `CREATE` must not put anything there,
+    /// as `tfs` may not (`access::check`).
     fn settings_link(&mut self, dir: u64, name: &[u8]) -> Result<bool, Code> {
         let (fs, vol) = self.fs()?;
-        for root in SETTINGS_ROOTS {
+        for root in PROTECTED_ROOTS {
             let mut at = ROOT_OBJ;
             for part in root.split(|&b| b == b'/').filter(|p| !p.is_empty()) {
                 if at == dir && part == name {
@@ -473,8 +576,8 @@ fn put(out: &mut [u8], at: usize, bytes: &[u8]) -> Result<usize, Code> {
 mod tests {
     use super::*;
     use crate::protocol::{
-        CREATE, ERR_EXISTS, FAILURE, GRANT, LIST_AT, MKDIR, OPEN, READ_AT, RENAME, REPLACE_BEGIN,
-        REPLACE_CHUNK, REPLACE_COMMIT, REVOKE, REVOKE_APP, STAT,
+        CREATE, ERR_EXISTS, FAILURE, GRANT, GRANT_OBJECT, LIST_AT, MKDIR, OPEN, READ_AT, RENAME,
+        REPLACE_BEGIN, REPLACE_CHUNK, REPLACE_COMMIT, REVOKE, REVOKE_APP, STAT,
     };
     use crate::service::{MAX_REPLY, Service};
     use alloc::vec;
@@ -582,6 +685,149 @@ mod tests {
         // Deleted: gone, not some other file.
         path_op(&mut s, crate::protocol::REMOVE, b"/docs/b.txt");
         assert_eq!(code(&call(&mut s, b, STAT, &[])), Some(ERR_NOT_FOUND));
+    }
+
+    /// The `GRANT` reply after the badge: kind, object, parent and name.
+    fn granted_object(reply: &[u8]) -> (u8, u64, u64, &[u8]) {
+        (
+            reply[8],
+            u64::from_le_bytes(reply[9..17].try_into().unwrap()),
+            u64::from_le_bytes(reply[17..25].try_into().unwrap()),
+            &reply[25..],
+        )
+    }
+
+    fn grant_object_payload(rights: u8, app: u64, obj: u64, parent: u64) -> Vec<u8> {
+        let mut p = vec![rights];
+        for word in [app, obj, parent] {
+            p.extend_from_slice(&word.to_le_bytes());
+        }
+        p
+    }
+
+    #[test]
+    fn a_kept_grant_is_found_again_by_object_after_a_rename() {
+        let mut s = service();
+        path_op(&mut s, MKDIR, b"/docs");
+        write_file(&mut s, b"/docs/a.txt", b"kept");
+        let reply = ok(&mut s, 0, GRANT, &grant_payload(RW, 4, b"/docs/a.txt"));
+        let (kind, obj, parent, name) = granted_object(&reply);
+        assert_eq!((kind, name), (KIND_FILE, &b"a.txt"[..]));
+        let folder = ok(&mut s, 0, GRANT, &grant_payload(RIGHT_READ, 4, b"/docs"));
+        assert_eq!(granted_object(&folder).1, parent);
+        let root = ok(&mut s, 0, GRANT, &grant_payload(RIGHT_READ, 4, b"/"));
+        assert_eq!(granted_object(&root).1, granted_object(&root).2);
+        // Next session: renamed in its folder, found again under its new name.
+        assert_eq!(s.grants().remove_app(4), 3);
+        let mut mv = (11u16).to_le_bytes().to_vec();
+        mv.extend_from_slice(b"/docs/a.txt/docs/b.txt");
+        path_op(&mut s, RENAME, &mv);
+        let again = call(
+            &mut s,
+            0,
+            GRANT_OBJECT,
+            &grant_object_payload(RW, 5, obj, parent),
+        );
+        assert_eq!(code(&again), None);
+        assert_eq!(
+            granted_object(&again.1),
+            (KIND_FILE, obj, parent, &b"b.txt"[..])
+        );
+        let badge = again.0.mint.unwrap();
+        assert_eq!(read_all(&mut s, badge), b"kept");
+        // The root and a folder come back too.
+        let root_obj = granted_object(&root).1;
+        let r = call(
+            &mut s,
+            0,
+            GRANT_OBJECT,
+            &grant_object_payload(RIGHT_READ, 5, root_obj, root_obj),
+        );
+        assert_eq!(code(&r), None);
+        assert_eq!(granted_object(&r.1).3, b"/");
+        // Moved to another folder or removed: not found, never another object.
+        path_op(&mut s, MKDIR, b"/other");
+        let mut mv = (11u16).to_le_bytes().to_vec();
+        mv.extend_from_slice(b"/docs/b.txt/other/b.txt");
+        path_op(&mut s, RENAME, &mv);
+        let moved = call(
+            &mut s,
+            0,
+            GRANT_OBJECT,
+            &grant_object_payload(RW, 5, obj, parent),
+        );
+        assert_eq!(code(&moved), Some(ERR_NOT_FOUND));
+        // Malformed: wrong length, bad rights.
+        let mut long = grant_object_payload(RW, 5, obj, parent);
+        long.push(0);
+        assert_eq!(
+            code(&call(&mut s, 0, GRANT_OBJECT, &long)),
+            Some(ERR_MALFORMED)
+        );
+        let bad = grant_object_payload(RIGHT_WRITE, 5, obj, parent);
+        assert_eq!(
+            code(&call(&mut s, 0, GRANT_OBJECT, &bad)),
+            Some(ERR_MALFORMED)
+        );
+        // Only the powerbox's own sender may.
+        assert_ne!(
+            code(&call(
+                &mut s,
+                badge,
+                GRANT_OBJECT,
+                &grant_object_payload(RW, 5, obj, parent)
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn the_powerbox_private_directory_is_never_granted() {
+        let mut s = service();
+        // The powerbox's own sender keeps its records there.
+        path_op(&mut s, MKDIR, b"/config");
+        path_op(&mut s, MKDIR, b"/config/powerbox");
+        write_file(&mut s, b"/config/powerbox/grants", b"records");
+        let mut read = 0u64.to_le_bytes().to_vec();
+        read.extend_from_slice(b"/config/powerbox/grants");
+        assert!(ok(&mut s, 0, crate::protocol::READ, &read).ends_with(b"records"));
+        // Ordinary clients do not reach it.
+        let mut out = [0; 64];
+        let (op, _) = s.handle(Access::General, crate::protocol::READ, &read, &mut out, 1);
+        assert_eq!(op, FAILURE);
+        // Neither by path, nor below a granted folder, nor by object number.
+        for path in [&b"/config/powerbox"[..], b"/config/powerbox/grants"] {
+            let g = call(&mut s, 0, GRANT, &grant_payload(RIGHT_READ, 1, path));
+            assert_eq!(code(&g), Some(ERR_DENIED), "{path:?}");
+        }
+        let config = ok(&mut s, 0, GRANT, &grant_payload(RW, 1, b"/config"));
+        let (_, config_obj, _, _) = granted_object(&config);
+        let config_badge = u64::from_le_bytes(config[..8].try_into().unwrap());
+        let mut p = vec![RIGHT_READ];
+        p.extend_from_slice(b"powerbox/grants");
+        assert_eq!(
+            code(&call(&mut s, config_badge, OPEN, &p)),
+            Some(ERR_DENIED)
+        );
+        let mut p = vec![KIND_DIR, RW];
+        p.extend_from_slice(b"powerbox");
+        assert_eq!(
+            code(&call(&mut s, config_badge, CREATE, &p)),
+            Some(ERR_DENIED)
+        );
+        let (fs, vol) = s.fs().unwrap();
+        let private = fs.resolve(vol, b"/config/powerbox").unwrap();
+        let grants = fs.resolve(vol, b"/config/powerbox/grants").unwrap();
+        for (obj, parent) in [(private, config_obj), (grants, private)] {
+            let g = call(
+                &mut s,
+                0,
+                GRANT_OBJECT,
+                &grant_object_payload(RIGHT_READ, 1, obj, parent),
+            );
+            assert_eq!(code(&g), Some(ERR_DENIED));
+            assert_eq!(g.0.mint, None);
+        }
     }
 
     #[test]
@@ -814,6 +1060,41 @@ mod tests {
     }
 
     #[test]
+    fn revoking_a_folder_grant_takes_what_was_opened_through_it() {
+        let mut s = service();
+        path_op(&mut s, MKDIR, b"/proj");
+        path_op(&mut s, MKDIR, b"/proj/src");
+        write_file(&mut s, b"/proj/src/a.rs", b"a");
+        let dir = grant(&mut s, RW, 1, b"/proj");
+        let other = grant(&mut s, RIGHT_READ, 1, b"/readme.txt");
+        let mut p = vec![RW];
+        p.extend_from_slice(b"src");
+        let src = call(&mut s, dir, OPEN, &p).0.mint.unwrap();
+        // Two levels down, and a file created there.
+        let mut p = vec![RIGHT_READ];
+        p.extend_from_slice(b"a.rs");
+        let file = call(&mut s, src, OPEN, &p).0.mint.unwrap();
+        let made = call(&mut s, src, CREATE, &[KIND_FILE, RW, b'n'])
+            .0
+            .mint
+            .unwrap();
+        ok(&mut s, 0, REVOKE, &dir.to_le_bytes());
+        for b in [dir, src, file, made] {
+            assert_eq!(code(&call(&mut s, b, STAT, &[])), Some(ERR_REVOKED), "{b}");
+        }
+        // Other grants of the same app stay.
+        assert_eq!(code(&call(&mut s, other, STAT, &[])), None);
+        assert_eq!(s.grants().len(), 1);
+        // Revoking a row opened below a folder takes only that row.
+        let dir = grant(&mut s, RW, 1, b"/proj");
+        let mut p = vec![RIGHT_READ];
+        p.extend_from_slice(b"src");
+        let src = call(&mut s, dir, OPEN, &p).0.mint.unwrap();
+        ok(&mut s, 0, REVOKE, &src.to_le_bytes());
+        assert_eq!(code(&call(&mut s, dir, STAT, &[])), None);
+    }
+
+    #[test]
     fn grant_table_limits_hold() {
         let mut s = service();
         for _ in 0..MAX_GRANTS_PER_APP {
@@ -926,7 +1207,8 @@ mod tests {
     }
 
     /// Random requests on random badges (a seeded fuzz run, printed on failure): nothing
-    /// panics, a capability is minted only for `GRANT`, `OPEN` and `CREATE` that succeeded,
+    /// panics, a capability is minted only for `GRANT`, `GRANT_OBJECT`, `OPEN` and `CREATE` that
+    /// succeeded,
     /// the staging account matches the rows, and nothing reaches the settings file.
     #[test]
     fn random_requests_keep_the_invariants() {
@@ -973,8 +1255,17 @@ mod tests {
             b"d",
             b"a.conf",
         ];
+        let objs: Vec<u64> = {
+            let (fs, vol) = s.fs().unwrap();
+            [&b"/"[..], b"/d", b"/d/f", b"/user", b"/user/settings"]
+                .iter()
+                .map(|p| fs.resolve(vol, p).unwrap())
+                .chain([conf_obj, 0, 999])
+                .collect()
+        };
         let ops = [
             GRANT,
+            GRANT_OBJECT,
             REVOKE,
             REVOKE_APP,
             STAT,
@@ -997,7 +1288,15 @@ mod tests {
                 _ => badges[rnd() as usize % badges.len()],
             };
             let mut payload = Vec::new();
-            match rnd() % 3 {
+            match rnd() % 4 {
+                3 => {
+                    payload.push([RIGHT_READ, RW][rnd() as usize % 2]);
+                    payload.extend_from_slice(&(rnd() % 4).to_le_bytes());
+                    for _ in 0..2 {
+                        let obj = objs[rnd() as usize % objs.len()];
+                        payload.extend_from_slice(&obj.to_le_bytes());
+                    }
+                }
                 0 => {
                     for _ in 0..rnd() % 24 {
                         payload.push(rnd() as u8);
@@ -1015,10 +1314,14 @@ mod tests {
             }
             let (answer, reply) = call(&mut s, badge, op, &payload);
             if let Some(minted) = answer.mint {
-                assert!(matches!(op, GRANT | OPEN | CREATE), "seed {seed} step {i}");
+                assert!(
+                    matches!(op, GRANT | GRANT_OBJECT | OPEN | CREATE),
+                    "seed {seed} step {i}"
+                );
                 assert_eq!(code(&(answer, reply)), None, "seed {seed} step {i}");
                 let row = &s.grants.rows[&minted];
                 assert_ne!(row.obj, conf_obj, "seed {seed} step {i}: settings granted");
+                assert_ne!(row.obj, objs[4], "seed {seed} step {i}: settings granted");
                 badges.push(minted);
             }
             let staged: usize = s
