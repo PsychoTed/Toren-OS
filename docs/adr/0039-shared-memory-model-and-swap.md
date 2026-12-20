@@ -1,6 +1,6 @@
 # ADR-0039: Shared memory model: a protected system reserve, apps share the rest, compressed RAM and encrypted swap
 
-- **Status:** Proposal (questions 1-4 decided by John, 2026-12-20)
+- **Status:** Proposal (questions 1-5 decided by John, 2026-12-20)
 - **Type:** Architecture
 - **Replaces:** the interim fixed per-process limits (ABI 0.42: `MAX_PAGES_PER_PROCESS`, `default_page_limit()`, the `mem_map` and `mem_create` size caps) and the "no swap to disk at all" line in [MEMORY.md](../MEMORY.md)
 - **Date:** 2026-12-20
@@ -178,8 +178,19 @@ protecting the medium.
   rewriting swap through CoW multiplies disk writes. Being standalone, it can be secured on its own:
   its own partition type GUID, opened only by `swap-service` (no other process gets a capability to
   it), no filesystem on it, trimmed and treated as empty at every boot, and its content is useless
-  without the per-boot key anyway. Starting size: equal to RAM, at least 4 GiB, at most 1/8 of the
-  disk (the Windows page-file bound), adjustable in the installer.
+  without the per-boot key anyway. **Fixed size**, set once by the installer and never resized
+  (John, 2026-12-20). Default, based on Red Hat's current table (RHEL 9) but a little larger above
+  8 GiB because strict commit counts swap in the commit limit:
+
+  | RAM | Swap partition |
+  |---|---|
+  | under 2 GiB | 2 x RAM |
+  | 2 to 16 GiB | = RAM |
+  | over 16 GiB | 16 GiB |
+
+  Never more than 1/8 of the disk, and the user can change it in the installer. The old "2 x RAM"
+  rule dates from when RAM was small; at 32 GiB it would spend 64 GiB of SSD on swap that a
+  desktop practically never fills.
 - **Disk wear (TFS cares).** Only pages that stayed cold through the compressed tier are written;
   they are written compressed; writes have a daily budget (like zram's `writeback_limit`); and the
   service reports its writes. Media type comes from the detection already planned for TFS (NVMe,
@@ -274,18 +285,22 @@ Decided (John, 2026-12-20):
 4. **Full swap**: the partition does not grow like the Windows page file; when it is full the
    system shows section 5's Critical view. A growable second swap area can be revisited later.
 
+5. **Compressor and AEAD in the kernel** (speed before size budget): the compressor is a widely used,
+   well-tested `no_std` LZ4-class implementation with a safe decoder, chosen in step 6; its
+   decompress path gets a fuzz target, even though the kernel only ever decompresses data it
+   compressed and authenticated itself. Swap size: fixed, per section 6.
+
 Still open:
 
-1. **Reserve size**: start with the formula in section 1 and replace it with measured numbers after
-   step 1?
-2. **Compressor and AEAD in the kernel** (recommended: smaller trust surface) or both in user space
-   (smaller kernel)?
-3. **Hibernation**: leave out (recommended) or plan a sealed swap key later?
+1. **Reserve size**: the formula in section 1 is a placeholder until step 1 has measured the
+   trusted set at 1080p and 4K.
+2. **Hibernation**: leave out (recommended) or plan a sealed swap key later?
 
 ## Sources
 
 - Linux `/proc/sys/vm` documentation (min\_free\_kbytes, watermark\_scale\_factor, overcommit\_memory,
   OOM): https://docs.kernel.org/6.9/admin-guide/sysctl/vm.html
+- Red Hat Enterprise Linux 9, recommended swap size: https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/managing_storage_devices/getting-started-with-swap_managing-storage-devices
 - Linux PSI: https://docs.kernel.org/accounting/psi.html
 - Linux cgroup v2 `memory.high` (throttling instead of killing): https://docs.kernel.org/admin-guide/cgroup-v2.html
 - systemd-oomd defaults (oomd.conf): https://man7.org/linux/man-pages/man5/oomd.conf.d.5.html
