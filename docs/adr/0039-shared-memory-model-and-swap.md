@@ -1,6 +1,6 @@
 # ADR-0039: Shared memory model: a protected system reserve, apps share the rest, compressed RAM and encrypted swap
 
-- **Status:** Proposal (questions 1-3 decided by John, 2026-12-20)
+- **Status:** Proposal (questions 1-4 decided by John, 2026-12-20)
 - **Type:** Architecture
 - **Replaces:** the interim fixed per-process limits (ABI 0.42: `MAX_PAGES_PER_PROCESS`, `default_page_limit()`, the `mem_map` and `mem_create` size caps) and the "no swap to disk at all" line in [MEMORY.md](../MEMORY.md)
 - **Date:** 2026-12-20
@@ -271,6 +271,8 @@ Decided (John, 2026-12-20):
    (reclaim, compress, swap, throttle) and the user is told only at true Critical (section 5).
 2. **Disk swap default**: on for SSD/HDD, off for SD/eMMC/USB.
 3. **Swap area**: its own GPT partition made by the installer, secured on its own (section 6).
+4. **Full swap**: the partition does not grow like the Windows page file; when it is full the
+   system shows section 5's Critical view. A growable second swap area can be revisited later.
 
 Still open:
 
@@ -279,8 +281,6 @@ Still open:
 2. **Compressor and AEAD in the kernel** (recommended: smaller trust surface) or both in user space
    (smaller kernel)?
 3. **Hibernation**: leave out (recommended) or plan a sealed swap key later?
-4. **Growing swap**: a partition cannot grow like the Windows page file. If swap fills, add a
-   second, temporary swap area later, or just show Critical (recommended for now)?
 
 ## Sources
 
