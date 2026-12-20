@@ -1040,9 +1040,17 @@ impl<A: App> Ui<A> {
         if !event.pressed {
             // A release goes where its press went: to the app if the app
             // heard the press, nowhere if a widget or the toolkit used it.
+            // The app gets its own press back (GUI-126): a modifier changed
+            // since the press (Shift, Caps Lock) must not turn the release of
+            // `a` into `A`, or a key the app matched would stay held.
             if let Some(index) = self.held.iter().position(|(held, _)| *held == code) {
-                self.held.swap_remove(index);
-                if let Some(message) = self.app.key_release(&event) {
+                let (_, press) = self.held.swap_remove(index);
+                let release = KeyEvent {
+                    pressed: false,
+                    text: None,
+                    ..press
+                };
+                if let Some(message) = self.app.key_release(&release) {
                     self.send(message);
                 }
             }
