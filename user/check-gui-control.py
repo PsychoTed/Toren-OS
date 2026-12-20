@@ -574,12 +574,13 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
     pixels_are([(65, moved, background), (dock, -31, panel)])
     if launch:
         # A second launch from the start menu reuses the closed client's
-        # slot: Terminal is the fifth row of the Programs group, in the
+        # slot: Terminal is the last row of the Programs group, in the
         # right pane of the tree (ADR-0031 section 2).
+        rows = program_rows()
         move(apps + 8 - close_x, 16 - dragged)
         click()
         pixels_are([(apps, 37, focused_title)])
-        terminal_entry = (apps + MENU_GROUPS_WIDTH + 8, 36 + 4 * 24 + 12)
+        terminal_entry = (apps + MENU_GROUPS_WIDTH + 8, 36 + rows.index("terminal") * 24 + 12)
         move(terminal_entry[0] - (apps + 8), terminal_entry[1] - 16)
         click()
         pixels_are([(17, top, inactive_title)])
@@ -589,18 +590,19 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
         pixels_are([(17, top, focused_title), (dock, -31, focused_title)])
         click()
         pixels_are([(17, top, background), (dock, -31, panel)])
-        # Calculator (third row of Programs) starts next to the minimized
-        # terminal in the next free slot, 24 px down and right of slot 0
-        # (ADR-0033 section 8: several apps at once). Like the terminal
-        # above, a pointer launch does not take the focus.
-        calculator_entry = (apps + MENU_GROUPS_WIDTH + 8, 36 + 2 * 24 + 12)
+        # Calculator starts next to the minimized terminal in the next free
+        # slot, 24 px down and right of slot 0 (ADR-0033 section 8: several
+        # apps at once). Like the terminal above, a pointer launch does not
+        # take the focus. Neither the kernel nor the compositor names it:
+        # its row and launch request come from apps/calculator/app.conf.
+        calculator_entry = (apps + MENU_GROUPS_WIDTH + 8, 36 + rows.index("calculator") * 24 + 12)
         move(apps + 8 - dock_point[0], 16 - dock_point[1])
         click()
         pixels_are([(apps, 37, focused_title)])
         move(calculator_entry[0] - (apps + 8), calculator_entry[1] - 16)
         click()
         pixels_are([(41, top + 24, inactive_title), (17, top, background)])
-        print("Managed desktop: started the calculator from the Apps menu beside the terminal")
+        print("Managed desktop: started the calculator, known only from its manifest, from the Apps menu beside the terminal")
     qmp(monitor, "send-key", {"keys": [
         {"type": "qcode", "data": key} for key in ("meta_l", "esc")
     ]})
@@ -855,6 +857,30 @@ def check_clock_layout(monitor, move_clock):
 APPS_BUTTON = bytes.fromhex("304258")
 # The start menu tree: width of the groups pane (launcher::GROUPS_WIDTH).
 MENU_GROUPS_WIDTH = 112
+
+
+def program_rows():
+    """The Programs rows of the Apps menu, as the compositor's build script
+    generates them from apps/*/app.conf (ADR-0036): apps without a category
+    first, then each non-empty freedesktop main category under its heading
+    (Files is a placeholder under Utility; Terminal closes System)."""
+    categories = ["AudioVideo", "Development", "Education", "Game", "Graphics", "Network", "Office", "Science", "Settings", "Utility", "System"]
+    apps = {}
+    for conf in sorted((Path(__file__).resolve().parent.parent / "apps").glob("*/app.conf")):
+        keys = dict(
+            (k.strip(), v.strip())
+            for k, _, v in (l.partition("=") for l in conf.read_text().splitlines())
+            if k.strip() and not k.strip().startswith("#")
+        )
+        apps.setdefault(keys.get("category"), []).append(keys["id"])
+    rows = list(apps.get(None, []))
+    for category in categories:
+        entries = (["files"] if category == "Utility" and "files" not in sum(apps.values(), []) else [])
+        entries += apps.get(category, [])
+        entries += ["terminal"] if category == "System" else []
+        if entries:
+            rows += ["heading"] + entries
+    return rows
 DESKTOP_PANEL = bytes.fromhex("1c2430")
 DESKTOP_BACKGROUND = bytes.fromhex("10141c")
 

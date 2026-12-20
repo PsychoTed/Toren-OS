@@ -147,6 +147,8 @@ pub enum DriverNote {
     Serving,
     /// A storage driver that found no disk and ended.
     NoDisk,
+    /// A storage driver that listed its disks and ended (the hardware test).
+    Listed,
     /// A storage driver that neither served nor reported "no disk" in time.
     NotReady,
     /// The driver ended with `exit(code)` while it held the function.
@@ -3437,6 +3439,7 @@ pub fn snapshot(visit: &mut dyn FnMut(&FunctionInfo)) -> (usize, bool) {
             }
             (None, Some(DriverNote::StartFailed)) => s::DRIVER_START_FAILED,
             (None, Some(DriverNote::NoDisk)) => s::DRIVER_NO_DISK,
+            (None, Some(DriverNote::Listed)) => s::DRIVER_LISTED,
             (None, Some(DriverNote::NotReady)) => s::DRIVER_NOT_READY,
             (None, Some(DriverNote::Exited(code))) => {
                 detail = u64::from(code);

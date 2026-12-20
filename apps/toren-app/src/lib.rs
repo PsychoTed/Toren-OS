@@ -132,8 +132,9 @@
 //!
 //! # Getting the app started
 //!
-//! Building it is not enough: the kernel must know the program's name to
-//! start it with a window, see "Adding an app" in `apps/README.md`.
+//! Besides these files the app needs its manifest `app.conf` (its ID,
+//! menu label, category and requested grants, ADR-0036), see "Adding an
+//! app" in `apps/README.md`.
 #![cfg_attr(not(test), no_std)]
 
 #[cfg(target_os = "none")]

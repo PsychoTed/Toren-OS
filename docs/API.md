@@ -143,7 +143,7 @@ Designed in [PROPOSAL-GUI-API.md](PROPOSAL-GUI-API.md); summary of what an app t
 
 | Call | Backed by | Status |
 |---|---|---|
-| launch an app from the launcher | session launcher endpoint (ABI.md, app index) | partial: compositor only, terminal only |
+| launch an app from the launcher | session launcher endpoint (ABI.md, module name and grant bits from the app manifest, ADR-0036) | partial: compositor only; apps are registered by `apps/<id>/app.conf` ([apps/README.md](../apps/README.md#adding-an-app)) |
 | power off / restart | `power` (35) | partial: compositor only (by design); apps would ask the session, not the kernel |
 | lock screen, log out | session service | missing (service) |
 
