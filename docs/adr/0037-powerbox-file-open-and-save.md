@@ -276,6 +276,41 @@ granted objects and returns `PermissionDenied` elsewhere.
    Moved to a later step (4b), so this step stays reviewable: the Permissions page, the "Always
    allow" checkbox and persistent grants, and `RecentFiles` answers. Revocation on app exit is delivered between dialogs (`AppGone` waits while a dialog is
    open), which can delay it by one dialog.
+
+   *Amended in step 4b (2026-12-20):* the parts moved out of step 4, with these choices:
+   - **Opening the page.** The compositor draws a padlock button left of minimize in every launched
+     app's title bar (not the terminal's, not a dialog's) instead of a title-bar menu, since there is
+     no such menu yet; the Apps menu gets Settings > App permissions with one row per manifest app.
+     From the title bar the page is modal over that window, from the menu it stands alone. Link
+     protocol 7 version 2: `PAGE` (op 12) carries the app's manifest ID, its label in the desktop's
+     language and its grant bits, with a fresh trusted window; `JOB` carries the same three.
+   - **The page** lists the declared grants as check boxes ("May ask to open and save files", and
+     "May change the files it opens, and folders" for `files-rw`), the granted rows (kept rows and
+     this session's rows, each saying file or folder, read only or can change, always or until the
+     app closes) with Remove, "Add folder..." (the folder dialog, then a kept folder grant), "Remove
+     all" and Close. Switching `files` off answers later picks `NotAllowed` and revokes the session
+     rows at once; switching `files-rw` off refuses read-write picks and revokes read-write rows.
+   - **The check box** is a new toolkit `checkbox` widget (role `CheckBox`). For a file: "Let <app>
+     open this file again later"; for a folder pick: "Always allow <app> in <folder>". A kept folder
+     comes back through `RecentFiles` as a folder capability, so the app opens anything below it
+     with no dialog. The toolkit's `keep()` pre-tick is left for step 5 (toolkit API).
+   - **Storage** follows ADR-0038 instead of ADR-0027's "own private directory": one file,
+     `/config/powerbox/grants` (format `TPBX` version 1, written as `grants.new` then renamed over
+     the old one), holding per app ID the two switches and up to 256 kept rows `{object, parent
+     folder, folder or file, read-write, name, last used}`; at most 256 apps and 1,024 rows, the
+     least recently used row dropped first. tfs-server refuses every client but the powerbox's own
+     unbadged sender under `/config/powerbox`, and never grants anything in or below it.
+   - **Granting a kept row** uses a new tfs-server op, `GRANT_OBJECT` (13, protocol 3 version 3),
+     which takes the object and parent folder numbers instead of a path, so a kept grant follows the
+     file through renames and moves within that folder; a deleted file answers `NotFound` and its row
+     is forgotten. `GRANT` replies with both numbers.
+   - **`RecentFiles`** answers with at most eight kept rows of the app, newest first, without a
+     dialog (no window is opened for it); session grants are not repeated because the app already
+     holds them. The all-apps "Recent" section inside the dialog is not part of this step.
+   - **Revocation** never waits behind a dialog or a page: the powerbox runs a second thread that
+     calls `WAIT_GONE` (op 4) and answers each `APP_GONE` with `REVOKE_APP` at once. `REVOKE` of one
+     row now also revokes every row opened or created through it (a removed folder takes its files
+     with it).
 5. **Toolkit**: the commands and `FileHandle`; then Notepad as the first user.
 
 ## Alternatives considered
