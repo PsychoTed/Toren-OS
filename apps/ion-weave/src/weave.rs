@@ -65,6 +65,13 @@ impl Weave {
             self.saved = Some(score);
         }
     }
+    /// Write a new record only at rest (GUI-125): after the data folder
+    /// arrives, or when play stops (pause, help, focus loss, a lost orb,
+    /// the end). Never per hit inside the tick path: each write is a
+    /// file system commit.
+    fn checkpoint(&self, loading: bool) -> bool {
+        self.pending_record().is_some() && (loading || !self.running())
+    }
     fn running(&self) -> bool {
         !self.help
             && !self.game.paused
@@ -118,8 +125,6 @@ impl App for Weave {
     }
     fn update(&mut self, m: Msg) -> Task {
         let g = &mut self.game;
-        #[cfg(target_os = "none")]
-        let previous = self.best;
         #[cfg(target_os = "none")]
         let loading = matches!(m, Msg::Data(true));
         match m {
@@ -187,7 +192,7 @@ impl App for Weave {
             }
         }
         #[cfg(target_os = "none")]
-        if loading || self.best > previous {
+        if self.checkpoint(loading) {
             self.save(|bytes| toren_app::data::write("best", bytes).is_ok());
         }
         if !self.running() {
@@ -401,6 +406,28 @@ mod tests {
         assert_eq!(reopened.best, 1300);
         w.update(Msg::Data(false));
         assert_eq!(w.pending_record(), None);
+    }
+
+    #[test]
+    fn record_is_written_at_rest_not_per_hit() {
+        let mut w = Weave::default();
+        w.load(None);
+        w.update(Msg::Launch);
+        assert!(w.running());
+        let mut writes = 0;
+        for hit in 1..=10 {
+            w.game.score = 50 * hit;
+            w.update(Msg::Tick(Duration::from_millis(u64::from(hit) * 17)));
+            if w.checkpoint(false) {
+                w.save(|_| true);
+                writes += 1;
+            }
+        }
+        assert_eq!((writes, w.pending_record()), (0, Some(500)));
+        w.update(Msg::Pause);
+        assert!(w.checkpoint(false));
+        w.save(|_| true);
+        assert!(!w.checkpoint(false));
     }
 
     fn test_window() -> Ui<Weave> {

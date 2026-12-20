@@ -207,3 +207,56 @@ fn press_only_apps_never_see_releases() {
     ui.set_activity(false, false);
     assert_eq!(ui.app().0, 2);
 }
+
+/// Records the key of every press and release it hears.
+#[derive(Default)]
+struct Keys(Vec<(Key, bool)>);
+
+impl App for Keys {
+    type Message = (Key, bool);
+
+    fn title(&self) -> Text {
+        Text::data("Keys") // i18n: data (test)
+    }
+
+    fn update(&mut self, heard: (Key, bool)) -> Task {
+        self.0.push(heard);
+        Task::None
+    }
+
+    fn view(&self) -> Element<(Key, bool)> {
+        column(vec![])
+    }
+
+    fn key(&self, event: &KeyEvent) -> Option<(Key, bool)> {
+        Some((event.key, true))
+    }
+
+    fn key_release(&self, event: &KeyEvent) -> Option<(Key, bool)> {
+        Some((event.key, false))
+    }
+}
+
+#[test]
+fn a_release_carries_the_key_of_its_press_after_num_lock_changes() {
+    // GUI-126: keypad 4 is ArrowLeft without Num Lock and '4' with it.
+    // Toggling Num Lock while it is held must not turn its release into
+    // another key, or an app that matched ArrowLeft keeps it held.
+    const NUM_LOCK: u16 = 0x45;
+    const KEYPAD_4: u16 = 0x4b;
+    let mut ui = ui(Keys::default());
+    ui.key(NUM_LOCK, true); // on at start: now off
+    ui.key(NUM_LOCK, false);
+    ui.key(KEYPAD_4, true);
+    ui.key(NUM_LOCK, true); // on again while keypad 4 is held
+    ui.key(NUM_LOCK, false);
+    ui.key(KEYPAD_4, false);
+    let arrow: Vec<_> = ui
+        .app()
+        .0
+        .iter()
+        .filter(|(key, _)| *key == Key::Named(Named::ArrowLeft))
+        .collect();
+    assert_eq!(arrow.len(), 2, "{:?}", ui.app().0);
+    assert!(arrow[0].1 && !arrow[1].1);
+}
