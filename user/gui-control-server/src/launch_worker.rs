@@ -10,6 +10,8 @@ const CALL_NS: u64 = 250_000_000;
 
 static REQUEST: AtomicU32 = AtomicU32::new(0);
 static RESULT: AtomicU32 = AtomicU32::new(0);
+/// The launched app's `process` handle (ABI 0.40, DOS-202), with `RESULT`.
+static PROCESS: AtomicU32 = AtomicU32::new(0);
 static COMPLETION_NOTIFY: AtomicU32 = AtomicU32::new(0);
 
 pub struct Worker {
@@ -54,11 +56,16 @@ impl Worker {
         Ok(())
     }
 
-    pub fn complete(&mut self) -> Option<OwnedHandle> {
+    /// The new app's GUI endpoint, and its `process` handle when the
+    /// kernel had memory for one (it tells how the app ended).
+    pub fn complete(&mut self) -> Option<(OwnedHandle, Option<OwnedHandle>)> {
         self.pending = false;
+        let process = Handle::from_raw(PROCESS.swap(0, Ordering::AcqRel))
+            .ok()
+            .map(OwnedHandle::from_received);
         Handle::from_raw(RESULT.swap(0, Ordering::AcqRel))
             .ok()
-            .map(OwnedHandle::from_received)
+            .map(|gui| (OwnedHandle::from_received(gui), process))
     }
 }
 
@@ -95,16 +102,24 @@ extern "C" fn worker_main(arg: u64) -> ! {
             let result = request(Endpoint(launcher), index);
             #[cfg(feature = "test-trace")]
             let _ = libtoren::debug_write("gui-launcher: worker finished\n");
-            let handle = result.as_ref().map_or(0, |h| h.handle().raw());
-            // Hand the live handle to the compositor via the single-result
+            let handle = result.as_ref().map_or(0, |(h, _)| h.handle().raw());
+            let process = result
+                .as_ref()
+                .ok()
+                .and_then(|(_, p)| p.as_ref())
+                .map_or(0, |p| p.handle().raw());
+            // Hand the live handles to the compositor via the single-result
             // mailbox. Only it can submit another request, after consuming this.
             if let Ok(owned) = result {
                 core::mem::forget(owned);
             }
+            PROCESS.store(process, Ordering::Release);
             RESULT.store(handle, Ordering::Release);
             if Notification(completion).signal(LAUNCH_READY).is_err() {
-                if let Ok(handle) = Handle::from_raw(RESULT.swap(0, Ordering::AcqRel)) {
-                    let _ = handle.close();
+                for slot in [&RESULT, &PROCESS] {
+                    if let Ok(handle) = Handle::from_raw(slot.swap(0, Ordering::AcqRel)) {
+                        let _ = handle.close();
+                    }
                 }
                 break;
             }
@@ -113,7 +128,8 @@ extern "C" fn worker_main(arg: u64) -> ! {
     libtoren::thread_exit()
 }
 
-fn request(launcher: Endpoint, index: u32) -> Result<OwnedHandle, Error> {
+/// The GUI endpoint and, since ABI 0.40, a READ-only `process` handle.
+fn request(launcher: Endpoint, index: u32) -> Result<(OwnedHandle, Option<OwnedHandle>), Error> {
     // The app's module name and the grants its manifest asks for (ADR-0036).
     let mut storage = [0; 28];
     let len = crate::apps::request(index as usize, &mut storage).ok_or(Error::InvalidArgument)?;
@@ -125,9 +141,10 @@ fn request(launcher: Endpoint, index: u32) -> Result<OwnedHandle, Error> {
     )?;
     let mut caps = message.caps().map(OwnedHandle::from_received);
     let handle = caps.next().ok_or(Error::InvalidArgument)?;
+    let process = caps.next();
     if !message.bytes().is_empty() || caps.next().is_some() {
         for _ in caps {}
         return Err(Error::InvalidArgument);
     }
-    Ok(handle)
+    Ok((handle, process))
 }

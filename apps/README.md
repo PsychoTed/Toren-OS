@@ -50,6 +50,7 @@ cargo test --manifest-path apps/Cargo.toml          # logic and toolkit, on the 
 make iso                                            # builds apps/ with the rest
 make iso APP_FEATURES=calculator/test-trace         # apps print their semantic tree
 python3 apps/check-calculator.py build/toren-x86_64.iso
+python3 apps/crash-notice.py build/toren-x86_64.iso      # F12 crashes a test build: desktop notice
 python3 apps/toren_qemu.py build/toren-x86_64.iso calculator   # any app: smoke test
 python3 tools/check-apps.py                         # manifests and workspace agree
 python3 tools/check-menu-growth.py                  # compositor tests with extra apps

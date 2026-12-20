@@ -50,3 +50,6 @@ window-fullscreen-leave = Helskärm: tryck F11 eller Esc för att lämna
 window-fullscreen-leave-f11 = Helskärm: tryck F11 för att lämna
 # Marker in the title bar of a trusted system dialog (ADR-0024 section 4, ADR-0037).
 window-trusted-mark = System
+
+# En app kraschade (DOS-202): ett fel i programmet eller en panik. { $app } är dess namn i menyn.
+app-stopped-unexpectedly = { $app } avslutades oväntat

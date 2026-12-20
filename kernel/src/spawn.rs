@@ -105,7 +105,9 @@ pub struct ChildRecord {
     /// 0 while running, else `ExitStatus::code`.
     status: AtomicU64,
     binding: crate::sync::Mutex<Option<(TryArc<Notification>, u64)>>,
-    spawner: TryArc<Spawner>,
+    /// `None` for an app the session launcher started (DOS-202): its
+    /// admission limits those, not a spawner budget.
+    spawner: Option<TryArc<Spawner>>,
     refunded: AtomicBool,
     /// `Some` when spawned with `CAPTURE_OUTPUT`: the text not read yet
     /// and whether any was dropped.
@@ -128,8 +130,10 @@ impl ChildRecord {
     }
 
     fn refund(&self) {
-        if !self.refunded.swap(true, Ordering::AcqRel) {
-            self.spawner.give_back();
+        if !self.refunded.swap(true, Ordering::AcqRel)
+            && let Some(spawner) = &self.spawner
+        {
+            spawner.give_back();
         }
     }
 
@@ -171,6 +175,31 @@ impl ChildRecord {
     }
 }
 
+/// A record for a process the kernel starts itself (the session
+/// launcher's apps, DOS-202): no spawner budget, no captured output. Set it
+/// on the process before its first thread runs (`programs::start_watched`).
+pub(crate) fn kernel_record() -> Option<TryArc<ChildRecord>> {
+    TryArc::new(ChildRecord {
+        status: AtomicU64::new(0),
+        binding: crate::sync::Mutex::new(None),
+        spawner: None,
+        refunded: AtomicBool::new(true),
+        output: crate::sync::Mutex::new(None),
+    })
+    .ok()
+}
+
+/// A `process` object for `child`, which carries `record`: status, bind
+/// and id for whoever gets it. It never kills on close.
+pub(crate) fn kernel_handle(child: &Arc<Process>, record: TryArc<ChildRecord>) -> Option<Object> {
+    TryArc::new(ProcessHandle { id: child.id, process: Arc::downgrade(child), record, kill_on_close: false })
+        .ok()
+        .map(Object::Process)
+}
+
+/// A shared record, as a process and its handles hold it.
+pub(crate) type ChildRecordRef = TryArc<ChildRecord>;
+
 /// The object behind a `process` capability.
 pub struct ProcessHandle {
     /// The child's process id (also its `cap list` number).
@@ -179,6 +208,14 @@ pub struct ProcessHandle {
     process: Weak<Process>,
     record: TryArc<ChildRecord>,
     kill_on_close: bool,
+}
+
+impl ProcessHandle {
+    /// 0 while the process runs, else its `ExitStatus::code`.
+    #[cfg(feature = "selftest")]
+    pub(crate) fn status(&self) -> u64 {
+        self.record.status()
+    }
 }
 
 impl Drop for ProcessHandle {
@@ -363,7 +400,7 @@ fn spawn(p: &Process, spawner: u64, request: u64, request_len: u64) -> Result<u3
     let record = TryArc::new(ChildRecord {
         status: AtomicU64::new(0),
         binding: crate::sync::Mutex::new(None),
-        spawner: spawner.clone(),
+        spawner: Some(spawner.clone()),
         refunded: AtomicBool::new(true),
         output: crate::sync::Mutex::new((spawn_flags & CAPTURE_OUTPUT != 0).then(|| (Vec::new(), false))),
     })

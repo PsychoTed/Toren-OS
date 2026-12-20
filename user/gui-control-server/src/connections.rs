@@ -7,7 +7,9 @@ pub const LAUNCH_READY: u64 = 1 << (u64::BITS - 2);
 pub const THEME_READY: u64 = 1 << (u64::BITS - 3);
 /// The powerbox link has a call (ADR-0037).
 pub const POWERBOX_READY: u64 = 1 << (u64::BITS - 4);
-const RESERVED: u64 = INPUT_READY | LAUNCH_READY | THEME_READY | POWERBOX_READY;
+/// A launched app has ended (DOS-202, `app_end`).
+pub const APP_ENDED: u64 = 1 << (u64::BITS - 5);
+const RESERVED: u64 = INPUT_READY | LAUNCH_READY | THEME_READY | POWERBOX_READY | APP_ENDED;
 
 pub fn endpoint_bit(index: usize) -> Result<u64, Error> {
     let bit = 1u64
@@ -188,9 +190,10 @@ mod tests {
 
     #[test]
     fn local_notification_bits_are_separate_from_endpoint_bits() {
-        for index in 0..60 {
+        for index in 0..59 {
             assert_eq!(endpoint_bit(index), Ok(1 << index));
         }
+        assert_eq!(endpoint_bit(59), Err(Error::InvalidArgument));
         assert_eq!(endpoint_bit(60), Err(Error::InvalidArgument));
         assert_eq!(endpoint_bit(61), Err(Error::InvalidArgument));
         assert_eq!(endpoint_bit(62), Err(Error::InvalidArgument));

@@ -51,3 +51,6 @@ window-fullscreen-leave = Full screen: press F11 or Esc to leave
 window-fullscreen-leave-f11 = Full screen: press F11 to leave
 # Marker in the title bar of a trusted system dialog (ADR-0024 section 4, ADR-0037).
 window-trusted-mark = System
+
+# An app crashed (DOS-202): a fault, or a panic. { $app } is its menu label.
+app-stopped-unexpectedly = { $app } stopped unexpectedly

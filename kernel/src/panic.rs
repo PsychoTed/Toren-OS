@@ -233,6 +233,18 @@ const EXCEPTIONS: [&str; 32] = [
     "#SX Security", "Reserved",
 ];
 
+/// The technical name of exception `vector` (DOS-202: the console line
+/// for a program that faulted).
+pub fn exception_name(vector: u64) -> &'static str {
+    #[cfg(target_arch = "x86_64")]
+    return EXCEPTIONS.get(vector as usize).copied().unwrap_or("Exception");
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = vector;
+        "Exception"
+    }
+}
+
 /// Why a page fault (or double fault) happened. The kernel's own panic
 /// screen is English with stable codes and never goes through the
 /// translation table: the table is the shell's and leaves the kernel with

@@ -15,6 +15,32 @@ pub fn expected_user_faults() -> u64 {
     EXPECTED_FAULTS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+/// User-mode faults seen so far (`quiet_fault`).
+static SEEN_FAULTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Called for every user-mode fault: true while it is one the self-test
+/// announced, so the kernel keeps its console line out of the test output
+/// (`selftest --json`). Each announcement covers one fault.
+pub fn quiet_fault() -> bool {
+    use core::sync::atomic::Ordering;
+    let seen = SEEN_FAULTS.fetch_add(1, Ordering::Relaxed);
+    if LOUD_FAULTS.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
+        return false;
+    }
+    seen < EXPECTED_FAULTS.load(Ordering::Relaxed)
+}
+
+/// Announced faults whose console line is part of the test (DOS-202).
+static LOUD_FAULTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Like `expect_user_fault`, but the fault keeps its console line: the
+/// crash report test checks that line in the log.
+pub fn expect_loud_user_fault() {
+    use core::sync::atomic::Ordering;
+    EXPECTED_FAULTS.fetch_add(1, Ordering::Relaxed);
+    LOUD_FAULTS.fetch_add(1, Ordering::Relaxed);
+}
+
 /// A self-test elsewhere is about to provoke one fault in user mode.
 pub fn expect_user_fault() {
     EXPECTED_FAULTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
