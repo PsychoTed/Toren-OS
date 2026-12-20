@@ -18,6 +18,9 @@ use tfs::fs::{Fs, FsError, ObjKind, SALT_SIZE, VolId, VolumeOptions};
 use tfs::keys::{Argon2Params, Keystore, Secret, UnlockLimits};
 use tfs::tree::TreeError;
 
+#[path = "objects.rs"]
+pub mod objects;
+
 /// The RAM pool: 2048 blocks of 4 KiB (8 MiB). About 4 MiB of it holds file data; the rest is
 /// TFS's fixed areas and reserve (measured 2026-12-15: 4 MiB pools hold only about 1 MiB).
 pub const POOL_BLOCKS: u64 = 2048;
@@ -52,6 +55,8 @@ pub struct Service<D: BlockDevice = MemDevice> {
     /// secret, so a failed superblock write leaves the service failing closed (see
     /// [`Service::finish`]).
     sealed: bool,
+    /// Per-object grants for `tfs-powerbox` ([`objects`]): in memory only, gone at restart.
+    grants: objects::Grants,
 }
 
 /// The secrets of a new encrypted pool (docs/CRYPTO.md, "Key slots"). The recovery key is
@@ -202,6 +207,14 @@ fn code(e: FsError) -> Code {
         FsError::InvalidRename => ERR_INVALID_RENAME,
         _ => ERR_INTERNAL,
     }
+}
+
+/// A `FAILURE` reply with `code`.
+fn failure(out: &mut [u8], code: Code) -> (u32, usize) {
+    if let Some(b) = out.get_mut(..4) {
+        b.copy_from_slice(&code.to_le_bytes());
+    }
+    (FAILURE, 4)
 }
 
 /// Split an absolute path into its parent directory and last name. `/a/b` gives (`/a`, `b`);
@@ -384,6 +397,7 @@ impl<D: BlockDevice> Service<D> {
             fs: Some(fs),
             vol,
             sealed,
+            grants: objects::Grants::default(),
         };
         for (path, data) in SEED {
             service.write(path, 0, data).map_err(|_| FsError::Aborted)?;
@@ -431,6 +445,7 @@ impl<D: BlockDevice> Service<D> {
             fs: Some(fs),
             vol,
             sealed,
+            grants: objects::Grants::default(),
         })
     }
 
@@ -475,18 +490,19 @@ impl<D: BlockDevice> Service<D> {
             });
         match result {
             Ok(len) => (op, len),
-            Err(code) => {
-                if let Some(b) = out.get_mut(..4) {
-                    b.copy_from_slice(&code.to_le_bytes());
-                }
-                (FAILURE, 4)
-            }
+            Err(code) => failure(out, code),
         }
     }
 
     fn list(&mut self, start: usize, path: &[u8], out: &mut [u8]) -> Result<usize, Code> {
         let (fs, vol) = self.fs()?;
         let dir = fs.resolve(vol, path).map_err(code)?;
+        self.list_obj(start, dir, out)
+    }
+
+    /// `LIST` of the directory object `dir`.
+    fn list_obj(&mut self, start: usize, dir: u64, out: &mut [u8]) -> Result<usize, Code> {
+        let (fs, vol) = self.fs()?;
         if fs.stat(vol, dir).map_err(code)?.kind != ObjKind::Dir {
             return Err(ERR_NOT_A_DIRECTORY);
         }
@@ -518,6 +534,12 @@ impl<D: BlockDevice> Service<D> {
     fn read(&mut self, offset: u64, path: &[u8], out: &mut [u8]) -> Result<usize, Code> {
         let (fs, vol) = self.fs()?;
         let obj = fs.resolve(vol, path).map_err(code)?;
+        self.read_obj(offset, obj, out)
+    }
+
+    /// `READ` of the object `obj`.
+    fn read_obj(&mut self, offset: u64, obj: u64, out: &mut [u8]) -> Result<usize, Code> {
+        let (fs, vol) = self.fs()?;
         let inode = fs.stat(vol, obj).map_err(code)?;
         if inode.kind != ObjKind::File {
             return Err(ERR_IS_A_DIRECTORY);

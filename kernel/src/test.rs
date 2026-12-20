@@ -1189,6 +1189,29 @@ fn tfs_case() -> bool {
         line(format_args!("tfs {} {who}{cmd} -> {:?} {:?}", if ok { "ok" } else { "FAIL" }, result, output));
         pass &= ok;
     }
+    // ADR-0037: the powerbox endpoint. Unbadged it is an ordinary client
+    // (never the settings); `powerbox-check` grants a folder and then works
+    // only through the badged capabilities the server minted.
+    const POWERBOX_STEPS: &[(bool, &str, u32, &str)] = &[
+        (false, "mkdir /pb", 0, ""),
+        (true, "powerbox-check /pb", 0, "powerbox-check pass"),
+        (false, "cat /pb/picked.txt", 0, "saved through a grant"),
+        (true, "cat /system/settings/a.conf", 1, "permission denied"),
+        (true, "powerbox-check /system/settings", 1, "permission denied"),
+        (false, "rm /pb/picked.txt", 0, ""),
+        (false, "rm /pb", 0, ""),
+    ];
+    for &(powerbox, cmd, want_code, want) in POWERBOX_STEPS {
+        let mut result = None;
+        let output = crate::syscall::capture_debug_write(|| {
+            result = Some(if powerbox { crate::fs::run_as_powerbox(cmd) } else { crate::fs::run(cmd) })
+        });
+        let output = alloc::string::String::from_utf8_lossy(&output);
+        let ok = matches!(result, Some(Ok(crate::process::ExitStatus::Exited(c))) if c == want_code) && output.contains(want);
+        let who = if powerbox { "powerbox " } else { "" };
+        line(format_args!("tfs {} {who}{cmd} -> {:?} {:?}", if ok { "ok" } else { "FAIL" }, result, output));
+        pass &= ok;
+    }
     // ADR-0028 section 6: the compositor's layout endpoint is not the one
     // every desktop process gets.
     let grants = crate::settings::test_grants();

@@ -41,6 +41,12 @@ const SETTINGS_CAP: &str = "tfs-settings";
 /// nothing else (user/README.md). Only the boot module `unlock` gets a
 /// sender ([`unlock_grant`]).
 const UNLOCK_CAP: &str = "tfs-unlock";
+/// The fourth endpoint (ADR-0037): for the powerbox, the path ops of `tfs`
+/// plus `GRANT`, which answers with a badged sender on this same endpoint
+/// that reaches one file or folder. The server gets RECEIVE and SEND,
+/// transferable, so the badged senders it mints can be passed on; the
+/// powerbox's own sender is not ([`powerbox_grant`]).
+const POWERBOX_CAP: &str = "tfs-powerbox";
 /// The partition server's block service endpoint (the Toren partition), in its
 /// and the file server's startup blocks.
 const BLOCK_CAP: &str = "block";
@@ -238,6 +244,9 @@ struct Service {
     /// The unlock endpoint and the kernel's sender on it ([`unlock_grant`]).
     unlock: TryArc<Endpoint>,
     unlock_send: u32,
+    /// The powerbox endpoint and the kernel's sender on it ([`powerbox_grant`]).
+    powerbox: TryArc<Endpoint>,
+    powerbox_send: u32,
     server: Arc<Process>,
 }
 
@@ -307,6 +316,10 @@ fn create() -> Result<Service, Error> {
     let unlock = Endpoint::create().ok_or(Error::NoMemory)?;
     let unlock_send = holder.insert_root(Object::Endpoint(unlock.clone()), rights::SEND, 0).map_err(|_| Error::NoMemory)?;
     let unlock_grant = Grant { name: UNLOCK_CAP, object: Object::Endpoint(unlock.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
+    let powerbox = Endpoint::create().ok_or(Error::NoMemory)?;
+    let powerbox_send = holder.insert_root(Object::Endpoint(powerbox.clone()), rights::SEND, 0).map_err(|_| Error::NoMemory)?;
+    // SEND too: a badged child may only have rights its parent has.
+    let powerbox_grant = Grant { name: POWERBOX_CAP, object: Object::Endpoint(powerbox.clone()), rights: rights::RECEIVE | rights::SEND, under: None, flags: flags::TRANSFERABLE };
     // The disk, if any: the server gets SEND (and GRANT, to pass its data
     // window) on the partition server's endpoint. Until the server exists, the
     // holder keeps a sender, so the partition server never sees "no sender" at
@@ -327,9 +340,9 @@ fn create() -> Result<Service, Error> {
     let server = match &disk {
         Some((block, _)) => {
             let to_disk = Grant { name: BLOCK_CAP, object: Object::Endpoint(block.clone()), rights: rights::SEND | rights::GRANT, under: None, flags: 0 };
-            crate::programs::start_module(server, args, &[grant, settings_grant, unlock_grant, to_disk])
+            crate::programs::start_module(server, args, &[grant, settings_grant, unlock_grant, powerbox_grant, to_disk])
         }
-        None => crate::programs::start_module(server, args, &[grant, settings_grant, unlock_grant]),
+        None => crate::programs::start_module(server, args, &[grant, settings_grant, unlock_grant, powerbox_grant]),
     }
     .map_err(Error::Start)?;
     // Argon2id's working memory is mapped only while a password slot is
@@ -347,7 +360,7 @@ fn create() -> Result<Service, Error> {
     }
     // Lives as long as the kernel: the service is never torn down.
     let holder = Box::leak(Box::new(holder));
-    Ok(Service { endpoint, holder, send, settings, settings_send, unlock, unlock_send, server })
+    Ok(Service { endpoint, holder, send, settings, settings_send, unlock, unlock_send, powerbox, powerbox_send, server })
 }
 
 /// Most Argon2id memory `tfs-server` may use to open a password slot (TFS
@@ -664,6 +677,22 @@ pub fn unlock_grant() -> Result<Grant<'static>, Error> {
     let guard = SERVICE.lock();
     let service = guard.as_ref().ok_or(Error::NoMemory)?;
     Ok(Grant { name: UNLOCK_CAP, object: Object::Endpoint(service.unlock.clone()), rights: rights::SEND, under: Some((service.holder, service.unlock_send)), flags: 0 })
+}
+
+/// An unbadged send-only grant named `name` on the powerbox endpoint (not
+/// transferable): for the `powerbox` program (ADR-0037 step 4) and the
+/// test case `tfs` ([`run_as_powerbox`]), nobody else.
+pub fn powerbox_grant(name: &'static str) -> Result<Grant<'static>, Error> {
+    start()?;
+    let guard = SERVICE.lock();
+    let service = guard.as_ref().ok_or(Error::NoMemory)?;
+    Ok(Grant { name, object: Object::Endpoint(service.powerbox.clone()), rights: rights::SEND, under: Some((service.holder, service.powerbox_send)), flags: 0 })
+}
+
+/// `test=tfs`: run a `tfs-client` command with the powerbox's rights (its
+/// `powerbox` self-check grants a file and uses it through the badge).
+pub fn run_as_powerbox(command: &str) -> Result<ExitStatus, Error> {
+    run_with(command, powerbox_grant(CAP)?)
 }
 
 /// Run one file command (`ls /`, `cat /a.txt`, ...) through `tfs-client`,

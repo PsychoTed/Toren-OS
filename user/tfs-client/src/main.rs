@@ -222,8 +222,90 @@ mod target {
             }
             "lsblk" if rest.is_empty() => lsblk(ep, out, false),
             "lsblk" if rest == "--short" => lsblk(ep, out, true),
+            "powerbox-check" if !rest.is_empty() => {
+                powerbox_check(ep, absolute(rest, &mut path)?, out)
+            }
             _ => Err(Fail::Usage),
         }
+    }
+
+    /// `powerbox-check <folder>`: only with the powerbox's capability (the kernel's test case
+    /// `tfs` gives it). Grants the folder as the powerbox would, then works only through the
+    /// badged capabilities (`toren-fs`, ADR-0037): create, save, open, read, the refusals, and
+    /// revocation. Prints one line per step and `powerbox-check pass` at the end.
+    fn powerbox_check(ep: Endpoint, folder: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
+        use toren_fs::{Access, FileError, Grantor, Kind};
+        const APP: u64 = 42;
+        let fail = |e: FileError| match e {
+            FileError::Transport => Fail::Ipc,
+            FileError::Denied => Fail::Code(protocol::ERR_DENIED),
+            FileError::NotFound => Fail::Code(protocol::ERR_NOT_FOUND),
+            FileError::Other(code) => Fail::Code(code),
+            _ => Fail::Code(protocol::ERR_INTERNAL),
+        };
+        let mut step = |name: &str, ok: bool| {
+            let _ = writeln!(
+                out,
+                "powerbox-check {name} {}",
+                if ok { "ok" } else { "FAIL" }
+            );
+            ok
+        };
+        let grantor = Grantor(ep);
+        let dir = grantor
+            .grant(folder, Access::ReadWrite, APP)
+            .map_err(fail)?;
+        let mut pass = step("grant", dir.kind == Kind::Folder);
+        let file = dir
+            .handle
+            .create(b"picked.txt", Kind::File, Access::ReadWrite)
+            .map_err(fail)?;
+        pass &= step("save", file.replace(b"saved through a grant").is_ok());
+        let (again, kind) = dir.handle.open(b"picked.txt", Access::Read).map_err(fail)?;
+        let mut text = [0u8; 64];
+        let read = again.read_at(0, &mut text).map_err(fail)?;
+        pass &= step(
+            "read",
+            kind == Kind::File && &text[..read.0] == b"saved through a grant" && read.1 == 21,
+        );
+        let stat = again.stat().map_err(fail)?;
+        pass &= step(
+            "stat",
+            stat.name() == b"picked.txt" && !stat.writable && stat.size == 21,
+        );
+        pass &= step("read-only", again.replace(b"x") == Err(FileError::Denied));
+        pass &= step(
+            "no-escape",
+            dir.handle.open(b"../readme.txt", Access::Read).err() == Some(FileError::InvalidName),
+        );
+        // A badged capability reaches no path op.
+        let mut buf = [0; MAX_MESSAGE];
+        let path_op = call(
+            Endpoint(file.handle()),
+            &mut buf,
+            LIST,
+            &[&0u32.to_le_bytes(), b"/"],
+        );
+        pass &= step(
+            "no-paths",
+            matches!(path_op, Err(Fail::Code(protocol::ERR_MALFORMED))),
+        );
+        let mut names = 0;
+        let listed = dir
+            .handle
+            .list(0, |e| names += usize::from(e.name == b"picked.txt"));
+        pass &= step("list", listed.is_ok() && names == 1);
+        pass &= step("revoke", grantor.revoke_app(APP) == Ok(3));
+        pass &= step(
+            "revoked",
+            file.stat().err() == Some(FileError::Revoked)
+                && dir.handle.list(0, |_| {}).err() == Some(FileError::Revoked),
+        );
+        if !pass {
+            return Err(Fail::Code(protocol::ERR_INTERNAL));
+        }
+        let _ = writeln!(out, "powerbox-check pass");
+        Ok(())
     }
 
     /// A size in bytes, with a binary unit.

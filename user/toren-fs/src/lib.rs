@@ -1,0 +1,440 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! `toren-fs`: the L3 client of the TFS file service's per-object access (ADR-0029 layer 3,
+//! ADR-0037). An app never names a path: it holds a [`FileHandle`], a capability for one file
+//! or folder that the powerbox handed it, and every call reaches only that object (or, for a
+//! folder, what lies below it). [`Grantor`] is the powerbox's side: it turns a path the user
+//! picked into a handle.
+//!
+//! Wire format: `user/tfs-protocol.rs` (protocol 3, version 2, ops 10-12 and 20-27). Needs no
+//! heap unless the `alloc` feature is on ([`FileHandle::read_to_end`]).
+#![no_std]
+#![forbid(unsafe_code)]
+
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
+#[path = "../../tfs-protocol.rs"]
+#[allow(dead_code)] // shared with the server
+mod protocol;
+
+use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE};
+use libtoren::{Deadline, Endpoint, Error, Handle, Message, OwnedHandle, clock_get};
+use protocol::{
+    CREATE, FAILURE, GRANT, KIND_DIR, KIND_FILE, LIST_AT, OPEN, READ_AT, REPLACE_BEGIN,
+    REPLACE_CHUNK, REPLACE_COMMIT, REVOKE, REVOKE_APP, RIGHT_READ, RIGHT_WRITE, STAT,
+};
+
+pub use protocol::MAX_REPLACE;
+
+/// The longest a single call may take.
+const CALL_TIMEOUT_NS: u64 = 10_000_000_000;
+/// Fixed bytes of a `STAT` reply before the name.
+const STAT_HEADER: usize = 18;
+/// The longest name TFS stores.
+pub const MAX_NAME: usize = 255;
+
+/// Why a file operation failed (ADR-0037 section 7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileError {
+    /// The file or folder is gone, or a name below a folder does not exist.
+    NotFound,
+    /// A file or folder with that name exists already (`create`).
+    Exists,
+    /// The disk or the app's quota is full.
+    NoSpace,
+    /// The user removed this app's access.
+    Revoked,
+    /// This handle may not do that (read-only, or a protected place).
+    Denied,
+    /// The disk is encrypted and not unlocked yet.
+    Locked,
+    /// Larger than [`MAX_REPLACE`] (`replace`).
+    TooLarge,
+    /// The service is busy with other saves; try again.
+    Busy,
+    /// A file where a folder is needed, or the other way round.
+    WrongKind,
+    /// A name that TFS does not allow.
+    InvalidName,
+    /// The file service did not answer, or answered something unexpected.
+    Transport,
+    /// Any other error code of the file service.
+    Other(u32),
+}
+
+impl FileError {
+    fn from_code(code: u32) -> Self {
+        match code {
+            protocol::ERR_NOT_FOUND => Self::NotFound,
+            protocol::ERR_EXISTS => Self::Exists,
+            protocol::ERR_NO_SPACE => Self::NoSpace,
+            protocol::ERR_REVOKED => Self::Revoked,
+            protocol::ERR_DENIED => Self::Denied,
+            protocol::ERR_LOCKED => Self::Locked,
+            protocol::ERR_TOO_LARGE => Self::TooLarge,
+            protocol::ERR_BUSY | protocol::ERR_GRANTS_FULL => Self::Busy,
+            protocol::ERR_NOT_A_DIRECTORY | protocol::ERR_IS_A_DIRECTORY => Self::WrongKind,
+            protocol::ERR_INVALID_NAME => Self::InvalidName,
+            c => Self::Other(c),
+        }
+    }
+
+    /// A short English description (the toolkit shows its own translated text).
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Transport => "the file service does not answer",
+            Self::Other(c) => protocol::error_text(c),
+            Self::NotFound => protocol::error_text(protocol::ERR_NOT_FOUND),
+            Self::Exists => protocol::error_text(protocol::ERR_EXISTS),
+            Self::NoSpace => protocol::error_text(protocol::ERR_NO_SPACE),
+            Self::Revoked => protocol::error_text(protocol::ERR_REVOKED),
+            Self::Denied => protocol::error_text(protocol::ERR_DENIED),
+            Self::Locked => protocol::error_text(protocol::ERR_LOCKED),
+            Self::TooLarge => protocol::error_text(protocol::ERR_TOO_LARGE),
+            Self::Busy => protocol::error_text(protocol::ERR_BUSY),
+            Self::WrongKind => "wrong kind of object",
+            Self::InvalidName => protocol::error_text(protocol::ERR_INVALID_NAME),
+        }
+    }
+}
+
+impl From<Error> for FileError {
+    fn from(_: Error) -> Self {
+        Self::Transport
+    }
+}
+
+/// A file or a folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    File,
+    Folder,
+}
+
+impl Kind {
+    fn from_byte(b: u8) -> Result<Self, FileError> {
+        match b {
+            KIND_FILE => Ok(Self::File),
+            KIND_DIR => Ok(Self::Folder),
+            _ => Err(FileError::Transport),
+        }
+    }
+
+    fn byte(self) -> u8 {
+        match self {
+            Self::File => KIND_FILE,
+            Self::Folder => KIND_DIR,
+        }
+    }
+}
+
+/// What a handle may do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Read,
+    ReadWrite,
+}
+
+impl Access {
+    fn byte(self) -> u8 {
+        match self {
+            Self::Read => RIGHT_READ,
+            Self::ReadWrite => RIGHT_READ | RIGHT_WRITE,
+        }
+    }
+}
+
+/// [`FileHandle::stat`]'s answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stat {
+    pub kind: Kind,
+    pub writable: bool,
+    /// Bytes; 0 for a folder.
+    pub size: u64,
+    /// Last change of the contents, ns (TFS's clock).
+    pub modified_ns: u64,
+    name: [u8; MAX_NAME],
+    name_len: u8,
+}
+
+impl Stat {
+    /// The display name: the name it was picked, opened or created under. Data, never
+    /// translated; may not be UTF-8.
+    pub fn name(&self) -> &[u8] {
+        &self.name[..self.name_len as usize]
+    }
+}
+
+/// One entry of a folder ([`FileHandle::list`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Entry<'a> {
+    pub kind: Kind,
+    pub size: u64,
+    pub name: &'a [u8],
+}
+
+/// A capability for one file or folder. Dropping it closes the capability.
+pub struct FileHandle(OwnedHandle);
+
+impl FileHandle {
+    /// Take a capability received by IPC (from the powerbox, through the compositor).
+    pub fn from_received(handle: Handle) -> Self {
+        Self(OwnedHandle::from_received(handle))
+    }
+
+    /// The capability, to pass it on.
+    pub fn handle(&self) -> Handle {
+        self.0.handle()
+    }
+
+    fn endpoint(&self) -> Endpoint {
+        Endpoint(self.0.handle())
+    }
+
+    pub fn stat(&self) -> Result<Stat, FileError> {
+        let mut buf = [0; MAX_MESSAGE];
+        let reply = call(self.endpoint(), &mut buf, STAT, &[])?;
+        let p = reply.payload(&buf);
+        if p.len() < STAT_HEADER || p.len() > STAT_HEADER + MAX_NAME {
+            return Err(FileError::Transport);
+        }
+        let mut name = [0; MAX_NAME];
+        let name_len = p.len() - STAT_HEADER;
+        name[..name_len].copy_from_slice(&p[STAT_HEADER..]);
+        Ok(Stat {
+            kind: Kind::from_byte(p[0])?,
+            writable: p[1] & RIGHT_WRITE != 0,
+            size: u64_at(p, 2)?,
+            modified_ns: u64_at(p, 10)?,
+            name,
+            name_len: name_len as u8,
+        })
+    }
+
+    /// Read from `offset` into `buf`. Returns the bytes read (0 at or after the end) and the
+    /// file's size.
+    pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(usize, u64), FileError> {
+        let mut done = 0;
+        let mut size = 0;
+        while done < buf.len() {
+            let mut msg = [0; MAX_MESSAGE];
+            let at = offset
+                .checked_add(done as u64)
+                .ok_or(FileError::Transport)?;
+            let reply = call(self.endpoint(), &mut msg, READ_AT, &[&at.to_le_bytes()])?;
+            let p = reply.payload(&msg);
+            size = u64_at(p, 0)?;
+            let data = &p[8..];
+            let n = data.len().min(buf.len() - done);
+            buf[done..done + n].copy_from_slice(&data[..n]);
+            done += n;
+            if data.is_empty() || at + data.len() as u64 >= size {
+                break;
+            }
+        }
+        Ok((done, size))
+    }
+
+    /// The whole file.
+    #[cfg(feature = "alloc")]
+    pub fn read_to_end(&self) -> Result<alloc::vec::Vec<u8>, FileError> {
+        let mut out = alloc::vec::Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let (n, size) = self.read_at(out.len() as u64, &mut chunk)?;
+            out.extend_from_slice(&chunk[..n]);
+            if n == 0 || out.len() as u64 >= size {
+                return Ok(out);
+            }
+        }
+    }
+
+    /// Replace the file's contents with `bytes` in one transaction (the save path): a crash
+    /// leaves the old or the new contents. At most [`MAX_REPLACE`] bytes.
+    pub fn replace(&self, bytes: &[u8]) -> Result<(), FileError> {
+        if bytes.len() as u64 > MAX_REPLACE {
+            return Err(FileError::TooLarge);
+        }
+        let mut buf = [0; MAX_MESSAGE];
+        let ep = self.endpoint();
+        call(
+            ep,
+            &mut buf,
+            REPLACE_BEGIN,
+            &[&(bytes.len() as u64).to_le_bytes()],
+        )?;
+        for chunk in bytes.chunks(MAX_MESSAGE - HEADER_SIZE) {
+            call(ep, &mut buf, REPLACE_CHUNK, &[chunk])?;
+        }
+        call(ep, &mut buf, REPLACE_COMMIT, &[]).map(drop)
+    }
+
+    /// The folder's entries from `start`, sorted by name, to `f`; as many as fit in one reply.
+    /// Returns the total number of entries and how many were given.
+    pub fn list(&self, start: u32, mut f: impl FnMut(Entry<'_>)) -> Result<(u32, u32), FileError> {
+        let mut buf = [0; MAX_MESSAGE];
+        let reply = call(self.endpoint(), &mut buf, LIST_AT, &[&start.to_le_bytes()])?;
+        let p = reply.payload(&buf);
+        let total = p
+            .get(..4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .ok_or(FileError::Transport)?;
+        let mut at = 4;
+        let mut given = 0;
+        while at < p.len() {
+            let len = *p.get(at + 1).ok_or(FileError::Transport)? as usize;
+            let end = at + protocol::ENTRY_HEADER + len;
+            let name = p
+                .get(at + protocol::ENTRY_HEADER..end)
+                .ok_or(FileError::Transport)?;
+            f(Entry {
+                kind: Kind::from_byte(p[at])?,
+                size: u64_at(p, at + 2)?,
+                name,
+            });
+            given += 1;
+            at = end;
+        }
+        Ok((total, given))
+    }
+
+    /// A handle for `relative` (names separated by `/`, no `.` or `..`) below this folder,
+    /// with at most this folder's access.
+    pub fn open(&self, relative: &[u8], access: Access) -> Result<(FileHandle, Kind), FileError> {
+        let mut buf = [0; MAX_MESSAGE];
+        let reply = call(
+            self.endpoint(),
+            &mut buf,
+            OPEN,
+            &[&[access.byte()], relative],
+        )?;
+        let kind = Kind::from_byte(*reply.payload(&buf).first().ok_or(FileError::Transport)?)?;
+        Ok((reply.handle.ok_or(FileError::Transport)?, kind))
+    }
+
+    /// Create an empty file or folder `name` in this folder and return a handle for it.
+    pub fn create(&self, name: &[u8], kind: Kind, access: Access) -> Result<FileHandle, FileError> {
+        let mut buf = [0; MAX_MESSAGE];
+        let reply = call(
+            self.endpoint(),
+            &mut buf,
+            CREATE,
+            &[&[kind.byte(), access.byte()], name],
+        )?;
+        reply.handle.ok_or(FileError::Transport)
+    }
+}
+
+/// The powerbox's side: the unbadged `tfs-powerbox` capability.
+pub struct Grantor(pub Endpoint);
+
+/// A new grant ([`Grantor::grant`]).
+pub struct Granted {
+    pub handle: FileHandle,
+    pub kind: Kind,
+    /// The server's name for the grant, for [`Grantor::revoke`].
+    pub id: u64,
+}
+
+impl Grantor {
+    /// Grant `app` access to the file or folder at `path` (absolute), as the user picked it.
+    pub fn grant(&self, path: &[u8], access: Access, app: u64) -> Result<Granted, FileError> {
+        let mut buf = [0; MAX_MESSAGE];
+        let reply = call(
+            self.0,
+            &mut buf,
+            GRANT,
+            &[&[access.byte()], &app.to_le_bytes(), path],
+        )?;
+        let p = reply.payload(&buf);
+        let id = u64_at(p, 0)?;
+        let kind = Kind::from_byte(*p.get(8).ok_or(FileError::Transport)?)?;
+        Ok(Granted {
+            handle: reply.handle.ok_or(FileError::Transport)?,
+            kind,
+            id,
+        })
+    }
+
+    /// Remove one grant: its handle fails with [`FileError::Revoked`] from now on.
+    pub fn revoke(&self, id: u64) -> Result<(), FileError> {
+        let mut buf = [0; MAX_MESSAGE];
+        call(self.0, &mut buf, REVOKE, &[&id.to_le_bytes()]).map(drop)
+    }
+
+    /// Remove every grant of `app` (it exited, or the user chose "Remove all"). Returns how
+    /// many there were.
+    pub fn revoke_app(&self, app: u64) -> Result<u32, FileError> {
+        let mut buf = [0; MAX_MESSAGE];
+        let reply = call(self.0, &mut buf, REVOKE_APP, &[&app.to_le_bytes()])?;
+        let p = reply.payload(&buf);
+        p.get(..4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .ok_or(FileError::Transport)
+    }
+}
+
+fn u64_at(b: &[u8], at: usize) -> Result<u64, FileError> {
+    b.get(at..at + 8)
+        .and_then(|b| b.try_into().ok())
+        .map(u64::from_le_bytes)
+        .ok_or(FileError::Transport)
+}
+
+/// A successful reply: where its payload is in the buffer, and the capability it carried.
+struct Reply {
+    len: usize,
+    handle: Option<FileHandle>,
+}
+
+impl Reply {
+    fn payload<'b>(&self, buf: &'b [u8; MAX_MESSAGE]) -> &'b [u8] {
+        &buf[HEADER_SIZE..HEADER_SIZE + self.len]
+    }
+}
+
+/// Send `op` with `parts` as its payload. At most one capability may come back.
+fn call(
+    ep: Endpoint,
+    buf: &mut [u8; MAX_MESSAGE],
+    op: u32,
+    parts: &[&[u8]],
+) -> Result<Reply, FileError> {
+    let len: usize = parts.iter().map(|p| p.len()).sum();
+    let size = protocol::encode(buf, op, len).map_err(|_| FileError::InvalidName)?;
+    let mut at = HEADER_SIZE;
+    for p in parts {
+        buf[at..at + p.len()].copy_from_slice(p);
+        at += p.len();
+    }
+    let deadline = clock_get()?
+        .saturating_add(CALL_TIMEOUT_NS)
+        .min(u64::MAX - 1);
+    let (handle, reply_len) = {
+        let mut message = Message::new(buf)?;
+        message.set_len(size)?;
+        ep.call(&mut message, Deadline::At(deadline))?;
+        // Owned at once, so an unexpected extra capability is closed too.
+        let mut handles = message.caps().map(OwnedHandle::from_received);
+        let handle = handles.next();
+        if handles.next().is_some() {
+            return Err(FileError::Transport);
+        }
+        (handle, message.bytes().len())
+    };
+    let packet = protocol::decode(&buf[..reply_len]).map_err(|_| FileError::Transport)?;
+    let payload_len = packet.payload.len();
+    match packet.op {
+        FAILURE => {
+            let p = packet.payload.get(..4).ok_or(FileError::Transport)?;
+            Err(FileError::from_code(u32::from_le_bytes([
+                p[0], p[1], p[2], p[3],
+            ])))
+        }
+        o if o == op => Ok(Reply {
+            len: payload_len,
+            handle: handle.map(FileHandle),
+        }),
+        _ => Err(FileError::Transport),
+    }
+}

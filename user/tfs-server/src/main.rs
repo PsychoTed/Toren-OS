@@ -16,6 +16,11 @@
 //! `ERR_LOCKED`, and the files are never silently kept in RAM instead. Argon2id may use at most
 //! the memory the kernel passes as `argon2-kib=<KiB>` in the arguments (from the free RAM at
 //! boot); its working memory is mapped for the unlock only (`heap`).
+//!
+//! A fourth endpoint, `tfs-powerbox`, is for the powerbox alone (ADR-0037): unbadged, it has
+//! the path ops of `tfs` plus `GRANT`, which records a grant on one file or folder and answers
+//! with a send capability on the same endpoint carrying a new badge. Calls through such a
+//! capability reach only that object ([`service::objects`]).
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
 
@@ -55,7 +60,8 @@ mod target {
     use crate::block::BlockClient;
     use crate::protocol::{self, ERR_MALFORMED, FAILURE};
     use crate::service::{
-        DiskKind, POOL_BLOCKS, Service, classify, parse_unlock, sealed, unlock_code, unlock_limits,
+        DiskKind, POOL_BLOCKS, Service, classify, objects::Answer, parse_unlock, sealed,
+        unlock_code, unlock_limits,
     };
     use alloc::boxed::Box;
     use core::cell::UnsafeCell;
@@ -79,6 +85,8 @@ mod target {
     const SETTINGS_STACK_BASE: u64 = STACK_BASE + STACK_SIZE + 0x1000;
     /// The `tfs-unlock` thread's stack.
     const UNLOCK_STACK_BASE: u64 = SETTINGS_STACK_BASE + STACK_SIZE + 0x1000;
+    /// The `tfs-powerbox` thread's stack.
+    const POWERBOX_STACK_BASE: u64 = UNLOCK_STACK_BASE + STACK_SIZE + 0x1000;
 
     /// Handles set by `run` before the serving threads exist: `tfs`, `block` and
     /// `tfs-settings` (0: none), and the lock (a notification, see [`with_service`]).
@@ -88,6 +96,8 @@ mod target {
     static LOCK: AtomicU32 = AtomicU32::new(0);
     /// The `tfs-unlock` endpoint (0: none).
     static UNLOCK: AtomicU32 = AtomicU32::new(0);
+    /// The `tfs-powerbox` endpoint (0: none).
+    static POWERBOX: AtomicU32 = AtomicU32::new(0);
     /// Argon2id memory this program may use, in KiB (`argon2-kib=` argument; 0: none).
     static ARGON2_KIB: AtomicU32 = AtomicU32::new(0);
 
@@ -179,6 +189,10 @@ mod target {
             start.capability("tfs-unlock").map_or(0, |h| h.raw()),
             Ordering::Release,
         );
+        POWERBOX.store(
+            start.capability("tfs-powerbox").map_or(0, |h| h.raw()),
+            Ordering::Release,
+        );
         let budget = start
             .args()
             .split(' ')
@@ -236,9 +250,15 @@ mod target {
         "and rsp, -16",
         "call {unlock}",
         "ud2",
+        ".global tfs_powerbox_start",
+        "tfs_powerbox_start:",
+        "and rsp, -16",
+        "call {powerbox}",
+        "ud2",
         main = sym serve_main,
         settings = sym settings_main,
         unlock = sym unlock_main,
+        powerbox = sym powerbox_main,
     );
     unsafe extern "C" {
         #[link_name = "tfs_serve_start"]
@@ -247,6 +267,8 @@ mod target {
         fn settings_start();
         #[link_name = "tfs_unlock_start"]
         fn unlock_start();
+        #[link_name = "tfs_powerbox_start"]
+        fn powerbox_start();
     }
 
     /// The `tfs` thread: open the pool, start the `tfs-settings` thread if there is that
@@ -298,6 +320,16 @@ mod target {
                     "tfs-server: WARNING nothing can unlock the pool in this boot (no unlock endpoint)\n",
                 );
             }
+            if Handle::from_raw(POWERBOX.load(Ordering::Acquire)).is_ok() {
+                // SAFETY: the range is reserved for this stack and owned by the new thread.
+                let started = unsafe {
+                    start_thread(POWERBOX_STACK_BASE, powerbox_start as *const () as u64)
+                };
+                if started.is_err() {
+                    // Apps cannot open files; everything else keeps working.
+                    let _ = debug_write("tfs-server: WARNING no thread for the powerbox\n");
+                }
+            }
             serve(Endpoint(endpoint), Access::General, block)
         });
         if served.is_err() {
@@ -326,6 +358,110 @@ mod target {
         }
         // Ordinary clients keep their service.
         libtoren::thread_exit()
+    }
+
+    /// The `tfs-powerbox` thread: the powerbox's requests and every granted capability's.
+    extern "C" fn powerbox_main(_: u64) -> ! {
+        let served = Handle::from_raw(POWERBOX.load(Ordering::Acquire))
+            .and_then(|endpoint| serve_powerbox(Endpoint(endpoint)));
+        if served.is_err() {
+            let _ = debug_write("tfs-server: FAIL powerbox endpoint\n");
+        }
+        // Ordinary clients keep their service.
+        libtoren::thread_exit()
+    }
+
+    /// Answer requests on `tfs-powerbox`. The badge of the capability a call came through
+    /// decides what it may do (`Service::handle_powerbox`). A new grant's capability is minted
+    /// here, send-only and transferable (the powerbox passes it on to the app), and moved to
+    /// the caller with the reply; if that fails, the grant is removed again.
+    fn serve_powerbox(endpoint: Endpoint) -> Result<(), Error> {
+        let now = file_time_ns;
+        let mut request = [0; MAX_MESSAGE];
+        let mut reply = [0; MAX_MESSAGE];
+        loop {
+            let mut message = Message::new(&mut request)?;
+            let mut token = endpoint.recv(&mut message, Deadline::Never)?;
+            let mut has_caps = false;
+            for handle in message.caps() {
+                has_caps = true;
+                let _ = handle.close();
+            }
+            let badge = token.badge();
+            let capacity = token.capacity().max(HEADER_SIZE);
+            let out = &mut reply[HEADER_SIZE..capacity];
+            let answer = match (protocol::decode(message.bytes()), badge) {
+                (Ok(p), Ok(badge)) if !has_caps => with_pool(|pool| match &mut pool.service {
+                    Some(service) => service.handle_powerbox(badge, p.op, p.payload, out, now()),
+                    None => {
+                        let code = if pool.locked.is_some() {
+                            protocol::ERR_LOCKED
+                        } else {
+                            protocol::ERR_INTERNAL
+                        };
+                        let (op, len) = failure(out, code);
+                        Answer {
+                            op,
+                            len,
+                            mint: None,
+                        }
+                    }
+                })?,
+                _ => {
+                    let (op, len) = failure(out, ERR_MALFORMED);
+                    Answer {
+                        op,
+                        len,
+                        mint: None,
+                    }
+                }
+            };
+            let (mut op, mut len) = (answer.op, answer.len);
+            let minted = match answer.mint {
+                Some(badge) => {
+                    let minted =
+                        endpoint.mint(libtoren::rights::SEND, libtoren::flags::TRANSFERABLE, badge);
+                    if minted.is_err() {
+                        forget_grant(badge)?;
+                        (op, len) = failure(out, protocol::ERR_INTERNAL);
+                    }
+                    minted.ok().map(|h| (badge, h))
+                }
+                None => None,
+            };
+            let mut answer = Message::new(&mut reply)?;
+            if HEADER_SIZE + len <= token.capacity() {
+                let size = protocol::encode(answer.buffer_mut(), op, len)
+                    .map_err(|_| Error::InvalidArgument)?;
+                answer.set_len(size)?;
+            }
+            if let Some((_, handle)) = &minted {
+                answer.push_cap(handle.handle())?;
+            }
+            let sent = token.reply(answer);
+            if let Some((badge, handle)) = minted {
+                if sent.is_err() {
+                    // Not delivered (or the caller is gone): nobody can use the grant. Dropping
+                    // `handle` closes it if it did not move; a moved one's old generation is
+                    // never reused, so closing it is harmless.
+                    forget_grant(badge)?;
+                }
+                drop(handle);
+            }
+            match sent {
+                Ok(()) | Err(Error::PeerDead) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Remove the grant `badge` whose capability never reached anyone.
+    fn forget_grant(badge: u64) -> Result<(), Error> {
+        with_pool(|pool| {
+            if let Some(service) = &mut pool.service {
+                service.grants().remove(badge);
+            }
+        })
     }
 
     /// Answer `POOL_STATE` and `UNLOCK` on the `tfs-unlock` endpoint. The request buffer,

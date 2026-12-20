@@ -109,9 +109,17 @@ today). Revocation stays the derivation tree's job: revoking the parent cuts eve
 - a third endpoint, `tfs-powerbox`, for `powerbox` alone: like `tfs` (the whole user volume, never the
   settings directories), plus one op, `GRANT { object, rights, kind }`, that mints a badged capability
   on the server's `tfs-object` endpoint and returns it;
-- a fourth endpoint, `tfs-object`, never granted by the kernel to anyone. Calls on it are
-  handle-based, not path-based. The badge selects a row in a server-side grant table:
-  `{ object id (TFS inode, not path), kind file|folder, rights, generation }`.
+- object calls through the badged capabilities `GRANT` mints. They are handle-based, not
+  path-based. The badge selects a row in a server-side grant table:
+  `{ object id (TFS inode, not path), kind file|folder, rights, app, display name }`.
+
+  *Amended in step 2 (PR for tfs-server, 2026-12-20):* the badged capabilities are minted on
+  `tfs-powerbox` itself, not on a separate `tfs-object` endpoint. Badge 0 (the powerbox's own,
+  unbadged sender) gets the path ops and `GRANT`; any other badge gets only the object ops on its
+  own row. A holder cannot change or drop its badge, so this is the same separation with one
+  endpoint, one server thread and one kernel object fewer. Badges count up and are never reused,
+  which replaces the row's generation; the row records the app so that `REVOKE_APP` (all rows of
+  an app, for app exit and "Remove all") needs no capability per app.
 
 Ops on `tfs-object` (protocol 4):
 
@@ -119,7 +127,7 @@ Ops on `tfs-object` (protocol 4):
 |---|---|---|---|
 | `STAT` | file, folder | read | size, kind, modified time, display name |
 | `READ_AT` | file | read | bytes from an offset |
-| `REPLACE_BEGIN` / `REPLACE_CHUNK` / `REPLACE_COMMIT` | file | write | write a new version into a temporary file and rename it over the old one in one transaction (the save path; a crash leaves the old file) |
+| `REPLACE_BEGIN` / `REPLACE_CHUNK` / `REPLACE_COMMIT` | file | write | stage the new contents in the server's memory, then truncate and rewrite the file in one TFS transaction (the save path; a crash leaves the old or the new contents, never a mix). *Amended in step 2:* not a temporary file renamed over the old one, because the rename would give the file a new object id and break every grant to it. At most 1 MiB per save and 2 MiB for all unfinished saves (`ERR_TOO_LARGE`, `ERR_BUSY`); larger files wait for `WRITE_AT` or a TFS-side "replace contents" |
 | `WRITE_AT` | file | write | in-place writes for large files (later; not needed by the editor) |
 | `LIST` | folder | read | entries, relative names only |
 | `OPEN` | folder | read | a relative name below the folder -> a new badged capability, rights never wider than the folder's; `..` and absolute names are refused |

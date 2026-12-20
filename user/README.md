@@ -136,6 +136,24 @@ or more each get their own mapping, `tfs-server/src/heap.rs`). A password slot t
 skipped (error 16); the recovery key needs no Argon2id. Only `unlock` (below) gets a sender on
 `tfs-unlock`.
 
+**Per-object access for the powerbox (ADR-0037).** A fifth endpoint, `tfs-powerbox` (RECEIVE and
+SEND, transferable, since a badged child needs its parent's SEND; its own thread on a 256 KiB stack at `0x300C_4000`), serves the powerbox. Unbadged
+it is an ordinary client (`tfs`'s path ops, never the settings directories) plus `GRANT` (op 10):
+rights (read, or read-write), an app number and a path give a grant row `{TFS object number, kind,
+rights, app, name}` under a new badge, and the reply carries a send capability on the same
+endpoint with that badge (protocol 3, version 2, `tfs-protocol.rs`). A badged call reaches only its
+row's object: `STAT`, `READ_AT`, `LIST_AT`, `OPEN` (a relative path below a folder, no `.` or
+`..`, never into a settings directory, rights at most the folder's), `CREATE`, and
+`REPLACE_BEGIN`/`_CHUNK`/`_COMMIT`, which stage up to 1 MiB in memory (2 MiB for all saves at once)
+and rewrite the file in one TFS transaction, so the file keeps its object number and every grant to
+it. TFS never reuses object numbers, so a grant follows renames and fails with error 2 once the
+file is deleted; badges are never reused, so after `REVOKE` (one row) or `REVOKE_APP` (every row
+of an app) a capability fails with error 18 for good. At most 4,096 rows, 1,024 per app; rows live
+in memory and are gone at restart. The client side is the L3 crate `toren-fs` (`FileHandle`,
+`Grantor`). The kernel gives an unbadged sender only to the powerbox (not yet a program) and to the
+test case `tfs`, whose `tfs-client powerbox-check <folder>` grants a folder and then works only
+through the badged capabilities.
+
 ## Unlocking the disk at boot (`unlock`)
 
 Right after the file service starts, before the shell or the desktop, the kernel starts the boot

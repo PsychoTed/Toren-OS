@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The TFS file service protocol (protocol 3, version 1), shared by `tfs-server` and
-//! `tfs-client`. Path-based and stateless: every request names an absolute path, so the
-//! server keeps no per-client state. See user/README.md, "TFS file service".
+//! The TFS file service protocol (protocol 3, version 2), shared by `tfs-server`, `tfs-client`
+//! and `toren-fs`. Ops 1-9 are path based and stateless: every request names an absolute path.
+//! Ops 10-12 (`GRANT`, `REVOKE`, `REVOKE_APP`) come only through the `tfs-powerbox` endpoint
+//! without a badge; ops 20-27 only through a capability that `GRANT`, `OPEN` or `CREATE`
+//! minted (a badged sender on `tfs-powerbox`, ADR-0037): they name no path, the badge selects
+//! one file or folder. See user/README.md, "TFS file service".
 
 use libtoren::wire::{DecodeError, Packet, header};
 
 pub const PROTOCOL: u16 = 3;
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 
 /// `u32 start` + path. Reply: `u32 total`, then entries from `start` while they fit:
 /// `u8 kind`, `u8 name_len`, `u64 size`, name.
@@ -36,6 +39,48 @@ pub const UNLOCK: u32 = 8;
 /// Only on the `tfs-unlock` endpoint: empty. Reply: `u8` pool state (`STATE_*`), `u32` the
 /// Argon2id memory budget in KiB (0: a password slot cannot be opened on this computer).
 pub const POOL_STATE: u32 = 9;
+/// Only unbadged on `tfs-powerbox`: `u8 rights` (`RIGHT_*`), `u64 app`, path of a file or
+/// folder. Reply: `u64 badge`, `u8 kind`, and one capability (attached): a send capability on
+/// `tfs-powerbox` carrying `badge`, for the object ops below. The settings directories are
+/// refused as for `tfs`. `app` is the powerbox's name for the app the grant is for
+/// (`REVOKE_APP`); the server only stores it.
+pub const GRANT: u32 = 10;
+/// Only unbadged on `tfs-powerbox`: `u64 badge`. Removes that grant (and nothing it opened):
+/// every later call through it fails with `ERR_REVOKED`. Reply: empty. `ERR_NOT_FOUND` if
+/// there is no such grant.
+pub const REVOKE: u32 = 11;
+/// Only unbadged on `tfs-powerbox`: `u64 app`. Removes every grant of `app`, including the ones
+/// opened or created through them. Reply: `u32` grants removed.
+pub const REVOKE_APP: u32 = 12;
+
+/// Object op: empty. Reply: `u8 kind`, `u8 rights`, `u64 size` (0 for a folder),
+/// `u64 modified` (ns), display name (the name it was granted, opened or created under).
+pub const STAT: u32 = 20;
+/// Object op on a file: `u64 offset`. Reply: `u64 file_size`, then bytes from `offset` while
+/// they fit (as `READ`).
+pub const READ_AT: u32 = 21;
+/// Object op on a folder: `u32 start`. Reply as `LIST`.
+pub const LIST_AT: u32 = 22;
+/// Object op on a folder: `u8 rights`, relative path below it (names separated by `/`; no
+/// `.`, `..`, empty names or leading `/`). Reply: `u8 kind` and a capability for that object,
+/// with at most the folder's rights. The settings directories are refused.
+pub const OPEN: u32 = 23;
+/// Object op on a folder, needs `RIGHT_WRITE`: `u8 kind` (`KIND_FILE` or `KIND_DIR`),
+/// `u8 rights`, one name. Creates an empty file or folder there. Reply: a capability for it
+/// (no payload).
+pub const CREATE: u32 = 24;
+/// Object op on a file, needs `RIGHT_WRITE`: `u64 total`, the new contents' size (at most
+/// [`MAX_REPLACE`]). Starts a replace; an earlier unfinished one through the same capability
+/// is dropped. Reply: empty. `ERR_TOO_LARGE`, or `ERR_BUSY` while other saves hold the
+/// server's staging memory.
+pub const REPLACE_BEGIN: u32 = 25;
+/// Object op: the next bytes of the new contents. Reply: empty.
+pub const REPLACE_CHUNK: u32 = 26;
+/// Object op: empty. Once exactly `total` bytes arrived, replaces the file's contents in one
+/// transaction: a crash leaves the old or the new contents, never a mix. The file keeps its
+/// identity, so every grant to it stays valid. Reply: empty. `ERR_REPLACE_STATE` without a
+/// begun replace or with the wrong byte count (the replace is dropped either way).
+pub const REPLACE_COMMIT: u32 = 27;
 /// Reply only: `u32` error code (`ERR_*`).
 pub const FAILURE: u32 = 0xffff_ffff;
 
@@ -51,6 +96,14 @@ pub const STATE_RAM: u8 = 0;
 pub const STATE_LOCKED: u8 = 1;
 pub const STATE_OPEN: u8 = 2;
 pub const STATE_OPEN_ENCRYPTED: u8 = 3;
+
+/// Grant rights. Every grant can read; `RIGHT_WRITE` adds changing (replace, create).
+pub const RIGHT_READ: u8 = 1;
+pub const RIGHT_WRITE: u8 = 2;
+
+/// The largest file `REPLACE_*` takes, in bytes. The server stages the new contents in its
+/// memory until `REPLACE_COMMIT` (ADR-0037: larger files will get in-place writes).
+pub const MAX_REPLACE: u64 = 1024 * 1024;
 
 pub const KIND_FILE: u8 = 1;
 pub const KIND_DIR: u8 = 2;
@@ -82,6 +135,16 @@ pub const ERR_WRONG_SECRET: u32 = 15;
 pub const ERR_UNLOCK_COST: u32 = 16;
 /// `UNLOCK`: the pool is not locked.
 pub const ERR_NOT_LOCKED: u32 = 17;
+/// The grant this capability carried was removed (`REVOKE`, `REVOKE_APP`).
+pub const ERR_REVOKED: u32 = 18;
+/// The server's grant table, or the app's share of it, is full.
+pub const ERR_GRANTS_FULL: u32 = 19;
+/// `REPLACE_*` out of order, or the byte count did not match.
+pub const ERR_REPLACE_STATE: u32 = 20;
+/// `REPLACE_BEGIN`: larger than [`MAX_REPLACE`].
+pub const ERR_TOO_LARGE: u32 = 21;
+/// `REPLACE_BEGIN`: other saves hold the staging memory; try again.
+pub const ERR_BUSY: u32 = 22;
 
 #[allow(dead_code)] // the server does not print errors
 pub fn error_text(code: u32) -> &'static str {
@@ -104,6 +167,11 @@ pub fn error_text(code: u32) -> &'static str {
             "this computer has too little memory for the password; use the recovery key"
         }
         ERR_NOT_LOCKED => "not locked",
+        ERR_REVOKED => "access was removed",
+        ERR_GRANTS_FULL => "too many open files",
+        ERR_REPLACE_STATE => "save interrupted",
+        ERR_TOO_LARGE => "file too large to save",
+        ERR_BUSY => "busy, try again",
         _ => "internal error",
     }
 }
