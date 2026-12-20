@@ -311,6 +311,11 @@ struct Node {
     /// Process that created this capability (made the object or derived
     /// it), 0 = the kernel. Kept when it is transferred (`cap list`).
     origin: u64,
+    /// The endpoint badge (ADR-0037, ABI 0.39): 0 = none. Set once by
+    /// `mint_badge` on a send-only child of an unbadged endpoint capability,
+    /// inherited by everything derived below it, never readable by its holder;
+    /// `ipc_badge` shows it to the receiver of a call made through it.
+    badge: u64,
 }
 
 const FREE_NODE: Node = Node {
@@ -326,6 +331,7 @@ const FREE_NODE: Node = Node {
     prev_sibling: NONE,
     charged: None,
     origin: 0,
+    badge: 0,
 };
 
 struct Chunk {
@@ -692,6 +698,8 @@ pub struct Info {
     pub rights: u32,
     pub flags: u32,
     pub depth: u8,
+    /// The endpoint badge, 0 = none (never reported to user space).
+    pub badge: u64,
 }
 
 fn handle(index: usize, slot_gen: u16) -> u32 {
@@ -821,7 +829,7 @@ impl Table {
             return Err(CapError::Denied);
         }
         let object = n.object.clone().expect("cap: live node without object");
-        Ok((e, Info { kind: object.kind(), rights: n.rights, flags: n.flags, depth: n.depth }, object))
+        Ok((e, Info { kind: object.kind(), rights: n.rights, flags: n.flags, depth: n.depth, badge: n.badge }, object))
     }
 
     /// Every handle in the table, in handle order (`cap list`). The list is
@@ -863,6 +871,11 @@ impl Table {
     /// table and arena locks. Its detached node remains live for the duration
     /// of the operation, so the endpoint still counts this sender or receiver.
     pub fn use_endpoint(&self, h: u32, need: u32) -> Result<(TryArc<Endpoint>, Option<Detached>), CapError> {
+        self.use_endpoint_badged(h, need).map(|(e, d, _)| (e, d))
+    }
+
+    /// `use_endpoint`, also giving the capability's badge (0 = none).
+    pub fn use_endpoint_badged(&self, h: u32, need: u32) -> Result<(TryArc<Endpoint>, Option<Detached>, u64), CapError> {
         let mut entries = self.entries.lock();
         let e = Self::entry(&entries, h)?;
         let a = ARENA.lock();
@@ -872,6 +885,7 @@ impl Table {
         }
         let Some(Object::Endpoint(endpoint)) = &node.object else { return Err(CapError::Denied) };
         let endpoint = endpoint.clone();
+        let badge = node.badge;
         let detached = if node.flags & flags::ONCE != 0 {
             let (i, _) = split(h);
             entries[i] = Entry { slot_gen: e.slot_gen.wrapping_add(1), ..EMPTY };
@@ -879,7 +893,7 @@ impl Table {
         } else {
             None
         };
-        Ok((endpoint, detached))
+        Ok((endpoint, detached, badge))
     }
 
     /// A child of `h` with `rights` (a subset) and `flags`: `TRANSFERABLE`
@@ -925,8 +939,38 @@ impl Table {
         if info.depth + 1 >= MAX_DEPTH {
             return Err(CapError::NoMemory);
         }
-        let node = Node { object: Some(object), rights: new_rights, flags: new_flags, depth: info.depth + 1, ..FREE_NODE };
+        let node = Node { object: Some(object), rights: new_rights, flags: new_flags, depth: info.depth + 1, badge: info.badge, ..FREE_NODE };
         dest.insert_node(node, Some((e.node, e.node_gen)))
+    }
+
+    /// A badged child of the endpoint capability `h` (ADR-0037, ABI 0.39):
+    /// `h` must be an unbadged endpoint capability with `RECEIVE` (only the
+    /// server side mints), `badge` must not be 0, and `new_rights` a subset
+    /// of `h`'s without `RECEIVE` (a badge names a client, never a server).
+    /// Flags as for `derive`. The child is in the derivation tree below `h`,
+    /// so revoking `h` (or anything above it) reaches it.
+    pub fn mint_badge(&self, h: u32, new_rights: u32, new_flags: u32, badge: u64) -> Result<u32, CapError> {
+        if new_rights & !rights::ALL != 0 || new_flags & !flags::ALL != 0 || badge == 0 || new_rights & rights::RECEIVE != 0 {
+            return Err(CapError::InvalidArgument);
+        }
+        let (e, info, object) = self.lookup(h, rights::RECEIVE)?;
+        if info.kind != Kind::Endpoint || info.badge != 0 {
+            return Err(CapError::Denied);
+        }
+        if new_rights & !info.rights != 0 {
+            return Err(CapError::Denied);
+        }
+        if new_flags & flags::TRANSFERABLE != 0 && info.flags & flags::TRANSFERABLE == 0 {
+            return Err(CapError::Denied);
+        }
+        if info.flags & flags::ONCE != 0 {
+            return Err(CapError::Denied);
+        }
+        if info.depth + 1 >= MAX_DEPTH {
+            return Err(CapError::NoMemory);
+        }
+        let node = Node { object: Some(object), rights: new_rights, flags: new_flags, depth: info.depth + 1, badge, ..FREE_NODE };
+        self.insert_node(node, Some((e.node, e.node_gen)))
     }
 
     /// Free every descendant of `h` (not `h` itself). Requires `REVOKE`.
@@ -1256,7 +1300,7 @@ pub fn test_caps() -> bool {
         let c1 = t.derive(e, SEND, 0);
         check("derive", c1.is_ok());
         let c1 = c1.unwrap_or(0);
-        check("info", t.info(c1) == Ok(Info { kind: Kind::Endpoint, rights: SEND, flags: 0, depth: 1 }));
+        check("info", t.info(c1) == Ok(Info { kind: Kind::Endpoint, rights: SEND, flags: 0, depth: 1, badge: 0 }));
         check("same_object", endpoint_id(&t, c1).is_some() && endpoint_id(&t, c1) == endpoint_id(&t, e));
         check("add_transferable", t.derive(c1, SEND, flags::TRANSFERABLE) == Err(CapError::Denied));
         let c2 = t.derive(c1, SEND, flags::ONCE).unwrap_or(0);

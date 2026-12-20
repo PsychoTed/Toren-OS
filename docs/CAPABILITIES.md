@@ -12,7 +12,9 @@ itself resides in the kernel and cannot be read or modified by the process.
 Objects can be: memory region, address space, thread, IPC endpoint, interrupt, MMIO region, DMA region,
 timer, and objects provided by user-mode services (file, directory, volume, network socket,
 window). For the latter, the capability is a handle to an IPC endpoint at the service plus a *badge*
-that the service uses to know which of its objects it refers to.
+that the service uses to know which of its objects it refers to. Badges exist since ABI 0.39 (ADR-0037): the
+service mints them with `cap_badge` (46) and reads the badge of each call with `ipc_badge` (47); see
+[ABI.md](ABI.md).
 
 ## What the kernel holds and what the services hold
 

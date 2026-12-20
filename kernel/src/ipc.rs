@@ -87,6 +87,9 @@ enum State {
 pub struct Call {
     caller: u64,
     capacity: u32,
+    /// The badge of the capability the call came through (0 = none,
+    /// ADR-0037): the receiver reads it with `ipc_badge`.
+    badge: u64,
     state: Mutex<State>,
 }
 
@@ -272,6 +275,13 @@ impl Pending {
         }
     }
 
+    /// The badge of the open call `token` (`ipc_badge`, ADR-0037); `None`
+    /// if this process has no such call.
+    pub fn badge(&self, token: u64) -> Option<u64> {
+        let calls = self.calls.lock();
+        calls.iter().flatten().find(|(t, _)| *t == token).map(|(_, c)| c.badge)
+    }
+
     fn take(&self, token: u64) -> Option<TryArc<Call>> {
         let mut calls = self.calls.lock();
         let slot = calls.iter_mut().find(|c| c.as_ref().is_some_and(|(t, _)| *t == token))?;
@@ -359,13 +369,13 @@ pub fn call(t: &Table, h: u32, data: Vec<u8>, send: &[u32], capacity: usize, dea
         return Err(code::INVALID_ARGUMENT);
     }
     let need = if send.is_empty() { rights::SEND } else { rights::SEND | rights::GRANT };
-    let (ep, _once) = t.use_endpoint(h, need).map_err(cap_code)?;
+    let (ep, _once, badge) = t.use_endpoint_badged(h, need).map_err(cap_code)?;
     if ep.receivers() == 0 {
         return Err(code::PEER_DEAD);
     }
     // Room for the reply's capabilities before anything moves.
     let slots = t.reserve(MAX_TRANSFER).map_err(cap_code)?;
-    let call = TryArc::new(Call { caller: crate::sched::current_id(), capacity: capacity as u32, state: Mutex::new(State::Abandoned) })
+    let call = TryArc::new(Call { caller: crate::sched::current_id(), capacity: capacity as u32, badge, state: Mutex::new(State::Abandoned) })
         .map_err(|_| code::NO_MEMORY)?;
     let mut msg = Message::new(data);
     msg.caps = t.detach(send).map_err(cap_code)?;
@@ -978,6 +988,102 @@ pub fn test_ipc() -> bool {
         drop(ts);
         check("no_receivers", caller.is_ok() && crate::sched::wait_threads(threads, 3000) && ABANDONED.load(Ordering::Acquire));
         check("dead_now", call(&tc, c, Vec::new(), &[], 64, forever, &never).err() == Some(code::PEER_DEAD));
+    }
+    check("leaks", (cap::live_nodes(), cap::live_endpoints()) == base);
+    ok & crate::sched::wait_threads(threads, 3000)
+}
+
+/// Endpoint badges (ADR-0037, ABI 0.39): only an unbadged capability with
+/// `RECEIVE` mints, a badge is never 0 and never carries `RECEIVE`, children
+/// keep it, the receiver sees the badge of the capability each call came
+/// through (0 for an unbadged one) until it answers, revoking the server's
+/// capability reaches the badged ones, and nothing is left behind.
+#[cfg(feature = "selftest")]
+pub fn test_ipc_badge() -> bool {
+    use cap::flags::{ONCE, TRANSFERABLE};
+    use rights::*;
+    let threads = crate::sched::list().len();
+    let base = (cap::live_nodes(), cap::live_endpoints());
+    let never = || false;
+    let mut ok = true;
+    let mut check = |what: &str, good: bool| {
+        if !good {
+            crate::test::line(format_args!("ipc_badge fail={}", what));
+            ok = false;
+        }
+    };
+    {
+        let (Ok(ts), Ok(tc)) = (Table::new(), Table::new()) else { return false };
+        let (Ok(ts), Ok(tc)) = (TryArc::new(ts), TryArc::new(tc)) else { return false };
+        let Ok(pending) = TryArc::new(Pending::new()) else { return false };
+        let Some(ep) = Endpoint::create() else { return false };
+        let Ok(e) = ts.insert_root(Object::Endpoint(ep), SEND | RECEIVE | GRANT | REVOKE, TRANSFERABLE) else { return false };
+        // Minting rules.
+        check("zero", ts.mint_badge(e, SEND, TRANSFERABLE, 0) == Err(CapError::InvalidArgument));
+        check("receive", ts.mint_badge(e, SEND | RECEIVE, TRANSFERABLE, 1) == Err(CapError::InvalidArgument));
+        check("unknown_right", ts.mint_badge(e, 1 << 8, 0, 1) == Err(CapError::InvalidArgument));
+        let send_only = ts.derive(e, SEND | GRANT, TRANSFERABLE).unwrap_or(0);
+        check("needs_receive", ts.mint_badge(send_only, SEND, TRANSFERABLE, 1) == Err(CapError::Denied));
+        let _ = ts.close(send_only);
+        let Some(n) = Notification::create() else { return false };
+        let Ok(nh) = ts.insert_root(Object::Notification(n), SEND | RECEIVE | REVOKE, TRANSFERABLE) else { return false };
+        check("not_endpoint", ts.mint_badge(nh, SEND, 0, 1) == Err(CapError::Denied));
+        let _ = ts.close(nh);
+        let once = ts.derive(e, SEND | RECEIVE, ONCE).unwrap_or(0);
+        check("from_once", ts.mint_badge(once, SEND, 0, 1) == Err(CapError::Denied));
+        let _ = ts.close(once);
+        let plain = ts.derive(e, SEND | RECEIVE, 0).unwrap_or(0);
+        check("add_transferable", ts.mint_badge(plain, SEND, TRANSFERABLE, 1) == Err(CapError::Denied));
+        let _ = ts.close(plain);
+        let (Ok(b7), Ok(b9)) = (ts.mint_badge(e, SEND | GRANT, TRANSFERABLE, 7), ts.mint_badge(e, SEND, TRANSFERABLE, u64::MAX)) else { return false };
+        check("info", ts.info(b7).is_ok_and(|i| i.badge == 7 && i.rights == SEND | GRANT && i.depth == 1));
+        check("no_rebadge", ts.mint_badge(b7, SEND, 0, 8) == Err(CapError::Denied));
+        let child = ts.derive(b7, SEND, TRANSFERABLE).unwrap_or(0);
+        check("child_keeps", ts.info(child).is_ok_and(|i| i.badge == 7));
+        let _ = ts.close(child);
+        let plain = ts.derive(e, SEND, TRANSFERABLE).ok().and_then(|h| hand_over(&ts, h, &tc));
+        let (Some(c7), Some(c9), Some(c0)) = (hand_over(&ts, b7, &tc), hand_over(&ts, b9, &tc), plain) else { return false };
+        check("moved_keeps", tc.info(c7).is_ok_and(|i| i.badge == 7));
+        // The server answers each call with the badge `Pending::badge` gave
+        // for its token (the server stops if there is none, or if the token
+        // still has one once answered).
+        let server = {
+            let (ts, pending) = (ts.clone(), pending.clone());
+            crate::sched::spawn("badge-server", move || {
+                let never = || false;
+                while let Ok(m) = recv(&ts, &pending, e, 64, Deadline::from_ns(u64::MAX), &never) {
+                    let Some(seen) = pending.badge(m.token) else { break };
+                    let mut out = seen.to_le_bytes().to_vec();
+                    out.push(1);
+                    let quit = m.data == b"quit";
+                    if reply(&ts, &pending, m.token, out, &[]).is_err() || pending.badge(m.token).is_some() || quit {
+                        break;
+                    }
+                }
+            })
+        };
+        check("server", server.is_ok());
+        let badge_of = |h: u32, data: &[u8]| -> Option<(u64, bool)> {
+            let r = call(&tc, h, data.to_vec(), &[], 64, after_ms(2000), &never).ok()?;
+            let b: [u8; 8] = r.data.get(..8)?.try_into().ok()?;
+            Some((u64::from_le_bytes(b), r.data.get(8) == Some(&1)))
+        };
+        check("badge_7", badge_of(c7, b"x") == Some((7, true)));
+        check("badge_max", badge_of(c9, b"x") == Some((u64::MAX, true)));
+        check("badge_0", badge_of(c0, b"x") == Some((0, true)));
+        let grand = tc.derive(c7, SEND, 0).unwrap_or(0);
+        check("derived_7", badge_of(grand, b"x") == Some((7, true)));
+        let _ = tc.close(grand);
+        check("quit", badge_of(c0, b"quit") == Some((0, true)));
+        check("server_done", crate::sched::wait_threads(threads, 3000));
+        check("unknown_token", pending.badge(999_999).is_none());
+        // Revoking the server's capability reaches every badged one.
+        check("revoke", ts.revoke(e).is_ok_and(|n| n >= 3));
+        check("revoked", tc.info(c7) == Err(CapError::Revoked) && tc.info(c9) == Err(CapError::Revoked));
+        check("call_revoked", call(&tc, c7, Vec::new(), &[], 64, after_ms(10), &never).err() == Some(code::CAP_REVOKED));
+        for h in [c7, c9, c0] {
+            let _ = tc.close(h);
+        }
     }
     check("leaks", (cap::live_nodes(), cap::live_endpoints()) == base);
     ok & crate::sched::wait_threads(threads, 3000)
