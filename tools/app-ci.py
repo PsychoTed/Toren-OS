@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Run the per-app CI checks for every app, found by its manifest (ADR-0036).
+
+The apps job (.github/workflows/apps.yml) names no app: it asks this tool.
+An app takes part by convention, never by a workflow edit:
+
+- `apps/<id>/app.conf`              the app exists; its release ELF is checked.
+- `test-trace` in apps/<id>/Cargo.toml's [features]
+                                    the app's trace feature is in the ISO the
+                                    QEMU checks boot (APP_FEATURES).
+- `apps/check-<id>.py`              its QEMU check; run as
+                                    `python3 apps/check-<id>.py ISO`, exit 0 = pass.
+
+Usage:
+  app-ci.py features [ROOT]     print APP_FEATURES for `make iso`
+  app-ci.py elf [ROOT]          check-elf.py and size of every release app binary
+  app-ci.py qemu ISO [ROOT]     run every apps/check-<id>.py against ISO
+  app-ci.py list [ROOT]         show each app and what CI runs for it
+
+ROOT is the repository root (default "."). Exit 1 if anything fails.
+"""
+import pathlib
+import re
+import subprocess
+import sys
+
+TARGET = "x86_64-unknown-none"
+
+
+def apps(root):
+    return sorted(p.parent.name for p in (root / "apps").glob("*/app.conf"))
+
+
+def has_trace(root, app):
+    text = (root / "apps" / app / "Cargo.toml").read_text(encoding="utf-8")
+    features = re.search(r"^\[features\]\s*$(.*?)(?=^\[|\Z)", text, re.M | re.S)
+    return bool(features and re.search(r"^\s*test-trace\s*=", features.group(1), re.M))
+
+
+def qemu_check(root, app):
+    path = root / "apps" / f"check-{app}.py"
+    return path if path.is_file() else None
+
+
+def problems(root):
+    """Checks without a build: every check-<id>.py belongs to an app."""
+    ids = set(apps(root))
+    found = []
+    for path in sorted((root / "apps").glob("check-*.py")):
+        app = path.stem.removeprefix("check-")
+        if app not in ids:
+            found.append(f"{path.relative_to(root)}: no apps/{app}/app.conf, so CI never runs it")
+    return found
+
+
+def main(argv):
+    if not argv or argv[0] not in {"features", "elf", "qemu", "list"}:
+        print(__doc__)
+        return 2
+    command, argv = argv[0], argv[1:]
+    iso = None
+    if command == "qemu":
+        if not argv:
+            print("app-ci.py qemu ISO [ROOT]")
+            return 2
+        iso, argv = argv[0], argv[1:]
+    root = pathlib.Path(argv[0] if argv else ".")
+    ids = apps(root)
+    issues = problems(root)
+    if command == "features":
+        print(",".join(f"{app}/test-trace" for app in ids if has_trace(root, app)))
+    elif command == "list":
+        for app in ids:
+            check = qemu_check(root, app)
+            print(f"{app}: release ELF; trace {'yes' if has_trace(root, app) else 'no'}; "
+                  f"QEMU check {check.relative_to(root) if check else 'none'}")
+    elif command == "elf":
+        for app in ids:
+            binary = root / "apps/target" / TARGET / "release" / app
+            if not binary.is_file():
+                issues.append(f"{binary}: missing (build apps/ for {TARGET} --release first)")
+                continue
+            if subprocess.run([sys.executable, str(root / "user/check-elf.py"), str(binary)]).returncode:
+                issues.append(f"{app}: check-elf.py failed")
+            print(f"{app}: {binary.stat().st_size} bytes")
+    else:
+        for app in ids:
+            check = qemu_check(root, app)
+            if check is None:
+                print(f"{app}: no apps/check-{app}.py, no QEMU check")
+                continue
+            print(f"::group::{check.relative_to(root)}", flush=True)
+            result = subprocess.run([sys.executable, str(check), iso])
+            print("::endgroup::", flush=True)
+            if result.returncode:
+                issues.append(f"{check.relative_to(root)} failed (exit {result.returncode})")
+            else:
+                print(f"{app}: QEMU check passed", flush=True)
+    for issue in issues:
+        print(f"FAIL: {issue}")
+    return 1 if issues else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
