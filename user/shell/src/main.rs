@@ -347,7 +347,7 @@ mod target {
     static BOOT_TESTS: &[(&str, &str)] = &[
         ("selftest", "test=selftest"),
         ("stress", "test=stress"),
-        ("crash", "test=crash:<ud|wx|hhdm|nx|null|stack>"),
+        ("crash", "test=crash:<ud|wx|hhdm|relro|nx|null|stack>"),
     ];
 
     /// Console output, buffered; `console_write` takes 4096 bytes at most.

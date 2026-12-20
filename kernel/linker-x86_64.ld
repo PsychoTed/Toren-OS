@@ -3,6 +3,9 @@
  * så att sidtabellerna kan ge exakt rätt rättigheter (W^X):
  *   .text   läs + kör
  *   .rodata bara läs
+ *   relro   (.data.rel.ro, .got, .dynamic) written only by Limine when it
+ *           relocates the kernel (KASLR), then mapped read-only (DOS-188),
+ *           like RELRO in ordinary programs
  *   .data/.bss läs + skriv, aldrig kör
  */
 OUTPUT_FORMAT(elf64-x86-64)
@@ -13,6 +16,7 @@ PHDRS
     limine_requests PT_LOAD;
     text    PT_LOAD;
     rodata  PT_LOAD;
+    relro   PT_LOAD;
     data    PT_LOAD;
     dynamic PT_DYNAMIC;
 }
@@ -46,12 +50,19 @@ SECTIONS
     .relr.dyn : { *(.relr.dyn) } :rodata
     __rodata_end = .;
 
+    /* Relocated once by Limine, then read-only (DOS-188). Must come before
+     * `.data`: an input section goes to the first output section that
+     * matches it, and `.data.*` also matches `.data.rel.ro.*`. */
     . = ALIGN(4096);
+    __relro_start = .;
+    .data.rel.ro : { *(.data.rel.ro .data.rel.ro.*) } :relro
+    .got : { *(.got .got.*) } :relro
+    .dynamic : { *(.dynamic) } :relro :dynamic
+    . = ALIGN(4096);
+    __relro_end = .;
+
     __data_start = .;
     .data : { *(.data .data.*) } :data
-    .data.rel.ro : { *(.data.rel.ro .data.rel.ro.*) } :data
-    .got : { *(.got .got.*) } :data
-    .dynamic : { *(.dynamic) } :data :dynamic
     .bss : {
         *(.bss .bss.*)
         *(COMMON)

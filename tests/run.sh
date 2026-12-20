@@ -85,6 +85,7 @@ json-bios                bios max     4 json            selftest
 crash-ud                 bios max     2 crash:ud        selftest
 crash-wx                 bios max     2 crash:wx        selftest
 crash-hhdm               bios max     1 crash:hhdm      selftest
+crash-relro              bios max     1 crash:relro     selftest
 crash-nx                 bios max     1 crash:nx        selftest
 crash-null               bios max     1 crash:null      selftest
 crash-stack              bios max     2 crash:stack     selftest
@@ -149,6 +150,7 @@ poweroff-tfs             uefi max     2 poweroff        release
 reboot                   bios max     2 reboot          release
 reboot-uefi              uefi max     2 reboot          release
 release-crash-wx         bios max     2 crash:wx        release
+release-crash-relro      bios max     1 crash:relro     release
 release-panic-smp        bios max     4 crash:panic_smp release
 "
 

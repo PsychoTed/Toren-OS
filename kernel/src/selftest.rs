@@ -209,6 +209,11 @@ static TEST_DATA: crate::sync::Mutex<u32> = crate::sync::Mutex::new(7);
 #[cfg(feature = "selftest")]
 static TEST_CONST: [u8; 4] = *b"W^X!";
 
+/// An immutable static holding a pointer: rustc puts it in `.data.rel.ro`,
+/// and Limine relocates it at boot (KASLR).
+#[cfg(feature = "selftest")]
+static TEST_RELRO: &[u8; 4] = &TEST_CONST;
+
 #[cfg(feature = "selftest")]
 fn test_sections() -> bool {
     let code = test_sections as *const () as u64;
@@ -217,6 +222,26 @@ fn test_sections() -> bool {
     arch::paging::page_rights(code) == Some((false, true))
         && arch::paging::page_rights(rodata) == Some((false, false))
         && arch::paging::page_rights(data) == Some((true, false))
+        && test_relro()
+}
+
+/// DOS-188: the relocated range is not empty, holds `.data.rel.ro` (the
+/// linker script must not let `.data` take it), its relocation was applied,
+/// and every page of it is read-only and not executable. `crash:relro`
+/// shows that a write to it actually faults.
+#[cfg(feature = "selftest")]
+fn test_relro() -> bool {
+    let (start, end) = arch::paging::relro_range();
+    let relro = core::ptr::addr_of!(TEST_RELRO) as u64;
+    // Read through a volatile load so the check sees the relocated memory,
+    // not a constant the compiler folded.
+    let target = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(TEST_RELRO)) };
+    start % crate::mm::PAGE_SIZE == 0
+        && end % crate::mm::PAGE_SIZE == 0
+        && start < end
+        && (start..end).contains(&relro)
+        && core::ptr::eq(target, &TEST_CONST)
+        && (start..end).step_by(crate::mm::PAGE_SIZE as usize).all(|v| arch::paging::page_rights(v) == Some((false, false)))
 }
 
 #[cfg(feature = "selftest")]
@@ -1597,6 +1622,9 @@ pub enum Crash {
     Wx,
     /// Skriv till kärnkoden via HHDM-aliaset: stoppas av fysisk W^X.
     Hhdm,
+    /// Write to the relocated pointer tables (`.data.rel.ro`/`.got`): read-only
+    /// after boot (DOS-188).
+    Relro,
     /// Kör data: stoppas av NX.
     Nx,
     /// Läs nära adress noll: första sidan är aldrig mappad.
@@ -1638,7 +1666,7 @@ pub enum Expected {
 }
 
 impl Crash {
-    pub const ALL: &[Crash] = &[Crash::Ud, Crash::Wx, Crash::Hhdm, Crash::Nx, Crash::Null, Crash::Stack, Crash::YieldLocked, Crash::DoubleFree, Crash::BadOrder, Crash::SwitchState, Crash::PanicSmp, Crash::TlbTimeout, Crash::Smap, Crash::Smep,
+    pub const ALL: &[Crash] = &[Crash::Ud, Crash::Wx, Crash::Hhdm, Crash::Relro, Crash::Nx, Crash::Null, Crash::Stack, Crash::YieldLocked, Crash::DoubleFree, Crash::BadOrder, Crash::SwitchState, Crash::PanicSmp, Crash::TlbTimeout, Crash::Smap, Crash::Smep,
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
         Crash::ControlPin,
     ];
@@ -1648,6 +1676,7 @@ impl Crash {
             Crash::Ud => "ud",
             Crash::Wx => "wx",
             Crash::Hhdm => "hhdm",
+            Crash::Relro => "relro",
             Crash::Nx => "nx",
             Crash::Null => "null",
             Crash::Stack => "stack",
@@ -1671,7 +1700,7 @@ impl Crash {
     pub fn expected(self) -> Expected {
         match self {
             Crash::Ud => Expected::Vector(6),
-            Crash::Wx | Crash::Hhdm => Expected::Reason(crate::panic::FaultReason::WriteReadonly),
+            Crash::Wx | Crash::Hhdm | Crash::Relro => Expected::Reason(crate::panic::FaultReason::WriteReadonly),
             Crash::Nx => Expected::Reason(crate::panic::FaultReason::ExecNx),
             Crash::Null => Expected::Reason(crate::panic::FaultReason::Null),
             Crash::Stack => Expected::Reason(crate::panic::FaultReason::StackGuard),
@@ -1709,6 +1738,13 @@ pub fn trigger(crash: Crash) {
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
         Crash::ControlPin => arch::cpu::simulate_lost_wp(),
         Crash::Wx => unsafe { core::ptr::write_volatile(trigger as *const () as *mut u8, 0xC3) },
+        Crash::Relro => {
+            // The ISR table lives here; a write must fault, not land.
+            let (start, end) = arch::paging::relro_range();
+            if start < end {
+                unsafe { core::ptr::write_volatile(start as *mut u8, 0) };
+            }
+        }
         Crash::Hhdm => {
             let code = trigger as *const () as u64;
             if let Some((phys, _)) = arch::paging::translate(code) {

@@ -248,6 +248,10 @@ pub mod paging {
     pub fn page_rights(_virt: u64) -> Option<(bool, bool)> {
         None
     }
+    /// No relocated read-only range on aarch64 yet (DOS-188 is x86_64 only).
+    pub fn relro_range() -> (u64, u64) {
+        (0, 0)
+    }
     pub fn audit() -> crate::mm::WxAudit {
         crate::mm::WxAudit::default()
     }

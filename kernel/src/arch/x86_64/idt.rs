@@ -86,8 +86,9 @@ global_asm!(
     "call {handler}",
     "2: hlt",
     "jmp 2b",
-    // Tabellen innehåller absoluta adresser som Limine relokerar vid KASLR,
-    // därför ligger den i en skrivbar sektion (.data.rel.ro), inte i .rodata.
+    // The table holds absolute addresses that Limine relocates for KASLR, so
+    // it lives in .data.rel.ro, not .rodata; paging::init maps that range
+    // read-only once relocation is done (DOS-188).
     ".section .data.rel.ro,\"aw\"",
     ".balign 8",
     // Global (and hidden) so Rust code in any codegen unit can link to it (DOS-189).
