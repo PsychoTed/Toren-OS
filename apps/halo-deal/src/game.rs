@@ -1,5 +1,6 @@
 //! Piles 0..7 are columns, 7 is stock, 8 waste, 9..13 suit homes.
-use alloc::vec::Vec;
+use alloc::{collections::VecDeque, vec::Vec};
+const UNDO_LIMIT: usize = 1000;
 pub const STOCK: usize = 7;
 pub const WASTE: usize = 8;
 pub const HOME: usize = 9;
@@ -25,7 +26,8 @@ pub struct Game {
     pub board: Board,
     pub seed: u64,
     pub draw: usize,
-    pub history: Vec<Board>,
+    pub history: VecDeque<Board>,
+    pub moves: i64,
 }
 impl Game {
     pub fn new(seed: u64, draw: usize) -> Self {
@@ -45,11 +47,21 @@ impl Game {
             seed,
             draw,
             board: b,
-            history: Vec::new(),
+            history: VecDeque::new(),
+            moves: 0,
+        }
+    }
+    fn record(&mut self, count: bool) {
+        if self.history.len() == UNDO_LIMIT {
+            self.history.pop_front();
+        }
+        self.history.push_back(self.board.clone());
+        if count {
+            self.moves = self.moves.saturating_add(1);
         }
     }
     pub fn undo(&mut self) {
-        if let Some(b) = self.history.pop() {
+        if let Some(b) = self.history.pop_back() {
             self.board = b
         }
     }
@@ -58,7 +70,9 @@ impl Game {
         if b.piles[STOCK].is_empty() && b.piles[WASTE].is_empty() {
             return false;
         }
-        self.history.push(b.clone());
+        let drawing = !b.piles[STOCK].is_empty();
+        self.record(drawing);
+        let b = &mut self.board;
         if b.piles[STOCK].is_empty() {
             b.piles.swap(STOCK, WASTE);
             b.piles[STOCK].reverse();
@@ -95,7 +109,8 @@ impl Game {
         if !ok {
             return false;
         }
-        self.history.push(b.clone());
+        self.record(true);
+        let b = &mut self.board;
         let run = b.piles[p].split_off(i);
         b.piles[q].extend(run);
         if p < 7 && b.hidden[p] > 0 && b.hidden[p] == i {
@@ -134,6 +149,27 @@ mod tests {
         assert!(!g.play(6, 7, 5));
         g.undo();
         assert_eq!(g.board, start);
+    }
+    #[test]
+    fn bounded_undo_keeps_recent_states_and_counts_only_draws_and_plays() {
+        let mut g = Game::new(20, 1);
+        for _ in 0..25 {
+            assert!(g.deal());
+        }
+        let boundary = g.board.clone();
+        for _ in 0..UNDO_LIMIT {
+            assert!(g.deal());
+        }
+        assert_eq!(g.history.len(), UNDO_LIMIT);
+        assert_eq!(g.moves, 984);
+        for _ in 0..=UNDO_LIMIT {
+            g.undo();
+        }
+        assert_eq!(g.board, boundary);
+        assert_eq!(g.moves, 984);
+        assert!(g.play(5, 5, 6));
+        g.undo();
+        assert_eq!(g.moves, 985);
     }
     #[test]
     fn recycle_and_rewind() {

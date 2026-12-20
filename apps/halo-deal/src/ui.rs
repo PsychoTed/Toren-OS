@@ -47,9 +47,30 @@ pub struct Table {
     auto: bool,
     seconds: i64,
 }
+#[cfg(target_os = "none")]
+fn fresh_seed() -> u64 {
+    let mut bytes = [0u8; 8];
+    if libtoren::random_fill(&mut bytes).is_ok() {
+        return u64::from_le_bytes(bytes);
+    }
+    libtoren::clock_get().expect("monotonic clock")
+}
+#[cfg(test)]
+fn fresh_seed() -> u64 {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(100);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 impl Default for Table {
     fn default() -> Self {
-        Self::new(20, 1)
+        Self::new(
+            if cfg!(feature = "test-trace") {
+                20
+            } else {
+                fresh_seed()
+            },
+            1,
+        )
     }
 }
 impl Table {
@@ -131,7 +152,7 @@ impl Table {
         self.help = false;
         let g = &self.game;
         match k {
-            'n' => *self = Self::new(g.seed.wrapping_add(1), g.draw),
+            'n' => *self = Self::new(fresh_seed(), g.draw),
             'r' => *self = Self::new(g.seed, g.draw),
             'm' => *self = Self::new(g.seed, 4 - g.draw),
             'u' => self.game.undo(),
@@ -261,7 +282,7 @@ impl App for Table {
             .spacing(10);
         }
         let stats = Text::id(STATS)
-            .with("moves", self.game.history.len() as i64)
+            .with("moves", self.game.moves)
             .with("s", self.seconds);
         let bar = if self.menu {
             row(vec![
@@ -535,6 +556,18 @@ mod tests {
         (x, y)
     }
     #[test]
+    fn new_deals_and_restart_replays() {
+        let mut table = Table::default();
+        let seed = table.game.seed;
+        table.action('n');
+        assert_ne!(table.game.seed, seed);
+        let board = table.game.board.clone();
+        table.action('d');
+        table.action('r');
+        assert_eq!(table.game.board, board);
+        assert_eq!(table.game.moves, 0);
+    }
+    #[test]
     fn drag_back_is_not_a_click() {
         let mut ui = test_ui();
         let (x, y) = drag_ace(&mut ui);
@@ -566,7 +599,7 @@ mod tests {
                 height: 570 * scale / 100,
             };
             let mut ui = Ui::new(
-                Table::default(),
+                Table::new(20, 1),
                 Environment {
                     language: "en",
                     translations: &crate::TRANSLATIONS,
