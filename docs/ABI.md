@@ -119,12 +119,12 @@ Addresses are strings in hex, since JSON numbers above 2^53 lose precision in ma
 
 ## Syscalls in ABI v0 (v0.4, v0.5)
 
-Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). ABI 0.6 (0.5, program loader) adds the startup block, no new syscalls. 21–22 since ABI 0.7 (memory objects); ABI 0.8 adds revocation of mappings (arguments 4 and 5 of 22); 23 since ABI 0.9 (the screen); 24–25 since ABI 0.10 (input); 26 since ABI 0.11 (endpoint binding). ABI 0.12 defines single-use capability admission. 27 since ABI 0.13 (PCI configuration reads), 28 since ABI 0.14 (PCI MMIO). ABI 0.15 distinguishes PCI MMIO probe contention. ABI 0.16 adds assignment-scoped direct DMA allocation (29). ABI 0.17 adds explicit xHCI bus mastering (30). ABI 0.18 adds xHCI MSI binding (31). ABI 0.19 adds keyboard key injection from an `input-source` capability (32); ABI 0.20 adds pointer injection (33) and the wheel axis. ABI 0.21 adds the read-only wall clock (34). ABI 0.22 lets `pci_irq_bind` (31) bind one MSI-X vector on functions without MSI (virtio-blk, DOS-168). ABI 0.23 adds the optional session-launcher startup service without new syscalls. ABI 0.24 adds power-off and restart from a `power` capability (35). ABI 0.25 adds the kernel random generator (36, TFS-026). ABI 0.26 adds user-space process creation (37, 38; ADR-0030). ABI 0.27 adds the `console` capability (39–41) for the shell in user mode. ABI 0.28 adds read-only system information (42) from a `system-info` capability. ABI 0.29 adds the launcher (43) from a `launcher` capability and `process_ctl` op 4 (process id). ABI 0.30 adds the spawn flag `CAPTURE_OUTPUT` with `process_ctl` op 5 (read a child's output), `sys_info` kind 12 (clocks and the RTC date) with console columns and rows in kind 10, and launcher op 8 (the installer). ABI 0.31 lets the caller lend its `console` to the installer (launcher op 8's argument). ABI 0.32 lets launcher op 8 carry the caller's language for the installed disk's `toren/boot.conf` (ADR-0028). ABI 0.33 adds pseudo-consoles for terminal windows: `console_host` (44) on a `console-host` capability (kind 13). ABI 0.34 fills bytes 19 and 20 of `display_info` (23) with the panel's width and height in centimetres from its EDID (0 = unknown). ABI 0.35 adds launcher op 9 (`keytest`). ABI 0.36 adds `irq_line` (45): a firmware-described interrupt line of a device behind an assigned controller (the I2C touchpad's GSI). ABI 0.37 adds kind 1 to `wall_clock_get` (34): nanoseconds since 1970, for file times (DOS-214). ABI 0.38 changes the session launcher request from an app index to a boot-module name with grant bits from the app's manifest (ADR-0036). ABI 0.39 adds endpoint badges (ADR-0037): `cap_badge` (46) mints a badged send capability, `ipc_badge` (47) reads the badge of a received call. ABI 0.40 adds the session-launcher grant bits 2 (`files`) and 3 (`files-rw`) for file picks (ADR-0037). Invalid pointers and arguments always return an error code,
+Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). ABI 0.6 (0.5, program loader) adds the startup block, no new syscalls. 21–22 since ABI 0.7 (memory objects); ABI 0.8 adds revocation of mappings (arguments 4 and 5 of 22); 23 since ABI 0.9 (the screen); 24–25 since ABI 0.10 (input); 26 since ABI 0.11 (endpoint binding). ABI 0.12 defines single-use capability admission. 27 since ABI 0.13 (PCI configuration reads), 28 since ABI 0.14 (PCI MMIO). ABI 0.15 distinguishes PCI MMIO probe contention. ABI 0.16 adds assignment-scoped direct DMA allocation (29). ABI 0.17 adds explicit xHCI bus mastering (30). ABI 0.18 adds xHCI MSI binding (31). ABI 0.19 adds keyboard key injection from an `input-source` capability (32); ABI 0.20 adds pointer injection (33) and the wheel axis. ABI 0.21 adds the read-only wall clock (34). ABI 0.22 lets `pci_irq_bind` (31) bind one MSI-X vector on functions without MSI (virtio-blk, DOS-168). ABI 0.23 adds the optional session-launcher startup service without new syscalls. ABI 0.24 adds power-off and restart from a `power` capability (35). ABI 0.25 adds the kernel random generator (36, TFS-026). ABI 0.26 adds user-space process creation (37, 38; ADR-0030). ABI 0.27 adds the `console` capability (39–41) for the shell in user mode. ABI 0.28 adds read-only system information (42) from a `system-info` capability. ABI 0.29 adds the launcher (43) from a `launcher` capability and `process_ctl` op 4 (process id). ABI 0.30 adds the spawn flag `CAPTURE_OUTPUT` with `process_ctl` op 5 (read a child's output), `sys_info` kind 12 (clocks and the RTC date) with console columns and rows in kind 10, and launcher op 8 (the installer). ABI 0.31 lets the caller lend its `console` to the installer (launcher op 8's argument). ABI 0.32 lets launcher op 8 carry the caller's language for the installed disk's `toren/boot.conf` (ADR-0028). ABI 0.33 adds pseudo-consoles for terminal windows: `console_host` (44) on a `console-host` capability (kind 13). ABI 0.34 fills bytes 19 and 20 of `display_info` (23) with the panel's width and height in centimetres from its EDID (0 = unknown). ABI 0.35 adds launcher op 9 (`keytest`). ABI 0.36 adds `irq_line` (45): a firmware-described interrupt line of a device behind an assigned controller (the I2C touchpad's GSI). ABI 0.37 adds kind 1 to `wall_clock_get` (34): nanoseconds since 1970, for file times (DOS-214). ABI 0.38 changes the session launcher request from an app index to a boot-module name with grant bits from the app's manifest (ADR-0036). ABI 0.39 adds endpoint badges (ADR-0037): `cap_badge` (46) mints a badged send capability, `ipc_badge` (47) reads the badge of a received call. ABI 0.40 adds the session-launcher grant bits 2 (`files`) and 3 (`files-rw`) for file picks (ADR-0037). ABI 0.41 adds a second capability to the session launcher's reply: a READ-only `process` handle for the started app, so the desktop can tell a crash from a normal end (DOS-202). Invalid pointers and arguments always return an error code,
 never a fault in the kernel.
 
 | No. | Name | Arguments → value |
 |---|---|---|
-| 0 | `abi_version` | → `(major << 32) \| minor`, currently 0.40 |
+| 0 | `abi_version` | → `(major << 32) \| minor`, currently 0.41 |
 | 1 | `exit` | `code` (32 bits). Terminates the process and all its threads. Never returns |
 | 2 | `yield` | Yield the CPU |
 | 3 | `debug_write` | `ptr`, `len` (at most 4096, UTF-8) → byte count. `NO_MEMORY` if the kernel cannot allocate the buffer. Temporary: removed when the console becomes a service |
@@ -572,6 +572,15 @@ Every program is an ELF boot module and gets a startup block; the demo programs 
 `ticker` were assembly in the kernel (with `rdi` = 0) until ABI 0.30 and are boot modules now
 (user/demos).
 
+**How a program ends** (DOS-202): `exit(code)` ends it with that code. A CPU
+exception in user mode ends it as faulted; the kernel records a `UserFault`
+event with the addresses (`log`) and prints one console line without them:
+`Process <id> (<name>) faulted: <exception> (<reason>)`. A Rust program built
+with libtoren's `entry!` that panics writes `panicked at <file>:<line>:<column>:
+<message>` (at most 512 bytes) with `debug_write` and exits with code **101**,
+the code Rust's own runtime uses for a panic. Other programs should not use 101
+for a normal error.
+
 ### Session launcher (ABI 0.23)
 
 An empty managed session (`session --desktop <launcher-aware compositor>`)
@@ -585,7 +594,14 @@ before, a `u32` index into a kernel list): a little-endian `u32` of grant bits,
 then the app's boot-module name (1–24 of `a-z`, `0-9`, `-`). The compositor
 takes both from the app's manifest at build time (ADR-0036); the kernel never
 reads a manifest. On success the reply has no bytes and one non-transferable
-RECEIVE capability for a fresh GUI endpoint.
+RECEIVE capability for a fresh GUI endpoint, then (ABI 0.41) a non-transferable
+`process` capability for the started app with `READ` only: `process_ctl`
+status (1), bind (3) and id (4) work, kill (2) gives `CAP_DENIED`, and op 5
+gives `NOT_SUPPORTED` (no captured output). Closing it never ends the app. The
+second capability is missing if the kernel had no memory for it; the app runs
+anyway. The desktop binds it to a notification and, when the app has ended
+with a fault, a bad return address or the panic exit code 101 (see "Process
+startup"), shows that the app stopped unexpectedly (DOS-202).
 
 | Bit | Grant (manifest name) | The app gets |
 |---|---|---|

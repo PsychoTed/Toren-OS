@@ -653,6 +653,21 @@ pub fn user_fault(vector: u64, rip: u64, address: Option<(u64, &'static str)>) {
         }
         ev.emit();
     }
+    // One console line, so a crash shows on the screen and in a serial or
+    // CI log, not only in the 32-entry event log (DOS-202). No addresses:
+    // those stay in the event (`log`). One line per process, since the
+    // fault ends it. Self-test faults it provoked on purpose stay quiet.
+    #[cfg(feature = "selftest")]
+    let quiet = crate::usertest::quiet_fault();
+    #[cfg(not(feature = "selftest"))]
+    let quiet = false;
+    if !quiet {
+        let name = crate::panic::exception_name(vector);
+        match address {
+            Some((_, reason)) => crate::println!("Process {} ({}) faulted: {} ({})", p.id, p.name(), name, reason),
+            None => crate::println!("Process {} ({}) faulted: {}", p.id, p.name(), name),
+        }
+    }
     // Recorded before this thread leaves, so it is in place when the last
     // thread reports the end (`pci::process_gone`). Only the fault that set
     // the status; never waits (interrupts are off here).

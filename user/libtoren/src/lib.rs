@@ -9,8 +9,8 @@ pub mod wire;
 
 pub use ipc::{Endpoint, Message, Notification, ReplyToken};
 pub use sys::{
-    display_info, enter, mem_map, mem_map_object, mem_unmap, thread_create, thread_exit,
-    thread_set_base,
+    PANIC_EXIT_CODE, PANIC_TEXT_MAX, display_info, enter, mem_map, mem_map_object, mem_unmap,
+    panic_exit, panic_text, thread_create, thread_exit, thread_set_base,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -178,8 +178,27 @@ pub fn yield_now() -> Result<(), Error> {
     call(2, [0; 6]).map(|_| ())
 }
 
+/// The most `debug_write` (syscall 3) takes in one call (docs/ABI.md).
+pub const DEBUG_WRITE_MAX: usize = 4096;
+
+/// Write `text` to the console (or the terminal window, or the parent that
+/// captures it). The kernel refuses a single call over [`DEBUG_WRITE_MAX`]
+/// bytes whole, so longer text goes in pieces cut at character boundaries
+/// (DOS-221). Returns the bytes written; on an error, the pieces before it
+/// were written.
 pub fn debug_write(text: &str) -> Result<u64, Error> {
-    call(3, [text.as_ptr() as u64, text.len() as u64, 0, 0, 0, 0])
+    let mut rest = text;
+    let mut written = 0;
+    while !rest.is_empty() {
+        let mut cut = rest.len().min(DEBUG_WRITE_MAX);
+        while !rest.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let (piece, tail) = rest.split_at(cut);
+        written += call(3, [piece.as_ptr() as u64, piece.len() as u64, 0, 0, 0, 0])?;
+        rest = tail;
+    }
+    Ok(written)
 }
 
 /// Monotonic time in nanoseconds since boot (syscall 7): it never goes

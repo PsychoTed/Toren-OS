@@ -56,6 +56,78 @@ pub unsafe fn enter(block: *const u8, main: fn(Startup<'_>) -> u32) -> ! {
     crate::exit(1)
 }
 
+/// The exit code of a program that panicked (DOS-202): the code Rust's own
+/// runtime uses, so the desktop can tell a crash from an ordinary error exit.
+pub const PANIC_EXIT_CODE: u32 = 101;
+/// The longest panic line `panic_exit` writes, in bytes.
+pub const PANIC_TEXT_MAX: usize = 512;
+
+/// Writes into a fixed buffer and drops what does not fit, at a character
+/// boundary: a panic must not allocate.
+struct Bounded<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+    cut: bool,
+}
+
+impl core::fmt::Write for Bounded<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let room = self.buf.len() - self.len;
+        let mut n = s.len().min(room);
+        while !s.is_char_boundary(n) {
+            n -= 1;
+        }
+        self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len += n;
+        if n < s.len() {
+            self.cut = true;
+            return Err(core::fmt::Error);
+        }
+        Ok(())
+    }
+}
+
+/// The panic line `panic_exit` writes, `panicked at <file>:<line>:<column>:
+/// <message>` and a newline, in `buf`; a message too long for it ends in
+/// `...`. Returns the used length (always valid UTF-8).
+pub fn panic_text(info: &core::panic::PanicInfo<'_>, buf: &mut [u8; PANIC_TEXT_MAX]) -> usize {
+    use core::fmt::Write;
+    // Room for "...\n" stays free.
+    let (body, _) = buf.split_at_mut(PANIC_TEXT_MAX - 4);
+    let mut out = Bounded {
+        buf: body,
+        len: 0,
+        cut: false,
+    };
+    let _ = match info.location() {
+        Some(at) => write!(
+            out,
+            "panicked at {}:{}:{}: {}",
+            at.file(),
+            at.line(),
+            at.column(),
+            info.message()
+        ),
+        None => write!(out, "panicked: {}", info.message()),
+    };
+    let (mut len, cut) = (out.len, out.cut);
+    let tail: &[u8] = if cut { b"...\n" } else { b"\n" };
+    buf[len..len + tail.len()].copy_from_slice(tail);
+    len += tail.len();
+    len
+}
+
+/// Report a panic on the console and end the process with
+/// [`PANIC_EXIT_CODE`] (the `entry!` panic handler).
+pub fn panic_exit(info: &core::panic::PanicInfo<'_>) -> ! {
+    let mut buf = [0; PANIC_TEXT_MAX];
+    let len = panic_text(info, &mut buf);
+    if let Ok(text) = core::str::from_utf8(&buf[..len]) {
+        let _ = crate::debug_write(text);
+    }
+    crate::exit(PANIC_EXIT_CODE)
+}
+
 /// Defines the freestanding x86-64 process entry and panic handler.
 #[macro_export]
 macro_rules! entry {
@@ -75,8 +147,8 @@ macro_rules! entry {
         }
 
         #[panic_handler]
-        fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
-            $crate::exit(1)
+        fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+            $crate::panic_exit(info)
         }
     };
 }

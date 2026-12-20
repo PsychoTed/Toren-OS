@@ -8,6 +8,7 @@ use super::{Grant, Module, SESSION_GUI_CAP, StartError, launch_display, start_mo
 use crate::cap::{Endpoint, Object, Table, rights};
 use crate::ipc::{self, Deadline, Pending, Received};
 use crate::process::{Process, SpawnError};
+use crate::programs::spawn::ChildRecordRef;
 use crate::{arch, display, sched, syscall};
 use alloc::sync::{Arc, Weak};
 
@@ -230,17 +231,35 @@ fn launch(
         under: None,
         flags: 0,
     };
-    let started = if app == TERMINAL {
-        start_terminal(module, arch::keymap().code(), &[gui])
-    } else {
-        start_app(module, grants, &[gui])
-    };
-    let result = match started {
-        Ok(app) => {
-            admission.started(&app);
-            ipc::reply_with_kernel_grant(table, pending, request.token, gui_receiver)
+    // The desktop learns how the app ended (DOS-202): a `process` handle
+    // with READ only (status, bind, id), never kill, never transferable.
+    let record = crate::programs::spawn::kernel_record().ok_or(syscall::NO_MEMORY);
+    let started = record.and_then(|record| {
+        let app = if app == TERMINAL {
+            start_terminal(module, arch::keymap().code(), &[gui], Some(&record))
+        } else {
+            start_app(module, grants, &[gui], Some(&record))
         }
-        Err(error) => Err(start_status(error)),
+        .map_err(start_status)?;
+        Ok((app, record))
+    });
+    let result = match started {
+        Ok((app, record)) => {
+            admission.started(&app);
+            // Without memory for the handle the app still runs; the
+            // desktop then only misses its end status.
+            let watch = crate::programs::spawn::kernel_handle(&app, record)
+                .and_then(|object| table.insert_root(object, rights::READ, 0).ok());
+            match watch {
+                Some(watch) => {
+                    let result = ipc::reply_with_kernel_grants(table, pending, request.token, &[gui_receiver, watch]);
+                    let _ = table.close(watch);
+                    result
+                }
+                None => ipc::reply_with_kernel_grants(table, pending, request.token, &[gui_receiver]),
+            }
+        }
+        Err(error) => Err(error),
     };
     // A successful reply moved the handle. Otherwise this wakes the terminal
     // with PEER_DEAD, even if the caller cancelled after the spawn.
@@ -252,7 +271,9 @@ fn launch(
 /// window gets `console-host` (not transferable), the shell the same
 /// capabilities as the screen's shell (`user_shell::start_on_pty`). If
 /// the window cannot start, dropping the host kills the shell.
-pub(super) fn start_terminal(module: &'static Module, args: &str, gui: &[Grant]) -> Result<Arc<Process>, StartError> {
+pub(super) fn start_terminal(
+    module: &'static Module, args: &str, gui: &[Grant], record: Option<&ChildRecordRef>,
+) -> Result<Arc<Process>, StartError> {
     let (host, _shell) = crate::user_shell::start_on_pty().map_err(|e| match e {
         crate::user_shell::Error::Start(e) => e,
         crate::user_shell::Error::NotInstalled => StartError::Spawn(SpawnError::NotSupported),
@@ -271,13 +292,22 @@ pub(super) fn start_terminal(module: &'static Module, args: &str, gui: &[Grant])
     grants.push(host);
     // The window only follows the theme; the shell has its own `settings`.
     grants.extend(crate::settings::read_grant());
-    start_module(module, args, &grants)
+    start_recorded(module, args, &grants, record)
+}
+
+fn start_recorded(module: &'static Module, args: &str, grants: &[Grant], record: Option<&ChildRecordRef>) -> Result<Arc<Process>, StartError> {
+    match record {
+        Some(record) => crate::programs::start_watched(module, args, grants, record),
+        None => start_module(module, args, grants),
+    }
 }
 
 /// Start an app with its window capabilities and the grants its manifest
 /// asks for (`GRANT_*`, ADR-0036): settings read access and the keyboard
 /// layout as its argument. Nothing else, whatever the manifest says.
-pub(super) fn start_app(module: &'static Module, requested: u32, gui: &[Grant]) -> Result<Arc<Process>, StartError> {
+pub(super) fn start_app(
+    module: &'static Module, requested: u32, gui: &[Grant], record: Option<&ChildRecordRef>,
+) -> Result<Arc<Process>, StartError> {
     let mut grants = alloc::vec::Vec::new();
     grants.try_reserve_exact(gui.len() + 1).map_err(|_| StartError::NoMemory)?;
     grants.extend(gui.iter().map(|g| Grant { name: g.name, object: g.object.clone(), rights: g.rights, under: g.under, flags: g.flags }));
@@ -286,7 +316,7 @@ pub(super) fn start_app(module: &'static Module, requested: u32, gui: &[Grant]) 
         grants.extend(crate::settings::read_grant());
     }
     let args = if requested & GRANT_KEYMAP != 0 { arch::keymap().code() } else { "" };
-    start_module(module, args, &grants)
+    start_recorded(module, args, &grants, record)
 }
 
 pub(crate) fn start_status(error: StartError) -> u64 {
@@ -392,6 +422,60 @@ fn request_bytes(name: &str, grants: u32) -> alloc::vec::Vec<u8> {
 }
 
 #[cfg(feature = "selftest")]
+/// DOS-202: the `crash` demo ends as its argument says, and a watched
+/// start records how: a panic as exit code 101 with its message on the
+/// console, a fault as a faulted status (and a console line in the log).
+#[cfg(feature = "selftest")]
+fn test_crash_reports() -> bool {
+    use crate::process::ExitStatus;
+    let Some(super::Target::Module(module)) = super::find_any("crash") else {
+        crate::test::line(format_args!("session_launcher no crash module"));
+        return false;
+    };
+    let run = |args: &str| {
+        let record = crate::programs::spawn::kernel_record()?;
+        let mut app = None;
+        let out = syscall::capture_debug_write(|| {
+            app = crate::programs::start_watched(module, args, &[], &record).ok();
+            if let Some(app) = &app {
+                app.wait(10_000);
+            }
+        });
+        let app = app?;
+        let status = app.status();
+        let handle = crate::programs::spawn::kernel_handle(&app, record)?;
+        drop(app);
+        let crate::cap::Object::Process(handle) = handle else { return None };
+        // The record outlives the process: the status stays readable.
+        let recorded = (0..100).find_map(|_| match handle.status() {
+            0 => {
+                sched::sleep_ms(10);
+                None
+            }
+            code => Some(code),
+        });
+        Some((status, recorded, alloc::string::String::from_utf8_lossy(&out).into_owned()))
+    };
+    let panic = run("panic");
+    crate::usertest::expect_loud_user_fault();
+    let fault = run("fault");
+    let normal = run("");
+    let ok = matches!(&panic, Some((Some(ExitStatus::Exited(101)), Some(code), out))
+            if *code == ExitStatus::Exited(101).code()
+                && out.starts_with("panicked at ")
+                && out.contains("crash.rs:")
+                && out.ends_with("deliberate panic for the crash test\n"))
+        && matches!(&fault, Some((Some(ExitStatus::Faulted(14)), Some(code), _))
+            if *code == ExitStatus::Faulted(14).code())
+        && matches!(&normal, Some((Some(ExitStatus::Exited(0)), Some(code), out))
+            if *code == ExitStatus::Exited(0).code() && out.is_empty());
+    if !ok {
+        crate::test::line(format_args!("session_launcher crash reports panic={panic:?} fault={fault:?} normal={normal:?}"));
+    }
+    ok
+}
+
+#[cfg(feature = "selftest")]
 pub(crate) fn test() -> bool {
     use crate::cap::{Kind, flags};
     use alloc::vec;
@@ -438,6 +522,8 @@ pub(crate) fn test() -> bool {
         let stop = stopping.clone();
         let passed = Arc::new(AtomicU32::new(0));
         let result = passed.clone();
+        let process_handle = Arc::new(AtomicU32::new(0));
+        let watched = process_handle.clone();
         let client = caller.clone();
         sched::spawn("test-launcher", move || {
             let call = |name: &str| {
@@ -465,17 +551,20 @@ pub(crate) fn test() -> bool {
                 ),
                 Err(syscall::INVALID_ARGUMENT)
             );
+            // The reply: the GUI endpoint, then the app's `process` handle
+            // (ABI 0.41, DOS-202).
             let success = call(TERMINAL)
                 .ok()
-                .filter(|reply| reply.data.is_empty() && reply.count == 1);
+                .filter(|reply| reply.data.is_empty() && reply.count == 2);
             // Up to MAX_ACTIVE apps run at once, one per cooldown interval.
             let mut others = vec![];
             for _ in 1..MAX_ACTIVE {
                 sched::sleep_ms(300);
                 if let Ok(reply) = call(TERMINAL)
-                    && reply.count == 1
+                    && reply.count == 2
                 {
                     others.push(reply.handles[0]);
+                    let _ = client.close(reply.handles[1]);
                 }
             }
             // Let the cooldown expire so the live-process cap is tested too.
@@ -486,9 +575,11 @@ pub(crate) fn test() -> bool {
             for gui in others {
                 let _ = client.close(gui);
             }
-            let gui = success.map_or(0, |reply| reply.handles[0]);
+            let gui = success.as_ref().map_or(0, |reply| reply.handles[0]);
+            let process = success.as_ref().map_or(0, |reply| reply.handles[1]);
             if unknown && malformed && bounded {
                 result.store(gui, Ordering::Release);
+                watched.store(process, Ordering::Release);
             }
             stop.store(true, Ordering::Release);
             // Wake the real service if it is blocked in receive. Keep SEND
@@ -547,9 +638,36 @@ pub(crate) fn test() -> bool {
             })
             && has(Kind::Endpoint, Some(gui_object))
             && has(Kind::ConsoleHost, None);
+        // The desktop's `process` handle: READ only, not transferable, the
+        // terminal's id; it reads the status once the terminal has ended.
+        let process = process_handle.load(Ordering::Acquire);
+        let process_info = caller.info(process).ok()?;
+        let Ok(crate::cap::Object::Process(handle)) = caller.object(process, rights::READ) else {
+            return None;
+        };
+        let watch = process_info.kind == Kind::Process
+            && process_info.rights == rights::READ
+            && process_info.flags & flags::TRANSFERABLE == 0
+            && caller.object(process, rights::WRITE).is_err()
+            && handle.id == app.id
+            && handle.status() == 0;
         caller.close(gui).ok()?;
         let reaped = app.wait(5_000).is_some();
-        Some(rate_limit && parsed && restricted && dead && isolated && reaped)
+        // `ended` follows the last thread's teardown: wait for it briefly.
+        let ended = (0..100).any(|_| {
+            let done = handle.status() != 0;
+            if !done {
+                sched::sleep_ms(10);
+            }
+            done
+        });
+        drop(handle);
+        caller.close(process).ok()?;
+        if !(watch && ended) {
+            crate::test::line(format_args!("session_launcher process handle watch={watch} ended={ended}"));
+        }
+        let crashes = test_crash_reports();
+        Some(rate_limit && parsed && restricted && dead && isolated && reaped && watch && ended && crashes)
     };
     let errors = start_status(StartError::NoMemory) == syscall::NO_MEMORY
         && start_status(StartError::Elf(crate::elf::ElfError::BadMagic))

@@ -48,3 +48,6 @@ menu-not-installed = Inte installerad än
 # Full-screen indicator (ADR-0024, ADR-0033 section 8).
 window-fullscreen-leave = Helskärm: tryck F11 eller Esc för att lämna
 window-fullscreen-leave-f11 = Helskärm: tryck F11 för att lämna
+
+# En app kraschade (DOS-202): ett fel i programmet eller en panik. { $app } är dess namn i menyn.
+app-stopped-unexpectedly = { $app } avslutades oväntat

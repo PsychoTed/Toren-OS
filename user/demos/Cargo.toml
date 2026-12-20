@@ -13,5 +13,9 @@ path = "src/bin/hello.rs"
 name = "ticker"
 path = "src/bin/ticker.rs"
 
+[[bin]]
+name = "crash"
+path = "src/bin/crash.rs"
+
 [target.'cfg(target_os = "none")'.dependencies]
 libtoren = { path = "../libtoren" }

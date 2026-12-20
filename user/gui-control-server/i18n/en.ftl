@@ -49,3 +49,6 @@ menu-not-installed = Not installed yet
 # Full-screen indicator (ADR-0024, ADR-0033 section 8).
 window-fullscreen-leave = Full screen: press F11 or Esc to leave
 window-fullscreen-leave-f11 = Full screen: press F11 to leave
+
+# An app crashed (DOS-202): a fault, or a panic. { $app } is its menu label.
+app-stopped-unexpectedly = { $app } stopped unexpectedly

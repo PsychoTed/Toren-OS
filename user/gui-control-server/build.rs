@@ -83,10 +83,10 @@ mod bundle {
 /// The desktop's texts (CONTRIBUTING rule 6). The compositor has no heap,
 /// so the build script reads every `i18n/*.ftl` with toren-i18n (which also
 /// checks its syntax) and compiles the messages into a static table. Only
-/// plain messages are allowed here: the desktop passes no arguments yet.
+/// plain messages and the one argument `$app` are allowed here.
 mod texts {
     use std::{env, fmt::Write, fs, path::Path};
-    use toren_i18n::Bundle;
+    use toren_i18n::{Bundle, Value};
 
     /// Index order of `i18n::Language`.
     pub const LANGUAGES: [&str; 4] = ["en", "sv", "de", "fr"];
@@ -112,9 +112,16 @@ mod texts {
                         // A missing translation falls back to English;
                         // tools/check-i18n.py rejects it in CI anyway.
                         let source = if bundle.has(id) { bundle } else { &bundles[0] };
+                        // One argument exists: `$app`, an app's label
+                        // (DOS-202). It compiles to U+0001, which
+                        // `app_end::text` replaces at run time.
                         let mut text = String::new();
-                        source.format(id, &[], &mut text);
-                        assert!(!text.contains("{$"), "{id}: the desktop takes no arguments");
+                        source.format(id, &[("app", Value::Str("\u{1}"))], &mut text);
+                        assert!(!text.contains("{$"), "{id}: the desktop takes only $app");
+                        assert!(
+                            text.matches('\u{1}').count() <= 1,
+                            "{id}: $app more than once"
+                        );
                         text
                     })
                     .collect();

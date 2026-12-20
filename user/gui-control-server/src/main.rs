@@ -50,6 +50,9 @@ mod menu_tree;
 mod apps;
 
 #[cfg(any(target_os = "none", test))]
+mod app_end;
+
+#[cfg(any(target_os = "none", test))]
 mod i18n;
 
 #[cfg(any(target_os = "none", test))]
@@ -94,8 +97,8 @@ mod title;
 mod target {
     use super::compositor::{Client, Compositor, CopyResult, PixelTransport};
     use super::connections::{
-        ConnectionStatus, INPUT_READY, LAUNCH_READY, SessionError, THEME_READY, endpoint_bit,
-        finish_disconnect, finish_reply, receive_error, serve_connections,
+        APP_ENDED, ConnectionStatus, INPUT_READY, LAUNCH_READY, SessionError, THEME_READY,
+        endpoint_bit, finish_disconnect, finish_reply, receive_error, serve_connections,
     };
     use super::display::Display;
     use super::dock::Entry;
@@ -275,6 +278,8 @@ mod target {
                 launch_app: 0,
                 app_instances: 0,
                 launched: None,
+                watch: super::app_end::Watch::default(),
+                notice: None,
                 pointer: super::pointer::Route::default(),
                 state_requests: [None; 8],
                 indicator_until: None,
@@ -487,6 +492,11 @@ mod target {
                 } else {
                     pixels.expire_indicator()?
                 };
+                let notice_deadline = if trusted.get() {
+                    None
+                } else {
+                    pixels.expire_notice()?
+                };
                 let clock_deadline = if !trusted.get()
                     && let (Some(_), Some(managed)) =
                         (pixels.displays.first(), pixels.managed.as_mut())
@@ -511,6 +521,7 @@ mod target {
                             .chain(clock_deadline)
                             .chain(title_deadline)
                             .chain(indicator_deadline)
+                            .chain(notice_deadline)
                             .chain(
                                 pixels
                                     .managed
@@ -1002,7 +1013,9 @@ mod target {
                     if !trusted.get()
                         && let Some(slot) = slot
                     {
-                        let connection = result.and_then(|handle| {
+                        let mut process = None;
+                        let connection = result.and_then(|(handle, watch)| {
+                            process = watch;
                             let extent = pixels.managed.as_ref()?.layout.extent(slot);
                             let connection =
                                 Connection::with_extent(handle, slot as u64, extent).ok()?;
@@ -1027,6 +1040,18 @@ mod target {
                             slots[slot] = Some(connection);
                             if let Some(managed) = pixels.managed.as_deref_mut() {
                                 managed.launched = Some(slot);
+                                // Told when the app has ended (DOS-202). A
+                                // handle that cannot be bound is dropped:
+                                // only the notice is lost.
+                                if let Some(process) = process
+                                    && libtoren::process_bind(
+                                        process.handle(),
+                                        Some((notification, APP_ENDED)),
+                                    )
+                                    .is_ok()
+                                {
+                                    let _ = managed.watch.add(process, managed.launch_app as usize);
+                                }
                             }
                             bits |= bit;
                         } else {
@@ -1036,6 +1061,11 @@ mod target {
                             let _ = debug_write("gui-launcher: app start unavailable\n");
                         }
                     }
+                }
+                // In the secure attention view the notice is only kept: the
+                // repaint on leaving it shows it.
+                if bits & APP_ENDED != 0 {
+                    pixels.app_ended(!trusted.get())?;
                 }
                 // A new theme repaints everything once. In the secure
                 // attention view the repaint on leaving it applies the theme.
@@ -1134,7 +1164,7 @@ mod target {
                 Ok(if trusted.get() {
                     0
                 } else {
-                    bits & !(INPUT_READY | LAUNCH_READY | THEME_READY)
+                    bits & !(INPUT_READY | LAUNCH_READY | THEME_READY | APP_ENDED)
                 })
             },
             |connection, (compositor, pixels)| {
@@ -1475,6 +1505,36 @@ mod target {
         (Rect((screen_width - width) / 2, 8, width, 24), label)
     }
 
+    /// The "stopped unexpectedly" notice (DOS-202): top centre, below the
+    /// top bar, above the windows, in theme colours. Its text is kept, so
+    /// the notice does not change with the language while it shows.
+    struct Notice {
+        rect: Rect,
+        until: u64,
+        text: [u8; super::app_end::TEXT_MAX],
+        len: usize,
+    }
+
+    impl Notice {
+        fn new(app: &str, screen_width: u32, top: u32, now: u64) -> Self {
+            let mut text = [0; super::app_end::TEXT_MAX];
+            let template = super::i18n::text(super::app_end::MESSAGE);
+            let len = super::app_end::text(template, app, &mut text).len();
+            let chars = core::str::from_utf8(&text[..len]).map_or(0, |t| t.chars().count());
+            let width = (chars as u32 * 8 + 24).min(screen_width);
+            Self {
+                rect: Rect((screen_width - width) / 2, top + 8, width, 28),
+                until: now.saturating_add(super::app_end::NOTICE_NS),
+                text,
+                len,
+            }
+        }
+
+        fn text(&self) -> &str {
+            core::str::from_utf8(&self.text[..self.len]).unwrap_or("")
+        }
+    }
+
     fn state_key_bit(scancode: u16) -> Option<u8> {
         match scancode {
             0x57 => Some(F11_BIT),
@@ -1658,6 +1718,10 @@ mod target {
         /// Apps launched so far: names each running app to the powerbox
         /// (ADR-0037), never reused in a session.
         app_instances: u64,
+        /// Launched apps, to tell when one crashed (DOS-202).
+        watch: super::app_end::Watch<OwnedHandle>,
+        /// The "stopped unexpectedly" notice: its place, text and end.
+        notice: Option<Notice>,
         /// The slot of the last launched app, until its first frame.
         launched: Option<usize>,
         pointer: super::pointer::Route,
@@ -2066,6 +2130,11 @@ mod target {
                     display.fill_rect(x, y, w, h, TRUSTED.surface_raised)?;
                     display.text_in(x + 8, y + 4, w - 16, label, TRUSTED.text)?;
                 }
+                if let Some(notice) = managed.notice.as_ref() {
+                    let Rect(x, y, w, h) = notice.rect;
+                    display.fill_rect(x, y, w, h, palette().surface_raised)?;
+                    display.text_in(x + 12, y + 6, w - 24, notice.text(), palette().text)?;
+                }
                 if let Some(menu) = managed.menu.as_ref() {
                     let Rect(x, y, w, h) = managed.desktop.apps_rect();
                     if covered.is_none() && managed.desktop.shown(AppsId) {
@@ -2120,6 +2189,58 @@ mod target {
                 Some(rect) => self.repaint_managed(rect),
                 None => Ok(()),
             }
+        }
+
+        /// A watched app has ended: drop every ended app from the watch and,
+        /// if one crashed, show the notice (DOS-202). The newest crash
+        /// replaces an older notice.
+        fn app_ended(&mut self, paint: bool) -> Result<(), Error> {
+            let Some(managed) = self.managed.as_deref_mut() else {
+                return Ok(());
+            };
+            let crashed = managed
+                .watch
+                .collect(|process| libtoren::process_status(process.handle()));
+            let Some(app) = crashed.and_then(|index| super::apps::APPS.get(index)) else {
+                return Ok(());
+            };
+            let label = super::i18n::text(app.label);
+            let _ = debug_write("gui-desktop: app stopped unexpectedly: ");
+            let _ = debug_write(app.id);
+            let _ = debug_write("\n");
+            let width = managed.desktop.output().width;
+            let top = super::placement::TOP_ROW;
+            let old = managed
+                .notice
+                .replace(Notice::new(label, width, top, clock_get()?));
+            let new = managed.notice.as_ref().map(|n| n.rect);
+            if !paint {
+                return Ok(());
+            }
+            if let Some(old) = old {
+                self.repaint_managed(old.rect)?;
+            }
+            match new {
+                Some(rect) => self.repaint_managed(rect),
+                None => Ok(()),
+            }
+        }
+
+        /// Hide the notice once its time is up; until then, return when.
+        fn expire_notice(&mut self) -> Result<Option<u64>, Error> {
+            let Some(managed) = self.managed.as_deref_mut() else {
+                return Ok(None);
+            };
+            let Some(until) = managed.notice.as_ref().map(|n| n.until) else {
+                return Ok(None);
+            };
+            if clock_get()? < until {
+                return Ok(Some(until));
+            }
+            if let Some(notice) = managed.notice.take() {
+                self.repaint_managed(notice.rect)?;
+            }
+            Ok(None)
         }
 
         /// Hide the full-screen indicator once its time is up; until then,

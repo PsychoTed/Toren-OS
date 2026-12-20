@@ -549,7 +549,13 @@ pub fn reply(t: &Table, pending: &Pending, token: u64, data: Vec<u8>, send: &[u3
 }
 
 pub(crate) fn reply_with_kernel_grant(t: &Table, pending: &Pending, token: u64, grant: u32) -> Result<(), u64> {
-    reply_with(pending, token, Vec::new(), &[grant], || t.detach_kernel_grants(&[grant]))
+    reply_with_kernel_grants(t, pending, token, &[grant])
+}
+
+/// Answer with capabilities the kernel holds in `t` (not transferable
+/// ones included); they move only if the reply is delivered.
+pub(crate) fn reply_with_kernel_grants(t: &Table, pending: &Pending, token: u64, grants: &[u32]) -> Result<(), u64> {
+    reply_with(pending, token, Vec::new(), grants, || t.detach_kernel_grants(grants))
 }
 
 fn reply_with(

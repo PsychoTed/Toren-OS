@@ -177,12 +177,22 @@ pub fn start_module(module: &'static Module, args: &str, grants: &[Grant]) -> Re
 pub fn start_module_with_boot_modules(
     module: &'static Module, args: &str, grants: &[Grant], files: &[BootModuleGrant],
 ) -> Result<Arc<Process>, StartError> {
-    start_image(module.name.as_str(), module.bytes(), args, grants, files)
+    start_image(module.name.as_str(), module.bytes(), args, grants, files, None)
+}
+
+/// Start a module whose end status someone outside the kernel may read
+/// (DOS-202): `record` is set before its first thread runs, so it learns
+/// every end, also one within the first instruction.
+pub(crate) fn start_watched(
+    module: &'static Module, args: &str, grants: &[Grant], record: &spawn::ChildRecordRef,
+) -> Result<Arc<Process>, StartError> {
+    start_image(module.name.as_str(), module.bytes(), args, grants, &[], Some(record))
 }
 
 /// Start an ELF image (the self-test also feeds this damaged copies).
 fn start_image(
     name: &'static str, file: &[u8], args: &str, grants: &[Grant], files: &[BootModuleGrant],
+    record: Option<&spawn::ChildRecordRef>,
 ) -> Result<Arc<Process>, StartError> {
     let image = match elf::parse(file, process::STARTUP_ADDR) {
         None => return Err(StartError::NoMemory),
@@ -222,6 +232,9 @@ fn start_image(
         }
         let block = startup_block(args, &names).map_err(|_| SpawnError::NoMemory)?;
         let arg = process::map_startup(p, &block)?;
+        if let Some(record) = record {
+            p.set_child(record.clone());
+        }
         if grants.iter().any(|g| g.under.is_some() && g.name == DISPLAY_CAP) {
             crate::display::bind(p.id);
             // A full-screen staging frame on top of the usual limit, sized
@@ -620,10 +633,10 @@ pub fn start_session(compositor: Target, clients: &[Target], managed: bool) -> R
         // settings read access and the keyboard layout. This path starts
         // the clients its caller names, with no manifest to read.
         let result = if client.name() == session_launcher::TERMINAL {
-            session_launcher::start_terminal(m, crate::arch::keymap().code(), &[gui_grant, reconnect_grant])
+            session_launcher::start_terminal(m, crate::arch::keymap().code(), &[gui_grant, reconnect_grant], None)
         } else {
             let grants = session_launcher::GRANT_SETTINGS_READ | session_launcher::GRANT_KEYMAP;
-            session_launcher::start_app(m, grants, &[gui_grant, reconnect_grant])
+            session_launcher::start_app(m, grants, &[gui_grant, reconnect_grant], None)
         };
         match result {
             Ok(p) => {
@@ -887,7 +900,7 @@ pub fn test_elf_load() -> bool {
         let mut f = file.to_vec();
         let at = if matches!(name, "interp" | "dynamic" | "tls") { ph(other) } else { ph(load) };
         change(&mut f, phoff, at, ph(exec));
-        let got = start_image("elf-damaged", &f, "", &[], &[]);
+        let got = start_image("elf-damaged", &f, "", &[], &[], None);
         if !matches!(got, Err(StartError::Elf(e)) if e == want) {
             ok &= fail(name);
             crate::test::line(format_args!("elf_load {} got={:?}", name, got.map(|p| p.id)));
