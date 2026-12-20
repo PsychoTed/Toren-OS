@@ -4,6 +4,7 @@
 
 pub mod control;
 pub mod pick;
+pub mod powerbox;
 mod title;
 pub use pick::{ObjectKind, PickEnd, PickKind, PickRequest, PickTexts};
 pub use title::{MAX_TITLE_BYTES, Title};

@@ -418,6 +418,12 @@ impl<A: App> Ui<A> {
         &self.app
     }
 
+    /// The app, once its window is gone (a service that shows one window
+    /// after another reads the outcome from it).
+    pub fn into_app(self) -> A {
+        self.app
+    }
+
     /// The window title in the current language.
     pub fn title(&self) -> &str {
         &self.title
@@ -995,17 +1001,19 @@ impl<A: App> Ui<A> {
         });
         for (p, text) in self.placed.iter().zip(&self.texts) {
             let focused = self.focus.as_ref() == Some(&p.key);
-            let (role, disabled) = match &p.widget {
-                Widget::Label { role } => (*role, false),
-                Widget::Button { .. } => (SemanticRole::Button, !p.focusable()),
-                Widget::Canvas(_) => (SemanticRole::Canvas, false),
+            let (role, disabled, selected) = match &p.widget {
+                Widget::Label { role } => (*role, false, false),
+                Widget::Button { selected, .. } => {
+                    (SemanticRole::Button, !p.focusable(), *selected)
+                }
+                Widget::Canvas(_) => (SemanticRole::Canvas, false, false),
             };
             nodes.push(SemanticNode {
                 role,
                 name: text.clone(),
                 focused: focused && self.region.is_none(),
                 disabled,
-                selected: false,
+                selected,
                 bounds: p.rect,
             });
             if let Widget::Canvas(canvas) = &p.widget {

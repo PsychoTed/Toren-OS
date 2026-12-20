@@ -308,3 +308,35 @@ texts stay in the message buffer (`PickTexts::of`, `pick::chosen_name`),
 and `ClientMessage::encode_pick` / `CompositorMessage::encode_chosen`
 write them. The enums are copied through the compositor's call chain on
 its 16 KiB stack; inline names made them 270-400 bytes and overflowed it.
+
+### The powerbox link (protocol 7, ADR-0037 step 4)
+
+The compositor's private link to the `powerbox`, the trusted file dialog
+(`gui/proto/src/powerbox.rs`); no app speaks it. The kernel gives the
+compositor the receive side (`powerbox`) and the powerbox the send side
+(`compositor`). The powerbox calls, the compositor answers:
+
+| Op | Direction | Name | Payload |
+|----|-----------|------|---------|
+| 1 | Powerbox to compositor | NEXT | empty; held until there is a job or an exited app |
+| 2 | Powerbox to compositor | CHOSEN | serial u64, kind u64 (File 0, Folder 1), name; one capability (the granted object) |
+| 3 | Powerbox to compositor | END | serial u64, reason u64 (as PickEnded) |
+| 10 | Compositor to powerbox | JOB | serial u64, app u64, flags u64 (bits 0-31 the pick op 35-38, bit 32 read-write, bit 33 multiple), lengths u64, then the texts as in ops 35-38; one capability: a new window endpoint (send and grant) for the dialog |
+| 11 | Compositor to powerbox | APP_GONE | app u64: an app that exited; the powerbox removes its grants |
+| 20 | Compositor to powerbox | OK | empty |
+| 21 | Compositor to powerbox | FAILED | u64: Unknown 1 (no such open pick), Busy 2 (a FileChosen for it is already queued), Malformed 3 |
+
+The first call marks the powerbox as connected; before that, and after its
+link dies, an allowed pick answers Unavailable (open picks end with
+PickEnded Unavailable). The compositor creates the dialog's window
+endpoint itself and keeps only its receive side, so the window closes when
+the powerbox drops it. That window is trusted: its title bar keeps the
+trusted colours with an accent bar at its left, which no app can draw; it
+opens centred over the app's window, takes the focus, and is modal for it
+(focusing the app's window focuses the dialog). A pick that ends on the
+compositor's side (the app's window closed) takes the dialog window away;
+the powerbox sees it close and answers END Cancelled, which then gets
+FAILED Unknown. The results go to the app's window as FileChosen and
+PickEnded; while results of a pick wait unread, the window cannot start
+another (PickerBusy). One FileChosen per pick for now (`multiple` opens
+deliver the first file).

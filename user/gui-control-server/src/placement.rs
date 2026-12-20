@@ -147,6 +147,12 @@ pub struct Placement {
     /// `desktop.autohide` is `maximized`: a maximized window fills the
     /// output instead of the area between the component rows.
     autohide: bool,
+    /// `modal[child] = Some(parent)`: the child is a dialog for the parent
+    /// (the powerbox's file dialog, ADR-0037). It opens over the parent,
+    /// and whatever would raise or focus the parent raises the dialog
+    /// above it and focuses the dialog instead, so the parent gets no
+    /// input until the dialog closes.
+    modal: [Option<usize>; SLOTS],
 }
 
 impl Placement {
@@ -183,6 +189,7 @@ impl Placement {
             now: 0,
             title_press: None,
             autohide: false,
+            modal: [None; SLOTS],
         })
     }
 
@@ -452,18 +459,59 @@ impl Placement {
     pub fn open(&mut self, slot: usize) {
         if self.windows[slot].is_none() {
             let offset = 16 + slot as u32 * 24;
+            // A dialog opens centred over its parent's content.
+            let over = self.modal[slot].and_then(|parent| {
+                let Point(x, y) = self.origin(parent)?;
+                let Point(width, height) = self.extent(parent);
+                let Point(own_width, own_height) = self.extent(slot);
+                let bar = self.title_height(parent);
+                Some(Point(
+                    x + width.saturating_sub(own_width) / 2,
+                    y + bar + height.saturating_sub(own_height + TITLE) / 2,
+                ))
+            });
             self.windows[slot] = Some(Window {
-                origin: self.clamp(slot, Point(offset, TOP_ROW + offset)),
+                origin: self.clamp(slot, over.unwrap_or(Point(offset, TOP_ROW + offset))),
                 minimized: false,
                 state: WindowState::Normal,
                 restore: None,
                 pending: None,
             });
+            if self.modal[slot].is_some() {
+                self.raise(slot);
+            }
         }
+    }
+
+    /// Make `child` a modal dialog for `parent`, before it opens; `None`
+    /// ends that. A dialog cannot have a dialog of its own.
+    pub fn set_modal(&mut self, child: usize, parent: Option<usize>) {
+        if child < SLOTS
+            && parent.is_none_or(|p| p < SLOTS && p != child && self.modal[p].is_none())
+        {
+            self.modal[child] = parent;
+        }
+    }
+
+    /// The dialog open for `parent`, if any.
+    pub fn dialog_of(&self, parent: usize) -> Option<usize> {
+        (0..SLOTS).find(|&child| self.modal[child] == Some(parent) && self.windows[child].is_some())
     }
 
     pub fn remove(&mut self, slot: usize) {
         self.windows[slot] = None;
+        // A closed dialog gives the focus back to its parent.
+        if let Some(parent) = self.modal[slot].take()
+            && self.focus == Some(slot)
+            && self.windows[parent].is_some_and(|w| !w.minimized)
+        {
+            self.raise(parent);
+        }
+        for child in &mut self.modal {
+            if *child == Some(slot) {
+                *child = None;
+            }
+        }
         self.limits[slot] = self.default;
         if self.resizing.is_some_and(|drag| drag.slot == slot) {
             self.resizing = None;
@@ -875,16 +923,66 @@ impl Placement {
     }
 
     fn raise(&mut self, slot: usize) {
-        if let Some(index) = self.order.iter().position(|&id| id == slot) {
-            self.order[index..].rotate_left(1);
+        let mut top = |slot: usize| {
+            if let Some(index) = self.order.iter().position(|&id| id == slot) {
+                self.order[index..].rotate_left(1);
+            }
+        };
+        top(slot);
+        // A parent comes up with its dialog on top, and the dialog keeps
+        // the focus.
+        let target = self.dialog_of(slot).unwrap_or(slot);
+        if target != slot {
+            if let Some(window) = &mut self.windows[target] {
+                window.minimized = false;
+            }
+            if let Some(index) = self.order.iter().position(|&id| id == target) {
+                self.order[index..].rotate_left(1);
+            }
         }
-        self.focus = Some(slot);
+        self.focus = Some(target);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_modal_dialog_opens_over_its_parent_and_keeps_the_focus() {
+        let mut desktop = Placement::new(1280, 800, 3).unwrap();
+        desktop.open(0);
+        desktop.open(1);
+        desktop.focus_window(0);
+        desktop.set_modal(2, Some(0));
+        // A dialog cannot be a parent, nor its own.
+        desktop.set_modal(1, Some(2));
+        desktop.set_modal(0, Some(0));
+        assert_eq!(desktop.dialog_of(2), None);
+        desktop.open(2);
+        assert_eq!(desktop.focus(), Some(2));
+        assert_eq!(desktop.dialog_of(0), Some(2));
+        let (Point(px, py), Point(dx, dy)) =
+            (desktop.origin(0).unwrap(), desktop.origin(2).unwrap());
+        assert!(dx >= px && dy >= py, "dialog over its parent");
+        // Focusing the other window works; going back to the parent
+        // raises the dialog above it and focuses the dialog.
+        desktop.focus_window(1);
+        assert_eq!(desktop.focus(), Some(1));
+        desktop.focus_window(0);
+        assert_eq!(desktop.focus(), Some(2));
+        let order = desktop.order();
+        assert_eq!(&order[SLOTS - 2..], &[0, 2]);
+        desktop.switch_window();
+        assert_ne!(desktop.focus(), Some(0));
+        // The dialog closes: the parent gets the focus back.
+        desktop.focus_window(0);
+        desktop.remove(2);
+        assert_eq!(desktop.focus(), Some(0));
+        assert_eq!(desktop.dialog_of(0), None);
+        desktop.focus_window(0);
+        assert_eq!(desktop.focus(), Some(0));
+    }
 
     #[test]
     fn only_the_focused_content_is_under_the_pointer_and_never_mid_drag() {

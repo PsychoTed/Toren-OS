@@ -615,6 +615,14 @@ thread or stack table gives `WOULD_BLOCK`. A missing supervisor closes the recei
 the supervisor drops its receive side and the terminal observes `PEER_DEAD`.
 Window focus remains under the compositor's existing user-action rule.
 
+**The file dialog (ADR-0037).** When the image has the boot module `powerbox`, every start of
+an empty managed session's compositor (and every restart) also starts a `powerbox` process and links
+the two by a new private endpoint: the compositor gets its RECEIVE side as `powerbox`, the
+powerbox its SEND and GRANT side as `compositor` (GUI repository `gui/proto`, protocol 7). The
+powerbox also gets the unbadged, non-transferable `tfs-powerbox` sender (when the file service
+starts) and `settings-read`. No app gets either. A powerbox from an earlier compositor sees its
+link die and exits; without the file service it is not started and picks answer `Unavailable`.
+
 This is a temporary kernel session service pending the user-space supervisor
 (ADR-0030); the request format is meant to outlive it (ADR-0036). An empty managed session gets one compositor
 restart on exit status 2. After 60 seconds of uninterrupted compositor uptime,

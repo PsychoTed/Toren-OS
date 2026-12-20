@@ -56,30 +56,57 @@ pub fn run<A: App + 'static>(
     app: A,
     translations: &'static [(&'static str, &'static str)],
 ) -> u32 {
-    let fail = |why: &str| {
-        let _ = libtoren::debug_write(program);
-        let _ = libtoren::debug_write(": FAIL ");
-        let _ = libtoren::debug_write(why);
-        let _ = libtoren::debug_write("\n");
-        1
-    };
-    if crate::heap::init().is_err() {
-        return fail("no memory for the heap");
-    }
     let Some(gui) = start.capability("gui") else {
-        return fail("missing capabilities");
+        return fail(program, "missing capabilities");
     };
-    let caps = Caps {
-        gui,
-        recovery: start.capability("gui-reconnect").map(Endpoint),
-        settings: start.capability("settings-read"),
-        // The kernel passes the keyboard layout as the argument, as to the
-        // terminal.
-        keyboard: Layout::from_name(start.args()).unwrap_or_default(),
-    };
-    let main = move || match window(caps, program, app, translations) {
-        Ok(()) => 0,
-        Err(why) => fail(why),
+    let recovery = start.capability("gui-reconnect").map(Endpoint);
+    serve(start, program, translations, move |host| {
+        match host.window(OwnedHandle::from_received(gui), recovery, app) {
+            Ok(_) => 0,
+            Err(why) => fail(program, why),
+        }
+    })
+}
+
+fn fail(program: &str, why: &str) -> u32 {
+    let _ = libtoren::debug_write(program);
+    let _ = libtoren::debug_write(": FAIL ");
+    let _ = libtoren::debug_write(why);
+    let _ = libtoren::debug_write("\n");
+    1
+}
+
+/// A system service that shows toolkit windows one after another on
+/// window endpoints it is handed (the `powerbox`, ADR-0037): sets up the
+/// heap, the UI thread and the settings watcher like [`run`], then runs
+/// `main` on the UI thread with a [`Host`]; its result is the exit code.
+pub fn serve(
+    start: Startup<'_>,
+    program: &'static str,
+    translations: &'static [(&'static str, &'static str)],
+    main: impl FnOnce(Host) -> u32 + 'static,
+) -> u32 {
+    if crate::heap::init().is_err() {
+        return fail(program, "no memory for the heap");
+    }
+    let settings = start.capability("settings-read");
+    // The kernel passes the keyboard layout as the argument, as to the
+    // terminal.
+    let keyboard = Layout::from_name(start.args()).unwrap_or_default();
+    let main = move || {
+        let Ok(wake) = Notification::create() else {
+            return fail(program, "no notification");
+        };
+        let notify = Notification(wake.handle());
+        crate::settings::start(settings, notify, program);
+        let code = main(Host {
+            program,
+            translations,
+            keyboard,
+            notify,
+        });
+        drop(wake);
+        code
     };
     // SAFETY: the UI thread does not exist yet.
     unsafe { *MAIN.0.get() = Some(Box::new(main)) };
@@ -96,10 +123,39 @@ pub fn run<A: App + 'static>(
         })
     };
     if started.is_err() {
-        return fail("no UI thread");
+        return fail(program, "no UI thread");
     }
     // The UI thread ends the process with its exit code.
     libtoren::thread_exit()
+}
+
+/// What a toolkit program needs to open windows, on its UI thread.
+pub struct Host {
+    program: &'static str,
+    translations: &'static [(&'static str, &'static str)],
+    keyboard: Layout,
+    notify: Notification,
+}
+
+impl Host {
+    /// The language the user selected (a tag such as `en`), for texts the
+    /// service builds outside a window.
+    pub fn language(&self) -> &'static str {
+        crate::settings::language()
+    }
+
+    /// Run `app` in a window on `gui` until the user or the app closes it,
+    /// or the compositor ends the session, and give the app back.
+    /// `recovery` reconnects after a compositor restart; without one a lost
+    /// compositor ends the window like a close.
+    pub fn window<A: App>(
+        &self,
+        gui: OwnedHandle,
+        recovery: Option<Endpoint>,
+        app: A,
+    ) -> Result<A, &'static str> {
+        window(self, gui, recovery, app)
+    }
 }
 
 core::arch::global_asm!(
@@ -121,27 +177,16 @@ extern "C" fn ui_main(_: u64) -> ! {
     libtoren::exit(code)
 }
 
-/// The capabilities and settings from the process start.
-struct Caps {
-    gui: Handle,
-    recovery: Option<Endpoint>,
-    settings: Option<Handle>,
-    keyboard: Layout,
-}
-
 fn window<A: App>(
-    caps: Caps,
-    program: &'static str,
+    host: &Host,
+    mut gui: OwnedHandle,
+    recovery: Option<Endpoint>,
     app: A,
-    translations: &[(&str, &str)],
-) -> Result<(), &'static str> {
-    let wake = Notification::create().map_err(|_| "no notification")?;
-    let notify = Notification(wake.handle());
-    crate::settings::start(caps.settings, notify, program);
+) -> Result<A, &'static str> {
     let environment = Environment {
         language: crate::settings::language(),
-        translations,
-        keyboard: caps.keyboard,
+        translations: host.translations,
+        keyboard: host.keyboard,
         palette: crate::settings::palette(),
         fonts: Vec::new(),
     };
@@ -155,20 +200,19 @@ fn window<A: App>(
     )
     .map_err(|_| "invalid translations")?;
     let mut state = State {
-        program,
-        notify,
+        program: host.program,
+        notify: host.notify,
         selected: crate::settings::selected(),
         frames: 0,
         #[cfg(feature = "test-trace")]
         traced: String::new(),
     };
-    let mut gui = OwnedHandle::from_received(caps.gui);
-    let result = loop {
+    loop {
         match session(Endpoint(gui.handle()), &mut ui, &mut state) {
-            Ok(()) => break Ok(()),
+            Ok(()) => break,
             Err(Error::PeerDead) => {
-                let Some(endpoint) = caps.recovery else {
-                    break Ok(());
+                let Some(endpoint) = recovery else {
+                    break;
                 };
                 match reconnect(endpoint) {
                     Ok(Some(new_gui)) => {
@@ -177,15 +221,14 @@ fn window<A: App>(
                         ui.key(0, false);
                         ui.pointer(0, 0, Pointer::Leave);
                     }
-                    Ok(None) => break Ok(()),
-                    Err(e) => break Err(e),
+                    Ok(None) => break,
+                    Err(e) => return Err(e),
                 }
             }
-            Err(_) => break Err("window session failed"),
+            Err(_) => return Err("window session failed"),
         }
-    };
-    drop(wake);
-    result
+    }
+    Ok(ui.into_app())
 }
 
 /// What outlives one connection to the compositor.
