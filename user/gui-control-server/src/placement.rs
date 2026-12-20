@@ -13,8 +13,9 @@ pub const TASK: u32 = 72;
 pub const WIDTH: u32 = 192;
 pub const HEIGHT: u32 = 80;
 /// The largest window buffer, in bytes: one pixel arena of the shared
-/// mapping window (gui-control-pixels.rs).
-pub const MAX_WINDOW_BYTES: u32 = 16 << 20;
+/// mapping window (gui-control-pixels.rs), the kernel's largest memory
+/// object: a whole 4K screen fits (GUI-123).
+pub const MAX_WINDOW_BYTES: u32 = 48 << 20;
 /// The smallest window content: room for the title-bar controls.
 const FLOOR: Point = Point(64, 16);
 const SLOTS: usize = 8;
@@ -1566,8 +1567,24 @@ mod tests {
                 extent: Point(1024, 768)
             })
         );
+        // A 4K output fits one buffer: full screen and maximize work
+        // (GUI-123).
+        for (width, height) in [(3840, 2160), (4096, 2160)] {
+            let mut uhd = Placement::with_extent(width, height, 2, Point(640, 400)).unwrap();
+            uhd.set_limits(0, uhd.fit(SizeSpec::DEFAULT));
+            uhd.open(0);
+            assert_eq!(
+                uhd.state_frame(0, WindowState::Fullscreen),
+                Some(Frame {
+                    origin: Point(0, 0),
+                    extent: Point(width, height)
+                })
+            );
+            let maximized = uhd.state_frame(0, WindowState::Maximized).unwrap();
+            assert_eq!(maximized.extent.0, width);
+        }
         // An output too large for one buffer cannot go full screen.
-        let mut huge = Placement::with_extent(4096, 2160, 2, Point(640, 400)).unwrap();
+        let mut huge = Placement::with_extent(5120, 2880, 2, Point(640, 400)).unwrap();
         huge.set_limits(0, huge.fit(SizeSpec::DEFAULT));
         huge.open(0);
         assert_eq!(huge.state_frame(0, WindowState::Fullscreen), None);

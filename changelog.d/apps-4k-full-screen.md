@@ -1,0 +1,7 @@
+### Apps: maximize and full screen on a 4K screen (GUI-123)
+
+- At 3840x2160 the compositor refused maximize and F11 without a word: every window buffer was capped at 16 MiB (one memory object), and a full-screen 4K window needs 33 MB. Kernel ABI 0.42: a memory object (`mem_create`) may be 48 MiB, a whole 4K screen (3840 or 4096 x 2160).
+- Less memory per window first: the toolkit paints a canvas straight into the window frame (tiny-skia into the frame rows, masked to the canvas, text clipped to it) instead of a buffer of its own, and `toren-app` paints the frame straight into the shared buffer instead of a heap frame plus a byte-by-byte copy. That keeps 66 MB off the heap of a maximized 4K game.
+- Page quotas follow the screen, as an interim rule until a later ADR replaces fixed per-process limits: every process gets 64 MiB plus one 4-byte-per-pixel frame of the real screen (an app holds its window buffer and the next one while it resizes), and the program given the screen three frames (its composition frame, a maximized window's copy and its staged next frame). 1080p: +8 MB and +24 MB; 4K: +33 MB and +99 MB.
+- New address layout for the buffers: the two pixel arenas (`user/gui-control-pixels.rs`) at 0x5000_0000, 48 MiB each; the compositor's window store at 0x6000_0000, nine 48 MiB spans, mapped in 16 MiB steps.
+- CI: `apps/check-halo-deal.py --4k` boots an ISO whose entry asks Limine for 3840x2160, puts Halo Deal in full screen, back, and maximizes it. 5K and larger screens still cannot go full screen (one buffer is at most 48 MiB).

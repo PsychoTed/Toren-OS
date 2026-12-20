@@ -41,8 +41,10 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-/// At most this many pages per object (16 MiB, like `mem_map`).
-pub const MAX_OBJECT_PAGES: u64 = 4096;
+/// At most this many pages per object (48 MiB): a window buffer of a whole
+/// 4K screen, 3840 x 2160 or 4096 x 2160 at 4 bytes a pixel (GUI-123).
+/// Larger than one `mem_map` (16 MiB).
+pub const MAX_OBJECT_PAGES: u64 = 12 * 1024;
 
 /// At most this many mappings of one object at a time (all spaces).
 pub const MAX_MAPPINGS: usize = 64;

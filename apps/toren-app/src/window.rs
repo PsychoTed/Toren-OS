@@ -13,7 +13,6 @@ extern crate alloc;
 use crate::pixels::{MAX_LENGTH, Pixels};
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::time::Duration;
@@ -426,19 +425,23 @@ impl Surface {
         ui.resize(self.size());
     }
 
-    /// Paint the whole window and copy it into the shared buffer.
+    /// Paint the whole window straight into the shared buffer (GUI-123:
+    /// no window-sized frame on the heap).
     fn draw<A: App>(&mut self, ui: &mut Ui<A>) -> Result<(), Error> {
         let size = self.size();
         self.fit(ui);
-        let mut frame = vec![[0u8; 4]; size.width * size.height];
-        ui.paint(&mut frame);
-        for pixel in &mut frame {
+        let pixels = self.pixels.as_mut().ok_or(Error::InvalidArgument)?;
+        // SAFETY: `allocate` created the object; the compositor only gets
+        // READ | MAP (`register`), so nothing else writes it.
+        let frame = unsafe { pixels.pixels_mut() }?;
+        if frame.len() != size.width * size.height {
+            return Err(Error::InvalidArgument);
+        }
+        ui.paint(frame);
+        for pixel in frame.iter_mut() {
             *pixel = crate::bgr0(*pixel);
         }
-        self.pixels
-            .as_mut()
-            .ok_or(Error::InvalidArgument)?
-            .upload(frame.as_flattened())
+        Ok(())
     }
 }
 
