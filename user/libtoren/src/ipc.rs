@@ -143,7 +143,14 @@ impl Endpoint {
     pub fn mint(self, rights: u32, flags: u32, badge: u64) -> Result<OwnedHandle, Error> {
         OwnedHandle::from_result(call(
             46,
-            [self.0.raw().into(), rights.into(), flags.into(), badge, 0, 0],
+            [
+                self.0.raw().into(),
+                rights.into(),
+                flags.into(),
+                badge,
+                0,
+                0,
+            ],
         ))
     }
 
