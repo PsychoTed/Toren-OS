@@ -224,6 +224,11 @@ fn start_image(
         let arg = process::map_startup(p, &block)?;
         if grants.iter().any(|g| g.under.is_some() && g.name == DISPLAY_CAP) {
             crate::display::bind(p.id);
+            // A full-screen staging frame on top of the usual limit, sized
+            // from the real screen (GUI-097: 33 MB at 4K, 133 MB at 8K),
+            // so the room left for windows is the same at any resolution.
+            // Set before the program runs.
+            p.raise_page_limit(process::MAX_PAGES_PER_PROCESS.saturating_add(crate::display::frame_pages()));
         }
         // A program given a terminal window's console writes there.
         for grant in grants {

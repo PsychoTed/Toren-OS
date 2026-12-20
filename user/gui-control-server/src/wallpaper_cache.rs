@@ -2,7 +2,8 @@
 
 use crate::{
     display::Display,
-    wallpaper::{Anchor, Theme, compose, from_decoded},
+    rect::Rect,
+    wallpaper::{Anchor, Plan, Theme, from_decoded},
 };
 use libtoren::{Error, Handle, OwnedHandle, mem_map, mem_map_object, mem_unmap};
 
@@ -10,15 +11,19 @@ const OVERLAY: (Anchor, u32) = include!(concat!(env!("OUT_DIR"), "/wallpaper.rs"
 const DECODED: u64 = 0x2800_0000;
 const DECODED_BYTES: u64 = 8 << 20;
 const PAGE: u64 = 4096;
-const CHUNK: u64 = 4096 * PAGE;
-// Private to the display thread. Above the framebuffer and launcher stack.
+// Private to the display thread. Above the framebuffer and launcher stack,
+// below the decoded pixels: the column tables and one row of pixels.
 const BASE: u64 = 0x2400_0000;
-const LIMIT: u64 = 3 * CHUNK;
+const LIMIT: u64 = DECODED - BASE;
 
+/// The decoded wallpaper, kept mapped, and where it lands on screen. It is
+/// scaled while painting, into the damaged rows only: no full-screen copy
+/// (GUI-097), so its memory does not grow with the screen (a few bytes per
+/// column).
 #[derive(Default)]
 pub struct Cache {
-    width: u32,
-    height: u32,
+    decoded: Option<Decoded>,
+    plan: Option<Plan>,
     mapped: u64,
 }
 
@@ -30,72 +35,90 @@ impl Cache {
         height: u32,
         visible: u32,
     ) -> Result<(), Error> {
-        let decoded = Decoded::map(handle)?;
-        let (anchor, scale) = OVERLAY;
-        let theme = from_decoded(decoded.bytes(), anchor, scale).ok_or(Error::InvalidArgument)?;
-        self.prepare(&theme, width, height, visible)
-    }
-
-    fn prepare(
-        &mut self,
-        theme: &Theme<'_>,
-        width: u32,
-        height: u32,
-        visible: u32,
-    ) -> Result<(), Error> {
-        if (self.width, self.height) == (width, height) {
-            return Ok(());
-        }
         self.clear();
-        let length = u64::from(width)
-            .checked_mul(u64::from(height))
-            .and_then(|pixels| pixels.checked_mul(4))
-            .filter(|length| *length != 0 && *length <= LIMIT)
-            .ok_or(Error::NoMemory)?;
-        let total = length.div_ceil(PAGE) * PAGE;
-        while self.mapped < total {
-            let size = CHUNK.min(total - self.mapped);
-            // SAFETY: This is the unmapped suffix of the cache's exclusive arena.
-            if let Err(error) = unsafe { mem_map(BASE + self.mapped, size, 1) } {
-                self.clear();
-                return Err(error);
-            }
-            self.mapped += size;
+        let decoded = Decoded::map(handle)?;
+        let theme = Self::theme(&decoded).ok_or(Error::InvalidArgument)?;
+        if width == 0 || height == 0 {
+            return Err(Error::InvalidArgument);
         }
-        // SAFETY: The anonymous mappings cover every byte of the frame
-        // in one contiguous virtual range and only this thread accesses it.
-        let pixels = unsafe { core::slice::from_raw_parts_mut(BASE as *mut u8, length as usize) };
-        compose(theme, width, height, visible, pixels);
-        self.width = width;
-        self.height = height;
+        let plan = Plan::new(&theme, width, height, visible);
+        // Columns, overlay columns, then one row of BGRA pixels.
+        let length = (u64::from(width) * 2 + u64::from(plan.overlay_width())) * 4;
+        let total = length.div_ceil(PAGE) * PAGE;
+        if total > LIMIT {
+            return Err(Error::NoMemory);
+        }
+        // SAFETY: This is the cache's exclusive arena, unmapped here.
+        unsafe { mem_map(BASE, total, 1) }?;
+        self.mapped = total;
+        let (columns, overlay, _) = self.tables(&plan);
+        plan.columns(&theme, columns, overlay);
+        self.decoded = Some(decoded);
+        self.plan = Some(plan);
         Ok(())
     }
 
+    fn theme(decoded: &Decoded) -> Option<Theme<'_>> {
+        let (anchor, scale) = OVERLAY;
+        from_decoded(decoded.bytes(), anchor, scale)
+    }
+
+    /// The column tables and the row buffer inside the mapped arena.
+    #[allow(clippy::mut_from_ref)]
+    fn tables(&self, plan: &Plan) -> (&mut [u32], &mut [u32], &mut [u8]) {
+        let width = plan.width as usize;
+        let overlay = plan.overlay_width() as usize;
+        // SAFETY: `load` mapped `(2 * width + overlay) * 4` bytes at BASE;
+        // only the display thread uses them, one paint or load at a time,
+        // and the three slices are disjoint.
+        unsafe {
+            let columns = core::slice::from_raw_parts_mut(BASE as *mut u32, width);
+            let layer = core::slice::from_raw_parts_mut((BASE as *mut u32).add(width), overlay);
+            let row = core::slice::from_raw_parts_mut(
+                (BASE as *mut u8).add((width + overlay) * 4),
+                width * 4,
+            );
+            (columns, layer, row)
+        }
+    }
+
     pub fn paint(&self, display: &Display, rows: u32) -> Result<bool, Error> {
-        // `rows` is logical; the cached frame is physical.
+        // `rows` is logical; the plan and the clip are physical.
+        let (Some(decoded), Some(plan)) = (&self.decoded, &self.plan) else {
+            return Ok(false);
+        };
         let output = display.physical_output();
-        if self.mapped == 0 || (self.width, self.height) != (output.width, output.height) {
+        if (plan.width, plan.height) != (output.width, output.height) {
             return Ok(false);
         }
-        let rows = display.physical_rows(rows);
-        let length = self.width as usize * rows.min(self.height) as usize * 4;
-        // SAFETY: A prepared cache owns the full mapped frame until dropped
-        // or reconfigured; the shared borrow prevents either while blitting.
-        let pixels = unsafe { core::slice::from_raw_parts(BASE as *const u8, length) };
-        display.present_at(0, 0, self.width, pixels)?;
+        let Some(theme) = Self::theme(decoded) else {
+            return Ok(false);
+        };
+        let rows = display.physical_rows(rows).min(plan.height);
+        let Some(Rect(x, y, width, height)) = display
+            .physical_clip()
+            .intersect(Rect(0, 0, plan.width, rows))
+        else {
+            return Ok(true);
+        };
+        let (columns, overlay, row) = self.tables(plan);
+        let row = &mut row[..width as usize * 4];
+        for line in y..y + height {
+            plan.compose_span(&theme, columns, overlay, line, x, row);
+            display.present_physical(x, line, row)?;
+        }
         Ok(true)
     }
 
     fn clear(&mut self) {
-        while self.mapped != 0 {
-            let length = (self.mapped - 1) % CHUNK + 1;
-            self.mapped -= length;
-            // SAFETY: No references survive prepare/paint and this is an
-            // existing anonymous mapping within the private arena.
-            let _ = unsafe { mem_unmap(BASE + self.mapped, length) };
+        if self.mapped != 0 {
+            // SAFETY: No references survive load/paint and this is the
+            // existing anonymous mapping of the private arena.
+            let _ = unsafe { mem_unmap(BASE, self.mapped) };
+            self.mapped = 0;
         }
-        self.width = 0;
-        self.height = 0;
+        self.plan = None;
+        self.decoded = None;
     }
 }
 
