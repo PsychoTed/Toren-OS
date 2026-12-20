@@ -135,6 +135,18 @@ impl Endpoint {
         message.accept(&desc)
     }
 
+    /// A send capability on this endpoint carrying `badge` (not 0), which
+    /// the server reads back with [`ReplyToken::badge`] for every call made
+    /// through it or anything derived from it (ABI 0.39, ADR-0037). Needs
+    /// `RECEIVE` on an unbadged capability; `rights` may not include
+    /// `RECEIVE`.
+    pub fn mint(self, rights: u32, flags: u32, badge: u64) -> Result<OwnedHandle, Error> {
+        OwnedHandle::from_result(call(
+            46,
+            [self.0.raw().into(), rights.into(), flags.into(), badge, 0, 0],
+        ))
+    }
+
     /// Raise notification bits when a call is queued or the last sender
     /// leaves. Passing None clears the binding (ABI 0.11).
     pub fn bind(self, binding: Option<(Notification, u64)>) -> Result<(), Error> {
@@ -184,6 +196,15 @@ pub struct ReplyToken {
 impl ReplyToken {
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// The badge of the capability this call came through, 0 for an
+    /// unbadged one (ABI 0.39, ADR-0037). Only before replying.
+    pub fn badge(&self) -> Result<u64, Error> {
+        if self.used {
+            return Err(Error::InvalidArgument);
+        }
+        call(47, [self.id, 0, 0, 0, 0, 0])
     }
 
     pub fn reply(&mut self, mut message: Message<'_>) -> Result<(), Error> {
