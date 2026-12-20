@@ -114,9 +114,11 @@ extern "C" fn worker_main(arg: u64) -> ! {
 }
 
 fn request(launcher: Endpoint, index: u32) -> Result<OwnedHandle, Error> {
-    let mut storage = index.to_le_bytes();
+    // The app's module name and the grants its manifest asks for (ADR-0036).
+    let mut storage = [0; 28];
+    let len = crate::apps::request(index as usize, &mut storage).ok_or(Error::InvalidArgument)?;
     let mut message = Message::new(&mut storage)?;
-    message.set_len(4)?;
+    message.set_len(len)?;
     launcher.call(
         &mut message,
         Deadline::At(clock_get()?.saturating_add(CALL_NS)),

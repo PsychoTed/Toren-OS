@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Temporary launcher service for an empty managed session. Its private IPC
-//! endpoint carries only an index into a kernel-owned app list.
+//! endpoint carries a boot module's name and the narrow grants its app
+//! manifest asks for (ADR-0036); the kernel never reads the manifest.
 
 use super::{Grant, Module, SESSION_GUI_CAP, StartError, launch_display, start_module};
 use crate::cap::{Endpoint, Object, Table, rights};
@@ -13,11 +14,14 @@ use alloc::sync::{Arc, Weak};
 const CAP: &str = "session-launcher";
 /// The terminal window module: it runs the same shell as the screen.
 pub(super) const TERMINAL: &str = "terminal";
-/// Apps on the toolkit (ADR-0033): a window, the keyboard layout as their
-/// argument and read access to settings (theme, language), nothing else.
-pub(super) const TOOLKIT_APPS: [&str; 1] = ["calculator"];
-/// The launcher's app list; the compositor sends an index into it.
-const APPS: [&str; 2] = [TERMINAL, "calculator"];
+/// Grants an app manifest may ask for besides its window (ADR-0036): read
+/// access to settings (theme, language) and the keyboard layout as the
+/// argument. The set is closed: a new grant kind is a kernel change.
+pub(super) const GRANT_SETTINGS_READ: u32 = 1 << 0;
+pub(super) const GRANT_KEYMAP: u32 = 1 << 1;
+const GRANTS: u32 = GRANT_SETTINGS_READ | GRANT_KEYMAP;
+/// The longest module name a request may carry (a startup block name).
+const NAME_MAX: usize = 24;
 /// Apps from the launcher that may run at once (ADR-0033 section 8). Each
 /// gets its own window slot in the compositor, which has eight.
 const MAX_ACTIVE: usize = 4;
@@ -47,13 +51,27 @@ struct Admission {
     next: u64,
 }
 
+/// A launch request (docs/ABI.md, "Session launcher"): a little-endian
+/// `u32` of grant bits, then the module name. The terminal takes no bits:
+/// its grants are its own.
+fn parse(data: &[u8]) -> Result<(&str, u32), u64> {
+    let (bits, name) = data.split_first_chunk::<4>().ok_or(syscall::INVALID_ARGUMENT)?;
+    let grants = u32::from_le_bytes(*bits);
+    let valid = (1..=NAME_MAX).contains(&name.len())
+        && name.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-');
+    let name = core::str::from_utf8(name).ok().filter(|_| valid).ok_or(syscall::INVALID_ARGUMENT)?;
+    if grants & !GRANTS != 0 || (name == TERMINAL && grants != 0) {
+        return Err(syscall::INVALID_ARGUMENT);
+    }
+    Ok((name, grants))
+}
+
 impl Admission {
-    /// The app for a request, when the interval since the last launch has
-    /// passed and fewer than [`MAX_ACTIVE`] launched apps still run.
-    fn request(&mut self, data: &[u8], now: u64) -> Result<&'static str, u64> {
-        let bytes = data.try_into().map_err(|_| syscall::INVALID_ARGUMENT)?;
-        let index = u32::from_le_bytes(bytes) as usize;
-        let app = *APPS.get(index).ok_or(syscall::INVALID_ARGUMENT)?;
+    /// The app for a request (its name and grant bits), when the interval
+    /// since the last launch has passed and fewer than [`MAX_ACTIVE`]
+    /// launched apps still run. The module is looked up by the caller.
+    fn request<'a>(&mut self, data: &'a [u8], now: u64) -> Result<(&'a str, u32), u64> {
+        let app = parse(data)?;
         for entry in &mut self.active {
             if !entry.as_ref().and_then(Weak::upgrade).is_some_and(|p| p.threads() != 0) {
                 *entry = None;
@@ -164,7 +182,7 @@ fn launcher_grant(object: Object) -> Grant<'static> {
 fn serve(table: &Table, receiver: u32, admission: &mut Admission, stopping: &dyn Fn() -> bool) {
     let pending = Pending::new();
     let deadline = Deadline::from_ns(u64::MAX);
-    while let Ok(request) = ipc::recv(table, &pending, receiver, 4, deadline, stopping) {
+    while let Ok(request) = ipc::recv(table, &pending, receiver, 4 + NAME_MAX, deadline, stopping) {
         if stopping() {
             ipc::abort(&pending, request.token);
             break;
@@ -189,10 +207,12 @@ fn launch(
         }
         return Err(syscall::INVALID_ARGUMENT);
     }
-    let app = admission.request(&request.data, arch::monotonic_ns())?;
+    // A name that is no boot module is refused before it counts as a start.
+    let (app, _) = parse(&request.data)?;
     let Some(super::Target::Module(module)) = super::find_any(app) else {
         return Err(syscall::NOT_SUPPORTED);
     };
+    let (app, grants) = admission.request(&request.data, arch::monotonic_ns())?;
     let (object, gui_receiver) = endpoint(table).map_err(|_| syscall::NO_MEMORY)?;
     let gui = Grant {
         name: SESSION_GUI_CAP,
@@ -204,7 +224,7 @@ fn launch(
     let started = if app == TERMINAL {
         start_terminal(module, arch::keymap().code(), &[gui])
     } else {
-        start_app(module, &[gui])
+        start_app(module, grants, &[gui])
     };
     let result = match started {
         Ok(app) => {
@@ -245,15 +265,19 @@ pub(super) fn start_terminal(module: &'static Module, args: &str, gui: &[Grant])
     start_module(module, args, &grants)
 }
 
-/// Start a toolkit app with its window capabilities, the keyboard layout
-/// and settings read access ([`TOOLKIT_APPS`]).
-pub(super) fn start_app(module: &'static Module, gui: &[Grant]) -> Result<Arc<Process>, StartError> {
+/// Start an app with its window capabilities and the grants its manifest
+/// asks for (`GRANT_*`, ADR-0036): settings read access and the keyboard
+/// layout as its argument. Nothing else, whatever the manifest says.
+pub(super) fn start_app(module: &'static Module, requested: u32, gui: &[Grant]) -> Result<Arc<Process>, StartError> {
     let mut grants = alloc::vec::Vec::new();
     grants.try_reserve_exact(gui.len() + 1).map_err(|_| StartError::NoMemory)?;
     grants.extend(gui.iter().map(|g| Grant { name: g.name, object: g.object.clone(), rights: g.rights, under: g.under, flags: g.flags }));
-    // Get and watch only (GUI-082): an app cannot change the theme or language.
-    grants.extend(crate::settings::read_grant());
-    start_module(module, arch::keymap().code(), &grants)
+    if requested & GRANT_SETTINGS_READ != 0 {
+        // Get and watch only (GUI-082): an app cannot change the theme or language.
+        grants.extend(crate::settings::read_grant());
+    }
+    let args = if requested & GRANT_KEYMAP != 0 { arch::keymap().code() } else { "" };
+    start_module(module, args, &grants)
 }
 
 pub(crate) fn start_status(error: StartError) -> u64 {
@@ -352,6 +376,13 @@ fn test_restart_budget() -> bool {
 }
 
 #[cfg(feature = "selftest")]
+fn request_bytes(name: &str, grants: u32) -> alloc::vec::Vec<u8> {
+    let mut data = grants.to_le_bytes().to_vec();
+    data.extend_from_slice(name.as_bytes());
+    data
+}
+
+#[cfg(feature = "selftest")]
 pub(crate) fn test() -> bool {
     use crate::cap::{Kind, flags};
     use alloc::vec;
@@ -359,10 +390,26 @@ pub(crate) fn test() -> bool {
 
     let run = || -> Option<bool> {
         // Check the cooldown independently of a living process.
+        let terminal = request_bytes(TERMINAL, 0);
         let mut limiter = Admission::default();
-        let rate_limit = limiter.request(&[0; 4], 0) == Ok(TERMINAL)
-            && limiter.request(&[0; 4], INTERVAL_NS - 1) == Err(syscall::WOULD_BLOCK)
-            && limiter.request(&[0; 4], INTERVAL_NS) == Ok(TERMINAL);
+        let rate_limit = limiter.request(&terminal, 0) == Ok((TERMINAL, 0))
+            && limiter.request(&terminal, INTERVAL_NS - 1) == Err(syscall::WOULD_BLOCK)
+            && limiter.request(&terminal, INTERVAL_NS) == Ok((TERMINAL, 0));
+        // Requests: grant bits from the closed set, a plain module name.
+        let all = GRANT_SETTINGS_READ | GRANT_KEYMAP;
+        let parsed = parse(&request_bytes("some-app", all)) == Ok(("some-app", all))
+            && parse(&request_bytes("app-2", 0)) == Ok(("app-2", 0))
+            && [
+                request_bytes("some-app", 1 << 2),
+                request_bytes(TERMINAL, GRANT_SETTINGS_READ),
+                request_bytes("Some-App", 0),
+                request_bytes("../some-app", 0),
+                request_bytes("a-name-longer-than-24-bytes", 0),
+                request_bytes("", 0),
+                vec![0; 3],
+            ]
+            .iter()
+            .all(|data| parse(data) == Err(syscall::INVALID_ARGUMENT));
         // The window's shell gets the file service, as the screen's does.
         crate::fs::start().ok()?;
         let table = Table::with_owner(0).ok()?;
@@ -383,23 +430,24 @@ pub(crate) fn test() -> bool {
         let result = passed.clone();
         let client = caller.clone();
         sched::spawn("test-launcher", move || {
-            let call = |index: u32| {
+            let call = |name: &str| {
                 ipc::call(
                     &client,
                     launcher,
-                    index.to_le_bytes().to_vec(),
+                    request_bytes(name, 0),
                     &[],
                     0,
                     Deadline::from_ns(arch::monotonic_ns().saturating_add(5_000_000_000)),
                     &|| false,
                 )
             };
-            let unknown = matches!(call(APPS.len() as u32), Err(syscall::INVALID_ARGUMENT));
+            // A name that is no boot module starts nothing.
+            let unknown = matches!(call("no-such-app"), Err(syscall::NOT_SUPPORTED));
             let malformed = matches!(
                 ipc::call(
                     &client,
                     launcher,
-                    vec![0; 5],
+                    vec![0; 4],
                     &[],
                     0,
                     Deadline::from_ns(arch::monotonic_ns().saturating_add(5_000_000_000)),
@@ -407,14 +455,14 @@ pub(crate) fn test() -> bool {
                 ),
                 Err(syscall::INVALID_ARGUMENT)
             );
-            let success = call(0)
+            let success = call(TERMINAL)
                 .ok()
                 .filter(|reply| reply.data.is_empty() && reply.count == 1);
             // Up to MAX_ACTIVE apps run at once, one per cooldown interval.
             let mut others = vec![];
             for _ in 1..MAX_ACTIVE {
                 sched::sleep_ms(300);
-                if let Ok(reply) = call(0)
+                if let Ok(reply) = call(TERMINAL)
                     && reply.count == 1
                 {
                     others.push(reply.handles[0]);
@@ -423,7 +471,7 @@ pub(crate) fn test() -> bool {
             // Let the cooldown expire so the live-process cap is tested too.
             sched::sleep_ms(300);
             let bounded = others.len() == MAX_ACTIVE - 1
-                && (0..32).all(|_| matches!(call(0), Err(syscall::WOULD_BLOCK)));
+                && (0..32).all(|_| matches!(call(TERMINAL), Err(syscall::WOULD_BLOCK)));
             // Closing a window's connection ends that terminal.
             for gui in others {
                 let _ = client.close(gui);
@@ -435,7 +483,7 @@ pub(crate) fn test() -> bool {
             stop.store(true, Ordering::Release);
             // Wake the real service if it is blocked in receive. Keep SEND
             // live so the test can call this same endpoint after teardown.
-            let _ = call(0);
+            let _ = call(TERMINAL);
         })
         .ok()?;
 
@@ -447,7 +495,7 @@ pub(crate) fn test() -> bool {
             ipc::call(
                 &caller,
                 launcher,
-                vec![0; 4],
+                terminal.clone(),
                 &[],
                 0,
                 Deadline::from_ns(0),
@@ -491,7 +539,7 @@ pub(crate) fn test() -> bool {
             && has(Kind::ConsoleHost, None);
         caller.close(gui).ok()?;
         let reaped = app.wait(5_000).is_some();
-        Some(rate_limit && restricted && dead && isolated && reaped)
+        Some(rate_limit && parsed && restricted && dead && isolated && reaped)
     };
     let errors = start_status(StartError::NoMemory) == syscall::NO_MEMORY
         && start_status(StartError::Elf(crate::elf::ElfError::BadMagic))

@@ -8,9 +8,9 @@ menu-group-power = Alimentation
 
 menu-heading-accessories = Accessoires
 menu-heading-system = Système
+menu-heading-games = Jeux
 
 menu-app-files = Fichiers
-menu-app-calculator = Calculatrice
 menu-app-terminal = Terminal
 
 menu-place-home = Dossier personnel

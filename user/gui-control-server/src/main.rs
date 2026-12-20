@@ -45,6 +45,9 @@ mod launcher;
 mod menu_tree;
 
 #[cfg(any(target_os = "none", test))]
+mod apps;
+
+#[cfg(any(target_os = "none", test))]
 mod i18n;
 
 #[cfg(any(target_os = "none", test))]
@@ -730,7 +733,7 @@ mod target {
                                                     if !managed.layout.has_window(slot) =>
                                                 {
                                                     menu_action = Some(MenuAction::Launch {
-                                                        index: super::launcher::APPS[index].1,
+                                                        index: index as u32,
                                                         keyboard: false,
                                                     });
                                                 }

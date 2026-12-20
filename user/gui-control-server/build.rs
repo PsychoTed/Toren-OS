@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 fn main() {
-    texts::build();
+    let apps = apps::read();
+    texts::build(&apps);
+    apps::generate(&apps);
     #[cfg(feature = "bundled-wallpaper")]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("none") {
         bundle::build();
@@ -87,9 +89,9 @@ mod texts {
     use toren_i18n::Bundle;
 
     /// Index order of `i18n::Language`.
-    const LANGUAGES: [&str; 4] = ["en", "sv", "de", "fr"];
+    pub const LANGUAGES: [&str; 4] = ["en", "sv", "de", "fr"];
 
-    pub fn build() {
+    pub fn build(apps: &[super::apps::App]) {
         let bundles: Vec<Bundle> = LANGUAGES
             .iter()
             .map(|language| {
@@ -99,9 +101,38 @@ mod texts {
                 Bundle::parse(language, &source).unwrap_or_else(|error| panic!("{path}: {error:?}"))
             })
             .collect();
-        let ids: Vec<&str> = bundles[0].ids().collect();
+        // The desktop's own messages, then each app's menu label from its
+        // manifest (ADR-0036), all formatted per language and sorted by ID.
+        let mut messages: Vec<(String, Vec<String>)> = bundles[0]
+            .ids()
+            .map(|id| {
+                let texts = bundles
+                    .iter()
+                    .map(|bundle| {
+                        // A missing translation falls back to English;
+                        // tools/check-i18n.py rejects it in CI anyway.
+                        let source = if bundle.has(id) { bundle } else { &bundles[0] };
+                        let mut text = String::new();
+                        source.format(id, &[], &mut text);
+                        assert!(!text.contains("{$"), "{id}: the desktop takes no arguments");
+                        text
+                    })
+                    .collect();
+                (id.to_string(), texts)
+            })
+            .collect();
+        for app in apps {
+            let id = app.label_id();
+            assert!(
+                !messages.iter().any(|(existing, _)| *existing == id),
+                "apps/{}/app.conf: {id} is already a desktop message",
+                app.id
+            );
+            messages.push((id, app.labels.clone()));
+        }
+        messages.sort();
         let mut out = String::from("/// Message IDs, sorted.\npub const IDS: &[&str] = &[\n");
-        for id in &ids {
+        for (id, _) in &messages {
             writeln!(out, "    {id:?},").unwrap();
         }
         writeln!(
@@ -110,21 +141,201 @@ mod texts {
             LANGUAGES.len()
         )
         .unwrap();
-        for bundle in &bundles {
+        for language in 0..LANGUAGES.len() {
             out.push_str("    &[\n");
-            for id in &ids {
-                // A missing translation falls back to English;
-                // tools/check-i18n.py rejects it in CI anyway.
-                let source = if bundle.has(id) { bundle } else { &bundles[0] };
-                let mut text = String::new();
-                source.format(id, &[], &mut text);
-                assert!(!text.contains("{$"), "{id}: the desktop takes no arguments");
-                writeln!(out, "        {text:?},").unwrap();
+            for (_, texts) in &messages {
+                writeln!(out, "        {:?},", texts[language]).unwrap();
             }
             out.push_str("    ],\n");
         }
         out.push_str("];\n");
         let target = Path::new(&env::var_os("OUT_DIR").unwrap()).join("texts.rs");
+        fs::write(target, out).unwrap();
+    }
+}
+
+/// The installed apps (ADR-0036): one `apps/<id>/app.conf` per app, read
+/// here at build time, so adding an app changes neither the kernel nor this
+/// compositor's source. The kernel never sees a manifest: the compositor
+/// sends it the module name and the grant bits generated below.
+mod apps {
+    use std::{collections::BTreeMap, env, fmt::Write, fs, path::Path};
+    use toren_i18n::Bundle;
+
+    /// The grants a manifest may ask for and their bits in a launch request
+    /// (docs/ABI.md, "Session launcher"). `window` is the reason an app is
+    /// launched from the desktop at all, so it must be asked for.
+    const GRANTS: [(&str, u32); 3] = [("window", 0), ("settings-read", 1 << 0), ("keymap", 1 << 1)];
+    /// Menu sub-groups of Programs, in order, with their heading.
+    const CATEGORIES: [(&str, &str); 2] = [
+        ("accessories", "menu-heading-accessories"),
+        ("games", "menu-heading-games"),
+    ];
+    /// Apps the menu already has a row for (dimmed until installed).
+    const PLACEHOLDERS: [(&str, &str); 2] = [("files", "accessories"), ("settings", "")];
+    /// Built into the kernel's launcher, with its own fixed grants.
+    const TERMINAL: &str = "terminal";
+
+    pub struct App {
+        pub id: String,
+        category: String,
+        grants: u32,
+        /// The menu label in each language of `texts::LANGUAGES`.
+        pub labels: Vec<String>,
+    }
+
+    impl App {
+        pub fn label_id(&self) -> String {
+            format!("menu-app-{}", self.id)
+        }
+    }
+
+    pub fn read() -> Vec<App> {
+        let root = Path::new("../../apps");
+        println!("cargo:rerun-if-changed={}", root.display());
+        let mut dirs: Vec<_> = fs::read_dir(root)
+            .expect("apps/ is missing")
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.join("app.conf").is_file())
+            .collect();
+        dirs.sort();
+        dirs.iter().map(|dir| read_one(dir)).collect()
+    }
+
+    fn read_one(dir: &Path) -> App {
+        let path = dir.join("app.conf");
+        println!("cargo:rerun-if-changed={}", path.display());
+        let name = path.display().to_string();
+        let source = fs::read_to_string(&path).unwrap();
+        let mut keys = BTreeMap::new();
+        for line in source
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        {
+            let (key, value) = line
+                .split_once('=')
+                .unwrap_or_else(|| panic!("{name}: expected `key = value`, got {line:?}"));
+            let key = key.trim();
+            assert!(
+                keys.insert(key, value.trim()).is_none(),
+                "{name}: {key} given twice"
+            );
+        }
+        let mut take = |key: &str| {
+            keys.remove(key)
+                .unwrap_or_else(|| panic!("{name}: {key} is missing"))
+                .to_string()
+        };
+        let (id, label, category, grants) =
+            (take("id"), take("label"), take("category"), take("grants"));
+        assert!(
+            keys.is_empty(),
+            "{name}: unknown keys {:?}",
+            keys.keys().collect::<Vec<_>>()
+        );
+        // The ID is the boot module, the binary and the folder.
+        assert!(
+            (1..=24).contains(&id.len())
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && dir.file_name().is_some_and(|f| *f == *id),
+            "{name}: id must be the folder name, 1-24 of a-z, 0-9 and -"
+        );
+        assert!(id != TERMINAL, "{name}: `terminal` is built in");
+        assert!(
+            CATEGORIES.iter().any(|(c, _)| *c == category),
+            "{name}: category must be one of {:?}",
+            CATEGORIES.map(|(c, _)| c)
+        );
+        let mut bits = 0;
+        let mut window = false;
+        for grant in grants.split_whitespace() {
+            let (_, bit) = GRANTS.iter().find(|(g, _)| *g == grant).unwrap_or_else(|| {
+                panic!(
+                    "{name}: unknown grant {grant:?}; known: {:?}",
+                    GRANTS.map(|(g, _)| g)
+                )
+            });
+            window |= grant == "window";
+            bits |= bit;
+        }
+        assert!(window, "{name}: grants must include `window`");
+        let labels = super::texts::LANGUAGES
+            .iter()
+            .map(|language| {
+                let ftl = dir.join(format!("i18n/{language}.ftl"));
+                println!("cargo:rerun-if-changed={}", ftl.display());
+                fs::read_to_string(&ftl).ok().and_then(|text| {
+                    let bundle = Bundle::parse(language, &text)
+                        .unwrap_or_else(|error| panic!("{}: {error:?}", ftl.display()));
+                    let mut out = String::new();
+                    bundle
+                        .has(&label)
+                        .then(|| bundle.format(&label, &[], &mut out))
+                        .map(|_| out)
+                })
+            })
+            .collect::<Vec<_>>();
+        let english = labels[0]
+            .clone()
+            .unwrap_or_else(|| panic!("{name}: no message {label:?} in i18n/en.ftl"));
+        let labels = labels
+            .into_iter()
+            .map(|l| l.unwrap_or_else(|| english.clone()))
+            .collect();
+        App {
+            id,
+            category,
+            grants: bits,
+            labels,
+        }
+    }
+
+    pub fn generate(apps: &[App]) {
+        let mut out = String::from(
+            "/// Every app the launcher can start, terminal first.\npub const APPS: &[App] = &[\n",
+        );
+        writeln!(
+            out,
+            "    App {{ id: {TERMINAL:?}, label: \"menu-app-terminal\", grants: 0 }},"
+        )
+        .unwrap();
+        for app in apps {
+            writeln!(
+                out,
+                "    App {{ id: {:?}, label: {:?}, grants: {} }},",
+                app.id,
+                app.label_id(),
+                app.grants
+            )
+            .unwrap();
+        }
+        out.push_str(
+            "];\n/// The Programs group of the Apps menu.\npub const PROGRAM_ROWS: &[Row] = &[\n",
+        );
+        for (category, heading) in CATEGORIES {
+            let placeholders = PLACEHOLDERS
+                .iter()
+                .filter(|(id, c)| *c == category && !apps.iter().any(|a| a.id == *id));
+            let rows: Vec<String> = placeholders
+                .map(|(id, _)| format!("app(\"menu-app-{id}\", {id:?})"))
+                .chain(
+                    apps.iter()
+                        .filter(|a| a.category == category)
+                        .map(|a| format!("app({:?}, {:?})", a.label_id(), a.id)),
+                )
+                .collect();
+            if !rows.is_empty() {
+                writeln!(out, "    Row::Heading({heading:?}),").unwrap();
+                for row in rows {
+                    writeln!(out, "    {row},").unwrap();
+                }
+            }
+        }
+        out.push_str("    Row::Heading(\"menu-heading-system\"),\n    app(\"menu-app-terminal\", \"terminal\"),\n];\n");
+        let target = Path::new(&env::var_os("OUT_DIR").unwrap()).join("apps.rs");
         fs::write(target, out).unwrap();
     }
 }

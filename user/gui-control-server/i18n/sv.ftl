@@ -7,9 +7,9 @@ menu-group-power = Ström
 
 menu-heading-accessories = Tillbehör
 menu-heading-system = System
+menu-heading-games = Spel
 
 menu-app-files = Filer
-menu-app-calculator = Kalkylator
 menu-app-terminal = Terminal
 
 menu-place-home = Hem

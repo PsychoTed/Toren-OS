@@ -367,7 +367,7 @@ mod native {
                 let left = x + index as u32 * ENTRY;
                 let (slot, name) = match entry {
                     Entry::App { index, slot } => {
-                        (slot, crate::i18n::text(crate::launcher::APPS[index].0))
+                        (slot, crate::i18n::text(crate::apps::APPS[index].label))
                     }
                     Entry::Window(slot) => (slot, label(slot)),
                 };

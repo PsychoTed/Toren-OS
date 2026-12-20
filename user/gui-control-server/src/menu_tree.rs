@@ -75,7 +75,7 @@ pub struct Group {
     pub rows: &'static [Row],
 }
 
-const fn app(label: &'static str, id: &'static str) -> Row {
+pub(crate) const fn app(label: &'static str, id: &'static str) -> Row {
     Row::Entry {
         label,
         hint: None,
@@ -100,13 +100,8 @@ pub const DEFAULT: &[Group] = &[
     Group {
         id: "programs",
         label: "menu-group-programs",
-        rows: &[
-            Row::Heading("menu-heading-accessories"),
-            app("menu-app-files", FILES),
-            app("menu-app-calculator", "calculator"),
-            Row::Heading("menu-heading-system"),
-            app("menu-app-terminal", "terminal"),
-        ],
+        // Generated from the app manifests (ADR-0036).
+        rows: crate::apps::PROGRAM_ROWS,
     },
     Group {
         id: "places",
@@ -403,7 +398,9 @@ mod tests {
             ("de", include_str!("../i18n/de.ftl")),
             ("fr", include_str!("../i18n/fr.ftl")),
         ];
-        for id in message_ids(DEFAULT) {
+        // App labels come from each app's own i18n/ (ADR-0036, apps.rs).
+        let from_manifest = |id: &str| crate::apps::APPS[1..].iter().any(|a| a.label == id);
+        for id in message_ids(DEFAULT).filter(|id| !from_manifest(id)) {
             for (language, file) in files {
                 let defined = file
                     .lines()
@@ -439,15 +436,23 @@ mod tests {
 
     #[test]
     fn keyboard_walks_groups_then_entries_and_skips_headings() {
+        // The Programs rows come from the app manifests (ADR-0036): walk
+        // whatever entries there are; Down never stops on a heading.
+        let entries: Vec<usize> = (DEFAULT[0].rows.iter().enumerate())
+            .filter(|(_, r)| matches!(r, Row::Entry { .. }))
+            .map(|(i, _)| i)
+            .collect();
+        assert!(entries.len() >= 2 && DEFAULT[0].rows.iter().any(|r| matches!(r, Row::Heading(_))));
         let mut tree = Tree::new(DEFAULT, true);
         assert_eq!(tree.key(press(ENTER), &only_terminal), None);
-        assert_eq!((tree.pane(), tree.row()), (Pane::Entries, Some(1)));
-        assert_eq!(tree.key(press(DOWN), &only_terminal), None);
-        assert_eq!(tree.row(), Some(2));
+        assert_eq!((tree.pane(), tree.row()), (Pane::Entries, Some(entries[0])));
+        for &entry in &entries[1..] {
+            assert_eq!(tree.key(press(DOWN), &only_terminal), None);
+            assert_eq!(tree.row(), Some(entry), "headings are skipped");
+        }
+        let last = *entries.last().unwrap();
         tree.key(press(DOWN), &only_terminal);
-        assert_eq!(tree.row(), Some(4), "the System heading is skipped");
-        tree.key(press(DOWN), &only_terminal);
-        assert_eq!(tree.row(), Some(4), "no wrap past the last entry");
+        assert_eq!(tree.row(), Some(last), "no wrap past the last entry");
         assert_eq!(
             tree.key(press(ENTER), &only_terminal),
             Some(TreeAction::Open {
@@ -456,7 +461,7 @@ mod tests {
             })
         );
         tree.key(press(UP), &only_terminal);
-        assert_eq!(tree.row(), Some(2));
+        assert_eq!(tree.row(), Some(entries[entries.len() - 2]));
         tree.key(press(LEFT), &only_terminal);
         assert_eq!((tree.pane(), tree.row()), (Pane::Groups, None));
         tree.key(press(END), &only_terminal);
@@ -522,19 +527,27 @@ mod tests {
 
     #[test]
     fn opening_selects_the_terminal_or_the_first_installed_program() {
+        // The Programs rows come from the app manifests (ADR-0036).
+        let row_of = |id: &str| {
+            DEFAULT[0].rows.iter().position(
+                |r| matches!(r, Row::Entry { target: Target::App(app), .. } if *app == id),
+            )
+        };
+        let terminal = row_of("terminal");
         let mut tree = Tree::new(DEFAULT, true);
         tree.key(press(END), &only_terminal);
         tree.open(&only_terminal);
         assert_eq!(
             (tree.group(), tree.pane(), tree.row()),
-            (0, Pane::Entries, Some(4))
+            (0, Pane::Entries, terminal)
         );
         // The terminal stays the default when earlier apps are installed.
         tree.open(&|_| true);
-        assert_eq!(tree.row(), Some(4));
+        assert_eq!(tree.row(), terminal);
         // Without a terminal: the first installed entry.
-        tree.open(&|app| app == "calculator");
-        assert_eq!(tree.row(), Some(2));
+        let first = crate::apps::APPS[1].id;
+        tree.open(&|app| app == first);
+        assert_eq!(tree.row(), row_of(first));
     }
 
     #[test]
