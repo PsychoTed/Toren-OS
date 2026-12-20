@@ -8,9 +8,11 @@ use super::{
 };
 use libtoren::Error;
 use toren_gui_proto::{
-    ClientMessage, CloseDecision, CompositorEvent, CompositorMessage, Damage, Output, PickRequest,
-    PointerEvent, Rejection, SizeSpec, Title, WindowState,
+    ClientMessage, CloseDecision, CompositorEvent, CompositorMessage, Damage, ObjectKind, Output,
+    PickEnd, PickRequest, PointerEvent, Rejection, SizeSpec, Title, WindowState,
     control::{Request, Session},
+    pick::MAX_PICK_NAME_BYTES,
+    powerbox::Failure,
 };
 
 pub struct Client {
@@ -48,7 +50,6 @@ impl Client {
     }
 
     /// Record the launched app and its manifest grants (ADR-0036/0037).
-    #[cfg_attr(test, allow(dead_code))]
     pub fn set_app(&mut self, app: AppIdentity) {
         self.app = Some(app);
     }
@@ -287,6 +288,8 @@ pub struct Reply<T> {
     size_spec: Option<SizeSpec>,
     state: Option<WindowState>,
     pick: Option<PickRequest>,
+    /// The reply is the window's oldest pick result.
+    pick_result: bool,
     now: u64,
 }
 
@@ -322,10 +325,33 @@ pub enum CopyResult {
     Unavailable,
 }
 
+/// The results of picks waiting for their window to read them
+/// (`FileChosen`, `PickEnded`), oldest first per window. A window has at
+/// most one pick open and none while results of an earlier one wait, and
+/// a pick has at most one `FileChosen`, so two entries per window fit.
+const RESULTS: usize = 16;
+
+struct PickResult<T> {
+    client: u64,
+    serial: u64,
+    /// `None` for `PickEnded`.
+    chosen: Option<(ObjectKind, T)>,
+    ended: PickEnd,
+    name: [u8; MAX_PICK_NAME_BYTES],
+    name_len: u8,
+}
+
 pub struct Compositor<T> {
     buffers: Buffers<Registered<T>>,
     damage: Damage,
     picker: Picker,
+    results: [Option<PickResult<T>>; RESULTS],
+    /// Arrival order of `results`, so a window reads its own in order.
+    result_seq: [u64; RESULTS],
+    next_seq: u64,
+    /// The capability of the `FileChosen` just delivered: it moved with
+    /// the reply ([`Self::take_delivered_handle`]).
+    delivered_handle: Option<T>,
 }
 
 impl<T> Compositor<T> {
@@ -334,6 +360,143 @@ impl<T> Compositor<T> {
             buffers: Buffers::new(),
             damage,
             picker: Picker::new(),
+            results: [const { None }; RESULTS],
+            result_seq: [0; RESULTS],
+            next_seq: 1,
+            delivered_handle: None,
+        }
+    }
+
+    pub fn picker(&mut self) -> &mut Picker {
+        &mut self.picker
+    }
+
+    /// The index of a window's oldest pick result.
+    fn result_index(&self, client: u64) -> Option<usize> {
+        (0..RESULTS)
+            .filter(|&i| self.results[i].as_ref().is_some_and(|r| r.client == client))
+            .min_by_key(|&i| self.result_seq[i])
+    }
+
+    pub fn has_pick_result(&self, client: u64) -> bool {
+        self.result_index(client).is_some()
+    }
+
+    fn result_event(&self, client: u64) -> Option<CompositorEvent> {
+        let result = self.results[self.result_index(client)?].as_ref()?;
+        Some(match &result.chosen {
+            Some((kind, _)) => CompositorEvent::FileChosen {
+                serial: result.serial,
+                kind: *kind,
+            },
+            None => CompositorEvent::PickEnded {
+                serial: result.serial,
+                reason: result.ended,
+            },
+        })
+    }
+
+    /// The name and capability of the window's next `FileChosen`.
+    pub fn chosen(&self, client: u64) -> Option<(&str, &T)> {
+        let result = self.results[self.result_index(client)?].as_ref()?;
+        let (_, handle) = result.chosen.as_ref()?;
+        let name = core::str::from_utf8(&result.name[..result.name_len as usize]).ok()?;
+        Some((name, handle))
+    }
+
+    /// The capability that left with the last delivered `FileChosen`.
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn take_delivered_handle(&mut self) -> Option<T> {
+        self.delivered_handle.take()
+    }
+
+    fn queue(&mut self, result: PickResult<T>) -> Result<(), Failure> {
+        let free = self
+            .results
+            .iter()
+            .position(Option::is_none)
+            .ok_or(Failure::Busy)?;
+        self.results[free] = Some(result);
+        self.result_seq[free] = self.next_seq;
+        self.next_seq += 1;
+        Ok(())
+    }
+
+    /// The powerbox chose an object for a pick: queue it for the window.
+    pub fn pick_chosen(
+        &mut self,
+        serial: u64,
+        kind: ObjectKind,
+        name: &str,
+        handle: T,
+    ) -> Result<(), Failure> {
+        let client = self.picker.job(serial).ok_or(Failure::Unknown)?.client;
+        if name.is_empty() || name.len() > MAX_PICK_NAME_BYTES {
+            return Err(Failure::Malformed);
+        }
+        if !self.picker.mark_chosen(serial) {
+            return Err(Failure::Busy);
+        }
+        let mut stored = [0; MAX_PICK_NAME_BYTES];
+        stored[..name.len()].copy_from_slice(name.as_bytes());
+        self.queue(PickResult {
+            client,
+            serial,
+            chosen: Some((kind, handle)),
+            ended: PickEnd::Done,
+            name: stored,
+            name_len: name.len() as u8,
+        })
+    }
+
+    /// A pick is over: queue its `PickEnded`.
+    pub fn pick_ended(&mut self, serial: u64, reason: PickEnd) -> Result<(), Failure> {
+        let job = self.picker.end(serial).ok_or(Failure::Unknown)?;
+        self.queue(PickResult {
+            client: job.client,
+            serial,
+            chosen: None,
+            ended: reason,
+            name: [0; MAX_PICK_NAME_BYTES],
+            name_len: 0,
+        })
+    }
+
+    /// The powerbox connected (its first call) or went away; going away
+    /// ends every open pick with `Unavailable`.
+    pub fn set_powerbox(&mut self, connected: bool) {
+        let mut ended = [None; 8];
+        let mut count = 0;
+        self.picker.set_powerbox(connected, |job| {
+            if let Some(slot) = ended.get_mut(count) {
+                *slot = Some((job.client, job.serial));
+                count += 1;
+            }
+        });
+        for (client, serial) in ended.into_iter().flatten() {
+            let _ = self.queue(PickResult {
+                client,
+                serial,
+                chosen: None,
+                ended: PickEnd::Unavailable,
+                name: [0; MAX_PICK_NAME_BYTES],
+                name_len: 0,
+            });
+        }
+    }
+
+    /// A window is gone: its undelivered results go with it (their
+    /// capabilities close), its pick ends, and if it was a launched app
+    /// the powerbox is told, so that the app's grants go.
+    fn forget_client(&mut self, client: &Client) {
+        for slot in &mut self.results {
+            if slot.as_ref().is_some_and(|r| r.client == client.id) {
+                *slot = None;
+            }
+        }
+        self.picker.close_window(client.id);
+        if let Some(app) = client.app {
+            self.picker.app_exited(app.instance);
         }
     }
 
@@ -393,13 +556,29 @@ impl<T> Compositor<T> {
             size_spec: None,
             state: None,
             pick: None,
+            pick_result: false,
             now,
         };
         reply.message = match client.session.route(request) {
             Request::Reply(message) => message,
-            Request::Poll => client.session.response(client.window_event()),
+            Request::Poll => {
+                let mut event = client.window_event();
+                if event == CompositorEvent::Rejected(Rejection::NoEvent)
+                    && let Some(result) = self.result_event(client.id)
+                {
+                    reply.pick_result = true;
+                    event = result;
+                }
+                client.session.response(event)
+            }
             Request::WaitEvent if client.keys.enabled => {
-                let event = client.waiting_event();
+                let mut event = client.waiting_event();
+                if event == CompositorEvent::Rejected(Rejection::NoEvent)
+                    && let Some(result) = self.result_event(client.id)
+                {
+                    reply.pick_result = true;
+                    event = result;
+                }
                 reply.read_key = matches!(
                     event,
                     CompositorEvent::KeyInput { .. } | CompositorEvent::Pointer { .. }
@@ -468,7 +647,12 @@ impl<T> Compositor<T> {
                 let recent = client
                     .input_at
                     .is_some_and(|at| now.saturating_sub(at) < USER_ACTION_NS);
-                let event = match self.picker.admit(client.id, client.app, recent, &request) {
+                let admitted = if self.has_pick_result(client.id) {
+                    Err(Rejection::PickerBusy)
+                } else {
+                    self.picker.admit(client.id, client.app, recent, &request)
+                };
+                let event = match admitted {
                     Ok(serial) => {
                         reply.pick = Some(request);
                         CompositorEvent::PickStarted { serial }
@@ -602,6 +786,12 @@ impl<T> Compositor<T> {
         if let (Some(request), Some(app)) = (reply.pick, client.app) {
             self.picker.start(client.id, app, request);
         }
+        if reply.pick_result
+            && let Some(index) = self.result_index(client.id)
+            && let Some(result) = self.results[index].take()
+        {
+            self.delivered_handle = result.chosen.map(|(_, handle)| handle);
+        }
         if reply.select_pointer {
             client.keys.pointer = true;
         }
@@ -658,14 +848,14 @@ impl<T> Compositor<T> {
 
     fn remove_surface(&mut self, client: &mut Client) {
         self.buffers.disconnect(client.id);
-        self.picker.close_window(client.id);
+        self.forget_client(client);
         client.follow_up = FollowUp::Idle;
         client.resize.cancel();
     }
 
     pub fn disconnect(&mut self, client: Client) {
         self.buffers.disconnect(client.id);
-        self.picker.close_window(client.id);
+        self.forget_client(&client);
     }
 }
 
@@ -1624,6 +1814,147 @@ mod tests {
         client.request_close(2, 2);
         host.compositor.confirm_close(&mut client);
         assert!(host.compositor.picker.active(3).is_none());
+    }
+
+    #[test]
+    fn pick_results_reach_their_window_in_order_with_the_capability() {
+        use crate::picker::GRANT_FILES;
+        use toren_gui_proto::{ObjectKind, PickEnd, PickRequest};
+        let mut host = Harness::new();
+        let mut client = ready(&mut host, 3);
+        let mut other = ready(&mut host, 4);
+        for (c, instance) in [(&mut client, 1), (&mut other, 2)] {
+            c.set_app(AppIdentity {
+                instance,
+                grants: GRANT_FILES,
+            });
+            host.call(c, ClientEvent::ReadKey, None);
+            c.key(0x1c, true);
+            host.call(c, ClientEvent::ReadKey, None);
+        }
+        host.compositor.set_powerbox(true);
+        let open = ClientEvent::Pick(PickRequest::open_file(false, false));
+        assert_eq!(
+            host.call(&mut client, open, None),
+            CompositorEvent::PickStarted { serial: 1 }
+        );
+        // Not dispatched yet: nothing may be chosen for it.
+        assert_eq!(
+            host.compositor
+                .pick_chosen(1, ObjectKind::File, "a.txt", Buffer::Valid(7)),
+            Err(Failure::Busy)
+        );
+        let job = host.compositor.picker().next_undispatched().unwrap();
+        assert_eq!(job.serial, 1);
+        assert_eq!(
+            host.compositor
+                .pick_chosen(9, ObjectKind::File, "a.txt", Buffer::Valid(7)),
+            Err(Failure::Unknown)
+        );
+        assert_eq!(
+            host.compositor
+                .pick_chosen(1, ObjectKind::File, "a.txt", Buffer::Valid(7)),
+            Ok(())
+        );
+        assert_eq!(
+            host.compositor
+                .pick_chosen(1, ObjectKind::File, "b.txt", Buffer::Valid(8)),
+            Err(Failure::Busy)
+        );
+        assert_eq!(host.compositor.pick_ended(1, PickEnd::Done), Ok(()));
+        assert_eq!(
+            host.compositor.pick_ended(1, PickEnd::Done),
+            Err(Failure::Unknown)
+        );
+        // The other window sees none of it.
+        assert!(!host.compositor.has_pick_result(4));
+        assert_eq!(
+            host.call(&mut other, ClientEvent::NextEvent, None),
+            CompositorEvent::Rejected(Rejection::NoEvent)
+        );
+        // While results wait, the window cannot start another pick.
+        assert_eq!(
+            host.call(&mut client, open, None),
+            CompositorEvent::Rejected(Rejection::PickerBusy)
+        );
+        assert_eq!(
+            host.compositor
+                .chosen(3)
+                .map(|(n, b)| (n, matches!(b, Buffer::Valid(7)))),
+            Some(("a.txt", true))
+        );
+        // A reply that is never delivered keeps the result.
+        let _lost = host.prepare(&client, ClientEvent::NextEvent, None);
+        assert_eq!(
+            host.call(&mut client, ClientEvent::NextEvent, None),
+            CompositorEvent::FileChosen {
+                serial: 1,
+                kind: ObjectKind::File
+            }
+        );
+        assert!(
+            host.compositor
+                .take_delivered_handle()
+                .is_some_and(|b| matches!(b, Buffer::Valid(7)))
+        );
+        assert_eq!(
+            host.call(&mut client, ClientEvent::NextEvent, None),
+            CompositorEvent::PickEnded {
+                serial: 1,
+                reason: PickEnd::Done
+            }
+        );
+        assert!(host.compositor.take_delivered_handle().is_none());
+        assert!(!host.compositor.has_pick_result(3));
+        assert_eq!(
+            host.call(&mut client, open, None),
+            CompositorEvent::PickStarted { serial: 2 }
+        );
+        // The powerbox goes away: every open pick ends Unavailable, and an
+        // app that exits is reported for its grants.
+        host.compositor.set_powerbox(false);
+        assert_eq!(
+            host.call(&mut client, ClientEvent::NextEvent, None),
+            CompositorEvent::PickEnded {
+                serial: 2,
+                reason: PickEnd::Unavailable
+            }
+        );
+        host.compositor.disconnect(other);
+        assert_eq!(host.compositor.picker().take_gone(), Some(2));
+    }
+
+    #[test]
+    fn a_closing_window_drops_its_results_and_reports_its_app() {
+        use crate::picker::GRANT_FILES;
+        use toren_gui_proto::{ObjectKind, PickRequest};
+        let mut host = Harness::new();
+        let mut client = ready(&mut host, 3);
+        client.set_app(AppIdentity {
+            instance: 5,
+            grants: GRANT_FILES,
+        });
+        host.call(&mut client, ClientEvent::ReadKey, None);
+        client.key(0x1c, true);
+        host.call(&mut client, ClientEvent::ReadKey, None);
+        host.compositor.set_powerbox(true);
+        let save = ClientEvent::Pick(PickRequest::save_file());
+        assert_eq!(
+            host.call(&mut client, save, None),
+            CompositorEvent::PickStarted { serial: 1 }
+        );
+        let job = host.compositor.picker().next_undispatched().unwrap();
+        host.compositor.picker().set_dialog(job.serial, 6);
+        host.compositor
+            .pick_chosen(1, ObjectKind::File, "a.txt", Buffer::Valid(7))
+            .unwrap();
+        host.compositor.disconnect(client);
+        assert!(!host.compositor.has_pick_result(3));
+        assert_eq!(host.compositor.picker().take_gone(), Some(5));
+        assert_eq!(
+            host.compositor.picker().take_closing().map(|c| c.dialog),
+            Some(6)
+        );
     }
 
     #[test]

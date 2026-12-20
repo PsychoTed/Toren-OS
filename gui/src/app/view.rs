@@ -94,6 +94,7 @@ pub(crate) enum Kind<M> {
         text: Text,
         on_press: Option<M>,
         on_secondary: Option<M>,
+        selected: bool,
     },
     Canvas(Box<Canvas<M>>),
 }
@@ -195,6 +196,16 @@ impl<M> Element<M> {
         self
     }
 
+    /// Show a button as the current choice among its siblings (the
+    /// selected row of a list): drawn in the accent colour and announced
+    /// as selected. Other elements ignore it.
+    pub fn selected(mut self, on: bool) -> Self {
+        if let Kind::Button { selected, .. } = &mut self.kind {
+            *selected = on;
+        }
+        self
+    }
+
     /// Space between a container's children.
     pub fn spacing(mut self, spacing: u32) -> Self {
         match &mut self.kind {
@@ -266,6 +277,7 @@ pub fn button<M>(text: Text) -> Element<M> {
             text,
             on_press: None,
             on_secondary: None,
+            selected: false,
         },
         Length::Shrink,
     );

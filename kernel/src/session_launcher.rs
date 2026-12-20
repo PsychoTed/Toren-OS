@@ -171,10 +171,66 @@ fn launch_compositor(
     // Its settings, when the ISO has the service: `settings` (read, watch)
     // and `settings-desktop`, the only way to write the desktop layout. The
     // managed compositor alone gets the latter, again at every restart.
-    match (crate::settings::client_grant(), crate::settings::desktop_grant()) {
-        (Some(settings), Some(desktop)) => launch_display(module, "--managed", claim, &[launcher_grant(object), power, settings, desktop]),
-        (Some(settings), None) => launch_display(module, "--managed", claim, &[launcher_grant(object), power, settings]),
-        (None, _) => launch_display(module, "--managed", claim, &[launcher_grant(object), power]),
+    let mut grants = alloc::vec::Vec::new();
+    if grants.try_reserve_exact(5).is_err() {
+        display::abandon();
+        return Err(StartError::NoMemory);
+    }
+    grants.push(launcher_grant(object));
+    grants.push(power);
+    grants.extend(crate::settings::client_grant());
+    grants.extend(crate::settings::client_grant().and(crate::settings::desktop_grant()));
+    // The file dialog service (ADR-0037), when the ISO has it and the file
+    // service runs: the compositor gets the receive side of a private
+    // endpoint, the powerbox the send side.
+    let powerbox = powerbox_link();
+    grants.extend(powerbox.as_ref().map(|(object, _)| Grant {
+        name: POWERBOX_LINK,
+        object: object.clone(),
+        rights: rights::RECEIVE,
+        under: None,
+        flags: 0,
+    }));
+    let compositor = launch_display(module, "--managed", claim, &grants)?;
+    if let Some((object, module)) = powerbox {
+        start_powerbox(module, object);
+    }
+    Ok(compositor)
+}
+
+/// The compositor's name for its end of the powerbox link, and the
+/// powerbox's name for the other end.
+const POWERBOX_LINK: &str = "powerbox";
+const POWERBOX_COMPOSITOR: &str = "compositor";
+/// The boot module of the file dialog service (ADR-0037).
+const POWERBOX: &str = "powerbox";
+
+fn powerbox_link() -> Option<(Object, &'static Module)> {
+    let super::Target::Module(module) = super::find_any(POWERBOX)?;
+    let endpoint = Endpoint::create()?;
+    Some((Object::Endpoint(endpoint), module))
+}
+
+/// Start the powerbox for a compositor that got the link: its end of the
+/// link, the unbadged `tfs-powerbox` sender (the whole user volume except
+/// the settings, and `GRANT`) and settings read access. A new one starts
+/// with every compositor; the old one sees its link die and exits.
+fn start_powerbox(module: &'static Module, link: Object) {
+    let files = match crate::fs::powerbox_grant("tfs-powerbox") {
+        Ok(grant) => grant,
+        Err(error) => {
+            crate::println!("Powerbox not started (file service: {:?})", error);
+            return;
+        }
+    };
+    // GRANT: `CHOSEN` carries the chosen object's capability.
+    let link = Grant { name: POWERBOX_COMPOSITOR, object: link, rights: rights::SEND | rights::GRANT, under: None, flags: 0 };
+    let result = match crate::settings::read_grant() {
+        Some(settings) => start_module(module, "", &[link, files, settings]),
+        None => start_module(module, "", &[link, files]),
+    };
+    if let Err(error) = result {
+        crate::println!("Powerbox not started: {:?}", error);
     }
 }
 

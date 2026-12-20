@@ -1,0 +1,24 @@
+[package]
+name = "powerbox"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "The trusted file dialog (ADR-0037): the only GUI program with access to the user's files"
+
+[features]
+# Print the semantic tree after each frame (QEMU tests).
+test-trace = ["toren-app/test-trace"]
+
+[dependencies]
+toren-gui = { path = "../../gui", default-features = false, features = ["app", "bundled-font"] }
+toren-i18n = { path = "../../gui/i18n" }
+toren-gui-proto = { path = "../../gui/proto" }
+
+[target.'cfg(target_os = "none")'.dependencies]
+toren-app = { path = "../toren-app" }
+libtoren = { path = "../../user/libtoren" }
+toren-fs = { path = "../../user/toren-fs" }
+
+[build-dependencies]
+toren-i18n = { path = "../../gui/i18n" }

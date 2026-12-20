@@ -150,7 +150,7 @@ mod spec;
 mod window;
 
 #[cfg(target_os = "none")]
-pub use window::run;
+pub use window::{Host, run, serve};
 
 /// The pixel layout the compositor reads (B, G, R, unused) from the
 /// toolkit's RGBA: one place for both, so a test can pin it.

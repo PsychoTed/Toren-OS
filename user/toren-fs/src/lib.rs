@@ -20,7 +20,7 @@ mod protocol;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE};
 use libtoren::{Deadline, Endpoint, Error, Handle, Message, OwnedHandle, clock_get};
 use protocol::{
-    CREATE, FAILURE, GRANT, KIND_DIR, KIND_FILE, LIST_AT, OPEN, READ_AT, REPLACE_BEGIN,
+    CREATE, FAILURE, GRANT, KIND_DIR, KIND_FILE, LIST, LIST_AT, OPEN, READ_AT, REPLACE_BEGIN,
     REPLACE_CHUNK, REPLACE_COMMIT, REVOKE, REVOKE_APP, RIGHT_READ, RIGHT_WRITE, STAT,
 };
 
@@ -271,31 +271,10 @@ impl FileHandle {
 
     /// The folder's entries from `start`, sorted by name, to `f`; as many as fit in one reply.
     /// Returns the total number of entries and how many were given.
-    pub fn list(&self, start: u32, mut f: impl FnMut(Entry<'_>)) -> Result<(u32, u32), FileError> {
+    pub fn list(&self, start: u32, f: impl FnMut(Entry<'_>)) -> Result<(u32, u32), FileError> {
         let mut buf = [0; MAX_MESSAGE];
         let reply = call(self.endpoint(), &mut buf, LIST_AT, &[&start.to_le_bytes()])?;
-        let p = reply.payload(&buf);
-        let total = p
-            .get(..4)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .ok_or(FileError::Transport)?;
-        let mut at = 4;
-        let mut given = 0;
-        while at < p.len() {
-            let len = *p.get(at + 1).ok_or(FileError::Transport)? as usize;
-            let end = at + protocol::ENTRY_HEADER + len;
-            let name = p
-                .get(at + protocol::ENTRY_HEADER..end)
-                .ok_or(FileError::Transport)?;
-            f(Entry {
-                kind: Kind::from_byte(p[at])?,
-                size: u64_at(p, at + 2)?,
-                name,
-            });
-            given += 1;
-            at = end;
-        }
-        Ok((total, given))
+        entries(reply.payload(&buf), f)
     }
 
     /// A handle for `relative` (names separated by `/`, no `.` or `..`) below this folder,
@@ -356,6 +335,19 @@ impl Grantor {
         })
     }
 
+    /// The entries of the folder at `path` (absolute) from `start`, as [`FileHandle::list`]:
+    /// for the powerbox's own dialog, never for an app.
+    pub fn list(
+        &self,
+        path: &[u8],
+        start: u32,
+        f: impl FnMut(Entry<'_>),
+    ) -> Result<(u32, u32), FileError> {
+        let mut buf = [0; MAX_MESSAGE];
+        let reply = call(self.0, &mut buf, LIST, &[&start.to_le_bytes(), path])?;
+        entries(reply.payload(&buf), f)
+    }
+
     /// Remove one grant: its handle fails with [`FileError::Revoked`] from now on.
     pub fn revoke(&self, id: u64) -> Result<(), FileError> {
         let mut buf = [0; MAX_MESSAGE];
@@ -372,6 +364,31 @@ impl Grantor {
             .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .ok_or(FileError::Transport)
     }
+}
+
+/// A `LIST` or `LIST_AT` reply: `u32 total`, then entries.
+fn entries(p: &[u8], mut f: impl FnMut(Entry<'_>)) -> Result<(u32, u32), FileError> {
+    let total = p
+        .get(..4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .ok_or(FileError::Transport)?;
+    let mut at = 4;
+    let mut given = 0;
+    while at < p.len() {
+        let len = *p.get(at + 1).ok_or(FileError::Transport)? as usize;
+        let end = at + protocol::ENTRY_HEADER + len;
+        let name = p
+            .get(at + protocol::ENTRY_HEADER..end)
+            .ok_or(FileError::Transport)?;
+        f(Entry {
+            kind: Kind::from_byte(p[at])?,
+            size: u64_at(p, at + 2)?,
+            name,
+        });
+        given += 1;
+        at = end;
+    }
+    Ok((total, given))
 }
 
 fn u64_at(b: &[u8], at: usize) -> Result<u64, FileError> {

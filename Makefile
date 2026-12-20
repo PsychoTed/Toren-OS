@@ -52,6 +52,9 @@ export TOREN_COMMIT ?= $(shell git rev-parse --short=12 HEAD 2>/dev/null)
 # Apps on the toolkit (ADR-0033): the apps/ workspace (apps/target). Every folder with an
 # app manifest (apps/<id>/app.conf, ADR-0036) is one, with a binary and boot module <id>.
 APP_PROGRAMS := $(sort $(patsubst apps/%/app.conf,%,$(wildcard apps/*/app.conf)))
+# System programs built on the toolkit but not apps (no manifest, never in the Apps menu): the
+# trusted file dialog, which the kernel starts with every managed desktop (ADR-0037).
+APP_SERVICES := powerbox
 APP_FEATURES ?=
 USER_TARGET := x86_64-unknown-none
 USER_CARGO_FLAGS ?=
@@ -67,7 +70,7 @@ endif
 boot_conf_config = sed -e 's/^\(    cmdline:.*\)lang=en keymap=us */\1/' -e '/^    cmdline: *$$/d' \
 	-e '/^    path: boot():\/boot\/kernel$$/a\    module_path: boot():/toren/boot.conf'
 # Expand the `# apps` line of every boot entry into one module per app manifest.
-apps_config = awk -v apps="$(APP_PROGRAMS)" '/^    \# apps: /{ n = split(apps, a, " "); \
+apps_config = awk -v apps="$(APP_PROGRAMS) $(APP_SERVICES)" '/^    \# apps: /{ n = split(apps, a, " "); \
 	for (i = 1; i <= n; i++) print "    module_path: boot():/boot/user/" a[i]; next } 1'
 wallpaper_config = sed $(if $(WALLPAPER_PNG),,-e '/module_path:.*\/wallpaper\.png$$/d' -e '/module_path:.*\/image-decoder$$/d') $(if $(WALLPAPER_OVERLAY),,-e '/module_path:.*\/overlay\.png$$/d') -e ''
 USER_RUSTFLAGS := -C relocation-model=static -C link-arg=--image-base=0x400000
@@ -105,7 +108,7 @@ esp-image: kernel user $(LIMINE_DIR)
 	mcopy -i $(ESP_IMAGE) $(KERNEL) ::/boot/kernel
 	for p in $(USER_PROGRAMS); do mcopy -i $(ESP_IMAGE) user/$$p/target/$(USER_TARGET)/release/$$p ::/boot/user/$$p || exit 1; done
 	for p in $(USER_WORKSPACE_PROGRAMS); do mcopy -i $(ESP_IMAGE) user/target/$(USER_TARGET)/release/$$p ::/boot/user/$$p || exit 1; done
-	for p in $(APP_PROGRAMS); do mcopy -i $(ESP_IMAGE) apps/target/$(USER_TARGET)/release/$$p ::/boot/user/$$p || exit 1; done
+	for p in $(APP_PROGRAMS) $(APP_SERVICES); do mcopy -i $(ESP_IMAGE) apps/target/$(USER_TARGET)/release/$$p ::/boot/user/$$p || exit 1; done
 	$(if $(WALLPAPER_PNG),mcopy -i $(ESP_IMAGE) "assets/wallpaper/$(WALLPAPER_PNG)" ::/boot/user/wallpaper.png)
 	$(if $(WALLPAPER_OVERLAY),mcopy -i $(ESP_IMAGE) "assets/logo/$(WALLPAPER_OVERLAY)" ::/boot/user/overlay.png)
 	fsck.fat -n $(ESP_IMAGE)
@@ -131,7 +134,7 @@ define make_iso
 	mkdir -p $(2)/boot/user
 	for p in $(USER_PROGRAMS); do cp user/$$p/target/$(USER_TARGET)/release/$$p $(2)/boot/user/ || exit 1; done
 	for p in $(USER_WORKSPACE_PROGRAMS) $(INSTALLER); do cp user/target/$(USER_TARGET)/release/$$p $(2)/boot/user/ || exit 1; done
-	for p in $(APP_PROGRAMS); do cp apps/target/$(USER_TARGET)/release/$$p $(2)/boot/user/ || exit 1; done
+	for p in $(APP_PROGRAMS) $(APP_SERVICES); do cp apps/target/$(USER_TARGET)/release/$$p $(2)/boot/user/ || exit 1; done
 	$(if $(WALLPAPER_PNG),cp "assets/wallpaper/$(WALLPAPER_PNG)" $(2)/boot/user/wallpaper.png)
 	$(if $(WALLPAPER_OVERLAY),cp "assets/logo/$(WALLPAPER_OVERLAY)" $(2)/boot/user/overlay.png)
 	cp $(LIMINE_DIR)/limine-bios.sys $(LIMINE_DIR)/limine-bios-cd.bin \

@@ -94,8 +94,8 @@ mod title;
 mod target {
     use super::compositor::{Client, Compositor, CopyResult, PixelTransport};
     use super::connections::{
-        ConnectionStatus, INPUT_READY, LAUNCH_READY, SessionError, THEME_READY, endpoint_bit,
-        finish_disconnect, finish_reply, receive_error, serve_connections,
+        ConnectionStatus, INPUT_READY, LAUNCH_READY, POWERBOX_READY, SessionError, THEME_READY,
+        endpoint_bit, finish_disconnect, finish_reply, receive_error, serve_connections,
     };
     use super::display::Display;
     use super::dock::Entry;
@@ -282,6 +282,7 @@ mod target {
                 uses_escape: [false; 8],
                 refit: 0,
                 autohide_deadline: None,
+                trusted: 0,
             }))
         } else {
             None
@@ -303,7 +304,22 @@ mod target {
             .is_some()
             .then(|| start.capability("settings"))
             .flatten();
-        serve(connections, input, launcher, power, settings, &mut pixels)
+        // The file dialog service's link (ADR-0037): the managed desktop only.
+        let powerbox = pixels
+            .managed
+            .is_some()
+            .then(|| start.capability("powerbox"))
+            .flatten()
+            .map(OwnedHandle::from_received);
+        serve(
+            connections,
+            input,
+            launcher,
+            power,
+            settings,
+            powerbox,
+            &mut pixels,
+        )
     }
 
     fn run_desktop(start: Startup<'_>) -> Result<(), SessionError> {
@@ -360,6 +376,8 @@ mod target {
         endpoint: Endpoint,
         client: Client,
         waiting: Option<ReplyToken>,
+        /// A powerbox dialog window: the serial of the pick it shows.
+        dialog: Option<u64>,
     }
 
     impl Connection {
@@ -372,6 +390,7 @@ mod target {
                 _handle: handle,
                 client,
                 waiting: None,
+                dialog: None,
             })
         }
 
@@ -388,6 +407,7 @@ mod target {
                 _handle: handle,
                 client,
                 waiting: None,
+                dialog: None,
             })
         }
     }
@@ -398,10 +418,21 @@ mod target {
         launcher: Option<Endpoint>,
         power: Option<Handle>,
         settings: Option<Handle>,
+        powerbox: Option<OwnedHandle>,
         pixels: &mut NativePixels<'_>,
     ) -> Result<(), SessionError> {
         let owned_notification = Notification::create()?;
         let notification = Notification(owned_notification.handle());
+        let mut link = powerbox.and_then(|endpoint| {
+            Endpoint(endpoint.handle())
+                .bind(Some((notification, POWERBOX_READY)))
+                .ok()?;
+            Some(PowerboxLink {
+                endpoint,
+                waiting: None,
+                connected: false,
+            })
+        });
         // Before the first paint, so the desktop starts in the saved theme.
         super::theme::start(settings, notification);
         let mut worker =
@@ -477,6 +508,10 @@ mod target {
             keep_desktop,
             &mut service,
             |blocking, slots, (compositor, pixels)| -> Result<u64, SessionError> {
+                let mut opened = 0;
+                if !trusted.get() {
+                    opened = serve_powerbox(&mut link, slots, compositor, pixels, notification)?;
+                }
                 let title_deadline = if trusted.get() {
                     None
                 } else {
@@ -533,7 +568,10 @@ mod target {
                     Err(Error::WouldBlock) if !blocking => 0,
                     Err(Error::TimedOut) => 0,
                     result => result?,
-                };
+                } | opened;
+                if bits & POWERBOX_READY != 0 && !trusted.get() {
+                    bits |= serve_powerbox(&mut link, slots, compositor, pixels, notification)?;
+                }
                 if bits & INPUT_READY != 0
                     && let Some(handle) = input
                 {
@@ -1125,7 +1163,7 @@ mod target {
                         if let Some(connection) = slot {
                             connection.client.expire(now);
                             pixels.sync(&connection.client)?;
-                            if connection.wait_ready() {
+                            if connection.wait_ready(compositor) {
                                 bits |= endpoint_bit(index)?;
                             }
                         }
@@ -1134,7 +1172,7 @@ mod target {
                 Ok(if trusted.get() {
                     0
                 } else {
-                    bits & !(INPUT_READY | LAUNCH_READY | THEME_READY)
+                    bits & !(INPUT_READY | LAUNCH_READY | THEME_READY | POWERBOX_READY)
                 })
             },
             |connection, (compositor, pixels)| {
@@ -1165,10 +1203,223 @@ mod target {
     }
 
     impl Connection {
-        fn wait_ready(&self) -> bool {
+        fn wait_ready(&self, compositor: &Compositor<OwnedHandle>) -> bool {
             self.waiting.is_some()
-                && self.client.waiting_event() != CompositorEvent::Rejected(Rejection::NoEvent)
+                && (self.client.waiting_event() != CompositorEvent::Rejected(Rejection::NoEvent)
+                    || compositor.has_pick_result(self.client.id()))
         }
+    }
+
+    /// The compositor's end of the powerbox link (ADR-0037).
+    struct PowerboxLink {
+        endpoint: OwnedHandle,
+        /// The powerbox's `NEXT`, held until there is a job or an exited app.
+        waiting: Option<ReplyToken>,
+        /// It has called once: picks are no longer `Unavailable`.
+        connected: bool,
+    }
+
+    /// Answer the powerbox's calls, hand it the next job (with a new
+    /// trusted dialog window) or exited app when it waits, and take away
+    /// dialog windows whose pick ended. Returns the endpoint bits of
+    /// dialog windows it opened, so their first calls are served.
+    fn serve_powerbox(
+        link: &mut Option<PowerboxLink>,
+        slots: &mut [Option<Connection>],
+        compositor: &mut Compositor<OwnedHandle>,
+        pixels: &mut NativePixels<'_>,
+        notification: Notification,
+    ) -> Result<u64, Error> {
+        use toren_gui_proto::powerbox::{Event, Failure, Job, Request, encode_answer};
+        while let Some(closing) = compositor.picker().take_closing() {
+            let slot = closing.dialog as usize;
+            if let Some(connection) = slots.get_mut(slot)
+                && connection
+                    .as_ref()
+                    .is_some_and(|c| c.dialog == Some(closing.serial))
+                && let Some(connection) = connection.take()
+            {
+                let _ = connection.endpoint.bind(None);
+                compositor.disconnect(connection.client);
+                pixels.show(slot, WindowView::Closed)?;
+            }
+        }
+        let Some(current) = link.as_mut() else {
+            return Ok(0);
+        };
+        // SAFETY: only the compositor's event loop uses this buffer.
+        let storage = &raw mut POWERBOX_STORAGE;
+        let storage = unsafe { &mut *storage };
+        loop {
+            let mut message = Message::new(storage)?;
+            let mut token =
+                match Endpoint(current.endpoint.handle()).recv(&mut message, Deadline::Now) {
+                    Ok(token) => token,
+                    Err(Error::WouldBlock | Error::TimedOut) => break,
+                    Err(_) => {
+                        // The powerbox is gone: every open pick ends.
+                        let _ = debug_write("gui-control-server: powerbox gone\n");
+                        compositor.set_powerbox(false);
+                        *link = None;
+                        return Ok(0);
+                    }
+                };
+            let mut received = message.caps().map(OwnedHandle::from_received);
+            let handle = received.next();
+            let extra = received.next();
+            drop(received);
+            if !current.connected {
+                current.connected = true;
+                compositor.set_powerbox(true);
+                let _ = debug_write("gui-control-server: powerbox connected\n");
+                // A pick for an app window that does not exist: the dialog
+                // shows without a parent (apps/check-powerbox.py).
+                #[cfg(feature = "test-powerbox")]
+                {
+                    let picker = compositor.picker();
+                    picker.stage_texts(&toren_gui_proto::PickTexts::NONE);
+                    let app = super::picker::AppIdentity {
+                        instance: 1,
+                        grants: super::picker::GRANT_FILES,
+                    };
+                    picker.start(
+                        99,
+                        app,
+                        toren_gui_proto::PickRequest::open_file(false, false),
+                    );
+                }
+            }
+            let answer = match Request::decode(message.bytes()) {
+                Ok(request)
+                    if request.takes_capability() != handle.is_some() || extra.is_some() =>
+                {
+                    Err(Failure::Malformed)
+                }
+                Ok(Request::Next) if current.waiting.is_none() => {
+                    current.waiting = Some(token);
+                    continue;
+                }
+                Ok(Request::Next) => Err(Failure::Malformed),
+                Ok(Request::Chosen { serial, kind, name }) => match handle {
+                    Some(handle) => {
+                        #[cfg(feature = "test-powerbox")]
+                        {
+                            let _ = debug_write("gui-control-server: pick chosen ");
+                            let _ = debug_write(name);
+                            let _ = debug_write("\n");
+                        }
+                        compositor.pick_chosen(serial, kind, name, handle)
+                    }
+                    None => Err(Failure::Malformed),
+                },
+                Ok(Request::End { serial, reason }) => {
+                    let ended = compositor.pick_ended(serial, reason);
+                    #[cfg(feature = "test-powerbox")]
+                    {
+                        let _ = debug_write(match reason {
+                            toren_gui_proto::PickEnd::Done => {
+                                "gui-control-server: pick ended done\n"
+                            }
+                            toren_gui_proto::PickEnd::Cancelled => {
+                                "gui-control-server: pick ended cancelled\n"
+                            }
+                            _ => "gui-control-server: pick ended unavailable\n",
+                        });
+                        // The first pick was an open; the second saves.
+                        if serial == 1 {
+                            let picker = compositor.picker();
+                            picker.stage_texts(&toren_gui_proto::PickTexts {
+                                name: "new.txt",
+                                ..toren_gui_proto::PickTexts::NONE
+                            });
+                            let app = super::picker::AppIdentity {
+                                instance: 1,
+                                grants: super::picker::GRANT_FILES,
+                            };
+                            picker.start(99, app, toren_gui_proto::PickRequest::save_file());
+                        }
+                    }
+                    ended
+                }
+                Err(_) => Err(Failure::Malformed),
+            };
+            let mut reply = Message::new(storage)?;
+            let len =
+                encode_answer(answer, reply.buffer_mut()).map_err(|_| Error::InvalidArgument)?;
+            reply.set_len(len)?;
+            let _ = token.reply(reply);
+        }
+        if current.waiting.is_none() {
+            return Ok(0);
+        }
+        let mut message = Message::new(storage)?;
+        if let Some(app) = compositor.picker().take_gone() {
+            let len = Event::AppGone(app)
+                .encode(message.buffer_mut())
+                .map_err(|_| Error::InvalidArgument)?;
+            message.set_len(len)?;
+            if let Some(mut token) = current.waiting.take() {
+                let _ = token.reply(message);
+            }
+            return Ok(0);
+        }
+        // A dialog window takes a free slot, never the terminal's pinned
+        // slot 0 nor the one a launch in progress reserved.
+        let reserved = pixels.managed.as_ref().and_then(|m| m.launch);
+        let Some(slot) = (1..slots.len())
+            .rev()
+            .find(|&slot| slots[slot].is_none() && reserved != Some(slot))
+        else {
+            return Ok(0);
+        };
+        let Some(job) = compositor.picker().next_undispatched() else {
+            return Ok(0);
+        };
+        // The compositor keeps only the receive side, so the window closes
+        // when the powerbox drops its end.
+        let root = Endpoint::create()?;
+        let receiver = root.handle().derive(rights::RECEIVE, 0)?;
+        let sender = root
+            .handle()
+            .derive(rights::SEND | rights::GRANT, libtoren::flags::TRANSFERABLE)?;
+        drop(root);
+        let texts = compositor
+            .picker()
+            .texts(job.serial)
+            .unwrap_or(toren_gui_proto::PickTexts::NONE);
+        let event = Event::Job(Job {
+            serial: job.serial,
+            app: job.app,
+            request: job.request,
+            texts,
+        });
+        let len = event
+            .encode(message.buffer_mut())
+            .map_err(|_| Error::InvalidArgument)?;
+        message.set_len(len)?;
+        message.push_cap(sender.handle())?;
+        let sent = current.waiting.take().map(|mut token| token.reply(message));
+        // The send side moved with the reply.
+        core::mem::forget(sender);
+        if sent != Some(Ok(())) {
+            // Never reached the powerbox: the pick cannot be shown.
+            let _ = compositor.pick_ended(job.serial, toren_gui_proto::PickEnd::Unavailable);
+            return Ok(0);
+        }
+        let Some(managed) = pixels.managed.as_deref_mut() else {
+            return Ok(0);
+        };
+        let mut connection =
+            Connection::with_extent(receiver, slot as u64, managed.layout.extent(slot))?;
+        connection.dialog = Some(job.serial);
+        let bit = endpoint_bit(slot)?;
+        connection.endpoint.bind(Some((notification, bit)))?;
+        managed.layout.set_modal(slot, Some(job.client as usize));
+        managed.trusted |= 1 << slot;
+        compositor.picker().set_dialog(job.serial, slot as u64);
+        pixels.visible[slot] = WindowView::Normal;
+        slots[slot] = Some(connection);
+        Ok(bit)
     }
 
     fn receive(
@@ -1177,7 +1428,7 @@ mod target {
         storage: &mut [u8],
         pixels: &mut NativePixels<'_>,
     ) -> Result<ConnectionStatus, Error> {
-        if connection.wait_ready() {
+        if connection.wait_ready(compositor) {
             let token = connection.waiting.take().ok_or(Error::InvalidArgument)?;
             let request = ClientMessage {
                 generation: 0,
@@ -1206,6 +1457,20 @@ mod target {
             }
         };
         let decoded = ClientMessage::read_with_attachment(&request).ok();
+        // A pick's texts stay in the message (protocol 12); keep them
+        // before the reply reuses the buffer.
+        if let Some((
+            ClientMessage {
+                event: ClientEvent::Pick(_),
+                ..
+            },
+            _,
+        )) = decoded
+        {
+            compositor
+                .picker()
+                .stage_texts(&toren_gui_proto::PickTexts::of(request.bytes()).unwrap_or_default());
+        }
         let mut received = [const { None }; 4];
         for (slot, handle) in received.iter_mut().zip(request.caps()) {
             *slot = Some(OwnedHandle::from_received(handle));
@@ -1245,10 +1510,20 @@ mod target {
     ) -> Result<ConnectionStatus, Error> {
         let mut message = Message::new(storage)?;
         if !reply.empty {
-            reply
-                .message
-                .write_ipc(&mut message)
-                .map_err(|_| Error::InvalidArgument)?;
+            if matches!(reply.message.event, CompositorEvent::FileChosen { .. }) {
+                let (name, handle) = compositor
+                    .chosen(connection.client.id())
+                    .ok_or(Error::InvalidArgument)?;
+                reply
+                    .message
+                    .write_with_handle(&mut message, name, handle.handle())
+                    .map_err(|_| Error::InvalidArgument)?;
+            } else {
+                reply
+                    .message
+                    .write_ipc(&mut message)
+                    .map_err(|_| Error::InvalidArgument)?;
+            }
         }
         let fits = message.bytes().len() <= token.capacity();
         if !fits {
@@ -1267,6 +1542,10 @@ mod target {
             || {
                 if fits {
                     compositor.delivered(&mut connection.client, reply, pixels)?;
+                    // A chosen object's capability moved with the reply.
+                    if let Some(handle) = compositor.take_delivered_handle() {
+                        core::mem::forget(handle);
+                    }
                 }
                 Ok(())
             },
@@ -1640,6 +1919,8 @@ mod target {
     static mut COMPOSITOR: Compositor<OwnedHandle> = Compositor::new(DAMAGE);
     static mut SNAPSHOT: [u8; BYTES] = [0; BYTES];
     static mut MANAGED: Option<Managed> = None;
+    static mut POWERBOX_STORAGE: [u8; toren_gui_proto::powerbox::MAX_ENCODED] =
+        [0; toren_gui_proto::powerbox::MAX_ENCODED];
 
     const TITLE_INTERVAL_NS: u64 = 250_000_000;
 
@@ -1674,6 +1955,9 @@ mod target {
         refit: u8,
         /// A pointer resting on an edge reveals its components then.
         autohide_deadline: Option<u64>,
+        /// Trusted windows (the powerbox's dialogs, ADR-0037), a bit per
+        /// slot: their title bar has the trusted marker no app can draw.
+        trusted: u8,
     }
 
     impl Managed {
@@ -1860,29 +2144,42 @@ mod target {
 
     /// Width of the window border in logical pixels (GUI-098).
     const BORDER: u32 = 1;
+    /// Width of the trust border around a trusted window (ADR-0024
+    /// section 4, ADR-0037): wider than `BORDER` and in the trusted accent,
+    /// outside the client's pixels where no app can draw.
+    const TRUST_BORDER: u32 = 3;
+    /// Width of the trusted marker at the left of a trusted title bar.
+    const TRUSTED_MARK: u32 = 6;
 
-    /// Draw a `BORDER`-wide frame around `window`, in `surface_raised` like
-    /// the focused title bar so it shows on the plain background, which the
-    /// apps' own backgrounds share. Sides that would leave the screen are
-    /// skipped.
-    fn draw_border(display: &Display, output: Output, window: Rect) -> Result<(), Error> {
+    /// Draw a `thickness`-wide frame in `colour` around `window`: `BORDER`
+    /// in `surface_raised` like the focused title bar so it shows on the
+    /// plain background, which the apps' own backgrounds share, or
+    /// `TRUST_BORDER` in the trusted accent. Sides that would leave the
+    /// screen are skipped.
+    fn draw_border(
+        display: &Display,
+        output: Output,
+        window: Rect,
+        thickness: u32,
+        colour: [u8; 3],
+    ) -> Result<(), Error> {
+        let t = thickness;
         let Rect(x, y, width, height) = window;
-        let colour = palette().surface_raised;
-        let left = x.saturating_sub(BORDER);
-        let right = (x + width + BORDER).min(output.width);
-        let top = y.saturating_sub(BORDER);
-        let bottom = (y + height + BORDER).min(output.height);
-        if y >= BORDER {
-            display.fill_rect(left, top, right - left, BORDER, colour)?;
+        let left = x.saturating_sub(t);
+        let right = (x + width + t).min(output.width);
+        let top = y.saturating_sub(t);
+        let bottom = (y + height + t).min(output.height);
+        if y >= t {
+            display.fill_rect(left, top, right - left, t, colour)?;
         }
-        if y + height + BORDER <= output.height {
-            display.fill_rect(left, y + height, right - left, BORDER, colour)?;
+        if y + height + t <= output.height {
+            display.fill_rect(left, y + height, right - left, t, colour)?;
         }
-        if x >= BORDER {
-            display.fill_rect(left, top, BORDER, bottom - top, colour)?;
+        if x >= t {
+            display.fill_rect(left, top, t, bottom - top, colour)?;
         }
-        if x + width + BORDER <= output.width {
-            display.fill_rect(x + width, top, BORDER, bottom - top, colour)?;
+        if x + width + t <= output.width {
+            display.fill_rect(x + width, top, t, bottom - top, colour)?;
         }
         Ok(())
     }
@@ -1945,13 +2242,15 @@ mod target {
                 return Ok(());
             };
             // Every window rect the callers damage also covers its border,
-            // one pixel outside it (compose_clipped clips to the screen).
+            // up to TRUST_BORDER pixels outside it (compose_clipped clips to
+            // the screen).
             let Rect(x, y, width, height) = damage;
+            let edge = BORDER.max(TRUST_BORDER);
             let damage = Rect(
-                x.saturating_sub(BORDER),
-                y.saturating_sub(BORDER),
-                width.saturating_add(x.min(BORDER) + BORDER),
-                height.saturating_add(y.min(BORDER) + BORDER),
+                x.saturating_sub(edge),
+                y.saturating_sub(edge),
+                width.saturating_add(x.min(edge) + edge),
+                height.saturating_add(y.min(edge) + edge),
             );
             display.compose_clipped(damage, || {
                 managed.desktop.paint_background(display)?;
@@ -1966,17 +2265,29 @@ mod target {
                         // The compositor's border around the whole window
                         // (ADR-0024 sections 2 and 4), outside the client's
                         // pixels; full screen has none.
+                        let trusted = managed.trusted & (1 << slot) != 0;
                         if bar != 0 {
-                            draw_border(display, output, Rect(x, y, width, bar + height))?;
+                            let (thickness, colour) = if trusted {
+                                (TRUST_BORDER, TRUSTED.accent)
+                            } else {
+                                (BORDER, palette().surface_raised)
+                            };
+                            let frame = Rect(x, y, width, bar + height);
+                            draw_border(display, output, frame, thickness, colour)?;
                         }
                         if bar != 0 && damage.intersect(Rect(x, y, width, TITLE)).is_some() {
-                            let title_bg = if managed.layout.focus() == Some(slot) {
-                                palette().surface_raised
-                            } else {
-                                palette().surface
+                            let focused = managed.layout.focus() == Some(slot);
+                            // A trusted window (the file dialog, ADR-0037)
+                            // keeps the trusted colours whatever the theme.
+                            let title_bg = match (trusted, focused) {
+                                (true, true) => TRUSTED.surface_raised,
+                                (true, false) => TRUSTED.surface,
+                                (false, true) => palette().surface_raised,
+                                (false, false) => palette().surface,
                             };
                             display.fill_rect(x, y, width, TITLE, title_bg)?;
-                            let buttons = if managed.layout.maximizable(slot) {
+                            let buttons = managed.layout.buttons(slot);
+                            if buttons == 3 {
                                 // Maximize: a box, or two stacked boxes to restore.
                                 let left = x + width - 28;
                                 let outline = |x: u32, y: u32, w: u32, h: u32| {
@@ -1993,12 +2304,46 @@ mod target {
                                     display.fill_rect(left, y + 9, 7, 7, title_bg)?;
                                     outline(left, y + 9, 7, 7)?;
                                 }
-                                3
+                            }
+                            if trusted {
+                                // The trusted marker: an accent bar and the
+                                // word "System" in the accent (never colour
+                                // alone, ADR-0024 section 4), which no app
+                                // can put in a title bar.
+                                display.fill_rect(x, y, TRUSTED_MARK, TITLE, TRUSTED.accent)?;
+                                let mark = super::i18n::text("window-trusted-mark");
+                                let room = width - TRUSTED_MARK - 4 - buttons * 16;
+                                let mark_width = (mark.chars().count() as u32 * 8 + 8).min(room);
+                                display.text_in(
+                                    x + TRUSTED_MARK + 4,
+                                    y + 4,
+                                    mark_width,
+                                    mark,
+                                    TRUSTED.accent,
+                                )?;
+                                display.text_in(
+                                    x + TRUSTED_MARK + 4 + mark_width,
+                                    y + 4,
+                                    room - mark_width,
+                                    title,
+                                    TRUSTED.text,
+                                )?;
                             } else {
-                                2
-                            };
-                            display.desktop_text(x + 4, y + 4, width - 4 - buttons * 16, title)?;
-                            display.desktop_text(x + width - buttons * 16 + 4, y + 4, 12, "-")?;
+                                display.desktop_text(
+                                    x + 4,
+                                    y + 4,
+                                    width - 4 - buttons * 16,
+                                    title,
+                                )?;
+                            }
+                            if buttons >= 2 {
+                                display.desktop_text(
+                                    x + width - buttons * 16 + 4,
+                                    y + 4,
+                                    12,
+                                    "-",
+                                )?;
+                            }
                             display.desktop_text(x + width - 12, y + 4, 12, "x")?;
                         }
                         let y = y + bar;
@@ -2198,6 +2543,7 @@ mod target {
                     managed.titles[slot] = None;
                     managed.pending_titles[slot] = None;
                     managed.title_after[slot] = 0;
+                    managed.trusted &= !(1 << slot);
                     self.windows[slot].fill(0);
                     if let Some(store) = self.store.as_mut() {
                         store.close(slot)?;
@@ -2252,6 +2598,10 @@ mod target {
                 let Point(width, height) = managed.layout.extent(slot);
                 let new = !managed.layout.has_window(slot);
                 managed.layout.open(slot);
+                // A new trusted dialog takes the focus (ADR-0037).
+                if new && managed.trusted & (1 << slot) != 0 {
+                    managed.layout.focus_window(slot);
+                }
                 if new && let Some(Point(x, y)) = managed.layout.origin(slot) {
                     let bar = managed.layout.title_height(slot);
                     self.repaint_managed(Rect(x, y + bar, width, height))?;
@@ -2347,9 +2697,11 @@ mod target {
                 let managed = self.managed.as_mut().ok_or(Error::InvalidArgument)?;
                 let new = !managed.layout.has_window(slot);
                 managed.layout.open(slot);
-                // The first frame of a keyboard launch takes the focus.
-                let focus = managed.launched == Some(slot)
-                    && core::mem::take(&mut managed.focus_next_launch);
+                // The first frame of a keyboard launch takes the focus, and
+                // so does a new trusted dialog (ADR-0037).
+                let focus = (managed.launched == Some(slot)
+                    && core::mem::take(&mut managed.focus_next_launch))
+                    || (new && managed.trusted & (1 << slot) != 0);
                 if focus {
                     managed.layout.focus_window(slot);
                 }
