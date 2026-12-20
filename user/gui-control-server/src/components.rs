@@ -91,6 +91,7 @@ impl Component {
     }
 
     /// A press on this component is in progress (a click or a move).
+    #[cfg_attr(test, allow(dead_code))]
     pub fn grabbed(&self) -> bool {
         self.grab.is_some()
     }
