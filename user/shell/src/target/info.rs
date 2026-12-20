@@ -65,7 +65,7 @@ const POOL_FLAGS: [&str; 6] = [
     "write-combining",
 ];
 const SEVERITIES: [&str; 5] = ["debug", "info", "warning", "error", "fatal"];
-const EVENTS: [(&str, Msg); 11] = [
+const EVENTS: [(&str, Msg); 12] = [
     ("BOOT_COMPLETE", Msg::EvBootComplete),
     ("CPU_EXCEPTION", Msg::EvCpuException),
     ("KERNEL_PANIC", Msg::EvKernelPanic),
@@ -77,6 +77,7 @@ const EVENTS: [(&str, Msg); 11] = [
     ("SMP_STARTED", Msg::EvSmpStarted),
     ("USER_FAULT", Msg::EvUserFault),
     ("MEMORY_REVOKED", Msg::EvMemoryRevoked),
+    ("WALLPAPER_UNAVAILABLE", Msg::EvWallpaperUnavailable),
 ];
 const EVENT_KEYS: [&str; 22] = [
     "version",

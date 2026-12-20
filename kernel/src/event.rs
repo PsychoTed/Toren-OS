@@ -55,6 +55,7 @@ stable_ids! {
         SmpStarted = 9, "SMP_STARTED";
         UserFault = 10, "USER_FAULT";
         MemoryRevoked = 11, "MEMORY_REVOKED";
+        WallpaperUnavailable = 12, "WALLPAPER_UNAVAILABLE";
     }
 }
 
