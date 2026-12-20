@@ -6,7 +6,7 @@ use toren_gui::app::*;
 pub struct Weave {
     game: Game,
     best: u32,
-    held: [u8; 4],
+    held: [bool; 4],
     help: bool,
     last: Duration,
     credit: u128,
@@ -17,7 +17,7 @@ impl Default for Weave {
         Self {
             game: Game::new(73),
             best: 0,
-            held: [0; 4],
+            held: [false; 4],
             help: false,
             last: Duration::ZERO,
             credit: 0,
@@ -41,7 +41,7 @@ impl Weave {
         !self.help
             && !self.game.paused
             && (self.game.phase == Phase::Flight
-                || self.game.phase == Phase::Ready && self.held.iter().any(|&v| v > 0))
+                || self.game.phase == Phase::Ready && self.held.contains(&true))
     }
 }
 impl App for Weave {
@@ -88,11 +88,11 @@ impl App for Weave {
                 g.slow = slow;
                 self.help = false;
                 self.credit = 0;
-                self.held.fill(0);
+                self.held.fill(false);
             }
             Msg::Help => {
                 self.help = !self.help;
-                self.held.fill(0);
+                self.held.fill(false);
             }
             Msg::Slow => g.slow = !g.slow,
             Msg::Pause => {
@@ -101,11 +101,10 @@ impl App for Weave {
                 } else {
                     g.paused = !g.paused
                 }
-                self.held.fill(0);
+                self.held.fill(false);
             }
             _ if self.help || g.paused => {}
-            // GUI-116: releases may never arrive. Each repeat renews 100 ms.
-            Msg::Hold(i, on) => self.held[i] = if on { 12 } else { 0 },
+            Msg::Hold(i, on) => self.held[i] = on,
             Msg::Aim(x, launch) => {
                 g.steer(x);
                 if launch {
@@ -124,9 +123,8 @@ impl App for Weave {
                 while self.credit >= 1_000_000_000 {
                     self.credit -= 1_000_000_000;
                     let [l, a, r, d] = self.held;
-                    let input = (((r | d) > 0) as i8 - ((l | a) > 0) as i8) as f32;
+                    let input = ((r || d) as i8 - (l || a) as i8) as f32;
                     g.step(input, STEP);
-                    self.held = self.held.map(|n| n.saturating_sub(1));
                 }
                 self.best = self.best.max(g.score);
             }
