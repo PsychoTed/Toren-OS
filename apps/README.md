@@ -51,6 +51,7 @@ make iso                                            # builds apps/ with the rest
 make iso APP_FEATURES=calculator/test-trace         # apps print their semantic tree
 python3 apps/check-calculator.py build/toren-x86_64.iso
 python3 tools/check-apps.py                         # manifests and workspace agree
+python3 tools/check-menu-growth.py                  # compositor tests with extra apps
 ```
 
 ## Adding an app
@@ -90,6 +91,12 @@ the compositor or `limine.conf` names it. For an app with the ID `echo-grid`:
    adds its module to every boot entry; the compositor's build script reads the
    manifests and puts the app in the Apps menu (Programs, under its category;
    a category with no app has no heading).
+   Because the menu grows with every manifest, also run the compositor's tests
+   with the new app in place: `cargo test --manifest-path user/Cargo.toml -p
+   gui-control-server`. They must pass whatever the app count;
+   `python3 tools/check-menu-growth.py` (run in CI) adds throwaway manifests
+   to prove it. A failure there is a compositor bug, not a manifest error:
+   report it as a finding rather than changing the manifest.
 
 ### Run and test it in QEMU
 

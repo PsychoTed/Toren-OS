@@ -8,6 +8,7 @@ on:
       - "gui/keymap/**"
       - "gui/i18n/**"
       - "tools/check-i18n.py"
+      - "tools/check-menu-growth.py"
       # The compositor's build script reads the app manifests (ADR-0036).
       - "apps/*/app.conf"
       - "apps/*/i18n/**"
@@ -21,6 +22,7 @@ on:
       - "gui/keymap/**"
       - "gui/i18n/**"
       - "tools/check-i18n.py"
+      - "tools/check-menu-growth.py"
       # The compositor's build script reads the app manifests (ADR-0036).
       - "apps/*/app.conf"
       - "apps/*/i18n/**"
@@ -66,6 +68,8 @@ jobs:
           cargo test --locked --manifest-path gui/proto/Cargo.toml --all-features
           cargo test --locked --manifest-path gui/keymap/Cargo.toml
           cargo test --locked --manifest-path gui/i18n/Cargo.toml
+      - name: Compositor tests with extra app manifests (GUI-105)
+        run: python3 -I tools/check-menu-growth.py .
       - name: Freestanding ELF checks
         env:
           RUSTFLAGS: "-C relocation-model=static -C link-arg=--image-base=0x400000"
