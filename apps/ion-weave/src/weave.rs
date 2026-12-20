@@ -6,6 +6,7 @@ use toren_gui::app::*;
 pub struct Weave {
     game: Game,
     best: u32,
+    saved: Option<u32>,
     held: [bool; 4],
     help: bool,
     last: Duration,
@@ -17,6 +18,7 @@ impl Default for Weave {
         Self {
             game: Game::new(73),
             best: 0,
+            saved: None,
             held: [false; 4],
             help: false,
             last: Duration::ZERO,
@@ -35,8 +37,34 @@ pub enum Msg {
     New,
     Slow,
     Help,
+    Suspend,
+    Data(bool),
 }
 impl Weave {
+    fn load(&mut self, bytes: Option<&[u8]>) {
+        let disk = match bytes {
+            Some(raw) => core::str::from_utf8(raw)
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok()),
+            None => Some(0),
+        };
+        // Never replace an unreadable record with a possibly lower score.
+        self.saved = disk;
+        if let Some(value) = disk {
+            self.best = self.best.max(value);
+        }
+    }
+    fn pending_record(&self) -> Option<u32> {
+        self.saved.filter(|&old| self.best > old).map(|_| self.best)
+    }
+    fn save(&mut self, write: impl FnOnce(&[u8]) -> bool) {
+        use alloc::string::ToString;
+        if let Some(score) = self.pending_record()
+            && write(score.to_string().as_bytes())
+        {
+            self.saved = Some(score);
+        }
+    }
     fn running(&self) -> bool {
         !self.help
             && !self.game.paused
@@ -79,9 +107,35 @@ impl App for Weave {
             _ => return None,
         })
     }
+    fn key_release(&self, e: &KeyEvent) -> Option<Msg> {
+        self.key(e)
+    }
+    fn activity(&self, a: Activity) -> Option<Msg> {
+        (!a.focused || a.minimized).then_some(Msg::Suspend)
+    }
+    fn data_ready(&self, available: bool) -> Option<Msg> {
+        Some(Msg::Data(available))
+    }
     fn update(&mut self, m: Msg) -> Task {
         let g = &mut self.game;
+        #[cfg(target_os = "none")]
+        let previous = self.best;
+        #[cfg(target_os = "none")]
+        let loading = matches!(m, Msg::Data(true));
         match m {
+            Msg::Suspend => {
+                self.held.fill(false);
+                g.paused = true;
+            }
+            Msg::Data(available) => {
+                self.saved = None;
+                if available {
+                    #[cfg(target_os = "none")]
+                    if let Ok(bytes) = toren_app::data::read("best") {
+                        self.load(bytes.as_deref());
+                    }
+                }
+            }
             Msg::New => {
                 let slow = g.slow;
                 *g = Game::new(73);
@@ -128,6 +182,10 @@ impl App for Weave {
                 }
                 self.best = self.best.max(g.score);
             }
+        }
+        #[cfg(target_os = "none")]
+        if loading || self.best > previous {
+            self.save(|bytes| toren_app::data::write("best", bytes).is_ok());
         }
         if !self.running() {
             self.last = Duration::ZERO;
@@ -313,6 +371,35 @@ mod tests {
     }
 
     #[test]
+    fn record_survives_restart_and_late_data() {
+        let mut w = Weave::default();
+        w.load(Some(b"1200"));
+        w.update(Msg::New);
+        assert_eq!(w.best, 1200);
+        assert_eq!(w.pending_record(), None);
+        w.best = 1300;
+        w.load(Some(b"1250"));
+        assert_eq!(w.pending_record(), Some(1300));
+        w.load(Some(b"bad"));
+        assert_eq!(w.pending_record(), None);
+        w.load(None);
+        assert_eq!(w.pending_record(), Some(1300));
+        let mut file = Vec::new();
+        w.save(|_| false);
+        assert_eq!(w.pending_record(), Some(1300));
+        w.save(|bytes| {
+            file.extend_from_slice(bytes);
+            true
+        });
+        w.save(|_| panic!("unchanged score must not write"));
+        let mut reopened = Weave::default();
+        reopened.load(Some(&file));
+        assert_eq!(reopened.best, 1300);
+        w.update(Msg::Data(false));
+        assert_eq!(w.pending_record(), None);
+    }
+
+    #[test]
     fn scaled_hover_click_and_held_arrow() {
         for scale in [100, 125, 150] {
             let env = Environment {
@@ -350,6 +437,19 @@ mod tests {
             ui.key(scancode::ARROW_LEFT, false);
             ui.tick(Duration::from_millis(200));
             assert_eq!(bar, ui.app().game.bar);
+            ui.key(scancode::ARROW_LEFT, true);
+            ui.set_activity(false, false);
+            assert!(ui.app().game.paused);
+            assert_eq!(ui.app().held, [false; 4]);
+            assert!(ui.next_timer().is_none());
+            ui.set_activity(false, true);
+            ui.set_activity(true, false);
+            assert!(ui.app().game.paused);
+            ui.key(scancode::ESCAPE, true);
+            assert!(!ui.app().game.paused);
+            ui.set_activity(false, true);
+            assert!(ui.app().game.paused);
+            assert!(ui.next_timer().is_none());
         }
     }
 }

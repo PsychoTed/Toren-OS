@@ -1,4 +1,4 @@
-"""Check the real window. Manifest and compositor tests cover menu registration."""
+"""Launch through the Apps menu and check motion and pause in a real window."""
 import re
 import sys
 
@@ -11,7 +11,7 @@ def named(nodes, prefix):
 
 def check(iso, scale):
     with Toren(iso, scale=scale) as toren:
-        first = toren.start("ion-weave")
+        first = toren.launch("ion-weave")
         ball = named(first, "Ball ")
         assert ball and named(first, "Paddle") and named(first, "Score ")
         samples = []
