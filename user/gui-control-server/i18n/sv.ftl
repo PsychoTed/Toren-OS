@@ -32,6 +32,9 @@ menu-settings-localisation = Språk och region
 menu-settings-localisation-hint = Språk och tangentbordslayout
 menu-settings-appearance = Utseende
 menu-settings-appearance-hint = Tema och färger
+menu-settings-autohide-off = Dölj paneler: av
+menu-settings-autohide-on = Dölj paneler: på
+menu-settings-autohide-hint = Dölj panelerna när ett fönster är maximerat
 
 menu-power-off = Stäng av (P)
 menu-power-restart = Starta om (R)

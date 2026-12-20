@@ -32,6 +32,9 @@ menu-settings-localisation = Localisation
 menu-settings-localisation-hint = Language and keyboard layout
 menu-settings-appearance = Appearance
 menu-settings-appearance-hint = Theme and colours
+menu-settings-autohide-off = Hide panels: off
+menu-settings-autohide-on = Hide panels: on
+menu-settings-autohide-hint = Hide the panels while a window is maximized
 
 menu-power-off = Power off (P)
 menu-power-restart = Restart (R)

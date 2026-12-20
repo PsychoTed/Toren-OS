@@ -36,6 +36,8 @@ pub enum Target {
     Settings(&'static str),
     /// The existing trusted power flow, with its own confirmation.
     Power(PowerAction),
+    /// Turn `desktop.autohide` on or off; the menu stays open.
+    AutoHide,
 }
 
 impl Target {
@@ -45,12 +47,15 @@ impl Target {
             Self::App(id) => Some(id),
             Self::Place(_) => Some(FILES),
             Self::Settings(_) => Some(SETTINGS),
-            Self::Power(_) => None,
+            Self::Power(_) | Self::AutoHide => None,
         }
     }
 }
 
 pub const FILES: &str = "files";
+/// The auto-hide toggle's label in each state.
+pub const AUTOHIDE_OFF: &str = "menu-settings-autohide-off";
+pub const AUTOHIDE_ON: &str = "menu-settings-autohide-on";
 pub const SETTINGS: &str = "settings";
 
 /// One row on the right. A heading is a label only (the sub-groups of
@@ -128,6 +133,13 @@ pub const DEFAULT: &[Group] = &[
                 label: "menu-settings-appearance",
                 hint: Some("menu-settings-appearance-hint"),
                 target: Target::Settings("appearance"),
+            },
+            // A toggle the desktop handles itself (issue #491). The menu
+            // shows AUTOHIDE_ON instead of this label while it is on.
+            Row::Entry {
+                label: AUTOHIDE_OFF,
+                hint: Some("menu-settings-autohide-hint"),
+                target: Target::AutoHide,
             },
         ],
     },
@@ -427,7 +439,8 @@ mod tests {
         ];
         // App labels come from each app's own i18n/ (ADR-0036, apps.rs).
         let from_manifest = |id: &str| crate::apps::APPS[1..].iter().any(|a| a.label == id);
-        for id in message_ids(DEFAULT).filter(|id| !from_manifest(id)) {
+        let ids = message_ids(DEFAULT).chain([AUTOHIDE_ON]);
+        for id in ids.filter(|id| !from_manifest(id)) {
             for (language, file) in files {
                 let defined = file
                     .lines()

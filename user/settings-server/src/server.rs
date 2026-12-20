@@ -107,6 +107,7 @@ static mut STORAGE: Storage = Storage {
         Key::UsagePosition.default_value(),
         Key::DockPosition.default_value(),
         Key::DisplayScale.default_value(),
+        Key::AutoHide.default_value(),
     ],
     revision: 0,
     watchers: [const { None }; WATCHERS],

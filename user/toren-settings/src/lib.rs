@@ -25,6 +25,7 @@ pub enum Key {
     UsagePosition = 8,
     DockPosition = 9,
     DisplayScale = 10,
+    AutoHide = 11,
 }
 
 /// A movable desktop component (ADR-0028 section 6).
@@ -125,6 +126,16 @@ fn fraction(text: &str) -> Option<u16> {
 pub enum Look {
     Panel,
     Transparent,
+}
+
+/// When the desktop components hide (`desktop.autohide`, issue #491).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoHide {
+    /// Always shown; maximized windows stay between the component rows.
+    Off,
+    /// Hidden while the top window is maximized; a maximized window then
+    /// fills the output, and the components come back over it on demand.
+    Maximized,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,6 +266,7 @@ pub enum Value {
     ClockLook(Look),
     /// `display.scale`: percent, or `Scale::AUTO` (chosen from the screen).
     Scale(Scale),
+    AutoHide(AutoHide),
 }
 
 /// The desktop scale in percent (ADR-0033 section 8): `auto`, or one of
@@ -328,7 +340,7 @@ pub fn auto_scale(width: u32, height: u32, (width_cm, height_cm): (u8, u8)) -> u
 }
 
 impl Key {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Language,
         Self::Theme,
         Self::LayoutLocked,
@@ -340,6 +352,7 @@ impl Key {
         Self::UsagePosition,
         Self::DockPosition,
         Self::DisplayScale,
+        Self::AutoHide,
     ];
 
     /// The component whose placement this key stores.
@@ -369,6 +382,7 @@ impl Key {
             Self::UsagePosition => "desktop.primary.usage.position",
             Self::DockPosition => "desktop.primary.dock.position",
             Self::DisplayScale => "display.scale",
+            Self::AutoHide => "desktop.autohide",
         }
     }
 
@@ -390,7 +404,8 @@ impl Key {
             | Self::ClockLook
             | Self::TrayPosition
             | Self::UsagePosition
-            | Self::DockPosition => Scope::Desktop,
+            | Self::DockPosition
+            | Self::AutoHide => Scope::Desktop,
             _ => Scope::User,
         }
     }
@@ -408,6 +423,7 @@ impl Key {
             Self::UsagePosition => Value::Position(Component::Usage, Placement::Docked),
             Self::DockPosition => Value::Position(Component::Dock, Placement::Docked),
             Self::DisplayScale => Value::Scale(Scale::AUTO),
+            Self::AutoHide => Value::AutoHide(AutoHide::Off),
         }
     }
 
@@ -430,6 +446,8 @@ impl Key {
             (Self::ClockLook, 1) => Value::ClockLook(Look::Transparent),
             (Self::RepeatDelay, 100..=2000) => Value::RepeatDelay(raw as u16),
             (Self::DisplayScale, raw) => Value::Scale(Scale::from_raw(raw)?),
+            (Self::AutoHide, 0) => Value::AutoHide(AutoHide::Off),
+            (Self::AutoHide, 1) => Value::AutoHide(AutoHide::Maximized),
             _ => return None,
         })
     }
@@ -444,6 +462,8 @@ impl Key {
             (Self::ClockLook, "transparent") => 1,
             (Self::RepeatDelay, number) => number.parse().ok()?,
             (Self::DisplayScale, "auto") => 0,
+            (Self::AutoHide, "off") => 0,
+            (Self::AutoHide, "maximized") => 1,
             (Self::DisplayScale, percent) if percent != "0" => {
                 u32::from(percent.trim_end_matches('%').parse::<u16>().ok()?)
             }
@@ -463,6 +483,7 @@ impl Value {
             Self::Position(component, _) => component.key(),
             Self::ClockLook(_) => Key::ClockLook,
             Self::Scale(_) => Key::DisplayScale,
+            Self::AutoHide(_) => Key::AutoHide,
         }
     }
 
@@ -475,6 +496,7 @@ impl Value {
             Self::Position(_, placement) => placement.raw(),
             Self::ClockLook(look) => look as u32,
             Self::Scale(Scale(percent)) => u32::from(percent),
+            Self::AutoHide(mode) => mode as u32,
         }
     }
 }
@@ -499,6 +521,8 @@ impl fmt::Display for Value {
             Self::ClockLook(Look::Transparent) => text.write_str("transparent"),
             Self::Scale(scale) if scale.is_auto() => text.write_str("auto"),
             Self::Scale(Scale(percent)) => percent.fmt(text),
+            Self::AutoHide(AutoHide::Off) => text.write_str("off"),
+            Self::AutoHide(AutoHide::Maximized) => text.write_str("maximized"),
         }
     }
 }
@@ -888,6 +912,8 @@ mod tests {
             (Key::DockPosition, "0.5000,1.0000"),
             (Key::ClockLook, "panel"),
             (Key::ClockLook, "transparent"),
+            (Key::AutoHide, "off"),
+            (Key::AutoHide, "maximized"),
         ] {
             let value = key.parse(text).unwrap();
             assert_eq!(value.key(), key);
@@ -910,6 +936,18 @@ mod tests {
             assert!(Key::ClockPosition.parse(bad).is_none(), "{bad}");
         }
         assert!(Key::ClockLook.parse("docked").is_none());
+        for bad in ["on", "always", "true", "1", ""] {
+            assert!(Key::AutoHide.parse(bad).is_none(), "{bad}");
+        }
+        assert_eq!(Key::AutoHide.value(2), None);
+        assert_eq!(
+            Key::AutoHide.default_value(),
+            Value::AutoHide(AutoHide::Off)
+        );
+        // A desktop setting: only the managed compositor writes it.
+        let set = Request::Set(Value::AutoHide(AutoHide::Maximized));
+        assert!(set.authorize(Authority::General).is_err());
+        assert_eq!(set.authorize(Authority::Desktop), Ok(set));
     }
 
     struct Cursor<'a>(&'a mut [u8], usize);

@@ -63,8 +63,9 @@ Fixed constraints from earlier decisions:
   spot snaps it home. A saved `desktop.conf` keeps working; only the defaults changed.
 - This is meant to be refined by use: John expects to try it and adjust.
 - The work area (maximize, placement) excludes a 40 px row at the top and at the bottom (the default
-  component spots), unless the dock is set to auto-hide. A component moved elsewhere floats above
-  windows.
+  component spots). With `desktop.autohide = maximized` (issue #491) a maximized window fills the
+  output and the components hide while it is on top; resting the pointer on an edge row shows that
+  edge's components over the window (no reflow). A component moved elsewhere floats above windows.
 
 ### 2. Start button and tree menu
 

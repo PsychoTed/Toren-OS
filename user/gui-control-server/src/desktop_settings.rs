@@ -2,7 +2,7 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use libtoren::{Deadline, Endpoint, Error, Handle, Notification, OwnedHandle, clock_get};
-use toren_settings::{Client, Component, Key, Look, Placement, Value};
+use toren_settings::{AutoHide, Client, Component, Key, Look, Placement, Value};
 
 const STACK: u64 = 0x2301_1000;
 const STACK_BYTES: u64 = 16 * 1024;
@@ -12,7 +12,9 @@ static PLACEMENTS: [AtomicU32; COMPONENTS.len()] =
     [const { AtomicU32::new(DOCKED) }; COMPONENTS.len()];
 static PENDING: AtomicU32 = AtomicU32::new(0);
 static CLOCK_LOOK: AtomicU32 = AtomicU32::new(0);
+static AUTOHIDE: AtomicU32 = AtomicU32::new(0);
 const LOOK_PENDING: u32 = 1 << COMPONENTS.len();
+const AUTOHIDE_PENDING: u32 = LOOK_PENDING << 1;
 const COMPONENTS: [Component; 5] = Component::ALL;
 
 /// The saved desktop layout for the primary output.
@@ -20,6 +22,7 @@ pub struct Layout {
     /// Indexed by `Component as usize`.
     pub placements: [Placement; COMPONENTS.len()],
     pub clock_look: Look,
+    pub autohide: AutoHide,
 }
 
 impl Layout {
@@ -29,18 +32,20 @@ impl Layout {
         let mut layout = Self {
             placements: [Placement::Docked; COMPONENTS.len()],
             clock_look: Look::Panel,
+            autohide: AutoHide::Off,
         };
         let Ok(now) = clock_get() else {
             return layout;
         };
         let deadline = Deadline::At(now.saturating_add(500_000_000));
         let keys = COMPONENTS.map(Component::key);
-        for key in keys.into_iter().chain([Key::ClockLook]) {
+        for key in keys.into_iter().chain([Key::ClockLook, Key::AutoHide]) {
             match client.get(key, deadline) {
                 Ok((Value::Position(component, placement), _)) if component.key() == key => {
                     layout.placements[component as usize] = placement
                 }
                 Ok((Value::ClockLook(look), _)) => layout.clock_look = look,
+                Ok((Value::AutoHide(mode), _)) => layout.autohide = mode,
                 _ => {}
             }
         }
@@ -95,6 +100,12 @@ impl Writer {
         let _ = Notification(self.0.handle()).signal(1);
     }
 
+    pub fn save_autohide(&self, mode: AutoHide) {
+        AUTOHIDE.store(mode as u32, Ordering::Release);
+        PENDING.fetch_or(AUTOHIDE_PENDING, Ordering::AcqRel);
+        let _ = Notification(self.0.handle()).signal(1);
+    }
+
     #[cfg_attr(not(feature = "test-layout-seed"), allow(dead_code))]
     pub fn save_look(&self, look: Look) {
         CLOCK_LOOK.store(look as u32, Ordering::Release);
@@ -137,6 +148,24 @@ extern "C" fn writer_main(arg: u64) -> ! {
                     .is_ok();
                 let _ = libtoren::debug_write(if saved {
                     "gui-desktop: clock look saved\n"
+                } else {
+                    "gui-desktop: layout save failed\n"
+                });
+            }
+            if pending & AUTOHIDE_PENDING != 0 {
+                let mode = match AUTOHIDE.load(Ordering::Acquire) {
+                    0 => AutoHide::Off,
+                    _ => AutoHide::Maximized,
+                };
+                let Ok(now) = clock_get() else { break };
+                let saved = Client(Endpoint(endpoint))
+                    .set(
+                        Value::AutoHide(mode),
+                        Deadline::At(now.saturating_add(9_000_000_000)),
+                    )
+                    .is_ok();
+                let _ = libtoren::debug_write(if saved {
+                    "gui-desktop: autohide saved\n"
                 } else {
                     "gui-desktop: layout save failed\n"
                 });

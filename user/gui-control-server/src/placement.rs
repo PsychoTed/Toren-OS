@@ -106,6 +106,20 @@ struct Window {
     pending: Option<(Frame, WindowState)>,
 }
 
+/// What [`Placement::refit_maximized`] did for a maximized window after
+/// the maximized area changed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Refit {
+    /// Nothing left to do: the window is not maximized or already fits.
+    Done,
+    /// Minimized or waiting for a frame: try again later.
+    Later,
+    /// Same size, new place: the window moved; repaint the old frame.
+    Moved(Frame),
+    /// Configure the window to this frame.
+    Configure(Frame),
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Action {
     None,
@@ -130,6 +144,9 @@ pub struct Placement {
     armed: Option<(usize, Control)>,
     now: u64,
     title_press: Option<(usize, u64)>,
+    /// `desktop.autohide` is `maximized`: a maximized window fills the
+    /// output instead of the area between the component rows.
+    autohide: bool,
 }
 
 impl Placement {
@@ -165,6 +182,7 @@ impl Placement {
             armed: None,
             now: 0,
             title_press: None,
+            autohide: false,
         })
     }
 
@@ -308,22 +326,7 @@ impl Placement {
         let limits = self.limits[slot];
         let frame = match state {
             WindowState::Normal => window.restore?,
-            // An app with a maximum gets at most that, in the corner.
-            WindowState::Maximized => Frame {
-                origin: Point(0, TOP_ROW),
-                extent: Point(
-                    self.size.0.min(if limits.bounded {
-                        limits.max.0
-                    } else {
-                        u32::MAX
-                    }),
-                    (self.work_bottom() - TOP_ROW - TITLE).min(if limits.bounded {
-                        limits.max.1
-                    } else {
-                        u32::MAX
-                    }),
-                ),
-            },
+            WindowState::Maximized => self.maximized_frame(slot),
             WindowState::Fullscreen
                 if limits.bounded && (limits.max.0 < self.size.0 || limits.max.1 < self.size.1) =>
             {
@@ -511,6 +514,72 @@ impl Placement {
         {
             self.focus_window(slot);
         }
+    }
+
+    /// The maximized frame: the area between the component rows, or the
+    /// whole output with auto-hide (issue #491). An app with a maximum gets
+    /// at most that, in the corner.
+    fn maximized_frame(&self, slot: usize) -> Frame {
+        let limits = self.limits[slot];
+        let cap = |max: u32| if limits.bounded { max } else { u32::MAX };
+        let (top, bottom) = if self.autohide {
+            (0, self.size.1)
+        } else {
+            (TOP_ROW, self.work_bottom())
+        };
+        Frame {
+            origin: Point(0, top),
+            extent: Point(
+                self.size.0.min(cap(limits.max.0)),
+                (bottom - top - TITLE).min(cap(limits.max.1)),
+            ),
+        }
+    }
+
+    /// Turn auto-hide on or off. Returns true when it changed; maximized
+    /// windows then need [`Placement::refit_maximized`].
+    pub fn set_autohide(&mut self, on: bool) -> bool {
+        core::mem::replace(&mut self.autohide, on) != on
+    }
+
+    /// Bring a maximized window to the current maximized frame, once.
+    pub fn refit_maximized(&mut self, slot: usize) -> Refit {
+        let Some(window) = self.windows[slot] else {
+            return Refit::Done;
+        };
+        if window.state != WindowState::Maximized {
+            return Refit::Done;
+        }
+        if window.minimized || window.pending.is_some() {
+            return Refit::Later;
+        }
+        let frame = self.maximized_frame(slot);
+        let old = Frame {
+            origin: window.origin,
+            extent: self.limits[slot].extent,
+        };
+        if frame == old {
+            Refit::Done
+        } else if frame.extent == old.extent {
+            if let Some(window) = &mut self.windows[slot] {
+                window.origin = frame.origin;
+            }
+            Refit::Moved(old)
+        } else if fits(frame.extent) {
+            Refit::Configure(frame)
+        } else {
+            Refit::Done
+        }
+    }
+
+    /// The top visible window, when it is maximized.
+    pub fn maximized_top(&self) -> bool {
+        self.order
+            .iter()
+            .rev()
+            .copied()
+            .find(|&slot| self.origin(slot).is_some())
+            .is_some_and(|slot| self.state(slot) == WindowState::Maximized)
     }
 
     pub fn focus(&self) -> Option<usize> {
@@ -1133,6 +1202,72 @@ mod tests {
         desktop.open(0);
         desktop.focus_window(0);
         desktop
+    }
+
+    #[test]
+    fn autohide_maximizes_over_the_whole_output_and_refits_once() {
+        let mut desktop = one_window();
+        assert!(!desktop.maximized_top());
+        assert!(!desktop.set_autohide(false));
+        assert!(desktop.set_autohide(true));
+        let max = desktop.state_frame(0, WindowState::Maximized).unwrap();
+        assert_eq!(
+            max,
+            Frame {
+                origin: Point(0, 0),
+                extent: Point(1024, 768 - TITLE),
+            }
+        );
+        // A normal window needs no refit.
+        assert_eq!(desktop.refit_maximized(0), Refit::Done);
+        desktop.pending_resize(0, max, WindowState::Maximized);
+        assert_eq!(desktop.refit_maximized(0), Refit::Done, "not maximized yet");
+        desktop.commit_resize(0, max.extent);
+        assert!(desktop.maximized_top());
+        assert_eq!(desktop.refit_maximized(0), Refit::Done);
+        // Turned off: back between the component rows, after one configure.
+        assert!(desktop.set_autohide(false));
+        let rows = Frame {
+            origin: Point(0, TOP_ROW),
+            extent: Point(1024, 768 - TOP_ROW - BOTTOM_ROW - TITLE),
+        };
+        assert_eq!(desktop.refit_maximized(0), Refit::Configure(rows));
+        desktop.pending_resize(0, rows, WindowState::Maximized);
+        assert_eq!(desktop.refit_maximized(0), Refit::Later);
+        desktop.commit_resize(0, rows.extent);
+        assert_eq!(desktop.state(0), WindowState::Maximized);
+        assert_eq!(desktop.origin(0), Some(rows.origin));
+        assert_eq!(desktop.refit_maximized(0), Refit::Done);
+        // Restoring still returns to the frame from before maximizing.
+        assert_eq!(
+            desktop.state_frame(0, WindowState::Normal),
+            Some(Frame {
+                origin: Point(16, 56),
+                extent: Point(640, 400),
+            })
+        );
+        // A minimized maximized window waits until it is shown again.
+        desktop.set_autohide(true);
+        desktop.toggle_window(0);
+        assert!(!desktop.maximized_top());
+        assert_eq!(desktop.refit_maximized(0), Refit::Later);
+        desktop.toggle_window(0);
+        assert_eq!(desktop.refit_maximized(0), Refit::Configure(max));
+    }
+
+    #[test]
+    fn a_short_maximized_app_only_moves_when_autohide_changes() {
+        let mut desktop = one_window();
+        desktop.limits[0].bounded = true;
+        desktop.limits[0].max = Point(800, 300);
+        let max = desktop.state_frame(0, WindowState::Maximized).unwrap();
+        assert_eq!(max.extent, Point(800, 300));
+        desktop.pending_resize(0, max, WindowState::Maximized);
+        desktop.commit_resize(0, max.extent);
+        desktop.set_autohide(true);
+        assert_eq!(desktop.refit_maximized(0), Refit::Moved(max));
+        assert_eq!(desktop.origin(0), Some(Point(0, 0)));
+        assert_eq!(desktop.refit_maximized(0), Refit::Done);
     }
 
     #[test]

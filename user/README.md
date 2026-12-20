@@ -238,6 +238,7 @@ entries are preserved when the service updates a known entry.
 | `desktop.primary.dock.position` | Desktop | `docked` | `docked` or `x,y` |
 | `desktop.clock.look` | Desktop | `panel` | `panel`, `transparent` |
 | `input.repeat_delay_ms` | User | `400` | 100–2000 |
+| `desktop.autohide` | Desktop | `off` | `off`, `maximized` |
 
 Desktop settings are stored in `/user/settings/desktop.conf`. Only the
 managed compositor can write them, through `settings-desktop`. The general
@@ -263,6 +264,19 @@ and above the panel; an output too small for that docks the component, so
 the Apps button stays reachable. A transparent clock draws its text
 straight on the background. Components stay docked and read-only when the
 layout capability is absent or `desktop.layout_locked` is set.
+
+`desktop.autohide` (issue #491) is switched in the Apps menu under
+Settings ("Hide panels: off/on"). With `maximized`, the components hide
+while the top window is maximized, and maximize fills the whole output
+instead of the area between the 40-pixel component rows. Resting the
+pointer on the top or bottom row for 300 ms brings that edge's components
+back as an overlay; the window keeps its size and keyboard focus, and the
+components hide again when the pointer leaves their band. A component
+belongs to the edge nearer its centre. An open Apps menu (Super) keeps its
+button's edge shown. Turning the setting on or off refits maximized windows
+once. Full screen and trusted surfaces (secure attention view, unlock,
+full-screen indicator) are unchanged. With a locked layout the change
+applies until the desktop restarts but is not saved.
 
 Use `settings get theme.selected` or `settings set theme.selected day`
 in the graphical terminal. These calls update settings storage. Desktop
