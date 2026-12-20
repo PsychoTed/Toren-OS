@@ -8,9 +8,11 @@ glass arrive with the steps in those ADRs. Commands (`theme export`, `theme chec
 the target; if the code and this guide
 ever disagree, the code's schema wins and this guide is a bug.
 
-Ordinary window titles and the pointer follow the selected colours. Missing apps use a
+Ordinary window titles follow the selected colours. The pointer and resize grips use
+a bright text core and a one-pixel background outline. Missing apps use a
 blend of the text and dim text roles for readable labels on raised menus. Trusted window
 decorations, secure attention and the close prompt keep their fixed colours in every theme.
+Trusted window bodies also keep a fixed background while waiting for a frame and along scaling seams.
 
 ## The short version
 

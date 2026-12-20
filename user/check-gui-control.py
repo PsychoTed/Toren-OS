@@ -1137,6 +1137,29 @@ def check_settings(monitor, scenario, screenshots=None):
         inject_key(monitor, "esc")
         time.sleep(0.25)
 
+    def check_pointer(name):
+        # The raised title contrasts with the outline, unlike the desktop.
+        x, y = 160, WINDOW_TOP + 10
+        pointer_move(monitor, x, y)
+        ink = bytes.fromhex("111827" if name == "day" else "ffffff")
+        edge = THEMES[name]["background"]
+        deadline = time.monotonic() + 4
+        while True:
+            width, pixels = read_framebuffer(monitor)
+            def sample(dx, dy):
+                i = ((y + dy) * width + x + dx) * 3
+                return pixels[i:i + 3]
+            if all(sample(dx, dy) == (ink if 0 <= dx < 4 and 0 <= dy < 4 else edge)
+                   for dy in range(-1, 5) for dx in range(-1, 5)):
+                break
+            if time.monotonic() >= deadline:
+                raise ValueError(f"{name} pointer core or outline missing")
+            time.sleep(0.05)
+        if screenshots:
+            path = Path(screenshots).resolve() / f"{name}-pointer.png"
+            qmp(monitor, "screendump", {"filename": str(path), "format": "png"})
+        pointer_move(monitor, -x, -y)
+
     def await_theme(name):
         colours = THEMES[name]
         deadline = time.monotonic() + 8
@@ -1164,6 +1187,8 @@ def check_settings(monitor, scenario, screenshots=None):
                         if pixel(x, y) != colours[role]:
                             raise ValueError(f"{name} {role} at {x},{y}: {pixel(x, y).hex()}")
                 capture(name)
+                if scenario == "save":
+                    check_pointer(name)
                 return
             time.sleep(0.1)
         raise ValueError(f"desktop and terminal did not show theme {name} ({scenario}): title bar "
