@@ -957,8 +957,58 @@ fn platform_mmio_denial(base: u64, end: u64) -> Option<&'static str> {
             && base < entry.base.saturating_add(entry.length)
     }) {
         Some("overlaps firmware-owned memory")
+    } else if reserved_conflict(base, end, crate::limine::memmap()).is_some() {
+        Some("overlaps a firmware-reserved range")
     } else {
         None
+    }
+}
+
+/// DOS-160: the smallest reserved memory map entry that is read as an address
+/// window rather than as a reservation of everything inside it. Firmware often
+/// reports a whole PCI host bridge window or ECAM as EfiMemoryMappedIO, and
+/// bootloaders turn that into a reserved entry. Linux 6.2 (commit 07eab0901ede,
+/// "efi/x86: Remove EfiMemoryMappedIO from E820 map") drops such entries from
+/// 256 KiB up and keeps smaller ones, which mark real non-window space on some
+/// machines (the ThinkPad X1 Carbon fails suspend if PCI uses it).
+const RESERVED_WINDOW_MIN: u64 = 256 * 1024;
+
+/// The reserved memory map entry that `start..end` (a BAR or part of one) may
+/// not use, if any (DOS-160). An entry smaller than `RESERVED_WINDOW_MIN`
+/// reserves what it covers, so any overlap counts. A larger entry counts as a
+/// window only when it holds the whole range: a BAR that crosses its edge,
+/// or that covers it, conflicts with what the firmware reserved.
+///
+/// Known gap: the boot loader may merge a small reservation with an adjacent
+/// large one, and ACPI PNP0C02 motherboard resources (`_CRS`) need AML, which
+/// the kernel does not run. Both are DOS-220 (#540), follow-up work in `acpi-server`.
+fn reserved_conflict(
+    start: u64, end: u64, memmap: &[crate::limine::MemmapEntry],
+) -> Option<&crate::limine::MemmapEntry> {
+    memmap.iter().find(|entry| {
+        let stop = entry.base.saturating_add(entry.length);
+        entry.kind == crate::limine::MEMMAP_RESERVED
+            && entry.length != 0
+            && entry.base < end
+            && start < stop
+            && !(entry.length >= RESERVED_WINDOW_MIN && entry.base <= start && end <= stop)
+    })
+}
+
+/// Name, at boot, each driver-class BAR that overlaps a firmware-reserved
+/// range (DOS-160): a driver is denied that BAR, and the log says why.
+fn log_reserved_bars(found: &[Function]) {
+    for f in found.iter().filter(|f| driver_class(f).is_some()) {
+        for (slot, bar) in f.bars.iter().enumerate() {
+            let Some(span) = bar.and_then(register_span) else { continue };
+            if let Some(entry) = reserved_conflict(span.start, span.end, crate::limine::memmap()) {
+                crate::println!(
+                    "PCI: {:04x}:{:02x}:{:02x}.{} {} {:#x}..{:#x} overlaps firmware-reserved {:#x}..{:#x}: no driver gets it",
+                    f.segment, f.bus, f.device, f.function, BAR_NAMES[slot], span.start, span.end,
+                    entry.base, entry.base.saturating_add(entry.length)
+                );
+            }
+        }
     }
 }
 
@@ -1666,6 +1716,7 @@ pub fn init(mcfg: Mcfg, trace: bool) {
         }
     }
     log_subpage_bars(&found);
+    log_reserved_bars(&found);
     let xhci = found.iter().filter(|f| f.class == 0x0c0330).count();
     crate::println!(
         "PCI: ECAM functions={} xhci={} complete={}",
@@ -2429,6 +2480,12 @@ impl Device {
             Ok(Some(_)) => Some(function.msix_pages.ok_or_else(|| deny("MSI-X page inventory unavailable"))?),
             Err(()) => return Err(deny("malformed MSI-X capability")),
         };
+        // DOS-160: the whole BAR, not only the pages asked for, must stay
+        // clear of what the firmware reserved.
+        let span = register_span(bar).ok_or_else(|| deny("BAR end overflows"))?;
+        if let Some(entry) = reserved_conflict(span.start, span.end, crate::limine::memmap()) {
+            return Err(deny_in("BAR overlaps a firmware-reserved range", Some(DenialDetail::memmap(entry))));
+        }
         if let Some(reason) = platform_mmio_denial(interval.start, interval.end) {
             return Err(deny(reason));
         }
@@ -3532,6 +3589,55 @@ fn test_subpage_bar() -> bool {
     ok && test_subpage_denial_text(low, high, page)
 }
 
+/// DOS-160: a BAR may not touch a small reserved range, and may lie inside a
+/// large one only as a whole (a firmware-described address window).
+#[cfg(feature = "selftest")]
+fn test_reserved_ranges() -> bool {
+    use crate::limine::{MemmapEntry, MEMMAP_ACPI_RECLAIMABLE, MEMMAP_RESERVED};
+    let reserved = |base, length| MemmapEntry { base, length, kind: MEMMAP_RESERVED };
+    let small = [reserved(0x9000_4000, 0x1000)];
+    let window = [reserved(0x8000_0000, 0x1000_0000)];
+    let edge = [reserved(0x9000_0000, RESERVED_WINDOW_MIN)];
+    let short = [reserved(0x9000_0000, RESERVED_WINDOW_MIN - PAGE_SIZE)];
+    let other = [MemmapEntry { base: 0x9000_4000, length: 0x1000, kind: MEMMAP_ACPI_RECLAIMABLE }];
+    let bar = 0x9000_0000..0x9001_0000;
+    let hit = |range: &core::ops::Range<u64>, memmap: &[MemmapEntry]| {
+        reserved_conflict(range.start, range.end, memmap).map(|entry| entry.base)
+    };
+    let cases = [
+        // A small reservation inside the BAR, the BAR inside a small reservation.
+        ("small inside BAR", hit(&bar, &small), Some(0x9000_4000)),
+        ("BAR inside small", hit(&(0x9000_4000..0x9000_5000), &small), Some(0x9000_4000)),
+        ("small touches end", hit(&(0x9000_0000..0x9000_4000), &small), None),
+        // A window that holds the whole BAR, one the BAR crosses, one inside the BAR.
+        ("inside window", hit(&bar, &window), None),
+        ("crosses window end", hit(&(0x8fff_0000..0x9001_0000), &window), Some(0x8000_0000)),
+        ("covers window", hit(&(0x8000_0000..0x9000_0000 + 0x1000_0000), &edge), Some(0x9000_0000)),
+        // 256 KiB is a window, one page less is a reservation.
+        ("exactly 256 KiB", hit(&bar, &edge), None),
+        ("under 256 KiB", hit(&bar, &short), Some(0x9000_0000)),
+        // Other kinds are `platform_mmio_denial`'s rule for owned memory.
+        ("not reserved", hit(&bar, &other), None),
+    ];
+    let mut ok = true;
+    for (name, got, want) in cases {
+        if got != want {
+            crate::println!("TEST: pci reserved range {name}: got {got:x?}, want {want:x?}");
+            ok = false;
+        }
+    }
+    let text = alloc::format!("{}", DenialText(&MmioDenial {
+        reason: "BAR overlaps a firmware-reserved range", conflict: None,
+        detail: Some(DenialDetail::memmap(&small[0])), subpage: None,
+    }));
+    let want = "BAR overlaps a firmware-reserved range [memmap reserved 0x90004000..0x90005000]";
+    if text != want {
+        crate::println!("TEST: pci reserved range text: got \"{text}\", want \"{want}\"");
+        ok = false;
+    }
+    ok
+}
+
 /// #308: each sub-page rule names itself and what lies in the page, in the
 /// exact text a real-hardware boot log shows.
 #[cfg(feature = "selftest")]
@@ -4107,6 +4213,7 @@ pub fn test_scan() -> bool {
         && super::pci_lpss::test()
         && test_xhci_register_bounds()
         && test_subpage_bar()
+        && test_reserved_ranges()
         && test_bar_probe()
         && test_bridge_windows()
         && test_boot_bridge_inventory()
