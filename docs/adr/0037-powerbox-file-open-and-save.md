@@ -130,7 +130,7 @@ working when the file is deleted (`NotFound`). A save dialog that names a new fi
 create it empty first, so the app always receives a capability to an existing object.
 
 Rights per dialog: **Open** grants read, or read-write when the app asked for it and declared
-`files-rw` (section 5); the dialog states which. **Save** always grants read-write for that one file.
+`files-rw` (section 6); the dialog states which. **Save** always grants read-write for that one file.
 **Open folder** grants what the app declared, and the dialog says "This app will be able to see and
 change everything in <folder>" in plain words.
 
@@ -139,20 +139,50 @@ change everything in <folder>" in plain words.
 - **Default: until the app exits.** Grants are rows tied to the app's running instance; when the
   process ends (the compositor tells `powerbox`, which tells `tfs-server`) the rows go and the
   capabilities die by revocation.
-- **Persistent grants are explicit and owned by the system.** The toolkit API has `keep()` on a chosen
-  file; the first time per app the dialog shows a checkbox "Let <app> open this again later". The
-  record `{ app id, object id, kind, rights }` is stored by `powerbox` in its own private directory
+- **Persistent grants are explicit and owned by the system.** The dialog has one checkbox, off by
+  default: for a file "Let <app> open this file again later", for a pick inside a folder "Always
+  allow <app> in <folder>" (a persistent folder grant: later picks and opens below that folder need
+  no dialog at all). The toolkit's `keep()` only pre-ticks the box; the app can never tick it for the
+  user. The record `{ app id, object id, kind, rights }` is stored by `powerbox` in its own private directory
   (ADR-0027 requirement 3), never in the app's. At most 256 persistent grants per app; the oldest
   unused one is dropped, not the new one refused (Android's hard failure at the cap is worse for users).
 - **Recent files** are this list plus the session's grants. An app gets them through
   `RecentFiles` on its window session, which returns display names and fresh capabilities only for
   objects it already has a persistent grant to. Nothing outside the app's own grants is ever shown to
   it. The dialog's own "Recent" section (all apps) is drawn by `powerbox` and seen only by the user.
-- **Revocation.** The settings app gets a per-app list "Files and folders this app can open" with
-  remove buttons (ADR-0027 requirement 5). Removing a row revokes the capability at once; the app sees
+- **Revocation.** Every grant is a row on the app's Permissions page (section 5) with Remove
+  (ADR-0027 requirement 5). Removing a row revokes the capability at once; the app sees
   `Revoked` on its next call and must handle it.
 
-### 5. Manifests: two new grants
+### 5. Consent without nagging
+
+Strict boxes that make users fight the system get switched off or worked around; GrapheneOS-style
+friction is the failure mode ADR-0027 names. The rules:
+
+- **The pick is the consent.** Choosing a file in the trusted dialog grants it. There is never a
+  second "Allow <app> to access <file>?" prompt on top of the dialog.
+- **No prompt the user did not start.** An app cannot open the dialog without a click or key in its
+  own window within the last second (section 2), and cannot open it again while one is open.
+- **One place to see and change everything an app may do: its Permissions page.** One page per app,
+  reachable from Settings (Apps -> <app>) and from the app window's title-bar menu ("Permissions...",
+  drawn by the compositor, so every app has it and no app can hide it). It lists:
+  - what the manifest *declares* (e.g. "May ask to open files", "May change files it opens"), each
+    with an on/off toggle; off means the request answers `NotAllowed` and the app cannot ask again;
+  - every granted folder and file (persistent rows, plus "this session" rows while it runs), each with
+    Remove;
+  - "Add folder..." to grant a folder ahead of time (for example a project folder for an editor),
+    through the same dialog, so the user can give one app more without the app asking;
+  - "Remove all" for the app.
+  Changes take effect at once through revocation (section 4).
+- **Defaults stay narrow.** Nothing is granted at install. A declared permission only lets the app
+  *ask*; what it gets is what the user picks or adds.
+
+The same page and the same three verbs (declared toggles, granted rows with Remove, Add) carry later
+grants without a new UI: network (per destination, ADR-0027 requirement 4), camera and microphone
+(granted while in use, with the compositor's indicator), screen capture, process listing. Each new
+grant kind adds rows to the page and a manifest word, not a new kind of prompt.
+
+### 6. Manifests: two new grants
 
 `app.conf` gets two grants, so the closed list becomes `window settings-read keymap files files-rw`:
 
@@ -164,7 +194,7 @@ Both are visible in the app's permission view (ADR-0027 requirement 1: undeclare
 never granted silently). In ABI terms they are two new session-launcher grant bits; the kernel only
 records them for the compositor, it hands out no file capability.
 
-### 6. Toolkit API (ADR-0033)
+### 7. Toolkit API (ADR-0033)
 
 ```rust
 // In update(): ask, and get a message back later.
@@ -189,7 +219,7 @@ wire format (ADR-0029); the toolkit only wraps it. Large files are read and writ
 backend thread, never in `update()`. The later `std` port maps `std::fs::File` onto `FileHandle` for
 granted objects and returns `PermissionDenied` elsewhere.
 
-### 7. i18n and accessibility
+### 8. i18n and accessibility
 
 - Every dialog string is a Fluent message in `user/powerbox/i18n/{en,sv,de,fr}.ftl` (ADR-0033 rule 6;
   de/fr marked machine-translated). The app's filter label is a message ID from the app's own files,
@@ -201,7 +231,7 @@ granted objects and returns `PermissionDenied` elsewhere.
   future screen reader reads it with no special case.
 - Display scale and theme follow the session settings; no fixed pixel sizes.
 
-### 8. What changes, in order
+### 9. What changes, in order
 
 1. **Kernel** (ABI minor): endpoint badges (mint, receive), two session-launcher grant bits, and the
    `window-trusted` plus `tfs-powerbox` grants for the system processes at session start.
@@ -209,7 +239,9 @@ granted objects and returns `PermissionDenied` elsewhere.
    on app exit. Fuzzed like the other parsers.
 3. **GUI protocol** (version bump): `OpenFile`/`SaveFile`/`OpenFolder`/`RecentFiles`, `FileChosen`,
    the trusted window kind, modal parent. Compositor input-recency check reused from `RequestState`.
-4. **`powerbox`** (new user program) and **`toren-fs`** (L3 client crate).
+4. **`powerbox`** (new user program) and **`toren-fs`** (L3 client crate). The per-app
+   Permissions page (section 5) is drawn by `powerbox` too, opened from the compositor's title-bar
+   menu or from Settings, so the grant list has one owner.
 5. **Toolkit**: the commands and `FileHandle`; then Notepad as the first user.
 
 ## Alternatives considered
@@ -239,7 +271,7 @@ granted objects and returns `PermissionDenied` elsewhere.
 - `powerbox` holds read-write access to the whole user volume and joins the trusted computing base
   for files. It must stay small, be fuzzed on file names, and never load app code or app data.
 - Apps cannot browse the disk. A file manager, a backup tool or a compiler working on a project folder
-  needs `files-rw` plus an "Open folder" pick, which is a real usability cost compared with a classic
+  needs `files-rw` plus an "Open folder" pick or a folder added on its Permissions page, which is a real usability cost compared with a classic
   desktop.
 - Linux programs (ADR-0017) will need the same grants exposed as paths in their personality's view;
   that mapping is not designed here.
