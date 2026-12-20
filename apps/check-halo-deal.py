@@ -20,7 +20,7 @@ def check(iso, root):
         try:
             def command(text):
                 sock.sendall((text + "\n").encode())
-                time.sleep(0.32)
+                time.sleep(0.45)
 
             def wait_for(*parts):
                 end = time.monotonic() + 45
@@ -50,8 +50,13 @@ def check(iso, root):
             for _ in range(6):
                 command("mouse_move 100 60")
             command("mouse_move 44 48")
+            # Leave time for the compositor to forward the last motion, then
+            # keep press, motion and release in separate rendered frames.
+            time.sleep(1)
             command("mouse_button 1")
+            time.sleep(1)
             command("mouse_move 107 12")
+            time.sleep(1)
             command("mouse_button 0")
             wait_for("Tableau 6 (5)", "Tableau 7 (8)", "Moves 1")
             # Move the first column onto the newly exposed card in column six.
