@@ -100,6 +100,7 @@ pub const TESTS: &[Test] = &[
     Test { id: "shootdown_stall", run: arch::smp::stall_check },
     Test { id: "pinned_fairness", run: test_pinned_fairness },
     Test { id: "wake_ipi", run: test_wake_ipi },
+    Test { id: "time_without_bsp", run: test_time_without_bsp },
     Test { id: "paging_smp", run: test_paging_smp },
     Test { id: "slab", run: test_slab },
     Test { id: "reclaim", run: test_reclaim },
@@ -364,31 +365,102 @@ fn test_frame_ownership() -> bool {
     sizes && used && frame::stats().1 == free0
 }
 
-/// `sleep_ms` sover minst den tid som begärts (DOS-010). Sämsta fallet är en
-/// begäran precis före ett tick, och det kan testet inte framkalla utan en
-/// finare klocka. Därför kontrolleras beräkningen: även om ett tick kommer
-/// direkt efter anropet ska tidsgränsen ligga minst `ms` bort (den gamla
-/// beräkningen fälls här för 10 ms). Sedan en verklig sömn per värde.
+/// `sleep_ms` sleeps at least the time asked for (DOS-010). The worst case is a request
+/// just before a tick, which the test cannot provoke, so the deadline itself is checked
+/// against the clock read before it: its tick must start at least `ms` later, and less
+/// than one tick after that (DOS-222). Then one real sleep per value.
 #[cfg(feature = "selftest")]
 fn test_sleep() -> bool {
-    let ms_per_tick = 1000 / crate::time::HZ;
+    use crate::time::NS_PER_TICK;
     let mut ok = true;
     for ms in [1, 10, 15, 30] {
-        let t0 = crate::time::ticks();
+        let ms_ns = ms * 1_000_000;
+        let before = arch::monotonic_ns();
         let until = crate::sched::deadline_after_ms(ms);
-        // Även om ett tick kommer direkt efter `t0` har (until - t0 - 1)
-        // hela intervall gått när vi väcks.
-        ok &= (until - t0 - 1) * ms_per_tick >= ms;
-        // Börja precis efter ett tick och mät.
-        let start = crate::time::ticks();
-        while crate::time::ticks() == start {
-            core::hint::spin_loop();
-        }
-        let t1 = crate::time::ticks();
+        let after = arch::monotonic_ns();
+        ok &= until * NS_PER_TICK >= before + ms_ns && until * NS_PER_TICK < after + ms_ns + NS_PER_TICK;
+        let t0 = arch::monotonic_ns();
         crate::sched::sleep_ms(ms);
-        ok &= (crate::time::ticks() - t1) * ms_per_tick >= ms;
+        ok &= arch::monotonic_ns() - t0 >= ms_ns;
     }
     ok
+}
+
+/// Time does not depend on CPU 0 (DOS-222): while a thread holds CPU 0 with interrupts
+/// off, a thread on CPU 1 sleeps several times and must wake each time on time, before
+/// CPU 0 is let go. With the tick counted by the BSP's timer interrupt alone, the first
+/// sleep lasted until the park ended.
+#[cfg(feature = "selftest")]
+fn test_time_without_bsp() -> bool {
+    use crate::sched;
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    const PARK_MS: u64 = 800;
+    const SLEEP_MS: u64 = 30;
+    const SLEEPS: u64 = 3;
+    static PARKED: AtomicBool = AtomicBool::new(false);
+    static RELEASED: AtomicBool = AtomicBool::new(false);
+    /// Sleeps finished while CPU 0 was still parked.
+    static IN_PARK: AtomicU64 = AtomicU64::new(0);
+    /// Longest single sleep, in microseconds.
+    static WORST_US: AtomicU64 = AtomicU64::new(0);
+    /// Shortest single sleep, in microseconds.
+    static BEST_US: AtomicU64 = AtomicU64::new(u64::MAX);
+    /// Ticks that passed during the park, as seen from CPU 1.
+    static PARK_TICKS: AtomicU64 = AtomicU64::new(0);
+    if arch::smp::online_count() < 2 {
+        return true;
+    }
+    for flag in [&PARKED, &RELEASED] {
+        flag.store(false, Ordering::SeqCst);
+    }
+    IN_PARK.store(0, Ordering::SeqCst);
+    WORST_US.store(0, Ordering::SeqCst);
+    BEST_US.store(u64::MAX, Ordering::SeqCst);
+    PARK_TICKS.store(0, Ordering::SeqCst);
+    let threads = sched::list().len();
+    let mut ok = sched::spawn_on(1, "test-bsp-sleeper", || {
+        let start = arch::monotonic_ns();
+        while !PARKED.load(Ordering::SeqCst) && arch::monotonic_ns() - start < 5_000_000_000 {
+            core::hint::spin_loop();
+        }
+        let ticks0 = crate::time::ticks();
+        for _ in 0..SLEEPS {
+            let t0 = arch::monotonic_ns();
+            crate::time::sleep_ms(SLEEP_MS);
+            let us = (arch::monotonic_ns() - t0) / 1000;
+            WORST_US.fetch_max(us, Ordering::SeqCst);
+            BEST_US.fetch_min(us, Ordering::SeqCst);
+            if PARKED.load(Ordering::SeqCst) && !RELEASED.load(Ordering::SeqCst) {
+                IN_PARK.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        PARK_TICKS.store(crate::time::ticks() - ticks0, Ordering::SeqCst);
+    })
+    .is_ok();
+    ok &= sched::spawn_on(0, "test-bsp-park", || {
+        let was_on = arch::interrupts_disable();
+        PARKED.store(true, Ordering::SeqCst);
+        let t0 = arch::monotonic_ns();
+        // The TSC runs with interrupts off; the tick no longer depends on them.
+        while arch::monotonic_ns() - t0 < PARK_MS * 1_000_000 {
+            core::hint::spin_loop();
+        }
+        RELEASED.store(true, Ordering::SeqCst);
+        arch::interrupts_restore(was_on);
+    })
+    .is_ok();
+    ok &= sched::wait_threads(threads, 10_000);
+    let (in_park, worst, best) = (IN_PARK.load(Ordering::SeqCst), WORST_US.load(Ordering::SeqCst), BEST_US.load(Ordering::SeqCst));
+    // At least SLEEP_MS each; at most two timer periods late plus generous room for TCG.
+    let good = ok && in_park == SLEEPS && best >= SLEEP_MS * 1000 && worst < (SLEEP_MS + 150) * 1000
+        && PARK_TICKS.load(Ordering::SeqCst) >= SLEEPS * SLEEP_MS / (1000 / crate::time::HZ);
+    if !good {
+        crate::test::line(format_args!(
+            "time_without_bsp in_park={} best_us={} worst_us={} ticks={}",
+            in_park, best, worst, PARK_TICKS.load(Ordering::SeqCst)
+        ));
+    }
+    good
 }
 
 /// Kärnindex för per-CPU-tillstånd (DOS-012): den här kärnans index är

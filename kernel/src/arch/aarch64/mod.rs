@@ -116,9 +116,20 @@ pub fn poll_serial_key() -> Option<Key> {
     None
 }
 
-/// Stomme: ingen finkornig klocka än (timerns tick).
+/// The generic timer's virtual count (CNTVCT_EL0) in nanoseconds since reset, or 0 if
+/// firmware left CNTFRQ_EL0 unset. `time::ticks` is derived from this (DOS-222).
 pub fn monotonic_ns() -> u64 {
-    crate::time::uptime_ms() * 1_000_000
+    let (count, hz): (u64, u64);
+    // SAFETY: both registers are readable at EL1 and reading them has no side effect.
+    // The ISB keeps the counter read from being taken early.
+    unsafe {
+        core::arch::asm!("isb", "mrs {}, cntvct_el0", out(reg) count, options(nomem, nostack));
+        core::arch::asm!("mrs {}, cntfrq_el0", out(reg) hz, options(nomem, nostack));
+    }
+    if hz == 0 {
+        return 0;
+    }
+    u64::try_from(u128::from(count) * 1_000_000_000 / u128::from(hz)).unwrap_or(u64::MAX)
 }
 
 /// Stomme: inget användarläge på aarch64 än.
