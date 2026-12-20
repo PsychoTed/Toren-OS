@@ -3,8 +3,9 @@
 //! with every managed compositor, it is the only GUI program that holds the
 //! user's files (the unbadged `tfs-powerbox` sender). It takes one pick at
 //! a time from the compositor, shows the dialog in the trusted window the
-//! compositor hands it, grants the app exactly what the user chose, and
-//! removes an app's grants when the compositor reports that it exited.
+//! compositor hands it, grants the app exactly what the user chose, keeps
+//! the grants the user made permanent, draws each app's Permissions page,
+//! and removes an app's grants when the compositor reports that it exited.
 //! It never loads app code or app data.
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
@@ -14,10 +15,20 @@ extern crate alloc;
 
 #[cfg(any(target_os = "none", test))]
 mod dialog;
+#[cfg(any(target_os = "none", test))]
+mod page;
 #[cfg(target_os = "none")]
 mod service;
+#[cfg(any(target_os = "none", test))]
+mod state;
+#[cfg(any(target_os = "none", test))]
+mod store;
 #[cfg(test)]
 mod tests;
+
+/// Where a dialog opens: the user's folder, else the root.
+#[cfg(any(target_os = "none", test))]
+const START: &[u8] = b"/user";
 
 /// Message IDs from `i18n/en.ftl`.
 #[cfg(any(target_os = "none", test))]

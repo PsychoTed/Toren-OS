@@ -1,24 +1,49 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The service loop: take a pick from the compositor, show the dialog,
-//! grant what the user chose, report it, and clean up after apps that
-//! exited (ADR-0037 sections 2 and 4).
+//! The service: take a pick or a Permissions page from the compositor,
+//! show it, grant what the user chose, report it, keep what the user made
+//! permanent, and clean up after apps that exited (ADR-0037 sections 2, 4
+//! and 5).
+//!
+//! Two threads. The UI thread asks for work with `NEXT` and shows one
+//! window at a time. The exit thread holds `WAIT_GONE` open and takes an
+//! exited app's grants away the moment the compositor reports it, so that
+//! never waits behind an open dialog or page.
 
 use crate::dialog::{self, Dialog, Entry, Folders, Outcome};
+use crate::page::{self, GRANT_FILES_RW, Grants, Page};
+use crate::state::{Session, Shared};
+use crate::store::{Kept, Store};
 use alloc::string::String;
 use alloc::vec::Vec;
-use libtoren::{Deadline, Endpoint, Error, Message, OwnedHandle};
+use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, clock_get};
 use toren_app::Host;
-use toren_fs::{Access, FileError, Grantor, Kind};
-use toren_gui_proto::powerbox::{Event, Failure, MAX_ENCODED, Request, decode_answer};
+use toren_fs::{Access, FileError, Granted, Grantor, Kind};
+use toren_gui_proto::powerbox::{
+    AppInfo, Event, Failure, Job, MAX_ENCODED, Request, decode_answer,
+};
 use toren_gui_proto::{ObjectKind, PickEnd, PickKind};
 
-/// Where a dialog opens: the user's folder, else the root.
-const START: &[u8] = b"/user";
 /// The app ID the powerbox uses for its own short-lived grants (creating a
-/// new file for a save). The compositor's instances start at 1.
+/// new file for a save, reading a folder's number for "Add folder"). The
+/// compositor's instances start at 1.
 const SELF: u64 = 0;
+/// Where the kept grants live: the powerbox's private directory
+/// (tfs-server `access::POWERBOX_ROOT`, ADR-0038's `/config`).
+const CONFIG: &[u8] = b"/config";
+const PRIVATE: &[u8] = b"/config/powerbox";
+const STORE: &[u8] = b"/config/powerbox/grants";
+const STORE_NEW: &[u8] = b"/config/powerbox/grants.new";
+/// Most files one `RecentFiles` answer brings (the compositor's limit).
+const MAX_RECENT: usize = 8;
+/// How long a `CHOSEN` waits for room in the compositor's queue (the app
+/// reads its events), in 50 ms steps.
+const BUSY_TRIES: u32 = 40;
+
+/// The grants of running apps, shared with the exit thread.
+static SESSIONS: Shared = Shared::new();
 
 /// The folders the dialog browses: path listing on the unbadged sender.
+#[derive(Clone, Copy)]
 struct Volume<'a>(&'a Grantor);
 
 impl Folders for Volume<'_> {
@@ -43,12 +68,143 @@ impl Folders for Volume<'_> {
     }
 }
 
-/// Serve picks until the compositor goes away. Returns the exit code.
+/// The UI thread's state: the file service and the kept grants.
+struct Ctx<'a> {
+    files: &'a Grantor,
+    store: Store,
+}
+
+impl Ctx<'_> {
+    fn load(files: &Grantor) -> Store {
+        match files.read_file(STORE) {
+            Ok(bytes) => Store::decode(&bytes).unwrap_or_else(|| {
+                let _ = libtoren::debug_write("powerbox: kept grants unreadable, starting empty\n");
+                Store::default()
+            }),
+            Err(_) => Store::default(),
+        }
+    }
+
+    fn save(&self) {
+        let saved = self
+            .files
+            .make_folder(CONFIG)
+            .and_then(|()| self.files.make_folder(PRIVATE))
+            .and_then(|()| {
+                self.files
+                    .write_file(STORE, STORE_NEW, &self.store.encode())
+            });
+        if saved.is_err() {
+            let _ = libtoren::debug_write("powerbox: FAIL cannot save kept grants\n");
+        } else {
+            #[cfg(feature = "test-trace")]
+            let _ = libtoren::debug_write("powerbox: kept grants saved\n");
+        }
+    }
+
+    fn revoke(&self, badges: Vec<u64>) {
+        for badge in badges {
+            let _ = self.files.revoke(badge);
+        }
+    }
+
+    /// Record a grant to a running app; one whose app exited meanwhile is
+    /// taken back at once.
+    fn record(&self, job: &Job<'_>, sent: &Sent, folder: bool, write: bool) {
+        let row = Session {
+            instance: job.app,
+            app: String::from(job.info.id),
+            badge: sent.id,
+            object: sent.object,
+            folder,
+            write,
+            name: sent.name.clone(),
+        };
+        if !SESSIONS.add(row) {
+            let _ = self.files.revoke(sent.id);
+        }
+    }
+}
+
+impl Grants for Ctx<'_> {
+    fn switches(&self, app: &str) -> (bool, bool) {
+        self.store
+            .app(app)
+            .map_or((false, false), |a| (a.files_off, a.write_off))
+    }
+
+    fn set_switches(&mut self, app: &str, files_off: bool, write_off: bool) {
+        self.store.set_switches(app, files_off, write_off);
+        self.save();
+        // Off means off now, not after the app's next start.
+        if files_off {
+            self.revoke(SESSIONS.take(app, |_| true));
+        } else if write_off {
+            self.revoke(SESSIONS.take(app, |s| s.write));
+        }
+    }
+
+    fn rows(&self, app: &str) -> Vec<page::Row> {
+        page::merge(&SESSIONS.of(app), &self.store.recent(app))
+    }
+
+    fn remove(&mut self, app: &str, row: &page::Row) {
+        let badges = SESSIONS.take(app, |s| {
+            Some(s.badge) == row.session || (row.kept && s.object == row.object)
+        });
+        self.revoke(badges);
+        if row.kept && self.store.forget(app, row.object) {
+            self.save();
+        }
+    }
+
+    fn remove_all(&mut self, app: &str) {
+        self.revoke(SESSIONS.take(app, |_| true));
+        self.store.forget_all(app);
+        self.save();
+    }
+
+    fn add_folder(&mut self, app: &str, path: &[u8], write: bool) -> Result<(), ()> {
+        let access = if write {
+            Access::ReadWrite
+        } else {
+            Access::Read
+        };
+        // A grant to nobody, only to learn the folder's number.
+        let granted = self.files.grant(path, access, SELF).map_err(drop)?;
+        let _ = self.files.revoke(granted.id);
+        self.store.keep(
+            app,
+            Kept {
+                object: granted.object,
+                parent: granted.parent,
+                folder: true,
+                write,
+                name: granted.name().to_vec(),
+                used: 0,
+            },
+        );
+        self.save();
+        Ok(())
+    }
+}
+
+/// Serve picks and pages until the compositor goes away. Returns the exit
+/// code.
 pub fn run(host: &Host, link: Endpoint, files: Grantor) -> u32 {
+    let mut ctx = Ctx {
+        files: &files,
+        store: Ctx::load(&files),
+    };
+    if start_exit_thread(link, &files).is_err() {
+        let _ = libtoren::debug_write("powerbox: FAIL no exit thread\n");
+        return 1;
+    }
     let _ = libtoren::debug_write("powerbox: serving picks\n");
-    // The apps this powerbox granted something to, so their grants go
-    // when they exit, or with the powerbox's compositor.
-    let mut granted: Vec<u64> = Vec::new();
+    let Ok(pause) = Notification::create() else {
+        return 1;
+    };
+    let pause = Notification(pause.handle());
     let code = loop {
         let mut storage = [0u8; MAX_ENCODED];
         let Ok(mut message) = Message::new(&mut storage) else {
@@ -78,79 +234,150 @@ pub fn run(host: &Host, link: Endpoint, files: Grantor) -> u32 {
         if event.takes_capability() != cap.is_some() {
             continue;
         }
-        match (event, cap) {
-            (Event::AppGone(app), _) => {
-                if let Some(at) = granted.iter().position(|&a| a == app) {
-                    granted.swap_remove(at);
-                    let _ = files.revoke_app(app);
-                }
-            }
-            (Event::Job(job), Some(window)) => {
-                let request = job.request;
-                let (serial, app) = (job.serial, job.app);
-                let name = String::from(job.texts.name);
-                let label = String::from(job.texts.label);
-                let filter = String::from(job.texts.filter);
-                let dialog = Dialog::new(Volume(&files), request, &name, &label, &filter, START);
-                let outcome = match host.window(window, None, dialog) {
-                    Ok(dialog) => dialog.outcome().cloned(),
-                    Err(_) => None,
-                };
-                let reason = match outcome {
-                    // The window went away first: the compositor ended the pick.
-                    None => PickEnd::Cancelled,
-                    Some(Outcome::Cancelled) => PickEnd::Cancelled,
-                    Some(outcome) => match deliver(
-                        &link,
-                        &files,
-                        serial,
-                        app,
-                        request.kind,
-                        request.write,
-                        &outcome,
-                    ) {
-                        Ok(()) => {
-                            if !granted.contains(&app) {
-                                granted.push(app);
-                            }
-                            PickEnd::Done
-                        }
-                        Err(why) => {
-                            let _ = libtoren::debug_write("powerbox: grant failed: ");
-                            let _ = libtoren::debug_write(why);
-                            let _ = libtoren::debug_write("\n");
-                            PickEnd::Unavailable
-                        }
+        match event {
+            Event::Job(job) => {
+                let reason = pick(host, &link, &mut ctx, &job, cap, pause);
+                if send(
+                    &link,
+                    &Request::End {
+                        serial: job.serial,
+                        reason,
                     },
-                };
-                if send(&link, &Request::End { serial, reason }, None).is_err() {
+                    None,
+                )
+                .is_err()
+                {
                     break 0;
                 }
             }
-            (Event::Job(_), None) => {}
+            Event::Page(info) => {
+                if let Some(window) = cap {
+                    show_page(host, &mut ctx, &info, window);
+                }
+            }
+            // Only the exit thread asks for these.
+            Event::AppGone(_) => {}
         }
     };
-    for app in granted {
-        let _ = files.revoke_app(app);
+    for instance in SESSIONS.instances() {
+        let _ = files.revoke_app(instance);
     }
     code
 }
 
-/// Create a new file for a save, grant the chosen object to `app`, and
-/// send it to the compositor.
+/// One pick: refused if the user switched it off, answered from the kept
+/// grants for `RecentFiles`, else shown in the dialog.
+fn pick(
+    host: &Host,
+    link: &Endpoint,
+    ctx: &mut Ctx<'_>,
+    job: &Job<'_>,
+    window: Option<OwnedHandle>,
+    pause: Notification,
+) -> PickEnd {
+    let request = job.request;
+    let (files_off, write_off) = ctx.switches(job.info.id);
+    let wants_write = request.write && request.kind != PickKind::SaveFile;
+    if files_off || (wants_write && write_off) {
+        return PickEnd::NotAllowed;
+    }
+    if request.kind == PickKind::RecentFiles {
+        recent(link, ctx, job, write_off, pause);
+        return PickEnd::Done;
+    }
+    let Some(window) = window else {
+        return PickEnd::Unavailable;
+    };
+    let dialog = Dialog::new(
+        Volume(ctx.files),
+        request,
+        job.texts.name,
+        job.texts.label,
+        job.texts.filter,
+        crate::START,
+        job.info.label,
+        true,
+    );
+    let (outcome, keep) = match host.window(window, None, dialog) {
+        Ok(dialog) => (dialog.outcome().cloned(), dialog.keep()),
+        Err(_) => (None, false),
+    };
+    match outcome {
+        // The window went away first: the compositor ended the pick.
+        None | Some(Outcome::Cancelled) => PickEnd::Cancelled,
+        Some(outcome) => match deliver(link, ctx, job, &outcome, keep, pause) {
+            Ok(()) => PickEnd::Done,
+            Err(why) => {
+                let _ = libtoren::debug_write("powerbox: grant failed: ");
+                let _ = libtoren::debug_write(why);
+                let _ = libtoren::debug_write("\n");
+                PickEnd::Unavailable
+            }
+        },
+    }
+}
+
+/// `RecentFiles`: fresh grants for the app's kept files and folders, most
+/// recently used first. One that is gone is forgotten.
+fn recent(link: &Endpoint, ctx: &mut Ctx<'_>, job: &Job<'_>, write_off: bool, pause: Notification) {
+    let mut changed = false;
+    let mut sent = 0;
+    for kept in ctx.store.recent(job.info.id) {
+        if sent == MAX_RECENT {
+            break;
+        }
+        // A kept read-write grant comes back read-write only while the
+        // switch allows it (and, for a folder, the manifest declares it).
+        let write =
+            kept.write && !write_off && (!kept.folder || job.info.grants & GRANT_FILES_RW != 0);
+        let access = if write {
+            Access::ReadWrite
+        } else {
+            Access::Read
+        };
+        let kind = if kept.folder {
+            ObjectKind::Folder
+        } else {
+            ObjectKind::File
+        };
+        let files = ctx.files;
+        let offered = offer(link, files, job.serial, kind, None, pause, || {
+            files.grant_object(kept.object, kept.parent, access, job.app)
+        });
+        match offered {
+            Ok(given) => {
+                ctx.record(job, &given, kept.folder, write);
+                ctx.store.used(job.info.id, kept.object, &given.name);
+                changed = true;
+                sent += 1;
+            }
+            Err(Some(FileError::NotFound)) => {
+                changed |= ctx.store.forget(job.info.id, kept.object);
+            }
+            Err(Some(_)) => {}
+            // The compositor would not take it: stop, the app is not reading.
+            Err(None) => break,
+        }
+    }
+    if changed {
+        ctx.save();
+    }
+}
+
+/// Create a new file for a save, grant the chosen object to the app, send
+/// it to the compositor, and keep it if the user ticked the box.
 fn deliver(
     link: &Endpoint,
-    files: &Grantor,
-    serial: u64,
-    app: u64,
-    kind: PickKind,
-    write: bool,
+    ctx: &mut Ctx<'_>,
+    job: &Job<'_>,
     outcome: &Outcome,
+    keep: bool,
+    pause: Notification,
 ) -> Result<(), &'static str> {
     let (path, object) = match outcome {
         Outcome::File { path, exists } => {
             if !exists {
-                create(files, path).map_err(|_| "cannot create the file")?;
+                create(ctx.files, path).map_err(|_| "cannot create the file")?;
             }
             (path, ObjectKind::File)
         }
@@ -158,29 +385,98 @@ fn deliver(
         Outcome::Cancelled => return Ok(()),
     };
     // A save always writes; an open or a folder as the app asked (the
-    // compositor checked `files-rw` for that).
-    let access = if write || kind == PickKind::SaveFile {
+    // compositor checked `files-rw` for that, the powerbox the switch).
+    let write = job.request.write || job.request.kind == PickKind::SaveFile;
+    let access = if write {
         Access::ReadWrite
     } else {
         Access::Read
     };
-    let granted = files.grant(path, access, app).map_err(|_| "denied")?;
     let leaf = path.rsplit(|&b| b == b'/').next().unwrap_or(b"");
     let name = dialog::chosen_name(leaf);
-    let chosen = Request::Chosen {
-        serial,
-        kind: object,
-        name: &name,
-    };
-    // The capability moves with the call, delivered or not.
-    let sent = send(link, &chosen, Some(granted.handle.handle()));
-    core::mem::forget(granted.handle);
-    if sent == Ok(Ok(())) {
-        return Ok(());
+    let files = ctx.files;
+    let given = offer(link, files, job.serial, object, Some(&name), pause, || {
+        files.grant(path, access, job.app)
+    })
+    .map_err(|e| match e {
+        Some(_) => "denied",
+        None => "not delivered",
+    })?;
+    let folder = object == ObjectKind::Folder;
+    ctx.record(job, &given, folder, write);
+    if keep {
+        ctx.store.keep(
+            job.info.id,
+            Kept {
+                object: given.object,
+                parent: given.parent,
+                folder,
+                write,
+                name: given.name,
+                used: 0,
+            },
+        );
+        ctx.save();
     }
-    // Never delivered: the grant must not outlive the pick.
-    let _ = files.revoke(granted.id);
-    Err("not delivered")
+    Ok(())
+}
+
+/// A grant handed to the compositor: its capability is gone, this is what
+/// the powerbox remembers of it.
+struct Sent {
+    id: u64,
+    object: u64,
+    parent: u64,
+    name: Vec<u8>,
+}
+
+/// Grant with `grant` and send the capability to the compositor as a
+/// `CHOSEN` for pick `serial` (under `name`, else the object's own name).
+/// The capability moves with the call whatever the answer, so when the
+/// compositor's queue is full the grant is revoked and made again after a
+/// short wait. `Err(Some)`: the grant failed; `Err(None)`: not delivered
+/// (nothing is left behind either way).
+#[allow(clippy::too_many_arguments)]
+fn offer(
+    link: &Endpoint,
+    files: &Grantor,
+    serial: u64,
+    kind: ObjectKind,
+    name: Option<&str>,
+    pause: Notification,
+    mut grant: impl FnMut() -> Result<Granted, FileError>,
+) -> Result<Sent, Option<FileError>> {
+    for _ in 0..BUSY_TRIES {
+        let granted = grant().map_err(Some)?;
+        let own = dialog::chosen_name(granted.name());
+        let chosen = Request::Chosen {
+            serial,
+            kind,
+            name: name.unwrap_or(&own),
+        };
+        let answer = send(link, &chosen, Some(granted.handle.handle()));
+        let sent = Sent {
+            id: granted.id,
+            object: granted.object,
+            parent: granted.parent,
+            name: granted.name().to_vec(),
+        };
+        // Moved with the call, delivered or not.
+        core::mem::forget(granted.handle);
+        match answer {
+            Ok(Ok(())) => return Ok(sent),
+            Ok(Err(Failure::Busy)) => {
+                let _ = files.revoke(sent.id);
+                let now = clock_get().map_err(|_| None)?;
+                let _ = pause.wait(Deadline::At(now.saturating_add(50_000_000)));
+            }
+            _ => {
+                let _ = files.revoke(sent.id);
+                return Err(None);
+            }
+        }
+    }
+    Err(None)
 }
 
 /// An empty file at `path` through a short-lived grant on its folder, so
@@ -196,16 +492,22 @@ fn create(files: &Grantor, path: &[u8]) -> Result<(), FileError> {
         .handle
         .create(name, Kind::File, Access::Read)
         .map(drop);
-    drop(parent);
     // Also removes the row `CREATE` made.
-    let _ = files.revoke_app(SELF);
+    let _ = files.revoke(parent.id);
     created
+}
+
+/// Show an app's Permissions page until the user closes it.
+fn show_page(host: &Host, ctx: &mut Ctx<'_>, info: &AppInfo<'_>, window: OwnedHandle) {
+    let folders = Volume(ctx.files);
+    let page = Page::new(ctx, folders, info.id, info.label, info.grants);
+    let _ = host.window(window, None, page);
 }
 
 fn send(
     link: &Endpoint,
     request: &Request<'_>,
-    handle: Option<libtoren::Handle>,
+    handle: Option<Handle>,
 ) -> Result<Result<(), Failure>, Error> {
     let mut storage = [0u8; MAX_ENCODED];
     let mut message = Message::new(&mut storage)?;
@@ -218,4 +520,81 @@ fn send(
     }
     link.call(&mut message, Deadline::Never)?;
     decode_answer(message.bytes()).map_err(|_| Error::InvalidArgument)
+}
+
+/// The exit thread's stack: 64 KiB between unmapped guard pages, clear of
+/// the toolkit's heap, UI stack and settings watcher (toren-app).
+const EXIT_STACK: u64 = 0x2401_0000;
+const EXIT_STACK_BYTES: u64 = 64 * 1024;
+
+fn start_exit_thread(link: Endpoint, files: &Grantor) -> Result<(), Error> {
+    let arg = u64::from(link.0.raw()) | u64::from(files.0.0.raw()) << 32;
+    // SAFETY: a reserved stack range with unmapped pages around it, used
+    // only by this thread; the trampoline follows the native entry
+    // convention.
+    unsafe {
+        libtoren::mem_map(EXIT_STACK, EXIT_STACK_BYTES, 1)?;
+        libtoren::thread_create(
+            exit_thread_entry as *const () as u64,
+            EXIT_STACK + EXIT_STACK_BYTES,
+            arg,
+        )
+        .map(drop)
+    }
+}
+
+core::arch::global_asm!(
+    ".global powerbox_exit_entry",
+    "powerbox_exit_entry:",
+    "call {main}",
+    "ud2",
+    main = sym exit_main,
+);
+
+unsafe extern "C" {
+    #[link_name = "powerbox_exit_entry"]
+    fn exit_thread_entry();
+}
+
+/// Wait for exited apps and take their grants away (`REVOKE_APP` covers
+/// everything opened or created through them too).
+extern "C" fn exit_main(arg: u64) -> ! {
+    if let (Ok(link), Ok(files)) = (
+        Handle::from_raw(arg as u32),
+        Handle::from_raw((arg >> 32) as u32),
+    ) {
+        let (link, files) = (Endpoint(link), Grantor(Endpoint(files)));
+        let mut failures = 0u32;
+        while failures < 8 {
+            let mut storage = [0u8; MAX_ENCODED];
+            let Ok(mut message) = Message::new(&mut storage) else {
+                break;
+            };
+            let Ok(len) = Request::WaitGone.encode(message.buffer_mut()) else {
+                break;
+            };
+            if message.set_len(len).is_err() {
+                break;
+            }
+            match link.call(&mut message, Deadline::Never) {
+                Ok(()) => {}
+                Err(Error::PeerDead | Error::InvalidHandle | Error::CapRevoked) => break,
+                Err(_) => {
+                    failures += 1;
+                    continue;
+                }
+            }
+            match Event::decode(message.bytes()) {
+                Ok(Event::AppGone(instance)) => {
+                    failures = 0;
+                    SESSIONS.app_exited(instance);
+                    let _ = files.revoke_app(instance);
+                    #[cfg(feature = "test-trace")]
+                    let _ = libtoren::debug_write("powerbox: app exited, grants revoked\n");
+                }
+                _ => failures += 1,
+            }
+        }
+    }
+    libtoren::thread_exit()
 }

@@ -23,3 +23,28 @@ error-list = Ce dossier ne peut pas être ouvert.
 error-name = Saisissez un nom de fichier valide.
 more-above = { $count } de plus au-dessus
 more-below = { $count } de plus en dessous
+
+keep-file = Laisser { $app } rouvrir ce fichier plus tard
+keep-folder = Toujours autoriser { $app } dans { $folder }
+
+page-title = Autorisations : { $app }
+page-intro = Ce que { $app } peut faire. Les changements s'appliquent tout de suite.
+page-files = Peut demander à ouvrir et enregistrer des fichiers
+page-write = Peut modifier les fichiers qu'elle ouvre, et les dossiers
+page-nothing-declared = Cette app ne peut pas demander de fichiers.
+page-granted = Fichiers et dossiers qu'elle peut utiliser :
+page-none = Rien pour l'instant.
+page-row = { $name } ({ $kind ->
+    [folder-write] dossier, peut modifier
+    [folder-read] dossier, lecture seule
+    [file-write] fichier, peut modifier
+   *[file-read] fichier, lecture seule
+}, { $lifetime ->
+    [kept] toujours
+   *[session] jusqu'à la fermeture de l'app
+})
+page-remove = Supprimer
+page-add-folder = Ajouter un dossier...
+page-remove-all = Tout supprimer
+page-close = Fermer
+page-error-add = Le dossier n'a pas pu être ajouté.

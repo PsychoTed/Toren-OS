@@ -11,12 +11,13 @@
 //! entry starting with it; in a save dialog typing edits the file name.
 
 use crate::ids;
+use crate::page::PageMsg;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use toren_gui::app::{
     Align, App, Element, Key, KeyEvent, Modifiers, MsgId, Named, Role, Task, Text, WindowSpec,
-    button, column, label, row,
+    button, checkbox, column, label, row,
 };
 use toren_gui_proto::{PickKind, PickRequest, pick};
 
@@ -25,6 +26,9 @@ pub const ROWS: usize = 7;
 /// Entries read from one folder at most, so a huge folder cannot exhaust
 /// the dialog's memory.
 pub const MAX_ENTRIES: usize = 4096;
+/// The powerbox's private directory (its kept grants), never listed: the
+/// folder it is in and its name (tfs-server `access::POWERBOX_ROOT`).
+const PRIVATE: (&[u8], &[u8]) = (b"/config", b"powerbox");
 
 /// One entry of a folder, its name as TFS stores it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,6 +69,10 @@ pub enum Msg {
     Cancel,
     Type(char),
     Erase,
+    /// The "keep" check box: open again later / always allow here.
+    Keep,
+    /// A message of the Permissions page around a dialog.
+    Page(PageMsg),
 }
 
 pub struct Dialog<F> {
@@ -84,11 +92,20 @@ pub struct Dialog<F> {
     name: String,
     error: Option<MsgId>,
     outcome: Option<Outcome>,
+    /// The app's label, for the check box.
+    app: String,
+    /// Whether the dialog offers to keep the grant (not when a folder is
+    /// added on the Permissions page: that is always kept).
+    offer_keep: bool,
+    /// The user ticked it (off by default, ADR-0037 section 4).
+    keep: bool,
 }
 
 impl<F: Folders> Dialog<F> {
-    /// A dialog for `request`, starting in `start` (absolute) or, if that
-    /// cannot be listed, the root.
+    /// A dialog for `request` from the app labelled `app`, starting in
+    /// `start` (absolute) or, if that cannot be listed, the root.
+    /// `offer_keep` shows the check box that keeps the grant.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         folders: F,
         request: PickRequest,
@@ -96,6 +113,8 @@ impl<F: Folders> Dialog<F> {
         label: &str,
         filter: &str,
         start: &[u8],
+        app: &str,
+        offer_keep: bool,
     ) -> Self {
         let mut dialog = Self {
             folders,
@@ -114,6 +133,9 @@ impl<F: Folders> Dialog<F> {
             name: String::from(name),
             error: None,
             outcome: None,
+            app: String::from(app),
+            offer_keep,
+            keep: false,
         };
         if !dialog.load() {
             dialog.path.clear();
@@ -126,6 +148,11 @@ impl<F: Folders> Dialog<F> {
     /// window went away first (the compositor ended the pick).
     pub fn outcome(&self) -> Option<&Outcome> {
         self.outcome.as_ref()
+    }
+
+    /// Whether the user ticked "keep" (open again later, always allow).
+    pub fn keep(&self) -> bool {
+        self.offer_keep && self.keep
     }
 
     /// The current folder as an absolute path.
@@ -141,6 +168,9 @@ impl<F: Folders> Dialog<F> {
         match self.folders.list(&self.folder_path()) {
             Ok(mut entries) => {
                 entries.truncate(MAX_ENTRIES);
+                if self.folder_path() == PRIVATE.0 {
+                    entries.retain(|e| e.name != PRIVATE.1);
+                }
                 let shown = |e: &Entry| e.folder || self.matches(&e.name);
                 entries.retain(shown);
                 // Folders first, then by name, case folded like a person reads.
@@ -333,6 +363,13 @@ impl<F: Folders> App for Dialog<F> {
                     self.up();
                 }
             }
+            Msg::Keep => {
+                self.keep = !self.keep;
+                // Enter right after ticking the box confirms the pick
+                // instead of unticking it.
+                return Task::Unfocus;
+            }
+            Msg::Page(_) => {}
         }
         Task::None
     }
@@ -439,6 +476,16 @@ impl<F: Folders> App for Dialog<F> {
                 label(Text::id(warning).with("folder", visible(&where_))).color(Role::Warning),
             );
         }
+        if self.offer_keep {
+            let text = if self.kind == PickKind::OpenFolder {
+                Text::id(ids::KEEP_FOLDER)
+                    .with("app", visible(&self.app))
+                    .with("folder", visible(&where_))
+            } else {
+                Text::id(ids::KEEP_FILE).with("app", visible(&self.app))
+            };
+            items.push(checkbox(text, self.keep).on_press(Msg::Keep).id("keep"));
+        }
         if let Some(error) = self.error {
             items.push(label(Text::id(error)).color(Role::Error).status());
         }
@@ -461,8 +508,9 @@ impl<F: Folders> App for Dialog<F> {
 
     fn window(&self) -> WindowSpec {
         // Tall enough for ROWS entries, both "more" lines, a filter, the
-        // save name and an error at once; the list area takes the rest.
-        WindowSpec::new(520, 560).min(400, 560).uses_escape()
+        // save name, the keep check box and an error at once; the list
+        // area takes the rest.
+        WindowSpec::new(520, 600).min(400, 600).uses_escape()
     }
 }
 
