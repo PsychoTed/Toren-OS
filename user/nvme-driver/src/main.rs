@@ -585,6 +585,10 @@ mod target {
         {
             Ok(Mode::Selftest | Mode::Serve | Mode::Install) => 0,
             Ok(Mode::Abort) => ABORT_EXIT,
+            Ok(Mode::List) => {
+                report(format_args!("nvme: result: listed its disk\n"));
+                LISTED_EXIT
+            }
             Err(NO_NAMESPACE) => {
                 report(format_args!("nvme: result: no active namespace\n"));
                 NO_DISK_EXIT
@@ -601,6 +605,8 @@ mod target {
     /// No active namespace: the kernel then tries the next controller (as
     /// `ahci-driver` without an ATA disk).
     const NO_DISK_EXIT: u32 = 4;
+    /// `list` named the controller's disk.
+    const LISTED_EXIT: u32 = 5;
     const NO_NAMESPACE: &str = "no active namespace";
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -611,6 +617,10 @@ mod target {
         Serve,
         /// `serve` in the kernel's install boot: the partition table may be written.
         Install,
+        /// The hardware test: identify the controller and its first namespace,
+        /// print model and size (serial hidden), create no I/O queue and end
+        /// (DOS-217).
+        List,
     }
 
     #[inline(never)]
@@ -625,6 +635,10 @@ mod target {
                 Mode::Serve
             }
             "install" => Mode::Install,
+            "list" => {
+                HIDE_SERIAL.store(true, Ordering::Relaxed);
+                Mode::List
+            }
             _ => return Err("unknown mode"),
         };
         let block = match (mode, block) {
@@ -725,6 +739,9 @@ mod target {
                 report(format_args!("nvme: exiting with the queues live\n"));
                 return Ok(());
             }
+            if mode == Mode::List {
+                return Ok(());
+            }
             match block {
                 Some(endpoint) => crate::serve::serve(
                     &mut disk,
@@ -756,15 +773,6 @@ mod target {
         disk.identify(l::CNS_NAMESPACE, namespace_id)?;
         disk.namespace = with_data_page(l::parse_namespace)?;
         disk.namespace_id = namespace_id;
-        disk.submit(false, l::set_queue_count(0))?;
-        disk.submit(
-            false,
-            l::create_io_cq(0, l::IO_QUEUE, disk.dma + l::IO_CQ, disk.irq.is_some()),
-        )?;
-        disk.submit(
-            false,
-            l::create_io_sq(0, l::IO_QUEUE, disk.dma + l::IO_SQ, l::IO_QUEUE),
-        )?;
         let (c, n) = (&disk.controller, disk.namespace);
         // The installer will show exactly this before it may touch a disk.
         report(format_args!(
@@ -777,6 +785,18 @@ mod target {
             if c.write_cache { "volatile" } else { "none" },
             disk.max_sectors() * n.block_size / 1024
         ));
+        if mode == Mode::List {
+            return Ok(());
+        }
+        disk.submit(false, l::set_queue_count(0))?;
+        disk.submit(
+            false,
+            l::create_io_cq(0, l::IO_QUEUE, disk.dma + l::IO_CQ, disk.irq.is_some()),
+        )?;
+        disk.submit(
+            false,
+            l::create_io_sq(0, l::IO_QUEUE, disk.dma + l::IO_SQ, l::IO_QUEUE),
+        )?;
         if mode == Mode::Selftest {
             let mut sector = [0u8; 512];
             if n.block_size != 512

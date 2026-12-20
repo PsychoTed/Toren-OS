@@ -64,6 +64,7 @@ pub const DRIVER_NOT_READY: u8 = 9;
 pub const DRIVER_EXITED: u8 = 10;
 pub const DRIVER_FAULTED: u8 = 11;
 pub const DRIVER_BAD_RETURN: u8 = 12;
+pub const DRIVER_LISTED: u8 = 13;
 
 /// "Unknown" in a u32 topology field (kind CPU).
 const NONE_U32: u32 = u32::MAX;
