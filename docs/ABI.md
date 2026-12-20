@@ -494,7 +494,8 @@ code below is stable (`user/libtoren/src/sysinfo.rs` reads them). Offsets are in
 PCI driver states: 0 no driver, 1 driver not started, 2 firmware framebuffer, 3 running, 4
 serves its disk, 5 denied (detail: 0 not found, 1 busy, 2 unusable, 3 probe mapping, 4
 handoff, 5 no memory), 6 failed to start, 7 ended, 8 no disk, 9 not ready, 10 exited (detail:
-code), 11 faulted (detail: vector), 12 bad return address. Event ids, severities and field
+code), 11 faulted (detail: vector), 12 bad return address, 13 listed its disks and ended (the
+hardware test). Event ids, severities and field
 keys are those of "Structured events from the kernel".
 
 ### Launcher (ABI 0.29; op 8 since 0.30, its console since 0.31, its language since 0.32; op 9 since 0.35)

@@ -1384,6 +1384,7 @@ impl Shell {
                     out!(self, "\n");
                 }
                 12 => out!(self, "driver stopped: bad return address\n"),
+                13 => out!(self, "driver listed its disks\n"),
                 _ => out!(self, "no driver\n"),
             }
         }

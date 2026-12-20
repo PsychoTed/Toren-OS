@@ -1,0 +1,6 @@
+### App toolkit: secondary clicks, timers and unit docs (GUI-085, GUI-087, GUI-088, GUI-090, GUI-091, GUI-092)
+
+- Buttons take `on_secondary_press`: the secondary (right) pointer button, the Menu key and Shift+F10 send it. A button with only a secondary action is enabled. `toren-keymap` names the Menu key `Named::ContextMenu`.
+- `Pointer::Press` and `Pointer::Release` now carry a `Button` (primary, secondary, middle); `toren-app` passes the compositor's button through instead of dropping all but the left one. The control protocol is unchanged: it already carried the button since protocol 9.
+- Timers: `App::timers` returns `every`, `stopwatch` or `after` timers for the current state; `Ui::tick` and `Ui::next_timer` drive them, and `toren-app` sleeps no longer than the next timer. No kernel change: it uses `clock_get` and `Deadline::At`.
+- Docs: logical versus buffer pixels on `Rect`, `SemanticNode::bounds` and `Ui::pointer`, with `Ui::to_buffer` and `Rect::center`; `Ui::key` documents the scancode encoding and `toren_gui::app::scancode` names the common keys; `clock_get` documents its unit; a whole app is a compiled rustdoc example, and ADR-0033 section 1, `docs/API.md` and `apps/README.md` match the shipped API.

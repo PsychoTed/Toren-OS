@@ -41,7 +41,7 @@ mod target {
     use crate::layout::{self as l, Attached, DATA, DATA_BYTES, DMA_PAGES, Identity, PAGE};
     use crate::serve::Disk as _;
     use core::fmt::{self, Write};
-    use core::sync::atomic::{AtomicBool, Ordering, fence};
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering, fence};
     use libtoren::startup::Startup;
     use libtoren::{Deadline, Endpoint, Handle, Notification, clock_get, debug_write, yield_now};
 
@@ -457,6 +457,7 @@ mod target {
         {
             Ok(Mode::Selftest | Mode::Serve | Mode::Install) => 0,
             Ok(Mode::Abort) => ABORT_EXIT,
+            Ok(Mode::List) => LISTED_EXIT,
             Err(Failure::NoDisk) => NO_DISK_EXIT,
             Err(Failure::Error(error)) => {
                 report(format_args!("ahci: result: FAIL {error}\n"));
@@ -471,6 +472,10 @@ mod target {
     /// `serve` found no ATA disk: the kernel then starts the file service
     /// without a disk.
     const NO_DISK_EXIT: u32 = 4;
+    /// `list` named every ATA disk it found.
+    const LISTED_EXIT: u32 = 5;
+    /// ATA disks `list` identified.
+    static LISTED: AtomicU32 = AtomicU32::new(0);
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Mode {
@@ -480,6 +485,9 @@ mod target {
         Serve,
         /// `serve` in the kernel's install boot: the partition table may be written.
         Install,
+        /// The hardware test: identify every ATA disk, print its model and size
+        /// (serial hidden), read no sector and end (DOS-217).
+        List,
     }
 
     enum Failure {
@@ -505,6 +513,10 @@ mod target {
                 Mode::Serve
             }
             "install" => Mode::Install,
+            "list" => {
+                HIDE_SERIAL.store(true, Ordering::Relaxed);
+                Mode::List
+            }
             _ => return Err("unknown mode".into()),
         };
         let block = match (mode, block) {
@@ -561,6 +573,14 @@ mod target {
         ));
 
         let disk = find_disk(abar, cap, pi, dma, irq, mode)?;
+        let listed = LISTED.load(Ordering::Relaxed);
+        if mode == Mode::List && listed > 0 {
+            report(format_args!(
+                "ahci: result: listed {listed} ATA disk(s) (ports={} implemented={pi:#x})\n",
+                (cap & 0x1f) + 1
+            ));
+            return Ok(mode);
+        }
         // One summary line per controller, for real-hardware boot photos
         // (#308); the kernel's `Disk: AHCI` line names the controller.
         let Some(mut disk) = disk else {
@@ -679,6 +699,7 @@ mod target {
                 abar.read(base + l::P_TFD) & (l::TFD_BSY | l::TFD_DRQ) == 0
             })?;
             let kind = l::attached(ssts, abar.read(base + l::P_SIG));
+            // `list` opens every ATA disk; `open_disk` gives none back.
             let keep = chosen.is_none() && ready && kind == Attached::Ata;
             if keep {
                 match open_disk(abar, port, dma, irq, mode) {
@@ -762,6 +783,11 @@ mod target {
             id.physical_sector_size,
             id.sectors.saturating_mul(id.sector_size) >> 20
         ));
+        if mode == Mode::List {
+            LISTED.fetch_add(1, Ordering::Relaxed);
+            abar.write(base + l::P_IE, 0);
+            return Ok(None);
+        }
         if !matches!(mode, Mode::Serve | Mode::Install) {
             let mut sector = [0u8; 512];
             let size = (disk.id.sector_size as usize).min(512);
