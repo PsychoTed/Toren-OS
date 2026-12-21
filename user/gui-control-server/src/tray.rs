@@ -46,6 +46,11 @@ pub fn rect(index: usize, left: u32, top: u32) -> Option<Rect> {
     })
 }
 
+/// Reserve the same space beside every glyph for an unknown-status mark.
+pub fn unavailable(Rect(x, y, w, h): Rect) -> Rect {
+    Rect(x + w + 1, y + h - 5, 5, 7)
+}
+
 impl Item {
     /// 16x16 shape: `#` is drawn, anything else is the bar behind it.
     pub fn shape(self) -> &'static [&'static [u8; 16]; 16] {
@@ -66,7 +71,7 @@ const SHIELD: [&[u8; 16]; 16] = [
     b"..#..........#..",
     b"..#..........#..",
     b"..#..........#..",
-    b"..#...####...#..",
+    b"..#..........#..",
     b"..#..........#..",
     b"...#........#...",
     b"...#........#...",
@@ -90,8 +95,8 @@ const WIFI: [&[u8; 16]; 16] = [
     b".....####.......",
     b"....#....#......",
     b"................",
-    b"......####......",
-    b"................",
+    b".......##.......",
+    b".......##.......",
     b"................",
     b"................",
 ];
@@ -101,13 +106,13 @@ const SPEAKER: [&[u8; 16]; 16] = [
     b"................",
     b"......#.........",
     b".....##.........",
-    b"....#.#.........",
-    b".###..#.........",
-    b".#....#.........",
-    b".#....#..#####..",
-    b".#....#.........",
-    b".###..#.........",
-    b"....#.#.........",
+    b"....#.#.....#...",
+    b".#....#..#...#..",
+    b".#....#...#...#.",
+    b".#....#...#...#.",
+    b".#....#...#...#.",
+    b".###..#..#...#..",
+    b"....#.#.....#...",
     b".....##.........",
     b"......#.........",
     b"................",
@@ -123,7 +128,7 @@ const BATTERY: [&[u8; 16]; 16] = [
     b"#############...",
     b"#...........#...",
     b"#...........###.",
-    b"#....####...#.#.",
+    b"#...........#.#.",
     b"#...........#.#.",
     b"#...........###.",
     b"#...........#...",
@@ -150,17 +155,18 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_services_share_a_dash() {
-        for (item, x, y) in [
-            (Item::Security, 6, 7),
-            (Item::Network, 6, 12),
-            (Item::Sound, 9, 7),
-            (Item::Battery, 5, 7),
-        ] {
-            let shape = item.shape();
-            assert_eq!(&shape[y][x..x + 4], b"####");
-            for row in [y - 1, y + 1] {
-                assert_eq!(&shape[row][x..x + 4], b"....");
+    fn unavailable_marks_stay_outside_every_icon() {
+        for i in 0..ITEMS.len() {
+            let icon = rect(i, 0, 0).unwrap();
+            let Rect(x, y, w, h) = unavailable(icon);
+            assert!(x + w < width() && y + h < 24);
+            for j in 0..ITEMS.len() {
+                assert!(
+                    rect(j, 0, 0)
+                        .unwrap()
+                        .intersect(unavailable(icon))
+                        .is_none()
+                );
             }
         }
     }

@@ -480,6 +480,13 @@ impl Placement {
         }
     }
 
+    /// Four controls can consume the whole minimum width (GUI-158).
+    pub fn title_room(&self, slot: usize, margin: u32) -> u32 {
+        self.extent(slot)
+            .0
+            .saturating_sub(margin + self.buttons(slot) * BUTTON)
+    }
+
     /// The position of the minimize button from the right (0 is close).
     pub fn minimize_index(&self, slot: usize) -> u32 {
         1 + u32::from(self.maximizable(slot))
@@ -980,6 +987,28 @@ impl Placement {
         })
     }
 
+    /// Use the same stacking and hit test as button presses.
+    pub fn title_hover(&self) -> Option<(usize, u32, crate::rect::Rect)> {
+        if self.drag.is_some() || self.resizing.is_some() || self.resize_handle().is_some() {
+            return None;
+        }
+        let slot = self.hit()?;
+        let control = self.control(slot)?;
+        if control == Control::Permissions
+            || (self.left_down && self.armed != Some((slot, control)))
+        {
+            return None;
+        }
+        let Point(x, y) = self.origin(slot)?;
+        let right = x + self.extent(slot).0;
+        let index = (right - self.cursor.0 - 1) / BUTTON;
+        Some((
+            slot,
+            index,
+            crate::rect::Rect(right - (index + 1) * BUTTON, y, BUTTON, TITLE),
+        ))
+    }
+
     fn control(&self, slot: usize) -> Option<Control> {
         let Point(x, y) = self.cursor;
         let Point(left, top) = self.origin(slot)?;
@@ -1071,6 +1100,39 @@ mod tests {
         assert_eq!(desktop.buttons(3), 1);
         desktop.focus_window(0);
         assert_eq!(desktop.focus(), Some(0));
+    }
+
+    #[test]
+    fn four_controls_leave_no_label_at_minimum_width() {
+        let mut layout = Placement::new(800, 600, 1).unwrap();
+        layout.set_limits(
+            0,
+            Limits {
+                max: Point(320, 200),
+                ..Limits::fixed(FLOOR)
+            },
+        );
+        layout.open(0);
+        layout.set_permissions(0, true);
+        assert_eq!(layout.buttons(0), 4);
+        assert_eq!(layout.title_room(0, 4), 0);
+        assert_eq!(layout.title_room(0, 10), 0);
+    }
+
+    #[test]
+    fn title_hover_tracks_each_button_and_clears_on_exit() {
+        let mut layout = Placement::new(800, 600, 1).unwrap();
+        layout.open(0);
+        let Point(x, y) = layout.origin(0).unwrap();
+        layout.cursor = Point(x + WIDTH - 1, y + 8);
+        assert_eq!(layout.title_hover().unwrap().1, 0);
+        layout.motion(0, -16);
+        assert_eq!(layout.title_hover().unwrap().1, 1);
+        layout.motion(0, -16);
+        assert!(layout.title_hover().is_none());
+        layout.motion(0, 32);
+        layout.motion(1, 16);
+        assert!(layout.title_hover().is_none());
     }
 
     #[test]

@@ -618,6 +618,7 @@ mod target {
                             managed.layout.order(),
                         )
                     });
+                    let title_before = pixels.managed.as_ref().and_then(|m| m.title_hover());
                     let dock_before = pixels
                         .managed
                         .as_ref()
@@ -1029,6 +1030,12 @@ mod target {
                         }
                     }
                     if !trusted.get() {
+                        let title_after = pixels.managed.as_ref().and_then(|m| m.title_hover());
+                        if title_before != title_after {
+                            for (_, _, rect) in [title_before, title_after].into_iter().flatten() {
+                                pixels.repaint_managed(rect)?;
+                            }
+                        }
                         // Focus, minimize and Alt+Tab all show in the dock.
                         pixels.sync_dock()?;
                         if let Some(m) = pixels.managed.as_ref()
@@ -2260,6 +2267,16 @@ mod target {
             });
         }
 
+        fn title_hover(&self) -> Option<(usize, u32, Rect)> {
+            let hover = self.layout.title_hover()?;
+            if self.menu.as_ref().is_some_and(|menu| menu.visible)
+                || self.desktop.covers(self.layout.cursor())
+            {
+                return None;
+            }
+            Some(hover)
+        }
+
         fn button_state(&self) -> Option<(bool, bool, bool)> {
             Some(
                 self.menu
@@ -2736,15 +2753,34 @@ mod target {
                                     )
                                 }
                             };
-                            if background(Rect(x, y, width, TITLE))? && focused {
+                            background(Rect(x, y, width, TITLE))?;
+                            if focused && !trusted {
                                 display.fill_rect(x, y + TITLE - 2, width, 2, selected.accent)?;
                             }
                             let buttons = managed.layout.buttons(slot);
+                            let hover = managed.title_hover().filter(|h| h.0 == slot);
+                            let hot = hover.map(|h| h.1);
+                            if let Some((_, index, Rect(left, top, w, _))) = hover {
+                                let fill = if index == 0 {
+                                    colours.error
+                                } else {
+                                    colours.accent
+                                };
+                                display.fill_rect(left + 1, top + 3, w - 2, 17, fill)?;
+                            }
+                            // The palette guarantees both hover fills contrast with background.
+                            let ink = |index| {
+                                if hot == Some(index) {
+                                    colours.background
+                                } else {
+                                    colours.text
+                                }
+                            };
                             if managed.layout.maximizable(slot) {
                                 // Maximize: a box, or two stacked boxes to restore.
                                 let left = x + width - 28;
                                 let outline = |x: u32, y: u32, w: u32, h: u32| {
-                                    let colour = colours.text;
+                                    let colour = ink(1);
                                     display.fill_rect(x, y, w, 1, colour)?;
                                     display.fill_rect(x, y + h - 1, w, 1, colour)?;
                                     display.fill_rect(x, y, 1, h, colour)?;
@@ -2754,7 +2790,11 @@ mod target {
                                     outline(left, y + 7, 9, 9)?;
                                 } else {
                                     outline(left + 2, y + 5, 7, 7)?;
-                                    background(Rect(left, y + 9, 7, 7))?;
+                                    if hot == Some(1) {
+                                        display.fill_rect(left, y + 9, 7, 7, colours.accent)?;
+                                    } else {
+                                        background(Rect(left, y + 9, 7, 7))?;
+                                    }
                                     outline(left, y + 9, 7, 7)?;
                                 }
                             }
@@ -2765,7 +2805,7 @@ mod target {
                                 // can put in a title bar.
                                 display.fill_rect(x, y, TRUSTED_MARK, TITLE, TRUSTED.accent)?;
                                 let mark = super::i18n::text("window-trusted-mark");
-                                let room = width - TRUSTED_MARK - 4 - buttons * 16;
+                                let room = managed.layout.title_room(slot, TRUSTED_MARK + 4);
                                 let mark_width = (mark.chars().count() as u32 * 8 + 8).min(room);
                                 display.text_in(
                                     x + TRUSTED_MARK + 4,
@@ -2785,19 +2825,19 @@ mod target {
                                 display.text_in(
                                     x + 4,
                                     y + 4,
-                                    width - 4 - buttons * 16,
+                                    managed.layout.title_room(slot, 4),
                                     title,
                                     colours.text,
                                 )?;
                             }
                             if buttons >= 2 {
                                 let minimize = managed.layout.minimize_index(slot);
-                                display.text_in(
+                                display.fill_rect(
                                     x + width - (minimize + 1) * 16 + 4,
-                                    y + 4,
-                                    12,
-                                    "-",
-                                    colours.text,
+                                    y + 14,
+                                    8,
+                                    2,
+                                    ink(minimize),
                                 )?;
                             }
                             if managed.layout.has_permissions(slot) {
@@ -2812,7 +2852,17 @@ mod target {
                                 display.fill_rect(left + 2, y + 4, 5, 1, ink)?;
                                 background(Rect(left + 4, y + 12, 1, 3))?;
                             }
-                            display.text_in(x + width - 12, y + 4, 12, "x", colours.text)?;
+                            for row in 0..8 {
+                                for dx in [row, 7 - row] {
+                                    display.fill_rect(
+                                        x + width - 12 + dx,
+                                        y + 8 + row,
+                                        2,
+                                        1,
+                                        ink(0),
+                                    )?;
+                                }
+                            }
                         }
                         let y = y + bar;
                         if damage.intersect(Rect(x, y, width, height)).is_some() {

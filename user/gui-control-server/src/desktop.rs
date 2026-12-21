@@ -440,6 +440,16 @@ mod native {
             Some(Rect(left, top, right - left, bottom - top))
         }
 
+        pub fn covers(&self, cursor: Point) -> bool {
+            ORDER.into_iter().any(|id| {
+                self.shown(id)
+                    && self
+                        .rect(id)
+                        .intersect(Rect(cursor.0, cursor.1, 1, 1))
+                        .is_some()
+            })
+        }
+
         /// Start a move. Returns true when the press belongs to a component
         /// other than the Apps button; a press on the Apps button also
         /// reaches the menu, which opens it unless the pointer moves past
@@ -545,9 +555,21 @@ mod native {
                 #[cfg(feature = "bundled-wallpaper")]
                 let ink = self.wallpaper.tray_ink().unwrap_or(ink);
                 for (index, item) in tray::ITEMS.iter().enumerate() {
-                    if let Some(Rect(ix, iy, ..)) = tray::rect(index, x, y) {
+                    if let Some(icon @ Rect(ix, iy, ..)) = tray::rect(index, x, y) {
                         // Tray icons whose status service does not exist yet (ADR-0031 s3).
                         display.shape_icon(ix, iy, item.shape(), ink);
+                        // A question mark outside the glyph, never a charge or volume level.
+                        let Rect(bx, by, ..) = tray::unavailable(icon);
+                        for (dx, dy, w, h) in [
+                            (1, 0, 3, 1),
+                            (0, 1, 1, 1),
+                            (4, 1, 1, 2),
+                            (3, 3, 1, 1),
+                            (2, 4, 1, 1),
+                            (2, 6, 1, 1),
+                        ] {
+                            display.fill_rect(bx + dx, by + dy, w, h, ink)?;
+                        }
                     }
                 }
             }
