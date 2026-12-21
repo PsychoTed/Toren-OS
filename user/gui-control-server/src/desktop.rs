@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 pub const TOP: u8 = 1;
-#[cfg(any(feature = "bundled-wallpaper", test))]
 pub const DOCK: u8 = 2;
 pub const MENU: u8 = 4;
 pub const TITLE: u8 = 16;
@@ -51,7 +50,7 @@ mod native {
     use crate::components::{Component, Output, Release, TRUST_MARGIN};
     use crate::desktop_settings::{Layout, Writer};
     use crate::display::Display;
-    use crate::dock::{self, ENTRY, Entries, Entry};
+    use crate::dock::{self, Entries, Entry};
     use crate::launcher::Menu;
     use crate::placement::{Placement as Windows, Point};
     use crate::rect::Rect;
@@ -78,12 +77,13 @@ mod native {
         clock_look: Look,
         writer: Option<Writer>,
         pinned: bool,
+        pub dock_apps: dock::Apps,
         entries: Entries,
         /// Focused slot, minimized slots and slots with a window, as last
         /// drawn in the dock.
         dock_state: (Option<usize>, u8, u8),
         dock_drawn: Rect,
-        dock_press: Option<Point>,
+        dock_press: Option<Option<Entry>>,
         autohide: AutoHide,
         /// Edges whose components are hidden now (issue #491), a bit per
         /// [`Edge`].
@@ -91,7 +91,7 @@ mod native {
     }
 
     impl Desktop {
-        /// `pinned` puts the launcher's terminal in the dock.
+        /// `pinned` enables the launcher's saved shortcuts.
         pub fn new(
             display: &Display,
             source: Option<libtoren::Handle>,
@@ -101,7 +101,12 @@ mod native {
             // The wallpaper is decoded at the panel's physical size.
             #[cfg(feature = "bundled-wallpaper")]
             let physical = display.physical_output();
-            let entries = Entries::new(pinned, |_| false);
+            let pins = if pinned {
+                crate::theme::dock_pins()
+            } else {
+                toren_settings::Pins::EMPTY
+            };
+            let entries = Entries::new(pins, [None; dock::SLOTS], |_| false, output.width);
             let mut desktop = Self {
                 height: output.height,
                 width: output.width,
@@ -115,11 +120,12 @@ mod native {
                     Component::new(Point(Menu::BUTTON.2, ROW), true),
                     Component::new(Point(tray::width(), ROW), false),
                     Component::new(Point(USAGE_WIDTH, ROW), false),
-                    Component::new(Point(entries.width(), ROW), true),
+                    Component::new(Point(entries.width(), dock::HEIGHT), true),
                 ],
                 clock_look: Look::Panel,
                 writer: None,
                 pinned,
+                dock_apps: [None; dock::SLOTS],
                 entries,
                 dock_state: (None, 0, 0),
                 dock_drawn: Rect(0, 0, 0, 0),
@@ -400,7 +406,12 @@ mod native {
             // A modal dialog has no entry of its own: it belongs to its
             // parent's (ADR-0037), and never minimizes on its own.
             let listed = |slot| windows.has_window(slot) && !windows.is_dialog(slot);
-            let entries = Entries::new(self.pinned, listed);
+            let pins = if self.pinned {
+                crate::theme::dock_pins()
+            } else {
+                toren_settings::Pins::EMPTY
+            };
+            let entries = Entries::new(pins, self.dock_apps, listed, self.width);
             let bits = |test: &dyn Fn(usize) -> bool| {
                 (0..dock::SLOTS)
                     .filter(|&slot| test(slot))
@@ -412,9 +423,15 @@ mod native {
             if entries == self.entries && state == self.dock_state {
                 return None;
             }
+            if entries != self.entries {
+                // A background launch or a pin edit must not retarget a held press.
+                if let Some(entry) = self.dock_press.as_mut() {
+                    *entry = None;
+                }
+            }
             self.entries = entries;
             self.dock_state = state;
-            self.components[Id::Dock as usize].set_size(Point(entries.width(), ROW));
+            self.components[Id::Dock as usize].set_size(Point(entries.width(), dock::HEIGHT));
             let old = self.dock_drawn;
             let new = self.rect(Id::Dock);
             self.dock_drawn = new;
@@ -440,7 +457,7 @@ mod native {
                 return false;
             };
             if id == Id::Dock {
-                self.dock_press = Some(cursor);
+                self.dock_press = Some(self.entries.hit(self.rect(Id::Dock), cursor.0));
             }
             if self.writer.is_none() {
                 // A locked layout still takes dock clicks.
@@ -484,10 +501,9 @@ mod native {
             // A locked layout never grabs the dock, so every press is a click.
             let dock_click = dock_click || (self.writer.is_none() && press.is_some());
             let mut clicked = None;
-            if let Some(press) = press.filter(|_| dock_click) {
+            if let Some(at_press) = press.filter(|_| dock_click) {
                 consumed = true;
                 // A click is a press and a release on the same entry.
-                let at_press = self.entries.hit(dock_rect, press.0);
                 let inside = dock_rect
                     .intersect(Rect(cursor.0, cursor.1, 1, 1))
                     .is_some();
@@ -530,52 +546,106 @@ mod native {
             Ok(())
         }
 
-        /// The dock: one entry per pinned app or window. `label` names a
-        /// window slot.
-        pub fn paint_dock<'a>(
-            &self,
-            display: &Display,
-            label: impl Fn(usize) -> &'a str,
-        ) -> Result<(), Error> {
+        pub fn dock_pointer(&self, cursor: Point) -> (Option<Entry>, bool) {
+            let rect = self.rect(Id::Dock);
+            let point = Rect(cursor.0, cursor.1, 1, 1);
+            if !self.shown(Id::Dock)
+                || rect.intersect(point).is_none()
+                || (self.shown(Id::AppsButton) && self.apps_rect().intersect(point).is_some())
+            {
+                return (None, false);
+            }
+            let hit = self.entries.hit(rect, cursor.0);
+            (
+                hit,
+                hit.is_some() && self.dock_press.is_some_and(|e| e == hit),
+            )
+        }
+
+        pub fn paint_dock(&self, display: &Display, cursor: Point) -> Result<(), Error> {
             if !self.shown(Id::Dock) {
                 return Ok(());
             }
             let Rect(x, y, w, h) = self.rect(Id::Dock);
-            #[cfg(feature = "bundled-wallpaper")]
-            let glass = self
-                .wallpaper
-                .paint_glass(display, Rect(x, y, w, h), super::DOCK)?;
-            #[cfg(not(feature = "bundled-wallpaper"))]
-            let glass = false;
-            if !glass {
-                display.fill_rect(x, y, w, h, palette().surface)?;
+            let p = palette();
+            let radius = u32::from(crate::theme::style().corner_radius)
+                .min(h / 2)
+                .min(w / 2);
+            let light = core::array::from_fn(|i| {
+                ((u16::from(p.surface_raised[i]) * 3 + u16::from(p.text_bright[i])) / 4) as u8
+            });
+            let mut glass = false;
+            for line in 0..h {
+                let pad = crate::window_style::inset(radius, line.min(h - 1 - line));
+                if line == 0 {
+                    display.fill_rect(x + pad, y, w - 2 * pad, 1, light)?;
+                } else {
+                    glass = self.panel(
+                        display,
+                        Rect(x + pad, y + line, w - 2 * pad, 1),
+                        super::DOCK,
+                        p.surface,
+                    )?;
+                }
             }
-            let (focus, minimized, open) = self.dock_state;
-            for (index, entry) in self.entries.iter().enumerate() {
-                let left = x + index as u32 * ENTRY;
-                let (slot, name) = match entry {
-                    Entry::App { index, slot } => {
-                        (slot, crate::i18n::text(crate::apps::APPS[index].label))
-                    }
-                    Entry::Window(slot) => (slot, label(slot)),
+            let (hover, pressed) = self.dock_pointer(cursor);
+            let (focus, minimized, _) = self.dock_state;
+            for (i, entry) in self.entries.iter().enumerate() {
+                let centre = x + self.entries.centre(i);
+                let (app, active, small) = match entry {
+                    Entry::App(index) => (Some(index), false, false),
+                    Entry::Window(slot) => (
+                        self.dock_apps[slot],
+                        focus == Some(slot),
+                        minimized & (1 << slot) != 0,
+                    ),
                 };
-                let running = open & (1 << slot) != 0;
-                if running && minimized & (1 << slot) == 0 && focus == Some(slot) {
-                    if glass {
-                        display.fill_rect(left, y, ENTRY - 1, 2, palette().accent)?;
+                let id = app
+                    .and_then(|n| crate::apps::APPS.get(n))
+                    .map_or("", |a| a.id);
+                let over = hover == Some(entry);
+                if over || (active && !glass) {
+                    let fill = if over && pressed {
+                        p.background
+                    } else if active {
+                        p.surface_raised
                     } else {
-                        display.fill_rect(left, y, ENTRY - 1, h, palette().surface_raised)?;
+                        p.surface
+                    };
+                    let half = self.entries.half_tile();
+                    for line in 0..26 {
+                        let pad = crate::window_style::inset(
+                            radius.min(6).min(half),
+                            line.min(25 - line),
+                        );
+                        display.fill_rect(
+                            centre - half + pad,
+                            y + 3 + line,
+                            2 * (half - pad),
+                            1,
+                            fill,
+                        )?;
                     }
                 }
-                display.desktop_text(left + 4, y + 4, ENTRY - 8, name)?;
-                if running {
+                if active || over {
                     display.fill_rect(
-                        left + (ENTRY - 1 - 16) / 2,
-                        y + h - 3,
+                        centre - 8,
+                        y + 2,
                         16,
-                        2,
-                        palette().text,
+                        if active { 2 } else { 1 },
+                        p.accent,
                     )?;
+                }
+                display.dock_icon(centre - 10, y + 5 + u32::from(over && pressed), p.text, id);
+                if let Entry::Window(_) = entry {
+                    if small {
+                        for start in [centre - 6, centre + 2] {
+                            display.fill_rect(start, y + 27, 4, 2, p.accent)?;
+                        }
+                    } else {
+                        let half = if active { 9 } else { 3 };
+                        display.fill_rect(centre - half, y + 27, 2 * half, 2, p.accent)?;
+                    }
                 }
             }
             Ok(())

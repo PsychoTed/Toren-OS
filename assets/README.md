@@ -69,3 +69,12 @@ The start button uses a central square crop of John's Toren logo. Run
 after changing `assets/logo/logo.png`. The checked-in 240 × 240 alpha mask
 feeds the GUI server build script. It renders 20, 30, 40, 60 and 80 px squares
 (100%, 150%, 200%, 300%, 400%) without requiring ImageMagick on OS builds.
+
+## Dock icons
+
+The desktop ships six [Lucide](https://lucide.dev/) masks. See
+`THIRD_PARTY_NOTICES.md` for provenance and licences. To regenerate the
+alpha masters after changing the SVG sources, run
+`python3 assets/dock/masks.py` with CairoSVG and Pillow. The normal Cargo
+build uses the checked-in masters and rasterizes 20, 30, 40, 60 and 80 px
+masks with the same filter as the start logo. No runtime SVG parser is used.

@@ -5,6 +5,8 @@
 use core::fmt;
 use libtoren::{Deadline, Endpoint, Error, Message, wire::Packet};
 
+mod pins;
+pub use pins::{MAX_PINS, Pins};
 mod appearance;
 pub use appearance::*;
 
@@ -49,6 +51,7 @@ pub enum Key {
     GlassStrength = 27,
     GlassSurfaces = 28,
     MenuHoverDelay = 29,
+    DockPins = 30,
 }
 
 /// A movable desktop component (ADR-0028 section 6).
@@ -261,6 +264,7 @@ pub enum Value {
     LayoutLocked(bool),
     RepeatDelay(u16),
     MenuHoverDelay(u16),
+    DockPins(Pins),
     Position(Component, Placement),
     ClockLook(Look),
     /// `display.scale`: percent, or `Scale::AUTO` (chosen from the screen).
@@ -340,7 +344,7 @@ pub fn auto_scale(width: u32, height: u32, (width_cm, height_cm): (u8, u8)) -> u
 }
 
 impl Key {
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 31] = [
         Self::Language,
         Self::Theme,
         Self::LayoutLocked,
@@ -371,6 +375,7 @@ impl Key {
         Self::GlassStrength,
         Self::GlassSurfaces,
         Self::MenuHoverDelay,
+        Self::DockPins,
     ];
 
     /// The component whose placement this key stores.
@@ -390,6 +395,7 @@ impl Key {
             Self::Language => "locale.language",
             Self::Theme => "theme.selected",
             Self::LayoutLocked => "desktop.layout_locked",
+            Self::DockPins => "desktop.dock.pins",
             Self::MenuHoverDelay => "menu.hover_delay_ms",
             Self::RepeatDelay => "input.repeat_delay_ms",
             // Layouts are keyed by output ID. The boot framebuffer is the
@@ -429,6 +435,7 @@ impl Key {
             Self::LayoutLocked
                 | Self::RepeatDelay
                 | Self::MenuHoverDelay
+                | Self::DockPins
                 | Self::CornerRadius
                 | Self::WindowShadow
                 | Self::GlassOpacity
@@ -460,6 +467,7 @@ impl Key {
             Self::Language => Value::Language(Language::English),
             Self::Theme => Value::Theme(Theme::Night),
             Self::LayoutLocked => Value::LayoutLocked(false),
+            Self::DockPins => Value::DockPins(Pins::DEFAULT),
             Self::MenuHoverDelay => Value::MenuHoverDelay(200),
             Self::RepeatDelay => Value::RepeatDelay(400),
             Self::ClockLook => Value::ClockLook(Look::Panel),
@@ -491,6 +499,7 @@ impl Key {
             }
             (Self::ClockLook, 0) => Value::ClockLook(Look::Panel),
             (Self::ClockLook, 1) => Value::ClockLook(Look::Transparent),
+            (Self::DockPins, raw) => Value::DockPins(Pins::decode(raw)?),
             (Self::MenuHoverDelay, 150..=250) => Value::MenuHoverDelay(raw as u16),
             (Self::RepeatDelay, 100..=2000) => Value::RepeatDelay(raw as u16),
             (Self::DisplayScale, raw) => Value::Scale(Scale::from_raw(raw)?),
@@ -512,6 +521,7 @@ impl Key {
             (key, position) if key.component().is_some() => Placement::parse(position)?.raw(),
             (Self::ClockLook, "panel") => 0,
             (Self::ClockLook, "transparent") => 1,
+            (Self::DockPins, list) => Pins::parse(list, false)?.code(),
             (Self::RepeatDelay | Self::MenuHoverDelay, number) => number.parse().ok()?,
             (Self::DisplayScale, "auto") => 0,
             (Self::AutoHide, "off") => 0,
@@ -531,6 +541,7 @@ impl Value {
             Self::Language(_) => Key::Language,
             Self::Theme(_) => Key::Theme,
             Self::LayoutLocked(_) => Key::LayoutLocked,
+            Self::DockPins(_) => Key::DockPins,
             Self::MenuHoverDelay(_) => Key::MenuHoverDelay,
             Self::RepeatDelay(_) => Key::RepeatDelay,
             Self::Position(component, _) => component.key(),
@@ -546,6 +557,7 @@ impl Value {
             Self::Language(language) => language as u32,
             Self::Theme(theme) => theme as u32,
             Self::LayoutLocked(locked) => u32::from(locked),
+            Self::DockPins(pins) => pins.code(),
             Self::RepeatDelay(ms) | Self::MenuHoverDelay(ms) => u32::from(ms),
             Self::Position(_, placement) => placement.raw(),
             Self::ClockLook(look) => look as u32,
@@ -566,6 +578,7 @@ impl fmt::Display for Value {
             Self::Theme(Theme::Day) => text.write_str("day"),
             Self::Theme(Theme::HighContrast) => text.write_str("high-contrast"),
             Self::LayoutLocked(value) => value.fmt(text),
+            Self::DockPins(pins) => pins.fmt(text),
             Self::RepeatDelay(value) | Self::MenuHoverDelay(value) => value.fmt(text),
             Self::Position(_, Placement::Docked) => text.write_str("docked"),
             Self::Position(_, Placement::Free { x, y }) => {

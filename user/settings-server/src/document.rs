@@ -57,6 +57,12 @@ pub fn load(bytes: &[u8], scope: Scope) -> Option<([Value; Key::ALL.len()], bool
             if key.scope() != scope {
                 return None;
             }
+            if key == Key::DockPins {
+                if let Some(pins) = toren_settings::Pins::parse(raw, true) {
+                    values[key as usize] = Value::DockPins(pins);
+                }
+                continue;
+            }
             let value = if key.quoted() { quoted(raw) } else { Some(raw) };
             match value.and_then(|text| key.parse(text)) {
                 Some(v) => values[key as usize] = v,
@@ -422,5 +428,33 @@ mod theme_tests {
             toren_settings::reset_theme(&mut values);
             assert_eq!(values[key as usize], value);
         }
+    }
+    #[test]
+    fn pins_store_ids_and_survive_theme_reset_and_unavailable_apps() {
+        let k = Key::DockPins;
+        let ids = r#"["calculator","terminal"]"#;
+        let pins = k.parse(ids).unwrap();
+        let mut out = [0; 512];
+        let len = replace(&[], pins, &mut out).unwrap();
+        assert!(core::str::from_utf8(&out[..len]).unwrap().contains(ids));
+        let mut values = parse(&out[..len], Scope::User).unwrap();
+        toren_settings::reset_theme(&mut values);
+        assert_eq!(values[k as usize], pins);
+        for bad in [
+            r#"["terminal","terminal"]"#,
+            r#"["/apps/foo"]"#,
+            r#"["unknown"]"#,
+            "[1]",
+        ] {
+            assert!(k.parse(bad).is_none());
+        }
+        assert_eq!(
+            toren_settings::Pins::parse(r#"["unknown","terminal"]"#, true),
+            Some(toren_settings::Pins::DEFAULT)
+        );
+        assert_eq!(
+            k.parse("[]"),
+            Some(Value::DockPins(toren_settings::Pins::EMPTY))
+        );
     }
 }

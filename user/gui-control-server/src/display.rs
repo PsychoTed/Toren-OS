@@ -550,7 +550,32 @@ impl Display {
     }
 
     pub fn start_icon(&self, x: u32, y: u32, color: [u8; 3]) {
-        const ICON: &[u8; 12900] = include_bytes!(concat!(env!("OUT_DIR"), "/start.alpha"));
+        self.mask(
+            x,
+            y,
+            color,
+            include_bytes!(concat!(env!("OUT_DIR"), "/start.alpha")),
+        );
+    }
+
+    pub fn dock_icon(&self, x: u32, y: u32, color: [u8; 3], id: &str) {
+        macro_rules! icon {
+            ($name:literal) => {
+                include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".alpha"))
+            };
+        }
+        let mask = match id {
+            "terminal" => icon!("terminal"),
+            "calculator" => icon!("calculator"),
+            "echo-grid" => icon!("grid-3x3"),
+            "halo-deal" => icon!("club"),
+            "ion-weave" => icon!("orbit"),
+            _ => icon!("app-window"),
+        };
+        self.mask(x, y, color, mask);
+    }
+
+    fn mask(&self, x: u32, y: u32, color: [u8; 3], mask: &[u8; 12900]) {
         let area = self.physical(Rect(x, y, 20, 20));
         // Pick the smallest pre-rendered raster covering this fractional scale.
         let mut base = 0;
@@ -572,7 +597,7 @@ impl Display {
             for column in left..left + width {
                 let sy = ((row - area.1) * size / area.3.max(1)).min(size - 1);
                 let sx = ((column - area.0) * size / area.2.max(1)).min(size - 1);
-                let alpha = u16::from(ICON[(base + sy * size + sx) as usize]);
+                let alpha = u16::from(mask[(base + sy * size + sx) as usize]);
                 if alpha == 0 {
                     continue;
                 }

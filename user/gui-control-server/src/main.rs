@@ -450,6 +450,9 @@ mod target {
         });
         // Before the first paint, so the desktop starts in the saved theme.
         super::theme::start(settings, notification);
+        if let Some(m) = pixels.managed.as_mut() {
+            m.desktop.sync_dock(&m.layout);
+        }
         let mut worker =
             launcher.and_then(|endpoint| match Worker::start(endpoint, notification) {
                 Ok(worker) => Some(worker),
@@ -615,6 +618,10 @@ mod target {
                             managed.layout.order(),
                         )
                     });
+                    let dock_before = pixels
+                        .managed
+                        .as_ref()
+                        .map(|m| m.desktop.dock_pointer(m.layout.cursor()));
                     let button_before = pixels.managed.as_ref().and_then(|m| m.button_state());
                     let menu_visible = pixels
                         .managed
@@ -852,17 +859,13 @@ mod target {
                                                 menu.dismiss();
                                             }
                                             match entry {
-                                                Some(Entry::App { index, slot })
-                                                    if !managed.layout.has_window(slot) =>
-                                                {
+                                                Some(Entry::App(index)) => {
                                                     menu_action = Some(MenuAction::Launch {
                                                         index: index as u32,
                                                         keyboard: false,
                                                     });
                                                 }
-                                                Some(
-                                                    Entry::App { slot, .. } | Entry::Window(slot),
-                                                ) => {
+                                                Some(Entry::Window(slot)) => {
                                                     let old_focus = managed.layout.focus();
                                                     managed.layout.toggle_window(slot);
                                                     let focus = managed.layout.focus();
@@ -1028,6 +1031,11 @@ mod target {
                     if !trusted.get() {
                         // Focus, minimize and Alt+Tab all show in the dock.
                         pixels.sync_dock()?;
+                        if let Some(m) = pixels.managed.as_ref()
+                            && dock_before != Some(m.desktop.dock_pointer(m.layout.cursor()))
+                        {
+                            pixels.repaint_managed(m.desktop.rect(DockId))?;
+                        }
                         if menu_motion
                             && let Some(m) = pixels.managed.as_mut()
                             && let Some(menu) = m.menu.as_mut().filter(|menu| menu.visible)
@@ -1143,6 +1151,7 @@ mod target {
                                 && let Some(app) =
                                     super::apps::APPS.get(managed.launch_app as usize)
                             {
+                                managed.desktop.dock_apps[slot] = Some(managed.launch_app as usize);
                                 managed.app_instances += 1;
                                 connection.client.set_app(super::picker::AppIdentity {
                                     instance: managed.app_instances,
@@ -1188,6 +1197,9 @@ mod target {
                 // repaint on leaving it shows it.
                 if bits & APP_ENDED != 0 {
                     pixels.app_ended(!trusted.get())?;
+                }
+                if bits & THEME_READY != 0 && !trusted.get() {
+                    pixels.sync_dock()?;
                 }
                 // A new theme repaints everything once. In the secure
                 // attention view the repaint on leaving it applies the theme.
@@ -2837,11 +2849,9 @@ mod target {
                 let covered = managed.layout.fullscreen_top();
                 if covered.is_none() {
                     managed.desktop.paint_widgets(display)?;
-                    managed.desktop.paint_dock(display, |slot| {
-                        managed.titles[slot]
-                            .as_ref()
-                            .map_or("Window", Title::as_str)
-                    })?;
+                    managed
+                        .desktop
+                        .paint_dock(display, managed.layout.cursor())?;
                     if damage.intersect(managed.desktop.clock_rect()).is_some() {
                         managed.desktop.paint_clock(display, self.snapshot)?;
                     }
@@ -2898,16 +2908,7 @@ mod target {
             if let Some(Point(x, y)) = origin {
                 self.repaint_managed(Rect(x, y, width, TITLE))?;
             }
-            // The dock shows the title too.
-            let dock = self
-                .managed
-                .as_ref()
-                .map(|managed| managed.desktop.rect(DockId));
-            self.sync_dock()?;
-            match dock {
-                Some(rect) => self.repaint_managed(rect),
-                None => Ok(()),
-            }
+            self.sync_dock()
         }
 
         /// Bring the dock up to date with the windows; repaint it if it
@@ -3047,6 +3048,7 @@ mod target {
                         managed.focus_next_launch = false;
                         managed.launched = None;
                     }
+                    managed.desktop.dock_apps[slot] = None;
                     managed.titles[slot] = None;
                     managed.pending_titles[slot] = None;
                     managed.title_after[slot] = 0;

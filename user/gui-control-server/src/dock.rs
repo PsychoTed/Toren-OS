@@ -1,121 +1,152 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+//! Dock layout and hit testing share one list. Pins name apps, never slots.
+use crate::{apps::APPS, rect::Rect};
+use toren_settings::{MAX_PINS, Pins};
 
-//! The dock: pinned apps and running windows (ADR-0031 section 1).
-//!
-//! Pure: which entries the dock shows, how wide it is, and which entry a
-//! click hits. The compositor draws it and turns a click into a launch or a
-//! window toggle.
-
-use crate::rect::Rect;
-
-/// Width of one entry, including the 1-pixel gap after it.
-pub const ENTRY: u32 = 72;
 pub const SLOTS: usize = 8;
+const CAPACITY: usize = SLOTS + MAX_PINS;
+pub const HEIGHT: u32 = 32;
+const PAD: u32 = 4;
+const ENTRY: u32 = 36;
+pub type Apps = [Option<usize>; SLOTS];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Entry {
-    /// A pinned app (`index` in the launcher's app list) whose window, once
-    /// running, lives in `slot`.
-    App { index: usize, slot: usize },
-    /// A running window that is not pinned.
+    /// An idle shortcut, by launch index in this image.
+    App(usize),
+    /// Running instances stay individually addressable.
     Window(usize),
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entries {
-    list: [Option<Entry>; SLOTS],
+    list: [Option<Entry>; CAPACITY],
     len: usize,
+    stride: u32,
 }
 
 impl Entries {
-    /// `pinned` is the launcher's terminal (app 0, slot 0); other windows
-    /// follow in slot order.
-    pub fn new(pinned: bool, has_window: impl Fn(usize) -> bool) -> Self {
-        let mut entries = Self::default();
-        let first = if pinned {
-            entries.push(Entry::App { index: 0, slot: 0 });
-            1
-        } else {
-            0
+    pub fn new(pins: Pins, apps: Apps, listed: impl Fn(usize) -> bool, width: u32) -> Self {
+        let mut entries = Self {
+            list: [None; CAPACITY],
+            len: 0,
+            stride: ENTRY,
         };
-        for slot in first..SLOTS {
-            if has_window(slot) {
+        let mut remaining: [bool; SLOTS] = core::array::from_fn(listed);
+        for id in pins.ids() {
+            let Some(index) = APPS.iter().position(|a| a.id == id) else {
+                continue;
+            };
+            let entry =
+                if let Some(slot) = (0..SLOTS).find(|&s| remaining[s] && apps[s] == Some(index)) {
+                    remaining[slot] = false;
+                    Entry::Window(slot)
+                } else {
+                    Entry::App(index)
+                };
+            entries.push(entry);
+        }
+        for (slot, open) in remaining.into_iter().enumerate() {
+            if open {
                 entries.push(Entry::Window(slot));
             }
         }
+        entries.stride = ENTRY.min(width.saturating_sub(2 * PAD) / entries.len.max(1) as u32);
         entries
     }
 
     fn push(&mut self, entry: Entry) {
-        if let Some(free) = self.list.get_mut(self.len) {
-            *free = Some(entry);
-            self.len += 1;
-        }
+        self.list[self.len] = Some(entry);
+        self.len += 1;
     }
 
     pub fn iter(&self) -> impl Iterator<Item = Entry> + '_ {
         self.list[..self.len].iter().flatten().copied()
     }
 
-    /// An empty dock keeps the size of one entry so it stays visible and
-    /// can still be moved.
     pub fn width(&self) -> u32 {
-        self.len.max(1) as u32 * ENTRY - 1
+        self.stride * self.len.max(1) as u32 + 2 * PAD
     }
-
-    /// The entry under `x` in a dock drawn at `rect`.
+    #[cfg(target_os = "none")]
+    pub fn half_tile(&self) -> u32 {
+        (self.stride / 2).saturating_sub(2)
+    }
+    pub fn centre(&self, index: usize) -> u32 {
+        PAD + self.stride * index as u32 + self.stride / 2
+    }
     pub fn hit(&self, rect: Rect, x: u32) -> Option<Entry> {
-        let offset = x.checked_sub(rect.0)?;
-        if offset >= rect.2 || offset % ENTRY == ENTRY - 1 {
+        let offset = x.checked_sub(rect.0)?.checked_sub(PAD)?;
+        let index = offset.checked_div(self.stride)?;
+        if index >= self.len as u32 || offset % self.stride == self.stride - 1 {
             return None;
         }
-        self.list[..self.len]
-            .get((offset / ENTRY) as usize)
-            .copied()
-            .flatten()
+        self.list[index as usize]
     }
 }
 
-/// The dock's default spot: centred near the bottom of the output.
 pub fn default_rect(width: u32, height: u32, dock_width: u32) -> Rect {
     Rect(
         width.saturating_sub(dock_width) / 2,
-        height.saturating_sub(8 + 24),
+        height.saturating_sub(HEIGHT + 4),
         dock_width,
-        24,
+        HEIGHT,
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn pinned_terminal_comes_first_then_running_windows() {
-        let entries = Entries::new(true, |slot| slot == 0 || slot == 3);
-        let list: [Entry; 2] = [Entry::App { index: 0, slot: 0 }, Entry::Window(3)];
-        assert!(entries.iter().eq(list));
-        assert_eq!(entries.width(), 2 * ENTRY - 1);
-        // Without a launcher, every window gets an entry, slot 0 too.
-        let entries = Entries::new(false, |slot| slot < 2);
-        assert!(entries.iter().eq([Entry::Window(0), Entry::Window(1)]));
-        // An empty dock keeps one entry's width.
-        assert_eq!(Entries::new(false, |_| false).width(), ENTRY - 1);
-    }
-
-    #[test]
-    fn clicks_hit_entries_but_not_gaps_or_outside() {
-        let entries = Entries::new(true, |slot| slot == 5);
-        let rect = default_rect(640, 480, entries.width());
-        assert_eq!(rect, Rect(248, 448, 143, 24));
+    fn pins_follow_ids_and_leave_duplicate_windows_clickable() {
+        let calc = APPS.iter().position(|a| a.id == "calculator").unwrap();
+        let pins = Pins::parse(r#"["calculator","terminal"]"#, false).unwrap();
+        let mut apps = [None; SLOTS];
+        apps[4] = Some(calc);
+        apps[5] = Some(calc);
+        let entries = Entries::new(pins, apps, |s| matches!(s, 2 | 4 | 5), 640);
+        assert!(entries.iter().eq([
+            Entry::Window(4),
+            Entry::App(0),
+            Entry::Window(2),
+            Entry::Window(5)
+        ]));
+        assert_eq!(entries.width(), 4 * ENTRY + 2 * PAD);
+        let idle = Entries::new(pins, apps, |_| false, 640);
+        assert!(idle.iter().eq([Entry::App(calc), Entry::App(0)]));
         assert_eq!(
-            entries.hit(rect, 248),
-            Some(Entry::App { index: 0, slot: 0 })
+            Entries::new(Pins::EMPTY, apps, |_| false, 640).width(),
+            ENTRY + 2 * PAD
         );
-        assert_eq!(entries.hit(rect, 248 + ENTRY - 1), None);
-        assert_eq!(entries.hit(rect, 248 + ENTRY), Some(Entry::Window(5)));
-        assert_eq!(entries.hit(rect, 247), None);
-        assert_eq!(entries.hit(rect, 248 + 2 * ENTRY), None);
-        assert_eq!(Entries::new(false, |_| false).hit(rect, 250), None);
+    }
+    #[test]
+    fn clicks_hit_centres_but_not_gaps_or_outside() {
+        let entries = Entries::new(Pins::DEFAULT, [None; SLOTS], |s| s == 5, 640);
+        let rect = default_rect(640, 480, entries.width());
+        assert_eq!(rect, Rect(280, 444, 80, 32));
+        assert_eq!(entries.hit(rect, 280 + PAD), Some(Entry::App(0)));
+        assert_eq!(entries.hit(rect, 280 + PAD + ENTRY - 1), None);
+        assert_eq!(entries.hit(rect, 280 + PAD + ENTRY), Some(Entry::Window(5)));
+        for x in [279, 280, 359, 360] {
+            assert_eq!(entries.hit(rect, x), None);
+        }
+        for (i, e) in entries.iter().enumerate() {
+            assert_eq!(entries.hit(rect, rect.0 + entries.centre(i)), Some(e));
+        }
+        assert_eq!(
+            Entries::new(Pins::EMPTY, [None; SLOTS], |_| false, 640).hit(rect, 300),
+            None
+        );
+    }
+    #[test]
+    fn narrow_outputs_shrink_slots_without_losing_windows() {
+        let entries = Entries::new(Pins::DEFAULT, [None; SLOTS], |_| true, 280);
+        assert!(entries.width() <= 280);
+        assert_eq!(entries.iter().count(), SLOTS + 1);
+        for (i, e) in entries.iter().enumerate() {
+            assert_eq!(
+                entries.hit(Rect(0, 0, entries.width(), HEIGHT), entries.centre(i)),
+                Some(e)
+            );
+        }
     }
 }

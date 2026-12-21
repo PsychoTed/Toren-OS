@@ -21,6 +21,13 @@ use crate::{connections::THEME_READY, i18n};
 
 const STACK: u64 = 0x2302_1000;
 const STACK_BYTES: u64 = 16 * 1024;
+static PINS: AtomicU32 = AtomicU32::new(1);
+
+pub fn dock_pins() -> toren_settings::Pins {
+    toren_settings::Pins::decode(PINS.load(Ordering::Acquire))
+        .unwrap_or(toren_settings::Pins::DEFAULT)
+}
+
 static MENU_DELAY_MS: AtomicU32 = AtomicU32::new(200);
 
 pub fn menu_delay_ns() -> u64 {
@@ -157,6 +164,9 @@ fn load(client: Client) -> Option<u64> {
     if let Ok((Value::MenuHoverDelay(ms), _)) = client.get(Key::MenuHoverDelay, deadline) {
         MENU_DELAY_MS.store(u32::from(ms), Ordering::Relaxed);
     }
+    if let Ok((Value::DockPins(pins), _)) = client.get(Key::DockPins, deadline) {
+        PINS.store(pins.code(), Ordering::Release);
+    }
     let language = match snapshot.language() {
         Language::English => i18n::Language::English,
         Language::Swedish => i18n::Language::Swedish,
@@ -196,6 +206,7 @@ extern "C" fn watch_main(arg: u64) -> ! {
             match client.watch(revision, now.saturating_add(MAX_WATCH_NS / 2)) {
                 Ok(_) => {
                     let before = SELECTED.generation();
+                    let pins = dock_pins();
                     let Some(applied) = load(client) else {
                         failures += 1;
                         if failures > 8 {
@@ -209,7 +220,7 @@ extern "C" fn watch_main(arg: u64) -> ! {
                     failures = 0;
                     revision = applied;
                     let language = LANGUAGE_CHANGED.swap(false, Ordering::AcqRel);
-                    if (SELECTED.generation() != before || language)
+                    if (SELECTED.generation() != before || language || pins != dock_pins())
                         && completion.signal(THEME_READY).is_err()
                     {
                         break;

@@ -1,7 +1,7 @@
 # ADR-0031: Desktop shell: top bar, dock, start tree, window style, glass look and workspaces
 
 - **Status:** Proposal
-- **Implementation:** Style keys are validated and saved. High Contrast disables glass in the resolved snapshot. Floating frames use scaled corner masks and optional nine-slice shadows. Wallpaper glass is implemented for current panels, the start menu and opt-in ordinary title bars. The movable start button shows hover, press and menu visibility with an accent outline. Category hover, diagonal travel protection and entry focus are implemented. Overview and tray popups remain planned.
+- **Implementation:** Style keys are validated and saved. High Contrast disables glass in the resolved snapshot. Floating frames use scaled corner masks and optional nine-slice shadows. Wallpaper glass is implemented for current panels, the start menu and opt-in ordinary title bars. The movable start button shows hover, press and menu visibility with an accent outline. Category hover, diagonal travel protection and entry focus are implemented. The icon dock follows saved pins and window state. Overview and tray popups remain planned.
 - **Type:** Architecture
 - **Date:** 2026-12-17
 
@@ -54,9 +54,9 @@ Fixed constraints from earlier decisions:
   statistics capability), the **tray**, the **clock** and the **dock**. A workspace indicator (section 6)
   will be one more component.
 - **Default spots:** start button top left; usage, tray and clock in a row top right; the dock centred
-  at the bottom. All sit 8 px from the edges, 24 px tall.
+  at the bottom. Top components sit 8 px from the edges and are 24 px tall. The dock is 32 px tall with a 4 px bottom gap.
 - **Dock** (as wide as its content): pinned apps, then running windows that are not pinned. A line under
-  an entry means "running"; the focused window's entry is highlighted. Click: launch, focus, or
+  an entry means "running". A longer bar and top stripe show focus. A split bar shows minimization. Click: launch, focus, or
   minimize if already focused. Later: a separator between pinned and running, and a dim mark for
   "running only on another workspace".
 - All are ADR-0028 components, keys `desktop.primary.<component>.position` (`docked` = the default
