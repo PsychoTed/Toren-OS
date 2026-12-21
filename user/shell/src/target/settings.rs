@@ -128,6 +128,8 @@ impl Shell {
                 ThemeOp::Apply => Msg::ThemeApplied,
                 ThemeOp::Check => Msg::ThemeChecked,
                 ThemeOp::Export(_) => Msg::ThemeExported,
+                ThemeOp::Delete => Msg::ThemeDeleted,
+                ThemeOp::Replace => Msg::ThemeReplaced,
             },
             ThemeResult::Storage => Msg::SettingsFailed,
             ThemeResult::Invalid if report.line == 0 => Msg::ThemeMalformed,
@@ -142,6 +144,7 @@ impl Shell {
             }
             ThemeResult::Missing if op == ThemeOp::Apply => Msg::UnknownTheme,
             ThemeResult::Missing => Msg::ThemeMissing,
+            ThemeResult::Full => Msg::ThemeFull,
             ThemeResult::Exists => Msg::ThemeExists,
             ThemeResult::Reserved => Msg::ThemeReserved,
             ThemeResult::Contrast => Msg::ThemeContrast,
@@ -165,6 +168,8 @@ impl Shell {
                 };
                 return self.theme_file(ThemeOp::Export(Some(theme)), id);
             }
+            (Some("delete"), Some(id), None) => return self.theme_file(ThemeOp::Delete, id),
+            (Some("replace"), Some(id), None) => return self.theme_file(ThemeOp::Replace, id),
             (Some("check"), Some(id), None) => return self.theme_file(ThemeOp::Check, id),
             (None | Some("list"), None, None) => {
                 let Some(client) = self.settings_client() else {
@@ -177,6 +182,26 @@ impl Shell {
                 for theme in Theme::ALL {
                     let mark = if Some(theme) == current { "*" } else { " " };
                     out!(self, "{mark} {BRIGHT}{}{NORMAL}\n", theme.name());
+                }
+                let deadline = Self::deadline(SAVE_NS);
+                let mut start = 0;
+                let mut printed = false;
+                loop {
+                    let Ok(page) = client.theme_list(start, deadline) else {
+                        out!(self, "{RED}{}{NORMAL}\n", self.t(Msg::SettingsFailed));
+                        return;
+                    };
+                    for id in page.ids.iter().flatten() {
+                        if !printed {
+                            out!(self, "{}\n", self.t(Msg::ThemeSaved));
+                            printed = true;
+                        }
+                        out!(self, "  {}\n", id.name());
+                    }
+                    if page.next == 0 {
+                        break;
+                    }
+                    start = page.next;
                 }
                 return;
             }
@@ -205,7 +230,7 @@ impl Shell {
             _ => {
                 out!(
                     self,
-                    "{}: theme [list | set <name> | reset | export [base] <id> | check <id>]\n",
+                    "{}: theme [list | set <name> | reset | export [base] <id> | check <id> | replace <id> | delete <id>]\n",
                     self.t(Msg::Usage)
                 );
                 return;

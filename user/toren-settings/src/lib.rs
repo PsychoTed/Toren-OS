@@ -646,6 +646,7 @@ impl Batch {
 // Bounded inline storage keeps IPC allocation-free in the guest.
 #[allow(clippy::large_enum_variant)]
 pub enum Request {
+    ThemeList(u32),
     ThemeFile(ThemeOp, ThemeId),
     Snapshot,
     ResetTheme,
@@ -696,7 +697,9 @@ impl Request {
         let desktop = authority == Authority::Desktop;
         let allowed = match self {
             Self::Snapshot => !desktop,
-            Self::ThemeFile(..) | Self::ResetTheme => authority == Authority::General,
+            Self::ThemeList(_) | Self::ThemeFile(..) | Self::ResetTheme => {
+                authority == Authority::General
+            }
             Self::SetBatch(batch) => Self::Set(batch.values()[0]).authorize(authority).is_ok(),
             Self::Set(_) if authority == Authority::Read => false,
             Self::Set(value) => (value.key().scope() == Scope::Desktop) == desktop,
@@ -709,6 +712,7 @@ impl Request {
     fn op(self) -> u32 {
         match self {
             Self::ThemeFile(..) => 9,
+            Self::ThemeList(_) => 11,
             Self::Snapshot => 5,
             Self::ResetTheme => 6,
             Self::Get(_) => 1,
@@ -721,6 +725,9 @@ impl Request {
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let packet = packet(bytes)?;
         match (packet.op, packet.payload) {
+            (11, cursor) => Ok(Self::ThemeList(u32::from_le_bytes(
+                cursor.try_into().map_err(|_| Error::InvalidArgument)?,
+            ))),
             (9, [op, id @ ..]) => Ok(Self::ThemeFile(
                 ThemeOp::decode(*op).ok_or(Error::InvalidArgument)?,
                 core::str::from_utf8(id)
@@ -761,6 +768,10 @@ impl Request {
 
     fn write(self, buf: &mut [u8; BUFFER]) -> Result<usize, Error> {
         let len = match self {
+            Self::ThemeList(cursor) => {
+                buf[16..20].copy_from_slice(&cursor.to_le_bytes());
+                4
+            }
             Self::ThemeFile(op, id) => {
                 let name = id.name().as_bytes();
                 buf[16] = op.code();
