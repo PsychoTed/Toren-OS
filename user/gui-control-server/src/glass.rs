@@ -4,9 +4,7 @@ use toren_settings::{Palette, Style, meets_contrast_range};
 type Rgb = [u8; 3];
 pub type Pixel = [u8; 4];
 
-use crate::desktop::MENU;
-#[cfg(test)]
-use crate::desktop::{DOCK, TITLE, TOP};
+use crate::desktop::{DOCK, MENU, TITLE, TOP};
 
 /// Reciprocal division is exact here. The largest rounded numerator is
 /// 17*255+8, so the error is below 1/17 even for the widest filter.
@@ -70,6 +68,7 @@ fn mix(bg: Rgb, tint: Rgb, opacity: u8) -> Rgb {
 pub struct Wash {
     tint: Rgb,
     opacity: u8,
+    pub tray_ink: Rgb,
 }
 impl Wash {
     pub fn choose(style: Style, p: Palette, bit: u8, (lo, hi): (Rgb, Rgb)) -> Option<Self> {
@@ -77,16 +76,35 @@ impl Wash {
             return None;
         }
         let tint = style.tint;
-        let inks = [p.text, p.text_bright, p.accent, p.menu_hint()];
-        let inks = if bit == MENU { &inks[..] } else { &inks[..1] };
-        (style.opacity..=90)
-            .find(|&a| {
-                let dark = mix(lo, tint, a);
-                let light = mix(hi, tint, a);
-                inks.iter()
-                    .all(|&ink| meets_contrast_range(ink, dark, light, 45))
+        (style.opacity..=90).find_map(|opacity| {
+            let dark = mix(lo, tint, opacity);
+            let light = mix(hi, tint, opacity);
+            let readable = |ink, minimum| meets_contrast_range(ink, dark, light, minimum);
+            // The menu uses accent as text. Elsewhere it marks the start
+            // outline, the active dock slot or the focused title.
+            if !readable(p.text, 45)
+                || !match bit {
+                    MENU => [p.text_bright, p.accent, p.menu_hint()]
+                        .into_iter()
+                        .all(|ink| readable(ink, 45)),
+                    TOP | DOCK | TITLE => readable(p.accent, 30),
+                    _ => true,
+                }
+            {
+                return None;
+            }
+            // A dim placeholder must not force all top-bar pieces opaque.
+            let tray_ink = if bit == TOP && readable(p.text_dim, 30) {
+                p.text_dim
+            } else {
+                p.text
+            };
+            Some(Self {
+                tint,
+                opacity,
+                tray_ink,
             })
-            .map(|opacity| Self { tint, opacity })
+        })
     }
 
     pub fn sample(self, data: &[Pixel], width: usize, x: u32, y: u32) -> Rgb {
@@ -139,12 +157,41 @@ mod tests {
     fn bilinear_and_edge_clamping() {
         let wash = Wash {
             opacity: 0,
+            tray_ink: [0; 3],
             tint: [0; 3],
         };
         let p = [[0; 4], [0, 0, 100, 0], [0, 0, 200, 0], [0, 0, 100, 0]];
         assert_eq!(wash.sample(&p, 2, 2, 2), [100, 0, 0]);
         assert_eq!(wash.sample(&p, 2, 7, 7), [100, 0, 0]);
     }
+    #[test]
+    fn graphical_roles_use_three_to_one_without_weakening_menu_text() {
+        let mut style = toren_settings::Appearance::resolve(&toren_settings::defaults())
+            .unwrap()
+            .style();
+        style.surfaces = TOP | MENU | DOCK | TITLE;
+        let mut p = toren_settings::NIGHT;
+        style.tint = p.surface;
+        let bounds = (p.surface, p.surface);
+        p.accent = p.surface;
+        for bit in [TOP, DOCK, TITLE] {
+            assert!(Wash::choose(style, p, bit, bounds).is_none());
+        }
+        p.accent = p.text_dim;
+        assert!(toren_settings::meets_contrast(p.accent, p.surface, 30));
+        assert!(!toren_settings::meets_contrast(p.accent, p.surface, 45));
+        assert!(Wash::choose(style, p, MENU, bounds).is_none());
+        assert_eq!(
+            Wash::choose(style, p, TOP, bounds).unwrap().tray_ink,
+            p.text_dim
+        );
+        p.text_dim = p.surface;
+        assert_eq!(
+            Wash::choose(style, p, TOP, bounds).unwrap().tray_ink,
+            p.text
+        );
+    }
+
     #[test]
     fn readability_and_surface_selection() {
         let mut style = toren_settings::Appearance::resolve(&toren_settings::defaults())
