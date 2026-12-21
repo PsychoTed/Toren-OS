@@ -432,6 +432,12 @@ pub fn rtc() -> Option<DateTime> {
     cmos::read()
 }
 
+/// Self-test: CMOS read retries on lock contention and RTC updates (DOS-225).
+#[cfg(feature = "selftest")]
+pub fn test_rtc_retry() -> bool {
+    cmos::test_read_retry()
+}
+
 fn cpuid(leaf: u32) -> [u32; 4] {
     cpu::cpuid(leaf, 0)
 }
