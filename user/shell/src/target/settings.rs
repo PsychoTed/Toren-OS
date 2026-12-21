@@ -9,6 +9,7 @@ use crate::text::Msg;
 use core::fmt::Write;
 use libtoren::{Deadline, Endpoint, clock_get};
 use toren_settings::{Batch, Client, ClientError, Key, MAX_BATCH, Scope, Status, Theme, Value};
+use toren_settings::{ThemeId, ThemeOp, ThemeResult};
 
 macro_rules! out {
     ($s:expr, $($arg:tt)*) => {{ let _ = write!($s.out, $($arg)*); }};
@@ -82,9 +83,89 @@ impl Shell {
         }
     }
 
+    fn theme_file(&mut self, op: ThemeOp, name: &str) {
+        let Some(id) = ThemeId::new(name) else {
+            out!(self, "{RED}{} {name}{NORMAL}\n", self.t(Msg::UnknownTheme));
+            return;
+        };
+        let Some(client) = self.settings_client() else {
+            return;
+        };
+        let report = match client.theme_file(op, id, Self::deadline(SAVE_NS)) {
+            Ok(r) => r,
+            Err(e) => {
+                out!(
+                    self,
+                    "{RED}{}: {e:?}{NORMAL}\n",
+                    self.t(Msg::SettingsFailed)
+                );
+                return;
+            }
+        };
+        for (i, (section, key)) in toren_settings::RESERVED_FIELDS.iter().enumerate() {
+            if report.unused & (1 << i) != 0 {
+                out!(self, "{} {section}.{key}\n", self.t(Msg::ThemeUnused));
+            }
+        }
+        for (key, value) in [Key::CornerRadius, Key::GlassOpacity]
+            .into_iter()
+            .zip(report.clamped)
+        {
+            if let Some(value) = value {
+                out!(
+                    self,
+                    "{} {} = {value}\n",
+                    self.t(Msg::ThemeClamped),
+                    key.name()
+                );
+            }
+        }
+        for (fg, bg) in report.failures() {
+            out!(self, "  {fg} / {bg}\n");
+        }
+        let msg = match report.result {
+            ThemeResult::Ok => match op {
+                ThemeOp::Apply => Msg::ThemeApplied,
+                ThemeOp::Check => Msg::ThemeChecked,
+                ThemeOp::Export(_) => Msg::ThemeExported,
+            },
+            ThemeResult::Storage => Msg::SettingsFailed,
+            ThemeResult::Invalid if report.line == 0 => Msg::ThemeMalformed,
+            ThemeResult::Invalid => {
+                out!(
+                    self,
+                    "{RED}{} {}{NORMAL}\n",
+                    self.t(Msg::ThemeInvalid),
+                    report.line
+                );
+                return;
+            }
+            ThemeResult::Missing if op == ThemeOp::Apply => Msg::UnknownTheme,
+            ThemeResult::Missing => Msg::ThemeMissing,
+            ThemeResult::Exists => Msg::ThemeExists,
+            ThemeResult::Reserved => Msg::ThemeReserved,
+            ThemeResult::Contrast => Msg::ThemeContrast,
+        };
+        let colour = if report.result == ThemeResult::Ok {
+            GREEN
+        } else {
+            RED
+        };
+        out!(self, "{colour}{}{NORMAL} {name}\n", self.t(msg));
+    }
+
     pub(super) fn theme(&mut self, args: &str) {
         let mut words = args.split_whitespace();
         let value = match (words.next(), words.next(), words.next()) {
+            (Some("export"), Some(id), None) => return self.theme_file(ThemeOp::Export(None), id),
+            (Some("export"), Some(base), Some(id)) if words.next().is_none() => {
+                let Some(Value::Theme(theme)) = Key::Theme.parse(base) else {
+                    out!(self, "{RED}{} {base}{NORMAL}\n", self.t(Msg::UnknownTheme));
+                    return;
+                };
+                return self.theme_file(ThemeOp::Export(Some(theme)), id);
+            }
+            (Some("check"), Some(id), None) => return self.theme_file(ThemeOp::Check, id),
             (None | Some("list"), None, None) => {
                 let Some(client) = self.settings_client() else {
                     return;
@@ -101,10 +182,7 @@ impl Shell {
             }
             (Some("set"), Some(name), None) => match Key::Theme.parse(name) {
                 Some(value) => value,
-                None => {
-                    out!(self, "{RED}{} {name}{NORMAL}\n", self.t(Msg::UnknownTheme));
-                    return;
-                }
+                None => return self.theme_file(ThemeOp::Apply, name),
             },
             (Some("reset"), None, None) => {
                 let Some(client) = self.settings_client() else {
@@ -127,7 +205,7 @@ impl Shell {
             _ => {
                 out!(
                     self,
-                    "{}: theme [list | set <name> | reset]\n",
+                    "{}: theme [list | set <name> | reset | export [base] <id> | check <id>]\n",
                     self.t(Msg::Usage)
                 );
                 return;

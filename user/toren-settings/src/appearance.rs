@@ -241,6 +241,11 @@ impl Appearance {
     /// Resolve only complete typed settings. Night's original accent is also
     /// the fixed trusted mark, so the distance rule applies to explicit RGBs.
     pub fn resolve(v: &Values) -> Result<Self, Status> {
+        Self::diagnose(v, &mut 0)
+    }
+    /// One bit per foreground/background pair, shared with theme check.
+    pub fn diagnose(v: &Values, failed: &mut u32) -> Result<Self, Status> {
+        *failed = 0;
         use Key::*;
         let Value::Theme(theme) = v[Theme as usize] else {
             return Err(Status::Malformed);
@@ -294,34 +299,33 @@ impl Appearance {
         } else {
             45
         };
-        for bg in [p.background, p.surface, p.surface_raised] {
-            for fg in [p.text, p.text_bright, p.accent] {
-                if !meets_contrast(fg, bg, minimum) {
-                    return Err(Status::Contrast);
+        let backgrounds = [p.background, p.surface, p.surface_raised];
+        let inks = [
+            p.text,
+            p.text_bright,
+            p.text_dim,
+            p.accent,
+            p.ok,
+            p.warning,
+            p.error,
+            p.menu_hint(),
+        ];
+        for (i, fg) in inks.into_iter().enumerate() {
+            for (j, bg) in backgrounds.into_iter().enumerate() {
+                // Night keeps its inherited console hint exception. Its status
+                // colours are used on the background. Menu hints use raised only.
+                let required = match i {
+                    7 => j == 2,
+                    2 if theme == super::Theme::Night => j == 0 && raw(OverrideTextDim) != INHERIT,
+                    4..=6 if theme == super::Theme::Night => j == 0,
+                    _ => true,
+                };
+                if required && !meets_contrast(fg, bg, minimum) {
+                    *failed |= 1 << (i * 3 + j);
                 }
             }
         }
-        if theme != super::Theme::Night {
-            for bg in [p.surface, p.surface_raised] {
-                for fg in [p.ok, p.warning, p.error, p.text_dim] {
-                    if !meets_contrast(fg, bg, minimum) {
-                        return Err(Status::Contrast);
-                    }
-                }
-            }
-        }
-        for fg in [p.ok, p.warning, p.error] {
-            if !meets_contrast(fg, p.background, minimum) {
-                return Err(Status::Contrast);
-            }
-        }
-        // The unchanged Night hint is a console compatibility exception (ADR-0016).
-        if !(theme == super::Theme::Night && raw(OverrideTextDim) == INHERIT)
-            && !meets_contrast(p.text_dim, p.background, minimum)
-        {
-            return Err(Status::Contrast);
-        }
-        if !meets_contrast(p.menu_hint(), p.surface_raised, minimum) {
+        if *failed != 0 {
             return Err(Status::Contrast);
         }
         Ok(snapshot)

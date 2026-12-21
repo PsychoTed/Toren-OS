@@ -5,6 +5,8 @@
 use core::fmt;
 use libtoren::{Deadline, Endpoint, Error, Message, wire::Packet};
 
+mod theme_file;
+pub use theme_file::*;
 mod pins;
 pub use pins::{MAX_PINS, PinCache, Pins};
 mod appearance;
@@ -644,6 +646,7 @@ impl Batch {
 // Bounded inline storage keeps IPC allocation-free in the guest.
 #[allow(clippy::large_enum_variant)]
 pub enum Request {
+    ThemeFile(ThemeOp, ThemeId),
     Snapshot,
     ResetTheme,
     Get(Key),
@@ -693,7 +696,7 @@ impl Request {
         let desktop = authority == Authority::Desktop;
         let allowed = match self {
             Self::Snapshot => !desktop,
-            Self::ResetTheme => authority == Authority::General,
+            Self::ThemeFile(..) | Self::ResetTheme => authority == Authority::General,
             Self::SetBatch(batch) => Self::Set(batch.values()[0]).authorize(authority).is_ok(),
             Self::Set(_) if authority == Authority::Read => false,
             Self::Set(value) => (value.key().scope() == Scope::Desktop) == desktop,
@@ -705,6 +708,7 @@ impl Request {
 
     fn op(self) -> u32 {
         match self {
+            Self::ThemeFile(..) => 9,
             Self::Snapshot => 5,
             Self::ResetTheme => 6,
             Self::Get(_) => 1,
@@ -717,6 +721,13 @@ impl Request {
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let packet = packet(bytes)?;
         match (packet.op, packet.payload) {
+            (9, [op, id @ ..]) => Ok(Self::ThemeFile(
+                ThemeOp::decode(*op).ok_or(Error::InvalidArgument)?,
+                core::str::from_utf8(id)
+                    .ok()
+                    .and_then(ThemeId::new)
+                    .ok_or(Error::InvalidArgument)?,
+            )),
             (5, []) => Ok(Self::Snapshot),
             (6, []) => Ok(Self::ResetTheme),
             (1, [a, b, c, d]) => Key::decode(u32::from_le_bytes([*a, *b, *c, *d]))
@@ -750,6 +761,12 @@ impl Request {
 
     fn write(self, buf: &mut [u8; BUFFER]) -> Result<usize, Error> {
         let len = match self {
+            Self::ThemeFile(op, id) => {
+                let name = id.name().as_bytes();
+                buf[16] = op.code();
+                buf[17..17 + name.len()].copy_from_slice(name);
+                1 + name.len()
+            }
             Self::Snapshot | Self::ResetTheme => 0,
             Self::Get(key) => {
                 buf[16..20].copy_from_slice(&(key as u32).to_le_bytes());

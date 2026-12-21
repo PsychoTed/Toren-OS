@@ -130,24 +130,51 @@ blend of the text and dim text roles for readable labels on raised menus. Truste
 decorations, secure attention and the close prompt keep their fixed colours in every theme.
 Trusted window bodies also keep a fixed background while waiting for a frame and along scaling seams.
 
-## Planned theme files and export
+## Save, check and apply a theme
 
-1. Copy a bundled theme as a starting point: `theme export toren-night > my-theme.conf`.
-2. Change colours, shape and glass in the file.
-3. Put it in `/users/<you>/settings/themes/` and run `theme set my-theme`.
-4. Changes apply live. `theme reset` goes back to Toren Night if you break something.
+Use the serial shell or the GUI terminal. For example, save your current
+settings, test a clean copy of Day and return to your original settings.
+
+```text
+theme export my-desktop
+theme export day test-day
+theme check test-day
+theme set test-day
+theme set my-desktop
+```
+
+- `theme export <id>` saves the current base and all style settings.
+  Give a base before the ID to start from `night`, `day` or `high-contrast`
+  without current overrides. Export refuses to overwrite an existing file.
+- IDs are 1–32 lowercase ASCII letters, digits or hyphens. The three
+  bundled names are reserved. Supply the ID without a path or extension.
+  Only the settings service accesses `/user/settings/themes/<id>.conf`.
+- `theme check <id>` leaves the desktop untouched. It reports the first
+  invalid line, clamped keys, unused fields, reserved colours or the failing
+  foreground/background pairs. Fix a reserved colour before checking contrast.
+- `theme set <id>` applies a valid file in one settings transaction. Missing
+  fields take their base defaults. A rejected file leaves current settings
+  unchanged. The saved settings are a snapshot. Reapply after editing.
+  `theme list` shows the bundled bases and marks the active base.
+- `theme reset` restores Night and clears overrides. Saved files remain
+  available. To revise a theme, apply it, use `settings set`, then export
+  under a fresh ID. General file commands cannot edit private settings.
 
 ## What a theme file looks like
 
 A theme is a plain text file in a strict TOML subset: `[section]` headers and `key = value`, where a
 value is a string, an integer, `true`/`false`, a colour `"#RRGGBB"`, or a
 list of these. No includes, no expressions, no code: a theme can never run anything. Limits: 64 KiB per
-file, 128 bytes per string. Leave out any key you don't want to change; it comes from `base`.
+file, 128 bytes per string. Use UTF-8, one assignment per line, double quotes
+without escapes and optional `#` comments. Duplicate sections, duplicate
+keys and unknown fields are invalid. Only `id` and `base` are required.
+Omit colours or use `"inherit"` to retain the bundled role. This also keeps
+Night's protected accent and console hint unchanged.
 
 ```toml
 [theme]
 id = "amber-works"            # lower case, digits, hyphens; must match the file name
-name = "Amber Works"          # shown in the theme list
+name = "Amber Works"          # optional metadata
 base = "toren-night"          # bundled theme that fills in every key you leave out
 author = "Your Name"
 license = "CC0-1.0"           # if you share it
@@ -166,17 +193,17 @@ error          = "#FF6B6B"
 
 [shape]
 corner_radius = 8             # px, 0 to 16
-panel_height  = 32            # px, within the system's bounds
+panel_height  = 32            # reserved, reported as unused
 window_shadow = true
 
 [glass]
-mode     = "wallpaper"        # off | wallpaper | live | gpu
+mode     = "wallpaper"        # off | wallpaper
 tint     = "#1E1A14"
 opacity  = 75                 # percent, 55 to 90
 strength = "medium"           # light | medium | strong
 surfaces = ["top_bar", "dock", "menu", "overview"]   # add "titlebars" if you like
 
-[wallpaper]
+[wallpaper]                   # reserved, reported as unused
 kind   = "gradient"           # solid | gradient (an image is chosen in desktop settings)
 top    = "#2A2016"
 bottom = "#0E0B08"
@@ -203,8 +230,8 @@ ordinary text and accent on all three surfaces and menu hints on the raised surf
 Day and High Contrast also check dim text and status colours on every surface.
 
 The service clamps corner radius and glass opacity, rejects unknown keys in shell commands
-and preserves unknown well-formed file entries. The standalone theme file parser
-and `theme check` are planned.
+and preserves unknown well-formed entries in the main settings document.
+Standalone theme files accept only the documented fields.
 
 ## What you can't theme, and why
 
@@ -223,7 +250,7 @@ every machine, whatever theme is active.
 
 ## Sharing a theme
 
-A theme is one text file, so you can share it as it is. Include `author` and `license`. If it uses
+A theme is one text file. Transfer to and from public folders is future work. Include `author` and `license`. If it uses
 fonts or images, they must be your own work or under a license that allows redistribution (for
 bundling with Toren itself: CC0, CC BY, MIT, Apache-2.0 or similar). Theme packages with images and
 icon sets are later work (ADR-0028 "later").

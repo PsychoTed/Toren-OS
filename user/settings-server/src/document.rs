@@ -132,9 +132,9 @@ fn valid_unknown(raw: &str) -> bool {
     }
 }
 
-struct Output<'a> {
-    bytes: &'a mut [u8],
-    len: usize,
+pub(crate) struct Output<'a> {
+    pub(crate) bytes: &'a mut [u8],
+    pub(crate) len: usize,
 }
 
 impl Write for Output<'_> {

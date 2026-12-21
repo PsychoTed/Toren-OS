@@ -1,7 +1,7 @@
 # ADR-0028: Settings storage, desktop content and themes
 
 - **Status:** Decided (John, 2026-12-18), supplemented by [ADR-0038](0038-filesystem-layout-and-volume-names.md) (the System and User tiers move to the `config` volume)
-- **Implementation:** The service validates and persists ten role overrides and style keys. One numeric snapshot supplies live consumers. Batch updates validate one final state and commit in one rename. Invalid stored styles fall back to the selected base theme. Theme reset preserves unrelated settings. The compositor applies corner radius, shadow and wallpaper glass live. The compositor checks text and indicator contrast against the actual wallpaper bounds. The start button follows the resolved accent and radius. The per-user menu.hover_delay_ms preference is independent of theme and layout. The ordered desktop.dock.pins list is a user preference. Standalone theme files remain planned.
+- **Implementation:** The service validates and persists ten role overrides and style keys. One numeric snapshot supplies live consumers. Batch updates validate one final state and commit in one rename. Invalid stored styles fall back to the selected base theme. Theme reset preserves unrelated settings. The compositor applies corner radius, shadow and wallpaper glass live. The compositor checks text and indicator contrast against the actual wallpaper bounds. The start button follows the resolved accent and radius. The per-user menu.hover_delay_ms preference is independent of theme and layout. The ordered desktop.dock.pins list is a user preference. The service exports, checks and applies named theme snapshots.
 - **Type:** Architecture
 - **Supplements:** [ADR-0006](0006-i18n-and-events.md), [ADR-0016](0016-console-palette.md), [ADR-0019](0019-gui-in-user-mode.md), [ADR-0024](0024-window-decorations.md), [ADR-0027](0027-app-sandboxing-policy.md)
 - **Related:** issue #339 (settings, app storage and permissions)
@@ -136,8 +136,15 @@ The palettes live in `user/toren-settings/src/lib.rs`, whose unit test checks th
 since 0.5.
 
 **User themes**: the user selects a bundled theme and overrides any role (`theme.override.accent =
-"#FF8800"`); a full custom theme can be saved under `/users/<user>/settings/themes/` and exported or
-imported as one file. "Reset" removes the overrides.
+"#FF8800"`); a full custom theme can be saved under `/user/settings/themes/` and exported or
+applied as one file. "Reset" removes the overrides and keeps named files.
+
+The general settings endpoint accepts a bounded ID and operation (9) and
+returns a fixed diagnostic report (10). The read and desktop endpoints deny
+both named reads and writes. The service alone derives paths, validates the
+64 KiB document, and publishes one revision after a successful change. The
+active settings retain the base and style values, so removing the source
+file cannot change the active desktop. See [THEMES.md](../THEMES.md).
 
 **Trusted surfaces are not themable.** The trust border, trust-zone labels, the secure attention view,
 the powerbox and the unlock prompt use fixed system colours (with a fixed high-contrast variant chosen

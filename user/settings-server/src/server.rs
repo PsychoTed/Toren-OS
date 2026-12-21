@@ -9,6 +9,7 @@ use libtoren::{
     wire::{HEADER_SIZE, MAX_MESSAGE},
 };
 use toren_settings::{Authority, BUFFER, Key, MAX_WATCH_NS, Reply, Request, Scope, Status, Value};
+use toren_settings::{ThemeId, ThemeOp, ThemeReport, ThemeResult, Values};
 
 #[allow(dead_code)] // Shared file protocol includes operations this client does not use.
 #[path = "../../tfs-protocol.rs"]
@@ -17,17 +18,17 @@ mod files;
 const WATCHERS: usize = 8;
 const FILE_DEADLINE_NS: u64 = 4_000_000_000;
 
-struct Path {
-    parent: &'static [u8],
-    dir: &'static [u8],
-    file: &'static [u8],
-    temp: &'static [u8],
-    bad: &'static [u8],
+struct Path<'a> {
+    parent: &'a [u8],
+    dir: &'a [u8],
+    file: &'a [u8],
+    temp: &'a [u8],
+    bad: &'a [u8],
     invalid: &'static str,
     unavailable: &'static str,
 }
 
-const PATHS: [Path; 3] = [
+const PATHS: [Path<'static>; 3] = [
     Path {
         parent: b"/system",
         dir: b"/system/settings",
@@ -283,7 +284,7 @@ fn serve(settings: Endpoint, authority: Authority) -> Result<(), Error> {
             Err(error) => return Err(error),
         };
         with_store(|store| -> Result<(), Error> {
-            let mut revision = store.revision;
+            let revision = store.revision;
             let endpoint = store.endpoint.expect("initialized file endpoint");
             if message.caps().next().is_some() || token.capacity() < toren_settings::REPLY_BYTES {
                 for handle in message.caps() {
@@ -294,6 +295,19 @@ fn serve(settings: Endpoint, authority: Authority) -> Result<(), Error> {
             }
             match Request::decode(message.bytes()).and_then(|request| request.authorize(authority))
             {
+                Ok(Request::ThemeFile(op, id)) => {
+                    let previous = store.values;
+                    let report = store
+                        .theme_file(endpoint, op, id)
+                        .unwrap_or_else(|_| ThemeReport::new(ThemeResult::Storage));
+                    store.notify_changes(previous)?;
+                    let mut buf = [0; BUFFER];
+                    let len = report.write(&mut buf)?;
+                    let mut reply = Message::new(&mut buf)?;
+                    reply.set_len(len)?;
+                    let mut token = token;
+                    let _ = token.reply(reply);
+                }
                 Ok(Request::Get(key)) => respond(
                     token,
                     Status::Ok,
@@ -322,15 +336,8 @@ fn serve(settings: Endpoint, authority: Authority) -> Result<(), Error> {
                         _ => &[],
                     };
                     let status = store.set(endpoint, changes);
-                    if store.values != previous {
-                        revision = clock_get()?.max(revision.saturating_add(1));
-                        store.revision = revision;
-                        for entry in &mut store.watchers {
-                            if let Some(watch) = entry.take() {
-                                respond(watch.token, Status::Ok, revision, None);
-                            }
-                        }
-                    }
+                    store.notify_changes(previous)?;
+                    let revision = store.revision;
                     respond(token, status, revision, None);
                 }
                 Ok(Request::Watch { after, until }) => {
@@ -373,6 +380,102 @@ fn respond(mut token: ReplyToken, status: Status, revision: u64, value: Option<V
 }
 
 impl Storage {
+    fn notify_changes(&mut self, previous: Values) -> Result<(), Error> {
+        if self.values != previous {
+            self.revision = clock_get()?.max(self.revision.saturating_add(1));
+            for entry in &mut self.watchers {
+                if let Some(watch) = entry.take() {
+                    respond(watch.token, Status::Ok, self.revision, None);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn theme_file(
+        &mut self,
+        endpoint: Endpoint,
+        op: ThemeOp,
+        id: ThemeId,
+    ) -> Result<ThemeReport, FileError> {
+        const DIR: &[u8] = b"/user/settings/themes";
+        let mut path = [0u8; 64];
+        let mut name = document::Output {
+            bytes: &mut path,
+            len: 0,
+        };
+        use core::fmt::Write;
+        write!(name, "/user/settings/themes/{}.conf", id.name()).map_err(|_| FileError::Corrupt)?;
+        let file = &name.bytes[..name.len];
+        let length = match read_document(endpoint, &mut self.message, file, &mut self.staging) {
+            Err(FileError::Corrupt) => {
+                return Ok(ThemeReport::new(if matches!(op, ThemeOp::Export(_)) {
+                    ThemeResult::Exists
+                } else {
+                    ThemeResult::Invalid
+                }));
+            }
+            other => other?,
+        };
+        if let ThemeOp::Export(base) = op {
+            if length.is_some() {
+                return Ok(ThemeReport::new(ThemeResult::Exists));
+            }
+            if base.is_none()
+                && self.files[Scope::User as usize].inspection == Inspection::Unavailable
+            {
+                return Ok(ThemeReport::new(ThemeResult::Storage));
+            }
+            let mut values = self.values;
+            if let Some(theme) = base {
+                toren_settings::reset_theme(&mut values);
+                values[Key::Theme as usize] = Value::Theme(theme);
+            }
+            let len =
+                crate::theme::export(id, &values, &mut self.staging).ok_or(FileError::Corrupt)?;
+            let settings = &PATHS[Scope::User as usize];
+            ensure_directory(
+                endpoint,
+                &mut self.message,
+                settings.parent,
+                file_deadline()?,
+            )?;
+            let dest = Path {
+                parent: settings.dir,
+                dir: DIR,
+                file,
+                temp: b"/user/settings/themes/export.tmp",
+                ..*settings
+            };
+            write_document(
+                endpoint,
+                &mut self.message,
+                &dest,
+                &self.staging[..len],
+                false,
+            )?;
+            return Ok(ThemeReport::new(ThemeResult::Ok));
+        }
+        let Some(n) = length else {
+            return Ok(ThemeReport::new(ThemeResult::Missing));
+        };
+        let (mut report, parsed) = crate::theme::check(id, &self.staging[..n]);
+        if op == ThemeOp::Apply
+            && let Some(values) = parsed
+        {
+            let mut changes = [Key::Theme.default_value(); toren_settings::MAX_BATCH];
+            let mut count = 0;
+            for k in Key::ALL.into_iter().filter(|k| k.is_theme()) {
+                changes[count] = values[k as usize];
+                count += 1;
+            }
+            if self.set(endpoint, &changes[..count]) != Status::Ok {
+                report.result = ThemeResult::Storage;
+            }
+        }
+        Ok(report)
+    }
+
     fn inspect(&mut self, endpoint: Endpoint, scope: Scope, values: &mut [Value; Key::ALL.len()]) {
         let index = scope as usize;
         let path = &PATHS[index];
@@ -594,6 +697,19 @@ fn read_document(
     }
 }
 
+fn ensure_directory(
+    endpoint: Endpoint,
+    buf: &mut [u8; MAX_MESSAGE],
+    directory: &[u8],
+    deadline: Deadline,
+) -> Result<(), FileError> {
+    match file_call(endpoint, buf, files::MKDIR, &[directory], deadline) {
+        Ok([]) | Err(FileError::Code(files::ERR_EXISTS)) => Ok(()),
+        Ok(_) => Err(FileError::Protocol),
+        Err(e) => Err(e),
+    }
+}
+
 fn write_document(
     endpoint: Endpoint,
     buf: &mut [u8; MAX_MESSAGE],
@@ -603,11 +719,7 @@ fn write_document(
 ) -> Result<(), FileError> {
     let deadline = file_deadline()?;
     for directory in [path.parent, path.dir] {
-        match file_call(endpoint, buf, files::MKDIR, &[directory], deadline) {
-            Ok([]) | Err(FileError::Code(files::ERR_EXISTS)) => {}
-            Ok(_) => return Err(FileError::Protocol),
-            Err(error) => return Err(error),
-        }
+        ensure_directory(endpoint, buf, directory, deadline)?;
     }
     let temp_len = (path.temp.len() as u16).to_le_bytes();
     let chunk = MAX_MESSAGE - HEADER_SIZE - 10 - path.temp.len();
