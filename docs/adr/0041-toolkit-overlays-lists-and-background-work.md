@@ -44,7 +44,7 @@ Options:
 | B | Each popup is its own compositor surface (like Wayland `xdg_popup`) | popups can leave the window; compositor can place them per output | protocol work (surface parent, grab, dismiss), several buffers per app, the "several windows" item ADR-0033 keeps unstable |
 | C | API describes overlays without saying where they are drawn; first implementation is A, B can replace it later | apps never change when B arrives | the API must not leak window coordinates |
 
-**Recommendation: C.** The API (all names provisional):
+**Recommendation: C.** John decided on 2026-12-21 that popups stay inside the window (option A) until 1.0. The API (all names provisional):
 
 ```rust
 // anchored popup: opens next to the element it is attached to
@@ -145,8 +145,8 @@ Options:
 
 ## Open questions for John
 
-1. **Popups inside the window for 1.0** (option A behind API C): acceptable that a menu cannot extend
-   past the window edge until compositor popups exist?
+1. ~~Popups inside the window for 1.0~~ **Decided (John, 2026-12-21):** yes. Option A behind API C
+   until 1.0; a menu may not extend past the window edge until compositor popups (option B) exist.
 2. **Lifetime on `Element`** (option i): OK to change every app's `view` signature now, in one PR?
 3. **Variable row heights** (list option B): needed for 1.0 (mail, chat) or later?
 4. **Worker count:** one worker per app by default, or two (so one slow file read does not hold up a
