@@ -59,7 +59,7 @@ pub fn unix_seconds(t: &crate::arch::DateTime) -> u64 {
 static WALL_BASE: crate::sync::Mutex<Option<(u64, u64)>> = crate::sync::Mutex::new(None);
 
 /// Nanoseconds since 1970-01-01 00:00 UTC (DOS-214), or `None` while no valid RTC reading
-/// exists yet (CMOS busy, or no RTC on this platform). The RTC is taken as UTC: a disk
+/// exists yet (RTC broken, or no RTC on this platform). The RTC is taken as UTC: a disk
 /// shared with Windows, which keeps local time there, is off by the time-zone offset.
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub fn unix_ns() -> Option<u64> {
@@ -90,6 +90,11 @@ pub fn test_unix_time() -> bool {
         && days_from_civil(2000, 3, 1) == 11_017
         && unix_seconds(&at(2026, 12, 18, 12, 34, 56)) == 1_797_597_296
         && unix_seconds(&at(2099, 12, 31, 23, 59, 59)) == 4_102_444_799;
+    // The retry logic against a simulated RTC: lock held, update in progress (DOS-225).
+    #[cfg(target_arch = "x86_64")]
+    {
+        ok &= crate::arch::test_rtc_retry();
+    }
     // QEMU's RTC follows the host clock; real machines should be past 2024 too.
     match unix_ns() {
         Some(ns) => {
