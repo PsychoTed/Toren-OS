@@ -130,9 +130,15 @@ Options:
 - `Task` loses `PartialEq`/`Eq` (keeps `Debug`); add `Task::batch(Vec<Task>)` so "focus the list and
   start loading" is one return value. Both are breaking for nothing today except tests, which is why
   they belong before the freeze.
-- `toren-app` starts **one worker thread** lazily on the first `perform` (a FIFO queue); the pool size
-  is a backend detail that can grow later. A finished job signals a bit on the window notification;
-  the loop calls `update` with its message.
+- **Contract (what apps may rely on):** `Task::perform` gives **no ordering and no serial-execution
+  guarantee**. Jobs may run in parallel on a pool, finish in any order, and the number of workers is
+  an implementation detail. A job that needs to follow another starts it from `update` when the
+  first result arrives. Apps may still start their own threads for work that does not fit a job.
+  Because of this contract, moving from one worker to a pool later is not a breaking change.
+- **First implementation (temporary):** `toren-app` starts **one worker thread** lazily on the first
+  `perform`. John (2026-12-21) does not want this kept: many apps benefit from real parallelism, so a
+  pool sized from the CPU count (within the thread limit) is the planned follow-up. A finished job
+  signals a bit on the window notification; the loop calls `update` with its message.
 - **Keyed jobs.** `Task::perform_keyed(key, job)`: a newer job with the same key makes the older
   result be dropped (search as you type). Running jobs are not interrupted, only their results ignored.
 - **Headless tests stay deterministic.** `Ui` keeps jobs in a queue; `Ui::run_tasks()` runs them
@@ -143,18 +149,17 @@ Options:
 - **Progress streams** (`Task::run(|emit| ..)`, several messages per job, such as copy progress) are
   left for later behind `unstable-tasks`.
 
-## Open questions for John
+## Questions for John (all answered 2026-12-21)
 
 1. ~~Popups inside the window for 1.0~~ **Decided (John, 2026-12-21):** yes. Option A behind API C
    until 1.0; a menu may not extend past the window edge until compositor popups (option B) exist.
 2. ~~Lifetime on `Element`~~ **Decided (John, 2026-12-21):** yes, option (i), all apps' `view`
    signatures change now in one PR.
-3. **Variable row heights** (list option B): *recommended, pending John:* uniform height for 1.0,
-   with `.estimated_row_height(..)` added later without a break (mail and chat lists can use a fixed
-   two-line row until then).
-4. ~~Worker count~~ **Decided (John, 2026-12-21):** one lazily started worker per app; the pool can
-   grow later as a backend detail.
-5. **Combo and menu open state owned by the toolkit**: *recommended, pending John:* yes; no
+3. ~~Variable row heights~~ **Decided (John, 2026-12-21):** uniform height first; flexible row
+   heights (option B, `.estimated_row_height(..)`) are a goal for after 1.0, added without a break.
+4. ~~Worker count~~ **Decided (John, 2026-12-21):** start with one worker, explicitly temporary; the
+   contract above (no ordering, no serial execution) keeps a later pool non-breaking.
+5. ~~Combo and menu open state~~ **Decided (John, 2026-12-21):** owned by the toolkit; no
    `Task::OpenMenu`. The difference: with toolkit state, the app only sees the chosen item, and the
    toolkit opens menus on click, Enter, Alt/F10 and the Menu key. `Task::OpenMenu(id)` would only be
    needed to open a menu from app logic (an unusual shortcut); it can be added later without a break.
