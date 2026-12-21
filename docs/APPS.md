@@ -64,6 +64,12 @@ Why games are this high: a card game needs nothing but a surface, input and the 
 makes the three games good first test programs for the 0.7 toolkit API, before any app needs
 a capability we do not have yet.
 
+**Where the first apps stand (John, 2026-12-20).** Echo Grid (mine finder), Halo Deal (solitaire) and
+Ion Weave (brick breaker) exist. They are test apps for the toolkit, built only from the public docs;
+their look is polished later. The next two docs-only test apps, a space shooter (own name and art) and
+the text editor, wait until the pending toolkit changes have landed. Files comes after that, once its
+groundwork is in place.
+
 ## Per app
 
 ### Settings
@@ -93,6 +99,11 @@ C++ for Windows, so no code is taken. Features in order: tabs, restore open tabs
 restart, search and replace, line numbers, encodings (UTF-8 default), syntax highlighting
 later (tree-sitter is MIT). Files only through the powerbox, so an editor bug cannot read
 other files.
+
+**Unsaved text survives (John, 2026-12-20).** Like Notepad on Windows, tabs that were never saved are
+still there after the app or the computer restarts. Proposed place: the app's own data folder
+([ADR-0038](adr/0038-filesystem-layout-and-volume-names.md)), not `/temp`, which is empty after every
+boot.
 
 ### Usage
 

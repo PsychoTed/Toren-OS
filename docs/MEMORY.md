@@ -354,12 +354,15 @@ chooses pool. Open question: how is "preferably" (requirement vs. preference) ex
   The Linux layer emulates `fork` (see [COMPATIBILITY.md](COMPATIBILITY.md)).
 - **Strict memory accounting by default** via memory budget capabilities: a program granted memory has
   received it for real. Trade-off: slightly more reserved than used. Exceptions may be needed for the Linux layer.
-- **Compressed memory** instead of swap to disk.
+- **Compressed memory first, then encrypted swap to disk** (John, 2026-12-20; this replaced "instead of
+  swap to disk"): [ADR-0039](adr/0039-shared-memory-model-and-swap.md).
 - **Memory pressure signal** so that programs can release caches before anything must be stopped.
 
 ## Security (target state beyond what exists)
 
-- ASLR for processes, guard pages around user-mode thread stacks.
+- ASLR for processes: decided (John, 2026-12-21), and it must be in place before Linux programs run
+  (DOS-228, [#637](https://github.com/PsychoTed/Toren-OS/issues/637)). Guard pages around user-mode
+  thread stacks.
 - CET shadow stack on x86 where available. ARM: PAN/PXN. Cortex-A76 (Pi 5) lacks PAC, BTI and MTE.
 - `unsafe` only in listed and audited modules (K5 in SECURITY_MODEL.md). Rust eliminates the largest
   bug class (roughly 70% of serious security bugs in Chromium are memory errors [1]) but is not a

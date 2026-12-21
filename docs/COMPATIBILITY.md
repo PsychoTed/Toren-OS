@@ -4,6 +4,11 @@ Status: long-term plan. Compatibility is a **separate subsystem** on top of the 
 is governed only by the ABI requirements in [ADR-0017](adr/0017-personalities-and-abi-preparations.md), which native
 programs also need.
 
+**Why it matters:** the largest risk to Toren is too few apps: without users nobody writes apps, and
+without apps there are no users. Linux compatibility is the way out of that circle, so it is vital to
+the project even though it comes late in the roadmap. The choice of in-process translation (ADR-0017)
+stands; a Linux VM is only the fallback (John, 2026-12-10).
+
 Three layers (ADR-0017): (1) minimal kernel with capabilities, mapping and IPC, (2) native programs via mlibc
 and a dedicated Rust `std` target on top of syscalls and IPC, where recompilation is the norm, and (3)
 unmodified Linux programs via a Linux personality.

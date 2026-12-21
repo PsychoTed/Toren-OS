@@ -41,6 +41,9 @@ A PR fixing findings specifies them in the title or description and accounts for
 Every open finding has a GitHub issue titled `<ID>: summary` with the label `finding` and an area label
 (`kernel`, `gui`, `tfs`, `usb`); the PR that fixes it closes the issue.
 
+**No known defects are merged (John, 2026-12-20).** Findings from the review of an app or feature PR,
+low ones included, are fixed in that PR before it is merged, not left as follow-ups.
+
 ## Language
 
 * Code, identifiers, command names and the system's own files: English.
