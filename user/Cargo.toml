@@ -23,6 +23,7 @@ members = [
     "demos",
     "foreign-fs",
     "fsread",
+    "rhai-runner",
     "acpi-server",
     "i2c-hid-driver",
 ]
@@ -52,3 +53,10 @@ opt-level = 3
 opt-level = 3
 [profile.test.package.binrw]
 opt-level = 3
+# The script engine is the largest user program: one codegen unit and no symbol table keep the
+# runner well under the shell's 4 MiB image limit (kernel/src/user_shell.rs IMAGE_MAX).
+[profile.release.package.rhai-runner]
+codegen-units = 1
+strip = "symbols"
+[profile.release.package.rhai]
+codegen-units = 1

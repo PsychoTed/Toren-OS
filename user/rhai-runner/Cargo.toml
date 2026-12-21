@@ -1,0 +1,19 @@
+[package]
+name = "rhai-runner"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# The script engine (ADR-0040): `no_std`, no modules (a script cannot load another file), no
+# custom syntax, only 64-bit integers (the only kind a script makes), and `compact_str` instead
+# of the MPL-2.0 `smartstring` (which Rhai still lists as a dependency, but whose code is then
+# not linked; deny.toml). tools/rhai-api must use the same features.
+[dependencies]
+rhai = { version = "=1.27.0", default-features = false, features = ["no_std", "no_module", "no_custom_syntax", "only_i64", "compact_str"] }
+toren-i18n = { path = "../../gui/i18n" }
+
+[target.'cfg(target_os = "none")'.dependencies]
+libtoren = { path = "../libtoren" }
+toren-fs = { path = "../toren-fs" }
+linked_list_allocator = { version = "0.10", default-features = false }

@@ -7,6 +7,7 @@
 /gui/linux/target
 /user/target
 /user/*/target
+/tools/rhai-api/target
 /gui/proto/target
 /gui/keymap/target
 /gui/i18n/target

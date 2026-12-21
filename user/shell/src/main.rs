@@ -8,8 +8,9 @@
 //! `launcher` (boot program images and the starts that stay in the kernel,
 //! ABI 0.29) and `image-tfs-client` (the file client's ELF); with a served
 //! disk also `block-ro` (its other partitions, read-only, transferable) and
-//! `image-fsread` (the foreign file system reader for `foreign`). Its
-//! arguments: `lang=<code> tfs-client=<bytes> fsread=<bytes> version=<v>
+//! `image-fsread` (the foreign file system reader for `foreign`); with a file
+//! service also `image-rhai` (the script runner for `rhai`, ADR-0040). Its
+//! arguments: `lang=<code> tfs-client=<bytes> fsread=<bytes> rhai=<bytes> version=<v>
 //! commit=<c> arch=<a> cpu=<model>`,
 //! and `install` on an install boot (the greeting then names `install`).
 //!
@@ -153,6 +154,12 @@ mod target {
             ),
             help: Msg::HelpForeign,
             run: Shell::foreign,
+        },
+        Command {
+            names: &["rhai"],
+            usage: Usage::Arg(Msg::ArgScript),
+            help: Msg::HelpRhai,
+            run: Shell::rhai,
         },
         Command {
             names: &["install"],
@@ -453,6 +460,8 @@ mod target {
         /// The FAT/exFAT write endpoint: passed to `fsread` only for `foreign put/mkdir/rm`.
         foreign_write: Option<Handle>,
         fsread: Option<(Handle, u64)>,
+        /// The script runner's image (`rhai`, ADR-0040).
+        rhai: Option<(Handle, u64)>,
         version: Text,
         commit: Text,
         arch: Text,
@@ -494,6 +503,11 @@ mod target {
                 .and_then(|n| n.parse().ok())
                 .filter(|&n| n > 0),
         );
+        let rhai = startup.capability("image-rhai").zip(
+            arg(args, "rhai")
+                .and_then(|n| n.parse().ok())
+                .filter(|&n| n > 0),
+        );
         let mut shell = Shell {
             out: Out {
                 console,
@@ -519,6 +533,7 @@ mod target {
             foreign: startup.capability("block-ro"),
             foreign_write: startup.capability("block-fat"),
             fsread,
+            rhai,
             version: Text::new(arg(args, "version").unwrap_or("?")),
             commit: Text::new(arg(args, "commit").unwrap_or("?")),
             arch: Text::new(arg(args, "arch").unwrap_or("?")),
@@ -970,6 +985,55 @@ mod target {
                     self,
                     "{RED}{}: {e:?}{NORMAL}\n",
                     self.t(Msg::ForeignUnavailable)
+                ),
+            }
+        }
+
+        /// `rhai <file> [arguments]`: run a script in `rhai-runner` (ADR-0040). The runner gets
+        /// the file service only to read the script and closes it before the script starts;
+        /// Ctrl+C ends it. It prints its own output and errors.
+        fn rhai(&mut self, args: &str) {
+            if args.trim().is_empty() {
+                out!(
+                    self,
+                    "{} rhai {}\n",
+                    self.t(Msg::Usage),
+                    self.t(Msg::ArgScript)
+                );
+                return;
+            }
+            let (Some(spawner), Some(tfs), Some((image, len))) =
+                (self.spawner, self.tfs, self.rhai)
+            else {
+                out!(self, "{RED}{}{NORMAL}\n", self.t(Msg::RhaiUnavailable));
+                return;
+            };
+            let mut line = [0u8; line::LINE_MAX + 16];
+            let lang = self.lang.code();
+            let total = 5 + lang.len() + 1 + args.len();
+            let Some(dst) = line.get_mut(..total) else {
+                return;
+            };
+            dst[..5].copy_from_slice(b"lang=");
+            dst[5..5 + lang.len()].copy_from_slice(lang.as_bytes());
+            dst[5 + lang.len()] = b' ';
+            dst[6 + lang.len()..].copy_from_slice(args.as_bytes());
+            let Ok(command) = core::str::from_utf8(dst) else {
+                return;
+            };
+            let grants = [SpawnGrant {
+                name: "tfs",
+                handle: tfs,
+                rights: rights::SEND,
+                flags: 0,
+            }];
+            self.out.flush();
+            match process_spawn(spawner, image, len, KILL_ON_CLOSE, &grants, command) {
+                Ok(child) => self.wait_child(child),
+                Err(e) => out!(
+                    self,
+                    "{RED}{}: {e:?}{NORMAL}\n",
+                    self.t(Msg::RhaiUnavailable)
                 ),
             }
         }

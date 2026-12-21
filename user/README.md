@@ -218,6 +218,19 @@ modes, which write only to a disk whose sector 0 carries the test marker.
 cargo test --locked --manifest-path user/Cargo.toml -p ahci-driver
 ```
 
+## Script runner
+
+`rhai-runner` runs one Rhai script and exits ([ADR-0040](../docs/adr/0040-rhai-script-runner.md)).
+The user shell starts it for `rhai <file> [arguments]` with the arguments
+`lang=<code> <file> [arguments]` and one capability, `tfs`, which the runner closes after reading
+the script. The engine and its limits are in `src/script.rs`, so the host tests run the same
+engine; `docs/RHAI_API.md` lists what a script can call and is written by `tools/rhai-api`
+(`cargo run --manifest-path tools/rhai-api/Cargo.toml`; CI runs it with `--check`).
+
+```sh
+cargo test --locked --manifest-path user/Cargo.toml -p rhai-runner
+```
+
 ## NVMe driver
 
 `nvme-driver` drives the first active namespace of an NVMe controller: admin queue, one I/O
