@@ -319,7 +319,9 @@ mod target {
         },
         Command {
             names: &["theme"],
-            usage: Usage::Lit("[list | set <name> | reset | export [base] <id> | check <id>]"),
+            usage: Usage::Lit(
+                "[list | set <name> | reset | export [base] <id> | check <id> | replace <id> | delete <id>]",
+            ),
             help: Msg::HelpTheme,
             run: Shell::theme,
         },

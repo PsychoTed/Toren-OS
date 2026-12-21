@@ -1699,9 +1699,29 @@ def check_guest(args, idle, monitor, input_failure):
                 (b"settings get theme.corner_radius", b"8"),
                 (b"theme set custom", b"Theme applied"),
                 (b"settings get theme.corner_radius", b"11"),
+                (b"theme list", b"  review"),
+                (b"theme replace review", b"Theme replaced"),
+                (b"theme set day", b"theme.selected = day"),
+                (b"theme set review", b"Theme applied"),
+                (b"settings get theme.selected", b"night"),
+                (b"theme delete custom", b"Theme deleted"),
+                (b"settings get theme.corner_radius", b"11"),
+                (b"theme replace custom", b"Theme file not found"),
+                (b"theme delete day", b"Unknown theme"),
+                (b"theme export custom", b"Theme exported"),
+                # Fill two listing pages, then reuse a slot at the limit.
+                *[(f"theme export q{i}".encode(), b"Theme exported") for i in range(6)],
+                (b"theme export extra", b"Saved theme limit reached"),
+                (b"theme list", b"  review"),
+                (b"theme replace review", b"Theme replaced"),
+                (b"theme delete q5", b"Theme deleted"),
+                (b"theme export extra", b"Theme exported"),
                 (b"theme reset", b"theme.selected = night"),
             ],
-            "persisted": [(b"theme check review", b"Theme valid")],
+            "persisted": [
+                (b"theme list", b"  review"),
+                (b"theme check review", b"Theme valid"),
+            ],
         }.get(args.test_settings, [])
         theme_start = None
         settings_checked = False

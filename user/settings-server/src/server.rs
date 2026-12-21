@@ -9,12 +9,13 @@ use libtoren::{
     wire::{HEADER_SIZE, MAX_MESSAGE},
 };
 use toren_settings::{Authority, BUFFER, Key, MAX_WATCH_NS, Reply, Request, Scope, Status, Value};
-use toren_settings::{ThemeId, ThemeOp, ThemeReport, ThemeResult, Values};
+use toren_settings::{MAX_THEMES, ThemeId, ThemeOp, ThemePage, ThemeReport, ThemeResult, Values};
 
 #[allow(dead_code)] // Shared file protocol includes operations this client does not use.
 #[path = "../../tfs-protocol.rs"]
 mod files;
 
+const DIR: &[u8] = b"/user/settings/themes";
 const WATCHERS: usize = 8;
 const FILE_DEADLINE_NS: u64 = 4_000_000_000;
 
@@ -295,6 +296,21 @@ fn serve(settings: Endpoint, authority: Authority) -> Result<(), Error> {
             }
             match Request::decode(message.bytes()).and_then(|request| request.authorize(authority))
             {
+                Ok(Request::ThemeList(start)) => {
+                    let mut buf = [0; BUFFER];
+                    match file_deadline()
+                        .and_then(|d| theme_page(endpoint, &mut store.message, start, d))
+                    {
+                        Ok(page) => {
+                            let len = page.write(&mut buf)?;
+                            let mut reply = Message::new(&mut buf)?;
+                            reply.set_len(len)?;
+                            let mut token = token;
+                            let _ = token.reply(reply);
+                        }
+                        Err(_) => respond(token, Status::Storage, revision, None),
+                    }
+                }
                 Ok(Request::ThemeFile(op, id)) => {
                     let previous = store.values;
                     let report = store
@@ -398,7 +414,6 @@ impl Storage {
         op: ThemeOp,
         id: ThemeId,
     ) -> Result<ThemeReport, FileError> {
-        const DIR: &[u8] = b"/user/settings/themes";
         let mut path = [0u8; 64];
         let mut name = document::Output {
             bytes: &mut path,
@@ -407,20 +422,57 @@ impl Storage {
         use core::fmt::Write;
         write!(name, "/user/settings/themes/{}.conf", id.name()).map_err(|_| FileError::Corrupt)?;
         let file = &name.bytes[..name.len];
+        if op == ThemeOp::Delete {
+            return match file_call(
+                endpoint,
+                &mut self.message,
+                files::REMOVE,
+                &[file],
+                file_deadline()?,
+            ) {
+                Ok([]) => Ok(ThemeReport::new(ThemeResult::Ok)),
+                Err(FileError::Code(files::ERR_NOT_FOUND)) => {
+                    Ok(ThemeReport::new(ThemeResult::Missing))
+                }
+                _ => Err(FileError::Protocol),
+            };
+        }
         let length = match read_document(endpoint, &mut self.message, file, &mut self.staging) {
-            Err(FileError::Corrupt) => {
-                return Ok(ThemeReport::new(if matches!(op, ThemeOp::Export(_)) {
-                    ThemeResult::Exists
-                } else {
-                    ThemeResult::Invalid
-                }));
-            }
+            Err(FileError::Corrupt) => match op {
+                ThemeOp::Export(_) => return Ok(ThemeReport::new(ThemeResult::Exists)),
+                ThemeOp::Replace => Some(0),
+                _ => return Ok(ThemeReport::new(ThemeResult::Invalid)),
+            },
             other => other?,
         };
-        if let ThemeOp::Export(base) = op {
-            if length.is_some() {
-                return Ok(ThemeReport::new(ThemeResult::Exists));
-            }
+        if matches!(op, ThemeOp::Export(_) | ThemeOp::Replace) {
+            let base = match op {
+                ThemeOp::Replace if length.is_none() => {
+                    return Ok(ThemeReport::new(ThemeResult::Missing));
+                }
+                ThemeOp::Replace => None,
+                ThemeOp::Export(_) if length.is_some() => {
+                    return Ok(ThemeReport::new(ThemeResult::Exists));
+                }
+                ThemeOp::Export(base) => {
+                    let deadline = file_deadline()?;
+                    let mut start = 0;
+                    let mut count = 0;
+                    loop {
+                        let page = theme_page(endpoint, &mut self.message, start, deadline)?;
+                        count += page.ids.iter().flatten().count();
+                        if count >= MAX_THEMES {
+                            return Ok(ThemeReport::new(ThemeResult::Full));
+                        }
+                        if page.next == 0 {
+                            break;
+                        }
+                        start = page.next;
+                    }
+                    base
+                }
+                _ => unreachable!(),
+            };
             if base.is_none()
                 && self.files[Scope::User as usize].inspection == Inspection::Unavailable
             {
@@ -653,6 +705,57 @@ fn file_call<'a>(
         returned if returned == op => Ok(reply.payload),
         _ => Err(FileError::Protocol),
     }
+}
+
+// Count directory entries, not just valid names, when advancing the cursor.
+// Listing and quota checks never parse saved content.
+fn theme_page(
+    endpoint: Endpoint,
+    buf: &mut [u8; MAX_MESSAGE],
+    start: u32,
+    deadline: Deadline,
+) -> Result<ThemePage, FileError> {
+    let payload = match file_call(
+        endpoint,
+        buf,
+        files::LIST,
+        &[&start.to_le_bytes(), DIR],
+        deadline,
+    ) {
+        Err(FileError::Code(files::ERR_NOT_FOUND)) => return Ok(ThemePage::default()),
+        other => other?,
+    };
+    let (total, mut data) = payload.split_at_checked(4).ok_or(FileError::Protocol)?;
+    let total = u32::from_le_bytes(total.try_into().unwrap());
+    let mut page = ThemePage::default();
+    let mut cursor = start;
+    let mut slots = page.ids.iter_mut();
+    while !data.is_empty() {
+        let (header, rest) = data
+            .split_at_checked(files::ENTRY_HEADER)
+            .ok_or(FileError::Protocol)?;
+        let (name, rest) = rest
+            .split_at_checked(header[1] as usize)
+            .ok_or(FileError::Protocol)?;
+        data = rest;
+        cursor = cursor.checked_add(1).ok_or(FileError::Protocol)?;
+        if header[0] == files::KIND_FILE
+            && let Ok(name) = core::str::from_utf8(name)
+            && let Some(id) = name.strip_suffix(".conf").and_then(ThemeId::new)
+        {
+            *slots.next().ok_or(FileError::Protocol)? = Some(id);
+            if slots.len() == 0 {
+                break;
+            }
+        }
+    }
+    if cursor < total {
+        if cursor == start {
+            return Err(FileError::Protocol);
+        }
+        page.next = cursor;
+    }
+    Ok(page)
 }
 
 fn read_document(

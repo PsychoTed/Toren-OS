@@ -155,10 +155,18 @@ theme set my-desktop
 - `theme set <id>` applies a valid file in one settings transaction. Missing
   fields take their base defaults. A rejected file leaves current settings
   unchanged. The saved settings are a snapshot. Reapply after editing.
-  `theme list` shows the bundled bases and marks the active base.
+- `theme list` marks the active bundled base and lists saved snapshot IDs.
+  Even unreadable snapshots appear because the service lists names only.
+- `theme replace <id>` atomically replaces an existing snapshot with the
+  current base and style settings. A missing ID is an error.
+- `theme delete <id>` removes the saved file. The applied settings stay
+  in effect. The ID becomes available again.
+- Each user can save up to 8 snapshots. Existing collections above the
+  limit remain accessible. Delete files to get below 8 before exporting
+  a new ID. Replacement is allowed at the limit.
 - `theme reset` restores Night and clears overrides. Saved files remain
-  available. To revise a theme, apply it, use `settings set`, then export
-  under a fresh ID. General file commands cannot edit private settings.
+  available. To revise a theme, apply it, use `settings set`, then run
+  `theme replace <id>`. General file commands cannot edit private settings.
 
 ## What a theme file looks like
 
