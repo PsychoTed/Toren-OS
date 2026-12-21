@@ -1409,7 +1409,7 @@ def check_glass_pixels(width, name, on, off, opened, plain):
             raise ValueError(f"{name} surface {x},{y}: glass {actual.hex()}, off {opaque.hex()}")
         fg, bg = luminance(theme["text"]), luminance(actual)
         if max(fg, bg) / min(fg, bg) < (4.5 if expected else 7):
-            raise ValueError(f"{name} insufficient text contrast at {x},{y}")
+            raise ValueError(f"{name} insufficient text contrast at {x},{y} on {actual.hex()}")
     def graphical(ink, background, label):
         a, b = luminance(ink), luminance(background)
         if max(a, b) / min(a, b) < 3:
@@ -1431,6 +1431,8 @@ def check_glass_pixels(width, name, on, off, opened, plain):
             x = left + 8 + slot * 24
             inks = {pixel(frame, i, j) for i in range(x, x + 16) for j in range(top + 4, top + h - 4)}
             visible = inks.intersection((dim, theme["text"]))
+            if pixel(frame, x + 19, top + 21) not in visible:
+                raise ValueError(f"{name} tray slot {slot} missing external question mark")
             if not visible:
                 raise ValueError(f"{name} tray icon {slot} missing")
             for ink in visible:
@@ -1484,8 +1486,47 @@ def check_glass(monitor, folder):
     for name in ("night", "day", "high-contrast"):
         if name != "night":
             command("theme set " + name)
-        width, on = capture(name)
         accent = bytes.fromhex({"night": "56c8e8", "day": "155e75", "high-contrast": "00ffff"}[name])
+
+        # A screen dump can straddle the top-to-bottom theme repaint.
+        # Wait for the focused dock marker near the bottom before sampling.
+        wait_for_frame(monitor, name + " theme applied", lambda w, h, pixel:
+                       pixel(w // 2, h - 9) == accent)
+        width, on = capture(name)
+        # Sixteen logical pixels per control, right to left. Sample away
+        # from the pointer and verify that leaving clears the old highlight.
+        right = 16 + launch_extent(width, len(on) // (3 * width))[0]
+        error = bytes.fromhex({"night": "ff6b6b", "day": "b91c1c", "high-contrast": "ff9999"}[name])
+        row = WINDOW_TOP + 4
+        pointer_move(monitor, right - 4, WINDOW_TOP + 16)
+        wait_for_frame(monitor, "close hover", lambda w, h, pixel:
+                       pixel(right - 14, row) == error and pixel(24, WINDOW_TOP + 22) == accent)
+        if folder:
+            capture(name + "-close")
+        pointer_move(monitor, -16, 0)
+        wait_for_frame(monitor, "maximize hover", lambda w, h, pixel:
+                       pixel(right - 30, row) == accent and pixel(right - 14, row) == THEMES[name]["raised"])
+        pointer_move(monitor, -16, 0)
+        wait_for_frame(monitor, "minimize hover", lambda w, h, pixel:
+                       pixel(right - 46, row) == accent and pixel(right - 30, row) == THEMES[name]["raised"])
+        if folder:
+            capture(name + "-minimize")
+        pointer_move(monitor, 68, 0)
+        wait_for_frame(monitor, "title hover cleared", lambda w, h, pixel:
+                       pixel(right - 46, row) == THEMES[name]["raised"])
+        if name == "night":
+            pointer_button(monitor, True)
+            pointer_button(monitor, False)
+            wait_for_frame(monitor, "inactive title", lambda w, h, pixel:
+                           pixel(24, WINDOW_TOP + 22) == THEMES[name]["surface"])
+            if folder:
+                capture("inactive")
+            pointer_move(monitor, 40 - right - 32, 0)
+            pointer_button(monitor, True)
+            pointer_button(monitor, False)
+            pointer_move(monitor, -40, -WINDOW_TOP - 16)
+        else:
+            pointer_move(monitor, -right - 32, -WINDOW_TOP - 16)
 
         def check_edge(frame, thickness):
             offset = (20 * width + 8) * 3
@@ -1579,22 +1620,38 @@ def check_scale(monitor, percent, screenshot=None):
     scaled = lambda length: length * percent // 100
     deadline = time.monotonic() + 30
     raised = THEMES["night"]["raised"]
+    # Match Placement::clamp. At 175% on 1280x800 the terminal moves
+    # up to leave room for the bottom panel and the 8px resize grip.
+    width, pixels = read_framebuffer(monitor)
+    logical_width = width * 100 // percent
+    logical_height = (len(pixels) // (3 * width)) * 100 // percent
+    window_width, window_height = launch_extent(logical_width, logical_height)
+    left = max(8, min(16, logical_width - window_width - 8))
+    bottom_limit = logical_height - 40 - window_height - MANAGED_TITLE_HEIGHT - 8
+    origin = max(TOP_ROW + 8, min(WINDOW_TOP, bottom_limit))
+    # Scale both edges independently, as the compositor rounds each down.
+    x = scaled(left + 4)
+    top = scaled(origin) + 1
+    stripe = scaled(origin + MANAGED_TITLE_HEIGHT - 2)
+    end = scaled(origin + MANAGED_TITLE_HEIGHT)
+    rows = (top, stripe - 1, *range(stripe, end))
+    expected = (raised, raised) + (bytes.fromhex("56c8e8"),) * (end - stripe)
     while True:
-        width, pixels = read_framebuffer(monitor)
         pixel = lambda x, y: pixels[(y * width + x) * 3:(y * width + x) * 3 + 3]
-        # The focused title bar spans 24 logical rows from WINDOW_TOP.
-        top, bottom = scaled(WINDOW_TOP) + 1, scaled(WINDOW_TOP + MANAGED_TITLE_HEIGHT) - 2
-        if pixel(scaled(20), top) == raised and pixel(scaled(20), bottom) == raised:
+        actual = tuple(pixel(x, y) for y in rows)
+        if actual == expected:
             break
         if time.monotonic() > deadline:
-            raise ValueError(f"no scaled title bar at {percent}%: {pixel(scaled(20), top).hex()}"
-                             f" / {pixel(scaled(20), bottom).hex()}")
+            samples = ", ".join(f"y={y} {rgb.hex()} expected {want.hex()}"
+                                for y, rgb, want in zip(rows, actual, expected) if rgb != want)
+            raise ValueError(f"no scaled title bar at {percent}%: {samples}")
         time.sleep(0.2)
+        width, pixels = read_framebuffer(monitor)
     if screenshot:
         qmp(monitor, "screendump", {"filename": str(Path(screenshot).resolve()),
                                     "format": "png"})
     # Unscaled, the bar would be 24 rows high; scaled it goes on.
-    if percent > 100 and pixel(scaled(20), scaled(WINDOW_TOP) + MANAGED_TITLE_HEIGHT + 2) != raised:
+    if percent > 100 and pixel(x, scaled(origin) + MANAGED_TITLE_HEIGHT + 2) != raised:
         raise ValueError("the title bar did not grow with the scale")
     print(f"Scale {percent}%: title bar and terminal drawn at scale")
 
