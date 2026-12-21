@@ -1,85 +1,121 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-use core::fmt;
+use core::{
+    fmt,
+    sync::atomic::{AtomicU32, Ordering::SeqCst},
+};
 
-const IDS: &[&str] = include!(concat!(env!("OUT_DIR"), "/pin_ids.rs"));
-const BASE: u32 = IDS.len() as u32 + 1;
-pub use crate::pin_capacity::MAX_PINS;
+pub(super) const IDS: &[&str] = include!(concat!(env!("OUT_DIR"), "/pin_ids.rs"));
+pub const MAX_PINS: usize = 6;
+pub(crate) const MAX_TEXT: usize = MAX_PINS * 25 - 1;
 
-/// One settings word on the wire. Digits are one-based so zero means
-/// end-of-list. Never write these image-local codes to a settings file.
+/// Local indices only. Both the settings document and IPC use manifest IDs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Pins(u32);
+pub struct Pins([u32; MAX_PINS]);
 
 impl Pins {
-    pub const DEFAULT: Self = Self(1);
-    pub const EMPTY: Self = Self(0);
-    pub fn code(self) -> u32 {
-        self.0
-    }
-
-    pub fn decode(mut code: u32) -> Option<Self> {
-        let pins = Self(code);
-        let mut seen = [0; MAX_PINS];
-        for i in 0..MAX_PINS {
-            if code == 0 {
-                break;
-            }
-            let n = code % BASE;
-            if n == 0 || seen[..i].contains(&n) {
-                return None;
-            }
-            seen[i] = n;
-            code /= BASE;
-        }
-        (code == 0).then_some(pins)
-    }
+    pub const DEFAULT: Self = Self([1, 0, 0, 0, 0, 0]);
+    pub const EMPTY: Self = Self([0; MAX_PINS]);
 
     pub fn ids(self) -> impl Iterator<Item = &'static str> {
-        let mut code = self.0;
-        core::iter::from_fn(move || {
-            if code == 0 {
-                return None;
-            }
-            let digit = code % BASE;
-            code /= BASE;
-            Some(IDS[digit as usize - 1])
-        })
+        self.0
+            .into_iter()
+            .take_while(|&n| n != 0)
+            .map(|n| IDS[n as usize - 1])
     }
 
-    /// Keep unavailable IDs in the original document across unrelated
-    /// edits. Only installed pins participate in the current session.
     pub fn parse(text: &str, stored: bool) -> Option<Self> {
-        let list = text.strip_prefix('[')?.strip_suffix(']')?.trim();
-        if list.is_empty() {
-            return Some(Self::EMPTY);
+        Self::parse_with(text, stored, IDS)
+    }
+
+    fn parse_with(text: &str, stored: bool, installed: &[&str]) -> Option<Self> {
+        let mut pins = Self::EMPTY;
+        if text.is_empty() {
+            return Some(pins);
         }
-        let mut code = 0u32;
-        for (i, item) in list.rsplit(',').enumerate() {
-            if i >= MAX_PINS {
+        if text.len() > MAX_TEXT {
+            return None;
+        }
+        let mut count = 0;
+        for (i, id) in text.split(',').enumerate() {
+            if i >= MAX_PINS
+                || !(1..=24).contains(&id.len())
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                || text.split(',').take(i).any(|s| s == id)
+            {
                 return None;
             }
-            let id = item.trim().strip_prefix('"')?.strip_suffix('"')?;
-            let Some(index) = IDS.iter().position(|&s| s == id) else {
+            let Some(index) = installed.iter().position(|&s| s == id) else {
                 if stored {
                     continue;
                 }
                 return None;
             };
-            code = code.checked_mul(BASE)?.checked_add(index as u32 + 1)?;
+            pins.0[count] = u32::try_from(index + 1).ok()?;
+            count += 1;
         }
-        Self::decode(code)
+        Some(pins)
     }
 }
 
 impl fmt::Display for Pins {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("[")?;
         for (i, id) in self.ids().enumerate() {
             if i != 0 {
                 f.write_str(",")?;
             }
-            write!(f, "\"{id}\"")?;
+            f.write_str(id)?;
         }
-        f.write_str("]")
+        Ok(())
     }
+}
+
+/// One watcher publishes the whole list together, as for ThemeCache.
+pub struct PinCache {
+    generation: AtomicU32,
+    entries: [AtomicU32; MAX_PINS],
+}
+impl PinCache {
+    pub const fn initial() -> Self {
+        let mut entries = [const { AtomicU32::new(0) }; MAX_PINS];
+        entries[0] = AtomicU32::new(1);
+        Self {
+            generation: AtomicU32::new(0),
+            entries,
+        }
+    }
+    pub fn publish(&self, pins: Pins) {
+        self.generation.fetch_add(1, SeqCst);
+        for (entry, n) in self.entries.iter().zip(pins.0) {
+            entry.store(n, SeqCst);
+        }
+        self.generation.fetch_add(1, SeqCst);
+    }
+    pub fn read(&self) -> Pins {
+        loop {
+            let seq = self.generation.load(SeqCst);
+            if !seq.is_multiple_of(2) {
+                core::hint::spin_loop();
+                continue;
+            }
+            let pins = Pins(core::array::from_fn(|i| self.entries[i].load(SeqCst)));
+            if self.generation.load(SeqCst) == seq {
+                return pins;
+            }
+        }
+    }
+}
+
+#[test]
+fn restored_manifest_recovers_its_original_position() {
+    let text = "terminal,missing,calculator";
+    assert_eq!(
+        Pins::parse_with(text, true, &["terminal", "calculator"]),
+        Some(Pins([1, 2, 0, 0, 0, 0]))
+    );
+    assert_eq!(
+        Pins::parse_with(text, true, &["terminal", "calculator", "missing"]),
+        Some(Pins([1, 3, 2, 0, 0, 0]))
+    );
 }

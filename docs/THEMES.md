@@ -81,9 +81,9 @@ Terminal is pinned by default. Choose up to six installed apps by ID, in
 display order. Use the compact list syntax without spaces in the shell.
 
 ```text
-settings set desktop.dock.pins ["calculator","terminal","echo-grid","halo-deal","ion-weave"]
+settings set desktop.dock.pins calculator,terminal,echo-grid,halo-deal,ion-weave
 settings get desktop.dock.pins
-settings set desktop.dock.pins []
+settings set desktop.dock.pins ""
 settings reset desktop.dock.pins
 ```
 

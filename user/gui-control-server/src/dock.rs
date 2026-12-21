@@ -99,7 +99,7 @@ mod tests {
     #[test]
     fn pins_follow_ids_and_leave_duplicate_windows_clickable() {
         let index = 1;
-        let pins = Pins::parse(&format!(r#"["{}","terminal"]"#, APPS[index].id), false).unwrap();
+        let pins = Pins::parse(&format!("{},terminal", APPS[index].id), false).unwrap();
         let mut apps = [None; SLOTS];
         apps[4] = Some(index);
         apps[5] = Some(index);

@@ -82,7 +82,7 @@ invalid values fall back to the default and are reported, never fatal.
 
 Settings and theme files are UTF-8 text in a strict subset of TOML: `[section]` headers,
 `key = value`, values are string, integer, boolean, `"#RRGGBB"` colour or an array of these. No
-includes, no expressions, no code. Limits: 64 KiB per file, 256 keys per section, 128 bytes per string.
+includes, no expressions, no code. Limits: 64 KiB per file, 256 keys per section, 128 bytes per string except the 149-byte dock list.
 The subset is readable and editable by hand and by ordinary TOML tools on other systems, and can be
 parsed in `no_std` without dependencies.
 
@@ -154,7 +154,7 @@ launcher / program tree, and later widgets. Any component can be **floating** (p
 |---|---|---|
 | **Position** | Per output: anchor (`free`, an edge or a corner) plus an offset in logical pixels; for `free`, the centre point as a fraction of the output (0.0-1.0), so it survives a resolution change | `x = 0.02`, `y = 0.96` |
 | **Look** | Size within the component's bounds, plus optional overrides of theme roles for this component only (for example a transparent panel) | `size = "small"`, `role.surface = "#00000000"` |
-| **Content** | Component-specific, ordered lists of IDs: launcher pins, program-tree groups and their order, panel items, clock format | `pins = ["terminal", "files"]` |
+| **Content** | Component-specific, ordered lists of IDs: launcher pins, program-tree groups and their order, panel items, clock format | `pins = "terminal,calculator"` |
 
 Files: `/users/<user>/settings/desktop.conf`, one `[component.<id>]` section per component instance
 (the format in section 3 has no arrays of tables, so every instance has a stable ID such as
@@ -257,18 +257,20 @@ frames); the fuzzed parser; the settings service writing `boot.conf` after a `la
 - **The GUI terminal runs the same `shell`**: a terminal emulator window with a console created for
   it, instead of a second command set in `tfs-client`.
 - **Shortcuts are app IDs, never paths**: dock and launcher pins in `desktop.*`
-  (`desktop.dock.pins = ["terminal", "files"]`). Where an app lives (binary, icon, grants) belongs in
+  (`desktop.dock.pins = "terminal,calculator"`). Where an app lives (binary, icon, grants) belongs in
   a separate **app registry** of per-app manifests owned by the installer and launcher, not in
   settings; an app gets its data directory `/apps/<id>/` as a capability and never needs its own path.
-- The service persists an array of up to six distinct manifest ID strings.
-  The launcher and settings clients use a dictionary built from the same
-  image for the 32-bit settings word. These transient codes never appear on
-  disk. Unavailable IDs are skipped on load. The shell rejects unknown IDs.
-  The build checks that (ID count + 1)^6 fits in one u32, counting the
-  built-in terminal and reserving digit zero as the terminator. This allows
-  39 IDs. Before shipping a 40th, widen the IPC representation (GUI-155).
-  An unreadable list falls back to the default for this session. Unrelated
-  saves preserve the original list.
+- The dock stores one quoted comma-separated string in display order.
+  Up to six distinct manifest IDs of 1–24 bytes plus five commas fit in
+  149 bytes. An empty string clears the pins. Reset restores Terminal.
+  The service skips unavailable IDs on load and leaves the original line
+  intact across unrelated writes and theme resets. A returning app regains
+  its position. Explicit writes require installed IDs.
+- Settings IPC carries the same text without quotes for this key in Set,
+  SetBatch and Get replies. A little-endian u32 byte count precedes the
+  UTF-8 bytes with no padding. Other keys keep their four-byte values.
+  Only local caches use indices. The number of installed apps no longer
+  determines the wire capacity (GUI-155).
 - Keys worth adding soon: `locale.clock_24h`, `locale.timezone`,
   `input.keymap`, `input.repeat_rate`, `display.scale`, `accessibility.text_scale`,
   `accessibility.reduced_motion`, `power.idle_sleep_min`.

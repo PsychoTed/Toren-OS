@@ -6,7 +6,7 @@ The Apps menu is generated from apps/*/app.conf at build time (ADR-0036),
 so every new app makes the menu taller. The compositor's tests must derive
 rows and positions from the generated tree, never from today's app count.
 This script adds throwaway manifests (`apps/zz-menu-test-<n>/`), runs
-`cargo test -p gui-control-server` for each set, and removes them again,
+the compositor and settings tests for each set, and removes them again,
 also when a run fails.
 
 Sets: one Game (the Halo Deal case of GUI-105), a few in mixed categories
@@ -31,7 +31,8 @@ SETS = [
 def write_apps(apps_dir, count, categories):
     made = []
     for n in range(1, count + 1):
-        app_id = f"{PREFIX}{n}"
+        # Exercise all 149 bytes of a six-pin list in the large image.
+        app_id = PREFIX + str(n).zfill(24 - len(PREFIX) if count == 60 else 1)
         folder = apps_dir / app_id
         (folder / "i18n").mkdir(parents=True)
         made.append(folder)
@@ -60,7 +61,8 @@ def main(argv):
             print(f"== {count} extra app(s): {categories}", flush=True)
             run = subprocess.run(
                 ["cargo", "test", "--locked", "--manifest-path",
-                 str(root / "user" / "Cargo.toml"), "-p", "gui-control-server"],
+                 str(root / "user" / "Cargo.toml"), "-p", "gui-control-server",
+                 "-p", "toren-settings", "-p", "settings-server"],
                 cwd=root,
             )
             if run.returncode != 0:
@@ -69,9 +71,9 @@ def main(argv):
             for folder in made:
                 shutil.rmtree(folder)
     if failed:
-        print(f"FAIL: compositor tests broke with {failed} extra app(s)")
+        print(f"FAIL: compositor and settings tests broke with {failed} extra app(s)")
         return 1
-    print("OK: compositor tests pass with extra app manifests")
+    print("OK: compositor and settings tests pass with extra app manifests")
     return 0
 
 

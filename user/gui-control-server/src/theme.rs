@@ -21,11 +21,10 @@ use crate::{connections::THEME_READY, i18n};
 
 const STACK: u64 = 0x2302_1000;
 const STACK_BYTES: u64 = 16 * 1024;
-static PINS: AtomicU32 = AtomicU32::new(1);
+static PINS: toren_settings::PinCache = toren_settings::PinCache::initial();
 
 pub fn dock_pins() -> toren_settings::Pins {
-    toren_settings::Pins::decode(PINS.load(Ordering::Acquire))
-        .unwrap_or(toren_settings::Pins::DEFAULT)
+    PINS.read()
 }
 
 static MENU_DELAY_MS: AtomicU32 = AtomicU32::new(200);
@@ -165,7 +164,7 @@ fn load(client: Client) -> Option<u64> {
         MENU_DELAY_MS.store(u32::from(ms), Ordering::Relaxed);
     }
     if let Ok((Value::DockPins(pins), _)) = client.get(Key::DockPins, deadline) {
-        PINS.store(pins.code(), Ordering::Release);
+        PINS.publish(pins);
     }
     let language = match snapshot.language() {
         Language::English => i18n::Language::English,

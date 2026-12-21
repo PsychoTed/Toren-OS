@@ -1352,17 +1352,7 @@ def check_settings(monitor, scenario, screenshots=None):
         time.sleep(0.5)
         check_accent("123456", "day-override")
         type_keys([*"settings", "spc", *"set", "spc", *"desktop", "dot", *"dock", "dot", *"pins",
-                   "spc", "bracket_left"])
-        for part in (["apostrophe"], [*"calculator"], ["apostrophe"]):
-            if part == ["apostrophe"]:
-                qmp(monitor, "send-key", {
-                    "keys": [{"type": "qcode", "data": key} for key in ("shift", "apostrophe")],
-                    "hold-time": 30,
-                })
-                time.sleep(0.1)
-            else:
-                type_keys(part)
-        type_keys(["bracket_right", "ret"])
+                   "spc", *"calculator", "ret"])
         check_saved_pin("123456")
         check_power_controls(monitor, "apps-restart", "day")
     elif scenario == "persisted":
@@ -1535,7 +1525,7 @@ def check_glass(monitor, folder):
         check_glass_pixels(width, name, on, off, opened, plain)
     # Change the order while Terminal is running. It must move to the
     # second pin and must not also appear at the end as another window.
-    command('settings set desktop.dock.pins ["calculator","terminal","echo-grid","halo-deal","ion-weave"]')
+    command('settings set desktop.dock.pins calculator,terminal,echo-grid,halo-deal,ion-weave')
     height = len(on) // (3 * width)
     terminal = width // 2 - 36
     for theme_name, colour in (("high-contrast", "00ffff"), ("day", "155e75"), ("night", "56c8e8")):

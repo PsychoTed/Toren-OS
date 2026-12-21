@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-#[path = "src/pin_capacity.rs"]
-mod pin_capacity;
-mod pin_dictionary;
 use std::{env, fs, path::Path};
 
 fn main() {
-    // All participants in a boot image use the same compact IPC dictionary.
+    // All participants in a boot image use the same installed ID list for local validation.
     // The persistent document only ever sees the manifest strings.
     let root = Path::new("../../apps");
     println!("cargo:rerun-if-changed={}", root.display());
@@ -33,7 +30,6 @@ fn main() {
     }
     ids.sort();
     ids.insert(0, "terminal".into());
-    pin_dictionary::check(&ids);
     let path = Path::new(&env::var_os("OUT_DIR").unwrap()).join("pin_ids.rs");
     fs::write(path, format!("&{ids:?}")).unwrap();
 }
