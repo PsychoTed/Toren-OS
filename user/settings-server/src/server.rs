@@ -661,6 +661,29 @@ enum FileError {
     Corrupt,
 }
 
+// Diagnostics contain operation and error only. Never log paths or payloads.
+fn log_file_error(op: u32, kind: &str, error: impl core::fmt::Debug) {
+    use core::fmt::Write;
+    let mut line = document::Output {
+        bytes: &mut [0; 128],
+        len: 0,
+    };
+    let operation = match op {
+        files::READ => "READ",
+        files::WRITE => "WRITE",
+        files::LIST => "LIST",
+        files::MKDIR => "MKDIR",
+        files::REMOVE => "REMOVE",
+        files::RENAME => "RENAME",
+        _ => "UNKNOWN",
+    };
+    if writeln!(line, "settings-server: {operation} {kind} error {error:?}").is_ok()
+        && let Ok(text) = core::str::from_utf8(&line.bytes[..line.len])
+    {
+        let _ = debug_write(text);
+    }
+}
+
 fn file_deadline() -> Result<Deadline, FileError> {
     Ok(Deadline::At(
         clock_get()
@@ -686,9 +709,10 @@ fn file_call<'a>(
     }
     let mut msg = Message::new(buf).map_err(|_| FileError::Protocol)?;
     msg.set_len(size).map_err(|_| FileError::Protocol)?;
-    endpoint
-        .call(&mut msg, deadline)
-        .map_err(|_| FileError::Protocol)?;
+    endpoint.call(&mut msg, deadline).map_err(|error| {
+        log_file_error(op, "IPC", error);
+        FileError::Protocol
+    })?;
     if msg.caps().next().is_some() {
         for handle in msg.caps() {
             let _ = handle.close();
@@ -700,7 +724,18 @@ fn file_call<'a>(
     match reply.op {
         files::FAILURE => {
             let code = reply.payload.try_into().map_err(|_| FileError::Protocol)?;
-            Err(FileError::Code(u32::from_le_bytes(code)))
+            let code = u32::from_le_bytes(code);
+            if !matches!(
+                (op, code),
+                (files::MKDIR, files::ERR_EXISTS)
+                    | (files::LIST | files::REMOVE, files::ERR_NOT_FOUND)
+            ) && !(op == files::READ
+                && code == files::ERR_NOT_FOUND
+                && parts.first() == Some(&[0u8; 8].as_slice()))
+            {
+                log_file_error(op, "TFS", code);
+            }
+            Err(FileError::Code(code))
         }
         returned if returned == op => Ok(reply.payload),
         _ => Err(FileError::Protocol),
