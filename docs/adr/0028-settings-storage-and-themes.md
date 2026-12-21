@@ -1,7 +1,7 @@
 # ADR-0028: Settings storage, desktop content and themes
 
 - **Status:** Decided (John, 2026-12-18), supplemented by [ADR-0038](0038-filesystem-layout-and-volume-names.md) (the System and User tiers move to the `config` volume)
-- **Implementation:** The service validates and persists ten role overrides and style keys. One numeric snapshot supplies live consumers. Batch updates validate one final state and commit in one rename. Invalid stored styles fall back to the selected base theme. Theme reset preserves unrelated settings. The compositor applies corner radius, shadow and wallpaper glass live. The compositor checks text and indicator contrast against the actual wallpaper bounds. The start button follows the resolved accent and radius. The per-user menu.hover_delay_ms preference is independent of theme and layout. Standalone theme files remain planned.
+- **Implementation:** The service validates and persists ten role overrides and style keys. One numeric snapshot supplies live consumers. Batch updates validate one final state and commit in one rename. Invalid stored styles fall back to the selected base theme. Theme reset preserves unrelated settings. The compositor applies corner radius, shadow and wallpaper glass live. The compositor checks text and indicator contrast against the actual wallpaper bounds. The start button follows the resolved accent and radius. The per-user menu.hover_delay_ms preference is independent of theme and layout. The ordered desktop.dock.pins list is a user preference. Standalone theme files remain planned.
 - **Type:** Architecture
 - **Supplements:** [ADR-0006](0006-i18n-and-events.md), [ADR-0016](0016-console-palette.md), [ADR-0019](0019-gui-in-user-mode.md), [ADR-0024](0024-window-decorations.md), [ADR-0027](0027-app-sandboxing-policy.md)
 - **Related:** issue #339 (settings, app storage and permissions)
@@ -82,7 +82,7 @@ invalid values fall back to the default and are reported, never fatal.
 
 Settings and theme files are UTF-8 text in a strict subset of TOML: `[section]` headers,
 `key = value`, values are string, integer, boolean, `"#RRGGBB"` colour or an array of these. No
-includes, no expressions, no code. Limits: 64 KiB per file, 256 keys per section, 128 bytes per string.
+includes, no expressions, no code. Limits: 64 KiB per file, 256 keys per section, 128 bytes per string except the 149-byte dock list.
 The subset is readable and editable by hand and by ordinary TOML tools on other systems, and can be
 parsed in `no_std` without dependencies.
 
@@ -154,7 +154,7 @@ launcher / program tree, and later widgets. Any component can be **floating** (p
 |---|---|---|
 | **Position** | Per output: anchor (`free`, an edge or a corner) plus an offset in logical pixels; for `free`, the centre point as a fraction of the output (0.0-1.0), so it survives a resolution change | `x = 0.02`, `y = 0.96` |
 | **Look** | Size within the component's bounds, plus optional overrides of theme roles for this component only (for example a transparent panel) | `size = "small"`, `role.surface = "#00000000"` |
-| **Content** | Component-specific, ordered lists of IDs: launcher pins, program-tree groups and their order, panel items, clock format | `pins = ["terminal", "files"]` |
+| **Content** | Component-specific, ordered lists of IDs: launcher pins, program-tree groups and their order, panel items, clock format | `pins = "terminal,calculator"` |
 
 Files: `/users/<user>/settings/desktop.conf`, one `[component.<id>]` section per component instance
 (the format in section 3 has no arrays of tables, so every instance has a stable ID such as
@@ -257,10 +257,21 @@ frames); the fuzzed parser; the settings service writing `boot.conf` after a `la
 - **The GUI terminal runs the same `shell`**: a terminal emulator window with a console created for
   it, instead of a second command set in `tfs-client`.
 - **Shortcuts are app IDs, never paths**: dock and launcher pins in `desktop.*`
-  (`desktop.dock.pins = ["terminal", "files"]`). Where an app lives (binary, icon, grants) belongs in
+  (`desktop.dock.pins = "terminal,calculator"`). Where an app lives (binary, icon, grants) belongs in
   a separate **app registry** of per-app manifests owned by the installer and launcher, not in
   settings; an app gets its data directory `/apps/<id>/` as a capability and never needs its own path.
-- Keys worth adding soon: `desktop.dock.pins`, `locale.clock_24h`, `locale.timezone`,
+- The dock stores one quoted comma-separated string in display order.
+  Up to six distinct manifest IDs of 1–24 bytes plus five commas fit in
+  149 bytes. An empty string clears the pins. Reset restores Terminal.
+  The service skips unavailable IDs on load and leaves the original line
+  intact across unrelated writes and theme resets. A returning app regains
+  its position. Explicit writes require installed IDs.
+- Settings IPC carries the same text without quotes for this key in Set,
+  SetBatch and Get replies. A little-endian u32 byte count precedes the
+  UTF-8 bytes with no padding. Other keys keep their four-byte values.
+  Only local caches use indices. The number of installed apps no longer
+  determines the wire capacity (GUI-155).
+- Keys worth adding soon: `locale.clock_24h`, `locale.timezone`,
   `input.keymap`, `input.repeat_rate`, `display.scale`, `accessibility.text_scale`,
   `accessibility.reduced_motion`, `power.idle_sleep_min`.
 

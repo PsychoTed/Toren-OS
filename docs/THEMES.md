@@ -75,6 +75,28 @@ hover. The range is 150–250 milliseconds and the default is 200. This is
 a user preference preserved by theme reset. It lasts across reboots on an
 installed system and for the current session when running from RAM.
 
+### Dock
+
+Terminal is pinned by default. Choose up to six installed apps by ID, in
+display order. Use the compact list syntax without spaces in the shell.
+
+```text
+settings set desktop.dock.pins calculator,terminal,echo-grid,halo-deal,ion-weave
+settings get desktop.dock.pins
+settings set desktop.dock.pins ""
+settings reset desktop.dock.pins
+```
+
+The empty list keeps only running windows. Reset restores Terminal. Changes
+apply live, independently of theme and panel position. An unavailable ID
+stored by an earlier image stays in the file but is skipped until installed.
+
+Click an idle pin to launch. A running window occupies its app's pin, and
+additional instances follow in window order. A short accent line means
+running, a long one with a top stripe means focused, and a split line means
+minimized. Click a focused window to minimize it and click again to restore.
+Drag the dock to move it like the other desktop components.
+
 ### Wallpaper glass
 
 The launcher button, clock panel, usage panel, tray, dock and start menu use

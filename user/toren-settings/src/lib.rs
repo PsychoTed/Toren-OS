@@ -5,6 +5,8 @@
 use core::fmt;
 use libtoren::{Deadline, Endpoint, Error, Message, wire::Packet};
 
+mod pins;
+pub use pins::{MAX_PINS, PinCache, Pins};
 mod appearance;
 pub use appearance::*;
 
@@ -12,7 +14,7 @@ pub const SCHEMA: u32 = 1;
 const PROTOCOL: u16 = 5;
 const VERSION: u16 = 1;
 pub const MAX_BATCH: usize = 18; // Base theme plus every style key.
-pub const BUFFER: usize = 16 + 8 * MAX_BATCH;
+pub const BUFFER: usize = 16 + 8 * MAX_BATCH + pins::MAX_TEXT;
 pub const REPLY_BYTES: usize = 32;
 pub const MAX_WATCH_NS: u64 = 10_000_000_000;
 
@@ -49,6 +51,7 @@ pub enum Key {
     GlassStrength = 27,
     GlassSurfaces = 28,
     MenuHoverDelay = 29,
+    DockPins = 30,
 }
 
 /// A movable desktop component (ADR-0028 section 6).
@@ -261,6 +264,7 @@ pub enum Value {
     LayoutLocked(bool),
     RepeatDelay(u16),
     MenuHoverDelay(u16),
+    DockPins(Pins),
     Position(Component, Placement),
     ClockLook(Look),
     /// `display.scale`: percent, or `Scale::AUTO` (chosen from the screen).
@@ -340,7 +344,7 @@ pub fn auto_scale(width: u32, height: u32, (width_cm, height_cm): (u8, u8)) -> u
 }
 
 impl Key {
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 31] = [
         Self::Language,
         Self::Theme,
         Self::LayoutLocked,
@@ -371,6 +375,7 @@ impl Key {
         Self::GlassStrength,
         Self::GlassSurfaces,
         Self::MenuHoverDelay,
+        Self::DockPins,
     ];
 
     /// The component whose placement this key stores.
@@ -390,6 +395,7 @@ impl Key {
             Self::Language => "locale.language",
             Self::Theme => "theme.selected",
             Self::LayoutLocked => "desktop.layout_locked",
+            Self::DockPins => "desktop.dock.pins",
             Self::MenuHoverDelay => "menu.hover_delay_ms",
             Self::RepeatDelay => "input.repeat_delay_ms",
             // Layouts are keyed by output ID. The boot framebuffer is the
@@ -460,6 +466,7 @@ impl Key {
             Self::Language => Value::Language(Language::English),
             Self::Theme => Value::Theme(Theme::Night),
             Self::LayoutLocked => Value::LayoutLocked(false),
+            Self::DockPins => Value::DockPins(Pins::DEFAULT),
             Self::MenuHoverDelay => Value::MenuHoverDelay(200),
             Self::RepeatDelay => Value::RepeatDelay(400),
             Self::ClockLook => Value::ClockLook(Look::Panel),
@@ -491,6 +498,7 @@ impl Key {
             }
             (Self::ClockLook, 0) => Value::ClockLook(Look::Panel),
             (Self::ClockLook, 1) => Value::ClockLook(Look::Transparent),
+
             (Self::MenuHoverDelay, 150..=250) => Value::MenuHoverDelay(raw as u16),
             (Self::RepeatDelay, 100..=2000) => Value::RepeatDelay(raw as u16),
             (Self::DisplayScale, raw) => Value::Scale(Scale::from_raw(raw)?),
@@ -512,6 +520,7 @@ impl Key {
             (key, position) if key.component().is_some() => Placement::parse(position)?.raw(),
             (Self::ClockLook, "panel") => 0,
             (Self::ClockLook, "transparent") => 1,
+            (Self::DockPins, list) => return Pins::parse(list, false).map(Value::DockPins),
             (Self::RepeatDelay | Self::MenuHoverDelay, number) => number.parse().ok()?,
             (Self::DisplayScale, "auto") => 0,
             (Self::AutoHide, "off") => 0,
@@ -531,6 +540,7 @@ impl Value {
             Self::Language(_) => Key::Language,
             Self::Theme(_) => Key::Theme,
             Self::LayoutLocked(_) => Key::LayoutLocked,
+            Self::DockPins(_) => Key::DockPins,
             Self::MenuHoverDelay(_) => Key::MenuHoverDelay,
             Self::RepeatDelay(_) => Key::RepeatDelay,
             Self::Position(component, _) => component.key(),
@@ -546,6 +556,7 @@ impl Value {
             Self::Language(language) => language as u32,
             Self::Theme(theme) => theme as u32,
             Self::LayoutLocked(locked) => u32::from(locked),
+            Self::DockPins(_) => unreachable!("text setting"),
             Self::RepeatDelay(ms) | Self::MenuHoverDelay(ms) => u32::from(ms),
             Self::Position(_, placement) => placement.raw(),
             Self::ClockLook(look) => look as u32,
@@ -566,6 +577,7 @@ impl fmt::Display for Value {
             Self::Theme(Theme::Day) => text.write_str("day"),
             Self::Theme(Theme::HighContrast) => text.write_str("high-contrast"),
             Self::LayoutLocked(value) => value.fmt(text),
+            Self::DockPins(pins) => pins.fmt(text),
             Self::RepeatDelay(value) | Self::MenuHoverDelay(value) => value.fmt(text),
             Self::Position(_, Placement::Docked) => text.write_str("docked"),
             Self::Position(_, Placement::Free { x, y }) => {
@@ -611,7 +623,7 @@ impl Batch {
         for (i, &v) in input.iter().enumerate() {
             if v.key().scope() != first.key().scope()
                 || input[..i].iter().any(|prev| prev.key() == v.key())
-                || v.key().value(v.raw()) != Some(v)
+                || (!matches!(v, Value::DockPins(_)) && v.key().value(v.raw()) != Some(v))
             {
                 return Err(Error::InvalidArgument);
             }
@@ -638,6 +650,41 @@ pub enum Request {
     Set(Value),
     SetBatch(Batch),
     Watch { after: u64, until: u64 },
+}
+
+// A scalar occupies four bytes. DockPins uses a u32 byte count followed
+// immediately by UTF-8. A batch can contain this key at most once.
+fn write_value(value: Value, out: &mut [u8]) -> usize {
+    if let Value::DockPins(pins) = value {
+        let mut end = 4;
+        for id in pins.ids() {
+            if end > 4 {
+                out[end] = b',';
+                end += 1;
+            }
+            out[end..end + id.len()].copy_from_slice(id.as_bytes());
+            end += id.len();
+        }
+        out[..4].copy_from_slice(&((end - 4) as u32).to_le_bytes());
+        end
+    } else {
+        out[..4].copy_from_slice(&value.raw().to_le_bytes());
+        4
+    }
+}
+
+fn word(input: &mut &[u8]) -> Option<u32> {
+    Some(u32::from_le_bytes(input.split_off(..4)?.try_into().ok()?))
+}
+
+fn read_value(key: Key, input: &mut &[u8]) -> Option<Value> {
+    let n = word(input)?;
+    if key == Key::DockPins {
+        let text = core::str::from_utf8(input.split_off(..n as usize)?).ok()?;
+        key.parse(text)
+    } else {
+        key.value(n)
+    }
 }
 
 impl Request {
@@ -675,23 +722,23 @@ impl Request {
             (1, [a, b, c, d]) => Key::decode(u32::from_le_bytes([*a, *b, *c, *d]))
                 .map(Self::Get)
                 .ok_or(Error::InvalidArgument),
-            (2, [key @ .., a, b, c, d]) if key.len() == 4 => {
-                let key = Key::decode(u32::from_le_bytes(key.try_into().unwrap()))
-                    .ok_or(Error::InvalidArgument)?;
-                key.value(u32::from_le_bytes([*a, *b, *c, *d]))
-                    .map(Self::Set)
-                    .ok_or(Error::InvalidArgument)
-            }
-            (8, payload) if payload.len() <= 8 * MAX_BATCH && payload.len().is_multiple_of(8) => {
+            (op @ (2 | 8), mut payload) => {
                 let mut values = [Value::Theme(Theme::Night); MAX_BATCH];
-                for (v, pair) in values.iter_mut().zip(payload.as_chunks::<8>().0) {
-                    let key = Key::decode(u32::from_le_bytes(pair[..4].try_into().unwrap()))
+                let mut count = 0;
+                while !payload.is_empty() {
+                    let slot = values.get_mut(count).ok_or(Error::InvalidArgument)?;
+                    let key = word(&mut payload)
+                        .and_then(Key::decode)
                         .ok_or(Error::InvalidArgument)?;
-                    *v = key
-                        .value(u32::from_le_bytes(pair[4..].try_into().unwrap()))
-                        .ok_or(Error::InvalidArgument)?;
+                    *slot = read_value(key, &mut payload).ok_or(Error::InvalidArgument)?;
+                    count += 1;
                 }
-                Batch::new(&values[..payload.len() / 8]).map(Self::SetBatch)
+                if op == 2 {
+                    return (count == 1)
+                        .then_some(Self::Set(values[0]))
+                        .ok_or(Error::InvalidArgument);
+                }
+                Batch::new(&values[..count]).map(Self::SetBatch)
             }
             (3, payload) if payload.len() == 16 => Ok(Self::Watch {
                 after: u64::from_le_bytes(payload[..8].try_into().unwrap()),
@@ -709,16 +756,13 @@ impl Request {
                 4
             }
             Self::SetBatch(batch) => {
-                for (pair, v) in buf[16..]
-                    .as_chunks_mut::<8>()
-                    .0
-                    .iter_mut()
-                    .zip(batch.values())
-                {
-                    pair[..4].copy_from_slice(&(v.key() as u32).to_le_bytes());
-                    pair[4..].copy_from_slice(&v.raw().to_le_bytes());
+                let mut end = 16;
+                for &v in batch.values() {
+                    buf[end..end + 4].copy_from_slice(&(v.key() as u32).to_le_bytes());
+                    end += 4;
+                    end += write_value(v, &mut buf[end..]);
                 }
-                8 * batch.values().len()
+                end - 16
             }
             Self::Set(value) => {
                 if let Value::Position(_, placement) = value
@@ -727,8 +771,7 @@ impl Request {
                     return Err(Error::InvalidArgument);
                 }
                 buf[16..20].copy_from_slice(&(value.key() as u32).to_le_bytes());
-                buf[20..24].copy_from_slice(&value.raw().to_le_bytes());
-                8
+                4 + write_value(value, &mut buf[20..])
             }
             Self::Watch { after, until } => {
                 buf[16..24].copy_from_slice(&after.to_le_bytes());
@@ -764,8 +807,7 @@ impl Reply {
         buf[16..20].copy_from_slice(&(self.status as u32).to_le_bytes());
         buf[20..28].copy_from_slice(&self.revision.to_le_bytes());
         let len = if let Some(value) = self.value {
-            buf[28..32].copy_from_slice(&value.raw().to_le_bytes());
-            16
+            12 + write_value(value, &mut buf[28..])
         } else {
             12
         };
@@ -774,7 +816,7 @@ impl Reply {
 
     fn decode(bytes: &[u8], key: Option<Key>) -> Result<Self, Error> {
         let packet = packet(bytes)?;
-        if packet.op != 4 || !matches!(packet.payload.len(), 12 | 16) {
+        if packet.op != 4 || packet.payload.len() < 12 {
             return Err(Error::InvalidArgument);
         }
         let p = packet.payload;
@@ -788,14 +830,16 @@ impl Reply {
             6 => Status::ReservedColour,
             _ => return Err(Error::InvalidArgument),
         };
-        let value = match (key, status, p.len()) {
-            (Some(key), Status::Ok, 16) => Some(
-                key.value(u32::from_le_bytes(p[12..].try_into().unwrap()))
-                    .ok_or(Error::InvalidArgument)?,
-            ),
-            (Some(_), Status::Ok, _) | (_, _, 16) => return Err(Error::InvalidArgument),
+        let mut tail = &p[12..];
+        let value = match (key, status) {
+            (Some(key), Status::Ok) => {
+                Some(read_value(key, &mut tail).ok_or(Error::InvalidArgument)?)
+            }
             _ => None,
         };
+        if !tail.is_empty() {
+            return Err(Error::InvalidArgument);
+        }
         Ok(Self {
             status,
             revision: u64::from_le_bytes(p[4..12].try_into().unwrap()),
@@ -1147,6 +1191,68 @@ mod tests {
     }
 
     #[test]
+    fn text_pins_in_set_batch_and_reply() {
+        for text in ["", "calculator,terminal"] {
+            let value = Key::DockPins.parse(text).unwrap();
+            let mut buf = [0; BUFFER];
+            let len = Request::Set(value).write(&mut buf).unwrap();
+            assert_eq!(&buf[24..len], text.as_bytes());
+            assert_eq!(Request::decode(&buf[..len]), Ok(Request::Set(value)));
+            buf[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert!(Request::decode(&buf[..len]).is_err());
+            let req = Request::SetBatch(Batch::new(&[value, Value::Theme(Theme::Day)]).unwrap());
+            let len = req.write(&mut buf).unwrap();
+            assert_eq!(Request::decode(&buf[..len]), Ok(req));
+            let reply = Reply {
+                status: Status::Ok,
+                revision: 7,
+                value: Some(value),
+            };
+            let len = reply.write(&mut buf).unwrap();
+            assert_eq!(&buf[32..len], text.as_bytes());
+            assert_eq!(Reply::decode(&buf[..len], Some(Key::DockPins)), Ok(reply));
+        }
+    }
+
+    #[test]
+    fn highest_installed_ids_round_trip_in_order() {
+        extern crate std;
+        // A stale dictionary would otherwise pass with only the original apps.
+        if let Some(count) = option_env!("TOREN_MENU_TEST_COUNT") {
+            assert_eq!(
+                pins::IDS
+                    .iter()
+                    .filter(|id| id.starts_with("zz-menu-test-"))
+                    .count(),
+                count.parse::<usize>().unwrap()
+            );
+        }
+        let ids = &pins::IDS[pins::IDS.len().saturating_sub(MAX_PINS)..];
+        let text = ids.join(",");
+        let value = Key::DockPins.parse(&text).unwrap();
+        let mut buf = [0; BUFFER];
+        let req = Request::Set(value);
+        let len = req.write(&mut buf).unwrap();
+        assert_eq!(&buf[24..len], text.as_bytes());
+        assert_eq!(Request::decode(&buf[..len]), Ok(req));
+        let mut full = [value; MAX_BATCH];
+        for (i, key) in Key::ALL.into_iter().filter(|k| k.is_style()).enumerate() {
+            full[i + 1] = key.default_value();
+        }
+        let batch = Request::SetBatch(Batch::new(&full).unwrap());
+        let len = batch.write(&mut buf).unwrap();
+        assert_eq!(len, 16 + 8 * MAX_BATCH + text.len());
+        assert_eq!(Request::decode(&buf[..len]), Ok(batch));
+        if ids.len() == MAX_PINS && !ids.contains(&"terminal") {
+            assert!(
+                Key::DockPins
+                    .parse(&std::format!("{text},terminal"))
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn batch_protocol_and_authority() {
         let mut full = [Value::Theme(Theme::Day); MAX_BATCH];
         for (i, key) in Key::ALL.into_iter().filter(|k| k.is_style()).enumerate() {
@@ -1154,8 +1260,9 @@ mod tests {
         }
         let max = Request::SetBatch(Batch::new(&full).unwrap());
         let mut packet = [0; BUFFER];
-        assert_eq!(max.write(&mut packet), Ok(BUFFER));
-        assert_eq!(Request::decode(&packet), Ok(max));
+        let len = max.write(&mut packet).unwrap();
+        assert_eq!(len, 16 + 8 * MAX_BATCH);
+        assert_eq!(Request::decode(&packet[..len]), Ok(max));
         let a = Value::Theme(Theme::Day);
         let b = Key::CornerRadius.default_value();
         assert!(Batch::new(&[]).is_err());
@@ -1197,7 +1304,9 @@ mod tests {
         for key in Key::ALL {
             let value = key.default_value();
             assert_eq!(Key::from_name(key.name()), Some(key));
-            assert_eq!(key.value(value.raw()), Some(value));
+            if key != Key::DockPins {
+                assert_eq!(key.value(value.raw()), Some(value));
+            }
             for request in [Request::Get(key), Request::Set(value)] {
                 let len = request.write(&mut bytes).unwrap();
                 assert_eq!(Request::decode(&bytes[..len]), Ok(request));

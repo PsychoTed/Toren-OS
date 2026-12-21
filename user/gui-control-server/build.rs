@@ -1,7 +1,17 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 fn main() {
-    start_logo();
+    raster("../../assets/logo/panel-logo.alpha", "start");
+    for name in [
+        "terminal",
+        "calculator",
+        "grid-3x3",
+        "club",
+        "orbit",
+        "app-window",
+    ] {
+        raster(&format!("../../assets/dock/{name}.alpha"), name);
+    }
     let apps = apps::read();
     texts::build(&apps);
     apps::generate(&apps);
@@ -13,8 +23,7 @@ fn main() {
 
 // Each size divides the master exactly. Average coverage before boosting
 // fine strokes so the ring and arrowheads survive at desktop scale.
-fn start_logo() {
-    let source = "../../assets/logo/panel-logo.alpha";
+fn raster(source: &str, name: &str) {
     println!("cargo:rerun-if-changed={source}");
     let mask = std::fs::read(source).unwrap();
     assert_eq!(mask.len(), 240 * 240);
@@ -36,7 +45,7 @@ fn start_logo() {
         }
     }
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-    std::fs::write(out.join("start.alpha"), atlas).unwrap();
+    std::fs::write(out.join(format!("{name}.alpha")), atlas).unwrap();
 }
 
 #[cfg(feature = "bundled-wallpaper")]
@@ -231,6 +240,7 @@ mod apps {
 
     pub struct App {
         pub id: String,
+        icon: String,
         /// A main category, or none: then the app is listed under Programs
         /// itself, before the first heading.
         category: Option<String>,
@@ -277,6 +287,14 @@ mod apps {
                 "{name}: {key} given twice"
             );
         }
+        let icon = keys.remove("icon").unwrap_or("app-window");
+        assert!(
+            matches!(
+                icon,
+                "calculator" | "grid-3x3" | "club" | "orbit" | "app-window"
+            ),
+            "{name}: unknown icon {icon}"
+        );
         let category = keys.remove("category").map(str::to_string);
         let mut take = |key: &str| {
             keys.remove(key)
@@ -348,6 +366,7 @@ mod apps {
         App {
             id,
             category,
+            icon: icon.to_owned(),
             grants: bits,
             labels,
         }
@@ -372,8 +391,24 @@ mod apps {
             )
             .unwrap();
         }
+        out.push_str("];\n#[cfg(target_os = \"none\")]\npub fn dock_mask(index: Option<usize>) -> &'static [u8; 12900] { match index {\n");
+        for (index, icon) in std::iter::once(TERMINAL)
+            .chain(apps.iter().map(|app| app.icon.as_str()))
+            .enumerate()
+        {
+            writeln!(
+                out,
+                r#"Some({index}) => include_bytes!(concat!(env!("OUT_DIR"), "/{icon}.alpha")),"#
+            )
+            .unwrap();
+        }
         out.push_str(
-            "];\n/// The Programs group of the Apps menu.\npub const PROGRAM_ROWS: &[Row] = &[\n",
+            r#"_ => include_bytes!(concat!(env!("OUT_DIR"), "/app-window.alpha")),
+        }}
+        "#,
+        );
+        out.push_str(
+            "\n/// The Programs group of the Apps menu.\npub const PROGRAM_ROWS: &[Row] = &[\n",
         );
         let row = |a: &App| format!("app({:?}, {:?})", a.label_id(), a.id);
         // Apps without a category come first, under Programs itself.

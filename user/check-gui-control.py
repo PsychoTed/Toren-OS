@@ -376,7 +376,7 @@ WINDOW_TOP = TOP_ROW + 16
 APPS_RECT = (8, 8, 40, 24)
 CLOCK_WIDTH = 4 + 12 * 7 + 8
 TRAY_WIDTH = 8 + 4 * 16 + 3 * 8 + 8
-DOCK_ENTRY = 71
+DOCK_ENTRY = 44
 TRAY_IDLE = bytes.fromhex("6b7280")  # theme role text_dim (Toren Night)
 
 
@@ -533,7 +533,7 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
     top = WINDOW_TOP + 1
     panel = bytes.fromhex("1c2430")
     screen_width, _ = read_framebuffer(monitor)
-    dock = dock_x(screen_width) + 1
+    dock = dock_x(screen_width) + 10
     apps = APPS_RECT[0] + 1
     if launch:
         pixels_are([(17, top, background), (225, top, background), (apps + 3, 20, focused_title),
@@ -756,7 +756,7 @@ def check_terminal_states(monitor, pixels_are, type_keys, frame):
         })
         time.sleep(0.1)
 
-    dock = dock_x(width) + 1
+    dock = dock_x(width) + 10
     chord("f11")
     # The title bar's right end and the dock are covered.
     pixels_are([(x + w - 1, y + 6, background), (dock, -31, background)])
@@ -820,7 +820,7 @@ def check_autohide(monitor, pixels_are, type_keys, move_to, frame):
     x, y, w, _ = frame
     apps = APPS_RECT[0] + 1
     clock = clock_rect(width)[0] + 1
-    dock = dock_x(width) + 1
+    dock = dock_x(width) + 10
     middle = (width // 2, height // 2)
 
     def toggle():
@@ -1077,8 +1077,8 @@ def check_apps_button_layout(monitor, scenario):
         wait_for_frame(monitor, "clamped transparent clock", clock)
         # The dock was stored centred on the left edge: clamped to x = 0.
         wait_for_frame(monitor, "dock moved to the left edge", lambda width, height, pixel:
-                       pixel(0, height // 2 - 12) == DESKTOP_PANEL
-                       and pixel(DOCK_ENTRY - 1, height // 2 + 11) == DESKTOP_PANEL
+                       pixel(0, height // 2) == DESKTOP_PANEL
+                       and pixel(DOCK_ENTRY - 1, height // 2) == DESKTOP_PANEL
                        and pixel(DOCK_ENTRY, height // 2) == DESKTOP_BACKGROUND
                        and pixel(dock_x(width) + DOCK_ENTRY // 2, height - 31) == DESKTOP_BACKGROUND)
         print("Off-screen layout: Apps button, transparent clock and dock clamped fully on screen")
@@ -1271,7 +1271,7 @@ def check_settings(monitor, scenario, screenshots=None):
                         (tray_rect(width)[0] - 8 - 114, 9, "surface"),
                         (tray_rect(width)[0], 9, "surface"),
                         (clock_rect(width)[0], 9, "surface"),
-                        (dock_x(width) + 1, height - 31, "raised"),
+                        (dock_x(width) + 10, height - 31, "raised"),
                     ):
                         if pixel(x, y) != colours[role]:
                             raise ValueError(f"{name} {role} at {x},{y}: {pixel(x, y).hex()}")
@@ -1312,6 +1312,12 @@ def check_settings(monitor, scenario, screenshots=None):
         inject_key(monitor, "esc")
         time.sleep(0.25)
 
+    def check_saved_pin(accent):
+        # Calculator is pinned first, the running terminal follows it.
+        wait_for_frame(monitor, "saved dock order", lambda w, h, pixel:
+                       pixel(w // 2 + 18, h - 9) == bytes.fromhex(accent)
+                       and pixel(w // 2 - 18, h - 9) != bytes.fromhex(accent))
+
     initial = "day" if scenario == "persisted" else "night"
     inject_key(monitor, "meta_l")
     time.sleep(0.25)
@@ -1345,16 +1351,32 @@ def check_settings(monitor, scenario, screenshots=None):
         type_keys([*"123456", "spc", *"theme", "dot", *"glass", "dot", *"opacity", "equal", *"75", "ret"])
         time.sleep(0.5)
         check_accent("123456", "day-override")
+        type_keys([*"settings", "spc", *"set", "spc", *"desktop", "dot", *"dock", "dot", *"pins",
+                   "spc", *"calculator", "ret"])
+        check_saved_pin("123456")
         check_power_controls(monitor, "apps-restart", "day")
     elif scenario == "persisted":
         check_accent("123456", "day-reboot")
+        check_saved_pin("123456")
         type_keys([*"theme", "spc", *"reset", "ret"])
         await_theme("night")
         check_accent("56c8e8", "night-reset")
+        check_saved_pin("56c8e8")
         type_keys([*"theme", "spc", *"set", "spc", *"day", "ret"])
         await_theme("day")
         check_accent("155e75", "day-restored")
         check_square()
+        # Launch Calculator from the restored pin. Its live marker must
+        # stay at the same centre alongside the terminal, without a duplicate.
+        width, frame = read_framebuffer(monitor)
+        height = len(frame) // (3 * width)
+        pointer_move(monitor, width // 2 - 18, height - 20)
+        pointer_button(monitor, True)
+        pointer_button(monitor, False)
+        pointer_move(monitor, 18 - width // 2, 20 - height)
+        wait_for_frame(monitor, "launch from restored pin", lambda w, h, pixel:
+                       all(pixel(w // 2 + dx, h - 9) == bytes.fromhex("155e75") for dx in (-18, 18)))
+        print("Dock: launched Calculator from restored pin")
         # The fixed trusted view must still fill every pixel under Day.
         check_power_controls(monitor, "sak-off", "day")
 
@@ -1379,7 +1401,7 @@ def check_glass_pixels(width, name, on, off, opened, plain):
         (on, off, width - 10, 9, "surface"),
         (on, off, tray_rect(width)[0], 9, "surface"),
         (on, off, tray_rect(width)[0] - 12, 9, "surface"),
-        (on, off, dock_x(width) + DOCK_ENTRY - 1, height - 30, "raised"),
+        (on, off, dock_x(width) + 10, height - 30, "raised"),
         (opened, plain, 32, 37, "raised"),
     ):
         actual, opaque = pixel(frame, x, y), pixel(solid, x, y)
@@ -1395,11 +1417,11 @@ def check_glass_pixels(width, name, on, off, opened, plain):
 
     graphical(pixel(opened, 8, 20), pixel(opened, 10, 20), "start outline")
     if expected:
-        x = dock_x(width) + 6
-        marker = pixel(on, x, height - 32)
-        if marker != pixel(opened, 8, 20) or marker != pixel(on, x, height - 31):
+        x = dock_x(width) + 18
+        marker = pixel(on, x, height - 34)
+        if marker != pixel(opened, 8, 20) or marker != pixel(on, x, height - 33):
             raise ValueError(f"{name} missing two-row dock focus marker")
-        graphical(marker, pixel(on, x, height - 30), "dock focus")
+        graphical(marker, pixel(on, x, height - 32), "dock focus")
     left, top, _, h = tray_rect(width)
     dim = bytes.fromhex({"night": "6b7280", "day": "4b5563", "high-contrast": "e0e0e0"}[name])
     for frame in (on, off):
@@ -1435,7 +1457,7 @@ def check_glass(monitor, folder):
     def command(line):
         for char in line:
             code = {" ": "spc", ".": "dot", "-": "minus", "[": "bracket_left",
-                    "]": "bracket_right"}.get(char, char)
+                    "]": "bracket_right", ",": "comma"}.get(char, char)
             keys = ("shift", "apostrophe") if char == '"' else (code,)
             qmp(monitor, "send-key", {
                 "keys": [{"type": "qcode", "data": key} for key in keys], "hold-time": 30,
@@ -1501,7 +1523,35 @@ def check_glass(monitor, folder):
         _, plain = menu(name + "-plain")
         command("settings set theme.glass.mode wallpaper")
         check_glass_pixels(width, name, on, off, opened, plain)
-    command("theme set night")
+    # Change the order while Terminal is running. It must move to the
+    # second pin and must not also appear at the end as another window.
+    command('settings set desktop.dock.pins calculator,terminal,echo-grid,halo-deal,ion-weave')
+    height = len(on) // (3 * width)
+    terminal = width // 2 - 36
+    for theme_name, colour in (("high-contrast", "00ffff"), ("day", "155e75"), ("night", "56c8e8")):
+        if theme_name != "high-contrast":
+            command("theme set " + theme_name)
+        accent = bytes.fromhex(colour)
+        wait_for_frame(monitor, "focused terminal pin", lambda w, h, pixel:
+                       pixel(terminal, h - 9) == accent and pixel(terminal - 36, h - 9) != accent)
+        capture(theme_name + "-pins")
+    pointer_move(monitor, terminal, height - 20)
+    pointer_button(monitor, True)
+    capture("dock-press")
+    pointer_button(monitor, False)
+    wait_for_frame(monitor, "split minimized marker", lambda w, h, pixel:
+                   pixel(terminal - 4, h - 9) == accent and pixel(terminal, h - 9) != accent
+                   and pixel(terminal + 4, h - 9) == accent)
+    pointer_move(monitor, -36, 0)
+    capture("dock-minimized")
+    pointer_move(monitor, 36, 0)
+    pointer_button(monitor, True)
+    pointer_button(monitor, False)
+    wait_for_frame(monitor, "restored pin", lambda w, h, pixel: pixel(terminal, h - 9) == accent)
+    pointer_move(monitor, -terminal, 20 - height)
+    command("settings reset desktop.dock.pins")
+    wait_for_frame(monitor, "default pin restored", lambda w, h, pixel: pixel(w // 2, h - 9) == accent)
+    print("Dock: pin order, focus, minimize, restore and reset passed")
     command('settings set theme.glass.surfaces ["titlebars"]')
     width, title = capture("titlebars-only")
     i = ((WINDOW_TOP + 1) * width + 20) * 3

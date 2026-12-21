@@ -332,3 +332,9 @@ endpoint per dialog, and `Host::window` runs a toolkit `App` on it. Its QEMU che
 - `canvas` brings tiny-skia into every app binary, used or not (about
   0.6 MB without LTO). Release builds use fat LTO with one codegen unit,
   which drops unused toolkit code: the calculator is 3.13 MB.
+
+### Dock icons
+
+An optional `icon` field in `app.conf` selects bundled artwork. Choose
+`calculator`, `grid-3x3`, `club`, `orbit` or the default `app-window`.
+The build rejects other values. Apps cannot supply paths.
