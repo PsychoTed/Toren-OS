@@ -87,6 +87,34 @@ an IOMMU that Toren does not enforce yet). Listing DMAR or IVRS is hardware disc
 demonstrate active isolation or qualify a system for Full. Tier selection
 does not block installation.
 
+## Parsing untrusted data
+
+These are design rules for code that parses data from outside the system: images, fonts, PDF, audio,
+archives and later web content. They limit what a parser bug can reach; they do not promise that
+parsers have no bugs. File systems follow the same idea in [FOREIGN_FS.md](FOREIGN_FS.md).
+
+The example behind them is FORCEDENTRY (2021), a zero-click iMessage exploit. A PDF named `.gif` was
+passed to an image library that guessed the format from the content and supported far more formats
+than the caller needed. An integer overflow in its JBIG2 code was then exploited, in a process outside
+the BlastDoor sandbox
+([Project Zero](https://projectzero.google/2021/12/a-deep-dive-into-nso-zero-click.html)).
+
+1. **Only listed formats.** The caller states which formats it accepts. The content must match one of
+   them; the file name or extension never selects or approves a parser. Anything else is rejected
+   before a parser runs. Detecting the format from the content is not enough without the list. A format embedded
+   in another one (such as JBIG2 in PDF) is a format of its own and must also be listed.
+2. **One process per parser, with minimal capabilities.** It gets read access to its input and write
+   access to its output, and nothing else: no files, network, input, display or IPC endpoints. The
+   receiver treats the output as untrusted and validates sizes and bounds again. `user/image-decoder` is the
+   reference ([ADR-0028](adr/0028-settings-storage-and-themes.md), section 6).
+3. **Checked arithmetic and fuzzing.** Lengths, offsets and counts from the data use `checked_*` and
+   return an error. `overflow-checks` in the release profiles is a backstop that stops the process.
+   Every such parser has a fuzz target that runs in CI ([TESTING.md](TESTING.md), "Fuzzing").
+
+**Status:** the image decoder accepts only PNG and follows rule 2. It is not fuzzed yet
+([GUI-162](https://github.com/PsychoTed/Toren-OS/issues/638)). Other parsers of foreign data have not
+been audited against these rules.
+
 ## What the model does not cover
 
 * Side channels in the CPU (Spectre, etc.). Known mitigations are used, but no guarantee is given.
