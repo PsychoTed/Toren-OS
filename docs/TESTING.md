@@ -213,7 +213,9 @@ first successful USB boot on real hardware.
 |---|---|---|
 | `kernel_kib` | The release kernel's image in memory (the ELF segments, page-rounded). Not the file size, which contains debug info. 0.2.1: 336 KiB. Before 0.5 the self-tests were included | soft 512, hard 640 (previous: 400/512, 0.4: 300/384, 0.3: 230/256) |
 | `text_kib`, `rodata_kib`, `data_kib`, `bss_kib` | Same per section: code, constants, initialized data, zeroed data | measured |
-| `ram_used_kib` | Physical memory taken by the kernel from the allocator at rest after boot (heap, page tables, stacks), 512 MiB RAM, one core. 0.2.1: 1,244 KiB | hard 1,370 |
+| `ram_used_kib` | Physical memory taken by the kernel from the allocator at rest after boot (heap, page tables, stacks), 512 MiB RAM, one core. 0.2.1: 1,244 KiB | measured (hard 1,370 until #592) |
+| `ram_kernel_kib` | `ram_used_kib` without page tables. The same on every run; the page tables are not (random heap and stack placement, boot module layout in the direct map) | hard 1,242 |
+| `page_tables_kib` | The page tables in `ram_used_kib`, 4 KiB each | hard 192 (catches a leak) |
 | `heap_kib` | The heap's size at rest (included in `ram_used_kib`) | measured |
 | `ram_per_cpu_kib` | Extra RAM per core: (4 cores − 1 core) / 3 | measured |
 | `ram_per_thread_b` | RAM per kernel thread, with 16 sleeping threads | measured |

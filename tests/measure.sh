@@ -44,6 +44,16 @@ one="$LOGS/release-boot-bios-smp1.log"
 four="$LOGS/release-boot-bios.log"
 [ "${MEASURE_LEGACY:-0}" = 1 ] && one="$LOGS/selftest-bios.log"
 ram_kib=$(field "$one" "resources when=idle" ram_used_kib)
+# Page tables (4 KiB each) are counted apart: how many the boot needs varies
+# with the kernel's random heap and stack placement (a range that straddles a
+# 2 MiB boundary needs one more table) and with the boot modules' layout in
+# the direct map, so the kernel's own RAM is ram_used_kib without them (#592).
+page_tables=$(field "$one" "resources when=idle" page_tables)
+ram_kernel_kib="" page_tables_kib=""
+if [ -n "$ram_kib" ] && [ -n "$page_tables" ]; then
+    page_tables_kib=$((page_tables * 4))
+    ram_kernel_kib=$((ram_kib - page_tables_kib))
+fi
 ram_per_cpu_kib=""
 if [ "${MEASURE_LEGACY:-0}" != 1 ]; then
     ram4_kib=$(field "$four" "resources when=idle" ram_used_kib)
@@ -57,6 +67,8 @@ out rodata_kib "$(section_kib .rodata)"
 out data_kib "$(section_kib .data)"
 out bss_kib "$(section_kib .bss)"
 out ram_used_kib "$ram_kib"
+out ram_kernel_kib "$ram_kernel_kib"
+out page_tables_kib "$page_tables_kib"
 out heap_kib "$(field "$one" "resources when=idle" heap_kib)"
 out ram_per_cpu_kib "$ram_per_cpu_kib"
 out ram_per_thread_b "$(field "$four" "per_thread" ram_bytes)"

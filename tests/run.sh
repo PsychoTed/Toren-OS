@@ -1305,6 +1305,8 @@ rodata_kib=$(m rodata_kib)
 data_kib=$(m data_kib)
 bss_kib=$(m bss_kib)
 ram_kib=$(m ram_used_kib)
+ram_kernel_kib=$(m ram_kernel_kib)
+page_tables_kib=$(m page_tables_kib)
 heap_kib=$(m heap_kib)
 ram_per_cpu_kib=$(m ram_per_cpu_kib)
 per_thread_bytes=$(m ram_per_thread_b)
@@ -1346,6 +1348,8 @@ check_budget rodata_kib "$rodata_kib" KiB
 check_budget data_kib "$data_kib" KiB
 check_budget bss_kib "$bss_kib" KiB
 check_budget ram_used_kib "$ram_kib" KiB
+check_budget ram_kernel_kib "$ram_kernel_kib" KiB
+check_budget page_tables_kib "$page_tables_kib" KiB
 check_budget heap_kib "$heap_kib" KiB
 check_budget ram_per_cpu_kib "$ram_per_cpu_kib" KiB
 check_budget ram_per_thread_b "$per_thread_bytes" B
