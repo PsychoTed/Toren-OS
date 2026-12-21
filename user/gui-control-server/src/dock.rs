@@ -98,11 +98,11 @@ mod tests {
     use super::*;
     #[test]
     fn pins_follow_ids_and_leave_duplicate_windows_clickable() {
-        let calc = APPS.iter().position(|a| a.id == "calculator").unwrap();
-        let pins = Pins::parse(r#"["calculator","terminal"]"#, false).unwrap();
+        let index = 1;
+        let pins = Pins::parse(&format!(r#"["{}","terminal"]"#, APPS[index].id), false).unwrap();
         let mut apps = [None; SLOTS];
-        apps[4] = Some(calc);
-        apps[5] = Some(calc);
+        apps[4] = Some(index);
+        apps[5] = Some(index);
         let entries = Entries::new(pins, apps, |s| matches!(s, 2 | 4 | 5), 640);
         assert!(entries.iter().eq([
             Entry::Window(4),
@@ -112,7 +112,7 @@ mod tests {
         ]));
         assert_eq!(entries.width(), 4 * ENTRY + 2 * PAD);
         let idle = Entries::new(pins, apps, |_| false, 640);
-        assert!(idle.iter().eq([Entry::App(calc), Entry::App(0)]));
+        assert!(idle.iter().eq([Entry::App(index), Entry::App(0)]));
         assert_eq!(
             Entries::new(Pins::EMPTY, apps, |_| false, 640).width(),
             ENTRY + 2 * PAD

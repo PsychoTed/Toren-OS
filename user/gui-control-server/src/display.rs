@@ -558,24 +558,7 @@ impl Display {
         );
     }
 
-    pub fn dock_icon(&self, x: u32, y: u32, color: [u8; 3], id: &str) {
-        macro_rules! icon {
-            ($name:literal) => {
-                include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".alpha"))
-            };
-        }
-        let mask = match id {
-            "terminal" => icon!("terminal"),
-            "calculator" => icon!("calculator"),
-            "echo-grid" => icon!("grid-3x3"),
-            "halo-deal" => icon!("club"),
-            "ion-weave" => icon!("orbit"),
-            _ => icon!("app-window"),
-        };
-        self.mask(x, y, color, mask);
-    }
-
-    fn mask(&self, x: u32, y: u32, color: [u8; 3], mask: &[u8; 12900]) {
+    pub fn mask(&self, x: u32, y: u32, color: [u8; 3], mask: &[u8; 12900]) {
         let area = self.physical(Rect(x, y, 20, 20));
         // Pick the smallest pre-rendered raster covering this fractional scale.
         let mut base = 0;

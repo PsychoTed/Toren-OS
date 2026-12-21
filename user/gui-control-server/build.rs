@@ -240,6 +240,7 @@ mod apps {
 
     pub struct App {
         pub id: String,
+        icon: String,
         /// A main category, or none: then the app is listed under Programs
         /// itself, before the first heading.
         category: Option<String>,
@@ -286,6 +287,14 @@ mod apps {
                 "{name}: {key} given twice"
             );
         }
+        let icon = keys.remove("icon").unwrap_or("app-window");
+        assert!(
+            matches!(
+                icon,
+                "calculator" | "grid-3x3" | "club" | "orbit" | "app-window"
+            ),
+            "{name}: unknown icon {icon}"
+        );
         let category = keys.remove("category").map(str::to_string);
         let mut take = |key: &str| {
             keys.remove(key)
@@ -357,6 +366,7 @@ mod apps {
         App {
             id,
             category,
+            icon: icon.to_owned(),
             grants: bits,
             labels,
         }
@@ -381,8 +391,24 @@ mod apps {
             )
             .unwrap();
         }
+        out.push_str("];\n#[cfg(target_os = \"none\")]\npub fn dock_mask(index: Option<usize>) -> &'static [u8; 12900] { match index {\n");
+        for (index, icon) in std::iter::once(TERMINAL)
+            .chain(apps.iter().map(|app| app.icon.as_str()))
+            .enumerate()
+        {
+            writeln!(
+                out,
+                r#"Some({index}) => include_bytes!(concat!(env!("OUT_DIR"), "/{icon}.alpha")),"#
+            )
+            .unwrap();
+        }
         out.push_str(
-            "];\n/// The Programs group of the Apps menu.\npub const PROGRAM_ROWS: &[Row] = &[\n",
+            r#"_ => include_bytes!(concat!(env!("OUT_DIR"), "/app-window.alpha")),
+        }}
+        "#,
+        );
+        out.push_str(
+            "\n/// The Programs group of the Apps menu.\npub const PROGRAM_ROWS: &[Row] = &[\n",
         );
         let row = |a: &App| format!("app({:?}, {:?})", a.label_id(), a.id);
         // Apps without a category come first, under Programs itself.

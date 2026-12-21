@@ -600,9 +600,6 @@ mod native {
                         minimized & (1 << slot) != 0,
                     ),
                 };
-                let id = app
-                    .and_then(|n| crate::apps::APPS.get(n))
-                    .map_or("", |a| a.id);
                 let over = hover == Some(entry);
                 if over || (active && !glass) {
                     let fill = if over && pressed {
@@ -636,7 +633,12 @@ mod native {
                         p.accent,
                     )?;
                 }
-                display.dock_icon(centre - 10, y + 5 + u32::from(over && pressed), p.text, id);
+                display.mask(
+                    centre - 10,
+                    y + 5 + u32::from(over && pressed),
+                    p.text,
+                    crate::apps::dock_mask(app),
+                );
                 if let Entry::Window(_) = entry {
                     if small {
                         for start in [centre - 6, centre + 2] {
