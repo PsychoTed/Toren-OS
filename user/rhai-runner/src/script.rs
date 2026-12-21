@@ -150,6 +150,7 @@ pub fn run(
 
 /// What the runner adds to the Rhai language, for the generated reference (`tools/rhai-api`
 /// checks that every function the runner registers is listed here).
+#[allow(dead_code)] // read by tools/rhai-api, not by the runner
 pub const OWN: &[(&str, &str)] = &[
     ("print(value)", "Print `value` as text on its own line."),
     (
