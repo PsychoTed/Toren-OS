@@ -347,6 +347,11 @@ thread leaves the last user domain recorded. Threads sharing an address space
 do not cause a barrier. On AMD and Hygon processors without IBPB_RET, Toren fills the
 return stack buffer immediately after IBPB.
 
+**Always on (John, 2026-12-19).** The barrier runs on every CPU that has it, also where it is
+expensive (48 us per process switch on an AMD E2-9000e, DOS-209,
+[#475](https://github.com/PsychoTed/Toren-OS/issues/475)). There is no conditional mode and no boot
+flag to turn it off.
+
 Intel CPUs use memory-operand VERW before the first entry to user mode,
 before SYSRET, and before returning from an IRQ to user mode. The selection
 uses MD_CLEAR and the MDS_NO, TAA_NO and TSX_CTRL capability bits. The

@@ -37,7 +37,7 @@ Status reflects what is merged on `main`, not what is planned.
 |0.10|aarch64 in QEMU `virt`, then Raspberry Pi 5 (V3D graphics)||
 |0.11|Audio (ADR-0018): Toren Audio Service, USB Audio Class 2, USB MIDI, exclusive channel access, shared buffers. Requirement: missed deadlines are measured with 64 samples at 48 kHz on real hardware||
 |later|Browser ([ADR-0032](adr/0032-network-stack-and-browser-track.md)): one content process per site holding only a fetch endpoint and a surface. Stage 1 in pure Rust (Blitz + `vello_cpu`, Boa for JavaScript; needs 0.9 and the Rust `std` target, [ADR-0029](adr/0029-app-facing-rust-api.md)), stage 2 Servo (also needs mlibc and a C++ toolchain for SpiderMonkey)||
-|later|Linux compatibility (start with a statically linked program) and Proton, advanced graphics, Wine, ASIO bridge for Wine (ADR-0018), bundled emulators||
+|later|Linux compatibility (start with a statically linked program; user-space ASLR, [#637](https://github.com/PsychoTed/Toren-OS/issues/637), must be done first, and the checked-arithmetic lint, [#640](https://github.com/PsychoTed/Toren-OS/issues/640), is planned before it) and Proton, advanced graphics, Wine, ASIO bridge for Wine (ADR-0018), bundled emulators||
 
 ### 0.5 "Usable" checklist
 
@@ -108,7 +108,7 @@ affinity, locked memory), which must land before audio.
 |Track|Content|Requirement before use in the kernel track|
 |-|-|-|
 |**The TFS library**|Separate crate (`no\_std` + `alloc`, with `std` mode for Linux). The format according to [TFS.md](TFS.md) with authentication tags, key generations, nonces and transactions **from the first writable version**|Fuzzing, simulated power losses, millions of random operations on Linux|
-|**tfs-recovery**|Standalone tool for Linux, Windows and macOS that reads a volume with the recovery key|Finished and tested before 0.6 is released. No encrypted user data without working recovery. In progress ([tfs-recovery/](../tfs-recovery/README.md)): finds the pool, unlocks it, `info`, `ls` and `cp`; CI builds binaries for Linux, Windows and macOS, and the `install-virtio`/`install-ahci` cases read the installer's encrypted disk with it (password and recovery key). Left: a run on a real disk on each system|
+|**tfs-recovery**|Standalone tool for Linux, Windows and macOS that reads a volume with the recovery key|Finished and tested before 0.6 is released. No encrypted user data without working recovery. In progress ([tfs-recovery/](../tfs-recovery/README.md)): finds the pool, unlocks it, `info`, `ls` and `cp`; CI builds binaries for Linux, Windows and macOS, and the `install-virtio`/`install-ahci` cases read the installer's encrypted disk with it (password and recovery key). A real encrypted disk was read on Linux (Surface Pro 2, 2026-12-20). Left: a run on a real disk on Windows and macOS ([#650](https://github.com/PsychoTed/Toren-OS/issues/650))|
 |**Crypto format and signing tools**|Key packages, manifest format, `dsign` tool ([CRYPTO.md](CRYPTO.md))|Test vectors, audited libraries|
 |**aarch64 skeleton**|`make check-arm` in every test run so the architecture layer does not rot|Runs automatically|
 |**Hypervisor prototype** ([ADR-0021](adr/0021-hypervisor-prototype.md))|Optional `hypervisor` feature (off by default) with x86_vcpu: minimal guest, host timer and FPU isolation, no leaks. Proven on Intel hardware; AMD and full XSAVE open|Runs on real hardware (CI cannot run nested VMX), code reviewed, `THIRD_PARTY_NOTICES.md` complete before merge|

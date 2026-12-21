@@ -36,6 +36,13 @@ can delete and create partitions and pick the partition Toren goes on. It builds
 and on the same rules (nothing changes without a confirmation that names the disk and the
 partitions affected); deleting a foreign partition is then an explicit, per-partition choice.
 
+**Later goal (John, 2026-12-19): the final USB boot menu** has four entries: a bootable Toren with the
+desktop and the installer on it, terminal, install, and the hardware test with a log that can be sent
+in. Not before the basics work. Starting the installer from the desktop needs an answer to "Where it
+runs" below, which gives whole-disk writes only to the install boot
+([#646](https://github.com/PsychoTed/Toren-OS/issues/646)). A graphical unlock screen is also for
+later ([#647](https://github.com/PsychoTed/Toren-OS/issues/647)).
+
 ## The EFI system partition
 
 Toren has no FAT32 write support yet, and writing into a foreign file system is the riskiest

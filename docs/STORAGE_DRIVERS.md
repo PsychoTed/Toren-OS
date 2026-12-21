@@ -281,7 +281,8 @@ protocol; client side: `user/tfs-server/src/block.rs`.
   The driver never interprets block contents (TFS encrypts them), so a
   compromised driver can lose or corrupt data but not read plaintext.
 * **Open questions:** queue depth above one (needed for the 0.6
-  performance gate); whether the window should become a
+  performance gate); the latency the extra IPC hop through the partition
+  server adds (not measured yet, part of the same gate); whether the window should become a
   per-request grant; driver restart and reset after `ERR_IO`; the AHCI
   and NVMe drivers use the same protocol.
 

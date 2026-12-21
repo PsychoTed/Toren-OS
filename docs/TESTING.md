@@ -144,6 +144,10 @@ of the shipped kernel (when decided: 380 KiB with self-tests, 272 KiB without).
   runs only certain cases. General cases run in parallel (`TEST_JOBS`). Timer cases run serially afterward, and CI
   gives them a separate job. `TEST_GROUP=general` or `TEST_GROUP=timer` selects either set. Each self-test prints its duration
   (`TEST: selftest <id> pass ms=<time>`), so it is visible which tests make a case slow.
+- **One retry, only when QEMU itself crashes** (John, 2026-12-18): exit code 134 (abort) or 139
+  (segmentation fault) on the host reruns the case once. The verdict is then marked
+  `[retried: QEMU crashed, code N]`, and the first attempt's logs are kept in
+  `build/test/<case>.crash1/`. A failed test, a timeout or a guest crash is never retried.
 
 - **Multiple cores:** each case has a core count (`-smp`). Self-tests run with 4, 2 and 1 core,
   `stress-bios` runs `test=stress` (threads on all cores for 3 s, shared lock, allocations) with 4.
