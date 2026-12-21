@@ -1,0 +1,16 @@
+[package]
+name = "rhai-api"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Writes docs/RHAI_API.md, the script API reference, from the runner's own engine"
+
+# The same engine as user/rhai-runner, built for the host with `std` and Rhai's `metadata`
+# feature (which does not build with `no_std`). `no_time` keeps the package set identical:
+# the runner has no clock functions either.
+[dependencies]
+rhai = { version = "=1.27.0", default-features = false, features = ["std", "no_time", "no_module", "no_custom_syntax", "only_i64", "compact_str", "metadata"] }
+serde_json = "1"
+
+[workspace]

@@ -9,6 +9,8 @@ on:
       - "gui/i18n/**"
       - "tools/check-i18n.py"
       - "tools/check-menu-growth.py"
+      - "tools/rhai-api/**"
+      - "docs/RHAI_API.md"
       # The compositor's build script reads the app manifests (ADR-0036).
       - "apps/*/app.conf"
       - "apps/*/i18n/**"
@@ -23,6 +25,8 @@ on:
       - "gui/i18n/**"
       - "tools/check-i18n.py"
       - "tools/check-menu-growth.py"
+      - "tools/rhai-api/**"
+      - "docs/RHAI_API.md"
       # The compositor's build script reads the app manifests (ADR-0036).
       - "apps/*/app.conf"
       - "apps/*/i18n/**"
@@ -68,6 +72,11 @@ jobs:
           cargo test --locked --manifest-path gui/proto/Cargo.toml --all-features
           cargo test --locked --manifest-path gui/keymap/Cargo.toml
           cargo test --locked --manifest-path gui/i18n/Cargo.toml
+      - name: Script API reference is current (ADR-0040)
+        run: |
+          cargo fmt --manifest-path tools/rhai-api/Cargo.toml --check
+          cargo clippy --locked --manifest-path tools/rhai-api/Cargo.toml -- -D warnings
+          cargo run --locked --manifest-path tools/rhai-api/Cargo.toml -- --check .
       - name: Compositor tests with extra app manifests (GUI-105)
         run: python3 -I tools/check-menu-growth.py .
       - name: Freestanding ELF checks
@@ -79,7 +88,7 @@ jobs:
           cargo check --locked --manifest-path gui/proto/Cargo.toml --all-features --target x86_64-unknown-none
           cargo check --locked --manifest-path gui/keymap/Cargo.toml --target x86_64-unknown-none
           cargo check --locked --manifest-path gui/i18n/Cargo.toml --target x86_64-unknown-none
-          python3 user/check-elf.py user/target/x86_64-unknown-none/release/{ipc-demo,gui-control}-{client,server} user/target/x86_64-unknown-none/release/image-decoder user/target/x86_64-unknown-none/release/gui-control-client-alt user/target/x86_64-unknown-none/release/tfs-client user/target/x86_64-unknown-none/release/terminal user/target/x86_64-unknown-none/release/fsread user/target/x86_64-unknown-none/release/part-server user/target/x86_64-unknown-none/release/settings-server user/target/x86_64-unknown-none/release/shell user/target/x86_64-unknown-none/release/unlock user/target/x86_64-unknown-none/release/{hello,ticker} user/target/x86_64-unknown-none/release/acpi-server user/target/x86_64-unknown-none/release/i2c-hid-driver
+          python3 user/check-elf.py user/target/x86_64-unknown-none/release/{ipc-demo,gui-control}-{client,server} user/target/x86_64-unknown-none/release/image-decoder user/target/x86_64-unknown-none/release/gui-control-client-alt user/target/x86_64-unknown-none/release/tfs-client user/target/x86_64-unknown-none/release/terminal user/target/x86_64-unknown-none/release/fsread user/target/x86_64-unknown-none/release/rhai-runner user/target/x86_64-unknown-none/release/part-server user/target/x86_64-unknown-none/release/settings-server user/target/x86_64-unknown-none/release/shell user/target/x86_64-unknown-none/release/unlock user/target/x86_64-unknown-none/release/{hello,ticker} user/target/x86_64-unknown-none/release/acpi-server user/target/x86_64-unknown-none/release/i2c-hid-driver
       - uses: ./.github/actions/remove-microsoft-apt-source
       - name: Run GUI control IPC in Toren
         run: |

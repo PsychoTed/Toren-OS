@@ -67,6 +67,9 @@ pub enum Msg {
     HelpLsblk,
     HelpForeign,
     ForeignUnavailable,
+    ArgScript,
+    HelpRhai,
+    RhaiUnavailable,
     HelpVer,
     HelpTime,
     HelpWhoami,
@@ -312,6 +315,15 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         Msg::ForeignUnavailable => (
             "No disk with other partitions to read",
             "Ingen disk med andra partitioner att läsa",
+        ),
+        Msg::ArgScript => ("<file> [arguments]", "<fil> [argument]"),
+        Msg::HelpRhai => (
+            "Run a Rhai script (no files, network or other programs; limited time and memory)",
+            "Kör ett Rhai-skript (inga filer, nät eller andra program; begränsad tid och minne)",
+        ),
+        Msg::RhaiUnavailable => (
+            "Scripts need the file service and the script runner",
+            "Skript behöver filtjänsten och skriptköraren",
         ),
         Msg::HelpVer => ("Show system version", "Visar systemversion"),
         Msg::HelpTime => (

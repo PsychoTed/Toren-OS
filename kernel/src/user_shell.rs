@@ -24,6 +24,8 @@
 //! - `block-ro` and `image-fsread`: the disk's read-only endpoint for its
 //!   other partitions and the `fsread` boot file (`foreign`, docs/FOREIGN_FS.md),
 //!   when a disk is served.
+//! - `image-rhai`: the script runner's boot file (`rhai`, ADR-0040), when
+//!   there is a file service.
 //!
 //! Its arguments carry what it cannot ask the kernel for yet: the language
 //! (`lang=` from the boot line, passed on unread: only the shell knows the
@@ -46,6 +48,8 @@ use alloc::sync::Arc;
 
 /// The boot module.
 pub const MODULE: &str = "shell";
+/// The script runner the shell starts for `rhai` (user/rhai-runner, ADR-0040).
+const RHAI: &str = "rhai-runner";
 /// Live children the shell may have at once.
 const CHILDREN: u32 = 16;
 /// The largest program image the shell is given (a boot file is copied
@@ -144,15 +148,18 @@ fn start_module(name: &str, terminal: &crate::mm::tryarc::TryArc<Terminal>, scri
         }
     }
     let image = BootModuleGrant::find(crate::fs::CLIENT, "image-tfs-client", IMAGE_MAX);
+    // `rhai` (ADR-0040): only with a file service, where scripts are read from.
+    let rhai = if files { BootModuleGrant::find(RHAI, "image-rhai", IMAGE_MAX) } else { None };
     let mut buf = [0u8; 48];
     let args = alloc::format!(
-        "lang={} tfs-client={} fsread={} version={} commit={} arch={} cpu={}{}{}",
+        "lang={} tfs-client={} fsread={} rhai={} version={} commit={} arch={} cpu={}{}{}",
         match lang().as_str() {
             "" => "en",
             l => l,
         },
         image.as_ref().map_or(0, |i| i.len()),
         fsread.as_ref().map_or(0, |i| i.len()),
+        rhai.as_ref().map_or(0, |i| i.len()),
         OS_VERSION,
         OS_COMMIT,
         arch::NAME,
@@ -160,19 +167,10 @@ fn start_module(name: &str, terminal: &crate::mm::tryarc::TryArc<Terminal>, scri
         if script { " script=json" } else { "" },
         if crate::fs::install_boot() { " install" } else { "" },
     );
-    let (both, one);
-    let files: &[BootModuleGrant] = match (image, fsread) {
-        (Some(i), Some(f)) => {
-            both = [i, f];
-            &both
-        }
-        (Some(i), None) | (None, Some(i)) => {
-            one = [i];
-            &one
-        }
-        (None, None) => &[],
-    };
-    start_module_with_boot_modules(module, &args, &grants, files).map_err(Error::Start)
+    let mut files = alloc::vec::Vec::new();
+    files.try_reserve_exact(3).map_err(|_| Error::NoMemory)?;
+    files.extend([image, fsread, rhai].into_iter().flatten());
+    start_module_with_boot_modules(module, &args, &grants, &files).map_err(Error::Start)
 }
 
 /// The boot module that asks for the disk's password or recovery key.
@@ -430,6 +428,19 @@ pub fn test_case() -> bool {
         ("help", "Visar den här listan"),
         ("lang en", "English"),
         ("history", "echo hello user mode"),
+        // Scripts (ADR-0040): output, arguments, exit code, errors with their place, and the
+        // call depth limit on the real stack (the operation limit takes too long under TCG;
+        // user/rhai-runner's host tests cover it). After `history`, which keeps 16 lines.
+        ("write /u/t.rhai let x = 6; print(x * 7); print(ARGS[1]);", ""),
+        ("rhai /u/t.rhai a b", "42\nb\n"),
+        ("write /u/e.rhai print(1); exit(3);", ""),
+        ("rhai /u/e.rhai", "Exited(3)"),
+        ("write /u/bad.rhai let = 1;", ""),
+        ("rhai /u/bad.rhai", "/u/bad.rhai, line 1, column 5: syntax error"),
+        ("write /u/deep.rhai fn f(n) { f(n + 1) } f(0);", ""),
+        ("rhai /u/deep.rhai", "more than 48 levels deep"),
+        ("rhai /u/none.rhai", "/u/none.rhai: no such file"),
+        ("rhai", "Usage: rhai"),
         // System information (`sys_info`, ABI 0.28): text and `--json`.
         ("ps", " shell"),
         ("ps --json", "\"processes\":[{"),

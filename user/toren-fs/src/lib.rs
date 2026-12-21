@@ -305,6 +305,38 @@ impl FileHandle {
     }
 }
 
+/// Read the file at `path` (absolute) through the path endpoint `tfs` into `buf`, whole: the
+/// number of bytes, or [`FileError::TooLarge`] if the file holds more than `buf`. For a
+/// program the user started on a file by name, such as the script runner (ADR-0040), never
+/// for an app. Needs no heap.
+pub fn read_path(tfs: Endpoint, path: &[u8], buf: &mut [u8]) -> Result<usize, FileError> {
+    let mut len = 0;
+    loop {
+        let mut message = [0; MAX_MESSAGE];
+        let offset = len as u64;
+        let reply = call(
+            tfs,
+            &mut message,
+            protocol::READ,
+            &[&offset.to_le_bytes(), path],
+        )?;
+        let p = reply.payload(&message);
+        let size = u64_at(p, 0)?;
+        if size > buf.len() as u64 {
+            return Err(FileError::TooLarge);
+        }
+        let bytes = &p[8..];
+        let end = len + bytes.len();
+        buf.get_mut(len..end)
+            .ok_or(FileError::TooLarge)?
+            .copy_from_slice(bytes);
+        len = end;
+        if len as u64 >= size || bytes.is_empty() {
+            return Ok(len);
+        }
+    }
+}
+
 /// The powerbox's side: the unbadged `tfs-powerbox` capability.
 pub struct Grantor(pub Endpoint);
 

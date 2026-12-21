@@ -18,6 +18,22 @@ allow = ["Zlib"]
 name = "slotmap"
 allow = ["Zlib"]
 
+# The script runner (ADR-0040). Rhai always depends on smartstring, but the runner turns on
+# Rhai's `compact_str` feature instead, so no smartstring code is linked.
+[[licenses.exceptions]]
+name = "smartstring"
+allow = ["MPL-2.0"]
+
+# hashbrown's default hasher, linked into the script runner.
+[[licenses.exceptions]]
+name = "foldhash"
+allow = ["Zlib"]
+
+# Build time only: const-random's compile-time seed for ahash in the script runner.
+[[licenses.exceptions]]
+name = "tiny-keccak"
+allow = ["CC0-1.0"]
+
 # Fuzz-only dependencies carry additional permissive licenses.
 [[licenses.exceptions]]
 name = "libfuzzer-sys"
