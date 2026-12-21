@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+#[path = "src/pin_capacity.rs"]
+mod pin_capacity;
+mod pin_dictionary;
 use std::{env, fs, path::Path};
 
 fn main() {
@@ -30,6 +33,7 @@ fn main() {
     }
     ids.sort();
     ids.insert(0, "terminal".into());
+    pin_dictionary::check(&ids);
     let path = Path::new(&env::var_os("OUT_DIR").unwrap()).join("pin_ids.rs");
     fs::write(path, format!("&{ids:?}")).unwrap();
 }

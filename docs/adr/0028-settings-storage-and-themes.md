@@ -264,7 +264,11 @@ frames); the fuzzed parser; the settings service writing `boot.conf` after a `la
   The launcher and settings clients use a dictionary built from the same
   image for the 32-bit settings word. These transient codes never appear on
   disk. Unavailable IDs are skipped on load. The shell rejects unknown IDs.
-  The codec rejects lists that overflow its word rather than truncating.
+  The build checks that (ID count + 1)^6 fits in one u32, counting the
+  built-in terminal and reserving digit zero as the terminator. This allows
+  39 IDs. Before shipping a 40th, widen the IPC representation (GUI-155).
+  An unreadable list falls back to the default for this session. Unrelated
+  saves preserve the original list.
 - Keys worth adding soon: `locale.clock_24h`, `locale.timezone`,
   `input.keymap`, `input.repeat_rate`, `display.scale`, `accessibility.text_scale`,
   `accessibility.reduced_motion`, `power.idle_sleep_min`.

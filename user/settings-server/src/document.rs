@@ -430,6 +430,24 @@ mod theme_tests {
         }
     }
     #[test]
+    fn unrelated_save_preserves_unreadable_pin_list() {
+        let old = b"[settings]\nschema=1\ndesktop.dock.pins=[\"terminal\",\"terminal\"]\n";
+        let values = parse(old, Scope::User).unwrap();
+        assert_eq!(
+            values[Key::DockPins as usize],
+            Value::DockPins(toren_settings::Pins::DEFAULT)
+        );
+        let delay = Key::RepeatDelay.parse("700").unwrap();
+        let mut out = [0; 512];
+        let len = replace(old, delay, &mut out).unwrap();
+        assert!(out[..len].starts_with(old));
+        assert_eq!(
+            parse(&out[..len], Scope::User).unwrap()[Key::RepeatDelay as usize],
+            delay
+        );
+    }
+
+    #[test]
     fn pins_store_ids_and_survive_theme_reset_and_unavailable_apps() {
         let k = Key::DockPins;
         let ids = r#"["calculator","terminal"]"#;

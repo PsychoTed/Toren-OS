@@ -5,6 +5,7 @@
 use core::fmt;
 use libtoren::{Deadline, Endpoint, Error, Message, wire::Packet};
 
+mod pin_capacity;
 mod pins;
 pub use pins::{MAX_PINS, Pins};
 mod appearance;

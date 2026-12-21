@@ -3,7 +3,7 @@ use core::fmt;
 
 const IDS: &[&str] = include!(concat!(env!("OUT_DIR"), "/pin_ids.rs"));
 const BASE: u32 = IDS.len() as u32 + 1;
-pub const MAX_PINS: usize = 6;
+pub use crate::pin_capacity::MAX_PINS;
 
 /// One settings word on the wire. Digits are one-based so zero means
 /// end-of-list. Never write these image-local codes to a settings file.
