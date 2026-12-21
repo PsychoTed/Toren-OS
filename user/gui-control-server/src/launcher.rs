@@ -551,6 +551,15 @@ impl Menu {
         (true, action)
     }
 
+    pub fn button_state(&self, Point(x, y): Point, button: Rect) -> (bool, bool, bool) {
+        let over = button.intersect(Rect(x, y, 1, 1)).is_some();
+        (
+            over,
+            over && self.pressed == Some(Hit::Button),
+            self.visible,
+        )
+    }
+
     pub fn pointer(
         &mut self,
         cursor: Point,
@@ -725,8 +734,14 @@ mod tests {
             menu.pointer(on_button, button, output(200), true),
             (true, None)
         );
+        assert_eq!(menu.button_state(on_button, button), (true, true, false));
+        assert_eq!(
+            menu.button_state(Point(0, 0), button),
+            (false, false, false)
+        );
         // The Apps button moved, so its release never reaches the menu.
         menu.dismiss();
+        assert_eq!(menu.button_state(on_button, button), (true, false, false));
         assert!(!menu.visible);
         assert_eq!(
             menu.pointer(on_button, button, output(200), true),

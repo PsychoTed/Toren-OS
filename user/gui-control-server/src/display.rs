@@ -549,12 +549,19 @@ impl Display {
         }
     }
 
-    pub fn start_icon(&self, x: u32, y: u32) {
-        const WIDTH: u32 = 24;
-        const HEIGHT: u32 = 16;
-        const ICON: &[u8; (WIDTH * HEIGHT * 4) as usize] =
-            include_bytes!("../../../assets/logo/panel-logo.rgba");
-        let area = self.physical(Rect(x, y, WIDTH, HEIGHT));
+    pub fn start_icon(&self, x: u32, y: u32, color: [u8; 3]) {
+        const ICON: &[u8; 12900] = include_bytes!(concat!(env!("OUT_DIR"), "/start.alpha"));
+        let area = self.physical(Rect(x, y, 20, 20));
+        // Pick the smallest pre-rendered raster covering this fractional scale.
+        let mut base = 0;
+        let mut size = 80;
+        for side in [20u32, 30, 40, 60] {
+            if area.2.max(area.3) <= side {
+                size = side;
+                break;
+            }
+            base += side * side;
+        }
         let Some(Rect(left, top, width, height)) = self
             .clipped(area)
             .and_then(|rect| rect.intersect(Rect(0, 0, self.output.width, self.output.height)))
@@ -563,11 +570,9 @@ impl Display {
         };
         for row in top..top + height {
             for column in left..left + width {
-                let sy = ((row - area.1) * HEIGHT / area.3.max(1)).min(HEIGHT - 1);
-                let sx = ((column - area.0) * WIDTH / area.2.max(1)).min(WIDTH - 1);
-                let offset = (sy * WIDTH + sx) as usize * 4;
-                let color = &ICON[offset..offset + 4];
-                let alpha = u16::from(color[3]);
+                let sy = ((row - area.1) * size / area.3.max(1)).min(size - 1);
+                let sx = ((column - area.0) * size / area.2.max(1)).min(size - 1);
+                let alpha = u16::from(ICON[(base + sy * size + sx) as usize]);
                 if alpha == 0 {
                     continue;
                 }

@@ -54,6 +54,14 @@ app content, so nothing is cropped. Maximized and tiled windows have straight ed
 and no shadow. Full screen has no frame. The trusted file picker has a fixed outline
 and no shadow. Secure attention stays square and opaque.
 
+### Start button
+
+The logo uses the contrast-checked `text` role. It stays inside the existing 40 × 24 logical pixel drag and click target.
+The button uses the configured corner radius and the `top_bar` glass selection.
+The accent outline is one logical pixel on hover, three while pressing and
+two while the menu is open. Keyboard and pointer activation share the same
+open state. High Contrast keeps the outline on a solid background.
+
 ### Wallpaper glass
 
 The launcher button, clock panel, usage panel, tray, dock and start menu use

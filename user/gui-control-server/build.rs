@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 fn main() {
+    start_logo();
     let apps = apps::read();
     texts::build(&apps);
     apps::generate(&apps);
@@ -8,6 +9,34 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("none") {
         bundle::build();
     }
+}
+
+// Each size divides the master exactly. Average coverage before boosting
+// fine strokes so the ring and arrowheads survive at desktop scale.
+fn start_logo() {
+    let source = "../../assets/logo/panel-logo.alpha";
+    println!("cargo:rerun-if-changed={source}");
+    let mask = std::fs::read(source).unwrap();
+    assert_eq!(mask.len(), 240 * 240);
+    let mut atlas = Vec::new();
+    for size in [20, 30, 40, 60, 80] {
+        let step = 240 / size;
+        for y in (0..240).step_by(step) {
+            for x in (0..240).step_by(step) {
+                let mut sum = 0usize;
+                for line in y..y + step {
+                    let start = line * 240 + x;
+                    sum += mask[start..start + step]
+                        .iter()
+                        .map(|&a| usize::from(a))
+                        .sum::<usize>();
+                }
+                atlas.push(((sum * 3 + step * step) / (2 * step * step)).min(255) as u8);
+            }
+        }
+    }
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("start.alpha"), atlas).unwrap();
 }
 
 #[cfg(feature = "bundled-wallpaper")]
