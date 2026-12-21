@@ -21,6 +21,12 @@ use crate::{connections::THEME_READY, i18n};
 
 const STACK: u64 = 0x2302_1000;
 const STACK_BYTES: u64 = 16 * 1024;
+static MENU_DELAY_MS: AtomicU32 = AtomicU32::new(200);
+
+pub fn menu_delay_ns() -> u64 {
+    u64::from(MENU_DELAY_MS.load(Ordering::Relaxed)) * 1_000_000
+}
+
 const CALL_NS: u64 = 500_000_000;
 
 // Only the compositor publishes ACTIVE. Readers of a single frame never
@@ -147,6 +153,10 @@ fn load(client: Client) -> Option<u64> {
     let now = clock_get().ok()?;
     let deadline = Deadline::At(now.saturating_add(CALL_NS));
     let (snapshot, revision) = client.appearance(deadline).ok()?;
+    // Read on the watcher thread, never on a pointer event.
+    if let Ok((Value::MenuHoverDelay(ms), _)) = client.get(Key::MenuHoverDelay, deadline) {
+        MENU_DELAY_MS.store(u32::from(ms), Ordering::Relaxed);
+    }
     let language = match snapshot.language() {
         Language::English => i18n::Language::English,
         Language::Swedish => i18n::Language::Swedish,

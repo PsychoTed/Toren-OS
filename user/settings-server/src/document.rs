@@ -407,4 +407,20 @@ mod theme_tests {
             assert_eq!(parse(&out[..len], Scope::User).unwrap()[k as usize], value);
         }
     }
+    #[test]
+    fn menu_delay_round_trips_as_a_user_number() {
+        let key = Key::MenuHoverDelay;
+        assert_eq!(key.default_value(), Value::MenuHoverDelay(200));
+        for n in ["149", "251", "-1"] {
+            assert!(key.parse(n).is_none());
+        }
+        for n in ["150", "250"] {
+            let value = key.parse(n).unwrap();
+            let mut out = [0; 512];
+            let len = replace(&[], value, &mut out).unwrap();
+            let mut values = parse(&out[..len], Scope::User).unwrap();
+            toren_settings::reset_theme(&mut values);
+            assert_eq!(values[key as usize], value);
+        }
+    }
 }

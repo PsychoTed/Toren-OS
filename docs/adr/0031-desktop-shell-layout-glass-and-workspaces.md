@@ -1,7 +1,7 @@
 # ADR-0031: Desktop shell: top bar, dock, start tree, window style, glass look and workspaces
 
 - **Status:** Proposal
-- **Implementation:** Style keys are validated and saved. High Contrast disables glass in the resolved snapshot. Floating frames use scaled corner masks and optional nine-slice shadows. Wallpaper glass is implemented for current panels, the start menu and opt-in ordinary title bars. The movable start button shows hover, press and menu visibility with an accent outline. Overview and tray popups remain planned.
+- **Implementation:** Style keys are validated and saved. High Contrast disables glass in the resolved snapshot. Floating frames use scaled corner masks and optional nine-slice shadows. Wallpaper glass is implemented for current panels, the start menu and opt-in ordinary title bars. The movable start button shows hover, press and menu visibility with an accent outline. Category hover, diagonal travel protection and entry focus are implemented. Overview and tray popups remain planned.
 - **Type:** Architecture
 - **Date:** 2026-12-17
 
@@ -70,7 +70,7 @@ Fixed constraints from earlier decisions:
 
 ### 2. Start button and tree menu
 
-- The button shows the Toren logo (a fixed vector, theme `accent`). Click, or Super alone, opens the menu.
+- The button shows the Toren logo (a build-time mask in the text colour). Click, or Super alone, opens the menu.
 - The menu is a **two-level tree**, as in mockup 2: groups on the left, entries on the right. Default
   groups: **Programs** (with sub-groups such as Accessories, Development, System), **Places** (Home,
   Documents, Pictures, Downloads, Music, Videos), **Settings**, then **Power** at the bottom (the existing
@@ -79,6 +79,12 @@ Fixed constraints from earlier decisions:
   as `place:documents`. A place entry opens the Files app at that place; **the menu never lists files**,
   because that would give the compositor a standing read grant to the user's data. "Recent documents"
   comes later through the powerbox.
+- The launcher schedules category changes on the compositor wait deadline. The
+  user setting `menu.hover_delay_ms` accepts 150–250 ms and defaults to 200 ms.
+  Travel inside the triangle between the last point in the active category
+  and the list divider gets a two-delay grace period. Entering the list
+  cancels the switch. Keys, clicks, wheel input and dismissal cancel pending
+  hover. Hover cannot activate an entry or change a power confirmation.
 - Keyboard: arrows, Enter, Esc, Home/End, Page Up/Page Down. A group with more entries than the screen holds scrolls (mouse wheel or keys; the selected entry stays in view) and shows a scroll bar. Type-to-search is a later step (command palette, `docs/GUI.md`).
 - Content: `[component.apps_menu] groups = [...]`, each group `[menu_group.<id>] name = "...", items = [...]`.
 

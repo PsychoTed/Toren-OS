@@ -426,6 +426,14 @@ impl Tree {
         }
     }
 
+    /// Moving over an entry changes focus without activating it.
+    pub fn point_row(&mut self, row: usize) {
+        if matches!(self.rows().get(row), Some(Row::Entry { .. })) {
+            self.row = Some(row);
+            self.pane = Pane::Entries;
+        }
+    }
+
     /// A click on a row of the right pane. Headings do nothing.
     pub fn click_row(
         &mut self,

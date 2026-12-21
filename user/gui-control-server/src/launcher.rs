@@ -24,7 +24,7 @@ const WHEEL_ROWS: usize = 3;
 pub const SCROLLBAR_WIDTH: u32 = 4;
 const MIN_THUMB: u32 = 12;
 /// Width of the left pane (groups) and the right pane (entries).
-pub const GROUPS_WIDTH: u32 = 112;
+pub const GROUPS_WIDTH: u32 = 128;
 pub const ENTRIES_WIDTH: u32 = 184;
 const WIDTH: u32 = GROUPS_WIDTH + ENTRIES_WIDTH;
 pub const ROW_HEIGHT: u32 = 24;
@@ -58,7 +58,7 @@ pub fn launch_slot(index: u32, free: impl Fn(usize) -> bool) -> Option<usize> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Hit {
+pub enum Hit {
     Button,
     Group(usize),
     Entry(usize),
@@ -104,6 +104,8 @@ pub struct Menu {
     captured_keys: [u64; 8],
     forwarded_keys: [u64; 8],
     pressed: Option<Hit>,
+    anchor: Option<Point>,
+    pending: Option<(usize, u64)>,
     tree: Tree,
     /// The selected entry's app is not installed: its row says so.
     pub notice: bool,
@@ -137,6 +139,8 @@ impl Menu {
             captured_keys: [0; 8],
             forwarded_keys: [0; 8],
             pressed: None,
+            anchor: None,
+            pending: None,
             tree: Tree::new(DEFAULT, power),
             notice: false,
             scroll: 0,
@@ -245,6 +249,7 @@ impl Menu {
     /// took the turn: it takes every turn while open, so nothing under it
     /// scrolls.
     pub fn wheel(&mut self, steps: i32, cursor: Point, button: Rect, output: Output) -> bool {
+        self.cancel_hover();
         if !self.visible {
             return false;
         }
@@ -290,7 +295,17 @@ impl Menu {
 
     /// Everything drawn in the open menu, to repaint on a change.
     #[cfg_attr(test, allow(dead_code))]
-    pub fn state(&self) -> (bool, Option<PowerAction>, usize, Option<usize>, bool, usize) {
+    pub fn state(
+        &self,
+    ) -> (
+        bool,
+        Option<PowerAction>,
+        usize,
+        Option<usize>,
+        bool,
+        usize,
+        Option<Hit>,
+    ) {
         (
             self.visible,
             self.confirm,
@@ -298,6 +313,7 @@ impl Menu {
             self.tree.row(),
             self.notice,
             self.scroll,
+            self.pressed,
         )
     }
 
@@ -406,6 +422,7 @@ impl Menu {
     }
 
     fn close(&mut self) {
+        self.cancel_hover();
         self.visible = false;
         self.confirm = None;
         self.pressed = None;
@@ -468,6 +485,7 @@ impl Menu {
     }
 
     pub fn key(&mut self, event: KeyEvent) -> (bool, Option<MenuAction>) {
+        self.cancel_hover();
         let super_bit = match event.scancode {
             LEFT_SUPER => 1,
             RIGHT_SUPER => 2,
@@ -551,6 +569,93 @@ impl Menu {
         (true, action)
     }
 
+    pub fn cancel_hover(&mut self) {
+        self.anchor = None;
+        self.pending = None;
+    }
+
+    pub fn hover_deadline(&self) -> Option<u64> {
+        self.pending.map(|(_, at)| at)
+    }
+
+    pub fn hover_due(&mut self, now: u64, button: Rect, output: Output) -> bool {
+        let Some((group, at)) = self.pending else {
+            return false;
+        };
+        if now < at {
+            return false;
+        }
+        self.cancel_hover();
+        if !self.visible || self.confirm.is_some() || self.pressed.is_some() {
+            return false;
+        }
+        self.tree.point_group(group);
+        self.notice = false;
+        self.fit(button, output);
+        true
+    }
+
+    /// The triangle runs from the last point in the active group to the
+    /// two ends of the entries divider. Cross products avoid division.
+    fn toward_entries(Point(ax, ay): Point, Point(x, y): Point, rect: Rect) -> bool {
+        let divider = rect.0 + GROUPS_WIDTH;
+        if x <= ax || x >= divider {
+            return false;
+        }
+        let dx = i64::from(x - ax);
+        let dy = i64::from(y) - i64::from(ay);
+        let projected = dy * i64::from(divider - ax);
+        let top = i64::from(rect.1) - i64::from(ay);
+        top * dx <= projected && projected <= (top + i64::from(rect.3)) * dx
+    }
+
+    pub fn motion(&mut self, point: Point, button: Rect, output: Output, now: u64, delay: u64) {
+        let rect = self.menu_rect(button, output);
+        if !self.visible
+            || self.confirm.is_some()
+            || self.pressed.is_some()
+            || rect.intersect(Rect(point.0, point.1, 1, 1)).is_none()
+        {
+            self.cancel_hover();
+            return;
+        }
+        let row = ((point.1 - rect.1) / ROW_HEIGHT) as usize;
+        if point.0 >= rect.0 + GROUPS_WIDTH {
+            self.cancel_hover();
+            let index = row + self.first_line(self.capacity(button, output));
+            if self.tree.row() != Some(index)
+                && matches!(self.tree.rows().get(index), Some(Row::Entry { .. }))
+            {
+                self.notice = false;
+                self.tree.point_row(index);
+            }
+        } else if row == self.tree.group() {
+            self.pending = None;
+            self.anchor = Some(point);
+        } else if row >= self.tree.groups().len() {
+            self.cancel_hover();
+        } else {
+            let crossing = self
+                .anchor
+                .is_some_and(|a| Self::toward_entries(a, point, rect));
+            // Continued diagonal travel renews the grace period. A stopped
+            // pointer still selects the new category after a bounded wait.
+            if crossing || self.pending.map(|p| p.0) != Some(row) {
+                let wait = if crossing {
+                    delay.saturating_mul(2)
+                } else {
+                    delay
+                };
+                self.pending = Some((row, now.saturating_add(wait)));
+            }
+        }
+    }
+
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn pressed(&self) -> Option<Hit> {
+        self.pressed
+    }
+
     pub fn button_state(&self, Point(x, y): Point, button: Rect) -> (bool, bool, bool) {
         let over = button.intersect(Rect(x, y, 1, 1)).is_some();
         (
@@ -567,6 +672,7 @@ impl Menu {
         output: Output,
         down: bool,
     ) -> (bool, Option<MenuAction>) {
+        self.cancel_hover();
         let result = self.pointer_at(cursor, button, output, down);
         self.fit(button, output);
         result
@@ -697,6 +803,63 @@ mod tests {
     /// A button floating near the bottom of the output.
     fn bottom_button(panel_y: u32) -> Rect {
         Rect(TASK, panel_y, TASK - 1, ROW_HEIGHT)
+    }
+
+    #[test]
+    fn hover_waits_but_clicks_and_keys_do_not() {
+        let mut menu = Menu::new(true);
+        menu.open();
+        let b = Menu::BUTTON;
+        let o = output(tall());
+        let Rect(x, y, ..) = menu.menu_rect(b, o);
+        let places = Point(x + 12, y + 36);
+        menu.motion(places, b, o, 0, 200);
+        assert_eq!(menu.hover_deadline(), Some(200));
+        assert!(!menu.hover_due(199, b, o));
+        assert_eq!(menu.tree.group(), 0);
+        assert!(menu.hover_due(200, b, o));
+        assert_eq!(menu.tree.group(), 1);
+        let settings = Point(x + 12, y + 60);
+        menu.motion(settings, b, o, 210, 200);
+        for down in [true, false] {
+            menu.pointer(settings, b, o, down);
+        }
+        assert_eq!(menu.tree.group(), 2);
+        assert_eq!(menu.hover_deadline(), None);
+        menu.motion(places, b, o, 220, 200);
+        menu.key(KeyEvent {
+            scancode: 0x150,
+            pressed: true,
+        });
+        assert_eq!(menu.tree.group(), 3);
+        assert!(!menu.hover_due(500, b, o));
+    }
+
+    #[test]
+    fn diagonal_crossing_preserves_the_list_and_hover_never_activates() {
+        let mut menu = Menu::default();
+        menu.open();
+        let b = Menu::BUTTON;
+        let o = output(tall());
+        let Rect(x, y, ..) = menu.menu_rect(b, o);
+        menu.motion(Point(x + 16, y + 12), b, o, 0, 200);
+        menu.motion(Point(x + 80, y + 36), b, o, 10, 200);
+        assert_eq!(menu.hover_deadline(), Some(410));
+        assert!(!menu.hover_due(211, b, o));
+        let row = terminal_row();
+        menu.motion(
+            Point(x + GROUPS_WIDTH + 4, y + row * ROW_HEIGHT + 8),
+            b,
+            o,
+            220,
+            200,
+        );
+        assert_eq!(menu.tree.row(), Some(row as usize));
+        assert!(menu.visible && !menu.hover_due(500, b, o));
+        assert_eq!(menu.tree.group(), 0);
+        menu.motion(Point(x + 16, y + 36), b, o, 501, 200);
+        menu.dismiss();
+        assert_eq!(menu.hover_deadline(), None);
     }
 
     #[test]

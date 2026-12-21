@@ -195,17 +195,7 @@ mod native {
                 let depth = row.min(h - 1 - row);
                 let inset = |border: u32| {
                     let r = radius.saturating_sub(border);
-                    let mut dx = 0;
-                    while dx < r
-                        && crate::window_style::coverage(
-                            r as i32,
-                            dx as i32,
-                            (depth - border) as i32,
-                        ) < 128
-                    {
-                        dx += 1;
-                    }
-                    border + dx
+                    border + crate::window_style::inset(r, depth - border)
                 };
                 let outer = inset(0);
                 let inner = if depth < edge {

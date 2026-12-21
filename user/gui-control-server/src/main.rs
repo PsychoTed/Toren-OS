@@ -563,6 +563,13 @@ mod target {
                             .iter()
                             .flatten()
                             .filter_map(|c| c.client.deadline())
+                            .chain(
+                                pixels
+                                    .managed
+                                    .as_ref()
+                                    .and_then(|m| m.menu.as_ref())
+                                    .and_then(Menu::hover_deadline),
+                            )
                             .chain(clock_deadline)
                             .chain(title_deadline)
                             .chain(indicator_deadline)
@@ -615,8 +622,12 @@ mod target {
                         .and_then(|m| m.menu.as_ref())
                         .map(Menu::state);
                     let mut menu_action = None;
+                    // Relative motion arrives one axis at a time. Evaluate
+                    // intent once per input batch, after both axes have moved.
+                    let mut menu_motion = false;
                     let mut pointer_changed = false;
                     let on_input = |event| {
+                        menu_motion = matches!(event, Update::PointerMove { .. });
                         match event {
                             Update::KeyChanged(key) => {
                                 #[cfg(feature = "test-glass")]
@@ -1017,6 +1028,18 @@ mod target {
                     if !trusted.get() {
                         // Focus, minimize and Alt+Tab all show in the dock.
                         pixels.sync_dock()?;
+                        if menu_motion
+                            && let Some(m) = pixels.managed.as_mut()
+                            && let Some(menu) = m.menu.as_mut().filter(|menu| menu.visible)
+                        {
+                            menu.motion(
+                                m.layout.cursor(),
+                                m.desktop.apps_rect(),
+                                m.desktop.output(),
+                                clock_get()?,
+                                super::theme::menu_delay_ns(),
+                            );
+                        }
                         if let Some(m) = pixels.managed.as_ref()
                             && button_before != m.button_state()
                         {
@@ -1190,6 +1213,20 @@ mod target {
                                 state,
                             )?;
                         }
+                    }
+                }
+                // Give clicks and keys priority over a simultaneous hover expiry.
+                if let Some(m) = pixels.managed.as_mut()
+                    && let Some(menu) = m.menu.as_mut()
+                    && menu.hover_deadline().is_some()
+                {
+                    let button = m.desktop.apps_rect();
+                    let output = m.desktop.output();
+                    if trusted.get() {
+                        menu.cancel_hover();
+                    } else if menu.hover_due(clock_get()?, button, output) {
+                        let rect = menu.menu_rect(button, output);
+                        pixels.repaint_managed(rect)?;
                     }
                 }
                 // Auto-hide (issue #491): refit maximized windows after the
@@ -2283,29 +2320,93 @@ mod target {
             rect: Rect,
         ) -> Result<(), Error> {
             use super::i18n::text;
+            use super::launcher::Hit;
             use super::launcher::{ENTRIES_WIDTH, GROUPS_WIDTH, Line, ROW_HEIGHT, SCROLLBAR_WIDTH};
-            let Rect(x, y, _, h) = rect;
+            let Rect(x, y, w, h) = rect;
             let colours = palette();
-            desktop.panel(display, rect, super::desktop::MENU, colours.surface_raised)?;
-            // A 1 px divider between the panes.
-            display.fill_rect(x + GROUPS_WIDTH - 1, y, 1, h, colours.surface)?;
+            let radius = u32::from(super::theme::style().corner_radius).min(h / 2);
+            let light = core::array::from_fn(|i| {
+                ((u16::from(colours.surface_raised[i]) * 3 + u16::from(colours.text_bright[i])) / 4)
+                    as u8
+            });
+            // Keep the unrounded centre a single glass blit.
+            for depth in 0..radius {
+                let inset = super::window_style::inset(radius, depth);
+                for line in [y + depth, y + h - 1 - depth] {
+                    desktop.panel(
+                        display,
+                        Rect(x + inset, line, w - 2 * inset, 1),
+                        super::desktop::MENU,
+                        colours.surface_raised,
+                    )?;
+                }
+            }
+            if h > 2 * radius {
+                desktop.panel(
+                    display,
+                    Rect(x, y + radius, w, h - 2 * radius),
+                    super::desktop::MENU,
+                    colours.surface_raised,
+                )?;
+            }
+            if h == 0 {
+                return Ok(());
+            }
+            let inset = super::window_style::inset(radius, 0);
+            display.fill_rect(x + inset, y, w - 2 * inset, 1, light)?;
+            display.fill_rect(x + GROUPS_WIDTH - 1, y + 4, 1, h - 8, light)?;
             let rows = h / ROW_HEIGHT;
             let row_y = |row: usize| y + row as u32 * ROW_HEIGHT;
-            let mark = |left: u32, row: usize| {
-                display.fill_rect(left + 3, row_y(row) + 4, 2, 16, colours.accent)
-            };
+            let mark =
+                |left: u32, row: usize, width: u32, hit: Hit, missing: bool| -> Result<(), Error> {
+                    let pressed = menu.pressed() == Some(hit);
+                    let fill = if pressed {
+                        colours.background
+                    } else {
+                        colours.surface
+                    };
+                    let r = radius.min(6);
+                    if !missing {
+                        for line in 0..20 {
+                            let pad = super::window_style::inset(r, line.min(19 - line));
+                            display.fill_rect(
+                                left + 4 + pad,
+                                row_y(row) + 2 + line,
+                                width - 8 - 2 * pad,
+                                1,
+                                fill,
+                            )?;
+                        }
+                    }
+                    display.fill_rect(
+                        left + 4,
+                        row_y(row) + 4,
+                        if pressed { 4 } else { 3 },
+                        16,
+                        colours.accent,
+                    )
+                };
             let (groups, selected) = menu.groups();
             for (row, label) in groups.enumerate().take(rows as usize) {
-                let colour = if row == selected {
-                    mark(x, row)?;
+                let colour = if row == selected || menu.pressed() == Some(Hit::Group(row)) {
+                    mark(x, row, GROUPS_WIDTH, Hit::Group(row), false)?;
+                    for dy in 0u32..7 {
+                        display.fill_rect(
+                            x + GROUPS_WIDTH - 12 - dy.abs_diff(3),
+                            row_y(row) + 8 + dy,
+                            2,
+                            1,
+                            colours.accent,
+                        )?;
+                    }
                     colours.text_bright
                 } else {
                     colours.text
                 };
                 display.text_in(
-                    x + 8,
+                    x + 12,
                     row_y(row) + 4,
-                    GROUPS_WIDTH - 12,
+                    GROUPS_WIDTH - 28,
                     text(label),
                     colour,
                 )?;
@@ -2325,14 +2426,20 @@ mod target {
             let first = menu.first_line(rows as usize);
             for (row, line) in menu.lines().skip(first).enumerate().take(rows as usize) {
                 let (label, colour) = match line {
-                    Line::Heading(label) => (label, colours.accent),
+                    Line::Heading(label) => {
+                        if row > 0 {
+                            display.fill_rect(left + 12, row_y(row), text_width - 12, 1, light)?;
+                        }
+                        (label, colours.accent)
+                    }
                     Line::Entry {
                         label,
                         selected,
                         missing,
                     } => {
-                        if selected {
-                            mark(left, row)?;
+                        let hit = Hit::Entry(first + row);
+                        if selected || menu.pressed() == Some(hit) {
+                            mark(left, row, ENTRIES_WIDTH - SCROLLBAR_WIDTH, hit, missing)?;
                         }
                         let colour = match (selected, missing) {
                             (_, true) => colours.menu_hint(),
@@ -2342,7 +2449,13 @@ mod target {
                         (label, colour)
                     }
                 };
-                display.text_in(left + 8, row_y(row) + 4, text_width, text(label), colour)?;
+                display.text_in(
+                    left + 12,
+                    row_y(row) + 4,
+                    text_width - 4,
+                    text(label),
+                    colour,
+                )?;
             }
             Ok(())
         }
