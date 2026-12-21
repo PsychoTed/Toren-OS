@@ -40,7 +40,9 @@ permissions:
 jobs:
   user:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # 13.5 minutes on main before ADR-0040; the Rhai engine (one codegen unit) builds in the
+    # host tests, the API reference check and every `make iso` below.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
       - run: rustup component add rustfmt clippy
