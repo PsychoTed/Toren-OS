@@ -1,7 +1,7 @@
 # ADR-0031: Desktop shell: top bar, dock, start tree, window style, glass look and workspaces
 
 - **Status:** Proposal
-- **Implementation:** Style keys are validated and saved. High Contrast disables glass in the resolved snapshot. Rendering of corner masks, shadows and wallpaper glass remains planned.
+- **Implementation:** Style keys are validated and saved. High Contrast disables glass in the resolved snapshot. Floating frames use scaled corner masks and optional nine-slice shadows. Wallpaper glass rendering remains planned.
 - **Type:** Architecture
 - **Date:** 2026-12-17
 
@@ -97,9 +97,12 @@ Fixed constraints from earlier decisions:
 
 - **Rounded corners:** radius `theme.corner_radius` (already bounded by ADR-0028). The compositor
   precomputes one antialiased quarter-circle alpha mask per radius and scale (at most 16x16 bytes) and
-  applies it to the four corners of each window. Cost per frame: four tiny masked blits per window.
+  applies it to the four corners of each floating frame. Each mask stores one Q8 boundary
+  per physical row (up to 128 bytes at 400%). A narrow lining keeps the inner arc outside
+  the rectangular client buffer. Tiled and maximized windows stay square and shadowless.
+  Fullscreen windows have no frame.
 - **The trust border stays complete:** it follows the rounded outline and can never be cut away by the
-  radius or covered by the client (ADR-0024). Corners on the SAK view and powerbox use a fixed radius.
+  radius or covered by the client (ADR-0024). SAK stays square. The powerbox uses an opaque fixed 8 px radius and a 3 px stroke with no shadow.
 - **Shadow:** a soft shadow drawn as a 9-slice from a precomputed alpha strip (a few KiB), never blurred
   per frame. Shadows can be turned off (`theme.window_shadow = false`).
 - **Scrollbars:** a toolkit widget (`gui/`), thin (4 px) over the content, widening to 10 px on hover,

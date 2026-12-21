@@ -38,6 +38,8 @@ mod tray;
 
 #[cfg(any(target_os = "none", test))]
 mod rect;
+#[cfg(any(target_os = "none", test))]
+mod window_style;
 
 #[cfg(any(target_os = "none", test))]
 mod scale;
@@ -2382,47 +2384,8 @@ mod target {
         launcher: bool,
     }
 
-    /// Width of the window border in logical pixels (GUI-098).
-    const BORDER: u32 = 1;
-    /// Width of the trust border around a trusted window (ADR-0024
-    /// section 4, ADR-0037): wider than `BORDER` and in the trusted accent,
-    /// outside the client's pixels where no app can draw.
-    const TRUST_BORDER: u32 = 3;
     /// Width of the trusted marker at the left of a trusted title bar.
     const TRUSTED_MARK: u32 = 6;
-
-    /// Draw a `thickness`-wide frame in `colour` around `window`: `BORDER`
-    /// in `surface_raised` like the focused title bar so it shows on the
-    /// plain background, which the apps' own backgrounds share, or
-    /// `TRUST_BORDER` in the trusted accent. Sides that would leave the
-    /// screen are skipped.
-    fn draw_border(
-        display: &Display,
-        output: Output,
-        window: Rect,
-        thickness: u32,
-        colour: [u8; 3],
-    ) -> Result<(), Error> {
-        let t = thickness;
-        let Rect(x, y, width, height) = window;
-        let left = x.saturating_sub(t);
-        let right = (x + width + t).min(output.width);
-        let top = y.saturating_sub(t);
-        let bottom = (y + height + t).min(output.height);
-        if y >= t {
-            display.fill_rect(left, top, right - left, t, colour)?;
-        }
-        if y + height + t <= output.height {
-            display.fill_rect(left, y + height, right - left, t, colour)?;
-        }
-        if x >= t {
-            display.fill_rect(left, top, t, bottom - top, colour)?;
-        }
-        if x + width + t <= output.width {
-            display.fill_rect(x + width, top, t, bottom - top, colour)?;
-        }
-        Ok(())
-    }
 
     impl NativePixels<'_> {
         fn repaint_pointer_damage(
@@ -2473,11 +2436,9 @@ mod target {
             else {
                 return Ok(());
             };
-            // Every window rect the callers damage also covers its border,
-            // up to TRUST_BORDER pixels outside it (compose_clipped clips to
-            // the screen).
+            // Include the previous frame and shadow even after a style change.
             let Rect(x, y, width, height) = damage;
-            let edge = BORDER.max(TRUST_BORDER);
+            let edge = super::window_style::DAMAGE_MARGIN;
             let damage = Rect(
                 x.saturating_sub(edge),
                 y.saturating_sub(edge),
@@ -2486,7 +2447,6 @@ mod target {
             );
             display.compose_clipped(damage, || {
                 managed.desktop.paint_background(display)?;
-                let output = display.output();
                 for slot in managed.layout.order() {
                     let Point(width, height) = managed.layout.extent(slot);
                     let title = managed.titles[slot]
@@ -2499,13 +2459,26 @@ mod target {
                         // pixels; full screen has none.
                         let trusted = managed.trusted & (1 << slot) != 0;
                         if bar != 0 {
-                            let (thickness, colour) = if trusted {
-                                (TRUST_BORDER, TRUSTED.accent)
-                            } else {
-                                (BORDER, palette().surface_raised)
-                            };
-                            let frame = Rect(x, y, width, bar + height);
-                            draw_border(display, output, frame, thickness, colour)?;
+                            let style = super::theme::style();
+                            let shape = super::window_style::Frame::new(
+                                style.corner_radius,
+                                style.window_shadow,
+                                trusted,
+                                managed.layout.state(slot) == WindowState::Normal,
+                                super::scale::percent(),
+                            );
+                            let selected = palette();
+                            let colours = decoration(trusted, &selected);
+                            display.window_frame(
+                                Rect(x, y, width, bar + height),
+                                shape,
+                                if trusted {
+                                    TRUSTED.accent
+                                } else {
+                                    colours.surface_raised
+                                },
+                                colours.surface,
+                            )?;
                         }
                         if bar != 0 && damage.intersect(Rect(x, y, width, TITLE)).is_some() {
                             let focused = managed.layout.focus() == Some(slot);
