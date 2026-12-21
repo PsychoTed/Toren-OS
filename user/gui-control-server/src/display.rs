@@ -363,6 +363,63 @@ impl Display {
         self.flush_if_unclipped();
     }
 
+    /// Blend only over the already composed lower layers, never scanout.
+    #[cfg(target_os = "none")]
+    pub fn window_frame(
+        &self,
+        window: Rect,
+        frame: crate::window_style::Frame,
+        border: [u8; 3],
+        lining: [u8; 3],
+    ) -> Result<(), Error> {
+        use crate::window_style::Ink;
+        let clip = self
+            .clip
+            .get()
+            .filter(|_| self.staging.get())
+            .ok_or(Error::InvalidArgument)?;
+        let border = self.encode_rgb(border);
+        let lining = self.encode_rgb(lining);
+        frame.paint(self.physical(window), clip, |x, y, ink| {
+            let pixel = match ink {
+                Ink::Lining => lining,
+                Ink::Border(255) => border,
+                Ink::Border(alpha) | Ink::Shadow(alpha) => {
+                    let address = COMPOSITE as usize
+                        + y as usize * self.staging_pitch.get()
+                        + x as usize * self.bytes_per_pixel;
+                    let mut old = [0u8; 4];
+                    // SAFETY: compose_clipped initialized the staging mapping. Frame
+                    // visits only the current physical clip. Copy exactly 3 or 4 bytes.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            core::ptr::without_provenance::<u8>(address),
+                            old.as_mut_ptr(),
+                            self.bytes_per_pixel,
+                        );
+                    }
+                    let old = u32::from_le_bytes(old);
+                    let target = if matches!(ink, Ink::Shadow(_)) {
+                        0
+                    } else {
+                        u32::from_le_bytes(border)
+                    };
+                    let a = u32::from(alpha);
+                    let mut mixed = 0;
+                    for (shift, bits) in self.channels {
+                        let mask = (1u32 << bits) - 1;
+                        let channel = |v: u32| (v >> shift) & mask;
+                        mixed |=
+                            ((channel(old) * (255 - a) + channel(target) * a + 127) / 255) << shift;
+                    }
+                    mixed.to_le_bytes()
+                }
+            };
+            self.write_pixel(x, y, &pixel);
+        });
+        Ok(())
+    }
+
     fn write_pixel(&self, x: u32, y: u32, pixel: &[u8; 4]) {
         let offset = x as usize * self.bytes_per_pixel;
         if self.staging.get() {

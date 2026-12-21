@@ -550,7 +550,7 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
         # window; the background on the last row that the terminal painted
         # the full negotiated height, independently of the title width.
         body = WINDOW_TOP + MANAGED_TITLE_HEIGHT
-        pixels_are([(right - 1, top, initial_title), (right, top, WINDOW_BORDER), (right + 1, top, background),
+        pixels_are([(right - 1, top, initial_title), (right, top, panel), (right + 3, top + 8, WINDOW_BORDER), (right + 12, top, background),
                     (16 + PROMPT_COL * 8, body + PROMPT_ROW * 16 + 15, bytes.fromhex("ffffff")),
                     (32, body + window_height - 1, background)])
     if resize:
@@ -655,7 +655,7 @@ def check_terminal_resize(monitor, pixels_are, move, button, width, height):
         # Before any command the cursor waits after the first prompt.
         cursor = [(x + PROMPT_COL * 8, y + MANAGED_TITLE_HEIGHT + PROMPT_ROW * 16 + 15, white)]
         pixels_are([(x + 1, y + 6, focused), (x + w - 1, y + 6, focused),
-                    (x + w, y + 6, WINDOW_BORDER), (x + w + 1, y + 6, background)] + (cursor if prompt else []))
+                    (x + w + 3, y + 6, WINDOW_BORDER), (x + w + 12, y + 6, background)] + (cursor if prompt else []))
 
     def drag(horizontal, vertical, dx, dy, expected, prompt=True):
         nonlocal frame
@@ -758,10 +758,28 @@ def check_terminal_states(monitor, pixels_are, type_keys, frame):
     pixels_are([(x + w - 1, y + 6, background), (dock, -31, background)])
     # After `clear` the prompt is on the output's top row and the start
     # button is gone: the content starts at (0, 0).
-    type_keys([*"clear", "ret"])
+    # The compositor can publish the background before the resized terminal
+    # has painted its cursor. Wait for the full underline, then for each echo.
+    def await_cursor(column):
+        deadline = time.monotonic() + 5
+        while True:
+            pitch, pixels = read_framebuffer(monitor)
+            for row in range(15, len(pixels) // (3 * pitch), 16):
+                offset = (row * pitch + column * 8) * 3
+                if pixels[offset:offset + 24] == white * 8:
+                    return
+            if time.monotonic() >= deadline:
+                raise ValueError(f"no fullscreen cursor at column {column}")
+            time.sleep(0.05)
+
+    await_cursor(PROMPT_COL)
+    for index, key in enumerate("clear", 1):
+        type_keys([key])
+        await_cursor(PROMPT_COL + index)
+    type_keys(["ret"])
     pixels_are([(PROMPT_COL * 8, 15, white), (apps, 30, background)])
     chord("f11")
-    pixels_are([(x + 1, y + 6, focused), (x + w - 1, y + 6, focused), (x + w, y + 6, WINDOW_BORDER), (x + w + 1, y + 6, background),
+    pixels_are([(x + 1, y + 6, focused), (x + w - 1, y + 6, focused), (x + w + 3, y + 6, WINDOW_BORDER), (x + w + 12, y + 6, background),
                 (apps, 9, focused)])
     print("Terminal: F11 filled the output and restored the window")
 
@@ -774,7 +792,7 @@ def check_terminal_states(monitor, pixels_are, type_keys, frame):
                 (half + 1, title, background)])
     # The other side restores the normal window; again tiles it there.
     chord("meta_l", "right")
-    pixels_are([(x + 1, y + 6, focused), (x + w, y + 6, WINDOW_BORDER), (x + w + 1, y + 6, background), (1, title, background)])
+    pixels_are([(x + 1, y + 6, focused), (x + w + 3, y + 6, WINDOW_BORDER), (x + w + 12, y + 6, background), (1, title, background)])
     chord("meta_l", "right")
     right = width - half
     pixels_are([(right - 2, title, background), (right - 1, title, WINDOW_BORDER), (right + 1, title, focused),
@@ -1160,6 +1178,73 @@ def check_settings(monitor, scenario, screenshots=None):
             qmp(monitor, "screendump", {"filename": str(path), "format": "png"})
         pointer_move(monitor, -x, -y)
 
+    def check_frame(pixel, width, height, name, shadow=True):
+        colours = THEMES[name]
+        bg, rim = colours["background"], colours["raised"]
+        w, h = launch_extent(width, height)
+        right, bottom = 16 + w, WINDOW_TOP + MANAGED_TITLE_HEIGHT + h
+        def shade(alpha):
+            return bytes((c * (255 - alpha) + 127) // 255 for c in bg) if shadow else bg
+        # The 8 px arc encloses a 3 px lining and a 1 px outer stroke.
+        for x, dx in ((12, 1), (right + 3, -1)):
+            for y, dy in ((WINDOW_TOP - 4, 1), (bottom + 3, -1)):
+                for u, v, expected in ((0, 0, shade(46)), (1, 1, shade(59)), (8, 0, rim),
+                                       (4, 1, rim), (1, 4, rim), (0, 8, rim)):
+                    at = x + dx * u, y + dy * v
+                    if pixel(*at) != expected:
+                        raise ValueError(f"{name} frame {at}: {pixel(*at).hex()} != {expected.hex()}")
+                if pixel(x + 2 * dx, y + 2 * dy) in (bg, rim):
+                    raise ValueError(f"{name} missing antialiasing at {x},{y}")
+        for offset, alpha in ((4, 72), (8, 23), (12, 0)):
+            expected = shade(alpha)
+            if pixel(right + offset, WINDOW_TOP + 10) != expected:
+                raise ValueError(f"{name} shadow at offset {offset}")
+
+    def check_square():
+        # Switch both settings live. Old shadow and corner damage must disappear.
+        for key, value in (("window_shadow", "false"), ("corner_radius", "0")):
+            first, second = key.split("_")
+            type_keys([*"settings", "spc", *"set", "spc", *"theme", "dot", *first])
+            qmp(monitor, "send-key", {
+                "keys": [{"type": "qcode", "data": code} for code in ("shift", "minus")],
+                "hold-time": 30,
+            })
+            time.sleep(0.1)
+            type_keys([*second, "spc", *value, "ret"])
+            if key == "window_shadow":
+                deadline = time.monotonic() + 5
+                while True:
+                    width, pixels = read_framebuffer(monitor)
+                    def sample(x, y):
+                        i = (width * y + x) * 3
+                        return pixels[i:i + 3]
+                    # Scanout can catch a partial publication. Require every
+                    # corner and every strip to agree in the same capture.
+                    try:
+                        check_frame(sample, width, len(pixels) // (3 * width), "day", shadow=False)
+                    except ValueError:
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.1)
+                        continue
+                    break
+        deadline = time.monotonic() + 5
+        while True:
+            width, pixels = read_framebuffer(monitor)
+            def pixel(x, y):
+                i = (width * y + x) * 3
+                return pixels[i:i + 3]
+            if (pixel(15, WINDOW_TOP - 1) == THEMES["day"]["raised"]
+                    and all(pixel(x, WINDOW_TOP + 10) == THEMES["day"]["background"]
+                            for x in range(4, 15))):
+                if screenshots:
+                    path = Path(screenshots).resolve() / "day-square.png"
+                    qmp(monitor, "screendump", {"filename": str(path), "format": "png"})
+                return
+            if time.monotonic() >= deadline:
+                raise ValueError("radius zero or shadow off left stale pixels")
+            time.sleep(0.1)
+
     def await_theme(name):
         colours = THEMES[name]
         deadline = time.monotonic() + 8
@@ -1186,6 +1271,7 @@ def check_settings(monitor, scenario, screenshots=None):
                     ):
                         if pixel(x, y) != colours[role]:
                             raise ValueError(f"{name} {role} at {x},{y}: {pixel(x, y).hex()}")
+                check_frame(pixel, width, height, name)
                 capture(name)
                 if scenario == "save":
                     check_pointer(name)
@@ -1264,6 +1350,7 @@ def check_settings(monitor, scenario, screenshots=None):
         type_keys([*"theme", "spc", *"set", "spc", *"day", "ret"])
         await_theme("day")
         check_accent("155e75", "day-restored")
+        check_square()
         # The fixed trusted view must still fill every pixel under Day.
         check_power_controls(monitor, "sak-off", "day")
 

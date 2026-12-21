@@ -36,9 +36,26 @@ preferences. Use `settings list` to see the stored values.
 
 The [settings table](../user/README.md#desktop-settings-service) gives the complete style ranges.
 For example, `settings set theme.glass.surfaces ["dock","menu"]` selects two surfaces.
-Use no spaces in the list at the shell. Corner radius, shadow and wallpaper glass are stored
-for the upcoming renderer. They have no visible effect yet. High Contrast always resolves
-glass to off while retaining the stored preference.
+Use no spaces in the list at the shell.
+
+### Window shape
+
+Floating windows start with an 8 px corner radius and a soft shadow. Both settings
+apply immediately. Try square corners and no shadow, then restore the defaults.
+
+```text
+settings set theme.corner_radius=0 theme.window_shadow=false
+settings reset theme.corner_radius
+settings reset theme.window_shadow
+```
+
+The radius is in logical pixels (0–16). The rounded frame surrounds the rectangular
+app content, so nothing is cropped. Maximized and tiled windows have straight edges
+and no shadow. Full screen has no frame. The trusted file picker has a fixed outline
+and no shadow. Secure attention stays square and opaque.
+
+Wallpaper glass preferences are saved for the upcoming renderer. High Contrast
+always resolves glass to off while retaining the stored preference.
 
 Ordinary window titles follow the selected colours. The pointer and resize grips use
 a bright text core and a one-pixel background outline. Missing apps use a

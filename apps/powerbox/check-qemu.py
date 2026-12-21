@@ -67,6 +67,37 @@ def focused(transcript):
     return None
 
 
+def check_trust_border(monitor):
+    """Locate the long horizontal strokes independently of the dialog position."""
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "dialog.ppm"
+        calc.qmp(monitor, "screendump", {"filename": str(path), "format": "ppm"})
+        magic, size, maximum, data = path.read_bytes().split(b"\n", 3)
+    width, height = map(int, size.split())
+    if magic != b"P6" or maximum != b"255" or len(data) != width * height * 3:
+        raise ValueError("invalid dialog screenshot")
+    marker = bytes.fromhex("56c8e8")
+    rows = [data[i:i + 3 * width] for i in range(0, len(data), 3 * width)]
+    lines = [i for i, row in enumerate(rows) if marker * 128 in row]
+    if not lines:
+        raise ValueError("no horizontal trust border")
+    top, bottom = lines[0], lines[-1]
+    middle = rows[(top + bottom) // 2]
+    left = middle.find(marker * 3) // 3
+    right = middle.rfind(marker * 3) // 3 + 2
+    if left < 0 or right - left < 128 or bottom - top < 128:
+        raise ValueError("missing vertical trust border")
+    for x, dx in ((left, 1), (right, -1)):
+        for y, dy in ((top, 1), (bottom, -1)):
+            # An opaque three-pixel arc, with the extreme corner left uncovered.
+            for u, v in ((0, 0), (0, 8), (1, 5), (2, 3), (3, 2), (5, 1), (8, 0)):
+                col = (x + dx * u) * 3
+                actual = rows[y + dy * v][col:col + 3]
+                if (actual == marker) != bool(u or v):
+                    raise ValueError(f"trust border at {x},{y} offset {u},{v}: {actual.hex()}")
+    print("Powerbox: all four trust arcs have the fixed marker colour")
+
+
 def check(args, monitor):
     import subprocess
     with subprocess.Popen(
@@ -99,8 +130,9 @@ def check(args, monitor):
             if ("Label", "/user") not in nodes:
                 raise ValueError(f"dialog not in /user: {nodes}")
             print("Powerbox: the dialog lists /user (Documents/, notes.txt)")
+            guest.wait(lambda t: b"powerbox: ready" in t)
+            check_trust_border(monitor)
             if args.screenshot:
-                guest.wait(lambda t: b"powerbox: ready" in t)
                 calc.qmp(monitor, "screendump", {"filename": os.path.abspath(args.screenshot),
                                                  "format": "png"})
 

@@ -28,6 +28,10 @@ static NOTIFY: AtomicU32 = AtomicU32::new(0);
 static REVISION: AtomicU64 = AtomicU64::new(0);
 static LANGUAGE_CHANGED: AtomicBool = AtomicBool::new(false);
 
+pub fn style() -> toren_settings::Style {
+    SELECTED.read().style()
+}
+
 /// The palette of the selected theme.
 pub fn palette() -> Palette {
     SELECTED.read().palette()
