@@ -3,7 +3,7 @@
 - **Status:** Proposal
 - **Type:** Architecture
 - **Supplements:** [ADR-0017](0017-personalities-and-abi-preparations.md), [ADR-0022](0022-driver-strategy.md), [ADR-0026](0026-user-space-driver-abi.md), [ADR-0027](0027-app-sandboxing-policy.md), [ADR-0029](0029-app-facing-rust-api.md)
-- **Date:** 2026-12-18
+- **Date:** 2026-12-18 (amended 2026-12-21: section 5)
 
 ## Context
 
@@ -126,12 +126,31 @@ program gets no network capability unless its box grants one, and its sockets go
 `net-service` policy as native programs. A Linux browser run later through the personality gets the
 same per-site limits only if it is run under the broker; otherwise it is one box with the box's grants.
 
+### 5. No network or TLS code in the kernel, ever
+
+This is a standing rule, not a performance trade-off waiting for measurements:
+
+* The kernel never parses packets and never runs TCP/IP, DNS or TLS, including TLS record processing
+  offloaded from user mode (Linux kTLS style) or any similar in-kernel network or crypto offload, even
+  where it would be faster. ADR-0017 requirement 9 (measure before moving into the kernel) does not
+  open this path.
+* A faster path, if one is ever needed, is found in user mode: shared frame rings, batching, or NIC
+  checksum or segmentation offload driven by the user-mode driver through its ADR-0026 capabilities.
+* NIC drivers stay user-mode drivers under [ADR-0026](0026-user-space-driver-abi.md). A compromised
+  NIC driver, `net-service` or program holds only the capabilities it was given; it does not gain
+  kernel privileges or other programs' capabilities. This limits what a bug can reach; it does not
+  make the stack bug-free.
+
+Reason: [CVE-2026-145930 "Dirty Wrap"](https://openwall.com/lists/oss-security/2026/12/16/3)
+(December 2026), a flaw in the Linux kernel's kTLS code that lets an unprivileged local user become
+root. Network and TLS parsing is hostile-input code; in ring 0 one bug in it is a whole-system bug.
+
 ## Not chosen
 
 * **Porting Chromium:** GN/Ninja, a large C++ codebase and hundreds of Linux interfaces; the work is
   out of proportion for a small team and gives a browser that does not use the capability model.
-* **TCP/IP in the kernel:** more attack surface in ring 0 for no proven gain. Moving hot paths into the
-  kernel needs measurements first (ADR-0017 requirement 9).
+* **TCP/IP, DNS or TLS in the kernel (including kTLS-style offload):** more attack surface in ring 0;
+  ruled out permanently by section 5.
 * **TLS termination in `net-service`:** the service would see every user's plaintext.
 
 ## Consequences
