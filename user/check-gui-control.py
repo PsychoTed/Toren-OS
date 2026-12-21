@@ -251,7 +251,7 @@ def check_desktop_panel(monitor, wallpaper=False):
             return None
         # Each component is its own panel on the background.
         x, y, w, _ = clock_rect(width)
-        if pixels[(y * width + x) * 3:(y * width + x) * 3 + 3] != bytes.fromhex("1c2430"):
+        if pixels[(y * width + x + 8) * 3:(y * width + x + 8) * 3 + 3] != bytes.fromhex("1c2430"):
             return None
         between = ((y * width + x - 4) * 3)
         if not wallpaper and pixels[between:between + 3] != bytes.fromhex("10141c"):
@@ -819,7 +819,7 @@ def check_autohide(monitor, pixels_are, type_keys, move_to, frame):
     height = len(pixels) // (width * 3)
     x, y, w, _ = frame
     apps = APPS_RECT[0] + 1
-    clock = clock_rect(width)[0] + 1
+    clock = clock_rect(width)[0] + 8
     dock = dock_x(width) + 10
     middle = (width // 2, height // 2)
 
@@ -952,10 +952,10 @@ def check_clock_layout(monitor, move_clock):
             start = (y * pitch + x) * 3
             return frame[start:start + 3]
         right, bottom = left + CLOCK_WIDTH - 1, top + 23
-        if (pixel(left, top) == panel and pixel(right, bottom) == panel
+        if (pixel(left + 8, top) == panel and pixel(right - 8, bottom) == panel
                 and all(pixel(x, y) == background for x, y in (
                     (left - 1, top), (right + 1, top), (left, top - 1), (right, bottom + 1)))
-                and pixel(clock_rect(width)[0] + 1, 9) == background):
+                and pixel(clock_rect(width)[0] + 8, 9) == background):
             print(f"Floating clock: dropped at ({left}, {top}); its default spot is empty")
             return
         time.sleep(0.05)
@@ -1268,9 +1268,9 @@ def check_settings(monitor, scenario, screenshots=None):
                 if scenario == "save":  # A fresh disk with default component positions.
                     for x, y, role in (
                         (12, 20, "raised"),
-                        (tray_rect(width)[0] - 8 - 114, 9, "surface"),
-                        (tray_rect(width)[0], 9, "surface"),
-                        (clock_rect(width)[0], 9, "surface"),
+                        (tray_rect(width)[0] - 8 - 114 + 8, 9, "surface"),
+                        (tray_rect(width)[0] + 8, 9, "surface"),
+                        (clock_rect(width)[0] + 8, 9, "surface"),
                         (dock_x(width) + 10, height - 31, "raised"),
                     ):
                         if pixel(x, y) != colours[role]:
@@ -1398,8 +1398,8 @@ def check_glass_pixels(width, name, on, off, opened, plain):
     expected = name != "high-contrast"
     for frame, solid, x, y, role in (
         (on, off, 12, 20, "raised"),
-        (on, off, width - 10, 9, "surface"),
-        (on, off, tray_rect(width)[0], 9, "surface"),
+        (on, off, width - 16, 9, "surface"),
+        (on, off, tray_rect(width)[0] + 8, 9, "surface"),
         (on, off, tray_rect(width)[0] - 12, 9, "surface"),
         (on, off, dock_x(width) + 10, height - 30, "raised"),
         (opened, plain, 32, 37, "raised"),
@@ -1425,6 +1425,8 @@ def check_glass_pixels(width, name, on, off, opened, plain):
     left, top, _, h = tray_rect(width)
     dim = bytes.fromhex({"night": "6b7280", "day": "4b5563", "high-contrast": "e0e0e0"}[name])
     for frame in (on, off):
+        if any(pixel(frame, left - 8 - 57, y) != dim for y in range(top + 7, top + 17)):
+            raise ValueError(f"{name} missing CPU/RAM divider")
         for slot in range(4):
             x = left + 8 + slot * 24
             inks = {pixel(frame, i, j) for i in range(x, x + 16) for j in range(top + 4, top + h - 4)}
@@ -1436,9 +1438,9 @@ def check_glass_pixels(width, name, on, off, opened, plain):
         if pixel(frame, 20, WINDOW_TOP + 1) != theme["raised"]:
             raise ValueError(f"{name} unexpected glass on default title")
     if width == 1280 and height == 800:
-        golden = {"night": "1b242f1f283519202a192029", "day": "babdbfbec1c6cfcfcfcfcfcf",
+        golden = {"night": "1b242f1f283519202a192029", "day": "babdbfbec2c7cfcfcfcfcfcf",
                   "high-contrast": "00205c00000000205c00205c"}
-        region = pixel(on, 12, 20) + pixel(on, width - 10, 9) + pixel(opened, 32, 37) + pixel(opened, 50, 37)
+        region = pixel(on, 12, 20) + pixel(on, width - 16, 9) + pixel(opened, 32, 37) + pixel(opened, 50, 37)
         if region.hex() != golden[name]:
             raise ValueError(f"{name} glass golden {region.hex()}")
     print(f"Glass: {name} mode, title, surface samples and contrast passed")

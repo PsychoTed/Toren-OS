@@ -32,20 +32,17 @@ const ROW: u32 = 24;
 /// Space between components in the default row, and from the edges.
 #[cfg(target_os = "none")]
 const GAP: u32 = 8;
-/// "hh:mm:ss RTC" in the 7-pixel monospace raster, plus 4 px before and
-/// 8 px after it.
+/// "hh:mm:ss RTC" in the 7-pixel monospace raster, plus 6 px on each side.
 #[cfg(target_os = "none")]
-const CLOCK_WIDTH: u32 = 4 + 12 * 7 + 8;
+const CLOCK_WIDTH: u32 = 6 + 12 * 7 + 6;
 /// Usage has no data source yet (the compositor holds no system-statistics
 /// capability), so it shows placeholders.
-#[cfg(target_os = "none")]
-const USAGE_LABEL: &str = "CPU --  RAM --";
 #[cfg(target_os = "none")]
 const USAGE_WIDTH: u32 = 8 + 14 * 7 + 8;
 
 #[cfg(target_os = "none")]
 mod native {
-    use super::{CLOCK_WIDTH, GAP, ROW, SECOND, USAGE_LABEL, USAGE_WIDTH, clock_label, next_tick};
+    use super::{CLOCK_WIDTH, GAP, ROW, SECOND, USAGE_WIDTH, clock_label, next_tick};
     use crate::autohide::{self, AutoHide, Edge};
     use crate::components::{Component, Output, Release, TRUST_MARGIN};
     use crate::desktop_settings::{Layout, Writer};
@@ -514,11 +511,31 @@ mod native {
             (consumed, clicked)
         }
 
+        // A shared profile for three independently positioned panels.
+        // Leave the central 16 rows full-width for incremental clock updates.
+        fn status_panel(&self, display: &Display, Rect(x, y, w, h): Rect) -> Result<(), Error> {
+            let r = u32::from(crate::theme::style().corner_radius).min(6);
+            let surface = palette().surface;
+            for depth in 0..4 {
+                let pad = crate::window_style::inset(r, depth);
+                for row in [y + depth, y + h - 1 - depth] {
+                    self.panel(
+                        display,
+                        Rect(x + pad, row, w - 2 * pad, 1),
+                        super::TOP,
+                        surface,
+                    )?;
+                }
+            }
+            self.panel(display, Rect(x, y + 4, w, h - 8), super::TOP, surface)?;
+            Ok(())
+        }
+
         /// Tray, usage and clock: drawn by the compositor in every mode.
         pub fn paint_widgets(&self, display: &Display) -> Result<(), Error> {
             if self.shown(Id::Tray) {
                 let Rect(x, y, w, h) = self.rect(Id::Tray);
-                self.panel(display, Rect(x, y, w, h), super::TOP, palette().surface)?;
+                self.status_panel(display, Rect(x, y, w, h))?;
                 let p = palette();
                 let ink = if toren_settings::meets_contrast(p.text_dim, p.surface, 30) {
                     p.text_dim
@@ -536,12 +553,16 @@ mod native {
             }
             if self.shown(Id::Usage) {
                 let Rect(x, y, w, h) = self.rect(Id::Usage);
-                self.panel(display, Rect(x, y, w, h), super::TOP, palette().surface)?;
-                display.desktop_text(x + 8, y + 4, w - 8, USAGE_LABEL)?;
+                self.status_panel(display, Rect(x, y, w, h))?;
+                // Each half has room for six 11px glyphs at 150% scale.
+                let half = w / 2;
+                display.desktop_text(x + 8, y + 4, half - 8, "CPU --")?;
+                display.desktop_text(x + half + 7, y + 4, half - 7, "RAM --")?;
+                display.fill_rect(x + w / 2, y + 7, 1, 10, palette().text_dim)?;
             }
             if self.clock_look == Look::Panel && self.shown(Id::Clock) {
                 let Rect(x, y, w, h) = self.clock_rect();
-                self.panel(display, Rect(x, y, w, h), super::TOP, palette().surface)?;
+                self.status_panel(display, Rect(x, y, w, h))?;
             }
             Ok(())
         }
@@ -674,7 +695,7 @@ mod native {
                 super::TOP,
                 palette().surface,
             )?;
-            display.desktop_text(x + 4, y + 4, width - 4, text)
+            display.desktop_text(x + 6, y + 4, width - 6, text)
         }
 
         pub fn refresh_clock(&mut self, now: u64) -> (u64, bool) {
