@@ -201,7 +201,7 @@ error          = "#FF6B6B"
 
 [shape]
 corner_radius = 8             # px, 0 to 16
-panel_height  = 32            # reserved, reported as unused
+panel_height  = 32            # 24–64 logical px, clamped and reported as unused
 window_shadow = true
 
 [glass]

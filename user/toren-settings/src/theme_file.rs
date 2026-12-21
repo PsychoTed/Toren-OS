@@ -74,8 +74,8 @@ pub enum ThemeResult {
 pub struct ThemeReport {
     pub result: ThemeResult,
     pub line: u32,
-    /// Resulting corner radius and glass opacity, when clamped.
-    pub clamped: [Option<u8>; 2],
+    /// Resulting corner radius, glass opacity and reserved panel height, when clamped.
+    pub clamped: [Option<u8>; 3],
     pub failed: u32,
     pub unused: u8,
 }
@@ -90,7 +90,7 @@ impl ThemeReport {
         Self {
             result,
             line: 0,
-            clamped: [None; 2],
+            clamped: [None; 3],
             failed: 0,
             unused: 0,
         }
@@ -98,14 +98,21 @@ impl ThemeReport {
     pub fn write(self, buf: &mut [u8; BUFFER]) -> Result<usize, Error> {
         buf[16] = self.result as u8;
         buf[17..21].copy_from_slice(&self.line.to_le_bytes());
-        buf[21..23].copy_from_slice(&self.clamped.map(|v| v.unwrap_or(255)));
+        buf[21] = self.clamped[0].unwrap_or(255);
+        buf[22] = self.clamped[1].unwrap_or(255);
         buf[23..27].copy_from_slice(&self.failed.to_le_bytes());
         buf[27] = self.unused;
-        header(buf, 10, 12)
+        // Keep ordinary replies byte-compatible with the original report.
+        if let Some(height) = self.clamped[2] {
+            buf[28] = height;
+            header(buf, 10, 13)
+        } else {
+            header(buf, 10, 12)
+        }
     }
     fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let p = packet(bytes)?;
-        if p.op != 10 || p.payload.len() != 12 {
+        if p.op != 10 || !matches!(p.payload.len(), 12 | 13) {
             return Err(Error::InvalidArgument);
         }
         let b = p.payload;
@@ -118,7 +125,8 @@ impl ThemeReport {
         Result::Ok(Self {
             result,
             line: u32::from_le_bytes(b[1..5].try_into().unwrap()),
-            clamped: [b[5], b[6]].map(|v| (v != 255).then_some(v)),
+            clamped: [b[5], b[6], b.get(12).copied().unwrap_or(255)]
+                .map(|v| (v != 255).then_some(v)),
             unused: b[11],
             failed: u32::from_le_bytes(b[7..11].try_into().unwrap()),
         })
@@ -294,7 +302,7 @@ mod tests {
             failed: 1,
             unused: 3,
             line: 3,
-            clamped: [Some(0), None],
+            clamped: [Some(0), None, Some(64)],
         };
         let n = r.write(&mut bytes).unwrap();
         assert_eq!(ThemeReport::decode(&bytes[..n]), Ok(r));

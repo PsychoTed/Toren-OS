@@ -107,17 +107,16 @@ impl Shell {
                 out!(self, "{} {section}.{key}\n", self.t(Msg::ThemeUnused));
             }
         }
-        for (key, value) in [Key::CornerRadius, Key::GlassOpacity]
-            .into_iter()
-            .zip(report.clamped)
+        for (key, value) in [
+            Key::CornerRadius.name(),
+            Key::GlassOpacity.name(),
+            "shape.panel_height",
+        ]
+        .into_iter()
+        .zip(report.clamped)
         {
             if let Some(value) = value {
-                out!(
-                    self,
-                    "{} {} = {value}\n",
-                    self.t(Msg::ThemeClamped),
-                    key.name()
-                );
+                out!(self, "{} {} = {value}\n", self.t(Msg::ThemeClamped), key);
             }
         }
         for (fg, bg) in report.failures() {

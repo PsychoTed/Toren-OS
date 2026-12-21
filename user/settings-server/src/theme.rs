@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Bounded, allocation-free theme documents. No paths or other settings.
+#![forbid(unsafe_code)]
+
 use crate::document::{MAX_FILE, Output};
 use core::fmt::Write;
 use toren_settings::{
@@ -134,7 +136,11 @@ fn parse(id: ThemeId, bytes: &[u8], report: &mut ThemeReport) -> Option<Values> 
             }
             match name {
                 "panel_height" => {
-                    integer(raw)?;
+                    let n = integer(raw)?;
+                    let height = n.clamp(24, 64);
+                    if n != height {
+                        report.clamped[2] = Some(height as u8);
+                    }
                 }
                 "kind" => {
                     if !matches!(string(raw)?, "solid" | "gradient") {
@@ -243,7 +249,7 @@ mod tests {
         let (r, v) = check(id(), text.as_bytes());
         assert!(v.is_none());
         assert_eq!(r.result, ThemeResult::Contrast);
-        assert_eq!(r.clamped, [Some(0), Some(90)]);
+        assert_eq!(r.clamped, [Some(0), Some(90), None]);
         assert!(r.failures().count() >= 3);
         assert_eq!(
             check(
@@ -255,6 +261,29 @@ mod tests {
             ThemeResult::Reserved
         );
     }
+    #[test]
+    fn panel_height_is_bounded_even_while_reserved() {
+        for (height, expected) in [
+            (i64::MIN, Some(24)),
+            (23, Some(24)),
+            (24, None),
+            (64, None),
+            (65, Some(64)),
+            (i64::MAX, Some(64)),
+        ] {
+            let input = format!("{HEAD}[shape]\npanel_height={height}");
+            let (r, values) = check(id(), input.as_bytes());
+            assert_eq!(values, Some(defaults()));
+            assert_eq!(r.unused, 1);
+            assert_eq!(r.clamped, [None, None, expected]);
+        }
+        let overflow = format!("{HEAD}[shape]\npanel_height=9223372036854775808");
+        assert_eq!(
+            check(id(), overflow.as_bytes()).0.result,
+            ThemeResult::Invalid
+        );
+    }
+
     #[test]
     fn reserved_fields_are_reported_but_cannot_change_settings() {
         let text = format!(
