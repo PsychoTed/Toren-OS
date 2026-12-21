@@ -1379,7 +1379,7 @@ def check_glass_pixels(width, name, on, off, opened, plain):
         (on, off, width - 10, 9, "surface"),
         (on, off, tray_rect(width)[0], 9, "surface"),
         (on, off, tray_rect(width)[0] - 12, 9, "surface"),
-        (on, off, dock_x(width) + DOCK_ENTRY - 1, height - 31, "raised"),
+        (on, off, dock_x(width) + DOCK_ENTRY - 1, height - 30, "raised"),
         (opened, plain, 9, 37, "raised"),
     ):
         actual, opaque = pixel(frame, x, y), pixel(solid, x, y)
@@ -1388,7 +1388,29 @@ def check_glass_pixels(width, name, on, off, opened, plain):
         fg, bg = luminance(theme["text"]), luminance(actual)
         if max(fg, bg) / min(fg, bg) < (4.5 if expected else 7):
             raise ValueError(f"{name} insufficient text contrast at {x},{y}")
+    def graphical(ink, background, label):
+        a, b = luminance(ink), luminance(background)
+        if max(a, b) / min(a, b) < 3:
+            raise ValueError(f"{name} {label} below 3:1")
+
+    graphical(pixel(opened, 8, 20), pixel(opened, 10, 20), "start outline")
+    if expected:
+        x = dock_x(width) + 6
+        marker = pixel(on, x, height - 32)
+        if marker != pixel(opened, 8, 20) or marker != pixel(on, x, height - 31):
+            raise ValueError(f"{name} missing two-row dock focus marker")
+        graphical(marker, pixel(on, x, height - 30), "dock focus")
+    left, top, _, h = tray_rect(width)
+    dim = bytes.fromhex({"night": "6b7280", "day": "4b5563", "high-contrast": "e0e0e0"}[name])
     for frame in (on, off):
+        for slot in range(4):
+            x = left + 8 + slot * 24
+            inks = {pixel(frame, i, j) for i in range(x, x + 16) for j in range(top + 4, top + h - 4)}
+            visible = inks.intersection((dim, theme["text"]))
+            if not visible:
+                raise ValueError(f"{name} tray icon {slot} missing")
+            for ink in visible:
+                graphical(ink, pixel(frame, x, top + 1), "tray icon")
         if pixel(frame, 20, WINDOW_TOP + 1) != theme["raised"]:
             raise ValueError(f"{name} unexpected glass on default title")
     if width == 1280 and height == 800:
@@ -1476,6 +1498,10 @@ def check_glass(monitor, folder):
     j = (20 * width + 12) * 3
     if title[i:i + 3] == THEMES["night"]["raised"] or title[j:j + 3] != THEMES["night"]["raised"]:
         raise ValueError("titlebar opt-in or surface mask failed")
+    for row in (22, 23):
+        pos = ((WINDOW_TOP + row) * width + 20) * 3
+        if title[pos:pos + 3] != bytes.fromhex("56c8e8"):
+            raise ValueError("glass title lost its focus stripe")
     command("settings set theme.glass.strength strong")
     _, strong = capture("titlebars-strong")
     span = slice(i, i + 180 * 3)

@@ -158,15 +158,16 @@ mod native {
             rect: Rect,
             layer: u8,
             solid: [u8; 3],
-        ) -> Result<(), Error> {
+        ) -> Result<bool, Error> {
             #[cfg(feature = "bundled-wallpaper")]
             if self.wallpaper.paint_glass(display, rect, layer)? {
-                return Ok(());
+                return Ok(true);
             }
             #[cfg(not(feature = "bundled-wallpaper"))]
             let _ = layer;
             let Rect(x, y, w, h) = rect;
-            display.fill_rect(x, y, w, h, solid)
+            display.fill_rect(x, y, w, h, solid)?;
+            Ok(false)
         }
 
         pub fn start_button(
@@ -512,10 +513,18 @@ mod native {
             if self.shown(Id::Tray) {
                 let Rect(x, y, w, h) = self.rect(Id::Tray);
                 self.panel(display, Rect(x, y, w, h), super::TOP, palette().surface)?;
+                let p = palette();
+                let ink = if toren_settings::meets_contrast(p.text_dim, p.surface, 30) {
+                    p.text_dim
+                } else {
+                    p.text
+                };
+                #[cfg(feature = "bundled-wallpaper")]
+                let ink = self.wallpaper.tray_ink().unwrap_or(ink);
                 for (index, item) in tray::ITEMS.iter().enumerate() {
                     if let Some(Rect(ix, iy, ..)) = tray::rect(index, x, y) {
                         // Tray icons whose status service does not exist yet (ADR-0031 s3).
-                        display.shape_icon(ix, iy, item.shape(), palette().text_dim);
+                        display.shape_icon(ix, iy, item.shape(), ink);
                     }
                 }
             }
@@ -563,7 +572,7 @@ mod native {
                 let running = open & (1 << slot) != 0;
                 if running && minimized & (1 << slot) == 0 && focus == Some(slot) {
                     if glass {
-                        display.fill_rect(left, y, ENTRY - 1, 1, palette().accent)?;
+                        display.fill_rect(left, y, ENTRY - 1, 2, palette().accent)?;
                     } else {
                         display.fill_rect(left, y, ENTRY - 1, h, palette().surface_raised)?;
                     }

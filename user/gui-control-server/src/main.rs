@@ -2595,15 +2595,24 @@ mod target {
                             } else {
                                 colours.surface
                             };
-                            if trusted {
-                                display.fill_rect(x, y, width, TITLE, title_bg)?;
-                            } else {
-                                managed.desktop.panel(
-                                    display,
-                                    Rect(x, y, width, TITLE),
-                                    super::desktop::TITLE,
-                                    title_bg,
-                                )?;
+                            // Reuse the same background for icon holes. Trusted
+                            // titles never consult a wallpaper or theme wash.
+                            let background = |rect: Rect| -> Result<bool, Error> {
+                                if trusted {
+                                    let Rect(x, y, w, h) = rect;
+                                    display.fill_rect(x, y, w, h, title_bg)?;
+                                    Ok(false)
+                                } else {
+                                    managed.desktop.panel(
+                                        display,
+                                        rect,
+                                        super::desktop::TITLE,
+                                        title_bg,
+                                    )
+                                }
+                            };
+                            if background(Rect(x, y, width, TITLE))? && focused {
+                                display.fill_rect(x, y + TITLE - 2, width, 2, selected.accent)?;
                             }
                             let buttons = managed.layout.buttons(slot);
                             if managed.layout.maximizable(slot) {
@@ -2620,7 +2629,7 @@ mod target {
                                     outline(left, y + 7, 9, 9)?;
                                 } else {
                                     outline(left + 2, y + 5, 7, 7)?;
-                                    display.fill_rect(left, y + 9, 7, 7, title_bg)?;
+                                    background(Rect(left, y + 9, 7, 7))?;
                                     outline(left, y + 9, 7, 7)?;
                                 }
                             }
@@ -2676,7 +2685,7 @@ mod target {
                                 display.fill_rect(left + 1, y + 5, 1, 5, ink)?;
                                 display.fill_rect(left + 7, y + 5, 1, 5, ink)?;
                                 display.fill_rect(left + 2, y + 4, 5, 1, ink)?;
-                                display.fill_rect(left + 4, y + 12, 1, 3, title_bg)?;
+                                background(Rect(left + 4, y + 12, 1, 3))?;
                             }
                             display.text_in(x + width - 12, y + 4, 12, "x", colours.text)?;
                         }
