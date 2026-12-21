@@ -64,10 +64,8 @@ allocation fails, the compositor uses the solid background.
 The bundled Golden Lake wallpaper is by John (PsychoTed), CC BY 4.0. The
 compositor scales and crops it for display.
 
-The panel start icon is a 24×16 straight-alpha RGBA raster derived from
-`assets/logo/wallpaper-logo.png`:
-
-```sh
-magick assets/logo/wallpaper-logo.png -resize 24x16 -background none \
-  -gravity center -extent 24x16 -depth 8 RGBA:assets/logo/panel-logo.rgba
-```
+The start button uses a central square crop of John's Toren logo. Run
+`sh assets/logo/build-panel.sh` from the repository root with ImageMagick 6
+after changing `assets/logo/logo.png`. The checked-in 240 × 240 alpha mask
+feeds the GUI server build script. It renders 20, 30, 40, 60 and 80 px squares
+(100%, 150%, 200%, 300%, 400%) without requiring ImageMagick on OS builds.

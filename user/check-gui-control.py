@@ -286,14 +286,18 @@ def check_desktop_panel(monitor, wallpaper=False):
         panel_y = len(pixels) // (width * 3) - 24
         button = bytes.fromhex("304258")
         x, y, w, _ = APPS_RECT
-        left = x + (w - 24) // 2
-        icon = b"".join(pixels[(line * width + left) * 3:(line * width + left + 24) * 3]
-                        for line in range(y + 4, y + 20))
-        source = (Path(__file__).resolve().parents[1] / "assets/logo/panel-logo.rgba").read_bytes()
-        expected_icon = bytes(
-            (source[i + channel] * source[i + 3] + button[channel] * (255 - source[i + 3]) + 127) // 255
-            for i in range(0, len(source), 4) for channel in range(3)
-        )
+        left = x + (w - 20) // 2
+        icon = b"".join(pixels[(line * width + left) * 3:(line * width + left + 20) * 3]
+                        for line in range(y + 2, y + 22))
+        source = (Path(__file__).resolve().parents[1] / "assets/logo/panel-logo.alpha").read_bytes()
+        ink = THEMES["night"]["text"]
+        expected_icon = bytearray()
+        for y in range(0, 240, 12):
+            for x in range(0, 240, 12):
+                total = sum(sum(source[i:i + 12]) for i in range(y * 240 + x, (y + 12) * 240 + x, 240))
+                alpha = min(255, (total + 48) // 96)
+                expected_icon.extend((fg * alpha + bg * (255 - alpha) + 127) // 255
+                                     for fg, bg in zip(ink, button))
         if icon != expected_icon:
             raise ValueError("the start button does not match the logo")
 
@@ -532,12 +536,12 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
     dock = dock_x(screen_width) + 1
     apps = APPS_RECT[0] + 1
     if launch:
-        pixels_are([(17, top, background), (225, top, background), (apps, 9, focused_title),
+        pixels_are([(17, top, background), (225, top, background), (apps + 3, 20, focused_title),
                     (dock, -31, panel)])
         inject_key(monitor, "meta_l")
         # The menu opens below the docked start button, after a 4 px gap.
         pixels_are([(apps, 37, focused_title), (apps, 33, background),
-                    (apps, 9, focused_title), (320, top, background)])
+                    (apps + 3, 20, focused_title), (320, top, background)])
         inject_key(monitor, "ret")
 
     initial_title = focused_title if launch else inactive_title
@@ -777,10 +781,10 @@ def check_terminal_states(monitor, pixels_are, type_keys, frame):
         type_keys([key])
         await_cursor(PROMPT_COL + index)
     type_keys(["ret"])
-    pixels_are([(PROMPT_COL * 8, 15, white), (apps, 30, background)])
+    pixels_are([(PROMPT_COL * 8, 15, white), (apps + 3, 20, background)])
     chord("f11")
     pixels_are([(x + 1, y + 6, focused), (x + w - 1, y + 6, focused), (x + w + 3, y + 6, WINDOW_BORDER), (x + w + 12, y + 6, background),
-                (apps, 9, focused)])
+                (apps + 3, 20, focused)])
     print("Terminal: F11 filled the output and restored the window")
 
     half = width // 2
@@ -827,7 +831,7 @@ def check_autohide(monitor, pixels_are, type_keys, move_to, frame):
     move_to(*middle)
     toggle()
     # Nothing is maximized yet: the components stay.
-    pixels_are([(apps, 9, focused), (dock, -31, focused), (x + 1, y + 6, focused)])
+    pixels_are([(apps + 3, 20, focused), (dock, -31, focused), (x + 1, y + 6, focused)])
     qmp(monitor, "send-key", {"keys": [{"type": "qcode", "data": key} for key in ("meta_l", "up")],
                               "hold-time": 30})
     # The title bar is on the output's top row and the content reaches the
@@ -852,7 +856,7 @@ def check_autohide(monitor, pixels_are, type_keys, move_to, frame):
     pixels_are([(clock, 30, background)])
     # Off again: the maximized window goes back between the rows.
     toggle()
-    pixels_are([(1, TOP_ROW + 6, focused), (apps, 9, focused), (dock, -31, focused)])
+    pixels_are([(1, TOP_ROW + 6, focused), (apps + 3, 20, focused), (dock, -31, focused)])
     qmp(monitor, "send-key", {"keys": [{"type": "qcode", "data": key} for key in ("meta_l", "down")],
                               "hold-time": 30})
     pixels_are([(x + 1, y + 6, focused), (1, TOP_ROW + 6, background)])
@@ -1023,15 +1027,15 @@ def wait_for_frame(monitor, description, sample, timeout=5):
 
 
 def apps_button_at(left, top, docked_empty=True):
-    # Corners of the 40x24 button, the background beside it and, once it
+    # Interior of the rounded 40x24 button, the background beside it and, once it
     # floats, the empty background at its default spot.
     def sample(width, height, pixel):
         x, y = left(width), top(height)
         inside = all(pixel(px, py) == APPS_BUTTON for px, py in (
-            (x, y), (x + 39, y), (x, y + 23), (x + 39, y + 23)))
+            (x + 4, y + 8), (x + 35, y + 8), (x + 4, y + 15), (x + 35, y + 15)))
         outside = all(pixel(px, py) == DESKTOP_BACKGROUND for px, py in (
             (x - 1, y), (x, y - 1), (x + 39, y - 1)))
-        dock = pixel(9, 9) == DESKTOP_BACKGROUND
+        dock = pixel(12, 20) == DESKTOP_BACKGROUND
         return inside and outside and (dock or not docked_empty)
     return sample
 
@@ -1042,7 +1046,7 @@ def check_apps_button_layout(monitor, scenario):
     centred = (lambda width: width // 2 - 20, lambda height: height // 2 - 12)
     if scenario == "apps-save":
         wait_for_frame(monitor, "docked Apps button",
-                       lambda w, h, pixel: pixel(47, 9) == APPS_BUTTON)
+                       lambda w, h, pixel: pixel(43, 20) == APPS_BUTTON)
         width, pixels = read_framebuffer(monitor)
         height = len(pixels) // (width * 3)
         grab = (28, 20)
@@ -1263,7 +1267,7 @@ def check_settings(monitor, scenario, screenshots=None):
                     and cell == {colours["background"]}):
                 if scenario == "save":  # A fresh disk with default component positions.
                     for x, y, role in (
-                        (9, 9, "raised"),
+                        (12, 20, "raised"),
                         (tray_rect(width)[0] - 8 - 114, 9, "surface"),
                         (tray_rect(width)[0], 9, "surface"),
                         (clock_rect(width)[0], 9, "surface"),
@@ -1371,7 +1375,7 @@ def check_glass_pixels(width, name, on, off, opened, plain):
     height = len(on) // (3 * width)
     expected = name != "high-contrast"
     for frame, solid, x, y, role in (
-        (on, off, 9, 9, "raised"),
+        (on, off, 12, 20, "raised"),
         (on, off, width - 10, 9, "surface"),
         (on, off, tray_rect(width)[0], 9, "surface"),
         (on, off, tray_rect(width)[0] - 12, 9, "surface"),
@@ -1388,9 +1392,9 @@ def check_glass_pixels(width, name, on, off, opened, plain):
         if pixel(frame, 20, WINDOW_TOP + 1) != theme["raised"]:
             raise ValueError(f"{name} unexpected glass on default title")
     if width == 1280 and height == 800:
-        golden = {"night": "1d26321f283519212b192029", "day": "bcc0c3bec1c6cfd0d1cfcfcf",
+        golden = {"night": "1b242f1f283519212b192029", "day": "babdbfbec1c6cfd0d1cfcfcf",
                   "high-contrast": "00205c00000000205c00205c"}
-        region = pixel(on, 9, 9) + pixel(on, width - 10, 9) + pixel(opened, 9, 37) + pixel(opened, 50, 37)
+        region = pixel(on, 12, 20) + pixel(on, width - 10, 9) + pixel(opened, 9, 37) + pixel(opened, 50, 37)
         if region.hex() != golden[name]:
             raise ValueError(f"{name} glass golden {region.hex()}")
     print(f"Glass: {name} mode, title, surface samples and contrast passed")
@@ -1435,7 +1439,31 @@ def check_glass(monitor, folder):
         if name != "night":
             command("theme set " + name)
         width, on = capture(name)
+        accent = bytes.fromhex({"night": "56c8e8", "day": "155e75", "high-contrast": "00ffff"}[name])
+
+        def check_edge(frame, thickness):
+            offset = (20 * width + 8) * 3
+            for i in range(4):
+                pos = offset + 3 * i
+                if (frame[pos:pos + 3] == accent) != (i < thickness):
+                    raise ValueError(f"{name} start outline expected {thickness}px at {i}")
+
+        ink = THEMES[name]["text"]
+        if not any(on[(y * width + x) * 3:(y * width + x) * 3 + 3] == ink
+                   for y in range(10, 30) for x in range(18, 38)):
+            raise ValueError(f"{name} missing start logo foreground")
+        check_edge(on, 0)
+        pointer_move(monitor, 30, 18)
+        check_edge(capture(name + "-hover")[1], 1)
+        pointer_button(monitor, True)
+        check_edge(capture(name + "-pressed")[1], 3)
+        pointer_button(monitor, False)
+        pointer_move(monitor, -30, -18)
+        check_edge(capture(name + "-click")[1], 2)
+        inject_key(monitor, "esc")
+        wait_for_frame(monitor, "start outline cleared", lambda w, h, pixel: pixel(8, 20) != accent)
         _, opened = menu(name + "-menu")
+        check_edge(opened, 2)
         command("settings set theme.glass.mode off")
         _, off = capture(name + "-off")
         _, plain = menu(name + "-plain")
@@ -1445,7 +1473,7 @@ def check_glass(monitor, folder):
     command('settings set theme.glass.surfaces ["titlebars"]')
     width, title = capture("titlebars-only")
     i = ((WINDOW_TOP + 1) * width + 20) * 3
-    j = (9 * width + 9) * 3
+    j = (20 * width + 12) * 3
     if title[i:i + 3] == THEMES["night"]["raised"] or title[j:j + 3] != THEMES["night"]["raised"]:
         raise ValueError("titlebar opt-in or surface mask failed")
     command("settings set theme.glass.strength strong")
@@ -1659,7 +1687,7 @@ def check_guest(args, idle, monitor, input_failure):
                     if not sak_requested and b"gui-launcher: disabled" in transcript:
                         width, pixels = read_framebuffer(monitor)
                         height = len(pixels) // (3 * width)
-                        location = (9 * width + 9) * 3
+                        location = (20 * width + 12) * 3
                         if pixels[location:location + 3] != bytes.fromhex("10141c"):
                             raise ValueError("the disabled launcher left an Apps button")
                         qmp(monitor, "send-key", {"keys": [

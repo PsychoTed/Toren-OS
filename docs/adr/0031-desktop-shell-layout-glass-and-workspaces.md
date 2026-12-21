@@ -1,7 +1,7 @@
 # ADR-0031: Desktop shell: top bar, dock, start tree, window style, glass look and workspaces
 
 - **Status:** Proposal
-- **Implementation:** Style keys are validated and saved. High Contrast disables glass in the resolved snapshot. Floating frames use scaled corner masks and optional nine-slice shadows. Wallpaper glass is implemented for current panels, the start menu and opt-in ordinary title bars. Overview and tray popups remain planned.
+- **Implementation:** Style keys are validated and saved. High Contrast disables glass in the resolved snapshot. Floating frames use scaled corner masks and optional nine-slice shadows. Wallpaper glass is implemented for current panels, the start menu and opt-in ordinary title bars. The movable start button shows hover, press and menu visibility with an accent outline. Overview and tray popups remain planned.
 - **Type:** Architecture
 - **Date:** 2026-12-17
 

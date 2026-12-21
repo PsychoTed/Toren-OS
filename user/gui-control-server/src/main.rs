@@ -608,6 +608,7 @@ mod target {
                             managed.layout.order(),
                         )
                     });
+                    let button_before = pixels.managed.as_ref().and_then(|m| m.button_state());
                     let menu_visible = pixels
                         .managed
                         .as_ref()
@@ -1016,6 +1017,11 @@ mod target {
                     if !trusted.get() {
                         // Focus, minimize and Alt+Tab all show in the dock.
                         pixels.sync_dock()?;
+                        if let Some(m) = pixels.managed.as_ref()
+                            && button_before != m.button_state()
+                        {
+                            pixels.repaint_managed(m.desktop.apps_rect())?;
+                        }
                         if let Some(managed) = pixels.managed.as_ref()
                             && let Some(menu) = managed.menu.as_ref()
                             && Some(menu.state()) != menu_visible
@@ -2205,6 +2211,14 @@ mod target {
             });
         }
 
+        fn button_state(&self) -> Option<(bool, bool, bool)> {
+            Some(
+                self.menu
+                    .as_ref()?
+                    .button_state(self.layout.cursor(), self.desktop.apps_rect()),
+            )
+        }
+
         /// Route one pointer input to the window that should hear it
         /// (protocol version 9, see pointer.rs).
         fn route_pointer(
@@ -2728,13 +2742,11 @@ mod target {
                 if let Some(menu) = managed.menu.as_ref() {
                     let Rect(x, y, w, h) = managed.desktop.apps_rect();
                     if covered.is_none() && managed.desktop.shown(AppsId) {
-                        managed.desktop.panel(
+                        let rect = Rect(x, y, w, h);
+                        managed.desktop.start_button(
                             display,
-                            Rect(x, y, w, h),
-                            super::desktop::TOP,
-                            palette().surface_raised,
+                            menu.button_state(managed.layout.cursor(), rect),
                         )?;
-                        display.start_icon(x + (w - 24) / 2, y + 4);
                     }
                     if menu.visible {
                         let rect =

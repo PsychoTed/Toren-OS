@@ -26,7 +26,7 @@ static MASKS: [u16; MAX_RADIUS * (MAX_RADIUS + 1) / 2] = {
     masks
 };
 
-fn coverage(r: i32, x: i32, y: i32) -> u8 {
+pub(crate) fn coverage(r: i32, x: i32, y: i32) -> u8 {
     if x < 0 || y < 0 {
         return 0;
     }

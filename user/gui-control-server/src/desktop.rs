@@ -169,6 +169,72 @@ mod native {
             display.fill_rect(x, y, w, h, solid)
         }
 
+        pub fn start_button(
+            &self,
+            display: &Display,
+            (hover, pressed, open): (bool, bool, bool),
+        ) -> Result<(), Error> {
+            let Rect(x, y, w, h) = self.apps_rect();
+            let p = palette();
+            let radius = u32::from(crate::theme::style().corner_radius)
+                .min(h / 2)
+                .min(w / 2);
+            let edge = if pressed {
+                3
+            } else if open {
+                2
+            } else {
+                u32::from(hover)
+            };
+            let light = core::array::from_fn(|i| {
+                ((u16::from(p.surface_raised[i]) * 3 + u16::from(p.text_bright[i])) / 4) as u8
+            });
+            // A one-row span keeps the glass sample anchored to the desktop.
+            for row in 0..h {
+                let depth = row.min(h - 1 - row);
+                let inset = |border: u32| {
+                    let r = radius.saturating_sub(border);
+                    let mut dx = 0;
+                    while dx < r
+                        && crate::window_style::coverage(
+                            r as i32,
+                            dx as i32,
+                            (depth - border) as i32,
+                        ) < 128
+                    {
+                        dx += 1;
+                    }
+                    border + dx
+                };
+                let outer = inset(0);
+                let inner = if depth < edge {
+                    w / 2
+                } else {
+                    inset(edge).max(outer)
+                };
+                if inner > outer {
+                    for left in [outer, w - inner] {
+                        display.fill_rect(x + left, y + row, inner - outer, 1, p.accent)?;
+                    }
+                }
+                if inner < w / 2 {
+                    let width = w - 2 * inner;
+                    if row == 0 {
+                        display.fill_rect(x + inner, y, width, 1, light)?;
+                    } else {
+                        self.panel(
+                            display,
+                            Rect(x + inner, y + row, width, 1),
+                            super::TOP,
+                            p.surface_raised,
+                        )?;
+                    }
+                }
+            }
+            display.start_icon(x + (w - 20) / 2, y + (h - 20) / 2, p.text);
+            Ok(())
+        }
+
         pub fn paint_background(&self, display: &Display) -> Result<(), Error> {
             #[cfg(feature = "bundled-wallpaper")]
             if self.wallpaper.paint(display, self.height)? {
