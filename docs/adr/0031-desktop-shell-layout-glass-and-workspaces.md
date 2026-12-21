@@ -1,7 +1,7 @@
 # ADR-0031: Desktop shell: top bar, dock, start tree, window style, glass look and workspaces
 
 - **Status:** Proposal
-- **Implementation:** Style keys are validated and saved. High Contrast disables glass in the resolved snapshot. Floating frames use scaled corner masks and optional nine-slice shadows. Wallpaper glass rendering remains planned.
+- **Implementation:** Style keys are validated and saved. High Contrast disables glass in the resolved snapshot. Floating frames use scaled corner masks and optional nine-slice shadows. Wallpaper glass is implemented for current panels, the start menu and opt-in ordinary title bars. Overview and tray popups remain planned.
 - **Type:** Architecture
 - **Date:** 2026-12-17
 
@@ -120,15 +120,18 @@ and lag. Instead:
 
 - When the wallpaper is loaded or changed, the compositor makes **one blurred copy at quarter resolution**
   (480x270 for 1080p = about 0.5 MiB, instead of 7.9 MiB at full size): downscale, three-pass box blur.
-  Estimated a few milliseconds once; phase 5 measures it on QEMU and on the Surface.
+  The cache uses one mapped scratch line for all six filter sweeps. Light, medium and
+  strong use radii 2, 4 and 8 in the reduced image. Changes to strength rebuild it.
+  Opacity, tint and palette changes reuse it. Disabling glass releases the mapping.
 - A glass surface is filled with that copy (bilinear sample), then a tint (`theme.glass.tint`,
   default the theme's `surface`, at `theme.glass.opacity` percent, bounded 55 to 90), then content.
 - Glass is used for the **top bar, dock, start menu, tray popups and the workspace overview**. Window
   title bars are opaque by default (`titlebars` is not in `theme.glass.surfaces`): a title bar showing the blurred
   wallpaper while it sits over another window looks wrong, and the user should opt into that.
-- **Readability rule:** text on glass must meet WCAG AA (4.5:1). The settings service checks the text
-  role against the tint blended over both the darkest and the lightest pixel of the blurred copy, and
-  raises the tint alpha until it passes.
+- **Readability rule:** text on glass must meet WCAG AA (4.5:1). The settings service validates the style.
+  The compositor checks all text roles used by each surface against the channel extrema
+  of the blurred copy using the settings library. These bound even interpolated colours.
+  It raises opacity up to 90%, then uses the opaque theme background if necessary.
 - **Trusted surfaces are never translucent.** Trust border, SAK view, powerbox, unlock prompt and the
   security tray view are opaque, fixed colours, always.
 - High Contrast forces glass off.
@@ -256,7 +259,7 @@ Toolkit scrollbars are a separate `gui/` PR whenever an app needs scrolling (Fil
 
 | Item | Memory | CPU |
 |---|---|---|
-| Blurred wallpaper copy (1/4 res) | about 0.5 MiB | once per wallpaper change, estimated a few ms |
+| Blurred wallpaper copy (1/4 res) | 0.5 MiB at 1080p, 1.984 MiB at 4K | [4K QEMU measurements](../GUI-GLASS-4K.md) |
 | Corner masks, shadow strip | a few KiB | four small blits per window per frame |
 | Glass fill | none extra | bilinear sample + tint, only on damaged glass pixels |
 | Hidden workspaces | none extra in the compositor | none (not composited, clients told they are hidden) |

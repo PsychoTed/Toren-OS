@@ -54,8 +54,28 @@ app content, so nothing is cropped. Maximized and tiled windows have straight ed
 and no shadow. Full screen has no frame. The trusted file picker has a fixed outline
 and no shadow. Secure attention stays square and opaque.
 
-Wallpaper glass preferences are saved for the upcoming renderer. High Contrast
-always resolves glass to off while retaining the stored preference.
+### Wallpaper glass
+
+The launcher button, clock panel, usage panel, tray, dock and start menu use
+a blurred copy of the wallpaper. Windows behind them never enter the copy.
+Title bars are opaque by default. To include them, try
+
+```text
+settings set theme.glass.surfaces ["top_bar","dock","menu","titlebars"]
+settings set theme.glass.strength strong
+settings set theme.glass.tint "#182430"
+settings set theme.glass.opacity 75
+settings set theme.glass.mode off
+settings set theme.glass.mode wallpaper
+```
+
+The strength selects a radius of 2, 4 or 8 pixels on the quarter-size image for
+`light`, `medium` or `strong`. The tint defaults to the theme surface. The compositor
+can increase opacity from the selected value up to 90% to keep the text readable.
+If that fails, the surface stays opaque. High Contrast and a missing wallpaper
+also give opaque surfaces. These fallbacks preserve your settings. The security
+views and the trusted file picker are always opaque. Overview is a reserved
+surface for future use.
 
 Ordinary window titles follow the selected colours. The pointer and resize grips use
 a bright text core and a one-pixel background outline. Missing apps use a
@@ -123,10 +143,8 @@ Toren Night defaults are listed in ADR-0028 section 5.
 
 ### Glass
 
-`wallpaper` blurs your wallpaper once and shows it through the bars and menus: cheap, and the default.
-`live` blurs what is really behind them on the CPU; it is only offered where the machine is fast
-enough, and falls back to `wallpaper` by itself if it starts to lag. `gpu` is reserved for when Toren has
-a GPU path. `off` gives solid colours. Details: ADR-0031 section 5.
+The implemented modes are `wallpaper` and `off`. The design reserves `live` and
+`gpu` for future renderers. See ADR-0031 section 5.
 
 ## Validation today
 
@@ -138,8 +156,8 @@ ordinary text and accent on all three surfaces and menu hints on the raised surf
 Day and High Contrast also check dim text and status colours on every surface.
 
 The service clamps corner radius and glass opacity, rejects unknown keys in shell commands
-and preserves unknown well-formed file entries. The standalone theme file parser,
-glass contrast adjustment and `theme check` are planned.
+and preserves unknown well-formed file entries. The standalone theme file parser
+and `theme check` are planned.
 
 ## What you can't theme, and why
 

@@ -16,6 +16,8 @@ mod display;
 mod desktop;
 #[cfg(target_os = "none")]
 mod desktop_settings;
+#[cfg(any(test, all(target_os = "none", feature = "bundled-wallpaper")))]
+mod glass;
 #[cfg(target_os = "none")]
 mod theme;
 #[cfg(any(target_os = "none", test))]
@@ -243,7 +245,10 @@ mod target {
                 let cells = |length: u32, min: u32, max: u32, cell: u32| {
                     min + (length.clamp(min, max) - min) / cell * cell
                 };
+                #[cfg(not(feature = "test-glass"))]
                 let Point(width, height) = limits.extent;
+                #[cfg(feature = "test-glass")]
+                let (width, height) = (3200, 1760);
                 layout.resizable_default(
                     Point(
                         cells(width, WIDTH, limits.max.0, 8),
@@ -340,6 +345,7 @@ mod target {
 
         let mut desktop =
             super::desktop::Desktop::new(&display, start.capability("wallpaper-pixels"), false)?;
+        desktop.refresh_glass();
         desktop.paint_widgets(&display)?;
         let scratch = &raw mut SNAPSHOT;
         // SAFETY: This entry owns the staging buffer for the lifetime of the desktop.
@@ -612,6 +618,13 @@ mod target {
                     let on_input = |event| {
                         match event {
                             Update::KeyChanged(key) => {
+                                #[cfg(feature = "test-glass")]
+                                if key.scancode == 0x41 && !trusted.get() {
+                                    if key.pressed {
+                                        pixels.measure_glass()?;
+                                    }
+                                    return Ok(());
+                                }
                                 if let Some(managed) = pixels.managed.as_mut() {
                                     let (consumed, cycle) = window_switch.key(key);
                                     let old = managed.layout.focus();
@@ -2249,12 +2262,17 @@ mod target {
         /// The start menu tree (ADR-0031 section 2): groups on the left,
         /// the selected group's entries on the right. The selection is an
         /// accent bar and bright text; missing apps are dimmed.
-        fn paint_menu(display: &Display, menu: &Menu, rect: Rect) -> Result<(), Error> {
+        fn paint_menu(
+            desktop: &super::desktop::Desktop,
+            display: &Display,
+            menu: &Menu,
+            rect: Rect,
+        ) -> Result<(), Error> {
             use super::i18n::text;
             use super::launcher::{ENTRIES_WIDTH, GROUPS_WIDTH, Line, ROW_HEIGHT, SCROLLBAR_WIDTH};
-            let Rect(x, y, w, h) = rect;
+            let Rect(x, y, _, h) = rect;
             let colours = palette();
-            display.fill_rect(x, y, w, h, colours.surface_raised)?;
+            desktop.panel(display, rect, super::desktop::MENU, colours.surface_raised)?;
             // A 1 px divider between the panes.
             display.fill_rect(x + GROUPS_WIDTH - 1, y, 1, h, colours.surface)?;
             let rows = h / ROW_HEIGHT;
@@ -2431,6 +2449,69 @@ mod target {
             Ok(())
         }
 
+        // F7 in a dedicated timing image only. Keep serial output outside
+        // the timed regions and discard the first (cold) iteration.
+        #[cfg(feature = "test-glass")]
+        fn measure_glass(&mut self) -> Result<(), Error> {
+            use super::theme::{CASE, FRAME_NS, report, timing};
+            use core::sync::atomic::Ordering::Relaxed;
+            let Some(m) = self.managed.as_ref() else {
+                return Ok(());
+            };
+            let Some(slot) = m.layout.focus() else {
+                return Ok(());
+            };
+            let full = m.layout.fullscreen_top().is_some();
+            let screen = m.desktop.output();
+            let Point(w, h) = m.layout.extent(slot);
+            report("extent", u64::from(w), u64::from(h));
+            if !full {
+                // Three more cold starts, plus the two mode switches and boot.
+                for _ in 0..3 {
+                    for case in [1000, 1100] {
+                        CASE.store(case, Relaxed);
+                        self.repaint_managed(Rect(0, 0, 1, 1))?;
+                    }
+                }
+            }
+            for mode in [0, 1] {
+                for radius in (0..=16).step_by(8) {
+                    for shadow in [0, 1] {
+                        if full && (radius != 0 || shadow != 0) {
+                            continue;
+                        }
+                        let case = 1000 + mode * 100 + radius * 2 + shadow;
+                        CASE.store(case, Relaxed);
+                        for n in 0..6 {
+                            FRAME_NS.store(0, Relaxed);
+                            let start = clock_get()?;
+                            self.repaint_managed(Rect(0, 0, screen.width, screen.height))?;
+                            if n != 0 {
+                                timing(
+                                    if full { "fullscreen" } else { "desktop" },
+                                    case.into(),
+                                    start,
+                                );
+                                if !full {
+                                    report("frame", case.into(), FRAME_NS.load(Relaxed));
+                                }
+                            }
+                            if !full {
+                                let start = clock_get()?;
+                                self.repaint_managed(Rect(0, 0, screen.width, 40))?;
+                                if n != 0 {
+                                    timing("panel", case.into(), start);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            CASE.store(0, Relaxed);
+            self.repaint_managed(Rect(0, 0, screen.width, screen.height))?;
+            report("done", u64::from(full), 0);
+            Ok(())
+        }
         fn repaint_managed(&mut self, damage: Rect) -> Result<(), Error> {
             let (Some(display), Some(managed)) = (self.displays.first(), self.managed.as_mut())
             else {
@@ -2446,6 +2527,8 @@ mod target {
                 height.saturating_add(y.min(edge) + edge),
             );
             display.compose_clipped(damage, || {
+                super::theme::begin_frame();
+                managed.desktop.refresh_glass();
                 managed.desktop.paint_background(display)?;
                 for slot in managed.layout.order() {
                     let Point(width, height) = managed.layout.extent(slot);
@@ -2469,6 +2552,8 @@ mod target {
                             );
                             let selected = palette();
                             let colours = decoration(trusted, &selected);
+                            #[cfg(feature = "test-glass")]
+                            let frame_start = clock_get()?;
                             display.window_frame(
                                 Rect(x, y, width, bar + height),
                                 shape,
@@ -2479,6 +2564,11 @@ mod target {
                                 },
                                 colours.surface,
                             )?;
+                            #[cfg(feature = "test-glass")]
+                            super::theme::FRAME_NS.store(
+                                clock_get()?.saturating_sub(frame_start),
+                                core::sync::atomic::Ordering::Relaxed,
+                            );
                         }
                         if bar != 0 && damage.intersect(Rect(x, y, width, TITLE)).is_some() {
                             let focused = managed.layout.focus() == Some(slot);
@@ -2491,7 +2581,16 @@ mod target {
                             } else {
                                 colours.surface
                             };
-                            display.fill_rect(x, y, width, TITLE, title_bg)?;
+                            if trusted {
+                                display.fill_rect(x, y, width, TITLE, title_bg)?;
+                            } else {
+                                managed.desktop.panel(
+                                    display,
+                                    Rect(x, y, width, TITLE),
+                                    super::desktop::TITLE,
+                                    title_bg,
+                                )?;
+                            }
                             let buttons = managed.layout.buttons(slot);
                             if managed.layout.maximizable(slot) {
                                 // Maximize: a box, or two stacked boxes to restore.
@@ -2629,13 +2728,18 @@ mod target {
                 if let Some(menu) = managed.menu.as_ref() {
                     let Rect(x, y, w, h) = managed.desktop.apps_rect();
                     if covered.is_none() && managed.desktop.shown(AppsId) {
-                        display.fill_rect(x, y, w, h, palette().surface_raised)?;
-                        display.start_icon(x + (w - 24) / 2, y + 4, palette().surface_raised);
+                        managed.desktop.panel(
+                            display,
+                            Rect(x, y, w, h),
+                            super::desktop::TOP,
+                            palette().surface_raised,
+                        )?;
+                        display.start_icon(x + (w - 24) / 2, y + 4);
                     }
                     if menu.visible {
                         let rect =
                             menu.menu_rect(managed.desktop.apps_rect(), managed.desktop.output());
-                        Managed::paint_menu(display, menu, rect)?;
+                        Managed::paint_menu(&managed.desktop, display, menu, rect)?;
                     }
                 }
                 Managed::draw_cursor(

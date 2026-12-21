@@ -1356,6 +1356,106 @@ def check_settings(monitor, scenario, screenshots=None):
 
 
 
+def check_glass_pixels(width, name, on, off, opened, plain):
+    def pixel(frame, x, y):
+        i = (width * y + x) * 3
+        return frame[i:i + 3]
+
+    def luminance(rgb):
+        def linear(c):
+            v = c / 255
+            return v / 12.92 if v <= .04045 else ((v + .055) / 1.055) ** 2.4
+        return sum(k * linear(c) for k, c in zip((.2126, .7152, .0722), rgb)) + .05
+
+    theme = THEMES[name]
+    height = len(on) // (3 * width)
+    expected = name != "high-contrast"
+    for frame, solid, x, y, role in (
+        (on, off, 9, 9, "raised"),
+        (on, off, width - 10, 9, "surface"),
+        (on, off, tray_rect(width)[0], 9, "surface"),
+        (on, off, tray_rect(width)[0] - 12, 9, "surface"),
+        (on, off, dock_x(width) + DOCK_ENTRY - 1, height - 31, "raised"),
+        (opened, plain, 9, 37, "raised"),
+    ):
+        actual, opaque = pixel(frame, x, y), pixel(solid, x, y)
+        if opaque != theme[role] or (actual != opaque) != expected:
+            raise ValueError(f"{name} surface {x},{y}: glass {actual.hex()}, off {opaque.hex()}")
+        fg, bg = luminance(theme["text"]), luminance(actual)
+        if max(fg, bg) / min(fg, bg) < (4.5 if expected else 7):
+            raise ValueError(f"{name} insufficient text contrast at {x},{y}")
+    for frame in (on, off):
+        if pixel(frame, 20, WINDOW_TOP + 1) != theme["raised"]:
+            raise ValueError(f"{name} unexpected glass on default title")
+    if width == 1280 and height == 800:
+        golden = {"night": "1d26321f283519212b192029", "day": "bcc0c3bec1c6cfd0d1cfcfcf",
+                  "high-contrast": "00205c00000000205c00205c"}
+        region = pixel(on, 9, 9) + pixel(on, width - 10, 9) + pixel(opened, 9, 37) + pixel(opened, 50, 37)
+        if region.hex() != golden[name]:
+            raise ValueError(f"{name} glass golden {region.hex()}")
+    print(f"Glass: {name} mode, title, surface samples and contrast passed")
+
+
+def check_glass(monitor, folder):
+    """Sample the same desktop coordinates across live mode and theme changes."""
+    def capture(name):
+        time.sleep(0.55)
+        if folder:
+            path = Path(folder).resolve()
+            path.mkdir(parents=True, exist_ok=True)
+            qmp(monitor, "screendump", {"filename": str(path / (name + ".png")), "format": "png"})
+        return read_framebuffer(monitor)
+
+    def command(line):
+        for char in line:
+            code = {" ": "spc", ".": "dot", "-": "minus", "[": "bracket_left",
+                    "]": "bracket_right"}.get(char, char)
+            keys = ("shift", "apostrophe") if char == '"' else (code,)
+            qmp(monitor, "send-key", {
+                "keys": [{"type": "qcode", "data": key} for key in keys], "hold-time": 30,
+            })
+            time.sleep(0.09)
+        inject_key(monitor, "ret")
+        time.sleep(0.65)
+
+    def menu(name):
+        inject_key(monitor, "meta_l")
+        result = capture(name)
+        inject_key(monitor, "esc")
+        time.sleep(0.35)
+        return result
+
+    capture("desktop")
+    menu("start")
+    inject_key(monitor, "meta_l")
+    time.sleep(0.5)
+    inject_key(monitor, "ret")
+    time.sleep(2)
+    for name in ("night", "day", "high-contrast"):
+        if name != "night":
+            command("theme set " + name)
+        width, on = capture(name)
+        _, opened = menu(name + "-menu")
+        command("settings set theme.glass.mode off")
+        _, off = capture(name + "-off")
+        _, plain = menu(name + "-plain")
+        command("settings set theme.glass.mode wallpaper")
+        check_glass_pixels(width, name, on, off, opened, plain)
+    command("theme set night")
+    command('settings set theme.glass.surfaces ["titlebars"]')
+    width, title = capture("titlebars-only")
+    i = ((WINDOW_TOP + 1) * width + 20) * 3
+    j = (9 * width + 9) * 3
+    if title[i:i + 3] == THEMES["night"]["raised"] or title[j:j + 3] != THEMES["night"]["raised"]:
+        raise ValueError("titlebar opt-in or surface mask failed")
+    command("settings set theme.glass.strength strong")
+    _, strong = capture("titlebars-strong")
+    span = slice(i, i + 180 * 3)
+    if title[span] == strong[span]:
+        raise ValueError("strength change did not refresh the blurred copy")
+    print("Glass: titlebar opt-in and strength refresh passed")
+
+
 def check_scale(monitor, percent, screenshot=None):
     """display.scale (ADR-0033 section 8): the desktop and the windows are
     laid out in logical pixels and drawn larger. Opens the terminal from
@@ -1534,6 +1634,14 @@ def check_guest(args, idle, monitor, input_failure):
                             return True
                         settings_checked = True
                     continue
+                if args.test_glass:
+                    if not sent and b"toren:/>" in transcript:
+                        send(b"session --desktop gui-control-server")
+                        sent = True
+                    if b"gui-launcher: ready" in transcript:
+                        check_glass(monitor, args.theme_screenshots)
+                        return True
+                    continue
                 if args.test_power_action:
                     if not sent and b"toren:/>" in transcript:
                         send(b"session --desktop gui-control-server")
@@ -1626,6 +1734,14 @@ def check_guest(args, idle, monitor, input_failure):
                 if args.test_desktop_panel or args.test_wallpaper or args.test_wallpaper_timeout:
                     if b"gui-control-server: FAIL" in transcript:
                         return False
+                    # Keep the original opaque logo alpha and clock fixtures.
+                    # Glass has its own live toggle and golden pixel suite.
+                    if args.test_wallpaper and not args.screen:
+                        if not scale_session and b"toren:/>" in transcript:
+                            send(b"settings set theme.glass.mode off")
+                            scale_session = True
+                        if b"theme.glass.mode = off" not in transcript:
+                            continue
                     if not sent and b"toren:/>" in transcript:
                         command = (b"session --desktop gui-control-server" if args.test_wallpaper
                                    else b"display gui-control-server --desktop")
@@ -1857,9 +1973,10 @@ if __name__ == "__main__":
     parser.add_argument("--qemu", default="qemu-system-x86_64")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--test-window-management", action="store_true")
+    mode.add_argument("--test-glass", action="store_true")
     mode.add_argument("--test-launcher", action="store_true")
     mode.add_argument("--test-scale", type=int, choices=(125, 150, 175, 200))
-    parser.add_argument("--theme-screenshots", help="with --test-settings save: capture desktop and menu PNGs")
+    parser.add_argument("--theme-screenshots", help="with --test-settings save or --test-glass: capture comparison PNGs")
     parser.add_argument("--screenshot", help="with --test-scale: save a PNG here")
     mode.add_argument("--test-settings", choices=(
         "save", "persisted", "corrupt", "clock-save", "clock-persisted",
@@ -1893,7 +2010,7 @@ if __name__ == "__main__":
         parser.error("--test-settings and --settings-disk must be used together")
     if args.test_settings:
         sys.exit(0 if check(args) else "settings service test failed")
-    if args.test_power_action or args.test_scale or args.test_window_management or args.test_desktop_panel or args.test_wallpaper or args.test_wallpaper_timeout or args.test_launcher or args.test_launcher_sak or args.test_launcher_start_failure or args.test_terminal_resize:
+    if args.test_glass or args.test_power_action or args.test_scale or args.test_window_management or args.test_desktop_panel or args.test_wallpaper or args.test_wallpaper_timeout or args.test_launcher or args.test_launcher_sak or args.test_launcher_start_failure or args.test_terminal_resize:
         sys.exit(0 if check(args) else "managed desktop test failed")
     if args.test_boot_usb:
         args.test_trace = True

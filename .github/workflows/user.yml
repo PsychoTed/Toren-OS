@@ -99,6 +99,9 @@ jobs:
           make iso
           stat -c 'Default ISO: %s bytes' build/toren-x86_64.iso
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-wallpaper
+          sed 's|^    path: boot():/boot/kernel$|&\n    resolution: 1280x800x32|' limine.conf > build/limine-glass.conf
+          make iso LIMINE_CONFIG=build/limine-glass.conf ISO=build/toren-glass.iso
+          python3 user/check-gui-control.py build/toren-glass.iso --test-glass --screen 1280x800
           # GUI-097: the wallpaper on a 4K (BIOS) and an 8K (UEFI) screen.
           sed 's|^    path: boot():/boot/kernel$|&\n    resolution: 3840x2160x32|' limine.conf > build/limine-4k.conf
           sed 's|^    path: boot():/boot/kernel$|&\n    resolution: 7680x4320x32|' limine.conf > build/limine-8k.conf

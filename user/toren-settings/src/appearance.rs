@@ -169,6 +169,13 @@ pub fn meets_contrast(a: [u8; 3], b: [u8; 3], minimum: u8) -> bool {
     let y = luminance(b) + 500_000_000;
     x.max(y) * 10 >= x.min(y) * u64::from(minimum)
 }
+/// Bound the complete luminance interval, including colours between the endpoints.
+pub fn meets_contrast_range(ink: [u8; 3], dark: [u8; 3], light: [u8; 3], minimum: u8) -> bool {
+    let y = luminance(ink);
+    (y < luminance(dark) || y > luminance(light))
+        && meets_contrast(ink, dark, minimum)
+        && meets_contrast(ink, light, minimum)
+}
 // OKLab in millionths. The LMS matrix has nonnegative rows summing to
 // one, so even the cube of the largest fixed-point root fits in i64.
 const MIN_DELTA_E_OK: i64 = 100_000;

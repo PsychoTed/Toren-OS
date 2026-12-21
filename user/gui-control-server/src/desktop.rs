@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+pub const TOP: u8 = 1;
+#[cfg(any(feature = "bundled-wallpaper", test))]
+pub const DOCK: u8 = 2;
+pub const MENU: u8 = 4;
+pub const TITLE: u8 = 16;
+
 const SECOND: u64 = 1_000_000_000;
 
 fn clock_label(seconds: Option<u64>) -> [u8; 12] {
@@ -139,6 +145,28 @@ mod native {
             // Components are drawn once the saved layout is known.
             desktop.paint_background(display)?;
             Ok(desktop)
+        }
+
+        pub fn refresh_glass(&mut self) {
+            #[cfg(feature = "bundled-wallpaper")]
+            self.wallpaper.refresh(crate::theme::style());
+        }
+
+        pub fn panel(
+            &self,
+            display: &Display,
+            rect: Rect,
+            layer: u8,
+            solid: [u8; 3],
+        ) -> Result<(), Error> {
+            #[cfg(feature = "bundled-wallpaper")]
+            if self.wallpaper.paint_glass(display, rect, layer)? {
+                return Ok(());
+            }
+            #[cfg(not(feature = "bundled-wallpaper"))]
+            let _ = layer;
+            let Rect(x, y, w, h) = rect;
+            display.fill_rect(x, y, w, h, solid)
         }
 
         pub fn paint_background(&self, display: &Display) -> Result<(), Error> {
@@ -417,28 +445,22 @@ mod native {
         pub fn paint_widgets(&self, display: &Display) -> Result<(), Error> {
             if self.shown(Id::Tray) {
                 let Rect(x, y, w, h) = self.rect(Id::Tray);
-                display.fill_rect(x, y, w, h, palette().surface)?;
+                self.panel(display, Rect(x, y, w, h), super::TOP, palette().surface)?;
                 for (index, item) in tray::ITEMS.iter().enumerate() {
                     if let Some(Rect(ix, iy, ..)) = tray::rect(index, x, y) {
                         // Tray icons whose status service does not exist yet (ADR-0031 s3).
-                        display.shape_icon(
-                            ix,
-                            iy,
-                            item.shape(),
-                            palette().text_dim,
-                            palette().surface,
-                        );
+                        display.shape_icon(ix, iy, item.shape(), palette().text_dim);
                     }
                 }
             }
             if self.shown(Id::Usage) {
                 let Rect(x, y, w, h) = self.rect(Id::Usage);
-                display.fill_rect(x, y, w, h, palette().surface)?;
+                self.panel(display, Rect(x, y, w, h), super::TOP, palette().surface)?;
                 display.desktop_text(x + 8, y + 4, w - 8, USAGE_LABEL)?;
             }
             if self.clock_look == Look::Panel && self.shown(Id::Clock) {
                 let Rect(x, y, w, h) = self.clock_rect();
-                display.fill_rect(x, y, w, h, palette().surface)?;
+                self.panel(display, Rect(x, y, w, h), super::TOP, palette().surface)?;
             }
             Ok(())
         }
@@ -454,7 +476,15 @@ mod native {
                 return Ok(());
             }
             let Rect(x, y, w, h) = self.rect(Id::Dock);
-            display.fill_rect(x, y, w, h, palette().surface)?;
+            #[cfg(feature = "bundled-wallpaper")]
+            let glass = self
+                .wallpaper
+                .paint_glass(display, Rect(x, y, w, h), super::DOCK)?;
+            #[cfg(not(feature = "bundled-wallpaper"))]
+            let glass = false;
+            if !glass {
+                display.fill_rect(x, y, w, h, palette().surface)?;
+            }
             let (focus, minimized, open) = self.dock_state;
             for (index, entry) in self.entries.iter().enumerate() {
                 let left = x + index as u32 * ENTRY;
@@ -466,7 +496,11 @@ mod native {
                 };
                 let running = open & (1 << slot) != 0;
                 if running && minimized & (1 << slot) == 0 && focus == Some(slot) {
-                    display.fill_rect(left, y, ENTRY - 1, h, palette().surface_raised)?;
+                    if glass {
+                        display.fill_rect(left, y, ENTRY - 1, 1, palette().accent)?;
+                    } else {
+                        display.fill_rect(left, y, ENTRY - 1, h, palette().surface_raised)?;
+                    }
                 }
                 display.desktop_text(left + 4, y + 4, ENTRY - 8, name)?;
                 if running {
@@ -497,13 +531,13 @@ mod native {
                 // caller repaints the clock's rect underneath first.
                 return display.desktop_text(x, y + 4, width, text);
             }
-            display.present_panel_label(
-                x as usize,
-                y as usize + 4,
-                CLOCK_WIDTH as usize,
-                text,
-                [palette().surface, palette().text],
-            )
+            self.panel(
+                display,
+                Rect(x, y + 4, width, 16),
+                super::TOP,
+                palette().surface,
+            )?;
+            display.desktop_text(x + 4, y + 4, width - 4, text)
         }
 
         pub fn refresh_clock(&mut self, now: u64) -> (u64, bool) {
