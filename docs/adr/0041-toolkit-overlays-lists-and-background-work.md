@@ -147,13 +147,17 @@ Options:
 
 1. ~~Popups inside the window for 1.0~~ **Decided (John, 2026-12-21):** yes. Option A behind API C
    until 1.0; a menu may not extend past the window edge until compositor popups (option B) exist.
-2. **Lifetime on `Element`** (option i): OK to change every app's `view` signature now, in one PR?
-3. **Variable row heights** (list option B): needed for 1.0 (mail, chat) or later?
-4. **Worker count:** one worker per app by default, or two (so one slow file read does not hold up a
-   second, unrelated job)? Each costs a thread out of 16 and a stack.
-5. **Combo and menu open state owned by the toolkit**: fine, or should apps be able to open a menu
-   from code (for example from a keyboard shortcut)? If yes, we add `Task::OpenMenu(id)`, not app
-   state.
+2. ~~Lifetime on `Element`~~ **Decided (John, 2026-12-21):** yes, option (i), all apps' `view`
+   signatures change now in one PR.
+3. **Variable row heights** (list option B): *recommended, pending John:* uniform height for 1.0,
+   with `.estimated_row_height(..)` added later without a break (mail and chat lists can use a fixed
+   two-line row until then).
+4. ~~Worker count~~ **Decided (John, 2026-12-21):** one lazily started worker per app; the pool can
+   grow later as a backend detail.
+5. **Combo and menu open state owned by the toolkit**: *recommended, pending John:* yes; no
+   `Task::OpenMenu`. The difference: with toolkit state, the app only sees the chosen item, and the
+   toolkit opens menus on click, Enter, Alt/F10 and the Menu key. `Task::OpenMenu(id)` would only be
+   needed to open a menu from app logic (an unusual shortcut); it can be added later without a break.
 
 ## Consequences
 
