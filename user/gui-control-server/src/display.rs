@@ -175,7 +175,7 @@ impl Display {
     /// neighbouring rectangles meet without gaps or overlap.
     /// An edge at the logical output's right or bottom maps to the
     /// physical one, so rounding never leaves a strip undrawn.
-    fn physical(&self, Rect(x, y, width, height): Rect) -> Rect {
+    pub fn physical(&self, Rect(x, y, width, height): Rect) -> Rect {
         let edge = |logical: u32, logical_end: u32, physical_end: u32| {
             if logical >= logical_end {
                 physical_end
@@ -196,6 +196,7 @@ impl Display {
     }
 
     /// Physical rows above the logical row `y`.
+    #[cfg(feature = "bundled-wallpaper")]
     pub fn physical_rows(&self, y: u32) -> u32 {
         self.physical(Rect(0, 0, 0, y)).3
     }
@@ -385,20 +386,7 @@ impl Display {
                 Ink::Lining => lining,
                 Ink::Border(255) => border,
                 Ink::Border(alpha) | Ink::Shadow(alpha) => {
-                    let address = COMPOSITE as usize
-                        + y as usize * self.staging_pitch.get()
-                        + x as usize * self.bytes_per_pixel;
-                    let mut old = [0u8; 4];
-                    // SAFETY: compose_clipped initialized the staging mapping. Frame
-                    // visits only the current physical clip. Copy exactly 3 or 4 bytes.
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            core::ptr::without_provenance::<u8>(address),
-                            old.as_mut_ptr(),
-                            self.bytes_per_pixel,
-                        );
-                    }
-                    let old = u32::from_le_bytes(old);
+                    let old = self.staged(x, y);
                     let target = if matches!(ink, Ink::Shadow(_)) {
                         0
                     } else {
@@ -418,6 +406,24 @@ impl Display {
             self.write_pixel(x, y, &pixel);
         });
         Ok(())
+    }
+
+    fn staged(&self, x: u32, y: u32) -> u32 {
+        assert!(self.staging.get() && x < self.output.width && y < self.output.height);
+        let address = COMPOSITE as usize
+            + y as usize * self.staging_pitch.get()
+            + x as usize * self.bytes_per_pixel;
+        let mut old = [0u8; 4];
+        // SAFETY: compose_clipped initialized the staging mapping. The caller
+        // visits only the current physical clip. Copy exactly 3 or 4 bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                core::ptr::without_provenance::<u8>(address),
+                old.as_mut_ptr(),
+                self.bytes_per_pixel,
+            );
+        }
+        u32::from_le_bytes(old)
     }
 
     fn write_pixel(&self, x: u32, y: u32, pixel: &[u8; 4]) {
@@ -518,35 +524,8 @@ impl Display {
         Ok(())
     }
 
-    #[cfg(target_os = "none")]
-    /// Draw `label` on an opaque strip `width` logical pixels wide and one
-    /// line high.
-    pub fn present_panel_label(
-        &self,
-        x: usize,
-        y: usize,
-        width: usize,
-        label: &str,
-        [background, foreground]: [[u8; 3]; 2],
-    ) -> Result<(), Error> {
-        let (x, y, width) = (x as u32, y as u32, width as u32);
-        if width <= 4 {
-            return Err(Error::InvalidArgument);
-        }
-        self.fill_rect(x, y, width, 16, background)?;
-        self.text_in(x + 4, y, width - 4, label, foreground)
-    }
-
-    /// Draw a 16x16 shape (`#` = `foreground`) on `background`, clipped like
-    /// every other desktop element. Used for the compositor-owned tray icons.
-    pub fn shape_icon(
-        &self,
-        x: u32,
-        y: u32,
-        shape: &[&[u8; 16]; 16],
-        foreground: [u8; 3],
-        background: [u8; 3],
-    ) {
+    /// Draw the foreground only, keeping the underlying panel intact.
+    pub fn shape_icon(&self, x: u32, y: u32, shape: &[&[u8; 16]; 16], foreground: [u8; 3]) {
         let area = self.physical(Rect(x, y, 16, 16));
         let Some(Rect(left, top, width, height)) = self
             .clipped(area)
@@ -554,7 +533,7 @@ impl Display {
         else {
             return;
         };
-        let (on, off) = (self.encode_rgb(foreground), self.encode_rgb(background));
+        let on = self.encode_rgb(foreground);
         // Nearest-neighbour: each physical pixel shows the shape pixel under it.
         let source = |physical: u32, origin: u32, extent: u32| {
             (((physical - origin) * 16) / extent.max(1)).min(15) as usize
@@ -563,12 +542,14 @@ impl Display {
             for column in left..left + width {
                 let set =
                     shape[source(row, area.1, area.3)][source(column, area.0, area.2)] == b'#';
-                self.write_pixel(column, row, if set { &on } else { &off });
+                if set {
+                    self.write_pixel(column, row, &on);
+                }
             }
         }
     }
 
-    pub fn start_icon(&self, x: u32, y: u32, background: [u8; 3]) {
+    pub fn start_icon(&self, x: u32, y: u32) {
         const WIDTH: u32 = 24;
         const HEIGHT: u32 = 16;
         const ICON: &[u8; (WIDTH * HEIGHT * 4) as usize] =
@@ -587,6 +568,14 @@ impl Display {
                 let offset = (sy * WIDTH + sx) as usize * 4;
                 let color = &ICON[offset..offset + 4];
                 let alpha = u16::from(color[3]);
+                if alpha == 0 {
+                    continue;
+                }
+                let old = self.staged(column, row);
+                let background = self.channels.map(|(shift, bits)| {
+                    let mask = (1u32 << bits) - 1;
+                    ((((old >> shift) & mask) * 255 + mask / 2) / mask) as u8
+                });
                 let rgb = core::array::from_fn(|i| {
                     ((u16::from(color[i]) * alpha + u16::from(background[i]) * (255 - alpha) + 127)
                         / 255) as u8

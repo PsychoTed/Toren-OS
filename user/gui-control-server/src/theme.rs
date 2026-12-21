@@ -23,18 +23,37 @@ const STACK: u64 = 0x2302_1000;
 const STACK_BYTES: u64 = 16 * 1024;
 const CALL_NS: u64 = 500_000_000;
 
+// Only the compositor publishes ACTIVE. Readers of a single frame never
+// mix a new text palette with a previous tint or contrast decision.
+static ACTIVE: ThemeCache = ThemeCache::empty();
+pub fn begin_frame() {
+    ACTIVE.publish(SELECTED.read());
+}
 static SELECTED: ThemeCache = ThemeCache::empty();
 static NOTIFY: AtomicU32 = AtomicU32::new(0);
 static REVISION: AtomicU64 = AtomicU64::new(0);
 static LANGUAGE_CHANGED: AtomicBool = AtomicBool::new(false);
 
 pub fn style() -> toren_settings::Style {
-    SELECTED.read().style()
+    let style = ACTIVE.read().style();
+    #[cfg(feature = "test-glass")]
+    {
+        let case = CASE.load(Ordering::Relaxed);
+        if case != 0 {
+            return toren_settings::Style {
+                wallpaper_glass: case >= 1100,
+                corner_radius: ((case % 100) / 2) as u8,
+                window_shadow: !case.is_multiple_of(2),
+                ..style
+            };
+        }
+    }
+    style
 }
 
 /// The palette of the selected theme.
 pub fn palette() -> Palette {
-    SELECTED.read().palette()
+    ACTIVE.read().palette()
 }
 
 /// Read the selected theme once, then follow changes from a thread. An
@@ -45,6 +64,7 @@ pub fn start(settings: Option<Handle>, completion: Notification) {
         load(Client(Endpoint(handle))).unwrap_or(0),
         Ordering::Release,
     );
+    begin_frame();
     NOTIFY.store(completion.0.raw(), Ordering::Release);
     let arg = u64::from(handle.raw());
     // SAFETY: Reserved disjoint stack with unmapped guard pages around it,
@@ -203,4 +223,28 @@ extern "C" fn watch_main(arg: u64) -> ! {
     }
     let _ = libtoren::debug_write("gui-theme: watcher stopped\n");
     libtoren::thread_exit()
+}
+
+#[cfg(feature = "test-glass")]
+pub static CASE: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(feature = "test-glass")]
+pub static FRAME_NS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "test-glass")]
+pub fn timing(label: &str, id: u64, start: u64) {
+    report(
+        label,
+        id,
+        clock_get().unwrap_or(start).saturating_sub(start),
+    )
+}
+#[cfg(feature = "test-glass")]
+pub fn report(label: &str, id: u64, value: u64) {
+    use core::fmt::Write;
+    let mut line = Line([0; 96], 0);
+    let _ = writeln!(line, "glass-test {label} {id} {value}");
+    if let Ok(msg) = core::str::from_utf8(&line.0[..line.1]) {
+        let _ = libtoren::debug_write(msg);
+    }
 }

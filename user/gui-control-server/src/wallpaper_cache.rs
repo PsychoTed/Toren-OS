@@ -22,6 +22,9 @@ const LIMIT: u64 = DECODED - BASE;
 /// column).
 #[derive(Default)]
 pub struct Cache {
+    blurred: Option<Blurred>,
+    applied: Option<(toren_settings::Style, toren_settings::Palette)>,
+    washes: [Option<crate::glass::Wash>; 5],
     decoded: Option<Decoded>,
     plan: Option<Plan>,
     mapped: u64,
@@ -111,6 +114,9 @@ impl Cache {
     }
 
     fn clear(&mut self) {
+        self.applied = None;
+        self.washes = [None; 5];
+        self.blurred = None;
         if self.mapped != 0 {
             // SAFETY: No references survive load/paint and this is the
             // existing anonymous mapping of the private arena.
@@ -160,5 +166,145 @@ impl Drop for Decoded {
     fn drop(&mut self) {
         // SAFETY: The borrow from bytes cannot outlive the mapping.
         let _ = unsafe { mem_unmap(DECODED, self.pages * PAGE) };
+    }
+}
+// Display-thread-only mapping, between the decoder and composition arenas.
+const GLASS: u64 = DECODED + DECODED_BYTES;
+struct Blurred {
+    bytes: u64,
+    width: usize,
+    count: usize,
+    strength: u8,
+    bounds: ([u8; 3], [u8; 3]),
+}
+
+impl Drop for Blurred {
+    fn drop(&mut self) {
+        // SAFETY: all samples borrow this mapping, so none survive Drop.
+        let _ = unsafe { mem_unmap(GLASS, self.bytes) };
+    }
+}
+
+impl Blurred {
+    fn pixels(&self) -> &[crate::glass::Pixel] {
+        // SAFETY: build initialized count pixels and no writer survives it.
+        unsafe { core::slice::from_raw_parts(GLASS as *const crate::glass::Pixel, self.count) }
+    }
+}
+
+impl Cache {
+    fn build(&self, strength: u8) -> Result<Blurred, Error> {
+        let decoded = self.decoded.as_ref().ok_or(Error::InvalidArgument)?;
+        let theme = Self::theme(decoded).ok_or(Error::InvalidArgument)?;
+        let full = self.plan.as_ref().ok_or(Error::InvalidArgument)?;
+        let (w, h) = (full.width.div_ceil(4), full.height.div_ceil(4));
+        let plan = Plan::new(&theme, w, h, h);
+        let width = w as usize;
+        let count = width.checked_mul(h as usize).ok_or(Error::NoMemory)?;
+        let scratch = width.max(h as usize);
+        let bytes = ((count + scratch) as u64 * 4).div_ceil(PAGE) * PAGE;
+        if bytes > 16 << 20 {
+            return Err(Error::NoMemory);
+        }
+        // SAFETY: exclusive display arena. The previous cache was dropped
+        // before mapping, and this whole span ends below COMPOSITE.
+        unsafe { mem_map(GLASS, bytes, 1) }?;
+        // SAFETY: exactly count + scratch pixels fit in the mapping above.
+        let buffer = unsafe {
+            core::slice::from_raw_parts_mut(GLASS as *mut crate::glass::Pixel, count + scratch)
+        };
+        let (data, tmp) = buffer.split_at_mut(count);
+        // Reuse the full-size column arena only while initializing. Restore
+        // the original plan before any subsequent wallpaper paint.
+        let (columns, overlay, _) = self.tables(full);
+
+        plan.columns(&theme, columns, overlay);
+        for (y, row) in data.chunks_mut(width).enumerate() {
+            plan.compose_span(
+                &theme,
+                columns,
+                overlay,
+                y as u32,
+                0,
+                row.as_flattened_mut(),
+            );
+        }
+        full.columns(&theme, columns, overlay);
+        let bounds = crate::glass::blur(data, width, tmp, strength);
+        Ok(Blurred {
+            bytes,
+            width,
+            count,
+            strength,
+            bounds,
+        })
+    }
+
+    pub fn refresh(&mut self, style: toren_settings::Style) {
+        let palette = crate::theme::palette();
+        if self.applied == Some((style, palette)) {
+            return;
+        }
+        // Also remember a failed allocation. Do not retry on every pointer event.
+        self.applied = Some((style, palette));
+        self.washes = [None; 5];
+        self.prepare(style);
+        if let Some(b) = &self.blurred {
+            self.washes = core::array::from_fn(|i| {
+                crate::glass::Wash::choose(style, palette, 1 << i, b.bounds)
+            });
+        }
+    }
+
+    fn prepare(&mut self, style: toren_settings::Style) {
+        if !style.wallpaper_glass || style.surfaces == 0 || self.plan.is_none() {
+            self.blurred = None;
+            return;
+        }
+        if self
+            .blurred
+            .as_ref()
+            .is_some_and(|b| b.strength == style.strength)
+        {
+            return;
+        }
+        self.blurred = None;
+        #[cfg(feature = "test-glass")]
+        let start = libtoren::clock_get().unwrap_or_default();
+        match self.build(style.strength) {
+            Ok(blurred) => {
+                #[cfg(feature = "test-glass")]
+                crate::theme::timing("blur", blurred.bytes, start);
+                self.blurred = Some(blurred);
+            }
+            Err(_) => {
+                let _ =
+                    libtoren::debug_write("gui-desktop: glass unavailable, using opaque panels\n");
+            }
+        }
+    }
+
+    pub fn paint_glass(&self, display: &Display, rect: Rect, bit: u8) -> Result<bool, Error> {
+        let (Some(b), Some(plan)) = (&self.blurred, &self.plan) else {
+            return Ok(false);
+        };
+        let Some(Rect(x, y, w, h)) = display.physical(rect).intersect(display.physical_clip())
+        else {
+            return Ok(true);
+        };
+        let Some(wash) = self.washes[bit.trailing_zeros() as usize] else {
+            return Ok(false);
+        };
+        let (_, _, row) = self.tables(plan);
+        let row = &mut row[..w as usize * 4];
+        let data = b.pixels();
+        for line in y..y + h {
+            for (i, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let [r, g, blue] = wash.sample(data, b.width, x + i as u32, line);
+                *pixel = [blue, g, r, 0];
+            }
+            display.present_physical(x, line, row)?;
+        }
+        Ok(true)
     }
 }
