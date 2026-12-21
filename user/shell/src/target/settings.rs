@@ -8,7 +8,7 @@ use super::{BRIGHT, DIM, GREEN, NORMAL, RED, Shell};
 use crate::text::Msg;
 use core::fmt::Write;
 use libtoren::{Deadline, Endpoint, clock_get};
-use toren_settings::{Client, Key, Scope, Theme, Value};
+use toren_settings::{Batch, Client, ClientError, Key, MAX_BATCH, Scope, Status, Theme, Value};
 
 macro_rules! out {
     ($s:expr, $($arg:tt)*) => {{ let _ = write!($s.out, $($arg)*); }};
@@ -32,19 +32,44 @@ impl Shell {
     }
 
     fn save(&mut self, client: Client, value: Value, done: Msg) -> bool {
-        if value.key().scope() == Scope::Desktop {
+        self.save_values(client, core::slice::from_ref(&value), done)
+    }
+
+    fn save_values(&mut self, client: Client, values: &[Value], done: Msg) -> bool {
+        if values.iter().any(|v| v.key().scope() == Scope::Desktop) {
             out!(self, "{RED}{}{NORMAL}\n", self.t(Msg::SettingsDesktopOnly));
             return false;
         }
-        match client.set(value, Self::deadline(SAVE_NS)) {
+        let result = match values {
+            [value] => client.set(*value, Self::deadline(SAVE_NS)),
+            _ => match Batch::new(values) {
+                Ok(batch) => client.set_batch(batch, Self::deadline(SAVE_NS)),
+                Err(_) => {
+                    self.settings_usage();
+                    return false;
+                }
+            },
+        };
+        match result {
             Ok(_) => {
-                out!(
-                    self,
-                    "{GREEN}{}{NORMAL} {} = {value}\n",
-                    self.t(done),
-                    value.key().name()
-                );
+                for value in values {
+                    out!(
+                        self,
+                        "{GREEN}{}{NORMAL} {} = {value}\n",
+                        self.t(done),
+                        value.key().name()
+                    );
+                }
                 true
+            }
+            Err(ClientError::Service(status @ (Status::Contrast | Status::ReservedColour))) => {
+                let msg = if status == Status::Contrast {
+                    Msg::ThemeContrast
+                } else {
+                    Msg::ThemeReserved
+                };
+                out!(self, "{RED}{}{NORMAL}\n", self.t(msg));
+                false
             }
             Err(e) => {
                 out!(
@@ -81,7 +106,24 @@ impl Shell {
                     return;
                 }
             },
-            (Some("reset"), None, None) => Key::Theme.default_value(),
+            (Some("reset"), None, None) => {
+                let Some(client) = self.settings_client() else {
+                    return;
+                };
+                match client.reset_theme(Self::deadline(SAVE_NS)) {
+                    Ok(_) => out!(
+                        self,
+                        "{GREEN}{}{NORMAL} theme.selected = night\n",
+                        self.t(Msg::SettingsReset)
+                    ),
+                    Err(e) => out!(
+                        self,
+                        "{RED}{}: {e:?}{NORMAL}\n",
+                        self.t(Msg::SettingsFailed)
+                    ),
+                }
+                return;
+            }
             _ => {
                 out!(
                     self,
@@ -94,16 +136,43 @@ impl Shell {
         let Some(client) = self.settings_client() else {
             return;
         };
-        let done = if args.trim() == "reset" {
-            Msg::SettingsReset
-        } else {
-            Msg::SettingsSaved
-        };
-        self.save(client, value, done);
+        self.save(client, value, Msg::SettingsSaved);
     }
 
     pub(super) fn settings_cmd(&mut self, args: &str) {
         let mut words = args.split_whitespace();
+        if words.clone().next() == Some("set")
+            && words.clone().nth(1).is_some_and(|s| s.contains('='))
+        {
+            let mut values = [Value::Theme(Theme::Night); MAX_BATCH];
+            let mut count = 0;
+            for pair in words.skip(1) {
+                let Some((name, text)) = pair.split_once('=') else {
+                    return self.settings_usage();
+                };
+                // All ten roles must fit the 200-byte interactive line.
+                let Some(key) = Key::from_name(name).or_else(|| {
+                    Key::ALL
+                        .into_iter()
+                        .find(|k| k.name().strip_prefix("theme.override.") == Some(name))
+                }) else {
+                    return self.settings_usage();
+                };
+                let Some(slot) = values.get_mut(count) else {
+                    return self.settings_usage();
+                };
+                let Some(value) = parse_setting(key, text) else {
+                    out!(self, "{RED}{} {text}{NORMAL}\n", self.t(Msg::InvalidValue));
+                    return;
+                };
+                *slot = value;
+                count += 1;
+            }
+            if let Some(client) = self.settings_client() {
+                self.save_values(client, &values[..count], Msg::SettingsSaved);
+            }
+            return;
+        }
         let (action, name, value) = (words.next(), words.next(), words.next());
         if words.next().is_some() {
             return self.settings_usage();
@@ -151,7 +220,7 @@ impl Shell {
                 }
             }
             ("set", Some(text)) => {
-                let Some(value) = key.parse(text) else {
+                let Some(value) = parse_setting(key, text) else {
                     out!(self, "{RED}{} {text}{NORMAL}\n", self.t(Msg::InvalidValue));
                     return;
                 };
@@ -173,7 +242,7 @@ impl Shell {
     fn settings_usage(&mut self) {
         out!(
             self,
-            "{}: settings [list] | get <key> | set <key> <value> | reset <key>\n",
+            "{}: settings [list] | get <key> | set <key> <value> | set key=value [...] | reset <key>\n",
             self.t(Msg::Usage)
         );
     }
@@ -191,4 +260,15 @@ impl Shell {
             out!(self, "{DIM}{}{NORMAL}\n", self.t(Msg::SettingsFailed));
         }
     }
+}
+
+fn parse_setting(key: Key, text: &str) -> Option<Value> {
+    let text = if key.quoted() {
+        text.strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .unwrap_or(text)
+    } else {
+        text
+    };
+    key.parse(text)
 }

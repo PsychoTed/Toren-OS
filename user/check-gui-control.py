@@ -1204,6 +1204,24 @@ def check_settings(monitor, scenario, screenshots=None):
                 for line in range(y, y + 16) for dx in range(8)}
         return background in cell and len(cell) > 1
 
+    def check_accent(expected, label):
+        # The first category has a two-pixel selection bar on the open menu.
+        inject_key(monitor, "meta_l")
+        deadline = time.monotonic() + 5
+        while True:
+            width, pixels = read_framebuffer(monitor)
+            offset = (40 * width + 11) * 3
+            if pixels[offset:offset + 3] == bytes.fromhex(expected):
+                break
+            if time.monotonic() >= deadline:
+                raise ValueError(f"{label} accent expected {expected}, found {pixels[offset:offset+3].hex()}")
+            time.sleep(0.1)
+        if screenshots:
+            path = Path(screenshots).resolve() / f"{label}.png"
+            qmp(monitor, "screendump", {"filename": str(path), "format": "png"})
+        inject_key(monitor, "esc")
+        time.sleep(0.25)
+
     initial = "day" if scenario == "persisted" else "night"
     inject_key(monitor, "meta_l")
     time.sleep(0.25)
@@ -1227,8 +1245,25 @@ def check_settings(monitor, scenario, screenshots=None):
         _, pixels = read_framebuffer(monitor)
         if pixels[:3] != bytes.fromhex("111827"):
             raise ValueError(f"Day pointer did not use text_bright: {pixels[:3].hex()}")
+        check_accent("155e75", "day-default")
+        type_keys([*"settings", "spc", *"set", "spc", *"accent", "equal"])
+        qmp(monitor, "send-key", {
+            "keys": [{"type": "qcode", "data": key} for key in ("shift", "3")],
+            "hold-time": 30,
+        })
+        time.sleep(0.1)
+        type_keys([*"123456", "spc", *"theme", "dot", *"glass", "dot", *"opacity", "equal", *"75", "ret"])
+        time.sleep(0.5)
+        check_accent("123456", "day-override")
         check_power_controls(monitor, "apps-restart", "day")
     elif scenario == "persisted":
+        check_accent("123456", "day-reboot")
+        type_keys([*"theme", "spc", *"reset", "ret"])
+        await_theme("night")
+        check_accent("56c8e8", "night-reset")
+        type_keys([*"theme", "spc", *"set", "spc", *"day", "ret"])
+        await_theme("day")
+        check_accent("155e75", "day-restored")
         # The fixed trusted view must still fill every pixel under Day.
         check_power_controls(monitor, "sak-off", "day")
 

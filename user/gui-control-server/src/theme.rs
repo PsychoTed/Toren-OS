@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! The selected theme (ADR-0028 section 5). The compositor never parses
-//! theme text: it receives the theme's number from the settings service
-//! and takes the bundled, compiled-in palette for it. Without the service
+//! theme text. It receives resolved numeric roles and style settings. Without the service
 //! it stays on Toren Night.
 //!
 //! The same reads select the desktop's language (`locale.language`), so
@@ -12,10 +11,10 @@
 //! endpoint and signals [`THEME_READY`] when the selected theme changes,
 //! so a change applies live with one repaint.
 
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use libtoren::{Deadline, Endpoint, Error, Handle, Notification, clock_get};
 use toren_settings::{
-    Client, ClientError, Key, Language, MAX_WATCH_NS, Palette, Scale, Status, Theme, Value,
+    Client, ClientError, Key, Language, MAX_WATCH_NS, Palette, Scale, Status, ThemeCache, Value,
 };
 
 use crate::{connections::THEME_READY, i18n};
@@ -24,14 +23,14 @@ const STACK: u64 = 0x2302_1000;
 const STACK_BYTES: u64 = 16 * 1024;
 const CALL_NS: u64 = 500_000_000;
 
-static SELECTED: AtomicU8 = AtomicU8::new(Theme::Night as u8);
+static SELECTED: ThemeCache = ThemeCache::empty();
 static NOTIFY: AtomicU32 = AtomicU32::new(0);
 static REVISION: AtomicU64 = AtomicU64::new(0);
 static LANGUAGE_CHANGED: AtomicBool = AtomicBool::new(false);
 
 /// The palette of the selected theme.
-pub fn palette() -> &'static Palette {
-    Theme::from_raw(SELECTED.load(Ordering::Acquire)).palette()
+pub fn palette() -> Palette {
+    SELECTED.read().palette()
 }
 
 /// Read the selected theme once, then follow changes from a thread. An
@@ -123,22 +122,16 @@ impl core::fmt::Write for Line {
 fn load(client: Client) -> Option<u64> {
     let now = clock_get().ok()?;
     let deadline = Deadline::At(now.saturating_add(CALL_NS));
-    if let Ok((Value::Language(language), _)) = client.get(Key::Language, deadline) {
-        let language = match language {
-            Language::English => i18n::Language::English,
-            Language::Swedish => i18n::Language::Swedish,
-        };
-        if i18n::select(language) {
-            LANGUAGE_CHANGED.store(true, Ordering::Release);
-        }
+    let (snapshot, revision) = client.appearance(deadline).ok()?;
+    let language = match snapshot.language() {
+        Language::English => i18n::Language::English,
+        Language::Swedish => i18n::Language::Swedish,
+    };
+    if i18n::select(language) {
+        LANGUAGE_CHANGED.store(true, Ordering::Release);
     }
-    match client.get(Key::Theme, deadline) {
-        Ok((Value::Theme(theme), revision)) => {
-            SELECTED.store(theme as u8, Ordering::Release);
-            Some(revision)
-        }
-        _ => None,
-    }
+    SELECTED.publish(snapshot);
+    Some(revision)
 }
 
 core::arch::global_asm!(
@@ -167,12 +160,22 @@ extern "C" fn watch_main(arg: u64) -> ! {
         let mut failures = 0u32;
         while let Ok(now) = clock_get() {
             match client.watch(revision, now.saturating_add(MAX_WATCH_NS / 2)) {
-                Ok(next) => {
+                Ok(_) => {
+                    let before = SELECTED.generation();
+                    let Some(applied) = load(client) else {
+                        failures += 1;
+                        if failures > 8 {
+                            break;
+                        }
+                        let _ = Notification(pause.handle()).wait(Deadline::At(
+                            clock_get().unwrap_or(now).saturating_add(1_000_000_000),
+                        ));
+                        continue;
+                    };
                     failures = 0;
-                    let before = SELECTED.load(Ordering::Acquire);
-                    revision = load(client).unwrap_or(next);
+                    revision = applied;
                     let language = LANGUAGE_CHANGED.swap(false, Ordering::AcqRel);
-                    if (SELECTED.load(Ordering::Acquire) != before || language)
+                    if (SELECTED.generation() != before || language)
                         && completion.signal(THEME_READY).is_err()
                     {
                         break;

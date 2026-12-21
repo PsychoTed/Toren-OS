@@ -529,7 +529,7 @@ fn render(
                     .or_else(|| get_raster('?', FontWeight::Regular, raster))
                     .expect("basic Latin includes the fallback glyph")
             });
-            let ink_rgb = rgb(theme, cell.color);
+            let ink_rgb = rgb(&theme, cell.color);
             let left = glyph
                 .as_ref()
                 .map_or(0, |glyph| cell_w.saturating_sub(glyph.width()) / 2);

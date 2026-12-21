@@ -1,7 +1,7 @@
 # ADR-0031: Desktop shell: top bar, dock, start tree, window style, glass look and workspaces
 
 - **Status:** Proposal
-- **Implementation:** Colour audit implemented for title strips, pointer and menu hints. Window shape, shadows and glass remain planned.
+- **Implementation:** Style keys are validated and saved. High Contrast disables glass in the resolved snapshot. Rendering of corner masks, shadows and wallpaper glass remains planned.
 - **Type:** Architecture
 - **Date:** 2026-12-17
 

@@ -5,10 +5,15 @@
 use core::fmt;
 use libtoren::{Deadline, Endpoint, Error, Message, wire::Packet};
 
+mod appearance;
+pub use appearance::*;
+
 pub const SCHEMA: u32 = 1;
 const PROTOCOL: u16 = 5;
 const VERSION: u16 = 1;
-pub const BUFFER: usize = 32;
+pub const MAX_BATCH: usize = 18; // Base theme plus every style key.
+pub const BUFFER: usize = 16 + 8 * MAX_BATCH;
+pub const REPLY_BYTES: usize = 32;
 pub const MAX_WATCH_NS: u64 = 10_000_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +31,23 @@ pub enum Key {
     DockPosition = 9,
     DisplayScale = 10,
     AutoHide = 11,
+    OverrideBackground = 12,
+    OverrideSurface = 13,
+    OverrideSurfaceRaised = 14,
+    OverrideText = 15,
+    OverrideTextBright = 16,
+    OverrideTextDim = 17,
+    OverrideAccent = 18,
+    OverrideOk = 19,
+    OverrideWarning = 20,
+    OverrideError = 21,
+    CornerRadius = 22,
+    WindowShadow = 23,
+    GlassMode = 24,
+    GlassTint = 25,
+    GlassOpacity = 26,
+    GlassStrength = 27,
+    GlassSurfaces = 28,
 }
 
 /// A movable desktop component (ADR-0028 section 6).
@@ -225,7 +247,7 @@ pub const HIGH_CONTRAST: Palette = Palette {
     text: rgb(0xFFFFFF),
     text_bright: rgb(0xFFFFFF),
     text_dim: rgb(0xE0E0E0),
-    accent: rgb(0x00E5FF),
+    accent: rgb(0x00FFFF),
     ok: rgb(0x00FF66),
     warning: rgb(0xFFE000),
     error: rgb(0xFF9999),
@@ -242,6 +264,7 @@ pub enum Value {
     /// `display.scale`: percent, or `Scale::AUTO` (chosen from the screen).
     Scale(Scale),
     AutoHide(AutoHide),
+    Appearance(Setting),
 }
 
 /// The desktop scale in percent (ADR-0033 section 8): `auto`, or one of
@@ -315,7 +338,7 @@ pub fn auto_scale(width: u32, height: u32, (width_cm, height_cm): (u8, u8)) -> u
 }
 
 impl Key {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 29] = [
         Self::Language,
         Self::Theme,
         Self::LayoutLocked,
@@ -328,6 +351,23 @@ impl Key {
         Self::DockPosition,
         Self::DisplayScale,
         Self::AutoHide,
+        Self::OverrideBackground,
+        Self::OverrideSurface,
+        Self::OverrideSurfaceRaised,
+        Self::OverrideText,
+        Self::OverrideTextBright,
+        Self::OverrideTextDim,
+        Self::OverrideAccent,
+        Self::OverrideOk,
+        Self::OverrideWarning,
+        Self::OverrideError,
+        Self::CornerRadius,
+        Self::WindowShadow,
+        Self::GlassMode,
+        Self::GlassTint,
+        Self::GlassOpacity,
+        Self::GlassStrength,
+        Self::GlassSurfaces,
     ];
 
     /// The component whose placement this key stores.
@@ -358,12 +398,37 @@ impl Key {
             Self::DockPosition => "desktop.primary.dock.position",
             Self::DisplayScale => "display.scale",
             Self::AutoHide => "desktop.autohide",
+            Self::OverrideBackground => "theme.override.background",
+            Self::OverrideSurface => "theme.override.surface",
+            Self::OverrideSurfaceRaised => "theme.override.surface_raised",
+            Self::OverrideText => "theme.override.text",
+            Self::OverrideTextBright => "theme.override.text_bright",
+            Self::OverrideTextDim => "theme.override.text_dim",
+            Self::OverrideAccent => "theme.override.accent",
+            Self::OverrideOk => "theme.override.ok",
+            Self::OverrideWarning => "theme.override.warning",
+            Self::OverrideError => "theme.override.error",
+            Self::CornerRadius => "theme.corner_radius",
+            Self::WindowShadow => "theme.window_shadow",
+            Self::GlassMode => "theme.glass.mode",
+            Self::GlassTint => "theme.glass.tint",
+            Self::GlassOpacity => "theme.glass.opacity",
+            Self::GlassStrength => "theme.glass.strength",
+            Self::GlassSurfaces => "theme.glass.surfaces",
         }
     }
 
     /// Values stored as quoted strings in the settings files.
     pub fn quoted(self) -> bool {
-        !matches!(self, Self::LayoutLocked | Self::RepeatDelay)
+        !matches!(
+            self,
+            Self::LayoutLocked
+                | Self::RepeatDelay
+                | Self::CornerRadius
+                | Self::WindowShadow
+                | Self::GlassOpacity
+                | Self::GlassSurfaces
+        )
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
@@ -399,6 +464,7 @@ impl Key {
             Self::DockPosition => Value::Position(Component::Dock, Placement::Docked),
             Self::DisplayScale => Value::Scale(Scale::AUTO),
             Self::AutoHide => Value::AutoHide(AutoHide::Off),
+            key => Value::Appearance(Setting::default_for(key)),
         }
     }
 
@@ -423,11 +489,15 @@ impl Key {
             (Self::DisplayScale, raw) => Value::Scale(Scale::from_raw(raw)?),
             (Self::AutoHide, 0) => Value::AutoHide(AutoHide::Off),
             (Self::AutoHide, 1) => Value::AutoHide(AutoHide::Maximized),
+            (key, _) if key.is_style() => Value::Appearance(Setting::decode(key, raw)?),
             _ => return None,
         })
     }
 
     pub fn parse(self, text: &str) -> Option<Value> {
+        if self.is_style() {
+            return Setting::parse(self, text).map(Value::Appearance);
+        }
         let raw = match (self, text) {
             (Self::Language, "en") | (Self::Theme, "night") | (Self::LayoutLocked, "false") => 0,
             (Self::Language, "sv") | (Self::Theme, "day") | (Self::LayoutLocked, "true") => 1,
@@ -459,6 +529,7 @@ impl Value {
             Self::ClockLook(_) => Key::ClockLook,
             Self::Scale(_) => Key::DisplayScale,
             Self::AutoHide(_) => Key::AutoHide,
+            Self::Appearance(v) => v.key(),
         }
     }
 
@@ -472,6 +543,7 @@ impl Value {
             Self::ClockLook(look) => look as u32,
             Self::Scale(Scale(percent)) => u32::from(percent),
             Self::AutoHide(mode) => mode as u32,
+            Self::Appearance(v) => v.raw(),
         }
     }
 }
@@ -481,6 +553,7 @@ impl fmt::Display for Value {
         match self {
             Self::Language(Language::English) => text.write_str("en"),
             Self::Language(Language::Swedish) => text.write_str("sv"),
+            Self::Appearance(v) => v.fmt(text),
             Self::Theme(Theme::Night) => text.write_str("night"),
             Self::Theme(Theme::Day) => text.write_str("day"),
             Self::Theme(Theme::HighContrast) => text.write_str("high-contrast"),
@@ -515,10 +588,47 @@ pub enum Authority {
     Read,
 }
 
+/// Nonempty, unique keys in one file. Constructed identically on both sides.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Batch {
+    values: [Value; MAX_BATCH],
+    len: usize,
+}
+impl Batch {
+    pub fn new(input: &[Value]) -> Result<Self, Error> {
+        let first = input.first().ok_or(Error::InvalidArgument)?;
+        if input.len() > MAX_BATCH {
+            return Err(Error::InvalidArgument);
+        }
+        for (i, &v) in input.iter().enumerate() {
+            if v.key().scope() != first.key().scope()
+                || input[..i].iter().any(|prev| prev.key() == v.key())
+                || v.key().value(v.raw()) != Some(v)
+            {
+                return Err(Error::InvalidArgument);
+            }
+        }
+        let mut values = [*first; MAX_BATCH];
+        values[..input.len()].copy_from_slice(input);
+        Ok(Self {
+            values,
+            len: input.len(),
+        })
+    }
+    pub fn values(&self) -> &[Value] {
+        &self.values[..self.len]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Bounded inline storage keeps IPC allocation-free in the guest.
+#[allow(clippy::large_enum_variant)]
 pub enum Request {
+    Snapshot,
+    ResetTheme,
     Get(Key),
     Set(Value),
+    SetBatch(Batch),
     Watch { after: u64, until: u64 },
 }
 
@@ -527,6 +637,9 @@ impl Request {
     pub fn authorize(self, authority: Authority) -> Result<Self, Error> {
         let desktop = authority == Authority::Desktop;
         let allowed = match self {
+            Self::Snapshot => !desktop,
+            Self::ResetTheme => authority == Authority::General,
+            Self::SetBatch(batch) => Self::Set(batch.values()[0]).authorize(authority).is_ok(),
             Self::Set(_) if authority == Authority::Read => false,
             Self::Set(value) => (value.key().scope() == Scope::Desktop) == desktop,
             Self::Get(key) => !desktop || key.scope() == Scope::Desktop,
@@ -537,8 +650,11 @@ impl Request {
 
     fn op(self) -> u32 {
         match self {
+            Self::Snapshot => 5,
+            Self::ResetTheme => 6,
             Self::Get(_) => 1,
             Self::Set(_) => 2,
+            Self::SetBatch(_) => 8,
             Self::Watch { .. } => 3,
         }
     }
@@ -546,6 +662,8 @@ impl Request {
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let packet = packet(bytes)?;
         match (packet.op, packet.payload) {
+            (5, []) => Ok(Self::Snapshot),
+            (6, []) => Ok(Self::ResetTheme),
             (1, [a, b, c, d]) => Key::decode(u32::from_le_bytes([*a, *b, *c, *d]))
                 .map(Self::Get)
                 .ok_or(Error::InvalidArgument),
@@ -555,6 +673,17 @@ impl Request {
                 key.value(u32::from_le_bytes([*a, *b, *c, *d]))
                     .map(Self::Set)
                     .ok_or(Error::InvalidArgument)
+            }
+            (8, payload) if payload.len() <= 8 * MAX_BATCH && payload.len().is_multiple_of(8) => {
+                let mut values = [Value::Theme(Theme::Night); MAX_BATCH];
+                for (v, pair) in values.iter_mut().zip(payload.as_chunks::<8>().0) {
+                    let key = Key::decode(u32::from_le_bytes(pair[..4].try_into().unwrap()))
+                        .ok_or(Error::InvalidArgument)?;
+                    *v = key
+                        .value(u32::from_le_bytes(pair[4..].try_into().unwrap()))
+                        .ok_or(Error::InvalidArgument)?;
+                }
+                Batch::new(&values[..payload.len() / 8]).map(Self::SetBatch)
             }
             (3, payload) if payload.len() == 16 => Ok(Self::Watch {
                 after: u64::from_le_bytes(payload[..8].try_into().unwrap()),
@@ -566,9 +695,22 @@ impl Request {
 
     fn write(self, buf: &mut [u8; BUFFER]) -> Result<usize, Error> {
         let len = match self {
+            Self::Snapshot | Self::ResetTheme => 0,
             Self::Get(key) => {
                 buf[16..20].copy_from_slice(&(key as u32).to_le_bytes());
                 4
+            }
+            Self::SetBatch(batch) => {
+                for (pair, v) in buf[16..]
+                    .as_chunks_mut::<8>()
+                    .0
+                    .iter_mut()
+                    .zip(batch.values())
+                {
+                    pair[..4].copy_from_slice(&(v.key() as u32).to_le_bytes());
+                    pair[4..].copy_from_slice(&v.raw().to_le_bytes());
+                }
+                8 * batch.values().len()
             }
             Self::Set(value) => {
                 if let Value::Position(_, placement) = value
@@ -598,6 +740,8 @@ pub enum Status {
     Storage = 2,
     Busy = 3,
     Expired = 4,
+    Contrast = 5,
+    ReservedColour = 6,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -632,6 +776,8 @@ impl Reply {
             2 => Status::Storage,
             3 => Status::Busy,
             4 => Status::Expired,
+            5 => Status::Contrast,
+            6 => Status::ReservedColour,
             _ => return Err(Error::InvalidArgument),
         };
         let value = match (key, status, p.len()) {
@@ -682,6 +828,16 @@ impl Client {
     pub fn get(self, key: Key, deadline: Deadline) -> Result<(Value, u64), ClientError> {
         let reply = self.call(Request::Get(key), Some(key), deadline)?;
         Ok((reply.value.ok_or(Error::InvalidArgument)?, reply.revision))
+    }
+
+    pub fn reset_theme(self, deadline: Deadline) -> Result<u64, ClientError> {
+        Ok(self.call(Request::ResetTheme, None, deadline)?.revision)
+    }
+
+    pub fn set_batch(self, batch: Batch, deadline: Deadline) -> Result<u64, ClientError> {
+        Ok(self
+            .call(Request::SetBatch(batch), None, deadline)?
+            .revision)
     }
 
     pub fn set(self, value: Value, deadline: Deadline) -> Result<u64, ClientError> {
@@ -777,6 +933,10 @@ mod tests {
                     ("surface_raised", p.surface_raised),
                 ] {
                     let ratio = contrast(colour, back);
+                    assert_eq!(
+                        meets_contrast(colour, back, (minimum * 10.0) as u8),
+                        ratio >= minimum
+                    );
                     let exempt =
                         theme == Theme::Night && (role == "text_dim" || ground != "background");
                     assert!(
@@ -978,6 +1138,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn batch_protocol_and_authority() {
+        let mut full = [Value::Theme(Theme::Day); MAX_BATCH];
+        for (i, key) in Key::ALL.into_iter().filter(|k| k.is_style()).enumerate() {
+            full[i + 1] = key.default_value();
+        }
+        let max = Request::SetBatch(Batch::new(&full).unwrap());
+        let mut packet = [0; BUFFER];
+        assert_eq!(max.write(&mut packet), Ok(BUFFER));
+        assert_eq!(Request::decode(&packet), Ok(max));
+        let a = Value::Theme(Theme::Day);
+        let b = Key::CornerRadius.default_value();
+        assert!(Batch::new(&[]).is_err());
+        assert!(Batch::new(&[a, a]).is_err());
+        assert!(Batch::new(&[a, Key::Language.default_value()]).is_err());
+        assert!(Batch::new(&[a, Value::LayoutLocked(true)]).is_err());
+        let request = Request::SetBatch(Batch::new(&[a, b]).unwrap());
+        assert!(request.authorize(Authority::General).is_ok());
+        assert!(request.authorize(Authority::Read).is_err());
+        assert!(request.authorize(Authority::Desktop).is_err());
+        let mut buf = [0; BUFFER];
+        let n = request.write(&mut buf).unwrap();
+        assert_eq!(Request::decode(&buf[..n]), Ok(request));
+        buf.copy_within(16..24, 24);
+        assert!(Request::decode(&buf[..n]).is_err());
+    }
     #[test]
     fn watch_carries_revision_and_absolute_deadline() {
         let mut buffer = [0; BUFFER];

@@ -2,11 +2,43 @@
 
 **Status:** guide for the design in [ADR-0028](adr/0028-settings-storage-and-themes.md) (themes) and
 [ADR-0031](adr/0031-desktop-shell-layout-glass-and-workspaces.md) (glass, window style).
-Today choosing a bundled theme is implemented (`theme list | set <name> | reset` in the GUI
-terminal, live apply, saved across reboots on disk); custom theme files, overrides and
-glass arrive with the steps in those ADRs. Commands (`theme export`, `theme check`) and key names here are
-the target; if the code and this guide
-ever disagree, the code's schema wins and this guide is a bug.
+The GUI terminal can select a bundled theme, override any of its ten colour roles and
+store style preferences. Colours apply live. Disk-backed settings survive a reboot.
+A RAM-only session loses its settings at shutdown.
+
+## Try it now
+
+```text
+theme set day
+settings set theme.override.accent "#123456"
+settings get theme.override.accent
+settings reset theme.override.accent
+theme reset
+```
+
+Use `settings set key=value key=value` for one atomic update of up to 18 distinct
+keys in the same scope. The service checks the final combination before saving.
+Colour roles can omit `theme.override.` in this form so a complete palette fits
+the interactive line. For example, to switch all ten roles to black on white, run
+
+```text
+settings set background=#FFFFFF surface=#FFFFFF surface_raised=#FFFFFF text=#000000 text_bright=#000000 text_dim=#000000 accent=#000000 ok=#000000 warning=#000000 error=#000000
+```
+
+If a stored style fails validation, the service logs the failure and uses the selected
+base theme with default styles. Other settings remain available. The next successful
+write to that file removes the invalid style group.
+
+A single-key reset restores inheritance. Switching themes retains overrides, so the service
+rejects a switch if the resulting colours fail contrast. `theme reset` restores Night and
+all known theme defaults in one write. It preserves display scale, desktop layout and other
+preferences. Use `settings list` to see the stored values.
+
+The [settings table](../user/README.md#desktop-settings-service) gives the complete style ranges.
+For example, `settings set theme.glass.surfaces ["dock","menu"]` selects two surfaces.
+Use no spaces in the list at the shell. Corner radius, shadow and wallpaper glass are stored
+for the upcoming renderer. They have no visible effect yet. High Contrast always resolves
+glass to off while retaining the stored preference.
 
 Ordinary window titles follow the selected colours. The pointer and resize grips use
 a bright text core and a one-pixel background outline. Missing apps use a
@@ -14,15 +46,12 @@ blend of the text and dim text roles for readable labels on raised menus. Truste
 decorations, secure attention and the close prompt keep their fixed colours in every theme.
 Trusted window bodies also keep a fixed background while waiting for a frame and along scaling seams.
 
-## The short version
+## Planned theme files and export
 
 1. Copy a bundled theme as a starting point: `theme export toren-night > my-theme.conf`.
 2. Change colours, shape and glass in the file.
 3. Put it in `/users/<you>/settings/themes/` and run `theme set my-theme`.
 4. Changes apply live. `theme reset` goes back to Toren Night if you break something.
-
-Small tweaks need no file at all: `settings set theme.override.accent "#FF8800"` changes one colour on
-top of whatever theme is selected, and `theme reset` removes all overrides.
 
 ## What a theme file looks like
 
@@ -82,15 +111,18 @@ Toren Night defaults are listed in ADR-0028 section 5.
 enough, and falls back to `wallpaper` by itself if it starts to lag. `gpu` is reserved for when Toren has
 a GPU path. `off` gives solid colours. Details: ADR-0031 section 5.
 
-## Checks the system does for you
+## Validation today
 
-- **Readability:** every text role must reach 4.5:1 contrast (WCAG AA) on the colour it is drawn on,
-  glass included. If yours doesn't, the theme still loads, but glass opacity is raised until it does and
-  `theme check my-theme` tells you which pairs fail. High Contrast mode ignores your theme.
-- **Bounds:** sizes and opacities outside their ranges are clamped, unknown keys are reported and
-  ignored, and a file that fails to parse falls back to `base` (or Toren Night) instead of an unreadable
-  desktop.
-- **No look-alikes:** colours that come too close to the system's trust colours are nudged away.
+The settings service checks a complete candidate before writing. It rejects insufficient
+contrast (4.5:1, or 7:1 in High Contrast) and explicit colour overrides or tints within
+an OKLab distance of 0.10 from the system marker (ΔE_OK must be at least 0.10). Bundled Night retains its original accent
+and console hint exception. In Night, status colours are checked on the terminal background,
+ordinary text and accent on all three surfaces and menu hints on the raised surface.
+Day and High Contrast also check dim text and status colours on every surface.
+
+The service clamps corner radius and glass opacity, rejects unknown keys in shell commands
+and preserves unknown well-formed file entries. The standalone theme file parser,
+glass contrast adjustment and `theme check` are planned.
 
 ## What you can't theme, and why
 
@@ -105,7 +137,7 @@ translucent:
 These are how you tell the real system from an app pretending to be it. If a theme could recolour them,
 a malicious theme, or an app that looks like one, could draw a fake password prompt that looks exactly
 like the real one. Keeping them fixed means "this border and this colour are always the system", on
-every machine, whatever theme is active. High Contrast has its own fixed variant of these colours.
+every machine, whatever theme is active.
 
 ## Sharing a theme
 
