@@ -132,6 +132,8 @@ and lag. Instead:
   The compositor checks all text roles used by each surface against the channel extrema
   of the blurred copy using the settings library. These bound even interpolated colours.
   It raises opacity up to 90%, then uses the opaque theme background if necessary.
+  The start outline and dock and title focus marks require 3:1. Tray icons use
+  the text role if the dim role falls below 3:1 against the chosen fill.
 - **Trusted surfaces are never translucent.** Trust border, SAK view, powerbox, unlock prompt and the
   security tray view are opaque, fixed colours, always.
 - High Contrast forces glass off.

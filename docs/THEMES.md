@@ -85,6 +85,10 @@ also give opaque surfaces. These fallbacks preserve your settings. The security
 views and the trusted file picker are always opaque. Overview is a reserved
 surface for future use.
 
+The start outline and the two-pixel focus stripes on the dock and ordinary
+glass titles require at least 3:1 contrast. Tray icons switch from `text_dim`
+to `text` when needed to reach 3:1. Menu accent text still requires 4.5:1.
+
 Ordinary window titles follow the selected colours. The pointer and resize grips use
 a bright text core and a one-pixel background outline. Missing apps use a
 blend of the text and dim text roles for readable labels on raised menus. Trusted window

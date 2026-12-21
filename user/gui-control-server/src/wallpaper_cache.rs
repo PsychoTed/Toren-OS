@@ -284,6 +284,10 @@ impl Cache {
         }
     }
 
+    pub fn tray_ink(&self) -> Option<[u8; 3]> {
+        self.washes[crate::desktop::TOP.trailing_zeros() as usize].map(|wash| wash.tray_ink)
+    }
+
     pub fn paint_glass(&self, display: &Display, rect: Rect, bit: u8) -> Result<bool, Error> {
         let (Some(b), Some(plan)) = (&self.blurred, &self.plan) else {
             return Ok(false);
