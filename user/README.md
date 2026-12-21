@@ -321,6 +321,12 @@ surface bits in table order and language. Op 6 (empty request, general only) res
 theme keys in one file replacement and returns the ordinary status reply. Status 5 means
 insufficient contrast and 6 a reserved colour. No kernel ABI change is needed.
 
+Op 8 carries 1–18 distinct (key, value) pairs of little-endian u32s, all in one
+scope. It has the same endpoint restrictions and reply format as set. The service
+validates the final state and commits a changed document with one rename and one
+revision. For example, `settings set accent=#123456 theme.glass.opacity=75`
+updates two user settings together on Day.
+
 A get returns a value and a revision. A watch submits that revision and an
 absolute monotonic deadline, up to ten seconds ahead. The server replies
 immediately if the revision differs, or keeps one outstanding call until a

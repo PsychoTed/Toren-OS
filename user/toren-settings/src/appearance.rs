@@ -169,13 +169,43 @@ pub fn meets_contrast(a: [u8; 3], b: [u8; 3], minimum: u8) -> bool {
     let y = luminance(b) + 500_000_000;
     x.max(y) * 10 >= x.min(y) * u64::from(minimum)
 }
+// OKLab in millionths. The LMS matrix has nonnegative rows summing to
+// one, so even the cube of the largest fixed-point root fits in i64.
+const MIN_DELTA_E_OK: i64 = 100_000;
+fn oklab(rgb: [u8; 3]) -> [i64; 3] {
+    let [r, g, b] = rgb.map(|c| i64::from(LINEAR[c as usize]));
+    let root = |x: i64, y: i64, z: i64| {
+        let target = (x * r + y * g + z * b) * 1_000_000;
+        let mut lo = 0i64;
+        let mut hi = 1_000_001i64;
+        while hi - lo > 1 {
+            let mid = (hi + lo) / 2;
+            if mid.pow(3) <= target {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    };
+    let l = root(412222, 536333, 51445);
+    let m = root(211903, 680700, 107397);
+    let s = root(88302, 281719, 629979);
+    [
+        (210454 * l + 793618 * m - 4072 * s) / 1_000_000,
+        (1977998 * l - 2428592 * m + 450594 * s) / 1_000_000,
+        (25904 * l + 782772 * m - 808676 * s) / 1_000_000,
+    ]
+}
 fn reserved(colour: [u8; 3]) -> bool {
-    colour
-        .into_iter()
-        .zip(NIGHT.accent)
-        .map(|(a, b)| u32::from(a.abs_diff(b)).pow(2))
-        .sum::<u32>()
-        < 32 * 32
+    let lab = oklab(colour);
+    [NIGHT.accent].into_iter().any(|marker| {
+        lab.into_iter()
+            .zip(oklab(marker))
+            .map(|(a, b)| (a - b).pow(2))
+            .sum::<i64>()
+            < MIN_DELTA_E_OK.pow(2)
+    })
 }
 fn pack([r, g, b]: [u8; 3]) -> u32 {
     u32::from_be_bytes([0, r, g, b])
@@ -505,6 +535,22 @@ mod tests {
             let bytes = a.encode(27);
             assert_eq!(Appearance::decode(&bytes), Ok((a, 27)));
             assert!(Appearance::decode(&bytes[..95]).is_err());
+        }
+    }
+    #[test]
+    fn perceptual_marker_margin() {
+        // Adjacent sRGB codes straddle the threshold in reference OKLab.
+        assert!(!reserved([86, 164, 232])); // 0.100696
+        assert!(reserved([86, 165, 232])); // 0.097928
+        for colour in ["#36C8EC", "#4ABEF0", "#56C8E8"] {
+            for key in [Key::OverrideAccent, Key::GlassTint] {
+                let mut v = defaults();
+                v[key as usize] = key.parse(colour).unwrap();
+                assert_eq!(Appearance::resolve(&v), Err(Status::ReservedColour));
+            }
+        }
+        for accent in [crate::DAY.accent, crate::HIGH_CONTRAST.accent] {
+            assert!(!reserved(accent));
         }
     }
     #[test]

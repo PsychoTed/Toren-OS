@@ -16,6 +16,19 @@ settings reset theme.override.accent
 theme reset
 ```
 
+Use `settings set key=value key=value` for one atomic update of up to 18 distinct
+keys in the same scope. The service checks the final combination before saving.
+Colour roles can omit `theme.override.` in this form so a complete palette fits
+the interactive line. For example, to switch all ten roles to black on white, run
+
+```text
+settings set background=#FFFFFF surface=#FFFFFF surface_raised=#FFFFFF text=#000000 text_bright=#000000 text_dim=#000000 accent=#000000 ok=#000000 warning=#000000 error=#000000
+```
+
+If a stored style fails validation, the service logs the failure and uses the selected
+base theme with default styles. Other settings remain available. The next successful
+write to that file removes the invalid style group.
+
 A single-key reset restores inheritance. Switching themes retains overrides, so the service
 rejects a switch if the resulting colours fail contrast. `theme reset` restores Night and
 all known theme defaults in one write. It preserves display scale, desktop layout and other
@@ -102,7 +115,7 @@ a GPU path. `off` gives solid colours. Details: ADR-0031 section 5.
 
 The settings service checks a complete candidate before writing. It rejects insufficient
 contrast (4.5:1, or 7:1 in High Contrast) and explicit colour overrides or tints within
-32 units of the system marker in RGB space. Bundled Night retains its original accent
+an OKLab distance of 0.10 from the system marker (ΔE_OK must be at least 0.10). Bundled Night retains its original accent
 and console hint exception. In Night, status colours are checked on the terminal background,
 ordinary text and accent on all three surfaces and menu hints on the raised surface.
 Day and High Contrast also check dim text and status colours on every surface.

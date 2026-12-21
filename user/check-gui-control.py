@@ -1246,14 +1246,13 @@ def check_settings(monitor, scenario, screenshots=None):
         if pixels[:3] != bytes.fromhex("111827"):
             raise ValueError(f"Day pointer did not use text_bright: {pixels[:3].hex()}")
         check_accent("155e75", "day-default")
-        type_keys([*"settings", "spc", *"set", "spc", *"theme", "dot", *"override",
-                   "dot", *"accent", "spc"])
+        type_keys([*"settings", "spc", *"set", "spc", *"accent", "equal"])
         qmp(monitor, "send-key", {
             "keys": [{"type": "qcode", "data": key} for key in ("shift", "3")],
             "hold-time": 30,
         })
         time.sleep(0.1)
-        type_keys([*"123456", "ret"])
+        type_keys([*"123456", "spc", *"theme", "dot", *"glass", "dot", *"opacity", "equal", *"75", "ret"])
         time.sleep(0.5)
         check_accent("123456", "day-override")
         check_power_controls(monitor, "apps-restart", "day")

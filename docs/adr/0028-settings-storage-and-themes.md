@@ -1,7 +1,7 @@
 # ADR-0028: Settings storage, desktop content and themes
 
 - **Status:** Decided (John, 2026-12-18), supplemented by [ADR-0038](0038-filesystem-layout-and-volume-names.md) (the System and User tiers move to the `config` volume)
-- **Implementation:** The service validates and persists ten role overrides and style keys. One numeric snapshot supplies live consumers. Theme reset preserves unrelated settings. Standalone theme files remain planned.
+- **Implementation:** The service validates and persists ten role overrides and style keys. One numeric snapshot supplies live consumers. Batch updates validate one final state and commit in one rename. Invalid stored styles fall back to the selected base theme. Theme reset preserves unrelated settings. Standalone theme files remain planned.
 - **Type:** Architecture
 - **Supplements:** [ADR-0006](0006-i18n-and-events.md), [ADR-0016](0016-console-palette.md), [ADR-0019](0019-gui-in-user-mode.md), [ADR-0024](0024-window-decorations.md), [ADR-0027](0027-app-sandboxing-policy.md)
 - **Related:** issue #339 (settings, app storage and permissions)
@@ -128,7 +128,7 @@ Plus a default `wallpaper` (see section 6), `font`,
   text `#1F2937`, bright `#111827`, dim `#4B5563`, accent `#155E75`, ok `#166534`, warning `#854D0E`,
   error `#B91C1C`. Every text role meets WCAG AA (4.5:1) on the background and on both surfaces.
 - **High Contrast**, for accessibility: background and surface `#000000`, surface_raised `#00205C`,
-  text and bright `#FFFFFF`, dim `#E0E0E0`, accent `#00E5FF`, ok `#00FF66`, warning `#FFE000`,
+  text and bright `#FFFFFF`, dim `#E0E0E0`, accent `#00FFFF`, ok `#00FF66`, warning `#FFE000`,
   error `#FF9999`; every role at least 7:1 on the background and on both surfaces.
 
 The palettes live in `user/toren-settings/src/lib.rs`, whose unit test checks these contrast promises.
@@ -142,7 +142,7 @@ imported as one file. "Reset" removes the overrides.
 **Trusted surfaces are not themable.** The trust border, trust-zone labels, the secure attention view,
 the powerbox and the unlock prompt use fixed system colours (with a fixed high-contrast variant chosen
 by `accessibility.high_contrast`). A theme can therefore never make an app window look like a system
-dialog. The service rejects explicit colours within Euclidean RGB distance 32 of the trusted accent. The bundled Night accent stays unchanged. System surfaces keep fixed colours and independent markers.
+dialog. The service rejects explicit colours with OKLab ΔE below 0.10 from the trusted accent. The bundled Night accent stays unchanged. System surfaces keep fixed colours and independent markers.
 
 ### 6. Desktop content and layout
 

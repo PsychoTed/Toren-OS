@@ -11,7 +11,9 @@ pub use appearance::*;
 pub const SCHEMA: u32 = 1;
 const PROTOCOL: u16 = 5;
 const VERSION: u16 = 1;
-pub const BUFFER: usize = 32;
+pub const MAX_BATCH: usize = 18; // Base theme plus every style key.
+pub const BUFFER: usize = 16 + 8 * MAX_BATCH;
+pub const REPLY_BYTES: usize = 32;
 pub const MAX_WATCH_NS: u64 = 10_000_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -245,7 +247,7 @@ pub const HIGH_CONTRAST: Palette = Palette {
     text: rgb(0xFFFFFF),
     text_bright: rgb(0xFFFFFF),
     text_dim: rgb(0xE0E0E0),
-    accent: rgb(0x00E5FF),
+    accent: rgb(0x00FFFF),
     ok: rgb(0x00FF66),
     warning: rgb(0xFFE000),
     error: rgb(0xFF9999),
@@ -586,12 +588,47 @@ pub enum Authority {
     Read,
 }
 
+/// Nonempty, unique keys in one file. Constructed identically on both sides.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Batch {
+    values: [Value; MAX_BATCH],
+    len: usize,
+}
+impl Batch {
+    pub fn new(input: &[Value]) -> Result<Self, Error> {
+        let first = input.first().ok_or(Error::InvalidArgument)?;
+        if input.len() > MAX_BATCH {
+            return Err(Error::InvalidArgument);
+        }
+        for (i, &v) in input.iter().enumerate() {
+            if v.key().scope() != first.key().scope()
+                || input[..i].iter().any(|prev| prev.key() == v.key())
+                || v.key().value(v.raw()) != Some(v)
+            {
+                return Err(Error::InvalidArgument);
+            }
+        }
+        let mut values = [*first; MAX_BATCH];
+        values[..input.len()].copy_from_slice(input);
+        Ok(Self {
+            values,
+            len: input.len(),
+        })
+    }
+    pub fn values(&self) -> &[Value] {
+        &self.values[..self.len]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Bounded inline storage keeps IPC allocation-free in the guest.
+#[allow(clippy::large_enum_variant)]
 pub enum Request {
     Snapshot,
     ResetTheme,
     Get(Key),
     Set(Value),
+    SetBatch(Batch),
     Watch { after: u64, until: u64 },
 }
 
@@ -602,6 +639,7 @@ impl Request {
         let allowed = match self {
             Self::Snapshot => !desktop,
             Self::ResetTheme => authority == Authority::General,
+            Self::SetBatch(batch) => Self::Set(batch.values()[0]).authorize(authority).is_ok(),
             Self::Set(_) if authority == Authority::Read => false,
             Self::Set(value) => (value.key().scope() == Scope::Desktop) == desktop,
             Self::Get(key) => !desktop || key.scope() == Scope::Desktop,
@@ -616,6 +654,7 @@ impl Request {
             Self::ResetTheme => 6,
             Self::Get(_) => 1,
             Self::Set(_) => 2,
+            Self::SetBatch(_) => 8,
             Self::Watch { .. } => 3,
         }
     }
@@ -635,6 +674,17 @@ impl Request {
                     .map(Self::Set)
                     .ok_or(Error::InvalidArgument)
             }
+            (8, payload) if payload.len() <= 8 * MAX_BATCH && payload.len().is_multiple_of(8) => {
+                let mut values = [Value::Theme(Theme::Night); MAX_BATCH];
+                for (v, pair) in values.iter_mut().zip(payload.as_chunks::<8>().0) {
+                    let key = Key::decode(u32::from_le_bytes(pair[..4].try_into().unwrap()))
+                        .ok_or(Error::InvalidArgument)?;
+                    *v = key
+                        .value(u32::from_le_bytes(pair[4..].try_into().unwrap()))
+                        .ok_or(Error::InvalidArgument)?;
+                }
+                Batch::new(&values[..payload.len() / 8]).map(Self::SetBatch)
+            }
             (3, payload) if payload.len() == 16 => Ok(Self::Watch {
                 after: u64::from_le_bytes(payload[..8].try_into().unwrap()),
                 until: u64::from_le_bytes(payload[8..].try_into().unwrap()),
@@ -649,6 +699,18 @@ impl Request {
             Self::Get(key) => {
                 buf[16..20].copy_from_slice(&(key as u32).to_le_bytes());
                 4
+            }
+            Self::SetBatch(batch) => {
+                for (pair, v) in buf[16..]
+                    .as_chunks_mut::<8>()
+                    .0
+                    .iter_mut()
+                    .zip(batch.values())
+                {
+                    pair[..4].copy_from_slice(&(v.key() as u32).to_le_bytes());
+                    pair[4..].copy_from_slice(&v.raw().to_le_bytes());
+                }
+                8 * batch.values().len()
             }
             Self::Set(value) => {
                 if let Value::Position(_, placement) = value
@@ -770,6 +832,12 @@ impl Client {
 
     pub fn reset_theme(self, deadline: Deadline) -> Result<u64, ClientError> {
         Ok(self.call(Request::ResetTheme, None, deadline)?.revision)
+    }
+
+    pub fn set_batch(self, batch: Batch, deadline: Deadline) -> Result<u64, ClientError> {
+        Ok(self
+            .call(Request::SetBatch(batch), None, deadline)?
+            .revision)
     }
 
     pub fn set(self, value: Value, deadline: Deadline) -> Result<u64, ClientError> {
@@ -1070,6 +1138,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn batch_protocol_and_authority() {
+        let mut full = [Value::Theme(Theme::Day); MAX_BATCH];
+        for (i, key) in Key::ALL.into_iter().filter(|k| k.is_style()).enumerate() {
+            full[i + 1] = key.default_value();
+        }
+        let max = Request::SetBatch(Batch::new(&full).unwrap());
+        let mut packet = [0; BUFFER];
+        assert_eq!(max.write(&mut packet), Ok(BUFFER));
+        assert_eq!(Request::decode(&packet), Ok(max));
+        let a = Value::Theme(Theme::Day);
+        let b = Key::CornerRadius.default_value();
+        assert!(Batch::new(&[]).is_err());
+        assert!(Batch::new(&[a, a]).is_err());
+        assert!(Batch::new(&[a, Key::Language.default_value()]).is_err());
+        assert!(Batch::new(&[a, Value::LayoutLocked(true)]).is_err());
+        let request = Request::SetBatch(Batch::new(&[a, b]).unwrap());
+        assert!(request.authorize(Authority::General).is_ok());
+        assert!(request.authorize(Authority::Read).is_err());
+        assert!(request.authorize(Authority::Desktop).is_err());
+        let mut buf = [0; BUFFER];
+        let n = request.write(&mut buf).unwrap();
+        assert_eq!(Request::decode(&buf[..n]), Ok(request));
+        buf.copy_within(16..24, 24);
+        assert!(Request::decode(&buf[..n]).is_err());
+    }
     #[test]
     fn watch_carries_revision_and_absolute_deadline() {
         let mut buffer = [0; BUFFER];

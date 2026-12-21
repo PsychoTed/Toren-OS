@@ -61,6 +61,7 @@ const PATHS: [Path; 3] = [
 enum Inspection {
     Unavailable,
     Clean,
+    RecoveredStyle,
     Corrupt,
 }
 
@@ -235,7 +236,7 @@ fn initialize(
         if store.files[Scope::System as usize].inspection != Inspection::Unavailable
             || store.set(
                 endpoint,
-                Some(Value::Language(toren_settings::Language::Swedish)),
+                &[Value::Language(toren_settings::Language::Swedish)],
             ) != Status::Ok
             || store.values[Key::Language as usize]
                 != Value::Language(toren_settings::Language::Swedish)
@@ -284,7 +285,7 @@ fn serve(settings: Endpoint, authority: Authority) -> Result<(), Error> {
         with_store(|store| -> Result<(), Error> {
             let mut revision = store.revision;
             let endpoint = store.endpoint.expect("initialized file endpoint");
-            if message.caps().next().is_some() || token.capacity() < BUFFER {
+            if message.caps().next().is_some() || token.capacity() < toren_settings::REPLY_BYTES {
                 for handle in message.caps() {
                     let _ = handle.close();
                 }
@@ -313,14 +314,14 @@ fn serve(settings: Endpoint, authority: Authority) -> Result<(), Error> {
                         respond(token, Status::Malformed, revision, None);
                     }
                 }
-                Ok(request @ (Request::Set(_) | Request::ResetTheme)) => {
-                    let value = if let Request::Set(v) = request {
-                        Some(v)
-                    } else {
-                        None
-                    };
+                Ok(request @ (Request::Set(_) | Request::SetBatch(_) | Request::ResetTheme)) => {
                     let previous = store.values;
-                    let status = store.set(endpoint, value);
+                    let changes = match &request {
+                        Request::Set(v) => core::slice::from_ref(v),
+                        Request::SetBatch(batch) => batch.values(),
+                        _ => &[],
+                    };
+                    let status = store.set(endpoint, changes);
                     if store.values != previous {
                         revision = clock_get()?.max(revision.saturating_add(1));
                         store.revision = revision;
@@ -379,10 +380,17 @@ impl Storage {
         let result = read_document(endpoint, &mut self.message, path.file, &mut doc.text);
         doc.len = 0;
         let (inspection, loaded) = match result {
-            Ok(Some(len)) => match document::parse(&doc.text[..len], scope) {
-                Some(loaded) => {
+            Ok(Some(len)) => match document::load(&doc.text[..len], scope) {
+                Some((loaded, recovered)) => {
                     doc.len = len;
-                    (Inspection::Clean, loaded)
+                    (
+                        if recovered {
+                            Inspection::RecoveredStyle
+                        } else {
+                            Inspection::Clean
+                        },
+                        loaded,
+                    )
                 }
                 None => (Inspection::Corrupt, document::defaults()),
             },
@@ -402,6 +410,11 @@ impl Storage {
                 let _ = debug_write(path.unavailable);
                 return;
             }
+            Inspection::RecoveredStyle => {
+                let _ = debug_write(
+                    "settings-server: invalid theme style, using base palette and style defaults\n",
+                );
+            }
             Inspection::Clean => {}
         }
         for key in Key::ALL.into_iter().filter(|key| key.scope() == scope) {
@@ -409,8 +422,8 @@ impl Storage {
         }
     }
 
-    fn set(&mut self, endpoint: Endpoint, value: Option<Value>) -> Status {
-        let key = value.map_or(Key::Theme, Value::key);
+    fn set(&mut self, endpoint: Endpoint, changes: &[Value]) -> Status {
+        let key = changes.first().copied().map_or(Key::Theme, Value::key);
         let scope = key.scope();
         let index = scope as usize;
         let mut values = self.values;
@@ -418,17 +431,18 @@ impl Storage {
             self.inspect(endpoint, scope, &mut values);
         }
         let mut candidate = values;
-        if let Some(v) = value {
-            candidate[key as usize] = v;
-        } else {
+        if changes.is_empty() {
             toren_settings::reset_theme(&mut candidate);
+        }
+        for &v in changes {
+            candidate[v.key() as usize] = v;
         }
         let validation = toren_settings::Appearance::resolve(&candidate);
         let status = match (self.files[index].inspection, validation) {
             (Inspection::Unavailable, _) => Status::Storage,
             (Inspection::Clean, _) if candidate == values => Status::Ok,
             (_, Err(error)) => error,
-            _ => match self.save(endpoint, value) {
+            _ => match self.save(endpoint, changes) {
                 Ok(()) => {
                     values = candidate;
                     Status::Ok
@@ -440,11 +454,20 @@ impl Storage {
         status
     }
 
-    fn save(&mut self, endpoint: Endpoint, value: Option<Value>) -> Result<(), FileError> {
-        let index = value.map_or(Key::Theme, Value::key).scope() as usize;
+    fn save(&mut self, endpoint: Endpoint, changes: &[Value]) -> Result<(), FileError> {
+        let index = changes
+            .first()
+            .copied()
+            .map_or(Key::Theme, Value::key)
+            .scope() as usize;
         let doc = &mut self.files[index];
-        let len = document::rewrite(&doc.text[..doc.len], value, &mut self.staging)
-            .ok_or(FileError::Corrupt)?;
+        let len = document::rewrite(
+            &doc.text[..doc.len],
+            changes,
+            doc.inspection == Inspection::RecoveredStyle,
+            &mut self.staging,
+        )
+        .ok_or(FileError::Corrupt)?;
         let backup = doc.inspection == Inspection::Corrupt;
         if let Err(error) = write_document(
             endpoint,

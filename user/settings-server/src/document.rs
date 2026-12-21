@@ -11,6 +11,13 @@ pub fn defaults() -> [Value; Key::ALL.len()] {
 }
 
 pub fn parse(bytes: &[u8], scope: Scope) -> Option<[Value; Key::ALL.len()]> {
+    let (values, recovered) = load(bytes, scope)?;
+    (!recovered).then_some(values)
+}
+
+/// Only disk reads may recover style settings. Writes always use strict parse.
+pub fn load(bytes: &[u8], scope: Scope) -> Option<([Value; Key::ALL.len()], bool)> {
+    let mut recovered = false;
     if bytes.len() > MAX_FILE {
         return None;
     }
@@ -50,14 +57,24 @@ pub fn parse(bytes: &[u8], scope: Scope) -> Option<[Value; Key::ALL.len()]> {
             if key.scope() != scope {
                 return None;
             }
-            let value = if key.quoted() { quoted(raw)? } else { raw };
-            values[key as usize] = key.parse(value)?;
+            let value = if key.quoted() { quoted(raw) } else { Some(raw) };
+            match value.and_then(|text| key.parse(text)) {
+                Some(v) => values[key as usize] = v,
+                None if key.is_style() => recovered = true,
+                None => return None,
+            }
         } else if !valid_unknown(raw) {
             return None;
         }
     }
-    toren_settings::Appearance::resolve(&values).ok()?;
-    schema.then_some(values)
+    if recovered || toren_settings::Appearance::resolve(&values).is_err() {
+        for key in Key::ALL.into_iter().filter(|k| k.is_style()) {
+            values[key as usize] = key.default_value();
+        }
+        recovered = true;
+        toren_settings::Appearance::resolve(&values).ok()?;
+    }
+    schema.then_some((values, recovered))
 }
 
 fn entry(line: &str) -> Option<(&str, &str)> {
@@ -125,28 +142,40 @@ impl Write for Output<'_> {
 /// Preserve valid unknown entries and comments from the previous file.
 #[cfg(test)]
 pub fn replace(old: &[u8], value: Value, bytes: &mut [u8]) -> Option<usize> {
-    rewrite(old, Some(value), bytes)
+    rewrite(old, &[value], false, bytes)
 }
 
-/// None resets all known theme keys in one file replacement.
-pub fn rewrite(old: &[u8], change: Option<Value>, bytes: &mut [u8]) -> Option<usize> {
+/// An empty slice resets all known theme keys in one file replacement.
+pub fn rewrite(
+    old: &[u8],
+    changes: &[Value],
+    discard_style: bool,
+    bytes: &mut [u8],
+) -> Option<usize> {
     let mut out = Output { bytes, len: 0 };
-    let key = change.map_or(Key::Theme, Value::key);
+    let scope = changes
+        .first()
+        .copied()
+        .map_or(Key::Theme, Value::key)
+        .scope();
     if old.is_empty() {
         writeln!(out, "{HEADER}\nschema = {SCHEMA}").ok()?;
     } else {
         for line in core::str::from_utf8(old).ok()?.lines() {
             if !entry(line.trim()).is_some_and(|(name, _)| {
-                name == key.name()
-                    || (change.is_none() && Key::from_name(name).is_some_and(Key::is_theme))
+                changes.iter().any(|v| v.key().name() == name)
+                    || (changes.is_empty() && Key::from_name(name).is_some_and(Key::is_theme))
+                    || (discard_style && Key::from_name(name).is_some_and(Key::is_style))
             }) {
                 writeln!(out, "{line}").ok()?;
             }
         }
     }
-    if let Some(value) = change
-        && value != key.default_value()
-    {
+    for &value in changes {
+        let key = value.key();
+        if value == key.default_value() {
+            continue;
+        }
         if key.quoted() {
             writeln!(out, "{} = \"{value}\"", key.name())
         } else {
@@ -155,7 +184,7 @@ pub fn rewrite(old: &[u8], change: Option<Value>, bytes: &mut [u8]) -> Option<us
         .ok()?;
     }
     // Enforce the same schema and key-count limit on writes as on loads.
-    parse(&out.bytes[..out.len], key.scope())?;
+    parse(&out.bytes[..out.len], scope)?;
     Some(out.len)
 }
 
@@ -251,16 +280,115 @@ mod theme_tests {
             Key::GlassSurfaces.parse("[\"dock\",\"menu\"]").unwrap()
         );
         let mut out = [0; 512];
-        let len = rewrite(old, None, &mut out).unwrap();
+        let len = rewrite(old, &[], false, &mut out).unwrap();
         assert_eq!(
             &out[..len],
             b"[settings]\nschema = 1\ntheme.future = true\ninput.repeat_delay_ms = 700\n"
         );
     }
     #[test]
-    fn contrast_failure_rejected_on_disk_and_write() {
+    fn load_recovers_only_style_and_next_save_cleans_it() {
+        for bad in ["#36C8EC", "#10141C", "not-rgb"] {
+            let mut input = [0; 512];
+            let mut file = Output {
+                bytes: &mut input,
+                len: 0,
+            };
+            writeln!(file,"[settings]\nschema=1\ndisplay.scale=\"150%\"\ninput.repeat_delay_ms=700\ntheme.override.accent=\"{bad}\"\nfuture=true").unwrap();
+            let old = &file.bytes[..file.len];
+            let (mut v, recovered) = load(old, Scope::User).unwrap();
+            assert!(recovered);
+            v[Key::Language as usize] = parse(
+                b"[settings]\nschema=1\nlocale.language=\"sv\"",
+                Scope::System,
+            )
+            .unwrap()[Key::Language as usize];
+            assert_eq!(
+                v[Key::Language as usize],
+                Value::Language(toren_settings::Language::Swedish)
+            );
+            assert_eq!(
+                v[Key::DisplayScale as usize],
+                Key::DisplayScale.parse("150").unwrap()
+            );
+            assert_eq!(
+                v[Key::RepeatDelay as usize],
+                Key::RepeatDelay.parse("700").unwrap()
+            );
+            assert_eq!(
+                toren_settings::Appearance::resolve(&v).unwrap().palette(),
+                *toren_settings::Theme::Night.palette()
+            );
+            let mut out = [0; 512];
+            let n = rewrite(
+                old,
+                &[Key::RepeatDelay.parse("800").unwrap()],
+                recovered,
+                &mut out,
+            )
+            .unwrap();
+            let next = parse(&out[..n], Scope::User).unwrap();
+            assert_eq!(
+                next[Key::DisplayScale as usize],
+                v[Key::DisplayScale as usize]
+            );
+            assert!(
+                core::str::from_utf8(&out[..n])
+                    .unwrap()
+                    .contains("future=true")
+            );
+        }
+    }
+
+    #[test]
+    fn dark_to_light_is_atomic() {
+        use Key::*;
+        let keys = [
+            OverrideBackground,
+            OverrideSurface,
+            OverrideSurfaceRaised,
+            OverrideText,
+            OverrideTextBright,
+            OverrideTextDim,
+            OverrideAccent,
+            OverrideOk,
+            OverrideWarning,
+            OverrideError,
+        ];
+        let palette = |bg, fg| {
+            keys.map(|k| {
+                k.parse(
+                    if matches!(
+                        k,
+                        OverrideBackground | OverrideSurface | OverrideSurfaceRaised
+                    ) {
+                        bg
+                    } else {
+                        fg
+                    },
+                )
+                .unwrap()
+            })
+        };
+        let dark = palette("#000000", "#FFFFFF");
+        let light = palette("#FFFFFF", "#000000");
+        let mut old = [0; 1024];
+        let n = rewrite(&[], &dark, false, &mut old).unwrap();
+        let mut out = [0; 1024];
+        for v in light {
+            assert!(replace(&old[..n], v, &mut out).is_none());
+        }
+        let batch = toren_settings::Batch::new(&light).unwrap();
+        let len = rewrite(&old[..n], batch.values(), false, &mut out).unwrap();
+        let v = parse(&out[..len], Scope::User).unwrap();
+        for value in light {
+            assert_eq!(v[value.key() as usize], value);
+        }
+    }
+    #[test]
+    fn contrast_failure_rejected_on_write() {
         let mut out = [0; 512];
-        assert!(rewrite(&[], Key::OverrideAccent.parse("#10141C"), &mut out).is_none());
+        assert!(replace(&[], Key::OverrideAccent.parse("#10141C").unwrap(), &mut out).is_none());
         for k in Key::ALL.into_iter().filter(|k| k.is_style()) {
             let text = match k {
                 Key::GlassMode => "off",
