@@ -1685,6 +1685,25 @@ def check_guest(args, idle, monitor, input_failure):
     ) as qemu, selectors.DefaultSelector() as selector:
         selector.register(qemu.stdout, selectors.EVENT_READ)
         transcript = bytearray()
+        # Exercise the general settings endpoint through the real shell.
+        theme_steps = {
+            "save": [
+                (b"theme set pink", b"Unknown theme"),
+                (b"settings set theme.corner_radius 11", b"theme.corner_radius = 11"),
+                (b"theme export custom", b"Theme exported"),
+                (b"theme export day review", b"Theme exported"),
+                (b"theme export review", b"Theme file already exists"),
+                (b"theme check review", b"Theme valid"),
+                (b"theme set review", b"Theme applied"),
+                (b"settings get theme.selected", b"day"),
+                (b"settings get theme.corner_radius", b"8"),
+                (b"theme set custom", b"Theme applied"),
+                (b"settings get theme.corner_radius", b"11"),
+                (b"theme reset", b"theme.selected = night"),
+            ],
+            "persisted": [(b"theme check review", b"Theme valid")],
+        }.get(args.test_settings, [])
+        theme_start = None
         settings_checked = False
         settings_restart_sent = False
         sent = False
@@ -1757,6 +1776,18 @@ def check_guest(args, idle, monitor, input_failure):
                         return True
                     continue
                 if args.test_settings:
+                    if theme_steps:
+                        command, expected = theme_steps[0]
+                        if theme_start is None:
+                            if b"toren:/>" in transcript:
+                                theme_start = len(transcript)
+                                send(command)
+                        elif b"toren:/>" in transcript[theme_start:]:
+                            if expected not in transcript[theme_start:]:
+                                raise ValueError(f"{command!r} did not return {expected!r}")
+                            theme_steps.pop(0)
+                            theme_start = None
+                        continue
                     if not sent and b"toren:/>" in transcript:
                         send(b"session --desktop gui-control-server")
                         sent = True

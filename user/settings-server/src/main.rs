@@ -9,6 +9,8 @@ fn main() {}
 mod document;
 #[cfg(target_os = "none")]
 mod server;
+#[cfg(any(test, target_os = "none"))]
+mod theme;
 
 #[cfg(target_os = "none")]
 libtoren::entry!(server::run);
