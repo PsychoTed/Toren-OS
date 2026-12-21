@@ -1620,22 +1620,38 @@ def check_scale(monitor, percent, screenshot=None):
     scaled = lambda length: length * percent // 100
     deadline = time.monotonic() + 30
     raised = THEMES["night"]["raised"]
+    # Match Placement::clamp. At 175% on 1280x800 the terminal moves
+    # up to leave room for the bottom panel and the 8px resize grip.
+    width, pixels = read_framebuffer(monitor)
+    logical_width = width * 100 // percent
+    logical_height = (len(pixels) // (3 * width)) * 100 // percent
+    window_width, window_height = launch_extent(logical_width, logical_height)
+    left = max(8, min(16, logical_width - window_width - 8))
+    bottom_limit = logical_height - 40 - window_height - MANAGED_TITLE_HEIGHT - 8
+    origin = max(TOP_ROW + 8, min(WINDOW_TOP, bottom_limit))
+    # Scale both edges independently, as the compositor rounds each down.
+    x = scaled(left + 4)
+    top = scaled(origin) + 1
+    stripe = scaled(origin + MANAGED_TITLE_HEIGHT - 2)
+    end = scaled(origin + MANAGED_TITLE_HEIGHT)
+    rows = (top, stripe - 1, *range(stripe, end))
+    expected = (raised, raised) + (bytes.fromhex("56c8e8"),) * (end - stripe)
     while True:
-        width, pixels = read_framebuffer(monitor)
         pixel = lambda x, y: pixels[(y * width + x) * 3:(y * width + x) * 3 + 3]
-        # The focused title bar spans 24 logical rows from WINDOW_TOP.
-        top, bottom = scaled(WINDOW_TOP) + 1, scaled(WINDOW_TOP + MANAGED_TITLE_HEIGHT) - 2
-        if pixel(scaled(20), top) == raised and pixel(scaled(20), bottom) == raised:
+        actual = tuple(pixel(x, y) for y in rows)
+        if actual == expected:
             break
         if time.monotonic() > deadline:
-            raise ValueError(f"no scaled title bar at {percent}%: {pixel(scaled(20), top).hex()}"
-                             f" / {pixel(scaled(20), bottom).hex()}")
+            samples = ", ".join(f"y={y} {rgb.hex()} expected {want.hex()}"
+                                for y, rgb, want in zip(rows, actual, expected) if rgb != want)
+            raise ValueError(f"no scaled title bar at {percent}%: {samples}")
         time.sleep(0.2)
+        width, pixels = read_framebuffer(monitor)
     if screenshot:
         qmp(monitor, "screendump", {"filename": str(Path(screenshot).resolve()),
                                     "format": "png"})
     # Unscaled, the bar would be 24 rows high; scaled it goes on.
-    if percent > 100 and pixel(scaled(20), scaled(WINDOW_TOP) + MANAGED_TITLE_HEIGHT + 2) != raised:
+    if percent > 100 and pixel(x, scaled(origin) + MANAGED_TITLE_HEIGHT + 2) != raised:
         raise ValueError("the title bar did not grow with the scale")
     print(f"Scale {percent}%: title bar and terminal drawn at scale")
 
