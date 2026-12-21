@@ -1217,7 +1217,16 @@ mod tests {
     #[test]
     fn highest_installed_ids_round_trip_in_order() {
         extern crate std;
-        // check-menu-growth runs this with up to 60 extra manifests.
+        // A stale dictionary would otherwise pass with only the original apps.
+        if let Some(count) = option_env!("TOREN_MENU_TEST_COUNT") {
+            assert_eq!(
+                pins::IDS
+                    .iter()
+                    .filter(|id| id.starts_with("zz-menu-test-"))
+                    .count(),
+                count.parse::<usize>().unwrap()
+            );
+        }
         let ids = &pins::IDS[pins::IDS.len().saturating_sub(MAX_PINS)..];
         let text = ids.join(",");
         let value = Key::DockPins.parse(&text).unwrap();

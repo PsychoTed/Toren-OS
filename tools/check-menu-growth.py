@@ -14,6 +14,7 @@ and without one, and enough to make the menu taller than a 1080 px screen.
 
 Usage: check-menu-growth.py [repository root]   (exit 1 on any failure)
 """
+import os
 import pathlib
 import shutil
 import subprocess
@@ -64,6 +65,7 @@ def main(argv):
                  str(root / "user" / "Cargo.toml"), "-p", "gui-control-server",
                  "-p", "toren-settings", "-p", "settings-server"],
                 cwd=root,
+                env={**os.environ, "TOREN_MENU_TEST_COUNT": str(count)},
             )
             if run.returncode != 0:
                 failed.append(count)
