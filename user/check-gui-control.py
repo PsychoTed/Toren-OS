@@ -540,7 +540,7 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
                     (dock, -31, panel)])
         inject_key(monitor, "meta_l")
         # The menu opens below the docked start button, after a 4 px gap.
-        pixels_are([(apps, 37, focused_title), (apps, 33, background),
+        pixels_are([(apps + 23, 37, focused_title), (apps, 33, background),
                     (apps + 3, 20, focused_title), (320, top, background)])
         inject_key(monitor, "ret")
 
@@ -610,7 +610,7 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
         rows = program_rows()
         move(apps + 8 - close_x, 16 - dragged)
         click()
-        pixels_are([(apps, 37, focused_title)])
+        pixels_are([(apps + 23, 37, focused_title)])
         terminal_entry = (apps + MENU_GROUPS_WIDTH + 8, 36 + rows.index("terminal") * 24 + 12)
         move(terminal_entry[0] - (apps + 8), terminal_entry[1] - 16)
         click()
@@ -629,7 +629,7 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
         calculator_entry = (apps + MENU_GROUPS_WIDTH + 8, 36 + rows.index("calculator") * 24 + 12)
         move(apps + 8 - dock_point[0], 16 - dock_point[1])
         click()
-        pixels_are([(apps, 37, focused_title)])
+        pixels_are([(apps + 23, 37, focused_title)])
         move(calculator_entry[0] - (apps + 8), calculator_entry[1] - 16)
         click()
         pixels_are([(41, top + 24, inactive_title), (17, top, background)])
@@ -879,9 +879,9 @@ def check_power_controls(monitor, scenario, theme="night"):
         raise ValueError(f"power UI did not reach {scenario} state")
 
     def menu_sample(width, pixels):
-        # Four rows into the first menu row, below the start button and
+        # One pixel into the first menu row, below the start button and
         # right of the longest label.
-        return (36 + 4) * width * 3 + 112 * 3
+        return (36 + 1) * width * 3 + 112 * 3
 
     if scenario == "apps-restart":
         qmp(monitor, "send-key", keys("meta_l"))
@@ -964,7 +964,7 @@ def check_clock_layout(monitor, move_clock):
 
 APPS_BUTTON = bytes.fromhex("304258")
 # The start menu tree: width of the groups pane (launcher::GROUPS_WIDTH).
-MENU_GROUPS_WIDTH = 112
+MENU_GROUPS_WIDTH = 128
 
 
 def program_rows():
@@ -1089,7 +1089,7 @@ def restart_from_floating_menu(monitor):
     keys = lambda *codes: {"keys": [{"type": "qcode", "data": code} for code in codes], "hold-time": 30}
     qmp(monitor, "send-key", keys("meta_l"))
     wait_for_frame(monitor, "Apps menu above the floating button",
-                   lambda w, h, pixel: pixel(w // 2 - 20, h // 2 - 12 - 4 - 72) == APPS_BUTTON
+                   lambda w, h, pixel: pixel(w // 2 + 4, h // 2 - 12 - 4 - 72 + 1) == APPS_BUTTON
                    and pixel(w // 2 - 20, h // 2 - 12 - 4) == DESKTOP_BACKGROUND)
     qmp(monitor, "send-key", keys("r"))
     time.sleep(0.5)
@@ -1295,12 +1295,12 @@ def check_settings(monitor, scenario, screenshots=None):
         return background in cell and len(cell) > 1
 
     def check_accent(expected, label):
-        # The first category has a two-pixel selection bar on the open menu.
+        # The first category has a three-pixel selection bar on the open menu.
         inject_key(monitor, "meta_l")
         deadline = time.monotonic() + 5
         while True:
             width, pixels = read_framebuffer(monitor)
-            offset = (40 * width + 11) * 3
+            offset = (40 * width + 12) * 3
             if pixels[offset:offset + 3] == bytes.fromhex(expected):
                 break
             if time.monotonic() >= deadline:
@@ -1380,7 +1380,7 @@ def check_glass_pixels(width, name, on, off, opened, plain):
         (on, off, tray_rect(width)[0], 9, "surface"),
         (on, off, tray_rect(width)[0] - 12, 9, "surface"),
         (on, off, dock_x(width) + DOCK_ENTRY - 1, height - 30, "raised"),
-        (opened, plain, 9, 37, "raised"),
+        (opened, plain, 32, 37, "raised"),
     ):
         actual, opaque = pixel(frame, x, y), pixel(solid, x, y)
         if opaque != theme[role] or (actual != opaque) != expected:
@@ -1414,9 +1414,9 @@ def check_glass_pixels(width, name, on, off, opened, plain):
         if pixel(frame, 20, WINDOW_TOP + 1) != theme["raised"]:
             raise ValueError(f"{name} unexpected glass on default title")
     if width == 1280 and height == 800:
-        golden = {"night": "1b242f1f283519212b192029", "day": "babdbfbec1c6cfd0d1cfcfcf",
+        golden = {"night": "1b242f1f283519202a192029", "day": "babdbfbec1c6cfcfcfcfcfcf",
                   "high-contrast": "00205c00000000205c00205c"}
-        region = pixel(on, 12, 20) + pixel(on, width - 10, 9) + pixel(opened, 9, 37) + pixel(opened, 50, 37)
+        region = pixel(on, 12, 20) + pixel(on, width - 10, 9) + pixel(opened, 32, 37) + pixel(opened, 50, 37)
         if region.hex() != golden[name]:
             raise ValueError(f"{name} glass golden {region.hex()}")
     print(f"Glass: {name} mode, title, surface samples and contrast passed")
@@ -1482,6 +1482,16 @@ def check_glass(monitor, folder):
         pointer_button(monitor, False)
         pointer_move(monitor, -30, -18)
         check_edge(capture(name + "-click")[1], 2)
+        # Hover Places, then cross Settings diagonally towards Pictures.
+        # Nothing should launch. The active group stays on Places.
+        pointer_move(monitor, 32, 72)
+        wait_for_frame(monitor, "hover Places", lambda w, h, pixel: pixel(12, 72) == accent)
+        pointer_move(monitor, 80, 24)
+        pointer_move(monitor, 60, 0)
+        wait_for_frame(monitor, "diagonal entry focus", lambda w, h, pixel:
+                       pixel(12, 72) == accent and pixel(12 + MENU_GROUPS_WIDTH, 96) == accent)
+        capture(name + "-places")
+        pointer_move(monitor, -172, -96)
         inject_key(monitor, "esc")
         wait_for_frame(monitor, "start outline cleared", lambda w, h, pixel: pixel(8, 20) != accent)
         _, opened = menu(name + "-menu")

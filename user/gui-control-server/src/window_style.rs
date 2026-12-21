@@ -26,7 +26,16 @@ static MASKS: [u16; MAX_RADIUS * (MAX_RADIUS + 1) / 2] = {
     masks
 };
 
-pub(crate) fn coverage(r: i32, x: i32, y: i32) -> u8 {
+#[cfg(target_os = "none")]
+pub fn inset(radius: u32, depth: u32) -> u32 {
+    let mut dx = 0;
+    while dx < radius && coverage(radius as i32, dx as i32, depth as i32) < 128 {
+        dx += 1;
+    }
+    dx
+}
+
+fn coverage(r: i32, x: i32, y: i32) -> u8 {
     if x < 0 || y < 0 {
         return 0;
     }

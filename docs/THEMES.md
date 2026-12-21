@@ -62,6 +62,19 @@ The accent outline is one logical pixel on hover, three while pressing and
 two while the menu is open. Keyboard and pointer activation share the same
 open state. High Contrast keeps the outline on a solid background.
 
+### Start menu
+
+Open the menu with Super or the logo. Hover over a category to see its
+entries. Moving diagonally towards the list gives you extra time to cross
+other categories. Clicking a category or using the arrow keys switches
+immediately. Moving over an entry highlights it. Click or press Enter to
+activate it. Escape dismisses the menu.
+
+Use `settings set menu.hover_delay_ms 200` to change the delay for the next
+hover. The range is 150–250 milliseconds and the default is 200. This is
+a user preference preserved by theme reset. It lasts across reboots on an
+installed system and for the current session when running from RAM.
+
 ### Wallpaper glass
 
 The launcher button, clock panel, usage panel, tray, dock and start menu use
