@@ -554,6 +554,8 @@ impl<H: X86HostOps> SvmVcpu<H> {
     /// Advance the guest `RIP`; use SVM's decoded next-RIP when available.
     pub fn advance_rip(&mut self, instr_len: u8) -> X86VcpuResult {
         let vmcb = unsafe { self.vmcb.as_vmcb() };
+        // The instruction is done, and so is the shadow that STI or MOV SS cast on it.
+        vmcb.control.int_state.set(vmcb.control.int_state.get() & !SVM_INT_STATE_INTERRUPT_SHADOW);
         let rip = vmcb.state.rip.get();
         let next_rip = vmcb.control.next_rip.get();
         if next_rip > rip {

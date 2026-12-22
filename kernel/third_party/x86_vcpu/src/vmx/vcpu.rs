@@ -450,6 +450,12 @@ impl<H: X86HostOps> VmxVcpu<H> {
 
     /// Advance guest `RIP` by `instr_len` bytes.
     pub fn advance_rip(&mut self, instr_len: u8) -> X86VcpuResult {
+        // The instruction is done, and so is the shadow that STI or MOV SS cast on it. Left in place, it
+        // would hold an interrupt that wakes the guest from HLT back until one instruction too late.
+        let blocked = VmcsGuest32::INTERRUPTIBILITY_STATE.read()?;
+        if blocked & (BLOCKING_BY_STI | BLOCKING_BY_MOV_SS) != 0 {
+            VmcsGuest32::INTERRUPTIBILITY_STATE.write(blocked & !(BLOCKING_BY_STI | BLOCKING_BY_MOV_SS))?;
+        }
         VmcsGuestNW::RIP.write(VmcsGuestNW::RIP.read()? + instr_len as usize)
     }
 
@@ -1462,10 +1468,10 @@ impl<H: X86HostOps> VmxVcpu<H> {
     }
 }
 
-fn vmx_external_interrupt_allowed(rflags: u64, block_state: u32) -> bool {
-    const BLOCKING_BY_STI: u32 = 1 << 0;
-    const BLOCKING_BY_MOV_SS: u32 = 1 << 1;
+const BLOCKING_BY_STI: u32 = 1 << 0;
+const BLOCKING_BY_MOV_SS: u32 = 1 << 1;
 
+fn vmx_external_interrupt_allowed(rflags: u64, block_state: u32) -> bool {
     rflags & x86_64::registers::rflags::RFlags::INTERRUPT_FLAG.bits() != 0
         && block_state & (BLOCKING_BY_STI | BLOCKING_BY_MOV_SS) == 0
 }
