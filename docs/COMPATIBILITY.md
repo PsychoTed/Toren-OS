@@ -69,8 +69,9 @@ Toren when the kernel has what it needs.
 | 4 | Several processes: `fork`, `execve`, `wait4`; the BusyBox shell | done | kernel item 6 and [shared state](#processes) |
 | 5 | Dynamically linked programs (`ld.so`, glibc): Bash, coreutils, Perl, Python with SQLite | done | kernel item 8 |
 | 6 | Threads | done | kernel items 5 and 7 |
-| 7 | Network | | after 0.9 (ADR-0032) |
-| 8 | Graphical programs (the Wayland protocol against our window system) | | far off |
+| 7 | Sockets inside the machine, `select`, `epoll`, `eventfd`; Python's `asyncio` | connected pairs done, names next | kernel item 7 and [shared state](#processes) |
+| 8 | Network | | after 0.9 (ADR-0032) |
+| 9 | Graphical programs (the Wayland protocol against our window system) | | far off |
 
 Not web browsers, Steam or graphics first.
 
@@ -159,6 +160,27 @@ Known differences from Linux:
   it in another thread at that moment gets `EBADF`.
 * A signal from another program reaches a program, or its first thread, but not another thread by its number.
 
+### Sockets and waiting for many descriptors
+
+A connected socket is two pipes, one in each direction, so the host needs nothing new for the data. An
+`eventfd` is a counter in the host. So far sockets come only from `socketpair`, and carry a stream of bytes.
+
+`poll`, `select` and `epoll` share one mechanism. The host counts the changes of each pipe and counter. A wait
+looks at every descriptor, remembers the counts, and looks again when one of them has changed. The counts also
+tell `epoll` what is new since the last report (`EPOLLET`).
+
+Known differences from Linux:
+
+* `socket` gets `EAFNOSUPPORT`: there are no sockets with a name or an address yet. Sockets that keep messages
+  apart (`SOCK_DGRAM`, `SOCK_SEQPACKET`) and sending descriptors to other programs are missing too.
+* What an `epoll` watches belongs to the process. After `fork` parent and child each have their own copy, where
+  Linux has one that they share.
+* An `epoll` cannot watch another one (`EINVAL`). `poll` and `select` can wait for one.
+* `epoll_wait` looks at all watched descriptors, so its time grows with their number. On Linux it grows with the
+  number that are ready. To be measured before a server with thousands of connections matters.
+* Closing a socket with unread data ends the stream for the other side, without `ECONNRESET`.
+* With `EPOLLET`, an `eventfd` with `EFD_SEMAPHORE` is also reported again after a read that leaves something.
+
 ### Dynamically linked programs
 
 The library loads the program and the loader that it names (`ld.so`) and starts the loader, which does the
@@ -169,7 +191,7 @@ A private mapping is filled when it is made. Every process has its own copy of g
 mapped and shared (kernel items 6 and 8). Pages that are writable and executable at the same time are refused
 (W^X), which so far has stopped none of the programs in the tests.
 
-There are no sockets yet (`EAFNOSUPPORT`) and no extended attributes (`EOPNOTSUPP`). Programs that find that
+There are no extended attributes (`EOPNOTSUPP`). Programs that find that
 a call is missing (`ENOSYS`) usually try an older one, as the C library does for `clone3`.
 
 ### What the kernel needs, in order

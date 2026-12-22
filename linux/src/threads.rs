@@ -10,7 +10,7 @@ use crate::calls::{Reply, int};
 use crate::memory::check_user;
 use crate::signal_calls::Alarm;
 use crate::signals::{Info, Own};
-use crate::{Clock, Errno, Host, Outcome, Process, Registers, Source};
+use crate::{Clock, Errno, Host, OpenFile, Outcome, Process, Registers, Source};
 use alloc::vec::Vec;
 use linux_raw_sys::general as raw;
 
@@ -68,6 +68,14 @@ pub struct Call {
     /// Signals that it waits for although they are blocked.
     pub signals: u64,
     pub futex: Option<Futex>,
+    /// The `epoll` that it waits with, and whether what that watches has changed.
+    pub epoll: Option<OpenFile>,
+    pub again: bool,
+    /// `MSG_*` of a socket: do not wait, send no signal, wait for everything, leave the bytes there.
+    pub now: bool,
+    pub quiet: bool,
+    pub all: bool,
+    pub peek: bool,
 }
 
 /// A place in the queue of those that wait for a `futex`.
@@ -116,7 +124,7 @@ impl Process {
 
     /// Make `key` the current thread. False when there is no such thread now: it has ended, or its
     /// program lends its memory to a child (`vfork`) and goes on later.
-    pub(crate) fn select(&mut self, key: u32) -> bool {
+    pub(crate) fn make_current(&mut self, key: u32) -> bool {
         if self.thread.key == key {
             return true;
         }
@@ -147,6 +155,14 @@ impl Process {
         deadline
     }
 
+    /// Another call has changed what this `epoll` watches.
+    pub(crate) fn look_again(&mut self, epoll: OpenFile) {
+        let calls = self.threads.values_mut().filter_map(|t| t.call.as_mut());
+        for call in calls.filter(|call| call.epoll == Some(epoll)) {
+            call.again = true;
+        }
+    }
+
     fn other(&self, key: u32) -> Option<(&Thread, &Own)> {
         if self.thread.key == key {
             Some((&self.thread, &self.signals.own))
@@ -171,6 +187,7 @@ impl Process {
             return true;
         };
         self.signals.interrupts(own)
+            || call.again
             || self.signals.waiting(own) & call.signals != 0
             || thread.is_woken()
             || call.sources.iter().any(|source| host.is_ready(*source))
@@ -240,7 +257,7 @@ impl Process {
             return Outcome::Exit(status);
         };
         let ended = self.thread.key;
-        self.select(next);
+        self.make_current(next);
         self.threads.remove(&ended);
         Outcome::EndThread
     }

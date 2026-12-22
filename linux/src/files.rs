@@ -3,7 +3,11 @@
 //! The program's file descriptors, and the open files they stand for.
 
 use crate::paths::Location;
-use crate::{End, Entry, Errno, Files, Host, LockOwner, Node, OpenFile, Pipe, Pipes, Stream};
+use crate::ready::Epoll;
+use crate::sockets::Socket;
+use crate::{
+    Counter, End, Entry, Errno, Files, Host, LockOwner, Node, OpenFile, Pipe, Pipes, Stream,
+};
 use alloc::vec::Vec;
 use linux_raw_sys::general as raw;
 
@@ -26,8 +30,57 @@ pub enum Object {
     },
     Device(Device),
     Pipe(Pipe, End),
+    Socket(Socket),
+    /// `eventfd`. Reading takes all of the value, or one at a time.
+    Counter {
+        counter: Counter,
+        one_by_one: bool,
+    },
+    Epoll(Epoll),
     File(Node),
     Folder(Location),
+}
+
+impl Object {
+    /// The pipe that has this end here.
+    pub fn pipe(&self, end: End) -> Option<Pipe> {
+        match self {
+            Object::Pipe(pipe, own) if *own == end => Some(*pipe),
+            Object::Socket(socket) if end == End::Read => Some(socket.receive),
+            Object::Socket(socket) => Some(socket.send),
+            _ => None,
+        }
+    }
+
+    /// Hold the host's things once more.
+    pub fn hold(&self, host: &mut impl Host) {
+        match self {
+            Object::File(node) => host.files().hold(*node),
+            Object::Folder(location) => host.files().hold(location.node()),
+            Object::Pipe(pipe, end) => host.pipes().hold(*pipe, *end),
+            Object::Socket(socket) => {
+                host.pipes().hold(socket.receive, End::Read);
+                host.pipes().hold(socket.send, End::Write);
+            }
+            Object::Counter { counter, .. } => host.pipes().hold_counter(*counter),
+            Object::Console { .. } | Object::Device(_) | Object::Epoll(_) => {}
+        }
+    }
+
+    /// Give them back.
+    fn release(&self, host: &mut impl Host) {
+        match self {
+            Object::File(node) => host.files().release(*node),
+            Object::Folder(location) => host.files().release(location.node()),
+            Object::Pipe(pipe, end) => host.pipes().release(*pipe, *end),
+            Object::Socket(socket) => {
+                host.pipes().release(socket.receive, End::Read);
+                host.pipes().release(socket.send, End::Write);
+            }
+            Object::Counter { counter, .. } => host.pipes().release_counter(*counter),
+            Object::Console { .. } | Object::Device(_) | Object::Epoll(_) => {}
+        }
+    }
 }
 
 /// An open file. `dup` gives two descriptors for the same one, `fork` a copy with the same
@@ -58,23 +111,13 @@ impl Open {
     /// Give the host's things back.
     pub fn release(self, host: &mut impl Host) {
         host.files().release_open(self.shared);
-        match self.object {
-            Object::File(node) => host.files().release(node),
-            Object::Folder(location) => host.files().release(location.node()),
-            Object::Pipe(pipe, end) => host.pipes().release(pipe, end),
-            Object::Console { .. } | Object::Device(_) => {}
-        }
+        self.object.release(host);
     }
 
     /// The same, for one more program.
     fn hold(&self, host: &mut impl Host) {
         host.files().hold_open(self.shared);
-        match &self.object {
-            Object::File(node) => host.files().hold(*node),
-            Object::Folder(location) => host.files().hold(location.node()),
-            Object::Pipe(pipe, end) => host.pipes().hold(*pipe, *end),
-            Object::Console { .. } | Object::Device(_) => {}
-        }
+        self.object.hold(host);
     }
 
     pub fn readable(&self) -> bool {
@@ -99,7 +142,6 @@ pub struct Descriptors {
     opens: Vec<Option<(Open, usize)>>,
 }
 
-/// The index of a file descriptor argument: an `int`, so the upper half does not count.
 /// Closing any descriptor for a file ends all locks that the program has on it with `fcntl`, also when
 /// it has the file open in another way (POSIX).
 pub fn drop_locks(host: &mut impl Host, file: Node) {
@@ -107,6 +149,7 @@ pub fn drop_locks(host: &mut impl Host, file: Node) {
     let _ = host.files().unlock(file, LockOwner::Program, 0, u64::MAX);
 }
 
+/// The index of a file descriptor argument: an `int`, so the upper half does not count.
 fn index(fd: u64) -> Result<usize, Errno> {
     usize::try_from(fd as u32 as i32).map_err(|_| Errno::EBADF)
 }
@@ -289,8 +332,32 @@ impl Descriptors {
                 *count = count.saturating_sub(1);
                 Ok(None)
             }
-            _ => Ok(slot.take().map(|(open, _)| open)),
+            _ => {
+                let closed = slot.take().map(|(open, _)| open);
+                if let Some(closed) = &closed {
+                    self.forget(closed.shared);
+                }
+                Ok(closed)
+            }
         }
+    }
+
+    /// Nobody watches an open file that is gone.
+    fn forget(&mut self, shared: OpenFile) {
+        for (open, _) in self.opens.iter_mut().flatten() {
+            if let Object::Epoll(epoll) = &mut open.object {
+                epoll.forget(shared);
+            }
+        }
+    }
+
+    /// This open file, which `fd` stood for, if another number still does.
+    pub fn with_shared(&self, fd: u64, shared: OpenFile) -> Option<&Open> {
+        let same = |open: &&Open| open.shared == shared;
+        self.get(fd).ok().filter(same).or_else(|| {
+            let mut opens = self.opens.iter().flatten().map(|(open, _)| open);
+            opens.find(same)
+        })
     }
 
     pub fn close_on_exec(&self, fd: u64) -> Result<bool, Errno> {

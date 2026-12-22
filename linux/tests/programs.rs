@@ -452,6 +452,14 @@ fn signals_and_handlers() {
 }
 
 #[test]
+fn sockets() {
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let ours = compare(compile("sockets", linked), &[], b"");
+        assert_eq!(ours.status, Some(0));
+    }
+}
+
+#[test]
 fn threads() {
     for linked in [Linked::Static, Linked::Dynamic] {
         let program = compile("threads", linked);
@@ -787,14 +795,12 @@ fn distribution_programs() {
     }
 }
 
-/// Python loads parts of itself with `dlopen`, starts programs with `vfork`, and brings SQLite, which
-/// depends on file locks.
-#[test]
-fn python() {
+/// A folder for a test with Python and its library. Returns also the program.
+fn python_folder(test: &str) -> (Folder, PathBuf) {
     let python = fs::canonicalize("/usr/bin/python3").expect("is python3 installed?");
     let version = python.file_name().unwrap();
     let library = Path::new("/usr/lib").join(version);
-    let mut f = Folder::new("python");
+    let mut f = Folder::new(test);
     f.needs(&library);
     let modules = library.join("lib-dynload");
     for name in fs::read_dir(modules).unwrap() {
@@ -803,6 +809,24 @@ fn python() {
             f.needs(&name);
         }
     }
+    (f, python)
+}
+
+/// `asyncio` waits with `epoll` for sockets, pipes, threads and signals.
+#[test]
+fn python_async() {
+    let (mut f, python) = python_folder("async");
+    f.needs(Path::new("/usr/bin/sort"));
+    f.file("test.py", include_bytes!("programs/async.py"));
+    let ours = compare_in(&f, &python, &["-B", "test.py"], b"");
+    assert_eq!(ours.status, Some(0));
+}
+
+/// Python loads parts of itself with `dlopen`, starts programs with `vfork`, and brings SQLite, which
+/// depends on file locks.
+#[test]
+fn python() {
+    let (mut f, python) = python_folder("python");
     f.needs(Path::new("/usr/bin/sort"));
     f.file("test.py", include_bytes!("programs/test.py"));
     let ours = compare_in(&f, &python, &["-B", "test.py"], b"typed\n");
