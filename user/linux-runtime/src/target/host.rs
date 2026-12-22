@@ -16,7 +16,7 @@ use linux_image::input::Input;
 use toren_linux::ram::PipeTable;
 use toren_linux::{
     Children, Clock, ExtendedState, Host, HostError, Info, Processes, Protection, Registers,
-    Source, Status, Stream, Target,
+    Source, Status, Stream, Target, Terminal,
 };
 
 /// The most that the kernel maps in one call.
@@ -332,9 +332,18 @@ impl Host for Toren {
         Ok(self.input.read(buf))
     }
 
+    /// The shell does not follow the settings of a terminal yet, so there is none for the program.
     fn console_size(&mut self) -> Option<(u16, u16)> {
         None
     }
+
+    fn terminal(&mut self) -> Terminal {
+        Terminal::default()
+    }
+
+    fn set_terminal(&mut self, _: &Terminal) {}
+
+    fn drop_console_input(&mut self) {}
 
     fn now(&mut self, clock: Clock) -> u64 {
         match clock {

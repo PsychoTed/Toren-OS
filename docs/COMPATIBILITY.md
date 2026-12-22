@@ -113,7 +113,8 @@ BusyBox's `sh` runs its built-in commands this way.
 
 What a program does not have there yet:
 
-* a terminal that it can ask about or change (`isatty` says no, so `sh` shows no prompt),
+* a terminal that it can ask about or change: the library knows the settings (`linux/src/terminal.rs`), but
+  the shell does not follow them yet (`isatty` says no, so `sh` shows no prompt),
 * a second process (kernel item 6), and more than 16 threads (item 7),
 * signals that arrive while it computes, and handlers for its own faults (item 5),
 * dynamic linking (item 8).
