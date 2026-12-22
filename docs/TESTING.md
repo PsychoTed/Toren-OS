@@ -934,6 +934,10 @@ It needs the Rust target `x86_64-unknown-linux-musl`.
 The QEMU case `usb-net` boots Toren with a USB network adapter on a network inside QEMU. `tests/usb_net.py` waits for the
 address, pings the router, unplugs the adapter, plugs it in again and pings once more.
 
+`make test-driver-vm-emulated` runs the same script as the case `driver-vm-usb`: there the adapter must reach Toren through
+Linux in the driver VM. It needs a guest that is built first ([tools/driver-vm](../tools/driver-vm/README.md)), so CI does not
+run it.
+
 ## Unsafe audit (K5)
 
 Target state; not built yet. `docs/UNSAFE.md` does not exist, and in the kernel only a few modules carry

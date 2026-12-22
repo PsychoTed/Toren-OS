@@ -50,7 +50,7 @@ Checked against the code on 2026-12-22 (`main` at b76ac40). A row changes in the
 |Guard pages, zeroed memory, overflow checks|Works|Below stacks and before the heap, for every new owner, and in release builds.|
 |Barriers against CPU leaks|Partly|IBPB between programs and buffer clearing (`VERW`) on affected CPUs. **Missing: page table isolation.** On Intel CPUs open to Meltdown a program can in principle read all memory ([DOS-247](https://github.com/PsychoTed/Toren-OS/issues/756)). Attacks between two threads of the same core are not covered.|
 |Device isolation (IOMMU)|Planned|The tables are found, nothing is enforced.|
-|Drivers from Linux in a virtual machine|Planned|The guest boots in a test build. The code is left out of the ordinary kernel ([DRIVER_VM.md](DRIVER_VM.md)). This is something else than running Linux programs, which needs no virtual machine.|
+|Drivers from Linux in a virtual machine|Planned|The guest boots in a test build and gets one USB device; it never sees an address of Toren's memory. The code is left out of the ordinary kernel ([DRIVER_VM.md](DRIVER_VM.md)). This is something else than running Linux programs, which needs no virtual machine.|
 
 ### Data and cryptography
 
