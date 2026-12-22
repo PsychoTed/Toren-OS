@@ -239,6 +239,7 @@ from 364 to 188 KiB.
 | User-mode programs cannot halt the kernel | exceptions in ring 3 terminate the process (`USER_FAULT`), and so does a fault on the `iretq` back to ring 3 (DOS-204); gates in the IDT have DPL 0; no I/O bitmap | `selftest` (user_faults) |
 | KASLR for the kernel, randomized start for heap and stacks | on (RDRAND if present, otherwise TSC, which is weak) | `security` |
 | Randomized addresses for programs: image, first stack, startup page, and the window with heap, thread stacks and shared buffers (DOS-228) | on, new for every start | `selftest` (aslr) |
+| Relocated pointer tables of programs read-only (RELRO, DOS-234) | on, set by the program's start-up code | `selftest` (user_relro) |
 | Guard pages below every stack (at least 128 KiB unmapped) and before the heap | on. Stack overflow causes double fault on a dedicated IST stack with clear message | `crash stack` |
 | First 4 KiB (and entire lower half) unmapped | on | `crash null` |
 | Zeroing: pages when handed out, heap and slab objects when freed | on | `selftest` |
@@ -276,6 +277,9 @@ other or with an address a program picks itself:
 - **The program relocates itself** (`libtoren::relocate`), as static PIE does on Linux. The kernel
   would otherwise parse one more untrusted table, and relocations made by the program can only reach
   memory it may write, so code and read-only data need no exception from W^X.
+- **Relocated pointer tables become read-only** (DOS-234): before any Rust code runs, `relocate`
+  gives the pages of `PT_GNU_RELRO` (`.data.rel.ro`, `.dynamic`, `.got`) to `mem_read_only`, a call
+  that only takes write access away. `user/check-elf.py` requires that range to have pages of its own.
 - **The window, not `mem_map(0)`.** A kernel-chosen address per mapping was considered. Heaps that
   grow in place need a reserved range after them, `pci_dma_alloc_map` already returns the device
   address, and the page tables of a process are freed only when it ends, so mapping and unmapping at
@@ -390,9 +394,6 @@ chooses pool. Open question: how is "preferably" (requirement vs. preference) ex
 
 ## Security (target state beyond what exists)
 
-- Read-only relocated data (RELRO) for programs: their pointer tables (`.data.rel.ro`, `.got`) stay
-  writable after start, because no syscall can take write access away from a page. The kernel's own
-  are read-only (DOS-188).
 - Guard pages around user-mode thread stacks as a rule of the kernel, not of each program.
 - CET shadow stack on x86 where available. ARM: PAN/PXN. Cortex-A76 (Pi 5) lacks PAC, BTI and MTE.
 - `unsafe` only in listed and audited modules (K5 in SECURITY_MODEL.md). Rust eliminates the largest

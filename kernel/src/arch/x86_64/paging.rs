@@ -935,6 +935,21 @@ impl UserTables {
         }
     }
 
+    /// Whether a page of this process's own (not borrowed from a memory
+    /// object) is mapped at `virt`.
+    pub fn owned(&self, virt: u64) -> bool {
+        self.leaf(virt).map(|l| l.load(Ordering::Acquire)).is_some_and(|e| e & P != 0 && e & BORROWED == 0)
+    }
+
+    /// Take write access away from the page at `virt`; nothing else in the
+    /// entry changes. The caller does the TLB shootdown.
+    pub fn remove_write(&mut self, virt: u64) {
+        if let Some(leaf) = self.leaf(virt) {
+            // Atomic: the CPU may set A/D bits at the same time (DOS-014).
+            leaf.fetch_and(!W, Ordering::AcqRel);
+        }
+    }
+
     /// The leaf entry for `virt`, if every table on the way exists.
     fn leaf(&self, virt: u64) -> Option<&'static AtomicU64> {
         if virt >= USER_END {

@@ -334,6 +334,24 @@ impl AddressSpace {
         removed
     }
 
+    /// Make `pages` pages from `virt` (page-aligned) read-only (DOS-234).
+    /// All or nothing: `false`, and nothing changed, unless every page is
+    /// mapped and the process's own (a memory object's pages have their
+    /// rights from its capability). On return no core can write to them.
+    pub fn make_read_only(&self, virt: u64, pages: u64) -> bool {
+        let Some(end) = pages.checked_mul(PAGE_SIZE).and_then(|len| virt.checked_add(len)) else { return false };
+        {
+            let mut t = self.tables.lock();
+            if !(virt..end).step_by(PAGE_SIZE as usize).all(|v| t.owned(v)) {
+                return false;
+            }
+            (virt..end).step_by(PAGE_SIZE as usize).for_each(|v| t.remove_write(v));
+        }
+        // Another core may still have the writable translation.
+        crate::arch::smp::tlb_shootdown(virt, pages);
+        true
+    }
+
     /// Map all of memory object `obj` from `virt` (page-aligned), writable
     /// or read-only, never executable. All or nothing. Its pages do not
     /// count in this space's pages (the creator pays for them); the page
