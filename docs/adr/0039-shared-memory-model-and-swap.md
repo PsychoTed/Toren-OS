@@ -1,6 +1,6 @@
 # ADR-0039: Shared memory model: a protected system reserve, apps share the rest, compressed RAM and encrypted swap
 
-- **Status:** Proposal (questions 1-5 decided by John, 2026-12-20)
+- **Status:** Proposal (questions 1-5 decided by John, 2026-12-20; of the migration, only zero-fill on first touch for programs that ask for it is approved, by John, 2026-12-22, see step 5)
 - **Type:** Architecture
 - **Replaces:** the interim fixed per-process limits (ABI 0.42: `MAX_PAGES_PER_PROCESS`, `default_page_limit()`, the `mem_map` and `mem_create` size caps) and the "no swap to disk at all" line in [MEMORY.md](../MEMORY.md)
 - **Date:** 2026-12-20
@@ -235,6 +235,9 @@ tests, and leaves the system working.
 4. **Pressure levels and the low-memory view.** Notifications to apps, Critical view in the
    compositor, list behind the SAK, optional per-app limit on the Permissions page.
 5. **Demand paging** (zero-fill on first touch, present/not-present fault path).
+   *Approved to be built before steps 1 to 4, and alone:* `mem_map` with a flag that a program sets itself. It changes
+   no limit, and the promise of section 3 holds: the pages are counted when they are asked for, and are there when
+   they are touched. The rest of this ADR is still a proposal.
 6. **Compressed RAM** (aging, eviction, locked flag, compressed pool cap).
 7. **Disk swap** (`swap-service`, swap area in the installer, per-boot AEAD key, write budget, media
    rules, warnings).
