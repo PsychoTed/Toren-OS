@@ -74,7 +74,7 @@ run_case() {
         mcopy -i "$img" "$OUT/$name.conf" ::/boot/limine/limine.conf ||
         { echo "FAIL     $name (no boot image)"; return 1; }
     timeout "$TIMEOUT" qemu-system-aarch64 -M "$machine" -cpu cortex-a76 -m 512M -bios "$AAVMF" \
-        -drive "file=$img,format=raw,if=virtio" -device ramfb -display none -no-reboot \
+        -drive "file=$img,format=raw,if=virtio" -nic none -device ramfb -display none -no-reboot \
         -semihosting -serial "file:$log.raw" -monitor none > "$OUT/$name.qemu.log" 2>&1
     code=$?
     rm -f "$img"
@@ -91,7 +91,8 @@ run_case() {
     fi
     if [ -n "$why" ]; then
         echo "FAIL     $name ($why)"
-        tail -n 40 "$log" | sed 's/^/    | /'
+        # QEMU's own messages first: one that did not start has written nothing else.
+        tail -n 40 "$OUT/$name.qemu.log" "$log" | sed 's/^/    | /'
         return 1
     fi
     echo "OK       $name"
