@@ -316,6 +316,13 @@ pub mod paging {
         Read,
         ReadWrite,
     }
+    /// What `UserTables::unmap` took away.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Removed {
+        Owned(u64),
+        Borrowed(u64),
+        Untouched,
+    }
     impl UserTables {
         pub fn new() -> Result<UserTables, MapError> {
             Err(MapError::OutOfMemory)
@@ -329,7 +336,23 @@ pub mod paging {
         pub fn map_borrowed(&mut self, _virt: u64, _phys: u64, _flags: MapFlags) -> Result<(), MapError> {
             Err(MapError::OutOfMemory)
         }
-        pub fn unmap(&mut self, _virt: u64) -> Option<(u64, bool)> {
+        pub fn unmap(&mut self, _virt: u64) -> Option<Removed> {
+            None
+        }
+        pub fn promise(&mut self, _pages: u64) -> bool {
+            false
+        }
+        pub fn give_back(&mut self, _pages: u64) {}
+        pub fn map_untouched(&mut self, _virt: u64, _write: bool) -> Result<(), MapError> {
+            Err(MapError::OutOfMemory)
+        }
+        pub fn untouched(&self, _virt: u64) -> bool {
+            false
+        }
+        pub fn allows(&self, _virt: u64, _write: bool) -> bool {
+            false
+        }
+        pub fn touch(&mut self, _virt: u64) -> Option<u64> {
             None
         }
         pub fn swap_borrowed_readonly(&mut self, _virt: u64, _phys: u64) -> Option<u64> {

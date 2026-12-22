@@ -102,8 +102,8 @@ and returns `Result`:
 - **Promised pages (ADR-0039):** `frame::Promise` counts pages that somebody was told they have but that
   nobody has taken yet. They stay free, but only the holder of the promise can get them (`take`); every other
   allocation, also `alloc_dma32`, fails as if they were gone. Only single pages can be promised, so
-  fragmentation cannot break a promise. Dropping it gives back the rest. Nothing uses it yet: it is for memory
-  that is zeroed and mapped when it is first touched. Self-test `frame_promise`.
+  fragmentation cannot break a promise. Dropping it gives back the rest. Used by memory that is mapped on
+  demand (below). Self-test `frame_promise`.
 - **Bootloader memory (DOS-022):** there is no function that adds an arbitrary region
   as free. Before selecting allocator metadata, the kernel checks whole-page ranges against
   the memory map. Any overlapping entry with a different type vetoes that page, including
@@ -299,6 +299,31 @@ other or with an address a program picks itself:
 - **Crash reports** give the instruction pointer as an offset in the image (`USER_FAULT`, the PCI
   driver line, `hwinfo`): the address in the ELF file, so `addr2line -e <program> <rip>` works, and
   the log does not reveal where the process was.
+
+## Memory on demand (`mem_map` with bit 2, ABI 0.53)
+
+A program that asks for it gets each page of a `mem_map` when it first touches it. The rest is as without the
+flag. It is the first part of ADR-0039's step 5, and the only one that is approved.
+
+- **The entry.** `AddressSpace::map_on_demand` makes the page tables and writes leaf entries without `P` and without an
+  address, with the software bit `UNTOUCHED`. The access is in `READABLE` and `W`, so `mem_protect` and
+  `mem_read_only` work on them as on any page. An untouched entry holds no page: `holds_page` says no, since
+  freeing what it "points at" would free page 0. For L1TF it is like an empty entry.
+- **The promise.** All pages are counted in the quota and promised by the frame allocator (above) at the call. A touch
+  takes one of them, so it cannot fail. Unmapping and the end of the process give back the rest.
+- **The fault.** Vector 14 has its own stub (`idt.rs`). From ring 3 it asks `AddressSpace::touch`, which puts in a zeroed page
+  under the space's lock, or finds that another thread was first. Then the program repeats the instruction, on the same way out
+  as after an interrupt (VERW, `swapgs`, a pending end of the process). Any other fault ends the process as before,
+  and a fault in ring 0 is still a kernel error.
+- **The kernel's own access** (`AddressSpace::copy`): it reads zeroes from an untouched page without spending a page,
+  and touches a page that it writes to.
+- **No shootdown.** An entry without `P` is in no TLB. A batch of `mem_unmap` in which nothing was touched needs none,
+  nor does such a range in `mem_protect`.
+- **Several at a time.** A touch right after a page that is there brings 8 pages (`TOUCH_AHEAD`), because the
+  program is most likely filling its memory. One page at a time made filling 2 MiB in QEMU a quarter slower than
+  without the flag; 8 made it equal, and 16 gained next to nothing more. A touch elsewhere brings one.
+
+Self-tests `on_demand`, `on_demand_smp` (touches against changes and unmapping on several CPUs) and `user_demand` (`elftest`).
 
 ## Changing access (`mem_protect`, ABI 0.48)
 
@@ -530,5 +555,5 @@ the pages are allocated and zeroed before the lock, and then the quota check, al
 rollback are done under **one** hold of the lock. Two concurrent calls can therefore not both pass
 the quota, and rollback removes only the pages that the call itself mapped. The counter `pages` is incremented
 under the lock and decremented only after shootdown on unmapping, so it is never lower than the true
-value while the lock is held (the quota can be too strict for a moment, never too generous). If large copies or demand-paged pages (swap, CoW) are needed later,
+value while the lock is held (the quota can be too strict for a moment, never too generous). Pages on demand are handled in the same place (above). If large copies, swap or CoW are needed later,
 it becomes `stac`/`clac` with fault handling, as a deliberate decision.

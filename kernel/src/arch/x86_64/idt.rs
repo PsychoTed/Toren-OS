@@ -68,25 +68,14 @@ global_asm!(
     isr!(noerr 0), isr!(noerr 1), isr!(noerr 2), isr!(noerr 3),
     isr!(noerr 4), isr!(noerr 5), isr!(noerr 6), isr!(noerr 7),
     isr!(err 8), isr!(noerr 9), isr!(err 10), isr!(err 11),
-    isr!(err 12), isr!(err 13), isr!(err 14), isr!(noerr 15),
+    isr!(err 12), isr!(err 13), isr!(noerr 15),
     isr!(noerr 16), isr!(err 17), isr!(noerr 18), isr!(noerr 19),
     isr!(noerr 20), isr!(err 21), isr!(noerr 22), isr!(noerr 23),
     isr!(noerr 24), isr!(noerr 25), isr!(noerr 26), isr!(noerr 27),
     isr!(noerr 28), isr!(err 29), isr!(err 30), isr!(noerr 31),
-    "isr_common:",
-    // From a program, and not one of the three with an IST stack: GS is the
-    // program's, and the stack the one from the TSS.
-    "test byte ptr [rsp + 24], 3",
-    "jz 5f",
-    "cmp qword ptr [rsp], 2",
-    "je 5f",
-    "cmp qword ptr [rsp], 8",
-    "je 5f",
-    "cmp qword ptr [rsp], 18",
-    "je 5f",
-    "swapgs",
-    // Against speculation with the wrong GS (CVE-2019-1125), as below.
-    "lfence",
+    // From a program, after `swapgs`, with the vector, the error code and the
+    // `iretq` frame (7 words) on the stack.
+    ".macro toren_to_thread_stack",
     "cmp qword ptr gs:[{kernel_cr3}], 0",
     "je 4f",
     // Isolated page tables (`isolation`): this is the program's root and the
@@ -109,6 +98,49 @@ global_asm!(
     "pop rcx",
     "pop rax",
     "4: lfence",
+    ".endm",
+    // A page fault. From ring 3 it may be the first touch of a page
+    // (`page_fault`), and then the program goes on: the same way in and out
+    // as an interrupt (`irq_common`), where CS is enough to choose the GS
+    // base. From ring 0 it never is.
+    "isr14:",
+    "test byte ptr [rsp + 16], 3",
+    "jnz 6f",
+    "push 14",
+    "jmp isr_common",
+    "6: swapgs",
+    // CVE-2019-1125, as below.
+    "lfence",
+    "push 14",
+    "toren_to_thread_stack",
+    "push rax", "push rbx", "push rcx", "push rdx", "push rsi", "push rdi", "push rbp",
+    "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
+    "cld",
+    "mov rdi, rsp",
+    "mov rbp, rsp",
+    "and rsp, -16",
+    "call {page_fault}",
+    "mov rsp, rbp",
+    "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
+    "pop rbp", "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rbx", "pop rax",
+    // The vector and the error code.
+    "add rsp, 16",
+    "jmp toren_irq_return",
+    "isr_common:",
+    // From a program, and not one of the three with an IST stack: GS is the
+    // program's, and the stack the one from the TSS.
+    "test byte ptr [rsp + 24], 3",
+    "jz 5f",
+    "cmp qword ptr [rsp], 2",
+    "je 5f",
+    "cmp qword ptr [rsp], 8",
+    "je 5f",
+    "cmp qword ptr [rsp], 18",
+    "je 5f",
+    "swapgs",
+    // Against speculation with the wrong GS (CVE-2019-1125), as below.
+    "lfence",
+    "toren_to_thread_stack",
     "push rax", "push rbx", "push rcx", "push rdx", "push rsi", "push rdi", "push rbp",
     "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
     "cld",
@@ -176,7 +208,27 @@ global_asm!(
     kernel_cr3 = const super::smp::PERCPU_KERNEL_CR3,
     kernel_rsp = const super::smp::PERCPU_KERNEL_RSP,
     entry_stack = const super::smp::PERCPU_ENTRY_STACK,
+    page_fault = sym page_fault,
 );
+
+/// A page fault in ring 3, with interrupts off. Returns only if the program
+/// can go on, and repeat the instruction.
+extern "C" fn page_fault(f: &Frame) {
+    const WRITE: u64 = 1 << 1;
+    const USER: u64 = 1 << 2;
+    // Any other bit is a page that is there, a broken entry, or code: these
+    // pages are never executable.
+    if f.error & !WRITE == USER
+        && let Some(p) = crate::sched::current_process()
+        && p.space().touch(read_cr2(), f.error & WRITE != 0)
+    {
+        drop(p);
+        // As after an interrupt: another thread may have ended the process.
+        crate::process::check_killed();
+        return;
+    }
+    crate::panic::exception(f)
+}
 
 unsafe extern "C" {
     static isr_table: [u64; 32];

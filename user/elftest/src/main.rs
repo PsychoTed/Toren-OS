@@ -60,6 +60,7 @@ const RIGHT_READ: u64 = 1 << 0;
 const RIGHT_WRITE: u64 = 1 << 1;
 const RIGHT_MAP: u64 = 1 << 3;
 const MAP_WRITE: u64 = 1;
+const MAP_ON_DEMAND: u64 = 4;
 const USER_END: u64 = 0x0000_8000_0000_0000;
 const INVALID_HANDLE: u64 = 1;
 const NO_MEMORY: u64 = 4;
@@ -281,12 +282,115 @@ fn protect_probe(last: &[u8]) -> ! {
     fail(104, b"the page could be used")
 }
 
+const DEMAND_ROUNDS: u64 = 20;
+const DEMAND_PAGES: u64 = 1000;
+
+/// Add one in every page of the area at `first`, as soon as each round begins.
+fn add_everywhere(first: *mut u64, round: u64) {
+    while ROUND.load(Ordering::Acquire) < round {
+        core::hint::spin_loop();
+    }
+    for page in 0..DEMAND_PAGES as usize {
+        // SAFETY: mapped, and both threads use it only through atomics.
+        unsafe { AtomicU64::from_ptr(first.add(page * 512 + page % 512)) }.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+extern "C" fn demand_thread(first: *mut u64) -> ! {
+    for round in 1..=DEMAND_ROUNDS {
+        add_everywhere(first, round);
+        DONE.store(round, Ordering::Release);
+    }
+    syscall(SYS_THREAD_EXIT, 0, 0, 0);
+    fail(118, b"thread_exit returned")
+}
+
+/// `mem_map` with bit 2: the arguments, what the kernel does with a buffer there, two threads that
+/// touch the same new pages at once, and a last access that must fault (but for `end`).
+fn demand_probe(last: &[u8]) -> ! {
+    const PAGE: u64 = 4096;
+    const EXEC: u64 = 2;
+    let map = |addr, pages, flags| syscall(SYS_MEM_MAP, addr, pages * PAGE, flags | MAP_ON_DEMAND);
+    for (flags, status) in [(EXEC, NOT_SUPPORTED), (EXEC | MAP_WRITE, WX_VIOLATION), (8, INVALID_ARGUMENT)] {
+        if map(SHARED, 1, flags) != (status, 0) {
+            fail(110, b"bad flags accepted");
+        }
+    }
+    // The quota counts pages that nobody has touched.
+    let mut mapped = 0;
+    while map(SHARED + mapped * PAGE, 4096, MAP_WRITE).0 == 0 {
+        mapped += 4096;
+    }
+    if !(8192..65536).contains(&mapped) || syscall(SYS_MEM_UNMAP, SHARED, mapped * PAGE, 0) != (0, mapped) {
+        fail(111, b"quota");
+    }
+    if map(SHARED, 4, MAP_WRITE) != (0, 4) || map(SHARED + 4 * PAGE, 1, 0) != (0, 1) || map(SHARED + 4 * PAGE, 1, 0) != (INVALID_ARGUMENT, 0) {
+        fail(112, b"map");
+    }
+    // The kernel writes there for us, over a border, and not where we could not.
+    if syscall(SYS_RANDOM_FILL, SHARED + PAGE - 8, 16, 0).0 != 0 || syscall(SYS_RANDOM_FILL, SHARED + 4 * PAGE - 8, 16, 0).0 != INVALID_ARGUMENT {
+        fail(113, b"written by the kernel");
+    }
+    let word = |addr: u64| {
+        // SAFETY: mapped above, and used by nothing else.
+        unsafe { (addr as *const u64).read_volatile() }
+    };
+    if word(SHARED + PAGE - 8) == 0 || word(SHARED + PAGE) == 0 || word(SHARED + PAGE + 8) != 0 || word(SHARED + 3 * PAGE) != 0 || word(SHARED + 4 * PAGE) != 0 {
+        fail(114, b"contents");
+    }
+    let area = SHARED + 16 * PAGE;
+    // The other thread's stack is touched for the first time by its first call.
+    if syscall(SYS_THREAD_CREATE, demand_entry as *const () as u64, SHARED + 3 * PAGE, area).0 != 0 {
+        fail(115, b"thread");
+    }
+    for round in 1..=DEMAND_ROUNDS {
+        if map(area, DEMAND_PAGES, MAP_WRITE) != (0, DEMAND_PAGES) {
+            fail(116, b"map again");
+        }
+        ROUND.store(round, Ordering::Release);
+        add_everywhere(area as *mut u64, round);
+        while DONE.load(Ordering::Acquire) < round {
+            syscall(SYS_YIELD, 0, 0, 0);
+        }
+        if (0..DEMAND_PAGES).any(|page| word(area + page * PAGE + page % 512 * 8) != 2) || syscall(SYS_MEM_UNMAP, area, DEMAND_PAGES * PAGE, 0) != (0, DEMAND_PAGES) {
+            fail(117, b"an addition was lost");
+        }
+    }
+    let page = area as *mut u64;
+    if map(area, 1, if last == b"read-only" { 0 } else { MAP_WRITE }) != (0, 1) {
+        fail(119, b"last map");
+    }
+    if last == b"none" && syscall(SYS_MEM_PROTECT, area, PAGE, 0) != (0, 1) {
+        fail(120, b"last change");
+    }
+    write(b"elftest: last access\n");
+    // SAFETY: this must fault, which is the test. If it does not, nothing uses the page afterwards.
+    unsafe {
+        match last {
+            b"end" => {
+                syscall(SYS_EXIT, 0, 0, 0);
+            }
+            b"read-only" => page.write_volatile(1),
+            b"none" => {
+                page.read_volatile();
+            }
+            b"below" => {
+                page.sub(1).read_volatile();
+            }
+            _ => asm!("jmp {}", in(reg) page, options(noreturn)),
+        }
+    }
+    fail(121, b"the page could be used")
+}
+
 unsafe extern "C" {
     fn thread_entry();
+    fn demand_entry();
 }
 
 // A thread starts with an aligned stack, and a function expects one after a call.
 core::arch::global_asm!(".hidden thread_entry", ".global thread_entry", "thread_entry:", "call {}", "ud2", sym other_thread);
+core::arch::global_asm!(".hidden demand_entry", ".global demand_entry", "demand_entry:", "call {}", "ud2", sym demand_thread);
 
 fn u32_at(b: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
@@ -537,6 +641,9 @@ extern "C" fn start(startup: *const u8) -> ! {
     }
     if args == b"relro" {
         read_only_probe();
+    }
+    if let Some(last) = args.strip_prefix(b"demand ") {
+        demand_probe(last);
     }
     if let Some(last) = args.strip_prefix(b"protect ") {
         protect_probe(last);

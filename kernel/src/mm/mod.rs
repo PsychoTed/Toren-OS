@@ -23,6 +23,8 @@ pub mod addrspace;
 pub mod frame;
 pub mod heap;
 pub mod memobj;
+#[cfg(feature = "selftest")]
+pub mod on_demand_test;
 pub mod pool;
 pub mod slab;
 pub mod stack;
@@ -374,7 +376,10 @@ impl WxAudit {
 #[derive(Default)]
 pub struct Stats {
     pub phys_total: u64,
+    /// What an allocation can get: free, and not promised to a program.
     pub phys_free: u64,
+    /// Promised to programs that have not touched it yet.
+    pub phys_promised: u64,
     pub heap_size: u64,
     pub heap_used: u64,
     pub page_tables: u64,
@@ -383,7 +388,9 @@ pub struct Stats {
 
 pub fn stats() -> Stats {
     let (total, free) = frame::stats();
+    let promised = frame::promised();
+    let free = free.saturating_sub(promised);
     let (heap_size, heap_used) = heap::stats();
     let (page_tables, huge_pages) = arch::paging::stats();
-    Stats { phys_total: total * PAGE_SIZE, phys_free: free * PAGE_SIZE, heap_size, heap_used, page_tables, huge_pages }
+    Stats { phys_total: total * PAGE_SIZE, phys_free: free * PAGE_SIZE, phys_promised: promised * PAGE_SIZE, heap_size, heap_used, page_tables, huge_pages }
 }

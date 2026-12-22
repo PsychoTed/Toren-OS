@@ -124,7 +124,7 @@ impl Threads {
             let wake = Notification::create()?;
             // SAFETY: nothing else uses this part of the window. It is mapped only here, and only
             // once: from now on the place has a notification.
-            unsafe { libtoren::mem_map(stack, STACK_SIZE, heap::MAP_WRITE)? };
+            unsafe { libtoren::mem_map(stack, STACK_SIZE, heap::MAP_WRITE | heap::MAP_ON_DEMAND)? };
             known.wake = Some(Notification(wake.handle()));
             // It stays as long as the process.
             core::mem::forget(wake);
