@@ -8,20 +8,26 @@
 //! The host itself makes system calls inside the process, to map memory there. It has one page
 //! with a `syscall` instruction for that, outside the program's address space.
 
+mod lock_table;
 mod pipes;
 mod tree;
+mod world;
 
-use pipes::PipeTable;
+use std::fs::File;
 use std::io::{self, Error};
+use std::mem::take;
+use std::os::unix::fs::FileExt;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
 use std::ptr::null_mut;
-use std::time::{Duration, Instant};
+use std::sync::mpsc;
+use std::time::Duration;
 use toren_linux::{
-    Clock, Config, ExtendedState, Fault, Host, HostError, LoadError, Outcome, Process, Program,
-    Protection, Range, Registers, Source, Stream,
+    AddressSpace, Clock, Config, ExtendedState, Fault, Host, HostError, LoadError, Outcome,
+    Process, Program, Protection, Range, Registers, Source, Status, Stream,
 };
 pub use tree::Tree;
+use world::Shared;
 
 /// What the program may use. The end is lower than on Linux, to have a place for the helper page.
 const SPACE: Range = 0x1_0000..0x7000_0000_0000;
@@ -31,7 +37,6 @@ const USER_END: u64 = 0x7FFF_FFFF_F000;
 const SYSCALL: [u8; 2] = [0x0F, 0x05];
 /// The tile registers in the processor's feature mask.
 const AMX: u64 = 3 << 17;
-pub const PID: u32 = 42;
 
 /// How a program ended and what it wrote.
 #[derive(Debug, Default, Eq, PartialEq)]
@@ -44,12 +49,8 @@ pub struct Finished {
 
 pub struct Tracee {
     child: Child,
-    started: Instant,
-    input: io::Cursor<Vec<u8>>,
-    finished: Finished,
-    tree: Tree,
-    pipes: PipeTable,
-    /// When to interrupt the program (`started` is 0).
+    shared: Shared,
+    /// When to interrupt the program.
     interrupt_at: u64,
 }
 
@@ -63,7 +64,7 @@ fn check(result: libc::c_long) -> io::Result<libc::c_long> {
 
 impl Tracee {
     /// A stopped process with nothing in its address space but the helper page.
-    fn new(input: &[u8], tree: Tree) -> io::Result<Tracee> {
+    fn new(shared: Shared) -> io::Result<Tracee> {
         let mut command = Command::new("/proc/self/exe");
         // SAFETY: the closure only makes two async-signal-safe system calls.
         unsafe {
@@ -78,14 +79,9 @@ impl Tracee {
             });
         }
         let child = command.spawn()?;
-        let input = io::Cursor::new(input.to_vec());
         let t = Tracee {
             child,
-            started: Instant::now(),
-            input,
-            finished: Finished::default(),
-            tree,
-            pipes: PipeTable::default(),
+            shared,
             interrupt_at: u64::MAX,
         };
         // Stopped by the exec, at the first instruction of a program that will never run.
@@ -119,7 +115,7 @@ impl Tracee {
     }
 
     fn time(&self) -> u64 {
-        self.started.elapsed().as_nanos() as u64
+        self.shared.time()
     }
 
     fn pid(&self) -> i32 {
@@ -278,6 +274,32 @@ impl Tracee {
         })
     }
 
+    /// Copy the memory of `parent`, which has these mappings, into this empty process.
+    fn copy_memory(&mut self, parent: i32, memory: &AddressSpace) -> io::Result<()> {
+        // Reaches also what the programs themselves may not read or write.
+        let file = |pid| {
+            File::options()
+                .read(true)
+                .write(true)
+                .open(format!("/proc/{pid}/mem"))
+        };
+        let (from, to) = (file(parent)?, file(self.pid())?);
+        for (range, prot) in memory.mappings() {
+            let len = range.end - range.start;
+            self.map(range.start, len, prot)
+                .map_err(|e| Error::other(format!("{e:?}")))?;
+            let mut data = vec![0; len as usize];
+            from.read_exact_at(&mut data, range.start)?;
+            // Most of a stack is untouched.
+            for (page, at) in data.chunks(4096).zip((range.start..).step_by(4096)) {
+                if page.iter().any(|b| *b != 0) {
+                    to.write_all_at(page, at)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn change_memory(&self, number: libc::c_long, args: [u64; 6]) -> Result<(), HostError> {
         self.call(number, args)
             .map(drop)
@@ -306,15 +328,20 @@ fn linux_protection(prot: Protection) -> u64 {
 }
 
 impl Host for Tracee {
-    type Files = Tree;
-    type Pipes = PipeTable;
+    type Files = Shared;
+    type Pipes = Shared;
+    type Processes = Shared;
 
-    fn pipes(&mut self) -> &mut PipeTable {
-        &mut self.pipes
+    fn files(&mut self) -> &mut Shared {
+        &mut self.shared
     }
 
-    fn files(&mut self) -> &mut Tree {
-        &mut self.tree
+    fn pipes(&mut self) -> &mut Shared {
+        &mut self.shared
+    }
+
+    fn processes(&mut self) -> &mut Shared {
+        &mut self.shared
     }
 
     fn read_memory(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), HostError> {
@@ -352,15 +379,12 @@ impl Host for Tracee {
     }
 
     fn write_console(&mut self, stream: Stream, data: &[u8]) -> Result<usize, HostError> {
-        match stream {
-            Stream::Output => self.finished.stdout.extend_from_slice(data),
-            Stream::Error => self.finished.stderr.extend_from_slice(data),
-        }
+        self.shared.write_console(stream, data);
         Ok(data.len())
     }
 
     fn read_console(&mut self, buf: &mut [u8]) -> Result<usize, HostError> {
-        io::Read::read(&mut self.input, buf).map_err(|_| HostError::Io)
+        Ok(self.shared.read_console(buf))
     }
 
     fn extended_state(&mut self) -> Result<ExtendedState, HostError> {
@@ -409,16 +433,7 @@ impl Host for Tracee {
     }
 
     fn wait(&mut self, sources: &[Source], deadline: u64) -> bool {
-        let ready = sources.iter().any(|source| match source {
-            // The end of the input is also something to read.
-            Source::ConsoleInput => true,
-            source => self.pipes.is_ready(*source),
-        });
-        if !ready {
-            assert_ne!(deadline, u64::MAX, "the program would wait forever");
-            std::thread::sleep(Duration::from_nanos(deadline.saturating_sub(self.time())));
-        }
-        ready
+        self.shared.wait(sources, deadline)
     }
 
     fn interrupt_at(&mut self, deadline: u64) {
@@ -452,78 +467,144 @@ macro_rules! same_registers {
 }
 same_registers!(rax rbx rcx rdx rsi rdi rbp rsp r8 r9 r10 r11 r12 r13 r14 r15 rip);
 
-/// Run a program through the library until it ends. Unsupported system calls are printed, which
-/// shows with a failed test what is missing. Returns also the files as the program left them.
+/// Run a program through the library until it and all its children have ended. Unsupported system
+/// calls are printed, which shows with a failed test what is missing. Returns also the files as the
+/// programs left them.
 pub fn run(
     program: Program,
     user: u32,
     input: &[u8],
     tree: Tree,
 ) -> Result<(Finished, Tree), LoadError> {
-    let mut host = Tracee::new(input, tree).expect("start a traced process");
+    let shared = Shared::new(input, tree, user);
+    let mut host = Tracee::new(shared.clone()).expect("start a traced process");
     let config = Config {
         space: SPACE,
         reserved: Vec::new(),
         base: BASE,
         stack_size: 1 << 20,
-        pid: PID,
+        pid: shared.pid,
         user,
         cpus: 1,
         hwcap: std::arch::x86_64::__cpuid(1).edx,
         release: "5.15.0-toren",
     };
-    let (mut process, start) = Process::load(&mut host, config, program)?;
-
-    let mut regs = host.registers().expect("registers");
-    regs = libc::user_regs_struct {
+    let (process, start) = Process::load(&mut host, config, program)?;
+    let regs = Registers {
         rip: start.entry,
         rsp: start.stack,
-        orig_rax: u64::MAX,
-        cs: regs.cs,
-        ss: regs.ss,
-        eflags: 0x202,
-        // SAFETY: all zeroes is a valid value.
-        ..unsafe { std::mem::zeroed() }
+        rflags: 0x202,
+        ..Registers::default()
     };
-    host.set_registers(&regs).expect("start registers");
-    loop {
-        host.trace(libc::PTRACE_SYSEMU, 0)
-            .expect("continue the program");
-        let signal = host
-            .wait_stop_until(host.interrupt_at)
-            .expect("a stopped program");
-        let mut linux = host.registers().expect("registers");
-        let is_call = signal == libc::SIGTRAP | 0x80;
-        let mut regs = from_linux(&linux);
-        let outcome = if is_call {
-            regs.rax = linux.orig_rax;
-            process.syscall(&mut host, &mut regs)
-        } else if signal == libc::SIGSTOP {
-            process.interrupt(&mut host, &mut regs)
-        } else {
-            let fault = host.fault(signal).expect("information about the exception");
-            process.fault(&mut host, &mut regs, fault)
+    let status = host.execute(process, regs);
+    // Children can have children.
+    while let Some(thread) = shared.with(|state| state.threads.pop()) {
+        thread.join().expect("the thread of a child");
+    }
+    let (status, signal) = match status {
+        Status::Exit(status) => (Some(status.into()), None),
+        Status::Killed(signal) => (None, Some(signal as i32)),
+    };
+    shared.with(|state| {
+        // Everybody gave everything back.
+        assert_eq!(state.tree.held(), 0);
+        assert!(state.tree.opens_are_empty());
+        assert!(state.tree.locks.is_empty());
+        assert!(state.pipes.is_empty());
+        let (stdout, stderr) = (take(&mut state.output), take(&mut state.errors));
+        Ok((
+            Finished {
+                status,
+                signal,
+                stdout,
+                stderr,
+            },
+            take(&mut state.tree),
+        ))
+    })
+}
+
+impl Tracee {
+    /// Run the loaded program until it ends.
+    fn execute(mut self, mut process: Process, mut regs: Registers) -> Status {
+        let mut linux = libc::user_regs_struct {
+            // SAFETY: all zeroes is a valid value.
+            ..unsafe { std::mem::zeroed() }
         };
-        match outcome {
-            Outcome::Continue => {
-                // The call may have changed the others (FS base).
-                linux = host.registers().expect("registers");
-                to_linux(&regs, &mut linux);
-                host.set_registers(&linux).expect("registers");
+        let now = self.registers().expect("registers");
+        (linux.cs, linux.ss, linux.fs_base) = (now.cs, now.ss, now.fs_base);
+        self.shared.runs_as(self.pid());
+        // Somebody can already have sent a signal.
+        let mut outcome = process.interrupt(&mut self, &mut regs);
+        let status = loop {
+            match outcome {
+                Outcome::Continue => {}
+                Outcome::Exit(status) => break Status::Exit(status),
+                Outcome::Killed(signal) => break Status::Killed(signal),
+                Outcome::Fork => {
+                    let child = self.fork(&process, regs);
+                    outcome = process.forked(&mut self, &mut regs, Ok(child));
+                    continue;
+                }
             }
-            Outcome::Exit(status) => {
-                host.finished.status = Some(status.into());
-                break;
-            }
-            Outcome::Killed(signal) => {
-                host.finished.signal = Some(signal as i32);
-                break;
-            }
+            linux.fs_base = self.registers().expect("registers").fs_base;
+            to_linux(&regs, &mut linux);
+            self.set_registers(&linux).expect("registers");
+            self.trace(libc::PTRACE_SYSEMU, 0)
+                .expect("continue the program");
+            let signal = self
+                .wait_stop_until(self.interrupt_at)
+                .expect("a stopped program");
+            linux = self.registers().expect("registers");
+            regs = from_linux(&linux);
+            outcome = if signal == libc::SIGTRAP | 0x80 {
+                regs.rax = linux.orig_rax;
+                process.syscall(&mut self, &mut regs)
+            } else if signal == libc::SIGSTOP {
+                process.interrupt(&mut self, &mut regs)
+            } else {
+                let fault = self.fault(signal).expect("information about the exception");
+                if signal == libc::SIGTRAP && fault.code != libc::SI_KERNEL {
+                    // Left over from a step of this host.
+                    Outcome::Continue
+                } else {
+                    process.fault(&mut self, &mut regs, fault)
+                }
+            };
+        };
+        for number in process.unsupported() {
+            eprintln!(
+                "program {}: system call {number} is not supported",
+                self.shared.pid
+            );
         }
+        self.shared.end(status);
+        status
     }
-    for number in process.unsupported() {
-        eprintln!("{}: system call {number} is not supported", program.name);
+
+    /// Start a copy of the program on a thread of its own: only the thread that started a traced
+    /// process can control it. Returns when the copy is made.
+    fn fork(&mut self, process: &Process, mut regs: Registers) -> u32 {
+        let shared = self.shared.fork();
+        let (child, parent) = (shared.pid, self.pid());
+        let process = process.clone();
+        let state = self.extended_state().expect("floating point registers");
+        let fs_base = self.registers().expect("registers").fs_base;
+        let (ready, copied) = mpsc::channel();
+        let run = move || {
+            let mut host = Tracee::new(shared).expect("start a traced process");
+            host.copy_memory(parent, process.memory())
+                .expect("copy the memory");
+            host.set_extended_state(&state.bytes)
+                .expect("floating point registers");
+            host.set_fs_base(fs_base).expect("registers");
+            let process = process.child(&mut host, child, &mut regs);
+            ready.send(()).unwrap();
+            host.execute(process, regs);
+        };
+        let thread = std::thread::spawn(run);
+        self.shared.with(|state| state.threads.push(thread));
+        copied.recv().expect("a copy of the program");
+        child
     }
-    let finished = std::mem::take(&mut host.finished);
-    Ok((finished, std::mem::take(&mut host.tree)))
 }

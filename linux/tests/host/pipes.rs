@@ -46,12 +46,11 @@ impl PipeTable {
                 let state = self.state(pipe);
                 state.room >= WHOLE || !state.readers
             }
-            Source::ConsoleInput => unreachable!("not a pipe"),
+            _ => unreachable!("not a pipe"),
         }
     }
 
     /// Whether some program still has a pipe.
-    #[allow(dead_code, reason = "not used by every test")]
     pub fn is_empty(&self) -> bool {
         self.pipes.is_empty()
     }

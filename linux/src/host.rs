@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::Info;
 use alloc::vec::Vec;
 
 /// Access to a mapped range. Writable and executable at once does not exist (W^X, ADR-0015).
@@ -94,6 +95,39 @@ pub struct Entry {
     pub name: Vec<u8>,
 }
 
+/// The host's name for an open file: what `open` makes, and what descriptors share after `dup` and
+/// `fork`. It has a position and some flags, and does not know which file it is for.
+pub type OpenFile = u64;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct OpenState {
+    pub position: u64,
+    /// Linux `O_*` flags that can change. The host only keeps them.
+    pub flags: u32,
+}
+
+/// What a lock on a file belongs to, and so which locks it replaces and when it ends.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LockOwner {
+    /// This program: not its children, and gone when it ends.
+    Program,
+    /// The open file: gone when nobody holds that.
+    Open(OpenFile),
+    /// The same, for locks on the whole file. These and the other two kinds do not see each other.
+    Whole(OpenFile),
+}
+
+/// A lock on the bytes from `start` to just before `end`. Several owners can lock the same bytes if
+/// nobody writes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Lock {
+    pub owner: LockOwner,
+    pub write: bool,
+    pub start: u64,
+    /// `1 << 63` for everything after `start`.
+    pub end: u64,
+}
+
 /// The files the program can reach: one tree, whose root is the program's `/`. The library
 /// resolves paths, so the host gets single names (never empty, `.` or `..`, never with a `/`).
 ///
@@ -135,6 +169,33 @@ pub trait Files {
 
     fn hold(&mut self, node: Node);
     fn release(&mut self, node: Node);
+    /// A new open file at position 0, held once.
+    fn open(&mut self, flags: u32) -> OpenFile;
+    fn open_state(&mut self, open: OpenFile) -> OpenState;
+    fn set_open_state(&mut self, open: OpenFile, state: OpenState);
+    fn hold_open(&mut self, open: OpenFile);
+    fn release_open(&mut self, open: OpenFile);
+    /// [`Files::read_file`] at the position of `open`, which moves on in the same step: other
+    /// programs can use the same open file.
+    fn read_next(&mut self, open: OpenFile, file: Node, buf: &mut [u8])
+    -> Result<usize, HostError>;
+    fn write_next(&mut self, open: OpenFile, file: Node, data: &[u8]) -> Result<usize, HostError>;
+    /// Write at the end of the file, wherever that is now. Returns also the new end.
+    fn append(&mut self, file: Node, data: &[u8]) -> Result<(usize, u64), HostError>;
+
+    /// Lock a part of a file, in one step instead of what the owner had locked there. False, and
+    /// nothing changes, if the lock of another owner is in the way.
+    fn lock(&mut self, file: Node, lock: Lock) -> Result<bool, HostError>;
+    fn unlock(
+        &mut self,
+        file: Node,
+        owner: LockOwner,
+        start: u64,
+        end: u64,
+    ) -> Result<(), HostError>;
+    /// A lock that is in the way of this one, and the number of the program that made it.
+    fn find_lock(&mut self, file: Node, lock: Lock) -> Option<(Lock, u32)>;
+
     /// Everything written so far survives a crash.
     fn sync(&mut self) -> Result<(), HostError>;
     /// Total and free bytes.
@@ -175,6 +236,48 @@ pub trait Pipes {
     fn release(&mut self, pipe: Pipe, end: End);
 }
 
+/// Which programs a signal goes to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Target {
+    Process(u32),
+    Group(u32),
+    /// Every program that this one may reach, except itself.
+    Others,
+}
+
+/// Which children a program waits for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Children {
+    Any,
+    Process(u32),
+    Group(u32),
+}
+
+/// How a program ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Status {
+    Exit(u8),
+    Killed(u32),
+}
+
+/// The Linux programs that know of each other, from the point of view of one of them. The host
+/// notices when a program ends, tells its parent with `SIGCHLD`, and gives its children away.
+pub trait Processes {
+    /// The parent's number, 0 when it is not a Linux program.
+    fn parent(&mut self) -> u32;
+    fn group(&mut self, pid: u32) -> Result<u32, HostError>;
+    /// Only for the program itself and its children, else `NotFound`. `Denied` when nobody is in
+    /// the group and it does not get the number of the program.
+    fn set_group(&mut self, pid: u32, group: u32) -> Result<(), HostError>;
+    /// Signal 0 only checks that somebody is there (`NotFound`).
+    fn send(&mut self, target: Target, info: Info) -> Result<(), HostError>;
+    /// Take the next signal that somebody sent to this program.
+    fn next_signal(&mut self) -> Option<Info>;
+    /// Take a child that has ended. `None` when all of them are still running, `NotFound` when
+    /// there are none.
+    fn reap(&mut self, which: Children) -> Result<Option<(u32, Status)>, HostError>;
+}
+
 /// Something to wait for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Source {
@@ -184,6 +287,10 @@ pub enum Source {
     PipeReadable(Pipe),
     /// There is room for `PIPE_BUF` bytes, or nobody reads any more.
     PipeWritable(Pipe),
+    /// [`Processes::reap`] has an answer.
+    Child(Children),
+    /// [`Files::lock`] has nothing in its way.
+    Unlocked(Node, Lock),
 }
 
 /// Floating point and vector registers.
@@ -205,9 +312,11 @@ pub struct ExtendedState {
 pub trait Host {
     type Files: Files;
     type Pipes: Pipes;
+    type Processes: Processes;
 
     fn files(&mut self) -> &mut Self::Files;
     fn pipes(&mut self) -> &mut Self::Pipes;
+    fn processes(&mut self) -> &mut Self::Processes;
 
     fn read_memory(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), HostError>;
     fn write_memory(&mut self, addr: u64, data: &[u8]) -> Result<(), HostError>;
@@ -236,10 +345,11 @@ pub trait Host {
 
     fn now(&mut self, clock: Clock) -> u64;
     /// Wait for one of `sources` until `deadline` (monotonic nanoseconds, `u64::MAX` for no limit).
-    /// True when one is ready. It may also return false before the time is up.
+    /// True when one is ready. It may also return false before the time is up, and must do so when
+    /// [`Processes::next_signal`] has something.
     fn wait(&mut self, sources: &[Source], deadline: u64) -> bool;
     /// Stop the program at `deadline` if it is running then, and call
-    /// [`Process::interrupt`](crate::Process::interrupt). Replaces the deadline from before,
+    /// [`Process::interrupt`](crate::Process::interrupt), as for a signal from another program. Replaces the deadline from before,
     /// `u64::MAX` for none.
     fn interrupt_at(&mut self, deadline: u64);
     fn yield_now(&mut self);
@@ -259,6 +369,36 @@ pub mod testing {
         pub data: Vec<u8>,
     }
 
+    /// No other program.
+    #[derive(Default)]
+    pub struct Alone;
+
+    impl Processes for Alone {
+        fn parent(&mut self) -> u32 {
+            0
+        }
+
+        fn group(&mut self, _pid: u32) -> Result<u32, HostError> {
+            Err(HostError::NotFound)
+        }
+
+        fn set_group(&mut self, _pid: u32, _group: u32) -> Result<(), HostError> {
+            Err(HostError::NotFound)
+        }
+
+        fn send(&mut self, _target: Target, _info: Info) -> Result<(), HostError> {
+            Err(HostError::NotFound)
+        }
+
+        fn next_signal(&mut self) -> Option<Info> {
+            None
+        }
+
+        fn reap(&mut self, _which: Children) -> Result<Option<(u32, Status)>, HostError> {
+            Err(HostError::NotFound)
+        }
+    }
+
     /// A host in memory. It panics when the library breaks the contract of [`Host`].
     #[derive(Default)]
     pub struct TestHost {
@@ -271,6 +411,7 @@ pub mod testing {
         pub time: u64,
         pub tree: Tree,
         pub pipes: PipeTable,
+        alone: Alone,
         /// Empty for the initial state.
         pub extended: Vec<u8>,
         /// The most bytes one console call takes; 0 for no limit.
@@ -288,6 +429,11 @@ pub mod testing {
     impl Host for TestHost {
         type Files = Tree;
         type Pipes = PipeTable;
+        type Processes = Alone;
+
+        fn processes(&mut self) -> &mut Alone {
+            &mut self.alone
+        }
 
         fn pipes(&mut self) -> &mut PipeTable {
             &mut self.pipes
@@ -401,6 +547,7 @@ pub mod testing {
         fn wait(&mut self, sources: &[Source], deadline: u64) -> bool {
             let ready = sources.iter().any(|source| match source {
                 Source::ConsoleInput => !self.input.is_empty(),
+                Source::Unlocked(file, lock) => self.tree.find_lock(*file, *lock).is_none(),
                 source => self.pipes.is_ready(*source),
             });
             if !ready {

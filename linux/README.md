@@ -16,7 +16,7 @@ cargo test
 
 `tests/programs.rs` compiles the programs in `tests/programs/`, runs each one natively and through
 the library, and compares output, exit status and the files it leaves. It does the same with a row of
-BusyBox commands. The test host (`tests/host/`) uses `ptrace`, so it
+BusyBox commands and shell scripts. The test host (`tests/host/`) uses `ptrace`, so it
 does not work where that is forbidden (some containers).
 
 ## Adding a system call

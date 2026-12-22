@@ -5,6 +5,7 @@
 use crate::calls::Reply;
 use crate::elf::PHDR_SIZE;
 use crate::files::Descriptors;
+use crate::fork::Fork;
 use crate::layout::{bytes, words};
 use crate::memory::{PAGE, Place, align_up};
 use crate::paths::{Found, Location, resolve};
@@ -12,7 +13,8 @@ use crate::signal_calls::Alarm;
 use crate::signals::Signals;
 use crate::stack;
 use crate::{
-    AddressSpace, Clock, ElfError, Errno, Files, Host, HostError, Image, Protection, Range,
+    AddressSpace, Clock, ElfError, Errno, Files, Host, HostError, Image, Processes, Protection,
+    Range,
 };
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
@@ -23,7 +25,7 @@ const STACK_GUARD: u64 = 256 * PAGE;
 /// The program break starts up to this many pages after the program, at random (as on Linux).
 const BRK_RANDOM_PAGES: u64 = 0x2000;
 /// Arguments and environment may take at most a quarter of the stack, as on Linux.
-const ARGUMENT_SHARE: u64 = 4;
+pub(crate) const ARGUMENT_SHARE: u64 = 4;
 /// Clock ticks per second as programs see them. Always 100 on x86-64 Linux.
 const CLOCK_TICKS: u64 = 100;
 /// `struct rlimit` value for "no limit".
@@ -57,11 +59,11 @@ pub struct Config {
 pub struct Program<'a> {
     pub file: &'a [u8],
     /// Its path as the program sees it.
-    pub name: &'a str,
-    pub args: &'a [&'a str],
-    pub env: &'a [&'a str],
+    pub name: &'a [u8],
+    pub args: &'a [&'a [u8]],
+    pub env: &'a [&'a [u8]],
     /// The folder it starts in, an absolute path.
-    pub folder: &'a str,
+    pub folder: &'a [u8],
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -127,9 +129,12 @@ pub enum Outcome {
     Exit(u8),
     /// The program was ended by this signal.
     Killed(u32),
+    /// Make a copy of the program: its memory, registers and extended state. In the copy continue
+    /// with [`Process::child`], and in this one call [`Process::forked`].
+    Fork,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Process {
     pub(crate) config: Config,
     pub(crate) memory: AddressSpace,
@@ -149,17 +154,19 @@ pub struct Process {
     pub(crate) name: Vec<u8>,
     /// The thread's short name (`prctl`), padded with zeroes.
     pub(crate) comm: [u8; 16],
+    /// What the last `fork` asked for.
+    pub(crate) fork: Fork,
     unsupported: BTreeSet<u32>,
 }
 
 impl Process {
-    /// Load `program` into the empty address space `config.space`.
-    pub fn load(
+    /// Fill the empty address space `config.space`.
+    pub(crate) fn load_memory(
         host: &mut impl Host,
-        config: Config,
+        config: &Config,
+        image: &Image,
         program: Program,
-    ) -> Result<(Process, Start), LoadError> {
-        let image = Image::parse(program.file)?;
+    ) -> Result<(AddressSpace, Start), LoadError> {
         let base = if image.relocatable { config.base } else { 0 };
         let at = |addr: u64| base.checked_add(addr).ok_or(LoadError::NoSpace);
         let mut memory = AddressSpace::new(config.space.clone(), &config.reserved);
@@ -229,15 +236,33 @@ impl Process {
         .ok_or(LoadError::Arguments)?;
         host.write_memory(initial.pointer, &initial.bytes)?;
 
+        Ok((
+            memory,
+            Start {
+                entry,
+                stack: initial.pointer,
+            },
+        ))
+    }
+
+    /// Load `program` into the empty address space `config.space`.
+    pub fn load(
+        host: &mut impl Host,
+        config: Config,
+        program: Program,
+    ) -> Result<(Process, Start), LoadError> {
+        let image = Image::parse(program.file)?;
+        let (memory, start) = Process::load_memory(host, &config, &image, program)?;
+
         let root = Location::root(host.files().root());
-        let folder = resolve(host, &root, program.folder.as_bytes(), true, config.user)
+        let folder = resolve(host, &root, program.folder, true, config.user)
             .and_then(Found::into_folder)
             .map_err(|_| LoadError::Folder)?;
         host.files().hold(folder.node());
 
         let mut limits = [[UNLIMITED; 2]; nr::RLIM_NLIMITS as usize];
         for (resource, limit) in [
-            (nr::RLIMIT_STACK, stack_size),
+            (nr::RLIMIT_STACK, config.stack_size),
             (nr::RLIMIT_NOFILE, OPEN_FILES),
             (nr::RLIMIT_CORE, 0),
         ] {
@@ -247,7 +272,7 @@ impl Process {
         }
         let process = Process {
             memory,
-            files: Descriptors::new(host.console_size().is_some()),
+            files: Descriptors::new(host),
             signals: Signals::new(),
             alarm: Alarm::OFF,
             trap: [0; 3],
@@ -257,17 +282,12 @@ impl Process {
             folder,
             umask: 0o022,
             name: program.name.into(),
-            comm: crate::calls::short_name(program.name.as_bytes()),
+            comm: crate::calls::short_name(program.name),
+            fork: Fork::default(),
             unsupported: BTreeSet::new(),
             config,
         };
-        Ok((
-            process,
-            Start {
-                entry,
-                stack: initial.pointer,
-            },
-        ))
+        Ok((process, start))
     }
 
     /// System calls the program made that the library does not have. It got `ENOSYS`.
@@ -280,14 +300,34 @@ impl Process {
     pub fn syscall(&mut self, host: &mut impl Host, registers: &mut Registers) -> Outcome {
         // Linux looks at the lower half of the register only.
         let number = registers.rax as u32;
-        match number {
+        let outcome = match number {
             nr::__NR_exit | nr::__NR_exit_group => Outcome::Exit(registers.rdi as u8),
             nr::__NR_rt_sigreturn => self.rt_sigreturn(host, registers),
+            nr::__NR_fork | nr::__NR_vfork | nr::__NR_clone => {
+                match self.fork(host, number, registers) {
+                    Ok(()) => Outcome::Fork,
+                    Err(e) => self.finish(host, registers, number, Err(e)),
+                }
+            }
+            nr::__NR_execve | nr::__NR_execveat => match self.exec(host, number, registers) {
+                Ok(outcome) => outcome,
+                Err(e) => self.finish(host, registers, number, Err(e)),
+            },
             _ => {
                 let result = self.answer(host, number, registers);
                 self.finish(host, registers, number, result)
             }
+        };
+        self.settle(host, outcome)
+    }
+
+    /// Give back everything that belongs to the host when the program has ended.
+    pub(crate) fn settle(&mut self, host: &mut impl Host, outcome: Outcome) -> Outcome {
+        if matches!(outcome, Outcome::Exit(_) | Outcome::Killed(_)) {
+            self.files.close_all(host);
+            host.files().release(self.folder.node());
         }
+        outcome
     }
 
     fn answer(&mut self, host: &mut impl Host, number: u32, registers: &Registers) -> Reply {
@@ -318,8 +358,8 @@ impl Process {
             nr::__NR_dup => self.files.duplicate(a, 0, self.open_files(), false),
             nr::__NR_dup2 => self.dup2(host, a, b),
             nr::__NR_dup3 => self.dup3(host, a, b, c),
-            nr::__NR_fcntl => self.fcntl(a, b, c),
-            nr::__NR_flock => self.flock(a, b),
+            nr::__NR_fcntl => self.fcntl(host, a, b, c),
+            nr::__NR_flock => self.flock(host, a, b),
             nr::__NR_ioctl => self.ioctl(host, a, b, c),
             nr::__NR_fsync | nr::__NR_fdatasync => self.fsync(host, a),
             nr::__NR_sync => host.files().sync().map(|()| 0).map_err(Errno::from),
@@ -389,10 +429,10 @@ impl Process {
             nr::__NR_rt_sigsuspend => self.rt_sigsuspend(host, a, b),
             nr::__NR_rt_sigtimedwait => self.rt_sigtimedwait(host, a, b, c, d),
             nr::__NR_sigaltstack => self.sigaltstack(host, a, b, registers.rsp),
-            nr::__NR_kill => self.kill(a, b, nr::SI_USER as i32),
-            nr::__NR_tkill => self.kill(a, b, nr::SI_TKILL),
-            nr::__NR_tgkill if a as u32 != self.config.pid => Err(Errno::ESRCH),
-            nr::__NR_tgkill => self.kill(b, c, nr::SI_TKILL),
+            nr::__NR_kill => self.kill(host, a, b),
+            nr::__NR_tkill => self.tkill(host, a, b),
+            nr::__NR_tgkill if a as u32 != b as u32 => Err(Errno::ESRCH),
+            nr::__NR_tgkill => self.tkill(host, b, c),
             nr::__NR_pause => self.pause(host),
             nr::__NR_alarm => self.set_alarm_seconds(host, a),
             nr::__NR_getitimer => self.getitimer(host, a, b),
@@ -413,10 +453,15 @@ impl Process {
                 Ok(0)
             }
             nr::__NR_sched_getaffinity => self.sched_getaffinity(host, a, b, c),
-            nr::__NR_getpid | nr::__NR_gettid | nr::__NR_set_tid_address | nr::__NR_getpgrp => {
+            nr::__NR_getpid | nr::__NR_gettid | nr::__NR_set_tid_address => {
                 Ok(u64::from(self.config.pid))
             }
-            nr::__NR_getppid => Ok(0),
+            nr::__NR_getppid => Ok(host.processes().parent().into()),
+            nr::__NR_getpgrp => self.getpgid(host, 0),
+            nr::__NR_getpgid => self.getpgid(host, a),
+            nr::__NR_setpgid => self.setpgid(host, a, b),
+            nr::__NR_setsid => self.setsid(host),
+            nr::__NR_wait4 => self.wait4(host, a, b, c, d),
             nr::__NR_getuid | nr::__NR_geteuid | nr::__NR_getgid | nr::__NR_getegid => {
                 Ok(u64::from(self.config.user))
             }
