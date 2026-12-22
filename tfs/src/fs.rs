@@ -1856,7 +1856,6 @@ impl<D: BlockDevice> View<'_, D> {
         Ok(out.len())
     }
 
-    /// Skriver `data` från `pos`. Filen växer vid behov; ett glapp före `pos` blir ett hål.
     /// What [`write`](Self::write) of `len` bytes at `pos` stores as data values, from the
     /// inode alone (no chunk is read): every chunk it touches is written whole, as long as the
     /// chunk is after the write (copy-on-write), unless it fits inline in its leaf. An upper
@@ -1870,9 +1869,14 @@ impl<D: BlockDevice> View<'_, D> {
         let ino = self.file(obj)?;
         let mut out = PendingWrites::default();
         let mut chunks = 0;
-        let Some(end) = pos.checked_add(len as u64).filter(|_| len > 0) else {
+        // `write` refuses a longer file, so nothing below can overflow.
+        let end = pos
+            .checked_add(len as u64)
+            .filter(|&end| end <= MAX_FILE_SIZE)
+            .ok_or(FsError::FileTooLarge)?;
+        if len == 0 {
             return Ok((out, chunks));
-        };
+        }
         let cs = ino.chunk();
         let mut c = pos & !(cs - 1);
         while c < end {
@@ -1883,10 +1887,7 @@ impl<D: BlockDevice> View<'_, D> {
             if n > MAX_VALUE as u64 {
                 out.add_value(n.div_ceil(BLOCK_SIZE as u64));
             }
-            c = match c.checked_add(cs) {
-                Some(c) => c,
-                None => break,
-            };
+            c += cs;
         }
         Ok((out, chunks))
     }
