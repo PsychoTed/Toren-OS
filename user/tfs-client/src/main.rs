@@ -419,6 +419,7 @@ mod target {
         let mut buf = [0; MAX_MESSAGE];
         let mut from = 0u32;
         let mut warning;
+        let mut table_kind;
         loop {
             let reply = call(ep, &mut buf, protocol::DISKS, &[&from.to_le_bytes()])?;
             if reply.len() < DESCRIBE_HEADER {
@@ -436,6 +437,7 @@ mod target {
             let sector = u64::from(u32_at(D_SECTOR_SIZE));
             let table = reply[D_TABLE];
             warning = reply[D_STATUS];
+            table_kind = table;
             let served = u32::from(u16::from_le_bytes([reply[D_SERVED], reply[D_SERVED + 1]]));
             let total = u32_at(D_TOTAL);
             let count = u32_at(D_COUNT) as usize;
@@ -550,7 +552,13 @@ mod target {
             }
         }
         // The status line comes last, after the table it describes.
-        if warning != 0 {
+        if table_kind == TABLE_MBR {
+            for (bit, text) in crate::gpt::MBR_PROBLEMS {
+                if warning & bit != 0 {
+                    let _ = writeln!(out, "  warning: {text}");
+                }
+            }
+        } else if warning != 0 {
             let _ = write!(out, "  warning:");
             for (bit, text) in [
                 (

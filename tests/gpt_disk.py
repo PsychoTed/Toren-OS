@@ -33,10 +33,11 @@ Toren's own parser and writer (user/gpt.rs), so the two cross-check each other.
       user/foreign-fs test images from IMAGES, unpacked), 5 Toren TFS over the rest (zero).
       Writes IMG.outside like `build`, for partition 5, and IMG.outside-1-4-5 for partitions 1,
       4 and 5 (the FAT32 and exFAT partitions are written by the write checks).
-  gpt_disk.py foreign-mbr IMG IMAGES
+  gpt_disk.py foreign-mbr IMG IMAGES [damaged]
       64 MiB with an MBR and no GPT: primary 1 FAT16 at LBA 63 (not 4 KiB aligned), extended 2
       from 17 MiB with logical 5 ext2 and logical 6 exFAT (at an odd sector again), each in its
-      own EBR. No Toren partition: the disk must stay unchanged.
+      own EBR. No Toren partition: the disk must stay unchanged. `damaged`: the last EBR links
+      back to itself, so the listing is right but must say that it may not be complete.
   gpt_disk.py installed IMG
       Exit 0 if sgdisk finds exactly the installer's table valid: 1 EFI system partition of
       256 MiB at 1 MiB, 2 Toren TFS over the rest, both 1 MiB aligned.
@@ -149,7 +150,7 @@ def mbr_entry(sector, i, kind, first, count):
     sector[510:512] = b"\x55\xaa"
 
 
-def foreign_mbr(img, images):
+def foreign_mbr(img, images, damaged=False):
     total = (64 << 20) // SECTOR
     ext, ebr2 = 34816, 34816 + 12288
     fat16, ext2, exfat = (unpack(images, n) for n in ("fat16", "ext2", "exfat"))
@@ -161,6 +162,8 @@ def foreign_mbr(img, images):
     mbr_entry(ebr1, 1, 0x05, ebr2 - ext, 63 + len(exfat) // SECTOR)
     # EBR 2: logical 6 at +63 from it, the last.
     mbr_entry(ebr2s, 0, 0x07, 63, len(exfat) // SECTOR)
+    if damaged:
+        mbr_entry(ebr2s, 1, 0x05, ebr2 - ext, 1)
     assert 63 + len(fat16) // SECTOR <= ext and ext + 2048 + len(ext2) // SECTOR <= ebr2
     with open(img, "wb") as f:
         f.truncate(total * SECTOR)
@@ -268,7 +271,7 @@ def main():
         foreign(img, sys.argv[3])
         return 0
     if cmd == "foreign-mbr":
-        foreign_mbr(img, sys.argv[3])
+        foreign_mbr(img, sys.argv[3], "damaged" in sys.argv[4:])
         return 0
     if cmd == "stick":
         stick(img, sys.argv[3])

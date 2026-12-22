@@ -311,10 +311,40 @@ pub fn shutdown_timeout_ns(rtd3e_us: u32) -> u64 {
     u64::from(rtd3e_us).div_ceil(1_000_000).clamp(5, 60) * 1_000_000_000
 }
 
-/// The first active namespace in an active namespace ID list.
-pub fn first_namespace(data: &[u8; 4096]) -> Option<u32> {
-    let first = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    (first != 0 && first < 0xffff_fff0).then_some(first)
+/// Namespaces after the first that [`ActiveNamespaces`] keeps by ID; more are only counted.
+pub const NAMED_UNUSED: usize = 4;
+
+/// An active namespace ID list: the driver uses the first namespace and names the others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActiveNamespaces {
+    pub first: u32,
+    /// The IDs after the first, in the list's order; unused slots are 0.
+    pub unused: [u32; NAMED_UNUSED],
+    /// How many there are after the first.
+    pub unused_count: usize,
+}
+
+/// The active namespaces of one list page (up to 1024 IDs, ended by a 0), or `None` when there
+/// is no usable one.
+pub fn active_namespaces(data: &[u8; 4096]) -> Option<ActiveNamespaces> {
+    let mut ids = data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|id| u32::from_le_bytes(*id))
+        .take_while(|&id| id != 0 && id < 0xffff_fff0);
+    let mut list = ActiveNamespaces {
+        first: ids.next()?,
+        unused: [0; NAMED_UNUSED],
+        unused_count: 0,
+    };
+    for id in ids {
+        if let Some(slot) = list.unused.get_mut(list.unused_count) {
+            *slot = id;
+        }
+        list.unused_count += 1;
+    }
+    Some(list)
 }
 
 /// A namespace as Identify Namespace describes it.
@@ -504,9 +534,25 @@ mod tests {
         d[128 + 2] = 10;
         assert!(parse_namespace(&d).is_err());
         let mut list = page();
-        assert_eq!(first_namespace(&list), None);
+        assert_eq!(active_namespaces(&list), None);
         list[0] = 3;
-        assert_eq!(first_namespace(&list), Some(3));
+        let one = ActiveNamespaces {
+            first: 3,
+            unused: [0; NAMED_UNUSED],
+            unused_count: 0,
+        };
+        assert_eq!(active_namespaces(&list), Some(one));
+        for i in 1..6u8 {
+            list[usize::from(i) * 4] = 3 + i;
+        }
+        let six = ActiveNamespaces {
+            first: 3,
+            unused: [4, 5, 6, 7],
+            unused_count: 5,
+        };
+        assert_eq!(active_namespaces(&list), Some(six));
+        let full = [1u8; 4096];
+        assert_eq!(active_namespaces(&full).unwrap().unused_count, 1023);
         assert!(check_request(8, 7, 1).is_ok() && check_request(8, 7, 2).is_err());
         assert!(check_request(8, 0, 0).is_err() && check_request(8, u64::MAX, 2).is_err());
     }

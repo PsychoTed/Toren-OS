@@ -181,7 +181,8 @@ virtio-blk and AHCI. Read-only on real hardware first (ROADMAP 0.6).
   1 MiB, as for the other block drivers. `pci_nvme.rs` is pure and
   model-tested (selftest in `pci::test_scan`).
 * **Driver (`user/nvme-driver`).** Admin queue, Identify Controller, the
-  first active namespace (512 or 4096-byte LBA format, no metadata), Set
+  first active namespace (512 or 4096-byte LBA format, no metadata; a
+  WARNING line names the others, which are not used), Set
   Features Number of Queues, one I/O queue pair of 8 entries, one command
   in flight. PRP1/PRP2 plus one PRP list page for the 64 KiB block service
   window, capped by `MDTS`. One DMA grant of 32 pages (21 used; the kernel
