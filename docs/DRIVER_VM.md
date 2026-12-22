@@ -122,6 +122,8 @@ Linux: driver, vhci-hcd -- init program -- virtio port `usb` | vm-host -- user/u
   endpoint. For them the driver also tells the controller to start those endpoints over, as the device does. Setting the
   address is refused: the address is Toren's.
 * **A closed port means unplugged.** The init program closes its end too, and only then does the next device come.
+* **A USB driver that is started again** (`log save`) offers its device anew. `vm-host` knows the driver by the badge of
+  its capability, and unplugs the old device first.
 
 Limits today: one device at a time, up to USB 2 speed; bulk, interrupt-in and control transfers, the last ones only
 with data from the device; one transfer of at most 4 KiB on each endpoint at a time. A control request that the

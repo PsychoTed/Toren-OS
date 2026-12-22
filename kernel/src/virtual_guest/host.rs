@@ -2,11 +2,13 @@
 //! Starts `vm-host`, the program that runs the driver VM (docs/DRIVER_VM.md), when the boot medium has a
 //! guest for it. The ordinary images have none yet.
 
-use crate::cap::{Endpoint, Object, rights};
+use crate::cap::{Endpoint, Object, Table, rights};
 use crate::mm::tryarc::TryArc;
 use crate::programs::{BootModuleGrant, Grant, StartError, Target};
 use crate::sync::Mutex;
+use alloc::boxed::Box;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 /// The guest's 64 MiB and its page tables.
 pub(crate) const GUEST_PAGES: u64 = 16 * 1024 + 256;
@@ -18,6 +20,14 @@ const MAX_RAMDISK: usize = 16 << 20;
 
 /// Where the USB drivers offer `vm-host` a device for the guest (user/usb-link.rs).
 static USB_LINK: Mutex<Option<TryArc<Endpoint>>> = Mutex::new(None);
+/// What the USB drivers' senders are made from, and those made so far, by the PCI address of the controller.
+struct UsbSenders {
+    holder: &'static Table,
+    /// `SEND | GRANT | RECEIVE` in `holder`. Nobody receives with it.
+    root: u32,
+    made: Vec<((u16, u8, u8, u8), u32)>,
+}
+static USB_SENDERS: Mutex<Option<UsbSenders>> = Mutex::new(None);
 /// Where the shell names the Wi-Fi network for the guest to join (user/wifi-protocol.rs).
 static WIFI: Mutex<Option<TryArc<Endpoint>>> = Mutex::new(None);
 
@@ -46,9 +56,30 @@ fn guest() -> Option<[BootModuleGrant<'static>; 2]> {
 }
 
 /// For a USB driver: it may offer the guest a device. `None` without a guest, and the driver uses all it can itself.
-pub(crate) fn usb_driver_grant() -> Option<Grant<'static>> {
+/// A driver that is started again for the same controller gets the same sender, with the same badge: that is how
+/// `vm-host` knows that its device replaces the old one (DOS-255).
+pub(crate) fn usb_driver_grant(controller: (u16, u8, u8, u8)) -> Option<Grant<'static>> {
     // It sends its shared memory and its notification along.
-    client_grant("usb-link", &USB_LINK, rights::SEND | rights::GRANT)
+    const RIGHTS: u32 = rights::SEND | rights::GRANT;
+    let grant = client_grant("usb-link", &USB_LINK, RIGHTS)?;
+    let mut senders = USB_SENDERS.lock();
+    if senders.is_none() {
+        let holder = Table::with_owner(0).ok()?;
+        let root = holder.insert_root(grant.object.clone(), RIGHTS | rights::RECEIVE, 0).ok()?;
+        // Lives as long as the kernel, like the endpoint.
+        *senders = Some(UsbSenders { holder: Box::leak(Box::new(holder)), root, made: Vec::new() });
+    }
+    let UsbSenders { holder, root, made } = senders.as_mut()?;
+    let sender = match made.iter().find(|(known, _)| *known == controller) {
+        Some(&(_, sender)) => sender,
+        None => {
+            // From 1: a badge is not 0.
+            let sender = holder.mint_badge(*root, RIGHTS, 0, made.len() as u64 + 1).ok()?;
+            made.push((controller, sender));
+            sender
+        }
+    };
+    Some(Grant { under: Some((*holder, sender)), ..grant })
 }
 
 /// For the shell: it may name a Wi-Fi network and ask what became of it.

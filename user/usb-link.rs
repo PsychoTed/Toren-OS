@@ -26,7 +26,8 @@ pub const VERSION: u16 = 1;
 
 /// `ATTACH_BYTES`: `u32` speed as Linux counts them (`enum usb_device_speed`), and a `u32` number for the device,
 /// not 0. Capabilities: the driver's object (READ | MAP), its notification (SEND). Reply: empty, with the
-/// monitor's object and notification.
+/// monitor's object and notification. A second one through the same capability, or one with its badge, replaces the
+/// first: the driver was started again.
 pub const ATTACH: u32 = 1;
 /// Empty: the device is gone. Only from the driver whose `ATTACH` succeeded. Reply: empty.
 pub const DETACH: u32 = 2;
@@ -36,7 +37,7 @@ pub const OK: u32 = 0;
 /// Reply only: `u32` error code (`ERR_*`).
 pub const FAILURE: u32 = 0xffff_ffff;
 pub const ERR_MALFORMED: u32 = 1;
-/// Another device is attached (one in this version).
+/// Another driver's device is attached (one in this version).
 pub const ERR_BUSY: u32 = 2;
 pub const ERR_NO_MEMORY: u32 = 3;
 
