@@ -44,23 +44,27 @@ const PAGE: u64 = 4096;
 /// Physical pages of SystemMemory reads that no NVS range holds, with their read counts:
 /// the first few distinct pages. The report names them, so a log shows which firmware
 /// memory the values above were guessed for. A free slot has count 0.
-pub static MISSED: MissedPages = MissedPages::new();
+pub static MISSED: Missed = Missed::new();
+/// The I/O ports of the reads that were guessed, with their read counts.
+pub static MISSED_PORTS: Missed = Missed::new();
+/// The PCI configuration registers of the reads that were guessed: their offset in an ECAM
+/// window (bus in bits 20-27, device in 15-19, function in 12-14, register below).
+pub static MISSED_PCI: Missed = Missed::new();
 
-pub struct MissedPages([(AtomicU64, AtomicU64); 8]);
+pub struct Missed([(AtomicU64, AtomicU64); 8]);
 
-impl MissedPages {
+impl Missed {
     const fn new() -> Self {
         Self([const { (AtomicU64::new(0), AtomicU64::new(0)) }; 8])
     }
 
     /// Count a read. One thread evaluates AML at a time, so the slots do not race.
-    fn record(&self, address: u64) {
-        let page = address & !(PAGE - 1);
+    fn record(&self, key: u64) {
         for (slot, reads) in &self.0 {
             let seen = reads.load(Ordering::Relaxed);
             if seen == 0 {
-                slot.store(page, Ordering::Relaxed);
-            } else if slot.load(Ordering::Relaxed) != page {
+                slot.store(key, Ordering::Relaxed);
+            } else if slot.load(Ordering::Relaxed) != key {
                 continue;
             }
             reads.store(seen.saturating_add(1), Ordering::Relaxed);
@@ -68,13 +72,20 @@ impl MissedPages {
         }
     }
 
-    /// Each page and its number of reads, in the order they were first read.
-    pub fn pages(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+    /// Each key and its number of reads, in the order they were first read.
+    pub fn entries(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.0
             .iter()
-            .map(|(page, reads)| (page.load(Ordering::Relaxed), reads.load(Ordering::Relaxed)))
+            .map(|(key, reads)| (key.load(Ordering::Relaxed), reads.load(Ordering::Relaxed)))
             .take_while(|&(_, reads)| reads > 0)
     }
+}
+
+fn ecam_offset(address: PciAddress, register: u16) -> u64 {
+    (u64::from(address.bus()) << 20)
+        | (u64::from(address.device()) << 15)
+        | (u64::from(address.function()) << 12)
+        | u64::from(register & 0xfff)
 }
 
 static NEXT_MUTEX: AtomicU32 = AtomicU32::new(1);
@@ -134,25 +145,31 @@ impl Handler for NoHardware {
     fn write_u16(&self, _: usize, _: u16) {}
     fn write_u32(&self, _: usize, _: u32) {}
     fn write_u64(&self, _: usize, _: u64) {}
-    fn read_io_u8(&self, _: u16) -> u8 {
+    fn read_io_u8(&self, port: u16) -> u8 {
+        MISSED_PORTS.record(port.into());
         !0
     }
-    fn read_io_u16(&self, _: u16) -> u16 {
+    fn read_io_u16(&self, port: u16) -> u16 {
+        MISSED_PORTS.record(port.into());
         !0
     }
-    fn read_io_u32(&self, _: u16) -> u32 {
+    fn read_io_u32(&self, port: u16) -> u32 {
+        MISSED_PORTS.record(port.into());
         !0
     }
     fn write_io_u8(&self, _: u16, _: u8) {}
     fn write_io_u16(&self, _: u16, _: u16) {}
     fn write_io_u32(&self, _: u16, _: u32) {}
-    fn read_pci_u8(&self, _: PciAddress, _: u16) -> u8 {
+    fn read_pci_u8(&self, address: PciAddress, register: u16) -> u8 {
+        MISSED_PCI.record(ecam_offset(address, register));
         !0
     }
-    fn read_pci_u16(&self, _: PciAddress, _: u16) -> u16 {
+    fn read_pci_u16(&self, address: PciAddress, register: u16) -> u16 {
+        MISSED_PCI.record(ecam_offset(address, register));
         !0
     }
-    fn read_pci_u32(&self, _: PciAddress, _: u16) -> u32 {
+    fn read_pci_u32(&self, address: PciAddress, register: u16) -> u32 {
+        MISSED_PCI.record(ecam_offset(address, register));
         !0
     }
     fn write_pci_u8(&self, _: PciAddress, _: u16, _: u8) {}
@@ -189,7 +206,7 @@ impl Handler for NoHardware {
             return Ok(());
         }
         if space == RegionSpace::SystemMemory && !write {
-            MISSED.record(address);
+            MISSED.record(address & !(PAGE - 1));
         }
         let slot = match space {
             RegionSpace::SystemMemory => 0,
@@ -254,19 +271,23 @@ mod tests {
     }
 
     #[test]
-    fn missed_reads_are_grouped_by_page() {
-        let missed = MissedPages::new();
-        missed.record(0x8ae7_4010);
+    fn missed_reads_are_counted_per_key() {
+        let missed = Missed::new();
+        missed.record(0x8ae7_4000);
         missed.record(0);
-        missed.record(0x8ae7_4ffc);
-        assert!(missed.pages().eq([(0x8ae7_4000, 2), (0, 1)]));
-        // Pages past the last slot are left out; known ones still count.
+        missed.record(0x8ae7_4000);
+        assert!(missed.entries().eq([(0x8ae7_4000, 2), (0, 1)]));
+        // Keys past the last slot are left out; known ones still count.
         for page in 1..20 {
             missed.record(page * PAGE);
         }
-        assert_eq!(missed.pages().count(), 8);
+        assert_eq!(missed.entries().count(), 8);
         missed.record(0x8ae7_4000);
-        assert_eq!(missed.pages().next(), Some((0x8ae7_4000, 3)));
+        assert_eq!(missed.entries().next(), Some((0x8ae7_4000, 3)));
+        assert_eq!(
+            ecam_offset(PciAddress::new(0, 1, 0x15, 1,), 0x10),
+            0x1a_9010
+        );
     }
 
     fn ranges_static() -> &'static [NvsRange] {

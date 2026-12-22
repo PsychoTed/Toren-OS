@@ -8,7 +8,9 @@
 //! skipped and reported, as ACPICA does), 3 if some table did not, 1 if the
 //! tables could not be read at all, 2 if the interpreter panicked.
 
-use crate::handler::{DENIED, MISSED, NoHardware, NvsRange, Policy, SERVED};
+use crate::handler::{
+    DENIED, MISSED, MISSED_PCI, MISSED_PORTS, NoHardware, NvsRange, Policy, SERVED,
+};
 use crate::protocol;
 use crate::scan::{self, Report};
 use alloc::format;
@@ -277,13 +279,29 @@ fn report(blob: &'static [u8], nvs: &'static [NvsRange]) -> (u32, Report) {
     // Firmware variables outside every copied range: the usual cause of a device that the
     // tables hide although it is there.
     let mut line = String::new();
-    for (page, reads) in MISSED.pages() {
+    for (page, reads) in MISSED.entries() {
         line += &format!(" {page:#x} ({reads})");
     }
     if !line.is_empty() {
         say(&format!(
             "acpi-server: memory pages read outside the copy (reads):{line}\n"
         ));
+    }
+    let mut line = String::new();
+    for (port, reads) in MISSED_PORTS.entries() {
+        line += &format!(" port {port:#x} ({reads})");
+    }
+    for (at, reads) in MISSED_PCI.entries() {
+        line += &format!(
+            " pci {:02x}:{:02x}.{}+{:#x} ({reads})",
+            at >> 20,
+            at >> 15 & 31,
+            at >> 12 & 7,
+            at & 0xfff
+        );
+    }
+    if !line.is_empty() {
+        say(&format!("acpi-server: guessed reads (count):{line}\n"));
     }
     (if report.load_failures() == 0 { 0 } else { 3 }, report)
 }
