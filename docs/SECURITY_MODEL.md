@@ -6,8 +6,7 @@ automated tests (see [TESTING.md](TESTING.md)). The threat model is stated in [T
 
 **Status (`main`, toward 0.5):** programs, drivers, services and the shell run in user mode with
 capabilities, and I1–I6 and I8 are tested for what exists (capability, IPC and syscall self-tests,
-[TESTING.md](TESTING.md)). They do not hold for the system as a whole: I6 has a known gap on Intel CPUs open to
-Meltdown ([DOS-247](https://github.com/PsychoTed/Toren-OS/issues/756)), and I7 needs IOMMU isolation that does not
+[TESTING.md](TESTING.md)). They do not hold for the system as a whole: I7 needs IOMMU isolation that does not
 exist (every machine is Basic, see below). D1 and D2 hold for a disk installed as encrypted. The K-invariants
 apply as the table below says. What this gives the user today is listed in the next section.
 
@@ -48,7 +47,7 @@ Checked against the code on 2026-12-22 (`main` at b76ac40). A row changes in the
 |Random memory layout (KASLR, ASLR)|Works|The kernel gets a new address at each boot, about 19 bits. A program's code, stack and own mappings get new ones at each start, about 31–34 bits. Programs linked at a fixed address keep it, which includes many static Linux programs.|
 |The kernel cannot run or read program memory by mistake (SMEP, SMAP, UMIP)|Works|Where the CPU has them. The bits are pinned and checked. `security` shows the state.|
 |Guard pages, zeroed memory, overflow checks|Works|Below stacks and before the heap, for every new owner, and in release builds.|
-|Barriers against CPU leaks|Partly|IBPB between programs and buffer clearing (`VERW`) on affected CPUs. **Missing: page table isolation.** On Intel CPUs open to Meltdown a program can in principle read all memory ([DOS-247](https://github.com/PsychoTed/Toren-OS/issues/756)). Attacks between two threads of the same core are not covered.|
+|Barriers against CPU leaks|Partly|IBPB between programs and buffer clearing (`VERW`) on affected CPUs. On Intel CPUs open to Meltdown a program runs without the kernel in its page tables ([ARCHITECTURE.md](ARCHITECTURE.md#page-table-isolation-meltdown-dos-247)); no attack has been run against it. Meltdown can still reveal where the kernel is. Attacks between two threads of the same core are not covered.|
 |Device isolation (IOMMU)|Planned|The tables are found, nothing is enforced.|
 |Drivers from Linux in a virtual machine|Planned|The guest boots in a test build. The code is left out of the ordinary kernel ([DRIVER_VM.md](DRIVER_VM.md)). This is something else than running Linux programs, which needs no virtual machine.|
 

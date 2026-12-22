@@ -43,6 +43,7 @@
 //!   PS (stor sida), G (global), NX (får inte köras).
 
 use super::cpu;
+use super::isolation::USER_ROOT_OFFSET;
 use crate::limine;
 use crate::mm::{self, CacheMode, MapError, MapFlags, PAGE_SIZE, align_down, align_up, frame, phys_to_virt};
 use crate::sync::Mutex;
@@ -82,6 +83,8 @@ unsafe extern "C" {
     static __requests_end: u8;
     static __text_start: u8;
     static __text_end: u8;
+    static __entry_text_start: u8;
+    static __entry_text_end: u8;
     static __rodata_start: u8;
     static __rodata_end: u8;
     static __relro_start: u8;
@@ -573,6 +576,7 @@ pub fn init() {
     });
     cpu::write_cr3(new_root);
     ROOT.store(new_root, Ordering::Relaxed);
+    super::isolation::decide();
     cpu::enable_protections();
 }
 
@@ -807,20 +811,108 @@ pub fn freeze_kernel_half() {
     FROZEN.store(true, Ordering::Release);
 }
 
+/// The kernel half of every program's own root (`isolation`): a root whose
+/// upper entries `UserTables::new` copies. 0 without isolation. Built by the
+/// boot CPU before the first process, from tables that are never freed.
+static ENTRY_ROOT: AtomicU64 = AtomicU64::new(0);
+
+/// Give programs' page tables `[start, end)` of the kernel, as it is mapped
+/// for the kernel and with the same rights. Not for programs to use (no U).
+fn expose(start: u64, end: u64) {
+    let _g = LOCK.lock();
+    let to = ENTRY_ROOT.load(Ordering::Relaxed);
+    for virt in (start..end).step_by(PAGE_SIZE as usize) {
+        let r = match mapping(virt) {
+            // The slot itself: `map_in` makes none once the kernel half is frozen.
+            Some((phys, flags)) => next(&entries(to)[index(virt, 3)], false)
+                .and_then(|_| map_in(to, virt, phys, PAGE_SIZE, flags)),
+            None => Err(MapError::InvalidRange),
+        };
+        if let Err(e) = r {
+            boot_map_failed("entry", virt, e);
+        }
+    }
+}
+
+/// The entry code's pages.
+pub(super) fn entry_text() -> (u64, u64) {
+    // SAFETY: linker symbols; only their addresses are taken.
+    unsafe { (addr(&__entry_text_start), addr(&__entry_text_end)) }
+}
+
+/// Start `ENTRY_ROOT` with what all CPUs share: the entry code, the IDT and
+/// the per-CPU table. The boot CPU, once.
+pub(super) fn expose_entry() {
+    if !super::isolation::on() {
+        return;
+    }
+    let Some(root) = frame::alloc() else { boot_map_failed("entry root", 0, MapError::OutOfMemory) };
+    TABLES.fetch_add(1, Ordering::Relaxed);
+    ENTRY_ROOT.store(root.into_raw(), Ordering::Relaxed);
+    let (start, end) = entry_text();
+    expose(start, end);
+    let idt = super::idt::page();
+    expose(idt, idt + PAGE_SIZE);
+    let (start, end) = super::smp::percpu_range();
+    expose(start, end);
+}
+
+/// Expose the top page of a permanent stack: a CPU's entry page, or an IST
+/// stack, of which the CPU and the stub use the top before the root switch.
+pub(super) fn expose_stack(top: u64) {
+    if super::isolation::on() {
+        expose(top - PAGE_SIZE, top);
+    }
+}
+
+/// Self-test: the kernel pages that a program with the kernel root `root` has
+/// in its own page tables, as (virtual address, writable, executable).
+#[cfg(feature = "selftest")]
+pub fn exposed(root: u64) -> alloc::vec::Vec<(u64, bool, bool)> {
+    let mut pages = alloc::vec::Vec::new();
+    let mut tables = alloc::vec![(root + super::isolation::USER_ROOT_OFFSET, 3u32, 0u64)];
+    while let Some((table, level, base)) = tables.pop() {
+        let first = if level == 3 { 256 } else { 0 };
+        for i in first..512u64 {
+            let e = entry(table, i as usize);
+            let virt = base | i << (12 + 9 * level);
+            if e & P == 0 {
+                continue;
+            }
+            if level > 0 && e & PS == 0 {
+                tables.push((e & ADDR, level - 1, virt));
+            } else {
+                // A large page never belongs here: its address will not match.
+                pages.push((virt | 0xffff << 48, e & W != 0, e & NX == 0));
+            }
+        }
+    }
+    pages
+}
+
+/// Self-test: does this root's user half run no code (`isolation`)?
+#[cfg(feature = "selftest")]
+pub fn user_half_nx(root: u64) -> bool {
+    entries(root).iter().take(256).map(|e| e.load(Ordering::Acquire)).all(|e| e & P == 0 || e & NX != 0)
+}
+
 /// Läs CR3 (sidtabellsroten som den här kärnan använder just nu).
 pub fn active_root() -> u64 {
     cpu::read_cr3() & ADDR
 }
 
-/// Byt sidtabellsrot på den här kärnan. Utan PCID tömmer bytet alla
+/// Byt sidtabellsrot på den här kärnan. Bytet tömmer alla
 /// icke-globala TLB-poster och sidtabellscacher, så den gamla adressrymden
 /// finns inte kvar någonstans på den här kärnan efteråt.
+/// With PCID (`isolation`) it does so for the kernel's PCID, and the program's
+/// is flushed before the next program runs. Until then nothing uses it.
 ///
 /// # Safety
 /// `root` är kärnans rot eller roten i en levande `UserTables` vars
 /// kärnhalva kopierats från kärnans (`UserTables::new`).
 pub unsafe fn load_root(root: u64) {
     if active_root() != root {
+        super::isolation::prepare(root);
         cpu::write_cr3(root);
     }
 }
@@ -838,6 +930,15 @@ pub struct UserTables {
     /// against the process's memory quota like mapped pages. Tables are
     /// only freed with the whole half (`Drop`).
     tables: u64,
+}
+
+/// Pages in a process's root: with isolation the program's own is beside it.
+pub fn root_pages() -> u64 {
+    if super::isolation::on() { 2 } else { 1 }
+}
+
+fn root_order() -> usize {
+    usize::from(super::isolation::on())
 }
 
 /// How many tables exist below `root` on the path to `virt` (0-3: page
@@ -873,14 +974,34 @@ impl UserTables {
         if !FROZEN.load(Ordering::Acquire) {
             return Err(MapError::KernelSlotMissing);
         }
-        let new_root = frame::alloc().ok_or(MapError::OutOfMemory)?.into_raw();
-        let k = entries(root());
-        let u = entries(new_root);
-        for i in 256..512 {
-            u[i].store(k[i].load(Ordering::Acquire), Ordering::Release);
+        let new_root = frame::alloc_block(root_order()).ok_or(MapError::OutOfMemory)?.into_raw();
+        let copy_kernel_half = |from: u64, to: u64| {
+            for (from, to) in entries(from).iter().zip(entries(to)).skip(256) {
+                to.store(from.load(Ordering::Acquire), Ordering::Release);
+            }
+        };
+        copy_kernel_half(root(), new_root);
+        if super::isolation::on() {
+            copy_kernel_half(ENTRY_ROOT.load(Ordering::Relaxed), new_root + USER_ROOT_OFFSET);
         }
-        TABLES.fetch_add(1, Ordering::Relaxed);
-        Ok(UserTables { root: new_root, tables: 1 })
+        TABLES.fetch_add(root_pages(), Ordering::Relaxed);
+        Ok(UserTables { root: new_root, tables: root_pages() })
+    }
+
+    /// With isolation: a top-level entry `map` made for `virt` goes into the
+    /// program's root as well, where it never changes again, and turns NX in
+    /// the kernel's. The caller has the space's lock.
+    fn share_top(&self, virt: u64) {
+        if !super::isolation::on() {
+            return;
+        }
+        let i = index(virt, 3);
+        let ours = &entries(self.root)[i];
+        let theirs = &entries(self.root + USER_ROOT_OFFSET)[i];
+        if theirs.load(Ordering::Acquire) & P == 0 && ours.load(Ordering::Acquire) & P != 0 {
+            // Atomic: the CPU may set the A bit at the same time (DOS-014).
+            theirs.store(ours.fetch_or(NX, Ordering::AcqRel), Ordering::Release);
+        }
     }
 
     pub fn root(&self) -> u64 {
@@ -912,6 +1033,7 @@ impl UserTables {
         let r = map_in(self.root, virt, phys, PAGE_SIZE, MapFlags { user: true, ..flags });
         // Tables made on the way stay even if the leaf failed: count them.
         self.tables += path_tables(self.root, virt) - before;
+        self.share_top(virt);
         r
     }
 
@@ -1094,7 +1216,8 @@ impl Drop for UserTables {
         }
         // SAFETY: roten skapades i `new` med into_raw; kärnhalvans poster
         // pekar på kärnans tabeller, som inte frigörs här.
-        unsafe { frame::free_raw(self.root, 0) };
-        TABLES.fetch_sub(1, Ordering::Relaxed);
+        // The program's root goes with it: its entries were the same.
+        unsafe { frame::free_raw(self.root, root_order()) };
+        TABLES.fetch_sub(root_pages(), Ordering::Relaxed);
     }
 }

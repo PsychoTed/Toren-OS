@@ -244,6 +244,10 @@ pub fn security() -> Security {
         smep: Protection::Unsupported,
         smap: Protection::Unsupported,
         umip: Protection::Unsupported,
+        // Cortex-A75 has it (CVE-2017-5754): to be checked per CPU with the
+        // first program on ARM. Cortex-A76 (Raspberry Pi 5) does not.
+        meltdown: false,
+        isolation: false,
         hw_random: false,
         mem_encryption: None,
     }
@@ -286,6 +290,10 @@ pub mod paging {
     }
     pub const USER_END: u64 = 0x0000_8000_0000_0000;
     pub fn freeze_kernel_half() {}
+    #[cfg(feature = "selftest")]
+    pub fn root_pages() -> u64 {
+        1
+    }
     pub fn root_phys() -> u64 {
         0
     }

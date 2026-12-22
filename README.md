@@ -41,7 +41,7 @@ The reasons are in [docs/DESIGN.md](docs/DESIGN.md).
 |🟡|**Window frame drawn by the system**|An app cannot draw or hide it, and system dialogs are marked there. It does not show an app's sandbox yet|
 |🟡|**Linux programs without a Linux kernel**|They run unprivileged (ring 3) and see one folder. Only simple, static programs so far|
 |🟡|**Drivers outside the kernel**|USB and disk drivers are ordinary programs, but those that use DMA must still be trusted|
-|🟡|**Barriers against CPU leaks**|Some are in place. Protection against Meltdown on older Intel CPUs is missing|
+|🟡|**Barriers against CPU leaks**|Between programs, and against Meltdown on older Intel CPUs. Not between two threads of the same core|
 |🟡|**Post-quantum cryptography**|Disk encryption uses only 256-bit symmetric keys, which no known quantum attack breaks. Signatures and network (SLH-DSA, ML-DSA, ML-KEM) are planned|
 |⬜|**Verified boot and signed updates**|Designed, planned for 0.8|
 |⬜|**Snapshots to roll back to**|Built and tested in the file system library, not usable in Toren yet|

@@ -66,6 +66,8 @@ fi
 
 # Cases: name  firmware  cpu  cores  test value on the boot line  kernel
 # -cpu max: all protections (SMEP, SMAP, UMIP, RDRAND). -cpu qemu64: none.
+# -cpu Skylake-Client: an Intel CPU open to Meltdown, so with page table isolation
+# (DOS-247). QEMU emulates no PCID: that half is only tried under KVM.
 # Cores (-smp): 4 for most, 1 to check that a single core still works,
 # 20 for more cores than MAX_CPUS (16): parking, and that bootloader
 # memory is then not reclaimed (DOS-015).
@@ -93,6 +95,11 @@ ahci-driver              uefi max     2 ahci_driver     selftest
 nvme-driver              uefi max     2 nvme_driver     selftest
 session-launcher         bios max     2 session_launcher selftest
 selftest-bios-epyc-rsb   bios EPYC,+ibpb 1 amd_rsb_fill  selftest
+selftest-bios-intel      bios Skylake-Client 4 selftest  selftest
+selftest-uefi-intel      uefi Skylake-Client 1 selftest  selftest
+stress-intel             bios Skylake-Client 4 stress    selftest
+crash-stack-intel        bios Skylake-Client 2 crash:stack selftest
+crash-panic-smp-intel    bios Skylake-Client 4 crash:panic_smp selftest
 selftest-uefi-qemu64     uefi qemu64  2 selftest        selftest
 stress-bios              bios max     4 stress          selftest
 json-bios                bios max     4 json            selftest
@@ -1131,6 +1138,10 @@ sys.exit(0 if ok else 1)
         if [ "$name" = selftest-bios-epyc-rsb ] &&
             ! grep -aqE '^TEST: amd_rsb_fill pass mode=(ibpb|fill-only)[[:space:]]*$' "$OUT/$name.log"; then
             verdict="FAIL (AMD RSB fill not observed)"
+        fi
+        if [[ "$name" = selftest-*-intel ]] &&
+            ! grep -aqE '^TEST: cpu .* meltdown=true isolation=true[[:space:]]*$' "$OUT/$name.log"; then
+            verdict="FAIL (page table isolation is not on)"
         fi
         if [ "$name" = ram-sparse ] &&
             ! grep -aqF 'Boot direct map mismatch: skipping physical range 0x4000000..0x4001000' "$OUT/$name.log"; then

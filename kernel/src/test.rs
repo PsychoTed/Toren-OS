@@ -457,15 +457,15 @@ pub fn run() -> ! {
     let sec = arch::security();
     let on = |p| p == arch::Protection::On;
     line(format_args!(
-        "cpu nx={} smep={} smap={} umip={} rdrand={}",
-        on(sec.nx), on(sec.smep), on(sec.smap), on(sec.umip), sec.hw_random
+        "cpu nx={} smep={} smap={} umip={} rdrand={} meltdown={} isolation={}",
+        on(sec.nx), on(sec.smep), on(sec.smap), on(sec.umip), sec.hw_random, sec.meltdown, sec.isolation
     ));
-    // Före allt annat: kärnstackar som finns efter uppstarten. BSP har fem
-    // (kärnans, tomgångstrådens och tre IST: dubbelfel, NMI, maskinkontroll),
-    // varje AP fyra (start och tre IST). En stack som läckt vid en
+    // Före allt annat: kärnstackar som finns efter uppstarten. BSP har sex
+    // (kärnans, tomgångstrådens, tre IST: dubbelfel, NMI, maskinkontroll, och
+    // the entry page, `arch::gdt`), varje AP fem (start, tre IST, entry page). En stack som läckt vid en
     // misslyckad AP-start syns här (DOS-023).
     let boot_stacks = crate::mm::stack::count();
-    let stacks_ok = boot_stacks == 5 + 4 * (arch::smp::online_count() - 1);
+    let stacks_ok = boot_stacks == 6 + 5 * (arch::smp::online_count() - 1);
     line(format_args!("boot_stacks {} count={}", if stacks_ok { "pass" } else { "fail" }, boot_stacks));
     resources("idle");
     if case == CASE_SELFTEST || case == CASE_BOOT {

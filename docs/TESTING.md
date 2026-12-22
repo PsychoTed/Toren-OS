@@ -124,7 +124,8 @@ of the shipped kernel (when decided: 380 KiB with self-tests, 272 KiB without).
   through system calls, preemption and moves between CPUs, and that new processes and threads find only the
   initial values (DOS-233). QEMU's TCG never raises #XM, so that part is only tested under KVM and on hardware.
   Before the first case, `tests/check-kernel-simd.py` disassembles both kernels and fails if an instruction uses
-  those registers. The line `fpu_switch_cost` is the time a switch takes for them, for information.
+  those registers. The line `fpu_switch_cost` is the time a switch takes for them, for information. `syscall_cost` is
+  one system call that does nothing, from a program and back, in TSC ticks (meaningful only under KVM or on hardware).
   The stack test fills all slots, reuses a slot 200 times and simulates a page fault mid-allocation
   (see MEMORY.md, Kernel stacks). The test for
   threads requires time slicing: a thread that spins without yielding the CPU must not stall the test.
@@ -135,7 +136,10 @@ of the shipped kernel (when decided: 380 KiB with self-tests, 272 KiB without).
   boot and self-test, it fails. It uses per-id counters (`event::count`), not the 32-entry log, so no
   warning can be evicted unnoticed. Exception: `USER_FAULT` from the programs that fault intentionally,
   but exact the same number as the self-test provoked. Runs for **BIOS and UEFI** (OVMF), and with `-cpu max` (all
-  protections) and `-cpu qemu64` (without SMEP, SMAP, UMIP and RDRAND). The line `TEST: cpu` shows which protections
+  protections) and `-cpu qemu64` (without SMEP, SMAP, UMIP and RDRAND). `-cpu Skylake-Client` is an Intel CPU open to
+  Meltdown, so with page table isolation: the test `page_table_isolation` lists what a program's page tables have of
+  the kernel, and reads kernel addresses from ring 3. The page fault's error code says that nothing is mapped there. It
+  is no attack. QEMU emulates no PCID, so that half needs KVM on an Intel CPU. The line `TEST: cpu` shows which protections
   were actually on.
 - `test=crash:<type>` provokes a fault. Passes only if the exception handler catches **exact** the
   expected fault (right vector or right explanation, e.g. write to read-only page for
@@ -159,7 +163,7 @@ of the shipped kernel (when decided: 380 KiB with self-tests, 272 KiB without).
 - `test=ap_alloc_fail` (the case `ap-alloc-fail`, 4 cores, DOS-023): fault injection when the first AP's
   IST stack is to be allocated. Passes if that specific core was parked, the others started with indices without gaps,
   no index was registered without a core, and the stack was returned. Every test run also checks
-  the number of kernel stacks after boot (`boot_stacks`: 3 for BSP + 2 per AP).
+  the number of kernel stacks after boot (`boot_stacks`: 6 for BSP + 5 per AP).
 - `test=boot_map_fail` (the cases `boot-map-fail` and `boot-map-fail-uefi`, DOS-018): fault injection when
   the page tables are built. Passes only if boot halts with `boot_map_failed` (region, address and
   error in the panic) before CR3 is switched, instead of an incomprehensible page fault later.

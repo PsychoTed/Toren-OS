@@ -372,3 +372,25 @@ of MDS_NO. Toren clears on every user return on affected CPUs, since user-space
 drivers can access MMIO. AMD and Hygon do not use these Intel buffer-clearing
 mechanisms. Selection depends on the CPU and microcode exposing the features. This does not cover
 simultaneous sibling-thread attacks, retpoline or CET.
+
+### Page table isolation (Meltdown, DOS-247)
+
+On Intel CPUs that do not report `RDCL_NO` (`IA32_ARCH_CAPABILITIES` bit 0), a program can read
+kernel memory through a transient load as long as it is mapped, and the kernel maps all RAM. There
+each process has a second root for ring 3, next to its kernel root: the same user half, and of the
+kernel only the entry code, the IDT, the per-CPU table, and per CPU its GDT, TSS, entry stack and the top
+page of each IST stack. AMD and Hygon CPUs are not affected and run as before, with one root and no
+extra work per system call. A CPU of any other make counts as affected. There is no boot flag to turn it off.
+
+- **Way in:** the stubs load the kernel's root and move the frame from the CPU's entry stack to the
+  thread's kernel stack, with `rsp` as the only scratch register, so no register of a program is left
+  in memory that the next program's page tables have. **Way out:** the reverse.
+- **If a switch is forgotten,** the program does not run unprotected: the user half is NX in the
+  kernel's root, so its first instruction faults.
+- **TLB:** global pages are off on these CPUs, since a global entry would survive the switch. With PCID
+  the kernel runs as 0 and the program as 1, and the switches flush nothing. A changed or removed user
+  mapping, or another process, flushes PCID 1 at the CPU's next return to a program.
+- **What a program can still find out:** the addresses of the kernel's entry code, tables and
+  stacks, so Meltdown still gives away the kernel's random address, as on Linux. An interrupted program's `rip`,
+  `rsp` and flags also stay on the CPU's entry stack.
+- **Code:** `kernel/src/arch/x86_64/isolation.rs` (start there). `security` shows the state.
