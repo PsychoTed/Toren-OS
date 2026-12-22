@@ -112,6 +112,8 @@
 //!   inside a canvas with [`Image`]);
 //! - input: keys through widgets and [`App::key`], pointer through widgets
 //!   and [`Canvas::on_pointer`], [`App::timers`], focus with [`Task::Focus`];
+//! - files the user picks: [`Task::OpenFile`], [`Task::SaveFile`],
+//!   [`App::file_picked`];
 //! - the semantic tree ([`Ui::semantics`]), Fluent texts ([`Text`]), theme
 //!   roles ([`Palette`]), logical pixels and output scale.
 //!
@@ -126,6 +128,7 @@
 //! backend's monotonic clock (in Toren, `clock_get`: nanoseconds since boot).
 
 mod canvas;
+mod files;
 mod layout;
 mod paint;
 mod text;
@@ -135,6 +138,9 @@ mod view;
 
 pub use canvas::{
     Canvas, CanvasPointer, Fit, Image, Paint, Path, Region, TextStyle, canvas, path, region,
+};
+pub use files::{
+    FileAccess, FileError, FileFilter, OpenFile, PickError, PickedFile, SaveFile, WantedPick,
 };
 pub use layout::{Rect, WidgetKey};
 pub use text::{Arg, Text};
@@ -175,6 +181,15 @@ pub enum Task {
     /// the region with this id (see [`region`]). Nothing changes if either
     /// does not exist in the new view.
     FocusRegion(&'static str, u32),
+    /// Ask the user for an existing file in the system's file dialog. The
+    /// answer comes to [`App::file_picked`]. Return it straight from the
+    /// click or key that asked for it: the system refuses a dialog without
+    /// one in the last second. While a pick is open another is ignored.
+    OpenFile(OpenFile),
+    /// Ask the user where to save, like [`Task::OpenFile`]. A new file
+    /// exists, empty, when the answer comes: write it with
+    /// [`PickedFile::replace`].
+    SaveFile(SaveFile),
 }
 
 /// An application.
@@ -348,6 +363,40 @@ pub trait App {
     fn data_ready(&self, _available: bool) -> Option<Self::Message> {
         None
     }
+
+    /// The answer to [`Task::OpenFile`] or [`Task::SaveFile`], once per
+    /// pick: the file the user chose, or why there is none. The manifest
+    /// needs the grant `files` (`files-rw` to change an opened file).
+    ///
+    /// ```
+    /// # use toren_gui::app::{App, Element, PickError, PickedFile, SaveFile, Task, Text, label};
+    /// # struct Notes { text: String }
+    /// #[derive(Clone)]
+    /// enum Msg { Save, Picked(Result<PickedFile, PickError>) }
+    /// # impl App for Notes {
+    /// # type Message = Msg;
+    /// # fn title(&self) -> Text { Text::data("Notes") } // i18n: data (example)
+    /// # fn view(&self) -> Element<Msg> { label(Text::data("")) } // i18n: data (example)
+    /// fn update(&mut self, message: Msg) -> Task {
+    ///     match message {
+    ///         Msg::Save => return Task::SaveFile(SaveFile::new().suggested_name("notes.txt")),
+    ///         Msg::Picked(Ok(file)) => {
+    ///             if file.replace(self.text.as_bytes()).is_err() { /* tell the user */ }
+    ///         }
+    ///         Msg::Picked(Err(PickError::Cancelled)) => {}
+    ///         Msg::Picked(Err(_)) => { /* tell the user */ }
+    ///     }
+    ///     Task::None
+    /// }
+    ///
+    /// fn file_picked(&self, result: Result<PickedFile, PickError>) -> Option<Msg> {
+    ///     Some(Msg::Picked(result))
+    /// }
+    /// # }
+    /// ```
+    fn file_picked(&self, _result: Result<PickedFile, PickError>) -> Option<Self::Message> {
+        None
+    }
 }
 
 /// What a window knows about its place on the desktop
@@ -486,6 +535,15 @@ pub struct Environment<'a> {
     pub fonts: Vec<Vec<u8>>,
 }
 
+/// The app's file dialog: one at a time.
+enum Pick {
+    None,
+    /// Asked for; the backend has not seen it yet.
+    Wanted(WantedPick),
+    /// The backend has it and owes the app an answer.
+    Open,
+}
+
 /// One app in one window.
 pub struct Ui<A: App> {
     app: A,
@@ -528,6 +586,7 @@ pub struct Ui<A: App> {
     held: Vec<(u16, KeyEvent)>,
     /// What the window last heard about itself ([`App::activity`]).
     activity: Activity,
+    pick: Pick,
     closed: bool,
     dirty: bool,
 }
@@ -605,6 +664,7 @@ impl<A: App> Ui<A> {
             held: Vec::new(),
             activity: Activity::INITIAL,
             timers: timer::Timers::new(),
+            pick: Pick::None,
             closed: false,
             dirty: true,
         };
@@ -781,9 +841,55 @@ impl<A: App> Ui<A> {
                 }
             }
             Task::Unfocus => self.set_focus(None),
+            Task::OpenFile(open) => self.ask_file(false, open.write, String::new(), open.filter),
+            Task::SaveFile(save) => self.ask_file(true, true, save.name, save.filter),
             Task::None => {}
         }
         self.refocus();
+    }
+
+    fn ask_file(&mut self, save: bool, write: bool, name: String, filter: Option<FileFilter>) {
+        if !matches!(self.pick, Pick::None) {
+            return;
+        }
+        let (label, extensions) = filter.map_or((String::new(), &[][..]), |filter| {
+            (filter.label.resolve(&self.localizer), filter.extensions)
+        });
+        self.pick = Pick::Wanted(WantedPick {
+            save,
+            write,
+            name,
+            label,
+            extensions,
+        });
+    }
+
+    /// The pick the app asked for, once: the backend (or a test) shows the
+    /// dialog and answers with [`Ui::set_file_picked`].
+    pub fn take_pick(&mut self) -> Option<WantedPick> {
+        match core::mem::replace(&mut self.pick, Pick::None) {
+            Pick::Wanted(wanted) => {
+                self.pick = Pick::Open;
+                Some(wanted)
+            }
+            other => {
+                self.pick = other;
+                None
+            }
+        }
+    }
+
+    /// The answer to the pick from [`Ui::take_pick`] ([`App::file_picked`]).
+    /// Ignored if none is open.
+    pub fn set_file_picked(&mut self, result: Result<PickedFile, PickError>) {
+        if !matches!(self.pick, Pick::Open) {
+            return;
+        }
+        // Before the app hears it, so that it may ask again.
+        self.pick = Pick::None;
+        if let Some(message) = self.app.file_picked(result) {
+            self.send(message);
+        }
     }
 
     /// Tell the canvas's `on_focus` about a region that took focus because

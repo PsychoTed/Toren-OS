@@ -102,6 +102,23 @@ the compositor or `limine.conf` names it. For an app with the ID `echo-grid`:
    to prove it. A failure there is a compositor bug, not a manifest error:
    report it as a finding rather than changing the manifest.
 
+### Open and save files the user picks
+
+Put `files` in `grants`. Return `Task::OpenFile(OpenFile::new())` or
+`Task::SaveFile(SaveFile::new().suggested_name("notes.txt"))` from `update`,
+straight from a click or key: the desktop refuses a file dialog without one
+in the last second. The answer comes once, to `App::file_picked`: a
+`PickedFile` to `read(max)` or `replace`, or a `PickError`. `Cancelled` means
+the user closed the dialog, so show nothing. The app sees the file's name,
+never its path. Access ends when the last clone of the `PickedFile` is
+dropped, or when the app exits. Changing a file that was *opened* also needs
+`files-rw` and `OpenFile::writable`.
+
+Reads and replaces block the window, so keep files small. In a headless
+test, `ui.take_pick()` returns what the app asked for and
+`ui.set_file_picked(..)` acts out the user's answer, with your own
+`FileAccess` as the file (`gui/tests/file_picks.rs` does both).
+
 ### Keep data between runs (`toren_app::data`)
 
 Every app has a private folder for small files it keeps: a high score, a
