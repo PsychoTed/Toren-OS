@@ -2,8 +2,8 @@
 
 How Toren gets a machine online without the user looking for a driver. The architecture is
 [ADR-0032](adr/0032-network-stack-and-browser-track.md) (everything in user mode, network as a
-capability); this file is the driver plan and the status. **Nothing below is built yet** unless its
-status says so.
+capability); this file is the driver plan and the status. **No network works yet**: only
+`net-service` is written, and nothing starts it.
 
 **The rule:** the network driver is the one driver that can never be downloaded, because every other
 download goes through it. So it is on every ISO and every installed disk, and nobody has to buy an adapter
@@ -80,16 +80,21 @@ USB adapter / phone          Linux driver VM         native driver, if any
   `net-service`, which has no DMA. This is the split used for disks, where `part-server` parses the
   partition table instead of the disk driver.
 * **The link interface is neutral:** `net-service` does not know whether a driver, the VM or a test is behind it.
-  A driver offers a link with one call to `net-service` (address, frame size, framing, a shared memory
-  object with a send and a receive ring, and a notification). After that no frame needs a call, so a
-  slow or dead `net-service` never blocks the USB keyboard.
-* Both sides treat the ring as hostile: indices and lengths are checked and data is copied out before
-  it is parsed.
+  A driver offers a link with one call to `net-service` (address, frame size, framing, shared memory and a
+  notification; `user/net-link.rs`). After that no frame needs a call, so a slow or dead `net-service`
+  never blocks the USB keyboard.
+* **Neither side can crash the other.** There are two memory objects, one per direction. Each side writes
+  only its own, which it created and nobody can take away, and maps the other's read-only: if that one is
+  revoked it reads as zeros instead of faulting. Indices and lengths are checked, and a frame is copied out
+  before it is parsed.
+* **Programs** ask for the status, a name or a ping (`user/net-protocol.rs`). At most eight requests wait
+  at a time, for all programs together; a limit per program comes with the sockets.
+* Toren does not answer pings from others.
 
 ## Steps
 
-1. **`net-service`**: link interface, DHCP, DNS and `ping`, tested against a small network peer of our own, not
-   the internet.
+1. **`net-service`**: link interface, DHCP, DNS and `ping`, IPv4 only so far. **Written**, with host tests
+   against a small network of our own. Not started by the kernel yet.
 2. **USB networking in QEMU** (`usb-net`, which offers ECM), so that step 1 has a real driver under it. Then
    NCM, with damaged blocks in the tests, and a phone.
 3. **TCP and UDP sockets** for programs, with the per-program network capability.

@@ -1,0 +1,27 @@
+[package]
+name = "net-service"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+# Without `auto-icmp-echo-reply`: the machine does not answer pings.
+smoltcp = { version = "0.14", default-features = false, features = [
+    "alloc",
+    "medium-ethernet",
+    "proto-ipv4",
+    "socket-dhcpv4",
+    "socket-dns",
+    "socket-icmp",
+    "dns-max-result-count-4",
+    "dns-max-server-count-3",
+    "iface-neighbor-cache-count-16",
+] }
+
+[target.'cfg(target_os = "none")'.dependencies]
+libtoren = { path = "../libtoren" }
+linked_list_allocator = { version = "0.10", default-features = false }
+
+[dev-dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }
