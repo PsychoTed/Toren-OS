@@ -120,7 +120,8 @@ extern "C" fn dispatch(vector: u64, cs: u64) {
         match vector as u8 {
             VEC_TIMER => crate::sched::on_timer(),
             VEC_RESCHED => crate::sched::on_resched(),
-            _ => {}
+            VEC_TLB | VEC_SPURIOUS => {}
+            _ => crate::sched::on_device_interrupt(),
         }
     }
     // After an interrupt from userspace, exit on this kernel stack if another
@@ -143,11 +144,13 @@ pub(super) fn dispatch_acknowledged(vector: u8) {
         // The mouse shares the i8042 (and its counter) with the keyboard.
         VEC_KEYBOARD | VEC_MOUSE => {
             count_irq(smp::IRQ_KEYBOARD);
-            keyboard::irq()
+            keyboard::irq();
+            crate::input::wake_pump();
         }
         VEC_COM1 => {
             count_irq(smp::IRQ_COM1);
-            serial::irq()
+            serial::irq();
+            crate::input::wake_pump();
         }
         VEC_TLB => {
             count_irq(smp::IRQ_TLB);
