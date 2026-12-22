@@ -4,8 +4,8 @@
 
 use libtoren::{
     CAPTURE_OUTPUT, Deadline, Error, ExitStatus, Handle, KILL_ON_CLOSE, Notification, SpawnGrant,
-    clock_get, launch, mem_create, mem_map_object, mem_unmap, process_bind, process_kill,
-    process_spawn, process_status, rights,
+    clock_get, mem_create, mem_map_object, mem_unmap, process_bind, process_kill, process_spawn,
+    process_status, rights,
 };
 use toren_settings::{
     ThemeId,
@@ -33,20 +33,21 @@ impl From<Error> for ImportFailed {
 }
 
 /// Run only the installed theme reader. Return an independently validated
-/// candidate. The caller retains the ID and decides whether to persist it.
+/// candidate and the ID the file gives itself. The caller decides whether to
+/// persist it. `image` is the reader's boot module, `image_len` its exact length.
 ///
 /// This blocks for up to two seconds. Run on a dedicated import worker,
 /// never on the compositor main loop. Return only the typed outcome to the UI.
 ///
 /// # Safety
 /// Reserve 64 KiB at `libtoren::window(0x5000_0000)` for this call, with no concurrent
-/// mappings or accesses. Use only the system launcher and spawner.
+/// mappings or accesses. `image` must be the system's `theme-reader`.
 pub unsafe fn read(
-    launcher: Handle,
+    image: Handle,
+    image_len: u64,
     spawner: Handle,
-    id: ThemeId,
     bytes: &[u8],
-) -> Result<Candidate, ImportFailed> {
+) -> Result<(ThemeId, Candidate), ImportFailed> {
     if bytes.is_empty() {
         return Err(ImportFailed::Rejected(Rejection::Syntax));
     }
@@ -56,7 +57,6 @@ pub unsafe fn read(
     let end = clock_get()?
         .checked_add(LIMIT_NS)
         .ok_or(ImportFailed::Timeout)?;
-    let (image, len) = launch::image(launcher, "theme-reader")?;
     let pages = bytes.len().div_ceil(4096) as u64;
     let input = mem_create(pages)?;
     let result = mem_create(1)?;
@@ -84,21 +84,18 @@ pub unsafe fn read(
             flags: 0,
         },
     ];
-    // Bounded ASCII ID followed by a decimal byte count. No input text in args.
-    let mut args = [0u8; 38];
-    let n = id.name().len();
-    args[..n].copy_from_slice(id.name().as_bytes());
-    args[n] = b' ';
-    for (digit, div) in args[n + 1..n + 6].iter_mut().zip([10000, 1000, 100, 10, 1]) {
+    // The decimal byte count. No input text in args.
+    let mut args = [0u8; 5];
+    for (digit, div) in args.iter_mut().zip([10000, 1000, 100, 10, 1]) {
         *digit = b'0' + ((bytes.len() / div) % 10) as u8;
     }
-    let args = core::str::from_utf8(&args[..n + 6]).map_err(|_| ImportFailed::Invalid)?;
+    let args = core::str::from_utf8(&args).map_err(|_| ImportFailed::Invalid)?;
     let wake = Notification::create()?;
     let notify = Notification(wake.handle());
     let child = process_spawn(
         spawner,
-        image.handle(),
-        len,
+        image,
+        image_len,
         KILL_ON_CLOSE | CAPTURE_OUTPUT,
         &grants,
         args,
@@ -134,7 +131,7 @@ pub unsafe fn read(
     if clock_get()? >= end {
         return Err(ImportFailed::Timeout);
     }
-    let mut record = [0; reader::SIZE];
+    let mut record = [0; reader::RESULT_SIZE];
     // SAFETY: one private result page, no surviving child writer. Copy
     // volatile bytes before decoding any fields and release the mapping.
     unsafe {
@@ -146,5 +143,5 @@ pub unsafe fn read(
         }
         mem_unmap(libtoren::window(WINDOW), 4096)?;
     }
-    reader::validate(&record).ok_or(ImportFailed::Invalid)
+    reader::validate_result(&record).ok_or(ImportFailed::Invalid)
 }

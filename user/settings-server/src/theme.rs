@@ -63,7 +63,7 @@ fn integer(text: &str, reason: &mut Rejection) -> Option<i64> {
 }
 
 fn parse(
-    id: ThemeId,
+    id: &mut Option<ThemeId>,
     bytes: &[u8],
     report: &mut ThemeReport,
     panel: &mut Option<u8>,
@@ -122,8 +122,14 @@ fn parse(
         {
             let bit = 1u64 << (32 + n);
             let text = string(raw, reason)?;
-            if seen & bit != 0 || (n == 0 && text != id.name()) {
+            if seen & bit != 0 {
                 return None;
+            }
+            if n == 0 {
+                let found = ThemeId::new(text)?;
+                if *id.get_or_insert(found) != found {
+                    return None;
+                }
             }
             seen |= bit;
             continue;
@@ -208,6 +214,16 @@ pub fn check_with_panel(
     bytes: &[u8],
     panel: &mut Option<u8>,
 ) -> (ThemeReport, Result<Values, Rejection>) {
+    check_document(&mut Some(id), bytes, panel)
+}
+
+/// `id` is the ID the file must have. `None` takes the file's own, for a
+/// file the user picked: its name on disk says nothing about the theme.
+pub fn check_document(
+    id: &mut Option<ThemeId>,
+    bytes: &[u8],
+    panel: &mut Option<u8>,
+) -> (ThemeReport, Result<Values, Rejection>) {
     *panel = None;
     let mut report = ThemeReport::new(ThemeResult::Invalid);
     let mut reason = Rejection::Syntax;
@@ -270,6 +286,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_picked_file_brings_its_own_valid_id() {
+        let read = |text: &str| {
+            let mut found = None;
+            let result = check_document(&mut found, text.as_bytes(), &mut None).1;
+            result.map(|_| found)
+        };
+        assert_eq!(read(HEAD), Ok(Some(id())));
+        for bad in ["", "night", "../up", "Upper", "a b"] {
+            assert_eq!(
+                read(&HEAD.replace("sample", bad)),
+                Err(Rejection::Syntax),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            read("[theme]\nbase=\"day\"\n"),
+            Err(Rejection::Syntax),
+            "an ID is required"
+        );
+    }
     #[test]
     fn round_trip_only_style_and_base() {
         for base in Theme::ALL {
