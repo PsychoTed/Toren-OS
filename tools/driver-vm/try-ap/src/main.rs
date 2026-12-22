@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Only for `try-wifi.sh`: an imitated access point in the guest, next to the real init
+//! Only for tests: an imitated access point in the guest, next to the real init
 //! program. Linux has two simulated radios (`mac80211_hwsim`): `hostapd` runs an access point on
-//! `wlan1`, and this program connects that to QEMU's test network. The init program uses
-//! `wlan0` and knows nothing of this.
+//! `wlan1`. The init program uses `wlan0` and knows nothing of this.
+//!
+//! `try-wifi.sh` starts it as `/try-ap`, and it connects the access point to QEMU's test network. In Toren
+//! (`make test-driver-vm-wifi`) it is `/init`, and there is nothing behind the access point.
 
 #[path = "../../init/src/frames.rs"]
 #[allow(dead_code)] // finding a card
@@ -19,6 +21,13 @@ const AP: &str = "wlan1";
 /// The name the card to the test network gets: after `wlan0`, so that the init program, which
 /// takes the first card, does not take this one.
 const WORLD: &str = "world";
+
+/// The real init program, when this one has its place.
+const OURS: &str = "/driver-vm-init";
+
+fn in_toren() -> bool {
+    fs::exists(OURS).unwrap_or(false)
+}
 
 fn wait_for<T>(mut look: impl FnMut() -> Option<T>) -> T {
     loop {
@@ -62,6 +71,10 @@ fn rename(from: &str, to: &str) -> io::Result<()> {
 /// As the first program: gives the card its name, starts the access point and makes room for
 /// the real init program.
 fn first() -> io::Result<()> {
+    if in_toren() {
+        Command::new("/init").arg("serve").spawn()?;
+        return Err(Command::new(OURS).exec());
+    }
     let sysfs = c"sysfs".as_ptr();
     fs::create_dir_all("/sys")?;
     // SAFETY: zero-terminated strings, no data.
@@ -92,6 +105,9 @@ fn access_point() -> io::Result<()> {
     );
     fs::write("/ap.conf", settings)?;
     let mut hostapd = Command::new("/hostapd").arg("/ap.conf").spawn()?;
+    if in_toren() {
+        return Err(io::Error::other(format!("hostapd: {}", hostapd.wait()?)));
+    }
     wait_for(|| (attribute(AP, "operstate")? == "up").then_some(()));
     let sides = [AP, WORLD].map(|name| open(&wait_for(|| named(name)), true));
     let [Ok(ap), Ok(world)] = sides else {

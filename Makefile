@@ -93,7 +93,7 @@ QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
 .PHONY: all user installer esp-image kernel kernel-selftest iso iso-selftest iso-hwtest img-hwtest run run-selftest run-uefi run-serial check-arm kernel-lint app-docs test test-build-checks metrics metrics-add \
         changelog-check changelog-preview changelog-release test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions test-virtual-machine \
-        test-virtual-guest-emulated test-driver-vm test-driver-vm-emulated clean
+        test-virtual-guest-emulated test-driver-vm test-driver-vm-emulated test-driver-vm-wifi clean
 
 all: iso
 
@@ -219,14 +219,16 @@ test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions t
 
 # Linux in the driver VM (user/vm-host), with a guest built by tools/driver-vm:
 #   make test-driver-vm DRIVER_VM_LINUX=.../bzImage DRIVER_VM_RAMDISK=.../initramfs.gz
-test-driver-vm: GUEST_CASE := driver_vm
-test-driver-vm-emulated: GUEST_ACCEL := tcg
-test-driver-vm test-driver-vm-emulated:
+# `-wifi` needs a guest with an imitated access point (tools/driver-vm/README.md).
+test-driver-vm test-driver-vm-emulated: GUEST_CASE := driver_vm
+test-driver-vm-wifi: GUEST_CASE := driver_vm_wifi
+test-driver-vm-emulated test-driver-vm-wifi: GUEST_ACCEL := tcg
+test-driver-vm test-driver-vm-emulated test-driver-vm-wifi:
 	@test -f "$(DRIVER_VM_LINUX)" && test -f "$(DRIVER_VM_RAMDISK)" || { echo "Set DRIVER_VM_LINUX and DRIVER_VM_RAMDISK (tools/driver-vm/README.md)." >&2; exit 2; }
 	$(MAKE) iso ARCH=x86_64 KERNEL_FEATURES=hypervisor KERNEL_TARGET_DIR=target/hypervisor \
 	    ISO_ROOT=build/iso_root_hypervisor ISO=build/toren-x86_64-hypervisor.iso
 	DRIVER_VM_LINUX="$(DRIVER_VM_LINUX)" DRIVER_VM_RAMDISK="$(DRIVER_VM_RAMDISK)" \
-	    TEST_VIRTUAL_GUEST=1 TEST_GUEST_CASE=driver_vm TEST_GUEST_ACCEL=$(GUEST_ACCEL) bash tests/run.sh
+	    TEST_VIRTUAL_GUEST=1 TEST_GUEST_CASE=$(GUEST_CASE) TEST_GUEST_ACCEL=$(GUEST_ACCEL) bash tests/run.sh
 
 # The same tests with AMD virtualization emulated by QEMU: any machine and CI can run them.
 test-virtual-guest-emulated:

@@ -939,8 +939,10 @@ The QEMU case `usb-net` boots Toren with a USB network adapter on a network insi
 address, pings the router, unplugs the adapter, plugs it in again and pings once more.
 
 `make test-driver-vm-emulated` runs the same script as the case `driver-vm-usb`: there the adapter must reach Toren through
-Linux in the driver VM. It needs a guest that is built first ([tools/driver-vm](../tools/driver-vm/README.md)), so CI does not
-run it.
+Linux in the driver VM. `make test-driver-vm-wifi` types `wifi` into the shell (`tests/driver_vm_wifi.py`): a password that is
+too short, a network that is not there, a wrong password and the right one, against an access point imitated in the guest.
+None of the passwords may be in the log. Both need a guest that is built first
+([tools/driver-vm](../tools/driver-vm/README.md)), so CI does not run them.
 
 ## Unsafe audit (K5)
 

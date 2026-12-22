@@ -270,6 +270,10 @@ fn step(
             login.join(&wanted)?;
         }
         *network = (!leave).then_some(wanted);
+        if !leave && login.is_none() && wifi_card().is_some() {
+            // The next step starts the login and says so.
+            return Ok(());
+        }
         let status = if leave || login.is_none() {
             Status::Idle
         } else {
