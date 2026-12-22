@@ -47,7 +47,7 @@ def main():
             send(password)
             wait_for(rb"\nPassword[^\n]*: " + rb"\*" * len(password) + rb"\n", start, 10)
             wait_for(rb"\n" + answer + rb"\n", start, 60)
-            print(f"{name}, {password}: as expected")
+            print(f"{name}: the answer matched {answer!r}")
 
         try:
             wait_for(rb"AP-ENABLED", 0, 180)
