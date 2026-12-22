@@ -70,7 +70,7 @@ pub enum Msr {
 
 /// The MSRs a guest reads and writes directly. The CPU or the backend swaps each of them on entry and
 /// exit, so the guest only ever sees its own. Every other MSR leaves the guest: most of them control
-/// the whole CPU (DOS-238).
+/// the whole CPU (DOS-244).
 pub(crate) const GUEST_OWNED_MSRS: [u32; 11] = [
     Msr::IA32_SYSENTER_CS as u32,
     Msr::IA32_SYSENTER_ESP as u32,

@@ -93,7 +93,7 @@ patch and rerun the Intel and AMD guest tests when updating this dependency.
 | `src/vmx/vcpu.rs`, `src/runtime.rs` | Refresh VMCS host controls before pending-event injection. Expose a feature-gated HOST_CR4 readback for the extended guest test (DOS-063). |
 | `src/lib.rs`, `src/vmx/vcpu.rs`, `src/svm/vcpu.rs` | Start a guest in 64-bit mode with paging on (`long_mode_cr3`). |
 | `src/svm/vcpu.rs` | Read the long-mode bit of CS where the VMCB keeps it (DOS-236). Flush the whole TLB on CPUs that cannot flush by ASID. |
-| `src/msr.rs`, `src/runtime.rs`, `src/svm/*`, `src/vmx/*` | A guest reaches only the MSRs that are swapped for it; every other access leaves the guest and is answered or refused by the caller. `INVD` and `WBINVD` do nothing, `MONITOR`, `MWAIT`, `RDPMC` and AMD's `INVLPGA`, `RDPRU` and `RSM` give #UD (DOS-238). A VMX triple fault is reported as a shutdown. |
+| `src/msr.rs`, `src/runtime.rs`, `src/svm/*`, `src/vmx/*` | A guest reaches only the MSRs that are swapped for it; every other access leaves the guest and is answered or refused by the caller. `INVD` and `WBINVD` do nothing, `MONITOR`, `MWAIT`, `RDPMC` and AMD's `INVLPGA`, `RDPRU` and `RSM` give #UD (DOS-244). A VMX triple fault is reported as a shutdown. |
 | `src/host.rs`, `src/vmx/vcpu.rs`, `src/svm/vcpu.rs` | Require a host protection check after VM exit and before restoring interrupts or dispatching the exit (DOS-054). |
 
 ## GUI component research spike
