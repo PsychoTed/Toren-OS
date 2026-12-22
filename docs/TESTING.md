@@ -327,8 +327,10 @@ For the isolated reader, build the ISO with
 `USER_FEATURES=shell/test-theme-reader,theme-reader/test-reader` and run
 `user/check-gui-control.py` with `--test-settings reader --settings-disk`
 and a fresh 64 MiB disk. The shell checks the settings revision across a
-panic and a timeout after valid output, a forged height, invalid contrast,
-the size boundary and a successful read. Fault injection is test-only.
+panic and a timeout after valid output, a forged height and a successful read.
+It checks distinct rejection reasons for syntax, contrast, reserved colours,
+oversized files, long strings and overflowing integers. A representable
+panel height outside 24–64 still clamps. Fault injection is test-only.
 
 **Fuzzing** (`tfs/fuzz/`, cargo-fuzz and libFuzzer, requires nightly). A separate package with its own
 lockfile, so that the library itself only needs stable Rust. Nine targets:

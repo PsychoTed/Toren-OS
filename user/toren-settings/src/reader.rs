@@ -2,6 +2,35 @@
 //! Fixed response from the isolated reader. No strings, key IDs or pointers.
 use super::{Appearance, Key, Values, defaults};
 
+/// File rejections only. Zero means success, one means setup failed, and
+/// other process statuses (including panic) must stay distinct from bad data.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum Rejection {
+    Syntax = 2,
+    Contrast = 3,
+    ReservedColour = 4,
+    FileTooLarge = 5,
+    StringTooLong = 6,
+    IntegerOverflow = 7,
+}
+
+impl Rejection {
+    pub fn from_exit(code: u32) -> Option<Self> {
+        use Rejection::*;
+        [
+            Syntax,
+            Contrast,
+            ReservedColour,
+            FileTooLarge,
+            StringTooLong,
+            IntegerOverflow,
+        ]
+        .into_iter()
+        .find(|r| *r as u32 == code)
+    }
+}
+
 pub const SIZE: usize = 80;
 const MAGIC: &[u8; 4] = b"THM1";
 
@@ -62,6 +91,16 @@ pub fn validate(bytes: &[u8]) -> Option<Candidate> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_known_rejections_are_decoded() {
+        for code in [0, 1, 8, libtoren::PANIC_EXIT_CODE, u32::MAX] {
+            assert_eq!(Rejection::from_exit(code), None);
+        }
+        for code in 2..=7 {
+            assert_eq!(Rejection::from_exit(code).unwrap() as u32, code);
+        }
+    }
+
     #[test]
     fn rejects_forged_records() {
         let good = encode(&defaults(), Some(24));
