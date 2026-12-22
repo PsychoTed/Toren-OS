@@ -27,9 +27,36 @@ pub fn align_up(addr: u64) -> Option<u64> {
     addr.checked_next_multiple_of(PAGE)
 }
 
+/// What the program may do with a mapping.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Access {
+    /// What the pages allow now.
+    now: Protection,
+    /// The program was promised to write and to execute here. A page allows one of them at a time
+    /// (W^X, ADR-0015), and [`AddressSpace::switch`] changes which.
+    both: bool,
+}
+
+impl Access {
+    pub const WRITE_AND_EXECUTE: Access = Access {
+        now: Protection::ReadWrite,
+        both: true,
+    };
+
+    pub fn writable(self) -> bool {
+        self.both || self.now.writable()
+    }
+}
+
+impl From<Protection> for Access {
+    fn from(now: Protection) -> Access {
+        Access { now, both: false }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Use {
-    Program(Protection),
+    Program(Access),
     /// Not the program's: the library's own code and memory.
     Reserved,
 }
@@ -89,7 +116,7 @@ impl AddressSpace {
         self.areas
             .iter()
             .filter_map(|(start, area)| match area.usage {
-                Use::Program(prot) => Some((*start..area.end, prot)),
+                Use::Program(access) => Some((*start..area.end, access.now)),
                 Use::Reserved => None,
             })
     }
@@ -128,8 +155,8 @@ impl AddressSpace {
         let mut at = addr;
         for (start, area) in self.touching(&(addr..end)) {
             let ok = match area.usage {
-                Use::Program(prot) if write => prot.writable(),
-                Use::Program(prot) => prot.readable(),
+                Use::Program(access) if write => access.writable(),
+                Use::Program(access) => access.now.readable(),
                 Use::Reserved => false,
             };
             if start > at || !ok {
@@ -170,11 +197,54 @@ impl AddressSpace {
         Ok(host.read_memory(addr, buf)?)
     }
 
-    pub fn write(&self, host: &mut impl Host, addr: u64, data: &[u8]) -> Result<(), Errno> {
+    pub fn write(&mut self, host: &mut impl Host, addr: u64, data: &[u8]) -> Result<(), Errno> {
         if self.accessible(addr, data.len() as u64, true) != data.len() as u64 {
             return Err(Errno::EFAULT);
         }
+        self.switch(
+            host,
+            addr..addr.saturating_add(data.len() as u64),
+            Protection::ReadWrite,
+        )?;
         Ok(host.write_memory(addr, data)?)
+    }
+
+    /// Whether the program was promised to write and to execute at `addr`.
+    pub fn is_both(&self, addr: u64) -> bool {
+        self.touching(&(addr..addr.saturating_add(1)))
+            .any(|(_, area)| matches!(area.usage, Use::Program(access) if access.both))
+    }
+
+    /// Let the pages around `range` that the program may write and execute allow `now`.
+    pub fn switch(
+        &mut self,
+        host: &mut impl Host,
+        range: Range,
+        now: Protection,
+    ) -> Result<(), Errno> {
+        let other = Use::Program(Access {
+            now: match now {
+                Protection::ReadWrite => Protection::ReadExecute,
+                _ => Protection::ReadWrite,
+            },
+            both: true,
+        });
+        let pages = align_down(range.start)..align_up(range.end).ok_or(Errno::EFAULT)?;
+        if !self.touching(&pages).any(|(_, area)| area.usage == other) {
+            return Ok(());
+        }
+        if self.areas.len().saturating_add(2) > MAX_AREAS {
+            return Err(Errno::ENOMEM);
+        }
+        for (start, area) in self.cut(&pages) {
+            if area.usage == other {
+                host.protect(start, area.end.saturating_sub(start), now)?;
+                let usage = Use::Program(Access { now, both: true });
+                self.areas.insert(start, Area { usage, ..area });
+            }
+        }
+        self.join(&pages);
+        Ok(())
     }
 
     /// A page-aligned, not empty range inside the bounds.
@@ -261,7 +331,7 @@ impl AddressSpace {
         host: &mut impl Host,
         place: Place,
         len: u64,
-        prot: Protection,
+        access: impl Into<Access>,
     ) -> Result<u64, Errno> {
         if len == 0 {
             return Err(Errno::EINVAL);
@@ -289,7 +359,7 @@ impl AddressSpace {
             Place::Replace(_) => self.remove(host, &range)?,
             _ => {}
         }
-        self.add(host, range, prot)
+        self.add(host, range, access.into())
     }
 
     /// Map a code segment of a program file at `addr`, where nothing is mapped yet.
@@ -306,24 +376,28 @@ impl AddressSpace {
             return Err(Errno::EEXIST);
         }
         host.map_code(addr, range.end.saturating_sub(addr), at, code)?;
-        self.insert(range, Protection::ReadExecute);
+        self.insert(range, Protection::ReadExecute.into());
         Ok(())
     }
 
     /// Map a range that is known to be free.
-    fn add(&mut self, host: &mut impl Host, range: Range, prot: Protection) -> Result<u64, Errno> {
-        host.map(range.start, range.end.saturating_sub(range.start), prot)?;
+    fn add(&mut self, host: &mut impl Host, range: Range, access: Access) -> Result<u64, Errno> {
+        host.map(
+            range.start,
+            range.end.saturating_sub(range.start),
+            access.now,
+        )?;
         let start = range.start;
-        self.insert(range, prot);
+        self.insert(range, access);
         Ok(start)
     }
 
-    fn insert(&mut self, range: Range, prot: Protection) {
+    fn insert(&mut self, range: Range, access: Access) {
         self.areas.insert(
             range.start,
             Area {
                 end: range.end,
-                usage: Use::Program(prot),
+                usage: Use::Program(access),
             },
         );
         self.join(&range);
@@ -355,8 +429,9 @@ impl AddressSpace {
         host: &mut impl Host,
         addr: u64,
         len: u64,
-        prot: Protection,
+        access: impl Into<Access>,
     ) -> Result<(), Errno> {
+        let access = access.into();
         if !addr.is_multiple_of(PAGE) {
             return Err(Errno::EINVAL);
         }
@@ -368,16 +443,11 @@ impl AddressSpace {
             return Err(Errno::ENOMEM);
         }
         for (start, area) in self.cut(&range) {
-            if area.usage != Use::Program(prot) {
-                host.protect(start, area.end.saturating_sub(start), prot)?;
-                self.areas.insert(
-                    start,
-                    Area {
-                        end: area.end,
-                        usage: Use::Program(prot),
-                    },
-                );
+            if !matches!(area.usage, Use::Program(old) if old.now == access.now) {
+                host.protect(start, area.end.saturating_sub(start), access.now)?;
             }
+            let usage = Use::Program(access);
+            self.areas.insert(start, Area { usage, ..area });
         }
         self.join(&range);
         Ok(())
@@ -394,10 +464,10 @@ impl AddressSpace {
         }
         for (start, area) in self.cut(&range) {
             let len = area.end.saturating_sub(start);
-            if let Use::Program(prot) = area.usage {
+            if let Use::Program(access) = area.usage {
                 host.unmap(start, len)?;
                 self.areas.remove(&start);
-                host.map(start, len, prot)?;
+                host.map(start, len, access.now)?;
                 self.areas.insert(start, area);
             }
         }
@@ -431,14 +501,14 @@ impl AddressSpace {
             .filter(|len| *len != 0)
             .ok_or(Errno::EINVAL)?;
         // One mapping, as Linux requires.
-        let prot = match self.touching(&old).next() {
+        let access = match self.touching(&old).next() {
             Some((
                 start,
                 Area {
                     end,
-                    usage: Use::Program(prot),
+                    usage: Use::Program(access),
                 },
-            )) if start <= old.start && end >= old.end => prot,
+            )) if start <= old.start && end >= old.end => access,
             _ => return Err(Errno::EFAULT),
         };
         let new_end = addr.checked_add(new_len).ok_or(Errno::ENOMEM)?;
@@ -450,14 +520,14 @@ impl AddressSpace {
         }
         let growth = old.end..new_end;
         if new_end <= self.bounds.end && self.is_free(&growth) {
-            self.add(host, growth, prot)?;
+            self.add(host, growth, access)?;
             return Ok(addr);
         }
         // The copy below needs to read the old pages and write the new ones.
-        if !may_move || prot != Protection::ReadWrite {
+        if !may_move || access.now != Protection::ReadWrite {
             return Err(Errno::ENOMEM);
         }
-        let new = self.map(host, Place::Any(0), new_len, prot)?;
+        let new = self.map(host, Place::Any(0), new_len, access)?;
         let copied = self
             .copy(host, old.clone(), new)
             .and_then(|()| self.remove(host, &old));
@@ -468,7 +538,7 @@ impl AddressSpace {
         Ok(new)
     }
 
-    fn copy(&self, host: &mut impl Host, from: Range, to: u64) -> Result<(), Errno> {
+    fn copy(&mut self, host: &mut impl Host, from: Range, to: u64) -> Result<(), Errno> {
         let mut buf = alloc::vec![0; CHUNK as usize];
         let mut at = from.start;
         while at < from.end {
@@ -498,7 +568,7 @@ impl AddressSpace {
         }
         let moved = if new_end > old_end {
             let range = old_end..new_end;
-            self.is_free(&range) && self.add(host, range, Protection::ReadWrite).is_ok()
+            self.is_free(&range) && self.add(host, range, Protection::ReadWrite.into()).is_ok()
         } else {
             new_end == old_end
                 || self
@@ -648,9 +718,10 @@ mod tests {
 
     #[derive(Clone, Debug)]
     enum Op {
-        Map(Place, u64, Protection),
+        Map(Place, u64, Access),
         Unmap(u64, u64),
-        Protect(u64, u64, Protection),
+        Protect(u64, u64, Access),
+        Switch(u64, u64, Protection),
         Remap(u64, u64, u64),
         Brk(u64),
     }
@@ -660,10 +731,11 @@ mod tests {
         let len = || 1..0x6000u64;
         let prot = || {
             prop_oneof![
-                Just(Protection::None),
-                Just(Protection::Read),
-                Just(RW),
-                Just(Protection::ReadExecute)
+                Just(Protection::None.into()),
+                Just(Protection::Read.into()),
+                Just(RW.into()),
+                Just(Protection::ReadExecute.into()),
+                Just(Access::WRITE_AND_EXECUTE),
             ]
         };
         prop_oneof![
@@ -673,6 +745,8 @@ mod tests {
             (addr(), len()).prop_map(|(a, l)| Op::Unmap(a, l)),
             (addr(), len(), prot()).prop_map(|(a, l, p)| Op::Protect(a, l, p)),
             (addr(), len(), len()).prop_map(|(a, l, n)| Op::Remap(a, l, n)),
+            (addr(), len()).prop_map(|(a, l)| Op::Switch(a, l, RW)),
+            (addr(), len()).prop_map(|(a, l)| Op::Switch(a, l, Protection::ReadExecute)),
             (LOW..HIGH).prop_map(Op::Brk),
         ]
     }
@@ -689,13 +763,26 @@ mod tests {
                     Op::Map(place, len, prot) => drop(m.map(&mut h, place, len, prot)),
                     Op::Unmap(addr, len) => drop(m.unmap(&mut h, addr, len)),
                     Op::Protect(addr, len, prot) => drop(m.protect(&mut h, addr, len, prot)),
+                    Op::Switch(addr, len, now) => {
+                        let both = |m: &AddressSpace| (LOW..HIGH)
+                            .step_by(PAGE as usize)
+                            .filter(|page| m.is_both(*page))
+                            .collect::<Vec<_>>();
+                        let before = both(&m);
+                        m.switch(&mut h, addr..addr + len, now).unwrap();
+                        prop_assert_eq!(&both(&m), &before);
+                        let end = align_up(addr + len).unwrap();
+                        for page in before.iter().filter(|page| (addr..end).contains(page)) {
+                            prop_assert_eq!(h.pages[page].prot, now);
+                        }
+                    }
                     Op::Remap(addr, old, new) => drop(m.remap(&mut h, addr, old, new, true)),
                     Op::Brk(addr) => drop(m.set_brk(&mut h, addr)),
                 }
                 for page in (LOW..HIGH).step_by(PAGE as usize) {
                     let prot = h.pages.get(&page).map(|p| p.prot);
                     prop_assert_eq!(m.accessible(page, 1, false) == 1, prot.is_some_and(Protection::readable));
-                    prop_assert_eq!(m.accessible(page, 1, true) == 1, prot.is_some_and(Protection::writable));
+                    prop_assert_eq!(m.accessible(page, 1, true) == 1, m.is_both(page) || prot.is_some_and(Protection::writable));
                     prop_assert!(prot.is_none() || !(0x8_0000..0x9_0000).contains(&page));
                 }
                 let areas: Vec<_> = m.areas.iter().collect();

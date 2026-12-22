@@ -61,7 +61,8 @@ runs until the kernel saves that state per thread.
    * `uname` reports Linux **5.15**, the version FreeBSD's Linux layer also reports. Programs that want
      newer calls try them and handle `ENOSYS`. Raising it is a one-line change.
    * User and group 1000. There is no user 0, and no number would give any rights.
-   * Memory that is writable and executable is refused with `EACCES` (W^X, ADR-0015), which is
+   * Memory that is to be writable and executable is one of the two at a time, page by page (W^X, ADR-0015). The library
+     switches when the program does the other thing. Without faults from the host it is refused with `EACCES`, which is
      what Linux with SELinux answers.
    * A call the library does not have gets `ENOSYS` and is recorded, never a made-up success.
 

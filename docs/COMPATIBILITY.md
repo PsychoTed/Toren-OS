@@ -146,7 +146,7 @@ since the kernel does not say how many there are.
 The library resolves paths, keeps the descriptors and applies the permission bits. Its host gives it one
 tree of files, whose root is the program's `/` (the `Files` trait in `linux/src/host.rs`). A program
 sees only that tree; `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom`, `/dev/tty` and
-`/proc/self/exe` are answered by the library, and so are open files by number (`/dev/stdin`,
+`/proc/self` with `/proc/self/exe` are answered by the library, and so are open files by number (`/dev/stdin`,
 `/dev/fd/3`, `/proc/self/fd/3`).
 
 TFS stores what a host over it needs: inodes, several names per file, atomic rename, changed times that
@@ -275,8 +275,13 @@ rest with ordinary calls: it opens the libraries in the program's own file tree 
 is always the program's own, so there is no list of supported versions.
 
 A private mapping is filled when it is made. Every process has its own copy of glibc in memory until files can be
-mapped and shared (kernel items 6 and 8b). Pages that are writable and executable at the same time are refused
-(W^X), which so far has stopped none of the programs in the tests.
+mapped and shared (kernel items 6 and 8b).
+
+A program may ask for memory that it can both write and execute, but a page never allows both at once (W^X). It starts
+writable. When the program executes it, the processor reports a fault, and the library turns that page into code; when
+the program writes there again, back into data. Loaders and JIT compilers write first and run later, so this
+happens seldom. Known difference from Linux: an instruction that writes to a page that it is in itself gets `SIGSEGV`.
+A host that cannot report faults refuses such memory with `EACCES`, and Toren is one of them until kernel item 5 is done.
 
 There are no extended attributes (`EOPNOTSUPP`). Programs that find that
 a call is missing (`ENOSYS`) usually try an older one, as the C library does for `clone3`.
@@ -315,6 +320,9 @@ None of these is only for Linux; [API.md](API.md) lists most of them for native 
     [ADR-0039](adr/0039-shared-memory-model-and-swap.md) has it: *done (ABI 0.53, bit 2 of `mem_map`)*. The
     runtime uses it for the program's memory and its own. It is still counted: 16 threads with 2 MiB stacks take
     half of the 64 MiB that a process can have.
+11. **A GS base for the program.** The runtime finds its own data with GS, so the kernel would have to switch between two
+    values when it hands a system call to the runtime, and back. Until then the runtime refuses any GS but 0.
+    Only Windows programs need it.
 
 ## Windows (Wine)
 
@@ -332,8 +340,9 @@ In the smaller case three programs run at the same time, and they use 44 files w
 Linux programs:
 
 * open files sent from `wineserver` to the others: done in the library,
-* the GS register, where Windows programs keep what belongs to a thread,
-* memory that is asked for as writable and executable at once while a DLL is loaded, and then gets its final access,
+* the GS register, where Windows programs keep what belongs to a thread: done in the library, kernel item 11 on Toren,
+* memory that is asked for as writable and executable at once while a DLL is loaded, and then gets its final access:
+  done in the library,
 * pages of a file that `wineserver` writes and the others read (kernel item 8b),
 * several processes (kernel item 6), handlers for faults (item 5) and code from files (item 8a).
 

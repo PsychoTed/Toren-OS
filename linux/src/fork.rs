@@ -8,7 +8,7 @@ use crate::paths::{Found, Location, allowed, resolve};
 use crate::process::{ARGUMENT_SHARE, Loadable};
 use crate::signals::{Detail, Info};
 use crate::{
-    Children, Errno, ExtendedState, Files, Host, HostError, Image, Kind, LoadError, Outcome,
+    Bases, Children, Errno, ExtendedState, Files, Host, HostError, Image, Kind, LoadError, Outcome,
     Process, Processes, Program, Registers, Source, Status, Target,
 };
 use alloc::boxed::Box;
@@ -227,7 +227,7 @@ impl Process {
         host.interrupt_at(self.alarm.deadline);
         let restored = host
             .set_extended_state(&extended.bytes)
-            .and_then(|()| host.set_fs_base(self.thread.fs_base));
+            .and_then(|()| host.set_bases(self.thread.bases));
         let outcome = match restored {
             Ok(()) => self.finish(host, registers, raw::__NR_vfork, Ok(child.into())),
             Err(_) => Outcome::Killed(raw::SIGSEGV),
@@ -251,7 +251,7 @@ impl Process {
         self.go_back(host, registers, None)
     }
 
-    fn tell_parent(&self, host: &mut impl Host, pid: u32) {
+    fn tell_parent(&mut self, host: &mut impl Host, pid: u32) {
         if self.fork.parent_tid != 0 {
             // As on Linux, a bad address is the program's problem.
             let _ = self
@@ -440,8 +440,8 @@ impl Process {
     fn replace(&mut self, host: &mut impl Host, exec: &Exec) -> Result<Registers, LoadError> {
         self.files.close_marked(host);
         self.signals.forget_handlers();
-        host.set_fs_base(0)?;
-        self.thread.fs_base = 0;
+        self.thread.bases = Bases::default();
+        host.set_bases(self.thread.bases)?;
         // They were addresses in the old memory.
         self.thread.clear = 0;
         self.thread.robust = 0;

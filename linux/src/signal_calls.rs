@@ -4,13 +4,17 @@
 
 use crate::calls::{Reply, int};
 use crate::layout::{self, bytes, words};
+use crate::memory::{PAGE, align_down};
 use crate::signal_frame::{self, Context, RED_ZONE};
 use crate::signals::{Action, Delivery, Detail, Info};
-use crate::{Clock, Errno, Host, Outcome, Process, Processes, Registers, Source};
+use crate::{Clock, Errno, Host, Outcome, Process, Processes, Protection, Registers, Source};
 use linux_raw_sys::general as raw;
 
 /// `sizeof(sigset_t)` in the system calls.
 const SIGNAL_SET: u64 = 8;
+/// The processor's number for a page fault, and the bit of its error code for reading an instruction.
+const PAGE_FAULT: u32 = 14;
+const FETCH: u32 = 1 << 4;
 /// The length of the `syscall` instruction.
 const SYSCALL: u64 = 2;
 const USER_END: u64 = 1 << 47;
@@ -144,6 +148,9 @@ impl Process {
         if !self.make_current(thread) {
             return Outcome::Wait;
         }
+        if self.allows_both(host, registers, fault) {
+            return Outcome::Continue;
+        }
         self.thread.trap = [fault.trap.into(), fault.error.into(), fault.address];
         let info = Info {
             signal: fault.signal,
@@ -152,6 +159,29 @@ impl Process {
         };
         let outcome = self.force(host, registers, info);
         self.settle(host, registers, outcome)
+    }
+
+    /// Whether the program was promised what it just tried, and the page allows it now: see
+    /// [`Access::WRITE_AND_EXECUTE`].
+    fn allows_both(&mut self, host: &mut impl Host, registers: &Registers, fault: Fault) -> bool {
+        if fault.trap != PAGE_FAULT || !self.memory.is_both(fault.address) {
+            return false;
+        }
+        let page = align_down(fault.address);
+        let code = align_down(registers.rip);
+        let now = if fault.error & FETCH != 0 {
+            self.thread.crosses = (page != code).then_some(registers.rip);
+            Protection::ReadExecute
+        } else {
+            // An instruction that writes to a page that it is in itself would never get done.
+            let crosses = self.thread.crosses == Some(registers.rip);
+            if page == code || crosses && page == code.saturating_add(PAGE) {
+                return false;
+            }
+            Protection::ReadWrite
+        };
+        let end = page.saturating_add(PAGE);
+        self.memory.switch(host, page..end, now).is_ok()
     }
 
     /// The host stopped a thread that was running, because of [`Process::must_stop`] or
@@ -528,5 +558,85 @@ impl Process {
         }
         self.set_alarm(host, value, interval);
         Ok(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Config;
+    use crate::file_calls::tests::start;
+    use crate::host::testing::{self, TestHost};
+
+    const HERE: u64 = 0x10_0000;
+    const NEXT: u64 = HERE + PAGE;
+    const EVERYTHING: u64 = (raw::PROT_READ | raw::PROT_WRITE | raw::PROT_EXEC) as u64;
+
+    fn map(p: &mut Process, host: &mut TestHost) -> u64 {
+        let flags = raw::MAP_PRIVATE | raw::MAP_ANONYMOUS | raw::MAP_FIXED;
+        let mut registers = Registers {
+            rax: raw::__NR_mmap.into(),
+            rdi: HERE,
+            rsi: 2 * PAGE,
+            rdx: EVERYTHING,
+            r10: flags.into(),
+            ..Registers::default()
+        };
+        assert_eq!(testing::syscall(p, host, &mut registers), Outcome::Continue);
+        registers.rax
+    }
+
+    #[test]
+    fn a_page_is_for_writing_or_for_code() {
+        let mut host = TestHost::default();
+        let mut p = start(&mut host);
+        assert_eq!(map(&mut p, &mut host), HERE);
+        let mut fault = |host: &mut TestHost, rip, address, error| {
+            let registers = Registers {
+                rip,
+                ..Registers::default()
+            };
+            let fault = Fault {
+                signal: raw::SIGSEGV,
+                code: 2,
+                address,
+                trap: PAGE_FAULT,
+                error,
+            };
+            let goes_on = p.allows_both(host, &registers, fault);
+            let access = [HERE, NEXT].map(|page| host.pages.get(&page).unwrap().prot);
+            (goes_on, access)
+        };
+        let (data, code) = (Protection::ReadWrite, Protection::ReadExecute);
+        const WRITE: u32 = 6;
+
+        assert_eq!(fault(&mut host, HERE, HERE, FETCH), (true, [code, data]));
+        // Another thread was faster.
+        assert_eq!(fault(&mut host, HERE, HERE, FETCH), (true, [code, data]));
+        assert_eq!(fault(&mut host, NEXT, HERE, WRITE), (true, [data, data]));
+        assert_eq!(fault(&mut host, HERE, HERE, FETCH), (true, [code, data]));
+        assert_eq!(
+            fault(&mut host, HERE, HERE + 8, WRITE),
+            (false, [code, data])
+        );
+
+        // The last instruction of a page writes to the next one, which is fine if it ends before.
+        let last = NEXT - 4;
+        assert_eq!(fault(&mut host, last, NEXT, WRITE), (true, [code, data]));
+        assert_eq!(fault(&mut host, last, NEXT, FETCH), (true, [code, code]));
+        assert_eq!(fault(&mut host, last, NEXT, WRITE), (false, [code, code]));
+        assert_eq!(fault(&mut host, HERE, NEXT, WRITE), (true, [code, data]));
+    }
+
+    #[test]
+    fn a_host_that_reports_no_faults_refuses_writable_code() {
+        let mut host = TestHost::default();
+        let mut p = start(&mut host);
+        p.config = Config {
+            faults: false,
+            ..p.config
+        };
+        let refused = -13; // EACCES
+        assert_eq!(map(&mut p, &mut host) as i64, refused);
     }
 }

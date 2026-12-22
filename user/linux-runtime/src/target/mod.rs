@@ -146,6 +146,7 @@ extern "C" fn begin(startup: u64) -> ! {
         pid: PID,
         user: USER,
         cpus: 1,
+        faults: false,
         hwcap: core::arch::x86_64::__cpuid(1).edx,
         release: "5.15.0-toren",
     };

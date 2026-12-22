@@ -18,7 +18,7 @@ use libtoren::{
 use linux_image::input::{Input, Mode};
 use toren_linux::ram::PipeTable;
 use toren_linux::{
-    Children, Clock, ExtendedState, Host, HostError, Info, Processes, Protection, Registers,
+    Bases, Children, Clock, ExtendedState, Host, HostError, Info, Processes, Protection, Registers,
     Source, Status, Stream, Target, Terminal,
 };
 
@@ -282,9 +282,13 @@ impl Host for Toren {
         Ok(())
     }
 
-    fn set_fs_base(&mut self, value: u64) -> Result<(), HostError> {
+    fn set_bases(&mut self, bases: Bases) -> Result<(), HostError> {
+        // The runtime finds its own data with GS.
+        if bases.gs != 0 {
+            return Err(HostError::NotSupported);
+        }
         // SAFETY: the runtime does not use FS.
-        unsafe { libtoren::thread_set_base(0, value) }.map_err(host_error)
+        unsafe { libtoren::thread_set_base(0, bases.fs) }.map_err(host_error)
     }
 
     fn extended_state(&mut self) -> Result<ExtendedState, HostError> {
@@ -398,8 +402,8 @@ impl Host for Toren {
         }
     }
 
-    fn new_thread(&mut self, registers: &Registers, fs_base: u64) -> Result<u32, HostError> {
-        self.threads.start(registers, fs_base)
+    fn new_thread(&mut self, registers: &Registers, bases: Bases) -> Result<u32, HostError> {
+        self.threads.start(registers, bases)
     }
 
     /// Only `execve` needs it, and that ends the program on Toren, which cannot map new code yet. The
