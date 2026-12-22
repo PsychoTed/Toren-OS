@@ -13,6 +13,7 @@ mod pipes;
 mod tree;
 mod world;
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Error};
 use std::mem::take;
@@ -47,9 +48,40 @@ pub struct Finished {
     pub stderr: Vec<u8>,
 }
 
+/// Why the library has to be asked.
+#[derive(Clone, Copy, Debug)]
+enum Event {
+    Syscall,
+    Interrupt,
+    Fault(Fault),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum State {
+    Runs,
+    /// Stopped, and can continue.
+    Ready,
+    /// The library has to be asked, again if the thread had to wait.
+    Asks(Event),
+}
+
+/// One thread of the program.
+struct Thread {
+    /// Its number on this Linux.
+    id: i32,
+    regs: Registers,
+    state: State,
+    /// A `SIGSTOP` is on its way.
+    stopping: bool,
+}
+
 pub struct Tracee {
     child: Child,
     shared: Shared,
+    /// By the numbers that the library knows.
+    threads: BTreeMap<u32, Thread>,
+    /// The thread that is stopped and that everything is about, by its number on this Linux.
+    current: i32,
     /// When to interrupt the program.
     interrupt_at: u64,
 }
@@ -80,8 +112,10 @@ impl Tracee {
         }
         let child = command.spawn()?;
         let t = Tracee {
+            current: child.id() as i32,
             child,
             shared,
+            threads: BTreeMap::new(),
             interrupt_at: u64::MAX,
         };
         // Stopped by the exec, at the first instruction of a program that will never run.
@@ -128,53 +162,60 @@ impl Tracee {
 
     fn trace_at(&self, request: libc::c_uint, addr: u64, data: u64) -> io::Result<()> {
         // SAFETY: the requests used here take plain numbers, not pointers into this process.
-        check(unsafe { libc::ptrace(request, self.pid(), addr, data) }).map(drop)
+        check(unsafe { libc::ptrace(request, self.current, addr, data) }).map(drop)
     }
 
     fn registers(&self) -> io::Result<libc::user_regs_struct> {
         // SAFETY: all zeroes is a valid value, and the kernel fills in the whole structure.
         unsafe {
             let mut regs: libc::user_regs_struct = std::mem::zeroed();
-            check(libc::ptrace(libc::PTRACE_GETREGS, self.pid(), 0, &mut regs))?;
+            check(libc::ptrace(
+                libc::PTRACE_GETREGS,
+                self.current,
+                0,
+                &mut regs,
+            ))?;
             Ok(regs)
         }
     }
 
     fn set_registers(&self, regs: &libc::user_regs_struct) -> io::Result<()> {
         // SAFETY: the kernel only reads the structure.
-        check(unsafe { libc::ptrace(libc::PTRACE_SETREGS, self.pid(), 0, regs) }).map(drop)
+        check(unsafe { libc::ptrace(libc::PTRACE_SETREGS, self.current, 0, regs) }).map(drop)
     }
 
     /// Wait until the process stops; the signal that stopped it.
     fn wait_stop(&self) -> io::Result<i32> {
-        self.wait_stop_until(u64::MAX)
+        self.wait_for(self.current)
     }
 
-    /// The same, but at `deadline` it is stopped with `SIGSTOP`.
-    fn wait_stop_until(&self, deadline: u64) -> io::Result<i32> {
+    fn wait_for(&self, thread: i32) -> io::Result<i32> {
+        let (_, signal) = Self::wait_any(thread, 0)?;
+        Ok(signal)
+    }
+
+    /// Wait for this thread, or for any with -1. Returns which one stopped (0 for none, with
+    /// `WNOHANG`) and the signal.
+    fn wait_any(thread: i32, flags: i32) -> io::Result<(i32, i32)> {
         let mut status = 0;
-        let mut flags = if deadline == u64::MAX {
-            0
-        } else {
-            libc::WNOHANG
-        };
+        // Also threads, but no children of other threads of this program.
+        let flags = flags | libc::__WALL | libc::__WNOTHREAD;
         // SAFETY: `status` outlives the call.
-        while check(unsafe { libc::waitpid(self.pid(), &mut status, flags) }.into())? == 0 {
-            if self.time() >= deadline {
-                // SAFETY: takes plain numbers.
-                check(unsafe { libc::kill(self.pid(), libc::SIGSTOP) }.into())?;
-                flags = 0;
-            } else {
-                std::thread::sleep(Duration::from_micros(200));
-            }
-        }
-        if libc::WIFSTOPPED(status) {
-            Ok(libc::WSTOPSIG(status))
+        let found = check(unsafe { libc::waitpid(thread, &mut status, flags) }.into())? as i32;
+        if found == 0 || libc::WIFSTOPPED(status) {
+            Ok((found, libc::WSTOPSIG(status)))
         } else {
             Err(Error::other(format!(
                 "the traced process ended: {status:#x}"
             )))
         }
+    }
+
+    /// Stop a thread that runs. It may stop for another reason first.
+    fn stop(&self, thread: i32) {
+        // SAFETY: takes plain numbers.
+        let sent = unsafe { libc::syscall(libc::SYS_tgkill, self.pid(), thread, libc::SIGSTOP) };
+        assert_eq!(sent, 0, "stop a thread");
     }
 
     /// Make a real system call in the process, at the helper page.
@@ -229,7 +270,7 @@ impl Tracee {
             libc::process_vm_readv
         };
         // SAFETY: the callers pass a live buffer of `len` bytes; the remote side is checked by Linux.
-        let n = unsafe { call(self.pid(), &local, 1, &remote, 1, 0) };
+        let n = unsafe { call(self.current, &local, 1, &remote, 1, 0) };
         if usize::try_from(n) == Ok(len) {
             Ok(())
         } else {
@@ -245,7 +286,7 @@ impl Tracee {
             iov_len: bytes.len(),
         };
         // SAFETY: the kernel uses the buffer only up to its length, and updates `area`.
-        check(unsafe { libc::ptrace(request, self.pid(), NT_X86_XSTATE, &mut area) })?;
+        check(unsafe { libc::ptrace(request, self.current, NT_X86_XSTATE, &mut area) })?;
         Ok(area.iov_len)
     }
 
@@ -256,7 +297,7 @@ impl Tracee {
             let mut info: libc::siginfo_t = std::mem::zeroed();
             check(libc::ptrace(
                 libc::PTRACE_GETSIGINFO,
-                self.pid(),
+                self.current,
                 0,
                 &mut info,
             ))?;
@@ -283,7 +324,7 @@ impl Tracee {
                 .write(true)
                 .open(format!("/proc/{pid}/mem"))
         };
-        let (from, to) = (file(parent)?, file(self.pid())?);
+        let (from, to) = (file(parent)?, file(self.current)?);
         for (range, prot) in memory.mappings() {
             let len = range.end - range.start;
             self.map(range.start, len, prot)
@@ -313,7 +354,10 @@ impl Tracee {
 impl Drop for Tracee {
     fn drop(&mut self) {
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        // The first thread ends last. This thread of the host has no other children.
+        let mut status = 0;
+        // SAFETY: `status` outlives the call.
+        while unsafe { libc::waitpid(-1, &mut status, libc::__WALL | libc::__WNOTHREAD) } > 0 {}
     }
 }
 
@@ -436,8 +480,42 @@ impl Host for Tracee {
         time.as_nanos() as u64
     }
 
-    fn wait(&mut self, sources: &[Source], deadline: u64) -> bool {
-        self.shared.wait(sources, deadline)
+    fn is_ready(&mut self, source: Source) -> bool {
+        self.shared.is_ready(source)
+    }
+
+    fn new_thread(&mut self, registers: &Registers, fs_base: u64) -> Result<u32, HostError> {
+        let flags = libc::CLONE_VM
+            | libc::CLONE_FS
+            | libc::CLONE_FILES
+            | libc::CLONE_SIGHAND
+            | libc::CLONE_THREAD
+            | libc::CLONE_SYSVSEM
+            | libc::CLONE_PTRACE;
+        let id = self
+            .call(libc::SYS_clone, [flags as u64, 0, 0, 0, 0, 0])
+            .map_err(|_| HostError::NoMemory)? as i32;
+        // It starts with that, and has not done anything yet.
+        let signal = self.wait_for(id).map_err(|_| HostError::Io)?;
+        assert_eq!(signal, libc::SIGSTOP);
+        let before = std::mem::replace(&mut self.current, id);
+        let set = self.set_fs_base(fs_base);
+        self.current = before;
+        set?;
+        let key = self.shared.new_thread();
+        self.threads.insert(key, Thread::new(id, *registers));
+        Ok(key)
+    }
+
+    fn end_other_threads(&mut self) {
+        // They stay stopped until the process ends.
+        for thread in self.threads.values() {
+            if thread.id != self.current && matches!(thread.state, State::Runs) {
+                self.stop(thread.id);
+                self.wait_for(thread.id).expect("a stopped thread");
+            }
+        }
+        self.threads.retain(|_, thread| thread.id == self.current);
     }
 
     fn interrupt_at(&mut self, deadline: u64) {
@@ -529,57 +607,32 @@ pub fn run(
     })
 }
 
+impl Thread {
+    fn new(id: i32, regs: Registers) -> Thread {
+        Thread {
+            id,
+            regs,
+            state: State::Ready,
+            stopping: false,
+        }
+    }
+}
+
 impl Tracee {
     /// Run the loaded program until it ends.
-    fn execute(mut self, mut process: Process, mut regs: Registers) -> Status {
-        let mut linux = libc::user_regs_struct {
-            // SAFETY: all zeroes is a valid value.
-            ..unsafe { std::mem::zeroed() }
-        };
-        let now = self.registers().expect("registers");
-        (linux.cs, linux.ss, linux.fs_base) = (now.cs, now.ss, now.fs_base);
+    fn execute(mut self, mut process: Process, regs: Registers) -> Status {
+        let mut first = Thread::new(self.current, regs);
         // Somebody can already have sent a signal.
-        let mut outcome = process.interrupt(&mut self, &mut regs);
+        first.state = State::Asks(Event::Interrupt);
+        self.threads.insert(process.thread(), first);
         let status = loop {
-            match outcome {
-                Outcome::Continue => {}
-                Outcome::Exit(status) => break Status::Exit(status),
-                Outcome::Killed(signal) => break Status::Killed(signal),
-                Outcome::Fork => {
-                    let child = self.fork(&process, regs);
-                    outcome = process.forked(&mut self, &mut regs, Ok(child));
-                    continue;
-                }
-                Outcome::Spawn => {
-                    self.spawn(process.take_spawn().expect("a program to start"));
-                    outcome = process.resume(&mut self, &mut regs);
-                    continue;
-                }
+            let seen = self.shared.changes();
+            process.look(&mut self);
+            match self.advance(&mut process) {
+                (_, Some(status)) => break status,
+                (true, None) => {}
+                (false, None) => self.wait_for_something(&process, seen),
             }
-            linux.fs_base = self.registers().expect("registers").fs_base;
-            to_linux(&regs, &mut linux);
-            self.set_registers(&linux).expect("registers");
-            self.trace(libc::PTRACE_SYSEMU, 0)
-                .expect("continue the program");
-            let signal = self
-                .wait_stop_until(self.interrupt_at)
-                .expect("a stopped program");
-            linux = self.registers().expect("registers");
-            regs = from_linux(&linux);
-            outcome = if signal == libc::SIGTRAP | 0x80 {
-                regs.rax = linux.orig_rax;
-                process.syscall(&mut self, &mut regs)
-            } else if signal == libc::SIGSTOP {
-                process.interrupt(&mut self, &mut regs)
-            } else {
-                let fault = self.fault(signal).expect("information about the exception");
-                if signal == libc::SIGTRAP && fault.code != libc::SI_KERNEL {
-                    // Left over from a step of this host.
-                    Outcome::Continue
-                } else {
-                    process.fault(&mut self, &mut regs, fault)
-                }
-            };
         };
         for number in process.unsupported() {
             eprintln!(
@@ -589,6 +642,133 @@ impl Tracee {
         }
         self.shared.end(status);
         status
+    }
+
+    /// Do what can be done for all threads that are stopped. Returns whether there was something,
+    /// and how the program ended.
+    fn advance(&mut self, process: &mut Process) -> (bool, Option<Status>) {
+        let mut progress = false;
+        for key in self.threads.keys().copied().collect::<Vec<_>>() {
+            // Another one can have ended it.
+            let Some(thread) = self.threads.get(&key) else {
+                continue;
+            };
+            let (id, mut regs, state) = (thread.id, thread.regs, thread.state);
+            let event = match state {
+                State::Runs => {
+                    if process.must_stop(key) && !thread.stopping {
+                        self.stop(id);
+                        self.threads.get_mut(&key).unwrap().stopping = true;
+                    }
+                    continue;
+                }
+                State::Ready if process.must_stop(key) => Event::Interrupt,
+                State::Ready => {
+                    self.current = id;
+                    self.go(&regs);
+                    self.threads.get_mut(&key).unwrap().state = State::Runs;
+                    continue;
+                }
+                State::Asks(_) if !process.can_continue(self, key) => continue,
+                State::Asks(event) => event,
+            };
+            progress = true;
+            self.current = id;
+            let mut outcome = match event {
+                Event::Syscall => process.syscall(self, key, &mut regs),
+                Event::Interrupt => process.interrupt(self, key, &mut regs),
+                Event::Fault(fault) => process.fault(self, key, &mut regs, fault),
+            };
+            let state = loop {
+                outcome = match outcome {
+                    Outcome::Continue => break State::Ready,
+                    Outcome::Wait => break State::Asks(event),
+                    // It stays stopped until the process ends.
+                    Outcome::EndThread => break State::Ready,
+                    Outcome::Exit(status) => return (true, Some(Status::Exit(status))),
+                    Outcome::Killed(signal) => return (true, Some(Status::Killed(signal))),
+                    Outcome::Fork => {
+                        let child = self.fork(process, regs);
+                        process.forked(self, &mut regs, Ok(child))
+                    }
+                    Outcome::Spawn => {
+                        self.spawn(process.take_spawn().expect("a program to start"));
+                        process.resume(self, &mut regs)
+                    }
+                };
+            };
+            if outcome == Outcome::EndThread {
+                self.threads.remove(&key);
+            } else {
+                let thread = self.threads.get_mut(&key).expect("the current thread");
+                (thread.regs, thread.state) = (regs, state);
+            }
+        }
+        (progress, None)
+    }
+
+    /// Let the current thread run.
+    fn go(&self, regs: &Registers) {
+        let mut linux = self.registers().expect("registers");
+        to_linux(regs, &mut linux);
+        self.set_registers(&linux).expect("registers");
+        self.trace(libc::PTRACE_SYSEMU, 0)
+            .expect("continue the program");
+    }
+
+    /// Wait until a thread stops, or until one that waits may be able to continue. `seen` is from
+    /// before the library said that none can.
+    fn wait_for_something(&mut self, process: &Process, seen: u64) {
+        let is_running = |thread: &&Thread| matches!(thread.state, State::Runs);
+        let running = self.threads.values().filter(is_running).count();
+        let deadline = self
+            .threads
+            .keys()
+            .map(|key| process.wakes_at(*key))
+            .fold(self.interrupt_at, u64::min);
+        if running == 0 {
+            return self.shared.wait(seen, deadline);
+        }
+        let alone = running == self.threads.len() && deadline == u64::MAX;
+        let flags = if alone { 0 } else { libc::WNOHANG };
+        for turn in 0.. {
+            let (id, signal) = Self::wait_any(-1, flags).expect("a stopped program");
+            if id != 0 {
+                return self.stopped(id, signal);
+            }
+            if self.time() >= deadline || self.shared.changes() != seen {
+                return;
+            }
+            if turn < 50 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        }
+    }
+
+    fn stopped(&mut self, id: i32, signal: i32) {
+        self.current = id;
+        let linux = self.registers().expect("registers");
+        let mut regs = from_linux(&linux);
+        let state = if signal == libc::SIGTRAP | 0x80 {
+            regs.rax = linux.orig_rax;
+            State::Asks(Event::Syscall)
+        } else if signal == libc::SIGSTOP {
+            State::Asks(Event::Interrupt)
+        } else {
+            let fault = self.fault(signal).expect("information about the exception");
+            if signal == libc::SIGTRAP && fault.code != libc::SI_KERNEL {
+                // Left over from a step of this host.
+                State::Ready
+            } else {
+                State::Asks(Event::Fault(fault))
+            }
+        };
+        let found = self.threads.values_mut().find(|thread| thread.id == id);
+        let thread = found.expect("a thread that ran");
+        (thread.regs, thread.state) = (regs, state);
+        thread.stopping &= signal != libc::SIGSTOP;
     }
 
     /// Start a new program on a thread of its own. Returns when its process is there.
@@ -614,7 +794,7 @@ impl Tracee {
     /// process can control it. Returns when the copy is made.
     fn fork(&mut self, process: &Process, mut regs: Registers) -> u32 {
         let shared = self.shared.fork();
-        let (child, parent) = (shared.pid, self.pid());
+        let (child, parent) = (shared.pid, self.current);
         let process = process.clone();
         let state = self.extended_state().expect("floating point registers");
         let fs_base = self.registers().expect("registers").fs_base;

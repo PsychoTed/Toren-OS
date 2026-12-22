@@ -6,7 +6,6 @@ use crate::calls::{Reply, int, short_name};
 use crate::memory::AddressSpace;
 use crate::paths::{Found, Location, allowed, resolve};
 use crate::process::{ARGUMENT_SHARE, Loadable};
-use crate::signal_calls::Alarm;
 use crate::signals::{Detail, Info};
 use crate::{
     Children, Errno, ExtendedState, Files, Host, HostError, Image, Kind, LoadError, Outcome,
@@ -40,6 +39,8 @@ pub struct Fork {
     parent_tid: u64,
     /// The same in the child's memory.
     child_tid: u64,
+    /// Where a zero goes when the child ends.
+    clear: u64,
 }
 
 /// A program that lent its memory to its child, as it was at that moment.
@@ -135,8 +136,11 @@ impl Process {
         let mut borrows = number == raw::__NR_vfork;
         if number == raw::__NR_clone {
             let flags = int(r.rdi);
-            // What `posix_spawn` uses. Sharing the memory for longer is for threads, which are not
-            // supported.
+            if flags & raw::CLONE_THREAD != 0 {
+                let result = self.new_thread(host, r);
+                return Ok(self.finish(host, r, number, result));
+            }
+            // What `posix_spawn` uses. Only threads share the memory for longer.
             let spawn = raw::CLONE_VM | raw::CLONE_VFORK;
             let shares = flags & spawn;
             borrows = shares == spawn;
@@ -154,6 +158,7 @@ impl Process {
                 stack: r.rsi,
                 parent_tid: when(raw::CLONE_PARENT_SETTID, r.rdx),
                 child_tid: when(raw::CLONE_CHILD_SETTID, r.r10),
+                clear: when(raw::CLONE_CHILD_CLEARTID, r.r10),
             };
         }
         if borrows {
@@ -180,7 +185,9 @@ impl Process {
         host.files().hold(self.folder.node());
         self.tell_parent(host, pid);
         let before = *registers;
-        let child = self.child(host, pid, registers);
+        let mut child = self.child(host, pid, registers);
+        // For the host the same thread goes on.
+        child.thread.key = self.thread.key;
         // The memory is the child's now, and comes back with all changes.
         let process = core::mem::replace(self, child);
         let parent = Parent {
@@ -220,7 +227,7 @@ impl Process {
         host.interrupt_at(self.alarm.deadline);
         let restored = host
             .set_extended_state(&extended.bytes)
-            .and_then(|()| host.set_fs_base(self.fs_base));
+            .and_then(|()| host.set_fs_base(self.thread.fs_base));
         let outcome = match restored {
             Ok(()) => self.finish(host, registers, raw::__NR_vfork, Ok(child.into())),
             Err(_) => Outcome::Killed(raw::SIGSEGV),
@@ -233,6 +240,7 @@ impl Process {
         let exec = self.next.take()?;
         let parent = self.parent.take();
         let mut process = self.clone();
+        process.thread.key = process.config.pid;
         self.parent = parent;
         process.memory = AddressSpace::new(self.config.space.clone(), &self.config.reserved);
         Some(Spawn { process, exec })
@@ -258,11 +266,15 @@ impl Process {
         let mut child = self.clone();
         child.config.pid = pid;
         child.signals = self.signals.clone().child();
-        child.alarm = Alarm::OFF;
+        child.alone(pid);
         child.parent = None;
         let Fork {
-            stack, child_tid, ..
+            stack,
+            child_tid,
+            clear,
+            ..
         } = self.fork;
+        child.thread.clear = clear;
         if stack != 0 {
             registers.rsp = stack;
         }
@@ -399,12 +411,13 @@ impl Process {
 
         // No way back from here.
         self.name = name;
-        self.comm = short_name(&exec.path);
+        self.thread.name = short_name(&exec.path);
         if self.parent.is_some() {
             // The memory belongs to another program that goes on with it.
             self.next = Some(Box::new(exec));
             return Ok(Outcome::Spawn);
         }
+        self.end_other_threads(host);
         let empty = AddressSpace::new(self.config.space.clone(), &self.config.reserved);
         let old = core::mem::replace(&mut self.memory, empty);
         for (range, _) in old.mappings() {
@@ -428,7 +441,7 @@ impl Process {
         self.files.close_marked(host);
         self.signals.forget_handlers();
         host.set_fs_base(0)?;
-        self.fs_base = 0;
+        self.thread.fs_base = 0;
         host.set_extended_state(&[])?;
         let args: Vec<&[u8]> = exec.args.iter().map(Vec::as_slice).collect();
         let env: Vec<&[u8]> = exec.env.iter().map(Vec::as_slice).collect();
@@ -532,11 +545,20 @@ impl Process {
             .ok()
             .filter(|pid| *pid != 0)
             .ok_or(Errno::EINVAL)?;
-        self.kill_one(host, target, int(signal), raw::SI_TKILL)
+        let (signal, code) = (int(signal), raw::SI_TKILL);
+        if !self.has_thread(target) {
+            return self.send_to(host, Target::Process(target), signal, code);
+        }
+        if signal != 0 {
+            let info = self.info(signal, code);
+            self.send_to_thread(target, info).unwrap_or(Ok(()))?;
+        }
+        Ok(0)
     }
 
     fn kill_one(&mut self, host: &mut impl Host, pid: u32, signal: u32, code: i32) -> Reply {
-        if pid != self.config.pid {
+        // The number of any thread stands for the whole program.
+        if pid != self.config.pid && !self.has_thread(pid) {
             return self.send_to(host, Target::Process(pid), signal, code);
         }
         if signal != 0 {

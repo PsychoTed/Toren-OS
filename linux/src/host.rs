@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use crate::Info;
+use crate::{Info, Registers};
 use alloc::vec::Vec;
 
 /// Access to a mapped range. Writable and executable at once does not exist (W^X, ADR-0015).
@@ -221,7 +221,7 @@ pub struct PipeState {
     pub writers: bool,
 }
 
-/// Pipes. Several programs can hold the ends of one, so nothing here waits: [`Host::wait`] does.
+/// Pipes. Several programs can hold the ends of one, so nothing here waits.
 pub trait Pipes {
     /// A new pipe with both ends held once.
     fn create(&mut self) -> Result<Pipe, HostError>;
@@ -316,7 +316,9 @@ pub struct ExtendedState {
     pub bytes: Vec<u8>,
 }
 
-/// What the translation needs from the system below it. On Toren that is the native system calls
+/// What the translation needs from the system below it. Nothing here waits. The current thread is the
+/// one that the library was called for.
+/// On Toren that is the native system calls
 /// and IPC; in the tests it is a traced process on Linux.
 ///
 /// The library checks every address against its own map of the program before it calls the host,
@@ -341,7 +343,7 @@ pub trait Host {
     /// Change the access of mapped pages. The whole range is mapped.
     fn protect(&mut self, addr: u64, len: u64, prot: Protection) -> Result<(), HostError>;
 
-    /// Set the calling thread's FS base, used for thread-local storage.
+    /// Set the current thread's FS base, used for thread-local storage.
     fn set_fs_base(&mut self, value: u64) -> Result<(), HostError>;
 
     fn extended_state(&mut self) -> Result<ExtendedState, HostError>;
@@ -351,7 +353,8 @@ pub trait Host {
 
     /// Write to the console and return how many bytes were taken (at least one).
     fn write_console(&mut self, stream: Stream, data: &[u8]) -> Result<usize, HostError>;
-    /// Wait for input and return how many bytes were read, 0 at the end of the input.
+    /// Return how many bytes were read, 0 at the end of the input. Only called when
+    /// [`Source::ConsoleInput`] is ready.
     fn read_console(&mut self, buf: &mut [u8]) -> Result<usize, HostError>;
     /// Columns and rows, or `None` when the program does not run on a terminal.
     fn console_size(&mut self) -> Option<(u16, u16)>;
@@ -359,13 +362,16 @@ pub trait Host {
     fn now(&mut self, clock: Clock) -> u64;
     /// Bytes of memory that the program can have, and how many of them are free.
     fn memory(&mut self) -> [u64; 2];
-    /// Wait for one of `sources` until `deadline` (monotonic nanoseconds, `u64::MAX` for no limit).
-    /// True when one is ready. It may also return false before the time is up, and must do so when
-    /// [`Processes::next_signal`] has something.
-    fn wait(&mut self, sources: &[Source], deadline: u64) -> bool;
-    /// Stop the program at `deadline` if it is running then, and call
-    /// [`Process::interrupt`](crate::Process::interrupt), as for a signal from another program. Replaces the deadline from before,
-    /// `u64::MAX` for none.
+    /// Whether something can be done with `source` now, without waiting.
+    fn is_ready(&mut self, source: Source) -> bool;
+    /// Start a thread in the program's memory, with these registers and this FS base, and return its
+    /// number, which is also its key (see [`Process::thread`](crate::Process::thread)): one that no
+    /// program and no thread has. It must not run before the current call has returned.
+    fn new_thread(&mut self, registers: &Registers, fs_base: u64) -> Result<u32, HostError>;
+    /// Stop all threads but the current one for good. None of them may run after this.
+    fn end_other_threads(&mut self);
+    /// Call [`Process::look`](crate::Process::look) at `deadline`, as for a signal from another
+    /// program. Replaces the deadline from before, `u64::MAX` for none.
     fn interrupt_at(&mut self, deadline: u64);
     fn yield_now(&mut self);
     fn random(&mut self, buf: &mut [u8]) -> Result<(), HostError>;
@@ -377,6 +383,7 @@ pub mod testing {
     use crate::memory::PAGE;
     use crate::pipes::PipeTable;
     use crate::tree::Tree;
+    use crate::{Outcome, Process};
     use std::collections::BTreeMap;
 
     pub struct Page {
@@ -448,6 +455,28 @@ pub mod testing {
         pub extended: Vec<u8>,
         /// The most bytes one console call takes; 0 for no limit.
         pub console_limit: usize,
+        pub interrupt_at: Option<u64>,
+        /// How many were started.
+        pub threads: u32,
+    }
+
+    /// One system call of the only thread. Time passes at once while it waits.
+    pub fn syscall(p: &mut Process, host: &mut TestHost, registers: &mut Registers) -> Outcome {
+        let thread = p.thread();
+        loop {
+            match p.syscall(host, thread, registers) {
+                Outcome::Wait => {}
+                end => return end,
+            }
+            if !p.can_continue(host, thread) {
+                let end = p
+                    .wakes_at(thread)
+                    .min(host.interrupt_at.unwrap_or(u64::MAX));
+                assert_ne!(end, u64::MAX, "the program would wait forever");
+                host.time = host.time.max(end);
+                p.look(host);
+            }
+        }
     }
 
     fn pages(addr: u64, len: u64) -> impl Iterator<Item = u64> {
@@ -580,20 +609,24 @@ pub mod testing {
             }
         }
 
-        fn wait(&mut self, sources: &[Source], deadline: u64) -> bool {
-            let ready = sources.iter().any(|source| match source {
+        fn is_ready(&mut self, source: Source) -> bool {
+            match source {
                 Source::ConsoleInput => !self.input.is_empty(),
-                Source::Unlocked(file, lock) => self.tree.find_lock(*file, *lock).is_none(),
-                source => self.pipes.is_ready(*source),
-            });
-            if !ready {
-                assert_ne!(deadline, u64::MAX, "the program would wait forever");
-                self.time = self.time.max(deadline);
+                Source::Unlocked(file, lock) => self.tree.find_lock(file, lock).is_none(),
+                source => self.pipes.is_ready(source),
             }
-            ready
         }
 
-        fn interrupt_at(&mut self, _deadline: u64) {}
+        fn new_thread(&mut self, _: &Registers, _fs_base: u64) -> Result<u32, HostError> {
+            self.threads += 1;
+            Ok(1000 + self.threads)
+        }
+
+        fn end_other_threads(&mut self) {}
+
+        fn interrupt_at(&mut self, deadline: u64) {
+            self.interrupt_at = Some(deadline);
+        }
 
         fn yield_now(&mut self) {}
 

@@ -95,9 +95,9 @@ impl Process {
         match int(option) {
             prctl::PR_SET_NAME => {
                 let name = self.memory.read_text(host, arg, 16)?;
-                self.comm = short_name(&name);
+                self.thread.name = short_name(&name);
             }
-            prctl::PR_GET_NAME => self.memory.write(host, arg, &self.comm)?,
+            prctl::PR_GET_NAME => self.memory.write(host, arg, &self.thread.name)?,
             _ => return Err(Errno::EINVAL),
         }
         Ok(0)
@@ -112,7 +112,7 @@ impl Process {
     ) -> Reply {
         let wait =
             u64::try_from(int(timeout) as i32).map_or(u64::MAX, |ms| ms.saturating_mul(NS_PER_MS));
-        let deadline = host.now(Clock::Monotonic).saturating_add(wait);
+        let deadline = self.deadline(host, wait);
         self.poll(host, fds, count, deadline)
     }
 
@@ -128,7 +128,7 @@ impl Process {
         if mask != 0 {
             self.wait_with_mask(host, mask, mask_size)?;
         }
-        let deadline = host.now(Clock::Monotonic).saturating_add(wait);
+        let deadline = self.deadline(host, wait);
         self.poll(host, fds, count, deadline)
     }
 
@@ -186,7 +186,7 @@ impl Process {
                 Err(_) => raw::POLLNVAL,
                 Ok(open) => match open.object {
                     Object::Console { .. } => {
-                        let input = source.is_some_and(|source| host.wait(&[source], 0));
+                        let input = source.is_some_and(|source| host.is_ready(source));
                         when(input, raw::POLLIN) | when(open.writable(), requested & raw::POLLOUT)
                     }
                     Object::Pipe(pipe, end) => {
@@ -365,7 +365,7 @@ impl Process {
     }
 
     /// `time` on `clock` as a monotonic time.
-    fn monotonic(host: &mut impl Host, clock: Clock, time: u64) -> u64 {
+    pub(crate) fn monotonic(host: &mut impl Host, clock: Clock, time: u64) -> u64 {
         if clock == Clock::Monotonic || time == u64::MAX {
             return time;
         }
@@ -390,61 +390,18 @@ impl Process {
         let deadline = if int(flags) & raw::TIMER_ABSTIME != 0 {
             Self::monotonic(host, clock, time)
         } else {
-            host.now(Clock::Monotonic).saturating_add(time)
+            self.deadline(host, time)
         };
         let slept = self.wait(host, &[], deadline);
-        if slept.is_err() && int(flags) & raw::TIMER_ABSTIME == 0 {
+        if slept == Err(Errno::EINTR) && int(flags) & raw::TIMER_ABSTIME == 0 {
             let rest = deadline.saturating_sub(host.now(Clock::Monotonic));
             self.put_optional(host, left, &layout::timespec(rest))?;
         }
         slept.map(|_| 0)
     }
 
-    /// With one thread nobody else can wake a waiter: a wait ends by its timeout or not at all,
-    /// exactly as on Linux.
-    pub(crate) fn futex(
-        &mut self,
-        host: &mut impl Host,
-        addr: u64,
-        op: u64,
-        value: u64,
-        time: u64,
-        bits: u64,
-    ) -> Reply {
-        let op = int(op);
-        let command = op & !(raw::FUTEX_PRIVATE_FLAG | raw::FUTEX_CLOCK_REALTIME);
-        if !addr.is_multiple_of(4) {
-            return Err(Errno::EINVAL);
-        }
-        match command {
-            raw::FUTEX_WAKE => Ok(0),
-            raw::FUTEX_WAKE_BITSET | raw::FUTEX_WAIT_BITSET if int(bits) == 0 => Err(Errno::EINVAL),
-            raw::FUTEX_WAKE_BITSET => Ok(0),
-            raw::FUTEX_WAIT | raw::FUTEX_WAIT_BITSET => {
-                let time = self.duration(host, time)?;
-                if u32::from_le_bytes(self.get(host, addr)?) != int(value) {
-                    return Err(Errno::EAGAIN);
-                }
-                // Relative for the first, absolute for the second.
-                let clock = if op & raw::FUTEX_CLOCK_REALTIME != 0 {
-                    Clock::Real
-                } else {
-                    Clock::Monotonic
-                };
-                let deadline = if command == raw::FUTEX_WAIT {
-                    host.now(Clock::Monotonic).saturating_add(time)
-                } else {
-                    Self::monotonic(host, clock, time)
-                };
-                self.wait(host, &[], deadline)?;
-                Err(Errno::ETIMEDOUT)
-            }
-            _ => Err(Errno::ENOSYS),
-        }
-    }
-
     fn is_self(&self, pid: u64) -> Result<(), Errno> {
-        if int(pid) == 0 || int(pid) == self.config.pid {
+        if int(pid) == 0 || self.has_thread(int(pid)) || int(pid) == self.config.pid {
             Ok(())
         } else {
             Err(Errno::ESRCH)
@@ -474,11 +431,12 @@ impl Process {
             raw::ARCH_SET_FS if addr >= self.config.space.end => Err(Errno::EPERM),
             raw::ARCH_SET_FS => {
                 host.set_fs_base(addr)?;
-                self.fs_base = addr;
+                self.thread.fs_base = addr;
                 Ok(0)
             }
             ARCH_GET_FS => {
-                self.memory.write(host, addr, &self.fs_base.to_le_bytes())?;
+                self.memory
+                    .write(host, addr, &self.thread.fs_base.to_le_bytes())?;
                 Ok(0)
             }
             _ => Err(Errno::EINVAL),

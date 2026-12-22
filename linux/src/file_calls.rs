@@ -358,7 +358,8 @@ impl Process {
         at: At,
         buf: &mut [u8],
     ) -> Result<usize, Errno> {
-        let deadline = if flags & raw::O_NONBLOCK != 0 {
+        // `readv` returns what it has.
+        let deadline = if flags & raw::O_NONBLOCK != 0 || self.call().done != 0 {
             0
         } else {
             u64::MAX
@@ -493,6 +494,7 @@ impl Process {
             match step {
                 Ok(n) => {
                     done = done.saturating_add(n as u64);
+                    self.call().done = self.call().done.saturating_add(n as u64);
                     // The console gives what it has. A file gives everything up to its end.
                     if n == 0 || matches!(file, Object::Console { .. } | Object::Pipe(..)) {
                         break;
@@ -524,7 +526,9 @@ impl Process {
         check_user(addr, len)?;
         let len = len.min(MAX_TRANSFER);
         let mut buf = Vec::new();
-        let mut done = 0u64;
+        // What was written before the call had to wait.
+        let mut done = self.call().skip.min(len);
+        self.call().skip = self.call().skip.saturating_sub(done);
         while done < len {
             let at = addr.saturating_add(done);
             let part = self
@@ -540,7 +544,11 @@ impl Process {
             };
             match step {
                 Ok(0) => break,
-                Ok(n) => done = done.saturating_add(n as u64),
+                Ok(n) => {
+                    done = done.saturating_add(n as u64);
+                    self.call().done = self.call().done.saturating_add(n as u64);
+                }
+                Err(Errno::WAIT) => return Err(Errno::WAIT),
                 // What was written before the error counts; the next call reports the error.
                 Err(e) if done == 0 => return Err(e),
                 Err(_) => break,
@@ -628,6 +636,7 @@ impl Process {
                         break;
                     }
                 }
+                Err(Errno::WAIT) => return Err(Errno::WAIT),
                 Err(e) if done == 0 => return Err(e),
                 Err(_) => break,
             }
@@ -669,7 +678,7 @@ impl Process {
         }
         let count = count.min(MAX_TRANSFER);
         let mut buf = alloc::vec![0; count.min(CHUNK) as usize];
-        let mut done = 0u64;
+        let mut done = self.call().done;
         while done < count {
             let want = count.saturating_sub(done).min(CHUNK) as usize;
             let part = buf.get_mut(..want).ok_or(Errno::EIO)?;
@@ -688,6 +697,10 @@ impl Process {
                     At::Next(target_open),
                     rest,
                 ) {
+                    Err(Errno::WAIT) => {
+                        self.call().done = done;
+                        return Err(Errno::WAIT);
+                    }
                     Err(e) if done == 0 => return Err(e),
                     Err(_) | Ok(0) => break,
                     Ok(n) => n,
@@ -1595,7 +1608,7 @@ pub(crate) fn fill(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::testing::TestHost;
+    use crate::host::testing::{self, TestHost};
     use crate::{Config, Outcome, Program, Registers};
     use proptest::prelude::*;
 
@@ -1670,7 +1683,7 @@ mod tests {
             r9,
             ..Registers::default()
         };
-        p.syscall(host, &mut registers)
+        testing::syscall(p, host, &mut registers)
     }
 
     fn argument() -> impl Strategy<Value = u64> {
@@ -1721,7 +1734,7 @@ mod tests {
                         ended = true;
                         break;
                     }
-                    Outcome::Exit(_) | Outcome::Fork | Outcome::Spawn => prop_assert!(false),
+                    _ => prop_assert!(false),
                 }
                 if number == raw::__NR_vfork {
                     call(&mut p, &mut host, raw::__NR_alarm, [1000, 0, 0, 0, 0, 0]);
