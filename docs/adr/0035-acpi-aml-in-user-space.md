@@ -47,6 +47,10 @@ serial-bus resource descriptors, and its host callbacks for hardware access cann
    plus the bytes, granted read-only as `acpi-nvs`; `acpi-server` answers SystemMemory reads that
    fall entirely inside one range from that copy. Most `_STA` and `_CRS` values (Intel GNVS and
    similar) live there. It is a snapshot: values firmware changes later are not seen, and
+   writes to it are kept in the server's own memory, never in the firmware's, so that later reads see
+   them (firmware stores the operating system's version there). Before the scan the server runs
+   `\_INI` and the `_INI` methods of the devices on I2C buses and their parents; many touchpads get
+   their id, address and interrupt there. The `_INI` methods of other devices are not run;
    "reserved" memory is deliberately not included (it can hold device registers, where a read
    has side effects). Next: PCI configuration reads, then I/O ports from the FADT and from `OperationRegion`
    declarations, then the embedded controller. Writes come last, and only for named purposes

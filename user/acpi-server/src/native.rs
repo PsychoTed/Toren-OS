@@ -9,7 +9,7 @@
 //! tables could not be read at all, 2 if the interpreter panicked.
 
 use crate::handler::{
-    DENIED, MISSED, MISSED_PCI, MISSED_PORTS, NoHardware, NvsRange, Policy, SERVED,
+    DENIED, Kept, MISSED, MISSED_PCI, MISSED_PORTS, NoHardware, NvsRange, Policy, SERVED,
 };
 use crate::protocol;
 use crate::scan::{self, Report};
@@ -168,12 +168,17 @@ pub fn nvs_ranges(blob: &'static [u8]) -> Option<Vec<NvsRange>> {
     Some(ranges)
 }
 
+/// What the firmware's methods write to the NVS copy.
+static KEPT: Kept = Kept::new();
+
 fn report(blob: &'static [u8], nvs: &'static [NvsRange]) -> (u32, Report) {
     let report = scan::scan(
         NoHardware {
             clock,
             policy: Policy::Absent,
             nvs,
+            kept: &KEPT,
+            keep_all: false,
         },
         blob,
     );
@@ -257,6 +262,9 @@ fn report(blob: &'static [u8], nvs: &'static [NvsRange]) -> (u32, Report) {
             }
         }
         say(&(line + "\n"));
+    }
+    for (path, error) in &report.init_errors {
+        say(&format!("acpi-server: {path}._INI failed: {error}\n"));
     }
     let [memory, io, pci] = DENIED.each_ref().map(|c| c.load(Ordering::Relaxed));
     say(&format!(

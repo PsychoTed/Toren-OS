@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The interpreter's view of the machine. No SystemMemory, SystemIO or PCI configuration
 //! access that AML attempts reaches hardware. Reads of ACPI NVS memory are answered from the
-//! kernel's boot-time copy ([`NvsRange`], ADR-0035 stage 2) and counted in [`SERVED`].
-//! Every other access is counted in [`DENIED`], writes are dropped, and reads either fail
+//! kernel's boot-time copy ([`NvsRange`], ADR-0035 stage 2) and counted in [`SERVED`]. Writes
+//! to it are kept in this process ([`Kept`]) and later reads see them: firmware stores which
+//! operating system it runs under there, and reads it back. Every other access is counted in [`DENIED`], writes are dropped, and reads either fail
 //! ([`Policy::Deny`]) or return what absent hardware would ([`Policy::Absent`]: zero for
 //! memory, all-ones for I/O ports and PCI configuration).
 //!
@@ -15,7 +16,7 @@
 use acpi::aml::AmlError;
 use acpi::aml::op_region::RegionSpace;
 use acpi::{Handle, Handler, PciAddress, RawPhysicalMapping};
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 /// SystemMemory reads answered from the NVS copy.
 pub static SERVED: AtomicU64 = AtomicU64::new(0);
@@ -33,6 +34,41 @@ pub fn nvs(ranges: &[NvsRange], address: u64, length: usize) -> Option<&'static 
         let start = usize::try_from(address.checked_sub(r.base)?).ok()?;
         r.bytes.get(start..start.checked_add(length)?)
     })
+}
+
+/// Bytes that AML wrote to ACPI NVS, kept in this process only: the firmware's own memory
+/// never changes. The first writes to [`KEPT_BYTES`] distinct addresses are kept, the rest
+/// dropped like other writes. A free slot holds address `u64::MAX`.
+pub struct Kept([(AtomicU64, AtomicU8); KEPT_BYTES]);
+
+/// A real laptop's `_INI` methods write a few dozen bytes.
+const KEPT_BYTES: usize = 512;
+
+impl Kept {
+    pub const fn new() -> Self {
+        Self([const { (AtomicU64::new(u64::MAX), AtomicU8::new(0)) }; KEPT_BYTES])
+    }
+
+    fn get(&self, address: u64) -> Option<u8> {
+        self.0
+            .iter()
+            .map(|(at, byte)| (at.load(Ordering::Relaxed), byte))
+            .take_while(|&(at, _)| at != u64::MAX)
+            .find(|&(at, _)| at == address)
+            .map(|(_, byte)| byte.load(Ordering::Relaxed))
+    }
+
+    /// One thread evaluates AML at a time, so the slots do not race.
+    pub fn set(&self, address: u64, value: u8) {
+        for (at, byte) in &self.0 {
+            let seen = at.load(Ordering::Relaxed);
+            if seen == u64::MAX || seen == address {
+                at.store(address, Ordering::Relaxed);
+                byte.store(value, Ordering::Relaxed);
+                return;
+            }
+        }
+    }
 }
 
 /// Accesses that did not reach hardware so far, by space: memory, I/O, PCI configuration.
@@ -90,20 +126,47 @@ fn ecam_offset(address: PciAddress, register: u16) -> u64 {
 
 static NEXT_MUTEX: AtomicU32 = AtomicU32::new(1);
 
-/// No hardware access. `clock` returns monotonic nanoseconds: the interpreter's loop
-/// timeout (10 s per loop) depends on it.
+/// How much faster than `clock` the interpreter's time runs. Its loop timeout is 10 s, for
+/// loops that wait for hardware. Here no hardware ever answers, so 1 s is enough to give up,
+/// and the drivers that wait for the report are not held up.
+const CLOCK_RATE: u64 = 10;
+
+/// No hardware access. `clock` returns monotonic nanoseconds, for the interpreter's loop
+/// timeout.
 #[derive(Clone, Copy)]
 pub struct NoHardware {
     pub clock: fn() -> u64,
     pub policy: Policy,
     pub nvs: &'static [NvsRange],
+    pub kept: &'static Kept,
+    /// Keep writes to every memory address, not only to `nvs`: the host tool, whose dumps do
+    /// not say where NVS is.
+    pub keep_all: bool,
 }
 
 impl NoHardware {
+    fn keeps(&self, address: u64, length: usize) -> bool {
+        self.keep_all || nvs(self.nvs, address, length).is_some()
+    }
+
+    fn keep(&self, address: usize, bytes: &[u8]) {
+        if self.keeps(address as u64, bytes.len()) {
+            for (at, &byte) in (address as u64..).zip(bytes) {
+                self.kept.set(at, byte);
+            }
+        }
+    }
+
     fn memory<const N: usize>(&self, address: usize) -> [u8; N] {
-        nvs(self.nvs, address as u64, N)
+        let mut bytes: [u8; N] = nvs(self.nvs, address as u64, N)
             .and_then(|b| b.try_into().ok())
-            .unwrap_or([0; N])
+            .unwrap_or([0; N]);
+        for (at, byte) in (address as u64..).zip(&mut bytes) {
+            if let Some(kept) = self.kept.get(at) {
+                *byte = kept;
+            }
+        }
+        bytes
     }
 }
 
@@ -141,10 +204,18 @@ impl Handler for NoHardware {
     fn read_u64(&self, a: usize) -> u64 {
         u64::from_le_bytes(self.memory(a))
     }
-    fn write_u8(&self, _: usize, _: u8) {}
-    fn write_u16(&self, _: usize, _: u16) {}
-    fn write_u32(&self, _: usize, _: u32) {}
-    fn write_u64(&self, _: usize, _: u64) {}
+    fn write_u8(&self, a: usize, value: u8) {
+        self.keep(a, &value.to_le_bytes());
+    }
+    fn write_u16(&self, a: usize, value: u16) {
+        self.keep(a, &value.to_le_bytes());
+    }
+    fn write_u32(&self, a: usize, value: u32) {
+        self.keep(a, &value.to_le_bytes());
+    }
+    fn write_u64(&self, a: usize, value: u64) {
+        self.keep(a, &value.to_le_bytes());
+    }
     fn read_io_u8(&self, port: u16) -> u8 {
         MISSED_PORTS.record(port.into());
         !0
@@ -177,7 +248,7 @@ impl Handler for NoHardware {
     fn write_pci_u32(&self, _: PciAddress, _: u16, _: u32) {}
 
     fn nanos_since_boot(&self) -> u64 {
-        (self.clock)()
+        (self.clock)().saturating_mul(CLOCK_RATE)
     }
 
     // Stalls and sleeps only pace hardware that this stage cannot reach.
@@ -203,6 +274,9 @@ impl Handler for NoHardware {
         if space == RegionSpace::SystemMemory && !write && nvs(self.nvs, address, length).is_some()
         {
             SERVED.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        if space == RegionSpace::SystemMemory && write && self.keeps(address, length) {
             return Ok(());
         }
         if space == RegionSpace::SystemMemory && !write {
@@ -250,6 +324,8 @@ mod tests {
             clock: || 0,
             policy: Policy::Deny,
             nvs: ranges_static(),
+            kept: Box::leak(Box::new(Kept::new())),
+            keep_all: false,
         };
         assert_eq!(handler.read_u32(0x1000), 0x0403_0201);
         assert_eq!(handler.read_u32(0x2000), 0);
@@ -258,11 +334,24 @@ mod tests {
                 .check_native_access(RegionSpace::SystemMemory, 0x1000, 4, false)
                 .is_ok()
         );
+        // A write to NVS stays in the process, over the unchanged copy; others are dropped.
         assert!(
             handler
                 .check_native_access(RegionSpace::SystemMemory, 0x1000, 4, true)
+                .is_ok()
+        );
+        handler.write_u16(0x1001, 0xbbaa);
+        assert_eq!(handler.read_u32(0x1000), 0x04bb_aa01);
+        assert_eq!(nvs(handler.nvs, 0x1000, 4), Some(&[1, 2, 3, 4][..]));
+        assert!(
+            handler
+                .check_native_access(RegionSpace::SystemMemory, 0x2000, 4, true)
                 .is_err()
         );
+        handler.write_u32(0x2000, 7);
+        handler.write_u32(0x1002, 7);
+        assert_eq!(handler.read_u32(0x2000), 0);
+        assert_eq!(handler.read_u32(0x1000), 0x04bb_aa01);
         assert!(
             handler
                 .check_native_access(RegionSpace::SystemIO, 0x1000, 1, false)
@@ -284,10 +373,7 @@ mod tests {
         assert_eq!(missed.entries().count(), 8);
         missed.record(0x8ae7_4000);
         assert_eq!(missed.entries().next(), Some((0x8ae7_4000, 3)));
-        assert_eq!(
-            ecam_offset(PciAddress::new(0, 1, 0x15, 1,), 0x10),
-            0x1a_9010
-        );
+        assert_eq!(ecam_offset(PciAddress::new(0, 1, 0x15, 1), 0x10), 0x1a_9010);
     }
 
     fn ranges_static() -> &'static [NvsRange] {
