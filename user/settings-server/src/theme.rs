@@ -3,28 +3,11 @@
 #![forbid(unsafe_code)]
 
 use crate::document::{MAX_FILE, Output};
-use core::fmt::Write;
 use toren_settings::reader::Rejection;
+use toren_settings::theme_text::{self, field};
 use toren_settings::{
     Appearance, Key, Status, ThemeId, ThemeReport, ThemeResult, Values, defaults,
 };
-
-fn field(k: Key) -> (&'static str, &'static str) {
-    let section = match k {
-        Key::Theme => "theme",
-        Key::CornerRadius | Key::WindowShadow => "shape",
-        _ if k.name().starts_with("theme.glass.") => "glass",
-        _ => "colors",
-    };
-    (
-        section,
-        if k == Key::Theme {
-            "base"
-        } else {
-            k.name().rsplit('.').next().unwrap()
-        },
-    )
-}
 
 pub fn export(id: ThemeId, v: &Values, bytes: &mut [u8]) -> Option<usize> {
     serialize(id, v, None, bytes)
@@ -47,33 +30,7 @@ pub fn import(
 
 fn serialize(id: ThemeId, v: &Values, height: Option<u8>, bytes: &mut [u8]) -> Option<usize> {
     let mut out = Output { bytes, len: 0 };
-    writeln!(
-        out,
-        "[theme]\nid = \"{}\"\nname = \"{}\"",
-        id.name(),
-        id.name()
-    )
-    .ok()?;
-    let mut section = "theme";
-    for k in Key::ALL.into_iter().filter(|k| k.is_theme()) {
-        let (group, name) = field(k);
-        if group != section {
-            writeln!(out, "\n[{group}]").ok()?;
-            if group == "shape"
-                && let Some(n) = height
-            {
-                writeln!(out, "panel_height = {n}").ok()?;
-            }
-            section = group;
-        }
-        let value = v[k as usize];
-        if k.quoted() {
-            writeln!(out, "{name} = \"{value}\"")
-        } else {
-            writeln!(out, "{name} = {value}")
-        }
-        .ok()?;
-    }
+    theme_text::write(&mut out, id, id.name(), "", v, height).ok()?;
     Some(out.len)
 }
 

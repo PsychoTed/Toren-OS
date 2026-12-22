@@ -260,9 +260,15 @@ every machine, whatever theme is active.
 
 ## Sharing a theme
 
+To export the look you use now, open **Settings > Appearance** in the Start menu and choose
+**Export to a file**. The system's file dialog asks where to save. The file name becomes the
+theme's name and ID, and the file has every colour, corner and glass setting, but nothing about
+your desktop or your other settings. Remove the `#` in front of `author` and `license` and fill
+them in before you share it.
+
 A theme is one text file. The isolated reader can validate a candidate in memory.
 The settings service can [save it under a new ID](THEME_IMPORT.md) without
-activating it. Transfer to and from user folders awaits Powerbox integration. Include `author` and `license`. If it uses
+activating it. Importing from a user folder awaits #670. Include `author` and `license`. If it uses
 fonts or images, they must be your own work or under a license that allows redistribution (for
 bundling with Toren itself: CC0, CC BY, MIT, Apache-2.0 or similar). Theme packages with images and
 icon sets are later work (ADR-0028 "later").

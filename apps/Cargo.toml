@@ -9,6 +9,7 @@ members = [
     "powerbox",
     "halo-deal",
     "ion-weave",
+    "settings",
 ]
 resolver = "3"
 
