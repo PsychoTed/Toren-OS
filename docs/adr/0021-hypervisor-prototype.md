@@ -122,7 +122,10 @@ Linux Mint, QEMU + KVM with `kvm_intel nested=Y`.
   hardware tests.
 - **GitHub CI cannot be relied on** to run these tests. The kernel already runs inside QEMU, so the
   test needs nested VMX inside whatever virtualization the CI runner itself uses. Runs on real hardware
-  are the evidence, and each such run is recorded in the PR that changes the code.
+  are the evidence, and each such run is recorded in the PR that changes the code. *Amended
+  2026-12-22:* QEMU emulates AMD's virtualization without KVM, and once the test guest started in
+  64-bit mode with paging on, all three tests ran there (`make test-virtual-guest-emulated`, in CI).
+  Intel's is not emulated, so changes to it still need a real machine.
 - The feature build is over the hard size limit. That is accepted for a prototype and must be revisited
   before the feature is enabled in any shipped image.
 

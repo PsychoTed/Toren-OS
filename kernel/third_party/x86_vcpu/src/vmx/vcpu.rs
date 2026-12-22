@@ -583,7 +583,11 @@ impl<H: X86HostOps> VmxVcpu<H> {
             return Err(X86VcpuError::Unsupported);
         }
         self.setup_vmcs_guest(entry)?;
-        self.setup_vmcs_control(nested_page_table_root, true, config)?;
+        let long_mode_cr3 = config.long_mode_cr3;
+        if let Some(cr3) = long_mode_cr3 {
+            self.start_in_long_mode(entry, cr3)?;
+        }
+        self.setup_vmcs_control(nested_page_table_root, long_mode_cr3.is_none(), config)?;
         self.unbind_from_current_processor()?;
         Ok(())
     }
@@ -621,6 +625,36 @@ impl<H: X86HostOps> VmxVcpu<H> {
         VmcsHost32::IA32_SYSENTER_CS.write(0)?;
 
         Ok(())
+    }
+
+    /// Replace the real-mode start state: 64-bit code at `entry`, paging on with `cr3`, flat
+    /// segments and interrupts off. The guest loads its own descriptor tables. The caller must also
+    /// set the IA-32e-mode entry control.
+    fn start_in_long_mode(&mut self, entry: X86GuestPhysAddr, cr3: X86GuestPhysAddr) -> X86VcpuResult {
+        const CODE64: u32 = 0xa09b;
+        const DATA32: u32 = 0xc093;
+        self.set_cr(0, (Cr0Flags::PAGING
+            | Cr0Flags::NUMERIC_ERROR
+            | Cr0Flags::EXTENSION_TYPE
+            | Cr0Flags::MONITOR_COPROCESSOR
+            | Cr0Flags::PROTECTED_MODE_ENABLE).bits());
+        self.set_cr(4, Cr4Flags::PHYSICAL_ADDRESS_EXTENSION.bits());
+        VmcsGuestNW::CR3.write(cr3.as_usize())?;
+        VmcsGuest64::IA32_EFER
+            .write((EferFlags::LONG_MODE_ENABLE | EferFlags::LONG_MODE_ACTIVE).bits())?;
+        VmcsGuest16::CS_SELECTOR.write(0x10)?;
+        VmcsGuestNW::CS_BASE.write(0)?;
+        VmcsGuest32::CS_LIMIT.write(u32::MAX)?;
+        VmcsGuest32::CS_ACCESS_RIGHTS.write(CODE64)?;
+        macro_rules! flat_data {
+            ($($seg:ident)*) => { paste::paste! { $(
+                VmcsGuest16::[<$seg _SELECTOR>].write(0x18)?;
+                VmcsGuest32::[<$seg _LIMIT>].write(u32::MAX)?;
+                VmcsGuest32::[<$seg _ACCESS_RIGHTS>].write(DATA32)?;
+            )* } };
+        }
+        flat_data!(DS ES SS);
+        VmcsGuestNW::RIP.write(entry.as_usize())
     }
 
     fn setup_vmcs_guest(&mut self, entry: X86GuestPhysAddr) -> X86VcpuResult {

@@ -6,7 +6,10 @@ use core::{
 };
 
 use bit_field::BitField;
-use tock_registers::interfaces::{ReadWriteable, Readable, Writeable};
+use tock_registers::{
+    fields::FieldValue,
+    interfaces::{ReadWriteable, Readable, Writeable},
+};
 use x86_64::registers::{
     control::{Cr0Flags, Cr4Flags, EferFlags},
     rflags::RFlags,
@@ -43,6 +46,10 @@ const AMD64_DE_CFG: u32 = 0xc001_1029;
 const EFER_SVME: u64 = 1 << 12;
 const EFER_LMA: u64 = 1 << 10;
 const EFER_LME: u64 = 1 << 8;
+// Segment attributes as the VMCB packs them: descriptor bits 40-47 in 0-7, 52-55 in 8-11.
+const CS_LONG: u16 = 1 << 9;
+const CS_CODE64: u16 = 0xa9b;
+const DATA32: u16 = 0xc93;
 const CR0_PG: u64 = 1 << 31;
 const CR0_PE: u64 = 1 << 0;
 // Keep the first SVM Linux guest model conservative. These optional CR4
@@ -348,7 +355,34 @@ impl<H: X86HostOps> SvmVcpu<H> {
         self.intercepted_mmio = config.intercepted_mmio;
         self.setup_msr_bitmap()?;
         self.setup_vmcb_guest(entry)?;
+        if let Some(cr3) = config.long_mode_cr3 {
+            self.start_in_long_mode(entry, cr3);
+        }
         self.setup_vmcb_control(npt_root)
+    }
+
+    /// Replace the real-mode start state: 64-bit code at `entry`, paging on with `cr3`, flat
+    /// segments and interrupts off. The guest loads its own descriptor tables.
+    fn start_in_long_mode(&mut self, entry: X86GuestPhysAddr, cr3: X86GuestPhysAddr) {
+        let state = &mut unsafe { self.vmcb.as_vmcb() }.state;
+        state.cr0.set((Cr0Flags::PAGING
+            | Cr0Flags::NUMERIC_ERROR
+            | Cr0Flags::EXTENSION_TYPE
+            | Cr0Flags::MONITOR_COPROCESSOR
+            | Cr0Flags::PROTECTED_MODE_ENABLE).bits());
+        state.cr3.set(cr3.as_usize() as u64);
+        state.cr4.set(Cr4Flags::PHYSICAL_ADDRESS_EXTENSION.bits());
+        state.efer.set(EFER_SVME | EFER_LME | EFER_LMA);
+        state.cs.selector.set(0x10);
+        state.cs.base.set(0);
+        state.cs.limit.set(u32::MAX);
+        state.cs.attr.set(CS_CODE64);
+        for data in [&mut state.ds, &mut state.es, &mut state.ss] {
+            data.selector.set(0x18);
+            data.limit.set(u32::MAX);
+            data.attr.set(DATA32);
+        }
+        state.rip.set(entry.as_usize() as u64);
     }
 
     fn setup_vmcb_guest(&mut self, entry: X86GuestPhysAddr) -> X86VcpuResult {
@@ -406,7 +440,7 @@ impl<H: X86HostOps> SvmVcpu<H> {
         control.clean_bits.set(0);
         control
             .tlb_control
-            .modify(VmcbTlbControl::CONTROL::FlushGuestTlb);
+            .modify(flush_guest_tlb_control());
         control.intercept_cr.modify(
             InterceptCrRw::WRITE_CR0::SET
                 + InterceptCrRw::WRITE_CR3::SET
@@ -495,22 +529,8 @@ impl<H: X86HostOps> SvmVcpu<H> {
     }
 
     pub fn get_cpu_mode(&self) -> VmCpuMode {
-        let vmcb = unsafe { self.vmcb.as_vmcb_ref() };
-        let efer = vmcb.state.efer.get();
-        let cs_attr = vmcb.state.cs.attr.get();
-        let cr0 = vmcb.state.cr0.get();
-
-        if efer & EFER_LMA != 0 {
-            if cs_attr & (1 << 13) != 0 {
-                VmCpuMode::Mode64
-            } else {
-                VmCpuMode::Compatibility
-            }
-        } else if cr0 & CR0_PE != 0 {
-            VmCpuMode::Protected
-        } else {
-            VmCpuMode::Real
-        }
+        let state = unsafe { &self.vmcb.as_vmcb_ref().state };
+        cpu_mode(state.efer.get(), state.cr0.get(), state.cs.attr.get())
     }
 
     pub fn exit_info(&self) -> X86VcpuResult<super::vmcb::SvmExitInfo> {
@@ -626,7 +646,7 @@ impl<H: X86HostOps> SvmVcpu<H> {
                 .as_vmcb()
                 .control
                 .tlb_control
-                .modify(VmcbTlbControl::CONTROL::FlushGuestTlb);
+                .modify(flush_guest_tlb_control());
         }
     }
 
@@ -1833,6 +1853,32 @@ fn set_interrupt_window_control(control: &mut super::vmcb::VmcbControlArea, enab
     control.clean_bits.set(0);
 }
 
+fn cpu_mode(efer: u64, cr0: u64, cs_attr: u16) -> VmCpuMode {
+    if efer & EFER_LMA != 0 {
+        if cs_attr & CS_LONG != 0 {
+            VmCpuMode::Mode64
+        } else {
+            VmCpuMode::Compatibility
+        }
+    } else if cr0 & CR0_PE != 0 {
+        VmCpuMode::Protected
+    } else {
+        VmCpuMode::Real
+    }
+}
+
+/// Flush only the guest's translations where the CPU can, everything otherwise. The narrow form is
+/// optional, and `VMRUN` refuses it on a CPU without it.
+fn flush_guest_tlb_control() -> FieldValue<u8, VmcbTlbControl::Register> {
+    const SVM_FEATURES: u32 = 0x8000_000a;
+    const FLUSH_BY_ASID: u32 = 1 << 6;
+    if raw_cpuid::cpuid!(SVM_FEATURES).edx & FLUSH_BY_ASID != 0 {
+        VmcbTlbControl::CONTROL::FlushGuestTlb
+    } else {
+        VmcbTlbControl::CONTROL::FlushAllOnVmrun
+    }
+}
+
 fn enable_virtual_interrupt_masking_control(control: &mut super::vmcb::VmcbControlArea) {
     control
         .int_control
@@ -2094,6 +2140,17 @@ mod tests {
             vmcb::VmcbControlArea,
         },
     };
+
+    #[test]
+    fn cpu_mode_follows_the_long_bit_of_the_code_segment() {
+        use super::{CR0_PE, CR0_PG, CS_CODE64, EFER_LMA, EFER_LME, VmCpuMode, cpu_mode};
+        // DOS-236: bit 13 was tested, which the packed VMCB attributes do not have.
+        let (efer, cr0) = (EFER_LME | EFER_LMA, CR0_PG | CR0_PE);
+        assert!(cpu_mode(efer, cr0, CS_CODE64) == VmCpuMode::Mode64);
+        assert!(cpu_mode(efer, cr0, 0xc9b) == VmCpuMode::Compatibility);
+        assert!(cpu_mode(0, CR0_PE, 0xc9b) == VmCpuMode::Protected);
+        assert!(cpu_mode(0, 0, 0x9b) == VmCpuMode::Real);
+    }
 
     #[test]
     fn svm_external_irq_injection_uses_eventinj_not_v_irq_latch() {

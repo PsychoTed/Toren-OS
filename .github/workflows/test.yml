@@ -76,6 +76,10 @@ jobs:
         env:
           TEST_GROUP: general
           TEST_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+      # AMD virtualization emulated by QEMU; Intel's needs a real machine (docs/adr/0021).
+      - name: Test guest of the hypervisor
+        if: matrix.shard == 2
+        run: make test-virtual-guest-emulated
       # On the budget's measurement, which only shard 1 makes.
       - name: Metrics history
         if: matrix.shard == 1
@@ -94,6 +98,7 @@ jobs:
           name: test-logs-${{ matrix.shard }}
           path: |
             build/test/*.log
+            build/test-virtual-guest/*.log
             build/test/*.hang
             build/test/*.crash1/
       # Only main writes the build cache, from a build that did not read it.

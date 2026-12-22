@@ -14,7 +14,6 @@ on one virtual CPU, on Intel and AMD. A Linux guest needs these things that it d
 | Missing | Where | Today |
 |---|---|---|
 | Guest memory of many pages, with its own nested page tables | kernel | One page, one fixed mapping |
-| Start in 64-bit mode (Linux boot protocol) | kernel, vendored `x86_vcpu` | Real mode only. `get_cpu_mode` in the SVM backend also tests bit 13 of the segment attributes, while the VMCB keeps the long-mode bit in bit 9: to be fixed first |
 | Timer and interrupts into the guest | kernel (`Host` in `runner.rs`) | Every vLAPIC timer and injection callback answers `Unsupported` |
 | Guest runs as an ordinary thread next to everything else, on a machine with several CPUs | kernel | The test requires exactly one CPU online |
 | VM and virtual CPU as capabilities, exits handed to user mode | kernel, ABI | Only an in-kernel test may create a guest |
@@ -33,10 +32,9 @@ Everything that can live in user mode does.
 
 Each step ends with something that runs in a test. K = needs the kernel, U = user mode only.
 
-1. **K: a 64-bit test guest in CI.** An experiment on 2026-12-22 showed that plain QEMU, without KVM,
-   runs the AMD side of our prototype with nested paging, if the guest starts in 64-bit mode with paging on
-   and the TLB flush uses the variant every AMD CPU has (flush by ASID is optional and QEMU lacks it). So
-   the VM work can be tested in ordinary CI. The Intel side still needs a real machine.
+1. **K: a 64-bit test guest in CI. Done.** The test guest starts in 64-bit mode with paging on, as Linux
+   does, and CI runs it with QEMU's emulated AMD virtualization (`make test-virtual-guest-emulated`). The
+   Intel side still needs a real machine.
 2. **K: guest memory, timer, interrupts, and a normal thread** on a machine with several CPUs.
 3. **K: VM and virtual CPU capabilities** (new ABI, its own ADR): create a VM with a memory object, run a
    virtual CPU until it exits, inject an interrupt. The kernel handles only what must be fast or privileged;

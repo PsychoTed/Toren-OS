@@ -1,7 +1,7 @@
 use crate::arch::cpu::{self as host_cpu, Control};
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
-use super::{GUEST_RESULT, GuestMemory, frame, long_program, phys_to_virt, program};
+use super::{ENTRY, GUEST_RESULT, GuestMemory, frame, long_program, phys_to_virt, program};
 use x86_vcpu::{
     X86GuestPhysAddr, X86HostOps, X86HostPhysAddr, X86HostVirtAddr, X86NestedPagingConfig,
     X86NestedPagingFormat, X86PerCpuState, X86Vcpu, X86VcpuError, X86VcpuResult,
@@ -334,12 +334,15 @@ fn run_guest(root: u64, extended: bool, probe: Option<Probe>) -> X86VcpuResult {
             unsafe { frame::free_raw(unused, 0) };
         }
         let mut guest = check_stage("vcpu_new", guest)?;
-        check_stage("vcpu_entry", guest.set_entry(X86GuestPhysAddr::from_usize(0)))?;
+        check_stage("vcpu_entry", guest.set_entry(X86GuestPhysAddr::from_usize(ENTRY)))?;
         check_stage("vcpu_nested_table", guest.set_nested_page_table(
             X86NestedPagingConfig::new(X86HostPhysAddr::from_usize(root as usize), 4, 48, 0),
         ))?;
         // The fixed test program needs no instruction decoding or guest devices.
-        check_stage("vcpu_setup", guest.setup(X86VcpuSetupConfig::default()))?;
+        check_stage("vcpu_setup", guest.setup(X86VcpuSetupConfig {
+            long_mode_cr3: Some(X86GuestPhysAddr::from_usize(0)),
+            ..Default::default()
+        }))?;
         check_stage("vcpu_bind", guest.bind())?;
         Ok::<_, X86VcpuError>(guest)
     })?;
@@ -508,11 +511,11 @@ impl Probe {
         let mut image = [0xf4; 33];
         let prefix: &[u8] = match self {
             // CPUID(1), then send its ECX result back with the test hypercall.
-            Self::Cpuid => &[0x66, 0xb8, 1, 0, 0, 0, 0x0f, 0xa2],
-            // MOV EAX, CR4; OR EAX, OSXSAVE; MOV CR4, EAX.
-            Self::Cr4 => &[0x0f, 0x20, 0xe0, 0x66, 0x0d, 0, 0, 4, 0, 0x0f, 0x22, 0xe0],
+            Self::Cpuid => &[0xb8, 1, 0, 0, 0, 0x0f, 0xa2],
+            // MOV RAX, CR4; OR EAX, OSXSAVE; MOV CR4, RAX.
+            Self::Cr4 => &[0x0f, 0x20, 0xe0, 0x0d, 0, 0, 4, 0, 0x0f, 0x22, 0xe0],
             // XSETBV with ECX=0 and EDX:EAX=7.
-            Self::Xsetbv | Self::XsetbvExit => &[0x66, 0x31, 0xc9, 0x66, 0x31, 0xd2, 0x66, 0xb8, 7, 0, 0, 0, 0x0f, 0x01, 0xd1],
+            Self::Xsetbv | Self::XsetbvExit => &[0x31, 0xc9, 0x31, 0xd2, 0xb8, 7, 0, 0, 0, 0x0f, 0x01, 0xd1],
             // VXORPS YMM0,YMM0,YMM0.
             Self::Avx => &[0xc5, 0xfc, 0x57, 0xc0],
         };
@@ -520,7 +523,7 @@ impl Probe {
         let mut next = prefix.len();
         if matches!(self, Self::XsetbvExit) {
             // XGETBV(0), then put the low/high words in EDI/ESI.
-            let readback = [0x0f, 0x01, 0xd0, 0x66, 0x89, 0xc7, 0x66, 0x89, 0xd6];
+            let readback = [0x0f, 0x01, 0xd0, 0x89, 0xc7, 0x89, 0xd6];
             image[next..next + readback.len()].copy_from_slice(&readback);
             next += readback.len();
         }

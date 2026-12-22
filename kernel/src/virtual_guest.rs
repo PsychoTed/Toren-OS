@@ -16,26 +16,33 @@ const NPT_WRITE: u64 = 1 << 1;
 const NPT_USER: u64 = 1 << 2;
 const GUEST_RESULT: u64 = 0x544f_524e;
 
-fn program(format: X86NestedPagingFormat) -> [u8; 9] {
-    // Real mode: operandprefix + MOV EAX, imm32, sedan VMCALL/VMMCALL.
+/// Where the guest starts, in its only page. The first entry of the page is also its page table.
+const ENTRY: usize = 16;
+/// Present, writable, accessed and dirty, physical address 0: used as the first entry at all four
+/// levels, it maps the page at virtual address 0 onto itself.
+const SELF_MAP: u64 = 0x63;
+
+/// 64-bit code: return the check value with a hypercall.
+fn program(format: X86NestedPagingFormat) -> [u8; 8] {
     let [a, b, c, d] = (GUEST_RESULT as u32).to_le_bytes();
     let call = match format {
         X86NestedPagingFormat::Ept => 0xc1,
         X86NestedPagingFormat::Npt => 0xd9,
     };
-    [0x66, 0xb8, a, b, c, d, 0x0f, 0x01, call]
+    // mov eax, imm32; vmcall or vmmcall
+    [0xb8, a, b, c, d, 0x0f, 0x01, call]
 }
 
 // x87: load 1, wait for a host interrupt, then return the same check value
 // as the short test.
-fn long_program(format: X86NestedPagingFormat) -> [u8; 21] {
-    let mut image = [0; 21];
-    image[..12].copy_from_slice(&[
-        0xd9, 0xe8,                         // fld1
-        0x66, 0xb9, 0x00, 0x00, 0x00, 0x08, // mov ecx, 0x08000000
-        0x66, 0x49, 0x75, 0xfc,             // dec ecx; jnz tillbaka
+fn long_program(format: X86NestedPagingFormat) -> [u8; 19] {
+    let mut image = [0; 19];
+    image[..11].copy_from_slice(&[
+        0xd9, 0xe8,                   // fld1
+        0xb9, 0x00, 0x00, 0x00, 0x08, // mov ecx, 0x08000000
+        0xff, 0xc9, 0x75, 0xfc,       // dec ecx; jnz back
     ]);
-    image[12..].copy_from_slice(&program(format));
+    image[11..].copy_from_slice(&program(format));
     image
 }
 
@@ -43,7 +50,9 @@ fn table_flags(format: X86NestedPagingFormat, leaf: bool) -> u64 {
     match (format, leaf) {
         (X86NestedPagingFormat::Ept, true) => READ | EXECUTE | WRITE_BACK,
         (X86NestedPagingFormat::Ept, false) => READ | WRITE | EXECUTE,
-        (X86NestedPagingFormat::Npt, true) => NPT_PRESENT | NPT_USER,
+        // AMD CPUs treat every read of the guest's page tables as a write in the nested ones, so
+        // the page that holds them has to be writable.
+        (X86NestedPagingFormat::Npt, true) => NPT_PRESENT | NPT_WRITE | NPT_USER,
         (X86NestedPagingFormat::Npt, false) => NPT_PRESENT | NPT_WRITE | NPT_USER,
     }
 }
@@ -61,7 +70,7 @@ impl GuestMemory {
     }
 
     fn with_program(format: X86NestedPagingFormat, program: &[u8]) -> Option<Self> {
-        if program.len() > PAGE_SIZE as usize {
+        if program.len() > PAGE_SIZE as usize - ENTRY {
             return None;
         }
         let mut memory = Self { tables: [const { None }; TABLE_LEVELS], code: None, format };
@@ -69,11 +78,11 @@ impl GuestMemory {
             *table = Some(frame::alloc()?);
         }
         let code = frame::alloc()?;
-        // SAFETY: The allocator returned an owned page large enough for the program.
+        // SAFETY: The allocator returned an owned, zeroed page with room for both (checked above).
         unsafe {
-            core::ptr::copy_nonoverlapping(
-                program.as_ptr(), phys_to_virt(code.phys()), program.len(),
-            )
+            let page = phys_to_virt(code.phys());
+            page.cast::<u64>().write(SELF_MAP);
+            core::ptr::copy_nonoverlapping(program.as_ptr(), page.add(ENTRY), program.len());
         }
         memory.code = Some(code);
 
