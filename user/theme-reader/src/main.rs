@@ -19,11 +19,11 @@ libtoren::entry!(run);
 
 #[cfg(target_os = "none")]
 fn run(start: libtoren::startup::Startup<'_>) -> u32 {
-    u32::from(decode(start).is_none())
+    decode(start).unwrap_or(1)
 }
 
 #[cfg(target_os = "none")]
-fn decode(start: libtoren::startup::Startup<'_>) -> Option<()> {
+fn decode(start: libtoren::startup::Startup<'_>) -> Option<u32> {
     use toren_settings::{ThemeId, reader};
     const INPUT: u64 = 0x3000_0000;
     const OUTPUT: u64 = 0x4000_0000;
@@ -62,7 +62,10 @@ fn decode(start: libtoren::startup::Startup<'_>) -> Option<()> {
         *b = unsafe { (INPUT as *const u8).add(i).read_volatile() };
     }
     let mut height = None;
-    let values = theme::check_with_panel(id, bytes, &mut height).1?;
+    let values = match theme::check_with_panel(id, bytes, &mut height).1 {
+        Ok(v) => v,
+        Err(reason) => return Some(reason as u32),
+    };
     let record = reader::encode(&values, height);
     for (i, b) in record.iter().enumerate() {
         // SAFETY: the fixed record fits in one writable output page.
@@ -81,5 +84,5 @@ fn decode(start: libtoren::startup::Startup<'_>) -> Option<()> {
         "fault" => panic!("theme reader test"),
         _ => {}
     }
-    Some(())
+    Some(0)
 }

@@ -145,6 +145,15 @@ decodes 18 fixed numeric slots through the settings schema and recomputes
 contrast and security colour checks. A failed exit, timeout or malformed
 record yields no candidate. The reader API has no persistence operation.
 
+The synchronous reader call belongs in a separate import worker. Never call it
+from the compositor main loop. CI checks the compositor dependency tree for
+the blocking client. Only the typed outcome should cross back to the UI.
+
+Nonzero exits never authorize reading the result page. Exit codes 2–7 denote
+syntax, contrast, reserved colour, file size, string length and integer overflow
+respectively. These codes are untrusted hints for localized feedback. Setup
+failures, unexpected exits, panic and timeout remain separate from file errors.
+
 Future import and export must use the Powerbox file dialog for user folders.
 Keep folder authority out of `settings-server`. Pass only validated settings
 through the typed service interface and serialize a new private snapshot.

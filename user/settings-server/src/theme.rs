@@ -4,6 +4,7 @@
 
 use crate::document::{MAX_FILE, Output};
 use core::fmt::Write;
+use toren_settings::reader::Rejection;
 use toren_settings::{
     Appearance, Key, Status, ThemeId, ThemeReport, ThemeResult, Values, defaults,
 };
@@ -52,17 +53,32 @@ pub fn export(id: ThemeId, v: &Values, bytes: &mut [u8]) -> Option<usize> {
     Some(out.len)
 }
 
-fn string(raw: &str) -> Option<&str> {
+fn string<'a>(raw: &'a str, reason: &mut Rejection) -> Option<&'a str> {
     let s = raw.strip_prefix('"')?.strip_suffix('"')?;
-    (s.len() <= 128 && !s.contains(['"', '\\']) && !s.chars().any(char::is_control)).then_some(s)
+    if s.len() > 128 {
+        *reason = Rejection::StringTooLong;
+        return None;
+    }
+    (!s.contains(['"', '\\']) && !s.chars().any(char::is_control)).then_some(s)
 }
 
-fn integer(text: &str) -> Option<i64> {
+fn integer(text: &str, reason: &mut Rejection) -> Option<i64> {
     let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
     if digits.len() > 1 && digits.starts_with('0') {
         return None;
     }
-    text.parse().ok()
+    match text.parse::<i64>() {
+        Ok(n) => Some(n),
+        Err(e) => {
+            use core::num::IntErrorKind::{NegOverflow, PosOverflow};
+            if matches!(e.kind(), PosOverflow | NegOverflow)
+                && digits.bytes().all(|d| d.is_ascii_digit())
+            {
+                *reason = Rejection::IntegerOverflow;
+            }
+            None
+        }
+    }
 }
 
 fn parse(
@@ -70,8 +86,10 @@ fn parse(
     bytes: &[u8],
     report: &mut ThemeReport,
     panel: &mut Option<u8>,
+    reason: &mut Rejection,
 ) -> Option<Values> {
     if bytes.len() > MAX_FILE {
+        *reason = Rejection::FileTooLarge;
         return None;
     }
     let mut values = defaults();
@@ -122,7 +140,7 @@ fn parse(
                 .position(|&s| s == name)
         {
             let bit = 1u64 << (32 + n);
-            let text = string(raw)?;
+            let text = string(raw, reason)?;
             if seen & bit != 0 || (n == 0 && text != id.name()) {
                 return None;
             }
@@ -141,7 +159,7 @@ fn parse(
             }
             match name {
                 "panel_height" => {
-                    let n = integer(raw)?;
+                    let n = integer(raw, reason)?;
                     let height = n.clamp(24, 64);
                     *panel = Some(height as u8);
                     if n != height {
@@ -149,12 +167,12 @@ fn parse(
                     }
                 }
                 "kind" => {
-                    if !matches!(string(raw)?, "solid" | "gradient") {
+                    if !matches!(string(raw, reason)?, "solid" | "gradient") {
                         return None;
                     }
                 }
                 _ => {
-                    let rgb = string(raw)?.strip_prefix('#')?;
+                    let rgb = string(raw, reason)?.strip_prefix('#')?;
                     if rgb.len() != 6 || !rgb.bytes().all(|c| c.is_ascii_hexdigit()) {
                         return None;
                     }
@@ -171,14 +189,18 @@ fn parse(
             return None;
         }
         seen |= bit;
-        let text = if key.quoted() { string(raw)? } else { raw };
+        let text = if key.quoted() {
+            string(raw, reason)?
+        } else {
+            raw
+        };
         let text = match (key, text) {
             (Key::Theme, "toren-night") => "night",
             (Key::Theme, "toren-day") => "day",
             _ => text,
         };
         if matches!(key, Key::GlassOpacity | Key::CornerRadius) {
-            let n = integer(text)?;
+            let n = integer(text, reason)?;
             let bounds = if key == Key::GlassOpacity {
                 55..=90
             } else {
@@ -196,26 +218,29 @@ fn parse(
 }
 
 pub fn check(id: ThemeId, bytes: &[u8]) -> (ThemeReport, Option<Values>) {
-    check_with_panel(id, bytes, &mut None)
+    let (report, values) = check_with_panel(id, bytes, &mut None);
+    (report, values.ok())
 }
 
 pub fn check_with_panel(
     id: ThemeId,
     bytes: &[u8],
     panel: &mut Option<u8>,
-) -> (ThemeReport, Option<Values>) {
+) -> (ThemeReport, Result<Values, Rejection>) {
     *panel = None;
     let mut report = ThemeReport::new(ThemeResult::Invalid);
-    let Some(v) = parse(id, bytes, &mut report, panel) else {
-        return (report, None);
+    let mut reason = Rejection::Syntax;
+    let Some(v) = parse(id, bytes, &mut report, panel, &mut reason) else {
+        return (report, Err(reason));
     };
-    report.result = match Appearance::diagnose(&v, &mut report.failed) {
-        Ok(_) => ThemeResult::Ok,
-        Err(Status::ReservedColour) => ThemeResult::Reserved,
-        Err(Status::Contrast) => ThemeResult::Contrast,
-        _ => ThemeResult::Invalid,
+    let (status, result) = match Appearance::diagnose(&v, &mut report.failed) {
+        Ok(_) => (ThemeResult::Ok, Ok(v)),
+        Err(Status::ReservedColour) => (ThemeResult::Reserved, Err(Rejection::ReservedColour)),
+        Err(Status::Contrast) => (ThemeResult::Contrast, Err(Rejection::Contrast)),
+        _ => (ThemeResult::Invalid, Err(Rejection::Syntax)),
     };
-    (report, (report.result == ThemeResult::Ok).then_some(v))
+    report.result = status;
+    (report, result)
 }
 
 #[cfg(test)]
@@ -313,6 +338,32 @@ mod tests {
                 .is_none()
         );
     }
+    #[test]
+    fn rejection_codes_are_specific_and_do_not_mask_syntax_errors() {
+        let reject = |s: &str| {
+            check_with_panel(id(), s.as_bytes(), &mut None)
+                .1
+                .unwrap_err()
+        };
+        for bad in ["", "01", "oops", "-9223372036854775809px"] {
+            assert_eq!(
+                reject(&format!("{HEAD}[shape]\npanel_height={bad}")),
+                Rejection::Syntax
+            );
+        }
+        for overflow in ["9223372036854775808", "-9223372036854775809"] {
+            assert_eq!(
+                reject(&format!("{HEAD}[glass]\nopacity={overflow}")),
+                Rejection::IntegerOverflow
+            );
+        }
+        assert_eq!(
+            reject(&format!("{HEAD}author=\"{}\"", "å".repeat(65))),
+            Rejection::StringTooLong
+        );
+        assert_eq!(reject(&" ".repeat(MAX_FILE + 1)), Rejection::FileTooLarge);
+    }
+
     #[test]
     fn strict_documents() {
         for bad in [
