@@ -28,6 +28,12 @@
 //! bootloader. Only whole pages with an unambiguous memory-map type can
 //! become allocator frames. Kernel image, metadata and reserved pages
 //! remain unmanaged. See DOS-022 and DOS-045.
+//!
+//! **Promised pages (ADR-0039, section 3).** A `Promise` counts pages that
+//! somebody was told they have but that nobody has taken yet. They stay free,
+//! but only the holder of the promise can get them: every other allocation
+//! fails as if they were gone. Single pages only, so that fragmentation
+//! cannot break a promise.
 
 use super::{PAGE_SIZE, phys_to_virt};
 use crate::limine::{self, MEMMAP_ACPI_RECLAIMABLE, MEMMAP_BOOTLOADER_RECLAIMABLE, MEMMAP_USABLE, MemmapEntry};
@@ -76,13 +82,15 @@ struct Buddy {
     heads: [[u64; MAX_ORDER + 1]; 2],
     total: u64,
     free: u64,
+    /// Of the free pages, those that belong to a [`Promise`]. Never more than `free`.
+    promised: u64,
     boot_denied: u64,
 }
 
 unsafe impl Send for Buddy {}
 
 static BUDDY: Mutex<Buddy> =
-    Mutex::new(Buddy { meta: core::ptr::null_mut(), frames: 0, heads: [[NONE; MAX_ORDER + 1]; 2], total: 0, free: 0, boot_denied: 0 });
+    Mutex::new(Buddy { meta: core::ptr::null_mut(), frames: 0, heads: [[NONE; MAX_ORDER + 1]; 2], total: 0, free: 0, promised: 0, boot_denied: 0 });
 
 fn node(pfn: u64) -> *mut Node {
     phys_to_virt(pfn * PAGE_SIZE) as *mut Node
@@ -129,6 +137,25 @@ impl Buddy {
         }
     }
 
+    /// Whether 2^order pages can go without breaking a promise.
+    fn can_spare(&self, order: usize) -> bool {
+        self.free - self.promised >= 1 << order
+    }
+
+    fn promise(&mut self, pages: u64) -> bool {
+        let ok = self.free - self.promised >= pages;
+        if ok {
+            self.promised += pages;
+        }
+        ok
+    }
+
+    /// One of the promised pages. There is always one: any free block will do.
+    fn alloc_promised(&mut self) -> Option<u64> {
+        self.promised -= 1;
+        self.alloc(0)
+    }
+
     fn find_general_block(&self, order: usize) -> Option<(u64, usize)> {
         for zone in [HIGH, LOW] {
             if let Some(k) = (order..=MAX_ORDER).find(|&k| self.heads[zone][k] != NONE) {
@@ -139,12 +166,18 @@ impl Buddy {
     }
 
     fn alloc(&mut self, order: usize) -> Option<u64> {
+        if !self.can_spare(order) {
+            return None;
+        }
         let (pfn, k) = self.find_general_block(order)?;
         Some(self.take_block(pfn, k, order))
     }
 
     #[cfg(target_arch = "x86_64")]
     fn alloc_dma32(&mut self, order: usize) -> Option<u64> {
+        if !self.can_spare(order) {
+            return None;
+        }
         let k = (order..=MAX_ORDER).find(|&k| self.heads[LOW][k] != NONE)?;
         Some(self.take_block(self.heads[LOW][k], k, order))
     }
@@ -521,7 +554,10 @@ pub fn alloc_block(order: usize) -> Option<PhysicalBlock> {
     }
     let pfn = BUDDY.lock().alloc(order);
     let Some(pfn) = pfn else {
-        let (_, free) = stats();
+        let free = {
+            let b = BUDDY.lock();
+            b.free - b.promised
+        };
         use crate::event::{Event, EventId, Key, Severity};
         Event::new(EventId::MemoryAllocationFailed, Severity::Error)
             .with(Key::Requested, PAGE_SIZE << order)
@@ -550,6 +586,56 @@ pub fn alloc_dma32(order: usize) -> Option<PhysicalBlock> {
 /// En nollställd sida.
 pub fn alloc() -> Option<PhysicalBlock> {
     alloc_block(0)
+}
+
+/// Pages that will be there when they are needed. Dropping it gives back those that were not taken.
+#[cfg_attr(not(feature = "selftest"), allow(dead_code))]
+pub struct Promise {
+    pages: u64,
+}
+
+#[cfg_attr(not(feature = "selftest"), allow(dead_code))]
+impl Promise {
+    /// Of no pages.
+    pub const fn new() -> Self {
+        Self { pages: 0 }
+    }
+
+    /// Promise so many more pages. False, and nothing changed, if there are not that many.
+    #[must_use]
+    pub fn add(&mut self, pages: u64) -> bool {
+        let ok = BUDDY.lock().promise(pages);
+        if ok {
+            self.pages += pages;
+        }
+        ok
+    }
+
+    /// One of the pages, zeroed. `None` only if none is left of this promise.
+    pub fn take(&mut self) -> Option<PhysicalBlock> {
+        self.pages = self.pages.checked_sub(1)?;
+        let pfn = BUDDY.lock().alloc_promised().expect("a promised page");
+        let phys = pfn * PAGE_SIZE;
+        // SAFETY: the allocator owned the page and nobody else has it yet.
+        unsafe { core::ptr::write_bytes(phys_to_virt(phys), 0, PAGE_SIZE as usize) };
+        Some(PhysicalBlock { phys, order: 0 })
+    }
+
+    /// Give back so many of the pages that were not taken.
+    pub fn give_back(&mut self, pages: u64) {
+        self.pages -= pages;
+        BUDDY.lock().promised -= pages;
+    }
+
+    pub fn pages(&self) -> u64 {
+        self.pages
+    }
+}
+
+impl Drop for Promise {
+    fn drop(&mut self) {
+        self.give_back(self.pages);
+    }
 }
 
 /// Lämna tillbaka ett block.
@@ -619,6 +705,7 @@ pub fn test_dma32_zone_choice() -> bool {
         heads: [[NONE; MAX_ORDER + 1]; 2],
         total: 0,
         free: 0,
+        promised: 0,
         boot_denied: 0,
     };
     let low = DMA32_END_PFN - 1;
@@ -631,4 +718,82 @@ pub fn test_dma32_zone_choice() -> bool {
     let falls_back = buddy.find_general_block(0) == Some((low, 0));
     let rejects_small = buddy.find_general_block(1).is_none();
     prefers_high && falls_back && rejects_small
+}
+
+/// A promise holds against every other allocation, up to the last free page. Uses an allocator of its own, over
+/// 16 pages of this one, so that nobody else runs out of memory meanwhile.
+#[cfg(feature = "selftest")]
+pub fn test_promise() -> bool {
+    const ORDER: usize = 4;
+    const PAGES: u64 = 1 << ORDER;
+    let Some(block) = alloc_block(ORDER) else { return false };
+    let first = block.phys() / PAGE_SIZE;
+    // The block and its buddy, which is not in this allocator.
+    let base = first & !(2 * PAGES - 1);
+    let mut meta = [UNMANAGED; 2 * PAGES as usize];
+    let mut b = Buddy {
+        meta: meta.as_mut_ptr().wrapping_sub(base as usize),
+        frames: base + 2 * PAGES,
+        heads: [[NONE; MAX_ORDER + 1]; 2],
+        total: 0,
+        free: 0,
+        promised: 0,
+        boot_denied: 0,
+    };
+    b.add_range(first, first + PAGES);
+    let mut ok = true;
+    let mut check = |what: &str, good: bool| {
+        if !good {
+            crate::println!("  promise: {what}");
+        }
+        ok &= good;
+    };
+    check("more than there is", !b.promise(PAGES + 1) && b.promised == 0);
+    check("some", b.promise(PAGES - 3));
+    check("more than is left", !b.promise(4) && b.promised == PAGES - 3);
+    check("a block that would break it", b.alloc(2).is_none() && b.free == PAGES);
+    let other = b.alloc(1);
+    check("a block that fits", other.is_some());
+    check("the rest", b.promise(1));
+    check("one page more", b.alloc(0).is_none());
+    #[cfg(target_arch = "x86_64")]
+    check("one page more for a device", b.alloc_dma32(0).is_none());
+    let mut taken = [0u64; PAGES as usize - 2];
+    for slot in &mut taken {
+        // 0 is never a page of this block.
+        *slot = b.alloc_promised().unwrap_or(0);
+    }
+    check("every promised page", taken.iter().all(|pfn| (first..first + PAGES).contains(pfn)));
+    check("nothing is left", b.free == 0 && b.promised == 0 && !b.promise(1));
+    for pfn in taken {
+        b.free(pfn, 0);
+    }
+    if let Some(pfn) = other {
+        b.free(pfn, 1);
+    }
+    check("all came back in one block", b.heads[zone(first)][ORDER] == first && b.free == PAGES);
+    free_block(block);
+
+    // The real one: what is taken, given back and dropped.
+    let promised = || BUDDY.lock().promised;
+    let before = promised();
+    let mut promise = Promise::new();
+    check("an empty promise has nothing", promise.take().is_none());
+    check("too much", !promise.add(u64::MAX) && promise.pages() == 0);
+    check("ten", promise.add(10) && promised() == before + 10);
+    let page = promise.take();
+    check("a taken page is promised no more", promised() == before + 9 && promise.pages() == 9);
+    // SAFETY: the page is ours, and mapped in the kernel's direct map.
+    let zeroed = page.as_ref().is_some_and(|page| unsafe {
+        core::slice::from_raw_parts(phys_to_virt(page.phys()), PAGE_SIZE as usize).iter().all(|b| *b == 0)
+    });
+    check("it is zeroed", zeroed);
+    if let Some(page) = page {
+        free_block(page);
+    }
+    promise.give_back(4);
+    check("given back", promised() == before + 5);
+    drop(promise);
+    check("dropped", promised() == before);
+    ok
 }

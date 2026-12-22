@@ -99,6 +99,11 @@ and returns `Result`:
 - What the allocator cannot see: that someone else is still using a page that is freed properly.
   Therefore `free_raw` is unsafe.
 - Tested by `crash:double_free` and `crash:bad_order` (must halt) and the self-test `frame_ownership`.
+- **Promised pages (ADR-0039):** `frame::Promise` counts pages that somebody was told they have but that
+  nobody has taken yet. They stay free, but only the holder of the promise can get them (`take`); every other
+  allocation, also `alloc_dma32`, fails as if they were gone. Only single pages can be promised, so
+  fragmentation cannot break a promise. Dropping it gives back the rest. Nothing uses it yet: it is for memory
+  that is zeroed and mapped when it is first touched. Self-test `frame_promise`.
 - **Bootloader memory (DOS-022):** there is no function that adds an arbitrary region
   as free. Before selecting allocator metadata, the kernel checks whole-page ranges against
   the memory map. Any overlapping entry with a different type vetoes that page, including
