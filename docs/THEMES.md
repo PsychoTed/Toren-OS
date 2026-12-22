@@ -6,6 +6,8 @@ The GUI terminal can select a bundled theme, override any of its ten colour role
 store style preferences. Colours apply live. Disk-backed settings survive a reboot.
 A RAM-only session loses its settings at shutdown.
 
+See the [theme handoff](THEME_HANDOFF.md) for implementation status and remaining Powerbox work.
+
 ## Try it now
 
 ```text
