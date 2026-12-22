@@ -115,7 +115,7 @@ jobs:
           cargo check --locked --manifest-path gui/proto/Cargo.toml --all-features --target x86_64-unknown-none
           cargo check --locked --manifest-path gui/keymap/Cargo.toml --target x86_64-unknown-none
           cargo check --locked --manifest-path gui/i18n/Cargo.toml --target x86_64-unknown-none
-          python3 user/check-elf.py user/target/x86_64-unknown-none/release/{ipc-demo,gui-control}-{client,server} user/target/x86_64-unknown-none/release/image-decoder user/target/x86_64-unknown-none/release/gui-control-client-alt user/target/x86_64-unknown-none/release/tfs-client user/target/x86_64-unknown-none/release/terminal user/target/x86_64-unknown-none/release/fsread user/target/x86_64-unknown-none/release/rhai-runner user/target/x86_64-unknown-none/release/part-server user/target/x86_64-unknown-none/release/settings-server user/target/x86_64-unknown-none/release/shell user/target/x86_64-unknown-none/release/unlock user/target/x86_64-unknown-none/release/{hello,ticker} user/target/x86_64-unknown-none/release/acpi-server user/target/x86_64-unknown-none/release/i2c-hid-driver
+          python3 user/check-elf.py user/target/x86_64-unknown-none/release/{ipc-demo,gui-control}-{client,server} user/target/x86_64-unknown-none/release/image-decoder user/target/x86_64-unknown-none/release/gui-control-client-alt user/target/x86_64-unknown-none/release/tfs-client user/target/x86_64-unknown-none/release/terminal user/target/x86_64-unknown-none/release/fsread user/target/x86_64-unknown-none/release/rhai-runner user/target/x86_64-unknown-none/release/part-server user/target/x86_64-unknown-none/release/settings-server user/target/x86_64-unknown-none/release/theme-reader user/target/x86_64-unknown-none/release/shell user/target/x86_64-unknown-none/release/unlock user/target/x86_64-unknown-none/release/{hello,ticker} user/target/x86_64-unknown-none/release/acpi-server user/target/x86_64-unknown-none/release/i2c-hid-driver
       - uses: ./.github/actions/remove-microsoft-apt-source
       - name: Run GUI control IPC in Toren
         run: |
@@ -138,6 +138,9 @@ jobs:
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-wallpaper-timeout
           # The existing pixel fixtures use solid Toren Night.
           export USER_CARGO_FLAGS=--no-default-features
+          make iso USER_FEATURES=shell/test-theme-reader,theme-reader/test-reader
+          truncate -s 64M build/reader-test.raw
+          python3 user/check-gui-control.py build/toren-x86_64.iso --test-settings reader --settings-disk build/reader-test.raw
           make iso
           stat -c 'ISO without wallpaper: %s bytes' build/toren-x86_64.iso
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-desktop-panel

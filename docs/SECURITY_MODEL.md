@@ -130,6 +130,25 @@ separate process with only input and output buffers, validate its typed result
 again in the receiver and save a freshly serialized snapshot. Never copy foreign
 bytes into the private directory for later parsing.
 
+### Isolated theme reader
+
+`user/theme-reader` runs the same strict theme parser in a fresh process for
+each request. Its only startup grants are a read-only input object (1–65,536
+bytes of data) and one zeroed result page. Neither grant is transferable. The
+child checks the grant count and rights. Arguments carry the expected theme
+ID and byte count. Only the theme schema is accepted. The caller captures and
+discards debug output. A two-second deadline and kill-on-close bound the run.
+
+After a clean exit the receiver copies an 80-byte record into private memory.
+It checks the version, reserved bytes and optional panel height (24–64), then
+decodes 18 fixed numeric slots through the settings schema and recomputes
+contrast and security colour checks. A failed exit, timeout or malformed
+record yields no candidate. The reader API has no persistence operation.
+
+Future import and export must use the Powerbox file dialog for user folders.
+Keep folder authority out of `settings-server`. Pass only validated settings
+through the typed service interface and serialize a new private snapshot.
+
 ## What the model does not cover
 
 * Side channels in the CPU (Spectre, etc.). Known mitigations are used, but no guarantee is given.

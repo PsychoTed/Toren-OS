@@ -13,9 +13,17 @@ use toren_settings::{ThemeId, ThemeResult};
 
 fuzz_target!(|data: &[u8]| {
     let id = ThemeId::new("sample").unwrap();
-    let (report, values) = theme::check(id, data);
+    let mut panel = None;
+    let (report, values) = theme::check_with_panel(id, data, &mut panel);
     assert_eq!(report.result == ThemeResult::Ok, values.is_some());
     if let Some(values) = values {
+        let encoded = toren_settings::reader::encode(&values, panel);
+        let checked = toren_settings::reader::validate(&encoded).unwrap();
+        for value in checked.settings() {
+            assert!(value.key().is_theme());
+            assert_eq!(values[value.key() as usize], value);
+        }
+        assert_eq!(checked.panel_height, panel);
         let mut bytes = [0; 2048];
         let n = theme::export(id, &values, &mut bytes).unwrap();
         assert_eq!(theme::check(id, &bytes[..n]).1, Some(values));

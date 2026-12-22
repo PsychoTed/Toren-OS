@@ -5,6 +5,7 @@
 use core::fmt;
 use libtoren::{Deadline, Endpoint, Error, Message, wire::Packet};
 
+pub mod reader;
 mod theme_file;
 pub use theme_file::*;
 mod pins;

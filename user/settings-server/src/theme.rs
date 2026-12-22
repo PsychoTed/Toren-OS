@@ -65,7 +65,12 @@ fn integer(text: &str) -> Option<i64> {
     text.parse().ok()
 }
 
-fn parse(id: ThemeId, bytes: &[u8], report: &mut ThemeReport) -> Option<Values> {
+fn parse(
+    id: ThemeId,
+    bytes: &[u8],
+    report: &mut ThemeReport,
+    panel: &mut Option<u8>,
+) -> Option<Values> {
     if bytes.len() > MAX_FILE {
         return None;
     }
@@ -138,6 +143,7 @@ fn parse(id: ThemeId, bytes: &[u8], report: &mut ThemeReport) -> Option<Values> 
                 "panel_height" => {
                     let n = integer(raw)?;
                     let height = n.clamp(24, 64);
+                    *panel = Some(height as u8);
                     if n != height {
                         report.clamped[2] = Some(height as u8);
                     }
@@ -190,8 +196,17 @@ fn parse(id: ThemeId, bytes: &[u8], report: &mut ThemeReport) -> Option<Values> 
 }
 
 pub fn check(id: ThemeId, bytes: &[u8]) -> (ThemeReport, Option<Values>) {
+    check_with_panel(id, bytes, &mut None)
+}
+
+pub fn check_with_panel(
+    id: ThemeId,
+    bytes: &[u8],
+    panel: &mut Option<u8>,
+) -> (ThemeReport, Option<Values>) {
+    *panel = None;
     let mut report = ThemeReport::new(ThemeResult::Invalid);
-    let Some(v) = parse(id, bytes, &mut report) else {
+    let Some(v) = parse(id, bytes, &mut report, panel) else {
         return (report, None);
     };
     report.result = match Appearance::diagnose(&v, &mut report.failed) {

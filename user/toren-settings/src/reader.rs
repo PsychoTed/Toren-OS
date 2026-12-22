@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Fixed response from the isolated reader. No strings, key IDs or pointers.
+use super::{Appearance, Key, Values, defaults};
+
+pub const SIZE: usize = 80;
+const MAGIC: &[u8; 4] = b"THM1";
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Candidate {
+    values: Values,
+    pub panel_height: Option<u8>,
+}
+
+impl Candidate {
+    /// Never expose defaults for unrelated preferences to a future writer.
+    pub fn settings(&self) -> impl Iterator<Item = super::Value> + '_ {
+        keys().map(|k| self.values[k as usize])
+    }
+}
+
+fn keys() -> impl Iterator<Item = Key> {
+    Key::ALL.into_iter().filter(|k| k.is_theme())
+}
+
+pub fn encode(values: &Values, height: Option<u8>) -> [u8; SIZE] {
+    let mut bytes = [0; SIZE];
+    bytes[..4].copy_from_slice(MAGIC);
+    bytes[4] = height.unwrap_or(0);
+    for (slot, k) in bytes[8..].as_chunks_mut::<4>().0.iter_mut().zip(keys()) {
+        slot.copy_from_slice(&values[k as usize].raw().to_le_bytes());
+    }
+    bytes
+}
+
+/// Decode only a private copy taken after a successful exit. Never trust a
+/// child's validity flag or let it choose a setting outside this schema.
+pub fn validate(bytes: &[u8]) -> Option<Candidate> {
+    if bytes.len() != SIZE || &bytes[..4] != MAGIC || bytes[5..8] != [0; 3] {
+        return None;
+    }
+    let panel_height = match bytes[4] {
+        0 => None,
+        h @ 24..=64 => Some(h),
+        _ => return None,
+    };
+    let mut values = defaults();
+    let mut words = bytes[8..].as_chunks::<4>().0.iter();
+    for key in keys() {
+        let n = u32::from_le_bytes(*words.next()?);
+        values[key as usize] = key.value(n)?;
+    }
+    if words.next().is_some() {
+        return None;
+    }
+    Appearance::resolve(&values).ok()?;
+    Some(Candidate {
+        values,
+        panel_height,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_forged_records() {
+        let good = encode(&defaults(), Some(24));
+        assert_eq!(validate(&good).unwrap().values, defaults());
+        for len in 0..SIZE {
+            assert!(validate(&good[..len]).is_none());
+        }
+        for (i, n) in [(0, 0), (4, 23), (4, 65), (5, 1)] {
+            let mut bad = good;
+            bad[i] = n;
+            assert!(validate(&bad).is_none());
+        }
+        for (i, _) in keys().enumerate() {
+            let mut bad = good;
+            bad[8 + 4 * i..12 + 4 * i].fill(255);
+            assert!(validate(&bad).is_none());
+        }
+        for (k, text) in [
+            (Key::OverrideAccent, "#56C8E8"),
+            (Key::OverrideText, "#10141C"),
+            (Key::GlassTint, "#56C8E8"),
+        ] {
+            let mut values = defaults();
+            values[k as usize] = k.parse(text).unwrap();
+            assert!(validate(&encode(&values, Some(64))).is_none());
+        }
+    }
+}

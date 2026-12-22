@@ -1796,6 +1796,10 @@ def check_guest(args, idle, monitor, input_failure):
                         return True
                     continue
                 if args.test_settings:
+                    if args.test_settings == "reader":
+                        if b"toren:/>" in transcript or b"panic" in transcript:
+                            return b"theme-reader: isolation checks passed" in transcript
+                        continue
                     if theme_steps:
                         command, expected = theme_steps[0]
                         if theme_start is None:
@@ -2203,7 +2207,7 @@ if __name__ == "__main__":
     parser.add_argument("--theme-screenshots", help="with --test-settings save or --test-glass: capture comparison PNGs")
     parser.add_argument("--screenshot", help="with --test-scale: save a PNG here")
     mode.add_argument("--test-settings", choices=(
-        "save", "persisted", "corrupt", "clock-save", "clock-persisted",
+        "reader", "save", "persisted", "corrupt", "clock-save", "clock-persisted",
         "apps-save", "apps-persisted", "layout-seed", "layout-clamped"))
     parser.add_argument("--settings-disk")
     mode.add_argument("--test-power-action", choices=("apps-restart", "sak-off"))

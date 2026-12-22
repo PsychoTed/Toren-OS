@@ -60,6 +60,8 @@ mod target {
     mod clock;
     mod info;
     mod launch;
+    #[cfg(feature = "test-theme-reader")]
+    mod reader_test;
     mod settings;
 
     libtoren::entry!(run);
@@ -483,6 +485,8 @@ mod target {
     }
 
     fn run(startup: Startup<'_>) -> u32 {
+        #[cfg(feature = "test-theme-reader")]
+        reader_test::run(&startup);
         let Some(console) = startup.capability("console") else {
             let _ = libtoren::debug_write("shell: FAIL no console capability\n");
             return 1;

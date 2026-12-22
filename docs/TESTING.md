@@ -318,8 +318,17 @@ The format (`tfs/tests/format.rs`, see [TFS_FORMAT.md](TFS_FORMAT.md)):
 **Theme snapshots.** In `user/settings-server/fuzz`, run
 `cargo +nightly fuzz run theme seeds -- -max_total_time=60 -max_len=65537`.
 The user workflow mutates a complete theme and a numeric boundary case.
-Every accepted input must retain the same settings after export and reparse.
+The isolated reader, private snapshots and fuzz target compile the same parser.
+Every accepted input must survive independent binary validation and retain
+the same settings after export and reparse.
 The extra byte above 64 KiB exercises length rejection.
+
+For the isolated reader, build the ISO with
+`USER_FEATURES=shell/test-theme-reader,theme-reader/test-reader` and run
+`user/check-gui-control.py` with `--test-settings reader --settings-disk`
+and a fresh 64 MiB disk. The shell checks the settings revision across a
+panic and a timeout after valid output, a forged height, invalid contrast,
+the size boundary and a successful read. Fault injection is test-only.
 
 **Fuzzing** (`tfs/fuzz/`, cargo-fuzz and libFuzzer, requires nightly). A separate package with its own
 lockfile, so that the library itself only needs stable Rust. Nine targets:
