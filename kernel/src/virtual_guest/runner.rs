@@ -592,7 +592,12 @@ fn run_probe(guest: &mut X86Vcpu<Host>, probe: Probe) -> X86VcpuResult {
     /// The default memory type of the whole CPU (MTRR): never the guest's.
     const HOST_MSR: usize = 0x2ff;
     if matches!(probe, Probe::Timer) {
-        return run_timer(guest);
+        let result = run_timer(guest);
+        if result.is_err() {
+            // Real hardware is tested by hand: say everything at once.
+            crate::test::line(format_args!("virtual_guest guest_timer state {guest:?}"));
+        }
+        return result;
     }
     let mut xsetbv_denied = false;
     let mut msr_writes = 0;

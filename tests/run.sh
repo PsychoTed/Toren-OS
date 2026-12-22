@@ -1342,7 +1342,7 @@ awk '$1 ~ /^timer-/ || $1 == "parked-bios-smp20"' <<< "$selected" | xargs -r -P 
 
 fail=0
 echo
-echo "Test cases:"
+echo "Test cases ($(git describe --always --dirty 2>/dev/null || echo "no commit")):"
 while read -r name _; do
     IFS='|' read -r n verdict secs note < "$OUT/$name.result"
     printf '  %-24s %-28s %3s s%s\n' "$n" "$verdict" "$secs" "${note:+  [$note]}"
