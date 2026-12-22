@@ -5,7 +5,7 @@
 
 use crate::file_calls::fill;
 use crate::layout::{self, bytes, words};
-use crate::memory::{Access, CHUNK, Place};
+use crate::memory::{Access, CHUNK, Place, SharedFile};
 use crate::{Clock, Errno, Host, Process, Protection};
 use linux_raw_sys::{general as raw, prctl};
 
@@ -118,7 +118,6 @@ impl Process {
         offset: u64,
     ) -> Reply {
         let flags = int(flags);
-        // Private and shared are the same as long as no other process shares the memory.
         if !matches!(
             flags & raw::MAP_TYPE,
             raw::MAP_PRIVATE | raw::MAP_SHARED | raw::MAP_SHARED_VALIDATE
@@ -131,12 +130,7 @@ impl Process {
         let file = if flags & raw::MAP_ANONYMOUS != 0 {
             None
         } else {
-            let node = self.mapped_file(fd)?;
-            // Changes would have to reach the file.
-            if flags & raw::MAP_TYPE != raw::MAP_PRIVATE && access.writable() {
-                return Err(Errno::ENODEV);
-            }
-            Some(node)
+            Some(self.mapped_file(fd)?)
         };
         let place = if flags & raw::MAP_FIXED_NOREPLACE != 0 {
             Place::Free(addr)
@@ -145,9 +139,32 @@ impl Process {
         } else {
             Place::Any(addr)
         };
-        let Some(node) = file else {
+        // Anonymous memory is private also when it should be shared: a child gets a copy.
+        let Some((node, writable)) = file else {
             return self.memory.map(host, place, len, access);
         };
+        if flags & raw::MAP_TYPE != raw::MAP_PRIVATE {
+            if access.writable() && !writable {
+                return Err(Errno::EACCES);
+            }
+            let file = SharedFile {
+                node,
+                offset,
+                writable,
+            };
+            let shared = match access.only() {
+                Some(prot) if prot != Protection::ReadExecute => {
+                    self.memory.map_file(host, place, len, prot, file)
+                }
+                _ => Err(Errno::ENOSYS),
+            };
+            match shared {
+                // A copy is as good for a program that only reads a file that nobody changes.
+                Err(Errno::ENOSYS) if !access.writable() => {}
+                Err(Errno::ENOSYS) => return Err(Errno::ENODEV),
+                result => return result,
+            }
+        }
         let start = self.memory.map(host, place, len, Protection::ReadWrite)?;
         let filled = fill(host, node, offset, start, len).map_err(Errno::from);
         let done = filled.and_then(|()| self.memory.protect(host, start, len, access));

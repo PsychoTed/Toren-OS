@@ -4,7 +4,10 @@
 //! the work of services; here it is one lock.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::fs::File;
 use std::io::{Cursor, Read};
+use std::os::fd::FromRawFd;
+use std::os::unix::fs::FileExt;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -32,6 +35,8 @@ struct Member {
 
 pub struct State {
     pub tree: Tree,
+    /// The bytes of files that a program has mapped to share them. The tree knows only their size.
+    pages: BTreeMap<Node, Arc<File>>,
     pub pipes: PipeTable,
     pub input: Cursor<Vec<u8>>,
     pub output: Vec<u8>,
@@ -59,6 +64,55 @@ pub struct Shared {
 }
 
 impl State {
+    fn read_file(&mut self, file: Node, offset: u64, buf: &mut [u8]) -> Result<usize, HostError> {
+        match self.pages.get(&file) {
+            Some(pages) => pages.read_at(buf, offset).map_err(|_| HostError::Io),
+            None => self.tree.read_file(file, offset, buf),
+        }
+    }
+
+    fn write_file(&mut self, file: Node, offset: u64, data: &[u8]) -> Result<usize, HostError> {
+        let n = self.tree.write_file(file, offset, data)?;
+        if let Some(pages) = self.pages.get(&file) {
+            pages
+                .write_all_at(&data[..n], offset)
+                .map_err(|_| HostError::Io)?;
+        }
+        Ok(n)
+    }
+
+    fn set_size(&mut self, file: Node, size: u64) -> Result<(), HostError> {
+        self.tree.set_size(file, size)?;
+        match self.pages.get(&file) {
+            Some(pages) => pages.set_len(size).map_err(|_| HostError::Io),
+            None => Ok(()),
+        }
+    }
+
+    /// The number of a file that is gone can be used again.
+    fn forget_pages(&mut self) {
+        self.pages.retain(|node, _| self.tree.exists(*node));
+    }
+
+    fn pages(&mut self, file: Node) -> Result<Arc<File>, HostError> {
+        if let Some(pages) = self.pages.get(&file) {
+            return Ok(pages.clone());
+        }
+        // SAFETY: the name is a string that ends with a zero, and the descriptor is new.
+        let pages = unsafe {
+            let fd = libc::memfd_create(c"toren-linux".as_ptr(), libc::MFD_CLOEXEC);
+            assert!(fd >= 0, "a file in memory");
+            File::from_raw_fd(fd)
+        };
+        let mut data = vec![0; self.tree.metadata(file)?.size as usize];
+        let n = self.tree.read_file(file, 0, &mut data)?;
+        assert_eq!(n, data.len());
+        pages.write_all_at(&data, 0).map_err(|_| HostError::Io)?;
+        let pages = Arc::new(pages);
+        self.pages.insert(file, pages.clone());
+        Ok(pages)
+    }
+
     fn add(&mut self, parent: u32, group: u32) -> u32 {
         let pid = self.next;
         self.next += 1;
@@ -162,6 +216,7 @@ impl Shared {
     pub fn new(input: &[u8], tree: Tree, user: u32) -> Shared {
         let mut state = State {
             tree,
+            pages: BTreeMap::new(),
             pipes: PipeTable::default(),
             input: Cursor::new(input.to_vec()),
             output: Vec::new(),
@@ -207,6 +262,11 @@ impl Shared {
     }
 
     /// Access for a new child of this program.
+    /// The bytes of a file, to map them.
+    pub fn pages(&self, file: Node) -> Result<Arc<File>, HostError> {
+        self.with(|state| state.pages(file))
+    }
+
     pub fn fork(&self) -> Shared {
         let pid = self.with(|state| {
             let group = state.members[&self.pid].group;
@@ -314,32 +374,91 @@ impl Files for Shared {
         self.with(|state| state.tree.locks.find(self.pid, file, lock))
     }
 
+    fn read_file(&mut self, file: Node, offset: u64, buf: &mut [u8]) -> Result<usize, HostError> {
+        self.with(|state| state.read_file(file, offset, buf))
+    }
+
+    fn write_file(&mut self, file: Node, offset: u64, data: &[u8]) -> Result<usize, HostError> {
+        self.with(|state| state.write_file(file, offset, data))
+    }
+
+    fn set_size(&mut self, file: Node, size: u64) -> Result<(), HostError> {
+        self.with(|state| state.set_size(file, size))
+    }
+
+    fn read_next(
+        &mut self,
+        open: OpenFile,
+        file: Node,
+        buf: &mut [u8],
+    ) -> Result<usize, HostError> {
+        self.with(|state| {
+            let mut at = state.tree.open_state(open);
+            let n = state.read_file(file, at.position, buf)?;
+            at.position += n as u64;
+            state.tree.set_open_state(open, at);
+            Ok(n)
+        })
+    }
+
+    fn write_next(&mut self, open: OpenFile, file: Node, data: &[u8]) -> Result<usize, HostError> {
+        self.with(|state| {
+            let mut at = state.tree.open_state(open);
+            let n = state.write_file(file, at.position, data)?;
+            at.position += n as u64;
+            state.tree.set_open_state(open, at);
+            Ok(n)
+        })
+    }
+
+    fn append(&mut self, file: Node, data: &[u8]) -> Result<(usize, u64), HostError> {
+        self.with(|state| {
+            let end = state.tree.metadata(file)?.size;
+            let n = state.write_file(file, end, data)?;
+            Ok((n, end + n as u64))
+        })
+    }
+
+    fn remove(&mut self, folder: Node, name: &[u8]) -> Result<(), HostError> {
+        self.with(|state| {
+            let result = state.tree.remove(folder, name);
+            state.forget_pages();
+            result
+        })
+    }
+
+    fn rename(&mut self, folder: Node, name: &[u8], to: Node, new: &[u8]) -> Result<(), HostError> {
+        self.with(|state| {
+            let result = state.tree.rename(folder, name, to, new);
+            state.forget_pages();
+            result
+        })
+    }
+
+    fn release(&mut self, node: Node) {
+        self.with(|state| {
+            state.tree.release(node);
+            state.forget_pages();
+        });
+    }
+
     delegate! { tree:
         fn root() -> Node;
         fn lookup(folder: Node, name: &[u8]) -> Result<Node, HostError>;
         fn metadata(node: Node) -> Result<Metadata, HostError>;
         fn list(folder: Node) -> Result<Vec<Entry>, HostError>;
-        fn read_file(file: Node, offset: u64, buf: &mut [u8]) -> Result<usize, HostError>;
-        fn write_file(file: Node, offset: u64, data: &[u8]) -> Result<usize, HostError>;
-        fn set_size(file: Node, size: u64) -> Result<(), HostError>;
         fn read_link(link: Node) -> Result<Vec<u8>, HostError>;
         fn create(folder: Node, name: &[u8], kind: Kind, permissions: u16) -> Result<Node, HostError>;
         fn create_link(folder: Node, name: &[u8], target: &[u8]) -> Result<(), HostError>;
         fn add_name(file: Node, folder: Node, name: &[u8]) -> Result<(), HostError>;
-        fn remove(folder: Node, name: &[u8]) -> Result<(), HostError>;
-        fn rename(folder: Node, name: &[u8], to: Node, new: &[u8]) -> Result<(), HostError>;
         fn set_permissions(node: Node, permissions: u16) -> Result<(), HostError>;
         fn set_modified(node: Node, time: u64) -> Result<(), HostError>;
         fn hold(node: Node);
-        fn release(node: Node);
         fn open(flags: u32) -> OpenFile;
         fn open_state(open: OpenFile) -> OpenState;
         fn set_open_state(open: OpenFile, state: OpenState);
         fn hold_open(open: OpenFile);
         fn release_open(open: OpenFile);
-        fn read_next(open: OpenFile, file: Node, buf: &mut [u8]) -> Result<usize, HostError>;
-        fn write_next(open: OpenFile, file: Node, data: &[u8]) -> Result<usize, HostError>;
-        fn append(file: Node, data: &[u8]) -> Result<(usize, u64), HostError>;
         fn sync() -> Result<(), HostError>;
         fn space() -> (u64, u64);
     }

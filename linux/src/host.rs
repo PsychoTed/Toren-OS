@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use crate::files::Open;
-use crate::{Info, Registers, Terminal};
+use crate::{Info, Registers, SharedFile, Terminal};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -484,6 +484,19 @@ pub trait Host {
         self.map(addr, len, Protection::ReadWrite)?;
         self.write_memory(at, code)?;
         self.protect(addr, len, Protection::ReadExecute)
+    }
+    /// Map pages of a file at exactly `addr`, where nothing is mapped: all programs that map them, and
+    /// all that read and write the file, see the same bytes. A host that cannot do it says
+    /// `NotSupported`. The host keeps the pages as long as they are mapped.
+    fn map_file(
+        &mut self,
+        addr: u64,
+        len: u64,
+        prot: Protection,
+        file: SharedFile,
+    ) -> Result<(), HostError> {
+        let _ = (addr, len, prot, file);
+        Err(HostError::NotSupported)
     }
     /// Remove mapped pages. The whole range is mapped.
     fn unmap(&mut self, addr: u64, len: u64) -> Result<(), HostError>;

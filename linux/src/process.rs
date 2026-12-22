@@ -423,6 +423,7 @@ impl Process {
         self.files.close_all(host);
         host.files().release(self.folder.node());
         if self.parent.is_none() {
+            self.memory.each_file(|node| host.files().release(node));
             return outcome;
         }
         self.go_back(host, registers, Some(status))

@@ -1639,10 +1639,11 @@ impl Process {
     }
 
     /// The bytes of a file for a private mapping, which starts as a copy.
-    pub(crate) fn mapped_file(&self, fd: u64) -> Result<Node, Errno> {
+    /// A file to map, and whether it is open for writing.
+    pub(crate) fn mapped_file(&self, fd: u64) -> Result<(Node, bool), Errno> {
         let open = self.files.get(fd)?;
         match open.object {
-            Object::File(node) if open.readable() => Ok(node),
+            Object::File(node) if open.readable() => Ok((node, open.writable())),
             Object::File(_) => Err(Errno::EACCES),
             _ => Err(Errno::ENODEV),
         }

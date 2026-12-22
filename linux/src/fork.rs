@@ -3,7 +3,7 @@
 //! More than one program: `fork`, `execve`, `wait4`, process groups and signals to others.
 
 use crate::calls::{Reply, int, short_name};
-use crate::memory::AddressSpace;
+use crate::memory::{AddressSpace, Mapping};
 use crate::paths::{Found, Location, allowed, resolve};
 use crate::process::{ARGUMENT_SHARE, Loadable};
 use crate::signals::{Detail, Info};
@@ -166,6 +166,7 @@ impl Process {
         }
         self.files.hold(host);
         host.files().hold(self.folder.node());
+        self.memory.each_file(|node| host.files().hold(node));
         Ok(Outcome::Fork)
     }
 
@@ -300,6 +301,7 @@ impl Process {
             Err(e) => {
                 self.files.clone().close_all(host);
                 host.files().release(self.folder.node());
+                self.memory.each_file(|node| host.files().release(node));
                 Err(cannot_fork(e))
             }
         };
@@ -420,9 +422,10 @@ impl Process {
         self.end_other_threads(host);
         let empty = AddressSpace::new(self.config.space.clone(), &self.config.reserved);
         let old = core::mem::replace(&mut self.memory, empty);
-        for (range, _) in old.mappings() {
+        for Mapping { range, .. } in old.mappings() {
             host.unmap(range.start, range.end.saturating_sub(range.start))?;
         }
+        old.each_file(|node| host.files().release(node));
         Ok(self.run(host, registers, &exec))
     }
 
