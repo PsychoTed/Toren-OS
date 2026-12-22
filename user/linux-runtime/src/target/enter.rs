@@ -6,57 +6,73 @@
 //! put them (`libtoren::syscall_redirect`). Those in the runtime's own code go to the kernel as
 //! always. The program's stack is never touched: the 128 bytes below it are in use.
 //!
-//! GS points to `Area`, and FS belongs to the program. This crate and the library are compiled
+//! GS points to the thread's `Area`, and FS belongs to the program. This crate and the library are compiled
 //! without vector registers, so those still have the program's values here. Going back needs no
 //! system call and changes all registers, as the end of a signal handler wants it: nothing after
 //! `popfq` changes the flags, and the last jump takes its address from memory.
 
-use super::Runtime;
+use super::threads::{self, FREE, LAST_CALL};
 use core::arch::{global_asm, naked_asm};
-use core::cell::UnsafeCell;
 use core::convert::Infallible;
 use core::mem::offset_of;
+use core::sync::atomic::AtomicU32;
 use libtoren::Error;
 use toren_linux::Registers;
 
-/// What `linux_entry` finds through GS.
-struct Area {
+/// What `linux_entry` finds through GS. Every thread has its own.
+pub struct Area {
     /// The program's registers while the runtime runs.
-    registers: Registers,
-    /// The end of the runtime's stack.
-    stack: u64,
-    runtime: Option<Runtime>,
+    pub registers: Registers,
+    /// The end of the runtime's stack for this thread.
+    pub stack: u64,
+    /// The address of this area.
+    pub itself: u64,
+    /// The place among the threads.
+    pub place: usize,
+    /// What a new thread starts with.
+    pub fs_base: u64,
+    pub vectors: Vectors,
 }
 
-struct Only(UnsafeCell<Area>);
+/// What `fxsave64` writes.
+#[repr(C, align(16))]
+pub struct Vectors([u8; 512]);
 
-// SAFETY: this process has one thread.
-unsafe impl Sync for Only {}
+impl Area {
+    pub const EMPTY: Area = Area {
+        registers: Registers {
+            rax: 0,
+            rbx: 0,
+            rcx: 0,
+            rdx: 0,
+            rsi: 0,
+            rdi: 0,
+            rbp: 0,
+            rsp: 0,
+            r8: 0,
+            r9: 0,
+            r10: 0,
+            r11: 0,
+            r12: 0,
+            r13: 0,
+            r14: 0,
+            r15: 0,
+            rip: 0,
+            rflags: 0,
+        },
+        stack: 0,
+        itself: 0,
+        place: 0,
+        fs_base: 0,
+        vectors: Vectors([0; 512]),
+    };
 
-static AREA: Only = Only(UnsafeCell::new(Area {
-    registers: Registers {
-        rax: 0,
-        rbx: 0,
-        rcx: 0,
-        rdx: 0,
-        rsi: 0,
-        rdi: 0,
-        rbp: 0,
-        rsp: 0,
-        r8: 0,
-        r9: 0,
-        r10: 0,
-        r11: 0,
-        r12: 0,
-        r13: 0,
-        r14: 0,
-        r15: 0,
-        rip: 0,
-        rflags: 0,
-    },
-    stack: 0,
-    runtime: None,
-}));
+    /// Keep the program's floating point and vector registers, for a new thread.
+    pub fn save_vectors(&mut self) {
+        // SAFETY: the field has the size and the alignment that the instruction wants.
+        unsafe { core::arch::asm!("fxsave64 [{}]", in(reg) &raw mut self.vectors) };
+    }
+}
 
 global_asm!(
     ".global linux_entry",
@@ -82,6 +98,7 @@ global_asm!(
     "mov gs:[{rip}], rcx",
     "mov gs:[{rflags}], r11",
     // The stack's end is aligned to 16 bytes, as `call` wants it.
+    "mov rdi, gs:[{itself}]",
     "call {answer}",
     ".global linux_resume",
     ".hidden linux_resume",
@@ -107,6 +124,7 @@ global_asm!(
     "mov rsp, gs:[{rsp}]",
     "jmp qword ptr gs:[{rip}]",
     stack = const offset_of!(Area, stack),
+    itself = const offset_of!(Area, itself),
     rax = const offset_of!(Area, registers.rax),
     rbx = const offset_of!(Area, registers.rbx),
     rcx = const offset_of!(Area, registers.rcx),
@@ -134,13 +152,12 @@ unsafe extern "C" {
     static __ehdr_start: u8;
 }
 
-extern "C" fn answer() {
-    // SAFETY: only `linux_entry` calls this, after `program` filled the area. The program does not
-    // run meanwhile, and the runtime makes no redirected calls, so there is no other reference.
-    let area = unsafe { &mut *AREA.0.get() };
-    if let Some(runtime) = &mut area.runtime {
-        runtime.syscall(&mut area.registers);
-    }
+/// # Safety
+/// Only for `linux_entry`, with the area of the thread that calls.
+unsafe extern "C" fn answer(area: *mut Area) {
+    // SAFETY: from the contract. A thread's area belongs to that thread alone while it runs.
+    let area = unsafe { &mut *area };
+    threads::syscall(area.place, &mut area.registers);
 }
 
 /// The runtime's executable segment, from the headers that the linker put at the start of the
@@ -161,17 +178,11 @@ fn own_code() -> Option<(u64, u64)> {
     Some((start as u64 + address, *size))
 }
 
-/// Start the program. Only an error comes back.
-pub fn program(runtime: Runtime, stack: u64, registers: Registers) -> Result<Infallible, Error> {
-    let area = AREA.0.get();
-    // SAFETY: the program does not run yet, so nothing else uses the area.
-    unsafe {
-        *area = Area {
-            registers,
-            stack,
-            runtime: Some(runtime),
-        };
-    }
+/// Start the program in the thread that calls. Only an error comes back.
+///
+/// # Safety
+/// `area` is ready and belongs to this thread.
+pub unsafe fn program(area: *mut Area) -> Result<Infallible, Error> {
     let (code, len) = own_code().ok_or(Error::NotSupported)?;
     // SAFETY: nothing in the runtime uses GS otherwise. `linux_entry` follows the contract of the
     // redirection, and the area is ready for it.
@@ -180,6 +191,51 @@ pub fn program(runtime: Runtime, stack: u64, registers: Registers) -> Result<Inf
         libtoren::syscall_redirect(linux_entry as *const () as u64, code, len)?;
         linux_resume()
     }
+}
+
+/// Where a new thread starts, on its own runtime stack.
+///
+/// # Safety
+/// Only for `thread_create`, with the address of the new thread's area.
+#[unsafe(naked)]
+pub unsafe extern "C" fn thread_entry(area: *mut Area) -> ! {
+    // The stack's end is aligned to 16 bytes, as `call` wants it.
+    naked_asm!("call {}", "ud2", sym started)
+}
+
+/// # Safety
+/// As for `thread_entry`.
+unsafe extern "C" fn started(area: *mut Area) -> ! {
+    // SAFETY: the area is this thread's own from its first instruction on. Nothing in the runtime
+    // uses FS or GS otherwise, nor the vector registers.
+    unsafe {
+        let fs_base = (*area).fs_base;
+        if libtoren::thread_set_base(1, area as u64).is_err()
+            || libtoren::thread_set_base(0, fs_base).is_err()
+        {
+            super::fail("a thread cannot start");
+        }
+        threads::wait_for_start();
+        core::arch::asm!("fxrstor64 [{}]", in(reg) &raw const (*area).vectors);
+        linux_resume()
+    }
+}
+
+/// End this thread, and give its area and its stack to the next one that starts.
+///
+/// # Safety
+/// `state` is that of the caller's place, and nothing of its stack or area is needed any more.
+#[unsafe(naked)]
+pub unsafe extern "C" fn leave(state: &AtomicU32) -> ! {
+    // From the first instruction on another thread can use the stack, so there is none here.
+    naked_asm!(
+        "mov dword ptr [rdi], {free}",
+        "mov eax, {exit}",
+        "syscall",
+        "ud2",
+        free = const FREE,
+        exit = const LAST_CALL,
+    )
 }
 
 /// Call `function` on another stack.

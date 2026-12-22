@@ -402,7 +402,11 @@ fn signals() {
     }
     println!("begun again {:?}", reader.join().unwrap());
 
-    // A thread that does not call the system, and only this one gets the signal.
+    thread_signals();
+}
+
+/// A thread that does not call the system, and only this one gets the signal.
+fn computing() {
     let (sender, receiver) = mpsc::channel();
     HANDLED.store(0, SeqCst);
     let busy = thread::spawn(move || {
@@ -415,7 +419,9 @@ fn signals() {
     let tid = receiver.recv().unwrap();
     println!("sent {}", call(TGKILL, [getpid(), tid, SIGUSR1, 0, 0, 0]));
     println!("handled there {}", busy.join().unwrap());
+}
 
+fn thread_signals() {
     // One for the whole program goes to the thread that does not block it.
     HANDLED.store(0, SeqCst);
     let ready = Barrier::new(2);
@@ -588,19 +594,84 @@ fn company() {
     ready.wait();
 }
 
+fn waiting() {
+    answers();
+    queues();
+    library();
+    pipes();
+    signals();
+    robust();
+}
+
+/// As many threads as Toren allows, many times: each has to find the room that another one left.
+fn again() {
+    static TOTAL: AtomicUsize = AtomicUsize::new(0);
+    for _ in 0..50 {
+        let add = || {
+            thread::yield_now();
+            TOTAL.fetch_add(1, SeqCst);
+        };
+        // Joined one by one: a scope is over before its threads have ended.
+        let threads: Vec<_> = (0..15).map(|_| thread::spawn(add)).collect();
+        threads.into_iter().for_each(|thread| thread.join().unwrap());
+    }
+    println!("threads {}", TOTAL.load(SeqCst));
+    // A new thread starts with the floating point settings of the one that made it, and changes only
+    // its own: round down, then up.
+    let set = |value: u32| {
+        // SAFETY: the way to round is changed back before anything counts on it.
+        unsafe { std::arch::asm!("ldmxcsr [{}]", in(reg) &value) };
+    };
+    let get = || {
+        let mut value = 0u32;
+        // SAFETY: room for the value.
+        unsafe { std::arch::asm!("stmxcsr [{}]", in(reg) &mut value) };
+        value & 0x6000
+    };
+    set(0x3F80);
+    let other = thread::spawn(move || {
+        let first = get();
+        set(0x5F80);
+        thread::yield_now();
+        (first, get())
+    });
+    println!("rounding {:x?} {:x}", other.join().unwrap(), get());
+    set(0x1F80);
+    // The values in the registers are each thread's own too.
+    let sums: Vec<_> = (1..=4u32)
+        .map(|i| {
+            thread::spawn(move || {
+                let mut sum = 0.0;
+                for n in 0..200_000u32 {
+                    sum += f64::from(n % 7) / f64::from(i);
+                    if n % 1000 == 0 {
+                        thread::yield_now();
+                    }
+                }
+                sum
+            })
+        })
+        .collect();
+    for sum in sums {
+        println!("sum {}", sum.join().unwrap());
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         None => {
-            answers();
-            queues();
-            library();
-            pipes();
-            signals();
-            robust();
+            waiting();
+            handle(SIGUSR1, handler, 0);
+            computing();
             children(&args[0]);
             static ONCE: OnceLock<usize> = OnceLock::new();
             println!("{}", ONCE.get_or_init(|| 3));
+        }
+        // What Toren can do: no signals to a thread that computes, and no children.
+        Some("alone") => {
+            waiting();
+            again();
         }
         Some("echo") => println!("{}", args[2]),
         // The program goes on without its first thread, and ends with the last one.

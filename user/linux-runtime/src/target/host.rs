@@ -2,16 +2,16 @@
 //! What the library needs from the system, with Toren's system calls.
 
 use super::heap::MAP_WRITE;
+use super::threads::Threads;
 use crate::files::{Disk, Service};
 use crate::pages::{Pages, State};
 use crate::protocol;
 use crate::text::Output;
 use alloc::vec::Vec;
 use core::ops::Range;
+use core::sync::atomic::{AtomicU32, Ordering};
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE};
-use libtoren::{
-    Deadline, Endpoint, Error, Message, Notification, clock_get, debug_write, file_time_ns,
-};
+use libtoren::{Deadline, Endpoint, Error, Message, clock_get, debug_write, file_time_ns};
 use linux_image::input::Input;
 use toren_linux::ram::PipeTable;
 use toren_linux::{
@@ -34,10 +34,15 @@ pub struct Toren {
     output: [Output; 2],
     /// What the user types.
     input: &'static Input,
-    /// Raised when there is new input, or the end of it.
-    wake: Notification,
-    /// When the library wants to look again ([`Host::interrupt_at`]).
+    pub threads: Threads,
+    /// The library has asked whether there is input.
+    pub asked_for_input: bool,
+    /// When the library wants to look again ([`Host::interrupt_at`]), and whether that has changed
+    /// since the threads that sleep were told.
     pub deadline: u64,
+    pub deadline_is_new: bool,
+    /// The thread lets others run when it has given the lock back.
+    pub yields: bool,
 }
 
 /// The endpoint for the program's folder. A disk can be slow, so there is no limit to the time; the user can
@@ -111,7 +116,7 @@ impl Toren {
         code: Vec<Range<u64>>,
         files: Disk<FileService>,
         input: &'static Input,
-        wake: Notification,
+        threads: Threads,
     ) -> Toren {
         Toren {
             pages: Pages::default(),
@@ -121,18 +126,12 @@ impl Toren {
             alone: Alone,
             output: Default::default(),
             input,
-            wake,
+            threads,
+            asked_for_input: false,
             deadline: u64::MAX,
+            deadline_is_new: false,
+            yields: false,
         }
-    }
-
-    /// Until there is input, or `deadline`.
-    pub fn sleep(&self, deadline: u64) {
-        let deadline = match deadline {
-            u64::MAX => Deadline::Never,
-            at => Deadline::At(at),
-        };
-        let _ = self.wake.wait(deadline);
     }
 
     /// Write what is left of the output.
@@ -161,13 +160,32 @@ impl Host for Toren {
     }
 
     fn read_memory(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), HostError> {
+        // A lock of the program, which another thread can change at this moment, is read whole.
+        if let Ok(word) = <&mut [u8; 4]>::try_from(&mut *buf)
+            && addr.is_multiple_of(4)
+        {
+            // SAFETY: as below, and aligned.
+            let value = unsafe { AtomicU32::from_ptr(addr as *mut u32) }.load(Ordering::SeqCst);
+            *word = value.to_le_bytes();
+            return Ok(());
+        }
         // SAFETY: the library checked that the program can read this, in its own map of the memory,
-        // which only this process's one thread changes. A mistake ends this process only.
+        // which nobody changes without the lock that this thread has. A mistake ends this process
+        // only. Other threads can write there meanwhile: then the program gets some mixture, as it
+        // would from Linux.
         unsafe { core::ptr::copy(addr as *const u8, buf.as_mut_ptr(), buf.len()) };
         Ok(())
     }
 
     fn write_memory(&mut self, addr: u64, data: &[u8]) -> Result<(), HostError> {
+        if let Ok(word) = <[u8; 4]>::try_from(data)
+            && addr.is_multiple_of(4)
+        {
+            // SAFETY: as below, and aligned.
+            unsafe { AtomicU32::from_ptr(addr as *mut u32) }
+                .store(u32::from_le_bytes(word), Ordering::SeqCst);
+            return Ok(());
+        }
         // SAFETY: as above, for writing. The runtime's own memory is not in the program's map.
         unsafe { core::ptr::copy(data.as_ptr(), addr as *mut u8, data.len()) };
         Ok(())
@@ -331,7 +349,10 @@ impl Host for Toren {
 
     fn is_ready(&mut self, source: Source) -> bool {
         match source {
-            Source::ConsoleInput => self.input.is_ready(),
+            Source::ConsoleInput => {
+                self.asked_for_input = true;
+                self.input.is_ready()
+            }
             Source::Child(_) => false,
             Source::Unlocked(file, lock) => {
                 toren_linux::Files::find_lock(&mut self.files, file, lock).is_none()
@@ -340,18 +361,21 @@ impl Host for Toren {
         }
     }
 
-    fn new_thread(&mut self, _: &Registers, _fs_base: u64) -> Result<u32, HostError> {
-        Err(HostError::NotSupported)
+    fn new_thread(&mut self, registers: &Registers, fs_base: u64) -> Result<u32, HostError> {
+        self.threads.start(registers, fs_base)
     }
 
+    /// Only `execve` needs it, and that ends the program on Toren, which cannot map new code yet. The
+    /// library answers none of the others' calls any more.
     fn end_other_threads(&mut self) {}
 
     fn interrupt_at(&mut self, deadline: u64) {
+        self.deadline_is_new |= deadline != self.deadline;
         self.deadline = deadline;
     }
 
     fn yield_now(&mut self) {
-        let _ = libtoren::yield_now();
+        self.yields = true;
     }
 
     fn random(&mut self, buf: &mut [u8]) -> Result<(), HostError> {
