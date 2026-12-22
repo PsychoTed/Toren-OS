@@ -36,6 +36,7 @@ mod panic;
 mod power;
 mod process;
 mod programs;
+mod ring;
 mod sched;
 mod selftest;
 mod settings;

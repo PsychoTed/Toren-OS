@@ -8,6 +8,8 @@
 //! och sidorna slås upp under rymdens lås. En felaktig pekare ger
 //! `INVALID_ARGUMENT`, aldrig ett fel i kärnan.
 
+#![deny(clippy::arithmetic_side_effects)] // DOS-229
+
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
 pub const ABI_MINOR: u64 = 42;
@@ -132,7 +134,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
             match args[0] {
                 // ABI 0.21: seconds since midnight.
                 0 => crate::arch::rtc().map_or((WOULD_BLOCK, 0), |time| {
-                    (OK, u64::from(time.hour) * 3600 + u64::from(time.minute) * 60 + u64::from(time.second))
+                    (OK, seconds_of_day(time.hour, time.minute, time.second))
                 }),
                 // ABI 0.37 (DOS-214): nanoseconds since 1970, the RTC taken as UTC.
                 1 => crate::time::unix_ns().map_or((WOULD_BLOCK, 0), |ns| (OK, ns)),
@@ -187,6 +189,12 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         SYS_IPC_BADGE => ipc_badge(args),
         _ => (NOT_SUPPORTED, 0),
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[expect(clippy::arithmetic_side_effects, reason = "u8 fields from the RTC: at most 255 * 3661, far below u64::MAX")]
+fn seconds_of_day(hour: u8, minute: u8, second: u8) -> u64 {
+    u64::from(hour) * 3600 + u64::from(minute) * 60 + u64::from(second)
 }
 
 /// Validate the bounds of a user buffer before allocating or starting the operation.
@@ -387,21 +395,22 @@ struct MsgDesc {
     cap_count: u32,
 }
 
-const MSG_DESC_SIZE: usize = 40;
+/// The descriptor's size in u32 words (`data` is the first two).
+const MSG_DESC_WORDS: usize = 10;
 
 fn read_desc(space: &crate::mm::addrspace::AddressSpace, at: u64) -> Result<MsgDesc, u64> {
-    let mut b = [0u8; MSG_DESC_SIZE];
-    space.copy_from_user(at, &mut b).map_err(|_| INVALID_ARGUMENT)?;
-    let u32_at = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+    let mut b = [[0u8; 4]; MSG_DESC_WORDS];
+    space.copy_from_user(at, b.as_flattened_mut()).map_err(|_| INVALID_ARGUMENT)?;
+    let [data_low, data_high, len, capacity, c0, c1, c2, c3, cap_count, reply_capacity] = b.map(u32::from_le_bytes);
     let d = MsgDesc {
-        data: u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
-        len: u32_at(8),
-        capacity: u32_at(12),
-        caps: [u32_at(16), u32_at(20), u32_at(24), u32_at(28)],
-        cap_count: u32_at(32),
+        data: u64::from(data_low) | (u64::from(data_high) << 32),
+        len,
+        capacity,
+        caps: [c0, c1, c2, c3],
+        cap_count,
     };
     let max = crate::ipc::MAX_DATA as u32;
-    if d.len > max || d.capacity > max || d.cap_count as usize > crate::cap::MAX_TRANSFER || u32_at(36) != 0 {
+    if d.len > max || d.capacity > max || d.cap_count as usize > crate::cap::MAX_TRANSFER || reply_capacity != 0 {
         return Err(INVALID_ARGUMENT);
     }
     Ok(d)
@@ -410,18 +419,14 @@ fn read_desc(space: &crate::mm::addrspace::AddressSpace, at: u64) -> Result<MsgD
 /// Write what arrived into the descriptor at `at` and the data buffer.
 fn write_back(space: &crate::mm::addrspace::AddressSpace, at: u64, d: &MsgDesc, data: &[u8], handles: &[u32; 4], count: usize, reply_capacity: u32) -> Result<(), u64> {
     space.copy_to_user(d.data, data).map_err(|_| INVALID_ARGUMENT)?;
-    let mut b = [0u8; 32];
-    b[0..4].copy_from_slice(&(data.len() as u32).to_le_bytes());
-    for (k, h) in handles.iter().enumerate() {
-        b[8 + 4 * k..12 + 4 * k].copy_from_slice(&h.to_le_bytes());
-    }
-    b[24..28].copy_from_slice(&(count as u32).to_le_bytes());
-    b[28..32].copy_from_slice(&reply_capacity.to_le_bytes());
+    // From `caps` to the end of the descriptor.
+    let [h0, h1, h2, h3] = *handles;
+    let tail = [h0, h1, h2, h3, count as u32, reply_capacity].map(u32::to_le_bytes);
     // `len` at 8; `capacity` (12..16) is left as the program wrote it.
     let len_at = at.checked_add(8).ok_or(INVALID_ARGUMENT)?;
     let caps_at = at.checked_add(16).ok_or(INVALID_ARGUMENT)?;
-    space.copy_to_user(len_at, &b[0..4]).map_err(|_| INVALID_ARGUMENT)?;
-    space.copy_to_user(caps_at, &b[8..32]).map_err(|_| INVALID_ARGUMENT)
+    space.copy_to_user(len_at, &(data.len() as u32).to_le_bytes()).map_err(|_| INVALID_ARGUMENT)?;
+    space.copy_to_user(caps_at, tail.as_flattened()).map_err(|_| INVALID_ARGUMENT)
 }
 
 /// The data `d` points at, copied into a fallibly allocated buffer.
@@ -657,9 +662,6 @@ fn input_read(handle: u64, buf: u64, max: u64) -> (u64, u64) {
     let Ok(max @ 1..=MAX) = usize::try_from(max) else {
         return (INVALID_ARGUMENT, 0);
     };
-    let Some(bytes) = max.checked_mul(EVENT_SIZE) else {
-        return (INVALID_ARGUMENT, 0);
-    };
     let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
     let q = match input_queue(&p, handle) {
         Ok(q) => q,
@@ -667,16 +669,16 @@ fn input_read(handle: u64, buf: u64, max: u64) -> (u64, u64) {
     };
     // Check the buffer before taking events, so none are lost to a bad
     // pointer.
-    if p.space().copy_to_user(buf, &[0u8; MAX * EVENT_SIZE][..bytes]).is_err() {
+    let mut out = [[0u8; EVENT_SIZE]; MAX];
+    if p.space().copy_to_user(buf, out[..max].as_flattened()).is_err() {
         return (INVALID_ARGUMENT, 0);
     }
     let mut events = [Event { kind: 0, code: 0, value: 0, time_ms: 0 }; MAX];
     let n = q.read(&mut events[..max]);
-    let mut out = [0u8; MAX * EVENT_SIZE];
-    for (i, e) in events[..n].iter().enumerate() {
-        out[i * EVENT_SIZE..(i + 1) * EVENT_SIZE].copy_from_slice(&e.encode());
+    for (b, e) in out.iter_mut().zip(&events[..n]) {
+        *b = e.encode();
     }
-    match p.space().copy_to_user(buf, &out[..n * EVENT_SIZE]) {
+    match p.space().copy_to_user(buf, out[..n].as_flattened()) {
         Ok(()) => (OK, n as u64),
         Err(_) => (INVALID_ARGUMENT, 0),
     }
@@ -701,13 +703,13 @@ fn input_push(handle: u64, keys: u64, count: u64) -> (u64, u64) {
         Ok(_) => return (CAP_DENIED, 0),
         Err(e) => return (crate::ipc::cap_code(e), 0),
     }
-    let mut bytes = [0u8; PUSH_MAX * 2];
-    if p.space().copy_from_user(keys, &mut bytes[..count * 2]).is_err() {
+    let mut bytes = [[0u8; 2]; PUSH_MAX];
+    if p.space().copy_from_user(keys, bytes[..count].as_flattened_mut()).is_err() {
         return (INVALID_ARGUMENT, 0);
     }
     let mut entries = [0u16; PUSH_MAX];
-    for (entry, pair) in entries.iter_mut().zip(bytes[..count * 2].chunks_exact(2)) {
-        *entry = u16::from_le_bytes([pair[0], pair[1]]);
+    for (entry, pair) in entries.iter_mut().zip(&bytes[..count]) {
+        *entry = u16::from_le_bytes(*pair);
         if !valid_key_entry(*entry) {
             return (INVALID_ARGUMENT, 0);
         }

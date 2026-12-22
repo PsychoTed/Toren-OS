@@ -288,6 +288,16 @@ The hardware test ISO runs the self-test case, the stress test and the hardware 
 PC, with every disk read-only, and ends with a PASS/FAIL summary and a machine name: see
 [HWTEST.md](HWTEST.md).
 
+## Checked arithmetic (`make kernel-lint`)
+
+The kernel modules where system calls arrive (`syscall.rs`, `arch/x86_64/user.rs`, `sysinfo.rs`,
+`launcher.rs`, `terminal.rs`, `input.rs` and the ring index in `ring.rs`) deny clippy's
+`arithmetic_side_effects` (DOS-229). Plain arithmetic that could overflow does not pass CI there: values
+from user space use `checked_*` and return an error, intended wrapping is written `wrapping_*`, and an
+exception is an `#[expect]` with its reason. `make kernel-lint` runs clippy on both kernels and the
+aarch64 skeleton; other clippy warnings are shown but do not fail. The remaining modules are tracked in
+[#640](https://github.com/PsychoTed/Toren-OS/issues/640).
+
 ## Fuzzing
 
 - All parsers of external data: ACPI tables, syscall arguments, IPC messages, TFS structures,
