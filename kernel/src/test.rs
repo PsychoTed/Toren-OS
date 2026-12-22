@@ -460,12 +460,11 @@ pub fn run() -> ! {
         "cpu nx={} smep={} smap={} umip={} rdrand={}",
         on(sec.nx), on(sec.smep), on(sec.smap), on(sec.umip), sec.hw_random
     ));
-    // Före allt annat: kärnstackar som finns efter uppstarten. BSP har fem
-    // (kärnans, tomgångstrådens och tre IST: dubbelfel, NMI, maskinkontroll),
-    // varje AP fyra (start och tre IST). En stack som läckt vid en
-    // misslyckad AP-start syns här (DOS-023).
+    // Before anything else: the kernel stacks that exist after boot, on the
+    // first core and on each of the others (`arch::BOOT_STACKS`). A stack
+    // leaked by a failed core start shows here (DOS-023).
     let boot_stacks = crate::mm::stack::count();
-    let stacks_ok = boot_stacks == 5 + 4 * (arch::smp::online_count() - 1);
+    let stacks_ok = boot_stacks == arch::BOOT_STACKS.0 + arch::BOOT_STACKS.1 * (arch::smp::online_count() - 1);
     line(format_args!("boot_stacks {} count={}", if stacks_ok { "pass" } else { "fail" }, boot_stacks));
     resources("idle");
     if case == CASE_SELFTEST || case == CASE_BOOT {

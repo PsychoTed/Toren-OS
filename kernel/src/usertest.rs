@@ -652,7 +652,7 @@ pub fn test_user_caps() -> bool {
 
 #[cfg(not(target_arch = "x86_64"))]
 pub fn test_user_caps() -> bool {
-    true
+    false
 }
 
 // ipcsrv / ipccli: a server and a client over one endpoint (handle in rdi).
@@ -815,7 +815,7 @@ pub fn test_user_ipc() -> bool {
 
 #[cfg(not(target_arch = "x86_64"))]
 pub fn test_user_ipc() -> bool {
-    true
+    false
 }
 
 // ipcbench (0.5 step 5): the client half of a round-trip measurement against
@@ -1494,59 +1494,61 @@ pub fn test_ist() -> bool {
     gates && stacks
 }
 
+// The programs above are x86-64 code. Until they are ported these tests fail on other
+// architectures (tests/aarch64-selftests.txt): a test that did not run must not pass.
 #[cfg(not(target_arch = "x86_64"))]
 pub fn test_user_mode() -> bool {
-    true
+    false
 }
 #[cfg(not(target_arch = "x86_64"))]
 pub fn test_user_preempt() -> bool {
-    true
+    false
 }
 #[cfg(not(target_arch = "x86_64"))]
 pub fn test_user_faults() -> bool {
-    true
+    false
 }
 #[cfg(not(target_arch = "x86_64"))]
 pub fn test_user_smp() -> bool {
-    true
+    false
 }
 #[cfg(not(target_arch = "x86_64"))]
 pub fn test_user_io() -> bool {
-    true
+    false
 }
 #[cfg(not(target_arch = "x86_64"))]
 pub fn test_user_mem() -> bool {
-    true
+    false
 }
 #[cfg(not(target_arch = "x86_64"))]
 pub fn test_ist() -> bool {
-    true
+    false
 }
 #[cfg(not(target_arch = "x86_64"))]
 pub fn test_user_image() -> bool {
-    true
+    false
 }
 #[cfg(not(target_arch = "x86_64"))]
 pub fn test_fsgsbase() -> bool {
-    true
+    false
 }
 #[cfg(not(target_arch = "x86_64"))]
 pub fn test_thread_exit_race() -> bool {
-    true
+    false
 }
 #[cfg(not(target_arch = "x86_64"))]
 pub fn test_debug_write_oom() -> bool {
-    true
+    false
 }
 #[cfg(not(target_arch = "x86_64"))]
 pub fn test_mem_map_table_oom() -> bool {
-    true
+    false
 }
 #[cfg(not(target_arch = "x86_64"))]
 pub fn test_user_tls() -> bool {
-    true
+    false
 }
 #[cfg(not(target_arch = "x86_64"))]
 pub fn test_personality() -> bool {
-    true
+    false
 }
