@@ -7,6 +7,7 @@ use crate::files::{CHANGEABLE, Device, Object, Open, drop_locks};
 use crate::layout::{self, Stat, bytes, words};
 use crate::memory::{CHUNK, check_user};
 use crate::paths::{Found, Location, allowed, resolve};
+use crate::sockets::Socket;
 use crate::{
     Clock, End, Entry, Errno, Files, Host, HostError, Kind, Metadata, Node, OpenFile, OpenState,
     Pipes, Process, Source, Stream,
@@ -161,12 +162,7 @@ impl Process {
             self.open_found(host, found?, flags, mode)?
         };
         let close_on_exec = flags & raw::O_CLOEXEC != 0;
-        match &file {
-            Object::File(node) => host.files().hold(*node),
-            Object::Folder(location) => host.files().hold(location.node()),
-            Object::Pipe(pipe, end) => host.pipes().hold(*pipe, *end),
-            Object::Console { .. } | Object::Device(_) => {}
-        }
+        file.hold(host);
         let open = Open::new(host, file, flags & STATUS_FLAGS);
         // There is room, as checked above.
         self.files.open(open, self.open_files(), close_on_exec)
@@ -213,6 +209,10 @@ impl Process {
                     _ => return Err(Errno::ENXIO),
                 };
                 return Ok(Object::Pipe(*pipe, end));
+            }
+            // As on Linux, these can only be passed on.
+            Object::Socket(_) | Object::Counter { .. } | Object::Epoll(_) => {
+                return Err(Errno::ENXIO);
             }
             Object::Console { .. } | Object::Device(_) => {}
         }
@@ -329,23 +329,7 @@ impl Process {
         let status = flags & raw::O_NONBLOCK;
         let read = Open::new(host, Object::Pipe(pipe, End::Read), raw::O_RDONLY | status);
         let write = Open::new(host, Object::Pipe(pipe, End::Write), raw::O_WRONLY | status);
-        let mut fds = [0; 2];
-        for (slot, open) in fds.iter_mut().zip([read, write]) {
-            // Checked above.
-            *slot = self.files.open(open, limit, close_on_exec)?;
-        }
-        let [read, write] = fds;
-        let written = self.memory.write(
-            host,
-            addr,
-            &[(read as u32).to_le_bytes(), (write as u32).to_le_bytes()].concat(),
-        );
-        if let Err(e) = written {
-            self.close(host, read)?;
-            self.close(host, write)?;
-            return Err(e);
-        }
-        Ok(0)
+        self.open_pair(host, [read, write], limit, close_on_exec, addr)
     }
 
     /// Read once. Waits for the first byte from the console or a pipe, unless `flags` has
@@ -359,11 +343,29 @@ impl Process {
         buf: &mut [u8],
     ) -> Result<usize, Errno> {
         // `readv` returns what it has.
-        let deadline = if flags & raw::O_NONBLOCK != 0 || self.call().done != 0 {
+        let call = self.call();
+        let deadline = if flags & raw::O_NONBLOCK != 0 || call.now || (call.done != 0 && !call.all)
+        {
             0
         } else {
             u64::MAX
         };
+        if let Some(pipe) = file.pipe(End::Read) {
+            return loop {
+                if self.call().peek {
+                    let n = host.pipes().peek(pipe, buf);
+                    if n != 0 {
+                        break Ok(n);
+                    }
+                }
+                if let Some(n) = host.pipes().read(pipe, buf)? {
+                    break Ok(n);
+                }
+                if !self.wait(host, &[Source::PipeReadable(pipe)], deadline)? {
+                    break Err(Errno::EAGAIN);
+                }
+            };
+        }
         let n = match file {
             Object::Console { input: true, .. } => {
                 if !self.wait(host, &[Source::ConsoleInput], deadline)? {
@@ -371,14 +373,6 @@ impl Process {
                 }
                 host.read_console(buf)?
             }
-            Object::Pipe(pipe, End::Read) => loop {
-                if let Some(n) = host.pipes().read(*pipe, buf)? {
-                    break n;
-                }
-                if !self.wait(host, &[Source::PipeReadable(*pipe)], deadline)? {
-                    return Err(Errno::EAGAIN);
-                }
-            },
             Object::Device(Device::Null) => 0,
             Object::Device(Device::Zero) => {
                 buf.fill(0);
@@ -393,7 +387,8 @@ impl Process {
                 At::Offset(offset) => host.files().read_file(*node, offset, buf)?,
             },
             Object::Folder(_) => return Err(Errno::EISDIR),
-            Object::Console { .. } | Object::Pipe(..) => return Err(Errno::EBADF),
+            // Epoll; the others are not read here.
+            _ => return Err(Errno::EINVAL),
         };
         Ok(n.min(buf.len()))
     }
@@ -407,31 +402,33 @@ impl Process {
         at: At,
         data: &[u8],
     ) -> Result<usize, Errno> {
+        if let Some(pipe) = file.pipe(End::Write) {
+            let deadline = if flags & raw::O_NONBLOCK != 0 || self.call().now {
+                0
+            } else {
+                u64::MAX
+            };
+            return loop {
+                match host.pipes().write(pipe, data) {
+                    Ok(Some(n)) => break Ok(n),
+                    Ok(None) => {}
+                    Err(e) => {
+                        if e == HostError::Broken && !self.call().quiet {
+                            self.send(raw::SIGPIPE, raw::SI_USER as i32)?;
+                        }
+                        break Err(e.into());
+                    }
+                }
+                if !self.wait(host, &[Source::PipeWritable(pipe)], deadline)? {
+                    break Err(Errno::EAGAIN);
+                }
+            };
+        }
         match file {
             Object::Console {
                 output: Some(stream),
                 ..
             } => Ok(host.write_console(*stream, data)?),
-            Object::Pipe(pipe, End::Write) => loop {
-                match host.pipes().write(*pipe, data) {
-                    Ok(Some(n)) => return Ok(n),
-                    Ok(None) => {}
-                    Err(e) => {
-                        if e == HostError::Broken {
-                            self.send(raw::SIGPIPE, raw::SI_USER as i32)?;
-                        }
-                        return Err(e.into());
-                    }
-                }
-                let deadline = if flags & raw::O_NONBLOCK != 0 {
-                    0
-                } else {
-                    u64::MAX
-                };
-                if !self.wait(host, &[Source::PipeWritable(*pipe)], deadline)? {
-                    return Err(Errno::EAGAIN);
-                }
-            },
             Object::Device(_) => Ok(data.len()),
             Object::File(node) if flags & raw::O_APPEND != 0 => {
                 let (written, end) = host.files().append(*node, data)?;
@@ -448,7 +445,8 @@ impl Process {
                 At::Next(open) => host.files().write_next(open, *node, data)?,
                 At::Offset(offset) => host.files().write_file(*node, offset, data)?,
             }),
-            Object::Console { .. } | Object::Pipe(..) | Object::Folder(_) => Err(Errno::EBADF),
+            // Epoll; the others are not written here.
+            _ => Err(Errno::EINVAL),
         }
     }
 
@@ -472,9 +470,17 @@ impl Process {
         if matches!(file, Object::Folder(_)) {
             return Err(Errno::EISDIR);
         }
+        if let Object::Counter {
+            counter,
+            one_by_one,
+        } = file
+        {
+            return self.read_counter(host, counter, one_by_one, flags, [addr, len]);
+        }
         let len = len.min(MAX_TRANSFER);
         let mut buf = Vec::new();
-        let mut done = 0u64;
+        let all = self.call().all;
+        let mut done = self.already_done(len);
         while done < len {
             let at = addr.saturating_add(done);
             let room = self
@@ -496,15 +502,25 @@ impl Process {
                     done = done.saturating_add(n as u64);
                     self.call().done = self.call().done.saturating_add(n as u64);
                     // The console gives what it has. A file gives everything up to its end.
-                    if n == 0 || matches!(file, Object::Console { .. } | Object::Pipe(..)) {
+                    let has_more = matches!(file, Object::File(_) | Object::Device(_)) || all;
+                    if n == 0 || !has_more {
                         break;
                     }
                 }
+                Err(Errno::WAIT) => return Err(Errno::WAIT),
                 Err(e) if done == 0 => return Err(e),
                 Err(_) => break,
             }
         }
         Ok(done)
+    }
+
+    /// How many of these `len` bytes were already transferred before the call had to wait.
+    fn already_done(&mut self, len: u64) -> u64 {
+        let call = self.call();
+        let done = call.skip.min(len);
+        call.skip = call.skip.saturating_sub(done);
+        done
     }
 
     /// Write from the program's memory, at `offset` or at the file's own position.
@@ -524,11 +540,12 @@ impl Process {
         let flags = host.files().open_state(shared).flags;
         let start = offset.map_or(At::Next(shared), At::Offset);
         check_user(addr, len)?;
+        if let Object::Counter { counter, .. } = file {
+            return self.write_counter(host, counter, flags, [addr, len]);
+        }
         let len = len.min(MAX_TRANSFER);
         let mut buf = Vec::new();
-        // What was written before the call had to wait.
-        let mut done = self.call().skip.min(len);
-        self.call().skip = self.call().skip.saturating_sub(done);
+        let mut done = self.already_done(len);
         while done < len {
             let at = addr.saturating_add(done);
             let part = self
@@ -571,7 +588,11 @@ impl Process {
             return Err(Errno::EINVAL);
         }
         match self.files.get(fd)?.object {
-            Object::Console { .. } | Object::Pipe(..) => Err(Errno::ESPIPE),
+            Object::Console { .. }
+            | Object::Pipe(..)
+            | Object::Socket(_)
+            | Object::Counter { .. }
+            | Object::Epoll(_) => Err(Errno::ESPIPE),
             _ => Ok(offset),
         }
     }
@@ -728,8 +749,10 @@ impl Process {
         let open = self.files.get(fd)?;
         let shared = open.shared;
         let end = match &open.object {
-            Object::Console { .. } | Object::Pipe(..) => return Err(Errno::ESPIPE),
-            Object::Device(_) => return Ok(0),
+            Object::Console { .. } | Object::Pipe(..) | Object::Socket(_) => {
+                return Err(Errno::ESPIPE);
+            }
+            Object::Device(_) | Object::Counter { .. } | Object::Epoll(_) => return Ok(0),
             Object::File(node) => host.files().metadata(*node)?.size,
             Object::Folder(_) => i64::MAX as u64,
         };
@@ -849,7 +872,9 @@ impl Process {
         }
         match self.files.get(fd)?.object {
             Object::Console { .. } => {}
-            Object::Pipe(pipe, _) if int(request) == ioctl::FIONREAD => {
+            Object::Pipe(pipe, _) | Object::Socket(Socket { receive: pipe, .. })
+                if int(request) == ioctl::FIONREAD =>
+            {
                 let bytes = host.pipes().state(pipe).bytes as u32;
                 self.memory.write(host, arg, &bytes.to_le_bytes())?;
                 return Ok(0);
@@ -934,6 +959,22 @@ impl Process {
                     ..Stat::default()
                 }
             }
+            Object::Socket(Socket { receive, .. }) => Stat {
+                dev: 4,
+                ino: receive,
+                nlink: 1,
+                mode: raw::S_IFSOCK | 0o777,
+                uid: user,
+                gid: user,
+                ..Stat::default()
+            },
+            Object::Counter { .. } | Object::Epoll(_) => Stat {
+                dev: 5,
+                ino: 1,
+                nlink: 1,
+                mode: 0o600,
+                ..Stat::default()
+            },
             Object::Device(device) => self.device_stat(device),
             Object::File(node) => self.stat_of(node, &host.files().metadata(node)?),
             Object::Folder(ref location) => {
@@ -1038,11 +1079,6 @@ impl Process {
     }
 
     /// A socket call on a descriptor, which cannot be a socket.
-    pub(crate) fn not_a_socket(&self, fd: u64) -> Reply {
-        self.files.get(fd)?;
-        Err(Errno::ENOTSOCK)
-    }
-
     pub(crate) fn access(
         &mut self,
         host: &mut impl Host,

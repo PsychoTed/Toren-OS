@@ -4,18 +4,13 @@
 //! the program; the names follow the Linux manual pages, which are the specification.
 
 use crate::file_calls::fill;
-use crate::files::Object;
 use crate::layout::{self, bytes, words};
 use crate::memory::{CHUNK, Place};
-use crate::{Clock, End, Errno, Host, Pipes, Process, Protection, Source};
-use alloc::vec::Vec;
+use crate::{Clock, Errno, Host, Process, Protection};
 use linux_raw_sys::{general as raw, prctl};
 
 pub(crate) type Reply = Result<u64, Errno>;
 
-const PIPE_BUF: usize = raw::PIPE_BUF as usize;
-const POLLFD: usize = 8;
-const NS_PER_MS: u64 = 1_000_000;
 /// `arch_prctl(2)`; not in `linux-raw-sys`.
 const ARCH_GET_FS: u32 = 0x1003;
 
@@ -101,114 +96,6 @@ impl Process {
             _ => return Err(Errno::EINVAL),
         }
         Ok(0)
-    }
-
-    pub(crate) fn poll_milliseconds(
-        &mut self,
-        host: &mut impl Host,
-        fds: u64,
-        count: u64,
-        timeout: u64,
-    ) -> Reply {
-        let wait =
-            u64::try_from(int(timeout) as i32).map_or(u64::MAX, |ms| ms.saturating_mul(NS_PER_MS));
-        let deadline = self.deadline(host, wait);
-        self.poll(host, fds, count, deadline)
-    }
-
-    pub(crate) fn ppoll(
-        &mut self,
-        host: &mut impl Host,
-        fds: u64,
-        count: u64,
-        timeout: u64,
-        [mask, mask_size]: [u64; 2],
-    ) -> Reply {
-        let wait = self.duration(host, timeout)?;
-        if mask != 0 {
-            self.wait_with_mask(host, mask, mask_size)?;
-        }
-        let deadline = self.deadline(host, wait);
-        self.poll(host, fds, count, deadline)
-    }
-
-    fn poll(&mut self, host: &mut impl Host, fds: u64, count: u64, deadline: u64) -> Reply {
-        if count > self.open_files() as u64 {
-            return Err(Errno::EINVAL);
-        }
-        let mut table = alloc::vec![0; (count as usize).saturating_mul(POLLFD)];
-        self.memory.read(host, fds, &mut table)?;
-        let sources: Vec<Source> = table
-            .as_chunks::<POLLFD>()
-            .0
-            .iter()
-            .filter_map(|entry| self.poll_source(entry))
-            .collect();
-        let mut waiting = true;
-        let ready = loop {
-            let ready = self.poll_once(host, &mut table);
-            if ready != 0 || !waiting {
-                break ready;
-            }
-            waiting = self.wait(host, &sources, deadline)?;
-        };
-        self.memory.write(host, fds, &table)?;
-        Ok(ready)
-    }
-
-    /// What to wait for on behalf of one `struct pollfd`.
-    fn poll_source(&self, entry: &[u8; POLLFD]) -> Option<Source> {
-        let [a, b, c, d, events, ..] = *entry;
-        let fd = u32::from_le_bytes([a, b, c, d]);
-        let wants = |event: u32| u32::from(events) & event != 0;
-        match self.files.get(fd.into()).ok()?.object {
-            Object::Console { input: true, .. } if wants(raw::POLLIN) => Some(Source::ConsoleInput),
-            Object::Pipe(pipe, End::Read) if wants(raw::POLLIN) => Some(Source::PipeReadable(pipe)),
-            Object::Pipe(pipe, End::Write) if wants(raw::POLLOUT) => {
-                Some(Source::PipeWritable(pipe))
-            }
-            _ => None,
-        }
-    }
-
-    /// Fill in `revents` and count the entries that have any.
-    fn poll_once(&self, host: &mut impl Host, table: &mut [u8]) -> u64 {
-        let mut ready = 0u64;
-        for entry in table.as_chunks_mut::<POLLFD>().0 {
-            let source = self.poll_source(entry);
-            let [a, b, c, d, events, _, result, result_high] = entry;
-            let fd = u32::from_le_bytes([*a, *b, *c, *d]);
-            let requested = u32::from(*events) & (raw::POLLIN | raw::POLLOUT);
-            let when = |ready: bool, event: u32| if ready { event } else { 0 };
-            let revents = match self.files.get(fd.into()) {
-                // A negative descriptor is skipped.
-                Err(_) if (fd as i32) < 0 => 0,
-                Err(_) => raw::POLLNVAL,
-                Ok(open) => match open.object {
-                    Object::Console { .. } => {
-                        let input = source.is_some_and(|source| host.is_ready(source));
-                        when(input, raw::POLLIN) | when(open.writable(), requested & raw::POLLOUT)
-                    }
-                    Object::Pipe(pipe, end) => {
-                        let state = host.pipes().state(pipe);
-                        match end {
-                            End::Read => {
-                                when(state.bytes > 0, requested & raw::POLLIN)
-                                    | when(!state.writers, raw::POLLHUP)
-                            }
-                            End::Write => {
-                                when(state.room >= PIPE_BUF, requested & raw::POLLOUT)
-                                    | when(!state.readers, raw::POLLERR)
-                            }
-                        }
-                    }
-                    _ => requested,
-                },
-            };
-            [*result, *result_high] = (revents as u16).to_le_bytes();
-            ready = ready.saturating_add(u64::from(revents != 0));
-        }
-        ready
     }
 
     #[expect(
