@@ -354,7 +354,10 @@ impl Vm {
     /// Waits until the idle guest may have something to do. The timer is as exact as the host's tick.
     fn sleep(&self, cpu: &Cpu) {
         self.stop.sleeper.store(crate::sched::current_id(), Ordering::SeqCst);
-        if !self.has_requests() && !self.stop.stopped.load(Ordering::SeqCst) && cpu.apic.pending().is_none() {
+        // The APIC has already let go of an interrupt that the CPU is to take. A guest that slept with one, because
+        // it came between a look at its work and `sti; hlt`, would never wake (DOS-252).
+        let idle = cpu.apic.pending().is_none() && !cpu.vcpu.has_pending_event();
+        if idle && !self.has_requests() && !self.stop.stopped.load(Ordering::SeqCst) {
             let until = cpu.apic.deadline().map_or(u64::MAX, |deadline| {
                 let left = deadline.saturating_sub(cpu::rdtsc()) / arch::virtual_guest_tsc_per_ms().max(1);
                 if left == 0 { 0 } else { crate::sched::deadline_after_ms(left) }
