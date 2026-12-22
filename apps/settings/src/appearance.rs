@@ -72,6 +72,10 @@ pub struct Page<L, W> {
     worker: Option<W>,
     /// A job is running. The buttons stay on, so that they keep the focus.
     busy: bool,
+    /// That job only reads the list of saved themes, which the page asked for itself.
+    listing: bool,
+    /// A press during that: done when the list is there, not lost.
+    waiting: Option<Msg>,
     saved: Vec<ThemeId>,
     picking: Picking,
     status: Status,
@@ -83,6 +87,8 @@ impl<L: Fn() -> Option<Values>, W: Worker> Page<L, W> {
             look,
             worker,
             busy: false,
+            listing: false,
+            waiting: None,
             saved: Vec::new(),
             picking: Picking::No,
             status: Status::None,
@@ -93,6 +99,7 @@ impl<L: Fn() -> Option<Values>, W: Worker> Page<L, W> {
 
     fn start(&mut self, job: Job) {
         if let Some(worker) = &mut self.worker {
+            self.listing = matches!(job, Job::List);
             worker.start(job);
             self.busy = true;
         }
@@ -217,9 +224,18 @@ impl<L: Fn() -> Option<Values>, W: Worker> App for Page<L, W> {
                     self.busy = false;
                     self.answered(answer);
                 }
+                if !self.busy
+                    && let Some(press) = self.waiting.take()
+                {
+                    return self.update(press);
+                }
             }
             Msg::Export | Msg::Import if picking => {}
-            Msg::Import | Msg::Try(_) if self.busy => {}
+            Msg::Import | Msg::Try(_) if self.busy => {
+                if self.listing {
+                    self.waiting = Some(message);
+                }
+            }
             Msg::Try(look) => {
                 self.status = Status::None;
                 self.start(Job::Try(look));
