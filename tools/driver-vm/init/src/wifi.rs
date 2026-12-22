@@ -20,7 +20,7 @@ const OURS: &str = "/run/driver-vm";
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[repr(u8)]
 enum Status {
-    /// No network asked for, or no Wi-Fi card.
+    /// The card is ready, and no network is asked for.
     Idle = 0,
     Joining = 1,
     Joined = 2,
@@ -29,6 +29,8 @@ enum Status {
     NotFound = 4,
     /// The name or the password is not one a network can have.
     BadRequest = 5,
+    /// Linux has no Wi-Fi card, or not yet.
+    NoCard = 6,
 }
 
 struct Network {
@@ -196,6 +198,13 @@ fn wifi_card() -> Option<String> {
     names.into_iter().next()
 }
 
+fn without_login() -> Status {
+    match wifi_card() {
+        Some(_) => Status::Idle,
+        None => Status::NoCard,
+    }
+}
+
 /// Returns only when the port fails.
 pub fn serve(mut port: fs::File) -> io::Error {
     let mut network: Option<Network> = None;
@@ -208,7 +217,7 @@ pub fn serve(mut port: fs::File) -> io::Error {
             println!("driver-vm: wifi: {error}");
             login = None;
             thread::sleep(Duration::from_secs(1));
-            if let Err(error) = tell(&mut port, &mut told, Status::Idle) {
+            if let Err(error) = tell(&mut port, &mut told, without_login()) {
                 return error;
             }
         }
@@ -235,14 +244,21 @@ fn step(
         .is_some_and(|login| attribute(&login.card, "ifindex").is_none())
     {
         *login = None;
-        tell(port, told, Status::Idle)?;
     }
     if let (None, Some(wanted), Some(card)) = (&login, &network, wifi_card()) {
         let started = Login::start(card)?;
         started.ask(b"ATTACH")?;
+        // A card that saves power sleeps between two packets, and answers can come late (DOS-249).
+        match started.ask(b"SET ps 0") {
+            Ok(()) => println!("driver-vm: wifi power saving off"),
+            Err(error) => println!("driver-vm: wifi power saving stays: {error}"),
+        }
         started.join(wanted)?;
         *login = Some(started);
         tell(port, told, Status::Joining)?;
+    }
+    if login.is_none() && *told != Some(Status::BadRequest) {
+        tell(port, told, without_login())?;
     }
     let mut waiting = [
         Some(port.as_raw_fd()),
@@ -274,10 +290,10 @@ fn step(
             // The next step starts the login and says so.
             return Ok(());
         }
-        let status = if leave || login.is_none() {
-            Status::Idle
-        } else {
-            Status::Joining
+        let status = match login {
+            None => without_login(),
+            Some(_) if leave => Status::Idle,
+            Some(_) => Status::Joining,
         };
         return tell(port, told, status);
     }
