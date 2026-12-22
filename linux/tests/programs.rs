@@ -950,6 +950,8 @@ fn wine() {
     let mut f = Folder::new("wine");
     f.needs(&wine);
     f.needs(&server);
+    // The server's socket and files.
+    f.system.create_folders("/tmp");
     f.needs(&modules.join("x86_64-unix/ntdll.so"));
     f.needs(Path::new("/usr/share/wine/nls"));
     // The C library opens it by name when a thread ends.
