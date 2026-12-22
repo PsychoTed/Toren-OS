@@ -54,6 +54,8 @@ mod testhook;
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
 mod virtual_guest;
 mod time;
+#[cfg(target_arch = "x86_64")]
+mod upcall;
 mod user_shell;
 #[cfg(feature = "selftest")]
 mod usertest;

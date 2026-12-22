@@ -253,6 +253,12 @@ impl AddressSpace {
         Ok(host.write_memory(addr, data)?)
     }
 
+    /// Whether the program has something at `addr`, with or without access to it.
+    pub fn is_mapped(&self, addr: u64) -> bool {
+        self.touching(&(addr..addr.saturating_add(1)))
+            .any(|(_, area)| matches!(area.usage, Use::Program(_)))
+    }
+
     /// Whether the program was promised to write and to execute at `addr`.
     pub fn is_both(&self, addr: u64) -> bool {
         self.touching(&(addr..addr.saturating_add(1)))

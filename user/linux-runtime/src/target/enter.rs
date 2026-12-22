@@ -10,19 +10,29 @@
 //! without vector registers, so those still have the program's values here. Going back needs no
 //! system call and changes all registers, as the end of a signal handler wants it: nothing after
 //! `popfq` changes the flags, and the last jump takes its address from memory.
+//!
+//! When the program faults, or another thread interrupts it, the kernel itself writes its registers to the
+//! area and sends the thread to `linux_event` (`libtoren::thread_upcall`). That never happens in the
+//! runtime's own code: an interruption waits until the jump at the end, and a fault here ends the
+//! process.
 
-use super::threads::{self, FREE, LAST_CALL};
+use super::threads::{self, Event, FREE, LAST_CALL};
 use core::arch::{global_asm, naked_asm};
 use core::convert::Infallible;
 use core::mem::offset_of;
 use core::sync::atomic::AtomicU32;
 use libtoren::Error;
-use toren_linux::{Bases, Registers};
+use toren_linux::{Bases, Exception, Registers};
 
 /// What `linux_entry` finds through GS. Every thread has its own.
+#[repr(C)]
 pub struct Area {
-    /// The program's registers while the runtime runs.
+    /// The program's registers while the runtime runs. The kernel writes them and the next three.
     pub registers: Registers,
+    /// The number of the exception, or `INTERRUPTED`.
+    pub cause: u64,
+    pub error: u64,
+    pub address: u64,
     /// The end of the runtime's stack for this thread.
     pub stack: u64,
     /// The address of this area.
@@ -60,6 +70,9 @@ impl Area {
             rip: 0,
             rflags: 0,
         },
+        cause: 0,
+        error: 0,
+        address: 0,
         stack: 0,
         itself: 0,
         place: 0,
@@ -74,7 +87,16 @@ impl Area {
     }
 }
 
+const _: () = assert!(offset_of!(Area, registers) == 0 && offset_of!(Area, address) == 20 * 8);
+
 global_asm!(
+    ".global linux_event",
+    ".hidden linux_event",
+    "linux_event:",
+    "mov rsp, gs:[{stack}]",
+    "mov rdi, gs:[{itself}]",
+    "call {event}",
+    "jmp linux_resume",
     ".global linux_entry",
     ".hidden linux_entry",
     "linux_entry:",
@@ -144,10 +166,12 @@ global_asm!(
     rip = const offset_of!(Area, registers.rip),
     rflags = const offset_of!(Area, registers.rflags),
     answer = sym answer,
+    event = sym event,
 );
 
 unsafe extern "C" {
     fn linux_entry();
+    fn linux_event();
     fn linux_resume() -> !;
     static __ehdr_start: u8;
 }
@@ -157,7 +181,34 @@ unsafe extern "C" {
 unsafe extern "C" fn answer(area: *mut Area) {
     // SAFETY: from the contract. A thread's area belongs to that thread alone while it runs.
     let area = unsafe { &mut *area };
-    threads::syscall(area.place, &mut area.registers);
+    threads::answer(area.place, &mut area.registers, Event::Syscall);
+}
+
+/// # Safety
+/// Only for `linux_event`, with the area of the thread that calls.
+unsafe extern "C" fn event(area: *mut Area) {
+    // SAFETY: as in `answer`.
+    let area = unsafe { &mut *area };
+    let event = if area.cause == libtoren::INTERRUPTED {
+        Event::Interrupt
+    } else {
+        // The processor's numbers and error codes have 32 bits.
+        Event::Fault(Exception {
+            number: area.cause as u32,
+            error: area.error as u32,
+            address: area.address,
+        })
+    };
+    threads::answer(area.place, &mut area.registers, event);
+}
+
+/// Let the kernel send this thread's faults and interruptions here. Returns the thread's number.
+///
+/// # Safety
+/// `area` is ready and belongs to this thread, and GS points to it.
+unsafe fn receive_events(area: *mut Area) -> Result<u64, Error> {
+    // SAFETY: `linux_event` follows the contract, and the area begins with what the kernel writes.
+    unsafe { libtoren::thread_upcall(linux_event as *const () as u64, area as u64) }
 }
 
 /// The runtime's executable segment, from the headers that the linker put at the start of the
@@ -189,6 +240,7 @@ pub unsafe fn program(area: *mut Area) -> Result<Infallible, Error> {
     unsafe {
         libtoren::thread_set_base(1, area as u64)?;
         libtoren::syscall_redirect(linux_entry as *const () as u64, code, len)?;
+        threads::first_starts(receive_events(area)?);
         linux_resume()
     }
 }
@@ -212,10 +264,11 @@ unsafe extern "C" fn started(area: *mut Area) -> ! {
         let fs_base = (*area).bases.fs;
         if libtoren::thread_set_base(1, area as u64).is_err()
             || libtoren::thread_set_base(0, fs_base).is_err()
+            || receive_events(area).is_err()
         {
             super::fail("a thread cannot start");
         }
-        threads::wait_for_start();
+        threads::wait_for_start((*area).place);
         core::arch::asm!("fxrstor64 [{}]", in(reg) &raw const (*area).vectors);
         linux_resume()
     }

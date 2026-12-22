@@ -21,7 +21,7 @@ pub const VEC_SPURIOUS: u8 = 0xFF;
 
 macro_rules! stub {
     ($n:literal) => {
-        concat!("irq", stringify!($n), ":\n push ", stringify!($n), "\n jmp irq_common\n")
+        concat!("irq", stringify!($n), ":\n push 0\n push ", stringify!($n), "\n jmp irq_common\n")
     };
 }
 
@@ -33,49 +33,26 @@ global_asm!(
     stub!(72), stub!(73), stub!(74), stub!(75),
     stub!(240), stub!(241), stub!(255),
     "irq_common:",
-    // Från användarläge (CS på stacken har RPL 3): byt till kärnans GS-bas.
-    // Hårdvaruavbrott kan inte komma i systemanropets fönster runt `swapgs`
-    // (avbrotten är avstängda där), så CS räcker här. `lfence` mot
-    // spekulation förbi grenen med fel GS (CVE-2019-1125).
-    "test byte ptr [rsp + 16], 3",
-    "jz 3f",
-    "swapgs",
+    // From a program: the same way in and out as its exceptions (`idt`).
+    "test byte ptr [rsp + 24], 3",
+    "jnz toren_from_user",
+    // Against speculation past the branch with the program's GS (CVE-2019-1125).
     "lfence",
-    "cmp qword ptr gs:[{kernel_cr3}], 0",
-    "je 3f",
-    // Isolated page tables (`isolation`): this is the program's root and the
-    // CPU's entry stack. Load the kernel's root and move what is on the stack
-    // to the thread's kernel stack, with no register but rsp before that.
-    "mov rsp, gs:[{kernel_cr3}]",
-    "mov cr3, rsp",
-    "mov rsp, gs:[{kernel_rsp}]",
-    "sub rsp, 48",
-    "push rax",
-    "push rcx",
-    "mov rcx, gs:[{entry_stack}]",
-    "mov rax, [rcx - 48]", "mov [rsp + 16], rax",
-    "mov rax, [rcx - 40]", "mov [rsp + 24], rax",
-    "mov rax, [rcx - 32]", "mov [rsp + 32], rax",
-    "mov rax, [rcx - 24]", "mov [rsp + 40], rax",
-    "mov rax, [rcx - 16]", "mov [rsp + 48], rax",
-    "mov rax, [rcx - 8]", "mov [rsp + 56], rax",
-    "pop rcx",
-    "pop rax",
-    "3: lfence",
     "push rax", "push rbx", "push rcx", "push rdx", "push rsi", "push rdi", "push rbp",
     "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
     "cld",
     "mov rdi, [rsp + 15*8]",
-    "mov rsi, [rsp + 17*8]",
+    "xor esi, esi",
     "mov rbp, rsp",
     "and rsp, -16",
     "call {dispatch}",
     "mov rsp, rbp",
     "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
     "pop rbp", "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rbx", "pop rax",
-    "add rsp, 8",
-    // The one way back to what was interrupted, also after a page fault
-    // (`isr14`): all registers restored, only the `iretq` frame left.
+    // The vector and the word where an exception has its error code.
+    "add rsp, 16",
+    // The one way back to what was interrupted, also from `toren_from_user`:
+    // all registers restored, only the `iretq` frame left.
     ".global toren_irq_return",
     ".hidden toren_irq_return",
     "toren_irq_return:",
@@ -112,8 +89,6 @@ global_asm!(
     verw_selector = sym super::cpu::VERW_SELECTOR,
     dispatch = sym dispatch,
     kernel_cr3 = const super::smp::PERCPU_KERNEL_CR3,
-    kernel_rsp = const super::smp::PERCPU_KERNEL_RSP,
-    entry_stack = const super::smp::PERCPU_ENTRY_STACK,
 );
 
 unsafe extern "C" {
@@ -137,8 +112,9 @@ pub fn install() {
     }
 }
 
-extern "C" fn dispatch(vector: u64, cs: u64) {
-    if cs & 3 == 3 {
+/// An interrupt, and whether it came while a program ran.
+pub(super) extern "C" fn dispatch(vector: u64, from_user: bool) {
+    if from_user {
         super::user::count_user_irq();
     }
     dispatch_acknowledged(vector as u8);
@@ -149,11 +125,6 @@ extern "C" fn dispatch(vector: u64, cs: u64) {
     let deferred = false;
     if !deferred {
         schedule_after(vector as u8);
-    }
-    // After an interrupt from userspace, exit on this kernel stack if another
-    // thread has terminated the process.
-    if cs & 3 == 3 {
-        crate::process::check_killed();
     }
 }
 

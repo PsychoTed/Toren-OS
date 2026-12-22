@@ -1,5 +1,7 @@
 //! Felhantering: Rust-panik och CPU-undantag hamnar här.
 
+#[cfg(target_arch = "x86_64")]
+use crate::process::UserFault;
 use crate::console::{CONSOLE, Color};
 use crate::{arch, cprint, println};
 
@@ -328,6 +330,16 @@ fn fault_reason(vector: u64, err: u64, addr: u64) -> FaultReason {
     }
 }
 
+/// What the exception was, when it came from a program. Before anything else can fault.
+#[cfg(target_arch = "x86_64")]
+pub fn user_fault(f: &arch::idt::Frame) -> UserFault {
+    let address = (f.vector == 14).then(|| {
+        let addr = arch::read_fault_address();
+        (addr, fault_reason(f.vector, f.error, addr).code())
+    });
+    UserFault { vector: f.vector, rip: f.rip, address }
+}
+
 /// Anropas från assembler-stubben i `arch::x86_64::idt`.
 #[cfg(target_arch = "x86_64")]
 pub extern "C" fn exception(f: &arch::idt::Frame) -> ! {
@@ -340,16 +352,12 @@ pub extern "C" fn exception(f: &arch::idt::Frame) -> ! {
     // den stacken får inte lämnas genom ett trådbyte, och felen är kärnans
     // eller hårdvarans.
     if f.cs & 3 == 3 && !matches!(f.vector, 2 | 8 | 18) {
-        let address = (f.vector == 14).then(|| {
-            let addr = arch::read_fault_address();
-            (addr, fault_reason(f.vector, f.error, addr).code())
-        });
-        crate::process::user_fault(f.vector, f.rip, address);
+        crate::process::user_fault(user_fault(f));
     }
     // A fault on the `iretq` back to ring 3 belongs to that program too
     // (DOS-204): end it with the program's own `rip`, not the kernel's.
     if let Some(rip) = arch::user::bad_user_iret(f) {
-        crate::process::user_fault(f.vector, rip, None);
+        crate::process::user_fault(UserFault { vector: f.vector, rip, address: None });
     }
     let all_stopped = enter_panic();
     let console = take_console(all_stopped);

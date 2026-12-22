@@ -14,8 +14,7 @@
 //! The program can overwrite everything here. That gains it nothing: the process has only the
 //! capabilities that the launcher gave it (ADR-0017 requirement 10).
 //!
-//! What it cannot do yet: more than one process, more than 16 threads, signals that arrive while
-//! the program computes, and code that was not in the program's file.
+//! What it cannot do yet: more than one process, more than 16 threads, and memory that processes share.
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
 

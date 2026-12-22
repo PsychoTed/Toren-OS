@@ -158,7 +158,7 @@ extern "C" fn begin(startup: u64) -> ! {
         pid: PID,
         user: USER,
         cpus: 1,
-        faults: false,
+        faults: true,
         hwcap: core::arch::x86_64::__cpuid(1).edx,
         release: "5.15.0-toren",
     };
@@ -185,12 +185,16 @@ extern "C" fn begin(startup: u64) -> ! {
 }
 
 impl Runtime {
-    /// Nobody gets the lock after this, so no other thread writes anything more.
-    fn end(&mut self, status: u32, signal: Option<u32>) -> ! {
+    /// Write what is left. Nobody gets the lock after this, so no other thread writes anything more.
+    fn finish(&mut self) {
         self.host.finish();
         for number in self.process.unsupported() {
             let _ = debug_write(&format!("linux: system call {number} is not supported\n"));
         }
+    }
+
+    fn end(&mut self, status: u32, signal: Option<u32>) -> ! {
+        self.finish();
         if let Some(signal) = signal {
             let _ = debug_write(&format!(
                 "linux: the program was ended by signal {signal}\n"

@@ -697,9 +697,11 @@ fn main() {
             static ONCE: OnceLock<usize> = OnceLock::new();
             println!("{}", ONCE.get_or_init(|| 3));
         }
-        // What Toren can do: no signals to a thread that computes, and no children.
+        // What Toren can do: no children.
         Some("alone") => {
             waiting();
+            handle(SIGUSR1, handler, 0);
+            computing();
             again();
         }
         Some("echo") => println!("{}", args[2]),

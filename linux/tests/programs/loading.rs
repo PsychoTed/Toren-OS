@@ -2,7 +2,7 @@
 
 //! Code that is not in the program's own file: libraries (when it is linked dynamically), code that it
 //! makes itself, and another program that takes its place. That one is named by the first argument,
-//! and is this program again.
+//! and is this program again. It is started while this one has other threads.
 
 #[macro_use]
 mod call;
@@ -10,6 +10,8 @@ mod call;
 use call::call;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode};
+use std::sync::{Arc, Barrier};
+use std::time::Duration;
 
 const MMAP: usize = 9;
 const MPROTECT: usize = 10;
@@ -60,6 +62,19 @@ fn main() -> ExitCode {
 
     match args.first() {
         Some(next) if next != "last" => {
+            // These end with this program: one that computes all the time, and one that sleeps.
+            let started = Arc::new(Barrier::new(3));
+            for computes in [true, false] {
+                let started = started.clone();
+                std::thread::spawn(move || {
+                    started.wait();
+                    while computes {
+                        std::hint::black_box(0);
+                    }
+                    std::thread::sleep(Duration::from_secs(1000));
+                });
+            }
+            started.wait();
             println!("the next program: {}", Command::new(next).arg("last").exec());
             ExitCode::FAILURE
         }

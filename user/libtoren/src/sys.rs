@@ -400,6 +400,37 @@ pub unsafe fn syscall_redirect(entry: u64, code: u64, length: u64) -> Result<(),
     invoke(49, [entry, code, length, 0, 0, 0]).map(|_| ())
 }
 
+/// Let the program's faults and interruptions in this thread go to `handler`, and return the thread's
+/// number (ABI 0.57). At `handler`, `rdi` is `area`. There are 21 words: rax, rbx, rcx, rdx, rsi, rdi,
+/// rbp, rsp, r8 to r15, rip and rflags of the program; then the exception's number ([`INTERRUPTED`] if
+/// there is none), its error code, and for a page fault the address. All other registers are as the
+/// program left them, also `rsp`. There is no call to go back.
+///
+/// # Safety
+/// The code at `handler` must keep to this. `area` is 8-aligned, writable as long as the thread
+/// runs, and nothing else uses it while the program runs.
+pub unsafe fn thread_upcall(handler: u64, area: u64) -> Result<u64, Error> {
+    invoke(56, [0, handler, area, 0, 0, 0])
+}
+
+/// What an area says when another thread is the cause ([`thread_interrupt`]).
+pub const INTERRUPTED: u64 = 0x100;
+
+/// Interrupt the program in thread `number` of this process at `time` ([`clock_get`]): 0 for now,
+/// `u64::MAX` for never. Replaces the time from before. While the thread is in the runtime it waits.
+pub fn thread_interrupt(number: u64, time: u64) -> Result<(), Error> {
+    invoke(56, [1, number, time, 0, 0, 0]).map(drop)
+}
+
+/// End the process with the last fault that this thread's handler got, as if it had no handler. It
+/// comes back only if there was none.
+pub fn end_with_fault() -> Error {
+    match invoke(56, [2, 0, 0, 0, 0, 0]) {
+        Err(error) => error,
+        Ok(_) => Error::NotSupported,
+    }
+}
+
 /// Map a shared memory object and return the mapped page count.
 ///
 /// # Safety

@@ -1383,6 +1383,8 @@ linux-edges edges static
 linux-lines lines pie
 linux-disk disk static
 linux-threads threads static
+linux-signals signals static
+linux-memory memory static
 linux-terminal terminal static"
     # One with this system's glibc, and the loader and the libraries that it needs.
     rm -rf "$LINUX_DISK"

@@ -39,7 +39,7 @@ The reasons are in [docs/DESIGN.md](docs/DESIGN.md).
 |✅|**No memory both writable and executable**|In the kernel and in programs. Linux programs can switch a page from one to the other|
 |🟡|**Sandboxed apps**|The apps on the image run in their own boxes. Other people's apps cannot be installed yet|
 |🟡|**Window frame drawn by the system**|An app cannot draw or hide it, and system dialogs are marked there. It does not show an app's sandbox yet|
-|🟡|**Linux programs without a Linux kernel**|They run unprivileged (ring 3) and see one folder. Only simple programs so far|
+|🟡|**Linux programs without a Linux kernel**|They run unprivileged (ring 3) and see one folder. Text-mode programs with one process so far|
 |🟡|**Drivers outside the kernel**|USB and disk drivers are ordinary programs, but those that use DMA must still be trusted|
 |🟡|**Barriers against CPU leaks**|Between programs, and against Meltdown on older Intel CPUs. Not between two threads of the same core|
 |🟡|**Post-quantum cryptography**|Disk encryption uses only 256-bit symmetric keys, which no known quantum attack breaks. Signatures and network (SLH-DSA, ML-DSA, ML-KEM) are planned|
