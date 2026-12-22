@@ -34,7 +34,6 @@ pub const TESTS: &[Test] = &[
     Test { id: "hhdm_readonly", run: test_hhdm_readonly },
     Test { id: "alias_detection", run: test_alias_detection },
     Test { id: "guard_pages", run: test_guard },
-    #[cfg(target_arch = "x86_64")]
     Test { id: "pci_mcfg", run: || crate::arch::pci::test_mcfg() && crate::arch::pci::test_scan() },
     Test { id: "timer", run: test_timer },
     #[cfg(target_arch = "x86_64")]

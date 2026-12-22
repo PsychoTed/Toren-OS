@@ -17,14 +17,16 @@ x86-64 work and is not part of the 0.5 goal.
 | User mode, system calls, address space per process | works, same ABI ([ABI.md](ABI.md)) |
 | Floating point and SIMD for programs | works |
 | Programs | all but three run: the shell, file, settings and network services, the desktop and the apps. `linux-runtime`, `vm-host` and the installer are x86-64 only |
-| Keyboard and mouse | not yet: the shell is used over the serial port, the desktop can only be looked at |
+| PCIe | works in QEMU: generic ECAM host, message interrupts through GICv2m. Not line interrupts |
+| USB with keyboard, mouse and hubs | works in QEMU, with the same driver process as on x86-64 |
+| Storage | the virtio, AHCI and NVMe driver processes pass their tests; a disk pool has not been tried |
 | Real-time clock | not yet: `date` has no reading |
-| PCIe, USB, storage | not yet |
 | Raspberry Pi 5 | never tried |
 
 ## Run and test
 
-`make run-arm` boots to the shell in a QEMU window; type in the terminal it was started from. The desktop:
+`make run-arm` boots to the shell in a QEMU window with a USB keyboard and mouse. The terminal it was started from
+is the serial port and works too. The desktop:
 `make run-arm CMDLINE_ARM="lang=en keymap=us gui-desktop"`. `make test-arm` runs the cases of `tests/aarch64.sh`
 ([TESTING.md](TESTING.md)). `make user-arm` builds the programs into `build/arm-user`. Both need `qemu-system-arm`, `qemu-efi-aarch64` and `mtools`.
 
@@ -62,10 +64,19 @@ Cortex-A76, GICv2, device tree and no ACPI.
   position-independent. `user/aarch64.ld` therefore puts their constant tables among the data that is made
   read-only after relocation. No text is relocated; `user/check-elf.py` checks that.
 
+- **PCI** is one implementation for both architectures (`kernel/src/arch/pci*.rs`). What differs is behind
+  `arch::msi` (address and number of a message interrupt) and `arch::pci_host` (where configuration space is). On
+  aarch64 the host comes from the device tree. The kernel uses it only if it is `pci-host-ecam-generic`, says
+  `dma-coherent`, and has the same addresses on both sides; otherwise it says why in the log and goes on without PCI.
+- **Meltdown.** There is no page table isolation on aarch64. `security` reports a CPU that would need it, from
+  `ID_AA64PFR0_EL1.CSV3` and Arm's list of older cores. Cortex-A76 does not.
+
 ## Next
 
-1. **PCIe** with virtio devices in QEMU.
-2. **Raspberry Pi 5**, with the monitor as the only debug output: see below.
+1. **Raspberry Pi 5**, with the monitor as the only debug output: see below.
+2. **Its PCIe and USB.** The driver process is there, but the host is not one the kernel accepts yet: it is not a
+   generic ECAM host, its DMA is not coherent (buffers need uncached mappings or cache maintenance), and a device
+   sees memory at other addresses than the CPU does.
 3. **Graphics** (V3D 7.1): a route is not chosen.
 
 ## Raspberry Pi 5: what is known

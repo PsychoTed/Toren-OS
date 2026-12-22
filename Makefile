@@ -282,14 +282,15 @@ user-arm:
 test-arm: check-arm user-arm $(LIMINE_DIR)
 	AAVMF=$(AAVMF) LIMINE_DIR=$(LIMINE_DIR) USER_DIR=$(USER_DIR_ARM) tests/aarch64.sh
 
-# Boots to the shell; type in the terminal (there is no keyboard driver yet). The desktop, to
-# look at: make run-arm CMDLINE_ARM="lang=en keymap=us gui-desktop"
+# Boots to the shell with a USB keyboard and mouse. The desktop:
+# make run-arm CMDLINE_ARM="lang=en keymap=us gui-desktop"
 IMG_ARM := build/toren-aarch64.img
 CMDLINE_ARM ?= lang=en keymap=us
 run-arm: check-arm user-arm $(LIMINE_DIR)
 	LIMINE_DIR=$(LIMINE_DIR) tools/arm-image.sh $(IMG_ARM) kernel/target/$(TARGET_ARM)/release/kernel "$(CMDLINE_ARM)" $(USER_DIR_ARM)/*
 	qemu-system-aarch64 -M virt,gic-version=2,acpi=off -cpu cortex-a76 -smp 4 -m 1G -bios $(AAVMF) \
-	    -drive file=$(IMG_ARM),format=raw,if=virtio -device ramfb -no-reboot -serial stdio
+	    -drive file=$(IMG_ARM),format=raw,if=virtio -device ramfb -no-reboot -serial stdio \
+	    -device qemu-xhci -device usb-kbd -device usb-mouse
 
 # Clippy on the kernel. Its warnings are only shown; what fails is a lint a
 # module denies itself: `arithmetic_side_effects` in the modules where system

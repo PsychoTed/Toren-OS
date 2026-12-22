@@ -55,14 +55,10 @@ pub const SYS_DISPLAY_INFO: u64 = 23;
 pub const SYS_INPUT_READ: u64 = 24;
 pub const SYS_INPUT_BIND: u64 = 25;
 pub const SYS_ENDPOINT_BIND: u64 = 26;
-#[cfg(target_arch = "x86_64")]
 pub const SYS_PCI_CONFIG_READ: u64 = 27;
 pub const SYS_PCI_MAP_MMIO: u64 = 28;
-#[cfg(target_arch = "x86_64")]
 pub const SYS_PCI_DMA_ALLOC_MAP: u64 = 29;
-#[cfg(target_arch = "x86_64")]
 pub const SYS_PCI_ENABLE_BUS_MASTER: u64 = 30;
-#[cfg(target_arch = "x86_64")]
 pub const SYS_PCI_IRQ_BIND: u64 = 31;
 pub const SYS_INPUT_PUSH: u64 = 32;
 pub const SYS_POINTER_PUSH: u64 = 33;
@@ -192,27 +188,22 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         SYS_INPUT_READ => input_read(args[0], args[1], args[2]),
         SYS_INPUT_BIND => input_bind(args[0], args[1], args[2]),
         SYS_ENDPOINT_BIND => endpoint_bind(args[0], args[1], args[2]),
-        #[cfg(target_arch = "x86_64")]
         SYS_PCI_CONFIG_READ => pci_config_read(args[0], args[1]),
-        #[cfg(target_arch = "x86_64")]
         SYS_PCI_MAP_MMIO => {
             let result = pci_map_mmio(args);
             device_step(result.0, format_args!("map BAR{} offset {:#x} length {:#x}", args[1], args[2], args[4]));
             result
         }
-        #[cfg(target_arch = "x86_64")]
         SYS_PCI_DMA_ALLOC_MAP => {
             let result = pci_dma_alloc_map(args);
             device_step(result.0, format_args!("DMA memory length {:#x}", args[2]));
             result
         }
-        #[cfg(target_arch = "x86_64")]
         SYS_PCI_ENABLE_BUS_MASTER => {
             let result = pci_enable_bus_master(args);
             device_step(result.0, format_args!("bus master on"));
             result
         }
-        #[cfg(target_arch = "x86_64")]
         SYS_PCI_IRQ_BIND => {
             let result = pci_irq_bind(args);
             device_step(result.0, format_args!("interrupt"));
@@ -338,7 +329,6 @@ fn cap_error(e: crate::cap::CapError) -> (u64, u64) {
     let code = match e {
         CapError::InvalidHandle => INVALID_HANDLE,
         CapError::Denied => CAP_DENIED,
-        #[cfg(target_arch = "x86_64")]
         CapError::Busy => WOULD_BLOCK,
         CapError::Revoked => CAP_REVOKED,
         CapError::NoMemory => NO_MEMORY,
@@ -1031,7 +1021,6 @@ fn hw_log([op, a, b, rest @ ..]: [u64; 6]) -> (u64, u64) {
 }
 
 /// What a driver asked of its device, for the hardware log.
-#[cfg(target_arch = "x86_64")]
 fn device_step(status: u64, what: core::fmt::Arguments) {
     if !crate::syslog::hardware_on() {
         return;
@@ -1041,7 +1030,6 @@ fn device_step(status: u64, what: core::fmt::Arguments) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 fn pci_config_read(handle: u64, offset: u64) -> (u64, u64) {
     use crate::cap::{Object, rights};
     let Some(process) = crate::sched::current_process() else { return (NOT_SUPPORTED, 0) };
@@ -1056,7 +1044,6 @@ fn pci_config_read(handle: u64, offset: u64) -> (u64, u64) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 fn pci_map_mmio([handle, bar, offset, addr, len, flags]: [u64; 6]) -> (u64, u64) {
     use crate::cap::{CapError, Object, rights};
     use crate::mm::addrspace::MapObjectError;
@@ -1117,7 +1104,6 @@ fn pci_map_mmio([handle, bar, offset, addr, len, flags]: [u64; 6]) -> (u64, u64)
 
 /// Allocate one assignment-scoped direct DMA buffer and map it into the
 /// caller. The device address becomes visible only after pinning.
-#[cfg(target_arch = "x86_64")]
 fn pci_dma_alloc_map([handle, addr, len, reserved0, reserved1, reserved2]: [u64; 6]) -> (u64, u64) {
     use crate::cap::{CapError, Object, rights};
     use crate::mm::addrspace::MapObjectError;
@@ -1163,7 +1149,6 @@ fn pci_dma_alloc_map([handle, addr, len, reserved0, reserved1, reserved2]: [u64;
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 fn pci_enable_bus_master([handle, a, b, c, d, e]: [u64; 6]) -> (u64, u64) {
     use crate::cap::{Object, rights};
     if a | b | c | d | e != 0 {
@@ -1181,7 +1166,6 @@ fn pci_enable_bus_master([handle, a, b, c, d, e]: [u64; 6]) -> (u64, u64) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 fn pci_irq_bind([device, notification, bits, a, b, c]: [u64; 6]) -> (u64, u64) {
     use crate::cap::{Object, rights};
     if bits == 0 || a | b | c != 0 {
