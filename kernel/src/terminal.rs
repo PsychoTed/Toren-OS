@@ -60,6 +60,13 @@ pub const KEY_DOWN: u32 = KEY_BASE + 7;
 pub const KEY_LEFT: u32 = KEY_BASE + 8;
 pub const KEY_RIGHT: u32 = KEY_BASE + 9;
 pub const KEY_CTRL_D: u32 = KEY_BASE + 10;
+pub const KEY_ESCAPE: u32 = KEY_BASE + 11;
+pub const KEY_HOME: u32 = KEY_BASE + 12;
+pub const KEY_END: u32 = KEY_BASE + 13;
+pub const KEY_INSERT: u32 = KEY_BASE + 14;
+pub const KEY_DELETE: u32 = KEY_BASE + 15;
+/// Ctrl with a letter that has no code of its own: this plus 1 for A to 26 for Z.
+pub const KEY_CTRL: u32 = KEY_BASE + 0x100;
 
 /// Keys the queue holds; more are dropped. The kernel moves a whole burst
 /// at once (a line pasted on the serial console, whose UART must be
@@ -97,6 +104,8 @@ struct Pty {
     leader: Mutex<Weak<Process>>,
     leader_gone: AtomicBool,
     host_gone: AtomicBool,
+    /// Columns in the upper half and rows in the lower; 0 until the window tells.
+    size: AtomicU64,
 }
 
 /// The object behind a `console` capability: the shell's key queue.
@@ -156,6 +165,7 @@ impl Terminal {
                 leader: Mutex::new(Weak::new()),
                 leader_gone: AtomicBool::new(false),
                 host_gone: AtomicBool::new(false),
+                size: AtomicU64::new(0),
             }),
         })
         .ok()?;
@@ -313,6 +323,27 @@ impl Terminal {
         Ok(n)
     }
 
+    /// The window's size in characters. Raises the notification for keys, so that a waiting shell looks.
+    fn pty_resize(&self, columns: u16, rows: u16) -> Result<(), u64> {
+        let Some(pty) = &self.pty else { return Err(CAP_DENIED) };
+        let size = u64::from(columns) << 32 | u64::from(rows);
+        if pty.size.swap(size, Ordering::AcqRel) != size && let Some((n, bits)) = self.binding() {
+            n.raise(bits);
+        }
+        Ok(())
+    }
+
+    /// Columns in the upper half and rows in the lower; 0 if not known.
+    fn size(&self) -> u64 {
+        match &self.pty {
+            Some(pty) => pty.size.load(Ordering::Acquire),
+            None => {
+                let (columns, rows) = CONSOLE.lock().size();
+                (columns as u64) << 32 | rows as u64
+            }
+        }
+    }
+
     /// Queue one key and raise the bound notification.
     pub fn push(&self, key: u32) {
         let raise = {
@@ -382,7 +413,11 @@ impl Terminal {
 fn valid_key(k: u32) -> bool {
     match char::from_u32(k) {
         Some(c) => !c.is_control(),
-        None => (KEY_ENTER..=KEY_CTRL_D).contains(&k),
+        // C, D and L have their own.
+        None => match k.wrapping_sub(KEY_CTRL) {
+            letter @ 1..=26 => !matches!(letter, 3 | 4 | 12),
+            _ => (KEY_ENTER..=KEY_DELETE).contains(&k),
+        },
     }
 }
 
@@ -396,6 +431,12 @@ pub fn encode(key: Key) -> Option<u32> {
         Key::CtrlC => KEY_CTRL_C,
         Key::CtrlD => KEY_CTRL_D,
         Key::CtrlL => KEY_CTRL_L,
+        Key::Ctrl(c) => KEY_CTRL.saturating_add(u32::from(c).saturating_sub(0x60)),
+        Key::Escape => KEY_ESCAPE,
+        Key::Home => KEY_HOME,
+        Key::End => KEY_END,
+        Key::Insert => KEY_INSERT,
+        Key::Delete => KEY_DELETE,
         Key::Up => KEY_UP,
         Key::Down => KEY_DOWN,
         Key::Left => KEY_LEFT,
@@ -596,6 +637,15 @@ pub fn sys_write(handle: u64, ptr: u64, len: u64) -> (u64, u64) {
     (OK, len)
 }
 
+/// `console_size(handle)`: how many characters fit, columns in the upper 32 bits of the value and rows
+/// in the lower, 0 if a window has not told yet. Needs `WRITE`.
+pub fn sys_size(handle: u64) -> (u64, u64) {
+    match terminal(handle, rights::WRITE) {
+        Ok(t) => (OK, t.size()),
+        Err(e) => (e, 0),
+    }
+}
+
 /// The startup name of a terminal window's `console-host` capability.
 pub const HOST_CAP: &str = "console-host";
 
@@ -603,6 +653,7 @@ pub const HOST_CAP: &str = "console-host";
 pub const HOST_INPUT: u64 = 1;
 pub const HOST_OUTPUT: u64 = 2;
 pub const HOST_BIND: u64 = 3;
+pub const HOST_SIZE: u64 = 4;
 
 fn host(handle: u64, need: u32) -> Result<TryArc<ConsoleHost>, u64> {
     let p = crate::sched::current_process().ok_or(INVALID_ARGUMENT)?;
@@ -621,11 +672,12 @@ fn host(handle: u64, need: u32) -> Result<TryArc<ConsoleHost>, u64> {
 /// 4096) bytes of the shell's output to buffer `a`, whole UTF-8 characters
 /// only; value = bytes, 0 if none wait. 3 bind (`READ`): raise bits `b` in
 /// notification `a` (`SEND`) when output arrives or the shell has ended,
-/// at once if so already; both 0 remove it. Input and output answer
+/// at once if so already; both 0 remove it. 4 size (`WRITE`, ABI 0.52): the
+/// window has `a` columns and `b` rows (1 to 65535). Input and output answer
 /// `PEER_DEAD` once the shell has ended (output only after it is drained).
 pub fn sys_host(handle: u64, op: u64, a: u64, b: u64) -> (u64, u64) {
-    let need = if op == HOST_INPUT { rights::WRITE } else { rights::READ };
-    if !matches!(op, HOST_INPUT | HOST_OUTPUT | HOST_BIND) {
+    let need = if matches!(op, HOST_INPUT | HOST_SIZE) { rights::WRITE } else { rights::READ };
+    if !matches!(op, HOST_INPUT | HOST_OUTPUT | HOST_BIND | HOST_SIZE) {
         return (INVALID_ARGUMENT, 0);
     }
     let h = match host(handle, need) {
@@ -647,6 +699,15 @@ pub fn sys_host(handle: u64, op: u64, a: u64, b: u64) -> (u64, u64) {
             }
             match t.host_push(&keys[..n]) {
                 Ok(n) => (OK, n as u64),
+                Err(e) => (e, 0),
+            }
+        }
+        HOST_SIZE => {
+            let (Ok(columns @ 1..), Ok(rows @ 1..)) = (u16::try_from(a), u16::try_from(b)) else {
+                return (INVALID_ARGUMENT, 0);
+            };
+            match t.pty_resize(columns, rows) {
+                Ok(()) => (OK, 0),
                 Err(e) => (e, 0),
             }
         }
@@ -698,7 +759,10 @@ pub fn sys_host(handle: u64, op: u64, a: u64, b: u64) -> (u64, u64) {
 pub fn test_pty_unit() -> bool {
     let Some((t, host)) = Terminal::create_pty() else { return false };
     let mut ok = t.is_pty() && !Terminal::create().is_some_and(|c| c.is_pty());
-    ok &= t.host_push(&[KEY_CTRL_D + 1]) == Err(INVALID_ARGUMENT);
+    for wrong in [KEY_BASE, KEY_DELETE + 1, KEY_CTRL, KEY_CTRL + 3, KEY_CTRL + 27, u32::MAX] {
+        ok &= t.host_push(&[wrong]) == Err(INVALID_ARGUMENT);
+    }
+    ok &= encode(Key::Ctrl('a')) == Some(KEY_CTRL + 1) && valid_key(KEY_CTRL + 1) && valid_key(KEY_CTRL + 26);
     ok &= t.host_push(&[0x07]) == Err(INVALID_ARGUMENT) && t.host_push(&[0xD800]) == Err(INVALID_ARGUMENT);
     ok &= t.host_push(&['a' as u32, KEY_CTRL_D]) == Ok(2) && t.pending() == 2;
     let mut keys = [0u32; 4];
@@ -728,6 +792,8 @@ pub fn test_pty_unit() -> bool {
     ok &= left == 0;
     // The screen's console has none of this.
     let screen = Terminal::create();
+    ok &= t.size() == 0 && t.pty_resize(80, 24).is_ok() && t.size() == 80 << 32 | 24;
+    ok &= screen.as_ref().is_some_and(|c| c.pty_resize(1, 1) == Err(CAP_DENIED) && c.size() != 0);
     ok &= screen.as_ref().is_some_and(|c| !c.pty_write("x") && c.pty_read(&mut out) == Err(CAP_DENIED));
     // A binding with output waiting is raised at once.
     if let Some(n) = Notification::create() {

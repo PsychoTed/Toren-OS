@@ -14,8 +14,8 @@ use crate::{
 };
 use libtoren::{
     Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, clock_get,
-    console_host_bind, console_host_input, console_host_output, flags, mem_create, rights,
-    startup::Startup,
+    console_host_bind, console_host_input, console_host_output, console_host_size, flags,
+    mem_create, rights, startup::Startup,
 };
 use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster};
 use toren_gui::{CloseDecision, WindowControl};
@@ -46,6 +46,8 @@ struct Shell {
     wake: Notification,
     keys: [u32; PENDING_KEYS],
     queued: usize,
+    /// The columns and rows that the shell's console was told.
+    told: (usize, usize),
     /// The shell has ended: close the window once its output is shown.
     ended: bool,
 }
@@ -55,6 +57,12 @@ impl Shell {
     fn drain(&mut self, screen: &mut Screen) -> Result<bool, Error> {
         let mut buf = [0u8; 1024];
         let mut any = false;
+        let size = (screen.cols, screen.rows);
+        if self.told != size {
+            // At most `MAX_COLS` and `MAX_ROWS`.
+            console_host_size(self.host, size.0 as u16, size.1 as u16)?;
+            self.told = size;
+        }
         loop {
             match console_host_output(self.host, &mut buf) {
                 Ok(0) => return Ok(any),
@@ -109,6 +117,7 @@ pub fn run(start: Startup<'_>, gui: Handle, host: Handle) -> Result<(), &'static
         wake: notify,
         keys: [0; PENDING_KEYS],
         queued: 0,
+        told: (0, 0),
         ended: false,
     };
     let mut keys = Keys::default();

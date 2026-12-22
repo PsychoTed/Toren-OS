@@ -66,6 +66,13 @@ pub enum Key {
     CtrlC,
     CtrlD,
     CtrlL,
+    /// Ctrl with another letter, `a` to `z`.
+    Ctrl(char),
+    Escape,
+    Home,
+    End,
+    Insert,
+    Delete,
     /// Console scrollback (`crate::console::scroll_key`): one page back.
     PageUp,
     /// One page forward, towards the live screen.

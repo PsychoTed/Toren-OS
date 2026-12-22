@@ -41,7 +41,7 @@
 //! one key, Enter starts the shell again, R restarts the computer, S powers
 //! it off. Its text is English, like every kernel message.
 
-use crate::cap::{Object, rights};
+use crate::cap::{Object, flags, rights};
 use crate::process::ExitStatus;
 use crate::programs::{BootModuleGrant, Grant, StartError, Target, find_any, start_module_with_boot_modules};
 use crate::terminal::{self, Terminal};
@@ -116,7 +116,7 @@ fn start_module(name: &str, terminal: &crate::mm::tryarc::TryArc<Terminal>, scri
     let info = crate::sysinfo::SystemInfoCap::create().ok_or(Error::NoMemory)?;
     let launcher = crate::launcher::LauncherCap::create().ok_or(Error::NoMemory)?;
     grants.try_reserve_exact(10).map_err(|_| Error::NoMemory)?;
-    grants.push(Grant { name: "console", object: Object::Console(terminal.clone()), rights: rights::READ | rights::WRITE, under: None, flags: 0 });
+    grants.push(Grant { name: "console", object: Object::Console(terminal.clone()), rights: rights::READ | rights::WRITE, under: None, flags: flags::TRANSFERABLE });
     grants.push(Grant { name: "spawner", object: Object::Spawner(spawner), rights: rights::SEND, under: None, flags: 0 });
     grants.push(Grant { name: crate::power::CAP, object: Object::Power(power), rights: rights::SEND, under: None, flags: 0 });
     grants.push(Grant { name: crate::sysinfo::CAP, object: Object::SystemInfo(info), rights: rights::READ, under: None, flags: 0 });
@@ -204,7 +204,7 @@ fn unlock_with(script: Option<&[&str]>) -> Option<ExitStatus> {
         println!("Unlock: out of memory");
         return None;
     };
-    let console = Grant { name: "console", object: Object::Console(t.clone()), rights: rights::READ | rights::WRITE, under: None, flags: 0 };
+    let console = Grant { name: "console", object: Object::Console(t.clone()), rights: rights::READ | rights::WRITE, under: None, flags: flags::TRANSFERABLE };
     let status = match start_module_with_boot_modules(module, "", &[console, tfs], &[]) {
         Ok(p) => {
             for line in script.unwrap_or(&[]) {

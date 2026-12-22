@@ -208,7 +208,8 @@ fn poll_serial() -> Option<Key> {
     match SER_STATE.load(Ordering::Relaxed) {
         1 => {
             SER_STATE.store(if b == b'[' { 2 } else { 0 }, Ordering::Relaxed);
-            return None;
+            // The key alone could also be the start of a sequence, so it takes two.
+            return (b == 0x1B).then_some(Key::Escape);
         }
         2 => {
             SER_STATE.store(0, Ordering::Relaxed);
@@ -217,6 +218,29 @@ fn poll_serial() -> Option<Key> {
                 b'B' => Some(Key::Down),
                 b'C' => Some(Key::Right),
                 b'D' => Some(Key::Left),
+                b'H' => Some(Key::Home),
+                b'F' => Some(Key::End),
+                b'0'..=b'9' => {
+                    SER_UTF8.store(b, Ordering::Relaxed);
+                    SER_STATE.store(4, Ordering::Relaxed);
+                    None
+                }
+                _ => None,
+            };
+        }
+        // `ESC [ digit`: up to the last character of the sequence.
+        4 => {
+            if matches!(b, b' '..=b'?') {
+                // More than one digit: none of ours.
+                SER_UTF8.store(0, Ordering::Relaxed);
+                return None;
+            }
+            SER_STATE.store(0, Ordering::Relaxed);
+            return match (b, SER_UTF8.load(Ordering::Relaxed)) {
+                (b'~', b'1' | b'7') => Some(Key::Home),
+                (b'~', b'4' | b'8') => Some(Key::End),
+                (b'~', b'2') => Some(Key::Insert),
+                (b'~', b'3') => Some(Key::Delete),
                 _ => None,
             };
         }
@@ -244,6 +268,7 @@ fn poll_serial() -> Option<Key> {
         0x03 => Some(Key::CtrlC),
         0x04 => Some(Key::CtrlD),
         0x0C => Some(Key::CtrlL),
+        0x01..=0x1A => Some(Key::Ctrl(char::from(b'a' + b - 1))),
         0x20..=0x7E => Some(Key::Char(b as char)),
         _ => None,
     }
