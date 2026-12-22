@@ -36,6 +36,7 @@ SHARD=${TEST_SHARD:-1/1}
     { echo "Invalid TEST_SHARD '$SHARD' (expected i/n)." >&2; exit 2; }
 LIST=${TEST_LIST:-0}
 VIRTUAL_GUEST=${TEST_VIRTUAL_GUEST:-0}
+VIRTUAL_GUEST_ACCEL=${TEST_GUEST_ACCEL:-kvm}
 KERNEL=kernel/target/x86_64-unknown-none/release/kernel
 KERNEL_SELFTEST=kernel/target/selftest/x86_64-unknown-none/release/kernel
 ISO_ROOT=build/iso_root
@@ -180,7 +181,16 @@ ram-sparse               uefi max     2 sparse_memory   selftest
 fi
 
 if [ "$VIRTUAL_GUEST" = 1 ]; then
-    CASES="virtual-guest bios host 1 ${TEST_GUEST_CASE:-virtual_guest} release"
+    if [ "$VIRTUAL_GUEST_ACCEL" = tcg ]; then
+        # Emulated AMD virtualization, so any machine can run it. Intel's is not emulated by QEMU.
+        CASES="
+virtual-guest              bios max,+svm,+npt 1 virtual_guest              release
+virtual-guest-extended     bios max,+svm,+npt 1 virtual_guest_extended     release
+virtual-guest-restrictions bios max,+svm,+npt 1 virtual_guest_restrictions release
+"
+    else
+        CASES="virtual-guest bios host 1 ${TEST_GUEST_CASE:-virtual_guest} release"
+    fi
     FILTER=
 fi
 
@@ -506,7 +516,7 @@ run_case_once() {
         devices+=(-object "memory-backend-ram,id=matrix-ram,size=$memory,reserve=off")
     fi
     [[ "$name" = pci-device-dmar ]] && devices+=(-device intel-iommu)
-    [ "$VIRTUAL_GUEST" = 1 ] && accelerator=(-accel kvm)
+    [ "$VIRTUAL_GUEST" = 1 ] && accelerator=(-accel "$VIRTUAL_GUEST_ACCEL")
     # Timer cases (DOS-057): guest time from the instruction count, not the
     # host clock. Under TCG the TSC, LAPIC timer, ACPI PM timer, HPET and PIT
     # otherwise all follow host time, so a host that deschedules the vCPU
@@ -1323,7 +1333,7 @@ run_case() {
 }
 
 export -f run_case_once run_case tfs_recovery_check
-export TFS_RECOVERY LINUX_PROGRAMS OUT TIMEOUT OVMF KERNEL KERNEL_SELFTEST SELFTESTS VIRTUAL_GUEST
+export TFS_RECOVERY LINUX_PROGRAMS OUT TIMEOUT OVMF KERNEL KERNEL_SELFTEST SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
 # Keep the timer and 20-vCPU parking cases away from the parallel batch.
 # DOS-192: the parking case has aborted in QEMU's host RAM code under load.
 # Keep the vCPU count and accelerator, and propagate any repeat abort.

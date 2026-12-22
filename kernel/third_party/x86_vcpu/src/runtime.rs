@@ -234,6 +234,21 @@ impl<H: X86HostOps> X86Vcpu<H> {
         dispatch_vcpu!(self, resume_xsetbv_probe)
     }
 
+    /// Answer the RDMSR or WRMSR the guest left with ([`X86VmExit::MsrRead`],
+    /// [`X86VmExit::MsrWrite`]). `value` is what a read returns, `None` for a write.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from the selected backend.
+    pub fn finish_msr_access(&mut self, value: Option<u64>) -> X86VcpuResult {
+        dispatch_vcpu!(self, finish_msr_access, value)
+    }
+
+    /// Refuse that RDMSR or WRMSR: the guest gets #GP.
+    pub fn refuse_msr_access(&mut self) {
+        dispatch_vcpu!(self, refuse_msr_access)
+    }
+
     /// Bind this vCPU to the current host CPU.
     ///
     /// # Errors

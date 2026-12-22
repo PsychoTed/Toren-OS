@@ -525,14 +525,12 @@ pub(crate) fn virtual_guest_npt_supported() -> bool {
     use core::arch::x86_64::__cpuid;
     const SVM_FEATURES: u32 = 0x8000_000a;
     const NESTED_PAGING: u32 = 1;
-    const FLUSH_BY_ASID: u32 = 1 << 6;
     if __cpuid(0x8000_0000).eax < SVM_FEATURES {
         return false;
     }
     let features = __cpuid(SVM_FEATURES);
-    // The library uses guest ASID 1 and flushes the TLB by ASID.
-    let required = NESTED_PAGING | FLUSH_BY_ASID;
-    features.ebx > 1 && features.edx & required == required
+    // The library uses guest ASID 1.
+    features.ebx > 1 && features.edx & NESTED_PAGING != 0
 }
 
 #[cfg(feature = "hypervisor")]

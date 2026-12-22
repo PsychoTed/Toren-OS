@@ -129,6 +129,9 @@ pub struct X86VcpuSetupConfig {
     pub intercepted_mmio: Vec<X86InterceptedMmioRange>,
     /// Guest RAM regions used by the VMX instruction decoder to read guest bytes.
     pub guest_memory_regions: Vec<X86GuestMemoryRegion>,
+    /// Start in 64-bit mode with paging on and this CR3, at the entry address as a virtual
+    /// address, instead of in real mode.
+    pub long_mode_cr3: Option<X86GuestPhysAddr>,
 }
 
 impl Default for X86VcpuSetupConfig {
@@ -137,6 +140,7 @@ impl Default for X86VcpuSetupConfig {
             intercepted_ports: [None; X86_MAX_INTERCEPTED_PORT_RANGES],
             intercepted_mmio: Vec::new(),
             guest_memory_regions: Vec::new(),
+            long_mode_cr3: None,
         }
     }
 }

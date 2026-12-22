@@ -99,14 +99,18 @@ pub struct MSRPm<H: X86HostOps> {
 }
 
 impl<H: X86HostOps> MSRPm<H> {
-    pub fn passthrough_all() -> X86VcpuResult<Self> {
-        Ok(Self {
-            frames: ContiguousPhysFrames::<H>::alloc_zero(2)?,
-        })
+    /// Everything leaves the guest except the MSRs it owns.
+    pub fn guest_owned() -> X86VcpuResult<Self> {
+        let mut map = Self::intercept_all()?;
+        for msr in crate::msr::GUEST_OWNED_MSRS {
+            map.set_read_intercept(msr, false);
+            map.set_write_intercept(msr, false);
+        }
+        map.set_read_intercept(crate::msr::IA32_TSC, false);
+        Ok(map)
     }
 
-    #[allow(unused)]
-    pub fn intercept_all() -> X86VcpuResult<Self> {
+    fn intercept_all() -> X86VcpuResult<Self> {
         let mut frames = ContiguousPhysFrames::<H>::alloc(2)?;
         frames.fill(0xff);
         Ok(Self { frames })
@@ -169,7 +173,7 @@ mod tests {
                 assert_eq!(iopm.phys_addr().as_usize(), 0x1000);
                 assert_eq!(MockMmHal::allocated_count(), 3);
 
-                let msrpm = TestMSRPm::passthrough_all().unwrap();
+                let msrpm = TestMSRPm::guest_owned().unwrap();
                 assert_eq!(msrpm.phys_addr().as_usize(), 0x4000);
                 assert_eq!(MockMmHal::allocated_count(), 5);
             }
@@ -186,6 +190,25 @@ mod tests {
             let byte = unsafe { core::ptr::read_volatile(iopm.frames.as_mut_ptr().add(port / 8)) };
 
             assert_ne!(byte & (1 << (port % 8)), 0);
+        });
+    }
+
+    #[test]
+    fn a_guest_reaches_only_its_own_msrs() {
+        MockMmHal::run_test(|| {
+            let map = TestMSRPm::guest_owned().unwrap();
+            // (byte offset, bit of the read intercept), as APM volume 2, 15.11 lays out the map.
+            let intercepts = |msr: usize| {
+                let base = match msr >> 16 { 0 => 0, 0xc000 => 0x800, _ => 0x1000 };
+                let byte = unsafe { map.frames.as_mut_ptr().add(base + (msr & 0x1fff) / 4).read_volatile() };
+                let pair = byte >> ((msr & 3) * 2);
+                (pair & 1 != 0, pair & 2 != 0)
+            };
+            assert_eq!(intercepts(0xc000_0082), (false, false)); // LSTAR
+            assert_eq!(intercepts(0x10), (false, true)); // TSC
+            assert_eq!(intercepts(0x2ff), (true, true)); // MTRR default type
+            assert_eq!(intercepts(0xc001_0117), (true, true)); // VM_HSAVE_PA
+            assert_eq!(intercepts(0xc000_0080), (true, true)); // EFER
         });
     }
 }
