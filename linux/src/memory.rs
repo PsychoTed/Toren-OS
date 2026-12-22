@@ -130,6 +130,29 @@ impl AddressSpace {
         at.min(end).saturating_sub(addr)
     }
 
+    /// The program's bytes from `addr` up to a zero, or `limit` bytes if none of them is zero.
+    pub fn read_text(&self, host: &mut impl Host, addr: u64, limit: u64) -> Result<Vec<u8>, Errno> {
+        let mut text = Vec::new();
+        while (text.len() as u64) < limit {
+            let at = addr.saturating_add(text.len() as u64);
+            // The text may be the last thing in mapped memory.
+            let want = limit.saturating_sub(text.len() as u64).min(256);
+            let have = self.accessible(at, want, false);
+            if have == 0 {
+                return Err(Errno::EFAULT);
+            }
+            let start = text.len();
+            text.resize(start.saturating_add(have as usize), 0);
+            let part = text.get_mut(start..).unwrap_or_default();
+            self.read(host, at, part)?;
+            if let Some(end) = part.iter().position(|b| *b == 0) {
+                text.truncate(start.saturating_add(end));
+                break;
+            }
+        }
+        Ok(text)
+    }
+
     pub fn read(&self, host: &mut impl Host, addr: u64, buf: &mut [u8]) -> Result<(), Errno> {
         if self.accessible(addr, buf.len() as u64, false) != buf.len() as u64 {
             return Err(Errno::EFAULT);

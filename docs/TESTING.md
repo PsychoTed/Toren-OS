@@ -856,6 +856,12 @@ odd or invalid calls, so every error number is compared with Linux. Property tes
 of the address space equal to what the host really mapped, over random sequences of `mmap`, `munmap`,
 `mprotect`, `mremap` and `brk`.
 
+`files` does the same as `edges` for about 200 file calls, and the test also compares the files that both
+runs leave (kind, permissions, contents). A row of about 75 BusyBox commands, each starting with what the
+one before it left, shows that ordinary tools work; BusyBox (GPL) is only run, from the package
+`busybox-static`. A property test makes random file calls with random arguments and checks that the
+library keeps its contract with the host and forgets no open file.
+
 ## Unsafe audit (K5)
 
 Target state; not built yet. `docs/UNSAFE.md` does not exist, and in the kernel only a few modules carry

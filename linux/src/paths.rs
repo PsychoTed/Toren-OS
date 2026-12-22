@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! From a path to a node: `path_resolution(7)`.
+
+use crate::{Errno, Files, Host, HostError, Kind, Metadata, Node};
+use alloc::vec::Vec;
+use linux_raw_sys::general as raw;
+
+/// Links followed in one path before `ELOOP`.
+const MAX_LINKS: u32 = 40;
+
+/// A folder, with the names that lead to it from the root. The way back (`..`) follows these
+/// names, so it is the one that was taken when the folder was opened.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Location {
+    root: Node,
+    steps: Vec<(Node, Vec<u8>)>,
+}
+
+impl Location {
+    pub fn root(root: Node) -> Location {
+        Location {
+            root,
+            steps: Vec::new(),
+        }
+    }
+
+    pub fn node(&self) -> Node {
+        self.steps.last().map_or(self.root, |(node, _)| *node)
+    }
+
+    /// The folder itself or one above it.
+    pub fn contains(&self, node: Node) -> bool {
+        self.root == node || self.steps.iter().any(|(n, _)| *n == node)
+    }
+
+    /// `node` was moved: if the way here goes through it, that part of the way is new.
+    pub fn moved(&mut self, node: Node, folder: &Location, name: &[u8]) {
+        if let Some(at) = self.steps.iter().position(|(n, _)| *n == node) {
+            let mut steps = folder.steps.clone();
+            steps.push((node, name.into()));
+            steps.extend(self.steps.drain(at..).skip(1));
+            self.steps = steps;
+        }
+    }
+
+    /// To the folder above; the root is above itself.
+    pub fn steps_up(&mut self) {
+        self.steps.pop();
+    }
+
+    fn enter(&mut self, node: Node, name: Vec<u8>) {
+        self.steps.push((node, name));
+    }
+
+    /// The absolute path, without a slash at the end except for the root.
+    pub fn path(&self) -> Vec<u8> {
+        if self.steps.is_empty() {
+            return b"/".into();
+        }
+        self.steps
+            .iter()
+            .flat_map(|(_, name)| [b"/", name.as_slice()].concat())
+            .collect()
+    }
+}
+
+/// What a path leads to.
+#[derive(Debug)]
+pub struct Found {
+    /// The folder with the last name, or the folder itself when the path ends in `.`, `..` or is
+    /// the root.
+    pub folder: Location,
+    /// The last name. Empty when the path names `folder` itself.
+    pub name: Vec<u8>,
+    /// `None` when nothing has that name.
+    pub node: Option<(Node, Metadata)>,
+    /// The path ends in a slash or a dot, so it can only mean a folder.
+    pub must_be_folder: bool,
+}
+
+impl Found {
+    /// The node, or `ENOENT`.
+    pub fn existing(&self) -> Result<(Node, Metadata), Errno> {
+        self.node.ok_or(Errno::ENOENT)
+    }
+
+    /// As a folder to look further in.
+    pub fn into_folder(self) -> Result<Location, Errno> {
+        let (node, metadata) = self.existing()?;
+        if metadata.kind != Kind::Folder {
+            return Err(Errno::ENOTDIR);
+        }
+        let mut folder = self.folder;
+        if !self.name.is_empty() {
+            folder.enter(node, self.name);
+        }
+        Ok(folder)
+    }
+
+    /// The absolute path that was found.
+    pub fn path(&self) -> Vec<u8> {
+        let mut path = self.folder.path();
+        if !self.name.is_empty() {
+            if path.len() > 1 {
+                path.push(b'/');
+            }
+            path.extend_from_slice(&self.name);
+        }
+        path
+    }
+}
+
+/// May the program do this (`R_OK`, `W_OK`, `X_OK`) to the node? The program owns all its files.
+/// User 0 is not held back by permissions, as on Linux.
+pub fn allowed(metadata: &Metadata, user: u32, wanted: u32) -> Result<(), Errno> {
+    let owner = u32::from(metadata.permissions >> 6) & 7;
+    let any_execute = metadata.permissions & 0o111 != 0 || metadata.kind == Kind::Folder;
+    let granted = match user {
+        0 if any_execute => 7,
+        0 => raw::R_OK | raw::W_OK,
+        _ => owner,
+    };
+    if wanted & !granted == 0 {
+        Ok(())
+    } else {
+        Err(Errno::EACCES)
+    }
+}
+
+/// Split into names, last first, onto `names`.
+fn push_names(names: &mut Vec<Vec<u8>>, path: &[u8]) {
+    names.extend(
+        path.rsplit(|b| *b == b'/')
+            .filter(|n| !n.is_empty())
+            .map(Vec::from),
+    );
+}
+
+fn ends_as_folder(path: &[u8]) -> bool {
+    matches!(path.rsplit(|b| *b == b'/').next(), Some(b"" | b"." | b".."))
+}
+
+/// Follow `path` from `start`. A link as the last name is followed only if `follow`.
+pub fn resolve(
+    host: &mut impl Host,
+    start: &Location,
+    path: &[u8],
+    follow: bool,
+    user: u32,
+) -> Result<Found, Errno> {
+    if path.is_empty() {
+        return Err(Errno::ENOENT);
+    }
+    let mut folder = if path.starts_with(b"/") {
+        Location::root(host.files().root())
+    } else {
+        start.clone()
+    };
+    let mut names = Vec::new();
+    push_names(&mut names, path);
+    let mut must_be_folder = ends_as_folder(path);
+    let mut links = 0u32;
+
+    while let Some(name) = names.pop() {
+        match name.as_slice() {
+            b"." => continue,
+            b".." => {
+                folder.steps_up();
+                continue;
+            }
+            _ if name.len() > raw::NAME_MAX as usize => return Err(Errno::ENAMETOOLONG),
+            _ => {}
+        }
+        allowed(&host.files().metadata(folder.node())?, user, raw::X_OK)?;
+        let last = names.is_empty();
+        let node = match host.files().lookup(folder.node(), &name) {
+            Err(HostError::NotFound) if last => {
+                return Ok(Found {
+                    folder,
+                    name,
+                    node: None,
+                    must_be_folder,
+                });
+            }
+            other => other?,
+        };
+        let metadata = host.files().metadata(node)?;
+        match metadata.kind {
+            Kind::Link if !last || follow || must_be_folder => {
+                links = links.saturating_add(1);
+                if links > MAX_LINKS {
+                    return Err(Errno::ELOOP);
+                }
+                let target = host.files().read_link(node)?;
+                if target.starts_with(b"/") {
+                    folder = Location::root(host.files().root());
+                }
+                must_be_folder |= last && ends_as_folder(&target);
+                push_names(&mut names, &target);
+            }
+            Kind::Folder if !last => folder.enter(node, name),
+            _ if !last || (must_be_folder && metadata.kind != Kind::Folder) => {
+                return Err(Errno::ENOTDIR);
+            }
+            _ => {
+                return Ok(Found {
+                    folder,
+                    name,
+                    node: Some((node, metadata)),
+                    must_be_folder,
+                });
+            }
+        }
+    }
+    let node = folder.node();
+    let metadata = host.files().metadata(node)?;
+    Ok(Found {
+        folder,
+        name: Vec::new(),
+        node: Some((node, metadata)),
+        must_be_folder: true,
+    })
+}

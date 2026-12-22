@@ -86,7 +86,8 @@ impl Stat {
             self.rdev,
             self.size,
             4096,
-            self.size.div_ceil(512),
+            // In 512-byte units, but disks give out whole blocks of 4 KiB.
+            self.size.div_ceil(4096).saturating_mul(8),
             time[0],
             time[1],
             time[0],
@@ -149,7 +150,7 @@ mod tests {
         assert_eq!(word(offset_of!(raw::stat, st_rdev)), 7);
         assert_eq!(word(offset_of!(raw::stat, st_size)), 1025);
         assert_eq!(word(offset_of!(raw::stat, st_blksize)), 4096);
-        assert_eq!(word(offset_of!(raw::stat, st_blocks)), 3);
+        assert_eq!(word(offset_of!(raw::stat, st_blocks)), 8);
         for at in [
             offset_of!(raw::stat, st_atime),
             offset_of!(raw::stat, st_mtime),

@@ -1,0 +1,1411 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! System calls about files, folders and descriptors.
+
+use crate::calls::{Reply, int};
+use crate::files::{Device, Object, Open};
+use crate::layout::{self, Stat, bytes, words};
+use crate::memory::{CHUNK, check_user};
+use crate::paths::{Found, Location, allowed, resolve};
+use crate::{Clock, Entry, Errno, Files, Host, HostError, Kind, Metadata, Node, Process, Stream};
+use alloc::vec::Vec;
+use linux_raw_sys::{general as raw, ioctl};
+
+/// The most one `read` or `write` transfers (Linux: `MAX_RW_COUNT`).
+const MAX_TRANSFER: u64 = 0x7FFF_F000;
+const MAX_VECTORS: u64 = 1024;
+/// "The current folder" as a register argument.
+const HERE: u64 = raw::AT_FDCWD as i64 as u64;
+const PERMISSIONS: u64 = 0o7777;
+const TMPFS_MAGIC: u64 = 0x0102_1994;
+/// Flags of `open` that `fcntl(F_GETFL)` shows. The others only matter while opening.
+const STATUS_FLAGS: u32 =
+    raw::O_ACCMODE | raw::O_APPEND | raw::O_NONBLOCK | raw::O_PATH | raw::O_DIRECTORY;
+/// The flags `fcntl(F_SETFL)` can change.
+const SETTABLE_FLAGS: u32 = raw::O_APPEND | raw::O_NONBLOCK;
+
+/// A file the library answers for itself, by its path.
+fn device(path: &[u8]) -> Option<Device> {
+    match path {
+        b"/dev/null" => Some(Device::Null),
+        b"/dev/zero" => Some(Device::Zero),
+        b"/dev/random" | b"/dev/urandom" => Some(Device::Random),
+        _ => None,
+    }
+}
+
+fn kind_bits(kind: Kind) -> u32 {
+    match kind {
+        Kind::File => raw::S_IFREG,
+        Kind::Folder => raw::S_IFDIR,
+        Kind::Link => raw::S_IFLNK,
+    }
+}
+
+fn directory_type(kind: Kind) -> u8 {
+    let kind = match kind {
+        Kind::File => raw::DT_REG,
+        Kind::Folder => raw::DT_DIR,
+        Kind::Link => raw::DT_LNK,
+    };
+    kind as u8
+}
+
+impl Process {
+    /// A path argument: at most 4,095 bytes and a zero.
+    fn path(&self, host: &mut impl Host, addr: u64) -> Result<Vec<u8>, Errno> {
+        let path = self
+            .memory
+            .read_text(host, addr, u64::from(raw::PATH_MAX))?;
+        if path.len() == raw::PATH_MAX as usize {
+            return Err(Errno::ENAMETOOLONG);
+        }
+        Ok(path)
+    }
+
+    /// Follow a path from the folder `at` (`AT_FDCWD` for the current one).
+    fn find(
+        &self,
+        host: &mut impl Host,
+        at: u64,
+        path: &[u8],
+        follow: bool,
+    ) -> Result<Found, Errno> {
+        let start = if path.starts_with(b"/") || int(at) as i32 == raw::AT_FDCWD {
+            &self.folder
+        } else {
+            match &self.files.get(at)?.file {
+                Object::Folder(location) => location,
+                _ if path.is_empty() => return Err(Errno::ENOENT),
+                _ => return Err(Errno::ENOTDIR),
+            }
+        };
+        resolve(host, start, path, follow, self.config.user)
+    }
+
+    fn allowed(&self, metadata: &Metadata, wanted: u32) -> Result<(), Errno> {
+        allowed(metadata, self.config.user, wanted)
+    }
+
+    /// Check that names in this folder may change.
+    fn may_change(&self, host: &mut impl Host, folder: &Location) -> Result<(), Errno> {
+        self.allowed(
+            &host.files().metadata(folder.node())?,
+            raw::W_OK | raw::X_OK,
+        )
+    }
+
+    pub(crate) fn open(
+        &mut self,
+        host: &mut impl Host,
+        at: u64,
+        path: u64,
+        flags: u64,
+        mode: u64,
+    ) -> Reply {
+        let flags = int(flags);
+        let path = self.path(host, path)?;
+        if flags & raw::O_TMPFILE == raw::O_TMPFILE {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        self.files.check_room(self.open_files())?;
+        let exclusive = flags & (raw::O_CREAT | raw::O_EXCL) == raw::O_CREAT | raw::O_EXCL;
+        let follow = flags & raw::O_NOFOLLOW == 0 && !exclusive;
+        let found = self.find(host, at, &path, follow);
+        let absolute = found.as_ref().map_or_else(|_| path.clone(), Found::path);
+        let file = if let Some(device) = device(&absolute) {
+            Object::Device(device)
+        } else if absolute == b"/dev/tty" {
+            if host.console_size().is_none() {
+                return Err(Errno::ENXIO);
+            }
+            Object::Console {
+                input: true,
+                output: Some(Stream::Output),
+            }
+        } else {
+            self.open_found(host, found?, flags, mode)?
+        };
+        let held = match &file {
+            Object::File(node) => Some(*node),
+            Object::Folder(location) => Some(location.node()),
+            _ => None,
+        };
+        let close_on_exec = flags & raw::O_CLOEXEC != 0;
+        let fd = self.files.open(
+            Open::new(file, flags & STATUS_FLAGS),
+            self.open_files(),
+            close_on_exec,
+        )?;
+        if let Some(node) = held {
+            host.files().hold(node);
+        }
+        Ok(fd)
+    }
+
+    fn open_found(
+        &mut self,
+        host: &mut impl Host,
+        found: Found,
+        flags: u32,
+        mode: u64,
+    ) -> Result<Object, Errno> {
+        let has = |flag: u32| flags & flag == flag;
+        let writes = matches!(flags & raw::O_ACCMODE, raw::O_WRONLY | raw::O_RDWR);
+        let Some((node, metadata)) = found.node else {
+            if !has(raw::O_CREAT) {
+                return Err(Errno::ENOENT);
+            }
+            if found.must_be_folder {
+                return Err(Errno::EISDIR);
+            }
+            self.may_change(host, &found.folder)?;
+            let permissions = self.new_permissions(mode);
+            return Ok(Object::File(host.files().create(
+                found.folder.node(),
+                &found.name,
+                Kind::File,
+                permissions,
+            )?));
+        };
+        if has(raw::O_CREAT | raw::O_EXCL) {
+            return Err(Errno::EEXIST);
+        }
+        if metadata.kind == Kind::Link {
+            // Only with O_NOFOLLOW. O_PATH would open the link itself, which is not supported.
+            return Err(Errno::ELOOP);
+        }
+        if metadata.kind == Kind::Folder {
+            if !has(raw::O_PATH) {
+                if writes || has(raw::O_CREAT) {
+                    return Err(Errno::EISDIR);
+                }
+                self.allowed(&metadata, raw::R_OK)?;
+            }
+            return found.into_folder().map(Object::Folder);
+        }
+        if has(raw::O_DIRECTORY) {
+            return Err(Errno::ENOTDIR);
+        }
+        if !has(raw::O_PATH) {
+            let wanted = match flags & raw::O_ACCMODE {
+                raw::O_RDONLY => raw::R_OK,
+                raw::O_WRONLY => raw::W_OK,
+                _ => raw::R_OK | raw::W_OK,
+            };
+            self.allowed(&metadata, wanted)?;
+            if has(raw::O_TRUNC) && writes {
+                host.files().set_size(node, 0)?;
+            }
+        }
+        Ok(Object::File(node))
+    }
+
+    /// Permissions for a new file: what the program asks for without its `umask`.
+    fn new_permissions(&self, mode: u64) -> u16 {
+        (mode & PERMISSIONS) as u16 & !self.umask
+    }
+
+    pub(crate) fn close(&mut self, host: &mut impl Host, fd: u64) -> Reply {
+        let closed = self.files.close(fd)?;
+        release(host, closed);
+        Ok(0)
+    }
+
+    /// Read into the program's memory, at `offset` or at the file's own position.
+    fn read_at(
+        &mut self,
+        host: &mut impl Host,
+        fd: u64,
+        addr: u64,
+        len: u64,
+        offset: Option<u64>,
+    ) -> Reply {
+        let open = self.files.get(fd)?;
+        if !open.readable() {
+            return Err(Errno::EBADF);
+        }
+        let file = open.file.clone();
+        let start = offset.unwrap_or(open.offset);
+        check_user(addr, len)?;
+        if matches!(file, Object::Folder(_)) {
+            return Err(Errno::EISDIR);
+        }
+        let len = len.min(MAX_TRANSFER);
+        let mut buf = Vec::new();
+        let mut done = 0u64;
+        while done < len {
+            let at = addr.saturating_add(done);
+            let room = self
+                .memory
+                .accessible(at, len.saturating_sub(done).min(CHUNK), true);
+            let step = if room == 0 {
+                Err(Errno::EFAULT)
+            } else {
+                buf.resize(room as usize, 0);
+                read_once(host, &file, start.saturating_add(done), &mut buf).and_then(|n| {
+                    self.memory
+                        .write(host, at, buf.get(..n).unwrap_or_default())
+                        .map(|()| n)
+                })
+            };
+            match step {
+                Ok(n) => {
+                    done = done.saturating_add(n as u64);
+                    // The console gives what it has. A file gives everything up to its end.
+                    if n == 0 || matches!(file, Object::Console { .. }) {
+                        break;
+                    }
+                }
+                Err(e) if done == 0 => return Err(e),
+                Err(_) => break,
+            }
+        }
+        if offset.is_none() {
+            self.files.get_mut(fd)?.offset = start.saturating_add(done);
+        }
+        Ok(done)
+    }
+
+    /// Write from the program's memory, at `offset` or at the file's own position.
+    fn write_at(
+        &mut self,
+        host: &mut impl Host,
+        fd: u64,
+        addr: u64,
+        len: u64,
+        offset: Option<u64>,
+    ) -> Reply {
+        let open = self.files.get(fd)?;
+        if !open.writable() {
+            return Err(Errno::EBADF);
+        }
+        let file = open.file.clone();
+        let mut start = offset.unwrap_or(open.offset);
+        check_user(addr, len)?;
+        if let (Object::File(node), true) = (&file, open.flags & raw::O_APPEND != 0) {
+            start = host.files().metadata(*node)?.size;
+        }
+        let len = len.min(MAX_TRANSFER);
+        let mut buf = Vec::new();
+        let mut done = 0u64;
+        while done < len {
+            let at = addr.saturating_add(done);
+            let part = self
+                .memory
+                .accessible(at, len.saturating_sub(done).min(CHUNK), false);
+            let step = if part == 0 {
+                Err(Errno::EFAULT)
+            } else {
+                buf.resize(part as usize, 0);
+                self.memory
+                    .read(host, at, &mut buf)
+                    .and_then(|()| write_once(host, &file, start.saturating_add(done), &buf))
+            };
+            match step {
+                Ok(0) => break,
+                Ok(n) => done = done.saturating_add(n as u64),
+                // What was written before the error counts; the next call reports the error.
+                Err(e) if done == 0 => return Err(e),
+                Err(_) => break,
+            }
+        }
+        if offset.is_none() {
+            self.files.get_mut(fd)?.offset = start.saturating_add(done);
+        }
+        Ok(done)
+    }
+
+    pub(crate) fn read(&mut self, host: &mut impl Host, fd: u64, addr: u64, len: u64) -> Reply {
+        self.read_at(host, fd, addr, len, None)
+    }
+
+    pub(crate) fn write(&mut self, host: &mut impl Host, fd: u64, addr: u64, len: u64) -> Reply {
+        self.write_at(host, fd, addr, len, None)
+    }
+
+    /// Check the arguments of `pread64` and `pwrite64`.
+    fn position(&self, fd: u64, offset: u64) -> Result<u64, Errno> {
+        if i64::try_from(offset).is_err() {
+            return Err(Errno::EINVAL);
+        }
+        match self.files.get(fd)?.file {
+            Object::Console { .. } => Err(Errno::ESPIPE),
+            _ => Ok(offset),
+        }
+    }
+
+    pub(crate) fn pread(
+        &mut self,
+        host: &mut impl Host,
+        fd: u64,
+        addr: u64,
+        len: u64,
+        offset: u64,
+    ) -> Reply {
+        let offset = self.position(fd, offset)?;
+        self.read_at(host, fd, addr, len, Some(offset))
+    }
+
+    pub(crate) fn pwrite(
+        &mut self,
+        host: &mut impl Host,
+        fd: u64,
+        addr: u64,
+        len: u64,
+        offset: u64,
+    ) -> Reply {
+        let offset = self.position(fd, offset)?;
+        self.write_at(host, fd, addr, len, Some(offset))
+    }
+
+    /// `readv` and `writev`: `one` for each buffer until one is not filled.
+    pub(crate) fn vectored<H: Host>(
+        &mut self,
+        host: &mut H,
+        fd: u64,
+        vectors: u64,
+        count: u64,
+        one: impl Fn(&mut Self, &mut H, u64, u64, u64) -> Reply,
+    ) -> Reply {
+        self.files.get(fd)?;
+        if count > MAX_VECTORS {
+            return Err(Errno::EINVAL);
+        }
+        let mut table = alloc::vec![0; count.saturating_mul(16) as usize];
+        self.memory.read(host, vectors, &mut table)?;
+        let table: Vec<[u64; 2]> = table
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .filter_map(|entry| words(entry))
+            .collect();
+        let total = table
+            .iter()
+            .try_fold(0u64, |sum, [_, len]| sum.checked_add(*len));
+        if total.is_none_or(|t| i64::try_from(t).is_err()) {
+            return Err(Errno::EINVAL);
+        }
+        let mut done = 0u64;
+        for [addr, len] in table.into_iter().filter(|[_, len]| *len != 0) {
+            match one(self, host, fd, addr, len) {
+                Ok(n) => {
+                    done = done.saturating_add(n);
+                    if n < len {
+                        break;
+                    }
+                }
+                Err(e) if done == 0 => return Err(e),
+                Err(_) => break,
+            }
+        }
+        Ok(done)
+    }
+
+    /// Copy between two descriptors without passing the program's memory.
+    pub(crate) fn sendfile(
+        &mut self,
+        host: &mut impl Host,
+        to: u64,
+        from: u64,
+        offset: u64,
+        count: u64,
+    ) -> Reply {
+        let source = self.files.get(from)?;
+        let target = self.files.get(to)?;
+        if !source.readable() || !target.writable() {
+            return Err(Errno::EBADF);
+        }
+        let Object::File(source_node) = source.file else {
+            return Err(Errno::EINVAL);
+        };
+        if target.flags & raw::O_APPEND != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let own_position = source.offset;
+        let (target_file, target_start) = (target.file.clone(), target.offset);
+        let start = if offset == 0 {
+            own_position
+        } else {
+            u64::from_le_bytes(self.get(host, offset)?)
+        };
+        if i64::try_from(start).is_err() {
+            return Err(Errno::EINVAL);
+        }
+        let count = count.min(MAX_TRANSFER);
+        let mut buf = alloc::vec![0; count.min(CHUNK) as usize];
+        let mut done = 0u64;
+        while done < count {
+            let want = count.saturating_sub(done).min(CHUNK) as usize;
+            let part = buf.get_mut(..want).ok_or(Errno::EIO)?;
+            let n = host
+                .files()
+                .read_file(source_node, start.saturating_add(done), part)?;
+            let mut rest = part.get(..n).unwrap_or_default();
+            if rest.is_empty() {
+                break;
+            }
+            while !rest.is_empty() {
+                let written =
+                    match write_once(host, &target_file, target_start.saturating_add(done), rest) {
+                        Err(e) if done == 0 => return Err(e),
+                        Err(_) | Ok(0) => break,
+                        Ok(n) => n,
+                    };
+                done = done.saturating_add(written as u64);
+                rest = rest.get(written..).unwrap_or_default();
+            }
+            if !rest.is_empty() {
+                break;
+            }
+        }
+        let end = start.saturating_add(done);
+        if offset == 0 {
+            self.files.get_mut(from)?.offset = end;
+        } else {
+            self.memory.write(host, offset, &end.to_le_bytes())?;
+        }
+        self.files.get_mut(to)?.offset = target_start.saturating_add(done);
+        Ok(done)
+    }
+
+    pub(crate) fn lseek(
+        &mut self,
+        host: &mut impl Host,
+        fd: u64,
+        offset: u64,
+        whence: u64,
+    ) -> Reply {
+        let open = self.files.get(fd)?;
+        let end = match &open.file {
+            Object::Console { .. } => return Err(Errno::ESPIPE),
+            Object::Device(_) => return Ok(0),
+            Object::File(node) => host.files().metadata(*node)?.size,
+            Object::Folder(_) => i64::MAX as u64,
+        };
+        let from = match int(whence) {
+            raw::SEEK_SET => 0,
+            raw::SEEK_CUR => open.offset,
+            raw::SEEK_END => end,
+            // One piece of data, and a hole at its end.
+            raw::SEEK_DATA | raw::SEEK_HOLE if offset >= end => return Err(Errno::ENXIO),
+            raw::SEEK_DATA => offset,
+            raw::SEEK_HOLE => end,
+            _ => return Err(Errno::EINVAL),
+        };
+        let relative = int(whence) == raw::SEEK_CUR
+            || int(whence) == raw::SEEK_END
+            || int(whence) == raw::SEEK_SET;
+        let position = if relative {
+            from.checked_add_signed(offset as i64)
+        } else {
+            Some(from)
+        };
+        let position = position
+            .filter(|p| i64::try_from(*p).is_ok())
+            .ok_or(Errno::EINVAL)?;
+        let open = self.files.get_mut(fd)?;
+        open.offset = position;
+        if position == 0 {
+            open.listing = None;
+        }
+        Ok(position)
+    }
+
+    pub(crate) fn dup2(&mut self, host: &mut impl Host, old: u64, new: u64) -> Reply {
+        if int(old) == int(new) {
+            return self.files.get(old).map(|_| u64::from(int(new)));
+        }
+        let closed = self
+            .files
+            .duplicate_to(old, new, self.open_files(), false)?;
+        release(host, closed);
+        Ok(u64::from(int(new)))
+    }
+
+    pub(crate) fn dup3(&mut self, host: &mut impl Host, old: u64, new: u64, flags: u64) -> Reply {
+        if int(old) == int(new) || int(flags) & !raw::O_CLOEXEC != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let closed = self
+            .files
+            .duplicate_to(old, new, self.open_files(), int(flags) != 0)?;
+        release(host, closed);
+        Ok(u64::from(int(new)))
+    }
+
+    pub(crate) fn fcntl(&mut self, fd: u64, command: u64, arg: u64) -> Reply {
+        let limit = self.open_files();
+        let open = self.files.get_mut(fd)?;
+        match int(command) {
+            command @ (raw::F_DUPFD | raw::F_DUPFD_CLOEXEC) => {
+                let lowest = usize::try_from(int(arg))
+                    .ok()
+                    .filter(|n| *n < limit)
+                    .ok_or(Errno::EINVAL)?;
+                self.files
+                    .duplicate(fd, lowest, limit, command == raw::F_DUPFD_CLOEXEC)
+            }
+            raw::F_GETFD => Ok(u64::from(self.files.close_on_exec(fd)?)),
+            raw::F_SETFD => {
+                self.files
+                    .set_close_on_exec(fd, arg & u64::from(raw::FD_CLOEXEC) != 0)?;
+                Ok(0)
+            }
+            // Programs built for 64-bit files see this flag on every file they opened.
+            raw::F_GETFL if matches!(open.file, Object::Console { .. }) => {
+                Ok(u64::from(open.flags))
+            }
+            raw::F_GETFL => Ok(u64::from(open.flags | raw::O_LARGEFILE)),
+            raw::F_SETFL => {
+                open.flags = open.flags & !SETTABLE_FLAGS | int(arg) & SETTABLE_FLAGS;
+                Ok(0)
+            }
+            // Locks keep other processes out. There are none that share these files.
+            raw::F_SETLK | raw::F_SETLKW => Ok(0),
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
+    pub(crate) fn flock(&mut self, fd: u64, operation: u64) -> Reply {
+        self.files.get(fd)?;
+        match int(operation) & !raw::LOCK_NB {
+            raw::LOCK_SH | raw::LOCK_EX | raw::LOCK_UN => Ok(0),
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
+    pub(crate) fn ioctl(&mut self, host: &mut impl Host, fd: u64, request: u64, arg: u64) -> Reply {
+        if !matches!(self.files.get(fd)?.file, Object::Console { .. }) {
+            return Err(Errno::ENOTTY);
+        }
+        let (columns, rows) = host.console_size().ok_or(Errno::ENOTTY)?;
+        match int(request) {
+            ioctl::TIOCGWINSZ => {
+                let [[a, b], [c, d]] = [rows.to_le_bytes(), columns.to_le_bytes()];
+                self.memory.write(host, arg, &[a, b, c, d, 0, 0, 0, 0])?;
+                Ok(0)
+            }
+            _ => Err(Errno::ENOTTY),
+        }
+    }
+
+    fn stat_of(&self, node: Node, m: &Metadata) -> Stat {
+        let user = self.config.user;
+        Stat {
+            dev: 1,
+            ino: node,
+            nlink: m.links.into(),
+            mode: kind_bits(m.kind) | u32::from(m.permissions),
+            uid: user,
+            gid: user,
+            rdev: 0,
+            size: m.size,
+            mtime_ns: m.modified,
+        }
+    }
+
+    fn device_stat(&self, device: Device) -> Stat {
+        let rdev = match device {
+            Device::Null => 0x103,
+            Device::Zero => 0x105,
+            Device::Random => 0x109,
+        };
+        Stat {
+            dev: 2,
+            ino: rdev,
+            nlink: 1,
+            mode: raw::S_IFCHR | 0o666,
+            rdev,
+            ..Stat::default()
+        }
+    }
+
+    pub(crate) fn fstat(&mut self, host: &mut impl Host, fd: u64, addr: u64) -> Reply {
+        let user = self.config.user;
+        let stat = match self.files.get(fd)?.file {
+            Object::Console { .. } => {
+                // A terminal is a character device; anything else that carries bytes looks like a pipe.
+                let mode = if host.console_size().is_some() {
+                    raw::S_IFCHR | 0o620
+                } else {
+                    raw::S_IFIFO | 0o600
+                };
+                Stat {
+                    nlink: 1,
+                    mode,
+                    uid: user,
+                    gid: user,
+                    ..Stat::default()
+                }
+            }
+            Object::Device(device) => self.device_stat(device),
+            Object::File(node) => self.stat_of(node, &host.files().metadata(node)?),
+            Object::Folder(ref location) => {
+                self.stat_of(location.node(), &host.files().metadata(location.node())?)
+            }
+        };
+        self.memory.write(host, addr, &stat.to_bytes())?;
+        Ok(0)
+    }
+
+    pub(crate) fn stat(
+        &mut self,
+        host: &mut impl Host,
+        at: u64,
+        path: u64,
+        addr: u64,
+        flags: u64,
+    ) -> Reply {
+        let flags = int(flags);
+        if flags & !(raw::AT_SYMLINK_NOFOLLOW | raw::AT_NO_AUTOMOUNT | raw::AT_EMPTY_PATH) != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let empty_allowed = flags & raw::AT_EMPTY_PATH != 0;
+        let path = if path == 0 && empty_allowed {
+            Vec::new()
+        } else {
+            self.path(host, path)?
+        };
+        if path.is_empty() && empty_allowed && int(at) as i32 != raw::AT_FDCWD {
+            return self.fstat(host, at, addr);
+        }
+        let path = if path.is_empty() && empty_allowed {
+            b".".into()
+        } else {
+            path
+        };
+        let found = self.find(host, at, &path, flags & raw::AT_SYMLINK_NOFOLLOW == 0);
+        let absolute = found.as_ref().map_or_else(|_| path.clone(), Found::path);
+        let stat = if let Some(device) = device(&absolute) {
+            self.device_stat(device)
+        } else {
+            let (node, metadata) = found?.existing()?;
+            self.stat_of(node, &metadata)
+        };
+        self.memory.write(host, addr, &stat.to_bytes())?;
+        Ok(0)
+    }
+
+    pub(crate) fn access(
+        &mut self,
+        host: &mut impl Host,
+        at: u64,
+        path: u64,
+        wanted: u64,
+        flags: u64,
+    ) -> Reply {
+        let path = self.path(host, path)?;
+        let wanted = int(wanted);
+        if wanted & !(raw::R_OK | raw::W_OK | raw::X_OK) != 0
+            || int(flags) & !(raw::AT_EACCESS | raw::AT_SYMLINK_NOFOLLOW | raw::AT_EMPTY_PATH) != 0
+        {
+            return Err(Errno::EINVAL);
+        }
+        let found = self.find(host, at, &path, int(flags) & raw::AT_SYMLINK_NOFOLLOW == 0);
+        if device(&found.as_ref().map_or_else(|_| path.clone(), Found::path)).is_some() {
+            return if wanted & raw::X_OK == 0 {
+                Ok(0)
+            } else {
+                Err(Errno::EACCES)
+            };
+        }
+        let (_, metadata) = found?.existing()?;
+        self.allowed(&metadata, wanted)?;
+        Ok(0)
+    }
+
+    pub(crate) fn readlink(
+        &mut self,
+        host: &mut impl Host,
+        at: u64,
+        path: u64,
+        addr: u64,
+        len: u64,
+    ) -> Reply {
+        let len = u64::try_from(int(len) as i32)
+            .ok()
+            .filter(|len| *len != 0)
+            .ok_or(Errno::EINVAL)?;
+        let path = self.path(host, path)?;
+        // The only part of `/proc` so far. The C library and many programs find themselves with it.
+        let target = if path == b"/proc/self/exe" {
+            self.name.clone()
+        } else {
+            let (node, metadata) = self.find(host, at, &path, false)?.existing()?;
+            if metadata.kind != Kind::Link {
+                return Err(Errno::EINVAL);
+            }
+            host.files().read_link(node)?
+        };
+        let part = target
+            .get(..(len as usize).min(target.len()))
+            .unwrap_or_default();
+        self.memory.write(host, addr, part)?;
+        Ok(part.len() as u64)
+    }
+
+    pub(crate) fn getdents(&mut self, host: &mut impl Host, fd: u64, addr: u64, len: u64) -> Reply {
+        let open = self.files.get_mut(fd)?;
+        let Object::Folder(location) = &open.file else {
+            return Err(Errno::ENOTDIR);
+        };
+        if open.flags & raw::O_PATH != 0 {
+            return Err(Errno::EBADF);
+        }
+        if open.listing.is_none() {
+            let folder = |node, name: &[u8]| Entry {
+                node,
+                kind: Kind::Folder,
+                name: name.into(),
+            };
+            let mut parent = location.clone();
+            parent.steps_up();
+            let mut listing =
+                alloc::vec![folder(location.node(), b"."), folder(parent.node(), b"..")];
+            listing.append(&mut host.files().list(location.node())?);
+            open.listing = Some(listing);
+        }
+        let room = u64::from(int(len)).min(CHUNK) as usize;
+        let mut out = Vec::new();
+        let mut next = open.offset;
+        let entries = open
+            .listing
+            .iter()
+            .flatten()
+            .skip(usize::try_from(next).unwrap_or(usize::MAX));
+        for entry in entries {
+            // Node, position of the next entry, length of this one, type, name, zero, padding.
+            let size = entry.name.len().saturating_add(20).next_multiple_of(8);
+            if out.len().saturating_add(size) > room {
+                if out.is_empty() {
+                    return Err(Errno::EINVAL);
+                }
+                break;
+            }
+            next = next.saturating_add(1);
+            let end = out.len().saturating_add(size);
+            out.extend_from_slice(&bytes::<2, 16>([entry.node, next]));
+            out.extend_from_slice(&(size as u16).to_le_bytes());
+            out.push(directory_type(entry.kind));
+            out.extend_from_slice(&entry.name);
+            out.resize(end, 0);
+        }
+        self.memory.write(host, addr, &out)?;
+        self.files.get_mut(fd)?.offset = next;
+        Ok(out.len() as u64)
+    }
+
+    pub(crate) fn getcwd(&mut self, host: &mut impl Host, addr: u64, len: u64) -> Reply {
+        if host.files().metadata(self.folder.node())?.links == 0 {
+            return Err(Errno::ENOENT);
+        }
+        let mut path = self.folder.path();
+        path.push(0);
+        if path.len() as u64 > len {
+            return Err(Errno::ERANGE);
+        }
+        self.memory.write(host, addr, &path)?;
+        Ok(path.len() as u64)
+    }
+
+    pub(crate) fn chdir(&mut self, host: &mut impl Host, path: u64) -> Reply {
+        let path = self.path(host, path)?;
+        let folder = self.find(host, HERE, &path, true)?.into_folder()?;
+        self.enter(host, folder)
+    }
+
+    pub(crate) fn fchdir(&mut self, host: &mut impl Host, fd: u64) -> Reply {
+        let Object::Folder(folder) = &self.files.get(fd)?.file else {
+            return Err(Errno::ENOTDIR);
+        };
+        self.enter(host, folder.clone())
+    }
+
+    fn enter(&mut self, host: &mut impl Host, folder: Location) -> Reply {
+        self.allowed(&host.files().metadata(folder.node())?, raw::X_OK)?;
+        host.files().hold(folder.node());
+        host.files().release(self.folder.node());
+        self.folder = folder;
+        Ok(0)
+    }
+
+    pub(crate) fn mkdir(&mut self, host: &mut impl Host, at: u64, path: u64, mode: u64) -> Reply {
+        let path = self.path(host, path)?;
+        let found = self.find(host, at, &path, false)?;
+        self.check_new(host, &found)?;
+        // Folders have no set-user-ID or set-group-ID from `mkdir`.
+        let permissions = self.new_permissions(mode & 0o1777);
+        host.files()
+            .create(found.folder.node(), &found.name, Kind::Folder, permissions)?;
+        Ok(0)
+    }
+
+    /// Nothing may have the name yet, and the folder must allow new names.
+    fn check_new(&self, host: &mut impl Host, found: &Found) -> Result<(), Errno> {
+        if found.node.is_some() {
+            return Err(Errno::EEXIST);
+        }
+        self.may_change(host, &found.folder)
+    }
+
+    pub(crate) fn symlink(
+        &mut self,
+        host: &mut impl Host,
+        target: u64,
+        at: u64,
+        path: u64,
+    ) -> Reply {
+        let target = self.path(host, target)?;
+        let path = self.path(host, path)?;
+        if target.is_empty() {
+            return Err(Errno::ENOENT);
+        }
+        let found = self.find(host, at, &path, false)?;
+        self.check_new(host, &found)?;
+        if found.must_be_folder {
+            return Err(Errno::ENOENT);
+        }
+        host.files()
+            .create_link(found.folder.node(), &found.name, &target)?;
+        Ok(0)
+    }
+
+    pub(crate) fn link(
+        &mut self,
+        host: &mut impl Host,
+        from: [u64; 2],
+        to: [u64; 2],
+        flags: u64,
+    ) -> Reply {
+        if int(flags) & !raw::AT_SYMLINK_FOLLOW != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let old = self.path(host, from[1])?;
+        let new = self.path(host, to[1])?;
+        let (node, metadata) = self
+            .find(
+                host,
+                from[0],
+                &old,
+                int(flags) & raw::AT_SYMLINK_FOLLOW != 0,
+            )?
+            .existing()?;
+        let found = self.find(host, to[0], &new, false)?;
+        self.check_new(host, &found)?;
+        if metadata.kind == Kind::Folder {
+            return Err(Errno::EPERM);
+        }
+        if found.must_be_folder {
+            return Err(Errno::ENOENT);
+        }
+        host.files()
+            .add_name(node, found.folder.node(), &found.name)?;
+        Ok(0)
+    }
+
+    pub(crate) fn unlink(&mut self, host: &mut impl Host, at: u64, path: u64, flags: u64) -> Reply {
+        let flags = int(flags);
+        if flags & !raw::AT_REMOVEDIR != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let folder = flags & raw::AT_REMOVEDIR != 0;
+        let path = self.path(host, path)?;
+        let last = path.rsplit(|b| *b == b'/').find(|name| !name.is_empty());
+        if folder {
+            match last {
+                Some(b".") => return Err(Errno::EINVAL),
+                Some(b"..") => return Err(Errno::ENOTEMPTY),
+                None if !path.is_empty() => return Err(Errno::EBUSY),
+                _ => {}
+            }
+        }
+        let found = self.find(host, at, &path, false)?;
+        if found.name.is_empty() {
+            return Err(Errno::EISDIR);
+        }
+        let (_, metadata) = found.existing()?;
+        self.may_change(host, &found.folder)?;
+        match (folder, metadata.kind) {
+            (true, Kind::File | Kind::Link) => return Err(Errno::ENOTDIR),
+            (false, Kind::Folder) => return Err(Errno::EISDIR),
+            _ => {}
+        }
+        host.files().remove(found.folder.node(), &found.name)?;
+        Ok(0)
+    }
+
+    pub(crate) fn rename(
+        &mut self,
+        host: &mut impl Host,
+        from: [u64; 2],
+        to: [u64; 2],
+        flags: u64,
+    ) -> Reply {
+        let flags = int(flags);
+        if flags & !raw::RENAME_NOREPLACE != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let old = self.path(host, from[1])?;
+        let new = self.path(host, to[1])?;
+        let source = self.find(host, from[0], &old, false)?;
+        let target = self.find(host, to[0], &new, false)?;
+        if source.name.is_empty() || target.name.is_empty() {
+            return Err(Errno::EBUSY);
+        }
+        let (node, metadata) = source.existing()?;
+        if target.node.is_some() && flags & raw::RENAME_NOREPLACE != 0 {
+            return Err(Errno::EEXIST);
+        }
+        if metadata.kind != Kind::Folder && (source.must_be_folder || target.must_be_folder) {
+            return Err(Errno::ENOTDIR);
+        }
+        // Into itself or below itself.
+        if target.folder.contains(node) {
+            return Err(Errno::EINVAL);
+        }
+        self.may_change(host, &source.folder)?;
+        self.may_change(host, &target.folder)?;
+        let moves_folder = metadata.kind == Kind::Folder;
+        if moves_folder && source.folder.node() != target.folder.node() {
+            // Its `..` changes.
+            self.allowed(&metadata, raw::W_OK)?;
+        }
+        if let Some((replaced, replaced_metadata)) = target.node {
+            if replaced == node {
+                return Ok(0);
+            }
+            if source.folder.contains(replaced) {
+                return Err(Errno::ENOTEMPTY);
+            }
+            match (moves_folder, replaced_metadata.kind == Kind::Folder) {
+                (true, false) => return Err(Errno::ENOTDIR),
+                (false, true) => return Err(Errno::EISDIR),
+                _ => {}
+            }
+        }
+        host.files().rename(
+            source.folder.node(),
+            &source.name,
+            target.folder.node(),
+            &target.name,
+        )?;
+        if moves_folder {
+            let ways = self.files.folders_mut().chain([&mut self.folder]);
+            ways.for_each(|way| way.moved(node, &target.folder, &target.name));
+        }
+        Ok(0)
+    }
+
+    pub(crate) fn chmod(&mut self, host: &mut impl Host, at: u64, path: u64, mode: u64) -> Reply {
+        let path = self.path(host, path)?;
+        let (node, _) = self.find(host, at, &path, true)?.existing()?;
+        host.files()
+            .set_permissions(node, (mode & PERMISSIONS) as u16)?;
+        Ok(0)
+    }
+
+    pub(crate) fn fchmod(&mut self, host: &mut impl Host, fd: u64, mode: u64) -> Reply {
+        host.files()
+            .set_permissions(self.node(fd)?, (mode & PERMISSIONS) as u16)?;
+        Ok(0)
+    }
+
+    /// The file or folder behind a descriptor.
+    fn node(&self, fd: u64) -> Result<Node, Errno> {
+        let open = self.files.get(fd)?;
+        if open.flags & raw::O_PATH != 0 {
+            return Err(Errno::EBADF);
+        }
+        match &open.file {
+            Object::File(node) => Ok(*node),
+            Object::Folder(location) => Ok(location.node()),
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
+    /// Everything belongs to the program's user. Giving it to that user changes nothing, giving it
+    /// away is not possible.
+    fn check_owner(&self, user: u64, group: u64) -> Reply {
+        let own = |id: u64| int(id) == u32::MAX || int(id) == self.config.user;
+        if own(user) && own(group) {
+            Ok(0)
+        } else {
+            Err(Errno::EPERM)
+        }
+    }
+
+    pub(crate) fn chown(
+        &mut self,
+        host: &mut impl Host,
+        at: u64,
+        path: u64,
+        owner: [u64; 2],
+        flags: u64,
+    ) -> Reply {
+        let path = self.path(host, path)?;
+        if path.is_empty() && int(flags) & raw::AT_EMPTY_PATH != 0 {
+            self.files.get(at)?;
+        } else {
+            self.find(host, at, &path, int(flags) & raw::AT_SYMLINK_NOFOLLOW == 0)?
+                .existing()?;
+        }
+        self.check_owner(owner[0], owner[1])
+    }
+
+    pub(crate) fn fchown(&mut self, fd: u64, user: u64, group: u64) -> Reply {
+        self.files.get(fd)?;
+        self.check_owner(user, group)
+    }
+
+    pub(crate) fn truncate(&mut self, host: &mut impl Host, path: u64, size: u64) -> Reply {
+        let path = self.path(host, path)?;
+        if i64::try_from(size).is_err() {
+            return Err(Errno::EINVAL);
+        }
+        let (node, metadata) = self.find(host, HERE, &path, true)?.existing()?;
+        if metadata.kind == Kind::Folder {
+            return Err(Errno::EISDIR);
+        }
+        self.allowed(&metadata, raw::W_OK)?;
+        host.files().set_size(node, size)?;
+        Ok(0)
+    }
+
+    pub(crate) fn ftruncate(&mut self, host: &mut impl Host, fd: u64, size: u64) -> Reply {
+        if i64::try_from(size).is_err() {
+            return Err(Errno::EINVAL);
+        }
+        let open = self.files.get(fd)?;
+        match open.file {
+            Object::File(node) if open.writable() => host.files().set_size(node, size)?,
+            _ => return Err(Errno::EINVAL),
+        }
+        Ok(0)
+    }
+
+    pub(crate) fn utimensat(
+        &mut self,
+        host: &mut impl Host,
+        at: u64,
+        path: u64,
+        times: u64,
+        flags: u64,
+    ) -> Reply {
+        if int(flags) & !(raw::AT_SYMLINK_NOFOLLOW | raw::AT_EMPTY_PATH) != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let now = host.now(Clock::Real);
+        // The access time is not kept, but it must be a valid time.
+        let modified = if times == 0 {
+            Some(now)
+        } else {
+            let raw: [u8; 32] = self.get(host, times)?;
+            let (accessed, modified) = raw.split_at(16);
+            time_argument(accessed, now)?;
+            time_argument(modified, now)?
+        };
+        let node = if path == 0 {
+            self.node(at)?
+        } else {
+            let path = self.path(host, path)?;
+            self.find(host, at, &path, int(flags) & raw::AT_SYMLINK_NOFOLLOW == 0)?
+                .existing()?
+                .0
+        };
+        if let Some(time) = modified {
+            host.files().set_modified(node, time)?;
+        }
+        Ok(0)
+    }
+
+    pub(crate) fn fsync(&mut self, host: &mut impl Host, fd: u64) -> Reply {
+        self.node(fd)?;
+        host.files().sync()?;
+        Ok(0)
+    }
+
+    /// `struct statfs` for the one file system there is.
+    pub(crate) fn statfs(&mut self, host: &mut impl Host, addr: u64) -> Reply {
+        const BLOCK: u64 = 4096;
+        let (total, free) = host.files().space();
+        let (total, free) = (total / BLOCK, free / BLOCK);
+        let name_max = u64::from(raw::NAME_MAX);
+        let fields = [
+            TMPFS_MAGIC,
+            BLOCK,
+            total,
+            free,
+            free,
+            0,
+            0,
+            0,
+            name_max,
+            BLOCK,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        self.memory.write(host, addr, &bytes::<15, 120>(fields))?;
+        Ok(0)
+    }
+
+    pub(crate) fn statfs_path(&mut self, host: &mut impl Host, path: u64, addr: u64) -> Reply {
+        let path = self.path(host, path)?;
+        self.find(host, HERE, &path, true)?.existing()?;
+        self.statfs(host, addr)
+    }
+
+    /// The bytes of a file for a private mapping, which starts as a copy.
+    pub(crate) fn mapped_file(&self, fd: u64) -> Result<Node, Errno> {
+        let open = self.files.get(fd)?;
+        match open.file {
+            Object::File(node) if open.readable() => Ok(node),
+            Object::File(_) => Err(Errno::EACCES),
+            _ => Err(Errno::ENODEV),
+        }
+    }
+}
+
+/// `struct timespec` with its two special values: now, and "leave it" (`None`).
+fn time_argument(raw_time: &[u8], now: u64) -> Result<Option<u64>, Errno> {
+    match words(raw_time) {
+        Some([_, ns]) if ns == u64::from(raw::UTIME_NOW) => Ok(Some(now)),
+        Some([_, ns]) if ns == u64::from(raw::UTIME_OMIT) => Ok(None),
+        _ => layout::parse_timespec(raw_time)
+            .map(Some)
+            .ok_or(Errno::EINVAL),
+    }
+}
+
+pub(crate) fn release(host: &mut impl Host, closed: Option<Open>) {
+    match closed.map(|open| open.file) {
+        Some(Object::File(node)) => host.files().release(node),
+        Some(Object::Folder(location)) => host.files().release(location.node()),
+        _ => {}
+    }
+}
+
+fn read_once(
+    host: &mut impl Host,
+    file: &Object,
+    offset: u64,
+    buf: &mut [u8],
+) -> Result<usize, Errno> {
+    let n = match file {
+        Object::Console { input: true, .. } => host.read_console(buf)?,
+        Object::Console { .. } => return Err(Errno::EBADF),
+        Object::Device(Device::Null) => 0,
+        Object::Device(Device::Zero) => {
+            buf.fill(0);
+            buf.len()
+        }
+        Object::Device(Device::Random) => {
+            host.random(buf)?;
+            buf.len()
+        }
+        Object::File(node) => host.files().read_file(*node, offset, buf)?,
+        Object::Folder(_) => return Err(Errno::EISDIR),
+    };
+    Ok(n.min(buf.len()))
+}
+
+fn write_once(
+    host: &mut impl Host,
+    file: &Object,
+    offset: u64,
+    data: &[u8],
+) -> Result<usize, Errno> {
+    match file {
+        Object::Console {
+            output: Some(stream),
+            ..
+        } => Ok(host.write_console(*stream, data)?),
+        Object::Device(_) => Ok(data.len()),
+        Object::File(node) => Ok(host.files().write_file(*node, offset, data)?),
+        Object::Console { .. } | Object::Folder(_) => Err(Errno::EBADF),
+    }
+}
+
+/// Fill mapped memory with a file's bytes; what is after its end stays zero.
+pub(crate) fn fill(
+    host: &mut impl Host,
+    node: Node,
+    offset: u64,
+    addr: u64,
+    len: u64,
+) -> Result<(), HostError> {
+    let mut buf = alloc::vec![0; len.min(CHUNK) as usize];
+    let mut done = 0u64;
+    while done < len {
+        let want = len.saturating_sub(done).min(CHUNK) as usize;
+        let part = buf.get_mut(..want).ok_or(HostError::Io)?;
+        let n = host
+            .files()
+            .read_file(node, offset.saturating_add(done), part)?;
+        if n == 0 {
+            break;
+        }
+        host.write_memory(addr.saturating_add(done), part.get(..n).unwrap_or_default())?;
+        done = done.saturating_add(n as u64);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::testing::TestHost;
+    use crate::{Config, Outcome, Program};
+    use proptest::prelude::*;
+
+    const DATA: u64 = 0x40_1000;
+    const PATHS: [&str; 16] = [
+        "",
+        "/",
+        ".",
+        "..",
+        "a",
+        "b",
+        "a/b",
+        "a/../b",
+        "a/b/c",
+        "./a/",
+        "../a",
+        "/dev/null",
+        "/a/.",
+        "b/..",
+        "l",
+        "l/b",
+    ];
+    /// Where the paths are, 32 bytes each, before a buffer.
+    const BUFFER: u64 = DATA + 32 * PATHS.len() as u64;
+
+    fn start(host: &mut TestHost) -> Process {
+        let segments = [
+            (1, 5, 0, 0x40_0000, 0x1000, 0x1000),
+            (1, 6, 0x1000, DATA, 0x1000, 0x1000),
+        ];
+        let mut file = crate::elf::tests::build(2, 0x40_0100, &segments, 0x2000);
+        for (i, path) in PATHS.iter().enumerate() {
+            let at = 0x1000 + 32 * i;
+            file[at..at + path.len()].copy_from_slice(path.as_bytes());
+        }
+        let config = Config {
+            space: 0x1_0000..0x7000_0000_0000,
+            reserved: Vec::new(),
+            base: 0x5555_5555_4000,
+            stack_size: 1 << 16,
+            pid: 1,
+            user: 1000,
+            cpus: 1,
+            hwcap: 0,
+            release: "5.15.0-toren",
+        };
+        let program = Program {
+            file: &file,
+            name: "p",
+            args: &["p"],
+            env: &[],
+            folder: "/",
+        };
+        Process::load(host, config, program)
+            .expect("a program that loads")
+            .0
+    }
+
+    fn argument() -> impl Strategy<Value = u64> {
+        prop_oneof![
+            6 => (0..PATHS.len() as u64).prop_map(|i| DATA + 32 * i),
+            3 => 0..8u64,
+            1 => Just(HERE),
+            1 => Just(BUFFER),
+            1 => (0..24u32).prop_map(|bit| 1 << bit),
+            1 => Just(0o777),
+            1 => Just(0o102),
+            1 => any::<u64>(),
+        ]
+    }
+
+    proptest! {
+        /// Whatever the program asks, the library keeps its contract with the host (the test host
+        /// panics otherwise), and forgets no file.
+        #[test]
+        fn any_calls_keep_the_contract_with_the_host(
+            calls in prop::collection::vec(
+                (prop::sample::select(CALLS.to_vec()), prop::array::uniform6(argument())),
+                1..60,
+            ),
+        ) {
+            let mut host = TestHost::default();
+            let mut p = start(&mut host);
+            for (number, args) in calls {
+                let outcome = p.syscall(&mut host, number.into(), args);
+                prop_assert!(matches!(outcome, Outcome::Return(_)));
+            }
+            for fd in 0..OPEN {
+                p.syscall(&mut host, raw::__NR_close.into(), [fd, 0, 0, 0, 0, 0]);
+            }
+            // Only the current folder is still in use.
+            prop_assert_eq!(host.tree.held(), 1);
+            // And it is a real one: following it from the root ends in the same place.
+            if host.tree.metadata(p.folder.node()).unwrap().links != 0 {
+                let path = p.folder.path();
+                let root = Location::root(host.tree.root());
+                let again = resolve(&mut host, &root, &path, false, 0).unwrap().into_folder();
+                prop_assert_eq!(again, Ok(p.folder.clone()));
+            }
+        }
+    }
+
+    const OPEN: u64 = 1024;
+    const CALLS: &[u32] = &[
+        raw::__NR_read,
+        raw::__NR_write,
+        raw::__NR_pread64,
+        raw::__NR_pwrite64,
+        raw::__NR_readv,
+        raw::__NR_writev,
+        raw::__NR_sendfile,
+        raw::__NR_lseek,
+        raw::__NR_open,
+        raw::__NR_open,
+        raw::__NR_openat,
+        raw::__NR_creat,
+        raw::__NR_close,
+        raw::__NR_dup,
+        raw::__NR_dup2,
+        raw::__NR_dup3,
+        raw::__NR_fcntl,
+        raw::__NR_stat,
+        raw::__NR_newfstatat,
+        raw::__NR_fstat,
+        raw::__NR_statfs,
+        raw::__NR_access,
+        raw::__NR_readlink,
+        raw::__NR_getdents64,
+        raw::__NR_getcwd,
+        raw::__NR_chdir,
+        raw::__NR_fchdir,
+        raw::__NR_mkdir,
+        raw::__NR_mkdir,
+        raw::__NR_mkdirat,
+        raw::__NR_rmdir,
+        raw::__NR_unlink,
+        raw::__NR_unlinkat,
+        raw::__NR_rename,
+        raw::__NR_rename,
+        raw::__NR_renameat2,
+        raw::__NR_symlink,
+        raw::__NR_link,
+        raw::__NR_chmod,
+        raw::__NR_fchmod,
+        raw::__NR_truncate,
+        raw::__NR_ftruncate,
+        raw::__NR_utimensat,
+        raw::__NR_umask,
+        raw::__NR_mmap,
+    ];
+}

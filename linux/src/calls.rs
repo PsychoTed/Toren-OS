@@ -3,18 +3,15 @@
 //! One function per system call that needs more than a line. Pointers and sizes come straight from
 //! the program; the names follow the Linux manual pages, which are the specification.
 
-use crate::files::File;
-use crate::layout::{self, Stat, bytes, words};
-use crate::memory::{CHUNK, Place, check_user};
+use crate::file_calls::fill;
+use crate::files::Object;
+use crate::layout::{self, bytes, words};
+use crate::memory::{CHUNK, Place};
 use crate::{Clock, Errno, Host, Process, Protection};
-use alloc::vec::Vec;
-use linux_raw_sys::{general as raw, ioctl};
+use linux_raw_sys::{general as raw, prctl};
 
-type Reply = Result<u64, Errno>;
+pub(crate) type Reply = Result<u64, Errno>;
 
-/// The most one `read` or `write` transfers (Linux: `MAX_RW_COUNT`).
-const MAX_TRANSFER: u64 = 0x7FFF_F000;
-const MAX_VECTORS: u64 = 1024;
 /// `sigsetsize`: the kernel's signal sets have 64 bits.
 const SIGNAL_SET: u64 = 8;
 const POLLFD: usize = 8;
@@ -23,7 +20,7 @@ const NS_PER_MS: u64 = 1_000_000;
 const ARCH_GET_FS: u32 = 0x1003;
 
 /// An `int` or `unsigned int` argument: the upper half of the register does not count.
-fn int(arg: u64) -> u32 {
+pub(crate) fn int(arg: u64) -> u32 {
     arg as u32
 }
 
@@ -55,9 +52,25 @@ fn clock(id: u64) -> Result<Clock, Errno> {
     }
 }
 
+/// The part after the last slash, cut to 15 bytes and a zero.
+pub(crate) fn short_name(path: &[u8]) -> [u8; 16] {
+    let name = path.rsplit(|b| *b == b'/').next().unwrap_or_default();
+    core::array::from_fn(|i| {
+        if i < 15 {
+            name.get(i).copied().unwrap_or(0)
+        } else {
+            0
+        }
+    })
+}
+
 impl Process {
     /// Copy a structure of `N` bytes from the program.
-    fn get<const N: usize>(&self, host: &mut impl Host, addr: u64) -> Result<[u8; N], Errno> {
+    pub(crate) fn get<const N: usize>(
+        &self,
+        host: &mut impl Host,
+        addr: u64,
+    ) -> Result<[u8; N], Errno> {
         let mut buf = [0; N];
         self.memory.read(host, addr, &mut buf)?;
         Ok(buf)
@@ -72,170 +85,16 @@ impl Process {
         }
     }
 
-    pub(crate) fn read(&mut self, host: &mut impl Host, fd: u64, addr: u64, len: u64) -> Reply {
-        if self.files.get(fd)? != File::Input {
-            return Err(Errno::EBADF);
-        }
-        check_user(addr, len)?;
-        let room = self.memory.accessible(addr, len.min(CHUNK), true);
-        if len == 0 {
-            return Ok(0);
-        }
-        if room == 0 {
-            return Err(Errno::EFAULT);
-        }
-        // A short read is always allowed, so one chunk is enough.
-        let mut buf = alloc::vec![0; room as usize];
-        let n = host.read_console(&mut buf)?.min(buf.len());
-        self.memory
-            .write(host, addr, buf.get(..n).unwrap_or_default())?;
-        Ok(n as u64)
-    }
-
-    pub(crate) fn write(&mut self, host: &mut impl Host, fd: u64, addr: u64, len: u64) -> Reply {
-        let File::Output(stream) = self.files.get(fd)? else {
-            return Err(Errno::EBADF);
-        };
-        check_user(addr, len)?;
-        let len = len.min(MAX_TRANSFER);
-        let mut buf = Vec::new();
-        let mut done = 0u64;
-        while done < len {
-            let at = addr.saturating_add(done);
-            let part = self
-                .memory
-                .accessible(at, len.saturating_sub(done).min(CHUNK), false);
-            let step = if part == 0 {
-                Err(Errno::EFAULT)
-            } else {
-                buf.resize(part as usize, 0);
-                self.memory
-                    .read(host, at, &mut buf)
-                    .and_then(|()| host.write_console(stream, &buf).map_err(Errno::from))
-            };
-            match step {
-                Ok(0) => break,
-                Ok(n) => done = done.saturating_add(n as u64),
-                // What was written before the error counts; the next call reports the error.
-                Err(e) if done == 0 => return Err(e),
-                Err(_) => break,
+    /// Only the thread's name. The other options are about features that are not there.
+    pub(crate) fn prctl(&mut self, host: &mut impl Host, option: u64, arg: u64) -> Reply {
+        match int(option) {
+            prctl::PR_SET_NAME => {
+                let name = self.memory.read_text(host, arg, 16)?;
+                self.comm = short_name(&name);
             }
+            prctl::PR_GET_NAME => self.memory.write(host, arg, &self.comm)?,
+            _ => return Err(Errno::EINVAL),
         }
-        Ok(done)
-    }
-
-    /// `readv` and `writev`: `one` for each buffer until one is not filled.
-    pub(crate) fn vectored<H: Host>(
-        &mut self,
-        host: &mut H,
-        fd: u64,
-        vectors: u64,
-        count: u64,
-        one: impl Fn(&mut Self, &mut H, u64, u64, u64) -> Reply,
-    ) -> Reply {
-        self.files.get(fd)?;
-        if count > MAX_VECTORS {
-            return Err(Errno::EINVAL);
-        }
-        let mut table = alloc::vec![0; count.saturating_mul(16) as usize];
-        self.memory.read(host, vectors, &mut table)?;
-        let table: Vec<[u64; 2]> = table
-            .as_chunks::<16>()
-            .0
-            .iter()
-            .filter_map(|entry| words(entry))
-            .collect();
-        let total = table
-            .iter()
-            .try_fold(0u64, |sum, [_, len]| sum.checked_add(*len));
-        if total.is_none_or(|t| i64::try_from(t).is_err()) {
-            return Err(Errno::EINVAL);
-        }
-        let mut done = 0u64;
-        for [addr, len] in table.into_iter().filter(|[_, len]| *len != 0) {
-            match one(self, host, fd, addr, len) {
-                Ok(n) => {
-                    done = done.saturating_add(n);
-                    if n < len {
-                        break;
-                    }
-                }
-                Err(e) if done == 0 => return Err(e),
-                Err(_) => break,
-            }
-        }
-        Ok(done)
-    }
-
-    pub(crate) fn dup2(&mut self, old: u64, new: u64) -> Reply {
-        if int(old) == int(new) {
-            return self.files.get(old).map(|_| u64::from(int(new)));
-        }
-        self.files.duplicate_to(old, new, self.open_files(), false)
-    }
-
-    pub(crate) fn dup3(&mut self, old: u64, new: u64, flags: u64) -> Reply {
-        if int(old) == int(new) || int(flags) & !raw::O_CLOEXEC != 0 {
-            return Err(Errno::EINVAL);
-        }
-        self.files
-            .duplicate_to(old, new, self.open_files(), int(flags) != 0)
-    }
-
-    pub(crate) fn fcntl(&mut self, fd: u64, command: u64, arg: u64) -> Reply {
-        let file = self.files.get(fd)?;
-        match int(command) {
-            command @ (raw::F_DUPFD | raw::F_DUPFD_CLOEXEC) => {
-                let limit = self.open_files();
-                let lowest = usize::try_from(int(arg))
-                    .ok()
-                    .filter(|n| *n < limit)
-                    .ok_or(Errno::EINVAL)?;
-                self.files
-                    .duplicate(fd, lowest, limit, command == raw::F_DUPFD_CLOEXEC)
-            }
-            raw::F_GETFD => Ok(u64::from(self.files.close_on_exec(fd)?)),
-            raw::F_SETFD => {
-                self.files
-                    .set_close_on_exec(fd, arg & u64::from(raw::FD_CLOEXEC) != 0)?;
-                Ok(0)
-            }
-            raw::F_GETFL if file == File::Input => Ok(u64::from(raw::O_RDONLY)),
-            raw::F_GETFL => Ok(u64::from(raw::O_WRONLY)),
-            _ => Err(Errno::EINVAL),
-        }
-    }
-
-    pub(crate) fn ioctl(&mut self, host: &mut impl Host, fd: u64, request: u64, arg: u64) -> Reply {
-        self.files.get(fd)?;
-        let (columns, rows) = host.console_size().ok_or(Errno::ENOTTY)?;
-        match int(request) {
-            ioctl::TIOCGWINSZ => {
-                let [[a, b], [c, d]] = [rows.to_le_bytes(), columns.to_le_bytes()];
-                self.memory.write(host, arg, &[a, b, c, d, 0, 0, 0, 0])?;
-                Ok(0)
-            }
-            _ => Err(Errno::ENOTTY),
-        }
-    }
-
-    pub(crate) fn fstat(&mut self, host: &mut impl Host, fd: u64, addr: u64) -> Reply {
-        self.files.get(fd)?;
-        // A terminal is a character device; anything else that carries bytes looks like a pipe.
-        let mode = if host.console_size().is_some() {
-            raw::S_IFCHR | 0o620
-        } else {
-            raw::S_IFIFO | 0o600
-        };
-        let user = self.config.user;
-        let stat = Stat {
-            nlink: 1,
-            mode,
-            uid: user,
-            gid: user,
-            ..Stat::default()
-        };
-        self.memory.write(host, addr, &stat.to_bytes())?;
         Ok(0)
     }
 
@@ -292,7 +151,11 @@ impl Process {
     fn wants_input(&self, entry: &[u8; POLLFD]) -> bool {
         let [a, b, c, d, events, ..] = *entry;
         let fd = u32::from_le_bytes([a, b, c, d]);
-        u32::from(events) & raw::POLLIN != 0 && self.files.get(u64::from(fd)) == Ok(File::Input)
+        u32::from(events) & raw::POLLIN != 0
+            && matches!(
+                self.files.get(u64::from(fd)).map(|open| &open.file),
+                Ok(Object::Console { input: true, .. })
+            )
     }
 
     /// Fill in `revents` and count the entries that have any.
@@ -302,12 +165,25 @@ impl Process {
             let wants_input = self.wants_input(entry);
             let [a, b, c, d, events, _, result, result_high] = entry;
             let fd = u32::from_le_bytes([*a, *b, *c, *d]);
+            let requested = u32::from(*events) & (raw::POLLIN | raw::POLLOUT);
             let revents = match self.files.get(u64::from(fd)) {
                 // A negative descriptor is skipped.
-                _ if fd as i32 >= 0 && self.files.get(u64::from(fd)).is_err() => raw::POLLNVAL,
-                Ok(File::Output(_)) => u32::from(*events) & raw::POLLOUT,
-                Ok(File::Input) if wants_input && host.wait_console(deadline) => raw::POLLIN,
-                _ => 0,
+                Err(_) if (fd as i32) < 0 => 0,
+                Err(_) => raw::POLLNVAL,
+                Ok(open) if matches!(open.file, Object::Console { .. }) => {
+                    let input = if wants_input && host.wait_console(deadline) {
+                        raw::POLLIN
+                    } else {
+                        0
+                    };
+                    let output = if open.writable() {
+                        requested & raw::POLLOUT
+                    } else {
+                        0
+                    };
+                    input | output
+                }
+                Ok(_) => requested,
             };
             [*result, *result_high] = (revents as u16).to_le_bytes();
             ready = ready.saturating_add(u64::from(revents != 0));
@@ -340,11 +216,16 @@ impl Process {
             return Err(Errno::EINVAL);
         }
         let prot = protection(prot)?;
-        if flags & raw::MAP_ANONYMOUS == 0 {
-            // Input and output cannot be mapped.
-            self.files.get(fd)?;
-            return Err(Errno::ENODEV);
-        }
+        let file = if flags & raw::MAP_ANONYMOUS != 0 {
+            None
+        } else {
+            let node = self.mapped_file(fd)?;
+            // Changes would have to reach the file.
+            if flags & raw::MAP_TYPE != raw::MAP_PRIVATE && prot.writable() {
+                return Err(Errno::ENODEV);
+            }
+            Some(node)
+        };
         let place = if flags & raw::MAP_FIXED_NOREPLACE != 0 {
             Place::Free(addr)
         } else if flags & raw::MAP_FIXED != 0 {
@@ -352,7 +233,17 @@ impl Process {
         } else {
             Place::Any(addr)
         };
-        self.memory.map(host, place, len, prot)
+        let Some(node) = file else {
+            return self.memory.map(host, place, len, prot);
+        };
+        let start = self.memory.map(host, place, len, Protection::ReadWrite)?;
+        let filled = fill(host, node, offset, start, len).map_err(Errno::from);
+        let done = filled.and_then(|()| self.memory.protect(host, start, len, prot));
+        if let Err(e) = done {
+            self.memory.unmap(host, start, len)?;
+            return Err(e);
+        }
+        Ok(start)
     }
 
     pub(crate) fn mprotect(
