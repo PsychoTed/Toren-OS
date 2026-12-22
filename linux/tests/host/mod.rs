@@ -19,6 +19,7 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
 use std::ptr::null_mut;
 use std::sync::mpsc;
+use std::thread::JoinHandle;
 use std::time::Duration;
 pub use toren_linux::ram::Tree;
 use toren_linux::{
@@ -81,6 +82,42 @@ pub struct Tracee {
     current: i32,
     /// When to interrupt the program.
     interrupt_at: u64,
+}
+
+/// No program of these tests needs this long, also on a busy computer.
+const LIMIT: Duration = Duration::from_secs(180);
+
+/// Ends a process that takes too long, and says which one it was: a test that only waits tells
+/// nobody why.
+pub struct TimeLimit {
+    ended: Option<mpsc::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl TimeLimit {
+    /// The process must not be waited for before this is dropped or the limit is over, so that its
+    /// number stays its own.
+    pub fn new(process: u32, what: String) -> TimeLimit {
+        let (ended, wait) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            if wait.recv_timeout(LIMIT) == Err(mpsc::RecvTimeoutError::Timeout) {
+                eprintln!("{what} still runs after {LIMIT:?} and is ended");
+                // SAFETY: takes plain numbers.
+                unsafe { libc::kill(process as i32, libc::SIGKILL) };
+            }
+        });
+        TimeLimit {
+            ended: Some(ended),
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for TimeLimit {
+    fn drop(&mut self) {
+        drop(self.ended.take());
+        let _ = self.thread.take().map(JoinHandle::join);
+    }
 }
 
 fn check(result: libc::c_long) -> io::Result<libc::c_long> {
@@ -229,6 +266,7 @@ impl Tracee {
         // Not inside a system call: nothing to restart.
         regs.orig_rax = u64::MAX;
         self.set_registers(&regs)?;
+        let mut stopped = false;
         // Leaving the emulated call can count as a step of its own.
         loop {
             self.trace(libc::PTRACE_SINGLESTEP, 0)?;
@@ -238,12 +276,17 @@ impl Tracee {
                 [libc::SIGTRAP, libc::SIGSTOP].contains(&signal),
                 "signal {signal} in a system call of the test host"
             );
+            stopped |= signal == libc::SIGSTOP;
             if self.registers()?.rip != at {
                 break;
             }
         }
         let result = self.registers()?.rax as i64;
         self.set_registers(&saved)?;
+        if stopped {
+            // That was for the program, and whoever sent it counts on it.
+            self.stop(self.current);
+        }
         if result < 0 {
             Err(Error::from_raw_os_error(-result as i32))
         } else {
@@ -630,6 +673,8 @@ impl Tracee {
         // Somebody can already have sent a signal.
         first.state = State::Asks(Event::Interrupt);
         self.threads.insert(process.thread(), first);
+        let what = format!("program {} in the library", self.shared.pid);
+        let limit = TimeLimit::new(self.child.id(), what);
         let status = loop {
             let seen = self.shared.changes();
             process.look(&mut self);
@@ -639,6 +684,7 @@ impl Tracee {
                 (false, None) => self.wait_for_something(&process, seen),
             }
         };
+        drop(limit);
         for number in process.unsupported() {
             eprintln!(
                 "program {}: system call {number} is not supported",
