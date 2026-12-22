@@ -20,7 +20,7 @@ on one virtual CPU, on Intel and AMD. A Linux guest needs these things that it d
 | VM and virtual CPU as capabilities, exits handed to user mode | kernel, ABI | Only an in-kernel test may create a guest |
 | A virtual machine monitor: loads Linux, answers exits, virtual console and network card | user mode | Nothing |
 | A guest image | `tools/driver-vm` | Kernel and init program build and run in QEMU. No firmware and no Wi-Fi login yet |
-| Handing over a USB device | `xhci-driver`, VMM | Nothing |
+| Handing over a USB device | `xhci-driver`, VMM | The guest's side works (`try-usb.sh`), nothing in Toren |
 | IOMMU: DMA and interrupt remapping, function reset | kernel | Tables are found (DMAR, IVRS), nothing is enforced |
 
 The guest keeps x87/SSE only (AVX stays hidden), which 64-bit Linux accepts.
@@ -103,8 +103,11 @@ repository.
   could be attacked, and the guest has no address on the network.
 * **User space:** one program of ours, plus the Wi-Fi login program (`iwd` or `wpa_supplicant`, chosen at step
   6). No shell, no package manager, no disk.
-* **USB devices** arrive through `vhci-hcd`. It wants a stream socket and does not require TCP, so it should work
-  without IP; not tried yet.
+* **USB devices** arrive through `vhci-hcd`, over a local socket and a `virtio` console port, so it works without
+  IP. **Tried on 2026-12-22** (`try-usb.sh`): an imitated USB network adapter outside the guest, which plays
+  the part of `xhci-driver`, is found by Linux's own driver, and Toren's network code gets an address and 20 ping
+  answers through it. No real device has been forwarded yet, and a Wi-Fi card asks for more: it loads
+  its firmware over USB.
 * **Firmware:** unmodified files from `linux-firmware`, next to the kernel and never built into it (MediaTek's
   terms forbid that).
 * **The same bytes every time:** kernel and RAM disk were built twice in different directories with identical

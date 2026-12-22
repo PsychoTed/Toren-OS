@@ -7,8 +7,9 @@
 //! `driver-vm: carrier 0` or `1` whenever that changes.
 
 use std::ffi::{CStr, CString};
-use std::io;
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::{fs, mem, ptr, thread, time::Duration};
 
 /// The driver of the card towards Toren.
@@ -190,6 +191,57 @@ fn serve(card: &Card, toren: &OwnedFd) -> io::Result<()> {
     }
 }
 
+/// The virtual port, named `usb`, that a USB device's transfers come through.
+fn usb_port() -> Option<fs::File> {
+    let port = fs::read_dir("/sys/class/virtio-ports")
+        .ok()?
+        .filter_map(Result::ok)
+        .find(|port| {
+            fs::read_to_string(port.path().join("name")).is_ok_and(|name| name.trim() == "usb")
+        })?;
+    let path = std::path::Path::new("/dev").join(port.file_name());
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .ok()
+}
+
+/// Plugs the host's USB device into Linux's virtual USB controller. The port carries the
+/// device's speed and number (`u32` each, big-endian, as `enum usb_device_speed` and any value
+/// but 0), then USB/IP messages in both directions until the device is unplugged.
+fn plug_usb(mut port: fs::File) -> io::Result<()> {
+    let mut head = [0; 8];
+    port.read_exact(&mut head)?;
+    let [speed, device] =
+        [&head[..4], &head[4..]].map(|b| b.iter().fold(0u32, |n, b| n << 8 | u32::from(*b)));
+    // The controller takes over a connected stream socket; this program carries the bytes
+    // between it and the port.
+    let (kernel, ours) = UnixStream::pair()?;
+    // `enum usb_device_speed`: 5 and up go to the second, USB 3 half of the eight-port hubs.
+    let first = if speed >= 5 { 8 } else { 0 };
+    fs::write(
+        "/sys/devices/platform/vhci_hcd.0/attach",
+        format!("{first} {} {device} {speed}", kernel.as_raw_fd()),
+    )?;
+    drop(kernel);
+    println!("driver-vm: usb device {device} speed {speed}");
+    let copy = |mut from: Box<dyn Read + Send>, mut to: Box<dyn Write + Send>| {
+        thread::spawn(move || {
+            let mut buffer = vec![0; 64 * 1024];
+            while let Ok(length @ 1..) = from.read(&mut buffer) {
+                if to.write_all(&buffer[..length]).is_err() {
+                    break;
+                }
+            }
+        })
+    };
+    let incoming = copy(Box::new(port.try_clone()?), Box::new(ours.try_clone()?));
+    copy(Box::new(ours.try_clone()?), Box::new(port));
+    let _ = incoming.join();
+    ours.shutdown(std::net::Shutdown::Both)
+}
+
 fn main() {
     for (kind, at) in [
         (c"proc", c"/proc"),
@@ -201,6 +253,12 @@ fn main() {
         }
     }
     println!("driver-vm: started");
+    if let Some(port) = usb_port() {
+        thread::spawn(|| match plug_usb(port) {
+            Ok(()) => println!("driver-vm: usb device gone"),
+            Err(error) => println!("driver-vm: FAIL usb: {error}"),
+        });
+    }
     let toren = loop {
         match find(true).map(|card| open(&card, true)) {
             Some(Ok(socket)) => break socket,
