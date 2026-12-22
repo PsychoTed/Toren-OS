@@ -184,7 +184,7 @@ core during the stress test). `nop` after `sti` provides a guaranteed window.
 
 * **Process = address space + thread.** `process::spawn` creates an `AddressSpace`, copies the program's
 segments to new pages (via HHDM, before they are mapped, so that user code is never writable in
-user space), maps a stack (16 KiB below `0x7FFF\_FFF0\_0000`, guard page below) and starts
+user space), maps a stack (16 KiB at a random address, guard page below) and starts
 a kernel thread that jumps to ring 3 with `iretq`. The process is held by the thread in the scheduler and
 dropped when the thread is reaped, so no owned value remains on the kernel stack which is never unwound.
 * **The image is checked before anything else** (`process::check\_image`, DOS-027, DOS-028): each

@@ -37,7 +37,7 @@ Status reflects what is merged on `main`, not what is planned.
 |0.10|aarch64 in QEMU `virt`, then Raspberry Pi 5 (V3D graphics)||
 |0.11|Audio (ADR-0018): Toren Audio Service, USB Audio Class 2, USB MIDI, exclusive channel access, shared buffers. Requirement: missed deadlines are measured with 64 samples at 48 kHz on real hardware||
 |later|Browser ([ADR-0032](adr/0032-network-stack-and-browser-track.md)): one content process per site holding only a fetch endpoint and a surface. Stage 1 in pure Rust (Blitz + `vello_cpu`, Boa for JavaScript; needs 0.9 and the Rust `std` target, [ADR-0029](adr/0029-app-facing-rust-api.md)), stage 2 Servo (also needs mlibc and a C++ toolchain for SpiderMonkey)||
-|later|Linux compatibility (start with a statically linked program; user-space ASLR, [#637](https://github.com/PsychoTed/Toren-OS/issues/637), must be done first, and the checked-arithmetic lint, [#640](https://github.com/PsychoTed/Toren-OS/issues/640), is planned before it) and Proton, advanced graphics, Wine, ASIO bridge for Wine (ADR-0018), bundled emulators||
+|later|Linux compatibility (start with a statically linked program; user-space ASLR, [#637](https://github.com/PsychoTed/Toren-OS/issues/637), had to come first and is done; the checked-arithmetic lint, [#640](https://github.com/PsychoTed/Toren-OS/issues/640), is planned before it) and Proton, advanced graphics, Wine, ASIO bridge for Wine (ADR-0018), bundled emulators||
 
 ### 0.5 "Usable" checklist
 

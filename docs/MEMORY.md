@@ -238,6 +238,7 @@ from 364 to 188 KiB.
 | SMEP, SMAP, UMIP | on if the CPU has them (`-cpu max` in QEMU). The kernel never touches user memory directly | `security`, `crash smap`, `crash smep` |
 | User-mode programs cannot halt the kernel | exceptions in ring 3 terminate the process (`USER_FAULT`), and so does a fault on the `iretq` back to ring 3 (DOS-204); gates in the IDT have DPL 0; no I/O bitmap | `selftest` (user_faults) |
 | KASLR for the kernel, randomized start for heap and stacks | on (RDRAND if present, otherwise TSC, which is weak) | `security` |
+| Randomized addresses for programs: image, first stack, startup page, and the window with heap, thread stacks and shared buffers (DOS-228) | on, new for every start | `selftest` (aslr) |
 | Guard pages below every stack (at least 128 KiB unmapped) and before the heap | on. Stack overflow causes double fault on a dedicated IST stack with clear message | `crash stack` |
 | First 4 KiB (and entire lower half) unmapped | on | `crash null` |
 | Zeroing: pages when handed out, heap and slab objects when freed | on | `selftest` |
@@ -258,6 +259,35 @@ after an external review. Now the kernel's image is mirrored read-only, and `sec
 virtual and physical audits. Every writable alias of an executable kernel frame is counted
 as a violation. The legacy `security --json` field `jit_aliases` is always zero.
 
+## Address randomization for programs (DOS-228)
+
+A memory bug in a program is much harder to use when the attacker does not know where anything is.
+Every start of a program gets new random addresses, from the kernel's random generator
+(`kernel/src/entropy.rs`). User space is divided so that random placements never collide with each
+other or with an address a program picks itself:
+
+| Range | What | Who picks | Possible places |
+|---|---|---|---|
+| `0x1_0000` – `0x100_0000_0000` (1 TiB) | free: fixed addresses, `ET_EXEC` images (later non-PIE Linux programs) | the file or the program | - |
+| `0x100_0000_0000` – `0x4000_0000_0000` | the program's mapping window: heap, thread stacks, shared memory, MMIO and DMA buffers | `libtoren::window` | about 2^34 |
+| `0x4000_0000_0000` – `0x7000_0000_0000` | the program image (static PIE) | the loader, `elf::layout` | about 2^33 |
+| `0x7000_0000_0000` – 2 MiB below the end | the first stack with its guard page, and the startup page | `process::StackPlace` | about 2^31 (stack) |
+
+- **The program relocates itself** (`libtoren::relocate`), as static PIE does on Linux. The kernel
+  would otherwise parse one more untrusted table, and relocations made by the program can only reach
+  memory it may write, so code and read-only data need no exception from W^X.
+- **The window, not `mem_map(0)`.** A kernel-chosen address per mapping was considered. Heaps that
+  grow in place need a reserved range after them, `pci_dma_alloc_map` already returns the device
+  address, and the page tables of a process are freed only when it ends, so mapping and unmapping at
+  ever new places would use up its memory quota. One random start per process keeps the layout that
+  the compiler checks (`const` asserts), costs no kernel code, and works for all four mapping calls.
+- **Limits.** Distances inside the image and inside the window are constant, so one leaked pointer
+  reveals the rest of that area, but not the other two. On a CPU without RDRAND/RDSEED the values
+  come from timing jitter only.
+- **Crash reports** give the instruction pointer as an offset in the image (`USER_FAULT`, the PCI
+  driver line, `hwinfo`): the address in the ELF file, so `addr2line -e <program> <rip>` works, and
+  the log does not reveal where the process was.
+
 ## W^X and compatibility (JIT, emulators, Wine)
 
 The kernel's executable mappings are established at boot. Runtime kernel
@@ -267,7 +297,7 @@ passes after it is removed. The test never executes from the alias.
 
 ADR-0015 reserves dynamic code generation for user processes with an explicit
 JIT capability. The current ABI has no JIT operation or grant. A normal
-program can load a static executable image, and its `mem_map` requests for
+program can load its executable image, and its `mem_map` requests for
 executable data still fail. Any future JIT grant must be explicit, including
 for system services.
 
@@ -360,9 +390,10 @@ chooses pool. Open question: how is "preferably" (requirement vs. preference) ex
 
 ## Security (target state beyond what exists)
 
-- ASLR for processes: decided (John, 2026-12-21), and it must be in place before Linux programs run
-  (DOS-228, [#637](https://github.com/PsychoTed/Toren-OS/issues/637)). Guard pages around user-mode
-  thread stacks.
+- Read-only relocated data (RELRO) for programs: their pointer tables (`.data.rel.ro`, `.got`) stay
+  writable after start, because no syscall can take write access away from a page. The kernel's own
+  are read-only (DOS-188).
+- Guard pages around user-mode thread stacks as a rule of the kernel, not of each program.
 - CET shadow stack on x86 where available. ARM: PAN/PXN. Cortex-A76 (Pi 5) lacks PAC, BTI and MTE.
 - `unsafe` only in listed and audited modules (K5 in SECURITY_MODEL.md). Rust eliminates the largest
   bug class (roughly 70% of serious security bugs in Chromium are memory errors [1]) but is not a
