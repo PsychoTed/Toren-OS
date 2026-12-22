@@ -13,12 +13,10 @@ outputs:
 runs:
   using: composite
   steps:
-    - uses: ./.github/actions/remove-microsoft-apt-source
     - name: Tools
-      shell: bash
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf xorriso gdisk mtools dosfstools exfatprogs
+      uses: ./.github/actions/apt-packages
+      with:
+        packages: qemu-system-x86 ovmf xorriso gdisk mtools dosfstools exfatprogs
     - name: Rust (per rust-toolchain.toml)
       shell: bash
       # The musl target is for the Linux test programs of the case `linux-programs`.

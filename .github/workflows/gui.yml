@@ -8,7 +8,7 @@ on:
       - "user/gui-control-server/src/**"
       - "user/toren-settings/src/**"
       - ".github/workflows/gui.yml"
-      - ".github/actions/remove-microsoft-apt-source/**"
+      - ".github/actions/apt-packages/**"
       - "rust-toolchain.toml"
   pull_request:
     paths:
@@ -16,7 +16,7 @@ on:
       - "user/gui-control-server/src/**"
       - "user/toren-settings/src/**"
       - ".github/workflows/gui.yml"
-      - ".github/actions/remove-microsoft-apt-source/**"
+      - ".github/actions/apt-packages/**"
       - "rust-toolchain.toml"
 
 permissions:
@@ -33,14 +33,13 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
-      - uses: ./.github/actions/remove-microsoft-apt-source
       - name: Check desktop and toolkit colour roles
         run: python3 gui/check-colours.py
       - name: Install Linux window dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libsdl2-dev
-          rustup component add rustfmt clippy
+        uses: ./.github/actions/apt-packages
+        with:
+          packages: libsdl2-dev
+      - run: rustup component add rustfmt clippy
       - name: Check formatting and lint
         run: |
           cargo fmt --manifest-path gui/Cargo.toml --check

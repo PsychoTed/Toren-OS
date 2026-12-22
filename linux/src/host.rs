@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use crate::{Info, Registers};
+use crate::{Info, Registers, Terminal};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -470,8 +470,14 @@ pub trait Host {
     /// Return how many bytes were read, 0 at the end of the input. Only called when
     /// [`Source::ConsoleInput`] is ready.
     fn read_console(&mut self, buf: &mut [u8]) -> Result<usize, HostError>;
-    /// Columns and rows, or `None` when the program does not run on a terminal.
+    /// Columns and rows, 0 if they are not known, or `None` when the program does not run on a terminal.
     fn console_size(&mut self) -> Option<(u16, u16)>;
+    /// The settings of the terminal, which all programs on it share.
+    fn terminal(&mut self) -> Terminal;
+    /// Change them, for what is typed from now on. Only called when there is a terminal.
+    fn set_terminal(&mut self, terminal: &Terminal);
+    /// Drop what was typed and not read yet.
+    fn drop_console_input(&mut self);
 
     fn now(&mut self, clock: Clock) -> u64;
     /// Bytes of memory that the program can have, and how many of them are free.
@@ -560,6 +566,7 @@ pub mod testing {
         pub errors: Vec<u8>,
         pub input: Vec<u8>,
         pub size: Option<(u16, u16)>,
+        pub terminal: Terminal,
         pub time: u64,
         pub tree: Tree,
         pub pipes: PipeTable,
@@ -709,6 +716,18 @@ pub mod testing {
 
         fn console_size(&mut self) -> Option<(u16, u16)> {
             self.size
+        }
+
+        fn terminal(&mut self) -> Terminal {
+            self.terminal
+        }
+
+        fn set_terminal(&mut self, terminal: &Terminal) {
+            self.terminal = *terminal;
+        }
+
+        fn drop_console_input(&mut self) {
+            self.input.clear();
         }
 
         fn memory(&mut self) -> [u64; 2] {

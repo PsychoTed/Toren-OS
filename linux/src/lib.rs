@@ -35,6 +35,7 @@ mod signal_frame;
 mod signals;
 mod sockets;
 mod stack;
+mod terminal;
 mod threads;
 
 pub use elf::{ElfError, Image, Segment};
@@ -50,3 +51,4 @@ pub use memory::{AddressSpace, Range};
 pub use process::{Config, LoadError, Outcome, Process, Program, Registers, Start};
 pub use signal_calls::Fault;
 pub use signals::{Detail, Info};
+pub use terminal::Terminal;
