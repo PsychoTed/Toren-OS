@@ -532,6 +532,13 @@ pub(crate) fn virtual_guest_host_irq(vector: u8) {
     irq::dispatch_acknowledged(vector);
 }
 
+/// As above, and then what the interrupt entry does after it: let another thread run. With interrupts off.
+#[cfg(feature = "hypervisor")]
+pub(crate) fn virtual_guest_host_irq_and_schedule(vector: u8) {
+    irq::dispatch_acknowledged(vector);
+    irq::schedule_after(vector);
+}
+
 #[cfg(feature = "hypervisor")]
 pub(crate) fn virtual_guest_tsc_per_ms() -> u64 {
     apic::tsc_per_ms()

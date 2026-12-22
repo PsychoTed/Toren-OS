@@ -14,6 +14,8 @@
 #![no_std]
 #![no_main]
 
+mod vm;
+
 use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -490,6 +492,9 @@ extern "C" fn start(startup: *const u8) -> ! {
                 fail(61, b"boot-file");
             }
             exit(0);
+        }
+        if &e[..len] == b"vm-creator" {
+            vm::probe(u64::from(u32_at(e, 24)), args.strip_prefix(b"vm ").unwrap_or(b""));
         }
         if &e[..len] == b"pci-device" {
             if args == b"pci-fault" {

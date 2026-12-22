@@ -195,6 +195,7 @@ impl X86VcpuSetupConfig {
             return Ok(());
         }
 
+        self.intercepted_mmio.try_reserve(1).map_err(|_| X86VcpuError::NoMemory)?;
         self.intercepted_mmio.push(range);
         Ok(())
     }

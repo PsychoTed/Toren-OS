@@ -87,6 +87,28 @@ pub(crate) fn user_speculation_policy() -> UserSpeculation {
     }
 }
 
+/// Before a guest runs: empties the L1 data cache of whatever this CPU has worked with, where the processor
+/// lets a guest read it (L1TF, CVE-2018-3646). The same command clears the buffers that `VERW` does.
+/// The other hardware thread of the core can still fill it: SMT is not covered.
+#[cfg(feature = "hypervisor")]
+pub(crate) fn flush_before_guest() {
+    const IA32_FLUSH_CMD: u32 = 0x10b;
+    const L1D_FLUSH: u32 = 1 << 28;
+    const ARCH_CAPABILITIES: u32 = 1 << 29;
+    /// Not affected, or the hypervisor below has done it.
+    const RDCL_NO: u64 = 1 << 0;
+    const SKIP_L1DFL_VMENTRY: u64 = 1 << 3;
+    if cpuid(0, 0)[0] < 7 {
+        return;
+    }
+    let features = cpuid(7, 0)[3];
+    if features & L1D_FLUSH != 0
+        && (features & ARCH_CAPABILITIES == 0 || rdmsr(IA32_ARCH_CAPABILITIES) & (RDCL_NO | SKIP_L1DFL_VMENTRY) == 0)
+    {
+        wrmsr(IA32_FLUSH_CMD, 1);
+    }
+}
+
 pub(crate) fn ibpb(fill_rsb: bool) {
     // The local CPU enumerated support for IA32_PRED_CMD.IBPB.
     if fill_rsb {
