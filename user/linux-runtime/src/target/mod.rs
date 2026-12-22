@@ -61,7 +61,7 @@ fn run(startup: Startup<'_>) -> u32 {
     // `startup` stays where it is as long as the process lives.
     unsafe {
         let stack = window(STACK);
-        if libtoren::mem_map(stack, STACK_SIZE, heap::MAP_WRITE).is_err() {
+        if libtoren::mem_map(stack, STACK_SIZE, heap::MAP_WRITE | heap::MAP_ON_DEMAND).is_err() {
             fail("no memory");
         }
         enter::on_stack(stack + STACK_SIZE, begin, &raw const startup as u64)

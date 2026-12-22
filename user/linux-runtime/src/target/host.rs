@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! What the library needs from the system, with Toren's system calls.
 
-use super::heap::MAP_WRITE;
+use super::heap::{MAP_ON_DEMAND, MAP_WRITE};
 use super::threads::Threads;
 use crate::files::{Disk, Service};
 use crate::pages::{Pages, State};
@@ -102,12 +102,12 @@ fn drop_pages(range: Range<u64>) {
     }
 }
 
-/// New zeroed pages, all or nothing.
+/// New zeroed pages, all or nothing. They are there when the program touches them.
 fn new_pages(range: Range<u64>, flags: u64) -> Result<(), HostError> {
     for (at, len) in pieces(range.clone()) {
         // SAFETY: the library gives the program only addresses outside the runtime, and the kernel
         // refuses pages that are mapped.
-        if let Err(e) = unsafe { libtoren::mem_map(at, len, flags) } {
+        if let Err(e) = unsafe { libtoren::mem_map(at, len, flags | MAP_ON_DEMAND) } {
             if at > range.start {
                 drop_pages(range.start..at);
             }

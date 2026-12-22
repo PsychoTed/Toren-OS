@@ -589,12 +589,10 @@ pub fn alloc() -> Option<PhysicalBlock> {
 }
 
 /// Pages that will be there when they are needed. Dropping it gives back those that were not taken.
-#[cfg_attr(not(feature = "selftest"), allow(dead_code))]
 pub struct Promise {
     pages: u64,
 }
 
-#[cfg_attr(not(feature = "selftest"), allow(dead_code))]
 impl Promise {
     /// Of no pages.
     pub const fn new() -> Self {
@@ -627,6 +625,7 @@ impl Promise {
         BUDDY.lock().promised -= pages;
     }
 
+    #[cfg(feature = "selftest")]
     pub fn pages(&self) -> u64 {
         self.pages
     }
@@ -677,6 +676,11 @@ pub fn boot_excluded_pages() -> u64 {
 pub fn stats() -> (u64, u64) {
     let b = BUDDY.lock();
     (b.total, b.free)
+}
+
+/// How many of the free pages belong to a [`Promise`].
+pub fn promised() -> u64 {
+    BUDDY.lock().promised
 }
 
 /// Antal lediga block per storlek, för `mem -v`.
@@ -775,7 +779,6 @@ pub fn test_promise() -> bool {
     free_block(block);
 
     // The real one: what is taken, given back and dropped.
-    let promised = || BUDDY.lock().promised;
     let before = promised();
     let mut promise = Promise::new();
     check("an empty promise has nothing", promise.take().is_none());
