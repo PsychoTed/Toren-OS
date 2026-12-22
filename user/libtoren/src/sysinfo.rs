@@ -24,6 +24,8 @@ pub mod kind {
     pub const POOLS: u64 = 11;
     /// Uptime, timer calibration and the RTC date (ABI 0.30).
     pub const CLOCK: u64 = 12;
+    /// Hardware and firmware data the kernel left out (ABI 0.50).
+    pub const SKIPPED: u64 = 13;
 }
 
 /// Most bytes one call returns.
