@@ -12,6 +12,7 @@ use crate::protocol::{
 };
 use alloc::boxed::Box;
 use alloc::vec;
+use alloc::vec::Vec;
 use tfs::crypto::Entropy;
 use tfs::dev::{BlockDevice, IoError, MemDevice};
 use tfs::format::LABEL_MAGIC;
@@ -36,6 +37,19 @@ pub const POOL_BLOCKS: u64 = 2048;
 /// appends fill an 8 MiB pool at 48% of it with 128 KiB chunks and at 76% with 16 KiB
 /// (John's choice, 2026-12-15; reports/tfs-capacity-8mib.md in the project files).
 const CHUNK_LOG2: u8 = 14;
+
+/// The chunk that was read last. TFS reads and checks a chunk whole, but a request asks for at
+/// most a message of it: without this, reading a file in order reads every chunk about five times.
+///
+/// Whatever may change a file forgets it first ([`Service::settle`], [`Service::drop_changes`]).
+#[derive(Default)]
+struct LastRead {
+    obj: u64,
+    /// Where in the file `data` begins.
+    start: u64,
+    /// Empty: nothing is kept. Shorter than a chunk: the file ends there.
+    data: Vec<u8>,
+}
 
 /// The volume the service creates and serves.
 pub const VOLUME: &[u8] = b"home";
@@ -65,6 +79,7 @@ pub struct Service<D: BlockDevice = MemDevice> {
     grants: objects::Grants,
     /// Clients that work in a folder by object number ([`trees`]).
     trees: trees::Trees,
+    last_read: LastRead,
 }
 
 /// The secrets of a new encrypted pool (docs/CRYPTO.md, "Key slots"). The recovery key is
@@ -407,6 +422,7 @@ impl<D: BlockDevice> Service<D> {
             sealed,
             grants: objects::Grants::default(),
             trees: trees::Trees::default(),
+            last_read: LastRead::default(),
         };
         for (path, data) in SEED {
             service.write(path, 0, data).map_err(|_| FsError::Aborted)?;
@@ -456,6 +472,7 @@ impl<D: BlockDevice> Service<D> {
             sealed,
             grants: objects::Grants::default(),
             trees: trees::Trees::default(),
+            last_read: LastRead::default(),
         };
         // What a crash left. If it cannot be removed it only takes room.
         let _ = service.empty_unlinked();
@@ -565,14 +582,46 @@ impl<D: BlockDevice> Service<D> {
         }
         let room = out.len().checked_sub(8).ok_or(ERR_INTERNAL)?;
         let len = inode.size.saturating_sub(offset).min(room as u64) as usize;
-        let data = if len == 0 {
-            alloc::vec::Vec::new()
-        } else {
-            fs.read(vol, obj, offset, len).map_err(code)?
-        };
         out[..8].copy_from_slice(&inode.size.to_le_bytes());
-        out[8..8 + data.len()].copy_from_slice(&data);
-        Ok(8 + data.len())
+        Ok(8 + self.read_file(obj, offset, &mut out[8..8 + len])?)
+    }
+
+    /// Read the file `obj` from `offset`. Returns how much, which is less than asked for only at
+    /// the end of the file.
+    fn read_file(&mut self, obj: u64, offset: u64, out: &mut [u8]) -> Result<usize, Code> {
+        const CHUNK: usize = 1 << CHUNK_LOG2;
+        let mut done = 0;
+        while done < out.len() {
+            let Some(at) = offset.checked_add(done as u64) else {
+                break;
+            };
+            let start = at & !(CHUNK as u64 - 1);
+            let last = &self.last_read;
+            if last.data.is_empty() || (last.obj, last.start) != (obj, start) {
+                let mut data = self.forget_read();
+                data.resize(CHUNK, 0);
+                let (fs, vol) = self.fs()?;
+                let len = fs.read_into(vol, obj, start, &mut data).map_err(code)?;
+                data.truncate(len);
+                self.last_read = LastRead { obj, start, data };
+            }
+            let data = &self.last_read.data;
+            let rest = data.get((at - start) as usize..).unwrap_or_default();
+            let len = rest.len().min(out.len() - done);
+            out[done..done + len].copy_from_slice(&rest[..len]);
+            done += len;
+            if data.len() < CHUNK {
+                break;
+            }
+        }
+        Ok(done)
+    }
+
+    /// Before a file may change. Returns the memory, to use again.
+    fn forget_read(&mut self) -> Vec<u8> {
+        let mut data = core::mem::take(&mut self.last_read.data);
+        data.clear();
+        data
     }
 
     /// Write `data` at `offset`; offset 0 creates the file or truncates it first.
@@ -658,6 +707,7 @@ impl<D: BlockDevice> Service<D> {
 
     /// Drop everything since the last commit.
     fn drop_changes(&mut self) {
+        self.forget_read();
         if self.fs.as_mut().is_some_and(|fs| fs.discard().is_err()) {
             self.remount();
         }
@@ -690,7 +740,6 @@ pub const MAX_REPLY: usize = libtoren::wire::MAX_MESSAGE - libtoren::wire::HEADE
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec::Vec;
 
     fn service() -> Service {
         Service::new(1024, [7; 32], 1).unwrap()

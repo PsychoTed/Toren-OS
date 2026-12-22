@@ -177,6 +177,7 @@ impl<D: BlockDevice> Service<D> {
 
     /// The client of tree `id` is gone.
     pub fn close_tree(&mut self, id: usize) {
+        self.forget_read();
         if let Some(tree) = self.trees.list.remove(&id) {
             for node in tree.held {
                 // If it cannot be removed now, the next mount does it.
@@ -207,6 +208,7 @@ impl<D: BlockDevice> Service<D> {
 
     /// Before somebody else changes something: a failure of theirs drops only their own change.
     pub(super) fn settle(&mut self) {
+        self.forget_read();
         // Those who lose something are told in their next request.
         let _ = self.save();
     }
@@ -457,8 +459,7 @@ impl<D: BlockDevice> Service<D> {
                 let len = u32::from_le_bytes(fields.take()?) as usize;
                 fields.end()?;
                 let len = len.min(out.len());
-                fs.read_into(vol, node, offset, &mut out[..len])
-                    .map_err(code)
+                self.read_file(node, offset, &mut out[..len])
             }
             TREE_READ_LINK => {
                 fields.end()?;
@@ -519,6 +520,7 @@ impl<D: BlockDevice> Service<D> {
         out: &mut [u8],
         now_ns: u64,
     ) -> Result<usize, Code> {
+        self.forget_read();
         let (fs, vol) = (self.fs.as_mut().ok_or(ERR_INTERNAL)?, self.vol);
         let tree = self.trees.list.get(&id).ok_or(ERR_INTERNAL)?;
         let mut bytes = 0;

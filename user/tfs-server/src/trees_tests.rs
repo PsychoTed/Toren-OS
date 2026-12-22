@@ -5,13 +5,16 @@
 use super::*;
 use crate::files::{Disk, Service as Channel};
 use crate::protocol::{
-    ERR_GRANTS_FULL, ERR_LOST, TREE_HOLD, TREE_LOOKUP, TREE_READ, TREE_STAT, TREE_SYNC, TREE_WRITE,
+    ERR_GRANTS_FULL, ERR_LOST, KIND_FILE, TREE_CREATE, TREE_HOLD, TREE_LOOKUP, TREE_READ,
+    TREE_STAT, TREE_SYNC, TREE_WRITE,
 };
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use proptest::prelude::*;
 use std::format;
+use tfs::dev::{BlockDevice, IoError, MemDevice};
+use tfs::format::BLOCK_SIZE;
 use tfs::fs::ROOT_OBJ;
 use toren_linux::ram::Tree;
 use toren_linux::{Files, HostError, Kind, Node};
@@ -279,6 +282,21 @@ fn lost_changes_end_the_tree() {
         let answer = request(&shared, 0, op, &[&file.to_le_bytes()]);
         assert_eq!(answer, refused(ERR_LOST));
     }
+}
+
+#[test]
+fn what_was_read_is_lost_with_the_change() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    let file = files.create(root, b"f", Kind::File, 0o600).unwrap();
+    files.write_file(file, 0, b"old").unwrap();
+    files.sync().unwrap();
+    files.write_file(file, 0, b"new").unwrap();
+    let service = &mut shared.borrow_mut().0;
+    assert_eq!(read(service, b"/linux/f").unwrap(), b"new");
+    service.lose();
+    assert_eq!(read(service, b"/linux/f").unwrap(), b"old");
 }
 
 #[test]
@@ -577,4 +595,67 @@ proptest! {
         prop_assert_eq!(unlinked(&mut crashed.borrow_mut().0), 0);
         pairs.find(&mut ram, &mut open(&crashed, 0));
     }
+}
+
+/// Counts the blocks that are read.
+struct Counted(MemDevice, Rc<core::cell::Cell<usize>>);
+
+impl BlockDevice for Counted {
+    fn block_count(&self) -> u64 {
+        self.0.block_count()
+    }
+    fn read(&mut self, block: u64, buf: &mut [u8]) -> Result<(), IoError> {
+        self.1.set(self.1.get() + buf.len() / BLOCK_SIZE);
+        self.0.read(block, buf)
+    }
+    fn write(&mut self, block: u64, buf: &[u8]) -> Result<(), IoError> {
+        self.0.write(block, buf)
+    }
+    fn flush(&mut self) -> Result<(), IoError> {
+        self.0.flush()
+    }
+    fn discard(&mut self, block: u64, count: u64) -> Result<(), IoError> {
+        self.0.discard(block, count)
+    }
+}
+
+#[test]
+fn a_file_read_in_order_is_read_once() {
+    const SIZE: usize = 512 << 10;
+    let blocks = Rc::new(core::cell::Cell::new(0));
+    let device = Counted(MemDevice::new(2048), blocks.clone());
+    let mut service = Service::create(device, [7; 32], 1).unwrap();
+    service
+        .mutate(b"/linux", |fs, vol, dir, name| {
+            fs.mkdir(vol, dir, name).map(drop)
+        })
+        .unwrap();
+    let root = service.open_tree(0, b"/linux", 5).unwrap().to_le_bytes();
+    let mut out = [0; MAX_REPLY];
+    let mut ask = |op, parts: &[&[u8]]| {
+        let (answer, len) = service.handle_tree(0, op, &parts.concat(), &mut out, 5);
+        assert_eq!(answer, op);
+        out[..len].to_vec()
+    };
+    let made = ask(
+        TREE_CREATE,
+        &[&root, &[KIND_FILE], &0o644_u16.to_le_bytes(), b"big"],
+    );
+    let node = &made[..8];
+    let data: Vec<u8> = (0..SIZE).map(|i| (i / 7) as u8).collect();
+    for (i, piece) in data.chunks(4000).enumerate() {
+        ask(TREE_WRITE, &[node, &(i as u64 * 4000).to_le_bytes(), piece]);
+    }
+    ask(TREE_SYNC, &[]);
+    blocks.set(0);
+    let mut back = Vec::new();
+    while back.len() < SIZE {
+        let at = (back.len() as u64).to_le_bytes();
+        back.extend(ask(TREE_READ, &[node, &at, &4080_u32.to_le_bytes()]));
+    }
+    assert!(back == data);
+    let read = blocks.get();
+    std::println!("{read} blocks read for {}", SIZE / BLOCK_SIZE);
+    // The data, and for each of the 32 chunks the few blocks that lead to it.
+    assert!(read <= SIZE / BLOCK_SIZE + 32 * 8, "{read} blocks read");
 }
