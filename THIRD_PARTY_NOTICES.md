@@ -98,6 +98,9 @@ patch and rerun the Intel and AMD guest tests when updating this dependency.
 | `src/cpuid.rs`, `src/vmx/vcpu.rs`, `src/svm/vcpu.rs` | One list of the CPUID leaves a guest sees, for both backends; everything else reads as zero. It names KVM as the hypervisor, offers the TSC deadline timer and hides features whose MSRs are refused. |
 | all of `src/` | `x86_vlapic` is removed: APIC MSRs leave the guest, no APIC page exists, and the host answers. On Intel, CR8 is intercepted and does nothing. |
 | `src/svm/vcpu.rs`, `src/vmx/vcpu.rs`, `src/vmx/vmcs.rs` | AMD: do not intercept CR3 writes or RDTSC, decode control-register writes without decode assists, use the real length of the instruction on both. Give #UD to the guest unless asked to intercept it. An unknown exit reason or vector 0 is an error, not a panic. |
+| `src/vmx/vcpu.rs`, `src/svm/vcpu.rs` | A finished instruction ends the interrupt shadow of STI and MOV SS. |
+| `src/vmx/vcpu.rs`, `src/pending_event.rs`, `src/lib.rs` | A virtual CPU can move to another CPU between runs: `bind` sets the EPT pointer and flushes, and only a bound one is cleared when dropped. |
+| `src/vmx/vcpu.rs`, `src/svm/vcpu.rs`, `src/types.rs`, `src/pending_event.rs` | Guest addresses wrap instead of overflowing, an instruction has at most 15 bytes, running out of memory is an error, and so is an exit or access that cannot be handled (DOS-245). |
 | `src/host.rs`, `src/vmx/vcpu.rs`, `src/svm/vcpu.rs` | Require a host protection check after VM exit and before restoring interrupts or dispatching the exit (DOS-054). |
 
 ## GUI component research spike

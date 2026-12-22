@@ -88,7 +88,7 @@ ESP_SPARSE := build/esp.sparse
 QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
 .PHONY: all user installer esp-image kernel kernel-selftest iso iso-selftest iso-hwtest img-hwtest run run-selftest run-uefi run-serial check-arm kernel-lint app-docs test test-build-checks metrics metrics-add \
-        changelog-check changelog-preview changelog-release test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions \
+        changelog-check changelog-preview changelog-release test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions test-virtual-machine \
         test-virtual-guest-emulated clean
 
 all: iso
@@ -204,14 +204,16 @@ img-hwtest: iso-hwtest
 # The internal guest test requires nested KVM.
 test-virtual-guest-extended: GUEST_CASE := virtual_guest_extended
 test-virtual-guest-restrictions: GUEST_CASE := virtual_guest_restrictions
-test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions:
+# Guests started by a program, through the calls of ADR-0044.
+test-virtual-machine: GUEST_CASE := virtual_machine
+test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions test-virtual-machine:
 	@test -r /dev/kvm && test -w /dev/kvm || { echo "The guest test requires access to /dev/kvm." >&2; exit 2; }
 	@command -v qemu-system-x86_64 >/dev/null || { echo "The guest test requires qemu-system-x86_64." >&2; exit 2; }
 	$(MAKE) iso ARCH=x86_64 KERNEL_FEATURES=hypervisor KERNEL_TARGET_DIR=target/hypervisor \
 	    ISO_ROOT=build/iso_root_hypervisor ISO=build/toren-x86_64-hypervisor.iso
 	TEST_VIRTUAL_GUEST=1 TEST_GUEST_CASE=$(or $(GUEST_CASE),virtual_guest) bash tests/run.sh
 
-# The same three tests with AMD virtualization emulated by QEMU: any machine and CI can run them.
+# The same tests with AMD virtualization emulated by QEMU: any machine and CI can run them.
 test-virtual-guest-emulated:
 	$(MAKE) iso ARCH=x86_64 KERNEL_FEATURES=hypervisor KERNEL_TARGET_DIR=target/hypervisor \
 	    ISO_ROOT=build/iso_root_hypervisor ISO=build/toren-x86_64-hypervisor.iso

@@ -2,11 +2,20 @@
 
 use alloc::collections::VecDeque;
 
+use crate::{X86VcpuError, X86VcpuResult};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PendingEvent {
     pub(crate) vector: u8,
     pub(crate) err_code: Option<u32>,
     pub(crate) level_triggered: bool,
+}
+
+/// An empty queue with room for more than a caller that waits for `has_pending_event` can fill.
+pub(crate) fn new_queue() -> X86VcpuResult<VecDeque<PendingEvent>> {
+    let mut queue = VecDeque::new();
+    queue.try_reserve(8).map_err(|_| X86VcpuError::NoMemory)?;
+    Ok(queue)
 }
 
 pub(crate) fn queue_pending_event(queue: &mut VecDeque<PendingEvent>, event: PendingEvent) {
