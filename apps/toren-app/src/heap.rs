@@ -105,9 +105,9 @@ unsafe impl GlobalAlloc for Locked {
 fn map(heap: &mut Heap) -> Result<(), libtoren::Error> {
     // SAFETY: nothing else in an app uses `BASE..BASE + SIZE`, and an
     // empty heap means it has not been mapped yet.
-    unsafe { libtoren::mem_map(BASE, INITIAL, MAP_WRITE)? };
+    unsafe { libtoren::mem_map(libtoren::window(BASE), INITIAL, MAP_WRITE)? };
     // SAFETY: the range was just mapped writable, zeroed and is used by nothing else.
-    unsafe { heap.init(BASE as *mut u8, INITIAL as usize) };
+    unsafe { heap.init(libtoren::window(BASE) as *mut u8, INITIAL as usize) };
     Ok(())
 }
 
@@ -116,7 +116,7 @@ fn map(heap: &mut Heap) -> Result<(), libtoren::Error> {
 /// caller holds the lock). Pages mapped before a failure are kept.
 fn grow(heap: &mut Heap, layout: Layout) -> Result<(), libtoren::Error> {
     let top = heap.top() as u64;
-    let end = BASE + RESERVE;
+    let end = libtoren::window(BASE) + RESERVE;
     let room = end.saturating_sub(top);
     // The block, its alignment and the allocator's bookkeeping.
     let want = (layout.size() as u64)

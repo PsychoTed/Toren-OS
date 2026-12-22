@@ -49,8 +49,9 @@ fn decode(start: libtoren::startup::Startup<'_>) -> Option<()> {
     // SAFETY: disjoint windows reserved for this one-shot process, each
     // larger than the largest memory object. Never borrow shared memory.
     unsafe {
-        if libtoren::mem_map_object(input, INPUT, false).ok()? != n.div_ceil(4096) as u64
-            || libtoren::mem_map_object(output, OUTPUT, true).ok()? != 1
+        if libtoren::mem_map_object(input, libtoren::window(INPUT), false).ok()?
+            != n.div_ceil(4096) as u64
+            || libtoren::mem_map_object(output, libtoren::window(OUTPUT), true).ok()? != 1
         {
             return None;
         }
@@ -59,14 +60,22 @@ fn decode(start: libtoren::startup::Startup<'_>) -> Option<()> {
     let bytes = unsafe { core::slice::from_raw_parts_mut((&raw mut COPY).cast::<u8>(), n) };
     for (i, b) in bytes.iter_mut().enumerate() {
         // SAFETY: page count checked above, take one private snapshot.
-        *b = unsafe { (INPUT as *const u8).add(i).read_volatile() };
+        *b = unsafe {
+            (libtoren::window(INPUT) as *const u8)
+                .add(i)
+                .read_volatile()
+        };
     }
     let mut height = None;
     let values = theme::check_with_panel(id, bytes, &mut height).1?;
     let record = reader::encode(&values, height);
     for (i, b) in record.iter().enumerate() {
         // SAFETY: the fixed record fits in one writable output page.
-        unsafe { (OUTPUT as *mut u8).add(i).write_volatile(*b) };
+        unsafe {
+            (libtoren::window(OUTPUT) as *mut u8)
+                .add(i)
+                .write_volatile(*b)
+        };
     }
     // Test only: even a complete valid record must be ignored on failure.
     #[cfg(feature = "test-reader")]
@@ -76,7 +85,11 @@ fn decode(start: libtoren::startup::Startup<'_>) -> Option<()> {
         },
         "forged" => {
             // SAFETY: simulate an untrusted writer within the result page.
-            unsafe { (OUTPUT as *mut u8).add(4).write_volatile(65) };
+            unsafe {
+                (libtoren::window(OUTPUT) as *mut u8)
+                    .add(4)
+                    .write_volatile(65)
+            };
         }
         "fault" => panic!("theme reader test"),
         _ => {}

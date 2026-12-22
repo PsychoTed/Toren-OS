@@ -52,7 +52,7 @@ impl Cache {
             return Err(Error::NoMemory);
         }
         // SAFETY: This is the cache's exclusive arena, unmapped here.
-        unsafe { mem_map(BASE, total, 1) }?;
+        unsafe { mem_map(libtoren::window(BASE), total, 1) }?;
         self.mapped = total;
         let (columns, overlay, _) = self.tables(&plan);
         plan.columns(&theme, columns, overlay);
@@ -75,10 +75,14 @@ impl Cache {
         // only the display thread uses them, one paint or load at a time,
         // and the three slices are disjoint.
         unsafe {
-            let columns = core::slice::from_raw_parts_mut(BASE as *mut u32, width);
-            let layer = core::slice::from_raw_parts_mut((BASE as *mut u32).add(width), overlay);
+            let columns =
+                core::slice::from_raw_parts_mut(libtoren::window(BASE) as *mut u32, width);
+            let layer = core::slice::from_raw_parts_mut(
+                (libtoren::window(BASE) as *mut u32).add(width),
+                overlay,
+            );
             let row = core::slice::from_raw_parts_mut(
-                (BASE as *mut u8).add((width + overlay) * 4),
+                (libtoren::window(BASE) as *mut u8).add((width + overlay) * 4),
                 width * 4,
             );
             (columns, layer, row)
@@ -120,7 +124,7 @@ impl Cache {
         if self.mapped != 0 {
             // SAFETY: No references survive load/paint and this is the
             // existing anonymous mapping of the private arena.
-            let _ = unsafe { mem_unmap(BASE, self.mapped) };
+            let _ = unsafe { mem_unmap(libtoren::window(BASE), self.mapped) };
             self.mapped = 0;
         }
         self.plan = None;
@@ -144,7 +148,7 @@ impl Decoded {
         let owned = OwnedHandle::from_received(handle);
         // SAFETY: This display thread exclusively owns the decoded-pixels
         // arena. The kernel grants this handle only after the writer exits.
-        let pages = unsafe { mem_map_object(handle, DECODED, false) }?;
+        let pages = unsafe { mem_map_object(handle, libtoren::window(DECODED), false) }?;
         let mapping = Self {
             pages,
             _handle: owned,
@@ -158,14 +162,19 @@ impl Decoded {
     fn bytes(&self) -> &[u8] {
         // SAFETY: The mapping is read-only, its size has been checked and
         // no writable handles or mappings survive the decoder's exit.
-        unsafe { core::slice::from_raw_parts(DECODED as *const u8, DECODED_BYTES as usize) }
+        unsafe {
+            core::slice::from_raw_parts(
+                libtoren::window(DECODED) as *const u8,
+                DECODED_BYTES as usize,
+            )
+        }
     }
 }
 
 impl Drop for Decoded {
     fn drop(&mut self) {
         // SAFETY: The borrow from bytes cannot outlive the mapping.
-        let _ = unsafe { mem_unmap(DECODED, self.pages * PAGE) };
+        let _ = unsafe { mem_unmap(libtoren::window(DECODED), self.pages * PAGE) };
     }
 }
 // Display-thread-only mapping, between the decoder and composition arenas.
@@ -181,14 +190,19 @@ struct Blurred {
 impl Drop for Blurred {
     fn drop(&mut self) {
         // SAFETY: all samples borrow this mapping, so none survive Drop.
-        let _ = unsafe { mem_unmap(GLASS, self.bytes) };
+        let _ = unsafe { mem_unmap(libtoren::window(GLASS), self.bytes) };
     }
 }
 
 impl Blurred {
     fn pixels(&self) -> &[crate::glass::Pixel] {
         // SAFETY: build initialized count pixels and no writer survives it.
-        unsafe { core::slice::from_raw_parts(GLASS as *const crate::glass::Pixel, self.count) }
+        unsafe {
+            core::slice::from_raw_parts(
+                libtoren::window(GLASS) as *const crate::glass::Pixel,
+                self.count,
+            )
+        }
     }
 }
 
@@ -208,10 +222,13 @@ impl Cache {
         }
         // SAFETY: exclusive display arena. The previous cache was dropped
         // before mapping, and this whole span ends below COMPOSITE.
-        unsafe { mem_map(GLASS, bytes, 1) }?;
+        unsafe { mem_map(libtoren::window(GLASS), bytes, 1) }?;
         // SAFETY: exactly count + scratch pixels fit in the mapping above.
         let buffer = unsafe {
-            core::slice::from_raw_parts_mut(GLASS as *mut crate::glass::Pixel, count + scratch)
+            core::slice::from_raw_parts_mut(
+                libtoren::window(GLASS) as *mut crate::glass::Pixel,
+                count + scratch,
+            )
         };
         let (data, tmp) = buffer.split_at_mut(count);
         // Reuse the full-size column arena only while initializing. Restore

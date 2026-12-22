@@ -7,7 +7,7 @@ so decoders and descriptor handling can be tested on a Linux host.
 ```sh
 cargo test --locked --manifest-path user/Cargo.toml
 cargo test --locked --manifest-path gui/proto/Cargo.toml
-RUSTFLAGS="-C relocation-model=static -C link-arg=--image-base=0x400000" \
+RUSTFLAGS="-C relocation-model=pic" \
   cargo build --locked --manifest-path user/Cargo.toml --release --target x86_64-unknown-none
 python3 user/check-elf.py user/target/x86_64-unknown-none/release/ipc-demo-{client,server}
 ```
@@ -92,7 +92,7 @@ demo presents on that output.
 
 `gui-control-pixels.rs` contains the demo's audited raw pixel access. In both
 static, single-threaded executables, the demo keeps the two 48 MiB arenas
-starting at `0x5000_0000` free for pixel objects, outside the ELF image and
+starting at offset `0x5000_0000` of the mapping window (`libtoren::window`) free for pixel objects, outside the ELF image and
 stack (one window buffer of a whole 4K screen each, GUI-123).
 This is a demo address-layout convention. The range is mapped only on demand
 and the kernel rejects a map that overlaps existing pages. Pixel access uses raw volatile byte operations on the OS mapping and

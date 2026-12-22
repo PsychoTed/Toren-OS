@@ -63,8 +63,8 @@ unsafe impl GlobalAlloc for Locked {
 /// Map the heap's pages and give them to the allocator. Called once, before any allocation.
 pub fn init() -> Result<(), libtoren::Error> {
     // SAFETY: nothing else in this program uses `BASE..BASE + SIZE`.
-    unsafe { libtoren::mem_map(BASE, SIZE, MAP_WRITE)? };
+    unsafe { libtoren::mem_map(libtoren::window(BASE), SIZE, MAP_WRITE)? };
     // SAFETY: the range was just mapped writable, zeroed and is used by nothing else.
-    HEAP.with(|h| unsafe { h.init(BASE as *mut u8, SIZE as usize) });
+    HEAP.with(|h| unsafe { h.init(libtoren::window(BASE) as *mut u8, SIZE as usize) });
     Ok(())
 }

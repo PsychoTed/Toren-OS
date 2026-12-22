@@ -27,16 +27,16 @@ impl Worker {
         // SAFETY: this fixed RW/NX range is outside the display and pixel
         // arenas, follows an unmapped guard page, and belongs to this worker.
         unsafe {
-            libtoren::mem_map(STACK_BASE, STACK_SIZE, 1)?;
+            libtoren::mem_map(libtoren::window(STACK_BASE), STACK_SIZE, 1)?;
             let stack_top = if cfg!(feature = "test-launcher-start-failure") {
                 0 // The kernel rejects an invalid stack before creating a thread.
             } else {
-                STACK_BASE + STACK_SIZE
+                libtoren::window(STACK_BASE) + STACK_SIZE
             };
             if let Err(error) =
                 libtoren::thread_create(worker_entry as *const () as u64, stack_top, arg)
             {
-                let _ = libtoren::mem_unmap(STACK_BASE, STACK_SIZE);
+                let _ = libtoren::mem_unmap(libtoren::window(STACK_BASE), STACK_SIZE);
                 return Err(error);
             }
         }

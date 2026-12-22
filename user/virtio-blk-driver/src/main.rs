@@ -138,7 +138,7 @@ mod target {
     }
 
     fn window(bar: u8) -> u64 {
-        BAR_VA + u64::from(bar) * BAR_WINDOW
+        libtoren::window(BAR_VA) + u64::from(bar) * BAR_WINDOW
     }
 
     /// A mapped virtio structure. Every field is accessed with its natural
@@ -208,7 +208,7 @@ mod target {
             offset.is_multiple_of(core::mem::align_of::<T>() as u64)
                 && offset + core::mem::size_of::<T>() as u64 <= DMA_PAGES * PAGE
         );
-        core::ptr::without_provenance_mut::<T>((DMA_VA + offset) as usize)
+        core::ptr::without_provenance_mut::<T>((libtoren::window(DMA_VA) + offset) as usize)
     }
 
     fn dma_write<T>(offset: u64, value: T) {
@@ -669,12 +669,13 @@ mod target {
 
         // Bus mastering must be off while DMA is allocated.
         // SAFETY: this range is reserved for DMA and published only below.
-        disk.dma =
-            unsafe { libtoren::pci_dma_alloc_map(device_of(bars), DMA_VA, DMA_PAGES * PAGE) }
-                .map_err(|error| {
-                    report(format_args!("virtio-blk: DMA allocation error {error:?}\n"));
-                    "DMA allocation"
-                })?;
+        disk.dma = unsafe {
+            libtoren::pci_dma_alloc_map(device_of(bars), libtoren::window(DMA_VA), DMA_PAGES * PAGE)
+        }
+        .map_err(|error| {
+            report(format_args!("virtio-blk: DMA allocation error {error:?}\n"));
+            "DMA allocation"
+        })?;
         common.write64(QUEUE_DESC, disk.dma + DESCRIPTORS);
         common.write64(QUEUE_DRIVER, disk.dma + AVAIL);
         common.write64(QUEUE_DEVICE, disk.dma + USED);

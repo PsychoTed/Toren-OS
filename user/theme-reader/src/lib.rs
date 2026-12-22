@@ -53,11 +53,13 @@ pub unsafe fn read(
     let result = mem_create(1)?;
     // SAFETY: fresh input object, private reserved window, no other mappings.
     unsafe {
-        mem_map_object(input.handle(), WINDOW, true)?;
+        mem_map_object(input.handle(), libtoren::window(WINDOW), true)?;
         for (i, b) in bytes.iter().enumerate() {
-            (WINDOW as *mut u8).add(i).write_volatile(*b);
+            (libtoren::window(WINDOW) as *mut u8)
+                .add(i)
+                .write_volatile(*b);
         }
-        mem_unmap(WINDOW, pages * 4096)?;
+        mem_unmap(libtoren::window(WINDOW), pages * 4096)?;
     }
     let grants = [
         SpawnGrant {
@@ -120,11 +122,13 @@ pub unsafe fn read(
     // SAFETY: one private result page, no surviving child writer. Copy
     // volatile bytes before decoding any fields and release the mapping.
     unsafe {
-        mem_map_object(result.handle(), WINDOW, false)?;
+        mem_map_object(result.handle(), libtoren::window(WINDOW), false)?;
         for (i, b) in record.iter_mut().enumerate() {
-            *b = (WINDOW as *const u8).add(i).read_volatile();
+            *b = (libtoren::window(WINDOW) as *const u8)
+                .add(i)
+                .read_volatile();
         }
-        mem_unmap(WINDOW, 4096)?;
+        mem_unmap(libtoren::window(WINDOW), 4096)?;
     }
     reader::validate(&record).ok_or(ImportFailed::Invalid)
 }

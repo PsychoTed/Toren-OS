@@ -223,10 +223,15 @@ mod target {
         }
         // SAFETY: the range is reserved for this stack and owned by the new thread only.
         let started = unsafe {
-            libtoren::mem_map(STACK_BASE, STACK_SIZE, crate::heap::MAP_WRITE).and_then(|_| {
+            libtoren::mem_map(
+                libtoren::window(STACK_BASE),
+                STACK_SIZE,
+                crate::heap::MAP_WRITE,
+            )
+            .and_then(|_| {
                 libtoren::thread_create(
                     work_start as *const () as u64,
-                    STACK_BASE + STACK_SIZE,
+                    libtoren::window(STACK_BASE) + STACK_SIZE,
                     u64::from(block.raw()),
                 )
             })

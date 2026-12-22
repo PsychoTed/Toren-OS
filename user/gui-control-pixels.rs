@@ -65,9 +65,9 @@ impl Pixels {
         alternate: bool,
     ) -> Result<Self, Error> {
         let address = if alternate {
-            ADDRESS + ARENA_BYTES
+            libtoren::window(ADDRESS) + ARENA_BYTES
         } else {
-            ADDRESS
+            libtoren::window(ADDRESS)
         };
         if length == 0 || length as u64 > ARENA_BYTES {
             return Err(Error::InvalidArgument);
