@@ -54,6 +54,9 @@ pub struct Config {
     pub cpus: u32,
     /// CPUID leaf 1, `edx` (`AT_HWCAP`).
     pub hwcap: u32,
+    /// The host tells about every exception ([`Process::fault`]). Memory that the program may write and
+    /// execute needs that, and is refused without.
+    pub faults: bool,
     /// The kernel release `uname` reports.
     pub release: &'static str,
 }

@@ -13,7 +13,7 @@ use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU32, Ordering};
 use libtoren::{Deadline, Error, Handle, Notification, window};
 use linux_image::PAGE;
-use toren_linux::{HostError, Outcome, Registers};
+use toren_linux::{Bases, HostError, Outcome, Registers};
 
 /// What a process can have (docs/ABI.md, `thread_create`).
 const THREADS: usize = 16;
@@ -97,12 +97,12 @@ impl Threads {
 
     /// Start a thread that is like the calling one but for these values. It runs when the lock is
     /// free.
-    pub fn start(&mut self, registers: &Registers, fs_base: u64) -> Result<u32, HostError> {
+    pub fn start(&mut self, registers: &Registers, bases: Bases) -> Result<u32, HostError> {
         let mut deadline = None;
         loop {
             let state = |place: &Place| place.state.load(Ordering::Acquire);
             if let Some(free) = PLACES.iter().position(|place| state(place) == FREE) {
-                match self.start_in(free, registers, fs_base) {
+                match self.start_in(free, registers, bases) {
                     Err(Error::NoMemory) => {}
                     result => return result.map_err(|_| HostError::NoMemory),
                 }
@@ -117,7 +117,7 @@ impl Threads {
         }
     }
 
-    fn start_in(&mut self, i: usize, registers: &Registers, fs_base: u64) -> Result<u32, Error> {
+    fn start_in(&mut self, i: usize, registers: &Registers, bases: Bases) -> Result<u32, Error> {
         let (place, known) = (&PLACES[i], &mut self.known[i]);
         let stack = stack(i);
         if known.wake.is_none() {
@@ -132,7 +132,7 @@ impl Threads {
         let area = place.area.get();
         // SAFETY: the place is free and the lock is held.
         unsafe {
-            prepare(area, i, *registers, fs_base);
+            prepare(area, i, *registers, bases);
             (*area).save_vectors();
         }
         place.state.store(TAKEN, Ordering::Release);
@@ -156,14 +156,14 @@ fn stack(place: usize) -> u64 {
 
 /// # Safety
 /// Nothing else uses `area`, which belongs to `place`.
-unsafe fn prepare(area: *mut Area, place: usize, registers: Registers, fs_base: u64) {
+unsafe fn prepare(area: *mut Area, place: usize, registers: Registers, bases: Bases) {
     // SAFETY: from the contract.
     unsafe {
         (*area).registers = registers;
         (*area).stack = stack(place) + STACK_SIZE;
         (*area).itself = area as u64;
         (*area).place = place;
-        (*area).fs_base = fs_base;
+        (*area).bases = bases;
     }
 }
 
@@ -256,7 +256,7 @@ pub fn run(runtime: Runtime, registers: Registers) -> Error {
     // SAFETY: there is no other thread yet, and this one takes the first place.
     let Err(e) = unsafe {
         *LOCK.runtime.get() = Some(runtime);
-        prepare(area, 0, registers, 0);
+        prepare(area, 0, registers, Bases::default());
         enter::program(area)
     };
     e
