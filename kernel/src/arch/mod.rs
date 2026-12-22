@@ -64,6 +64,7 @@ pub enum Key {
     Left,
     Right,
     CtrlC,
+    CtrlD,
     CtrlL,
     /// Console scrollback (`crate::console::scroll_key`): one page back.
     PageUp,

@@ -133,7 +133,7 @@ never a fault in the kernel.
 
 | No. | Name | Arguments → value |
 |---|---|---|
-| 0 | `abi_version` | → `(major << 32) \| minor`, currently 0.48 |
+| 0 | `abi_version` | → `(major << 32) \| minor`, currently 0.49 |
 | 1 | `exit` | `code` (32 bits). Terminates the process and all its threads. Never returns |
 | 2 | `yield` | Yield the CPU |
 | 3 | `debug_write` | `ptr`, `len` (at most 4096, UTF-8) → byte count. `NO_MEMORY` if the kernel cannot allocate the buffer. Temporary: removed when the console becomes a service |
@@ -448,7 +448,7 @@ this, because PCI functions use MSI and the kernel's own lines are refused. `Gpi
 A key from `console_read` is a Unicode scalar value for a character, already decoded with
 the keyboard layout, or an editing key above U+10FFFF: `0x110001` Enter, `0x110002`
 Backspace, `0x110003` Tab, `0x110004` Ctrl+C, `0x110005` Ctrl+L, `0x110006` Up, `0x110007`
-Down, `0x110008` Left, `0x110009` Right. Page Up/Down, Scroll Lock and Pause never arrive:
+Down, `0x110008` Left, `0x110009` Right, `0x11000A` Ctrl+D (ABI 0.49). Page Up/Down, Scroll Lock and Pause never arrive:
 the console's scrollback consumes them. Only the kernel creates `console` capabilities, for
 the shell (`kernel/src/user_shell.rs`); while a program owns the screen, keyboard keys go to
 that program's `input` queue instead, and the serial console's keys always come here.

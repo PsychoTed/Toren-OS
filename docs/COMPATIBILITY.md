@@ -107,13 +107,13 @@ What things take there (`linux/tests/programs/speed.rs`, files in RAM, main at 5
 
 The shell is the program's terminal while it runs (`user/shell/src/target/linux.rs`): it shows what is
 typed, lets Backspace correct it, and hands over whole lines through a page of shared memory. What the
-program has not read when it ends goes to the shell, and Ctrl+C ends the program. In QEMU, BusyBox's `sh`
-runs its built-in commands this way.
+program has not read when it ends goes to the shell, and Ctrl+C ends the program. Ctrl+D hands over an
+unfinished line. On an empty line it ends the input, for good (on Linux only for one read). In QEMU,
+BusyBox's `sh` runs its built-in commands this way.
 
 What a program does not have there yet:
 
-* a terminal that it can ask about or change (`isatty` says no, so `sh` shows no prompt), and Ctrl+D for
-  the end of the input, which the kernel does not pass on as a key,
+* a terminal that it can ask about or change (`isatty` says no, so `sh` shows no prompt),
 * a second process (kernel item 6), and more than 16 threads (item 7),
 * signals that arrive while it computes, and handlers for its own faults (item 5),
 * dynamic linking (item 8).

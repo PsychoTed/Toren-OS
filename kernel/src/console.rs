@@ -1014,6 +1014,8 @@ pub fn test_scrollback() -> bool {
         check("decode_pause", pause == [None, None, Some(Key::Freeze), None, None, None]);
         // The sequence's 0x1D must not leave Ctrl held: a plain `a` follows.
         check("pause_no_ctrl", crate::arch::decode_key(0x1E) == Some(Key::Char('a')) && crate::arch::decode_key(0x9E).is_none());
+        let ctrl_d = [0x1D, 0x20, 0xA0, 0x9D].map(crate::arch::decode_key);
+        check("decode_ctrl_d", ctrl_d == [None, Some(Key::CtrlD), None, None]);
         let page_up = [EXTENDED | 0x49, EXTENDED | 0x49 | KEY_RELEASE];
         let freeze = [0x46, 0x46 | KEY_RELEASE];
         check("page_up_used", push_keys(&page_up) && poll_console().is_none());
