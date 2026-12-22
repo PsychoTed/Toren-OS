@@ -1661,7 +1661,8 @@ def check_glass(monitor, folder):
         wait_for_frame(monitor, "focused terminal pin", lambda w, h, pixel:
                        pixel(terminal, h - 9) == accent and pixel(terminal - 36, h - 9) != accent)
         capture(theme_name + "-pins")
-    pointer_move(monitor, terminal, height - 20)
+    # Right of the pin's middle: the arrow must not cover the marker.
+    pointer_move(monitor, terminal + 8, height - 20)
     pointer_button(monitor, True)
     capture("dock-press")
     pointer_button(monitor, False)
@@ -1674,7 +1675,7 @@ def check_glass(monitor, folder):
     pointer_button(monitor, True)
     pointer_button(monitor, False)
     wait_for_frame(monitor, "restored pin", lambda w, h, pixel: pixel(terminal, h - 9) == accent)
-    pointer_move(monitor, -terminal, 20 - height)
+    pointer_move(monitor, -terminal - 8, 20 - height)
     command("settings reset desktop.dock.pins")
     wait_for_frame(monitor, "default pin restored", lambda w, h, pixel: pixel(w // 2, h - 9) == accent)
     print("Dock: pin order, focus, minimize, restore and reset passed")
