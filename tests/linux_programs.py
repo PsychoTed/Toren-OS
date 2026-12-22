@@ -4,7 +4,8 @@
     linux_programs.py <QEMU monitor socket> <serial log> <folder with the programs>
 
 Every program is started here on the host too, and its lines must come out the same on Toren, in
-one piece. The monitor gets the keys. Exit status 0 if all programs agreed; QEMU is stopped at the
+one piece. One program is first copied to Toren's file service, from partition 2 of a disk, and started
+from there, and one reads what is typed to it. The monitor gets the keys. Exit status 0 if all programs agreed; QEMU is stopped at the
 end in either case.
 """
 import os
@@ -21,9 +22,12 @@ RUNS = [
     ("linux-hello", ["one", "two"], 30, ""),
     ("linux-hello-pie", [], 30, ""),
     ("linux-edges", [], 60, "linux: system call 5000 is not supported\n"),
+    ("/hello", ["from", "disk"], 30, ""),
 ]
+# Typed to `linux-lines`, one line after the answer to the one before. `<` is Backspace.
+TYPED = ["one twx<o", "three", "end"]
 PROMPT = b"toren:/>"
-KEYS = {" ": "spc", "-": "minus"}
+KEYS = {" ": "spc", "-": "minus", "/": "slash", "<": "backspace"}
 
 
 def text(log):
@@ -31,20 +35,20 @@ def text(log):
     return re.sub(rb"\x1b\[[0-9;]*m", b"", data).replace(b"\r", b"")
 
 
-def wait_for_prompt(log, start, seconds):
-    """The output after `start`, up to the next prompt."""
+def wait_for(log, start, seconds, end=PROMPT):
+    """The output after `start`, up to the next prompt or another `end`."""
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         new = text(log)[start:]
-        if PROMPT in new:
-            return new[: new.index(PROMPT)]
+        if end in new:
+            return new[: new.index(end)]
         time.sleep(0.05)
-    raise TimeoutError(f"no prompt after {seconds} s; the output so far:\n{text(log)[start:].decode(errors='replace')}")
+    raise TimeoutError(f"no {end} after {seconds} s; the output so far:\n{text(log)[start:].decode(errors='replace')}")
 
 
 def main():
     monitor, log, programs = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
-    wait_for_prompt(log, 0, 120)
+    wait_for(log, 0, 120)
     # The drivers write to the log for a moment after the first prompt.
     size = -1
     while size != len(text(log)):
@@ -60,18 +64,27 @@ def main():
             time.sleep(0.12)
 
         try:
-            for name, arguments, seconds, note in RUNS:
-                native = subprocess.run(
-                    [name, *arguments], executable=programs / name, env={}, stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE, timeout=30, check=False,
-                    # Programs on Toren are never root.
-                    user="nobody" if os.geteuid() == 0 else None)
-                line = " ".join(["linux", name, *arguments])
-                start = len(text(log))
+            def type_line(line):
                 for key in line:
                     send(f"sendkey {KEYS.get(key, key)} 40")
                 send("sendkey ret 40")
-                output = wait_for_prompt(log, start, seconds)
+
+            def on_linux(name, arguments, typed=b""):
+                return subprocess.run(
+                    [name, *arguments], executable=programs / name.replace("/", "linux-"), env={},
+                    input=typed, stdout=subprocess.PIPE, timeout=30, check=False,
+                    # Programs on Toren are never root.
+                    user="nobody" if os.geteuid() == 0 else None)
+
+            start = len(text(log))
+            type_line("foreign copy 2 /hello /hello")
+            print(wait_for(log, start, 60).decode(errors="replace"))
+            for name, arguments, seconds, note in RUNS:
+                native = on_linux(name, arguments)
+                line = " ".join(["linux", name, *arguments])
+                start = len(text(log))
+                type_line(line)
+                output = wait_for(log, start, seconds)
                 expected = native.stdout + note.encode()
                 if native.returncode != 0:
                     expected += f"The program ended: Exited({native.returncode})\n".encode()
@@ -80,6 +93,25 @@ def main():
                 else:
                     failed += 1
                     print(f"{line}: differs\n--- Linux\n{expected.decode(errors='replace')}\n--- Toren\n{output.decode(errors='replace')}")
+
+            corrected = [re.sub(".<", "", line) for line in TYPED]
+            native = on_linux("linux-lines", [], "".join(line + "\n" for line in corrected).encode())
+            answers = native.stdout.decode().splitlines()
+            start = len(text(log))
+            type_line("linux linux-lines")
+            for line, before in zip(TYPED, answers, strict=True):
+                wait_for(log, start, 30, before.encode() + b"\n")
+                type_line(line)
+            output = wait_for(log, start, 30)
+            # The screen shows the typed lines between the answers.
+            shown = ["linux linux-lines"] + [part for pair in zip(answers, corrected) for part in pair]
+            expected = "\n".join([*shown, f"The program ended: Exited({native.returncode})\n"])
+            output = re.sub(rb".\x08( \x08)?", b"", output).decode(errors="replace")
+            if output == expected:
+                print(f"linux-lines: {len(TYPED)} typed lines and status {native.returncode}, the same as on Linux")
+            else:
+                failed += 1
+                print(f"linux-lines: differs\n--- Expected\n{expected}\n--- Toren\n{output}")
         finally:
             send("quit")
     return 1 if failed else 0

@@ -3,7 +3,8 @@
 //! the library in `../../linux` (ADR-0017, ADR-0042, docs/COMPATIBILITY.md).
 //!
 //! The launcher (`linux` in the shell) starts it from a file that it bundles with `../linux-image`,
-//! with the personality for Linux and the capability `program`, that same file. The arguments are
+//! with the personality for Linux and the capabilities `program` (that same file), `input`
+//! (a page with what the user types, `linux_image::input`) and `wake` (raised when there is more). The arguments are
 //! three numbers: where in memory the program's code is, where its own file starts in the bundle and
 //! how long that is. Then come the program's name and its arguments.
 //!

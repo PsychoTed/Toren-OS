@@ -1,19 +1,31 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! `linux <program> [arguments]`: run a boot program that was made for Linux (ADR-0017).
+//! `linux <program> [arguments]`: run a program that was made for Linux (ADR-0017), a boot module or,
+//! with a path from `/`, a file.
 //!
 //! The process starts from a bundle of `linux-runtime` and the program (`linux-image`), and gets the
-//! same bundle to read as the capability `program`, for the parts that are not code. It gets nothing
-//! else.
+//! same bundle to read as the capability `program`, for the parts that are not code. It also gets a
+//! page in which this shell puts what the user types (`input`), and a notification that says when
+//! (`wake`). It gets nothing else.
+//!
+//! The shell is the program's terminal: it shows what is typed, and hands over whole lines.
 
 use super::launch::program_and_args;
-use super::{NORMAL, RED, Shell};
+use super::{CHILD, DIM, NORMAL, PENDING, RED, Shell};
+use crate::line::{LINE_MAX, Line, Typing, keys, type_to_program};
 use crate::text::Msg;
 use core::fmt::Write;
+use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE};
 use libtoren::{
-    Error, Handle, KILL_ON_CLOSE, LINUX, OwnedHandle, SpawnGrant, launch, mem_create, mem_map,
-    mem_map_object, mem_unmap, process_spawn_as, random_fill, rights, window,
+    Deadline, Endpoint, Error, Handle, KILL_ON_CLOSE, LINUX, Message, Notification, OwnedHandle,
+    SpawnGrant, clock_get, launch, mem_create, mem_map, mem_map_object, mem_unmap, process_bind,
+    process_kill, process_spawn_as, process_status, random_fill, rights, window,
 };
+use linux_image::input::{Input, Writer};
 use linux_image::{Bundle, BundleError, PAGE, bundle};
+
+#[path = "../../../tfs-protocol.rs"]
+#[allow(dead_code)] // Only reading is needed.
+mod protocol;
 
 macro_rules! out {
     ($s:expr, $($arg:tt)*) => {{ let _ = write!($s.out, $($arg)*); }};
@@ -25,12 +37,19 @@ const RUNTIME_AT: u64 = 0x10_0000_0000;
 const PROGRAM_AT: u64 = 0x11_0000_0000;
 const BUNDLE_AT: u64 = 0x12_0000_0000;
 const HEADER_AT: u64 = 0x13_0000_0000;
+const INPUT_AT: u64 = 0x14_0000_0000;
+/// The longest that the file service may take for an answer.
+const FILE_TIME: u64 = 10_000_000_000;
+/// How soon to look again whether the program has read, when no more fits.
+const FULL_TIME: u64 = 50_000_000;
 /// The longest arguments for the runtime, as long as a line can be and three numbers.
-const ARGUMENTS: usize = crate::line::LINE_MAX + 60;
+const ARGUMENTS: usize = LINE_MAX + 60;
 
 enum Failed {
     Toren(Error),
     Program(BundleError),
+    /// The file service's error number.
+    File(u32),
 }
 
 impl From<Error> for Failed {
@@ -76,6 +95,109 @@ impl Mapping {
         // SAFETY: as above, and `self` is borrowed for writing.
         unsafe { core::slice::from_raw_parts_mut(self.at as *mut u8, self.len as usize) }
     }
+}
+
+/// The page that the program reads what the user types from.
+struct Keyboard {
+    object: OwnedHandle,
+    map: Mapping,
+    /// Wakes the program.
+    wake: OwnedHandle,
+    writer: Writer,
+    /// Not finished yet.
+    line: Line,
+}
+
+impl Keyboard {
+    fn new() -> Result<Keyboard, Error> {
+        let object = mem_create(1)?;
+        Ok(Keyboard {
+            map: Mapping::object(object.handle(), INPUT_AT, true)?,
+            object,
+            wake: Notification::create()?,
+            writer: Writer::default(),
+            line: Line::EMPTY,
+        })
+    }
+
+    fn parts(&mut self) -> (&Input, &mut Writer) {
+        // SAFETY: the page is zeroed, mapped as long as `self`, and has room for an `Input`, whose
+        // fields can all be changed by others.
+        (unsafe { &*(self.map.at as *const Input) }, &mut self.writer)
+    }
+
+    /// Whether the longest line fits.
+    fn has_room(&mut self) -> bool {
+        let (input, writer) = self.parts();
+        writer.room(input) > LINE_MAX
+    }
+
+    /// Hand over the line, with a line feed or, if it is empty, as the end of the input.
+    fn send(&mut self, line_feed: bool) {
+        let line = core::mem::replace(&mut self.line, Line::EMPTY);
+        let (input, writer) = self.parts();
+        if line_feed || !line.is_empty() {
+            writer.write(input, line.as_str().as_bytes());
+        } else {
+            writer.end(input);
+        }
+        if line_feed {
+            writer.write(input, b"\n");
+        }
+        let _ = Notification(self.wake.handle()).signal(1);
+    }
+}
+
+/// Read a whole file from the file service into a new memory object. Its own function, so that the
+/// message is not on the stack while the program starts.
+#[inline(never)]
+fn read_file(tfs: Handle, path: &str) -> Result<(OwnedHandle, u64), Failed> {
+    let mut file: Option<(OwnedHandle, Mapping, u64)> = None;
+    let mut at = 0;
+    loop {
+        let mut buf = [0; MAX_MESSAGE];
+        let len = 8 + path.len();
+        let size = protocol::encode(&mut buf, protocol::READ, len);
+        let size = size.map_err(|_| Error::InvalidArgument)?;
+        let request = buf[HEADER_SIZE..size].split_at_mut(8);
+        request.0.copy_from_slice(&u64::to_le_bytes(at));
+        request.1.copy_from_slice(path.as_bytes());
+        let mut message = Message::new(&mut buf)?;
+        message.set_len(size)?;
+        let deadline = clock_get()?.saturating_add(FILE_TIME);
+        Endpoint(tfs).call(&mut message, Deadline::At(deadline))?;
+        let reply = protocol::decode(message.bytes()).map_err(|_| Error::InvalidArgument)?;
+        if reply.op != protocol::READ {
+            let code = reply.payload.first_chunk().map(|c| u32::from_le_bytes(*c));
+            return Err(Failed::File(code.unwrap_or(protocol::ERR_INTERNAL)));
+        }
+        let (size, data) = reply
+            .payload
+            .split_first_chunk()
+            .ok_or(Error::InvalidArgument)?;
+        let size = u64::from_le_bytes(*size);
+        if file.is_none() {
+            let object = mem_create(size.div_ceil(PAGE).max(1))?;
+            let map = Mapping::object(object.handle(), PROGRAM_AT, true)?;
+            file = Some((object, map, size));
+        }
+        let Some((_, map, first_size)) = &mut file else {
+            return Err(Failed::File(protocol::ERR_INTERNAL));
+        };
+        let room = map.bytes_mut().get_mut(at as usize..);
+        let room = room.and_then(|r| r.get_mut(..data.len()));
+        // Somebody writes to the file meanwhile.
+        if size != *first_size || (data.is_empty() && at < size) {
+            return Err(Failed::File(protocol::ERR_BUSY));
+        }
+        room.ok_or(Error::InvalidArgument)?.copy_from_slice(data);
+        at += data.len() as u64;
+        if at >= size {
+            break;
+        }
+    }
+    let (object, _, size) = file.ok_or(Error::InvalidArgument)?;
+    Ok((object, size))
 }
 
 impl Drop for Mapping {
@@ -146,21 +268,107 @@ impl Shell {
             out!(self, "{usage} linux {program}\n");
             return;
         }
-        if !self.known(&programs, &[RUNTIME, name]) {
+        let names = [RUNTIME, name];
+        let from_disk = name.starts_with('/');
+        if !self.known(&programs, if from_disk { &names[..1] } else { &names }) {
             return;
         }
         let name = programs.find(name).unwrap_or(name);
         self.out.flush();
-        match self.start_linux(launcher, name, rest) {
-            Ok(child) => self.wait_child(child),
+        let started = Keyboard::new()
+            .map_err(Failed::Toren)
+            .and_then(|k| Ok((self.start_linux(launcher, name, rest, &k)?, k)));
+        match started {
+            Ok((child, keyboard)) => self.wait_linux(child, keyboard),
             Err(e) => {
                 let text = self.t(Msg::LinuxFailed);
                 let _ = match e {
                     Failed::Toren(e) => writeln!(self.out, "{RED}{text}: {e:?}{NORMAL}"),
-                    Failed::Program(e) => writeln!(self.out, "{RED}{text}: {e:?}{NORMAL}"),
+                    Failed::Program(e) => {
+                        let e = match e {
+                            BundleError::Invalid => "not a program for Linux on x86-64",
+                            BundleError::Address => "it needs addresses that are not free",
+                            BundleError::Segments => "it has too many parts",
+                        };
+                        writeln!(self.out, "{RED}{text}: {e}{NORMAL}")
+                    }
+                    Failed::File(code) => {
+                        let e = protocol::error_text(code);
+                        writeln!(self.out, "{RED}{text}: {e}{NORMAL}")
+                    }
                 };
             }
         }
+    }
+
+    /// Hand the program what is typed until it ends. Ctrl+C ends it.
+    fn wait_linux(&mut self, child: OwnedHandle, mut keyboard: Keyboard) {
+        let bound = process_bind(child.handle(), Some((self.wake, CHILD)));
+        if bound.is_err() {
+            let _ = process_kill(child.handle());
+        }
+        let mut interrupted = false;
+        let status = loop {
+            if let Ok(Some(status)) = process_status(child.handle()) {
+                break status;
+            }
+            while self.count > 0 && keyboard.has_room() {
+                let key = self.next_key();
+                self.typed(&mut keyboard, key);
+            }
+            self.out.flush();
+            let wait = match clock_get() {
+                Ok(now) if self.count > 0 => Deadline::At(now.saturating_add(FULL_TIME)),
+                _ => Deadline::Never,
+            };
+            let _ = self.wake.wait(wait);
+            if self.read_keys_with(true).1 {
+                interrupted = true;
+                let _ = process_kill(child.handle());
+                out!(self, "{DIM}^C{NORMAL}\n");
+            }
+        };
+        // Ctrl+C also cancels what was typed before it, as on Linux.
+        if !interrupted {
+            self.take_back(keyboard);
+        }
+        self.show_status(status);
+    }
+
+    fn typed(&mut self, keyboard: &mut Keyboard, key: u32) {
+        match type_to_program(&mut keyboard.line, key) {
+            Typing::None => {}
+            Typing::Echo(c) => out!(self, "{c}"),
+            Typing::Erase => out!(self, "\x08"),
+            Typing::Line => {
+                out!(self, "\n");
+                keyboard.send(true);
+            }
+            Typing::Send => keyboard.send(false),
+        }
+    }
+
+    /// What the program did not read was meant for the shell, and comes before the keys that wait.
+    fn take_back(&mut self, mut keyboard: Keyboard) {
+        let mut text = [0; PENDING];
+        let (input, writer) = keyboard.parts();
+        let len = writer.take_back(input, &mut text);
+        // A character cut by the end of the buffer is dropped.
+        let text = text[..len].utf8_chunks().next().map_or("", |c| c.valid());
+        let key = |c| match c {
+            '\n' => keys::ENTER,
+            '\t' => keys::TAB,
+            c => c.into(),
+        };
+        let mut all = [0; PENDING];
+        let mut count = 0;
+        let typed = text.chars().chain(keyboard.line.as_str().chars()).map(key);
+        let waiting = (0..self.count).map(|i| self.pending[(self.head + i) % PENDING]);
+        for (to, key) in all.iter_mut().zip(typed.chain(waiting)) {
+            *to = key;
+            count += 1;
+        }
+        (self.pending, self.head, self.count) = (all, 0, count);
     }
 
     fn start_linux(
@@ -168,10 +376,15 @@ impl Shell {
         launcher: Handle,
         name: &str,
         args: &str,
+        keyboard: &Keyboard,
     ) -> Result<OwnedHandle, Failed> {
         let spawner = self.spawner.ok_or(Error::CapDenied)?;
         let (runtime, runtime_len) = launch::image(launcher, RUNTIME)?;
-        let (program, len) = launch::image(launcher, name)?;
+        let (program, len) = if name.starts_with('/') {
+            read_file(self.tfs.ok_or(Error::CapDenied)?, name)?
+        } else {
+            launch::image(launcher, name)?
+        };
         let (image, plan) = make_bundle((runtime.handle(), runtime_len), (program.handle(), len))?;
         let mut line = Arguments {
             bytes: [0; ARGUMENTS],
@@ -181,12 +394,18 @@ impl Shell {
         write!(line, "{base:x} {at:x} {len:x} {name} {args}")
             .map_err(|_| Error::InvalidArgument)?;
         let line = core::str::from_utf8(&line.bytes[..line.len]).unwrap_or_default();
-        let grants = [SpawnGrant {
-            name: "program",
-            handle: image.handle(),
-            rights: rights::READ | rights::MAP,
+        let grant = |name, handle, rights| SpawnGrant {
+            name,
+            handle,
+            rights,
             flags: 0,
-        }];
+        };
+        let shared = rights::READ | rights::WRITE | rights::MAP;
+        let grants = [
+            grant("program", image.handle(), rights::READ | rights::MAP),
+            grant("input", keyboard.object.handle(), shared),
+            grant("wake", keyboard.wake.handle(), rights::RECEIVE),
+        ];
         let image = image.handle();
         Ok(process_spawn_as(
             LINUX,
