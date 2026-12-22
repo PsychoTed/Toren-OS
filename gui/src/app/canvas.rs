@@ -369,10 +369,12 @@ type FocusHandler<M> = Box<dyn Fn(u32) -> M>;
 ///
 /// # Real-time drawing and its cost
 ///
-/// Each frame rebuilds the view and repaints the whole window; there is no
-/// partial invalidation or retained layer, and a game does not need one
-/// yet. Ion Weave (one canvas, a few dozen shapes and texts, 480 × 440) takes
-/// about 2.4 ms per frame for `tick` plus paint in a host release build,
+/// Each frame rebuilds the view; the toolkit compares it with the last one
+/// and repaints only the rectangle around what changed. So a board that
+/// stands still costs little however large the window is, and two small
+/// changes far apart cost as much as all that lies between them. Ion Weave
+/// (one canvas, a few dozen shapes and texts, 480 × 440) takes about 2.4 ms
+/// for `tick` plus a paint of the whole window in a host release build,
 /// 15 % of a 60 Hz frame (16.7 ms). Keep a frame well under that: fewer
 /// texts beat fewer rectangles, since shaping text is the expensive part.
 /// QEMU without KVM is 20-30 times slower (about 60 ms to paint the same
