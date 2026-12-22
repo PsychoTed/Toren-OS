@@ -1062,6 +1062,27 @@ pub fn test_elf_load() -> bool {
     ok
 }
 
+/// Self-test of read-only memory for programs (DOS-234): `elftest relro`
+/// checks `mem_read_only` and then writes to a relocated pointer table, which
+/// must end it with a page fault (vector 14) after its last line.
+#[cfg(feature = "selftest")]
+pub fn test_user_relro() -> bool {
+    use process::ExitStatus;
+    let Some(module) = find_any("elftest") else { return false };
+    let threads = crate::sched::list().len();
+    let kept = crate::selftest::kept_frames();
+    let mut status = None;
+    let out = crate::syscall::capture_debug_write(|| {
+        crate::usertest::expect_user_fault();
+        status = start_any(module, "relro").ok().and_then(|p| p.wait(10_000));
+    });
+    let ok = status == Some(ExitStatus::Faulted(14)) && out == b"elftest: relro write\n";
+    if !ok {
+        crate::test::line(format_args!("user_relro {:?} {:?}", status, core::str::from_utf8(&out)));
+    }
+    ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
+}
+
 /// Self-test of address-space randomization (DOS-228):
 ///
 /// - The places the extreme random values pick are inside their regions:
