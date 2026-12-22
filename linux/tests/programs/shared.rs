@@ -66,7 +66,8 @@ fn child(run: impl FnOnce() -> u8) -> i32 {
             assert!(pid > 0);
             let mut status = 0i32;
             call(WAIT4, [pid as usize, &raw mut status as usize, 0, 0, 0, 0]);
-            status
+            // Whether Linux also wrote a core file depends on how the machine is set up.
+            status & !0x80
         }
     }
 }
