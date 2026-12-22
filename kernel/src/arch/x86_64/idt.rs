@@ -216,11 +216,11 @@ global_asm!(
 extern "C" fn page_fault(f: &Frame) {
     const WRITE: u64 = 1 << 1;
     const USER: u64 = 1 << 2;
-    // Any other bit is a page that is there, a broken entry, or code: these
-    // pages are never executable.
-    if f.error & !WRITE == USER
+    const FETCH: u64 = 1 << 4;
+    // Any other bit is a page that is there, or a broken entry.
+    if f.error & !(WRITE | FETCH) == USER
         && let Some(p) = crate::sched::current_process()
-        && p.space().touch(read_cr2(), f.error & WRITE != 0)
+        && p.space().touch(read_cr2(), f.error & WRITE != 0, f.error & FETCH != 0)
     {
         drop(p);
         // As after an interrupt: another thread may have ended the process.

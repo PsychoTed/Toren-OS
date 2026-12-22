@@ -16,15 +16,17 @@ pub const OK: u32 = 0;
 /// Reply only, empty: the request makes no sense.
 pub const FAILURE: u32 = 0xffff_ffff;
 
-/// 0 to 5 are what the guest says (tools/driver-vm/init/src/wifi.rs). 0: no network asked for, or no Wi-Fi card.
+/// 0 to 6 are what the guest says (tools/driver-vm/init/src/wifi.rs). 0: the card is ready, and no network is asked for.
 pub const IDLE: u8 = 0;
 pub const JOINING: u8 = 1;
 pub const JOINED: u8 = 2;
 pub const WRONG_PASSWORD: u8 = 3;
 pub const NOT_FOUND: u8 = 4;
 pub const BAD_REQUEST: u8 = 5;
-/// The guest has not said anything about the network yet.
-pub const ASKED: u8 = 6;
+/// Linux has found no Wi-Fi card that it can use, or not yet.
+pub const NO_CARD: u8 = 6;
+/// The guest has not said anything yet: it is starting, or has just got the name of a network.
+pub const WAITING: u8 = 7;
 
 /// The standard's limits. A password has at least 8 characters, all printable ASCII; none means an open network.
 pub const NAME_MAX: usize = 32;

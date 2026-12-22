@@ -73,6 +73,7 @@ pub const TESTS: &[Test] = &[
     Test { id: "user_relro", run: crate::programs::test_user_relro },
     Test { id: "mem_protect", run: test_mem_protect },
     Test { id: "user_protect", run: crate::programs::test_user_protect },
+    Test { id: "user_code", run: crate::programs::test_user_code },
     Test { id: "on_demand", run: crate::mm::on_demand_test::test_on_demand },
     Test { id: "on_demand_smp", run: crate::mm::on_demand_test::test_on_demand_smp },
     Test { id: "user_demand", run: crate::programs::test_user_demand },
@@ -765,7 +766,7 @@ fn test_map_new() -> bool {
 /// a page without access is neither mapped over nor lost.
 #[cfg(feature = "selftest")]
 fn test_mem_protect() -> bool {
-    use crate::arch::paging::Access::{self, None as NoAccess, Read, ReadWrite};
+    use crate::arch::paging::Access::{self, None as NoAccess, Read, ReadExecute, ReadWrite};
     use crate::mm::addrspace::{AddressSpace, MapNewError};
     use crate::mm::{MapError, MapFlags, PAGE_SIZE, frame};
     let user_rw = MapFlags { user: true, ..MapFlags::RW };
@@ -779,9 +780,12 @@ fn test_mem_protect() -> bool {
     let first = page(0).map(|(phys, _)| phys);
     let has = |i: u64, access: Access| match page(i) {
         None => access == NoAccess,
-        Some((_, f)) => f.user && !f.exec && f.write == (access == ReadWrite) && access != NoAccess,
+        Some((_, f)) => f.user && f.exec == (access == ReadExecute) && f.write == (access == ReadWrite) && access != NoAccess,
     };
-    for access in [NoAccess, Read, NoAccess, ReadWrite, Read, Read, ReadWrite, NoAccess, NoAccess, ReadWrite] {
+    for access in [
+        NoAccess, Read, NoAccess, ReadWrite, Read, Read, ReadWrite, NoAccess, NoAccess, ReadWrite,
+        ReadExecute, ReadExecute, ReadWrite, ReadExecute, NoAccess, ReadExecute, Read, ReadExecute, ReadWrite,
+    ] {
         // Other CPUs may do shootdowns of their own meanwhile, so at least.
         #[cfg(target_arch = "x86_64")]
         let shootdowns = arch::smp::shootdowns();
@@ -805,7 +809,7 @@ fn test_mem_protect() -> bool {
     ok &= space.map(x + N * PAGE_SIZE, p, user_rw).is_ok();
     ok &= space.make_read_only(x + 2 * PAGE_SIZE, 1);
     for (at, pages) in [(N - 1, 2), (N, 1), (1, 2), (2, 1), (N + 1, 1)] {
-        for access in [NoAccess, Read, ReadWrite] {
+        for access in [NoAccess, Read, ReadWrite, ReadExecute] {
             ok &= !space.protect(x + at * PAGE_SIZE, pages, access);
         }
     }

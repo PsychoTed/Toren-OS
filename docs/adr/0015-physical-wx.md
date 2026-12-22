@@ -34,7 +34,8 @@ Concretely:
 3. Runtime kernel mappings are non-executable. The kernel self-test verifies that an
    executable alias of writable memory is counted as a violation.
 4. Any user-mode JIT exception requires an explicit capability. The current user ABI
-   exposes no JIT operation or grant.
+   exposes no JIT operation or grant. (ABI 0.56: Linux programs have one, see
+   [ADR-0047](0047-code-made-while-a-program-runs.md).)
 
 ## Alternatives considered
 

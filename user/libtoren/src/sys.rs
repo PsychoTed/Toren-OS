@@ -547,6 +547,20 @@ pub unsafe fn mem_protect(address: u64, length: u64, access: Access) -> Result<u
     invoke(50, [address, length, access as u64, 0, 0, 0])
 }
 
+/// Turn pages from [`mem_map`] into code, all or nothing. They cannot be written any more, until
+/// [`mem_protect`] gives them another access. `right` is a `new-code` capability with `EXECUTE`,
+/// and works only in the runtime of a Linux program.
+///
+/// # Safety
+/// As for [`mem_protect`], and what the pages hold must be code that may run in this process.
+pub unsafe fn mem_make_code(address: u64, length: u64, right: crate::Handle) -> Result<u64, Error> {
+    const READ_EXECUTE: u64 = 5;
+    invoke(
+        50,
+        [address, length, READ_EXECUTE, right.raw().into(), 0, 0],
+    )
+}
+
 /// Take write access away from the process's own pages for good.
 ///
 /// # Safety

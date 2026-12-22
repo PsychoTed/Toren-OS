@@ -489,6 +489,8 @@ mod target {
         count: usize,
         wake: Notification,
         spawner: Option<Handle>,
+        /// For the runtime of a Linux program, which may make code (`linux`, ADR-0047).
+        new_code: Option<Handle>,
         tfs: Option<Handle>,
         power: Option<Handle>,
         system_info: Option<Handle>,
@@ -586,6 +588,7 @@ mod target {
             count: 0,
             wake: notify,
             spawner: startup.capability("spawner"),
+            new_code: startup.capability("new-code"),
             tfs: startup.capability("tfs"),
             power: startup.capability("power"),
             system_info: startup.capability("system-info"),

@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """Type `linux <program>` for real Linux programs and compare what they print with Linux itself.
 
-    linux_programs.py <QEMU monitor socket> <serial log> <folder with the programs>
+    linux_programs.py <QEMU monitor socket> <serial log> <folder with the programs> <folder with the disk's files>
 
 Every program is started here on the host too, and its lines must come out the same on Toren, in
 one piece. One program is first copied to Toren's file service, from partition 2 of a disk, and started
-from there, one leaves files that its next run and the shell must find, and one reads what is typed
+from there, one is linked dynamically and copied with its libraries, one leaves files that its next run and the shell must find, and one reads what is typed
 to it. The monitor gets the keys. Exit status 0 if all programs agreed; QEMU is stopped at the end in
 either case.
 """
 import os
 import pty
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -45,7 +46,7 @@ ENDED = ["one", "two"]
 WORDS = ["toren", "secret"]
 SINGLE = [("a", b"a"), ("ret", b"\r"), ("backspace", b"\x7f"), ("up", b"\x1b[A"), ("left", b"\x1b[D"),
           ("delete", b"\x1b[3~"), ("esc", b"\x1b"), ("ctrl-a", b"\x01"), ("ctrl-c", b"\x03"), ("q", b"q")]
-KEYS = {" ": "spc", "-": "minus", "/": "slash", "<": "backspace"}
+KEYS = {" ": "spc", "-": "minus", "/": "slash", "<": "backspace", ".": "dot", "_": "shift-minus"}
 
 
 def text(log):
@@ -94,7 +95,7 @@ def on_terminal(command, answers=(), **options):
 
 
 def main():
-    monitor, log, programs = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+    monitor, log, programs, disk = sys.argv[1], *map(Path, sys.argv[2:5])
     wait_for(log, 0, 120)
     # The drivers write to the log for a moment after the first prompt.
     size = -1
@@ -149,6 +150,30 @@ def main():
                 else:
                     failed += 1
                     print(f"{line}: differs\n--- Linux\n{expected.decode(errors='replace')}\n--- Toren\n{output.decode(errors='replace')}")
+
+            # Linked dynamically, with the loader and the libraries where the loader looks for them. It
+            # makes code while it runs, and then `execve` starts it again.
+            shutil.copy(disk / "loading", folder / "loading")
+            for made in ["lib", "lib64"]:
+                start = len(text(log))
+                type_line(f"mkdir /linux/{made}")
+                wait_for(log, start, 30)
+            for file in sorted(path.name for path in disk.iterdir()):
+                place = "" if file == "loading" else "lib64/" if file.startswith("ld-") else "lib/"
+                start = len(text(log))
+                type_line(f"foreign copy 2 /{file} /linux/{place}{file}")
+                print(wait_for(log, start, 60).decode(errors="replace"))
+            native = subprocess.run(["./loading", "./loading"], cwd=folder, stdout=subprocess.PIPE, timeout=30, check=False)
+            line = "linux /linux/loading ./loading"
+            start = len(text(log))
+            type_line(line)
+            output = wait_for(log, start, 120)
+            expected = native.stdout + f"The program ended: Exited({native.returncode})\n".encode()
+            if output == line.encode() + b"\n" + expected:
+                print(f"{line}: {len(native.stdout)} bytes and status {native.returncode}, the same as on Linux")
+            else:
+                failed += 1
+                print(f"{line}: differs\n--- Linux\n{expected.decode(errors='replace')}\n--- Toren\n{output.decode(errors='replace')}")
 
             line, expected = SHELL
             start = len(text(log))

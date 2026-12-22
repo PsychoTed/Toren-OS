@@ -91,4 +91,4 @@ runs until the kernel saves that state per thread.
 * One runtime state per process: calls from several threads have to take turns until the threads
   milestone gives the parts their own locks.
 * The launcher copies the program and the runtime into one file at every start, and only the code that was in
-  that file can run. Dynamic linking needs executable mappings from files first.
+  that file can run. For dynamic linking see [ADR-0047](0047-code-made-while-a-program-runs.md).

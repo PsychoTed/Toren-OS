@@ -16,6 +16,8 @@ macro_rules! out {
 
 /// Finding the network and logging in, with a card that is still starting.
 const JOIN_NS: u64 = 45 * SECOND;
+/// For a card that is still starting: Linux has it only once its firmware runs.
+const CARD_NS: u64 = 15 * SECOND;
 const LOOK_NS: u64 = SECOND / 4;
 const LEAVE: &str = "--leave";
 
@@ -113,7 +115,7 @@ impl Shell {
         out!(self, "{}\n", self.t(Msg::WifiJoining));
         self.out.flush();
         let now = || clock_get().unwrap_or(u64::MAX);
-        let end = now().saturating_add(JOIN_NS);
+        let (card_end, end) = (now().saturating_add(CARD_NS), now().saturating_add(JOIN_NS));
         loop {
             let status = match status(service) {
                 Ok(status) => status,
@@ -122,7 +124,8 @@ impl Shell {
                     return;
                 }
             };
-            if !matches!(status, wp::ASKED | wp::JOINING) || now() >= end {
+            let end = if status == wp::NO_CARD { card_end } else { end };
+            if !matches!(status, wp::WAITING | wp::JOINING | wp::NO_CARD) || now() >= end {
                 return self.wifi_status(status);
             }
             let next = now().saturating_add(LOOK_NS);
@@ -140,10 +143,11 @@ impl Shell {
         let (colour, text) = match status {
             wp::JOINED => (BRIGHT, Msg::WifiJoined),
             wp::JOINING => (NORMAL, Msg::WifiStillJoining),
-            wp::ASKED => (NORMAL, Msg::WifiStarting),
+            wp::WAITING => (NORMAL, Msg::WifiStarting),
             wp::WRONG_PASSWORD => (RED, Msg::WifiWrongPassword),
             wp::NOT_FOUND => (RED, Msg::WifiNotFound),
             wp::BAD_REQUEST => (RED, Msg::WifiBadRequest),
+            wp::NO_CARD => (RED, Msg::WifiNoCard),
             _ => (NORMAL, Msg::WifiIdle),
         };
         out!(self, "{colour}{}{NORMAL}\n", self.t(text));
