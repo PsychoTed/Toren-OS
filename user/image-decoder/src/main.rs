@@ -114,22 +114,24 @@ mod native {
         ".global _start",
         ".type _start,@function",
         "_start:",
+        "call {relocate}",
         "mov r12, rdi",
         "call {stack}",
         "mov rsp, rax",
         "mov rdi, r12",
         "call {enter}",
         "ud2",
+        relocate = sym libtoren::relocate,
         stack = sym map_stack,
         enter = sym enter,
     );
 
     extern "C" fn map_stack() -> u64 {
         // SAFETY: This private arena has an unmapped guard page below it.
-        if unsafe { libtoren::mem_map(STACK_BASE, STACK_BYTES, 1) }.is_err() {
+        if unsafe { libtoren::mem_map(libtoren::window(STACK_BASE), STACK_BYTES, 1) }.is_err() {
             libtoren::exit(1);
         }
-        STACK_BASE + STACK_BYTES
+        libtoren::window(STACK_BASE) + STACK_BYTES
     }
 
     extern "C" fn enter(block: *const u8) -> ! {
@@ -161,19 +163,33 @@ mod native {
         let (base_len, overlay_len) = start.args().split_once(' ').ok_or(Error::InvalidArgument)?;
         let base_len = base_len.parse().map_err(|_| Error::InvalidArgument)?;
         let overlay_len: usize = overlay_len.parse().map_err(|_| Error::InvalidArgument)?;
-        let base = map_input(&start, "base-png", INPUT, base_len, 4 << 20)?;
+        let base = map_input(
+            &start,
+            "base-png",
+            libtoren::window(INPUT),
+            base_len,
+            4 << 20,
+        )?;
         let handle = start.capability("pixels").ok_or(Error::CapDenied)?;
-        map(handle, OUTPUT, true, OUTPUT_BYTES)?;
+        map(handle, libtoren::window(OUTPUT), true, OUTPUT_BYTES)?;
         // SAFETY: The launcher gives write access exclusively to this process
         // and waits for all its threads to exit before anyone can read it.
-        let output = unsafe { core::slice::from_raw_parts_mut(OUTPUT as *mut u8, OUTPUT_BYTES) };
+        let output = unsafe {
+            core::slice::from_raw_parts_mut(libtoren::window(OUTPUT) as *mut u8, OUTPUT_BYTES)
+        };
         let (header, pixels) = output.split_at_mut(16);
         let (width, height, length) = super::png::decode(base, pixels, 4 << 20, 4096, 1_600_000)
             .ok_or(Error::InvalidArgument)?;
         let (overlay_w, overlay_h) = if overlay_len == 0 {
             (0, 0)
         } else {
-            let overlay = map_input(&start, "overlay-png", OVERLAY, overlay_len, 512 << 10)?;
+            let overlay = map_input(
+                &start,
+                "overlay-png",
+                libtoren::window(OVERLAY),
+                overlay_len,
+                512 << 10,
+            )?;
             let (width, height, _) =
                 super::png::decode(overlay, &mut pixels[length..], 512 << 10, 256, 256 * 256)
                     .ok_or(Error::InvalidArgument)?;

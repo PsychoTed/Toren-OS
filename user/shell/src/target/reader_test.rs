@@ -18,7 +18,7 @@ pub fn run(start: &Startup<'_>) {
     };
     let before = current();
     let read = |id: &str, bytes: &[u8]| {
-        // SAFETY: single-threaded startup, 0x50000000 is unused by the shell.
+        // SAFETY: single-threaded startup, the shell maps nothing at this window offset.
         unsafe { theme_reader::read(launcher, spawner, ThemeId::new(id).unwrap(), bytes) }
     };
     assert_eq!(

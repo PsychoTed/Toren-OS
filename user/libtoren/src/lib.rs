@@ -8,9 +8,11 @@ pub mod sysinfo;
 pub mod wire;
 
 pub use ipc::{Endpoint, Message, Notification, ReplyToken};
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+pub use sys::relocate;
 pub use sys::{
-    PANIC_EXIT_CODE, PANIC_TEXT_MAX, display_info, enter, mem_map, mem_map_object, mem_unmap,
-    panic_exit, panic_text, thread_create, thread_exit, thread_set_base,
+    PANIC_EXIT_CODE, PANIC_TEXT_MAX, WINDOW_SPAN, display_info, enter, mem_map, mem_map_object,
+    mem_unmap, panic_exit, panic_text, thread_create, thread_exit, thread_set_base, window,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

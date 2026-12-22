@@ -45,7 +45,8 @@ OVMF       ?= /usr/share/ovmf/OVMF.fd
 # /boot/user/<name> (limine.conf lists them, docs/ABI.md "Process startup").
 # Standalone crates (user/<name>, own target directory) and members of the
 # user/ workspace (user/target). The workspace has no .cargo/config, so the
-# static-executable flags are given here.
+# flags for static PIE are given here: the kernel loads each program at a random
+# address (docs/ABI.md "Process startup").
 USER_PROGRAMS := elftest
 USER_WORKSPACE_PROGRAMS := ipc-demo-server ipc-demo-client gui-control-server gui-control-client gui-control-client-alt xhci-driver virtio-blk-driver ahci-driver nvme-driver part-server tfs-server tfs-client terminal fsread rhai-runner settings-server theme-reader shell unlock hello ticker crash acpi-server i2c-hid-driver
 # The commit shown by the boot banner, `ver` and `hwinfo` (hardware reports).
@@ -79,7 +80,7 @@ boot_conf_config = sed -e 's/^\(    cmdline:.*\)lang=en keymap=us */\1/' -e '/^ 
 apps_config = awk -v apps="$(APP_PROGRAMS) $(APP_SERVICES)" '/^    \# apps: /{ n = split(apps, a, " "); \
 	for (i = 1; i <= n; i++) print "    module_path: boot():/boot/user/" a[i]; next } 1'
 wallpaper_config = sed $(if $(WALLPAPER_PNG),,-e '/module_path:.*\/wallpaper\.png$$/d' -e '/module_path:.*\/image-decoder$$/d') $(if $(WALLPAPER_OVERLAY),,-e '/module_path:.*\/overlay\.png$$/d') -e ''
-USER_RUSTFLAGS := -C relocation-model=static -C link-arg=--image-base=0x400000
+USER_RUSTFLAGS := -C relocation-model=pic
 # The installer (user/installer) carries the ESP image, so it is built after it, on its own.
 INSTALLER := installer
 ESP_IMAGE := build/esp.img

@@ -157,16 +157,16 @@ pub fn run(start: Startup<'_>) -> u32 {
         // SAFETY: This writable range is reserved for the desktop receiver's
         // stack. The entry trampoline follows the native thread convention.
         unsafe {
-            libtoren::mem_map(STACK_BASE, STACK_SIZE, 1)?;
+            libtoren::mem_map(libtoren::window(STACK_BASE), STACK_SIZE, 1)?;
             libtoren::thread_create(
                 toren_settings_desktop_start as *const () as u64,
-                STACK_BASE + STACK_SIZE,
+                libtoren::window(STACK_BASE) + STACK_SIZE,
                 u64::from(desktop.raw()) | (Kind::Desktop as u64) << 32,
             )?;
-            libtoren::mem_map(READ_STACK_BASE, STACK_SIZE, 1)?;
+            libtoren::mem_map(libtoren::window(READ_STACK_BASE), STACK_SIZE, 1)?;
             libtoren::thread_create(
                 toren_settings_desktop_start as *const () as u64,
-                READ_STACK_BASE + STACK_SIZE,
+                libtoren::window(READ_STACK_BASE) + STACK_SIZE,
                 u64::from(read.raw()) | (Kind::Read as u64) << 32,
             )?;
         }

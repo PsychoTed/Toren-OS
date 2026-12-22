@@ -20,10 +20,51 @@ use crate::mm::{self, MapError, MapFlags, PAGE_SIZE, frame};
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// Användarstackens topp. Stacken växer nedåt, med en omappad sida under
-/// som skydd (ett spill ger sidfel och avslutar processen).
-pub const USER_STACK_TOP: u64 = 0x0000_7FFF_FFF0_0000;
+/// Pages of the first thread's stack. It grows down; the page below it is
+/// never mapped (an overflow page-faults and ends the process).
 pub const USER_STACK_PAGES: u64 = 4;
+
+/// Where position-independent programs are loaded (DOS-228): 48 TiB, so a
+/// page-aligned image has about 2^33 possible places. Everything below is
+/// left to the program's own `mem_map` addresses.
+pub const IMAGE_REGION: core::ops::Range<u64> = 0x4000_0000_0000..0x7000_0000_0000;
+
+/// Where the first thread's stack and the startup page are placed, at a
+/// random address for every process (`StackPlace`). No segment may lie here.
+/// The last 2 MiB of user space are not part of it: nothing is placed next to
+/// the end of the user half.
+pub const STACK_REGION: core::ops::Range<u64> = IMAGE_REGION.end..crate::arch::paging::USER_END - StackPlace::WINDOW;
+
+/// The random place of a process's first stack and its startup page. Both
+/// lie in one 2 MiB window, so they share their page tables: the startup page
+/// in the lower half, the stack and its guard page in the upper half, each at
+/// a random page. The stack has about 2^31 possible places.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StackPlace {
+    /// The first thread's `rsp`; the page at `top` is never mapped at start.
+    pub top: u64,
+    /// The read-only page with the startup block (`map_startup`).
+    pub startup: u64,
+}
+
+impl StackPlace {
+    const WINDOW: u64 = 2 << 20;
+    const HALF: u64 = Self::WINDOW / PAGE_SIZE / 2;
+
+    /// The place that three random values pick.
+    pub fn pick([window, stack, startup]: [u64; 3]) -> StackPlace {
+        let windows = (STACK_REGION.end - STACK_REGION.start) / Self::WINDOW;
+        let base = STACK_REGION.start + window % windows * Self::WINDOW;
+        // The guard page and the stack below the top, one page free above.
+        let below = USER_STACK_PAGES + 1;
+        let top = Self::HALF + below + stack % (Self::HALF - below);
+        StackPlace { top: base + top * PAGE_SIZE, startup: base + startup % Self::HALF * PAGE_SIZE }
+    }
+
+    fn random() -> StackPlace {
+        StackPlace::pick([crate::entropy::random_u64(), crate::entropy::random_u64(), crate::entropy::random_u64()])
+    }
+}
 
 /// Hur en process slutade.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -120,6 +161,11 @@ pub struct Process {
     name: &'static str,
     personality: Personality,
     space: Arc<AddressSpace>,
+    /// Where its first stack and startup page are (never changes).
+    place: StackPlace,
+    /// First and end address of its position-independent image, empty for a
+    /// program loaded at its link address (`fault_rip`; never changes).
+    image: core::ops::Range<u64>,
     status: AtomicU64,
     /// Trådar som inte avslutats än. Processen är slut när status är satt
     /// och den här är 0.
@@ -146,8 +192,16 @@ pub struct Process {
     page_limit: AtomicU64,
 }
 
-/// The CPU exception that ended a process: instruction pointer and, for a
-/// page fault, the address and its reason code.
+/// The addresses a position-independent image covers (DOS-228); empty for one
+/// loaded at its link address. `check_image` checked the segments.
+fn random_image(segments: &[Segment]) -> core::ops::Range<u64> {
+    let start = segments.iter().map(|s| s.vaddr).min().unwrap_or(0);
+    let end = segments.iter().map(|s| s.vaddr.saturating_add(s.pages.saturating_mul(PAGE_SIZE))).max().unwrap_or(0);
+    if IMAGE_REGION.contains(&start) { start..end } else { 0..0 }
+}
+
+/// The CPU exception that ended a process: instruction pointer (`fault_rip`)
+/// and, for a page fault, the address and its reason code.
 #[derive(Clone, Copy, Debug)]
 pub struct Fault {
     pub rip: u64,
@@ -204,6 +258,14 @@ impl Process {
 
     pub fn space(&self) -> &Arc<AddressSpace> {
         &self.space
+    }
+
+    /// The instruction pointer as reports show it: inside a randomly placed
+    /// image the offset from its start, which is the address in the ELF file
+    /// (`addr2line` takes it as it is) and says nothing about where the
+    /// process was loaded; elsewhere the address itself.
+    fn fault_rip(&self, rip: u64) -> u64 {
+        if self.image.contains(&rip) { rip - self.image.start } else { rip }
     }
 
     /// The exception that ended the process, if a fault did.
@@ -385,9 +447,6 @@ pub enum SpawnError {
 /// Högst så många segment i en programavbild.
 pub const MAX_SEGMENTS: usize = 16;
 
-/// Stacken och skyddssidan under den: inget segment får ligga där.
-pub const STACK_REGION: core::ops::Range<u64> = (USER_STACK_TOP - (USER_STACK_PAGES + 1) * PAGE_SIZE)..USER_STACK_TOP;
-
 /// Kontrollera en hel programavbild innan något allokeras eller mappas
 /// (DOS-027, DOS-028). Returnerar antal sidor processen får från start
 /// (segment och stack).
@@ -397,7 +456,7 @@ pub const STACK_REGION: core::ops::Range<u64> = (USER_STACK_TOP - (USER_STACK_PA
 ///   PAGE_SIZE)` i `USER_MIN..USER_END`. All aritmetik är kontrollerad:
 ///   ett segment vars storlek eller slut flödar över avvisas, det får aldrig
 ///   slå runt till en liten giltig siffra.
-/// - Segmenten överlappar inte varandra eller stacken med skyddssidan.
+/// - Segmenten överlappar inte varandra eller stackens område (`STACK_REGION`).
 ///   Direkt angränsande segment är tillåtna.
 /// - Totalt högst `MAX_PAGES_PER_PROCESS` sidor, stacken inräknad.
 /// - Ingångspunkten ligger i ett körbart segment, och därmed i
@@ -443,18 +502,12 @@ pub fn check_image(segments: &[Segment], entry: u64) -> Result<u64, SpawnError> 
     Ok(total)
 }
 
-/// Where a loaded program's startup block is mapped (read-only, one page):
-/// below the stack region with a gap, out of the way of programs linked at
-/// low addresses. Programs get the address in `rdi` and must not assume it
-/// (docs/ABI.md, "Process startup"). The ELF loader refuses segments that
-/// cover it.
-pub const STARTUP_ADDR: u64 = 0x0000_7FFF_FFE0_0000;
-const _: () = assert!(STARTUP_ADDR + PAGE_SIZE < STACK_REGION.start);
-
-/// Map `block` (at most one page) read-only at `STARTUP_ADDR` in a process
-/// that is being created (from `spawn_with`'s `init`, before its first
-/// thread runs). Returns the address for the first thread's `rdi`. The page
-/// is counted in the process's pages and freed with its address space.
+/// Map `block` (at most one page) read-only at the process's random startup
+/// address (`StackPlace`) while the process is being created (from
+/// `spawn_with`'s `init`, before its first thread runs). Returns the address
+/// for the first thread's `rdi`; programs must not assume it (docs/ABI.md,
+/// "Process startup"). The page is counted in the process's pages and freed
+/// with its address space.
 pub fn map_startup(p: &Process, block: &[u8]) -> Result<u64, SpawnError> {
     if block.len() > PAGE_SIZE as usize {
         return Err(SpawnError::BadSegment);
@@ -463,11 +516,11 @@ pub fn map_startup(p: &Process, block: &[u8]) -> Result<u64, SpawnError> {
     // SAFETY: the page is newly allocated (zeroed) and ours, reached
     // writably through the HHDM; nothing else sees it yet.
     unsafe { core::ptr::copy_nonoverlapping(block.as_ptr(), mm::phys_to_virt(page.phys()), block.len()) };
-    p.space.map(STARTUP_ADDR, page, MapFlags::READ).map_err(|(e, page)| {
+    p.space.map(p.place.startup, page, MapFlags::READ).map_err(|(e, page)| {
         frame::free_block(page);
         SpawnError::Map(e)
     })?;
-    Ok(STARTUP_ADDR)
+    Ok(p.place.startup)
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -536,18 +589,19 @@ pub fn spawn_filled(
             })?;
         }
     }
+    let place = StackPlace::random();
     for i in 1..=USER_STACK_PAGES {
         let page = frame::alloc().ok_or(SpawnError::NoMemory)?;
-        space.map(USER_STACK_TOP - i * PAGE_SIZE, page, MapFlags::RW).map_err(|(e, page)| {
+        space.map(place.top - i * PAGE_SIZE, page, MapFlags::RW).map_err(|(e, page)| {
             frame::free_block(page);
             SpawnError::Map(e)
         })?;
     }
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let caps = crate::cap::Table::with_owner(id).map_err(|_| SpawnError::NoMemory)?;
-    let p = Arc::new(Process { id, name, personality, space, status: AtomicU64::new(0), threads: AtomicU32::new(1), exit_waiter: AtomicU64::new(0), caps, ipc: crate::ipc::Pending::new(), fault: crate::sync::Mutex::new(None), child: crate::sync::Mutex::new(None), tty: crate::sync::Mutex::new(None), page_limit: AtomicU64::new(default_page_limit()) });
+    let p = Arc::new(Process { id, name, personality, space, place, image: random_image(segments), status: AtomicU64::new(0), threads: AtomicU32::new(1), exit_waiter: AtomicU64::new(0), caps, ipc: crate::ipc::Pending::new(), fault: crate::sync::Mutex::new(None), child: crate::sync::Mutex::new(None), tty: crate::sync::Mutex::new(None), page_limit: AtomicU64::new(default_page_limit()) });
     let arg = init(&p)?;
-    crate::sched::spawn_user(p.clone(), cpu, name, (entry, USER_STACK_TOP, arg), start).map_err(SpawnError::Thread)?;
+    crate::sched::spawn_user(p.clone(), cpu, name, (entry, place.top, arg), start).map_err(SpawnError::Thread)?;
     Ok(p)
 }
 
@@ -652,6 +706,7 @@ fn leave_thread() -> ! {
 /// process (då är felet kärnans).
 pub fn user_fault(vector: u64, rip: u64, address: Option<(u64, &'static str)>) {
     let Some(p) = crate::sched::current_process() else { return };
+    let rip = p.fault_rip(rip);
     {
         use crate::event::{Event, EventId, Key, Severity};
         let mut ev = Event::new(EventId::UserFault, Severity::Warning)

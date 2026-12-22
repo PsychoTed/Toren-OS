@@ -54,6 +54,11 @@ thread_local! {
     static FIXTURE: RefCell<Fixture> = RefCell::new(Fixture::default());
 }
 
+/// The host's window starts at 0, as in libtoren.
+pub fn window(offset: u64) -> u64 {
+    offset
+}
+
 pub fn display_info(_: Handle) -> Result<[u8; 24], Error> {
     Ok(FIXTURE.with_borrow(|fixture| fixture.info))
 }

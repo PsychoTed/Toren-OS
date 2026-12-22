@@ -445,7 +445,7 @@ mod target {
     struct Shell {
         out: Out,
         lang: Lang,
-        history: History,
+        history: &'static mut History,
         /// Keys read ahead (a ring).
         pending: [u32; PENDING],
         head: usize,
@@ -484,6 +484,19 @@ mod target {
             .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
     }
 
+    /// The typed lines (3 KiB), in the program's data instead of on its
+    /// 16 KiB first stack. Handed out once.
+    fn history() -> Option<&'static mut History> {
+        static TAKEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+        static mut HISTORY: History = History::new();
+        if TAKEN.swap(true, core::sync::atomic::Ordering::AcqRel) {
+            return None;
+        }
+        // SAFETY: `TAKEN` lets this run once, so this is the only reference
+        // to `HISTORY` there ever is.
+        unsafe { (&raw mut HISTORY).as_mut() }
+    }
+
     fn run(startup: Startup<'_>) -> u32 {
         #[cfg(feature = "test-theme-reader")]
         reader_test::run(&startup);
@@ -498,6 +511,9 @@ mod target {
         if console_bind(console, Some((notify, KEYS))).is_err() {
             return 1;
         }
+        let Some(history) = history() else {
+            return 1;
+        };
         let args = startup.args();
         let tfs_client = startup.capability("image-tfs-client").zip(
             arg(args, "tfs-client")
@@ -523,7 +539,7 @@ mod target {
             lang: arg(args, "lang")
                 .and_then(Lang::from_code)
                 .unwrap_or(Lang::En),
-            history: History::new(),
+            history,
             pending: [0; PENDING],
             head: 0,
             count: 0,
@@ -625,10 +641,10 @@ mod target {
 
         fn read_line(&mut self) -> line::Line {
             self.prompt();
-            let mut editor = Editor::new(&self.history);
+            let mut editor = Editor::new(self.history);
             loop {
                 let key = self.next_key();
-                match editor.key(key, &self.history) {
+                match editor.key(key, self.history) {
                     Edit::None => {}
                     Edit::Echo(c) => out!(self, "{c}"),
                     Edit::Erase => out!(self, "\x08"),
@@ -664,10 +680,10 @@ mod target {
 
         /// A line in script mode: typed keys, nothing shown.
         fn script_line(&mut self) -> line::Line {
-            let mut editor = Editor::new(&self.history);
+            let mut editor = Editor::new(self.history);
             loop {
                 let key = self.next_key();
-                match editor.key(key, &self.history) {
+                match editor.key(key, self.history) {
                     Edit::Done => return editor.line,
                     Edit::Cancel => return line::Line::EMPTY,
                     _ => {}

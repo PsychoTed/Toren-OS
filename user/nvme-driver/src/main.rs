@@ -93,7 +93,7 @@ mod target {
             offset.is_multiple_of(core::mem::align_of::<T>() as u64)
                 && offset + core::mem::size_of::<T>() as u64 <= DMA_PAGES * PAGE
         );
-        core::ptr::without_provenance_mut::<T>((DMA_VA + offset) as usize)
+        core::ptr::without_provenance_mut::<T>((libtoren::window(DMA_VA) + offset) as usize)
     }
 
     fn dma_write<T>(offset: u64, value: T) {
@@ -651,13 +651,14 @@ mod target {
             return Err("expected an NVMe controller");
         }
         // SAFETY: this process reserves the window for BAR0.
-        unsafe { libtoren::pci_map_mmio(device, 0, 0, MMIO_VA, l::MMIO_BYTES) }.map_err(
-            |error| {
-                report(format_args!("nvme: BAR0 mapping failed: {error:?}\n"));
-                "BAR0 mapping denied (the kernel's PCI: line says why)"
-            },
-        )?;
-        let regs = Mmio { base: MMIO_VA };
+        unsafe { libtoren::pci_map_mmio(device, 0, 0, libtoren::window(MMIO_VA), l::MMIO_BYTES) }
+            .map_err(|error| {
+            report(format_args!("nvme: BAR0 mapping failed: {error:?}\n"));
+            "BAR0 mapping denied (the kernel's PCI: line says why)"
+        })?;
+        let regs = Mmio {
+            base: libtoren::window(MMIO_VA),
+        };
         let (low, high) = (regs.read(l::CAP), regs.read(l::CAP + 4));
         if low == u32::MAX && high == u32::MAX {
             return Err("controller does not respond");
@@ -672,11 +673,13 @@ mod target {
         disable(regs, cap.ready_timeout_ns)?;
         // Bus mastering is off while DMA is allocated.
         // SAFETY: this range is reserved for DMA and published only below.
-        let dma = unsafe { libtoren::pci_dma_alloc_map(device, DMA_VA, DMA_PAGES * PAGE) }
-            .map_err(|error| {
-                report(format_args!("nvme: DMA allocation error {error:?}\n"));
-                "DMA allocation"
-            })?;
+        let dma = unsafe {
+            libtoren::pci_dma_alloc_map(device, libtoren::window(DMA_VA), DMA_PAGES * PAGE)
+        }
+        .map_err(|error| {
+            report(format_args!("nvme: DMA allocation error {error:?}\n"));
+            "DMA allocation"
+        })?;
         let admin = Queue::new(l::ADMIN_QUEUE, l::ADMIN_SQ, l::ADMIN_CQ);
         let io = Queue::new(l::IO_QUEUE, l::IO_SQ, l::IO_CQ);
         let irq = bind_irq(device);

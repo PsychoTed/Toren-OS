@@ -136,8 +136,10 @@ mod target {
             let memory = mem_create(WINDOW_PAGES).map_err(|_| "no memory for the window")?;
             // SAFETY: SCRATCH_VA.. is reserved for the window; it is accessed through raw
             // pointers only.
-            let pages = unsafe { libtoren::mem_map_object(memory.handle(), SCRATCH_VA, true) }
-                .map_err(|_| "window mapping failed")?;
+            let pages = unsafe {
+                libtoren::mem_map_object(memory.handle(), libtoren::window(SCRATCH_VA), true)
+            }
+            .map_err(|_| "window mapping failed")?;
             if pages != WINDOW_PAGES {
                 return Err("window has the wrong size");
             }
@@ -300,7 +302,11 @@ mod target {
             // SAFETY: the scratch window is mapped and at least `buf.len()` bytes
             // (`scratch_count`); the driver is done with it until the next request.
             unsafe {
-                core::ptr::copy_nonoverlapping(SCRATCH_VA as *const u8, buf.as_mut_ptr(), buf.len())
+                core::ptr::copy_nonoverlapping(
+                    libtoren::window(SCRATCH_VA) as *const u8,
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                )
             };
             Ok(())
         }
@@ -308,7 +314,11 @@ mod target {
             let count = self.scratch_count(sector, buf.len())?;
             // SAFETY: as in `read_buf`.
             unsafe {
-                core::ptr::copy_nonoverlapping(buf.as_ptr(), SCRATCH_VA as *mut u8, buf.len())
+                core::ptr::copy_nonoverlapping(
+                    buf.as_ptr(),
+                    libtoren::window(SCRATCH_VA) as *mut u8,
+                    buf.len(),
+                )
             };
             self.transfer(WRITE, sector, count, SLOT_SCRATCH, 0)
         }

@@ -98,7 +98,7 @@ mod target {
             offset.is_multiple_of(core::mem::align_of::<T>() as u64)
                 && offset + core::mem::size_of::<T>() as u64 <= DMA_PAGES * PAGE
         );
-        core::ptr::without_provenance_mut::<T>((DMA_VA + offset) as usize)
+        core::ptr::without_provenance_mut::<T>((libtoren::window(DMA_VA) + offset) as usize)
     }
 
     fn dma_write<T>(offset: u64, value: T) {
@@ -533,14 +533,14 @@ mod target {
         let bar5 = libtoren::pci_config_read(device, 0x24).map_err(|_| "PCI BAR5")?;
         let (offset, len) = l::abar_window(bar5);
         // SAFETY: this process reserves the window for the ABAR.
-        unsafe { libtoren::pci_map_mmio(device, 5, 0, ABAR_VA, PAGE) }.map_err(|error| {
+        unsafe { libtoren::pci_map_mmio(device, 5, 0, libtoren::window(ABAR_VA), PAGE) }.map_err(|error| {
             report(format_args!(
                 "ahci: ABAR mapping failed: {error:?} (an ABAR under 4 KiB is granted only when nothing else shares its page)\n"
             ));
             "ABAR mapping denied (the kernel's PCI: line says why)"
         })?;
         let abar = Mmio {
-            base: ABAR_VA + offset,
+            base: libtoren::window(ABAR_VA) + offset,
             len,
         };
         let cap = abar.read(l::CAP);
@@ -551,11 +551,13 @@ mod target {
         let pi = abar.read(l::PI);
         // Bus mastering is off while DMA is allocated.
         // SAFETY: this range is reserved for DMA and published only below.
-        let dma = unsafe { libtoren::pci_dma_alloc_map(device, DMA_VA, DMA_PAGES * PAGE) }
-            .map_err(|error| {
-                report(format_args!("ahci: DMA allocation error {error:?}\n"));
-                "DMA allocation"
-            })?;
+        let dma = unsafe {
+            libtoren::pci_dma_alloc_map(device, libtoren::window(DMA_VA), DMA_PAGES * PAGE)
+        }
+        .map_err(|error| {
+            report(format_args!("ahci: DMA allocation error {error:?}\n"));
+            "DMA allocation"
+        })?;
         if cap & l::CAP_S64A == 0
             && dma
                 .checked_add(DMA_PAGES * PAGE)

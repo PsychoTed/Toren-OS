@@ -128,6 +128,59 @@ pub fn panic_exit(info: &core::panic::PanicInfo<'_>) -> ! {
     crate::exit(PANIC_EXIT_CODE)
 }
 
+/// Makes a static PIE program runnable where the kernel put it (DOS-228): adds
+/// the load address (the file is linked at 0) to every pointer in the image,
+/// that is each entry of the `DT_RELA` (7) table, `DT_RELASZ` (8) bytes long.
+/// The linker emits only `R_X86_64_RELATIVE` (8) for these programs
+/// (user/check-elf.py); anything else ends the program with an invalid
+/// instruction.
+///
+/// The first call in `_start`, before any Rust code: a Rust function may read
+/// a pointer that is not valid yet, so this is assembly. Keeps `rdi` (the
+/// startup block), the callee-saved registers and the stack.
+///
+/// # Safety
+/// Once, by the process's first instruction, before anything uses the image.
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+#[unsafe(naked)]
+pub unsafe extern "C" fn relocate() {
+    core::arch::naked_asm!(
+        ".hidden _DYNAMIC",
+        ".hidden __ehdr_start",
+        "lea rsi, [rip + _DYNAMIC]",
+        "lea rdx, [rip + __ehdr_start]",
+        "xor r8d, r8d",
+        "xor ecx, ecx",
+        "2:",
+        "mov rax, [rsi]",
+        "mov r9, [rsi + 8]",
+        "add rsi, 16",
+        "cmp rax, 7",
+        "cmove r8, r9",
+        "cmp rax, 8",
+        "cmove rcx, r9",
+        "test rax, rax",
+        "jnz 2b",
+        "add r8, rdx",
+        "add rcx, r8",
+        "3:",
+        "cmp r8, rcx",
+        "jae 4f",
+        "cmp qword ptr [r8 + 8], 8",
+        "jne 5f",
+        "mov rax, [r8]",
+        "mov r9, [r8 + 16]",
+        "add r9, rdx",
+        "mov [rax + rdx], r9",
+        "add r8, 24",
+        "jmp 3b",
+        "5:",
+        "ud2",
+        "4:",
+        "ret",
+    )
+}
+
 /// Defines the freestanding x86-64 process entry and panic handler.
 #[macro_export]
 macro_rules! entry {
@@ -136,8 +189,10 @@ macro_rules! entry {
             ".global _start",
             ".type _start,@function",
             "_start:",
+            "call {relocate}",
             "call {entry}",
             "ud2",
+            relocate = sym $crate::relocate,
             entry = sym toren_start,
         );
 
@@ -153,7 +208,72 @@ macro_rules! entry {
     };
 }
 
-/// Map zeroed user pages at a fixed virtual address.
+/// Address space a program's own mappings share: [`window`] offsets go up to here (1 TiB).
+pub const WINDOW_SPAN: u64 = 0x100_0000_0000;
+
+/// The address of `offset` in this process's mapping window (DOS-228). The window starts at a
+/// random page, chosen once per process and the same for all its threads, so the heap, the thread
+/// stacks and the shared buffers lie somewhere else at every start while a program still lays
+/// them out with constants that the compiler can check against each other. Use it for every
+/// address given to [`mem_map`], [`mem_map_object`], `pci_map_mmio` and `pci_dma_alloc_map`.
+///
+/// Off the Toren target (host tests) the window starts at 0.
+#[inline]
+pub fn window(offset: u64) -> u64 {
+    assert!(offset < WINDOW_SPAN, "offset outside the mapping window");
+    window_base() + offset
+}
+
+#[cfg(not(all(target_os = "none", target_arch = "x86_64")))]
+fn window_base() -> u64 {
+    0
+}
+
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+#[inline]
+fn window_base() -> u64 {
+    match WINDOW_BASE.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => pick_window_base(),
+        base => base,
+    }
+}
+
+/// 0 until the first use.
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+static WINDOW_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+#[cold]
+fn pick_window_base() -> u64 {
+    use core::sync::atomic::Ordering::Relaxed;
+    let mut random = [0u8; 8];
+    if crate::random_fill(&mut random).is_err() {
+        // The kernel refuses only bad arguments. Never run at a known address instead.
+        let _ = crate::debug_write("libtoren: no random mapping window\n");
+        crate::exit(1);
+    }
+    let base = window_base_from(u64::from_le_bytes(random));
+    // Another thread may have been first: its choice counts.
+    match WINDOW_BASE.compare_exchange(0, base, Relaxed, Relaxed) {
+        Ok(_) => base,
+        Err(first) => first,
+    }
+}
+
+/// The window base a random value picks: page-aligned, from 1 TiB (above every fixed address
+/// programs use) to 1 TiB below 0x4000_0000_0000, where the kernel's own random places for
+/// images and stacks begin (docs/MEMORY.md). About 2^34 places.
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+const fn window_base_from(random: u64) -> u64 {
+    const PAGE: u64 = 4096;
+    const END: u64 = 0x4000_0000_0000 - WINDOW_SPAN;
+    WINDOW_SPAN + random % ((END - WINDOW_SPAN) / PAGE + 1) * PAGE
+}
+
+const _: () = assert!(window_base_from(0) == WINDOW_SPAN);
+const _: () = assert!(window_base_from(u64::MAX) + WINDOW_SPAN <= 0x4000_0000_0000);
+
+/// Map zeroed user pages at a fixed virtual address (see [`window`]).
 ///
 /// # Safety
 /// The caller must manage the resulting mapping and any typed references into it.

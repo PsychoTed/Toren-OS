@@ -36,8 +36,8 @@ RF and VM can never be set by a program.
 
 ### Startup and faults (x86_64, since 0.4)
 
-- The program starts in 64-bit mode at its entry point with `rsp` = top of the stack (`0x7FFF_FFF0_0000`,
-  16 KiB), all other registers 0 and interrupts enabled. The startup block (below) comes later.
+- The program starts in 64-bit mode at its entry point with `rsp` = top of the stack (16 KiB, at a
+  random address for every process since ABI 0.43, see "Process startup"), all other registers 0 and interrupts enabled. The startup block (below) comes later.
 - Floating-point and SIMD (x87, SSE, AVX) do not exist yet: they raise #NM or #UD and terminate the process.
 - An exception in the program terminates the process and emits the event `USER_FAULT`. A syscall whose
   return address does not lie in the user half also terminates the process.
@@ -95,7 +95,7 @@ names are never changed and never reused.
 | 7 | `SETTING_CHANGED` | info | `setting`, `value` |
 | 8 | `MEMORY_RECLAIMED` | info, warning (with 0) if a core did not leave bootloader memory in time or was parked | `reclaimed_kib` |
 | 9 | `SMP_STARTED` | info, warning if fewer cores started than existed | `cpus`, `expected` |
-| 10 | `USER_FAULT` | warning | `pid`, `vector`, `rip`, on page fault also `address`, `reason` (since 0.4) |
+| 10 | `USER_FAULT` | warning | `pid`, `vector`, `rip` (in a randomly placed image the offset from its start, which is the address in the ELF file, since ABI 0.43), on page fault also `address`, `reason` (since 0.4) |
 | 11 | `MEMORY_REVOKED` | info | `pid`, `object`, `pages`, `reason` |
 | 12 | `WALLPAPER_UNAVAILABLE` | warning | `reason` (`no_decoder`, `base_rejected`, `overlay_rejected`, `no_memory`, `start_failed`, `timeout` with the deadline in ms as `value`, `decoder_exit` with the exit code as `value`, `decoder_fault`). Not logged when the image has no `wallpaper.png` module at all |
 
@@ -121,12 +121,12 @@ Addresses are strings in hex, since JSON numbers above 2^53 lose precision in ma
 
 ## Syscalls in ABI v0 (v0.4, v0.5)
 
-Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). ABI 0.6 (0.5, program loader) adds the startup block, no new syscalls. 21–22 since ABI 0.7 (memory objects); ABI 0.8 adds revocation of mappings (arguments 4 and 5 of 22); 23 since ABI 0.9 (the screen); 24–25 since ABI 0.10 (input); 26 since ABI 0.11 (endpoint binding). ABI 0.12 defines single-use capability admission. 27 since ABI 0.13 (PCI configuration reads), 28 since ABI 0.14 (PCI MMIO). ABI 0.15 distinguishes PCI MMIO probe contention. ABI 0.16 adds assignment-scoped direct DMA allocation (29). ABI 0.17 adds explicit xHCI bus mastering (30). ABI 0.18 adds xHCI MSI binding (31). ABI 0.19 adds keyboard key injection from an `input-source` capability (32); ABI 0.20 adds pointer injection (33) and the wheel axis. ABI 0.21 adds the read-only wall clock (34). ABI 0.22 lets `pci_irq_bind` (31) bind one MSI-X vector on functions without MSI (virtio-blk, DOS-168). ABI 0.23 adds the optional session-launcher startup service without new syscalls. ABI 0.24 adds power-off and restart from a `power` capability (35). ABI 0.25 adds the kernel random generator (36, TFS-026). ABI 0.26 adds user-space process creation (37, 38; ADR-0030). ABI 0.27 adds the `console` capability (39–41) for the shell in user mode. ABI 0.28 adds read-only system information (42) from a `system-info` capability. ABI 0.29 adds the launcher (43) from a `launcher` capability and `process_ctl` op 4 (process id). ABI 0.30 adds the spawn flag `CAPTURE_OUTPUT` with `process_ctl` op 5 (read a child's output), `sys_info` kind 12 (clocks and the RTC date) with console columns and rows in kind 10, and launcher op 8 (the installer). ABI 0.31 lets the caller lend its `console` to the installer (launcher op 8's argument). ABI 0.32 lets launcher op 8 carry the caller's language for the installed disk's `toren/boot.conf` (ADR-0028). ABI 0.33 adds pseudo-consoles for terminal windows: `console_host` (44) on a `console-host` capability (kind 13). ABI 0.34 fills bytes 19 and 20 of `display_info` (23) with the panel's width and height in centimetres from its EDID (0 = unknown). ABI 0.35 adds launcher op 9 (`keytest`). ABI 0.36 adds `irq_line` (45): a firmware-described interrupt line of a device behind an assigned controller (the I2C touchpad's GSI). ABI 0.37 adds kind 1 to `wall_clock_get` (34): nanoseconds since 1970, for file times (DOS-214). ABI 0.38 changes the session launcher request from an app index to a boot-module name with grant bits from the app's manifest (ADR-0036). ABI 0.39 adds endpoint badges (ADR-0037): `cap_badge` (46) mints a badged send capability, `ipc_badge` (47) reads the badge of a received call. ABI 0.40 adds the session-launcher grant bits 2 (`files`) and 3 (`files-rw`) for file picks (ADR-0037). ABI 0.41 adds a second capability to the session launcher's reply: a READ-only `process` handle for the started app, so the desktop can tell a crash from a normal end (DOS-202). ABI 0.42 lets a memory object (21) be 48 MiB, a window buffer of a whole 4K screen, and adds one screen frame to every process's page quota (three to the program given the screen; GUI-123). Invalid pointers and arguments always return an error code,
+Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). ABI 0.6 (0.5, program loader) adds the startup block, no new syscalls. 21–22 since ABI 0.7 (memory objects); ABI 0.8 adds revocation of mappings (arguments 4 and 5 of 22); 23 since ABI 0.9 (the screen); 24–25 since ABI 0.10 (input); 26 since ABI 0.11 (endpoint binding). ABI 0.12 defines single-use capability admission. 27 since ABI 0.13 (PCI configuration reads), 28 since ABI 0.14 (PCI MMIO). ABI 0.15 distinguishes PCI MMIO probe contention. ABI 0.16 adds assignment-scoped direct DMA allocation (29). ABI 0.17 adds explicit xHCI bus mastering (30). ABI 0.18 adds xHCI MSI binding (31). ABI 0.19 adds keyboard key injection from an `input-source` capability (32); ABI 0.20 adds pointer injection (33) and the wheel axis. ABI 0.21 adds the read-only wall clock (34). ABI 0.22 lets `pci_irq_bind` (31) bind one MSI-X vector on functions without MSI (virtio-blk, DOS-168). ABI 0.23 adds the optional session-launcher startup service without new syscalls. ABI 0.24 adds power-off and restart from a `power` capability (35). ABI 0.25 adds the kernel random generator (36, TFS-026). ABI 0.26 adds user-space process creation (37, 38; ADR-0030). ABI 0.27 adds the `console` capability (39–41) for the shell in user mode. ABI 0.28 adds read-only system information (42) from a `system-info` capability. ABI 0.29 adds the launcher (43) from a `launcher` capability and `process_ctl` op 4 (process id). ABI 0.30 adds the spawn flag `CAPTURE_OUTPUT` with `process_ctl` op 5 (read a child's output), `sys_info` kind 12 (clocks and the RTC date) with console columns and rows in kind 10, and launcher op 8 (the installer). ABI 0.31 lets the caller lend its `console` to the installer (launcher op 8's argument). ABI 0.32 lets launcher op 8 carry the caller's language for the installed disk's `toren/boot.conf` (ADR-0028). ABI 0.33 adds pseudo-consoles for terminal windows: `console_host` (44) on a `console-host` capability (kind 13). ABI 0.34 fills bytes 19 and 20 of `display_info` (23) with the panel's width and height in centimetres from its EDID (0 = unknown). ABI 0.35 adds launcher op 9 (`keytest`). ABI 0.36 adds `irq_line` (45): a firmware-described interrupt line of a device behind an assigned controller (the I2C touchpad's GSI). ABI 0.37 adds kind 1 to `wall_clock_get` (34): nanoseconds since 1970, for file times (DOS-214). ABI 0.38 changes the session launcher request from an app index to a boot-module name with grant bits from the app's manifest (ADR-0036). ABI 0.39 adds endpoint badges (ADR-0037): `cap_badge` (46) mints a badged send capability, `ipc_badge` (47) reads the badge of a received call. ABI 0.40 adds the session-launcher grant bits 2 (`files`) and 3 (`files-rw`) for file picks (ADR-0037). ABI 0.41 adds a second capability to the session launcher's reply: a READ-only `process` handle for the started app, so the desktop can tell a crash from a normal end (DOS-202). ABI 0.42 lets a memory object (21) be 48 MiB, a window buffer of a whole 4K screen, and adds one screen frame to every process's page quota (three to the program given the screen; GUI-123). ABI 0.43 loads static PIE programs and places every image, first stack and startup page at random addresses (DOS-228); no syscall changed. Invalid pointers and arguments always return an error code,
 never a fault in the kernel.
 
 | No. | Name | Arguments → value |
 |---|---|---|
-| 0 | `abi_version` | → `(major << 32) \| minor`, currently 0.42 |
+| 0 | `abi_version` | → `(major << 32) \| minor`, currently 0.43 |
 | 1 | `exit` | `code` (32 bits). Terminates the process and all its threads. Never returns |
 | 2 | `yield` | Yield the CPU |
 | 3 | `debug_write` | `ptr`, `len` (at most 4096, UTF-8) → byte count. `NO_MEMORY` if the kernel cannot allocate the buffer. Temporary: removed when the console becomes a service |
@@ -537,20 +537,34 @@ in limine.conf, files in `/boot/user/`); there is no filesystem in the kernel ye
 [arguments]` starts one by its file name, and `pair <service> <server> <client>` starts two that
 share a new endpoint (until there is an init process, this is how programs get connected).
 
-**The file** (`kernel/src/elf.rs`): ELF64, little-endian, System V ABI, `ET_EXEC` for x86_64, so
-static and not position-independent (the kernel does no relocation). At most 16 `PT_LOAD`
-segments, none both writable and executable, each with file offset and address in the same
-position within a page, no two in the same page. No `PT_INTERP`, `PT_DYNAMIC` or `PT_TLS`. The
-image must stay out of the stack region and the startup page, and below 64 MiB in total with the
-stack. Bytes past a segment's file size are zero (`.bss`). With Rust, `-C relocation-model=static
--C link-arg=--image-base=0x400000` for `x86_64-unknown-none` gives such a file (`user/elftest`; the `user/` workspace with `libtoren` and the ipc-demo is built
-the same way by `make`).
+**The file** (`kernel/src/elf.rs`): ELF64, little-endian, System V ABI, for x86_64, one of two types:
+
+- `ET_DYN`, a static PIE (since ABI 0.43): the kernel loads it at a random page-aligned address (or
+  at the segments' alignment, up to 2 MiB) between `0x4000_0000_0000` and `0x7000_0000_0000`, a new
+  one for every start. **The program applies its own relocations** before it uses any pointer in its
+  image; the kernel ignores `PT_DYNAMIC` and never reads the relocation table. All of Toren's own
+  programs are built this way, and `libtoren::entry!` (or `libtoren::relocate` as the first call in
+  a program's own `_start`) does the relocation.
+- `ET_EXEC`: loaded at its link address, for programs that cannot be built position-independent.
+  `PT_DYNAMIC` is refused.
+
+At most 16 `PT_LOAD` segments, none both writable and executable, each with file offset and address
+in the same position within a page, no two in the same page. No `PT_INTERP` or `PT_TLS`. An
+`ET_EXEC` image must stay out of the stack region (`0x7000_0000_0000` up to 2 MiB below the end of
+user space), and any image below 64 MiB in total with the stack. Bytes past a segment's file size
+are zero (`.bss`). With Rust, `-C relocation-model=pic` for `x86_64-unknown-none` gives a static PIE
+(`make` passes it for the `user/` and `apps/` workspaces; `user/check-elf.py` checks the result).
 A file that breaks a rule is refused with a stable code (`truncated`, `bad_magic`, `wrong_kind`,
 `not_executable`, `bad_header`, `bad_segment`, `dynamic`, `tls`, `write_execute`, `segments`,
 `reserved`) and no process is created.
 
+**Addresses a program chooses itself** (`mem_map`, `mem_map_object`, `pci_map_mmio`,
+`pci_dma_alloc_map`): anything free below `0x4000_0000_0000` is never taken by a random placement.
+Programs on `libtoren` pass `libtoren::window(offset)`, not a constant: the window starts at a random
+page for every process (docs/MEMORY.md, "Address randomization for programs").
+
 **The startup block**: the first thread starts with `rdi` = the address of a read-only page that
-holds the block (currently `0x7FFF_FFE0_0000`; use `rdi`, not the constant). Little-endian:
+holds the block (at a random address for every process; `rdi` is the only way to find it). Little-endian:
 
 | Offset | Size | Field |
 |---|---|---|

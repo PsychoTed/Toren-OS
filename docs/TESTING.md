@@ -86,6 +86,8 @@ of the shipped kernel (when decided: 380 KiB with self-tests, 272 KiB without).
   `run` (`hello` and `ticker`, boot modules from user/demos; each is listed as a process while it runs, writes exactly its output and exits with 0), page tables on all cores simultaneously, the CPU info, the event log, the JSON writer's
   escaping, core index and JIT limits, the slab caches, reclamation of bootloader memory, locks released out of order,
   owned physical blocks, the sleep timing contract, the kernel stacks and kernel threads).
+  `aslr` starts `elftest` and `hello` eight times each and requires a new address for code, stack,
+  startup page and mapping window every time (DOS-228), and checks the extreme random values.
   The stack test fills all slots, reuses a slot 200 times and simulates a page fault mid-allocation
   (see MEMORY.md, Kernel stacks). The test for
   threads requires time slicing: a thread that spins without yielding the CPU must not stall the test.

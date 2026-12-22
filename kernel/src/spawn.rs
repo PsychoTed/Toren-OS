@@ -385,7 +385,7 @@ fn spawn(p: &Process, spawner: u64, request: u64, request_len: u64) -> Result<u3
     read_object(&image, header.table.start as u64, &mut table[..table_len]);
     let mut layouts = Vec::new();
     layouts.try_reserve_exact(process::MAX_SEGMENTS).map_err(|_| NO_MEMORY)?;
-    elf::layout(&table[..table_len], image_len, process::STARTUP_ADDR, &mut layouts)
+    let entry = elf::layout(&header, &table[..table_len], image_len, crate::entropy::random_u64(), &mut layouts)
         .map_err(|e| start_err(StartError::Elf(e)))?;
     let mut segments = Vec::new();
     segments.try_reserve_exact(layouts.len()).map_err(|_| NO_MEMORY)?;
@@ -440,7 +440,7 @@ fn spawn(p: &Process, spawner: u64, request: u64, request_len: u64) -> Result<u3
         let out = unsafe { core::slice::from_raw_parts_mut(dst, n) };
         read_object(&image, off, out);
     };
-    let child = match process::spawn_filled(CHILD_NAME, Personality::Native, &segments, header.entry, None, &init, Some(&fill)) {
+    let child = match process::spawn_filled(CHILD_NAME, Personality::Native, &segments, entry, None, &init, Some(&fill)) {
         Ok(c) => c,
         Err(e) => {
             // No thread ran, so the record was never ended.

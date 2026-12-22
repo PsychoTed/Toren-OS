@@ -5,20 +5,29 @@
 //! arithmetic, so a damaged or hostile file gives an error and never a fault
 //! or an out-of-bounds read in the kernel. What it accepts:
 //!
-//! - ELF64, little-endian, version 1, System V ABI, `ET_EXEC` (static and
-//!   not position-independent: there is no relocation in the kernel), for
-//!   the machine the kernel runs on.
+//! - ELF64, little-endian, version 1, System V ABI, for the machine the
+//!   kernel runs on.
+//! - `ET_DYN` (static-PIE): loaded at a random address in
+//!   `process::IMAGE_REGION`, a new one for every start (DOS-228). **The
+//!   program applies its own relocations** (`libtoren::entry!`), as static
+//!   PIE does on Linux: the kernel never reads the relocation table, so it
+//!   is no attack surface, and relocations can only reach memory the program
+//!   may write (W^X stays whole).
+//! - `ET_EXEC`: loaded at its link address. Kept for programs that cannot be
+//!   built position-independent; Toren's own programs all are PIE
+//!   (user/check-elf.py).
 //! - At most `process::MAX_SEGMENTS` `PT_LOAD` segments, none both writable
-//!   and executable (W^X), none overlapping the startup page.
-//! - No `PT_INTERP` or `PT_DYNAMIC` (no dynamic linking) and no `PT_TLS`
-//!   (the loader sets up no thread-local storage yet). Other program
-//!   headers (`PT_NOTE`, `PT_PHDR`, `PT_GNU_STACK`, ...) are ignored.
+//!   and executable (W^X), none in `process::STACK_REGION`.
+//! - No `PT_INTERP` (no dynamic linking), no `PT_DYNAMIC` in an `ET_EXEC`
+//!   file, and no `PT_TLS` (the loader sets up no thread-local storage yet).
+//!   Other program headers (`PT_NOTE`, `PT_PHDR`, `PT_GNU_STACK`, ...) are
+//!   ignored.
 //!
 //! The segments returned borrow the file; `process::spawn` checks the whole
 //! image again (`check_image`) and copies it into the new address space.
 
 use crate::mm::{MapFlags, PAGE_SIZE};
-use crate::process::{MAX_SEGMENTS, Segment};
+use crate::process::{IMAGE_REGION, MAX_SEGMENTS, STACK_REGION, Segment};
 use alloc::vec::Vec;
 
 const EHDR_SIZE: usize = 64;
@@ -26,7 +35,12 @@ const PHDR_SIZE: usize = 56;
 /// At most this many program headers are looked at.
 pub const MAX_PHDRS: usize = 64;
 
+/// Largest segment alignment a position-independent image may ask for (2 MiB).
+const MAX_ALIGN: u64 = 2 << 20;
+const _: () = assert!(IMAGE_REGION.start.is_multiple_of(MAX_ALIGN));
+
 const ET_EXEC: u16 = 2;
+const ET_DYN: u16 = 3;
 #[cfg(target_arch = "x86_64")]
 const MACHINE: u16 = 62; // EM_X86_64
 #[cfg(target_arch = "aarch64")]
@@ -48,16 +62,17 @@ pub enum ElfError {
     BadMagic,
     /// ELF, but not ELF64 little-endian version 1 for this machine.
     WrongKind,
-    /// Not `ET_EXEC` (shared objects and position-independent executables
-    /// need relocation, which the kernel does not do).
+    /// Neither `ET_EXEC` nor `ET_DYN` (an object file, a core dump).
     NotExecutable,
     /// A header field has an impossible value (sizes, counts).
     BadHeader,
     /// A segment's file bytes lie outside the file, its memory size is
-    /// smaller than its file size, or its address and offset disagree within
-    /// a page.
+    /// smaller than its file size, its address and offset disagree within a
+    /// page, or a position-independent image is too large for its region or
+    /// asks for an impossible alignment.
     BadSegment,
-    /// `PT_INTERP` or `PT_DYNAMIC`: the program needs dynamic linking.
+    /// `PT_INTERP`, or `PT_DYNAMIC` in an `ET_EXEC` file: the program needs
+    /// dynamic linking.
     Dynamic,
     /// `PT_TLS`: not supported yet.
     Tls,
@@ -65,7 +80,7 @@ pub enum ElfError {
     WriteExecute,
     /// More than `MAX_SEGMENTS` loadable segments, or no loadable segment.
     Segments,
-    /// A segment covers the page reserved for the startup block.
+    /// A segment lies in the region of the stack and the startup block.
     Reserved,
 }
 
@@ -89,9 +104,9 @@ fn u64_at(b: &[u8], off: usize) -> u64 {
     u64::from_le_bytes(a)
 }
 
-/// Parse `file`. `reserved` is a page no segment may cover (the startup
-/// block). Allocation failure gives `None` (the caller reports no memory).
-pub fn parse(file: &[u8], reserved: u64) -> Option<Result<Image<'_>, ElfError>> {
+/// Parse `file`. `random` places a position-independent image (see
+/// `layout`). Allocation failure gives `None` (the caller reports no memory).
+pub fn parse(file: &[u8], random: u64) -> Option<Result<Image<'_>, ElfError>> {
     let mut layouts = Vec::new();
     if layouts.try_reserve_exact(MAX_SEGMENTS).is_err() {
         return None;
@@ -103,8 +118,7 @@ pub fn parse(file: &[u8], reserved: u64) -> Option<Result<Image<'_>, ElfError>> 
     let len = file.len() as u64;
     let result = header(&file[..file.len().min(EHDR_SIZE)], len).and_then(|h| {
         // `header` checked that the table lies within the file.
-        layout(&file[h.table.clone()], len, reserved, &mut layouts)?;
-        Ok(h.entry)
+        layout(&h, &file[h.table.clone()], len, random, &mut layouts)
     });
     Some(result.map(|entry| {
         // A file is at most `usize::MAX` bytes and `layout` checked each
@@ -119,10 +133,12 @@ pub fn parse(file: &[u8], reserved: u64) -> Option<Result<Image<'_>, ElfError>> 
     }))
 }
 
-/// The checked file header: entry point and where the program header table
-/// lies in the file (within `file_len`).
+/// The checked file header: entry point (as linked), whether the image is
+/// position-independent (`ET_DYN`) and where the program header table lies in
+/// the file (within `file_len`).
 pub struct Header {
-    pub entry: u64,
+    entry: u64,
+    pie: bool,
     pub table: core::ops::Range<usize>,
 }
 
@@ -142,9 +158,11 @@ pub fn header(head: &[u8], file_len: u64) -> Result<Header, ElfError> {
     if file[4] != 2 || file[5] != 1 || file[6] != 1 || file[7] != 0 || file[8] != 0 || u16_at(file, 18) != MACHINE || u32_at(file, 20) != 1 {
         return Err(ElfError::WrongKind);
     }
-    if u16_at(file, 16) != ET_EXEC {
-        return Err(ElfError::NotExecutable);
-    }
+    let pie = match u16_at(file, 16) {
+        ET_EXEC => false,
+        ET_DYN => true,
+        _ => return Err(ElfError::NotExecutable),
+    };
     let entry = u64_at(file, 24);
     let phoff = u64_at(file, 32);
     let ehsize = u16_at(file, 52) as usize;
@@ -157,7 +175,7 @@ pub fn header(head: &[u8], file_len: u64) -> Result<Header, ElfError> {
     let Some((start, end)) = table.filter(|&(_, e)| e as u64 <= file_len) else {
         return Err(ElfError::Truncated);
     };
-    Ok(Header { entry, table: start..end })
+    Ok(Header { entry, pie, table: start..end })
 }
 
 /// One loadable segment as file offsets: bytes `from..to` of the file go
@@ -172,13 +190,19 @@ pub struct Layout {
 }
 
 /// Check the program header table `phdrs` (as `header` located it) of a
-/// file of `file_len` bytes and append its loadable segments to `out`,
-/// which must have room for `MAX_SEGMENTS`.
-pub fn layout(phdrs: &[u8], file_len: u64, reserved: u64, out: &mut Vec<Layout>) -> Result<(), ElfError> {
+/// file of `file_len` bytes and write its loadable segments to `out`, which
+/// must be empty with room for `MAX_SEGMENTS`. A position-independent image
+/// is moved to the place in `IMAGE_REGION` that `random` (any value) picks.
+/// Returns the entry point where the image is loaded.
+pub fn layout(header: &Header, phdrs: &[u8], file_len: u64, random: u64, out: &mut Vec<Layout>) -> Result<u64, ElfError> {
+    let mut align = PAGE_SIZE;
+    // End of the highest segment.
+    let mut top = 0u64;
     for ph in phdrs.chunks_exact(PHDR_SIZE) {
         let kind = u32_at(ph, 0);
         match kind {
-            PT_INTERP | PT_DYNAMIC => return Err(ElfError::Dynamic),
+            PT_INTERP => return Err(ElfError::Dynamic),
+            PT_DYNAMIC if !header.pie => return Err(ElfError::Dynamic),
             PT_TLS => return Err(ElfError::Tls),
             PT_LOAD => {}
             _ => continue,
@@ -202,8 +226,16 @@ pub fn layout(phdrs: &[u8], file_len: u64, reserved: u64, out: &mut Vec<Layout>)
         let to = offset.checked_add(filesz).filter(|&t| t <= file_len).ok_or(ElfError::BadSegment)?;
         let pages = memsz.checked_add(pad).and_then(|n| n.checked_add(PAGE_SIZE - 1)).ok_or(ElfError::BadSegment)? / PAGE_SIZE;
         let base = vaddr - pad;
-        let covers = |page: u64| base <= page && pages.checked_mul(PAGE_SIZE).and_then(|n| base.checked_add(n)).is_none_or(|e| page < e);
-        if covers(reserved) {
+        if header.pie {
+            // 0 and 1 mean no alignment (ELF).
+            let want = u64_at(ph, 48).max(1);
+            if !want.is_power_of_two() || want > MAX_ALIGN {
+                return Err(ElfError::BadSegment);
+            }
+            align = align.max(want);
+            let end = pages.checked_mul(PAGE_SIZE).and_then(|n| base.checked_add(n)).ok_or(ElfError::BadSegment)?;
+            top = top.max(end);
+        } else if base < STACK_REGION.end && pages.checked_mul(PAGE_SIZE).and_then(|n| base.checked_add(n)).is_none_or(|e| STACK_REGION.start < e) {
             return Err(ElfError::Reserved);
         }
         if out.len() == MAX_SEGMENTS {
@@ -221,5 +253,22 @@ pub fn layout(phdrs: &[u8], file_len: u64, reserved: u64, out: &mut Vec<Layout>)
     if out.is_empty() {
         return Err(ElfError::Segments);
     }
-    Ok(())
+    if !header.pie {
+        return Ok(header.entry);
+    }
+    let slide = slide(top, align, random).ok_or(ElfError::BadSegment)?;
+    for l in out.iter_mut() {
+        // Below `top`, which `slide` keeps inside the region.
+        l.vaddr = l.vaddr.checked_add(slide).ok_or(ElfError::BadSegment)?;
+    }
+    header.entry.checked_add(slide).ok_or(ElfError::BadHeader)
+}
+
+/// How far to move an image linked at 0 that ends at `top`: a multiple of
+/// `align` with the whole image inside `IMAGE_REGION`, every place about
+/// equally likely. `None` if the image does not fit.
+pub(crate) fn slide(top: u64, align: u64, random: u64) -> Option<u64> {
+    let room = (IMAGE_REGION.end - IMAGE_REGION.start).checked_sub(top)?;
+    let places = room.checked_div(align)?.checked_add(1)?;
+    random.checked_rem(places)?.checked_mul(align)?.checked_add(IMAGE_REGION.start)
 }

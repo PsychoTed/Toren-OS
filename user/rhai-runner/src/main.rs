@@ -69,10 +69,15 @@ mod target {
         }
         // SAFETY: STACK_BASE.. is reserved for the worker's stack.
         let started = unsafe {
-            libtoren::mem_map(STACK_BASE, STACK_SIZE, crate::heap::MAP_WRITE).and_then(|_| {
+            libtoren::mem_map(
+                libtoren::window(STACK_BASE),
+                STACK_SIZE,
+                crate::heap::MAP_WRITE,
+            )
+            .and_then(|_| {
                 libtoren::thread_create(
                     worker_start as *const () as u64,
-                    STACK_BASE + STACK_SIZE,
+                    libtoren::window(STACK_BASE) + STACK_SIZE,
                     0,
                 )
             })

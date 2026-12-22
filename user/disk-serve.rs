@@ -255,7 +255,7 @@ fn attach(state: &mut State, window: Option<Handle>, payload: &[u8]) -> Result<u
             return Err(ERR_MALFORMED);
         }
     };
-    let va = WINDOW_VA + slot as u64 * WINDOW_STRIDE;
+    let va = libtoren::window(WINDOW_VA) + slot as u64 * WINDOW_STRIDE;
     if state.attached[slot] {
         state.attached[slot] = false;
         // SAFETY: the window this slot mapped before.
@@ -318,7 +318,7 @@ fn transfer(
     if state.failed {
         return Err(ERR_IO);
     }
-    let at = WINDOW_VA + u64::from(slot) * WINDOW_STRIDE + u64::from(offset);
+    let at = libtoren::window(WINDOW_VA) + u64::from(slot) * WINDOW_STRIDE + u64::from(offset);
     let count = u64::from(count);
     // SAFETY: `check` keeps the range inside the slot's mapped window.
     let done = unsafe {

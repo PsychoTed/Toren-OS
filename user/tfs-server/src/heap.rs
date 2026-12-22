@@ -71,7 +71,7 @@ fn alloc_large(layout: Layout) -> *mut u8 {
         if LARGE_USED.fetch_or(bit, Ordering::AcqRel) & bit != 0 {
             continue;
         }
-        let base = LARGE_BASE + slot as u64 * LARGE_STRIDE;
+        let base = libtoren::window(LARGE_BASE) + slot as u64 * LARGE_STRIDE;
         return match map_large(base, size) {
             Some(_) => base as *mut u8,
             None => {
@@ -84,7 +84,7 @@ fn alloc_large(layout: Layout) -> *mut u8 {
 }
 
 fn dealloc_large(ptr: *mut u8, layout: Layout) {
-    let offset = (ptr as u64).wrapping_sub(LARGE_BASE);
+    let offset = (ptr as u64).wrapping_sub(libtoren::window(LARGE_BASE));
     let slot = (offset / LARGE_STRIDE) as usize;
     if !offset.is_multiple_of(LARGE_STRIDE) || slot >= LARGE_SLOTS {
         return;
@@ -151,8 +151,8 @@ unsafe impl GlobalAlloc for Locked {
 /// Map the heap's pages and give them to the allocator. Called once, before any allocation.
 pub fn init() -> Result<(), libtoren::Error> {
     // SAFETY: nothing else in this program uses `BASE..BASE + SIZE`.
-    unsafe { libtoren::mem_map(BASE, SIZE, MAP_WRITE)? };
+    unsafe { libtoren::mem_map(libtoren::window(BASE), SIZE, MAP_WRITE)? };
     // SAFETY: the range was just mapped writable, zeroed and is used by nothing else.
-    HEAP.with(|h| unsafe { h.init(BASE as *mut u8, SIZE as usize) });
+    HEAP.with(|h| unsafe { h.init(libtoren::window(BASE) as *mut u8, SIZE as usize) });
     Ok(())
 }
