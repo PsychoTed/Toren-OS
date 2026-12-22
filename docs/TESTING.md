@@ -288,6 +288,16 @@ The hardware test ISO runs the self-test case, the stress test and the hardware 
 PC, with every disk read-only, and ends with a PASS/FAIL summary and a machine name: see
 [HWTEST.md](HWTEST.md).
 
+## Checked arithmetic (`make kernel-lint`)
+
+The kernel modules where system calls arrive (`syscall.rs`, `arch/x86_64/user.rs`, `sysinfo.rs`,
+`launcher.rs`, `terminal.rs`, `input.rs` and the ring index in `ring.rs`) deny clippy's
+`arithmetic_side_effects` (DOS-229). Plain arithmetic that could overflow does not pass CI there: values
+from user space use `checked_*` and return an error, intended wrapping is written `wrapping_*`, and an
+exception is an `#[expect]` with its reason. `make kernel-lint` runs clippy on both kernels and the
+aarch64 skeleton; other clippy warnings are shown but do not fail. The remaining modules are tracked in
+[#640](https://github.com/PsychoTed/Toren-OS/issues/640).
+
 ## Fuzzing
 
 - All parsers of external data: ACPI tables, syscall arguments, IPC messages, TFS structures,
@@ -327,8 +337,10 @@ For the isolated reader, build the ISO with
 `USER_FEATURES=shell/test-theme-reader,theme-reader/test-reader` and run
 `user/check-gui-control.py` with `--test-settings reader --settings-disk`
 and a fresh 64 MiB disk. The shell checks the settings revision across a
-panic and a timeout after valid output, a forged height, invalid contrast,
-the size boundary and a successful read. Fault injection is test-only.
+panic and a timeout after valid output, a forged height and a successful read.
+It checks distinct rejection reasons for syntax, contrast, reserved colours,
+oversized files, long strings and overflowing integers. A representable
+panel height outside 24–64 still clamps. Fault injection is test-only.
 
 **Fuzzing** (`tfs/fuzz/`, cargo-fuzz and libFuzzer, requires nightly). A separate package with its own
 lockfile, so that the library itself only needs stable Rust. Nine targets:

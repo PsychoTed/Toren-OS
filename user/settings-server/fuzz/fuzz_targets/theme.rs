@@ -15,8 +15,8 @@ fuzz_target!(|data: &[u8]| {
     let id = ThemeId::new("sample").unwrap();
     let mut panel = None;
     let (report, values) = theme::check_with_panel(id, data, &mut panel);
-    assert_eq!(report.result == ThemeResult::Ok, values.is_some());
-    if let Some(values) = values {
+    assert_eq!(report.result == ThemeResult::Ok, values.is_ok());
+    if let Ok(values) = values {
         let encoded = toren_settings::reader::encode(&values, panel);
         let checked = toren_settings::reader::validate(&encoded).unwrap();
         for value in checked.settings() {

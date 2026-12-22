@@ -245,6 +245,15 @@ core::arch::global_asm!(
     "mov eax, 5", "mov edi, 0x10000000", "mov rsi, -4096", "syscall", "cmp rax, 5", "jne 7f",
     "mov eax, 21", "mov rdi, -1", "syscall", "cmp rax, 5", "jne 7f",
     "mov eax, 24", "xor edi, edi", "mov esi, 0x10000000", "mov rdx, -1", "syscall", "cmp rax, 5", "jne 7f",
+    // DOS-229: the same for the other calls that take a count or a length:
+    // display_info, input_push, console_read, random_fill and sys_info.
+    "mov eax, 23", "xor edi, edi", "mov esi, 0x10000000", "mov rdx, -1", "syscall", "cmp rax, 5", "jne 7f",
+    "mov eax, 32", "xor edi, edi", "mov esi, 0x10000000", "mov rdx, -1", "syscall", "cmp rax, 5", "jne 7f",
+    "mov eax, 39", "xor edi, edi", "mov esi, 0x10000000", "mov rdx, -1", "syscall", "cmp rax, 5", "jne 7f",
+    "mov eax, 36", "mov edi, 0x10000000", "mov rsi, -1", "xor edx, edx", "xor r10d, r10d", "xor r8d, r8d", "xor r9d, r9d",
+    "syscall", "cmp rax, 5", "jne 7f",
+    "mov eax, 42", "xor edi, edi", "mov esi, 1", "mov edx, 0x10000000", "mov r10, -1", "xor r8d, r8d", "xor r9d, r9d",
+    "syscall", "cmp rax, 5", "jne 7f",
     "inc r15d",
     // Delvis överlapp: 0x0FFF_F000 + 2 sidor krockar på andra sidan. Allt
     // eller inget: första sidan får inte finnas kvar.

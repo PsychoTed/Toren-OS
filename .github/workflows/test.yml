@@ -11,6 +11,16 @@ permissions:
   contents: read
 
 jobs:
+  kernel-lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - name: Rust (per rust-toolchain.toml)
+        run: rustup show && rustup component add clippy
+      - name: Clippy (denied lints fail)
+        run: make kernel-lint
+
   qemu:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
