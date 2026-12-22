@@ -167,8 +167,13 @@ as the runtime follows it and the file service never does.
   those changes, but not half of one. If saving fails, the program gets errors from then on.
 * Permission bits are stored for the Linux programs. Toren's own programs neither see nor need them.
 
-Known differences from Linux, accepted for now: access times are not kept (like `noatime`), a shared
-writable mapping of a file is refused with `ENODEV`, and a private mapping is a copy made at `mmap`.
+Programs that map a file with `MAP_SHARED` see each other's changes, and so do those that read and write it. The
+host must be able to do that (`Host::map_file`), and Toren cannot yet (kernel item 8b). There a shared
+mapping for reading is a copy, and one for writing is refused with `ENODEV`.
+
+Known differences from Linux, accepted for now: access times are not kept (like `noatime`), a private mapping is a copy
+made at `mmap`, a shared mapping cannot grow (`mremap`) or hold code that others see change, and shared memory without a
+file is copied by `fork`.
 
 Locks (`fcntl`, also those of the open file, and `flock`) hold between programs, and end when their owner
 does. Two programs that wait for each other's `fcntl` locks are not told so (`EDEADLK`); they wait
@@ -343,7 +348,7 @@ Linux programs:
 * the GS register, where Windows programs keep what belongs to a thread: done in the library, kernel item 11 on Toren,
 * memory that is asked for as writable and executable at once while a DLL is loaded, and then gets its final access:
   done in the library,
-* pages of a file that `wineserver` writes and the others read (kernel item 8b),
+* pages of a file that `wineserver` writes and the others read: done in the library, kernel item 8b on Toren,
 * several processes (kernel item 6), handlers for faults (item 5) and code from files (item 8a).
 
 ## Emulators

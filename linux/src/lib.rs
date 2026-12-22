@@ -47,7 +47,7 @@ pub use host::{
     Metadata, Node, OpenFile, OpenState, Passed, Peer, Pipe, PipeState, Pipes, Processes,
     Protection, Received, Source, Status, Stream, Target,
 };
-pub use memory::{AddressSpace, Range};
+pub use memory::{AddressSpace, Mapping, Range, SharedFile};
 pub use process::{Config, LoadError, Outcome, Process, Program, Registers, Start};
 pub use signal_calls::Fault;
 pub use signals::{Detail, Info};

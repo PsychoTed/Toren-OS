@@ -5,8 +5,8 @@
 //! Every mapping is made here, so the map is what decides whether a pointer from the program is
 //! good (`EFAULT` if not) and where the next mapping fits.
 
-use crate::{Errno, Host, Protection};
-use alloc::collections::BTreeMap;
+use crate::{Errno, Files, Host, Node, Protection};
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 pub const PAGE: u64 = 4096;
@@ -43,6 +43,11 @@ impl Access {
         both: true,
     };
 
+    /// What it allows all the time.
+    pub fn only(self) -> Option<Protection> {
+        (!self.both).then_some(self.now)
+    }
+
     pub fn writable(self) -> bool {
         self.both || self.now.writable()
     }
@@ -65,6 +70,46 @@ enum Use {
 struct Area {
     end: u64,
     usage: Use,
+    /// The file whose pages these are, for all programs that map it.
+    file: Option<SharedFile>,
+}
+
+impl Area {
+    fn new(end: u64, usage: Use) -> Area {
+        Area {
+            end,
+            usage,
+            file: None,
+        }
+    }
+}
+
+/// Pages of a file that all programs share (`MAP_SHARED`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SharedFile {
+    pub node: Node,
+    /// Where in the file the first page is.
+    pub offset: u64,
+    /// The program opened the file for writing.
+    pub writable: bool,
+}
+
+impl SharedFile {
+    /// The pages from `by` bytes further on.
+    fn skip(self, by: u64) -> SharedFile {
+        SharedFile {
+            offset: self.offset.saturating_add(by),
+            ..self
+        }
+    }
+}
+
+/// Something mapped for the program.
+#[derive(Clone, Debug)]
+pub struct Mapping {
+    pub range: Range,
+    pub prot: Protection,
+    pub file: Option<SharedFile>,
 }
 
 /// `EFAULT` for a buffer that reaches beyond user addresses. Linux checks this before anything else,
@@ -112,11 +157,15 @@ impl AddressSpace {
     }
 
     /// Everything that is mapped for the program.
-    pub fn mappings(&self) -> impl Iterator<Item = (Range, Protection)> {
+    pub fn mappings(&self) -> impl Iterator<Item = Mapping> {
         self.areas
             .iter()
             .filter_map(|(start, area)| match area.usage {
-                Use::Program(access) => Some((*start..area.end, access.now)),
+                Use::Program(access) => Some(Mapping {
+                    range: *start..area.end,
+                    prot: access.now,
+                    file: area.file,
+                }),
                 Use::Reserved => None,
             })
     }
@@ -124,13 +173,8 @@ impl AddressSpace {
     /// Keep the program out of `range`, except where something is mapped already.
     pub fn reserve(&mut self, range: Range) {
         if range.start < range.end && self.is_free(&range) {
-            self.areas.insert(
-                range.start,
-                Area {
-                    end: range.end,
-                    usage: Use::Reserved,
-                },
-            );
+            self.areas
+                .insert(range.start, Area::new(range.end, Use::Reserved));
         }
     }
 
@@ -281,10 +325,11 @@ impl AddressSpace {
 
     /// Split the area around `at`, so that no area crosses it.
     fn split(&mut self, at: u64) {
-        if let Some((_, area)) = self.areas.range_mut(..at).next_back()
+        if let Some((start, area)) = self.areas.range_mut(..at).next_back()
             && area.end > at
         {
-            let tail = *area;
+            let mut tail = *area;
+            tail.file = area.file.map(|file| file.skip(at.saturating_sub(*start)));
             area.end = at;
             self.areas.insert(at, tail);
         }
@@ -314,9 +359,13 @@ impl AddressSpace {
             let Some(area) = self.areas.get(&start).copied() else {
                 continue;
             };
-            if let Some(before) = kept.and_then(|k| self.areas.get_mut(&k))
+            if let Some((from, before)) = kept.and_then(|k| Some((k, self.areas.get_mut(&k)?)))
                 && before.end == start
                 && before.usage == area.usage
+                && before
+                    .file
+                    .map(|file| file.skip(start.saturating_sub(from)))
+                    == area.file
             {
                 before.end = area.end;
                 self.areas.remove(&start);
@@ -333,6 +382,51 @@ impl AddressSpace {
         len: u64,
         access: impl Into<Access>,
     ) -> Result<u64, Errno> {
+        let range = self.make_room(host, place, len)?;
+        self.add(host, range, access.into())
+    }
+
+    /// Map pages of a file that all programs share. `ENOSYS` if the host cannot do it.
+    pub fn map_file(
+        &mut self,
+        host: &mut impl Host,
+        place: Place,
+        len: u64,
+        prot: Protection,
+        file: SharedFile,
+    ) -> Result<u64, Errno> {
+        let range = self.make_room(host, place, len)?;
+        let len = range.end.saturating_sub(range.start);
+        host.map_file(range.start, len, prot, file)?;
+        if !self.maps(file.node) {
+            host.files().hold(file.node);
+        }
+        let mut area = Area::new(range.end, Use::Program(prot.into()));
+        area.file = Some(file);
+        self.areas.insert(range.start, area);
+        self.join(&range);
+        Ok(range.start)
+    }
+
+    /// Whether pages of this file are mapped, which holds it once.
+    fn maps(&self, node: Node) -> bool {
+        self.areas
+            .values()
+            .any(|area| area.file.is_some_and(|file| file.node == node))
+    }
+
+    /// Hold the files that are mapped, or give them back, for one more program with these mappings.
+    pub fn each_file(&self, mut with: impl FnMut(Node)) {
+        let files = self.areas.values().filter_map(|area| area.file);
+        files
+            .map(|file| file.node)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .for_each(&mut with);
+    }
+
+    /// Find the place for a mapping, and unmap what it replaces.
+    fn make_room(&mut self, host: &mut impl Host, place: Place, len: u64) -> Result<Range, Errno> {
         if len == 0 {
             return Err(Errno::EINVAL);
         }
@@ -359,7 +453,7 @@ impl AddressSpace {
             Place::Replace(_) => self.remove(host, &range)?,
             _ => {}
         }
-        self.add(host, range, access.into())
+        Ok(range)
     }
 
     /// Map a code segment of a program file at `addr`, where nothing is mapped yet.
@@ -393,13 +487,8 @@ impl AddressSpace {
     }
 
     fn insert(&mut self, range: Range, access: Access) {
-        self.areas.insert(
-            range.start,
-            Area {
-                end: range.end,
-                usage: Use::Program(access),
-            },
-        );
+        self.areas
+            .insert(range.start, Area::new(range.end, Use::Program(access)));
         self.join(&range);
     }
 
@@ -407,6 +496,9 @@ impl AddressSpace {
         for (start, area) in self.cut(range) {
             host.unmap(start, area.end.saturating_sub(start))?;
             self.areas.remove(&start);
+            if let Some(file) = area.file.filter(|file| !self.maps(file.node)) {
+                host.files().release(file.node);
+            }
         }
         Ok(())
     }
@@ -442,6 +534,18 @@ impl AddressSpace {
         if self.covered(&range) != range.end || self.areas.len().saturating_add(2) > MAX_AREAS {
             return Err(Errno::ENOMEM);
         }
+        let allowed = |file: SharedFile| match access.now {
+            Protection::ReadWrite => file.writable && !access.both,
+            Protection::ReadExecute => false,
+            Protection::None | Protection::Read => true,
+        };
+        if self
+            .touching(&range)
+            .filter_map(|(_, area)| area.file)
+            .any(|file| !allowed(file))
+        {
+            return Err(Errno::EACCES);
+        }
         for (start, area) in self.cut(&range) {
             if !matches!(area.usage, Use::Program(old) if old.now == access.now) {
                 host.protect(start, area.end.saturating_sub(start), access.now)?;
@@ -464,7 +568,8 @@ impl AddressSpace {
         }
         for (start, area) in self.cut(&range) {
             let len = area.end.saturating_sub(start);
-            if let Use::Program(access) = area.usage {
+            // What is in a file stays.
+            if let (Use::Program(access), None) = (area.usage, area.file) {
                 host.unmap(start, len)?;
                 self.areas.remove(&start);
                 host.map(start, len, access.now)?;
@@ -501,14 +606,15 @@ impl AddressSpace {
             .filter(|len| *len != 0)
             .ok_or(Errno::EINVAL)?;
         // One mapping, as Linux requires.
-        let access = match self.touching(&old).next() {
+        let (access, file) = match self.touching(&old).next() {
             Some((
                 start,
                 Area {
                     end,
                     usage: Use::Program(access),
+                    file,
                 },
-            )) if start <= old.start && end >= old.end => access,
+            )) if start <= old.start && end >= old.end => (access, file),
             _ => return Err(Errno::EFAULT),
         };
         let new_end = addr.checked_add(new_len).ok_or(Errno::ENOMEM)?;
@@ -517,6 +623,9 @@ impl AddressSpace {
                 self.unmap(host, new_end, old.end.saturating_sub(new_end))?;
             }
             return Ok(addr);
+        }
+        if file.is_some() {
+            return Err(Errno::ENOMEM);
         }
         let growth = old.end..new_end;
         if new_end <= self.bounds.end && self.is_free(&growth) {

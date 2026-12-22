@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Error};
 use std::mem::take;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
@@ -23,8 +24,9 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 pub use toren_linux::ram::Tree;
 use toren_linux::{
-    AddressSpace, Bases, Clock, Config, ExtendedState, Fault, Host, HostError, LoadError, Outcome,
-    Process, Program, Protection, Range, Registers, Source, Spawn, Status, Stream, Terminal,
+    AddressSpace, Bases, Clock, Config, ExtendedState, Fault, Host, HostError, LoadError, Mapping,
+    Outcome, Process, Program, Protection, Range, Registers, SharedFile, Source, Spawn, Status,
+    Stream, Terminal,
 };
 use world::Shared;
 
@@ -369,10 +371,16 @@ impl Tracee {
                 .open(format!("/proc/{pid}/mem"))
         };
         let (from, to) = (file(parent)?, file(self.current)?);
-        for (range, prot) in memory.mappings() {
+        for Mapping { range, prot, file } in memory.mappings() {
             let len = range.end - range.start;
-            self.map(range.start, len, prot)
-                .map_err(|e| Error::other(format!("{e:?}")))?;
+            match file {
+                None => self.map(range.start, len, prot),
+                Some(file) => self.map_file(range.start, len, prot, file),
+            }
+            .map_err(|e| Error::other(format!("{e:?}")))?;
+            if file.is_some() {
+                continue;
+            }
             let mut data = vec![0; len as usize];
             from.read_exact_at(&mut data, range.start)?;
             // Most of a stack is untouched.
@@ -447,6 +455,35 @@ impl Host for Tracee {
             libc::SYS_mmap,
             [addr, len, linux_protection(prot), flags, u64::MAX, 0],
         )
+    }
+
+    fn map_file(
+        &mut self,
+        addr: u64,
+        len: u64,
+        prot: Protection,
+        file: SharedFile,
+    ) -> Result<(), HostError> {
+        let pages = self.shared.pages(file.node)?;
+        // The path is behind the system call instruction in the helper page.
+        let path = format!("/proc/{}/fd/{}\0", std::process::id(), pages.as_raw_fd());
+        let name = HELPER + 8;
+        for (at, word) in (name..).step_by(8).zip(path.as_bytes().chunks(8)) {
+            let mut bytes = [0; 8];
+            bytes[..word.len()].copy_from_slice(word);
+            self.trace_at(libc::PTRACE_POKETEXT, at, u64::from_le_bytes(bytes))
+                .map_err(|_| HostError::Io)?;
+        }
+        let fd = self
+            .call(libc::SYS_open, [name, libc::O_RDWR as u64, 0, 0, 0, 0])
+            .map_err(|_| HostError::Io)?;
+        let flags = (libc::MAP_SHARED | libc::MAP_FIXED_NOREPLACE) as u64;
+        let result = self.change_memory(
+            libc::SYS_mmap,
+            [addr, len, linux_protection(prot), flags, fd, file.offset],
+        );
+        self.change_memory(libc::SYS_close, [fd, 0, 0, 0, 0, 0])?;
+        result
     }
 
     fn unmap(&mut self, addr: u64, len: u64) -> Result<(), HostError> {
