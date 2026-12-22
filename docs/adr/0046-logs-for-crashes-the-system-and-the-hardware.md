@@ -28,12 +28,14 @@ When something goes wrong on a real machine, the log is often half the answer. T
 
 The boot entry is needed because a machine whose USB fails has no keyboard to type the command on.
 
+Events from warning up have a ring of their own, so many ordinary events never push a crash out.
 Each log is a ring in memory with a fixed size. When it is full the oldest lines go, and the reader is told how many.
 
 ### 2. What is never logged
 
 - What a program prints for its user, and what the user types. Only programs that the kernel itself starts as a
-  driver or a system service write to the system log. The mark is set by the kernel; a program cannot ask for it.
+  driver or a system service write to the system log. The list of them is in the kernel (`kernel/src/syslog.rs`); a
+  program cannot ask to be on it, and the shell, the installer and the unlock screen are not.
 - The message of a panic in a program, since it can quote the user's data. The file and line are logged.
 - Memory contents, keys, passwords, recovery keys and disk serial numbers.
 - Where a program was loaded. A place in its code is an offset in its file, which `addr2line` takes as it is.
@@ -60,4 +62,9 @@ Reading needs a `system-info` capability, which today only the shell has. An app
 
 - A photo of `log` is enough to find the line in the program that crashed.
 - The system log is trusted to hold only what drivers and services print, so what they print must follow section 2.
+- The system log can hold the machine's network address and the names of its disks and USB devices. Look through it
+  before posting it in public.
+- A program that another program started is only called `spawned` in the log, since the parent chooses what it runs.
+- The kernel grows by 20 KiB for step 1, most of it the code that keeps and cleans the lines and a larger event log.
+  The 64 KiB of lines are on the heap.
 - The hardware log costs one check per step while it is off.

@@ -953,6 +953,13 @@ impl fmt::Write for Console {
 }
 
 pub fn _print(args: fmt::Arguments) {
+    // Before the console's lock, so neither is taken inside the other.
+    crate::syslog::kernel(args);
+    print_unlogged(args);
+}
+
+/// `print!` for what must not reach the system log (keys, ADR-0046).
+pub fn print_unlogged(args: fmt::Arguments) {
     use fmt::Write;
     let mut c = CONSOLE.lock();
     c.log_begin();

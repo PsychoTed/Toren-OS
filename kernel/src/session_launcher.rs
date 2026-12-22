@@ -547,7 +547,23 @@ fn test_crash_reports() -> bool {
             if *code == ExitStatus::Faulted(14).code())
         && matches!(&normal, Some((Some(ExitStatus::Exited(0)), Some(code), out))
             if *code == ExitStatus::Exited(0).code() && out.is_empty());
+    // The log names the program and says why (ADR-0046, DOS-248).
+    let (mut panicked, mut faulted) = (false, false);
+    crate::event::for_each(&mut |ev| {
+        use crate::event::{EventId, Key, Value};
+        let has = |key: Key, text: &str| {
+            ev.fields().iter().any(|(k, v)| *k == key && matches!(v, Value::Text(t) if t.as_str() == text))
+        };
+        if has(Key::Program, "crash") {
+            panicked |= ev.id == EventId::ProgramPanicked
+                && has(Key::File, "crash.rs")
+                && ev.fields().iter().any(|(k, v)| *k == Key::Line && matches!(v, Value::U64(1..)));
+            faulted |= ev.id == EventId::UserFault && has(Key::Reason, "null");
+        }
+    });
+    let ok = ok && panicked && faulted;
     if !ok {
+        crate::test::line(format_args!("session_launcher crash events panicked={panicked} faulted={faulted}"));
         crate::test::line(format_args!("session_launcher crash reports panic={panic:?} fault={fault:?} normal={normal:?}"));
     }
     ok

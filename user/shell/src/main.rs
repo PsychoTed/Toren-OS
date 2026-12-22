@@ -257,7 +257,7 @@ mod target {
         },
         Command {
             names: &["log", "dmesg"],
-            usage: Usage::Lit("[--json]"),
+            usage: Usage::Lit("[system [N|all]] [--json]"),
             help: Msg::HelpLog,
             run: Shell::log,
         },

@@ -47,6 +47,7 @@ mod skipped;
 mod sync;
 mod syscall;
 mod sysinfo;
+mod syslog;
 mod terminal;
 mod test;
 mod testhook;
@@ -91,6 +92,7 @@ extern "C" fn kmain() -> ! {
     mm::init();
     boot_stage(BootStage::Console);
     console::enable_grid();
+    syslog::init();
     display::init();
     let top = mm::stack::alloc(KERNEL_STACK_PAGES).expect("no stack for the kernel").leak();
     arch::switch_stack(top, kmain2)

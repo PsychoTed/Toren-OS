@@ -83,6 +83,7 @@ pub const TESTS: &[Test] = &[
     Test { id: "mem_objects", run: crate::mm::memobj::test_mem_objects },
     Test { id: "endpoint_bind", run: crate::ipc::test_endpoint_bind },
     Test { id: "input", run: crate::input::test_input },
+    Test { id: "system_log", run: crate::syslog::test },
     Test { id: "console_scrollback", run: crate::console::test_scrollback },
     Test { id: "display", run: crate::display::test_display },
     Test { id: "mem_revoke", run: crate::mm::memobj::test_mem_revoke },

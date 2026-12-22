@@ -11,7 +11,8 @@
 //! - Samma sak gäller fältnycklarna (`Key`).
 //! - Händelser och nycklar översätts aldrig, bara beskrivningen i `log`.
 //!
-//! Loggen är en ringbuffert i kärnan med de senaste `CAPACITY` händelserna.
+//! Loggen är en ringbuffert i kärnan med de senaste händelserna,
+//! för sig de under varning (`ORDINARY`) och de från varning och uppåt (`SEVERE`).
 //! Den är statisk (inte på heapen) så att den fungerar även vid tidiga fel och
 //! i undantagshanteraren. När loggtjänsten finns (0.5) läser den härifrån.
 
@@ -56,6 +57,7 @@ stable_ids! {
         UserFault = 10, "USER_FAULT";
         MemoryRevoked = 11, "MEMORY_REVOKED";
         WallpaperUnavailable = 12, "WALLPAPER_UNAVAILABLE";
+        ProgramPanicked = 13, "PROGRAM_PANICKED";
     }
 }
 
@@ -85,6 +87,7 @@ stable_ids! {
         Pid = 20, "pid";
         Object = 21, "object";
         Pages = 22, "pages";
+        Program = 23, "program";
     }
 }
 
@@ -145,7 +148,7 @@ impl From<&str> for Value {
     }
 }
 
-pub const MAX_FIELDS: usize = 4;
+pub const MAX_FIELDS: usize = 6;
 
 #[derive(Clone, Copy)]
 pub struct Event {
@@ -187,21 +190,65 @@ impl Event {
     }
 }
 
-pub const CAPACITY: usize = 32;
+/// Events kept with severity below warning, and from warning up. Apart, so a flood of ordinary
+/// events never pushes a crash out of the log.
+const ORDINARY: usize = 16;
+const SEVERE: usize = 24;
+/// Most events the log holds.
+pub const CAPACITY: usize = ORDINARY + SEVERE;
 
-struct Log {
-    events: [Option<Event>; CAPACITY],
-    /// Totalt antal händelser hittills (nästa plats = next % CAPACITY).
-    next: u64,
+/// The latest `N` events of one part, each with its number since boot.
+struct Part<const N: usize> {
+    events: [Option<(u64, Event)>; N],
+    written: usize,
 }
 
-static LOG: Mutex<Log> = Mutex::new(Log { events: [None; CAPACITY], next: 0 });
+impl<const N: usize> Part<N> {
+    const fn new() -> Self {
+        Part { events: [const { None }; N], written: 0 }
+    }
+
+    fn add(&mut self, number: u64, ev: Event) {
+        self.events[self.written % N] = Some((number, ev));
+        self.written = self.written.wrapping_add(1);
+    }
+
+    /// Oldest first.
+    fn iter(&self) -> impl Iterator<Item = &(u64, Event)> {
+        (0..N).filter_map(|i| self.events[self.written.wrapping_add(i) % N].as_ref())
+    }
+}
+
+struct Log {
+    ordinary: Part<ORDINARY>,
+    severe: Part<SEVERE>,
+    /// All events since boot.
+    total: u64,
+}
+
+impl Log {
+    /// Both parts as one log, oldest first.
+    fn visit(&self, f: &mut dyn FnMut(&Event)) {
+        let (mut a, mut b) = (self.ordinary.iter().peekable(), self.severe.iter().peekable());
+        loop {
+            let next = match (a.peek(), b.peek()) {
+                (Some(x), Some(y)) if x.0 < y.0 => a.next(),
+                (_, Some(_)) => b.next(),
+                _ => a.next(),
+            };
+            let Some((_, ev)) = next else { return };
+            f(ev);
+        }
+    }
+}
+
+static LOG: Mutex<Log> = Mutex::new(Log { ordinary: Part::new(), severe: Part::new(), total: 0 });
 /// Händelser som inte kom in i loggen för att låset var upptaget (t.ex. ett
 /// fel mitt i en annan händelse). Räknas så att förlusten syns.
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Number of events per id since boot: all, and those with severity warning
-/// or higher. Unlike the log (the latest `CAPACITY`), nothing is evicted, so
+/// or higher. Unlike the log, nothing is evicted, so
 /// test mode can check that no unexpected warnings occurred however many
 /// events the self-test produces.
 const COUNTED_IDS: usize = 64;
@@ -240,9 +287,13 @@ pub fn emit(ev: Event) {
     }
     match guard {
         Some(mut log) => {
-            let i = (log.next % CAPACITY as u64) as usize;
-            log.events[i] = Some(ev);
-            log.next += 1;
+            let number = log.total;
+            log.total += 1;
+            if ev.severity as u16 >= Severity::Warning as u16 {
+                log.severe.add(number, ev);
+            } else {
+                log.ordinary.add(number, ev);
+            }
         }
         None => {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -253,24 +304,14 @@ pub fn emit(ev: Event) {
 /// Gå igenom loggen, äldst först. Returnerar (totalt antal, tappade).
 pub fn for_each(f: &mut dyn FnMut(&Event)) -> (u64, u64) {
     let log = LOG.lock();
-    let start = log.next.saturating_sub(CAPACITY as u64);
-    for n in start..log.next {
-        if let Some(ev) = &log.events[(n % CAPACITY as u64) as usize] {
-            f(ev);
-        }
-    }
-    (log.next, DROPPED.load(Ordering::Relaxed))
+    log.visit(f);
+    (log.total, DROPPED.load(Ordering::Relaxed))
 }
 
 /// Som `for_each`, men gör ingenting om loggen är låst (för felhanterare).
 pub fn for_each_nowait(f: &mut dyn FnMut(&Event)) {
     if let Some(log) = LOG.try_lock() {
-        let start = log.next.saturating_sub(CAPACITY as u64);
-        for n in start..log.next {
-            if let Some(ev) = &log.events[(n % CAPACITY as u64) as usize] {
-                f(ev);
-            }
-        }
+        log.visit(f);
     }
 }
 
