@@ -37,6 +37,8 @@ mod dock;
 mod placement;
 #[cfg(any(target_os = "none", test))]
 mod tray;
+#[cfg(any(target_os = "none", test))]
+mod trial_view;
 
 #[cfg(any(target_os = "none", test))]
 mod rect;
@@ -122,6 +124,7 @@ mod target {
     use super::rect::Rect;
     use super::sak::KeyEvent;
     use super::theme::palette;
+    use super::trial_view::Answer;
     use super::trusted_colors::{TRUSTED, decoration, slot_fill};
     use super::window_store::WindowStore;
     use core::cell::Cell;
@@ -291,6 +294,7 @@ mod target {
                 launched: None,
                 watch: super::app_end::Watch::default(),
                 notice: None,
+                trial: None,
                 pointer: super::pointer::Route::default(),
                 guard: super::dialog_guard::DialogGuard::default(),
                 state_requests: [None; 8],
@@ -552,6 +556,11 @@ mod target {
                 } else {
                     pixels.expire_notice()?
                 };
+                let trial_deadline = if trusted.get() {
+                    None
+                } else {
+                    pixels.sync_trial()?
+                };
                 let clock_deadline = if !trusted.get()
                     && let (Some(_), Some(managed)) =
                         (pixels.displays.first(), pixels.managed.as_mut())
@@ -584,6 +593,7 @@ mod target {
                             .chain(title_deadline)
                             .chain(indicator_deadline)
                             .chain(notice_deadline)
+                            .chain(trial_deadline)
                             .chain(
                                 pixels
                                     .managed
@@ -741,6 +751,14 @@ mod target {
                                         }
                                     }
                                     menu_action = menu_action.or(app);
+                                    if handled
+                                        && key.pressed
+                                        && key.scancode == KEEP_LOOK
+                                        && menu.super_held()
+                                        && managed.trial.as_ref().is_some_and(|p| p.ready(time))
+                                    {
+                                        super::theme::end_trial(true);
+                                    }
                                     // Super+Up maximizes the focused window,
                                     // Super+Down restores it and Super+Left or
                                     // Super+Right tiles it on that half.
@@ -863,6 +881,17 @@ mod target {
                             }
                             Update::PointerButton { pressed } => {
                                 if let Some(managed) = pixels.managed.as_mut() {
+                                    // The question over everything comes first.
+                                    if let Some(panel) = managed.trial.as_mut() {
+                                        let cursor = managed.layout.cursor();
+                                        let (taken, answer) = panel.button(pressed, cursor, time);
+                                        if let Some(answer) = answer {
+                                            super::theme::end_trial(answer == Answer::Keep);
+                                        }
+                                        if taken {
+                                            return Ok(());
+                                        }
+                                    }
                                     if pressed {
                                         managed.focus_next_launch = false;
                                     } else {
@@ -2063,6 +2092,8 @@ mod target {
 
     const F11_BIT: u8 = 1;
     const ESC_BIT: u8 = 2;
+    /// With Super: keep the look on trial (K).
+    const KEEP_LOOK: u16 = 0x25;
     const SUPER_UP: u16 = 0x148;
     const SUPER_DOWN: u16 = 0x150;
     const SUPER_LEFT: u16 = 0x14b;
@@ -2108,6 +2139,52 @@ mod target {
 
         fn text(&self) -> &str {
             core::str::from_utf8(&self.text[..self.len]).unwrap_or("")
+        }
+    }
+
+    /// A trusted surface: system colours and texts, never the theme on trial.
+    fn draw_trial(display: &Display, panel: &super::trial_view::Panel) -> Result<(), Error> {
+        use core::fmt::Write;
+        let Rect(x, y, w, h) = panel.rect;
+        display.fill_rect(x, y, w, h, TRUSTED.accent)?;
+        display.fill_rect(x + 2, y + 2, w - 4, h - 4, TRUSTED.background)?;
+        let mut line = TextLine {
+            bytes: [0; 64],
+            len: 0,
+        };
+        let question = super::i18n::text(super::trial_view::QUESTION);
+        let _ = write!(line, "{question} {} s", panel.seconds);
+        // A glyph the font lacks must not stop the compositor.
+        let _ = display.text_in(x + 12, y + 12, w - 24, line.as_str(), TRUSTED.text);
+        for (Rect(x, y, w, h), _, label) in panel.buttons() {
+            display.fill_rect(x, y, w, h, TRUSTED.surface_raised)?;
+            let label = super::i18n::text(label);
+            let _ = display.text_in(x + 4, y + 4, w - 8, label, TRUSTED.text);
+        }
+        Ok(())
+    }
+
+    /// One short line of text. What does not fit is an error, never a cut.
+    struct TextLine {
+        bytes: [u8; 64],
+        len: usize,
+    }
+
+    impl TextLine {
+        fn as_str(&self) -> &str {
+            core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
+        }
+    }
+
+    impl core::fmt::Write for TextLine {
+        fn write_str(&mut self, text: &str) -> core::fmt::Result {
+            let end = self.len + text.len();
+            self.bytes
+                .get_mut(self.len..end)
+                .ok_or(core::fmt::Error)?
+                .copy_from_slice(text.as_bytes());
+            self.len = end;
+            Ok(())
         }
     }
 
@@ -2302,6 +2379,8 @@ mod target {
         watch: super::app_end::Watch<OwnedHandle>,
         /// The "stopped unexpectedly" notice: its place, text and end.
         notice: Option<Notice>,
+        /// "Keep this look?" while a theme is on trial (ADR-0043).
+        trial: Option<super::trial_view::Panel>,
         /// The slot of the last launched app, until its first frame.
         launched: Option<usize>,
         pointer: super::pointer::Route,
@@ -3039,6 +3118,9 @@ mod target {
                         Managed::paint_menu(&managed.desktop, display, menu, rect)?;
                     }
                 }
+                if let Some(panel) = managed.trial.as_ref() {
+                    draw_trial(display, panel)?;
+                }
                 Managed::draw_cursor(
                     display,
                     managed.layout.cursor(),
@@ -3109,6 +3191,34 @@ mod target {
                 Some(rect) => self.repaint_managed(rect),
                 None => Ok(()),
             }
+        }
+
+        /// Show, count down or take away "Keep this look?" (ADR-0043).
+        /// Returns when to look again.
+        fn sync_trial(&mut self) -> Result<Option<u64>, Error> {
+            let Some(managed) = self.managed.as_deref_mut() else {
+                return Ok(None);
+            };
+            let now = clock_get()?;
+            let until = super::theme::trial().filter(|&until| now < until);
+            let old = managed.trial.as_ref().map(|panel| panel.rect);
+            let changed = match (&mut managed.trial, until) {
+                (Some(panel), Some(until)) if panel.until() == until => panel.tick(now),
+                (None, None) => false,
+                (panel, until) => {
+                    let width = managed.desktop.output().width;
+                    // Below the place of the "stopped unexpectedly" notice.
+                    let top = super::placement::TOP_ROW + 44;
+                    *panel =
+                        until.map(|until| super::trial_view::Panel::new(until, now, width, top));
+                    true
+                }
+            };
+            let next = managed.trial.as_ref().map(|panel| panel.next());
+            if changed && let Some(rect) = managed.trial.as_ref().map(|panel| panel.rect).or(old) {
+                self.repaint_managed(rect)?;
+            }
+            Ok(next)
         }
 
         /// Hide the notice once its time is up; until then, return when.

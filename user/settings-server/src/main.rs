@@ -11,6 +11,8 @@ mod document;
 mod server;
 #[cfg(any(test, target_os = "none"))]
 mod theme;
+#[cfg(any(test, target_os = "none"))]
+mod trial;
 
 #[cfg(target_os = "none")]
 libtoren::entry!(server::run);

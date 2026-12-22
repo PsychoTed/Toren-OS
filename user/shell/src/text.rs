@@ -133,6 +133,7 @@ pub enum Msg {
     ThemeInvalid,
     ThemeClamped,
     ThemeApplied,
+    ThemeTried,
     ThemeExported,
     ThemeContrast,
     ThemeReserved,
@@ -473,6 +474,7 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         ),
         Msg::ThemeClamped => ("Clamped", "Justerat"),
         Msg::ThemeApplied => ("Theme applied", "Temat aktiverat"),
+        Msg::ThemeTried => ("Shown for 15 seconds:", "Visas i 15 sekunder:"),
         Msg::ThemeExported => ("Theme exported", "Temat exporterat"),
         Msg::ThemeContrast => (
             "Insufficient contrast. Check theme overrides.",

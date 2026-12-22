@@ -125,6 +125,7 @@ impl Shell {
         let msg = match report.result {
             ThemeResult::Ok => match op {
                 ThemeOp::Apply => Msg::ThemeApplied,
+                ThemeOp::Try => Msg::ThemeTried,
                 ThemeOp::Check => Msg::ThemeChecked,
                 ThemeOp::Export(_) => Msg::ThemeExported,
                 ThemeOp::Delete => Msg::ThemeDeleted,
@@ -141,7 +142,9 @@ impl Shell {
                 );
                 return;
             }
-            ThemeResult::Missing if op == ThemeOp::Apply => Msg::UnknownTheme,
+            ThemeResult::Missing if matches!(op, ThemeOp::Apply | ThemeOp::Try) => {
+                Msg::UnknownTheme
+            }
             ThemeResult::Missing => Msg::ThemeMissing,
             ThemeResult::Full => Msg::ThemeFull,
             ThemeResult::Exists => Msg::ThemeExists,
@@ -208,6 +211,24 @@ impl Shell {
                 Some(value) => value,
                 None => return self.theme_file(ThemeOp::Apply, name),
             },
+            // On trial for 15 seconds; the desktop asks whether to keep it.
+            (Some("try"), Some(name), None) => {
+                let Some(Value::Theme(theme)) = Key::Theme.parse(name) else {
+                    return self.theme_file(ThemeOp::Try, name);
+                };
+                let Some(client) = self.settings_client() else {
+                    return;
+                };
+                match client.try_theme(theme, Self::deadline(SAVE_NS)) {
+                    Ok(_) => out!(self, "{GREEN}{}{NORMAL} {name}\n", self.t(Msg::ThemeTried)),
+                    Err(e) => out!(
+                        self,
+                        "{RED}{}: {e:?}{NORMAL}\n",
+                        self.t(Msg::SettingsFailed)
+                    ),
+                }
+                return;
+            }
             (Some("reset"), None, None) => {
                 let Some(client) = self.settings_client() else {
                     return;
@@ -229,7 +250,7 @@ impl Shell {
             _ => {
                 out!(
                     self,
-                    "{}: theme [list | set <name> | reset | export [base] <id> | check <id> | replace <id> | delete <id>]\n",
+                    "{}: theme [list | set <name> | try <name> | reset | export [base] <id> | check <id> | replace <id> | delete <id>]\n",
                     self.t(Msg::Usage)
                 );
                 return;

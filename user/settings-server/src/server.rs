@@ -3,6 +3,7 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::document::{self, MAX_FILE};
+use crate::trial::Trial;
 use libtoren::{
     Deadline, Endpoint, Error, Handle, Message, Notification, ReplyToken, clock_get, debug_write,
     startup::Startup,
@@ -88,7 +89,10 @@ struct Storage {
     staging: [u8; MAX_FILE],
     message: [u8; MAX_MESSAGE],
     endpoint: Option<Endpoint>,
+    /// The saved settings.
     values: [Value; Key::ALL.len()],
+    /// A look shown over them (ADR-0043). Never saved unless kept.
+    trial: Option<Trial>,
     revision: u64,
     watchers: [Option<Watch>; WATCHERS],
 }
@@ -99,6 +103,7 @@ static mut STORAGE: Storage = Storage {
     message: [0; MAX_MESSAGE],
     endpoint: None,
     values: toren_settings::defaults(),
+    trial: None,
     revision: 0,
     watchers: [const { None }; WATCHERS],
 };
@@ -108,25 +113,22 @@ struct Watch {
     until: u64,
 }
 
-/// The desktop, read and import receivers' stacks, each with an
-/// unmapped guard page below it.
+/// The receivers' stacks, each with an unmapped guard page below it.
 const STACK_BASE: u64 = 0x3000_1000;
 const STACK_SIZE: u64 = 64 * 1024;
-const READ_STACK_BASE: u64 = STACK_BASE + STACK_SIZE + 0x1000;
-const IMPORT_STACK_BASE: u64 = READ_STACK_BASE + STACK_SIZE + 0x1000;
 static LOCK: AtomicU32 = AtomicU32::new(0);
 
 core::arch::global_asm!(
-    ".global toren_settings_desktop_start",
-    "toren_settings_desktop_start:",
+    ".global toren_settings_receiver_start",
+    "toren_settings_receiver_start:",
     "and rsp, -16",
     "call {main}",
     "ud2",
-    main = sym desktop_main,
+    main = sym receiver_main,
 );
 
 unsafe extern "C" {
-    fn toren_settings_desktop_start();
+    fn toren_settings_receiver_start();
 }
 
 fn with_store<T>(f: impl FnOnce(&mut Storage) -> T) -> Result<T, Error> {
@@ -140,7 +142,7 @@ fn with_store<T>(f: impl FnOnce(&mut Storage) -> T) -> Result<T, Error> {
 }
 
 pub fn run(start: Startup<'_>) -> u32 {
-    let result = (|| {
+    let result: Result<(), Error> = (|| {
         let settings = start.capability("settings").ok_or(Error::InvalidArgument)?;
         let desktop = start
             .capability("settings-desktop")
@@ -157,52 +159,51 @@ pub fn run(start: Startup<'_>) -> u32 {
         Notification(lock.handle()).signal(1)?;
         // A kernel from before #670 gives no import endpoint.
         let import = start.capability("settings-import");
-        // SAFETY: These writable ranges are reserved for the receivers'
-        // stacks. The entry trampoline follows the native thread convention.
-        unsafe {
-            libtoren::mem_map(libtoren::window(STACK_BASE), STACK_SIZE, 1)?;
-            libtoren::thread_create(
-                toren_settings_desktop_start as *const () as u64,
-                libtoren::window(STACK_BASE) + STACK_SIZE,
-                u64::from(desktop.raw()) | (Kind::Desktop as u64) << 32,
-            )?;
-            libtoren::mem_map(libtoren::window(READ_STACK_BASE), STACK_SIZE, 1)?;
-            libtoren::thread_create(
-                toren_settings_desktop_start as *const () as u64,
-                libtoren::window(READ_STACK_BASE) + STACK_SIZE,
-                u64::from(read.raw()) | (Kind::Read as u64) << 32,
-            )?;
-            if let Some(import) = import {
-                libtoren::mem_map(libtoren::window(IMPORT_STACK_BASE), STACK_SIZE, 1)?;
+        let receivers = [
+            (Some(desktop), Kind::Desktop),
+            (Some(read), Kind::Read),
+            (import, Kind::Import),
+            // The first stack (16 KiB) is too small for theme work.
+            (Some(settings), Kind::General),
+        ];
+        let _ = debug_write("settings-server: ready\n");
+        for (index, (endpoint, kind)) in (0..).zip(receivers) {
+            let Some(endpoint) = endpoint else { continue };
+            let stack = libtoren::window(STACK_BASE + index * (STACK_SIZE + 0x1000));
+            // SAFETY: This writable range is reserved for this receiver's
+            // stack. The entry trampoline follows the native thread
+            // convention.
+            unsafe {
+                libtoren::mem_map(stack, STACK_SIZE, 1)?;
                 libtoren::thread_create(
-                    toren_settings_desktop_start as *const () as u64,
-                    libtoren::window(IMPORT_STACK_BASE) + STACK_SIZE,
-                    u64::from(import.raw()) | (Kind::Import as u64) << 32,
+                    toren_settings_receiver_start as *const () as u64,
+                    stack + STACK_SIZE,
+                    u64::from(endpoint.raw()) | (kind as u64) << 32,
                 )?;
             }
         }
-        let _ = debug_write("settings-server: ready\n");
-        let result = serve(Endpoint(settings), Authority::General);
-        if result.is_ok() {
-            libtoren::thread_exit();
-        }
-        result
+        // Never return: that would close `lock`, which the receivers use.
+        libtoren::thread_exit()
     })();
     u32::from(result.is_err())
 }
 
-/// Which receiver a second thread serves (the high half of its argument).
+/// Which endpoint a receiver serves (the high half of its argument).
+#[derive(Clone, Copy)]
 #[repr(u64)]
 enum Kind {
+    General = 0,
     Desktop = 1,
     Read = 2,
     Import = 3,
 }
 
-extern "C" fn desktop_main(raw: u64) -> ! {
+extern "C" fn receiver_main(raw: u64) -> ! {
+    const GENERAL: u64 = Kind::General as u64;
     const READ: u64 = Kind::Read as u64;
     const IMPORT: u64 = Kind::Import as u64;
     let authority = match raw >> 32 {
+        GENERAL => Authority::General,
         READ => Authority::Read,
         IMPORT => Authority::Import,
         _ => Authority::Desktop,
@@ -267,9 +268,11 @@ fn initialize(
 
 fn serve(settings: Endpoint, authority: Authority) -> Result<(), Error> {
     loop {
-        // Watches wait on the general and read receivers: each of them
-        // wakes for the earliest one, so none outlives its deadline.
-        let deadline = if matches!(authority, Authority::Desktop | Authority::Import) {
+        // Watches wait on the general and read receivers, and trials start
+        // on the general and import ones. Each receiver wakes for the
+        // earliest end it knew of when it began to wait, and that includes
+        // what it started itself, so nothing outlives its deadline.
+        let deadline = if authority == Authority::Desktop {
             Deadline::Never
         } else {
             let now = clock_get()?;
@@ -281,14 +284,22 @@ fn serve(settings: Endpoint, authority: Authority) -> Result<(), Error> {
                         respond(watch.token, Status::Expired, store.revision, None);
                     }
                 }
-                store
-                    .watchers
-                    .iter()
-                    .flatten()
-                    .map(|watch| watch.until)
-                    .min()
-                    .map_or(Deadline::Never, Deadline::At)
-            })?
+                let previous = store.shown();
+                if store.trial.is_some_and(|trial| trial.over(now)) {
+                    store.trial = None;
+                    store.notify_changes(previous, true)?;
+                }
+                Ok::<_, Error>(
+                    store
+                        .watchers
+                        .iter()
+                        .flatten()
+                        .map(|watch| watch.until)
+                        .chain(store.trial.map(|trial| trial.until()))
+                        .min()
+                        .map_or(Deadline::Never, Deadline::At),
+                )
+            })??
         };
         let mut bytes = [0; BUFFER];
         let mut message = Message::new(&mut bytes)?;
@@ -332,20 +343,52 @@ fn serve(settings: Endpoint, authority: Authority) -> Result<(), Error> {
                     reply_theme(token, result)?;
                 }
                 Ok(Request::ThemeFile(op, id)) => {
-                    let previous = store.values;
+                    let previous = store.shown();
                     let result = store.theme_file(endpoint, id, ThemeAction::File(op));
-                    store.notify_changes(previous)?;
+                    store.notify_changes(previous, op == ThemeOp::Try)?;
                     reply_theme(token, result)?;
+                }
+                Ok(Request::TryTheme(theme)) => {
+                    let previous = store.shown();
+                    let mut look = previous;
+                    toren_settings::reset_theme(&mut look);
+                    look[Key::Theme as usize] = Value::Theme(theme);
+                    store.trial = Some(Trial::new(look, clock_get()?));
+                    store.notify_changes(previous, true)?;
+                    respond(token, Status::Ok, store.revision, None);
+                }
+                Ok(Request::EndTrial { keep }) => {
+                    let previous = store.shown();
+                    let now = clock_get()?;
+                    let status = match store.trial.take().filter(|trial| !trial.over(now)) {
+                        None => Status::Expired,
+                        Some(_) if !keep => Status::Ok,
+                        Some(trial) => {
+                            let (changes, count) = trial.changes();
+                            store.set(endpoint, &changes[..count])
+                        }
+                    };
+                    store.notify_changes(previous, true)?;
+                    respond(token, status, store.revision, None);
+                }
+                Ok(Request::Trial) => {
+                    let until = store.trial.map_or(0, |trial| trial.until());
+                    let mut buf = [0; BUFFER];
+                    let len = toren_settings::write_trial(until, &mut buf)?;
+                    let mut reply = Message::new(&mut buf)?;
+                    reply.set_len(len)?;
+                    let mut token = token;
+                    let _ = token.reply(reply);
                 }
                 Ok(Request::Get(key)) => respond(
                     token,
                     Status::Ok,
                     revision,
-                    Some(store.values[key as usize]),
+                    Some(store.shown()[key as usize]),
                 ),
                 Ok(Request::Snapshot) => {
                     if token.capacity() >= toren_settings::SNAPSHOT_BYTES
-                        && let Ok(snapshot) = toren_settings::Appearance::resolve(&store.values)
+                        && let Ok(snapshot) = toren_settings::Appearance::resolve(&store.shown())
                     {
                         let mut bytes = snapshot.encode(revision);
                         let len = bytes.len();
@@ -358,14 +401,14 @@ fn serve(settings: Endpoint, authority: Authority) -> Result<(), Error> {
                     }
                 }
                 Ok(request @ (Request::Set(_) | Request::SetBatch(_) | Request::ResetTheme)) => {
-                    let previous = store.values;
+                    let previous = store.shown();
                     let changes = match &request {
                         Request::Set(v) => core::slice::from_ref(v),
                         Request::SetBatch(batch) => batch.values(),
                         _ => &[],
                     };
                     let status = store.set(endpoint, changes);
-                    store.notify_changes(previous)?;
+                    store.notify_changes(previous, false)?;
                     let revision = store.revision;
                     respond(token, status, revision, None);
                 }
@@ -424,8 +467,18 @@ fn respond(mut token: ReplyToken, status: Status, revision: u64, value: Option<V
 }
 
 impl Storage {
-    fn notify_changes(&mut self, previous: Values) -> Result<(), Error> {
-        if self.values != previous {
+    /// The settings in effect: the saved ones, and the look on trial.
+    fn shown(&self) -> Values {
+        match &self.trial {
+            Some(trial) => trial.over_saved(&self.values),
+            None => self.values,
+        }
+    }
+
+    /// Wake the watchers if the settings in effect are no longer `previous`,
+    /// or if a trial began or ended.
+    fn notify_changes(&mut self, previous: Values, trial: bool) -> Result<(), Error> {
+        if trial || self.shown() != previous {
             self.revision = clock_get()?.max(self.revision.saturating_add(1));
             for entry in &mut self.watchers {
                 if let Some(watch) = entry.take() {
@@ -552,15 +605,15 @@ impl Storage {
             return Ok(ThemeReport::new(ThemeResult::Missing));
         };
         let (mut report, parsed) = crate::theme::check(id, &self.staging[..n]);
-        if op == ThemeOp::Apply
-            && let Some(values) = parsed
+        if let Some(values) = parsed
+            && matches!(op, ThemeOp::Apply | ThemeOp::Try)
         {
-            let mut changes = [Key::Theme.default_value(); toren_settings::MAX_BATCH];
-            let mut count = 0;
-            for k in Key::ALL.into_iter().filter(|k| k.is_theme()) {
-                changes[count] = values[k as usize];
-                count += 1;
+            let trial = Trial::new(values, clock_get().map_err(|_| FileError::Protocol)?);
+            if op == ThemeOp::Try {
+                self.trial = Some(trial);
+                return Ok(report);
             }
+            let (changes, count) = trial.changes();
             if self.set(endpoint, &changes[..count]) != Status::Ok {
                 report.result = ThemeResult::Storage;
             }
@@ -619,6 +672,10 @@ impl Storage {
 
     fn set(&mut self, endpoint: Endpoint, changes: &[Value]) -> Status {
         let key = changes.first().copied().map_or(Key::Theme, Value::key);
+        if key.is_theme() {
+            // Choosing a look ends a trial of another.
+            self.trial = None;
+        }
         let scope = key.scope();
         let index = scope as usize;
         let mut values = self.values;

@@ -160,6 +160,10 @@ theme set my-desktop
 - `theme set <id>` applies a valid file in one settings transaction. Missing
   fields take their base defaults. A rejected file leaves current settings
   unchanged. The saved settings are a snapshot. Reapply after editing.
+- `theme try <id>` shows a saved or bundled theme for 15 seconds without saving
+  it. The desktop asks **Keep this look?**: click **Keep** or press Super+K to
+  save it, **Go back** to end it now. Without an answer the saved look returns,
+  also after a crash or restart. A bundled theme is tried without your overrides.
 - `theme list` marks the active bundled base and lists saved snapshot IDs.
   Even unreadable snapshots appear because the service lists names only.
 - `theme replace <id>` atomically replaces an existing snapshot with the

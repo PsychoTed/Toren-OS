@@ -11,7 +11,9 @@ mod theme_file;
 pub use theme_file::*;
 mod pins;
 pub mod theme_text;
+mod trial;
 pub use pins::{MAX_PINS, PinCache, Pins};
+pub use trial::*;
 mod appearance;
 pub use appearance::*;
 
@@ -611,8 +613,9 @@ pub enum Authority {
     Desktop,
     /// `settings-read`: get and watch only (apps, the terminal window).
     Read,
-    /// `settings-import`: save one checked theme under a new name, and
-    /// nothing else (the theme import worker, ADR-0043).
+    /// `settings-import`: save one checked theme under a new name, list the
+    /// saved ones and start a timed trial of one, never keep it (the theme
+    /// import worker, ADR-0043).
     Import,
 }
 
@@ -657,10 +660,21 @@ pub enum Request {
     ThemeFile(ThemeOp, ThemeId),
     Snapshot,
     ResetTheme,
+    /// Show a bundled theme for [`TRIAL_NS`] without saving it.
+    TryTheme(Theme),
+    /// End the trial: save the look it shows, or go back at once.
+    EndTrial {
+        keep: bool,
+    },
+    /// When the running trial ends.
+    Trial,
     Get(Key),
     Set(Value),
     SetBatch(Batch),
-    Watch { after: u64, until: u64 },
+    Watch {
+        after: u64,
+        until: u64,
+    },
 }
 
 // A scalar occupies four bytes. DockPins uses a u32 byte count followed
@@ -703,11 +717,22 @@ impl Request {
     pub fn authorize(self, authority: Authority) -> Result<Self, Error> {
         let desktop = authority == Authority::Desktop;
         let allowed = match self {
-            _ if authority == Authority::Import => matches!(self, Self::ImportTheme(..)),
+            // An imported theme can be shown for a moment, never kept.
+            _ if authority == Authority::Import => matches!(
+                self,
+                Self::ImportTheme(..)
+                    | Self::ThemeList(_)
+                    | Self::ThemeFile(ThemeOp::Try, _)
+                    | Self::TryTheme(_)
+            ),
             Self::Snapshot => !desktop,
-            Self::ImportTheme(..) | Self::ThemeList(_) | Self::ThemeFile(..) | Self::ResetTheme => {
-                authority == Authority::General
-            }
+            Self::ImportTheme(..)
+            | Self::ThemeList(_)
+            | Self::ThemeFile(..)
+            | Self::ResetTheme
+            | Self::TryTheme(_)
+            | Self::EndTrial { .. }
+            | Self::Trial => authority == Authority::General,
             Self::SetBatch(batch) => Self::Set(batch.values()[0]).authorize(authority).is_ok(),
             Self::Set(_) if authority == Authority::Read => false,
             Self::Set(value) => (value.key().scope() == Scope::Desktop) == desktop,
@@ -724,6 +749,9 @@ impl Request {
             Self::ImportTheme(..) => 13,
             Self::Snapshot => 5,
             Self::ResetTheme => 6,
+            Self::TryTheme(_) => 14,
+            Self::EndTrial { .. } => 15,
+            Self::Trial => 16,
             Self::Get(_) => 1,
             Self::Set(_) => 2,
             Self::SetBatch(_) => 8,
@@ -756,6 +784,13 @@ impl Request {
             )),
             (5, []) => Ok(Self::Snapshot),
             (6, []) => Ok(Self::ResetTheme),
+            (14, [raw]) => Theme::ALL
+                .into_iter()
+                .find(|theme| *theme as u8 == *raw)
+                .map(Self::TryTheme)
+                .ok_or(Error::InvalidArgument),
+            (15, [keep @ (0 | 1)]) => Ok(Self::EndTrial { keep: *keep == 1 }),
+            (16, []) => Ok(Self::Trial),
             (1, [a, b, c, d]) => Key::decode(u32::from_le_bytes([*a, *b, *c, *d]))
                 .map(Self::Get)
                 .ok_or(Error::InvalidArgument),
@@ -804,7 +839,15 @@ impl Request {
                 buf[17..17 + name.len()].copy_from_slice(name);
                 1 + name.len()
             }
-            Self::Snapshot | Self::ResetTheme => 0,
+            Self::Snapshot | Self::ResetTheme | Self::Trial => 0,
+            Self::TryTheme(theme) => {
+                buf[16] = theme as u8;
+                1
+            }
+            Self::EndTrial { keep } => {
+                buf[16] = u8::from(keep);
+                1
+            }
             Self::Get(key) => {
                 buf[16..20].copy_from_slice(&(key as u32).to_le_bytes());
                 4

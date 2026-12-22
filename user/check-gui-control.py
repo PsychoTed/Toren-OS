@@ -1386,8 +1386,7 @@ def check_settings(monitor, scenario, screenshots=None):
         leave_secure_attention("t")
         await_theme("night")
         print("Secure attention: left with Esc, and with Reset appearance back to Night")
-        type_keys([*"theme", "spc", *"set", "spc", *"day", "ret"])
-        await_theme("day")
+        check_theme_trial(monitor, type_keys, await_theme)
         check_square()
         # Launch Calculator from the restored pin. Its live marker must
         # stay at the same centre alongside the terminal, without a duplicate.
@@ -1403,6 +1402,62 @@ def check_settings(monitor, scenario, screenshots=None):
         # The fixed trusted view must still fill every pixel under Day.
         check_power_controls(monitor, "sak-off", "day")
 
+
+
+# "Keep this look?" (user/gui-control-server/src/trial_view.rs).
+TRIAL_TOP, TRIAL_WIDTH, TRIAL_HEIGHT = 84, 416, 72
+
+
+def check_theme_trial(monitor, type_keys, await_theme):
+    """A look on trial goes away by itself, on a click and on Reset appearance;
+    only Super+K keeps it (ADR-0043). Starts in Night and ends in saved Day."""
+    marker, buttons = bytes.fromhex("56c8e8"), THEMES["night"]["raised"]
+
+    def asks(width, height, pixel):
+        left = (width - TRIAL_WIDTH) // 2
+        right, bottom = left + TRIAL_WIDTH - 1, TRIAL_TOP + TRIAL_HEIGHT - 1
+        return (all(pixel(x, y) == marker for x in (left, right) for y in (TRIAL_TOP, bottom))
+                and all(pixel(x, TRIAL_TOP + 41) == buttons for x in (left + 9, right - 9)))
+
+    def quiet(width, height, pixel):
+        return not asks(width, height, pixel)
+
+    def start():
+        type_keys([*"theme", "spc", *"try", "spc", *"day", "ret"])
+        began = time.monotonic()
+        wait_for_frame(monitor, "the question about the look on trial", asks)
+        await_theme("day")
+        return began
+
+    began = start()
+    wait_for_frame(monitor, "the end of the trial", quiet, timeout=25)
+    waited = time.monotonic() - began
+    if not 13 < waited < 20:
+        raise ValueError(f"the trial took {waited:.1f} s, not 15")
+    await_theme("night")
+    print(f"Theme trial: no answer, back to Night after {waited:.0f} s")
+
+    start()
+    width, _ = read_framebuffer(monitor)
+    # From the top left corner to the middle of "Go back", and home again.
+    dx, dy = (width + TRIAL_WIDTH) // 2 - 104, TRIAL_TOP + 52
+    pointer_move(monitor, -width, -2000)
+    pointer_move(monitor, dx, dy)
+    time.sleep(0.6)  # Presses in the first half second do not count.
+    pointer_button(monitor, True)
+    pointer_button(monitor, False)
+    wait_for_frame(monitor, "the answer to go back", quiet, timeout=3)
+    pointer_move(monitor, -width, -2000)
+    await_theme("night")
+    print("Theme trial: Go back returned to Night at once")
+
+    start()
+    time.sleep(0.6)
+    qmp(monitor, "send-key", {"keys": [{"type": "qcode", "data": key} for key in ("meta_l", "k")]})
+    wait_for_frame(monitor, "the answer to keep", quiet, timeout=3)
+    time.sleep(16)
+    await_theme("day")
+    print("Theme trial: Super+K kept Day past the 15 seconds")
 
 
 def check_glass_pixels(width, name, on, off, opened, plain):
