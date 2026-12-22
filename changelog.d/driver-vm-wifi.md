@@ -7,3 +7,4 @@
   i5-3230M it starts in 4.4 seconds instead of 12.
 - `tools/driver-vm/fetch-firmware.sh` gets the unmodified firmware of the Surface Pro 2's Wi-Fi card with its license, and
   `build-initramfs.sh` puts it in the guest's RAM disk. Not tried with the card yet.
+- A device handed to the driver VM can have 15 endpoints, before 6: a Wi-Fi card with Bluetooth beside it has more than 6.

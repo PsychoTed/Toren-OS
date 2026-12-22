@@ -36,8 +36,8 @@ const PROTOCOL_ERROR: i32 = -71;
 const OVERFLOW: i32 = -75;
 const UNLINKED_IN_TIME: i32 = -104;
 
-/// Endpoints besides endpoint 0.
-pub const MAX_PIPES: usize = 6;
+/// Endpoints besides endpoint 0. A Wi-Fi card with Bluetooth beside it has at least 7.
+pub const MAX_PIPES: usize = 15;
 /// One transfer of the controller, and the buffer of each pipe: a multiple of every packet size.
 pub const BUFFER: usize = 4096;
 /// What the guest may ask for in one go.
@@ -627,24 +627,22 @@ mod tests {
     const OUT: usize = 0;
     const IN: usize = 1;
 
-    const PIPES: Pipes = [
-        Some(Pipe {
+    const PIPES: Pipes = {
+        let mut pipes = [None; MAX_PIPES];
+        pipes[0] = Some(Pipe {
             address: 2,
             packet: 512,
             interface: 1,
             interval: None,
-        }),
-        Some(Pipe {
+        });
+        pipes[1] = Some(Pipe {
             address: 0x81,
             packet: 512,
             interface: 1,
             interval: None,
-        }),
-        None,
-        None,
-        None,
-        None,
-    ];
+        });
+        pipes
+    };
 
     struct Fake {
         buffers: [Vec<u8>; MAX_PIPES],
@@ -937,6 +935,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn wifi_behind_bluetooth_keeps_its_endpoints() {
+        // As a card that is both can look: Bluetooth with its sound settings first, then Wi-Fi.
+        let mut bytes = vec![9, 2, 0, 0, 3, 1, 0, 0xc0, 50];
+        bytes.extend([9, 4, 0, 0, 3, 0xe0, 1, 1, 0]);
+        bytes.extend([
+            7, 5, 0x81, 3, 16, 0, 1, 7, 5, 0x82, 2, 0, 2, 0, 7, 5, 2, 2, 0, 2, 0,
+        ]);
+        for setting in 0..6 {
+            bytes.extend([9, 4, 1, setting, 2, 0xe0, 1, 1, 0]);
+            bytes.extend([
+                7,
+                5,
+                0x83,
+                1,
+                9 * setting,
+                0,
+                4,
+                7,
+                5,
+                3,
+                1,
+                9 * setting,
+                0,
+                4,
+            ]);
+        }
+        bytes.extend([9, 4, 2, 0, 5, 255, 255, 255, 0]);
+        let wifi = [0x84, 0x85, 4, 5, 6];
+        for address in wifi {
+            bytes.extend([7, 5, address, 2, 0, 2, 0]);
+        }
+        bytes[2] = bytes.len() as u8;
+        let found = pipes(&bytes, 2, 3).unwrap();
+        let of = |interface| {
+            let pipes = found.iter().flatten();
+            let its = pipes.filter(move |pipe| pipe.interface == interface);
+            its.map(|pipe| pipe.address).collect::<Vec<_>>()
+        };
+        assert_eq!(of(0), [0x81, 0x82, 2]);
+        // Sound is left out.
+        assert_eq!(of(1), []);
+        assert_eq!(of(2), wifi);
     }
 
     proptest! {
