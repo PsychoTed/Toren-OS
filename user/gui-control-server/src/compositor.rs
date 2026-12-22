@@ -212,6 +212,9 @@ struct Keys {
     pointer: bool,
     /// The last queued pointer event left the pointer on the surface.
     inside: bool,
+    /// The queue filled up: input is dropped until the client reads the
+    /// reset marker at its head.
+    overflowed: bool,
 }
 
 impl Keys {
@@ -223,10 +226,15 @@ impl Keys {
             enabled: false,
             pointer: false,
             inside: false,
+            overflowed: false,
         }
     }
 
+    /// Replace what is queued with the reset marker. Input after it is
+    /// queued behind it: a focus change starts afresh, but must not cost the
+    /// client the press that follows (GUI-153).
     fn reset(&mut self) {
+        self.overflowed = false;
         self.head = 0;
         self.len = 1;
         self.events[0] = Queued::Key(KEY_RELEASE);
@@ -241,15 +249,11 @@ impl Keys {
         }
     }
 
-    /// Input is dropped while an undelivered reset marker heads the queue.
-    fn discarding(&self) -> bool {
-        self.len != 0 && self.events[self.head] == Queued::Key(KEY_RELEASE)
-    }
-
     fn enqueue(&mut self, event: Queued) {
         if self.len == KEY_CAPACITY {
             self.reset();
-        } else if !self.discarding() {
+            self.overflowed = true;
+        } else if !self.overflowed {
             self.events[(self.head + self.len) % KEY_CAPACITY] = event;
             self.len += 1;
         }
@@ -284,9 +288,8 @@ impl Keys {
         } else {
             (x, y)
         };
-        let discarding = self.discarding();
         self.enqueue(Queued::Pointer { x, y, event });
-        if !discarding {
+        if !self.overflowed {
             self.inside = event != PointerEvent::Leave;
         }
     }
@@ -306,6 +309,7 @@ impl Keys {
 
     fn delivered(&mut self) {
         self.enabled = true;
+        self.overflowed = false;
         if self.len != 0 {
             self.head = (self.head + 1) % KEY_CAPACITY;
             self.len -= 1;
@@ -1247,6 +1251,50 @@ mod tests {
             host.call(&mut client, ClientEvent::WaitEvent, None),
             at(3, 3, PointerEvent::Wheel(-1))
         );
+    }
+
+    /// GUI-153: a click right after a focus change was dropped when the
+    /// client had not yet read the reset marker, so a slow app lost it.
+    #[test]
+    fn input_after_a_focus_change_waits_behind_the_reset_marker() {
+        let mut host = Harness::new();
+        let mut client = ready(&mut host, 0);
+        let read = ClientEvent::ReadKey;
+        host.call(&mut client, read, None);
+        host.call(&mut client, ClientEvent::SelectPointer, None);
+        let at = |x, y, event| CompositorEvent::Pointer { x, y, event };
+        let press = PointerEvent::Press(PointerButton::Left);
+        let release = PointerEvent::Release(PointerButton::Left);
+        let marker = CompositorEvent::KeyInput {
+            code: 0,
+            pressed: false,
+        };
+        let empty = CompositorEvent::Rejected(Rejection::NoEvent);
+        client.key(0x1e, true);
+        client.clear_keys();
+        client.pointer(3, 4, press);
+        client.pointer(9, 4, PointerEvent::Motion);
+        client.pointer(9, 4, release);
+        for expected in [
+            marker,
+            at(3, 4, press),
+            at(9, 4, PointerEvent::Motion),
+            at(9, 4, release),
+            empty,
+        ] {
+            assert_eq!(host.call(&mut client, read, None), expected);
+        }
+        // Too much input still drops everything until the marker is read.
+        for _ in 0..KEY_CAPACITY + 1 {
+            client.key(0x1c, true);
+        }
+        client.pointer(3, 4, press);
+        assert_eq!(host.call(&mut client, read, None), marker);
+        client.pointer(9, 4, release);
+        for expected in [at(0, 0, PointerEvent::Leave), at(9, 4, release)] {
+            assert_eq!(host.call(&mut client, read, None), expected);
+        }
+        assert_eq!(host.call(&mut client, read, None), empty);
     }
 
     #[test]

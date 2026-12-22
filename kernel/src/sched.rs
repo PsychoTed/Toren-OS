@@ -120,6 +120,9 @@ struct Thread {
     user_start: Option<(u64, u64, u64)>,
     /// FS and GS base in user mode (ADR-0017 requirement 6). 0 for a new thread.
     tls: (u64, u64),
+    /// The user thread's x87 and SSE registers while it is not running (DOS-233). `None` for a
+    /// kernel thread, which has none. Zeroed by the heap when the thread is reaped.
+    fpu: Option<Box<arch::fpu::State>>,
     /// A `wake` came while the thread was not blocked: its next `block`
     /// returns at once (no lost wake-up).
     wake_pending: bool,
@@ -143,6 +146,7 @@ impl Thread {
             process: None,
             user_start: None,
             tls: (0, 0),
+            fpu: None,
             wake_pending: false,
         }
     }
@@ -424,6 +428,11 @@ fn spawn_boxed(
     process: Option<(alloc::sync::Arc<crate::process::Process>, (u64, u64, u64))>,
     f: Box<dyn FnOnce() + Send>,
 ) -> Result<u64, SpawnError> {
+    // The registers a user thread starts with: never those of the thread before it (DOS-233).
+    let fpu = match &process {
+        Some(_) => Some(mm::try_box(arch::fpu::State::initial()).map_err(|_| SpawnError::NoMemory)?),
+        None => None,
+    };
     // Dubbel Box: `dyn FnOnce` är en fet pekare, men vi har bara ett register.
     let arg = Box::into_raw(mm::try_box(f).map_err(|_| SpawnError::NoMemory)?);
     let stack = match mm::stack::alloc(STACK_PAGES) {
@@ -443,6 +452,7 @@ fn spawn_boxed(
     t.idle_for = idle_for;
     t.pinned = pinned;
     t.space = space;
+    t.fpu = fpu;
     if let Some((p, start)) = process {
         t.process = Some(p);
         t.user_start = Some(start);
@@ -712,6 +722,16 @@ fn schedule_locked() {
         crate::process::set_current_personality(me, p.personality());
         let (fs, gs) = s.at(next).tls;
         arch::set_user_tls(fs, gs);
+    }
+    // The programs' x87 and SSE registers, at every switch and never on demand (LazyFP, see
+    // `arch::fpu`). Between here and user mode only kernel code runs, and it uses none of them.
+    if s.at(cur).state != State::Dead
+        && let Some(fpu) = &mut s.at(cur).fpu
+    {
+        fpu.save();
+    }
+    if let Some(fpu) = &s.at(next).fpu {
+        fpu.load();
     }
     let old = &mut s.at(cur).rsp as *mut u64;
     let new = s.at(next).rsp;

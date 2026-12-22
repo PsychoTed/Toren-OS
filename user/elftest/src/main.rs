@@ -40,6 +40,9 @@ const SYS_CAP_DERIVE: u64 = 10;
 const SYS_CAP_REVOKE: u64 = 11;
 const SYS_CAP_CLOSE: u64 = 12;
 const SYS_ABI_VERSION: u64 = 0;
+const SYS_MEM_MAP: u64 = 4;
+const SYS_RANDOM_FILL: u64 = 36;
+const SYS_MEM_READ_ONLY: u64 = 48;
 const SYS_YIELD: u64 = 2;
 const SYS_PROCESS_SPAWN: u64 = 37;
 const SYS_PROCESS_CTL: u64 = 38;
@@ -103,6 +106,52 @@ fn fail(code: u64, what: &[u8]) -> ! {
     exit(code)
 }
 
+/// `mem_read_only` (DOS-234): takes write access from exactly the pages named,
+/// all or nothing. Ends with a write to the relocated table, which start-up
+/// code made read-only: the kernel's self-test expects that page fault.
+fn read_only_probe() -> ! {
+    const PAGE: u64 = 4096;
+    let read_only = |addr, len| syscall(SYS_MEM_READ_ONLY, addr, len, 0);
+    // The kernel writes 8 bytes there for us, if the page is writable.
+    let writable = |addr| syscall(SYS_RANDOM_FILL, addr, 8, 0).0 == 0;
+    if syscall(SYS_MEM_MAP, SHARED, 3 * PAGE, MAP_WRITE) != (0, 3) {
+        fail(80, b"map");
+    }
+    // Unaligned, empty, past the user half, with a hole at the end, an extra argument.
+    for (addr, len) in [(SHARED + 1, PAGE), (SHARED, 1), (SHARED, 0), (USER_END, PAGE), (SHARED, u64::MAX & !(PAGE - 1)), (SHARED, 4 * PAGE)] {
+        if read_only(addr, len) != (INVALID_ARGUMENT, 0) {
+            fail(81, b"bad range accepted");
+        }
+    }
+    if syscall(SYS_MEM_READ_ONLY, SHARED, PAGE, 1) != (INVALID_ARGUMENT, 0) {
+        fail(82, b"extra argument accepted");
+    }
+    if !(0..3).all(|i| writable(SHARED + i * PAGE)) {
+        fail(83, b"a refused call changed a page");
+    }
+    if read_only(SHARED + PAGE, PAGE) != (0, 1) || read_only(SHARED + PAGE, PAGE) != (0, 1) {
+        fail(84, b"read-only");
+    }
+    if !writable(SHARED) || writable(SHARED + PAGE) || !writable(SHARED + 2 * PAGE) {
+        fail(85, b"wrong pages changed");
+    }
+    // A memory object's pages have their rights from the capability.
+    let (status, object) = syscall(SYS_MEM_CREATE, 1, 0, 0);
+    let at = SHARED + 3 * PAGE;
+    if status != 0 || syscall(SYS_MEM_MAP_OBJECT, object, at, MAP_WRITE) != (0, 1) {
+        fail(86, b"object");
+    }
+    if read_only(at, PAGE) != (INVALID_ARGUMENT, 0) || read_only(SHARED + 2 * PAGE, 2 * PAGE) != (INVALID_ARGUMENT, 0) || !writable(at) || !writable(SHARED + 2 * PAGE) {
+        fail(87, b"object page changed");
+    }
+    write(b"elftest: relro write\n");
+    let table = &raw const TABLE;
+    // SAFETY: this must fault, which is the test. If it does not, nothing
+    // uses the table afterwards.
+    unsafe { core::ptr::write_volatile(table.cast_mut().cast::<u64>(), 0) };
+    fail(88, b"wrote to a relocated table")
+}
+
 fn u32_at(b: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
 }
@@ -113,6 +162,8 @@ static mut DATA: [u32; 4] = [0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444]
 static mut BSS: [u64; 1024] = [0; 1024];
 /// Read-only data.
 static RODATA: &[u8; 8] = b"toren-ro";
+/// A table of pointers, so it is relocated at start (`.data.rel.ro`).
+static TABLE: [&[u8; 8]; 2] = [b"toren-r0", b"toren-r1"];
 
 /// The IPC message descriptor (docs/ABI.md, 40 bytes).
 #[repr(C)]
@@ -174,6 +225,39 @@ core::arch::global_asm!(
     "5:",
     "ud2",
     "4:",
+    // The relocated tables are done. Make them read-only: find
+    // PT_GNU_RELRO (0x6474e552) among the e_phnum (+56) program headers
+    // (56 bytes each, from e_phoff, +32) ...
+    "mov r8, [rdx + 32]",
+    "add r8, rdx",
+    "movzx ecx, word ptr [rdx + 56]",
+    "6:",
+    "test ecx, ecx",
+    "jz 5b",
+    "cmp dword ptr [r8], 0x6474e552",
+    "je 7f",
+    "add r8, 56",
+    "dec ecx",
+    "jmp 6b",
+    "7:",
+    // ... and give its pages to mem_read_only (48).
+    "push rdi",
+    "mov rdi, [r8 + 16]",
+    "mov rsi, [r8 + 40]",
+    "add rsi, rdi",
+    "and rdi, -4096",
+    "and rsi, -4096",
+    "sub rsi, rdi",
+    "add rdi, rdx",
+    "xor edx, edx",
+    "xor r10d, r10d",
+    "xor r8d, r8d",
+    "xor r9d, r9d",
+    "mov eax, 48",
+    "syscall",
+    "pop rdi",
+    "test rax, rax",
+    "jnz 5b",
     "call {entry}",
     "ud2",
     entry = sym start,
@@ -311,6 +395,9 @@ extern "C" fn start(startup: *const u8) -> ! {
         }
         write(b"\n");
         exit(0);
+    }
+    if args == b"relro" {
+        read_only_probe();
     }
     if args == b"wait" {
         // A child for `spawn` to kill: runs until it is ended.

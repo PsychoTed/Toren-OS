@@ -57,6 +57,10 @@ if [ "$LIST" != 1 ]; then
         [ -f "$OVMF" ] || { echo "Missing UEFI firmware $OVMF (set OVMF=...)." >&2; exit 2; }
     fi
     rm -rf "$OUT" && mkdir -p "$OUT"
+    # The hypervisor feature moves guest registers itself, so its kernel is not checked.
+    if [ "$VIRTUAL_GUEST" != 1 ]; then
+        python3 -I tests/check-kernel-simd.py "$KERNEL" "$KERNEL_SELFTEST" || exit 1
+    fi
 fi
 
 # Cases: name  firmware  cpu  cores  test value on the boot line  kernel

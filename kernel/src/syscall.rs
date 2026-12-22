@@ -12,7 +12,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 43;
+pub const ABI_MINOR: u64 = 45;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -89,6 +89,8 @@ pub const SYS_IRQ_LINE: u64 = 45;
 /// and read the badge of a received call.
 pub const SYS_CAP_BADGE: u64 = 46;
 pub const SYS_IPC_BADGE: u64 = 47;
+/// Read-only relocated data for programs (ABI 0.44, DOS-234).
+pub const SYS_MEM_READ_ONLY: u64 = 48;
 
 /// Flaggor för `mem_map`.
 pub const MAP_WRITE: u64 = 1 << 0;
@@ -187,6 +189,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         SYS_CONSOLE_HOST => crate::terminal::sys_host(args[0], args[1], args[2], args[3]),
         SYS_CAP_BADGE => cap_badge(args),
         SYS_IPC_BADGE => ipc_badge(args),
+        SYS_MEM_READ_ONLY => mem_read_only(args),
         _ => (NOT_SUPPORTED, 0),
     }
 }
@@ -855,6 +858,19 @@ fn endpoint_bind(handle: u64, notify: u64, bits: u64) -> (u64, u64) {
         Ok(()) => (OK, 0),
         Err(e) => (e, 0),
     }
+}
+
+/// `mem_read_only(addr, len)` (DOS-234): take write access away from the
+/// process's own pages in the range, all or nothing. There is no call that
+/// gives it back. A program uses it on its relocated pointer tables.
+/// Value: page count.
+fn mem_read_only([addr, len, rest @ ..]: [u64; 6]) -> (u64, u64) {
+    let Some((addr, pages)) = user_pages(addr, len, crate::process::MAX_PAGES_PER_PROCESS) else { return (INVALID_ARGUMENT, 0) };
+    let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
+    if rest != [0; 4] || !p.space().make_read_only(addr, pages) {
+        return (INVALID_ARGUMENT, 0);
+    }
+    (OK, pages)
 }
 
 /// `mem_unmap(addr, len)`: ta bort mappningarna i intervallet (sidor som
