@@ -67,7 +67,7 @@ Toren when the kernel has what it needs.
 | 2 | File tools in one process: BusyBox `cat`, `ls`, `grep` | done | [files over TFS](#files) |
 | 3 | Signals with handlers, timers, pipes | done | kernel item 5 |
 | 4 | Several processes: `fork`, `execve`, `wait4`; the BusyBox shell | done | kernel item 6 and [shared state](#processes) |
-| 5 | Dynamically linked programs (`ld.so`, glibc): Bash, coreutils, Perl, Python with SQLite | done | kernel item 8 |
+| 5 | Dynamically linked programs (`ld.so`, glibc): Bash, coreutils, Perl, Python with SQLite | done | kernel item 8a |
 | 6 | Threads | done | [up to 16](#on-toren) |
 | 7 | Sockets inside the machine, `select`, `epoll`, `eventfd`; Python's `asyncio` | done, except datagrams | kernel item 7 and [shared state](#processes) |
 | 8 | Network | | after 0.9 (ADR-0032) |
@@ -130,7 +130,7 @@ What a program does not have there yet:
 * a signal when the size of the terminal changes, and Ctrl+Z,
 * a second process (kernel item 6), and more than 16 threads (item 7),
 * signals that arrive while it computes, and handlers for its own faults (item 5),
-* dynamic linking (item 8).
+* dynamic linking (item 8a).
 
 The runtime has 4 MiB for its own bookkeeping, and the program 1 MiB of stack.
 
@@ -275,7 +275,7 @@ rest with ordinary calls: it opens the libraries in the program's own file tree 
 is always the program's own, so there is no list of supported versions.
 
 A private mapping is filled when it is made. Every process has its own copy of glibc in memory until files can be
-mapped and shared (kernel items 6 and 8). Pages that are writable and executable at the same time are refused
+mapped and shared (kernel items 6 and 8b). Pages that are writable and executable at the same time are refused
 (W^X), which so far has stopped none of the programs in the tests.
 
 There are no extended attributes (`EOPNOTSUPP`). Programs that find that
@@ -305,7 +305,11 @@ None of these is only for Linux; [API.md](API.md) lists most of them for native 
 7. **More than 16 threads per process**. For threads that sleep and wake each other, notifications are enough.
    **Wait on an address** (requirement 3) would save calls, which is to be measured, and is needed for `futex` in
    shared memory.
-8. **Executable mappings from a file** behind a capability, for `ld.so`.
+8. **Mapping files**, in two parts:
+   * (a) *A program makes its own pages executable*, behind a capability, never writable at the same time. With that the
+     library can fill pages from a file and then turn them into code, which is enough for `ld.so`.
+   * (b) *Several programs map the same pages of a file.* `wineserver` tells the Windows programs things that way.
+     Otherwise it saves memory: every program would not need its own copy of glibc.
 9. **The time page** (requirement 4). Speed only.
 10. **Memory that is zeroed and mapped when it is first touched**, but counted when it is asked for, as
     [ADR-0039](adr/0039-shared-memory-model-and-swap.md) has it: *done (ABI 0.53, bit 2 of `mem_map`)*. The
@@ -315,6 +319,23 @@ None of these is only for Linux; [API.md](API.md) lists most of them for native 
 ## Windows (Wine)
 
 Wine runs on top of the Linux layer once it is mature. We do not need to defeat Windows on Tuesday.
+
+The first goal is one small Windows program in text mode. Measured on Linux with Wine 9.0 from Ubuntu 24.04 and a program
+of ten lines that prints a text and writes a file, with the prefix (the folder with Wine's `C:` drive) made before:
+
+| | As installed | Without Wine's background programs |
+|---|---|---|
+| Linux processes started | 17 | 5 |
+| Messages with open files (`SCM_RIGHTS`) | 460 | 40 |
+
+In the smaller case three programs run at the same time, and they use 44 files with 40 MB in all. What they need beyond ordinary
+Linux programs:
+
+* open files sent from `wineserver` to the others: done in the library,
+* the GS register, where Windows programs keep what belongs to a thread,
+* memory that is asked for as writable and executable at once while a DLL is loaded, and then gets its final access,
+* pages of a file that `wineserver` writes and the others read (kernel item 8b),
+* several processes (kernel item 6), handlers for faults (item 5) and code from files (item 8a).
 
 ## Emulators
 
