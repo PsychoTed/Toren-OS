@@ -14,7 +14,7 @@ fn bgrx([r, g, b]: [u8; 3]) -> [u8; 4] {
     [b, g, r, 0]
 }
 
-const ADDRESS: usize = 0x1200_0000;
+const ADDRESS: u64 = 0x1200_0000;
 // Exclusive anonymous staging arena, disjoint from the framebuffer,
 // wallpaper, and launcher stack. The process owns the mapping until exit.
 const COMPOSITE: u64 = 0x4000_0000;
@@ -25,7 +25,7 @@ const PAGE_BYTES: u64 = 4096;
 // object maps only the actual framebuffer pages into this window.
 const DISPLAY_ARENA_BYTES: u64 = 256 << 20;
 const MAX_DISPLAY_PAGES: u64 = DISPLAY_ARENA_BYTES / PAGE_BYTES;
-const _: () = assert!(ADDRESS as u64 + DISPLAY_ARENA_BYTES <= COMPOSITE);
+const _: () = assert!(ADDRESS + DISPLAY_ARENA_BYTES <= COMPOSITE);
 // The composition frame stays below the pixel arenas up to 256 MiB (8K is
 // 133 MB).
 const _: () = assert!(COMPOSITE + (256 << 20) <= MAPPING_START);
@@ -95,7 +95,7 @@ impl Display {
         // SAFETY: The display ABI maps the pages covering pitch × height.
         // This length fits the exclusive 256 MiB arena at ADDRESS, separate
         // from the ELF, stack and temporary client pixel mapping.
-        let pages = unsafe { mem_map_object(handle, ADDRESS as u64, true) }?;
+        let pages = unsafe { mem_map_object(handle, libtoren::window(ADDRESS), true) }?;
         if pages < required || pages > MAX_DISPLAY_PAGES {
             let bytes = pages
                 .checked_mul(PAGE_BYTES)
@@ -103,7 +103,7 @@ impl Display {
             if bytes != 0 {
                 // SAFETY: This is the extent just returned by the syscall.
                 // No Display or reference to the mapping has been created.
-                unsafe { mem_unmap(ADDRESS as u64, bytes) }?;
+                unsafe { mem_unmap(libtoren::window(ADDRESS), bytes) }?;
             }
             return Err(Error::InvalidArgument);
         }
@@ -246,11 +246,11 @@ impl Display {
             let chunk = MAP_CHUNK.min(length - mapped);
             // SAFETY: Each chunk is the unused suffix of the private arena,
             // bounded by the validated display extent.
-            if let Err(error) = unsafe { mem_map(COMPOSITE + mapped, chunk, 1) } {
+            if let Err(error) = unsafe { mem_map(libtoren::window(COMPOSITE) + mapped, chunk, 1) } {
                 while mapped != 0 {
                     mapped -= MAP_CHUNK;
                     // SAFETY: These full chunks were mapped above.
-                    let _ = unsafe { mem_unmap(COMPOSITE + mapped, MAP_CHUNK) };
+                    let _ = unsafe { mem_unmap(libtoren::window(COMPOSITE) + mapped, MAP_CHUNK) };
                 }
                 return Err(error);
             }
@@ -287,8 +287,8 @@ impl Display {
         let left = x as usize * self.bytes_per_pixel;
         let bytes = width as usize * self.bytes_per_pixel;
         for row in y as usize..(y + height) as usize {
-            let from = COMPOSITE as usize + row * pitch + left;
-            let to = ADDRESS + row * self.pitch + left;
+            let from = libtoren::window(COMPOSITE) as usize + row * pitch + left;
+            let to = libtoren::window(ADDRESS) as usize + row * self.pitch + left;
             // Publish only the finished rectangle. Scanout can see old or new
             // pixels during the copy, but never an intermediate wallpaper layer.
             if self.bytes_per_pixel == 4 && to.is_multiple_of(4) {
@@ -410,7 +410,7 @@ impl Display {
 
     fn staged(&self, x: u32, y: u32) -> u32 {
         assert!(self.staging.get() && x < self.output.width && y < self.output.height);
-        let address = COMPOSITE as usize
+        let address = libtoren::window(COMPOSITE) as usize
             + y as usize * self.staging_pitch.get()
             + x as usize * self.bytes_per_pixel;
         let mut old = [0u8; 4];
@@ -429,7 +429,9 @@ impl Display {
     fn write_pixel(&self, x: u32, y: u32, pixel: &[u8; 4]) {
         let offset = x as usize * self.bytes_per_pixel;
         if self.staging.get() {
-            let address = COMPOSITE as usize + y as usize * self.staging_pitch.get() + offset;
+            let address = libtoren::window(COMPOSITE) as usize
+                + y as usize * self.staging_pitch.get()
+                + offset;
             // SAFETY: Drawing primitives clip to the validated staging extent.
             unsafe {
                 core::ptr::copy_nonoverlapping(
@@ -440,7 +442,7 @@ impl Display {
             }
             return;
         }
-        let address = ADDRESS + y as usize * self.pitch + offset;
+        let address = libtoren::window(ADDRESS) as usize + y as usize * self.pitch + offset;
         for (offset, &byte) in pixel[..self.bytes_per_pixel].iter().enumerate() {
             // SAFETY: Callers check that x and y are within the mapped output.
             unsafe {
@@ -692,7 +694,7 @@ impl Display {
         let rows = pixels.chunks_exact(stride).skip(top as usize - y);
         for (row, source) in rows.take(height as usize).enumerate() {
             if direct && self.staging.get() {
-                let destination = COMPOSITE as usize
+                let destination = libtoren::window(COMPOSITE) as usize
                     + (top as usize + row) * self.staging_pitch.get()
                     + left as usize * 4;
                 // SAFETY: Both buffers contain the entire clipped row and are disjoint.

@@ -27,6 +27,25 @@ fn field(k: Key) -> (&'static str, &'static str) {
 }
 
 pub fn export(id: ThemeId, v: &Values, bytes: &mut [u8]) -> Option<usize> {
+    serialize(id, v, None, bytes)
+}
+
+/// This boundary accepts only the reader's fixed numeric schema. Foreign
+/// text, names and metadata never enter the private settings directory.
+pub fn import(
+    id: ThemeId,
+    record: &[u8; toren_settings::reader::SIZE],
+    bytes: &mut [u8],
+) -> Option<usize> {
+    let candidate = toren_settings::reader::validate(record)?;
+    let mut values = defaults();
+    for value in candidate.settings() {
+        values[value.key() as usize] = value;
+    }
+    serialize(id, &values, candidate.panel_height, bytes)
+}
+
+fn serialize(id: ThemeId, v: &Values, height: Option<u8>, bytes: &mut [u8]) -> Option<usize> {
     let mut out = Output { bytes, len: 0 };
     writeln!(
         out,
@@ -40,6 +59,11 @@ pub fn export(id: ThemeId, v: &Values, bytes: &mut [u8]) -> Option<usize> {
         let (group, name) = field(k);
         if group != section {
             writeln!(out, "\n[{group}]").ok()?;
+            if group == "shape"
+                && let Some(n) = height
+            {
+                writeln!(out, "panel_height = {n}").ok()?;
+            }
             section = group;
         }
         let value = v[k as usize];
@@ -265,6 +289,30 @@ mod tests {
         assert_eq!(r.result, ThemeResult::Ok, "{r:?}");
         assert_eq!(r.unused, 15);
     }
+    #[test]
+    fn import_rechecks_the_wire_record_and_only_serializes_theme_fields() {
+        let mut v = defaults();
+        v[Key::Theme as usize] = Value::Theme(Theme::Day);
+        v[Key::CornerRadius as usize] = Key::CornerRadius.parse("13").unwrap();
+        let mut out = [0; 2048];
+        let mut record = toren_settings::reader::encode(&v, Some(64));
+        let n = import(id(), &record, &mut out).unwrap();
+        let mut height = None;
+        assert_eq!(check_with_panel(id(), &out[..n], &mut height).1, Ok(v));
+        assert_eq!(height, Some(64));
+        record[4] = 65;
+        assert!(import(id(), &record, &mut out).is_none());
+        for (key, s) in [
+            (Key::OverrideAccent, "#56C8E8"),
+            (Key::OverrideText, "#FFFFFF"),
+        ] {
+            let mut bad = v;
+            bad[key as usize] = key.parse(s).unwrap();
+            let forged = toren_settings::reader::encode(&bad, None);
+            assert!(import(id(), &forged, &mut out).is_none());
+        }
+    }
+
     #[test]
     fn round_trip_only_style_and_base() {
         for base in Theme::ALL {

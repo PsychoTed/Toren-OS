@@ -6,6 +6,8 @@ The GUI terminal can select a bundled theme, override any of its ten colour role
 store style preferences. Colours apply live. Disk-backed settings survive a reboot.
 A RAM-only session loses its settings at shutdown.
 
+See the [theme handoff](THEME_HANDOFF.md) for implementation status and remaining Powerbox work.
+
 ## Try it now
 
 ```text
@@ -258,7 +260,9 @@ every machine, whatever theme is active.
 
 ## Sharing a theme
 
-A theme is one text file. The isolated reader can validate a candidate in memory. Transfer to and from user folders awaits the Powerbox file dialog. Include `author` and `license`. If it uses
+A theme is one text file. The isolated reader can validate a candidate in memory.
+The settings service can [save it under a new ID](THEME_IMPORT.md) without
+activating it. Transfer to and from user folders awaits Powerbox integration. Include `author` and `license`. If it uses
 fonts or images, they must be your own work or under a license that allows redistribution (for
 bundling with Toren itself: CC0, CC BY, MIT, Apache-2.0 or similar). Theme packages with images and
 icon sets are later work (ADR-0028 "later").

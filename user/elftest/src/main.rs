@@ -131,8 +131,55 @@ impl Msg {
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn _start(startup: *const u8) -> ! {
+// The entry point. The relocation code is the same as in `libtoren::entry!`.
+core::arch::global_asm!(
+    ".global _start",
+    ".type _start,@function",
+    "_start:",
+    // Static PIE: the kernel loaded the program at a random address and
+    // rdi holds the startup block. Before any Rust code runs, add the
+    // load address (rdx; the file is linked at 0) to every pointer in
+    // the image: each entry in the DT_RELA (7) table, DT_RELASZ (8)
+    // bytes long. The linker emits only R_X86_64_RELATIVE (8) for a
+    // static program (user/check-elf.py); anything else stops here.
+    ".hidden _DYNAMIC",
+    ".hidden __ehdr_start",
+    "lea rsi, [rip + _DYNAMIC]",
+    "lea rdx, [rip + __ehdr_start]",
+    "xor r8d, r8d",
+    "xor ecx, ecx",
+    "2:",
+    "mov rax, [rsi]",
+    "mov r9, [rsi + 8]",
+    "add rsi, 16",
+    "cmp rax, 7",
+    "cmove r8, r9",
+    "cmp rax, 8",
+    "cmove rcx, r9",
+    "test rax, rax",
+    "jnz 2b",
+    "add r8, rdx",
+    "add rcx, r8",
+    "3:",
+    "cmp r8, rcx",
+    "jae 4f",
+    "cmp qword ptr [r8 + 8], 8",
+    "jne 5f",
+    "mov rax, [r8]",
+    "mov r9, [r8 + 16]",
+    "add r9, rdx",
+    "mov [rax + rdx], r9",
+    "add r8, 24",
+    "jmp 3b",
+    "5:",
+    "ud2",
+    "4:",
+    "call {entry}",
+    "ud2",
+    entry = sym start,
+);
+
+extern "C" fn start(startup: *const u8) -> ! {
     // The header first, then the whole block by the size it states.
     if startup.is_null() {
         fail(2, b"no startup block");
@@ -251,6 +298,19 @@ pub extern "C" fn _start(startup: *const u8) -> ! {
     }
     if args.starts_with(b"boot-file ") {
         exit(61);
+    }
+    if args == b"layout" {
+        // Where the kernel put the code, the stack and the startup page
+        // (DOS-228); the kernel's self-test compares two starts.
+        let local = 0u8;
+        write(b"elftest: layout");
+        for address in [start as *const () as u64, &raw const local as u64, startup as u64] {
+            let hex: [u8; 16] = core::array::from_fn(|i| b"0123456789abcdef"[(address >> (60 - 4 * i)) as usize & 15]);
+            write(b" ");
+            write(&hex);
+        }
+        write(b"\n");
+        exit(0);
     }
     if args == b"wait" {
         // A child for `spawn` to kill: runs until it is ended.

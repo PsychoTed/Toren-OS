@@ -2,7 +2,7 @@
 //! Feature-only probe. No file picker or import command.
 use libtoren::{Deadline, Endpoint, clock_get, startup::Startup};
 use theme_reader::{ImportFailed, Rejection};
-use toren_settings::{Client, Key, Theme, ThemeId, Value};
+use toren_settings::{Client, Key, Theme, ThemeId, ThemeOp, ThemeResult, Value};
 
 pub fn run(start: &Startup<'_>) {
     let launcher = start.capability("launcher").unwrap();
@@ -18,7 +18,7 @@ pub fn run(start: &Startup<'_>) {
     };
     let before = current();
     let read = |id: &str, bytes: &[u8]| {
-        // SAFETY: single-threaded startup, 0x50000000 is unused by the shell.
+        // SAFETY: single-threaded startup, the shell maps nothing at this window offset.
         unsafe { theme_reader::read(launcher, spawner, ThemeId::new(id).unwrap(), bytes) }
     };
     assert_eq!(
@@ -87,6 +87,26 @@ pub fn run(start: &Startup<'_>) {
     .unwrap();
     assert_eq!(v.panel_height, Some(64));
     assert!(v.settings().any(|value| value == Value::Theme(Theme::Day)));
+    assert_eq!(current(), before);
+    let deadline = || Deadline::At(clock_get().unwrap() + 9_000_000_000);
+    let id = ThemeId::new("ok").unwrap();
+    assert_eq!(
+        settings.import_theme(id, &v, deadline()).unwrap().result,
+        ThemeResult::Ok
+    );
+    assert_eq!(current(), before);
+    let other = read("ok", b"[theme]\nid=\"ok\"\nbase=\"night\"").unwrap();
+    assert_eq!(
+        settings
+            .import_theme(id, &other, deadline())
+            .unwrap()
+            .result,
+        ThemeResult::Exists
+    );
+    let report = settings.theme_file(ThemeOp::Check, id, deadline()).unwrap();
+    assert_eq!(report.result, ThemeResult::Ok);
+    // Only the first candidate has a reserved panel height.
+    assert_eq!(report.unused, 1);
     assert_eq!(current(), before);
     let _ = libtoren::debug_write("theme-reader: isolation checks passed\n");
 }

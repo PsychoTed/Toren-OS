@@ -2,6 +2,7 @@ name: apps
 
 on:
   push:
+    branches: [main]
     paths:
       - "apps/**"
       - "gui/src/**"
@@ -24,6 +25,7 @@ on:
       - "tools/app-ci.py"
       - "user/check-elf.py"
       - ".github/workflows/apps.yml"
+      - ".github/actions/**"
       - "rust-toolchain.toml"
   pull_request:
     paths:
@@ -48,10 +50,16 @@ on:
       - "tools/app-ci.py"
       - "user/check-elf.py"
       - ".github/workflows/apps.yml"
+      - ".github/actions/**"
       - "rust-toolchain.toml"
 
 permissions:
   contents: read
+
+concurrency:
+  # A new push to a pull request replaces its running checks; main always finishes.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   apps:
@@ -74,20 +82,24 @@ jobs:
         run: make app-docs
       - name: Freestanding ELF checks
         env:
-          RUSTFLAGS: "-C relocation-model=static -C link-arg=--image-base=0x400000"
+          RUSTFLAGS: "-C relocation-model=pic"
         run: |
           cargo clippy --locked --manifest-path apps/Cargo.toml --release --target x86_64-unknown-none --all-features -- -D warnings
           cargo build --locked --manifest-path apps/Cargo.toml --release --target x86_64-unknown-none
           python3 -I tools/app-ci.py elf .
           python3 user/check-elf.py apps/target/x86_64-unknown-none/release/powerbox
           stat -c 'powerbox: %s bytes' apps/target/x86_64-unknown-none/release/powerbox
-      - uses: ./.github/actions/remove-microsoft-apt-source
+
+  apps-qemu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/qemu-build-setup
       # Every app with apps/check-<id>.py, in one ISO with every app's
       # test-trace feature (tools/app-ci.py; apps/README.md "CI").
       - name: Run the apps in Toren
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 xorriso mtools dosfstools
           # The compositor's menu trace: Toren.launch walks the Apps menu by it (GUI-120).
           make iso USER_FEATURES=gui-control-server/test-menu-trace APP_FEATURES="$(python3 -I tools/app-ci.py features .)"
           python3 -I tools/check-apps.py --iso-root build/iso_root .

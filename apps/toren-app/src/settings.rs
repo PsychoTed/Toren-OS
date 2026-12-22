@@ -76,17 +76,17 @@ pub fn start(settings: Option<Handle>, completion: Notification, program: &str) 
     // used only by the watcher. The trampoline follows the native entry
     // convention.
     unsafe {
-        if libtoren::mem_map(STACK, STACK_BYTES, 1).is_err() {
+        if libtoren::mem_map(libtoren::window(STACK), STACK_BYTES, 1).is_err() {
             return;
         }
         if libtoren::thread_create(
             settings_watch_entry as *const () as u64,
-            STACK + STACK_BYTES,
+            libtoren::window(STACK) + STACK_BYTES,
             arg,
         )
         .is_err()
         {
-            let _ = libtoren::mem_unmap(STACK, STACK_BYTES);
+            let _ = libtoren::mem_unmap(libtoren::window(STACK), STACK_BYTES);
             let _ = libtoren::debug_write(program);
             let _ = libtoren::debug_write(": live theme and language changes disabled\n");
         }

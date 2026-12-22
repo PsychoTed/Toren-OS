@@ -157,16 +157,16 @@ pub fn run(start: Startup<'_>) -> u32 {
         // SAFETY: This writable range is reserved for the desktop receiver's
         // stack. The entry trampoline follows the native thread convention.
         unsafe {
-            libtoren::mem_map(STACK_BASE, STACK_SIZE, 1)?;
+            libtoren::mem_map(libtoren::window(STACK_BASE), STACK_SIZE, 1)?;
             libtoren::thread_create(
                 toren_settings_desktop_start as *const () as u64,
-                STACK_BASE + STACK_SIZE,
+                libtoren::window(STACK_BASE) + STACK_SIZE,
                 u64::from(desktop.raw()) | (Kind::Desktop as u64) << 32,
             )?;
-            libtoren::mem_map(READ_STACK_BASE, STACK_SIZE, 1)?;
+            libtoren::mem_map(libtoren::window(READ_STACK_BASE), STACK_SIZE, 1)?;
             libtoren::thread_create(
                 toren_settings_desktop_start as *const () as u64,
-                READ_STACK_BASE + STACK_SIZE,
+                libtoren::window(READ_STACK_BASE) + STACK_SIZE,
                 u64::from(read.raw()) | (Kind::Read as u64) << 32,
             )?;
         }
@@ -311,18 +311,17 @@ fn serve(settings: Endpoint, authority: Authority) -> Result<(), Error> {
                         Err(_) => respond(token, Status::Storage, revision, None),
                     }
                 }
+                Ok(Request::ImportTheme(id, record)) => {
+                    // Import can only use the create path. There is no apply or
+                    // replace flag on this operation, and no watcher notification.
+                    let result = store.theme_file(endpoint, id, ThemeAction::Import(&record));
+                    reply_theme(token, result)?;
+                }
                 Ok(Request::ThemeFile(op, id)) => {
                     let previous = store.values;
-                    let report = store
-                        .theme_file(endpoint, op, id)
-                        .unwrap_or_else(|_| ThemeReport::new(ThemeResult::Storage));
+                    let result = store.theme_file(endpoint, id, ThemeAction::File(op));
                     store.notify_changes(previous)?;
-                    let mut buf = [0; BUFFER];
-                    let len = report.write(&mut buf)?;
-                    let mut reply = Message::new(&mut buf)?;
-                    reply.set_len(len)?;
-                    let mut token = token;
-                    let _ = token.reply(reply);
+                    reply_theme(token, result)?;
                 }
                 Ok(Request::Get(key)) => respond(
                     token,
@@ -377,6 +376,21 @@ fn serve(settings: Endpoint, authority: Authority) -> Result<(), Error> {
     }
 }
 
+enum ThemeAction<'a> {
+    File(ThemeOp),
+    Import(&'a [u8; toren_settings::reader::SIZE]),
+}
+
+fn reply_theme(mut token: ReplyToken, result: Result<ThemeReport, FileError>) -> Result<(), Error> {
+    let report = result.unwrap_or_else(|_| ThemeReport::new(ThemeResult::Storage));
+    let mut buf = [0; BUFFER];
+    let len = report.write(&mut buf)?;
+    let mut reply = Message::new(&mut buf)?;
+    reply.set_len(len)?;
+    let _ = token.reply(reply);
+    Ok(())
+}
+
 fn respond(mut token: ReplyToken, status: Status, revision: u64, value: Option<Value>) {
     let mut bytes = [0; BUFFER];
     if let Ok(len) = (Reply {
@@ -411,9 +425,15 @@ impl Storage {
     fn theme_file(
         &mut self,
         endpoint: Endpoint,
-        op: ThemeOp,
         id: ThemeId,
+        action: ThemeAction<'_>,
     ) -> Result<ThemeReport, FileError> {
+        // Reuse the serialized export checks for existing (even corrupt)
+        // files and the per-user quota before staging a new snapshot.
+        let op = match action {
+            ThemeAction::File(op) => op,
+            ThemeAction::Import(_) => ThemeOp::Export(None),
+        };
         let mut path = [0u8; 64];
         let mut name = document::Output {
             bytes: &mut path,
@@ -473,18 +493,24 @@ impl Storage {
                 }
                 _ => unreachable!(),
             };
-            if base.is_none()
-                && self.files[Scope::User as usize].inspection == Inspection::Unavailable
-            {
-                return Ok(ThemeReport::new(ThemeResult::Storage));
-            }
-            let mut values = self.values;
-            if let Some(theme) = base {
-                toren_settings::reset_theme(&mut values);
-                values[Key::Theme as usize] = Value::Theme(theme);
-            }
-            let len =
-                crate::theme::export(id, &values, &mut self.staging).ok_or(FileError::Corrupt)?;
+            let len = if let ThemeAction::Import(record) = action {
+                let Some(len) = crate::theme::import(id, record, &mut self.staging) else {
+                    return Ok(ThemeReport::new(ThemeResult::Invalid));
+                };
+                len
+            } else {
+                if base.is_none()
+                    && self.files[Scope::User as usize].inspection == Inspection::Unavailable
+                {
+                    return Ok(ThemeReport::new(ThemeResult::Storage));
+                }
+                let mut values = self.values;
+                if let Some(theme) = base {
+                    toren_settings::reset_theme(&mut values);
+                    values[Key::Theme as usize] = Value::Theme(theme);
+                }
+                crate::theme::export(id, &values, &mut self.staging).ok_or(FileError::Corrupt)?
+            };
             let settings = &PATHS[Scope::User as usize];
             ensure_directory(
                 endpoint,

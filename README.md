@@ -71,7 +71,7 @@ shootdown per page when freeing a stack), now halved
 * **Multiple cores (SMP)**, up to 16, with kernel threads and a shared scheduler. Cores beyond 16
 are parked. Page tables, locks and TLB shootdowns are built for concurrent use
 * **Automated tests**: `make test` boots 18 cases in QEMU (BIOS and UEFI, 1–20 cores), with 26
-self-tests, induced crashes, leak and event checks. Runs in CI on every push
+self-tests, induced crashes, leak and event checks. Runs in CI on every pull request
 * **Resource budget and metric history**: kernel size (soft limit 230 KiB, hard 256 KiB), idle
 RAM, per core and per thread are measured in every test run. `make metrics` shows progression
 * The kernel shrank from 336 to 216 KiB (the console moved to the heap), and bootloader memory

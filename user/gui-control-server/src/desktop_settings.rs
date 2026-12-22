@@ -76,13 +76,13 @@ impl Writer {
         // SAFETY: Reserved disjoint stack with a guard page, used only by the
         // settings writer. The trampoline follows the native entry convention.
         unsafe {
-            libtoren::mem_map(STACK, STACK_BYTES, 1)?;
+            libtoren::mem_map(libtoren::window(STACK), STACK_BYTES, 1)?;
             if let Err(error) = libtoren::thread_create(
                 settings_writer_entry as *const () as u64,
-                STACK + STACK_BYTES,
+                libtoren::window(STACK) + STACK_BYTES,
                 arg,
             ) {
-                let _ = libtoren::mem_unmap(STACK, STACK_BYTES);
+                let _ = libtoren::mem_unmap(libtoren::window(STACK), STACK_BYTES);
                 return Err(error);
             }
         }

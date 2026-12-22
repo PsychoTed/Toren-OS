@@ -162,10 +162,15 @@ mod target {
         }
         // SAFETY: STACK_BASE.. is reserved for the worker's stack.
         let started = unsafe {
-            libtoren::mem_map(STACK_BASE, STACK_SIZE, crate::heap::MAP_WRITE).and_then(|_| {
+            libtoren::mem_map(
+                libtoren::window(STACK_BASE),
+                STACK_SIZE,
+                crate::heap::MAP_WRITE,
+            )
+            .and_then(|_| {
                 libtoren::thread_create(
                     worker_start as *const () as u64,
-                    STACK_BASE + STACK_SIZE,
+                    libtoren::window(STACK_BASE) + STACK_SIZE,
                     0,
                 )
             })
@@ -310,8 +315,10 @@ mod target {
         fn open(endpoint: Endpoint, number: u32) -> Result<Self, u32> {
             let memory = mem_create(WINDOW_PAGES).map_err(|_| blockproto::ERR_IO)?;
             // SAFETY: WINDOW_VA.. is reserved for the window; accessed through raw pointers.
-            let pages = unsafe { libtoren::mem_map_object(memory.handle(), WINDOW_VA, true) }
-                .map_err(|_| blockproto::ERR_IO)?;
+            let pages = unsafe {
+                libtoren::mem_map_object(memory.handle(), libtoren::window(WINDOW_VA), true)
+            }
+            .map_err(|_| blockproto::ERR_IO)?;
             let partition = Partition {
                 endpoint,
                 _window: memory,
@@ -355,7 +362,7 @@ mod target {
     impl Drop for Partition {
         fn drop(&mut self) {
             // SAFETY: the window mapped by `open`; nothing refers to it any more.
-            let _ = unsafe { libtoren::mem_unmap(WINDOW_VA, WINDOW_BYTES) };
+            let _ = unsafe { libtoren::mem_unmap(libtoren::window(WINDOW_VA), WINDOW_BYTES) };
         }
     }
 
@@ -384,7 +391,10 @@ mod target {
             // SAFETY: the window is mapped (16 pages) and holds `count` sectors from offset 0,
             // `skip + buf.len()` bytes of them at most.
             let window = unsafe {
-                core::slice::from_raw_parts(WINDOW_VA as *const u8, WINDOW_BYTES as usize)
+                core::slice::from_raw_parts(
+                    libtoren::window(WINDOW_VA) as *const u8,
+                    WINDOW_BYTES as usize,
+                )
             };
             buf.copy_from_slice(&window[skip..skip + buf.len()]);
             Ok(())
@@ -409,7 +419,10 @@ mod target {
             }
             // SAFETY: the window is mapped (16 pages); the server reads it only during WRITE.
             let window = unsafe {
-                core::slice::from_raw_parts_mut(WINDOW_VA as *mut u8, WINDOW_BYTES as usize)
+                core::slice::from_raw_parts_mut(
+                    libtoren::window(WINDOW_VA) as *mut u8,
+                    WINDOW_BYTES as usize,
+                )
             };
             window[..buf.len()].copy_from_slice(buf);
             let mut payload = [0u8; 16];
@@ -539,13 +552,15 @@ mod target {
         let log = Handle::from_raw(LOG.load(Ordering::Acquire))
             .map_err(|_| Fail::Text("no log to write"))?;
         // SAFETY: LOG_VA.. is reserved for this one mapping.
-        let pages = unsafe { libtoren::mem_map_object(log, LOG_VA, false) }
+        let pages = unsafe { libtoren::mem_map_object(log, libtoren::window(LOG_VA), false) }
             .map_err(|_| Fail::Text("log not mappable"))?;
         if size > pages * 4096 {
             return Err(Fail::Text("log size beyond its memory"));
         }
         // SAFETY: mapped read-only above, `size` bytes checked; nothing writes it.
-        let text = unsafe { core::slice::from_raw_parts(LOG_VA as *const u8, size as usize) };
+        let text = unsafe {
+            core::slice::from_raw_parts(libtoren::window(LOG_VA) as *const u8, size as usize)
+        };
         let part = log_partition(fat)?;
         let mut volume = open_writable(fat, part)?;
         let path = alloc::format!("/{name}");
@@ -649,8 +664,12 @@ mod target {
         };
         // SAFETY: the window is mapped (16 pages) while `p` lives; the server touches it only
         // during a request.
-        let window =
-            unsafe { core::slice::from_raw_parts_mut(WINDOW_VA as *mut u8, WINDOW_BYTES as usize) };
+        let window = unsafe {
+            core::slice::from_raw_parts_mut(
+                libtoren::window(WINDOW_VA) as *mut u8,
+                WINDOW_BYTES as usize,
+            )
+        };
         let at = n / 2;
         io(READ, at, 1).map_err(Fail::Block)?;
         let original: alloc::vec::Vec<u8> = window[..size].to_vec();

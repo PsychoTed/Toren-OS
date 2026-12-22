@@ -108,14 +108,21 @@ mod target {
             debug_assert!(offset < 0x1000 && offset.is_multiple_of(4));
             // SAFETY: BAR0's first page is mapped at BAR_VA for the process's life; the
             // offset is an aligned register inside it.
-            unsafe { core::ptr::read_volatile((BAR_VA + u64::from(offset & 0xffc)) as *const u32) }
+            unsafe {
+                core::ptr::read_volatile(
+                    (libtoren::window(BAR_VA) + u64::from(offset & 0xffc)) as *const u32,
+                )
+            }
         }
 
         fn write(&mut self, offset: u32, value: u32) {
             debug_assert!(offset < 0x1000 && offset.is_multiple_of(4));
             // SAFETY: as in `read`.
             unsafe {
-                core::ptr::write_volatile((BAR_VA + u64::from(offset & 0xffc)) as *mut u32, value)
+                core::ptr::write_volatile(
+                    (libtoren::window(BAR_VA) + u64::from(offset & 0xffc)) as *mut u32,
+                    value,
+                )
             }
         }
 
@@ -215,12 +222,15 @@ mod target {
     ) -> Result<(), &'static str> {
         // SAFETY: this process reserves BAR_VA for BAR0's first page (the DesignWare and
         // LPSS registers).
-        unsafe { libtoren::pci_map_mmio(pci, 0, 0, BAR_VA, 4096) }.map_err(|_| "BAR0 mapping")?;
+        unsafe { libtoren::pci_map_mmio(pci, 0, 0, libtoren::window(BAR_VA), 4096) }
+            .map_err(|_| "BAR0 mapping")?;
         // SAFETY: a private range for the report descriptor and input buffers.
-        unsafe { libtoren::mem_map(BUFFER_VA, BUFFER_MAP, 1) }.map_err(|_| "buffers")?;
+        unsafe { libtoren::mem_map(libtoren::window(BUFFER_VA), BUFFER_MAP, 1) }
+            .map_err(|_| "buffers")?;
         // SAFETY: just mapped, zeroed, private, and only used through this slice.
-        let buffers =
-            unsafe { core::slice::from_raw_parts_mut(BUFFER_VA as *mut u8, BUFFER_BYTES) };
+        let buffers = unsafe {
+            core::slice::from_raw_parts_mut(libtoren::window(BUFFER_VA) as *mut u8, BUFFER_BYTES)
+        };
         let (report_buffer, input_buffer) = buffers.split_at_mut(MAX_REPORT_DESCRIPTOR);
         let timer = Notification::create().map_err(|_| "notification")?;
         let bus = Mmio {

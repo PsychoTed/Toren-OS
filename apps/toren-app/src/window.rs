@@ -114,10 +114,15 @@ pub fn serve(
     // unmapped guard pages. The trampoline follows the native entry
     // convention.
     let started = unsafe {
-        libtoren::mem_map(UI_STACK, UI_STACK_BYTES, crate::heap::MAP_WRITE).and_then(|_| {
+        libtoren::mem_map(
+            libtoren::window(UI_STACK),
+            UI_STACK_BYTES,
+            crate::heap::MAP_WRITE,
+        )
+        .and_then(|_| {
             libtoren::thread_create(
                 ui_thread_entry as *const () as u64,
-                UI_STACK + UI_STACK_BYTES,
+                libtoren::window(UI_STACK) + UI_STACK_BYTES,
                 0,
             )
         })

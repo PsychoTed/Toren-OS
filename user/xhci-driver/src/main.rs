@@ -142,7 +142,13 @@ mod target {
             if self.mapped & (1 << page) == 0 {
                 // SAFETY: this process reserves this virtual window for BAR0.
                 unsafe {
-                    libtoren::pci_map_mmio(self.device, 0, page * PAGE, BAR_VA + page * PAGE, PAGE)
+                    libtoren::pci_map_mmio(
+                        self.device,
+                        0,
+                        page * PAGE,
+                        libtoren::window(BAR_VA) + page * PAGE,
+                        PAGE,
+                    )
                 }
                 .map_err(|error| {
                     report(format_args!(
@@ -161,7 +167,8 @@ mod target {
             assert!(self.mapped & (1 << (offset / PAGE)) != 0);
             // SAFETY: this aligned register is in a capability-mapped BAR page.
             unsafe {
-                core::ptr::without_provenance::<u32>((BAR_VA + offset) as usize).read_volatile()
+                core::ptr::without_provenance::<u32>((libtoren::window(BAR_VA) + offset) as usize)
+                    .read_volatile()
             }
         }
 
@@ -170,8 +177,10 @@ mod target {
             assert!(self.mapped & (1 << (offset / PAGE)) != 0);
             // SAFETY: this aligned register is in a writable BAR page.
             unsafe {
-                core::ptr::without_provenance_mut::<u32>((BAR_VA + offset) as usize)
-                    .write_volatile(value)
+                core::ptr::without_provenance_mut::<u32>(
+                    (libtoren::window(BAR_VA) + offset) as usize,
+                )
+                .write_volatile(value)
             };
         }
 
@@ -194,7 +203,7 @@ mod target {
         // SAFETY: the caller initializes the mapped DMA structures and
         // publishes shared entries with their cycle bits.
         unsafe {
-            core::ptr::without_provenance_mut::<u32>((DMA_VA + offset) as usize)
+            core::ptr::without_provenance_mut::<u32>((libtoren::window(DMA_VA) + offset) as usize)
                 .write_volatile(value)
         };
     }
@@ -207,13 +216,19 @@ mod target {
     fn map_dma(device: Handle, offset: u64, pages: u32) -> Result<u64, &'static str> {
         // SAFETY: these non-overlapping ranges are reserved for DMA. Device
         // addresses are published only after initialization.
-        unsafe { libtoren::pci_dma_alloc_map(device, DMA_VA + offset, u64::from(pages) * PAGE) }
-            .map_err(|error| {
-                report(format_args!(
-                    "xhci-driver: DMA allocation error {error:?} for {pages} pages\n"
-                ));
-                "DMA allocation"
-            })
+        unsafe {
+            libtoren::pci_dma_alloc_map(
+                device,
+                libtoren::window(DMA_VA) + offset,
+                u64::from(pages) * PAGE,
+            )
+        }
+        .map_err(|error| {
+            report(format_args!(
+                "xhci-driver: DMA allocation error {error:?} for {pages} pages\n"
+            ));
+            "DMA allocation"
+        })
     }
 
     fn prepare_scratchpads(device: Handle, count: u32) -> Result<(), &'static str> {
@@ -277,7 +292,10 @@ mod target {
     fn dma_read(offset: u64) -> u32 {
         assert!(offset.is_multiple_of(4) && (offset < PAGE || endpoint_dma_offset(offset)));
         // SAFETY: aligned read of the shared DMA page. No references are formed.
-        unsafe { core::ptr::without_provenance::<u32>((DMA_VA + offset) as usize).read_volatile() }
+        unsafe {
+            core::ptr::without_provenance::<u32>((libtoren::window(DMA_VA) + offset) as usize)
+                .read_volatile()
+        }
     }
 
     fn run(start: Startup<'_>) -> u32 {

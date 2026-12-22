@@ -212,6 +212,21 @@ impl Client {
         })
     }
 
+    /// Store a validated candidate under a fresh ID without applying it.
+    /// The server independently checks the numeric record and enforces the quota.
+    pub fn import_theme(
+        self,
+        id: ThemeId,
+        candidate: &super::reader::Candidate,
+        deadline: Deadline,
+    ) -> Result<ThemeReport, ClientError> {
+        self.theme_call(
+            Request::ImportTheme(id, candidate.record()),
+            deadline,
+            ThemeReport::decode,
+        )
+    }
+
     pub fn theme_file(
         self,
         op: ThemeOp,
@@ -245,6 +260,20 @@ impl Client {
 mod tests {
     use super::*;
     use crate::Authority;
+    #[test]
+    fn import_is_general_only_and_fixed_size() {
+        let mut buf = [0; BUFFER];
+        let id = ThemeId::new("sample").unwrap();
+        let req = Request::ImportTheme(id, crate::reader::encode(&crate::defaults(), None));
+        let n = req.write(&mut buf).unwrap();
+        assert_eq!(Request::decode(&buf[..n]), Ok(req));
+        for authority in [Authority::Desktop, Authority::Read] {
+            assert!(req.authorize(authority).is_err());
+        }
+        assert!(req.authorize(Authority::General).is_ok());
+        buf[16 + crate::reader::SIZE] = b'/';
+        assert!(Request::decode(&buf[..n]).is_err());
+    }
     #[test]
     fn pages_are_bounded_and_advance() {
         let mut buf = [0; BUFFER];

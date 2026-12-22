@@ -582,10 +582,10 @@ fn start_exit_thread(link: Endpoint, files: &Grantor) -> Result<(), Error> {
     // only by this thread; the trampoline follows the native entry
     // convention.
     unsafe {
-        libtoren::mem_map(EXIT_STACK, EXIT_STACK_BYTES, 1)?;
+        libtoren::mem_map(libtoren::window(EXIT_STACK), EXIT_STACK_BYTES, 1)?;
         libtoren::thread_create(
             exit_thread_entry as *const () as u64,
-            EXIT_STACK + EXIT_STACK_BYTES,
+            libtoren::window(EXIT_STACK) + EXIT_STACK_BYTES,
             arg,
         )
         .map(drop)

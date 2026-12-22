@@ -213,7 +213,14 @@ mod target {
         LOCK.store(lock.handle().raw(), Ordering::Release);
         core::mem::forget(lock);
         // SAFETY: the range is reserved for this stack and owned by the new thread only.
-        if unsafe { start_thread(STACK_BASE, serve_start as *const () as u64) }.is_err() {
+        if unsafe {
+            start_thread(
+                libtoren::window(STACK_BASE),
+                serve_start as *const () as u64,
+            )
+        }
+        .is_err()
+        {
             let _ = debug_write("tfs-server: FAIL no serving thread\n");
             return 1;
         }
@@ -299,7 +306,7 @@ mod target {
             if Handle::from_raw(SETTINGS.load(Ordering::Acquire)).is_ok() {
                 // SAFETY: the range is reserved for this stack and owned by the new thread.
                 let started = unsafe {
-                    start_thread(SETTINGS_STACK_BASE, settings_start as *const () as u64)
+                    start_thread(libtoren::window(SETTINGS_STACK_BASE), settings_start as *const () as u64)
                 };
                 if started.is_err() {
                     // Settings fall back to their defaults; files keep working.
@@ -309,7 +316,7 @@ mod target {
             if Handle::from_raw(UNLOCK.load(Ordering::Acquire)).is_ok() {
                 // SAFETY: the range is reserved for this stack and owned by the new thread.
                 let started =
-                    unsafe { start_thread(UNLOCK_STACK_BASE, unlock_start as *const () as u64) };
+                    unsafe { start_thread(libtoren::window(UNLOCK_STACK_BASE), unlock_start as *const () as u64) };
                 if started.is_err() && locked {
                     let _ = debug_write(
                         "tfs-server: WARNING no thread for unlocking: the pool stays locked\n",
@@ -323,7 +330,7 @@ mod target {
             if Handle::from_raw(POWERBOX.load(Ordering::Acquire)).is_ok() {
                 // SAFETY: the range is reserved for this stack and owned by the new thread.
                 let started = unsafe {
-                    start_thread(POWERBOX_STACK_BASE, powerbox_start as *const () as u64)
+                    start_thread(libtoren::window(POWERBOX_STACK_BASE), powerbox_start as *const () as u64)
                 };
                 if started.is_err() {
                     // Apps cannot open files; everything else keeps working.

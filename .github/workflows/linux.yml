@@ -3,6 +3,7 @@ name: linux
 
 on:
   push:
+    branches: [main]
     paths:
       - "linux/**"
       - ".github/workflows/linux.yml"
@@ -15,6 +16,11 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  # A new push to a pull request replaces its running checks; main always finishes.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   linux:

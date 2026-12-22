@@ -32,7 +32,7 @@ pub struct WindowStore {
 
 impl WindowStore {
     fn address(index: usize) -> u64 {
-        BASE + index as u64 * SPAN
+        libtoren::window(BASE) + index as u64 * SPAN
     }
 
     /// Make room for `length` bytes, keeping the mapping when it already
@@ -83,7 +83,9 @@ impl WindowStore {
         if pages < self.mapped[SLOTS] {
             self.length[SLOTS] = length;
             // SAFETY: as in `ensure`; the mapping is larger than `length`.
-            return Ok(unsafe { core::slice::from_raw_parts_mut(STAGING as *mut u8, length) });
+            return Ok(unsafe {
+                core::slice::from_raw_parts_mut(libtoren::window(STAGING) as *mut u8, length)
+            });
         }
         self.ensure(SLOTS, length)
     }
@@ -98,7 +100,7 @@ impl WindowStore {
         // disjoint.
         unsafe {
             core::ptr::copy_nonoverlapping(
-                STAGING as *const u8,
+                libtoren::window(STAGING) as *const u8,
                 Self::address(slot) as *mut u8,
                 length,
             );

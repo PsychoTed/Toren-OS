@@ -48,8 +48,9 @@ impl BlockClient {
         let memory = mem_create(WINDOW_PAGES).map_err(|_| "no memory for the window")?;
         // SAFETY: WINDOW_VA.. is reserved for the window; it is accessed through raw
         // pointers only.
-        let pages = unsafe { libtoren::mem_map_object(memory.handle(), WINDOW_VA, true) }
-            .map_err(|_| "window mapping failed")?;
+        let pages =
+            unsafe { libtoren::mem_map_object(memory.handle(), libtoren::window(WINDOW_VA), true) }
+                .map_err(|_| "window mapping failed")?;
         if pages != WINDOW_PAGES {
             return Err("window has the wrong size");
         }
@@ -200,7 +201,7 @@ impl Drop for BlockClient {
     /// can map its own at the same address.
     fn drop(&mut self) {
         // SAFETY: `open` mapped exactly this range for the window; nothing uses it after this.
-        let _ = unsafe { libtoren::mem_unmap(WINDOW_VA, WINDOW_BYTES) };
+        let _ = unsafe { libtoren::mem_unmap(libtoren::window(WINDOW_VA), WINDOW_BYTES) };
     }
 }
 
@@ -218,7 +219,7 @@ impl BlockDevice for BlockClient {
             // writing it (the reply came after its copy).
             unsafe {
                 core::ptr::copy_nonoverlapping(
-                    WINDOW_VA as *const u8,
+                    libtoren::window(WINDOW_VA) as *const u8,
                     part.as_mut_ptr(),
                     part.len(),
                 )
@@ -236,7 +237,11 @@ impl BlockDevice for BlockClient {
             let at = block + i as u64 * CHUNK;
             // SAFETY: as in `read`; the driver reads the window only during a request.
             unsafe {
-                core::ptr::copy_nonoverlapping(part.as_ptr(), WINDOW_VA as *mut u8, part.len())
+                core::ptr::copy_nonoverlapping(
+                    part.as_ptr(),
+                    libtoren::window(WINDOW_VA) as *mut u8,
+                    part.len(),
+                )
             };
             self.transfer(WRITE, at, (part.len() as u64) / BLOCK)?;
         }

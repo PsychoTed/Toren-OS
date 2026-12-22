@@ -25,6 +25,13 @@ fuzz_target!(|data: &[u8]| {
         }
         assert_eq!(checked.panel_height, panel);
         let mut bytes = [0; 2048];
+        let n = theme::import(id, &encoded, &mut bytes).unwrap();
+        let mut saved_height = None;
+        assert_eq!(
+            theme::check_with_panel(id, &bytes[..n], &mut saved_height).1,
+            Ok(values)
+        );
+        assert_eq!(saved_height, panel);
         let n = theme::export(id, &values, &mut bytes).unwrap();
         assert_eq!(theme::check(id, &bytes[..n]).1, Some(values));
     }

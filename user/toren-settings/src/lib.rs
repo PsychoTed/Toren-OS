@@ -647,6 +647,7 @@ impl Batch {
 // Bounded inline storage keeps IPC allocation-free in the guest.
 #[allow(clippy::large_enum_variant)]
 pub enum Request {
+    ImportTheme(ThemeId, [u8; reader::SIZE]),
     ThemeList(u32),
     ThemeFile(ThemeOp, ThemeId),
     Snapshot,
@@ -698,7 +699,7 @@ impl Request {
         let desktop = authority == Authority::Desktop;
         let allowed = match self {
             Self::Snapshot => !desktop,
-            Self::ThemeList(_) | Self::ThemeFile(..) | Self::ResetTheme => {
+            Self::ImportTheme(..) | Self::ThemeList(_) | Self::ThemeFile(..) | Self::ResetTheme => {
                 authority == Authority::General
             }
             Self::SetBatch(batch) => Self::Set(batch.values()[0]).authorize(authority).is_ok(),
@@ -714,6 +715,7 @@ impl Request {
         match self {
             Self::ThemeFile(..) => 9,
             Self::ThemeList(_) => 11,
+            Self::ImportTheme(..) => 13,
             Self::Snapshot => 5,
             Self::ResetTheme => 6,
             Self::Get(_) => 1,
@@ -726,6 +728,16 @@ impl Request {
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let packet = packet(bytes)?;
         match (packet.op, packet.payload) {
+            (13, data) => {
+                let (record, name) = data
+                    .split_first_chunk::<{ reader::SIZE }>()
+                    .ok_or(Error::InvalidArgument)?;
+                let id = core::str::from_utf8(name)
+                    .ok()
+                    .and_then(ThemeId::new)
+                    .ok_or(Error::InvalidArgument)?;
+                Ok(Self::ImportTheme(id, *record))
+            }
             (11, cursor) => Ok(Self::ThemeList(u32::from_le_bytes(
                 cursor.try_into().map_err(|_| Error::InvalidArgument)?,
             ))),
@@ -769,6 +781,13 @@ impl Request {
 
     fn write(self, buf: &mut [u8; BUFFER]) -> Result<usize, Error> {
         let len = match self {
+            Self::ImportTheme(id, record) => {
+                let name = id.name().as_bytes();
+                let end = 16 + record.len();
+                buf[16..end].copy_from_slice(&record);
+                buf[end..end + name.len()].copy_from_slice(name);
+                record.len() + name.len()
+            }
             Self::ThemeList(cursor) => {
                 buf[16..20].copy_from_slice(&cursor.to_le_bytes());
                 4
