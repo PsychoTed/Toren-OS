@@ -21,7 +21,7 @@ use crate::{connections::THEME_READY, i18n};
 
 const STACK: u64 = 0x2302_1000;
 const STACK_BYTES: u64 = 16 * 1024;
-const RESET_STACK: u64 = STACK + STACK_BYTES + 0x1000;
+const WRITER_STACK: u64 = STACK + STACK_BYTES + 0x1000;
 static PINS: toren_settings::PinCache = toren_settings::PinCache::initial();
 
 pub fn dock_pins() -> toren_settings::Pins {
@@ -35,8 +35,8 @@ pub fn menu_delay_ns() -> u64 {
 }
 
 const CALL_NS: u64 = 500_000_000;
-/// A reset writes the user's settings file.
-const RESET_NS: u64 = 9_000_000_000;
+/// These write the user's settings file.
+const WRITE_NS: u64 = 9_000_000_000;
 
 // Only the compositor publishes ACTIVE. Readers of a single frame never
 // mix a new text palette with a previous tint or contrast decision.
@@ -47,8 +47,10 @@ pub fn begin_frame() {
 static SELECTED: ThemeCache = ThemeCache::empty();
 static NOTIFY: AtomicU32 = AtomicU32::new(0);
 static REVISION: AtomicU64 = AtomicU64::new(0);
-/// Wakes the reset thread; 0 until it runs.
-static RESET: AtomicU32 = AtomicU32::new(0);
+/// Wakes the thread that writes; 0 until it runs.
+static WRITER: AtomicU32 = AtomicU32::new(0);
+/// When the look on trial goes away again (ADR-0043), 0 without one.
+static TRIAL: AtomicU64 = AtomicU64::new(0);
 static LANGUAGE_CHANGED: AtomicBool = AtomicBool::new(false);
 
 pub fn style() -> toren_settings::Style {
@@ -90,15 +92,15 @@ pub fn start(settings: Option<Handle>, completion: Notification) {
         }
         if let Ok(wake) = Notification::create()
             && {
-                RESET.store(wake.handle().raw(), Ordering::Release);
-                spawn(RESET_STACK, theme_reset_entry, handle)
+                WRITER.store(wake.handle().raw(), Ordering::Release);
+                spawn(WRITER_STACK, theme_writer_entry, handle)
             }
         {
             // The thread waits on it as long as the desktop runs.
             core::mem::forget(wake);
         } else {
-            RESET.store(0, Ordering::Release);
-            let _ = libtoren::debug_write("gui-theme: reset disabled\n");
+            WRITER.store(0, Ordering::Release);
+            let _ = libtoren::debug_write("gui-theme: reset and trials disabled\n");
         }
     }
 }
@@ -131,25 +133,53 @@ unsafe fn spawn(stack: u64, entry: unsafe extern "C" fn(), handle: Handle) -> bo
 /// key. Saved theme files stay. Returns at once; the change arrives like any
 /// other theme change.
 pub fn reset() {
-    if let Ok(wake) = Handle::from_raw(RESET.load(Ordering::Acquire)) {
-        let _ = Notification(wake).signal(1);
+    write(RESET_LOOK);
+}
+
+/// When the look on trial goes away again, if one is shown.
+pub fn trial() -> Option<u64> {
+    Some(TRIAL.load(Ordering::Acquire)).filter(|&until| until != 0)
+}
+
+/// The user's answer to a trial: save the look, or go back now.
+pub fn end_trial(keep: bool) {
+    TRIAL.store(0, Ordering::Release);
+    write(if keep { KEEP_LOOK } else { GO_BACK });
+}
+
+const RESET_LOOK: u64 = 1;
+const KEEP_LOOK: u64 = 2;
+const GO_BACK: u64 = 4;
+
+fn write(action: u64) {
+    if let Ok(wake) = Handle::from_raw(WRITER.load(Ordering::Acquire)) {
+        let _ = Notification(wake).signal(action);
     }
 }
 
-extern "C" fn reset_main(arg: u64) -> ! {
+extern "C" fn writer_main(arg: u64) -> ! {
     if let (Ok(handle), Ok(wake)) = (
         Handle::from_raw(arg as u32),
-        Handle::from_raw(RESET.load(Ordering::Acquire)),
+        Handle::from_raw(WRITER.load(Ordering::Acquire)),
     ) {
-        while Notification(wake).wait(Deadline::Never).is_ok() {
+        while let Ok(actions) = Notification(wake).wait(Deadline::Never) {
             let Ok(now) = clock_get() else { break };
-            let done = Client(Endpoint(handle))
-                .reset_theme(Deadline::At(now.saturating_add(RESET_NS)))
-                .is_ok();
-            let _ = libtoren::debug_write(if done {
-                "gui-theme: reset to the built-in look\n"
+            let client = Client(Endpoint(handle));
+            let deadline = Deadline::At(now.saturating_add(WRITE_NS));
+            // A reset wins over an answer that is still waiting.
+            let (result, line) = if actions & RESET_LOOK != 0 {
+                (
+                    client.reset_theme(deadline),
+                    "gui-theme: reset to the built-in look\n",
+                )
+            } else if actions & GO_BACK != 0 {
+                (client.end_trial(false, deadline), "gui-theme: went back\n")
             } else {
-                "gui-theme: reset failed\n"
+                (client.end_trial(true, deadline), "gui-theme: look kept\n")
+            };
+            let _ = libtoren::debug_write(match result {
+                Ok(_) => line,
+                Err(_) => "gui-theme: could not change the look\n",
             });
         }
     }
@@ -230,6 +260,7 @@ fn load(client: Client) -> Option<u64> {
     if i18n::select(language) {
         LANGUAGE_CHANGED.store(true, Ordering::Release);
     }
+    TRIAL.store(client.trial(deadline).ok()?.unwrap_or(0), Ordering::Release);
     SELECTED.publish(snapshot);
     Some(revision)
 }
@@ -243,16 +274,16 @@ core::arch::global_asm!(
 );
 
 core::arch::global_asm!(
-    ".global theme_reset_entry",
-    "theme_reset_entry:",
+    ".global theme_writer_entry",
+    "theme_writer_entry:",
     "call {main}",
     "ud2",
-    main = sym reset_main,
+    main = sym writer_main,
 );
 
 unsafe extern "C" {
     fn theme_watch_entry();
-    fn theme_reset_entry();
+    fn theme_writer_entry();
 }
 
 extern "C" fn watch_main(arg: u64) -> ! {
@@ -272,6 +303,7 @@ extern "C" fn watch_main(arg: u64) -> ! {
                 Ok(_) => {
                     let before = SELECTED.generation();
                     let pins = dock_pins();
+                    let trial = trial();
                     let Some(applied) = load(client) else {
                         failures += 1;
                         if failures > 8 {
@@ -285,7 +317,10 @@ extern "C" fn watch_main(arg: u64) -> ! {
                     failures = 0;
                     revision = applied;
                     let language = LANGUAGE_CHANGED.swap(false, Ordering::AcqRel);
-                    if (SELECTED.generation() != before || language || pins != dock_pins())
+                    if (SELECTED.generation() != before
+                        || language
+                        || pins != dock_pins()
+                        || trial != self::trial())
                         && completion.signal(THEME_READY).is_err()
                     {
                         break;

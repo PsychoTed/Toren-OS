@@ -32,6 +32,8 @@ pub enum ThemeOp {
     Replace,
     Check,
     Apply,
+    /// Show the theme for a moment (`TRIAL_NS`) without saving it.
+    Try,
     Export(Option<Theme>),
 }
 impl ThemeOp {
@@ -41,6 +43,7 @@ impl ThemeOp {
             Self::Replace => 7,
             Self::Check => 0,
             Self::Apply => 1,
+            Self::Try => 8,
             Self::Export(None) => 2,
             Self::Export(Some(t)) => 3 + t as u8,
         }
@@ -51,6 +54,7 @@ impl ThemeOp {
             7 => Self::Replace,
             0 => Self::Check,
             1 => Self::Apply,
+            8 => Self::Try,
             2 => Self::Export(None),
             3..=5 => Self::Export(Some(Theme::from_raw(n - 3))),
             _ => return None,
@@ -272,12 +276,12 @@ mod tests {
         }
         assert!(req.authorize(Authority::General).is_ok());
         assert!(req.authorize(Authority::Import).is_ok());
-        // The import endpoint does nothing else, not even read.
+        // Besides lists and trials (trial.rs) the import endpoint does nothing
+        // else, not even read.
         let value = Key::Theme.default_value();
         for other in [
             Request::Snapshot,
             Request::ResetTheme,
-            Request::ThemeList(0),
             Request::ThemeFile(ThemeOp::Apply, id),
             Request::ThemeFile(ThemeOp::Replace, id),
             Request::Get(Key::Theme),

@@ -43,8 +43,8 @@ theme's ID.
 startup wiring. Give only the designated window the worker sender. Give the
 worker the receiver, a one-child spawner, the pinned reader image and length,
 and `settings-import`. The settings service already serves that endpoint when
-the kernel gives it one: it can save a checked theme under a new ID and nothing
-else. The reader client already takes the image handle instead of a launcher.
+the kernel gives it one: it can save a checked theme under a new ID, list the
+saved ones and start a 15-second preview of one (never keep it), and nothing else. The reader client already takes the image handle instead of a launcher.
 The theme keeps the ID inside the file, whatever the file is called.
 No new syscall, terminal bridge or broad folder grant is needed.
 

@@ -49,6 +49,11 @@ menu-power-confirm = Confirmer
 trusted-reset-appearance = Rétablir le style (T)
 trusted-back = Retour au bureau (Esc)
 
+# Theme preview (ADR-0043): the question, with the seconds left after it.
+trusted-trial-question = Garder cette apparence ?
+trusted-trial-keep = Garder (Super+K)
+trusted-trial-back = Revenir
+
 menu-not-installed = Pas encore installé
 
 # Full-screen indicator (ADR-0024, ADR-0033 section 8).

@@ -48,6 +48,11 @@ menu-power-confirm = Bekräfta
 trusted-reset-appearance = Återställ utseende (T)
 trusted-back = Till skrivbordet (Esc)
 
+# Theme preview (ADR-0043): the question, with the seconds left after it.
+trusted-trial-question = Behålla utseendet?
+trusted-trial-keep = Behåll (Super+K)
+trusted-trial-back = Gå tillbaka
+
 menu-not-installed = Inte installerad än
 
 # Full-screen indicator (ADR-0024, ADR-0033 section 8).

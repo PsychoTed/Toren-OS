@@ -35,7 +35,8 @@ Two facts about today's code matter here:
 5. **Theme files are hostile until checked.** Isolated reader, second validation by the settings
    service, and a freshly written copy. Foreign bytes are never stored. Import never activates.
 6. **Import has import-only authority.** The importer can read the one picked file, start the
-   reader and ask to save a new theme. It cannot change other settings or the active theme.
+   reader, ask to save a new theme, list the saved ones and start a timed preview of one. It cannot
+   keep a preview, change the saved look or touch any other setting.
 7. **There is always a way back that does not use the active theme.** The bundled themes are compiled
    in and cannot be deleted or replaced. Two ways back are reachable from trusted surfaces:
 
@@ -46,9 +47,10 @@ Two facts about today's code matter here:
   the previous values, so a crash of the app or the desktop also reverts.
 - **Reset appearance** in the secure attention view (Ctrl+Alt+Del), drawn in system colours.
 
-**Reset appearance** is built (2026-12-22). The timed preview is not yet. Importing themes
-in the GUI can arrive before them, because import never activates (point 5). Applying an imported
-theme from the GUI cannot.
+Both are built (2026-12-22). A preview lives only in the settings service's memory; keeping it needs
+the general settings right, which the desktop uses when the user answers on the trusted surface.
+An app that starts previews over and over can flicker the look, but never save one: a new preview
+replaces the running one, and the saved look stays underneath.
 
 ## Alternatives considered
 
