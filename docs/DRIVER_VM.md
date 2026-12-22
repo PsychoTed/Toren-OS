@@ -8,15 +8,12 @@ exists is the test guest of [ADR-0021](adr/0021-hypervisor-prototype.md) and a L
 
 ## What exists and what is missing
 
-The test guest (`kernel/src/virtual_guest`, feature `hypervisor`, off by default) runs one page of code
-on one virtual CPU, on Intel and AMD. A Linux guest needs these things that it does not have:
+A program with the right capability can run a guest with one CPU and up to 192 MiB, on Intel and AMD
+(`kernel/src/virtual_guest`, feature `hypervisor`, off by default; [ADR-0044](adr/0044-virtual-machine-capability.md)).
+A Linux guest needs these things that Toren does not have:
 
 | Missing | Where | Today |
 |---|---|---|
-| Guest memory of many pages, with its own nested page tables | kernel | One page, one fixed mapping |
-| Interrupts from devices into the guest | kernel | The guest has a local APIC and its own timer (`lapic.rs`); nothing outside the guest can interrupt it yet |
-| Guest runs as an ordinary thread next to everything else, on a machine with several CPUs | kernel | The test requires exactly one CPU online |
-| VM and virtual CPU as capabilities, exits handed to user mode | kernel, ABI | Only an in-kernel test may create a guest |
 | A virtual machine monitor: loads Linux, answers exits, virtual console and network card | user mode | Nothing |
 | A guest image | `tools/driver-vm` | Kernel, init program and Wi-Fi login build and run in QEMU. No firmware yet |
 | Handing over a USB device | `xhci-driver`, VMM | The guest's side works (`try-usb.sh`), nothing in Toren |
@@ -24,8 +21,8 @@ on one virtual CPU, on Intel and AMD. A Linux guest needs these things that it d
 
 The guest keeps x87/SSE only (AVX stays hidden), which 64-bit Linux accepts.
 
-**Size:** the release kernel is 540 KiB, 604 KiB with `hypervisor` (measured on 2026-12-22, main
-`3617cca`). The hard limit is 640 KiB, so steps 1 to 3 below probably need a decision about the budget.
+**Size:** the release kernel is 548 KiB, 624 KiB with `hypervisor` (measured on 2026-12-22 with step 3 below). The
+hard limit is 640 KiB, so the budget needs a decision before the feature is turned on in the ordinary image.
 Everything that can live in user mode does.
 
 ## Steps
@@ -35,11 +32,10 @@ Each step ends with something that runs in a test. K = needs the kernel, U = use
 1. **K: a 64-bit test guest in CI. Done.** The test guest starts in 64-bit mode with paging on, as Linux
    does, and CI runs it with QEMU's emulated AMD virtualization (`make test-virtual-guest-emulated`). The
    Intel side still needs a real machine.
-2. **K: guest memory, timer, interrupts, and a normal thread** on a machine with several CPUs. Done so far:
-   the local APIC with its timer (tested by a guest that sleeps until its timer wakes it).
-3. **K: VM and virtual CPU capabilities** (new ABI, its own ADR): create a VM with a memory object, run a
-   virtual CPU until it exits, inject an interrupt. The kernel handles only what must be fast or privileged;
-   other exits go to the VMM.
+2. **K: guest memory, timer, interrupts, and a normal thread** on a machine with several CPUs. **Done.**
+3. **K: the VM capability. Done** ([ADR-0044](adr/0044-virtual-machine-capability.md), three calls in
+   [ABI.md](ABI.md)): create a VM with memory objects, run its CPU until it exits, send it an interrupt. The
+   kernel handles only what must be fast or privileged; other exits go to the VMM.
 4. **U: the VMM** (`vm-host`): loads the Linux kernel and its initial RAM disk and imitates the few devices
    listed under "What the guest needs". **Goal: Linux boots to our program and it prints its first line.** This
    is the milestone that proves the route.
@@ -51,7 +47,7 @@ Each step ends with something that runs in a test. K = needs the kernel, U = use
 8. **K: IOMMU** (Intel VT-d, then AMD-Vi): DMA and interrupt remapping, device groups, function reset. Then
    PCIe Wi-Fi and wired cards go to the guest.
 
-Steps 1 to 4 are the risk: nobody has booted Linux on this kernel. No date is promised before step 4 works.
+Step 4 is the risk now. Linux has booted on this kernel only in an experiment that was not kept, in QEMU. No date is promised before step 4 works.
 
 ## Which machines it covers
 

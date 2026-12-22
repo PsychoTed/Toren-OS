@@ -117,17 +117,22 @@ extern "C" fn dispatch(vector: u64, cs: u64) {
     #[cfg(not(feature = "hypervisor"))]
     let deferred = false;
     if !deferred {
-        match vector as u8 {
-            VEC_TIMER => crate::sched::on_timer(),
-            VEC_RESCHED => crate::sched::on_resched(),
-            VEC_TLB | VEC_SPURIOUS => {}
-            _ => crate::sched::on_device_interrupt(),
-        }
+        schedule_after(vector as u8);
     }
     // After an interrupt from userspace, exit on this kernel stack if another
     // thread has terminated the process.
     if cs & 3 == 3 {
         crate::process::check_killed();
+    }
+}
+
+/// The part of an interrupt that may switch threads, after EOI.
+pub(super) fn schedule_after(vector: u8) {
+    match vector {
+        VEC_TIMER => crate::sched::on_timer(),
+        VEC_RESCHED => crate::sched::on_resched(),
+        VEC_TLB | VEC_SPURIOUS => {}
+        _ => crate::sched::on_device_interrupt(),
     }
 }
 
