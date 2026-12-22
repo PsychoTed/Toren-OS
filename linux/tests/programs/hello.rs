@@ -19,7 +19,9 @@ extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
         for i in 0..argc as usize {
             printf(c"%zu: %s\n".as_ptr(), i, *argv.add(i));
         }
-        printf(c"%s\n".as_ptr(), getenv(c"GREETING".as_ptr()));
+        let greeting = getenv(c"GREETING".as_ptr());
+        let greeting = if greeting.is_null() { c"no greeting".as_ptr() } else { greeting };
+        printf(c"%s\n".as_ptr(), greeting);
     }
     7
 }

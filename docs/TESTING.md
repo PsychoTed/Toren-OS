@@ -8,7 +8,7 @@ Rule: a milestone in [ROADMAP.md](ROADMAP.md) is complete when its tests exist a
 
 ## Status (`main`, 2026-12-17)
 
-- **`make test`** runs 92 QEMU cases (`CASES` in `tests/run.sh`), without graphics: BIOS and UEFI,
+- **`make test`** runs 93 QEMU cases (`CASES` in `tests/run.sh`), without graphics: BIOS and UEFI,
   1–20 cores, the self-test kernel with 75 self-tests and the release kernel, crash and fault-injection
   cases, user-mode drivers (xHCI, virtio-blk, AHCI), TFS on disk, the installer (its encrypted disk is then read back from the host with `tfs-recovery`), power off and restart.
   See the next section. The graphical session is checked against QEMU framebuffer dumps by
@@ -910,6 +910,11 @@ the test host checks that no file, pipe or lock is still held. A property test m
 library keeps its contract with the host and forgets no open file. Another returns from signal handlers
 with random stack contents, and a third lets threads wait, wake, move, signal and end each other in random
 order and compares who continues with a simple model of the queues.
+
+The QEMU case `linux-programs` runs three of the same programs on Toren: `tests/run.sh` compiles `hello` (static and
+position independent) and `edges` with musl and adds them to the image as boot modules, and
+`tests/linux_programs.py` types `linux <program>` and requires the same output and exit status as when the
+program runs on the host. It needs the Rust target `x86_64-unknown-linux-musl`.
 
 ## Unsafe audit (K5)
 

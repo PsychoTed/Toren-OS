@@ -8,6 +8,9 @@ on:
       - "gui/proto/**"
       - "gui/keymap/**"
       - "gui/i18n/**"
+      # Built into `linux-runtime`.
+      - "linux/src/**"
+      - "linux/Cargo.toml"
       - "tools/check-i18n.py"
       - "tools/check-menu-growth.py"
       - "tools/rhai-api/**"
@@ -26,6 +29,9 @@ on:
       - "gui/proto/**"
       - "gui/keymap/**"
       - "gui/i18n/**"
+      # Built into `linux-runtime`.
+      - "linux/src/**"
+      - "linux/Cargo.toml"
       - "tools/check-i18n.py"
       - "tools/check-menu-growth.py"
       - "tools/rhai-api/**"

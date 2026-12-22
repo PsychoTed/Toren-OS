@@ -141,6 +141,7 @@ release-boot-qemu64      bios qemu64  1 boot            release
 release-json-bios        bios max     4 json            release
 tfs-ram                  bios max     2 tfs             release
 user-shell               bios max     2 user_shell      release
+linux-programs           uefi max     2 linux_programs  release
 tfs-disk                 uefi max     2 tfs_disk        release
 tfs-disk-foreign         uefi max     2 tfs_disk        release
 tfs-disk-ahci            uefi max     2 tfs_disk        release
@@ -198,6 +199,11 @@ make_iso() {
     [ "$kernel" = selftest ] && root=$ISO_ROOT_SELFTEST
     [ -f "$dir.iso" ] && return
     cp -r "$root" "$dir"
+    if [ "$value" = linux_programs ]; then
+        # The ordinary boot, with test programs of linux/ beside Toren's own.
+        cmdline="lang=en keymap=us"
+        cp "$LINUX_PROGRAMS"/* "$dir/boot/user/"
+    fi
     printf 'timeout: 0\n\n/Toren OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    cmdline: %s\n' \
         "$cmdline" > "$dir/boot/limine/limine.conf"
     # Kernel selftests measure resource ownership without desktop services.
@@ -556,6 +562,10 @@ run_case_once() {
         python3 -I tests/xhci_input.py "$OUT/$name.mon" "$OUT/$name.log" "$name" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
+    if [[ "$name" = linux-programs ]]; then
+        python3 -I tests/linux_programs.py "$OUT/$name.mon" "$OUT/$name.log" "$LINUX_PROGRAMS" >"$OUT/$name.input" 2>&1 &
+        input_pid=$!
+    fi
     if [[ "$name" = hwtest-usb-log ]]; then
         # The hardware test ends in the shell, not by leaving QEMU: stop it once it has said
         # whether the log was saved. The checks below judge the run.
@@ -575,6 +585,8 @@ run_case_once() {
     if [[ -n "$input_pid" ]]; then
         wait "$input_pid" || input_rc=$?
     fi
+    # This one ends when its input script has judged the programs and stopped QEMU.
+    [[ "$name" = linux-programs && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
     [[ -n "$events_pid" ]] && wait "$events_pid"
     kill "$wpid" 2>/dev/null
     wait "$wpid" 2>/dev/null
@@ -1015,7 +1027,8 @@ sys.exit(0 if ok else 1)
     fi
     # The right kernel, and (self-test kernel) every self-test in it: a
     # self-test lost to a wrong `cfg` or a mixed-up ISO fails the case.
-    if [ "$verdict" = OK ]; then
+    # `linux-programs` is an ordinary boot, where the kernel prints no test lines.
+    if [[ "$verdict" = OK && "$name" != linux-programs ]]; then
         local build want_built=0 want_tests=0
         [ "$kernel" = selftest ] && { want_built=1; want_tests=$SELFTESTS; }
         build=$(grep -a -m1 '^TEST: build ' "$OUT/$name.log" | tr -d '\r')
@@ -1230,6 +1243,20 @@ if [ "$LIST" = 1 ]; then
     exit 0
 fi
 
+# Linux programs for `linux-programs`: static, at a fixed and at any address, with musl from the
+# Rust target `x86_64-unknown-linux-musl`. The same sources as the host tests in linux/.
+LINUX_PROGRAMS=$OUT/linux-programs
+if grep -q '^linux-programs ' <<< "$selected"; then
+    mkdir -p "$LINUX_PROGRAMS"
+    while read -r out source model; do
+        rustc --edition=2024 -O --target x86_64-unknown-linux-musl -C "relocation-model=$model" -C strip=symbols \
+            -o "$LINUX_PROGRAMS/$out" "linux/tests/programs/$source.rs" ||
+            { echo "A Linux test program failed to build (rustup target add x86_64-unknown-linux-musl)." >&2; exit 2; }
+    done <<< "linux-hello hello static
+linux-hello-pie hello pie
+linux-edges edges static"
+fi
+
 echo "$selected" | awk '{print $5, $6}' | sort -u | while read -r v k; do make_iso "$v" "$k"; done
 
 # The installed-disk cases also read the encrypted pool back from the host with
@@ -1277,7 +1304,7 @@ run_case() {
 }
 
 export -f run_case_once run_case tfs_recovery_check
-export TFS_RECOVERY OUT TIMEOUT OVMF KERNEL KERNEL_SELFTEST SELFTESTS VIRTUAL_GUEST
+export TFS_RECOVERY LINUX_PROGRAMS OUT TIMEOUT OVMF KERNEL KERNEL_SELFTEST SELFTESTS VIRTUAL_GUEST
 # Keep the timer and 20-vCPU parking cases away from the parallel batch.
 # DOS-192: the parking case has aborted in QEMU's host RAM code under load.
 # Keep the vCPU count and accelerator, and propagate any repeat abort.
@@ -1310,6 +1337,10 @@ while read -r name _; do
             *-nvme)
                 echo "      -- disk start and NVMe driver output --"
                 grep -aE '^(nvme:|ahci:|Disk:|PCI|tfs-server:|fsread)' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
+                ;;
+            linux-programs)
+                echo "      -- What each program printed --"
+                sed 's/^/      /' "$OUT/$name.input"
                 ;;
             xhci-driver*|usb-keyboard-boot|usb-keyboard-shell|usb-hub-shell|hwtest-usb-log)
                 echo "      -- xHCI driver serial output --"
