@@ -634,8 +634,14 @@ mod target {
                     // intent once per input batch, after both axes have moved.
                     let mut menu_motion = false;
                     let mut pointer_changed = false;
+                    #[cfg(feature = "test-menu-trace")]
+                    let mut pointer_moved = false;
                     let on_input = |event| {
                         menu_motion = matches!(event, Update::PointerMove { .. });
+                        #[cfg(feature = "test-menu-trace")]
+                        {
+                            pointer_moved |= menu_motion;
+                        }
                         match event {
                             Update::KeyChanged(key) => {
                                 #[cfg(feature = "test-glass")]
@@ -1013,6 +1019,11 @@ mod target {
                         on_input,
                     )
                     .map_err(|_| input_failure(handle))?;
+                    #[cfg(feature = "test-menu-trace")]
+                    if pointer_moved && let Some(managed) = pixels.managed.as_ref() {
+                        let Point(x, y) = managed.layout.cursor();
+                        super::input::trace_cursor(x, y);
+                    }
                     if pointer_changed
                         && !trusted.get()
                         && let Some((cursor, origins, focus, order)) = previous

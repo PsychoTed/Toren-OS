@@ -190,8 +190,6 @@ pub fn drain_batch(
 
 #[cfg(feature = "test-trace")]
 fn trace_pointer(event: &[u8; 16]) {
-    use core::fmt::{self, Write};
-
     let kind = match event[0] {
         KIND_MOVE => "motion",
         KIND_BUTTON => "button",
@@ -199,8 +197,22 @@ fn trace_pointer(event: &[u8; 16]) {
     };
     let code = u16::from_le_bytes([event[2], event[3]]);
     let value = i32::from_le_bytes([event[4], event[5], event[6], event[7]]);
+    trace_line(format_args!(
+        "gui-control-server: pointer {kind} code={code} value={value}"
+    ));
+}
 
-    // Keep each record in one console write so other output cannot split it.
+/// Where the pointer is after a batch of motion, for apps/toren_qemu.py.
+#[cfg(feature = "test-menu-trace")]
+pub fn trace_cursor(x: u32, y: u32) {
+    trace_line(format_args!("gui-pointer: {x} {y}"));
+}
+
+/// One console write per line, so other output cannot split it.
+#[cfg(feature = "test-menu-trace")]
+fn trace_line(text: core::fmt::Arguments<'_>) {
+    use core::fmt::{self, Write};
+
     struct Line {
         bytes: [u8; 80],
         len: usize,
@@ -221,11 +233,7 @@ fn trace_pointer(event: &[u8; 16]) {
         bytes: [0; 80],
         len: 0,
     };
-    if writeln!(
-        line,
-        "gui-control-server: pointer {kind} code={code} value={value}"
-    )
-    .is_ok()
+    if writeln!(line, "{text}").is_ok()
         && let Ok(text) = core::str::from_utf8(&line.bytes[..line.len])
     {
         let _ = libtoren::debug_write(text);
