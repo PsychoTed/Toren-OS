@@ -43,16 +43,19 @@ runs until the kernel saves that state per thread.
    natively, and output and exit status must be equal. This tests loading, the first stack, memory
    and errors against the real thing in CI, and finds what is missing for a new program in seconds.
 
-3. **On Toren the process holds two images:** the runtime (the library with a host on native calls)
-   and the Linux program. The kernel loads both, so neither needs the right to create executable
-   memory. Fixed-address Linux programs are linked at low addresses, usually `0x400000`, so native
-   images, stacks and mappings stay above 4 GiB.
+3. **On Toren the process holds two programs:** the runtime (the library with a host on native calls)
+   and the Linux program. The launcher puts the runtime and the program's executable segments into one
+   ELF file for `process_spawn`, so the kernel loads both and neither needs the right to create
+   executable memory. The kernel's loader does not change. Fixed-address Linux programs are linked at
+   low addresses, usually `0x400000`, so native images, stacks and mappings stay above 4 GiB.
 
-4. **A thread is in the program or in the runtime.** A system call from the program is delivered to
-   the runtime as an upcall. Until the runtime returns from it, the thread's own system calls are
-   native. The process keeps its one personality all the time (requirement 1); what changes is only
-   who is running. A program that jumps into the runtime gains nothing: the capabilities are those
-   of the process (requirement 10).
+4. **A thread is in the program or in the runtime, and the kernel tells them apart by address.** The
+   runtime registers its entry and the range of its own code once (`syscall_redirect`). A `syscall`
+   instruction in that range is a native call. From anywhere else it continues at the entry in user mode,
+   with the program's registers unchanged. The process keeps its one personality all the time (requirement
+   1); what changes is only who is running. A program that jumps into the runtime gains nothing: the
+   capabilities are those of the process (requirement 10). The way back is an ordinary jump, so one Linux
+   call costs one entry into the kernel, plus those that the answer needs.
 
 5. **What programs are told:**
    * `uname` reports Linux **5.15**, the version FreeBSD's Linux layer also reports. Programs that want
@@ -75,6 +78,9 @@ runs until the kernel saves that state per thread.
   the calls are handled in the same process. But the program and the test would share thread-local
   storage, signals and address space, which makes the test host the hard part.
 * **The library as a service** or **in the kernel:** rejected in ADR-0017.
+* **A switch per thread instead of a range** (as in Linux's Syscall User Dispatch, which has both): the runtime
+  would have to turn it on and off around every call, and a signal between the two would find it wrong.
+* **A second image loaded by the kernel:** more code in the kernel for what a launcher can do outside it.
 
 ## Consequences and accepted drawbacks
 

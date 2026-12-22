@@ -406,22 +406,97 @@ core::arch::global_asm!(
     "7:", "mov edi, 1", "mov eax, 1", "syscall", "ud2",
     ".global toren_ut_gsfault_end",
     "toren_ut_gsfault_end:",
-    // linux: a process with the Linux personality (reserved in 0.4). Every
-    // syscall, even the native `exit`, must return NOT_SUPPORTED (9). All
-    // correct: `ud2` -> Faulted(6). A native call that runs: exit(42) or
-    // `hlt` -> Faulted(13).
+    // linux: a process with the Linux personality (ABI 0.46). Its calls are
+    // native until it redirects them, bad arguments and a second thread are
+    // refused, and after that a syscall outside `start..outside` arrives at
+    // `entry` with every register as it was. Exits 42, or 20 + the step.
     ".global toren_ut_linux_start",
     "toren_ut_linux_start:",
-    "mov eax, 1", "mov edi, 42", "syscall", "cmp rax, 9", "jne 7f",
-    "xor eax, eax", "syscall", "cmp rax, 9", "jne 7f",
-    "mov eax, 9", "xor edi, edi", "xor esi, esi", "syscall", "cmp rax, 9", "jne 7f",
-    "mov eax, 2", "syscall", "cmp rax, 9", "jne 7f",
+    "mov r15, rsp",
+    "mov ebx, 20",
+    "xor eax, eax", "syscall", "test rax, rax", "jnz 9f",
+    "xor r10d, r10d", "xor r8d, r8d", "xor r9d, r9d",
+    "mov r13d, {code}",
+    "lea r14, [rip + toren_ut_linux_outside]", "sub r14, r13",
+    // 21: the entry is 0.
+    "inc ebx", "xor edi, edi", "mov rsi, r13", "mov rdx, r14", "call 8f",
+    // 22: the first address after the code.
+    "inc ebx", "lea rdi, [r13 + r14]", "mov rsi, r13", "mov rdx, r14", "call 8f",
+    // 23: the kernel half.
+    "inc ebx", "movabs rdi, 0xffff800000000000", "mov rsi, rdi", "mov edx, 4096", "call 8f",
+    // 24: below the lowest user address.
+    "inc ebx", "mov edi, 0x1000", "mov esi, 0x1000", "mov edx, 0x1000", "call 8f",
+    // 25: no code.
+    "inc ebx", "mov rdi, r13", "mov rsi, r13", "xor edx, edx", "call 8f",
+    // 26: the end overflows.
+    "inc ebx", "mov rdi, r13", "mov rsi, r13", "mov rdx, -1", "call 8f",
+    // 27: the end is one byte into the hole after the user half.
+    "inc ebx", "mov rdi, r13", "mov rsi, r13", "movabs rdx, {user_end} + 1", "sub rdx, r13", "call 8f",
+    // 28: an unused argument.
+    "inc ebx", "mov rdi, r13", "mov rsi, r13", "mov rdx, r14", "mov r10d, 1", "call 8f",
+    "xor r10d, r10d",
+    // 29: while there is another thread, which waits for the word on the stack.
+    "inc ebx", "push 0", "push 0",
+    "lea rdi, [rip + 4f]", "mov rsi, rsp", "mov rdx, rsp",
+    "mov eax, 6", "syscall", "test rax, rax", "jnz 9f",
+    "lea rdi, [rip + toren_ut_linux_entry]", "mov rsi, r13", "mov rdx, r14", "call 8f",
+    "mov qword ptr [rsp], 1",
+    // 30: allowed when that one is gone. The test's time limit ends the loop.
+    "inc ebx",
+    "2:", "mov eax, 2", "syscall",
+    "lea rdi, [rip + toren_ut_linux_entry]", "mov rsi, r13", "mov rdx, r14", "mov eax, 49", "syscall",
+    "test rax, rax", "jnz 2b",
+    // 31: a second time.
+    "inc ebx", "lea rdi, [rip + toren_ut_linux_entry]", "mov rsi, r13", "mov rdx, r14", "call 8f",
+    // 32: the last instruction of the code is still native.
+    "inc ebx",
+    "jmp 5f",
+    // The refused calls.
+    "8:", "mov eax, 49", "syscall", "cmp rax, 5", "jne 9f", "ret",
+    // The other thread.
+    "4:", "mov eax, 2", "syscall", "cmp qword ptr [rdi], 0", "je 4b", "mov eax, 8", "syscall", "ud2",
+    ".global toren_ut_linux_entry",
+    "toren_ut_linux_entry:",
+    // 33: the registers.
+    "cmp rax, 1", "jne 9f", "cmp rdi, 43", "jne 9f", "cmp rsp, 8", "jne 9f",
+    "cmp rsi, 0x51", "jne 9f", "cmp rdx, 0x52", "jne 9f", "cmp r8, 0x53", "jne 9f",
+    "cmp r9, 0x54", "jne 9f", "cmp r10, 0x55", "jne 9f", "cmp r12, 0x56", "jne 9f",
+    "cmp rbp, 0x57", "jne 9f", "cmp ebx, 33", "jne 9f",
+    "lea rax, [rip + toren_ut_linux_after]", "cmp rcx, rax", "jne 9f",
+    // The program had the direction and carry flags set. Here the first is not.
+    "mov rsp, r15",
+    "inc ebx", "mov eax, r11d", "and eax, 0x601", "cmp eax, 0x601", "jne 9f",
+    "inc ebx", "pushfq", "pop rax", "and eax, 0x600", "cmp eax, 0x200", "jne 9f",
+    "mov ebx, 42",
+    "9:", "mov edi, ebx", "mov eax, 1", "syscall", "ud2",
+    "5:", "mov eax, 2", "syscall",
+    ".global toren_ut_linux_outside",
+    "toren_ut_linux_outside:",
+    "test rax, rax", "jnz 9b",
+    "inc ebx",
+    "mov esi, 0x51", "mov edx, 0x52", "mov r8d, 0x53", "mov r9d, 0x54", "mov r10d, 0x55", "mov r12d, 0x56", "mov ebp, 0x57",
+    "mov esp, 8", "std", "stc",
+    // A native `exit(43)`, if the kernel answered it.
+    "mov edi, 43", "mov eax, 1", "syscall",
+    ".global toren_ut_linux_after",
+    "toren_ut_linux_after:",
     "ud2",
-    "7:", "hlt",
     ".global toren_ut_linux_end",
     "toren_ut_linux_end:",
     ".section .text",
+    // native: the same call from a native process changes nothing. Exits 42.
+    ".global toren_ut_native_redirect_start",
+    "toren_ut_native_redirect_start:",
+    "mov edi, {code}", "mov esi, {code}", "mov edx, 8", "xor r10d, r10d", "xor r8d, r8d", "xor r9d, r9d",
+    "mov eax, 49", "syscall",
+    "mov edi, 42", "cmp rax, 9", "je 2f", "mov edi, 20",
+    "2:", "mov eax, 1", "syscall", "ud2",
+    ".global toren_ut_native_redirect_end",
+    "toren_ut_native_redirect_end:",
+    ".section .text",
     expected_abi = const ((crate::syscall::ABI_MAJOR << 32) | crate::syscall::ABI_MINOR),
+    code = const CODE,
+    user_end = const crate::arch::paging::USER_END,
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -461,6 +536,8 @@ unsafe extern "C" {
     static toren_ut_gsfault_end: u8;
     static toren_ut_linux_start: u8;
     static toren_ut_linux_end: u8;
+    static toren_ut_native_redirect_start: u8;
+    static toren_ut_native_redirect_end: u8;
 }
 
 // caps: the capability syscalls (10-14) from ring 3, including misuse.
@@ -1347,11 +1424,10 @@ pub fn test_user_tls() -> bool {
     ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
 }
 
-/// Personality per process (ADR-0017 requirement 1): a process with the
-/// reserved Linux personality gets `NOT_SUPPORTED` on every call, even the
-/// native `exit`, while native programs on the same CPUs work at the same
-/// time (the personality follows the thread, not the CPU). An unknown
-/// personality creates no process.
+/// Personality per process (ADR-0017 requirement 1) and `syscall_redirect`
+/// (ABI 0.46): a process with the Linux personality redirects its calls while
+/// native programs on the same CPUs work at the same time, and those cannot
+/// redirect theirs. An unknown personality creates no process.
 #[cfg(target_arch = "x86_64")]
 pub fn test_personality() -> bool {
     use process::Personality;
@@ -1363,24 +1439,23 @@ pub fn test_personality() -> bool {
     // SAFETY: symbols from the global_asm above.
     let linux = unsafe { bytes(&toren_ut_linux_start, &toren_ut_linux_end) };
     let native = unsafe { bytes(&toren_ut_exit42_start, &toren_ut_exit42_end) };
-    // The Linux programs can only end with an exception, and each one is a
-    // `USER_FAULT` in a 32-entry log: Linux programs on at most two CPUs,
-    // native programs on all (up to 8).
+    // SAFETY: as above.
+    let refused = unsafe { bytes(&toren_ut_native_redirect_start, &toren_ut_native_redirect_end) };
     let cpus = crate::arch::smp::online_count().min(8);
     for _ in 0..2 {
         let mut procs = alloc::vec::Vec::new();
         for cpu in 0..cpus {
-            if cpu < 2 {
-                let seg = Segment { vaddr: CODE, bytes: linux, pages: 1, flags: MapFlags::RX };
-                EXPECTED_FAULTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                match process::spawn("user-linux", Personality::Linux, &[seg], CODE, Some(cpu)) {
-                    Ok(p) => procs.push((p, ExitStatus::Faulted(6))),
-                    Err(_) => return false,
+            let seg = Segment { vaddr: CODE, bytes: linux, pages: 1, flags: MapFlags::RX };
+            let programs = [
+                process::spawn("user-linux", Personality::Linux, &[seg], CODE, Some(cpu)).ok(),
+                run("user-exit42", native, Some(cpu)),
+                run("user-native", refused, Some(cpu)),
+            ];
+            for p in programs {
+                match p {
+                    Some(p) => procs.push((p, ExitStatus::Exited(42))),
+                    None => return false,
                 }
-            }
-            match run("user-exit42", native, Some(cpu)) {
-                Some(p) => procs.push((p, ExitStatus::Exited(42))),
-                None => return false,
             }
         }
         for (p, want) in &procs {

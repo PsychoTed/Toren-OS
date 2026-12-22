@@ -12,7 +12,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 45;
+pub const ABI_MINOR: u64 = 46;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -91,6 +91,9 @@ pub const SYS_CAP_BADGE: u64 = 46;
 pub const SYS_IPC_BADGE: u64 = 47;
 /// Read-only relocated data for programs (ABI 0.44, DOS-234).
 pub const SYS_MEM_READ_ONLY: u64 = 48;
+/// Send a program's syscalls to code in its own process (ABI 0.46, ADR-0042).
+#[cfg(target_arch = "x86_64")]
+pub const SYS_SYSCALL_REDIRECT: u64 = 49;
 
 /// Flaggor för `mem_map`.
 pub const MAP_WRITE: u64 = 1 << 0;
@@ -117,11 +120,6 @@ pub fn capture_drain() -> alloc::vec::Vec<u8> {
 }
 
 pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
-    // The personality selects the table (ADR-0017 requirement 1). Only the
-    // native ABI exists in 0.4; another personality never gets a native call.
-    if crate::process::current_personality() != Some(crate::process::Personality::Native) {
-        return (NOT_SUPPORTED, 0);
-    }
     match nr {
         SYS_ABI_VERSION => (OK, (ABI_MAJOR << 32) | ABI_MINOR),
         SYS_EXIT => crate::process::exit_current(crate::process::ExitStatus::Exited(args[0] as u32)),
@@ -190,6 +188,8 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         SYS_CAP_BADGE => cap_badge(args),
         SYS_IPC_BADGE => ipc_badge(args),
         SYS_MEM_READ_ONLY => mem_read_only(args),
+        #[cfg(target_arch = "x86_64")]
+        SYS_SYSCALL_REDIRECT => syscall_redirect(args),
         _ => (NOT_SUPPORTED, 0),
     }
 }
@@ -871,6 +871,20 @@ fn mem_read_only([addr, len, rest @ ..]: [u64; 6]) -> (u64, u64) {
         return (INVALID_ARGUMENT, 0);
     }
     (OK, pages)
+}
+
+/// `syscall_redirect(entry, code, len)`: see `process::redirect_syscalls`.
+#[cfg(target_arch = "x86_64")]
+fn syscall_redirect([entry, code, len, rest @ ..]: [u64; 6]) -> (u64, u64) {
+    use crate::process::RedirectError;
+    if rest != [0; 3] {
+        return (INVALID_ARGUMENT, 0);
+    }
+    match crate::process::redirect_syscalls(entry, code, len) {
+        Ok(()) => (OK, 0),
+        Err(RedirectError::NotSupported) => (NOT_SUPPORTED, 0),
+        Err(RedirectError::Invalid) => (INVALID_ARGUMENT, 0),
+    }
 }
 
 /// `mem_unmap(addr, len)`: ta bort mappningarna i intervallet (sidor som
