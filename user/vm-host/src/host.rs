@@ -3,18 +3,25 @@
 //!
 //! The kernel starts it with:
 //! * `vm-creator`: the right to create virtual machines;
-//! * `linux` and `ramdisk`: the guest's kernel and its initial RAM disk, READ only.
+//! * `linux` and `ramdisk`: the guest's kernel and its initial RAM disk, READ only;
+//! * `net-link`, if Toren has a network service: the right to offer it a network card.
 //!
 //! With the argument `check` it ends with 0 as soon as the guest's own program reports that it runs.
 
 use crate::boot;
 use crate::console::Lines;
-use crate::devices::Devices;
+use crate::devices::{CARDS, Devices};
 use crate::memory::Memory;
+use crate::net;
+use crate::net_device::{Card, Link};
+use crate::uplink::Uplink;
 use core::fmt::Write;
 use libtoren::startup::Startup;
-use libtoren::vm::{Exit, Start, Vm};
-use libtoren::{Error, Handle, OwnedHandle, debug_write, mem_create, mem_map_object, window};
+use libtoren::vm::{Caller, Exit, Start, Vm};
+use libtoren::{
+    Deadline, Error, Handle, Notification, OwnedHandle, clock_get, debug_write, mem_create,
+    mem_map, mem_map_object, thread_create, thread_exit, window,
+};
 
 const PAGE: u64 = 4096;
 /// A memory object holds at most 48 MiB, so the guest's 64 MiB are two.
@@ -24,6 +31,15 @@ const MEMORY_VA: u64 = 0x1000_0000;
 /// The images: at most 48 MiB each.
 const LINUX_VA: u64 = 0x2000_0000;
 const RAMDISK_VA: u64 = 0x2400_0000;
+/// Our object of the network link and the service's, which can be 48 MiB.
+const LINK_VA: [u64; 2] = [0x2800_0000, 0x2900_0000];
+const BELL_STACK_VA: u64 = 0x2d00_0000;
+const BELL_STACK: u64 = 4 * PAGE;
+/// `mem_map`: writable (docs/ABI.md).
+const MAP_WRITE: u64 = 1;
+/// The link is looked after at least this often: a service that was started again is found, and a new
+/// attempt made after a failed one.
+const LOOK_NS: u64 = 1_000_000_000;
 /// What the guest's program prints when it runs (tools/driver-vm/init).
 const STARTED: &str = "driver-vm: started";
 
@@ -83,6 +99,15 @@ impl Memory for Ram {
         SIZE
     }
 
+    fn read(&self, address: u64, data: &mut [u8]) -> bool {
+        let Some(from) = self.at(address, data.len()) else {
+            return false;
+        };
+        // SAFETY: `at` keeps to the mapping, `data` is not part of it, and the guest is not running.
+        unsafe { from.copy_to_nonoverlapping(data.as_mut_ptr(), data.len()) };
+        true
+    }
+
     fn write(&mut self, address: u64, data: &[u8]) -> bool {
         let Some(to) = self.at(address, data.len()) else {
             return false;
@@ -91,6 +116,103 @@ impl Memory for Ram {
         unsafe { to.copy_from_nonoverlapping(data.as_ptr(), data.len()) };
         true
     }
+}
+
+/// Toren's side of the guest's network card.
+struct Network {
+    link: Link,
+    uplink: Uplink,
+    frame: [u8; net::FRAME_MAX],
+    _wake: OwnedHandle,
+}
+
+impl Network {
+    fn new(service: Handle, vm: &Vm) -> Result<Self, Error> {
+        let wake = Notification::create()?;
+        let stack = window(BELL_STACK_VA);
+        let Caller(guest) = vm.caller();
+        let handles = u64::from(guest.raw()) << 32 | u64::from(wake.handle().raw());
+        // SAFETY: nothing else in this program uses these addresses, and `bell_start` keeps to the
+        // convention of a new thread.
+        unsafe {
+            mem_map(stack, BELL_STACK, MAP_WRITE)?;
+            thread_create(bell_start as *const () as u64, stack + BELL_STACK, handles)?;
+        }
+        Ok(Self {
+            link: Link::new("vm-host", service, Notification(wake.handle()), LINK_VA),
+            uplink: Uplink::default(),
+            frame: [0; net::FRAME_MAX],
+            _wake: wake,
+        })
+    }
+
+    /// Moves the frames that wait on either side.
+    fn exchange(&mut self, card: &mut net::Net, ram: &mut Ram) -> Result<(), Error> {
+        let real = self.uplink.address.map(|mac| Card {
+            number: 0,
+            mac,
+            mtu: 1500,
+            carrier: self.uplink.carrier,
+        });
+        if let Some(ring) = self.link.ring() {
+            let mut broken = false;
+            while let Some(length) = card.sent(ram, &mut self.frame) {
+                // A full ring loses the frame, as a network may.
+                broken |= ring.send(&self.frame[..length]).is_err();
+            }
+            if broken {
+                self.link.break_off();
+            }
+        } else {
+            while card.sent(ram, &mut self.frame).is_some() {}
+        }
+        let frame = &mut self.frame;
+        // `LOOK_NS` is often enough for every time it asks for.
+        let mut end = u64::MAX;
+        self.link
+            .service(real, clock_get()?, &mut end, say, |ring| {
+                while let Some(length) = ring.receive(frame)? {
+                    card.deliver(ram, &frame[..length]);
+                }
+                Ok(())
+            });
+        Ok(())
+    }
+}
+
+// Entered on a 16-aligned stack with no return address: align for the System V call.
+core::arch::global_asm!(
+    ".global vm_host_bell_start",
+    "vm_host_bell_start:",
+    "and rsp, -16",
+    "call {main}",
+    "ud2",
+    main = sym bell,
+);
+unsafe extern "C" {
+    #[link_name = "vm_host_bell_start"]
+    fn bell_start();
+}
+
+/// The second thread: the guest runs until something happens, and the network service only signals a
+/// notification.
+extern "C" fn bell(handles: u64) -> ! {
+    if let (Ok(guest), Ok(wake)) = (
+        Handle::from_raw((handles >> 32) as u32),
+        Handle::from_raw(handles as u32),
+    ) {
+        loop {
+            let end = clock_get().unwrap_or(0).saturating_add(LOOK_NS);
+            match Notification(wake).wait(Deadline::At(end)) {
+                Ok(_) | Err(Error::TimedOut) => {}
+                Err(_) => break,
+            }
+            if Caller(guest).call_back().is_err() {
+                break;
+            }
+        }
+    }
+    thread_exit()
 }
 
 pub fn run(start: Startup<'_>) -> u32 {
@@ -104,7 +226,8 @@ pub fn run(start: Startup<'_>) -> u32 {
         ));
         return 1;
     };
-    match host(creator, linux, ramdisk, start.args() == "check") {
+    let service = start.capability("net-link");
+    match host(creator, linux, ramdisk, service, start.args() == "check") {
         Ok(()) => 0,
         // No virtualization, or turned off in the firmware. Not a fault.
         Err(Failure::Create(Error::NotSupported)) => {
@@ -127,6 +250,8 @@ enum Failure {
     Create(Error),
     Load(boot::Error),
     Guest(Exit),
+    /// Linux did not start the driver of the network card.
+    NoCard,
 }
 
 impl From<Error> for Failure {
@@ -145,7 +270,13 @@ fn image(handle: Handle, at: u64) -> Result<&'static [u8], Error> {
     Ok(unsafe { core::slice::from_raw_parts(at as *const u8, (pages * PAGE) as usize) })
 }
 
-fn host(creator: Handle, linux: Handle, ramdisk: Handle, check: bool) -> Result<(), Failure> {
+fn host(
+    creator: Handle,
+    linux: Handle,
+    ramdisk: Handle,
+    service: Option<Handle>,
+    check: bool,
+) -> Result<(), Failure> {
     let mut parts: [Option<OwnedHandle>; PARTS.len()] = [const { None }; PARTS.len()];
     let mut regions = [(creator, 0); PARTS.len()];
     let mut at = 0;
@@ -168,7 +299,7 @@ fn host(creator: Handle, linux: Handle, ramdisk: Handle, check: bool) -> Result<
     let (vm, khz) = Vm::create(creator, &regions, start).map_err(Failure::Create)?;
     // `earlycon` shows what goes wrong before Linux has its console. Without the clock's speed Linux measures it against a timer chip that is not there.
     let command_line = Text::<256>::new(format_args!(
-        "earlycon=uart8250,io,0x3f8 console=ttyS0 panic=-1 tsc=reliable tsc_early_khz={khz}"
+        "earlycon=uart8250,io,0x3f8 console=ttyS0 panic=-1 tsc=reliable tsc_early_khz={khz} {CARDS}"
     ));
     boot::load(
         &mut ram,
@@ -181,24 +312,39 @@ fn host(creator: Handle, linux: Handle, ramdisk: Handle, check: bool) -> Result<
     let mut devices = Devices::new();
     let mut lines = Lines::new();
     let mut started = false;
+    let mut network = match service {
+        Some(service) => Some(Network::new(service, &vm)?),
+        None => None,
+    };
     let mut answer = 0;
     loop {
         match vm.run(answer)? {
             Exit::PortRead { port, width } => answer = devices.port_read(port, width).into(),
             Exit::PortWrite { port, width, value } => {
                 let effect = devices.port_write(port, width, value);
+                let mut called = false;
                 if let Some(byte) = effect.printed {
                     lines.push(byte, |line| {
                         say(format_args!("linux: {line}\n"));
                         started |= line == STARTED;
+                        if let Some(network) = &mut network {
+                            called |= network.uplink.line(line);
+                        }
                     });
                 }
                 if let Some(vector) = effect.vector {
                     // The guest chose the vector. One that does not exist is its own loss.
                     let _ = vm.interrupt(vector);
                 }
+                if called {
+                    exchange(&vm, &mut network, &mut devices, &mut ram)?;
+                }
                 if check && started {
-                    return Ok(());
+                    return if devices.net.running() {
+                        Ok(())
+                    } else {
+                        Err(Failure::NoCard)
+                    };
                 }
             }
             Exit::MemoryRead { address, width } => answer = devices.memory_read(address, width),
@@ -206,9 +352,33 @@ fn host(creator: Handle, linux: Handle, ramdisk: Handle, check: bool) -> Result<
                 address,
                 width,
                 value,
-            } => devices.memory_write(address, width, value),
-            Exit::CalledBack => {}
+            } => {
+                if devices.memory_write(address, width, value) {
+                    exchange(&vm, &mut network, &mut devices, &mut ram)?;
+                } else if let Some(vector) = devices.net_interrupt() {
+                    let _ = vm.interrupt(vector);
+                }
+            }
+            Exit::CalledBack => exchange(&vm, &mut network, &mut devices, &mut ram)?,
             exit => return Err(Failure::Guest(exit)),
         }
     }
+}
+
+/// Moves frames, and tells the guest if its card has news.
+fn exchange(
+    vm: &Vm,
+    network: &mut Option<Network>,
+    devices: &mut Devices,
+    ram: &mut Ram,
+) -> Result<(), Error> {
+    match network {
+        Some(network) => network.exchange(&mut devices.net, ram)?,
+        // Nobody is connected.
+        None => while devices.net.sent(ram, &mut [0; net::FRAME_MAX]).is_some() {},
+    }
+    if let Some(vector) = devices.net_interrupt() {
+        let _ = vm.interrupt(vector);
+    }
+    Ok(())
 }

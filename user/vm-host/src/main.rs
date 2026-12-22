@@ -23,8 +23,21 @@ mod ioapic;
 #[cfg(any(test, target_os = "none"))]
 mod memory;
 #[cfg(any(test, target_os = "none"))]
+mod net;
+#[cfg(target_os = "none")]
+#[path = "../../net-device.rs"]
+mod net_device;
+#[cfg(target_os = "none")]
+#[path = "../../net-link.rs"]
+#[allow(dead_code)] // shared with net-service
+mod net_link;
+#[cfg(any(test, target_os = "none"))]
 #[cfg_attr(target_os = "none", allow(dead_code))] // nothing is sent to the guest's console yet
 mod uart;
+#[cfg(any(test, target_os = "none"))]
+mod uplink;
+#[cfg(any(test, target_os = "none"))]
+mod virtio;
 
 #[cfg(target_os = "none")]
 libtoren::entry!(host::run);
