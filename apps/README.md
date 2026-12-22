@@ -301,8 +301,8 @@ do not edit the workflow to add one. `tools/app-ci.py` does the per-app part.
    `make iso USER_FEATURES=gui-control-server/test-menu-trace
    APP_FEATURES="$(python3 tools/app-ci.py features)"`
    (today `calculator/test-trace,echo-grid/test-trace`). The compositor's
-   `test-menu-trace` is there for `Toren.launch`: it only prints the
-   `gui-menu:` lines.
+   `test-menu-trace` is there for `Toren.launch` and the pointer: it only
+   prints the `gui-menu:` and `gui-pointer:` lines.
 2. A script `apps/check-<id>.py` (the ID exactly as in `app.conf`). CI runs
    `python3 apps/check-<id>.py build/toren-x86_64.iso` for every app that has
    one, one after the other; exit status 0 passes, anything else fails the

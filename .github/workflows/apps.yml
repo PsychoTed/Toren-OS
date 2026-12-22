@@ -93,6 +93,9 @@ jobs:
   apps-qemu:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      # Frame dumps in memory, as user/gui-checks.sh explains.
+      TMPDIR: /dev/shm
     steps:
       - uses: actions/checkout@v6
       - uses: ./.github/actions/qemu-build-setup
