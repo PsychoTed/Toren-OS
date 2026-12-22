@@ -7,6 +7,7 @@ members = [
     "gui-control-server",
     "image-decoder",
     "theme-reader",
+    "theme-importer",
     "xhci-driver",
     "virtio-blk-driver",
     "ahci-driver",
