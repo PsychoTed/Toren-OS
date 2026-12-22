@@ -166,9 +166,9 @@ fn host(creator: Handle, linux: Handle, ramdisk: Handle, check: bool) -> Result<
         argument: layout.parameters,
     };
     let (vm, khz) = Vm::create(creator, &regions, start).map_err(Failure::Create)?;
-    // Without the clock's speed Linux measures it against a timer chip that is not there.
+    // `earlycon` shows what goes wrong before Linux has its console. Without the clock's speed Linux measures it against a timer chip that is not there.
     let command_line = Text::<256>::new(format_args!(
-        "console=ttyS0 panic=-1 tsc=reliable tsc_early_khz={khz}"
+        "earlycon=uart8250,io,0x3f8 console=ttyS0 panic=-1 tsc=reliable tsc_early_khz={khz}"
     ));
     boot::load(
         &mut ram,

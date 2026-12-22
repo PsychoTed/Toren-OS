@@ -83,6 +83,8 @@ Tried on 2026-12-22 with QEMU's `microvm` machine, by taking devices away until 
   without the PIT, Linux finds no clock and hangs.
 * **The hypervisor must be one that Linux knows**, or it turns the x2APIC off and crashes. Ours says KVM in
   CPUID and offers none of KVM's features.
+* **On an Intel CPU, `IA32_MISC_ENABLE` must be readable.** Linux reads it before it can handle an exception, so a
+  refused read ends the guest without a word. AMD CPUs do not have it, and Linux does not ask there.
 * In at least two of four such runs Linux rejected the APIC timer after checking it
   ("disabled due to verification failure") and went on without. QEMU's emulated clock may be the cause. Our APIC
   offers only the TSC deadline mode, which needs no such check.
