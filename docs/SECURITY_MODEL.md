@@ -4,12 +4,67 @@ This document is not about *which techniques* we use, but about *which guarantee
 give. Every invariant has an ID. Every implementation must satisfy them, and every invariant shall have
 automated tests (see [TESTING.md](TESTING.md)). The threat model is stated in [THREAT\_MODEL.md](THREAT_MODEL.md).
 
-**Status (`main`, toward 0.5):** programs, drivers and services run in user mode with capabilities,
-and I1–I6 and I8 are tested for what exists (capability, IPC and syscall self-tests, [TESTING.md](TESTING.md)).
-They do not hold for the system as a whole yet: the shell still runs in the kernel, and I7 needs IOMMU
-isolation that does not exist (every machine is Basic, see below). D1–D4 apply to the TFS library's
-design and tests, but the running system writes unencrypted TFS until 0.6. The K-invariants apply as
-the table below says.
+**Status (`main`, toward 0.5):** programs, drivers, services and the shell run in user mode with
+capabilities, and I1–I6 and I8 are tested for what exists (capability, IPC and syscall self-tests,
+[TESTING.md](TESTING.md)). They do not hold for the system as a whole: I6 has a known gap on Intel CPUs open to
+Meltdown ([DOS-247](https://github.com/PsychoTed/Toren-OS/issues/756)), and I7 needs IOMMU isolation that does not
+exist (every machine is Basic, see below). D1 and D2 hold for a disk installed as encrypted. The K-invariants
+apply as the table below says. What this gives the user today is listed in the next section.
+
+## Protections: what exists today
+
+Checked against the code on 2026-12-22 (`main` at dac56b5). A row changes in the same pull request as the code it describes.
+
+* **Works**: in the ordinary system, with the limits named in the row.
+* **Partly**: some of it is there, and the row says what is missing.
+* **Planned**: not in the running system. A design or a tested library is not a protection yet.
+
+### Between programs
+
+|Protection|State|What it does, and its limits|
+|-|-|-|
+|No access by default (capabilities)|Works|A program starts with only the capabilities it is given, and each can be made smaller, passed on or revoked ([CAPABILITIES.md](CAPABILITIES.md)). The shell itself is trusted with all files and with starting programs.|
+|Sandboxed desktop apps|Partly|An app gets a window, its settings to read and a private data folder, nothing else unless its manifest asks. It cannot list files or see other windows. The manifests come only from the system image: other people's apps cannot be installed yet ([ADR-0036](adr/0036-app-manifests-and-the-apps-menu.md)), and the full policy is a proposal ([ADR-0027](adr/0027-app-sandboxing-policy.md)).|
+|The file dialog is the permission (powerbox)|Works|A system program shows the dialog, and the app gets the chosen file or folder and nothing around it. The Permissions page lists and removes grants ([ADR-0037](adr/0037-powerbox-file-open-and-save.md)). Removing a grant does not take back what was already read.|
+|Linux programs in ring 3|Partly|Translation runs inside the program's own process, without a Linux kernel. The program gets the folder `/linux`, its terminal, and no more rights than a native program. Only static x86-64 programs with one process so far ([COMPATIBILITY.md](COMPATIBILITY.md#on-toren)).|
+|Scripts (Rhai)|Works|A script runs in a process of its own with no access to files or devices, and with limits on time, memory and depth ([ADR-0040](adr/0040-rhai-script-runner.md)). One size limit can be passed, the process's memory limit still holds ([#617](https://github.com/PsychoTed/Toren-OS/issues/617)).|
+|Images and theme files read in isolation|Partly|Each is parsed in a process that has only its input and output. The image decoder is not fuzzed yet ([#638](https://github.com/PsychoTed/Toren-OS/issues/638)). See "Parsing untrusted data" below.|
+
+### What the user can trust on the screen
+
+|Protection|State|What it does, and its limits|
+|-|-|-|
+|Window frame drawn by the system|Partly|The compositor draws the border and title bar outside the app's pixels, so an app can neither draw nor hide them. System dialogs carry the word "System" there, and themes cannot change that ([ADR-0024](adr/0024-window-decorations.md), [ADR-0043](adr/0043-themes-change-looks-never-trust.md)). An app can still paint a copy *inside* its window: only the outer edge counts. The border does not show an app's sandbox or volume yet.|
+|Full-screen notice|Partly|Shown for three seconds, and an app cannot cover it. It cannot be called back yet, and does not name the app ([#644](https://github.com/PsychoTed/Toren-OS/issues/644)).|
+|Secure attention key|Works|Ctrl+Alt+Del or Super+Esc always opens the system's own view, and no app receives the keys ([ADR-0025](adr/0025-secure-attention-key-and-display-path.md)). It protects against apps, not against a compromised compositor, input driver or kernel.|
+|Late clicks on system dialogs|Works|A system dialog ignores clicks and keys until it has been in front for half a second, so an app cannot trick a double click into it.|
+
+### Memory and the kernel
+
+|Protection|State|What it does, and its limits|
+|-|-|-|
+|Drivers and file systems outside the kernel|Partly|USB, disk, touchpad, partition and file system code run as ordinary processes, and the kernel loads no modules. If one crashes, the kernel goes on, and what it served is gone. The PS/2 keyboard is still in the kernel, and without IOMMU use a driver that does DMA is trusted.|
+|Never writable and executable (W^X)|Works|For the kernel and for programs, also through other mappings of the same kernel page. Pointer tables become read-only after start.|
+|Random memory layout (KASLR, ASLR)|Works|The kernel gets a new address at each boot, about 19 bits. A program's code, stack and own mappings get new ones at each start, about 31–34 bits. Programs linked at a fixed address keep it, which includes many static Linux programs.|
+|The kernel cannot run or read program memory by mistake (SMEP, SMAP, UMIP)|Works|Where the CPU has them. The bits are pinned and checked. `security` shows the state.|
+|Guard pages, zeroed memory, overflow checks|Works|Below stacks and before the heap, for every new owner, and in release builds.|
+|Barriers against CPU leaks|Partly|IBPB between programs and buffer clearing (`VERW`) on affected CPUs. **Missing: page table isolation.** On Intel CPUs open to Meltdown a program can in principle read all memory ([DOS-247](https://github.com/PsychoTed/Toren-OS/issues/756)). Attacks between two threads of the same core are not covered.|
+|Device isolation (IOMMU)|Planned|The tables are found, nothing is enforced.|
+|Drivers from Linux in a virtual machine|Planned|The guest boots in a test build. The code is left out of the ordinary kernel ([DRIVER_VM.md](DRIVER_VM.md)). This is something else than running Linux programs, which needs no virtual machine.|
+
+### Data and cryptography
+
+|Protection|State|What it does, and its limits|
+|-|-|-|
+|Encrypted disk|Works|AES-256-GCM-SIV, which also detects changed blocks. The installer suggests it, and unencrypted is a choice after a warning. It protects a computer that is off: keys stay in RAM while it runs, and there is no lock screen yet. The start partition is not encrypted ([CRYPTO.md](CRYPTO.md), [INSTALLER.md](INSTALLER.md)).|
+|Password and 24-word recovery key|Works|Argon2id makes guessing the password slow. The recovery key is 256 random bits, and there is no back door: lose both and the data is gone.|
+|Read the disk without Toren|Works|[`tfs-recovery`](../tfs-recovery/README.md) reads it on Linux, Windows and macOS. A real disk has been tried on Linux only ([#650](https://github.com/PsychoTed/Toren-OS/issues/650)).|
+|Post-quantum: stored data|Works|The disk encryption uses only symmetric keys and hashes, with 256-bit keys. No known quantum attack breaks those, and there is no RSA or elliptic curve in it.|
+|Post-quantum: signatures and network|Planned|SLH-DSA with ML-DSA for signatures, ML-KEM with X25519 for connections ([ADR-0009](adr/0009-post-quantum-cryptography.md)). No code yet.|
+|Random numbers|Works|ChaCha20, seeded from the CPU's generator and timing. Without a hardware source, no keys are made.|
+|Snapshots to roll back to|Planned|Built and tested in the TFS library. No command or schedule in Toren uses them yet.|
+|Disks left alone|Works|On real computers, a disk without Toren is only read in a normal boot (a blank virtio disk in a virtual machine is formatted). Two things write to one: the installer, after a code shown on the screen is typed, and the shell's `foreign put`, `mkdir` and `rm`.|
+|Verified boot, signed updates|Planned|For 0.8 ([BOOT.md](BOOT.md)). Until then, someone with the computer in hand can replace the kernel, and Secure Boot must be off.|
 
 ## No security marketing
 
@@ -36,7 +91,7 @@ the preconditions stand alongside them.
 |ID|Invariant|Status|
 |-|-|-|
 |K1|No page is simultaneously writable and executable in the kernel's address space (virtual W^X), and no executable physical page in the kernel is writable via any alias, e.g. HHDM (physical W^X, ADR-0015).|✅ checked by `audit()` and `selftest` (physical W^X since the fix after 0.2)|
-|K2|No loadable modules in ring 0. All code in ring 0 is part of the signed kernel image.|✅ (there is no module loader)|
+|K2|No loadable modules in ring 0. All code in ring 0 is part of the signed kernel image.|partially: there is no module loader, but the image is not signed yet (0.8)|
 |K3|Memory is zeroed before being handed out to a new owner.|✅ for pages and heap|
 |K4|The kernel never reads or executes user memory by mistake (SMEP/SMAP on x86, PAN/PXN on ARM).|partially: on if the CPU supports it|
 |K5|`unsafe` exists only in modules that are listed and audited (see TESTING.md).|plan|
@@ -161,7 +216,7 @@ through the typed service interface and serialize a new private snapshot.
 
 ## What the model does not cover
 
-* Side channels in the CPU (Spectre, etc.). Known mitigations are used, but no guarantee is given.
+* Side channels in the CPU (Spectre, etc.). Some known mitigations are used (see "Protections" above for what is missing), and no guarantee is given.
 * Physical lab attacks (cooling of memory, bus sniffing, fault injection).
 * Firmware and closed firmware in devices.
 * Users who voluntarily give away their recovery key or approve malicious programs.
