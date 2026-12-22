@@ -12,12 +12,15 @@ use toren_settings::{
     reader::{self, Candidate},
 };
 
+pub use toren_settings::reader::Rejection;
+
 const LIMIT_NS: u64 = 2_000_000_000;
 pub const MAX_BYTES: usize = 65536;
 const WINDOW: u64 = 0x5000_0000;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ImportFailed {
+    Rejected(Rejection),
     Invalid,
     Timeout,
     Child(ExitStatus),
@@ -32,6 +35,9 @@ impl From<Error> for ImportFailed {
 /// Run only the installed theme reader. Return an independently validated
 /// candidate. The caller retains the ID and decides whether to persist it.
 ///
+/// This blocks for up to two seconds. Run on a dedicated import worker,
+/// never on the compositor main loop. Return only the typed outcome to the UI.
+///
 /// # Safety
 /// Reserve 64 KiB starting at 0x50000000 for this call, with no concurrent
 /// mappings or accesses. Use only the system launcher and spawner.
@@ -41,8 +47,11 @@ pub unsafe fn read(
     id: ThemeId,
     bytes: &[u8],
 ) -> Result<Candidate, ImportFailed> {
-    if !(1..=MAX_BYTES).contains(&bytes.len()) {
-        return Err(ImportFailed::Invalid);
+    if bytes.is_empty() {
+        return Err(ImportFailed::Rejected(Rejection::Syntax));
+    }
+    if bytes.len() > MAX_BYTES {
+        return Err(ImportFailed::Rejected(Rejection::FileTooLarge));
     }
     let end = clock_get()?
         .checked_add(LIMIT_NS)
@@ -103,7 +112,14 @@ pub unsafe fn read(
         }
         match process_status(h)? {
             Some(ExitStatus::Exited(0)) => break,
-            Some(status) => return Err(ImportFailed::Child(status)),
+            Some(status) => {
+                if let ExitStatus::Exited(code) = status
+                    && let Some(reason) = Rejection::from_exit(code)
+                {
+                    return Err(ImportFailed::Rejected(reason));
+                }
+                return Err(ImportFailed::Child(status));
+            }
             None => match notify.wait(Deadline::At(end)) {
                 Err(Error::TimedOut) => {
                     let _ = process_kill(h);

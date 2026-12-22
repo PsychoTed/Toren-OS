@@ -2,6 +2,7 @@
 /build
 /vendor
 /tfs/target
+/linux/target
 
 /gui/target
 /gui/linux/target

@@ -56,14 +56,43 @@ case-sensitive filenames (hence volumes with Linux policy, see TFS.md).
 
 ### Milestones
 
-1. A small **statically linked** Linux program (e.g. a "hello world" built with musl) runs without knowing
-that it is running on Toren OS.
-2. BusyBox (static) with shell and file tools.
-3. Dynamically linked programs (ld.so, glibc).
-4. Programs with threads and networking.
-5. Graphical programs (the Wayland protocol against our window system). Far off.
+The translation is the library [`linux/`](../linux/README.md)
+([ADR-0042](adr/0042-linux-personality-library-and-process.md)). Each milestone is first reached on
+the library's test host, which runs real Linux programs on an ordinary Linux machine, and then on
+Toren when the kernel has what it needs.
+
+| # | Milestone | Library | On Toren |
+|---|---|---|---|
+| 1 | A static program (musl): output, input, heap, time | done | needs kernel items 1–4 |
+| 2 | File tools in one process: BusyBox `cat`, `ls`, `grep` | next | needs a host for files over TFS |
+| 3 | Signals with handlers, pipes | | kernel item 5 |
+| 4 | Several processes: `fork`, `execve`, `wait4`; the BusyBox shell | | kernel items 6 and 7 |
+| 5 | Dynamically linked programs (`ld.so`, glibc) | | kernel item 8 |
+| 6 | Threads | | kernel item 7 |
+| 7 | Network | | after 0.9 (ADR-0032) |
+| 8 | Graphical programs (the Wayland protocol against our window system) | | far off |
 
 Not web browsers, Steam or graphics first.
+
+### What the kernel needs, in order
+
+None of these is only for Linux; [API.md](API.md) lists most of them for native programs too.
+
+1. **Floating point and SSE in user mode**, with the state saved per thread (XSAVE; saved eagerly
+   because of CVE-2018-3665). Every x86-64 Linux program needs it. Native programs get hardware
+   floating point as well, which today is done in software.
+2. **User-space ASLR** ([#637](https://github.com/PsychoTed/Toren-OS/issues/637)), then a **second image**
+   in one process, with personality 1. The range below 4 GiB stays free for fixed-address programs.
+3. **System calls of a Linux process delivered to its runtime** (ADR-0017 requirement 2, only this
+   part of it), and the return from there with all registers checked.
+4. **`mem_protect`**: change mapped pages between no access, read and write. Today memory can only be
+   mapped and unmapped. Later `mem_reserve` (ADR-0039) for programs that reserve much more than they use.
+5. **Faults delivered to the runtime** (the rest of requirement 2), which signals such as `SIGSEGV`
+   are made of.
+6. **Copy-on-write clones** of memory (requirement 5) for `fork`.
+7. **Wait on an address** (requirement 3) for `futex`, and more than 16 threads per process.
+8. **Executable mappings from a file** behind a capability, for `ld.so`.
+9. **The time page** (requirement 4). Speed only.
 
 ## Windows (Wine)
 
@@ -80,5 +109,7 @@ emulator.
 
 * ~~Should the Linux layer reside in a dedicated service or as a library in each program?~~ Answered in
 ADR-0017: runtime in the process on the hot path, shared services for shared state.
-* Which Linux ABI version are we targeting (kernel version that `uname` reports)?
+* ~~Which Linux ABI version are we targeting (kernel version that `uname` reports)?~~ 5.15, see ADR-0042.
+* Where a Linux program's files are: which directories it sees, and which file kinds TFS must store
+  (symbolic links, owners, modes). Decided with milestone 2.
 

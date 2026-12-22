@@ -89,6 +89,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends dosfstools exfatprogs
+      - name: Keep the blocking reader out of the compositor
+        run: |
+          deps=$(cargo tree --locked --manifest-path user/Cargo.toml -p gui-control-server --all-features --target x86_64-unknown-none --edges normal --prefix none)
+          if grep -q '^theme-reader ' <<< "$deps"; then
+            echo 'The blocking theme reader must run outside the compositor.'
+            exit 1
+          fi
       - name: Host tests
         env:
           PROPTEST_CASES: "2048"

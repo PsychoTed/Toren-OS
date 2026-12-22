@@ -329,8 +329,10 @@ For the isolated reader, build the ISO with
 `USER_FEATURES=shell/test-theme-reader,theme-reader/test-reader` and run
 `user/check-gui-control.py` with `--test-settings reader --settings-disk`
 and a fresh 64 MiB disk. The shell checks the settings revision across a
-panic and a timeout after valid output, a forged height, invalid contrast,
-the size boundary and a successful read. Fault injection is test-only.
+panic and a timeout after valid output, a forged height and a successful read.
+It checks distinct rejection reasons for syntax, contrast, reserved colours,
+oversized files, long strings and overflowing integers. A representable
+panel height outside 24–64 still clamps. Fault injection is test-only.
 
 **Fuzzing** (`tfs/fuzz/`, cargo-fuzz and libFuzzer, requires nightly). A separate package with its own
 lockfile, so that the library itself only needs stable Rust. Nine targets:
@@ -835,6 +837,16 @@ not updated on move. Every bug fails at least one test. The fuzz target `dir_ops
 after each operation that the tree is consistent (each directory reached once, parents and `nlink`
 match), that a rejected operation changed nothing and that remounting after running out of space yields
 the latest committed transaction.
+
+## The Linux personality library (`linux/`)
+
+Host tests on x86-64 Linux, in their own CI workflow (`linux`). `tests/programs.rs` compiles small programs
+against musl, runs each one natively and through the library, and requires the same output and the same
+exit status or signal. The library's run is a traced process whose system calls never reach Linux and
+whose memory the library builds from nothing (ADR-0042). `edges` prints the answers to about a hundred
+odd or invalid calls, so every error number is compared with Linux. Property tests keep the library's map
+of the address space equal to what the host really mapped, over random sequences of `mmap`, `munmap`,
+`mprotect`, `mremap` and `brk`.
 
 ## Unsafe audit (K5)
 
