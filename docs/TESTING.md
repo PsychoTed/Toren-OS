@@ -315,6 +315,12 @@ The format (`tfs/tests/format.rs`, see [TFS_FORMAT.md](TFS_FORMAT.md)):
 - **Randomized inputs** (proptest): randomized bytes and randomized modifications *behind a valid checksum*
   must never panic, and everything accepted re-encodes to the exact same bytes.
 
+**Theme snapshots.** In `user/settings-server/fuzz`, run
+`cargo +nightly fuzz run theme seeds -- -max_total_time=60 -max_len=65537`.
+The user workflow mutates a complete theme and a numeric boundary case.
+Every accepted input must retain the same settings after export and reparse.
+The extra byte above 64 KiB exercises length rejection.
+
 **Fuzzing** (`tfs/fuzz/`, cargo-fuzz and libFuzzer, requires nightly). A separate package with its own
 lockfile, so that the library itself only needs stable Rust. Nine targets:
 

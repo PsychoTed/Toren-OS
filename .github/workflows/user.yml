@@ -38,6 +38,31 @@ permissions:
   contents: read
 
 jobs:
+  theme-fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: user/settings-server/fuzz
+    env:
+      NIGHTLY: nightly-2026-12-08
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install fuzzing tools
+        run: |
+          rustup toolchain install "$NIGHTLY" --profile minimal
+          cargo install cargo-fuzz --version 0.13.2 --locked
+      - name: Check and fuzz private theme snapshots
+        run: |
+          cargo fmt --check
+          cargo fetch --locked
+          cargo +"$NIGHTLY" fuzz run theme seeds -- -max_total_time=60 -max_len=65537 -rss_limit_mb=2048
+      - uses: actions/upload-artifact@v6
+        if: failure()
+        with:
+          name: theme-fuzz-failures
+          path: user/settings-server/fuzz/artifacts/
+
   user:
     runs-on: ubuntu-24.04
     # 13.5 minutes on main before ADR-0040; the Rhai engine (one codegen unit) builds in the

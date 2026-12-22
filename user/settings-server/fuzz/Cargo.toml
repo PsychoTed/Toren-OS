@@ -1,0 +1,25 @@
+[package]
+name = "theme-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+toren-settings = { path = "../../toren-settings" }
+
+[workspace]
+
+[[bin]]
+name = "theme"
+path = "fuzz_targets/theme.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+overflow-checks = true

@@ -1,0 +1,5 @@
+[theme]
+id="sample"
+base="toren-day"
+[shape]
+panel_height=-9223372036854775808
