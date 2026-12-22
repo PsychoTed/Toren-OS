@@ -96,7 +96,7 @@ pub struct Entry {
 }
 
 /// The host's name for an open file: what `open` makes, and what descriptors share after `dup` and
-/// `fork`. It has a position and some flags, and does not know which file it is for.
+/// `fork`. No other open file ever gets the same. It has a position and some flags, and does not know which file it is for.
 pub type OpenFile = u64;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -219,6 +219,20 @@ pub struct PipeState {
     /// Whether any program still holds that end.
     pub readers: bool,
     pub writers: bool,
+    /// Counts what matters to a reader: every write, and the end of the last writer.
+    pub reader_changes: u64,
+    /// Counts what matters to a writer: every read, and the end of the last reader.
+    pub writer_changes: u64,
+}
+
+/// The host's name for a counter, which `eventfd` makes.
+pub type Counter = u64;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CounterState {
+    pub value: u64,
+    /// Counts every change of the value.
+    pub changes: u64,
 }
 
 /// Pipes. Several programs can hold the ends of one, so nothing here waits.
@@ -234,6 +248,21 @@ pub trait Pipes {
     fn hold(&mut self, pipe: Pipe, end: End);
     /// The pipe is gone when nobody holds any end.
     fn release(&mut self, pipe: Pipe, end: End);
+    /// Copy what is in the pipe and leave it there.
+    fn peek(&mut self, pipe: Pipe, buf: &mut [u8]) -> usize;
+    /// From now on it is as if nobody held this end, although some still do and release it later. A
+    /// reader still gets what was in the pipe, and then 0.
+    fn shut(&mut self, pipe: Pipe, end: End);
+
+    /// A new counter, held once.
+    fn create_counter(&mut self, value: u64) -> Result<Counter, HostError>;
+    fn counter(&mut self, counter: Counter) -> CounterState;
+    /// False, and nothing changes, if the sum would be `u64::MAX` or more.
+    fn add(&mut self, counter: Counter, value: u64) -> bool;
+    /// Take everything, or `one`. `None` if the value is 0.
+    fn take(&mut self, counter: Counter, one: bool) -> Option<u64>;
+    fn hold_counter(&mut self, counter: Counter);
+    fn release_counter(&mut self, counter: Counter);
 }
 
 /// Which programs a signal goes to.
@@ -300,6 +329,10 @@ pub enum Source {
     PipeReadable(Pipe),
     /// There is room for `PIPE_BUF` bytes, or nobody reads any more.
     PipeWritable(Pipe),
+    /// [`PipeState::reader_changes`] or `writer_changes`, for this end, is not this number any more.
+    PipeChanged(Pipe, End, u64),
+    /// [`CounterState::changes`] is not this number any more.
+    CounterChanged(Counter, u64),
     /// [`Processes::reap`] has an answer.
     Child(Children),
     /// [`Files::lock`] has nothing in its way.

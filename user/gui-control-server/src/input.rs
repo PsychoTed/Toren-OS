@@ -146,18 +146,19 @@ impl Keyboard {
     }
 }
 
-/// Read one batch for this pass. A nonempty read needs another pass,
+/// Read one batch for this pass and report each update with the time (ns
+/// since boot) the kernel stamped on its event. A nonempty read needs another pass,
 /// including a final empty read to complete overflow recovery.
 pub fn drain_batch(
     keyboard: &mut Keyboard,
     read: impl FnOnce(&mut [[u8; 16]; INPUT_BATCH]) -> Result<usize, Error>,
-    mut report: impl FnMut(Update) -> Result<(), Error>,
+    mut report: impl FnMut(Update, u64) -> Result<(), Error>,
 ) -> Result<bool, Error> {
     let mut events = [[0; 16]; INPUT_BATCH];
     let count = read(&mut events)?;
     if count == 0 {
         if keyboard.drained() {
-            report(Update::Resynchronized)?;
+            report(Update::Resynchronized, 0)?;
         }
         return Ok(false);
     }
@@ -165,6 +166,7 @@ pub fn drain_batch(
         #[cfg(feature = "test-trace")]
         trace_pointer(event);
         let update = keyboard.update(event);
+        let time = event_time(event);
         if matches!(update, Update::SecureAttention(_)) {
             // Release keys already delivered to the client before switching
             // to the trusted view. The trigger never entered this bitmap.
@@ -175,17 +177,24 @@ pub fn drain_batch(
                 while bits != 0 {
                     let index = word * 64 + bits.trailing_zeros() as usize;
                     let scancode = ((index & SCANCODE_MASK) | ((index & 128) << 1)) as u16;
-                    report(Update::KeyChanged(KeyEvent {
+                    let released = KeyEvent {
                         scancode,
                         pressed: false,
-                    }))?;
+                    };
+                    report(Update::KeyChanged(released), time)?;
                     bits &= bits - 1;
                 }
             }
         }
-        report(update)?;
+        report(update, time)?;
     }
     Ok(true)
+}
+
+/// The event's `time_ms` on the scale of `clock_get`.
+fn event_time(event: &[u8; 16]) -> u64 {
+    let [.., a, b, c, d, e, f, g, h] = *event;
+    u64::from_le_bytes([a, b, c, d, e, f, g, h]).saturating_mul(1_000_000)
 }
 
 #[cfg(feature = "test-trace")]
@@ -304,7 +313,7 @@ mod tests {
                 out[..events.len()].copy_from_slice(&events);
                 Ok(events.len())
             },
-            |update| {
+            |update, _| {
                 match update {
                     Update::KeyChanged(key) => {
                         forwarded.push((key.scancode, key.pressed));
@@ -372,7 +381,7 @@ mod tests {
                             }
                             Ok(count)
                         },
-                        |update| {
+                        |update, _| {
                             if update == Update::Resynchronized {
                                 assert_eq!(queued.get(), 0);
                                 recovered = true;

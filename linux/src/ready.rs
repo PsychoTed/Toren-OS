@@ -1,0 +1,553 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Waiting for descriptors: `poll`, `select` and `epoll`.
+//!
+//! The host counts the changes of everything that can become ready. A wait looks at all descriptors,
+//! remembers the counts, and looks again when one of them is not the same any more. The counts also tell
+//! what is new since an `epoll` with `EPOLLET` last reported a descriptor.
+
+use crate::calls::{Reply, int};
+use crate::files::{Object, Open};
+use crate::layout;
+use crate::{End, Errno, Host, OpenFile, Pipes, Process, Source};
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+use linux_raw_sys::general as raw;
+
+const PIPE_BUF: usize = raw::PIPE_BUF as usize;
+const POLLFD: usize = 8;
+const NS_PER_MS: u64 = 1_000_000;
+/// `struct epoll_event` has no padding on x86-64.
+const EVENT: usize = 12;
+/// More than anybody asks for; Linux allows more.
+const MAX_EVENTS: u32 = 1 << 20;
+
+/// There is something to read. `epoll` uses the same numbers as `poll`.
+const INPUT: u32 = raw::POLLIN | raw::POLLRDNORM;
+const OUTPUT: u32 = raw::POLLOUT | raw::POLLWRNORM;
+/// Reported even if the program did not ask.
+const ALWAYS: u32 = raw::POLLERR | raw::POLLHUP;
+/// Not events, but how `epoll` reports them.
+const OPTIONS: u32 = raw::EPOLLET | raw::EPOLLONESHOT | raw::EPOLLWAKEUP | raw::EPOLLEXCLUSIVE;
+
+/// What an `epoll` descriptor watches: by descriptor, and the open file that it stood for then.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Epoll {
+    watched: BTreeMap<Watched, Interest>,
+    /// The last one that was reported. The others get their turn before it.
+    last: Option<Watched>,
+}
+
+type Watched = (u32, OpenFile);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Interest {
+    events: u32,
+    data: [u8; 8],
+    /// The counts at the last report, with `EPOLLET`.
+    reported: Option<[u64; 2]>,
+}
+
+/// Something to report from an `epoll`.
+struct Event {
+    key: Watched,
+    ready: u32,
+    data: [u8; 8],
+    changes: [u64; 2],
+}
+
+/// The state of one descriptor.
+struct State {
+    ready: u32,
+    /// How often its input and its output changed.
+    changes: [u64; 2],
+    /// Changes with these. Empty for what is always ready.
+    sources: Vec<Source>,
+}
+
+impl State {
+    fn always(ready: u32) -> State {
+        State {
+            ready,
+            changes: [0; 2],
+            sources: Vec::new(),
+        }
+    }
+}
+
+fn when(ready: bool, events: u32) -> u32 {
+    if ready { events } else { 0 }
+}
+
+impl Process {
+    fn state_of(&self, host: &mut impl Host, open: &Open) -> State {
+        let mut input = |pipe| {
+            let state = host.pipes().state(pipe);
+            let source = Source::PipeChanged(pipe, End::Read, state.reader_changes);
+            (state, source)
+        };
+        match &open.object {
+            Object::Console { input: true, .. } => {
+                let ready = host.is_ready(Source::ConsoleInput);
+                State {
+                    ready: when(ready, INPUT) | when(open.writable(), OUTPUT),
+                    changes: [0; 2],
+                    // It has no count. A wait for something else must not end with it again and again.
+                    sources: if ready {
+                        Vec::new()
+                    } else {
+                        alloc::vec![Source::ConsoleInput]
+                    },
+                }
+            }
+            Object::Console { .. } => State::always(OUTPUT),
+            Object::Pipe(pipe, End::Read) => {
+                let (state, source) = input(*pipe);
+                State {
+                    ready: when(state.bytes > 0, INPUT) | when(!state.writers, raw::POLLHUP),
+                    changes: [state.reader_changes, 0],
+                    sources: alloc::vec![source],
+                }
+            }
+            Object::Pipe(pipe, End::Write) => {
+                let state = host.pipes().state(*pipe);
+                State {
+                    ready: when(state.room >= PIPE_BUF, OUTPUT)
+                        | when(!state.readers, raw::POLLERR),
+                    changes: [0, state.writer_changes],
+                    sources: alloc::vec![Source::PipeChanged(
+                        *pipe,
+                        End::Write,
+                        state.writer_changes
+                    )],
+                }
+            }
+            Object::Socket(socket) => {
+                let (from, source) = input(socket.receive);
+                let to = host.pipes().state(socket.send);
+                let no_input = !from.writers || !from.readers;
+                let no_output = !to.writers || !to.readers;
+                State {
+                    ready: when(from.bytes > 0 || no_input, INPUT)
+                        | when(no_input, raw::POLLRDHUP)
+                        | when(no_input && no_output, raw::POLLHUP)
+                        | when(to.room >= PIPE_BUF || no_output, OUTPUT),
+                    changes: [from.reader_changes, to.writer_changes],
+                    sources: alloc::vec![
+                        source,
+                        Source::PipeChanged(socket.send, End::Write, to.writer_changes),
+                    ],
+                }
+            }
+            Object::Counter { counter, .. } => {
+                let state = host.pipes().counter(*counter);
+                // The largest value is one below what `read` could not give.
+                State {
+                    ready: when(state.value > 0, raw::POLLIN)
+                        | when(state.value < u64::MAX - 1, raw::POLLOUT),
+                    changes: [state.changes; 2],
+                    sources: alloc::vec![Source::CounterChanged(*counter, state.changes)],
+                }
+            }
+            Object::Epoll(epoll) => {
+                let mut sources = Vec::new();
+                let found = !self.events(host, epoll, 1, &mut sources).is_empty();
+                State {
+                    ready: when(found, INPUT),
+                    changes: [0; 2],
+                    sources,
+                }
+            }
+            Object::Device(_) | Object::File(_) | Object::Folder(_) => {
+                State::always(INPUT | OUTPUT)
+            }
+        }
+    }
+
+    pub(crate) fn poll_milliseconds(
+        &mut self,
+        host: &mut impl Host,
+        fds: u64,
+        count: u64,
+        timeout: u64,
+    ) -> Reply {
+        let deadline = self.deadline(host, milliseconds(timeout));
+        self.poll(host, fds, count, deadline)
+    }
+
+    pub(crate) fn ppoll(
+        &mut self,
+        host: &mut impl Host,
+        fds: u64,
+        count: u64,
+        timeout: u64,
+        [mask, mask_size]: [u64; 2],
+    ) -> Reply {
+        let wait = self.duration(host, timeout)?;
+        if mask != 0 {
+            self.wait_with_mask(host, mask, mask_size)?;
+        }
+        let deadline = self.deadline(host, wait);
+        self.poll(host, fds, count, deadline)
+    }
+
+    fn poll(&mut self, host: &mut impl Host, fds: u64, count: u64, deadline: u64) -> Reply {
+        if count > self.open_files() as u64 {
+            return Err(Errno::EINVAL);
+        }
+        let mut table = alloc::vec![0; (count as usize).saturating_mul(POLLFD)];
+        self.memory.read(host, fds, &mut table)?;
+        let ready = loop {
+            let mut sources = Vec::new();
+            let ready = self.poll_once(host, &mut table, &mut sources);
+            if ready != 0 || !self.wait(host, &sources, deadline)? {
+                break ready;
+            }
+        };
+        self.memory.write(host, fds, &table)?;
+        Ok(ready)
+    }
+
+    /// Fill in `revents` and count the entries that have any.
+    fn poll_once(&self, host: &mut impl Host, table: &mut [u8], sources: &mut Vec<Source>) -> u64 {
+        let mut ready = 0u64;
+        for entry in table.as_chunks_mut::<POLLFD>().0 {
+            let [a, b, c, d, events, events_high, result, result_high] = entry;
+            let fd = u32::from_le_bytes([*a, *b, *c, *d]);
+            let wanted = u32::from(u16::from_le_bytes([*events, *events_high])) | ALWAYS;
+            let revents = match self.files.get(fd.into()) {
+                // A negative descriptor is skipped.
+                Err(_) if (fd as i32) < 0 => 0,
+                Err(_) => raw::POLLNVAL,
+                Ok(open) => {
+                    let state = self.state_of(host, open);
+                    sources.extend(state.sources);
+                    state.ready & wanted
+                }
+            };
+            [*result, *result_high] = (revents as u16).to_le_bytes();
+            ready = ready.saturating_add(u64::from(revents != 0));
+        }
+        ready
+    }
+
+    pub(crate) fn select(
+        &mut self,
+        host: &mut impl Host,
+        count: u64,
+        sets: [u64; 3],
+        timeout: u64,
+    ) -> Reply {
+        let wait = if timeout == 0 {
+            u64::MAX
+        } else {
+            let [seconds, micros] =
+                layout::words(&self.get::<16>(host, timeout)?).unwrap_or_default();
+            // More than a second of microseconds is allowed here.
+            let time = [
+                seconds.saturating_add(micros / 1_000_000),
+                (micros % 1_000_000).saturating_mul(1000),
+            ];
+            if (seconds as i64) < 0 || (micros as i64) < 0 {
+                return Err(Errno::EINVAL);
+            }
+            layout::parse_timespec(&layout::bytes::<2, 16>(time)).ok_or(Errno::EINVAL)?
+        };
+        let deadline = self.deadline(host, wait);
+        let result = self.select_until(host, count, sets, deadline);
+        if timeout != 0 && result != Err(Errno::WAIT) {
+            let left = deadline.saturating_sub(host.now(crate::Clock::Monotonic));
+            // As on Linux, a place that cannot be written does not matter.
+            let _ = self.memory.write(host, timeout, &layout::timeval(left));
+        }
+        result
+    }
+
+    pub(crate) fn pselect(
+        &mut self,
+        host: &mut impl Host,
+        count: u64,
+        sets: [u64; 3],
+        timeout: u64,
+        mask: u64,
+    ) -> Reply {
+        let wait = self.duration(host, timeout)?;
+        if mask != 0 {
+            let [set, size] = layout::words(&self.get::<16>(host, mask)?).unwrap_or_default();
+            if set != 0 {
+                self.wait_with_mask(host, set, size)?;
+            }
+        }
+        let deadline = self.deadline(host, wait);
+        let result = self.select_until(host, count, sets, deadline);
+        if timeout != 0 && result != Err(Errno::WAIT) {
+            let left = deadline.saturating_sub(host.now(crate::Clock::Monotonic));
+            let _ = self.memory.write(host, timeout, &layout::timespec(left));
+        }
+        result
+    }
+
+    /// `sets` are bit sets of descriptors: to read, to write, and with something exceptional.
+    fn select_until(
+        &mut self,
+        host: &mut impl Host,
+        count: u64,
+        sets: [u64; 3],
+        deadline: u64,
+    ) -> Reply {
+        let count = u32::try_from(int(count) as i32).map_err(|_| Errno::EINVAL)?;
+        // Linux does not look at numbers beyond those that can exist.
+        let count = u64::from(count).min(self.open_files() as u64);
+        let size = count.div_ceil(64).saturating_mul(8) as usize;
+        let events = [
+            INPUT | raw::POLLRDBAND | ALWAYS,
+            OUTPUT | raw::POLLWRBAND | raw::POLLERR,
+            raw::POLLPRI,
+        ];
+        let mut wanted = [(); 3].map(|()| alloc::vec![0u8; size]);
+        for (bits, addr) in wanted.iter_mut().zip(sets) {
+            if addr != 0 {
+                self.memory.read(host, addr, bits)?;
+            }
+        }
+        let (found, results) = loop {
+            let mut results = [(); 3].map(|()| alloc::vec![0u8; size]);
+            let (mut found, mut sources) = (0u64, Vec::new());
+            for fd in 0..count {
+                let (place, bit) = ((fd / 8) as usize, 1u8 << (fd % 8));
+                let is_set = |bits: &Vec<u8>| bits.get(place).is_some_and(|byte| byte & bit != 0);
+                if !wanted.iter().any(is_set) {
+                    continue;
+                }
+                let state = self.state_of(host, self.files.get(fd)?);
+                sources.extend(state.sources);
+                for ((bits, result), events) in wanted.iter().zip(&mut results).zip(events) {
+                    if is_set(bits) && state.ready & events != 0 {
+                        if let Some(byte) = result.get_mut(place) {
+                            *byte |= bit;
+                        }
+                        found = found.saturating_add(1);
+                    }
+                }
+            }
+            if found != 0 || !self.wait(host, &sources, deadline)? {
+                break (found, results);
+            }
+        };
+        for (bits, addr) in results.iter().zip(sets) {
+            self.put_optional(host, addr, bits)?;
+        }
+        Ok(found)
+    }
+
+    pub(crate) fn epoll_create(&mut self, host: &mut impl Host, flags: u64) -> Reply {
+        let flags = int(flags);
+        if flags & !raw::EPOLL_CLOEXEC != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let limit = self.open_files();
+        self.files.check_room(1, limit)?;
+        let open = Open::new(host, Object::Epoll(Epoll::default()), raw::O_RDWR);
+        self.files.open(open, limit, flags != 0)
+    }
+
+    fn epoll_mut(&mut self, fd: u64) -> Result<&mut Epoll, Errno> {
+        match &mut self.files.get_mut(fd)?.object {
+            Object::Epoll(epoll) => Ok(epoll),
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
+    pub(crate) fn epoll_ctl(
+        &mut self,
+        host: &mut impl Host,
+        epoll_fd: u64,
+        operation: u64,
+        fd: u64,
+        event: u64,
+    ) -> Reply {
+        let operation = int(operation);
+        let event = if operation == raw::EPOLL_CTL_DEL {
+            [0; EVENT]
+        } else {
+            self.get::<EVENT>(host, event)?
+        };
+        let epoll = self.files.get(epoll_fd)?.shared;
+        let open = self.files.get(fd)?;
+        let watched = (int(fd), open.shared);
+        match open.object {
+            // These are always ready.
+            Object::File(_) | Object::Folder(_) | Object::Device(_) => return Err(Errno::EPERM),
+            // Linux allows one inside another. No program in the tests does that.
+            Object::Epoll(_) => return Err(Errno::EINVAL),
+            _ => {}
+        }
+        let watching = &mut self.epoll_mut(epoll_fd)?.watched;
+        let [e0, e1, e2, e3, data @ ..] = event;
+        let interest = Interest {
+            events: u32::from_le_bytes([e0, e1, e2, e3]) | ALWAYS,
+            data,
+            reported: None,
+        };
+        let exclusive = interest.events & raw::EPOLLEXCLUSIVE != 0;
+        match (operation, watching.get(&watched)) {
+            (raw::EPOLL_CTL_ADD, None) => watching.insert(watched, interest),
+            (raw::EPOLL_CTL_ADD, Some(_)) => return Err(Errno::EEXIST),
+            (raw::EPOLL_CTL_MOD, _) if exclusive => return Err(Errno::EINVAL),
+            (raw::EPOLL_CTL_MOD, Some(old)) if old.events & raw::EPOLLEXCLUSIVE != 0 => {
+                return Err(Errno::EINVAL);
+            }
+            (raw::EPOLL_CTL_MOD, Some(_)) => watching.insert(watched, interest),
+            (raw::EPOLL_CTL_DEL, Some(_)) => watching.remove(&watched),
+            (raw::EPOLL_CTL_MOD | raw::EPOLL_CTL_DEL, None) => return Err(Errno::ENOENT),
+            _ => return Err(Errno::EINVAL),
+        };
+        // Another thread can be waiting with what was watched before.
+        self.look_again(epoll);
+        Ok(0)
+    }
+
+    /// Up to `count` descriptors to report, with their events. If there are none, `sources` has what to
+    /// wait for.
+    fn events(
+        &self,
+        host: &mut impl Host,
+        epoll: &Epoll,
+        count: usize,
+        sources: &mut Vec<Source>,
+    ) -> Vec<Event> {
+        let mut found = Vec::new();
+        // In turn, beginning after the last one.
+        let last = epoll.last.unwrap_or_default();
+        let after = epoll.watched.iter().filter(|(key, _)| **key > last);
+        let before = epoll.watched.iter().filter(|(key, _)| **key <= last);
+        for (key, interest) in after.chain(before) {
+            if found.len() == count {
+                break;
+            }
+            // Reported once, and not wanted again yet.
+            if interest.events & !OPTIONS == 0 {
+                continue;
+            }
+            let Some(open) = self.files.with_shared(key.0.into(), key.1) else {
+                continue;
+            };
+            let state = self.state_of(host, open);
+            let ready = state.ready & interest.events;
+            // Input from the console is not counted.
+            let counted = !matches!(open.object, Object::Console { input: true, .. });
+            let old = counted
+                && interest.events & raw::EPOLLET != 0
+                && interest
+                    .reported
+                    .is_some_and(|then| !is_news(interest.events, ready, then, state.changes));
+            if ready != 0 && !old {
+                found.push(Event {
+                    key: *key,
+                    ready,
+                    data: interest.data,
+                    changes: state.changes,
+                });
+            } else {
+                sources.extend(state.sources);
+            }
+        }
+        found
+    }
+
+    pub(crate) fn epoll_wait(
+        &mut self,
+        host: &mut impl Host,
+        fd: u64,
+        events: u64,
+        count: u64,
+        wait: u64,
+    ) -> Reply {
+        let count = u32::try_from(int(count) as i32)
+            .ok()
+            .filter(|count| (1..=MAX_EVENTS).contains(count))
+            .ok_or(Errno::EINVAL)?;
+        crate::memory::check_user(events, u64::from(count).saturating_mul(EVENT as u64))?;
+        let shared = self.files.get(fd)?.shared;
+        self.epoll_mut(fd)?;
+        let deadline = self.deadline(host, wait);
+        self.call().epoll = Some(shared);
+        loop {
+            let mut sources = Vec::new();
+            let Object::Epoll(epoll) = &self.files.get(fd)?.object else {
+                return Err(Errno::EINVAL);
+            };
+            let found = self.events(host, epoll, count as usize, &mut sources);
+            let mut done = 0u64;
+            for event in found {
+                let [r0, r1, r2, r3] = event.ready.to_le_bytes();
+                let [d0, d1, d2, d3, d4, d5, d6, d7] = event.data;
+                let bytes: [u8; EVENT] = [r0, r1, r2, r3, d0, d1, d2, d3, d4, d5, d6, d7];
+                let at = events.saturating_add(done.saturating_mul(EVENT as u64));
+                match self.memory.write(host, at, &bytes) {
+                    Err(e) if done == 0 => return Err(e),
+                    Err(_) => return Ok(done),
+                    Ok(()) => {}
+                }
+                done = done.saturating_add(1);
+                let epoll = self.epoll_mut(fd)?;
+                epoll.last = Some(event.key);
+                if let Some(interest) = epoll.watched.get_mut(&event.key) {
+                    interest.reported = Some(event.changes);
+                    if interest.events & raw::EPOLLONESHOT != 0 {
+                        interest.events &= OPTIONS;
+                    }
+                }
+            }
+            if done != 0 || !self.wait(host, &sources, deadline)? {
+                return Ok(done);
+            }
+        }
+    }
+
+    pub(crate) fn epoll_wait_milliseconds(
+        &mut self,
+        host: &mut impl Host,
+        [fd, events, count, timeout]: [u64; 4],
+        [mask, mask_size]: [u64; 2],
+    ) -> Reply {
+        if mask != 0 {
+            self.wait_with_mask(host, mask, mask_size)?;
+        }
+        self.epoll_wait(host, fd, events, count, milliseconds(timeout))
+    }
+
+    pub(crate) fn epoll_wait_time(
+        &mut self,
+        host: &mut impl Host,
+        [fd, events, count, timeout]: [u64; 4],
+        [mask, mask_size]: [u64; 2],
+    ) -> Reply {
+        let wait = self.duration(host, timeout)?;
+        if mask != 0 {
+            self.wait_with_mask(host, mask, mask_size)?;
+        }
+        self.epoll_wait(host, fd, events, count, wait)
+    }
+}
+
+impl Epoll {
+    /// The open file is gone.
+    pub fn forget(&mut self, shared: OpenFile) {
+        self.watched.retain(|(_, open), _| *open != shared);
+    }
+}
+
+/// If a change is one that the program wants to hear about. More room is not news for a program that only
+/// waits for input, but the end or an error always is.
+fn is_news(events: u32, ready: u32, then: [u64; 2], now: [u64; 2]) -> bool {
+    let always = ready & ALWAYS != 0;
+    let [input, output] = [0, 1].map(|side: usize| then.get(side) != now.get(side));
+    input && (always || events & (INPUT | raw::POLLRDHUP) != 0)
+        || output && (always || events & OUTPUT != 0)
+}
+
+/// A time limit as `poll` has it: negative for none.
+fn milliseconds(timeout: u64) -> u64 {
+    u64::try_from(int(timeout) as i32).map_or(u64::MAX, |ms| ms.saturating_mul(NS_PER_MS))
+}

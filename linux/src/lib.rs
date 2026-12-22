@@ -29,9 +29,11 @@ mod memory;
 mod paths;
 mod process;
 pub mod ram;
+mod ready;
 mod signal_calls;
 mod signal_frame;
 mod signals;
+mod sockets;
 mod stack;
 mod threads;
 
@@ -39,9 +41,9 @@ pub use elf::{ElfError, Image, Segment};
 pub use errno::Errno;
 pub use fork::Spawn;
 pub use host::{
-    Children, Clock, End, Entry, ExtendedState, Files, Host, HostError, Kind, Lock, LockOwner,
-    Metadata, Node, OpenFile, OpenState, Pipe, PipeState, Pipes, Processes, Protection, Source,
-    Status, Stream, Target,
+    Children, Clock, Counter, CounterState, End, Entry, ExtendedState, Files, Host, HostError,
+    Kind, Lock, LockOwner, Metadata, Node, OpenFile, OpenState, Pipe, PipeState, Pipes, Processes,
+    Protection, Source, Status, Stream, Target,
 };
 pub use memory::{AddressSpace, Range};
 pub use process::{Config, LoadError, Outcome, Process, Program, Registers, Start};

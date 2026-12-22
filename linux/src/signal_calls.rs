@@ -128,6 +128,7 @@ impl Process {
         }
         let call = self.call();
         call.sources = sources.into();
+        call.again = false;
         call.deadline = Some(deadline);
         Err(Errno::WAIT)
     }
@@ -140,7 +141,7 @@ impl Process {
         registers: &mut Registers,
         fault: Fault,
     ) -> Outcome {
-        if !self.select(thread) {
+        if !self.make_current(thread) {
             return Outcome::Wait;
         }
         self.thread.trap = [fault.trap.into(), fault.error.into(), fault.address];
@@ -161,7 +162,7 @@ impl Process {
         thread: u32,
         registers: &mut Registers,
     ) -> Outcome {
-        if !self.select(thread) {
+        if !self.make_current(thread) {
             return Outcome::Wait;
         }
         self.collect(host);

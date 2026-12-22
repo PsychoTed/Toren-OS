@@ -375,7 +375,7 @@ impl Process {
         thread: u32,
         registers: &mut Registers,
     ) -> Outcome {
-        if !self.select(thread) {
+        if !self.make_current(thread) {
             return Outcome::Wait;
         }
         // Linux looks at the lower half of the register only.
@@ -475,20 +475,34 @@ impl Process {
             | nr::__NR_flistxattr
             | nr::__NR_fremovexattr => self.attributes(host, a, Attributes::Open),
             nr::__NR_fadvise64 => self.fadvise(a, c, d),
-            // There is no network, and no other kind of sockets, yet.
-            nr::__NR_socket | nr::__NR_socketpair => Err(Errno::EAFNOSUPPORT),
+            // There is no network, and no way to name a socket, yet.
+            nr::__NR_socket => Err(Errno::EAFNOSUPPORT),
             nr::__NR_connect
             | nr::__NR_bind
             | nr::__NR_listen
             | nr::__NR_accept
-            | nr::__NR_accept4
-            | nr::__NR_shutdown
-            | nr::__NR_getsockname
-            | nr::__NR_getpeername
-            | nr::__NR_getsockopt
-            | nr::__NR_setsockopt
-            | nr::__NR_sendto
-            | nr::__NR_recvfrom => self.not_a_socket(a),
+            | nr::__NR_accept4 => self.unnamed_socket(a),
+            nr::__NR_socketpair => self.socket_pair(host, a, b, c, d),
+            nr::__NR_shutdown => self.shutdown(host, a, b),
+            nr::__NR_getsockname | nr::__NR_getpeername => self.socket_name(host, a, b, c),
+            nr::__NR_getsockopt => self.getsockopt(host, [a, b, c], d, e),
+            nr::__NR_setsockopt => self.setsockopt(host, [a, b, c], d, e),
+            nr::__NR_sendto => self.sendto(host, [a, b, c, d], e),
+            nr::__NR_recvfrom => self.recvfrom(host, [a, b, c, d], [e, f]),
+            nr::__NR_sendmsg => self.sendmsg(host, a, b, c),
+            nr::__NR_recvmsg => self.recvmsg(host, a, b, c),
+            nr::__NR_eventfd => self.eventfd(host, a, 0),
+            nr::__NR_eventfd2 => self.eventfd(host, a, b),
+
+            nr::__NR_select => self.select(host, a, [b, c, d], e),
+            nr::__NR_pselect6 => self.pselect(host, a, [b, c, d], e, f),
+            nr::__NR_epoll_create if a as i32 <= 0 => Err(Errno::EINVAL),
+            nr::__NR_epoll_create => self.epoll_create(host, 0),
+            nr::__NR_epoll_create1 => self.epoll_create(host, a),
+            nr::__NR_epoll_ctl => self.epoll_ctl(host, a, b, c, d),
+            nr::__NR_epoll_wait => self.epoll_wait_milliseconds(host, [a, b, c, d], [0; 2]),
+            nr::__NR_epoll_pwait => self.epoll_wait_milliseconds(host, [a, b, c, d], [e, f]),
+            nr::__NR_epoll_pwait2 => self.epoll_wait_time(host, [a, b, c, d], [e, f]),
             nr::__NR_statfs => self.statfs_path(host, a, b),
             nr::__NR_fstatfs => self
                 .files

@@ -10,8 +10,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use toren_linux::ram::{PipeTable, Tree};
 use toren_linux::{
-    Children, Detail, End, Entry, Files, HostError, Info, Kind, Lock, LockOwner, Metadata, Node,
-    OpenFile, OpenState, Pipe, PipeState, Pipes, Processes, Source, Status, Stream, Target,
+    Children, Counter, CounterState, Detail, End, Entry, Files, HostError, Info, Kind, Lock,
+    LockOwner, Metadata, Node, OpenFile, OpenState, Pipe, PipeState, Pipes, Processes, Source,
+    Status, Stream, Target,
 };
 
 /// The number of the first program.
@@ -351,6 +352,14 @@ impl Pipes for Shared {
         fn write(pipe: Pipe, data: &[u8]) -> Result<Option<usize>, HostError>;
         fn hold(pipe: Pipe, end: End);
         fn release(pipe: Pipe, end: End);
+        fn peek(pipe: Pipe, buf: &mut [u8]) -> usize;
+        fn shut(pipe: Pipe, end: End);
+        fn create_counter(value: u64) -> Result<Counter, HostError>;
+        fn counter(counter: Counter) -> CounterState;
+        fn add(counter: Counter, value: u64) -> bool;
+        fn take(counter: Counter, one: bool) -> Option<u64>;
+        fn hold_counter(counter: Counter);
+        fn release_counter(counter: Counter);
     }
 }
 

@@ -8,7 +8,7 @@ Rule: a milestone in [ROADMAP.md](ROADMAP.md) is complete when its tests exist a
 
 ## Status (`main`, 2026-12-17)
 
-- **`make test`** runs 91 QEMU cases (`CASES` in `tests/run.sh`), without graphics: BIOS and UEFI,
+- **`make test`** runs 92 QEMU cases (`CASES` in `tests/run.sh`), without graphics: BIOS and UEFI,
   1–20 cores, the self-test kernel with 75 self-tests and the release kernel, crash and fault-injection
   cases, user-mode drivers (xHCI, virtio-blk, AHCI), TFS on disk, the installer (its encrypted disk is then read back from the host with `tfs-recovery`), power off and restart.
   See the next section. The graphical session is checked against QEMU framebuffer dumps by
@@ -318,6 +318,10 @@ only the sizes exist.
 The hardware test ISO runs the self-test case, the stress test and the hardware commands on a real
 PC, with every disk read-only, and ends with a PASS/FAIL summary and a machine name: see
 [HWTEST.md](HWTEST.md).
+
+The case `hwtest-usb-log` runs the same test in QEMU on every pull request, with a USB stick that has a
+`TOREN-LOGS` partition: the test must pass, and its log must be on the stick, whole and in a clean file
+system, with nothing outside the partition changed (DOS-235).
 
 ## Checked arithmetic (`make kernel-lint`)
 
@@ -894,12 +898,13 @@ runs leave (kind, permissions, contents). A row of about 75 BusyBox commands, ea
 one before it left, shows that ordinary tools work; BusyBox (GPL) is only run, from the package
 `busybox-static`. `signals` prints what signal handlers see and how waits end, and `pipes` what pipes
 answer. `processes` does it for `fork`, `wait4`, `execve`, groups and the signals between programs, and
-`threads` for threads, `futex` and signals to one thread, `locks` for file locks, among them four programs that add to one number under a lock. About 40 lines of
+`threads` for threads, `futex` and signals to one thread, `sockets` for pairs of sockets, `eventfd`, `select` and
+`epoll`, `locks` for file locks, among them four programs that add to one number under a lock. About 40 lines of
 BusyBox shell (pipelines, background jobs, traps, scripts) run on top of that. Then come programs as Ubuntu
 ships them: Bash scripts with coreutils, `find`, `tar` and Perl, and Python with `subprocess` and with four
-processes and with threads that write to one SQLite database, and `xz` with several threads. Only their output is compared; none of their code is in the
+processes and with threads that write to one SQLite database, Python's `asyncio` with ten connections at a time, and `xz` with several threads. Only their output is compared; none of their code is in the
 repository. At the end of each run
-the test host checks that no file, pipe or lock is still held. A property test makes random file and pipe calls with random arguments and checks that the
+the test host checks that no file, pipe or lock is still held. A property test makes random file, pipe, socket and `epoll` calls with random arguments and checks that the
 library keeps its contract with the host and forgets no open file. Another returns from signal handlers
 with random stack contents, and a third lets threads wait, wake, move, signal and end each other in random
 order and compares who continues with a simple model of the queues.

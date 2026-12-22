@@ -169,7 +169,7 @@ fn lockable(object: &Object) -> Option<Node> {
     match object {
         Object::File(node) => Some(*node),
         Object::Folder(location) => Some(location.node()),
-        Object::Console { .. } | Object::Device(_) | Object::Pipe(..) => None,
+        _ => None,
     }
 }
 
