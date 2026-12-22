@@ -1,0 +1,376 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! A [`Host`] on ordinary Linux. The program runs in a traced process whose system calls never
+//! reach the Linux kernel (`PTRACE_SYSEMU`): the library answers every one of them, as it will on
+//! Toren. The process starts empty, so also loading, the first stack and all mappings are the
+//! library's work.
+//!
+//! The host itself makes system calls inside the process, to map memory there. It has one page
+//! with a `syscall` instruction for that, outside the program's address space.
+
+use std::io::{self, Error};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command};
+use std::ptr::null_mut;
+use std::time::{Duration, Instant};
+use toren_linux::{
+    Clock, Config, Host, HostError, LoadError, Outcome, Process, Program, Protection, Range, Stream,
+};
+
+/// What the program may use. The end is lower than on Linux, to have a place for the helper page.
+const SPACE: Range = 0x1_0000..0x7000_0000_0000;
+const HELPER: u64 = 0x7100_0000_0000;
+const BASE: u64 = 0x5555_5555_4000;
+const USER_END: u64 = 0x7FFF_FFFF_F000;
+const SYSCALL: [u8; 2] = [0x0F, 0x05];
+pub const PID: u32 = 42;
+
+/// How a program ended and what it wrote.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct Finished {
+    pub status: Option<i32>,
+    pub signal: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+pub struct Tracee {
+    child: Child,
+    started: Instant,
+    input: io::Cursor<Vec<u8>>,
+    finished: Finished,
+}
+
+fn check(result: libc::c_long) -> io::Result<libc::c_long> {
+    if result == -1 {
+        Err(Error::last_os_error())
+    } else {
+        Ok(result)
+    }
+}
+
+impl Tracee {
+    /// A stopped process with nothing in its address space but the helper page.
+    fn new(input: &[u8]) -> io::Result<Tracee> {
+        let mut command = Command::new("/proc/self/exe");
+        // SAFETY: the closure only makes two async-signal-safe system calls.
+        unsafe {
+            command.pre_exec(|| {
+                check(libc::ptrace(
+                    libc::PTRACE_TRACEME,
+                    0,
+                    null_mut::<u8>(),
+                    null_mut::<u8>(),
+                ))?;
+                check(libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL).into()).map(drop)
+            });
+        }
+        let child = command.spawn()?;
+        let input = io::Cursor::new(input.to_vec());
+        let t = Tracee {
+            child,
+            started: Instant::now(),
+            input,
+            finished: Finished::default(),
+        };
+        // Stopped by the exec, at the first instruction of a program that will never run.
+        t.wait_stop()?;
+        t.trace(libc::PTRACE_SETOPTIONS, libc::PTRACE_O_EXITKILL as u64)?;
+        let entry = t.registers()?.rip;
+        t.trace_at(
+            libc::PTRACE_POKETEXT,
+            entry,
+            u64::from(u16::from_le_bytes(SYSCALL)),
+        )?;
+        let anywhere = (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED) as u64;
+        let rwx = (libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC) as u64;
+        t.inject(
+            entry,
+            libc::SYS_mmap,
+            [HELPER, 4096, rwx, anywhere, u64::MAX, 0],
+        )?;
+        t.trace_at(
+            libc::PTRACE_POKETEXT,
+            HELPER,
+            u64::from(u16::from_le_bytes(SYSCALL)),
+        )?;
+        t.call(libc::SYS_munmap, [0, HELPER, 0, 0, 0, 0])?;
+        t.call(
+            libc::SYS_munmap,
+            [HELPER + 4096, USER_END - HELPER - 4096, 0, 0, 0, 0],
+        )?;
+        Ok(t)
+    }
+
+    fn pid(&self) -> i32 {
+        self.child.id() as i32
+    }
+
+    fn trace(&self, request: libc::c_uint, data: u64) -> io::Result<()> {
+        self.trace_at(request, 0, data)
+    }
+
+    fn trace_at(&self, request: libc::c_uint, addr: u64, data: u64) -> io::Result<()> {
+        // SAFETY: the requests used here take plain numbers, not pointers into this process.
+        check(unsafe { libc::ptrace(request, self.pid(), addr, data) }).map(drop)
+    }
+
+    fn registers(&self) -> io::Result<libc::user_regs_struct> {
+        // SAFETY: all zeroes is a valid value, and the kernel fills in the whole structure.
+        unsafe {
+            let mut regs: libc::user_regs_struct = std::mem::zeroed();
+            check(libc::ptrace(libc::PTRACE_GETREGS, self.pid(), 0, &mut regs))?;
+            Ok(regs)
+        }
+    }
+
+    fn set_registers(&self, regs: &libc::user_regs_struct) -> io::Result<()> {
+        // SAFETY: the kernel only reads the structure.
+        check(unsafe { libc::ptrace(libc::PTRACE_SETREGS, self.pid(), 0, regs) }).map(drop)
+    }
+
+    /// Wait until the process stops; the signal that stopped it.
+    fn wait_stop(&self) -> io::Result<i32> {
+        let mut status = 0;
+        // SAFETY: `status` outlives the call.
+        check(unsafe { libc::waitpid(self.pid(), &mut status, 0) }.into())?;
+        if libc::WIFSTOPPED(status) {
+            Ok(libc::WSTOPSIG(status))
+        } else {
+            Err(Error::other(format!(
+                "the traced process ended: {status:#x}"
+            )))
+        }
+    }
+
+    /// Make a real system call in the process, at the helper page.
+    fn call(&self, number: libc::c_long, args: [u64; 6]) -> io::Result<u64> {
+        self.inject(HELPER, number, args)
+    }
+
+    fn inject(&self, at: u64, number: libc::c_long, args: [u64; 6]) -> io::Result<u64> {
+        let saved = self.registers()?;
+        let mut regs = saved;
+        [regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8, regs.r9] = args;
+        regs.rax = number as u64;
+        regs.rip = at;
+        // Not inside a system call: nothing to restart.
+        regs.orig_rax = u64::MAX;
+        self.set_registers(&regs)?;
+        // Leaving the emulated call can count as a step of its own.
+        loop {
+            self.trace(libc::PTRACE_SINGLESTEP, 0)?;
+            let signal = self.wait_stop()?;
+            assert_eq!(
+                signal,
+                libc::SIGTRAP,
+                "a system call of the test host was interrupted"
+            );
+            if self.registers()?.rip != at {
+                break;
+            }
+        }
+        let result = self.registers()?.rax as i64;
+        self.set_registers(&saved)?;
+        if result < 0 {
+            Err(Error::from_raw_os_error(-result as i32))
+        } else {
+            Ok(result as u64)
+        }
+    }
+
+    /// Copy between this process and the traced one.
+    fn copy(&self, write: bool, addr: u64, data: *mut u8, len: usize) -> Result<(), HostError> {
+        let local = libc::iovec {
+            iov_base: data.cast(),
+            iov_len: len,
+        };
+        let remote = libc::iovec {
+            iov_base: addr as *mut _,
+            iov_len: len,
+        };
+        let call = if write {
+            libc::process_vm_writev
+        } else {
+            libc::process_vm_readv
+        };
+        // SAFETY: the callers pass a live buffer of `len` bytes; the remote side is checked by Linux.
+        let n = unsafe { call(self.pid(), &local, 1, &remote, 1, 0) };
+        if usize::try_from(n) == Ok(len) {
+            Ok(())
+        } else {
+            Err(HostError::Fault)
+        }
+    }
+
+    fn change_memory(&self, number: libc::c_long, args: [u64; 6]) -> Result<(), HostError> {
+        self.call(number, args)
+            .map(drop)
+            .map_err(|e| match e.raw_os_error() {
+                Some(libc::ENOMEM) => HostError::NoMemory,
+                _ => HostError::Io,
+            })
+    }
+}
+
+impl Drop for Tracee {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn linux_protection(prot: Protection) -> u64 {
+    let bits = match prot {
+        Protection::None => libc::PROT_NONE,
+        Protection::Read => libc::PROT_READ,
+        Protection::ReadWrite => libc::PROT_READ | libc::PROT_WRITE,
+        Protection::ReadExecute => libc::PROT_READ | libc::PROT_EXEC,
+    };
+    bits as u64
+}
+
+impl Host for Tracee {
+    fn read_memory(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), HostError> {
+        self.copy(false, addr, buf.as_mut_ptr(), buf.len())
+    }
+
+    fn write_memory(&mut self, addr: u64, data: &[u8]) -> Result<(), HostError> {
+        // Only read from: this is the sending side.
+        self.copy(true, addr, data.as_ptr().cast_mut(), data.len())
+    }
+
+    fn map(&mut self, addr: u64, len: u64, prot: Protection) -> Result<(), HostError> {
+        let flags = (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE) as u64;
+        self.change_memory(
+            libc::SYS_mmap,
+            [addr, len, linux_protection(prot), flags, u64::MAX, 0],
+        )
+    }
+
+    fn unmap(&mut self, addr: u64, len: u64) -> Result<(), HostError> {
+        self.change_memory(libc::SYS_munmap, [addr, len, 0, 0, 0, 0])
+    }
+
+    fn protect(&mut self, addr: u64, len: u64, prot: Protection) -> Result<(), HostError> {
+        self.change_memory(
+            libc::SYS_mprotect,
+            [addr, len, linux_protection(prot), 0, 0, 0],
+        )
+    }
+
+    fn set_fs_base(&mut self, value: u64) -> Result<(), HostError> {
+        let mut regs = self.registers().map_err(|_| HostError::Io)?;
+        regs.fs_base = value;
+        self.set_registers(&regs).map_err(|_| HostError::Io)
+    }
+
+    fn write_console(&mut self, stream: Stream, data: &[u8]) -> Result<usize, HostError> {
+        match stream {
+            Stream::Output => self.finished.stdout.extend_from_slice(data),
+            Stream::Error => self.finished.stderr.extend_from_slice(data),
+        }
+        Ok(data.len())
+    }
+
+    fn read_console(&mut self, buf: &mut [u8]) -> Result<usize, HostError> {
+        io::Read::read(&mut self.input, buf).map_err(|_| HostError::Io)
+    }
+
+    fn wait_console(&mut self, _deadline: u64) -> bool {
+        // The end of the input is also something to read.
+        true
+    }
+
+    fn console_size(&mut self) -> Option<(u16, u16)> {
+        None
+    }
+
+    fn now(&mut self, clock: Clock) -> u64 {
+        let time = match clock {
+            Clock::Real => std::time::UNIX_EPOCH.elapsed().unwrap_or_default(),
+            Clock::Monotonic => self.started.elapsed(),
+        };
+        time.as_nanos() as u64
+    }
+
+    fn sleep_until(&mut self, deadline: u64) {
+        assert_ne!(deadline, u64::MAX, "the program would sleep forever");
+        std::thread::sleep(Duration::from_nanos(deadline).saturating_sub(self.started.elapsed()));
+    }
+
+    fn yield_now(&mut self) {}
+
+    fn random(&mut self, buf: &mut [u8]) -> Result<(), HostError> {
+        io::Read::read_exact(
+            &mut std::fs::File::open("/dev/urandom").map_err(|_| HostError::Io)?,
+            buf,
+        )
+        .map_err(|_| HostError::Io)
+    }
+}
+
+/// Run a program through the library until it ends. Unsupported system calls are printed, which
+/// shows with a failed test what is missing.
+pub fn run(program: Program, input: &[u8]) -> Result<Finished, LoadError> {
+    let mut host = Tracee::new(input).expect("start a traced process");
+    let config = Config {
+        space: SPACE,
+        reserved: Vec::new(),
+        base: BASE,
+        stack_size: 1 << 20,
+        pid: PID,
+        user: 1000,
+        cpus: 1,
+        hwcap: std::arch::x86_64::__cpuid(1).edx,
+        release: "5.15.0-toren",
+    };
+    let (mut process, start) = Process::load(&mut host, config, program)?;
+
+    let mut regs = host.registers().expect("registers");
+    regs = libc::user_regs_struct {
+        rip: start.entry,
+        rsp: start.stack,
+        orig_rax: u64::MAX,
+        cs: regs.cs,
+        ss: regs.ss,
+        eflags: 0x202,
+        // SAFETY: all zeroes is a valid value.
+        ..unsafe { std::mem::zeroed() }
+    };
+    host.set_registers(&regs).expect("start registers");
+    loop {
+        host.trace(libc::PTRACE_SYSEMU, 0)
+            .expect("continue the program");
+        let signal = host.wait_stop().expect("a stopped program");
+        let mut regs = host.registers().expect("registers");
+        if signal != libc::SIGTRAP {
+            // A fault. The library does not handle those yet, so it ends the program.
+            eprintln!("signal {signal} at {:#x}", regs.rip);
+            host.finished.signal = Some(signal);
+            break;
+        }
+        let args = [regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8, regs.r9];
+        match process.syscall(&mut host, regs.orig_rax, args) {
+            Outcome::Return(value) => {
+                // The call may have changed the registers (FS base).
+                regs = host.registers().expect("registers");
+                regs.rax = value;
+                regs.orig_rax = u64::MAX;
+                host.set_registers(&regs).expect("registers");
+            }
+            Outcome::Exit(status) => {
+                host.finished.status = Some(status.into());
+                break;
+            }
+            Outcome::Killed(signal) => {
+                host.finished.signal = Some(signal as i32);
+                break;
+            }
+        }
+    }
+    for number in process.unsupported() {
+        eprintln!("{}: system call {number} is not supported", program.name);
+    }
+    Ok(std::mem::take(&mut host.finished))
+}

@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use crate::HostError;
+use linux_raw_sys::errno as raw;
+
+/// A Linux error number (1 to 4095).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Errno(u16);
+
+macro_rules! errnos {
+    ($($name:ident)*) => {
+        impl Errno {
+            $(pub const $name: Errno = Errno(raw::$name as u16);)*
+        }
+    };
+}
+
+errnos! {
+    E2BIG EACCES EAGAIN EBADF EEXIST EFAULT EINVAL EIO EMFILE ENODEV ENOMEM ENOSYS ENOTTY EPERM
+    ESPIPE ESRCH ETIMEDOUT
+}
+
+impl Errno {
+    pub fn code(self) -> u16 {
+        self.0
+    }
+
+    /// The value a Linux system call returns in `rax` for this error.
+    pub fn to_register(self) -> u64 {
+        i64::from(self.0).wrapping_neg() as u64
+    }
+}
+
+impl From<HostError> for Errno {
+    fn from(e: HostError) -> Self {
+        match e {
+            HostError::Fault => Errno::EFAULT,
+            HostError::NoMemory => Errno::ENOMEM,
+            HostError::Denied => Errno::EACCES,
+            HostError::NotSupported => Errno::ENOSYS,
+            HostError::Io => Errno::EIO,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_are_small_negative_numbers() {
+        assert_eq!(Errno::EPERM.to_register(), u64::MAX);
+        assert_eq!(Errno::ENOSYS.to_register() as i64, -38);
+        assert_eq!(Errno::from(HostError::Fault).code(), 14);
+    }
+}

@@ -203,6 +203,7 @@ user/                        user-mode programs (boot modules): drivers (xhci, v
                              clients, libtoren (see user/README.md)
 gui/                         the GUI toolkit library (no_std, tested on the host)
 tfs/                         the TFS library (no_std + alloc, tested on Linux)
+linux/                       answers Linux system calls for unmodified Linux programs (not used on Toren yet)
 tests/                       the QEMU test runner, budget and metric history
 docs/                        all documentation, see below
 ```

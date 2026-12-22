@@ -1,0 +1,21 @@
+[package]
+name = "toren-linux"
+version = "0.1.0"
+edition = "2024"
+description = "Linux system call translation for the Linux personality (ADR-0017), no_std + alloc"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+# Linux constants and struct layouts (docs/COMPATIBILITY.md), generated from the uapi headers.
+linux-raw-sys = { version = "=0.12.1", default-features = false, features = ["no_std", "general", "errno", "ioctl", "auxvec", "system"] }
+
+[dev-dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+
+# The test host that runs real Linux programs through the library (tests/ptrace/).
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
+libc = "0.2"
+
+[profile.release]
+overflow-checks = true
