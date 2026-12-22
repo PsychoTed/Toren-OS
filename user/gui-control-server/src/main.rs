@@ -360,6 +360,7 @@ mod target {
             focus_next_launch: false,
             launch: None,
             launch_app: 0,
+            launch_place: "",
             app_instances: 0,
             launched: None,
             watch: super::app_end::Watch::default(),
@@ -956,6 +957,7 @@ mod target {
                                                     menu_action = Some(MenuAction::Launch {
                                                         index: index as u32,
                                                         keyboard: false,
+                                                        place: "",
                                                     });
                                                 }
                                                 Some(Entry::Window(slot)) => {
@@ -1199,8 +1201,12 @@ mod target {
                                 pixels.repaint_managed(rect)?;
                             }
                         }
-                        if let (Some(worker), Some(MenuAction::Launch { index, keyboard })) =
-                            (worker.as_mut(), menu_action)
+                        if let Some(MenuAction::Launch {
+                            index,
+                            keyboard,
+                            place,
+                        }) = menu_action
+                            && let Some(worker) = worker.as_mut()
                             && let Some(slot) = super::launcher::launch_slot(index, |slot| {
                                 slots.get(slot).is_some_and(Option::is_none)
                             })
@@ -1212,6 +1218,7 @@ mod target {
                                         managed.focus_next_launch = keyboard;
                                         managed.launch = Some(slot);
                                         managed.launch_app = index;
+                                        managed.launch_place = place;
                                     }
                                 }
                                 Err(Error::WouldBlock) => {}
@@ -1266,6 +1273,7 @@ mod target {
                                     grants: app.grants,
                                     id: app.id,
                                     label: app.label,
+                                    place: managed.launch_place,
                                 });
                                 // Every launched app's window gets the
                                 // Permissions button (ADR-0037 section 5),
@@ -1515,6 +1523,7 @@ mod target {
             grants: super::picker::GRANT_FILES,
             id: app.id,
             label: app.label,
+            place: "",
         }
     }
 
@@ -2510,6 +2519,8 @@ mod target {
         launch: Option<usize>,
         /// The app (index into `apps::APPS`) of the launch in progress.
         launch_app: u32,
+        /// The place in the home the pending launch is for, or empty.
+        launch_place: &'static str,
         /// Apps launched so far: names each running app to the powerbox
         /// (ADR-0037), never reused in a session.
         app_instances: u64,

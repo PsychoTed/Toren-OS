@@ -5,7 +5,7 @@
 //! folder, what lies below it). [`Grantor`] is the powerbox's side: it turns a path the user
 //! picked into a handle.
 //!
-//! Wire format: `user/tfs-protocol.rs` (protocol 3, version 3, ops 10-13 and 20-27). Needs no
+//! Wire format: `user/tfs-protocol.rs` (protocol 3, version 3, ops 10-13 and 20-32). Needs no
 //! heap unless the `alloc` feature is on ([`FileHandle::read_to_end`]).
 #![no_std]
 #![forbid(unsafe_code)]
@@ -20,8 +20,9 @@ mod protocol;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE};
 use libtoren::{Deadline, Endpoint, Error, Handle, Message, OwnedHandle, clock_get};
 use protocol::{
-    CREATE, FAILURE, GRANT, GRANT_OBJECT, KIND_DIR, KIND_FILE, LIST, LIST_AT, MKDIR, OPEN, READ_AT,
-    REMOVE, RENAME, REPLACE_BEGIN, REPLACE_CHUNK, REPLACE_COMMIT, REVOKE, REVOKE_APP, RIGHT_READ,
+    COPY_BELOW, CREATE, FAILURE, GRANT, GRANT_OBJECT, KIND_DIR, KIND_FILE, KIND_LINK, LIST,
+    LIST_AT, LIST_BELOW, MKDIR, MKDIR_BELOW, OPEN, READ_AT, REMOVE, REMOVE_BELOW, RENAME,
+    RENAME_BELOW, REPLACE_BEGIN, REPLACE_CHUNK, REPLACE_COMMIT, REVOKE, REVOKE_APP, RIGHT_READ,
     RIGHT_WRITE, STAT, WRITE,
 };
 
@@ -57,6 +58,10 @@ pub enum FileError {
     WrongKind,
     /// A name that TFS does not allow.
     InvalidName,
+    /// The folder has something in it (`remove`).
+    NotEmpty,
+    /// A folder cannot be moved into itself (`rename`).
+    IntoItself,
     /// The file service did not answer, or answered something unexpected.
     Transport,
     /// Any other error code of the file service.
@@ -78,6 +83,8 @@ impl FileError {
             | protocol::ERR_IS_A_DIRECTORY
             | protocol::ERR_IS_A_LINK => Self::WrongKind,
             protocol::ERR_INVALID_NAME => Self::InvalidName,
+            protocol::ERR_NOT_EMPTY => Self::NotEmpty,
+            protocol::ERR_INVALID_RENAME => Self::IntoItself,
             c => Self::Other(c),
         }
     }
@@ -97,6 +104,8 @@ impl FileError {
             Self::Busy => protocol::error_text(protocol::ERR_BUSY),
             Self::WrongKind => "wrong kind of object",
             Self::InvalidName => protocol::error_text(protocol::ERR_INVALID_NAME),
+            Self::NotEmpty => protocol::error_text(protocol::ERR_NOT_EMPTY),
+            Self::IntoItself => protocol::error_text(protocol::ERR_INVALID_RENAME),
         }
     }
 }
@@ -107,11 +116,13 @@ impl From<Error> for FileError {
     }
 }
 
-/// A file or a folder.
+/// What a name stands for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     File,
     Folder,
+    /// A symbolic link, which Linux programs make. Only lists give one: it cannot be opened.
+    Link,
 }
 
 impl Kind {
@@ -119,6 +130,7 @@ impl Kind {
         match b {
             KIND_FILE => Ok(Self::File),
             KIND_DIR => Ok(Self::Folder),
+            KIND_LINK => Ok(Self::Link),
             _ => Err(FileError::Transport),
         }
     }
@@ -127,6 +139,7 @@ impl Kind {
         match self {
             Self::File => KIND_FILE,
             Self::Folder => KIND_DIR,
+            Self::Link => KIND_LINK,
         }
     }
 }
@@ -173,6 +186,8 @@ impl Stat {
 pub struct Entry<'a> {
     pub kind: Kind,
     pub size: u64,
+    /// Last change, ns (TFS's clock). Only [`FileHandle::list_below`] gives it; else 0.
+    pub modified_ns: u64,
     pub name: &'a [u8],
 }
 
@@ -320,7 +335,7 @@ impl FileHandle {
     pub fn list(&self, start: u32, f: impl FnMut(Entry<'_>)) -> Result<(u32, u32), FileError> {
         let mut buf = [0; MAX_MESSAGE];
         let reply = call(self.endpoint(), &mut buf, LIST_AT, &[&start.to_le_bytes()])?;
-        entries(reply.payload(&buf), f)
+        entries(reply.payload(&buf), false, f)
     }
 
     /// A handle for `relative` (names separated by `/`, no `.` or `..`) below this folder,
@@ -347,6 +362,70 @@ impl FileHandle {
             &[&[kind.byte(), access.byte()], name],
         )?;
         reply.handle.ok_or(FileError::Transport)
+    }
+
+    /// As [`FileHandle::list`], of the folder `relative` below this one (empty: this one), with
+    /// each entry's time and without the folders that no grant reaches. This and the calls below
+    /// are for a file manager's folder (ADR-0045): they open nothing, so they use up no handles
+    /// and no grants, however much they are used.
+    pub fn list_below(
+        &self,
+        relative: &[u8],
+        start: u32,
+        f: impl FnMut(Entry<'_>),
+    ) -> Result<(u32, u32), FileError> {
+        let mut buf = [0; MAX_MESSAGE];
+        let reply = self.below(&mut buf, LIST_BELOW, &[&start.to_le_bytes(), relative])?;
+        entries(reply.payload(&buf), true, f)
+    }
+
+    /// Make the folder `relative`.
+    pub fn make_folder(&self, relative: &[u8]) -> Result<(), FileError> {
+        self.below(&mut [0; MAX_MESSAGE], MKDIR_BELOW, &[relative])
+            .map(drop)
+    }
+
+    /// Remove the file, link or empty folder `relative`.
+    pub fn remove(&self, relative: &[u8]) -> Result<(), FileError> {
+        self.below(&mut [0; MAX_MESSAGE], REMOVE_BELOW, &[relative])
+            .map(drop)
+    }
+
+    /// Move or rename `from` to `to`, both below this folder, in one transaction. Never replaces
+    /// anything: [`FileError::Exists`].
+    pub fn rename(&self, from: &[u8], to: &[u8]) -> Result<(), FileError> {
+        let len = u16::try_from(from.len()).map_err(|_| FileError::InvalidName)?;
+        self.below(
+            &mut [0; MAX_MESSAGE],
+            RENAME_BELOW,
+            &[&len.to_le_bytes(), from, to],
+        )
+        .map(drop)
+    }
+
+    /// Copy the next part of the file `from` to `to`, both below this folder. Start at `offset` 0,
+    /// which makes `to`; go on with the offset it returns until that reaches the size, returned
+    /// second. A copy that is given up leaves the part that was made: remove it.
+    pub fn copy(&self, from: &[u8], to: &[u8], offset: u64) -> Result<(u64, u64), FileError> {
+        let len = u16::try_from(from.len()).map_err(|_| FileError::InvalidName)?;
+        let mut buf = [0; MAX_MESSAGE];
+        let parts: [&[u8]; 4] = [&offset.to_le_bytes(), &len.to_le_bytes(), from, to];
+        let reply = self.below(&mut buf, COPY_BELOW, &parts)?;
+        let p = reply.payload(&buf);
+        Ok((u64_at(p, 0)?, u64_at(p, 8)?))
+    }
+
+    /// [`call`] with paths, which may be longer than a message.
+    fn below(
+        &self,
+        buf: &mut [u8; MAX_MESSAGE],
+        op: u32,
+        parts: &[&[u8]],
+    ) -> Result<Reply, FileError> {
+        if parts.iter().map(|p| p.len()).sum::<usize>() > MAX_MESSAGE - HEADER_SIZE {
+            return Err(FileError::InvalidName);
+        }
+        call(self.endpoint(), buf, op, parts)
     }
 }
 
@@ -530,7 +609,7 @@ impl Grantor {
     ) -> Result<(u32, u32), FileError> {
         let mut buf = [0; MAX_MESSAGE];
         let reply = call(self.0, &mut buf, LIST, &[&start.to_le_bytes(), path])?;
-        entries(reply.payload(&buf), f)
+        entries(reply.payload(&buf), false, f)
     }
 
     /// Remove one grant, and every grant opened or created through it (a
@@ -577,23 +656,28 @@ fn granted(reply: Reply, buf: &[u8; MAX_MESSAGE]) -> Result<Granted, FileError> 
     })
 }
 
-/// A `LIST` or `LIST_AT` reply: `u32 total`, then entries.
-fn entries(p: &[u8], mut f: impl FnMut(Entry<'_>)) -> Result<(u32, u32), FileError> {
+/// A `LIST`, `LIST_AT` or (with the time of each entry) `LIST_BELOW` reply: `u32 total`, then
+/// entries.
+fn entries(p: &[u8], timed: bool, mut f: impl FnMut(Entry<'_>)) -> Result<(u32, u32), FileError> {
     let total = p
         .get(..4)
         .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .ok_or(FileError::Transport)?;
+    let header = if timed {
+        protocol::TIMED_ENTRY_HEADER
+    } else {
+        protocol::ENTRY_HEADER
+    };
     let mut at = 4;
     let mut given = 0;
     while at < p.len() {
         let len = *p.get(at + 1).ok_or(FileError::Transport)? as usize;
-        let end = at + protocol::ENTRY_HEADER + len;
-        let name = p
-            .get(at + protocol::ENTRY_HEADER..end)
-            .ok_or(FileError::Transport)?;
+        let end = at + header + len;
+        let name = p.get(at + header..end).ok_or(FileError::Transport)?;
         f(Entry {
             kind: Kind::from_byte(p[at])?,
             size: u64_at(p, at + 2)?,
+            modified_ns: if timed { u64_at(p, at + 10)? } else { 0 },
             name,
         });
         given += 1;

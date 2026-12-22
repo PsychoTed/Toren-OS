@@ -552,7 +552,7 @@ fn the_powerbox_private_directory_is_never_listed() {
 
 mod page {
     use super::*;
-    use crate::page::{GRANT_FILES, GRANT_FILES_RW, Grants, Page, Row};
+    use crate::page::{GRANT_FILES, GRANT_FILES_RW, GRANT_HOME, Grants, Page, Row};
 
     #[derive(Default)]
     struct FakeGrants {
@@ -680,6 +680,26 @@ mod page {
             "{all:?}"
         );
         assert!(all.iter().any(|(_, n)| n == "Inget ännu."), "{all:?}");
+    }
+
+    #[test]
+    fn an_app_with_the_whole_home_has_its_own_two_switches() {
+        let mut ui = page(FakeGrants::default(), GRANT_HOME, "en");
+        let boxes: Vec<String> = ui
+            .semantics()
+            .into_iter()
+            .filter(|n| n.role == SemanticRole::CheckBox)
+            .map(|n| n.name)
+            .collect();
+        assert_eq!(boxes.len(), 2);
+        assert!(boxes[0].starts_with("May see everything in your home folder"));
+        // It cannot be given folders one by one: it has them all or none.
+        let add = |n: &toren_gui::app::SemanticNode| n.name == "Add folder..." && n.disabled;
+        assert!(ui.semantics().iter().any(add));
+        press(&mut ui, &boxes[1]);
+        assert_eq!(ui.app().grants_ref().switches(""), (false, true));
+        press(&mut ui, &boxes[0]);
+        assert_eq!(ui.app().grants_ref().switches(""), (true, true));
     }
 
     #[test]

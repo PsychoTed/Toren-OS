@@ -2,7 +2,7 @@
 //! The TFS file service protocol (protocol 3, version 3), shared by `tfs-server`, `tfs-client`
 //! and `toren-fs`. Ops 1-9 are path based and stateless: every request names an absolute path.
 //! Ops 10-12 (`GRANT`, `REVOKE`, `REVOKE_APP`) come only through the `tfs-powerbox` endpoint
-//! without a badge; ops 20-27 only through a capability that `GRANT`, `OPEN` or `CREATE`
+//! without a badge; ops 20-32 only through a capability that `GRANT`, `OPEN` or `CREATE`
 //! minted (a badged sender on `tfs-powerbox`, ADR-0037): they name no path, the badge selects
 //! one file or folder. Op 14 (`TREE`) mints a capability of another kind, for the ops 40-57 only: they
 //! name objects by number inside one folder. See user/README.md, "TFS file service".
@@ -97,6 +97,29 @@ pub const REPLACE_CHUNK: u32 = 26;
 /// begun replace or with the wrong byte count (the replace is dropped either way).
 pub const REPLACE_COMMIT: u32 = 27;
 
+/// Ops 28-32: a file manager's work below a folder that was granted whole (ADR-0045). `path` is
+/// relative as for `OPEN`. They leave no grant behind, so there is no limit on how much an app
+/// does with them. The protected directories and the folder of the apps' private data are left
+/// out of lists and refused otherwise.
+///
+/// `u32 start`, path (empty: the folder itself). Reply: `u32 total`, then entries from `start`
+/// while they fit: `u8 kind`, `u8 name_len`, `u64 size`, `u64 modified` (ns), name; sorted by the
+/// name's bytes.
+pub const LIST_BELOW: u32 = 28;
+/// Needs `RIGHT_WRITE`: path of a file, a link or an empty folder. Reply: empty.
+pub const REMOVE_BELOW: u32 = 29;
+/// Needs `RIGHT_WRITE`: `u16 from_len`, from path, to path. Moves or renames in one transaction and
+/// never replaces anything: `ERR_EXISTS` if `to` is there. Reply: empty.
+pub const RENAME_BELOW: u32 = 30;
+/// Needs `RIGHT_WRITE`: `u64 offset`, `u16 from_len`, from path (a file), to path. Copies the next
+/// part (at most [`COPY_STEP`] bytes) in one transaction. Offset 0 creates `to` (`ERR_EXISTS` if it
+/// is there); later calls pass the offset from the reply, which must be the size of `to`
+/// (`ERR_REPLACE_STATE`). The last part gives `to` the time of `from`. Reply: `u64` offset for the
+/// next call, `u64` size of `from`; the copy is done when the first is not less than the second.
+pub const COPY_BELOW: u32 = 31;
+/// Needs `RIGHT_WRITE`: path of a new folder. Reply: empty.
+pub const MKDIR_BELOW: u32 = 32;
+
 /// Tree ops, through a capability from `TREE`: files as Linux programs use them. They name objects
 /// by number (`node`), which only works for those that the client found from the folder down, and
 /// has not forgotten: the server keeps the last few thousand and those that are held. A symbolic
@@ -177,14 +200,20 @@ pub const RIGHT_WRITE: u8 = 2;
 /// memory until `REPLACE_COMMIT` (ADR-0037: larger files will get in-place writes).
 pub const MAX_REPLACE: u64 = 1024 * 1024;
 
+/// The most bytes one `COPY_BELOW` copies.
+pub const COPY_STEP: u64 = 1024 * 1024;
+
 pub const KIND_FILE: u8 = 1;
 pub const KIND_DIR: u8 = 2;
-/// A symbolic link, which Linux programs make. Only `LIST`, `LIST_AT`, `REMOVE` and `RENAME` take
-/// one: the service never follows it, so a link cannot lead anybody out of a granted folder.
+/// A symbolic link, which Linux programs make. Only `LIST`, `REMOVE`, `RENAME` and
+/// their `_AT` and `_BELOW` forms take one: the service never follows it, so a link cannot lead
+/// anybody out of a granted folder.
 /// Its size is the length of its target.
 pub const KIND_LINK: u8 = 3;
 /// Fixed bytes of one `LIST` entry before its name.
 pub const ENTRY_HEADER: usize = 10;
+/// Fixed bytes of one `LIST_BELOW` entry before its name.
+pub const TIMED_ENTRY_HEADER: usize = 18;
 
 pub const ERR_MALFORMED: u32 = 1;
 pub const ERR_NOT_FOUND: u32 = 2;
