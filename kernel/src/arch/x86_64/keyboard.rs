@@ -3,11 +3,13 @@
 
 use super::port::{inb, outb};
 use super::ring::Ring;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 static QUEUE: Ring = Ring::new();
 /// Bytes from the PS/2 mouse (aux port), for `crate::input`.
 static MOUSE_QUEUE: Ring = Ring::new();
+/// Numbers the bytes of both queues in the order they came.
+static ARRIVED: AtomicU32 = AtomicU32::new(0);
 static DISABLED: AtomicBool = AtomicBool::new(false);
 static IRQ_MODE: AtomicBool = AtomicBool::new(false);
 
@@ -23,7 +25,27 @@ pub fn irq() {
             return;
         }
         let byte = inb(0x60);
-        if status & 0x20 != 0 { MOUSE_QUEUE.push(byte) } else { QUEUE.push(byte) }
+        queue(byte, status & 0x20 != 0);
+    }
+}
+
+/// Queue a byte with its place in the order of arrival. Two queues, so that a
+/// flood of motion cannot push out a key.
+fn queue(byte: u8, mouse: bool) {
+    let mark = ARRIVED.fetch_add(1, Ordering::Relaxed);
+    if mouse { MOUSE_QUEUE.push_at(byte, mark) } else { QUEUE.push_at(byte, mark) }
+}
+
+/// Is the next byte the mouse's? `None` when both queues are empty.
+fn mouse_next() -> Option<bool> {
+    let key = QUEUE.peek_mark();
+    let mouse = MOUSE_QUEUE.peek_mark();
+    // A key may have come between the two looks, before the mouse's byte.
+    match (key.or_else(|| QUEUE.peek_mark()), mouse) {
+        // The marks are 24 bits and wrap; the queues are far shorter.
+        (Some(key), Some(mouse)) => Some(key.wrapping_sub(mouse) & 0xFF_FFFF < 0x80_0000),
+        (None, None) => None,
+        (key, _) => Some(key.is_none()),
     }
 }
 
@@ -32,19 +54,20 @@ pub fn irq() {
 #[cfg(feature = "selftest")]
 pub fn inject(raw: crate::arch::RawInput) {
     match raw {
-        crate::arch::RawInput::Key(b) => QUEUE.push(b),
-        crate::arch::RawInput::Mouse(b) => MOUSE_QUEUE.push(b),
+        crate::arch::RawInput::Key(b) => queue(b, false),
+        crate::arch::RawInput::Mouse(b) => queue(b, true),
     }
 }
 
-/// One raw byte from the keyboard or the mouse, keyboard first.
+/// One raw byte from the keyboard or the mouse, in the order they came: a key
+/// must not overtake the click before it.
 pub fn raw_input() -> Option<crate::arch::RawInput> {
     use crate::arch::RawInput;
     // The queues hold what the interrupt handler read and, in self-tests, what `inject`
     // put there. Those come out even without an i8042 (PS/2 disabled): machines without
     // one failed the `display` self-test when injected keys were never read (DOS-207).
-    if let Some(raw) = QUEUE.pop().map(RawInput::Key).or_else(|| MOUSE_QUEUE.pop().map(RawInput::Mouse)) {
-        return Some(raw);
+    if let Some(mouse) = mouse_next() {
+        return if mouse { MOUSE_QUEUE.pop().map(RawInput::Mouse) } else { QUEUE.pop().map(RawInput::Key) };
     }
     if DISABLED.load(Ordering::Relaxed) || IRQ_MODE.load(Ordering::Relaxed) { return None; }
     read_scancode().map(RawInput::Key)

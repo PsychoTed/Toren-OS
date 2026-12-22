@@ -199,6 +199,8 @@ if [ "$VIRTUAL_GUEST" = 1 ]; then
 driver-vm                  bios $guest_cpu 1 driver_vm                  release
 driver-vm-usb              bios $guest_cpu 1 driver_vm_usb              release
 "
+    elif [ "${TEST_GUEST_CASE:-}" = driver_vm_wifi ]; then
+        CASES="driver-vm-wifi bios max,+svm,+npt 1 driver_vm_wifi release"
     elif [ "$VIRTUAL_GUEST_ACCEL" = tcg ]; then
         # Emulated AMD virtualization, so any machine can run it. Intel's is not emulated by QEMU.
         CASES="
@@ -239,7 +241,7 @@ make_iso() {
         cp "$LINUX_PROGRAMS"/* "$dir/boot/user/"
     fi
     # The ordinary boot: the network service starts with the desktop's services.
-    [[ "$value" = @(usb_net|driver_vm_usb) ]] && cmdline="lang=en keymap=us"
+    [[ "$value" = @(usb_net|driver_vm_usb|driver_vm_wifi) ]] && cmdline="lang=en keymap=us"
     printf 'timeout: 0\n\n/Toren OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    cmdline: %s\n' \
         "$cmdline" > "$dir/boot/limine/limine.conf"
     # Kernel selftests measure resource ownership without desktop services.
@@ -647,6 +649,10 @@ run_case_once() {
         python3 -I tests/usb_net.py "$OUT/$name.mon" "$OUT/$name.log" "$name" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
+    if [[ "$name" = driver-vm-wifi ]]; then
+        python3 -I tests/driver_vm_wifi.py "$OUT/$name.mon" "$OUT/$name.log" >"$OUT/$name.input" 2>&1 &
+        input_pid=$!
+    fi
     if [[ "$name" = hwtest-* ]]; then
         # The hardware test ends in the shell, not by leaving QEMU: stop it once it has said
         # whether the log was saved. The checks below judge the run.
@@ -667,7 +673,7 @@ run_case_once() {
         wait "$input_pid" || input_rc=$?
     fi
     # These end when their input script has judged the run and stopped QEMU.
-    [[ "$name" = @(linux-programs|usb-net|driver-vm-usb) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
+    [[ "$name" = @(linux-programs|usb-net|driver-vm-usb|driver-vm-wifi) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
     [[ -n "$events_pid" ]] && wait "$events_pid"
     kill "$wpid" 2>/dev/null
     wait "$wpid" 2>/dev/null
@@ -1130,8 +1136,8 @@ sys.exit(0 if ok else 1)
     fi
     # The right kernel, and (self-test kernel) every self-test in it: a
     # self-test lost to a wrong `cfg` or a mixed-up ISO fails the case.
-    # `linux-programs`, `usb-net` and `driver-vm-usb` are ordinary boots, where the kernel prints no test lines.
-    if [[ "$verdict" = OK && "$name" != @(linux-programs|usb-net|driver-vm-usb) ]]; then
+    # `linux-programs`, `usb-net`, `driver-vm-usb` and `driver-vm-wifi` are ordinary boots, where the kernel prints no test lines.
+    if [[ "$verdict" = OK && "$name" != @(linux-programs|usb-net|driver-vm-usb|driver-vm-wifi) ]]; then
         local build want_built=0 want_tests=0
         [ "$kernel" = selftest ] && { want_built=1; want_tests=$SELFTESTS; }
         build=$(grep -a -m1 '^TEST: build ' "$OUT/$name.log" | tr -d '\r')

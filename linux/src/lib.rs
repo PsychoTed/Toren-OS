@@ -44,8 +44,8 @@ pub use fork::Spawn;
 pub use host::{
     Address, Children, Clock, Connect, Connection, Counter, CounterState, End, Entry,
     ExtendedState, Files, Host, HostError, Kind, Listener, ListenerState, Lock, LockOwner,
-    Metadata, Node, OpenFile, OpenState, Peer, Pipe, PipeState, Pipes, Processes, Protection,
-    Source, Status, Stream, Target,
+    Metadata, Node, OpenFile, OpenState, Passed, Peer, Pipe, PipeState, Pipes, Processes,
+    Protection, Received, Source, Status, Stream, Target,
 };
 pub use memory::{AddressSpace, Range};
 pub use process::{Config, LoadError, Outcome, Process, Program, Registers, Start};

@@ -141,7 +141,8 @@ pub fn panic_exit(info: &core::panic::PanicInfo<'_>) -> ! {
     if let Ok(text) = core::str::from_utf8(&buf[..len]) {
         let _ = crate::debug_write(text);
     }
-    crate::exit(PANIC_EXIT_CODE)
+    let (path, line) = info.location().map_or(("", 0), |at| (at.file(), at.line()));
+    crate::panicked(path, line)
 }
 
 /// Makes a static PIE program runnable where the kernel put it (DOS-228): adds

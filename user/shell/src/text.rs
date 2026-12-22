@@ -117,6 +117,19 @@ pub enum Msg {
     NetTimeout,
     NetNotFound,
     NetAddress,
+    HelpWifi,
+    ArgWifi,
+    NoWifi,
+    WifiBroken,
+    WifiPassword,
+    WifiJoining,
+    WifiStillJoining,
+    WifiStarting,
+    WifiJoined,
+    WifiWrongPassword,
+    WifiNotFound,
+    WifiBadRequest,
+    WifiIdle,
     HelpRun,
     ArgProgram,
     HelpLinux,
@@ -281,6 +294,8 @@ pub enum Msg {
     CapListNoMemory,
     LogTotal,
     LogDropped,
+    LogLines,
+    ArgLines,
     EvBootComplete,
     EvCpuException,
     EvKernelPanic,
@@ -293,6 +308,7 @@ pub enum Msg {
     EvUserFault,
     EvMemoryRevoked,
     EvWallpaperUnavailable,
+    EvProgramPanicked,
 }
 
 /// The text of `msg` in `lang`.
@@ -457,6 +473,40 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         Msg::NetAddress => (
             "not the address of one machine",
             "inte en enskild dators adress",
+        ),
+        Msg::HelpWifi => ("Join a Wi-Fi network", "Ansluter till ett trådlöst nätverk"),
+        Msg::ArgWifi => ("[network | --leave]", "[nätverk | --leave]"),
+        Msg::NoWifi => (
+            "No Wi-Fi: this start of Toren has no driver VM",
+            "Inget Wi-Fi: den här starten av Toren har ingen drivrutins-VM",
+        ),
+        Msg::WifiBroken => (
+            "The driver VM does not answer",
+            "Drivrutins-VM:en svarar inte",
+        ),
+        Msg::WifiPassword => (
+            "Password (Enter alone for an open network): ",
+            "Lösenord (bara Enter för ett öppet nätverk): ",
+        ),
+        Msg::WifiJoining => (
+            "Connecting... (Ctrl+C stops waiting)",
+            "Ansluter... (Ctrl+C slutar vänta)",
+        ),
+        Msg::WifiStillJoining => ("Still connecting", "Ansluter fortfarande"),
+        Msg::WifiStarting => (
+            "The driver VM has not started yet",
+            "Drivrutins-VM:en har inte startat än",
+        ),
+        Msg::WifiJoined => ("Connected", "Ansluten"),
+        Msg::WifiWrongPassword => ("Wrong password", "Fel lösenord"),
+        Msg::WifiNotFound => ("No such network in reach", "Nätverket hittas inte här"),
+        Msg::WifiBadRequest => (
+            "A name has at most 32 bytes, a password 8 to 63 characters (no å, ä, ö)",
+            "Ett namn har högst 32 byte, ett lösenord 8 till 63 tecken (inte å, ä, ö)",
+        ),
+        Msg::WifiIdle => (
+            "No Wi-Fi network chosen, or no Wi-Fi card that the driver VM can use",
+            "Inget nätverk valt, eller inget Wi-Fi-kort som drivrutins-VM:en kan använda",
         ),
         Msg::HelpRun => (
             "Start a program in user mode",
@@ -628,7 +678,10 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "Interrupts per processor core",
             "Avbrott per processorkärna",
         ),
-        Msg::HelpLog => ("Show the event log", "Visar händelseloggen"),
+        Msg::HelpLog => (
+            "Show events and crashes, or the system log",
+            "Visar händelser och krascher, eller systemloggen",
+        ),
         Msg::MemPhysTotal => ("Physical RAM (managed):", "Fysiskt RAM (hanterat):"),
         Msg::MemFree => ("Free RAM:", "Ledigt RAM:"),
         Msg::MemUsed => ("Used:", "Använt:"),
@@ -799,6 +852,11 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         Msg::CapKernel => ("kernel", "kärnan"),
         Msg::CapListNoMemory => ("Out of memory for the list", "Slut på minne för listan"),
         Msg::LogTotal => ("Events since start:", "Händelser sedan start:"),
+        Msg::LogLines => (
+            "lines (log system all: every line kept)",
+            "rader (log system all: alla sparade rader)",
+        ),
+        Msg::ArgLines => ("lines", "rader"),
         Msg::LogDropped => ("lost (log busy)", "förlorade (loggen upptagen)"),
         Msg::EvBootComplete => ("System started", "Systemet har startat"),
         Msg::EvCpuException => ("CPU exception", "CPU-undantag"),
@@ -825,6 +883,10 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         Msg::EvMemoryRevoked => (
             "Shared memory was revoked: a mapping was zeroed or removed",
             "Delat minne återkallades: en mappning nollades eller togs bort",
+        ),
+        Msg::EvProgramPanicked => (
+            "A program stopped itself because of a bug",
+            "Ett program stoppade sig självt på grund av ett fel i koden",
         ),
         Msg::EvWallpaperUnavailable => (
             "The desktop wallpaper could not be loaded; using a solid color",

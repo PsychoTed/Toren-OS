@@ -5,5 +5,8 @@
 #[path = "../../../kernel/src/virtual_guest/lapic.rs"]
 pub mod lapic;
 
+#[path = "../../../kernel/src/syslog/ring.rs"]
+pub mod syslog_ring;
+
 #[path = "../../../kernel/src/arch/aarch64/fdt.rs"]
 pub mod fdt;

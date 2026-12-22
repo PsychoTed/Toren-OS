@@ -26,6 +26,8 @@ pub mod kind {
     pub const CLOCK: u64 = 12;
     /// Hardware and firmware data the kernel left out (ABI 0.50).
     pub const SKIPPED: u64 = 13;
+    /// The system log's lines (ABI 0.54); the argument is the first line's number.
+    pub const SYSTEM_LOG: u64 = 14;
 }
 
 /// Most bytes one call returns.

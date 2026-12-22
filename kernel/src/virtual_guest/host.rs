@@ -18,14 +18,23 @@ const MAX_RAMDISK: usize = 16 << 20;
 
 /// Where the USB drivers offer `vm-host` a device for the guest (user/usb-link.rs).
 static USB_LINK: Mutex<Option<TryArc<Endpoint>>> = Mutex::new(None);
+/// Where the shell names the Wi-Fi network for the guest to join (user/wifi-protocol.rs).
+static WIFI: Mutex<Option<TryArc<Endpoint>>> = Mutex::new(None);
 
-fn usb_grant(rights: u32) -> Option<Grant<'static>> {
-    let mut link = USB_LINK.lock();
-    if link.is_none() {
-        *link = Endpoint::create();
+fn grant(name: &'static str, at: &Mutex<Option<TryArc<Endpoint>>>, rights: u32) -> Option<Grant<'static>> {
+    let mut endpoint = at.lock();
+    if endpoint.is_none() {
+        *endpoint = Endpoint::create();
     }
-    let object = Object::Endpoint(link.as_ref()?.clone());
-    Some(Grant { name: "usb-link", object, rights, under: None, flags: 0 })
+    let object = Object::Endpoint(endpoint.as_ref()?.clone());
+    Some(Grant { name, object, rights, under: None, flags: 0 })
+}
+
+/// `None` without `vm-host` or a guest: nobody would answer.
+fn client_grant(name: &'static str, at: &Mutex<Option<TryArc<Endpoint>>>, rights: u32) -> Option<Grant<'static>> {
+    guest()?;
+    crate::programs::find_any("vm-host")?;
+    grant(name, at, rights)
 }
 
 fn guest() -> Option<[BootModuleGrant<'static>; 2]> {
@@ -37,10 +46,13 @@ fn guest() -> Option<[BootModuleGrant<'static>; 2]> {
 
 /// For a USB driver: it may offer the guest a device. `None` without a guest, and the driver uses all it can itself.
 pub(crate) fn usb_driver_grant() -> Option<Grant<'static>> {
-    guest()?;
-    crate::programs::find_any("vm-host")?;
     // It sends its shared memory and its notification along.
-    usb_grant(rights::SEND | rights::GRANT)
+    client_grant("usb-link", &USB_LINK, rights::SEND | rights::GRANT)
+}
+
+/// For the shell: it may name a Wi-Fi network and ask what became of it.
+pub(crate) fn wifi_grant() -> Option<Grant<'static>> {
+    client_grant("wifi", &WIFI, rights::SEND)
 }
 
 /// The ordinary boot.
@@ -60,7 +72,8 @@ fn start(args: &str) -> Option<Result<Arc<crate::process::Process>, StartError>>
     let mut grants = alloc::vec::Vec::from([creator]);
     // The guest's network card becomes Toren's.
     grants.extend(crate::net::driver_grant());
-    grants.extend(usb_grant(rights::RECEIVE));
+    grants.extend(grant("usb-link", &USB_LINK, rights::RECEIVE));
+    grants.extend(grant("wifi", &WIFI, rights::RECEIVE));
     Some(crate::programs::start_module_with_boot_modules(program, args, &grants, &files))
 }
 

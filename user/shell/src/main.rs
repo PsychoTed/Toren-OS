@@ -51,6 +51,10 @@ mod net_protocol;
 #[cfg(any(test, target_os = "none"))]
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod text;
+#[cfg(target_os = "none")]
+#[path = "../../wifi-protocol.rs"]
+#[allow(dead_code)] // the service's side
+mod wifi_protocol;
 
 #[cfg(target_os = "none")]
 mod target {
@@ -71,6 +75,7 @@ mod target {
     #[cfg(feature = "test-theme-reader")]
     mod reader_test;
     mod settings;
+    mod wifi;
 
     libtoren::entry!(run);
 
@@ -257,7 +262,7 @@ mod target {
         },
         Command {
             names: &["log", "dmesg"],
-            usage: Usage::Lit("[--json]"),
+            usage: Usage::Lit("[system [N|all]] [--json]"),
             help: Msg::HelpLog,
             run: Shell::log,
         },
@@ -290,6 +295,12 @@ mod target {
             usage: Usage::Arg(Msg::ArgHost),
             help: Msg::HelpPing,
             run: Shell::ping,
+        },
+        Command {
+            names: &["wifi"],
+            usage: Usage::Arg(Msg::ArgWifi),
+            help: Msg::HelpWifi,
+            run: Shell::wifi,
         },
         Command {
             names: &["run", "start"],
@@ -485,6 +496,8 @@ mod target {
         settings: Option<Handle>,
         /// The network capability (`net`, `ping`).
         net: Option<Handle>,
+        /// Names the Wi-Fi network to the driver VM, if there is one.
+        wifi: Option<Handle>,
         info_buf: Option<info::Buffer>,
         tfs_client: Option<(Handle, u64)>,
         /// The disk's read-only endpoint and the `fsread` image (`foreign`).
@@ -579,6 +592,7 @@ mod target {
             launcher: startup.capability("launcher"),
             settings: startup.capability("settings"),
             net: startup.capability("net"),
+            wifi: startup.capability("wifi"),
             info_buf: info::buffer(),
             tfs_client,
             foreign: startup.capability("block-ro"),
@@ -630,7 +644,8 @@ mod target {
         fn next_key(&mut self) -> u32 {
             loop {
                 if self.count > 0 {
-                    let k = self.pending[self.head];
+                    // It may be part of a password.
+                    let k = core::mem::take(&mut self.pending[self.head]);
                     self.head = (self.head + 1) % PENDING;
                     self.count -= 1;
                     return k;
@@ -661,6 +676,9 @@ mod target {
                     self.count += 1;
                 }
             }
+            // They may be part of a password.
+            keys.fill(0);
+            core::hint::black_box(&keys);
             (n, ctrl_c)
         }
 

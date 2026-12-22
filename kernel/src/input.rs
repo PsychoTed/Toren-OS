@@ -512,9 +512,11 @@ fn log_key(source: &str, extended: bool, code: u8, key: Option<crate::arch::Key>
     let state = if code & 0x80 != 0 { "up  " } else { "down" };
     let prefix = if extended { "E0 " } else { "   " };
     let num = if crate::arch::num_lock() { "on" } else { "off" };
+    // Typed keys never go in the system log (ADR-0046).
+    use crate::console::print_unlogged as show;
     match key {
-        Some(key) => crate::println!("keytest: {source} {prefix}{:02X} {state} num-lock {num} -> {key:?}", code & 0x7F),
-        None => crate::println!("keytest: {source} {prefix}{:02X} {state} num-lock {num}", code & 0x7F),
+        Some(key) => show(format_args!("keytest: {source} {prefix}{:02X} {state} num-lock {num} -> {key:?}\n", code & 0x7F)),
+        None => show(format_args!("keytest: {source} {prefix}{:02X} {state} num-lock {num}\n", code & 0x7F)),
     }
 }
 

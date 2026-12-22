@@ -140,6 +140,8 @@ fn start_module(name: &str, terminal: &crate::mm::tryarc::TryArc<Terminal>, scri
     }
     if !crate::fs::install_boot() && let Some(net) = crate::net::client_grant() {
         grants.push(net);
+        #[cfg(feature = "hypervisor")]
+        grants.extend(crate::virtual_guest::host::wifi_grant());
     }
     // Without a served disk there is nothing foreign to read: no `foreign` command.
     let foreign = crate::fs::foreign_grant();
@@ -461,6 +463,12 @@ pub fn test_case() -> bool {
         ("cap list --json", "\"kind\":\"console\""),
         ("log", "Events since start:"),
         ("log --json", "\"events\":["),
+        // The drivers' lines are there, with their program (ADR-0046).
+        ("log system", "ahci-driver["),
+        ("log system 1", "\n\x1b[90m1/"),
+        ("log system all", "log system all: every line kept"),
+        ("log system 5 --json", "\"lines\":[{\"number\":"),
+        ("log system 0", "Usage: log"),
         ("security", "NX (data cannot be executed)"),
         ("security --json", "\"nx\":true"),
         ("acpi", "ACPI tables:"),

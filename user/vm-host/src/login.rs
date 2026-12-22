@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! The Wi-Fi network that Toren wants the guest to join, on its way to the guest's port `wifi`
+//! (tools/driver-vm/init/src/wifi.rs), and what the guest says about it.
+
+use super::memory::Memory;
+use super::port::Port;
+use super::wifi_protocol::{ASKED, BAD_REQUEST, IDLE, JOIN_MAX, is_join};
+
+/// Writes zeros that the compiler may not leave out.
+pub fn wipe(bytes: &mut [u8]) {
+    bytes.fill(0);
+    core::hint::black_box(bytes);
+}
+
+pub struct Login {
+    request: [u8; JOIN_MAX],
+    /// Of the request that waits for the guest, 0 without one.
+    length: usize,
+    status: u8,
+}
+
+impl Login {
+    pub fn new() -> Self {
+        Self {
+            request: [0; JOIN_MAX],
+            length: 0,
+            status: IDLE,
+        }
+    }
+
+    pub fn status(&self) -> u8 {
+        self.status
+    }
+
+    /// `false`: nothing a guest should be asked.
+    pub fn ask(&mut self, request: &[u8]) -> bool {
+        if !is_join(request) {
+            return false;
+        }
+        wipe(&mut self.request);
+        self.request[..request.len()].copy_from_slice(request);
+        self.length = request.len();
+        self.status = ASKED;
+        true
+    }
+
+    /// Moves what waits on either side.
+    pub fn exchange(&mut self, port: &mut Port, ram: &mut impl Memory) {
+        port.connect(true);
+        port.control(ram);
+        let mut news = [0; 16];
+        loop {
+            match port.receive(ram, &mut news) {
+                0 => break,
+                // About the network before, if another one waits.
+                _ if self.length != 0 => {}
+                length => {
+                    if let Some(&status) = news[..length]
+                        .iter()
+                        .rfind(|status| **status <= BAD_REQUEST)
+                    {
+                        self.status = status;
+                    }
+                }
+            }
+        }
+        // A whole request or nothing: it is far smaller than the guest's buffers.
+        if self.length != 0 && port.send(ram, &self.request[..self.length]) != 0 {
+            wipe(&mut self.request);
+            self.length = 0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::port::tests::Guest;
+    use crate::wifi_protocol::{JOINED, WRONG_PASSWORD, encode};
+
+    #[test]
+    fn a_request_reaches_the_guest_once_and_its_answer_comes_back() {
+        let mut guest = Guest::new("wifi");
+        let mut login = Login::new();
+        let mut request = [0; JOIN_MAX];
+        let length = encode(b"home", b"correct horse", &mut request).unwrap();
+        assert!(login.ask(&request[..length]));
+        // Linux has not started yet.
+        login.exchange(&mut guest.port, &mut guest.ram);
+        assert_eq!(login.status(), ASKED);
+
+        guest.open();
+        let at = guest.room();
+        // Something about the network before.
+        guest.write(&[JOINED]);
+        login.exchange(&mut guest.port, &mut guest.ram);
+        assert_eq!(login.status(), ASKED);
+        assert_eq!(guest.heard(at, length), b"\x04home\x0dcorrect horse");
+        assert_eq!(login.request, [0; JOIN_MAX]);
+
+        let at = guest.room();
+        guest.write(&[1, WRONG_PASSWORD, 200]);
+        login.exchange(&mut guest.port, &mut guest.ram);
+        assert_eq!(login.status(), WRONG_PASSWORD);
+        assert_eq!(guest.heard(at, 4), [0; 4]);
+    }
+
+    #[test]
+    fn only_what_a_network_can_have_is_asked_for() {
+        let mut out = [0; JOIN_MAX];
+        assert_eq!(encode(&[b'x'; 32], &[b'y'; 63], &mut out), Some(JOIN_MAX));
+        assert!(is_join(&out));
+        assert_eq!(encode(b"", b"", &mut out), Some(2));
+        assert!(is_join(&out[..2]));
+        for (name, password) in [
+            (&[b'x'; 33][..], &b""[..]),
+            (b"home", b"short"),
+            (b"home", &[b'y'; 64]),
+            (b"home", b"line\nbreak"),
+        ] {
+            assert_eq!(encode(name, password, &mut out), None);
+        }
+        for bytes in [
+            &b""[..],
+            b"\x04home",
+            b"\x05home",
+            b"\x04home\x01",
+            b"\x04home\x00\x00",
+            b"\xff",
+        ] {
+            assert!(!is_join(bytes), "{bytes:?}");
+            assert!(!Login::new().ask(bytes));
+        }
+    }
+}
