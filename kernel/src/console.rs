@@ -249,13 +249,15 @@ struct ShellLine {
     last: bool,
     /// Write the line again once the log has ended its line.
     again: bool,
+    /// The text being written moves the cursor to another row or erases there.
+    moved: bool,
 }
 
 const SHELL_LINE: usize = 256;
 
 impl ShellLine {
     const fn new() -> Self {
-        Self { text: [0; SHELL_LINE], len: 0, whole: true, alone: true, last: false, again: false }
+        Self { text: [0; SHELL_LINE], len: 0, whole: true, alone: true, last: false, again: false, moved: false }
     }
 
     fn reset(&mut self) {
@@ -731,19 +733,21 @@ impl Console {
         if self.cx > self.cols || (self.cx == 0 && self.line.len > 0 && self.visible_width() > 0) {
             self.line.alone = false;
         }
+        if core::mem::take(&mut self.line.moved) {
+            self.line.whole = false;
+            self.line.alone = false;
+        }
     }
 
     /// Before a log writer's text: its own row. Blank the shell's line when
     /// it stands alone on this row (it is written again after the log),
     /// else break the line.
     pub fn log_begin(&mut self) {
-        if self.line.last && self.cx != 0 {
+        // The cursor can stand before text on its row.
+        if self.line.last && (self.cx != 0 || (0..self.cols).any(|col| self.cell(col, self.cy) != BLANK)) {
             if self.line.alone && self.line.whole && self.visible_width() == self.cx {
                 self.draw_cursor(false);
-                for col in 0..self.cx {
-                    self.set_cell(col, self.cy, BLANK);
-                    self.draw(col, self.cy, BLANK);
-                }
+                self.blank(self.cy * self.cols..(self.cy + 1) * self.cols);
                 self.cx = 0;
                 // The serial line is a log, not a screen: the line stays there and
                 // is not written again (see `write_line_again`).
@@ -773,14 +777,14 @@ impl Console {
         self.color = Color::Normal;
         let serial = core::mem::replace(&mut self.serial, false);
         if let Ok(s) = core::str::from_utf8(&text[..len]) {
-            crate::terminal::emit(self, s);
+            crate::terminal::emit(self, s, true);
         }
         self.serial = serial;
         text.fill(0);
         self.line.alone = true;
     }
 
-    /// The columns the kept line takes (escapes take none).
+    /// The column after the kept line, or `usize::MAX` if it takes more than one row.
     fn visible_width(&self) -> usize {
         let Ok(s) = core::str::from_utf8(&self.line.text[..self.line.len]) else { return usize::MAX };
         let mut w = 0usize;
@@ -788,13 +792,8 @@ impl Console {
         while let Some(ch) = chars.next() {
             match ch {
                 '\x1b' => {
-                    // `ESC [ params final`, as `terminal::emit` reads it.
-                    if chars.next() == Some('[') {
-                        for p in chars.by_ref() {
-                            if !(p.is_ascii_digit() || p == ';') {
-                                break;
-                            }
-                        }
+                    if let Some(e) = crate::terminal::Escape::read(&mut chars) {
+                        w = self.target(e.last, e.numbers(), (w, 0)).map_or(w, |to| to.0);
                     }
                 }
                 '\x08' => w = w.saturating_sub(1),
@@ -803,8 +802,70 @@ impl Console {
                 c if c.is_control() => {}
                 _ => w += 1,
             }
+            if w > self.cols {
+                return usize::MAX;
+            }
         }
-        if w > self.cols { usize::MAX } else { w }
+        w
+    }
+
+    /// Where `ESC [ n1 ; n2 what` puts the cursor, which is at `at`; `None` if it is not honoured. After the
+    /// last column it counts as being on it, as on other terminals.
+    fn target(&self, what: char, [n1, n2]: [usize; 2], at: (usize, usize)) -> Option<(usize, usize)> {
+        let (right, bottom) = (self.cols.checked_sub(1)?, self.rows.checked_sub(1)?);
+        let (x, y) = (at.0.min(right), at.1.min(bottom));
+        // Counts and places start at 1, and 0 means 1.
+        let n = n1.max(1);
+        Some(match what {
+            'A' => (x, y.saturating_sub(n)),
+            'B' => (x, y.saturating_add(n).min(bottom)),
+            'C' => (x.saturating_add(n).min(right), y),
+            'D' => (x.saturating_sub(n), y),
+            'G' => ((n - 1).min(right), y),
+            'd' => (x, (n - 1).min(bottom)),
+            'H' | 'f' => ((n2.max(1) - 1).min(right), (n - 1).min(bottom)),
+            'J' if n1 < 2 => (x, y),
+            'K' if n1 <= 2 => (x, y),
+            _ => return None,
+        })
+    }
+
+    /// Move the cursor (`A` up, `B` down, `C` right, `D` left, `G` to a column, `d` to a row, `H` and `f`
+    /// to a row and column) or erase (`J` the screen, `K` the row: 0 from the cursor, 1 up to it, 2 all of
+    /// it). `ESC [ 2 J` is [`Console::clear`].
+    pub fn control(&mut self, what: char, numbers: [usize; 2]) {
+        let Some((x, y)) = self.target(what, numbers, (self.cx, self.cy)) else { return };
+        self.draw_cursor(false);
+        // The kept line can hold what stays on its row.
+        self.line.moved |= !matches!(what, 'C' | 'D' | 'G' | 'K');
+        (self.cx, self.cy) = (x, y);
+        let (row, at) = (y * self.cols, y * self.cols + x);
+        match (what, numbers[0]) {
+            ('J', 0) => self.blank(at..self.rows * self.cols),
+            ('J', _) => self.blank(0..at + 1),
+            ('K', 0) => self.blank(at..row + self.cols),
+            ('K', 1) => self.blank(row..at + 1),
+            ('K', _) => self.blank(row..row + self.cols),
+            _ => {}
+        }
+        self.draw_cursor(true);
+        use fmt::Write;
+        let [n1, n2] = numbers;
+        let _ = match what {
+            'H' | 'f' => write!(Serial(self), "\x1b[{n1};{n2}{what}"),
+            _ => write!(Serial(self), "\x1b[{n1}{what}"),
+        };
+    }
+
+    /// Blank cells, counted from the top left one.
+    fn blank(&mut self, cells: core::ops::Range<usize>) {
+        for i in cells {
+            let (col, row) = (i % self.cols, i / self.cols);
+            if self.cell(col, row) != BLANK {
+                self.set_cell(col, row, BLANK);
+                self.draw(col, row, BLANK);
+            }
+        }
     }
 
     fn newline(&mut self) {
@@ -869,6 +930,16 @@ fn blend(bg: u32, fg: u32, i: u8) -> u32 {
 fn serial_str(s: &str) {
     for b in s.bytes() {
         arch::serial_write(b);
+    }
+}
+
+/// The serial side of the console alone.
+struct Serial<'a>(&'a Console);
+
+impl fmt::Write for Serial<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.0.serial_out(s);
+        Ok(())
     }
 }
 
@@ -981,7 +1052,7 @@ pub fn test_scrollback() -> bool {
     let rows4 = |c: &Console| [line(c, 0), line(c, 1), line(c, 2), line(c, 3)];
     let shell = |c: &mut Console, text: &str| {
         c.shell_begin();
-        crate::terminal::emit(c, text);
+        crate::terminal::emit(c, text, true);
         c.shell_end(text);
     };
     let log = |c: &mut Console, text: &str| {
@@ -999,6 +1070,27 @@ pub fn test_scrollback() -> bool {
     shell(&mut c, "\x08 \x08\n");
     log(&mut c, "late\n");
     check("finished_line_stays", rows4(&c) == ["disk ok", "> a", "late", ""] && c.line.len == 0);
+
+    // The cursor moves for the shell, not for a log writer, and stays on the screen.
+    shell(&mut c, "\x1b[2J1\n2\n3\x1b[A\x1b[2Cx\x1b[9B\x1b[99Dy\x1b[1;99Hz\x1b[2;2f-\x1b[3d\x1b[5G+");
+    check("moves", rows4(&c) == ["1          z", "2- x", "3   +", "y"] && (c.cx, c.cy) == (5, 2));
+    shell(&mut c, "\x1b[0;0H\x1b[99C\x1b[99B\x1b[?25l\x1b[1;2;3;4;5;6;7;8;9A\x1b[7n");
+    check("dropped", (c.cx, c.cy) == (11, 3) && line(&c, 3) == "y");
+    shell(&mut c, "\x1b[2;2H\x1b[1K\x1b[3;5H\x1b[J");
+    check("erases", rows4(&c) == ["1          z", "   x", "3", ""]);
+    shell(&mut c, "\x1b[2;9H\x1b[1J\x1b[3H\x1b[2K12345678901\x1b[2D\x1b[K");
+    check("erases_before", rows4(&c) == ["", "", "123456789", ""] && c.cx == 9);
+    c.log_begin();
+    crate::terminal::emit(&mut c, "\x1b[Hlog\x1b[A\n", false);
+    c.log_end();
+    check("log_cannot_move", rows4(&c) == ["", "123456789", "log", ""]);
+    // A line with the cursor in the middle comes back under the log as it was.
+    shell(&mut c, "\x1b[2J> abc\x1b[3D");
+    log(&mut c, "usb\n");
+    check("edited_line_follows_log", rows4(&c) == ["usb", "> abc", "", ""] && (c.cx, c.cy) == (2, 1));
+    shell(&mut c, "\x1b[2D");
+    log(&mut c, "disk\n");
+    check("cursor_first", rows4(&c) == ["usb", "disk", "> abc", ""] && (c.cx, c.cy) == (0, 2));
     drop(c);
     drop(grid);
 
