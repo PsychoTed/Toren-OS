@@ -2,8 +2,8 @@
 
 How Toren gets a machine online without the user looking for a driver. The architecture is
 [ADR-0032](adr/0032-network-stack-and-browser-track.md) (everything in user mode, network as a
-capability); this file is the driver plan and the status. **No network works yet**: only
-`net-service` is written, and nothing starts it.
+capability); this file is the driver plan and the status. **No network works yet**: `net-service` runs, and the
+shell's `net` and `ping` ask it, but there is no driver under it.
 
 **The rule:** the network driver is the one driver that can never be downloaded, because every other
 download goes through it. So it is on every ISO and every installed disk, and nobody has to buy an adapter
@@ -93,7 +93,8 @@ USB adapter / phone          Linux driver VM         native driver, if any
 ## Steps
 
 1. **`net-service`**: link interface, DHCP, DNS and `ping`, IPv4 only so far. **Written**, with host tests
-   against a small network of our own. Not started by the kernel yet.
+   against a small network of our own. The kernel starts it at boot (`kernel/src/net.rs`), and the shell has
+   the network capability for `net` and `ping`. The drivers' endpoint has no sender until the first driver.
 2. **USB networking in QEMU** (`usb-net`, which offers ECM), so that step 1 has a real driver under it. Then
    NCM, with damaged blocks in the tests, and a phone.
 3. **TCP and UDP sockets** for programs, with the per-program network capability.

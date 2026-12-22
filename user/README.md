@@ -229,7 +229,7 @@ the tests run it on the host against a small network of their own:
 cargo test --locked --manifest-path user/Cargo.toml -p net-service
 ```
 
-**Not started by the kernel yet**, and no driver offers a link yet. Its deepest call path fits the 16 KiB
+The kernel starts it at boot; no driver offers a link yet. Its deepest call path fits the 16 KiB
 stack; the largest single frame is 1.2 KiB (release build, 2026-12-22).
 
 ## Script runner
