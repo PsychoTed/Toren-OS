@@ -1099,9 +1099,12 @@ mod target {
         /// Wait until `child` has ended; Ctrl+C ends it. Keys typed
         /// meanwhile are kept for the next line.
         fn wait_child(&mut self, child: OwnedHandle) {
-            let Some(status) = self.wait_status(child.handle(), None) else {
-                return;
-            };
+            if let Some(status) = self.wait_status(child.handle(), None) {
+                self.show_status(status);
+            }
+        }
+
+        fn show_status(&mut self, status: ExitStatus) {
             match status {
                 // The client printed its own error.
                 ExitStatus::Exited(0 | 1) | ExitStatus::Killed => {}

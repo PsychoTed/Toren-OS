@@ -364,6 +364,20 @@ run_case_once() {
         devices=(-drive "if=none,id=nvme-test,format=raw,file=$scratch"
             -device nvme,serial=TOREN0001,drive=nvme-test)
     fi
+    if [[ "$name" = linux-programs ]]; then
+        # A program to start from a file: Toren copies it from the FAT in partition 2 to the file
+        # service (which keeps files in RAM, without a partition of its own).
+        local tfs_disk="$OUT/$name-disk.raw" fat="$OUT/$name-fat.raw"
+        rm -f "$tfs_disk" "$fat"
+        truncate -s 40M "$fat" || return 1
+        mformat -i "$fat" -T 81920 -h 64 -s 32 -F :: || return 1
+        mcopy -i "$fat" "$LINUX_PROGRAMS/linux-hello" ::/hello || return 1
+        python3 -I tests/gpt_disk.py stick "$tfs_disk" "$fat" || return 1
+        rm -f "$fat"
+        devices=(-device pcie-root-port,id=virtio-port
+            -drive "if=none,id=tfs-disk,format=raw,file=$tfs_disk"
+            -device virtio-blk-pci,bus=virtio-port,drive=tfs-disk,disable-legacy=on,disable-modern=off)
+    fi
     local boot1_devices=()
     if [[ "$name" = tfs-disk-ahci* ]]; then
         # The file service on a SATA disk. `tfs-disk-ahci`: the first boot
@@ -1255,7 +1269,8 @@ if grep -q '^linux-programs ' <<< "$selected"; then
             { echo "A Linux test program failed to build (rustup target add x86_64-unknown-linux-musl)." >&2; exit 2; }
     done <<< "linux-hello hello static
 linux-hello-pie hello pie
-linux-edges edges static"
+linux-edges edges static
+linux-lines lines pie"
 fi
 
 echo "$selected" | awk '{print $5, $6}' | sort -u | while read -r v k; do make_iso "$v" "$k"; done

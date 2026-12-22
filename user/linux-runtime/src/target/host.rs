@@ -6,7 +6,8 @@ use crate::pages::{Pages, State};
 use crate::text::Output;
 use alloc::vec::Vec;
 use core::ops::Range;
-use libtoren::{Deadline, Error, Notification, OwnedHandle, clock_get, debug_write, file_time_ns};
+use libtoren::{Deadline, Error, Notification, clock_get, debug_write, file_time_ns};
+use linux_image::input::Input;
 use toren_linux::ram::{PipeTable, Tree};
 use toren_linux::{
     Children, Clock, ExtendedState, Host, HostError, Info, Processes, Protection, Registers,
@@ -26,8 +27,10 @@ pub struct Toren {
     pipes: PipeTable,
     alone: Alone,
     output: [Output; 2],
-    /// Nothing raises it: waiting for it is sleeping.
-    timer: OwnedHandle,
+    /// What the user types.
+    input: &'static Input,
+    /// Raised when there is new input, or the end of it.
+    wake: Notification,
     /// When the library wants to look again ([`Host::interrupt_at`]).
     pub deadline: u64,
 }
@@ -74,21 +77,27 @@ fn new_pages(range: Range<u64>, flags: u64) -> Result<(), HostError> {
 }
 
 impl Toren {
-    pub fn new(code: Vec<Range<u64>>) -> Result<Toren, Error> {
-        Ok(Toren {
+    pub fn new(code: Vec<Range<u64>>, input: &'static Input, wake: Notification) -> Toren {
+        Toren {
             pages: Pages::default(),
             code,
             files: Tree::new(file_time_ns),
             pipes: PipeTable::default(),
             alone: Alone,
             output: Default::default(),
-            timer: Notification::create()?,
+            input,
+            wake,
             deadline: u64::MAX,
-        })
+        }
     }
 
+    /// Until there is input, or `deadline`.
     pub fn sleep(&self, deadline: u64) {
-        let _ = Notification(self.timer.handle()).wait(Deadline::At(deadline));
+        let deadline = match deadline {
+            u64::MAX => Deadline::Never,
+            at => Deadline::At(at),
+        };
+        let _ = self.wake.wait(deadline);
     }
 
     /// Write what is left of the output.
@@ -266,9 +275,8 @@ impl Host for Toren {
         Ok(data.len())
     }
 
-    /// There is no input yet.
-    fn read_console(&mut self, _: &mut [u8]) -> Result<usize, HostError> {
-        Ok(0)
+    fn read_console(&mut self, buf: &mut [u8]) -> Result<usize, HostError> {
+        Ok(self.input.read(buf))
     }
 
     fn console_size(&mut self) -> Option<(u16, u16)> {
@@ -288,7 +296,7 @@ impl Host for Toren {
 
     fn is_ready(&mut self, source: Source) -> bool {
         match source {
-            Source::ConsoleInput => true,
+            Source::ConsoleInput => self.input.is_ready(),
             Source::Child(_) => false,
             Source::Unlocked(file, lock) => {
                 toren_linux::Files::find_lock(&mut self.files, file, lock).is_none()

@@ -914,7 +914,8 @@ order and compares who continues with a simple model of the queues.
 The QEMU case `linux-programs` runs three of the same programs on Toren: `tests/run.sh` compiles `hello` (static and
 position independent) and `edges` with musl and adds them to the image as boot modules, and
 `tests/linux_programs.py` types `linux <program>` and requires the same output and exit status as when the
-program runs on the host. It needs the Rust target `x86_64-unknown-linux-musl`.
+program runs on the host. `hello` also runs from a file that Toren first copies from a FAT
+partition, and `lines` reads lines typed to it. It needs the Rust target `x86_64-unknown-linux-musl`.
 
 ## Unsafe audit (K5)
 

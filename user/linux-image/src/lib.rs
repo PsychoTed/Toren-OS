@@ -12,6 +12,11 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::arithmetic_side_effects))]
 
+#[cfg(test)]
+extern crate alloc;
+
+pub mod input;
+
 use core::ops::Range;
 
 pub const PAGE: u64 = 4096;
