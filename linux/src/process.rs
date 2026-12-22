@@ -3,12 +3,15 @@
 //! A Linux program: loading it, and answering its system calls.
 
 use crate::elf::PHDR_SIZE;
-use crate::files::Files;
+use crate::files::Descriptors;
 use crate::layout::{bytes, words};
 use crate::memory::{PAGE, Place, align_up};
+use crate::paths::{Found, Location, resolve};
 use crate::signals::{Delivery, Signals};
 use crate::stack;
-use crate::{AddressSpace, Clock, ElfError, Errno, Host, HostError, Image, Protection, Range};
+use crate::{
+    AddressSpace, Clock, ElfError, Errno, Files, Host, HostError, Image, Protection, Range,
+};
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use linux_raw_sys::{auxvec as aux, general as nr};
@@ -55,6 +58,8 @@ pub struct Program<'a> {
     pub name: &'a str,
     pub args: &'a [&'a str],
     pub env: &'a [&'a str],
+    /// The folder it starts in, an absolute path.
+    pub folder: &'a str,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -64,6 +69,8 @@ pub enum LoadError {
     NoSpace,
     /// Arguments and environment are too long or contain a zero byte.
     Arguments,
+    /// The folder to start in does not exist.
+    Folder,
     Host(HostError),
 }
 
@@ -101,12 +108,19 @@ pub enum Outcome {
 pub struct Process {
     pub(crate) config: Config,
     pub(crate) memory: AddressSpace,
-    pub(crate) files: Files,
+    pub(crate) files: Descriptors,
     pub(crate) signals: Signals,
     /// Soft and hard limit per resource.
     pub(crate) limits: [[u64; 2]; nr::RLIM_NLIMITS as usize],
     pub(crate) fs_base: u64,
     pub(crate) started: u64,
+    /// The current folder.
+    pub(crate) folder: Location,
+    pub(crate) umask: u16,
+    /// The program's path (`/proc/self/exe`).
+    pub(crate) name: Vec<u8>,
+    /// The thread's short name (`prctl`), padded with zeroes.
+    pub(crate) comm: [u8; 16],
     unsupported: BTreeSet<u32>,
 }
 
@@ -185,6 +199,12 @@ impl Process {
         .ok_or(LoadError::Arguments)?;
         host.write_memory(initial.pointer, &initial.bytes)?;
 
+        let root = Location::root(host.files().root());
+        let folder = resolve(host, &root, program.folder.as_bytes(), true, config.user)
+            .and_then(Found::into_folder)
+            .map_err(|_| LoadError::Folder)?;
+        host.files().hold(folder.node());
+
         let mut limits = [[UNLIMITED; 2]; nr::RLIM_NLIMITS as usize];
         for (resource, limit) in [
             (nr::RLIMIT_STACK, stack_size),
@@ -197,11 +217,15 @@ impl Process {
         }
         let process = Process {
             memory,
-            files: Files::new(),
+            files: Descriptors::new(host.console_size().is_some()),
             signals: Signals::new(),
             limits,
             fs_base: 0,
             started: host.now(Clock::Monotonic),
+            folder,
+            umask: 0o022,
+            name: program.name.into(),
+            comm: crate::calls::short_name(program.name.as_bytes()),
             unsupported: BTreeSet::new(),
             config,
         };
@@ -238,16 +262,72 @@ impl Process {
             nr::__NR_write => self.write(host, a, b, c),
             nr::__NR_readv => self.vectored(host, a, b, c, Self::read),
             nr::__NR_writev => self.vectored(host, a, b, c, Self::write),
-            nr::__NR_pread64 | nr::__NR_pwrite64 | nr::__NR_lseek => {
-                self.files.get(a).and(Err(Errno::ESPIPE))
-            }
-            nr::__NR_close => self.files.close(a).map(|()| 0),
+            nr::__NR_pread64 => self.pread(host, a, b, c, d),
+            nr::__NR_pwrite64 => self.pwrite(host, a, b, c, d),
+            nr::__NR_sendfile => self.sendfile(host, a, b, c, d),
+            nr::__NR_lseek => self.lseek(host, a, b, c),
+            nr::__NR_open => self.open(host, HERE, a, b, c),
+            nr::__NR_openat => self.open(host, a, b, c, d),
+            nr::__NR_creat => self.open(host, HERE, a, CREATE_FLAGS, b),
+            nr::__NR_close => self.close(host, a),
             nr::__NR_dup => self.files.duplicate(a, 0, self.open_files(), false),
-            nr::__NR_dup2 => self.dup2(a, b),
-            nr::__NR_dup3 => self.dup3(a, b, c),
+            nr::__NR_dup2 => self.dup2(host, a, b),
+            nr::__NR_dup3 => self.dup3(host, a, b, c),
             nr::__NR_fcntl => self.fcntl(a, b, c),
+            nr::__NR_flock => self.flock(a, b),
             nr::__NR_ioctl => self.ioctl(host, a, b, c),
+            nr::__NR_fsync | nr::__NR_fdatasync => self.fsync(host, a),
+            nr::__NR_sync => host.files().sync().map(|()| 0).map_err(Errno::from),
+
+            nr::__NR_stat => self.stat(host, HERE, a, b, 0),
+            nr::__NR_lstat => self.stat(host, HERE, a, b, u64::from(nr::AT_SYMLINK_NOFOLLOW)),
+            nr::__NR_newfstatat => self.stat(host, a, b, c, d),
             nr::__NR_fstat => self.fstat(host, a, b),
+            nr::__NR_statfs => self.statfs_path(host, a, b),
+            nr::__NR_fstatfs => self
+                .files
+                .get(a)
+                .map(|_| ())
+                .and_then(|()| self.statfs(host, b)),
+            nr::__NR_access => self.access(host, HERE, a, b, 0),
+            nr::__NR_faccessat => self.access(host, a, b, c, 0),
+            nr::__NR_faccessat2 => self.access(host, a, b, c, d),
+            nr::__NR_readlink => self.readlink(host, HERE, a, b, c),
+            nr::__NR_readlinkat => self.readlink(host, a, b, c, d),
+            nr::__NR_getdents64 => self.getdents(host, a, b, c),
+            nr::__NR_getcwd => self.getcwd(host, a, b),
+            nr::__NR_chdir => self.chdir(host, a),
+            nr::__NR_fchdir => self.fchdir(host, a),
+
+            nr::__NR_mkdir => self.mkdir(host, HERE, a, b),
+            nr::__NR_mkdirat => self.mkdir(host, a, b, c),
+            nr::__NR_rmdir => self.unlink(host, HERE, a, u64::from(nr::AT_REMOVEDIR)),
+            nr::__NR_unlink => self.unlink(host, HERE, a, 0),
+            nr::__NR_unlinkat => self.unlink(host, a, b, c),
+            nr::__NR_rename => self.rename(host, [HERE, a], [HERE, b], 0),
+            nr::__NR_renameat => self.rename(host, [a, b], [c, d], 0),
+            nr::__NR_renameat2 => self.rename(host, [a, b], [c, d], e),
+            nr::__NR_symlink => self.symlink(host, a, HERE, b),
+            nr::__NR_symlinkat => self.symlink(host, a, b, c),
+            nr::__NR_link => self.link(host, [HERE, a], [HERE, b], 0),
+            nr::__NR_linkat => self.link(host, [a, b], [c, d], e),
+            nr::__NR_chmod => self.chmod(host, HERE, a, b),
+            nr::__NR_fchmod => self.fchmod(host, a, b),
+            nr::__NR_fchmodat => self.chmod(host, a, b, c),
+            nr::__NR_chown => self.chown(host, HERE, a, [b, c], 0),
+            nr::__NR_lchown => {
+                self.chown(host, HERE, a, [b, c], u64::from(nr::AT_SYMLINK_NOFOLLOW))
+            }
+            nr::__NR_fchownat => self.chown(host, a, b, [c, d], e),
+            nr::__NR_fchown => self.fchown(a, b, c),
+            nr::__NR_truncate => self.truncate(host, a, b),
+            nr::__NR_ftruncate => self.ftruncate(host, a, b),
+            nr::__NR_utimensat => self.utimensat(host, a, b, c, d),
+            nr::__NR_umask => Ok(u64::from(core::mem::replace(
+                &mut self.umask,
+                (a & 0o777) as u16,
+            ))),
+
             nr::__NR_poll => self.poll_milliseconds(host, a, b, c),
             nr::__NR_ppoll => self.ppoll(host, a, b, c),
 
@@ -282,6 +362,17 @@ impl Process {
             nr::__NR_getuid | nr::__NR_geteuid | nr::__NR_getgid | nr::__NR_getegid => {
                 Ok(u64::from(self.config.user))
             }
+            // No supplementary groups.
+            nr::__NR_getgroups => Ok(0),
+            // There is one user, and no way to become another.
+            nr::__NR_setuid | nr::__NR_setgid => {
+                if a as u32 == self.config.user {
+                    Ok(0)
+                } else {
+                    Err(Errno::EPERM)
+                }
+            }
+            nr::__NR_prctl => self.prctl(host, a, b),
             nr::__NR_arch_prctl => self.arch_prctl(host, a, b),
             nr::__NR_prlimit64 => self.prlimit(host, a, b, c, d),
             nr::__NR_getrlimit => self.prlimit(host, 0, a, 0, b),
@@ -342,6 +433,11 @@ impl Process {
         limit.min(OPEN_FILES) as usize
     }
 }
+
+/// `AT_FDCWD` as a register argument.
+const HERE: u64 = nr::AT_FDCWD as i64 as u64;
+/// What `creat` adds to a path.
+const CREATE_FLAGS: u64 = (nr::O_CREAT | nr::O_WRONLY | nr::O_TRUNC) as u64;
 
 /// `sizeof(struct robust_list_head)`.
 const ROBUST_LIST_SIZE: u64 = 24;

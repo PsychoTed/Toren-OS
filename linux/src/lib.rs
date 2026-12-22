@@ -15,20 +15,27 @@
 #![cfg_attr(not(test), deny(clippy::arithmetic_side_effects))]
 
 extern crate alloc;
+#[cfg(test)]
+extern crate self as toren_linux;
 
 mod calls;
 mod elf;
 mod errno;
+mod file_calls;
 mod files;
 mod host;
 mod layout;
 mod memory;
+mod paths;
 mod process;
 mod signals;
 mod stack;
+#[cfg(test)]
+#[path = "../tests/host/tree.rs"]
+mod tree;
 
 pub use elf::{ElfError, Image, Segment};
 pub use errno::Errno;
-pub use host::{Clock, Host, HostError, Protection, Stream};
+pub use host::{Clock, Entry, Files, Host, HostError, Kind, Metadata, Node, Protection, Stream};
 pub use memory::{AddressSpace, Range};
 pub use process::{Config, LoadError, Outcome, Process, Program, Start};

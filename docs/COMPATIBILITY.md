@@ -64,8 +64,8 @@ Toren when the kernel has what it needs.
 | # | Milestone | Library | On Toren |
 |---|---|---|---|
 | 1 | A static program (musl): output, input, heap, time | done | needs kernel items 1–4 |
-| 2 | File tools in one process: BusyBox `cat`, `ls`, `grep` | next | needs a host for files over TFS |
-| 3 | Signals with handlers, pipes | | kernel item 5 |
+| 2 | File tools in one process: BusyBox `cat`, `ls`, `grep` | done | needs kernel items 1–4 and [files over TFS](#files) |
+| 3 | Signals with handlers, pipes | next | kernel item 5 |
 | 4 | Several processes: `fork`, `execve`, `wait4`; the BusyBox shell | | kernel items 6 and 7 |
 | 5 | Dynamically linked programs (`ld.so`, glibc) | | kernel item 8 |
 | 6 | Threads | | kernel item 7 |
@@ -73,6 +73,25 @@ Toren when the kernel has what it needs.
 | 8 | Graphical programs (the Wayland protocol against our window system) | | far off |
 
 Not web browsers, Steam or graphics first.
+
+### Files
+
+The library resolves paths, keeps the descriptors and applies the permission bits. Its host gives it one
+tree of files, whose root is the program's `/` (the `Files` trait in `linux/src/host.rs`). A program
+sees only that tree; `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom`, `/dev/tty` and
+`/proc/self/exe` are answered by the library.
+
+A host over TFS has inodes, several names per file, atomic rename and changed times to build on. TFS
+misses three things that Linux programs store:
+
+* **Symbolic links.** Shared libraries and most installed Linux software use them.
+* **Permission bits**, at least "may be run". Owners are not needed: everything belongs to the program's
+  one user, and giving a file away is refused.
+* **Setting the changed time**, which `cp -p`, `tar` and `make` do.
+
+Known differences from Linux, accepted for now: access times are not kept (like `noatime`), a shared
+writable mapping of a file is refused with `ENODEV`, a private mapping is a copy made at `mmap`, and
+locks always succeed since only one process uses the files.
 
 ### What the kernel needs, in order
 
@@ -110,6 +129,7 @@ emulator.
 * ~~Should the Linux layer reside in a dedicated service or as a library in each program?~~ Answered in
 ADR-0017: runtime in the process on the hot path, shared services for shared state.
 * ~~Which Linux ABI version are we targeting (kernel version that `uname` reports)?~~ 5.15, see ADR-0042.
-* Where a Linux program's files are: which directories it sees, and which file kinds TFS must store
-  (symbolic links, owners, modes). Decided with milestone 2.
+* Which directories a Linux program sees, and whether TFS itself stores symbolic links and permission
+  bits or the Linux layer keeps them beside the files. Decided when the first Linux program runs on
+  Toren.
 

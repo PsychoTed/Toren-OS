@@ -30,6 +30,8 @@
 //! against its spawner budget and it gets their ids, not `process` handles,
 //! exactly the authority the old kernel shell's commands had.
 
+#![deny(clippy::arithmetic_side_effects)] // DOS-229
+
 use crate::cap::{Object, Table, rights};
 use crate::mm::tryarc::TryArc;
 use crate::programs::{BootModuleGrant, StartError, Target};
@@ -165,7 +167,7 @@ struct Answer {
 
 fn pids(ps: &[&crate::process::Process]) -> Result<Answer, u64> {
     let mut out = Vec::new();
-    out.try_reserve_exact(ps.len() * 8).map_err(|_| NO_MEMORY)?;
+    out.try_reserve_exact(ps.len().checked_mul(8).ok_or(NO_MEMORY)?).map_err(|_| NO_MEMORY)?;
     for p in ps {
         out.extend_from_slice(&p.id.to_le_bytes());
     }
@@ -187,9 +189,10 @@ fn operate(caller: &crate::process::Process, op: u64, raw: &[u8], out_len: usize
             for m in crate::limine::modules().iter().filter(|m| is_program(m)) {
                 let name = m.name.as_bytes();
                 let sep = usize::from(needed > 0);
-                needed = needed.checked_add(sep + name.len()).ok_or(NO_MEMORY)?;
+                let entry = name.len().checked_add(sep).ok_or(NO_MEMORY)?;
+                needed = needed.checked_add(entry).ok_or(NO_MEMORY)?;
                 if needed <= out_len {
-                    out.try_reserve(sep + name.len()).map_err(|_| NO_MEMORY)?;
+                    out.try_reserve(entry).map_err(|_| NO_MEMORY)?;
                     if sep == 1 {
                         out.push(0);
                     }
@@ -239,19 +242,20 @@ fn operate(caller: &crate::process::Process, op: u64, raw: &[u8], out_len: usize
             pids(&[&p])
         }
         OP_SESSION => {
-            if req.arg & !SESSION_MANAGED != 0 || s.is_empty() || s.len() > 1 + crate::programs::SESSION_MAX_CLIENTS {
+            let [compositor, names @ ..] = &s[..] else { return Err(INVALID_ARGUMENT) };
+            if req.arg & !SESSION_MANAGED != 0 || names.len() > crate::programs::SESSION_MAX_CLIENTS {
                 return Err(INVALID_ARGUMENT);
             }
-            let compositor = Target::Module(program(s[0])?);
+            let compositor = Target::Module(program(compositor)?);
             let mut clients = Vec::new();
-            clients.try_reserve_exact(s.len() - 1).map_err(|_| NO_MEMORY)?;
-            for name in &s[1..] {
+            clients.try_reserve_exact(names.len()).map_err(|_| NO_MEMORY)?;
+            for name in names {
                 clients.push(Target::Module(program(name)?));
             }
             let managed = req.arg & SESSION_MANAGED != 0;
             let (p, cs) = crate::programs::start_session(compositor, &clients, managed).map_err(|e| start_error(&e))?;
             let mut all: Vec<&crate::process::Process> = Vec::new();
-            all.try_reserve_exact(1 + cs.len()).map_err(|_| NO_MEMORY)?;
+            all.try_reserve_exact(cs.len().checked_add(1).ok_or(NO_MEMORY)?).map_err(|_| NO_MEMORY)?;
             all.push(&p);
             all.extend(cs.iter().map(|c| &**c));
             pids(&all)
@@ -379,7 +383,7 @@ pub fn test_cap_and_requests() -> bool {
     let caps_ok = authorized(&t, good).is_ok()
         && authorized(&t, weak).is_err()
         && authorized(&t, wrong) == Err(CAP_DENIED)
-        && authorized(&t, good + 1000).is_err()
+        && authorized(&t, good.wrapping_add(1000)).is_err()
         && t.detach(&[good]).is_err();
     t.close_all();
     let mut req = [0u8; 16];

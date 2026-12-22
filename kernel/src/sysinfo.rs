@@ -23,6 +23,8 @@
 //! answer needs, so a caller whose buffer was too small sees it and can ask
 //! again with a larger one.
 
+#![deny(clippy::arithmetic_side_effects)] // DOS-229
+
 use crate::cap::{Object, Table, rights};
 use crate::mm::tryarc::TryArc;
 use crate::syscall::{CAP_DENIED, INVALID_ARGUMENT, INVALID_HANDLE, NO_MEMORY, OK};
@@ -110,8 +112,9 @@ impl Rec {
     fn bytes(&mut self, v: &[u8]) -> &mut Rec {
         // Payloads are fixed by this file and fit; a mistake truncates the
         // record instead of overrunning it.
-        let end = (self.n + v.len()).min(self.b.len());
-        self.b[self.n..end].copy_from_slice(&v[..end - self.n]);
+        let end = self.n.saturating_add(v.len()).min(self.b.len());
+        let to = &mut self.b[self.n..end];
+        to.copy_from_slice(&v[..to.len()]);
         self.n = end;
         self
     }
@@ -135,10 +138,7 @@ impl Rec {
     /// `s` in exactly `width` bytes: cut at a character boundary, padded
     /// with zeros.
     fn str(&mut self, s: &str, width: usize) -> &mut Rec {
-        let mut end = s.len().min(width);
-        while !s.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = s.floor_char_boundary(width);
         self.bytes(&s.as_bytes()[..end]);
         for _ in end..width {
             self.u8(0);
@@ -148,10 +148,9 @@ impl Rec {
 
     /// The finished record, its size in the header, padded to 8 bytes.
     fn done(&mut self) -> &[u8] {
-        while !self.n.is_multiple_of(8) && self.n < self.b.len() {
-            self.b[self.n] = 0;
-            self.n += 1;
-        }
+        let end = self.n.next_multiple_of(8).min(self.b.len());
+        self.b[self.n..end].fill(0);
+        self.n = end;
         let size = self.n as u16;
         self.b[2..4].copy_from_slice(&size.to_le_bytes());
         &self.b[..self.n]
@@ -625,7 +624,7 @@ pub fn test_cap_and_records() -> bool {
     let caps_ok = authorized(&t, info).is_ok()
         && authorized(&t, weak).is_err()
         && authorized(&t, wrong) == Err(CAP_DENIED)
-        && authorized(&t, info + 1000).is_err()
+        && authorized(&t, info.wrapping_add(1000)).is_err()
         && t.detach(&[info]).is_err();
     t.close_all();
     // A 3-byte payload is padded to 8 and the size written; a record that

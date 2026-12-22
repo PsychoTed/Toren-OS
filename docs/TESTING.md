@@ -290,6 +290,16 @@ The hardware test ISO runs the self-test case, the stress test and the hardware 
 PC, with every disk read-only, and ends with a PASS/FAIL summary and a machine name: see
 [HWTEST.md](HWTEST.md).
 
+## Checked arithmetic (`make kernel-lint`)
+
+The kernel modules where system calls arrive (`syscall.rs`, `arch/x86_64/user.rs`, `sysinfo.rs`,
+`launcher.rs`, `terminal.rs`, `input.rs` and the ring index in `ring.rs`) deny clippy's
+`arithmetic_side_effects` (DOS-229). Plain arithmetic that could overflow does not pass CI there: values
+from user space use `checked_*` and return an error, intended wrapping is written `wrapping_*`, and an
+exception is an `#[expect]` with its reason. `make kernel-lint` runs clippy on both kernels and the
+aarch64 skeleton; other clippy warnings are shown but do not fail. The remaining modules are tracked in
+[#640](https://github.com/PsychoTed/Toren-OS/issues/640).
+
 ## Fuzzing
 
 - All parsers of external data: ACPI tables, syscall arguments, IPC messages, TFS structures,
@@ -847,6 +857,12 @@ whose memory the library builds from nothing (ADR-0042). `edges` prints the answ
 odd or invalid calls, so every error number is compared with Linux. Property tests keep the library's map
 of the address space equal to what the host really mapped, over random sequences of `mmap`, `munmap`,
 `mprotect`, `mremap` and `brk`.
+
+`files` does the same as `edges` for about 200 file calls, and the test also compares the files that both
+runs leave (kind, permissions, contents). A row of about 75 BusyBox commands, each starting with what the
+one before it left, shows that ordinary tools work; BusyBox (GPL) is only run, from the package
+`busybox-static`. A property test makes random file calls with random arguments and checks that the
+library keeps its contract with the host and forgets no open file.
 
 ## Unsafe audit (K5)
 

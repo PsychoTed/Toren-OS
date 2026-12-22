@@ -8,12 +8,12 @@ publish = false
 
 [dependencies]
 # Linux constants and struct layouts (docs/COMPATIBILITY.md), generated from the uapi headers.
-linux-raw-sys = { version = "=0.12.1", default-features = false, features = ["no_std", "general", "errno", "ioctl", "auxvec", "system"] }
+linux-raw-sys = { version = "=0.12.1", default-features = false, features = ["no_std", "general", "errno", "ioctl", "auxvec", "prctl", "system"] }
 
 [dev-dependencies]
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 
-# The test host that runs real Linux programs through the library (tests/ptrace/).
+# The test host that runs real Linux programs through the library (tests/host/).
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
 libc = "0.2"
 

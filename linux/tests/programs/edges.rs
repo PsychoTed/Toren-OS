@@ -3,30 +3,12 @@
 //! System calls with unusual arguments. Prints every result, so that the test can compare the
 //! library's answers with Linux's.
 
-use std::arch::asm;
+#[macro_use]
+mod call;
+
+use call::call;
 
 const PAGE: usize = 4096;
-
-fn call(number: usize, args: [usize; 6]) -> isize {
-    let result;
-    // SAFETY: the program only passes addresses it can lose.
-    unsafe {
-        asm!("syscall", inlateout("rax") number => result, in("rdi") args[0], in("rsi") args[1],
-            in("rdx") args[2], in("r10") args[3], in("r8") args[4], in("r9") args[5],
-            out("rcx") _, out("r11") _);
-    }
-    result
-}
-
-macro_rules! show {
-    ($what:literal, $number:expr $(, $arg:expr)*) => {{
-        #[allow(unused_mut)]
-        let mut args = [0usize; 6];
-        let given: &[usize] = &[$($arg),*];
-        args[..given.len()].copy_from_slice(given);
-        println!("{}: {}", $what, call($number, args));
-    }};
-}
 
 const READ: usize = 0;
 const WRITE: usize = 1;
@@ -48,6 +30,8 @@ const DUP2: usize = 33;
 const NANOSLEEP: usize = 35;
 const FCNTL: usize = 72;
 const SIGALTSTACK: usize = 131;
+const PRCTL: usize = 157;
+const SETUID: usize = 105;
 const ARCH_PRCTL: usize = 158;
 const FUTEX: usize = 202;
 const SETAFFINITY_GET: usize = 204;
@@ -169,6 +153,12 @@ fn main() {
     show!("futex at an odd address", FUTEX, buf_at + 17, 128, 7, buf_at);
     show!("futex without bits", FUTEX, buf_at + 16, 137, 7, buf_at, 0, 0);
     show!("wake nobody", FUTEX, buf_at + 16, 129, 1);
+
+    show!("set the name", PRCTL, 15, c"a name that is too long".as_ptr() as usize);
+    show!("get the name", PRCTL, 16, buf_at);
+    println!("{:x?}", &buf[..2]);
+    show!("name at a bad address", PRCTL, 15, bad);
+    show!("become root", SETUID, 0);
 
     show!("small CPU set", SETAFFINITY_GET, 0, 4, buf_at);
     show!("odd CPU set", SETAFFINITY_GET, 0, 9, buf_at);

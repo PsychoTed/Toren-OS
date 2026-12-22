@@ -30,11 +30,14 @@
 //! last `console-host` capability closes, the shell is killed; when the
 //! shell has ended, the window reads `PEER_DEAD` once the output is drained.
 
+#![deny(clippy::arithmetic_side_effects)] // DOS-229
+
 use crate::arch::Key;
 use crate::cap::{Object, rights};
 use crate::console::{CONSOLE, Color};
 use crate::ipc::Notification;
 use crate::mm::tryarc::TryArc;
+use crate::ring::RingIndex;
 use crate::sync::Mutex;
 use crate::process::Process;
 use crate::syscall::{CAP_DENIED, INVALID_ARGUMENT, INVALID_HANDLE, NO_MEMORY, OK, PEER_DEAD, WOULD_BLOCK};
@@ -70,17 +73,15 @@ pub const OUTPUT_MAX: usize = 16 * 1024;
 
 struct Inner {
     keys: [u32; QUEUE_KEYS],
-    head: usize,
-    len: usize,
+    ring: RingIndex<QUEUE_KEYS>,
     notify: Option<(TryArc<Notification>, u64)>,
 }
 
 /// The output side of a pseudo-console: a byte ring, always whole UTF-8
-/// characters between `head` and `head + len` (every write is a `str`).
+/// characters in the slots in use (every write is a `str`).
 struct Output {
     buf: Vec<u8>,
-    head: usize,
-    len: usize,
+    ring: RingIndex<OUTPUT_MAX>,
     /// Raised when output arrives or the shell has ended.
     notify: Option<(TryArc<Notification>, u64)>,
 }
@@ -132,7 +133,7 @@ impl Terminal {
     pub fn create() -> Option<TryArc<Terminal>> {
         TryArc::new(Terminal {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            inner: Mutex::new(Inner { keys: [0; QUEUE_KEYS], head: 0, len: 0, notify: None }),
+            inner: Mutex::new(Inner { keys: [0; QUEUE_KEYS], ring: RingIndex::new(), notify: None }),
             pty: None,
         })
         .ok()
@@ -145,9 +146,9 @@ impl Terminal {
         buf.resize(OUTPUT_MAX, 0);
         let term = TryArc::new(Terminal {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            inner: Mutex::new(Inner { keys: [0; QUEUE_KEYS], head: 0, len: 0, notify: None }),
+            inner: Mutex::new(Inner { keys: [0; QUEUE_KEYS], ring: RingIndex::new(), notify: None }),
             pty: Some(Pty {
-                out: Mutex::new(Output { buf, head: 0, len: 0, notify: None }),
+                out: Mutex::new(Output { buf, ring: RingIndex::new(), notify: None }),
                 leader_id: AtomicU64::new(0),
                 leader: Mutex::new(Weak::new()),
                 leader_gone: AtomicBool::new(false),
@@ -213,27 +214,22 @@ impl Terminal {
     /// and the window still reads. `false` for the screen's console.
     pub(crate) fn pty_write(&self, text: &str) -> bool {
         let Some(pty) = &self.pty else { return false };
-        let mut rest = text.as_bytes();
+        let mut rest = text;
         while !rest.is_empty() {
             if pty.host_gone.load(Ordering::Acquire) {
                 return true;
             }
             let raise = {
                 let mut o = pty.out.lock();
-                let room = OUTPUT_MAX - o.len;
                 // Whole characters only, so the window never reads half
-                // of one (`rest` starts on a boundary).
-                let mut n = rest.len().min(room);
-                while n < rest.len() && n > 0 && rest[n] & 0xC0 == 0x80 {
-                    n -= 1;
-                }
-                for &b in &rest[..n] {
-                    let at = (o.head + o.len) % OUTPUT_MAX;
+                // of one.
+                let (fits, left) = rest.split_at(rest.floor_char_boundary(o.ring.room()));
+                for &b in fits.as_bytes() {
+                    let Some(at) = o.ring.push() else { break };
                     o.buf[at] = b;
-                    o.len += 1;
                 }
-                rest = &rest[n..];
-                if n > 0 { o.notify.clone() } else { None }
+                rest = left;
+                if !fits.is_empty() { o.notify.clone() } else { None }
             };
             if let Some((n, bits)) = raise {
                 n.raise(bits);
@@ -254,18 +250,16 @@ impl Terminal {
     pub(crate) fn pty_read(&self, out: &mut [u8]) -> Result<usize, u64> {
         let Some(pty) = &self.pty else { return Err(CAP_DENIED) };
         let mut o = pty.out.lock();
-        if o.len == 0 {
+        if o.ring.is_empty() {
             return if pty.leader_gone.load(Ordering::Acquire) { Err(PEER_DEAD) } else { Ok(0) };
         }
-        let mut n = o.len.min(out.len());
-        while n < o.len && n > 0 && o.buf[(o.head + n) % OUTPUT_MAX] & 0xC0 == 0x80 {
-            n -= 1;
-        }
+        // The longest cut that does not leave a continuation byte behind.
+        let starts_char = |n: &usize| o.ring.nth(*n).is_none_or(|at| o.buf[at] & 0xC0 != 0x80);
+        let n = (0..=o.ring.len().min(out.len())).rev().find(starts_char).unwrap_or(0);
         for slot in out[..n].iter_mut() {
-            *slot = o.buf[o.head];
-            o.head = (o.head + 1) % OUTPUT_MAX;
+            let Some(at) = o.ring.pop() else { break };
+            *slot = o.buf[at];
         }
-        o.len -= n;
         Ok(n)
     }
 
@@ -278,7 +272,7 @@ impl Terminal {
         }
         let (old, now) = {
             let mut o = pty.out.lock();
-            (core::mem::replace(&mut o.notify, notify.clone()), o.len > 0 || pty.leader_gone.load(Ordering::Acquire))
+            (core::mem::replace(&mut o.notify, notify.clone()), !o.ring.is_empty() || pty.leader_gone.load(Ordering::Acquire))
         };
         if let Some((n, _)) = old {
             n.holder_gone(rights::SEND);
@@ -300,14 +294,13 @@ impl Terminal {
         }
         let (raise, n) = {
             let mut q = self.inner.lock();
-            let n = keys.len().min(QUEUE_KEYS - q.len);
+            let n = keys.len().min(q.ring.room());
             if n == 0 {
                 return Err(WOULD_BLOCK);
             }
             for &k in &keys[..n] {
-                let at = (q.head + q.len) % QUEUE_KEYS;
+                let Some(at) = q.ring.push() else { break };
                 q.keys[at] = k;
-                q.len += 1;
             }
             (q.notify.clone(), n)
         };
@@ -321,12 +314,8 @@ impl Terminal {
     pub fn push(&self, key: u32) {
         let raise = {
             let mut q = self.inner.lock();
-            if q.len == QUEUE_KEYS {
-                return;
-            }
-            let at = (q.head + q.len) % QUEUE_KEYS;
+            let Some(at) = q.ring.push() else { return };
             q.keys[at] = key;
-            q.len += 1;
             q.notify.clone()
         };
         if let Some((n, bits)) = raise {
@@ -336,17 +325,16 @@ impl Terminal {
 
     /// Keys waiting (the test case types no faster than the shell reads).
     pub fn pending(&self) -> usize {
-        self.inner.lock().len
+        self.inner.lock().ring.len()
     }
 
     fn read(&self, out: &mut [u32]) -> usize {
         let mut q = self.inner.lock();
-        let n = q.len.min(out.len());
+        let n = q.ring.len().min(out.len());
         for slot in out[..n].iter_mut() {
-            *slot = q.keys[q.head];
-            q.head = (q.head + 1) % QUEUE_KEYS;
+            let Some(at) = q.ring.pop() else { break };
+            *slot = q.keys[at];
         }
-        q.len -= n;
         n
     }
 
@@ -358,7 +346,7 @@ impl Terminal {
         }
         let (old, pending) = {
             let mut q = self.inner.lock();
-            (core::mem::replace(&mut q.notify, notify.clone()), q.len > 0)
+            (core::mem::replace(&mut q.notify, notify.clone()), !q.ring.is_empty())
         };
         if let Some((n, _)) = old {
             n.holder_gone(rights::SEND);
@@ -444,18 +432,17 @@ pub(crate) fn emit(c: &mut crate::console::Console, text: &str) {
                 }
                 // Parameters: digits and ';', at most 16 of them.
                 let mut params = [0u8; 16];
-                let mut n = 0;
+                let mut slots = params.iter_mut();
                 let mut last = None;
                 for p in chars.by_ref() {
-                    if (p.is_ascii_digit() || p == ';') && n < params.len() {
-                        params[n] = p as u8;
-                        n += 1;
+                    if (p.is_ascii_digit() || p == ';') && let Some(slot) = slots.next() {
+                        *slot = p as u8;
                     } else {
                         last = Some(p);
                         break;
                     }
                 }
-                let params = core::str::from_utf8(&params[..n]).unwrap_or("");
+                let params = core::str::from_utf8(&params).unwrap_or("").trim_end_matches('\0');
                 match last {
                     Some('m') => c.set_color(sgr_color(params)),
                     Some('J') if params == "2" => c.clear(),
@@ -508,16 +495,16 @@ pub fn sys_read(handle: u64, buf: u64, max: u64) -> (u64, u64) {
     };
     let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
     // Check the buffer first, so no key is lost to a bad pointer.
-    if p.space().copy_to_user(buf, &[0u8; READ_MAX * 4][..max * 4]).is_err() {
+    let mut out = [[0u8; 4]; READ_MAX];
+    if p.space().copy_to_user(buf, out[..max].as_flattened()).is_err() {
         return (INVALID_ARGUMENT, 0);
     }
     let mut keys = [0u32; READ_MAX];
     let n = t.read(&mut keys[..max]);
-    let mut out = [0u8; READ_MAX * 4];
-    for (b, k) in out.chunks_exact_mut(4).zip(&keys[..n]) {
-        b.copy_from_slice(&k.to_le_bytes());
+    for (b, k) in out.iter_mut().zip(&keys[..n]) {
+        *b = k.to_le_bytes();
     }
-    match p.space().copy_to_user(buf, &out[..n * 4]) {
+    match p.space().copy_to_user(buf, out[..n].as_flattened()) {
         Ok(()) => (OK, n as u64),
         Err(_) => (INVALID_ARGUMENT, 0),
     }
@@ -621,13 +608,13 @@ pub fn sys_host(handle: u64, op: u64, a: u64, b: u64) -> (u64, u64) {
     match op {
         HOST_INPUT => {
             let Ok(n @ 1..=READ_MAX) = usize::try_from(b) else { return (INVALID_ARGUMENT, 0) };
-            let mut raw = [0u8; READ_MAX * 4];
-            if p.space().copy_from_user(a, &mut raw[..n * 4]).is_err() {
+            let mut raw = [[0u8; 4]; READ_MAX];
+            if p.space().copy_from_user(a, raw[..n].as_flattened_mut()).is_err() {
                 return (INVALID_ARGUMENT, 0);
             }
             let mut keys = [0u32; READ_MAX];
-            for (k, b) in keys.iter_mut().zip(raw.chunks_exact(4)) {
-                *k = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            for (k, b) in keys.iter_mut().zip(&raw) {
+                *k = u32::from_le_bytes(*b);
             }
             match t.host_push(&keys[..n]) {
                 Ok(n) => (OK, n as u64),
@@ -687,9 +674,9 @@ pub fn test_pty_unit() -> bool {
     let mut keys = [0u32; 4];
     ok &= t.read(&mut keys) == 2 && keys[..2] == ['a' as u32, KEY_ENTER];
     let full = [u32::from(b'x'); READ_MAX];
-    let mut typed = 0;
+    let mut typed = 0usize;
     while let Ok(n) = t.host_push(&full) {
-        typed += n;
+        typed = typed.saturating_add(n);
     }
     ok &= typed == QUEUE_KEYS && t.host_push(&full) == Err(WOULD_BLOCK);
     // "a" then a two-byte character: a 2-byte read stops before it.
@@ -698,6 +685,17 @@ pub fn test_pty_unit() -> bool {
     ok &= t.pty_read(&mut out) == Ok(1) && out[0] == b'a';
     ok &= t.pty_read(&mut out) == Ok(2) && &out == "\u{e5}".as_bytes();
     ok &= t.pty_read(&mut out) == Ok(1) && t.pty_read(&mut out) == Ok(0);
+    // Fill the output exactly, wrapping inside a character, and read it back.
+    let part = "\u{e5}".repeat(32);
+    for _ in 0..OUTPUT_MAX / 64 {
+        ok &= t.pty_write(&part);
+    }
+    let (mut chunk, mut left) = ([0u8; 63], OUTPUT_MAX);
+    while let Ok(n @ 1..) = t.pty_read(&mut chunk) {
+        ok &= core::str::from_utf8(&chunk[..n]).is_ok_and(|s| s.chars().all(|c| c == '\u{e5}'));
+        left = left.saturating_sub(n);
+    }
+    ok &= left == 0;
     // The screen's console has none of this.
     let screen = Terminal::create();
     ok &= screen.as_ref().is_some_and(|c| !c.pty_write("x") && c.pty_read(&mut out) == Err(CAP_DENIED));
