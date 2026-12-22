@@ -71,7 +71,7 @@ of the shipped kernel (when decided: 380 KiB with self-tests, 272 KiB without).
   `n` must equal `tests/selftests.txt` exactly, so a self-test cannot be lost to a wrong `cfg` without that
   file changing in the same PR. A case that needs the self-tests (`selftest`, `parked`, `ap_alloc_fail`)
   fails on a kernel without them (`error selftests_not_built`), never an empty pass.
-- `make check-arm` builds the aarch64 skeleton with and without the feature. Both kernels build without warnings.
+- `make check-arm` builds the aarch64 kernel with and without the feature. Both kernels build without warnings.
 
 - The kernel writes machine-readable lines starting with `TEST: ` on the serial port and exits QEMU via
   the `isa-debug-exit` device (port 0xF4): QEMU code **33 = pass, 35 = fail**. Timeout, panic,
@@ -180,6 +180,11 @@ of the shipped kernel (when decided: 380 KiB with self-tests, 272 KiB without).
   functions (DOS-019); add arbitrary memory as free or reclaim bootloader memory
   without `unsafe` (DOS-022). Takes a few seconds.
 - `make check-arm` is included.
+- **aarch64** (`make test-arm`, `tests/aarch64.sh`, [AARCH64.md](AARCH64.md)): boots both aarch64 kernels in
+  QEMU `virt`, in EL1 and EL2, with the self-tests and the crash cases. QEMU code 16 = pass, 17 = fail
+  (semihosting). `tests/aarch64-selftests.txt` lists the self-tests that cannot pass yet; the case fails
+  if another one fails, and also if a listed one starts to pass. In CI it is the job `aarch64`, which
+  `qemu` does not require yet.
 - The test script is `tests/run.sh`. Logs: `build/test/<case>.log` (serial console) and `build/test/<case>.qemu.log` (QEMU's
   resets and guest errors). If QEMU exits without a test result (timeout, triple fault = QEMU code 0)
   the end of both is written directly in the output, so that a failure in CI can be read without the artifacts. On
@@ -349,7 +354,7 @@ The kernel modules where system calls arrive (`syscall.rs`, `arch/x86_64/user.rs
 `arithmetic_side_effects` (DOS-229). Plain arithmetic that could overflow does not pass CI there: values
 from user space use `checked_*` and return an error, intended wrapping is written `wrapping_*`, and an
 exception is an `#[expect]` with its reason. `make kernel-lint` runs clippy on both kernels and the
-aarch64 skeleton; other clippy warnings are shown but do not fail. The remaining modules are tracked in
+aarch64 kernel; other clippy warnings are shown but do not fail. The remaining modules are tracked in
 [#640](https://github.com/PsychoTed/Toren-OS/issues/640).
 
 ## Fuzzing

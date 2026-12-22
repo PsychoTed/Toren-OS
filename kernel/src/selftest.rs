@@ -1848,7 +1848,7 @@ impl Crash {
 
     pub fn expected(self) -> Expected {
         match self {
-            Crash::Ud => Expected::Vector(6),
+            Crash::Ud => Expected::Vector(crate::arch::UNDEFINED_INSTRUCTION),
             Crash::Wx | Crash::Hhdm | Crash::Relro => Expected::Reason(crate::panic::FaultReason::WriteReadonly),
             Crash::Nx => Expected::Reason(crate::panic::FaultReason::ExecNx),
             Crash::Null => Expected::Reason(crate::panic::FaultReason::Null),

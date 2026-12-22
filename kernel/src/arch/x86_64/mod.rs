@@ -25,14 +25,18 @@ mod pci_nvme;
 mod pci_virtio;
 mod pci_xhci;
 mod port;
-mod ring;
 mod serial;
 pub mod user;
 
-use super::{DateTime, Key, Keymap, Protection, Security};
-use core::sync::atomic::{AtomicU8, Ordering};
+use super::{DateTime, Key, Keymap, Protection, Security, ring};
 
 pub const NAME: &str = "x86_64";
+/// Kernel stacks that exist after boot: on the first core (the kernel's, the idle thread's,
+/// three IST stacks: double fault, NMI, machine check, and the entry page, `gdt`) and on each of the
+/// others (start stack, three IST stacks and entry page). The test mode checks them.
+pub const BOOT_STACKS: (usize, usize) = (6, 5);
+/// What the fault report calls an undefined instruction (vector 6, #UD).
+pub const UNDEFINED_INSTRUCTION: u64 = 6;
 
 /// Tidig init: inga avbrott, seriell port, egen GDT/TSS och undantagstabell.
 pub fn init() {
@@ -208,81 +212,6 @@ pub fn serial_write(byte: u8) {
     serial::write(byte);
 }
 
-// Liten tillståndsmaskin för escape-sekvenser och UTF-8 från seriell terminal.
-static SER_STATE: AtomicU8 = AtomicU8::new(0);
-static SER_UTF8: AtomicU8 = AtomicU8::new(0);
-
-fn poll_serial() -> Option<Key> {
-    let b = serial::read()?;
-    match SER_STATE.load(Ordering::Relaxed) {
-        1 => {
-            SER_STATE.store(if b == b'[' { 2 } else { 0 }, Ordering::Relaxed);
-            // The key alone could also be the start of a sequence, so it takes two.
-            return (b == 0x1B).then_some(Key::Escape);
-        }
-        2 => {
-            SER_STATE.store(0, Ordering::Relaxed);
-            return match b {
-                b'A' => Some(Key::Up),
-                b'B' => Some(Key::Down),
-                b'C' => Some(Key::Right),
-                b'D' => Some(Key::Left),
-                b'H' => Some(Key::Home),
-                b'F' => Some(Key::End),
-                b'0'..=b'9' => {
-                    SER_UTF8.store(b, Ordering::Relaxed);
-                    SER_STATE.store(4, Ordering::Relaxed);
-                    None
-                }
-                _ => None,
-            };
-        }
-        // `ESC [ digit`: up to the last character of the sequence.
-        4 => {
-            if matches!(b, b' '..=b'?') {
-                // More than one digit: none of ours.
-                SER_UTF8.store(0, Ordering::Relaxed);
-                return None;
-            }
-            SER_STATE.store(0, Ordering::Relaxed);
-            return match (b, SER_UTF8.load(Ordering::Relaxed)) {
-                (b'~', b'1' | b'7') => Some(Key::Home),
-                (b'~', b'4' | b'8') => Some(Key::End),
-                (b'~', b'2') => Some(Key::Insert),
-                (b'~', b'3') => Some(Key::Delete),
-                _ => None,
-            };
-        }
-        3 => {
-            SER_STATE.store(0, Ordering::Relaxed);
-            let lead = SER_UTF8.load(Ordering::Relaxed) as u32;
-            let cp = ((lead & 0x1F) << 6) | (b as u32 & 0x3F);
-            return char::from_u32(cp).map(Key::Char);
-        }
-        _ => {}
-    }
-    match b {
-        0x1B => {
-            SER_STATE.store(1, Ordering::Relaxed);
-            None
-        }
-        0xC0..=0xDF => {
-            SER_UTF8.store(b, Ordering::Relaxed);
-            SER_STATE.store(3, Ordering::Relaxed);
-            None
-        }
-        b'\r' | b'\n' => Some(Key::Enter),
-        0x08 | 0x7F => Some(Key::Backspace),
-        b'\t' => Some(Key::Tab),
-        0x03 => Some(Key::CtrlC),
-        0x04 => Some(Key::CtrlD),
-        0x0C => Some(Key::CtrlL),
-        0x01..=0x1A => Some(Key::Ctrl(char::from(b'a' + b - 1))),
-        0x20..=0x7E => Some(Key::Char(b as char)),
-        _ => None,
-    }
-}
-
 /// One raw byte from the PS/2 keyboard or mouse (routed by `crate::input`).
 pub fn raw_input() -> Option<crate::arch::RawInput> {
     keyboard::raw_input()
@@ -306,7 +235,7 @@ pub fn decode_key_event(extended: bool, code: u8) -> Option<Key> {
 
 /// A key from the serial console.
 pub fn poll_serial_key() -> Option<Key> {
-    poll_serial()
+    super::serial_keys::decode(serial::read()?)
 }
 
 pub fn halt() -> ! {

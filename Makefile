@@ -12,6 +12,8 @@
 #   make run-uefi runs in QEMU with UEFI firmware (OVMF)
 #   make run-serial  runs without a window, the terminal becomes the system console
 #   make check-arm   checks that the kernel compiles for aarch64
+#   make test-arm    boots the aarch64 kernel in QEMU's `virt` machine (docs/AARCH64.md)
+#   make run-arm     the same in a window, without tests
 #   make kernel-lint runs clippy on the kernel (denied lints fail)
 #   make test        automated tests in QEMU (BIOS + UEFI), see docs/TESTING.md
 #   make metrics     shows resource metrics over time (tests/metrics.tsv + tests/metrics.d/)
@@ -30,6 +32,8 @@ KERNEL_LTO ?=
 KERNEL_CARGO_ENV := $(if $(KERNEL_LTO),CARGO_PROFILE_RELEASE_LTO=$(KERNEL_LTO))
 USER_FEATURES ?=
 TARGET     := $(ARCH)-unknown-none
+# Soft float: a program's SIMD registers must never be used inside the kernel.
+TARGET_ARM := aarch64-unknown-none-softfloat
 KERNEL_TARGET_DIR ?= target
 KERNEL     := kernel/$(KERNEL_TARGET_DIR)/$(TARGET)/release/kernel
 # The kernel with the cargo feature `selftest`, in its own target directory so
@@ -41,6 +45,7 @@ ISO_SELFTEST := build/toren-$(ARCH)-selftest.iso
 LIMINE_DIR ?= vendor/limine
 LIMINE_TAG := v11.x-binary
 OVMF       ?= /usr/share/ovmf/OVMF.fd
+AAVMF      ?= /usr/share/qemu-efi-aarch64/QEMU_EFI.fd
 # User programs (user/<name>, static ELF), loaded as boot modules from
 # /boot/user/<name> (limine.conf lists them, docs/ABI.md "Process startup").
 # Standalone crates (user/<name>, own target directory) and members of the
@@ -91,7 +96,7 @@ ESP_IMAGE := build/esp.img
 ESP_SPARSE := build/esp.sparse
 QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
-.PHONY: all user installer esp-image kernel kernel-selftest iso iso-selftest iso-hwtest img-hwtest run run-selftest run-uefi run-serial check-arm kernel-lint app-docs test test-build-checks metrics metrics-add \
+.PHONY: all user installer esp-image kernel kernel-selftest iso iso-selftest iso-hwtest img-hwtest run run-selftest run-uefi run-serial check-arm test-arm run-arm kernel-lint app-docs test test-build-checks metrics metrics-add \
         changelog-check changelog-preview changelog-release test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions test-virtual-machine \
         test-virtual-guest-emulated test-driver-vm test-driver-vm-emulated clean
 
@@ -247,8 +252,25 @@ run-serial: iso
 	qemu-system-x86_64 $(QEMU_FLAGS) -nographic
 
 check-arm:
-	cd kernel && cargo build --locked --release --target aarch64-unknown-none
-	cd kernel && cargo build --locked --release --target aarch64-unknown-none --features selftest --target-dir target/selftest
+	cd kernel && cargo build --locked --release --target $(TARGET_ARM)
+	cd kernel && cargo build --locked --release --target $(TARGET_ARM) --features selftest --target-dir target/selftest
+
+test-arm: check-arm $(LIMINE_DIR)
+	AAVMF=$(AAVMF) LIMINE_DIR=$(LIMINE_DIR) tests/aarch64.sh
+
+# A FAT disk with Limine and the kernel, no programs yet: it ends at the recovery screen.
+IMG_ARM := build/toren-aarch64.img
+run-arm: check-arm $(LIMINE_DIR)
+	mkdir -p build
+	rm -f $(IMG_ARM)
+	printf 'timeout: 0\n\n/Toren OS\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    resolution: 1024x768\n    cmdline: boottrace\n' > build/limine-arm.conf
+	mformat -C -i $(IMG_ARM) -T 131072 -h 64 -s 32 -F ::
+	mmd -i $(IMG_ARM) ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine
+	mcopy -i $(IMG_ARM) $(LIMINE_DIR)/BOOTAA64.EFI ::/EFI/BOOT/
+	mcopy -i $(IMG_ARM) kernel/target/$(TARGET_ARM)/release/kernel ::/boot/kernel
+	mcopy -i $(IMG_ARM) build/limine-arm.conf ::/boot/limine/limine.conf
+	qemu-system-aarch64 -M virt,gic-version=2,acpi=off -cpu cortex-a76 -m 512M -bios $(AAVMF) \
+	    -drive file=$(IMG_ARM),format=raw,if=virtio -device ramfb -no-reboot -serial stdio
 
 # Clippy on the kernel. Its warnings are only shown; what fails is a lint a
 # module denies itself: `arithmetic_side_effects` in the modules where system
@@ -256,10 +278,10 @@ check-arm:
 kernel-lint:
 	cd kernel && cargo clippy --locked --release --target x86_64-unknown-none
 	cd kernel && cargo clippy --locked --release --target x86_64-unknown-none --features selftest
-	cd kernel && cargo clippy --locked --release --target aarch64-unknown-none
+	cd kernel && cargo clippy --locked --release --target $(TARGET_ARM)
 
 # The tests build both kernels (release and with self-tests), check that the
-# aarch64 skeleton compiles with and without them, and boot both in QEMU.
+# aarch64 kernel compiles with and without them, and boot both in QEMU.
 test: iso iso-selftest test-build-checks
 	OVMF=$(OVMF) tests/run.sh
 
