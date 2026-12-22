@@ -399,6 +399,13 @@ fn waiting() {
 
     println!("again and again");
     COUNT.store(0, Relaxed);
+    // On a busy machine there can be more before the timer is stopped.
+    extern "C" fn first_three(signal: c_int, info: *const [i32; 32], context: *mut Context) {
+        if COUNT.load(Relaxed) < 3 {
+            report(signal, info, context);
+        }
+    }
+    handle(SIGALRM, first_three, 0, 0);
     block(false);
     // SAFETY: valid times.
     unsafe { setitimer(0, &[0, 5 * MS, 0, 5 * MS], null_mut()) };
