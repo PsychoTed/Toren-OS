@@ -467,10 +467,10 @@ fn the_keep_box_is_off_by_default_and_names_the_app() {
 }
 
 #[test]
-fn the_apps_private_folders_are_never_listed_or_granted() {
+fn private_folders_and_the_trash_are_never_listed_or_granted() {
     let fake = Fake(alloc::vec![(
         "/user",
-        alloc::vec![("apps", true), ("Documents", true)]
+        alloc::vec![("apps", true), (".trash", true), ("Documents", true)]
     )]);
     let ui = Ui::new(
         Dialog::new(
@@ -495,14 +495,24 @@ fn the_apps_private_folders_are_never_listed_or_granted() {
     .unwrap();
     let names = buttons(&ui);
     assert!(names.iter().any(|n| n == "Documents/"), "{names:?}");
-    assert!(!names.iter().any(|n| n == "apps/"), "{names:?}");
+    assert!(
+        !names.iter().any(|n| n == "apps/" || n == ".trash/"),
+        "{names:?}"
+    );
     // Whatever the dialog produced, the grant is refused.
-    use crate::appdata::inside_app_data;
-    for path in [&b"/user/apps"[..], b"/user/apps/notes/data", b"/user", b"/"] {
-        assert!(inside_app_data(path), "{path:?}");
+    use crate::appdata::never_granted;
+    for path in [
+        &b"/user/apps"[..],
+        b"/user/apps/notes/data",
+        b"/user/.trash",
+        b"/user/.trash/0/item/x",
+        b"/user",
+        b"/",
+    ] {
+        assert!(never_granted(path), "{path:?}");
     }
     for path in [&b"/user/Documents"[..], b"/user/apps.txt", b"/user/appsx/a"] {
-        assert!(!inside_app_data(path), "{path:?}");
+        assert!(!never_granted(path), "{path:?}");
     }
 }
 

@@ -88,3 +88,22 @@ access-off = Files may not see your files
 access-off-help = Turn it on in the Apps menu, under App permissions.
 access-none = Your files cannot be reached now
 try-again = Try again
+
+# The trash can. $folder is a path below the home folder.
+place-trash = Trash
+restore = Restore
+remove-for-good = Delete for good
+empty-trash = Empty the Trash
+trash-contents = Contents of the Trash
+removed = Deleted
+was-in = Was in
+trashed = “{ $name }” is in the Trash.
+trash-no-space = The disk is full. Shift+Delete deletes without the Trash.
+restored = “{ $name }” is back in { $folder }.
+restored-home = “{ $name }” is back in Home.
+restore-first = Restore it first, then open it.
+trash-is-empty = The Trash is empty.
+empty-question = Delete { $n ->
+    [one] the only thing
+   *[other] all { $n } things
+} in the Trash for good?

@@ -33,6 +33,8 @@ const PRIVATE: (&[u8], &[u8]) = (b"/config", b"powerbox");
 /// The apps' private folders (`service::APP_DATA`), never listed either:
 /// another app must not be given one through a pick (ADR-0038 section 5).
 const APPS: (&[u8], &[u8]) = (b"/user", b"apps");
+/// What the user removed in Files (ADR-0045 section 9).
+const TRASH: (&[u8], &[u8]) = (b"/user", b".trash");
 
 /// One entry of a folder, its name as TFS stores it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -172,7 +174,7 @@ impl<F: Folders> Dialog<F> {
         match self.folders.list(&self.folder_path()) {
             Ok(mut entries) => {
                 entries.truncate(MAX_ENTRIES);
-                for (parent, name) in [PRIVATE, APPS] {
+                for (parent, name) in [PRIVATE, APPS, TRASH] {
                     if self.folder_path() == parent {
                         entries.retain(|e| e.name != name);
                     }

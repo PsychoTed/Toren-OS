@@ -227,6 +227,7 @@ an app noticing. `cache` and `/temp/<user>/<id>` are not done yet.
 *Amended by [ADR-0045](0045-the-file-managers-access-to-the-home-folder.md) (2026-12-22):* the rule in
 section 5 that the powerbox never grants the home itself has one exception, the bundled Files app.
 tfs-server keeps app data and settings out of that grant, so Files has no "Show app data" for now.
+The trash can is `/user/.trash`, closed in the same way (ADR-0045 section 9).
 
 ## Alternatives considered
 

@@ -203,6 +203,18 @@ impl HomeAccess for Empty {
     fn copy(&self, _: &[u8], _: &[u8], _: u64) -> Result<(u64, u64), FileError> {
         Err(FileError::Denied)
     }
+    fn trash(&self, _: &[u8]) -> Result<(), FileError> {
+        Err(FileError::Denied)
+    }
+    fn list_trash(&self) -> Result<Vec<TrashEntry>, FileError> {
+        Err(FileError::Denied)
+    }
+    fn restore(&self, _: u64, _: &[u8]) -> Result<(), FileError> {
+        Err(FileError::Denied)
+    }
+    fn purge(&self, _: u64) -> Result<bool, FileError> {
+        Err(FileError::Denied)
+    }
 }
 
 #[test]

@@ -82,36 +82,89 @@ pub enum Column {
     Size,
 }
 
+/// Something in the trash can, as the list shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Thrown {
+    pub id: u64,
+    /// The path it had below the home.
+    pub from: Vec<u8>,
+    /// Its name, and as the time when it was removed.
+    pub entry: HomeEntry,
+}
+
+/// What the list can sort.
+pub trait Sorted: Clone {
+    fn entry(&self) -> &HomeEntry;
+    /// What [`Column::Kind`] compares.
+    fn kind_key(&self) -> String;
+}
+
+impl Sorted for HomeEntry {
+    fn entry(&self) -> &HomeEntry {
+        self
+    }
+
+    fn kind_key(&self) -> String {
+        extension(&self.name)
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    }
+}
+
+impl Sorted for Thrown {
+    fn entry(&self) -> &HomeEntry {
+        &self.entry
+    }
+
+    /// For the trash that column is the folder it was in.
+    fn kind_key(&self) -> String {
+        String::from_utf8_lossy(parent(&self.from)).to_lowercase()
+    }
+}
+
+/// The folder a path is in.
+pub fn parent(path: &[u8]) -> &[u8] {
+    path.iter()
+        .rposition(|&b| b == b'/')
+        .map_or(&[], |cut| &path[..cut])
+}
+
+/// The last name of a path.
+pub fn leaf(path: &[u8]) -> &[u8] {
+    path.rsplit(|&b| b == b'/').next().unwrap_or_default()
+}
+
 /// Order the entries: folders always first, then by the column, then by name.
-pub fn sort(entries: &mut [HomeEntry], column: Column, descending: bool) {
-    let folded = |e: &HomeEntry| String::from_utf8_lossy(&e.name).to_lowercase();
-    let type_of = |e: &HomeEntry| extension(&e.name).unwrap_or_default().to_ascii_lowercase();
+pub fn sort<T: Sorted>(items: &mut [T], column: Column, descending: bool) {
     // Each key once, not at every comparison.
-    let mut keyed: Vec<_> = entries
+    let mut keyed: Vec<_> = items
         .iter()
-        .map(|e| {
+        .map(|item| {
+            let entry = item.entry();
+            let folded = String::from_utf8_lossy(&entry.name).to_lowercase();
             (
-                e.kind != EntryKind::Folder,
-                folded(e),
-                type_of(e),
-                e.clone(),
+                entry.kind != EntryKind::Folder,
+                folded,
+                item.kind_key(),
+                item.clone(),
             )
         })
         .collect();
     keyed.sort_by(|a, b| {
+        let (x, y) = (a.3.entry(), b.3.entry());
         let order = match column {
             Column::Name => Ordering::Equal,
-            Column::Modified => a.3.modified_ns.cmp(&b.3.modified_ns),
+            Column::Modified => x.modified_ns.cmp(&y.modified_ns),
             Column::Kind => a.2.cmp(&b.2),
-            Column::Size => a.3.size.cmp(&b.3.size),
+            Column::Size => x.size.cmp(&y.size),
         }
         .then_with(|| a.1.cmp(&b.1))
-        .then_with(|| a.3.name.cmp(&b.3.name));
+        .then_with(|| x.name.cmp(&y.name));
         a.0.cmp(&b.0)
             .then(if descending { order.reverse() } else { order })
     });
-    for (entry, key) in entries.iter_mut().zip(keyed) {
-        *entry = key.3;
+    for (item, key) in items.iter_mut().zip(keyed) {
+        *item = key.3;
     }
 }
 

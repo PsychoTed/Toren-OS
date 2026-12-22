@@ -13,6 +13,7 @@ pub enum Icon {
     Downloads,
     Music,
     Videos,
+    Trash,
     Network,
     Back,
     Forward,
@@ -116,6 +117,28 @@ pub fn icon<M>(icon: Icon, role: Role) -> Canvas<M> {
                 .close(),
             role,
         ),
+        Icon::Trash => c
+            .line(4.0, 6.5, 20.0, 6.5, LINE, role)
+            .stroke_path(
+                path()
+                    .move_to(9.0, 6.0)
+                    .line_to(9.0, 3.5)
+                    .line_to(15.0, 3.5)
+                    .line_to(15.0, 6.0),
+                LINE,
+                role,
+            )
+            .stroke_path(
+                path()
+                    .move_to(6.0, 7.0)
+                    .line_to(7.0, 20.5)
+                    .line_to(17.0, 20.5)
+                    .line_to(18.0, 7.0),
+                LINE,
+                role,
+            )
+            .line(10.2, 10.5, 10.2, 17.0, 1.4, role)
+            .line(13.8, 10.5, 13.8, 17.0, 1.4, role),
         Icon::Network => c
             .stroke_circle(12.0, 12.0, 9.0, LINE, role)
             .line(3.0, 12.0, 21.0, 12.0, 1.4, role)
