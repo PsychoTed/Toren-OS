@@ -9,7 +9,6 @@ use call::call;
 use std::fs::{self, File};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
-use std::process;
 
 const MMAP: usize = 9;
 const MPROTECT: usize = 10;
@@ -77,10 +76,10 @@ fn main() {
         println!("another program");
         return;
     }
-    let name = format!("/tmp/toren-linux-shared-{}", process::id());
-    fs::write(&name, vec![1; 3 * PAGE]).unwrap();
-    let file = File::options().read(true).write(true).open(&name).unwrap();
-    let reader = File::open(&name).unwrap();
+    let name = "file";
+    fs::write(name, vec![1; 3 * PAGE]).unwrap();
+    let file = File::options().read(true).write(true).open(name).unwrap();
+    let reader = File::open(name).unwrap();
 
     let all = mapped(3, READ_WRITE, &file, 0);
     let last = mapped(1, READ, &reader, 2);
@@ -98,7 +97,7 @@ fn main() {
     // A child maps the same pages, and what it opens itself is the same file.
     let status = child(|| {
         set(all + PAGE, 5);
-        let again = File::options().read(true).write(true).open(&name).unwrap();
+        let again = File::options().read(true).write(true).open(name).unwrap();
         let mine = mapped(1, READ_WRITE, &again, 1);
         set(mine + 1, get(mine) + 1);
         get(last)
@@ -139,7 +138,7 @@ fn main() {
     println!("longer again: {}, {}", get(all), get(all + PAGE));
 
     // Nobody else can find the file any more, but it is still shared.
-    fs::remove_file(&name).unwrap();
+    fs::remove_file(name).unwrap();
     drop((file, reader));
     let status = child(|| {
         set(all, get(all) + 1);
