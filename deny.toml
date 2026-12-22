@@ -34,6 +34,15 @@ allow = ["Zlib"]
 name = "tiny-keccak"
 allow = ["CC0-1.0"]
 
+# The network service (ADR-0032). 0BSD asks for nothing, not even attribution.
+[[licenses.exceptions]]
+name = "smoltcp"
+allow = ["0BSD"]
+
+[[licenses.exceptions]]
+name = "managed"
+allow = ["0BSD"]
+
 # Fuzz-only dependencies carry additional permissive licenses.
 [[licenses.exceptions]]
 name = "libfuzzer-sys"

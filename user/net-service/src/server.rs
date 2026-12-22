@@ -1,0 +1,429 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! The system side: the two endpoints, the shared memory of the link and the event loop.
+//!
+//! The kernel starts it with:
+//! * `net`: RECEIVE, the programs with the network capability (`../../net-protocol.rs`);
+//! * `net-link`: RECEIVE, the network drivers (`../../net-link.rs`).
+//!
+//! It has no files, no device and no display. One thread sleeps on one notification.
+
+use crate::net_link::{self as nl, Ring};
+use crate::protocol as np;
+use crate::stack::{Link, Outcome, RANDOM, REQUESTS, Stack};
+use alloc::boxed::Box;
+use core::fmt::Write;
+use libtoren::startup::Startup;
+use libtoren::wire::{HEADER_SIZE, Packet, header, u32_at};
+use libtoren::{
+    Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, ReplyToken, clock_get,
+    debug_write, flags, mem_create, rights,
+};
+
+/// Our object of the link, and the driver's. A driver's object may be larger than it should
+/// (48 MiB at most, docs/ABI.md), so nothing else lies in the 64 MiB behind it.
+const MINE_VA: u64 = 0x3000_0000;
+const THEIRS_VA: u64 = 0x3800_0000;
+
+const CLIENTS: u64 = 1;
+const DRIVERS: u64 = 2;
+
+/// Requests answered before the link gets its turn.
+const REQUEST_BURST: usize = 16;
+/// The shortest sleep, so that a timer that cannot be served yet does not spin.
+const TICK_NS: u64 = 1_000_000;
+
+pub fn run(start: Startup<'_>) -> u32 {
+    let (Some(clients), Some(drivers)) = (start.capability("net"), start.capability("net-link"))
+    else {
+        let _ = debug_write("net-service: FAIL missing net or net-link endpoint\n");
+        return 1;
+    };
+    if crate::heap::init().is_err() {
+        let _ = debug_write("net-service: FAIL no memory\n");
+        return 1;
+    }
+    match serve(Endpoint(clients), Endpoint(drivers)) {
+        Ok(()) => 0,
+        Err(error) => {
+            report(format_args!("net-service: FAIL {error:?}\n"));
+            1
+        }
+    }
+}
+
+/// An attached link: the ring, what keeps its memory alive, and the protocols on it.
+struct Attached {
+    port: Port,
+    stack: Box<Stack>,
+    /// The badge of the capability it was attached through: the same driver, restarted, may
+    /// replace it.
+    badge: u64,
+    _mine: OwnedHandle,
+}
+
+struct Port {
+    ring: Ring,
+    wake: OwnedHandle,
+    broken: bool,
+}
+
+impl Port {
+    /// The value, or the default and a broken link.
+    fn check<T: Default>(&mut self, result: Result<T, nl::Broken>) -> T {
+        result.unwrap_or_else(|_| {
+            self.broken = true;
+            T::default()
+        })
+    }
+}
+
+impl Link for Port {
+    fn receive(&mut self, out: &mut [u8; nl::FRAME_MAX]) -> Option<usize> {
+        let result = self.ring.receive(out);
+        self.check(result)
+    }
+    fn can_send(&mut self) -> bool {
+        let result = self.ring.can_send();
+        !self.broken && self.check(result)
+    }
+    fn send(&mut self, frame: &[u8]) {
+        let result = self.ring.send(frame);
+        self.check(result);
+    }
+}
+
+impl Attached {
+    /// Handles frames and timers. `true`: poll again soon.
+    fn poll(&mut self, now: u64) -> bool {
+        self.stack.set_carrier(self.port.ring.carrier());
+        let more = self.stack.poll(&mut self.port, now);
+        if self.port.ring.take_signal()
+            && Notification(self.port.wake.handle())
+                .signal(nl::SIGNAL)
+                .is_err()
+        {
+            self.port.broken = true;
+        }
+        more
+    }
+}
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        unmap();
+    }
+}
+
+fn unmap() {
+    // SAFETY: only the ring used these ranges, and it is gone or never existed. Pages that are
+    // not mapped are skipped.
+    unsafe {
+        let _ = libtoren::mem_unmap(libtoren::window(MINE_VA), nl::BYTES as u64);
+        let _ = libtoren::mem_unmap(libtoren::window(THEIRS_VA), nl::BYTES as u64);
+    }
+}
+
+fn serve(clients: Endpoint, drivers: Endpoint) -> Result<(), Error> {
+    let bell = Notification::create()?;
+    let wake = Notification(bell.handle());
+    clients.bind(Some((wake, CLIENTS)))?;
+    drivers.bind(Some((wake, DRIVERS)))?;
+    let mut link: Option<Attached> = None;
+    let mut waiting: [Option<ReplyToken>; REQUESTS] = [const { None }; REQUESTS];
+    let _ = debug_write("net-service: ready\n");
+    let mut said = np::Status::default();
+    loop {
+        let mut again = false;
+        if let Some(attached) = &mut link {
+            again = attached.poll(clock_get()?);
+            // Requests of a broken link end here too: they are over before it goes.
+            if attached.port.broken {
+                attached.stack.set_carrier(false);
+            }
+            let now = clock_get()?;
+            while let Some((slot, result)) = attached.stack.finished(now) {
+                if let Some(token) = waiting[slot].take() {
+                    finish(token, result);
+                }
+            }
+            if attached.port.broken {
+                let _ = debug_write("net-service: the network driver broke the protocol\n");
+                link = None;
+            }
+        }
+        again |= serve_drivers(drivers, &mut link, wake, &mut waiting)?;
+        again |= serve_clients(clients, &mut link, &mut waiting)?;
+
+        let status = status(&link);
+        if status != said {
+            said = status;
+            announce(&said);
+        }
+        let deadline = if again {
+            Deadline::Now
+        } else {
+            let now = clock_get()?;
+            let next = link.as_mut().and_then(|l| l.stack.next_poll(now));
+            next.map_or(Deadline::Never, |at| Deadline::At(at.max(now + TICK_NS)))
+        };
+        match wake.wait(deadline) {
+            Ok(_) | Err(Error::TimedOut | Error::WouldBlock) => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn status(link: &Option<Attached>) -> np::Status {
+    link.as_ref()
+        .map_or_else(np::Status::default, |link| link.stack.status())
+}
+
+/// One console line per change, for the log. Addresses of a private network, no names.
+fn announce(status: &np::Status) {
+    let [a, b, c, d] = status.address;
+    match status.state {
+        np::NO_DEVICE => report(format_args!("net-service: no network device\n")),
+        np::NO_CARRIER => report(format_args!("net-service: no connection\n")),
+        np::CONFIGURING => report(format_args!("net-service: asking for an address\n")),
+        _ => report(format_args!(
+            "net-service: online as {a}.{b}.{c}.{d}/{}\n",
+            status.prefix
+        )),
+    }
+}
+
+/// The next call, or `None` when none waits.
+fn next<'b>(
+    endpoint: Endpoint,
+    buffer: &'b mut [u8],
+) -> Result<Option<(Message<'b>, ReplyToken)>, Error> {
+    let mut message = Message::new(buffer)?;
+    match endpoint.recv(&mut message, Deadline::Now) {
+        Ok(token) => Ok(Some((message, token))),
+        // Nobody holds a capability to call with right now, or nobody calls.
+        Err(Error::TimedOut | Error::WouldBlock | Error::PeerDead) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// The two protocols' identification in a reply; `OK` and `FAILURE` are the same in both.
+type Wire = (u16, u16);
+const CLIENT: Wire = (np::PROTOCOL, np::VERSION);
+const DRIVER: Wire = (nl::PROTOCOL, nl::VERSION);
+const _: () = assert!(np::OK == nl::OK && np::FAILURE == nl::FAILURE);
+
+fn fail(wire: Wire, token: ReplyToken, code: u32) {
+    send(wire, token, np::FAILURE, &code.to_le_bytes(), &[]);
+}
+
+/// The capabilities move to the caller.
+fn answer(wire: Wire, token: ReplyToken, payload: &[u8], caps: &[OwnedHandle]) {
+    send(wire, token, np::OK, payload, caps);
+}
+
+/// A caller that is gone, or that left no room for the answer, gets none.
+fn send(wire: Wire, mut token: ReplyToken, op: u32, payload: &[u8], caps: &[OwnedHandle]) {
+    let mut buffer = [0; HEADER_SIZE + np::STATUS_BYTES];
+    let Ok(len) = header(&mut buffer, wire.0, wire.1, op, 0, payload.len()) else {
+        return;
+    };
+    buffer[HEADER_SIZE..len].copy_from_slice(payload);
+    let Ok(mut message) = Message::new(&mut buffer) else {
+        return;
+    };
+    let filled = message.set_len(len).is_ok()
+        && caps
+            .iter()
+            .all(|cap| message.push_cap(cap.handle()).is_ok());
+    if filled {
+        let _ = token.reply(message);
+    }
+}
+
+/// `true`: more calls may wait.
+fn serve_clients(
+    clients: Endpoint,
+    link: &mut Option<Attached>,
+    waiting: &mut [Option<ReplyToken>; REQUESTS],
+) -> Result<bool, Error> {
+    for _ in 0..REQUEST_BURST {
+        let mut buffer = [0; HEADER_SIZE + np::NAME_MAX];
+        let Some((message, token)) = next(clients, &mut buffer)? else {
+            return Ok(false);
+        };
+        // No request carries capabilities. Unwanted ones would fill the table.
+        message.caps().for_each(|cap| {
+            let _ = cap.close();
+        });
+        let now = clock_get()?;
+        let packet = Packet::decode(message.bytes())
+            .ok()
+            .filter(|p| (p.protocol, p.version, p.flags) == (np::PROTOCOL, np::VERSION, 0));
+        let Some(packet) = packet else {
+            fail(CLIENT, token, np::ERR_MALFORMED);
+            continue;
+        };
+        let stack = link.as_mut().map(|link| &mut *link.stack);
+        let started = match (packet.op, packet.payload) {
+            (np::STATUS, []) => {
+                let status = status(link).encode();
+                answer(CLIENT, token, &status, &[]);
+                continue;
+            }
+            (np::RESOLVE, name @ [_, ..]) => {
+                stack.map_or(Err(np::ERR_OFFLINE), |stack| stack.resolve(name, now))
+            }
+            (np::PING, &[a, b, c, d, l0, l1, l2, l3]) => stack
+                .map_or(Err(np::ERR_OFFLINE), |stack| {
+                    stack.ping([a, b, c, d], u32::from_le_bytes([l0, l1, l2, l3]), now)
+                }),
+            _ => Err(np::ERR_MALFORMED),
+        };
+        match started {
+            Ok(slot) => waiting[slot] = Some(token),
+            Err(code) => fail(CLIENT, token, code),
+        }
+    }
+    Ok(true)
+}
+
+fn finish(token: ReplyToken, result: Result<Outcome, u32>) {
+    match result {
+        Ok(Outcome::Addresses(list, count)) => {
+            answer(CLIENT, token, list[..count].as_flattened(), &[]);
+        }
+        Ok(Outcome::Echo(ns)) => answer(CLIENT, token, &ns.to_le_bytes(), &[]),
+        Err(code) => fail(CLIENT, token, code),
+    }
+}
+
+/// `true`: more calls may wait.
+fn serve_drivers(
+    drivers: Endpoint,
+    link: &mut Option<Attached>,
+    wake: Notification,
+    waiting: &mut [Option<ReplyToken>; REQUESTS],
+) -> Result<bool, Error> {
+    let mut buffer = [0; HEADER_SIZE + nl::ATTACH_BYTES];
+    let Some((message, token)) = next(drivers, &mut buffer)? else {
+        return Ok(false);
+    };
+    let badge = token.badge()?;
+    let mut caps = message.caps().map(OwnedHandle::from_received);
+    let (memory, driver_wake, extra) = (caps.next(), caps.next(), caps.next());
+    let rest = caps.count();
+    let packet = Packet::decode(message.bytes())
+        .ok()
+        .filter(|p| (p.protocol, p.version, p.flags) == (nl::PROTOCOL, nl::VERSION, 0));
+    let owner = link.as_ref().is_none_or(|link| link.badge == badge);
+    match (packet, memory, driver_wake, extra, rest) {
+        (Some(p), Some(memory), Some(driver_wake), None, 0) if p.op == nl::ATTACH => {
+            if !owner {
+                fail(DRIVER, token, nl::ERR_BUSY);
+                return Ok(true);
+            }
+            drop_link(link, waiting);
+            match attach(p.payload, &memory, driver_wake, wake, badge) {
+                Ok((attached, ours, bell)) => {
+                    // The driver goes on once it has both; frames may come from then on.
+                    *link = Some(attached);
+                    answer(DRIVER, token, &[], &[ours, bell]);
+                }
+                Err(code) => {
+                    unmap();
+                    fail(DRIVER, token, code);
+                }
+            }
+        }
+        (Some(p), None, None, None, 0) if p.op == nl::DETACH && p.payload.is_empty() => {
+            if !owner {
+                fail(DRIVER, token, nl::ERR_BUSY);
+                return Ok(true);
+            }
+            drop_link(link, waiting);
+            answer(DRIVER, token, &[], &[]);
+        }
+        _ => fail(DRIVER, token, nl::ERR_MALFORMED),
+    }
+    Ok(true)
+}
+
+/// Ends the link and the requests that wait on it.
+fn drop_link(link: &mut Option<Attached>, waiting: &mut [Option<ReplyToken>; REQUESTS]) {
+    *link = None;
+    for token in waiting.iter_mut().filter_map(Option::take) {
+        fail(CLIENT, token, np::ERR_OFFLINE);
+    }
+}
+
+/// Maps both objects and starts the protocols. Returns also what the driver gets: our object,
+/// read-only, and the notification that wakes us.
+fn attach(
+    payload: &[u8],
+    memory: &OwnedHandle,
+    driver_wake: OwnedHandle,
+    wake: Notification,
+    badge: u64,
+) -> Result<(Attached, OwnedHandle, OwnedHandle), u32> {
+    let request: &[u8; nl::ATTACH_BYTES] = payload.try_into().map_err(|_| nl::ERR_MALFORMED)?;
+    let mac = [
+        request[0], request[1], request[2], request[3], request[4], request[5],
+    ];
+    let mtu = u32_at(request, 8).unwrap_or(0);
+    if mac[0] & 1 != 0
+        || mac == [0; 6]
+        || u16::from_le_bytes([request[6], request[7]]) != nl::ETHERNET
+        || !(nl::MTU_MIN..=nl::MTU_MAX).contains(&mtu)
+    {
+        return Err(nl::ERR_MALFORMED);
+    }
+    let no_memory = |_| nl::ERR_NO_MEMORY;
+    let mine = mem_create(nl::PAGES).map_err(no_memory)?;
+    // SAFETY: both ranges are reserved for the link (see `THEIRS_VA`) and free: the previous
+    // link is gone.
+    let theirs_pages = unsafe {
+        libtoren::mem_map_object(mine.handle(), libtoren::window(MINE_VA), true)
+            .map_err(no_memory)?;
+        libtoren::mem_map_object(memory.handle(), libtoren::window(THEIRS_VA), false)
+            .map_err(|_| nl::ERR_MALFORMED)?
+    };
+    if theirs_pages != nl::PAGES {
+        // SAFETY: just mapped, and nothing uses it.
+        let _ = unsafe { libtoren::mem_unmap(libtoren::window(THEIRS_VA), theirs_pages * 4096) };
+        return Err(nl::ERR_MALFORMED);
+    }
+    // SAFETY: both objects are mapped, `BYTES` long, and unmapped only after the ring is gone.
+    let ring = unsafe {
+        Ring::new(
+            libtoren::window(MINE_VA) as *mut u8,
+            libtoren::window(THEIRS_VA) as *const u8,
+        )
+    };
+    let share = |handle: Handle, rights| handle.derive(rights, flags::TRANSFERABLE);
+    let ours = share(mine.handle(), rights::READ | rights::MAP).map_err(no_memory)?;
+    let bell = share(wake.0, rights::SEND).map_err(no_memory)?;
+    let mut random = [0; RANDOM];
+    libtoren::random_fill(&mut random).map_err(no_memory)?;
+    let now = clock_get().map_err(no_memory)?;
+    Ok((
+        Attached {
+            port: Port {
+                ring,
+                wake: driver_wake,
+                broken: false,
+            },
+            stack: Box::new(Stack::new(mac, mtu as usize, random, now)),
+            badge,
+            _mine: mine,
+        },
+        ours,
+        bell,
+    ))
+}
+
+fn report(args: core::fmt::Arguments<'_>) {
+    let mut line = alloc::string::String::new();
+    if line.write_fmt(args).is_ok() {
+        let _ = debug_write(&line);
+    }
+}

@@ -12,6 +12,7 @@ members = [
     "ahci-driver",
     "nvme-driver",
     "part-server",
+    "net-service",
     "tfs-server",
     "tfs-client",
     "toren-fs",

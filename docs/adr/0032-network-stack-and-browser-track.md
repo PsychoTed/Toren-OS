@@ -3,7 +3,7 @@
 - **Status:** Proposal
 - **Type:** Architecture
 - **Supplements:** [ADR-0017](0017-personalities-and-abi-preparations.md), [ADR-0022](0022-driver-strategy.md), [ADR-0026](0026-user-space-driver-abi.md), [ADR-0027](0027-app-sandboxing-policy.md), [ADR-0029](0029-app-facing-rust-api.md)
-- **Date:** 2026-12-18 (amended 2026-12-21: section 5)
+- **Date:** 2026-12-18 (amended 2026-12-21: section 5; 2026-12-22: section 6)
 
 ## Context
 
@@ -145,6 +145,20 @@ Reason: [CVE-2026-145930 "Dirty Wrap"](https://openwall.com/lists/oss-security/2
 (December 2026), a flaw in the Linux kernel's kTLS code that lets an unprivileged local user become
 root. Network and TLS parsing is hostile-input code; in ring 0 one bug in it is a whole-system bug.
 
+### 6. Online from the ISO
+
+* **Nobody has to fetch a network driver or buy an adapter.** The drivers are on every ISO and installed disk.
+* **The main route is the Linux driver VM** ([ADR-0022](0022-driver-strategy.md)) with its drivers and firmware on
+  the ISO. A USB network device is handed over by forwarding its USB transfers, which needs no IOMMU; a PCIe
+  card needs one. Plan: [DRIVER_VM.md](../DRIVER_VM.md).
+* **The fallback is a phone or adapter by USB cable**, through one CDC-ECM/NCM class driver in `xhci-driver`.
+  RNDIS and Apple's tethering protocol are left out.
+* **`net-service` has one neutral link interface** for drivers and the VM alike.
+* **The driver that holds DMA does not parse network data:** it moves frames or whole USB transfers;
+  `net-service` unpacks them.
+* **One or two wired card families get native drivers**, after the driver VM, for the machines that it leaves
+  out (no IOMMU, or no virtualization). [NETWORK.md](../NETWORK.md) has the candidates.
+
 ## Not chosen
 
 * **Porting Chromium:** GN/Ninja, a large C++ codebase and hundreds of Linux interfaces; the work is
@@ -164,8 +178,7 @@ root. Network and TLS parsing is hostile-input code; in ring 0 one bug in it is 
 
 ## Open questions
 
-* Which NIC on each test machine comes first after virtio-net (`hwinfo` reports in
-  [HARDWARE.md](../HARDWARE.md))?
+* Which one or two wired card families get the native drivers ([NETWORK.md](../NETWORK.md))? `hwinfo` in the hardware test logs lists each machine's cards.
 * rustls crypto provider and whether its C/assembly parts are acceptable under the dependency policy.
 * Stage 1 scope: is a no-JS browser worth shipping before the Boa-to-DOM bindings exist?
 * DNS privacy default (DNS over HTTPS or TLS) and who chooses the resolver.
