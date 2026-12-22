@@ -39,6 +39,7 @@ pub struct State {
     members: BTreeMap<u32, Member>,
     next: u32,
     user: u32,
+    changes: u64,
 }
 
 pub struct World {
@@ -168,6 +169,7 @@ impl Shared {
             members: BTreeMap::new(),
             next: PID,
             user,
+            changes: 0,
         };
         let pid = state.add(0, PID);
         let world = World {
@@ -184,7 +186,10 @@ impl Shared {
 
     /// Look at or change what is shared, and let everybody who waits look again.
     pub fn with<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
-        let result = change(&mut self.everything());
+        let mut state = self.everything();
+        let result = change(&mut state);
+        state.changes += 1;
+        drop(state);
         self.world.changed.notify_all();
         result
     }
@@ -242,29 +247,41 @@ impl Shared {
         self.with(|state| state.input.read(buf).unwrap())
     }
 
-    pub fn wait(&self, sources: &[Source], deadline: u64) -> bool {
+    pub fn is_ready(&self, source: Source) -> bool {
+        self.everything().is_ready(self.pid, source)
+    }
+
+    /// Changes when something happens that somebody may wait for.
+    pub fn changes(&self) -> u64 {
+        self.everything().changes
+    }
+
+    /// Wait until `deadline`, or until [`Shared::changes`] is not `seen` any more.
+    pub fn wait(&self, seen: u64, deadline: u64) {
         let begin = Instant::now();
         let mut state = self.everything();
         loop {
-            if sources
-                .iter()
-                .any(|source| state.is_ready(self.pid, *source))
-            {
-                return true;
-            }
             let left = deadline.saturating_sub(self.time());
-            if left == 0 || !state.members[&self.pid].signals.is_empty() {
-                return false;
+            if left == 0 || state.changes != seen {
+                return;
             }
             assert!(
                 begin.elapsed() < TOO_LONG,
-                "program {} waits forever for {sources:?}",
+                "program {} waits forever",
                 self.pid
             );
             let step = Duration::from_nanos(left).min(TOO_LONG);
             let waited = self.world.changed.wait_timeout(state, step);
             state = waited.unwrap_or_else(PoisonError::into_inner).0;
         }
+    }
+
+    /// The number of a new thread.
+    pub fn new_thread(&self) -> u32 {
+        self.with(|state| {
+            state.next += 1;
+            state.next - 1
+        })
     }
 }
 

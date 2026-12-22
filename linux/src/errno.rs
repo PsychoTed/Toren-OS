@@ -22,6 +22,11 @@ errnos! {
 }
 
 impl Errno {
+    /// Not for programs: the call has to wait, see [`Process::wait`].
+    ///
+    /// [`Process::wait`]: crate::Process::wait
+    pub(crate) const WAIT: Errno = Errno(4096);
+
     pub fn code(self) -> u16 {
         self.0
     }

@@ -63,22 +63,26 @@ fn restarts(number: u32) -> bool {
 
 impl Process {
     pub(crate) fn send(&mut self, signal: u32, code: i32) -> Result<(), Errno> {
-        let sender = Detail::Sender {
-            pid: self.config.pid,
-            user: self.config.user,
-        };
-        self.signals.send(Info {
+        self.send_to_program(self.info(signal, code))
+    }
+
+    /// A signal that the program sends.
+    pub(crate) fn info(&self, signal: u32, code: i32) -> Info {
+        Info {
             signal,
             code,
-            detail: sender,
-        })
+            detail: Detail::Sender {
+                pid: self.config.pid,
+                user: self.config.user,
+            },
+        }
     }
 
     /// Take what others sent, and look at the timer.
-    fn collect(&mut self, host: &mut impl Host) {
+    pub(crate) fn collect(&mut self, host: &mut impl Host) {
         while let Some(info) = host.processes().next_signal() {
             // Other programs send only valid numbers.
-            let _ = self.signals.send(info);
+            let _ = self.send_to_program(info);
         }
         let Alarm { deadline, interval } = self.alarm;
         if deadline == u64::MAX {
@@ -92,7 +96,7 @@ impl Process {
                 detail: Detail::None,
             };
             // The number is valid.
-            let _ = self.signals.send(info);
+            let _ = self.send_to_program(info);
             // Missed ones are skipped, not made up for.
             let missed = late.checked_div(interval).unwrap_or(0).saturating_add(1);
             self.alarm.deadline = match interval {
@@ -103,36 +107,43 @@ impl Process {
         }
     }
 
-    /// Wait for one of `sources` until `deadline` (monotonic, `u64::MAX` for no limit). False when
-    /// the time is up, `EINTR` when a signal has to be delivered.
+    /// Whether one of `sources` is ready. False when that did not happen until `deadline`
+    /// (monotonic, `u64::MAX` for no limit), `EINTR` when a signal has to be delivered. With
+    /// [`Errno::WAIT`] the call ends for now, and is made again from the beginning.
     pub(crate) fn wait(
         &mut self,
         host: &mut impl Host,
         sources: &[Source],
         deadline: u64,
     ) -> Result<bool, Errno> {
-        loop {
-            self.collect(host);
-            if self.signals.interrupt() {
-                return Err(Errno::EINTR);
-            }
-            if host.wait(sources, deadline.min(self.alarm.deadline)) {
-                return Ok(true);
-            }
-            if host.now(Clock::Monotonic) >= deadline {
-                return Ok(false);
-            }
+        self.collect(host);
+        if self.signals.interrupt() {
+            return Err(Errno::EINTR);
         }
+        if sources.iter().any(|source| host.is_ready(*source)) {
+            return Ok(true);
+        }
+        if host.now(Clock::Monotonic) >= deadline {
+            return Ok(false);
+        }
+        let call = self.call();
+        call.sources = sources.into();
+        call.deadline = Some(deadline);
+        Err(Errno::WAIT)
     }
 
-    /// The processor stopped the program with an exception.
+    /// The processor stopped a thread of the program with an exception.
     pub fn fault(
         &mut self,
         host: &mut impl Host,
+        thread: u32,
         registers: &mut Registers,
         fault: Fault,
     ) -> Outcome {
-        self.trap = [fault.trap.into(), fault.error.into(), fault.address];
+        if !self.select(thread) {
+            return Outcome::Wait;
+        }
+        self.thread.trap = [fault.trap.into(), fault.error.into(), fault.address];
         let info = Info {
             signal: fault.signal,
             code: fault.code,
@@ -142,8 +153,17 @@ impl Process {
         self.settle(host, registers, outcome)
     }
 
-    /// Something outside happened (see [`Host::interrupt_at`]) while the program was running.
-    pub fn interrupt(&mut self, host: &mut impl Host, registers: &mut Registers) -> Outcome {
+    /// The host stopped a thread that was running, because of [`Process::must_stop`] or
+    /// [`Host::interrupt_at`].
+    pub fn interrupt(
+        &mut self,
+        host: &mut impl Host,
+        thread: u32,
+        registers: &mut Registers,
+    ) -> Outcome {
+        if !self.select(thread) {
+            return Outcome::Wait;
+        }
         self.collect(host);
         let outcome = self.deliver(host, registers, None);
         self.settle(host, registers, outcome)
@@ -167,15 +187,24 @@ impl Process {
         number: u32,
         result: Reply,
     ) -> Outcome {
+        if result == Err(Errno::WAIT) {
+            let call = self.call();
+            call.waits = true;
+            call.skip = call.done;
+            return Outcome::Wait;
+        }
+        let call = self.thread.call.take();
+        let limited = call.is_some_and(|call| call.deadline.is_some_and(|end| end != u64::MAX));
         registers.rax = result.unwrap_or_else(Errno::to_register);
         self.collect(host);
         // The other mask was only for the wait, which did not end by a signal.
         if result != Err(Errno::EINTR)
-            && let Some(mask) = self.signals.mask_after.take()
+            && let Some(mask) = self.signals.own.mask_after.take()
         {
             self.signals.set_mask(mask);
         }
-        let restart = (result == Err(Errno::EINTR) && restarts(number)).then_some(number);
+        let restart =
+            (result == Err(Errno::EINTR) && restarts(number) && !limited).then_some(number);
         self.deliver(host, registers, restart)
     }
 
@@ -259,16 +288,16 @@ impl Process {
         let place = signal_frame::place(top, &extended).ok_or(Errno::EFAULT)?;
         let context = Context {
             registers: *registers,
-            mask: self.signals.mask_after.unwrap_or(self.signals.mask()),
+            mask: self.signals.own.mask_after.unwrap_or(self.signals.mask()),
             alt_stack: self.signals.alt_stack(stack),
-            trap: self.trap,
+            trap: self.thread.trap,
         };
         let frame = signal_frame::build(place, restorer, &context, &info);
         self.memory
             .write(host, place.extended, &signal_frame::mark(&extended))?;
         self.memory.write(host, place.stack, &frame)?;
         host.set_extended_state(&[])?;
-        self.signals.mask_after = None;
+        self.signals.own.mask_after = None;
         *registers = signal_frame::handler_registers(place, handler, info.signal, registers);
         Ok(())
     }
@@ -399,7 +428,10 @@ impl Process {
         size: u64,
     ) -> Result<(), Errno> {
         let set = self.signal_set(host, set, size)?;
-        self.signals.mask_after = Some(self.signals.mask());
+        if core::mem::replace(&mut self.call().masked, true) {
+            return Ok(());
+        }
+        self.signals.own.mask_after = Some(self.signals.mask());
         self.signals.set_mask(set);
         Ok(())
     }
@@ -426,21 +458,15 @@ impl Process {
     ) -> Reply {
         let set = self.signal_set(host, set, size)?;
         let time = self.duration(host, time)?;
-        let deadline = host.now(Clock::Monotonic).saturating_add(time);
-        loop {
-            self.collect(host);
-            if let Some(found) = self.signals.take(set) {
-                self.put_optional(host, info, &signal_frame::info_bytes(&found))?;
-                return Ok(found.signal.into());
-            }
-            if self.signals.interrupt() {
-                return Err(Errno::EINTR);
-            }
-            if host.now(Clock::Monotonic) >= deadline {
-                return Err(Errno::EAGAIN);
-            }
-            host.wait(&[], deadline.min(self.alarm.deadline));
+        let deadline = self.deadline(host, time);
+        self.collect(host);
+        if let Some(found) = self.signals.take(set) {
+            self.put_optional(host, info, &signal_frame::info_bytes(&found))?;
+            return Ok(found.signal.into());
         }
+        self.call().signals = set;
+        self.wait(host, &[], deadline)?;
+        Err(Errno::EAGAIN)
     }
 
     fn set_alarm(&mut self, host: &mut impl Host, time: u64, interval: u64) {

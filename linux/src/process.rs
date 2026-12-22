@@ -13,12 +13,13 @@ use crate::paths::{Found, Location, resolve};
 use crate::signal_calls::Alarm;
 use crate::signals::Signals;
 use crate::stack;
+use crate::threads::Thread;
 use crate::{
     AddressSpace, Clock, ElfError, Errno, Files, Host, HostError, Image, Processes, Protection,
     Range, Status,
 };
 use alloc::boxed::Box;
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use linux_raw_sys::{auxvec as aux, general as nr};
 
@@ -129,7 +130,13 @@ pub struct Registers {
 pub enum Outcome {
     /// Continue the program with the registers as they are now.
     Continue,
-    /// The program ended with this status.
+    /// The thread has to wait, and its registers have not changed. When
+    /// [`Process::can_continue`] says so, tell the library again what the thread did (its system call,
+    /// exception or interruption). Other threads go on.
+    Wait,
+    /// The thread has ended, and the program goes on.
+    EndThread,
+    /// The program ended with this status, and all its threads.
     Exit(u8),
     /// The program was ended by this signal.
     Killed(u32),
@@ -150,19 +157,19 @@ pub struct Process {
     pub(crate) files: Descriptors,
     pub(crate) signals: Signals,
     pub(crate) alarm: Alarm,
-    /// Number, error code and address of the last exception.
-    pub(crate) trap: [u64; 3],
     /// Soft and hard limit per resource.
     pub(crate) limits: [[u64; 2]; nr::RLIM_NLIMITS as usize],
-    pub(crate) fs_base: u64,
     pub(crate) started: u64,
     /// The current folder.
     pub(crate) folder: Location,
     pub(crate) umask: u16,
     /// The program's path (`/proc/self/exe`).
     pub(crate) name: Vec<u8>,
-    /// The thread's short name (`prctl`), padded with zeroes.
-    pub(crate) comm: [u8; 16],
+    /// The thread that the last call was about, and all others by their keys.
+    pub(crate) thread: Thread,
+    pub(crate) threads: BTreeMap<u32, Thread>,
+    /// Counts waits for a `futex`, to know their order.
+    pub(crate) futexes: u64,
     /// What the last `fork` asked for.
     pub(crate) fork: Fork,
     /// The program whose memory this one borrows (`vfork`).
@@ -330,14 +337,14 @@ impl Process {
             files: Descriptors::new(host),
             signals: Signals::new(),
             alarm: Alarm::OFF,
-            trap: [0; 3],
             limits,
-            fs_base: 0,
             started: host.now(Clock::Monotonic),
             folder,
             umask: 0o022,
             name: program.name.into(),
-            comm: crate::calls::short_name(program.name),
+            thread: Thread::new(config.pid, crate::calls::short_name(program.name)),
+            threads: BTreeMap::new(),
+            futexes: 0,
             fork: Fork::default(),
             parent: None,
             next: None,
@@ -352,13 +359,23 @@ impl Process {
         self.unsupported.iter().copied()
     }
 
-    /// Answer the system call that the program just made: `registers` are as after the `syscall`
-    /// instruction, with the number still in `rax`.
-    pub fn syscall(&mut self, host: &mut impl Host, registers: &mut Registers) -> Outcome {
+    /// Answer the system call that a thread of the program just made: `registers` are as after the
+    /// `syscall` instruction, with the number still in `rax`. `thread` is the host's name for it, see
+    /// [`Process::thread`].
+    pub fn syscall(
+        &mut self,
+        host: &mut impl Host,
+        thread: u32,
+        registers: &mut Registers,
+    ) -> Outcome {
+        if !self.select(thread) {
+            return Outcome::Wait;
+        }
         // Linux looks at the lower half of the register only.
         let number = registers.rax as u32;
         let outcome = match number {
-            nr::__NR_exit | nr::__NR_exit_group => Outcome::Exit(registers.rdi as u8),
+            nr::__NR_exit_group => Outcome::Exit(registers.rdi as u8),
+            nr::__NR_exit => self.exit_thread(host, registers.rdi as u8),
             nr::__NR_rt_sigreturn => self.rt_sigreturn(host, registers),
             nr::__NR_fork | nr::__NR_vfork | nr::__NR_clone => {
                 match self.fork(host, number, registers) {
@@ -389,7 +406,7 @@ impl Process {
         let status = match outcome {
             Outcome::Exit(status) => Status::Exit(status),
             Outcome::Killed(signal) => Status::Killed(signal),
-            Outcome::Continue | Outcome::Fork | Outcome::Spawn => return outcome,
+            _ => return outcome,
         };
         self.files.close_all(host);
         host.files().release(self.folder.node());
@@ -528,8 +545,7 @@ impl Process {
             nr::__NR_sigaltstack => self.sigaltstack(host, a, b, registers.rsp),
             nr::__NR_kill => self.kill(host, a, b),
             nr::__NR_tkill => self.tkill(host, a, b),
-            nr::__NR_tgkill if a as u32 != b as u32 => Err(Errno::ESRCH),
-            nr::__NR_tgkill => self.tkill(host, b, c),
+            nr::__NR_tgkill => self.tgkill(host, a, b, c),
             nr::__NR_pause => self.pause(host),
             nr::__NR_alarm => self.set_alarm_seconds(host, a),
             nr::__NR_getitimer => self.getitimer(host, a, b),
@@ -544,14 +560,17 @@ impl Process {
             }
             nr::__NR_clock_nanosleep => self.clock_nanosleep(host, a, b, c, d),
 
-            nr::__NR_futex => self.futex(host, a, b, c, d, f),
+            nr::__NR_futex => self.futex(host, registers),
             nr::__NR_sched_yield => {
                 host.yield_now();
                 Ok(0)
             }
             nr::__NR_sched_getaffinity => self.sched_getaffinity(host, a, b, c),
-            nr::__NR_getpid | nr::__NR_gettid | nr::__NR_set_tid_address => {
-                Ok(u64::from(self.config.pid))
+            nr::__NR_getpid => Ok(u64::from(self.config.pid)),
+            nr::__NR_gettid => Ok(u64::from(self.thread.number)),
+            nr::__NR_set_tid_address => {
+                self.thread.clear = a;
+                Ok(u64::from(self.thread.number))
             }
             nr::__NR_getppid => Ok(host.processes().parent().into()),
             nr::__NR_getpgrp => self.getpgid(host, 0),
@@ -584,14 +603,10 @@ impl Process {
                 self.memory.write(host, a, &info).map(|()| 0)
             }
             nr::__NR_getrandom => self.getrandom(host, a, b, c),
-            // The list is read when a thread dies holding a lock another process waits for.
-            // Without shared memory there is no such process, so remembering it changes nothing.
+            nr::__NR_set_robust_list if b != ROBUST_LIST_SIZE => Err(Errno::EINVAL),
             nr::__NR_set_robust_list => {
-                if b == ROBUST_LIST_SIZE {
-                    Ok(0)
-                } else {
-                    Err(Errno::EINVAL)
-                }
+                self.thread.robust = a;
+                Ok(0)
             }
             _ => {
                 self.unsupported.insert(number);

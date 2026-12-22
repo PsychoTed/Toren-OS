@@ -452,6 +452,28 @@ fn signals_and_handlers() {
 }
 
 #[test]
+fn threads() {
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let program = compile("threads", linked);
+        let mut f = Folder::new("threads");
+        f.needs(&program);
+        for (how, status, signal) in [
+            (None, Some(0), None),
+            (Some("first-ends"), Some(5), None),
+            (Some("exit"), Some(7), None),
+            (Some("main-returns"), Some(0), None),
+            (Some("exec"), Some(0), None),
+            (Some("exec-first"), Some(0), None),
+            (Some("crash"), None, Some(libc::SIGSEGV)),
+            (Some("overflow"), None, Some(libc::SIGABRT)),
+        ] {
+            let ours = compare_in(&f, &program, how.as_slice(), b"");
+            assert_eq!((ours.status, ours.signal), (status, signal), "{how:?}");
+        }
+    }
+}
+
+#[test]
 fn pipes() {
     for linked in [Linked::Static, Linked::Dynamic] {
         let ours = compare(compile("pipes", linked), &[], b"");
@@ -721,6 +743,7 @@ fn distribution_programs() {
         "diff",
         "tar",
         "gzip",
+        "xz",
         "sha256sum",
         "perl",
         "date",
@@ -753,6 +776,7 @@ fn distribution_programs() {
         "trap 'echo usr1' USR1; kill -USR1 $$; (exit 3); echo $?; missing; echo $?",
         "coproc cat; echo to it >&${COPROC[1]}; read -r x <&${COPROC[0]}; echo $x; exec {COPROC[1]}>&-",
         "flock lock -c 'echo locked'; dd if=poem of=part bs=5 count=2 status=none; cat part; cat < <(echo process substitution) || echo no",
+        "seq 1 100000 | xz -T3 --block-size=64KiB -c > numbers.xz; xz -T3 -dc numbers.xz | sha256sum; stat -c %s numbers.xz",
         "cat <<< here; printf '%s\\n' {1..3} | while read n; do echo \"<$n>\"; done; echo -e 'a\\tb'",
         "exec 5<>file; echo text >&5; cat file; umask; cat /dev/fd/5; cat /proc/self/fd/7",
         "perl -e 'print join(\",\", map { $_ * 2 } 1..5), \"\\n\"; print `echo from a shell`; system(\"false\"); print $? >> 8, \"\\n\"; $SIG{ALRM} = sub { print \"alarm\\n\"; exit 4 }; alarm 1; sleep 5'; echo $?",

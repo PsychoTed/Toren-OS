@@ -68,7 +68,7 @@ Toren when the kernel has what it needs.
 | 3 | Signals with handlers, timers, pipes | done | kernel item 5 |
 | 4 | Several processes: `fork`, `execve`, `wait4`; the BusyBox shell | done | kernel item 6 and [shared state](#processes) |
 | 5 | Dynamically linked programs (`ld.so`, glibc): Bash, coreutils, Perl, Python with SQLite | done | kernel item 8 |
-| 6 | Threads | next | kernel item 7 |
+| 6 | Threads | done | kernel items 5 and 7 |
 | 7 | Network | | after 0.9 (ADR-0032) |
 | 8 | Graphical programs (the Wayland protocol against our window system) | | far off |
 
@@ -132,7 +132,32 @@ Known differences from Linux:
 * Children of a program that ignores `SIGCHLD` still wait to be collected, and `wait4` reports no used
   processor time.
 * `setsid` makes a new group but no session: there is no controlling terminal and no job control.
-* Threads (`clone3` and `clone` with shared memory) and `execveat` with flags get `ENOSYS`.
+* `clone3`, `clone` with shared memory for anything but a thread, and `execveat` with flags get `ENOSYS`.
+
+### Threads
+
+The threads of a program share one copy of the library's state, behind one lock that the host holds during
+a call. So the library never waits: a call that has to wait ends with `Outcome::Wait`, the host releases
+the lock, and makes the same call again when the library says that the thread can continue. What a call has
+done so far is remembered, so a time limit does not start again and nothing is written twice. Work that
+needs no system call, such as taking a free mutex, does not touch the lock. Whether the lock is a problem
+for programs with many threads and many calls is to be measured on Toren.
+
+`futex` is a queue in the library, since only one program can reach the addresses until memory can be
+shared (`MAP_SHARED`). Waiting, waking, bit sets, moving waiters and the list of locks to release when a thread
+ends are there. Signals can be sent to one thread or to the program, each thread has its own mask and stack for
+handlers, `fork` takes only the calling thread along, and `execve` ends the others.
+
+Known differences from Linux:
+
+* The locks with priority inheritance and `FUTEX_WAKE_OP` get `ENOSYS`. Musl and glibc use the first only for
+  mutexes that ask for it.
+* While a child of `vfork` or `posix_spawn` borrows the memory, system calls of the other threads wait. That
+  is until the child's `execve` or end.
+* A signal for the program goes to any thread that does not block it, not first to the first thread.
+* A call that waits on a descriptor uses what the number stands for when the wait is over. A program that closes
+  it in another thread at that moment gets `EBADF`.
+* A signal from another program reaches a program, or its first thread, but not another thread by its number.
 
 ### Dynamically linked programs
 
@@ -166,7 +191,9 @@ None of these is only for Linux; [API.md](API.md) lists most of them for native 
    signal handler gets it on its stack and may change it.
 6. **Copy-on-write clones** of memory (requirement 5) for `fork`. Not for `vfork` and
    `posix_spawn`.
-7. **Wait on an address** (requirement 3) for `futex`, and more than 16 threads per process.
+7. **More than 16 threads per process**, and a way for the runtime to put a thread to sleep until another
+   one wakes it or a time has come. **Wait on an address** (requirement 3) gives that, and is later needed for
+   `futex` in shared memory.
 8. **Executable mappings from a file** behind a capability, for `ld.so`.
 9. **The time page** (requirement 4). Speed only.
 

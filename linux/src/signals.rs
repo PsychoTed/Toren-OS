@@ -43,16 +43,72 @@ pub enum Delivery {
     Kill,
 }
 
+/// At most one of each kind waits. Linux keeps several of the real-time ones.
+type Pending = [Option<Info>; LAST as usize];
+
+/// The part that each thread has for itself.
 #[derive(Clone, Debug)]
-pub struct Signals {
-    actions: [Action; LAST as usize],
+pub struct Own {
     mask: u64,
     /// The mask to go back to after the handler, when a system call set another one for its wait.
     pub mask_after: Option<u64>,
-    /// At most one of each kind waits. Linux keeps several of the real-time ones.
-    pending: [Option<Info>; LAST as usize],
+    /// Signals for this thread only.
+    pending: Pending,
     /// Address, flags, size.
     alt_stack: [u64; 3],
+}
+
+#[derive(Clone, Debug)]
+pub struct Signals {
+    actions: [Action; LAST as usize],
+    /// Signals that any thread can take.
+    pending: Pending,
+    /// Those of the current thread.
+    pub own: Own,
+}
+
+/// The signals that wait, as a set.
+fn set(pending: &Pending) -> u64 {
+    pending
+        .iter()
+        .flatten()
+        .fold(0, |set, info| set | bit(info.signal))
+}
+
+fn put(pending: &mut Pending, info: Info) {
+    let slot = index(info.signal).ok().and_then(|i| pending.get_mut(i));
+    if let Some(slot @ None) = slot {
+        *slot = Some(info);
+    }
+}
+
+/// Take the lowest signal in `wanted`.
+fn take(pending: &mut Pending, wanted: u64) -> Option<Info> {
+    let found = |slot: &&mut Option<Info>| slot.is_some_and(|info| wanted & bit(info.signal) != 0);
+    pending.iter_mut().find(found)?.take()
+}
+
+impl Own {
+    pub fn new() -> Own {
+        Own {
+            mask: 0,
+            mask_after: None,
+            pending: [None; LAST as usize],
+            alt_stack: [0, SS_DISABLE, 0],
+        }
+    }
+
+    pub fn mask(&self) -> u64 {
+        self.mask
+    }
+
+    /// A thread starts with the mask of the one that made it.
+    pub fn for_new_thread(&self) -> Own {
+        Own {
+            mask: self.mask,
+            ..Own::new()
+        }
+    }
 }
 
 fn index(signal: u32) -> Result<usize, Errno> {
@@ -80,16 +136,15 @@ impl Signals {
     pub fn new() -> Signals {
         Signals {
             actions: [[0; 4]; LAST as usize],
-            mask: 0,
-            mask_after: None,
             pending: [None; LAST as usize],
-            alt_stack: [0, SS_DISABLE, 0],
+            own: Own::new(),
         }
     }
 
     /// For a program that `fork` made: nothing waits.
     pub fn child(mut self) -> Signals {
         self.pending = [None; LAST as usize];
+        self.own.pending = [None; LAST as usize];
         self
     }
 
@@ -107,7 +162,7 @@ impl Signals {
                 0,
             ];
         }
-        self.alt_stack = [0, SS_DISABLE, 0];
+        self.own.alt_stack = [0, SS_DISABLE, 0];
     }
 
     /// `rt_sigaction`: the old action, after setting the new one if there is one.
@@ -152,64 +207,87 @@ impl Signals {
     }
 
     pub fn mask(&self) -> u64 {
-        self.mask
+        self.own.mask
     }
 
     pub fn is_blocked(&self, signal: u32) -> bool {
-        self.mask & bit(signal) != 0
+        self.own.mask & bit(signal) != 0
     }
 
     pub fn set_mask(&mut self, mask: u64) {
-        self.mask = mask & !unblockable();
+        self.own.mask = mask & !unblockable();
     }
 
     /// `rt_sigprocmask` with a new set.
     pub fn change_mask(&mut self, how: u32, set: u64) -> Result<(), Errno> {
         self.set_mask(match how {
-            raw::SIG_BLOCK => self.mask | set,
-            raw::SIG_UNBLOCK => self.mask & !set,
+            raw::SIG_BLOCK => self.own.mask | set,
+            raw::SIG_UNBLOCK => self.own.mask & !set,
             raw::SIG_SETMASK => set,
             _ => return Err(Errno::EINVAL),
         });
         Ok(())
     }
 
-    /// The signals that wait, as a set.
+    /// The signals that wait for the current thread, as a set.
     pub fn pending(&self) -> u64 {
-        self.pending
-            .iter()
-            .flatten()
-            .fold(0, |set, info| set | bit(info.signal))
+        self.waiting(&self.own)
     }
 
-    /// Somebody sends the program a signal. It waits here until [`Signals::next`].
-    pub fn send(&mut self, info: Info) -> Result<(), Errno> {
-        let index = index(info.signal)?;
-        if !self.is_blocked(info.signal) && self.delivery(info.signal) == Delivery::Ignored {
-            return Ok(());
+    /// The signals that wait for this thread, blocked or not.
+    pub fn waiting(&self, own: &Own) -> u64 {
+        set(&self.pending) | set(&own.pending)
+    }
+
+    /// Somebody sends the program a signal. It waits here until [`Signals::next`]. One that would be
+    /// ignored is only kept when it is in `blocked`.
+    pub fn send(&mut self, info: Info, blocked: u64) -> Result<(), Errno> {
+        index(info.signal)?;
+        if blocked & bit(info.signal) != 0 || self.delivery(info.signal) != Delivery::Ignored {
+            put(&mut self.pending, info);
         }
-        if let Some(slot @ None) = self.pending.get_mut(index) {
-            *slot = Some(info);
+        Ok(())
+    }
+
+    /// The same for one thread.
+    pub fn send_to(&self, own: &mut Own, info: Info) -> Result<(), Errno> {
+        index(info.signal)?;
+        let blocked = own.mask & bit(info.signal) != 0;
+        if blocked || self.delivery(info.signal) != Delivery::Ignored {
+            put(&mut own.pending, info);
+        }
+        Ok(())
+    }
+
+    pub fn send_to_current(&mut self, info: Info) -> Result<(), Errno> {
+        index(info.signal)?;
+        if self.is_blocked(info.signal) || self.delivery(info.signal) != Delivery::Ignored {
+            put(&mut self.own.pending, info);
         }
         Ok(())
     }
 
     /// Take the lowest waiting signal in `set`.
     pub fn take(&mut self, set: u64) -> Option<Info> {
-        let wanted =
-            |slot: &&mut Option<Info>| slot.is_some_and(|info| set & bit(info.signal) != 0);
-        self.pending.iter_mut().find(wanted)?.take()
+        take(&mut self.own.pending, set).or_else(|| take(&mut self.pending, set))
     }
 
     /// Take a signal that is not blocked.
     pub fn next(&mut self) -> Option<Info> {
-        self.take(!self.mask)
+        self.take(!self.own.mask)
     }
 
     /// Whether a wait has to end because of a signal.
     pub fn interrupt(&self) -> bool {
-        let ready = |info: &Info| !self.is_blocked(info.signal);
-        self.pending.iter().flatten().any(ready)
+        self.interrupts(&self.own)
+    }
+
+    /// The same for any thread. A signal that is ignored disturbs nobody.
+    pub fn interrupts(&self, own: &Own) -> bool {
+        let set = self.waiting(own) & !own.mask;
+        set != 0
+            && (1..=LAST)
+                .any(|signal| set & bit(signal) != 0 && self.delivery(signal) != Delivery::Ignored)
     }
 
     /// The handler for `signal` starts.
@@ -217,26 +295,26 @@ impl Signals {
         let [_, flags, _, mask] = action;
         let has = |flag: u32| flags & u64::from(flag) != 0;
         let itself = if has(raw::SA_NODEFER) { 0 } else { bit(signal) };
-        self.set_mask(self.mask | mask | itself);
+        self.set_mask(self.own.mask | mask | itself);
         if has(raw::SA_RESETHAND)
             && let Some(slot) = index(signal).ok().and_then(|i| self.actions.get_mut(i))
         {
             *slot = [SIG_DFL; 4];
         }
-        if self.alt_stack[1] & SS_AUTODISARM != 0 {
-            self.alt_stack = [0, SS_DISABLE, 0];
+        if self.own.alt_stack[1] & SS_AUTODISARM != 0 {
+            self.own.alt_stack = [0, SS_DISABLE, 0];
         }
     }
 
     /// Where a handler that wants the alternative stack starts, if it is not used already.
     pub fn alt_stack_top(&self, stack: u64) -> Option<u64> {
-        let [address, flags, size] = self.alt_stack;
+        let [address, flags, size] = self.own.alt_stack;
         let usable = flags & SS_DISABLE == 0 && !self.on_alt_stack(stack);
         usable.then(|| address.saturating_add(size))
     }
 
     fn on_alt_stack(&self, stack: u64) -> bool {
-        let [address, flags, size] = self.alt_stack;
+        let [address, flags, size] = self.own.alt_stack;
         // With SS_AUTODISARM it is never seen in use: the handler starts with it disabled.
         flags & (SS_DISABLE | SS_AUTODISARM) == 0
             && stack > address
@@ -245,7 +323,7 @@ impl Signals {
 
     /// `struct sigaltstack` as a program with this stack pointer sees it.
     pub fn alt_stack(&self, stack: u64) -> [u64; 3] {
-        let [address, flags, size] = self.alt_stack;
+        let [address, flags, size] = self.own.alt_stack;
         let used = if self.on_alt_stack(stack) {
             SS_ONSTACK
         } else {
@@ -265,7 +343,7 @@ impl Signals {
         if self.on_alt_stack(stack) {
             return Err(Errno::EPERM);
         }
-        self.alt_stack = match flags & !SS_AUTODISARM {
+        self.own.alt_stack = match flags & !SS_AUTODISARM {
             SS_DISABLE => [0, SS_DISABLE, 0],
             0 | SS_ONSTACK if size < MIN_STACK => return Err(Errno::ENOMEM),
             0 | SS_ONSTACK => [address, flags & SS_AUTODISARM, size],
@@ -292,13 +370,13 @@ mod tests {
         let mut s = Signals::new();
         s.set_mask(u64::MAX);
         for signal in [raw::SIGTERM, raw::SIGABRT, raw::SIGABRT] {
-            s.send(info(signal)).unwrap();
+            s.send(info(signal), s.mask()).unwrap();
         }
         assert_eq!(
             (s.next(), s.pending(), s.interrupt()),
             (None, 1 << 5 | 1 << 14, false)
         );
-        s.send(info(raw::SIGKILL)).unwrap();
+        s.send(info(raw::SIGKILL), s.mask()).unwrap();
         assert_eq!((s.interrupt(), s.next()), (true, Some(info(raw::SIGKILL))));
         s.change_mask(raw::SIG_UNBLOCK, 1 << 5).unwrap();
         assert_eq!((s.next(), s.next()), (Some(info(raw::SIGABRT)), None));
@@ -317,7 +395,7 @@ mod tests {
             s.action(raw::SIGTERM, Some([SIG_IGN, 1, 2, u64::MAX])),
             Ok([0; 4])
         );
-        s.send(info(raw::SIGTERM)).unwrap();
+        s.send(info(raw::SIGTERM), s.mask()).unwrap();
         assert_eq!(s.pending(), 0);
         assert_eq!(
             s.action(raw::SIGTERM, None),
@@ -325,7 +403,7 @@ mod tests {
         );
         for signal in [0, 65, u32::MAX] {
             assert_eq!(s.action(signal, None), Err(Errno::EINVAL));
-            assert_eq!(s.send(info(signal)), Err(Errno::EINVAL));
+            assert_eq!(s.send(info(signal), s.mask()), Err(Errno::EINVAL));
         }
         assert_eq!(
             s.action(raw::SIGKILL, Some([1, 0, 0, 0])),

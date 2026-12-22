@@ -40,6 +40,7 @@ mod signal_calls;
 mod signal_frame;
 mod signals;
 mod stack;
+mod threads;
 #[cfg(test)]
 #[path = "../tests/host/tree.rs"]
 mod tree;
