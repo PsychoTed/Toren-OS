@@ -210,7 +210,6 @@ impl Buddy {
         Some(self.take_block(pfn, k, order))
     }
 
-    #[cfg(target_arch = "x86_64")]
     fn alloc_dma32(&mut self, order: usize) -> Option<u64> {
         if !self.can_spare(order) {
             return None;
@@ -614,7 +613,6 @@ pub fn alloc_block(order: usize) -> Option<PhysicalBlock> {
 }
 
 /// Allocate a naturally aligned, zeroed block wholly below 4 GiB.
-#[cfg(target_arch = "x86_64")]
 pub fn alloc_dma32(order: usize) -> Option<PhysicalBlock> {
     if order > MAX_ORDER {
         return None;
@@ -840,7 +838,6 @@ pub fn test_promise() -> bool {
     check("a block that fits", other.is_some());
     check("the rest", b.promise(1));
     check("one page more", b.alloc(0).is_none());
-    #[cfg(target_arch = "x86_64")]
     check("one page more for a device", b.alloc_dma32(0).is_none());
     let mut taken = [0u64; PAGES as usize - 2];
     for slot in &mut taken {

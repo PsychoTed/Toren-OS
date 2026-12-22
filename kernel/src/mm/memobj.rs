@@ -142,10 +142,8 @@ pub struct MemObject {
     /// Device memory (the screen): the pages are not RAM the object owns,
     /// nobody is charged, nothing is freed.
     device: bool,
-    #[cfg(target_arch = "x86_64")]
     pci_lease: Option<TryArc<crate::arch::pci::Device>>,
     /// Keep the DMA backing through the final CPU unmap and TLB shootdown.
-    #[cfg(target_arch = "x86_64")]
     _dma: Option<TryArc<crate::arch::pci_dma::Backing>>,
     /// How mappings cache the pages (write-combining for the screen).
     cache: super::CacheMode,
@@ -203,9 +201,7 @@ impl MemObject {
         sorted.sort_unstable();
         LIVE.fetch_add(1, Ordering::Relaxed);
         let obj = MemObject { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), frames, sorted, charge: Some(charge.clone()), device: false,
-            #[cfg(target_arch = "x86_64")]
             pci_lease: None,
-            #[cfg(target_arch = "x86_64")]
             _dma: None,
             cache: super::CacheMode::WriteBack, records: Mutex::new(Vec::new()) };
         // On failure the object is dropped, which frees the pages and the
@@ -217,10 +213,9 @@ impl MemObject {
     /// aligned), mapped with `cache`. Never freed, charged to nobody. Used
     /// once, for the screen (`display`). `None` without kernel memory.
     pub fn device(phys: u64, pages: u64, cache: super::CacheMode) -> Option<TryArc<MemObject>> {
-        Self::device_with_lease(phys, pages, cache, #[cfg(target_arch = "x86_64")] None, #[cfg(target_arch = "x86_64")] None)
+        Self::device_with_lease(phys, pages, cache, None, None)
     }
 
-    #[cfg(target_arch = "x86_64")]
     pub(crate) fn pci_device(
         phys: u64,
         pages: u64,
@@ -229,20 +224,18 @@ impl MemObject {
         Self::device_with_lease(phys, pages, super::CacheMode::Uncached, Some(lease), None)
     }
 
-    #[cfg(target_arch = "x86_64")]
     pub(crate) fn pci_dma(backing: TryArc<crate::arch::pci_dma::Backing>) -> Option<TryArc<MemObject>> {
         Self::device_with_lease(backing.phys(), backing.pages(), super::CacheMode::WriteBack, None, Some(backing))
     }
 
     fn device_with_lease(
         phys: u64, pages: u64, cache: super::CacheMode,
-        #[cfg(target_arch = "x86_64")] pci_lease: Option<TryArc<crate::arch::pci::Device>>,
-        #[cfg(target_arch = "x86_64")] dma: Option<TryArc<crate::arch::pci_dma::Backing>>,
+        pci_lease: Option<TryArc<crate::arch::pci::Device>>,
+        dma: Option<TryArc<crate::arch::pci_dma::Backing>>,
     ) -> Option<TryArc<MemObject>> {
         if phys % super::PAGE_SIZE != 0 || pages == 0 {
             return None;
         }
-        #[cfg(target_arch = "x86_64")]
         if crate::arch::pci::ecam_overlaps(phys, phys.checked_add(pages.checked_mul(super::PAGE_SIZE)?)?) {
             return None;
         }
@@ -254,9 +247,7 @@ impl MemObject {
         sorted.extend_from_slice(&frames);
         LIVE.fetch_add(1, Ordering::Relaxed);
         let obj = MemObject { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), frames, sorted, charge: None, device: true,
-            #[cfg(target_arch = "x86_64")]
             pci_lease,
-            #[cfg(target_arch = "x86_64")]
             _dma: dma,
             cache, records: Mutex::new(Vec::new()) };
         TryArc::new(obj).ok()
@@ -395,7 +386,6 @@ impl MemObject {
         // memory object holds its PCI lease until all mappings and in-flight
         // removals (including their shootdowns) have finished.
         let unmap = rec.writable;
-        #[cfg(target_arch = "x86_64")]
         let unmap = unmap || self.pci_lease.is_some();
         let cut = space.revoke_object(self, rec.virt, unmap);
         if cut == 0 {

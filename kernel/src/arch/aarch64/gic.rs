@@ -9,6 +9,7 @@ const GICD_ISENABLER: u64 = 0x100;
 const GICD_ICENABLER: u64 = 0x180;
 const GICD_IPRIORITYR: u64 = 0x400;
 const GICD_ITARGETSR: u64 = 0x800;
+const GICD_ICFGR: u64 = 0xc00;
 const GICD_SGIR: u64 = 0xf00;
 const GICC_CTLR: u64 = 0x00;
 const GICC_PMR: u64 = 0x04;
@@ -72,6 +73,23 @@ pub fn send(irq: u32, mask: u32) {
     unsafe {
         core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
         super::write32(d + GICD_SGIR, (mask & 0xff) << 16 | irq & 0xf);
+    }
+}
+
+/// Shared interrupt `irq` is a pulse, as a message is, not a level. Changed while it is masked.
+pub fn set_edge(irq: u32) {
+    let d = DISTRIBUTOR.load(Ordering::Acquire);
+    if d == 0 || !(32..1020).contains(&irq) {
+        return;
+    }
+    let (register, bit) = (d + GICD_ICFGR + u64::from(irq / 16) * 4, 2 << (irq % 16 * 2));
+    // The register holds sixteen interrupts, which other cores may be setting up.
+    static CHANGE: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
+    let _change = CHANGE.lock();
+    // SAFETY: as in `enable`.
+    unsafe {
+        super::write32(d + GICD_ICENABLER + u64::from(irq / 32) * 4, 1 << (irq % 32));
+        super::write32(register, super::read32(register) | bit);
     }
 }
 

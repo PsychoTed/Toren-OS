@@ -114,7 +114,6 @@ static FAT: Mutex<Option<ForeignDisk>> = Mutex::new(None);
 /// A new read-only endpoint for the partition server, with the kernel's sender (SEND to call, GRANT
 /// to pass the window; transferable, so the user shell can hand it to `fsread`). `None` in the
 /// install boot, where the installer is the disk's only client.
-#[cfg(target_arch = "x86_64")]
 fn foreign_endpoint() -> Option<(TryArc<Endpoint>, Table, u32)> {
     if install_boot() {
         return None;
@@ -129,7 +128,6 @@ fn foreign_endpoint() -> Option<(TryArc<Endpoint>, Table, u32)> {
 
 /// The partition server given `endpoint` serves the disk: keep it for `foreign_grant` or
 /// `fat_grant`.
-#[cfg(target_arch = "x86_64")]
 fn publish_foreign(to: &Mutex<Option<ForeignDisk>>, endpoint: Option<(TryArc<Endpoint>, Table, u32)>) {
     if let Some((endpoint, holder, send)) = endpoint {
         // Lives as long as the kernel, like the file service's holder.
@@ -139,7 +137,6 @@ fn publish_foreign(to: &Mutex<Option<ForeignDisk>>, endpoint: Option<(TryArc<End
 }
 
 /// Start block driver `driver` on `address` serving `endpoint` (`disk`, RECEIVE).
-#[cfg(target_arch = "x86_64")]
 fn start_block_driver(
     driver: &'static crate::limine::Module, address: (u16, u8, u8, u8), endpoint: &TryArc<Endpoint>,
 ) -> Result<Arc<Process>, StartError> {
@@ -152,7 +149,6 @@ fn start_block_driver(
 /// kernel's PCI register window, so the next controller's assignment waits
 /// until they are done (DOS-201). Not a timing guess: this waits for the
 /// retirement itself, bounded only in case the hardware hangs.
-#[cfg(target_arch = "x86_64")]
 pub(crate) fn wait_retired(process: &Process) {
     let deadline = crate::sched::deadline_after_ms(RETIRE_WAIT_MS);
     while process.threads() != 0 || crate::arch::pci::retirement_pending() {
@@ -174,7 +170,6 @@ pub(crate) const RETIRE_WAIT_MS: u64 = 30_000;
 /// `block` endpoint and a holder of a sender on it, so the server never sees
 /// "no sender" before the file service exists. `disk_holder` keeps the
 /// driver's endpoint alive until the partition server holds it.
-#[cfg(target_arch = "x86_64")]
 fn start_partition_server(disk: &TryArc<Endpoint>, disk_holder: Table) -> Option<(TryArc<Endpoint>, Table)> {
     let Ok(server) = module(PART_SERVER) else {
         crate::println!("Disk: {PART_SERVER} module missing, files stay in RAM");
@@ -399,7 +394,6 @@ fn argon2_args(budget_kib: u64, buf: &mut [u8; 32]) -> &str {
 /// block service on a new endpoint. Returns the endpoint and a table holding
 /// a send capability to it, or `None` (with the reason on the console) when
 /// there is no disk or the driver did not start.
-#[cfg(target_arch = "x86_64")]
 fn start_disk() -> Option<(TryArc<Endpoint>, Table)> {
     crate::arch::pci::sata_mode_hints();
     if READ_ONLY_BOOT.load(Ordering::Relaxed) {
@@ -435,7 +429,6 @@ fn start_disk() -> Option<(TryArc<Endpoint>, Table)> {
 /// before that every AHCI and NVMe controller's driver runs once with `list`. It
 /// prints each disk's model and size (serial hidden), touches no sector and
 /// ends, so the log names all of the machine's disks (DOS-217).
-#[cfg(target_arch = "x86_64")]
 fn list_disks() {
     use crate::arch::pci::{DriverNote, note_driver};
     for nvme in [false, true] {
@@ -480,7 +473,6 @@ fn list_disks() {
 /// Start `ahci-driver` (`nvme` false) or `nvme-driver` on each such
 /// controller in turn until one finds a disk and serves it. Neither formats;
 /// `tfs-server` never formats a disk behind them (no `FLAG_AUTO_FORMAT`).
-#[cfg(target_arch = "x86_64")]
 fn start_controllers(nvme: bool) -> Option<(TryArc<Endpoint>, Table)> {
     let (controllers, count) = crate::arch::pci::disk_controllers::<4>(nvme);
     if count == 0 {
@@ -540,14 +532,12 @@ fn start_controllers(nvme: bool) -> Option<(TryArc<Endpoint>, Table)> {
 }
 
 /// The partition server's argument: it learns a read-only disk from the driver's `INFO`.
-#[cfg(target_arch = "x86_64")]
 fn partition_mode() -> &'static str {
     if install_boot() { "install" } else { "serve" }
 }
 
 /// The block drivers' argument: `install` only in the install boot, `readonly` in the
 /// hardware test boot.
-#[cfg(target_arch = "x86_64")]
 fn driver_mode() -> &'static str {
     if install_boot() {
         "install"
@@ -556,11 +546,6 @@ fn driver_mode() -> &'static str {
     } else {
         "serve"
     }
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn start_disk() -> Option<(TryArc<Endpoint>, Table)> {
-    None
 }
 
 /// Before power-off or restart: stop the file service taking new requests
