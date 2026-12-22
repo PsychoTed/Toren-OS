@@ -56,7 +56,8 @@ fn fork(child: impl FnOnce() -> usize) -> usize {
 fn wait(pid: usize, options: usize) -> (isize, u32) {
     let mut status = 0u32;
     let found = call(WAIT4, [pid, &raw mut status as usize, options, 0, 0, 0]);
-    (found, status)
+    // Whether a crash leaves a core file (0x80) is a setting of the system.
+    (found, status & !0x80)
 }
 
 fn waiting() {
