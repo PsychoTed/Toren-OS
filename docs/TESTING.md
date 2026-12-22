@@ -927,7 +927,9 @@ answer. `processes` does it for `fork`, `wait4`, `execve`, groups and the signal
 BusyBox shell (pipelines, background jobs, traps, scripts) run on top of that. Then come programs as Ubuntu
 ships them: Bash scripts with coreutils, `find`, `tar` and Perl, and Python with `subprocess` and with four
 processes and with threads that write to one SQLite database, Python's `asyncio` with ten connections at a time and servers
-with clients in eight other processes, and `xz` with several threads. Only their output is compared; none of their code is in the
+with clients in eight other processes, and `xz` with several threads. `passing` sends open files between programs, `memory` runs code that it makes itself, and
+`shared` maps files that several programs share. `windows` is a small Windows program, built with Rust's own linker, that
+runs in Wine (LGPL, only run, from the package `wine64`): it prints, writes and reads a file, starts threads and makes code. Only their output is compared; none of their code is in the
 repository. At the end of each run
 the test host checks that no file, pipe or lock is still held. A property test makes random file, pipe, socket and `epoll` calls with random arguments and checks that the
 library keeps its contract with the host and forgets no open file. Another returns from signal handlers
