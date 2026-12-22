@@ -8,6 +8,8 @@
 //! The host itself makes system calls inside the process, to map memory there. It has one page
 //! with a `syscall` instruction for that, outside the program's address space.
 
+mod tree;
+
 use std::io::{self, Error};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
@@ -16,6 +18,7 @@ use std::time::{Duration, Instant};
 use toren_linux::{
     Clock, Config, Host, HostError, LoadError, Outcome, Process, Program, Protection, Range, Stream,
 };
+pub use tree::Tree;
 
 /// What the program may use. The end is lower than on Linux, to have a place for the helper page.
 const SPACE: Range = 0x1_0000..0x7000_0000_0000;
@@ -39,6 +42,7 @@ pub struct Tracee {
     started: Instant,
     input: io::Cursor<Vec<u8>>,
     finished: Finished,
+    tree: Tree,
 }
 
 fn check(result: libc::c_long) -> io::Result<libc::c_long> {
@@ -51,7 +55,7 @@ fn check(result: libc::c_long) -> io::Result<libc::c_long> {
 
 impl Tracee {
     /// A stopped process with nothing in its address space but the helper page.
-    fn new(input: &[u8]) -> io::Result<Tracee> {
+    fn new(input: &[u8], tree: Tree) -> io::Result<Tracee> {
         let mut command = Command::new("/proc/self/exe");
         // SAFETY: the closure only makes two async-signal-safe system calls.
         unsafe {
@@ -72,6 +76,7 @@ impl Tracee {
             started: Instant::now(),
             input,
             finished: Finished::default(),
+            tree,
         };
         // Stopped by the exec, at the first instruction of a program that will never run.
         t.wait_stop()?;
@@ -231,6 +236,12 @@ fn linux_protection(prot: Protection) -> u64 {
 }
 
 impl Host for Tracee {
+    type Files = Tree;
+
+    fn files(&mut self) -> &mut Tree {
+        &mut self.tree
+    }
+
     fn read_memory(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), HostError> {
         self.copy(false, addr, buf.as_mut_ptr(), buf.len())
     }
@@ -311,16 +322,21 @@ impl Host for Tracee {
 }
 
 /// Run a program through the library until it ends. Unsupported system calls are printed, which
-/// shows with a failed test what is missing.
-pub fn run(program: Program, input: &[u8]) -> Result<Finished, LoadError> {
-    let mut host = Tracee::new(input).expect("start a traced process");
+/// shows with a failed test what is missing. Returns also the files as the program left them.
+pub fn run(
+    program: Program,
+    user: u32,
+    input: &[u8],
+    tree: Tree,
+) -> Result<(Finished, Tree), LoadError> {
+    let mut host = Tracee::new(input, tree).expect("start a traced process");
     let config = Config {
         space: SPACE,
         reserved: Vec::new(),
         base: BASE,
         stack_size: 1 << 20,
         pid: PID,
-        user: 1000,
+        user,
         cpus: 1,
         hwcap: std::arch::x86_64::__cpuid(1).edx,
         release: "5.15.0-toren",
@@ -372,5 +388,6 @@ pub fn run(program: Program, input: &[u8]) -> Result<Finished, LoadError> {
     for number in process.unsupported() {
         eprintln!("{}: system call {number} is not supported", program.name);
     }
-    Ok(std::mem::take(&mut host.finished))
+    let finished = std::mem::take(&mut host.finished);
+    Ok((finished, std::mem::take(&mut host.tree)))
 }

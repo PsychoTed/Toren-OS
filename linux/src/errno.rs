@@ -16,8 +16,9 @@ macro_rules! errnos {
 }
 
 errnos! {
-    E2BIG EACCES EAGAIN EBADF EEXIST EFAULT EINVAL EIO EMFILE ENODEV ENOMEM ENOSYS ENOTTY EPERM
-    ESPIPE ESRCH ETIMEDOUT
+    E2BIG EACCES EAGAIN EBADF EBUSY EEXIST EFAULT EINVAL EIO EISDIR ELOOP EMFILE ENAMETOOLONG ENODEV EFBIG
+    ENOENT ENOMEM ENOSPC ENOSYS ENOTDIR ENOTEMPTY ENOTTY EOPNOTSUPP EPERM ERANGE ENXIO EROFS ESPIPE ESRCH
+    ETIMEDOUT
 }
 
 impl Errno {
@@ -39,6 +40,15 @@ impl From<HostError> for Errno {
             HostError::Denied => Errno::EACCES,
             HostError::NotSupported => Errno::ENOSYS,
             HostError::Io => Errno::EIO,
+            HostError::NotFound => Errno::ENOENT,
+            HostError::Exists => Errno::EEXIST,
+            HostError::NotFolder => Errno::ENOTDIR,
+            HostError::IsFolder => Errno::EISDIR,
+            HostError::NotEmpty => Errno::ENOTEMPTY,
+            HostError::NoSpace => Errno::ENOSPC,
+            HostError::ReadOnly => Errno::EROFS,
+            HostError::TooLarge => Errno::EFBIG,
+            HostError::BadName => Errno::EINVAL,
         }
     }
 }

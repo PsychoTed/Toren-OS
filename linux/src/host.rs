@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use alloc::vec::Vec;
+
 /// Access to a mapped range. Writable and executable at once does not exist (W^X, ADR-0015).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Protection {
@@ -44,6 +46,97 @@ pub enum HostError {
     Denied,
     NotSupported,
     Io,
+    NotFound,
+    Exists,
+    NotFolder,
+    IsFolder,
+    NotEmpty,
+    /// No room on the disk.
+    NoSpace,
+    ReadOnly,
+    /// The file would be larger than the host can keep.
+    TooLarge,
+    /// The file name is not allowed there.
+    BadName,
+}
+
+/// The host's name for a file, folder or link. It names the same object as long as the object
+/// exists, also when it is renamed.
+pub type Node = u64;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    File,
+    Folder,
+    /// A symbolic link.
+    Link,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Metadata {
+    pub kind: Kind,
+    /// Bytes in the file or the link's target.
+    pub size: u64,
+    /// The Linux permission bits (`0o7777`). The library applies them to the program, which keeps
+    /// it from its own files. What it may reach at all is decided by capabilities.
+    pub permissions: u16,
+    pub links: u32,
+    /// Nanoseconds since 1970.
+    pub modified: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Entry {
+    pub node: Node,
+    pub kind: Kind,
+    pub name: Vec<u8>,
+}
+
+/// The files the program can reach: one tree, whose root is the program's `/`. The library
+/// resolves paths, so the host gets single names (never empty, `.` or `..`, never with a `/`).
+///
+/// A node that is held keeps its contents after its last name was removed. Nothing can be created in
+/// a folder that was removed (`NotFound`).
+pub trait Files {
+    fn root(&mut self) -> Node;
+    fn lookup(&mut self, folder: Node, name: &[u8]) -> Result<Node, HostError>;
+    fn metadata(&mut self, node: Node) -> Result<Metadata, HostError>;
+    /// Everything in the folder, in any order, without `.` and `..`.
+    fn list(&mut self, folder: Node) -> Result<Vec<Entry>, HostError>;
+
+    /// Bytes read, 0 at or after the end.
+    fn read_file(&mut self, file: Node, offset: u64, buf: &mut [u8]) -> Result<usize, HostError>;
+    /// Bytes written, at least one. A gap before `offset` reads as zeroes.
+    fn write_file(&mut self, file: Node, offset: u64, data: &[u8]) -> Result<usize, HostError>;
+    fn set_size(&mut self, file: Node, size: u64) -> Result<(), HostError>;
+    fn read_link(&mut self, link: Node) -> Result<Vec<u8>, HostError>;
+
+    /// Create an empty file or folder where nothing has that name.
+    fn create(
+        &mut self,
+        folder: Node,
+        name: &[u8],
+        kind: Kind,
+        permissions: u16,
+    ) -> Result<Node, HostError>;
+    fn create_link(&mut self, folder: Node, name: &[u8], target: &[u8]) -> Result<(), HostError>;
+    /// Give a file one more name.
+    fn add_name(&mut self, file: Node, folder: Node, name: &[u8]) -> Result<(), HostError>;
+    /// Remove a name. A folder must be empty.
+    fn remove(&mut self, folder: Node, name: &[u8]) -> Result<(), HostError>;
+    /// Move a name, replacing a file or an empty folder of the same kind in one step. The library
+    /// checks that a folder does not move into itself, but only knows the folders of its own
+    /// program: a host with several programs must check again (`BadName`).
+    fn rename(&mut self, folder: Node, name: &[u8], to: Node, new: &[u8]) -> Result<(), HostError>;
+    fn set_permissions(&mut self, node: Node, permissions: u16) -> Result<(), HostError>;
+    fn set_modified(&mut self, node: Node, time: u64) -> Result<(), HostError>;
+
+    fn hold(&mut self, node: Node);
+    fn release(&mut self, node: Node);
+    /// Everything written so far survives a crash.
+    fn sync(&mut self) -> Result<(), HostError>;
+    /// Total and free bytes.
+    fn space(&mut self) -> (u64, u64);
 }
 
 /// What the translation needs from the system below it. On Toren that is the native system calls
@@ -53,6 +146,10 @@ pub enum HostError {
 /// but the program can change its memory by other means, so the host must still answer
 /// [`HostError::Fault`] instead of crashing.
 pub trait Host {
+    type Files: Files;
+
+    fn files(&mut self) -> &mut Self::Files;
+
     fn read_memory(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), HostError>;
     fn write_memory(&mut self, addr: u64, data: &[u8]) -> Result<(), HostError>;
 
@@ -87,6 +184,7 @@ pub trait Host {
 pub mod testing {
     use super::*;
     use crate::memory::PAGE;
+    use crate::tree::Tree;
     use std::collections::BTreeMap;
 
     pub struct Page {
@@ -104,6 +202,7 @@ pub mod testing {
         pub input: Vec<u8>,
         pub size: Option<(u16, u16)>,
         pub time: u64,
+        pub tree: Tree,
         /// The most bytes one console call takes; 0 for no limit.
         pub console_limit: usize,
     }
@@ -117,6 +216,12 @@ pub mod testing {
     }
 
     impl Host for TestHost {
+        type Files = Tree;
+
+        fn files(&mut self) -> &mut Tree {
+            &mut self.tree
+        }
+
         fn read_memory(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), HostError> {
             for (at, byte) in (addr..).zip(buf) {
                 let page = self
