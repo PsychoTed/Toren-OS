@@ -384,6 +384,14 @@ fn files_for_the_disk() {
     }
 }
 
+/// Only that the program works. The times that it is for are measured on Toren.
+#[test]
+fn how_long_things_take() {
+    let f = Folder::new("speed");
+    let ours = compare_in(&f, &compile("speed", Linked::Static), &["once"], b"");
+    assert_eq!(ours.status, Some(0));
+}
+
 #[test]
 fn a_panic_that_aborts() {
     for linked in [Linked::Static, Linked::Dynamic] {
