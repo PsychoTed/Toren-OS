@@ -13,7 +13,10 @@ pub enum State {
     Closed,
     Writable,
     ReadOnly,
+    /// The kernel mapped it when it created the process, and it stays.
     Code,
+    /// Code that was loaded or made later.
+    NewCode,
 }
 
 /// Ranges of whole pages that do not overlap, by their start.

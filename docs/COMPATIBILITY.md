@@ -67,7 +67,7 @@ Toren when the kernel has what it needs.
 | 2 | File tools in one process: BusyBox `cat`, `ls`, `grep` | done | [files over TFS](#files) |
 | 3 | Signals with handlers, timers, pipes | done | kernel item 5 |
 | 4 | Several processes: `fork`, `execve`, `wait4`; the BusyBox shell | done | kernel item 6 and [shared state](#processes) |
-| 5 | Dynamically linked programs (`ld.so`, glibc): Bash, coreutils, Perl, Python with SQLite | done | kernel item 8a |
+| 5 | Dynamically linked programs (`ld.so`, glibc): Bash, coreutils, Perl, Python with SQLite | done | [one process](#on-toren) |
 | 6 | Threads | done | [up to 16](#on-toren) |
 | 7 | Sockets inside the machine, `select`, `epoll`, `eventfd`; Python's `asyncio` | done, except datagrams | kernel item 7 and [shared state](#processes) |
 | 8 | Network | | after 0.9 (ADR-0032) |
@@ -110,8 +110,9 @@ shortest of several rounds; between them came memory on demand.
 * **Starting a thread**: more than three quarters of it was the stack. The kernel zeroed and mapped all of its
   512 pages at once, and took them back when the thread had ended, though such a thread touches only a few. Since
   ABI 0.53 the runtime asks for memory on demand (kernel item 10), and new memory that is all written costs the same as before.
-* **Files became slower with it**, writing by 6 % and reading by 2 %, in every run. The likely cause, not yet proven, is that the
-  kernel looks up each page three times instead of twice when it copies between programs.
+* **Files became slower with it**, writing by 6 % and reading by 2 %, in every run. The likely cause, not yet proven, was that the
+  kernel looked up each page three times instead of twice when it copied between programs. Since ABI 0.56 it does so once. Not
+  measured on the mini PC yet.
 
 The shell is the program's terminal while it runs (`user/shell/src/target/linux.rs`): it shows what is
 typed, lets Backspace correct it, and hands over whole lines through a page of shared memory. What the
@@ -131,7 +132,10 @@ What a program does not have there yet:
 * a signal when the size of the terminal changes, and Ctrl+Z,
 * a second process (kernel item 6), and more than 16 threads (item 7),
 * signals that arrive while it computes, and handlers for its own faults (item 5),
-* dynamic linking (item 8a).
+* `execve` while it has other threads (item 5): the program is ended.
+
+Dynamically linked programs need their loader and libraries under `/linux`, where the loader looks for them. There is no
+package for that yet; the test copies glibc from the computer that builds it.
 
 The runtime has 4 MiB for its own bookkeeping, and the program 1 MiB of stack.
 
@@ -317,8 +321,9 @@ None of these is only for Linux; [API.md](API.md) lists most of them for native 
    **Wait on an address** (requirement 3) would save calls, which is to be measured, and is needed for `futex` in
    shared memory.
 8. **Mapping files**, in two parts:
-   * (a) *A program makes its own pages executable*, behind a capability, never writable at the same time. With that the
-     library can fill pages from a file and then turn them into code, which is enough for `ld.so`.
+   * (a) *A program makes its own pages executable*, behind a capability, never writable at the same time: *done (ABI 0.56,
+     [ADR-0047](adr/0047-code-made-while-a-program-runs.md))*. The runtime fills pages from a file and then turns them into
+     code, which is enough for `ld.so`, `execve` and programs that make code themselves.
    * (b) *Several programs map the same pages of a file.* `wineserver` tells the Windows programs things that way.
      Otherwise it saves memory: every program would not need its own copy of glibc.
 9. **The time page** (requirement 4). Speed only.
@@ -355,7 +360,7 @@ Linux programs:
 * memory that is asked for as writable and executable at once while a DLL is loaded, and then gets its final access:
   done in the library,
 * pages of a file that `wineserver` writes and the others read: done in the library, kernel item 8b on Toren,
-* several processes (kernel item 6), handlers for faults (item 5) and code from files (item 8a).
+* several processes (kernel item 6), and handlers for faults (item 5).
 
 ## Emulators
 

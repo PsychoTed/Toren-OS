@@ -85,8 +85,16 @@ extern "C" fn begin(startup: u64) -> ! {
         [b'/', ..] => name.to_vec(),
         _ => [b"/bin/", *name].concat(),
     };
-    let capabilities = ["program", "input", "wake", "files"].map(|name| startup.capability(name));
-    let [Some(object), Some(input), Some(wake), Some(files)] = capabilities else {
+    let capabilities =
+        ["program", "input", "wake", "files", "new-code"].map(|name| startup.capability(name));
+    let [
+        Some(object),
+        Some(input),
+        Some(wake),
+        Some(files),
+        Some(new_code),
+    ] = capabilities
+    else {
         fail("a capability is missing");
     };
     let at = window(INPUT);
@@ -113,9 +121,6 @@ extern "C" fn begin(startup: u64) -> ! {
         Ok(image) => image,
         Err(e) => fail(&format!("not a program for Linux on x86-64 ({e:?})")),
     };
-    if image.interpreter.is_some() {
-        fail("dynamically linked programs cannot run yet");
-    }
     let code = image
         .segments
         .iter()
@@ -131,7 +136,14 @@ extern "C" fn begin(startup: u64) -> ! {
         Ok(threads) => threads,
         Err(e) => fail(&format!("no notification ({e:?})")),
     };
-    let mut host = Toren::new(code, files, input, startup.capability("console"), threads);
+    let mut host = Toren::new(
+        code,
+        new_code,
+        files,
+        input,
+        startup.capability("console"),
+        threads,
+    );
     let mut random = [0; 8];
     if host.random(&mut random).is_err() {
         fail("no random numbers");

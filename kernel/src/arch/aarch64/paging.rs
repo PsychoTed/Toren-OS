@@ -614,6 +614,14 @@ pub enum Access {
     None,
     Read,
     ReadWrite,
+    ReadExecute,
+}
+
+/// What the program has at an address (`UserTables::page`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UserPage {
+    Untouched,
+    At(u64),
 }
 
 /// What `UserTables::unmap` took away.
@@ -668,6 +676,12 @@ impl UserTables {
     }
     pub fn changeable(&self, _virt: u64) -> bool {
         false
+    }
+    pub fn executable(&self, _virt: u64) -> bool {
+        false
+    }
+    pub fn page(&self, _virt: u64, _write: bool) -> Option<UserPage> {
+        None
     }
     pub fn protect(&mut self, _virt: u64, _access: Access) {}
     pub fn table_pages(&self) -> u64 {

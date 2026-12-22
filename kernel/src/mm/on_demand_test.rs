@@ -53,7 +53,7 @@ pub fn test_on_demand() -> bool {
     c.that("still untouched", free() == before && frame::promised() == promised + N);
     c.that("written by the kernel", space.copy_to_user(at(3) - 2, b"over").is_ok());
     c.that("read back", space.copy_from_user(at(3) - 3, &mut buf[..6]).is_ok() && buf[..6] == *b"\0over\0");
-    c.that("touched", space.touch(at(5) + 123, true) && space.touch(at(5), false));
+    c.that("touched", space.touch(at(5) + 123, true, false) && space.touch(at(5), false, false));
     c.that("three pages", free() == before - 3 && frame::promised() == promised + N - 3 && space.pages() == N);
     // SAFETY: the page is mapped in the space, which stays; only read, through the direct map.
     let zeroed = space.translate(at(5)).is_some_and(|(phys, fl)| {
@@ -64,47 +64,47 @@ pub fn test_on_demand() -> bool {
 
     // The access that the program asked for, before and after the touch.
     c.that("closed", space.protect(at(10), 2, Access::None));
-    c.that("no touch", !space.touch(at(10), false) && !space.touch(at(10), true));
+    c.that("no touch", !space.touch(at(10), false, false) && !space.touch(at(10), true, false));
     c.that("no copy", space.copy_from_user(at(11), &mut buf).is_err() && space.copy_to_user(at(9) + 4095, b"ab").is_err());
     // Refused as a whole: page 9 did not get a page either.
     c.that("nothing touched", free() == before - 3);
     c.that("not mapped over", matches!(space.map_new(at(10), 1, MapFlags { user: true, ..MapFlags::RW }, LIMIT), Err(MapNewError::Map(MapError::AlreadyMapped))));
     c.that("cannot be locked", !space.make_read_only(at(10), 1));
-    c.that("read only", space.protect(at(10), 2, Access::Read) && !space.touch(at(10), true) && space.touch(at(10), false));
+    c.that("read only", space.protect(at(10), 2, Access::Read) && !space.touch(at(10), true, false) && space.touch(at(10), false, false));
     c.that("no write there", space.copy_to_user(at(10), b"a").is_err() && space.copy_to_user(at(11), b"a").is_err());
-    c.that("open again", space.protect(at(10), 2, Access::ReadWrite) && space.touch(at(11), true) && space.copy_to_user(at(10), b"a").is_ok());
-    c.that("closed when touched", space.protect(at(10), 2, Access::None) && !space.touch(at(10), false) && !space.touch(at(11), false));
+    c.that("open again", space.protect(at(10), 2, Access::ReadWrite) && space.touch(at(11), true, false) && space.copy_to_user(at(10), b"a").is_ok());
+    c.that("closed when touched", space.protect(at(10), 2, Access::None) && !space.touch(at(10), false, false) && !space.touch(at(11), false, false));
     // `mem_read_only`: for good, also what was never touched.
     c.that("locked", space.make_read_only(at(20), 3));
-    c.that("never writable again", !space.protect(at(21), 1, Access::ReadWrite) && !space.touch(at(21), true) && space.copy_to_user(at(21), b"a").is_err());
-    c.that("readable", space.copy_from_user(at(21), &mut buf).is_ok() && space.touch(at(21), false) && !space.touch(at(21), true));
+    c.that("never writable again", !space.protect(at(21), 1, Access::ReadWrite) && !space.touch(at(21), true, false) && space.copy_to_user(at(21), b"a").is_err());
+    c.that("readable", space.copy_from_user(at(21), &mut buf).is_ok() && space.touch(at(21), false, false) && !space.touch(at(21), true, false));
     c.that("in use", matches!(space.map_on_demand(at(22), 1, true, LIMIT), Err(MapNewError::Map(MapError::AlreadyMapped))));
 
     // One page at a time, but several when the one before is there: up to one that is closed.
     let now = free();
-    c.that("alone", space.touch(at(100), true) && free() == now - 1);
-    c.that("ahead", space.touch(at(101), true) && free() == now - 1 - TOUCH_AHEAD);
+    c.that("alone", space.touch(at(100), true, false) && free() == now - 1);
+    c.that("ahead", space.touch(at(101), true, false) && free() == now - 1 - TOUCH_AHEAD);
     c.that("only so far", space.translate(at(100 + TOUCH_AHEAD)).is_some() && space.translate(at(101 + TOUCH_AHEAD)).is_none());
-    c.that("closed ahead", space.protect(at(103 + TOUCH_AHEAD), 1, Access::None) && space.touch(at(101 + TOUCH_AHEAD), false));
+    c.that("closed ahead", space.protect(at(103 + TOUCH_AHEAD), 1, Access::None) && space.touch(at(101 + TOUCH_AHEAD), false, false));
     c.that("up to there", free() == now - 3 - TOUCH_AHEAD && space.translate(at(103 + TOUCH_AHEAD)).is_none());
 
     // A page in the way: exactly what the call added goes away again.
     let (pages, now) = (space.pages(), frame::promised());
     c.that("in the way", space.unmap(at(N - 8)) && space.unmap(at(N - 7)) && frame::promised() == now - 2);
     c.that("undone", matches!(space.map_on_demand(at(N - 8), 3, true, LIMIT), Err(MapNewError::Map(MapError::AlreadyMapped))));
-    c.that("nothing left of it", space.pages() == pages - 2 && frame::promised() == now - 2 && !space.touch(at(N - 8), false));
+    c.that("nothing left of it", space.pages() == pages - 2 && frame::promised() == now - 2 && !space.touch(at(N - 8), false, false));
 
     // Unmapping: only batches with a page need the other CPUs.
     #[cfg(target_arch = "x86_64")]
     {
-        c.that("more", space.map_on_demand(at(N), 4 * 64, false, LIMIT).is_ok() && space.touch(at(N + 70), false));
+        c.that("more", space.map_on_demand(at(N), 4 * 64, false, LIMIT).is_ok() && space.touch(at(N + 70), false, false));
         let shootdowns = crate::arch::smp::shootdowns();
         c.that("unmapped", space.unmap_range(at(N), 4 * 64) == 4 * 64);
         // Others may do some of their own meanwhile.
         c.that("shot down", crate::arch::smp::shootdowns() > shootdowns);
     }
     c.that("some unmapped", space.unmap_range(X, 100) == 100 && space.pages() == N - 102);
-    c.that("nothing there", !space.touch(X, false) && space.copy_from_user(X, &mut buf).is_err());
+    c.that("nothing there", !space.touch(X, false, false) && space.copy_from_user(X, &mut buf).is_err());
     drop(space);
     c.that("the promises came back", frame::promised() == promised);
     c.that("the pages came back", kept_frames() == kept);
@@ -136,7 +136,7 @@ pub fn test_on_demand_smp() -> bool {
                     let touched = if page % 3 == i as u64 % 3 {
                         s.copy_to_user(at(page), &[1]).is_ok()
                     } else {
-                        s.touch(at(page), page % 2 == 0)
+                        s.touch(at(page), page % 2 == 0, false)
                     };
                     TOUCHED.fetch_add(touched.into(), Ordering::Relaxed);
                 }

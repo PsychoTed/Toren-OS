@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! `elftest code ...`: pages that become code while the program runs (`mem_protect` with a
+//! `new-code` capability, ADR-0047).
+
+use super::*;
+
+const PAGE: u64 = 4096;
+const READ: u64 = 1;
+const READ_WRITE: u64 = 3;
+const READ_EXEC: u64 = 5;
+const ROUNDS: u64 = 1000;
+
+/// Code that never changes. The other thread runs it all the time.
+const STEADY: u64 = SHARED;
+/// Three pages, never touched before they become code. The code is in the second.
+const CHANGING: u64 = SHARED + 2 * PAGE;
+const CHANGING_CODE: u64 = CHANGING + PAGE;
+const STACK_END: u64 = SHARED + 8 * PAGE;
+
+/// `mov eax, value; ret`.
+fn write_code(at: u64, value: u32) {
+    let [a, b, c, d] = value.to_le_bytes();
+    for (i, byte) in [0xb8, a, b, c, d, 0xc3].into_iter().enumerate() {
+        // SAFETY: the callers pass a page that is mapped and writable, and nobody runs it now.
+        unsafe { (at as *mut u8).add(i).write_volatile(byte) };
+    }
+}
+
+fn run(at: u64) -> u32 {
+    // SAFETY: `write_code` put a whole function there. The accesses that must fault come here too.
+    unsafe { core::mem::transmute::<u64, extern "C" fn() -> u32>(at)() }
+}
+
+extern "C" fn thread(_: u64) -> ! {
+    for round in 1..=ROUNDS {
+        while ROUND.load(Ordering::Acquire) < round {
+            if run(STEADY) != 7 {
+                fail(134, b"steady code");
+            }
+        }
+        // This CPU may know the page as writable, and has run what was there before.
+        if run(CHANGING_CODE) != round as u32 {
+            fail(135, b"old code");
+        }
+        DONE.store(round, Ordering::Release);
+    }
+    syscall(SYS_THREAD_EXIT, 0, 0, 0);
+    fail(136, b"thread_exit returned")
+}
+
+/// The refused calls, new code in the same place many times with two threads that run it, and then
+/// `last`, which must fault. `native`: the program may not do any of this.
+pub fn probe(right: u64, last: &[u8]) -> ! {
+    let protect = |addr, pages, access, right| syscall5(SYS_MEM_PROTECT, addr, pages * PAGE, access, right, 0);
+    let writable = |addr| syscall(SYS_RANDOM_FILL, addr, 8, 0).0 == 0;
+    if syscall(SYS_MEM_MAP, SHARED, 8 * PAGE, MAP_WRITE | MAP_ON_DEMAND) != (0, 8) {
+        fail(120, b"map");
+    }
+    if last == b"native" {
+        if protect(STEADY, 1, READ_EXEC, right) != (NOT_SUPPORTED, 0) {
+            fail(121, b"a native program made code");
+        }
+        exit(0);
+    }
+    // No handle, a capability without `EXECUTE`, another object, and an access that has no use for it.
+    let (derived, weak) = syscall(SYS_CAP_DERIVE, right, RIGHT_GRANT, 0);
+    let (made, object) = syscall(SYS_MEM_CREATE, 1, 0, 0);
+    if derived != 0 || made != 0 {
+        fail(122, b"capabilities");
+    }
+    for (access, handle, status) in [
+        (READ_EXEC, 0, INVALID_HANDLE),
+        (READ_EXEC, 1 << 32 | right, INVALID_HANDLE),
+        (READ_EXEC, weak, CAP_DENIED),
+        (READ_EXEC, object, CAP_DENIED),
+        (READ_WRITE | READ_EXEC, right, WX_VIOLATION),
+        (READ_EXEC & !READ, right, INVALID_ARGUMENT),
+        (READ, right, INVALID_ARGUMENT),
+    ] {
+        if protect(STEADY, 1, access, handle) != (status, 0) {
+            fail(123, b"a call that must be refused");
+        }
+    }
+    // A page of an object could be written through another mapping.
+    if syscall(SYS_MEM_MAP_OBJECT, object, SHARED + 9 * PAGE, MAP_WRITE) != (0, 1) || protect(SHARED + 9 * PAGE, 1, READ_EXEC, right) != (INVALID_ARGUMENT, 0) {
+        fail(124, b"code in a memory object");
+    }
+    if !writable(STEADY) {
+        fail(125, b"a refused call changed a page");
+    }
+    write_code(STEADY, 7);
+    if protect(STEADY, 1, READ_EXEC, right) != (0, 1) || run(STEADY) != 7 || writable(STEADY) {
+        fail(126, b"first code");
+    }
+    if protect(CHANGING, 3, READ_EXEC, right) != (0, 3) || writable(CHANGING) {
+        fail(127, b"untouched pages");
+    }
+    // SAFETY: readable, and nobody writes there.
+    if unsafe { (CHANGING_CODE as *const u64).read_volatile() } != 0 {
+        fail(128, b"untouched pages are not zero");
+    }
+    if syscall(SYS_THREAD_CREATE, thread as *const () as u64, STACK_END, 0).0 != 0 {
+        fail(129, b"thread");
+    }
+    for round in 1..=ROUNDS {
+        if protect(CHANGING, 3, READ_WRITE, 0) != (0, 3) {
+            fail(130, b"code to data");
+        }
+        write_code(CHANGING_CODE, round as u32);
+        // The other thread is running the first page. It must not notice.
+        if protect(CHANGING, 3, READ_EXEC, right) != (0, 3) || protect(STEADY, 1, READ_EXEC, right) != (0, 1) {
+            fail(131, b"data to code");
+        }
+        ROUND.store(round, Ordering::Release);
+        if run(CHANGING_CODE) != round as u32 {
+            fail(132, b"old code");
+        }
+        while DONE.load(Ordering::Acquire) < round {
+            syscall(SYS_YIELD, 0, 0, 0);
+        }
+    }
+    let access = match last {
+        b"write" => READ_EXEC,
+        b"data" => READ,
+        _ => 0,
+    };
+    if protect(CHANGING, 3, access, if access == READ_EXEC { right } else { 0 }) != (0, 3) {
+        fail(133, b"last change");
+    }
+    write(b"elftest: last access\n");
+    if last == b"write" {
+        write_code(CHANGING_CODE, 0);
+    }
+    run(CHANGING_CODE);
+    fail(137, b"the page could be used")
+}
