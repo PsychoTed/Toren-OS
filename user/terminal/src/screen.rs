@@ -2,7 +2,7 @@
 //! The terminal's text: a grid of cells with the shell's colours, and the
 //! lines that scrolled off the top. It honours exactly what the kernel's
 //! console honours (`kernel/src/terminal.rs`, `console.rs`): SGR colours,
-//! `ESC [ 2 J`, `\n`, `\r`, `\t` (to the next multiple of 4) and backspace
+//! `ESC [ 2 J`, the sequences that move the cursor or erase, `\n`, `\r`, `\t` (to the next multiple of 4) and backspace
 //! (one cell back, erased); every other escape and control character is
 //! dropped. A line wraps when a character comes after its last column.
 
@@ -45,6 +45,8 @@ enum Escape {
     Start,
     /// After `ESC [`: up to 16 parameter bytes.
     Params,
+    /// One that is not honoured, up to its last character.
+    Unknown,
 }
 
 pub struct Screen {
@@ -119,7 +121,13 @@ impl Screen {
                     if self.nparams < self.params.len() {
                         self.params[self.nparams] = ch as u8;
                         self.nparams += 1;
+                    } else {
+                        self.escape = Escape::Unknown;
                     }
+                    return;
+                }
+                if matches!(ch, ' '..='?') {
+                    self.escape = Escape::Unknown;
                     return;
                 }
                 self.escape = Escape::None;
@@ -127,7 +135,17 @@ impl Screen {
                 match ch {
                     'm' => self.color = sgr(params, self.color),
                     'J' if params == "2" => self.clear(),
-                    _ => {}
+                    _ => {
+                        let mut all = params.split(';').map(|p| p.parse().unwrap_or(0));
+                        let numbers = [all.next().unwrap_or(0), all.next().unwrap_or(0)];
+                        self.control(ch, numbers);
+                    }
+                }
+                return;
+            }
+            Escape::Unknown => {
+                if !matches!(ch, ' '..='?') {
+                    self.escape = Escape::None;
                 }
                 return;
             }
@@ -163,6 +181,41 @@ impl Screen {
                     color,
                 };
                 self.cx += 1;
+            }
+        }
+    }
+
+    /// Move the cursor or erase, as `Console::control` in the kernel. 0 stands for a number that is
+    /// left out. After the last column the cursor counts as being on it.
+    fn control(&mut self, what: char, [n1, n2]: [usize; 2]) {
+        let (right, bottom) = (self.cols - 1, self.rows - 1);
+        let (x, y) = (self.cx.min(right), self.cy);
+        let n = n1.max(1);
+        (self.cx, self.cy) = match what {
+            'A' => (x, y.saturating_sub(n)),
+            'B' => (x, y.saturating_add(n).min(bottom)),
+            'C' => (x.saturating_add(n).min(right), y),
+            'D' => (x.saturating_sub(n), y),
+            'G' => ((n - 1).min(right), y),
+            'd' => (x, (n - 1).min(bottom)),
+            'H' | 'f' => ((n2.max(1) - 1).min(right), (n - 1).min(bottom)),
+            'J' if n1 < 2 => (x, y),
+            'K' if n1 <= 2 => (x, y),
+            _ => return,
+        };
+        // A line keeps what a wider window showed: it goes too.
+        let erased = match n1 {
+            0 => x..MAX_COLS,
+            1 => 0..x + 1,
+            _ => 0..MAX_COLS,
+        };
+        if matches!(what, 'J' | 'K') {
+            self.line(y)[erased].fill(BLANK);
+        }
+        if what == 'J' {
+            let rows = if n1 == 0 { y + 1..self.rows } else { 0..y };
+            for row in rows {
+                self.line(row).fill(BLANK);
             }
         }
     }
@@ -417,11 +470,29 @@ mod tests {
         s.write("\x08\x08");
         assert_eq!(row(&s, 1), "");
         assert_eq!(row(&s, 0), "abc");
-        s.write("\r\x1b[5A\x07\tz");
+        s.write("\r\x1b[?25h\x1b(\x07\tz");
         assert_eq!(row(&s, 0), "");
         assert_eq!(row(&s, 1), "z");
         s.write("\u{200b}");
         assert_eq!(row(&s, 1), "z?");
+    }
+
+    #[test]
+    fn moves_the_cursor_and_erases() {
+        let mut s = screen(12, 4);
+        let rows = |s: &Screen| [row(s, 0), row(s, 1), row(s, 2), row(s, 3)];
+        // As `console_scrollback` in the kernel's self-tests.
+        s.write("1\n2\n3\x1b[A\x1b[2Cx\x1b[9B\x1b[99Dy\x1b[1;99Hz\x1b[2;2f-\x1b[3d\x1b[5G+");
+        assert_eq!(rows(&s), ["1          z", "2- x", "3   +", "y"]);
+        assert_eq!(s.cursor(), Some((5, 2)));
+        s.write("\x1b[0;0H\x1b[99C\x1b[99B\x1b[?25l\x1b[1;2;3;4;5;6;7;8;9A\x1b[7n");
+        assert_eq!(s.cursor(), Some((11, 3)));
+        assert_eq!(row(&s, 3), "y");
+        s.write("\x1b[2;2H\x1b[1K\x1b[3;5H\x1b[J");
+        assert_eq!(rows(&s), ["1          z", "   x", "3", ""]);
+        s.write("\x1b[2;9H\x1b[1J\x1b[3H\x1b[2K12345678901\x1b[2D\x1b[K");
+        assert_eq!(rows(&s), ["", "", "123456789", ""]);
+        assert_eq!(s.cursor(), Some((9, 2)));
     }
 
     #[test]
