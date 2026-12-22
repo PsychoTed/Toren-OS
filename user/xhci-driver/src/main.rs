@@ -78,7 +78,7 @@ mod target {
     use endpoint0::Endpoint0;
     use endpoint0::{forward, hub, net};
     use libtoren::startup::Startup;
-    use libtoren::{Deadline, Handle, Notification, clock_get, debug_write, yield_now};
+    use libtoren::{Deadline, Handle, Notification, clock_get, debug_write, hwlog, yield_now};
 
     libtoren::entry!(run);
 
@@ -158,6 +158,22 @@ mod target {
     const COMMAND_COMPLETION: u32 = 33;
     const PORT_STATUS_CHANGE: u32 = 34;
     const SUCCESS: u32 = 1;
+
+    /// The commands this driver issues, by TRB type (xHCI 1.2, table 6-91), for the hardware log.
+    fn command_name(kind: u32) -> &'static str {
+        match kind {
+            9 => "Enable Slot",
+            10 => "Disable Slot",
+            11 => "Address Device",
+            12 => "Configure Endpoint",
+            13 => "Evaluate Context",
+            14 => "Reset Endpoint",
+            15 => "Stop Endpoint",
+            16 => "Set TR Dequeue Pointer",
+            17 => "Reset Device",
+            _ => "?",
+        }
+    }
 
     struct Registers {
         device: Handle,
@@ -336,6 +352,7 @@ mod target {
     }
 
     fn run(start: Startup<'_>) -> u32 {
+        libtoren::hwlog::refresh(0);
         match start
             .capability("pci-device")
             .ok_or("missing PCI capability")
@@ -411,6 +428,10 @@ mod target {
             regs.read(0) >> 16,
             u64::from(hccparams1 >> 16) * 4,
         ));
+        hwlog!(
+            "HCSPARAMS1={structural:#010x} HCSPARAMS2={:#010x} HCCPARAMS1={hccparams1:#010x}",
+            regs.read(8)
+        );
         if op < 0x20
             || !op.is_multiple_of(4)
             || doorbell < op + CONFIG + 4
@@ -534,6 +555,7 @@ mod target {
 
         regs.write(intr + IMAN, 2);
         regs.write(op + USBCMD, RUN | INTERRUPT_ENABLE);
+        hwlog!("controller told to run: slots={slots_enabled} scratchpads={scratchpads}");
 
         let mut rings = Rings {
             command: Cursor::new(),
@@ -839,8 +861,14 @@ mod target {
             })?;
             let now = clock_get().map_err(|_| "clock")?;
             let major = self.protocols[port - 1].major;
-            let failed_before = matches!(self.states[port - 1], PortState::Failed);
-            match self.states[port - 1].observe(major, status, now) {
+            let before = self.states[port - 1];
+            let failed_before = matches!(before, PortState::Failed);
+            let action = self.states[port - 1].observe(major, status, now);
+            let (from, to) = (before.name(), self.states[port - 1].name());
+            if from != to {
+                hwlog!("root port {port}: PORTSC={status:#010x} {from} -> {to}");
+            }
+            match action {
                 Action::None => {
                     if !matches!(major, 2 | 3)
                         && !failed_before
@@ -1395,6 +1423,15 @@ mod target {
                             }
                             continue;
                         }
+                        if !matches!(event.code, SUCCESS | endpoint0::SHORT_PACKET) {
+                            hwlog!(
+                                "slot {} endpoint {}: transfer code={} residual={}",
+                                event.slot,
+                                event.endpoint,
+                                event.code,
+                                event.residual
+                            );
+                        }
                         if slot.network_endpoint(event.endpoint) {
                             if let Err(error) = slot.complete_network(io, &event, &mut network) {
                                 report(format_args!("xhci-driver: {error}\n"));
@@ -1747,6 +1784,16 @@ mod target {
             // Reuse the command ring only after a matched completion.
             // A timeout or transport error can leave the last TRB live.
             self.command_available = false;
+            let kind = (control >> 10) & 0x3f;
+            // The start sends many of these to try the rings.
+            if kind != NO_OP_COMMAND {
+                hwlog!(
+                    "command {}: slot={} endpoint={}",
+                    command_name(kind),
+                    control >> 24,
+                    (control >> 16) & 0x1f
+                );
+            }
             io.regs.write(doorbell, 0);
             self.command.advance(COMMAND_SLOTS);
             Ok(self.dma + offset)
@@ -1773,6 +1820,9 @@ mod target {
                             slot: control >> 24,
                             endpoint: (control >> 16) & 0x1f,
                         };
+                        if event.kind == COMMAND_COMPLETION && event.code != SUCCESS {
+                            hwlog!("command failed: slot={} code={}", event.slot, event.code);
+                        }
                         self.event.advance(EVENT_ENTRIES);
                         let next = self.dma + EVENT_RING + self.event.index * TRB_SIZE;
                         // Leaves EHB set: no new interrupt while this drain goes on, as in
@@ -1792,7 +1842,9 @@ mod target {
                         .write_pair(io.intr + ERDP, current | EVENT_HANDLER_BUSY);
                 }
 
-                if clock_get().map_err(|_| "clock")? >= end {
+                let now = clock_get().map_err(|_| "clock")?;
+                libtoren::hwlog::refresh(now);
+                if now >= end {
                     return Ok(None);
                 }
                 let wait = if end == u64::MAX {

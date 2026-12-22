@@ -75,6 +75,21 @@ pub enum PortState {
 }
 
 impl PortState {
+    /// For the hardware log.
+    #[cfg(target_os = "none")]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Detached => "detached",
+            Self::Debounce(_) => "debounce",
+            Self::Link(_) => "link training",
+            Self::Reset { warm: false, .. } => "reset",
+            Self::Reset { warm: true, .. } => "warm reset",
+            Self::Recover(_) => "recovery",
+            Self::Ready => "ready",
+            Self::Failed => "failed",
+        }
+    }
+
     pub fn deadline(self) -> Option<u64> {
         match self {
             Self::Debounce(at)

@@ -263,7 +263,14 @@ fn start_image(
         }
         Ok(arg)
     };
-    process::spawn_with(name, Personality::Native, &image.segments, image.entry, None, &init).map_err(StartError::Spawn)
+    let p = process::spawn_with(name, Personality::Native, &image.segments, image.entry, None, &init).map_err(StartError::Spawn)?;
+    #[cfg(target_arch = "x86_64")]
+    for grant in grants {
+        if let Object::PciDevice(device) = &grant.object {
+            device.log_step(format_args!("{name}[{}] started with \"{args}\"", p.id));
+        }
+    }
+    Ok(p)
 }
 
 /// Start `target` with `args` and no capabilities.

@@ -53,15 +53,19 @@ def command(toren, line):
     wait_text(toren, mark, b"toren:/>")
 
 
+def focused_name(nodes):
+    return next((n.name for n in nodes if "focused" in n.flags), None)
+
+
 def focus(toren, name):
-    """Tab to the button `name`."""
+    """Tab to the button `name`. The next Tab waits until the app has shown where the last one
+    led: a Tab too many would move on from the button after it was found (GUI-175)."""
     for _ in range(12):
         node = toren.focused()
         if node and node.name == name:
             return
         toren.key("tab")
-        time.sleep(0.3)
-        toren.pump()
+        toren.wait(lambda nodes: focused_name(nodes) not in (None, node and node.name))
     raise AssertionError(f"Tab never reached {name!r}: {toren.tree()}")
 
 

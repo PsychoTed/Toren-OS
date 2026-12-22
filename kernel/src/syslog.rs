@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The system log (ADR-0046): the text lines of the kernel, the drivers and the system services,
 //! with time and program, so they can be read on the desktop too (`log system`, `sys_info`
-//! kind 14).
+//! kind 14). And the hardware log, which is off until asked for (`log hw`, kind 15): what the
+//! kernel ([`hwlog!`](crate::hwlog)) and the drivers (`hw_log`) do with the hardware, step by step.
 //!
 //! What never gets here: other programs' output, what the shell shows, and what is typed. A
 //! service's panic message can quote its data, so [`program_panicked`] logs only the place.
@@ -11,10 +12,10 @@ pub mod ring;
 use crate::sync::Mutex;
 use alloc::vec::Vec;
 use core::fmt;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use ring::{Line, Origin, Ring};
 
-/// The programs whose `debug_write` lines are kept: drivers and system services, by boot module.
+/// The programs whose `debug_write` and `hw_log` lines are kept: drivers and system services, by boot module.
 /// Only the kernel starts a process under such a name (`process_spawn` calls every child
 /// `spawned`), and it takes the program from the boot module with that name.
 ///
@@ -40,63 +41,173 @@ const SOURCES: [&str; 16] = [
 ];
 
 /// About 800 lines. On the heap, so it is not part of the kernel image.
-const BYTES: usize = 64 * 1024;
-struct Log {
+const SYSTEM_BYTES: usize = 64 * 1024;
+/// Taken the first time the hardware log is turned on.
+const HARDWARE_BYTES: usize = 128 * 1024;
+pub struct Log {
+    lines: Mutex<Lines>,
+    /// Writes that found the log busy too long.
+    dropped: AtomicU64,
+}
+
+struct Lines {
     ring: Ring,
-    /// Empty until [`init`]: nothing is kept before it.
+    /// Empty until there is memory for it: nothing is kept before that.
     buf: Vec<u8>,
 }
 
-static LOG: Mutex<Log> = Mutex::new(Log { ring: Ring::new(), buf: Vec::new() });
-/// Writes that found the log busy too long.
-static DROPPED: AtomicU64 = AtomicU64::new(0);
+pub static SYSTEM: Log = Log::new();
+pub static HARDWARE: Log = Log::new();
 
-/// Start keeping lines, as soon as there is a heap: before the kernel's first line.
-pub fn init() {
-    let mut buf = Vec::new();
-    if buf.try_reserve_exact(BYTES).is_err() {
-        crate::println!("System log: no memory, no lines are kept");
-        return;
+impl Log {
+    const fn new() -> Log {
+        Log { lines: Mutex::new(Lines { ring: Ring::new(), buf: Vec::new() }), dropped: AtomicU64::new(0) }
     }
-    buf.resize(BYTES, 0);
-    LOG.lock().buf = buf;
+
+    /// Get the buffer, unless there is one. False: no memory.
+    fn start(&self, bytes: usize) -> bool {
+        let mut buf = Vec::new();
+        if self.lines.lock().buf.is_empty() {
+            if buf.try_reserve_exact(bytes).is_err() {
+                return false;
+            }
+            buf.resize(bytes, 0);
+            let mut lines = self.lines.lock();
+            if lines.buf.is_empty() {
+                core::mem::swap(&mut lines.buf, &mut buf);
+            }
+        }
+        true
+    }
+
+    /// Add `args`. Never waits for long: the CPU that holds the lock can be the one that is here
+    /// again because of a fault.
+    #[inline(never)]
+    fn write(&self, pid: u64, source: &str, args: fmt::Arguments) {
+        struct Out<'a>(&'a mut Lines, Origin<'a>);
+        impl fmt::Write for Out<'_> {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                self.0.ring.write(&mut self.0.buf, self.1, s);
+                Ok(())
+            }
+        }
+        let from = Origin { time_ms: crate::time::uptime_ms(), pid: pid as u32, source };
+        for _ in 0..10_000 {
+            if let Some(mut lines) = self.lines.try_lock() {
+                let _ = fmt::Write::write_fmt(&mut Out(&mut lines, from), args);
+                return;
+            }
+            core::hint::spin_loop();
+        }
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Every line from number `seq` on, oldest first, under the log's lock: `f` must not print or
+    /// allocate. Returns how many lines were ever written, and how many writes were lost.
+    pub fn read(&self, seq: u64, f: &mut dyn FnMut(&Line)) -> (u64, u64) {
+        let lines = self.lines.lock();
+        lines.ring.read(&lines.buf, seq, f);
+        (lines.ring.bounds().1.saturating_sub(1), self.dropped.load(Ordering::Relaxed))
+    }
 }
 
-/// Run `f` on the log. Never waits for long: the CPU that holds the lock can be the one that is
-/// here again because of a fault.
-fn with(f: impl FnOnce(&mut Ring, &mut [u8])) {
-    for _ in 0..10_000 {
-        if let Some(mut log) = LOG.try_lock() {
-            let Log { ring, buf } = &mut *log;
-            f(ring, buf);
-            return;
-        }
-        core::hint::spin_loop();
+/// Start the system log, as soon as there is a heap: before the kernel's first line.
+pub fn init() {
+    if !SYSTEM.start(SYSTEM_BYTES) {
+        crate::println!("System log: no memory, no lines are kept");
     }
-    DROPPED.fetch_add(1, Ordering::Relaxed);
 }
 
 /// What the kernel prints (`print!`).
 pub fn kernel(args: fmt::Arguments) {
-    struct Out<'a>(&'a mut Ring, &'a mut [u8], u64);
-    impl fmt::Write for Out<'_> {
-        fn write_str(&mut self, s: &str) -> fmt::Result {
-            self.0.write(self.1, Origin { time_ms: self.2, pid: 0, source: "kernel" }, s);
-            Ok(())
-        }
-    }
-    let now = crate::time::uptime_ms();
-    with(|ring, buf| {
-        let _ = fmt::Write::write_fmt(&mut Out(ring, buf, now), args);
-    });
+    SYSTEM.write(0, "kernel", args);
 }
 
 /// `text` that process `pid`, started as `name`, wrote with `debug_write`.
 pub fn program(pid: u64, name: &str, text: &str) {
     if SOURCES.contains(&name) && !text.starts_with("panicked") {
-        let from = Origin { time_ms: crate::time::uptime_ms(), pid: pid as u32, source: name };
-        with(|ring, buf| ring.write(buf, from, text));
+        SYSTEM.write(pid, name, format_args!("{text}"));
     }
+}
+
+/// Whether the hardware log is on.
+static HARDWARE_ON: AtomicBool = AtomicBool::new(false);
+/// Whether its lines go on the screen too: the boot entry, for a machine without a working
+/// keyboard to ask for the log.
+static HARDWARE_SHOWN: AtomicBool = AtomicBool::new(false);
+
+/// Add one step to the hardware log, if it is on: a line for `log hw`. The arguments are not
+/// even evaluated while it is off. Never data that passes through a device, keys or serial
+/// numbers (ADR-0046 section 2).
+#[macro_export]
+macro_rules! hwlog {
+    ($($arg:tt)*) => {
+        if $crate::syslog::hardware_on() {
+            $crate::syslog::hardware(0, "kernel", format_args!($($arg)*));
+        }
+    };
+}
+
+pub fn hardware_on() -> bool {
+    HARDWARE_ON.load(Ordering::Relaxed)
+}
+
+/// Turn the hardware log on or off. What it holds stays. False: no memory for it.
+pub fn turn_hardware(on: bool) -> bool {
+    if on && !HARDWARE.start(HARDWARE_BYTES) {
+        return false;
+    }
+    if HARDWARE_ON.swap(on, Ordering::Relaxed) != on {
+        let state = if on { "on" } else { "off" };
+        hardware(0, "kernel", format_args!("hardware log {state}"));
+        crate::println!("Hardware log: {state}");
+    }
+    true
+}
+
+/// On from the start, and on the screen (`hwlog` on the boot line).
+pub fn start_hardware() {
+    HARDWARE_SHOWN.store(true, Ordering::Relaxed);
+    if !turn_hardware(true) {
+        crate::println!("Hardware log: no memory");
+    }
+}
+
+/// One line in the hardware log. The kernel's own go through [`hwlog!`](crate::hwlog).
+#[cold]
+#[inline(never)]
+pub fn hardware(pid: u64, source: &str, args: fmt::Arguments) {
+    HARDWARE.write(pid, source, format_args!("{args}\n"));
+    if HARDWARE_SHOWN.load(Ordering::Relaxed) {
+        let ms = crate::time::uptime_ms();
+        crate::console::print_unlogged(format_args!("hw {}.{:03} {source}: {args}\n", ms / 1000, ms % 1000));
+    }
+}
+
+/// A driver or a service ended by itself or by a fault.
+pub fn program_ended(p: &crate::process::Process, status: crate::process::ExitStatus) {
+    if hardware_on() && SOURCES.contains(&p.name()) {
+        hardware(p.id, p.name(), format_args!("ended: {status:?}"));
+    }
+}
+
+/// `hw_log(0, buf, len)`: one step of a driver. Value: whether the log is on, so a driver asks
+/// with `len` 0 and formats nothing while it is off.
+pub fn hardware_step(p: &crate::process::Process, buf: u64, len: u64) -> (u64, u64) {
+    use crate::syscall::{INVALID_ARGUMENT, OK};
+    let mut bytes = [0u8; ring::MAX_TEXT];
+    let Some(to) = usize::try_from(len).ok().and_then(|len| bytes.get_mut(..len)) else { return (INVALID_ARGUMENT, 0) };
+    let on = hardware_on() && SOURCES.contains(&p.name());
+    if on && !to.is_empty() {
+        if crate::mm::addrspace::user_range_end(buf, len).is_none() || p.space().copy_from_user(buf, to).is_err() {
+            return (INVALID_ARGUMENT, 0);
+        }
+        // The screen takes no control characters from a program.
+        let text = core::str::from_utf8(to).ok().filter(|text| !text.contains(char::is_control));
+        let Some(text) = text else { return (INVALID_ARGUMENT, 0) };
+        hardware(p.id, p.name(), format_args!("{text}"));
+    }
+    (OK, u64::from(on))
 }
 
 /// The exit code of a program that panicked (`libtoren::PANIC_EXIT_CODE`).
@@ -137,18 +248,9 @@ fn file_name(path: &[u8]) -> Option<&str> {
     ok.then(|| core::str::from_utf8(name).ok()).flatten()
 }
 
-/// Every line from number `seq` on, oldest first, under the log's lock: `f` must not print or
-/// allocate. Returns how many lines were ever written, and how many writes were lost.
-pub fn read(seq: u64, f: &mut dyn FnMut(&Line)) -> (u64, u64) {
-    let log = LOG.lock();
-    log.ring.read(&log.buf, seq, f);
-    (log.ring.bounds().1.saturating_sub(1), DROPPED.load(Ordering::Relaxed))
-}
-
 #[cfg(feature = "selftest")]
 pub fn test() -> bool {
-    let next = || read(u64::MAX, &mut |_| {}).0.saturating_add(1);
-    let from = next();
+    let from = SYSTEM.read(u64::MAX, &mut |_| {}).0.saturating_add(1);
     // Neither a program outside the list nor a service's panic message gets in.
     program(9, "shell", "syslog-test secret\n");
     program(9, "spawned", "syslog-test secret\n");
@@ -158,7 +260,7 @@ pub fn test() -> bool {
     kernel(format_args!("23\n"));
     program(9, "ahci-driver", "syslog-test serial=\"secret\"\n");
     let (mut good, mut secret) = (0, false);
-    read(from, &mut |line| {
+    SYSTEM.read(from, &mut |line| {
         good += match (line.pid, line.source(), line.text()) {
             (0, "kernel", "syslog-test 123") => 1,
             (9, "ahci-driver", "syslog-test serial=\"(hidden)\"") => 2,
@@ -171,7 +273,7 @@ pub fn test() -> bool {
         && file_name(b"dir/").is_none()
         && file_name(b"\x1b[2Jx").is_none()
         && file_name(b"").is_none();
-    let ok = good == 3 && !secret && names && !LOG.lock().buf.is_empty();
+    let ok = good == 3 && !secret && names;
     if !ok {
         crate::test::line(format_args!("system_log good={good} secret={secret} names={names}"));
     }

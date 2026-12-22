@@ -44,7 +44,9 @@ mod target {
     use core::fmt::{self, Write};
     use core::sync::atomic::{AtomicBool, Ordering, fence};
     use libtoren::startup::Startup;
-    use libtoren::{Deadline, Endpoint, Handle, Notification, clock_get, debug_write, yield_now};
+    use libtoren::{
+        Deadline, Endpoint, Handle, Notification, clock_get, debug_write, hwlog, yield_now,
+    };
 
     libtoren::entry!(run);
 
@@ -117,6 +119,9 @@ mod target {
             serial
         }
     }
+
+    /// A read or write that takes this long gets a line in the hardware log.
+    const SLOW_US: u64 = 100_000;
 
     fn now() -> Result<u64, &'static str> {
         clock_get().map_err(|_| "clock")
@@ -205,13 +210,29 @@ mod target {
             self.regs.read(l::CSTS)
         }
 
+        /// [`Disk::issue`], and the hardware log's line about it. Reads and writes are far too
+        /// many for the log, so of those only the slow and the failed ones get a line.
+        fn submit(&mut self, io: bool, command: Command) -> Result<l::Completion, &'static str> {
+            let start = now()?;
+            libtoren::hwlog::refresh(start);
+            let result = self.issue(io, command);
+            if hwlog::is_on() {
+                let us = now()?.saturating_sub(start) / 1000;
+                if !io || us >= SLOW_US || result.is_err() {
+                    hwlog!(
+                        "{} command {:#04x} took {us} us: {}",
+                        if io { "I/O" } else { "admin" },
+                        command[0] as u8,
+                        result.as_ref().err().unwrap_or(&"ok")
+                    );
+                }
+            }
+            result
+        }
+
         /// Submit `command` on the admin or I/O queue and wait for its
         /// completion.
-        fn submit(
-            &mut self,
-            io: bool,
-            mut command: Command,
-        ) -> Result<l::Completion, &'static str> {
+        fn issue(&mut self, io: bool, mut command: Command) -> Result<l::Completion, &'static str> {
             if self.failed {
                 return Err("controller failed");
             }
@@ -578,6 +599,7 @@ mod target {
     }
 
     fn run(start: Startup<'_>) -> u32 {
+        libtoren::hwlog::refresh(0);
         match start
             .capability("pci-device")
             .ok_or("missing PCI capability")
@@ -665,6 +687,11 @@ mod target {
         }
         let cap: Capabilities = l::capabilities(low, high);
         let version = regs.read(l::VS);
+        hwlog!(
+            "start: mode {args}, CAP={high:08x}{low:08x} CC={:#010x} CSTS={:#x}",
+            regs.read(l::CC),
+            regs.read(l::CSTS)
+        );
         if let Some(why) = cap.unusable() {
             report(format_args!("nvme: CAP={high:08x}{low:08x}: {why}\n"));
             return Err(why);
@@ -691,7 +718,15 @@ mod target {
         fence(Ordering::SeqCst);
         regs.write(l::CC, l::controller_config() & !l::CC_EN);
         regs.write(l::CC, l::controller_config());
-        wait_ready(regs, true, cap.ready_timeout_ns)?;
+        let start = now()?;
+        let ready = wait_ready(regs, true, cap.ready_timeout_ns);
+        hwlog!(
+            "controller enabled: {} after {} us, CSTS={:#x}",
+            ready.err().unwrap_or("ready"),
+            now()?.saturating_sub(start) / 1000,
+            regs.read(l::CSTS)
+        );
+        ready?;
         report(format_args!(
             "nvme: controller version {}.{} queue entries={} timeout={} ms interrupts={}\n",
             version >> 16,

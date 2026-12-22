@@ -88,7 +88,7 @@ def type_into_shell(monitor, log, hubs=False):
 def main():
     monitor, log, mode = sys.argv[1:]
     log = Path(log)
-    if mode in ("usb-keyboard-shell", "usb-hub-shell"):
+    if mode in ("usb-keyboard-shell", "usb-hub-shell", "usb-hardware-log"):
         type_into_shell(monitor, log, hubs=mode == "usb-hub-shell")
         return
     if mode == "usb-keyboard-boot":

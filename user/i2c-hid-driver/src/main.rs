@@ -53,6 +53,7 @@ mod target {
     use libtoren::startup::Startup;
     use libtoren::{
         Deadline, Endpoint, Handle, Message, Notification, OwnedHandle, clock_get, debug_write,
+        hwlog,
     };
 
     libtoren::entry!(run);
@@ -144,6 +145,7 @@ mod target {
     }
 
     fn run(start: Startup<'_>) -> u32 {
+        libtoren::hwlog::refresh(0);
         let mut args = start.args().split_whitespace().map(str::parse::<u32>);
         let (Some(Ok(clock)), Some(Ok(device)), Some(Ok(function))) =
             (args.next(), args.next(), args.next())
@@ -167,6 +169,16 @@ mod target {
             ));
             return 1;
         };
+        for d in answer.devices() {
+            hwlog!(
+                "firmware: {} @{:#x} flags={:#x} speed={} gsi={}",
+                acpi::hid_text(&d.hid),
+                d.address,
+                d.flags,
+                d.speed,
+                d.gsi
+            );
+        }
         // Present devices first; a controller without any is not ours to run.
         let Some(target) = answer
             .devices()
@@ -300,12 +312,14 @@ mod target {
         })?;
         let d = device.descriptor;
         let mut wait = |c: &mut Controller<Mmio>| c.bus.sleep(10_000_000);
+        hwlog!("HID descriptor read: {:04x}:{:04x}", d.vendor, d.product);
         let acked = device
             .power_on_and_reset(&mut c, RESET_NS, &mut wait)
             .map_err(|_| "power on and reset")?;
         let length = device
             .report_descriptor(&mut c, report_buffer)
             .map_err(|_| "report descriptor")?;
+        hwlog!("powered on, reset answered: {acked}, report descriptor {length} bytes");
         let layouts = crate::report::layouts(&report_buffer[..length]);
         let mouse = layouts.and_then(|l| l.mouse);
         say(format_args!(
@@ -457,9 +471,9 @@ mod target {
         let mut watch = touchpad::LineWatch::new();
         let mut errors = 0u32;
         loop {
-            let until = clock_get()
-                .unwrap_or(0)
-                .saturating_add(touchpad::WATCHDOG_NS);
+            let now = clock_get().unwrap_or(0);
+            libtoren::hwlog::refresh(now);
+            let until = now.saturating_add(touchpad::WATCHDOG_NS);
             let fired = match Notification(line.handle()).wait(Deadline::At(until.max(1))) {
                 Ok(bits) => bits & LINE_BIT != 0,
                 Err(libtoren::Error::TimedOut) => false,
@@ -474,8 +488,9 @@ mod target {
                     errors = 0;
                     None
                 }
-                Err(_) => {
+                Err(error) => {
                     errors += 1;
+                    hwlog!("read failed ({errors} in a row): {error:?}");
                     if errors >= MAX_ERRORS {
                         return Err("the device stopped answering");
                     }
@@ -521,13 +536,15 @@ mod target {
                     pointer.apply(report);
                 }
                 Ok(Input::Empty | Input::Bad(_)) => empty = empty.saturating_add(1),
-                Err(_) => {
+                Err(error) => {
                     errors += 1;
+                    hwlog!("read failed ({errors} in a row): {error:?}");
                     if errors >= MAX_ERRORS {
                         return Err("the device stopped answering");
                     }
                 }
             }
+            libtoren::hwlog::refresh(c.bus.now());
             c.bus.sleep(touchpad::interval(empty));
         }
     }
