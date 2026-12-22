@@ -738,6 +738,11 @@ fn bad_return(p: &Process) {
         .with(Key::Program, p.name())
         .with(Key::Reason, "bad_return_address")
         .emit();
+    // As in `user_fault`: no line for a fault the self-test announced.
+    #[cfg(feature = "selftest")]
+    if crate::usertest::quiet_fault() {
+        return;
+    }
     crate::syslog::kernel(format_args!("Process {} ({}) faulted: bad return address\n", p.id, p.name()));
 }
 

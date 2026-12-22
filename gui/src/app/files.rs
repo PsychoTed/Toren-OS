@@ -204,6 +204,21 @@ pub struct HomeEntry {
     pub modified_ns: u64,
 }
 
+/// One thing in the user's trash can ([`Home::list_trash`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrashEntry {
+    /// Its number, used once.
+    pub id: u64,
+    /// The path it had below the home, data as [`HomeEntry::name`]. Empty if
+    /// that is lost.
+    pub from: Vec<u8>,
+    pub kind: EntryKind,
+    /// Bytes; 0 for a folder.
+    pub size: u64,
+    /// When it was removed, nanoseconds since 1970 (UTC).
+    pub removed_ns: u64,
+}
+
 /// What a backend (or a test's fake) does for a [`Home`].
 pub trait HomeAccess: Send + Sync {
     fn writable(&self) -> bool;
@@ -212,6 +227,10 @@ pub trait HomeAccess: Send + Sync {
     fn remove(&self, path: &[u8]) -> Result<(), FileError>;
     fn rename(&self, from: &[u8], to: &[u8]) -> Result<(), FileError>;
     fn copy(&self, from: &[u8], to: &[u8], offset: u64) -> Result<(u64, u64), FileError>;
+    fn trash(&self, path: &[u8]) -> Result<(), FileError>;
+    fn list_trash(&self) -> Result<Vec<TrashEntry>, FileError>;
+    fn restore(&self, id: u64, to: &[u8]) -> Result<(), FileError>;
+    fn purge(&self, id: u64) -> Result<bool, FileError>;
 }
 
 /// The user's whole home folder, for the file manager alone
@@ -277,6 +296,30 @@ impl Home {
     /// reaches the size, returned second. Remove `to` if you give up.
     pub fn copy(&self, from: &[u8], to: &[u8], offset: u64) -> Result<(u64, u64), FileError> {
         self.access.copy(from, to, offset)
+    }
+
+    /// Move a file, a link or a folder with everything in it to the user's
+    /// trash can, in one step.
+    pub fn trash(&self, path: &[u8]) -> Result<(), FileError> {
+        self.access.trash(path)
+    }
+
+    /// Everything in the trash can, in no order worth showing. Like all that
+    /// concerns the trash, only for a home that is [writable](Home::writable).
+    pub fn list_trash(&self) -> Result<Vec<TrashEntry>, FileError> {
+        self.access.list_trash()
+    }
+
+    /// Take an entry out of the trash can, to the path `to`, in one step.
+    /// Never replaces anything, and makes no folders.
+    pub fn restore(&self, id: u64, to: &[u8]) -> Result<(), FileError> {
+        self.access.restore(id, to)
+    }
+
+    /// Remove some of an entry for good. True when all of it is gone; until
+    /// then call again, so that the window can live meanwhile.
+    pub fn purge(&self, id: u64) -> Result<bool, FileError> {
+        self.access.purge(id)
     }
 }
 

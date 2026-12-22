@@ -534,6 +534,7 @@ fn test_crash_reports() -> bool {
         });
         Some((status, recorded, alloc::string::String::from_utf8_lossy(&out).into_owned()))
     };
+    crate::usertest::expect_user_panic();
     let panic = run("panic");
     crate::usertest::expect_loud_user_fault();
     let fault = run("fault");

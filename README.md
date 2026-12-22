@@ -60,7 +60,7 @@ reading FAT, exFAT, ext4 and NTFS disks.
 **Only tried in QEMU:** getting online through a USB network adapter (CDC-ECM), and writing to NVMe disks.
 
 **Does not work yet:** Wi-Fi and network cards, sound, graphics acceleration, a web browser, a store or installer for apps, and
-ARM computers. Without a Toren disk, files live in memory and are gone at
+ARM computers (the kernel boots in QEMU, without programs yet: [docs/AARCH64.md](docs/AARCH64.md)). Without a Toren disk, files live in memory and are gone at
 restart. The machines that have been tried are in [docs/HARDWARE.md](docs/HARDWARE.md), and what comes next is in the
 [roadmap](docs/ROADMAP.md).
 
@@ -72,7 +72,7 @@ Windows; macOS should work with the Homebrew equivalents.
 ```sh
 # 1. Rust (stable, no nightly needed)
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-rustup target add x86_64-unknown-none aarch64-unknown-none
+rustup target add x86_64-unknown-none aarch64-unknown-none-softfloat
 
 # 2. Tools (Debian/Ubuntu)
 sudo apt install qemu-system-x86 xorriso git make ovmf mtools dosfstools gdisk
@@ -177,7 +177,7 @@ kernel/
   src/time.rs                uptime and sleep
   src/arch/mod.rs            the architecture interface
   src/arch/x86_64/           page tables, GDT/TSS, IDT, APIC, interrupts, PS/2, serial port, RTC
-  src/arch/aarch64/          skeleton
+  src/arch/aarch64/          page tables, exceptions, GICv2, generic timer, PL011, PSCI, device tree
 user/                        user-mode programs (boot modules): drivers (USB, disks, touchpad),
                              tfs-server/tfs-client, installer, image-decoder, GUI compositor and
                              clients, libtoren (see user/README.md)
