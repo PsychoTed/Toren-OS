@@ -96,6 +96,12 @@ Tried on 2026-12-22 with QEMU's `microvm` machine, by taking devices away until 
   ("disabled due to verification failure") and went on without. QEMU's emulated clock may be the cause. Our APIC
   offers only the TSC deadline mode, which needs no such check.
 
+## When the guest runs
+
+`vm-host` starts with Toren, but the guest and its 64 MiB only when `xhci-driver` offers a device or somebody names a
+Wi-Fi network. From then on it runs until Toren restarts. Until then `wifi` says that there is no card. On a machine
+without virtualization `vm-host` does not start, and the USB driver uses the adapters it can itself.
+
 ## USB devices
 
 `xhci-driver` hands over one device, and only a kind that is on a short list in `user/xhci-driver/src/forward.rs`. It does

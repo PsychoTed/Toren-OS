@@ -23,6 +23,17 @@ impl Wifi {
         })
     }
 
+    /// Answers the shell before the guest runs. `true`: it has named a network.
+    pub fn wanted(&mut self) -> Result<bool, Error> {
+        while self.answer()? {}
+        Ok(self.login.waits())
+    }
+
+    /// See [`Login::guest_starts`].
+    pub fn guest_starts(&mut self) {
+        self.login.guest_starts();
+    }
+
     pub fn exchange(&mut self, port: &mut Port, ram: &mut impl Memory) -> Result<(), Error> {
         while self.answer()? {}
         self.login.exchange(port, ram);

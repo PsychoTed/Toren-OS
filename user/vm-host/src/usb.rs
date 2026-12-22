@@ -57,6 +57,12 @@ impl Usb {
         })
     }
 
+    /// Answers the driver before the guest runs. `true`: it has a device.
+    pub fn offered(&mut self, port: &mut Port) -> Result<bool, Error> {
+        while self.answer(port)? {}
+        Ok(self.link.is_some())
+    }
+
     /// Answers the driver, and moves the bytes that wait on either side.
     pub fn exchange(&mut self, port: &mut Port, ram: &mut impl Memory) -> Result<(), Error> {
         while self.answer(port)? {}

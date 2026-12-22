@@ -30,9 +30,10 @@ fn grant(name: &'static str, at: &Mutex<Option<TryArc<Endpoint>>>, rights: u32) 
     Some(Grant { name, object, rights, under: None, flags: 0 })
 }
 
-/// `None` without `vm-host` or a guest: nobody would answer.
+/// `None` without `vm-host`, a guest or virtualization: nobody would answer.
 fn client_grant(name: &'static str, at: &Mutex<Option<TryArc<Endpoint>>>, rights: u32) -> Option<Grant<'static>> {
     guest()?;
+    super::vm::supported()?;
     crate::programs::find_any("vm-host")?;
     grant(name, at, rights)
 }
@@ -57,6 +58,10 @@ pub(crate) fn wifi_grant() -> Option<Grant<'static>> {
 
 /// The ordinary boot.
 pub(crate) fn start_at_boot() {
+    if guest().is_some() && super::vm::supported().is_none() {
+        crate::println!("Driver VM: this machine has no virtualization, or it is turned off in the firmware setup");
+        return;
+    }
     match start("") {
         Some(Ok(process)) => crate::println!("Driver VM: started as process {}", process.id),
         Some(Err(error)) => crate::println!("Driver VM: not started: {error:?}"),
