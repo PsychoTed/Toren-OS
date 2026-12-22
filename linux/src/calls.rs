@@ -161,7 +161,7 @@ impl Process {
         let [a, b, c, d, events, ..] = *entry;
         let fd = u32::from_le_bytes([a, b, c, d]);
         let wants = |event: u32| u32::from(events) & event != 0;
-        match self.files.get(fd.into()).ok()?.file {
+        match self.files.get(fd.into()).ok()?.object {
             Object::Console { input: true, .. } if wants(raw::POLLIN) => Some(Source::ConsoleInput),
             Object::Pipe(pipe, End::Read) if wants(raw::POLLIN) => Some(Source::PipeReadable(pipe)),
             Object::Pipe(pipe, End::Write) if wants(raw::POLLOUT) => {
@@ -184,7 +184,7 @@ impl Process {
                 // A negative descriptor is skipped.
                 Err(_) if (fd as i32) < 0 => 0,
                 Err(_) => raw::POLLNVAL,
-                Ok(open) => match open.file {
+                Ok(open) => match open.object {
                     Object::Console { .. } => {
                         let input = source.is_some_and(|source| host.wait(&[source], 0));
                         when(input, raw::POLLIN) | when(open.writable(), requested & raw::POLLOUT)

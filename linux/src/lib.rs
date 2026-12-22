@@ -23,8 +23,13 @@ mod elf;
 mod errno;
 mod file_calls;
 mod files;
+mod fork;
 mod host;
 mod layout;
+#[cfg(test)]
+#[path = "../tests/host/lock_table.rs"]
+mod lock_table;
+mod locks;
 mod memory;
 mod paths;
 #[cfg(test)]
@@ -42,9 +47,11 @@ mod tree;
 pub use elf::{ElfError, Image, Segment};
 pub use errno::Errno;
 pub use host::{
-    Clock, End, Entry, ExtendedState, Files, Host, HostError, Kind, Metadata, Node, Pipe,
-    PipeState, Pipes, Protection, Source, Stream,
+    Children, Clock, End, Entry, ExtendedState, Files, Host, HostError, Kind, Lock, LockOwner,
+    Metadata, Node, OpenFile, OpenState, Pipe, PipeState, Pipes, Processes, Protection, Source,
+    Status, Stream, Target,
 };
 pub use memory::{AddressSpace, Range};
 pub use process::{Config, LoadError, Outcome, Process, Program, Registers, Start};
 pub use signal_calls::Fault;
+pub use signals::{Detail, Info};

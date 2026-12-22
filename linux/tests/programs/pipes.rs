@@ -59,6 +59,7 @@ fn main() {
     println!("mode {:o}, links {}, size {}", stat[3] as u32, stat[2], stat[6]);
 
     println!("without waiting");
+    let (zero, one) = (0u32, 1u32);
     show!("flags", FCNTL, r, 3);
     show!("flags", FCNTL, w, 3);
     show!("set", FCNTL, r, 4, NONBLOCK);
@@ -67,6 +68,10 @@ fn main() {
     show!("read", READ, r, b, 1);
     show!("a part", WRITE, w, b, 100_000);
     show!("make a little room", READ, r, b, 4096);
+    show!("wait again", IOCTL, w, 0x5421, &raw const zero as usize);
+    show!("flags", FCNTL, w, 3);
+    show!("do not wait", IOCTL, w, 0x5421, &raw const one as usize);
+    show!("flags", FCNTL, w, 3);
     show!("fill it", WRITE, w, b, 4096);
     show!("full", WRITE, w, b, 1);
 

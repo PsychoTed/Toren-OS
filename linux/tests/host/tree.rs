@@ -3,9 +3,12 @@
 //! Files in memory, for the test hosts (also the one in `src/host.rs`). It panics when the library
 //! breaks the contract of [`Files`].
 
+use super::lock_table::LockTable;
 use std::collections::BTreeMap;
 use std::time::UNIX_EPOCH;
-use toren_linux::{Entry, Files, HostError, Kind, Metadata, Node};
+use toren_linux::{
+    Entry, Files, HostError, Kind, Lock, LockOwner, Metadata, Node, OpenFile, OpenState,
+};
 
 const ROOT: Node = 1;
 const SPACE: u64 = 1 << 30;
@@ -22,6 +25,10 @@ struct Item {
 pub struct Tree {
     items: BTreeMap<Node, Item>,
     next: Node,
+    /// Open files and how many hold each.
+    opens: BTreeMap<OpenFile, (OpenState, u32)>,
+    next_open: OpenFile,
+    pub locks: LockTable,
 }
 
 fn now() -> u64 {
@@ -33,6 +40,9 @@ impl Default for Tree {
         let mut tree = Tree {
             items: BTreeMap::new(),
             next: ROOT,
+            opens: BTreeMap::new(),
+            next_open: 1,
+            locks: LockTable::default(),
         };
         tree.add(Kind::Folder, 0o755, Vec::new());
         tree
@@ -130,6 +140,15 @@ impl Tree {
                 self.contents(node, &path, out);
             }
         }
+    }
+
+    #[allow(dead_code, reason = "only for the test in file_calls.rs")]
+    pub fn opens_are_empty(&self) -> bool {
+        self.opens.is_empty()
+    }
+
+    fn open_file(&mut self, open: OpenFile) -> &mut (OpenState, u32) {
+        self.opens.get_mut(&open).expect("an open file")
     }
 
     /// Nodes that a program still holds.
@@ -292,6 +311,82 @@ impl Files for Tree {
         let item = self.item(node);
         item.held = item.held.checked_sub(1).expect("a node that is held");
         self.drop_unused(node);
+    }
+
+    fn open(&mut self, flags: u32) -> OpenFile {
+        let open = self.next_open;
+        self.next_open += 1;
+        self.opens
+            .insert(open, (OpenState { position: 0, flags }, 1));
+        open
+    }
+
+    fn open_state(&mut self, open: OpenFile) -> OpenState {
+        self.open_file(open).0
+    }
+
+    fn set_open_state(&mut self, open: OpenFile, state: OpenState) {
+        self.open_file(open).0 = state;
+    }
+
+    fn hold_open(&mut self, open: OpenFile) {
+        self.open_file(open).1 += 1;
+    }
+
+    fn release_open(&mut self, open: OpenFile) {
+        let held = &mut self.open_file(open).1;
+        *held -= 1;
+        if *held == 0 {
+            self.opens.remove(&open);
+            self.locks.release(|_, owner| {
+                owner == LockOwner::Open(open) || owner == LockOwner::Whole(open)
+            });
+        }
+    }
+
+    fn read_next(
+        &mut self,
+        open: OpenFile,
+        file: Node,
+        buf: &mut [u8],
+    ) -> Result<usize, HostError> {
+        let position = self.open_state(open).position;
+        let n = self.read_file(file, position, buf)?;
+        self.open_file(open).0.position += n as u64;
+        Ok(n)
+    }
+
+    fn write_next(&mut self, open: OpenFile, file: Node, data: &[u8]) -> Result<usize, HostError> {
+        let position = self.open_state(open).position;
+        let n = self.write_file(file, position, data)?;
+        self.open_file(open).0.position += n as u64;
+        Ok(n)
+    }
+
+    fn append(&mut self, file: Node, data: &[u8]) -> Result<(usize, u64), HostError> {
+        let end = self.of_kind(file, Kind::File).metadata.size;
+        let n = self.write_file(file, end, data)?;
+        Ok((n, end + n as u64))
+    }
+
+    // For a host with one program.
+    fn lock(&mut self, file: Node, lock: Lock) -> Result<bool, HostError> {
+        Ok(self.locks.lock(1, file, lock))
+    }
+
+    fn unlock(
+        &mut self,
+        file: Node,
+        owner: LockOwner,
+        start: u64,
+        end: u64,
+    ) -> Result<(), HostError> {
+        self.locks.unlock(1, file, owner, start, end);
+        Ok(())
+    }
+
+    fn find_lock(&mut self, file: Node, lock: Lock) -> Option<(Lock, u32)> {
+        self.locks.find(1, file, lock)
     }
 
     fn sync(&mut self) -> Result<(), HostError> {

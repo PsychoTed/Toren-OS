@@ -3,9 +3,12 @@
 //! The program's file descriptors, and the open files they stand for.
 
 use crate::paths::Location;
-use crate::{End, Entry, Errno, Node, Pipe, Stream};
+use crate::{End, Entry, Errno, Files, Host, LockOwner, Node, OpenFile, Pipe, Pipes, Stream};
 use alloc::vec::Vec;
 use linux_raw_sys::general as raw;
+
+/// The flags that `fcntl(F_SETFL)` can change.
+pub const CHANGEABLE: u32 = raw::O_APPEND | raw::O_NONBLOCK;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Device {
@@ -27,25 +30,50 @@ pub enum Object {
     Folder(Location),
 }
 
-/// An open file. `dup` gives two descriptors for the same one, with one offset.
+/// An open file. `dup` gives two descriptors for the same one, `fork` a copy with the same
+/// [`OpenFile`].
 #[derive(Clone, Debug)]
 pub struct Open {
-    pub file: Object,
-    pub offset: u64,
-    /// The `O_*` flags that `fcntl(F_GETFL)` returns.
+    pub object: Object,
+    /// The access mode and other `O_*` flags that never change.
     pub flags: u32,
+    /// The position, and the flags that can change.
+    pub shared: OpenFile,
     /// The folder's contents, read when the program starts to list it, so that removing files
     /// while listing never skips one.
     pub listing: Option<Vec<Entry>>,
 }
 
 impl Open {
-    pub fn new(file: Object, flags: u32) -> Open {
+    pub fn new(host: &mut impl Host, object: Object, flags: u32) -> Open {
+        let shared = host.files().open(flags & CHANGEABLE);
         Open {
-            file,
-            offset: 0,
-            flags,
+            object,
+            flags: flags & !CHANGEABLE,
+            shared,
             listing: None,
+        }
+    }
+
+    /// Give the host's things back.
+    pub fn release(self, host: &mut impl Host) {
+        host.files().release_open(self.shared);
+        match self.object {
+            Object::File(node) => host.files().release(node),
+            Object::Folder(location) => host.files().release(location.node()),
+            Object::Pipe(pipe, end) => host.pipes().release(pipe, end),
+            Object::Console { .. } | Object::Device(_) => {}
+        }
+    }
+
+    /// The same, for one more program.
+    fn hold(&self, host: &mut impl Host) {
+        host.files().hold_open(self.shared);
+        match &self.object {
+            Object::File(node) => host.files().hold(*node),
+            Object::Folder(location) => host.files().hold(location.node()),
+            Object::Pipe(pipe, end) => host.pipes().hold(*pipe, *end),
+            Object::Console { .. } | Object::Device(_) => {}
         }
     }
 
@@ -64,7 +92,7 @@ struct Descriptor {
     close_on_exec: bool,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Descriptors {
     table: Vec<Option<Descriptor>>,
     /// Open files with the number of descriptors for each.
@@ -72,6 +100,13 @@ pub struct Descriptors {
 }
 
 /// The index of a file descriptor argument: an `int`, so the upper half does not count.
+/// Closing any descriptor for a file ends all locks that the program has on it with `fcntl`, also when
+/// it has the file open in another way (POSIX).
+pub fn drop_locks(host: &mut impl Host, file: Node) {
+    // Without the file nothing is locked.
+    let _ = host.files().unlock(file, LockOwner::Program, 0, u64::MAX);
+}
+
 fn index(fd: u64) -> Result<usize, Errno> {
     usize::try_from(fd as u32 as i32).map_err(|_| Errno::EBADF)
 }
@@ -94,7 +129,8 @@ fn put<T: Clone>(table: &mut Vec<Option<T>>, at: usize, value: T) {
 
 impl Descriptors {
     /// Input, output and errors on the console. On a terminal all three go both ways.
-    pub fn new(terminal: bool) -> Descriptors {
+    pub fn new(host: &mut impl Host) -> Descriptors {
+        let terminal = host.console_size().is_some();
         let mut files = Descriptors {
             table: Vec::new(),
             opens: Vec::new(),
@@ -123,14 +159,16 @@ impl Descriptors {
                 )
             };
             // Three descriptors always fit.
-            let _ = files.open(Open::new(file, flags), usize::MAX, false);
+            let open = Open::new(host, file, flags);
+            let _ = files.open(open, usize::MAX, false);
         }
         files
     }
 
-    /// Whether one more file can be opened.
-    pub fn check_room(&self, limit: usize) -> Result<(), Errno> {
-        if free_slot(&self.table, 0) < limit {
+    /// Whether `count` more files can be opened.
+    pub fn check_room(&self, count: usize, limit: usize) -> Result<(), Errno> {
+        let used = self.table.iter().take(limit).flatten().count();
+        if used.saturating_add(count) <= limit {
             Ok(())
         } else {
             Err(Errno::EMFILE)
@@ -142,10 +180,42 @@ impl Descriptors {
         self.opens
             .iter_mut()
             .flatten()
-            .filter_map(|(open, _)| match &mut open.file {
+            .filter_map(|(open, _)| match &mut open.object {
                 Object::Folder(location) => Some(location),
                 _ => None,
             })
+    }
+
+    /// Hold every open file once more, for a copy of the table.
+    pub fn hold(&self, host: &mut impl Host) {
+        self.opens
+            .iter()
+            .flatten()
+            .for_each(|(open, _)| open.hold(host));
+    }
+
+    /// Close everything.
+    pub fn close_all(&mut self, host: &mut impl Host) {
+        self.table.clear();
+        self.opens
+            .drain(..)
+            .flatten()
+            .for_each(|(open, _)| open.release(host));
+    }
+
+    /// `execve` closes these.
+    pub fn close_marked(&mut self, host: &mut impl Host) {
+        for fd in 0..self.table.len() as u64 {
+            if self.close_on_exec(fd) != Ok(true) {
+                continue;
+            }
+            if let Some(file) = self.file(fd) {
+                drop_locks(host, file);
+            }
+            if let Ok(Some(open)) = self.close(fd) {
+                open.release(host);
+            }
+        }
     }
 
     fn descriptor(&self, fd: u64) -> Result<Descriptor, Errno> {
@@ -163,6 +233,15 @@ impl Descriptors {
             .and_then(Option::as_ref)
             .map(|(open, _)| open)
             .ok_or(Errno::EBADF)
+    }
+
+    /// The file, if `fd` is for one.
+    pub fn file(&self, fd: u64) -> Option<Node> {
+        match self.get(fd).ok()?.object {
+            Object::File(node) => Some(node),
+            Object::Folder(ref location) => Some(location.node()),
+            _ => None,
+        }
     }
 
     pub fn get_mut(&mut self, fd: u64) -> Result<&mut Open, Errno> {
@@ -277,15 +356,17 @@ impl Descriptors {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host::testing::TestHost;
 
     #[test]
     fn descriptors_take_the_lowest_free_number() {
-        let mut f = Descriptors::new(false);
+        let mut host = TestHost::default();
+        let mut f = Descriptors::new(&mut host);
         assert_eq!(f.duplicate(1, 0, 8, true), Ok(3));
         assert!(f.close(0).unwrap().is_some());
         assert_eq!(f.duplicate(3, 0, 8, false), Ok(0));
         assert_eq!(
-            f.get(0).unwrap().file,
+            f.get(0).unwrap().object,
             Object::Console {
                 input: false,
                 output: Some(Stream::Output)
@@ -303,22 +384,39 @@ mod tests {
 
     #[test]
     fn copies_share_one_open_file_until_the_last_is_closed() {
-        let mut f = Descriptors::new(false);
-        assert_eq!(f.open(Open::new(Object::File(9), 0), 8, false), Ok(3));
+        let mut host = TestHost::default();
+        let mut f = Descriptors::new(&mut host);
+        assert_eq!(
+            f.open(
+                Open::new(&mut host, Object::Device(Device::Zero), 0),
+                8,
+                false
+            ),
+            Ok(3)
+        );
         assert!(f.duplicate_to(3, 1, 8, false).unwrap().is_some());
-        f.get_mut(1).unwrap().offset = 5;
-        assert_eq!(f.get(3).unwrap().offset, 5);
+        assert_eq!(f.get(3).unwrap().shared, f.get(1).unwrap().shared);
         assert!(f.close(3).unwrap().is_none());
-        assert_eq!(f.close(1).unwrap().unwrap().file, Object::File(9));
+        assert_eq!(
+            f.close(1).unwrap().unwrap().object,
+            Object::Device(Device::Zero)
+        );
         // The place of the open file is used again.
-        assert_eq!(f.open(Open::new(Object::File(8), 0), 8, false), Ok(1));
-        assert_eq!(f.get(1).unwrap().offset, 0);
+        assert_eq!(
+            f.open(
+                Open::new(&mut host, Object::Device(Device::Null), 0),
+                8,
+                false
+            ),
+            Ok(1)
+        );
         assert_eq!(f.get(3).err(), Some(Errno::EBADF));
     }
 
     #[test]
     fn only_the_lower_half_of_the_register_counts() {
-        let mut f = Descriptors::new(false);
+        let mut host = TestHost::default();
+        let mut f = Descriptors::new(&mut host);
         assert!(f.get(0xFFFF_FFFF_0000_0001).is_ok());
         for bad in [3, u64::MAX, 0x8000_0000] {
             assert_eq!(f.close(bad).err(), Some(Errno::EBADF));

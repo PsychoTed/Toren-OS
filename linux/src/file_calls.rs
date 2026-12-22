@@ -3,13 +3,13 @@
 //! System calls about files, folders and descriptors.
 
 use crate::calls::{Reply, int};
-use crate::files::{Device, Object, Open};
+use crate::files::{CHANGEABLE, Device, Object, Open, drop_locks};
 use crate::layout::{self, Stat, bytes, words};
 use crate::memory::{CHUNK, check_user};
 use crate::paths::{Found, Location, allowed, resolve};
 use crate::{
-    Clock, End, Entry, Errno, Files, Host, HostError, Kind, Metadata, Node, Pipes, Process, Source,
-    Stream,
+    Clock, End, Entry, Errno, Files, Host, HostError, Kind, Metadata, Node, OpenFile, OpenState,
+    Pipes, Process, Source, Stream,
 };
 use alloc::vec::Vec;
 use linux_raw_sys::{general as raw, ioctl};
@@ -24,8 +24,6 @@ const TMPFS_MAGIC: u64 = 0x0102_1994;
 /// Flags of `open` that `fcntl(F_GETFL)` shows. The others only matter while opening.
 const STATUS_FLAGS: u32 =
     raw::O_ACCMODE | raw::O_APPEND | raw::O_NONBLOCK | raw::O_PATH | raw::O_DIRECTORY;
-/// The flags `fcntl(F_SETFL)` can change.
-const SETTABLE_FLAGS: u32 = raw::O_APPEND | raw::O_NONBLOCK;
 
 /// A file the library answers for itself, by its path.
 fn device(path: &[u8]) -> Option<Device> {
@@ -56,7 +54,7 @@ fn directory_type(kind: Kind) -> u8 {
 
 impl Process {
     /// A path argument: at most 4,095 bytes and a zero.
-    fn path(&self, host: &mut impl Host, addr: u64) -> Result<Vec<u8>, Errno> {
+    pub(crate) fn path(&self, host: &mut impl Host, addr: u64) -> Result<Vec<u8>, Errno> {
         let path = self
             .memory
             .read_text(host, addr, u64::from(raw::PATH_MAX))?;
@@ -67,7 +65,7 @@ impl Process {
     }
 
     /// Follow a path from the folder `at` (`AT_FDCWD` for the current one).
-    fn find(
+    pub(crate) fn find(
         &self,
         host: &mut impl Host,
         at: u64,
@@ -77,7 +75,7 @@ impl Process {
         let start = if path.starts_with(b"/") || int(at) as i32 == raw::AT_FDCWD {
             &self.folder
         } else {
-            match &self.files.get(at)?.file {
+            match &self.files.get(at)?.object {
                 Object::Folder(location) => location,
                 _ if path.is_empty() => return Err(Errno::ENOENT),
                 _ => return Err(Errno::ENOTDIR),
@@ -86,7 +84,7 @@ impl Process {
         resolve(host, start, path, follow, self.config.user)
     }
 
-    fn allowed(&self, metadata: &Metadata, wanted: u32) -> Result<(), Errno> {
+    pub(crate) fn allowed(&self, metadata: &Metadata, wanted: u32) -> Result<(), Errno> {
         allowed(metadata, self.config.user, wanted)
     }
 
@@ -111,7 +109,7 @@ impl Process {
         if flags & raw::O_TMPFILE == raw::O_TMPFILE {
             return Err(Errno::EOPNOTSUPP);
         }
-        self.files.check_room(self.open_files())?;
+        self.files.check_room(1, self.open_files())?;
         let exclusive = flags & (raw::O_CREAT | raw::O_EXCL) == raw::O_CREAT | raw::O_EXCL;
         let follow = flags & raw::O_NOFOLLOW == 0 && !exclusive;
         let found = self.find(host, at, &path, follow);
@@ -135,11 +133,8 @@ impl Process {
             _ => None,
         };
         let close_on_exec = flags & raw::O_CLOEXEC != 0;
-        let fd = self.files.open(
-            Open::new(file, flags & STATUS_FLAGS),
-            self.open_files(),
-            close_on_exec,
-        )?;
+        let open = Open::new(host, file, flags & STATUS_FLAGS);
+        let fd = self.files.open(open, self.open_files(), close_on_exec)?;
         if let Some(node) = held {
             host.files().hold(node);
         }
@@ -210,7 +205,11 @@ impl Process {
     }
 
     pub(crate) fn close(&mut self, host: &mut impl Host, fd: u64) -> Reply {
+        let locked = self.files.file(fd);
         let closed = self.files.close(fd)?;
+        if let Some(file) = locked {
+            drop_locks(host, file);
+        }
         release(host, closed);
         Ok(0)
     }
@@ -222,29 +221,18 @@ impl Process {
             return Err(Errno::EINVAL);
         }
         let close_on_exec = flags & raw::O_CLOEXEC != 0;
+        let limit = self.open_files();
+        self.files.check_room(2, limit)?;
         let pipe = host.pipes().create()?;
         let status = flags & raw::O_NONBLOCK;
-        let limit = self.open_files();
-        let mut open = |end, access| {
-            self.files.open(
-                Open::new(Object::Pipe(pipe, end), access | status),
-                limit,
-                close_on_exec,
-            )
-        };
-        let read = open(End::Read, raw::O_RDONLY);
-        let write = read.and_then(|_| open(End::Write, raw::O_WRONLY));
-        let (read, write) = match (read, write) {
-            (Ok(read), Ok(write)) => (read, write),
-            (read, Err(e)) | (read @ Err(e), _) => {
-                if let Ok(read) = read {
-                    self.files.close(read)?;
-                }
-                host.pipes().release(pipe, End::Read);
-                host.pipes().release(pipe, End::Write);
-                return Err(e);
-            }
-        };
+        let read = Open::new(host, Object::Pipe(pipe, End::Read), raw::O_RDONLY | status);
+        let write = Open::new(host, Object::Pipe(pipe, End::Write), raw::O_WRONLY | status);
+        let mut fds = [0; 2];
+        for (slot, open) in fds.iter_mut().zip([read, write]) {
+            // Checked above.
+            *slot = self.files.open(open, limit, close_on_exec)?;
+        }
+        let [read, write] = fds;
         let written = self.memory.write(
             host,
             addr,
@@ -265,7 +253,7 @@ impl Process {
         host: &mut impl Host,
         file: &Object,
         flags: u32,
-        offset: u64,
+        at: At,
         buf: &mut [u8],
     ) -> Result<usize, Errno> {
         let deadline = if flags & raw::O_NONBLOCK != 0 {
@@ -297,7 +285,10 @@ impl Process {
                 host.random(buf)?;
                 buf.len()
             }
-            Object::File(node) => host.files().read_file(*node, offset, buf)?,
+            Object::File(node) => match at {
+                At::Next(open) => host.files().read_next(open, *node, buf)?,
+                At::Offset(offset) => host.files().read_file(*node, offset, buf)?,
+            },
             Object::Folder(_) => return Err(Errno::EISDIR),
             Object::Console { .. } | Object::Pipe(..) => return Err(Errno::EBADF),
         };
@@ -310,7 +301,7 @@ impl Process {
         host: &mut impl Host,
         file: &Object,
         flags: u32,
-        offset: u64,
+        at: At,
         data: &[u8],
     ) -> Result<usize, Errno> {
         match file {
@@ -339,7 +330,21 @@ impl Process {
                 }
             },
             Object::Device(_) => Ok(data.len()),
-            Object::File(node) => Ok(host.files().write_file(*node, offset, data)?),
+            Object::File(node) if flags & raw::O_APPEND != 0 => {
+                let (written, end) = host.files().append(*node, data)?;
+                if let At::Next(open) = at {
+                    let position = OpenState {
+                        position: end,
+                        flags,
+                    };
+                    host.files().set_open_state(open, position);
+                }
+                Ok(written)
+            }
+            Object::File(node) => Ok(match at {
+                At::Next(open) => host.files().write_next(open, *node, data)?,
+                At::Offset(offset) => host.files().write_file(*node, offset, data)?,
+            }),
             Object::Console { .. } | Object::Pipe(..) | Object::Folder(_) => Err(Errno::EBADF),
         }
     }
@@ -357,8 +362,9 @@ impl Process {
         if !open.readable() {
             return Err(Errno::EBADF);
         }
-        let (file, flags) = (open.file.clone(), open.flags);
-        let start = offset.unwrap_or(open.offset);
+        let (file, shared) = (open.object.clone(), open.shared);
+        let flags = host.files().open_state(shared).flags;
+        let start = offset.map_or(At::Next(shared), At::Offset);
         check_user(addr, len)?;
         if matches!(file, Object::Folder(_)) {
             return Err(Errno::EISDIR);
@@ -375,7 +381,7 @@ impl Process {
                 Err(Errno::EFAULT)
             } else {
                 buf.resize(room as usize, 0);
-                self.read_some(host, &file, flags, start.saturating_add(done), &mut buf)
+                self.read_some(host, &file, flags, start.after(done), &mut buf)
                     .and_then(|n| {
                         self.memory
                             .write(host, at, buf.get(..n).unwrap_or_default())
@@ -394,9 +400,6 @@ impl Process {
                 Err(_) => break,
             }
         }
-        if offset.is_none() {
-            self.files.get_mut(fd)?.offset = start.saturating_add(done);
-        }
         Ok(done)
     }
 
@@ -413,12 +416,10 @@ impl Process {
         if !open.writable() {
             return Err(Errno::EBADF);
         }
-        let (file, flags) = (open.file.clone(), open.flags);
-        let mut start = offset.unwrap_or(open.offset);
+        let (file, shared) = (open.object.clone(), open.shared);
+        let flags = host.files().open_state(shared).flags;
+        let start = offset.map_or(At::Next(shared), At::Offset);
         check_user(addr, len)?;
-        if let (Object::File(node), true) = (&file, open.flags & raw::O_APPEND != 0) {
-            start = host.files().metadata(*node)?.size;
-        }
         let len = len.min(MAX_TRANSFER);
         let mut buf = Vec::new();
         let mut done = 0u64;
@@ -431,9 +432,9 @@ impl Process {
                 Err(Errno::EFAULT)
             } else {
                 buf.resize(part as usize, 0);
-                self.memory.read(host, at, &mut buf).and_then(|()| {
-                    self.write_some(host, &file, flags, start.saturating_add(done), &buf)
-                })
+                self.memory
+                    .read(host, at, &mut buf)
+                    .and_then(|()| self.write_some(host, &file, flags, start.after(done), &buf))
             };
             match step {
                 Ok(0) => break,
@@ -442,9 +443,6 @@ impl Process {
                 Err(e) if done == 0 => return Err(e),
                 Err(_) => break,
             }
-        }
-        if offset.is_none() {
-            self.files.get_mut(fd)?.offset = start.saturating_add(done);
         }
         Ok(done)
     }
@@ -462,7 +460,7 @@ impl Process {
         if i64::try_from(offset).is_err() {
             return Err(Errno::EINVAL);
         }
-        match self.files.get(fd)?.file {
+        match self.files.get(fd)?.object {
             Object::Console { .. } | Object::Pipe(..) => Err(Errno::ESPIPE),
             _ => Ok(offset),
         }
@@ -549,15 +547,16 @@ impl Process {
         if !source.readable() || !target.writable() {
             return Err(Errno::EBADF);
         }
-        let Object::File(source_node) = source.file else {
+        let Object::File(source_node) = source.object else {
             return Err(Errno::EINVAL);
         };
-        if target.flags & raw::O_APPEND != 0 {
+        let source_open = source.shared;
+        let (target_file, target_open) = (target.object.clone(), target.shared);
+        let target_flags = host.files().open_state(target_open).flags;
+        if target_flags & raw::O_APPEND != 0 {
             return Err(Errno::EINVAL);
         }
-        let own_position = source.offset;
-        let (target_file, target_start) = (target.file.clone(), target.offset);
-        let target_flags = target.flags;
+        let own_position = host.files().open_state(source_open).position;
         let start = if offset == 0 {
             own_position
         } else {
@@ -584,7 +583,7 @@ impl Process {
                     host,
                     &target_file,
                     target_flags,
-                    target_start.saturating_add(done),
+                    At::Next(target_open),
                     rest,
                 ) {
                     Err(e) if done == 0 => return Err(e),
@@ -600,11 +599,10 @@ impl Process {
         }
         let end = start.saturating_add(done);
         if offset == 0 {
-            self.files.get_mut(from)?.offset = end;
+            set_position(host, source_open, end);
         } else {
             self.memory.write(host, offset, &end.to_le_bytes())?;
         }
-        self.files.get_mut(to)?.offset = target_start.saturating_add(done);
         Ok(done)
     }
 
@@ -616,7 +614,8 @@ impl Process {
         whence: u64,
     ) -> Reply {
         let open = self.files.get(fd)?;
-        let end = match &open.file {
+        let shared = open.shared;
+        let end = match &open.object {
             Object::Console { .. } | Object::Pipe(..) => return Err(Errno::ESPIPE),
             Object::Device(_) => return Ok(0),
             Object::File(node) => host.files().metadata(*node)?.size,
@@ -624,7 +623,7 @@ impl Process {
         };
         let from = match int(whence) {
             raw::SEEK_SET => 0,
-            raw::SEEK_CUR => open.offset,
+            raw::SEEK_CUR => host.files().open_state(open.shared).position,
             raw::SEEK_END => end,
             // One piece of data, and a hole at its end.
             raw::SEEK_DATA | raw::SEEK_HOLE if offset >= end => return Err(Errno::ENXIO),
@@ -643,11 +642,7 @@ impl Process {
         let position = position
             .filter(|p| i64::try_from(*p).is_ok())
             .ok_or(Errno::EINVAL)?;
-        let open = self.files.get_mut(fd)?;
-        open.offset = position;
-        if position == 0 {
-            open.listing = None;
-        }
+        set_position(host, shared, position);
         Ok(position)
     }
 
@@ -655,27 +650,39 @@ impl Process {
         if int(old) == int(new) {
             return self.files.get(old).map(|_| u64::from(int(new)));
         }
-        let closed = self
-            .files
-            .duplicate_to(old, new, self.open_files(), false)?;
-        release(host, closed);
+        self.duplicate_to(host, old, new, false)?;
         Ok(u64::from(int(new)))
+    }
+
+    fn duplicate_to(
+        &mut self,
+        host: &mut impl Host,
+        old: u64,
+        new: u64,
+        close_on_exec: bool,
+    ) -> Result<(), Errno> {
+        let limit = self.open_files();
+        let locked = self.files.file(new);
+        let closed = self.files.duplicate_to(old, new, limit, close_on_exec)?;
+        if let Some(file) = locked {
+            drop_locks(host, file);
+        }
+        release(host, closed);
+        Ok(())
     }
 
     pub(crate) fn dup3(&mut self, host: &mut impl Host, old: u64, new: u64, flags: u64) -> Reply {
         if int(old) == int(new) || int(flags) & !raw::O_CLOEXEC != 0 {
             return Err(Errno::EINVAL);
         }
-        let closed = self
-            .files
-            .duplicate_to(old, new, self.open_files(), int(flags) != 0)?;
-        release(host, closed);
+        self.duplicate_to(host, old, new, int(flags) != 0)?;
         Ok(u64::from(int(new)))
     }
 
-    pub(crate) fn fcntl(&mut self, fd: u64, command: u64, arg: u64) -> Reply {
+    pub(crate) fn fcntl(&mut self, host: &mut impl Host, fd: u64, command: u64, arg: u64) -> Reply {
         let limit = self.open_files();
-        let open = self.files.get_mut(fd)?;
+        let open = self.files.get(fd)?;
+        let state = host.files().open_state(open.shared);
         match int(command) {
             command @ (raw::F_DUPFD | raw::F_DUPFD_CLOEXEC) => {
                 let lowest = usize::try_from(int(arg))
@@ -694,33 +701,41 @@ impl Process {
             // Programs built for 64-bit files see this flag on every file they opened.
             raw::F_GETFL
                 if !matches!(
-                    open.file,
+                    open.object,
                     Object::File(_) | Object::Folder(_) | Object::Device(_)
                 ) =>
             {
-                Ok(u64::from(open.flags))
+                Ok(u64::from(open.flags | state.flags))
             }
-            raw::F_GETFL => Ok(u64::from(open.flags | raw::O_LARGEFILE)),
+            raw::F_GETFL => Ok(u64::from(open.flags | state.flags | raw::O_LARGEFILE)),
             raw::F_SETFL => {
-                open.flags = open.flags & !SETTABLE_FLAGS | int(arg) & SETTABLE_FLAGS;
+                let flags = int(arg) & CHANGEABLE;
+                host.files()
+                    .set_open_state(open.shared, OpenState { flags, ..state });
                 Ok(0)
             }
-            // Locks keep other processes out. There are none that share these files.
-            raw::F_SETLK | raw::F_SETLKW => Ok(0),
-            _ => Err(Errno::EINVAL),
-        }
-    }
-
-    pub(crate) fn flock(&mut self, fd: u64, operation: u64) -> Reply {
-        self.files.get(fd)?;
-        match int(operation) & !raw::LOCK_NB {
-            raw::LOCK_SH | raw::LOCK_EX | raw::LOCK_UN => Ok(0),
+            command @ (raw::F_GETLK
+            | raw::F_SETLK
+            | raw::F_SETLKW
+            | raw::F_OFD_GETLK
+            | raw::F_OFD_SETLK
+            | raw::F_OFD_SETLKW) => self.fcntl_lock(host, fd, command, arg),
             _ => Err(Errno::EINVAL),
         }
     }
 
     pub(crate) fn ioctl(&mut self, host: &mut impl Host, fd: u64, request: u64, arg: u64) -> Reply {
-        match self.files.get(fd)?.file {
+        if int(request) == ioctl::FIONBIO {
+            let on = self.get::<4>(host, arg)? != [0; 4];
+            let open = self.files.get(fd)?.shared;
+            let state = host.files().open_state(open);
+            let flag = if on { raw::O_NONBLOCK } else { 0 };
+            let flags = state.flags & !raw::O_NONBLOCK | flag;
+            host.files()
+                .set_open_state(open, OpenState { flags, ..state });
+            return Ok(0);
+        }
+        match self.files.get(fd)?.object {
             Object::Console { .. } => {}
             Object::Pipe(pipe, _) if int(request) == ioctl::FIONREAD => {
                 let bytes = host.pipes().state(pipe).bytes as u32;
@@ -773,7 +788,7 @@ impl Process {
 
     pub(crate) fn fstat(&mut self, host: &mut impl Host, fd: u64, addr: u64) -> Reply {
         let user = self.config.user;
-        let stat = match self.files.get(fd)?.file {
+        let stat = match self.files.get(fd)?.object {
             Object::Console { .. } => {
                 // A terminal is a character device; anything else that carries bytes looks like a pipe.
                 let mode = if host.console_size().is_some() {
@@ -909,13 +924,14 @@ impl Process {
 
     pub(crate) fn getdents(&mut self, host: &mut impl Host, fd: u64, addr: u64, len: u64) -> Reply {
         let open = self.files.get_mut(fd)?;
-        let Object::Folder(location) = &open.file else {
+        let Object::Folder(location) = &open.object else {
             return Err(Errno::ENOTDIR);
         };
         if open.flags & raw::O_PATH != 0 {
             return Err(Errno::EBADF);
         }
-        if open.listing.is_none() {
+        let position = host.files().open_state(open.shared).position;
+        if open.listing.is_none() || position == 0 {
             let folder = |node, name: &[u8]| Entry {
                 node,
                 kind: Kind::Folder,
@@ -930,7 +946,8 @@ impl Process {
         }
         let room = u64::from(int(len)).min(CHUNK) as usize;
         let mut out = Vec::new();
-        let mut next = open.offset;
+        let shared = open.shared;
+        let mut next = position;
         let entries = open
             .listing
             .iter()
@@ -954,7 +971,7 @@ impl Process {
             out.resize(end, 0);
         }
         self.memory.write(host, addr, &out)?;
-        self.files.get_mut(fd)?.offset = next;
+        set_position(host, shared, next);
         Ok(out.len() as u64)
     }
 
@@ -978,7 +995,7 @@ impl Process {
     }
 
     pub(crate) fn fchdir(&mut self, host: &mut impl Host, fd: u64) -> Reply {
-        let Object::Folder(folder) = &self.files.get(fd)?.file else {
+        let Object::Folder(folder) = &self.files.get(fd)?.object else {
             return Err(Errno::ENOTDIR);
         };
         self.enter(host, folder.clone())
@@ -1179,7 +1196,7 @@ impl Process {
         if open.flags & raw::O_PATH != 0 {
             return Err(Errno::EBADF);
         }
-        match &open.file {
+        match &open.object {
             Object::File(node) => Ok(*node),
             Object::Folder(location) => Ok(location.node()),
             _ => Err(Errno::EINVAL),
@@ -1239,7 +1256,7 @@ impl Process {
             return Err(Errno::EINVAL);
         }
         let open = self.files.get(fd)?;
-        match open.file {
+        match open.object {
             Object::File(node) if open.writable() => host.files().set_size(node, size)?,
             _ => return Err(Errno::EINVAL),
         }
@@ -1323,7 +1340,7 @@ impl Process {
     /// The bytes of a file for a private mapping, which starts as a copy.
     pub(crate) fn mapped_file(&self, fd: u64) -> Result<Node, Errno> {
         let open = self.files.get(fd)?;
-        match open.file {
+        match open.object {
             Object::File(node) if open.readable() => Ok(node),
             Object::File(_) => Err(Errno::EACCES),
             _ => Err(Errno::ENODEV),
@@ -1342,12 +1359,33 @@ fn time_argument(raw_time: &[u8], now: u64) -> Result<Option<u64>, Errno> {
     }
 }
 
+/// Where a transfer happens.
+#[derive(Clone, Copy, Debug)]
+enum At {
+    /// At the position of the open file, which moves on.
+    Next(OpenFile),
+    Offset(u64),
+}
+
+impl At {
+    /// Where the rest goes.
+    fn after(self, done: u64) -> At {
+        match self {
+            At::Next(_) => self,
+            At::Offset(offset) => At::Offset(offset.saturating_add(done)),
+        }
+    }
+}
+
+fn set_position(host: &mut impl Host, open: OpenFile, position: u64) {
+    let state = host.files().open_state(open);
+    host.files()
+        .set_open_state(open, OpenState { position, ..state });
+}
+
 pub(crate) fn release(host: &mut impl Host, closed: Option<Open>) {
-    match closed.map(|open| open.file) {
-        Some(Object::File(node)) => host.files().release(node),
-        Some(Object::Folder(location)) => host.files().release(location.node()),
-        Some(Object::Pipe(pipe, end)) => host.pipes().release(pipe, end),
-        _ => {}
+    if let Some(open) = closed {
+        open.release(host);
     }
 }
 
@@ -1428,10 +1466,10 @@ mod tests {
         };
         let program = Program {
             file: &file,
-            name: "p",
-            args: &["p"],
+            name: b"p",
+            args: &[b"p"],
             env: &[],
-            folder: "/",
+            folder: b"/",
         };
         Process::load(host, config, program)
             .expect("a program that loads")
@@ -1480,6 +1518,7 @@ mod tests {
             let mut p = start(&mut host);
             // A wait without end ends with it.
             call(&mut p, &mut host, raw::__NR_alarm, [1000, 0, 0, 0, 0, 0]);
+            let mut ended = false;
             for (number, args) in calls {
                 let outcome = call(&mut p, &mut host, number, args);
                 // Writing to a pipe that nobody reads.
@@ -1487,19 +1526,22 @@ mod tests {
                     Outcome::Continue => {}
                     Outcome::Killed(signal) => {
                         prop_assert!([raw::SIGPIPE, raw::SIGALRM].contains(&signal));
+                        ended = true;
                         break;
                     }
-                    Outcome::Exit(_) => prop_assert!(false),
+                    Outcome::Exit(_) | Outcome::Fork => prop_assert!(false),
                 }
             }
             for fd in 0..OPEN {
                 call(&mut p, &mut host, raw::__NR_close, [fd, 0, 0, 0, 0, 0]);
             }
-            // Only the current folder is still in use.
-            prop_assert_eq!(host.tree.held(), 1);
+            // Only the current folder is still in use, or nothing when the program has ended.
+            prop_assert_eq!(host.tree.held(), u32::from(!ended));
+            prop_assert!(host.tree.opens_are_empty());
+            prop_assert!(host.tree.locks.is_empty());
             prop_assert!(host.pipes.is_empty());
             // And it is a real one: following it from the root ends in the same place.
-            if host.tree.metadata(p.folder.node()).unwrap().links != 0 {
+            if !ended && host.tree.metadata(p.folder.node()).unwrap().links != 0 {
                 let path = p.folder.path();
                 let root = Location::root(host.tree.root());
                 let again = resolve(&mut host, &root, &path, false, 0).unwrap().into_folder();

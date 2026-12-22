@@ -6,7 +6,7 @@ use crate::calls::{Reply, int};
 use crate::layout::{self, bytes, words};
 use crate::signal_frame::{self, Context, RED_ZONE};
 use crate::signals::{Action, Delivery, Detail, Info};
-use crate::{Clock, Errno, Host, Outcome, Process, Registers, Source};
+use crate::{Clock, Errno, Host, Outcome, Process, Processes, Registers, Source};
 use linux_raw_sys::general as raw;
 
 /// `sizeof(sigset_t)` in the system calls.
@@ -55,6 +55,9 @@ fn restarts(number: u32) -> bool {
             | raw::__NR_writev
             | raw::__NR_sendfile
             | raw::__NR_futex
+            | raw::__NR_wait4
+            | raw::__NR_fcntl
+            | raw::__NR_flock
     )
 }
 
@@ -71,19 +74,12 @@ impl Process {
         })
     }
 
-    /// `kill`, `tkill` and `tgkill` to the program itself. No other process can be named.
-    pub(crate) fn kill(&mut self, target: u64, signal: u64, code: i32) -> Reply {
-        let signal = int(signal);
-        if int(target) != self.config.pid && !(int(target) == 0 && code == raw::SI_USER as i32) {
-            return Err(Errno::ESRCH);
+    /// Take what others sent, and look at the timer.
+    fn collect(&mut self, host: &mut impl Host) {
+        while let Some(info) = host.processes().next_signal() {
+            // Other programs send only valid numbers.
+            let _ = self.signals.send(info);
         }
-        if signal != 0 {
-            self.send(signal, code)?;
-        }
-        Ok(0)
-    }
-
-    fn check_alarm(&mut self, host: &mut impl Host) {
         let Alarm { deadline, interval } = self.alarm;
         if deadline == u64::MAX {
             return;
@@ -116,7 +112,7 @@ impl Process {
         deadline: u64,
     ) -> Result<bool, Errno> {
         loop {
-            self.check_alarm(host);
+            self.collect(host);
             if self.signals.interrupt() {
                 return Err(Errno::EINTR);
             }
@@ -142,13 +138,15 @@ impl Process {
             code: fault.code,
             detail: Detail::Address(fault.address),
         };
-        self.force(host, registers, info)
+        let outcome = self.force(host, registers, info);
+        self.settle(host, outcome)
     }
 
     /// Something outside happened (see [`Host::interrupt_at`]) while the program was running.
     pub fn interrupt(&mut self, host: &mut impl Host, registers: &mut Registers) -> Outcome {
-        self.check_alarm(host);
-        self.deliver(host, registers, None)
+        self.collect(host);
+        let outcome = self.deliver(host, registers, None);
+        self.settle(host, outcome)
     }
 
     /// A signal the program cannot put off: without a handler that can run now, it ends.
@@ -170,7 +168,7 @@ impl Process {
         result: Reply,
     ) -> Outcome {
         registers.rax = result.unwrap_or_else(Errno::to_register);
-        self.check_alarm(host);
+        self.collect(host);
         // The other mask was only for the wait, which did not end by a signal.
         if result != Err(Errno::EINTR)
             && let Some(mask) = self.signals.mask_after.take()
@@ -282,7 +280,10 @@ impl Process {
         registers: &mut Registers,
     ) -> Outcome {
         match self.pop_frame(host, registers) {
-            Ok(()) => self.interrupt(host, registers),
+            Ok(()) => {
+                self.collect(host);
+                self.deliver(host, registers, None)
+            }
             Err(_) => self.segfault(host, registers),
         }
     }
@@ -427,7 +428,7 @@ impl Process {
         let time = self.duration(host, time)?;
         let deadline = host.now(Clock::Monotonic).saturating_add(time);
         loop {
-            self.check_alarm(host);
+            self.collect(host);
             if let Some(found) = self.signals.take(set) {
                 self.put_optional(host, info, &signal_frame::info_bytes(&found))?;
                 return Ok(found.signal.into());

@@ -26,21 +26,21 @@ pub struct Pointers {
 pub fn build(
     top: u64,
     limit: u64,
-    exec_name: &str,
-    args: &[&str],
-    env: &[&str],
+    exec_name: &[u8],
+    args: &[&[u8]],
+    env: &[&[u8]],
     random: [u8; 16],
     aux: impl FnOnce(Pointers) -> Vec<(u32, u64)>,
 ) -> Option<InitialStack> {
     // Strings first, as offsets into `data`; they end up at the top.
     let mut data: Vec<u8> = Vec::new();
     let mut strings: Vec<u64> = Vec::new();
-    for text in args.iter().chain(env).chain(&[exec_name, "x86_64"]) {
-        if text.contains('\0') {
+    for text in args.iter().chain(env).chain(&[exec_name, b"x86_64"]) {
+        if text.contains(&0) {
             return None;
         }
         strings.push(data.len() as u64);
-        data.extend_from_slice(text.as_bytes());
+        data.extend_from_slice(text);
         data.push(0);
         if data.len() as u64 > limit {
             return None;
@@ -93,6 +93,10 @@ mod tests {
 
     const TOP: u64 = 0x7000_0000;
 
+    fn bytes<'a>(args: &[&'a str]) -> Vec<&'a [u8]> {
+        args.iter().map(|arg| arg.as_bytes()).collect()
+    }
+
     fn string(s: &InitialStack, addr: u64) -> String {
         let bytes = &s.bytes[(addr - s.pointer) as usize..];
         String::from_utf8(bytes.iter().copied().take_while(|b| *b != 0).collect()).unwrap()
@@ -102,9 +106,15 @@ mod tests {
     fn a_program_can_walk_its_stack() {
         for extra in [&[][..], &["x"][..]] {
             let args = [&["prog", ""][..], extra].concat();
-            let s = build(TOP, 4096, "/bin/prog", &args, &["A=1"], [7; 16], |p| {
-                vec![(15, p.platform), (25, p.random), (31, p.exec_name)]
-            })
+            let s = build(
+                TOP,
+                4096,
+                b"/bin/prog",
+                &bytes(&args),
+                &[b"A=1"],
+                [7; 16],
+                |p| vec![(15, p.platform), (25, p.random), (31, p.exec_name)],
+            )
             .unwrap();
             assert_eq!(s.pointer % 16, 0);
             assert_eq!(s.pointer + s.bytes.len() as u64, TOP);
@@ -129,8 +139,9 @@ mod tests {
 
     #[test]
     fn too_much_or_bad_text_is_refused() {
-        let build =
-            |limit, args: &[&str]| build(TOP, limit, "p", args, &[], [0; 16], |_| Vec::new());
+        let build = |limit, args: &[&str]| {
+            build(TOP, limit, b"p", &bytes(args), &[], [0; 16], |_| Vec::new())
+        };
         assert!(build(4096, &["a"]).is_some());
         assert!(build(4096, &[&"a".repeat(4096)]).is_none());
         assert!(build(64, &["a", "b", "c", "d"]).is_none());

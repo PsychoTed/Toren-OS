@@ -860,7 +860,10 @@ of the address space equal to what the host really mapped, over random sequences
 runs leave (kind, permissions, contents). A row of about 75 BusyBox commands, each starting with what the
 one before it left, shows that ordinary tools work; BusyBox (GPL) is only run, from the package
 `busybox-static`. `signals` prints what signal handlers see and how waits end, and `pipes` what pipes
-answer. A property test makes random file and pipe calls with random arguments and checks that the
+answer. `processes` does it for `fork`, `wait4`, `execve`, groups and the signals between programs, and
+`locks` for file locks, among them four programs that add to one number under a lock. About 40 lines of
+BusyBox shell (pipelines, background jobs, traps, scripts) run on top of that. At the end of each run
+the test host checks that no file, pipe or lock is still held. A property test makes random file and pipe calls with random arguments and checks that the
 library keeps its contract with the host and forgets no open file. Another returns from signal handlers
 with random stack contents.
 

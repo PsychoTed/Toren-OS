@@ -31,6 +31,7 @@ pub enum Detail {
     None,
     Sender { pid: u32, user: u32 },
     Address(u64),
+    Child { pid: u32, user: u32, status: i32 },
 }
 
 /// What happens when a signal reaches the program.
@@ -42,7 +43,7 @@ pub enum Delivery {
     Kill,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Signals {
     actions: [Action; LAST as usize],
     mask: u64,
@@ -84,6 +85,29 @@ impl Signals {
             pending: [None; LAST as usize],
             alt_stack: [0, SS_DISABLE, 0],
         }
+    }
+
+    /// For a program that `fork` made: nothing waits.
+    pub fn child(mut self) -> Signals {
+        self.pending = [None; LAST as usize];
+        self
+    }
+
+    /// `execve` takes the handlers away, and the stack they used. Ignored signals stay ignored.
+    pub fn forget_handlers(&mut self) {
+        for action in &mut self.actions {
+            *action = [
+                if action[0] == SIG_IGN {
+                    SIG_IGN
+                } else {
+                    SIG_DFL
+                },
+                0,
+                0,
+                0,
+            ];
+        }
+        self.alt_stack = [0, SS_DISABLE, 0];
     }
 
     /// `rt_sigaction`: the old action, after setting the new one if there is one.

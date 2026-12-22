@@ -66,8 +66,8 @@ Toren when the kernel has what it needs.
 | 1 | A static program (musl): output, input, heap, time | done | needs kernel items 1–4 |
 | 2 | File tools in one process: BusyBox `cat`, `ls`, `grep` | done | needs kernel items 1–4 and [files over TFS](#files) |
 | 3 | Signals with handlers, timers, pipes | done | kernel item 5 |
-| 4 | Several processes: `fork`, `execve`, `wait4`; the BusyBox shell | next | kernel items 6 and 7 |
-| 5 | Dynamically linked programs (`ld.so`, glibc) | | kernel item 8 |
+| 4 | Several processes: `fork`, `execve`, `wait4`; the BusyBox shell | done | kernel item 6 and [shared state](#processes) |
+| 5 | Dynamically linked programs (`ld.so`, glibc) | next | kernel item 8 |
 | 6 | Threads | | kernel item 7 |
 | 7 | Network | | after 0.9 (ADR-0032) |
 | 8 | Graphical programs (the Wayland protocol against our window system) | | far off |
@@ -90,8 +90,11 @@ misses three things that Linux programs store:
 * **Setting the changed time**, which `cp -p`, `tar` and `make` do.
 
 Known differences from Linux, accepted for now: access times are not kept (like `noatime`), a shared
-writable mapping of a file is refused with `ENODEV`, a private mapping is a copy made at `mmap`, and
-locks always succeed since only one process uses the files.
+writable mapping of a file is refused with `ENODEV`, and a private mapping is a copy made at `mmap`.
+
+Locks (`fcntl`, also those of the open file, and `flock`) hold between programs, and end when their owner
+does. Two programs that wait for each other's `fcntl` locks are not told so (`EDEADLK`); they wait
+until a signal arrives.
 
 ### Signals
 
@@ -102,6 +105,30 @@ program may set are taken back, and the host checks the rest. A signal without a
 
 Known differences from Linux: real-time signals do not queue (one of each kind waits), stopping
 (`SIGSTOP`, `SIGTSTP`) is ignored, and the timers that count processor time are missing.
+
+### Processes
+
+Each program has its own copy of the library. `fork` is split: the library decides what the child
+shares and holds it, the host copies the memory and starts the copy, and the library in the copy goes on
+as the child. `execve` replaces the program inside the same process, once the new program was read and
+checked, and starts scripts by their `#!` line.
+
+What programs share is not in the library but behind the host's traits, and is the work of a service on
+Toren: open files with their positions, pipes, file locks, the numbers of the programs, their
+parents and groups, the signals between them, and how they ended. The service starts with the first Linux
+program (ADR-0017 requirement 8) and must end a program's share of all this however the program ends.
+The programs that one user started see each other; others do not exist for them.
+
+Known differences from Linux:
+
+* A child of `vfork` or `posix_spawn` gets a copy of the memory instead of the parent's own. glibc's
+  `posix_spawn` reports through that memory that the program could not start; here the child
+  ends with status 127 instead.
+* Shared anonymous memory (`MAP_SHARED`) is a copy after `fork`, so programs cannot talk through it yet.
+* Children of a program that ignores `SIGCHLD` still wait to be collected, and `wait4` reports no used
+  processor time.
+* `setsid` makes a new group but no session: there is no controlling terminal and no job control.
+* Threads (`clone3` and `clone` with shared memory) and `execveat` with flags get `ENOSYS`.
 
 ### What the kernel needs, in order
 

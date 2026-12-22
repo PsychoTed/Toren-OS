@@ -129,12 +129,16 @@ pub fn build(place: Place, restorer: u64, c: &Context, info: &Info) -> Vec<u8> {
 
 /// `struct siginfo`.
 pub fn info_bytes(info: &Info) -> [u8; INFO] {
+    let mut words = [0; INFO / 8];
     let detail = match info.detail {
         Detail::None => 0,
         Detail::Sender { pid, user } => u64::from(pid) | u64::from(user) << 32,
         Detail::Address(address) => address,
+        Detail::Child { pid, user, status } => {
+            words[3] = (status as u32).into();
+            u64::from(pid) | u64::from(user) << 32
+        }
     };
-    let mut words = [0; INFO / 8];
     words[0] = info.signal.into();
     words[1] = (info.code as u32).into();
     words[2] = detail;

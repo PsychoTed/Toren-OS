@@ -168,16 +168,26 @@ impl Folder {
         let mut tree = Tree::default();
         let node = tree.create_folders(self.0.to_str().unwrap());
         Folder::copy(&self.0, &mut tree, node);
-        // Names of users and groups.
-        let etc = tree.create_folders("/etc");
-        for name in ["passwd", "group", "nsswitch.conf"] {
-            if let Ok(data) = fs::read(Path::new("/etc").join(name)) {
-                let file = tree
-                    .create(etc, name.as_bytes(), Kind::File, 0o644)
-                    .unwrap();
-                assert_eq!(tree.write_file(file, 0, &data), Ok(data.len()));
+        // Names of users and groups, and the program that the links of the shell test name.
+        for (folder, names, mode) in [
+            (
+                "/etc",
+                ["passwd", "group", "nsswitch.conf"].as_slice(),
+                0o644,
+            ),
+            ("/usr/bin", &["busybox"], 0o755),
+        ] {
+            let to = tree.create_folders(folder);
+            for name in names {
+                if let Ok(data) = fs::read(Path::new(folder).join(name)) {
+                    let file = tree.create(to, name.as_bytes(), Kind::File, mode).unwrap();
+                    assert_eq!(tree.write_file(file, 0, &data), Ok(data.len()));
+                }
             }
         }
+        // What `system` and `popen` of the C library run.
+        let bin = tree.create_folders("/bin");
+        tree.create_link(bin, b"sh", b"/usr/bin/busybox").unwrap();
         (tree, node)
     }
 
@@ -204,6 +214,7 @@ fn native(path: &Path, args: &[&str], input: &[u8], folder: &Path) -> Finished {
         .args(args)
         .env_clear()
         .env("GREETING", "hej")
+        .env("PATH", "bin")
         .current_dir(folder)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -225,15 +236,25 @@ fn native(path: &Path, args: &[&str], input: &[u8], folder: &Path) -> Finished {
 fn compare_in(folder: &Folder, path: &Path, args: &[&str], input: &[u8]) -> Finished {
     let file = fs::read(path).unwrap();
     let name = path.to_str().unwrap();
-    let argv: Vec<&str> = std::iter::once(name).chain(args.iter().copied()).collect();
+    let argv: Vec<&[u8]> = std::iter::once(&name)
+        .chain(args)
+        .map(|arg| arg.as_bytes())
+        .collect();
     let program = Program {
         file: &file,
-        name,
+        name: name.as_bytes(),
         args: &argv,
-        env: &["GREETING=hej"],
-        folder: folder.0.to_str().unwrap(),
+        env: &[b"GREETING=hej", b"PATH=bin"],
+        folder: folder.0.as_os_str().as_bytes(),
     };
-    let (tree, node) = folder.tree();
+    let (mut tree, node) = folder.tree();
+    // The program can start itself again.
+    let parent = tree.create_folders(path.parent().unwrap().to_str().unwrap());
+    let itself = path.file_name().unwrap().as_bytes();
+    if tree.lookup(parent, itself).is_err() {
+        let node = tree.create(parent, itself, Kind::File, 0o755).unwrap();
+        assert_eq!(tree.write_file(node, 0, &file), Ok(file.len()));
+    }
     let (ours, mut tree) = host::run(program, user(), input, tree).expect("load the program");
     let theirs = native(path, args, input, &folder.0);
     let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
@@ -245,7 +266,12 @@ fn compare_in(folder: &Folder, path: &Path, args: &[&str], input: &[u8]) -> Fini
         .map(|(ours, theirs)| format!("\n ours: {ours}\nLinux: {theirs}"))
         .collect();
     assert!(different.is_empty(), "{args:?}:{}", different.concat());
-    assert_eq!(text(&ours.stdout), text(&theirs.stdout), "{args:?}");
+    assert_eq!(
+        text(&ours.stdout),
+        text(&theirs.stdout),
+        "{args:?}, errors: {}",
+        text(&ours.stderr)
+    );
     assert_eq!(text(&ours.stderr), text(&theirs.stderr), "{args:?}");
     assert_eq!(
         (ours.status, ours.signal),
@@ -471,13 +497,13 @@ fn busybox_tools() {
 
 #[test]
 fn programs_that_cannot_start() {
-    let load = |file: &[u8], folder| {
+    let load = |file: &[u8], folder: &str| {
         let program = Program {
             file,
-            name: "p",
-            args: &["p"],
+            name: b"p",
+            args: &[b"p"],
             env: &[],
-            folder,
+            folder: folder.as_bytes(),
         };
         host::run(program, 1000, b"", Tree::default()).map(|_| ())
     };
@@ -486,4 +512,111 @@ fn programs_that_cannot_start() {
     assert_eq!(load(&dynamic, "/"), Err(interpreter));
     let hello = fs::read(compile("hello", false)).unwrap();
     assert_eq!(load(&hello, "/missing"), Err(LoadError::Folder));
+}
+
+#[test]
+fn locks_on_files() {
+    let f = Folder::new("locks");
+    f.file("file", &[b'x'; 100]);
+    let program = compile("locks", true);
+    let ours = compare_in(&f, &program, &[], b"");
+    assert_eq!(ours.status, Some(0));
+}
+
+#[test]
+fn several_processes() {
+    let f = Folder::new("processes");
+    for (name, data, mode) in [
+        ("plain", "text", 0o644),
+        ("text", "only text\n", 0o755),
+        ("empty", "", 0o755),
+        ("lost", "#!/no/such/file\n", 0o755),
+        ("itself", "#!itself\n", 0o755),
+        ("script", "#! /usr/bin/busybox echo\n", 0o755),
+    ] {
+        f.file(name, data.as_bytes());
+        f.mode(name, mode);
+    }
+    let program = compile("processes", true);
+    let ours = compare_in(&f, &program, &[], b"");
+    assert_eq!(ours.status, Some(0));
+}
+
+/// The BusyBox shell and its pipelines.
+#[test]
+fn busybox_shell() {
+    let busybox = Path::new("/usr/bin/busybox");
+    let f = Folder::new("shell");
+    f.folder("bin");
+    for name in [
+        "sh", "cat", "ls", "sort", "wc", "head", "seq", "grep", "sed", "tr", "xargs", "find",
+        "sleep", "env", "tee", "awk", "mkdir", "rm", "timeout", "nohup", "uniq", "basename", "cp",
+    ] {
+        f.link(&format!("bin/{name}"), "/usr/bin/busybox");
+    }
+    f.file("poem", b"roses are red\nviolets are blue\n");
+    f.file(
+        "script",
+        b"#!bin/sh -e\necho \"$0 has $# arguments: $*\"\nfalse\necho not reached\n",
+    );
+    f.mode("script", 0o755);
+    f.file("bare", b"echo no first line, $1\n");
+    f.mode("bare", 0o755);
+    f.file("lost", b"#!/no/such/shell\n");
+    f.mode("lost", 0o755);
+    f.file("notes", b"not to run\n");
+    let scripts = [
+        "echo hello; echo $((6 * 7)); echo $GREETING",
+        "cat poem | tr a-z A-Z | sort -r",
+        "seq 1 20000 | sort -n | head -n 3",
+        "seq 1 100000 | wc",
+        "ls | wc -l; echo $?",
+        "x=$(cat poem | wc -l); echo \"lines: $x\"",
+        "(echo a; echo b) > out; { echo c; bin/cat poem; } >> out; cat out",
+        "echo one > shared; (echo two; bin/sh -c 'echo three'; echo four) >> shared; cat < shared",
+        "exec > all; echo first; bin/echo second 2>/dev/null; bin/seq 3; echo last",
+        "false; echo $?; bin/sh -c 'exit 7'; echo $?; bin/sh -c 'kill -9 $$'; echo $?",
+        "./script a 'b c'; echo $?",
+        "./bare argument; ./lost; echo $?; ./notes; echo $?; ./missing; echo $?; bin; echo $?",
+        "cat <<END\nhere $((1 + 1))\nEND",
+        "for i in 1 2 3; do echo $i & wait $!; done; wait; echo done",
+        "sleep 0.05 & echo started; wait; echo ended",
+        "(exit 3) & wait $!; echo $?",
+        "trap 'echo bye' EXIT; echo work",
+        "trap 'echo got it' USR1; kill -USR1 $$; echo after",
+        "trap 'echo child got it; exit 5' TERM; (sleep 0.05; kill -TERM $$) & while :; do :; done",
+        "sh -c 'trap \"echo stop; exit 4\" TERM; echo ready > flag; while :; do sleep 0.01; done' & while [ ! -s flag ]; do :; done; kill $!; wait $!; echo $?",
+        // The shell says "Terminated" only if the child ends after `wait` has started. So one
+        // script makes sure that it does, and the other that it does not.
+        "sleep 100 & p=$!; (sleep 0.2; kill $p) & wait $p; echo $?",
+        "sleep 100 & kill $!; sleep 0.2; wait $!; echo $?",
+        "timeout 0.05 sleep 100; echo $?",
+        "seq 100000 | head -n 1; echo $?",
+        "yes 2>/dev/null | head -n 2",
+        "seq 5 | while read n; do echo \"<$n>\"; done",
+        "find . -name 'p*' | sort | xargs grep -n are",
+        "find bin -type l | xargs -n 1 basename | sort | head -n 4",
+        "seq 9 | xargs -n 3 echo row",
+        "env -i A=1 bin/env",
+        "cat poem | tee copy | wc -c; cat copy",
+        "read line < poem; echo \"$line\"",
+        "mkdir d; cd d; ../bin/ls ..; pwd | sed 's/.*shell/shell/'",
+        "set -o pipefail; false | true; echo $?",
+        "f() { echo \"in f: $1\"; return 2; }; f x; echo $?",
+        "a=$(seq 3 | sort -r | tr '\\n' ' '); echo $a",
+        "awk 'BEGIN { \"echo from a command\" | getline x; print x; print \"b\\na\" | \"sort\" }'",
+        "ulimit -n 100; ulimit -n; umask 077; echo secret > private; ls -l private | cut -c 1-10",
+        "exec bin/cat poem",
+        "exec 3> three; echo via three >&3; exec 3>&-; cat three",
+        "echo $PPID > /dev/null; test -n \"$PPID\" && echo has a parent",
+        "cat",
+    ];
+    for script in scripts {
+        compare_in(
+            &f,
+            busybox,
+            &["sh", "-c", script],
+            b"some input\nand more\n",
+        );
+    }
 }

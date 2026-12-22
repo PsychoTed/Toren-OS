@@ -61,7 +61,7 @@ pub enum Place {
     Free(u64),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct AddressSpace {
     bounds: Range,
     areas: BTreeMap<u64, Area>,
@@ -82,6 +82,16 @@ impl AddressSpace {
             space.reserve(range.clone());
         }
         space
+    }
+
+    /// Everything that is mapped for the program.
+    pub fn mappings(&self) -> impl Iterator<Item = (Range, Protection)> {
+        self.areas
+            .iter()
+            .filter_map(|(start, area)| match area.usage {
+                Use::Program(prot) => Some((*start..area.end, prot)),
+                Use::Reserved => None,
+            })
     }
 
     /// Keep the program out of `range`, except where something is mapped already.
