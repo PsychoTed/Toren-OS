@@ -153,7 +153,7 @@ fn start_block_driver(
 /// until they are done (DOS-201). Not a timing guess: this waits for the
 /// retirement itself, bounded only in case the hardware hangs.
 #[cfg(target_arch = "x86_64")]
-fn wait_retired(process: &Process) {
+pub(crate) fn wait_retired(process: &Process) {
     let deadline = crate::sched::deadline_after_ms(RETIRE_WAIT_MS);
     while process.threads() != 0 || crate::arch::pci::retirement_pending() {
         if crate::time::ticks() >= deadline {
@@ -166,7 +166,7 @@ fn wait_retired(process: &Process) {
 
 /// Upper bound for `wait_retired`: an NVMe shutdown may take 10 s, and a
 /// retirement worker waits for pending PCIe transactions.
-const RETIRE_WAIT_MS: u64 = 30_000;
+pub(crate) const RETIRE_WAIT_MS: u64 = 30_000;
 
 /// Start the partition server for the driver serving `disk`: SEND and GRANT on
 /// `disk` (to pass its clients' windows on), RECEIVE on a new `block` endpoint
@@ -275,7 +275,7 @@ pub enum Error {
     ShuttingDown,
 }
 
-fn module(name: &str) -> Result<&'static crate::limine::Module, Error> {
+pub(crate) fn module(name: &str) -> Result<&'static crate::limine::Module, Error> {
     match crate::programs::find_any(name) {
         Some(Target::Module(m)) => Ok(m),
         _ => Err(Error::NotInstalled),
@@ -832,157 +832,4 @@ pub fn test_argon2_budget() -> bool {
         crate::test::line(format_args!("argon2_budget limits={limits:?} status={status:?}"));
     }
     ok
-}
-
-/// The hardware test (docs/HWTEST.md): write `log` as file `name` to the root of the GPT
-/// partition named `TOREN-LOGS` on a USB mass-storage device, trying each xHCI controller.
-/// The chain is its own and ends with the write: `xhci-driver storage` serves the first USB
-/// disk it finds, a `part-server` (normal mode, partition table locked) sits on it, and
-/// `fsread putlog` writes through the server's FAT/exFAT endpoint, which never opens the EFI
-/// system partition. Dropping the kernel's senders then ends the server, which ends the
-/// driver, so the controller is free for the USB keyboard afterwards.
-#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
-pub fn write_usb_log(name: &str, log: &[u8]) -> Result<(), &'static str> {
-    use crate::mm::memobj::MemObject;
-    use crate::mm::{PAGE_SIZE, phys_to_virt};
-    use core::sync::atomic::AtomicU64;
-    let xhci = module("xhci-driver").map_err(|_| "xhci-driver module missing")?;
-    let pages = (log.len() as u64).div_ceil(PAGE_SIZE).max(1);
-    let charge = Arc::new(AtomicU64::new(0));
-    let object =
-        MemObject::create(pages, &charge, 0, pages).map_err(|_| "no memory for the log")?;
-    for (index, chunk) in log.chunks(PAGE_SIZE as usize).enumerate() {
-        // SAFETY: `create` allocated and zeroed a distinct page per index; no capability or
-        // mapping of the object exists yet.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                chunk.as_ptr(),
-                phys_to_virt(object.frame(index as u64)),
-                chunk.len(),
-            );
-        }
-    }
-    let (controllers, count) = crate::arch::pci::xhci_controllers::<4>();
-    let mut last = "no xHCI controller";
-    for &address in &controllers[..count] {
-        match log_on_controller(xhci, address, name, log.len(), &object) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                crate::println!(
-                    "Log: xHCI {:04x}:{:02x}:{:02x}.{}: {e}",
-                    address.0,
-                    address.1,
-                    address.2,
-                    address.3
-                );
-                last = e;
-            }
-        }
-    }
-    Err(last)
-}
-
-#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
-fn log_on_controller(
-    xhci: &'static crate::limine::Module,
-    address: (u16, u8, u8, u8),
-    name: &str,
-    len: usize,
-    log: &TryArc<crate::mm::memobj::MemObject>,
-) -> Result<(), &'static str> {
-    const NO_MEMORY: &str = "no memory";
-    let new_endpoint = || Endpoint::create().ok_or(NO_MEMORY);
-    let disk = new_endpoint()?;
-    let disk_holder = Table::with_owner(0).map_err(|_| NO_MEMORY)?;
-    disk_holder
-        .insert_root(Object::Endpoint(disk.clone()), rights::SEND, 0)
-        .map_err(|_| NO_MEMORY)?;
-    let serve = Grant {
-        name: DISK_CAP,
-        object: Object::Endpoint(disk.clone()),
-        rights: rights::RECEIVE,
-        under: None,
-        flags: 0,
-    };
-    let driver = crate::programs::start_pci_service(xhci, address, "storage", &[serve])
-        .map_err(|_| "USB driver not started")?;
-    let (block, ro, fat) = (new_endpoint()?, new_endpoint()?, new_endpoint()?);
-    let holder = Table::with_owner(0).map_err(|_| NO_MEMORY)?;
-    let insert = |e: &TryArc<Endpoint>, r| {
-        holder
-            .insert_root(Object::Endpoint(e.clone()), r, 0)
-            .map_err(|_| NO_MEMORY)
-    };
-    insert(&block, rights::SEND)?;
-    let ro_send = insert(&ro, rights::SEND | rights::GRANT)?;
-    let fat_send = insert(&fat, rights::SEND | rights::GRANT)?;
-    let receive = |name, e: &TryArc<Endpoint>| Grant {
-        name,
-        object: Object::Endpoint(e.clone()),
-        rights: rights::RECEIVE,
-        under: None,
-        flags: 0,
-    };
-    let to_disk = Grant {
-        name: DISK_CAP,
-        object: Object::Endpoint(disk.clone()),
-        rights: rights::SEND | rights::GRANT,
-        under: None,
-        flags: 0,
-    };
-    let server = crate::programs::start_module(
-        module(PART_SERVER).map_err(|_| "part-server module missing")?,
-        "serve",
-        &[
-            to_disk,
-            receive(BLOCK_CAP, &block),
-            receive(FOREIGN_CAP, &ro),
-            receive(FAT_CAP, &fat),
-        ],
-    );
-    drop(disk_holder);
-    let result = match server {
-        Err(_) => Err("partition server not started"),
-        Ok(_) => {
-            let args = alloc::format!("putlog {len} {name}");
-            let send = |name, e: &TryArc<Endpoint>, handle| Grant {
-                name,
-                object: Object::Endpoint(e.clone()),
-                rights: rights::SEND | rights::GRANT,
-                under: Some((&holder, handle)),
-                flags: 0,
-            };
-            let log = Grant {
-                name: "log",
-                object: Object::Memory(log.clone()),
-                rights: rights::READ | rights::MAP,
-                under: None,
-                flags: 0,
-            };
-            match crate::programs::start_module(
-                module(FSREAD).map_err(|_| "fsread module missing")?,
-                &args,
-                &[
-                    send(FOREIGN_CAP, &ro, ro_send),
-                    send(FAT_CAP, &fat, fat_send),
-                    log,
-                ],
-            ) {
-                Err(_) => Err("fsread not started"),
-                Ok(p) => match p.wait(FSREAD_WAIT_MS) {
-                    Some(ExitStatus::Exited(0)) => Ok(()),
-                    Some(_) => Err("the log was not written (the lines above say why)"),
-                    None => Err("writing the log timed out"),
-                },
-            }
-        }
-    };
-    // The server's last client is gone: it ends, and the driver after it.
-    drop(holder);
-    drop((block, ro, fat, disk));
-    if driver.wait(RETIRE_WAIT_MS).is_none() {
-        crate::println!("Log: the USB storage driver did not end");
-    }
-    wait_retired(&driver);
-    result
 }
