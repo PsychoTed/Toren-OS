@@ -108,11 +108,12 @@ struct Watch {
     until: u64,
 }
 
-/// The desktop receiver's stack, then the read receiver's, each with an
+/// The desktop, read and import receivers' stacks, each with an
 /// unmapped guard page below it.
 const STACK_BASE: u64 = 0x3000_1000;
 const STACK_SIZE: u64 = 64 * 1024;
 const READ_STACK_BASE: u64 = STACK_BASE + STACK_SIZE + 0x1000;
+const IMPORT_STACK_BASE: u64 = READ_STACK_BASE + STACK_SIZE + 0x1000;
 static LOCK: AtomicU32 = AtomicU32::new(0);
 
 core::arch::global_asm!(
@@ -154,8 +155,10 @@ pub fn run(start: Startup<'_>) -> u32 {
         // SAFETY: No other thread exists until initialization completes.
         initialize(Endpoint(files), Endpoint(settings), unsafe { &mut *store })?;
         Notification(lock.handle()).signal(1)?;
-        // SAFETY: This writable range is reserved for the desktop receiver's
-        // stack. The entry trampoline follows the native thread convention.
+        // A kernel from before #670 gives no import endpoint.
+        let import = start.capability("settings-import");
+        // SAFETY: These writable ranges are reserved for the receivers'
+        // stacks. The entry trampoline follows the native thread convention.
         unsafe {
             libtoren::mem_map(libtoren::window(STACK_BASE), STACK_SIZE, 1)?;
             libtoren::thread_create(
@@ -169,6 +172,14 @@ pub fn run(start: Startup<'_>) -> u32 {
                 libtoren::window(READ_STACK_BASE) + STACK_SIZE,
                 u64::from(read.raw()) | (Kind::Read as u64) << 32,
             )?;
+            if let Some(import) = import {
+                libtoren::mem_map(libtoren::window(IMPORT_STACK_BASE), STACK_SIZE, 1)?;
+                libtoren::thread_create(
+                    toren_settings_desktop_start as *const () as u64,
+                    libtoren::window(IMPORT_STACK_BASE) + STACK_SIZE,
+                    u64::from(import.raw()) | (Kind::Import as u64) << 32,
+                )?;
+            }
         }
         let _ = debug_write("settings-server: ready\n");
         let result = serve(Endpoint(settings), Authority::General);
@@ -185,13 +196,16 @@ pub fn run(start: Startup<'_>) -> u32 {
 enum Kind {
     Desktop = 1,
     Read = 2,
+    Import = 3,
 }
 
 extern "C" fn desktop_main(raw: u64) -> ! {
-    let authority = if raw >> 32 == Kind::Read as u64 {
-        Authority::Read
-    } else {
-        Authority::Desktop
+    const READ: u64 = Kind::Read as u64;
+    const IMPORT: u64 = Kind::Import as u64;
+    let authority = match raw >> 32 {
+        READ => Authority::Read,
+        IMPORT => Authority::Import,
+        _ => Authority::Desktop,
     };
     if Handle::from_raw(raw as u32)
         .and_then(|endpoint| serve(Endpoint(endpoint), authority))
@@ -255,7 +269,7 @@ fn serve(settings: Endpoint, authority: Authority) -> Result<(), Error> {
     loop {
         // Watches wait on the general and read receivers: each of them
         // wakes for the earliest one, so none outlives its deadline.
-        let deadline = if authority == Authority::Desktop {
+        let deadline = if matches!(authority, Authority::Desktop | Authority::Import) {
             Deadline::Never
         } else {
             let now = clock_get()?;

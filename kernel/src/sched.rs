@@ -716,10 +716,10 @@ fn schedule_locked() {
     if let Some(st) = &s.at(next).stack {
         arch::set_kernel_stack(st.top());
     }
-    // The user thread's personality and FS/GS base. A kernel thread uses
+    // The user process's syscall redirection and the thread's FS/GS base. A kernel thread uses
     // neither, so they are left as they are.
     if let Some(p) = &s.at(next).process {
-        crate::process::set_current_personality(me, p.personality());
+        crate::process::set_current_redirect(me, p);
         let (fs, gs) = s.at(next).tls;
         arch::set_user_tls(fs, gs);
     }

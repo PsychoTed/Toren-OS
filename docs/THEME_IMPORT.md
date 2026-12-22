@@ -12,7 +12,7 @@ snapshot. Activation is a separate action. The GUI path below is a proposal.
    `PickRequest::open_file(false, false)` from Powerbox through its GUI connection.
    Accept one `FileChosen` file for that serial and wait for `PickEnded::Done`.
    Close the handle on cancellation, mismatch or failure.
-2. Move the read-only file capability and expected theme ID to a trusted import
+2. Move the read-only file capability to a trusted import
    worker over a private endpoint. Keep the window responsive while waiting.
    The worker checks file kind, read-only access and size, reads at most 64 KiB
    under a deadline and drops the handle. Fail on revocation or a short read.
@@ -36,8 +36,10 @@ worker or matching endpoint today.
 [GUI-169 #670](https://github.com/PsychoTed/Toren-OS/issues/670) tracks session
 startup wiring. Give only the designated window the worker sender. Give the
 worker the receiver, a one-child spawner, the pinned reader image and length,
-and permission to save a new snapshot. Prefer an import-only settings endpoint.
-Adapt the reader client to use that image instead of general launcher access.
+and `settings-import`. The settings service already serves that endpoint when
+the kernel gives it one: it can save a checked theme under a new ID and nothing
+else. The reader client already takes the image handle instead of a launcher.
+The theme keeps the ID inside the file, whatever the file is called.
 No new syscall, terminal bridge or broad folder grant is needed.
 
 See `kernel/src/user_shell.rs`, `kernel/src/session_launcher.rs`,

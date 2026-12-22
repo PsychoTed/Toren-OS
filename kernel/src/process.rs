@@ -117,8 +117,9 @@ impl ExitStatus {
 pub enum Personality {
     /// The native ABI (docs/ABI.md).
     Native = 0,
-    /// Reserved for Linux. 0.4 has no Linux table: every syscall returns
-    /// `NOT_SUPPORTED`, never a native call.
+    /// The process may redirect the syscalls of the program in it to its own
+    /// code (`redirect_syscalls`), which answers them as Linux does. The
+    /// kernel itself has no Linux calls.
     Linux = 1,
 }
 
@@ -134,25 +135,85 @@ impl Personality {
     }
 }
 
-/// The personality of the thread running on each CPU, set by the scheduler
-/// before every switch to a user thread (`set_current_personality`), so the
-/// syscall path needs no scheduler lock. Kernel threads make no syscalls, so
-/// the value is left as it is while a kernel thread runs.
-static CURRENT_PERSONALITY: [core::sync::atomic::AtomicU8; crate::sync::MAX_CPUS] =
-    [const { core::sync::atomic::AtomicU8::new(Personality::Native as u8) }; crate::sync::MAX_CPUS];
+/// Where a process with the Linux personality gets the system calls of its
+/// program (ABI 0.46, ADR-0042). `entry` is 0 while it has not asked; the
+/// other two are written before it and nothing changes afterwards.
+struct Redirect {
+    entry: AtomicU64,
+    /// The code whose own calls the kernel answers.
+    start: AtomicU64,
+    end: AtomicU64,
+}
 
-/// The scheduler, under its lock: CPU `cpu` is about to run a thread of a
-/// process with personality `p`.
-pub fn set_current_personality(cpu: usize, p: Personality) {
-    if let Some(slot) = CURRENT_PERSONALITY.get(cpu) {
-        slot.store(p as u8, Ordering::Relaxed);
+impl Redirect {
+    const fn none() -> Redirect {
+        Redirect { entry: AtomicU64::new(0), start: AtomicU64::new(0), end: AtomicU64::new(0) }
+    }
+
+    fn set(&self, [entry, start, end]: [u64; 3]) {
+        self.entry.store(0, Ordering::Release);
+        self.start.store(start, Ordering::Relaxed);
+        self.end.store(end, Ordering::Relaxed);
+        self.entry.store(entry, Ordering::Release);
+    }
+
+    fn get(&self) -> [u64; 3] {
+        let entry = self.entry.load(Ordering::Acquire);
+        [entry, self.start.load(Ordering::Relaxed), self.end.load(Ordering::Relaxed)]
     }
 }
 
-/// The personality of the user thread making a syscall on this CPU.
-pub fn current_personality() -> Option<Personality> {
-    let raw = CURRENT_PERSONALITY.get(crate::arch::cpu_index())?.load(Ordering::Relaxed);
-    Personality::from_raw(raw as u32).ok()
+/// The redirection of the thread running on each CPU, set by the scheduler
+/// before every switch to a user thread (`set_current_redirect`), so the
+/// syscall path needs no scheduler lock. Only its own CPU uses a slot. Kernel
+/// threads make no syscalls, so the value is left as it is while one runs.
+static CURRENT_REDIRECT: [Redirect; crate::sync::MAX_CPUS] = [const { Redirect::none() }; crate::sync::MAX_CPUS];
+
+/// The scheduler, under its lock: CPU `cpu` is about to run a thread of `p`.
+pub fn set_current_redirect(cpu: usize, p: &Process) {
+    if let Some(slot) = CURRENT_REDIRECT.get(cpu) {
+        slot.set(p.redirect.get());
+    }
+}
+
+/// Where the syscall that returns to `rip` goes instead of the kernel, if it
+/// was not made by the code that the process registered. Interrupts are off.
+#[cfg(target_arch = "x86_64")]
+pub fn redirect(rip: u64) -> Option<u64> {
+    let [entry, start, end] = CURRENT_REDIRECT.get(crate::arch::cpu_index())?.get();
+    // The instruction is the two bytes before `rip`.
+    let own = rip > start && rip <= end;
+    (entry != 0 && !own).then_some(entry)
+}
+
+/// `syscall_redirect(entry, code, len)`: from now on every syscall of this
+/// process from outside `code..code + len` continues at `entry` in user mode.
+/// `Err(NotSupported)` for a native process.
+///
+/// Once, while the process has one thread: no other CPU can then be running
+/// it with the old answer, and only that thread could make a second one. A
+/// thread made later gets the redirection when the scheduler first runs it.
+#[cfg(target_arch = "x86_64")]
+pub fn redirect_syscalls(entry: u64, code: u64, len: u64) -> Result<(), RedirectError> {
+    let p = crate::sched::current_process().ok_or(RedirectError::NotSupported)?;
+    if p.personality != Personality::Linux {
+        return Err(RedirectError::NotSupported);
+    }
+    let end = crate::mm::addrspace::user_range_end(code, len).ok_or(RedirectError::Invalid)?;
+    if !(code..end).contains(&entry) || p.threads() != 1 || p.redirect.get() != [0; 3] {
+        return Err(RedirectError::Invalid);
+    }
+    p.redirect.set([entry, code, end]);
+    // A switch before this line already loaded it.
+    crate::sync::without_interrupts(|| set_current_redirect(crate::arch::cpu_index(), &p));
+    Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RedirectError {
+    NotSupported,
+    Invalid,
 }
 
 pub struct Process {
@@ -160,6 +221,8 @@ pub struct Process {
     /// The name it was started with (the first thread's name).
     name: &'static str,
     personality: Personality,
+    /// Set once by the process itself (`redirect_syscalls`).
+    redirect: Redirect,
     space: Arc<AddressSpace>,
     /// Where its first stack and startup page are (never changes).
     place: StackPlace,
@@ -599,7 +662,7 @@ pub fn spawn_filled(
     }
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let caps = crate::cap::Table::with_owner(id).map_err(|_| SpawnError::NoMemory)?;
-    let p = Arc::new(Process { id, name, personality, space, place, image: random_image(segments), status: AtomicU64::new(0), threads: AtomicU32::new(1), exit_waiter: AtomicU64::new(0), caps, ipc: crate::ipc::Pending::new(), fault: crate::sync::Mutex::new(None), child: crate::sync::Mutex::new(None), tty: crate::sync::Mutex::new(None), page_limit: AtomicU64::new(default_page_limit()) });
+    let p = Arc::new(Process { id, name, personality, redirect: Redirect::none(), space, place, image: random_image(segments), status: AtomicU64::new(0), threads: AtomicU32::new(1), exit_waiter: AtomicU64::new(0), caps, ipc: crate::ipc::Pending::new(), fault: crate::sync::Mutex::new(None), child: crate::sync::Mutex::new(None), tty: crate::sync::Mutex::new(None), page_limit: AtomicU64::new(default_page_limit()) });
     let arg = init(&p)?;
     crate::sched::spawn_user(p.clone(), cpu, name, (entry, place.top, arg), start).map_err(SpawnError::Thread)?;
     Ok(p)

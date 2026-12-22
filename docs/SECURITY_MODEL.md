@@ -135,12 +135,13 @@ bytes into the private directory for later parsing.
 `user/theme-reader` runs the same strict theme parser in a fresh process for
 each request. Its only startup grants are a read-only input object (1–65,536
 bytes of data) and one zeroed result page. Neither grant is transferable. The
-child checks the grant count and rights. Arguments carry the expected theme
-ID and byte count. Only the theme schema is accepted. The caller captures and
+child checks the grant count and rights. Its only argument is the byte count.
+Only the theme schema is accepted. The caller captures and
 discards debug output. A two-second deadline and kill-on-close bound the run.
 
-After a clean exit the receiver copies an 80-byte record into private memory.
-It checks the version, reserved bytes and optional panel height (24–64), then
+After a clean exit the receiver copies an 80-byte record and the theme's own
+ID into private memory. It checks that the ID is a valid theme ID, then the
+version, reserved bytes and optional panel height (24–64). It
 decodes 18 fixed numeric slots through the settings schema and recomputes
 contrast and security colour checks. A failed exit, timeout or malformed
 record yields no candidate. The reader API has no persistence operation.

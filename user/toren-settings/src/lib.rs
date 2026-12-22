@@ -610,6 +610,9 @@ pub enum Authority {
     Desktop,
     /// `settings-read`: get and watch only (apps, the terminal window).
     Read,
+    /// `settings-import`: save one checked theme under a new name, and
+    /// nothing else (the theme import worker, ADR-0043).
+    Import,
 }
 
 /// Nonempty, unique keys in one file. Constructed identically on both sides.
@@ -699,6 +702,7 @@ impl Request {
     pub fn authorize(self, authority: Authority) -> Result<Self, Error> {
         let desktop = authority == Authority::Desktop;
         let allowed = match self {
+            _ if authority == Authority::Import => matches!(self, Self::ImportTheme(..)),
             Self::Snapshot => !desktop,
             Self::ImportTheme(..) | Self::ThemeList(_) | Self::ThemeFile(..) | Self::ResetTheme => {
                 authority == Authority::General

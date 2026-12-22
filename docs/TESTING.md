@@ -102,8 +102,9 @@ of the shipped kernel (when decided: 380 KiB with self-tests, 272 KiB without).
   fails (DOS-033), that `mem_map` returns `NO_MEMORY` when a page table cannot be created (DOS-034), FS/GS base per
   thread via `thread_set_base` (set and read via `fs:`/`gs:`, invalid values refused, a new thread starts
   at 0, the bases survive switches and interrupts, an exception with a user GS base set; ADR-0017
-  requirement 6), personality per process (a Linux-personality process gets `NOT_SUPPORTED` on every
-  call while native programs on the same CPUs work; ADR-0017 requirement 1), the demo programs for
+  requirement 6), personality per process (a process with the Linux personality redirects its
+  system calls with `syscall_redirect` and finds every register unchanged at the entry; hostile ranges
+  and entries, a second registration, a second thread and a native caller are refused, while native programs on the same CPUs work; ADR-0017 requirement 1), the demo programs for
   `run` (`hello` and `ticker`, boot modules from user/demos; each is listed as a process while it runs, writes exactly its output and exits with 0), page tables on all cores simultaneously, the CPU info, the event log, the JSON writer's
   escaping, core index and JIT limits, the slab caches, reclamation of bootloader memory, locks released out of order,
   owned physical blocks, the sleep timing contract, the kernel stacks and kernel threads).

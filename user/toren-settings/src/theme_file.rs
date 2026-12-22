@@ -261,7 +261,7 @@ mod tests {
     use super::*;
     use crate::Authority;
     #[test]
-    fn import_is_general_only_and_fixed_size() {
+    fn import_needs_its_authority_and_a_fixed_size() {
         let mut buf = [0; BUFFER];
         let id = ThemeId::new("sample").unwrap();
         let req = Request::ImportTheme(id, crate::reader::encode(&crate::defaults(), None));
@@ -271,6 +271,22 @@ mod tests {
             assert!(req.authorize(authority).is_err());
         }
         assert!(req.authorize(Authority::General).is_ok());
+        assert!(req.authorize(Authority::Import).is_ok());
+        // The import endpoint does nothing else, not even read.
+        let value = Key::Theme.default_value();
+        for other in [
+            Request::Snapshot,
+            Request::ResetTheme,
+            Request::ThemeList(0),
+            Request::ThemeFile(ThemeOp::Apply, id),
+            Request::ThemeFile(ThemeOp::Replace, id),
+            Request::Get(Key::Theme),
+            Request::Set(value),
+            Request::SetBatch(crate::Batch::new(&[value]).unwrap()),
+            Request::Watch { after: 0, until: 1 },
+        ] {
+            assert!(other.authorize(Authority::Import).is_err(), "{other:?}");
+        }
         buf[16 + crate::reader::SIZE] = b'/';
         assert!(Request::decode(&buf[..n]).is_err());
     }
