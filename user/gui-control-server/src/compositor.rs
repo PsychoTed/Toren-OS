@@ -2188,6 +2188,7 @@ mod tests {
             grants: GRANT_FILES,
             id: "notepad",
             label: "menu-app-notepad",
+            place: "",
         });
         // A dialog only in answer to input; the input itself is fine.
         assert_eq!(
@@ -2236,6 +2237,7 @@ mod tests {
                 grants: GRANT_FILES,
                 id: "notepad",
                 label: "menu-app-notepad",
+                place: "",
             });
             host.call(c, ClientEvent::ReadKey, None);
             c.key(0x1c, true);
@@ -2344,6 +2346,7 @@ mod tests {
             grants: GRANT_FILES,
             id: "notepad",
             label: "menu-app-notepad",
+            place: "",
         });
         host.call(&mut client, ClientEvent::ReadKey, None);
         client.key(0x1c, true);

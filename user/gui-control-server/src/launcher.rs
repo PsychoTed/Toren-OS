@@ -70,6 +70,9 @@ pub enum MenuAction {
     Launch {
         index: u32,
         keyboard: bool,
+        /// The place in the home that Files shows first ("documents"),
+        /// empty for its own choice.
+        place: &'static str,
     },
     Power(PowerAction),
     /// Turn `desktop.autohide` on or off (issue #491).
@@ -444,7 +447,7 @@ impl Menu {
             } => return Some(MenuAction::ToggleAutoHide),
             // The Settings app has one page so far, so it needs no argument.
             TreeAction::Open {
-                target: target @ (Target::App(_) | Target::Settings(_)),
+                target: target @ (Target::App(_) | Target::Settings(_) | Target::Place(_)),
                 keyboard,
             } => {
                 let app = target.app()?;
@@ -453,6 +456,10 @@ impl Menu {
                 return Some(MenuAction::Launch {
                     index: index as u32,
                     keyboard,
+                    place: match target {
+                        Target::Place(id) => id,
+                        _ => "",
+                    },
                 });
             }
             TreeAction::Open {
@@ -465,9 +472,6 @@ impl Menu {
                     index: index as u32,
                 });
             }
-            // Places open an app that is not installed yet; `installed`
-            // stops them before this point.
-            TreeAction::Open { .. } => self.notice = true,
         }
         None
     }
@@ -1059,34 +1063,18 @@ mod tests {
         menu.key(key(LEFT_SUPER, true));
         menu.key(key(LEFT_SUPER, false));
         assert!(menu.visible);
-        // Files is not installed. The rows before it depend on the app
-        // manifests (ADR-0036): Home, then Down past the entries above it.
-        let rows = DEFAULT[0].rows;
-        let files = rows
-            .iter()
-            .position(|r| {
-                matches!(
-                    r,
-                    Row::Entry {
-                        target: Target::Place(_) | Target::App("files"),
-                        ..
-                    }
-                )
-            })
-            .unwrap();
-        assert_eq!(menu.key(key(0x147, true)), (true, None));
-        for _ in rows[..files]
-            .iter()
-            .filter(|r| matches!(r, Row::Entry { .. }))
-        {
-            menu.key(key(0x150, true));
-            menu.key(key(0x150, false));
+        // Settings is the third group, and its Localisation page does not
+        // exist yet.
+        for scancode in [0x14b, 0x150, 0x150, 0x14d] {
+            assert_eq!(menu.key(key(scancode, true)), (true, None));
+            menu.key(key(scancode, false));
         }
+        let missing = menu.tree.row().unwrap();
         assert_eq!(menu.key(key(ENTER, true)), (true, None));
         assert!(menu.visible && menu.notice);
         let lines: Vec<Line> = menu.lines().collect();
         assert_eq!(
-            lines[files],
+            lines[missing],
             Line::Entry {
                 label: "menu-not-installed",
                 selected: true,
@@ -1187,7 +1175,8 @@ mod tests {
                 true,
                 Some(MenuAction::Launch {
                     index: 0,
-                    keyboard: true
+                    keyboard: true,
+                    place: "",
                 })
             )
         );
@@ -1236,7 +1225,8 @@ mod tests {
                 true,
                 Some(MenuAction::Launch {
                     index: 0,
-                    keyboard: false
+                    keyboard: false,
+                    place: "",
                 })
             )
         );

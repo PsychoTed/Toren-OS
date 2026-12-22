@@ -101,6 +101,8 @@ DISK_SIZE = 64 * 1024 * 1024
 # Where the first window's content starts, in logical pixels
 # (placement.rs: TOP_ROW 40, first window at offset 16, TITLE 24).
 CONTENT = (16, 40 + 16 + 24)
+# A window from the Apps menu opens one step (24, 24) further in.
+LAUNCHED = (16 + 24, 40 + 16 + 24 + 24)
 NODE = re.compile(r'\[([A-Za-z]+) "((?:[^"\\]|\\.)*)" (-?[0-9]+),(-?[0-9]+),([0-9]+),([0-9]+)([a-z ]*)\]')
 PAUSE = 0.15
 
@@ -137,6 +139,7 @@ class Toren:
         self.transcript = bytearray()
         self.app = None
         self.cursor = None
+        self.content = CONTENT
 
     # Lifetime -----------------------------------------------------------
 
@@ -272,6 +275,7 @@ class Toren:
         self.key("ret")
         nodes = self.wait(lambda nodes: True, timeout=timeout)
         self.cursor = None
+        self.content = LAUNCHED
         return nodes
 
     def menu_line(self, after=0):
@@ -416,7 +420,7 @@ class Toren:
     def point(self, x, y):
         """The pointer to (x, y) in the window's content, logical pixels."""
         cx, cy = self.cursor
-        self.move(CONTENT[0] + x - cx, CONTENT[1] + y - cy)
+        self.move(self.content[0] + x - cx, self.content[1] + y - cy)
 
     def button(self, down, button="left"):
         self.qmp("input-send-event", {"events": [

@@ -20,6 +20,9 @@ mod devices;
 mod host;
 #[cfg(any(test, target_os = "none"))]
 mod ioapic;
+#[cfg(target_os = "none")]
+#[path = "../../link-device.rs"]
+mod link_device;
 #[cfg(any(test, target_os = "none"))]
 mod memory;
 #[cfg(any(test, target_os = "none"))]
@@ -32,10 +35,18 @@ mod net_device;
 #[allow(dead_code)] // shared with net-service
 mod net_link;
 #[cfg(any(test, target_os = "none"))]
+mod port;
+#[cfg(any(test, target_os = "none"))]
 #[cfg_attr(target_os = "none", allow(dead_code))] // nothing is sent to the guest's console yet
 mod uart;
 #[cfg(any(test, target_os = "none"))]
 mod uplink;
+#[cfg(target_os = "none")]
+mod usb;
+#[cfg(any(test, target_os = "none"))]
+#[path = "../../usb-link.rs"]
+#[allow(dead_code)] // shared with xhci-driver
+mod usb_link;
 #[cfg(any(test, target_os = "none"))]
 mod virtio;
 

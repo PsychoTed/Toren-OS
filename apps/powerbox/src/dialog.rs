@@ -15,6 +15,7 @@ use crate::page::PageMsg;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+pub use toren_gui::app::visible;
 use toren_gui::app::{
     Align, App, Element, Key, KeyEvent, Modifiers, MsgId, Named, Role, Task, Text, WindowSpec,
     button, checkbox, column, label, row,
@@ -280,7 +281,9 @@ impl<F: Folders> Dialog<F> {
                 path: self.folder_path(),
             }),
             // Answered without a dialog.
-            PickKind::RecentFiles | PickKind::AppData => self.finish(Outcome::Cancelled),
+            PickKind::RecentFiles | PickKind::AppData | PickKind::Home => {
+                self.finish(Outcome::Cancelled)
+            }
         }
     }
 
@@ -561,45 +564,4 @@ pub fn chosen_name(name: &[u8]) -> String {
         text = String::from("\u{fffd}");
     }
     text
-}
-
-/// A name as the dialog shows it: characters that draw nothing or reorder
-/// text (controls, and Unicode's default ignorables, which include every
-/// bidi control) become a visible `[U+XXXX]`, so two names that would look
-/// the same never do (GUI-057, ADR-0037 section 8).
-pub fn visible(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    for ch in name.chars() {
-        if ch.is_control() || default_ignorable(ch) || matches!(ch, '\u{2028}' | '\u{2029}') {
-            out.push_str(&alloc::format!("[U+{:04X}]", ch as u32));
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
-
-// Unicode 16.0 Default_Ignorable_Code_Point, as the compositor's title
-// filter (user/gui-control-server/src/title.rs).
-fn default_ignorable(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{00ad}'
-            | '\u{034f}'
-            | '\u{061c}'
-            | '\u{115f}'..='\u{1160}'
-            | '\u{17b4}'..='\u{17b5}'
-            | '\u{180b}'..='\u{180f}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}'
-            | '\u{3164}'
-            | '\u{fe00}'..='\u{fe0f}'
-            | '\u{feff}'
-            | '\u{ffa0}'
-            | '\u{fff0}'..='\u{fff8}'
-            | '\u{1bca0}'..='\u{1bca3}'
-            | '\u{1d173}'..='\u{1d17a}'
-            | '\u{e0000}'..='\u{e0fff}'
-    )
 }

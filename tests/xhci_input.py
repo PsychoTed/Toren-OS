@@ -5,9 +5,14 @@ import sys
 import time
 from pathlib import Path
 
+# How long to wait for the guest, in seconds. The fixture starts together with QEMU, so the first
+# wait covers the whole boot: up to 19 s in passing CI runs, and more on a slow runner (DOS-227).
+# tests/run.sh stops the whole case after TEST_TIMEOUT.
+LIMIT = 90
+
 
 def wait_for_marker(log, marker):
-    deadline = time.monotonic() + 20
+    deadline = time.monotonic() + LIMIT
     while time.monotonic() < deadline:
         if log.exists() and marker in log.read_bytes():
             return
@@ -20,7 +25,7 @@ def count(log, marker):
 
 
 def wait_for_count(log, marker, n):
-    deadline = time.monotonic() + 20
+    deadline = time.monotonic() + LIMIT
     while time.monotonic() < deadline:
         if count(log, marker) >= n:
             return

@@ -120,6 +120,10 @@ of the shipped kernel (when decided: 380 KiB with self-tests, 272 KiB without).
   page is lost; `user_protect` does it from a program, with a second thread that uses the page 2000 times
   right after a change, and with a last access that must end the program. QEMU's TCG looks up a page again before it
   faults, so a missing shootdown after added access would show only in the count, under KVM or on hardware.
+  `on_demand` maps 512 pages on demand and counts what each touch costs, by a program and by the kernel, through
+  `mem_protect`, `mem_read_only`, a mapping in the way, unmapping and the end of the space. `on_demand_smp` lets several CPUs touch
+  the same pages while one changes and unmaps them. `user_demand` does it from a program: two threads add to the same
+  1000 new pages 20 times, and a last access that the memory does not allow must end the program.
   `user_fpu` runs more programs than CPUs with every x87 and SSE register full, checks that each keeps its own
   through system calls, preemption and moves between CPUs, and that new processes and threads find only the
   initial values (DOS-233). QEMU's TCG never raises #XM, so that part is only tested under KVM and on hardware.
@@ -933,6 +937,10 @@ It needs the Rust target `x86_64-unknown-linux-musl`.
 
 The QEMU case `usb-net` boots Toren with a USB network adapter on a network inside QEMU. `tests/usb_net.py` waits for the
 address, pings the router, unplugs the adapter, plugs it in again and pings once more.
+
+`make test-driver-vm-emulated` runs the same script as the case `driver-vm-usb`: there the adapter must reach Toren through
+Linux in the driver VM. It needs a guest that is built first ([tools/driver-vm](../tools/driver-vm/README.md)), so CI does not
+run it.
 
 ## Unsafe audit (K5)
 

@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Use the file manager as a user does, on the real file service.
+
+Needs an ISO built with `make iso APP_FEATURES=files/test-trace
+USER_FEATURES=gui-control-server/test-menu-trace` (tools/app-ci.py runs it).
+
+1. The shell makes files; `launch` opens Files through the Apps menu: only
+   then has it an identity that may ask for the home folder.
+2. The home shows the shell's files, and neither the settings nor the other
+   apps' data.
+3. A double click opens a folder in place, and Backspace goes back up.
+4. A new folder, a copy, a new name and a move, with the keyboard; the shell
+   sees the result.
+5. Delete asks, and then removes a folder with everything in it.
+6. A place that did not exist is made when it is clicked.
+
+Usage: check-files.py ISO [--screenshot PNG]
+"""
+import argparse
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+from toren_qemu import Toren
+
+TEXT = "the same bytes"
+
+
+def command(toren, line):
+    """Type `line` for the shell and wait until it is done; what it wrote."""
+    mark = len(toren.transcript)
+    toren.shell(line)
+    deadline = time.monotonic() + 60
+    while b"toren:/>" not in toren.transcript[mark:]:
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"no prompt after {line!r}: {bytes(toren.transcript[mark:])!r}")
+        toren.pump()
+    return bytes(toren.transcript[mark:]).decode(errors="replace")
+
+
+def rows(nodes):
+    """The names in the open folder: every row but the sidebar's seven."""
+    names = [n.name for n in nodes if n.role == "ListItem"]
+    return names[7:]
+
+
+def row(toren, name):
+    """The row of the entry `name`."""
+    found = [n for n in toren.tree() if n.role == "ListItem"][7:]
+    return next(n for n in found if n.name.startswith(name))
+
+
+def wait_rows(toren, *names):
+    """Wait until the open folder has exactly these entries, in this order."""
+    def same(nodes):
+        shown = rows(nodes)
+        return len(shown) == len(names) and all(s.startswith(n) for s, n in zip(shown, names))
+    toren.wait(same)
+
+
+def type_name(toren, text):
+    for ch in text:
+        toren.key({".": "dot"}.get(ch, ch))
+
+
+def screenshot(toren, path):
+    """The whole screen as a PNG."""
+    time.sleep(1)
+    with tempfile.TemporaryDirectory() as directory:
+        dump = os.path.join(directory, "screen.png")
+        toren.qmp("screendump", {"filename": dump, "format": "png"})
+        subprocess.run(["cp", dump, path], check=True)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("iso")
+    parser.add_argument("--screenshot")
+    args = parser.parse_args()
+    with Toren(args.iso) as toren:
+        for line in ("mkdir /user", "mkdir /user/Documents", "mkdir /user/Documents/old",
+                     f"write /user/Documents/old/a.txt {TEXT}", f"write /user/notes.txt {TEXT}"):
+            command(toren, line)
+        toren.launch("files", timeout=120)
+        wait_rows(toren, "Documents", "notes.txt")
+        print("Files: the home shows the user's files, and no settings or app data")
+
+        toren.home()
+        toren.click(row(toren, "Documents"))
+        toren.click(row(toren, "Documents"))
+        wait_rows(toren, "old")
+        toren.key("backspace")
+        wait_rows(toren, "Documents", "notes.txt")
+        print("Files: a double click opens a folder, and Backspace goes back up")
+
+        toren.key("ctrl", "shift", "n")
+        type_name(toren, "abc")
+        toren.key("ret")
+        wait_rows(toren, "abc", "Documents", "notes.txt")
+        toren.key("end")
+        toren.key("ctrl", "c")
+        toren.key("ctrl", "v")
+        wait_rows(toren, "abc", "Documents", "notes (2).txt", "notes.txt")
+        if args.screenshot:
+            toren.key("home")
+            toren.key("down")
+            screenshot(toren, args.screenshot)
+            toren.key("end")
+        toren.key("up")
+        toren.key("f2")
+        for _ in range(len("notes (2).txt")):
+            toren.key("backspace")
+        type_name(toren, "b.txt")
+        toren.key("ret")
+        wait_rows(toren, "abc", "Documents", "b.txt", "notes.txt")
+        toren.key("ctrl", "x")
+        toren.key("home")
+        toren.key("ret")
+        toren.wait(lambda nodes: not rows(nodes))
+        toren.key("ctrl", "v")
+        wait_rows(toren, "b.txt")
+        if TEXT not in command(toren, "cat /user/abc/b.txt"):
+            raise AssertionError("the moved copy does not hold the file's bytes")
+        print("Files: a copy, a new name and a move reach the file service")
+
+        toren.key("backspace")
+        wait_rows(toren, "abc", "Documents", "notes.txt")
+        toren.key("down")
+        toren.key("delete")
+        toren.wait(lambda nodes: any("everything in it" in n.name for n in nodes))
+        toren.click(toren.find("Button", "Cancel"))
+        toren.key("delete")
+        toren.wait(lambda nodes: any("everything in it" in n.name for n in nodes))
+        toren.click([n for n in toren.tree() if (n.role, n.name) == ("Button", "Delete")][-1])
+        wait_rows(toren, "abc", "notes.txt")
+        if TEXT in command(toren, "cat /user/Documents/old/a.txt"):
+            raise AssertionError("the folder's file is still there")
+        print("Files: Delete asks, and takes everything in the folder")
+
+        toren.click(next(n for n in toren.tree() if n.role == "ListItem" and n.name == "Pictures"))
+        toren.wait(lambda nodes: not rows(nodes))
+        if "Pictures" not in command(toren, "ls /user"):
+            raise AssertionError("Pictures was not made")
+        print("Files: a place is made when it is first opened")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

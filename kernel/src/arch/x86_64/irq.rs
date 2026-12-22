@@ -53,6 +53,11 @@ global_asm!(
     "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
     "pop rbp", "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rbx", "pop rax",
     "add rsp, 8",
+    // The one way back to what was interrupted, also after a page fault
+    // (`isr14`): all registers restored, only the `iretq` frame left.
+    ".global toren_irq_return",
+    ".hidden toren_irq_return",
+    "toren_irq_return:",
     // Tillbaka till användarläge: användarens GS-bas igen. Avbrotten är
     // avstängda ända till `iretq`.
     "test byte ptr [rsp + 8], 3",

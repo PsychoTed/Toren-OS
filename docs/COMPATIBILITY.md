@@ -104,9 +104,11 @@ What things take there in µs (`linux/tests/programs/speed.rs`, files in RAM, on
 * **Reading** became faster because `tfs-server` now keeps the chunk that it read last.
 * **The other differences** are most likely variation between runs: system calls, threads and writing did not change
   in between. These were averages. The program now shows the shortest of several rounds.
-* **Starting a thread**: more than three quarters of it is the stack. The kernel zeroes and maps all of its
-  512 pages at once, and takes them back when the thread has ended, though such a thread touches only a few
-  (kernel item 10).
+* **Starting a thread**: more than three quarters of it was the stack. The kernel zeroed and mapped all of its
+  512 pages at once, and took them back when the thread had ended, though such a thread touches only a few. Since
+  ABI 0.53 the runtime asks for memory on demand (kernel item 10). In QEMU without KVM, the shortest of 12 runs, a thread with
+  the 2 MiB stack went from 2,482 to 664 µs and one with 64 KiB from 665 to 435, and writing 2 MiB of new memory
+  stayed at 2,236. Not measured on this computer yet.
 
 The shell is the program's terminal while it runs (`user/shell/src/target/linux.rs`): it shows what is
 typed, lets Backspace correct it, and hands over whole lines through a page of shared memory. What the
@@ -299,9 +301,9 @@ None of these is only for Linux; [API.md](API.md) lists most of them for native 
 8. **Executable mappings from a file** behind a capability, for `ld.so`.
 9. **The time page** (requirement 4). Speed only.
 10. **Memory that is zeroed and mapped when it is first touched**, but counted when it is asked for, as
-    [ADR-0039](adr/0039-shared-memory-model-and-swap.md) has it. Thread stacks and heaps are mostly never
-    touched: 16 threads with 2 MiB stacks take half of the 64 MiB that a process can have, and starting a
-    thread waits for all of its stack.
+    [ADR-0039](adr/0039-shared-memory-model-and-swap.md) has it: *done (ABI 0.53, bit 2 of `mem_map`)*. The
+    runtime uses it for the program's memory and its own. It is still counted: 16 threads with 2 MiB stacks take
+    half of the 64 MiB that a process can have.
 
 ## Windows (Wine)
 

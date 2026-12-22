@@ -9,9 +9,9 @@
 //! exited app's grants away the moment the compositor reports it, so that
 //! never waits behind an open dialog or page.
 
-use crate::appdata::{APP_DATA, app_data_path, inside_app_data};
+use crate::appdata::{APP_DATA, HOME, app_data_path, inside_app_data};
 use crate::dialog::{self, Dialog, Entry, Folders, Outcome};
-use crate::page::{self, GRANT_FILES_RW, Grants, Page};
+use crate::page::{self, GRANT_FILES_RW, GRANT_HOME, Grants, Page};
 use crate::state::{Session, Shared};
 use crate::store::{Kept, Store};
 use alloc::string::String;
@@ -50,19 +50,22 @@ struct Volume<'a>(&'a Grantor);
 impl Folders for Volume<'_> {
     fn list(&self, path: &[u8]) -> Result<Vec<Entry>, ()> {
         let mut entries = Vec::new();
+        let mut start = 0;
         loop {
-            let start = entries.len() as u32;
             let (total, given) = self
                 .0
                 .list(path, start, |e| {
-                    entries.push(Entry {
-                        name: e.name.to_vec(),
-                        folder: e.kind == Kind::Folder,
-                    })
+                    // A link cannot be opened, so there is nothing to choose.
+                    if e.kind != Kind::Link {
+                        entries.push(Entry {
+                            name: e.name.to_vec(),
+                            folder: e.kind == Kind::Folder,
+                        })
+                    }
                 })
                 .map_err(drop)?;
-            if given == 0 || entries.len() >= total as usize || entries.len() >= dialog::MAX_ENTRIES
-            {
+            start += given;
+            if given == 0 || start >= total || entries.len() >= dialog::MAX_ENTRIES {
                 return Ok(entries);
             }
         }
@@ -282,6 +285,13 @@ fn pick(
         return app_data(link, ctx, job, pause);
     }
     let (files_off, write_off) = ctx.switches(job.info.id);
+    if request.kind == PickKind::Home {
+        return if files_off || job.info.grants & GRANT_HOME == 0 {
+            PickEnd::NotAllowed
+        } else {
+            home(link, ctx, job, write_off, pause)
+        };
+    }
     let wants_write = request.write && request.kind != PickKind::SaveFile;
     if files_off || (wants_write && write_off) {
         return PickEnd::NotAllowed;
@@ -333,9 +343,8 @@ fn app_data(link: &Endpoint, ctx: &mut Ctx<'_>, job: &Job<'_>, pause: Notificati
     let files = ctx.files;
     // The home (normally there already), `/user/apps`, `/user/apps/<id>`,
     // then `/user/apps/<id>/data`.
-    let home = &APP_DATA[..APP_DATA.len() - b"/apps".len()];
     let app = &path[..path.len() - b"/data".len()];
-    let made = [home, APP_DATA, app, &path]
+    let made = [HOME, APP_DATA, app, &path]
         .into_iter()
         .try_for_each(|folder| files.make_folder(folder));
     let offered = made.map_err(Some).and_then(|()| {
@@ -354,6 +363,51 @@ fn app_data(link: &Endpoint, ctx: &mut Ctx<'_>, job: &Job<'_>, pause: Notificati
         Err(Some(FileError::Locked)) => PickEnd::Unavailable,
         Err(why) => {
             let _ = libtoren::debug_write("powerbox: app data failed: ");
+            let _ = libtoren::debug_write(why.map_or("compositor", FileError::text));
+            let _ = libtoren::debug_write("\n");
+            PickEnd::Unavailable
+        }
+    }
+}
+
+/// `Home` (ADR-0045): the user's whole home folder for the file manager, until
+/// it exits or the user turns it off. tfs-server keeps the settings and the
+/// apps' private folders out of it.
+fn home(
+    link: &Endpoint,
+    ctx: &mut Ctx<'_>,
+    job: &Job<'_>,
+    write_off: bool,
+    pause: Notification,
+) -> PickEnd {
+    let access = if write_off {
+        Access::Read
+    } else {
+        Access::ReadWrite
+    };
+    let place = match job.texts.name {
+        "" => "home",
+        place => place,
+    };
+    let files = ctx.files;
+    let offered = files.make_folder(HOME).map_err(Some).and_then(|()| {
+        offer(
+            link,
+            files,
+            job.serial,
+            ObjectKind::Folder,
+            Some(place),
+            pause,
+            || files.grant(HOME, access, job.app),
+        )
+    });
+    match offered {
+        Ok(given) => {
+            ctx.record(job, &given, true, !write_off);
+            PickEnd::Done
+        }
+        Err(why) => {
+            let _ = libtoren::debug_write("powerbox: home failed: ");
             let _ = libtoren::debug_write(why.map_or("compositor", FileError::text));
             let _ = libtoren::debug_write("\n");
             PickEnd::Unavailable

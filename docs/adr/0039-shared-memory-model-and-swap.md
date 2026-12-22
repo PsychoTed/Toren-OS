@@ -235,7 +235,7 @@ tests, and leaves the system working.
 4. **Pressure levels and the low-memory view.** Notifications to apps, Critical view in the
    compositor, list behind the SAK, optional per-app limit on the Permissions page.
 5. **Demand paging** (zero-fill on first touch, present/not-present fault path).
-   *Approved to be built before steps 1 to 4, and alone:* `mem_map` with a flag that a program sets itself. It changes
+   *Approved to be built before steps 1 to 4, and alone (done, ABI 0.53):* `mem_map` with a flag that a program sets itself. It changes
    no limit, and the promise of section 3 holds: the pages are counted when they are asked for, and are there when
    they are touched. The rest of this ADR is still a proposal.
 6. **Compressed RAM** (aging, eviction, locked flag, compressed pool cap).

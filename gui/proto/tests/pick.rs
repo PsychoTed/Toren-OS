@@ -58,6 +58,8 @@ fn every_pick_kind_roundtrips_with_its_own_op() {
         (PickRequest::open_folder(true), PickTexts::NONE),
         (PickRequest::recent_files(), PickTexts::NONE),
         (PickRequest::app_data(), PickTexts::NONE),
+        (PickRequest::home(), PickTexts::NONE),
+        (PickRequest::home(), texts("documents", "", "")),
     ];
     for (request, texts) in cases {
         let bytes = roundtrip_client(request, &texts);
@@ -107,6 +109,16 @@ fn combinations_the_constructors_never_build_are_rejected() {
             PickTexts::NONE,
         ),
         (PickRequest::app_data(), texts("score", "", "")),
+        // So is the home.
+        (
+            PickRequest {
+                write: false,
+                ..PickRequest::home()
+            },
+            PickTexts::NONE,
+        ),
+        (PickRequest::home(), texts("a/b", "", "")),
+        (PickRequest::home(), texts("", "Text", "txt")),
         (PickRequest::open_folder(false), texts("", "Text", "txt")),
         // A save is always read-write and single.
         (

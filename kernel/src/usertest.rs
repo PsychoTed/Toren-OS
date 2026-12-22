@@ -241,7 +241,7 @@ core::arch::global_asm!(
     "inc r15d",
     "mov eax, 4", "mov edi, 0x11000000", "mov esi, 4096", "mov edx, 2", "syscall", "cmp rax, 9", "jne 7f",
     "inc r15d",
-    "mov eax, 4", "mov edi, 0x11000000", "mov esi, 4096", "mov edx, 4", "syscall", "cmp rax, 5", "jne 7f",
+    "mov eax, 4", "mov edi, 0x11000000", "mov esi, 4096", "mov edx, 8", "syscall", "cmp rax, 5", "jne 7f",
     "inc r15d",
     "mov eax, 4", "mov edi, 0x11000010", "mov esi, 4096", "mov edx, 1", "syscall", "cmp rax, 5", "jne 7f",
     "inc r15d",

@@ -9,6 +9,7 @@ Cargo would turn its `app` feature on for every program that uses
 | --- | --- |
 | `toren-app` | The Toren backend (ADR-0033 step 5): `toren_app::run(start, name, app, translations)` runs one `App` in one compositor window. It owns the heap (16 MiB, growing on demand; window frames are painted straight into the shared buffer, not on the heap), a UI thread with a 1 MiB stack, the window protocol (configure, shared pixel buffers, frame credit, close, reconnect after a compositor restart), keys, pointer buttons and app timers, and follows the user's theme and language from the settings service live. |
 | `calculator` | The first app (step 6): exact decimal arithmetic (16 significant digits, no binary floating point), keyboard and keypad, Fluent texts in `i18n/` (en and sv by hand, de and fr machine-translated). |
+| `files` | The file manager (ADR-0045): the home folder with its places beside it, columns to sort by, new folder, rename, cut, copy, paste and delete. The only app with the grant `home`. A double click opens folders; files and programs wait for GUI-172 and GUI-173. |
 
 Every visible text goes through Fluent (CONTRIBUTING rule 6): `i18n/en.ftl`
 is the source, the build script turns its IDs into Rust constants and
@@ -84,7 +85,7 @@ the compositor or `limine.conf` names it. For an app with the ID `echo-grid`:
    | `id` | The folder, crate, binary and boot module: 1–24 of `a-z`, `0-9`, `-`. |
    | `label` | A message ID in the app's own `i18n/*.ftl`: the Apps menu and dock label. English is required. |
    | `category` | Optional. Where it shows under Programs, a freedesktop main category: `AudioVideo`, `Development`, `Education`, `Game`, `Graphics`, `Network`, `Office`, `Science`, `Settings`, `System`, `Utility`. Left out, the app is listed under Programs itself. Anything else fails the build. |
-   | `grants` | From a closed list: `window` (required), `settings-read` (theme and language, read only), `keymap` (the keyboard layout as the app's argument; `toren_app::run` expects it), `files` (may ask for the file dialog: open read-only, save; ADR-0037), `files-rw` (may also open files read-write and pick folders; needs `files`), `theme-import` (Settings only: the theme import worker, ADR-0043). The file grants give no file access by themselves: the app gets exactly what the user picks. Every app also has its own data folder without a grant: see "Keep data between runs" below. |
+   | `grants` | From a closed list: `window` (required), `settings-read` (theme and language, read only), `keymap` (the keyboard layout as the app's argument; `toren_app::run` expects it), `files` (may ask for the file dialog: open read-only, save; ADR-0037), `files-rw` (may also open files read-write and pick folders; needs `files`), `theme-import` (Settings only: the theme import worker, ADR-0043), `home` (Files only, instead of `files`: the user's whole home folder without a dialog, ADR-0045). The file grants give no file access by themselves: the app gets exactly what the user picks. Every app also has its own data folder without a grant: see "Keep data between runs" below. |
 
    Ask only for what the app uses. Anything else (network, for example) is not
    available to apps yet; asking for it fails the build, and adding a grant
@@ -354,5 +355,5 @@ endpoint per dialog, and `Host::window` runs a toolkit `App` on it. Its QEMU che
 ### Dock icons
 
 An optional `icon` field in `app.conf` selects bundled artwork. Choose
-`calculator`, `grid-3x3`, `club`, `orbit` or the default `app-window`.
+`calculator`, `grid-3x3`, `club`, `orbit`, `folder` or the default `app-window`.
 The build rejects other values. Apps cannot supply paths.

@@ -13,6 +13,7 @@ use crate::layout::{Cursor, TRANSFER_ENTRIES, TRANSFER_SLOTS};
 use crate::ports::PortState;
 use core::sync::atomic::{Ordering, fence};
 
+pub(super) mod forward;
 pub(super) mod hub;
 pub(super) mod net;
 pub(super) mod storage;
@@ -88,6 +89,8 @@ const CHAIN: u32 = 1 << 4;
 const DEVICE_DESCRIPTOR: u8 = 1;
 const CONFIG_DESCRIPTOR: u8 = 2;
 const EP0: u32 = 1;
+/// The xHCI speed ID. SuperSpeed endpoints need more than the driver VM's side sets up.
+const HIGH_SPEED: u32 = 3;
 const EP0_TRANSACTION_ERROR: &str = "EP0 transaction error";
 const DESCRIPTOR_ATTEMPTS: u32 = 3;
 const UNMATCHED_REPORT_LOG: u8 = 6;
@@ -212,7 +215,7 @@ pub(super) struct ActiveSlot {
 }
 
 /// What a slot's interrupt endpoints carry. A device is a HID device, a
-/// hub or a network adapter, never two of them: sharing the space keeps `ActiveSlot`, of which the
+/// hub, a network adapter or the driver VM's, never two of them: sharing the space keeps `ActiveSlot`, of which the
 /// driver holds `MAX_SLOTS` on its 16 KiB stack, from growing.
 #[allow(clippy::large_enum_variant)] // every slot has room for the largest anyway
 enum Function {
@@ -222,6 +225,9 @@ enum Function {
     Hub(Hub),
     /// A network adapter. Its notification endpoint, if it has one, is receiver 0.
     Net(net::Adapter),
+    /// The driver VM has it (`forward.rs`). From the device descriptor: the USB version, and the number of
+    /// configurations.
+    Guest { major: u8, configurations: u8 },
 }
 
 /// A bulk endpoint: its address in the descriptor, and the device address of its ring.
@@ -262,6 +268,8 @@ pub(super) struct Endpoint0 {
     pub storage_data: u64,
     /// The device address of the network adapter's DMA range (`net.rs`), 0 without one.
     pub net_dma: u64,
+    /// The same for the driver VM's device (`forward.rs`).
+    pub usb_dma: u64,
     /// HCIVERSION: hub fields go in by Configure Endpoint from 0.96 on.
     pub hci_version: u16,
     /// Where the device of `slot` sits, and its xHCI speed ID.
@@ -467,6 +475,7 @@ impl Endpoint0 {
         let mut bulk = None;
         let mut hub_ports = None;
         let mut network = None;
+        let mut guest = None;
         let mut address_failed = false;
         let result = (|| {
             let status = ports.advance(io.regs, port as usize, false)?;
@@ -577,6 +586,19 @@ impl Endpoint0 {
             report(format_args!(
                 "xhci-driver: {place} device descriptor vid={vid:04x} pid={pid:04x}\n"
             ));
+            if self.usb_dma != 0 && speed <= HIGH_SPEED && crate::forward::wanted(vid, pid) {
+                if rings.guest_slot == 0 {
+                    rings.guest_slot = slot;
+                    guest = Some(Function::Guest {
+                        major,
+                        configurations: descriptor[17],
+                    });
+                    return Ok(());
+                }
+                report(format_args!(
+                    "xhci-driver: {place} not for the driver VM: it has another device\n"
+                ));
+            }
             let mut header = [0; CONFIG_HEADER_SIZE];
             if self.read_descriptor(
                 io,
@@ -926,10 +948,11 @@ impl Endpoint0 {
             disable_timeouts: 0,
             keyboard_report: None,
             mouse_report: None,
-            function: match (hub_ports, network) {
-                (Some(hub), _) => Function::Hub(hub),
-                (None, Some(adapter)) => Function::Net(adapter),
-                (None, None) => Function::Hid(layouts),
+            function: match (hub_ports, network, guest) {
+                (Some(hub), ..) => Function::Hub(hub),
+                (None, Some(adapter), _) => Function::Net(adapter),
+                (None, None, Some(guest)) => guest,
+                (None, None, None) => Function::Hid(layouts),
             },
             unmatched_reports: 0,
             storage: bulk,
@@ -937,7 +960,7 @@ impl Endpoint0 {
         if result.is_ok()
             && (active.receivers.iter().any(Option::is_some)
                 || active.storage.is_some()
-                || matches!(active.function, Function::Net(_)))
+                || matches!(active.function, Function::Net(_) | Function::Guest { .. }))
         {
             *destination = Some(active);
             return Ok(Configured::Active(slot as usize - 1));
@@ -1582,14 +1605,14 @@ impl ActiveSlot {
     fn hub(&self) -> Option<&Hub> {
         match &self.function {
             Function::Hub(hub) => Some(hub),
-            Function::Hid(_) | Function::Net(_) => None,
+            Function::Hid(_) | Function::Net(_) | Function::Guest { .. } => None,
         }
     }
 
     fn hub_mut(&mut self) -> Option<&mut Hub> {
         match &mut self.function {
             Function::Hub(hub) => Some(hub),
-            Function::Hid(_) | Function::Net(_) => None,
+            Function::Hid(_) | Function::Net(_) | Function::Guest { .. } => None,
         }
     }
 

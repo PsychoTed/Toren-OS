@@ -2,8 +2,8 @@
 
 The Linux guest of [docs/DRIVER_VM.md](../../docs/DRIVER_VM.md). This directory holds our own files only: the
 kernel configuration, the guest's one program (`init/`) and the build scripts. No Linux code is
-here; `fetch-source.sh` downloads it unmodified. **Toren cannot start the guest yet**, so it runs in plain
-QEMU.
+here; `fetch-source.sh` downloads it unmodified. It can be tried in plain QEMU, without
+Toren.
 
 ```sh
 W=/tmp/driver-vm                                   # outside the repository
@@ -13,17 +13,18 @@ tools/driver-vm/build-initramfs.sh $W/initramfs.gz
 tools/driver-vm/try.sh $W/reference/arch/x86/boot/bzImage $W/initramfs.gz
 ```
 
-The same Linux inside Toren, started by `user/vm-host`, until its init program runs (`make test-driver-vm-emulated` on a
-machine without KVM):
-
-```sh
-make test-driver-vm DRIVER_VM_LINUX=$W/reference/arch/x86/boot/bzImage DRIVER_VM_RAMDISK=$W/initramfs.gz
-```
-
-The same with a USB adapter that is forwarded into the guest, the way the Surface Pro 2's Wi-Fi is meant to work:
+The same Linux inside Toren, started by `user/vm-host` (`make test-driver-vm-emulated` on a machine without KVM): until its
+init program runs, then with a USB network adapter of QEMU's that Toren hands over. The second needs the kernel with USB
+drivers:
 
 ```sh
 tools/driver-vm/build-kernel.sh $W/linux $W/wifi wifi-usb
+make test-driver-vm DRIVER_VM_LINUX=$W/wifi/arch/x86/boot/bzImage DRIVER_VM_RAMDISK=$W/initramfs.gz
+```
+
+The guest's side of that alone, with an adapter imitated by a script:
+
+```sh
 tools/driver-vm/try-usb.sh $W/wifi/arch/x86/boot/bzImage $W/initramfs.gz
 ```
 

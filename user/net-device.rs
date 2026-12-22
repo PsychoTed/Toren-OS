@@ -1,19 +1,21 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The device's side of a link to `net-service` (`net-link.rs`, docs/NETWORK.md): attach when a card
 //! comes, detach when it goes, and again when the service was restarted. A program includes this file next
-//! to `net_link`, and moves the frames itself.
+//! to `net_link` and `link_device`, and moves the frames itself.
 
+use super::link_device::{Connection, Peer, Terms};
 use super::net_link as nl;
 use core::fmt::Arguments;
-use libtoren::wire::{HEADER_SIZE, Packet, header};
-use libtoren::{
-    Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, clock_get, flags,
-    mem_create, rights,
-};
+use libtoren::{Endpoint, Error, Handle, Notification};
 
-const PAGE: u64 = 4096;
-/// The longest a call may hold up the caller: the USB driver also has a keyboard.
-const CALL_NS: u64 = 200_000_000;
+const TERMS: Terms = Terms {
+    protocol: nl::PROTOCOL,
+    version: nl::VERSION,
+    attach: nl::ATTACH,
+    pages: nl::PAGES,
+    busy: nl::ERR_BUSY,
+};
+const _: () = assert!(nl::OK == 0 && nl::FAILURE == u32::MAX);
 /// The pause after a failed attempt, doubled each time up to the second number.
 const RETRY_NS: u64 = 1_000_000_000;
 const RETRY_MAX_NS: u64 = 64_000_000_000;
@@ -34,10 +36,7 @@ pub struct Card {
 /// The connection to `net-service`.
 pub struct Link {
     program: &'static str,
-    service: Endpoint,
-    wake: Notification,
-    /// Our object and the service's.
-    windows: [u64; 2],
+    peer: Peer,
     attached: Option<Attached>,
     /// Number and address of the card it was made for.
     card: Option<(u32, [u8; 6])>,
@@ -48,19 +47,16 @@ pub struct Link {
 
 struct Attached {
     ring: nl::Ring,
-    bell: OwnedHandle,
+    connection: Connection,
     carrier: Option<bool>,
     broken: bool,
     /// The service's counter while frames wait for it, and since when it stands still.
     silence: Option<(u32, u64)>,
-    _mine: OwnedHandle,
-    _theirs: OwnedHandle,
 }
 
 impl Link {
-    /// `wake` is the notification that the service signals with [`nl::SIGNAL`]. `windows` are two free
-    /// ranges in [`libtoren::window`]: `BYTES` for our object, and 48 MiB for the service's, because an
-    /// object can be that large (docs/ABI.md). Nothing else in the program may use them.
+    /// `wake` is the notification that the service signals with [`nl::SIGNAL`]. `windows`: see
+    /// [`Peer`].
     pub fn new(
         program: &'static str,
         service: Handle,
@@ -69,9 +65,12 @@ impl Link {
     ) -> Self {
         Self {
             program,
-            service: Endpoint(service),
-            wake,
-            windows,
+            peer: Peer {
+                service: Endpoint(service),
+                wake,
+                windows,
+                terms: TERMS,
+            },
             attached: None,
             card: None,
             retry: 0,
@@ -104,7 +103,7 @@ impl Link {
         let key = card.map(|card| (card.number, card.mac));
         if key != self.card {
             if self.detach() {
-                let _ = self.call(nl::DETACH, &[], None);
+                let _ = self.peer.call(nl::DETACH, &[], None);
             }
             self.card = key;
             self.retry = 0;
@@ -148,7 +147,7 @@ impl Link {
         }
         attached.broken |= transmit(&mut attached.ring).is_err();
         if attached.ring.take_signal() {
-            attached.broken |= Notification(attached.bell.handle())
+            attached.broken |= Notification(attached.connection.bell.handle())
                 .signal(nl::SIGNAL)
                 .is_err();
         }
@@ -183,84 +182,24 @@ impl Link {
 
     /// Only without a ring.
     fn unmap(&self) {
-        for window in self.windows {
-            // SAFETY: only the ring used these ranges, and it is gone or never existed. Pages that are
-            // not mapped are skipped.
-            let _ = unsafe { libtoren::mem_unmap(libtoren::window(window), nl::BYTES as u64) };
-        }
+        // SAFETY: only the ring used the memory.
+        unsafe { self.peer.unmap() };
     }
 
     fn attach(&self, card: Card) -> Result<Attached, Error> {
-        let [mine_at, theirs_at] = self.windows.map(libtoren::window);
-        let mine = mem_create(nl::PAGES)?;
-        // SAFETY: the range is reserved for our object and free: the previous link is gone.
-        unsafe { libtoren::mem_map_object(mine.handle(), mine_at, true)? };
         let mut request = [0; nl::ATTACH_BYTES];
         request[..6].copy_from_slice(&card.mac);
         request[6..8].copy_from_slice(&nl::ETHERNET.to_le_bytes());
         request[8..].copy_from_slice(&u32::from(card.mtu).to_le_bytes());
-        let share = |handle: Handle, rights| handle.derive(rights, flags::TRANSFERABLE);
-        let caps = [
-            share(mine.handle(), rights::READ | rights::MAP)?,
-            share(self.wake.0, rights::SEND)?,
-        ];
-        let (Some(theirs), Some(bell)) = self.call(nl::ATTACH, &request, Some(caps))? else {
-            return Err(Error::InvalidArgument);
-        };
-        // SAFETY: the range is reserved for the service's object (see `new`) and free.
-        let pages = unsafe { libtoren::mem_map_object(theirs.handle(), theirs_at, false)? };
-        if pages != nl::PAGES {
-            // SAFETY: just mapped, and nothing uses it.
-            let _ = unsafe { libtoren::mem_unmap(theirs_at, pages * PAGE) };
-            return Err(Error::InvalidArgument);
-        }
-        // SAFETY: both objects are mapped, `BYTES` long, and unmapped only after the ring is
-        // gone.
-        let ring = unsafe { nl::Ring::new(mine_at as *mut u8, theirs_at as *const u8) };
+        let connection = self.peer.attach(&request)?;
+        // SAFETY: both objects are mapped, `BYTES` long, and unmapped only after the ring is gone.
+        let ring = unsafe { nl::Ring::new(connection.mine, connection.theirs) };
         Ok(Attached {
             ring,
-            bell,
+            connection,
             carrier: None,
             broken: false,
             silence: None,
-            _mine: mine,
-            _theirs: theirs,
         })
-    }
-
-    /// One call to the service: the two capabilities of an answer to `ATTACH`.
-    #[allow(clippy::type_complexity)]
-    fn call(
-        &self,
-        op: u32,
-        payload: &[u8],
-        caps: Option<[OwnedHandle; 2]>,
-    ) -> Result<(Option<OwnedHandle>, Option<OwnedHandle>), Error> {
-        let mut buffer = [0; HEADER_SIZE + nl::ATTACH_BYTES];
-        let length = header(&mut buffer, nl::PROTOCOL, nl::VERSION, op, 0, payload.len())
-            .map_err(|_| Error::InvalidArgument)?;
-        buffer[HEADER_SIZE..length].copy_from_slice(payload);
-        let mut message = Message::new(&mut buffer)?;
-        message.set_len(length)?;
-        for cap in caps.iter().flatten() {
-            message.push_cap(cap.handle())?;
-        }
-        let end = clock_get()?.saturating_add(CALL_NS);
-        self.service.call(&mut message, Deadline::At(end))?;
-        let mut received = message.caps().map(OwnedHandle::from_received);
-        let answer = (received.next(), received.next());
-        received.for_each(drop);
-        match Packet::decode(message.bytes()) {
-            Ok(p)
-                if (p.protocol, p.version, p.op) == (nl::PROTOCOL, nl::VERSION, nl::OK)
-                    && p.payload.is_empty() =>
-            {
-                Ok(answer)
-            }
-            Ok(p) if p.op == nl::FAILURE && p.payload == nl::ERR_BUSY.to_le_bytes() => {
-                Err(Error::WouldBlock)
-            }
-            _ => Err(Error::InvalidArgument),
-        }
     }
 }

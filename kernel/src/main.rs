@@ -201,6 +201,8 @@ extern "C" fn kmain2() -> ! {
     }
     if !fs::install_boot() {
         net::start();
+        #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+        virtual_guest::host::start_at_boot();
     }
     // Firmware AML runs only in its own process; it reports, answers the I2C touchpad
     // drivers started with it, and exits (ADR-0035, issue #334).

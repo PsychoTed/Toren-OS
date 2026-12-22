@@ -65,6 +65,12 @@ pub enum PickKind {
     /// read-write, created on first use; no dialog and no manifest grant
     /// (ADR-0038 section 5). The answer is one `FileChosen` folder.
     AppData = 44,
+    /// Op 47 (protocol 15): the user's whole home folder, read-write, or
+    /// read-only if the user turned changing off; no dialog. Only for an app
+    /// with the manifest grant `home` (ADR-0045). The answer is one
+    /// `FileChosen` folder named after the place the user chose in the Apps
+    /// menu (`documents`), or `home`.
+    Home = 47,
 }
 
 impl PickKind {
@@ -75,13 +81,14 @@ impl PickKind {
             37 => Self::OpenFolder,
             38 => Self::RecentFiles,
             44 => Self::AppData,
+            47 => Self::Home,
             _ => return None,
         })
     }
 
     /// A dialog the user sees, so only in answer to a user action.
     pub fn shows_dialog(self) -> bool {
-        !matches!(self, Self::RecentFiles | Self::AppData)
+        !matches!(self, Self::RecentFiles | Self::AppData | Self::Home)
     }
 }
 
@@ -136,6 +143,14 @@ impl PickRequest {
         }
     }
 
+    pub const fn home() -> Self {
+        Self {
+            kind: PickKind::Home,
+            write: true,
+            multiple: false,
+        }
+    }
+
     /// The combinations the protocol allows, with these texts.
     pub fn valid(&self, texts: &PickTexts<'_>) -> bool {
         let filter = valid_filter(texts.filter)
@@ -152,6 +167,10 @@ impl PickRequest {
             PickKind::OpenFolder => !self.multiple && no_name && no_filter,
             PickKind::RecentFiles => !self.write && !self.multiple && no_name && no_filter,
             PickKind::AppData => self.write && !self.multiple && no_name && no_filter,
+            // The name is the compositor's word to the powerbox: a place.
+            PickKind::Home => {
+                self.write && !self.multiple && (no_name || valid_name(texts.name)) && no_filter
+            }
         }
     }
 }

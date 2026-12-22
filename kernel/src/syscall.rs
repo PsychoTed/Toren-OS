@@ -12,7 +12,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 52;
+pub const ABI_MINOR: u64 = 53;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -109,6 +109,8 @@ pub const SYS_VM_INTERRUPT: u64 = 53;
 /// Flaggor för `mem_map`.
 pub const MAP_WRITE: u64 = 1 << 0;
 pub const MAP_EXEC: u64 = 1 << 1;
+/// `mem_map` only (ABI 0.53): zero and map each page when it is first touched.
+pub const MAP_ON_DEMAND: u64 = 1 << 2;
 /// Access bits for `mem_protect`.
 pub const PROTECT_READ: u64 = 1 << 0;
 pub const PROTECT_WRITE: u64 = 1 << 1;
@@ -538,7 +540,7 @@ fn user_pages(addr: u64, len: u64, max_pages: u64) -> Option<(u64, u64)> {
 /// Värde: antal mappade sidor.
 fn mem_map(addr: u64, len: u64, flags: u64) -> (u64, u64) {
     use crate::mm::MapFlags;
-    if flags & !(MAP_WRITE | MAP_EXEC) != 0 {
+    if flags & !(MAP_WRITE | MAP_EXEC | MAP_ON_DEMAND) != 0 {
         return (INVALID_ARGUMENT, 0);
     }
     if flags & MAP_WRITE != 0 && flags & MAP_EXEC != 0 {
@@ -554,7 +556,12 @@ fn mem_map(addr: u64, len: u64, flags: u64) -> (u64, u64) {
     // (DOS-031): samtidiga anrop kan inte tillsammans gå över gränsen, och
     // ett misslyckat anrop tar bara bort sina egna sidor.
     use crate::mm::addrspace::MapNewError;
-    match p.space().map_new(addr, pages, fl, p.page_limit()) {
+    let mapped = if flags & MAP_ON_DEMAND != 0 {
+        p.space().map_on_demand(addr, pages, fl.write, p.page_limit())
+    } else {
+        p.space().map_new(addr, pages, fl, p.page_limit())
+    };
+    match mapped {
         Ok(()) => (OK, pages),
         // Också när en mellanliggande sidtabell inte kan skapas (DOS-034).
         Err(MapNewError::Quota | MapNewError::NoMemory | MapNewError::Map(crate::mm::MapError::OutOfMemory)) => (NO_MEMORY, 0),

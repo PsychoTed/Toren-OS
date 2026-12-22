@@ -1,0 +1,59 @@
+# ADR-0045: The file manager's access to the home folder
+
+- **Status:** Decided (John, 2026-12-22)
+- **Type:** Architecture
+- **Amends:** [ADR-0037](0037-powerbox-file-open-and-save.md) section 6, [ADR-0038](0038-filesystem-layout-and-volume-names.md) section 5
+- **Date:** 2026-12-22
+
+## Context
+
+Apps get one file or folder at a time, picked by the user in a trusted dialog (ADR-0037). A file
+manager cannot work that way: showing the home folder is all it does. ADR-0038 forbids granting the home
+itself, because every app's private data and the user's settings lie in it.
+
+Three ways were considered. John chose the first.
+
+1. **A right of its own, for Files alone.** Opens at once, works everywhere in the home.
+2. **The user adds folders one by one.** No new right, but the file manager starts empty.
+3. **The trusted powerbox is the file manager.** No app gets the right, but the part of the system that
+   must stay small and careful grows by a whole app.
+
+## Decision
+
+1. **A manifest grant `home`.** It gives the user's whole home folder, read-write, without a dialog. It
+   replaces `files` for an app that has it.
+2. **Only the bundled Files app can have it.** The compositor's build fails if another manifest asks.
+   Manifests exist only at build time, so no program on a running system can ask. A package service
+   must keep refusing it.
+3. **The kernel does not know it.** Like `files`, it hands out no capability at launch. The compositor
+   keeps the bit with the app and leaves it out of the launch request; the powerbox reads it from the
+   job and mints the capability. The app asks with the GUI operation Home (47, protocol 15).
+4. **Settings and app data stay closed.** tfs-server enforces this, not Files: for every folder grant,
+   `/user/settings`, `/user/apps` and the system's own directories are left out of `LIST_BELOW` and
+   refused by name. None of them can be moved, replaced or removed either. The rule follows the object, so
+   renaming around it does not help.
+5. **The user can turn it off.** The app's Permissions page has two switches: see the home, and change
+   it. Off takes effect at once, also for a running Files.
+6. **Operations on paths below the grant.** `LIST_BELOW`, `MKDIR_BELOW`, `REMOVE_BELOW`, `RENAME_BELOW`
+   and `COPY_BELOW` (ops 28-32) work on a relative path and leave no grant behind. `OPEN` makes a row per
+   folder that lives as long as the app, and an app may have 1024, so a file manager would stop working
+   after a while. Rename and copy never replace a file. A copy goes in parts of at most 1 MiB inside the
+   server, each a transaction.
+7. **What a double click does.** A folder opens in place. A file opens in the app for its type, and that
+   app gets that one file and nothing else, as if the user had picked it in the dialog. The content decides
+   nothing: a file is never run because of its name or its bytes. Until an app can receive a file this
+   way, Files says that no app can open it (GUI-172, issue #759).
+8. **Starting a program from Files.** An installed app starts directly, as from the Apps menu. A program
+   that is not installed starts locked in: no network and none of the user's files, except those the user
+   picks for it in the dialog. The sandbox is the protection. A question the first time such a program
+   starts is a trial, and goes if it annoys people (John, 2026-12-22). Not built yet either (GUI-173, issue #760).
+
+## Consequences
+
+- Files is trusted with everything the user has in the home. A bug in how it handles a file name could
+  lose files, so it shows names as text only and never opens contents itself.
+- Symbolic links are shown and can be moved or removed, never followed: a link cannot lead out of the
+  home.
+- "Show app data" (ADR-0038) is not possible under this right. It would need the user's own choice.
+- Turning off changing takes the running app's grant away, as with every other grant. Files then asks
+  again and gets a read-only home.
