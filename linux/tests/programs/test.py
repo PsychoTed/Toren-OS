@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-import json, os, re, signal, sqlite3, subprocess, sys, tempfile, time
+import json, os, queue, re, signal, sqlite3, subprocess, sys, tempfile, threading, time
+from concurrent.futures import ThreadPoolExecutor
 
 print(sys.version, sys.executable, input())
 print(json.dumps({"a": [1, 2.5, None]}), re.findall(r"\w+", "one, two"), 2**200)
@@ -46,6 +47,38 @@ db = sqlite3.connect("numbers.db")
 print(db.execute("select n from t").fetchone(), db.execute("pragma integrity_check").fetchone())
 db.close()
 os.remove("numbers.db")
+
+# The same from threads, and a queue between threads.
+def add(n):
+    db = sqlite3.connect("threads.db", timeout=60, isolation_level=None)
+    for _ in range(10):
+        db.execute("begin immediate")
+        db.execute("insert into t select coalesce(max(n), 0) + 1 from t")
+        db.execute("commit")
+    db.close()
+    return n * n
+
+db = sqlite3.connect("threads.db")
+db.execute("create table t (n integer)")
+with ThreadPoolExecutor(4) as pool:
+    print(list(pool.map(add, range(8))))
+print(db.execute("select count(*), max(n) from t").fetchone())
+db.close()
+os.remove("threads.db")
+jobs, results = queue.Queue(3), []
+def work():
+    while (job := jobs.get()) is not None:
+        results.append(subprocess.run(["/usr/bin/sort"], input=job, capture_output=True).stdout)
+workers = [threading.Thread(target=work) for _ in range(3)]
+for worker in workers:
+    worker.start()
+for i in range(9):
+    jobs.put(b"%d\n0\n" % i)
+for _ in workers:
+    jobs.put(None)
+for worker in workers:
+    worker.join()
+print(sorted(results), threading.active_count())
 
 signal.signal(signal.SIGALRM, lambda number, frame: print("signal", number))
 signal.alarm(1)

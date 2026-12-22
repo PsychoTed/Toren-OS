@@ -1603,13 +1603,13 @@ pub(crate) fn fill(
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::host::testing::{self, TestHost};
     use crate::{Config, Outcome, Program, Registers};
     use proptest::prelude::*;
 
-    const DATA: u64 = 0x40_1000;
+    pub const DATA: u64 = 0x40_1000;
     const PATHS: [&str; 20] = [
         "",
         "/",
@@ -1635,7 +1635,8 @@ mod tests {
     /// Where the paths are, 32 bytes each, before a buffer.
     const BUFFER: u64 = DATA + 32 * PATHS.len() as u64;
 
-    fn start(host: &mut TestHost) -> Process {
+    /// A program with a page of data at [`DATA`].
+    pub fn start(host: &mut TestHost) -> Process {
         let segments = [
             (1, 5, 0, 0x40_0000, 0x1000, 0x1000),
             (1, 6, 0x1000, DATA, 0x1000, 0x1000),

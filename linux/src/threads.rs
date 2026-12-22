@@ -439,8 +439,6 @@ impl Process {
             host.end_other_threads();
         }
         self.thread.number = self.config.pid;
-        self.thread.clear = 0;
-        self.thread.robust = 0;
     }
 
     /// Something can have happened outside: the time of [`Host::interrupt_at`], or a signal from
@@ -459,5 +457,211 @@ impl Process {
         self.thread.robust = 0;
         self.thread.call = None;
         self.alarm = Alarm::OFF;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::file_calls::tests::{DATA, start};
+    use crate::host::testing::TestHost;
+    use linux_raw_sys::general::*;
+    use proptest::prelude::*;
+    use std::collections::BTreeMap;
+
+    /// Three words in the part of the page that holds nothing else. Their value is always 0.
+    fn word(i: u8) -> u64 {
+        DATA + 0xF00 + 4 * u64::from(i % 3)
+    }
+
+    #[derive(Clone, Debug)]
+    enum Op {
+        Start,
+        /// The thread that acts, then what it does.
+        Wait(u8, u8, u8),
+        Wake(u8, u8, u8, u8),
+        Move(u8, u8, u8, u8, u8),
+        Signal(u8, u8),
+        Exit(u8),
+        TimePasses,
+    }
+
+    fn op() -> impl Strategy<Value = Op> {
+        let any = any::<u8>;
+        prop_oneof![
+            4 => Just(Op::Start),
+            8 => (any(), any(), 1..4u8).prop_map(|(t, a, bits)| Op::Wait(t, a, bits)),
+            4 => (any(), any(), 0..4u8, 1..4u8).prop_map(|(t, a, n, bits)| Op::Wake(t, a, n, bits)),
+            3 => (any(), any(), any(), 0..3u8, 0..3u8)
+                .prop_map(|(t, a, b, n, m)| Op::Move(t, a, b, n, m)),
+            1 => (any(), any()).prop_map(|(t, to)| Op::Signal(t, to)),
+            1 => any().prop_map(Op::Exit),
+            1 => Just(Op::TimePasses),
+        ]
+    }
+
+    /// What the queues must look like: address, bits and thread, the first come first.
+    #[derive(Default)]
+    struct Model {
+        queue: Vec<(u64, u8, u32)>,
+        /// Threads that wait, with their calls and how these have to end.
+        waiting: BTreeMap<u32, (Registers, Option<u64>)>,
+    }
+
+    impl Model {
+        fn end(&mut self, thread: u32, result: u64) {
+            self.queue.retain(|(_, _, waiter)| *waiter != thread);
+            self.waiting
+                .get_mut(&thread)
+                .unwrap()
+                .1
+                .get_or_insert(result);
+        }
+
+        fn first(&self, address: u64, bits: u8, count: u8) -> Vec<u32> {
+            let wanted = |(at, own, _): &&(u64, u8, u32)| *at == address && own & bits != 0;
+            let found = self.queue.iter().filter(wanted).take(count.into());
+            found.map(|(_, _, thread)| *thread).collect()
+        }
+
+        fn wake(&mut self, address: u64, bits: u8, count: u8) -> u64 {
+            let found = self.first(address, bits, count);
+            found.iter().for_each(|thread| self.end(*thread, 0));
+            found.len() as u64
+        }
+    }
+
+    fn registers(number: u32, args: [u64; 6]) -> Registers {
+        let [rdi, rsi, rdx, r10, r8, r9] = args;
+        Registers {
+            rax: number.into(),
+            rdi,
+            rsi,
+            rdx,
+            r10,
+            r8,
+            r9,
+            rsp: 0x40_1E00,
+            ..Registers::default()
+        }
+    }
+
+    proptest! {
+        /// Whoever waits is woken in the right order, exactly once, and nobody is forgotten.
+        #[test]
+        fn waiters_are_woken_as_the_model_says(ops in prop::collection::vec(op(), 1..120)) {
+            let mut host = TestHost::default();
+            let mut p = start(&mut host);
+            // A handler for one signal, so that it ends a wait. It never returns, so it must not
+            // block the signal.
+            let action = [0x40_0100u64, (SA_RESTORER | SA_NODEFER).into(), 0x40_0200, 0].map(u64::to_le_bytes);
+            host.write_memory(DATA + 0xE00, &action.concat()).unwrap();
+            let mut set = registers(__NR_rt_sigaction, [SIGUSR1.into(), DATA + 0xE00, 0, 8, 0, 0]);
+            let first = p.thread();
+            prop_assert_eq!(p.syscall(&mut host, first, &mut set), Outcome::Continue);
+            prop_assert_eq!(set.rax, 0);
+
+            let mut threads = vec![first];
+            let mut model = Model::default();
+            for op in ops {
+                let free: Vec<u32> = threads
+                    .iter()
+                    .copied()
+                    .filter(|thread| !model.waiting.contains_key(thread))
+                    .collect();
+                let pick = |n: u8| free.get(usize::from(n) % free.len().max(1)).copied();
+                let mut call = |thread: u32, number: u32, args: [u64; 6]| {
+                    let mut r = registers(number, args);
+                    let before = r;
+                    let outcome = p.syscall(&mut host, thread, &mut r);
+                    if outcome == Outcome::Wait {
+                        assert_eq!(r, before);
+                    }
+                    (outcome, r.rax)
+                };
+                match op {
+                    Op::Start => {
+                        let Some(thread) = pick(0) else { continue };
+                        let flags = THREAD | CLONE_CHILD_CLEARTID;
+                        let made = call(thread, __NR_clone, [flags.into(), 0x40_1D00, 0, word(2), 0, 0]);
+                        prop_assert_eq!(made.0, Outcome::Continue);
+                        threads.push(made.1 as u32);
+                    }
+                    Op::Wait(thread, a, bits) => {
+                        let Some(thread) = pick(thread) else { continue };
+                        let args = [word(a), FUTEX_WAIT_BITSET.into(), 0, 0, 0, bits.into()];
+                        prop_assert_eq!(call(thread, __NR_futex, args).0, Outcome::Wait);
+                        model.queue.push((word(a), bits, thread));
+                        model.waiting.insert(thread, (registers(__NR_futex, args), None));
+                    }
+                    Op::Wake(thread, a, n, bits) => {
+                        let Some(thread) = pick(thread) else { continue };
+                        let args = [word(a), FUTEX_WAKE_BITSET.into(), n.into(), 0, 0, bits.into()];
+                        let expected = model.wake(word(a), bits, n.max(1));
+                        prop_assert_eq!(call(thread, __NR_futex, args), (Outcome::Continue, expected));
+                    }
+                    Op::Move(thread, a, b, n, m) => {
+                        let Some(thread) = pick(thread) else { continue };
+                        let args = [word(a), FUTEX_CMP_REQUEUE.into(), n.into(), m.into(), word(b), 0];
+                        let woken = model.wake(word(a), u8::MAX, n);
+                        let moved = model.first(word(a), u8::MAX, m);
+                        for thread in &moved {
+                            let at = model.queue.iter().position(|(_, _, t)| t == thread).unwrap();
+                            let (_, bits, thread) = model.queue.remove(at);
+                            model.queue.push((word(b), bits, thread));
+                        }
+                        let expected = woken + moved.len() as u64;
+                        prop_assert_eq!(call(thread, __NR_futex, args), (Outcome::Continue, expected));
+                    }
+                    Op::Signal(thread, to) => {
+                        let Some(thread) = pick(thread) else { continue };
+                        let to = threads[usize::from(to) % threads.len()];
+                        let args = [1, to.into(), SIGUSR1.into(), 0, 0, 0];
+                        prop_assert_eq!(call(thread, __NR_tgkill, args).0, Outcome::Continue);
+                        if model.waiting.contains_key(&to) {
+                            model.end(to, Errno::EINTR.to_register());
+                        } else if to != thread {
+                            prop_assert!(p.must_stop(to));
+                            let mut r = registers(0, [0; 6]);
+                            prop_assert_eq!(p.interrupt(&mut host, to, &mut r), Outcome::Continue);
+                            prop_assert_eq!(r.rip, 0x40_0100);
+                        }
+                    }
+                    Op::Exit(thread) => {
+                        let Some(thread) = pick(thread) else { continue };
+                        if threads.len() == 1 {
+                            continue;
+                        }
+                        prop_assert_eq!(call(thread, __NR_exit, [0; 6]).0, Outcome::EndThread);
+                        threads.retain(|t| *t != thread);
+                        if thread != first {
+                            model.wake(word(2), u8::MAX, 1);
+                        }
+                    }
+                    Op::TimePasses => host.time += 1_000_000_000,
+                }
+                for thread in &threads {
+                    let Some((call, end)) = model.waiting.get(thread) else {
+                        prop_assert!(!p.must_stop(*thread));
+                        continue;
+                    };
+                    let mut r = *call;
+                    prop_assert_eq!(p.can_continue(&mut host, *thread), end.is_some());
+                    let outcome = p.syscall(&mut host, *thread, &mut r);
+                    let Some(end) = end else {
+                        prop_assert_eq!(outcome, Outcome::Wait);
+                        continue;
+                    };
+                    prop_assert_eq!(outcome, Outcome::Continue);
+                    if *end == 0 {
+                        prop_assert_eq!(r.rax, 0);
+                    } else {
+                        // In the handler.
+                        prop_assert_eq!(r.rip, 0x40_0100);
+                    }
+                    model.waiting.remove(thread);
+                }
+            }
+        }
     }
 }

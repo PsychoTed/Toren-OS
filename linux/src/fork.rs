@@ -442,6 +442,9 @@ impl Process {
         self.signals.forget_handlers();
         host.set_fs_base(0)?;
         self.thread.fs_base = 0;
+        // They were addresses in the old memory.
+        self.thread.clear = 0;
+        self.thread.robust = 0;
         host.set_extended_state(&[])?;
         let args: Vec<&[u8]> = exec.args.iter().map(Vec::as_slice).collect();
         let env: Vec<&[u8]> = exec.env.iter().map(Vec::as_slice).collect();
