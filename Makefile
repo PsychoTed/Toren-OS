@@ -12,6 +12,7 @@
 #   make run-uefi runs in QEMU with UEFI firmware (OVMF)
 #   make run-serial  runs without a window, the terminal becomes the system console
 #   make check-arm   checks that the kernel compiles for aarch64
+#   make kernel-lint runs clippy on the kernel (denied lints fail)
 #   make test        automated tests in QEMU (BIOS + UEFI), see docs/TESTING.md
 #   make metrics     shows resource metrics over time (tests/metrics.tsv + tests/metrics.d/)
 #   make metrics-add LABEL="PR #15"  adds the latest `make test` measurement (tests/metrics.d/pr-15.tsv)
@@ -85,7 +86,7 @@ ESP_IMAGE := build/esp.img
 ESP_SPARSE := build/esp.sparse
 QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
-.PHONY: all user installer esp-image kernel kernel-selftest iso iso-selftest iso-hwtest img-hwtest run run-selftest run-uefi run-serial check-arm app-docs test metrics metrics-add \
+.PHONY: all user installer esp-image kernel kernel-selftest iso iso-selftest iso-hwtest img-hwtest run run-selftest run-uefi run-serial check-arm kernel-lint app-docs test metrics metrics-add \
         changelog-check changelog-preview changelog-release test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions clean
 
 all: iso
@@ -222,6 +223,14 @@ run-serial: iso
 check-arm:
 	cd kernel && cargo build --locked --release --target aarch64-unknown-none
 	cd kernel && cargo build --locked --release --target aarch64-unknown-none --features selftest --target-dir target/selftest
+
+# Clippy on the kernel. Its warnings are only shown; what fails is a lint a
+# module denies itself: `arithmetic_side_effects` in the modules where system
+# calls arrive (DOS-229, docs/TESTING.md "Checked arithmetic").
+kernel-lint:
+	cd kernel && cargo clippy --locked --release --target x86_64-unknown-none
+	cd kernel && cargo clippy --locked --release --target x86_64-unknown-none --features selftest
+	cd kernel && cargo clippy --locked --release --target aarch64-unknown-none
 
 # The tests build both kernels (release and with self-tests), check that the
 # aarch64 skeleton compiles with and without them, and boot both in QEMU.

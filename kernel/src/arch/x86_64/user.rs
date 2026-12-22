@@ -18,6 +18,8 @@
 //! (`process::ExitStatus::BadReturnAddress`). RFLAGS rensas från IOPL, NT,
 //! RF och VM, och IF slås alltid på.
 
+#![deny(clippy::arithmetic_side_effects)] // DOS-229
+
 use super::cpu::{self, Control, wrmsr};
 use super::gdt::{KERNEL_CS, USER_CS, USER_CS32, USER_DS};
 use super::idt::Frame;

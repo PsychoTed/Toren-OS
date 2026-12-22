@@ -14,9 +14,12 @@
 //! Known limit: the queue is filled by the shell thread, so while a shell
 //! command blocks (e.g. `run --json` waiting for a program) input waits too.
 
+#![deny(clippy::arithmetic_side_effects)] // DOS-229
+
 use crate::cap::rights;
 use crate::ipc::Notification;
 use crate::mm::tryarc::TryArc;
+use crate::ring::RingIndex;
 use crate::sync::Mutex;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -72,8 +75,7 @@ const NO_EVENT: Event = Event { kind: 0, code: 0, value: 0, time_ms: 0 };
 struct Inner {
     events: [Event; QUEUE_EVENTS],
     active: bool,
-    head: usize,
-    len: usize,
+    ring: RingIndex<QUEUE_EVENTS>,
     /// Events dropped since the last read (reported as `KIND_OVERFLOW`).
     lost: u64,
     /// Raised when events arrive (`input_bind`); counted as a sender.
@@ -103,8 +105,7 @@ impl InputQueue {
                 core::ptr::addr_of_mut!((*p).inner).write(Mutex::new(Inner {
                     events: [NO_EVENT; QUEUE_EVENTS],
                     active: true,
-                    head: 0,
-                    len: 0,
+                    ring: RingIndex::new(),
                     lost: 0,
                     notify: None,
                     extended: false,
@@ -126,11 +127,11 @@ impl InputQueue {
             q.lost = 0;
             n = 1;
         }
-        while n < out.len() && q.len > 0 {
-            out[n] = q.events[q.head];
-            q.head = (q.head + 1) % QUEUE_EVENTS;
-            q.len -= 1;
-            n += 1;
+        // An event leaves the queue only when there is a place for it.
+        while let Some(slot) = out.get_mut(n) {
+            let Some(at) = q.ring.pop() else { break };
+            *slot = q.events[at];
+            n = n.saturating_add(1);
         }
         n
     }
@@ -143,7 +144,7 @@ impl InputQueue {
         }
         let (old, pending) = {
             let mut q = self.inner.lock();
-            let pending = q.len > 0 || q.lost > 0;
+            let pending = !q.ring.is_empty() || q.lost > 0;
             (core::mem::replace(&mut q.notify, notify.clone()), pending)
         };
         if let Some((n, _)) = old {
@@ -160,8 +161,7 @@ impl InputQueue {
         let old = {
             let mut q = self.inner.lock();
             q.active = active;
-            q.head = 0;
-            q.len = 0;
+            q.ring = RingIndex::new();
             q.lost = 0;
             q.extended = false;
             q.have = 0;
@@ -176,7 +176,7 @@ impl InputQueue {
     /// Events waiting (self-tests).
     #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
     pub fn pending(&self) -> usize {
-        self.inner.lock().len
+        self.inner.lock().ring.len()
     }
 
     /// A keyboard scancode byte.
@@ -256,24 +256,28 @@ impl InputQueue {
             }
             let k = q.have;
             q.packet[k] = byte;
-            q.have += 1;
-            if q.have < 3 {
+            q.have = match k {
+                0 => 1,
+                1 => 2,
+                _ => 0,
+            };
+            if q.have != 0 {
                 return;
             }
-            q.have = 0;
             let [b0, bx, by] = q.packet;
             let now = crate::time::uptime_ms();
             let mut raise = None;
             // Overflowed packets carry no usable movement.
             if b0 & 0xC0 == 0 {
-                let dx = i32::from(bx) - if b0 & 0x10 != 0 { 256 } else { 0 };
-                let dy = i32::from(by) - if b0 & 0x20 != 0 { 256 } else { 0 };
+                // 9-bit two's complement, the sign bits in the first byte.
+                let dx = i32::from(bx) | if b0 & 0x10 != 0 { !0xFF } else { 0 };
+                let dy = i32::from(by) | if b0 & 0x20 != 0 { !0xFF } else { 0 };
                 if dx != 0 {
                     raise = q.push(Event { kind: KIND_MOVE, code: AXIS_X, value: dx, time_ms: now }).or(raise);
                 }
                 if dy != 0 {
                     // PS/2 counts up as positive; screens count down.
-                    raise = q.push(Event { kind: KIND_MOVE, code: AXIS_Y, value: -dy, time_ms: now }).or(raise);
+                    raise = q.push(Event { kind: KIND_MOVE, code: AXIS_Y, value: dy.wrapping_neg(), time_ms: now }).or(raise);
                 }
             }
             let changed = (b0 ^ q.buttons) & 0x07;
@@ -297,8 +301,9 @@ impl Inner {
         if e.kind == KIND_MOVE {
             // PS/2 reports X and Y separately. Search the trailing pair of
             // axes, stopping at a key or button to preserve its ordering.
-            for offset in 0..self.len.min(2) {
-                let previous = &mut self.events[(self.head + self.len - 1 - offset) % QUEUE_EVENTS];
+            for offset in 0..2 {
+                let Some(at) = self.ring.nth_back(offset) else { break };
+                let previous = &mut self.events[at];
                 if previous.kind != KIND_MOVE {
                     break;
                 }
@@ -312,12 +317,9 @@ impl Inner {
                 }
             }
         }
-        if self.len == QUEUE_EVENTS {
-            self.lost += 1;
-        } else {
-            let at = (self.head + self.len) % QUEUE_EVENTS;
-            self.events[at] = e;
-            self.len += 1;
+        match self.ring.push() {
+            Some(at) => self.events[at] = e,
+            None => self.lost = self.lost.saturating_add(1),
         }
         self.notify.clone()
     }
@@ -351,11 +353,10 @@ impl InputSource {
 /// set-1 code, bit 7 `KEY_RELEASE`, bit 8 `EXTENDED` (the `0xE0` prefix).
 struct Pushed {
     keys: [u16; PUSHED_KEYS],
-    head: usize,
-    len: usize,
+    ring: RingIndex<PUSHED_KEYS>,
 }
 
-static PUSHED: Mutex<Pushed> = Mutex::new(Pushed { keys: [0; PUSHED_KEYS], head: 0, len: 0 });
+static PUSHED: Mutex<Pushed> = Mutex::new(Pushed { keys: [0; PUSHED_KEYS], ring: RingIndex::new() });
 
 /// Whether `entry` is a key entry `push_keys` accepts.
 pub fn valid_key_entry(entry: u16) -> bool {
@@ -367,26 +368,20 @@ pub fn valid_key_entry(entry: u16) -> bool {
 /// keys: to the console, or to the program that owns the screen.
 pub fn push_keys(keys: &[u16]) -> bool {
     let mut p = PUSHED.lock();
-    if PUSHED_KEYS - p.len < keys.len() {
+    if p.ring.room() < keys.len() {
         return false;
     }
     for &key in keys {
-        let at = (p.head + p.len) % PUSHED_KEYS;
+        let Some(at) = p.ring.push() else { return false };
         p.keys[at] = key;
-        p.len += 1;
     }
     true
 }
 
 fn pop_pushed() -> Option<u16> {
     let mut p = PUSHED.lock();
-    if p.len == 0 {
-        return None;
-    }
-    let key = p.keys[p.head];
-    p.head = (p.head + 1) % PUSHED_KEYS;
-    p.len -= 1;
-    Some(key)
+    let at = p.ring.pop()?;
+    Some(p.keys[at])
 }
 
 // Keep the raw rings single-consumer when the display changes owner on
@@ -442,7 +437,7 @@ static KEYTEST_UNTIL: AtomicU64 = AtomicU64::new(0);
 pub fn set_keytest(seconds: u64) {
     let until = match seconds {
         0 => 0,
-        s => crate::time::uptime_ms().saturating_add(s.min(120) * 1000),
+        s => crate::time::uptime_ms().saturating_add(s.min(120).saturating_mul(1000)),
     };
     KEYTEST_UNTIL.store(until, Ordering::Relaxed);
 }
