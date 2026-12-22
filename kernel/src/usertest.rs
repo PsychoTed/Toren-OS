@@ -929,6 +929,44 @@ pub fn ipc_roundtrip_us(_: usize, _: usize) -> Option<(u32, u32)> {
     None
 }
 
+// syscallbench: what the way into the kernel and back costs. 20 batches of 1000 calls that do
+// nothing (`abi_version`), timed with the TSC. Exits with the fastest batch's ticks per call.
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".section .rodata.toren_usertest,\"a\"",
+    ".global toren_ut_syscallbench_start",
+    "toren_ut_syscallbench_start:",
+    "mov r14, -1", "mov ebp, 20",
+    "2:",
+    "lfence", "rdtsc", "lfence", "shl rdx, 32", "or rdx, rax", "mov rbx, rdx",
+    "mov r13d, 1000",
+    "3:", "xor eax, eax", "syscall", "dec r13d", "jnz 3b",
+    "lfence", "rdtsc", "lfence", "shl rdx, 32", "or rdx, rax", "sub rdx, rbx",
+    "cmp rdx, r14", "cmovb r14, rdx",
+    "dec ebp", "jnz 2b",
+    "mov rax, r14", "xor edx, edx", "mov ecx, 1000", "div rcx",
+    "mov edi, eax", "mov eax, 1", "syscall", "ud2",
+    ".global toren_ut_syscallbench_end",
+    "toren_ut_syscallbench_end:",
+    ".text",
+);
+
+/// TSC ticks for one system call that does nothing, from a program and back (the fastest of
+/// 20 batches of 1000). Measurement only.
+#[cfg(target_arch = "x86_64")]
+pub fn syscall_tsc() -> Option<u32> {
+    unsafe extern "C" {
+        static toren_ut_syscallbench_start: u8;
+        static toren_ut_syscallbench_end: u8;
+    }
+    // SAFETY: symbols from the global_asm above.
+    let code = unsafe { bytes(&toren_ut_syscallbench_start, &toren_ut_syscallbench_end) };
+    match run_wait("syscall-bench", code, Some(0)) {
+        Some(ExitStatus::Exited(ticks)) => Some(ticks),
+        _ => None,
+    }
+}
+
 /// Bytes från `start` till `end` (symboler i `.rodata` ovan).
 #[cfg(target_arch = "x86_64")]
 fn bytes(start: &'static u8, end: &'static u8) -> &'static [u8] {

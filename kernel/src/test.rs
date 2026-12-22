@@ -609,6 +609,14 @@ pub fn run() -> ! {
         }
         #[cfg(target_arch = "x86_64")]
         line(format_args!("fpu_switch_cost tsc={}", arch::fpu::switch_cost()));
+        #[cfg(target_arch = "x86_64")]
+        match crate::usertest::syscall_tsc() {
+            Some(ticks) => line(format_args!("syscall_cost tsc={ticks}")),
+            None => {
+                line(format_args!("syscall_cost fail"));
+                ipc_ok = false;
+            }
+        }
         let same = crate::usertest::ipc_roundtrip_us(0, 0);
         let cross = if arch::smp::online_count() > 1 { crate::usertest::ipc_roundtrip_us(0, 1).map(Some) } else { Some(None) };
         crate::sched::sleep_ms(20);
