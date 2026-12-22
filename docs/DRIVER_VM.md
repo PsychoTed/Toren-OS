@@ -14,7 +14,7 @@ A Linux guest needs these things that Toren does not have:
 
 | Missing | Where | Today |
 |---|---|---|
-| A guest image | `tools/driver-vm` | Kernel, init program and Wi-Fi login build and run in QEMU. No firmware yet |
+| A guest image | `tools/driver-vm` | Kernel, init program and Wi-Fi login build and run in QEMU. `fetch-firmware.sh` gets the firmware for the Surface Pro 2's Wi-Fi, not tried with the card |
 | Handing over a real USB device | `xhci-driver` | Works with QEMU's network adapter ("USB devices" below) |
 | IOMMU: DMA and interrupt remapping, function reset | kernel | Tables are found (DMAR, IVRS), nothing is enforced |
 
@@ -38,8 +38,7 @@ Each step ends with something that runs in a test. K = needs the kernel, U = use
 4. **U: the VMM** (`user/vm-host`): loads the Linux kernel and its initial RAM disk and imitates the few devices
    listed under "What the guest needs". **Done in QEMU:** Linux 7.0 boots to our program, which prints its first
    line (`make test-driver-vm-emulated`; `make test-driver-vm` on a machine with KVM). On an Intel i5-3230M
-   (Toren in KVM) it took about 11 seconds, 5 of 5 times. Why so long is not measured; Toren was itself in a virtual
-   machine there.
+   (Toren in KVM) it takes 4.4 seconds. It was 12 until `vm-host` answered for an old clock that Linux waited for.
 5. **U: a virtual network card** between the guest and `net-service`, by the same link interface as every other
    driver ([NETWORK.md](NETWORK.md)). **Done:** `vm-host` offers the card to `net-service` when the guest reports a real
    one.
@@ -47,7 +46,9 @@ Each step ends with something that runs in a test. K = needs the kernel, U = use
    the Surface Pro 2. **Done in QEMU** with its USB network adapter (`driver-vm-usb` in `make
    test-driver-vm-emulated`): an ordinary boot of Toren gets an address through Linux and ping answers, also after the
    adapter was unplugged and plugged in again. Left: real hardware, and the firmware a Wi-Fi card needs.
-7. **U: choosing a Wi-Fi network** in Settings and at first start.
+7. **U: choosing a Wi-Fi network** in Settings and at first start. **Begun:** the shell's `wifi` joins a network by name
+   ("Wi-Fi" below), tried in QEMU with an imitated access point (`make test-driver-vm-wifi`). Left: a list of the networks
+   in reach, Settings, and remembering a network.
 8. **K: IOMMU** (Intel VT-d, then AMD-Vi): DMA and interrupt remapping, device groups, function reset. Then
    PCIe Wi-Fi and wired cards go to the guest.
 
@@ -118,7 +119,24 @@ with data from the device; one transfer of at most 4 KiB on each endpoint at a t
 device does not answer holds up the keyboard on the same controller for up to two seconds.
 
 In QEMU with emulated virtualization and one CPU, ping took 7 to 26 ms this way, against 0.6 ms with Toren's own driver
-for the same adapter. Where the time goes is not measured; most values are near 10 ms, Toren's timer tick.
+for the same adapter. Nothing waits for a clock there: the answer passes the guest in four steps of 1 to 4 ms, which is
+computing time on the emulated CPU. On the i5-3230M, with Toren itself in a virtual machine, it took 15 to 32 ms.
+
+## Wi-Fi
+
+```text
+wpa_supplicant -- init program -- virtio port `wifi` | vm-host -- user/wifi-protocol.rs -- shell
+                                               guest | Toren
+```
+
+`wifi <network>` asks for the password, `wifi` says what became of it, and `wifi --leave` leaves. The kernel gives the
+endpoint `wifi` to the shell alone, and only when the boot medium has a guest.
+
+* **The password goes from the shell to `vm-host` to the guest,** and `net-service` never sees it. The shell shows a star
+  for each character and does not put it in its history. Our programs overwrite their copies once it is passed on; the
+  copies the kernel makes on the way (console keys, messages) are not overwritten. The test looks for it in the log.
+* **Nothing is remembered:** after a restart the network has to be named again.
+* The guest answers with one byte. All it can do with it is to claim a wrong state.
 
 ## The guest image
 

@@ -44,6 +44,15 @@ pub struct PerCpu {
     ibpb: AtomicBool,
     fill_rsb: AtomicBool,
     last_user: AtomicU64,
+    /// The rest is for `isolation`: the value for CR3 that is the kernel's
+    /// root of the loaded address space (0 = isolation is off), and the
+    /// program's.
+    pub(super) kernel_cr3: AtomicU64,
+    pub(super) user_cr3: AtomicU64,
+    /// The program's TLB entries go at the next return to it.
+    pub(super) flush_user: AtomicBool,
+    /// Top of the CPU's entry stack.
+    pub(super) entry_stack: AtomicU64,
     pub irqs: [AtomicU64; IRQ_KINDS.len()],
 }
 
@@ -51,6 +60,10 @@ pub struct PerCpu {
 pub const PERCPU_KERNEL_RSP: usize = 8;
 pub const PERCPU_USER_RSP: usize = 16;
 pub(crate) const PERCPU_CLEAR_USER_BUFFERS: usize = core::mem::offset_of!(PerCpu, clear_user_buffers);
+pub(super) const PERCPU_KERNEL_CR3: usize = core::mem::offset_of!(PerCpu, kernel_cr3);
+pub(super) const PERCPU_USER_CR3: usize = core::mem::offset_of!(PerCpu, user_cr3);
+pub(super) const PERCPU_FLUSH_USER: usize = core::mem::offset_of!(PerCpu, flush_user);
+pub(super) const PERCPU_ENTRY_STACK: usize = core::mem::offset_of!(PerCpu, entry_stack);
 const _: () = assert!(core::mem::offset_of!(PerCpu, index) == 0);
 const _: () = assert!(core::mem::offset_of!(PerCpu, kernel_rsp) == PERCPU_KERNEL_RSP);
 const _: () = assert!(core::mem::offset_of!(PerCpu, user_rsp) == PERCPU_USER_RSP);
@@ -66,12 +79,27 @@ impl PerCpu {
             ibpb: AtomicBool::new(false),
             fill_rsb: AtomicBool::new(false),
             last_user: AtomicU64::new(0),
+            kernel_cr3: AtomicU64::new(0),
+            user_cr3: AtomicU64::new(0),
+            flush_user: AtomicBool::new(false),
+            entry_stack: AtomicU64::new(0),
             irqs: [const { AtomicU64::new(0) }; IRQ_KINDS.len()],
         }
     }
 }
 
-static PERCPU: [PerCpu; MAX_CPUS] = {
+/// On pages of its own: a program's page tables have it too (`isolation`).
+#[repr(C, align(4096))]
+struct PerCpuTable([PerCpu; MAX_CPUS]);
+
+/// The per-CPU table as a page-aligned range, for `paging::expose`.
+pub(super) fn percpu_range() -> (u64, u64) {
+    let start = &raw const PERCPU_TABLE as u64;
+    (start, start + size_of::<PerCpuTable>() as u64)
+}
+
+static PERCPU: &[PerCpu; MAX_CPUS] = &PERCPU_TABLE.0;
+static PERCPU_TABLE: PerCpuTable = PerCpuTable({
     let mut a = [const { PerCpu::new(0) }; MAX_CPUS];
     let mut i = 0;
     while i < MAX_CPUS {
@@ -79,7 +107,7 @@ static PERCPU: [PerCpu; MAX_CPUS] = {
         i += 1;
     }
     a
-};
+});
 
 /// Antal kärnor som startats (inklusive BSP).
 static ONLINE: AtomicU32 = AtomicU32::new(1);
@@ -106,6 +134,11 @@ pub fn init_bsp() {
 /// Är GS-basen satt? Låsen (`sync`) frågar efter kärnans index redan innan
 /// `init_bsp` körts, och då finns bara BSP.
 static GS_READY: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "selftest")]
+pub(super) fn entry_stack(cpu: usize) -> u64 {
+    PERCPU[cpu].entry_stack.load(Ordering::Relaxed)
+}
 
 /// Den här kärnans index (0 = BSP).
 #[inline]
@@ -234,18 +267,19 @@ pub fn start_aps(single_cpu: bool) -> usize {
             park(info);
             continue;
         };
-        // IST stacks (double fault, NMI, machine check). Held in a fixed
+        // IST stacks (double fault, NMI, machine check) and last the entry
+        // page (`gdt::init_cpu`). Held in a fixed
         // array, not a Vec: start_aps must not allocate from the heap for
         // bookkeeping, since that allocation had no failure path (DOS-036).
         // Fault injection for the `ap-alloc-fail` case: the first AP's second
         // IST stack, so that one already allocated must be given back too.
-        let mut ist: [Option<crate::mm::stack::KernelStack>; gdt::IST_COUNT] = [const { None }; gdt::IST_COUNT];
+        let mut ist: [Option<crate::mm::stack::KernelStack>; gdt::IST_COUNT + 1] = [const { None }; gdt::IST_COUNT + 1];
         let mut complete = true;
         for (k, slot) in ist.iter_mut().enumerate() {
             let r = if crate::test::ap_alloc_fault() && next == 1 && k == 1 && PARKED.load(Ordering::Relaxed) == 0 {
                 Err(crate::mm::stack::StackError::OutOfMemory)
             } else {
-                crate::mm::stack::alloc(IST_PAGES)
+                crate::mm::stack::alloc(if k < gdt::IST_COUNT { IST_PAGES } else { 1 })
             };
             match r {
                 Ok(s) => *slot = Some(s),
@@ -268,7 +302,9 @@ pub fn start_aps(single_cpu: bool) -> usize {
         }
         AP_ARGS[next].stack.store(stack.leak(), Ordering::Relaxed);
         for (slot, s) in AP_ARGS[next].ist.iter().zip(ist.into_iter().flatten()) {
-            slot.store(s.leak(), Ordering::Relaxed);
+            let top = s.leak();
+            super::paging::expose_stack(top);
+            slot.store(top, Ordering::Relaxed);
         }
         // extra_argument är vårt att använda enligt protokollet. Kärnan läser
         // det först efter goto_address (release nedan).
@@ -341,14 +377,15 @@ extern "C" fn ap_park(_info: &'static crate::limine::MpInfo) -> ! {
 
 struct ApArgs {
     stack: AtomicU64,
-    ist: [AtomicU64; gdt::IST_COUNT],
+    /// The IST stacks, and last the entry page.
+    ist: [AtomicU64; gdt::IST_COUNT + 1],
 }
 
 /// Sidor per IST-stack (dubbelfel, NMI, maskinkontroll).
 pub const IST_PAGES: u64 = 4;
 
 static AP_ARGS: [ApArgs; MAX_CPUS] =
-    [const { ApArgs { stack: AtomicU64::new(0), ist: [const { AtomicU64::new(0) }; gdt::IST_COUNT] } }; MAX_CPUS];
+    [const { ApArgs { stack: AtomicU64::new(0), ist: [const { AtomicU64::new(0) }; gdt::IST_COUNT + 1] } }; MAX_CPUS];
 
 /// Här börjar en AP, på Limines stack och sidtabeller. Byt till våra så fort
 /// som möjligt och lämna aldrig något kvar i bootladdarens minne.
@@ -369,9 +406,11 @@ extern "C" fn ap_main() -> ! {
     // Egen GDT och IDT innan kärnan räknas som fri från bootladdaren: fram
     // till dess skulle ett NMI använda Limines tabeller (DOS-015).
     let ist = core::array::from_fn(|k| AP_ARGS[index].ist[k].load(Ordering::Relaxed));
-    gdt::init_ap(index, ist);
+    let entry = AP_ARGS[index].ist[gdt::IST_COUNT].load(Ordering::Relaxed);
+    gdt::init_cpu(index, entry, ist);
     idt::load();
     cpu::enable_protections();
+    super::isolation::init_cpu(entry);
     super::user::init_cpu();
     LEFT_BOOTLOADER.fetch_add(1, Ordering::Release);
     apic::init_ap();
@@ -544,9 +583,7 @@ pub fn tlb_shootdown(start: u64, pages: u64) {
     SHOOTDOWNS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let _irq = crate::sync::IrqGuard::new();
     let me = cpu_index();
-    for i in 0..pages {
-        cpu::invlpg(start + i * 4096);
-    }
+    invalidate(start, pages);
     if online_count() < 2 {
         return;
     }
@@ -605,6 +642,16 @@ pub fn shootdown_timeout_mask() -> u64 {
     TLB_TIMEOUT_MASK.load(Ordering::SeqCst)
 }
 
+/// This CPU forgets `pages` pages from `start`. Interrupts off.
+fn invalidate(start: u64, pages: u64) {
+    for i in 0..pages {
+        cpu::invlpg(start + i * 4096);
+    }
+    if start < super::paging::USER_END {
+        super::isolation::forget_user();
+    }
+}
+
 /// Hantera en väntande shootdown-förfrågan till den här kärnan, om det finns
 /// en. Anropas från IPI:t och från alla väntslingor med avbrott avstängda.
 /// Läsning, invalidering och bekräftelse sker utan avbrott (DOS-020): ett
@@ -616,10 +663,7 @@ pub fn poll() {
     if TLB_PENDING.load(Ordering::Acquire) & bit == 0 {
         return;
     }
-    let start = TLB_START.load(Ordering::Relaxed);
-    for i in 0..TLB_PAGES.load(Ordering::Relaxed) {
-        cpu::invlpg(start + i * 4096);
-    }
+    invalidate(TLB_START.load(Ordering::Relaxed), TLB_PAGES.load(Ordering::Relaxed));
     TLB_PENDING.fetch_and(!bit, Ordering::AcqRel);
 }
 

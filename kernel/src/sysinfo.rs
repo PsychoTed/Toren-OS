@@ -491,6 +491,8 @@ fn security(out: &mut Out) {
     }
     bits |= u32::from(acpi.has_table(b"DMAR")) << 8;
     bits |= u32::from(acpi.has_table(b"IVRS")) << 9;
+    bits |= u32::from(sec.meltdown) << 10;
+    bits |= u32::from(sec.isolation) << 11;
     #[cfg(target_arch = "x86_64")]
     let orphans = crate::arch::pci_dma::orphan_pages();
     #[cfg(not(target_arch = "x86_64"))]

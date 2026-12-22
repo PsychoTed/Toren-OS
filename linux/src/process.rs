@@ -397,6 +397,7 @@ impl Process {
             },
             _ => {
                 let result = self.answer(host, number, registers);
+                self.release_passed(host);
                 self.finish(host, registers, number, result)
             }
         };

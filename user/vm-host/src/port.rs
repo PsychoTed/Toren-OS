@@ -202,7 +202,7 @@ impl Port {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::memory::tests::Ram;
     use crate::virtio::tests::{describe, offer, start};
@@ -213,15 +213,15 @@ mod tests {
     const DATA: u64 = 0x2_0000;
 
     /// The guest's side.
-    struct Guest {
-        port: Port,
-        ram: Ram,
+    pub struct Guest {
+        pub port: Port,
+        pub ram: Ram,
         given: [u16; QUEUES],
     }
 
     impl Guest {
-        fn new() -> Self {
-            let mut port = Port::new("usb");
+        pub fn new(name: &'static str) -> Self {
+            let mut port = Port::new(name);
             start::<QUEUES>(
                 |offset, value| assert!(!port.write(offset, 4, value)),
                 FEATURE_MULTIPORT as u32,
@@ -263,14 +263,30 @@ mod tests {
             self.port.control(&mut self.ram);
         }
 
-        fn heard(&self, at: u64, length: usize) -> &[u8] {
+        /// A program in the guest opens the port.
+        pub fn open(&mut self) {
+            self.say(1, PORT_READY, 1);
+            self.say(1, PORT_OPEN, 1);
+        }
+
+        /// Offers a buffer for what comes from Toren, and answers where it is.
+        pub fn room(&mut self) -> u64 {
+            self.give(TO_GUEST, 0x400, true)
+        }
+
+        pub fn write(&mut self, data: &[u8]) {
+            let at = self.give(FROM_GUEST, data.len() as u32, false);
+            assert!(self.ram.write(at, data));
+        }
+
+        pub fn heard(&self, at: u64, length: usize) -> &[u8] {
             &self.ram.0[at as usize..][..length]
         }
     }
 
     #[test]
     fn a_program_finds_the_port_by_name_and_talks() {
-        let mut guest = Guest::new();
+        let mut guest = Guest::new("usb");
         assert_eq!(guest.port.read(0x104, 4), 2);
         let buffers: Vec<u64> = (0..3).map(|_| guest.give(CONTROL_IN, 64, true)).collect();
         guest.port.connect(true);
@@ -314,7 +330,7 @@ mod tests {
 
     #[test]
     fn a_reset_forgets_everything() {
-        let mut guest = Guest::new();
+        let mut guest = Guest::new("usb");
         guest.say(1, PORT_READY, 1);
         guest.say(1, PORT_OPEN, 1);
         let at = guest.give(FROM_GUEST, 6, false);
@@ -327,7 +343,7 @@ mod tests {
 
     #[test]
     fn nonsense_from_the_guest_is_ignored() {
-        let mut guest = Guest::new();
+        let mut guest = Guest::new("usb");
         for (port, event, value) in [(0, PORT_OPEN, 1), (2, PORT_READY, 1), (1, 99, 7)] {
             guest.say(port, event, value);
         }

@@ -123,6 +123,10 @@ pub struct Security {
     pub smep: Protection,
     pub smap: Protection,
     pub umip: Protection,
+    /// The CPU lets programs read the kernel's memory if it is mapped
+    /// (Meltdown), and whether they run without it for that reason.
+    pub meltdown: bool,
+    pub isolation: bool,
     pub hw_random: bool,
     /// Minneskryptering som CPU:n stöder (inte påslagen av oss än).
     pub mem_encryption: Option<&'static str>,

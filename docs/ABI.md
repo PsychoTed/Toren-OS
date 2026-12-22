@@ -559,7 +559,7 @@ code below is stable (`user/libtoren/src/sysinfo.rs` reads them). Offsets are in
 | | 2 | capability: 0 handle u32, 4 kind u32 (0 = revoked), 8 rights, 12 flags, 16 depth (u32), 24 object id, 32 origin pid (u64, 0 = kernel) |
 | 6 events | 2 | event: 0 id u32, 4 severity u16, 6 field count u16, 8 time ms u64, 16 pid u32, 24 fields of 32 bytes: key u16, type u16 (1 number, 2 address, 3 text), length u32 (text), value u64 or text [24] |
 | | 1 | last: 0 events since start, 8 dropped (u64) |
-| 7 security | 1 | 0 bits u32 (0 NX, 1 kernel WP, 2 SMEP, 3 SMAP, 4 UMIP, 5 hardware random, 6 kernel address known, 7 KASLR, 8 DMAR table, 9 IVRS table), 8 mappings checked, 16 executable pages, 24 virtual W^X violations, 32 physical W^X violations, 40 always 0 (was the kernel base, DOS-198), 48 orphaned DMA pages (u64), 56 memory-encryption name [16] ("" = none) |
+| 7 security | 1 | 0 bits u32 (0 NX, 1 kernel WP, 2 SMEP, 3 SMAP, 4 UMIP, 5 hardware random, 6 kernel address known, 7 KASLR, 8 DMAR table, 9 IVRS table, 10 CPU open to Meltdown, 11 page table isolation on; 10 and 11 are 0 in kernels before DOS-247), 8 mappings checked, 16 executable pages, 24 virtual W^X violations, 32 physical W^X violations, 40 always 0 (was the kernel base, DOS-198), 48 orphaned DMA pages (u64), 56 memory-encryption name [16] ("" = none) |
 | | 2 | orphaned DMA: 0 segment u16, 2 bus, 3 device, 4 function, 5 reason (1 drain failed, 2 quiescence not verified, 3 reset not verified) (u8), 8 pages u64 |
 | 8 acpi | 1 | 0 CPUs u32, 4 tables u32, 8 I/O APIC address u64 (0 = none) |
 | | 2 | table signature [8] |

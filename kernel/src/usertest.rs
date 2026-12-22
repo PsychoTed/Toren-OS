@@ -61,6 +61,9 @@ pub fn expect_user_fault() {
     EXPECTED_FAULTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// The last page fault that ended a program: the address and why (`process::user_fault`).
+pub static LAST_FAULT: crate::sync::Mutex<Option<(u64, &'static str)>> = crate::sync::Mutex::new(None);
+
 /// Där testprogrammen läggs i sin adressrymd.
 const CODE: u64 = 0x40_0000;
 
@@ -941,6 +944,44 @@ pub fn ipc_roundtrip_us(_: usize, _: usize) -> Option<(u32, u32)> {
     None
 }
 
+// syscallbench: what the way into the kernel and back costs. 20 batches of 1000 calls that do
+// nothing (`abi_version`), timed with the TSC. Exits with the fastest batch's ticks per call.
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".section .rodata.toren_usertest,\"a\"",
+    ".global toren_ut_syscallbench_start",
+    "toren_ut_syscallbench_start:",
+    "mov r14, -1", "mov ebp, 20",
+    "2:",
+    "lfence", "rdtsc", "lfence", "shl rdx, 32", "or rdx, rax", "mov rbx, rdx",
+    "mov r13d, 1000",
+    "3:", "xor eax, eax", "syscall", "dec r13d", "jnz 3b",
+    "lfence", "rdtsc", "lfence", "shl rdx, 32", "or rdx, rax", "sub rdx, rbx",
+    "cmp rdx, r14", "cmovb r14, rdx",
+    "dec ebp", "jnz 2b",
+    "mov rax, r14", "xor edx, edx", "mov ecx, 1000", "div rcx",
+    "mov edi, eax", "mov eax, 1", "syscall", "ud2",
+    ".global toren_ut_syscallbench_end",
+    "toren_ut_syscallbench_end:",
+    ".text",
+);
+
+/// TSC ticks for one system call that does nothing, from a program and back (the fastest of
+/// 20 batches of 1000). Measurement only.
+#[cfg(target_arch = "x86_64")]
+pub fn syscall_tsc() -> Option<u32> {
+    unsafe extern "C" {
+        static toren_ut_syscallbench_start: u8;
+        static toren_ut_syscallbench_end: u8;
+    }
+    // SAFETY: symbols from the global_asm above.
+    let code = unsafe { bytes(&toren_ut_syscallbench_start, &toren_ut_syscallbench_end) };
+    match run_wait("syscall-bench", code, Some(0)) {
+        Some(ExitStatus::Exited(ticks)) => Some(ticks),
+        _ => None,
+    }
+}
+
 /// Bytes från `start` till `end` (symboler i `.rodata` ovan).
 #[cfg(target_arch = "x86_64")]
 fn bytes(start: &'static u8, end: &'static u8) -> &'static [u8] {
@@ -1046,6 +1087,80 @@ pub fn test_user_faults() -> bool {
         ok = false;
     }
     ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
+}
+
+// kprobe: read the address in the startup argument, which must fault.
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".section .rodata.toren_usertest,\"a\"",
+    ".global toren_ut_kprobe_start",
+    "toren_ut_kprobe_start:",
+    "mov rax, [rdi]", "xor edi, edi", "mov eax, 1", "syscall", "ud2",
+    ".global toren_ut_kprobe_end",
+    "toren_ut_kprobe_end:",
+    ".text",
+);
+
+/// Page table isolation (DOS-247): on exactly where the CPU needs it. There a
+/// program's page tables have the entry code, tables and stacks of the kernel
+/// and nothing else, and a program that reads kernel memory finds nothing
+/// mapped, where the CPU otherwise finds a page it may not read. The error
+/// code of the page fault tells the two apart.
+#[cfg(target_arch = "x86_64")]
+pub fn test_page_table_isolation() -> bool {
+    use crate::arch::{self, isolation, paging};
+    unsafe extern "C" {
+        static toren_ut_kprobe_start: u8;
+        static toren_ut_kprobe_end: u8;
+    }
+    let threads = crate::sched::list().len();
+    let kept = crate::selftest::kept_frames();
+    let on = isolation::on();
+    let mut ok = on == arch::security().meltdown;
+    if on {
+        let Ok(space) = crate::mm::addrspace::AddressSpace::new() else { return false };
+        ok &= space.map_new(CODE, 1, MapFlags { user: true, ..MapFlags::RW }, 1 << 20).is_ok();
+        let mut found = paging::exposed(space.root());
+        let mut expected = isolation::expected_pages();
+        found.sort_unstable();
+        expected.sort_unstable();
+        let nx = paging::user_half_nx(space.root());
+        // Only on failure: a line here would break up `selftest --json`.
+        if found != expected || !nx {
+            crate::test::line(format_args!("isolation pcid={} pages={} expected={} nx={nx}", isolation::pcid(), found.len(), expected.len()));
+            ok = false;
+        }
+    }
+    // SAFETY: symbols from the global_asm above.
+    let code = unsafe { bytes(&toren_ut_kprobe_start, &toren_ut_kprobe_end) };
+    let heap = alloc::boxed::Box::new(0u64);
+    let Some(frame) = crate::mm::frame::alloc() else { return false };
+    let probes = [
+        ("text", test_page_table_isolation as *const () as u64),
+        ("heap", &raw const *heap as u64),
+        ("direct_map", frame.phys() + crate::mm::hhdm_offset()),
+        ("stack", &raw const threads as u64),
+    ];
+    for (what, address) in probes {
+        expect_user_fault();
+        let seg = Segment { vaddr: CODE, bytes: code, pages: 1, flags: MapFlags::RX };
+        let got = process::spawn_with("user-kprobe", process::Personality::Native, &[seg], CODE, None, &|_| Ok(address))
+            .ok()
+            .and_then(|p| p.wait(10_000));
+        let reason = LAST_FAULT.lock().take().filter(|f| f.0 == address).map(|f| f.1);
+        let want = if on { "not_mapped" } else { "other" };
+        if got != Some(ExitStatus::Faulted(14)) || reason != Some(want) {
+            crate::test::line(format_args!("isolation probe={what} got={got:?} reason={reason:?} want={want}"));
+            ok = false;
+        }
+    }
+    crate::mm::frame::free_block(frame);
+    ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn test_page_table_isolation() -> bool {
+    false
 }
 
 /// The process that `process::start` sends to user mode with a bad SS.

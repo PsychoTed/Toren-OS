@@ -12,7 +12,8 @@ use toren_linux::ram::{PipeTable, Tree};
 use toren_linux::{
     Address, Children, Connect, Connection, Counter, CounterState, Detail, End, Entry, Files,
     HostError, Info, Kind, Listener, ListenerState, Lock, LockOwner, Metadata, Node, OpenFile,
-    OpenState, Peer, Pipe, PipeState, Pipes, Processes, Source, Status, Stream, Target,
+    OpenState, Passed, Peer, Pipe, PipeState, Pipes, Processes, Received, Source, Status, Stream,
+    Target,
 };
 
 /// The number of the first program.
@@ -348,8 +349,9 @@ impl Pipes for Shared {
     delegate! { pipes:
         fn create() -> Result<Pipe, HostError>;
         fn state(pipe: Pipe) -> PipeState;
-        fn read(pipe: Pipe, buf: &mut [u8]) -> Result<Option<usize>, HostError>;
-        fn write(pipe: Pipe, data: &[u8]) -> Result<Option<usize>, HostError>;
+        fn read(pipe: Pipe, buf: &mut [u8]) -> Result<Option<Received>, HostError>;
+        fn write(pipe: Pipe, data: &[u8], passed: &mut Vec<Passed>) -> Result<Option<usize>, HostError>;
+        fn lost() -> Vec<Passed>;
         fn hold(pipe: Pipe, end: End);
         fn release(pipe: Pipe, end: End);
         fn peek(pipe: Pipe, buf: &mut [u8]) -> usize;
