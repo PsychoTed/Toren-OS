@@ -225,6 +225,96 @@ impl LineWatch {
     }
 }
 
+/// Net movement, in the pad's counts, that shows the finger was moved on purpose.
+pub const HOLD_COUNTS: i32 = 16;
+/// A hold after a release ends by itself after this time.
+pub const RELEASE_HOLD_NS: u64 = 150_000_000;
+/// How far before a press small motion counts as part of the press.
+pub const REWIND_NS: u64 = 100_000_000;
+/// Moving reports remembered for that; enough for one every 6 ms.
+const REWIND_REPORTS: usize = 16;
+
+/// Holds the pointer still around a click. On a pad whose whole surface is the button,
+/// pressing and releasing it rolls the finger a little, and the click would land beside what
+/// the user aimed at.
+///
+/// - The finger rolls before the button reports as down, so a press takes back the motion of
+///   the last [`REWIND_NS`] if it is less than [`HOLD_COUNTS`]. With more, the finger was
+///   on its way somewhere, and nothing is taken back.
+/// - After a button changes, motion is dropped until it adds up to [`HOLD_COUNTS`] from there
+///   (a drag, or the next move) or, after a release, [`RELEASE_HOLD_NS`] have passed. The
+///   dropped motion is not made up for: no jump.
+pub struct ClickHold {
+    buttons: u8,
+    /// Motion since the button changed, and when the hold ends by itself.
+    held: Option<(i32, i32, u64)>,
+    /// The latest motion passed on, with its time (a ring; unused entries have no motion).
+    recent: [(i32, i32, u64); REWIND_REPORTS],
+    next: usize,
+}
+
+impl ClickHold {
+    pub const fn new() -> Self {
+        ClickHold {
+            buttons: 0,
+            held: None,
+            recent: [(0, 0, 0); REWIND_REPORTS],
+            next: 0,
+        }
+    }
+
+    /// The motion to pass on for a report with these `buttons` and this motion, at `now`.
+    /// It belongs before the button change of the same report.
+    pub fn filter(&mut self, buttons: u8, x: i32, y: i32, now: u64) -> (i32, i32) {
+        if buttons != self.buttons {
+            let back = if self.buttons == 0 {
+                self.rewind(now)
+            } else {
+                (0, 0)
+            };
+            let end = if buttons == 0 {
+                now.saturating_add(RELEASE_HOLD_NS)
+            } else {
+                u64::MAX
+            };
+            self.buttons = buttons;
+            self.recent = [(0, 0, 0); REWIND_REPORTS];
+            self.held = Some((0, 0, end));
+            return back;
+        }
+        if let Some((held_x, held_y, end)) = self.held {
+            if now < end {
+                let (x, y) = (held_x.saturating_add(x), held_y.saturating_add(y));
+                self.held = (!on_purpose(x, y)).then_some((x, y, end));
+                return (0, 0);
+            }
+            self.held = None;
+        }
+        if x != 0 || y != 0 {
+            self.recent[self.next] = (x, y, now);
+            self.next = (self.next + 1) % REWIND_REPORTS;
+        }
+        (x, y)
+    }
+
+    /// The motion that takes back what the finger did just before a press.
+    fn rewind(&self, now: u64) -> (i32, i32) {
+        let (x, y) = self
+            .recent
+            .iter()
+            .filter(|(_, _, at)| now.saturating_sub(*at) <= REWIND_NS)
+            .fold((0i32, 0i32), |(x, y), (dx, dy, _)| {
+                (x.saturating_add(*dx), y.saturating_add(*dy))
+            });
+        if on_purpose(x, y) { (0, 0) } else { (-x, -y) }
+    }
+}
+
+fn on_purpose(x: i32, y: i32) -> bool {
+    let square = |v: i32| i64::from(v) * i64::from(v);
+    square(x) + square(y) >= square(HOLD_COUNTS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -416,5 +506,72 @@ mod tests {
                 watch.interrupt(Some(&[1, 0, 0, 0]));
             }
         }
+    }
+
+    const MS: u64 = 1_000_000;
+
+    /// Where the pointer is at each button change and at the end, for reports of
+    /// (ms, buttons, x, y).
+    fn play(reports: &[(u64, u8, i32, i32)]) -> Vec<(i32, i32)> {
+        let mut hold = ClickHold::new();
+        let (mut at, mut buttons, mut seen) = ((0, 0), 0, Vec::new());
+        for &(ms, now_down, x, y) in reports {
+            let (x, y) = hold.filter(now_down, x, y, ms * MS);
+            at = (at.0 + x, at.1 + y);
+            if now_down != buttons {
+                buttons = now_down;
+                seen.push(at);
+            }
+        }
+        seen.push(at);
+        seen
+    }
+
+    #[test]
+    fn a_click_lands_where_the_pointer_rested() {
+        // Aim, rest, then roll while pressing, holding and letting go.
+        let click = [
+            (0, 0, 60, 30),
+            (8, 0, 40, 10),
+            (300, 0, 1, 3),
+            (308, 0, 2, 4),
+            (316, 1, 2, 5),
+            (324, 1, -3, -7),
+            (332, 1, 4, 3),
+            (400, 0, 0, 4),
+            (408, 0, -1, -2),
+        ];
+        assert_eq!(play(&click), [(100, 40); 3]);
+        // The pointer is free again a moment later, also for a small move.
+        let mut after = click.to_vec();
+        after.push((560, 0, 1, 0));
+        assert_eq!(play(&after).last(), Some(&(101, 40)));
+    }
+
+    #[test]
+    fn a_press_on_the_move_takes_nothing_back() {
+        let moving = [(0, 0, 9, 0), (8, 0, 9, 0), (16, 1, 9, 0)];
+        assert_eq!(play(&moving), [(18, 0); 2]);
+        // Motion older than the window stays, however small.
+        assert_eq!(play(&[(0, 0, 3, 3), (101, 1, 0, 0)]), [(3, 3); 2]);
+        // What a click has taken back is not taken back again by the next one.
+        let double = [(0, 0, 3, 0), (8, 1, 0, 0), (40, 0, 2, 0), (80, 1, 2, 0)];
+        assert_eq!(play(&double), [(0, 0); 4]);
+    }
+
+    #[test]
+    fn a_drag_starts_once_the_finger_has_moved() {
+        // However long the button is down, only distance starts the drag, also a slow one.
+        let mut drag = vec![(0, 1, 0, 0)];
+        drag.extend((1..=HOLD_COUNTS as u64).map(|s| (s * 1000, 1, 1, 0)));
+        assert_eq!(play(&drag), [(0, 0); 2]);
+        drag.extend([(90_000, 1, 1, 0), (90_008, 1, 40, -9), (90_016, 0, 3, 3)]);
+        assert_eq!(play(&drag), [(0, 0), (41, -9), (41, -9)]);
+        // A fast move right after the release does not wait for the time.
+        drag.extend([(90_024, 0, HOLD_COUNTS, 0), (90_032, 0, 5, 5)]);
+        assert_eq!(play(&drag).last(), Some(&(46, -4)));
+        // A second button holds the pointer too, but takes back no part of the drag.
+        let second = [(0, 1, 0, 0), (8, 1, 20, 0), (16, 1, 6, 0), (24, 3, 2, 0)];
+        assert_eq!(play(&second), [(0, 0), (6, 0), (6, 0)]);
     }
 }
