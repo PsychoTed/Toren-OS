@@ -41,8 +41,6 @@ jobs:
           echo "docs-only=$answer" >> "$GITHUB_OUTPUT"
       - name: The QEMU shards hold every case once
         run: tests/check_shards.sh 3
-      - name: Metrics history
-        run: python3 -I tests/metrics.py check
 
   kernel-lint:
     needs: changes
@@ -78,6 +76,10 @@ jobs:
         env:
           TEST_GROUP: general
           TEST_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+      # On the budget's measurement, which only shard 1 makes.
+      - name: Metrics history
+        if: matrix.shard == 1
+        run: python3 -I tests/metrics.py check
       - name: Save ISO
         if: matrix.shard == 1
         uses: actions/upload-artifact@v6
