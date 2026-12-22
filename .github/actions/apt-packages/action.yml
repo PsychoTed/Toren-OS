@@ -51,7 +51,7 @@ runs:
       run: |
         "$GITHUB_ACTION_PATH/install.sh" "$DIR" $PACKAGES
     - name: Save the packages
-      if: steps.lookup.outputs.cache-hit != 'true'
+      if: github.ref == 'refs/heads/main' && steps.lookup.outputs.cache-hit != 'true'
       uses: actions/cache/save@v6
       with:
         key: ${{ steps.key.outputs.key }}

@@ -6,9 +6,18 @@ set -euo pipefail
 dir=$1
 shift
 
+mkdir -p -- "$dir"
+if [ "$(dpkg-query -W -f '${db:Status-Status}\n' "$@" 2> /dev/null | grep -cx installed)" -eq $# ]; then
+  echo "The image already has the packages."
+  exit 0
+fi
+
 if compgen -G "$dir/*.deb" > /dev/null; then
-  # The names besides the files: a package whose file is missing must not go unnoticed.
-  if sudo apt-get install -y --no-install-recommends "$dir"/*.deb "$@"; then
+  # With the image's package index apt would download the same versions again. With an empty one it
+  # can only use the files, and fails if one is missing.
+  index=$(mktemp -d)
+  if sudo apt-get install -y --no-install-recommends -o Dir::State::Lists="$index" \
+    -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= "$dir"/*.deb "$@"; then
     echo "Installed from the cache."
     exit 0
   fi
@@ -22,7 +31,6 @@ sudo apt-get clean
 sudo apt-get install -y --no-install-recommends --download-only "$@"
 rm -rf -- "$dir"
 mkdir -p -- "$dir"
-# Nothing to copy if the image already has every package.
-find /var/cache/apt/archives -maxdepth 1 -name "*.deb" -exec cp -t "$dir" -- {} +
+cp -- /var/cache/apt/archives/*.deb "$dir"/
 sudo apt-get install -y --no-install-recommends "$@"
 echo "Downloaded $(du -sh "$dir" | cut -f1) of packages."
