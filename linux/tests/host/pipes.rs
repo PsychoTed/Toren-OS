@@ -3,7 +3,10 @@
 //! Pipes in memory, for the test hosts.
 
 use std::collections::{BTreeMap, VecDeque};
-use toren_linux::{Counter, CounterState, End, HostError, Pipe, PipeState, Pipes, Source};
+use toren_linux::{
+    Address, Connect, Connection, Counter, CounterState, End, HostError, Listener, ListenerState,
+    Peer, Pipe, PipeState, Pipes, Source,
+};
 
 const CAPACITY: usize = 65536;
 /// Writes of up to this many bytes are not split.
@@ -27,10 +30,21 @@ struct Value {
     holders: u32,
 }
 
+struct Door {
+    address: Address,
+    /// Who listens, and how many may wait.
+    open: Option<(Peer, usize)>,
+    waiting: VecDeque<Connection>,
+    news: u64,
+    changes: u64,
+    holders: u32,
+}
+
 #[derive(Default)]
 pub struct PipeTable {
     pipes: BTreeMap<Pipe, Contents>,
     counters: BTreeMap<Counter, Value>,
+    doors: BTreeMap<Listener, Door>,
     next: Pipe,
 }
 
@@ -67,13 +81,20 @@ impl PipeTable {
                 changes != seen
             }
             Source::CounterChanged(counter, seen) => self.counter(counter).changes != seen,
+            Source::ListenerChanged(listener, seen) => self.listener(listener).changes != seen,
             _ => unreachable!("not a pipe"),
         }
     }
 
+    fn door(&mut self, listener: Listener) -> &mut Door {
+        self.doors
+            .get_mut(&listener)
+            .expect("a listener that is held")
+    }
+
     /// Whether some program still has a pipe.
     pub fn is_empty(&self) -> bool {
-        self.pipes.is_empty() && self.counters.is_empty()
+        self.pipes.is_empty() && self.counters.is_empty() && self.doors.is_empty()
     }
 }
 
@@ -215,6 +236,102 @@ impl Pipes for PipeTable {
         value.holders -= 1;
         if value.holders == 0 {
             self.counters.remove(&counter);
+        }
+    }
+
+    fn bind(&mut self, address: Address) -> Result<Listener, HostError> {
+        if self.doors.values().any(|door| door.address == address) {
+            return Err(HostError::Exists);
+        }
+        self.next += 1;
+        let door = Door {
+            address,
+            open: None,
+            waiting: VecDeque::new(),
+            news: 0,
+            changes: 0,
+            holders: 1,
+        };
+        self.doors.insert(self.next, door);
+        Ok(self.next)
+    }
+
+    fn listen(&mut self, listener: Listener, backlog: u32, peer: Peer) {
+        let door = self.door(listener);
+        door.open = Some((peer, backlog as usize + 1));
+        door.changes += 1;
+    }
+
+    fn stop_listening(&mut self, listener: Listener) {
+        let door = self.door(listener);
+        door.open = None;
+        door.news += 1;
+        door.changes += 1;
+        for lost in std::mem::take(&mut door.waiting) {
+            self.release(lost.receive, End::Read);
+            self.release(lost.send, End::Write);
+        }
+    }
+
+    fn listener(&mut self, listener: Listener) -> ListenerState {
+        match self.doors.get(&listener) {
+            Some(door) => ListenerState {
+                listening: door.open.is_some(),
+                waiting: door.waiting.len(),
+                news: door.news,
+                changes: door.changes,
+            },
+            None => ListenerState {
+                listening: false,
+                waiting: 0,
+                news: u64::MAX,
+                changes: u64::MAX,
+            },
+        }
+    }
+
+    fn connect(&mut self, address: &Address, from: Peer) -> Result<Connect, HostError> {
+        let mut doors = self.doors.iter();
+        let found = doors.find(|(_, door)| door.address == *address);
+        let (listener, door) = found.ok_or(HostError::NotFound)?;
+        let (peer, room) = door.open.clone().ok_or(HostError::NotFound)?;
+        let listener = *listener;
+        if door.waiting.len() >= room {
+            return Ok(Connect::Full(listener, door.changes));
+        }
+        let (there, back) = (self.create()?, self.create()?);
+        let door = self.door(listener);
+        door.news += 1;
+        door.changes += 1;
+        door.waiting.push_back(Connection {
+            receive: there,
+            send: back,
+            peer: from,
+        });
+        Ok(Connect::Done(Connection {
+            receive: back,
+            send: there,
+            peer,
+        }))
+    }
+
+    fn accept(&mut self, listener: Listener) -> Option<Connection> {
+        let door = self.door(listener);
+        let connection = door.waiting.pop_front()?;
+        door.changes += 1;
+        Some(connection)
+    }
+
+    fn hold_listener(&mut self, listener: Listener) {
+        self.door(listener).holders += 1;
+    }
+
+    fn release_listener(&mut self, listener: Listener) {
+        let door = self.door(listener);
+        door.holders -= 1;
+        if door.holders == 0 {
+            self.stop_listening(listener);
+            self.doors.remove(&listener);
         }
     }
 }

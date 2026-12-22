@@ -46,8 +46,7 @@ impl Object {
     pub fn pipe(&self, end: End) -> Option<Pipe> {
         match self {
             Object::Pipe(pipe, own) if *own == end => Some(*pipe),
-            Object::Socket(socket) if end == End::Read => Some(socket.receive),
-            Object::Socket(socket) => Some(socket.send),
+            Object::Socket(socket) => socket.pipe(end),
             _ => None,
         }
     }
@@ -58,10 +57,7 @@ impl Object {
             Object::File(node) => host.files().hold(*node),
             Object::Folder(location) => host.files().hold(location.node()),
             Object::Pipe(pipe, end) => host.pipes().hold(*pipe, *end),
-            Object::Socket(socket) => {
-                host.pipes().hold(socket.receive, End::Read);
-                host.pipes().hold(socket.send, End::Write);
-            }
+            Object::Socket(socket) => socket.hold(host),
             Object::Counter { counter, .. } => host.pipes().hold_counter(*counter),
             Object::Console { .. } | Object::Device(_) | Object::Epoll(_) => {}
         }
@@ -73,10 +69,7 @@ impl Object {
             Object::File(node) => host.files().release(*node),
             Object::Folder(location) => host.files().release(location.node()),
             Object::Pipe(pipe, end) => host.pipes().release(*pipe, *end),
-            Object::Socket(socket) => {
-                host.pipes().release(socket.receive, End::Read);
-                host.pipes().release(socket.send, End::Write);
-            }
+            Object::Socket(socket) => socket.release(host),
             Object::Counter { counter, .. } => host.pipes().release_counter(*counter),
             Object::Console { .. } | Object::Device(_) | Object::Epoll(_) => {}
         }
