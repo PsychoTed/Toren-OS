@@ -47,14 +47,14 @@ fn setup(
 #[cfg(target_os = "none")]
 fn serve(endpoint: libtoren::Endpoint, rights: theme_importer::Rights) -> libtoren::Error {
     use libtoren::{Deadline, Message, OwnedHandle};
-    use toren_settings::import::{Outcome, REPLY_BYTES, is_request};
+    use toren_settings::import::{Answer, MESSAGE_BYTES, Request};
     static mut FILE: [u8; theme_reader::MAX_BYTES] = [0; theme_reader::MAX_BYTES];
     let file = &raw mut FILE;
     // SAFETY: this process has one thread and runs `serve` once.
     let file = unsafe { &mut *file };
     loop {
-        let mut buf = [0; REPLY_BYTES];
-        let (mut token, picked) = {
+        let mut buf = [0; MESSAGE_BYTES];
+        let (mut token, request, picked) = {
             let mut message = match Message::new(&mut buf) {
                 Ok(message) => message,
                 Err(error) => return error,
@@ -63,30 +63,35 @@ fn serve(endpoint: libtoren::Endpoint, rights: theme_importer::Rights) -> libtor
                 Ok(token) => token,
                 Err(error) => return error,
             };
-            let valid = is_request(message.bytes());
+            let request = Request::decode(message.bytes());
             // Owned at once: every capability not used below is closed.
             let mut caps = message.caps().map(OwnedHandle::from_received);
             let first = caps.next();
             let more = caps.fold(false, |_, _| true);
-            (token, first.filter(|_| valid && !more))
+            (token, request.filter(|_| !more), first)
         };
-        if token.capacity() < REPLY_BYTES {
-            // No room for an answer, so do not import silently either.
+        let (Some(request), true) = (request, token.capacity() >= MESSAGE_BYTES) else {
+            // Not a request, or no room for its answer: do nothing silently.
             if let Ok(empty) = Message::new(&mut [0]) {
                 let _ = token.reply(empty);
             }
             continue;
-        }
-        let outcome = match picked {
+        };
+        let answer = match (request, picked) {
             // SAFETY: nothing else in this process maps memory, and `setup`
             // took the image the kernel named `image-theme-reader`.
-            Some(picked) => unsafe {
+            (Request::Import, Some(picked)) => Answer::Import(unsafe {
                 theme_importer::import(toren_fs::FileHandle::from_owned(picked), rights, file)
-            },
-            None => Outcome::Failed,
+            }),
+            (Request::List, None) => Answer::List(theme_importer::installed(rights.settings)),
+            (Request::Try(look), None) => {
+                Answer::Try(theme_importer::try_look(look, rights.settings))
+            }
+            // The file is missing, or none belongs with the request.
+            _ => Answer::failed(request),
         };
-        let mut buf = [0; REPLY_BYTES];
-        if let Ok(reply) = outcome.message(&mut buf) {
+        let mut buf = [0; MESSAGE_BYTES];
+        if let Ok(reply) = answer.message(&mut buf) {
             // A caller that gave up does not stop the worker.
             let _ = token.reply(reply);
         }

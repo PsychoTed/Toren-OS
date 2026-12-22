@@ -116,6 +116,10 @@ pub trait FileAccess: Send + Sync {
     /// Replace the whole contents: afterwards the file has the old or the
     /// new bytes, never a mix.
     fn replace(&self, bytes: &[u8]) -> Result<(), FileError>;
+    /// See [`PickedFile::share`]. A backend without capabilities has none.
+    fn share(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// The one file the user picked. Access ends when the last clone is
@@ -149,6 +153,14 @@ impl PickedFile {
     /// Replace the whole file in one step. The window waits meanwhile.
     pub fn replace(&self, bytes: &[u8]) -> Result<(), FileError> {
         self.access.replace(bytes)
+    }
+
+    /// Another reference to this one file, for a system service that takes
+    /// the file instead of its bytes (theme import). On Toren the raw number
+    /// of a transferable `libtoren` handle, which the caller now owns and
+    /// must send or close. `None` where files are no capabilities.
+    pub fn share(&self) -> Option<u32> {
+        self.access.share()
     }
 }
 
