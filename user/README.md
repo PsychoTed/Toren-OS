@@ -218,6 +218,20 @@ modes, which write only to a disk whose sector 0 carries the test marker.
 cargo test --locked --manifest-path user/Cargo.toml -p ahci-driver
 ```
 
+## Network service
+
+`net-service` ([docs/NETWORK.md](../docs/NETWORK.md)) gives programs addresses, name lookup and ping over the link
+that a network driver offers. The clients' protocol is `net-protocol.rs`, the drivers' is `net-link.rs`, which also
+holds the shared memory ring that both sides use. `src/stack.rs` (smoltcp) has no unsafe code and no system calls;
+the tests run it on the host against a small network of their own:
+
+```text
+cargo test --locked --manifest-path user/Cargo.toml -p net-service
+```
+
+**Not started by the kernel yet**, and no driver offers a link yet. Its deepest call path fits the 16 KiB
+stack; the largest single frame is 1.2 KiB (release build, 2026-12-22).
+
 ## Script runner
 
 `rhai-runner` runs one Rhai script and exits ([ADR-0040](../docs/adr/0040-rhai-script-runner.md)).

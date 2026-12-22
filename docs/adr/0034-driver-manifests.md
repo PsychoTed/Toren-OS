@@ -40,7 +40,8 @@ PR and [ABI.md](../ABI.md). It declares:
   vendor/product) is reserved for USB function drivers served by the USB host driver later.
 - **Requests:** which BARs it maps, DMA pages, interrupt vectors, and whether it needs bus mastering
   at all.
-- **Services:** which endpoints it serves (`block`, `input-source`, later `net`) and which it needs.
+- **Services:** which endpoints it serves (`block`, `input-source`, later `net-link`, a driver's offer of
+  a network link to `net-service`, [NETWORK.md](../NETWORK.md)) and which it needs.
 - **Start:** boot stage (`early` for input and disk before the file service, `normal` otherwise),
   mode arguments, restart policy.
 

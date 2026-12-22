@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! The network service (ADR-0032, docs/NETWORK.md): addresses, names and connections for every
+//! program with the network capability, over whatever network link a driver offers.
+//!
+//! It parses everything that comes from the network, so it is the process without a device:
+//! no DMA, no files, no display.
+
+#![cfg_attr(target_os = "none", no_std)]
+#![cfg_attr(target_os = "none", no_main)]
+
+#[cfg(not(target_os = "none"))]
+fn main() {}
+
+#[cfg(any(test, target_os = "none"))]
+extern crate alloc;
+
+#[cfg(target_os = "none")]
+mod heap;
+#[cfg(any(test, target_os = "none"))]
+#[path = "../../net-link.rs"]
+#[allow(dead_code)] // shared with the drivers
+mod net_link;
+#[cfg(any(test, target_os = "none"))]
+#[path = "../../net-protocol.rs"]
+#[allow(dead_code)] // shared with the clients
+mod protocol;
+#[cfg(target_os = "none")]
+mod server;
+#[cfg(any(test, target_os = "none"))]
+mod stack;
+#[cfg(test)]
+mod tests;
+
+#[cfg(target_os = "none")]
+libtoren::entry!(server::run);

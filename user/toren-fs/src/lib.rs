@@ -183,6 +183,11 @@ impl FileHandle {
         Self(OwnedHandle::from_received(handle))
     }
 
+    /// Take a capability that already has an owner.
+    pub fn from_owned(handle: OwnedHandle) -> Self {
+        Self(handle)
+    }
+
     /// The capability, to pass it on.
     pub fn handle(&self) -> Handle {
         self.0.handle()
@@ -234,6 +239,44 @@ impl FileHandle {
             }
         }
         Ok((done, size))
+    }
+
+    /// The whole file into `buf`, for a reader that does not trust whoever gave it the handle:
+    /// everything ends at `until` (monotonic ns), however slowly the other side answers. Only a
+    /// file, only through a read-only handle. [`FileError::TooLarge`] if it does not fit, and
+    /// [`FileError::Transport`] if its size changes on the way.
+    pub fn read_all(&self, buf: &mut [u8], until: u64) -> Result<usize, FileError> {
+        let mut msg = [0; MAX_MESSAGE];
+        let reply = call_until(self.endpoint(), &mut msg, STAT, &[], until)?;
+        let p = reply.payload(&msg);
+        let (kind, writable, size) = (
+            *p.first().ok_or(FileError::Transport)?,
+            p.get(1),
+            u64_at(p, 2)?,
+        );
+        if Kind::from_byte(kind)? != Kind::File {
+            return Err(FileError::WrongKind);
+        }
+        if writable.is_none_or(|rights| *rights != RIGHT_READ) {
+            return Err(FileError::Denied);
+        }
+        let len = usize::try_from(size)
+            .ok()
+            .filter(|len| *len <= buf.len())
+            .ok_or(FileError::TooLarge)?;
+        let mut done = 0;
+        while done < len {
+            let at = (done as u64).to_le_bytes();
+            let reply = call_until(self.endpoint(), &mut msg, READ_AT, &[&at], until)?;
+            let p = reply.payload(&msg);
+            let data = p.get(8..).ok_or(FileError::Transport)?;
+            if u64_at(p, 0)? != size || data.is_empty() || data.len() > len - done {
+                return Err(FileError::Transport);
+            }
+            buf[done..done + data.len()].copy_from_slice(data);
+            done += data.len();
+        }
+        Ok(len)
     }
 
     /// The whole file.
@@ -583,6 +626,22 @@ fn call(
     op: u32,
     parts: &[&[u8]],
 ) -> Result<Reply, FileError> {
+    call_until(
+        ep,
+        buf,
+        op,
+        parts,
+        clock_get()?.saturating_add(CALL_TIMEOUT_NS),
+    )
+}
+
+fn call_until(
+    ep: Endpoint,
+    buf: &mut [u8; MAX_MESSAGE],
+    op: u32,
+    parts: &[&[u8]],
+    until: u64,
+) -> Result<Reply, FileError> {
     let len: usize = parts.iter().map(|p| p.len()).sum();
     let size = protocol::encode(buf, op, len).map_err(|_| FileError::InvalidName)?;
     let mut at = HEADER_SIZE;
@@ -590,9 +649,7 @@ fn call(
         buf[at..at + p.len()].copy_from_slice(p);
         at += p.len();
     }
-    let deadline = clock_get()?
-        .saturating_add(CALL_TIMEOUT_NS)
-        .min(u64::MAX - 1);
+    let deadline = until.min(u64::MAX - 1);
     let (handle, reply_len) = {
         let mut message = Message::new(buf)?;
         message.set_len(size)?;
