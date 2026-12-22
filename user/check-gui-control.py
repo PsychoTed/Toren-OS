@@ -1171,8 +1171,11 @@ def check_settings(monitor, scenario, screenshots=None):
             def sample(dx, dy):
                 i = ((y + dy) * width + x + dx) * 3
                 return pixels[i:i + 3]
-            if all(sample(dx, dy) == (ink if 0 <= dx < 4 and 0 <= dy < 4 else edge)
-                   for dy in range(-1, 5) for dx in range(-1, 5)):
+            # Whole pixels of the arrow's core and of the outline left of it.
+            # The core's tip is at the hot spot.
+            if (all(sample(1, dy) == ink for dy in range(3, 11))
+                    and all(sample(-1, dy) == edge for dy in range(12))
+                    and sample(0, 1) != edge):
                 break
             if time.monotonic() >= deadline:
                 raise ValueError(f"{name} pointer core or outline missing")
@@ -1338,9 +1341,11 @@ def check_settings(monitor, scenario, screenshots=None):
     print(f"Settings {scenario}: theme {initial} at start"
           + (", day applied live" if scenario != "persisted" else ""))
     if scenario == "save":
-        _, pixels = read_framebuffer(monitor)
-        if pixels[:3] != bytes.fromhex("111827"):
-            raise ValueError(f"Day pointer did not use text_bright: {pixels[:3].hex()}")
+        # A pixel inside the arrow, whose tip is in the screen's corner.
+        width, pixels = read_framebuffer(monitor)
+        core = pixels[(5 * width + 1) * 3:][:3]
+        if core != bytes.fromhex("111827"):
+            raise ValueError(f"Day pointer did not use text_bright: {core.hex()}")
         check_accent("155e75", "day-default")
         type_keys([*"settings", "spc", *"set", "spc", *"accent", "equal"])
         qmp(monitor, "send-key", {
@@ -1656,7 +1661,8 @@ def check_glass(monitor, folder):
         wait_for_frame(monitor, "focused terminal pin", lambda w, h, pixel:
                        pixel(terminal, h - 9) == accent and pixel(terminal - 36, h - 9) != accent)
         capture(theme_name + "-pins")
-    pointer_move(monitor, terminal, height - 20)
+    # Right of the pin's middle: the arrow must not cover the marker.
+    pointer_move(monitor, terminal + 8, height - 20)
     pointer_button(monitor, True)
     capture("dock-press")
     pointer_button(monitor, False)
@@ -1669,7 +1675,7 @@ def check_glass(monitor, folder):
     pointer_button(monitor, True)
     pointer_button(monitor, False)
     wait_for_frame(monitor, "restored pin", lambda w, h, pixel: pixel(terminal, h - 9) == accent)
-    pointer_move(monitor, -terminal, 20 - height)
+    pointer_move(monitor, -terminal - 8, 20 - height)
     command("settings reset desktop.dock.pins")
     wait_for_frame(monitor, "default pin restored", lambda w, h, pixel: pixel(w // 2, h - 9) == accent)
     print("Dock: pin order, focus, minimize, restore and reset passed")

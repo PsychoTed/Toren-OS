@@ -73,6 +73,9 @@ mod power_view;
 mod pointer;
 
 #[cfg(any(target_os = "none", test))]
+mod cursor;
+
+#[cfg(any(target_os = "none", test))]
 mod dialog_guard;
 
 #[cfg(target_os = "none")]
@@ -112,6 +115,7 @@ mod target {
         THEME_READY, endpoint_bit, finish_disconnect, finish_reply, receive_error,
         serve_connections,
     };
+    use super::cursor::Shape;
     use super::display::Display;
     use super::dock::Entry;
     use super::input::{Keyboard, Update, drain_batch};
@@ -278,6 +282,7 @@ mod target {
             let slot = unsafe { &mut *slot };
             Some(slot.insert(Managed {
                 layout,
+                drawn_pointer: None,
                 desktop,
                 titles: [None; 8],
                 pending_titles: [None; 8],
@@ -630,7 +635,6 @@ mod target {
                     let mut shown = pixels.visible;
                     let previous = pixels.managed.as_ref().map(|managed| {
                         (
-                            managed.layout.cursor(),
                             core::array::from_fn(|slot| managed.layout.origin(slot)),
                             managed.layout.focus(),
                             managed.layout.order(),
@@ -1075,9 +1079,9 @@ mod target {
                     }
                     if pointer_changed
                         && !trusted.get()
-                        && let Some((cursor, origins, focus, order)) = previous
+                        && let Some((origins, focus, order)) = previous
                     {
-                        pixels.repaint_pointer_damage(cursor, origins, focus, order)?;
+                        pixels.repaint_pointer_damage(origins, focus, order)?;
                         if let Some((old, new)) = old_components
                             .zip(pixels.managed.as_deref().map(Managed::component_rects))
                             && old != new
@@ -1964,23 +1968,35 @@ mod target {
             }
             let current = self.view.cursor();
             if old != current {
-                if let Some(Point(x, y)) = old {
-                    display.draw_clipped(
-                        Managed::cursor_bounds(display, Point(x, y), 8),
-                        || {
-                            display.fill_rect(
-                                0,
-                                8,
-                                output.width,
-                                output.height - 8,
-                                TRUSTED.background,
-                            )?;
-                            self.buttons(display)
-                        },
-                    )?;
+                // The first eight rows are reserved for the readiness marker.
+                let below_marker = Rect(0, 8, output.width, output.height - 8);
+                let area = |Point(x, y): Point| Shape::Arrow.bounds(x, y).intersect(below_marker);
+                if let Some(rect) = old.and_then(area) {
+                    display.draw_clipped(rect, || {
+                        display.fill_rect(
+                            0,
+                            8,
+                            output.width,
+                            output.height - 8,
+                            TRUSTED.background,
+                        )?;
+                        self.buttons(display)
+                    })?;
                 }
-                if let Some(cursor) = current {
-                    Managed::draw_cursor(display, cursor, None, &TRUSTED, 8)?;
+                if let Some(point) = current
+                    && let Some(rect) = area(point)
+                {
+                    let Point(x, y) = point;
+                    display.draw_clipped(rect, || {
+                        display.pointer(
+                            x,
+                            y,
+                            Shape::Arrow,
+                            TRUSTED.background,
+                            TRUSTED.text_bright,
+                        );
+                        Ok(())
+                    })?;
                 }
             }
             Ok(false)
@@ -2362,6 +2378,8 @@ mod target {
 
     struct Managed {
         layout: Placement,
+        /// The pointer's place and shape on screen.
+        drawn_pointer: Option<(Point, Shape)>,
         desktop: super::desktop::Desktop,
         titles: [Option<Title>; 8],
         pending_titles: [Option<Title>; 8],
@@ -2671,59 +2689,9 @@ mod target {
             Ok(())
         }
 
-        // Include the outline in both old and new damage. Secure attention
-        // reserves the first eight rows for its readiness marker.
-        fn cursor_bounds(display: &Display, Point(x, y): Point, top: u32) -> Rect {
-            let output = display.output();
-            let left = x.saturating_sub(1);
-            let above = y.saturating_sub(1).max(top);
-            Rect(
-                left,
-                above,
-                (x + 5).min(output.width) - left,
-                (y + 5).min(output.height) - above,
-            )
-        }
-
-        fn draw_cursor(
-            display: &Display,
-            cursor: Point,
-            resize: Option<(i32, i32)>,
-            colours: &toren_settings::Palette,
-            top: u32,
-        ) -> Result<(), Error> {
-            let Point(x, y) = cursor;
-            let bounds = Self::cursor_bounds(display, cursor, top);
-            // Paint all outlines first so adjacent diagonal strokes keep their cores.
-            for (pad, ink) in [(1, colours.background), (0, colours.text_bright)] {
-                let stroke = |dx: u32, dy: u32, w: u32, h: u32| {
-                    let left = x + dx;
-                    let above = y + dy;
-                    let l = left.saturating_sub(pad);
-                    let t = above.saturating_sub(pad);
-                    let rect = Rect(l, t, left + w + pad - l, above + h + pad - t);
-                    if let Some(Rect(x, y, w, h)) = bounds.intersect(rect) {
-                        display.fill_rect(x, y, w, h, ink)?;
-                    }
-                    Ok::<(), Error>(())
-                };
-                match resize {
-                    Some((_, 0)) => stroke(0, 0, 4, 1)?,
-                    Some((0, _)) => stroke(0, 0, 1, 4)?,
-                    Some((horizontal, vertical)) => {
-                        for row in 0..4 {
-                            stroke(
-                                if horizontal == vertical { row } else { 3 - row },
-                                row,
-                                1,
-                                1,
-                            )?;
-                        }
-                    }
-                    None => stroke(0, 0, 4, 4)?,
-                }
-            }
-            Ok(())
+        fn pointer(&self) -> (Point, Shape) {
+            let shape = Shape::new(self.layout.resize_cursor());
+            (self.layout.cursor(), shape)
         }
     }
 
@@ -2746,7 +2714,6 @@ mod target {
     impl NativePixels<'_> {
         fn repaint_pointer_damage(
             &mut self,
-            cursor: Point,
             origins: [Option<Point>; 8],
             focus: Option<usize>,
             order: [usize; 8],
@@ -2758,7 +2725,6 @@ mod target {
                 core::array::from_fn(|slot| managed.layout.origin(slot));
             let extents: [Point; 8] = core::array::from_fn(|slot| managed.layout.extent(slot));
             let bars: [u32; 8] = core::array::from_fn(|slot| managed.layout.title_height(slot));
-            let new_cursor = managed.layout.cursor();
             let new_focus = managed.layout.focus();
             let raised = (order != managed.layout.order())
                 .then_some(new_focus)
@@ -2781,10 +2747,7 @@ mod target {
                     }
                 }
             }
-            for point in [cursor, new_cursor] {
-                self.repaint_managed(Managed::cursor_bounds(&self.displays[0], point, 0))?;
-            }
-            Ok(())
+            self.sync_pointer()
         }
 
         // F7 in a dedicated timing image only. Keep serial output outside
@@ -2850,7 +2813,30 @@ mod target {
             report("done", u64::from(full), 0);
             Ok(())
         }
+
+        /// Repaint where the pointer was and where it is now, if it moved or
+        /// changed shape: a window that opens, closes or changes size under a
+        /// still pointer can also change its shape.
+        fn sync_pointer(&mut self) -> Result<(), Error> {
+            let Some(managed) = self.managed.as_mut() else {
+                return Ok(());
+            };
+            let new = managed.pointer();
+            let old = managed.drawn_pointer.replace(new);
+            if old != Some(new) {
+                for (Point(x, y), shape) in old.into_iter().chain([new]) {
+                    self.compose_managed(shape.bounds(x, y))?;
+                }
+            }
+            Ok(())
+        }
+
         fn repaint_managed(&mut self, damage: Rect) -> Result<(), Error> {
+            self.compose_managed(damage)?;
+            self.sync_pointer()
+        }
+
+        fn compose_managed(&mut self, damage: Rect) -> Result<(), Error> {
             let (Some(display), Some(managed)) = (self.displays.first(), self.managed.as_mut())
             else {
                 return Ok(());
@@ -3121,13 +3107,10 @@ mod target {
                 if let Some(panel) = managed.trial.as_ref() {
                     draw_trial(display, panel)?;
                 }
-                Managed::draw_cursor(
-                    display,
-                    managed.layout.cursor(),
-                    managed.layout.resize_cursor(),
-                    &palette(),
-                    0,
-                )
+                let (Point(x, y), shape) = managed.pointer();
+                let colours = palette();
+                display.pointer(x, y, shape, colours.background, colours.text_bright);
+                Ok(())
             })
         }
 

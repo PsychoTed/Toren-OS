@@ -386,26 +386,65 @@ impl Display {
                 Ink::Lining => lining,
                 Ink::Border(255) => border,
                 Ink::Border(alpha) | Ink::Shadow(alpha) => {
-                    let old = self.staged(x, y);
                     let target = if matches!(ink, Ink::Shadow(_)) {
-                        0
+                        [0; 4]
                     } else {
-                        u32::from_le_bytes(border)
+                        border
                     };
-                    let a = u32::from(alpha);
-                    let mut mixed = 0;
-                    for (shift, bits) in self.channels {
-                        let mask = (1u32 << bits) - 1;
-                        let channel = |v: u32| (v >> shift) & mask;
-                        mixed |=
-                            ((channel(old) * (255 - a) + channel(target) * a + 127) / 255) << shift;
-                    }
-                    mixed.to_le_bytes()
+                    self.mix(self.staged(x, y), target, alpha)
                 }
             };
             self.write_pixel(x, y, &pixel);
         });
         Ok(())
+    }
+
+    /// `target` over `old`, both encoded, with coverage `alpha`.
+    #[cfg(target_os = "none")]
+    fn mix(&self, old: u32, target: [u8; 4], alpha: u8) -> [u8; 4] {
+        let target = u32::from_le_bytes(target);
+        let a = u32::from(alpha);
+        let mut mixed = 0;
+        for (shift, bits) in self.channels {
+            let mask = (1u32 << bits) - 1;
+            let channel = |v: u32| (v >> shift) & mask;
+            mixed |= ((channel(old) * (255 - a) + channel(target) * a + 127) / 255) << shift;
+        }
+        mixed.to_le_bytes()
+    }
+
+    /// Draw the pointer with its hot spot at the logical point (`x`, `y`).
+    /// The outline blends with the composed desktop below it. The secure
+    /// attention view draws straight to scanout, which is never read back:
+    /// there the outline's outer edge is hard.
+    #[cfg(target_os = "none")]
+    pub fn pointer(
+        &self,
+        x: u32,
+        y: u32,
+        shape: crate::cursor::Shape,
+        edge: [u8; 3],
+        core: [u8; 3],
+    ) {
+        let Some(clip) = self.clipped(Rect(0, 0, self.output.width, self.output.height)) else {
+            return;
+        };
+        let (edge, core) = (self.encode_rgb(edge), self.encode_rgb(core));
+        let tip = (scale::physical(x), scale::physical(y));
+        shape.paint(tip, clip, scale::percent(), |x, y, outline, inside| {
+            let below = if outline == 255 {
+                edge
+            } else if self.staging.get() {
+                self.mix(self.staged(x, y), edge, outline)
+            } else if outline >= 128 {
+                edge
+            } else {
+                return;
+            };
+            let pixel = self.mix(u32::from_le_bytes(below), core, inside);
+            self.write_pixel(x, y, &pixel);
+        });
+        self.flush_if_unclipped();
     }
 
     fn staged(&self, x: u32, y: u32) -> u32 {
