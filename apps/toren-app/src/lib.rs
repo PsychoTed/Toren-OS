@@ -122,6 +122,17 @@
 //! }
 //! ```
 //!
+//! # Files the user picks
+//!
+//! An app never opens a path. It returns
+//! [`Task::OpenFile`](toren_gui::app::Task::OpenFile) or
+//! [`Task::SaveFile`](toren_gui::app::Task::SaveFile) from `update`, the
+//! powerbox shows its dialog, and
+//! [`App::file_picked`](toren_gui::app::App::file_picked) brings that one
+//! file. `app.conf` needs the grant `files` (`files-rw` to change a file
+//! that was opened). Files the app keeps for itself need neither: see
+//! [`data`].
+//!
 //! # The heap
 //!
 //! This crate is the app's global allocator: private pages, 16 MiB
@@ -143,7 +154,11 @@
 #[cfg(target_os = "none")]
 pub mod data;
 #[cfg(target_os = "none")]
+mod files;
+#[cfg(target_os = "none")]
 mod heap;
+#[cfg(any(target_os = "none", test))]
+mod picks;
 #[cfg(target_os = "none")]
 #[path = "../../../user/gui-control-pixels.rs"]
 mod pixels;

@@ -320,6 +320,10 @@ pub mod paging {
         pub fn swap_borrowed_readonly(&mut self, _virt: u64, _phys: u64) -> Option<u64> {
             None
         }
+        pub fn owned(&self, _virt: u64) -> bool {
+            false
+        }
+        pub fn remove_write(&mut self, _virt: u64) {}
         pub fn table_pages(&self) -> u64 {
             0
         }

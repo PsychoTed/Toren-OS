@@ -109,6 +109,8 @@ of the shipped kernel (when decided: 380 KiB with self-tests, 272 KiB without).
   owned physical blocks, the sleep timing contract, the kernel stacks and kernel threads).
   `aslr` starts `elftest` and `hello` eight times each and requires a new address for code, stack,
   startup page and mapping window every time (DOS-228), and checks the extreme random values.
+  `user_relro` checks `mem_read_only` and that a program that writes to its relocated tables is
+  stopped by a page fault (DOS-234).
   `user_fpu` runs more programs than CPUs with every x87 and SSE register full, checks that each keeps its own
   through system calls, preemption and moves between CPUs, and that new processes and threads find only the
   initial values (DOS-233). QEMU's TCG never raises #XM, so that part is only tested under KVM and on hardware.

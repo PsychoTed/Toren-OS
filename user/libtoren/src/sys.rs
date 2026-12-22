@@ -133,7 +133,8 @@ pub fn panic_exit(info: &core::panic::PanicInfo<'_>) -> ! {
 /// that is each entry of the `DT_RELA` (7) table, `DT_RELASZ` (8) bytes long.
 /// The linker emits only `R_X86_64_RELATIVE` (8) for these programs
 /// (user/check-elf.py); anything else ends the program with an invalid
-/// instruction.
+/// instruction. The relocated tables (`PT_GNU_RELRO`) are then read-only for the
+/// rest of the program's life (DOS-234).
 ///
 /// The first call in `_start`, before any Rust code: a Rust function may read
 /// a pointer that is not valid yet, so this is assembly. Keeps `rdi` (the
@@ -177,6 +178,39 @@ pub unsafe extern "C" fn relocate() {
         "5:",
         "ud2",
         "4:",
+        // The relocated tables are done. Make them read-only: find
+        // PT_GNU_RELRO (0x6474e552) among the e_phnum (+56) program headers
+        // (56 bytes each, from e_phoff, +32) ...
+        "mov r8, [rdx + 32]",
+        "add r8, rdx",
+        "movzx ecx, word ptr [rdx + 56]",
+        "6:",
+        "test ecx, ecx",
+        "jz 5b",
+        "cmp dword ptr [r8], 0x6474e552",
+        "je 7f",
+        "add r8, 56",
+        "dec ecx",
+        "jmp 6b",
+        "7:",
+        // ... and give its pages to mem_read_only (48).
+        "push rdi",
+        "mov rdi, [r8 + 16]",
+        "mov rsi, [r8 + 40]",
+        "add rsi, rdi",
+        "and rdi, -4096",
+        "and rsi, -4096",
+        "sub rsi, rdi",
+        "add rdi, rdx",
+        "xor edx, edx",
+        "xor r10d, r10d",
+        "xor r8d, r8d",
+        "xor r9d, r9d",
+        "mov eax, 48",
+        "syscall",
+        "pop rdi",
+        "test rax, rax",
+        "jnz 5b",
         "ret",
     )
 }

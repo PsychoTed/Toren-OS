@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! The app's file dialog on the window session (ADR-0037 section 2): what
+//! to send for a [`WantedPick`], and which of the answers count. Nothing
+//! reaches the app before the pick ended well, with exactly one file.
+
+extern crate alloc;
+
+use alloc::string::String;
+use toren_gui::app::{PickError, WantedPick};
+use toren_gui_proto::pick::{MAX_FILTER_LABEL_BYTES, valid_filter, valid_name};
+use toren_gui_proto::{CompositorEvent, ObjectKind, PickEnd, PickRequest, PickTexts, Rejection};
+
+/// The request and its extension list, or `None` for an app's bad filter.
+pub(crate) fn request(wanted: &WantedPick) -> Option<(PickRequest, String)> {
+    let extensions = wanted.extensions.join(" ");
+    // A label without extensions (or the other way round) is no filter.
+    if !valid_filter(&extensions) || wanted.label.is_empty() != extensions.is_empty() {
+        return None;
+    }
+    let request = if wanted.save {
+        PickRequest::save_file()
+    } else {
+        PickRequest::open_file(wanted.write, false)
+    };
+    Some((request, extensions))
+}
+
+/// The texts to send. A name no file can have is left out, and a
+/// translated label that is too long is cut, rather than failing the pick.
+pub(crate) fn texts<'a>(wanted: &'a WantedPick, extensions: &'a str) -> PickTexts<'a> {
+    let mut end = wanted.label.len().min(MAX_FILTER_LABEL_BYTES);
+    while !wanted.label.is_char_boundary(end) {
+        end -= 1;
+    }
+    PickTexts {
+        name: if wanted.save && valid_name(&wanted.name) {
+            &wanted.name
+        } else {
+            ""
+        },
+        label: &wanted.label[..end],
+        filter: extensions,
+    }
+}
+
+/// The compositor's answer to the request: the pick's serial.
+pub(crate) fn answer(event: CompositorEvent) -> Result<u64, PickError> {
+    Err(match event {
+        CompositorEvent::PickStarted { serial } => return Ok(serial),
+        CompositorEvent::Rejected(Rejection::NotAllowed) => PickError::NotAllowed,
+        CompositorEvent::Rejected(Rejection::PickerBusy) => PickError::Busy,
+        CompositorEvent::Rejected(Rejection::Unavailable) => PickError::Unavailable,
+        _ => PickError::Failed,
+    })
+}
+
+struct Open<H> {
+    serial: u64,
+    file: Option<(String, H)>,
+    /// A folder or a second file came: the pick fails, whatever follows.
+    broken: bool,
+}
+
+/// The one pick a window may have open. `H` closes its file when dropped.
+pub(crate) struct Picks<H>(Option<Open<H>>);
+
+impl<H> Picks<H> {
+    pub fn new() -> Self {
+        Self(None)
+    }
+
+    pub fn started(&mut self, serial: u64) {
+        self.0 = Some(Open {
+            serial,
+            file: None,
+            broken: false,
+        });
+    }
+
+    /// `FileChosen`: kept until the pick ends, or closed here.
+    pub fn chosen(&mut self, serial: u64, kind: ObjectKind, name: String, file: H) {
+        if let Some(open) = self.0.as_mut().filter(|open| open.serial == serial) {
+            if kind == ObjectKind::File && open.file.is_none() && !open.broken {
+                open.file = Some((name, file));
+            } else {
+                open.broken = true;
+                open.file = None;
+            }
+        }
+    }
+
+    /// `PickEnded`: what the app hears, or `None` for some other pick.
+    pub fn ended(&mut self, serial: u64, end: PickEnd) -> Option<Result<(String, H), PickError>> {
+        let open = self.0.take_if(|open| open.serial == serial)?;
+        Some(match end {
+            PickEnd::Done => open.file.ok_or(PickError::Failed),
+            PickEnd::Cancelled => Err(PickError::Cancelled),
+            PickEnd::NotAllowed => Err(PickError::NotAllowed),
+            PickEnd::Unavailable => Err(PickError::Unavailable),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::rc::Rc;
+
+    fn wanted(save: bool) -> WantedPick {
+        WantedPick {
+            save,
+            write: save,
+            name: String::from("mine.conf"),
+            label: String::from("Themes"),
+            extensions: &["conf", "toml"],
+        }
+    }
+
+    #[test]
+    fn requests_are_always_valid_on_the_wire() {
+        for save in [false, true] {
+            for name in ["", "mine.conf", "../x", ".", &"n".repeat(256)] {
+                for label in ["Themes", &"å".repeat(40)] {
+                    let mut w = wanted(save);
+                    w.name = String::from(name);
+                    w.label = String::from(label);
+                    let (request, extensions) = request(&w).unwrap();
+                    let texts = texts(&w, &extensions);
+                    assert!(request.valid(&texts), "{w:?}");
+                    assert_eq!((request.write, request.multiple), (save, false));
+                    assert_eq!(texts.filter, "conf toml");
+                    assert_eq!(texts.name == "mine.conf", save && name == "mine.conf");
+                }
+            }
+        }
+        let mut plain = wanted(false);
+        (plain.label, plain.extensions) = (String::new(), &[]);
+        let (request_, extensions) = request(&plain).unwrap();
+        assert!(request_.valid(&texts(&plain, &extensions)));
+        for bad in [&["CONF"][..], &[".conf"], &["", ""], &[]] {
+            let mut w = wanted(false);
+            w.extensions = bad;
+            assert!(request(&w).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_arrives_only_when_its_own_pick_ends_well() {
+        let file = Rc::new(());
+        let mut picks = Picks::new();
+        picks.started(7);
+        picks.chosen(7, ObjectKind::File, String::from("a"), file.clone());
+        assert!(picks.ended(6, PickEnd::Done).is_none());
+        let (name, _) = picks.ended(7, PickEnd::Done).unwrap().unwrap();
+        assert_eq!(name, "a");
+        assert!(picks.ended(7, PickEnd::Done).is_none());
+    }
+
+    #[test]
+    fn every_other_ending_closes_the_file() {
+        let file = Rc::new(());
+        let name = || String::from("a");
+        for (end, error) in [
+            (PickEnd::Cancelled, PickError::Cancelled),
+            (PickEnd::NotAllowed, PickError::NotAllowed),
+            (PickEnd::Unavailable, PickError::Unavailable),
+        ] {
+            let mut picks = Picks::new();
+            picks.started(1);
+            picks.chosen(1, ObjectKind::File, name(), file.clone());
+            assert_eq!(picks.ended(1, end), Some(Err(error)));
+            assert_eq!(Rc::strong_count(&file), 1);
+        }
+        // No file, a folder, two files, and a file after a folder.
+        for kinds in [
+            &[][..],
+            &[ObjectKind::Folder],
+            &[ObjectKind::File, ObjectKind::File],
+            &[ObjectKind::Folder, ObjectKind::File],
+        ] {
+            let mut picks = Picks::new();
+            picks.started(1);
+            for kind in kinds {
+                picks.chosen(1, *kind, name(), file.clone());
+            }
+            assert_eq!(picks.ended(1, PickEnd::Done), Some(Err(PickError::Failed)));
+            assert_eq!(Rc::strong_count(&file), 1);
+        }
+        // Another pick's file, a file without a pick, a lost connection.
+        let mut picks = Picks::new();
+        picks.chosen(1, ObjectKind::File, name(), file.clone());
+        picks.started(2);
+        picks.chosen(1, ObjectKind::File, name(), file.clone());
+        assert_eq!(Rc::strong_count(&file), 1);
+        picks.chosen(2, ObjectKind::File, name(), file.clone());
+        drop(picks);
+        assert_eq!(Rc::strong_count(&file), 1);
+    }
+
+    #[test]
+    fn refusals_are_told_apart() {
+        let rejected = |why| answer(CompositorEvent::Rejected(why));
+        assert_eq!(answer(CompositorEvent::PickStarted { serial: 3 }), Ok(3));
+        assert_eq!(rejected(Rejection::NotAllowed), Err(PickError::NotAllowed));
+        assert_eq!(rejected(Rejection::PickerBusy), Err(PickError::Busy));
+        assert_eq!(
+            rejected(Rejection::Unavailable),
+            Err(PickError::Unavailable)
+        );
+        assert_eq!(rejected(Rejection::NoEvent), Err(PickError::Failed));
+    }
+}
