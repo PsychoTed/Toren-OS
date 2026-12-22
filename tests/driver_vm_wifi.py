@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""The shell's `wifi` joins an imitated Wi-Fi network through Linux in the driver VM (docs/DRIVER_VM.md).
+
+    driver_vm_wifi.py <QEMU monitor socket> <serial log>
+
+The guest has the access point `toren-test` itself (tools/driver-vm/try-ap), with nothing behind it. The monitor gets
+the keys. Exit status 0 if all is well; QEMU is stopped at the end in either case.
+"""
+import re
+import socket
+import sys
+import time
+from pathlib import Path
+
+KEYS = {" ": "spc", "-": "minus"}
+
+
+def main():
+    monitor, log = sys.argv[1], Path(sys.argv[2])
+
+    def text():
+        data = log.read_bytes() if log.exists() else b""
+        return re.sub(rb"\x1b\[[0-9;]*m", b"", data).replace(b"\r", b"")
+
+    def wait_for(what, start, seconds):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if re.search(what, text()[start:]):
+                return
+            time.sleep(0.05)
+        raise TimeoutError(f"no {what} after {seconds} s; the output so far:\n{text()[start:].decode(errors='replace')}")
+
+    wait_for(rb"toren:/> ", 0, 120)
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(3)
+        connection.connect(monitor)
+
+        def send(line):
+            for key in [KEYS.get(key, key) for key in line] + ["ret"]:
+                connection.sendall(f"sendkey {key} 40\n".encode())
+                time.sleep(0.12)
+
+        def join(name, password, answer):
+            start = len(text())
+            send(f"wifi {name}")
+            wait_for(rb"\nPassword[^\n]*: $", start, 10)
+            send(password)
+            wait_for(rb"\nPassword[^\n]*: " + rb"\*" * len(password) + rb"\n", start, 10)
+            wait_for(rb"\n" + answer + rb"\n", start, 60)
+            print(f"{name}: the answer matched {answer!r}")
+
+        try:
+            wait_for(rb"AP-ENABLED", 0, 180)
+            join("toren-test", "short", b"A name has at most [^\n]*")
+            join("no-such-network", "correct horse", b"No such network in reach")
+            join("toren-test", "wrong horse", b"Wrong password")
+            start = len(text())
+            join("toren-test", "correct horse", b"Connected")
+            # The card is Toren's now. Nobody gives out addresses in that network.
+            wait_for(rb"net-service: asking for an address", start, 30)
+            start = len(text())
+            send("net")
+            wait_for(rb"\nConnected, waiting for an address\n", start, 10)
+            start = len(text())
+            send("wifi --leave")
+            send("wifi")
+            wait_for(rb"\nNo Wi-Fi network chosen", start, 10)
+            if b"horse" in log.read_bytes():
+                raise AssertionError("a password is in the log")
+            print("left; no password in the log")
+        finally:
+            connection.sendall(b"quit\n")
+            # QEMU drops what it has not read when the connection closes.
+            time.sleep(0.5)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
