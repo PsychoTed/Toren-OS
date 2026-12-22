@@ -1112,8 +1112,11 @@ pub fn test_page_table_isolation() -> bool {
         found.sort_unstable();
         expected.sort_unstable();
         let nx = paging::user_half_nx(space.root());
-        crate::test::line(format_args!("isolation pcid={} pages={} expected={} nx={nx}", isolation::pcid(), found.len(), expected.len()));
-        ok &= found == expected && nx;
+        // Only on failure: a line here would break up `selftest --json`.
+        if found != expected || !nx {
+            crate::test::line(format_args!("isolation pcid={} pages={} expected={} nx={nx}", isolation::pcid(), found.len(), expected.len()));
+            ok = false;
+        }
     }
     // SAFETY: symbols from the global_asm above.
     let code = unsafe { bytes(&toren_ut_kprobe_start, &toren_ut_kprobe_end) };
