@@ -16,6 +16,13 @@ pub const DOWN: u32 = BASE + 7;
 pub const LEFT: u32 = BASE + 8;
 pub const RIGHT: u32 = BASE + 9;
 pub const CTRL_D: u32 = BASE + 10;
+pub const ESCAPE: u32 = BASE + 11;
+pub const HOME: u32 = BASE + 12;
+pub const END: u32 = BASE + 13;
+pub const INSERT: u32 = BASE + 14;
+pub const DELETE: u32 = BASE + 15;
+/// Ctrl with another letter: this plus 1 for A to 26 for Z.
+pub const CTRL: u32 = BASE + 0x100;
 
 /// What a key press means to the terminal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +56,9 @@ impl Keys {
                 Key::Character('c') => Some(Action::Key(CTRL_C)),
                 Key::Character('d') => Some(Action::Key(CTRL_D)),
                 Key::Character('l') => Some(Action::Key(CTRL_L)),
+                Key::Character(c @ 'a'..='z') => {
+                    Some(Action::Key(CTRL + c as u32 - 'a' as u32 + 1))
+                }
                 _ => None,
             };
         }
@@ -60,6 +70,11 @@ impl Keys {
             Key::Named(Named::ArrowDown) => Some(Action::Key(DOWN)),
             Key::Named(Named::ArrowLeft) => Some(Action::Key(LEFT)),
             Key::Named(Named::ArrowRight) => Some(Action::Key(RIGHT)),
+            Key::Named(Named::Escape) => Some(Action::Key(ESCAPE)),
+            Key::Named(Named::Home) => Some(Action::Key(HOME)),
+            Key::Named(Named::End) => Some(Action::Key(END)),
+            Key::Named(Named::Insert) => Some(Action::Key(INSERT)),
+            Key::Named(Named::Delete) => Some(Action::Key(DELETE)),
             Key::Named(Named::PageUp) => Some(Action::PageUp),
             Key::Named(Named::PageDown) => Some(Action::PageDown),
             _ => event.text.map(|c| Action::Key(c as u32)),
@@ -86,8 +101,12 @@ mod tests {
         assert_eq!(k.key(0x2e, true), Some(Action::Key(CTRL_C)));
         assert_eq!(k.key(0x20, true), Some(Action::Key(CTRL_D)));
         assert_eq!(k.key(0x26, true), Some(Action::Key(CTRL_L)));
-        assert_eq!(k.key(0x23, true), None);
+        assert_eq!(k.key(0x1e, true), Some(Action::Key(CTRL + 1)));
+        assert_eq!(k.key(0x2c, true), Some(Action::Key(CTRL + 26)));
+        assert_eq!(k.key(0x02, true), None);
         k.key(0, false);
+        assert_eq!(k.key(0x01, true), Some(Action::Key(ESCAPE)));
+        assert_eq!(k.key(0x153, true), Some(Action::Key(DELETE)));
         assert_eq!(k.key(0x23, true), Some(Action::Key('h' as u32)));
     }
 

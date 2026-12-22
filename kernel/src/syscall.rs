@@ -12,7 +12,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 49;
+pub const ABI_MINOR: u64 = 52;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -83,6 +83,8 @@ pub const SYS_LAUNCH: u64 = 43;
 /// A terminal window's side of a pseudo-console (ABI 0.33,
 /// `crate::terminal::sys_host`).
 pub const SYS_CONSOLE_HOST: u64 = 44;
+/// How many characters fit on the console (ABI 0.52).
+pub const SYS_CONSOLE_SIZE: u64 = 54;
 /// A device's firmware-described interrupt line (ABI 0.36, x86-64).
 pub const SYS_IRQ_LINE: u64 = 45;
 /// Endpoint badges (ABI 0.39, ADR-0037): mint a badged send capability,
@@ -190,6 +192,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         SYS_CONSOLE_WRITE => crate::terminal::sys_write(args[0], args[1], args[2]),
         SYS_INFO => crate::sysinfo::sys_call(args),
         SYS_LAUNCH => crate::launcher::sys_call(args),
+        SYS_CONSOLE_SIZE => crate::terminal::sys_size(args[0]),
         SYS_CONSOLE_HOST => crate::terminal::sys_host(args[0], args[1], args[2], args[3]),
         SYS_CAP_BADGE => cap_badge(args),
         SYS_IPC_BADGE => ipc_badge(args),

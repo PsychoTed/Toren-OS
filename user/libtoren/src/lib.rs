@@ -477,6 +477,14 @@ pub mod keys {
     pub const RIGHT: u32 = BASE + 9;
     /// The end of the input (ABI 0.49).
     pub const CTRL_D: u32 = BASE + 10;
+    // The rest since ABI 0.52.
+    pub const ESCAPE: u32 = BASE + 11;
+    pub const HOME: u32 = BASE + 12;
+    pub const END: u32 = BASE + 13;
+    pub const INSERT: u32 = BASE + 14;
+    pub const DELETE: u32 = BASE + 15;
+    /// Ctrl with another letter: this plus 1 for A to 26 for Z.
+    pub const CTRL: u32 = BASE + 0x100;
 }
 
 /// Take up to 32 console keys without blocking (`console` capability with
@@ -576,6 +584,20 @@ pub fn console_host_output(handle: Handle, buf: &mut [u8]) -> Result<usize, Erro
         .ok()
         .filter(|&n| n <= len)
         .ok_or(Error::InvalidArgument)
+}
+
+/// Tell how many characters fit in the window, at least 1 each way (ABI 0.52).
+pub fn console_host_size(handle: Handle, columns: u16, rows: u16) -> Result<(), Error> {
+    let args = [handle.raw().into(), 4, columns.into(), rows.into(), 0, 0];
+    call(44, args).map(|_| ())
+}
+
+/// Columns and rows of the console (`console` capability with `WRITE`, ABI 0.52). `None` if its
+/// window has not told yet.
+pub fn console_size(handle: Handle) -> Result<Option<(u16, u16)>, Error> {
+    let size = call(54, [handle.raw().into(), 0, 0, 0, 0, 0])?;
+    let part = |n: u64| u16::try_from(n).ok().filter(|n| *n != 0);
+    Ok(part(size >> 32).zip(part(size & 0xFFFF_FFFF)))
 }
 
 /// Raise `bits` when the shell writes or has ended; `None` removes the

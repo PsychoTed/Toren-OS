@@ -555,6 +555,15 @@ impl Shell {
                     keys::DOWN => out!(self, "Down"),
                     keys::LEFT => out!(self, "Left"),
                     keys::RIGHT => out!(self, "Right"),
+                    keys::ESCAPE => out!(self, "Esc"),
+                    keys::HOME => out!(self, "Home"),
+                    keys::END => out!(self, "End"),
+                    keys::INSERT => out!(self, "Insert"),
+                    keys::DELETE => out!(self, "Delete"),
+                    k if (1..=26).contains(&k.wrapping_sub(keys::CTRL)) => {
+                        let letter = char::from(b'@' + (k - keys::CTRL) as u8);
+                        out!(self, "Ctrl+{letter}");
+                    }
                     k => match char::from_u32(k) {
                         Some(c) => out!(self, "'{c}' U+{k:04X}"),
                         None => out!(self, "{k:#x}"),

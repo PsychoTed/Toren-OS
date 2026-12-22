@@ -228,6 +228,10 @@ pub fn decode_event(extended: bool, code: u8) -> Option<Key> {
             0x35 => Some(Key::Char('/')), // keypad /
             0x49 => Some(Key::PageUp),
             0x51 => Some(Key::PageDown),
+            0x47 => Some(Key::Home),
+            0x4F => Some(Key::End),
+            0x52 => Some(Key::Insert),
+            0x53 => Some(Key::Delete),
             // Ctrl+Pause (Break) in set 1, and Pause from a USB keyboard.
             0x46 => Some(Key::Freeze),
             _ => None,
@@ -238,6 +242,7 @@ pub fn decode_event(extended: bool, code: u8) -> Option<Key> {
             CAPS.fetch_xor(true, Ordering::Relaxed);
             return None;
         }
+        0x01 => return Some(Key::Escape),
         0x1C => return Some(Key::Enter),
         0x0E => return Some(Key::Backspace),
         0x0F => return Some(Key::Tab),
@@ -266,6 +271,7 @@ pub fn decode_event(extended: bool, code: u8) -> Option<Key> {
             'c' => Some(Key::CtrlC),
             'd' => Some(Key::CtrlD),
             'l' => Some(Key::CtrlL),
+            c @ 'a'..='z' => Some(Key::Ctrl(c)),
             _ => None,
         };
     }
@@ -280,8 +286,7 @@ pub fn decode_event(extended: bool, code: u8) -> Option<Key> {
 
 /// Keypad 7 8 9 4 5 6 1 2 3 0 . (set-1 0x47..=0x53 without `0xE0`): digits
 /// with Num Lock on, else the navigation key printed on them (as
-/// `gui/keymap`). Home, End, Insert and Delete have no console key yet, the
-/// same as their own keys.
+/// `gui/keymap`).
 fn keypad(code: u8) -> Option<Key> {
     const DIGITS: &[u8; 13] = b"789-456+1230.";
     let index = usize::from(code - 0x47);
@@ -293,12 +298,16 @@ fn keypad(code: u8) -> Option<Key> {
         return Some(Key::Char(c));
     }
     match code {
+        0x47 => Some(Key::Home),
         0x48 => Some(Key::Up),
         0x49 => Some(Key::PageUp),
         0x4B => Some(Key::Left),
         0x4D => Some(Key::Right),
         0x50 => Some(Key::Down),
+        0x4F => Some(Key::End),
         0x51 => Some(Key::PageDown),
+        0x52 => Some(Key::Insert),
+        0x53 => Some(Key::Delete),
         _ => None,
     }
 }

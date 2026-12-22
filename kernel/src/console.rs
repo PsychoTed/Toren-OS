@@ -1108,6 +1108,11 @@ pub fn test_scrollback() -> bool {
         check("pause_no_ctrl", crate::arch::decode_key(0x1E) == Some(Key::Char('a')) && crate::arch::decode_key(0x9E).is_none());
         let ctrl_d = [0x1D, 0x20, 0xA0, 0x9D].map(crate::arch::decode_key);
         check("decode_ctrl_d", ctrl_d == [None, Some(Key::CtrlD), None, None]);
+        let ctrl_a = [0x1D, 0x1E, 0x9E, 0x9D].map(crate::arch::decode_key);
+        check("decode_ctrl_a", ctrl_a == [None, Some(Key::Ctrl('a')), None, None]);
+        let named = [(true, 0x47), (true, 0x4F), (true, 0x52), (true, 0x53), (false, 1)];
+        let named = named.map(|(extended, code)| crate::arch::decode_key_event(extended, code));
+        check("decode_named", named == [Key::Home, Key::End, Key::Insert, Key::Delete, Key::Escape].map(Some));
         let page_up = [EXTENDED | 0x49, EXTENDED | 0x49 | KEY_RELEASE];
         let freeze = [0x46, 0x46 | KEY_RELEASE];
         check("page_up_used", push_keys(&page_up) && poll_console().is_none());
@@ -1118,7 +1123,7 @@ pub fn test_scrollback() -> bool {
         let dec = |code| crate::arch::decode_key_event(false, code);
         crate::arch::set_num_lock(false);
         check("keypad_nav", [dec(0x49), dec(0x51), dec(0x48), dec(0x50), dec(0x4B), dec(0x4D), dec(0x47), dec(0x4C)]
-            == [Some(Key::PageUp), Some(Key::PageDown), Some(Key::Up), Some(Key::Down), Some(Key::Left), Some(Key::Right), None, None]);
+            == [Some(Key::PageUp), Some(Key::PageDown), Some(Key::Up), Some(Key::Down), Some(Key::Left), Some(Key::Right), Some(Key::Home), None]);
         check("keypad_page_up_used", push_keys(&[0x49, 0x49 | KEY_RELEASE]) && poll_console().is_none());
         check("num_lock_toggle", dec(0x45).is_none() && dec(0x45 | 0x80).is_none() && crate::arch::num_lock());
         let decimal = if crate::arch::keymap() == crate::arch::Keymap::Se { ',' } else { '.' };
