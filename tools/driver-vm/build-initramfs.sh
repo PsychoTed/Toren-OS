@@ -1,7 +1,9 @@
 #!/bin/sh
-# build-initramfs.sh OUT.cpio.gz: the init program as the only file, same bytes every time.
+# build-initramfs.sh OUT.cpio.gz [PROGRAM...]: the init program and the given ones, same bytes every
+# time. For Wi-Fi: the `wpa_supplicant` that build-login.sh makes.
 set -eu
 out=$(realpath "$1")
+shift
 here=$(cd "$(dirname "$0")" && pwd)
 target=${CARGO_TARGET_DIR:-$here/init/target}
 RUSTFLAGS="--remap-path-prefix=$here=. --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=cargo" \
@@ -9,6 +11,7 @@ RUSTFLAGS="--remap-path-prefix=$here=. --remap-path-prefix=${CARGO_HOME:-$HOME/.
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 install -m 755 "$target/x86_64-unknown-linux-musl/release/driver-vm-init" "$root/init"
+for program in "$@"; do install -m 755 "$program" "$root/"; done
 mkdir -m 755 "$root/dev"
 # A console before /dev is mounted, or the first lines go nowhere.
 mknod -m 600 "$root/dev/console" c 5 1

@@ -789,21 +789,11 @@ fn trace<A: App>(ui: &Ui<A>, state: &mut State) {
         line.push(']');
     }
     if line != state.traced {
-        let _ = libtoren::debug_write(state.program);
-        let _ = libtoren::debug_write(": semantics");
-        // The kernel takes at most 4096 bytes per write (DEBUG_WRITE_MAX)
-        // and drops a longer one whole: a board with many regions needs
-        // several writes.
-        let mut rest = line.as_str();
-        while !rest.is_empty() {
-            let mut cut = rest.len().min(4096);
-            while !rest.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            let _ = libtoren::debug_write(&rest[..cut]);
-            rest = &rest[cut..];
-        }
-        let _ = libtoren::debug_write("\n");
+        // One write per line: in pieces, another process's output could land
+        // inside the line and hide it from the tests. (`debug_write` still
+        // splits a line over the kernel's 4096-byte limit.)
+        let whole = alloc::format!("{}: semantics{line}\n", state.program);
+        let _ = libtoren::debug_write(&whole);
         state.traced = line;
     }
 }

@@ -20,16 +20,29 @@ tools/driver-vm/build-kernel.sh $W/linux $W/wifi wifi-usb
 tools/driver-vm/try-usb.sh $W/wifi/arch/x86/boot/bzImage $W/initramfs.gz
 ```
 
+Joining an imitated Wi-Fi network, with WPA3 and WPA2, right and wrong passwords:
+
+```sh
+tools/driver-vm/build-login.sh $W/login
+tools/driver-vm/build-kernel.sh $W/linux $W/ap reference wifi-usb try-ap
+tools/driver-vm/try-wifi.sh $W/ap/arch/x86/boot/bzImage $W/login   # as root
+```
+
+The login program goes into an initial RAM disk as `build-initramfs.sh OUT $W/login/wpa_supplicant`.
+
 Needs `gcc`, `make`, `flex`, `bison`, `bc`, `cpio`, the libelf headers, QEMU and the Rust target
-`x86_64-unknown-linux-musl`. The kernel takes one to two minutes on four cores.
+`x86_64-unknown-linux-musl`. The login program also needs `pkg-config` and the headers and static libraries of
+`libnl-3`, `libnl-genl-3` and OpenSSL. The kernel takes one to two minutes on four cores.
 
 | File | |
 |---|---|
 | `base.config` | What every guest has. No IP, no loadable modules |
 | `reference.config` | PCI and the card QEMU imitates, only for `try.sh` |
 | `wifi-usb.config` | Wi-Fi drivers for USB devices and the port that Toren forwards them to |
-| `init/` | Passes frames between the network card and Toren, and plugs in a forwarded USB device |
+| `init/` | Passes frames between the network card and Toren, plugs in a forwarded USB device and joins the Wi-Fi network that Toren names |
 | `usb-card.py` | An imitated USB network adapter that answers forwarded transfers, for `try-usb.sh` |
+| `try-ap/`, `try-ap.config` | The imitated access point, only for `try-wifi.sh` |
+| `wifi-join.py` | Asks the guest to join a network, for `try-wifi.sh` |
 | `peer/` | Toren's side in `try.sh`: the protocol code of `user/net-service` on the host |
 
 `build-kernel.sh` stops if Kconfig dropped an option that a fragment asks for.

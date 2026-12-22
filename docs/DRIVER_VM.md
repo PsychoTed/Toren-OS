@@ -19,7 +19,7 @@ on one virtual CPU, on Intel and AMD. A Linux guest needs these things that it d
 | Guest runs as an ordinary thread next to everything else, on a machine with several CPUs | kernel | The test requires exactly one CPU online |
 | VM and virtual CPU as capabilities, exits handed to user mode | kernel, ABI | Only an in-kernel test may create a guest |
 | A virtual machine monitor: loads Linux, answers exits, virtual console and network card | user mode | Nothing |
-| A guest image | `tools/driver-vm` | Kernel and init program build and run in QEMU. No firmware and no Wi-Fi login yet |
+| A guest image | `tools/driver-vm` | Kernel, init program and Wi-Fi login build and run in QEMU. No firmware yet |
 | Handing over a USB device | `xhci-driver`, VMM | The guest's side works (`try-usb.sh`), nothing in Toren |
 | IOMMU: DMA and interrupt remapping, function reset | kernel | Tables are found (DMAR, IVRS), nothing is enforced |
 
@@ -101,8 +101,14 @@ repository.
 * **No IP in the guest.** Linux is built without TCP/IP: it only passes whole Ethernet frames between the
   card and Toren, which uses the card's hardware address as its own. That removes a large part of what
   could be attacked, and the guest has no address on the network.
-* **User space:** one program of ours, plus the Wi-Fi login program (`iwd` or `wpa_supplicant`, chosen at step
-  6). No shell, no package manager, no disk.
+* **User space:** one program of ours, plus the Wi-Fi login program. No shell, no package manager, no disk.
+* **Wi-Fi login:** `wpa_supplicant` 2.11, because it needs neither D-Bus nor the kernel's own cryptography, as
+  `iwd` does. Toren sends a network's name and password over a `virtio` port and hears back: joined, wrong
+  password, or not found. WPA3 is used where the network has it, otherwise WPA2; WEP and TKIP are refused.
+  Login messages (EAPOL) stay in the guest. **Tried on 2026-12-22** (`try-wifi.sh`) against an access point
+  imitated by Linux: both kinds of login, right and wrong passwords, then an address and 20 ping answers for Toren's
+  network code. Not tried: a real Wi-Fi card, an open network, company logins (802.1X, not supported). A list of
+  networks to choose from is still missing (step 7).
 * **USB devices** arrive through `vhci-hcd`, over a local socket and a `virtio` console port, so it works without
   IP. **Tried on 2026-12-22** (`try-usb.sh`): an imitated USB network adapter outside the guest, which plays
   the part of `xhci-driver`, is found by Linux's own driver, and Toren's network code gets an address and 20 ping
@@ -119,8 +125,9 @@ Measured on 2026-12-22:
 |---|---|
 | Kernel with eight USB network drivers | 2.2 MB |
 | RAM disk with the init program | 0.2 MB |
+| Wi-Fi login program, compressed | 2.4 MB, most of it unused parts of OpenSSL; can probably shrink |
 | Firmware those drivers can ask for, compressed | 1.9 MiB, without the Atheros file (not found in the maker's package) and the radio rules table |
-| **Guest for Wi-Fi on USB** | **about 4.5 MB** |
+| **Guest for Wi-Fi on USB** | **about 7 MB** |
 | Firmware for *all* Wi-Fi cards, whole Ubuntu packages | 195 MiB (Intel 97, Qualcomm 47, MediaTek 27, Broadcom 11, Marvell 7, Realtek 7) |
 
 So the first step costs the ISO almost nothing. The large number belongs to PCIe cards (step 8), and even
@@ -135,6 +142,9 @@ without hardware virtualization. How it is on real hardware is not measured.
 * **Linux and the GPL:** the guest is a separate program (ADR-0022 section 7), but whoever hands out the
   binary must also hand out its source. Each release therefore publishes, next to the ISO, the exact kernel
   source, our configuration, our patches if any and the build script. That is a duty for every published ISO.
+* **The login program:** `wpa_supplicant` is BSD, OpenSSL is Apache-2.0. `libnl` and the C library are LGPL and
+  linked in statically, so a release must also let others link the program again with their own version of
+  them; publishing the source and the build script is meant to cover that, to be settled before the first release.
 * **Firmware:** the terms that `linux-firmware` carries for Intel, Realtek and Marvell allow passing on the
   unmodified file with its notice and forbid reverse engineering. Intel and Realtek limit their *patent*
   license to use with an operating system under an OSI-approved license, which Linux and Toren are.
