@@ -130,7 +130,6 @@ fn serve(clients: Endpoint, drivers: Endpoint) -> Result<(), Error> {
     drivers.bind(Some((wake, DRIVERS)))?;
     let mut link: Option<Attached> = None;
     let mut waiting: [Option<ReplyToken>; REQUESTS] = [const { None }; REQUESTS];
-    let _ = debug_write("net-service: ready\n");
     let mut said = np::Status::default();
     loop {
         let mut again = false;

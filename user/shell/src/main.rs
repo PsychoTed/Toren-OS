@@ -42,6 +42,10 @@ mod json;
 #[cfg(any(test, target_os = "none"))]
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod line;
+#[cfg(target_os = "none")]
+#[path = "../../net-protocol.rs"]
+#[allow(dead_code)] // the service's side
+mod net_protocol;
 #[cfg(any(test, target_os = "none"))]
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod text;
@@ -61,6 +65,7 @@ mod target {
     mod info;
     mod launch;
     mod linux;
+    mod net;
     #[cfg(feature = "test-theme-reader")]
     mod reader_test;
     mod settings;
@@ -273,6 +278,18 @@ mod target {
             run: Shell::hwinfo,
         },
         Command {
+            names: &["net"],
+            usage: Usage::None,
+            help: Msg::HelpNet,
+            run: Shell::net,
+        },
+        Command {
+            names: &["ping"],
+            usage: Usage::Arg(Msg::ArgHost),
+            help: Msg::HelpPing,
+            run: Shell::ping,
+        },
+        Command {
             names: &["run", "start"],
             usage: Usage::Arg(Msg::ArgProgram),
             help: Msg::HelpRun,
@@ -464,6 +481,8 @@ mod target {
         system_info: Option<Handle>,
         launcher: Option<Handle>,
         settings: Option<Handle>,
+        /// The network capability (`net`, `ping`).
+        net: Option<Handle>,
         info_buf: Option<info::Buffer>,
         tfs_client: Option<(Handle, u64)>,
         /// The disk's read-only endpoint and the `fsread` image (`foreign`).
@@ -557,6 +576,7 @@ mod target {
             system_info: startup.capability("system-info"),
             launcher: startup.capability("launcher"),
             settings: startup.capability("settings"),
+            net: startup.capability("net"),
             info_buf: info::buffer(),
             tfs_client,
             foreign: startup.capability("block-ro"),

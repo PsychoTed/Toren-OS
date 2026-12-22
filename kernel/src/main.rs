@@ -32,6 +32,7 @@ mod json;
 mod launcher;
 mod limine;
 mod mm;
+mod net;
 mod panic;
 mod power;
 mod process;
@@ -196,6 +197,9 @@ extern "C" fn kmain2() -> ! {
             user_shell::unlock_disk();
         }
         Err(e) => crate::println!("Boot: no file service ({:?})", e),
+    }
+    if !fs::install_boot() {
+        net::start();
     }
     // Firmware AML runs only in its own process; it reports, answers the I2C touchpad
     // drivers started with it, and exits (ADR-0035, issue #334).
