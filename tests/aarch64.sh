@@ -50,11 +50,12 @@ rm -rf "$OUT" && mkdir -p "$OUT"
 # The self-tests on the kernel: every failure is a known one, and every known one still fails.
 check_selftests() {
     local log=$1 total failed known
-    total=$(awk '$1 == "total" { print $2 }' "$KNOWN")
+    # Every test reported. (That none disappears is checked on x86_64, tests/selftests.txt.)
+    total=$(grep -cE '^TEST: selftest [a-z0-9_]+ (pass|fail) ms=' "$log")
     grep -qE "^TEST: result (pass|fail) passed=[0-9]+ total=$total\$" "$log" ||
-        { echo "the number of self-tests is not $total"; return 1; }
+        { echo "not every self-test reported a result ($total did)"; return 1; }
     failed=$(sed -nE 's/^TEST: selftest ([a-z0-9_]+) fail ms=.*/\1/p' "$log" | sort)
-    known=$(awk '!/^#/ && NF && $1 != "total" { print $1 }' "$KNOWN" | sort)
+    known=$(awk '!/^#/ && NF { print $1 }' "$KNOWN" | sort)
     diff <(echo "$known") <(echo "$failed") > "$log.diff" && return 0
     sed -nE 's/^< (.+)/passes now, remove it from the list: \1/p; s/^> (.+)/fails: \1/p' "$log.diff"
     return 1

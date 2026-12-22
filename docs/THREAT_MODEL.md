@@ -31,7 +31,7 @@ claim that it never happens (principle 7).
 | PKfail, 2024 | Many manufacturers shipped firmware with test keys ("DO NOT TRUST") as Secure Boot root. | Secure Boot is never better than the manufacturer's key management. |
 | CosmicStrand, MoonBounce, 2022 | Rootkits in the motherboard's SPI flash that survive reinstallation and disk replacement. | An OS cannot protect firmware that is already hijacked. Measured boot can sometimes *detect* it. |
 | xz-utils, 2024 (CVE-2024-3094) | Backdoor planted over several years by a "helpful" contributor. | Few dependencies, reproducible builds, `cargo vet`/`cargo audit`, review of contributions. |
-| Spectre/Meltdown, 2018– | The CPU leaks data between processes. | Partially outside our control. Known mitigations and microcode. |
+| Spectre/Meltdown, 2018– | The CPU leaks data between processes. | Partially outside our control. Microcode and known mitigations; page table isolation against Meltdown is missing ([DOS-247](https://github.com/PsychoTed/Toren-OS/issues/756)). |
 | Thunderbolt DMA (Thunderspy, etc.) | Physical device reads memory via DMA. | IOMMU on from the start, no DMA before the driver has been granted permission. |
 | Ransomware | Encrypts or deletes data and backups. | Protected snapshots (D4) and external backup. |
 | Indexers and previews | File parsers that open all files automatically are a classic attack surface. | Parsers run sandboxed, with capability only to the file they parse. |

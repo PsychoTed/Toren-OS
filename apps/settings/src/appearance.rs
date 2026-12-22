@@ -138,7 +138,7 @@ impl<L: Fn() -> Option<Values>, W: Worker> Page<L, W> {
         }
     }
 
-    fn themes(&self) -> Vec<Element<Msg>> {
+    fn themes(&self) -> Vec<Element<'_, Msg>> {
         let theme = |text, look| button(text).on_press(Msg::Try(look));
         let bundled = [
             (ids::THEME_NIGHT, Theme::Night),
@@ -268,7 +268,7 @@ impl<L: Fn() -> Option<Values>, W: Worker> App for Page<L, W> {
         Some(Msg::Picked(result))
     }
 
-    fn view(&self) -> Element<Msg> {
+    fn view(&self) -> Element<'_, Msg> {
         // Role colours follow the theme live, so the samples always show it.
         let samples = [
             (ids::SAMPLE_TEXT, Role::Text),

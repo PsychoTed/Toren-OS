@@ -160,8 +160,7 @@ jobs:
       - name: Tools
         uses: ./.github/actions/apt-packages
         with:
-          # seabios holds the ROM file of the test machine's screen (ramfb).
-          packages: qemu-system-arm qemu-efi-aarch64 seabios mtools
+          packages: qemu-system-arm qemu-efi-aarch64 mtools
       - name: Rust (per rust-toolchain.toml)
         run: rustup show
       - name: Build both kernels and run the test cases

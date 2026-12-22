@@ -9,8 +9,8 @@ snapshots, quotas, BLAKE3 checksums, block encryption and key slots, tested with
 (TESTING.md). Parts of this document are still target state (see "Build order" and "Open questions").
 **TFS is developed as a separate library** (own crate, `no\_std` + `alloc`, with a `std` mode) and is
 tested on Linux first. In Toren OS it runs in the user-mode `tfs-server` (0.5), on a RAM pool or a GPT
-partition through the storage drivers ([STORAGE\_DRIVERS.md](STORAGE_DRIVERS.md)); the running system
-does not encrypt yet (0.6, [ROADMAP.md](ROADMAP.md)). Then millions of operations, corrupted blocks, full disks and
+partition through the storage drivers ([STORAGE\_DRIVERS.md](STORAGE_DRIVERS.md)). Disks installed as
+encrypted are encrypted there too. Then millions of operations, corrupted blocks, full disks and
 power losses can be simulated without simultaneously debugging the kernel itself, and TFS can become useful as its own
 open-source project. Cryptography is stated in [CRYPTO.md](CRYPTO.md).
 

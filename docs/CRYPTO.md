@@ -1,9 +1,9 @@
 # Cryptography
 
-Status: decision and design. Implemented so far only in the TFS library (`tfs/`): block encryption with
+Status: decision and design. Built and used by the installer and the file service: block encryption with
 AES-256-GCM-SIV, BLAKE3 checksums, key slots with Argon2id, the master key and the 24-word recovery key
-([TFS.md](TFS.md)). The running system does not encrypt yet (0.6), and nothing of the signing, boot or
-update parts is built. The disk format that uses this is stated in [TFS.md](TFS.md),
+([TFS.md](TFS.md), [INSTALLER.md](INSTALLER.md)). Nothing of the signing, boot, update or network parts
+is built, so no post-quantum algorithm (SLH-DSA, ML-DSA, ML-KEM) is in the code yet. The disk format that uses this is stated in [TFS.md](TFS.md),
 the boot chain in [BOOT.md](BOOT.md). The decision on algorithms has its own ADR:
 [ADR-0009](adr/0009-post-quantum-cryptography.md).
 

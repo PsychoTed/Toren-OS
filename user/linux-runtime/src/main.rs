@@ -5,8 +5,9 @@
 //! The launcher (`linux` in the shell) starts it from a file that it bundles with `../linux-image`,
 //! with the personality for Linux and the capabilities `program` (that same file), `input`
 //! (a page with what the user types, `linux_image::input`), `wake` (raised when there is more; the
-//! runtime raises it too, to wake its own thread that waits for it) and
-//! `files` (the folder that is the program's `/`, `files.rs`). The arguments are four numbers: where in
+//! runtime raises it too, to wake its own thread that waits for it),
+//! `console` (to write to, also with the cursor moved) and `files` (the folder that is the program's `/`,
+//! `files.rs`). The arguments are four numbers: where in
 //! memory the program's code is, where its own file starts in the bundle, how long that is, and the
 //! folder's object number. Then come the program's name and its arguments.
 //!

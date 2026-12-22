@@ -926,14 +926,18 @@ library keeps its contract with the host and forgets no open file. Another retur
 with random stack contents, and a third lets threads wait, wake, move, signal and end each other in random
 order and compares who continues with a simple model of the queues.
 
-The QEMU case `linux-programs` runs five of the same programs on Toren: `tests/run.sh` compiles `hello` (static and
+The QEMU case `linux-programs` runs some of the same programs on Toren: `tests/run.sh` compiles `hello` (static and
 position independent) and `edges` with musl and adds them to the image as boot modules, and
 `tests/linux_programs.py` types `linux <program>` and requires the same output and exit status as when the
 program runs on the host. `hello` also runs from a file that Toren first copies from a FAT
 partition, `disk` saves files that a second run and the shell read back, `threads` does all but its children and
 the signal to a thread that computes, and `lines` reads lines typed to it, in two threads, and
-once more until Ctrl+D.
+once more until Ctrl+D. `terminal` asks for the terminal's settings and changes them: a hidden word, and then each
+key at once. On the host it runs on a pseudoterminal, with the same keys.
 It needs the Rust target `x86_64-unknown-linux-musl`.
+
+The QEMU case `usb-net` boots Toren with a USB network adapter on a network inside QEMU. `tests/usb_net.py` waits for the
+address, pings the router, unplugs the adapter, plugs it in again and pings once more.
 
 ## Unsafe audit (K5)
 

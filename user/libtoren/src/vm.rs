@@ -40,7 +40,7 @@ pub enum Exit {
         width: usize,
         value: u64,
     },
-    /// [`Vm::call_back`] was called.
+    /// [`Caller::call_back`] was called.
     CalledBack,
     Shutdown,
     /// It cannot go on. An address if an access to it is why.
@@ -136,8 +136,19 @@ impl Vm {
         .map(|_| ())
     }
 
-    /// Make [`run`](Self::run) return, now or at the next call. From any thread.
-    pub fn call_back(&self) -> Result<(), Error> {
-        invoke(53, [self.0.handle().raw().into(), 0, 0, 0, 0, 0]).map(|_| ())
+    /// For the threads that do not run the guest.
+    pub fn caller(&self) -> Caller {
+        Caller(self.0.handle())
+    }
+}
+
+/// Makes [`Vm::run`] return. Of no effect once the `Vm` is dropped.
+#[derive(Clone, Copy)]
+pub struct Caller(pub Handle);
+
+impl Caller {
+    /// Make [`Vm::run`] return, now or at the next call. From any thread.
+    pub fn call_back(self) -> Result<(), Error> {
+        invoke(53, [self.0.raw().into(), 0, 0, 0, 0, 0]).map(|_| ())
     }
 }

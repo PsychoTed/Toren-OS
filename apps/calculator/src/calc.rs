@@ -224,7 +224,7 @@ impl App for Calculator {
         Task::None
     }
 
-    fn view(&self) -> Element<Msg> {
+    fn view(&self) -> Element<'_, Msg> {
         let display = match self.display() {
             Ok(number) => Text::decimal(number),
             Err(Fault::DivideByZero) => Text::id(ids::ERROR_DIVIDE_BY_ZERO),

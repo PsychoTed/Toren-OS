@@ -6,8 +6,8 @@
 //!
 //! `net` is the network capability: whoever may send on it can ask for the
 //! status, look up names and ping ([`client_grant`]; only the shell today).
-//! `net-link` is for network drivers, which offer a link through it. No driver
-//! exists yet, so nobody gets a sender.
+//! `net-link` is for network drivers, which offer a link through it
+//! ([`driver_grant`]; only the USB driver today).
 //!
 //! The service has no device, no files and no display. A crashed one is
 //! started again on the same endpoints, at most [`MAX_RESTARTS`] times per
@@ -21,7 +21,7 @@ use crate::programs::{Grant, StartError, Target};
 use crate::sync::Mutex;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const SERVER: &str = "net-service";
 /// The clients' endpoint, by its name in the startup blocks.
@@ -29,6 +29,11 @@ const CAP: &str = "net";
 /// The network drivers' endpoint.
 const LINK_CAP: &str = "net-link";
 const MAX_RESTARTS: u32 = 3;
+/// A driver sends its shared memory and its notification along.
+const DRIVER_RIGHTS: u32 = rights::SEND | rights::GRANT;
+/// The badge of the next driver: the service keeps one's link apart from
+/// another's.
+static NEXT_DRIVER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 struct Endpoints {
@@ -41,6 +46,9 @@ struct Service {
     /// Holds `send`, the sender the clients' are derived from.
     holder: &'static Table,
     send: u32,
+    drivers: TryArc<Endpoint>,
+    /// `SEND | GRANT | RECEIVE` in `holder`: what badged senders are made from.
+    drivers_root: u32,
 }
 
 static SERVICE: Mutex<Option<Service>> = Mutex::new(None);
@@ -68,12 +76,16 @@ fn create(module: &'static Module) -> Result<Service, StartError> {
     let send = holder
         .insert_root(Object::Endpoint(endpoints.clients.clone()), rights::SEND, 0)
         .map_err(|_| StartError::NoMemory)?;
-    let clients = endpoints.clients.clone();
+    // Only the holder of `RECEIVE` can name a sender. Nobody receives with it.
+    let drivers_root = holder
+        .insert_root(Object::Endpoint(endpoints.drivers.clone()), DRIVER_RIGHTS | rights::RECEIVE, 0)
+        .map_err(|_| StartError::NoMemory)?;
+    let (clients, drivers) = (endpoints.clients.clone(), endpoints.drivers.clone());
     let server = launch(module, &endpoints)?;
     crate::sched::spawn("net-restart", move || watch(module, &endpoints, server))
         .map_err(|error| StartError::Spawn(crate::process::SpawnError::Thread(error)))?;
     // Lives as long as the kernel, like the settings service's.
-    Ok(Service { clients, holder: Box::leak(Box::new(holder)), send })
+    Ok(Service { clients, holder: Box::leak(Box::new(holder)), send, drivers, drivers_root })
 }
 
 fn launch(module: &'static Module, endpoints: &Endpoints) -> Result<Arc<Process>, StartError> {
@@ -118,6 +130,27 @@ pub fn client_grant() -> Option<Grant<'static>> {
         object: Object::Endpoint(service.clients.clone()),
         rights: rights::SEND,
         under: Some((service.holder, service.send)),
+        flags: 0,
+    })
+}
+
+/// For a driver of a device that can be a network adapter: it may offer a
+/// link. Starts the service if nobody has; `None` when there is none, as on
+/// the install boot.
+pub fn driver_grant() -> Option<Grant<'static>> {
+    if crate::fs::install_boot() {
+        return None;
+    }
+    start();
+    let guard = SERVICE.lock();
+    let service = guard.as_ref()?;
+    let badge = NEXT_DRIVER.fetch_add(1, Ordering::Relaxed);
+    let send = service.holder.mint_badge(service.drivers_root, DRIVER_RIGHTS, 0, badge).ok()?;
+    Some(Grant {
+        name: LINK_CAP,
+        object: Object::Endpoint(service.drivers.clone()),
+        rights: DRIVER_RIGHTS,
+        under: Some((service.holder, send)),
         flags: 0,
     })
 }

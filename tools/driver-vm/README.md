@@ -37,7 +37,7 @@ tools/driver-vm/try-wifi.sh $W/ap/arch/x86/boot/bzImage $W/login   # as root
 
 The login program goes into an initial RAM disk as `build-initramfs.sh OUT $W/login/wpa_supplicant`.
 
-Needs `gcc`, `make`, `flex`, `bison`, `bc`, `cpio`, the libelf headers, QEMU and the Rust target
+Needs `gcc`, `make`, `flex`, `bison`, `bc`, `cpio`, the headers of libelf and OpenSSL, QEMU and the Rust target
 `x86_64-unknown-linux-musl`. The login program also needs `pkg-config` and the headers and static libraries of
 `libnl-3`, `libnl-genl-3` and OpenSSL. The kernel takes one to two minutes on four cores.
 

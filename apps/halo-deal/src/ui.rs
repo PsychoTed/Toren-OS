@@ -174,7 +174,7 @@ impl Table {
         self.held = None
     }
 }
-fn control(id: MsgId, k: char) -> Element<Msg> {
+fn control<'a>(id: MsgId, k: char) -> Element<'a, Msg> {
     button(Text::id(id)).on_press(Msg::Key(k)).fill()
 }
 impl App for Table {
@@ -267,7 +267,7 @@ impl App for Table {
         }
         Task::None
     }
-    fn view(&self) -> Element<Msg> {
+    fn view(&self) -> Element<'_, Msg> {
         if self.help {
             return column(vec![
                 label(self.title()).size(TextSize::Title),
@@ -423,7 +423,7 @@ fn card(mut b: Canvas<Msg>, x: f32, y: f32, c: Card, down: bool, selected: bool)
     glyph(b, s, x + 44., y + 62., 17.)
 }
 impl Table {
-    fn board(&self) -> Element<Msg> {
+    fn board(&self) -> Element<'_, Msg> {
         let mut b = canvas(700., 458.)
             .name(self.title())
             .background(Surface)

@@ -162,7 +162,7 @@ fn main() {
     show!("unknown fcntl", FCNTL, 50, 9999, 0);
     show!("close the copy", CLOSE, 50);
     show!("close it again", CLOSE, 50);
-    show!("window size of a pipe", IOCTL, 1, 0x5413, buf_at);
+    show!("window size", IOCTL, 1, 0x5413, buf_at);
     show!("window size of a closed file", IOCTL, 99, 0x5413, buf_at);
     show!("fstat to a bad address", FSTAT, 1, bad);
     show!("fstat a closed file", FSTAT, 99, buf_at);

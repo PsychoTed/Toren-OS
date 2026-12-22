@@ -4,6 +4,7 @@
 //! rebuilds by widget identity.
 
 use super::canvas::Canvas;
+use super::list::List;
 use super::text::Text;
 use super::theme::Role;
 use alloc::boxed::Box;
@@ -72,21 +73,25 @@ pub enum SemanticRole {
     Cell,
     /// A picture.
     Image,
+    /// A scrolling list ([`list`](super::list())); its rows in view follow it.
+    List,
+    /// One row of a list.
+    ListItem,
 }
 
 #[derive(Debug)]
-pub(crate) struct Container<M> {
-    pub children: Vec<Element<M>>,
+pub(crate) struct Container<'a, M> {
+    pub children: Vec<Element<'a, M>>,
     pub spacing: u32,
 }
 
 #[derive(Debug)]
-pub(crate) enum Kind<M> {
-    Column(Container<M>),
-    Row(Container<M>),
+pub(crate) enum Kind<'a, M> {
+    Column(Container<'a, M>),
+    Row(Container<'a, M>),
     Grid {
         columns: u32,
-        inner: Container<M>,
+        inner: Container<'a, M>,
     },
     Label {
         text: Text,
@@ -101,22 +106,27 @@ pub(crate) enum Kind<M> {
         checked: Option<bool>,
     },
     Canvas(Box<Canvas<M>>),
+    List(Box<List<'a, M>>),
 }
 
-/// One node of a view.
+/// One node of a view. It may borrow from the app's state (`'a`): a
+/// [`list`](super::list()) builds its rows from it. A helper that borrows
+/// nothing returns `Element<'a, M>` for any `'a` (`fn bar<'a>() ->
+/// Element<'a, Msg>`), so its result fits beside elements that do.
 #[derive(Debug)]
-pub struct Element<M> {
-    pub(crate) kind: Kind<M>,
+pub struct Element<'a, M> {
+    pub(crate) kind: Kind<'a, M>,
     pub(crate) id: Option<&'static str>,
     pub(crate) length: Length,
     pub(crate) padding: u32,
     pub(crate) align: Align,
     pub(crate) size: TextSize,
     pub(crate) color: Role,
+    pub(crate) truncate: bool,
 }
 
-impl<M> Element<M> {
-    fn new(kind: Kind<M>, length: Length) -> Self {
+impl<'a, M> Element<'a, M> {
+    fn new(kind: Kind<'a, M>, length: Length) -> Self {
         Self {
             kind,
             id: None,
@@ -125,6 +135,7 @@ impl<M> Element<M> {
             align: Align::default(),
             size: TextSize::default(),
             color: Role::Text,
+            truncate: false,
         }
     }
 
@@ -164,6 +175,14 @@ impl<M> Element<M> {
     /// The text colour role of a label.
     pub fn color(mut self, role: Role) -> Self {
         self.color = role;
+        self
+    }
+
+    /// Keep the text on one line, ending in "…" where it does not fit
+    /// (it wraps otherwise). For names and paths, whose length the app does
+    /// not know. The semantic tree has the whole text.
+    pub fn truncate(mut self) -> Self {
+        self.truncate = true;
         self
     }
 
@@ -221,7 +240,7 @@ impl<M> Element<M> {
 }
 
 /// Children stacked top to bottom, each as wide as the column.
-pub fn column<M>(children: Vec<Element<M>>) -> Element<M> {
+pub fn column<'a, M>(children: Vec<Element<'a, M>>) -> Element<'a, M> {
     Element::new(
         Kind::Column(Container {
             children,
@@ -231,8 +250,9 @@ pub fn column<M>(children: Vec<Element<M>>) -> Element<M> {
     )
 }
 
-/// Children side by side, sharing the width equally.
-pub fn row<M>(children: Vec<Element<M>>) -> Element<M> {
+/// Children side by side. A child with [`Length::Fixed`] is that wide; the
+/// others share the rest equally.
+pub fn row<'a, M>(children: Vec<Element<'a, M>>) -> Element<'a, M> {
     Element::new(
         Kind::Row(Container {
             children,
@@ -243,7 +263,7 @@ pub fn row<M>(children: Vec<Element<M>>) -> Element<M> {
 }
 
 /// Children in equal cells, `columns` per row, filling the space given.
-pub fn grid<M>(columns: u32, children: Vec<Element<M>>) -> Element<M> {
+pub fn grid<'a, M>(columns: u32, children: Vec<Element<'a, M>>) -> Element<'a, M> {
     Element::new(
         Kind::Grid {
             columns: columns.max(1),
@@ -256,7 +276,7 @@ pub fn grid<M>(columns: u32, children: Vec<Element<M>>) -> Element<M> {
     )
 }
 
-impl<M> From<Canvas<M>> for Element<M> {
+impl<M> From<Canvas<M>> for Element<'_, M> {
     /// A canvas as an element: it fills the room it gets (like a grid);
     /// give it an [`id`](Element::id) so [`Task::Focus`](super::Task::Focus)
     /// can move focus to it.
@@ -265,7 +285,14 @@ impl<M> From<Canvas<M>> for Element<M> {
     }
 }
 
-pub fn label<M>(text: Text) -> Element<M> {
+impl<'a, M> From<List<'a, M>> for Element<'a, M> {
+    /// A list as an element: it fills the room it gets.
+    fn from(list: List<'a, M>) -> Self {
+        Element::new(Kind::List(Box::new(list)), Length::Fill)
+    }
+}
+
+pub fn label<'a, M>(text: Text) -> Element<'a, M> {
     Element::new(
         Kind::Label {
             text,
@@ -275,7 +302,7 @@ pub fn label<M>(text: Text) -> Element<M> {
     )
 }
 
-pub fn button<M>(text: Text) -> Element<M> {
+pub fn button<'a, M>(text: Text) -> Element<'a, M> {
     let mut element = Element::new(
         Kind::Button {
             text,
@@ -295,7 +322,7 @@ pub fn button<M>(text: Text) -> Element<M> {
 /// box with its state. Give it the message that flips the option with
 /// [`on_press`](Element::on_press) (a click, or Enter or Space while
 /// focused); the app keeps the state and passes it back in `checked`.
-pub fn checkbox<M>(text: Text, checked: bool) -> Element<M> {
+pub fn checkbox<'a, M>(text: Text, checked: bool) -> Element<'a, M> {
     let mut element = button(text);
     if let Kind::Button { checked: c, .. } = &mut element.kind {
         *c = Some(checked);

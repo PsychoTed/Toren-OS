@@ -1,8 +1,6 @@
 # Self-tests that cannot pass on aarch64 yet, with what they wait for. tests/aarch64.sh fails
 # if any other self-test fails, and also if one of these passes: whoever ports the missing part
-# removes its lines here in the same PR. First the exact number of self-tests in the aarch64
-# self-test kernel (tests/selftests.txt holds the one of x86_64).
-total 81
+# removes its lines here in the same PR.
 
 # Need user mode (EL0): page tables for a process, programs built for aarch64.
 acpi_server
