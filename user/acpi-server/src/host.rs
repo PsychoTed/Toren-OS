@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Host-side corpus tool: parse `acpidump` text output and run the scan on it.
 
-use crate::handler::{DENIED, MISSED, NoHardware, Policy};
+use crate::handler::{DENIED, Kept, MISSED, MISSED_PCI, MISSED_PORTS, NoHardware, Policy};
 use crate::scan::{self, Report};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::OnceLock;
@@ -48,6 +48,20 @@ pub fn parse_acpidump(text: &str) -> Vec<u8> {
     blob
 }
 
+/// Firmware memory that a dump does not hold, from `ACPI_SET=address=byte,...` (hexadecimal):
+/// tries what a machine's firmware variables would select.
+fn presets() -> Vec<(u64, u8)> {
+    let hex = |text: &str| u64::from_str_radix(text.trim_start_matches("0x"), 16).ok();
+    std::env::var("ACPI_SET")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|pair| {
+            let (address, value) = pair.split_once('=')?;
+            Some((hex(address)?, u8::try_from(hex(value)?).ok()?))
+        })
+        .collect()
+}
+
 #[derive(Default)]
 struct Totals {
     files: usize,
@@ -89,10 +103,16 @@ pub fn main() -> i32 {
         } else {
             Policy::Absent
         };
+        let kept: &'static Kept = Box::leak(Box::new(Kept::new()));
+        for (address, value) in presets() {
+            kept.set(address, value);
+        }
         let handler = NoHardware {
             clock,
             policy,
             nvs: &[],
+            kept,
+            keep_all: true,
         };
         let report: Report = match catch_unwind(AssertUnwindSafe(|| scan::scan(handler, blob))) {
             Ok(report) => report,
@@ -142,11 +162,21 @@ pub fn main() -> i32 {
             for (sig, error) in &report.skipped {
                 println!("  {} term skipped: {error}", String::from_utf8_lossy(sig));
             }
+            for (path, error) in &report.init_errors {
+                println!("  {path}._INI failed: {error}");
+            }
             for device in &hid {
                 println!(
                     "  {}{device}",
                     if device.present() { "" } else { "(absent) " }
                 );
+            }
+            for device in report
+                .devices
+                .iter()
+                .filter(|d| !d.is_i2c_hid() && scan::on_intel_i2c(&d.path))
+            {
+                println!("  i2c bus {device}");
             }
             for c in &report.controllers {
                 println!(
@@ -202,8 +232,14 @@ pub fn main() -> i32 {
         DENIED[2].load(Ordering::Relaxed)
     );
     if files.len() == 1 {
-        for (page, reads) in MISSED.pages() {
+        for (page, reads) in MISSED.entries() {
             println!("  memory page {page:#x} read {reads} times");
+        }
+        for (port, reads) in MISSED_PORTS.entries() {
+            println!("  port {port:#x} read {reads} times");
+        }
+        for (at, reads) in MISSED_PCI.entries() {
+            println!("  PCI register at ECAM {at:#x} read {reads} times");
         }
     }
     0

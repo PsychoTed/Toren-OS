@@ -65,6 +65,7 @@ Paths are relative to `user/third_party/acpi/`. Recheck every patch and rerun
 | `src/aml/mod.rs` | `registers` is `Option<Arc<FixedRegisters>>`; the global-lock release only signals when present | `FixedRegisters::new` maps FADT registers, which `acpi-server` has no access to |
 | `src/aml/mod.rs` | Skip `ConnectField` entries in field lists instead of `todo!()` | Upstream panicked on 16 of 397 laptop dumps (GPIO and serial-bus fields) |
 | `src/aml/mod.rs` | The interpreter loop's body is `Interpreter::step`; new `Interpreter::load_table_continue` skips a term that fails (whole `Scope`/`Device`/`If`/`Field`... by package length, else the rest of its block), leaves any method it called and goes on, returning the skipped errors; `BlockKind` is `Clone` | ACPICA does the same since 2018; upstream stopped the whole table at the first unresolved name (Surface Pro 2: the DSDT, and then an SSDT that needed it). Corpus: all tables load on 394 of 397 dumps (was 275) |
+| `src/aml/mod.rs` | `pci_address_for_device` returns an error for a device over 31 or a function over 7 | `PciAddress::new` panicked on them (`_INI` of a Dell Inspiron 3558) |
 | `src/aml/namespace.rs` | `add_level` turns a level that a `Scope` created into the `Device` (or processor, power resource, thermal zone) that a later table defines there | With loads going on past errors, an SSDT's `Scope` that came before the defining table hid the device from the namespace walk |
 | `rustfmt.toml` | Replaced by `disable_all_formatting = true` | Keep upstream formatting under `cargo fmt --all` |
 

@@ -174,12 +174,17 @@ mod target {
             .find(|d| d.flags & acpi::PRESENT != 0)
             .copied()
         else {
-            if answer.count > 0 {
-                say(format_args!(
-                    "i2c-hid: 00:{:02x}.{} {} device(s) in firmware, none present\n",
-                    name.0, name.1, answer.count
-                ));
-            }
+            say(format_args!(
+                "i2c-hid: 00:{:02x}.{} not started: {} HID device(s) in firmware, none present ({})\n",
+                name.0,
+                name.1,
+                answer.count,
+                if answer.controller_found {
+                    "controller known"
+                } else {
+                    "no HID device names this controller"
+                }
+            ));
             return 0;
         };
         match drive(pci, input, clock, &answer, &target, name) {

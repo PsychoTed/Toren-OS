@@ -2995,6 +2995,11 @@ where
             };
             (adr.get_bits(16..32), adr.get_bits(0..16))
         };
+        // Toren patch: `PciAddress::new` panics on numbers out of range; firmware's `_ADR` is
+        // not always a PCI address.
+        if device > 31 || function > 7 {
+            return Err(AmlError::InternalError(alloc::format!("not a PCI address: _ADR {device:#x}.{function:#x}")));
+        }
         Ok(PciAddress::new(seg as u16, bus as u8, device as u8, function as u8))
     }
 

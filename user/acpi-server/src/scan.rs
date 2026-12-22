@@ -12,6 +12,7 @@ use acpi::aml::Interpreter;
 use acpi::aml::namespace::{AmlName, NamespaceLevelKind};
 use acpi::aml::object::{Object, WrappedObject};
 use acpi::aml::resource::{GPIOConnection, Resource, SerialBus, resource_descriptor_list};
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -141,6 +142,15 @@ pub fn intel_lpss_adr(path: &str) -> Option<u64> {
     }
 }
 
+/// Whether `path` is one of Intel's I2C controllers (`I2C0`..`I2C5`) or a device directly on
+/// one. The report shows them all: a touchpad that firmware hides, or gives another id than
+/// [`I2C_HID_IDS`], is then in the log with the values that hid it.
+pub fn on_intel_i2c(path: &str) -> bool {
+    path.rsplit('.')
+        .take(2)
+        .any(|seg| matches!(seg.as_bytes(), [b'I', b'2', b'C', b'0'..=b'5']))
+}
+
 /// An I2C controller that an I2C HID device names in its `_CRS`.
 pub struct Controller {
     /// Absolute path, as [`normalize`] writes it.
@@ -160,6 +170,8 @@ pub struct Report {
     pub bad_checksums: usize,
     pub devices: Vec<Device>,
     pub controllers: Vec<Controller>,
+    /// Paths whose `_INI` failed, and the error.
+    pub init_errors: Vec<(String, String)>,
 }
 
 impl Report {
@@ -188,6 +200,7 @@ pub fn scan(handler: NoHardware, blob: &'static [u8]) -> Report {
         bad_checksums,
         devices: Vec::new(),
         controllers: Vec::new(),
+        init_errors: Vec::new(),
     };
     let order = aml
         .iter()
@@ -209,7 +222,9 @@ pub fn scan(handler: NoHardware, blob: &'static [u8]) -> Report {
         };
         report.tables.push((table.signature, error));
     }
-    for path in device_paths(&interpreter) {
+    let paths = device_paths(&interpreter);
+    report.init_errors = initialize(&interpreter, &paths);
+    for path in paths {
         report.devices.push(describe(&interpreter, path));
     }
     for device in report.devices.iter().filter(|d| d.is_i2c_hid()) {
@@ -222,6 +237,63 @@ pub fn scan(handler: NoHardware, blob: &'static [u8]) -> Report {
         }
     }
     report
+}
+
+/// Run the `_INI` methods that the I2C devices depend on (ACPI 6.5, 6.5.1): `\_INI`, then for
+/// each device on an I2C bus its ancestors' from `\_SB` down, then its own. Firmware sets the
+/// operating system's version there, and often a touchpad's id, address and interrupt, which
+/// are placeholders before. The rest of the machine's `_INI` methods are left alone: no driver
+/// here needs them, and they are much firmware code to run on guessed hardware values.
+/// Returns the paths whose method failed, with the errors.
+fn initialize(interpreter: &Interpreter<NoHardware>, paths: &[AmlName]) -> Vec<(String, String)> {
+    let mut errors = Vec::new();
+    // Each path visited, and whether what is below it may be initialized.
+    let mut visited: BTreeMap<String, bool> = BTreeMap::new();
+    let mut run = |path: &str, name: Option<AmlName>| {
+        if let Some(Err(error)) = name.map(|name| interpreter.evaluate_if_present(name, Vec::new()))
+        {
+            errors.push((String::from(path), format!("{error:?}")));
+        }
+    };
+    run("\\", AmlName::from_str("\\_INI").ok());
+    for device in paths {
+        let text = device.as_string();
+        if !on_intel_i2c(&text) && !has_i2c_hid_id(interpreter, device) {
+            continue;
+        }
+        let ends = text.match_indices('.').map(|(at, _)| at);
+        for end in ends.chain([text.len()]) {
+            let path = &text[..end];
+            let descend = match visited.get(path) {
+                Some(&descend) => descend,
+                None => {
+                    let name = AmlName::from_str(path).ok();
+                    // Bit 0: present, so initialize it. Bit 3: functioning, so its children
+                    // may be there although it is not. No `_STA`: both.
+                    let sta = name
+                        .as_ref()
+                        .and_then(|name| integer(interpreter, name, "_STA"))
+                        .unwrap_or(0xf);
+                    if sta & 1 != 0 {
+                        run(path, name.and_then(|name| child(&name, "_INI")));
+                    }
+                    visited.insert(String::from(path), sta & 0b1001 != 0);
+                    sta & 0b1001 != 0
+                }
+            };
+            if !descend {
+                break;
+            }
+        }
+    }
+    errors
+}
+
+/// Whether the device's `_HID` or `_CID` is one of [`I2C_HID_IDS`].
+fn has_i2c_hid_id(interpreter: &Interpreter<NoHardware>, path: &AmlName) -> bool {
+    let mut device = Device::default();
+    identify(interpreter, &mut device, path);
+    device.is_i2c_hid()
 }
 
 /// `path` as an absolute name string, so a controller named in a resource and the same
@@ -298,15 +370,12 @@ fn evaluate(
     }
 }
 
-fn describe(interpreter: &Interpreter<NoHardware>, path: AmlName) -> Device {
-    let mut device = Device {
-        path: path.as_string(),
-        ..Device::default()
-    };
-    if let Some(hid) = evaluate(interpreter, &mut device, &path, "_HID") {
+/// Fill in the device's `_HID` and `_CID`.
+fn identify(interpreter: &Interpreter<NoHardware>, device: &mut Device, path: &AmlName) {
+    if let Some(hid) = evaluate(interpreter, device, path, "_HID") {
         device.hid = device_id(&hid);
     }
-    if let Some(cid) = evaluate(interpreter, &mut device, &path, "_CID") {
+    if let Some(cid) = evaluate(interpreter, device, path, "_CID") {
         match &*cid {
             Object::Package(ids) => device
                 .cids
@@ -314,14 +383,23 @@ fn describe(interpreter: &Interpreter<NoHardware>, path: AmlName) -> Device {
             other => device.cids.extend(device_id(other)),
         }
     }
+}
+
+fn describe(interpreter: &Interpreter<NoHardware>, path: AmlName) -> Device {
+    let mut device = Device {
+        path: path.as_string(),
+        ..Device::default()
+    };
+    identify(interpreter, &mut device, &path);
     if let Some(sta) = evaluate(interpreter, &mut device, &path, "_STA")
         && let Object::Integer(value) = *sta
     {
         device.sta = Some(value);
     }
     // Resources are only needed (and only evaluated) for devices a driver could claim
-    // here: evaluating `_CRS` everywhere would run much more firmware code for nothing.
-    if device.is_i2c_hid()
+    // here, and for the report's other I2C devices: evaluating `_CRS` everywhere would run
+    // much more firmware code for nothing.
+    if (device.is_i2c_hid() || on_intel_i2c(&device.path))
         && let Some(crs) = evaluate(interpreter, &mut device, &path, "_CRS")
     {
         match resource_descriptor_list(crs) {
@@ -439,6 +517,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn i2c_controllers_and_their_children() {
+        assert!(on_intel_i2c("\\_SB_.PCI0.I2C0"));
+        assert!(on_intel_i2c("\\_SB_.PCI0.I2C1.ETPD"));
+        assert!(!on_intel_i2c("\\_SB_.PCI0.I2C1.ETPD.SUB0"));
+        assert!(!on_intel_i2c("\\_SB_.PCI0.I2CX"));
+        assert!(!on_intel_i2c("\\_SB_.PCI0"));
+    }
+
+    #[test]
     fn intel_lpss_names() {
         assert_eq!(intel_lpss_adr("\\_SB_.PCI0.I2C1"), Some(0x0015_0001));
         assert_eq!(intel_lpss_adr("\\_SB_.PC00.I2C0"), Some(0x0015_0000));
@@ -468,6 +555,8 @@ mod tests {
             clock: || 0,
             policy: crate::handler::Policy::Absent,
             nvs: &[],
+            kept: Box::leak(Box::new(crate::handler::Kept::new())),
+            keep_all: false,
         };
         let interpreter: Interpreter<NoHardware> = Interpreter::new(handler, 2, None, None);
         let skipped = interpreter
@@ -487,6 +576,45 @@ mod tests {
         assert!(has("\\OK2_"));
         assert!(has("\\DEV0"));
         assert!(!has("\\DEV0.BBBB"));
+    }
+
+    /// `_INI` runs for a touchpad and its parents, in that order, with the variables it writes
+    /// kept (`OSYS` decides what `_CRS` returns); not below a device that is absent.
+    #[test]
+    fn init_methods_fill_in_a_touchpad() {
+        static AML: &[u8] = include_bytes!("../testdata/touchpad-ini.aml");
+        let scan_with = |variables: &'static [u8; 4]| {
+            let handler = NoHardware {
+                clock: || 0,
+                policy: crate::handler::Policy::Absent,
+                nvs: Box::leak(Box::new([crate::handler::NvsRange {
+                    base: 0x1000,
+                    bytes: variables,
+                }])),
+                kept: Box::leak(Box::new(crate::handler::Kept::new())),
+                keep_all: false,
+            };
+            let report = scan(handler, AML);
+            assert_eq!(report.load_failures(), 0);
+            assert!(report.init_errors.is_empty(), "{:?}", report.init_errors);
+            report
+        };
+        // OSYS 0 until `_INI`, SDS0 5 (a touchpad), TPDB 0x15.
+        let report = scan_with(&[0, 0, 5, 0x15]);
+        let touchpad = report.devices.iter().find(|d| d.is_i2c_hid()).unwrap();
+        assert!(touchpad.present());
+        assert_eq!(touchpad.hid.as_deref(), Some("ELAN1200"));
+        assert_eq!(touchpad.hid_descriptor, Some(1));
+        assert_eq!(touchpad.irqs, [95]);
+        assert_eq!(touchpad.i2c.len(), 1);
+        assert_eq!(touchpad.i2c[0].address, 0x15);
+        assert_eq!(report.controllers.len(), 1);
+        assert_eq!(report.controllers[0].adr, Some(0x0015_0000));
+        // No touchpad: absent, and its `_INI` does not run.
+        let report = scan_with(&[0, 0, 0, 0]);
+        let touchpad = report.devices.iter().find(|d| d.is_i2c_hid()).unwrap();
+        assert!(!touchpad.present());
+        assert_eq!(touchpad.hid.as_deref(), Some("XXXX0000"));
     }
 
     #[test]
