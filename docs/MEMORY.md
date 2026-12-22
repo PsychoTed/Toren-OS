@@ -279,7 +279,7 @@ other or with an address a program picks itself:
   memory it may write, so code and read-only data need no exception from W^X.
 - **Relocated pointer tables become read-only** (DOS-234): before any Rust code runs, `relocate`
   gives the pages of `PT_GNU_RELRO` (`.data.rel.ro`, `.dynamic`, `.got`) to `mem_read_only`, a call
-  that only takes write access away. `user/check-elf.py` requires that range to have pages of its own.
+  that only takes write access away, for good: `mem_protect` refuses such a page. `user/check-elf.py` requires that range to have pages of its own.
 - **The window, not `mem_map(0)`.** A kernel-chosen address per mapping was considered. Heaps that
   grow in place need a reserved range after them, `pci_dma_alloc_map` already returns the device
   address, and the page tables of a process are freed only when it ends, so mapping and unmapping at
@@ -291,6 +291,23 @@ other or with an address a program picks itself:
 - **Crash reports** give the instruction pointer as an offset in the image (`USER_FAULT`, the PCI
   driver line, `hwinfo`): the address in the ELF file, so `addr2line -e <program> <rip>` works, and
   the log does not reveal where the process was.
+
+## Changing access (`mem_protect`, ABI 0.48)
+
+A program can take access to its own pages away and give it back: guard pages, memory that is reserved
+before it is used, tables that are read-only between changes. It can never get executable memory this
+way, so the rules of ADR-0015 stay as they are:
+
+- **Only pages from `mem_map` can change.** They carry a software bit in the page table entry
+  (`CHANGEABLE`), which nothing else sets and `mem_read_only` clears. A page that nobody thought of is
+  therefore refused.
+- **They were never executable, and never become it.** `mem_map` refuses execute, `mem_protect` has no
+  way to ask for it and refuses an entry without `NX`.
+- **No access is an entry that is not present** but keeps the page. A present entry without `U` would
+  also stop the program, but SMAP stops the kernel only at pages with `U`. Such an entry holds the address of
+  a page that still belongs to the process, so L1TF reveals nothing of others.
+- **Every core uses the new access when the call returns**, also when it only added some: a write through an old
+  read-only translation could fault. The shootdown goes 64 pages at a time.
 
 ## W^X and compatibility (JIT, emulators, Wine)
 

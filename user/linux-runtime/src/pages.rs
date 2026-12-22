@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! What the kernel has mapped for the program, which is not always what the program asked for: the
-//! kernel cannot make mapped pages inaccessible, and cannot make read-only pages writable again.
+//! What the kernel has mapped for the program.
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -10,6 +9,8 @@ use core::ops::Range;
 pub enum State {
     /// The program has the addresses, and there is no memory yet (`PROT_NONE`).
     Reserved,
+    /// There is memory, which keeps what it holds, but the program may not use it (`PROT_NONE`).
+    Closed,
     Writable,
     ReadOnly,
     Code,

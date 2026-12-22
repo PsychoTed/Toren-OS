@@ -12,7 +12,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 47;
+pub const ABI_MINOR: u64 = 48;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -94,10 +94,16 @@ pub const SYS_MEM_READ_ONLY: u64 = 48;
 /// Send a program's syscalls to code in its own process (ABI 0.46, ADR-0042).
 #[cfg(target_arch = "x86_64")]
 pub const SYS_SYSCALL_REDIRECT: u64 = 49;
+/// Change the access to memory from `mem_map` (ABI 0.48).
+pub const SYS_MEM_PROTECT: u64 = 50;
 
 /// Flaggor för `mem_map`.
 pub const MAP_WRITE: u64 = 1 << 0;
 pub const MAP_EXEC: u64 = 1 << 1;
+/// Access bits for `mem_protect`.
+pub const PROTECT_READ: u64 = 1 << 0;
+pub const PROTECT_WRITE: u64 = 1 << 1;
+pub const PROTECT_EXEC: u64 = 1 << 2;
 
 /// Längsta text i ett `debug_write`.
 pub const DEBUG_WRITE_MAX: usize = 4096;
@@ -190,6 +196,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         SYS_MEM_READ_ONLY => mem_read_only(args),
         #[cfg(target_arch = "x86_64")]
         SYS_SYSCALL_REDIRECT => syscall_redirect(args),
+        SYS_MEM_PROTECT => mem_protect(args),
         _ => (NOT_SUPPORTED, 0),
     }
 }
@@ -868,6 +875,33 @@ fn mem_read_only([addr, len, rest @ ..]: [u64; 6]) -> (u64, u64) {
     let Some((addr, pages)) = user_pages(addr, len, crate::process::MAX_PAGES_PER_PROCESS) else { return (INVALID_ARGUMENT, 0) };
     let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
     if rest != [0; 4] || !p.space().make_read_only(addr, pages) {
+        return (INVALID_ARGUMENT, 0);
+    }
+    (OK, pages)
+}
+
+/// `mem_protect(addr, len, access)`: what the program may do with its own
+/// pages from `mem_map` from now on: nothing (0), read (`PROTECT_READ`), or
+/// read and write. All or nothing. Never execute, as in `mem_map`, and not
+/// pages that `mem_read_only` has locked. Value: page count.
+fn mem_protect([addr, len, access, rest @ ..]: [u64; 6]) -> (u64, u64) {
+    use crate::arch::paging::Access;
+    if access & !(PROTECT_READ | PROTECT_WRITE | PROTECT_EXEC) != 0 || rest != [0; 3] {
+        return (INVALID_ARGUMENT, 0);
+    }
+    if access & PROTECT_EXEC != 0 {
+        return (if access & PROTECT_WRITE != 0 { WX_VIOLATION } else { NOT_SUPPORTED }, 0);
+    }
+    let access = match access {
+        0 => Access::None,
+        PROTECT_READ => Access::Read,
+        // The hardware has no pages that can only be written.
+        PROTECT_WRITE => return (INVALID_ARGUMENT, 0),
+        _ => Access::ReadWrite,
+    };
+    let Some((addr, pages)) = user_pages(addr, len, crate::process::MAX_PAGES_PER_PROCESS) else { return (INVALID_ARGUMENT, 0) };
+    let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
+    if !p.space().protect(addr, pages, access) {
         return (INVALID_ARGUMENT, 0);
     }
     (OK, pages)

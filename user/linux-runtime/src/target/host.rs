@@ -213,36 +213,36 @@ impl Host for Toren {
         Ok(())
     }
 
-    /// Access that the kernel cannot take away stays, for example with `PROT_NONE` for memory in
-    /// use. Making read-only memory writable again and new code are not possible yet.
+    /// New code is not possible yet. The program's own code stays readable whatever it asks for.
     fn protect(&mut self, addr: u64, len: u64, prot: Protection) -> Result<(), HostError> {
+        use libtoren::Access;
         let parts = self.pages.parts(addr..addr + len);
-        let possible = |state| match prot {
-            Protection::None | Protection::Read => true,
-            Protection::ReadWrite => matches!(state, State::Reserved | State::Writable),
-            Protection::ReadExecute => state == State::Code,
+        let (new, access) = match prot {
+            Protection::None => (State::Closed, Access::None),
+            Protection::Read => (State::ReadOnly, Access::Read),
+            Protection::ReadWrite => (State::Writable, Access::ReadWrite),
+            Protection::ReadExecute => {
+                let is_code = parts.iter().all(|(_, state)| *state == State::Code);
+                return is_code.then_some(()).ok_or(HostError::NotSupported);
+            }
         };
-        if !parts.iter().all(|(_, state)| possible(*state)) {
+        if new == State::Writable && parts.iter().any(|(_, state)| *state == State::Code) {
             return Err(HostError::NotSupported);
         }
         for (range, state) in parts {
-            let new = match (state, prot) {
-                (State::Reserved, Protection::ReadWrite) => {
-                    new_pages(range.clone(), MAP_WRITE)?;
-                    State::Writable
+            match state {
+                State::Code => continue,
+                State::Reserved if new == State::Closed => continue,
+                State::Reserved => {
+                    let flags = if new == State::Writable { MAP_WRITE } else { 0 };
+                    new_pages(range.clone(), flags)?;
                 }
-                (State::Reserved, Protection::Read) => {
-                    new_pages(range.clone(), 0)?;
-                    State::ReadOnly
-                }
-                (State::Writable, Protection::Read) => {
-                    // SAFETY: the program's own pages.
-                    unsafe { libtoren::mem_read_only(range.start, range.end - range.start) }
-                        .map_err(host_error)?;
-                    State::ReadOnly
-                }
-                _ => continue,
-            };
+                // SAFETY: the program's own pages from `new_pages`. The runtime has no references
+                // to them.
+                _ => unsafe { libtoren::mem_protect(range.start, range.end - range.start, access) }
+                    .map(drop)
+                    .map_err(host_error)?,
+            }
             self.pages.insert(range, new);
         }
         Ok(())

@@ -301,6 +301,13 @@ pub mod paging {
     }
     /// Stomme: TTBR0_EL1 per process när porten görs.
     pub struct UserTables;
+    /// What a program may do with a page of its own (`mem_protect`).
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Access {
+        None,
+        Read,
+        ReadWrite,
+    }
     impl UserTables {
         pub fn new() -> Result<UserTables, MapError> {
             Err(MapError::OutOfMemory)
@@ -324,6 +331,13 @@ pub mod paging {
             false
         }
         pub fn remove_write(&mut self, _virt: u64) {}
+        pub fn map_changeable(&mut self, _virt: u64, _phys: u64, _flags: MapFlags) -> Result<(), MapError> {
+            Err(MapError::OutOfMemory)
+        }
+        pub fn changeable(&self, _virt: u64) -> bool {
+            false
+        }
+        pub fn protect(&mut self, _virt: u64, _access: Access) {}
         pub fn table_pages(&self) -> u64 {
             0
         }

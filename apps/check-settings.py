@@ -45,6 +45,14 @@ def wait_text(toren, mark, text, timeout=60):
         toren.pump()
 
 
+def command(toren, line):
+    """Type `line` for the shell and wait until it is done: the serial port keeps only 64 typed
+    bytes for a shell that is busy."""
+    mark = len(toren.transcript)
+    toren.shell(line)
+    wait_text(toren, mark, b"toren:/>")
+
+
 def focus(toren, name):
     """Tab to the button `name`."""
     for _ in range(12):
@@ -76,11 +84,8 @@ def import_file(toren, status, down=1):
 
 def main(iso):
     with Toren(iso) as toren:
-        # One line at a time: the serial port keeps only 64 typed bytes for a shell that is busy.
-        for line in ("mkdir /user", "settings set theme.corner_radius 13"):
-            mark = len(toren.transcript)
-            toren.shell(line)
-            wait_text(toren, mark, b"toren:/>")
+        command(toren, "mkdir /user")
+        command(toren, "settings set theme.corner_radius 13")
         toren.launch("settings")
         toren.wait_for("Button", "Export to a file...")
 
@@ -99,16 +104,15 @@ def main(iso):
         print("Settings: Enter in the dialog saves the theme file")
 
         mark = len(toren.transcript)
-        toren.shell(f"cat /user/{NAME}")
-        wait_text(toren, mark, b"surfaces = ")
+        command(toren, f"cat /user/{NAME}")
         text = bytes(toren.transcript[mark:]).decode(errors="replace")
         for line in ('id = "my-theme"', 'base = "night"', "corner_radius = 13"):
             if line not in text:
                 raise AssertionError(f"{line} is missing in {text}")
         print("Settings: the file holds the look in use")
 
-        toren.shell("theme set day")
-        toren.shell("write /user/zzz.toml not a theme")
+        command(toren, "theme set day")
+        command(toren, "write /user/zzz.toml not a theme")
         selected(toren, "day")
         import_file(toren, "my-theme is added. Press it to try it.")
         toren.wait_for("Button", "my-theme")

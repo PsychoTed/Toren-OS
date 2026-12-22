@@ -15,6 +15,7 @@
 #![no_main]
 
 use core::arch::asm;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 const SYS_EXIT: u64 = 1;
 const SYS_DEBUG_WRITE: u64 = 3;
@@ -43,11 +44,15 @@ const SYS_ABI_VERSION: u64 = 0;
 const SYS_MEM_MAP: u64 = 4;
 const SYS_RANDOM_FILL: u64 = 36;
 const SYS_MEM_READ_ONLY: u64 = 48;
+const SYS_MEM_PROTECT: u64 = 50;
+const SYS_THREAD_CREATE: u64 = 6;
+const SYS_THREAD_EXIT: u64 = 8;
 const SYS_YIELD: u64 = 2;
 const SYS_PROCESS_SPAWN: u64 = 37;
 const SYS_PROCESS_CTL: u64 = 38;
 const WOULD_BLOCK: u64 = 6;
 const NOT_SUPPORTED: u64 = 9;
+const WX_VIOLATION: u64 = 10;
 
 const RIGHT_READ: u64 = 1 << 0;
 const RIGHT_WRITE: u64 = 1 << 1;
@@ -151,6 +156,135 @@ fn read_only_probe() -> ! {
     unsafe { core::ptr::write_volatile(table.cast_mut().cast::<u64>(), 0) };
     fail(88, b"wrote to a relocated table")
 }
+
+/// The round that `protect_probe` has prepared, and the last one that `other_thread` has done.
+static ROUND: AtomicU64 = AtomicU64::new(0);
+static DONE: AtomicU64 = AtomicU64::new(0);
+
+/// Reads the page in odd rounds and writes to it in even ones, so that its CPU
+/// has the translation from before when the next round allows more.
+extern "C" fn other_thread(page: *mut u64) -> ! {
+    let mut round = 1;
+    while round <= PROTECT_ROUNDS {
+        while ROUND.load(Ordering::Acquire) < round {
+            syscall(SYS_YIELD, 0, 0, 0);
+        }
+        // SAFETY: the page is mapped, and the other thread waits for `DONE`
+        // before it changes what is allowed.
+        unsafe {
+            let value = page.read_volatile();
+            if round % 2 == 0 {
+                page.write_volatile(value + 1);
+            }
+        }
+        DONE.store(round, Ordering::Release);
+        round += 1;
+    }
+    syscall(SYS_THREAD_EXIT, 0, 0, 0);
+    fail(105, b"thread_exit returned")
+}
+
+const PROTECT_ROUNDS: u64 = 2000;
+
+/// `mem_protect`: the arguments, which pages change, what the kernel does with
+/// a buffer there, and a second thread that uses the page. Ends with an access
+/// that must fault.
+fn protect_probe(last: &[u8]) -> ! {
+    const PAGE: u64 = 4096;
+    const READ: u64 = 1;
+    const WRITE: u64 = 2;
+    const EXEC: u64 = 4;
+    let protect = |addr, len, access| syscall(SYS_MEM_PROTECT, addr, len, access);
+    // The kernel writes 8 bytes there for us, if the page is writable.
+    let writable = |addr| syscall(SYS_RANDOM_FILL, addr, 8, 0).0 == 0;
+    if syscall(SYS_MEM_MAP, SHARED, 4 * PAGE, MAP_WRITE) != (0, 4) {
+        fail(90, b"map");
+    }
+    for (addr, len) in [(SHARED + 1, PAGE), (SHARED, 1), (SHARED, 0), (USER_END, PAGE), (SHARED, !(PAGE - 1)), (SHARED, 5 * PAGE)] {
+        if protect(addr, len, 0) != (INVALID_ARGUMENT, 0) {
+            fail(91, b"bad range accepted");
+        }
+    }
+    for (access, status) in [(WRITE, INVALID_ARGUMENT), (8, INVALID_ARGUMENT), (1 << 63, INVALID_ARGUMENT), (EXEC, NOT_SUPPORTED), (READ | EXEC, NOT_SUPPORTED), (WRITE | EXEC, WX_VIOLATION), (READ | WRITE | EXEC, WX_VIOLATION)] {
+        if protect(SHARED, PAGE, access) != (status, 0) {
+            fail(92, b"bad access accepted");
+        }
+    }
+    if syscall5(SYS_MEM_PROTECT, SHARED, PAGE, 0, 1, 0) != (INVALID_ARGUMENT, 0) {
+        fail(93, b"extra argument accepted");
+    }
+    if !(0..4).all(|i| writable(SHARED + i * PAGE)) {
+        fail(94, b"a refused call changed a page");
+    }
+    // The program's own code, data and stack, a memory object, and a locked page.
+    let local = 0u8;
+    let (status, object) = syscall(SYS_MEM_CREATE, 1, 0, 0);
+    let at = SHARED + 5 * PAGE;
+    if status != 0 || syscall(SYS_MEM_MAP_OBJECT, object, at, MAP_WRITE) != (0, 1) || syscall(SYS_MEM_READ_ONLY, SHARED + 3 * PAGE, PAGE, 0) != (0, 1) {
+        fail(95, b"object");
+    }
+    for addr in [start as *const () as u64, &raw const DATA as u64, &raw const local as u64, at, SHARED + 3 * PAGE] {
+        for access in [0, READ, READ | WRITE] {
+            if protect(addr & !(PAGE - 1), PAGE, access) != (INVALID_ARGUMENT, 0) {
+                fail(96, b"changed a page that is not from mem_map");
+            }
+        }
+    }
+    // The kernel does not use a buffer that the program could not.
+    let page = (SHARED + PAGE) as *mut u64;
+    // SAFETY: mapped and writable, and used by nothing else.
+    unsafe { page.write_volatile(7) };
+    if protect(SHARED + PAGE, PAGE, 0) != (0, 1) || writable(SHARED + PAGE) || syscall(SYS_DEBUG_WRITE, SHARED + PAGE, 1, 0).0 != INVALID_ARGUMENT {
+        fail(97, b"no access");
+    }
+    if protect(SHARED + PAGE, PAGE, READ) != (0, 1) || writable(SHARED + PAGE) {
+        fail(98, b"read-only");
+    }
+    // SAFETY: readable, and used by nothing else.
+    if unsafe { page.read_volatile() } != 7 || !writable(SHARED) || !writable(SHARED + 2 * PAGE) {
+        fail(99, b"contents or neighbours");
+    }
+    // The other thread's stack is the third page.
+    if syscall(SYS_THREAD_CREATE, thread_entry as *const () as u64, SHARED + 3 * PAGE, page as u64).0 != 0 {
+        fail(100, b"thread");
+    }
+    for round in 1..=PROTECT_ROUNDS {
+        let access = if round % 2 == 0 { READ | WRITE } else { READ };
+        // Every other time by way of no access.
+        if round % 4 < 2 && protect(SHARED + PAGE, PAGE, 0) != (0, 1) || protect(SHARED + PAGE, PAGE, access) != (0, 1) {
+            fail(101, b"round");
+        }
+        ROUND.store(round, Ordering::Release);
+        while DONE.load(Ordering::Acquire) < round {
+            syscall(SYS_YIELD, 0, 0, 0);
+        }
+    }
+    // SAFETY: readable and writable since the last round, and the other thread is done with it.
+    if unsafe { page.read_volatile() } != 7 + PROTECT_ROUNDS / 2 {
+        fail(102, b"a write was lost");
+    }
+    let access = if last.ends_with(b"none") { 0 } else { READ };
+    if protect(SHARED + PAGE, PAGE, access) != (0, 1) {
+        fail(103, b"last change");
+    }
+    write(b"elftest: last access\n");
+    // SAFETY: this must fault, which is the test. If it does not, nothing uses the page afterwards.
+    unsafe {
+        if last.starts_with(b"read") {
+            page.read_volatile();
+        } else {
+            page.write_volatile(0);
+        }
+    }
+    fail(104, b"the page could be used")
+}
+
+unsafe extern "C" {
+    fn thread_entry();
+}
+
+// A thread starts with an aligned stack, and a function expects one after a call.
+core::arch::global_asm!(".hidden thread_entry", ".global thread_entry", "thread_entry:", "call {}", "ud2", sym other_thread);
 
 fn u32_at(b: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
@@ -398,6 +532,9 @@ extern "C" fn start(startup: *const u8) -> ! {
     }
     if args == b"relro" {
         read_only_probe();
+    }
+    if let Some(last) = args.strip_prefix(b"protect ") {
+        protect_probe(last);
     }
     if args == b"wait" {
         // A child for `spawn` to kill: runs until it is ended.

@@ -70,6 +70,8 @@ pub const TESTS: &[Test] = &[
     Test { id: "elf_load", run: crate::programs::test_elf_load },
     Test { id: "aslr", run: crate::programs::test_aslr },
     Test { id: "user_relro", run: crate::programs::test_user_relro },
+    Test { id: "mem_protect", run: test_mem_protect },
+    Test { id: "user_protect", run: crate::programs::test_user_protect },
     Test { id: "acpi_server", run: crate::programs::test_acpi_server },
     Test { id: "ipc_demo", run: crate::programs::test_ipc_demo },
     Test { id: "process_spawn", run: crate::programs::spawn::test_spawn },
@@ -746,6 +748,69 @@ fn test_map_new() -> bool {
     ok &= space.map_new(x + 16 * PAGE_SIZE, 1, user_rw, 1 << 20).is_ok();
     let mut buf = [0xFFu8; 64];
     ok &= space.copy_from_user(x + 16 * PAGE_SIZE, &mut buf).is_ok() && buf.iter().all(|&b| b == 0);
+    drop(space);
+    ok && kept_frames() == kept_before
+}
+
+/// `mem_protect` in the page tables: the contents, the page and the quota stay
+/// through every change, only pages from `map_new` change, all or nothing, and
+/// a page without access is neither mapped over nor lost.
+#[cfg(feature = "selftest")]
+fn test_mem_protect() -> bool {
+    use crate::arch::paging::Access::{self, None as NoAccess, Read, ReadWrite};
+    use crate::mm::addrspace::{AddressSpace, MapNewError};
+    use crate::mm::{MapError, MapFlags, PAGE_SIZE, frame};
+    let user_rw = MapFlags { user: true, ..MapFlags::RW };
+    let kept_before = kept_frames();
+    let Ok(space) = AddressSpace::new() else { return false };
+    let x = 0x40_0000u64;
+    const N: u64 = 130; // More than two shootdown batches.
+    let mut ok = space.map_new(x, N, user_rw, 1 << 20).is_ok();
+    ok &= (0..N).all(|i| space.copy_to_user(x + i * PAGE_SIZE, &(i + 1).to_le_bytes()).is_ok());
+    let page = |i: u64| space.translate(x + i * PAGE_SIZE);
+    let first = page(0).map(|(phys, _)| phys);
+    let has = |i: u64, access: Access| match page(i) {
+        None => access == NoAccess,
+        Some((_, f)) => f.user && !f.exec && f.write == (access == ReadWrite) && access != NoAccess,
+    };
+    for access in [NoAccess, Read, NoAccess, ReadWrite, Read, Read, ReadWrite, NoAccess, NoAccess, ReadWrite] {
+        // Other CPUs may do shootdowns of their own meanwhile, so at least.
+        #[cfg(target_arch = "x86_64")]
+        let shootdowns = arch::smp::shootdowns();
+        ok &= space.protect(x, N, access);
+        #[cfg(target_arch = "x86_64")]
+        {
+            ok &= arch::smp::shootdowns() - shootdowns >= N.div_ceil(64);
+        }
+        ok &= (0..N).all(|i| has(i, access)) && space.pages() == N;
+        let mut b = [0; 8];
+        ok &= space.copy_from_user(x, &mut b).is_ok() == (access != NoAccess);
+        ok &= access == NoAccess || (b == 1u64.to_le_bytes() && page(0).map(|(phys, _)| phys) == first);
+        ok &= space.copy_to_user(x, &1u64.to_le_bytes()).is_ok() == (access == ReadWrite);
+    }
+    let mut b = [0; 8];
+    ok &= (0..N).all(|i| space.copy_from_user(x + i * PAGE_SIZE, &mut b).is_ok() && b == (i + 1).to_le_bytes());
+
+    // Pages that stay as they are: one from the loader, one that is locked,
+    // and none at all. The pages before them do not change either.
+    let Some(p) = frame::alloc() else { return false };
+    ok &= space.map(x + N * PAGE_SIZE, p, user_rw).is_ok();
+    ok &= space.make_read_only(x + 2 * PAGE_SIZE, 1);
+    for (at, pages) in [(N - 1, 2), (N, 1), (1, 2), (2, 1), (N + 1, 1)] {
+        for access in [NoAccess, Read, ReadWrite] {
+            ok &= !space.protect(x + at * PAGE_SIZE, pages, access);
+        }
+    }
+    ok &= has(1, ReadWrite) && has(2, Read) && has(N - 1, ReadWrite) && has(N, ReadWrite);
+
+    // A page without access is taken, cannot be locked, and is given back by
+    // `unmap_range` and with the space.
+    ok &= space.protect(x + 4 * PAGE_SIZE, 4, NoAccess) && space.protect(x + 8 * PAGE_SIZE, 4, Read);
+    ok &= matches!(space.map_new(x + 4 * PAGE_SIZE, 1, user_rw, 1 << 20), Err(MapNewError::Map(MapError::AlreadyMapped)));
+    ok &= !space.make_read_only(x + 4 * PAGE_SIZE, 1);
+    ok &= space.unmap_range(x + 5 * PAGE_SIZE, 5) == 5 && space.pages() == N + 1 - 5;
+    ok &= space.map_new(x + 5 * PAGE_SIZE, 1, user_rw, 1 << 20).is_ok();
+    ok &= space.copy_from_user(x + 5 * PAGE_SIZE, &mut b).is_ok() && b == [0; 8];
     drop(space);
     ok && kept_frames() == kept_before
 }
