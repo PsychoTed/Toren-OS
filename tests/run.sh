@@ -57,6 +57,10 @@ if [ "$LIST" != 1 ]; then
         [ -f "$OVMF" ] || { echo "Missing UEFI firmware $OVMF (set OVMF=...)." >&2; exit 2; }
     fi
     rm -rf "$OUT" && mkdir -p "$OUT"
+    # The hypervisor feature moves guest registers itself, so its kernel is not checked.
+    if [ "$VIRTUAL_GUEST" != 1 ]; then
+        python3 -I tests/check-kernel-simd.py "$KERNEL" "$KERNEL_SELFTEST" || exit 1
+    fi
 fi
 
 # Cases: name  firmware  cpu  cores  test value on the boot line  kernel
@@ -132,6 +136,7 @@ boot-diag-nops2          uefi max     2 boot_diag_nops2 release
 usb-keyboard-boot        uefi max     2 usb_keyboard_boot release
 usb-keyboard-shell       uefi max     2 usb_keyboard_shell release
 usb-hub-shell            uefi max     2 usb_keyboard_shell release
+hwtest-usb-log           uefi max     2 hwtest          selftest
 release-boot-qemu64      bios qemu64  1 boot            release
 release-json-bios        bios max     4 json            release
 tfs-ram                  bios max     2 tfs             release
@@ -303,6 +308,19 @@ run_case_once() {
                 -drive "if=none,id=usb-test-disk,format=raw,file=$usb_disk"
                 -device usb-storage,bus=xhci.0,port=2,drive=usb-test-disk)
         fi
+    fi
+    if [[ "$name" = hwtest-usb-log ]]; then
+        # The hardware test saves its log on a USB stick (DOS-235): GPT, partition 2 is
+        # TOREN-LOGS, as on the stick image (`make img-hwtest`).
+        local stick="$OUT/$name-stick.raw" logs="$OUT/$name-logs.raw"
+        rm -f "$stick" "$logs"
+        truncate -s 64M "$logs" || return 1
+        mformat -i "$logs" -T 131072 -h 64 -s 32 -F -v TOREN-LOGS :: || return 1
+        python3 -I tests/gpt_disk.py stick "$stick" "$logs" || return 1
+        rm -f "$logs"
+        devices=(-device qemu-xhci,id=xhci
+            -drive "if=none,id=stick,format=raw,file=$stick"
+            -device usb-storage,bus=xhci.0,drive=stick)
     fi
     if [[ "$name" = virtio-blk-driver ]]; then
         # Modern-only virtio-blk on its own PCIe port, backed by a scratch
@@ -538,8 +556,21 @@ run_case_once() {
         python3 -I tests/xhci_input.py "$OUT/$name.mon" "$OUT/$name.log" "$name" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
+    if [[ "$name" = hwtest-usb-log ]]; then
+        # The hardware test ends in the shell, not by leaving QEMU: stop it once it has said
+        # whether the log was saved. The checks below judge the run.
+        while kill -0 "$qpid" 2>/dev/null; do
+            if grep -aqE 'Log (not )?saved: .*[.)]' "$OUT/$name.log" 2>/dev/null; then
+                kill "$qpid" 2>/dev/null
+                break
+            fi
+            sleep 1
+        done
+    fi
     wait "$qpid"
     local rc=$?
+    # QEMU ends with 0 when it is told to stop.
+    [[ "$name" = hwtest-usb-log && "$rc" = 0 ]] && rc=33
     local input_rc=0
     if [[ -n "$input_pid" ]]; then
         wait "$input_pid" || input_rc=$?
@@ -561,6 +592,24 @@ run_case_once() {
             ! grep -aqE 'root port 3 DCI=3 reports received=(1[6-9]|[2-9][0-9]|[1-9][0-9]{2,}) input=true' "$OUT/$name.log" ||
             ! grep -aqE 'root port 5 DCI=3 reports received=[1-9][0-9]* input=true' "$OUT/$name.log"; then
             verdict="FAIL (HID reports or transfer ring wrap missing)"
+        fi
+    fi
+    if [[ "$name" = hwtest-usb-log && "$verdict" = OK ]]; then
+        # The test passed, and the log it wrote is in the stick's TOREN-LOGS partition, whole
+        # and in a file system fsck finds clean, with nothing outside the partition changed.
+        local logs="$OUT/$name-logs.raw" saved="$OUT/$name-saved.txt"
+        rm -f "$saved"
+        if ! grep -aqF 'TEST: hwtest result pass' "$OUT/$name.log"; then
+            verdict="FAIL (the hardware test did not pass)"
+        elif ! grep -aqF 'Log saved: TOREN-LOGS' "$OUT/$name.log"; then
+            verdict="FAIL (the log was not saved)"
+        elif ! python3 -I tests/gpt_disk.py extract "$OUT/$name-stick.raw" 2 "$logs" ||
+            ! fsck.fat -n "$logs" > "$OUT/$name-fsck.log" 2>&1 ||
+            ! mcopy -n -i "$logs" '::/*.txt' "$saved" ||
+            ! grep -aqF 'TEST: hwtest result pass' "$saved"; then
+            verdict="FAIL (the saved log is not whole on the stick)"
+        elif ! python3 -I tests/gpt_disk.py outside "$OUT/$name-stick.raw" 2; then
+            verdict="FAIL (the stick changed outside TOREN-LOGS)"
         fi
     fi
     if [[ "$name" = virtio-blk-driver && "$verdict" = OK ]]; then
@@ -1262,9 +1311,9 @@ while read -r name _; do
                 echo "      -- disk start and NVMe driver output --"
                 grep -aE '^(nvme:|ahci:|Disk:|PCI|tfs-server:|fsread)' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
                 ;;
-            xhci-driver*|usb-keyboard-boot|usb-keyboard-shell|usb-hub-shell)
+            xhci-driver*|usb-keyboard-boot|usb-keyboard-shell|usb-hub-shell|hwtest-usb-log)
                 echo "      -- xHCI driver serial output --"
-                grep -aE '^(xhci-driver:|USB probe:)' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
+                grep -aE '^(xhci-driver:|USB probe:|Log |Process |part-server:|fsread:)' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
                 if [ -s "$OUT/$name.input" ]; then
                     echo "      -- xHCI input fixture --"
                     sed 's/^/      /' "$OUT/$name.input"

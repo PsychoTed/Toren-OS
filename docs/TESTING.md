@@ -8,7 +8,7 @@ Rule: a milestone in [ROADMAP.md](ROADMAP.md) is complete when its tests exist a
 
 ## Status (`main`, 2026-12-17)
 
-- **`make test`** runs 91 QEMU cases (`CASES` in `tests/run.sh`), without graphics: BIOS and UEFI,
+- **`make test`** runs 92 QEMU cases (`CASES` in `tests/run.sh`), without graphics: BIOS and UEFI,
   1–20 cores, the self-test kernel with 75 self-tests and the release kernel, crash and fault-injection
   cases, user-mode drivers (xHCI, virtio-blk, AHCI), TFS on disk, the installer (its encrypted disk is then read back from the host with `tfs-recovery`), power off and restart.
   See the next section. The graphical session is checked against QEMU framebuffer dumps by
@@ -109,6 +109,13 @@ of the shipped kernel (when decided: 380 KiB with self-tests, 272 KiB without).
   owned physical blocks, the sleep timing contract, the kernel stacks and kernel threads).
   `aslr` starts `elftest` and `hello` eight times each and requires a new address for code, stack,
   startup page and mapping window every time (DOS-228), and checks the extreme random values.
+  `user_relro` checks `mem_read_only` and that a program that writes to its relocated tables is
+  stopped by a page fault (DOS-234).
+  `user_fpu` runs more programs than CPUs with every x87 and SSE register full, checks that each keeps its own
+  through system calls, preemption and moves between CPUs, and that new processes and threads find only the
+  initial values (DOS-233). QEMU's TCG never raises #XM, so that part is only tested under KVM and on hardware.
+  Before the first case, `tests/check-kernel-simd.py` disassembles both kernels and fails if an instruction uses
+  those registers. The line `fpu_switch_cost` is the time a switch takes for them, for information.
   The stack test fills all slots, reuses a slot 200 times and simulates a page fault mid-allocation
   (see MEMORY.md, Kernel stacks). The test for
   threads requires time slicing: a thread that spins without yielding the CPU must not stall the test.
@@ -311,6 +318,10 @@ only the sizes exist.
 The hardware test ISO runs the self-test case, the stress test and the hardware commands on a real
 PC, with every disk read-only, and ends with a PASS/FAIL summary and a machine name: see
 [HWTEST.md](HWTEST.md).
+
+The case `hwtest-usb-log` runs the same test in QEMU on every pull request, with a USB stick that has a
+`TOREN-LOGS` partition: the test must pass, and its log must be on the stick, whole and in a clean file
+system, with nothing outside the partition changed (DOS-235).
 
 ## Checked arithmetic (`make kernel-lint`)
 

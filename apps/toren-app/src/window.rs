@@ -10,6 +10,7 @@
 
 extern crate alloc;
 
+use crate::picks::{self, Picks};
 use crate::pixels::{MAX_LENGTH, Pixels};
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -20,8 +21,9 @@ use libtoren::{
     Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, clock_get, flags,
     mem_create, rights, startup::Startup,
 };
-use toren_gui::app::{App, Button, Environment, Layout, Pointer, Ui};
+use toren_gui::app::{App, Button, Environment, Layout, PickError, PickedFile, Pointer, Ui};
 use toren_gui::{CloseDecision, Size, WindowControl};
+use toren_gui_proto::pick::chosen_name;
 use toren_gui_proto::{
     ClientEvent, ClientMessage, CompositorEvent, CompositorMessage, Damage, MAX_ENCODED,
     ObjectKind, PickRequest, PickTexts, PointerButton, PointerEvent, Rejection,
@@ -227,6 +229,8 @@ fn window<A: App>(
                         // Every key and button counts as released.
                         ui.key(0, false);
                         ui.pointer(0, 0, Pointer::Leave);
+                        // The dialog went away with the old desktop.
+                        ui.set_file_picked(Err(PickError::Unavailable));
                     }
                     Ok(None) => break,
                     Err(e) => return Err(e),
@@ -525,7 +529,7 @@ fn run_window<A: App>(
     // connection if the old one never answered.
     let mut data_serial = None;
     if crate::data::asking() || crate::data::pending() {
-        match ask_data(ep)? {
+        match ask_pick(ep, PickRequest::app_data(), &PickTexts::NONE)? {
             CompositorEvent::PickStarted { serial } => data_serial = Some(serial),
             // A window the session started itself, or no powerbox.
             _ => {
@@ -539,6 +543,9 @@ fn run_window<A: App>(
         return Err(Error::InvalidArgument);
     }
 
+    // The file dialog the app asked for; its serials belong to this
+    // connection, and a file chosen but not handed over closes with it.
+    let mut picks: Picks<toren_fs::FileHandle> = Picks::new();
     let mut candidate: Option<Surface> = None;
     let mut resizing = false;
     let mut awaiting_frame = false;
@@ -574,24 +581,30 @@ fn run_window<A: App>(
         }
         // Window events (configure, close, frame credit), then input.
         loop {
-            let (event, handle) = request_with_handle(ep, ClientEvent::NextEvent)?;
+            let (event, handle, name) = request_with_handle(ep, ClientEvent::NextEvent)?;
             if input(ui, event) {
                 busy = true;
                 continue;
             }
             match event {
                 CompositorEvent::Rejected(Rejection::NoEvent) => break,
-                // The data folder (the only pick `toren-app` makes yet).
+                // The data folder, or the file the app asked the user for.
                 CompositorEvent::FileChosen { serial, kind } => {
                     let handle = handle.ok_or(Error::InvalidArgument)?;
                     if Some(serial) == data_serial && kind == ObjectKind::Folder {
                         crate::data::arrived(Some(handle));
                     } else {
-                        drop(OwnedHandle::from_received(handle));
+                        // Closes the handle if it answers no open pick.
+                        let file = toren_fs::FileHandle::from_received(handle);
+                        picks.chosen(serial, kind, name, file);
                     }
                 }
-                CompositorEvent::PickEnded { serial, .. } => {
-                    if Some(serial) == data_serial {
+                CompositorEvent::PickEnded { serial, reason } => {
+                    if let Some(result) = picks.ended(serial, reason) {
+                        ui.set_file_picked(result.map(|(name, file)| {
+                            PickedFile::new(name, crate::files::Granted(file))
+                        }));
+                    } else if Some(serial) == data_serial {
                         data_serial = None;
                         // Ended without a folder: none this session.
                         if crate::data::pending() {
@@ -651,6 +664,25 @@ fn run_window<A: App>(
                 CompositorEvent::Rejected(Rejection::NoEvent) => break,
                 event if input(ui, event) => busy = true,
                 _ => return Err(Error::InvalidArgument),
+            }
+        }
+        // The app wants a file dialog: ask at once, while the click or key
+        // counts as recent. A window has one pick open at a time, so it
+        // waits for the data folder's answer.
+        if data_serial.is_none()
+            && let Some(wanted) = ui.take_pick()
+        {
+            busy = true;
+            let started = match picks::request(&wanted) {
+                Some((request, extensions)) => {
+                    let texts = picks::texts(&wanted, &extensions);
+                    picks::answer(ask_pick(ep, request, &texts)?)
+                }
+                None => Err(PickError::Failed),
+            };
+            match started {
+                Ok(serial) => picks.started(serial),
+                Err(why) => ui.set_file_picked(Err(why)),
             }
         }
         if ui.closed() {
@@ -805,11 +837,15 @@ fn request(ep: Endpoint, event: ClientEvent) -> Result<CompositorEvent, Error> {
     exchange(ep, event, None)
 }
 
-/// Ask for the app's data folder (a pick of kind `AppData`).
-fn ask_data(ep: Endpoint) -> Result<CompositorEvent, Error> {
+/// Ask for a pick: the app's data folder, or a file dialog.
+fn ask_pick(
+    ep: Endpoint,
+    request: PickRequest,
+    texts: &PickTexts<'_>,
+) -> Result<CompositorEvent, Error> {
     let mut storage = [0; MAX_ENCODED];
     let mut message = Message::new(&mut storage)?;
-    ClientMessage::write_pick(&mut message, 0, PickRequest::app_data(), &PickTexts::NONE)
+    ClientMessage::write_pick(&mut message, 0, request, texts)
         .map_err(|_| Error::InvalidArgument)?;
     ep.call(&mut message, Deadline::Never)?;
     let reply = CompositorMessage::read_ipc(&message).map_err(|_| Error::InvalidArgument)?;
@@ -819,12 +855,12 @@ fn ask_data(ep: Endpoint) -> Result<CompositorEvent, Error> {
     Ok(reply.event)
 }
 
-/// A request whose answer may carry a capability (`FileChosen`); the
-/// caller owns it.
+/// A request whose answer may carry a capability and a file name
+/// (`FileChosen`); the caller owns the capability.
 fn request_with_handle(
     ep: Endpoint,
     event: ClientEvent,
-) -> Result<(CompositorEvent, Option<Handle>), Error> {
+) -> Result<(CompositorEvent, Option<Handle>, String), Error> {
     let mut storage = [0; MAX_ENCODED];
     let mut message = Message::new(&mut storage)?;
     ClientMessage {
@@ -842,7 +878,8 @@ fn request_with_handle(
         }
         return Err(Error::InvalidArgument);
     }
-    Ok((reply.event, handle))
+    let name = chosen_name(message.bytes()).map_or_else(String::new, String::from);
+    Ok((reply.event, handle, name))
 }
 
 fn exchange(

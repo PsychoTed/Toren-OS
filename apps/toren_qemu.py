@@ -15,6 +15,9 @@ Nothing here knows a particular app. It needs:
   **logical pixels relative to the window's content** (below the title bar),
   the same numbers as `SemanticNode::bounds` in a headless test; flags are
   any of ` focused`, ` selected`, ` disabled`, ` checked`;
+- the compositor's `test-menu-trace` in the same ISO (`make iso
+  USER_FEATURES=gui-control-server/test-menu-trace APP_FEATURES=...`): it prints
+  where the pointer is after every batch of motion (`gui-pointer: <x> <y>`);
 - `qemu-system-x86_64` (KVM not needed) and, for BIOS boot, nothing else.
 
 How it works, so a check can do the same by hand:
@@ -32,9 +35,12 @@ How it works, so a check can do the same by hand:
    left, the 40-pixel top row, 16 more, and the 24-pixel title bar
    (`user/gui-control-server/src/placement.rs`). The pointer is a PS/2
    mouse that moves in logical pixels at every `display.scale`, so screen
-   point = (16 + x, 80 + y) for a node's (x, y). `Toren.home()` pushes the
-   pointer into the top left corner (the compositor clamps it), after which
-   relative moves are exact.
+   point = (16 + x, 80 + y) for a node's (x, y). `Toren.home()` reads where
+   the pointer is and moves it to the top left corner. Every move waits for
+   the compositor to report the pointer there, so a click never overtakes
+   the motion before it (GUI-153): QEMU sends a button at once but a long
+   motion in parts, and never push the pointer into a screen edge to
+   learn its position, since motion merged across the edge ends elsewhere.
 4. Input goes through QMP: `send-key` with QEMU key names (`ret`, `esc`,
    `kp_add`, `a`, `shift`...), `input-send-event` with `rel` axes and `btn`
    events. Each event is followed by a short pause so that press, motion and
@@ -357,10 +363,38 @@ class Toren:
         self.qmp("send-key", {"keys": [{"type": "qcode", "data": n} for n in names]})
         time.sleep(PAUSE)
 
+    def pointer(self, after=0):
+        """Where the compositor last said the pointer is, after transcript
+        offset `after`; None before its first line there."""
+        complete = self.transcript[after:self.transcript.rfind(b"\n") + 1]
+        found = re.findall(rb"gui-pointer: ([0-9]+) ([0-9]+)", complete)
+        return (int(found[-1][0]), int(found[-1][1])) if found else None
+
+    def wait_pointer(self, check, after, timeout=30):
+        """Wait until the pointer's newest position after `after` passes."""
+        deadline = time.monotonic() + timeout
+        nudge = time.monotonic() + 0.5
+        while (at := self.pointer(after)) is None or not check(at):
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"the pointer is at {at} (None: compositor without "
+                                   "test-menu-trace?)")
+            if time.monotonic() > nudge:
+                # QEMU's mouse has room for five packets. Motion that did not
+                # fit stays in QEMU, with nothing for the guest to read, until
+                # the next mouse event: one without motion sends it.
+                self.qmp("input-send-event", {"events": [
+                    {"type": "rel", "data": {"axis": "x", "value": 0}}]})
+                nudge = time.monotonic() + 0.5
+            self.pump()
+        return at
+
     def move(self, dx, dy):
-        """Move the pointer by logical pixels (PS/2 steps of at most 100)."""
-        if self.cursor:
-            self.cursor = (self.cursor[0] + dx, self.cursor[1] + dy)
+        """Move the pointer by logical pixels (PS/2 steps of at most 100),
+        and wait until the compositor has it there."""
+        if not dx and not dy:
+            return
+        after = len(self.transcript)
+        self.cursor = target = (self.cursor[0] + dx, self.cursor[1] + dy)
         while dx or dy:
             sx, sy = max(-100, min(100, dx)), max(-100, min(100, dy))
             self.qmp("input-send-event", {"events": [
@@ -368,20 +402,21 @@ class Toren:
                 for axis, delta in (("x", sx), ("y", sy)) if delta]})
             dx, dy = dx - sx, dy - sy
             time.sleep(0.04)
-        time.sleep(PAUSE)
+        self.wait_pointer(lambda at: at == target, after)
 
     def home(self):
-        """The pointer to the screen's top left corner (0, 0)."""
-        self.cursor = None
-        self.move(-4000, -4000)
-        self.cursor = (0, 0)
+        """The pointer to the screen's top left corner (0, 0), from wherever
+        it is: one step tells."""
+        after = len(self.transcript)
+        self.qmp("input-send-event", {"events": [
+            {"type": "rel", "data": {"axis": "x", "value": -1}}]})
+        self.cursor = self.wait_pointer(lambda at: True, after)
+        self.move(-self.cursor[0], -self.cursor[1])
 
     def point(self, x, y):
         """The pointer to (x, y) in the window's content, logical pixels."""
-        tx, ty = CONTENT[0] + x, CONTENT[1] + y
         cx, cy = self.cursor
-        self.move(tx - cx, ty - cy)
-        self.cursor = (tx, ty)
+        self.move(CONTENT[0] + x - cx, CONTENT[1] + y - cy)
 
     def button(self, down, button="left"):
         self.qmp("input-send-event", {"events": [

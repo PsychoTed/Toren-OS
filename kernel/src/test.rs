@@ -587,6 +587,8 @@ pub fn run() -> ! {
                 None => line(format_args!("ibpb_cost none")),
             }
         }
+        #[cfg(target_arch = "x86_64")]
+        line(format_args!("fpu_switch_cost tsc={}", arch::fpu::switch_cost()));
         let same = crate::usertest::ipc_roundtrip_us(0, 0);
         let cross = if arch::smp::online_count() > 1 { crate::usertest::ipc_roundtrip_us(0, 1).map(Some) } else { Some(None) };
         crate::sched::sleep_ms(20);

@@ -70,6 +70,9 @@ mod power_view;
 #[cfg(any(target_os = "none", test))]
 mod pointer;
 
+#[cfg(any(target_os = "none", test))]
+mod dialog_guard;
+
 #[cfg(target_os = "none")]
 mod launch_worker;
 #[cfg(target_os = "none")]
@@ -289,6 +292,7 @@ mod target {
                 watch: super::app_end::Watch::default(),
                 notice: None,
                 pointer: super::pointer::Route::default(),
+                guard: super::dialog_guard::DialogGuard::default(),
                 state_requests: [None; 8],
                 indicator_until: None,
                 swallowed: 0,
@@ -372,7 +376,7 @@ mod target {
                         core::slice::from_ref(&display),
                         &trusted,
                         &mut trusted_power,
-                        |_| Ok(()),
+                        |_, _| Ok(()),
                     )
                     .map_err(|_| input_failure(input))?;
                     if more {
@@ -527,6 +531,9 @@ mod target {
             &mut service,
             |blocking, slots, (compositor, pixels)| -> Result<u64, SessionError> {
                 let mut opened = 0;
+                if let Some(managed) = pixels.managed.as_deref_mut() {
+                    managed.watch_front(trusted.get())?;
+                }
                 if !trusted.get() {
                     opened = serve_powerbox(&mut link, slots, compositor, pixels, notification)?;
                 }
@@ -634,8 +641,14 @@ mod target {
                     // intent once per input batch, after both axes have moved.
                     let mut menu_motion = false;
                     let mut pointer_changed = false;
-                    let on_input = |event| {
+                    #[cfg(feature = "test-menu-trace")]
+                    let mut pointer_moved = false;
+                    let on_input = |event, time| {
                         menu_motion = matches!(event, Update::PointerMove { .. });
+                        #[cfg(feature = "test-menu-trace")]
+                        {
+                            pointer_moved |= menu_motion;
+                        }
                         match event {
                             Update::KeyChanged(key) => {
                                 #[cfg(feature = "test-glass")]
@@ -777,12 +790,18 @@ mod target {
                                         && key.scancode != 0x43
                                         && (!pixels.launcher || key.scancode != 0x42))
                                 {
+                                    let held = key.pressed
+                                        && match pixels.managed.as_deref_mut() {
+                                            Some(managed) => managed.holds_press(time)?,
+                                            None => false,
+                                        };
                                     window_key(
                                         slots,
                                         compositor,
                                         &mut selected,
                                         &mut window_serial,
                                         key,
+                                        held,
                                         &mut shown,
                                     )?;
                                 }
@@ -829,7 +848,9 @@ mod target {
                                 } else {
                                     PointerButton::Middle
                                 };
-                                if let Some(managed) = pixels.managed.as_mut() {
+                                if let Some(managed) = pixels.managed.as_mut()
+                                    && !(pressed && managed.holds_press(time)?)
+                                {
                                     managed.route_pointer(slots, |r, under, grabbed| {
                                         if pressed {
                                             r.press(button, under, grabbed)
@@ -932,7 +953,10 @@ mod target {
                                         }
                                         managed.pointer.reset();
                                     }
-                                    if pressed && action == Action::None {
+                                    if pressed
+                                        && action == Action::None
+                                        && !managed.holds_press(time)?
+                                    {
                                         managed.route_pointer(slots, |r, under, grabbed| {
                                             r.press(PointerButton::Left, under, grabbed)
                                         });
@@ -1013,6 +1037,11 @@ mod target {
                         on_input,
                     )
                     .map_err(|_| input_failure(handle))?;
+                    #[cfg(feature = "test-menu-trace")]
+                    if pointer_moved && let Some(managed) = pixels.managed.as_ref() {
+                        let Point(x, y) = managed.layout.cursor();
+                        super::input::trace_cursor(x, y);
+                    }
                     if pointer_changed
                         && !trusted.get()
                         && let Some((cursor, origins, focus, order)) = previous
@@ -1926,12 +1955,12 @@ mod target {
         displays: &[Display],
         trusted: &Cell<bool>,
         trusted_power: &mut TrustedPower,
-        mut on_input: impl FnMut(Update) -> Result<(), Error>,
+        mut on_input: impl FnMut(Update, u64) -> Result<(), Error>,
     ) -> Result<bool, Error> {
         drain_batch(
             keyboard,
             |events| input_read(input, events),
-            |update| {
+            |update, time| {
                 match update {
                     Update::Overflow => {
                         let _ = debug_write("gui-control-server: input overflow; keys released\n");
@@ -1962,7 +1991,7 @@ mod target {
                         }
                     }
                     Update::KeyChanged(key) if !trusted.get() => {
-                        on_input(Update::KeyChanged(key))?;
+                        on_input(Update::KeyChanged(key), time)?;
                         #[cfg(feature = "test-trace")]
                         let _ = debug_write("gui-control-server: input key\n");
                     }
@@ -1972,7 +2001,7 @@ mod target {
                     | Update::PointerWheel { .. }
                         if !trusted.get() =>
                     {
-                        on_input(update)?
+                        on_input(update, time)?
                     }
                     Update::Ignored
                     | Update::KeyChanged(_)
@@ -2105,6 +2134,7 @@ mod target {
         selected: &mut usize,
         serial: &mut u64,
         key: KeyEvent,
+        held: bool,
         shown: &mut [WindowView; 8],
     ) -> Result<(), Error> {
         const NEXT_WINDOW: u16 = 0x43; // F9
@@ -2120,6 +2150,7 @@ mod target {
         if !global && !(prompt && matches!(key.scancode, WAIT | CLOSE_ANYWAY)) {
             if let Some(connection) = slots.get_mut(*selected).and_then(Option::as_mut)
                 && !prompt
+                && !held
             {
                 connection.client.key(key.scancode, key.pressed);
             }
@@ -2228,6 +2259,8 @@ mod target {
         /// The slot of the last launched app, until its first frame.
         launched: Option<usize>,
         pointer: super::pointer::Route,
+        /// Keeps presses from a trusted dialog that just came to the front.
+        guard: super::dialog_guard::DialogGuard,
         /// Window states apps asked for, applied in the next pass.
         state_requests: [Option<WindowState>; 8],
         /// The full-screen indicator shows until then.
@@ -2283,6 +2316,30 @@ mod target {
                     .as_ref()?
                     .button_state(self.layout.cursor(), self.desktop.apps_rect()),
             )
+        }
+
+        /// Note which trusted window is in front, if one is. Called in every
+        /// pass, so the wait starts when the dialog comes to the front.
+        fn watch_front(&mut self, secure_attention: bool) -> Result<(), Error> {
+            let front = self
+                .layout
+                .focus()
+                .filter(|slot| !secure_attention && self.trusted & (1 << slot) != 0);
+            self.guard.focused(front, clock_get()?);
+            Ok(())
+        }
+
+        /// Whether a press made at `time` came too soon for the trusted
+        /// dialog in front (GUI-171). Releases always pass.
+        fn holds_press(&mut self, time: u64) -> Result<bool, Error> {
+            // The focus may have moved earlier in the same batch of input.
+            self.watch_front(false)?;
+            let holds = self.guard.holds(time);
+            #[cfg(feature = "test-powerbox")]
+            if holds {
+                let _ = debug_write("gui-control-server: press held from a new dialog\n");
+            }
+            Ok(holds)
         }
 
         /// Route one pointer input to the window that should hear it
@@ -3103,6 +3160,7 @@ mod target {
                     managed.pending_titles[slot] = None;
                     managed.title_after[slot] = 0;
                     managed.trusted &= !(1 << slot);
+                    managed.guard.closed(slot);
                     self.windows[slot].fill(0);
                     if let Some(store) = self.store.as_mut() {
                         store.close(slot)?;
@@ -3298,7 +3356,13 @@ mod target {
                     }
                     self.repaint_managed(Rect(x, y + bar, area.width, area.height))?;
                 }
-                return Ok(Some(clock_get()?));
+                let now = clock_get()?;
+                if let Some(managed) = self.managed.as_deref_mut()
+                    && managed.trusted & (1 << slot) != 0
+                {
+                    managed.guard.drawn(slot, now);
+                }
+                return Ok(Some(now));
             }
             let row_bytes = area.width as usize * 4;
             let window = &mut self.windows[slot];

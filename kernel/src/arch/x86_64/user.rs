@@ -160,7 +160,7 @@ pub fn init_cpu() {
     wrmsr(KERNEL_GS_BASE, 0);
     wrmsr(FS_BASE, 0);
     cpu::enable_syscall();
-    disable_fpu();
+    super::fpu::init_cpu();
     disable_fsgsbase();
 }
 
@@ -183,20 +183,6 @@ fn disable_fsgsbase() {
 /// Är FSGSBASE på i den här kärnans CR4? Ska alltid vara nej.
 pub fn fsgsbase_enabled() -> bool {
     Control::Cr4.read() & CR4_FSGSBASE != 0
-}
-
-/// Flyttal och SIMD av, tills deras tillstånd sparas per tråd: annars kunde
-/// ett program läsa ett annat programs register (x87, SSE, AVX). CR0.EM ger
-/// #NM för x87, och utan CR4.OSFXSR/OSXSAVE ger SSE och AVX #UD, så ett
-/// program som försöker avslutas i stället för att se någon annans data.
-/// Kärnan använder själv inga flyttal (målet bygger med mjukvaruflyttal).
-fn disable_fpu() {
-    // SAFETY: These changes disable only user floating-point facilities
-    // during CPU setup and leave all pinned bits in the requested values.
-    unsafe {
-        Control::Cr0.write((Control::Cr0.read() | (1 << 2)) & !(1 << 1)).expect("disable x87");
-        Control::Cr4.write(Control::Cr4.read() & !((1 << 9) | (1 << 10) | (1 << 18))).expect("disable SIMD state");
-    }
 }
 
 /// Hoppa till användarläge i den nuvarande trådens adressrymd. Kommer

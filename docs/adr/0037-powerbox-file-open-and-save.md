@@ -277,6 +277,13 @@ granted objects and returns `PermissionDenied` elsewhere.
    allow" checkbox and persistent grants, and `RecentFiles` answers. Revocation on app exit is delivered between dialogs (`AppGone` waits while a dialog is
    open), which can delay it by one dialog.
 
+   *Amended for GUI-171 (2026-12-22):* the app chooses when its dialog opens, so it could invite a
+   double click whose second press lands on Open or Save. The compositor therefore drops key and
+   button presses for a trusted window for half a second, counted from its first frame and again each
+   time it returns to the front (`dialog_guard.rs`). It judges a press by the kernel's time stamp, so
+   one that waited in the queue while the dialog was drawn is dropped too. Closing the dialog from
+   its title bar, switching windows and the secure attention keys always work.
+
    *Amended in step 4b (2026-12-20):* the parts moved out of step 4, with these choices:
    - **Opening the page.** The compositor draws a padlock button left of minimize in every launched
      app's title bar (not the terminal's, not a dialog's) instead of a title-bar menu, since there is
@@ -312,6 +319,20 @@ granted objects and returns `PermissionDenied` elsewhere.
      row now also revokes every row opened or created through it (a removed folder takes its files
      with it).
 5. **Toolkit**: the commands and `FileHandle`; then Notepad as the first user.
+
+   *Amended in step 5 (toolkit part, 2026-12-22):* open and save, one file each. Differences from
+   section 7:
+   - The commands are `Task::OpenFile` and `Task::SaveFile`, and the answer comes through
+     `App::file_picked`, like `App::data_ready`. `Task` carries no message type today; when ADR-0041
+     changes `Task`, this can become a constructor argument.
+   - The handle is `PickedFile { read(max), replace }`. Apps must state how much they read, so a huge
+     file cannot fill the heap. It wraps a `FileAccess` trait: `toren-app` implements it with
+     `toren-fs`, and an app's host tests with a fake. The toolkit has its own `FileError` because it
+     does not depend on any Toren crate that makes system calls.
+   - Nothing reaches the app before the pick ended with `Done` and exactly one file. On any other
+     ending, a folder, a second file or a lost compositor, the capability is closed.
+   - Reads and writes block the window, as `toren_app::data` does, until `Task::perform` exists.
+   - Not yet: `open_folder`, `recent_files`, several files, `keep()`.
 
 ## Alternatives considered
 

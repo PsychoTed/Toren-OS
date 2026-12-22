@@ -148,12 +148,16 @@ fn copy_from_dma(offset: u64, to: *mut u8, len: usize) {
     fence(Ordering::Acquire);
     // SAFETY: `offset..offset + len` lies in a storage DMA range this process mapped; the
     // device finished with it (its transfer event was consumed). The caller owns `to`.
-    unsafe { core::ptr::copy_nonoverlapping((DMA_VA + offset) as *const u8, to, len) };
+    unsafe {
+        core::ptr::copy_nonoverlapping((libtoren::window(DMA_VA) + offset) as *const u8, to, len)
+    };
 }
 
 fn copy_to_dma(from: *const u8, offset: u64, len: usize) {
     // SAFETY: as `copy_from_dma`; no transfer uses the range now.
-    unsafe { core::ptr::copy_nonoverlapping(from, (DMA_VA + offset) as *mut u8, len) };
+    unsafe {
+        core::ptr::copy_nonoverlapping(from, (libtoren::window(DMA_VA) + offset) as *mut u8, len)
+    };
     fence(Ordering::SeqCst);
 }
 

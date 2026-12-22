@@ -18,6 +18,8 @@ prints its semantic tree after every frame that changed it.
    kept grant is written to /config/powerbox/grants.
 4. A second pick saves, suggesting `new.txt`: Enter creates the file (empty)
    and grants it; `ls /user` in the shell shows it.
+   Enter (first dialog) and clicks where Save will be (this one), pressed
+   while the dialog opens, must do nothing (GUI-171).
 5. A third pick asks for the kept files (`RecentFiles`, no dialog): the
    powerbox grants notes.txt again by its object number.
 6. The app's Permissions page opens and lists notes.txt; while it shows,
@@ -32,6 +34,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 # The QEMU and QMP helpers of the calculator's check.
@@ -41,6 +44,7 @@ calc = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(calc)
 
 TRACE = re.compile(rb"powerbox: semantics((?: \[[A-Za-z]+ \"[^\"]*\" [0-9,]+[a-z ]*\])+)\r?\n")
+HELD = b"gui-control-server: press held from a new dialog"
 FLAGGED = re.compile(r'\[([A-Za-z]+) "([^"]*)" [0-9,]+([a-z ]*)\]')
 
 
@@ -65,6 +69,29 @@ def focused(transcript):
         if "focused" in flags:
             return (role, name)
     return None
+
+
+def press_early(guest, press, done, chosen):
+    """Press again and again while a dialog opens, as an app could trick the
+    user into: the dialog must not hear it (GUI-171). Stops at the first press
+    the compositor held, which is within half a second of the dialog's frame.
+    """
+    deadline = time.monotonic() + 90
+    held = guest.transcript.count(HELD)
+    while guest.transcript.count(HELD) == held:
+        if chosen in guest.transcript:
+            raise ValueError(f"a press made as the dialog opened picked: {chosen.decode()}")
+        if time.monotonic() > deadline:
+            raise ValueError("no press was held from the new dialog")
+        press()
+        guest.pump()
+    guest.wait(done, timeout=30)
+    # The dialog is ready for the user after half a second. A held press that
+    # got through would have picked by then.
+    time.sleep(1)
+    guest.pump()
+    if chosen in guest.transcript:
+        raise ValueError(f"a held press picked: {chosen.decode()}")
 
 
 def check_trust_border(monitor):
@@ -96,6 +123,18 @@ def check_trust_border(monitor):
                 if (actual == marker) != bool(u or v):
                     raise ValueError(f"trust border at {x},{y} offset {u},{v}: {actual.hex()}")
     print("Powerbox: all four trust arcs have the fixed marker colour")
+    # The dialog's own pixels start inside the 3 px border.
+    return left + 3, bottom - 2
+
+
+def confirm_button(transcript, corner):
+    """The middle of the dialog's last button (Open or Save) on the screen.
+    `corner` is the bottom left of the dialog's pixels."""
+    rects = re.findall(rb'\[(Window|Button) "[^"]*" (\d+),(\d+),(\d+),(\d+)',
+                       TRACE.findall(transcript)[-1])
+    height = int(rects[0][4])
+    x, y, w, h = map(int, rects[-1][1:])
+    return corner[0] + x + w // 2, corner[1] - height + y + h // 2
 
 
 def check(args, monitor):
@@ -122,7 +161,9 @@ def check(args, monitor):
             guest.wait(lambda t: b"gui-control-server: powerbox connected" in t, timeout=90)
             print("Powerbox: started with the desktop and connected")
 
-            nodes = guest.wait(tree, timeout=90)
+            press_early(guest, lambda: calc.key(monitor, "ret"), tree, b'"/user/Documents"')
+            print("Powerbox: Enter pressed as the dialog opens does nothing")
+            nodes = tree(transcript)
             buttons = [name for role, name in nodes if role == "Button"]
             if nodes[0] != ("Window", "Open file") or buttons != [
                     "Up", "Documents/", "notes.txt", "Cancel", "Open"]:
@@ -131,7 +172,7 @@ def check(args, monitor):
                 raise ValueError(f"dialog not in /user: {nodes}")
             print("Powerbox: the dialog lists /user (Documents/, notes.txt)")
             guest.wait(lambda t: b"powerbox: ready" in t)
-            check_trust_border(monitor)
+            confirm = confirm_button(transcript, check_trust_border(monitor))
             if args.screenshot:
                 calc.qmp(monitor, "screendump", {"filename": os.path.abspath(args.screenshot),
                                                  "format": "png"})
@@ -156,6 +197,9 @@ def check(args, monitor):
             guest.wait(lambda t: any((role, name) == keep and "checked" in flags
                                      for role, name, flags in flagged(t) or []), timeout=30)
             print("Powerbox: Tab, Space ticks \"open this file again later\"")
+            # The save dialog opens in the same place: wait for it with the
+            # pointer, still in the top left corner, on its Save button.
+            calc.move(monitor, *confirm)
             for name in ("down", "ret"):
                 calc.key(monitor, name)
             guest.wait(lambda t: b"gui-control-server: pick chosen notes.txt" in t, timeout=30)
@@ -170,7 +214,9 @@ def check(args, monitor):
                 nodes = tree(t)
                 return nodes and nodes[0] == ("Window", "Save file") and (
                     "Label", "File name: new.txt_") in nodes
-            guest.wait(save_dialog, timeout=30)
+            press_early(guest, lambda: calc.click(monitor), save_dialog,
+                        b"gui-control-server: pick chosen new.txt")
+            print("Powerbox: a click on Save as the dialog opens does not save")
             calc.key(monitor, "ret")
             guest.wait(lambda t: b"gui-control-server: pick chosen new.txt" in t, timeout=30)
             mark = len(transcript)

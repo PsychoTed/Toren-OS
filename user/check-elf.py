@@ -23,12 +23,15 @@ def check(path):
         raise ValueError(f"{path}: expected a position-independent executable")
     entry = int(re.search(r"Entry point address:\s+(0x[0-9a-f]+)", header).group(1), 16)
     segments = []
+    relro = None
     for line in readelf(path, "--program-headers").splitlines():
         fields = line.split()
         if not fields:
             continue
         if fields[0] == "INTERP":
             raise ValueError(f"{path}: wants a dynamic linker")
+        if fields[0] == "GNU_RELRO":
+            relro = (int(fields[2], 16), int(fields[2], 16) + int(fields[5], 16))
         if fields[0] != "LOAD":
             continue
         start = int(fields[2], 16)
@@ -53,6 +56,7 @@ def check(path):
         if tag in {"NEEDED", "TEXTREL", "JMPREL", "REL", "RELR"} or tag.startswith("ANDROID"):
             raise ValueError(f"{path}: {tag} in the dynamic section")
     relocations = 0
+    relocated = []
     for line in readelf(path, "--relocs").splitlines():
         entry = re.match(r"([0-9a-f]{16})\s+[0-9a-f]{16}\s+(\S+)", line)
         if not entry:
@@ -63,6 +67,17 @@ def check(path):
         if not any(start <= target and target + 8 <= end and "W" in flags for start, end, flags in segments):
             raise ValueError(f"{path}: relocation of read-only memory at {target:#x}")
         relocations += 1
+        relocated.append(target)
+    # libtoren::relocate then makes the pages of PT_GNU_RELRO read-only: whole pages that no other
+    # writable data shares.
+    if relro is None or relro[1] % 4096 != 0:
+        raise ValueError(f"{path}: no page-aligned GNU_RELRO")
+    for start, end, flags in segments:
+        inside = relro[0] <= start and end <= relro[1]
+        if not inside and start < relro[1] and end > relro[0] // 4096 * 4096:
+            raise ValueError(f"{path}: GNU_RELRO shares a page with other data")
+    if not any(relro[0] <= target < relro[1] for target in relocated):
+        raise ValueError(f"{path}: no relocated table in GNU_RELRO")
     print(f"{path}: static PIE, {relocations} relocations, page-separated W^X segments")
 
 

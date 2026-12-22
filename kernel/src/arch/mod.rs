@@ -24,6 +24,7 @@
 //! - `cpu_index() -> usize`     den här CPU:ns index (0 = BSP), unikt per kärna och
 //!                              mindre än `sync::MAX_CPUS` (fler kärnor startas inte)
 //! - `context::{switch, init_stack, enable_interrupts}`  (trådar)
+//! - `fpu::State::{initial, save, load}`  a user thread's floating-point and SIMD registers
 //! - `switch_stack(top, f)`     byt till kärnans egen stack
 //! - `random_u64()`, `read_fault_address()`, `security()`
 //! - `hw_seed(&mut [u64]) -> usize`, `cycle_counter() -> u64`  (for `crate::entropy`)
