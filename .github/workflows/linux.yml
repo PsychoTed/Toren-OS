@@ -35,10 +35,10 @@ jobs:
       - uses: actions/checkout@v6
       - run: |
           rustup component add rustfmt clippy
-          rustup target add x86_64-unknown-linux-musl
+          rustup target add x86_64-unknown-linux-musl x86_64-pc-windows-msvc
       - uses: ./.github/actions/apt-packages
         with:
-          packages: busybox-static
+          packages: busybox-static wine64
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked --target x86_64-unknown-none -- -D warnings

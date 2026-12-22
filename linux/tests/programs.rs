@@ -4,7 +4,7 @@
 //! and the same end, and leave the same files. Most are compiled twice: statically with musl, and
 //! dynamically with this system's glibc. Needs the Rust target `x86_64-unknown-linux-musl`
 //! (`rustup target add`), which brings its own musl, a static BusyBox (`apt install
-//! busybox-static`), and programs that every Ubuntu or Debian for developers has: Bash, coreutils,
+//! busybox-static`), Wine (`apt install wine64`) with the Rust target `x86_64-pc-windows-msvc`, and programs that every Ubuntu or Debian for developers has: Bash, coreutils,
 //! Perl and Python.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -909,4 +909,95 @@ fn python() {
     f.file("test.py", include_bytes!("programs/test.py"));
     let ours = compare_in(&f, &python, &["-B", "test.py"], b"typed\n");
     assert_eq!(ours.status, Some(3));
+}
+
+/// Compile `tests/programs/windows.rs` for Windows.
+fn compile_for_windows() -> PathBuf {
+    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("windows.exe");
+    let status = Command::new("rustc")
+        .args(["--edition=2024", "-O", "--target", "x86_64-pc-windows-msvc"])
+        .args(["-C", "panic=abort", "-C", "linker=rust-lld"])
+        .args([
+            "-C",
+            "link-arg=/entry:start",
+            "-C",
+            "link-arg=/nodefaultlib",
+        ])
+        .arg("-o")
+        .arg(&out)
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/programs/windows.rs"
+        ))
+        .status()
+        .expect("run rustc");
+    assert!(
+        status.success(),
+        "is the target x86_64-pc-windows-msvc installed?"
+    );
+    out
+}
+
+/// A Windows program in Wine, which brings its server as a second program. Wine is LGPL software: the test only
+/// runs it.
+#[test]
+fn wine() {
+    let programs = Path::new("/usr/lib/wine");
+    let modules = Path::new("/usr/lib/x86_64-linux-gnu/wine");
+    let (wine, server) = (programs.join("wine64"), programs.join("wineserver64"));
+    assert!(wine.exists(), "is wine64 installed?");
+
+    let mut f = Folder::new("wine");
+    f.needs(&wine);
+    f.needs(&server);
+    f.needs(&modules.join("x86_64-unix/ntdll.so"));
+    f.needs(Path::new("/usr/share/wine/nls"));
+    // The C library opens it by name when a thread ends.
+    f.needs(Path::new("/usr/lib/x86_64-linux-gnu/libgcc_s.so.1"));
+    // Wine's `C:`, as small as it can be. The date keeps Wine from filling it with everything it has.
+    f.file(".update-timestamp", b"disable\n");
+    let mut path = String::new();
+    for name in ["drive_c", "windows", "system32"] {
+        path = format!("{path}{name}/");
+        f.folder(&path);
+    }
+    f.folder("dosdevices");
+    f.link("dosdevices/c:", "../drive_c");
+    for name in ["kernel32.dll", "kernelbase.dll", "ntdll.dll"] {
+        let module = modules.join("x86_64-windows").join(name);
+        f.needs(&module);
+        f.file(&format!("{path}{name}"), &fs::read(module).unwrap());
+    }
+    let program = fs::read(compile_for_windows()).unwrap();
+    f.file("drive_c/test.exe", &program);
+
+    let busybox = Path::new("/usr/bin/busybox");
+    let args = [
+        "env",
+        &format!("WINEPREFIX={}", f.path.display()),
+        &format!("WINESERVER={}", server.display()),
+        "WINEDEBUG=-all",
+        "WINEDLLOVERRIDES=services.exe,explorer.exe,conhost.exe,wineboot.exe=",
+        wine.to_str().unwrap(),
+        "C:\\test.exe",
+    ];
+    let argv: Vec<&[u8]> = std::iter::once(&"busybox")
+        .chain(&args)
+        .map(|arg| arg.as_bytes())
+        .collect();
+    let start = Program {
+        file: &fs::read(busybox).unwrap(),
+        name: busybox.as_os_str().as_bytes(),
+        args: &argv,
+        env: &[],
+        folder: f.path.as_os_str().as_bytes(),
+    };
+    let (ours, _) = host::run(start, user(), b"", f.tree().0).expect("load the program");
+    let theirs = native(busybox, &args, b"", &f.path);
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    assert_eq!(
+        (text(&ours.stdout), text(&ours.stderr)),
+        (text(&theirs.stdout), text(&theirs.stderr))
+    );
+    assert_eq!((ours.status, theirs.status), (Some(3), Some(3)));
 }

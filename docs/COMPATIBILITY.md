@@ -71,7 +71,8 @@ Toren when the kernel has what it needs.
 | 6 | Threads | done | [up to 16](#on-toren) |
 | 7 | Sockets inside the machine, `select`, `epoll`, `eventfd`; Python's `asyncio` | done, except datagrams | kernel item 7 and [shared state](#processes) |
 | 8 | Network | | after 0.9 (ADR-0032) |
-| 9 | Graphical programs (the Wayland protocol against our window system) | | far off |
+| 9 | A small Windows program in text mode, through Wine | [done](#windows-wine) | kernel items 5, 6, 8 and 11 |
+| 10 | Graphical programs (the Wayland protocol against our window system) | | far off |
 
 Not web browsers, Steam or graphics first.
 
@@ -333,7 +334,12 @@ None of these is only for Linux; [API.md](API.md) lists most of them for native 
 
 Wine runs on top of the Linux layer once it is mature. We do not need to defeat Windows on Tuesday.
 
-The first goal is one small Windows program in text mode. Measured on Linux with Wine 9.0 from Ubuntu 24.04 and a program
+The first goal is one small Windows program in text mode. In the library's tests, Wine 9.0 runs one: it prints, uses a
+file and threads, and makes code while it runs (`linux/tests/programs/windows.rs`). That is on an ordinary
+Linux machine, with the smallest `C:` drive that Wine accepts and without its background programs. Toren still lacks what the
+list below says.
+
+Measured on Linux with Wine 9.0 from Ubuntu 24.04 and a program
 of ten lines that prints a text and writes a file, with the prefix (the folder with Wine's `C:` drive) made before:
 
 | | As installed | Without Wine's background programs |
