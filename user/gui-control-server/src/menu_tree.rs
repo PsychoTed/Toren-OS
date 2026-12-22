@@ -49,7 +49,8 @@ impl Target {
         match self {
             Self::App(id) => Some(id),
             Self::Place(_) => Some(FILES),
-            Self::Settings(_) => Some(SETTINGS),
+            Self::Settings(page) if SETTINGS_PAGES.contains(&page) => Some(SETTINGS),
+            Self::Settings(_) => Some(NO_APP),
             Self::Power(_) | Self::AutoHide | Self::Permissions(_) => None,
         }
     }
@@ -60,6 +61,10 @@ pub const FILES: &str = "files";
 pub const AUTOHIDE_OFF: &str = "menu-settings-autohide-off";
 pub const AUTOHIDE_ON: &str = "menu-settings-autohide-on";
 pub const SETTINGS: &str = "settings";
+/// The pages the Settings app has. Entries for later pages stay dimmed.
+const SETTINGS_PAGES: [&str; 1] = ["appearance"];
+/// Never installed: no app can have an empty ID.
+const NO_APP: &str = "";
 
 /// One row on the right. A heading is a label only (the sub-groups of
 /// Programs) and is skipped by the keyboard.
@@ -509,6 +514,12 @@ mod tests {
     }
 
     #[test]
+    fn a_settings_entry_opens_only_a_page_the_app_has() {
+        assert_eq!(Target::Settings("appearance").app(), Some(SETTINGS));
+        assert_eq!(Target::Settings("localisation").app(), Some(NO_APP));
+    }
+
+    #[test]
     fn settings_has_localisation_and_entries_are_ids_not_paths() {
         let settings = DEFAULT.iter().find(|g| g.id == "settings").unwrap();
         assert!(settings.rows.contains(&Row::Entry {
@@ -591,6 +602,10 @@ mod tests {
         tree.key(press(RIGHT), &only_terminal);
         assert_eq!(
             tree.key(press(ENTER), &only_terminal),
+            Some(TreeAction::NotInstalled(NO_APP))
+        );
+        assert_eq!(
+            tree.click_row(1, &only_terminal),
             Some(TreeAction::NotInstalled(SETTINGS))
         );
         tree.point_group(1);
