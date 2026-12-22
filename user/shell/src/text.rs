@@ -294,6 +294,8 @@ pub enum Msg {
     CapListNoMemory,
     LogTotal,
     LogDropped,
+    LogLines,
+    ArgLines,
     EvBootComplete,
     EvCpuException,
     EvKernelPanic,
@@ -306,6 +308,7 @@ pub enum Msg {
     EvUserFault,
     EvMemoryRevoked,
     EvWallpaperUnavailable,
+    EvProgramPanicked,
 }
 
 /// The text of `msg` in `lang`.
@@ -675,7 +678,10 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "Interrupts per processor core",
             "Avbrott per processorkärna",
         ),
-        Msg::HelpLog => ("Show the event log", "Visar händelseloggen"),
+        Msg::HelpLog => (
+            "Show events and crashes, or the system log",
+            "Visar händelser och krascher, eller systemloggen",
+        ),
         Msg::MemPhysTotal => ("Physical RAM (managed):", "Fysiskt RAM (hanterat):"),
         Msg::MemFree => ("Free RAM:", "Ledigt RAM:"),
         Msg::MemUsed => ("Used:", "Använt:"),
@@ -846,6 +852,11 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         Msg::CapKernel => ("kernel", "kärnan"),
         Msg::CapListNoMemory => ("Out of memory for the list", "Slut på minne för listan"),
         Msg::LogTotal => ("Events since start:", "Händelser sedan start:"),
+        Msg::LogLines => (
+            "lines (log system all: every line kept)",
+            "rader (log system all: alla sparade rader)",
+        ),
+        Msg::ArgLines => ("lines", "rader"),
         Msg::LogDropped => ("lost (log busy)", "förlorade (loggen upptagen)"),
         Msg::EvBootComplete => ("System started", "Systemet har startat"),
         Msg::EvCpuException => ("CPU exception", "CPU-undantag"),
@@ -872,6 +883,10 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         Msg::EvMemoryRevoked => (
             "Shared memory was revoked: a mapping was zeroed or removed",
             "Delat minne återkallades: en mappning nollades eller togs bort",
+        ),
+        Msg::EvProgramPanicked => (
+            "A program stopped itself because of a bug",
+            "Ett program stoppade sig självt på grund av ett fel i koden",
         ),
         Msg::EvWallpaperUnavailable => (
             "The desktop wallpaper could not be loaded; using a solid color",

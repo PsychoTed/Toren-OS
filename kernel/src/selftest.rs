@@ -83,6 +83,7 @@ pub const TESTS: &[Test] = &[
     Test { id: "mem_objects", run: crate::mm::memobj::test_mem_objects },
     Test { id: "endpoint_bind", run: crate::ipc::test_endpoint_bind },
     Test { id: "input", run: crate::input::test_input },
+    Test { id: "system_log", run: crate::syslog::test },
     Test { id: "console_scrollback", run: crate::console::test_scrollback },
     Test { id: "display", run: crate::display::test_display },
     Test { id: "mem_revoke", run: crate::mm::memobj::test_mem_revoke },
@@ -1730,7 +1731,11 @@ fn test_events() -> bool {
     let mut found = false;
     event::for_each(&mut |ev| {
         if ev.id == EventId::SettingChanged && ev.severity == Severity::Debug {
-            found = matches!(ev.fields(), [(Key::Setting, Value::Text(s)), (Key::Value, Value::U64(42))] if s.as_str() == "selftest");
+            let mut fields = ev.fields();
+            found = matches!(
+                (fields.next(), fields.next(), fields.next()),
+                (Some((Key::Setting, Value::Text(s))), Some((Key::Value, Value::U64(42))), None) if s.as_str() == "selftest"
+            );
         }
     });
     // Stabila nummer: får aldrig ändras (se event.rs).

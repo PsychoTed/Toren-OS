@@ -12,7 +12,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 53;
+pub const ABI_MINOR: u64 = 54;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -139,7 +139,13 @@ pub fn capture_drain() -> alloc::vec::Vec<u8> {
 pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
     match nr {
         SYS_ABI_VERSION => (OK, (ABI_MAJOR << 32) | ABI_MINOR),
-        SYS_EXIT => crate::process::exit_current(crate::process::ExitStatus::Exited(args[0] as u32)),
+        SYS_EXIT => {
+            let code = args[0] as u32;
+            if code == crate::syslog::PANIC_EXIT_CODE {
+                crate::syslog::program_panicked(args[1], args[2], args[3]);
+            }
+            crate::process::exit_current(crate::process::ExitStatus::Exited(code))
+        }
         SYS_YIELD => {
             crate::sched::yield_now();
             (OK, 0)
@@ -279,6 +285,7 @@ fn debug_write(ptr: u64, len: u64) -> (u64, u64) {
     // other escape and control character dropped, as for `console_write`.
     // Any process may call this without a capability, so raw text must not
     // reach the serial line's terminal or forge cursor moves on the screen.
+    crate::syslog::program(p.id, p.name(), text);
     crate::terminal::write(text);
     (OK, len)
 }

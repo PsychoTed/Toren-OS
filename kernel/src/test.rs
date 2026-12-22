@@ -644,8 +644,8 @@ pub fn run() -> ! {
     // Inga varningar eller fel får ha loggats under uppstart och självtest.
     // Med parkerade kärnor ska just de två varningarna för det finnas.
     let parked_case = case == CASE_PARKED || case == CASE_AP_ALLOC;
-    // The per-id counters (`event::count`), not the log: the log holds only
-    // the latest 32 events, and with many CPUs the self-test produces more,
+    // The per-id counters (`event::count`), not the log: the log holds
+    // only the latest of each kind, and with many CPUs the self-test produces more,
     // so a warning could be evicted and go unnoticed.
     use crate::event::EventId;
     let severe = |id: EventId| crate::event::count(id).1;
@@ -655,7 +655,7 @@ pub fn run() -> ! {
     let user_faults = crate::event::count(EventId::UserFault).0;
     let mut bad_events = 0;
     for &id in EventId::ALL {
-        let expected = id == EventId::UserFault || (parked_case && matches!(id, EventId::SmpStarted | EventId::MemoryReclaimed));
+        let expected = matches!(id, EventId::UserFault | EventId::ProgramPanicked) || (parked_case && matches!(id, EventId::SmpStarted | EventId::MemoryReclaimed));
         if !expected && severe(id) > 0 {
             bad_events += severe(id);
             line(format_args!("bad_event {} count={}", id.code(), severe(id)));
@@ -664,7 +664,7 @@ pub fn run() -> ! {
     // Details of the unexpected ones still in the log.
     crate::event::for_each(&mut |ev| {
         use crate::event::Severity;
-        let expected = ev.id == EventId::UserFault || (parked_case && matches!(ev.id, EventId::SmpStarted | EventId::MemoryReclaimed));
+        let expected = matches!(ev.id, EventId::UserFault | EventId::ProgramPanicked) || (parked_case && matches!(ev.id, EventId::SmpStarted | EventId::MemoryReclaimed));
         if !expected && ev.severity as u16 >= Severity::Warning as u16 {
             line(format_args!("bad_event {} severity={}", ev.id.code(), ev.severity.code()));
             // Fälten visas så att ett fel i CI går att förstå utan omkörning.
@@ -680,6 +680,15 @@ pub fn run() -> ! {
     // No user-mode self-tests in this kernel, so no faults are provoked.
     #[cfg(not(feature = "selftest"))]
     let faults_expected = 0;
+    #[cfg(feature = "selftest")]
+    let panics_expected = crate::usertest::expected_user_panics();
+    #[cfg(not(feature = "selftest"))]
+    let panics_expected = 0;
+    let panics = crate::event::count(EventId::ProgramPanicked).0;
+    if panics != panics_expected {
+        bad_events += 1;
+        line(format_args!("bad_event PROGRAM_PANICKED count={panics} expected={panics_expected}"));
+    }
     if user_faults != faults_expected {
         bad_events += 1;
         line(format_args!("bad_event USER_FAULT count={} expected={}", user_faults, faults_expected));

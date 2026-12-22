@@ -44,6 +44,18 @@ pub fn expect_loud_user_fault() {
     LOUD_FAULTS.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Panics in programs that the self-test provoked, as `EXPECTED_FAULTS`.
+static EXPECTED_PANICS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub fn expected_user_panics() -> u64 {
+    EXPECTED_PANICS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// A self-test is about to make one program panic.
+pub fn expect_user_panic() {
+    EXPECTED_PANICS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// A self-test elsewhere is about to provoke one fault in user mode.
 pub fn expect_user_fault() {
     EXPECTED_FAULTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -1056,6 +1068,7 @@ pub fn test_user_faults() -> bool {
     page[PAGE_SIZE as usize - 2..].copy_from_slice(&[0x0F, 0x05]);
     let last = crate::arch::paging::USER_END - PAGE_SIZE;
     let seg = Segment { vaddr: last, bytes: &page, pages: 1, flags: MapFlags::RX };
+    expect_user_fault();
     let got = process::spawn("user-noncanon", process::Personality::Native, &[seg], last, None).ok().and_then(|p| p.wait(10_000));
     if got != Some(ExitStatus::BadReturnAddress) {
         crate::test::line(format_args!("user_fault noncanonical got={:?}", got));

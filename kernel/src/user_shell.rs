@@ -463,6 +463,12 @@ pub fn test_case() -> bool {
         ("cap list --json", "\"kind\":\"console\""),
         ("log", "Events since start:"),
         ("log --json", "\"events\":["),
+        // The drivers' lines are there, with their program (ADR-0046).
+        ("log system", "ahci-driver["),
+        ("log system 1", "\n\x1b[90m1/"),
+        ("log system all", "log system all: every line kept"),
+        ("log system 5 --json", "\"lines\":[{\"number\":"),
+        ("log system 0", "Usage: log"),
         ("security", "NX (data cannot be executed)"),
         ("security --json", "\"nx\":true"),
         ("acpi", "ACPI tables:"),

@@ -1,0 +1,70 @@
+# ADR-0046: Logs for crashes, the system and the hardware
+
+- **Status:** Proposal
+- **Type:** Architecture, security policy
+- **Supplements:** [ADR-0006](0006-i18n-and-events.md), [ADR-0038](0038-filesystem-layout-and-volume-names.md) (`/logs`)
+- **Date:** 2026-12-22
+
+## Context
+
+When something goes wrong on a real machine, the log is often half the answer. Today:
+
+- The event log holds the latest 32 events. A crash shows a process id but not which program it was, a page fault
+  loses its reason (DOS-248), and a panic in a program leaves no event at all.
+- What the kernel and the drivers print goes to the text console, which the desktop hides (GUI-080). Most test
+  machines have no serial port.
+- Everything is gone after a restart. Only the hardware test can save a log to a USB stick.
+- The drivers say little about what they do, and there is no way to ask one for more.
+
+## Decision
+
+### 1. Three logs, one command
+
+| Log | Holds | On |
+|---|---|---|
+| Events (`log`) | What happened, as stable codes and fields. A crash names the program, the cause and the place in its code | Always |
+| System log (`log system`) | The text lines of the kernel, the drivers and the system services, with time and program | Always |
+| Hardware log (`log hw`) | What the kernel and the drivers do with the hardware, step by step | Only when asked: `log hw on` and `log hw off`, or a boot entry |
+
+The boot entry is needed because a machine whose USB fails has no keyboard to type the command on.
+
+Events from warning up have a ring of their own, so many ordinary events never push a crash out.
+Each log is a ring in memory with a fixed size. When it is full the oldest lines go, and the reader is told how many.
+
+### 2. What is never logged
+
+- What a program prints for its user, and what the user types. Only programs that the kernel itself starts as a
+  driver or a system service write to the system log. The list of them is in the kernel (`kernel/src/syslog.rs`); a
+  program cannot ask to be on it, and the shell, the installer and the unlock screen are not.
+- The message of a panic in a program, since it can quote the user's data. The file and line are logged.
+- Memory contents, keys, passwords, recovery keys and disk serial numbers.
+- Where a program was loaded. A place in its code is an offset in its file, which `addr2line` takes as it is.
+
+### 3. Who may read
+
+Reading needs a `system-info` capability, which today only the shell has. An app cannot read any log, not even its own.
+
+### 4. Keeping a log
+
+- Saving to a USB stick writes one new file to the partition named `TOREN-LOGS` and touches nothing else, as in the
+  hardware test. Internal disks are not written.
+- On an installed system a log service will keep the logs in the `logs` volume of ADR-0038. That is a later step.
+- A kernel panic cannot use a driver. Its screen stays the report.
+
+## Order
+
+1. Events that say enough about a crash, and the system log.
+2. The hardware log, with its boot entry.
+3. Saving to a USB stick from a normal boot.
+4. The log service, with the `logs` volume.
+
+## Consequences
+
+- A photo of `log` is enough to find the line in the program that crashed.
+- The system log is trusted to hold only what drivers and services print, so what they print must follow section 2.
+- The system log can hold the machine's network address and the names of its disks and USB devices. Look through it
+  before posting it in public.
+- A program that another program started is only called `spawned` in the log, since the parent chooses what it runs.
+- The kernel grows by 8 KiB for step 1, most of it the code that keeps and cleans the lines and a larger event log.
+  The 64 KiB of lines are on the heap.
+- The hardware log costs one check per step while it is off.
