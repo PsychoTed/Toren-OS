@@ -79,10 +79,10 @@ fn written_and_run() {
     println!("across two pages: {}", run(edge));
 
     // The system writes where code ran just now, and reads it.
-    let name = format!("/tmp/toren-linux-memory-{}", process::id());
-    fs::write(&name, returns(6)).unwrap();
-    let mut file = File::options().read(true).write(true).open(&name).unwrap();
-    fs::remove_file(&name).unwrap();
+    let name = "code";
+    fs::write(name, returns(6)).unwrap();
+    let mut file = File::options().read(true).write(true).open(name).unwrap();
+    fs::remove_file(name).unwrap();
     show!("read", READ, file.as_raw_fd() as usize, at, 6);
     println!("code from a file: {}", run(at));
     // SAFETY: mapped above.
