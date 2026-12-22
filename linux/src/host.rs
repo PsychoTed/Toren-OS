@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use crate::files::Open;
-use crate::{Info, Registers, Terminal};
+use crate::{Info, Registers, SharedFile, Terminal};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -22,6 +22,14 @@ impl Protection {
     pub fn writable(self) -> bool {
         self == Protection::ReadWrite
     }
+}
+
+/// Where the segments FS and GS begin: programs keep what belongs to a thread there.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Bases {
+    pub fs: u64,
+    /// Linux programs hardly use it, but every 64-bit Windows program does.
+    pub gs: u64,
 }
 
 /// The two output streams a program starts with.
@@ -477,13 +485,27 @@ pub trait Host {
         self.write_memory(at, code)?;
         self.protect(addr, len, Protection::ReadExecute)
     }
+    /// Map pages of a file at exactly `addr`, where nothing is mapped: all programs that map them, and
+    /// all that read and write the file, see the same bytes. A host that cannot do it says
+    /// `NotSupported`. The host keeps the pages as long as they are mapped.
+    fn map_file(
+        &mut self,
+        addr: u64,
+        len: u64,
+        prot: Protection,
+        file: SharedFile,
+    ) -> Result<(), HostError> {
+        let _ = (addr, len, prot, file);
+        Err(HostError::NotSupported)
+    }
     /// Remove mapped pages. The whole range is mapped.
     fn unmap(&mut self, addr: u64, len: u64) -> Result<(), HostError>;
     /// Change the access of mapped pages. The whole range is mapped.
     fn protect(&mut self, addr: u64, len: u64, prot: Protection) -> Result<(), HostError>;
 
-    /// Set the current thread's FS base, used for thread-local storage.
-    fn set_fs_base(&mut self, value: u64) -> Result<(), HostError>;
+    /// Set the current thread's bases. A host that needs GS for itself may refuse any but 0 there
+    /// (`NotSupported`).
+    fn set_bases(&mut self, bases: Bases) -> Result<(), HostError>;
 
     fn extended_state(&mut self) -> Result<ExtendedState, HostError>;
     /// Load a state of the same size, or the initial one if `bytes` is empty. The program may have
@@ -509,10 +531,10 @@ pub trait Host {
     fn memory(&mut self) -> [u64; 2];
     /// Whether something can be done with `source` now, without waiting.
     fn is_ready(&mut self, source: Source) -> bool;
-    /// Start a thread in the program's memory, with these registers and this FS base, and return its
+    /// Start a thread in the program's memory, with these registers and these bases, and return its
     /// number, which is also its key (see [`Process::thread`](crate::Process::thread)): one that no
     /// program and no thread has. It must not run before the current call has returned.
-    fn new_thread(&mut self, registers: &Registers, fs_base: u64) -> Result<u32, HostError>;
+    fn new_thread(&mut self, registers: &Registers, bases: Bases) -> Result<u32, HostError>;
     /// Stop all threads but the current one for good. None of them may run after this.
     fn end_other_threads(&mut self);
     /// Call [`Process::look`](crate::Process::look) at `deadline`, as for a signal from another
@@ -586,7 +608,7 @@ pub mod testing {
     #[derive(Default)]
     pub struct TestHost {
         pub pages: BTreeMap<u64, Page>,
-        pub fs_base: u64,
+        pub bases: Bases,
         pub output: Vec<u8>,
         pub errors: Vec<u8>,
         pub input: Vec<u8>,
@@ -700,8 +722,8 @@ pub mod testing {
             Ok(())
         }
 
-        fn set_fs_base(&mut self, value: u64) -> Result<(), HostError> {
-            self.fs_base = value;
+        fn set_bases(&mut self, bases: Bases) -> Result<(), HostError> {
+            self.bases = bases;
             Ok(())
         }
 
@@ -774,7 +796,7 @@ pub mod testing {
             }
         }
 
-        fn new_thread(&mut self, _: &Registers, _fs_base: u64) -> Result<u32, HostError> {
+        fn new_thread(&mut self, _: &Registers, _: Bases) -> Result<u32, HostError> {
             self.threads += 1;
             Ok(1000 + self.threads)
         }

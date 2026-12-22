@@ -1183,9 +1183,8 @@ impl Process {
             .filter(|len| *len != 0)
             .ok_or(Errno::EINVAL)?;
         let path = self.path(host, path)?;
-        // The only part of `/proc` so far. The C library and many programs find themselves with it.
-        let target = if path == b"/proc/self/exe" {
-            self.name.clone()
+        let target = if let Some(target) = self.own_link(&path) {
+            target?
         } else {
             let (node, metadata) = self.find(host, at, &path, false)?.existing()?;
             if metadata.kind != Kind::Link {
@@ -1198,6 +1197,27 @@ impl Process {
             .unwrap_or_default();
         self.memory.write(host, addr, part)?;
         Ok(part.len() as u64)
+    }
+
+    /// Where a link below `/proc` leads: the C library and many programs find themselves with
+    /// `/proc/self/exe`. Some ask for each part of that path in turn.
+    fn own_link(&self, path: &[u8]) -> Option<Result<Vec<u8>, Errno>> {
+        let rest = path.strip_prefix(b"/proc")?;
+        let own = alloc::format!("/{}", self.config.pid);
+        if rest == b"/self" {
+            return Some(Ok(own.into_bytes().split_off(1)));
+        }
+        if rest.is_empty() {
+            return Some(Err(Errno::EINVAL));
+        }
+        let rest = rest
+            .strip_prefix(b"/self".as_slice())
+            .or_else(|| rest.strip_prefix(own.as_bytes()))?;
+        match rest {
+            b"" => Some(Err(Errno::EINVAL)),
+            b"/exe" => Some(Ok(self.name.clone())),
+            _ => None,
+        }
     }
 
     pub(crate) fn getdents(&mut self, host: &mut impl Host, fd: u64, addr: u64, len: u64) -> Reply {
@@ -1619,10 +1639,11 @@ impl Process {
     }
 
     /// The bytes of a file for a private mapping, which starts as a copy.
-    pub(crate) fn mapped_file(&self, fd: u64) -> Result<Node, Errno> {
+    /// A file to map, and whether it is open for writing.
+    pub(crate) fn mapped_file(&self, fd: u64) -> Result<(Node, bool), Errno> {
         let open = self.files.get(fd)?;
         match open.object {
-            Object::File(node) if open.readable() => Ok(node),
+            Object::File(node) if open.readable() => Ok((node, open.writable())),
             Object::File(_) => Err(Errno::EACCES),
             _ => Err(Errno::ENODEV),
         }
@@ -1740,6 +1761,7 @@ pub mod tests {
             file[at..at + path.len()].copy_from_slice(path.as_bytes());
         }
         let config = Config {
+            faults: true,
             space: 0x1_0000..0x7000_0000_0000,
             reserved: Vec::new(),
             base: 0x5555_5555_4000,

@@ -63,6 +63,7 @@ Checked against the code on 2026-12-22 (`main` at b76ac40). A row changes in the
 |Random numbers|Works|ChaCha20, seeded from the CPU's generator and timing. Without a hardware source, no keys are made.|
 |Snapshots to roll back to|Planned|Built and tested in the TFS library. No command or schedule in Toren uses them yet.|
 |Disks left alone|Works|On real computers, a disk without Toren is only read in a normal boot (a blank virtio disk in a virtual machine is formatted). Two things write to one: the installer, after a code shown on the screen is typed, and the shell's `foreign put`, `mkdir` and `rm`.|
+|Logs without private data|Works|Only the shell can read the logs. They never hold what programs show or what is typed, nor keys or disk serial numbers, and a crash gives the place in the program, not in memory. The system log can name disks, USB devices and the network address ([ADR-0046](adr/0046-logs-for-crashes-the-system-and-the-hardware.md)).|
 |Verified boot, signed updates|Planned|For 0.8 ([BOOT.md](BOOT.md)). Until then, someone with the computer in hand can replace the kernel, and Secure Boot must be off.|
 
 ## No security marketing

@@ -84,7 +84,7 @@ const STALL: u32 = 6;
 const BABBLE: u32 = 3;
 const TRANSACTION_ERROR: u32 = 4;
 pub(super) const TRANSFER_EVENT: u32 = 32;
-const SHORT_PACKET: u32 = 13;
+pub(super) const SHORT_PACKET: u32 = 13;
 const CHAIN: u32 = 1 << 4;
 const DEVICE_DESCRIPTOR: u8 = 1;
 const CONFIG_DESCRIPTOR: u8 = 2;
@@ -1459,6 +1459,15 @@ impl Endpoint0 {
         }
         let first = self.dma + TRANSFER_RING + cursor.index * TRB_SIZE;
         let (data, status) = self.enqueue_control(cursor, setup, length);
+        // The request only: what the device answers can be private.
+        libtoren::hwlog!(
+            "slot {} control: type={:#04x} request={:#04x} value={:#06x} index={:#06x} length={length}",
+            self.slot,
+            setup as u8,
+            (setup >> 8) as u8,
+            (setup >> 16) as u16,
+            (setup >> 32) as u16
+        );
         io.regs.write(self.doorbell + u64::from(self.slot) * 4, EP0);
 
         let mut short = None;
@@ -1482,6 +1491,9 @@ impl Endpoint0 {
                 continue;
             }
             if event.slot == self.slot && event.endpoint == EP0 {
+                if !matches!(event.code, SUCCESS | SHORT_PACKET) {
+                    libtoren::hwlog!("slot {} control failed: code={}", self.slot, event.code);
+                }
                 if matches!(event.code, STALL | TRANSACTION_ERROR)
                     && hid::owns_control_trb(
                         event.pointer,

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![no_std]
 
+pub mod hwlog;
 mod ipc;
 pub mod startup;
 mod sys;
@@ -172,7 +173,24 @@ pub fn abi_version() -> Result<u64, Error> {
 }
 
 pub fn exit(code: u32) -> ! {
-    let _ = call(1, [code.into(), 0, 0, 0, 0, 0]);
+    end([code.into(), 0, 0, 0, 0, 0])
+}
+
+/// End with [`PANIC_EXIT_CODE`] and tell the kernel's logs where in the source it was (ABI 0.54).
+/// The panic's message is never passed on: it can quote the user's data (ADR-0046).
+pub(crate) fn panicked(path: &str, line: u32) -> ! {
+    end([
+        PANIC_EXIT_CODE.into(),
+        path.as_ptr() as u64,
+        path.len() as u64,
+        line.into(),
+        0,
+        0,
+    ])
+}
+
+fn end(args: [u64; 6]) -> ! {
+    let _ = call(1, args);
     loop {
         core::hint::spin_loop();
     }

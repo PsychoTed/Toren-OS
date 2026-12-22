@@ -64,10 +64,24 @@ pub const PANIC_TEXT_MAX: usize = 512;
 
 /// Writes into a fixed buffer and drops what does not fit, at a character
 /// boundary: a panic must not allocate.
-struct Bounded<'a> {
+pub(crate) struct Bounded<'a> {
     buf: &'a mut [u8],
     len: usize,
     cut: bool,
+}
+
+impl<'a> Bounded<'a> {
+    pub(crate) fn new(buf: &'a mut [u8]) -> Self {
+        Bounded {
+            buf,
+            len: 0,
+            cut: false,
+        }
+    }
+
+    pub(crate) fn text(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
 }
 
 impl core::fmt::Write for Bounded<'_> {
@@ -94,11 +108,7 @@ pub fn panic_text(info: &core::panic::PanicInfo<'_>, buf: &mut [u8; PANIC_TEXT_M
     use core::fmt::Write;
     // Room for "...\n" stays free.
     let (body, _) = buf.split_at_mut(PANIC_TEXT_MAX - 4);
-    let mut out = Bounded {
-        buf: body,
-        len: 0,
-        cut: false,
-    };
+    let mut out = Bounded::new(body);
     let _ = match info.location() {
         Some(at) => write!(
             out,
@@ -125,7 +135,8 @@ pub fn panic_exit(info: &core::panic::PanicInfo<'_>) -> ! {
     if let Ok(text) = core::str::from_utf8(&buf[..len]) {
         let _ = crate::debug_write(text);
     }
-    crate::exit(PANIC_EXIT_CODE)
+    let (path, line) = info.location().map_or(("", 0), |at| (at.file(), at.line()));
+    crate::panicked(path, line)
 }
 
 /// Makes a static PIE program runnable where the kernel put it (DOS-228): adds

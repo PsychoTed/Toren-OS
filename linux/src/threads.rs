@@ -10,7 +10,7 @@ use crate::calls::{Reply, int};
 use crate::memory::check_user;
 use crate::signal_calls::Alarm;
 use crate::signals::{Info, Own};
-use crate::{Clock, Errno, Host, OpenFile, Outcome, Passed, Process, Registers, Source};
+use crate::{Bases, Clock, Errno, Host, OpenFile, Outcome, Passed, Process, Registers, Source};
 use alloc::vec::Vec;
 use linux_raw_sys::general as raw;
 
@@ -39,7 +39,9 @@ pub struct Thread {
     pub number: u32,
     /// While it is not the current thread; else it is in `Process::signals`.
     pub own: Own,
-    pub fs_base: u64,
+    pub bases: Bases,
+    /// The instruction that reaches into a next page that was not executable, if that was the last one.
+    pub crosses: Option<u64>,
     /// Number, error code and address of the last exception.
     pub trap: [u64; 3],
     /// Short name (`prctl`), padded with zeroes.
@@ -97,7 +99,8 @@ impl Thread {
             key: number,
             number,
             own: Own::new(),
-            fs_base: 0,
+            bases: Bases::default(),
+            crosses: None,
             trap: [0; 3],
             name,
             clear: 0,
@@ -214,12 +217,11 @@ impl Process {
             return Err(Errno::EINVAL);
         }
         let has = |flag: u32| flags & flag != 0;
-        let fs_base = if has(raw::CLONE_SETTLS) {
-            r.r8
-        } else {
-            self.thread.fs_base
-        };
-        if fs_base >= self.config.space.end {
+        let mut bases = self.thread.bases;
+        if has(raw::CLONE_SETTLS) {
+            bases.fs = r.r8;
+        }
+        if bases.fs >= self.config.space.end {
             return Err(Errno::EPERM);
         }
         let registers = Registers {
@@ -228,11 +230,11 @@ impl Process {
             ..*r
         };
         let number = host
-            .new_thread(&registers, fs_base)
+            .new_thread(&registers, bases)
             .map_err(|_| Errno::EAGAIN)?;
         let mut thread = Thread::new(number, self.thread.name);
         thread.own = self.signals.own.for_new_thread();
-        thread.fs_base = fs_base;
+        thread.bases = bases;
         if has(raw::CLONE_CHILD_CLEARTID) {
             thread.clear = r.r10;
         }

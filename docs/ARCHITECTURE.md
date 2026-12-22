@@ -278,7 +278,7 @@ Capabilities (0.5): a process's table → the capability arena; neither is held 
 the arena lock every 64 nodes. IPC (0.5): an endpoint's queue → a call → the scheduler; messages
 and the capabilities in them are dropped only after these are released, since closing a capability
 can take an endpoint's lock.
-The event log and console are acquired last and hold no other locks. The scheduler's lock is never acquired
+The event log, the system log and the console are acquired last and hold no other locks. The scheduler's lock is never acquired
 simultaneously with any other lock: with it held no others are acquired, and voluntary thread switches with a lock
 held are halted (above), so it cannot be acquired while another is held either.
 

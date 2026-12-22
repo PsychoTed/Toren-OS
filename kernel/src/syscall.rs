@@ -105,6 +105,8 @@ pub const SYS_VM_CREATE: u64 = 51;
 pub const SYS_VM_RUN: u64 = 52;
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
 pub const SYS_VM_INTERRUPT: u64 = 53;
+/// The hardware log (ABI 0.55, ADR-0046): a driver's step, or on and off.
+pub const SYS_HW_LOG: u64 = 55;
 
 /// Flaggor för `mem_map`.
 pub const MAP_WRITE: u64 = 1 << 0;
@@ -139,7 +141,13 @@ pub fn capture_drain() -> alloc::vec::Vec<u8> {
 pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
     match nr {
         SYS_ABI_VERSION => (OK, (ABI_MAJOR << 32) | ABI_MINOR),
-        SYS_EXIT => crate::process::exit_current(crate::process::ExitStatus::Exited(args[0] as u32)),
+        SYS_EXIT => {
+            let code = args[0] as u32;
+            if code == crate::syslog::PANIC_EXIT_CODE {
+                crate::syslog::program_panicked(args[1], args[2], args[3]);
+            }
+            crate::process::exit_current(crate::process::ExitStatus::Exited(code))
+        }
         SYS_YIELD => {
             crate::sched::yield_now();
             (OK, 0)
@@ -181,13 +189,29 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         #[cfg(target_arch = "x86_64")]
         SYS_PCI_CONFIG_READ => pci_config_read(args[0], args[1]),
         #[cfg(target_arch = "x86_64")]
-        SYS_PCI_MAP_MMIO => pci_map_mmio(args),
+        SYS_PCI_MAP_MMIO => {
+            let result = pci_map_mmio(args);
+            device_step(result.0, format_args!("map BAR{} offset {:#x} length {:#x}", args[1], args[2], args[4]));
+            result
+        }
         #[cfg(target_arch = "x86_64")]
-        SYS_PCI_DMA_ALLOC_MAP => pci_dma_alloc_map(args),
+        SYS_PCI_DMA_ALLOC_MAP => {
+            let result = pci_dma_alloc_map(args);
+            device_step(result.0, format_args!("DMA memory length {:#x}", args[2]));
+            result
+        }
         #[cfg(target_arch = "x86_64")]
-        SYS_PCI_ENABLE_BUS_MASTER => pci_enable_bus_master(args),
+        SYS_PCI_ENABLE_BUS_MASTER => {
+            let result = pci_enable_bus_master(args);
+            device_step(result.0, format_args!("bus master on"));
+            result
+        }
         #[cfg(target_arch = "x86_64")]
-        SYS_PCI_IRQ_BIND => pci_irq_bind(args),
+        SYS_PCI_IRQ_BIND => {
+            let result = pci_irq_bind(args);
+            device_step(result.0, format_args!("interrupt"));
+            result
+        }
         #[cfg(target_arch = "x86_64")]
         SYS_IRQ_LINE => irq_line(args),
         SYS_INPUT_PUSH => input_push(args[0], args[1], args[2]),
@@ -203,6 +227,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         SYS_LAUNCH => crate::launcher::sys_call(args),
         SYS_CONSOLE_SIZE => crate::terminal::sys_size(args[0]),
         SYS_CONSOLE_HOST => crate::terminal::sys_host(args[0], args[1], args[2], args[3]),
+        SYS_HW_LOG => hw_log(args),
         SYS_CAP_BADGE => cap_badge(args),
         SYS_IPC_BADGE => ipc_badge(args),
         SYS_MEM_READ_ONLY => mem_read_only(args),
@@ -279,6 +304,7 @@ fn debug_write(ptr: u64, len: u64) -> (u64, u64) {
     // other escape and control character dropped, as for `console_write`.
     // Any process may call this without a capability, so raw text must not
     // reach the serial line's terminal or forge cursor moves on the screen.
+    crate::syslog::program(p.id, p.name(), text);
     crate::terminal::write(text);
     (OK, len)
 }
@@ -975,6 +1001,36 @@ fn mem_unmap(addr: u64, len: u64) -> (u64, u64) {
     (OK, p.space().unmap_range(addr, pages))
 }
 
+
+/// `hw_log(0, buf, len)`: `syslog::hardware_step`. `hw_log(1, handle, on)`: turn the hardware log on
+/// (1) or off (0); needs a system information capability, as reading it does. Value: 0.
+fn hw_log([op, a, b, rest @ ..]: [u64; 6]) -> (u64, u64) {
+    let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
+    match op {
+        _ if rest != [0; 3] => (INVALID_ARGUMENT, 0),
+        0 => crate::syslog::hardware_step(&p, a, b),
+        1 if b <= 1 => {
+            let Ok(handle) = handle_arg(a) else { return (INVALID_HANDLE, 0) };
+            match crate::sysinfo::authorized(p.caps(), handle) {
+                Err(e) => (e, 0),
+                Ok(()) if crate::syslog::turn_hardware(b == 1) => (OK, 0),
+                Ok(()) => (NO_MEMORY, 0),
+            }
+        }
+        _ => (INVALID_ARGUMENT, 0),
+    }
+}
+
+/// What a driver asked of its device, for the hardware log.
+#[cfg(target_arch = "x86_64")]
+fn device_step(status: u64, what: core::fmt::Arguments) {
+    if !crate::syslog::hardware_on() {
+        return;
+    }
+    if let Some(p) = crate::sched::current_process() {
+        crate::syslog::hardware(p.id, p.name(), format_args!("{what}: {}", if status == OK { "ok" } else { "refused" }));
+    }
+}
 
 #[cfg(target_arch = "x86_64")]
 fn pci_config_read(handle: u64, offset: u64) -> (u64, u64) {

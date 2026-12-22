@@ -17,7 +17,7 @@ use core::convert::Infallible;
 use core::mem::offset_of;
 use core::sync::atomic::AtomicU32;
 use libtoren::Error;
-use toren_linux::Registers;
+use toren_linux::{Bases, Registers};
 
 /// What `linux_entry` finds through GS. Every thread has its own.
 pub struct Area {
@@ -30,7 +30,7 @@ pub struct Area {
     /// The place among the threads.
     pub place: usize,
     /// What a new thread starts with.
-    pub fs_base: u64,
+    pub bases: Bases,
     pub vectors: Vectors,
 }
 
@@ -63,7 +63,7 @@ impl Area {
         stack: 0,
         itself: 0,
         place: 0,
-        fs_base: 0,
+        bases: Bases { fs: 0, gs: 0 },
         vectors: Vectors([0; 512]),
     };
 
@@ -209,7 +209,7 @@ unsafe extern "C" fn started(area: *mut Area) -> ! {
     // SAFETY: the area is this thread's own from its first instruction on. Nothing in the runtime
     // uses FS or GS otherwise, nor the vector registers.
     unsafe {
-        let fs_base = (*area).fs_base;
+        let fs_base = (*area).bases.fs;
         if libtoren::thread_set_base(1, area as u64).is_err()
             || libtoren::thread_set_base(0, fs_base).is_err()
         {

@@ -42,12 +42,12 @@ pub use elf::{ElfError, Image, Segment};
 pub use errno::Errno;
 pub use fork::Spawn;
 pub use host::{
-    Address, Children, Clock, Connect, Connection, Counter, CounterState, End, Entry,
+    Address, Bases, Children, Clock, Connect, Connection, Counter, CounterState, End, Entry,
     ExtendedState, Files, Host, HostError, Kind, Listener, ListenerState, Lock, LockOwner,
     Metadata, Node, OpenFile, OpenState, Passed, Peer, Pipe, PipeState, Pipes, Processes,
     Protection, Received, Source, Status, Stream, Target,
 };
-pub use memory::{AddressSpace, Range};
+pub use memory::{AddressSpace, Mapping, Range, SharedFile};
 pub use process::{Config, LoadError, Outcome, Process, Program, Registers, Start};
 pub use signal_calls::Fault;
 pub use signals::{Detail, Info};

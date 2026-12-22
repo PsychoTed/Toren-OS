@@ -5,34 +5,39 @@
 
 use crate::file_calls::fill;
 use crate::layout::{self, bytes, words};
-use crate::memory::{CHUNK, Place};
+use crate::memory::{Access, CHUNK, Place, SharedFile};
 use crate::{Clock, Errno, Host, Process, Protection};
 use linux_raw_sys::{general as raw, prctl};
 
 pub(crate) type Reply = Result<u64, Errno>;
 
 /// `arch_prctl(2)`; not in `linux-raw-sys`.
+const ARCH_SET_GS: u32 = 0x1001;
 const ARCH_GET_FS: u32 = 0x1003;
+const ARCH_GET_GS: u32 = 0x1004;
 
 /// An `int` or `unsigned int` argument: the upper half of the register does not count.
 pub(crate) fn int(arg: u64) -> u32 {
     arg as u32
 }
 
-fn protection(prot: u64) -> Result<Protection, Errno> {
+/// `faults` as in [`crate::Config`].
+fn protection(prot: u64, faults: bool) -> Result<Access, Errno> {
     let known = u64::from(raw::PROT_READ | raw::PROT_WRITE | raw::PROT_EXEC | raw::PROT_SEM);
     if prot & !known != 0 {
         return Err(Errno::EINVAL);
     }
     let has = |bit: u32| prot & u64::from(bit) != 0;
-    match (has(raw::PROT_WRITE), has(raw::PROT_EXEC)) {
-        // W^X (ADR-0015). The same answer as from Linux with SELinux's execmem rule.
-        (true, true) => Err(Errno::EACCES),
-        (true, false) => Ok(Protection::ReadWrite),
-        (false, true) => Ok(Protection::ReadExecute),
-        (false, false) if has(raw::PROT_READ) => Ok(Protection::Read),
-        (false, false) => Ok(Protection::None),
-    }
+    let prot = match (has(raw::PROT_WRITE), has(raw::PROT_EXEC)) {
+        (true, true) if faults => return Ok(Access::WRITE_AND_EXECUTE),
+        // The same answer as from Linux with SELinux's execmem rule.
+        (true, true) => return Err(Errno::EACCES),
+        (true, false) => Protection::ReadWrite,
+        (false, true) => Protection::ReadExecute,
+        (false, false) if has(raw::PROT_READ) => Protection::Read,
+        (false, false) => Protection::None,
+    };
+    Ok(prot.into())
 }
 
 /// Which host clock serves a Linux clock.
@@ -73,7 +78,7 @@ impl Process {
 
     /// Copy a structure to the program, unless it passed a null pointer.
     pub(crate) fn put_optional(
-        &self,
+        &mut self,
         host: &mut impl Host,
         addr: u64,
         data: &[u8],
@@ -113,7 +118,6 @@ impl Process {
         offset: u64,
     ) -> Reply {
         let flags = int(flags);
-        // Private and shared are the same as long as no other process shares the memory.
         if !matches!(
             flags & raw::MAP_TYPE,
             raw::MAP_PRIVATE | raw::MAP_SHARED | raw::MAP_SHARED_VALIDATE
@@ -122,16 +126,11 @@ impl Process {
         {
             return Err(Errno::EINVAL);
         }
-        let prot = protection(prot)?;
+        let access = protection(prot, self.config.faults)?;
         let file = if flags & raw::MAP_ANONYMOUS != 0 {
             None
         } else {
-            let node = self.mapped_file(fd)?;
-            // Changes would have to reach the file.
-            if flags & raw::MAP_TYPE != raw::MAP_PRIVATE && prot.writable() {
-                return Err(Errno::ENODEV);
-            }
-            Some(node)
+            Some(self.mapped_file(fd)?)
         };
         let place = if flags & raw::MAP_FIXED_NOREPLACE != 0 {
             Place::Free(addr)
@@ -140,12 +139,35 @@ impl Process {
         } else {
             Place::Any(addr)
         };
-        let Some(node) = file else {
-            return self.memory.map(host, place, len, prot);
+        // Anonymous memory is private also when it should be shared: a child gets a copy.
+        let Some((node, writable)) = file else {
+            return self.memory.map(host, place, len, access);
         };
+        if flags & raw::MAP_TYPE != raw::MAP_PRIVATE {
+            if access.writable() && !writable {
+                return Err(Errno::EACCES);
+            }
+            let file = SharedFile {
+                node,
+                offset,
+                writable,
+            };
+            let shared = match access.only() {
+                Some(prot) if prot != Protection::ReadExecute => {
+                    self.memory.map_file(host, place, len, prot, file)
+                }
+                _ => Err(Errno::ENOSYS),
+            };
+            match shared {
+                // A copy is as good for a program that only reads a file that nobody changes.
+                Err(Errno::ENOSYS) if !access.writable() => {}
+                Err(Errno::ENOSYS) => return Err(Errno::ENODEV),
+                result => return result,
+            }
+        }
         let start = self.memory.map(host, place, len, Protection::ReadWrite)?;
         let filled = fill(host, node, offset, start, len).map_err(Errno::from);
-        let done = filled.and_then(|()| self.memory.protect(host, start, len, prot));
+        let done = filled.and_then(|()| self.memory.protect(host, start, len, access));
         if let Err(e) = done {
             self.memory.unmap(host, start, len)?;
             return Err(e);
@@ -161,7 +183,7 @@ impl Process {
         prot: u64,
     ) -> Reply {
         self.memory
-            .protect(host, addr, len, protection(prot)?)
+            .protect(host, addr, len, protection(prot, self.config.faults)?)
             .map(|()| 0)
     }
 
@@ -314,20 +336,30 @@ impl Process {
     }
 
     pub(crate) fn arch_prctl(&mut self, host: &mut impl Host, code: u64, addr: u64) -> Reply {
+        let mut bases = self.thread.bases;
         match int(code) {
-            raw::ARCH_SET_FS if addr >= self.config.space.end => Err(Errno::EPERM),
-            raw::ARCH_SET_FS => {
-                host.set_fs_base(addr)?;
-                self.thread.fs_base = addr;
-                Ok(0)
-            }
+            raw::ARCH_SET_FS => bases.fs = addr,
+            ARCH_SET_GS => bases.gs = addr,
             ARCH_GET_FS => {
-                self.memory
-                    .write(host, addr, &self.thread.fs_base.to_le_bytes())?;
-                Ok(0)
+                return self
+                    .memory
+                    .write(host, addr, &bases.fs.to_le_bytes())
+                    .map(|()| 0);
             }
-            _ => Err(Errno::EINVAL),
+            ARCH_GET_GS => {
+                return self
+                    .memory
+                    .write(host, addr, &bases.gs.to_le_bytes())
+                    .map(|()| 0);
+            }
+            _ => return Err(Errno::EINVAL),
         }
+        if addr >= self.config.space.end {
+            return Err(Errno::EPERM);
+        }
+        host.set_bases(bases)?;
+        self.thread.bases = bases;
+        Ok(0)
     }
 
     pub(crate) fn prlimit(

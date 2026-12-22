@@ -154,6 +154,10 @@ impl Tree {
         self.opens.get_mut(&open).expect("an open file")
     }
 
+    pub fn exists(&self, node: Node) -> bool {
+        self.items.contains_key(&node)
+    }
+
     /// Nodes that a program still holds.
     pub fn held(&self) -> u32 {
         self.items.values().map(|item| item.held).sum()

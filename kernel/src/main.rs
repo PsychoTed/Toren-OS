@@ -47,6 +47,7 @@ mod skipped;
 mod sync;
 mod syscall;
 mod sysinfo;
+mod syslog;
 mod terminal;
 mod test;
 mod testhook;
@@ -91,6 +92,7 @@ extern "C" fn kmain() -> ! {
     mm::init();
     boot_stage(BootStage::Console);
     console::enable_grid();
+    syslog::init();
     display::init();
     let top = mm::stack::alloc(KERNEL_STACK_PAGES).expect("no stack for the kernel").leak();
     arch::switch_stack(top, kmain2)
@@ -100,6 +102,9 @@ extern "C" fn kmain2() -> ! {
     let cmdline = limine::CMDLINE.response().map_or("", |response| response.cmdline());
     let has = |flag| cmdline.split_whitespace().any(|option| option == flag);
     let trace = has("boottrace");
+    if has("hwlog") {
+        syslog::start_hardware();
+    }
     let single_cpu = has("nosmp");
     let skip_ps2 = has("nops2");
     #[cfg(target_arch = "x86_64")]

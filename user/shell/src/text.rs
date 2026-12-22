@@ -294,6 +294,12 @@ pub enum Msg {
     CapListNoMemory,
     LogTotal,
     LogDropped,
+    LogLines,
+    ArgLines,
+    HwLogOn,
+    HwLogOff,
+    HwLogEmpty,
+    HwLogFailed,
     EvBootComplete,
     EvCpuException,
     EvKernelPanic,
@@ -306,6 +312,7 @@ pub enum Msg {
     EvUserFault,
     EvMemoryRevoked,
     EvWallpaperUnavailable,
+    EvProgramPanicked,
 }
 
 /// The text of `msg` in `lang`.
@@ -675,7 +682,10 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "Interrupts per processor core",
             "Avbrott per processorkärna",
         ),
-        Msg::HelpLog => ("Show the event log", "Visar händelseloggen"),
+        Msg::HelpLog => (
+            "Show events and crashes, or the system or hardware log",
+            "Visar händelser och krascher, eller system- eller hårdvaruloggen",
+        ),
         Msg::MemPhysTotal => ("Physical RAM (managed):", "Fysiskt RAM (hanterat):"),
         Msg::MemFree => ("Free RAM:", "Ledigt RAM:"),
         Msg::MemUsed => ("Used:", "Använt:"),
@@ -846,6 +856,24 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         Msg::CapKernel => ("kernel", "kärnan"),
         Msg::CapListNoMemory => ("Out of memory for the list", "Slut på minne för listan"),
         Msg::LogTotal => ("Events since start:", "Händelser sedan start:"),
+        Msg::LogLines => (
+            "lines (with \"all\" after the command: every line kept)",
+            "rader (med \"all\" efter kommandot: alla sparade rader)",
+        ),
+        Msg::ArgLines => ("lines", "rader"),
+        Msg::HwLogOn => (
+            "Hardware log on. Do what goes wrong, then: log hw",
+            "Hårdvaruloggen är på. Gör det som går fel, och sedan: log hw",
+        ),
+        Msg::HwLogOff => ("Hardware log off", "Hårdvaruloggen är av"),
+        Msg::HwLogEmpty => (
+            "The hardware log is off and empty. Turn it on: log hw on",
+            "Hårdvaruloggen är av och tom. Slå på den: log hw on",
+        ),
+        Msg::HwLogFailed => (
+            "Could not switch the hardware log",
+            "Kunde inte slå på eller av hårdvaruloggen",
+        ),
         Msg::LogDropped => ("lost (log busy)", "förlorade (loggen upptagen)"),
         Msg::EvBootComplete => ("System started", "Systemet har startat"),
         Msg::EvCpuException => ("CPU exception", "CPU-undantag"),
@@ -872,6 +900,10 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         Msg::EvMemoryRevoked => (
             "Shared memory was revoked: a mapping was zeroed or removed",
             "Delat minne återkallades: en mappning nollades eller togs bort",
+        ),
+        Msg::EvProgramPanicked => (
+            "A program stopped itself because of a bug",
+            "Ett program stoppade sig självt på grund av ett fel i koden",
         ),
         Msg::EvWallpaperUnavailable => (
             "The desktop wallpaper could not be loaded; using a solid color",

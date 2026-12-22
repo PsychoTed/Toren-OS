@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Error};
 use std::mem::take;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
@@ -23,8 +24,9 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 pub use toren_linux::ram::Tree;
 use toren_linux::{
-    AddressSpace, Clock, Config, ExtendedState, Fault, Host, HostError, LoadError, Outcome,
-    Process, Program, Protection, Range, Registers, Source, Spawn, Status, Stream, Terminal,
+    AddressSpace, Bases, Clock, Config, ExtendedState, Fault, Host, HostError, LoadError, Mapping,
+    Outcome, Process, Program, Protection, Range, Registers, SharedFile, Source, Spawn, Status,
+    Stream, Terminal,
 };
 use world::Shared;
 
@@ -45,6 +47,9 @@ pub struct Finished {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
 }
+
+/// No instruction is longer (bytes).
+const MAX_INSTRUCTION: u64 = 15;
 
 /// Why the library has to be asked.
 #[derive(Clone, Copy, Debug)]
@@ -345,13 +350,14 @@ impl Tracee {
         };
         // Linux does not tell a tracer the number and the error code. These are a page fault, or
         // general protection when there is no address.
+        let fetch = address.wrapping_sub(self.registers()?.rip) < MAX_INSTRUCTION;
         let trap = if code == libc::SI_KERNEL { 13 } else { 14 };
         Ok(Fault {
             signal: signal as u32,
             code,
             address,
             trap,
-            error: 4,
+            error: if fetch { 0x14 } else { 4 },
         })
     }
 
@@ -365,10 +371,16 @@ impl Tracee {
                 .open(format!("/proc/{pid}/mem"))
         };
         let (from, to) = (file(parent)?, file(self.current)?);
-        for (range, prot) in memory.mappings() {
+        for Mapping { range, prot, file } in memory.mappings() {
             let len = range.end - range.start;
-            self.map(range.start, len, prot)
-                .map_err(|e| Error::other(format!("{e:?}")))?;
+            match file {
+                None => self.map(range.start, len, prot),
+                Some(file) => self.map_file(range.start, len, prot, file),
+            }
+            .map_err(|e| Error::other(format!("{e:?}")))?;
+            if file.is_some() {
+                continue;
+            }
             let mut data = vec![0; len as usize];
             from.read_exact_at(&mut data, range.start)?;
             // Most of a stack is untouched.
@@ -445,6 +457,35 @@ impl Host for Tracee {
         )
     }
 
+    fn map_file(
+        &mut self,
+        addr: u64,
+        len: u64,
+        prot: Protection,
+        file: SharedFile,
+    ) -> Result<(), HostError> {
+        let pages = self.shared.pages(file.node)?;
+        // The path is behind the system call instruction in the helper page.
+        let path = format!("/proc/{}/fd/{}\0", std::process::id(), pages.as_raw_fd());
+        let name = HELPER + 8;
+        for (at, word) in (name..).step_by(8).zip(path.as_bytes().chunks(8)) {
+            let mut bytes = [0; 8];
+            bytes[..word.len()].copy_from_slice(word);
+            self.trace_at(libc::PTRACE_POKETEXT, at, u64::from_le_bytes(bytes))
+                .map_err(|_| HostError::Io)?;
+        }
+        let fd = self
+            .call(libc::SYS_open, [name, libc::O_RDWR as u64, 0, 0, 0, 0])
+            .map_err(|_| HostError::Io)?;
+        let flags = (libc::MAP_SHARED | libc::MAP_FIXED_NOREPLACE) as u64;
+        let result = self.change_memory(
+            libc::SYS_mmap,
+            [addr, len, linux_protection(prot), flags, fd, file.offset],
+        );
+        self.change_memory(libc::SYS_close, [fd, 0, 0, 0, 0, 0])?;
+        result
+    }
+
     fn unmap(&mut self, addr: u64, len: u64) -> Result<(), HostError> {
         self.change_memory(libc::SYS_munmap, [addr, len, 0, 0, 0, 0])
     }
@@ -456,9 +497,9 @@ impl Host for Tracee {
         )
     }
 
-    fn set_fs_base(&mut self, value: u64) -> Result<(), HostError> {
+    fn set_bases(&mut self, bases: Bases) -> Result<(), HostError> {
         let mut regs = self.registers().map_err(|_| HostError::Io)?;
-        regs.fs_base = value;
+        (regs.fs_base, regs.gs_base) = (bases.fs, bases.gs);
         self.set_registers(&regs).map_err(|_| HostError::Io)
     }
 
@@ -532,7 +573,7 @@ impl Host for Tracee {
         self.shared.is_ready(source)
     }
 
-    fn new_thread(&mut self, registers: &Registers, fs_base: u64) -> Result<u32, HostError> {
+    fn new_thread(&mut self, registers: &Registers, bases: Bases) -> Result<u32, HostError> {
         let flags = libc::CLONE_VM
             | libc::CLONE_FS
             | libc::CLONE_FILES
@@ -547,7 +588,7 @@ impl Host for Tracee {
         let signal = self.wait_for(id).map_err(|_| HostError::Io)?;
         assert_eq!(signal, libc::SIGSTOP);
         let before = std::mem::replace(&mut self.current, id);
-        let set = self.set_fs_base(fs_base);
+        let set = self.set_bases(bases);
         self.current = before;
         set?;
         let key = self.shared.new_thread();
@@ -609,6 +650,7 @@ pub fn run(
     let shared = Shared::new(input, tree, user);
     let mut host = Tracee::new(shared.clone()).expect("start a traced process");
     let config = Config {
+        faults: true,
         space: SPACE,
         reserved: Vec::new(),
         base: BASE,
@@ -848,7 +890,11 @@ impl Tracee {
         let (child, parent) = (shared.pid, self.current);
         let process = process.clone();
         let state = self.extended_state().expect("floating point registers");
-        let fs_base = self.registers().expect("registers").fs_base;
+        let registers = self.registers().expect("registers");
+        let bases = Bases {
+            fs: registers.fs_base,
+            gs: registers.gs_base,
+        };
         let (ready, copied) = mpsc::channel();
         let run = move || {
             let mut host = Tracee::new(shared).expect("start a traced process");
@@ -856,7 +902,7 @@ impl Tracee {
                 .expect("copy the memory");
             host.set_extended_state(&state.bytes)
                 .expect("floating point registers");
-            host.set_fs_base(fs_base).expect("registers");
+            host.set_bases(bases).expect("registers");
             let process = process.child(&mut host, child, &mut regs);
             host.shared.runs_as(host.pid());
             ready.send(()).unwrap();

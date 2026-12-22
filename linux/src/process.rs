@@ -54,6 +54,9 @@ pub struct Config {
     pub cpus: u32,
     /// CPUID leaf 1, `edx` (`AT_HWCAP`).
     pub hwcap: u32,
+    /// The host tells about every exception ([`Process::fault`]). Memory that the program may write and
+    /// execute needs that, and is refused without.
+    pub faults: bool,
     /// The kernel release `uname` reports.
     pub release: &'static str,
 }
@@ -420,6 +423,7 @@ impl Process {
         self.files.close_all(host);
         host.files().release(self.folder.node());
         if self.parent.is_none() {
+            self.memory.each_file(|node| host.files().release(node));
             return outcome;
         }
         self.go_back(host, registers, Some(status))

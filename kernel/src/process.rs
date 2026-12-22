@@ -722,9 +722,31 @@ fn start() {
 /// systemanrop eller avbrott i användarläge.
 pub fn exit_current(status: ExitStatus) -> ! {
     if let Some(p) = crate::sched::current_process() {
-        p.finish(status);
+        if p.finish(status) {
+            crate::syslog::program_ended(&p, status);
+            if status == ExitStatus::BadReturnAddress {
+                bad_return(&p);
+            }
+        }
     }
     leave_thread()
+}
+
+/// The event for a program that ended with [`ExitStatus::BadReturnAddress`]: a fault without a
+/// vector or a place.
+fn bad_return(p: &Process) {
+    use crate::event::{Event, EventId, Key, Severity};
+    Event::new(EventId::UserFault, Severity::Warning)
+        .with(Key::Pid, p.id)
+        .with(Key::Program, p.name())
+        .with(Key::Reason, "bad_return_address")
+        .emit();
+    // As in `user_fault`: no line for a fault the self-test announced.
+    #[cfg(feature = "selftest")]
+    if crate::usertest::quiet_fault() {
+        return;
+    }
+    crate::syslog::kernel(format_args!("Process {} ({}) faulted: bad return address\n", p.id, p.name()));
 }
 
 /// Avsluta bara den nuvarande tråden (systemanropet `thread_exit`). Var
@@ -774,6 +796,7 @@ pub fn user_fault(vector: u64, rip: u64, address: Option<(u64, &'static str)>) {
         use crate::event::{Event, EventId, Key, Severity};
         let mut ev = Event::new(EventId::UserFault, Severity::Warning)
             .with(Key::Pid, p.id)
+            .with(Key::Program, p.name())
             .with(Key::Vector, vector)
             .addr(Key::Rip, rip);
         if let Some((addr, reason)) = address {

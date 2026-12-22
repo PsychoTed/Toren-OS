@@ -68,7 +68,7 @@ const POOL_FLAGS: [&str; 6] = [
     "write-combining",
 ];
 const SEVERITIES: [&str; 5] = ["debug", "info", "warning", "error", "fatal"];
-const EVENTS: [(&str, Msg); 12] = [
+const EVENTS: [(&str, Msg); 13] = [
     ("BOOT_COMPLETE", Msg::EvBootComplete),
     ("CPU_EXCEPTION", Msg::EvCpuException),
     ("KERNEL_PANIC", Msg::EvKernelPanic),
@@ -81,8 +81,9 @@ const EVENTS: [(&str, Msg); 12] = [
     ("USER_FAULT", Msg::EvUserFault),
     ("MEMORY_REVOKED", Msg::EvMemoryRevoked),
     ("WALLPAPER_UNAVAILABLE", Msg::EvWallpaperUnavailable),
+    ("PROGRAM_PANICKED", Msg::EvProgramPanicked),
 ];
-const EVENT_KEYS: [&str; 22] = [
+const EVENT_KEYS: [&str; 23] = [
     "version",
     "mem_free_kib",
     "boot_ms",
@@ -105,6 +106,7 @@ const EVENT_KEYS: [&str; 22] = [
     "pid",
     "object",
     "pages",
+    "program",
 ];
 /// Orphaned DMA reasons by number - 1: the stable JSON value, and the text.
 const DMA_REASONS: [(&str, Msg); 3] = [
@@ -227,6 +229,9 @@ const SEC_IVRS: u32 = 1 << 9;
 /// The processor is open to Meltdown, and programs run without the kernel mapped.
 const SEC_MELTDOWN: u32 = 1 << 10;
 const SEC_ISOLATION: u32 = 1 << 11;
+
+/// How many lines `log system` shows when not told.
+const LOG_LINES: u64 = 40;
 
 impl Shell {
     /// Ask the kernel for `kind` and give the answer to `f`, with whether
@@ -845,7 +850,154 @@ impl Shell {
     // ---- log ----
 
     pub fn log(&mut self, args: &str) {
-        let (json, _) = json_flag(args);
+        let (json, args) = json_flag(args);
+        let mut words = args.split_whitespace();
+        let (log, rest) = (words.next(), words.next());
+        let kind = match log {
+            _ if words.next().is_some() => None,
+            None => return self.events(json),
+            Some("system") => Some(kind::SYSTEM_LOG),
+            Some("hw") => match rest {
+                Some("on") => return self.turn_hardware_log(json, true),
+                Some("off") => return self.turn_hardware_log(json, false),
+                _ => Some(kind::HARDWARE_LOG),
+            },
+            Some(_) => None,
+        };
+        let last = match rest {
+            None => Some(LOG_LINES),
+            Some("all") => Some(u64::MAX),
+            Some(n) => n.parse().ok().filter(|&n| n != 0),
+        };
+        match kind.zip(last) {
+            Some((kind, last)) => self.log_lines(json, kind, last),
+            None if json => self.json(|j| {
+                j.begin_obj()
+                    .field_bool("ok", false)
+                    .field_str("error", "usage")
+                    .end_obj();
+            }),
+            None => out!(
+                self,
+                "{} log [system|hw [<{}>|all]] [--json], log hw on|off\n",
+                self.t(Msg::Usage),
+                self.t(Msg::ArgLines)
+            ),
+        }
+    }
+
+    fn turn_hardware_log(&mut self, json: bool, on: bool) {
+        let result = self
+            .system_info
+            .ok_or(libtoren::Error::CapDenied)
+            .and_then(|system| libtoren::hwlog::turn(system, on));
+        if json {
+            self.json(|j| {
+                j.begin_obj().field_bool("ok", result.is_ok());
+                match result {
+                    Ok(()) => j.field_bool("on", on),
+                    Err(e) => j.field_str(
+                        "error",
+                        if e == libtoren::Error::NoMemory {
+                            "no_memory"
+                        } else {
+                            "denied"
+                        },
+                    ),
+                }
+                .end_obj();
+            });
+            return;
+        }
+        match result {
+            Ok(()) if on => out!(self, "{}\n", self.t(Msg::HwLogOn)),
+            Ok(()) => out!(self, "{}\n", self.t(Msg::HwLogOff)),
+            Err(e) => out!(self, "{RED}{}: {e:?}{NORMAL}\n", self.t(Msg::HwLogFailed)),
+        }
+    }
+
+    /// The `last` lines of the system or the hardware log (`sys_info` kinds 14 and 15, ADR-0046).
+    fn log_lines(&mut self, json: bool, kind: u64, last: u64) {
+        // Past the end: only the totals.
+        let mut totals = None;
+        self.info(kind, u64::MAX, |_, mut records, _| {
+            totals = records
+                .find(|r| r.tag == 1)
+                .map(|r| (r.u64(0), r.u64(8), r.u64(16) != 0));
+        });
+        let Some((total, dropped, on)) = totals else {
+            return;
+        };
+        if total == 0 && !on && !json {
+            out!(self, "{}\n", self.t(Msg::HwLogEmpty));
+            return;
+        }
+        let mut next = total.saturating_sub(last) + 1;
+        if json {
+            self.info(kind, next, |s, records, cut| {
+                s.json(|j| {
+                    j.begin_obj().key("lines").begin_arr();
+                    for r in records.filter(|r| r.tag == 2) {
+                        j.begin_obj()
+                            .field_u64("number", r.u64(0))
+                            .field_u64("time_ms", r.u64(8))
+                            .field_u64("pid", u64::from(r.u32(16)))
+                            .field_str("source", r.str(24, 24))
+                            .field_str("text", r.str(48, r.u32(20) as usize))
+                            .end_obj();
+                    }
+                    j.end_arr()
+                        .field_u64("total", total)
+                        .field_u64("dropped", dropped)
+                        .field_bool("on", on)
+                        .field_bool("cut", cut)
+                        .end_obj();
+                });
+            });
+            return;
+        }
+        // One answer can be too small for all the lines. Those that come meanwhile are left out.
+        let mut shown = 0u64;
+        loop {
+            let from = next;
+            let mut more = false;
+            self.info(kind, next, |s, records, cut| {
+                for r in records.filter(|r| r.tag == 2 && r.u64(0) <= total) {
+                    let ms = r.u64(8);
+                    let (pid, source) = (r.u32(16), r.str(24, 24));
+                    out!(s, "{DIM}[{:>5}.{:03}] ", ms / 1000, ms % 1000);
+                    if pid != 0 {
+                        out!(s, "{source}[{pid}] ");
+                    }
+                    out!(s, "{NORMAL}{}\n", r.str(48, r.u32(20) as usize));
+                    next = r.u64(0) + 1;
+                    shown += 1;
+                }
+                more = cut;
+            });
+            if !more || next == from || next > total {
+                break;
+            }
+        }
+        out!(
+            self,
+            "{DIM}{shown}/{total} {}{NORMAL}",
+            self.t(Msg::LogLines)
+        );
+        if dropped > 0 {
+            out!(
+                self,
+                "{YELLOW}, {dropped} {}{NORMAL}",
+                self.t(Msg::LogDropped)
+            );
+        }
+        out!(self, "\n");
+        if kind == kind::HARDWARE_LOG && !on {
+            out!(self, "{YELLOW}{}{NORMAL}\n", self.t(Msg::HwLogOff));
+        }
+    }
+
+    fn events(&mut self, json: bool) {
         self.info(kind::EVENTS, 0, |s, records, cut| {
             let summary = records.clone().find(|r| r.tag == 1);
             let (total, dropped) = summary.map_or((0, 0), |r| (r.u64(0), r.u64(8)));
