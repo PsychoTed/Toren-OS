@@ -24,7 +24,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 use toren_linux::{
     AddressSpace, Clock, Config, ExtendedState, Fault, Host, HostError, LoadError, Outcome,
-    Process, Program, Protection, Range, Registers, Source, Status, Stream,
+    Process, Program, Protection, Range, Registers, Source, Spawn, Status, Stream,
 };
 pub use tree::Tree;
 use world::Shared;
@@ -424,6 +424,10 @@ impl Host for Tracee {
         None
     }
 
+    fn memory(&mut self) -> [u64; 2] {
+        [1 << 30, 1 << 29]
+    }
+
     fn now(&mut self, clock: Clock) -> u64 {
         let time = match clock {
             Clock::Real => std::time::UNIX_EPOCH.elapsed().unwrap_or_default(),
@@ -496,6 +500,7 @@ pub fn run(
         rflags: 0x202,
         ..Registers::default()
     };
+    shared.runs_as(host.pid());
     let status = host.execute(process, regs);
     // Children can have children.
     while let Some(thread) = shared.with(|state| state.threads.pop()) {
@@ -533,7 +538,6 @@ impl Tracee {
         };
         let now = self.registers().expect("registers");
         (linux.cs, linux.ss, linux.fs_base) = (now.cs, now.ss, now.fs_base);
-        self.shared.runs_as(self.pid());
         // Somebody can already have sent a signal.
         let mut outcome = process.interrupt(&mut self, &mut regs);
         let status = loop {
@@ -544,6 +548,11 @@ impl Tracee {
                 Outcome::Fork => {
                     let child = self.fork(&process, regs);
                     outcome = process.forked(&mut self, &mut regs, Ok(child));
+                    continue;
+                }
+                Outcome::Spawn => {
+                    self.spawn(process.take_spawn().expect("a program to start"));
+                    outcome = process.resume(&mut self, &mut regs);
                     continue;
                 }
             }
@@ -582,6 +591,25 @@ impl Tracee {
         status
     }
 
+    /// Start a new program on a thread of its own. Returns when its process is there.
+    fn spawn(&mut self, spawn: Spawn) {
+        let shared = self.shared.split();
+        let (ready, started) = mpsc::channel();
+        let run = move || {
+            let mut host = Tracee::new(shared).expect("start a traced process");
+            host.shared.runs_as(host.pid());
+            ready.send(()).unwrap();
+            let (process, regs, outcome) = spawn.start(&mut host);
+            match outcome {
+                Outcome::Killed(signal) => host.shared.end(Status::Killed(signal)),
+                _ => drop(host.execute(process, regs)),
+            }
+        };
+        let thread = std::thread::spawn(run);
+        self.shared.with(|state| state.threads.push(thread));
+        started.recv().expect("a new process");
+    }
+
     /// Start a copy of the program on a thread of its own: only the thread that started a traced
     /// process can control it. Returns when the copy is made.
     fn fork(&mut self, process: &Process, mut regs: Registers) -> u32 {
@@ -599,6 +627,7 @@ impl Tracee {
                 .expect("floating point registers");
             host.set_fs_base(fs_base).expect("registers");
             let process = process.child(&mut host, child, &mut regs);
+            host.shared.runs_as(host.pid());
             ready.send(()).unwrap();
             host.execute(process, regs);
         };

@@ -276,6 +276,19 @@ pub trait Processes {
     /// Take a child that has ended. `None` when all of them are still running, `NotFound` when
     /// there are none.
     fn reap(&mut self, which: Children) -> Result<Option<(u32, Status)>, HostError>;
+
+    /// Make a child that borrows this program's memory and processor (`vfork`), and return its
+    /// number. Until [`Processes::give_back`] this program does not run, and the host acts for the
+    /// child: this whole trait and [`Files::lock`] are about that. A child can do the same again.
+    fn borrow(&mut self) -> Result<u32, HostError>;
+    /// The child has ended, or has a process of its own (`None`, after [`Outcome::Spawn`]). The host
+    /// acts for its parent again.
+    ///
+    /// [`Outcome::Spawn`]: crate::Outcome::Spawn
+    fn give_back(&mut self, ended: Option<Status>);
+    /// Make sure that there can be an empty process for the child that borrows, so that starting it
+    /// cannot fail any more.
+    fn prepare(&mut self) -> Result<(), HostError>;
 }
 
 /// Something to wait for.
@@ -344,6 +357,8 @@ pub trait Host {
     fn console_size(&mut self) -> Option<(u16, u16)>;
 
     fn now(&mut self, clock: Clock) -> u64;
+    /// Bytes of memory that the program can have, and how many of them are free.
+    fn memory(&mut self) -> [u64; 2];
     /// Wait for one of `sources` until `deadline` (monotonic nanoseconds, `u64::MAX` for no limit).
     /// True when one is ready. It may also return false before the time is up, and must do so when
     /// [`Processes::next_signal`] has something.
@@ -371,7 +386,10 @@ pub mod testing {
 
     /// No other program.
     #[derive(Default)]
-    pub struct Alone;
+    pub struct Alone {
+        /// How many programs wait while a child has their memory.
+        pub lenders: u32,
+    }
 
     impl Processes for Alone {
         fn parent(&mut self) -> u32 {
@@ -397,6 +415,20 @@ pub mod testing {
         fn reap(&mut self, _which: Children) -> Result<Option<(u32, Status)>, HostError> {
             Err(HostError::NotFound)
         }
+
+        fn borrow(&mut self) -> Result<u32, HostError> {
+            self.lenders += 1;
+            Ok(100 + self.lenders)
+        }
+
+        fn give_back(&mut self, _ended: Option<Status>) {
+            self.lenders = self.lenders.checked_sub(1).expect("a child that borrows");
+        }
+
+        fn prepare(&mut self) -> Result<(), HostError> {
+            assert!(self.lenders > 0);
+            Ok(())
+        }
     }
 
     /// A host in memory. It panics when the library breaks the contract of [`Host`].
@@ -411,7 +443,7 @@ pub mod testing {
         pub time: u64,
         pub tree: Tree,
         pub pipes: PipeTable,
-        alone: Alone,
+        pub alone: Alone,
         /// Empty for the initial state.
         pub extended: Vec<u8>,
         /// The most bytes one console call takes; 0 for no limit.
@@ -535,6 +567,10 @@ pub mod testing {
 
         fn console_size(&mut self) -> Option<(u16, u16)> {
             self.size
+        }
+
+        fn memory(&mut self) -> [u64; 2] {
+            [1 << 30, 1 << 29]
         }
 
         fn now(&mut self, clock: Clock) -> u64 {

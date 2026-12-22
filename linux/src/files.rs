@@ -203,9 +203,14 @@ impl Descriptors {
             .for_each(|(open, _)| open.release(host));
     }
 
+    /// All descriptors are below this.
+    pub fn end(&self) -> u64 {
+        self.table.len() as u64
+    }
+
     /// `execve` closes these.
     pub fn close_marked(&mut self, host: &mut impl Host) {
-        for fd in 0..self.table.len() as u64 {
+        for fd in 0..self.end() {
             if self.close_on_exec(fd) != Ok(true) {
                 continue;
             }

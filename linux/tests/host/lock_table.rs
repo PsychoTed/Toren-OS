@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use toren_linux::{Lock, LockOwner, Node};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct LockTable {
     /// With the program that asked for each.
     files: BTreeMap<Node, Vec<(u32, Lock)>>,

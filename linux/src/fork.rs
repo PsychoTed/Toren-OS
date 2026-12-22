@@ -4,13 +4,15 @@
 
 use crate::calls::{Reply, int, short_name};
 use crate::memory::AddressSpace;
-use crate::process::ARGUMENT_SHARE;
+use crate::paths::{Found, Location, allowed, resolve};
+use crate::process::{ARGUMENT_SHARE, Loadable};
 use crate::signal_calls::Alarm;
 use crate::signals::{Detail, Info};
 use crate::{
-    Children, ElfError, Errno, Files, Host, HostError, Image, Kind, Outcome, Process, Processes,
-    Program, Registers, Source, Status, Target,
+    Children, Errno, ExtendedState, Files, Host, HostError, Image, Kind, LoadError, Outcome,
+    Process, Processes, Program, Registers, Source, Status, Target,
 };
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use linux_raw_sys::general as raw;
 
@@ -18,6 +20,8 @@ use linux_raw_sys::general as raw;
 const MAX_STRING: u64 = 131_072;
 /// Room for the auxiliary vector and the names in the first stack.
 const STACK_EXTRA: u64 = 16_384;
+/// Programs that wait for each other's borrowed memory. No real program needs more than one.
+const MAX_BORROWED: u32 = 16;
 /// Scripts whose interpreter is a script again.
 const MAX_INTERPRETERS: u32 = 5;
 /// The part of a script that is searched for the interpreter's name.
@@ -38,21 +42,104 @@ pub struct Fork {
     child_tid: u64,
 }
 
+/// A program that lent its memory to its child, as it was at that moment.
+#[derive(Clone, Debug)]
+pub struct Parent {
+    process: Process,
+    registers: Registers,
+    extended: ExtendedState,
+    child: u32,
+    /// How many wait, with this one.
+    depth: u32,
+}
+
+/// A program to run, with everything that can fail before the old one is gone already done.
+#[derive(Clone, Debug)]
+pub struct Exec {
+    file: Vec<u8>,
+    image: Image,
+    loader: Option<Loadable>,
+    path: Vec<u8>,
+    args: Vec<Vec<u8>>,
+    env: Vec<Vec<u8>>,
+}
+
+/// A program for a new process, see [`Outcome::Spawn`].
+#[derive(Debug)]
+pub struct Spawn {
+    process: Process,
+    exec: Box<Exec>,
+}
+
+impl Spawn {
+    /// Load it. `host` is the new process's, with an empty address space. Go on with the outcome as
+    /// after a system call.
+    pub fn start(self, host: &mut impl Host) -> (Process, Registers, Outcome) {
+        let Spawn { mut process, exec } = self;
+        let mut registers = Registers::default();
+        host.interrupt_at(process.alarm.deadline);
+        let outcome = process.run(host, &mut registers, &exec);
+        let outcome = process.settle(host, &mut registers, outcome);
+        (process, registers, outcome)
+    }
+}
+
+/// The bytes of a file that `user` may run.
+fn read_program(host: &mut impl Host, found: &Found, user: u32) -> Result<Vec<u8>, Errno> {
+    let (node, metadata) = found.existing()?;
+    if metadata.kind != Kind::File {
+        return Err(Errno::EACCES);
+    }
+    allowed(&metadata, user, raw::X_OK)?;
+    if metadata.size > MAX_FILE {
+        return Err(Errno::ENOMEM);
+    }
+    let mut file = alloc::vec![0; metadata.size as usize];
+    let mut done = 0usize;
+    while let Some(rest) = file.get_mut(done..).filter(|rest| !rest.is_empty()) {
+        match host.files().read_file(node, done as u64, rest)? {
+            0 => break,
+            n => done = done.saturating_add(n),
+        }
+    }
+    file.truncate(done);
+    Ok(file)
+}
+
+/// The program that has to start `image`, if it names one.
+pub(crate) fn loader(
+    host: &mut impl Host,
+    folder: &Location,
+    image: &Image,
+    user: u32,
+) -> Result<Option<Loadable>, Errno> {
+    let Some(path) = &image.interpreter else {
+        return Ok(None);
+    };
+    let found = resolve(host, folder, path, true, user)?;
+    let file = read_program(host, &found, user)?;
+    let image = Image::parse(&file).map_err(|_| Errno::ELIBBAD)?;
+    Ok(Some(Loadable { file, image }))
+}
+
 impl Process {
-    /// Check the arguments, and hold for the child what it will share.
+    /// Check the arguments, and hold for the child what it will share. A child that shares the memory
+    /// until it calls `execve` starts at once, the host makes others ([`Outcome::Fork`]).
     pub(crate) fn fork(
         &mut self,
         host: &mut impl Host,
         number: u32,
-        r: &Registers,
-    ) -> Result<(), Errno> {
+        r: &mut Registers,
+    ) -> Result<Outcome, Errno> {
         self.fork = Fork::default();
+        let mut borrows = number == raw::__NR_vfork;
         if number == raw::__NR_clone {
             let flags = int(r.rdi);
-            // The child gets a copy of the memory also when it asks to share it until it calls
-            // `execve`, as `vfork` and `posix_spawn` do. Threads are not supported.
+            // What `posix_spawn` uses. Sharing the memory for longer is for threads, which are not
+            // supported.
             let spawn = raw::CLONE_VM | raw::CLONE_VFORK;
             let shares = flags & spawn;
+            borrows = shares == spawn;
             let tids =
                 raw::CLONE_PARENT_SETTID | raw::CLONE_CHILD_SETTID | raw::CLONE_CHILD_CLEARTID;
             if shares == raw::CLONE_VM || flags & !(spawn | tids | raw::CSIGNAL) != 0 {
@@ -69,9 +156,100 @@ impl Process {
                 child_tid: when(raw::CLONE_CHILD_SETTID, r.r10),
             };
         }
+        if borrows {
+            return self.borrow(host, r);
+        }
         self.files.hold(host);
         host.files().hold(self.folder.node());
-        Ok(())
+        Ok(Outcome::Fork)
+    }
+
+    /// Go on as a new child, in the same memory. The program itself waits in `parent`.
+    fn borrow(
+        &mut self,
+        host: &mut impl Host,
+        registers: &mut Registers,
+    ) -> Result<Outcome, Errno> {
+        let depth = self.parent.as_ref().map_or(0, |parent| parent.depth);
+        if depth >= MAX_BORROWED {
+            return Err(Errno::EAGAIN);
+        }
+        let extended = host.extended_state()?;
+        let pid = host.processes().borrow().map_err(cannot_fork)?;
+        self.files.hold(host);
+        host.files().hold(self.folder.node());
+        self.tell_parent(host, pid);
+        let before = *registers;
+        let child = self.child(host, pid, registers);
+        // The memory is the child's now, and comes back with all changes.
+        let process = core::mem::replace(self, child);
+        let parent = Parent {
+            process,
+            registers: before,
+            extended,
+            child: pid,
+            depth: depth.saturating_add(1),
+        };
+        self.parent = Some(Box::new(parent));
+        host.interrupt_at(self.alarm.deadline);
+        Ok(Outcome::Continue)
+    }
+
+    /// The child that borrowed the memory does not need it any more.
+    pub(crate) fn go_back(
+        &mut self,
+        host: &mut impl Host,
+        registers: &mut Registers,
+        ended: Option<Status>,
+    ) -> Outcome {
+        let Some(parent) = self.parent.take() else {
+            return Outcome::Continue;
+        };
+        host.processes().give_back(ended);
+        let Parent {
+            process,
+            registers: before,
+            extended,
+            child,
+            ..
+        } = *parent;
+        let last = core::mem::replace(self, process);
+        self.memory = last.memory;
+        self.unsupported.extend(last.unsupported);
+        *registers = before;
+        host.interrupt_at(self.alarm.deadline);
+        let restored = host
+            .set_extended_state(&extended.bytes)
+            .and_then(|()| host.set_fs_base(self.fs_base));
+        let outcome = match restored {
+            Ok(()) => self.finish(host, registers, raw::__NR_vfork, Ok(child.into())),
+            Err(_) => Outcome::Killed(raw::SIGSEGV),
+        };
+        self.settle(host, registers, outcome)
+    }
+
+    /// The program to start after [`Outcome::Spawn`].
+    pub fn take_spawn(&mut self) -> Option<Spawn> {
+        let exec = self.next.take()?;
+        let parent = self.parent.take();
+        let mut process = self.clone();
+        self.parent = parent;
+        process.memory = AddressSpace::new(self.config.space.clone(), &self.config.reserved);
+        Some(Spawn { process, exec })
+    }
+
+    /// Continue the program itself after [`Outcome::Spawn`].
+    pub fn resume(&mut self, host: &mut impl Host, registers: &mut Registers) -> Outcome {
+        self.go_back(host, registers, None)
+    }
+
+    fn tell_parent(&self, host: &mut impl Host, pid: u32) {
+        if self.fork.parent_tid != 0 {
+            // As on Linux, a bad address is the program's problem.
+            let _ = self
+                .memory
+                .write(host, self.fork.parent_tid, &pid.to_le_bytes());
+        }
     }
 
     /// The new program after [`Outcome::Fork`], to be called in the copy (`host` is the copy's) with
@@ -81,6 +259,7 @@ impl Process {
         child.config.pid = pid;
         child.signals = self.signals.clone().child();
         child.alarm = Alarm::OFF;
+        child.parent = None;
         let Fork {
             stack, child_tid, ..
         } = self.fork;
@@ -89,7 +268,6 @@ impl Process {
         }
         registers.rax = 0;
         if child_tid != 0 {
-            // As on Linux, a bad address is the program's problem.
             let _ = child.memory.write(host, child_tid, &pid.to_le_bytes());
         }
         child
@@ -104,25 +282,17 @@ impl Process {
     ) -> Outcome {
         let result = match child {
             Ok(pid) => {
-                if self.fork.parent_tid != 0 {
-                    let _ = self
-                        .memory
-                        .write(host, self.fork.parent_tid, &pid.to_le_bytes());
-                }
+                self.tell_parent(host, pid);
                 Ok(pid.into())
             }
             Err(e) => {
                 self.files.clone().close_all(host);
                 host.files().release(self.folder.node());
-                Err(if e == HostError::NoMemory {
-                    Errno::ENOMEM
-                } else {
-                    Errno::EAGAIN
-                })
+                Err(cannot_fork(e))
             }
         };
         let outcome = self.finish(host, registers, raw::__NR_fork, result);
-        self.settle(host, outcome)
+        self.settle(host, registers, outcome)
     }
 
     /// An array of strings that ends with a null pointer. `left` is the space for all of them.
@@ -165,24 +335,7 @@ impl Process {
             path
         };
         let found = self.find(host, at, path, true)?;
-        let (node, metadata) = found.existing()?;
-        if metadata.kind != Kind::File {
-            return Err(Errno::EACCES);
-        }
-        self.allowed(&metadata, raw::X_OK)?;
-        if metadata.size > MAX_FILE {
-            return Err(Errno::ENOMEM);
-        }
-        let mut file = alloc::vec![0; metadata.size as usize];
-        let mut done = 0usize;
-        while let Some(rest) = file.get_mut(done..).filter(|rest| !rest.is_empty()) {
-            match host.files().read_file(node, done as u64, rest)? {
-                0 => break,
-                n => done = done.saturating_add(n),
-            }
-        }
-        file.truncate(done);
-        Ok((file, found.path()))
+        Ok((read_program(host, &found, self.config.user)?, found.path()))
     }
 
     /// `execve` and `execveat`: another program in this one's place. After an error the program
@@ -229,50 +382,66 @@ impl Process {
             (file, name) = self.program_file(host, raw::AT_FDCWD as u64, &interpreter)?;
             script = interpreter;
         }
-        let image = Image::parse(&file).map_err(|e| match e {
-            // It is a program, so a shell must not take it for a script.
-            ElfError::NeedsInterpreter => Errno::ELIBBAD,
-            _ => Errno::ENOEXEC,
-        })?;
+        let image = Image::parse(&file).map_err(|_| Errno::ENOEXEC)?;
+        let loader = loader(host, &self.folder, &image, self.config.user)?;
+
+        let exec = Exec {
+            file,
+            image,
+            loader,
+            path,
+            args,
+            env,
+        };
+        if self.parent.is_some() {
+            host.processes().prepare()?;
+        }
 
         // No way back from here.
         self.name = name;
-        self.comm = short_name(&path);
-        let args: Vec<&[u8]> = args.iter().map(Vec::as_slice).collect();
-        let env: Vec<&[u8]> = env.iter().map(Vec::as_slice).collect();
-        let program = Program {
-            file: &file,
-            name: &path,
-            args: &args,
-            env: &env,
-            folder: b"",
-        };
-        Ok(match self.replace(host, &image, program) {
-            Ok(new) => {
-                *registers = new;
-                Outcome::Continue
-            }
-            Err(_) => Outcome::Killed(raw::SIGSEGV),
-        })
-    }
-
-    fn replace(
-        &mut self,
-        host: &mut impl Host,
-        image: &Image,
-        program: Program,
-    ) -> Result<Registers, crate::LoadError> {
+        self.comm = short_name(&exec.path);
+        if self.parent.is_some() {
+            // The memory belongs to another program that goes on with it.
+            self.next = Some(Box::new(exec));
+            return Ok(Outcome::Spawn);
+        }
         let empty = AddressSpace::new(self.config.space.clone(), &self.config.reserved);
         let old = core::mem::replace(&mut self.memory, empty);
         for (range, _) in old.mappings() {
             host.unmap(range.start, range.end.saturating_sub(range.start))?;
         }
+        Ok(self.run(host, registers, &exec))
+    }
+
+    /// Start a new program in this process, whose address space is empty.
+    fn run(&mut self, host: &mut impl Host, registers: &mut Registers, exec: &Exec) -> Outcome {
+        match self.replace(host, exec) {
+            Ok(new) => {
+                *registers = new;
+                Outcome::Continue
+            }
+            Err(_) => Outcome::Killed(raw::SIGSEGV),
+        }
+    }
+
+    fn replace(&mut self, host: &mut impl Host, exec: &Exec) -> Result<Registers, LoadError> {
         self.files.close_marked(host);
         self.signals.forget_handlers();
         host.set_fs_base(0)?;
         self.fs_base = 0;
         host.set_extended_state(&[])?;
-        let (memory, start) = Process::load_memory(host, &self.config, image, program)?;
+        let args: Vec<&[u8]> = exec.args.iter().map(Vec::as_slice).collect();
+        let env: Vec<&[u8]> = exec.env.iter().map(Vec::as_slice).collect();
+        let program = Program {
+            file: &exec.file,
+            name: &exec.path,
+            args: &args,
+            env: &env,
+            folder: b"",
+        };
+        let loader = exec.loader.as_ref();
+        let (memory, start) =
+            Process::load_memory(host, &self.config, &exec.image, loader, program)?;
         self.memory = memory;
         Ok(Registers {
             rip: start.entry,
@@ -421,6 +590,15 @@ impl Process {
     /// The program's memory, for a host that has to copy it.
     pub fn memory(&self) -> &AddressSpace {
         &self.memory
+    }
+}
+
+/// Why there is no child.
+fn cannot_fork(e: HostError) -> Errno {
+    if e == HostError::NoMemory {
+        Errno::ENOMEM
+    } else {
+        Errno::EAGAIN
     }
 }
 

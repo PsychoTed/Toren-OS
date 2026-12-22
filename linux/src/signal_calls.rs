@@ -32,7 +32,7 @@ pub struct Fault {
 #[derive(Clone, Copy, Debug)]
 pub struct Alarm {
     /// Monotonic; `u64::MAX` when it is off.
-    deadline: u64,
+    pub(crate) deadline: u64,
     /// Nanoseconds between further ones, 0 for one only.
     interval: u64,
 }
@@ -139,14 +139,14 @@ impl Process {
             detail: Detail::Address(fault.address),
         };
         let outcome = self.force(host, registers, info);
-        self.settle(host, outcome)
+        self.settle(host, registers, outcome)
     }
 
     /// Something outside happened (see [`Host::interrupt_at`]) while the program was running.
     pub fn interrupt(&mut self, host: &mut impl Host, registers: &mut Registers) -> Outcome {
         self.collect(host);
         let outcome = self.deliver(host, registers, None);
-        self.settle(host, outcome)
+        self.settle(host, registers, outcome)
     }
 
     /// A signal the program cannot put off: without a handler that can run now, it ends.

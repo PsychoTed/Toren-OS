@@ -16,6 +16,8 @@ const ET_DYN: u16 = 3;
 const EM_X86_64: u16 = 62;
 const PT_LOAD: u32 = 1;
 const PT_INTERP: u32 = 3;
+/// The longest path of a loader, with its closing zero byte (`PATH_MAX`).
+const MAX_INTERPRETER: u64 = 4096;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 
@@ -23,8 +25,6 @@ const PF_W: u32 = 2;
 pub enum ElfError {
     /// Not an ELF file for 64-bit x86, or a header points outside the file.
     Invalid,
-    /// Dynamically linked: it needs a loader (`ld.so`), which is not supported yet.
-    NeedsInterpreter,
     /// A segment that is both writable and executable (W^X, ADR-0015).
     WriteExecute,
 }
@@ -51,6 +51,8 @@ pub struct Image {
     /// The program headers in memory (`AT_PHDR`), if a segment contains them.
     pub phdrs: Option<u64>,
     pub phdr_count: u16,
+    /// The path of the loader (`ld.so`) that a dynamically linked program starts with.
+    pub interpreter: Option<Vec<u8>>,
     /// In increasing order, without shared pages.
     pub segments: Vec<Segment>,
 }
@@ -58,6 +60,11 @@ pub struct Image {
 impl Image {
     pub fn parse(file: &[u8]) -> Result<Image, ElfError> {
         parse(file).unwrap_or(Err(ElfError::Invalid))
+    }
+
+    /// The address of the first segment.
+    pub fn start(&self) -> u64 {
+        self.segments.first().map_or(0, |s| s.start)
     }
 
     /// The address after the last segment.
@@ -90,20 +97,25 @@ fn parse(file: &[u8]) -> Option<Result<Image, ElfError>> {
 
     let mut segments: Vec<Segment> = Vec::new();
     let mut phdrs = None;
+    let mut interpreter = None;
     let mut entry_ok = false;
     for ph in table.as_chunks::<PHDR>().0 {
-        let flags = u32_at(ph, 4)?;
-        match u32_at(ph, 0)? {
-            PT_INTERP => return Some(Err(ElfError::NeedsInterpreter)),
-            PT_LOAD => {}
-            _ => continue,
-        }
+        let (kind, flags) = (u32_at(ph, 0)?, u32_at(ph, 4)?);
         let (offset, vaddr) = (u64_at(ph, 8)?, u64_at(ph, 16)?);
         let (file_size, mem_size) = (u64_at(ph, 32)?, u64_at(ph, 40)?);
-        if mem_size == 0 {
+        let file_end = offset.checked_add(file_size)?;
+        if kind == PT_INTERP && interpreter.is_none() {
+            let range = usize::try_from(offset).ok()?..usize::try_from(file_end).ok()?;
+            let (last, path) = file.get(range)?.split_last()?;
+            if *last != 0 || path.is_empty() || path.contains(&0) || file_size > MAX_INTERPRETER {
+                return None;
+            }
+            interpreter = Some(path.to_vec());
+        }
+        if kind != PT_LOAD || mem_size == 0 {
             continue;
         }
-        let (file_end, mem_end) = (offset.checked_add(file_size)?, vaddr.checked_add(mem_size)?);
+        let mem_end = vaddr.checked_add(mem_size)?;
         if file_size > mem_size || offset % PAGE != vaddr % PAGE {
             return None;
         }
@@ -136,6 +148,7 @@ fn parse(file: &[u8]) -> Option<Result<Image, ElfError>> {
         entry,
         phdrs,
         phdr_count,
+        interpreter,
         segments,
     }))
 }
@@ -208,10 +221,6 @@ pub mod tests {
         assert!(Image::parse(&ok).is_ok());
         let parse = |phdrs: &[_]| Image::parse(&build(ET_EXEC, 0x40_0100, phdrs, 0x1000));
         assert_eq!(
-            parse(&[TEXT, (PT_INTERP, 4, 0, 0, 8, 8)]),
-            Err(ElfError::NeedsInterpreter)
-        );
-        assert_eq!(
             parse(&[(PT_LOAD, 7, 0, 0x40_0000, 0x1000, 0x1000)]),
             Err(ElfError::WriteExecute)
         );
@@ -228,6 +237,26 @@ pub mod tests {
         assert_eq!(parse(&[]), Err(ElfError::Invalid));
         for len in 0..200 {
             assert_eq!(Image::parse(&ok[..len]), Err(ElfError::Invalid));
+        }
+    }
+
+    #[test]
+    fn the_loader_is_found() {
+        let parse = |text: &[u8], len| {
+            let interpreter = (PT_INTERP, 4, 0x800, 0x40_0800, len, len);
+            let mut f = build(ET_EXEC, 0x40_0100, &[interpreter, TEXT], 0x1000);
+            f[0x800..0x800 + text.len()].copy_from_slice(text);
+            Image::parse(&f).map(|image| image.interpreter)
+        };
+        assert_eq!(parse(b"/ld.so\0", 7), Ok(Some(b"/ld.so".to_vec())));
+        for (text, len) in [
+            (b"/ld.so\0".as_slice(), 6), // no end
+            (b"/ld\0so\0", 7),
+            (b"\0", 1),
+            (b"", 0),
+            (b"", 0x801), // past the end of the file
+        ] {
+            assert_eq!(parse(text, len), Err(ElfError::Invalid), "{text:?} {len}");
         }
     }
 

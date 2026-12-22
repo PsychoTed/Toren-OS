@@ -195,6 +195,98 @@ fn sharing() {
     std::fs::write("shared", "").unwrap();
 }
 
+/// `clone` as `posix_spawn` uses it: the child runs `child(arg)` on `stack` in our memory.
+#[inline(never)]
+fn borrow(stack: &mut [u128], child: extern "C" fn(usize) -> !, arg: usize) -> isize {
+    const CLONE: usize = 56;
+    // CLONE_VM | CLONE_VFORK | SIGCHLD
+    let flags = 0x4111usize;
+    let top = stack.as_mut_ptr_range().end;
+    let pid;
+    // SAFETY: the child uses its own stack and never returns, and we wait until it is gone.
+    unsafe {
+        std::arch::asm!(
+            "syscall",
+            "test eax, eax",
+            "jnz 2f",
+            "mov rdi, r12",
+            "call r13",
+            "2:",
+            inlateout("rax") CLONE as isize => pid,
+            in("rdi") flags,
+            in("rsi") top,
+            in("rdx") 0,
+            in("r10") 0,
+            in("r8") 0,
+            in("r12") arg,
+            in("r13") child,
+            out("rcx") _,
+            out("r11") _,
+        );
+    }
+    pid
+}
+
+static mut SEEN: [isize; 4] = [0; 4];
+
+fn seen(at: usize) -> isize {
+    // SAFETY: one thread, and nobody has a reference.
+    unsafe { (&raw const SEEN[at]).read_volatile() }
+}
+
+fn see(at: usize, value: isize) {
+    // SAFETY: as above.
+    unsafe { (&raw mut SEEN[at]).write_volatile(value) }
+}
+
+extern "C" fn borrower(how: usize) -> ! {
+    let none = [0usize; 1];
+    see(0, call(GETPID, [0; 6]));
+    see(1, call(GETPPID, [0; 6]));
+    call(CLOSE, [0; 6]);
+    match how {
+        0 => {}
+        1 => {
+            call(KILL, [call(GETPID, [0; 6]) as usize, 9, 0, 0, 0, 0]);
+        }
+        2 => see(2, call(EXECVE, [at(c"missing"), none.as_ptr() as usize, none.as_ptr() as usize, 0, 0, 0])),
+        3 => {
+            // Its own child, in the same memory.
+            let mut stack = vec![0u128; 4096];
+            let child = borrow(&mut stack, borrower, 0);
+            see(3, wait(child as usize, 0).1 as isize);
+        }
+        4 => {
+            // A mapping that the parent sees.
+            see(2, call(9, [0, 4096, 3, 0x22, usize::MAX, 0]));
+        }
+        _ => {
+            // SAFETY: a fault, which ends only the child.
+            unsafe { std::ptr::null_mut::<u8>().write_volatile(1) };
+        }
+    }
+    call(EXIT, [6, 0, 0, 0, 0, 0]);
+    unreachable!()
+}
+
+fn borrowing() {
+    let me = call(GETPID, [0; 6]);
+    let mut stack = vec![0u128; 16384];
+    for how in 0..6 {
+        (0..4).for_each(|at| see(at, 0));
+        let child = borrow(&mut stack, borrower, how);
+        println!("{how}: child {}, parent {}", child == seen(0) || how == 3, me == seen(1) || how == 3);
+        println!("  {:x} {:x}", wait(child as usize, 0).1, seen(3));
+        if how == 4 {
+            // SAFETY: the child mapped it for us.
+            println!("  {}", unsafe { (seen(2) as *const u64).read() });
+        } else {
+            println!("  {}", seen(2));
+        }
+        show!("still open", 72, 0, 1);
+    }
+}
+
 fn starting() {
     let none = [0usize; 1];
     let null = none.as_ptr() as usize;
@@ -242,6 +334,7 @@ fn main() {
             telling_the_parent();
             relatives();
             sharing();
+            borrowing();
             starting();
         }
     }

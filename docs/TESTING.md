@@ -849,7 +849,7 @@ the latest committed transaction.
 ## The Linux personality library (`linux/`)
 
 Host tests on x86-64 Linux, in their own CI workflow (`linux`). `tests/programs.rs` compiles small programs
-against musl, runs each one natively and through the library, and requires the same output and the same
+twice, against musl (static) and this system's glibc (dynamic), runs each one natively and through the library, and requires the same output and the same
 exit status or signal. The library's run is a traced process whose system calls never reach Linux and
 whose memory the library builds from nothing (ADR-0042). `edges` prints the answers to about a hundred
 odd or invalid calls, so every error number is compared with Linux. Property tests keep the library's map
@@ -862,7 +862,10 @@ one before it left, shows that ordinary tools work; BusyBox (GPL) is only run, f
 `busybox-static`. `signals` prints what signal handlers see and how waits end, and `pipes` what pipes
 answer. `processes` does it for `fork`, `wait4`, `execve`, groups and the signals between programs, and
 `locks` for file locks, among them four programs that add to one number under a lock. About 40 lines of
-BusyBox shell (pipelines, background jobs, traps, scripts) run on top of that. At the end of each run
+BusyBox shell (pipelines, background jobs, traps, scripts) run on top of that. Then come programs as Ubuntu
+ships them: Bash scripts with coreutils, `find`, `tar` and Perl, and Python with `subprocess` and with four
+processes that write to one SQLite database. Only their output is compared; none of their code is in the
+repository. At the end of each run
 the test host checks that no file, pipe or lock is still held. A property test makes random file and pipe calls with random arguments and checks that the
 library keeps its contract with the host and forgets no open file. Another returns from signal handlers
 with random stack contents.
