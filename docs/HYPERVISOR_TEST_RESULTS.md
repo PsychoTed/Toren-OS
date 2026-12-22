@@ -32,7 +32,7 @@ John ran the extended and restrictions tests again after user programs got x87 a
 | Linux Mint host | Toren version | Extended | Restrictions |
 | --- | --- | --- | --- |
 | Intel Core i5-3230M | `2f10e9e` (`main` with PR #685) | Pass | Pass |
-| AMD E2-9000e Radeon R2 | `main` after `git pull`, commit not confirmed | Pass | Pass |
+| AMD E2-9000e Radeon R2 | `4412ba0` (`main`, contains PR #685) | Pass | Pass |
 
 The basic test was not run again. The results are the test runner's verdicts; the logs were
 not collected.
