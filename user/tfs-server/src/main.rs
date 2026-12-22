@@ -517,9 +517,6 @@ mod target {
 
     /// `TREE`: a new endpoint for the folder, and the capability to send there.
     fn open_tree(path: &[u8], out: &mut [u8]) -> Result<(usize, Option<OwnedHandle>), Error> {
-        let Ok(wake) = Handle::from_raw(TREES.load(Ordering::Acquire)) else {
-            return Ok((failure(out, protocol::ERR_INTERNAL).1, None));
-        };
         let root = Endpoint::create()?;
         let receiver = root.handle().derive(libtoren::rights::RECEIVE, 0)?;
         let sender = root
@@ -529,6 +526,10 @@ mod target {
         drop(root);
         with_pool(|pool| {
             let refuse = |out: &mut [u8], code| Ok((failure(out, code).1, None));
+            // Read under the lock, so that no tree is opened after its thread has ended.
+            let Ok(wake) = Handle::from_raw(TREES.load(Ordering::Acquire)) else {
+                return refuse(out, protocol::ERR_INTERNAL);
+            };
             let Some(service) = &mut pool.service else {
                 let locked = pool.locked.is_some();
                 let code = if locked {
@@ -565,7 +566,15 @@ mod target {
         if served.is_err() {
             let _ = debug_write("tfs-server: FAIL file trees\n");
         }
-        // Ordinary clients keep their service.
+        // Ordinary clients keep their service. Those of the trees must not wait for answers that never
+        // come: without a receiver, their calls fail.
+        let _ = with_pool(|pool| {
+            TREES.store(0, Ordering::Release);
+            pool.trees = Default::default();
+            if let Some(service) = &mut pool.service {
+                (0..MAX_TREES).for_each(|id| service.close_tree(id));
+            }
+        });
         libtoren::thread_exit()
     }
 
