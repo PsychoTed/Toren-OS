@@ -15,6 +15,7 @@ pub const UP: u32 = BASE + 6;
 pub const DOWN: u32 = BASE + 7;
 pub const LEFT: u32 = BASE + 8;
 pub const RIGHT: u32 = BASE + 9;
+pub const CTRL_D: u32 = BASE + 10;
 
 /// What a key press means to the terminal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +47,7 @@ impl Keys {
         if event.modifiers.contains(Modifiers::CONTROL) {
             return match event.key {
                 Key::Character('c') => Some(Action::Key(CTRL_C)),
+                Key::Character('d') => Some(Action::Key(CTRL_D)),
                 Key::Character('l') => Some(Action::Key(CTRL_L)),
                 _ => None,
             };
@@ -82,6 +84,7 @@ mod tests {
         assert_eq!(k.key(0x149, true), Some(Action::PageUp));
         k.key(0x1d, true);
         assert_eq!(k.key(0x2e, true), Some(Action::Key(CTRL_C)));
+        assert_eq!(k.key(0x20, true), Some(Action::Key(CTRL_D)));
         assert_eq!(k.key(0x26, true), Some(Action::Key(CTRL_L)));
         assert_eq!(k.key(0x23, true), None);
         k.key(0, false);

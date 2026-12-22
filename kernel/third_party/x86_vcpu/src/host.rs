@@ -2,15 +2,13 @@
 
 use core::marker::PhantomData;
 
-use x86_vlapic::X86VlapicHostOps;
-
 use crate::{
     X86GuestPhysAddr, X86HostPhysAddr, X86HostVirtAddr, X86VcpuError, X86VcpuResult,
     types::X86_PAGE_SIZE_4K,
 };
 
 /// Host memory, time, and interrupt operations required by x86 virtualization backends.
-pub trait X86HostOps: X86VlapicHostOps {
+pub trait X86HostOps: Sized + 'static {
     /// Verify the restored host protection bits before IRQs or exit handlers
     /// are allowed to run, including exits handled entirely in the backend.
     fn verify_host_protections();

@@ -312,7 +312,7 @@ fn wait_key() -> crate::arch::Key {
         if let Some(key) = crate::input::poll_console() {
             return key;
         }
-        crate::sched::wait();
+        crate::input::wait();
     }
 }
 
@@ -327,7 +327,7 @@ fn pump(shell: &crate::process::Process, t: &Terminal) -> ExitStatus {
         if let Some(status) = shell.status() {
             return status;
         }
-        crate::sched::wait();
+        crate::input::wait();
     }
 }
 

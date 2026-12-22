@@ -16,11 +16,6 @@
 pub mod mock {
     use std::sync::Mutex;
 
-    use x86_vlapic::{
-        X86InterruptVector, X86TimerCallback, X86VcpuId, X86VlapicError, X86VlapicHostOps,
-        X86VlapicResult, X86VmId,
-    };
-
     use crate::{
         X86GuestPhysAddr, X86HostOps, X86HostPhysAddr, X86HostVirtAddr, X86VcpuError, X86VcpuResult,
     };
@@ -190,72 +185,6 @@ pub mod mock {
             let _guard = TEST_LOCK.lock().unwrap();
             Self::reset();
             test()
-        }
-    }
-
-    impl X86VlapicHostOps for MockMmHal {
-        type TimerHandle = usize;
-
-        fn alloc_frame() -> Option<x86_vlapic::X86HostPhysAddr> {
-            Self::alloc_frame_usize().map(x86_vlapic::X86HostPhysAddr::from_usize)
-        }
-
-        fn dealloc_frame(paddr: x86_vlapic::X86HostPhysAddr) {
-            Self::dealloc_frame_usize(paddr.as_usize());
-        }
-
-        fn phys_to_virt(paddr: x86_vlapic::X86HostPhysAddr) -> x86_vlapic::X86HostVirtAddr {
-            x86_vlapic::X86HostVirtAddr::from_usize(Self::phys_to_virt_usize(paddr.as_usize()))
-        }
-
-        fn virt_to_phys(vaddr: x86_vlapic::X86HostVirtAddr) -> x86_vlapic::X86HostPhysAddr {
-            x86_vlapic::X86HostPhysAddr::from_usize(Self::virt_to_phys_usize(vaddr.as_usize()))
-        }
-
-        fn current_time_nanos() -> u64 {
-            0
-        }
-
-        fn register_timer(
-            _deadline_nanos: u64,
-            _callback: X86TimerCallback,
-        ) -> X86VlapicResult<Self::TimerHandle> {
-            Err(X86VlapicError::TimerUnavailable)
-        }
-
-        unsafe fn register_hard_timer(
-            _deadline_nanos: u64,
-            _callback: X86TimerCallback,
-        ) -> X86VlapicResult<Self::TimerHandle> {
-            Err(X86VlapicError::TimerUnavailable)
-        }
-
-        fn cancel_timer(_handle: Self::TimerHandle) -> X86VlapicResult {
-            Ok(())
-        }
-
-        fn current_vm_id() -> X86VmId {
-            0
-        }
-
-        fn current_vm_vcpu_num() -> usize {
-            1
-        }
-
-        fn current_vm_active_vcpus() -> usize {
-            1
-        }
-
-        fn active_vcpus(_vm_id: X86VmId) -> Option<usize> {
-            Some(1)
-        }
-
-        fn inject_interrupt(
-            _vm_id: X86VmId,
-            _vcpu_id: X86VcpuId,
-            _vector: X86InterruptVector,
-        ) -> X86VlapicResult {
-            Ok(())
         }
     }
 

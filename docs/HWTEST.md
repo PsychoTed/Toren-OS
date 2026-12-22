@@ -138,3 +138,29 @@ partition of a USB stick.
   controller that has one. A stick behind a USB 2.0 hub (a front panel or the back USB 2.0 ports
   of many desktop boards) works; one behind the SuperSpeed side of a USB 3 hub, and EHCI-only
   machines, are not handled.
+
+## Typing latency
+
+A separate test image shows on the desktop how long each typed key takes until its letter is on the
+screen:
+
+```
+make iso USER_FEATURES=gui-control-server/test-latency
+```
+
+Boot it from the stick, open the terminal, type about 50 letters at a normal pace, then photograph
+the table in the lower right corner. Do the same in full screen (F11). The table covers the last 50
+keys that changed the window, average and worst:
+
+| Row | From | To |
+|---|---|---|
+| kernel queue to desktop | the kernel has the key | the compositor reads it |
+| until the app has the key | | the terminal reads it from the compositor |
+| app and shell, new frame | | the terminal hands over the frame with the letter |
+| copy the frame | | the compositor has its own copy of what changed |
+| draw it on the screen | | the last pixel is in the framebuffer |
+
+It cannot see what happens before the kernel has the key (a wireless keyboard's own delay, and up to
+10 ms until the kernel fetches a USB key, DOS-243) or after the framebuffer (the display's own delay;
+a TV often needs its game mode). The same numbers, in microseconds, go to the serial port as
+`gui-latency: <keys> <each row> <total>`.

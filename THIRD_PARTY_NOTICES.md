@@ -95,6 +95,9 @@ patch and rerun the Intel and AMD guest tests when updating this dependency.
 | `src/lib.rs`, `src/vmx/vcpu.rs`, `src/svm/vcpu.rs` | Start a guest in 64-bit mode with paging on (`long_mode_cr3`). |
 | `src/svm/vcpu.rs` | Read the long-mode bit of CS where the VMCB keeps it (DOS-236). Flush the whole TLB on CPUs that cannot flush by ASID. |
 | `src/msr.rs`, `src/runtime.rs`, `src/svm/*`, `src/vmx/*` | A guest reaches only the MSRs that are swapped for it; every other access leaves the guest and is answered or refused by the caller. `INVD` and `WBINVD` do nothing, `MONITOR`, `MWAIT`, `RDPMC` and AMD's `INVLPGA`, `RDPRU` and `RSM` give #UD (DOS-244). A VMX triple fault is reported as a shutdown. |
+| `src/cpuid.rs`, `src/vmx/vcpu.rs`, `src/svm/vcpu.rs` | One list of the CPUID leaves a guest sees, for both backends; everything else reads as zero. It names KVM as the hypervisor, offers the TSC deadline timer and hides features whose MSRs are refused. |
+| all of `src/` | `x86_vlapic` is removed: APIC MSRs leave the guest, no APIC page exists, and the host answers. On Intel, CR8 is intercepted and does nothing. |
+| `src/svm/vcpu.rs`, `src/vmx/vcpu.rs`, `src/vmx/vmcs.rs` | AMD: do not intercept CR3 writes or RDTSC, decode control-register writes without decode assists, use the real length of the instruction on both. Give #UD to the guest unless asked to intercept it. An unknown exit reason or vector 0 is an error, not a panic. |
 | `src/host.rs`, `src/vmx/vcpu.rs`, `src/svm/vcpu.rs` | Require a host protection check after VM exit and before restoring interrupts or dispatching the exit (DOS-054). |
 
 ## GUI component research spike

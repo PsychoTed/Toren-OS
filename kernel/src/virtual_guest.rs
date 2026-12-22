@@ -46,14 +46,12 @@ fn long_program(format: X86NestedPagingFormat) -> [u8; 19] {
     image
 }
 
+/// The guest's page is writable: its stack is there, and AMD CPUs treat every read of the guest's page
+/// tables as a write.
 fn table_flags(format: X86NestedPagingFormat, leaf: bool) -> u64 {
-    match (format, leaf) {
-        (X86NestedPagingFormat::Ept, true) => READ | EXECUTE | WRITE_BACK,
-        (X86NestedPagingFormat::Ept, false) => READ | WRITE | EXECUTE,
-        // AMD CPUs treat every read of the guest's page tables as a write in the nested ones, so
-        // the page that holds them has to be writable.
-        (X86NestedPagingFormat::Npt, true) => NPT_PRESENT | NPT_WRITE | NPT_USER,
-        (X86NestedPagingFormat::Npt, false) => NPT_PRESENT | NPT_WRITE | NPT_USER,
+    match format {
+        X86NestedPagingFormat::Ept => READ | WRITE | EXECUTE | if leaf { WRITE_BACK } else { 0 },
+        X86NestedPagingFormat::Npt => NPT_PRESENT | NPT_WRITE | NPT_USER,
     }
 }
 
@@ -149,5 +147,6 @@ pub(crate) fn memory_selftest() -> bool {
     })
 }
 
+mod lapic;
 mod runner;
 pub(crate) use runner::run_selftest;

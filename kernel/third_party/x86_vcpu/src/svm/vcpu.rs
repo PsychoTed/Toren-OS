@@ -14,7 +14,6 @@ use x86_64::registers::{
     control::{Cr0Flags, Cr4Flags, EferFlags},
     rflags::RFlags,
 };
-use x86_vlapic::EmulatedLocalApic;
 
 use super::{
     definitions::*,
@@ -37,9 +36,7 @@ const X86_PIT_PORT_COUNT: u32 = 4;
 const X86_PIT_SPEAKER_PORT: u16 = 0x61;
 const X86_IOAPIC_BASE: usize = 0xfec0_0000;
 const X86_IOAPIC_SIZE: usize = 0x1000;
-const X86_LOCAL_APIC_EOI_OFFSET: usize = 0xb0;
 
-const APIC_BASE_MSR: u32 = 0x1b;
 const IA32_UMWAIT_CONTROL: u32 = 0xe1;
 const AMD64_DE_CFG: u32 = 0xc001_1029;
 
@@ -79,10 +76,6 @@ const SVM_UNSUPPORTED_GUEST_CR4: u64 = CR4_UMIP
     | CR4_PKE
     | CR4_CET
     | CR4_PKS;
-const X2APIC_MSR_BASE: u32 = 0x800;
-// Match the current VMX/vLAPIC path, which handles x2APIC register offsets 0x00..=0x3f.
-const X2APIC_MSR_END: u32 = 0x83f;
-const X2APIC_EOI_MSR: u32 = X2APIC_MSR_BASE + 0xb;
 const SVM_INT_CTL_V_IRQ: u32 = 1 << 8;
 const SVM_INT_CTL_V_INTR_PRIO_SHIFT: u32 = 16;
 const SVM_INT_CTL_V_INTR_PRIO_MASK: u32 = 0xf << SVM_INT_CTL_V_INTR_PRIO_SHIFT;
@@ -96,12 +89,6 @@ const SVM_INT_STATE_INTERRUPT_SHADOW: u32 = 1 << 0;
 struct SvmInjectionEvent {
     event: PendingEvent,
     reinjected: bool,
-}
-
-impl SvmInjectionEvent {
-    fn needs_apic_accept(self) -> bool {
-        self.event.vector >= 32 && !self.reinjected
-    }
 }
 
 fn select_svm_injection(
@@ -316,14 +303,12 @@ pub struct SvmVcpu<H: X86HostOps> {
     reinjection_event: Option<PendingEvent>,
     /// Guest Global Interrupt Flag when hardware virtual GIF is not enabled.
     guest_gif: bool,
-    /// Emulated Local APIC for x2APIC MSR accesses.
-    vlapic: EmulatedLocalApic<H>,
     /// The XState of the VCpu. Both host and guest.
     xstate: XState,
 }
 
 impl<H: X86HostOps> SvmVcpu<H> {
-    fn create(vm_id: usize, vcpu_id: usize) -> X86VcpuResult<Self> {
+    fn create() -> X86VcpuResult<Self> {
         let load_save_states = VmLoadSaveStates::<H>::new()?;
         let mut xstate = XState::new();
         xstate.restrict_guest_to_legacy();
@@ -341,7 +326,6 @@ impl<H: X86HostOps> SvmVcpu<H> {
             injecting_event: None,
             reinjection_event: None,
             guest_gif: true,
-            vlapic: EmulatedLocalApic::<H>::new(vm_id, vcpu_id),
             xstate,
         };
         info!("[HV] created SvmVcpu(vmcb: {:#x})", vcpu.vmcb.phys_addr());
@@ -355,12 +339,13 @@ impl<H: X86HostOps> SvmVcpu<H> {
         config: X86VcpuSetupConfig,
     ) -> X86VcpuResult {
         self.setup_io_bitmap(&config)?;
-        self.intercepted_mmio = config.intercepted_mmio;
         self.setup_vmcb_guest(entry)?;
         if let Some(cr3) = config.long_mode_cr3 {
             self.start_in_long_mode(entry, cr3);
         }
-        self.setup_vmcb_control(npt_root)
+        self.setup_vmcb_control(npt_root, &config)?;
+        self.intercepted_mmio = config.intercepted_mmio;
+        Ok(())
     }
 
     /// Replace the real-mode start state: 64-bit code at `entry`, paging on with `cr3`, flat
@@ -432,7 +417,11 @@ impl<H: X86HostOps> SvmVcpu<H> {
         Ok(())
     }
 
-    fn setup_vmcb_control(&mut self, npt_root: X86HostPhysAddr) -> X86VcpuResult {
+    fn setup_vmcb_control(
+        &mut self,
+        npt_root: X86HostPhysAddr,
+        config: &X86VcpuSetupConfig,
+    ) -> X86VcpuResult {
         let control = &mut unsafe { self.vmcb.as_vmcb() }.control;
 
         control.nested_ctl.modify(NestedCtl::NP_ENABLE::SET);
@@ -444,20 +433,19 @@ impl<H: X86HostOps> SvmVcpu<H> {
             .tlb_control
             .modify(flush_guest_tlb_control());
         control.intercept_cr.modify(
-            InterceptCrRw::WRITE_CR0::SET
-                + InterceptCrRw::WRITE_CR3::SET
-                + InterceptCrRw::WRITE_CR4::SET,
+            InterceptCrRw::WRITE_CR0::SET + InterceptCrRw::WRITE_CR4::SET,
         );
-        // Match the VMX path: let the guest handle normal exceptions itself,
-        // while keeping #UD intercepted for unsupported instruction handling.
-        control
-            .intercept_exceptions
-            .modify(InterceptExceptions::UD::SET);
+        // The guest handles its own exceptions.
+        if config.intercept_undefined_opcode {
+            control
+                .intercept_exceptions
+                .modify(InterceptExceptions::UD::SET);
+        }
 
         for intercept in [
             SvmIntercept::INTR,
             SvmIntercept::NMI,
-            SvmIntercept::RDTSC,
+            SvmIntercept::RDTSCP,
             SvmIntercept::CPUID,
             SvmIntercept::PAUSE,
             SvmIntercept::HLT,
@@ -566,6 +554,8 @@ impl<H: X86HostOps> SvmVcpu<H> {
     /// Advance the guest `RIP`; use SVM's decoded next-RIP when available.
     pub fn advance_rip(&mut self, instr_len: u8) -> X86VcpuResult {
         let vmcb = unsafe { self.vmcb.as_vmcb() };
+        // The instruction is done, and so is the shadow that STI or MOV SS cast on it.
+        vmcb.control.int_state.set(vmcb.control.int_state.get() & !SVM_INT_STATE_INTERRUPT_SHADOW);
         let rip = vmcb.state.rip.get();
         let next_rip = vmcb.control.next_rip.get();
         if next_rip > rip {
@@ -600,10 +590,6 @@ impl<H: X86HostOps> SvmVcpu<H> {
             _ => return x86_err!(InvalidInput, format_args!("Unsupported CR{}", cr_idx)),
         }
         Ok(())
-    }
-
-    fn handle_local_apic_eoi(&mut self) -> Option<u8> {
-        self.vlapic.handle_eoi()
     }
 
     /// Add a virtual interrupt or exception to the pending events list.
@@ -680,11 +666,8 @@ impl<H: X86HostOps> SvmVcpu<H> {
         match exit_info.exit_code {
             Ok(SvmExitCode::CPUID) => Some(self.handle_cpuid()),
             Ok(SvmExitCode::XSETBV) => Some(self.handle_xsetbv()),
-            Ok(SvmExitCode::CR_WRITE(cr @ (0 | 3 | 4))) => {
+            Ok(SvmExitCode::CR_WRITE(cr @ (0 | 4))) => {
                 Some(self.handle_cr_write(cr as usize, exit_info))
-            }
-            Ok(SvmExitCode::MSR) if self.regs().rcx as u32 == APIC_BASE_MSR => {
-                Some(self.handle_apic_base_msr_access(exit_info))
             }
             Ok(SvmExitCode::MSR) if self.regs().rcx as u32 == Msr::IA32_EFER as u32 => {
                 Some(self.handle_efer_msr(exit_info))
@@ -702,6 +685,7 @@ impl<H: X86HostOps> SvmVcpu<H> {
                 | SvmExitCode::MWAIT
                 | SvmExitCode::RDPMC
                 | SvmExitCode::RDPRU
+                | SvmExitCode::RDTSCP
                 | SvmExitCode::RSM,
             ) => {
                 self.queue_event(UNDEFINED_OPCODE, None);
@@ -734,18 +718,33 @@ impl<H: X86HostOps> SvmVcpu<H> {
         cr_idx: usize,
         exit_info: &super::vmcb::SvmExitInfo,
     ) -> X86VcpuResult {
-        // SVM CR-write exits encode the source GPR in EXITINFO1[3:0].
-        let reg_idx = exit_info.exit_info_1.get_bits(0..4) as u8;
+        let (reg_idx, length) = self.decode_cr_write(exit_info)?;
         let value = self.gpr_for_cr_access(reg_idx)?;
         if cr_idx == 4 && value & CR4_OSXSAVE != 0 {
             return Err(X86VcpuError::ExtendedStateDenied);
         }
         self.set_cr(cr_idx, value)?;
-        self.advance_rip(3)
+        self.advance_rip(length)
+    }
+
+    /// The source register and the length of `MOV CRn, r64`: an optional REX prefix, 0F 22 and ModRM.
+    /// The CPU tells the register only if it has decode assists, and never the length.
+    fn decode_cr_write(&self, exit_info: &super::vmcb::SvmExitInfo) -> X86VcpuResult<(u8, u8)> {
+        let mut rip = self.gla2gva(X86GuestVirtAddr::from(exit_info.guest_rip as usize));
+        let (mut rex, mut length) = (0, 3);
+        let mut byte = self.read_guest_u8(rip)?;
+        if byte & 0xf0 == 0x40 && self.get_cpu_mode() == VmCpuMode::Mode64 {
+            (rex, length) = (byte, 4);
+            rip += 1;
+            byte = self.read_guest_u8(rip)?;
+        }
+        if byte != 0x0f || self.read_guest_u8(rip + 1)? != 0x22 {
+            return Err(X86VcpuError::InvalidData);
+        }
+        Ok((self.read_guest_u8(rip + 2)? & 7 | (rex & 1) << 3, length))
     }
 
     fn gpr_for_cr_access(&self, reg_idx: u8) -> X86VcpuResult<u64> {
-        // For SVM CR access exits, EXITINFO1[3:0] identifies the source GPR.
         if reg_idx == 4 {
             Ok(unsafe { self.vmcb.as_vmcb_ref().state.rsp.get() })
         } else if reg_idx < 16 {
@@ -770,59 +769,6 @@ impl<H: X86HostOps> SvmVcpu<H> {
             self.set_guest_efer(value);
         }
         self.advance_rip(VM_EXIT_INSTR_LEN_MSR)
-    }
-
-    fn handle_apic_base_msr_access(
-        &mut self,
-        exit_info: &super::vmcb::SvmExitInfo,
-    ) -> X86VcpuResult {
-        const VM_EXIT_INSTR_LEN_MSR: u8 = 2;
-
-        if exit_info.exit_info_1 == 0 {
-            self.write_edx_eax(self.vlapic.apic_base());
-        } else {
-            self.vlapic.set_apic_base(self.read_edx_eax())?;
-        }
-        self.advance_rip(VM_EXIT_INSTR_LEN_MSR)
-    }
-
-    fn handle_apic_msr_access(
-        &mut self,
-        exit_info: &super::vmcb::SvmExitInfo,
-        msr: u32,
-    ) -> X86VcpuResult<X86VmExit> {
-        const VM_EXIT_INSTR_LEN_MSR: u8 = 2;
-        let write = exit_info.exit_info_1 != 0;
-
-        if write {
-            if msr == X2APIC_EOI_MSR {
-                self.advance_rip(VM_EXIT_INSTR_LEN_MSR)?;
-                return Ok(X86VmExit::InterruptEnd {
-                    vector: self.handle_local_apic_eoi(),
-                });
-            } else {
-                let value = self.read_edx_eax() as usize;
-                self.vlapic
-                    .handle_msr_write(
-                        x86_vlapic::X86MsrAddr::new(msr as usize),
-                        x86_vlapic::X86AccessWidth::Qword,
-                        value,
-                    )
-                    .map_err(|_| X86VcpuError::BadState)?;
-            }
-        } else {
-            let value = self
-                .vlapic
-                .handle_msr_read(
-                    x86_vlapic::X86MsrAddr::new(msr as usize),
-                    x86_vlapic::X86AccessWidth::Qword,
-                )
-                .map_err(|_| X86VcpuError::BadState)? as u64;
-            self.write_edx_eax(value);
-        }
-
-        self.advance_rip(VM_EXIT_INSTR_LEN_MSR)?;
-        Ok(X86VmExit::Nothing)
     }
 
     fn handle_ignored_msr_access(&mut self, exit_info: &super::vmcb::SvmExitInfo) -> X86VcpuResult {
@@ -861,110 +807,18 @@ impl<H: X86HostOps> SvmVcpu<H> {
     }
 
     fn handle_cpuid(&mut self) -> X86VcpuResult {
-        use raw_cpuid::{CpuIdResult, cpuid};
-
-        const VM_EXIT_INSTR_LEN_CPUID: u8 = 2;
-        const LEAF_FEATURE_INFO: u32 = 0x1;
-        const LEAF_STRUCTURED_EXTENDED_FEATURE_FLAGS_ENUMERATION: u32 = 0x7;
-        const LEAF_PROCESSOR_EXTENDED_STATE_ENUMERATION: u32 = 0xd;
-        const LEAF_EXTENDED_FEATURE_INFO: u32 = 0x8000_0001;
-        const LEAF_SVM_FEATURES: u32 = 0x8000_000a;
-        const EAX_FREQUENCY_INFO: u32 = 0x16;
-        const LEAF_HYPERVISOR_INFO: u32 = 0x4000_0000;
-        const LEAF_HYPERVISOR_FEATURE: u32 = 0x4000_0001;
-        const VENDOR_STR: &[u8; 12] = b"RVMRVMRVMRVM";
-        let vendor_regs = [
-            u32::from_le_bytes([VENDOR_STR[0], VENDOR_STR[1], VENDOR_STR[2], VENDOR_STR[3]]),
-            u32::from_le_bytes([VENDOR_STR[4], VENDOR_STR[5], VENDOR_STR[6], VENDOR_STR[7]]),
-            u32::from_le_bytes([VENDOR_STR[8], VENDOR_STR[9], VENDOR_STR[10], VENDOR_STR[11]]),
-        ];
-
-        let regs_clone = *self.regs();
-        let function = regs_clone.rax as u32;
-        let res = match function {
-            LEAF_FEATURE_INFO => {
-                const FEATURE_VMX: u32 = 1 << 5;
-                const FEATURE_PCID: u32 = 1 << 17;
-                const FEATURE_HYPERVISOR: u32 = 1 << 31;
-                const FEATURE_MCE: u32 = 1 << 7;
-                const FEATURE_X2APIC: u32 = 1 << 21;
-                const FEATURE_TSC_DEADLINE: u32 = 1 << 24;
-                const FEATURE_APIC: u32 = 1 << 9;
-                const MAX_LOGICAL_PROCESSORS_MASK: u32 = 0xff << 16;
-                const INITIAL_APIC_ID_MASK: u32 = 0xff << 24;
-                let mut res = cpuid!(regs_clone.rax, regs_clone.rcx);
-                // Do not expose nested hardware virtualization to the guest.
-                res.ecx &= !(FEATURE_VMX | crate::xstate::EXTENDED_CPUID_1_ECX);
-                res.ecx &= !FEATURE_PCID;
-                res.ecx |= FEATURE_X2APIC;
-                res.ecx &= !FEATURE_TSC_DEADLINE;
-                res.ecx |= FEATURE_HYPERVISOR;
-                res.edx &= !FEATURE_MCE;
-                res.edx |= FEATURE_APIC;
-                res.ebx &= !(MAX_LOGICAL_PROCESSORS_MASK | INITIAL_APIC_ID_MASK);
-                res.ebx |= 1 << 16;
-                res
-            }
-            0xb | 0x1f => CpuIdResult {
-                eax: 0,
-                ebx: 0,
-                ecx: regs_clone.rcx as u32,
-                edx: 0,
-            },
-            LEAF_STRUCTURED_EXTENDED_FEATURE_FLAGS_ENUMERATION
-            | LEAF_PROCESSOR_EXTENDED_STATE_ENUMERATION => CpuIdResult {
-                eax: 0, ebx: 0, ecx: 0, edx: 0,
-            },
-            LEAF_EXTENDED_FEATURE_INFO => {
-                const FEATURE_SVM: u32 = 1 << 2;
-                let mut res = cpuid!(regs_clone.rax, regs_clone.rcx);
-                // Hide SVM support from the guest until nested SVM is implemented.
-                // XOP and FMA4 also use AVX register state.
-                const XOP_FMA4: u32 = (1 << 11) | (1 << 16);
-                res.ecx &= !(FEATURE_SVM | XOP_FMA4);
-                res
-            }
-            LEAF_SVM_FEATURES => CpuIdResult {
-                eax: 0,
-                ebx: 0,
-                ecx: 0,
-                edx: 0,
-            },
-            LEAF_HYPERVISOR_INFO => CpuIdResult {
-                eax: LEAF_HYPERVISOR_FEATURE,
-                ebx: vendor_regs[0],
-                ecx: vendor_regs[1],
-                edx: vendor_regs[2],
-            },
-            LEAF_HYPERVISOR_FEATURE => CpuIdResult {
-                eax: 0,
-                ebx: 0,
-                ecx: 0,
-                edx: 0,
-            },
-            EAX_FREQUENCY_INFO => {
-                const FALLBACK_TSC_FREQUENCY_MHZ: u32 = 3_000;
-                let mut res = cpuid!(regs_clone.rax, regs_clone.rcx);
-                if res.eax == 0 {
-                    let frequency_mhz =
-                        crate::host_tsc_frequency_mhz::<H>().unwrap_or(FALLBACK_TSC_FREQUENCY_MHZ);
-                    warn!(
-                        "handle_cpuid: Failed to get TSC frequency by CPUID, default to \
-                         {frequency_mhz} MHz"
-                    );
-                    res.eax = frequency_mhz;
-                }
-                res
-            }
-            _ => cpuid!(regs_clone.rax, regs_clone.rcx),
-        };
+        const FALLBACK_TSC_FREQUENCY_MHZ: u32 = 3_000;
+        let regs = *self.regs();
+        let res = crate::cpuid::guest_cpuid(regs.rax as u32, regs.rcx as u32, || {
+            crate::host_tsc_frequency_mhz::<H>().unwrap_or(FALLBACK_TSC_FREQUENCY_MHZ)
+        });
 
         let regs = self.regs_mut();
         regs.rax = res.eax as _;
         regs.rbx = res.ebx as _;
         regs.rcx = res.ecx as _;
         regs.rdx = res.edx as _;
-        self.advance_rip(VM_EXIT_INSTR_LEN_CPUID)
+        self.advance_rip(2)
     }
 
     fn handle_xsetbv(&mut self) -> X86VcpuResult {
@@ -1147,9 +1001,6 @@ impl<H: X86HostOps> SvmVcpu<H> {
     }
 
     fn inject_pending_events(&mut self) -> X86VcpuResult {
-        if let Some(vector) = self.vlapic.take_pending_timer_interrupt() {
-            self.queue_event(vector, None);
-        }
         if self.injecting_event.is_some() {
             return Ok(());
         }
@@ -1164,21 +1015,10 @@ impl<H: X86HostOps> SvmVcpu<H> {
         if event.vector >= 32 {
             if injection.reinjected || self.allow_external_interrupt() {
                 self.set_interrupt_window(false);
-                if injection.needs_apic_accept() {
-                    let vlapic = &self.vlapic;
-                    prepare_external_interrupt_injection(
-                        unsafe { &mut self.vmcb.as_vmcb().control },
-                        event,
-                        |event| {
-                            vlapic.accept_interrupt(event.vector, event.level_triggered);
-                        },
-                    );
-                } else {
-                    inject_external_interrupt_control(
-                        unsafe { &mut self.vmcb.as_vmcb().control },
-                        event,
-                    );
-                }
+                inject_external_interrupt_control(
+                    unsafe { &mut self.vmcb.as_vmcb().control },
+                    event,
+                );
                 self.commit_svm_injection(injection);
             } else {
                 self.set_interrupt_window(true);
@@ -1260,14 +1100,12 @@ impl<H: X86HostOps> SvmVcpu<H> {
         write: bool,
     ) -> X86VcpuResult<Option<(X86VmExit, u8)>> {
         let addr_usize = addr.as_usize();
-        let local_apic =
-            (X86_LOCAL_APIC_GPA..X86_LOCAL_APIC_GPA + X86_LOCAL_APIC_SIZE).contains(&addr_usize);
         let ioapic = (X86_IOAPIC_BASE..X86_IOAPIC_BASE + X86_IOAPIC_SIZE).contains(&addr_usize);
         let device_mmio = self
             .intercepted_mmio
             .iter()
             .any(|range| range.contains(addr));
-        if !local_apic && !ioapic && !device_mmio {
+        if !ioapic && !device_mmio {
             return Ok(None);
         }
 
@@ -1288,19 +1126,6 @@ impl<H: X86HostOps> SvmVcpu<H> {
         if modrm >> 6 == 0b11 {
             debug!("SVM NPF MMIO access did not use a memory operand");
             return Ok(None);
-        }
-
-        if local_apic || ioapic {
-            return self.decode_npt_apic_mmio_access(crate::decode::X86ApicMmioDecode {
-                start,
-                rip,
-                modrm,
-                rex,
-                opcode,
-                addr,
-                write,
-                local_apic,
-            });
         }
 
         let rex_w = rex & 0x8 != 0;
@@ -1343,7 +1168,7 @@ impl<H: X86HostOps> SvmVcpu<H> {
                     .ok_or(X86VcpuError::InvalidData)?;
                 let imm_addr = self.skip_modrm_memory_operand(rip, modrm, rex)?;
                 let data = self.read_mmio_immediate(imm_addr, width)?;
-                let exit = self.handle_decoded_npt_mmio_write(addr, data, false, width)?;
+                let exit = X86VmExit::MmioWrite { addr, width, data };
                 let instr_len = imm_addr.as_usize() + crate::decode::mov_immediate_size(width)
                     - start.as_usize();
                 Ok(Some((exit, instr_len as u8)))
@@ -1374,84 +1199,6 @@ impl<H: X86HostOps> SvmVcpu<H> {
                     reg_width: width,
                     signed_ext: false,
                     byte_reg: None,
-                };
-                Ok(Some((exit, (end.as_usize() - start.as_usize()) as u8)))
-            }
-            _ => {
-                debug!("unsupported SVM NPF MMIO opcode {opcode:#x}, write={write}");
-                Ok(None)
-            }
-        }
-    }
-
-    fn decode_npt_apic_mmio_access(
-        &mut self,
-        decode: crate::decode::X86ApicMmioDecode,
-    ) -> X86VcpuResult<Option<(X86VmExit, u8)>> {
-        let crate::decode::X86ApicMmioDecode {
-            start,
-            rip,
-            modrm,
-            rex,
-            opcode,
-            addr,
-            write,
-            local_apic,
-        } = decode;
-
-        match (write, opcode) {
-            (_, opcode) if svm_mmio_register_write_opcode(write, opcode, local_apic) => {
-                let reg = ((modrm >> 3) & 0x7) | ((rex & 0x4) << 1);
-                let end = self.skip_modrm_memory_operand(rip, modrm, rex)?;
-                let data = self.world_switch.guest_regs.get_reg_of_index(reg) as u32 as u64;
-                let exit = self.handle_decoded_npt_mmio_write(
-                    addr,
-                    data,
-                    local_apic,
-                    X86AccessWidth::Dword,
-                )?;
-                Ok(Some((exit, (end.as_usize() - start.as_usize()) as u8)))
-            }
-            (true, 0xc7) if (modrm >> 3) & 0x7 == 0 => {
-                let imm_addr = self.skip_modrm_memory_operand(rip, modrm, rex)?;
-                let mut data = 0u32;
-                for i in 0..size_of::<u32>() {
-                    data |= (self.read_guest_u8(imm_addr + i)? as u32) << (i * 8);
-                }
-                let exit = self.handle_decoded_npt_mmio_write(
-                    addr,
-                    data as u64,
-                    local_apic,
-                    X86AccessWidth::Dword,
-                )?;
-                Ok(Some((
-                    exit,
-                    (imm_addr.as_usize() + size_of::<u32>() - start.as_usize()) as u8,
-                )))
-            }
-            (false, 0x8b) => {
-                let reg = (((modrm >> 3) & 0x7) | ((rex & 0x4) << 1)) as usize;
-                let end = self.skip_modrm_memory_operand(rip, modrm, rex)?;
-                let exit = if local_apic {
-                    let val = self
-                        .vlapic
-                        .handle_mmio_read(
-                            x86_vlapic::X86GuestPhysAddr::from_usize(addr.as_usize()),
-                            x86_vlapic::X86AccessWidth::Dword,
-                        )
-                        .map_err(|_| X86VcpuError::BadState)?;
-                    self.regs_mut()
-                        .set_reg_of_index(reg as u8, val as u32 as u64);
-                    X86VmExit::Nothing
-                } else {
-                    X86VmExit::MmioRead {
-                        addr,
-                        width: X86AccessWidth::Dword,
-                        reg,
-                        reg_width: X86AccessWidth::Dword,
-                        signed_ext: false,
-                        byte_reg: None,
-                    }
                 };
                 Ok(Some((exit, (end.as_usize() - start.as_usize()) as u8)))
             }
@@ -1549,34 +1296,6 @@ impl<H: X86HostOps> SvmVcpu<H> {
         let old = self.world_switch.guest_regs.get_reg_of_index(reg as u8);
         let new = crate::decode::x86_word_register_merge(old, value);
         self.regs_mut().set_reg_of_index(reg as u8, new);
-    }
-
-    fn handle_decoded_npt_mmio_write(
-        &mut self,
-        addr: X86GuestPhysAddr,
-        data: u64,
-        local_apic: bool,
-        width: X86AccessWidth,
-    ) -> X86VcpuResult<X86VmExit> {
-        if !local_apic {
-            return Ok(X86VmExit::MmioWrite { addr, width, data });
-        }
-
-        let offset = addr.as_usize() - X86_LOCAL_APIC_GPA;
-        if offset == X86_LOCAL_APIC_EOI_OFFSET {
-            return Ok(X86VmExit::InterruptEnd {
-                vector: self.handle_local_apic_eoi(),
-            });
-        }
-
-        self.vlapic
-            .handle_mmio_write(
-                x86_vlapic::X86GuestPhysAddr::from_usize(addr.as_usize()),
-                x86_vlapic::X86AccessWidth::Dword,
-                data as usize,
-            )
-            .map_err(|_| X86VcpuError::BadState)?;
-        Ok(X86VmExit::Nothing)
     }
 
     fn skip_simple_prefixes(
@@ -1747,18 +1466,6 @@ fn inject_external_interrupt_control(
     control.clean_bits.set(0);
 }
 
-fn prepare_external_interrupt_injection(
-    control: &mut super::vmcb::VmcbControlArea,
-    event: PendingEvent,
-    accept_interrupt: impl FnOnce(PendingEvent),
-) {
-    // Match KVM's kvm_cpu_get_interrupt(): move the vector into APIC
-    // in-service state before handing it to SVM's EVENTINJ field. The guest
-    // may execute its EOI before the next VM exit.
-    accept_interrupt(event);
-    inject_external_interrupt_control(control, event);
-}
-
 fn svm_external_interrupt_allowed(rflags: u64, int_state: u32, guest_gif: bool) -> bool {
     guest_gif
         && rflags & RFlags::INTERRUPT_FLAG.bits() != 0
@@ -1826,13 +1533,6 @@ fn svm_guest_gif_after_exit(exit_code: Result<SvmExitCode, u64>) -> Option<bool>
         Ok(SvmExitCode::STGI) => Some(true),
         _ => None,
     }
-}
-
-fn svm_mmio_register_write_opcode(write: bool, opcode: u8, local_apic: bool) -> bool {
-    // Linux xAPIC writes use alternative_io(): affected CPUs may patch the
-    // usual movl into xchgl while keeping the same MMIO write side effect.
-    // SVM can report the read phase of xchg first, so keep the side effect.
-    matches!((write, opcode), (true, 0x89)) || (local_apic && opcode == 0x87)
 }
 
 fn set_interrupt_window_control(control: &mut super::vmcb::VmcbControlArea, enable: bool) {
@@ -1908,11 +1608,11 @@ impl<H: X86HostOps> Debug for SvmVcpu<H> {
 
 impl<H: X86HostOps> SvmVcpu<H> {
     pub fn new_with_config(
-        vm_id: usize,
-        vcpu_id: usize,
+        _vm_id: usize,
+        _vcpu_id: usize,
         _config: X86VcpuCreateConfig,
     ) -> X86VcpuResult<Self> {
-        Self::create(vm_id, vcpu_id)
+        Self::create()
     }
 
     pub fn set_entry(&mut self, entry: X86GuestPhysAddr) -> X86VcpuResult {
@@ -1975,18 +1675,14 @@ impl<H: X86HostOps> SvmVcpu<H> {
                 SvmExitCode::IOIO => self.handle_port_io_exit(&exit_info)?,
                 SvmExitCode::MSR => {
                     let msr = self.regs().rcx as u32;
-                    if (X2APIC_MSR_BASE..=X2APIC_MSR_END).contains(&msr) {
-                        self.handle_apic_msr_access(&exit_info, msr)?
+                    if exit_info.exit_info_1 == 0 {
+                        X86VmExit::MsrRead {
+                            addr: X86MsrAddr::new(msr as _),
+                        }
                     } else {
-                        if exit_info.exit_info_1 == 0 {
-                            X86VmExit::MsrRead {
-                                addr: X86MsrAddr::new(self.regs().rcx as _),
-                            }
-                        } else {
-                            X86VmExit::MsrWrite {
-                                addr: X86MsrAddr::new(self.regs().rcx as _),
-                                value: self.read_edx_eax(),
-                            }
+                        X86VmExit::MsrWrite {
+                            addr: X86MsrAddr::new(msr as _),
+                            value: self.read_edx_eax(),
                         }
                     }
                 }
@@ -2081,8 +1777,7 @@ impl<H: X86HostOps> SvmVcpu<H> {
 
     pub fn inject_interrupt(&mut self, vector: usize) -> X86VcpuResult {
         if vector == 0 {
-            warn!("interrupt queued in inject_interrupt: vector 0");
-            panic!()
+            return Err(X86VcpuError::InvalidInput);
         }
         self.queue_event(vector as u8, None);
         Ok(())
@@ -2094,8 +1789,7 @@ impl<H: X86HostOps> SvmVcpu<H> {
         level_triggered: bool,
     ) -> X86VcpuResult {
         if vector == 0 {
-            warn!("interrupt queued in inject_interrupt_with_trigger: vector 0");
-            panic!()
+            return Err(X86VcpuError::InvalidInput);
         }
         self.queue_event_with_trigger(vector as u8, None, level_triggered);
         Ok(())
@@ -2118,11 +1812,6 @@ impl<H: X86HostOps> SvmVcpu<H> {
         self.injecting_event.is_some()
             || self.reinjection_event.is_some()
             || !self.pending_events.is_empty()
-            || self.vlapic.has_pending_timer_interrupt()
-    }
-
-    pub fn handle_eoi(&mut self) -> Option<u8> {
-        self.handle_local_apic_eoi()
     }
 
     pub fn set_return_value(&mut self, val: usize) {
@@ -2132,7 +1821,7 @@ impl<H: X86HostOps> SvmVcpu<H> {
 
 #[cfg(test)]
 mod tests {
-    use core::{cell::Cell, mem::MaybeUninit};
+    use core::mem::MaybeUninit;
 
     use tock_registers::interfaces::{Readable, Writeable};
     use x86_64::registers::rflags::RFlags;
@@ -2141,10 +1830,10 @@ mod tests {
         PendingEvent, SVM_INT_CTL_V_INTR_MASKING, SVM_INT_CTL_V_INTR_PRIO_SHIFT, SVM_INT_CTL_V_IRQ,
         SVM_INT_CTL_V_IRQ_INJECTION_BITS, SVM_INT_STATE_INTERRUPT_SHADOW, SvmExitCode,
         enable_virtual_interrupt_masking_control, inject_external_interrupt_control,
-        interrupted_injected_event, prepare_external_interrupt_injection, select_svm_injection,
+        interrupted_injected_event, select_svm_injection,
         set_interrupt_window_control, svm_external_interrupt_allowed,
         svm_external_interrupt_exit_vector, svm_guest_gif_after_exit, svm_hlt_exit_reason,
-        svm_intr_exit_reason, svm_mmio_register_write_opcode,
+        svm_intr_exit_reason,
     };
     use crate::{
         X86VmExit,
@@ -2185,24 +1874,6 @@ mod tests {
         assert_eq!(event & 0xff, 0x51);
         assert_eq!(event & (1 << 11), 0);
         assert_eq!(control.int_control.get(), SVM_INT_CTL_V_INTR_MASKING);
-    }
-
-    #[test]
-    fn svm_external_irq_is_accepted_before_guest_entry() {
-        let mut control = unsafe { MaybeUninit::<VmcbControlArea>::zeroed().assume_init() };
-        let accepted = Cell::new(false);
-        let event = PendingEvent {
-            vector: 0x51,
-            err_code: None,
-            level_triggered: true,
-        };
-
-        prepare_external_interrupt_injection(&mut control, event, |accepted_event| {
-            assert_eq!(accepted_event, event);
-            accepted.set(true);
-        });
-
-        assert!(accepted.get());
     }
 
     #[test]
@@ -2317,7 +1988,7 @@ mod tests {
     }
 
     #[test]
-    fn svm_reinjected_external_irq_skips_a_second_apic_accept() {
+    fn svm_reinjects_an_interrupted_irq_first() {
         let interrupted = PendingEvent {
             vector: 0x51,
             err_code: None,
@@ -2327,7 +1998,7 @@ mod tests {
         let selected = select_svm_injection(Some(interrupted), None).unwrap();
 
         assert_eq!(selected.event, interrupted);
-        assert!(!selected.needs_apic_accept());
+        assert!(selected.reinjected);
     }
 
     #[test]
@@ -2343,16 +2014,6 @@ mod tests {
         assert_eq!(interrupted_injected_event(unrelated, 0, injected), None);
     }
 
-    #[test]
-    fn svm_mmio_decoder_accepts_linux_xapic_xchg_write() {
-        assert!(svm_mmio_register_write_opcode(true, 0x89, false));
-        assert!(svm_mmio_register_write_opcode(true, 0x89, true));
-        assert!(svm_mmio_register_write_opcode(true, 0x87, true));
-        assert!(svm_mmio_register_write_opcode(false, 0x87, true));
-        assert!(!svm_mmio_register_write_opcode(true, 0x87, false));
-        assert!(!svm_mmio_register_write_opcode(false, 0x87, false));
-        assert!(!svm_mmio_register_write_opcode(false, 0x8b, true));
-    }
 }
 
 fn read_guest_phys_u64<H: X86HostOps>(gpa: usize) -> X86VcpuResult<u64> {

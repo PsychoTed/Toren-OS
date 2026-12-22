@@ -42,23 +42,10 @@ pub enum X86VcpuError {
     NoMemory,
     /// The requested hardware resource is already in use.
     ResourceBusy,
-    /// The host timer service required by an emulated device is unavailable.
+    /// The host's timer does not work as expected.
     TimerUnavailable,
     /// Guest requested a change to disabled extended register state.
     ExtendedStateDenied,
-}
-
-impl From<x86_vlapic::X86VlapicError> for X86VcpuError {
-    fn from(err: x86_vlapic::X86VlapicError) -> Self {
-        match err {
-            x86_vlapic::X86VlapicError::InvalidInput => Self::InvalidInput,
-            x86_vlapic::X86VlapicError::InvalidData => Self::InvalidData,
-            x86_vlapic::X86VlapicError::Unsupported => Self::Unsupported,
-            x86_vlapic::X86VlapicError::NoMemory => Self::NoMemory,
-            x86_vlapic::X86VlapicError::BadState => Self::BadState,
-            x86_vlapic::X86VlapicError::TimerUnavailable => Self::TimerUnavailable,
-        }
-    }
 }
 
 macro_rules! define_addr_type {
@@ -408,11 +395,6 @@ pub enum X86VmExit {
     },
     /// The preemption timer expired or the backend wants the VMM to poll timers.
     PreemptionTimer,
-    /// A guest EOI completed.
-    InterruptEnd {
-        /// Vector that may require IOAPIC EOI propagation.
-        vector: Option<u8>,
-    },
     /// An intercepted CPU exception from the guest.
     GuestException { vector: u8 },
     /// The guest halted.

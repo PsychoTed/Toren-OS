@@ -329,6 +329,9 @@ pub fn test_display() -> bool {
             }
             check("routed", crate::input::poll_console().is_none() && s.input.pending() == 3);
             s.input.reset(true);
+            // Keys from a driver in user space need no reader (DOS-243).
+            check("pushed", crate::input::push_keys(&[0x1E, 0x9E]) && s.input.pending() == 2);
+            s.input.reset(true);
         }
         let va = 0x4000_0000;
         let mapped = match t.derive_mapping(h, rights::MAP | rights::READ | rights::WRITE) {

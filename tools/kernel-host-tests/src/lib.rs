@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Kernel modules that are pure logic, compiled for the build host so that `cargo test` runs their
+//! unit tests. Add a module here when it uses nothing from the rest of the kernel.
+
+#[path = "../../../kernel/src/virtual_guest/lapic.rs"]
+pub mod lapic;

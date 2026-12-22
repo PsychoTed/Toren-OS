@@ -131,6 +131,7 @@ mod canvas;
 mod files;
 mod layout;
 mod paint;
+mod scene;
 mod text;
 mod theme;
 mod timer;
@@ -589,6 +590,8 @@ pub struct Ui<A: App> {
     pick: Pick,
     closed: bool,
     dirty: bool,
+    /// What the last painted frame shows, and its size.
+    shown: Option<(Size, Vec<scene::Piece>)>,
 }
 
 impl<A: App> Ui<A> {
@@ -667,6 +670,7 @@ impl<A: App> Ui<A> {
             pick: Pick::None,
             closed: false,
             dirty: true,
+            shown: None,
         };
         ui.rebuild();
         Ok(ui)
@@ -1454,46 +1458,113 @@ impl<A: App> Ui<A> {
     /// Paint the whole window into `pixels` (premultiplied RGBA, row-major,
     /// `size` from the last resize).
     pub fn paint(&mut self, pixels: &mut [[u8; 4]]) {
-        let mut canvas = paint::Canvas::new(pixels, self.size);
-        canvas.fill(
-            Rect {
-                x: 0,
-                y: 0,
-                width: self.size.width as u32,
-                height: self.size.height as u32,
-            },
-            self.palette.background,
-        );
+        self.shown = None;
+        self.repaint(pixels);
+    }
+
+    /// Paint only what changed since the last paint, for a window that
+    /// keeps its buffer: the rectangle returned holds the new frame, and
+    /// every other pixel is left as it is and still right. The caller may
+    /// have converted the pixels meanwhile (nothing reads them), but not
+    /// used another buffer: that one needs [`Ui::paint`]. `None` if both
+    /// frames look the same.
+    pub fn repaint(&mut self, pixels: &mut [[u8; 4]]) -> Option<Rect> {
+        self.dirty = false;
+        let window = Rect {
+            x: 0,
+            y: 0,
+            width: self.size.width as u32,
+            height: self.size.height as u32,
+        };
+        let mut pieces = self.scene(window);
+        let before = self.shown.take().filter(|(size, _)| *size == self.size);
+        let changed = match &before {
+            None => window,
+            Some((_, old)) => {
+                let (gone, fresh) = scene::differ(old, &mut pieces);
+                // How far does new text reach? Drawing nowhere tells.
+                self.draw(&mut paint::Canvas::new(&mut [], self.size), &mut pieces);
+                let gone = old.iter().zip(gone);
+                let fresh = pieces.iter().zip(fresh);
+                gone.chain(fresh)
+                    .filter(|(_, alone)| *alone)
+                    .map(|(piece, _)| piece.bounds.unwrap_or(window))
+                    .fold(Rect::default(), scene::union)
+            }
+        };
+        let changed = scene::intersect(changed, window);
+        if let Some(changed) = changed {
+            let mut canvas = paint::Canvas::new(pixels, self.size);
+            self.draw(&mut canvas.clipped(changed), &mut pieces);
+        }
+        self.shown = Some((self.size, pieces));
+        changed
+    }
+
+    /// The pieces of the frame, in the order [`Ui::draw`] draws them.
+    fn scene(&self, window: Rect) -> Vec<scene::Piece> {
+        let look = scene::Look {
+            scale: self.scale,
+            palette: &self.palette,
+            localizer: &self.localizer,
+            window,
+        };
+        let mut pieces = alloc::vec![scene::background(&look)];
         for (placed, text) in self.placed.iter().zip(&self.texts) {
             let focused = self.focus.as_ref() == Some(&placed.key);
             if placed.canvas().is_some() {
+                scene::canvas(&look, placed, focused.then_some(self.region), &mut pieces);
+            } else {
+                let pressed = self.pressed(&placed.key);
+                pieces.push(scene::widget(&look, placed, text, focused, pressed));
+            }
+        }
+        pieces
+    }
+
+    fn pressed(&self, key: &WidgetKey) -> bool {
+        self.armed.as_ref().is_some_and(|(armed, _)| armed == key)
+    }
+
+    /// Draw the pieces that reach the canvas's clip, or whose bounds are
+    /// not known: those are known afterwards.
+    fn draw(&mut self, canvas: &mut paint::Canvas<'_>, pieces: &mut [scene::Piece]) {
+        let clip = canvas.clip();
+        canvas.fill(clip, self.palette.background);
+        let mut at = 1;
+        for (placed, text) in self.placed.iter().zip(&self.texts) {
+            let focused = self.focus.as_ref() == Some(&placed.key);
+            if let Some(drawing) = placed.canvas() {
+                let count = 1 + drawing.shapes.len() + usize::from(focused);
                 paint::canvas(
                     self.scale,
-                    &mut canvas,
+                    canvas,
                     &mut self.text,
                     &self.palette,
-                    &self.localizer,
                     placed,
                     focused.then_some(self.region),
+                    &mut pieces[at..at + count],
                 );
+                at += count;
                 continue;
             }
-            let pressed = self
-                .armed
-                .as_ref()
-                .is_some_and(|(key, _)| *key == placed.key);
-            paint::widget(
+            let piece = &mut pieces[at];
+            at += 1;
+            if !piece.touches(clip) {
+                continue;
+            }
+            let pressed = self.armed.as_ref().is_some_and(|(k, _)| *k == placed.key);
+            piece.bounds = Some(paint::widget(
                 self.scale,
-                &mut canvas,
+                canvas,
                 &mut self.text,
                 &self.palette,
                 placed,
                 text,
                 focused,
                 pressed,
-            );
+            ));
         }
-        self.dirty = false;
     }
 
     /// The semantic tree: the window, then every widget in reading order.

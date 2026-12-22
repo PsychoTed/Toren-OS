@@ -475,6 +475,8 @@ pub mod keys {
     pub const DOWN: u32 = BASE + 7;
     pub const LEFT: u32 = BASE + 8;
     pub const RIGHT: u32 = BASE + 9;
+    /// The end of the input (ABI 0.49).
+    pub const CTRL_D: u32 = BASE + 10;
 }
 
 /// Take up to 32 console keys without blocking (`console` capability with

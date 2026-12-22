@@ -24,6 +24,9 @@ test-layout-seed = ["test-clock-layout"]
 # powerbox connects, and trace the results (apps/check-powerbox.py).
 test-powerbox = []
 test-glass = ["bundled-wallpaper"]
+# A table on the desktop: how long each typed key takes until it shows
+# (docs/HWTEST.md, "Typing latency").
+test-latency = []
 
 [build-dependencies]
 toren-i18n = { path = "../../gui/i18n" }

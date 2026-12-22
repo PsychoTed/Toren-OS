@@ -29,6 +29,7 @@ mod test_utils;
 #[cfg(test)]
 mod world_switch_tests;
 
+mod cpuid;
 mod decode;
 mod pending_event;
 mod port_io;
@@ -38,8 +39,8 @@ mod types;
 pub use decode::X86ByteRegister;
 pub use port_io::{X86PortIoDirection, X86PortIoStringExit};
 pub use runtime::{
-    X86NestedPagingFormat, X86PerCpuState, X86Vcpu, apic_access_page_addr, apic_access_page_gpa,
-    has_hardware_support, initialize_hardware_support, requires_apic_access_page,
+    X86NestedPagingFormat, X86PerCpuState, X86Vcpu,
+    has_hardware_support, initialize_hardware_support,
     selected_nested_paging_format,
 };
 pub use types::{
@@ -71,11 +72,6 @@ macro_rules! x86_err_type {
 /// Maximum number of guest I/O port ranges trapped for one vCPU.
 pub const X86_MAX_INTERCEPTED_PORT_RANGES: usize = 16;
 
-/// Guest physical base address of the architectural local APIC window.
-pub const X86_LOCAL_APIC_GPA: usize = 0xfee0_0000;
-
-/// Size of the architectural local APIC window.
-pub const X86_LOCAL_APIC_SIZE: usize = 0x1000;
 
 /// x86 vCPU creation configuration.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -132,6 +128,9 @@ pub struct X86VcpuSetupConfig {
     /// Start in 64-bit mode with paging on and this CR3, at the entry address as a virtual
     /// address, instead of in real mode.
     pub long_mode_cr3: Option<X86GuestPhysAddr>,
+    /// Leave the guest on an undefined instruction, instead of giving it the exception. Linux uses
+    /// such an instruction on purpose, for its own checks.
+    pub intercept_undefined_opcode: bool,
 }
 
 impl Default for X86VcpuSetupConfig {
@@ -141,6 +140,7 @@ impl Default for X86VcpuSetupConfig {
             intercepted_mmio: Vec::new(),
             guest_memory_regions: Vec::new(),
             long_mode_cr3: None,
+            intercept_undefined_opcode: false,
         }
     }
 }

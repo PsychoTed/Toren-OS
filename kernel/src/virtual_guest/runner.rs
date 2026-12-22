@@ -7,16 +7,13 @@ use x86_vcpu::{
     X86NestedPagingFormat, X86PerCpuState, X86Vcpu, X86VcpuError, X86VcpuResult,
     X86VcpuSetupConfig, X86VmExit,
 };
-use x86_vlapic::{
-    X86InterruptVector, X86TimerCallback, X86VcpuId, X86VlapicError, X86VlapicHostOps,
-    X86VlapicResult, X86VmId,
-};
+
+use super::lapic::LocalApic;
 
 struct Host;
 
-// The vLAPIC constructor expects a page. Reserve it first so allocation
-// failure can be reported as a test failure.
-static APIC_FRAME: AtomicU64 = AtomicU64::new(0);
+/// The guest's only page, which its first entry maps at guest physical address 0.
+static GUEST_PAGE: AtomicU64 = AtomicU64::new(0);
 static DEFER_HOST_IRQ: AtomicBool = AtomicBool::new(false);
 static HOST_IRQ: AtomicU16 = AtomicU16::new(256);
 static HOST_IRQ_PENDING: AtomicBool = AtomicBool::new(false);
@@ -31,55 +28,6 @@ fn finish_host_irq() {
     }
 }
 
-impl X86VlapicHostOps for Host {
-    type TimerHandle = ();
-
-    fn alloc_frame() -> Option<x86_vlapic::X86HostPhysAddr> {
-        let address = APIC_FRAME.swap(0, Ordering::Relaxed);
-        (address != 0).then(|| x86_vlapic::X86HostPhysAddr::from_usize(address as usize))
-    }
-
-    fn dealloc_frame(paddr: x86_vlapic::X86HostPhysAddr) {
-        // SAFETY: The vLAPIC returns a page obtained from alloc_frame.
-        unsafe { frame::free_raw(paddr.as_usize() as u64, 0) }
-    }
-
-    fn phys_to_virt(paddr: x86_vlapic::X86HostPhysAddr) -> x86_vlapic::X86HostVirtAddr {
-        x86_vlapic::X86HostVirtAddr::from_usize(phys_to_virt(paddr.as_usize() as u64) as usize)
-    }
-
-    fn virt_to_phys(vaddr: x86_vlapic::X86HostVirtAddr) -> x86_vlapic::X86HostPhysAddr {
-        let (phys, _) = crate::arch::paging::translate(vaddr.as_usize() as u64)
-            .expect("vLAPIC page must be in the kernel address space");
-        x86_vlapic::X86HostPhysAddr::from_usize(phys as usize)
-    }
-
-    fn current_time_nanos() -> u64 {
-        crate::arch::monotonic_ns()
-    }
-
-    fn register_timer(_: u64, _: X86TimerCallback) -> X86VlapicResult<()> {
-        Err(X86VlapicError::Unsupported)
-    }
-
-    unsafe fn register_hard_timer(_: u64, _: X86TimerCallback) -> X86VlapicResult<()> {
-        Err(X86VlapicError::Unsupported)
-    }
-
-    fn cancel_timer(_: ()) -> X86VlapicResult {
-        Err(X86VlapicError::Unsupported)
-    }
-
-    fn current_vm_id() -> X86VmId { 0 }
-    fn current_vm_vcpu_num() -> usize { 1 }
-    fn current_vm_active_vcpus() -> usize { 1 }
-    fn active_vcpus(id: X86VmId) -> Option<usize> { (id == 0).then_some(1) }
-
-    fn inject_interrupt(_: X86VmId, _: X86VcpuId, _: X86InterruptVector) -> X86VlapicResult {
-        Err(X86VlapicError::Unsupported)
-    }
-}
-
 impl X86HostOps for Host {
     fn verify_host_protections() {
         host_cpu::verify_host_protections();
@@ -90,7 +38,8 @@ impl X86HostOps for Host {
     }
 
     fn dealloc_frame(paddr: X86HostPhysAddr) {
-        <Self as X86VlapicHostOps>::dealloc_frame(x86_vlapic::X86HostPhysAddr::from_usize(paddr.as_usize()));
+        // SAFETY: The library returns a page obtained from alloc_frame.
+        unsafe { frame::free_raw(paddr.as_usize() as u64, 0) }
     }
 
     fn alloc_contiguous_frames(count: usize, align: usize) -> Option<X86HostPhysAddr> {
@@ -111,9 +60,14 @@ impl X86HostOps for Host {
         X86HostVirtAddr::from_usize(phys_to_virt(paddr.as_usize() as u64) as usize)
     }
 
-    // This callback does not expose general guest memory.
-    fn read_guest_u8(_: X86GuestPhysAddr) -> X86VcpuResult<u8> {
-        Err(X86VcpuError::InvalidInput)
+    // Only for decoding the guest's own instructions.
+    fn read_guest_u8(address: X86GuestPhysAddr) -> X86VcpuResult<u8> {
+        let page = GUEST_PAGE.load(Ordering::Relaxed);
+        if page == 0 || address.as_usize() >= crate::mm::PAGE_SIZE as usize {
+            return Err(X86VcpuError::InvalidInput);
+        }
+        // SAFETY: The page is the running guest's, and the guest does not run during its own exit.
+        Ok(unsafe { phys_to_virt(page).add(address.as_usize()).read_volatile() })
     }
 
     fn nanos_to_ticks(nanos: u64) -> u64 {
@@ -184,7 +138,7 @@ pub(crate) fn run_selftest(extended: bool, restrictions: bool) -> X86VcpuResult 
         if features & ((1 << 26) | (1 << 28)) != ((1 << 26) | (1 << 28)) {
             return check_stage("restrictions_requires_host_avx", Err(X86VcpuError::Unsupported));
         }
-        for probe in [Probe::Cpuid, Probe::Cr4, Probe::Xsetbv, Probe::XsetbvExit, Probe::Avx, Probe::Msr, Probe::Monitor] {
+        for probe in [Probe::Cpuid, Probe::Cr4, Probe::Xsetbv, Probe::XsetbvExit, Probe::Avx, Probe::Msr, Probe::Monitor, Probe::Timer] {
             check_stage(probe.name(), crate::sync::without_interrupts(|| run_once(format, false, Some(probe))))?;
             crate::test::line(format_args!("virtual_guest stage={} pass", probe.name()));
         }
@@ -251,7 +205,9 @@ fn run_once(format: X86NestedPagingFormat, extended: bool, probe: Option<Probe>)
         host_cpu::verify_host_protections();
         check_stage("hardware_enable", enabled)
     })?;
+    GUEST_PAGE.store(memory.code.as_ref().map_or(0, |page| page.phys()), Ordering::Relaxed);
     let result = run_guest(root, extended, probe);
+    GUEST_PAGE.store(0, Ordering::Relaxed);
     // run_guest has destroyed the vCPU, including on failure.
     crate::sync::without_interrupts(|| {
         let disabled = cpu.hardware_disable();
@@ -325,15 +281,7 @@ fn guest_entry<T>(legacy_fpu: bool, run: impl FnOnce() -> T) -> T {
 fn run_guest(root: u64, extended: bool, probe: Option<Probe>) -> X86VcpuResult {
     let host_controls = (Control::Cr0.read(), Control::Cr4.read());
     let mut guest = with_guest_controls(extended || probe.is_some(), || {
-        let apic = check_stage("apic_alloc", frame::alloc().ok_or(X86VcpuError::NoMemory))?;
-        APIC_FRAME.store(apic.into_raw(), Ordering::Relaxed);
-        let guest = X86Vcpu::<Host>::new_with_config(0, 0, Default::default());
-        let unused = APIC_FRAME.swap(0, Ordering::Relaxed);
-        if unused != 0 {
-            // SAFETY: The vLAPIC never took the page. The test still owns it.
-            unsafe { frame::free_raw(unused, 0) };
-        }
-        let mut guest = check_stage("vcpu_new", guest)?;
+        let mut guest = check_stage("vcpu_new", X86Vcpu::<Host>::new_with_config(0, 0, Default::default()))?;
         check_stage("vcpu_entry", guest.set_entry(X86GuestPhysAddr::from_usize(ENTRY)))?;
         check_stage("vcpu_nested_table", guest.set_nested_page_table(
             X86NestedPagingConfig::new(X86HostPhysAddr::from_usize(root as usize), 4, 48, 0),
@@ -341,6 +289,7 @@ fn run_guest(root: u64, extended: bool, probe: Option<Probe>) -> X86VcpuResult {
         // The fixed test program needs no instruction decoding or guest devices.
         check_stage("vcpu_setup", guest.setup(X86VcpuSetupConfig {
             long_mode_cr3: Some(X86GuestPhysAddr::from_usize(0)),
+            intercept_undefined_opcode: true,
             ..Default::default()
         }))?;
         check_stage("vcpu_bind", guest.bind())?;
@@ -496,6 +445,7 @@ enum Probe {
     Avx,
     Msr,
     Monitor,
+    Timer,
 }
 
 impl Probe {
@@ -508,11 +458,15 @@ impl Probe {
             Self::Avx => "guest_avx",
             Self::Msr => "guest_msr",
             Self::Monitor => "guest_monitor",
+            Self::Timer => "guest_timer",
         }
     }
 
-    fn program(self, format: X86NestedPagingFormat) -> [u8; 33] {
-        let mut image = [0xf4; 33];
+    fn program(self, format: X86NestedPagingFormat) -> alloc::vec::Vec<u8> {
+        if matches!(self, Self::Timer) {
+            return timer_program(format);
+        }
+        let mut image = alloc::vec![0xf4; 33];
         let prefix: &[u8] = match self {
             // CPUID(1), then send its ECX result back with the test hypercall.
             Self::Cpuid => &[0xb8, 1, 0, 0, 0, 0x0f, 0xa2],
@@ -525,6 +479,7 @@ impl Probe {
             // INVD, which is skipped. MOV ECX, HOST_MSR; WRMSR; and again when it is answered.
             Self::Msr => &[0x0f, 0x08, 0xb9, 0xff, 2, 0, 0, 0x0f, 0x30, 0x0f, 0x30],
             Self::Monitor => &[0x0f, 0x01, 0xc8],
+            Self::Timer => &[],
         };
         image[..prefix.len()].copy_from_slice(prefix);
         let mut next = prefix.len();
@@ -542,10 +497,108 @@ impl Probe {
     }
 }
 
+core::arch::global_asm!(
+    // 64-bit code that starts at ENTRY in the guest's page, which is mapped at address 0.
+    ".pushsection .rodata.guest_timer, \"a\"",
+    ".set guest_base, guest_timer_start - {entry}",
+    "guest_timer_start:",
+    "lgdt [rip + 5f]",
+    "lidt [rip + 6f]",
+    "mov esp, 0x1000",
+    // Turn the APIC on, vector 0x40 for the timer in TSC deadline mode, and a deadline soon.
+    "xor edx, edx",
+    "mov ecx, 0x80f", "mov eax, 0x1ff", "wrmsr",
+    "mov ecx, 0x832", "mov eax, 0x40040", "wrmsr",
+    "rdtsc",
+    "add eax, 0x100000", "adc edx, 0",
+    "mov ecx, 0x6e0", "wrmsr",
+    "sti",
+    "2: hlt",
+    "test ebx, ebx",
+    "jz 2b",
+    "mov eax, {result}",
+    // Patched to VMMCALL on AMD.
+    "guest_timer_call: vmcall",
+    "3: mov ebx, 1",
+    "xor eax, eax", "xor edx, edx",
+    "mov ecx, 0x80b", "wrmsr",
+    "iretq",
+    // Null, unused, and the 64-bit code segment that the guest starts with (0x10), then data.
+    ".balign 8",
+    "4: .quad 0, 0, 0x00af9b000000ffff, 0x00cf93000000ffff",
+    "5: .word 31", ".quad 4b - guest_base",
+    // One gate, vector 0x40. The table begins 0x40 entries before it.
+    "6: .word 0x40f", ".quad 7f - guest_base - 0x400",
+    ".org guest_timer_start + 0x500",
+    "7: .word 3b - guest_base, 0x10, 0x8e00, 0", ".quad 0",
+    "guest_timer_end:",
+    ".popsection",
+    entry = const ENTRY,
+    result = const GUEST_RESULT,
+);
+
+fn timer_program(format: X86NestedPagingFormat) -> alloc::vec::Vec<u8> {
+    unsafe extern "C" {
+        static guest_timer_start: u8;
+        static guest_timer_call: u8;
+        static guest_timer_end: u8;
+    }
+    let (start, call, end) = (&raw const guest_timer_start, &raw const guest_timer_call, &raw const guest_timer_end);
+    // SAFETY: The labels bound one constant section above.
+    let mut image = unsafe { core::slice::from_raw_parts(start, end.addr() - start.addr()) }.to_vec();
+    if format == X86NestedPagingFormat::Npt {
+        image[call.addr() - start.addr() + 2] = 0xd9;
+    }
+    image
+}
+
+/// The guest sleeps until its own timer interrupts it, says that it handled the interrupt and
+/// ends with the hypercall.
+fn run_timer(guest: &mut X86Vcpu<Host>) -> X86VcpuResult {
+    // SAFETY: Reading the clock has no effects.
+    let tsc = || unsafe { core::arch::x86_64::_rdtsc() };
+    let mut apic = LocalApic::new();
+    let (mut halted, mut fired) = (false, false);
+    for _ in 0..1_000_000 {
+        apic.tick(tsc());
+        if let Some(vector) = apic.pending().filter(|_| !guest.has_pending_event()) {
+            apic.accept(vector);
+            guest.inject_interrupt(vector.into())?;
+            (halted, fired) = (false, true);
+        }
+        if halted {
+            if apic.deadline().is_none() {
+                return check_stage("guest_timer_not_set", Err(X86VcpuError::TimerUnavailable));
+            }
+            core::hint::spin_loop();
+            continue;
+        }
+        match check_stage("vcpu_run", guest_entry(false, || guest.run()))? {
+            X86VmExit::MsrWrite { addr, value } if LocalApic::owns(addr.addr() as u32) => match apic.write(addr.addr() as u32, value) {
+                Ok(()) => guest.finish_msr_access(None)?,
+                Err(_) => return unexpected_exit(X86VmExit::MsrWrite { addr, value }),
+            },
+            X86VmExit::Halt => halted = true,
+            X86VmExit::Hypercall { nr: GUEST_RESULT, .. } if fired && apic.read(0x812) == Ok(0) => return Ok(()),
+            X86VmExit::Nothing | X86VmExit::PreemptionTimer => {}
+            exit => return unexpected_exit(exit),
+        }
+    }
+    check_stage("guest_timer_limit", Err(X86VcpuError::TimerUnavailable))
+}
+
 fn run_probe(guest: &mut X86Vcpu<Host>, probe: Probe) -> X86VcpuResult {
     const CPUID_EXT: u64 = (1 << 12) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29);
     /// The default memory type of the whole CPU (MTRR): never the guest's.
     const HOST_MSR: usize = 0x2ff;
+    if matches!(probe, Probe::Timer) {
+        let result = run_timer(guest);
+        if result.is_err() {
+            // Real hardware is tested by hand: say everything at once.
+            crate::test::line(format_args!("virtual_guest guest_timer state {guest:?}"));
+        }
+        return result;
+    }
     let mut xsetbv_denied = false;
     let mut msr_writes = 0;
     for _ in 0..16 {

@@ -641,16 +641,22 @@ pub fn on_resched() {
     schedule_locked();
 }
 
-/// Vänta en stund (högst två timertick) och låt andra trådar köra under
-/// tiden. Används av skalet när det väntar på tangenter: då räknas väntan
-/// som tomgång, inte som skalets CPU-tid. (Senare: väck tråden direkt från
-/// tangentbordsavbrottet i stället för att titta varje tick.)
-pub fn wait() {
-    if started() {
-        sleep_ms(1);
-    } else {
-        arch::wait_for_interrupt();
+/// Called after a device's interrupt (after EOI), with interrupts off. It may
+/// have woken a thread. A core that has nothing to do runs it now, not at
+/// its next tick: `wake` only tells the other cores (DOS-243).
+pub fn on_device_interrupt() {
+    if !started() {
+        return;
     }
+    lock();
+    let (s, c) = data();
+    let me = arch::cpu_index();
+    let current = c[me].current;
+    if current == NONE || s.at(current).idle_for != Some(me) {
+        unlock();
+        return;
+    }
+    schedule_locked();
 }
 
 /// Anropas från timeravbrottet (efter EOI), med avbrott avstängda.

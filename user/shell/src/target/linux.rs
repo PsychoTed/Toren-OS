@@ -375,9 +375,18 @@ impl Shell {
             Typing::Erase => out!(self, "\x08"),
             Typing::Line => {
                 out!(self, "\n");
+                // Before the program can answer.
+                self.out.flush();
                 keyboard.send(true);
             }
-            Typing::Send => keyboard.send(false),
+            Typing::Send => {
+                // The program's output gets a line of its own, and what it got cannot be erased.
+                if !keyboard.line.is_empty() {
+                    out!(self, "\n");
+                    self.out.flush();
+                }
+                keyboard.send(false);
+            }
         }
     }
 

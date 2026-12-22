@@ -5,6 +5,7 @@
 
 use super::canvas::{Area, Mapping, Paint, Segment, Shape};
 use super::layout::{Placed, Rect, Widget};
+use super::scene::{Piece, intersect, union};
 use super::theme::{Palette, Role};
 use super::view::Align;
 use crate::Size;
@@ -47,6 +48,17 @@ impl<'a> Canvas<'a> {
             width: self.width,
             height: self.height,
             clip,
+        }
+    }
+
+    /// Where drawing lands.
+    pub fn clip(&self) -> Rect {
+        let (x0, y0, x1, y1) = self.clip;
+        Rect {
+            x: x0 as u32,
+            y: y0 as u32,
+            width: (x1 - x0) as u32,
+            height: (y1 - y0) as u32,
         }
     }
 
@@ -142,7 +154,8 @@ impl TextEngine {
     }
 
     /// Draw one line of `text` inside `rect`, vertically centred, at
-    /// `opacity` (255 opaque).
+    /// `opacity` (255 opaque). Returns the rectangle around its pixels,
+    /// also those that the canvas's clip leaves out.
     #[allow(clippy::too_many_arguments)]
     fn draw(
         &mut self,
@@ -153,7 +166,9 @@ impl TextEngine {
         align: Align,
         rgb: [u8; 3],
         opacity: u8,
-    ) {
+    ) -> Rect {
+        // Edges, as left, top, right and bottom; negative ones never show.
+        let mut ink = (i32::MAX, i32::MAX, 0, 0);
         let mut buffer = Buffer::new(&mut self.fonts, Metrics::new(metrics.0, metrics.1));
         buffer.set_size(Some(rect.width as f32), Some(rect.height as f32));
         buffer.set_text(text, &Attrs::new(), Shaping::Advanced, None);
@@ -177,6 +192,10 @@ impl TextEngine {
             &mut self.cache,
             Color::rgb(rgb[0], rgb[1], rgb[2]),
             |x, y, w, h, color| {
+                ink.0 = ink.0.min(x0 + x).max(0);
+                ink.1 = ink.1.min(y0 + y).max(0);
+                ink.2 = ink.2.max(x0 + x + w as i32);
+                ink.3 = ink.3.max(y0 + y + h as i32);
                 let alpha = ((u16::from(color.a()) * u16::from(opacity) + 127) / 255) as u8;
                 for py in 0..h as i32 {
                     for px in 0..w as i32 {
@@ -185,6 +204,12 @@ impl TextEngine {
                 }
             },
         );
+        Rect {
+            x: ink.0 as u32,
+            y: ink.1 as u32,
+            width: ink.2.saturating_sub(ink.0).max(0) as u32,
+            height: ink.3.saturating_sub(ink.1).max(0) as u32,
+        }
     }
 }
 
@@ -206,6 +231,7 @@ pub(crate) fn scaled_rect(rect: Rect, scale: u32) -> Rect {
 }
 
 /// Paint one placed widget; `placed` is logical, the canvas physical.
+/// Returns the rectangle it stays inside.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn widget<M>(
     scale: u32,
@@ -216,7 +242,7 @@ pub(crate) fn widget<M>(
     content: &str,
     focused: bool,
     pressed: bool,
-) {
+) -> Rect {
     let inner = scaled_rect(
         Rect {
             x: placed.rect.x + placed.padding,
@@ -233,19 +259,17 @@ pub(crate) fn widget<M>(
     // At least one physical pixel apart, more at higher scales.
     let gap = scaled(1, scale).max(1);
     match &placed.widget {
-        Widget::Label { .. } => {
-            text.draw(
-                canvas,
-                inner,
-                content,
-                metrics,
-                placed.align,
-                palette.color(placed.color),
-                255,
-            );
-        }
+        Widget::Label { .. } => text.draw(
+            canvas,
+            inner,
+            content,
+            metrics,
+            placed.align,
+            palette.color(placed.color),
+            255,
+        ),
         // Ui::paint draws canvases with `canvas`.
-        Widget::Canvas(_) => {}
+        Widget::Canvas(_) => Rect::default(),
         Widget::Button {
             checked: Some(checked),
             ..
@@ -295,7 +319,7 @@ pub(crate) fn widget<M>(
                 width: inner.width.saturating_sub(shift),
                 ..inner
             };
-            text.draw(
+            let ink = text.draw(
                 canvas,
                 label,
                 content,
@@ -304,6 +328,7 @@ pub(crate) fn widget<M>(
                 palette.color(ink),
                 255,
             );
+            union(face_rect, ink)
         }
         Widget::Button { selected, .. } => {
             let (face, ink) = match (placed.focusable(), pressed || *selected) {
@@ -322,7 +347,7 @@ pub(crate) fn widget<M>(
             if focused {
                 canvas.border(face_rect, scaled(2, scale).max(2), palette.accent);
             }
-            text.draw(
+            let ink = text.draw(
                 canvas,
                 inner,
                 content,
@@ -331,6 +356,7 @@ pub(crate) fn widget<M>(
                 palette.color(ink),
                 255,
             );
+            union(face_rect, ink)
         }
     }
 }
@@ -338,16 +364,18 @@ pub(crate) fn widget<M>(
 /// Paint a canvas: its shapes into a buffer of its own (so nothing draws
 /// outside it), then the focus ring, then the buffer into the window.
 /// `focus` is `None` without keyboard focus, `Some(None)` for the canvas
-/// itself, `Some(Some(id))` for one of its regions.
+/// itself, `Some(Some(id))` for one of its regions. `pieces` are the
+/// canvas's own (`scene::canvas`): one that does not reach the window's clip
+/// is left out, and one whose bounds are not known gets them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn canvas<M>(
     scale: u32,
     window: &mut Canvas<'_>,
     text: &mut TextEngine,
     palette: &Palette,
-    localizer: &toren_i18n::Localizer,
     placed: &Placed<M>,
     focus: Option<Option<u32>>,
+    pieces: &mut [Piece],
 ) {
     let Widget::Canvas(canvas) = &placed.widget else {
         return;
@@ -355,14 +383,9 @@ pub(crate) fn canvas<M>(
     let rect = scaled_rect(placed.rect, scale);
     // Painted straight into the window frame, clipped to the canvas, with
     // no buffer of its own (GUI-123: a maximized 4K canvas would need
-    // another 33 MB). The rows the canvas covers are one stretch of the
-    // frame, so tiny-skia draws into them, shifted right by the canvas's
-    // left edge; a mask keeps its pixels inside the canvas when it does
-    // not span the window.
-    let (x0, y0, x1, y1) = window.rows(rect);
-    if x0 == x1 || y0 == y1 {
-        return;
-    }
+    // another 33 MB). The rows a shape covers are one stretch of the frame,
+    // so tiny-skia draws into them; one that the clip cuts goes aside first.
+    let clip = window.clip();
     let [r, g, b] = palette.background;
     window.fill(rect, [r, g, b]);
     let local = Rect {
@@ -372,22 +395,87 @@ pub(crate) fn canvas<M>(
         height: rect.height,
     };
     let mapping = Mapping::new(canvas, local);
-    let shift = rect.x as f32;
-    let transform = tiny_skia::Transform::from_row(
-        mapping.sx,
-        0.0,
-        0.0,
-        mapping.sy,
-        mapping.ox + shift,
-        mapping.oy - (y0 as f32 - rect.y as f32),
-    );
-    let band_width = window.width;
-    let band = Band {
-        width: band_width as u32,
-        height: (y1 - y0) as u32,
-        mask: (x0 > 0 || x1 < band_width)
-            .then(|| band_mask(band_width as u32, (y1 - y0) as u32, x0 as u32, x1 as u32))
-            .flatten(),
+    let mut scratch: Vec<[u8; 4]> = Vec::new();
+    // Rasterizes one shape. A curve's edge depends a little on the rows it
+    // is given, so a shape always gets all it covers (`bounds`), whatever
+    // part of it the clip lets through: a repaint then matches the pixels
+    // around it.
+    let mut draw = |window: &mut Canvas<'_>, shape: &Shape, bounds: Rect, cut: bool| {
+        let Some(part) = intersect(bounds, clip) else {
+            return;
+        };
+        let transform = |x: u32, y: u32| {
+            tiny_skia::Transform::from_row(
+                mapping.sx,
+                0.0,
+                0.0,
+                mapping.sy,
+                mapping.ox + rect.x as f32 - x as f32,
+                mapping.oy + rect.y as f32 - y as f32,
+            )
+        };
+        let stride = window.width;
+        let rows = |r: Rect| r.y as usize * stride..(r.y + r.height) as usize * stride;
+        if part == bounds && !cut {
+            let band = Band {
+                width: stride as u32,
+                height: part.height,
+                mask: None,
+            };
+            let pixels = &mut window.pixels[rows(part)];
+            draw_shape(pixels, &band, transform(0, part.y), palette, shape);
+            return;
+        }
+        let straight = matches!(shape, Shape::FillRect(..) | Shape::Image(..));
+        let area = if straight { part } else { bounds };
+        let (width, height) = (area.width as usize, area.height as usize);
+        if width * height <= MAX_SCRATCH {
+            // Aside, then back what the clip lets through: a mask makes
+            // tiny-skia several times slower.
+            // What an earlier shape left outside `part` is not copied back.
+            if scratch.len() < width * height {
+                scratch.resize(width * height, [0; 4]);
+            }
+            let scratch = &mut scratch[..width * height];
+            let left = (part.x - area.x) as usize;
+            let top = (part.y - area.y) as usize;
+            let columns = part.x as usize..(part.x + part.width) as usize;
+            for (aside, row) in scratch
+                .chunks_exact_mut(width)
+                .skip(top)
+                .zip(window.pixels[rows(part)].chunks_exact(stride))
+            {
+                aside[left..left + columns.len()].copy_from_slice(&row[columns.clone()]);
+            }
+            let band = Band {
+                width: area.width,
+                height: area.height,
+                mask: None,
+            };
+            draw_shape(scratch, &band, transform(area.x, area.y), palette, shape);
+            for (aside, row) in scratch
+                .chunks_exact(width)
+                .skip(top)
+                .zip(window.pixels[rows(part)].chunks_exact_mut(stride))
+            {
+                row[columns.clone()].copy_from_slice(&aside[left..left + columns.len()]);
+            }
+            return;
+        }
+        let Some(mut mask) = tiny_skia::Mask::new(stride as u32, area.height) else {
+            return;
+        };
+        for y in part.y - area.y..part.y - area.y + part.height {
+            let row = y as usize * stride;
+            mask.data_mut()[row + part.x as usize..row + (part.x + part.width) as usize].fill(255);
+        }
+        let band = Band {
+            width: stride as u32,
+            height: area.height,
+            mask: Some(mask),
+        };
+        let pixels = &mut window.pixels[rows(area)];
+        draw_shape(pixels, &band, transform(0, area.y), palette, shape);
     };
     let whole = Area {
         x: 0.0,
@@ -395,40 +483,44 @@ pub(crate) fn canvas<M>(
         width: canvas.width,
         height: canvas.height,
     };
-    let pixels = &mut window.pixels[y0 * band_width..y1 * band_width];
-    if let Some(paint) = canvas.background {
-        let shape = Shape::FillRect(whole, paint);
-        draw_shape(pixels, &band, transform, palette, &shape);
+    if let (Some(paint), Some(base)) = (canvas.background, pieces.first())
+        && let Some(bounds) = base.bounds
+    {
+        draw(window, &Shape::FillRect(whole, paint), bounds, base.cut);
     }
     // Text in canvas units: the smaller axis scale keeps letters upright
     // under `Fit::Stretch`.
     let text_scale = mapping.sx.min(mapping.sy);
-    for shape in &canvas.shapes {
-        if let Shape::Text(area, content, style) = shape {
+    // The first piece is the background, a last one the focus ring.
+    for (shape, piece) in canvas.shapes.iter().zip(pieces.iter_mut().skip(1)) {
+        if !piece.touches(clip) {
+            continue;
+        }
+        if let Shape::Text(area, _, style) = shape {
             let [r, g, b, a] = style.paint.resolve(palette);
             let size = style.size * text_scale;
             // Too small to read, or NaN.
             if size.is_nan() || size < 1.0 {
+                piece.bounds = Some(Rect::default());
                 continue;
             }
-            let content = content.resolve(localizer);
             let at = mapping.to_pixels(*area, local);
-            text.draw(
+            let ink = text.draw(
                 &mut window.clipped(rect),
                 Rect {
                     x: at.x + rect.x,
                     y: at.y + rect.y,
                     ..at
                 },
-                &content,
+                &piece.text,
                 (size, size * 1.3),
                 style.align,
                 [r, g, b],
                 a,
             );
-        } else {
-            let pixels = &mut window.pixels[y0 * band_width..y1 * band_width];
-            draw_shape(pixels, &band, transform, palette, shape);
+            piece.bounds = Some(intersect(ink, rect).unwrap_or_default());
+        } else if let Some(bounds) = piece.bounds {
+            draw(window, shape, bounds, piece.cut);
         }
     }
     if let Some(focus) = focus {
@@ -446,26 +538,17 @@ pub(crate) fn canvas<M>(
     }
 }
 
-/// The window rows a canvas covers, as tiny-skia sees them.
+/// The most pixels a shape is drawn aside with (8 MB): larger ones that the
+/// clip cuts take a mask, one byte a pixel.
+const MAX_SCRATCH: usize = 2 << 20;
+
+/// The rows a shape is drawn into, as tiny-skia sees them.
 struct Band {
     width: u32,
     height: u32,
-    /// Coverage 255 inside the canvas's columns, 0 outside; none when the
-    /// canvas spans the whole width.
+    /// 255 where the shape may draw, 0 elsewhere; none when it stays inside
+    /// the clip by itself.
     mask: Option<tiny_skia::Mask>,
-}
-
-fn band_mask(width: u32, height: u32, x0: u32, x1: u32) -> Option<tiny_skia::Mask> {
-    let mut mask = tiny_skia::Mask::new(width, height)?;
-    let rect = tiny_skia::Rect::from_ltrb(x0 as f32, 0.0, x1 as f32, height as f32)?;
-    let path = tiny_skia::PathBuilder::from_rect(rect);
-    mask.fill_path(
-        &path,
-        tiny_skia::FillRule::Winding,
-        false,
-        tiny_skia::Transform::identity(),
-    );
-    Some(mask)
 }
 
 /// Rasterize one shape (not text) into `pixels`, `local` large.

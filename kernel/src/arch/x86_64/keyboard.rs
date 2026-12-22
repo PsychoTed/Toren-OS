@@ -264,6 +264,7 @@ pub fn decode_event(extended: bool, code: u8) -> Option<Key> {
     if ctrl {
         return match c.to_ascii_lowercase() {
             'c' => Some(Key::CtrlC),
+            'd' => Some(Key::CtrlD),
             'l' => Some(Key::CtrlL),
             _ => None,
         };

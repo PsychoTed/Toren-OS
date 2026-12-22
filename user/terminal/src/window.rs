@@ -2,15 +2,15 @@
 //! The window: compositor protocol, keys to the shell, the shell's output
 //! drawn with the console's font and colours.
 //!
-//! The GUI protocol answers one call at a time per window, and a parked
-//! `WaitEvent` cannot be woken by the shell's output, so this loop polls:
-//! it drains the shell's output and the compositor's events, draws, then
-//! sleeps on the output notification for at most [`IDLE_MS`].
+//! One notification wakes the loop for everything: the shell's output, a
+//! new theme and the compositor's events (`SelectWake`, protocol 14). Each
+//! turn drains the shell and the compositor, then draws only the characters
+//! that changed and submits the rectangle around them.
 
 use crate::{
     keys::{Action, Keys},
     pixels::{MAX_LENGTH, Pixels},
-    screen::{Color, MAX_COLS, MAX_ROWS, Screen},
+    screen::{Cell as Character, Color, MAX_COLS, MAX_ROWS, Screen, Shown},
 };
 use libtoren::{
     Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, clock_get,
@@ -24,14 +24,21 @@ use toren_gui_proto::{
     toolkit::WindowEndpoint,
 };
 
-/// Longest sleep between polls of the compositor while nothing happens.
-const IDLE_MS: u64 = 16;
-/// The output notification's bit.
+/// Longest sleep while nothing happens. Everything wakes the loop by
+/// itself; this is how soon it notices that the compositor has died.
+const IDLE_MS: u64 = 250;
+/// The same while keys wait for the shell to make room: nothing tells.
+const FULL_MS: u64 = 16;
+/// The notification's bit for the shell's output (the theme has bit 1).
 const OUTPUT: u64 = 1;
+/// The notification's bit for the compositor's events.
+const EVENTS: u64 = 1 << 2;
 /// Keys typed faster than the shell reads wait here.
 const PENDING_KEYS: usize = 256;
 
 static mut SCREEN: Screen = Screen::new();
+/// What the window's buffer holds, to draw only what differs.
+static mut SHOWN: Shown = Shown::new();
 
 /// The shell's side, as the window sees it.
 struct Shell {
@@ -112,9 +119,12 @@ pub fn run(start: Startup<'_>, gui: Handle, host: Handle) -> Result<(), &'static
     // SAFETY: only this entry owns the screen; its scrollback stays off the
     // small user stack.
     let screen = unsafe { &mut *screen };
+    let shown = &raw mut SHOWN;
+    // SAFETY: as above.
+    let shown = unsafe { &mut *shown };
     let mut gui = OwnedHandle::from_received(gui);
     let result = loop {
-        match session(Endpoint(gui.handle()), &mut shell, &mut keys, screen) {
+        match session(Endpoint(gui.handle()), &mut shell, &mut keys, screen, shown) {
             Ok(()) => break Ok(()),
             Err(Error::PeerDead) => {
                 let Some(endpoint) = recovery else {
@@ -159,6 +169,7 @@ fn session(
     shell: &mut Shell,
     keys: &mut Keys,
     screen: &mut Screen,
+    shown: &mut Shown,
 ) -> Result<(), Error> {
     if request(ep, ClientEvent::Connect)? != CompositorEvent::Connected {
         return Err(Error::InvalidArgument);
@@ -180,7 +191,14 @@ fn session(
     // Size the text before the shell's first output is laid out.
     let (cols, rows) = surface.grid();
     screen.resize(cols, rows);
-    run_window(ep, shell, keys, surface, screen)
+    let raise = shell.wake.0.derive(rights::SEND, flags::TRANSFERABLE)?;
+    let select = ClientEvent::SelectWake { bits: EVENTS };
+    if exchange(ep, select, Some(raise.handle()))? != CompositorEvent::WakeSelected {
+        return Err(Error::InvalidArgument);
+    }
+    drop(raise);
+    shown.forget();
+    run_window(ep, shell, keys, surface, screen, shown)
 }
 
 struct Surface {
@@ -276,14 +294,24 @@ impl Surface {
         }
     }
 
-    fn draw(&mut self, screen: &mut Screen) -> Result<(), Error> {
-        let Damage { width, height, .. } = self.damage;
+    /// Bring the buffer up to date with the screen. Returns the part that
+    /// changed, `None` if nothing did.
+    fn draw(&mut self, screen: &mut Screen, shown: &mut Shown) -> Result<Option<Damage>, Error> {
         let (cols, rows) = self.grid();
         if screen.cols != cols || screen.rows != rows {
             screen.resize(cols, rows);
         }
+        if self.configure != 0 {
+            // Not the buffer drawn last, and its first frame is a whole one.
+            shown.forget();
+        }
+        let whole = shown.is_empty();
         let pixels = self.pixels.as_mut().ok_or(Error::InvalidArgument)?;
-        render(screen, pixels, (width, height), self.cell)
+        // SAFETY: `allocate` created the object, and `register` passes on
+        // nothing but a handle to read it.
+        let pixels = unsafe { pixels.pixels_mut() }?;
+        let changed = render(screen, shown, pixels, self.damage, self.cell);
+        Ok(if whole { Some(self.damage) } else { changed })
     }
 }
 
@@ -296,13 +324,22 @@ impl Drop for Surface {
 }
 
 /// A key from the compositor: to the shell, or the window's scrollback.
-fn on_key(code: u16, pressed: bool, keys: &mut Keys, shell: &mut Shell, screen: &mut Screen) {
+/// True if the view moved. A key for the shell changes nothing by itself:
+/// its echo does.
+fn on_key(
+    code: u16,
+    pressed: bool,
+    keys: &mut Keys,
+    shell: &mut Shell,
+    screen: &mut Screen,
+) -> bool {
     match keys.key(code, pressed) {
         Some(Action::Key(k)) => shell.type_key(k),
-        Some(Action::PageUp) => screen.scroll_by(true),
-        Some(Action::PageDown) => screen.scroll_by(false),
+        Some(Action::PageUp) => return screen.scroll_by(true),
+        Some(Action::PageDown) => return screen.scroll_by(false),
         None => {}
     }
+    false
 }
 
 fn run_window(
@@ -311,6 +348,7 @@ fn run_window(
     keys: &mut Keys,
     mut active: Surface,
     screen: &mut Screen,
+    shown: &mut Shown,
 ) -> Result<(), Error> {
     let mut window = WindowEndpoint::new(ep, 0);
     window.set_title("Terminal").map_err(window_error)?;
@@ -329,6 +367,7 @@ fn run_window(
         let mut busy = false;
         if crate::theme::selected() != theme {
             theme = crate::theme::selected();
+            shown.forget();
             dirty = true;
         }
         dirty |= shell.drain(screen)?;
@@ -342,8 +381,7 @@ fn run_window(
             match request(ep, ClientEvent::NextEvent)? {
                 CompositorEvent::Rejected(Rejection::NoEvent) => break,
                 CompositorEvent::KeyInput { code, pressed } => {
-                    on_key(code, pressed, keys, shell, screen);
-                    dirty = true;
+                    dirty |= on_key(code, pressed, keys, shell, screen);
                 }
                 CompositorEvent::CloseRequested { serial } => {
                     window
@@ -386,8 +424,7 @@ fn run_window(
         for _ in 0..64 {
             match request(ep, ClientEvent::ReadKey)? {
                 CompositorEvent::KeyInput { code, pressed } => {
-                    on_key(code, pressed, keys, shell, screen);
-                    dirty = true;
+                    dirty |= on_key(code, pressed, keys, shell, screen);
                     busy = true;
                 }
                 CompositorEvent::Rejected(Rejection::NoEvent) => break,
@@ -397,12 +434,16 @@ fn run_window(
         shell.flush()?;
         if dirty && !awaiting_frame && (!resizing || candidate.is_some()) {
             let target = candidate.as_mut().unwrap_or(&mut active);
-            target.draw(screen)?;
+            let Some(damage) = target.draw(screen, shown)? else {
+                // The shell wrote what was there already.
+                dirty = false;
+                continue;
+            };
             let submit = ClientEvent::Submit {
                 frame: serial,
                 buffer: target.buffer,
                 configure_serial: target.configure,
-                damage: target.damage,
+                damage,
             };
             let mut reply = request(ep, submit)?;
             if reply == CompositorEvent::Rejected(Rejection::UnknownBuffer) {
@@ -414,6 +455,7 @@ fn run_window(
                 // resend Configure, using the same staged buffer.
                 let (cols, rows) = active.grid();
                 screen.resize(cols, rows);
+                shown.forget();
                 dirty = false;
                 continue;
             }
@@ -439,10 +481,11 @@ fn run_window(
     }
 }
 
-/// Sleep until the shell writes, at most [`IDLE_MS`].
+/// Sleep until something happens, at most [`IDLE_MS`].
 fn idle(shell: &Shell) {
+    let most = if shell.queued > 0 { FULL_MS } else { IDLE_MS };
     let deadline = clock_get().map_or(Deadline::Now, |now| {
-        Deadline::At(now.saturating_add(IDLE_MS * 1_000_000).min(u64::MAX - 1))
+        Deadline::At(now.saturating_add(most * 1_000_000).min(u64::MAX - 1))
     });
     let _ = shell.wake.wait(deadline);
 }
@@ -461,7 +504,7 @@ fn request(ep: Endpoint, event: ClientEvent) -> Result<CompositorEvent, Error> {
 fn exchange(
     ep: Endpoint,
     event: ClientEvent,
-    memory: Option<Handle>,
+    capability: Option<Handle>,
 ) -> Result<CompositorEvent, Error> {
     let mut storage = [0; MAX_ENCODED];
     let mut message = Message::new(&mut storage)?;
@@ -469,7 +512,7 @@ fn exchange(
         generation: 0,
         event,
     };
-    match memory {
+    match capability {
         Some(handle) => request.write_registration(&mut message, handle),
         None => request.write_ipc(&mut message),
     }
@@ -496,15 +539,69 @@ fn rgb(palette: &toren_settings::Palette, color: Color) -> [u8; 3] {
     }
 }
 
-/// Draw the screen straight into the shared buffer, each pixel once: the
+type Pixel = [u8; 4];
+
+/// The palette's colours, as the buffer stores them.
+struct Colors {
+    theme: toren_settings::Palette,
+    background: Pixel,
+    cursor: Pixel,
+}
+
+fn bgra([red, green, blue]: [u8; 3]) -> Pixel {
+    [blue, green, red, 0]
+}
+
+/// Draw what changed on the screen straight into the shared buffer: the
 /// window may be as large as the output, so there is no private copy.
+/// Returns the rectangle around the changed characters.
 fn render(
     screen: &Screen,
-    pixels: &mut Pixels,
-    (width, height): (u32, u32),
+    shown: &mut Shown,
+    pixels: &mut [Pixel],
+    Damage { width, height, .. }: Damage,
+    size: Cell,
+) -> Option<Damage> {
+    let width = width as usize;
+    let theme = crate::theme::palette();
+    let colors = Colors {
+        background: bgra(theme.background),
+        cursor: bgra(theme.text_bright),
+        theme,
+    };
+    if shown.is_empty() {
+        // The margin right of the grid and below it.
+        let text_w = screen.cols * size.0 as usize;
+        let text_h = screen.rows * size.1 as usize;
+        for (y, line) in pixels
+            .chunks_exact_mut(width)
+            .take(height as usize)
+            .enumerate()
+        {
+            line[if y < text_h { text_w } else { 0 }..].fill(colors.background);
+        }
+    }
+    let changed = shown.update(screen, |row, column, character, cursor| {
+        let at = (row * size.1 as usize * width) + column * size.0 as usize;
+        draw_character(&mut pixels[at..], width, size, character, cursor, &colors);
+    })?;
+    Some(Damage {
+        x: changed.left as u32 * size.0,
+        y: changed.top as u32 * size.1,
+        width: (changed.right - changed.left) as u32 * size.0,
+        height: (changed.bottom - changed.top) as u32 * size.1,
+    })
+}
+
+/// One character cell, whose top left pixel is the first of `pixels`.
+fn draw_character(
+    pixels: &mut [Pixel],
+    stride: usize,
     Cell(cell_w, cell_h): Cell,
-) -> Result<(), Error> {
-    let (width, height) = (width as usize, height as usize);
+    character: Character,
+    cursor: bool,
+    colors: &Colors,
+) {
     let (cell_w, cell_h) = (cell_w as usize, cell_h as usize);
     // The largest bitmap that fits the cell, centred in it.
     let (raster, glyph_h) = match cell_h {
@@ -514,61 +611,34 @@ fn render(
         _ => (RasterHeight::Size16, 16),
     };
     let top = (cell_h - glyph_h.min(cell_h)) / 2;
-    let theme = crate::theme::palette();
-    let bgra = |[red, green, blue]: [u8; 3]| [blue, green, red, 0];
-    let background = bgra(theme.background);
-    let cursor = screen.cursor();
+    let glyph = (character.ch != ' ').then(|| {
+        get_raster(character.ch, FontWeight::Regular, raster)
+            .or_else(|| get_raster('?', FontWeight::Regular, raster))
+            .expect("basic Latin includes the fallback glyph")
+    });
+    let ink = bgra(rgb(&colors.theme, character.color));
     // The cursor: a line one logical pixel thick at the bottom of its cell.
-    let thickness = (cell_h / 16).max(1);
-    let (text_w, text_h) = (screen.cols * cell_w, screen.rows * cell_h);
-    for row in 0..screen.rows {
-        for column in 0..screen.cols {
-            let cell = screen.cell(row, column);
-            let glyph = (cell.ch != ' ').then(|| {
-                get_raster(cell.ch, FontWeight::Regular, raster)
-                    .or_else(|| get_raster('?', FontWeight::Regular, raster))
-                    .expect("basic Latin includes the fallback glyph")
-            });
-            let ink_rgb = rgb(&theme, cell.color);
-            let left = glyph
-                .as_ref()
-                .map_or(0, |glyph| cell_w.saturating_sub(glyph.width()) / 2);
-            let under_cursor = cursor == Some((column, row));
-            for y in 0..cell_h {
-                let line = (row * cell_h + y) * width + column * cell_w;
-                if under_cursor && y >= cell_h - thickness {
-                    for x in 0..cell_w {
-                        pixels.put(line + x, bgra(theme.text_bright))?;
-                    }
-                    continue;
-                }
-                for x in 0..cell_w {
-                    let ink = glyph.as_ref().map_or(0, |glyph| {
-                        u16::from(
-                            x.checked_sub(left)
-                                .zip(y.checked_sub(top))
-                                .and_then(|(x, y)| glyph.pixel(x, y))
-                                .unwrap_or(0),
-                        )
-                    });
-                    let mut pixel = background;
-                    if ink != 0 {
-                        for (dst, &bright) in pixel[..3].iter_mut().zip(ink_rgb.iter().rev()) {
-                            *dst = ((u16::from(*dst) * (255 - ink) + u16::from(bright) * ink) / 255)
-                                as u8;
-                        }
-                    }
-                    pixels.put(line + x, pixel)?;
+    let line = cell_h - (cell_h / 16).max(1);
+    for (y, row) in pixels.chunks_mut(stride).take(cell_h).enumerate() {
+        let row = &mut row[..cell_w];
+        if cursor && y >= line {
+            row.fill(colors.cursor);
+            continue;
+        }
+        row.fill(colors.background);
+        let Some(glyph) = &glyph else { continue };
+        let Some(coverage) = y.checked_sub(top).and_then(|y| glyph.rows().nth(y)) else {
+            continue;
+        };
+        let left = cell_w.saturating_sub(glyph.width()) / 2;
+        for (pixel, &cover) in row[left..].iter_mut().zip(coverage) {
+            if cover != 0 {
+                let cover = u16::from(cover);
+                for (under, over) in pixel.iter_mut().zip(ink) {
+                    *under =
+                        ((u16::from(*under) * (255 - cover) + u16::from(over) * cover) / 255) as u8;
                 }
             }
         }
     }
-    // The margin right of the grid and below it.
-    for y in 0..height {
-        let from = if y < text_h { text_w } else { 0 };
-        for x in from..width {
-            pixels.put(y * width + x, background)?;
-        }
-    }
-    Ok(())
 }
