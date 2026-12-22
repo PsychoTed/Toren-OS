@@ -10,6 +10,3 @@ user_upcall
 
 # QEMU is started without ACPI, as a Raspberry Pi has none.
 acpi_server
-
-# Needs a second core.
-shootdown_stall

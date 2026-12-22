@@ -705,7 +705,7 @@ pub fn run() -> ! {
         let online = arch::smp::online_count();
         let parked = arch::smp::parked_count();
         let contiguous = (0..online).all(|i| crate::cpu::info(i).is_some()) && crate::cpu::info(online).is_none();
-        let started_ok = parked == 1 && online + parked == crate::acpi::info().cpus as usize && contiguous && expected_warnings == 2;
+        let started_ok = parked == 1 && online + parked == arch::smp::present_count() && contiguous && expected_warnings == 2;
         line(format_args!(
             "ap_alloc_check {} online={} parked={} contiguous={} expected_warnings={}",
             if started_ok { "pass" } else { "fail" }, online, parked, contiguous, expected_warnings

@@ -313,8 +313,7 @@ fn cpu(out: &mut Out) {
     let (vendor, family, cpu_model, stepping) = ([0u8; 12], 0, 0, 0);
     out.push(
         Rec::new(1)
-            // Without ACPI: the cores that run.
-            .u32(crate::acpi::info().cpus.max(arch::smp::online_count() as u32))
+            .u32(arch::smp::present_count() as u32)
             .u32(arch::smp::online_count() as u32)
             .u32(family)
             .u32(cpu_model)

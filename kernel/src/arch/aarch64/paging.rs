@@ -103,10 +103,15 @@ fn early_map(slot: usize, phys: u64, bits: u64) -> Option<()> {
     let below = image_phys(table.as_ptr() as u64)?;
     table[(phys >> 30 & 511) as usize].store(align_down(phys, GIB) | bits | VALID | ACCESSED, Ordering::Release);
     EARLY_ROOT.0[(phys >> 39 & 511) as usize].store(below | TABLE | VALID, Ordering::Release);
+    use_early_root()
+}
+
+/// Let this core's lower half be the early tables.
+fn use_early_root() -> Option<()> {
     let root = image_phys(EARLY_ROOT.0.as_ptr() as u64)?;
     // Our lower half (size, granule, walk attributes), Limine's upper half.
     let tcr = read_reg!("tcr_el1") & !(0xffff | TCR_EPD0) | TCR & 0xffff;
-    // SAFETY: nothing uses the lower half yet, and the table is complete.
+    // SAFETY: nothing uses the lower half yet on this core, and the table is complete.
     unsafe {
         asm!(
             "dsb ish", "msr ttbr0_el1, {root}", "msr tcr_el1, {tcr}", "isb", "tlbi vmalle1", "dsb nsh", "isb",
@@ -476,14 +481,30 @@ pub fn init() {
     // 4. Switch. Stack, console and everything else in use lies in the HHDM or
     //    the kernel, at the same addresses in both sets of tables.
     let switch = to_phys(toren_switch_tables as *const () as u64);
-    let address_size = (read_reg!("id_aa64mmfr0_el1") & 0xf).min(5);
-
     if early_map(1, switch, ATTR_RAM | INNER_SHAREABLE | AP_READONLY | UXN).is_none() {
         boot_map_failed("table switch", switch, MapError::InvalidRange);
     }
-    // SAFETY: interrupts are masked. `switch` is the code above, mapped at its
-    // physical address in TTBR0; it uses no stack and returns to the kernel half,
-    // which the new tables map as the old ones did.
+    // SAFETY: just mapped, and the new tables map the kernel half as the old ones did.
+    unsafe { switch_tables(switch, root) };
+    ROOT.store(root, Ordering::Release);
+    NO_USER.store(no_user, Ordering::Release);
+    if let Some(base) = uart {
+        // SAFETY: mapped as device memory in step 3, for good.
+        unsafe { serial::set_base(hhdm + base) };
+    }
+    // SAFETY: an empty table: the lower half is closed until a process has one.
+    unsafe { load_root(no_user) };
+    super::enable_protections();
+}
+
+/// Replace this core's kernel half with the tables at `root`.
+///
+/// # Safety
+/// Interrupts are masked, TTBR0 maps `toren_switch_tables` at its physical address `switch`, and
+/// `root` maps everything in use as the current tables do.
+unsafe fn switch_tables(switch: u64, root: u64) {
+    let address_size = (read_reg!("id_aa64mmfr0_el1") & 0xf).min(5);
+    // SAFETY: the caller's promise. The code uses no stack.
     unsafe {
         asm!(
             "dsb ish", "isb", "blr {f}",
@@ -493,14 +514,21 @@ pub fn init() {
             options(nostack),
         );
     }
-    ROOT.store(root, Ordering::Release);
-    NO_USER.store(no_user, Ordering::Release);
-    if let Some(base) = uart {
-        // SAFETY: mapped as device memory in step 3, for good.
-        unsafe { serial::set_base(hhdm + base) };
+}
+
+/// Another core goes from the boot loader's tables to the kernel's, which `init` made. The early
+/// tables still map the code that does it.
+pub fn init_ap() {
+    let switch = image_phys(toren_switch_tables as *const () as u64);
+    if let (Some(switch), Some(())) = (switch, use_early_root()) {
+        // SAFETY: as in `init`: the stack is in the HHDM, which both sets of tables have.
+        unsafe { switch_tables(switch, ROOT.load(Ordering::Acquire)) };
+    } else {
+        // Without the kernel's address nothing would have started.
+        super::halt();
     }
-    // SAFETY: an empty table: the lower half is closed until a process has one.
-    unsafe { load_root(no_user) };
+    // SAFETY: an empty table.
+    unsafe { load_root(NO_USER.load(Ordering::Acquire)) };
     super::enable_protections();
 }
 
