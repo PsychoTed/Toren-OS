@@ -337,6 +337,7 @@ mod target {
             input,
             buttons: 0,
             shown: 0,
+            hold: touchpad::ClickHold::new(),
         };
         match line(pci, target) {
             Ok(line) => {
@@ -386,6 +387,7 @@ mod target {
         input: Handle,
         buttons: u8,
         shown: u32,
+        hold: touchpad::ClickHold,
     }
 
     impl Pointer {
@@ -398,11 +400,15 @@ mod target {
             if let Some((m, wheel)) = self.mouse.extract(report) {
                 let changed = (m.buttons ^ self.buttons) & 7;
                 self.buttons = m.buttons & 7;
-                if m.x != 0 || m.y != 0 || wheel != 0 || changed != 0 {
+                let now = clock_get().unwrap_or(0);
+                let (x, y) = self
+                    .hold
+                    .filter(self.buttons, i32::from(m.x), i32::from(m.y), now);
+                if x != 0 || y != 0 || wheel != 0 || changed != 0 {
                     let _ = libtoren::pointer_push(
                         self.input,
-                        i32::from(m.x),
-                        i32::from(m.y),
+                        x,
+                        y,
                         i32::from(wheel),
                         changed,
                         self.buttons,
