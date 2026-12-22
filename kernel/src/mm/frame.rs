@@ -788,7 +788,9 @@ pub fn test_promise() -> bool {
         core::slice::from_raw_parts(phys_to_virt(page.phys()), PAGE_SIZE as usize).iter().all(|b| *b == 0)
     });
     check("it is zeroed", zeroed);
-    page.map(free_block);
+    if let Some(page) = page {
+        free_block(page);
+    }
     promise.give_back(4);
     check("given back", promised() == before + 5);
     drop(promise);
