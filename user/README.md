@@ -246,6 +246,17 @@ cargo test --locked --manifest-path user/Cargo.toml -p net-service
 The kernel starts it at boot; no driver offers a link yet. Its deepest call path fits the 16 KiB
 stack; the largest single frame is 1.2 KiB (release build, 2026-12-22).
 
+## Driver VM
+
+`vm-host` ([docs/DRIVER_VM.md](../docs/DRIVER_VM.md)) loads Linux into a virtual machine (ADR-0044) and imitates the
+devices it finds. It is built only with `KERNEL_FEATURES=hypervisor`, and only the test case `driver_vm` starts it.
+What Linux does is hostile input, so everything but `src/host.rs` is free of unsafe code and system calls, and is
+tested on the host:
+
+```sh
+cargo test --locked --manifest-path user/Cargo.toml -p vm-host
+```
+
 ## Script runner
 
 `rhai-runner` runs one Rhai script and exits ([ADR-0040](../docs/adr/0040-rhai-script-runner.md)).

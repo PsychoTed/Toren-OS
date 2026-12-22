@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Runs the driver VM (docs/DRIVER_VM.md): loads Linux into a virtual machine and imitates the few devices it
+//! needs. The kernel enters and leaves the guest (ADR-0044); everything here is an ordinary program.
+//!
+//! What the guest writes, says and asks for is hostile input.
+
+#![cfg_attr(target_os = "none", no_std)]
+#![cfg_attr(target_os = "none", no_main)]
+
+#[cfg(not(target_os = "none"))]
+fn main() {}
+
+#[cfg(any(test, target_os = "none"))]
+mod boot;
+#[cfg(any(test, target_os = "none"))]
+mod console;
+#[cfg(any(test, target_os = "none"))]
+mod devices;
+#[cfg(target_os = "none")]
+mod host;
+#[cfg(any(test, target_os = "none"))]
+mod ioapic;
+#[cfg(any(test, target_os = "none"))]
+mod memory;
+#[cfg(any(test, target_os = "none"))]
+#[cfg_attr(target_os = "none", allow(dead_code))] // nothing is sent to the guest's console yet
+mod uart;
+
+#[cfg(target_os = "none")]
+libtoren::entry!(host::run);
