@@ -136,6 +136,8 @@ const CASE_VIRTUAL_GUEST_EXTENDED: u8 = 250;
 const CASE_VIRTUAL_GUEST_RESTRICTIONS: u8 = 249;
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
 const CASE_VIRTUAL_MACHINE: u8 = 222;
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+const CASE_DRIVER_VM: u8 = 221;
 
 /// The commands `test=json` runs, in the user shell's script mode
 /// (`crate::user_shell::script_json`) except `selftest`, which the kernel
@@ -242,6 +244,8 @@ pub fn set(value: &str) {
         "virtual_guest_restrictions" => CASE_VIRTUAL_GUEST_RESTRICTIONS,
         #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
         "virtual_machine" => CASE_VIRTUAL_MACHINE,
+        #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+        "driver_vm" => CASE_DRIVER_VM,
         _ => match value.strip_prefix("crash:").and_then(Crash::from_code) {
             Some(c) => CASE_CRASH + Crash::ALL.iter().position(|&x| x == c).unwrap_or(0) as u8,
             None => {
@@ -378,6 +382,12 @@ pub fn run() -> ! {
     if case == CASE_VIRTUAL_MACHINE {
         let ok = crate::virtual_guest::vm::test();
         line(format_args!("virtual_machine {}", if ok { "pass" } else { "fail" }));
+        exit(ok);
+    }
+    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+    if case == CASE_DRIVER_VM {
+        let ok = crate::virtual_guest::host::test();
+        line(format_args!("driver_vm {}", if ok { "pass" } else { "fail" }));
         exit(ok);
     }
     #[cfg(all(feature = "selftest", target_arch = "x86_64"))]

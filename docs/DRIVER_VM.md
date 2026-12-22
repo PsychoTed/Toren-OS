@@ -14,7 +14,7 @@ A Linux guest needs these things that Toren does not have:
 
 | Missing | Where | Today |
 |---|---|---|
-| A virtual machine monitor: loads Linux, answers exits, virtual console and network card | user mode | Nothing |
+| A virtual network card | user mode | `user/vm-host` loads Linux and gives it a serial port and an I/O APIC, nothing more |
 | A guest image | `tools/driver-vm` | Kernel, init program and Wi-Fi login build and run in QEMU. No firmware yet |
 | Handing over a USB device | `xhci-driver`, VMM | The guest's side works (`try-usb.sh`), nothing in Toren |
 | IOMMU: DMA and interrupt remapping, function reset | kernel | Tables are found (DMAR, IVRS), nothing is enforced |
@@ -36,9 +36,9 @@ Each step ends with something that runs in a test. K = needs the kernel, U = use
 3. **K: the VM capability. Done** ([ADR-0044](adr/0044-virtual-machine-capability.md), three calls in
    [ABI.md](ABI.md)): create a VM with memory objects, run its CPU until it exits, send it an interrupt. The
    kernel handles only what must be fast or privileged; other exits go to the VMM.
-4. **U: the VMM** (`vm-host`): loads the Linux kernel and its initial RAM disk and imitates the few devices
-   listed under "What the guest needs". **Goal: Linux boots to our program and it prints its first line.** This
-   is the milestone that proves the route.
+4. **U: the VMM** (`user/vm-host`): loads the Linux kernel and its initial RAM disk and imitates the few devices
+   listed under "What the guest needs". **Done in QEMU:** Linux 7.0 boots to our program, which prints its first
+   line (`make test-driver-vm-emulated`; `make test-driver-vm` on a machine with KVM). Not tried on Intel yet.
 5. **U: a virtual network card** between the guest and `net-service`, by the same link interface as every other
    driver ([NETWORK.md](NETWORK.md)).
 6. **U: USB forwarding.** `xhci-driver` passes the transfers of one chosen device to the guest. First Wi-Fi:
@@ -47,7 +47,7 @@ Each step ends with something that runs in a test. K = needs the kernel, U = use
 8. **K: IOMMU** (Intel VT-d, then AMD-Vi): DMA and interrupt remapping, device groups, function reset. Then
    PCIe Wi-Fi and wired cards go to the guest.
 
-Step 4 is the risk now. Linux has booted on this kernel only in an experiment that was not kept, in QEMU. No date is promised before step 4 works.
+What is left of the risk: Linux on real processors, and the speed of USB forwarding.
 
 ## Which machines it covers
 

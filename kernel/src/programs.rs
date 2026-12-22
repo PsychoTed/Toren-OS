@@ -244,6 +244,11 @@ fn start_image(
             let frames = crate::display::frame_pages().saturating_mul(3);
             p.raise_page_limit(process::MAX_PAGES_PER_PROCESS.saturating_add(frames));
         }
+        // A guest's memory on top of the usual limit, also set before the program runs.
+        #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+        if grants.iter().any(|g| matches!(g.object, Object::VmCreator)) {
+            p.raise_page_limit(process::MAX_PAGES_PER_PROCESS + crate::virtual_guest::host::GUEST_PAGES);
+        }
         // A program given a terminal window's console writes there.
         for grant in grants {
             if let Object::Console(t) = &grant.object {

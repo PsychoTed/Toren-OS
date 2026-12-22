@@ -184,7 +184,9 @@ ram-sparse               uefi max     2 sparse_memory   selftest
 fi
 
 if [ "$VIRTUAL_GUEST" = 1 ]; then
-    if [ "$VIRTUAL_GUEST_ACCEL" = tcg ]; then
+    if [ "${TEST_GUEST_CASE:-}" = driver_vm ] && [ "$VIRTUAL_GUEST_ACCEL" = tcg ]; then
+        CASES="driver-vm bios max,+svm,+npt 1 driver_vm release"
+    elif [ "$VIRTUAL_GUEST_ACCEL" = tcg ]; then
         # Emulated AMD virtualization, so any machine can run it. Intel's is not emulated by QEMU.
         CASES="
 virtual-guest              bios max,+svm,+npt 1 virtual_guest              release
@@ -214,6 +216,10 @@ make_iso() {
     [ "$kernel" = selftest ] && root=$ISO_ROOT_SELFTEST
     [ -f "$dir.iso" ] && return
     cp -r "$root" "$dir"
+    if [ "$value" = driver_vm ]; then
+        cp "$DRIVER_VM_LINUX" "$dir/boot/user/driver-vm-linux"
+        cp "$DRIVER_VM_RAMDISK" "$dir/boot/user/driver-vm-ramdisk"
+    fi
     if [ "$value" = linux_programs ]; then
         # The ordinary boot, with test programs of linux/ beside Toren's own.
         cmdline="lang=en keymap=us"

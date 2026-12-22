@@ -9,8 +9,15 @@ QEMU.
 W=/tmp/driver-vm                                   # outside the repository
 tools/driver-vm/fetch-source.sh $W/linux
 tools/driver-vm/build-kernel.sh $W/linux $W/reference reference
-tools/driver-vm/build-initramfs.sh $W/initramfs.gz # as root: it makes a device node
+tools/driver-vm/build-initramfs.sh $W/initramfs.gz
 tools/driver-vm/try.sh $W/reference/arch/x86/boot/bzImage $W/initramfs.gz
+```
+
+The same Linux inside Toren, started by `user/vm-host`, until its init program runs (`make test-driver-vm-emulated` on a
+machine without KVM):
+
+```sh
+make test-driver-vm DRIVER_VM_LINUX=$W/reference/arch/x86/boot/bzImage DRIVER_VM_RAMDISK=$W/initramfs.gz
 ```
 
 The same with a USB adapter that is forwarded into the guest, the way the Surface Pro 2's Wi-Fi is meant to work:

@@ -147,6 +147,7 @@ pub(crate) fn memory_selftest() -> bool {
     })
 }
 
+pub(crate) mod host;
 mod lapic;
 mod runner;
 pub(crate) mod vm;
