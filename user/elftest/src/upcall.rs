@@ -282,7 +282,12 @@ extern "C" fn interruptions() -> ! {
         fail(154, b"interrupt");
     }
     let end = clock() + 50_000_000;
-    while clock() < end {}
+    while clock() < end {
+        // Most of the time here, and not in the kernel, where no interrupt finds a program.
+        for i in 0..100_000 {
+            core::hint::black_box(i);
+        }
+    }
     if CALLS.load(Ordering::Acquire) != 0 {
         fail(155, b"the runtime was interrupted");
     }
