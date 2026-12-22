@@ -126,8 +126,9 @@ The start outline and the two-pixel focus stripes on the dock and ordinary
 glass titles require at least 3:1 contrast. Tray icons switch from `text_dim`
 to `text` when needed to reach 3:1. Menu accent text still requires 4.5:1.
 
-Ordinary window titles follow the selected colours. The pointer and resize grips use
-a bright text core and a one-pixel background outline. Missing apps use a
+Ordinary window titles follow the selected colours. The pointer and the
+double arrows for resizing use a bright text core and a background outline. Their shapes and size
+belong to the system: a theme cannot replace them. Missing apps use a
 blend of the text and dim text roles for readable labels on raised menus. Trusted window
 decorations, secure attention and the close prompt keep their fixed colours in every theme.
 Trusted window bodies also keep a fixed background while waiting for a frame and along scaling seams.
