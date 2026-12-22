@@ -1365,33 +1365,47 @@ impl Shell {
                 f.u16(8),
                 f.u16(10)
             );
-            let (owner, detail) = (f.u64(16), f.u64(24));
-            if f.u8(6) != 0 {
-                out!(self, "{}\n", name(&QUARANTINE, u64::from(f.u8(6)) - 1));
-                continue;
+            self.hwinfo_driver(&f);
+            // On its own line: the state is what one looks for, and terminals are narrow.
+            if let Some((maker, device)) = crate::devices::name(f.u16(8), f.u16(10)) {
+                out!(
+                    self,
+                    "{:20}{maker}{}{device}\n",
+                    "",
+                    if device.is_empty() { "" } else { " " }
+                );
             }
-            match f.u8(7) {
-                1 => out!(self, "driver not started\n"),
-                2 => out!(self, "no driver (firmware framebuffer)\n"),
-                3 => out!(self, "driver running (pid {owner})\n"),
-                4 => out!(self, "driver serves disk (pid {owner})\n"),
-                5 => out!(self, "driver denied: {}\n", name(&CLAIM_ERRORS, detail)),
-                6 => out!(self, "driver failed to start\n"),
-                7 => out!(self, "driver ended\n"),
-                8 => out!(self, "driver ended: no disk\n"),
-                9 => out!(self, "driver ended: not ready\n"),
-                10 => out!(self, "driver exited: code {detail}\n"),
-                11 => {
-                    out!(self, "driver faulted: vector {detail} rip={:#x}", f.u64(32));
-                    if f.u32(48) != 0 {
-                        out!(self, " addr={:#x}", f.u64(40));
-                    }
-                    out!(self, "\n");
+        }
+    }
+
+    /// What the driver of a PCI function does, up to the end of the line.
+    fn hwinfo_driver(&mut self, f: &Record<'_>) {
+        let (owner, detail) = (f.u64(16), f.u64(24));
+        if f.u8(6) != 0 {
+            out!(self, "{}\n", name(&QUARANTINE, u64::from(f.u8(6)) - 1));
+            return;
+        }
+        match f.u8(7) {
+            1 => out!(self, "driver not started\n"),
+            2 => out!(self, "no driver (firmware framebuffer)\n"),
+            3 => out!(self, "driver running (pid {owner})\n"),
+            4 => out!(self, "driver serves disk (pid {owner})\n"),
+            5 => out!(self, "driver denied: {}\n", name(&CLAIM_ERRORS, detail)),
+            6 => out!(self, "driver failed to start\n"),
+            7 => out!(self, "driver ended\n"),
+            8 => out!(self, "driver ended: no disk\n"),
+            9 => out!(self, "driver ended: not ready\n"),
+            10 => out!(self, "driver exited: code {detail}\n"),
+            11 => {
+                out!(self, "driver faulted: vector {detail} rip={:#x}", f.u64(32));
+                if f.u32(48) != 0 {
+                    out!(self, " addr={:#x}", f.u64(40));
                 }
-                12 => out!(self, "driver stopped: bad return address\n"),
-                13 => out!(self, "driver listed its disks\n"),
-                _ => out!(self, "no driver\n"),
+                out!(self, "\n");
             }
+            12 => out!(self, "driver stopped: bad return address\n"),
+            13 => out!(self, "driver listed its disks\n"),
+            _ => out!(self, "no driver\n"),
         }
     }
 }

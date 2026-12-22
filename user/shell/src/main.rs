@@ -38,6 +38,8 @@ fn main() {}
 // On the host only the tests use them.
 #[cfg(any(test, target_os = "none"))]
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
+mod devices;
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod json;
 #[cfg(any(test, target_os = "none"))]
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
