@@ -1684,8 +1684,12 @@ fn reset_virtio(device: Option<&Device>, function: &Function, access: AliasAcces
 
 pub fn init(mcfg: Mcfg, trace: bool) {
     if mcfg.count == 0 {
+        // No table, or one `parse_mcfg` refuses: no disk, USB or network controller at all.
+        let why = if crate::acpi::info().has_table(b"MCFG") { "MCFG table not usable" } else { "no MCFG table" };
+        crate::skipped::note("PCI (every device)", 1, 0, why);
         return;
     }
+    let mut dropped = 0;
     let mut found = Vec::new();
     let mut complete = true;
     for &region in &mcfg.regions[..mcfg.count] {
@@ -1696,7 +1700,10 @@ pub fn init(mcfg: Mcfg, trace: bool) {
                 region.segment, region.first_bus, region.last_bus);
         }
         if scan(region, &mut found, trace).is_none() {
+            crate::println!("PCI: segment {:04x} buses {:02x}-{:02x} skipped after {} functions",
+                region.segment, region.first_bus, region.last_bus, found.len() - start);
             found.truncate(start);
+            dropped += 1;
             complete = false;
         }
     }
@@ -1715,6 +1722,7 @@ pub fn init(mcfg: Mcfg, trace: bool) {
             );
         }
     }
+    crate::skipped::note("PCI segments", mcfg.count as u64, mcfg.count as u64 - dropped, "ECAM range not usable or over 1024 functions");
     log_subpage_bars(&found);
     log_reserved_bars(&found);
     let xhci = found.iter().filter(|f| f.class == 0x0c0330).count();

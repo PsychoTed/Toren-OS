@@ -43,6 +43,7 @@ mod selftest;
 mod settings;
 #[cfg(feature = "selftest")]
 mod smbios;
+mod skipped;
 mod sync;
 mod syscall;
 mod sysinfo;

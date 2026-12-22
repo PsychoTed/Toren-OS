@@ -1324,6 +1324,28 @@ impl Shell {
             out!(s, "ACPI      {tables} tables, IOMMU table: {iommu}\n");
         });
         self.info(kind::PCI, 0, |s, records, cut| s.hwinfo_pci(records, cut));
+        self.info(kind::SKIPPED, 0, |s, records, _| {
+            for r in records {
+                match r.tag {
+                    1 if r.u64(0) > 0 => {
+                        out!(
+                            s,
+                            "{YELLOW}Warning   {} more kinds of data skipped{NORMAL}\n",
+                            r.u64(0)
+                        );
+                    }
+                    2 => out!(
+                        s,
+                        "{YELLOW}Warning   {}: {} of {} used ({}){NORMAL}\n",
+                        r.str(16, 32),
+                        r.u64(8),
+                        r.u64(0),
+                        r.str(48, 48)
+                    ),
+                    _ => {}
+                }
+            }
+        });
         match screen {
             (0, _) | (_, 0) => out!(self, "Screen    none\n"),
             (w, h) => out!(self, "Screen    {w}x{h}\n"),

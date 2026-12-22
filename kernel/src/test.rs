@@ -749,6 +749,13 @@ fn hwtest_report(checks_ok: bool, passed: usize, total: usize) -> ! {
     for id in FAILED.lock().iter() {
         crate::cprint!(Color::Red, "          failed: {id}\n");
     }
+    // Not a failure: the machine works, but some of its hardware data was left out.
+    let (skipped, more) = crate::skipped::list();
+    let skipped = skipped.iter().flatten().count() + more;
+    if skipped > 0 {
+        crate::cprint!(Color::Yellow, "Warnings  {skipped}  hardware data skipped, see \"Warning\" above\n");
+    }
+    line(format_args!("hwtest skipped={skipped}"));
     let all = checks_ok && passed == total && stress.ok;
     let (color, word) = verdict(all);
     crate::print!("Result    ");

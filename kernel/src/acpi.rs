@@ -15,7 +15,7 @@ use crate::sync::Mutex;
 use alloc::sync::Arc;
 use core::sync::atomic::AtomicU64;
 
-const MAX_TABLES: usize = 32;
+const MAX_TABLES: usize = 64;
 const MAX_OVERRIDES: usize = 16;
 /// I/O APICs remembered from the MADT. Intel PCHs have one (120 pins since Skylake); AMD
 /// machines often have two (the FCH's and a second for GSI 24 and up).
@@ -48,10 +48,12 @@ pub struct Info {
     pub revision: u8,
     pub tables: [[u8; 4]; MAX_TABLES],
     pub table_count: usize,
+    /// Tables the root table lists, also those past [`MAX_TABLES`] or unreadable.
+    pub tables_seen: usize,
     pub ioapic_addr: u64,
     pub ioapic_gsi_base: u32,
     /// Every I/O APIC (physical address, first GSI), the first one also in the two
-    /// fields above; more than [`MAX_IOAPICS`] are ignored.
+    /// fields above; more than [`MAX_IOAPICS`] are skipped and noted.
     pub ioapics: [(u64, u32); MAX_IOAPICS],
     pub ioapic_count: usize,
     pub overrides: [Override; MAX_OVERRIDES],
@@ -120,6 +122,7 @@ impl Info {
         revision: 0,
         tables: [[0; 4]; MAX_TABLES],
         table_count: 0,
+        tables_seen: 0,
         ioapic_addr: 0,
         ioapic_gsi_base: 0,
         ioapics: [(0, 0); MAX_IOAPICS],
@@ -182,14 +185,23 @@ fn map_table(phys: u64) -> Option<(*const u8, usize)> {
 /// borrows never leave this function.
 pub fn init() -> Info {
     let mut info = Info::EMPTY;
-    let Some(rsdp) = crate::limine::RSDP.response() else { return info };
+    // Without ACPI there is no PCI, no power-off and no second CPU: say which step failed.
+    let none = |why| crate::skipped::note("ACPI", 1, 0, why);
+    let Some(rsdp) = crate::limine::RSDP.response() else {
+        none("the boot loader found no RSDP");
+        return info;
+    };
     // Basrevision 3: fysisk adress. Äldre/nyare: virtuell (HHDM). Klara båda.
     let mut rsdp_phys = rsdp.address;
     if rsdp_phys >= mm::hhdm_offset() {
         rsdp_phys -= mm::hhdm_offset();
     }
-    let Ok(r) = mm::map_phys(rsdp_phys, 36, MapFlags::READ) else { return info };
+    let Ok(r) = mm::map_phys(rsdp_phys, 36, MapFlags::READ) else {
+        none("the RSDP cannot be mapped");
+        return info;
+    };
     if unsafe { core::slice::from_raw_parts(r, 8) } != b"RSD PTR " {
+        none("bad RSDP signature");
         return info;
     }
     info.revision = read::<u8>(r, 15);
@@ -198,11 +210,19 @@ pub fn init() -> Info {
     } else {
         (read::<u32>(r, 16) as u64, 4)
     };
-    let Some((sdt, len)) = map_table(root) else { return info };
+    let Some((sdt, len)) = map_table(root) else {
+        none("the root table cannot be read");
+        return info;
+    };
     let n = (len - 36) / entry_size;
+    info.tables_seen = n;
+    let (mut unreadable, mut rejected) = (0u64, 0u64);
     for i in 0..n {
         let phys = if entry_size == 8 { read::<u64>(sdt, 36 + i * 8) } else { read::<u32>(sdt, 36 + i * 4) as u64 };
-        let Some((t, tlen)) = map_table(phys) else { continue };
+        let Some((t, tlen)) = map_table(phys) else {
+            unreadable += 1;
+            continue;
+        };
         let sig: [u8; 4] = read(t, 0);
         if info.table_count < MAX_TABLES {
             info.tables[info.table_count] = sig;
@@ -213,11 +233,16 @@ pub fn init() -> Info {
         }
         if &sig == b"APIC" {
             parse_madt(t, tlen, &mut info);
-        } else if matches!(&sig, b"FACP" | b"HPET" | b"MCFG") && tlen <= 4096 {
+        } else if matches!(&sig, b"FACP" | b"HPET" | b"MCFG") {
+            if tlen > 4096 {
+                rejected += 1;
+                continue;
+            }
             // SAFETY: map_table mapped the full SDT, and this slice is used
             // only while parsing it into owned scalar descriptors.
             let table = unsafe { core::slice::from_raw_parts(t, tlen) };
             if table.iter().copied().fold(0u8, u8::wrapping_add) != 0 {
+                rejected += 1;
                 continue;
             }
             match &sig {
@@ -240,6 +265,12 @@ pub fn init() -> Info {
             }
         }
     }
+    let seen = n as u64;
+    crate::skipped::note("ACPI tables", seen, seen - unreadable, "cannot be mapped");
+    crate::skipped::note("ACPI table names", seen - unreadable, info.table_count as u64, "limit 64");
+    crate::skipped::note("ACPI FACP/HPET/MCFG", 3, 3u64.saturating_sub(rejected), "bad checksum or over 4096 bytes");
+    let aml = (info.aml_count + info.aml_dropped) as u64;
+    crate::skipped::note("ACPI AML tables", aml, info.aml_count as u64, "limit 48");
     *INFO.lock() = info;
     info
 }
@@ -395,6 +426,7 @@ fn hpet_base(table: &[u8]) -> Option<u64> {
 
 fn parse_madt(t: *const u8, len: usize, info: &mut Info) {
     let mut off = 44;
+    let (mut ioapics, mut overrides) = (0u64, 0u64);
     while off + 2 <= len {
         let kind = read::<u8>(t, off);
         let elen = read::<u8>(t, off + 1) as usize;
@@ -408,7 +440,14 @@ fn parse_madt(t: *const u8, len: usize, info: &mut Info) {
                     info.cpus += 1;
                 }
             }
+            // Processor (Local x2APIC): firmware lists each CPU as type 0 or type 9.
+            9 if elen >= 16 => {
+                if read::<u32>(t, off + 8) & 1 != 0 {
+                    info.cpus += 1;
+                }
+            }
             1 if elen >= 12 => {
+                ioapics += 1;
                 let ioapic = (read::<u32>(t, off + 4) as u64, read::<u32>(t, off + 8));
                 if info.ioapic_addr == 0 {
                     (info.ioapic_addr, info.ioapic_gsi_base) = ioapic;
@@ -418,15 +457,20 @@ fn parse_madt(t: *const u8, len: usize, info: &mut Info) {
                     info.ioapic_count += 1;
                 }
             }
-            2 if elen >= 10 && info.override_count < MAX_OVERRIDES => {
-                info.overrides[info.override_count] =
-                    Override { irq: read(t, off + 3), gsi: read(t, off + 4), flags: read(t, off + 8) };
-                info.override_count += 1;
+            2 if elen >= 10 => {
+                overrides += 1;
+                if info.override_count < MAX_OVERRIDES {
+                    info.overrides[info.override_count] =
+                        Override { irq: read(t, off + 3), gsi: read(t, off + 4), flags: read(t, off + 8) };
+                    info.override_count += 1;
+                }
             }
             _ => {}
         }
         off += elen;
     }
+    crate::skipped::note("I/O APICs", ioapics, info.ioapic_count as u64, "limit 4");
+    crate::skipped::note("ISA interrupt overrides", overrides, info.override_count as u64, "limit 16");
 }
 
 pub fn info() -> Info {
@@ -486,17 +530,21 @@ pub fn snapshot_aml() {
         if mapped != len as usize || table.iter().copied().fold(0u8, u8::wrapping_add) != 0 {
             continue;
         }
-        let Some(sum) = total.checked_add(mapped).filter(|&n| n <= AML_SNAPSHOT_MAX) else { break };
+        let Some(sum) = total.checked_add(mapped).filter(|&n| n <= AML_SNAPSHOT_MAX) else { continue };
         total = sum;
         tables[count] = (t, mapped);
         count += 1;
     }
+    crate::skipped::note("ACPI AML for acpi-server", info.aml_count as u64, count as u64, "bad checksum or over 4 MiB in all");
     if total == 0 {
         return;
     }
     let pages = total.div_ceil(PAGE_SIZE as usize) as u64;
     let charge = Arc::new(AtomicU64::new(0));
-    let Ok(object) = MemObject::create(pages, &charge, 0, pages) else { return };
+    let Ok(object) = MemObject::create(pages, &charge, 0, pages) else {
+        crate::skipped::note("ACPI AML for acpi-server", count as u64, 0, "out of memory");
+        return;
+    };
     let mut offset = 0usize;
     for &(t, len) in &tables[..count] {
         // SAFETY: as above; the tables are read once, into the object's zeroed frames.
