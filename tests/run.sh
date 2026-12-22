@@ -146,6 +146,7 @@ boot-diag-nops2          uefi max     2 boot_diag_nops2 release
 usb-keyboard-boot        uefi max     2 usb_keyboard_boot release
 usb-keyboard-shell       uefi max     2 usb_keyboard_shell release
 usb-hub-shell            uefi max     2 usb_keyboard_shell release
+usb-hardware-log         uefi max     2 usb_hardware_log release
 hwtest-usb-log           uefi max     2 hwtest          selftest
 hwtest-skipped-acpi      uefi max     2 hwtest          selftest
 release-boot-qemu64      bios qemu64  1 boot            release
@@ -226,6 +227,7 @@ make_iso() {
         boot_diag_nosmp) cmdline="test=boot boottrace nosmp" ;;
         boot_diag_no_i8042) cmdline="test=boot boottrace" ;;
         boot_diag_nops2) cmdline="test=boot boottrace nops2" ;;
+        usb_hardware_log) cmdline="test=usb_keyboard_shell hwlog" ;;
         install_virtio|install_ahci|install_cancel|install_plain) cmdline="test=$value install" ;;
     esac
     [ "$kernel" = selftest ] && root=$ISO_ROOT_SELFTEST
@@ -294,7 +296,7 @@ run_case_once() {
     [ "$kernel" = selftest ] && elf=$KERNEL_SELFTEST
     local fwflag=() accelerator=() devices=() machine=q35 memory=512M
     if [[ "$name" = boot-diag-no-i8042 || "$name" = selftest-no-i8042 || "$name" = usb-keyboard-shell ||
-        "$name" = usb-hub-shell ]]; then
+        "$name" = @(usb-hub-shell|usb-hardware-log) ]]; then
         machine=q35,i8042=off
     elif [[ "$name" = high-memory ]]; then
         machine=q35,max-ram-below-4g=2G
@@ -313,7 +315,7 @@ run_case_once() {
         devices=(-device pcie-root-port,id=pci-test-port
             -device nec-usb-xhci,bus=pci-test-port,id=xhci,msi=on
             -device usb-kbd,bus=xhci.0)
-    elif [[ "$name" = usb-keyboard-shell ]]; then
+    elif [[ "$name" = @(usb-keyboard-shell|usb-hardware-log) ]]; then
         # No PS/2 at all: every key must come through the USB driver.
         devices=(-device pcie-root-port,id=pci-test-port
             -device nec-usb-xhci,bus=pci-test-port,id=xhci,msi=on
@@ -639,7 +641,7 @@ run_case_once() {
         events_pid=$!
     fi
     if [[ "$name" = xhci-driver || "$name" = usb-keyboard-boot || "$name" = usb-keyboard-shell ||
-        "$name" = usb-hub-shell ]]; then
+        "$name" = @(usb-hub-shell|usb-hardware-log) ]]; then
         timeout "$TIMEOUT" python3 -I tests/xhci_input.py "$OUT/$name.mon" "$OUT/$name.log" "$name" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
@@ -1109,7 +1111,20 @@ sys.exit(0 if ok else 1)
             verdict="FAIL (the installer reached the disk outside the install boot)"
         fi
     fi
-    if [[ "$name" = usb-keyboard-shell && "$verdict" = OK ]]; then
+    if [[ "$name" = usb-hardware-log && "$verdict" = OK ]]; then
+        # `hwlog` on the boot line shows each step on the screen, and nothing that was typed.
+        local step
+        for step in 'kernel: PCI [0-9a-f:.]+: made ready for a driver in [0-9]+ us' \
+            'xhci-driver: map BAR0 offset 0x0 length 0x1000: ok' \
+            'xhci-driver: interrupt: ok' \
+            'xhci-driver: root port [0-9]+: PORTSC=0x[0-9a-f]+ recovery -> ready' \
+            'xhci-driver: command Enable Slot: slot=0 endpoint=0' \
+            'xhci-driver: slot [1-9][0-9]* control: type=0x80 request=0x06 .*'; do
+            grep -aqE "^hw [0-9.]+ $step[[:space:]]*\$" "$OUT/$name.log" ||
+                { verdict="FAIL (not in the hardware log: $step)"; break; }
+        done
+    fi
+    if [[ "$name" = @(usb-keyboard-shell|usb-hardware-log) && "$verdict" = OK ]]; then
         if [[ "$input_rc" != 0 ]] ||
             ! grep -aqE '^TEST: usb_keyboard_shell pass typed=torenAk+ok held=[0-9]+[[:space:]]*$' "$OUT/$name.log" ||
             ! grep -aqE '^TEST: usb_pointer pass x=[1-9][0-9]* y=[1-9][0-9]* pressed=true released=true[[:space:]]*$' "$OUT/$name.log" ||
@@ -1485,9 +1500,9 @@ while read -r name _; do
                 echo "      -- What each program printed --"
                 sed 's/^/      /' "$OUT/$name.input"
                 ;;
-            xhci-driver*|usb-keyboard-boot|usb-keyboard-shell|usb-hub-shell|hwtest-*)
+            xhci-driver*|usb-keyboard-boot|usb-keyboard-shell|usb-hub-shell|usb-hardware-log|hwtest-*)
                 echo "      -- xHCI driver serial output --"
-                grep -aE '^(xhci-driver:|USB probe:|Log |Process |part-server:|fsread:)' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
+                grep -aE '^(hw |xhci-driver:|USB probe:|Log |Process |part-server:|fsread:)' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
                 if [ -s "$OUT/$name.input" ]; then
                     echo "      -- xHCI input fixture --"
                     sed 's/^/      /' "$OUT/$name.input"

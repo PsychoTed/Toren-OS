@@ -132,6 +132,12 @@ pub struct Function {
     note: Option<DriverNote>,
 }
 
+impl Function {
+    fn address(&self) -> (u16, u8, u8, u8) {
+        (self.segment, self.bus, self.device, self.function)
+    }
+}
+
 /// What happened when the kernel last tried to start a driver on a
 /// function. `hwinfo` shows it next to the live state, so a hardware
 /// report says why a controller has no running driver.
@@ -1797,6 +1803,14 @@ impl Device {
         self.index as u64 + 1
     }
 
+    /// A line about this device in the hardware log.
+    pub fn log_step(&self, what: core::fmt::Arguments) {
+        if crate::syslog::hardware_on() {
+            let address = FUNCTIONS.lock()[self.index].address();
+            hardware_step(address, what);
+        }
+    }
+
     pub fn bind(&self, pid: u64) {
         FUNCTIONS.lock()[self.index].owner = pid;
     }
@@ -2592,11 +2606,23 @@ pub fn note_driver(address: (u16, u8, u8, u8), note: DriverNote) {
     }
 }
 
+/// A line about one function in the hardware log. Not under the registry's lock.
+#[inline(never)]
+fn hardware_step((segment, bus, device, function): (u16, u8, u8, u8), what: core::fmt::Arguments) {
+    crate::hwlog!("PCI {segment:04x}:{bus:02x}:{device:02x}.{function}: {what}");
+}
+
 /// Mint a supervisor-owned root. Drivers only receive a derived grant.
 pub fn assign(
     address: (u16, u8, u8, u8),
 ) -> Result<(TryArc<Device>, &'static Table, u32), ClaimError> {
+    let start = super::monotonic_ns();
     let result = assign_root(address);
+    let us = super::monotonic_ns().saturating_sub(start) / 1000;
+    match &result {
+        Ok(_) => hardware_step(address, format_args!("made ready for a driver in {us} us")),
+        Err(error) => hardware_step(address, format_args!("not ready for a driver after {us} us: {error:?}")),
+    }
     match &result {
         // A second request for a function in use says nothing about its driver.
         Err(ClaimError::Busy) => {}
@@ -2823,6 +2849,10 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
         };
         // Even if halting failed, attempt to block new bus-master requests.
         let master_off = disable_bus_master(function.config, access).is_ok();
+        hardware_step(
+            function.address(),
+            format_args!("{class:?} taken back: halted={halted} bus_master_off={master_off} irq_off={irq_off}"),
+        );
         let quarantine = if !halted || !master_off || !irq_off {
             crate::println!(
                 "PCI: {:04x}:{:02x}:{:02x}.{} {:?} quarantined: halted={} bus_master_off={} irq_off={}",
@@ -2848,7 +2878,10 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
                             None
                         };
                         let quarantine = if quarantine.is_none() && reset_needed {
-                            match reset_device_dma(class, &function, status.map(|(reg, _)| reg)) {
+                            let reset = reset_device_dma(class, &function, status.map(|(reg, _)| reg));
+                            let done = if reset.is_ok() { "ok" } else { "failed, its DMA memory is kept" };
+                            hardware_step(function.address(), format_args!("reset {done}"));
+                            match reset {
                                 Ok(reset) => {
                                     super::pci_dma::reclaim(reset);
                                     None

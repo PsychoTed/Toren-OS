@@ -43,7 +43,9 @@ mod target {
     use core::fmt::{self, Write};
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering, fence};
     use libtoren::startup::Startup;
-    use libtoren::{Deadline, Endpoint, Handle, Notification, clock_get, debug_write, yield_now};
+    use libtoren::{
+        Deadline, Endpoint, Handle, Notification, clock_get, debug_write, hwlog, yield_now,
+    };
 
     libtoren::entry!(run);
 
@@ -118,6 +120,9 @@ mod target {
         }
     }
 
+    /// A read or write that takes this long gets a line in the hardware log.
+    const SLOW_US: u64 = 100_000;
+
     fn now() -> Result<u64, &'static str> {
         clock_get().map_err(|_| "clock")
     }
@@ -173,9 +178,36 @@ mod target {
             status
         }
 
+        /// [`Disk::issue`], and the hardware log's line about it. Reads and writes are far too
+        /// many for the log, so of those only the slow and the failed ones get a line.
+        fn command(
+            &mut self,
+            ata: u8,
+            lba: u64,
+            count: u16,
+            bytes: u64,
+            write: bool,
+        ) -> Result<(), &'static str> {
+            let start = now()?;
+            libtoren::hwlog::refresh(start);
+            let result = self.issue(ata, lba, count, bytes, write);
+            if hwlog::is_on() {
+                let us = now()?.saturating_sub(start) / 1000;
+                let data = matches!(ata, l::ATA_READ_DMA_EXT | l::ATA_WRITE_DMA_EXT);
+                if !data || us >= SLOW_US || result.is_err() {
+                    hwlog!(
+                        "port {}: command {ata:#04x} lba={lba} count={count} took {us} us: {}",
+                        self.port_bit.trailing_zeros(),
+                        result.err().unwrap_or("ok")
+                    );
+                }
+            }
+            result
+        }
+
         /// Issue one command on slot 0 and wait for it. `bytes` of the bounce
         /// buffer are transferred (0: no data).
-        fn command(
+        fn issue(
             &mut self,
             ata: u8,
             lba: u64,
@@ -450,6 +482,7 @@ mod target {
     }
 
     fn run(start: Startup<'_>) -> u32 {
+        libtoren::hwlog::refresh(0);
         match start
             .capability("pci-device")
             .ok_or(Failure::Error("missing PCI capability"))
@@ -530,6 +563,7 @@ mod target {
         if class != 0x01_06_01 {
             return Err("expected an AHCI controller".into());
         }
+        hwlog!("start: mode {args}");
         let bar5 = libtoren::pci_config_read(device, 0x24).map_err(|_| "PCI BAR5")?;
         let (offset, len) = l::abar_window(bar5);
         // SAFETY: this process reserves the window for the ABAR.
@@ -549,6 +583,7 @@ mod target {
         }
         abar.write(l::GHC, l::GHC_AE);
         let pi = abar.read(l::PI);
+        hwlog!("CAP={cap:#010x} PI={pi:#010x}");
         // Bus mastering is off while DMA is allocated.
         // SAFETY: this range is reserved for DMA and published only below.
         let dma = unsafe {
@@ -691,6 +726,12 @@ mod target {
         for port in ports().filter(|port| started & (1 << port) != 0) {
             let base = l::port_base(port);
             let ssts = abar.read(base + l::P_SSTS);
+            hwlog!(
+                "port {port}: PxSSTS={ssts:#x} PxTFD={:#x} PxSIG={:#010x} PxSERR={:#010x}",
+                abar.read(base + l::P_TFD),
+                abar.read(base + l::P_SIG),
+                abar.read(base + l::P_SERR)
+            );
             if ssts & 0xf != 3 {
                 continue;
             }

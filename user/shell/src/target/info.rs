@@ -852,15 +852,25 @@ impl Shell {
     pub fn log(&mut self, args: &str) {
         let (json, args) = json_flag(args);
         let mut words = args.split_whitespace();
-        let last = match (words.next(), words.next(), words.next()) {
-            (None, ..) => return self.events(json),
-            (Some("system"), None, _) => Some(LOG_LINES),
-            (Some("system"), Some("all"), None) => Some(u64::MAX),
-            (Some("system"), Some(n), None) => n.parse().ok().filter(|&n| n != 0),
-            _ => None,
+        let (log, rest) = (words.next(), words.next());
+        let kind = match log {
+            _ if words.next().is_some() => None,
+            None => return self.events(json),
+            Some("system") => Some(kind::SYSTEM_LOG),
+            Some("hw") => match rest {
+                Some("on") => return self.turn_hardware_log(json, true),
+                Some("off") => return self.turn_hardware_log(json, false),
+                _ => Some(kind::HARDWARE_LOG),
+            },
+            Some(_) => None,
         };
-        match last {
-            Some(last) => self.system_log(json, last),
+        let last = match rest {
+            None => Some(LOG_LINES),
+            Some("all") => Some(u64::MAX),
+            Some(n) => n.parse().ok().filter(|&n| n != 0),
+        };
+        match kind.zip(last) {
+            Some((kind, last)) => self.log_lines(json, kind, last),
             None if json => self.json(|j| {
                 j.begin_obj()
                     .field_bool("ok", false)
@@ -869,26 +879,62 @@ impl Shell {
             }),
             None => out!(
                 self,
-                "{} log [system [<{}>|all]] [--json]\n",
+                "{} log [system|hw [<{}>|all]] [--json], log hw on|off\n",
                 self.t(Msg::Usage),
                 self.t(Msg::ArgLines)
             ),
         }
     }
 
-    /// The `last` lines of the system log (`sys_info` kind 14, ADR-0046).
-    fn system_log(&mut self, json: bool, last: u64) {
+    fn turn_hardware_log(&mut self, json: bool, on: bool) {
+        let result = self
+            .system_info
+            .ok_or(libtoren::Error::CapDenied)
+            .and_then(|system| libtoren::hwlog::turn(system, on));
+        if json {
+            self.json(|j| {
+                j.begin_obj().field_bool("ok", result.is_ok());
+                match result {
+                    Ok(()) => j.field_bool("on", on),
+                    Err(e) => j.field_str(
+                        "error",
+                        if e == libtoren::Error::NoMemory {
+                            "no_memory"
+                        } else {
+                            "denied"
+                        },
+                    ),
+                }
+                .end_obj();
+            });
+            return;
+        }
+        match result {
+            Ok(()) if on => out!(self, "{}\n", self.t(Msg::HwLogOn)),
+            Ok(()) => out!(self, "{}\n", self.t(Msg::HwLogOff)),
+            Err(e) => out!(self, "{RED}{}: {e:?}{NORMAL}\n", self.t(Msg::HwLogFailed)),
+        }
+    }
+
+    /// The `last` lines of the system or the hardware log (`sys_info` kinds 14 and 15, ADR-0046).
+    fn log_lines(&mut self, json: bool, kind: u64, last: u64) {
         // Past the end: only the totals.
         let mut totals = None;
-        self.info(kind::SYSTEM_LOG, u64::MAX, |_, mut records, _| {
-            totals = records.find(|r| r.tag == 1).map(|r| (r.u64(0), r.u64(8)));
+        self.info(kind, u64::MAX, |_, mut records, _| {
+            totals = records
+                .find(|r| r.tag == 1)
+                .map(|r| (r.u64(0), r.u64(8), r.u64(16) != 0));
         });
-        let Some((total, dropped)) = totals else {
+        let Some((total, dropped, on)) = totals else {
             return;
         };
+        if total == 0 && !on && !json {
+            out!(self, "{}\n", self.t(Msg::HwLogEmpty));
+            return;
+        }
         let mut next = total.saturating_sub(last) + 1;
         if json {
-            self.info(kind::SYSTEM_LOG, next, |s, records, cut| {
+            self.info(kind, next, |s, records, cut| {
                 s.json(|j| {
                     j.begin_obj().key("lines").begin_arr();
                     for r in records.filter(|r| r.tag == 2) {
@@ -903,6 +949,7 @@ impl Shell {
                     j.end_arr()
                         .field_u64("total", total)
                         .field_u64("dropped", dropped)
+                        .field_bool("on", on)
                         .field_bool("cut", cut)
                         .end_obj();
                 });
@@ -914,7 +961,7 @@ impl Shell {
         loop {
             let from = next;
             let mut more = false;
-            self.info(kind::SYSTEM_LOG, next, |s, records, cut| {
+            self.info(kind, next, |s, records, cut| {
                 for r in records.filter(|r| r.tag == 2 && r.u64(0) <= total) {
                     let ms = r.u64(8);
                     let (pid, source) = (r.u32(16), r.str(24, 24));
@@ -945,6 +992,9 @@ impl Shell {
             );
         }
         out!(self, "\n");
+        if kind == kind::HARDWARE_LOG && !on {
+            out!(self, "{YELLOW}{}{NORMAL}\n", self.t(Msg::HwLogOff));
+        }
     }
 
     fn events(&mut self, json: bool) {
