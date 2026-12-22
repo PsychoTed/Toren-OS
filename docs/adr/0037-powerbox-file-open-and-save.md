@@ -313,6 +313,20 @@ granted objects and returns `PermissionDenied` elsewhere.
      with it).
 5. **Toolkit**: the commands and `FileHandle`; then Notepad as the first user.
 
+   *Amended in step 5 (toolkit part, 2026-12-22):* open and save, one file each. Differences from
+   section 7:
+   - The commands are `Task::OpenFile` and `Task::SaveFile`, and the answer comes through
+     `App::file_picked`, like `App::data_ready`. `Task` carries no message type today; when ADR-0041
+     changes `Task`, this can become a constructor argument.
+   - The handle is `PickedFile { read(max), replace }`. Apps must state how much they read, so a huge
+     file cannot fill the heap. It wraps a `FileAccess` trait: `toren-app` implements it with
+     `toren-fs`, and an app's host tests with a fake. The toolkit has its own `FileError` because it
+     does not depend on any Toren crate that makes system calls.
+   - Nothing reaches the app before the pick ended with `Done` and exactly one file. On any other
+     ending, a folder, a second file or a lost compositor, the capability is closed.
+   - Reads and writes block the window, as `toren_app::data` does, until `Task::perform` exists.
+   - Not yet: `open_folder`, `recent_files`, several files, `keep()`.
+
 ## Alternatives considered
 
 - **The compositor draws the dialog itself.** One process fewer and the trusted marker is trivially

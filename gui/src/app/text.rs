@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use toren_i18n::{Localizer, MsgId, Value};
 
 /// An argument of a message.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Arg {
     Str(String),
     Int(i64),
@@ -26,7 +26,7 @@ impl From<String> for Arg {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Kind {
     Id(MsgId, Vec<(&'static str, Arg)>),
     Data(String),
@@ -34,7 +34,7 @@ enum Kind {
 }
 
 /// The text of a widget.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Text(Kind);
 
 impl Text {
