@@ -292,12 +292,34 @@ impl Display {
             // Publish only the finished rectangle. Scanout can see old or new
             // pixels during the copy, but never an intermediate wallpaper layer.
             if self.bytes_per_pixel == 4 && to.is_multiple_of(4) {
-                for offset in (0..bytes).step_by(4) {
+                // Eight bytes a store once the screen side is aligned.
+                let head = if to.is_multiple_of(8) {
+                    0
+                } else {
+                    4.min(bytes)
+                };
+                let wide = (bytes - head) / 8 * 8;
+                let pixel = |offset: usize| {
                     // SAFETY: Both spans contain these aligned pixels.
                     unsafe {
                         let pixel = core::ptr::without_provenance::<u32>(from + offset).read();
                         core::ptr::without_provenance_mut::<u32>(to + offset).write_volatile(pixel);
                     }
+                };
+                if head != 0 {
+                    pixel(0);
+                }
+                for offset in (head..head + wide).step_by(8) {
+                    // SAFETY: Both spans contain these pixel pairs, and the
+                    // destination is aligned to eight bytes.
+                    unsafe {
+                        let pair =
+                            core::ptr::without_provenance::<u64>(from + offset).read_unaligned();
+                        core::ptr::without_provenance_mut::<u64>(to + offset).write_volatile(pair);
+                    }
+                }
+                if head + wide < bytes {
+                    pixel(head + wide);
                 }
             } else {
                 for offset in 0..bytes {

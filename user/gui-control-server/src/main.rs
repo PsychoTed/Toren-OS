@@ -78,6 +78,8 @@ mod cursor;
 #[cfg(any(target_os = "none", test))]
 mod dialog_guard;
 
+#[cfg(any(all(target_os = "none", feature = "test-latency"), test))]
+mod latency;
 #[cfg(target_os = "none")]
 mod launch_worker;
 #[cfg(target_os = "none")]
@@ -168,26 +170,7 @@ mod target {
         // SAFETY: sole compositor entry owns the IPC connection slots.
         let connections = &raw mut CONNECTIONS;
         let connections = unsafe { &mut *connections };
-        let input = if let Some(handle) = start.capability("gui-control") {
-            connections[0] = Some(Connection::new(OwnedHandle::from_received(handle), 0)?);
-            None
-        } else {
-            for (index, name) in [
-                "client1", "client2", "client3", "client4", "client5", "client6", "client7",
-                "client8",
-            ]
-            .iter()
-            .enumerate()
-            {
-                if let Some(handle) = start.capability(name) {
-                    connections[index] = Some(Connection::new(
-                        OwnedHandle::from_received(handle),
-                        index as u64,
-                    )?);
-                }
-            }
-            Some(start.capability("input").ok_or(SessionError::Input)?)
-        };
+        let input = connect_clients(&start, connections)?;
         let power = start.capability("power");
         let launcher = if start.args() == "--managed" && connections.iter().all(Option::is_none) {
             start.capability("session-launcher").map(Endpoint)
@@ -224,92 +207,7 @@ mod target {
         }
         let managed = if start.args() == "--managed" {
             let display = display.as_ref().ok_or(Error::InvalidArgument)?;
-            // The scale comes first: every layout below is logical.
-            super::scale::set(super::theme::initial_scale(
-                start.capability("settings"),
-                display,
-            ));
-            // The slots connected above get buffers at this scale.
-            for connection in connections.iter_mut().flatten() {
-                connection
-                    .client
-                    .rescale(super::scale::buffer(WIDTH), super::scale::buffer(HEIGHT));
-            }
-            display.prepare_composition()?;
-            let output = display.output();
-            let count = if launcher.is_some() {
-                2 // Slot zero and the app button each occupy one panel entry.
-            } else {
-                connections.iter().rposition(Option::is_some).unwrap_or(0) + 1
-            };
-            let mut layout =
-                Placement::with_extent(output.width, output.height, count, Point(WIDTH, HEIGHT))
-                    .ok_or(Error::InvalidArgument)?;
-            if launcher.is_some() {
-                // A launched app without a size wish (the terminal) opens at
-                // the ADR-0033 default size, in whole terminal cells of 8 x
-                // 16 logical pixels, and may grow to the whole work area;
-                // maximize and full screen fill the screen. The terminal
-                // sizes its buffer to the window.
-                let limits = layout.fit(SizeSpec::DEFAULT);
-                let cells = |length: u32, min: u32, max: u32, cell: u32| {
-                    min + (length.clamp(min, max) - min) / cell * cell
-                };
-                #[cfg(not(feature = "test-glass"))]
-                let Point(width, height) = limits.extent;
-                #[cfg(feature = "test-glass")]
-                let (width, height) = (3200, 1760);
-                layout.resizable_default(
-                    Point(
-                        cells(width, WIDTH, limits.max.0, 8),
-                        cells(height, HEIGHT, limits.max.1, 16),
-                    ),
-                    Point(WIDTH, HEIGHT),
-                    limits.max,
-                );
-            }
-            let mut desktop = super::desktop::Desktop::new(
-                display,
-                start.capability("wallpaper-pixels"),
-                launcher.is_some(),
-            )?;
-            desktop.load_settings(start.capability("settings-desktop"));
-            let autohide = desktop.autohide() == AutoHideMode::Maximized;
-            layout.set_autohide(autohide);
-            // SAFETY: The sole entry invocation owns the desktop state. It
-            // lives off the four-page user stack, like the compositor.
-            let slot = &raw mut MANAGED;
-            let slot = unsafe { &mut *slot };
-            Some(slot.insert(Managed {
-                layout,
-                drawn_pointer: None,
-                desktop,
-                titles: [None; 8],
-                pending_titles: [None; 8],
-                title_after: [0; 8],
-                menu: launcher.map(|_| {
-                    let mut menu = Menu::new(power.is_some());
-                    menu.autohide = autohide;
-                    menu
-                }),
-                focus_next_launch: false,
-                launch: None,
-                launch_app: 0,
-                app_instances: 0,
-                launched: None,
-                watch: super::app_end::Watch::default(),
-                notice: None,
-                trial: None,
-                pointer: super::pointer::Route::default(),
-                guard: super::dialog_guard::DialogGuard::default(),
-                state_requests: [None; 8],
-                indicator_until: None,
-                swallowed: 0,
-                uses_escape: [false; 8],
-                refit: 0,
-                autohide_deadline: None,
-                trusted: 0,
-            }))
+            Some(manage(&start, connections, display, launcher, power)?)
         } else {
             None
         };
@@ -322,6 +220,8 @@ mod target {
             managed,
             store: managed_desktop.then(WindowStore::default),
             launcher: launcher.is_some(),
+            #[cfg(feature = "test-latency")]
+            meter: super::latency::Meter::new(),
         };
         // Only the managed desktop follows the theme; the legacy test
         // compositors keep Toren Night.
@@ -348,6 +248,136 @@ mod target {
         )
     }
 
+    /// Fill the slots of the clients named at startup. Returns the input,
+    /// which the demo with one client has none of.
+    #[inline(never)] // As `manage`.
+    fn connect_clients(
+        start: &Startup<'_>,
+        connections: &mut [Option<Connection>],
+    ) -> Result<Option<Handle>, SessionError> {
+        if let Some(handle) = start.capability("gui-control") {
+            connections[0] = Some(Connection::new(OwnedHandle::from_received(handle), 0)?);
+            Ok(None)
+        } else {
+            for (index, name) in [
+                "client1", "client2", "client3", "client4", "client5", "client6", "client7",
+                "client8",
+            ]
+            .iter()
+            .enumerate()
+            {
+                if let Some(handle) = start.capability(name) {
+                    connections[index] = Some(Connection::new(
+                        OwnedHandle::from_received(handle),
+                        index as u64,
+                    )?);
+                }
+            }
+            let input = start.capability("input").ok_or(SessionError::Input)?;
+            Ok(Some(input))
+        }
+    }
+
+    /// Set up the managed desktop. Not inlined: building its state takes
+    /// kilobytes of the four-page user stack, which the event loop needs
+    /// back.
+    #[inline(never)]
+    fn manage(
+        start: &Startup<'_>,
+        connections: &mut [Option<Connection>],
+        display: &Display,
+        launcher: Option<Endpoint>,
+        power: Option<Handle>,
+    ) -> Result<&'static mut Managed, SessionError> {
+        // The scale comes first: every layout below is logical.
+        super::scale::set(super::theme::initial_scale(
+            start.capability("settings"),
+            display,
+        ));
+        // The slots connected above get buffers at this scale.
+        for connection in connections.iter_mut().flatten() {
+            connection
+                .client
+                .rescale(super::scale::buffer(WIDTH), super::scale::buffer(HEIGHT));
+        }
+        display.prepare_composition()?;
+        let output = display.output();
+        let count = if launcher.is_some() {
+            2 // Slot zero and the app button each occupy one panel entry.
+        } else {
+            connections.iter().rposition(Option::is_some).unwrap_or(0) + 1
+        };
+        let mut layout =
+            Placement::with_extent(output.width, output.height, count, Point(WIDTH, HEIGHT))
+                .ok_or(Error::InvalidArgument)?;
+        if launcher.is_some() {
+            // A launched app without a size wish (the terminal) opens at
+            // the ADR-0033 default size, in whole terminal cells of 8 x
+            // 16 logical pixels, and may grow to the whole work area;
+            // maximize and full screen fill the screen. The terminal
+            // sizes its buffer to the window.
+            let limits = layout.fit(SizeSpec::DEFAULT);
+            let cells = |length: u32, min: u32, max: u32, cell: u32| {
+                min + (length.clamp(min, max) - min) / cell * cell
+            };
+            #[cfg(not(feature = "test-glass"))]
+            let Point(width, height) = limits.extent;
+            #[cfg(feature = "test-glass")]
+            let (width, height) = (3200, 1760);
+            layout.resizable_default(
+                Point(
+                    cells(width, WIDTH, limits.max.0, 8),
+                    cells(height, HEIGHT, limits.max.1, 16),
+                ),
+                Point(WIDTH, HEIGHT),
+                limits.max,
+            );
+        }
+        let mut desktop = super::desktop::Desktop::new(
+            display,
+            start.capability("wallpaper-pixels"),
+            launcher.is_some(),
+        )?;
+        desktop.load_settings(start.capability("settings-desktop"));
+        let autohide = desktop.autohide() == AutoHideMode::Maximized;
+        layout.set_autohide(autohide);
+        // SAFETY: The sole entry invocation owns the desktop state. It
+        // lives off the four-page user stack, like the compositor.
+        let slot = &raw mut MANAGED;
+        let slot = unsafe { &mut *slot };
+        Ok(slot.insert(Managed {
+            layout,
+            drawn_pointer: None,
+            desktop,
+            titles: [None; 8],
+            pending_titles: [None; 8],
+            title_after: [0; 8],
+            menu: launcher.map(|_| {
+                let mut menu = Menu::new(power.is_some());
+                menu.autohide = autohide;
+                menu
+            }),
+            focus_next_launch: false,
+            launch: None,
+            launch_app: 0,
+            app_instances: 0,
+            launched: None,
+            watch: super::app_end::Watch::default(),
+            notice: None,
+            trial: None,
+            pointer: super::pointer::Route::default(),
+            guard: super::dialog_guard::DialogGuard::default(),
+            state_requests: [None; 8],
+            indicator_until: None,
+            swallowed: 0,
+            uses_escape: [false; 8],
+            refit: 0,
+            autohide_deadline: None,
+            trusted: 0,
+        }))
+    }
+
+    #[inline(never)] // As `manage`.
     fn run_desktop(start: Startup<'_>) -> Result<(), SessionError> {
         let input = start.capability("input").ok_or(SessionError::Input)?;
         let screen = start.capability("display").ok_or(Error::InvalidArgument)?;
@@ -611,6 +641,9 @@ mod target {
                 } else {
                     Deadline::Now
                 };
+                if !trusted.get() {
+                    raise_wakes(slots, compositor);
+                }
                 let result = notification.wait(deadline);
                 #[cfg(feature = "test-trace")]
                 if blocking {
@@ -666,6 +699,10 @@ mod target {
                         }
                         match event {
                             Update::KeyChanged(key) => {
+                                #[cfg(feature = "test-latency")]
+                                if key.pressed {
+                                    pixels.meter.pressed(time, clock_get()?);
+                                }
                                 #[cfg(feature = "test-glass")]
                                 if key.scancode == 0x41 && !trusted.get() {
                                     if key.pressed {
@@ -1403,6 +1440,7 @@ mod target {
                             }
                         }
                     }
+                    raise_wakes(slots, compositor);
                 }
                 Ok(if trusted.get() {
                     0
@@ -1435,6 +1473,16 @@ mod target {
         )?;
         let _ = debug_write("gui-control-server: peer closed\n");
         Ok(())
+    }
+
+    /// Wake every app that sleeps on its own notification and has an event
+    /// to read (protocol 14). Raising never blocks.
+    fn raise_wakes(slots: &[Option<Connection>], compositor: &mut Compositor<OwnedHandle>) {
+        for connection in slots.iter().flatten() {
+            compositor.wake(&connection.client, |notification, bits| {
+                Notification(notification.handle()).signal(bits).is_ok()
+            });
+        }
     }
 
     impl Connection {
@@ -1816,6 +1864,17 @@ mod target {
             let _ = token.reply(Message::new(storage)?);
             return Ok(ConnectionStatus::Ready);
         }
+        #[cfg(feature = "test-latency")]
+        if let Some((
+            ClientMessage {
+                event: ClientEvent::Submit { .. },
+                ..
+            },
+            _,
+        )) = decoded
+        {
+            pixels.meter.submitted(clock_get()?);
+        }
         let donated = decoded
             .and_then(|(_, attachment)| attachment)
             .and_then(|_| received[0].take());
@@ -1862,6 +1921,13 @@ mod target {
         let fits = message.bytes().len() <= token.capacity();
         if !fits {
             message.set_len(0)?;
+        }
+        #[cfg(feature = "test-latency")]
+        if matches!(
+            reply.message.event,
+            CompositorEvent::KeyInput { pressed: true, .. }
+        ) {
+            pixels.meter.taken(clock_get()?);
         }
         let sent = token.reply(message);
         finish_reply(
@@ -2176,6 +2242,60 @@ mod target {
             display.fill_rect(x, y, w, h, TRUSTED.surface_raised)?;
             let label = super::i18n::text(label);
             let _ = display.text_in(x + 4, y + 4, w - 8, label, TRUSTED.text);
+        }
+        Ok(())
+    }
+
+    /// Where the typing meter shows: the bottom right, clear of the first
+    /// terminal window.
+    #[cfg(feature = "test-latency")]
+    fn meter_rect(output: Output) -> Rect {
+        let (width, height) = (432, 24 + 16 * (super::latency::STAGES.len() as u32 + 3));
+        Rect(
+            output.width.saturating_sub(width + 16),
+            output.height.saturating_sub(height + 64),
+            width.min(output.width),
+            height.min(output.height),
+        )
+    }
+
+    #[cfg(feature = "test-latency")]
+    fn draw_meter(display: &Display, meter: &super::latency::Meter) -> Result<(), Error> {
+        use core::fmt::Write;
+        let Rect(x, y, w, h) = meter_rect(display.output());
+        display.fill_rect(x, y, w, h, TRUSTED.background)?;
+        let screen = display.physical_output();
+        for row in 0..super::latency::STAGES.len() + 3 {
+            let mut line = TextLine {
+                bytes: [0; 64],
+                len: 0,
+            };
+            let _ = match row {
+                0 => write!(
+                    line,
+                    "Typing meter: {}x{} {} %, last {} keys",
+                    screen.width,
+                    screen.height,
+                    super::scale::percent(),
+                    meter.count()
+                ),
+                1 => write!(line, "{:<28}{:>9}{:>9}", "milliseconds", "average", "worst"),
+                2 => Ok(()),
+                _ => {
+                    let (mean, worst) = meter.stage(row - 3);
+                    write!(
+                        line,
+                        "{:<28}{:>6}.{:02}{:>6}.{:02}",
+                        super::latency::STAGES[row - 3],
+                        mean / 1000,
+                        mean % 1000 / 10,
+                        worst / 1000,
+                        worst % 1000 / 10
+                    )
+                }
+            };
+            let y = y + 12 + 16 * row as u32;
+            let _ = display.text_in(x + 12, y, w - 24, line.as_str(), TRUSTED.text_bright);
         }
         Ok(())
     }
@@ -2706,6 +2826,9 @@ mod target {
         store: Option<WindowStore>,
         /// The desktop launches apps from its menu.
         launcher: bool,
+        /// Times each key press until its frame is on the screen.
+        #[cfg(feature = "test-latency")]
+        meter: super::latency::Meter,
     }
 
     /// Width of the trusted marker at the left of a trusted title bar.
@@ -2837,10 +2960,6 @@ mod target {
         }
 
         fn compose_managed(&mut self, damage: Rect) -> Result<(), Error> {
-            let (Some(display), Some(managed)) = (self.displays.first(), self.managed.as_mut())
-            else {
-                return Ok(());
-            };
             // Include the previous frame and shadow even after a style change.
             let Rect(x, y, width, height) = damage;
             let edge = super::window_style::DAMAGE_MARGIN;
@@ -2850,11 +2969,47 @@ mod target {
                 width.saturating_add(x.min(edge) + edge),
                 height.saturating_add(y.min(edge) + edge),
             );
+            self.compose_exactly(damage)
+        }
+
+        /// The topmost window whose own pixels fill all of `damage`: nothing
+        /// below it can show there. A part outside the screen counts as not
+        /// filled, which only costs time.
+        fn covering_window(&self, damage: Rect) -> Option<usize> {
+            let managed = self.managed.as_ref()?;
+            let store = self.store.as_ref()?;
+            managed.layout.order().into_iter().rev().find(|&slot| {
+                let Point(width, height) = managed.layout.extent(slot);
+                let length = super::scale::buffer(width) as usize
+                    * super::scale::buffer(height) as usize
+                    * 4;
+                managed.layout.origin(slot).is_some_and(|Point(x, y)| {
+                    let content = Rect(x, y + managed.layout.title_height(slot), width, height);
+                    damage.intersect(content) == Some(damage)
+                }) && self.visible[slot] == WindowView::Normal
+                    && store.frame(slot).is_some_and(|frame| frame.len() >= length)
+            })
+        }
+
+        /// Compose `damage` and nothing around it: enough when only pixels
+        /// inside a window changed.
+        fn compose_exactly(&mut self, damage: Rect) -> Result<(), Error> {
+            let covering = self.covering_window(damage);
+            let (Some(display), Some(managed)) = (self.displays.first(), self.managed.as_mut())
+            else {
+                return Ok(());
+            };
             display.compose_clipped(damage, || {
                 super::theme::begin_frame();
                 managed.desktop.refresh_glass();
-                managed.desktop.paint_background(display)?;
-                for slot in managed.layout.order() {
+                if covering.is_none() {
+                    managed.desktop.paint_background(display)?;
+                }
+                let order = managed.layout.order();
+                let lowest = covering
+                    .and_then(|slot| order.iter().position(|&s| s == slot))
+                    .unwrap_or(0);
+                for &slot in &order[lowest..] {
                     let Point(width, height) = managed.layout.extent(slot);
                     let title = managed.titles[slot]
                         .as_ref()
@@ -3107,11 +3262,34 @@ mod target {
                 if let Some(panel) = managed.trial.as_ref() {
                     draw_trial(display, panel)?;
                 }
+                #[cfg(feature = "test-latency")]
+                draw_meter(display, &self.meter)?;
                 let (Point(x, y), shape) = managed.pointer();
                 let colours = palette();
                 display.pointer(x, y, shape, colours.background, colours.text_bright);
                 Ok(())
             })
+        }
+
+        /// The meter's table after each key, and one line on the serial port.
+        #[cfg(feature = "test-latency")]
+        fn show_meter(&mut self) -> Result<(), Error> {
+            use core::fmt::Write;
+            let mut line = TextLine {
+                bytes: [0; 64],
+                len: 0,
+            };
+            let _ = write!(line, "gui-latency: {}", self.meter.count());
+            for stage in 0..super::latency::STAGES.len() {
+                let _ = write!(line, " {}", self.meter.stage(stage).0);
+            }
+            let _ = writeln!(line);
+            let _ = debug_write(line.as_str());
+            if let Some(display) = self.displays.first() {
+                let rect = meter_rect(display.output());
+                self.repaint_managed(rect)?;
+            }
+            Ok(())
         }
 
         fn repaint_title(&mut self, slot: usize) -> Result<(), Error> {
@@ -3404,11 +3582,20 @@ mod target {
             Ok(true)
         }
 
+        fn validate_wake(&self, notification: &OwnedHandle) -> bool {
+            // Kind 2: a notification (docs/ABI.md, `cap_info`).
+            notification
+                .handle()
+                .info()
+                .is_ok_and(|info| info.kind == 2 && info.rights == rights::SEND)
+        }
+
         fn copy_and_check(
             &mut self,
             memory: &OwnedHandle,
             frame: u64,
             area: Damage,
+            damage: Damage,
         ) -> Result<CopyResult, Error> {
             let length = byte_length(area);
             let pixels = match map_read_only(memory.handle(), length) {
@@ -3419,7 +3606,10 @@ mod target {
             let valid = if self.displays.is_empty() {
                 pixels.copy_and_check(frame, &mut self.snapshot[..length])
             } else if let Some(store) = self.store.as_mut() {
-                match store.staging(length) {
+                match store.staging(byte_length(damage)) {
+                    Ok(staging) if damage != area => {
+                        pixels.copy_part(area.width as usize * 4, damage, staging)
+                    }
                     Ok(staging) => pixels.copy(staging),
                     Err(_) => {
                         pixels.close()?;
@@ -3430,6 +3620,8 @@ mod target {
                 pixels.copy(&mut self.snapshot[..length])
             };
             pixels.close()?;
+            #[cfg(feature = "test-latency")]
+            self.meter.copied(clock_get()?);
             Ok(if valid {
                 CopyResult::Copied
             } else {
@@ -3437,7 +3629,12 @@ mod target {
             })
         }
 
-        fn present(&mut self, client: u64, area: Damage) -> Result<Option<u64>, Error> {
+        fn present(
+            &mut self,
+            client: u64,
+            area: Damage,
+            damage: Damage,
+        ) -> Result<Option<u64>, Error> {
             let Some(display) = self.displays.first() else {
                 return Ok(None);
             };
@@ -3445,8 +3642,23 @@ mod target {
             if self.visible[slot] == WindowView::Prompt {
                 return Ok(None);
             }
+            #[cfg(feature = "test-latency")]
+            if self.meter.waiting()
+                && damage == area
+                && let Some(store) = self.store.as_ref()
+            {
+                let start = clock_get()?;
+                let same = store.unchanged(slot, byte_length(area));
+                self.meter
+                    .compared(same, clock_get()?.saturating_sub(start));
+            }
             if let Some(store) = self.store.as_mut() {
-                if store.present(slot, byte_length(area)).is_err() {
+                let kept = if damage == area {
+                    store.present(slot, byte_length(area))
+                } else {
+                    store.present_part(slot, area, damage)
+                };
+                if kept.is_err() {
                     let _ = debug_write("gui-control-server: no memory for a window frame\n");
                     return Ok(None);
                 }
@@ -3493,13 +3705,31 @@ mod target {
                     if new || focus {
                         self.repaint_title(slot)?;
                     }
-                    self.repaint_managed(Rect(x, y + bar, area.width, area.height))?;
+                    let part = super::scale::covering(damage).intersect(Rect(
+                        0,
+                        0,
+                        area.width,
+                        area.height,
+                    ));
+                    if new {
+                        // Its frame and shadow appear with it.
+                        self.repaint_managed(Rect(x, y + bar, area.width, area.height))?;
+                    } else if let Some(Rect(left, top, width, height)) = part {
+                        // Only pixels inside the window changed: its frame
+                        // and shadow around them stay as they are.
+                        self.compose_exactly(Rect(x + left, y + bar + top, width, height))?;
+                        self.sync_pointer()?;
+                    }
                 }
                 let now = clock_get()?;
                 if let Some(managed) = self.managed.as_deref_mut()
                     && managed.trusted & (1 << slot) != 0
                 {
                     managed.guard.drawn(slot, now);
+                }
+                #[cfg(feature = "test-latency")]
+                if self.meter.shown(now) {
+                    self.show_meter()?;
                 }
                 return Ok(Some(now));
             }
