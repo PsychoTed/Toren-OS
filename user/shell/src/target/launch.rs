@@ -39,7 +39,7 @@ const RUN_JSON_OUTPUT: usize = 4096;
 const KEYMAPS: [(&str, Msg); 2] = [("se", Msg::KeymapSe), ("us", Msg::KeymapUs)];
 
 /// The boot programs, as the kernel lists them.
-struct Programs {
+pub(super) struct Programs {
     buf: [u8; LIST],
     len: usize,
 }
@@ -54,13 +54,13 @@ impl Programs {
 
     /// The exact name of program `name` (compared without case, like the
     /// kernel shell).
-    fn find(&self, name: &str) -> Option<&str> {
+    pub(super) fn find(&self, name: &str) -> Option<&str> {
         self.iter().find(|p| p.eq_ignore_ascii_case(name))
     }
 }
 
 /// `<program> [arguments]`.
-fn program_and_args(args: &str) -> (&str, &str) {
+pub(super) fn program_and_args(args: &str) -> (&str, &str) {
     match args.split_once(' ') {
         Some((name, rest)) => (name, rest.trim()),
         None => (args, ""),
@@ -83,14 +83,14 @@ fn pci_address(s: &str) -> Option<(u16, u8, u8, u8)> {
 }
 
 impl Shell {
-    fn launcher(&mut self) -> Option<Handle> {
+    pub(super) fn launcher(&mut self) -> Option<Handle> {
         if self.launcher.is_none() {
             out!(self, "{RED}{}{NORMAL}\n", self.t(Msg::NoLauncher));
         }
         self.launcher
     }
 
-    fn programs(&mut self, launcher: Handle) -> Programs {
+    pub(super) fn programs(&mut self, launcher: Handle) -> Programs {
         let mut p = Programs {
             buf: [0; LIST],
             len: 0,
@@ -106,7 +106,7 @@ impl Shell {
         p
     }
 
-    fn list_programs(&mut self, programs: &Programs) {
+    pub(super) fn list_programs(&mut self, programs: &Programs) {
         out!(self, "{DIM}{}:{NORMAL}\n", self.t(Msg::RunPrograms));
         for name in programs.iter() {
             out!(self, "  {name}\n");
@@ -115,7 +115,7 @@ impl Shell {
 
     /// Check every name in `names` against the list; print the first that
     /// is unknown, and the list.
-    fn known(&mut self, programs: &Programs, names: &[&str]) -> bool {
+    pub(super) fn known(&mut self, programs: &Programs, names: &[&str]) -> bool {
         match names.iter().find(|n| programs.find(n).is_none()) {
             Some(n) => {
                 out!(self, "{RED}{}: {n}{NORMAL}\n", self.t(Msg::RunUnknown));

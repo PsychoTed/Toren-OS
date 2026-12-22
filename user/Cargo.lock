@@ -866,6 +866,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2b23ac50abb8261cb38c6e2a7192d3302e0836dac1628f6a93b82b4fad185897"
 
 [[package]]
+name = "linux-image"
+version = "0.1.0"
+
+[[package]]
+name = "linux-raw-sys"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
+
+[[package]]
+name = "linux-runtime"
+version = "0.1.0"
+dependencies = [
+ "libtoren",
+ "linked_list_allocator",
+ "linux-image",
+ "toren-linux",
+]
+
+[[package]]
 name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1212,6 +1232,7 @@ name = "shell"
 version = "0.1.0"
 dependencies = [
  "libtoren",
+ "linux-image",
  "theme-importer",
  "theme-reader",
  "toren-fs",
@@ -1468,6 +1489,13 @@ version = "0.1.0"
 [[package]]
 name = "toren-keymap"
 version = "0.1.0"
+
+[[package]]
+name = "toren-linux"
+version = "0.1.0"
+dependencies = [
+ "linux-raw-sys",
+]
 
 [[package]]
 name = "toren-settings"

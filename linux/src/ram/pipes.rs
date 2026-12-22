@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Pipes in memory, for the test hosts.
+//! Pipes in memory.
 
-use std::collections::{BTreeMap, VecDeque};
-use toren_linux::{
+use crate::{
     Address, Connect, Connection, Counter, CounterState, End, HostError, Listener, ListenerState,
     Peer, Pipe, PipeState, Pipes, Source,
 };
+use alloc::collections::{BTreeMap, VecDeque};
 
 const CAPACITY: usize = 65536;
 /// Writes of up to this many bytes are not split.
@@ -267,7 +267,7 @@ impl Pipes for PipeTable {
         door.open = None;
         door.news += 1;
         door.changes += 1;
-        for lost in std::mem::take(&mut door.waiting) {
+        for lost in core::mem::take(&mut door.waiting) {
             self.release(lost.receive, End::Read);
             self.release(lost.send, End::Write);
         }

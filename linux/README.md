@@ -5,7 +5,7 @@ Answers the system calls of a Linux program, inside the program's own process. D
 [ADR-0042](../docs/adr/0042-linux-personality-library-and-process.md). Milestones and what the kernel
 still needs: [COMPATIBILITY.md](../docs/COMPATIBILITY.md).
 
-Nothing on Toren uses it yet. The tests run real Linux programs through it on an ordinary x86-64
+On Toren, `user/linux-runtime` runs programs with it. The tests here run real Linux programs through it on an ordinary x86-64
 Linux machine:
 
 ```sh

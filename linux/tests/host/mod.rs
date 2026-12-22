@@ -8,9 +8,6 @@
 //! The host itself makes system calls inside the process, to map memory there. It has one page
 //! with a `syscall` instruction for that, outside the program's address space.
 
-mod lock_table;
-mod pipes;
-mod tree;
 mod world;
 
 use std::collections::BTreeMap;
@@ -23,11 +20,11 @@ use std::process::{Child, Command};
 use std::ptr::null_mut;
 use std::sync::mpsc;
 use std::time::Duration;
+pub use toren_linux::ram::Tree;
 use toren_linux::{
     AddressSpace, Clock, Config, ExtendedState, Fault, Host, HostError, LoadError, Outcome,
     Process, Program, Protection, Range, Registers, Source, Spawn, Status, Stream,
 };
-pub use tree::Tree;
 use world::Shared;
 
 /// What the program may use. The end is lower than on Linux, to have a place for the helper page.
@@ -602,7 +599,7 @@ pub fn run(
                 stdout,
                 stderr,
             },
-            take(&mut state.tree),
+            std::mem::replace(&mut state.tree, no_files()),
         ))
     })
 }
@@ -816,4 +813,14 @@ impl Tracee {
         copied.recv().expect("a copy of the program");
         child
     }
+}
+
+/// No files but an empty root.
+pub fn no_files() -> Tree {
+    Tree::new(|| {
+        std::time::UNIX_EPOCH
+            .elapsed()
+            .unwrap_or_default()
+            .as_nanos() as u64
+    })
 }

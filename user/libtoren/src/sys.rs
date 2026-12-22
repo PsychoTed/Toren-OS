@@ -347,6 +347,25 @@ pub unsafe fn thread_set_base(which: u64, value: u64) -> Result<(), Error> {
     invoke(9, [which, value, 0, 0, 0, 0]).map(|_| ())
 }
 
+/// Take write access away from the process's own pages for good.
+///
+/// # Safety
+/// The program must not write to them any more.
+pub unsafe fn mem_read_only(address: u64, length: u64) -> Result<u64, Error> {
+    invoke(48, [address, length, 0, 0, 0, 0])
+}
+
+/// Send every `syscall` instruction outside `code..code + length` to `entry` instead of the kernel,
+/// from now on and in all threads. At `entry` all registers are as at the instruction, except that
+/// `rcx` is the address after it and `r11` the flags, and the direction flag is clear. Only a
+/// process with the Linux personality can ask, once (ABI 0.46).
+///
+/// # Safety
+/// The code at `entry` must keep to this, and be ready for it in every thread.
+pub unsafe fn syscall_redirect(entry: u64, code: u64, length: u64) -> Result<(), Error> {
+    invoke(49, [entry, code, length, 0, 0, 0]).map(|_| ())
+}
+
 /// Map a shared memory object and return the mapped page count.
 ///
 /// # Safety

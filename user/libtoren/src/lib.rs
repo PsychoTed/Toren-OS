@@ -12,7 +12,8 @@ pub use ipc::{Endpoint, Message, Notification, ReplyToken};
 pub use sys::relocate;
 pub use sys::{
     PANIC_EXIT_CODE, PANIC_TEXT_MAX, WINDOW_SPAN, display_info, enter, mem_map, mem_map_object,
-    mem_unmap, panic_exit, panic_text, thread_create, thread_exit, thread_set_base, window,
+    mem_read_only, mem_unmap, panic_exit, panic_text, syscall_redirect, thread_create, thread_exit,
+    thread_set_base, window,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -635,6 +636,24 @@ pub fn process_spawn(
     grants: &[SpawnGrant<'_>],
     args: &str,
 ) -> Result<OwnedHandle, Error> {
+    process_spawn_as(NATIVE, spawner, image, image_len, flags, grants, args)
+}
+
+/// Personality of a process: only Toren's own system calls.
+pub const NATIVE: u32 = 0;
+/// Personality of a process: it may use [`syscall_redirect`] (ABI 0.46).
+pub const LINUX: u32 = 1;
+
+/// [`process_spawn`] with a personality ([`NATIVE`] or [`LINUX`]).
+pub fn process_spawn_as(
+    personality: u32,
+    spawner: Handle,
+    image: Handle,
+    image_len: u64,
+    flags: u32,
+    grants: &[SpawnGrant<'_>],
+    args: &str,
+) -> Result<OwnedHandle, Error> {
     if grants.len() > 16 {
         return Err(Error::InvalidArgument);
     }
@@ -653,6 +672,7 @@ pub fn process_spawn(
     request[0..4].copy_from_slice(&image.raw().to_le_bytes());
     request[4..8].copy_from_slice(&flags.to_le_bytes());
     request[8..16].copy_from_slice(&image_len.to_le_bytes());
+    request[16..20].copy_from_slice(&personality.to_le_bytes());
     request[20..24].copy_from_slice(&(grants.len() as u32).to_le_bytes());
     request[24..32].copy_from_slice(&(table.as_ptr() as u64).to_le_bytes());
     request[32..40].copy_from_slice(&(args.as_ptr() as u64).to_le_bytes());

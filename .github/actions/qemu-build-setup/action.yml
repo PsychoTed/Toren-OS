@@ -21,7 +21,8 @@ runs:
         sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf xorriso gdisk mtools dosfstools exfatprogs
     - name: Rust (per rust-toolchain.toml)
       shell: bash
-      run: rustup show
+      # The musl target is for the Linux test programs of the case `linux-programs`.
+      run: rustup show && rustup target add x86_64-unknown-linux-musl
     # The cache saves pull requests from compiling the third-party crates again. Toren's own
     # crates are always rebuilt: the checkout's files are newer than anything in the cache.
     # Main never reads it (its builds stay from scratch) and alone writes it (test.yml), and

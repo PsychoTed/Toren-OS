@@ -1,0 +1,371 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! What the library needs from the system, with Toren's system calls.
+
+use super::heap::MAP_WRITE;
+use crate::pages::{Pages, State};
+use crate::text::Output;
+use alloc::vec::Vec;
+use core::ops::Range;
+use libtoren::{Deadline, Error, Notification, OwnedHandle, clock_get, debug_write, file_time_ns};
+use toren_linux::ram::{PipeTable, Tree};
+use toren_linux::{
+    Children, Clock, ExtendedState, Host, HostError, Info, Processes, Protection, Registers,
+    Source, Status, Stream, Target,
+};
+
+/// The most that the kernel maps in one call.
+const MAX_MAP: u64 = 16 << 20;
+/// What a process can have (docs/MEMORY.md).
+const MEMORY: u64 = 64 << 20;
+
+pub struct Toren {
+    pages: Pages,
+    /// The program's code, which the kernel mapped when it created the process.
+    code: Vec<Range<u64>>,
+    files: Tree,
+    pipes: PipeTable,
+    alone: Alone,
+    output: [Output; 2],
+    /// Nothing raises it: waiting for it is sleeping.
+    timer: OwnedHandle,
+    /// When the library wants to look again ([`Host::interrupt_at`]).
+    pub deadline: u64,
+}
+
+fn host_error(e: Error) -> HostError {
+    match e {
+        Error::NoMemory => HostError::NoMemory,
+        Error::CapDenied | Error::CapRevoked => HostError::Denied,
+        Error::NotSupported | Error::WxViolation => HostError::NotSupported,
+        Error::InvalidArgument => HostError::Fault,
+        _ => HostError::Io,
+    }
+}
+
+fn pieces(range: Range<u64>) -> impl Iterator<Item = (u64, u64)> {
+    let end = range.end;
+    range
+        .step_by(MAX_MAP as usize)
+        .map(move |at| (at, (end - at).min(MAX_MAP)))
+}
+
+/// Give pages back to the kernel. It skips those that are not mapped.
+fn drop_pages(range: Range<u64>) {
+    for (at, len) in pieces(range) {
+        // SAFETY: the callers pass only pages of the program, which the runtime has no references
+        // to. If the program still uses them that is its own fault.
+        let _ = unsafe { libtoren::mem_unmap(at, len) };
+    }
+}
+
+/// New zeroed pages, all or nothing.
+fn new_pages(range: Range<u64>, flags: u64) -> Result<(), HostError> {
+    for (at, len) in pieces(range.clone()) {
+        // SAFETY: the library gives the program only addresses outside the runtime, and the kernel
+        // refuses pages that are mapped.
+        if let Err(e) = unsafe { libtoren::mem_map(at, len, flags) } {
+            if at > range.start {
+                drop_pages(range.start..at);
+            }
+            return Err(host_error(e));
+        }
+    }
+    Ok(())
+}
+
+impl Toren {
+    pub fn new(code: Vec<Range<u64>>) -> Result<Toren, Error> {
+        Ok(Toren {
+            pages: Pages::default(),
+            code,
+            files: Tree::new(file_time_ns),
+            pipes: PipeTable::default(),
+            alone: Alone,
+            output: Default::default(),
+            timer: Notification::create()?,
+            deadline: u64::MAX,
+        })
+    }
+
+    pub fn sleep(&self, deadline: u64) {
+        let _ = Notification(self.timer.handle()).wait(Deadline::At(deadline));
+    }
+
+    /// Write what is left of the output.
+    pub fn finish(&mut self) {
+        for output in &mut self.output {
+            let _ = debug_write(&output.finish());
+        }
+    }
+}
+
+impl Host for Toren {
+    type Files = Tree;
+    type Pipes = PipeTable;
+    type Processes = Alone;
+
+    fn files(&mut self) -> &mut Tree {
+        &mut self.files
+    }
+
+    fn pipes(&mut self) -> &mut PipeTable {
+        &mut self.pipes
+    }
+
+    fn processes(&mut self) -> &mut Alone {
+        &mut self.alone
+    }
+
+    fn read_memory(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), HostError> {
+        // SAFETY: the library checked that the program can read this, in its own map of the memory,
+        // which only this process's one thread changes. A mistake ends this process only.
+        unsafe { core::ptr::copy(addr as *const u8, buf.as_mut_ptr(), buf.len()) };
+        Ok(())
+    }
+
+    fn write_memory(&mut self, addr: u64, data: &[u8]) -> Result<(), HostError> {
+        // SAFETY: as above, for writing. The runtime's own memory is not in the program's map.
+        unsafe { core::ptr::copy(data.as_ptr(), addr as *mut u8, data.len()) };
+        Ok(())
+    }
+
+    fn map(&mut self, addr: u64, len: u64, prot: Protection) -> Result<(), HostError> {
+        let range = addr..addr + len;
+        let (state, flags) = match prot {
+            Protection::None => (State::Reserved, None),
+            Protection::Read => (State::ReadOnly, Some(0)),
+            Protection::ReadWrite => (State::Writable, Some(MAP_WRITE)),
+            Protection::ReadExecute => return Err(HostError::NotSupported),
+        };
+        if let Some(flags) = flags {
+            new_pages(range.clone(), flags)?;
+        }
+        self.pages.insert(range, state);
+        Ok(())
+    }
+
+    fn map_code(&mut self, addr: u64, len: u64, at: u64, code: &[u8]) -> Result<(), HostError> {
+        let range = addr..addr + len;
+        let index = self.code.iter().position(|c| *c == range);
+        let index = index.ok_or(HostError::NotSupported)?;
+        // SAFETY: the kernel mapped the range from the file that the launcher made, and nothing
+        // changes it. `at` and the code are inside, as the library checked.
+        let mapped = unsafe { core::slice::from_raw_parts(at as *const u8, code.len()) };
+        if mapped != code {
+            return Err(HostError::Fault);
+        }
+        self.code.swap_remove(index);
+        self.pages.insert(range, State::Code);
+        Ok(())
+    }
+
+    fn unmap(&mut self, addr: u64, len: u64) -> Result<(), HostError> {
+        for (range, state) in self.pages.parts(addr..addr + len) {
+            self.pages.remove(range.start);
+            if state != State::Reserved {
+                drop_pages(range);
+            }
+        }
+        Ok(())
+    }
+
+    /// Access that the kernel cannot take away stays, for example with `PROT_NONE` for memory in
+    /// use. Making read-only memory writable again and new code are not possible yet.
+    fn protect(&mut self, addr: u64, len: u64, prot: Protection) -> Result<(), HostError> {
+        let parts = self.pages.parts(addr..addr + len);
+        let possible = |state| match prot {
+            Protection::None | Protection::Read => true,
+            Protection::ReadWrite => matches!(state, State::Reserved | State::Writable),
+            Protection::ReadExecute => state == State::Code,
+        };
+        if !parts.iter().all(|(_, state)| possible(*state)) {
+            return Err(HostError::NotSupported);
+        }
+        for (range, state) in parts {
+            let new = match (state, prot) {
+                (State::Reserved, Protection::ReadWrite) => {
+                    new_pages(range.clone(), MAP_WRITE)?;
+                    State::Writable
+                }
+                (State::Reserved, Protection::Read) => {
+                    new_pages(range.clone(), 0)?;
+                    State::ReadOnly
+                }
+                (State::Writable, Protection::Read) => {
+                    // SAFETY: the program's own pages.
+                    unsafe { libtoren::mem_read_only(range.start, range.end - range.start) }
+                        .map_err(host_error)?;
+                    State::ReadOnly
+                }
+                _ => continue,
+            };
+            self.pages.insert(range, new);
+        }
+        Ok(())
+    }
+
+    fn set_fs_base(&mut self, value: u64) -> Result<(), HostError> {
+        // SAFETY: the runtime does not use FS.
+        unsafe { libtoren::thread_set_base(0, value) }.map_err(host_error)
+    }
+
+    fn extended_state(&mut self) -> Result<ExtendedState, HostError> {
+        let mut area = Area([0; AREA]);
+        // SAFETY: `area` has the size and the alignment that the instruction wants.
+        unsafe { core::arch::asm!("fxsave64 [{}]", in(reg) &raw mut area) };
+        let [parts, ..] = &mut area.0[LEGACY..] else {
+            return Err(HostError::Fault);
+        };
+        *parts = FEATURES as u8;
+        Ok(ExtendedState {
+            features: FEATURES,
+            bytes: area.0.into(),
+        })
+    }
+
+    fn set_extended_state(&mut self, bytes: &[u8]) -> Result<(), HostError> {
+        let mut area = Area([0; AREA]);
+        if !bytes.is_empty() {
+            if bytes.len() != AREA {
+                return Err(HostError::Fault);
+            }
+            area.0.copy_from_slice(bytes);
+        }
+        let word = |at: usize| {
+            let bytes = area.0[at..].first_chunk().copied();
+            bytes.map_or(0, u64::from_le_bytes)
+        };
+        let (parts, mxcsr) = (word(LEGACY), word(MXCSR) as u32);
+        // Unknown parts, or the compact form.
+        if parts & !FEATURES != 0 || word(LEGACY + 8) != 0 {
+            return Err(HostError::Fault);
+        }
+        if parts & X87 == 0 {
+            area.0[..MXCSR].fill(0);
+            area.0[32..160].fill(0);
+            area.0[..2].copy_from_slice(&0x37f_u16.to_le_bytes());
+        }
+        if parts & SSE == 0 {
+            area.0[160..LEGACY].fill(0);
+            area.0[MXCSR..MXCSR + 4].copy_from_slice(&0x1f80_u32.to_le_bytes());
+        } else if mxcsr & !0xffff != 0 {
+            // The processor refuses it.
+            return Err(HostError::Fault);
+        }
+        // SAFETY: as for saving. The runtime and the library do not use these registers.
+        unsafe { core::arch::asm!("fxrstor64 [{}]", in(reg) &raw const area) };
+        Ok(())
+    }
+
+    fn write_console(&mut self, stream: Stream, data: &[u8]) -> Result<usize, HostError> {
+        let output = match stream {
+            Stream::Output => &mut self.output[0],
+            Stream::Error => &mut self.output[1],
+        };
+        debug_write(&output.write(data)).map_err(host_error)?;
+        Ok(data.len())
+    }
+
+    /// There is no input yet.
+    fn read_console(&mut self, _: &mut [u8]) -> Result<usize, HostError> {
+        Ok(0)
+    }
+
+    fn console_size(&mut self) -> Option<(u16, u16)> {
+        None
+    }
+
+    fn now(&mut self, clock: Clock) -> u64 {
+        match clock {
+            Clock::Real => file_time_ns(),
+            Clock::Monotonic => clock_get().unwrap_or(0),
+        }
+    }
+
+    fn memory(&mut self) -> [u64; 2] {
+        [MEMORY, MEMORY.saturating_sub(self.pages.used())]
+    }
+
+    fn is_ready(&mut self, source: Source) -> bool {
+        match source {
+            Source::ConsoleInput => true,
+            Source::Child(_) => false,
+            Source::Unlocked(file, lock) => {
+                toren_linux::Files::find_lock(&mut self.files, file, lock).is_none()
+            }
+            source => self.pipes.is_ready(source),
+        }
+    }
+
+    fn new_thread(&mut self, _: &Registers, _fs_base: u64) -> Result<u32, HostError> {
+        Err(HostError::NotSupported)
+    }
+
+    fn end_other_threads(&mut self) {}
+
+    fn interrupt_at(&mut self, deadline: u64) {
+        self.deadline = deadline;
+    }
+
+    fn yield_now(&mut self) {
+        let _ = libtoren::yield_now();
+    }
+
+    fn random(&mut self, buf: &mut [u8]) -> Result<(), HostError> {
+        for piece in buf.chunks_mut(256) {
+            libtoren::random_fill(piece).map_err(host_error)?;
+        }
+        Ok(())
+    }
+}
+
+/// `fxsave64` writes 512 bytes, and the 64 after them say which parts are there (the standard form
+/// of `XSAVE`).
+const LEGACY: usize = 512;
+const AREA: usize = LEGACY + 64;
+const MXCSR: usize = 24;
+const X87: u64 = 1;
+const SSE: u64 = 2;
+const FEATURES: u64 = X87 | SSE;
+
+#[repr(C, align(16))]
+struct Area([u8; AREA]);
+
+/// No other Linux program.
+pub struct Alone;
+
+impl Processes for Alone {
+    fn parent(&mut self) -> u32 {
+        0
+    }
+
+    fn group(&mut self, _pid: u32) -> Result<u32, HostError> {
+        Err(HostError::NotFound)
+    }
+
+    fn set_group(&mut self, _pid: u32, _group: u32) -> Result<(), HostError> {
+        Err(HostError::NotFound)
+    }
+
+    fn send(&mut self, _target: Target, _info: Info) -> Result<(), HostError> {
+        Err(HostError::NotFound)
+    }
+
+    fn next_signal(&mut self) -> Option<Info> {
+        None
+    }
+
+    fn reap(&mut self, _which: Children) -> Result<Option<(u32, Status)>, HostError> {
+        Err(HostError::NotFound)
+    }
+
+    fn borrow(&mut self) -> Result<u32, HostError> {
+        Err(HostError::NotSupported)
+    }
+
+    fn give_back(&mut self, _ended: Option<Status>) {}
+
+    fn prepare(&mut self) -> Result<(), HostError> {
+        Err(HostError::NotSupported)
+    }
+}

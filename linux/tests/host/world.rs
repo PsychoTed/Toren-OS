@@ -3,13 +3,12 @@
 //! What the programs of one test share: files, pipes, the console and each other. On Toren that is
 //! the work of services; here it is one lock.
 
-use super::pipes::PipeTable;
-use super::tree::Tree;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Cursor, Read};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use toren_linux::ram::{PipeTable, Tree};
 use toren_linux::{
     Address, Children, Connect, Connection, Counter, CounterState, Detail, End, Entry, Files,
     HostError, Info, Kind, Listener, ListenerState, Lock, LockOwner, Metadata, Node, OpenFile,

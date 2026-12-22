@@ -203,7 +203,7 @@ impl Folder {
     }
 
     fn system() -> Tree {
-        let mut tree = Tree::default();
+        let mut tree = host::no_files();
         // Names of users and groups, and the program that the links of the shell test name.
         for (folder, names, mode) in [
             (
@@ -609,7 +609,7 @@ fn programs_that_cannot_start() {
             env: &[],
             folder: folder.as_bytes(),
         };
-        host::run(program, 1000, b"", Tree::default()).map(|_| ())
+        host::run(program, 1000, b"", host::no_files()).map(|_| ())
     };
     let dynamic = fs::read("/proc/self/exe").unwrap();
     assert_eq!(load(&dynamic, "/"), Err(LoadError::Interpreter));

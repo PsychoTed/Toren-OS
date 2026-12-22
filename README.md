@@ -138,6 +138,7 @@ Language and keyboard layout are separate settings and are set on the boot line 
 ||`selftest`|tests memory, heap, JIT, W^X, timer, events and JSON (only in a self-test build: `make run-selftest`)|
 ||`ps`, `tasklist`|processes (personality, threads, memory) and threads (process, state, CPU time, core)|
 ||`run \[program]`, `start`|starts a user-mode program as a new process: a boot module (`hello`, `ticker`, `elftest`, ...)|
+||`linux \<program>`|runs a boot module that was made for Linux: a static x86-64 program ([limits](docs/COMPATIBILITY.md#on-toren))|
 ||`pair`, `display`, `session`|start programs sharing an endpoint, a program that owns the screen, or a compositor with its clients (development)|
 ||`driver`|assigns a PCI device to a driver module, or revokes it (development)|
 ||`cap list \[pid]`|capabilities each process holds now: kind, rights, flags, origin|
