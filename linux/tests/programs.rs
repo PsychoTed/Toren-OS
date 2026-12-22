@@ -257,10 +257,16 @@ fn native(path: &Path, args: &[&str], input: &[u8], folder: &Path) -> Finished {
     if is_root() {
         command.uid(user()).gid(user());
     }
-    // SAFETY: `umask` is async-signal-safe.
+    // SAFETY: both functions are async-signal-safe, and the limit outlives the call.
     unsafe {
         command.pre_exec(|| {
             libc::umask(0o022);
+            // No core files among the results.
+            let none = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            libc::setrlimit(libc::RLIMIT_CORE, &raw const none);
             Ok(())
         });
     }

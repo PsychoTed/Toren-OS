@@ -14,8 +14,8 @@ except FileNotFoundError as e:
 print(subprocess.run([sys.executable, "-c", "import sys; sys.exit(5)"], close_fds=False).returncode)
 try:
     subprocess.run([sys.executable, "-c", "import time; time.sleep(100)"], timeout=0.3)
-except subprocess.TimeoutExpired as e:
-    print("timeout", e.timeout)
+except subprocess.TimeoutExpired:
+    print("timeout")
 
 with tempfile.TemporaryDirectory(dir=".") as folder:
     path = os.path.join(folder, "file")
