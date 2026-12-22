@@ -8,7 +8,7 @@ Rule: a milestone in [ROADMAP.md](ROADMAP.md) is complete when its tests exist a
 
 ## Status (`main`, 2026-12-17)
 
-- **`make test`** runs 88 QEMU cases (`CASES` in `tests/run.sh`), without graphics: BIOS and UEFI,
+- **`make test`** runs 91 QEMU cases (`CASES` in `tests/run.sh`), without graphics: BIOS and UEFI,
   1–20 cores, the self-test kernel with 75 self-tests and the release kernel, crash and fault-injection
   cases, user-mode drivers (xHCI, virtio-blk, AHCI), TFS on disk, the installer (its encrypted disk is then read back from the host with `tfs-recovery`), power off and restart.
   See the next section. The graphical session is checked against QEMU framebuffer dumps by
@@ -17,9 +17,30 @@ Rule: a milestone in [ROADMAP.md](ROADMAP.md) is complete when its tests exist a
 - `crash wx|hhdm|relro|nx|null|stack|ud` shows that the protections stop faults.
 - The libraries are tested on the host: `tfs/` (TFS workflow), `gui/` (GUI workflow) and `user/`
   (user workflow); `cargo-deny` checks dependencies and licenses (dependencies workflow).
-- GitHub Actions runs `make test` on every push and pull request (`.github/workflows/test.yml`).
+- GitHub Actions runs `make test`, split over parallel jobs, on every pull request and on `main`
+  (`.github/workflows/test.yml`, "In CI" below).
   The logs and the tested ISO are saved as artifacts (the ISO for 30 days), so a new version can
   be tried without building it yourself: Actions → the run → Artifacts.
+
+## In CI
+
+- **When.** Every workflow runs once per pull request (whatever its base branch, so stacked pull
+  requests are tested too) and once on `main` after the merge. A branch without a pull request is
+  not tested. A new push to a pull request cancels the checks of the commit it replaces.
+- **QEMU cases** run in three `qemu-cases` jobs, `TEST_SHARD=1/3` to `3/3`; `tests/check_shards.sh`
+  checks that every case is in exactly one of them or in the timer job. The cases the resource budget
+  is measured on stay together in shard 1. To repeat a shard:
+  `TEST_GROUP=general TEST_SHARD=2/3 tests/run.sh`. The timer cases stay in their own job, one at a time.
+- **`qemu`** is the check that `main` requires. It runs no test itself: it passes only when
+  `kernel-lint` (clippy, aarch64 and compile checks) and every `qemu-cases` job passed.
+- **Documentation only:** when a pull request changes nothing but `docs/**.md`, `changelog.d/*.md` and
+  `.md` files in the root (`tools/docs-only.sh`), the jobs above are skipped and `qemu` passes. On
+  `main` nothing is skipped.
+- **GUI checks** (`user/gui-checks.sh`, user workflow) run in one `gui-control` job per group. A
+  group builds its own ISOs and runs its checks one at a time. `user/gui-checks.sh boot` repeats one group.
+- **Build cache.** Jobs that build the ISO in a pull request restore third-party crates already
+  compiled on `main` (`.github/actions/qemu-build-setup`). Toren's own crates are always rebuilt.
+  `main` builds from scratch, and only `main` writes the cache.
 
 ## Automated QEMU tests (`make test`)
 
@@ -144,7 +165,8 @@ of the shipped kernel (when decided: 380 KiB with self-tests, 272 KiB without).
   comes from the line `TEST: kaslr exception=...` that test mode writes first (DOS-035). The case `ap-alloc-fail` also logs
   every interrupt (`-d int`) and shows the exception chain before a triple fault. `TEST_FILTER=crash make test`
   runs only certain cases. General cases run in parallel (`TEST_JOBS`). Timer cases run serially afterward, and CI
-  gives them a separate job. `TEST_GROUP=general` or `TEST_GROUP=timer` selects either set. Each self-test prints its duration
+  gives them a separate job. `TEST_GROUP=general` or `TEST_GROUP=timer` selects either set, and `TEST_LIST=1`
+  prints the selected names without running them. Each self-test prints its duration
   (`TEST: selftest <id> pass ms=<time>`), so it is visible which tests make a case slow.
 - **One retry, only when QEMU itself crashes** (John, 2026-12-18): exit code 134 (abort) or 139
   (segmentation fault) on the host reruns the case once. The verdict is then marked

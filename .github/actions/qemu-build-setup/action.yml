@@ -1,0 +1,56 @@
+name: Set up a QEMU job
+description: Install QEMU and the image tools, the Rust toolchain, and the build cache for `make iso`.
+outputs:
+  cache-key:
+    description: Key to save the build cache under.
+    value: ${{ steps.key.outputs.key }}
+  cache-path:
+    description: Paths of the build cache.
+    value: ${{ steps.key.outputs.path }}
+  cache-hit:
+    description: "'true' if the cache already has this key."
+    value: ${{ steps.lookup.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/remove-microsoft-apt-source
+    - name: Tools
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf xorriso gdisk mtools dosfstools exfatprogs
+    - name: Rust (per rust-toolchain.toml)
+      shell: bash
+      run: rustup show
+    # The cache saves pull requests from compiling the third-party crates again. Toren's own
+    # crates are always rebuilt: the checkout's files are newer than anything in the cache.
+    # Main never reads it (its builds stay from scratch) and alone writes it (test.yml), and
+    # GitHub keeps a cache saved in a pull request out of main's reach.
+    - name: Cache key
+      id: key
+      shell: bash
+      env:
+        HASH: ${{ hashFiles('rust-toolchain.toml', 'kernel/Cargo.lock', 'user/Cargo.lock', 'user/elftest/Cargo.lock', 'apps/Cargo.lock') }}
+      run: |
+        {
+          echo "key=iso-build-v1-$HASH"
+          echo "path<<END"
+          printf '%s\n' ~/.cargo/registry/index ~/.cargo/registry/cache ~/.cargo/git/db \
+            kernel/target user/target user/elftest/target apps/target
+          echo END
+        } >> "$GITHUB_OUTPUT"
+    - name: Look up the build cache
+      id: lookup
+      if: github.ref == 'refs/heads/main'
+      uses: actions/cache/restore@v6
+      with:
+        key: ${{ steps.key.outputs.key }}
+        path: ${{ steps.key.outputs.path }}
+        lookup-only: true
+    - name: Restore the build cache
+      if: github.event_name == 'pull_request'
+      uses: actions/cache/restore@v6
+      with:
+        key: ${{ steps.key.outputs.key }}
+        path: ${{ steps.key.outputs.path }}
+        restore-keys: iso-build-v1-
