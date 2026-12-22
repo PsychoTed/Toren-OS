@@ -330,7 +330,9 @@ and a fresh 64 MiB disk. The shell checks the settings revision across a
 panic and a timeout after valid output, a forged height and a successful read.
 It checks distinct rejection reasons for syntax, contrast, reserved colours,
 oversized files, long strings and overflowing integers. A representable
-panel height outside 24–64 still clamps. Fault injection is test-only.
+panel height outside 24–64 still clamps. The same probe saves a validated
+candidate and tries to save another under the same ID. It checks that the
+original panel field survives and the active theme and revision stay fixed. Fault injection is test-only.
 
 **Fuzzing** (`tfs/fuzz/`, cargo-fuzz and libFuzzer, requires nightly). A separate package with its own
 lockfile, so that the library itself only needs stable Rust. Nine targets:
