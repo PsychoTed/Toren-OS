@@ -38,7 +38,7 @@ use super::frame::{self, PhysicalBlock};
 use super::memobj::MemObject;
 use super::tryarc::TryArc;
 use super::{MapError, MapFlags, PAGE_SIZE};
-use crate::arch::paging::{Access, USER_END, UserTables};
+use crate::arch::paging::{Access, Removed, USER_END, UserTables};
 use crate::sync::Mutex;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -57,6 +57,11 @@ pub(crate) fn user_range_end(addr: u64, len: u64) -> Option<u64> {
 /// Längsta kopiering till eller från användarminne i ett anrop (64 KiB): låset
 /// hålls under kopieringen, så den ska vara kort.
 pub const MAX_USER_COPY: usize = 64 * 1024;
+
+/// How many pages a program gets at a time when it touches new memory from the
+/// start to the end (`AddressSpace::touch`). With 1, filling 2 MiB in QEMU took
+/// a quarter longer than with memory that is there from the start.
+pub const TOUCH_AHEAD: u64 = 8;
 
 /// Varför `map_new` vägrades. Inget är mappat när ett fel returneras.
 #[derive(Debug)]
@@ -202,12 +207,7 @@ impl AddressSpace {
             let mut t = self.tables.lock();
             // The page tables the call creates count too (DOS-038): exactly
             // the missing ones, worked out under the same lock.
-            let after = self.pages.load(Ordering::Relaxed)
-                .saturating_add(self.object_pages.load(Ordering::Acquire))
-                .saturating_add(pages)
-                .saturating_add(t.table_pages())
-                .saturating_add(t.tables_needed(virt, pages));
-            if after > limit {
+            if self.pages_after(&t, virt, pages) > limit {
                 drop(t);
                 frames.for_each(frame::free_block);
                 return Err(MapNewError::Quota);
@@ -234,7 +234,7 @@ impl AddressSpace {
                 // sidan som krockade tillhör någon annan och rörs inte.
                 for i in 0..mapped {
                     // Pages this call mapped: owned, never borrowed.
-                    if let Some((phys, _)) = t.unmap(virt + i * PAGE_SIZE) {
+                    if let Some(Removed::Owned(phys)) = t.unmap(virt + i * PAGE_SIZE) {
                         undo.push(phys);
                     }
                 }
@@ -254,6 +254,63 @@ impl AddressSpace {
             }
         }
         Err(err)
+    }
+
+    /// What the quota would count with `pages` more pages of the space's own from `virt`.
+    fn pages_after(&self, t: &UserTables, virt: u64, pages: u64) -> u64 {
+        self.pages.load(Ordering::Relaxed)
+            .saturating_add(self.object_pages.load(Ordering::Acquire))
+            .saturating_add(pages)
+            .saturating_add(t.table_pages())
+            .saturating_add(t.tables_needed(virt, pages))
+    }
+
+    /// Like `map_new`, but each page is zeroed and mapped only when it is
+    /// first touched (`touch`), by the program or by the kernel for it.
+    /// Everything that can fail does so here: the pages count in the quota
+    /// and are promised (`frame::Promise`), and their page tables are made.
+    pub fn map_on_demand(&self, virt: u64, pages: u64, write: bool, limit: u64) -> Result<(), MapNewError> {
+        let end = pages.checked_mul(PAGE_SIZE).and_then(|len| virt.checked_add(len)).ok_or(MapNewError::BadRange)?;
+        if pages == 0 || virt % PAGE_SIZE != 0 || virt < USER_MIN || end > USER_END {
+            return Err(MapNewError::BadRange);
+        }
+        let mut t = self.tables.lock();
+        if self.pages_after(&t, virt, pages) > limit {
+            return Err(MapNewError::Quota);
+        }
+        if !t.promise(pages) {
+            return Err(MapNewError::NoMemory);
+        }
+        for v in (virt..end).step_by(PAGE_SIZE as usize) {
+            if let Err(e) = t.map_untouched(v, write) {
+                // Under the same lock, so nobody has seen or touched them.
+                (virt..v).step_by(PAGE_SIZE as usize).for_each(|v| assert_eq!(t.unmap(v), Some(Removed::Untouched)));
+                t.give_back(pages);
+                return Err(MapNewError::Map(e));
+            }
+        }
+        self.pages.fetch_add(pages, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// The program touched `addr` and there was no page. True if it may go
+    /// on: there is one now, or another thread was first.
+    ///
+    /// A program that has the page before this one is most likely filling
+    /// its memory from the start, and would fault on every page. It gets the
+    /// next ones too, `TOUCH_AHEAD` in all.
+    pub fn touch(&self, addr: u64, write: bool) -> bool {
+        let virt = addr & !(PAGE_SIZE - 1);
+        let mut t = self.tables.lock();
+        if !t.allows(virt, write) {
+            return false;
+        }
+        if !t.untouched(virt) {
+            return true;
+        }
+        let pages = if t.translate(virt.wrapping_sub(PAGE_SIZE)).is_some() { TOUCH_AHEAD } else { 1 };
+        // Stops at the first one that is there, is closed, or is not mapped.
+        (0..pages).take_while(|i| t.touch(virt + i * PAGE_SIZE).is_some()).count() > 0
     }
 
     /// Ta bort mappningen på `virt` och lämna tillbaka sidan, efter att alla
@@ -283,6 +340,7 @@ impl AddressSpace {
             let mut phys = [0u64; UNMAP_BATCH as usize];
             let mut count = 0;
             let mut borrowed = 0;
+            let mut untouched = 0;
             // Objects whose last page here went in this batch: let go of
             // them only after the shootdown.
             let mut released: [Option<TryArc<MemObject>>; MAX_SHARED_OBJECTS] = [const { None }; MAX_SHARED_OBJECTS];
@@ -294,14 +352,14 @@ impl AddressSpace {
                 let mut shared = self.shared.lock();
                 for i in 0..n {
                     match t.unmap(start + i * PAGE_SIZE) {
-                        Some((p, false)) => {
+                        Some(Removed::Owned(p)) => {
                             phys[count] = p;
                             count += 1;
                         }
                         // A revoked read-only page: the zero page belongs to
                         // no object and is never freed.
-                        Some((p, true)) if p == super::memobj::zero_page() => borrowed += 1,
-                        Some((p, true)) => {
+                        Some(Removed::Borrowed(p)) if p == super::memobj::zero_page() => borrowed += 1,
+                        Some(Removed::Borrowed(p)) => {
                             borrowed += 1;
                             let k = shared.iter().position(|(o, _)| o.contains(p)).expect("addrspace: borrowed page of no mapped object");
                             let o = &shared[k].0;
@@ -316,10 +374,14 @@ impl AddressSpace {
                                 *slot = Some(o);
                             }
                         }
+                        Some(Removed::Untouched) => untouched += 1,
                         None => {}
                     }
                 }
+                t.give_back(untouched);
             }
+            self.pages.fetch_sub(untouched, Ordering::Relaxed);
+            // No TLB has an untouched page.
             if count + borrowed > 0 {
                 crate::arch::smp::tlb_shootdown(start, n);
                 self.pages.fetch_sub(count as u64, Ordering::Relaxed);
@@ -337,7 +399,7 @@ impl AddressSpace {
             for o in released.iter_mut().filter_map(Option::take) {
                 o.forget(self);
             }
-            removed += (count + borrowed) as u64;
+            removed += (count + borrowed) as u64 + untouched;
             done += n;
         }
         removed
@@ -374,7 +436,15 @@ impl AddressSpace {
             if !(virt..end).step_by(PAGE_SIZE as usize).all(|v| t.changeable(v)) {
                 return false;
             }
-            (virt..end).step_by(PAGE_SIZE as usize).for_each(|v| t.protect(v, access));
+            let mut touched = false;
+            for v in (virt..end).step_by(PAGE_SIZE as usize) {
+                touched |= !t.untouched(v);
+                t.protect(v, access);
+            }
+            if !touched {
+                // No TLB has any of them, and none ever had.
+                return true;
+            }
         }
         // No page is freed, so this can come after the lock. Also when access
         // was only added (a write through an old read-only translation would
@@ -433,6 +503,7 @@ impl AddressSpace {
         }
         if let Some(e) = err {
             for i in 0..mapped {
+                // Borrowed: mapped above.
                 let _ = t.unmap(virt + i * PAGE_SIZE);
             }
             drop(shared);
@@ -551,6 +622,9 @@ impl AddressSpace {
     /// Gemensam del: kontrollera hela intervallet först (inget kopieras om
     /// någon sida saknas eller har fel rättigheter), sedan kopiera, allt
     /// under låset.
+    ///
+    /// An untouched page reads as zeroes without getting a page. A write
+    /// gives it one, so at most 17 pages are zeroed with the lock held.
     fn copy(&self, addr: u64, len: usize, write: bool, mut f: impl FnMut(usize, *mut u8, usize)) -> Result<(), UserCopyError> {
         if len == 0 {
             return Ok(());
@@ -559,25 +633,25 @@ impl AddressSpace {
             return Err(UserCopyError::TooLong);
         }
         let end = user_range_end(addr, len as u64).ok_or(UserCopyError::BadRange)?;
-        let t = self.tables.lock();
-        let ok = |virt: u64| {
-            let (_, e) = t.translate(virt)?;
-            let fl = crate::arch::paging::decode(e);
-            (fl.user && (!write || fl.write)).then_some(())
-        };
+        let mut t = self.tables.lock();
         let first = addr & !(PAGE_SIZE - 1);
-        let mut page = first;
-        while page < end {
-            ok(page).ok_or(UserCopyError::NotMapped)?;
-            page += PAGE_SIZE;
+        if !(first..end).step_by(PAGE_SIZE as usize).all(|page| t.allows(page, write)) {
+            return Err(UserCopyError::NotMapped);
         }
         let mut off = 0usize;
         while off < len {
             let virt = addr + off as u64;
             let in_page = (virt & (PAGE_SIZE - 1)) as usize;
             let n = (PAGE_SIZE as usize - in_page).min(len - off);
-            let (phys, _) = t.translate(virt).ok_or(UserCopyError::NotMapped)?;
-            let phys = (phys & !(PAGE_SIZE - 1)) + in_page as u64;
+            let page = virt & !(PAGE_SIZE - 1);
+            let phys = if !t.untouched(page) {
+                t.translate(page).map(|(phys, _)| phys)
+            } else if write {
+                t.touch(page)
+            } else {
+                Some(super::memobj::zero_page())
+            };
+            let phys = phys.ok_or(UserCopyError::NotMapped)? + in_page as u64;
             f(off, super::phys_to_virt(phys), n);
             off += n;
         }

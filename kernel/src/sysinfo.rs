@@ -273,7 +273,8 @@ fn memory(out: &mut Out) {
             // Was the HHDM offset: a randomized kernel address, never given
             // to user space (DOS-198). Kept as 0 so the record layout stays.
             .u64(0)
-            .u64(reclaimed),
+            .u64(reclaimed)
+            .u64(st.phys_promised),
     );
     for c in crate::mm::heap::slab_stats() {
         out.push(Rec::new(2).u64(c.size as u64).u64(c.slabs).u64(c.in_use).u64(c.capacity));

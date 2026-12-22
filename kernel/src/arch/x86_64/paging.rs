@@ -64,6 +64,13 @@ const BORROWED: u64 = 1 << 9;
 /// `mem_protect` may change its access (`UserTables::protect`). Without `P`
 /// the program has no access, but the tables still own the page.
 const CHANGEABLE: u64 = 1 << 10;
+/// Software bit in a user-half leaf: the program has the page, but has not
+/// touched it. There is no physical page and never was, only a promise of
+/// one (`UserTables::promise`), so no TLB can hold the entry. Without `P`,
+/// the access is in `READABLE` and `W`.
+const UNTOUCHED: u64 = 1 << 11;
+/// Software bit, only with `UNTOUCHED`: the program may read the page.
+const READABLE: u64 = 1 << 52;
 const ADDR: u64 = 0x000f_ffff_ffff_f000;
 const HUGE: u64 = 2 * 1024 * 1024;
 
@@ -183,14 +190,20 @@ fn next(e: &AtomicU64, user: bool) -> Result<u64, MapError> {
 }
 
 /// Does the leaf entry `e` hold a page? Also one that nobody may access now
-/// (`Access::None`), which is not present for the CPU.
+/// (`Access::None`), which is not present for the CPU. An untouched entry
+/// holds none: taking it for one would free the page at address 0.
 fn holds_page(e: u64) -> bool {
-    e & (P | CHANGEABLE) != 0
+    e & UNTOUCHED == 0 && e & (P | CHANGEABLE) != 0
+}
+
+/// Is there anything at the leaf entry `e`: a page, or the promise of one?
+fn in_use(e: u64) -> bool {
+    e & (P | CHANGEABLE | UNTOUCHED) != 0
 }
 
 /// Sätt en lövpost om den är ledig. Kräver `LOCK` (eller `init`).
 fn set_leaf(e: &AtomicU64, value: u64) -> Result<(), MapError> {
-    if holds_page(e.load(Ordering::Acquire)) {
+    if in_use(e.load(Ordering::Acquire)) {
         return Err(MapError::AlreadyMapped);
     }
     e.store(value, Ordering::Release);
@@ -198,20 +211,30 @@ fn set_leaf(e: &AtomicU64, value: u64) -> Result<(), MapError> {
 }
 
 fn map_in(root: u64, virt: u64, phys: u64, size: u64, flags: MapFlags) -> Result<(), MapError> {
+    if size != HUGE {
+        return map_entry(root, virt, phys | leaf_bits(flags, false), flags.user);
+    }
+    let l2 = directory(root, virt, flags.user)?;
+    set_leaf(&entries(l2)[index(virt, 1)], phys | leaf_bits(flags, true))?;
+    HUGE_PAGES.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Set the leaf entry for one 4 KiB page, and make the tables on the way.
+fn map_entry(root: u64, virt: u64, value: u64, user: bool) -> Result<(), MapError> {
+    let l2 = directory(root, virt, user)?;
+    let l1 = next(&entries(l2)[index(virt, 1)], user)?;
+    set_leaf(&entries(l1)[index(virt, 0)], value)
+}
+
+/// The page directory for `virt`.
+fn directory(root: u64, virt: u64, user: bool) -> Result<u64, MapError> {
     let top = &entries(root)[index(virt, 3)];
     if virt >= USER_END && FROZEN.load(Ordering::Acquire) && top.load(Ordering::Acquire) & P == 0 {
         return Err(MapError::KernelSlotMissing);
     }
-    let l3 = next(top, flags.user)?;
-    let l2 = next(&entries(l3)[index(virt, 2)], flags.user)?;
-    if size == HUGE {
-        set_leaf(&entries(l2)[index(virt, 1)], phys | leaf_bits(flags, true))?;
-        HUGE_PAGES.fetch_add(1, Ordering::Relaxed);
-    } else {
-        let l1 = next(&entries(l2)[index(virt, 1)], flags.user)?;
-        set_leaf(&entries(l1)[index(virt, 0)], phys | leaf_bits(flags, false))?;
-    }
-    Ok(())
+    let l3 = next(top, user)?;
+    next(&entries(l3)[index(virt, 2)], user)
 }
 
 /// Map a non-executable page (4 KiB or 2 MiB) in the kernel half.
@@ -838,6 +861,22 @@ pub struct UserTables {
     /// against the process's memory quota like mapped pages. Tables are
     /// only freed with the whole half (`Drop`).
     tables: u64,
+    /// One page for each untouched entry. What is left goes back when this
+    /// is dropped.
+    promise: frame::Promise,
+}
+
+/// What `UserTables::unmap` took away.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[must_use = "an owned page leaks, and an untouched one stays promised"]
+pub enum Removed {
+    /// The page belongs to the caller again, after a TLB shootdown.
+    Owned(u64),
+    /// The page is still its memory object's.
+    Borrowed(u64),
+    /// There was no page, and no TLB has the entry. The caller gives the
+    /// promise back (`give_back`).
+    Untouched,
 }
 
 /// How many tables exist below `root` on the path to `virt` (0-3: page
@@ -880,7 +919,7 @@ impl UserTables {
             u[i].store(k[i].load(Ordering::Acquire), Ordering::Release);
         }
         TABLES.fetch_add(1, Ordering::Relaxed);
-        Ok(UserTables { root: new_root, tables: 1 })
+        Ok(UserTables { root: new_root, tables: 1, promise: frame::Promise::new() })
     }
 
     pub fn root(&self) -> u64 {
@@ -956,7 +995,65 @@ impl UserTables {
     /// Whether a page of this process's own (not borrowed from a memory
     /// object) is mapped at `virt`.
     pub fn owned(&self, virt: u64) -> bool {
-        self.leaf(virt).map(|l| l.load(Ordering::Acquire)).is_some_and(|e| e & P != 0 && e & BORROWED == 0)
+        self.leaf(virt).map(|l| l.load(Ordering::Acquire)).is_some_and(|e| {
+            if e & UNTOUCHED != 0 { e & READABLE != 0 } else { e & P != 0 && e & BORROWED == 0 }
+        })
+    }
+
+    /// Promise `pages` more pages, for as many `map_untouched`. False, and
+    /// nothing changed, if there are not that many.
+    #[must_use]
+    pub fn promise(&mut self, pages: u64) -> bool {
+        self.promise.add(pages)
+    }
+
+    /// Give back the promise of pages that `unmap` found untouched, or that
+    /// were never mapped.
+    pub fn give_back(&mut self, pages: u64) {
+        self.promise.give_back(pages);
+    }
+
+    /// Like `map_changeable`, but without a page: the first touch gets one
+    /// of those promised before (`promise`). Never executable.
+    pub fn map_untouched(&mut self, virt: u64, write: bool) -> Result<(), MapError> {
+        let flags = if write { MapFlags::RW } else { MapFlags::READ };
+        // The tables on the way are made now, so that a fault never needs one.
+        let before = path_tables(self.root, virt);
+        let entry = UNTOUCHED | CHANGEABLE | READABLE | (leaf_bits(MapFlags { user: true, ..flags }, false) & !P);
+        let r = map_entry(self.root, virt, entry, true);
+        self.tables += path_tables(self.root, virt) - before;
+        r
+    }
+
+    /// Whether the page at `virt` is untouched.
+    pub fn untouched(&self, virt: u64) -> bool {
+        self.leaf(virt).is_some_and(|l| l.load(Ordering::Acquire) & UNTOUCHED != 0)
+    }
+
+    /// Whether the program may read (or write) at `virt`, also when it never
+    /// has.
+    pub fn allows(&self, virt: u64, write: bool) -> bool {
+        self.leaf(virt).map(|l| l.load(Ordering::Acquire)).is_some_and(|e| {
+            let there = if e & UNTOUCHED != 0 { READABLE } else { P };
+            let needed = there | U | if write { W } else { 0 };
+            e & needed == needed
+        })
+    }
+
+    /// Put a zeroed page at the untouched `virt`, with the access that the
+    /// program has there (`allows` said yes). Returns it. No shootdown is
+    /// needed: no TLB keeps an entry that is not present.
+    pub fn touch(&mut self, virt: u64) -> Option<u64> {
+        let leaf = self.leaf(virt)?;
+        let e = leaf.load(Ordering::Acquire);
+        if e & (UNTOUCHED | READABLE) != UNTOUCHED | READABLE {
+            return None;
+        }
+        // One promise for each untouched entry, so there is one.
+        let phys = self.promise.take().expect("paging: untouched page without a promise").into_raw();
+        // The page's zeroes are written before it can be seen.
+        leaf.store(e & !(UNTOUCHED | READABLE) | phys | P, Ordering::Release);
+        Some(phys)
     }
 
     /// Take write access away from the page at `virt` for good: `protect`
@@ -1000,7 +1097,14 @@ impl UserTables {
         };
         if let Some(leaf) = self.leaf(virt) {
             // The CPU may set A/D bits meanwhile (DOS-014).
-            leaf.update(Ordering::AcqRel, Ordering::Acquire, |e| e & !(P | W) | bits);
+            leaf.update(Ordering::AcqRel, Ordering::Acquire, |e| {
+                if e & UNTOUCHED != 0 {
+                    let readable = if bits & P != 0 { READABLE } else { 0 };
+                    e & !(READABLE | W) | readable | bits & W
+                } else {
+                    e & !(P | W) | bits
+                }
+            });
         }
     }
 
@@ -1045,13 +1149,14 @@ impl UserTables {
         needed
     }
 
-    /// Remove a mapping and return the physical page and whether it was
-    /// borrowed (`map_borrowed`). An owned page belongs to the caller again;
-    /// a borrowed one stays its memory object's. No TLB flush here: the
+    /// Remove a mapping and return what was there. No TLB flush here: the
     /// caller does a shootdown before the page is used for anything else.
-    pub fn unmap(&mut self, virt: u64) -> Option<(u64, bool)> {
+    pub fn unmap(&mut self, virt: u64) -> Option<Removed> {
         let old = self.leaf(virt)?.swap(0, Ordering::AcqRel);
-        holds_page(old).then_some((old & ADDR, old & BORROWED != 0))
+        if old & UNTOUCHED != 0 {
+            return Some(Removed::Untouched);
+        }
+        holds_page(old).then_some(if old & BORROWED != 0 { Removed::Borrowed(old & ADDR) } else { Removed::Owned(old & ADDR) })
     }
 
     /// Slå upp en adress i användarhalvan: (fysisk adress, post).
