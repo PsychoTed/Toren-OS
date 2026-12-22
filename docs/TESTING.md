@@ -930,6 +930,9 @@ the signal to a thread that computes, and `lines` reads lines typed to it, in tw
 once more until Ctrl+D.
 It needs the Rust target `x86_64-unknown-linux-musl`.
 
+The QEMU case `usb-net` boots Toren with a USB network adapter on a network inside QEMU. `tests/usb_net.py` waits for the
+address, pings the router, unplugs the adapter, plugs it in again and pings once more.
+
 ## Unsafe audit (K5)
 
 Target state; not built yet. `docs/UNSAFE.md` does not exist, and in the kernel only a few modules carry

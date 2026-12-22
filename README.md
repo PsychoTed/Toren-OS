@@ -245,7 +245,8 @@ Toren OS is an early prototype. Do not use it for real data.
 
 * A disk installed with this version is encrypted unless you choose otherwise (a 24-word recovery key and a password, asked
 at every start in text mode), but a disk installed with 0.5 is **not encrypted**: reinstall it.
-There is no network driver yet. The NVMe driver reads and writes in QEMU; on real hardware it has only
+The only network driver is for USB adapters (CDC-ECM) and has only run in QEMU. The NVMe driver reads and writes
+in QEMU; on real hardware it has only
 listed disks so far. Without a Toren disk the files live in RAM and are lost at restart.
 The programs `run` can start are boot modules or baked into the kernel.
 * Capabilities and IPC exist, but the PS/2 input path still runs in the kernel, and the guarantees in [docs/SECURITY\_MODEL.md](docs/SECURITY_MODEL.md) do not fully

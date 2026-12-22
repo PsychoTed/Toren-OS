@@ -82,7 +82,7 @@ USB adapter / phone          Linux driver VM         native driver, if any
   partition table instead of the disk driver.
 * **The link interface is neutral:** `net-service` does not know whether a driver, the VM or a test is behind it.
   A driver offers a link with one call to `net-service` (address, frame size, framing, shared memory and a
-  notification; `user/net-link.rs`). After that no frame needs a call, so a slow or dead `net-service`
+  notification; `user/net-link.rs`, the driver's part in `user/net-device.rs`). After that no frame needs a call, so a slow or dead `net-service`
   never blocks the USB keyboard.
 * **Neither side can crash the other.** There are two memory objects, one per direction. Each side writes
   only its own, which it created and nobody can take away, and maps the other's read-only: if that one is
@@ -96,12 +96,12 @@ USB adapter / phone          Linux driver VM         native driver, if any
 
 1. **`net-service`**: link interface, DHCP, DNS and `ping`, IPv4 only so far. **Written**, with host tests
    against a small network of our own. The kernel starts it at boot (`kernel/src/net.rs`), and the shell has
-   the network capability for `net` and `ping`. The drivers' endpoint has no sender until the first driver.
+   the network capability for `net` and `ping`.
 2. **USB networking in QEMU** (`usb-net`, which offers ECM), so that step 1 has a real driver under it.
-   **The driver is written** (`user/xhci-driver/src/ecm.rs`, `target/endpoint0/net.rs`). Left: the kernel has to
-   give it a sender on `net-link`, with a badge per controller, and a QEMU test case. Tried with that change made
-   locally: address, ping, unplugging and plugging in, behind a hub, a flood of frames, a restarted
-   `net-service`. Then NCM, with damaged blocks in the tests, and a phone.
+   **Works** (`user/xhci-driver/src/ecm.rs`, `target/endpoint0/net.rs`; test case `usb-net`): address, ping,
+   unplugging and plugging in. The driver of each controller has its own sender on `net-link`. Also tried by hand:
+   behind a hub, a flood of frames, a restarted `net-service`. No real adapter has been tried. Left: NCM, with
+   damaged blocks in the tests, and a phone.
 
    Limits: one adapter at a time. An adapter whose transfer fails is left alone until it is plugged in again. If
    `net-service` is restarted, the driver notices at the next frame from the network that nobody takes for three
