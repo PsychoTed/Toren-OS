@@ -683,4 +683,36 @@ mod tests {
             assert_eq!(ui.app().game.history.len(), 2);
         }
     }
+    #[test]
+    fn a_drag_in_full_screen_repaints_only_around_the_card() {
+        let size = Size {
+            width: 3840,
+            height: 2160,
+        };
+        let environment = Environment {
+            language: "en",
+            translations: &crate::TRANSLATIONS,
+            keyboard: Layout::Us,
+            palette: Palette::NIGHT,
+            fonts: Vec::new(),
+        };
+        let mut ui = Ui::new(Table::new(20, 1), environment, size).unwrap();
+        ui.tick(Duration::ZERO);
+        let mut frame = vec![[0; 4]; size.width * size.height];
+        ui.paint(&mut frame);
+        let card = ui
+            .semantics()
+            .into_iter()
+            .filter(|n| n.role == SemanticRole::Cell)
+            .nth(26)
+            .unwrap();
+        let (x, y) = card.bounds.center();
+        ui.pointer(x, y, Pointer::Press(Button::Primary));
+        ui.pointer(x + 40, y, Pointer::Motion);
+        ui.repaint(&mut frame);
+        ui.pointer(x + 60, y + 10, Pointer::Motion);
+        let changed = ui.repaint(&mut frame).unwrap();
+        let area = u64::from(changed.width) * u64::from(changed.height);
+        assert!(area * 10 < 3840 * 2160, "{changed:?}");
+    }
 }

@@ -283,8 +283,10 @@ impl Screen {
         self.scroll = 0;
     }
 
-    /// Move the view `rows` up (into the scrollback) or down.
-    pub fn scroll_by(&mut self, up: bool) {
+    /// Move the view a page up (into the scrollback) or down. True if it
+    /// moved.
+    pub fn scroll_by(&mut self, up: bool) -> bool {
+        let before = self.scroll;
         let page = self.rows.saturating_sub(1).max(1);
         let most = self.used.saturating_sub(self.rows);
         self.scroll = if up {
@@ -292,6 +294,7 @@ impl Screen {
         } else {
             self.scroll.saturating_sub(page)
         };
+        self.scroll != before
     }
 
     /// Visible cell, as the view shows it.
@@ -302,6 +305,86 @@ impl Screen {
     /// Cursor position in the view, `None` while scrolled up.
     pub fn cursor(&self) -> Option<(usize, usize)> {
         (self.scroll == 0).then_some((self.cx.min(self.cols - 1), self.cy))
+    }
+}
+
+/// The cells `update` drew lie in these columns and rows, the ends excluded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Changed {
+    pub left: usize,
+    pub top: usize,
+    pub right: usize,
+    pub bottom: usize,
+}
+
+/// What a window's buffer shows, to draw only the cells that differ from
+/// the screen: a typed character is one or two of thousands.
+pub struct Shown {
+    /// `None` where the buffer holds nothing known.
+    cells: [[Option<Cell>; MAX_COLS]; MAX_ROWS],
+    cursor: Option<(usize, usize)>,
+    empty: bool,
+}
+
+impl Shown {
+    pub const fn new() -> Self {
+        Self {
+            cells: [[None; MAX_COLS]; MAX_ROWS],
+            cursor: None,
+            empty: true,
+        }
+    }
+
+    /// Another buffer, or other colours: draw everything next time.
+    pub fn forget(&mut self) {
+        self.empty = true;
+    }
+
+    /// Nothing is drawn yet: the next update draws every cell.
+    pub fn is_empty(&self) -> bool {
+        self.empty
+    }
+
+    /// Call `draw` with the row, the column, the character and whether the
+    /// cursor is under it, for each cell that is not up to date.
+    pub fn update(
+        &mut self,
+        screen: &Screen,
+        mut draw: impl FnMut(usize, usize, Cell, bool),
+    ) -> Option<Changed> {
+        if core::mem::take(&mut self.empty) {
+            for row in &mut self.cells {
+                row.fill(None);
+            }
+            self.cursor = None;
+        }
+        let cursor = screen.cursor();
+        let moved = cursor != self.cursor;
+        let mut changed: Option<Changed> = None;
+        for row in 0..screen.rows {
+            for column in 0..screen.cols {
+                let cell = screen.cell(row, column);
+                let here = Some((column, row));
+                if self.cells[row][column] == Some(cell)
+                    && !(moved && (cursor == here || self.cursor == here))
+                {
+                    continue;
+                }
+                self.cells[row][column] = Some(cell);
+                draw(row, column, cell, cursor == here);
+                let c = changed.get_or_insert(Changed {
+                    left: column,
+                    top: row,
+                    right: column + 1,
+                    bottom: row + 1,
+                });
+                c.left = c.left.min(column);
+                c.right = c.right.max(column + 1);
+                c.bottom = row + 1;
+            }
+        }
+        self.cursor = cursor;
+        changed
     }
 }
 
@@ -426,6 +509,65 @@ mod tests {
         assert_eq!(row(&s, 0), format!("{}", LINES + 49 - (LINES - 2)));
         s.write("");
         assert!(s.cursor().is_some());
+    }
+
+    #[test]
+    fn an_update_draws_only_what_changed() {
+        let mut s = screen(20, 4);
+        let mut shown = Box::new(Shown::new());
+        // What the buffer holds, drawn cell by cell.
+        let mut buffer = vec![None; 80];
+        let mut update = |s: &Screen, shown: &mut Shown| {
+            let mut drawn = 0;
+            let changed = shown.update(s, |row, column, cell, cursor| {
+                buffer[row * 20 + column] = Some((cell, cursor));
+                drawn += 1;
+            });
+            for row in 0..4 {
+                for column in 0..20 {
+                    assert_eq!(
+                        buffer[row * 20 + column],
+                        Some((s.cell(row, column), s.cursor() == Some((column, row))))
+                    );
+                }
+            }
+            (drawn, changed)
+        };
+        let whole = Changed {
+            left: 0,
+            top: 0,
+            right: 20,
+            bottom: 4,
+        };
+        s.write("ls\n> ");
+        assert_eq!(update(&s, &mut shown), (80, Some(whole)));
+        assert_eq!(update(&s, &mut shown), (0, None));
+        // A typed character: its cell and the cursor's new one.
+        s.write("x");
+        let typed = Changed {
+            left: 2,
+            top: 1,
+            right: 4,
+            bottom: 2,
+        };
+        assert_eq!(update(&s, &mut shown), (2, Some(typed)));
+        // A backspace: the same two.
+        s.write("\x08");
+        assert_eq!(update(&s, &mut shown), (2, Some(typed)));
+        // A colour alone is a change.
+        s.write("\rl\x1b[91m>\r");
+        assert_eq!(update(&s, &mut shown).0, 3);
+        // Scrolling and the scrollback view.
+        s.write("\n\n\n\n");
+        update(&s, &mut shown);
+        assert!(s.scroll_by(true));
+        update(&s, &mut shown);
+        assert!(!s.scroll_by(true));
+        assert!(s.scroll_by(false));
+        update(&s, &mut shown);
+        shown.forget();
+        assert!(shown.is_empty());
+        assert_eq!(update(&s, &mut shown), (80, Some(whole)));
     }
 
     #[test]

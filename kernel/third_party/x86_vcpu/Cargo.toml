@@ -78,8 +78,5 @@ version = "0.15"
 default-features = false
 features = ["instructions"]
 
-[dependencies.x86_vlapic]
-version = "0.5"
-
 [dev-dependencies.memoffset]
 version = "0.9"

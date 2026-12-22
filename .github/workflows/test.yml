@@ -53,6 +53,8 @@ jobs:
         run: rustup show && rustup component add clippy
       - name: Clippy (denied lints fail)
         run: make kernel-lint
+      - name: Unit tests of kernel modules that need no hardware
+        run: cargo test --locked --manifest-path tools/kernel-host-tests/Cargo.toml
       - name: The rest of make test without QEMU cases (aarch64, compile checks)
         run: make test-build-checks
 

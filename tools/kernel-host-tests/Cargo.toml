@@ -1,0 +1,9 @@
+[package]
+name = "kernel-host-tests"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Runs the unit tests of kernel modules that need no hardware on the build host"
+
+[workspace]

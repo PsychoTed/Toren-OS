@@ -14,7 +14,7 @@ pub mod toolkit;
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 2;
-pub const VERSION: u16 = 13;
+pub const VERSION: u16 = 14;
 /// The largest message in either direction: a pick request (three words,
 /// a name, a filter label and an extension list).
 pub const MAX_ENCODED: usize = HEADER_SIZE
@@ -38,6 +38,19 @@ impl Damage {
 
     fn valid_for_submit(self, configure_serial: u64) -> bool {
         self.valid() || (configure_serial != 0 && self.is_empty())
+    }
+
+    /// Whether this rectangle lies inside `area`.
+    pub fn within(self, area: Self) -> bool {
+        let inside = |start: u32, length: u32, from: u32, size: u32| {
+            start >= from
+                && start
+                    .checked_add(length)
+                    .zip(from.checked_add(size))
+                    .is_some_and(|(end, limit)| end <= limit)
+        };
+        inside(self.x, self.width, area.x, area.width)
+            && inside(self.y, self.height, area.y, area.height)
     }
 
     fn valid(self) -> bool {
@@ -188,6 +201,12 @@ pub enum ClientEvent {
     /// answer is the current [`CompositorEvent::Activity`]; every change
     /// after that comes as one more from `NextEvent` or `WaitEvent`.
     SelectActivity,
+    /// Op 45 (protocol 14): raise `bits` (not zero) in the notification that
+    /// comes along whenever this window has an event to read, so the app can
+    /// sleep on it together with its own sources instead of polling.
+    SelectWake {
+        bits: u64,
+    },
     SetTitle(Title),
     /// Op 31: the app's size wish, first after `Connect` or later.
     RequestSize(SizeSpec),
@@ -203,6 +222,10 @@ pub enum ClientEvent {
     RegisterBuffer {
         buffer: u64,
     },
+    /// The buffer holds the whole frame; `damage` is what changed since the
+    /// frame before it on this connection (protocol 14). A frame that answers
+    /// a `Configure` damages the whole window or, for a state change alone,
+    /// nothing.
     Submit {
         frame: u64,
         buffer: u64,
@@ -251,6 +274,8 @@ pub enum CompositorEvent {
         pressed: bool,
     },
     PointerSelected,
+    /// Op 46 (protocol 14): the answer to `SelectWake`.
+    WakeSelected,
     /// Op 43 (protocol 13): the window's focus and minimize state, after
     /// `SelectActivity`. A minimized window is never focused.
     Activity {
@@ -336,6 +361,9 @@ impl ClientMessage {
             ClientEvent::WaitEvent => encode_words(output, 27, &[generation]),
             ClientEvent::SelectPointer => encode_words(output, 28, &[generation]),
             ClientEvent::SelectActivity => encode_words(output, 42, &[generation]),
+            ClientEvent::SelectWake { bits } => {
+                encode_words(output, 45, &[generation, nonzero(bits)?])
+            }
             ClientEvent::SetTitle(title) => {
                 let text = title.as_str().as_bytes();
                 let len = header(output, PROTOCOL, VERSION, 23, 0, 8 + text.len())?;
@@ -460,6 +488,15 @@ impl ClientMessage {
                     event: ClientEvent::Pick(request),
                 })
             }
+            45 => {
+                let [generation, bits] = decode_words(packet.payload)?;
+                Ok(Self {
+                    generation,
+                    event: ClientEvent::SelectWake {
+                        bits: nonzero(bits)?,
+                    },
+                })
+            }
             16 => {
                 let [generation, buffer] = decode_words(packet.payload)?;
                 Ok(Self {
@@ -557,35 +594,41 @@ impl ClientMessage {
         })
     }
 
-    /// Register a buffer with one memory object in IPC attachment slot zero.
+    /// Whether the request carries exactly one capability, in IPC attachment
+    /// slot zero: a buffer's memory object or the notification to raise.
+    fn carries_capability(self) -> bool {
+        matches!(
+            self.event,
+            ClientEvent::RegisterBuffer { .. } | ClientEvent::SelectWake { .. }
+        )
+    }
+
+    /// Write a request that carries a capability: `RegisterBuffer` with its
+    /// memory object, or `SelectWake` with its notification.
     pub fn write_registration(
         self,
         message: &mut libtoren::Message<'_>,
-        memory: libtoren::Handle,
+        capability: libtoren::Handle,
     ) -> Result<(), DecodeError> {
-        if !matches!(self.event, ClientEvent::RegisterBuffer { .. })
-            || message.caps().next().is_some()
-        {
+        if !self.carries_capability() || message.caps().next().is_some() {
             return Err(DecodeError::Value);
         }
         self.write_ipc(message)?;
-        message.push_cap(memory).map_err(|_| DecodeError::Value)
+        message.push_cap(capability).map_err(|_| DecodeError::Value)
     }
 
-    /// Decode a client request and require exactly one attachment on RegisterBuffer only.
-    /// The receiver must validate the capability kind and rights before mapping it.
+    /// Decode a client request and require exactly one attachment on RegisterBuffer and
+    /// SelectWake only. The receiver must validate the capability's kind and rights before use.
     pub fn read_with_attachment(
         message: &libtoren::Message<'_>,
     ) -> Result<(Self, Option<libtoren::Handle>), DecodeError> {
         let request = Self::decode(message.bytes())?;
         let mut caps = message.caps();
-        let memory = caps.next();
-        if memory.is_some() != matches!(request.event, ClientEvent::RegisterBuffer { .. })
-            || caps.next().is_some()
-        {
+        let capability = caps.next();
+        if capability.is_some() != request.carries_capability() || caps.next().is_some() {
             return Err(DecodeError::Value);
         }
-        Ok((request, memory))
+        Ok((request, capability))
     }
 
     pub fn read_ipc(message: &libtoren::Message<'_>) -> Result<Self, DecodeError> {
@@ -631,6 +674,7 @@ impl CompositorMessage {
                 encode_words(output, 26, &[g, u64::from(code), u64::from(pressed)])
             }
             CompositorEvent::PointerSelected => encode_words(output, 30, &[g]),
+            CompositorEvent::WakeSelected => encode_words(output, 46, &[g]),
             CompositorEvent::Activity { focused, minimized } if !(focused && minimized) => {
                 encode_words(output, 43, &[g, u64::from(focused), u64::from(minimized)])
             }
@@ -676,11 +720,12 @@ impl CompositorMessage {
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let packet = decode_packet(bytes)?;
         let (generation, event) = match packet.op {
-            2 | 4 | 5 | 13 | 22 | 24 | 30 | 33 | 34 => {
+            2 | 4 | 5 | 13 | 22 | 24 | 30 | 33 | 34 | 46 => {
                 let [g] = decode_words(packet.payload)?;
                 let event = match packet.op {
                     2 => CompositorEvent::Connected,
                     30 => CompositorEvent::PointerSelected,
+                    46 => CompositorEvent::WakeSelected,
                     33 => CompositorEvent::SizeRequested,
                     34 => CompositorEvent::StateRequested,
                     4 => CompositorEvent::DrawNext,

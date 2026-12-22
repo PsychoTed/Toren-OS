@@ -135,7 +135,7 @@ impl Pixels {
     /// it and passed on only read rights (ADR-0020 forbids references to
     /// memory another process can change). Readers such as the compositor
     /// may see a frame half painted, which is harmless to this process.
-    #[allow(dead_code)] // Only toren-app paints in place.
+    #[allow(dead_code)] // Only the terminal and toren-app paint in place.
     pub unsafe fn pixels_mut(&mut self) -> Result<&mut [[u8; 4]], Error> {
         if !self.writable {
             return Err(Error::InvalidArgument);
@@ -147,22 +147,6 @@ impl Pixels {
         Ok(unsafe {
             core::slice::from_raw_parts_mut(self.address as *mut [u8; 4], self.length / 4)
         })
-    }
-
-    /// Write one pixel (four bytes) at pixel `index`.
-    #[allow(dead_code)] // Only the terminal draws pixel by pixel.
-    pub fn put(&mut self, index: usize, pixel: [u8; 4]) -> Result<(), Error> {
-        if !self.writable || index >= self.length / 4 {
-            return Err(Error::InvalidArgument);
-        }
-        // SAFETY: The four bytes are in the writable, page-aligned mapping,
-        // outside Rust allocations, so the u32 is aligned. No reference to
-        // shared bytes is formed.
-        unsafe {
-            core::ptr::without_provenance_mut::<u32>(self.address as usize + index * 4)
-                .write_volatile(u32::from_ne_bytes(pixel))
-        };
-        Ok(())
     }
 
     #[allow(dead_code)] // Only the server reads.
@@ -178,14 +162,64 @@ impl Pixels {
         if snapshot.len() != self.length {
             return false;
         }
-        for (offset, byte) in snapshot.iter_mut().enumerate() {
-            // SAFETY: Each byte is in the live mapping. The snapshot is
-            // private, so further writes by the client cannot affect it.
-            *byte = unsafe {
-                core::ptr::without_provenance::<u8>(self.address as usize + offset).read_volatile()
-            };
+        // SAFETY: The whole mapping is live and as long as the snapshot,
+        // which is private: further writes by the client cannot affect it.
+        unsafe { copy_shared(self.address as usize, snapshot) };
+        true
+    }
+
+    /// Copy the rows of `part` out of a buffer whose rows are `row` bytes,
+    /// one behind the other into `snapshot`, which must be exactly as long.
+    #[allow(dead_code)] // Only the compositor copies parts of a frame.
+    pub fn copy_part(&self, row: usize, part: Damage, snapshot: &mut [u8]) -> bool {
+        let (left, width) = (part.x as usize * 4, part.width as usize * 4);
+        let (top, height) = (part.y as usize, part.height as usize);
+        if width == 0
+            || height == 0
+            || left + width > row
+            || (top + height) * row > self.length
+            || snapshot.len() != width * height
+        {
+            return false;
+        }
+        for (y, out) in snapshot.chunks_exact_mut(width).enumerate() {
+            let from = self.address as usize + (top + y) * row + left;
+            // SAFETY: Checked above: the row's bytes lie in the live
+            // mapping, and `out` is private.
+            unsafe { copy_shared(from, out) };
         }
         true
+    }
+}
+
+/// Copy memory another process may be writing: no reference to it is formed,
+/// and a torn pixel is only a wrong colour.
+///
+/// # Safety
+/// `out.len()` bytes from `from` must be mapped readable, outside Rust
+/// allocations.
+unsafe fn copy_shared(from: usize, out: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: The caller vouches for the source and `out` is exclusive. The
+    // direction flag is clear, as the ABI requires, and the instruction
+    // changes nothing but the named registers and `out`.
+    unsafe {
+        core::arch::asm!(
+            // Quadwords: quick on every x86-64, unlike byte moves.
+            "rep movsq",
+            "mov rcx, {tail}",
+            "rep movsb",
+            tail = in(reg) out.len() % 8,
+            inout("rcx") out.len() / 8 => _,
+            inout("rsi") from => _,
+            inout("rdi") out.as_mut_ptr() => _,
+            options(nostack, preserves_flags),
+        )
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    for (offset, byte) in out.iter_mut().enumerate() {
+        // SAFETY: as the caller promises.
+        *byte = unsafe { core::ptr::without_provenance::<u8>(from + offset).read_volatile() };
     }
 }
 

@@ -696,3 +696,16 @@ fn a_canvas_is_clipped_to_its_rectangle() {
     let has = |rgb: [u8; 3]| solo.iter().any(|p| [p[0], p[1], p[2]] == rgb);
     assert!(has(night.error) && has(night.accent) && has([0, 200, 0]));
 }
+
+#[test]
+fn a_repaint_covers_little_more_than_the_change() {
+    let mut ui = ui();
+    let mut frame = vec![[0; 4]; SIZE.width * SIZE.height];
+    ui.paint(&mut frame);
+    let (x, y) = cell_center(4);
+    click(&mut ui, x, y, Button::Secondary);
+    let changed = ui.repaint(&mut frame).unwrap();
+    // The flagged cell and its focus ring, 100 pixels wide.
+    assert!(changed.width <= 110 && changed.height <= 110, "{changed:?}");
+    assert!(changed.x as i32 <= x && changed.y as i32 <= y);
+}

@@ -46,7 +46,7 @@ mod target {
     extern crate alloc;
 
     use crate::blockproto::{
-        self, D_COUNT, D_DRIVER, D_MODEL, D_SECTOR_SIZE, D_SECTORS, D_TABLE, DESCRIBE,
+        self, D_COUNT, D_DRIVER, D_MODEL, D_SECTOR_SIZE, D_SECTORS, D_STATUS, D_TABLE, DESCRIBE,
         DESCRIBE_HEADER, ERR_DENIED, ERR_NO_VOLUME, FAILURE, OK, OPEN, R_FIRST, R_LAST, R_MBR_TYPE,
         R_NUMBER, R_TYPE, RECORD, TABLE_GPT, TABLE_MBR, TABLE_NONE, WINDOW_BYTES, WINDOW_PAGES,
     };
@@ -891,6 +891,13 @@ mod target {
                     return Err(Fail::Text(
                         "the partition table is damaged: nothing is read",
                     ));
+                }
+                if reply[D_TABLE] == TABLE_MBR {
+                    for (bit, text) in crate::gpt::MBR_PROBLEMS {
+                        if reply[D_STATUS] & bit != 0 {
+                            let _ = writeln!(out, "  warning: {text}");
+                        }
+                    }
                 }
             }
             if count == 0 || DESCRIBE_HEADER + count * RECORD > len {

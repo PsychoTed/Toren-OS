@@ -326,11 +326,6 @@ impl<H: X86HostOps> X86Vcpu<H> {
         }
     }
 
-    /// Handle a guest local-APIC end-of-interrupt notification.
-    pub fn handle_eoi(&mut self) -> Option<u8> {
-        dispatch_vcpu!(self, handle_eoi)
-    }
-
     /// Set the guest return register value.
     pub fn set_return_value(&mut self, value: usize) {
         dispatch_vcpu!(self, set_return_value, value)
@@ -373,46 +368,6 @@ pub fn selected_nested_paging_format() -> X86VcpuResult<X86NestedPagingFormat> {
     match selected_backend().ok_or(X86VcpuError::BadState)? {
         X86VirtualizationBackend::Vmx => Ok(X86NestedPagingFormat::Ept),
         X86VirtualizationBackend::Svm => Ok(X86NestedPagingFormat::Npt),
-    }
-}
-
-/// Return whether the selected backend needs an APIC-access backing page.
-///
-/// # Errors
-///
-/// Returns [`X86VcpuError::BadState`] when initialization has not selected a backend.
-pub fn requires_apic_access_page() -> X86VcpuResult<bool> {
-    Ok(matches!(
-        selected_backend().ok_or(X86VcpuError::BadState)?,
-        X86VirtualizationBackend::Vmx
-    ))
-}
-
-/// Return the guest physical address reserved for the APIC-access page.
-///
-/// # Errors
-///
-/// Returns [`X86VcpuError::BadState`] when no backend has been selected and
-/// [`X86VcpuError::Unsupported`] when the selected backend is SVM.
-pub fn apic_access_page_gpa() -> X86VcpuResult<X86GuestPhysAddr> {
-    match selected_backend() {
-        Some(X86VirtualizationBackend::Vmx) => Ok(X86GuestPhysAddr::from(X86_LOCAL_APIC_GPA)),
-        Some(X86VirtualizationBackend::Svm) => Err(X86VcpuError::Unsupported),
-        None => Err(X86VcpuError::BadState),
-    }
-}
-
-/// Return the host page that backs the APIC-access page.
-///
-/// # Errors
-///
-/// Returns [`X86VcpuError::BadState`] when no backend has been selected and
-/// [`X86VcpuError::Unsupported`] when the selected backend is SVM.
-pub fn apic_access_page_addr<H: X86HostOps>() -> X86VcpuResult<X86HostPhysAddr> {
-    match selected_backend() {
-        Some(X86VirtualizationBackend::Vmx) => Ok(crate::vmx::x86_apic_access_page_addr::<H>()),
-        Some(X86VirtualizationBackend::Svm) => Err(X86VcpuError::Unsupported),
-        None => Err(X86VcpuError::BadState),
     }
 }
 

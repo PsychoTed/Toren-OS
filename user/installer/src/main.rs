@@ -383,6 +383,11 @@ mod target {
         if count < disk.partitions as usize {
             say!("    ... and {} more\n", disk.partitions as usize - count);
         }
+        for (bit, text) in gpt::MBR_PROBLEMS {
+            if disk.status & bit != 0 {
+                say!("    warning: {text}\n");
+            }
+        }
         Ok(disk)
     }
 

@@ -283,10 +283,17 @@ fn probe(
         (Kind::Gpt, None) => report(format_args!(
             "{name}: GPT with {used} partition(s), none of them Toren's: not serving the disk\n"
         )),
-        (Kind::Mbr, _) => report(format_args!(
-            "{name}: MBR partition table without GPT ({used} partition(s)): listed read-only, \
-             not served\n"
-        )),
+        (Kind::Mbr, _) => {
+            report(format_args!(
+                "{name}: MBR partition table without GPT ({used} partition(s)): listed read-only, \
+                 not served\n"
+            ));
+            for (bit, text) in gpt::MBR_PROBLEMS {
+                if table.status & bit != 0 {
+                    report(format_args!("{name}: WARNING {text}\n"));
+                }
+            }
+        }
         (Kind::Damaged(why), _) => report(format_args!(
             "{name}: WARNING damaged partition table ({why}): not serving the disk\n"
         )),

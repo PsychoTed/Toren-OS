@@ -166,7 +166,9 @@ shell `foreign ...`  --spawn-->  fsread (one command, then exit)
 * **MBR logical partitions.** `gpt.rs` follows the EBR chain of the first
   extended partition (at most 16 logical partitions; every EBR and partition
   must lie inside the extended one and each link must point forward, so a
-  damaged or looping chain only ends the list).
+  damaged or looping chain only ends the list). A list that is not complete
+  (damaged chain, more than 16, a second extended partition) says so in the
+  driver's log line, `lsblk`, `foreign list` and the installer (DOS-242).
 * **`fsread`** (user/fsread) runs one command and exits: `list`, `ls`, `cat`
   (text up to 4 MiB, control characters replaced), `copy`. A one-shot
   process, not a server: each command starts from a fresh address space, and

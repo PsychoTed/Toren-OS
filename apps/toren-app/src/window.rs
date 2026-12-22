@@ -2,11 +2,10 @@
 //! The window loop: the compositor protocol around a toolkit [`Ui`].
 //!
 //! Generalised from the terminal's hand-rolled loop
-//! (`user/terminal/src/window.rs`). The GUI protocol answers one call at a
-//! time per window and a parked `WaitEvent` cannot be woken by the
-//! settings watcher, so this loop polls like the terminal: it drains the
-//! compositor's events and input, draws, then sleeps on the window's
-//! notification (settings changes) for at most [`IDLE_MS`].
+//! (`user/terminal/src/window.rs`). One notification wakes the loop for the
+//! compositor's events (`SelectWake`, protocol 14) and for settings
+//! changes. Each turn drains the events and input, then paints and submits
+//! only the rectangle that changed (GUI-133).
 
 extern crate alloc;
 
@@ -30,8 +29,12 @@ use toren_gui_proto::{
     toolkit::WindowEndpoint,
 };
 
-/// Longest sleep between polls of the compositor while nothing happens.
-const IDLE_MS: u64 = 16;
+/// Longest sleep while nothing happens. Everything wakes the loop by
+/// itself; this is how soon it notices that the compositor has died.
+const IDLE_MS: u64 = 250;
+/// The notification's bit for the compositor's events (the settings watcher
+/// uses bit 1).
+const EVENTS: u64 = 1 << 2;
 /// Input events handled per pass, so a flood cannot starve drawing.
 const INPUT_PER_PASS: usize = 64;
 
@@ -365,6 +368,8 @@ struct Surface {
     alternate: bool,
     /// The output scale in percent from the `Configure` (protocol 11).
     scale: u16,
+    /// The buffer holds the frame the toolkit painted last.
+    painted: bool,
 }
 
 impl Surface {
@@ -400,6 +405,7 @@ impl Surface {
             configure,
             alternate,
             scale,
+            painted: false,
         })
     }
 
@@ -434,9 +440,10 @@ impl Surface {
         ui.resize(self.size());
     }
 
-    /// Paint the whole window straight into the shared buffer (GUI-123:
-    /// no window-sized frame on the heap).
-    fn draw<A: App>(&mut self, ui: &mut Ui<A>) -> Result<(), Error> {
+    /// Paint what changed straight into the shared buffer (GUI-123: no
+    /// window-sized frame on the heap). Returns that part of the window,
+    /// `None` if it looks as before.
+    fn draw<A: App>(&mut self, ui: &mut Ui<A>) -> Result<Option<Damage>, Error> {
         let size = self.size();
         self.fit(ui);
         let pixels = self.pixels.as_mut().ok_or(Error::InvalidArgument)?;
@@ -446,11 +453,33 @@ impl Surface {
         if frame.len() != size.width * size.height {
             return Err(Error::InvalidArgument);
         }
-        ui.paint(frame);
-        for pixel in frame.iter_mut() {
-            *pixel = crate::bgr0(*pixel);
+        // A frame that answers a configure is a whole one.
+        let part = if self.painted && self.configure == 0 {
+            let Some(part) = ui.repaint(frame) else {
+                return Ok(None);
+            };
+            Damage {
+                x: part.x,
+                y: part.y,
+                width: part.width,
+                height: part.height,
+            }
+        } else {
+            ui.paint(frame);
+            self.damage
+        };
+        self.painted = true;
+        let (left, right) = (part.x as usize, (part.x + part.width) as usize);
+        for row in frame
+            .chunks_exact_mut(size.width)
+            .skip(part.y as usize)
+            .take(part.height as usize)
+        {
+            for pixel in &mut row[left..right] {
+                *pixel = crate::bgr0(*pixel);
+            }
         }
-        Ok(())
+        Ok(Some(part))
     }
 }
 
@@ -519,6 +548,12 @@ fn run_window<A: App>(
     if request(ep, ClientEvent::SelectPointer)? != CompositorEvent::PointerSelected {
         return Err(Error::InvalidArgument);
     }
+    let raise = state.notify.0.derive(rights::SEND, flags::TRANSFERABLE)?;
+    let select = ClientEvent::SelectWake { bits: EVENTS };
+    if exchange(ep, select, Some(raise.handle()))? != CompositorEvent::WakeSelected {
+        return Err(Error::InvalidArgument);
+    }
+    drop(raise);
     // The answer is the window's focus and minimize state now; each change
     // follows as an event.
     match request(ep, ClientEvent::SelectActivity)? {
@@ -699,18 +734,25 @@ fn run_window<A: App>(
             let target = candidate.as_mut().unwrap_or(&mut active);
             #[cfg(feature = "test-trace")]
             let started = stats_now();
-            target.draw(ui)?;
+            let damage = target.draw(ui)?;
             #[cfg(feature = "test-trace")]
             let drawn = stats_now();
             #[cfg(feature = "test-trace")]
             {
                 state.stats.draw += drawn.saturating_sub(started);
             }
+            let Some(damage) = damage else {
+                // The app changed, its picture did not.
+                #[cfg(feature = "test-trace")]
+                trace(ui, state);
+                dirty = false;
+                continue;
+            };
             let submit = ClientEvent::Submit {
                 frame: serial,
                 buffer: target.buffer,
                 configure_serial: target.configure,
-                damage: target.damage,
+                damage,
             };
             let mut reply = request(ep, submit)?;
             if reply == CompositorEvent::Rejected(Rejection::UnknownBuffer) {

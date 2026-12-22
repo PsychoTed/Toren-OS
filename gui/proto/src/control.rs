@@ -25,6 +25,11 @@ pub enum Request {
     /// The caller replies with the window's current `Activity` and from
     /// then on queues each change.
     SelectActivity,
+    /// The caller checks the attached notification, then replies
+    /// `WakeSelected` and raises `bits` in it when an event waits.
+    SelectWake {
+        bits: u64,
+    },
     SetTitle(Title),
     /// Record the app's size wish. Allowed before the first `Configure`, so
     /// the caller can set the initial size with [`Session::set_size`], and
@@ -119,6 +124,9 @@ impl Session {
                 (Startup::Ready, ClientEvent::SelectPointer) => return Request::SelectPointer,
                 (Startup::Ready, ClientEvent::SelectActivity) => {
                     return Request::SelectActivity;
+                }
+                (Startup::Ready, ClientEvent::SelectWake { bits }) => {
+                    return Request::SelectWake { bits };
                 }
                 (Startup::Ready, ClientEvent::NextEvent) => {
                     return Request::Poll;
