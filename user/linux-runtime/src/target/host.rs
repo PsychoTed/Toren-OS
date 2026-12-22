@@ -31,6 +31,8 @@ pub struct Toren {
     pages: Pages,
     /// The program's code, which the kernel mapped when it created the process.
     code: Vec<Range<u64>>,
+    /// The right to turn pages into code (`new-code`, ADR-0047).
+    new_code: Handle,
     files: Disk<FileService>,
     pipes: PipeTable,
     alone: Alone,
@@ -120,6 +122,7 @@ fn new_pages(range: Range<u64>, flags: u64) -> Result<(), HostError> {
 impl Toren {
     pub fn new(
         code: Vec<Range<u64>>,
+        new_code: Handle,
         files: Disk<FileService>,
         input: &'static Input,
         console: Option<Handle>,
@@ -128,6 +131,7 @@ impl Toren {
         Toren {
             pages: Pages::default(),
             code,
+            new_code,
             files,
             pipes: PipeTable::default(),
             alone: Alone,
@@ -140,6 +144,17 @@ impl Toren {
             deadline: u64::MAX,
             deadline_is_new: false,
             yields: false,
+        }
+    }
+
+    /// Pages from `new_pages` become code, which cannot be written.
+    fn make_code(&self, range: &Range<u64>) -> Result<(), HostError> {
+        // SAFETY: the program's own pages, which the runtime has no references to. What the code
+        // does is as much the program's own doing as what the rest of its code does.
+        unsafe {
+            libtoren::mem_make_code(range.start, range.end - range.start, self.new_code)
+                .map(drop)
+                .map_err(host_error)
         }
     }
 
@@ -213,10 +228,16 @@ impl Host for Toren {
             Protection::None => (State::Reserved, None),
             Protection::Read => (State::ReadOnly, Some(0)),
             Protection::ReadWrite => (State::Writable, Some(MAP_WRITE)),
-            Protection::ReadExecute => return Err(HostError::NotSupported),
+            Protection::ReadExecute => (State::NewCode, Some(0)),
         };
         if let Some(flags) = flags {
             new_pages(range.clone(), flags)?;
+        }
+        if state == State::NewCode
+            && let Err(e) = self.make_code(&range)
+        {
+            drop_pages(range);
+            return Err(e);
         }
         self.pages.insert(range, state);
         Ok(())
@@ -225,7 +246,13 @@ impl Host for Toren {
     fn map_code(&mut self, addr: u64, len: u64, at: u64, code: &[u8]) -> Result<(), HostError> {
         let range = addr..addr + len;
         let index = self.code.iter().position(|c| *c == range);
-        let index = index.ok_or(HostError::NotSupported)?;
+        let Some(index) = index else {
+            // Not in the file that the process started from: what `execve` loads, or a program's
+            // interpreter.
+            self.map(addr, len, Protection::ReadWrite)?;
+            let filled = self.write_memory(at, code);
+            return filled.and_then(|()| self.protect(addr, len, Protection::ReadExecute));
+        };
         // SAFETY: the kernel mapped the range from the file that the launcher made, and nothing
         // changes it. `at` and the code are inside, as the library checked.
         let mapped = unsafe { core::slice::from_raw_parts(at as *const u8, code.len()) };
@@ -247,7 +274,7 @@ impl Host for Toren {
         Ok(())
     }
 
-    /// New code is not possible yet. The program's own code stays readable whatever it asks for.
+    /// The code that the kernel mapped stays code, readable, whatever the program asks for.
     fn protect(&mut self, addr: u64, len: u64, prot: Protection) -> Result<(), HostError> {
         use libtoren::Access;
         let parts = self.pages.parts(addr..addr + len);
@@ -255,10 +282,7 @@ impl Host for Toren {
             Protection::None => (State::Closed, Access::None),
             Protection::Read => (State::ReadOnly, Access::Read),
             Protection::ReadWrite => (State::Writable, Access::ReadWrite),
-            Protection::ReadExecute => {
-                let is_code = parts.iter().all(|(_, state)| *state == State::Code);
-                return is_code.then_some(()).ok_or(HostError::NotSupported);
-            }
+            Protection::ReadExecute => (State::NewCode, Access::Read),
         };
         if new == State::Writable && parts.iter().any(|(_, state)| *state == State::Code) {
             return Err(HostError::NotSupported);
@@ -270,7 +294,12 @@ impl Host for Toren {
                 State::Reserved => {
                     let flags = if new == State::Writable { MAP_WRITE } else { 0 };
                     new_pages(range.clone(), flags)?;
+                    if new == State::NewCode {
+                        self.pages.insert(range.clone(), State::ReadOnly);
+                        self.make_code(&range)?;
+                    }
                 }
+                _ if new == State::NewCode => self.make_code(&range)?,
                 // SAFETY: the program's own pages from `new_pages`. The runtime has no references
                 // to them.
                 _ => unsafe { libtoren::mem_protect(range.start, range.end - range.start, access) }
@@ -402,9 +431,11 @@ impl Host for Toren {
         self.threads.start(registers, fs_base)
     }
 
-    /// Only `execve` needs it, and that ends the program on Toren, which cannot map new code yet. The
-    /// library answers none of the others' calls any more.
-    fn end_other_threads(&mut self) {}
+    /// Only `execve` needs it. A thread that makes no system calls cannot be stopped yet, and its
+    /// memory is about to go.
+    fn end_other_threads(&mut self) {
+        super::fail("a program with several threads cannot start another in its place yet");
+    }
 
     fn interrupt_at(&mut self, deadline: u64) {
         self.deadline_is_new |= deadline != self.deadline;

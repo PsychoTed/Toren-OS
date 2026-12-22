@@ -25,6 +25,7 @@ process_spawn
 programs
 table_quota
 unmap_batch
+user_code
 user_demand
 user_protect
 user_relro

@@ -12,7 +12,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 53;
+pub const ABI_MINOR: u64 = 56;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -905,29 +905,51 @@ fn mem_read_only([addr, len, rest @ ..]: [u64; 6]) -> (u64, u64) {
 
 /// `mem_protect(addr, len, access)`: what the program may do with its own
 /// pages from `mem_map` from now on: nothing (0), read (`PROTECT_READ`), or
-/// read and write. All or nothing. Never execute, as in `mem_map`, and not
+/// read and write, or read and execute (`may_make_code`). All or nothing. Not
 /// pages that `mem_read_only` has locked. Value: page count.
-fn mem_protect([addr, len, access, rest @ ..]: [u64; 6]) -> (u64, u64) {
+fn mem_protect([addr, len, access, code, rest @ ..]: [u64; 6]) -> (u64, u64) {
     use crate::arch::paging::Access;
-    if access & !(PROTECT_READ | PROTECT_WRITE | PROTECT_EXEC) != 0 || rest != [0; 3] {
-        return (INVALID_ARGUMENT, 0);
+    if access & (PROTECT_WRITE | PROTECT_EXEC) == PROTECT_WRITE | PROTECT_EXEC {
+        return (WX_VIOLATION, 0);
     }
-    if access & PROTECT_EXEC != 0 {
-        return (if access & PROTECT_WRITE != 0 { WX_VIOLATION } else { NOT_SUPPORTED }, 0);
-    }
+    const READ_WRITE: u64 = PROTECT_READ | PROTECT_WRITE;
+    const READ_EXEC: u64 = PROTECT_READ | PROTECT_EXEC;
     let access = match access {
         0 => Access::None,
         PROTECT_READ => Access::Read,
-        // The hardware has no pages that can only be written.
-        PROTECT_WRITE => return (INVALID_ARGUMENT, 0),
-        _ => Access::ReadWrite,
+        READ_WRITE => Access::ReadWrite,
+        READ_EXEC => Access::ReadExecute,
+        // The hardware has no pages that can only be written or executed.
+        _ => return (INVALID_ARGUMENT, 0),
     };
+    if rest != [0; 2] || access != Access::ReadExecute && code != 0 {
+        return (INVALID_ARGUMENT, 0);
+    }
     let Some((addr, pages)) = user_pages(addr, len, crate::process::MAX_PAGES_PER_PROCESS) else { return (INVALID_ARGUMENT, 0) };
     let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
+    if access == Access::ReadExecute && let Err(e) = may_make_code(&p, code) {
+        return (e, 0);
+    }
     if !p.space().protect(addr, pages, access) {
         return (INVALID_ARGUMENT, 0);
     }
     (OK, pages)
+}
+
+/// Whether `p` may turn its own pages into code, with the `new-code`
+/// capability `handle` (ADR-0047). So far only the runtime of a Linux program
+/// may, so for native programs even the capability is not enough.
+fn may_make_code(p: &crate::process::Process, handle: u64) -> Result<(), u64> {
+    use crate::cap::{Object, rights};
+    if p.personality() != crate::process::Personality::Linux {
+        return Err(NOT_SUPPORTED);
+    }
+    let handle = u32::try_from(handle).map_err(|_| INVALID_HANDLE)?;
+    match p.caps().object(handle, rights::EXECUTE) {
+        Ok(Object::NewCode) => Ok(()),
+        Ok(_) => Err(CAP_DENIED),
+        Err(e) => Err(crate::ipc::cap_code(e)),
+    }
 }
 
 /// `syscall_redirect(entry, code, len)`: see `process::redirect_syscalls`.
