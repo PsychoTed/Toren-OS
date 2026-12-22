@@ -14,10 +14,12 @@
 //! Keys are u32 records: a Unicode scalar value for a character, or one of
 //! the `KEY_*` codes above U+10FFFF for an editing key. Text is UTF-8; the
 //! only escape sequences honoured are SGR colours (`ESC [ … m`, mapped to
-//! the console's palette) and `ESC [ 2 J` (clear the screen). Every other
-//! escape and control character except `\n`, `\r`, `\t` and backspace is
-//! dropped, so a program cannot move the cursor over other output or reach
-//! the serial line's terminal with arbitrary sequences.
+//! the console's palette), `ESC [ 2 J` (clear the screen) and, in
+//! `console_write` alone, those that move the cursor and erase
+//! (`Console::control`, ABI 0.49). Every other escape and control character
+//! except `\n`, `\r`, `\t` and backspace is dropped, so a program without a
+//! `console` capability cannot move the cursor over other output, and none
+//! reaches the serial line's terminal with arbitrary sequences.
 //!
 //! **Pseudo-consoles (ABI 0.33).** A console can also belong to a terminal
 //! window instead of the screen ([`Terminal::create_pty`]): its output then
@@ -410,7 +412,7 @@ pub fn encode(key: Key) -> Option<u32> {
 pub fn write(text: &str) {
     let mut c = CONSOLE.lock();
     c.log_begin();
-    emit(&mut c, text);
+    emit(&mut c, text, false);
     c.log_end();
 }
 
@@ -419,38 +421,63 @@ pub fn write(text: &str) {
 fn write_console(text: &str) {
     let mut c = CONSOLE.lock();
     c.shell_begin();
-    emit(&mut c, text);
+    emit(&mut c, text, true);
     c.shell_end(text);
 }
 
-/// The filter of [`write`] on a locked console.
-pub(crate) fn emit(c: &mut crate::console::Console, text: &str) {
+/// `ESC [ parameters final`, once the `ESC` is read.
+pub(crate) struct Escape {
+    params: [u8; 16],
+    pub last: char,
+}
+
+impl Escape {
+    /// `None` for one that nothing here honours: another kind, a private one (`ESC [ ? 25 l`), or
+    /// one with more than 16 bytes of parameters. It is read to its end all the same.
+    pub fn read(chars: &mut core::str::Chars) -> Option<Escape> {
+        if chars.next() != Some('[') {
+            return None;
+        }
+        let mut params = [0u8; 16];
+        let mut slots = params.iter_mut();
+        let mut known = true;
+        for p in chars {
+            match p {
+                '0'..='9' | ';' => match slots.next() {
+                    Some(slot) => *slot = p as u8,
+                    None => known = false,
+                },
+                // The other parameter bytes and the intermediate ones (ECMA-48, 5.4).
+                ' '..='?' => known = false,
+                last => return known.then_some(Escape { params, last }),
+            }
+        }
+        None
+    }
+
+    fn params(&self) -> &str {
+        core::str::from_utf8(&self.params).unwrap_or("").trim_end_matches('\0')
+    }
+
+    /// The first two parameters; 0 if left out.
+    pub fn numbers(&self) -> [usize; 2] {
+        let mut all = self.params().split(';').map(|p| p.parse().unwrap_or(0));
+        [all.next().unwrap_or(0), all.next().unwrap_or(0)]
+    }
+}
+
+/// The filter of [`write`] on a locked console. With `cursor` it also honours the sequences that
+/// move the cursor and erase ([`crate::console::Console::control`]).
+pub(crate) fn emit(c: &mut crate::console::Console, text: &str, cursor: bool) {
     let mut chars = text.chars();
     while let Some(ch) = chars.next() {
         match ch {
-            '\x1b' => {
-                if chars.next() != Some('[') {
-                    continue;
-                }
-                // Parameters: digits and ';', at most 16 of them.
-                let mut params = [0u8; 16];
-                let mut slots = params.iter_mut();
-                let mut last = None;
-                for p in chars.by_ref() {
-                    if (p.is_ascii_digit() || p == ';') && let Some(slot) = slots.next() {
-                        *slot = p as u8;
-                    } else {
-                        last = Some(p);
-                        break;
-                    }
-                }
-                let params = core::str::from_utf8(&params).unwrap_or("").trim_end_matches('\0');
-                match last {
-                    Some('m') => c.set_color(sgr_color(params)),
-                    Some('J') if params == "2" => c.clear(),
-                    _ => {}
-                }
-            }
+            '\x1b' => match Escape::read(&mut chars) {
+                Some(e) if e.last == 'm' => c.set_color(sgr_color(e.params())),
+                Some(e) if e.last == 'J' && e.params() == "2" => c.clear(),
+                Some(e) if cursor => c.control(e.last, e.numbers()),
+                _ => {}
+            },
             '\n' | '\r' | '\t' | '\x08' => c.put_char(ch),
             ch if ch.is_control() => {}
             ch => c.put_char(ch),

@@ -9,7 +9,7 @@ use crate::memory::{CHUNK, check_user};
 use crate::paths::{Found, Location, allowed, resolve};
 use crate::{
     Clock, End, Entry, Errno, Files, Host, HostError, Kind, Metadata, Node, OpenFile, OpenState,
-    Pipes, Process, Source, Stream,
+    Pipes, Process, Source, Stream, Terminal,
 };
 use alloc::vec::Vec;
 use linux_raw_sys::{general as raw, ioctl};
@@ -372,8 +372,17 @@ impl Process {
         }
         let n = match file {
             Object::Console { input: true, .. } => {
+                let patience = match host.console_size() {
+                    Some(_) if deadline != 0 => host.terminal().patience(),
+                    _ => None,
+                };
+                let deadline = match patience {
+                    None => deadline,
+                    Some(time) => self.deadline(host, time),
+                };
                 if !self.wait(host, &[Source::ConsoleInput], deadline)? {
-                    return Err(Errno::EAGAIN);
+                    // A terminal that waits only for a time then has read nothing.
+                    return patience.map(|_| 0).ok_or(Errno::EAGAIN);
                 }
                 host.read_console(buf)?
             }
@@ -897,6 +906,28 @@ impl Process {
                 self.memory.write(host, arg, &[a, b, c, d, 0, 0, 0, 0])?;
                 Ok(0)
             }
+            ioctl::TCGETS => {
+                let settings = host.terminal().to_bytes();
+                self.memory.write(host, arg, &settings)?;
+                Ok(0)
+            }
+            // Output is never kept back, so there is nothing to wait for before the change.
+            request @ (ioctl::TCSETS | ioctl::TCSETSW | ioctl::TCSETSF) => {
+                let settings = Terminal::from_bytes(self.get(host, arg)?);
+                if request == ioctl::TCSETSF {
+                    host.drop_console_input();
+                }
+                host.set_terminal(&settings);
+                Ok(0)
+            }
+            ioctl::TCFLSH => match int(arg) {
+                raw::TCIFLUSH | raw::TCIOFLUSH => {
+                    host.drop_console_input();
+                    Ok(0)
+                }
+                raw::TCOFLUSH => Ok(0),
+                _ => Err(Errno::EINVAL),
+            },
             _ => Err(Errno::ENOTTY),
         }
     }
@@ -1753,6 +1784,83 @@ pub mod tests {
             1 => Just(raw::__NR_exit),
         ];
         prop::collection::vec((number, prop::array::uniform6(argument())), 1..60)
+    }
+
+    /// `tcgetattr`, `tcsetattr` and `tcflush`, and what they change for reading.
+    #[test]
+    fn terminal() {
+        let mut host = TestHost::default();
+        let mut p = start(&mut host);
+        let mut ask = |host: &mut TestHost, number, args| {
+            let [rdi, rsi, rdx, r10, r8, r9] = args;
+            let mut registers = Registers {
+                rax: u64::from(number),
+                rdi,
+                rsi,
+                rdx,
+                r10,
+                r8,
+                r9,
+                ..Registers::default()
+            };
+            assert_eq!(
+                testing::syscall(&mut p, host, &mut registers),
+                Outcome::Continue
+            );
+            registers.rax as i64
+        };
+        let ioctl = |request: u32, arg| (raw::__NR_ioctl, [0, request.into(), arg, 0, 0, 0]);
+        let read = (raw::__NR_read, [0, BUFFER, 10, 0, 0, 0]);
+        let no_terminal = -i64::from(linux_raw_sys::errno::ENOTTY);
+
+        let (get, set) = (ioctl(ioctl::TCGETS, BUFFER), ioctl(ioctl::TCSETS, BUFFER));
+        assert_eq!(ask(&mut host, get.0, get.1), no_terminal);
+        host.size = Some((0, 0));
+        assert_eq!(ask(&mut host, get.0, get.1), 0);
+        let mut settings = [0; crate::terminal::SIZE];
+        host.read_memory(BUFFER, &mut settings).unwrap();
+        assert_eq!(settings, Terminal::default().to_bytes());
+
+        // Keys at once, and a read that waits half a second at most.
+        settings[12] &= !(raw::ICANON | raw::ECHO) as u8;
+        settings[17 + raw::VMIN as usize] = 0;
+        settings[17 + raw::VTIME as usize] = 5;
+        host.write_memory(BUFFER, &settings).unwrap();
+        assert_eq!(ask(&mut host, set.0, set.1), 0);
+        assert!(!host.terminal.lines() && !host.terminal.echo() && host.terminal.signals());
+        let before = host.time;
+        assert_eq!(ask(&mut host, read.0, read.1), 0);
+        assert_eq!(host.time - before, 500_000_000);
+        host.input = b"x".into();
+        assert_eq!(ask(&mut host, read.0, read.1), 1);
+
+        // `TCSETSF` and `tcflush` drop what waits; a bad address changes nothing.
+        for (request, arg, answer, left) in [
+            (
+                ioctl::TCSETSF,
+                0,
+                -i64::from(linux_raw_sys::errno::EFAULT),
+                3,
+            ),
+            (
+                ioctl::TCFLSH,
+                9,
+                -i64::from(linux_raw_sys::errno::EINVAL),
+                3,
+            ),
+            (ioctl::TCFLSH, raw::TCOFLUSH.into(), 0, 3),
+            (ioctl::TCFLSH, raw::TCIFLUSH.into(), 0, 0),
+            (ioctl::TCSETSF, DATA, 0, 0),
+        ] {
+            host.input = b"old".into();
+            let (number, args) = ioctl(request, arg);
+            assert_eq!(
+                ask(&mut host, number, args),
+                answer,
+                "{request:#x} {arg:#x}"
+            );
+            assert_eq!(host.input.len(), left);
+        }
     }
 
     proptest! {

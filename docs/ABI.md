@@ -320,7 +320,7 @@ grants neither an ECAM mapping nor a configuration write operation.
 | 38 | `process_ctl` (ABI 0.26) | `handle` (a `process` capability), `op`, `a`, `b` → see op. 1 status (`READ`, `a` = `b` = 0): 0 while the child runs, else kind in bits 32–39 and value in bits 0–31: 1 exited (code), 2 fault (vector), 3 bad return address, 4 killed. 2 kill (`WRITE`, `a` = `b` = 0): the child ends through normal teardown with status killed; an ended child keeps its status. 3 bind (`READ`): raise bits `b` in notification `a` (`SEND`) once the child has fully ended (threads gone, capabilities closed), at once if it already has; `a` = `b` = 0 removes the binding. 4 id (`READ`, `a` = `b` = 0, ABI 0.29): the child's process id, as `ps` and `cap list` show it. 5 output (`READ`, ABI 0.30): copy at most `b` bytes of the captured output to buffer `a` and remove them from the kernel's copy; `b` = 0 only asks how many wait. Value: bytes copied (or waiting), with bit 63 set if output was ever dropped; `NOT_SUPPORTED` for a child spawned without `CAPTURE_OUTPUT`. The text may end inside a UTF-8 character when the buffer is full. Another op: `INVALID_ARGUMENT`. With `KILL_ON_CLOSE`, closing the last capability to the handle kills the child. |
 | 39 | `console_read` (ABI 0.27) | `handle` (a `console` capability, kind 10, with `READ`), `buf`, `max` (1–32) → keys written, u32 little-endian each (see "Console keys"); never blocks, 0 = none waiting. The buffer is checked before any key is taken. The queue holds 512 keys; more are dropped |
 | 40 | `console_bind` (ABI 0.27) | `handle` (`READ`), `notify`, `bits` → 0. Raise `bits` in notification `notify` (`SEND`) when keys arrive, at once if some wait; replaces an earlier binding; `notify` = `bits` = 0 removes it |
-| 41 | `console_write` (ABI 0.27) | `handle` (`WRITE`), `ptr`, `len` (at most 4096, UTF-8) → bytes written. Writes on the text console. Honoured escapes: SGR `ESC [ <n;…> m` (0/39 normal, 1/37/97 bright, 2/90 dim, 32/92 green, 36/96 cyan, 33/93 yellow, 31/91 red; the last colour code wins) and `ESC [ 2 J` (clear the screen). Every other escape sequence and control character except `\n`, `\r`, `\t` and backspace is dropped |
+| 41 | `console_write` (ABI 0.27) | `handle` (`WRITE`), `ptr`, `len` (at most 4096, UTF-8) → bytes written. Writes on the text console. Honoured escapes: SGR `ESC [ <n;…> m` (0/39 normal, 1/37/97 bright, 2/90 dim, 32/92 green, 36/96 cyan, 33/93 yellow, 31/91 red; the last colour code wins), `ESC [ 2 J` (clear the screen, cursor to the top left) and, since ABI 0.49, the sequences that move the cursor or erase (see "Moving the cursor"). Every other escape sequence and control character except `\n`, `\r`, `\t` and backspace is dropped |
 | 42 | `sys_info` (ABI 0.28) | `handle` (a `system-info` capability, kind 11, with `READ`), `kind`, `buf`, `len`, `arg`, 0 → bytes the full answer needs. Writes the answer's records (see "System information") into `buf`, whole records only, at most `len` and at most 64 KiB; a value above `len` means the answer was cut. `arg` is a pid for kind 5 (0 = every process) and must be 0 for the others. `INVALID_ARGUMENT` for an unknown kind, a bad buffer or a nonzero unused argument; `NO_MEMORY` if the kernel cannot build the answer. Only the kernel creates `system-info` capabilities (today for the user shell); they are not transferable |
 | 43 | `launch` (ABI 0.29) | `handle` (a `launcher` capability, kind 12, with `SEND`), `op`, `in`, `in_len`, `out`, `out_len` → see op. `in` is 8 to 4096 bytes: a `u64` argument, then zero or more UTF-8 strings separated by one zero byte (see "Launcher"); the kernel copies it once and checks it before use. `out` gets at most `out_len` bytes. `INVALID_ARGUMENT` for an unknown op, a bad buffer, a malformed request or a name that is not a boot program; `NO_MEMORY`; a failed start as below. Only the kernel creates `launcher` capabilities (today for the user shell); they are not transferable |
 | 44 | `console_host` (ABI 0.33) | `handle` (a `console-host` capability, kind 13), `op`, `a`, `b` → see op. 1 input (`WRITE`): type `b` (1–32) key records from buffer `a`, u32 little-endian each, in the format of "Console keys" (a control character, a surrogate or an unknown editing key is `INVALID_ARGUMENT`); value = keys taken, the rest did not fit (`WOULD_BLOCK` if none did). 2 output (`READ`): move at most `b` (1–4096) bytes of the shell's output to buffer `a`, never half a UTF-8 character; value = bytes, 0 if none wait; the whole buffer is checked first. 3 bind (`READ`): raise bits `b` in notification `a` (`SEND`) when output arrives or the shell has ended, at once if either is so; both 0 remove it. Input answers `PEER_DEAD` once the shell has ended, output once it has also been drained. Another op: `INVALID_ARGUMENT`. See "Pseudo-consoles" |
@@ -493,6 +493,24 @@ the console's scrollback consumes them. Only the kernel creates `console` capabi
 the shell (`kernel/src/user_shell.rs`); while a program owns the screen, keyboard keys go to
 that program's `input` queue instead, and the serial console's keys always come here.
 
+### Moving the cursor (ABI 0.49)
+
+`console_write` honours these, with the numbers of ECMA-48. A number that is left out or 0 counts as 1, except in
+`J` and `K`. The cursor stays on the screen.
+
+| Sequence | Effect |
+|---|---|
+| `ESC [ n A`, `B`, `C`, `D` | `n` up, down, right, left |
+| `ESC [ n G`, `ESC [ n d` | to column `n`, to row `n` |
+| `ESC [ row ; column H` or `f` | to that place |
+| `ESC [ n K` | erase the row: 0 from the cursor, 1 up to and with it, 2 all of it |
+| `ESC [ n J` | erase the screen: 0 from the cursor, 1 up to and with it |
+
+A sequence has at most 16 bytes of numbers and must be whole in one call. On the screen `debug_write` does not
+honour them, so that only a holder of the `console` capability can write over what is there. A line that the
+cursor moved only within comes back under a log line as any unfinished line does; after other
+moves it does not. Backspace erases, unlike on Linux; `ESC [ D` moves only.
+
 ### Pseudo-consoles (ABI 0.33)
 
 A terminal window runs the same shell as the screen. The session launcher starts the `terminal`
@@ -500,8 +518,8 @@ module (when the ISO has it) together with a shell on a new pseudo-console: the 
 ordinary `console` and the same capabilities as the screen's shell, and the window gets a
 `console-host` capability (kind 13, `READ` and `WRITE`, not transferable). The window types keys
 (`console_host` op 1) and reads the shell's output (op 2), which it draws itself: the text is
-what `console_write` was given, escapes included, so the window honours the same SGR colours and
-`ESC [ 2 J` and drops the rest. The output queue holds 16 KiB; a writer waits while it is full,
+what `console_write` was given, escapes included, so the window honours the same sequences and
+drops the rest. The output queue holds 16 KiB; a writer waits while it is full,
 so nothing is lost, and stops waiting when the window is gone or the writer is killed. Every
 program the kernel starts with that console, and every program those spawn, writes its
 `debug_write` text there instead of on the screen (unless its parent captures it,

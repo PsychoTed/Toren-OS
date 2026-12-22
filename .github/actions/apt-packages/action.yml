@@ -1,0 +1,58 @@
+name: Install Ubuntu packages
+description: Install Ubuntu packages, in pull requests from a cache that main keeps, else from Ubuntu's servers.
+inputs:
+  packages:
+    description: Package names, separated by spaces.
+    required: true
+# Ubuntu's servers sometimes send only about 20 kB/s, so that QEMU alone takes longer than a job may.
+# Main always downloads, which keeps apt's signature check and shows if the download stops working.
+# It alone writes the cache: GitHub keeps a cache saved in a pull request out of main's reach.
+runs:
+  using: composite
+  steps:
+    - name: Cache key
+      id: key
+      shell: bash
+      env:
+        PACKAGES: ${{ inputs.packages }}
+      # The packages fit only the runner image they were downloaded on (it decides which dependencies
+      # are already there). The week renews them: Ubuntu's fixes come in between two images.
+      run: |
+        series="apt-v1-$ImageOS-$ImageVersion-$(sha256sum <<< "$PACKAGES" | cut -c1-16)-"
+        {
+          echo "series=$series"
+          echo "key=$series$(date -u +%G-%V)"
+          echo "dir=$HOME/apt-packages"
+        } >> "$GITHUB_OUTPUT"
+    - name: Look up the packages
+      id: lookup
+      if: github.ref == 'refs/heads/main'
+      uses: actions/cache/restore@v6
+      with:
+        key: ${{ steps.key.outputs.key }}
+        path: ${{ steps.key.outputs.dir }}
+        lookup-only: true
+    - name: Restore the packages
+      if: github.event_name == 'pull_request'
+      uses: actions/cache/restore@v6
+      env:
+        # Give up on a stuck cache download and use Ubuntu's servers (default: 10 minutes).
+        SEGMENT_DOWNLOAD_TIMEOUT_MINS: 1
+      with:
+        key: ${{ steps.key.outputs.key }}
+        path: ${{ steps.key.outputs.dir }}
+        # Last week's packages still fit the same image.
+        restore-keys: ${{ steps.key.outputs.series }}
+    - name: Install
+      shell: bash
+      env:
+        PACKAGES: ${{ inputs.packages }}
+        DIR: ${{ steps.key.outputs.dir }}
+      run: |
+        "$GITHUB_ACTION_PATH/install.sh" "$DIR" $PACKAGES
+    - name: Save the packages
+      if: github.ref == 'refs/heads/main' && steps.lookup.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        key: ${{ steps.key.outputs.key }}
+        path: ${{ steps.key.outputs.dir }}

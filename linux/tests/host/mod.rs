@@ -23,7 +23,7 @@ use std::time::Duration;
 pub use toren_linux::ram::Tree;
 use toren_linux::{
     AddressSpace, Clock, Config, ExtendedState, Fault, Host, HostError, LoadError, Outcome,
-    Process, Program, Protection, Range, Registers, Source, Spawn, Status, Stream,
+    Process, Program, Protection, Range, Registers, Source, Spawn, Status, Stream, Terminal,
 };
 use world::Shared;
 
@@ -464,6 +464,14 @@ impl Host for Tracee {
     fn console_size(&mut self) -> Option<(u16, u16)> {
         None
     }
+
+    fn terminal(&mut self) -> Terminal {
+        Terminal::default()
+    }
+
+    fn set_terminal(&mut self, _: &Terminal) {}
+
+    fn drop_console_input(&mut self) {}
 
     fn memory(&mut self) -> [u64; 2] {
         [1 << 30, 1 << 29]
