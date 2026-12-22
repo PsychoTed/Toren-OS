@@ -133,6 +133,11 @@ impl Folder {
             let (path, name) = (entry.path(), entry.file_name());
             let metadata = entry.metadata().unwrap();
             let mode = (metadata.mode() & 0o7777) as u16;
+            // The test must see what the program may not.
+            let hidden = !metadata.is_symlink() && mode & 0o500 != 0o500;
+            if hidden {
+                fs::set_permissions(&path, Permissions::from_mode(0o700)).unwrap();
+            }
             let node = if metadata.is_symlink() {
                 let target = fs::read_link(&path).unwrap();
                 tree.create_link(to, name.as_bytes(), target.as_os_str().as_bytes())
@@ -150,6 +155,9 @@ impl Folder {
                 assert!(data.is_empty() || tree.write_file(node, 0, &data) == Ok(data.len()));
                 node
             };
+            if hidden {
+                fs::set_permissions(&path, metadata.permissions()).unwrap();
+            }
             let time = metadata.mtime() as u64 * 1_000_000_000 + metadata.mtime_nsec() as u64;
             tree.set_modified(node, time).unwrap();
         }
