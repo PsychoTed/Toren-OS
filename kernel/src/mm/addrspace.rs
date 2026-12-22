@@ -54,6 +54,12 @@ pub(crate) fn user_range_end(addr: u64, len: u64) -> Option<u64> {
     (addr >= USER_MIN && end <= USER_END).then_some(end)
 }
 
+/// Exclusive end of `pages` whole pages (at least one) from `virt`, all mappable for a program.
+fn page_range(virt: u64, pages: u64) -> Option<u64> {
+    let end = user_range_end(virt, pages.checked_mul(PAGE_SIZE)?)?;
+    (pages > 0 && virt.is_multiple_of(PAGE_SIZE)).then_some(end)
+}
+
 /// Längsta kopiering till eller från användarminne i ett anrop (64 KiB): låset
 /// hålls under kopieringen, så den ska vara kort.
 pub const MAX_USER_COPY: usize = 64 * 1024;
@@ -182,10 +188,7 @@ impl AddressSpace {
     /// hunnit ersätta dem). Sidorna lämnas tillbaka först efter
     /// TLB-shootdown, utanför låset.
     pub fn map_new(&self, virt: u64, pages: u64, flags: MapFlags, limit: u64) -> Result<(), MapNewError> {
-        let end = pages.checked_mul(PAGE_SIZE).and_then(|len| virt.checked_add(len)).ok_or(MapNewError::BadRange)?;
-        if pages == 0 || virt % PAGE_SIZE != 0 || virt < USER_MIN || end > USER_END {
-            return Err(MapNewError::BadRange);
-        }
+        page_range(virt, pages).ok_or(MapNewError::BadRange)?;
         // Sidorna (som nollställs) och platsen för återställningen tas före
         // låset: inget nollställande av upp till 16 MiB med låset hållet.
         let mut frames: alloc::vec::Vec<PhysicalBlock> = alloc::vec::Vec::new();
@@ -270,10 +273,7 @@ impl AddressSpace {
     /// Everything that can fail does so here: the pages count in the quota
     /// and are promised (`frame::Promise`), and their page tables are made.
     pub fn map_on_demand(&self, virt: u64, pages: u64, write: bool, limit: u64) -> Result<(), MapNewError> {
-        let end = pages.checked_mul(PAGE_SIZE).and_then(|len| virt.checked_add(len)).ok_or(MapNewError::BadRange)?;
-        if pages == 0 || virt % PAGE_SIZE != 0 || virt < USER_MIN || end > USER_END {
-            return Err(MapNewError::BadRange);
-        }
+        let end = page_range(virt, pages).ok_or(MapNewError::BadRange)?;
         let mut t = self.tables.lock();
         if self.pages_after(&t, virt, pages) > limit {
             return Err(MapNewError::Quota);
@@ -465,10 +465,7 @@ impl AddressSpace {
     /// revocation after that waits for the lock and finds the mapping.
     pub fn map_object(&self, obj: &TryArc<MemObject>, virt: u64, writable: bool, limit: u64, alive: &dyn Fn() -> bool) -> Result<u64, MapObjectError> {
         let pages = obj.pages();
-        let end = pages.checked_mul(PAGE_SIZE).and_then(|len| virt.checked_add(len)).ok_or(MapObjectError::BadRange)?;
-        if virt % PAGE_SIZE != 0 || virt < USER_MIN || end > USER_END {
-            return Err(MapObjectError::BadRange);
-        }
+        page_range(virt, pages).ok_or(MapObjectError::BadRange)?;
         let flags = MapFlags { cache: obj.cache(), ..if writable { MapFlags::RW } else { MapFlags::READ } };
         let mut t = self.tables.lock();
         let mut shared = self.shared.lock();
