@@ -85,6 +85,13 @@ Gaps: the kernel has a read-only wall clock (syscall 34) and the RTC date in `sy
 (public domain); NTP needs network (0.9). The `system-info` capability is created only for the
 shell and is not transferable (ABI.md syscall 42), so Settings and Usage need a grant path.
 
+Settings stays **one app with pages** (John, 2026-12-22): themes, system, localisation and the rest
+are pages here, never an app each. One window must not mean that one process holds every right. The
+app is a front end that asks a narrow service for each page. The Appearance page reads settings
+through `settings-read`; importing a theme will go to a worker that can only save a new theme
+([ADR-0043](adr/0043-themes-change-looks-never-trust.md)). A new page brings its own narrow right or
+service, never the general `settings` endpoint. The first page, Appearance, is in `apps/settings`.
+
 ### Files
 
 The everyday app after the terminal. Shows the user's own TFS volumes, the snapshots of a

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Feature-only probe. No file picker or import command.
-use libtoren::{Deadline, Endpoint, clock_get, startup::Startup};
+use libtoren::{Deadline, Endpoint, clock_get, launch, startup::Startup};
 use theme_reader::{ImportFailed, Rejection};
 use toren_settings::{Client, Key, Theme, ThemeId, ThemeOp, ThemeResult, Value};
 
@@ -17,19 +17,20 @@ pub fn run(start: &Startup<'_>) {
             .unwrap()
     };
     let before = current();
-    let read = |id: &str, bytes: &[u8]| {
+    let (image, len) = launch::image(launcher, "theme-reader").unwrap();
+    let read = |bytes: &[u8]| {
         // SAFETY: single-threaded startup, the shell maps nothing at this window offset.
-        unsafe { theme_reader::read(launcher, spawner, ThemeId::new(id).unwrap(), bytes) }
+        unsafe { theme_reader::read(image.handle(), len, spawner, bytes) }
     };
     assert_eq!(
-        read("fault", b"[theme]\nid=\"fault\"\nbase=\"day\""),
+        read(b"[theme]\nid=\"fault\"\nbase=\"day\""),
         Err(ImportFailed::Child(libtoren::ExitStatus::Exited(
             libtoren::PANIC_EXIT_CODE
         )))
     );
     assert_eq!(current(), before);
     assert_eq!(
-        read("stall", b"[theme]\nid=\"stall\"\nbase=\"day\""),
+        read(b"[theme]\nid=\"stall\"\nbase=\"day\""),
         Err(ImportFailed::Timeout)
     );
     assert_eq!(current(), before);
@@ -56,13 +57,10 @@ pub fn run(start: &Startup<'_>) {
             Rejection::StringTooLong,
         ),
     ] {
-        assert_eq!(
-            read("bad", input.as_bytes()),
-            Err(ImportFailed::Rejected(reason))
-        );
+        assert_eq!(read(input.as_bytes()), Err(ImportFailed::Rejected(reason)));
     }
     assert_eq!(
-        read("forged", b"[theme]\nid=\"forged\"\nbase=\"night\""),
+        read(b"[theme]\nid=\"forged\"\nbase=\"night\""),
         Err(ImportFailed::Invalid)
     );
     static MAX: [u8; theme_reader::MAX_BYTES + 1] = {
@@ -76,26 +74,23 @@ pub fn run(start: &Startup<'_>) {
         bytes
     };
     assert_eq!(
-        read("max", &MAX),
+        read(&MAX),
         Err(ImportFailed::Rejected(Rejection::FileTooLarge))
     );
-    assert!(read("max", &MAX[..theme_reader::MAX_BYTES]).is_ok());
-    let v = read(
-        "ok",
-        b"[theme]\nid=\"ok\"\nbase=\"day\"\n[shape]\npanel_height=123",
-    )
-    .unwrap();
+    assert!(read(&MAX[..theme_reader::MAX_BYTES]).is_ok());
+    let id = ThemeId::new("ok").unwrap();
+    let (found, v) = read(b"[theme]\nid=\"ok\"\nbase=\"day\"\n[shape]\npanel_height=123").unwrap();
+    assert_eq!(found, id);
     assert_eq!(v.panel_height, Some(64));
     assert!(v.settings().any(|value| value == Value::Theme(Theme::Day)));
     assert_eq!(current(), before);
     let deadline = || Deadline::At(clock_get().unwrap() + 9_000_000_000);
-    let id = ThemeId::new("ok").unwrap();
     assert_eq!(
         settings.import_theme(id, &v, deadline()).unwrap().result,
         ThemeResult::Ok
     );
     assert_eq!(current(), before);
-    let other = read("ok", b"[theme]\nid=\"ok\"\nbase=\"night\"").unwrap();
+    let (_, other) = read(b"[theme]\nid=\"ok\"\nbase=\"night\"").unwrap();
     assert_eq!(
         settings
             .import_theme(id, &other, deadline())

@@ -24,16 +24,14 @@ fn run(start: libtoren::startup::Startup<'_>) -> u32 {
 
 #[cfg(target_os = "none")]
 fn decode(start: libtoren::startup::Startup<'_>) -> Option<u32> {
-    use toren_settings::{ThemeId, reader};
+    use toren_settings::reader;
     const INPUT: u64 = 0x3000_0000;
     const OUTPUT: u64 = 0x4000_0000;
     static mut COPY: [u8; document::MAX_FILE] = [0; document::MAX_FILE];
     if start.capability_count() != 2 {
         return None;
     }
-    let (id, n) = start.args().split_once(' ')?;
-    let id = ThemeId::new(id)?;
-    let n = n.parse::<usize>().ok()?;
+    let n = start.args().parse::<usize>().ok()?;
     if !(1..=document::MAX_FILE).contains(&n) {
         return None;
     }
@@ -67,13 +65,15 @@ fn decode(start: libtoren::startup::Startup<'_>) -> Option<u32> {
         };
     }
     let mut height = None;
-    let values = match theme::check_with_panel(id, bytes, &mut height).1 {
+    let mut id = None;
+    let values = match theme::check_document(&mut id, bytes, &mut height).1 {
         Ok(v) => v,
         Err(reason) => return Some(reason as u32),
     };
-    let record = reader::encode(&values, height);
-    for (i, b) in record.iter().enumerate() {
-        // SAFETY: the fixed record fits in one writable output page.
+    let id = id?;
+    let result = reader::encode_result(id, &values, height);
+    for (i, b) in result.iter().enumerate() {
+        // SAFETY: the fixed result fits in one writable output page.
         unsafe {
             (libtoren::window(OUTPUT) as *mut u8)
                 .add(i)
