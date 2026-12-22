@@ -460,6 +460,14 @@ fn sockets() {
 }
 
 #[test]
+fn sockets_with_names() {
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let ours = compare(compile("names", linked), &[], b"");
+        assert_eq!(ours.status, Some(0));
+    }
+}
+
+#[test]
 fn threads() {
     for linked in [Linked::Static, Linked::Dynamic] {
         let program = compile("threads", linked);
@@ -810,6 +818,17 @@ fn python_folder(test: &str) -> (Folder, PathBuf) {
         }
     }
     (f, python)
+}
+
+/// Servers and clients in several programs and threads, with sockets that have names.
+#[test]
+fn python_servers() {
+    let (f, python) = python_folder("servers");
+    f.file("test.py", include_bytes!("programs/servers.py"));
+    // Python warns about `fork` in a program with threads, with the number of the program.
+    let arguments = ["-B", "-W", "ignore", "test.py"];
+    let ours = compare_in(&f, &python, &arguments, b"");
+    assert_eq!(ours.status, Some(0));
 }
 
 /// `asyncio` waits with `epoll` for sockets, pipes, threads and signals.

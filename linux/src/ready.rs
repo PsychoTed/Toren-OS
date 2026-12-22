@@ -122,23 +122,38 @@ impl Process {
                     )],
                 }
             }
-            Object::Socket(socket) => {
-                let (from, source) = input(socket.receive);
-                let to = host.pipes().state(socket.send);
-                let no_input = !from.writers || !from.readers;
-                let no_output = !to.writers || !to.readers;
-                State {
-                    ready: when(from.bytes > 0 || no_input, INPUT)
-                        | when(no_input, raw::POLLRDHUP)
-                        | when(no_input && no_output, raw::POLLHUP)
-                        | when(to.room >= PIPE_BUF || no_output, OUTPUT),
-                    changes: [from.reader_changes, to.writer_changes],
-                    sources: alloc::vec![
-                        source,
-                        Source::PipeChanged(socket.send, End::Write, to.writer_changes),
-                    ],
+            Object::Socket(socket) => match (socket.connection(), socket.listener()) {
+                (Some(connection), _) => {
+                    let (from, source) = input(connection.receive);
+                    let to = host.pipes().state(connection.send);
+                    let no_input = !from.writers || !from.readers;
+                    let no_output = !to.writers || !to.readers;
+                    State {
+                        ready: when(from.bytes > 0 || no_input, INPUT)
+                            | when(no_input, raw::POLLRDHUP)
+                            | when(no_input && no_output, raw::POLLHUP)
+                            | when(to.room >= PIPE_BUF || no_output, OUTPUT),
+                        changes: [from.reader_changes, to.writer_changes],
+                        sources: alloc::vec![
+                            source,
+                            Source::PipeChanged(connection.send, End::Write, to.writer_changes),
+                        ],
+                    }
                 }
-            }
+                (None, Some(listener)) => {
+                    let state = host.pipes().listener(listener);
+                    State {
+                        ready: if state.listening {
+                            when(state.waiting > 0, INPUT)
+                        } else {
+                            OUTPUT | raw::POLLHUP
+                        },
+                        changes: [state.news, 0],
+                        sources: alloc::vec![Source::ListenerChanged(listener, state.changes)],
+                    }
+                }
+                (None, None) => State::always(OUTPUT | raw::POLLHUP),
+            },
             Object::Counter { counter, .. } => {
                 let state = host.pipes().counter(*counter);
                 // The largest value is one below what `read` could not give.

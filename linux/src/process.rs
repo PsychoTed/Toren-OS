@@ -5,6 +5,7 @@
 use crate::calls::Reply;
 use crate::elf::PHDR_SIZE;
 use crate::file_calls::Attributes;
+use crate::file_calls::HERE;
 use crate::files::Descriptors;
 use crate::fork::{Exec, Fork, Parent};
 use crate::layout::{bytes, words};
@@ -475,16 +476,16 @@ impl Process {
             | nr::__NR_flistxattr
             | nr::__NR_fremovexattr => self.attributes(host, a, Attributes::Open),
             nr::__NR_fadvise64 => self.fadvise(a, c, d),
-            // There is no network, and no way to name a socket, yet.
-            nr::__NR_socket => Err(Errno::EAFNOSUPPORT),
-            nr::__NR_connect
-            | nr::__NR_bind
-            | nr::__NR_listen
-            | nr::__NR_accept
-            | nr::__NR_accept4 => self.unnamed_socket(a),
+            nr::__NR_socket => self.new_socket(host, a, b, c),
+            nr::__NR_bind => self.bind(host, a, b, c),
+            nr::__NR_listen => self.listen(host, a, b),
+            nr::__NR_connect => self.connect(host, a, b, c),
+            nr::__NR_accept => self.accept(host, a, [b, c], 0),
+            nr::__NR_accept4 => self.accept(host, a, [b, c], d),
             nr::__NR_socketpair => self.socket_pair(host, a, b, c, d),
             nr::__NR_shutdown => self.shutdown(host, a, b),
-            nr::__NR_getsockname | nr::__NR_getpeername => self.socket_name(host, a, b, c),
+            nr::__NR_getsockname => self.socket_name(host, a, b, c),
+            nr::__NR_getpeername => self.peer_name(host, a, b, c),
             nr::__NR_getsockopt => self.getsockopt(host, [a, b, c], d, e),
             nr::__NR_setsockopt => self.setsockopt(host, [a, b, c], d, e),
             nr::__NR_sendto => self.sendto(host, [a, b, c, d], e),
@@ -647,8 +648,6 @@ impl Process {
     }
 }
 
-/// `AT_FDCWD` as a register argument.
-const HERE: u64 = nr::AT_FDCWD as i64 as u64;
 /// What `creat` adds to a path.
 const CREATE_FLAGS: u64 = (nr::O_CREAT | nr::O_WRONLY | nr::O_TRUNC) as u64;
 

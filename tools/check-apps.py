@@ -9,6 +9,7 @@
 2. No app ID appears as a string literal in kernel/src or in the
    compositor (user/gui-control-server/src, apart from the generated
    table's own tests in apps.rs): an app is known only from its manifest.
+   SYSTEM_APPS below is the exception.
 3. With `--iso-root DIR` (after `make iso`), every boot entry of
    DIR/boot/limine/limine.conf that loads the terminal window (a desktop
    entry) loads every app too, and DIR/boot/user has it.
@@ -22,6 +23,10 @@ import sys
 # freedesktop.org Desktop Menu Specification main categories (ADR-0036).
 CATEGORIES = {"AudioVideo", "Development", "Education", "Game", "Graphics", "Network",
               "Office", "Science", "Settings", "System", "Utility"}
+
+# Apps the desktop itself opens by ID: the Settings group of the Apps menu has
+# an entry per page of this one. The settings service's endpoint has the same name.
+SYSTEM_APPS = {"settings"}
 
 
 def main(argv):
@@ -48,7 +53,7 @@ def main(argv):
     for path in sources:
         text = path.read_text(encoding="utf-8")
         for app in ids:
-            if f'"{app}"' in text:
+            if app not in SYSTEM_APPS and f'"{app}"' in text:
                 problems.append(f'{path.relative_to(root)}: names the app "{app}"; register it with apps/{app}/app.conf only')
     if iso_root is not None:
         conf = (iso_root / "boot/limine/limine.conf").read_text()

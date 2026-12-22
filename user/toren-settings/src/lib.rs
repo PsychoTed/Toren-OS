@@ -9,6 +9,7 @@ pub mod reader;
 mod theme_file;
 pub use theme_file::*;
 mod pins;
+pub mod theme_text;
 pub use pins::{MAX_PINS, PinCache, Pins};
 mod appearance;
 pub use appearance::*;

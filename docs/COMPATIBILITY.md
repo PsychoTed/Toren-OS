@@ -69,7 +69,7 @@ Toren when the kernel has what it needs.
 | 4 | Several processes: `fork`, `execve`, `wait4`; the BusyBox shell | done | kernel item 6 and [shared state](#processes) |
 | 5 | Dynamically linked programs (`ld.so`, glibc): Bash, coreutils, Perl, Python with SQLite | done | kernel item 8 |
 | 6 | Threads | done | kernel items 5 and 7 |
-| 7 | Sockets inside the machine, `select`, `epoll`, `eventfd`; Python's `asyncio` | connected pairs done, names next | kernel item 7 and [shared state](#processes) |
+| 7 | Sockets inside the machine, `select`, `epoll`, `eventfd`; Python's `asyncio` | done, except passing descriptors and datagrams | kernel item 7 and [shared state](#processes) |
 | 8 | Network | | after 0.9 (ADR-0032) |
 | 9 | Graphical programs (the Wayland protocol against our window system) | | far off |
 
@@ -163,7 +163,9 @@ Known differences from Linux:
 ### Sockets and waiting for many descriptors
 
 A connected socket is two pipes, one in each direction, so the host needs nothing new for the data. An
-`eventfd` is a counter in the host. So far sockets come only from `socketpair`, and carry a stream of bytes.
+`eventfd` is a counter in the host. Programs find each other by a path, which is a file of its own kind, or by an
+abstract name. The host keeps who listens where and who waits to be accepted. On Toren that is part of the
+[shared state](#processes), and only programs that are given the same shared state can reach each other.
 
 `poll`, `select` and `epoll` share one mechanism. The host counts the changes of each pipe and counter. A wait
 looks at every descriptor, remembers the counts, and looks again when one of them has changed. The counts also
@@ -171,14 +173,18 @@ tell `epoll` what is new since the last report (`EPOLLET`).
 
 Known differences from Linux:
 
-* `socket` gets `EAFNOSUPPORT`: there are no sockets with a name or an address yet. Sockets that keep messages
-  apart (`SOCK_DGRAM`, `SOCK_SEQPACKET`) and sending descriptors to other programs are missing too.
+* Only `AF_UNIX` with a stream of bytes. Network addresses get `EAFNOSUPPORT`. Sockets that keep messages apart
+  (`SOCK_DGRAM`, `SOCK_SEQPACKET`), sending descriptors to other programs, and names that the system chooses are
+  missing.
+* A socket that is made before `fork` and connected or named after it is so only in the program that did it. A
+  socket that listens is shared as on Linux.
 * What an `epoll` watches belongs to the process. After `fork` parent and child each have their own copy, where
   Linux has one that they share.
 * An `epoll` cannot watch another one (`EINVAL`). `poll` and `select` can wait for one.
 * `epoll_wait` looks at all watched descriptors, so its time grows with their number. On Linux it grows with the
   number that are ready. To be measured before a server with thousands of connections matters.
-* Closing a socket with unread data ends the stream for the other side, without `ECONNRESET`.
+* Closing a socket with unread data ends the stream for the other side, without `ECONNRESET`. The same goes for a
+  connection that nobody accepted when the listener ends.
 * With `EPOLLET`, an `eventfd` with `EFD_SEMAPHORE` is also reported again after a read that leaves something.
 
 ### Dynamically linked programs

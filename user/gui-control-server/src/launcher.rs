@@ -442,10 +442,12 @@ impl Menu {
                 target: Target::AutoHide,
                 ..
             } => return Some(MenuAction::ToggleAutoHide),
+            // The Settings app has one page so far, so it needs no argument.
             TreeAction::Open {
-                target: Target::App(app),
+                target: target @ (Target::App(_) | Target::Settings(_)),
                 keyboard,
             } => {
+                let app = target.app()?;
                 let index = APPS.iter().position(|a| a.id == app)?;
                 self.close();
                 return Some(MenuAction::Launch {
@@ -463,8 +465,8 @@ impl Menu {
                     index: index as u32,
                 });
             }
-            // Places and settings pages open apps that are not installed
-            // yet; `installed` stops them before this point.
+            // Places open an app that is not installed yet; `installed`
+            // stops them before this point.
             TreeAction::Open { .. } => self.notice = true,
         }
         None

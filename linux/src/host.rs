@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use crate::{Info, Registers};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 /// Access to a mapped range. Writable and executable at once does not exist (W^X, ADR-0015).
@@ -73,6 +74,8 @@ pub enum Kind {
     Folder,
     /// A symbolic link.
     Link,
+    /// The name of a socket, see [`Address::File`].
+    Socket,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -147,7 +150,7 @@ pub trait Files {
     fn set_size(&mut self, file: Node, size: u64) -> Result<(), HostError>;
     fn read_link(&mut self, link: Node) -> Result<Vec<u8>, HostError>;
 
-    /// Create an empty file or folder where nothing has that name.
+    /// Create an empty file, folder or socket where nothing has that name.
     fn create(
         &mut self,
         folder: Node,
@@ -235,7 +238,56 @@ pub struct CounterState {
     pub changes: u64,
 }
 
-/// Pipes. Several programs can hold the ends of one, so nothing here waits.
+/// The host's name for a socket with an address, which programs can connect to while it listens.
+pub type Listener = u64;
+
+/// Where a program finds a socket.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Address {
+    /// A node of the kind [`Kind::Socket`]. No other file gets its number while a listener has it.
+    File(Node),
+    /// Any bytes, an abstract name. The programs of one world share these names.
+    Name(Vec<u8>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ListenerState {
+    pub listening: bool,
+    /// Connections that nobody has accepted.
+    pub waiting: usize,
+    /// Counts new connections, and the end of listening.
+    pub news: u64,
+    /// Counts every change of `listening` and `waiting`.
+    pub changes: u64,
+}
+
+/// One end of a new connection. The program that gets it holds the read end of `receive` and the write
+/// end of `send`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Connection {
+    pub receive: Pipe,
+    pub send: Pipe,
+    /// The other side.
+    pub peer: Peer,
+}
+
+/// What the other side of a connection knows about a socket.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Peer {
+    /// The name as the program wrote it. The host only keeps it.
+    pub name: Arc<[u8]>,
+    pub program: u32,
+}
+
+/// The answer to [`Pipes::connect`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Connect {
+    Done(Connection),
+    /// Too many are waiting. Try again when [`ListenerState::changes`] is another number.
+    Full(Listener, u64),
+}
+
+/// Pipes and what else connects programs. Several programs can hold the ends of one, so nothing here waits.
 pub trait Pipes {
     /// A new pipe with both ends held once.
     fn create(&mut self) -> Result<Pipe, HostError>;
@@ -263,6 +315,24 @@ pub trait Pipes {
     fn take(&mut self, counter: Counter, one: bool) -> Option<u64>;
     fn hold_counter(&mut self, counter: Counter);
     fn release_counter(&mut self, counter: Counter);
+
+    /// Take an address, and hold the listener once. `Exists` if another one has the address.
+    fn bind(&mut self, address: Address) -> Result<Listener, HostError>;
+    /// From now on programs can connect, and find this peer. Up to `backlog` and one more wait at the same
+    /// time. Can be called again.
+    fn listen(&mut self, listener: Listener, backlog: u32, peer: Peer);
+    /// Nobody can connect any more, and those who were waiting have lost the connection. The address
+    /// stays taken.
+    fn stop_listening(&mut self, listener: Listener);
+    /// Also for a listener that is gone: not listening, and its changes are `u64::MAX`.
+    fn listener(&mut self, listener: Listener) -> ListenerState;
+    /// `NotFound` when nobody listens there.
+    fn connect(&mut self, address: &Address, from: Peer) -> Result<Connect, HostError>;
+    /// The connection that has waited the longest, if there is any.
+    fn accept(&mut self, listener: Listener) -> Option<Connection>;
+    fn hold_listener(&mut self, listener: Listener);
+    /// The address is free, and nobody can connect, when nobody holds the listener.
+    fn release_listener(&mut self, listener: Listener);
 }
 
 /// Which programs a signal goes to.
@@ -333,6 +403,8 @@ pub enum Source {
     PipeChanged(Pipe, End, u64),
     /// [`CounterState::changes`] is not this number any more.
     CounterChanged(Counter, u64),
+    /// [`ListenerState::changes`] is not this number any more.
+    ListenerChanged(Listener, u64),
     /// [`Processes::reap`] has an answer.
     Child(Children),
     /// [`Files::lock`] has nothing in its way.
