@@ -39,7 +39,7 @@ impl From<Error> for ImportFailed {
 /// never on the compositor main loop. Return only the typed outcome to the UI.
 ///
 /// # Safety
-/// Reserve 64 KiB starting at 0x50000000 for this call, with no concurrent
+/// Reserve 64 KiB at `libtoren::window(0x5000_0000)` for this call, with no concurrent
 /// mappings or accesses. Use only the system launcher and spawner.
 pub unsafe fn read(
     launcher: Handle,
