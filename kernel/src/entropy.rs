@@ -120,6 +120,14 @@ pub fn fill(out: &mut [u8]) -> Quality {
     state.quality
 }
 
+/// A random value for address-space layout (DOS-228); not for keys, since it does not say how the
+/// generator was seeded.
+pub fn random_u64() -> u64 {
+    let mut b = [0u8; 8];
+    let _ = fill(&mut b);
+    u64::from_le_bytes(b)
+}
+
 /// Overwrites `v` with zeros in a way the compiler keeps.
 fn wipe<T: Copy + Default>(v: &mut [T]) {
     for x in v.iter_mut() {

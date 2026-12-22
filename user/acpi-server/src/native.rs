@@ -35,22 +35,24 @@ core::arch::global_asm!(
     ".global _start",
     ".type _start,@function",
     "_start:",
+    "call {relocate}",
     "mov r12, rdi",
     "call {stack}",
     "mov rsp, rax",
     "mov rdi, r12",
     "call {enter}",
     "ud2",
+    relocate = sym libtoren::relocate,
     stack = sym map_stack,
     enter = sym enter,
 );
 
 extern "C" fn map_stack() -> u64 {
     // SAFETY: This private arena has an unmapped guard page below it.
-    if unsafe { libtoren::mem_map(STACK_BASE, STACK_BYTES, 1) }.is_err() {
+    if unsafe { libtoren::mem_map(libtoren::window(STACK_BASE), STACK_BYTES, 1) }.is_err() {
         libtoren::exit(1);
     }
-    STACK_BASE + STACK_BYTES
+    libtoren::window(STACK_BASE) + STACK_BYTES
 }
 
 extern "C" fn enter(block: *const u8) -> ! {
@@ -101,11 +103,17 @@ fn tables(start: &Startup<'_>) -> Result<(&'static [u8], &'static [NvsRange]), E
     let (Some(Ok(len)), Some(Ok(nvs_len))) = (args.next(), args.next()) else {
         return Err(Error::InvalidArgument);
     };
-    let tables = map(start, "acpi-tables", TABLES, len, TABLES_MAX)?;
+    let tables = map(
+        start,
+        "acpi-tables",
+        libtoren::window(TABLES),
+        len,
+        TABLES_MAX,
+    )?;
     if nvs_len == 0 {
         return Ok((tables, &[]));
     }
-    let blob = map(start, "acpi-nvs", NVS, nvs_len, NVS_MAX)?;
+    let blob = map(start, "acpi-nvs", libtoren::window(NVS), nvs_len, NVS_MAX)?;
     let ranges = nvs_ranges(blob).ok_or(Error::InvalidArgument)?;
     Ok((tables, Vec::leak(ranges)))
 }

@@ -194,7 +194,7 @@ fn start_image(
     name: &'static str, file: &[u8], args: &str, grants: &[Grant], files: &[BootModuleGrant],
     record: Option<&spawn::ChildRecordRef>,
 ) -> Result<Arc<Process>, StartError> {
-    let image = match elf::parse(file, process::STARTUP_ADDR) {
+    let image = match elf::parse(file, crate::entropy::random_u64()) {
         None => return Err(StartError::NoMemory),
         Some(r) => r.map_err(StartError::Elf)?,
     };
@@ -852,8 +852,9 @@ core::arch::global_asm!(
 ///   `elf::parse` (truncated, magic, kind, type, header sizes, program
 ///   header table outside the file, interpreter, dynamic, TLS, W+X, file
 ///   size above memory size, bytes outside the file, offset and address in
-///   different page positions, a segment over the startup page), and none
-///   creates a process.
+///   different page positions, a position-independent image with an
+///   impossible alignment or size, a segment in the stack's region), and
+///   none creates a process.
 /// - 3000 random damages of the headers (seeded, the seed is printed on
 ///   failure) never fault the kernel; what parses is checked like any image.
 /// - `run elftest a b`: exits 0 with exactly `elftest: OK args=a b` (the
@@ -883,7 +884,7 @@ pub fn test_elf_load() -> bool {
     };
 
     // The real file.
-    let phoff = match elf::parse(file, process::STARTUP_ADDR) {
+    let phoff = match elf::parse(file, crate::entropy::random_u64()) {
         Some(Ok(img)) if img.segments.len() == 4 && img.segments.iter().any(|s| s.flags.exec && (s.vaddr..s.vaddr + s.pages * PAGE_SIZE).contains(&img.entry)) => {
             u64::from_le_bytes(file[32..40].try_into().unwrap_or_default()) as usize
         }
@@ -898,19 +899,22 @@ pub fn test_elf_load() -> bool {
 
     // Damaged copies: (name, change, expected error).
     type Change = fn(&mut Vec<u8>, usize, usize, usize);
-    let cases: [(&str, Change, ElfError); 18] = [
+    let cases: [(&str, Change, ElfError); 22] = [
         ("short", |f, _, _, _| f.truncate(63), ElfError::Truncated),
         ("magic", |f, _, _, _| f[1] = b'X', ElfError::BadMagic),
         ("class32", |f, _, _, _| f[4] = 1, ElfError::WrongKind),
         ("big_endian", |f, _, _, _| f[5] = 2, ElfError::WrongKind),
         ("machine", |f, _, _, _| f[18] = 3, ElfError::WrongKind),
-        ("dyn", |f, _, _, _| f[16] = 3, ElfError::NotExecutable),
+        ("object_file", |f, _, _, _| f[16] = 1, ElfError::NotExecutable),
         ("phentsize", |f, _, _, _| f[54] = 32, ElfError::BadHeader),
         ("phnum0", |f, _, _, _| f[56..58].copy_from_slice(&[0, 0]), ElfError::BadHeader),
         ("phoff_out", |f, _, _, _| f[32..40].copy_from_slice(&u64::MAX.to_le_bytes()), ElfError::Truncated),
         ("phdrs_cut", |f, ph, _, _| f.truncate(ph + 8), ElfError::Truncated),
         ("interp", |f, _, o, _| f[o..o + 4].copy_from_slice(&3u32.to_le_bytes()), ElfError::Dynamic),
-        ("dynamic", |f, _, o, _| f[o..o + 4].copy_from_slice(&2u32.to_le_bytes()), ElfError::Dynamic),
+        ("dynamic", |f, _, o, _| {
+            f[16] = 2;
+            f[o..o + 4].copy_from_slice(&2u32.to_le_bytes())
+        }, ElfError::Dynamic),
         ("tls", |f, _, o, _| f[o..o + 4].copy_from_slice(&7u32.to_le_bytes()), ElfError::Tls),
         ("w_and_x", |f, _, _, x| f[x + 4] |= 2, ElfError::WriteExecute),
         ("filesz", |f, _, l, _| {
@@ -919,8 +923,14 @@ pub fn test_elf_load() -> bool {
         }, ElfError::BadSegment),
         ("offset_out", |f, _, l, _| f[l + 8..l + 16].copy_from_slice(&0x7fff_f000u64.to_le_bytes()), ElfError::BadSegment),
         ("misaligned", |f, _, l, _| f[l + 16] ^= 8, ElfError::BadSegment),
+        // Position-independent images: a place that does not exist.
+        ("align_not_power", |f, _, l, _| f[l + 48..l + 56].copy_from_slice(&0x3000u64.to_le_bytes()), ElfError::BadSegment),
+        ("align_huge", |f, _, l, _| f[l + 48..l + 56].copy_from_slice(&(1u64 << 63).to_le_bytes()), ElfError::BadSegment),
+        ("pie_too_large", |f, _, l, _| f[l + 16..l + 24].copy_from_slice(&(process::IMAGE_REGION.end - process::IMAGE_REGION.start).to_le_bytes()), ElfError::BadSegment),
+        ("pie_wraps", |f, _, l, _| f[l + 40..l + 48].copy_from_slice(&(u64::MAX - 2 * PAGE_SIZE).to_le_bytes()), ElfError::BadSegment),
         ("reserved", |f, _, l, _| {
-            let v = process::STARTUP_ADDR + u64::from_le_bytes(f[l + 8..l + 16].try_into().unwrap_or_default()) % PAGE_SIZE;
+            f[16] = 2;
+            let v = process::STACK_REGION.start + u64::from_le_bytes(f[l + 8..l + 16].try_into().unwrap_or_default()) % PAGE_SIZE;
             f[l + 16..l + 24].copy_from_slice(&v.to_le_bytes())
         }, ElfError::Reserved),
     ];
@@ -952,7 +962,7 @@ pub fn test_elf_load() -> bool {
             let i = next() as usize % head;
             f[i] = next() as u8;
         }
-        if let Some(Ok(img)) = elf::parse(&f, process::STARTUP_ADDR) {
+        if let Some(Ok(img)) = elf::parse(&f, next()) {
             // Whatever parses is a well-formed image request: `check_image`
             // decides, and must not fault either.
             let _ = process::check_image(&img.segments, img.entry);
@@ -1050,6 +1060,77 @@ pub fn test_elf_load() -> bool {
         crate::test::line(format_args!("elf_load seed={}", seed));
     }
     ok
+}
+
+/// Self-test of address-space randomization (DOS-228):
+///
+/// - The places the extreme random values pick are inside their regions:
+///   an image of any size and alignment, the stack with its guard page and
+///   the startup page, never overlapping.
+/// - `elftest layout`, started eight times, reports a different address for
+///   its code, its stack and its startup page every time, each in its region.
+/// - `hello layout` reports a different mapping window every time
+///   (`libtoren::window`), below the images.
+#[cfg(feature = "selftest")]
+pub fn test_aslr() -> bool {
+    use process::{ExitStatus, IMAGE_REGION, STACK_REGION, StackPlace, USER_STACK_PAGES};
+    const STARTS: usize = 8;
+    let threads = crate::sched::list().len();
+    let kept = crate::selftest::kept_frames();
+    let mut ok = true;
+    for r in [0, 1, 255, 256, u64::MAX / 2, u64::MAX - 1, u64::MAX] {
+        for (top, align) in [(PAGE_SIZE, PAGE_SIZE), (64 << 20, 2 << 20), (IMAGE_REGION.end - IMAGE_REGION.start, PAGE_SIZE)] {
+            let fits = elf::slide(top, align, r)
+                .is_some_and(|s| s % align == 0 && s >= IMAGE_REGION.start && s.checked_add(top).is_some_and(|e| e <= IMAGE_REGION.end));
+            if !fits {
+                ok = false;
+                crate::test::line(format_args!("aslr image top={:#x} align={:#x} random={:#x}", top, align, r));
+            }
+        }
+        let p = StackPlace::pick([r, r, r]);
+        let guard = p.top - (USER_STACK_PAGES + 1) * PAGE_SIZE;
+        if p.top % PAGE_SIZE != 0 || p.startup % PAGE_SIZE != 0 || p.startup < STACK_REGION.start
+            || p.startup + PAGE_SIZE > guard || p.top + PAGE_SIZE > STACK_REGION.end
+        {
+            ok = false;
+            crate::test::line(format_args!("aslr stack random={:#x} {:?}", r, p));
+        }
+    }
+    ok &= elf::slide(IMAGE_REGION.end - IMAGE_REGION.start + 1, PAGE_SIZE, 0).is_none();
+
+    // One line per start: the program's name and `N` addresses in hex.
+    fn starts<const N: usize>(program: &str, prefix: &str) -> Option<[[u64; N]; STARTS]> {
+        let module = find_any(program)?;
+        let mut all = [[0; N]; STARTS];
+        for row in &mut all {
+            let mut status = None;
+            let out = crate::syscall::capture_debug_write(|| {
+                status = start_any(module, "layout").ok().and_then(|p| p.wait(10_000));
+            });
+            let mut words = core::str::from_utf8(&out).ok()?.strip_prefix(prefix)?.split_ascii_whitespace();
+            for address in row.iter_mut() {
+                *address = u64::from_str_radix(words.next()?, 16).ok()?;
+            }
+            if status != Some(ExitStatus::Exited(0)) || words.next().is_some() {
+                return None;
+            }
+        }
+        Some(all)
+    }
+    fn check<const N: usize>(name: &str, got: Option<[[u64; N]; STARTS]>, regions: [core::ops::Range<u64>; N]) -> bool {
+        let good = got.is_some_and(|all| {
+            all.iter().enumerate().all(|(i, row)| {
+                (0..N).all(|k| regions[k].contains(&row[k]) && all[..i].iter().all(|before| before[k] != row[k]))
+            })
+        });
+        if !good {
+            crate::test::line(format_args!("aslr {} {:x?}", name, got));
+        }
+        good
+    }
+    ok &= check("elftest", starts::<3>("elftest", "elftest: layout"), [IMAGE_REGION, STACK_REGION, STACK_REGION]);
+    ok &= check("hello", starts::<1>("hello", "hello: layout"), [0x100_0000_0000..IMAGE_REGION.start]);
+    ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
 }
 
 /// Self-test with Codex's demo programs (user/ipc-demo-*, built on
