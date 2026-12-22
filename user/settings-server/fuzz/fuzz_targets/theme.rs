@@ -17,10 +17,13 @@ fuzz_target!(|data: &[u8]| {
     let (report, values) = theme::check_with_panel(id, data, &mut panel);
     assert_eq!(report.result == ThemeResult::Ok, values.is_ok());
     // As the isolated reader does it: the file brings its own ID.
-    let mut own = None;
-    if let Ok(values) = theme::check_document(&mut own, data, &mut panel).1 {
-        let result = toren_settings::reader::encode_result(own.unwrap(), &values, panel);
-        assert_eq!(toren_settings::reader::validate_result(&result).unwrap().0, own.unwrap());
+    let (mut own, mut own_panel) = (None, None);
+    if let Ok(values) = theme::check_document(&mut own, data, &mut own_panel).1 {
+        let result = toren_settings::reader::encode_result(own.unwrap(), &values, own_panel);
+        assert_eq!(
+            toren_settings::reader::validate_result(&result).unwrap().0,
+            own.unwrap()
+        );
     }
     if let Ok(values) = values {
         let encoded = toren_settings::reader::encode(&values, panel);
