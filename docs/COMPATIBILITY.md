@@ -69,7 +69,7 @@ Toren when the kernel has what it needs.
 | 4 | Several processes: `fork`, `execve`, `wait4`; the BusyBox shell | done | kernel item 6 and [shared state](#processes) |
 | 5 | Dynamically linked programs (`ld.so`, glibc): Bash, coreutils, Perl, Python with SQLite | done | kernel item 8 |
 | 6 | Threads | done | [up to 16](#on-toren) |
-| 7 | Sockets inside the machine, `select`, `epoll`, `eventfd`; Python's `asyncio` | done, except passing descriptors and datagrams | kernel item 7 and [shared state](#processes) |
+| 7 | Sockets inside the machine, `select`, `epoll`, `eventfd`; Python's `asyncio` | done, except datagrams | kernel item 7 and [shared state](#processes) |
 | 8 | Network | | after 0.9 (ADR-0032) |
 | 9 | Graphical programs (the Wayland protocol against our window system) | | far off |
 
@@ -91,24 +91,26 @@ same, and `threads` (`alone`), whose visible output was as on Linux.
 
 What things take there in µs (`linux/tests/programs/speed.rs`, files in RAM, one run each):
 
-| | main at 59e8b34 | e1c5a3c |
-|---|---|---|
-| A system call (`getppid`) | 0.43 | 0.59 |
-| A thread started and joined, with the 2 MiB stack that Rust gives it | 384 | 345 |
-| The same with a 64 KiB stack | | 75 |
-| There and back between two threads | 22 | 25 |
-| 64 KiB written to a file | 722 | 535 |
-| The file saved (`fsync`) | 135 | 155 |
-| 512 KiB read back | 25,443 | 6,537 |
+| | main at 59e8b34 | e1c5a3c | aa34746 | 1a868cd |
+|---|---|---|---|---|
+| A system call (`getppid`) | 0.43 | 0.59 | 0.43 | 0.42 |
+| A thread started and joined, with the 2 MiB stack that Rust gives it | 384 | 345 | 342 | 86 |
+| The same with a 64 KiB stack | | 75 | 59 | 48 |
+| 2 MiB of new memory, all written | | | 506 | 508 |
+| There and back between two threads | 22 | 25 | 21 | 20 |
+| 64 KiB written to a file | 722 | 535 | 352 | 372 |
+| The file saved (`fsync`) | 135 | 155 | 124 | 124 |
+| 512 KiB read back | 25,443 | 6,537 | 6,469 | 6,590 |
+
+The first two columns are averages of one run. The last two are the medians of six and five runs, where each run tells the
+shortest of several rounds; between them came memory on demand.
 
 * **Reading** became faster because `tfs-server` now keeps the chunk that it read last.
-* **The other differences** are most likely variation between runs: system calls, threads and writing did not change
-  in between. These were averages. The program now shows the shortest of several rounds.
 * **Starting a thread**: more than three quarters of it was the stack. The kernel zeroed and mapped all of its
   512 pages at once, and took them back when the thread had ended, though such a thread touches only a few. Since
-  ABI 0.53 the runtime asks for memory on demand (kernel item 10). In QEMU without KVM, the shortest of 12 runs, a thread with
-  the 2 MiB stack went from 2,482 to 664 µs and one with 64 KiB from 665 to 435, and writing 2 MiB of new memory
-  stayed at 2,236. Not measured on this computer yet.
+  ABI 0.53 the runtime asks for memory on demand (kernel item 10), and new memory that is all written costs the same as before.
+* **Files became slower with it**, writing by 6 % and reading by 2 %, in every run. The likely cause, not yet proven, is that the
+  kernel looks up each page three times instead of twice when it copies between programs.
 
 The shell is the program's terminal while it runs (`user/shell/src/target/linux.rs`): it shows what is
 typed, lets Backspace correct it, and hands over whole lines through a page of shared memory. What the
@@ -241,6 +243,10 @@ A connected socket is two pipes, one in each direction, so the host needs nothin
 abstract name. The host keeps who listens where and who waits to be accepted. On Toren that is part of the
 [shared state](#processes), and only programs that are given the same shared state can reach each other.
 
+A message can take open files along (`SCM_RIGHTS`). They belong to its first byte, are held on the way, and get new
+numbers in the program that receives them. A receiver never gets the files of two messages at once. The host keeps them
+with the pipe, and hands back those that nobody can receive any more.
+
 `poll`, `select` and `epoll` share one mechanism. The host counts the changes of each pipe and counter. A wait
 looks at every descriptor, remembers the counts, and looks again when one of them has changed. The counts also
 tell `epoll` what is new since the last report (`EPOLLET`).
@@ -248,8 +254,9 @@ tell `epoll` what is new since the last report (`EPOLLET`).
 Known differences from Linux:
 
 * Only `AF_UNIX` with a stream of bytes. Network addresses get `EAFNOSUPPORT`. Sockets that keep messages apart
-  (`SOCK_DGRAM`, `SOCK_SEQPACKET`), sending descriptors to other programs, and names that the system chooses are
-  missing.
+  (`SOCK_DGRAM`, `SOCK_SEQPACKET`) and names that the system chooses are missing.
+* `MSG_PEEK` does not show the open files that come with a message, an `epoll` cannot be sent (`EOPNOTSUPP`), and two
+  sockets that were sent through each other stay until all programs have ended.
 * A socket that is made before `fork` and connected or named after it is so only in the program that did it. A
   socket that listens is shared as on Linux.
 * What an `epoll` watches belongs to the process. After `fork` parent and child each have their own copy, where

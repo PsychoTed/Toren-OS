@@ -362,8 +362,21 @@ impl Process {
                         break Ok(n);
                     }
                 }
-                if let Some(n) = host.pipes().read(pipe, buf)? {
-                    break Ok(n);
+                // Never past the end of a message that brought open files.
+                let room = self.call().rest.unwrap_or(buf.len()).min(buf.len());
+                let part = buf.get_mut(..room).unwrap_or_default();
+                if part.is_empty() {
+                    break Ok(0);
+                }
+                if let Some(received) = host.pipes().read(pipe, part)? {
+                    let call = self.call();
+                    if let Some(rest) = &mut call.rest {
+                        *rest = rest.saturating_sub(received.bytes);
+                    } else if !received.passed.is_empty() {
+                        call.rest = Some(received.rest);
+                        call.passed = received.passed;
+                    }
+                    break Ok(received.bytes);
                 }
                 if !self.wait(host, &[Source::PipeReadable(pipe)], deadline)? {
                     break Err(Errno::EAGAIN);
@@ -422,7 +435,7 @@ impl Process {
                 u64::MAX
             };
             return loop {
-                match host.pipes().write(pipe, data) {
+                match host.pipes().write(pipe, data, &mut self.call().passed) {
                     Ok(Some(n)) => break Ok(n),
                     Ok(None) => {}
                     Err(e) => {
