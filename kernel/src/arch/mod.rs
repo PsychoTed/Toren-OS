@@ -30,8 +30,11 @@
 //! - `hw_seed(&mut [u64]) -> usize`, `cycle_counter() -> u64`  (for `crate::entropy`)
 //! - `paging::{init, map, unmap, translate, page_rights, audit, stats}`
 
+mod keymap;
 mod ring;
 mod serial_keys;
+
+pub use self::keymap::*;
 
 #[cfg(target_arch = "x86_64")]
 mod x86_64;

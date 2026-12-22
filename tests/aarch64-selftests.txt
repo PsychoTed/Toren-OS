@@ -11,7 +11,6 @@ argon2_budget
 aslr
 display
 elf_load
-input
 ipc_demo
 map_new
 map_new_smp

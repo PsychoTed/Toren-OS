@@ -27,7 +27,7 @@ mod port;
 mod serial;
 pub mod user;
 
-use super::{DateTime, Key, Keymap, Protection, Security, ring};
+use super::{DateTime, Key, Protection, Security, ring};
 
 pub const NAME: &str = "x86_64";
 /// Kernel stacks that exist after boot: on the first core (the kernel's, the idle thread's and
@@ -212,16 +212,6 @@ pub fn raw_input() -> Option<crate::arch::RawInput> {
 #[cfg(feature = "selftest")]
 pub fn inject_raw_input(raw: crate::arch::RawInput) {
     keyboard::inject(raw)
-}
-
-/// A keyboard scancode as a console key (layout and modifiers applied).
-pub fn decode_key(code: u8) -> Option<Key> {
-    keyboard::decode(code)
-}
-
-/// A complete key from a keyboard driver in user space (see `decode_key`).
-pub fn decode_key_event(extended: bool, code: u8) -> Option<Key> {
-    keyboard::decode_event(extended, code)
 }
 
 /// A key from the serial console.
@@ -431,25 +421,6 @@ pub fn cpu_signature(vendor: &mut [u8; 12]) -> (&str, u32, u32, u32) {
         (eax >> 4) & 0xf
     };
     (core::str::from_utf8(vendor).unwrap_or("?"), family, model, eax & 0xf)
-}
-
-pub fn set_keymap(map: Keymap) {
-    keyboard::set_keymap(map);
-}
-
-pub fn keymap() -> Keymap {
-    keyboard::keymap()
-}
-
-/// Whether Num Lock is on for the console's keypad (DOS-206).
-pub fn num_lock() -> bool {
-    keyboard::num_lock()
-}
-
-/// Self-tests: put Num Lock in a known state.
-#[cfg(feature = "selftest")]
-pub fn set_num_lock(on: bool) {
-    keyboard::set_num_lock(on);
 }
 
 pub fn trigger_exception() {

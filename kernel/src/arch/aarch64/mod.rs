@@ -19,7 +19,7 @@ mod serial;
 pub mod smp;
 mod timer;
 
-use super::{DateTime, Key, Keymap, Protection, Security};
+use super::{DateTime, Key, Protection, Security};
 use crate::mm::{MapFlags, map_phys};
 use core::arch::asm;
 
@@ -139,14 +139,6 @@ pub fn raw_input() -> Option<super::RawInput> {
 #[cfg(feature = "selftest")]
 pub fn inject_raw_input(_raw: super::RawInput) {}
 
-pub fn decode_key(_code: u8) -> Option<Key> {
-    None
-}
-
-pub fn decode_key_event(_extended: bool, _code: u8) -> Option<Key> {
-    None
-}
-
 /// A key from the serial console.
 pub fn poll_serial_key() -> Option<Key> {
     super::serial_keys::decode(serial::read()?)
@@ -259,17 +251,6 @@ pub fn cpu_model(buf: &mut [u8; 48]) -> &str {
     let _ = write!(t, "{name} r{}p{}", midr >> 20 & 0xf, midr & 0xf);
     let Text(buf, len) = t;
     core::str::from_utf8(&buf[..len]).unwrap_or("?")
-}
-
-pub fn set_keymap(_map: Keymap) {}
-
-/// No keypad decoding on this architecture yet.
-pub fn num_lock() -> bool {
-    false
-}
-
-pub fn keymap() -> Keymap {
-    Keymap::Us
 }
 
 pub fn trigger_exception() {

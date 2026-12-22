@@ -243,15 +243,7 @@ mod target {
         libtoren::thread_exit()
     }
 
-    // Entered on a 16-aligned stack with no return address: align for the System V call.
-    core::arch::global_asm!(
-        ".global installer_work_start",
-        "installer_work_start:",
-        "and rsp, -16",
-        "call {main}",
-        "ud2",
-        main = sym work_main,
-    );
+    libtoren::thread_entry!("installer_work_start", work_main);
     unsafe extern "C" {
         #[link_name = "installer_work_start"]
         fn work_start();

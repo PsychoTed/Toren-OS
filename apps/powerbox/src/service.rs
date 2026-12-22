@@ -646,13 +646,7 @@ fn start_exit_thread(link: Endpoint, files: &Grantor) -> Result<(), Error> {
     }
 }
 
-core::arch::global_asm!(
-    ".global powerbox_exit_entry",
-    "powerbox_exit_entry:",
-    "call {main}",
-    "ud2",
-    main = sym exit_main,
-);
+libtoren::thread_entry!("powerbox_exit_entry", exit_main);
 
 unsafe extern "C" {
     #[link_name = "powerbox_exit_entry"]

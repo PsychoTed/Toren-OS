@@ -9,7 +9,7 @@ pub mod vm;
 pub mod wire;
 
 pub use ipc::{Endpoint, Message, Notification, ReplyToken};
-#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+#[cfg(target_os = "none")]
 pub use sys::relocate;
 pub use sys::{
     Access, PANIC_EXIT_CODE, PANIC_TEXT_MAX, WINDOW_SPAN, display_info, enter, mem_map,

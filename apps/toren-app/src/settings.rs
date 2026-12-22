@@ -102,13 +102,7 @@ fn load(client: Client) -> Option<u64> {
     Some(revision)
 }
 
-core::arch::global_asm!(
-    ".global settings_watch_entry",
-    "settings_watch_entry:",
-    "call {main}",
-    "ud2",
-    main = sym watch_main,
-);
+libtoren::thread_entry!("settings_watch_entry", watch_main);
 
 unsafe extern "C" {
     fn settings_watch_entry();
