@@ -7,7 +7,6 @@ use crate::files::{CHANGEABLE, Device, Object, Open, drop_locks};
 use crate::layout::{self, Stat, bytes, words};
 use crate::memory::{CHUNK, check_user};
 use crate::paths::{Found, Location, allowed, resolve};
-use crate::sockets::Socket;
 use crate::{
     Clock, End, Entry, Errno, Files, Host, HostError, Kind, Metadata, Node, OpenFile, OpenState,
     Pipes, Process, Source, Stream,
@@ -19,7 +18,7 @@ use linux_raw_sys::{general as raw, ioctl};
 const MAX_TRANSFER: u64 = 0x7FFF_F000;
 const MAX_VECTORS: u64 = 1024;
 /// "The current folder" as a register argument.
-const HERE: u64 = raw::AT_FDCWD as i64 as u64;
+pub(crate) const HERE: u64 = raw::AT_FDCWD as i64 as u64;
 const PERMISSIONS: u64 = 0o7777;
 const TMPFS_MAGIC: u64 = 0x0102_1994;
 /// Flags of `open` that `fcntl(F_GETFL)` shows. The others only matter while opening.
@@ -61,6 +60,7 @@ fn kind_bits(kind: Kind) -> u32 {
         Kind::File => raw::S_IFREG,
         Kind::Folder => raw::S_IFDIR,
         Kind::Link => raw::S_IFLNK,
+        Kind::Socket => raw::S_IFSOCK,
     }
 }
 
@@ -69,6 +69,7 @@ fn directory_type(kind: Kind) -> u8 {
         Kind::File => raw::DT_REG,
         Kind::Folder => raw::DT_DIR,
         Kind::Link => raw::DT_LNK,
+        Kind::Socket => raw::DT_SOCK,
     };
     kind as u8
 }
@@ -121,7 +122,7 @@ impl Process {
     }
 
     /// Check that names in this folder may change.
-    fn may_change(&self, host: &mut impl Host, folder: &Location) -> Result<(), Errno> {
+    pub(crate) fn may_change(&self, host: &mut impl Host, folder: &Location) -> Result<(), Errno> {
         self.allowed(
             &host.files().metadata(folder.node())?,
             raw::W_OK | raw::X_OK,
@@ -270,6 +271,9 @@ impl Process {
                 _ => raw::R_OK | raw::W_OK,
             };
             self.allowed(&metadata, wanted)?;
+            if metadata.kind == Kind::Socket {
+                return Err(Errno::ENXIO);
+            }
             if has(raw::O_TRUNC) && writes {
                 host.files().set_size(node, 0)?;
             }
@@ -278,7 +282,7 @@ impl Process {
     }
 
     /// Permissions for a new file: what the program asks for without its `umask`.
-    fn new_permissions(&self, mode: u64) -> u16 {
+    pub(crate) fn new_permissions(&self, mode: u64) -> u16 {
         (mode & PERMISSIONS) as u16 & !self.umask
     }
 
@@ -542,6 +546,9 @@ impl Process {
         check_user(addr, len)?;
         if let Object::Counter { counter, .. } = file {
             return self.write_counter(host, counter, flags, [addr, len]);
+        }
+        if matches!(&file, Object::Socket(socket) if socket.connection().is_none()) {
+            return Err(Errno::ENOTCONN);
         }
         let len = len.min(MAX_TRANSFER);
         let mut buf = Vec::new();
@@ -870,12 +877,14 @@ impl Process {
                 .set_open_state(open, OpenState { flags, ..state });
             return Ok(0);
         }
-        match self.files.get(fd)?.object {
+        match &self.files.get(fd)?.object {
             Object::Console { .. } => {}
-            Object::Pipe(pipe, _) | Object::Socket(Socket { receive: pipe, .. })
-                if int(request) == ioctl::FIONREAD =>
-            {
-                let bytes = host.pipes().state(pipe).bytes as u32;
+            object @ (Object::Pipe(..) | Object::Socket(_)) if int(request) == ioctl::FIONREAD => {
+                let pipe = match object {
+                    Object::Pipe(pipe, _) => Some(*pipe),
+                    _ => object.pipe(End::Read),
+                };
+                let bytes = pipe.map_or(0, |pipe| host.pipes().state(pipe).bytes as u32);
                 self.memory.write(host, arg, &bytes.to_le_bytes())?;
                 return Ok(0);
             }
@@ -931,7 +940,8 @@ impl Process {
 
     fn open_stat(&self, host: &mut impl Host, fd: u64) -> Result<Stat, Errno> {
         let user = self.config.user;
-        Ok(match self.files.get(fd)?.object {
+        let open = self.files.get(fd)?;
+        Ok(match open.object {
             Object::Console { .. } => {
                 // A terminal is a character device; anything else that carries bytes looks like a pipe.
                 let mode = if host.console_size().is_some() {
@@ -959,9 +969,9 @@ impl Process {
                     ..Stat::default()
                 }
             }
-            Object::Socket(Socket { receive, .. }) => Stat {
+            Object::Socket(_) => Stat {
                 dev: 4,
-                ino: receive,
+                ino: open.shared,
                 nlink: 1,
                 mode: raw::S_IFSOCK | 0o777,
                 uid: user,
@@ -1330,7 +1340,7 @@ impl Process {
         let (_, metadata) = found.existing()?;
         self.may_change(host, &found.folder)?;
         match (folder, metadata.kind) {
-            (true, Kind::File | Kind::Link) => return Err(Errno::ENOTDIR),
+            (true, Kind::File | Kind::Link | Kind::Socket) => return Err(Errno::ENOTDIR),
             (false, Kind::Folder) => return Err(Errno::EISDIR),
             _ => {}
         }
@@ -1469,6 +1479,9 @@ impl Process {
         let (node, metadata) = self.find(host, HERE, &path, true)?.existing()?;
         if metadata.kind == Kind::Folder {
             return Err(Errno::EISDIR);
+        }
+        if metadata.kind != Kind::File {
+            return Err(Errno::EINVAL);
         }
         self.allowed(&metadata, raw::W_OK)?;
         host.files().set_size(node, size)?;
@@ -1733,22 +1746,29 @@ pub mod tests {
         ]
     }
 
+    fn calls(numbers: &[u32]) -> impl Strategy<Value = Vec<(u32, [u64; 6])>> + use<> {
+        let number = prop_oneof![
+            20 => prop::sample::select(numbers.to_vec()),
+            1 => Just(raw::__NR_vfork),
+            1 => Just(raw::__NR_exit),
+        ];
+        prop::collection::vec((number, prop::array::uniform6(argument())), 1..60)
+    }
+
     proptest! {
         /// Whatever the program asks, the library keeps its contract with the host (the test host
         /// panics otherwise), and forgets no file.
         #[test]
         fn any_calls_keep_the_contract_with_the_host(
-            calls in prop::collection::vec(
-                (
-                    prop_oneof![
-                        20 => prop::sample::select(CALLS.to_vec()),
-                        1 => Just(raw::__NR_vfork),
-                        1 => Just(raw::__NR_exit),
-                    ],
-                    prop::array::uniform6(argument()),
-                ),
-                1..60,
-            ),
+            calls in prop_oneof![
+                calls(CALLS),
+                calls(SOCKET_CALLS),
+                // One socket that listens. Chance seldom makes these calls in order.
+                calls(SOCKET_CALLS).prop_map(|calls| {
+                    let first = [raw::__NR_socket, raw::__NR_bind, raw::__NR_listen];
+                    first.map(|call| (call, [0; 6])).into_iter().chain(calls).collect()
+                }),
+            ],
         ) {
             let mut host = TestHost::default();
             let mut p = start(&mut host);
@@ -1760,8 +1780,36 @@ pub mod tests {
                     continue;
                 }
                 // Chance would seldom find the arguments that give a pair.
+                let near = |fd: u64| 3 + (fd ^ (fd / 32)) % 4;
                 let args = match (number, args) {
                     (raw::__NR_socketpair, [_, _, _, addr, ..]) => [1, 1, 0, addr, 0, 0],
+                    (raw::__NR_socket, [_, flags, ..]) => {
+                        let nonblock = if flags % 8 == 1 { 0 } else { 0o4000 };
+                        [1, 1 | nonblock, 0, 0, 0, 0]
+                    }
+                    (raw::__NR_sendto | raw::__NR_recvfrom, [fd, addr, len, flags, ..]) => {
+                        let some = len % 100;
+                        [near(fd), addr, some, if flags % 2 == 0 { 0x40 } else { flags }, 0, 0]
+                    }
+                    (raw::__NR_close | raw::__NR_shutdown | raw::__NR_dup, [fd, how, ..])
+                        if how % 2 == 0 =>
+                    {
+                        [near(fd), how / 32 % 4, 0, 0, 0, 0]
+                    }
+                    (raw::__NR_listen | raw::__NR_accept, [fd, backlog, ..]) => {
+                        [near(fd), backlog, 0, 0, 0, 0]
+                    }
+                    (raw::__NR_bind | raw::__NR_connect, [fd, addr, len, ..]) => {
+                        // An abstract name, a path, or whatever is there.
+                        match len / 32 % 3 {
+                            0 => host.write_memory(BUFFER, b"\x01\0\0name"),
+                            1 => host.write_memory(BUFFER, b"\x01\0door\0"),
+                            _ => Ok(()),
+                        }
+                        .unwrap_or_default();
+                        let addr = if addr % 7 == 1 { addr } else { BUFFER };
+                        [near(fd), addr, 7, 0, 0, 0]
+                    }
                     _ => args,
                 };
                 let outcome = call(&mut p, &mut host, number, args);
@@ -1855,8 +1903,28 @@ pub mod tests {
         raw::__NR_utimensat,
         raw::__NR_umask,
         raw::__NR_mmap,
+    ];
+    const SOCKET_CALLS: &[u32] = &[
+        raw::__NR_close,
+        raw::__NR_dup,
+        raw::__NR_read,
+        raw::__NR_write,
+        raw::__NR_poll,
+        raw::__NR_unlink,
         raw::__NR_socketpair,
         raw::__NR_socketpair,
+        raw::__NR_socket,
+        raw::__NR_socket,
+        raw::__NR_socket,
+        raw::__NR_bind,
+        raw::__NR_bind,
+        raw::__NR_listen,
+        raw::__NR_listen,
+        raw::__NR_connect,
+        raw::__NR_connect,
+        raw::__NR_accept,
+        raw::__NR_accept4,
+        raw::__NR_getpeername,
         raw::__NR_sendto,
         raw::__NR_recvfrom,
         raw::__NR_sendmsg,
