@@ -109,16 +109,16 @@ impl Shape {
 
     /// Logical pixels the shape reaches left of, above, right of and below
     /// the hot spot's top left corner.
-    fn reach(self) -> [u32; 4] {
+    fn reach(self) -> ((u32, u32), (u32, u32)) {
         match self {
-            Self::Arrow => [1, 3, 13, 19],
-            _ => [11, 11, 12, 12],
+            Self::Arrow => ((1, 3), (13, 19)),
+            _ => ((11, 11), (12, 12)),
         }
     }
 
     /// The logical rectangle to repaint for a pointer at (`x`, `y`).
     pub fn bounds(self, x: u32, y: u32) -> Rect {
-        let [left, up, right, down] = self.reach();
+        let ((left, up), (right, down)) = self.reach();
         // One more pixel for the rounding of fractional scales.
         let (l, t) = (x.saturating_sub(left + 1), y.saturating_sub(up + 1));
         Rect(l, t, x + right + 1 - l, y + down + 1 - t)
@@ -135,7 +135,9 @@ impl Shape {
     ) {
         let percent = i32::from(percent.clamp(100, 400));
         let extent = |logical: u32| (logical as i32 * percent + 99) / 100 + 1;
-        let [left, up, right, down] = self.reach().map(extent);
+        let ((left, up), (right, down)) = self.reach();
+        let (left, up) = (extent(left), extent(up));
+        let (right, down) = (extent(right), extent(down));
         let Rect(cx, cy, cw, ch) = clip;
         let (x0, y0) = (tip.0 as i32, tip.1 as i32);
         let columns = (x0 - left).max(cx as i32)..(x0 + right).min((cx + cw) as i32);
