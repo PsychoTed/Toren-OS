@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Network cards and whole Ethernet frames. Also used by `try-ap`.
+
+use std::ffi::CString;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::{fs, io, mem};
+
+/// The driver of the card towards Toren.
+const TO_TOREN: &str = "virtio_net";
+/// An Ethernet frame with a VLAN tag; what is longer is not for a 1500 byte link.
+const FRAME_MAX: usize = 1518;
+/// Wi-Fi login messages (EAPOL, and the ones for roaming) are the guest's own business: Toren
+/// neither sees nor sends them.
+const LOGIN: [[u8; 2]; 2] = [[0x88, 0x8e], [0x88, 0xc7]];
+
+pub fn check(result: libc::c_int) -> io::Result<libc::c_int> {
+    if result < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(result)
+    }
+}
+
+pub struct Card {
+    pub name: String,
+    pub index: i32,
+    pub mac: String,
+}
+
+pub fn attribute(name: &str, attribute: &str) -> Option<String> {
+    let text = fs::read_to_string(format!("/sys/class/net/{name}/{attribute}")).ok()?;
+    Some(text.trim().to_owned())
+}
+
+/// The card with (`true`) or without the driver that leads to Toren.
+pub fn find(to_toren: bool) -> Option<Card> {
+    let mut names: Vec<String> = fs::read_dir("/sys/class/net")
+        .ok()?
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    names.into_iter().find_map(|name| {
+        // The loopback device has no driver.
+        let driver = fs::read_link(format!("/sys/class/net/{name}/device/driver")).ok()?;
+        if driver.ends_with(TO_TOREN) != to_toren {
+            return None;
+        }
+        Some(Card {
+            index: attribute(&name, "ifindex")?.parse().ok()?,
+            mac: attribute(&name, "address")?,
+            name,
+        })
+    })
+}
+
+/// A raw socket on `card`, with the card switched on. `everything`: also frames to other
+/// addresses than the card's own, which is what comes from Toren.
+pub fn open(card: &Card, everything: bool) -> io::Result<OwnedFd> {
+    let all = (libc::ETH_P_ALL as u16).to_be();
+    // SAFETY: a new descriptor, owned by nobody else.
+    let socket = unsafe {
+        let kind = libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
+        OwnedFd::from_raw_fd(check(libc::socket(libc::AF_PACKET, kind, all.into()))?)
+    };
+    // SAFETY: both structures are plain data, valid when zero, and outlive the calls that get
+    // their addresses and sizes.
+    unsafe {
+        let mut address: libc::sockaddr_ll = mem::zeroed();
+        address.sll_family = libc::AF_PACKET as u16;
+        address.sll_protocol = all;
+        address.sll_ifindex = card.index;
+        let size = mem::size_of_val(&address) as u32;
+        check(libc::bind(
+            socket.as_raw_fd(),
+            (&raw const address).cast(),
+            size,
+        ))?;
+
+        let mut request: libc::ifreq = mem::zeroed();
+        let name = CString::new(card.name.as_str())?;
+        for (to, from) in request.ifr_name.iter_mut().zip(name.as_bytes_with_nul()) {
+            *to = *from as libc::c_char;
+        }
+        check(libc::ioctl(
+            socket.as_raw_fd(),
+            libc::SIOCGIFFLAGS as _,
+            &raw mut request,
+        ))?;
+        request.ifr_ifru.ifru_flags |= libc::IFF_UP as i16;
+        if everything {
+            request.ifr_ifru.ifru_flags |= libc::IFF_PROMISC as i16;
+        }
+        check(libc::ioctl(
+            socket.as_raw_fd(),
+            libc::SIOCSIFFLAGS as _,
+            &raw mut request,
+        ))?;
+
+        // Frames as they were on the wire: no merging of several into one.
+        #[repr(C)]
+        struct Value {
+            command: u32,
+            data: u32,
+        }
+        for command in [ETHTOOL_SGRO, ETHTOOL_SRXCSUM] {
+            let mut value = Value { command, data: 0 };
+            request.ifr_ifru.ifru_data = (&raw mut value).cast();
+            // A card that cannot merge refuses, which is as good.
+            libc::ioctl(socket.as_raw_fd(), SIOCETHTOOL as _, &raw mut request);
+        }
+    }
+    Ok(socket)
+}
+
+// include/uapi/linux/sockios.h and ethtool.h
+const SIOCETHTOOL: libc::c_ulong = 0x8946;
+const ETHTOOL_SGRO: u32 = 0x2c;
+const ETHTOOL_SRXCSUM: u32 = 0x15;
+
+/// Moves up to 64 frames. A frame that the other card has no room for is dropped, as on any
+/// network.
+pub fn forward(from: &OwnedFd, to: &OwnedFd) -> io::Result<()> {
+    let mut frame = [0u8; FRAME_MAX];
+    for _ in 0..64 {
+        // SAFETY: as in `open`; the buffer is as long as the call is told.
+        let (length, kind) = unsafe {
+            let mut address: libc::sockaddr_ll = mem::zeroed();
+            let mut size = mem::size_of_val(&address) as u32;
+            let length = libc::recvfrom(
+                from.as_raw_fd(),
+                frame.as_mut_ptr().cast(),
+                frame.len(),
+                libc::MSG_TRUNC,
+                (&raw mut address).cast(),
+                &raw mut size,
+            );
+            (length, address.sll_pkttype)
+        };
+        let Ok(length) = usize::try_from(length) else {
+            let error = io::Error::last_os_error();
+            return match error.kind() {
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => Ok(()),
+                // The card went down for a moment; its state is watched elsewhere.
+                _ if error.raw_os_error() == Some(libc::ENETDOWN) => Ok(()),
+                _ => Err(error),
+            };
+        };
+        // What this program sent itself comes by once more.
+        if length > FRAME_MAX || kind == libc::PACKET_OUTGOING {
+            continue;
+        }
+        if LOGIN.iter().any(|kind| frame[12..14] == *kind) {
+            continue;
+        }
+        // SAFETY: `length` bytes of the buffer are filled.
+        unsafe { libc::send(to.as_raw_fd(), frame.as_ptr().cast(), length, 0) };
+    }
+    Ok(())
+}
