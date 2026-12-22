@@ -70,8 +70,9 @@ pub fn shootdown_timeout_mask() -> u64 {
     0
 }
 
+/// Not tested: needs a second core.
 pub fn stall_check() -> bool {
-    true
+    false
 }
 
 pub fn parked_count() -> usize {

@@ -27,3 +27,24 @@ table_quota
 unmap_batch
 user_protect
 user_relro
+
+# Test programs in x86-64 assembly (kernel/src/usertest.rs), to be ported with user mode.
+debug_write_oom
+fsgsbase
+ist_stacks
+mem_map_table_oom
+personality
+thread_exit_race
+user_caps
+user_faults
+user_image
+user_io
+user_ipc
+user_mem
+user_mode
+user_preempt
+user_smp
+user_tls
+
+# Needs a second core.
+shootdown_stall
