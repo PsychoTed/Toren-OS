@@ -14,6 +14,7 @@ use crate::ports::PortState;
 use core::sync::atomic::{Ordering, fence};
 
 pub(super) mod hub;
+pub(super) mod net;
 pub(super) mod storage;
 
 pub(super) const DMA_OFFSET: u64 = 0x40_0000;
@@ -173,6 +174,21 @@ struct ReceiveEndpoint {
     repair: Option<Recovery>,
 }
 
+impl ReceiveEndpoint {
+    fn new(endpoint: InterruptIn) -> Self {
+        Self {
+            dci: u32::from(endpoint.address & 15) * 2 + 1,
+            packet: endpoint.max_packet,
+            cursor: Cursor::new(),
+            pending: 0,
+            stopped_pending: None,
+            reports: 0,
+            input_seen: false,
+            repair: None,
+        }
+    }
+}
+
 pub(super) struct ActiveSlot {
     endpoint: Endpoint0,
     port: u64,
@@ -195,16 +211,36 @@ pub(super) struct ActiveSlot {
     storage: Option<storage::Bulk>,
 }
 
-/// What a slot's interrupt endpoints carry. A device is a HID device or a
-/// hub, never both: sharing the space keeps `ActiveSlot`, of which the
+/// What a slot's interrupt endpoints carry. A device is a HID device, a
+/// hub or a network adapter, never two of them: sharing the space keeps `ActiveSlot`, of which the
 /// driver holds `MAX_SLOTS` on its 16 KiB stack, from growing.
-#[allow(clippy::large_enum_variant)] // both variants are about the same size
+#[allow(clippy::large_enum_variant)] // every slot has room for the largest anyway
 enum Function {
     /// Report-protocol layouts per receiver (default = boot protocol).
     Hid([report::Layouts; 2]),
     /// A hub: its ports. Its status change endpoint is receiver 0.
     Hub(Hub),
+    /// A network adapter. Its notification endpoint, if it has one, is receiver 0.
+    Net(net::Adapter),
 }
+
+/// A bulk endpoint: its address in the descriptor, and the device address of its ring.
+#[derive(Clone, Copy)]
+struct BulkEndpoint {
+    address: u8,
+    packet: u16,
+    ring: u64,
+}
+
+impl BulkEndpoint {
+    /// The number the controller knows it by.
+    fn dci(self) -> u32 {
+        u32::from(self.address & 15) * 2 + u32::from(self.address >> 7)
+    }
+}
+
+const BULK_OUT: u32 = 2;
+const BULK_IN: u32 = 6;
 
 impl ActiveSlot {
     pub(super) fn is_storage(&self) -> bool {
@@ -224,6 +260,8 @@ pub(super) struct Endpoint0 {
     /// (`storage.rs`); 0 in the other modes, where mass-storage devices are not used.
     pub storage_dma: u64,
     pub storage_data: u64,
+    /// The device address of the network adapter's DMA range (`net.rs`), 0 without one.
+    pub net_dma: u64,
     /// HCIVERSION: hub fields go in by Configure Endpoint from 0.96 on.
     pub hci_version: u16,
     /// Where the device of `slot` sits, and its xHCI speed ID.
@@ -428,6 +466,7 @@ impl Endpoint0 {
         let mut layouts = [report::Layouts::default(); 2];
         let mut bulk = None;
         let mut hub_ports = None;
+        let mut network = None;
         let mut address_failed = false;
         let result = (|| {
             let status = ports.advance(io.regs, port as usize, false)?;
@@ -593,16 +632,7 @@ impl Endpoint0 {
                     return Ok(());
                 };
                 hub_ports = Some(found);
-                receivers[0] = Some(ReceiveEndpoint {
-                    dci: u32::from(endpoint.address & 15) * 2 + 1,
-                    packet: endpoint.max_packet,
-                    cursor: Cursor::new(),
-                    pending: 0,
-                    stopped_pending: None,
-                    reports: 0,
-                    input_seen: false,
-                    repair: None,
-                });
+                receivers[0] = Some(ReceiveEndpoint::new(endpoint));
                 return Ok(());
             }
             if self.storage_dma != 0 {
@@ -649,6 +679,27 @@ impl Endpoint0 {
                         endpoint.interval,
                     ));
                 }
+            }
+            if self.net_dma != 0
+                && config.keyboard.is_none()
+                && config.mouse.is_none()
+                && config.reports.iter().all(Option::is_none)
+            {
+                let found = self.configure_network(
+                    io,
+                    rings,
+                    ports,
+                    &mut transfer,
+                    major,
+                    descriptor[17],
+                    &mut configuration_bytes,
+                    actual,
+                )?;
+                if let Some((adapter, notify)) = found {
+                    network = Some(adapter);
+                    receivers[0] = notify.map(ReceiveEndpoint::new);
+                }
+                return Ok(());
             }
             let mut keyboard = config.keyboard;
             let mut mouse = config.mouse;
@@ -769,16 +820,7 @@ impl Endpoint0 {
                             "stalled, continuing"
                         }
                     ));
-                    receivers[index] = Some(ReceiveEndpoint {
-                        dci,
-                        packet: ep.max_packet,
-                        cursor: Cursor::new(),
-                        pending: 0,
-                        stopped_pending: None,
-                        reports: 0,
-                        input_seen: false,
-                        repair: None,
-                    });
+                    receivers[index] = Some(ReceiveEndpoint::new(ep));
                     continue;
                 }
                 if self.wrap_probe {
@@ -844,16 +886,7 @@ impl Endpoint0 {
                 report(format_args!(
                     "xhci-driver: {place} {kind} boot protocol {status} DCI={dci}\n"
                 ));
-                receivers[index] = Some(ReceiveEndpoint {
-                    dci,
-                    packet: ep.max_packet,
-                    cursor: Cursor::new(),
-                    pending: 0,
-                    stopped_pending: None,
-                    reports: 0,
-                    input_seen: false,
-                    repair: None,
-                });
+                receivers[index] = Some(ReceiveEndpoint::new(ep));
                 if let Some(ok) = idle {
                     let result = if ok {
                         "accepted"
@@ -886,15 +919,18 @@ impl Endpoint0 {
             disable_timeouts: 0,
             keyboard_report: None,
             mouse_report: None,
-            function: match hub_ports {
-                Some(hub) => Function::Hub(hub),
-                None => Function::Hid(layouts),
+            function: match (hub_ports, network) {
+                (Some(hub), _) => Function::Hub(hub),
+                (None, Some(adapter)) => Function::Net(adapter),
+                (None, None) => Function::Hid(layouts),
             },
             unmatched_reports: 0,
             storage: bulk,
         };
         if result.is_ok()
-            && (active.receivers.iter().any(Option::is_some) || active.storage.is_some())
+            && (active.receivers.iter().any(Option::is_some)
+                || active.storage.is_some()
+                || matches!(active.function, Function::Net(_)))
         {
             *destination = Some(active);
             return Ok(Configured::Active(slot as usize - 1));
@@ -927,6 +963,78 @@ impl Endpoint0 {
         } else {
             Configured::Skipped
         })
+    }
+
+    /// Add a device's bulk endpoints and, on the slot's first interrupt ring, `interrupt` to
+    /// the slot, then SET_CONFIGURATION (`value`). The rings are zeroed.
+    #[allow(clippy::too_many_arguments)]
+    fn configure_bulk_pair(
+        &self,
+        io: &EventRegisters<'_>,
+        rings: &mut Rings,
+        ports: &mut RootPorts,
+        transfer: &mut Cursor,
+        value: u8,
+        bulk: [BulkEndpoint; 2],
+        interrupt: Option<InterruptIn>,
+    ) -> Result<(), &'static str> {
+        let input = self.offset + INPUT;
+        let slot_context = input + self.context_size;
+        for offset in (input..input + 33 * self.context_size).step_by(4) {
+            dma_write(offset, 0);
+        }
+        let mut add = 1;
+        for endpoint in bulk {
+            let dci = endpoint.dci();
+            let kind = if dci & 1 != 0 { BULK_IN } else { BULK_OUT };
+            let ctx = slot_context + u64::from(dci) * self.context_size;
+            dma_write(
+                ctx + 4,
+                (u32::from(endpoint.packet) << 16) | (kind << 3) | (3 << 1),
+            );
+            dma_write_pair(ctx + 8, endpoint.ring | 1);
+            dma_write(ctx + 16, 3072); // Average TRB length (xHCI 4.14.1.1: 3 KiB for bulk).
+            add |= 1 << dci;
+        }
+        if let Some(ep) = interrupt {
+            let dci = u32::from(ep.address & 15) * 2 + 1;
+            let ctx = slot_context + u64::from(dci) * self.context_size;
+            let words = hid::context(ep.interval, ep.max_packet, self.dma + INTERRUPT_RING);
+            for (index, word) in words.into_iter().enumerate() {
+                dma_write(ctx + index as u64 * 4, word);
+            }
+            add |= 1 << dci;
+        }
+        dma_write(input + 4, add);
+        self.write_slot_context(slot_context, add.ilog2(), None);
+        if rings.issue(
+            io,
+            ports,
+            self.doorbell,
+            self.dma + INPUT,
+            (CONFIGURE_ENDPOINT << 10) | (self.slot << 24),
+            None,
+        )? != self.slot
+        {
+            return Err("configure completion for wrong slot");
+        }
+        self.control(
+            io,
+            rings,
+            ports,
+            transfer,
+            SET_CONFIGURATION | (u64::from(value) << 16),
+            &mut [],
+        )?
+        .ok_or("SET_CONFIGURATION stalled")?;
+        if (1..32).any(|dci| add & (1 << dci) != 0 && self.endpoint_state(dci) != 1) {
+            return Err("bulk or notification endpoint not running");
+        }
+        Ok(())
+    }
+
+    fn endpoint_state(&self, dci: u32) -> u32 {
+        dma_read(self.offset + OUTPUT + u64::from(dci) * self.context_size) & 7
     }
 
     /// No boot keyboard: look for keyboard and relative-mouse input
@@ -1389,6 +1497,9 @@ impl ActiveSlot {
                 ));
             }
         }
+        if let Function::Net(adapter) = &mut self.function {
+            adapter.arm(io, &self.endpoint);
+        }
     }
 
     pub(super) fn slot(&self) -> usize {
@@ -1399,11 +1510,11 @@ impl ActiveSlot {
     }
 
     pub(super) fn has_keyboard(&self) -> bool {
-        !self.is_hub() && self.receivers[0].is_some()
+        self.is_hid() && self.receivers[0].is_some()
     }
 
     pub(super) fn keyboard_endpoint(&self, dci: u32) -> bool {
-        !self.is_hub()
+        self.is_hid()
             && self.receivers[0]
                 .as_ref()
                 .is_some_and(|receiver| receiver.dci == dci)
@@ -1413,6 +1524,10 @@ impl ActiveSlot {
         self.endpoint.location
     }
 
+    fn is_hid(&self) -> bool {
+        matches!(self.function, Function::Hid(_))
+    }
+
     pub(super) fn is_hub(&self) -> bool {
         matches!(self.function, Function::Hub(_))
     }
@@ -1420,14 +1535,14 @@ impl ActiveSlot {
     fn hub(&self) -> Option<&Hub> {
         match &self.function {
             Function::Hub(hub) => Some(hub),
-            Function::Hid(_) => None,
+            Function::Hid(_) | Function::Net(_) => None,
         }
     }
 
     fn hub_mut(&mut self) -> Option<&mut Hub> {
         match &mut self.function {
             Function::Hub(hub) => Some(hub),
-            Function::Hid(_) => None,
+            Function::Hid(_) | Function::Net(_) => None,
         }
     }
 
@@ -1511,6 +1626,12 @@ impl ActiveSlot {
             // Status change bitmap: which ports to read (`hub::service`).
             let bitmap = dma_read(buffer).to_le_bytes();
             hub.note_changes(&bitmap[..length.min(bitmap.len())]);
+            receiver.reports = receiver.reports.saturating_add(1);
+            self.endpoint.arm_report(io, index, receiver);
+            return Ok(false);
+        }
+        if let Function::Net(adapter) = &mut self.function {
+            adapter.notice(dma_read(buffer).to_le_bytes(), length);
             receiver.reports = receiver.reports.saturating_add(1);
             self.endpoint.arm_report(io, index, receiver);
             return Ok(false);
@@ -1689,13 +1810,17 @@ impl ActiveSlot {
             return Ok(());
         };
         self.repair_index = Some(index);
+        let bulk = match &self.function {
+            Function::Net(adapter) => adapter.contexts(),
+            _ => 0,
+        };
         let remaining = self
             .receivers
             .iter()
             .enumerate()
             .filter(|(other, _)| *other != index)
             .filter_map(|(_, receiver)| receiver.as_ref())
-            .fold(1, |mask, receiver| mask | (1 << receiver.dci));
+            .fold(1 | bulk, |mask, receiver| mask | (1 << receiver.dci));
         let receiver = self.receivers[index]
             .as_mut()
             .ok_or("missing HID receiver during recovery")?;

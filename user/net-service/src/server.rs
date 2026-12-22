@@ -239,16 +239,17 @@ fn send(wire: Wire, mut token: ReplyToken, op: u32, payload: &[u8], caps: &[Owne
     }
 }
 
-/// `true`: more calls may wait.
+/// `true`: more calls may wait, or the stack has something new to send.
 fn serve_clients(
     clients: Endpoint,
     link: &mut Option<Attached>,
     waiting: &mut [Option<ReplyToken>; REQUESTS],
 ) -> Result<bool, Error> {
+    let mut started_any = false;
     for _ in 0..REQUEST_BURST {
         let mut buffer = [0; HEADER_SIZE + np::NAME_MAX];
         let Some((message, token)) = next(clients, &mut buffer)? else {
-            return Ok(false);
+            return Ok(started_any);
         };
         // No request carries capabilities. Unwanted ones would fill the table.
         message.caps().for_each(|cap| {
@@ -279,7 +280,10 @@ fn serve_clients(
             _ => Err(np::ERR_MALFORMED),
         };
         match started {
-            Ok(slot) => waiting[slot] = Some(token),
+            Ok(slot) => {
+                waiting[slot] = Some(token);
+                started_any = true;
+            }
             Err(code) => fail(CLIENT, token, code),
         }
     }

@@ -3,7 +3,8 @@
 How Toren gets a machine online without the user looking for a driver. The architecture is
 [ADR-0032](adr/0032-network-stack-and-browser-track.md) (everything in user mode, network as a
 capability); this file is the driver plan and the status. **No network works yet**: `net-service` runs, and the
-shell's `net` and `ping` ask it, but there is no driver under it.
+shell's `net` and `ping` ask it, and `xhci-driver` can drive a standard USB adapter, but the kernel does not
+connect the two yet (step 2).
 
 **The rule:** the network driver is the one driver that can never be downloaded, because every other
 download goes through it. So it is on every ISO and every installed disk, and nobody has to buy an adapter
@@ -14,7 +15,7 @@ to get online (owner decision, 2026-12-22).
 | | Route | Covers | Status |
 |---|---|---|---|
 | Main | **Linux driver VM**, on the ISO with drivers and firmware ([DRIVER_VM.md](DRIVER_VM.md)) | Wi-Fi and wired cards that Linux knows. USB devices without an IOMMU, PCIe cards only with one | Planned |
-| Fallback | **Phone by USB cable**, and USB Ethernet adapters that follow the standard (CDC-ECM/NCM in `xhci-driver`) | Any machine with a USB port Toren drives; some phones | Next, kept small |
+| Fallback | **Phone by USB cable**, and USB Ethernet adapters that follow the standard (CDC-ECM/NCM in `xhci-driver`) | Any machine with a USB port Toren drives; some phones | ECM adapters written, tried in QEMU; NCM next, kept small |
 | Virtual machines | `virtio-net` (`1af4:1041`) | QEMU and others | Planned |
 | Wired gap | **Native drivers for one or two wired card families** | Machines without an IOMMU or without virtualization, which the VM leaves out | Decided 2026-12-22, after the VM steps |
 
@@ -40,7 +41,8 @@ lists every network controller (`hwinfo`), so the choice follows what the machin
 ## USB: what adapters and phones really offer
 
 * **USB Ethernet adapters.** The common chips offer a standard mode next to the vendor's own one, in
-  a separate USB *configuration*, which the driver must select (it reads only the first one today):
+  a separate USB *configuration*. The driver looks through the first four and selects the one with ECM.
+  No real adapter has been tried yet:
   * RTL8156 (`0bda:8156`): configuration 1 vendor, 2 NCM, 3 ECM.
   * RTL8153 (`0bda:8153`): an ECM mode exists (Linux has `r8153_ecm` for it).
   * ASIX AX88179A: ECM and NCM. The older AX88179 and AX88772 are not covered by this claim.
@@ -95,8 +97,15 @@ USB adapter / phone          Linux driver VM         native driver, if any
 1. **`net-service`**: link interface, DHCP, DNS and `ping`, IPv4 only so far. **Written**, with host tests
    against a small network of our own. The kernel starts it at boot (`kernel/src/net.rs`), and the shell has
    the network capability for `net` and `ping`. The drivers' endpoint has no sender until the first driver.
-2. **USB networking in QEMU** (`usb-net`, which offers ECM), so that step 1 has a real driver under it. Then
-   NCM, with damaged blocks in the tests, and a phone.
+2. **USB networking in QEMU** (`usb-net`, which offers ECM), so that step 1 has a real driver under it.
+   **The driver is written** (`user/xhci-driver/src/ecm.rs`, `target/endpoint0/net.rs`). Left: the kernel has to
+   give it a sender on `net-link`, with a badge per controller, and a QEMU test case. Tried with that change made
+   locally: address, ping, unplugging and plugging in, behind a hub, a flood of frames, a restarted
+   `net-service`. Then NCM, with damaged blocks in the tests, and a phone.
+
+   Limits: one adapter at a time. An adapter whose transfer fails is left alone until it is plugged in again. If
+   `net-service` is restarted, the driver notices at the next frame from the network that nobody takes for three
+   seconds.
 3. **TCP and UDP sockets** for programs, with the per-program network capability.
 4. The VM's network card plugs in here ([DRIVER_VM.md](DRIVER_VM.md) step 5).
 
