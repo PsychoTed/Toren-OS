@@ -72,6 +72,6 @@ Reading needs a `system-info` capability, which today only the shell has. An app
   before posting it in public.
 - A program that another program started is only called `spawned` in the log, since the parent chooses what it runs.
 - The kernel grows by 8 KiB for step 1, most of it the code that keeps and cleans the lines and a larger event log.
-  The 48 KiB of lines are on the heap.
+  The 64 KiB of lines are on the heap.
 - The hardware log costs one check per step while it is off. Its 128 KiB are taken the first time it is turned on. The
   code for it adds another 8 KiB to the kernel.

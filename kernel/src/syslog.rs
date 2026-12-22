@@ -40,8 +40,8 @@ const SOURCES: [&str; 16] = [
     "xhci-driver",
 ];
 
-/// About 600 lines, several times what a boot prints. On the heap, so it is not part of the kernel image.
-const SYSTEM_BYTES: usize = 48 * 1024;
+/// About 800 lines. On the heap, so it is not part of the kernel image.
+const SYSTEM_BYTES: usize = 64 * 1024;
 /// Taken the first time the hardware log is turned on.
 const HARDWARE_BYTES: usize = 128 * 1024;
 pub struct Log {
