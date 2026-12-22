@@ -191,6 +191,9 @@ fn errors() {
         Err(FsError::FileTooLarge)
     );
     assert_eq!(fs.write(V, f, u64::MAX, &[1]), Err(FsError::FileTooLarge));
+    for pos in [u64::MAX - 1, u64::MAX - 5000, MAX_FILE_SIZE] {
+        assert_eq!(fs.write(V, f, pos, &[1]), Err(FsError::FileTooLarge));
+    }
     assert_eq!(
         fs.truncate(V, f, MAX_FILE_SIZE + 1),
         Err(FsError::FileTooLarge)

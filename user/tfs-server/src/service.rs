@@ -1148,6 +1148,17 @@ mod tests {
     }
 
     #[test]
+    fn writes_past_the_largest_file_are_refused() {
+        let mut s = service();
+        write(&mut s, 0, b"/f", b"text");
+        for offset in [1 << 62, u64::MAX - 4080, u64::MAX - 1, u64::MAX] {
+            assert_eq!(write(&mut s, offset, b"/f", b"x"), failure(ERR_NO_SPACE));
+        }
+        let (_, r) = call(&mut s, READ, &with_u64(0, b"/f"));
+        assert_eq!(&r[8..], b"text");
+    }
+
+    #[test]
     fn large_file_reads_in_parts() {
         let mut s = service();
         let data: Vec<u8> = (0..20_000u32).map(|i| i as u8).collect();
