@@ -98,8 +98,7 @@ What a program does not have there yet:
 * a terminal that it can ask about or change (`isatty` says no, so `sh` shows no prompt), and Ctrl+D for
   the end of the input, which the kernel does not pass on as a key,
 * a second process (kernel item 6), and more than 16 threads (item 7),
-* signals that arrive while it computes (the thread gets them at its next system call), and handlers for its own
-  faults (item 5),
+* signals that arrive while it computes, and handlers for its own faults (item 5),
 * dynamic linking (item 8),
 * `mprotect` to no access is remembered but not enforced, and read-only memory cannot be made writable
   again (item 4).
@@ -109,7 +108,8 @@ The runtime has 4 MiB for its own bookkeeping, and the program 1 MiB of stack.
 Each thread of the program is a thread of the process, with 256 KiB of stack for the runtime that stay for the
 next one (`user/linux-runtime/src/target/threads.rs`). One that waits sleeps on a notification of its own, and
 the thread whose call lets it continue raises that. A slow call to the file service holds up
-the calls of the other threads, not the threads themselves. The program is told that there is one processor,
+the calls of the other threads, not the threads themselves. A signal
+to a thread that computes waits for its next system call. The program is told that there is one processor,
 since the kernel does not say how many there are.
 
 ### Files
