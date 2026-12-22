@@ -231,7 +231,7 @@ impl Endpoint0 {
         cursor.advance(RING_SLOTS);
     }
 
-    fn ring_doorbell(&self, io: &EventRegisters<'_>, dci: u32) {
+    pub(super) fn ring_doorbell(&self, io: &EventRegisters<'_>, dci: u32) {
         fence(Ordering::SeqCst);
         io.regs.write(self.doorbell + u64::from(self.slot) * 4, dci);
     }

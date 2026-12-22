@@ -30,7 +30,7 @@ mod tests;
 
 /// Where a dialog opens: the user's folder, else the root.
 #[cfg(any(target_os = "none", test))]
-const START: &[u8] = b"/user";
+const START: &[u8] = appdata::HOME;
 
 /// Message IDs from `i18n/en.ftl`.
 #[cfg(any(target_os = "none", test))]

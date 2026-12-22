@@ -4,7 +4,8 @@
 //! The kernel starts it with:
 //! * `vm-creator`: the right to create virtual machines;
 //! * `linux` and `ramdisk`: the guest's kernel and its initial RAM disk, READ only;
-//! * `net-link`, if Toren has a network service: the right to offer it a network card.
+//! * `net-link`, if Toren has a network service: the right to offer it a network card;
+//! * `usb-link`, if the USB driver can have a device for the guest: the right to receive it.
 //!
 //! With the argument `check` it ends with 0 as soon as the guest's own program reports that it runs.
 
@@ -15,6 +16,7 @@ use crate::memory::Memory;
 use crate::net;
 use crate::net_device::{Card, Link};
 use crate::uplink::Uplink;
+use crate::usb::Usb;
 use core::fmt::Write;
 use libtoren::startup::Startup;
 use libtoren::vm::{Caller, Exit, Start, Vm};
@@ -36,7 +38,7 @@ const LINK_VA: [u64; 2] = [0x2800_0000, 0x2900_0000];
 const BELL_STACK_VA: u64 = 0x2d00_0000;
 const BELL_STACK: u64 = 4 * PAGE;
 /// `mem_map`: writable (docs/ABI.md).
-const MAP_WRITE: u64 = 1;
+pub const MAP_WRITE: u64 = 1;
 /// The link is looked after at least this often: a service that was started again is found, and a new
 /// attempt made after a failed one.
 const LOOK_NS: u64 = 1_000_000_000;
@@ -76,7 +78,7 @@ impl<const N: usize> Write for Text<N> {
     }
 }
 
-fn say(text: core::fmt::Arguments<'_>) {
+pub fn say(text: core::fmt::Arguments<'_>) {
     let _ = debug_write(Text::<256>::new(text).as_str());
 }
 
@@ -123,27 +125,15 @@ struct Network {
     link: Link,
     uplink: Uplink,
     frame: [u8; net::FRAME_MAX],
-    _wake: OwnedHandle,
 }
 
 impl Network {
-    fn new(service: Handle, vm: &Vm) -> Result<Self, Error> {
-        let wake = Notification::create()?;
-        let stack = window(BELL_STACK_VA);
-        let Caller(guest) = vm.caller();
-        let handles = u64::from(guest.raw()) << 32 | u64::from(wake.handle().raw());
-        // SAFETY: nothing else in this program uses these addresses, and `bell_start` keeps to the
-        // convention of a new thread.
-        unsafe {
-            mem_map(stack, BELL_STACK, MAP_WRITE)?;
-            thread_create(bell_start as *const () as u64, stack + BELL_STACK, handles)?;
-        }
-        Ok(Self {
-            link: Link::new("vm-host", service, Notification(wake.handle()), LINK_VA),
+    fn new(service: Handle, wake: Notification) -> Self {
+        Self {
+            link: Link::new("vm-host", service, wake, LINK_VA),
             uplink: Uplink::default(),
             frame: [0; net::FRAME_MAX],
-            _wake: wake,
-        })
+        }
     }
 
     /// Moves the frames that wait on either side.
@@ -180,6 +170,21 @@ impl Network {
     }
 }
 
+/// Starts the thread that calls the guest back when somebody signals the notification it answers.
+fn hang_bell(vm: &Vm) -> Result<OwnedHandle, Error> {
+    let wake = Notification::create()?;
+    let stack = window(BELL_STACK_VA);
+    let Caller(guest) = vm.caller();
+    let handles = u64::from(guest.raw()) << 32 | u64::from(wake.handle().raw());
+    // SAFETY: nothing else in this program uses these addresses, and `bell_start` keeps to the convention of
+    // a new thread.
+    unsafe {
+        mem_map(stack, BELL_STACK, MAP_WRITE)?;
+        thread_create(bell_start as *const () as u64, stack + BELL_STACK, handles)?;
+    }
+    Ok(wake)
+}
+
 // Entered on a 16-aligned stack with no return address: align for the System V call.
 core::arch::global_asm!(
     ".global vm_host_bell_start",
@@ -194,8 +199,8 @@ unsafe extern "C" {
     fn bell_start();
 }
 
-/// The second thread: the guest runs until something happens, and the network service only signals a
-/// notification.
+/// The second thread: the guest runs until something happens, and the network service and the USB driver
+/// only signal a notification.
 extern "C" fn bell(handles: u64) -> ! {
     if let (Ok(guest), Ok(wake)) = (
         Handle::from_raw((handles >> 32) as u32),
@@ -226,8 +231,8 @@ pub fn run(start: Startup<'_>) -> u32 {
         ));
         return 1;
     };
-    let service = start.capability("net-link");
-    match host(creator, linux, ramdisk, service, start.args() == "check") {
+    let outside = [start.capability("net-link"), start.capability("usb-link")];
+    match host(creator, linux, ramdisk, outside, start.args() == "check") {
         Ok(()) => 0,
         // No virtualization, or turned off in the firmware. Not a fault.
         Err(Failure::Create(Error::NotSupported)) => {
@@ -274,7 +279,7 @@ fn host(
     creator: Handle,
     linux: Handle,
     ramdisk: Handle,
-    service: Option<Handle>,
+    [service, usb]: [Option<Handle>; 2],
     check: bool,
 ) -> Result<(), Failure> {
     let mut parts: [Option<OwnedHandle>; PARTS.len()] = [const { None }; PARTS.len()];
@@ -312,9 +317,11 @@ fn host(
     let mut devices = Devices::new();
     let mut lines = Lines::new();
     let mut started = false;
-    let mut network = match service {
-        Some(service) => Some(Network::new(service, &vm)?),
-        None => None,
+    let bell = hang_bell(&vm)?;
+    let wake = Notification(bell.handle());
+    let mut outside = Outside {
+        network: service.map(|service| Network::new(service, wake)),
+        usb: usb.map(|drivers| Usb::new(drivers, wake)).transpose()?,
     };
     let mut answer = 0;
     loop {
@@ -327,7 +334,7 @@ fn host(
                     lines.push(byte, |line| {
                         say(format_args!("linux: {line}\n"));
                         started |= line == STARTED;
-                        if let Some(network) = &mut network {
+                        if let Some(network) = &mut outside.network {
                             called |= network.uplink.line(line);
                         }
                     });
@@ -337,7 +344,7 @@ fn host(
                     let _ = vm.interrupt(vector);
                 }
                 if called {
-                    exchange(&vm, &mut network, &mut devices, &mut ram)?;
+                    outside.exchange(&vm, &mut devices, &mut ram)?;
                 }
                 if check && started {
                     return if devices.net.running() {
@@ -354,31 +361,43 @@ fn host(
                 value,
             } => {
                 if devices.memory_write(address, width, value) {
-                    exchange(&vm, &mut network, &mut devices, &mut ram)?;
-                } else if let Some(vector) = devices.net_interrupt() {
-                    let _ = vm.interrupt(vector);
+                    outside.exchange(&vm, &mut devices, &mut ram)?;
+                } else {
+                    interrupt(&vm, &devices);
                 }
             }
-            Exit::CalledBack => exchange(&vm, &mut network, &mut devices, &mut ram)?,
+            Exit::CalledBack => outside.exchange(&vm, &mut devices, &mut ram)?,
             exit => return Err(Failure::Guest(exit)),
         }
     }
 }
 
-/// Moves frames, and tells the guest if its card has news.
-fn exchange(
-    vm: &Vm,
-    network: &mut Option<Network>,
-    devices: &mut Devices,
-    ram: &mut Ram,
-) -> Result<(), Error> {
-    match network {
-        Some(network) => network.exchange(&mut devices.net, ram)?,
-        // Nobody is connected.
-        None => while devices.net.sent(ram, &mut [0; net::FRAME_MAX]).is_some() {},
+/// Whom the guest's cards lead to.
+struct Outside {
+    network: Option<Network>,
+    usb: Option<Usb>,
+}
+
+impl Outside {
+    /// Moves what waits, and tells the guest if a card has news.
+    fn exchange(&mut self, vm: &Vm, devices: &mut Devices, ram: &mut Ram) -> Result<(), Error> {
+        match &mut self.network {
+            Some(network) => network.exchange(&mut devices.net, ram)?,
+            // Nobody is connected.
+            None => while devices.net.sent(ram, &mut [0; net::FRAME_MAX]).is_some() {},
+        }
+        match &mut self.usb {
+            Some(usb) => usb.exchange(&mut devices.usb, ram)?,
+            None => devices.usb.control(ram),
+        }
+        interrupt(vm, devices);
+        Ok(())
     }
-    if let Some(vector) = devices.net_interrupt() {
+}
+
+fn interrupt(vm: &Vm, devices: &Devices) {
+    for vector in devices.interrupts() {
+        // The guest chose the vector. One that does not exist is its own loss.
         let _ = vm.interrupt(vector);
     }
-    Ok(())
 }

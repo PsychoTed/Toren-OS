@@ -73,6 +73,10 @@ const GONE: usize = 16;
 /// Launch grant bits (docs/ABI.md, "Session launcher"), from `app.conf`.
 pub const GRANT_FILES: u32 = 1 << 2;
 pub const GRANT_FILES_RW: u32 = 1 << 3;
+/// `home` (ADR-0045): the powerbox gives the app the whole home folder. Between
+/// the compositor and the powerbox only; the kernel never sees it
+/// (`apps::request`).
+pub const GRANT_HOME: u32 = 1 << 31;
 
 /// Open picks at a time, for all windows together. A window has at most
 /// one, and the session at most eight windows.
@@ -94,6 +98,9 @@ pub struct AppIdentity {
     pub id: &'static str,
     /// Its menu label: a message ID in the desktop's texts.
     pub label: &'static str,
+    /// The place it was opened for from the Apps menu, or empty. The powerbox
+    /// passes it on with the home (ADR-0045).
+    pub place: &'static str,
 }
 
 /// A Permissions page to open (ADR-0037 section 5): for the app with this
@@ -314,10 +321,10 @@ impl Picker {
         let needs_rw = request.write && request.kind != PickKind::SaveFile;
         // Every launched app has its own data folder (ADR-0038 section 5):
         // no manifest grant, but never a window the session started itself.
-        let allowed = if request.kind == PickKind::AppData {
-            app.is_some()
-        } else {
-            grants & GRANT_FILES != 0 && (!needs_rw || grants & GRANT_FILES_RW != 0)
+        let allowed = match request.kind {
+            PickKind::AppData => app.is_some(),
+            PickKind::Home => grants & GRANT_HOME != 0,
+            _ => grants & GRANT_FILES != 0 && (!needs_rw || grants & GRANT_FILES_RW != 0),
         };
         if !allowed || (request.kind.shows_dialog() && !input_recent) {
             return Err(Rejection::NotAllowed);
@@ -352,6 +359,15 @@ impl Picker {
             chosen: 0,
         });
         self.texts[index] = core::mem::replace(&mut self.staged, Texts::NONE);
+        if request.kind == PickKind::Home {
+            // The compositor's word for the place, whatever the app sent.
+            let place = PickTexts {
+                name: app.place,
+                ..PickTexts::NONE
+            };
+            self.texts[index] = Texts::NONE;
+            self.texts[index].store(&place);
+        }
         self.next_serial += 1;
         Some(serial)
     }
@@ -415,6 +431,7 @@ mod tests {
         grants: 0b11 | GRANT_FILES,
         id: "notepad",
         label: "menu-app-notepad",
+        place: "",
     };
     const OPEN: PickRequest = PickRequest::open_file(false, false);
 
@@ -464,6 +481,37 @@ mod tests {
             ..EDITOR
         };
         assert_eq!(picker.admit(1, Some(no_files), false, &data), Ok(1));
+    }
+
+    #[test]
+    fn only_the_home_grant_gives_the_home() {
+        let picker = connected();
+        let home = PickRequest::home();
+        let app = |grants| Some(AppIdentity { grants, ..EDITOR });
+        // Every other grant together is not enough.
+        for asker in [None, app(!GRANT_HOME)] {
+            assert_eq!(
+                picker.admit(1, asker, true, &home),
+                Err(Rejection::NotAllowed)
+            );
+        }
+        // No dialog, so no user action.
+        assert_eq!(picker.admit(1, app(GRANT_HOME), false, &home), Ok(1));
+        // The powerbox hears which place the menu named.
+        let mut picker = connected();
+        let files = AppIdentity {
+            grants: GRANT_HOME,
+            place: "music",
+            ..EDITOR
+        };
+        let serial = picker.start(1, files, home).unwrap();
+        assert_eq!(picker.texts(serial).unwrap().name, "music");
+        picker.end(serial);
+        // And it opens nothing else.
+        assert_eq!(
+            picker.admit(1, app(GRANT_HOME), true, &OPEN),
+            Err(Rejection::NotAllowed)
+        );
     }
 
     #[test]

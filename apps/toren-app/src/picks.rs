@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The app's file dialog on the window session (ADR-0037 section 2): what
+//! The app's file picks on the window session (ADR-0037 section 2): what
 //! to send for a [`WantedPick`], and which of the answers count. Nothing
 //! reaches the app before the pick ended well, with exactly one file.
 
@@ -12,6 +12,9 @@ use toren_gui_proto::{CompositorEvent, ObjectKind, PickEnd, PickRequest, PickTex
 
 /// The request and its extension list, or `None` for an app's bad filter.
 pub(crate) fn request(wanted: &WantedPick) -> Option<(PickRequest, String)> {
+    if wanted.home {
+        return Some((PickRequest::home(), String::new()));
+    }
     let extensions = wanted.extensions.join(" ");
     // A label without extensions (or the other way round) is no filter.
     if !valid_filter(&extensions) || wanted.label.is_empty() != extensions.is_empty() {
@@ -56,8 +59,10 @@ pub(crate) fn answer(event: CompositorEvent) -> Result<u64, PickError> {
 
 struct Open<H> {
     serial: u64,
+    /// The home was asked for: the one answer is a folder, not a file.
+    kind: ObjectKind,
     file: Option<(String, H)>,
-    /// A folder or a second file came: the pick fails, whatever follows.
+    /// The wrong kind or a second one came: the pick fails, whatever follows.
     broken: bool,
 }
 
@@ -69,18 +74,30 @@ impl<H> Picks<H> {
         Self(None)
     }
 
-    pub fn started(&mut self, serial: u64) {
+    pub fn started(&mut self, serial: u64, home: bool) {
         self.0 = Some(Open {
             serial,
+            kind: if home {
+                ObjectKind::Folder
+            } else {
+                ObjectKind::File
+            },
             file: None,
             broken: false,
         });
     }
 
+    /// The open pick is for the home.
+    pub fn home(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|open| open.kind == ObjectKind::Folder)
+    }
+
     /// `FileChosen`: kept until the pick ends, or closed here.
     pub fn chosen(&mut self, serial: u64, kind: ObjectKind, name: String, file: H) {
         if let Some(open) = self.0.as_mut().filter(|open| open.serial == serial) {
-            if kind == ObjectKind::File && open.file.is_none() && !open.broken {
+            if kind == open.kind && open.file.is_none() && !open.broken {
                 open.file = Some((name, file));
             } else {
                 open.broken = true;
@@ -108,6 +125,7 @@ mod tests {
 
     fn wanted(save: bool) -> WantedPick {
         WantedPick {
+            home: false,
             save,
             write: save,
             name: String::from("mine.conf"),
@@ -148,7 +166,7 @@ mod tests {
     fn a_file_arrives_only_when_its_own_pick_ends_well() {
         let file = Rc::new(());
         let mut picks = Picks::new();
-        picks.started(7);
+        picks.started(7, false);
         picks.chosen(7, ObjectKind::File, String::from("a"), file.clone());
         assert!(picks.ended(6, PickEnd::Done).is_none());
         let (name, _) = picks.ended(7, PickEnd::Done).unwrap().unwrap();
@@ -166,7 +184,7 @@ mod tests {
             (PickEnd::Unavailable, PickError::Unavailable),
         ] {
             let mut picks = Picks::new();
-            picks.started(1);
+            picks.started(1, false);
             picks.chosen(1, ObjectKind::File, name(), file.clone());
             assert_eq!(picks.ended(1, end), Some(Err(error)));
             assert_eq!(Rc::strong_count(&file), 1);
@@ -179,7 +197,7 @@ mod tests {
             &[ObjectKind::Folder, ObjectKind::File],
         ] {
             let mut picks = Picks::new();
-            picks.started(1);
+            picks.started(1, false);
             for kind in kinds {
                 picks.chosen(1, *kind, name(), file.clone());
             }
@@ -189,12 +207,35 @@ mod tests {
         // Another pick's file, a file without a pick, a lost connection.
         let mut picks = Picks::new();
         picks.chosen(1, ObjectKind::File, name(), file.clone());
-        picks.started(2);
+        picks.started(2, false);
         picks.chosen(1, ObjectKind::File, name(), file.clone());
         assert_eq!(Rc::strong_count(&file), 1);
         picks.chosen(2, ObjectKind::File, name(), file.clone());
         drop(picks);
         assert_eq!(Rc::strong_count(&file), 1);
+    }
+
+    #[test]
+    fn the_home_is_one_folder() {
+        let wanted = WantedPick {
+            home: true,
+            name: String::new(),
+            label: String::new(),
+            extensions: &[],
+            ..wanted(false)
+        };
+        let (request, extensions) = request(&wanted).unwrap();
+        assert_eq!(request, PickRequest::home());
+        assert!(request.valid(&texts(&wanted, &extensions)));
+        for (kind, good) in [(ObjectKind::Folder, true), (ObjectKind::File, false)] {
+            let mut picks = Picks::new();
+            assert!(!picks.home());
+            picks.started(1, true);
+            assert!(picks.home());
+            picks.chosen(1, kind, String::from("user"), ());
+            let end = picks.ended(1, PickEnd::Done).unwrap();
+            assert_eq!(end.is_ok(), good, "{kind:?}");
+        }
     }
 
     #[test]

@@ -64,10 +64,29 @@ fn port(name: &str) -> Option<fs::File> {
         .ok()
 }
 
+/// Waits until the host has connected its end of the port.
+fn connected(port: &fs::File) -> io::Result<()> {
+    loop {
+        let mut state = libc::pollfd {
+            fd: port.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid entry. It returns at once: without the host's end the port reports a hang-up.
+        check(unsafe { libc::poll(&mut state, 1, 0) })?;
+        if state.revents & libc::POLLHUP == 0 {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Plugs the host's USB device into Linux's virtual USB controller. The port carries the
 /// device's speed and number (`u32` each, big-endian, as `enum usb_device_speed` and any value
-/// but 0), then USB/IP messages in both directions until the device is unplugged.
+/// but 0), then USB/IP messages in both directions until the host closes its end: the device is
+/// unplugged. The host offers the next one after this side has closed the port too.
 fn plug_usb(mut port: fs::File) -> io::Result<()> {
+    connected(&port)?;
     let mut head = [0; 8];
     port.read_exact(&mut head)?;
     let [speed, device] =
@@ -77,10 +96,16 @@ fn plug_usb(mut port: fs::File) -> io::Result<()> {
     let (kernel, ours) = UnixStream::pair()?;
     // `enum usb_device_speed`: 5 and up go to the second, USB 3 half of the eight-port hubs.
     let first = if speed >= 5 { 8 } else { 0 };
-    fs::write(
-        "/sys/devices/platform/vhci_hcd.0/attach",
-        format!("{first} {} {device} {speed}", kernel.as_raw_fd()),
-    )?;
+    let request = format!("{first} {} {device} {speed}", kernel.as_raw_fd());
+    let mut tries = 0;
+    // Linux may still be busy with the device that was there before.
+    while let Err(error) = fs::write("/sys/devices/platform/vhci_hcd.0/attach", &request) {
+        tries += 1;
+        if tries == 50 {
+            return Err(error);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
     drop(kernel);
     println!("driver-vm: usb device {device} speed {speed}");
     let copy = |mut from: Box<dyn Read + Send>, mut to: Box<dyn Write + Send>| {
@@ -94,9 +119,12 @@ fn plug_usb(mut port: fs::File) -> io::Result<()> {
         })
     };
     let incoming = copy(Box::new(port.try_clone()?), Box::new(ours.try_clone()?));
-    copy(Box::new(ours.try_clone()?), Box::new(port));
+    let outgoing = copy(Box::new(ours.try_clone()?), Box::new(port));
     let _ = incoming.join();
-    ours.shutdown(std::net::Shutdown::Both)
+    ours.shutdown(std::net::Shutdown::Both)?;
+    // The port is closed when both have let go of it.
+    let _ = outgoing.join();
+    Ok(())
 }
 
 fn main() {
@@ -116,12 +144,17 @@ fn main() {
             println!("driver-vm: FAIL wifi: {error}");
         });
     }
-    if let Some(port) = port("usb") {
-        thread::spawn(|| match plug_usb(port) {
-            Ok(()) => println!("driver-vm: usb device gone"),
-            Err(error) => println!("driver-vm: FAIL usb: {error}"),
-        });
-    }
+    // Linux learns the port's name a little after this program has started.
+    thread::spawn(|| {
+        loop {
+            match port("usb").map(plug_usb) {
+                Some(Ok(())) => println!("driver-vm: usb device gone"),
+                Some(Err(error)) => println!("driver-vm: FAIL usb: {error}"),
+                None => {}
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+    });
     let toren = loop {
         match find(true).map(|card| open(&card, true)) {
             Some(Ok(socket)) => break socket,

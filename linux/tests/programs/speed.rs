@@ -47,6 +47,10 @@ fn main() {
             new.unwrap().join().unwrap();
         });
     }
+    // Every page of it is touched, so this shows what getting them one by one costs.
+    time("2 MiB of new memory, all written", 10, 10, || {
+        drop(black_box(vec![1u8; 2 << 20]));
+    });
     let (to, from_main) = mpsc::channel::<()>();
     let (back, from_thread) = mpsc::channel::<()>();
     let other = thread::spawn(move || {

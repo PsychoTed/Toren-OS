@@ -30,6 +30,9 @@ use toren_gui_proto::PickRequest;
 /// Launch grant bits from `app.conf` (docs/ABI.md, "Session launcher").
 pub const GRANT_FILES: u32 = 1 << 2;
 pub const GRANT_FILES_RW: u32 = 1 << 3;
+/// `home` (ADR-0045), from the compositor alone. An app with it has no
+/// `files` grant, so the two switches mean the home for it.
+pub const GRANT_HOME: u32 = 1 << 31;
 /// Grants shown at once; the selection scrolls over the rest.
 const ROWS: usize = 6;
 /// How often the page looks for grants that came or went meanwhile (an
@@ -287,7 +290,19 @@ impl<G: Grants, F: Folders + Clone> App for Page<G, F> {
                     .id("write"),
             );
         }
-        if self.declared & (GRANT_FILES | GRANT_FILES_RW) == 0 {
+        if self.declared & GRANT_HOME != 0 {
+            items.push(
+                checkbox(Text::id(ids::PAGE_HOME), !files_off)
+                    .on_press(page(PageMsg::Files))
+                    .id("files"),
+            );
+            items.push(
+                checkbox(Text::id(ids::PAGE_HOME_WRITE), !write_off)
+                    .on_press(page(PageMsg::Write))
+                    .id("write"),
+            );
+        }
+        if self.declared & (GRANT_FILES | GRANT_FILES_RW | GRANT_HOME) == 0 {
             items.push(label(Text::id(ids::PAGE_NOTHING_DECLARED)).color(Role::TextDim));
         }
         items.push(label(Text::id(ids::PAGE_GRANTED)).align(Align::Start));

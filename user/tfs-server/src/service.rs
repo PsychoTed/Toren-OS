@@ -16,7 +16,7 @@ use alloc::vec::Vec;
 use tfs::crypto::Entropy;
 use tfs::dev::{BlockDevice, IoError, MemDevice};
 use tfs::format::LABEL_MAGIC;
-use tfs::fs::{Fs, FsError, ObjKind, SALT_SIZE, VolId, VolumeOptions};
+use tfs::fs::{DirEntry, Fs, FsError, ObjKind, SALT_SIZE, VolId, VolumeOptions};
 use tfs::keys::{Argon2Params, Keystore, Secret, UnlockLimits};
 use tfs::tree::TreeError;
 
@@ -51,6 +51,15 @@ struct LastRead {
     data: Vec<u8>,
 }
 
+/// The folder that was listed last through `LIST_BELOW`, sorted: a large folder takes many
+/// messages, and each would read and sort it whole. Forgotten together with [`LastRead`].
+#[derive(Default)]
+struct LastList {
+    dir: u64,
+    /// `None`: nothing is kept.
+    entries: Option<Vec<DirEntry>>,
+}
+
 /// The volume the service creates and serves.
 pub const VOLUME: &[u8] = b"home";
 
@@ -80,6 +89,7 @@ pub struct Service<D: BlockDevice = MemDevice> {
     /// Clients that work in a folder by object number ([`trees`]).
     trees: trees::Trees,
     last_read: LastRead,
+    last_list: LastList,
 }
 
 /// The secrets of a new encrypted pool (docs/CRYPTO.md, "Key slots"). The recovery key is
@@ -423,6 +433,7 @@ impl<D: BlockDevice> Service<D> {
             grants: objects::Grants::default(),
             trees: trees::Trees::default(),
             last_read: LastRead::default(),
+            last_list: LastList::default(),
         };
         for (path, data) in SEED {
             service.write(path, 0, data).map_err(|_| FsError::Aborted)?;
@@ -473,6 +484,7 @@ impl<D: BlockDevice> Service<D> {
             grants: objects::Grants::default(),
             trees: trees::Trees::default(),
             last_read: LastRead::default(),
+            last_list: LastList::default(),
         };
         // What a crash left. If it cannot be removed it only takes room.
         let _ = service.empty_unlinked();
@@ -617,8 +629,9 @@ impl<D: BlockDevice> Service<D> {
         Ok(done)
     }
 
-    /// Before a file may change. Returns the memory, to use again.
+    /// Before a file or a folder may change. Returns the memory, to use again.
     fn forget_read(&mut self) -> Vec<u8> {
+        self.last_list.entries = None;
         let mut data = core::mem::take(&mut self.last_read.data);
         data.clear();
         data
@@ -654,6 +667,12 @@ impl<D: BlockDevice> Service<D> {
         let (parent, name) = split(path)?;
         let (fs, vol) = self.fs()?;
         let dir = fs.resolve(vol, parent).map_err(code)?;
+        self.remove_at(dir, name)
+    }
+
+    /// Remove the file, link or empty folder `name` in `dir`.
+    fn remove_at(&mut self, dir: u64, name: &[u8]) -> Result<usize, Code> {
+        let (fs, vol) = self.fs()?;
         let entry = fs
             .lookup(vol, dir, name)
             .map_err(code)?

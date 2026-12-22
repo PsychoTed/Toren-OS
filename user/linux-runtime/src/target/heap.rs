@@ -8,8 +8,10 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
 use linked_list_allocator::Heap;
 
-/// `mem_map` flag: writable (docs/ABI.md).
+/// `mem_map` flags (docs/ABI.md): writable, and zeroed and mapped page by page at the first touch. Most of
+/// a heap or a stack is never touched.
 pub const MAP_WRITE: u64 = 1;
+pub const MAP_ON_DEMAND: u64 = 4;
 /// Reserved for the heap in this program's address space.
 const BASE: u64 = super::HEAP;
 /// Counts against the 64 MiB that a process can have.
@@ -62,7 +64,7 @@ unsafe impl GlobalAlloc for Locked {
 /// Map the heap's pages and give them to the allocator. Called once, before any allocation.
 pub fn init() -> Result<(), libtoren::Error> {
     // SAFETY: nothing else in this program uses `BASE..BASE + SIZE`.
-    unsafe { libtoren::mem_map(libtoren::window(BASE), SIZE, MAP_WRITE)? };
+    unsafe { libtoren::mem_map(libtoren::window(BASE), SIZE, MAP_WRITE | MAP_ON_DEMAND)? };
     // SAFETY: the range was just mapped writable, zeroed and is used by nothing else.
     HEAP.with(|h| unsafe { h.init(libtoren::window(BASE) as *mut u8, SIZE as usize) });
     Ok(())

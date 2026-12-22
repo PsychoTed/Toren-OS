@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! A file the user picked, as the toolkit's [`FileAccess`]: the capability
-//! the powerbox handed over, for that file and nothing around it.
+//! the powerbox handed over, for that file and nothing around it. And the
+//! file manager's folder, as the toolkit's [`HomeAccess`] (ADR-0045).
 
 extern crate alloc;
 
 use alloc::vec::Vec;
 use toren_fs::FileHandle;
-use toren_gui::app::{FileAccess, FileError};
+use toren_gui::app::{EntryKind, FileAccess, FileError, HomeAccess, HomeEntry};
 
 pub(crate) struct Granted(pub FileHandle);
 
@@ -20,6 +21,11 @@ fn error(error: toren_fs::FileError) -> FileError {
         Fs::TooLarge => FileError::TooLarge,
         Fs::NoSpace => FileError::NoSpace,
         Fs::Busy => FileError::Busy,
+        Fs::Exists => FileError::Exists,
+        Fs::NotEmpty => FileError::NotEmpty,
+        Fs::InvalidName => FileError::InvalidName,
+        Fs::IntoItself => FileError::IntoItself,
+        Fs::WrongKind => FileError::WrongKind,
         _ => FileError::Failed,
     }
 }
@@ -62,5 +68,77 @@ impl FileAccess for Granted {
         // The caller owns it now.
         core::mem::forget(handle);
         Some(raw)
+    }
+}
+
+pub(crate) struct Folder {
+    handle: FileHandle,
+    writable: bool,
+}
+
+impl Folder {
+    pub fn new(handle: FileHandle) -> Result<Self, FileError> {
+        let writable = handle.stat().map_err(error)?.writable;
+        Ok(Self { handle, writable })
+    }
+}
+
+/// How often a list starts over because the folder changed meanwhile.
+const LIST_TRIES: usize = 4;
+
+impl HomeAccess for Folder {
+    fn writable(&self) -> bool {
+        self.writable
+    }
+
+    fn list(&self, folder: &[u8]) -> Result<Vec<HomeEntry>, FileError> {
+        for _ in 0..LIST_TRIES {
+            let mut entries = Vec::new();
+            let mut size = None;
+            loop {
+                let start = u32::try_from(entries.len()).map_err(|_| FileError::TooLarge)?;
+                let (total, given) = self
+                    .handle
+                    .list_below(folder, start, |e| {
+                        entries.push(HomeEntry {
+                            name: e.name.to_vec(),
+                            kind: match e.kind {
+                                toren_fs::Kind::File => EntryKind::File,
+                                toren_fs::Kind::Folder => EntryKind::Folder,
+                                toren_fs::Kind::Link => EntryKind::Link,
+                            },
+                            size: e.size,
+                            modified_ns: e.modified_ns,
+                        });
+                    })
+                    .map_err(error)?;
+                if *size.get_or_insert(total) != total {
+                    break;
+                }
+                if entries.len() >= total as usize {
+                    return Ok(entries);
+                }
+                if given == 0 {
+                    return Err(FileError::Failed);
+                }
+            }
+        }
+        Err(FileError::Busy)
+    }
+
+    fn make_folder(&self, path: &[u8]) -> Result<(), FileError> {
+        self.handle.make_folder(path).map_err(error)
+    }
+
+    fn remove(&self, path: &[u8]) -> Result<(), FileError> {
+        self.handle.remove(path).map_err(error)
+    }
+
+    fn rename(&self, from: &[u8], to: &[u8]) -> Result<(), FileError> {
+        self.handle.rename(from, to).map_err(error)
+    }
+
+    fn copy(&self, from: &[u8], to: &[u8], offset: u64) -> Result<(u64, u64), FileError> {
+        self.handle.copy(from, to, offset).map_err(error)
     }
 }

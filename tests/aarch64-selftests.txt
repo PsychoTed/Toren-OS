@@ -19,10 +19,13 @@ mem_objects
 mem_protect
 mem_revoke
 mem_stale_record
+on_demand
+on_demand_smp
 process_spawn
 programs
 table_quota
 unmap_batch
+user_demand
 user_protect
 user_relro
 

@@ -224,6 +224,10 @@ without eject is reported, and TFS's CoW transactions keep the pool consistent.
 and no longer grants the home root or `/`. Step 1 moves it to `/home/<user>/apps/<id>/data` without
 an app noticing. `cache` and `/temp/<user>/<id>` are not done yet.
 
+*Amended by [ADR-0045](0045-the-file-managers-access-to-the-home-folder.md) (2026-12-22):* the rule in
+section 5 that the powerbox never grants the home itself has one exception, the bundled Files app.
+tfs-server keeps app data and settings out of that grant, so Files has no "Show app data" for now.
+
 ## Alternatives considered
 
 - **Drive letters (Windows).** Rejected: 26 slots, letters belong to the machine not the disk,

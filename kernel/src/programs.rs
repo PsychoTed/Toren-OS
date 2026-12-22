@@ -350,6 +350,8 @@ pub(crate) fn start_pci_keyboard(
     grants.push(Grant { name: "input-source", object: Object::InputSource(source), rights: crate::cap::rights::SEND, under: None, flags: 0 });
     // A USB network adapter offers its link here (docs/NETWORK.md).
     grants.extend(crate::net::driver_grant());
+    #[cfg(feature = "hypervisor")]
+    grants.extend(crate::virtual_guest::host::usb_driver_grant());
     let result = start_module(module, "keyboard", &grants);
     if result.is_err() {
         crate::arch::pci::cancel_assignment(&device, root);
@@ -1114,6 +1116,36 @@ pub fn test_user_protect() -> bool {
         }
     }
     ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
+}
+
+/// Self-test of memory that is there when it is first touched, from a program:
+/// `elftest demand <last access>` checks the call, then two threads that touch
+/// the same new pages at once. The last access must end it with a page fault,
+/// except for `end`.
+#[cfg(feature = "selftest")]
+pub fn test_user_demand() -> bool {
+    use process::ExitStatus;
+    let Some(module) = find_any("elftest") else { return false };
+    let threads = crate::sched::list().len();
+    let (kept, promised) = (crate::selftest::kept_frames(), crate::mm::frame::promised());
+    let mut ok = true;
+    for args in ["demand end", "demand read-only", "demand none", "demand below", "demand jump"] {
+        let end = if args == "demand end" { ExitStatus::Exited(0) } else { ExitStatus::Faulted(14) };
+        let mut status = None;
+        let out = crate::syscall::capture_debug_write(|| {
+            if end == ExitStatus::Faulted(14) {
+                crate::usertest::expect_user_fault();
+            }
+            status = start_any(module, args).ok().and_then(|p| p.wait(20_000));
+        });
+        if status != Some(end) || out != b"elftest: last access\n" {
+            crate::test::line(format_args!("user_demand {:?} {:?} {:?}", args, status, core::str::from_utf8(&out)));
+            ok = false;
+        }
+    }
+    ok & crate::sched::wait_threads(threads, 3000)
+        & (crate::selftest::kept_frames() == kept)
+        & (crate::mm::frame::promised() == promised)
 }
 
 /// Self-test of address-space randomization (DOS-228):
