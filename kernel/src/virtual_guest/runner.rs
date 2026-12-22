@@ -184,7 +184,7 @@ pub(crate) fn run_selftest(extended: bool, restrictions: bool) -> X86VcpuResult 
         if features & ((1 << 26) | (1 << 28)) != ((1 << 26) | (1 << 28)) {
             return check_stage("restrictions_requires_host_avx", Err(X86VcpuError::Unsupported));
         }
-        for probe in [Probe::Cpuid, Probe::Cr4, Probe::Xsetbv, Probe::XsetbvExit, Probe::Avx] {
+        for probe in [Probe::Cpuid, Probe::Cr4, Probe::Xsetbv, Probe::XsetbvExit, Probe::Avx, Probe::Msr, Probe::Monitor] {
             check_stage(probe.name(), crate::sync::without_interrupts(|| run_once(format, false, Some(probe))))?;
             crate::test::line(format_args!("virtual_guest stage={} pass", probe.name()));
         }
@@ -494,6 +494,8 @@ enum Probe {
     Xsetbv,
     XsetbvExit,
     Avx,
+    Msr,
+    Monitor,
 }
 
 impl Probe {
@@ -504,6 +506,8 @@ impl Probe {
             Self::Xsetbv => "guest_xsetbv",
             Self::XsetbvExit => "guest_xsetbv_exit",
             Self::Avx => "guest_avx",
+            Self::Msr => "guest_msr",
+            Self::Monitor => "guest_monitor",
         }
     }
 
@@ -518,6 +522,9 @@ impl Probe {
             Self::Xsetbv | Self::XsetbvExit => &[0x31, 0xc9, 0x31, 0xd2, 0xb8, 7, 0, 0, 0, 0x0f, 0x01, 0xd1],
             // VXORPS YMM0,YMM0,YMM0.
             Self::Avx => &[0xc5, 0xfc, 0x57, 0xc0],
+            // INVD, which is skipped. MOV ECX, HOST_MSR; WRMSR; and again when it is answered.
+            Self::Msr => &[0x0f, 0x08, 0xb9, 0xff, 2, 0, 0, 0x0f, 0x30, 0x0f, 0x30],
+            Self::Monitor => &[0x0f, 0x01, 0xc8],
         };
         image[..prefix.len()].copy_from_slice(prefix);
         let mut next = prefix.len();
@@ -537,7 +544,10 @@ impl Probe {
 
 fn run_probe(guest: &mut X86Vcpu<Host>, probe: Probe) -> X86VcpuResult {
     const CPUID_EXT: u64 = (1 << 12) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29);
+    /// The default memory type of the whole CPU (MTRR): never the guest's.
+    const HOST_MSR: usize = 0x2ff;
     let mut xsetbv_denied = false;
+    let mut msr_writes = 0;
     for _ in 0..16 {
         let exit = guest_entry(true, || probe_run_with_host_marker(guest))?;
         match (&probe, exit) {
@@ -550,6 +560,15 @@ fn run_probe(guest: &mut X86Vcpu<Host>, probe: Probe) -> X86VcpuResult {
                 if xsetbv_denied && args[0] == 3 && args[1] == 0 => return Ok(()),
             (Probe::Cr4 | Probe::Xsetbv, Err(X86VcpuError::ExtendedStateDenied)) => return Ok(()),
             (Probe::Xsetbv | Probe::Avx, Ok(X86VmExit::GuestException { vector: 6 })) => return Ok(()),
+            // The write leaves the guest before it reaches the CPU. Answer the first and refuse the
+            // second: with no handler for the #GP, the guest shuts down.
+            (Probe::Msr, Ok(X86VmExit::MsrWrite { addr, .. })) if addr.addr() == HOST_MSR && msr_writes < 2 => {
+                msr_writes += 1;
+                if msr_writes == 1 { guest.finish_msr_access(None)? } else { guest.refuse_msr_access() }
+            }
+            (Probe::Msr, Ok(X86VmExit::SystemDown)) if msr_writes == 2 => return Ok(()),
+            // MONITOR gives #UD, again without a handler.
+            (Probe::Monitor, Ok(X86VmExit::SystemDown)) => return Ok(()),
             (_, Ok(X86VmExit::Nothing | X86VmExit::PreemptionTimer)) => {}
             (_, Ok(other)) => return unexpected_exit(other),
             (_, Err(error)) => return Err(error),

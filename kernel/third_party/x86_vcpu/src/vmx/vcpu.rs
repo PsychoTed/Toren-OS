@@ -180,6 +180,8 @@ pub enum VmCpuMode {
     Mode64,        // IA-32E mode (CS.L = 1)
 }
 
+const UNDEFINED_OPCODE: u8 = 6;
+const GENERAL_PROTECTION: u8 = 13;
 const MSR_IA32_EFER_LMA_BIT: u64 = 1 << 10;
 const CR0_PE: usize = 1 << 0;
 
@@ -282,7 +284,7 @@ impl<H: X86HostOps> VmxVcpu<H> {
             // is_host: false,
             vmcs: VmxRegion::<H>::new(vmcs_revision_id, false)?,
             io_bitmap: IOBitmap::<H>::guest_owned()?,
-            msr_bitmap: MsrBitmap::<H>::passthrough_all()?,
+            msr_bitmap: MsrBitmap::<H>::guest_owned()?,
             pending_events: VecDeque::with_capacity(8),
             injecting_event: None,
             reinjection_event: None,
@@ -542,29 +544,6 @@ impl<H: X86HostOps> VmxVcpu<H> {
         Ok(())
     }
 
-    #[allow(dead_code)]
-    fn setup_msr_bitmap(&mut self) -> X86VcpuResult {
-        // Intercept IA32_APIC_BASE MSR accesses
-        const IA32_APIC_BASE: u32 = 0x1b;
-        self.msr_bitmap.set_read_intercept(IA32_APIC_BASE, true);
-        self.msr_bitmap.set_write_intercept(IA32_APIC_BASE, true);
-
-        // This is strange, guest Linux's access to `IA32_UMWAIT_CONTROL` will cause an exception.
-        // But if we intercept it, it seems okay.
-        const IA32_UMWAIT_CONTROL: u32 = 0xe1;
-        self.msr_bitmap
-            .set_write_intercept(IA32_UMWAIT_CONTROL, true);
-        self.msr_bitmap
-            .set_read_intercept(IA32_UMWAIT_CONTROL, true);
-
-        // Intercept all x2APIC MSR accesses
-        for msr in 0x800..=0x83f {
-            self.msr_bitmap.set_read_intercept(msr, true);
-            self.msr_bitmap.set_write_intercept(msr, true);
-        }
-        Ok(())
-    }
-
     fn setup_vmcs(
         &mut self,
         entry: X86GuestPhysAddr,
@@ -578,7 +557,6 @@ impl<H: X86HostOps> VmxVcpu<H> {
             vmx::vmclear(paddr).map_err(as_axerr)?;
         }
         self.bind_to_current_processor()?;
-        self.setup_msr_bitmap()?;
         if Msr::IA32_VMX_CR4_FIXED0.read() & Cr4Flags::OSXSAVE.bits() != 0 {
             return Err(X86VcpuError::Unsupported);
         }
@@ -747,6 +725,9 @@ impl<H: X86HostOps> VmxVcpu<H> {
                 | CpuCtrl::USE_MSR_BITMAPS
                 | CpuCtrl::USE_TPR_SHADOW
                 | CpuCtrl::HLT_EXITING
+                | CpuCtrl::MONITOR_EXITING
+                | CpuCtrl::MWAIT_EXITING
+                | CpuCtrl::RDPMC_EXITING
                 | CpuCtrl::SECONDARY_CONTROLS)
                 .bits(),
             (CpuCtrl::CR3_LOAD_EXITING
@@ -760,6 +741,7 @@ impl<H: X86HostOps> VmxVcpu<H> {
         use SecondaryControls as CpuCtrl2;
         let mut val = CpuCtrl2::ENABLE_EPT
             | CpuCtrl2::UNRESTRICTED_GUEST
+            | CpuCtrl2::WBINVD_EXITING
             | supported_apic_virtualization_controls(secondary_control_bits_allowed);
         if let Some(features) = raw_cpuid.get_extended_processor_and_feature_identifiers()
             && features.has_rdtscp()
@@ -1079,6 +1061,16 @@ impl<H: X86HostOps> VmxVcpu<H> {
             VmxExitReason::XSETBV => Some(self.handle_xsetbv()),
             VmxExitReason::CR_ACCESS => Some(self.handle_cr()),
             VmxExitReason::CPUID => Some(self.handle_cpuid()),
+            // Memory is coherent without them, and INVD would drop the host's modified cache lines.
+            VmxExitReason::INVD | VmxExitReason::WBINVD => {
+                Some(self.advance_rip(exit_info.exit_instruction_length as _))
+            }
+            VmxExitReason::MONITOR_INSTRUCTION
+            | VmxExitReason::MWAIT_INSTRUCTION
+            | VmxExitReason::RDPMC => {
+                self.queue_event(UNDEFINED_OPCODE, None);
+                Some(Ok(()))
+            }
             msr_rw @ (VmxExitReason::MSR_READ | VmxExitReason::MSR_WRITE)
                 if self.regs().rcx as u32 == APIC_BASE_MSR =>
             {
@@ -2191,6 +2183,7 @@ impl<H: X86HostOps> VmxVcpu<H> {
                             }
                         }
                     }
+                    VmxExitReason::TRIPLE_FAULT => X86VmExit::SystemDown,
                     _ => {
                         warn!("VMX unsupported VM-Exit: {exit_info:#x?}");
                         warn!("VCpu {self:#x?}");
@@ -2285,6 +2278,19 @@ impl<H: X86HostOps> VmxVcpu<H> {
         }
         self.queue_event_with_trigger(vector as u8, None, level_triggered);
         Ok(())
+    }
+
+    /// Answer the RDMSR or WRMSR the guest left with: `value` is what a read returns.
+    pub fn finish_msr_access(&mut self, value: Option<u64>) -> X86VcpuResult {
+        if let Some(value) = value {
+            self.write_edx_eax(value);
+        }
+        self.advance_rip(2)
+    }
+
+    /// Refuse the RDMSR or WRMSR the guest left with: #GP, as for an MSR the CPU does not have.
+    pub fn refuse_msr_access(&mut self) {
+        self.queue_event(GENERAL_PROTECTION, Some(0));
     }
 
     pub fn has_pending_event(&self) -> bool {

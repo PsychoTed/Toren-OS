@@ -43,6 +43,9 @@ const APIC_BASE_MSR: u32 = 0x1b;
 const IA32_UMWAIT_CONTROL: u32 = 0xe1;
 const AMD64_DE_CFG: u32 = 0xc001_1029;
 
+const UNDEFINED_OPCODE: u8 = 6;
+const GENERAL_PROTECTION: u8 = 13;
+
 const EFER_SVME: u64 = 1 << 12;
 const EFER_LMA: u64 = 1 << 10;
 const EFER_LME: u64 = 1 << 8;
@@ -333,7 +336,7 @@ impl<H: X86HostOps> SvmVcpu<H> {
             vmcb: VmcbFrame::<H>::new()?,
             load_save_states,
             iopm: IOPm::<H>::guest_owned()?,
-            msrpm: MSRPm::<H>::passthrough_all()?,
+            msrpm: MSRPm::<H>::guest_owned()?,
             pending_events: VecDeque::with_capacity(8),
             injecting_event: None,
             reinjection_event: None,
@@ -353,7 +356,6 @@ impl<H: X86HostOps> SvmVcpu<H> {
     ) -> X86VcpuResult {
         self.setup_io_bitmap(&config)?;
         self.intercepted_mmio = config.intercepted_mmio;
-        self.setup_msr_bitmap()?;
         self.setup_vmcb_guest(entry)?;
         if let Some(cr3) = config.long_mode_cr3 {
             self.start_in_long_mode(entry, cr3);
@@ -470,6 +472,14 @@ impl<H: X86HostOps> SvmVcpu<H> {
             SvmIntercept::CLGI,
             SvmIntercept::SKINIT,
             SvmIntercept::XSETBV,
+            SvmIntercept::INVD,
+            SvmIntercept::WBINVD,
+            SvmIntercept::INVLPGA,
+            SvmIntercept::MONITOR,
+            SvmIntercept::MWAIT,
+            SvmIntercept::RDPMC,
+            SvmIntercept::RDPRU,
+            SvmIntercept::RSM,
         ] {
             control.set_intercept(intercept, true);
         }
@@ -481,28 +491,6 @@ impl<H: X86HostOps> SvmVcpu<H> {
             .msrpm_base_pa
             .set(self.msrpm.phys_addr().as_usize() as u64);
 
-        Ok(())
-    }
-
-    fn setup_msr_bitmap(&mut self) -> X86VcpuResult {
-        // Keep APIC state in the emulated local APIC instead of exposing the host APIC MSR.
-        self.msrpm.set_read_intercept(APIC_BASE_MSR, true);
-        self.msrpm.set_write_intercept(APIC_BASE_MSR, true);
-        // Keep EFER under software control so the guest never observes or
-        // clears the host-required SVME bit stored in the VMCB.
-        self.msrpm.set_read_intercept(Msr::IA32_EFER as u32, true);
-        self.msrpm.set_write_intercept(Msr::IA32_EFER as u32, true);
-        // Match VMX's Linux direct-boot path: UMWAIT and AMD64_DE_CFG are
-        // handled in software so guest probes do not leak host-specific state.
-        self.msrpm.set_read_intercept(IA32_UMWAIT_CONTROL, true);
-        self.msrpm.set_write_intercept(IA32_UMWAIT_CONTROL, true);
-        self.msrpm.set_read_intercept(AMD64_DE_CFG, true);
-        self.msrpm.set_write_intercept(AMD64_DE_CFG, true);
-        // Route x2APIC MSRs through the emulated local APIC instead of the host APIC.
-        for msr in X2APIC_MSR_BASE..=X2APIC_MSR_END {
-            self.msrpm.set_read_intercept(msr, true);
-            self.msrpm.set_write_intercept(msr, true);
-        }
         Ok(())
     }
 
@@ -705,6 +693,19 @@ impl<H: X86HostOps> SvmVcpu<H> {
                 if matches!(self.regs().rcx as u32, IA32_UMWAIT_CONTROL | AMD64_DE_CFG) =>
             {
                 Some(self.handle_ignored_msr_access(exit_info))
+            }
+            // Memory is coherent without them, and INVD would drop the host's modified cache lines.
+            Ok(SvmExitCode::INVD | SvmExitCode::WBINVD) => Some(self.advance_rip(2)),
+            Ok(
+                SvmExitCode::INVLPGA
+                | SvmExitCode::MONITOR
+                | SvmExitCode::MWAIT
+                | SvmExitCode::RDPMC
+                | SvmExitCode::RDPRU
+                | SvmExitCode::RSM,
+            ) => {
+                self.queue_event(UNDEFINED_OPCODE, None);
+                Some(Ok(()))
             }
             Ok(SvmExitCode::VINTR) => {
                 self.set_interrupt_window(false);
@@ -1977,7 +1978,6 @@ impl<H: X86HostOps> SvmVcpu<H> {
                     if (X2APIC_MSR_BASE..=X2APIC_MSR_END).contains(&msr) {
                         self.handle_apic_msr_access(&exit_info, msr)?
                     } else {
-                        self.advance_rip(2)?;
                         if exit_info.exit_info_1 == 0 {
                             X86VmExit::MsrRead {
                                 addr: X86MsrAddr::new(self.regs().rcx as _),
@@ -2099,6 +2099,19 @@ impl<H: X86HostOps> SvmVcpu<H> {
         }
         self.queue_event_with_trigger(vector as u8, None, level_triggered);
         Ok(())
+    }
+
+    /// Answer the RDMSR or WRMSR the guest left with: `value` is what a read returns.
+    pub fn finish_msr_access(&mut self, value: Option<u64>) -> X86VcpuResult {
+        if let Some(value) = value {
+            self.write_edx_eax(value);
+        }
+        self.advance_rip(2)
+    }
+
+    /// Refuse the RDMSR or WRMSR the guest left with: #GP, as for an MSR the CPU does not have.
+    pub fn refuse_msr_access(&mut self) {
+        self.queue_event(GENERAL_PROTECTION, Some(0));
     }
 
     pub fn has_pending_event(&self) -> bool {

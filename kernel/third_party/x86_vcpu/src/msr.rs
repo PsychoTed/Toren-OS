@@ -68,6 +68,25 @@ pub enum Msr {
     PERF_EVT_SEL5        = 0xc001_020a,
 }
 
+/// The MSRs a guest reads and writes directly. The CPU or the backend swaps each of them on entry and
+/// exit, so the guest only ever sees its own. Every other MSR leaves the guest: most of them control
+/// the whole CPU (DOS-238).
+pub(crate) const GUEST_OWNED_MSRS: [u32; 11] = [
+    Msr::IA32_SYSENTER_CS as u32,
+    Msr::IA32_SYSENTER_ESP as u32,
+    Msr::IA32_SYSENTER_EIP as u32,
+    Msr::IA32_PAT as u32,
+    Msr::IA32_STAR as u32,
+    Msr::IA32_LSTAR as u32,
+    Msr::IA32_CSTAR as u32,
+    Msr::IA32_FMASK as u32,
+    Msr::IA32_FS_BASE as u32,
+    Msr::IA32_GS_BASE as u32,
+    Msr::IA32_KERNEL_GSBASE as u32,
+];
+/// The time stamp counter: the guest may read it, never set it.
+pub(crate) const IA32_TSC: u32 = 0x10;
+
 impl Msr {
     /// Read 64 bits msr register.
     #[inline(always)]

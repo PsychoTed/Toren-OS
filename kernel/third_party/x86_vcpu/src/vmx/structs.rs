@@ -120,14 +120,19 @@ pub struct MsrBitmap<H: X86HostOps> {
 }
 
 impl<H: X86HostOps> MsrBitmap<H> {
-    pub fn passthrough_all() -> X86VcpuResult<Self> {
-        Ok(Self {
-            frame: PhysFrame::<H>::alloc_zero()?,
-        })
+    /// Everything leaves the guest except the MSRs it owns. EFER is one of them here: VM entry and
+    /// exit swap it.
+    pub fn guest_owned() -> X86VcpuResult<Self> {
+        let mut bitmap = Self::intercept_all()?;
+        for msr in crate::msr::GUEST_OWNED_MSRS.into_iter().chain([Msr::IA32_EFER as u32]) {
+            bitmap.set_read_intercept(msr, false);
+            bitmap.set_write_intercept(msr, false);
+        }
+        bitmap.set_read_intercept(crate::msr::IA32_TSC, false);
+        Ok(bitmap)
     }
 
-    #[allow(unused)]
-    pub fn intercept_all() -> X86VcpuResult<Self> {
+    fn intercept_all() -> X86VcpuResult<Self> {
         let mut frame = PhysFrame::<H>::alloc()?;
         frame.fill(u8::MAX);
         Ok(Self { frame })
