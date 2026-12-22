@@ -65,8 +65,8 @@ Toren when the kernel has what it needs.
 |---|---|---|---|
 | 1 | A static program (musl): output, input, heap, time | done | needs kernel items 1–4 |
 | 2 | File tools in one process: BusyBox `cat`, `ls`, `grep` | done | needs kernel items 1–4 and [files over TFS](#files) |
-| 3 | Signals with handlers, pipes | next | kernel item 5 |
-| 4 | Several processes: `fork`, `execve`, `wait4`; the BusyBox shell | | kernel items 6 and 7 |
+| 3 | Signals with handlers, timers, pipes | done | kernel item 5 |
+| 4 | Several processes: `fork`, `execve`, `wait4`; the BusyBox shell | next | kernel items 6 and 7 |
 | 5 | Dynamically linked programs (`ld.so`, glibc) | | kernel item 8 |
 | 6 | Threads | | kernel item 7 |
 | 7 | Network | | after 0.9 (ADR-0032) |
@@ -93,6 +93,16 @@ Known differences from Linux, accepted for now: access times are not kept (like 
 writable mapping of a file is refused with `ENODEV`, a private mapping is a copy made at `mmap`, and
 locks always succeed since only one process uses the files.
 
+### Signals
+
+The library builds the same stack frame for a handler as Linux does (`struct ucontext`, `struct siginfo`,
+the XSAVE area), so handlers that change the saved registers work, as garbage collectors and language
+runtimes need. When a handler returns, everything on its stack counts as untrusted: only flags that a
+program may set are taken back, and the host checks the rest. A signal without a handler ends the program.
+
+Known differences from Linux: real-time signals do not queue (one of each kind waits), stopping
+(`SIGSTOP`, `SIGTSTP`) is ignored, and the timers that count processor time are missing.
+
 ### What the kernel needs, in order
 
 None of these is only for Linux; [API.md](API.md) lists most of them for native programs too.
@@ -107,7 +117,9 @@ None of these is only for Linux; [API.md](API.md) lists most of them for native 
 4. **`mem_protect`**: change mapped pages between no access, read and write. Today memory can only be
    mapped and unmapped. Later `mem_reserve` (ADR-0039) for programs that reserve much more than they use.
 5. **Faults delivered to the runtime** (the rest of requirement 2), which signals such as `SIGSEGV`
-   are made of.
+   are made of, and an **interruption** of a running program at a time or by another thread, for timers
+   and `kill`. The runtime also reads and sets the interrupted thread's floating point state, because a
+   signal handler gets it on its stack and may change it.
 6. **Copy-on-write clones** of memory (requirement 5) for `fork`.
 7. **Wait on an address** (requirement 3) for `futex`, and more than 16 threads per process.
 8. **Executable mappings from a file** behind a capability, for `ld.so`.

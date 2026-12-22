@@ -16,7 +16,7 @@ macro_rules! errnos {
 }
 
 errnos! {
-    E2BIG EACCES EAGAIN EBADF EBUSY EEXIST EFAULT EINVAL EIO EISDIR ELOOP EMFILE ENAMETOOLONG ENODEV EFBIG
+    E2BIG EACCES EAGAIN EBADF EBUSY EEXIST EFAULT EINVAL EIO EISDIR ELOOP EMFILE ENAMETOOLONG EINTR ENODEV EFBIG EPIPE
     ENOENT ENOMEM ENOSPC ENOSYS ENOTDIR ENOTEMPTY ENOTTY EOPNOTSUPP EPERM ERANGE ENXIO EROFS ESPIPE ESRCH
     ETIMEDOUT
 }
@@ -48,6 +48,7 @@ impl From<HostError> for Errno {
             HostError::NoSpace => Errno::ENOSPC,
             HostError::ReadOnly => Errno::EROFS,
             HostError::TooLarge => Errno::EFBIG,
+            HostError::Broken => Errno::EPIPE,
             HostError::BadName => Errno::EINVAL,
         }
     }

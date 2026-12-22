@@ -27,7 +27,12 @@ mod host;
 mod layout;
 mod memory;
 mod paths;
+#[cfg(test)]
+#[path = "../tests/host/pipes.rs"]
+mod pipes;
 mod process;
+mod signal_calls;
+mod signal_frame;
 mod signals;
 mod stack;
 #[cfg(test)]
@@ -36,6 +41,10 @@ mod tree;
 
 pub use elf::{ElfError, Image, Segment};
 pub use errno::Errno;
-pub use host::{Clock, Entry, Files, Host, HostError, Kind, Metadata, Node, Protection, Stream};
+pub use host::{
+    Clock, End, Entry, ExtendedState, Files, Host, HostError, Kind, Metadata, Node, Pipe,
+    PipeState, Pipes, Protection, Source, Stream,
+};
 pub use memory::{AddressSpace, Range};
-pub use process::{Config, LoadError, Outcome, Process, Program, Start};
+pub use process::{Config, LoadError, Outcome, Process, Program, Registers, Start};
+pub use signal_calls::Fault;

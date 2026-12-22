@@ -3,7 +3,7 @@
 //! The program's file descriptors, and the open files they stand for.
 
 use crate::paths::Location;
-use crate::{Entry, Errno, Node, Stream};
+use crate::{End, Entry, Errno, Node, Pipe, Stream};
 use alloc::vec::Vec;
 use linux_raw_sys::general as raw;
 
@@ -22,6 +22,7 @@ pub enum Object {
         output: Option<Stream>,
     },
     Device(Device),
+    Pipe(Pipe, End),
     File(Node),
     Folder(Location),
 }

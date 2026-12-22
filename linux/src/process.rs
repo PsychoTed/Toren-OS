@@ -2,12 +2,14 @@
 
 //! A Linux program: loading it, and answering its system calls.
 
+use crate::calls::Reply;
 use crate::elf::PHDR_SIZE;
 use crate::files::Descriptors;
 use crate::layout::{bytes, words};
 use crate::memory::{PAGE, Place, align_up};
 use crate::paths::{Found, Location, resolve};
-use crate::signals::{Delivery, Signals};
+use crate::signal_calls::Alarm;
+use crate::signals::Signals;
 use crate::stack;
 use crate::{
     AddressSpace, Clock, ElfError, Errno, Files, Host, HostError, Image, Protection, Range,
@@ -93,11 +95,34 @@ pub struct Start {
     pub stack: u64,
 }
 
-/// What the host does after a system call.
+/// The general registers of the program.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Registers {
+    pub rax: u64,
+    pub rbx: u64,
+    pub rcx: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub rbp: u64,
+    pub rsp: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r11: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    pub rip: u64,
+    pub rflags: u64,
+}
+
+/// What the host does after a system call or an exception.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Outcome {
-    /// Put this in `rax` and continue the program.
-    Return(u64),
+    /// Continue the program with the registers as they are now.
+    Continue,
     /// The program ended with this status.
     Exit(u8),
     /// The program was ended by this signal.
@@ -110,6 +135,9 @@ pub struct Process {
     pub(crate) memory: AddressSpace,
     pub(crate) files: Descriptors,
     pub(crate) signals: Signals,
+    pub(crate) alarm: Alarm,
+    /// Number, error code and address of the last exception.
+    pub(crate) trap: [u64; 3],
     /// Soft and hard limit per resource.
     pub(crate) limits: [[u64; 2]; nr::RLIM_NLIMITS as usize],
     pub(crate) fs_base: u64,
@@ -166,6 +194,7 @@ impl Process {
         let entry = at(image.entry)?;
         let phdrs = image.phdrs.map(at).transpose()?.unwrap_or(0);
         let user = u64::from(config.user);
+        let signal_stack = crate::signal_frame::size(&host.extended_state()?);
         let vector = |p: stack::Pointers| {
             alloc::vec![
                 (aux::AT_HWCAP, u64::from(config.hwcap)),
@@ -182,6 +211,7 @@ impl Process {
                 (aux::AT_GID, user),
                 (aux::AT_EGID, user),
                 (aux::AT_SECURE, 0),
+                (aux::AT_MINSIGSTKSZ, signal_stack),
                 (aux::AT_RANDOM, p.random),
                 (aux::AT_EXECFN, p.exec_name),
                 (aux::AT_PLATFORM, p.platform),
@@ -219,6 +249,8 @@ impl Process {
             memory,
             files: Descriptors::new(host.console_size().is_some()),
             signals: Signals::new(),
+            alarm: Alarm::OFF,
+            trap: [0; 3],
             limits,
             fs_base: 0,
             started: host.now(Clock::Monotonic),
@@ -243,21 +275,32 @@ impl Process {
         self.unsupported.iter().copied()
     }
 
-    /// Answer system call `number` with the arguments from `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9`.
-    pub fn syscall(&mut self, host: &mut impl Host, number: u64, args: [u64; 6]) -> Outcome {
+    /// Answer the system call that the program just made: `registers` are as after the `syscall`
+    /// instruction, with the number still in `rax`.
+    pub fn syscall(&mut self, host: &mut impl Host, registers: &mut Registers) -> Outcome {
         // Linux looks at the lower half of the register only.
-        let number = number as u32;
-        let [a, b, c, d, e, f] = args;
-        let result = match number {
-            nr::__NR_exit | nr::__NR_exit_group => return Outcome::Exit(a as u8),
-            nr::__NR_kill | nr::__NR_tkill => return self.deliver(a, b),
-            nr::__NR_tgkill if a as u32 != self.config.pid => Err(Errno::ESRCH),
-            nr::__NR_tgkill => return self.deliver(b, c),
-            nr::__NR_rt_sigprocmask => match self.rt_sigprocmask(host, a, b, c, d) {
-                Ok(_) => return self.deliver_pending(),
-                e => e,
-            },
+        let number = registers.rax as u32;
+        match number {
+            nr::__NR_exit | nr::__NR_exit_group => Outcome::Exit(registers.rdi as u8),
+            nr::__NR_rt_sigreturn => self.rt_sigreturn(host, registers),
+            _ => {
+                let result = self.answer(host, number, registers);
+                self.finish(host, registers, number, result)
+            }
+        }
+    }
 
+    fn answer(&mut self, host: &mut impl Host, number: u32, registers: &Registers) -> Reply {
+        let Registers {
+            rdi: a,
+            rsi: b,
+            rdx: c,
+            r10: d,
+            r8: e,
+            r9: f,
+            ..
+        } = *registers;
+        match number {
             nr::__NR_read => self.read(host, a, b, c),
             nr::__NR_write => self.write(host, a, b, c),
             nr::__NR_readv => self.vectored(host, a, b, c, Self::read),
@@ -270,6 +313,8 @@ impl Process {
             nr::__NR_openat => self.open(host, a, b, c, d),
             nr::__NR_creat => self.open(host, HERE, a, CREATE_FLAGS, b),
             nr::__NR_close => self.close(host, a),
+            nr::__NR_pipe => self.pipe(host, a, 0),
+            nr::__NR_pipe2 => self.pipe(host, a, b),
             nr::__NR_dup => self.files.duplicate(a, 0, self.open_files(), false),
             nr::__NR_dup2 => self.dup2(host, a, b),
             nr::__NR_dup3 => self.dup3(host, a, b, c),
@@ -329,7 +374,7 @@ impl Process {
             ))),
 
             nr::__NR_poll => self.poll_milliseconds(host, a, b, c),
-            nr::__NR_ppoll => self.ppoll(host, a, b, c),
+            nr::__NR_ppoll => self.ppoll(host, a, b, c, [d, e]),
 
             nr::__NR_mmap => self.mmap(host, a, b, c, d, e, f),
             nr::__NR_munmap => self.memory.unmap(host, a, b).map(|()| 0),
@@ -340,14 +385,27 @@ impl Process {
 
             nr::__NR_rt_sigaction => self.rt_sigaction(host, a, b, c, d),
             nr::__NR_rt_sigpending => self.rt_sigpending(host, a, b),
-            nr::__NR_sigaltstack => self.sigaltstack(host, a, b),
+            nr::__NR_rt_sigprocmask => self.rt_sigprocmask(host, a, b, c, d),
+            nr::__NR_rt_sigsuspend => self.rt_sigsuspend(host, a, b),
+            nr::__NR_rt_sigtimedwait => self.rt_sigtimedwait(host, a, b, c, d),
+            nr::__NR_sigaltstack => self.sigaltstack(host, a, b, registers.rsp),
+            nr::__NR_kill => self.kill(a, b, nr::SI_USER as i32),
+            nr::__NR_tkill => self.kill(a, b, nr::SI_TKILL),
+            nr::__NR_tgkill if a as u32 != self.config.pid => Err(Errno::ESRCH),
+            nr::__NR_tgkill => self.kill(b, c, nr::SI_TKILL),
+            nr::__NR_pause => self.pause(host),
+            nr::__NR_alarm => self.set_alarm_seconds(host, a),
+            nr::__NR_getitimer => self.getitimer(host, a, b),
+            nr::__NR_setitimer => self.setitimer(host, a, b, c),
 
             nr::__NR_clock_gettime => self.clock_gettime(host, a, b),
             nr::__NR_clock_getres => self.clock_getres(host, a, b),
             nr::__NR_gettimeofday => self.gettimeofday(host, a, b),
             nr::__NR_time => self.time(host, a),
-            nr::__NR_nanosleep => self.clock_nanosleep(host, u64::from(nr::CLOCK_MONOTONIC), 0, a),
-            nr::__NR_clock_nanosleep => self.clock_nanosleep(host, a, b, c),
+            nr::__NR_nanosleep => {
+                self.clock_nanosleep(host, u64::from(nr::CLOCK_MONOTONIC), 0, a, b)
+            }
+            nr::__NR_clock_nanosleep => self.clock_nanosleep(host, a, b, c, d),
 
             nr::__NR_futex => self.futex(host, a, b, c, d, f),
             nr::__NR_sched_yield => {
@@ -392,37 +450,7 @@ impl Process {
                 self.unsupported.insert(number);
                 Err(Errno::ENOSYS)
             }
-        };
-        Outcome::Return(result.unwrap_or_else(Errno::to_register))
-    }
-
-    /// `kill`, `tkill` and `tgkill` to the program itself. No other process can be named.
-    fn deliver(&mut self, target: u64, signal: u64) -> Outcome {
-        let target = target as u32;
-        let signal = signal as u32;
-        let result = if target != self.config.pid && target != 0 {
-            Err(Errno::ESRCH)
-        } else if signal == 0 {
-            Ok(Delivery::Ignored)
-        } else {
-            self.signals.raise(signal)
-        };
-        match result {
-            Ok(Delivery::Kill(signal)) => Outcome::Killed(signal),
-            Ok(_) => Outcome::Return(0),
-            Err(e) => Outcome::Return(e.to_register()),
         }
-    }
-
-    fn deliver_pending(&mut self) -> Outcome {
-        while let Some(signal) = self.signals.next() {
-            match self.signals.raise(signal) {
-                Ok(Delivery::Kill(signal)) => return Outcome::Killed(signal),
-                Ok(_) => {}
-                Err(e) => return Outcome::Return(e.to_register()),
-            }
-        }
-        Outcome::Return(0)
     }
 
     pub(crate) fn open_files(&self) -> usize {

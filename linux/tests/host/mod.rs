@@ -8,15 +8,18 @@
 //! The host itself makes system calls inside the process, to map memory there. It has one page
 //! with a `syscall` instruction for that, outside the program's address space.
 
+mod pipes;
 mod tree;
 
+use pipes::PipeTable;
 use std::io::{self, Error};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
 use std::ptr::null_mut;
 use std::time::{Duration, Instant};
 use toren_linux::{
-    Clock, Config, Host, HostError, LoadError, Outcome, Process, Program, Protection, Range, Stream,
+    Clock, Config, ExtendedState, Fault, Host, HostError, LoadError, Outcome, Process, Program,
+    Protection, Range, Registers, Source, Stream,
 };
 pub use tree::Tree;
 
@@ -26,6 +29,8 @@ const HELPER: u64 = 0x7100_0000_0000;
 const BASE: u64 = 0x5555_5555_4000;
 const USER_END: u64 = 0x7FFF_FFFF_F000;
 const SYSCALL: [u8; 2] = [0x0F, 0x05];
+/// The tile registers in the processor's feature mask.
+const AMX: u64 = 3 << 17;
 pub const PID: u32 = 42;
 
 /// How a program ended and what it wrote.
@@ -43,6 +48,9 @@ pub struct Tracee {
     input: io::Cursor<Vec<u8>>,
     finished: Finished,
     tree: Tree,
+    pipes: PipeTable,
+    /// When to interrupt the program (`started` is 0).
+    interrupt_at: u64,
 }
 
 fn check(result: libc::c_long) -> io::Result<libc::c_long> {
@@ -77,10 +85,13 @@ impl Tracee {
             input,
             finished: Finished::default(),
             tree,
+            pipes: PipeTable::default(),
+            interrupt_at: u64::MAX,
         };
         // Stopped by the exec, at the first instruction of a program that will never run.
         t.wait_stop()?;
-        t.trace(libc::PTRACE_SETOPTIONS, libc::PTRACE_O_EXITKILL as u64)?;
+        let options = libc::PTRACE_O_EXITKILL | libc::PTRACE_O_TRACESYSGOOD;
+        t.trace(libc::PTRACE_SETOPTIONS, options as u64)?;
         let entry = t.registers()?.rip;
         t.trace_at(
             libc::PTRACE_POKETEXT,
@@ -105,6 +116,10 @@ impl Tracee {
             [HELPER + 4096, USER_END - HELPER - 4096, 0, 0, 0, 0],
         )?;
         Ok(t)
+    }
+
+    fn time(&self) -> u64 {
+        self.started.elapsed().as_nanos() as u64
     }
 
     fn pid(&self) -> i32 {
@@ -136,9 +151,27 @@ impl Tracee {
 
     /// Wait until the process stops; the signal that stopped it.
     fn wait_stop(&self) -> io::Result<i32> {
+        self.wait_stop_until(u64::MAX)
+    }
+
+    /// The same, but at `deadline` it is stopped with `SIGSTOP`.
+    fn wait_stop_until(&self, deadline: u64) -> io::Result<i32> {
         let mut status = 0;
+        let mut flags = if deadline == u64::MAX {
+            0
+        } else {
+            libc::WNOHANG
+        };
         // SAFETY: `status` outlives the call.
-        check(unsafe { libc::waitpid(self.pid(), &mut status, 0) }.into())?;
+        while check(unsafe { libc::waitpid(self.pid(), &mut status, flags) }.into())? == 0 {
+            if self.time() >= deadline {
+                // SAFETY: takes plain numbers.
+                check(unsafe { libc::kill(self.pid(), libc::SIGSTOP) }.into())?;
+                flags = 0;
+            } else {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        }
         if libc::WIFSTOPPED(status) {
             Ok(libc::WSTOPSIG(status))
         } else {
@@ -166,10 +199,10 @@ impl Tracee {
         loop {
             self.trace(libc::PTRACE_SINGLESTEP, 0)?;
             let signal = self.wait_stop()?;
-            assert_eq!(
-                signal,
-                libc::SIGTRAP,
-                "a system call of the test host was interrupted"
+            // The program may have been stopped just when it made its system call.
+            assert!(
+                [libc::SIGTRAP, libc::SIGSTOP].contains(&signal),
+                "signal {signal} in a system call of the test host"
             );
             if self.registers()?.rip != at {
                 break;
@@ -208,6 +241,43 @@ impl Tracee {
         }
     }
 
+    /// Copy all processor state that XSAVE knows, one way or the other. Returns its size.
+    fn extended(&self, request: libc::c_uint, bytes: &mut [u8]) -> io::Result<usize> {
+        const NT_X86_XSTATE: u64 = 0x202;
+        let mut area = libc::iovec {
+            iov_base: bytes.as_mut_ptr().cast(),
+            iov_len: bytes.len(),
+        };
+        // SAFETY: the kernel uses the buffer only up to its length, and updates `area`.
+        check(unsafe { libc::ptrace(request, self.pid(), NT_X86_XSTATE, &mut area) })?;
+        Ok(area.iov_len)
+    }
+
+    /// What the exception that stopped the program was.
+    fn fault(&self, signal: i32) -> io::Result<Fault> {
+        // SAFETY: the kernel fills in the structure; `si_addr` is there for these signals.
+        let (code, address) = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            check(libc::ptrace(
+                libc::PTRACE_GETSIGINFO,
+                self.pid(),
+                0,
+                &mut info,
+            ))?;
+            (info.si_code, info.si_addr() as u64)
+        };
+        // Linux does not tell a tracer the number and the error code. These are a page fault, or
+        // general protection when there is no address.
+        let trap = if code == libc::SI_KERNEL { 13 } else { 14 };
+        Ok(Fault {
+            signal: signal as u32,
+            code,
+            address,
+            trap,
+            error: 4,
+        })
+    }
+
     fn change_memory(&self, number: libc::c_long, args: [u64; 6]) -> Result<(), HostError> {
         self.call(number, args)
             .map(drop)
@@ -237,6 +307,11 @@ fn linux_protection(prot: Protection) -> u64 {
 
 impl Host for Tracee {
     type Files = Tree;
+    type Pipes = PipeTable;
+
+    fn pipes(&mut self) -> &mut PipeTable {
+        &mut self.pipes
+    }
 
     fn files(&mut self) -> &mut Tree {
         &mut self.tree
@@ -288,9 +363,37 @@ impl Host for Tracee {
         io::Read::read(&mut self.input, buf).map_err(|_| HostError::Io)
     }
 
-    fn wait_console(&mut self, _deadline: u64) -> bool {
-        // The end of the input is also something to read.
-        true
+    fn extended_state(&mut self) -> Result<ExtendedState, HostError> {
+        let mut bytes = vec![0; 16384];
+        let size = self
+            .extended(libc::PTRACE_GETREGSET, &mut bytes)
+            .map_err(|_| HostError::Io)?;
+        bytes.truncate(size);
+        // Linux puts the enabled features there.
+        let mut features = u64::from_le_bytes(*bytes[464..].first_chunk().unwrap());
+        // AMX, the last and largest part, is only for programs that ask for it.
+        if features & AMX != 0 {
+            features &= !AMX;
+            bytes.truncate(std::arch::x86_64::__cpuid_count(0xD, 17).ebx as usize);
+        }
+        Ok(ExtendedState { features, bytes })
+    }
+
+    fn set_extended_state(&mut self, bytes: &[u8]) -> Result<(), HostError> {
+        let mut bytes = bytes.to_vec();
+        if bytes.is_empty() {
+            // No part has another value than after a reset, except two control words.
+            bytes = vec![0; 512];
+            bytes[..2].copy_from_slice(&0x37Fu16.to_le_bytes());
+            bytes[24..28].copy_from_slice(&0x1F80u32.to_le_bytes());
+        }
+        let size = self
+            .extended(libc::PTRACE_GETREGSET, &mut [0; 16384])
+            .map_err(|_| HostError::Io)?;
+        bytes.resize(size, 0);
+        self.extended(libc::PTRACE_SETREGSET, &mut bytes)
+            .map(drop)
+            .map_err(|_| HostError::Fault)
     }
 
     fn console_size(&mut self) -> Option<(u16, u16)> {
@@ -300,14 +403,26 @@ impl Host for Tracee {
     fn now(&mut self, clock: Clock) -> u64 {
         let time = match clock {
             Clock::Real => std::time::UNIX_EPOCH.elapsed().unwrap_or_default(),
-            Clock::Monotonic => self.started.elapsed(),
+            Clock::Monotonic => Duration::from_nanos(self.time()),
         };
         time.as_nanos() as u64
     }
 
-    fn sleep_until(&mut self, deadline: u64) {
-        assert_ne!(deadline, u64::MAX, "the program would sleep forever");
-        std::thread::sleep(Duration::from_nanos(deadline).saturating_sub(self.started.elapsed()));
+    fn wait(&mut self, sources: &[Source], deadline: u64) -> bool {
+        let ready = sources.iter().any(|source| match source {
+            // The end of the input is also something to read.
+            Source::ConsoleInput => true,
+            source => self.pipes.is_ready(*source),
+        });
+        if !ready {
+            assert_ne!(deadline, u64::MAX, "the program would wait forever");
+            std::thread::sleep(Duration::from_nanos(deadline.saturating_sub(self.time())));
+        }
+        ready
+    }
+
+    fn interrupt_at(&mut self, deadline: u64) {
+        self.interrupt_at = deadline;
     }
 
     fn yield_now(&mut self) {}
@@ -320,6 +435,22 @@ impl Host for Tracee {
         .map_err(|_| HostError::Io)
     }
 }
+
+macro_rules! same_registers {
+    ($($name:ident)*) => {
+        fn from_linux(linux: &libc::user_regs_struct) -> Registers {
+            Registers { $($name: linux.$name,)* rflags: linux.eflags }
+        }
+
+        fn to_linux(regs: &Registers, linux: &mut libc::user_regs_struct) {
+            $(linux.$name = regs.$name;)*
+            linux.eflags = regs.rflags;
+            // Not inside a system call: nothing for Linux to restart.
+            linux.orig_rax = u64::MAX;
+        }
+    };
+}
+same_registers!(rax rbx rcx rdx rsi rdi rbp rsp r8 r9 r10 r11 r12 r13 r14 r15 rip);
 
 /// Run a program through the library until it ends. Unsupported system calls are printed, which
 /// shows with a failed test what is missing. Returns also the files as the program left them.
@@ -358,22 +489,27 @@ pub fn run(
     loop {
         host.trace(libc::PTRACE_SYSEMU, 0)
             .expect("continue the program");
-        let signal = host.wait_stop().expect("a stopped program");
-        let mut regs = host.registers().expect("registers");
-        if signal != libc::SIGTRAP {
-            // A fault. The library does not handle those yet, so it ends the program.
-            eprintln!("signal {signal} at {:#x}", regs.rip);
-            host.finished.signal = Some(signal);
-            break;
-        }
-        let args = [regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8, regs.r9];
-        match process.syscall(&mut host, regs.orig_rax, args) {
-            Outcome::Return(value) => {
-                // The call may have changed the registers (FS base).
-                regs = host.registers().expect("registers");
-                regs.rax = value;
-                regs.orig_rax = u64::MAX;
-                host.set_registers(&regs).expect("registers");
+        let signal = host
+            .wait_stop_until(host.interrupt_at)
+            .expect("a stopped program");
+        let mut linux = host.registers().expect("registers");
+        let is_call = signal == libc::SIGTRAP | 0x80;
+        let mut regs = from_linux(&linux);
+        let outcome = if is_call {
+            regs.rax = linux.orig_rax;
+            process.syscall(&mut host, &mut regs)
+        } else if signal == libc::SIGSTOP {
+            process.interrupt(&mut host, &mut regs)
+        } else {
+            let fault = host.fault(signal).expect("information about the exception");
+            process.fault(&mut host, &mut regs, fault)
+        };
+        match outcome {
+            Outcome::Continue => {
+                // The call may have changed the others (FS base).
+                linux = host.registers().expect("registers");
+                to_linux(&regs, &mut linux);
+                host.set_registers(&linux).expect("registers");
             }
             Outcome::Exit(status) => {
                 host.finished.status = Some(status.into());
