@@ -206,8 +206,12 @@ impl Shell {
             .ok()
             .and_then(|now| now.checked_add(RUN_JSON_WAIT_NS));
         let status = deadline.and_then(|d| self.wait_status(child.handle(), Some(d)));
-        let mut output = [0u8; RUN_JSON_OUTPUT];
-        let (n, cut) = process_output(child.handle(), &mut output).unwrap_or((0, false));
+        // The answer buffer, not the stack: the first stack is 16 KiB in all.
+        let Some(buf) = self.info_buf.take() else {
+            return;
+        };
+        let output = &mut buf[..RUN_JSON_OUTPUT];
+        let (n, cut) = process_output(child.handle(), output).unwrap_or((0, false));
         // A full buffer may end inside a character: show the whole ones.
         let text = match core::str::from_utf8(&output[..n]) {
             Ok(t) => t,
@@ -236,6 +240,7 @@ impl Shell {
             }
             j.end_obj();
         });
+        self.info_buf = Some(buf);
     }
 
     /// `install [code]`: the kernel runs the installer with this boot's
