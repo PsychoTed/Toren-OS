@@ -60,6 +60,7 @@ mod target {
     mod clock;
     mod info;
     mod launch;
+    mod linux;
     #[cfg(feature = "test-theme-reader")]
     mod reader_test;
     mod settings;
@@ -276,6 +277,12 @@ mod target {
             usage: Usage::Arg(Msg::ArgProgram),
             help: Msg::HelpRun,
             run: Shell::run_program,
+        },
+        Command {
+            names: &["linux"],
+            usage: Usage::Arg(Msg::ArgProgram),
+            help: Msg::HelpLinux,
+            run: Shell::linux,
         },
         Command {
             names: &["pair"],

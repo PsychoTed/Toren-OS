@@ -102,6 +102,8 @@ pub enum Msg {
     NoSystemInfo,
     HelpRun,
     ArgProgram,
+    HelpLinux,
+    LinuxFailed,
     HelpPair,
     ArgPair,
     HelpDriver,
@@ -402,6 +404,11 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "Startar ett program i användarläge",
         ),
         Msg::ArgProgram => ("<program> [arguments]", "<program> [argument]"),
+        Msg::HelpLinux => ("Run a program for Linux", "Kör ett program för Linux"),
+        Msg::LinuxFailed => (
+            "Could not start the Linux program",
+            "Linux-programmet kunde inte startas",
+        ),
         Msg::HelpPair => (
             "Start two programs sharing a new endpoint",
             "Startar två program som delar en ny endpoint",

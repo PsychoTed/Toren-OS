@@ -27,6 +27,8 @@ members = [
     "rhai-runner",
     "acpi-server",
     "i2c-hid-driver",
+    "linux-image",
+    "linux-runtime",
 ]
 # Vendored third-party crates are path dependencies, not members: they keep their
 # upstream formatting and are not linted (THIRD_PARTY_NOTICES.md lists their patches).

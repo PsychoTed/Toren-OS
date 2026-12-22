@@ -615,6 +615,8 @@ impl Process {
                 self.thread.robust = a;
                 Ok(0)
             }
+            // Every glibc program asks for it when it starts, and does without.
+            nr::__NR_rseq => Err(Errno::ENOSYS),
             _ => {
                 self.unsupported.insert(number);
                 Err(Errno::ENOSYS)
