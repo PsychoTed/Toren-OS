@@ -37,6 +37,41 @@ This affects all layers below:
 | 11 | All processors have x86's memory model | Principle in [ARCHITECTURE.md](ARCHITECTURE.md), "The memory model" | Synchronization according to Rust's memory model | Applies already |
 | 12 | The scheduler knows how a core sleeps or changes frequency | `sti; hlt` in idle | Separate mechanism for sleep state and frequency; highest frequency is not always highest performance | Considerably later |
 
+## Never skip silently
+
+Fixed limits are fine: they keep the kernel small and bound what firmware can make it do. What is not
+fine is a limit that nobody notices. On an Asus GL753VD the ACPI NVS copy left out one range that was
+larger than its 4 MiB limit, without a message, and the touchpad disappeared
+([DOS-237](https://github.com/PsychoTed/Toren-OS/issues/718)). QEMU's machines are small and tidy, so
+no test showed it.
+
+The rule covers everything that hardware or firmware describes: the memory map, ACPI, PCI, USB, disks
+and partition tables, displays and CPUs.
+
+1. **Say what was skipped.** One line with the thing, how large or how many there were, and the limit
+   or error that stopped it:
+   `ACPI NVS: range 0x8a3f2000 (4364 KiB) not copied: limit 4096 KiB`. Without the numbers nobody can
+   tell whether the limit is wrong.
+2. **A failed read counts.** A table that cannot be mapped, a bad checksum and a failed allocation
+   lose data in the same way as a limit does.
+3. **Skip one, not all.** One entry too many should cost that entry, not the whole table, unless using
+   the rest would be unsafe. Then the line says that everything was dropped, and why.
+4. **Bound the output.** Firmware decides how often the line repeats: print the first few, then the
+   number of the rest.
+5. **Never report a cut list as complete.** A count or "complete" flag shown to the user includes what
+   was skipped.
+6. **Test past the limit.** A change that adds or moves a limit has a test with more than the limit
+   allows, which checks that the line appears.
+
+A security limit that returns an error to its caller (a syscall argument, an IPC message, a quota) is
+not a skip: the caller knows. Values from a device that identify a person or a machine, such as serial
+numbers, stay out of the line.
+
+In a review, look for `continue`, `break`, `.take(N)`, `.ok()`, `let ... else { return }`,
+`unwrap_or_default()` and `if count < MAX` on hardware or firmware data, and ask what the log says when
+that branch runs. Existing places that do not follow the rule yet are GitHub issues with the label
+`finding`.
+
 ## 1–3. Memory and NUMA
 
 A single buddy allocator suffices until a real machine needs more. But the caller allocating shall state

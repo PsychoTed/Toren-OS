@@ -61,6 +61,8 @@ pub struct Configuration {
     pub mouse: Option<InterruptIn>,
     /// HID interfaces (alternate 0) in descriptor order, boot or not.
     pub reports: [Option<ReportInterface>; MAX_REPORT_INTERFACES],
+    /// HID interfaces past [`MAX_REPORT_INTERFACES`]: not tried, and the driver says so.
+    pub reports_skipped: u8,
 }
 
 /// The report descriptor length a HID class descriptor (HID 1.11, 6.2.1)
@@ -110,6 +112,7 @@ pub fn configuration(
         keyboard: None,
         mouse: None,
         reports: [None; MAX_REPORT_INTERFACES],
+        reports_skipped: 0,
     };
     let mut boot_interface = None;
     // (interface number, report descriptor length once its HID
@@ -180,6 +183,9 @@ pub fn configuration(
                             },
                             report_length,
                         });
+                    } else {
+                        configuration.reports_skipped =
+                            configuration.reports_skipped.saturating_add(1);
                     }
                     hid_interface = None;
                 }
@@ -315,6 +321,7 @@ mod tests {
                 }),
                 mouse: None,
                 reports: [None; MAX_REPORT_INTERFACES],
+                reports_skipped: 0,
             })
         );
         assert_eq!(high_speed_configuration(&bytes[..24]), None);
@@ -387,6 +394,23 @@ mod tests {
             bytes.extend_from_slice(&[7, 5, endpoint, 3, 64, 0, 1]);
         }
         bytes
+    }
+
+    #[test]
+    fn hid_interfaces_past_the_limit_are_counted() {
+        let mut bytes = vec![9, 2, 0, 0, 0, 1, 0, 0x80, 50];
+        let interfaces = MAX_REPORT_INTERFACES as u8 + 2;
+        for n in 0..interfaces {
+            bytes.extend([9, 4, n, 0, 1, 3, 0, 0, 0]);
+            bytes.extend([9, 0x21, 0x11, 1, 0, 1, 0x22, 64, 0]);
+            bytes.extend([7, 5, 0x81 + n, 3, 8, 0, 4]);
+        }
+        let total = bytes.len() as u16;
+        bytes[2..4].copy_from_slice(&total.to_le_bytes());
+        bytes[4] = interfaces;
+        let config = high_speed_configuration(&bytes).unwrap();
+        assert!(config.reports.iter().all(Option::is_some));
+        assert_eq!(config.reports_skipped, 2);
     }
 
     #[test]

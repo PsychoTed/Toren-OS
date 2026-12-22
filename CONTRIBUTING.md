@@ -29,6 +29,12 @@ Swedish; German and French may be machine-translated and are then marked `# stat
 until a fluent speaker has checked them. CI rejects missing IDs and string literals in UI code.
 7. **Never write cryptography yourself.** Use audited libraries (see [docs/CRYPTO.md](docs/CRYPTO.md)).
 8. **Honest claims** in documentation: every guarantee states its preconditions.
+9. **Never skip hardware or firmware data silently.** Code that reads the memory map, ACPI, PCI, USB,
+disks, displays or CPU lists may have fixed limits, but when it leaves something out (a limit, a failed
+read, a bad checksum, an unsupported form) it prints a line that says what was skipped, how much there
+was and which limit or error stopped it. A plain `continue`, `break`, `.take(N)`, `.ok()` or
+`unwrap_or_default()` on such data is a review finding. How to write the line and what to test:
+[docs/HARDWARE_PORTABILITY.md](docs/HARDWARE_PORTABILITY.md#never-skip-silently).
 
 ## Audit Findings
 
