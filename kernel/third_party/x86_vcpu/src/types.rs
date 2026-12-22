@@ -91,13 +91,14 @@ macro_rules! define_addr_type {
             type Output = Self;
 
             fn add(self, rhs: usize) -> Self::Output {
-                Self(self.0 + rhs)
+                // Guests choose addresses: never overflow.
+                Self(self.0.wrapping_add(rhs))
             }
         }
 
         impl AddAssign<usize> for $name {
             fn add_assign(&mut self, rhs: usize) {
-                self.0 += rhs;
+                self.0 = self.0.wrapping_add(rhs);
             }
         }
 

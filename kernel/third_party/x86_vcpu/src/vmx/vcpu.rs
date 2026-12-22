@@ -203,6 +203,8 @@ pub struct VmxVcpu<H: X86HostOps> {
     // VCpu states and configurations
     /// Whether the VMCS has been launched. Used to determine whether to `vmx_launch` or `vmx_resume`.
     launched: bool,
+    /// The VMCS may be active on a CPU.
+    bound: bool,
     /// The guest entry point.
     entry: Option<X86GuestPhysAddr>,
     /// The EPT root address.
@@ -255,6 +257,7 @@ impl<H: X86HostOps> VmxVcpu<H> {
             host_stack_top: 0,
             host_rflags: 0,
             launched: false,
+            bound: false,
             entry: None,
             nested_page_table_root: None,
             intercepted_mmio: Vec::new(),
@@ -262,7 +265,7 @@ impl<H: X86HostOps> VmxVcpu<H> {
             vmcs: VmxRegion::<H>::new(vmcs_revision_id, false)?,
             io_bitmap: IOBitmap::<H>::guest_owned()?,
             msr_bitmap: MsrBitmap::<H>::guest_owned()?,
-            pending_events: VecDeque::with_capacity(8),
+            pending_events: crate::pending_event::new_queue()?,
             injecting_event: None,
             reinjection_event: None,
             guest_cr2: 0,
@@ -282,7 +285,7 @@ impl<H: X86HostOps> VmxVcpu<H> {
     // }
 
     /// Bind this [`VmxVcpu`] to current logical processor.
-    pub fn bind_to_current_processor(&self) -> X86VcpuResult {
+    pub fn bind_to_current_processor(&mut self) -> X86VcpuResult {
         debug!(
             "VmxVcpu bind to current processor vmcs @ {:#x}",
             self.vmcs.phys_addr()
@@ -290,12 +293,13 @@ impl<H: X86HostOps> VmxVcpu<H> {
         unsafe {
             vmx::vmptrld(self.vmcs.phys_addr().as_usize() as u64).map_err(as_axerr)?;
         }
+        self.bound = true;
         self.setup_vmcs_host()?;
         Ok(())
     }
 
     /// Unbind this [`VmxVcpu`] from current logical processor.
-    pub fn unbind_from_current_processor(&self) -> X86VcpuResult {
+    pub fn unbind_from_current_processor(&mut self) -> X86VcpuResult {
         debug!(
             "VmxVcpu unbind from current processor vmcs @ {:#x}",
             self.vmcs.phys_addr()
@@ -304,6 +308,7 @@ impl<H: X86HostOps> VmxVcpu<H> {
         unsafe {
             vmx::vmclear(self.vmcs.phys_addr().as_usize() as u64).map_err(as_axerr)?;
         }
+        self.bound = false;
         Ok(())
     }
 
@@ -456,7 +461,7 @@ impl<H: X86HostOps> VmxVcpu<H> {
         if blocked & (BLOCKING_BY_STI | BLOCKING_BY_MOV_SS) != 0 {
             VmcsGuest32::INTERRUPTIBILITY_STATE.write(blocked & !(BLOCKING_BY_STI | BLOCKING_BY_MOV_SS))?;
         }
-        VmcsGuestNW::RIP.write(VmcsGuestNW::RIP.read()? + instr_len as usize)
+        VmcsGuestNW::RIP.write(VmcsGuestNW::RIP.read()?.wrapping_add(instr_len as usize))
     }
 
     /// Add a virtual interrupt or exception to the pending events list,
@@ -525,10 +530,10 @@ impl<H: X86HostOps> VmxVcpu<H> {
         &mut self,
         entry: X86GuestPhysAddr,
         nested_page_table_root: X86HostPhysAddr,
-        config: X86VcpuSetupConfig,
+        mut config: X86VcpuSetupConfig,
     ) -> X86VcpuResult {
-        self.guest_memory_regions = config.guest_memory_regions.clone();
-        self.intercepted_mmio = config.intercepted_mmio.clone();
+        self.guest_memory_regions = core::mem::take(&mut config.guest_memory_regions);
+        self.intercepted_mmio = core::mem::take(&mut config.intercepted_mmio);
         let paddr = self.vmcs.phys_addr().as_usize() as u64;
         unsafe {
             vmx::vmclear(paddr).map_err(as_axerr)?;
@@ -1103,7 +1108,7 @@ impl<H: X86HostOps> VmxVcpu<H> {
                     rex_w,
                     data,
                 )?;
-                Some((exit, (end.as_usize() - start.as_usize()) as u8))
+                Some((exit, end.as_usize().wrapping_sub(start.as_usize()) as u8))
             }
             (true, 0x89) => {
                 let reg = ((modrm >> 3) & 0x7) | ((rex & 0x4) << 1);
@@ -1120,15 +1125,14 @@ impl<H: X86HostOps> VmxVcpu<H> {
                     rex_w,
                     data,
                 )?;
-                Some((exit, (end.as_usize() - start.as_usize()) as u8))
+                Some((exit, end.as_usize().wrapping_sub(start.as_usize()) as u8))
             }
             (true, 0xc6 | 0xc7) if (modrm >> 3) & 0x7 == 0 => {
                 let width = X86AccessWidth::for_mov_opcode(opcode, operand_size_override, rex_w)?;
                 let imm_addr = self.skip_modrm_memory_operand(rip, modrm, rex).ok()?;
                 let data = self.read_mmio_immediate(imm_addr, width).ok()?;
                 let exit = X86VmExit::MmioWrite { addr, width, data };
-                let instr_len = imm_addr.as_usize() + crate::decode::mov_immediate_size(width)
-                    - start.as_usize();
+                let instr_len = (imm_addr + crate::decode::mov_immediate_size(width)).as_usize().wrapping_sub(start.as_usize());
                 Some((exit, instr_len as u8))
             }
             (false, 0x8a) => {
@@ -1142,7 +1146,7 @@ impl<H: X86HostOps> VmxVcpu<H> {
                     signed_ext: false,
                     byte_reg: Some(byte_reg),
                 };
-                Some((exit, (end.as_usize() - start.as_usize()) as u8))
+                Some((exit, end.as_usize().wrapping_sub(start.as_usize()) as u8))
             }
             (false, 0x8b) => {
                 let width = X86AccessWidth::for_mov_opcode(opcode, operand_size_override, rex_w)?;
@@ -1156,7 +1160,7 @@ impl<H: X86HostOps> VmxVcpu<H> {
                     signed_ext: false,
                     byte_reg: None,
                 };
-                Some((exit, (end.as_usize() - start.as_usize()) as u8))
+                Some((exit, end.as_usize().wrapping_sub(start.as_usize()) as u8))
             }
             _ => {
                 debug!("unsupported EPT MMIO opcode {opcode:#x}, write={write}");
@@ -1248,7 +1252,8 @@ impl<H: X86HostOps> VmxVcpu<H> {
         rex: &mut u8,
         operand_size_override: &mut bool,
     ) -> X86VcpuResult {
-        loop {
+        // No instruction is longer.
+        for _ in 0..15 {
             let byte = self.read_guest_u8(*rip)?;
             if crate::decode::x86_simple_prefix_update(byte, rex, operand_size_override) {
                 *rip += 1;
@@ -1256,6 +1261,7 @@ impl<H: X86HostOps> VmxVcpu<H> {
                 return Ok(());
             }
         }
+        Err(X86VcpuError::InvalidData)
     }
 
     fn skip_modrm_memory_operand(
@@ -1497,7 +1503,10 @@ fn vmx_external_interrupt_exit<H: X86HostOps>(info: VmxInterruptInfo) -> X86Vcpu
 
 impl<H: X86HostOps> Drop for VmxVcpu<H> {
     fn drop(&mut self) {
-        unsafe { vmx::vmclear(self.vmcs.phys_addr().as_usize() as u64).unwrap() };
+        // Unbound: already cleared, and VMX may be off.
+        if self.bound {
+            unsafe { vmx::vmclear(self.vmcs.phys_addr().as_usize() as u64).unwrap() };
+        }
         info!("[HV] dropped VmxVcpu(vmcs: {:#x})", self.vmcs.phys_addr());
     }
 }
@@ -1777,7 +1786,7 @@ impl<H: X86HostOps> VmxVcpu<H> {
                     _ => {
                         warn!("VMX unsupported VM-Exit: {exit_info:#x?}");
                         warn!("VCpu {self:#x?}");
-                        X86VmExit::Halt
+                        return Err(X86VcpuError::Unsupported);
                     }
                 }
             }),
@@ -1809,7 +1818,12 @@ impl<H: X86HostOps> VmxVcpu<H> {
     }
 
     pub fn bind(&mut self) -> X86VcpuResult {
-        self.bind_to_current_processor()
+        self.bind_to_current_processor()?;
+        // This CPU may remember translations from a freed table at the same address.
+        match self.nested_page_table_root {
+            Some(root) => vmcs::set_ept_pointer(root),
+            None => Ok(()),
+        }
     }
 
     pub fn unbind(&mut self) -> X86VcpuResult {

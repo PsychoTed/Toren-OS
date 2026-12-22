@@ -322,7 +322,7 @@ impl<H: X86HostOps> SvmVcpu<H> {
             load_save_states,
             iopm: IOPm::<H>::guest_owned()?,
             msrpm: MSRPm::<H>::guest_owned()?,
-            pending_events: VecDeque::with_capacity(8),
+            pending_events: crate::pending_event::new_queue()?,
             injecting_event: None,
             reinjection_event: None,
             guest_gif: true,
@@ -561,7 +561,7 @@ impl<H: X86HostOps> SvmVcpu<H> {
         if next_rip > rip {
             vmcb.state.rip.set(next_rip);
         } else {
-            vmcb.state.rip.set(rip + instr_len as u64);
+            vmcb.state.rip.set(rip.wrapping_add(instr_len as u64));
         }
         Ok(())
     }
@@ -1143,7 +1143,7 @@ impl<H: X86HostOps> SvmVcpu<H> {
                     data,
                 )
                 .ok_or(X86VcpuError::InvalidData)?;
-                Ok(Some((exit, (end.as_usize() - start.as_usize()) as u8)))
+                Ok(Some((exit, end.as_usize().wrapping_sub(start.as_usize()) as u8)))
             }
             (true, 0x89) => {
                 let reg = ((modrm >> 3) & 0x7) | ((rex & 0x4) << 1);
@@ -1161,7 +1161,7 @@ impl<H: X86HostOps> SvmVcpu<H> {
                     data,
                 )
                 .ok_or(X86VcpuError::InvalidData)?;
-                Ok(Some((exit, (end.as_usize() - start.as_usize()) as u8)))
+                Ok(Some((exit, end.as_usize().wrapping_sub(start.as_usize()) as u8)))
             }
             (true, 0xc6 | 0xc7) if (modrm >> 3) & 0x7 == 0 => {
                 let width = X86AccessWidth::for_mov_opcode(opcode, operand_size_override, rex_w)
@@ -1169,8 +1169,7 @@ impl<H: X86HostOps> SvmVcpu<H> {
                 let imm_addr = self.skip_modrm_memory_operand(rip, modrm, rex)?;
                 let data = self.read_mmio_immediate(imm_addr, width)?;
                 let exit = X86VmExit::MmioWrite { addr, width, data };
-                let instr_len = imm_addr.as_usize() + crate::decode::mov_immediate_size(width)
-                    - start.as_usize();
+                let instr_len = (imm_addr + crate::decode::mov_immediate_size(width)).as_usize().wrapping_sub(start.as_usize());
                 Ok(Some((exit, instr_len as u8)))
             }
             (false, 0x8a) => {
@@ -1185,7 +1184,7 @@ impl<H: X86HostOps> SvmVcpu<H> {
                     signed_ext: false,
                     byte_reg: Some(byte_reg),
                 };
-                Ok(Some((exit, (end.as_usize() - start.as_usize()) as u8)))
+                Ok(Some((exit, end.as_usize().wrapping_sub(start.as_usize()) as u8)))
             }
             (false, 0x8b) => {
                 let width = X86AccessWidth::for_mov_opcode(opcode, operand_size_override, rex_w)
@@ -1200,7 +1199,7 @@ impl<H: X86HostOps> SvmVcpu<H> {
                     signed_ext: false,
                     byte_reg: None,
                 };
-                Ok(Some((exit, (end.as_usize() - start.as_usize()) as u8)))
+                Ok(Some((exit, end.as_usize().wrapping_sub(start.as_usize()) as u8)))
             }
             _ => {
                 debug!("unsupported SVM NPF MMIO opcode {opcode:#x}, write={write}");
@@ -1304,7 +1303,8 @@ impl<H: X86HostOps> SvmVcpu<H> {
         rex: &mut u8,
         operand_size_override: &mut bool,
     ) -> X86VcpuResult {
-        loop {
+        // No instruction is longer.
+        for _ in 0..15 {
             let byte = self.read_guest_u8(*rip)?;
             if crate::decode::x86_simple_prefix_update(byte, rex, operand_size_override) {
                 *rip += 1;
@@ -1312,6 +1312,7 @@ impl<H: X86HostOps> SvmVcpu<H> {
                 return Ok(());
             }
         }
+        Err(X86VcpuError::InvalidData)
     }
 
     fn skip_modrm_memory_operand(
@@ -1642,7 +1643,7 @@ impl<H: X86HostOps> SvmVcpu<H> {
                 Ok(code) => code,
                 Err(code) => {
                     warn!("SVM unknown VM-exit code: {code:#x}, exit_info: {exit_info:#x?}");
-                    return Ok(X86VmExit::Halt);
+                    return Err(X86VcpuError::Unsupported);
                 }
             };
 
@@ -1692,7 +1693,7 @@ impl<H: X86HostOps> SvmVcpu<H> {
                     let read = info.access_flags.contains(X86AccessFlags::READ);
                     if (read || write)
                         && let Some((mmio_exit, instr_len)) =
-                            self.decode_npt_mmio_access(&exit_info, info.fault_guest_paddr, write)?
+                            self.decode_npt_mmio_access(&exit_info, info.fault_guest_paddr, write).unwrap_or(None)
                     {
                         self.advance_rip(instr_len)?;
                         mmio_exit
@@ -1724,7 +1725,7 @@ impl<H: X86HostOps> SvmVcpu<H> {
                 _ => {
                     warn!("SVM unsupported VM-exit: {exit_info:#x?}");
                     warn!("VCpu {self:#x?}");
-                    X86VmExit::Halt
+                    return Err(X86VcpuError::Unsupported);
                 }
             })
         }

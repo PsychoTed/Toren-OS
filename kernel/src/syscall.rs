@@ -12,7 +12,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 49;
+pub const ABI_MINOR: u64 = 51;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -96,6 +96,13 @@ pub const SYS_MEM_READ_ONLY: u64 = 48;
 pub const SYS_SYSCALL_REDIRECT: u64 = 49;
 /// Change the access to memory from `mem_map` (ABI 0.48).
 pub const SYS_MEM_PROTECT: u64 = 50;
+/// Virtual machines (ABI 0.51, ADR-0044).
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+pub const SYS_VM_CREATE: u64 = 51;
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+pub const SYS_VM_RUN: u64 = 52;
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+pub const SYS_VM_INTERRUPT: u64 = 53;
 
 /// Flaggor för `mem_map`.
 pub const MAP_WRITE: u64 = 1 << 0;
@@ -197,6 +204,12 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         #[cfg(target_arch = "x86_64")]
         SYS_SYSCALL_REDIRECT => syscall_redirect(args),
         SYS_MEM_PROTECT => mem_protect(args),
+        #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+        SYS_VM_CREATE => crate::virtual_guest::vm::sys_create(args),
+        #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+        SYS_VM_RUN => crate::virtual_guest::vm::sys_run(args),
+        #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+        SYS_VM_INTERRUPT => crate::virtual_guest::vm::sys_interrupt(args),
         _ => (NOT_SUPPORTED, 0),
     }
 }

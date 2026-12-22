@@ -187,6 +187,8 @@ if [ "$VIRTUAL_GUEST" = 1 ]; then
 virtual-guest              bios max,+svm,+npt 1 virtual_guest              release
 virtual-guest-extended     bios max,+svm,+npt 1 virtual_guest_extended     release
 virtual-guest-restrictions bios max,+svm,+npt 1 virtual_guest_restrictions release
+virtual-machine            bios max,+svm,+npt 1 virtual_machine            release
+virtual-machine-smp        bios max,+svm,+npt 2 virtual_machine            release
 "
     else
         CASES="virtual-guest bios host 1 ${TEST_GUEST_CASE:-virtual_guest} release"
