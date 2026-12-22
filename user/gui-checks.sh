@@ -19,10 +19,14 @@ cd "$(dirname "$0")/.."
 GROUPS_ALL=(wallpaper desktop windows boot trace)
 ISO=build/toren-x86_64.iso
 
+# The checks' frame dumps go to memory: QEMU writes a dump in its main loop and answers nothing
+# meanwhile, so a disk still busy with the ISO build can stall it past a check's 3 s limit.
+if [ -w /dev/shm ]; then frames=/dev/shm; else frames=${TMPDIR:-/tmp}; fi
+
 # One check, with its time in the log.
 check() {
     local start=$SECONDS
-    python3 user/check-gui-control.py "$@"
+    TMPDIR=$frames python3 user/check-gui-control.py "$@"
     echo "gui-checks: passed in $((SECONDS - start)) s: $*"
 }
 
