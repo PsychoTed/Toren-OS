@@ -1298,6 +1298,12 @@ impl<D: BlockDevice> Fs<D> {
         })
     }
 
+    /// Whether a change failed half-way: nothing can change or be committed before
+    /// [`discard`](Self::discard), which also drops the changes before it.
+    pub fn is_aborted(&self) -> bool {
+        self.aborted
+    }
+
     /// Runs a pool-level change (volumes, snapshots, limits) under the same rule as
     /// [`guarded`](Self::guarded).
     fn atomic<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, FsError>) -> Result<T, FsError> {
@@ -1958,9 +1964,14 @@ impl<D: BlockDevice> View<'_, D> {
         let ino = self.file(obj)?;
         let mut out = PendingWrites::default();
         let mut chunks = 0;
-        let Some(end) = pos.checked_add(len as u64).filter(|_| len > 0) else {
+        // `write` refuses a longer file, so nothing below can overflow.
+        let end = pos
+            .checked_add(len as u64)
+            .filter(|&end| end <= MAX_FILE_SIZE)
+            .ok_or(FsError::FileTooLarge)?;
+        if len == 0 {
             return Ok((out, chunks));
-        };
+        }
         let cs = ino.chunk();
         let mut c = pos & !(cs - 1);
         while c < end {
@@ -1971,10 +1982,7 @@ impl<D: BlockDevice> View<'_, D> {
             if n > MAX_VALUE as u64 {
                 out.add_value(n.div_ceil(BLOCK_SIZE as u64));
             }
-            c = match c.checked_add(cs) {
-                Some(c) => c,
-                None => break,
-            };
+            c += cs;
         }
         Ok((out, chunks))
     }

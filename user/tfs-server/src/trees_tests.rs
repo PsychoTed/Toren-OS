@@ -1,0 +1,580 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! The file trees, through the client that Linux programs use (`../../linux-runtime/src/files.rs`):
+//! the same operations as on the library's own files in memory must give the same.
+
+use super::*;
+use crate::files::{Disk, Service as Channel};
+use crate::protocol::{
+    ERR_GRANTS_FULL, ERR_LOST, TREE_HOLD, TREE_LOOKUP, TREE_READ, TREE_STAT, TREE_SYNC, TREE_WRITE,
+};
+use alloc::rc::Rc;
+use alloc::vec::Vec;
+use core::cell::RefCell;
+use proptest::prelude::*;
+use std::format;
+use tfs::fs::ROOT_OBJ;
+use toren_linux::ram::Tree;
+use toren_linux::{Files, HostError, Kind, Node};
+
+const SECOND: u64 = 1_000_000_000;
+
+type Shared = Rc<RefCell<(Service, u64)>>;
+
+/// Tree `id` of a service, whose clock is beside it.
+struct Client(Shared, usize);
+
+impl Channel for Client {
+    fn call(
+        &mut self,
+        op: u32,
+        message: &mut [u8; 4080],
+        len: usize,
+    ) -> Result<(u32, usize), HostError> {
+        let (service, now) = &mut *self.0.borrow_mut();
+        let request = message[..len].to_vec();
+        Ok(service.handle_tree(self.1, op, &request, message, *now))
+    }
+}
+
+fn service() -> Shared {
+    let mut service = Service::new(2048, [7; 32], 1).unwrap();
+    service
+        .mutate(b"/linux", |fs, vol, dir, name| {
+            fs.mkdir(vol, dir, name).map(drop)
+        })
+        .unwrap();
+    Rc::new(RefCell::new((service, 5)))
+}
+
+fn open(shared: &Shared, id: usize) -> Disk<Client> {
+    let root = shared.borrow_mut().0.open_tree(id, b"/linux", 5).unwrap();
+    Disk::new(Client(shared.clone(), id), root)
+}
+
+fn request(shared: &Shared, id: usize, op: u32, parts: &[&[u8]]) -> (u32, Vec<u8>) {
+    let (service, now) = &mut *shared.borrow_mut();
+    let mut out = [0; MAX_REPLY];
+    let (op, len) = service.handle_tree(id, op, &parts.concat(), &mut out, *now);
+    (op, out[..len].to_vec())
+}
+
+fn refused(code: u32) -> (u32, Vec<u8>) {
+    (FAILURE, code.to_le_bytes().to_vec())
+}
+
+/// The state after a crash now: a new mount of what is on the disk.
+fn after_crash(shared: &Shared) -> Service {
+    let (service, _) = &mut *shared.borrow_mut();
+    let (fs, _) = service.fs().unwrap();
+    let device = fs.tree().pool().device_mut().unwrap().clone();
+    Service::mount(device, 9).unwrap()
+}
+
+fn read(service: &mut Service, path: &[u8]) -> Result<Vec<u8>, Code> {
+    let mut out = [0; MAX_REPLY];
+    let len = service.read(0, path, &mut out)?;
+    Ok(out[8..len].to_vec())
+}
+
+fn unlinked(service: &mut Service) -> usize {
+    let (fs, vol) = service.fs().unwrap();
+    let folder = fs.resolve(vol, access::UNLINKED_ROOT).unwrap();
+    fs.read_dir(vol, folder).unwrap().len()
+}
+
+#[test]
+fn a_tree_ends_at_its_folder() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    let secret = {
+        let (service, _) = &mut *shared.borrow_mut();
+        service.write(b"/secret", 0, b"text").unwrap();
+        let (fs, vol) = service.fs().unwrap();
+        fs.resolve(vol, b"/secret").unwrap()
+    };
+    let inside = files.create(root, b"f", Kind::File, 0o644).unwrap();
+    // A guessed number does not help, not even that of an object in another client's use.
+    for node in [ROOT_OBJ, secret, 0, u64::MAX] {
+        assert_eq!(files.metadata(node), Err(HostError::NotFound));
+        assert_eq!(files.lookup(node, b"secret"), Err(HostError::NotFound));
+        assert_eq!(files.add_name(node, root, b"n"), Err(HostError::NotFound));
+        assert_eq!(files.add_name(inside, node, b"n"), Err(HostError::NotFound));
+        assert_eq!(
+            files.rename(root, b"f", node, b"n"),
+            Err(HostError::NotFound)
+        );
+        let hold = request(&shared, 0, TREE_HOLD, &[&node.to_le_bytes()]);
+        assert_eq!(hold, refused(ERR_NOT_FOUND));
+    }
+    let mut other = open(&shared, 1);
+    assert_eq!(other.metadata(inside), Err(HostError::NotFound));
+    assert_eq!(other.lookup(root, b"f"), Ok(inside));
+    // Names cannot lead out, and a link is only text.
+    for name in [&b".."[..], b".", b"", b"a/b", b"../secret"] {
+        assert_eq!(files.lookup(root, name), Err(HostError::BadName));
+    }
+    files.create_link(root, b"l", b"/secret").unwrap();
+    let link = files.lookup(root, b"l").unwrap();
+    assert_eq!(files.read_link(link).unwrap(), b"/secret");
+    assert!(files.lookup(link, b"x").is_err());
+    assert!(files.read_file(link, 0, &mut [0; 4]).is_err());
+}
+
+#[test]
+fn trees_are_refused_where_they_could_show_too_much() {
+    let shared = service();
+    let (service, _) = &mut *shared.borrow_mut();
+    for path in [&b"/"[..], b"/config", b"/config/powerbox", b"/linux/.."] {
+        assert_eq!(
+            service.open_tree(0, path, 5),
+            Err(crate::protocol::ERR_DENIED)
+        );
+    }
+    assert_eq!(service.open_tree(0, b"/none", 5), Err(ERR_NOT_FOUND));
+    assert_eq!(
+        service.open_tree(0, b"/readme.txt", 5),
+        Err(ERR_NOT_A_DIRECTORY)
+    );
+    for id in 0..trees::MAX_TREES {
+        service.open_tree(id, b"/linux", 5).unwrap();
+    }
+    let more = service.open_tree(trees::MAX_TREES, b"/linux", 5);
+    assert_eq!(more, Err(ERR_GRANTS_FULL));
+}
+
+/// What was removed stays for those who hold it, whoever removed it, and leaves nothing behind.
+#[test]
+fn open_files_outlive_their_names() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let mut other = open(&shared, 1);
+    let root = files.root();
+    let mut nodes = Vec::new();
+    for name in [b"a", b"b", b"c", b"d"] {
+        let node = files.create(root, name, Kind::File, 0o600).unwrap();
+        files.write_file(node, 0, name).unwrap();
+        files.hold(node);
+        nodes.push(node);
+    }
+    assert_eq!(other.lookup(root, b"a"), Ok(nodes[0]));
+    other.hold(nodes[0]);
+    // Removed here, there, by the shell, and replaced.
+    files.remove(root, b"a").unwrap();
+    other.remove(root, b"b").unwrap();
+    shared.borrow_mut().0.remove(b"/linux/c").unwrap();
+    files.create(root, b"new", Kind::File, 0o600).unwrap();
+    files.rename(root, b"new", root, b"d").unwrap();
+    assert_eq!(unlinked(&mut shared.borrow_mut().0), 4);
+    for (node, name) in nodes.iter().zip([b"a", b"b", b"c", b"d"]) {
+        let mut buf = [0; 4];
+        assert_eq!(files.read_file(*node, 0, &mut buf), Ok(1));
+        assert_eq!(&buf[..1], name);
+        assert_eq!(files.metadata(*node).unwrap().links, 0);
+        assert_eq!(files.write_file(*node, 1, b"more"), Ok(4));
+        let named = files.add_name(*node, root, b"again");
+        assert_eq!(named, Err(HostError::NotFound));
+    }
+    // The last one to let go decides.
+    files.release(nodes[0]);
+    assert_eq!(other.metadata(nodes[0]).unwrap().size, 5);
+    other.release(nodes[0]);
+    files.release(nodes[1]);
+    assert_eq!(unlinked(&mut shared.borrow_mut().0), 2);
+    assert_eq!(files.metadata(nodes[1]), Err(HostError::NotFound));
+    // After a crash the mount does it, and otherwise the end of the client.
+    files.sync().unwrap();
+    assert_eq!(unlinked(&mut after_crash(&shared)), 0);
+    shared.borrow_mut().0.close_tree(0);
+    assert_eq!(unlinked(&mut shared.borrow_mut().0), 0);
+
+    // A folder that is held is empty and takes nothing new.
+    let folder = other.create(root, b"dir", Kind::Folder, 0o700).unwrap();
+    other.hold(folder);
+    other.remove(root, b"dir").unwrap();
+    let metadata = other.metadata(folder).unwrap();
+    assert_eq!((metadata.kind, metadata.links), (Kind::Folder, 0));
+    assert_eq!(other.list(folder), Ok(Vec::new()));
+    let made = other.create(folder, b"f", Kind::File, 0o600);
+    assert_eq!(made, Err(HostError::NotFound));
+    other.release(folder);
+    assert_eq!(other.metadata(folder), Err(HostError::NotFound));
+}
+
+#[test]
+fn changes_are_saved_together_and_soon() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    let commits = |shared: &Shared| shared.borrow_mut().0.fs().unwrap().0.tree().pool().txg();
+    let before = commits(&shared);
+    let file = files.create(root, b"f", Kind::File, 0o600).unwrap();
+    for _ in 0..50 {
+        files.append(file, b"line\n").unwrap();
+    }
+    assert_eq!(commits(&shared), before);
+    assert_eq!(
+        read(&mut after_crash(&shared), b"/linux/f"),
+        Err(ERR_NOT_FOUND)
+    );
+    files.sync().unwrap();
+    assert_eq!(commits(&shared), before + 1);
+    let saved = read(&mut after_crash(&shared), b"/linux/f").unwrap();
+    assert_eq!(saved, b"line\n".repeat(50));
+    // Nothing to save.
+    files.sync().unwrap();
+    files.hold(file);
+    files.release(file);
+    files.metadata(file).unwrap();
+    assert_eq!(commits(&shared), before + 1);
+    // A second later the next change takes the others along.
+    files.append(file, b"a").unwrap();
+    shared.borrow_mut().1 += SECOND;
+    files.append(file, b"b").unwrap();
+    assert_eq!(commits(&shared), before + 2);
+    // Much data does not wait.
+    files.write_file(file, 0, &[1; 2 << 20]).unwrap();
+    assert!(commits(&shared) > before + 2);
+}
+
+/// One client's failure leaves the changes of the others alone.
+#[test]
+fn others_cannot_lose_what_waits() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    let file = files.create(root, b"f", Kind::File, 0o600).unwrap();
+    files.write_file(file, 0, b"text").unwrap();
+    {
+        let (service, _) = &mut *shared.borrow_mut();
+        let mut out = [0; MAX_REPLY];
+        let answer = service.handle(Access::General, REMOVE, b"/none", &mut out, 6);
+        assert_eq!(answer.0, FAILURE);
+        // Drops everything that is not saved.
+        assert!(service.finish(Err(FsError::PoolFull)).is_err());
+    }
+    let mut buf = [0; 8];
+    assert_eq!(files.read_file(file, 0, &mut buf), Ok(4));
+    // Requests here that are refused change nothing either.
+    files.write_file(file, 4, b"!").unwrap();
+    assert_eq!(files.remove(root, b"none"), Err(HostError::NotFound));
+    assert_eq!(files.remove(file, b"f"), Err(HostError::NotFolder));
+    let again = files.create(root, b"f", Kind::File, 0o600);
+    assert_eq!(again, Err(HostError::Exists));
+    assert_eq!(files.read_file(file, 0, &mut buf), Ok(5));
+}
+
+/// When changes are lost after they were answered, the client gets errors from then on, not old data
+/// or, under the same numbers, other files.
+#[test]
+fn lost_changes_end_the_tree() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    let file = files.create(root, b"f", Kind::File, 0o600).unwrap();
+    // As after a read error in the middle of a change.
+    shared.borrow_mut().0.lose();
+    assert_eq!(files.sync(), Err(HostError::Io));
+    for op in [TREE_STAT, TREE_SYNC, TREE_LOOKUP] {
+        let answer = request(&shared, 0, op, &[&file.to_le_bytes()]);
+        assert_eq!(answer, refused(ERR_LOST));
+    }
+}
+
+#[test]
+fn malformed_requests() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let root = files.root().to_le_bytes();
+    let malformed = refused(ERR_MALFORMED);
+    assert_eq!(request(&shared, 0, TREE_STAT, &[&root[..7]]), malformed);
+    assert_eq!(request(&shared, 0, TREE_STAT, &[&root, b"x"]), malformed);
+    assert_eq!(request(&shared, 0, TREE_READ, &[&root, &root]), malformed);
+    assert_eq!(request(&shared, 0, TREE_WRITE, &[&root]), malformed);
+    assert_eq!(request(&shared, 0, 99, &[&root]), malformed);
+    // The path ops have no place here.
+    assert_eq!(request(&shared, 0, READ, &[&root, b"/"]), malformed);
+    let node = files.create(files_root(&root), b"f", Kind::File, 0o600);
+    let node = node.unwrap().to_le_bytes();
+    // Just before the largest offset, which means the end of the file.
+    let far = (u64::MAX - 1).to_le_bytes();
+    assert_eq!(
+        request(&shared, 0, TREE_WRITE, &[&node, &far, b"xyz"]),
+        malformed
+    );
+    assert_eq!(
+        request(&shared, 0, TREE_WRITE, &[&node, &far, b"x"]),
+        refused(ERR_NO_SPACE)
+    );
+}
+
+fn files_root(bytes: &[u8; 8]) -> Node {
+    u64::from_le_bytes(*bytes)
+}
+
+#[test]
+fn long_lists_and_names() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    let mut names: Vec<Vec<u8>> = (0..60).map(|i| format!("{i:0>200}").into_bytes()).collect();
+    names.push(alloc::vec![b'z'; 255]);
+    for name in &names {
+        files.create(root, name, Kind::File, 0o600).unwrap();
+    }
+    let listed = files.list(root).unwrap();
+    assert!(listed.iter().map(|e| &e.name).eq(&names));
+    let long = [b'x'; 3800];
+    files.create_link(root, b"link", &long).unwrap();
+    let link = files.lookup(root, b"link").unwrap();
+    assert_eq!(files.read_link(link).unwrap(), long);
+    let longest = files.create_link(root, b"longer", &[b'x'; 4095]);
+    assert_eq!(longest, Err(HostError::BadName));
+    let (all, free) = files.space();
+    assert!(free > 1 << 20 && free < all);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Op {
+    Create(u8, u8, bool),
+    Link(u8, u8, u16),
+    AddName(u8, u8, u8),
+    Remove(u8, u8),
+    Rename(u8, u8, u8, u8),
+    Write(u8, u16, u16),
+    Append(u8, u16),
+    Size(u8, u16),
+    Permissions(u8, u16),
+    Modified(u8, u32),
+    Hold(u8),
+    Release(u8),
+    Sync,
+    Shell,
+}
+
+fn arb_op() -> impl Strategy<Value = Op> {
+    let b = any::<u8>;
+    prop_oneof![
+        4 => (b(), b(), any::<bool>()).prop_map(|(d, n, f)| Op::Create(d, n, f)),
+        1 => (b(), b(), 1..3000_u16).prop_map(|(d, n, l)| Op::Link(d, n, l)),
+        1 => (b(), b(), b()).prop_map(|(f, d, n)| Op::AddName(f, d, n)),
+        3 => (b(), b()).prop_map(|(d, n)| Op::Remove(d, n)),
+        3 => (b(), b(), b(), b()).prop_map(|(d, n, e, m)| Op::Rename(d, n, e, m)),
+        2 => (b(), 0..20_000_u16, 1..20_000_u16).prop_map(|(f, at, l)| Op::Write(f, at, l)),
+        1 => (b(), 1..9000_u16).prop_map(|(f, l)| Op::Append(f, l)),
+        1 => (b(), any::<u16>()).prop_map(|(f, l)| Op::Size(f, l)),
+        1 => (b(), 0..0o10000_u16).prop_map(|(f, p)| Op::Permissions(f, p)),
+        1 => (b(), any::<u32>()).prop_map(|(f, t)| Op::Modified(f, t)),
+        3 => b().prop_map(Op::Hold),
+        2 => b().prop_map(Op::Release),
+        1 => Just(Op::Sync),
+        1 => Just(Op::Shell),
+    ]
+}
+
+/// The same files in both, by their numbers there.
+#[derive(Default)]
+struct Pairs {
+    all: Vec<(Node, Node, Kind)>,
+    held: Vec<(Node, Node)>,
+}
+
+impl Pairs {
+    /// Everything that has a name.
+    fn find(&mut self, ram: &mut Tree, disk: &mut Disk<Client>) {
+        self.all.clear();
+        let mut folders = alloc::vec![(ram.root(), disk.root())];
+        while let Some((a, b)) = folders.pop() {
+            self.all.push((a, b, Kind::Folder));
+            let mut listed = disk.list(b).unwrap();
+            listed.sort_by(|x, y| x.name.cmp(&y.name));
+            let expected = ram.list(a).unwrap();
+            let names = |list: &[toren_linux::Entry]| -> Vec<_> {
+                list.iter().map(|e| (e.name.clone(), e.kind)).collect()
+            };
+            assert_eq!(names(&listed), names(&expected));
+            for (x, y) in expected.iter().zip(&listed) {
+                assert_eq!(disk.lookup(b, &y.name), Ok(y.node));
+                same(ram, disk, x.node, y.node);
+                if x.kind == Kind::Folder {
+                    folders.push((x.node, y.node));
+                } else {
+                    self.all.push((x.node, y.node, x.kind));
+                }
+            }
+        }
+        for (a, b) in &self.held {
+            same(ram, disk, *a, *b);
+        }
+    }
+
+    fn pick(&self, n: u8, kind: Kind) -> Option<(Node, Node)> {
+        let of_kind: Vec<_> = self.all.iter().filter(|p| p.2 == kind).collect();
+        let (a, b, _) = of_kind.get(usize::from(n) % of_kind.len().max(1))?;
+        Some((*a, *b))
+    }
+}
+
+fn same(ram: &mut Tree, disk: &mut Disk<Client>, a: Node, b: Node) {
+    let (x, y) = (ram.metadata(a).unwrap(), disk.metadata(b).unwrap());
+    assert_eq!((x.kind, x.size, x.links), (y.kind, y.size, y.links));
+    assert_eq!(x.permissions, y.permissions);
+    match x.kind {
+        Kind::File => {
+            let mut bufs = [(); 2].map(|()| alloc::vec![0; x.size as usize + 1]);
+            assert_eq!(ram.read_file(a, 0, &mut bufs[0]), Ok(x.size as usize));
+            assert_eq!(disk.read_file(b, 0, &mut bufs[1]), Ok(x.size as usize));
+            assert!(bufs[0] == bufs[1]);
+        }
+        Kind::Link => assert_eq!(ram.read_link(a), disk.read_link(b)),
+        _ => {}
+    }
+}
+
+fn apply(op: Op, ram: &mut Tree, disk: &mut Disk<Client>, pairs: &mut Pairs, shared: &Shared) {
+    let name = |n: u8| [b'a' + n % 4];
+    let folder = |n| pairs.pick(n, Kind::Folder).unwrap();
+    let data = |len: u16| -> Vec<u8> { (0..len).map(|i| (i % 251) as u8 + 1).collect() };
+    match op {
+        Op::Create(d, n, file) => {
+            let (a, b) = folder(d);
+            if ram.lookup(a, &name(n)).is_ok() {
+                let kind = Kind::File;
+                assert_eq!(disk.create(b, &name(n), kind, 0), Err(HostError::Exists));
+                return;
+            }
+            let kind = if file { Kind::File } else { Kind::Folder };
+            ram.create(a, &name(n), kind, 0o640).unwrap();
+            disk.create(b, &name(n), kind, 0o640).unwrap();
+        }
+        Op::Link(d, n, len) => {
+            let (a, b) = folder(d);
+            if ram.lookup(a, &name(n)).is_err() {
+                ram.create_link(a, &name(n), &data(len)).unwrap();
+                disk.create_link(b, &name(n), &data(len)).unwrap();
+            }
+        }
+        Op::AddName(f, d, n) => {
+            let (a, b) = folder(d);
+            let Some(file) = pairs.pick(f, Kind::File) else {
+                return;
+            };
+            if ram.lookup(a, &name(n)).is_err() {
+                ram.add_name(file.0, a, &name(n)).unwrap();
+                disk.add_name(file.1, b, &name(n)).unwrap();
+            }
+        }
+        Op::Remove(d, n) => {
+            let (a, b) = folder(d);
+            assert_eq!(ram.remove(a, &name(n)), disk.remove(b, &name(n)));
+        }
+        Op::Rename(d, n, e, m) => {
+            let ((a, b), (c, d)) = (folder(d), folder(e));
+            let Ok(source) = ram.lookup(a, &name(n)) else {
+                return;
+            };
+            // What the library sees to before it asks: no folder goes into itself, only things of
+            // the same kind replace each other, and two names of one file stay.
+            if ram.metadata(source).unwrap().kind == Kind::Folder {
+                let mut below = std::collections::BTreeMap::new();
+                ram.contents(source, "", &mut below);
+                let mut inside = alloc::vec![source];
+                while let Some(at) = inside.pop() {
+                    if at == c {
+                        return;
+                    }
+                    let list = ram.list(at).unwrap().into_iter();
+                    inside.extend(list.filter(|e| e.kind == Kind::Folder).map(|e| e.node));
+                }
+            }
+            if let Ok(old) = ram.lookup(c, &name(m)) {
+                let kinds = [old, source].map(|n| ram.metadata(n).unwrap().kind == Kind::Folder);
+                if old == source || kinds[0] != kinds[1] {
+                    return;
+                }
+            }
+            let expected = ram.rename(a, &name(n), c, &name(m));
+            assert_eq!(disk.rename(b, &name(n), d, &name(m)), expected);
+        }
+        Op::Write(f, at, len) => {
+            if let Some((a, b)) = pairs.pick(f, Kind::File) {
+                let n = ram.write_file(a, at.into(), &data(len));
+                assert_eq!(disk.write_file(b, at.into(), &data(len)), n);
+            }
+        }
+        Op::Append(f, len) => {
+            if let Some((a, b)) = pairs.pick(f, Kind::File) {
+                let n = ram.append(a, &data(len));
+                assert_eq!(disk.append(b, &data(len)), n);
+            }
+        }
+        Op::Size(f, len) => {
+            if let Some((a, b)) = pairs.pick(f, Kind::File) {
+                ram.set_size(a, len.into()).unwrap();
+                disk.set_size(b, len.into()).unwrap();
+            }
+        }
+        Op::Permissions(f, bits) => {
+            if let Some((a, b)) = pairs.pick(f, Kind::File) {
+                ram.set_permissions(a, bits).unwrap();
+                disk.set_permissions(b, bits).unwrap();
+            }
+        }
+        Op::Modified(f, time) => {
+            if let Some((a, b)) = pairs.pick(f, Kind::File) {
+                ram.set_modified(a, time.into()).unwrap();
+                disk.set_modified(b, time.into()).unwrap();
+                assert_eq!(disk.metadata(b).unwrap().modified, u64::from(time));
+            }
+        }
+        Op::Hold(n) => {
+            let (a, b, _) = pairs.all[usize::from(n) % pairs.all.len()];
+            ram.hold(a);
+            disk.hold(b);
+            pairs.held.push((a, b));
+        }
+        Op::Release(n) => {
+            if !pairs.held.is_empty() {
+                let (a, b) = pairs.held.remove(usize::from(n) % pairs.held.len());
+                ram.release(a);
+                disk.release(b);
+            }
+        }
+        Op::Sync => disk.sync().unwrap(),
+        // Something else saves its own change in between.
+        Op::Shell => {
+            let (service, now) = &mut *shared.borrow_mut();
+            let mut out = [0; MAX_REPLY];
+            let request = [&0_u64.to_le_bytes()[..], &[2, 0], b"/xtext"].concat();
+            let answer = service.handle(Access::General, WRITE, &request, &mut out, *now);
+            assert_eq!(answer.0, WRITE);
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+    /// Files on TFS behave as the library's files in memory, against which real programs are compared
+    /// with Linux.
+    #[test]
+    fn the_same_as_in_memory(ops in prop::collection::vec(arb_op(), 1..60)) {
+        let shared = service();
+        let mut disk = open(&shared, 0);
+        let mut ram = Tree::new(|| 0);
+        let mut pairs = Pairs::default();
+        pairs.find(&mut ram, &mut disk);
+        for op in ops {
+            apply(op, &mut ram, &mut disk, &mut pairs, &shared);
+            pairs.find(&mut ram, &mut disk);
+        }
+        for (a, b) in core::mem::take(&mut pairs.held) {
+            ram.release(a);
+            disk.release(b);
+        }
+        // What is on the disk at the end is the same, with nothing left over.
+        shared.borrow_mut().0.close_tree(0);
+        let crashed = Rc::new(RefCell::new((after_crash(&shared), 5)));
+        prop_assert_eq!(unlinked(&mut crashed.borrow_mut().0), 0);
+        pairs.find(&mut ram, &mut open(&crashed, 0));
+    }
+}

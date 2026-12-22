@@ -2,13 +2,18 @@
 //! What the library needs from the system, with Toren's system calls.
 
 use super::heap::MAP_WRITE;
+use crate::files::{Disk, Service};
 use crate::pages::{Pages, State};
+use crate::protocol;
 use crate::text::Output;
 use alloc::vec::Vec;
 use core::ops::Range;
-use libtoren::{Deadline, Error, Notification, clock_get, debug_write, file_time_ns};
+use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE};
+use libtoren::{
+    Deadline, Endpoint, Error, Message, Notification, clock_get, debug_write, file_time_ns,
+};
 use linux_image::input::Input;
-use toren_linux::ram::{PipeTable, Tree};
+use toren_linux::ram::PipeTable;
 use toren_linux::{
     Children, Clock, ExtendedState, Host, HostError, Info, Processes, Protection, Registers,
     Source, Status, Stream, Target,
@@ -23,7 +28,7 @@ pub struct Toren {
     pages: Pages,
     /// The program's code, which the kernel mapped when it created the process.
     code: Vec<Range<u64>>,
-    files: Tree,
+    files: Disk<FileService>,
     pipes: PipeTable,
     alone: Alone,
     output: [Output; 2],
@@ -33,6 +38,31 @@ pub struct Toren {
     wake: Notification,
     /// When the library wants to look again ([`Host::interrupt_at`]).
     pub deadline: u64,
+}
+
+/// The endpoint for the program's folder. A disk can be slow, so there is no limit to the time; the user can
+/// end the program.
+pub struct FileService(pub Endpoint);
+
+impl Service for FileService {
+    fn call(
+        &mut self,
+        op: u32,
+        message: &mut [u8; MAX_MESSAGE - HEADER_SIZE],
+        len: usize,
+    ) -> Result<(u32, usize), HostError> {
+        let mut buf = [0; MAX_MESSAGE];
+        let size = protocol::encode(&mut buf, op, len).map_err(|_| HostError::Io)?;
+        buf[HEADER_SIZE..size].copy_from_slice(&message[..len]);
+        let mut request = Message::new(&mut buf).map_err(host_error)?;
+        request.set_len(size).map_err(host_error)?;
+        self.0
+            .call(&mut request, Deadline::Never)
+            .map_err(host_error)?;
+        let reply = protocol::decode(request.bytes()).map_err(|_| HostError::Io)?;
+        message[..reply.payload.len()].copy_from_slice(reply.payload);
+        Ok((reply.op, reply.payload.len()))
+    }
 }
 
 fn host_error(e: Error) -> HostError {
@@ -77,11 +107,16 @@ fn new_pages(range: Range<u64>, flags: u64) -> Result<(), HostError> {
 }
 
 impl Toren {
-    pub fn new(code: Vec<Range<u64>>, input: &'static Input, wake: Notification) -> Toren {
+    pub fn new(
+        code: Vec<Range<u64>>,
+        files: Disk<FileService>,
+        input: &'static Input,
+        wake: Notification,
+    ) -> Toren {
         Toren {
             pages: Pages::default(),
             code,
-            files: Tree::new(file_time_ns),
+            files,
             pipes: PipeTable::default(),
             alone: Alone,
             output: Default::default(),
@@ -109,11 +144,11 @@ impl Toren {
 }
 
 impl Host for Toren {
-    type Files = Tree;
+    type Files = Disk<FileService>;
     type Pipes = PipeTable;
     type Processes = Alone;
 
-    fn files(&mut self) -> &mut Tree {
+    fn files(&mut self) -> &mut Disk<FileService> {
         &mut self.files
     }
 

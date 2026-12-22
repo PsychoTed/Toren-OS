@@ -1270,7 +1270,8 @@ if grep -q '^linux-programs ' <<< "$selected"; then
     done <<< "linux-hello hello static
 linux-hello-pie hello pie
 linux-edges edges static
-linux-lines lines pie"
+linux-lines lines pie
+linux-disk disk static"
 fi
 
 echo "$selected" | awk '{print $5, $6}' | sort -u | while read -r v k; do make_iso "$v" "$k"; done

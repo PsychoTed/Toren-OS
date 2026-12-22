@@ -4,8 +4,9 @@
 //!
 //! The process starts from a bundle of `linux-runtime` and the program (`linux-image`), and gets the
 //! same bundle to read as the capability `program`, for the parts that are not code. It also gets a
-//! page in which this shell puts what the user types (`input`), and a notification that says when
-//! (`wake`). It gets nothing else.
+//! page in which this shell puts what the user types (`input`), a notification that says when
+//! (`wake`), and the folder [`FOLDER`], which is its `/` (`files`). It gets nothing else: no other file
+//! of the user's can be reached from there, also not through a symbolic link.
 //!
 //! The shell is the program's terminal: it shows what is typed, and hands over whole lines.
 
@@ -32,6 +33,8 @@ macro_rules! out {
 }
 
 const RUNTIME: &str = "linux-runtime";
+/// What Linux programs see as `/`.
+const FOLDER: &str = "/linux";
 /// Offsets in the mapping window, further apart than the largest memory object.
 const RUNTIME_AT: u64 = 0x10_0000_0000;
 const PROGRAM_AT: u64 = 0x11_0000_0000;
@@ -42,8 +45,8 @@ const INPUT_AT: u64 = 0x14_0000_0000;
 const FILE_TIME: u64 = 10_000_000_000;
 /// How soon to look again whether the program has read, when no more fits.
 const FULL_TIME: u64 = 50_000_000;
-/// The longest arguments for the runtime, as long as a line can be and three numbers.
-const ARGUMENTS: usize = LINE_MAX + 60;
+/// The longest arguments for the runtime, as long as a line can be and four numbers.
+const ARGUMENTS: usize = LINE_MAX + 80;
 
 enum Failed {
     Toren(Error),
@@ -148,6 +151,51 @@ impl Keyboard {
     }
 }
 
+/// Ask the file service. Returns what it answers with, if that is not an error.
+fn ask<'a>(
+    tfs: Handle,
+    buf: &'a mut [u8; MAX_MESSAGE],
+    op: u32,
+    parts: [&[u8]; 2],
+) -> Result<(&'a [u8], Option<OwnedHandle>), Failed> {
+    let len = parts[0].len() + parts[1].len();
+    let size = protocol::encode(buf, op, len).map_err(|_| Error::InvalidArgument)?;
+    let request = buf[HEADER_SIZE..size].split_at_mut(parts[0].len());
+    request.0.copy_from_slice(parts[0]);
+    request.1.copy_from_slice(parts[1]);
+    let mut message = Message::new(buf)?;
+    message.set_len(size)?;
+    let deadline = clock_get()?.saturating_add(FILE_TIME);
+    Endpoint(tfs).call(&mut message, Deadline::At(deadline))?;
+    let mut capability = None;
+    for handle in message.caps() {
+        capability = Some(OwnedHandle::from_received(handle));
+    }
+    let len = message.bytes().len();
+    let reply = protocol::decode(&buf[..len]).map_err(|_| Error::InvalidArgument)?;
+    if reply.op != op {
+        let code = reply.payload.first_chunk().map(|c| u32::from_le_bytes(*c));
+        return Err(Failed::File(code.unwrap_or(protocol::ERR_INTERNAL)));
+    }
+    Ok((reply.payload, capability))
+}
+
+/// The folder for Linux programs, made if it is not there, and its object number. Its own function, as
+/// [`read_file`].
+#[inline(never)]
+fn open_folder(tfs: Handle) -> Result<(OwnedHandle, u64), Failed> {
+    let mut buf = [0; MAX_MESSAGE];
+    let path = [FOLDER.as_bytes(), &[]];
+    match ask(tfs, &mut buf, protocol::MKDIR, path) {
+        Ok(_) | Err(Failed::File(protocol::ERR_EXISTS)) => {}
+        Err(e) => return Err(e),
+    }
+    let (reply, folder) = ask(tfs, &mut buf, protocol::TREE, path)?;
+    let node = reply.first_chunk().ok_or(Error::InvalidArgument)?;
+    let folder = folder.ok_or(Error::InvalidArgument)?;
+    Ok((folder, u64::from_le_bytes(*node)))
+}
+
 /// Read a whole file from the file service into a new memory object. Its own function, so that the
 /// message is not on the stack while the program starts.
 #[inline(never)]
@@ -156,25 +204,10 @@ fn read_file(tfs: Handle, path: &str) -> Result<(OwnedHandle, u64), Failed> {
     let mut at = 0;
     loop {
         let mut buf = [0; MAX_MESSAGE];
-        let len = 8 + path.len();
-        let size = protocol::encode(&mut buf, protocol::READ, len);
-        let size = size.map_err(|_| Error::InvalidArgument)?;
-        let request = buf[HEADER_SIZE..size].split_at_mut(8);
-        request.0.copy_from_slice(&u64::to_le_bytes(at));
-        request.1.copy_from_slice(path.as_bytes());
-        let mut message = Message::new(&mut buf)?;
-        message.set_len(size)?;
-        let deadline = clock_get()?.saturating_add(FILE_TIME);
-        Endpoint(tfs).call(&mut message, Deadline::At(deadline))?;
-        let reply = protocol::decode(message.bytes()).map_err(|_| Error::InvalidArgument)?;
-        if reply.op != protocol::READ {
-            let code = reply.payload.first_chunk().map(|c| u32::from_le_bytes(*c));
-            return Err(Failed::File(code.unwrap_or(protocol::ERR_INTERNAL)));
-        }
-        let (size, data) = reply
-            .payload
-            .split_first_chunk()
-            .ok_or(Error::InvalidArgument)?;
+        let offset = u64::to_le_bytes(at);
+        let request = [&offset[..], path.as_bytes()];
+        let (reply, _) = ask(tfs, &mut buf, protocol::READ, request)?;
+        let (size, data) = reply.split_first_chunk().ok_or(Error::InvalidArgument)?;
         let size = u64::from_le_bytes(*size);
         if file.is_none() {
             let object = mem_create(size.div_ceil(PAGE).max(1))?;
@@ -380,8 +413,9 @@ impl Shell {
     ) -> Result<OwnedHandle, Failed> {
         let spawner = self.spawner.ok_or(Error::CapDenied)?;
         let (runtime, runtime_len) = launch::image(launcher, RUNTIME)?;
+        let tfs = self.tfs.ok_or(Error::CapDenied)?;
         let (program, len) = if name.starts_with('/') {
-            read_file(self.tfs.ok_or(Error::CapDenied)?, name)?
+            read_file(tfs, name)?
         } else {
             launch::image(launcher, name)?
         };
@@ -390,8 +424,12 @@ impl Shell {
             bytes: [0; ARGUMENTS],
             len: 0,
         };
+        let (folder, root) = open_folder(tfs)?;
+        // The program knows its own file by the path that it can see, if there is one.
+        let inside = name.strip_prefix(FOLDER);
+        let name = inside.filter(|n| n.starts_with('/')).unwrap_or(name);
         let (base, at) = (plan.program_base, plan.program_at);
-        write!(line, "{base:x} {at:x} {len:x} {name} {args}")
+        write!(line, "{base:x} {at:x} {len:x} {root:x} {name} {args}")
             .map_err(|_| Error::InvalidArgument)?;
         let line = core::str::from_utf8(&line.bytes[..line.len]).unwrap_or_default();
         let grant = |name, handle, rights| SpawnGrant {
@@ -405,6 +443,7 @@ impl Shell {
             grant("program", image.handle(), rights::READ | rights::MAP),
             grant("input", keyboard.object.handle(), shared),
             grant("wake", keyboard.wake.handle(), rights::RECEIVE),
+            grant("files", folder.handle(), rights::SEND),
         ];
         let image = image.handle();
         Ok(process_spawn_as(

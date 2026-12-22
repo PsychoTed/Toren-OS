@@ -11,5 +11,10 @@ tfs = { path = "../../tfs", default-features = false }
 # Wipes the unlock request buffer (it held a password or the recovery key).
 zeroize = { version = "1.8", default-features = false }
 
+[dev-dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+# The client of the file trees (`../linux-runtime/src/files.rs`) is tested against the service.
+toren-linux = { path = "../../linux" }
+
 [target.'cfg(target_os = "none")'.dependencies]
 linked_list_allocator = { version = "0.10", default-features = false }

@@ -21,6 +21,9 @@
 //! the path ops of `tfs` plus `GRANT`, which records a grant on one file or folder and answers
 //! with a send capability on the same endpoint carrying a new badge. Calls through such a
 //! capability reach only that object ([`service::objects`]).
+//!
+//! `TREE` on `tfs` makes one more endpoint per client, for one folder with everything in it
+//! ([`service::trees`]). The server learns from the endpoint when the client is gone.
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
 
@@ -51,6 +54,11 @@ mod service;
 #[cfg(target_os = "none")]
 mod heap;
 
+/// The client of the file trees, for the tests.
+#[cfg(all(test, not(target_os = "none")))]
+#[path = "../../linux-runtime/src/files.rs"]
+mod files;
+
 #[cfg(all(test, not(target_os = "none")))]
 mod peak;
 
@@ -60,15 +68,18 @@ mod target {
     use crate::block::BlockClient;
     use crate::protocol::{self, ERR_MALFORMED, FAILURE};
     use crate::service::{
-        DiskKind, POOL_BLOCKS, Service, classify, objects::Answer, parse_unlock, sealed,
+        DiskKind, POOL_BLOCKS, Service, classify,
+        objects::Answer,
+        parse_unlock, sealed,
+        trees::{MAX_TREES, SAVE_AFTER_NS},
         unlock_code, unlock_limits,
     };
     use alloc::boxed::Box;
     use core::cell::UnsafeCell;
     use core::sync::atomic::{AtomicU32, Ordering};
     use libtoren::{
-        Deadline, Endpoint, Error, Handle, Message, Notification, RandomQuality, debug_write, exit,
-        file_time_ns, random_fill,
+        Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, RandomQuality,
+        clock_get, debug_write, exit, file_time_ns, random_fill,
         startup::Startup,
         wire::{HEADER_SIZE, MAX_MESSAGE},
     };
@@ -88,6 +99,9 @@ mod target {
     /// The `tfs-powerbox` thread's stack.
     const POWERBOX_STACK_BASE: u64 = UNLOCK_STACK_BASE + STACK_SIZE + 0x1000;
 
+    /// The stack of the thread for the trees.
+    const TREES_STACK_BASE: u64 = POWERBOX_STACK_BASE + STACK_SIZE + 0x1000;
+
     /// Handles set by `run` before the serving threads exist: `tfs`, `block` and
     /// `tfs-settings` (0: none), and the lock (a notification, see [`with_service`]).
     static TFS: AtomicU32 = AtomicU32::new(0);
@@ -98,6 +112,9 @@ mod target {
     static UNLOCK: AtomicU32 = AtomicU32::new(0);
     /// The `tfs-powerbox` endpoint (0: none).
     static POWERBOX: AtomicU32 = AtomicU32::new(0);
+    /// Raised for the trees' thread: bit `i` when tree `i` has a request or lost its client (0: there is
+    /// no such thread).
+    static TREES: AtomicU32 = AtomicU32::new(0);
     /// Argon2id memory this program may use, in KiB (`argon2-kib=` argument; 0: none).
     static ARGON2_KIB: AtomicU32 = AtomicU32::new(0);
 
@@ -108,6 +125,8 @@ mod target {
         service: Option<Service<Device>>,
         /// The disk of a locked encrypted pool, waiting for `UNLOCK`.
         locked: Option<Device>,
+        /// What the trees are served on, by number.
+        trees: [Option<OwnedHandle>; MAX_TREES],
     }
     struct Shared(UnsafeCell<Pool>);
     // SAFETY: every access holds the lock (`with_pool`), which only one thread can hold.
@@ -115,6 +134,7 @@ mod target {
     static POOL: Shared = Shared(UnsafeCell::new(Pool {
         service: None,
         locked: None,
+        trees: [const { None }; MAX_TREES],
     }));
 
     /// The lock bit in [`LOCK`]: set while the lock is free.
@@ -262,10 +282,16 @@ mod target {
         "and rsp, -16",
         "call {powerbox}",
         "ud2",
+        ".global tfs_trees_start",
+        "tfs_trees_start:",
+        "and rsp, -16",
+        "call {trees}",
+        "ud2",
         main = sym serve_main,
         settings = sym settings_main,
         unlock = sym unlock_main,
         powerbox = sym powerbox_main,
+        trees = sym trees_main,
     );
     unsafe extern "C" {
         #[link_name = "tfs_serve_start"]
@@ -276,6 +302,8 @@ mod target {
         fn unlock_start();
         #[link_name = "tfs_powerbox_start"]
         fn powerbox_start();
+        #[link_name = "tfs_trees_start"]
+        fn trees_start();
     }
 
     /// The `tfs` thread: open the pool, start the `tfs-settings` thread if there is that
@@ -287,10 +315,12 @@ mod target {
                 Some(Opened::Service(service)) => Pool {
                     service: Some(*service),
                     locked: None,
+                    trees: Default::default(),
                 },
                 Some(Opened::Locked(device)) => Pool {
                     service: None,
                     locked: Some(device),
+                    trees: Default::default(),
                 },
                 None => {
                     let _ = debug_write("tfs-server: FAIL could not create the RAM pool\n");
@@ -336,6 +366,10 @@ mod target {
                     // Apps cannot open files; everything else keeps working.
                     let _ = debug_write("tfs-server: WARNING no thread for the powerbox\n");
                 }
+            }
+            if start_trees().is_err() {
+                // Linux programs cannot start; everything else keeps working.
+                let _ = debug_write("tfs-server: WARNING no thread for file trees\n");
             }
             serve(Endpoint(endpoint), Access::General, block)
         });
@@ -460,6 +494,162 @@ mod target {
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    fn start_trees() -> Result<(), Error> {
+        let wake = Notification::create()?;
+        // SAFETY: the range is reserved for this stack and owned by the new thread.
+        unsafe {
+            TREES.store(wake.handle().raw(), Ordering::Release);
+            let started = start_thread(
+                libtoren::window(TREES_STACK_BASE),
+                trees_start as *const () as u64,
+            );
+            if started.is_err() {
+                TREES.store(0, Ordering::Release);
+            }
+            started?;
+        }
+        // Kept for the process's life.
+        core::mem::forget(wake);
+        Ok(())
+    }
+
+    /// `TREE`: a new endpoint for the folder, and the capability to send there.
+    fn open_tree(path: &[u8], out: &mut [u8]) -> Result<(usize, Option<OwnedHandle>), Error> {
+        let Ok(wake) = Handle::from_raw(TREES.load(Ordering::Acquire)) else {
+            return Ok((failure(out, protocol::ERR_INTERNAL).1, None));
+        };
+        let root = Endpoint::create()?;
+        let receiver = root.handle().derive(libtoren::rights::RECEIVE, 0)?;
+        let sender = root
+            .handle()
+            .derive(libtoren::rights::SEND, libtoren::flags::TRANSFERABLE)?;
+        // Only the client can send now, so the endpoint tells when it is gone.
+        drop(root);
+        with_pool(|pool| {
+            let refuse = |out: &mut [u8], code| Ok((failure(out, code).1, None));
+            let Some(service) = &mut pool.service else {
+                let locked = pool.locked.is_some();
+                let code = if locked {
+                    protocol::ERR_LOCKED
+                } else {
+                    protocol::ERR_INTERNAL
+                };
+                return refuse(out, code);
+            };
+            let Some(id) = pool.trees.iter().position(Option::is_none) else {
+                return refuse(out, protocol::ERR_GRANTS_FULL);
+            };
+            let Some(answer) = out.first_chunk_mut() else {
+                return Err(Error::InvalidArgument);
+            };
+            let node = match service.open_tree(id, path, file_time_ns()) {
+                Ok(node) => node,
+                Err(code) => return refuse(out, code),
+            };
+            if let Err(e) = Endpoint(receiver.handle()).bind(Some((Notification(wake), 1 << id))) {
+                service.close_tree(id);
+                return Err(e);
+            }
+            pool.trees[id] = Some(receiver);
+            *answer = node.to_le_bytes();
+            Ok((8, Some(sender)))
+        })?
+    }
+
+    /// The trees' thread.
+    extern "C" fn trees_main(_: u64) -> ! {
+        let served = Handle::from_raw(TREES.load(Ordering::Acquire))
+            .and_then(|wake| serve_trees(Notification(wake)));
+        if served.is_err() {
+            let _ = debug_write("tfs-server: FAIL file trees\n");
+        }
+        // Ordinary clients keep their service.
+        libtoren::thread_exit()
+    }
+
+    /// Serve every tree, and save their changes when they have waited long enough.
+    fn serve_trees(wake: Notification) -> Result<(), Error> {
+        let mut request = [0; MAX_MESSAGE];
+        let mut reply = [0; MAX_MESSAGE];
+        let mut save_at = None;
+        loop {
+            let deadline = save_at.map_or(Deadline::Never, Deadline::At);
+            let ready = match wake.wait(deadline) {
+                Ok(bits) => bits,
+                Err(Error::TimedOut) => 0,
+                Err(e) => return Err(e),
+            };
+            for id in (0..MAX_TREES).filter(|id| ready & (1 << id) != 0) {
+                serve_tree(id, &mut request, &mut reply)?;
+            }
+            let now = clock_get()?;
+            let waiting = with_pool(|pool| {
+                let service = pool.service.as_mut()?;
+                if save_at.is_some_and(|at| now >= at) {
+                    // The clients are told in their next request if this fails.
+                    let _ = service.save();
+                }
+                service.is_waiting().then_some(())
+            })?;
+            save_at = match (waiting, save_at) {
+                (None, _) => None,
+                (Some(()), Some(at)) if now < at => Some(at),
+                (Some(()), _) => Some(now.saturating_add(SAVE_AFTER_NS)),
+            };
+        }
+    }
+
+    /// Answer what waits on tree `id`, but let the others have their turn too.
+    fn serve_tree(id: usize, request: &mut [u8], reply: &mut [u8]) -> Result<(), Error> {
+        const TURN: usize = 64;
+        let endpoint = with_pool(|pool| pool.trees[id].as_ref().map(OwnedHandle::handle))?;
+        let Some(endpoint) = endpoint else {
+            return Ok(());
+        };
+        for _ in 0..TURN {
+            let mut message = Message::new(request)?;
+            let mut token = match Endpoint(endpoint).recv(&mut message, Deadline::Now) {
+                Ok(token) => token,
+                Err(Error::WouldBlock) => return Ok(()),
+                Err(Error::PeerDead) => {
+                    return with_pool(|pool| {
+                        pool.trees[id] = None;
+                        if let Some(service) = &mut pool.service {
+                            service.close_tree(id);
+                        }
+                    });
+                }
+                Err(e) => return Err(e),
+            };
+            let mut has_caps = false;
+            for handle in message.caps() {
+                has_caps = true;
+                let _ = handle.close();
+            }
+            let capacity = token.capacity().max(HEADER_SIZE);
+            let out = &mut reply[HEADER_SIZE..capacity];
+            let (op, len) = match protocol::decode(message.bytes()) {
+                Ok(p) if !has_caps => with_pool(|pool| match &mut pool.service {
+                    Some(service) => service.handle_tree(id, p.op, p.payload, out, file_time_ns()),
+                    None => failure(out, protocol::ERR_INTERNAL),
+                })?,
+                _ => failure(out, ERR_MALFORMED),
+            };
+            let mut answer = Message::new(reply)?;
+            if HEADER_SIZE + len <= token.capacity() {
+                let size = protocol::encode(answer.buffer_mut(), op, len)
+                    .map_err(|_| Error::InvalidArgument)?;
+                answer.set_len(size)?;
+            }
+            match token.reply(answer) {
+                Ok(()) | Err(Error::PeerDead) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        // Look at this one again: the kernel raises the bit only for what comes from now on.
+        Notification(Handle::from_raw(TREES.load(Ordering::Acquire))?).signal(1 << id)
     }
 
     /// Remove the grant `badge` whose capability never reached anyone.
@@ -771,7 +961,18 @@ mod target {
             }
             let capacity = token.capacity().max(HEADER_SIZE);
             let out = &mut reply[HEADER_SIZE..capacity];
+            let mut tree = None;
             let (op, len) = match protocol::decode(message.bytes()) {
+                Ok(p) if !has_caps && p.op == protocol::TREE && access == Access::General => {
+                    match open_tree(p.payload, out) {
+                        Ok((len, Some(sender))) => {
+                            tree = Some(sender);
+                            (p.op, len)
+                        }
+                        Ok((len, None)) => (FAILURE, len),
+                        Err(_) => failure(out, protocol::ERR_INTERNAL),
+                    }
+                }
                 Ok(p) if !has_caps && p.op == protocol::DISKS => {
                     match access::check(access, p.op, &[]) {
                         Ok(()) => disks(block, p.payload, out),
@@ -790,6 +991,10 @@ mod target {
                 let size = protocol::encode(answer.buffer_mut(), op, len)
                     .map_err(|_| Error::InvalidArgument)?;
                 answer.set_len(size)?;
+            }
+            // If the caller does not get it, it closes here, and with it the tree.
+            if let Some(sender) = &tree {
+                answer.push_cap(sender.handle())?;
             }
             match token.reply(answer) {
                 Ok(()) | Err(Error::PeerDead) => {}

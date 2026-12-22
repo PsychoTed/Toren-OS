@@ -5,14 +5,16 @@
 
 Every program is started here on the host too, and its lines must come out the same on Toren, in
 one piece. One program is first copied to Toren's file service, from partition 2 of a disk, and started
-from there, and one reads what is typed to it. The monitor gets the keys. Exit status 0 if all programs agreed; QEMU is stopped at the
-end in either case.
+from there, one leaves files that its next run and the shell must find, and one reads what is typed
+to it. The monitor gets the keys. Exit status 0 if all programs agreed; QEMU is stopped at the end in
+either case.
 """
 import os
 import re
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -23,7 +25,12 @@ RUNS = [
     ("linux-hello-pie", [], 30, ""),
     ("linux-edges", [], 60, "linux: system call 5000 is not supported\n"),
     ("/hello", ["from", "disk"], 30, ""),
+    # Each run finds what the one before left.
+    ("linux-disk", ["save"], 60, ""),
+    ("linux-disk", ["show"], 60, ""),
 ]
+# What the shell says of the same files.
+SHELL = ("cat /linux/box/twin", b"first\nsecond\nthird, after the move\n")
 # Typed to `linux-lines`, one line after the answer to the one before. `<` is Backspace.
 TYPED = ["one twx<o", "three", "end"]
 PROMPT = b"toren:/>"
@@ -55,6 +62,9 @@ def main():
         size = len(text(log))
         time.sleep(2)
     failed = 0
+    # Where the programs run on the host. Toren gives them a folder too.
+    folder = Path(tempfile.mkdtemp())
+    folder.chmod(0o777)
     with socket.socket(socket.AF_UNIX) as connection:
         connection.settimeout(3)
         connection.connect(monitor)
@@ -71,7 +81,8 @@ def main():
 
             def on_linux(name, arguments, typed=b""):
                 return subprocess.run(
-                    [name, *arguments], executable=programs / name.replace("/", "linux-"), env={},
+                    [name, *arguments], executable=(programs / name.replace("/", "linux-")).resolve(),
+                    env={}, cwd=folder,
                     input=typed, stdout=subprocess.PIPE, timeout=30, check=False,
                     # Programs on Toren are never root.
                     user="nobody" if os.geteuid() == 0 else None)
@@ -93,6 +104,16 @@ def main():
                 else:
                     failed += 1
                     print(f"{line}: differs\n--- Linux\n{expected.decode(errors='replace')}\n--- Toren\n{output.decode(errors='replace')}")
+
+            line, expected = SHELL
+            start = len(text(log))
+            type_line(line)
+            output = wait_for(log, start, 30)
+            if output == line.encode() + b"\n" + expected:
+                print(f"{line}: what the program saved")
+            else:
+                failed += 1
+                print(f"{line}: differs\n--- Toren\n{output.decode(errors='replace')}")
 
             corrected = [re.sub(".<", "", line) for line in TYPED]
             native = on_linux("linux-lines", [], "".join(line + "\n" for line in corrected).encode())

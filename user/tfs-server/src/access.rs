@@ -31,9 +31,18 @@ pub const SETTINGS_ROOTS: &[&[u8]] = &[b"/system/settings", b"/user/settings"];
 /// that volume exists it is a directory of the one volume.
 pub const POWERBOX_ROOT: &[u8] = b"/config/powerbox";
 
+/// Files that a tree client (`service/trees.rs`) has open but whose last name is gone. Only the
+/// server itself uses this directory, and empties it when it mounts the volume.
+pub const UNLINKED_ROOT: &[u8] = b"/config/unlinked";
+
 /// Every protected directory, for checks that only ask "protected or not" (`OPEN`, `CREATE`
 /// and `GRANT` below a folder never reach any of them).
-pub const PROTECTED_ROOTS: &[&[u8]] = &[b"/system/settings", b"/user/settings", POWERBOX_ROOT];
+pub const PROTECTED_ROOTS: &[&[u8]] = &[
+    b"/system/settings",
+    b"/user/settings",
+    POWERBOX_ROOT,
+    UNLINKED_ROOT,
+];
 
 /// What the endpoint a request came through may do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +64,8 @@ enum Place {
     Inside,
     /// The powerbox's private directory or anything under it.
     Private,
+    /// [`UNLINKED_ROOT`] or anything under it.
+    Hidden,
     /// A directory above a protected directory (`/system`, `/user`, `/config`).
     Above,
     /// Anything else.
@@ -98,12 +109,17 @@ fn place(path: &[u8]) -> Option<Place> {
         }
         above |= root.starts_with(path);
     }
-    let (root, root_len) = parts(POWERBOX_ROOT)?;
-    let root = &root[..root_len];
-    if path.starts_with(root) {
-        return Some(Place::Private);
+    for (root, inside) in [
+        (POWERBOX_ROOT, Place::Private),
+        (UNLINKED_ROOT, Place::Hidden),
+    ] {
+        let (root, root_len) = parts(root)?;
+        let root = &root[..root_len];
+        if path.starts_with(root) {
+            return Some(inside);
+        }
+        above |= root.starts_with(path);
     }
-    above |= root.starts_with(path);
     Some(if above { Place::Above } else { Place::Outside })
 }
 
@@ -114,6 +130,7 @@ pub fn check(access: Access, op: u32, paths: &[&[u8]]) -> Result<(), u32> {
     for path in paths {
         let place = place(path).ok_or(ERR_DENIED)?;
         allowed &= match (access, place) {
+            (_, Place::Hidden) => false,
             // Ordinary clients may look at, create and remove the directories above (TFS
             // removes only empty directories, so never one that holds settings), but not
             // create a file in their place or move them: that would block or move the
@@ -136,9 +153,43 @@ pub fn check(access: Access, op: u32, paths: &[&[u8]]) -> Result<(), u32> {
     if allowed { Ok(()) } else { Err(ERR_DENIED) }
 }
 
+/// May the folder `path` be somebody's whole tree (`TREE`)? Only if no protected directory is in
+/// it or above it, or could get there: none of them, nor a directory above them, can be moved.
+pub fn check_tree(path: &[u8]) -> Result<(), u32> {
+    let (_, len) = parts(path).ok_or(ERR_DENIED)?;
+    match place(path) {
+        Some(Place::Outside) if len > 0 => Ok(()),
+        _ => Err(ERR_DENIED),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trees_never_hold_a_protected_directory() {
+        for path in [&b"/linux"[..], b"/user/linux", b"/config/other/"] {
+            assert_eq!(check_tree(path), Ok(()));
+        }
+        for path in [
+            &b"/"[..],
+            b"/linux/..",
+            b"/config",
+            b"/user/",
+            b"/x/../system",
+            b"/user/settings",
+            b"/user/settings/themes",
+            b"/config/powerbox",
+            b"/config/unlinked",
+            b"/config/unlinked/7",
+        ] {
+            assert_eq!(check_tree(path), Err(ERR_DENIED), "{path:?}");
+        }
+        for access in [Access::General, Access::Settings, Access::Powerbox] {
+            assert!(!ok(access, READ, &[b"/config/unlinked/7"]));
+        }
+    }
 
     fn ok(access: Access, op: u32, paths: &[&[u8]]) -> bool {
         check(access, op, paths).is_ok()
