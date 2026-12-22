@@ -51,4 +51,16 @@ impl FileAccess for Granted {
     fn replace(&self, bytes: &[u8]) -> Result<(), FileError> {
         self.0.replace(bytes).map_err(error)
     }
+
+    fn share(&self) -> Option<u32> {
+        let handle = self
+            .0
+            .handle()
+            .derive(libtoren::rights::SEND, libtoren::flags::TRANSFERABLE);
+        let handle = handle.ok()?;
+        let raw = handle.handle().raw();
+        // The caller owns it now.
+        core::mem::forget(handle);
+        Some(raw)
+    }
 }

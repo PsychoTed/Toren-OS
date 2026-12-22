@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! One theme import: read the picked file, let the isolated reader parse it,
-//! save the checked values as a new theme. Never activates a theme.
+//! save the checked values as a new theme. Lists the saved themes and puts one
+//! on trial. Never keeps a look: only the user does, on the desktop's panel.
 #![no_std]
 
 use libtoren::{Deadline, Handle, clock_get};
 use theme_reader::{ImportFailed, Rejection};
 use toren_fs::{FileError, FileHandle};
-use toren_settings::{Client, ThemeResult, import::Outcome};
+use toren_settings::{
+    Client, ThemeOp, ThemeResult,
+    import::{Installed, Look, Outcome, Trial},
+};
 
 /// How long the file may take to arrive. The reader has its own two seconds.
 const READ_NS: u64 = 4_000_000_000;
+/// For the settings service, whatever it is asked.
 const SAVE_NS: u64 = 9_000_000_000;
 
 /// The rights the worker imports with. Nothing here can change a setting,
@@ -52,10 +57,9 @@ pub unsafe fn import(
         Err(ImportFailed::Rejected(reason)) => return Outcome::Rejected(reason),
         Err(_) => return Outcome::Failed,
     };
-    let Ok(now) = clock_get() else {
+    let Some(deadline) = deadline() else {
         return Outcome::Failed;
     };
-    let deadline = Deadline::At(now.saturating_add(SAVE_NS).min(u64::MAX - 1));
     match rights.settings.import_theme(id, &candidate, deadline) {
         Ok(report) => match report.result {
             ThemeResult::Ok => Outcome::Saved(id),
@@ -64,5 +68,56 @@ pub unsafe fn import(
             _ => Outcome::Failed,
         },
         Err(_) => Outcome::Failed,
+    }
+}
+
+fn deadline() -> Option<Deadline> {
+    let now = clock_get().ok()?;
+    Some(Deadline::At(now.saturating_add(SAVE_NS).min(u64::MAX - 1)))
+}
+
+/// The saved themes, `None` if the settings service does not answer.
+pub fn installed(settings: Client) -> Option<Installed> {
+    let deadline = deadline()?;
+    let mut installed = Installed::default();
+    let mut slots = installed.iter_mut();
+    let mut start = 0;
+    loop {
+        let page = settings.theme_list(start, deadline).ok()?;
+        for id in page.ids.into_iter().flatten() {
+            // More than the limit can only come from an older version.
+            let Some(slot) = slots.next() else {
+                return Some(installed);
+            };
+            *slot = Some(id);
+        }
+        if page.next == 0 {
+            return Some(installed);
+        }
+        start = page.next;
+    }
+}
+
+/// Show `look` for `TRIAL_NS`.
+pub fn try_look(look: Look, settings: Client) -> Trial {
+    let Some(deadline) = deadline() else {
+        return Trial::Failed;
+    };
+    match look {
+        Look::Bundled(theme) => match settings.try_theme(theme, deadline) {
+            Ok(_) => Trial::Shown,
+            Err(_) => Trial::Failed,
+        },
+        Look::Saved(id) => match settings.theme_file(ThemeOp::Try, id, deadline) {
+            Ok(report) => match report.result {
+                ThemeResult::Ok => Trial::Shown,
+                ThemeResult::Missing => Trial::Missing,
+                ThemeResult::Invalid | ThemeResult::Contrast | ThemeResult::Reserved => {
+                    Trial::Unusable
+                }
+                _ => Trial::Failed,
+            },
+            Err(_) => Trial::Failed,
+        },
     }
 }
