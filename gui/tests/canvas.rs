@@ -78,7 +78,7 @@ impl App for Board {
         Task::None
     }
 
-    fn view(&self) -> Element<Msg> {
+    fn view(&self) -> Element<'_, Msg> {
         let mut board = canvas(3.0, 2.0)
             .name(Text::id(BOARD))
             .background(Role::Surface)
@@ -531,7 +531,7 @@ fn a_canvas_without_regions_or_handlers_is_not_focusable() {
         fn update(&mut self, _: ()) -> Task {
             Task::None
         }
-        fn view(&self) -> Element<()> {
+        fn view(&self) -> Element<'_, ()> {
             canvas(1.0, 1.0)
                 .fill_rect(0.0, 0.0, 1.0, 1.0, Role::Accent)
                 .into()
@@ -575,7 +575,7 @@ impl App for Overflow {
     fn update(&mut self, _: ()) -> Task {
         Task::None
     }
-    fn view(&self) -> Element<()> {
+    fn view(&self) -> Element<'_, ()> {
         let mut board = canvas(2.0, 2.0)
             .name(Text::data("Overflow")) // i18n: data (test)
             .fit(Fit::Stretch)

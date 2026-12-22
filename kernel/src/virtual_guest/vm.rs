@@ -253,6 +253,8 @@ pub struct Vm {
     // Dropped in this order: the CPU before the memory it refers to.
     cpu: UnsafeCell<Box<Cpu>>,
     memory: Memory,
+    /// The CPU is Intel's, and the guest knows.
+    intel: bool,
     stop: TryArc<Stop>,
     /// A thread is in `vm_run`, and `cpu` is its.
     busy: AtomicBool,
@@ -392,6 +394,22 @@ impl Vm {
         })
     }
 
+    /// Registers that every Intel CPU has. Linux reads the first before it can handle an exception, so
+    /// refusing it ends the guest. The answers never change, and a write must agree with them.
+    fn intel_register(&self, msr: u32) -> Option<u64> {
+        const MISC_ENABLE: u32 = 0x1a0;
+        const MICROCODE_REVISION: u32 = 0x8b;
+        if !self.intel {
+            return None;
+        }
+        match msr {
+            // Fast strings are on. Branch trace and event sampling do not exist.
+            MISC_ENABLE => Some(1 | 1 << 11 | 1 << 12),
+            MICROCODE_REVISION => Some(0),
+            _ => None,
+        }
+    }
+
     /// Enters the guest until something needs more than the kernel can do with interrupts disabled. It
     /// ends: a host interrupt that waits leaves the guest at once.
     fn turns(&self, cpu: &mut Cpu, answer: &mut Option<u64>) -> Result<Burst, X86VcpuError> {
@@ -424,17 +442,20 @@ impl Vm {
             let exit = match cpu.vcpu.run()? {
                 X86VmExit::MsrRead { addr } => {
                     let msr = addr.addr() as u32;
-                    match LocalApic::owns(msr).then(|| cpu.apic.read(msr)) {
-                        Some(Ok(value)) => cpu.vcpu.finish_msr_access(Some(value))?,
+                    let value = if LocalApic::owns(msr) { cpu.apic.read(msr).ok() } else { self.intel_register(msr) };
+                    match value {
+                        Some(value) => cpu.vcpu.finish_msr_access(Some(value))?,
                         _ => cpu.vcpu.refuse_msr_access(),
                     }
                     continue;
                 }
                 X86VmExit::MsrWrite { addr, value } => {
                     let msr = addr.addr() as u32;
-                    match LocalApic::owns(msr).then(|| cpu.apic.write(msr, value)) {
-                        Some(Ok(())) => cpu.vcpu.finish_msr_access(None)?,
-                        _ => cpu.vcpu.refuse_msr_access(),
+                    let done = if LocalApic::owns(msr) { cpu.apic.write(msr, value).is_ok() } else { self.intel_register(msr) == Some(value) };
+                    if done {
+                        cpu.vcpu.finish_msr_access(None)?;
+                    } else {
+                        cpu.vcpu.refuse_msr_access();
                     }
                     continue;
                 }
@@ -608,6 +629,7 @@ fn create(process: &crate::process::Process, description: &Description) -> Resul
     TryArc::new(Vm {
         cpu: UnsafeCell::new(cpu),
         memory,
+        intel: matches!(format, X86NestedPagingFormat::Ept),
         stop,
         busy: AtomicBool::new(false),
         requested: [const { AtomicU32::new(0) }; 8],

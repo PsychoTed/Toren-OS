@@ -5,6 +5,7 @@ mod ipc;
 pub mod startup;
 mod sys;
 pub mod sysinfo;
+pub mod vm;
 pub mod wire;
 
 pub use ipc::{Endpoint, Message, Notification, ReplyToken};

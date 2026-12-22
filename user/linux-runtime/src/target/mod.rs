@@ -131,7 +131,7 @@ extern "C" fn begin(startup: u64) -> ! {
         Ok(threads) => threads,
         Err(e) => fail(&format!("no notification ({e:?})")),
     };
-    let mut host = Toren::new(code, files, input, threads);
+    let mut host = Toren::new(code, files, input, startup.capability("console"), threads);
     let mut random = [0; 8];
     if host.random(&mut random).is_err() {
         fail("no random numbers");
@@ -153,7 +153,7 @@ extern "C" fn begin(startup: u64) -> ! {
         file,
         name: &name,
         args: &args,
-        env: &[b"PATH=/bin", b"HOME=/"],
+        env: &[b"PATH=/bin", b"HOME=/", b"TERM=ansi"],
         folder: b"/",
     };
     let (process, start) = match Process::load(&mut host, config, program) {

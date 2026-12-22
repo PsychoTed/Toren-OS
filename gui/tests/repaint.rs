@@ -62,7 +62,7 @@ impl App for Pieces {
         Some(())
     }
 
-    fn view(&self) -> Element<()> {
+    fn view(&self) -> Element<'_, ()> {
         // A small generator: every step draws from it anew.
         let mut seed = self.step / 2 * 7919 + 17;
         let mut next = move |range: u32| {

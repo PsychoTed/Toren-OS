@@ -152,7 +152,7 @@ fn tile(mut p: Panel, s: &Scanner, i: usize, x: f32, y: f32, d: f32) -> Panel {
     p
 }
 
-pub(super) fn draw(s: &Scanner) -> Element<Action> {
+pub(super) fn draw(s: &Scanner) -> Element<'_, Action> {
     let b = &s.board;
     let wide = b.width > b.height;
     let d = if wide { 28. } else { 504. / b.height as f32 };

@@ -41,6 +41,10 @@ mod disk_protocol;
 mod net_link;
 
 #[cfg(target_os = "none")]
+#[path = "../../net-device.rs"]
+mod net_device;
+
+#[cfg(target_os = "none")]
 #[path = "../../disk-serve.rs"]
 mod serve;
 
@@ -52,12 +56,12 @@ mod target {
         COMMAND_ENTRIES, Cursor, EVENT_ENTRIES, dma_room, scratchpad_chunk, scratchpad_count,
         slots_for_dma,
     };
-    use crate::net_link;
     use crate::pointer::Pointer;
     use crate::ports::{
         Action, CONNECTED, MAX_PORTS, PORT_POWER, PORT_POWER_CONTROL, PortState, Protocol,
         drain_status, power_write, protocols,
     };
+    use crate::{net_device, net_link};
     use core::fmt::{self, Write};
     use core::sync::atomic::{Ordering, fence};
     use endpoint0::Endpoint0;

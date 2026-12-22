@@ -345,7 +345,8 @@ endpoint per dialog, and `Host::window` runs a toolkit `App` on it. Its QEMU che
 - The loop polls every 16 ms while idle, like the terminal (a parked
   `WaitEvent` cannot be woken by the settings watcher). It wakes earlier
   for an app's timers (`App::timers`).
-- The mouse wheel reaches the backend but no widget uses it yet.
+- Only a `list` scrolls (wheel, scroll bar, keys), by whole rows. There is
+  no scrolling container for other widgets yet.
 - `canvas` brings tiny-skia into every app binary, used or not (about
   0.6 MB without LTO). Release builds use fat LTO with one codegen unit,
   which drops unused toolkit code: the calculator is 3.13 MB.

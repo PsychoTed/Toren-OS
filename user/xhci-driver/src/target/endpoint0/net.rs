@@ -8,7 +8,7 @@
 
 use super::super::{
     EventRegisters, LINK, NET_DMA_OFFSET, PAGE, Rings, RootPorts, SUCCESS, TOGGLE_CYCLE, TRB_SIZE,
-    clock_get, dma_write, dma_write_pair, net_link as nl, report,
+    dma_write, dma_write_pair, net_device, net_link as nl, report,
 };
 use super::{
     ActiveSlot, BulkEndpoint, Endpoint0, Function, IOC, NORMAL, SHORT_PACKET, storage::dma_pointer,
@@ -17,11 +17,7 @@ use crate::descriptor::{CONFIG_HEADER_SIZE, InterruptIn, MAX_CONFIG_SIZE, config
 use crate::ecm;
 use crate::layout::Cursor;
 use core::sync::atomic::{Ordering, fence};
-use libtoren::wire::{HEADER_SIZE, Packet, header};
-use libtoren::{
-    Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, flags, mem_create,
-    rights,
-};
+use libtoren::{Handle, Notification};
 
 /// TRBs per ring, the last one the Link TRB.
 const RING_ENTRIES: u64 = 16;
@@ -49,15 +45,6 @@ const _: () = assert!((nl::FRAME_MAX as u64) < BUFFER_BYTES);
 /// an object can be 48 MiB (docs/ABI.md).
 const MINE_VA: u64 = 0x3500_0000;
 const THEIRS_VA: u64 = 0x3800_0000;
-
-/// The longest a call may hold up the keyboard.
-const CALL_NS: u64 = 200_000_000;
-/// The pause after a failed attempt, doubled each time up to the second number.
-const RETRY_NS: u64 = 1_000_000_000;
-const RETRY_MAX_NS: u64 = 64_000_000_000;
-/// The service has taken no frame for this long although some wait: it was started again and
-/// does not know this link.
-const SILENCE_NS: u64 = 3_000_000_000;
 
 /// A configured adapter.
 pub(in crate::target) struct Adapter {
@@ -407,66 +394,28 @@ impl ActiveSlot {
         let Function::Net(adapter) = &mut self.function else {
             return Err("network transfer on another device");
         };
-        let mut attached = link.as_mut().and_then(|link| link.attached.as_mut());
-        let ring = attached.as_mut().map(|attached| &mut attached.ring);
+        let ring = link.as_mut().and_then(|link| link.0.ring());
         if adapter.complete(io, &self.endpoint, event, ring)?.is_err()
-            && let Some(attached) = attached
+            && let Some(link) = link
         {
-            attached.broken = true;
+            link.0.break_off();
         }
         Ok(())
     }
 }
 
-/// The connection to `net-service`.
-pub(in crate::target) struct Link {
-    service: Endpoint,
-    wake: Notification,
-    attached: Option<Attached>,
-    /// Slot and address of the adapter it was made for.
-    adapter: Option<(u32, [u8; 6])>,
-    retry: u64,
-    /// The pause after the last failed attempt, 0 when none has failed.
-    pause: u64,
-}
-
-struct Attached {
-    ring: nl::Ring,
-    bell: OwnedHandle,
-    carrier: Option<bool>,
-    broken: bool,
-    /// The service's counter while frames wait for it, and since when it stands still.
-    silence: Option<(u32, u64)>,
-    _mine: OwnedHandle,
-    _theirs: OwnedHandle,
-}
-
-impl Drop for Attached {
-    fn drop(&mut self) {
-        unmap();
-    }
-}
-
-fn unmap() {
-    // SAFETY: only the ring used these ranges, and it is gone or never existed. Pages that are
-    // not mapped are skipped.
-    unsafe {
-        let _ = libtoren::mem_unmap(libtoren::window(MINE_VA), nl::BYTES as u64);
-        let _ = libtoren::mem_unmap(libtoren::window(THEIRS_VA), nl::BYTES as u64);
-    }
-}
+/// The connection to `net-service`, for the first adapter found.
+pub(in crate::target) struct Link(net_device::Link);
 
 impl Link {
     /// `wake` is this driver's one notification.
     pub(in crate::target) fn new(service: Handle, wake: Notification) -> Self {
-        Self {
-            service: Endpoint(service),
+        Self(net_device::Link::new(
+            "xhci-driver",
+            service,
             wake,
-            attached: None,
-            adapter: None,
-            retry: 0,
-            pause: 0,
-        }
+            [MINE_VA, THEIRS_VA],
+        ))
     }
 
     /// Attach or detach as adapters come and go, and send what the service wants sent. Lowers
@@ -487,154 +436,15 @@ impl Link {
                 Function::Net(adapter) => Some((&slot.endpoint, adapter)),
                 _ => None,
             });
-        let key = found
-            .as_ref()
-            .map(|(endpoint, adapter)| (endpoint.slot, adapter.mac));
-        if key != self.adapter {
-            if self.attached.take().is_some() {
-                let _ = self.call(nl::DETACH, &[], None);
-            }
-            self.adapter = key;
-            self.retry = 0;
-            self.pause = 0;
-        }
-        let Some((endpoint, adapter)) = found else {
-            return;
-        };
-        if self.attached.is_none() {
-            if now < self.retry {
-                *end = (*end).min(self.retry);
-                return;
-            }
-            match self.attach(adapter) {
-                Ok(attached) => {
-                    self.attached = Some(attached);
-                    self.pause = 0;
-                }
-                Err(error) => {
-                    unmap();
-                    // One line, not one per try.
-                    if self.pause == 0 {
-                        report(format_args!(
-                            "xhci-driver: network service does not take the adapter: {error:?}\n"
-                        ));
-                    }
-                    self.pause = (self.pause * 2).clamp(RETRY_NS, RETRY_MAX_NS);
-                    self.retry = now.saturating_add(self.pause);
-                    *end = (*end).min(self.retry);
-                    return;
-                }
-            }
-        }
-        let Some(attached) = &mut self.attached else {
-            return;
-        };
-        if attached.carrier != Some(adapter.carrier) {
-            attached.carrier = Some(adapter.carrier);
-            attached.ring.set_carrier(adapter.carrier);
-        }
-        attached.broken |= adapter.transmit(io, endpoint, &mut attached.ring).is_err();
-        if attached.ring.take_signal() {
-            attached.broken |= Notification(attached.bell.handle())
-                .signal(nl::SIGNAL)
-                .is_err();
-        }
-        attached.silence = attached.ring.untaken().map(|taken| match attached.silence {
-            Some((before, since)) if before == taken => (taken, since),
-            _ => (taken, now),
+        let card = found.as_ref().map(|(endpoint, adapter)| net_device::Card {
+            number: endpoint.slot,
+            mac: adapter.mac,
+            mtu: adapter.mtu,
+            carrier: adapter.carrier,
         });
-        if let Some((_, since)) = attached.silence {
-            let limit = since.saturating_add(SILENCE_NS);
-            attached.broken |= now >= limit;
-            *end = (*end).min(limit);
-        }
-        if attached.broken {
-            report(format_args!(
-                "xhci-driver: network service lost, connecting again\n"
-            ));
-            self.attached = None;
-            self.retry = now;
-            *end = now;
-        }
-    }
-
-    fn attach(&self, adapter: &Adapter) -> Result<Attached, Error> {
-        let mine = mem_create(nl::PAGES)?;
-        // SAFETY: the range is reserved for our object and free: the previous link is gone.
-        unsafe { libtoren::mem_map_object(mine.handle(), libtoren::window(MINE_VA), true)? };
-        let mut request = [0; nl::ATTACH_BYTES];
-        request[..6].copy_from_slice(&adapter.mac);
-        request[6..8].copy_from_slice(&nl::ETHERNET.to_le_bytes());
-        request[8..].copy_from_slice(&u32::from(adapter.mtu).to_le_bytes());
-        let share = |handle: Handle, rights| handle.derive(rights, flags::TRANSFERABLE);
-        let caps = [
-            share(mine.handle(), rights::READ | rights::MAP)?,
-            share(self.wake.0, rights::SEND)?,
-        ];
-        let (Some(theirs), Some(bell)) = self.call(nl::ATTACH, &request, Some(caps))? else {
-            return Err(Error::InvalidArgument);
-        };
-        // SAFETY: the range is reserved for the service's object (see `THEIRS_VA`) and free.
-        let pages = unsafe {
-            libtoren::mem_map_object(theirs.handle(), libtoren::window(THEIRS_VA), false)?
-        };
-        if pages != nl::PAGES {
-            // SAFETY: just mapped, and nothing uses it.
-            let _ = unsafe { libtoren::mem_unmap(libtoren::window(THEIRS_VA), pages * PAGE) };
-            return Err(Error::InvalidArgument);
-        }
-        // SAFETY: both objects are mapped, `BYTES` long, and unmapped only after the ring is
-        // gone.
-        let ring = unsafe {
-            nl::Ring::new(
-                libtoren::window(MINE_VA) as *mut u8,
-                libtoren::window(THEIRS_VA) as *const u8,
-            )
-        };
-        Ok(Attached {
-            ring,
-            bell,
-            carrier: None,
-            broken: false,
-            silence: None,
-            _mine: mine,
-            _theirs: theirs,
-        })
-    }
-
-    /// One call to the service: the two capabilities of an answer to `ATTACH`.
-    #[allow(clippy::type_complexity)]
-    fn call(
-        &self,
-        op: u32,
-        payload: &[u8],
-        caps: Option<[OwnedHandle; 2]>,
-    ) -> Result<(Option<OwnedHandle>, Option<OwnedHandle>), Error> {
-        let mut buffer = [0; HEADER_SIZE + nl::ATTACH_BYTES];
-        let length = header(&mut buffer, nl::PROTOCOL, nl::VERSION, op, 0, payload.len())
-            .map_err(|_| Error::InvalidArgument)?;
-        buffer[HEADER_SIZE..length].copy_from_slice(payload);
-        let mut message = Message::new(&mut buffer)?;
-        message.set_len(length)?;
-        for cap in caps.iter().flatten() {
-            message.push_cap(cap.handle())?;
-        }
-        let end = clock_get()?.saturating_add(CALL_NS);
-        self.service.call(&mut message, Deadline::At(end))?;
-        let mut received = message.caps().map(OwnedHandle::from_received);
-        let answer = (received.next(), received.next());
-        received.for_each(drop);
-        match Packet::decode(message.bytes()) {
-            Ok(p)
-                if (p.protocol, p.version, p.op) == (nl::PROTOCOL, nl::VERSION, nl::OK)
-                    && p.payload.is_empty() =>
-            {
-                Ok(answer)
-            }
-            Ok(p) if p.op == nl::FAILURE && p.payload == nl::ERR_BUSY.to_le_bytes() => {
-                Err(Error::WouldBlock)
-            }
-            _ => Err(Error::InvalidArgument),
-        }
+        self.0.service(card, now, end, report, |ring| match found {
+            Some((endpoint, adapter)) => adapter.transmit(io, endpoint, ring),
+            None => Ok(()),
+        });
     }
 }

@@ -2,9 +2,9 @@
 
 The main route to hardware support, network cards first: a small Linux guest that is on the ISO with its
 drivers and firmware, owns the devices it is given and offers them to Toren. Decided in
-[ADR-0022](adr/0022-driver-strategy.md); this file is the work plan. **Toren cannot start Linux yet.** What
-exists is the test guest of [ADR-0021](adr/0021-hypervisor-prototype.md) and a Linux guest that works in plain QEMU
-(`tools/driver-vm`): there Toren's own network code gets an address and ping answers through it.
+[ADR-0022](adr/0022-driver-strategy.md); this file is the work plan. **Linux boots in Toren,
+but brings no network yet.** The same guest works in plain QEMU (`tools/driver-vm`): there Toren's own network code gets
+an address and ping answers through it.
 
 ## What exists and what is missing
 
@@ -14,7 +14,6 @@ A Linux guest needs these things that Toren does not have:
 
 | Missing | Where | Today |
 |---|---|---|
-| A virtual machine monitor: loads Linux, answers exits, virtual console and network card | user mode | Nothing |
 | A guest image | `tools/driver-vm` | Kernel, init program and Wi-Fi login build and run in QEMU. No firmware yet |
 | Handing over a USB device | `xhci-driver`, VMM | The guest's side works (`try-usb.sh`), nothing in Toren |
 | IOMMU: DMA and interrupt remapping, function reset | kernel | Tables are found (DMAR, IVRS), nothing is enforced |
@@ -36,18 +35,22 @@ Each step ends with something that runs in a test. K = needs the kernel, U = use
 3. **K: the VM capability. Done** ([ADR-0044](adr/0044-virtual-machine-capability.md), three calls in
    [ABI.md](ABI.md)): create a VM with memory objects, run its CPU until it exits, send it an interrupt. The
    kernel handles only what must be fast or privileged; other exits go to the VMM.
-4. **U: the VMM** (`vm-host`): loads the Linux kernel and its initial RAM disk and imitates the few devices
-   listed under "What the guest needs". **Goal: Linux boots to our program and it prints its first line.** This
-   is the milestone that proves the route.
+4. **U: the VMM** (`user/vm-host`): loads the Linux kernel and its initial RAM disk and imitates the few devices
+   listed under "What the guest needs". **Done in QEMU:** Linux 7.0 boots to our program, which prints its first
+   line (`make test-driver-vm-emulated`; `make test-driver-vm` on a machine with KVM). On an Intel i5-3230M
+   (Toren in KVM) it took about 11 seconds, 5 of 5 times. Why so long is not measured; Toren was itself in a virtual
+   machine there.
 5. **U: a virtual network card** between the guest and `net-service`, by the same link interface as every other
-   driver ([NETWORK.md](NETWORK.md)).
+   driver ([NETWORK.md](NETWORK.md)). **Written:** Linux's driver starts the card, and `vm-host` offers it to
+   `net-service` when the guest reports a real one. No frame has passed yet, because the guest has no real card before
+   step 6.
 6. **U: USB forwarding.** `xhci-driver` passes the transfers of one chosen device to the guest. First Wi-Fi:
    the Surface Pro 2.
 7. **U: choosing a Wi-Fi network** in Settings and at first start.
 8. **K: IOMMU** (Intel VT-d, then AMD-Vi): DMA and interrupt remapping, device groups, function reset. Then
    PCIe Wi-Fi and wired cards go to the guest.
 
-Step 4 is the risk now. Linux has booted on this kernel only in an experiment that was not kept, in QEMU. No date is promised before step 4 works.
+What is left of the risk: Toren with Linux directly on real processors, and the speed of USB forwarding.
 
 ## Which machines it covers
 
@@ -83,6 +86,8 @@ Tried on 2026-12-22 with QEMU's `microvm` machine, by taking devices away until 
   without the PIT, Linux finds no clock and hangs.
 * **The hypervisor must be one that Linux knows**, or it turns the x2APIC off and crashes. Ours says KVM in
   CPUID and offers none of KVM's features.
+* **On an Intel CPU, `IA32_MISC_ENABLE` must be readable.** Linux reads it before it can handle an exception, so a
+  refused read ends the guest without a word. AMD CPUs do not have it, and Linux does not ask there.
 * In at least two of four such runs Linux rejected the APIC timer after checking it
   ("disabled due to verification failure") and went on without. QEMU's emulated clock may be the cause. Our APIC
   offers only the TSC deadline mode, which needs no such check.

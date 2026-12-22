@@ -264,7 +264,7 @@ impl<G: Grants, F: Folders + Clone> App for Page<G, F> {
         vec![every("refresh", REFRESH, Msg::Page(PageMsg::Refresh))]
     }
 
-    fn view(&self) -> Element<Msg> {
+    fn view(&self) -> Element<'_, Msg> {
         if let Some(dialog) = &self.dialog {
             return dialog.view();
         }

@@ -17,7 +17,15 @@ pub mod keys {
     pub const CTRL_L: u32 = BASE + 5;
     pub const UP: u32 = BASE + 6;
     pub const DOWN: u32 = BASE + 7;
+    pub const LEFT: u32 = BASE + 8;
+    pub const RIGHT: u32 = BASE + 9;
     pub const CTRL_D: u32 = BASE + 10;
+    pub const ESCAPE: u32 = BASE + 11;
+    pub const HOME: u32 = BASE + 12;
+    pub const END: u32 = BASE + 13;
+    pub const INSERT: u32 = BASE + 14;
+    pub const DELETE: u32 = BASE + 15;
+    pub const CTRL: u32 = BASE + 0x100;
 }
 
 #[derive(Clone, Copy)]
@@ -213,6 +221,37 @@ pub fn type_to_program(line: &mut Line, key: u32) -> Typing {
     }
 }
 
+/// The bytes of a key for a program that wants each key at once, as a Linux console sends them. Nothing for
+/// what is no key.
+pub fn key_bytes(key: u32, enter_return: bool, buf: &mut [u8; 4]) -> &[u8] {
+    match key {
+        keys::ENTER if enter_return => b"\r",
+        keys::ENTER => b"\n",
+        keys::BACKSPACE => b"\x7f",
+        keys::TAB => b"\t",
+        keys::CTRL_C => b"\x03",
+        keys::CTRL_D => b"\x04",
+        keys::CTRL_L => b"\x0c",
+        keys::ESCAPE => b"\x1b",
+        keys::UP => b"\x1b[A",
+        keys::DOWN => b"\x1b[B",
+        keys::RIGHT => b"\x1b[C",
+        keys::LEFT => b"\x1b[D",
+        keys::HOME => b"\x1b[1~",
+        keys::INSERT => b"\x1b[2~",
+        keys::DELETE => b"\x1b[3~",
+        keys::END => b"\x1b[4~",
+        _ => match (key.wrapping_sub(keys::CTRL), char::from_u32(key)) {
+            (letter @ 1..=26, _) => {
+                buf[0] = letter as u8;
+                &buf[..1]
+            }
+            (_, Some(c)) => c.encode_utf8(buf).as_bytes(),
+            _ => b"",
+        },
+    }
+}
+
 /// Tab completion of a command name.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Completion<'a> {
@@ -382,6 +421,29 @@ mod tests {
         }
         assert_eq!(type_to_program(&mut line, 'x'.into()), Typing::None);
         assert_eq!(type_to_program(&mut line, keys::TAB), Typing::None);
+    }
+
+    #[test]
+    fn keys_for_a_program() {
+        let bytes = |key, enter_return| key_bytes(key, enter_return, &mut [0; 4]).to_vec();
+        for (key, expected) in [
+            ('a'.into(), &b"a"[..]),
+            ('å'.into(), "å".as_bytes()),
+            ('😀'.into(), "😀".as_bytes()),
+            (keys::CTRL + 1, b"\x01"),
+            (keys::CTRL + 26, b"\x1a"),
+            (keys::CTRL_C, b"\x03"),
+            (keys::ESCAPE, b"\x1b"),
+            (keys::LEFT, b"\x1b[D"),
+            (keys::DELETE, b"\x1b[3~"),
+            (keys::BASE, b""),
+            (keys::CTRL + 27, b""),
+            (u32::MAX, b""),
+        ] {
+            assert_eq!(bytes(key, false), expected, "{key:#x}");
+        }
+        assert_eq!(bytes(keys::ENTER, false), b"\n");
+        assert_eq!(bytes(keys::ENTER, true), b"\r");
     }
 
     #[test]

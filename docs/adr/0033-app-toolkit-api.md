@@ -58,7 +58,7 @@ impl App for Calculator {
         Task::None
     }
 
-    fn view(&self) -> Element<Msg> {
+    fn view(&self) -> Element<'_, Msg> {
         column(vec![
             label(self.entry.display()).status(),
             grid(4, KEYS.iter().map(|k| button(k.text()).on_press(k.message())).collect()),
@@ -107,9 +107,9 @@ impl App for Calculator {
 
 This table is the **plan** for 0.7. Shipped so far (December 2026): `App` with `title`, `update`,
 `view`, `key`, `key_release`, `activity`, `timers` and `window`; `column`, `row`, `grid`, `label`, `button` (`on_press`,
-`on_secondary_press`); `canvas` with regions (GUI-086; images are drawn inside a canvas); theme roles;
-Fluent texts; the semantic tree. Everything else here (`text_input`, `checkbox`, `list`, `scroll`,
-`tabs`, a stand-alone `image` widget, `stack`, the wheel) is not built yet. The toolkit's rustdoc lists
+`on_secondary_press`); `checkbox`; `list` with its scroll bar and the wheel (ADR-0041); `canvas` with regions (GUI-086; images are drawn inside a canvas); theme roles;
+Fluent texts; the semantic tree. Everything else here (`text_input`, `scroll` for other content,
+`tabs`, a stand-alone `image` widget, `stack`) is not built yet. The toolkit's rustdoc lists
 exactly what exists (the "What exists" list in `toren_gui::app`).
 
 | Area | 0.7 contents |

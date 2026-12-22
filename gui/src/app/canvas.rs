@@ -417,7 +417,7 @@ type FocusHandler<M> = Box<dyn Fn(u32) -> M>;
 /// #[derive(Clone)]
 /// enum Msg { Open(u32), Flag(u32) }
 ///
-/// fn board(flagged: &[bool; 9]) -> Element<Msg> {
+/// fn board(flagged: &[bool; 9]) -> Element<'_, Msg> {
 ///     let mut board = canvas(3.0, 3.0).background(Role::Surface);
 ///     for (i, flag) in flagged.iter().enumerate() {
 ///         let (x, y) = ((i % 3) as f32, (i / 3) as f32);
@@ -548,7 +548,7 @@ type FocusHandler<M> = Box<dyn Fn(u32) -> M>;
 ///         Task::None
 ///     }
 ///
-///     fn view(&self) -> Element<Msg> {
+///     fn view(&self) -> Element<'_, Msg> {
 ///         let mut board = canvas(3.0, 1.0)
 ///             .on_pointer(|e| Some(Msg::Pointer(e)))
 ///             .on_focus(Msg::Cursor);
@@ -684,7 +684,7 @@ type FocusHandler<M> = Box<dyn Fn(u32) -> M>;
 ///         }
 ///         Task::None
 ///     }
-///     fn view(&self) -> Element<Msg> {
+///     fn view(&self) -> Element<'_, Msg> {
 ///         let name = |n: u32| Text::id(CARD).with("n", i64::from(n));
 ///         let mut table = canvas(3.0, 2.0).on_focus(Msg::Cursor);
 ///         for n in 0..self.len {
@@ -796,7 +796,7 @@ type FocusHandler<M> = Box<dyn Fn(u32) -> M>;
 ///             }
 ///         }
 ///     }
-///     fn view(&self) -> Element<Msg> {
+///     fn view(&self) -> Element<'_, Msg> {
 ///         let mut board = canvas(3.0, 1.0);
 ///         for card in 0..3 {
 ///             board = board.region(

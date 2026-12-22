@@ -60,7 +60,7 @@ impl App for Counter {
         Task::None
     }
 
-    fn view(&self) -> Element<Msg> {
+    fn view(&self) -> Element<'_, Msg> {
         column(vec![
             label(Text::id(COUNT).with("n", self.clicks))
                 .status()

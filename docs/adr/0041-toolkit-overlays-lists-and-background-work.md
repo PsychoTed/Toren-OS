@@ -115,6 +115,18 @@ borrow `self`. Options:
 **Recommendation: (i)**, done once before outside apps exist. Adding a lifetime after 1.0 would break
 every app; (ii) works but becomes awkward with several lists and with tables.
 
+**Built (2026-12-22, for the Files app):** the `Element` lifetime, `Pointer::Wheel`, `list` with
+`Task::ScrollTo(id, row)`, and `.truncate()` for one-line text ending in "…". Choices made on the way:
+
+- The list scrolls by **whole rows**, so no row is ever cut and nothing needs clipping. The wheel
+  moves three rows a step.
+- A row only shows something; widgets in it take no input. So rows need no key yet: focus is the
+  list's, and the selection is a row number the app keeps. `row_key` comes with interactive rows.
+- `on_activate` (double click within 500 ms, Enter) and `on_secondary` (secondary press, Menu key,
+  Shift+F10) join `on_select`. One row can be selected; several is a later addition.
+- `.row(..)` children with a fixed length keep that width, which makes columns.
+- `scroll(content)` for other content and `.estimated_row_height(..)` are not built.
+
 ### 3. Background work: `Task::perform` on a small worker pool
 
 Options:

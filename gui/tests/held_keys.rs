@@ -45,7 +45,7 @@ impl App for Game {
         Task::None
     }
 
-    fn view(&self) -> Element<Msg> {
+    fn view(&self) -> Element<'_, Msg> {
         column(vec![
             button(Text::data("Go")).on_press(Msg::Click).id("go"), // i18n: data (test)
         ])
@@ -88,7 +88,7 @@ impl App for Typing {
         Task::None
     }
 
-    fn view(&self) -> Element<()> {
+    fn view(&self) -> Element<'_, ()> {
         column(vec![])
     }
 
@@ -224,7 +224,7 @@ impl App for Keys {
         Task::None
     }
 
-    fn view(&self) -> Element<(Key, bool)> {
+    fn view(&self) -> Element<'_, (Key, bool)> {
         column(vec![])
     }
 

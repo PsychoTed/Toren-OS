@@ -120,7 +120,7 @@ impl App for Scanner {
         }
         Task::FocusRegion("scanner", self.cursor as u32)
     }
-    fn view(&self) -> Element<Action> {
+    fn view(&self) -> Element<'_, Action> {
         display::draw(self)
     }
 }

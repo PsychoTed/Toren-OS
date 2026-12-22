@@ -113,13 +113,19 @@ What things take there in µs (`linux/tests/programs/speed.rs`, files in RAM, on
 The shell is the program's terminal while it runs (`user/shell/src/target/linux.rs`): it shows what is
 typed, lets Backspace correct it, and hands over whole lines through a page of shared memory. What the
 program has not read when it ends goes to the shell, and Ctrl+C ends the program. Ctrl+D hands over an
-unfinished line. On an empty line it ends the input, for good (on Linux only for one read). In QEMU,
-BusyBox's `sh` runs its built-in commands this way.
+unfinished line. On an empty line it ends the input, for good (on Linux only for one read).
+
+A program can ask for the terminal's settings and size, and change the settings (`linux/src/terminal.rs`). The
+runtime writes what matters for the keyboard in the same page: each key at once, nothing shown, Ctrl+C as an
+ordinary key, and Enter as a carriage return. The shell follows that from the next key on, and is its old self when
+the program has ended. The arrows and the other keys without a character arrive as the escape sequences of
+`TERM=ansi`. The runtime writes to the console itself, with the shell's `console` capability: only that may move
+the cursor (`docs/ABI.md`, "Moving the cursor"). A program can therefore write over what is on the screen, as on
+Linux. In QEMU, BusyBox's `vi` edits and saves a file this way, and its `sh` has a prompt and a history.
 
 What a program does not have there yet:
 
-* a terminal that it can ask about or change: the library knows the settings (`linux/src/terminal.rs`), but
-  the shell does not follow them yet (`isatty` says no, so `sh` shows no prompt),
+* a signal when the size of the terminal changes, and Ctrl+Z,
 * a second process (kernel item 6), and more than 16 threads (item 7),
 * signals that arrive while it computes, and handlers for its own faults (item 5),
 * dynamic linking (item 8).
