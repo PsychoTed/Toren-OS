@@ -8,10 +8,11 @@
 //! skipped and reported, as ACPICA does), 3 if some table did not, 1 if the
 //! tables could not be read at all, 2 if the interpreter panicked.
 
-use crate::handler::{DENIED, NoHardware, NvsRange, Policy, SERVED};
+use crate::handler::{DENIED, MISSED, NoHardware, NvsRange, Policy, SERVED};
 use crate::protocol;
 use crate::scan::{self, Report};
 use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 use libtoren::{Deadline, Endpoint, Error, Message, mem_map_object, startup::Startup};
@@ -23,11 +24,13 @@ const TABLES: u64 = 0x2200_0000;
 /// The kernel caps the blob at this size too (`acpi::AML_SNAPSHOT_MAX`).
 const TABLES_MAX: usize = 4 << 20;
 const NVS: u64 = 0x2300_0000;
-/// `acpi::NVS_SNAPSHOT_MAX` plus the header page.
-const NVS_MAX: usize = (4 << 20) + PAGE;
+/// Largest NVS copy, the header page included. At least `acpi::NVS_SNAPSHOT_MAX` plus that
+/// page; the arena ends well below the stack.
+const NVS_MAX: usize = (16 << 20) + PAGE;
 const PAGE: usize = 4096;
 const STACK_BASE: u64 = 0x2500_1000;
 const STACK_BYTES: u64 = 256 << 10;
+const _: () = assert!(NVS + (NVS_MAX as u64) < STACK_BASE);
 
 // Table loading nests one interpreter context per method call on the heap, but the
 // namespace walk and resource parsing recurse: leave the four-page startup stack.
@@ -235,6 +238,24 @@ fn report(blob: &'static [u8], nvs: &'static [NvsRange]) -> (u32, Report) {
             ""
         }
     ));
+    for range in nvs {
+        say(&format!(
+            "acpi-server: NVS copy {:#x}, {} KiB\n",
+            range.base,
+            range.bytes.len() / 1024
+        ));
+    }
+    // Firmware variables outside every copied range: the usual cause of a device that the
+    // tables hide although it is there.
+    let mut line = String::new();
+    for (page, reads) in MISSED.pages() {
+        line += &format!(" {page:#x} ({reads})");
+    }
+    if !line.is_empty() {
+        say(&format!(
+            "acpi-server: memory pages read outside the copy (reads):{line}\n"
+        ));
+    }
     (if report.load_failures() == 0 { 0 } else { 3 }, report)
 }
 

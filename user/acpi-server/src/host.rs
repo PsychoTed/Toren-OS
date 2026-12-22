@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Host-side corpus tool: parse `acpidump` text output and run the scan on it.
 
-use crate::handler::{DENIED, NoHardware, Policy};
+use crate::handler::{DENIED, MISSED, NoHardware, Policy};
 use crate::scan::{self, Report};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::OnceLock;
@@ -201,5 +201,10 @@ pub fn main() -> i32 {
         DENIED[1].load(Ordering::Relaxed),
         DENIED[2].load(Ordering::Relaxed)
     );
+    if files.len() == 1 {
+        for (page, reads) in MISSED.pages() {
+            println!("  memory page {page:#x} read {reads} times");
+        }
+    }
     0
 }
