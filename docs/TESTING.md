@@ -847,8 +847,10 @@ of the address space equal to what the host really mapped, over random sequences
 `files` does the same as `edges` for about 200 file calls, and the test also compares the files that both
 runs leave (kind, permissions, contents). A row of about 75 BusyBox commands, each starting with what the
 one before it left, shows that ordinary tools work; BusyBox (GPL) is only run, from the package
-`busybox-static`. A property test makes random file calls with random arguments and checks that the
-library keeps its contract with the host and forgets no open file.
+`busybox-static`. `signals` prints what signal handlers see and how waits end, and `pipes` what pipes
+answer. A property test makes random file and pipe calls with random arguments and checks that the
+library keeps its contract with the host and forgets no open file. Another returns from signal handlers
+with random stack contents.
 
 ## Unsafe audit (K5)
 

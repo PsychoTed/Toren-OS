@@ -56,6 +56,8 @@ pub enum HostError {
     ReadOnly,
     /// The file would be larger than the host can keep.
     TooLarge,
+    /// Nobody reads from the pipe any more.
+    Broken,
     /// The file name is not allowed there.
     BadName,
 }
@@ -139,6 +141,61 @@ pub trait Files {
     fn space(&mut self) -> (u64, u64);
 }
 
+/// The host's name for a pipe.
+pub type Pipe = u64;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum End {
+    Read,
+    Write,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PipeState {
+    pub bytes: usize,
+    /// Bytes that can be written before somebody reads.
+    pub room: usize,
+    /// Whether any program still holds that end.
+    pub readers: bool,
+    pub writers: bool,
+}
+
+/// Pipes. Several programs can hold the ends of one, so nothing here waits: [`Host::wait`] does.
+pub trait Pipes {
+    /// A new pipe with both ends held once.
+    fn create(&mut self) -> Result<Pipe, HostError>;
+    fn state(&mut self, pipe: Pipe) -> PipeState;
+    /// `None` when there is nothing yet, 0 when there will never be more.
+    fn read(&mut self, pipe: Pipe, buf: &mut [u8]) -> Result<Option<usize>, HostError>;
+    /// `None` when there is no room. Up to `PIPE_BUF` (4,096) bytes are written together or not at
+    /// all. `Broken` when nobody holds the other end.
+    fn write(&mut self, pipe: Pipe, data: &[u8]) -> Result<Option<usize>, HostError>;
+    fn hold(&mut self, pipe: Pipe, end: End);
+    /// The pipe is gone when nobody holds any end.
+    fn release(&mut self, pipe: Pipe, end: End);
+}
+
+/// Something to wait for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Source {
+    /// Reading from the console would not wait.
+    ConsoleInput,
+    /// There is something to read, or nobody writes any more.
+    PipeReadable(Pipe),
+    /// There is room for `PIPE_BUF` bytes, or nobody reads any more.
+    PipeWritable(Pipe),
+}
+
+/// Floating point and vector registers.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExtendedState {
+    /// The parts that the processor and the system support (`XCR0`), without those that a program has
+    /// to ask for (AMX).
+    pub features: u64,
+    /// The standard form of the `XSAVE` instruction, at least 576 bytes.
+    pub bytes: Vec<u8>,
+}
+
 /// What the translation needs from the system below it. On Toren that is the native system calls
 /// and IPC; in the tests it is a traced process on Linux.
 ///
@@ -147,8 +204,10 @@ pub trait Files {
 /// [`HostError::Fault`] instead of crashing.
 pub trait Host {
     type Files: Files;
+    type Pipes: Pipes;
 
     fn files(&mut self) -> &mut Self::Files;
+    fn pipes(&mut self) -> &mut Self::Pipes;
 
     fn read_memory(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), HostError>;
     fn write_memory(&mut self, addr: u64, data: &[u8]) -> Result<(), HostError>;
@@ -163,19 +222,26 @@ pub trait Host {
     /// Set the calling thread's FS base, used for thread-local storage.
     fn set_fs_base(&mut self, value: u64) -> Result<(), HostError>;
 
+    fn extended_state(&mut self) -> Result<ExtendedState, HostError>;
+    /// Load a state of the same size, or the initial one if `bytes` is empty. The program may have
+    /// written it, so it can be invalid.
+    fn set_extended_state(&mut self, bytes: &[u8]) -> Result<(), HostError>;
+
     /// Write to the console and return how many bytes were taken (at least one).
     fn write_console(&mut self, stream: Stream, data: &[u8]) -> Result<usize, HostError>;
     /// Wait for input and return how many bytes were read, 0 at the end of the input.
     fn read_console(&mut self, buf: &mut [u8]) -> Result<usize, HostError>;
-    /// Wait for console input until `deadline` (monotonic nanoseconds, `u64::MAX` for no limit).
-    /// True when a read would not wait.
-    fn wait_console(&mut self, deadline: u64) -> bool;
     /// Columns and rows, or `None` when the program does not run on a terminal.
     fn console_size(&mut self) -> Option<(u16, u16)>;
 
     fn now(&mut self, clock: Clock) -> u64;
-    /// Sleep until `deadline` (monotonic nanoseconds, `u64::MAX` for no limit).
-    fn sleep_until(&mut self, deadline: u64);
+    /// Wait for one of `sources` until `deadline` (monotonic nanoseconds, `u64::MAX` for no limit).
+    /// True when one is ready. It may also return false before the time is up.
+    fn wait(&mut self, sources: &[Source], deadline: u64) -> bool;
+    /// Stop the program at `deadline` if it is running then, and call
+    /// [`Process::interrupt`](crate::Process::interrupt). Replaces the deadline from before,
+    /// `u64::MAX` for none.
+    fn interrupt_at(&mut self, deadline: u64);
     fn yield_now(&mut self);
     fn random(&mut self, buf: &mut [u8]) -> Result<(), HostError>;
 }
@@ -184,6 +250,7 @@ pub trait Host {
 pub mod testing {
     use super::*;
     use crate::memory::PAGE;
+    use crate::pipes::PipeTable;
     use crate::tree::Tree;
     use std::collections::BTreeMap;
 
@@ -203,6 +270,9 @@ pub mod testing {
         pub size: Option<(u16, u16)>,
         pub time: u64,
         pub tree: Tree,
+        pub pipes: PipeTable,
+        /// Empty for the initial state.
+        pub extended: Vec<u8>,
         /// The most bytes one console call takes; 0 for no limit.
         pub console_limit: usize,
     }
@@ -217,6 +287,11 @@ pub mod testing {
 
     impl Host for TestHost {
         type Files = Tree;
+        type Pipes = PipeTable;
+
+        fn pipes(&mut self) -> &mut PipeTable {
+            &mut self.pipes
+        }
 
         fn files(&mut self) -> &mut Tree {
             &mut self.tree
@@ -298,11 +373,18 @@ pub mod testing {
             Ok(n)
         }
 
-        fn wait_console(&mut self, deadline: u64) -> bool {
-            if self.input.is_empty() {
-                self.sleep_until(deadline);
-            }
-            !self.input.is_empty()
+        fn extended_state(&mut self) -> Result<ExtendedState, HostError> {
+            self.extended.resize(832, 0);
+            Ok(ExtendedState {
+                features: 7,
+                bytes: self.extended.clone(),
+            })
+        }
+
+        fn set_extended_state(&mut self, bytes: &[u8]) -> Result<(), HostError> {
+            assert!(bytes.is_empty() || bytes.len() == 832);
+            self.extended = bytes.into();
+            Ok(())
         }
 
         fn console_size(&mut self) -> Option<(u16, u16)> {
@@ -316,10 +398,19 @@ pub mod testing {
             }
         }
 
-        fn sleep_until(&mut self, deadline: u64) {
-            assert_ne!(deadline, u64::MAX, "the program would sleep forever");
-            self.time = self.time.max(deadline);
+        fn wait(&mut self, sources: &[Source], deadline: u64) -> bool {
+            let ready = sources.iter().any(|source| match source {
+                Source::ConsoleInput => !self.input.is_empty(),
+                source => self.pipes.is_ready(*source),
+            });
+            if !ready {
+                assert_ne!(deadline, u64::MAX, "the program would wait forever");
+                self.time = self.time.max(deadline);
+            }
+            ready
         }
+
+        fn interrupt_at(&mut self, _deadline: u64) {}
 
         fn yield_now(&mut self) {}
 

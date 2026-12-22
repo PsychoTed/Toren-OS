@@ -58,6 +58,13 @@ pub fn parse_timespec(raw: &[u8]) -> Option<u64> {
     Some(sec.saturating_mul(NS_PER_SEC).saturating_add(ns))
 }
 
+/// Nanoseconds in a `struct timeval`.
+pub fn parse_timeval(raw: &[u8]) -> Option<u64> {
+    let [sec, us] = words(raw)?;
+    let ns = us.checked_mul(1000).filter(|ns| *ns < NS_PER_SEC)?;
+    parse_timespec(&bytes::<2, 16>([sec, ns]))
+}
+
 pub const STAT_SIZE: usize = 144;
 
 /// The fields of `struct stat` that the library fills in; the rest are 0.

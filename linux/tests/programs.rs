@@ -337,6 +337,36 @@ fn files_and_folders() {
     assert_eq!(ours.status, Some(0));
 }
 
+#[test]
+fn signals_and_handlers() {
+    let program = compile("signals", true);
+    let ours = compare(program.clone(), &[], b"");
+    assert_eq!(ours.status, Some(0));
+    // Each of these ends the program.
+    for (how, signal) in [
+        ("null", libc::SIGSEGV),
+        ("blocked-fault", libc::SIGSEGV),
+        ("no-stack", libc::SIGSEGV),
+        ("broken-frame", libc::SIGSEGV),
+        ("pipe", libc::SIGPIPE),
+        ("alarm", libc::SIGALRM),
+        ("unblock", libc::SIGTERM),
+        ("overflow", libc::SIGABRT),
+    ] {
+        assert_eq!(
+            compare(program.clone(), &[how], b"").signal,
+            Some(signal),
+            "{how}"
+        );
+    }
+}
+
+#[test]
+fn pipes() {
+    let ours = compare(compile("pipes", false), &[], b"");
+    assert_eq!(ours.status, Some(0));
+}
+
 /// BusyBox as distributions ship it, static with glibc. It is GPL software: the test only runs it.
 #[test]
 fn busybox_tools() {

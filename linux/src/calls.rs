@@ -7,13 +7,13 @@ use crate::file_calls::fill;
 use crate::files::Object;
 use crate::layout::{self, bytes, words};
 use crate::memory::{CHUNK, Place};
-use crate::{Clock, Errno, Host, Process, Protection};
+use crate::{Clock, End, Errno, Host, Pipes, Process, Protection, Source};
+use alloc::vec::Vec;
 use linux_raw_sys::{general as raw, prctl};
 
 pub(crate) type Reply = Result<u64, Errno>;
 
-/// `sigsetsize`: the kernel's signal sets have 64 bits.
-const SIGNAL_SET: u64 = 8;
+const PIPE_BUF: usize = raw::PIPE_BUF as usize;
 const POLLFD: usize = 8;
 const NS_PER_MS: u64 = 1_000_000;
 /// `arch_prctl(2)`; not in `linux-raw-sys`.
@@ -77,7 +77,12 @@ impl Process {
     }
 
     /// Copy a structure to the program, unless it passed a null pointer.
-    fn put_optional(&self, host: &mut impl Host, addr: u64, data: &[u8]) -> Result<(), Errno> {
+    pub(crate) fn put_optional(
+        &self,
+        host: &mut impl Host,
+        addr: u64,
+        data: &[u8],
+    ) -> Result<(), Errno> {
         if addr == 0 {
             Ok(())
         } else {
@@ -111,15 +116,18 @@ impl Process {
         self.poll(host, fds, count, deadline)
     }
 
-    /// The signal mask argument matters only when a signal can interrupt the call.
     pub(crate) fn ppoll(
         &mut self,
         host: &mut impl Host,
         fds: u64,
         count: u64,
         timeout: u64,
+        [mask, mask_size]: [u64; 2],
     ) -> Reply {
         let wait = self.duration(host, timeout)?;
+        if mask != 0 {
+            self.wait_with_mask(host, mask, mask_size)?;
+        }
         let deadline = host.now(Clock::Monotonic).saturating_add(wait);
         self.poll(host, fds, count, deadline)
     }
@@ -130,60 +138,72 @@ impl Process {
         }
         let mut table = alloc::vec![0; (count as usize).saturating_mul(POLLFD)];
         self.memory.read(host, fds, &mut table)?;
-        let mut ready = self.poll_once(host, &mut table, 0);
-        if ready == 0 {
-            let waits_for_input = table
-                .as_chunks::<POLLFD>()
-                .0
-                .iter()
-                .any(|entry| self.wants_input(entry));
-            if waits_for_input {
-                host.wait_console(deadline);
-            } else {
-                host.sleep_until(deadline);
+        let sources: Vec<Source> = table
+            .as_chunks::<POLLFD>()
+            .0
+            .iter()
+            .filter_map(|entry| self.poll_source(entry))
+            .collect();
+        let mut waiting = true;
+        let ready = loop {
+            let ready = self.poll_once(host, &mut table);
+            if ready != 0 || !waiting {
+                break ready;
             }
-            ready = self.poll_once(host, &mut table, 0);
-        }
+            waiting = self.wait(host, &sources, deadline)?;
+        };
         self.memory.write(host, fds, &table)?;
         Ok(ready)
     }
 
-    fn wants_input(&self, entry: &[u8; POLLFD]) -> bool {
+    /// What to wait for on behalf of one `struct pollfd`.
+    fn poll_source(&self, entry: &[u8; POLLFD]) -> Option<Source> {
         let [a, b, c, d, events, ..] = *entry;
         let fd = u32::from_le_bytes([a, b, c, d]);
-        u32::from(events) & raw::POLLIN != 0
-            && matches!(
-                self.files.get(u64::from(fd)).map(|open| &open.file),
-                Ok(Object::Console { input: true, .. })
-            )
+        let wants = |event: u32| u32::from(events) & event != 0;
+        match self.files.get(fd.into()).ok()?.file {
+            Object::Console { input: true, .. } if wants(raw::POLLIN) => Some(Source::ConsoleInput),
+            Object::Pipe(pipe, End::Read) if wants(raw::POLLIN) => Some(Source::PipeReadable(pipe)),
+            Object::Pipe(pipe, End::Write) if wants(raw::POLLOUT) => {
+                Some(Source::PipeWritable(pipe))
+            }
+            _ => None,
+        }
     }
 
     /// Fill in `revents` and count the entries that have any.
-    fn poll_once(&self, host: &mut impl Host, table: &mut [u8], deadline: u64) -> u64 {
+    fn poll_once(&self, host: &mut impl Host, table: &mut [u8]) -> u64 {
         let mut ready = 0u64;
         for entry in table.as_chunks_mut::<POLLFD>().0 {
-            let wants_input = self.wants_input(entry);
+            let source = self.poll_source(entry);
             let [a, b, c, d, events, _, result, result_high] = entry;
             let fd = u32::from_le_bytes([*a, *b, *c, *d]);
             let requested = u32::from(*events) & (raw::POLLIN | raw::POLLOUT);
-            let revents = match self.files.get(u64::from(fd)) {
+            let when = |ready: bool, event: u32| if ready { event } else { 0 };
+            let revents = match self.files.get(fd.into()) {
                 // A negative descriptor is skipped.
                 Err(_) if (fd as i32) < 0 => 0,
                 Err(_) => raw::POLLNVAL,
-                Ok(open) if matches!(open.file, Object::Console { .. }) => {
-                    let input = if wants_input && host.wait_console(deadline) {
-                        raw::POLLIN
-                    } else {
-                        0
-                    };
-                    let output = if open.writable() {
-                        requested & raw::POLLOUT
-                    } else {
-                        0
-                    };
-                    input | output
-                }
-                Ok(_) => requested,
+                Ok(open) => match open.file {
+                    Object::Console { .. } => {
+                        let input = source.is_some_and(|source| host.wait(&[source], 0));
+                        when(input, raw::POLLIN) | when(open.writable(), requested & raw::POLLOUT)
+                    }
+                    Object::Pipe(pipe, end) => {
+                        let state = host.pipes().state(pipe);
+                        match end {
+                            End::Read => {
+                                when(state.bytes > 0, requested & raw::POLLIN)
+                                    | when(!state.writers, raw::POLLHUP)
+                            }
+                            End::Write => {
+                                when(state.room >= PIPE_BUF, requested & raw::POLLOUT)
+                                    | when(!state.readers, raw::POLLERR)
+                            }
+                        }
+                    }
+                    _ => requested,
+                },
             };
             [*result, *result_high] = (revents as u16).to_le_bytes();
             ready = ready.saturating_add(u64::from(revents != 0));
@@ -299,66 +319,6 @@ impl Process {
         }
     }
 
-    pub(crate) fn rt_sigaction(
-        &mut self,
-        host: &mut impl Host,
-        signal: u64,
-        new: u64,
-        old: u64,
-        size: u64,
-    ) -> Reply {
-        if size != SIGNAL_SET {
-            return Err(Errno::EINVAL);
-        }
-        let new = if new == 0 {
-            None
-        } else {
-            words(&self.get::<32>(host, new)?)
-        };
-        let before = self.signals.action(int(signal), new)?;
-        self.put_optional(host, old, &bytes::<4, 32>(before))?;
-        Ok(0)
-    }
-
-    pub(crate) fn rt_sigprocmask(
-        &mut self,
-        host: &mut impl Host,
-        how: u64,
-        set: u64,
-        old: u64,
-        size: u64,
-    ) -> Reply {
-        if size != SIGNAL_SET {
-            return Err(Errno::EINVAL);
-        }
-        let before = self.signals.mask();
-        if set != 0 {
-            let set = u64::from_le_bytes(self.get(host, set)?);
-            self.signals.change_mask(int(how), set)?;
-        }
-        self.put_optional(host, old, &before.to_le_bytes())?;
-        Ok(0)
-    }
-
-    pub(crate) fn rt_sigpending(&mut self, host: &mut impl Host, set: u64, size: u64) -> Reply {
-        if size != SIGNAL_SET {
-            return Err(Errno::EINVAL);
-        }
-        self.memory
-            .write(host, set, &self.signals.pending().to_le_bytes())?;
-        Ok(0)
-    }
-
-    pub(crate) fn sigaltstack(&mut self, host: &mut impl Host, new: u64, old: u64) -> Reply {
-        let before = self.signals.alt_stack;
-        if new != 0 {
-            let stack = words(&self.get::<24>(host, new)?).ok_or(Errno::EFAULT)?;
-            self.signals.set_alt_stack(stack)?;
-        }
-        self.put_optional(host, old, &bytes::<3, 24>(before))?;
-        Ok(0)
-    }
-
     pub(crate) fn clock_gettime(&mut self, host: &mut impl Host, id: u64, addr: u64) -> Reply {
         let ns = match int(id) {
             // CPU time is not measured per program yet. Time since the start is its upper bound.
@@ -397,7 +357,7 @@ impl Process {
     }
 
     /// The `struct timespec` at `addr` in nanoseconds; no limit for a null pointer.
-    fn duration(&self, host: &mut impl Host, addr: u64) -> Reply {
+    pub(crate) fn duration(&self, host: &mut impl Host, addr: u64) -> Reply {
         if addr == 0 {
             return Ok(u64::MAX);
         }
@@ -413,13 +373,14 @@ impl Process {
         host.now(Clock::Monotonic).saturating_add(left)
     }
 
-    /// Also `nanosleep`. Nothing interrupts a sleep, so the remaining time is never written.
+    /// Also `nanosleep`. `left` is where the remaining time goes when a signal ends the sleep.
     pub(crate) fn clock_nanosleep(
         &mut self,
         host: &mut impl Host,
         id: u64,
         flags: u64,
         time: u64,
+        left: u64,
     ) -> Reply {
         let clock = clock(id)?;
         if time == 0 {
@@ -431,8 +392,12 @@ impl Process {
         } else {
             host.now(Clock::Monotonic).saturating_add(time)
         };
-        host.sleep_until(deadline);
-        Ok(0)
+        let slept = self.wait(host, &[], deadline);
+        if slept.is_err() && int(flags) & raw::TIMER_ABSTIME == 0 {
+            let rest = deadline.saturating_sub(host.now(Clock::Monotonic));
+            self.put_optional(host, left, &layout::timespec(rest))?;
+        }
+        slept.map(|_| 0)
     }
 
     /// With one thread nobody else can wake a waiter: a wait ends by its timeout or not at all,
@@ -471,7 +436,7 @@ impl Process {
                 } else {
                     Self::monotonic(host, clock, time)
                 };
-                host.sleep_until(deadline);
+                self.wait(host, &[], deadline)?;
                 Err(Errno::ETIMEDOUT)
             }
             _ => Err(Errno::ENOSYS),

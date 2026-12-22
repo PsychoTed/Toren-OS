@@ -1,0 +1,504 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Signals: the system calls about them, waiting, and running handlers.
+
+use crate::calls::{Reply, int};
+use crate::layout::{self, bytes, words};
+use crate::signal_frame::{self, Context, RED_ZONE};
+use crate::signals::{Action, Delivery, Detail, Info};
+use crate::{Clock, Errno, Host, Outcome, Process, Registers, Source};
+use linux_raw_sys::general as raw;
+
+/// `sizeof(sigset_t)` in the system calls.
+const SIGNAL_SET: u64 = 8;
+/// The length of the `syscall` instruction.
+const SYSCALL: u64 = 2;
+const USER_END: u64 = 1 << 47;
+const NS_PER_SEC: u64 = 1_000_000_000;
+
+/// What a processor exception in the program looks like (`struct siginfo` and `sigcontext`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Fault {
+    /// `SIGSEGV`, `SIGBUS`, `SIGFPE`, `SIGILL` or `SIGTRAP`.
+    pub signal: u32,
+    pub code: i32,
+    pub address: u64,
+    /// The processor's exception number and error code.
+    pub trap: u32,
+    pub error: u32,
+}
+
+/// The timer of `alarm` and `setitimer`.
+#[derive(Clone, Copy, Debug)]
+pub struct Alarm {
+    /// Monotonic; `u64::MAX` when it is off.
+    deadline: u64,
+    /// Nanoseconds between further ones, 0 for one only.
+    interval: u64,
+}
+
+impl Alarm {
+    pub const OFF: Alarm = Alarm {
+        deadline: u64::MAX,
+        interval: 0,
+    };
+}
+
+/// Calls that begin again after a handler with `SA_RESTART` (`signal(7)`). The waits with a time
+/// limit never do.
+fn restarts(number: u32) -> bool {
+    matches!(
+        number,
+        raw::__NR_read
+            | raw::__NR_readv
+            | raw::__NR_write
+            | raw::__NR_writev
+            | raw::__NR_sendfile
+            | raw::__NR_futex
+    )
+}
+
+impl Process {
+    pub(crate) fn send(&mut self, signal: u32, code: i32) -> Result<(), Errno> {
+        let sender = Detail::Sender {
+            pid: self.config.pid,
+            user: self.config.user,
+        };
+        self.signals.send(Info {
+            signal,
+            code,
+            detail: sender,
+        })
+    }
+
+    /// `kill`, `tkill` and `tgkill` to the program itself. No other process can be named.
+    pub(crate) fn kill(&mut self, target: u64, signal: u64, code: i32) -> Reply {
+        let signal = int(signal);
+        if int(target) != self.config.pid && !(int(target) == 0 && code == raw::SI_USER as i32) {
+            return Err(Errno::ESRCH);
+        }
+        if signal != 0 {
+            self.send(signal, code)?;
+        }
+        Ok(0)
+    }
+
+    fn check_alarm(&mut self, host: &mut impl Host) {
+        let Alarm { deadline, interval } = self.alarm;
+        if deadline == u64::MAX {
+            return;
+        }
+        let late = host.now(Clock::Monotonic).checked_sub(deadline);
+        if let Some(late) = late {
+            let info = Info {
+                signal: raw::SIGALRM,
+                code: raw::SI_KERNEL as i32,
+                detail: Detail::None,
+            };
+            // The number is valid.
+            let _ = self.signals.send(info);
+            // Missed ones are skipped, not made up for.
+            let missed = late.checked_div(interval).unwrap_or(0).saturating_add(1);
+            self.alarm.deadline = match interval {
+                0 => u64::MAX,
+                _ => deadline.saturating_add(interval.saturating_mul(missed)),
+            };
+            host.interrupt_at(self.alarm.deadline);
+        }
+    }
+
+    /// Wait for one of `sources` until `deadline` (monotonic, `u64::MAX` for no limit). False when
+    /// the time is up, `EINTR` when a signal has to be delivered.
+    pub(crate) fn wait(
+        &mut self,
+        host: &mut impl Host,
+        sources: &[Source],
+        deadline: u64,
+    ) -> Result<bool, Errno> {
+        loop {
+            self.check_alarm(host);
+            if self.signals.interrupt() {
+                return Err(Errno::EINTR);
+            }
+            if host.wait(sources, deadline.min(self.alarm.deadline)) {
+                return Ok(true);
+            }
+            if host.now(Clock::Monotonic) >= deadline {
+                return Ok(false);
+            }
+        }
+    }
+
+    /// The processor stopped the program with an exception.
+    pub fn fault(
+        &mut self,
+        host: &mut impl Host,
+        registers: &mut Registers,
+        fault: Fault,
+    ) -> Outcome {
+        self.trap = [fault.trap.into(), fault.error.into(), fault.address];
+        let info = Info {
+            signal: fault.signal,
+            code: fault.code,
+            detail: Detail::Address(fault.address),
+        };
+        self.force(host, registers, info)
+    }
+
+    /// Something outside happened (see [`Host::interrupt_at`]) while the program was running.
+    pub fn interrupt(&mut self, host: &mut impl Host, registers: &mut Registers) -> Outcome {
+        self.check_alarm(host);
+        self.deliver(host, registers, None)
+    }
+
+    /// A signal the program cannot put off: without a handler that can run now, it ends.
+    fn force(&mut self, host: &mut impl Host, registers: &mut Registers, info: Info) -> Outcome {
+        match self.signals.delivery(info.signal) {
+            Delivery::Handler(action) if !self.signals.is_blocked(info.signal) => {
+                self.start_handler(host, registers, info, action)
+            }
+            _ => Outcome::Killed(info.signal),
+        }
+    }
+
+    /// After a system call: put its result in place and start the handlers of signals that wait.
+    pub(crate) fn finish(
+        &mut self,
+        host: &mut impl Host,
+        registers: &mut Registers,
+        number: u32,
+        result: Reply,
+    ) -> Outcome {
+        registers.rax = result.unwrap_or_else(Errno::to_register);
+        self.check_alarm(host);
+        // The other mask was only for the wait, which did not end by a signal.
+        if result != Err(Errno::EINTR)
+            && let Some(mask) = self.signals.mask_after.take()
+        {
+            self.signals.set_mask(mask);
+        }
+        let restart = (result == Err(Errno::EINTR) && restarts(number)).then_some(number);
+        self.deliver(host, registers, restart)
+    }
+
+    fn deliver(
+        &mut self,
+        host: &mut impl Host,
+        registers: &mut Registers,
+        mut restart: Option<u32>,
+    ) -> Outcome {
+        // Several handlers are stacked: the last one started runs first.
+        while let Some(info) = self.signals.next() {
+            match self.signals.delivery(info.signal) {
+                Delivery::Ignored => {}
+                Delivery::Kill => return Outcome::Killed(info.signal),
+                Delivery::Handler(action) => {
+                    if let Some(number) = restart.take()
+                        && action[1] & u64::from(raw::SA_RESTART) != 0
+                    {
+                        registers.rax = number.into();
+                        registers.rip = registers.rip.saturating_sub(SYSCALL);
+                    }
+                    match self.start_handler(host, registers, info, action) {
+                        Outcome::Continue => {}
+                        end => return end,
+                    }
+                }
+            }
+        }
+        Outcome::Continue
+    }
+
+    /// Let the program continue in a handler.
+    fn start_handler(
+        &mut self,
+        host: &mut impl Host,
+        registers: &mut Registers,
+        info: Info,
+        action: Action,
+    ) -> Outcome {
+        if self.push_frame(host, registers, info, action).is_ok() {
+            self.signals.handling(info.signal, action);
+            return Outcome::Continue;
+        }
+        // No room on the stack. The program can learn that on another stack.
+        if info.signal == raw::SIGSEGV {
+            Outcome::Killed(raw::SIGSEGV)
+        } else {
+            self.segfault(host, registers)
+        }
+    }
+
+    fn segfault(&mut self, host: &mut impl Host, registers: &mut Registers) -> Outcome {
+        let info = Info {
+            signal: raw::SIGSEGV,
+            code: raw::SI_KERNEL as i32,
+            detail: Detail::None,
+        };
+        self.force(host, registers, info)
+    }
+
+    fn push_frame(
+        &mut self,
+        host: &mut impl Host,
+        registers: &mut Registers,
+        info: Info,
+        action: Action,
+    ) -> Result<(), Errno> {
+        let [handler, flags, restorer, _] = action;
+        // Without it the handler has no way back. Every C library sets it.
+        if flags & u64::from(raw::SA_RESTORER) == 0 {
+            return Err(Errno::EFAULT);
+        }
+        let stack = registers.rsp;
+        let other = if flags & u64::from(raw::SA_ONSTACK) != 0 {
+            self.signals.alt_stack_top(stack)
+        } else {
+            None
+        };
+        let top = other.unwrap_or(stack.saturating_sub(RED_ZONE));
+        let extended = host.extended_state()?;
+        let place = signal_frame::place(top, &extended).ok_or(Errno::EFAULT)?;
+        let context = Context {
+            registers: *registers,
+            mask: self.signals.mask_after.unwrap_or(self.signals.mask()),
+            alt_stack: self.signals.alt_stack(stack),
+            trap: self.trap,
+        };
+        let frame = signal_frame::build(place, restorer, &context, &info);
+        self.memory
+            .write(host, place.extended, &signal_frame::mark(&extended))?;
+        self.memory.write(host, place.stack, &frame)?;
+        host.set_extended_state(&[])?;
+        self.signals.mask_after = None;
+        *registers = signal_frame::handler_registers(place, handler, info.signal, registers);
+        Ok(())
+    }
+
+    /// The way back from a handler. The program can have changed everything on its stack.
+    pub(crate) fn rt_sigreturn(
+        &mut self,
+        host: &mut impl Host,
+        registers: &mut Registers,
+    ) -> Outcome {
+        match self.pop_frame(host, registers) {
+            Ok(()) => self.interrupt(host, registers),
+            Err(_) => self.segfault(host, registers),
+        }
+    }
+
+    fn pop_frame(&mut self, host: &mut impl Host, registers: &mut Registers) -> Result<(), Errno> {
+        // `ret` in the handler has taken the return address.
+        let raw = self.get::<{ signal_frame::CONTEXT_SIZE }>(host, registers.rsp)?;
+        let (context, extended) = signal_frame::parse(&raw, registers).ok_or(Errno::EFAULT)?;
+        // Beyond this the processor faults in the system instead of in the program.
+        if context.registers.rip >= USER_END {
+            return Err(Errno::EFAULT);
+        }
+        if extended == 0 {
+            host.set_extended_state(&[])?;
+        } else {
+            let size = host.extended_state()?.bytes.len();
+            let on_stack = self
+                .memory
+                .accessible(extended, (size as u64).saturating_add(4), false);
+            let mut raw = alloc::vec![0; on_stack as usize];
+            self.memory.read(host, extended, &mut raw)?;
+            let state = signal_frame::unmark(raw, size).ok_or(Errno::EFAULT)?;
+            host.set_extended_state(&state)?;
+        }
+        *registers = context.registers;
+        self.signals.set_mask(context.mask);
+        // A stack that is no longer valid stays as it is.
+        let _ = self.signals.set_alt_stack(registers.rsp, context.alt_stack);
+        Ok(())
+    }
+
+    pub(crate) fn rt_sigaction(
+        &mut self,
+        host: &mut impl Host,
+        signal: u64,
+        new: u64,
+        old: u64,
+        size: u64,
+    ) -> Reply {
+        if size != SIGNAL_SET {
+            return Err(Errno::EINVAL);
+        }
+        let new = if new == 0 {
+            None
+        } else {
+            words(&self.get::<32>(host, new)?)
+        };
+        let before = self.signals.action(int(signal), new)?;
+        self.put_optional(host, old, &bytes::<4, 32>(before))?;
+        Ok(0)
+    }
+
+    pub(crate) fn rt_sigprocmask(
+        &mut self,
+        host: &mut impl Host,
+        how: u64,
+        set: u64,
+        old: u64,
+        size: u64,
+    ) -> Reply {
+        let before = self.signals.mask();
+        if size != SIGNAL_SET {
+            return Err(Errno::EINVAL);
+        }
+        if set != 0 {
+            let set = self.signal_set(host, set, size)?;
+            self.signals.change_mask(int(how), set)?;
+        }
+        self.put_optional(host, old, &before.to_le_bytes())?;
+        Ok(0)
+    }
+
+    pub(crate) fn rt_sigpending(&mut self, host: &mut impl Host, set: u64, size: u64) -> Reply {
+        if size > SIGNAL_SET {
+            return Err(Errno::EINVAL);
+        }
+        let blocked = self.signals.pending() & self.signals.mask();
+        let part = blocked.to_le_bytes();
+        self.memory
+            .write(host, set, part.get(..size as usize).unwrap_or_default())?;
+        Ok(0)
+    }
+
+    pub(crate) fn sigaltstack(
+        &mut self,
+        host: &mut impl Host,
+        new: u64,
+        old: u64,
+        stack: u64,
+    ) -> Reply {
+        let before = self.signals.alt_stack(stack);
+        if new != 0 {
+            let new = words(&self.get::<24>(host, new)?).ok_or(Errno::EFAULT)?;
+            self.signals.set_alt_stack(stack, new)?;
+        }
+        self.put_optional(host, old, &bytes::<3, 24>(before))?;
+        Ok(0)
+    }
+
+    fn signal_set(&self, host: &mut impl Host, addr: u64, size: u64) -> Result<u64, Errno> {
+        if size != SIGNAL_SET {
+            return Err(Errno::EINVAL);
+        }
+        Ok(u64::from_le_bytes(self.get(host, addr)?))
+    }
+
+    /// Use another mask for the wait that follows. The handler that ends the wait runs with it,
+    /// and returns to the old one.
+    pub(crate) fn wait_with_mask(
+        &mut self,
+        host: &mut impl Host,
+        set: u64,
+        size: u64,
+    ) -> Result<(), Errno> {
+        let set = self.signal_set(host, set, size)?;
+        self.signals.mask_after = Some(self.signals.mask());
+        self.signals.set_mask(set);
+        Ok(())
+    }
+
+    /// Always ends with a signal.
+    pub(crate) fn pause(&mut self, host: &mut impl Host) -> Reply {
+        loop {
+            self.wait(host, &[], u64::MAX)?;
+        }
+    }
+
+    pub(crate) fn rt_sigsuspend(&mut self, host: &mut impl Host, set: u64, size: u64) -> Reply {
+        self.wait_with_mask(host, set, size)?;
+        self.pause(host)
+    }
+
+    pub(crate) fn rt_sigtimedwait(
+        &mut self,
+        host: &mut impl Host,
+        set: u64,
+        info: u64,
+        time: u64,
+        size: u64,
+    ) -> Reply {
+        let set = self.signal_set(host, set, size)?;
+        let time = self.duration(host, time)?;
+        let deadline = host.now(Clock::Monotonic).saturating_add(time);
+        loop {
+            self.check_alarm(host);
+            if let Some(found) = self.signals.take(set) {
+                self.put_optional(host, info, &signal_frame::info_bytes(&found))?;
+                return Ok(found.signal.into());
+            }
+            if self.signals.interrupt() {
+                return Err(Errno::EINTR);
+            }
+            if host.now(Clock::Monotonic) >= deadline {
+                return Err(Errno::EAGAIN);
+            }
+            host.wait(&[], deadline.min(self.alarm.deadline));
+        }
+    }
+
+    fn set_alarm(&mut self, host: &mut impl Host, time: u64, interval: u64) {
+        let deadline = match time {
+            0 => u64::MAX,
+            _ => host.now(Clock::Monotonic).saturating_add(time),
+        };
+        self.alarm = Alarm { deadline, interval };
+        host.interrupt_at(deadline);
+    }
+
+    /// Nanoseconds until the timer rings, at least 1; 0 when it is off.
+    fn alarm_left(&self, host: &mut impl Host) -> u64 {
+        match self.alarm.deadline {
+            u64::MAX => 0,
+            deadline => deadline.saturating_sub(host.now(Clock::Monotonic)).max(1),
+        }
+    }
+
+    /// Returns the seconds that were left, rounded, but never 0 for a timer that was on.
+    pub(crate) fn set_alarm_seconds(&mut self, host: &mut impl Host, seconds: u64) -> Reply {
+        let left = self.alarm_left(host);
+        self.set_alarm(host, u64::from(int(seconds)).saturating_mul(NS_PER_SEC), 0);
+        let rounded = left.saturating_add(NS_PER_SEC / 2) / NS_PER_SEC;
+        Ok(if left == 0 { 0 } else { rounded.max(1) })
+    }
+
+    pub(crate) fn getitimer(&mut self, host: &mut impl Host, which: u64, addr: u64) -> Reply {
+        match int(which) {
+            raw::ITIMER_REAL => {}
+            // They count processor time, which is not measured yet.
+            raw::ITIMER_VIRTUAL | raw::ITIMER_PROF => return Err(Errno::ENOSYS),
+            _ => return Err(Errno::EINVAL),
+        }
+        let interval = layout::timeval(self.alarm.interval);
+        let left = layout::timeval(self.alarm_left(host));
+        self.memory.write(host, addr, &[interval, left].concat())?;
+        Ok(0)
+    }
+
+    pub(crate) fn setitimer(
+        &mut self,
+        host: &mut impl Host,
+        which: u64,
+        new: u64,
+        old: u64,
+    ) -> Reply {
+        let new = if new == 0 {
+            [0; 32]
+        } else {
+            self.get::<32>(host, new)?
+        };
+        let (interval, value) = new.split_at(16);
+        let interval = layout::parse_timeval(interval).ok_or(Errno::EINVAL)?;
+        let value = layout::parse_timeval(value).ok_or(Errno::EINVAL)?;
+        if old != 0 || int(which) != raw::ITIMER_REAL {
+            self.getitimer(host, which, old)?;
+        }
+        self.set_alarm(host, value, interval);
+        Ok(0)
+    }
+}
