@@ -3,6 +3,7 @@
 mod enter;
 mod heap;
 mod host;
+mod threads;
 
 use crate::files::Disk;
 use alloc::format;
@@ -12,14 +13,16 @@ use host::{FileService, Toren};
 use libtoren::{Endpoint, Notification, debug_write, exit, startup::Startup, window};
 use linux_image::input::Input;
 use linux_image::{PAGE, PROGRAM_SPACE};
+use threads::Threads;
 use toren_linux::{
-    Config, Files, Host, HostError, Image, Kind, Outcome, Process, Program, Protection, Registers,
+    Config, Files, Host, HostError, Image, Kind, Process, Program, Protection, Registers,
 };
 
 libtoren::entry!(run);
 
 // Offsets in the mapping window.
 const HEAP: u64 = 0x1000_0000;
+/// The runtime's stacks, one for each thread (`threads.rs`).
 const STACK: u64 = 0x2000_0000;
 const PROGRAM: u64 = 0x3000_0000;
 const INPUT: u64 = 0x3800_0000;
@@ -124,7 +127,11 @@ extern "C" fn begin(startup: u64) -> ! {
     if files.lookup(root, b"tmp") == Err(HostError::NotFound) {
         let _ = files.create(root, b"tmp", Kind::Folder, 0o1777);
     }
-    let mut host = Toren::new(code, files, input, Notification(wake));
+    let threads = match Threads::new(PID, Notification(wake)) {
+        Ok(threads) => threads,
+        Err(e) => fail(&format!("no notification ({e:?})")),
+    };
+    let mut host = Toren::new(code, files, input, threads);
     let mut random = [0; 8];
     if host.random(&mut random).is_err() {
         fail("no random numbers");
@@ -160,52 +167,12 @@ extern "C" fn begin(startup: u64) -> ! {
         rflags: 0x202,
         ..Registers::default()
     };
-    match enter::program(
-        Runtime { host, process },
-        window(STACK) + STACK_SIZE,
-        registers,
-    ) {
-        Err(e) => fail(&format!("this kernel cannot run Linux programs ({e:?})")),
-    }
+    let e = threads::run(Runtime { host, process }, registers);
+    fail(&format!("this kernel cannot run Linux programs ({e:?})"))
 }
 
 impl Runtime {
-    /// Answer a system call. Returns when the program can go on.
-    fn syscall(&mut self, registers: &mut Registers) {
-        let key = self.process.thread();
-        self.process.look(&mut self.host);
-        let mut interrupted = false;
-        loop {
-            let mut outcome = if interrupted {
-                self.process.interrupt(&mut self.host, key, registers)
-            } else {
-                self.process.syscall(&mut self.host, key, registers)
-            };
-            // There is only one process yet.
-            if outcome == Outcome::Fork {
-                let none = Err(HostError::NotSupported);
-                outcome = self.process.forked(&mut self.host, registers, none);
-            }
-            match outcome {
-                Outcome::Continue if self.process.must_stop(key) => interrupted = true,
-                Outcome::Continue => return,
-                Outcome::Wait => self.wait(key),
-                Outcome::Exit(status) => self.end(status.into(), None),
-                Outcome::EndThread => self.end(0, None),
-                Outcome::Killed(signal) => self.end(SIGNALLED + signal, Some(signal)),
-                Outcome::Fork | Outcome::Spawn => fail("a second process"),
-            }
-        }
-    }
-
-    fn wait(&mut self, key: u32) {
-        while !self.process.can_continue(&mut self.host, key) {
-            let deadline = self.process.wakes_at(key).min(self.host.deadline);
-            self.host.sleep(deadline);
-            self.process.look(&mut self.host);
-        }
-    }
-
+    /// Nobody gets the lock after this, so no other thread writes anything more.
     fn end(&mut self, status: u32, signal: Option<u32>) -> ! {
         self.host.finish();
         for number in self.process.unsupported() {

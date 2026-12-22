@@ -68,7 +68,7 @@ Toren when the kernel has what it needs.
 | 3 | Signals with handlers, timers, pipes | done | kernel item 5 |
 | 4 | Several processes: `fork`, `execve`, `wait4`; the BusyBox shell | done | kernel item 6 and [shared state](#processes) |
 | 5 | Dynamically linked programs (`ld.so`, glibc): Bash, coreutils, Perl, Python with SQLite | done | kernel item 8 |
-| 6 | Threads | done | kernel items 5 and 7 |
+| 6 | Threads | done | [up to 16](#on-toren) |
 | 7 | Sockets inside the machine, `select`, `epoll`, `eventfd`; Python's `asyncio` | done, except passing descriptors and datagrams | kernel item 7 and [shared state](#processes) |
 | 8 | Network | | after 0.9 (ADR-0032) |
 | 9 | Graphical programs (the Wayland protocol against our window system) | | far off |
@@ -97,11 +97,18 @@ What a program does not have there yet:
 
 * a terminal that it can ask about or change (`isatty` says no, so `sh` shows no prompt), and Ctrl+D for
   the end of the input, which the kernel does not pass on as a key,
-* a second thread or process (kernel items 6 and 7),
+* a second process (kernel item 6), and more than 16 threads (item 7),
 * signals that arrive while it computes, and handlers for its own faults (item 5),
 * dynamic linking (item 8).
 
 The runtime has 4 MiB for its own bookkeeping, and the program 1 MiB of stack.
+
+Each thread of the program is a thread of the process, with 256 KiB of stack for the runtime that stay for the
+next one (`user/linux-runtime/src/target/threads.rs`). One that waits sleeps on a notification of its own, and
+the thread whose call lets it continue raises that. A slow call to the file service holds up
+the calls of the other threads, not the threads themselves. A signal
+to a thread that computes waits for its next system call. The program is told that there is one processor,
+since the kernel does not say how many there are.
 
 ### Files
 
@@ -259,9 +266,9 @@ None of these is only for Linux; [API.md](API.md) lists most of them for native 
    signal handler gets it on its stack and may change it.
 6. **Copy-on-write clones** of memory (requirement 5) for `fork`. Not for `vfork` and
    `posix_spawn`.
-7. **More than 16 threads per process**, and a way for the runtime to put a thread to sleep until another
-   one wakes it or a time has come. **Wait on an address** (requirement 3) gives that, and is later needed for
-   `futex` in shared memory.
+7. **More than 16 threads per process**. For threads that sleep and wake each other, notifications are enough.
+   **Wait on an address** (requirement 3) would save calls, which is to be measured, and is needed for `futex` in
+   shared memory.
 8. **Executable mappings from a file** behind a capability, for `ld.so`.
 9. **The time page** (requirement 4). Speed only.
 

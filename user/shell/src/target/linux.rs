@@ -442,7 +442,11 @@ impl Shell {
         let grants = [
             grant("program", image.handle(), rights::READ | rights::MAP),
             grant("input", keyboard.object.handle(), shared),
-            grant("wake", keyboard.wake.handle(), rights::RECEIVE),
+            grant(
+                "wake",
+                keyboard.wake.handle(),
+                rights::RECEIVE | rights::SEND,
+            ),
             grant("files", folder.handle(), rights::SEND),
         ];
         let image = image.handle();

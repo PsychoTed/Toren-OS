@@ -28,6 +28,10 @@ RUNS = [
     # Each run finds what the one before left.
     ("linux-disk", ["save"], 60, ""),
     ("linux-disk", ["show"], 60, ""),
+    ("linux-threads", ["alone"], 120, ""),
+    ("linux-threads", ["first-ends"], 30, ""),
+    ("linux-threads", ["exit"], 30, ""),
+    ("linux-threads", ["main-returns"], 30, ""),
 ]
 # What the shell says of the same files.
 SHELL = ("cat /linux/box/twin", b"first\nsecond\nthird, after the move\n")
