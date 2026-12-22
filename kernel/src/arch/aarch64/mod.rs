@@ -1,29 +1,124 @@
-//! aarch64 (ARM64) – stomme.
+//! aarch64 (ARM64): QEMU `virt`, then the Raspberry Pi 5 (docs/AARCH64.md).
 //!
-//! Kompilerar så att arkitekturlagret hålls ärligt, men gör ännu inget
-//! riktigt. Nästa steg: PL011-UART (QEMU `virt` / Raspberry Pi 5),
-//! undantagsvektorer (VBAR_EL1), egna sidtabeller (TTBR1_EL1, W^X via
-//! UXN/PXN, PAN), GIC för avbrott, generisk timer och PSCI för omstart.
+//! The kernel runs on one core, with its own page tables, interrupts, a timer
+//! and threads. User mode (EL0) and the other cores are still stubs.
+//!
+//! **Exception level.** Limine enters in EL2 when the firmware runs there and the
+//! CPU has the Virtualization Host Extensions (the Pi 5 does), else in EL1. With
+//! those extensions the `*_EL1` registers mean EL2's own, so the same code runs
+//! in both, and the hypervisor (ADR-0044) can later work without a switch.
+
+pub mod context;
+mod exceptions;
+mod fdt;
+mod gic;
+pub mod paging;
+mod platform;
+mod psci;
+mod serial;
+pub mod smp;
+mod timer;
 
 use super::{DateTime, Key, Keymap, Protection, Security};
+use crate::mm::{MapFlags, map_phys};
+use core::arch::asm;
 
 pub const NAME: &str = "aarch64";
+/// Kernel stacks that exist after boot: on the first core (the kernel's and the idle thread's;
+/// the fault stack is static) and on each of the others.
+pub const BOOT_STACKS: (usize, usize) = (2, 1);
+/// What the fault report calls an undefined instruction (exception class 0, "unknown reason").
+pub const UNDEFINED_INSTRUCTION: u64 = 0;
 
-pub fn init() {}
-
-/// Stomme: avbrott används inte än på aarch64.
-pub fn interrupts_disable() -> bool {
-    false
+/// Read a 32-bit device register.
+///
+/// # Safety
+/// `at` is a device register, mapped as device memory.
+unsafe fn read32(at: u64) -> u32 {
+    let v: u32;
+    // SAFETY: the caller's promise. A plain load, which hypervisors can emulate.
+    unsafe { asm!("ldr {:w}, [{}]", out(reg) v, in(reg) at, options(nostack, preserves_flags)) };
+    v
 }
 
-pub fn interrupts_restore(_was_on: bool) {}
+/// Write a 32-bit device register, after all earlier writes to memory.
+///
+/// # Safety
+/// As `read32`, and the write must be right for the device.
+unsafe fn write32(at: u64, v: u32) {
+    // SAFETY: the caller's promise.
+    unsafe { asm!("dsb st", "str {:w}, [{}]", in(reg) v, in(reg) at, options(nostack, preserves_flags)) };
+}
+
+/// Does the kernel run in EL2 (with the Virtualization Host Extensions)?
+fn in_el2() -> bool {
+    let el: u64;
+    // SAFETY: reads the current exception level.
+    unsafe { asm!("mrs {}, CurrentEL", out(reg) el, options(nomem, nostack, preserves_flags)) };
+    el >> 2 & 3 == 2
+}
+
+/// Early init: our own stack register and fault handler, then the device tree
+/// and the serial port, so that whatever fails next can be seen.
+pub fn init() {
+    // SAFETY: Limine may enter with SP_EL0 as the stack. Interrupts come on
+    // the exception level's own, so go on with the same stack there. Floating
+    // point stays off: the kernel has no such code.
+    unsafe {
+        asm!("msr daifset, #0xf", "mov {t}, sp", "msr spsel, #1", "mov sp, {t}", "msr cpacr_el1, xzr", "isb", t = out(reg) _, options(preserves_flags));
+    }
+    exceptions::init();
+    if let Some(uart) = platform::init().uart {
+        paging::early_serial(uart.base);
+    }
+}
+
+/// Late init, with memory management: the interrupt controller and the timer.
+pub fn init_late(_acpi: &crate::acpi::Info, trace: bool, _skip_ps2: bool) {
+    let p = platform::get();
+    let (Some((distributor, cpu)), Some(timer_irq)) = (p.gic, p.timer_irq) else {
+        panic!("The device tree describes no GICv2 interrupt controller or no timer");
+    };
+    let map = |phys, size| map_phys(phys, size, MapFlags::MMIO).expect("cannot map the interrupt controller") as u64;
+    // SAFETY: the windows the device tree gives for the controller, mapped for good.
+    unsafe { gic::init(map(distributor, gic::DISTRIBUTOR_SIZE), map(cpu, gic::CPU_INTERFACE_SIZE)) };
+    gic::enable(timer_irq);
+    timer::start();
+    if let Some(irq) = p.uart.and_then(|u| u.irq) {
+        serial::enable_irq();
+        gic::enable(irq);
+    }
+    if trace {
+        crate::println!("Boot: EL{}, GIC {distributor:#x}, timer interrupt {timer_irq}, {} Hz", if in_el2() { 2 } else { 1 }, timer::frequency());
+    }
+    // SError too, from here on: there is a console to report it on.
+    // SAFETY: the vectors, the controller and the timer are ready.
+    unsafe { asm!("msr daifclr, #7", options(nostack, preserves_flags)) };
+}
 
 pub fn interrupts_enabled() -> bool {
-    false
+    let daif: u64;
+    // SAFETY: reads this CPU's masks.
+    unsafe { asm!("mrs {}, daif", out(reg) daif, options(nomem, nostack, preserves_flags)) };
+    daif & 1 << 7 == 0
+}
+
+/// Mask interrupts. Returns whether they were on.
+pub fn interrupts_disable() -> bool {
+    let was_on = interrupts_enabled();
+    // SAFETY: only this CPU's masks; not `nomem`, so no access moves before it.
+    unsafe { asm!("msr daifset, #3", options(nostack, preserves_flags)) };
+    was_on
+}
+
+pub fn interrupts_restore(was_on: bool) {
+    if was_on {
+        context::enable_interrupts();
+    }
 }
 
 pub fn cpu_index() -> usize {
-    0
+    smp::cpu_index()
 }
 
 pub fn timer_latency_us() -> Option<(u64, u64, u64)> {
@@ -32,71 +127,11 @@ pub fn timer_latency_us() -> Option<(u64, u64, u64)> {
 
 pub fn smp_poll() {}
 
-/// Stomme: en kärna.
-pub mod smp {
-    pub fn cpu_index() -> usize {
-        0
-    }
-    pub fn online_count() -> usize {
-        1
-    }
-    pub fn start_aps(_single_cpu: bool) -> usize {
-        // Affinitetsfälten Aff3..Aff0 ur MPIDR_EL1 (bit 39:32 och 23:0).
-        let mpidr: u64;
-        // SAFETY: läser bara ett identitetsregister.
-        unsafe { core::arch::asm!("mrs {}, mpidr_el1", out(reg) mpidr, options(nomem, nostack)) };
-        let _ = crate::cpu::register(crate::cpu::CpuInfo::new(0, mpidr & 0xFF_00FF_FFFF));
-        1
-    }
-    pub fn ap_in_scheduler() {}
-    /// One core: nothing to wake.
-    pub fn kick(_cpu: usize) {}
-    /// Stomme: en kärna, inget att stoppa.
-    pub fn stop_other_cpus() -> (u32, u32) {
-        (0, 0)
-    }
-    pub fn stop_this_cpu() -> ! {
-        super::halt()
-    }
-    pub fn delay_ms(_ms: u64) {}
-    pub fn tlb_shootdown(_start: u64, _pages: u64) {}
-    pub fn shootdowns() -> u64 {
-        0
-    }
-    pub fn shootdown_timeout_mask() -> u64 {
-        0
-    }
-    pub fn stall_check() -> bool {
-        true
-    }
-    pub fn parked_count() -> usize {
-        0
-    }
-    pub fn bootloader_memory_unused() -> bool {
-        true
-    }
-    pub const IRQ_KINDS: [&str; 6] = ["timer", "keyboard", "com1", "tlb_ipi", "spurious", "resched_ipi"];
-    pub const IRQ_RESCHED: usize = 5;
-    pub fn cpus() -> impl Iterator<Item = (usize, [u64; IRQ_KINDS.len()])> {
-        core::iter::once((0, [0; IRQ_KINDS.len()]))
-    }
+pub fn serial_write(byte: u8) {
+    serial::write(byte)
 }
 
-/// Kontextbyte: inte implementerat än (sparar x19–x30 och sp när porten görs).
-pub mod context {
-    pub unsafe fn switch(_old: *mut u64, _new: u64) {
-        unimplemented!()
-    }
-    pub unsafe fn init_stack(top: u64, _arg: u64) -> u64 {
-        top
-    }
-    pub fn enable_interrupts() {}
-}
-
-pub fn init_late(_acpi: &crate::acpi::Info, _trace: bool, _skip_ps2: bool) {}
-
-pub fn serial_write(_byte: u8) {}
-
+/// No PS/2 on this architecture.
 pub fn raw_input() -> Option<super::RawInput> {
     None
 }
@@ -112,33 +147,23 @@ pub fn decode_key_event(_extended: bool, _code: u8) -> Option<Key> {
     None
 }
 
+/// A key from the serial console.
 pub fn poll_serial_key() -> Option<Key> {
-    None
+    super::serial_keys::decode(serial::read()?)
 }
 
-/// The generic timer's virtual count (CNTVCT_EL0) in nanoseconds since reset, or 0 if
-/// firmware left CNTFRQ_EL0 unset. `time::ticks` is derived from this (DOS-222).
+/// Nanoseconds since reset, from the generic timer (`time::ticks`, DOS-222).
 pub fn monotonic_ns() -> u64 {
-    let (count, hz): (u64, u64);
-    // SAFETY: both registers are readable at EL1 and reading them has no side effect.
-    // The ISB keeps the counter read from being taken early.
-    unsafe {
-        core::arch::asm!("isb", "mrs {}, cntvct_el0", out(reg) count, options(nomem, nostack));
-        core::arch::asm!("mrs {}, cntfrq_el0", out(reg) hz, options(nomem, nostack));
-    }
-    if hz == 0 {
-        return 0;
-    }
-    u64::try_from(u128::from(count) * 1_000_000_000 / u128::from(hz)).unwrap_or(u64::MAX)
+    timer::monotonic_ns()
 }
 
-/// Stomme: inget användarläge på aarch64 än.
+/// Stub: SP_EL1 is the thread's own stack already; user mode will need this.
 pub fn set_kernel_stack(_top: u64) {}
 
-/// Stub: the thread pointer (TPIDR_EL0) comes with the aarch64 port.
+/// Stub: the thread pointer (TPIDR_EL0) comes with user mode.
 pub fn set_user_tls(_fs: u64, _gs: u64) {}
 
-/// Stub: the FP/SIMD registers (V0-V31) come with the aarch64 port.
+/// Stub: the FP/SIMD registers (V0-V31) come with user mode.
 pub mod fpu {
     pub struct State;
     impl State {
@@ -151,10 +176,10 @@ pub mod fpu {
 }
 
 pub mod user {
-    /// Stomme: användarläge (EL0) kommer med aarch64-porten.
+    /// Stub: user mode (EL0).
     ///
     /// # Safety
-    /// Samma kontrakt som på x86_64.
+    /// The same contract as on x86_64.
     pub unsafe fn enter(_entry: u64, _stack: u64, _arg: u64) -> ! {
         unimplemented!("aarch64 user mode")
     }
@@ -163,38 +188,77 @@ pub mod user {
     }
 }
 
+/// Sleep until the next interrupt, and take it. A pending interrupt ends `wfi`
+/// even while masked, so none can slip in between the caller's check and the sleep.
 pub fn wait_for_interrupt() {
-    unsafe { core::arch::asm!("wfi") };
+    // SAFETY: sleeps, then turns interrupts on, which is what callers ask for.
+    unsafe { asm!("dsb sy", "wfi", "msr daifclr, #3", options(nostack, preserves_flags)) };
 }
 
 pub fn halt() -> ! {
     loop {
-        unsafe { core::arch::asm!("wfi") };
+        // SAFETY: masks interrupts for good and sleeps.
+        unsafe { asm!("msr daifset, #0xf", "wfi", options(nomem, nostack)) };
     }
 }
 
-/// Testläget: inte implementerat än (blir semihosting eller PSCI i QEMU `virt`).
-pub fn exit_emulator(_code: u8) {}
+/// End QEMU with `code` through semihosting (test mode only; `-semihosting`).
+pub fn exit_emulator(code: u8) {
+    const SYS_EXIT: u64 = 0x18;
+    const APPLICATION_EXIT: u64 = 0x2_0026;
+    let block = [APPLICATION_EXIT, u64::from(code)];
+    // SAFETY: the semihosting call reads the block. Without an emulator that
+    // answers it is an undefined instruction, which test mode reports.
+    unsafe { asm!("hlt #0xf000", inout("x0") SYS_EXIT => _, in("x1") &block, options(nostack)) };
+}
 
 /// No user-space drivers on this architecture yet.
 pub fn stop_drivers() {}
 
 pub fn reboot() -> ! {
+    crate::println!("Restart: firmware (PSCI)");
+    psci::reset();
+    crate::println!("Restart failed: turn the computer off and on.");
     halt()
 }
 
 pub fn poweroff() -> ! {
+    crate::println!("Power off: firmware (PSCI)");
+    psci::power_off();
+    crate::println!("Power off failed: it is now safe to turn the computer off.");
     halt()
 }
 
+/// No clock driver yet.
 pub fn rtc() -> Option<DateTime> {
     None
 }
 
 pub fn cpu_model(buf: &mut [u8; 48]) -> &str {
-    let s = b"ARM64 (okand modell)";
-    buf[..s.len()].copy_from_slice(s);
-    core::str::from_utf8(&buf[..s.len()]).unwrap_or("?")
+    use core::fmt::Write;
+    let midr: u64;
+    // SAFETY: reads an identification register.
+    unsafe { asm!("mrs {}, midr_el1", out(reg) midr, options(nomem, nostack, preserves_flags)) };
+    let (maker, part) = (midr >> 24 & 0xff, midr >> 4 & 0xfff);
+    let name = match (maker, part) {
+        (0x41, 0xd03) => "Cortex-A53",
+        (0x41, 0xd08) => "Cortex-A72",
+        (0x41, 0xd0b) => "Cortex-A76",
+        _ => "ARM64",
+    };
+    struct Text<'a>(&'a mut [u8; 48], usize);
+    impl Write for Text<'_> {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let end = self.1 + s.len();
+            self.0.get_mut(self.1..end).ok_or(core::fmt::Error)?.copy_from_slice(s.as_bytes());
+            self.1 = end;
+            Ok(())
+        }
+    }
+    let mut t = Text(buf, 0);
+    let _ = write!(t, "{name} r{}p{}", midr >> 20 & 0xf, midr & 0xf);
+    let Text(buf, len) = t;
+    core::str::from_utf8(&buf[..len]).unwrap_or("?")
 }
 
 pub fn set_keymap(_map: Keymap) {}
@@ -209,143 +273,80 @@ pub fn keymap() -> Keymap {
 }
 
 pub fn trigger_exception() {
-    unsafe { core::arch::asm!("udf #0") };
+    // SAFETY: an undefined instruction, on purpose (`crash ud`).
+    unsafe { asm!("udf #0") };
 }
 
 pub fn switch_stack(top: u64, f: extern "C" fn() -> !) -> ! {
-    unsafe { core::arch::asm!("mov sp, {0}", "br {1}", in(reg) top, in(reg) f, options(noreturn)) }
+    // SAFETY: a new, mapped stack, and `f` never returns to the old one.
+    unsafe { asm!("mov sp, {0}", "mov x29, xzr", "mov x30, xzr", "br {1}", in(reg) top, in(reg) f, options(noreturn)) }
 }
 
+/// For the layout of the kernel's own memory: the firmware's `kaslr-seed` mixed
+/// with the counter (SplitMix64). Not for keys; see `crate::entropy`.
 pub fn random_u64() -> u64 {
-    // TODO: RNDR (ARMv8.5) finns inte på Pi 5:s Cortex-A76; använd generiska timern + hårdvaru-RNG.
-    0
+    let mut z = platform::get().seed ^ timer::count().wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ z >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ z >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ z >> 31
 }
 
-/// No hardware seed source yet (RNDR is not on the Pi 5's Cortex-A76; its RNG comes later).
+/// No hardware seed source yet: the Cortex-A76 has no RNDR, and the Pi 5's own
+/// random number generator needs a driver.
 pub fn hw_seed(_out: &mut [u64]) -> usize {
     0
 }
 
-/// The generic timer's virtual count, for timing jitter in `crate::entropy`.
+/// The virtual counter, for timing jitter in `crate::entropy`.
 pub fn cycle_counter() -> u64 {
-    let v: u64;
-    unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) v, options(nomem, nostack)) };
-    v
+    timer::count()
 }
 
 pub fn read_fault_address() -> u64 {
-    0
+    let far: u64;
+    // SAFETY: reads the last fault's address.
+    unsafe { asm!("mrs {}, far_el1", out(reg) far, options(nomem, nostack, preserves_flags)) };
+    far
+}
+
+/// The CPU has "privileged access never" (ARMv8.1): the kernel cannot touch
+/// user memory by mistake, as SMAP on x86.
+fn has_pan() -> bool {
+    let mmfr1: u64;
+    // SAFETY: reads an identification register.
+    unsafe { asm!("mrs {}, id_aa64mmfr1_el1", out(reg) mmfr1, options(nomem, nostack, preserves_flags)) };
+    mmfr1 >> 20 & 0xf != 0
+}
+
+/// Called once the kernel's own tables are in use, where nothing is both
+/// writable and executable.
+fn enable_protections() {
+    const WXN: u64 = 1 << 19;
+    const SPAN: u64 = 1 << 23;
+    let mut sctlr: u64;
+    // SAFETY: WXN only takes away the right to run writable memory. With PAN,
+    // SPAN = 0 turns it on at every exception; without PAN the bit must stay 1.
+    unsafe {
+        asm!("mrs {}, sctlr_el1", out(reg) sctlr, options(nomem, nostack, preserves_flags));
+        sctlr |= WXN;
+        if has_pan() {
+            sctlr &= !SPAN;
+            // `msr pan, #1`, which the assembler only knows with ARMv8.1 on.
+            asm!(".inst 0xd500419f", options(nostack, preserves_flags));
+        }
+        asm!("msr sctlr_el1, {}", "isb", "tlbi vmalle1", "dsb nsh", "isb", in(reg) sctlr, options(nostack, preserves_flags));
+    }
 }
 
 pub fn security() -> Security {
     Security {
-        nx: Protection::Unsupported,
-        kernel_wp: Protection::Unsupported,
-        smep: Protection::Unsupported,
-        smap: Protection::Unsupported,
+        nx: Protection::On,
+        kernel_wp: Protection::On,
+        // PXN is part of the base architecture.
+        smep: Protection::On,
+        smap: if has_pan() { Protection::On } else { Protection::Unsupported },
         umip: Protection::Unsupported,
         hw_random: false,
         mem_encryption: None,
-    }
-}
-
-pub mod paging {
-    use crate::mm::{MapError, MapFlags};
-
-    pub fn init() {
-        unimplemented!("aarch64 page tables")
-    }
-    pub fn map(_virt: u64, _phys: u64, _size: u64, _flags: MapFlags) -> Result<(), MapError> {
-        unimplemented!()
-    }
-    pub fn unmap(_virt: u64) -> Option<u64> {
-        None
-    }
-    pub fn unmap_range(_virt: u64, _pages: u64, _freed: impl FnMut(u64)) {}
-    pub fn translate(_virt: u64) -> Option<(u64, u64)> {
-        None
-    }
-    pub fn mapping(_virt: u64) -> Option<(u64, MapFlags)> {
-        None
-    }
-    pub fn page_rights(_virt: u64) -> Option<(bool, bool)> {
-        None
-    }
-    /// No relocated read-only range on aarch64 yet (DOS-188 is x86_64 only).
-    pub fn relro_range() -> (u64, u64) {
-        (0, 0)
-    }
-    pub fn audit() -> crate::mm::WxAudit {
-        crate::mm::WxAudit::default()
-    }
-    pub fn audit_with_capacity(_initial: usize) -> crate::mm::WxAudit {
-        crate::mm::WxAudit::default()
-    }
-    pub fn stats() -> (u64, u64) {
-        (0, 0)
-    }
-    pub const USER_END: u64 = 0x0000_8000_0000_0000;
-    pub fn freeze_kernel_half() {}
-    pub fn root_phys() -> u64 {
-        0
-    }
-    pub fn active_root() -> u64 {
-        0
-    }
-    pub unsafe fn load_root(_root: u64) {}
-    pub fn decode(_e: u64) -> MapFlags {
-        MapFlags::READ
-    }
-    pub fn borrowed(_e: u64) -> bool {
-        false
-    }
-    /// Stomme: TTBR0_EL1 per process när porten görs.
-    pub struct UserTables;
-    /// What a program may do with a page of its own (`mem_protect`).
-    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-    pub enum Access {
-        None,
-        Read,
-        ReadWrite,
-    }
-    impl UserTables {
-        pub fn new() -> Result<UserTables, MapError> {
-            Err(MapError::OutOfMemory)
-        }
-        pub fn root(&self) -> u64 {
-            0
-        }
-        pub fn map(&mut self, _virt: u64, _phys: u64, _flags: MapFlags) -> Result<(), MapError> {
-            Err(MapError::OutOfMemory)
-        }
-        pub fn map_borrowed(&mut self, _virt: u64, _phys: u64, _flags: MapFlags) -> Result<(), MapError> {
-            Err(MapError::OutOfMemory)
-        }
-        pub fn unmap(&mut self, _virt: u64) -> Option<(u64, bool)> {
-            None
-        }
-        pub fn swap_borrowed_readonly(&mut self, _virt: u64, _phys: u64) -> Option<u64> {
-            None
-        }
-        pub fn owned(&self, _virt: u64) -> bool {
-            false
-        }
-        pub fn remove_write(&mut self, _virt: u64) {}
-        pub fn map_changeable(&mut self, _virt: u64, _phys: u64, _flags: MapFlags) -> Result<(), MapError> {
-            Err(MapError::OutOfMemory)
-        }
-        pub fn changeable(&self, _virt: u64) -> bool {
-            false
-        }
-        pub fn protect(&mut self, _virt: u64, _access: Access) {}
-        pub fn table_pages(&self) -> u64 {
-            0
-        }
-        pub fn tables_needed(&self, _virt: u64, _pages: u64) -> u64 {
-            0
-        }
-        pub fn translate(&self, _virt: u64) -> Option<(u64, u64)> {
-            None
-        }
     }
 }

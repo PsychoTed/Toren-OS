@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# Boots the aarch64 kernel in QEMU's `virt` machine (docs/AARCH64.md): make test-arm.
+#
+# The machine is set up like a Raspberry Pi 5 where QEMU can: Cortex-A76, GICv2, a device tree
+# and no ACPI. The kernel exits QEMU through semihosting: code 16 = pass, 17 = fail; anything
+# else (timeout, reboot) is also a failure. Logs end up in build/test-arm/<case>.log.
+#
+# Environment: AAVMF (UEFI firmware), LIMINE_DIR, TEST_TIMEOUT (seconds per case), TEST_JOBS
+# (QEMU instances in parallel), TEST_FILTER (only cases whose name contains the text).
+
+set -u
+cd "$(dirname "$0")/.."
+
+AAVMF=${AAVMF:-/usr/share/qemu-efi-aarch64/QEMU_EFI.fd}
+LIMINE_DIR=${LIMINE_DIR:-vendor/limine}
+TIMEOUT=${TEST_TIMEOUT:-90}
+JOBS=${TEST_JOBS:-$(nproc 2>/dev/null || echo 2)}
+FILTER=${TEST_FILTER:-}
+TARGET=aarch64-unknown-none-softfloat
+OUT=build/test-arm
+KNOWN=tests/aarch64-selftests.txt
+
+# name  exception level the firmware runs at  test value on the boot line  kernel
+CASES="
+boot                el1 boot               release
+boot-el2            el2 boot               release
+selftest            el1 selftest           selftest
+selftest-el2        el2 selftest           selftest
+crash-ud            el1 crash:ud           selftest
+crash-wx            el1 crash:wx           selftest
+crash-wx-el2        el2 crash:wx           selftest
+crash-hhdm          el1 crash:hhdm         selftest
+crash-relro         el1 crash:relro        selftest
+crash-nx            el1 crash:nx           selftest
+crash-null          el1 crash:null         selftest
+crash-stack         el1 crash:stack        selftest
+crash-stack-el2     el2 crash:stack        selftest
+crash-yield-locked  el1 crash:yield_locked selftest
+crash-double-free   el1 crash:double_free  selftest
+crash-bad-order     el1 crash:bad_order    selftest
+crash-switch-state  el1 crash:switch_state selftest
+release-crash-wx    el1 crash:wx           release
+"
+
+for f in "$AAVMF" "$LIMINE_DIR/BOOTAA64.EFI"; do
+    [ -f "$f" ] || { echo "Missing $f." >&2; exit 2; }
+done
+rm -rf "$OUT" && mkdir -p "$OUT"
+
+# The self-tests on the kernel: every failure is a known one, and every known one still fails.
+check_selftests() {
+    local log=$1 total failed known
+    total=$(awk '$1 == "total" { print $2 }' "$KNOWN")
+    grep -qE "^TEST: result (pass|fail) passed=[0-9]+ total=$total\$" "$log" ||
+        { echo "the number of self-tests is not $total"; return 1; }
+    failed=$(sed -nE 's/^TEST: selftest ([a-z0-9_]+) fail ms=.*/\1/p' "$log" | sort)
+    known=$(awk '!/^#/ && NF && $1 != "total" { print $1 }' "$KNOWN" | sort)
+    diff <(echo "$known") <(echo "$failed") > "$log.diff" && return 0
+    sed -nE 's/^< (.+)/passes now, remove it from the list: \1/p; s/^> (.+)/fails: \1/p' "$log.diff"
+    return 1
+}
+
+run_case() {
+    local name=$1 level=$2 value=$3 kernel=$4 dir=kernel/target img="$OUT/$1.img" log="$OUT/$1.log" machine code why=
+    [ "$kernel" = selftest ] && dir=kernel/target/selftest
+    machine=virt,gic-version=2,acpi=off
+    [ "$level" = el2 ] && machine+=,virtualization=on
+    printf 'timeout: 0\n\n/Toren OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    resolution: 1024x768\n    cmdline: test=%s boottrace\n' \
+        "$value" > "$OUT/$name.conf"
+    mformat -C -i "$img" -T 131072 -h 64 -s 32 -F :: &&
+        mmd -i "$img" ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine &&
+        mcopy -i "$img" "$LIMINE_DIR/BOOTAA64.EFI" ::/EFI/BOOT/BOOTAA64.EFI &&
+        mcopy -i "$img" "$dir/$TARGET/release/kernel" ::/boot/kernel &&
+        mcopy -i "$img" "$OUT/$name.conf" ::/boot/limine/limine.conf ||
+        { echo "FAIL     $name (no boot image)"; return 1; }
+    timeout "$TIMEOUT" qemu-system-aarch64 -M "$machine" -cpu cortex-a76 -m 512M -bios "$AAVMF" \
+        -drive "file=$img,format=raw,if=virtio" -device ramfb -display none -no-reboot \
+        -semihosting -serial "file:$log.raw" -monitor none > "$OUT/$name.qemu.log" 2>&1
+    code=$?
+    rm -f "$img"
+    tr -d '\r' < "$log.raw" > "$log"; rm -f "$log.raw"
+    grep -qx "Boot: EL${level#el}, .*" "$log" || why="did not run at ${level^^}"
+    grep -q '^TEST: boot_stacks pass' "$log" || why="boot_stacks"
+    if [ "$value" = selftest ]; then
+        # Known failures make the kernel's own verdict a fail (code 17).
+        [ "$code" = 16 ] || [ "$code" = 17 ] || why="QEMU code $code"
+        grep -q '^TEST: leak_check pass' "$log" || why="leak_check"
+        [ -n "$why" ] || why=$(check_selftests "$log")
+    elif [ "$code" != 16 ]; then
+        why="QEMU code $code"
+    fi
+    if [ -n "$why" ]; then
+        echo "FAIL     $name ($why)"
+        tail -n 40 "$log" | sed 's/^/    | /'
+        return 1
+    fi
+    echo "OK       $name"
+}
+
+export -f run_case check_selftests
+export AAVMF LIMINE_DIR TIMEOUT TARGET OUT KNOWN
+awk -v f="$FILTER" 'NF && index($1, f)' <<< "$CASES" > "$OUT/cases"
+[ -s "$OUT/cases" ] || { echo "No case matches '$FILTER'." >&2; exit 2; }
+if xargs -P "$JOBS" -L 1 bash -c 'run_case "$@"' _ < "$OUT/cases"; then
+    echo "All $(wc -l < "$OUT/cases") aarch64 cases passed."
+else
+    echo "At least one aarch64 case failed (logs in $OUT)." >&2
+    exit 1
+fi

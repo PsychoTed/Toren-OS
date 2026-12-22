@@ -102,7 +102,7 @@ Language and keyboard layout are separate settings and are set on the boot line 
 * Serial console (COM1) mirrors everything, and accepts input: `make run-serial`
 * Fault screen for CPU exceptions instead of silent reboot (`crash` tests it)
 * Shell with line editing, history (up/down arrows), Tab completion, Ctrl+C, Ctrl+L; console scrollback (PgUp/PgDn or Shift+PgUp/PgDn; keypad 9/3 with Num Lock off) and freeze (Pause/Scroll Lock)
-* Architecture layer: everything CPU-specific lives in `kernel/src/arch/<arch>/`. aarch64 already compiles (as a skeleton)
+* Architecture layer: everything CPU-specific lives in `kernel/src/arch/<arch>/`. aarch64 boots in QEMU to the recovery screen, without programs yet ([docs/AARCH64.md](docs/AARCH64.md))
 
 ## Commands
 
@@ -159,7 +159,7 @@ Requires Linux (or WSL2 on Windows, or macOS with the Homebrew equivalents).
 ```sh
 # 1. Rust (stable, no nightly needed)
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-rustup target add x86\_64-unknown-none aarch64-unknown-none
+rustup target add x86\_64-unknown-none aarch64-unknown-none-softfloat
 
 # 2. Tools (Debian/Ubuntu)
 sudo apt install qemu-system-x86 xorriso git make ovmf mtools dosfstools gdisk
@@ -169,6 +169,7 @@ make run          # QEMU window, BIOS boot
 make run-uefi     # QEMU window, UEFI boot (OVMF)
 make run-serial   # no graphics: your terminal becomes the system console (Ctrl+A X exits)
 make check-arm    # checks that the kernel compiles for aarch64
+make test-arm     # boots it in QEMU (qemu-system-arm, qemu-efi-aarch64, docs/AARCH64.md)
 make test         # automated tests in QEMU, BIOS + UEFI (docs/TESTING.md)
 ```
 
@@ -198,7 +199,7 @@ kernel/
   src/time.rs                uptime and sleep
   src/arch/mod.rs            the architecture interface
   src/arch/x86\_64/           page tables, GDT/TSS, IDT, APIC, interrupts, PS/2, serial port, RTC
-  src/arch/aarch64/          skeleton
+  src/arch/aarch64/          page tables, exceptions, GICv2, generic timer, PL011, PSCI, device tree
 user/                        user-mode programs (boot modules): drivers (xhci, virtio-blk, ahci),
                              tfs-server/tfs-client, installer, image-decoder, GUI compositor and
                              clients, libtoren (see user/README.md)
@@ -260,7 +261,7 @@ address spaces flushes the TLB.
 * The triple fault seen a few times in CI in the `ap-alloc-fail` case is not explained yet.
 * Tested mostly in QEMU; a handful of real machines are listed in [docs/HARDWARE.md](docs/HARDWARE.md).
 * KASLR falls back to TSC if the CPU lacks RDRAND, which is weak randomness.
-* aarch64 compiles but does not boot.
+* aarch64 boots in QEMU only: one core, no user mode, so no shell. Not yet on a Raspberry Pi.
 
 ## License
 

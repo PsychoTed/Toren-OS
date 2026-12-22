@@ -1,6 +1,6 @@
 # Automated tests on every pull request and on main (docs/TESTING.md "In CI").
 # Runs what `make test` runs, split over parallel jobs: builds both kernels (release + self-tests)
-# and the ISO, checks the aarch64 skeleton and boots the test cases in QEMU (BIOS + UEFI). Without
+# and the ISO, checks that the aarch64 kernel compiles and boots the test cases in QEMU (BIOS + UEFI). Without
 # KVM (TCG), as locally. `qemu` is the required check: it passes when the jobs it names passed.
 name: test
 
@@ -147,6 +147,30 @@ jobs:
             build/test/*.log
             build/test/*.hang
             build/test/*.crash1/
+
+  # The aarch64 kernel in QEMU's `virt` machine (docs/AARCH64.md). Not among the jobs that
+  # `qemu` requires until it has proven stable.
+  aarch64:
+    needs: changes
+    if: needs.changes.outputs.docs-only != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - name: Tools
+        uses: ./.github/actions/apt-packages
+        with:
+          packages: qemu-system-arm qemu-efi-aarch64 mtools
+      - name: Rust (per rust-toolchain.toml)
+        run: rustup show
+      - name: Build both kernels and run the test cases
+        run: make test-arm
+      - name: Save logs
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: test-logs-aarch64
+          path: build/test-arm/*.log
 
   # The check that branch protection requires. It always reports: a skipped or cancelled job must
   # not pass for a tested one, so only a docs-only pull request may skip the cases.

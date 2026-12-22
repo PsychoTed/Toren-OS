@@ -1,0 +1,29 @@
+# Self-tests that cannot pass on aarch64 yet, with what they wait for. tests/aarch64.sh fails
+# if any other self-test fails, and also if one of these passes: whoever ports the missing part
+# removes its lines here in the same PR. First the exact number of self-tests in the aarch64
+# self-test kernel (tests/selftests.txt holds the one of x86_64).
+total 81
+
+# Need user mode (EL0): page tables for a process, programs built for aarch64.
+acpi_server
+address_space
+address_space_smp
+alias_detection
+argon2_budget
+aslr
+display
+elf_load
+input
+ipc_demo
+map_new
+map_new_smp
+mem_objects
+mem_protect
+mem_revoke
+mem_stale_record
+process_spawn
+programs
+table_quota
+unmap_batch
+user_protect
+user_relro
