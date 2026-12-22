@@ -124,17 +124,17 @@ const CASE_SESSION_LAUNCHER: u8 = 233;
 
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 pub static BOOT_START_TSC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+#[cfg(all(feature = "hypervisor", feature = "selftest", target_arch = "x86_64"))]
 const CASE_VIRTUAL_CPU_CHECK: u8 = 248;
-#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+#[cfg(all(feature = "hypervisor", feature = "selftest", target_arch = "x86_64"))]
 const CASE_VIRTUAL_MEMORY_CHECK: u8 = 252;
-#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+#[cfg(all(feature = "hypervisor", feature = "selftest", target_arch = "x86_64"))]
 const CASE_VIRTUAL_GUEST: u8 = 251;
-#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+#[cfg(all(feature = "hypervisor", feature = "selftest", target_arch = "x86_64"))]
 const CASE_VIRTUAL_GUEST_EXTENDED: u8 = 250;
-#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+#[cfg(all(feature = "hypervisor", feature = "selftest", target_arch = "x86_64"))]
 const CASE_VIRTUAL_GUEST_RESTRICTIONS: u8 = 249;
-#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+#[cfg(all(feature = "hypervisor", feature = "selftest", target_arch = "x86_64"))]
 const CASE_VIRTUAL_MACHINE: u8 = 222;
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
 const CASE_DRIVER_VM: u8 = 221;
@@ -232,17 +232,17 @@ pub fn set(value: &str) {
             arch::set_test_source(source);
             if source == "none" { CASE_TIMER_FAILURE } else { CASE_BOOT }
         }
-        #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+        #[cfg(all(feature = "hypervisor", feature = "selftest", target_arch = "x86_64"))]
         "virtual_cpu_check" => CASE_VIRTUAL_CPU_CHECK,
-        #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+        #[cfg(all(feature = "hypervisor", feature = "selftest", target_arch = "x86_64"))]
         "virtual_memory_check" => CASE_VIRTUAL_MEMORY_CHECK,
-        #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+        #[cfg(all(feature = "hypervisor", feature = "selftest", target_arch = "x86_64"))]
         "virtual_guest" => CASE_VIRTUAL_GUEST,
-        #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+        #[cfg(all(feature = "hypervisor", feature = "selftest", target_arch = "x86_64"))]
         "virtual_guest_extended" => CASE_VIRTUAL_GUEST_EXTENDED,
-        #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+        #[cfg(all(feature = "hypervisor", feature = "selftest", target_arch = "x86_64"))]
         "virtual_guest_restrictions" => CASE_VIRTUAL_GUEST_RESTRICTIONS,
-        #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+        #[cfg(all(feature = "hypervisor", feature = "selftest", target_arch = "x86_64"))]
         "virtual_machine" => CASE_VIRTUAL_MACHINE,
         #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
         "driver_vm" => CASE_DRIVER_VM,
@@ -317,7 +317,7 @@ fn crash_case() -> Option<Crash> {
 
 /// Check whether the CPU exposes the features required by the test guest.
 /// This only queries CPU capabilities.
-#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+#[cfg(all(feature = "hypervisor", feature = "selftest", target_arch = "x86_64"))]
 fn virtual_cpu_check() -> ! {
     use x86_vcpu::{X86NestedPagingFormat, initialize_hardware_support, selected_nested_paging_format};
 
@@ -360,25 +360,25 @@ pub fn run() -> ! {
         line(format_args!("error selftests_not_built"));
         exit(false);
     }
-    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+    #[cfg(all(feature = "hypervisor", feature = "selftest", target_arch = "x86_64"))]
     if CASE.load(Ordering::Relaxed) == CASE_VIRTUAL_CPU_CHECK {
         virtual_cpu_check();
     }
-    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+    #[cfg(all(feature = "hypervisor", feature = "selftest", target_arch = "x86_64"))]
     if CASE.load(Ordering::Relaxed) == CASE_VIRTUAL_MEMORY_CHECK {
-        let ok = crate::virtual_guest::memory_selftest();
+        let ok = crate::virtual_guest::tests::memory_selftest();
         line(format_args!("virtual_memory_check {}", if ok { "pass" } else { "fail" }));
         exit(ok);
     }
-    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+    #[cfg(all(feature = "hypervisor", feature = "selftest", target_arch = "x86_64"))]
     if matches!(CASE.load(Ordering::Relaxed), CASE_VIRTUAL_GUEST | CASE_VIRTUAL_GUEST_EXTENDED | CASE_VIRTUAL_GUEST_RESTRICTIONS) {
         let extended = CASE.load(Ordering::Relaxed) == CASE_VIRTUAL_GUEST_EXTENDED;
         let restrictions = CASE.load(Ordering::Relaxed) == CASE_VIRTUAL_GUEST_RESTRICTIONS;
-        let result = crate::virtual_guest::run_selftest(extended, restrictions);
+        let result = crate::virtual_guest::tests::run_selftest(extended, restrictions);
         line(format_args!("virtual_guest {} detail={result:?}", if result.is_ok() { "pass" } else { "fail" }));
         exit(result.is_ok());
     }
-    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+    #[cfg(all(feature = "hypervisor", feature = "selftest", target_arch = "x86_64"))]
     if case == CASE_VIRTUAL_MACHINE {
         let ok = crate::virtual_guest::vm::test();
         line(format_args!("virtual_machine {}", if ok { "pass" } else { "fail" }));
