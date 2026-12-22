@@ -178,7 +178,7 @@ extern "C" fn kmain2() -> ! {
         crate::println!("Boot: PCI skipped (pci=off)");
     } else {
         mark("PCI begin");
-        arch::pci::init(acpi.mcfg, trace);
+        arch::pci::init(trace);
         mark("PCI done");
     }
     boot_stage(BootStage::Ready);

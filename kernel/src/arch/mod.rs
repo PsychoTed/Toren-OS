@@ -31,6 +31,14 @@
 //! - `paging::{init, map, unmap, translate, page_rights, audit, stats}`
 
 mod keymap;
+pub(crate) mod pci;
+mod pci_ahci;
+pub(crate) mod pci_dma;
+mod pci_irq;
+mod pci_lpss;
+mod pci_nvme;
+mod pci_virtio;
+mod pci_xhci;
 mod ring;
 mod serial_keys;
 
