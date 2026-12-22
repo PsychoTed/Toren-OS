@@ -1298,6 +1298,12 @@ impl<D: BlockDevice> Fs<D> {
         })
     }
 
+    /// Whether a change failed half-way: nothing can change or be committed before
+    /// [`discard`](Self::discard), which also drops the changes before it.
+    pub fn is_aborted(&self) -> bool {
+        self.aborted
+    }
+
     /// Runs a pool-level change (volumes, snapshots, limits) under the same rule as
     /// [`guarded`](Self::guarded).
     fn atomic<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, FsError>) -> Result<T, FsError> {

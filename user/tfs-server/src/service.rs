@@ -21,6 +21,11 @@ use tfs::tree::TreeError;
 
 #[path = "objects.rs"]
 pub mod objects;
+#[path = "trees.rs"]
+pub mod trees;
+#[cfg(test)]
+#[path = "trees_tests.rs"]
+mod trees_tests;
 
 /// The RAM pool: 2048 blocks of 4 KiB (8 MiB). About 4 MiB of it holds file data; the rest is
 /// TFS's fixed areas and reserve (measured 2026-12-15: 4 MiB pools hold only about 1 MiB).
@@ -58,6 +63,8 @@ pub struct Service<D: BlockDevice = MemDevice> {
     sealed: bool,
     /// Per-object grants for `tfs-powerbox` ([`objects`]): in memory only, gone at restart.
     grants: objects::Grants,
+    /// Clients that work in a folder by object number ([`trees`]).
+    trees: trees::Trees,
 }
 
 /// The secrets of a new encrypted pool (docs/CRYPTO.md, "Key slots"). The recovery key is
@@ -204,7 +211,7 @@ fn code(e: FsError) -> Code {
         | FsError::FileTooLarge
         | FsError::NoObjectNumbers
         | FsError::BucketFull => ERR_NO_SPACE,
-        FsError::InvalidName => ERR_INVALID_NAME,
+        FsError::InvalidName | FsError::InvalidLinkTarget => ERR_INVALID_NAME,
         FsError::InvalidRename => ERR_INVALID_RENAME,
         _ => ERR_INTERNAL,
     }
@@ -399,6 +406,7 @@ impl<D: BlockDevice> Service<D> {
             vol,
             sealed,
             grants: objects::Grants::default(),
+            trees: trees::Trees::default(),
         };
         for (path, data) in SEED {
             service.write(path, 0, data).map_err(|_| FsError::Aborted)?;
@@ -442,12 +450,16 @@ impl<D: BlockDevice> Service<D> {
     fn serve(mut fs: Fs<D>, now_ns: u64, sealed: bool) -> Result<Self, FsError> {
         fs.set_time(now_ns);
         let vol = fs.volume_by_name(VOLUME)?.ok_or(FsError::NoSuchName)?;
-        Ok(Service {
+        let mut service = Service {
             fs: Some(fs),
             vol,
             sealed,
             grants: objects::Grants::default(),
-        })
+            trees: trees::Trees::default(),
+        };
+        // What a crash left. If it cannot be removed it only takes room.
+        let _ = service.empty_unlinked();
+        Ok(service)
     }
 
     /// The pool is encrypted.
@@ -467,6 +479,9 @@ impl<D: BlockDevice> Service<D> {
         out: &mut [u8],
         now_ns: u64,
     ) -> (u32, usize) {
+        if !matches!(op, LIST | READ) {
+            self.settle();
+        }
         if let Some(fs) = &mut self.fs {
             fs.set_time(now_ns);
         }
@@ -596,7 +611,7 @@ impl<D: BlockDevice> Service<D> {
             .ok_or(ERR_NOT_FOUND)?;
         let result = match entry.kind {
             ObjKind::Dir => fs.rmdir(vol, dir, name),
-            ObjKind::File | ObjKind::Symlink => fs.unlink(vol, dir, name),
+            ObjKind::File | ObjKind::Symlink => self.unlink(dir, name, entry.obj),
         };
         self.finish(result)
     }
@@ -608,7 +623,7 @@ impl<D: BlockDevice> Service<D> {
         let (fs, vol) = self.fs()?;
         let from_dir = fs.resolve(vol, from_parent).map_err(code)?;
         let to_dir = fs.resolve(vol, to_parent).map_err(code)?;
-        let result = fs.rename(vol, from_dir, from_name, to_dir, to_name);
+        let result = self.rename_held((from_dir, from_name), (to_dir, to_name));
         self.finish(result)
     }
 
@@ -635,11 +650,16 @@ impl<D: BlockDevice> Service<D> {
         match result.and_then(|()| fs.commit().map(drop)) {
             Ok(()) => Ok(0),
             Err(e) => {
-                if fs.discard().is_err() {
-                    self.remount();
-                }
+                self.drop_changes();
                 Err(code(e))
             }
+        }
+    }
+
+    /// Drop everything since the last commit.
+    fn drop_changes(&mut self) {
+        if self.fs.as_mut().is_some_and(|fs| fs.discard().is_err()) {
+            self.remount();
         }
     }
 

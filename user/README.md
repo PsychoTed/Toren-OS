@@ -145,8 +145,8 @@ rights, app, name}` under a new badge, and the reply carries a send capability o
 endpoint with that badge plus the object's and its folder's numbers (protocol 3, version 3,
 `tfs-protocol.rs`). `GRANT_OBJECT` (op 13) grants by those two numbers instead of a path, so a grant
 the user kept (ADR-0037 step 4b) follows the file through renames; it refuses an object in or
-below a settings directory or `/config/powerbox`, the powerbox's own directory, which no other
-client can reach. A badged call reaches only its
+below a settings directory, `/config/powerbox`, the powerbox's own directory, which no other
+client can reach, or `/config/unlinked` (below). A badged call reaches only its
 row's object: `STAT`, `READ_AT`, `LIST_AT`, `OPEN` (a relative path below a folder, no `.` or
 `..`, never into a settings directory, rights at most the folder's), `CREATE`, and
 `REPLACE_BEGIN`/`_CHUNK`/`_COMMIT`, which stage up to 1 MiB in memory (2 MiB for all saves at once)
@@ -158,6 +158,20 @@ in memory and are gone at restart. The client side is the L3 crate `toren-fs` (`
 `Grantor`). The kernel gives an unbadged sender only to the powerbox (`apps/powerbox`) and to the
 test case `tfs`, whose `tfs-client powerbox-check <folder>` grants a folder and then works only
 through the badged capabilities.
+
+**Folders for Linux programs.** `TREE` (op 14, path based) opens a folder as a *tree*: the server makes
+an endpoint for it and replies with a transferable SEND capability and the folder's object number. The
+ops 40-57 on that endpoint (`tfs-server/src/trees.rs`) are what a Linux file system needs: they name
+objects by number, and only those that this client found by name from the root, or made, are accepted.
+Symbolic links are read, never followed. `/`, settings directories, the server's own directories and
+every folder above one of them are refused. The tree ends when the last capability is gone. At most 8
+at a time, served by a thread of their own.
+
+A client can hold an object, so that it stays when its last name goes: it then moves to
+`/config/unlinked`, which no client can reach, and is removed when nobody holds it or at the next mount.
+Changes through a tree wait in the open transaction for at most a second or 1 MiB, and are committed
+before any other client's change, so that a failure of one cannot discard the other. If waiting changes
+are lost anyway, every tree fails with error 24 for good. The only client is `linux-runtime`.
 
 ## Unlocking the disk at boot (`unlock`)
 

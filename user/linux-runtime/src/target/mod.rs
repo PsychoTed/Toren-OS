@@ -4,15 +4,16 @@ mod enter;
 mod heap;
 mod host;
 
+use crate::files::Disk;
 use alloc::format;
 use alloc::vec::Vec;
 use core::ops::Range;
-use host::Toren;
-use libtoren::{Notification, debug_write, exit, startup::Startup, window};
+use host::{FileService, Toren};
+use libtoren::{Endpoint, Notification, debug_write, exit, startup::Startup, window};
 use linux_image::input::Input;
 use linux_image::{PAGE, PROGRAM_SPACE};
 use toren_linux::{
-    Config, Host, HostError, Image, Outcome, Process, Program, Protection, Registers,
+    Config, Files, Host, HostError, Image, Kind, Outcome, Process, Program, Protection, Registers,
 };
 
 libtoren::entry!(run);
@@ -69,7 +70,8 @@ extern "C" fn begin(startup: u64) -> ! {
     let startup = unsafe { &*(startup as *const Startup<'_>) };
     let mut words = startup.args().split_whitespace();
     let mut number = || u64::from_str_radix(words.next()?, 16).ok();
-    let (Some(base), Some(from), Some(len)) = (number(), number(), number()) else {
+    let numbers = [number(), number(), number(), number()];
+    let [Some(base), Some(from), Some(len), Some(root)] = numbers else {
         fail("this program is started with the command `linux`");
     };
     let args: Vec<&[u8]> = words.map(str::as_bytes).collect();
@@ -80,8 +82,8 @@ extern "C" fn begin(startup: u64) -> ! {
         [b'/', ..] => name.to_vec(),
         _ => [b"/bin/", *name].concat(),
     };
-    let capabilities = ["program", "input", "wake"].map(|name| startup.capability(name));
-    let [Some(object), Some(input), Some(wake)] = capabilities else {
+    let capabilities = ["program", "input", "wake", "files"].map(|name| startup.capability(name));
+    let [Some(object), Some(input), Some(wake), Some(files)] = capabilities else {
         fail("a capability is missing");
     };
     let at = window(INPUT);
@@ -117,7 +119,12 @@ extern "C" fn begin(startup: u64) -> ! {
         .filter(|s| s.prot == Protection::ReadExecute)
         .map(|s| base + s.start..base + s.end)
         .collect();
-    let mut host = Toren::new(code, input, Notification(wake));
+    let mut files = Disk::new(FileService(Endpoint(files)), root);
+    // Programs count on it. Whether it can be made matters only to those that use it.
+    if files.lookup(root, b"tmp") == Err(HostError::NotFound) {
+        let _ = files.create(root, b"tmp", Kind::Folder, 0o1777);
+    }
+    let mut host = Toren::new(code, files, input, Notification(wake));
     let mut random = [0; 8];
     if host.random(&mut random).is_err() {
         fail("no random numbers");

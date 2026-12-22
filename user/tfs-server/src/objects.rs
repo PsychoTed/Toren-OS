@@ -187,6 +187,7 @@ impl<D: BlockDevice> Service<D> {
         if badge == 0 && !matches!(op, GRANT | GRANT_OBJECT | REVOKE | REVOKE_APP) {
             return done(self.handle(Access::Powerbox, op, payload, out, now_ns));
         }
+        self.settle();
         if let Some(fs) = &mut self.fs {
             fs.set_time(now_ns);
         }

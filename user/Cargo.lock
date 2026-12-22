@@ -1403,7 +1403,9 @@ version = "0.1.0"
 dependencies = [
  "libtoren",
  "linked_list_allocator",
+ "proptest",
  "tfs",
+ "toren-linux",
  "zeroize",
 ]
 

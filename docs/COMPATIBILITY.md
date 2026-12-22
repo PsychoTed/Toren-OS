@@ -82,7 +82,8 @@ program, at a fixed address or position independent. With a path from `/` it is 
 from another partition with `foreign copy`, otherwise a boot module. The shell makes one file of the program and `linux-runtime`
 (`user/linux-image`), so that the kernel's ordinary loader starts both, and the runtime
 (`user/linux-runtime`) answers the program's system calls with the library. The process gets that file to
-read, and what the user types to it, and nothing else. Toren ships no Linux programs; the test `linux-programs` adds its own to a test image.
+read, what the user types to it and its folder ("Files" below), and nothing else. Toren ships no Linux
+programs; the test `linux-programs` adds its own to a test image.
 
 Tried on an HP laptop with an AMD E2-9000e (2026-12-22): two C programs and one in Rust, with
 arguments, floating point, the heap and a sleep. How long a system call takes is not measured yet.
@@ -96,15 +97,13 @@ What a program does not have there yet:
 
 * a terminal that it can ask about or change (`isatty` says no, so `sh` shows no prompt), and Ctrl+D for
   the end of the input, which the kernel does not pass on as a key,
-* files that remain: its files are in its own memory
-  and are gone when it ends,
 * a second thread or process (kernel items 6 and 7),
 * signals that arrive while it computes, and handlers for its own faults (item 5),
 * dynamic linking (item 8),
 * `mprotect` to no access is remembered but not enforced, and read-only memory cannot be made writable
   again (item 4).
 
-The runtime has 4 MiB for its own bookkeeping, which today also holds the program's files, and the program 1 MiB of stack.
+The runtime has 4 MiB for its own bookkeeping, and the program 1 MiB of stack.
 
 ### Files
 
@@ -116,8 +115,21 @@ sees only that tree; `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom`, `/
 
 TFS stores what a host over it needs: inodes, several names per file, atomic rename, changed times that
 can be set (`cp -p`, `tar` and `make` do that), symbolic links and permission bits. Owners are not
-needed: everything belongs to the program's one user, and giving a file away is refused. The host itself
-is not written yet, so a program's files on Toren are gone when it ends.
+needed: everything belongs to the program's one user, and giving a file away is refused.
+
+On Toren the root is the folder `/linux`, the same for every Linux program, made by the shell the first
+time. The user moves files in and out of it with the ordinary commands. The process gets one capability,
+for that folder only, and no path: it names objects by number, and the file service (`trees.rs` in
+`user/tfs-server`) accepts only the root and what the program found or made from there. So `..` and
+links to elsewhere lead to nothing outside, whatever the runtime does. A link to `/a` means `/linux/a`,
+as the runtime follows it and the file service never does.
+
+* A file that is removed or replaced while a program has it open stays until it is closed. Until then it
+  lies in `/config/unlinked`, which nobody can open, and which is emptied when the disk is mounted.
+* Changes are visible to others at once, and are saved after at most a second or a megabyte, when
+  another program changes something, or when the program asks (`fsync`). A power cut in between loses
+  those changes, but not half of one. If saving fails, the program gets errors from then on.
+* Permission bits are stored for the Linux programs. Toren's own programs neither see nor need them.
 
 Known differences from Linux, accepted for now: access times are not kept (like `noatime`), a shared
 writable mapping of a file is refused with `ENODEV`, and a private mapping is a copy made at `mmap`.

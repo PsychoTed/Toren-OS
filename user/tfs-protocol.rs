@@ -4,7 +4,8 @@
 //! Ops 10-12 (`GRANT`, `REVOKE`, `REVOKE_APP`) come only through the `tfs-powerbox` endpoint
 //! without a badge; ops 20-27 only through a capability that `GRANT`, `OPEN` or `CREATE`
 //! minted (a badged sender on `tfs-powerbox`, ADR-0037): they name no path, the badge selects
-//! one file or folder. See user/README.md, "TFS file service".
+//! one file or folder. Op 14 (`TREE`) mints a capability of another kind, for the ops 40-57 only: they
+//! name objects by number inside one folder. See user/README.md, "TFS file service".
 
 use libtoren::wire::{DecodeError, Packet, header};
 
@@ -61,6 +62,11 @@ pub const REVOKE_APP: u32 = 12;
 /// has now. `ERR_NOT_FOUND` once it was removed or moved to another folder; `ERR_DENIED` if
 /// `parent` lies in a protected directory.
 pub const GRANT_OBJECT: u32 = 13;
+/// Only on `tfs`: path of a folder. Reply: `u64 node` of that folder, and one capability
+/// (attached) for the tree ops below, which reach everything in the folder and nothing else.
+/// Refused for a folder with a protected directory in it, so also for `/`.
+/// `ERR_GRANTS_FULL` when the server serves too many trees.
+pub const TREE: u32 = 14;
 
 /// Object op: empty. Reply: `u8 kind`, `u8 rights`, `u64 size` (0 for a folder),
 /// `u64 modified` (ns), display name (the name it was granted, opened or created under).
@@ -90,6 +96,63 @@ pub const REPLACE_CHUNK: u32 = 26;
 /// identity, so every grant to it stays valid. Reply: empty. `ERR_REPLACE_STATE` without a
 /// begun replace or with the wrong byte count (the replace is dropped either way).
 pub const REPLACE_COMMIT: u32 = 27;
+
+/// Tree ops, through a capability from `TREE`: files as Linux programs use them. They name objects
+/// by number (`node`), which only works for those that the client found from the folder down, and
+/// has not forgotten: the server keeps the last few thousand and those that are held. A symbolic
+/// link is an object like others: the client decides where it leads.
+///
+/// Changes reach the disk within about a second, with `TREE_SYNC`, or when the last sender is gone.
+/// If they cannot, every later op fails with `ERR_LOST`.
+///
+/// `META` is [`META_SIZE`] bytes: `u64 node`, `u64 size`, `u64 modified` (ns), `u32 links` (0: it has
+/// no name any more), `u16 permissions` ([`NO_PERMISSIONS`]: never set), `u8 kind`, 0.
+///
+/// `u64 folder`, name. Reply: `META`.
+pub const TREE_LOOKUP: u32 = 40;
+/// `u64 node`. Reply: `META`.
+pub const TREE_STAT: u32 = 41;
+/// `u64 folder`, `u32 start`. Reply: `u32 total`, then entries from `start` while they fit:
+/// `u64 node`, `u8 kind`, `u8 name_len`, name. This does not make the nodes known.
+pub const TREE_LIST: u32 = 42;
+/// `u64 file`, `u64 offset`, `u32 len`. Reply: the bytes, fewer at the end of the file or of the
+/// message.
+pub const TREE_READ: u32 = 43;
+/// `u64 file`, `u64 offset` ([`APPEND`]: at the end), bytes. Reply: `u64`, the end of what was written.
+pub const TREE_WRITE: u32 = 44;
+/// `u64 file`, `u64 size`. Reply: empty.
+pub const TREE_SIZE: u32 = 45;
+/// `u64 link`. Reply: its target.
+pub const TREE_READ_LINK: u32 = 46;
+/// `u64 folder`, `u8 kind` (`KIND_FILE` or `KIND_DIR`), `u16 permissions`, name. Reply: `META`.
+pub const TREE_CREATE: u32 = 47;
+/// `u64 folder`, `u8 name_len`, name, target. Reply: `META`.
+pub const TREE_CREATE_LINK: u32 = 48;
+/// `u64 file`, `u64 folder`, name: one more name for the file. Reply: empty.
+pub const TREE_ADD_NAME: u32 = 49;
+/// `u64 folder`, name of a file, a link or an empty folder. Reply: empty.
+pub const TREE_REMOVE: u32 = 50;
+/// `u64 from`, `u64 to` (folders), `u8 name_len`, name, new name. As `RENAME`. Reply: empty.
+pub const TREE_RENAME: u32 = 51;
+/// `u64 node`, `u16 permissions`. Reply: empty.
+pub const TREE_PERMISSIONS: u32 = 52;
+/// `u64 node`, `u64 modified`. Reply: empty.
+pub const TREE_MODIFIED: u32 = 53;
+/// `u64 node`: it stays, also without a name, until `TREE_RELEASE`. Holding twice is as once.
+/// Reply: empty.
+pub const TREE_HOLD: u32 = 54;
+/// `u64 node`. Reply: empty.
+pub const TREE_RELEASE: u32 = 55;
+/// Empty: write everything to the disk. Reply: empty.
+pub const TREE_SYNC: u32 = 56;
+/// Empty. Reply: `u64` bytes in all, `u64` free.
+pub const TREE_SPACE: u32 = 57;
+
+/// The size of `META`.
+pub const META_SIZE: usize = 32;
+pub const NO_PERMISSIONS: u16 = u16::MAX;
+/// The offset for `TREE_WRITE` at the end of the file.
+pub const APPEND: u64 = u64::MAX;
 /// Reply only: `u32` error code (`ERR_*`).
 pub const FAILURE: u32 = 0xffff_ffff;
 
@@ -160,6 +223,8 @@ pub const ERR_TOO_LARGE: u32 = 21;
 pub const ERR_BUSY: u32 = 22;
 /// The path or name is a symbolic link ([`KIND_LINK`]), which this op does not take.
 pub const ERR_IS_A_LINK: u32 = 23;
+/// Tree ops: changes that were already answered could not be written to the disk.
+pub const ERR_LOST: u32 = 24;
 
 #[allow(dead_code)] // the server does not print errors
 pub fn error_text(code: u32) -> &'static str {
@@ -188,6 +253,7 @@ pub fn error_text(code: u32) -> &'static str {
         ERR_TOO_LARGE => "file too large to save",
         ERR_BUSY => "busy, try again",
         ERR_IS_A_LINK => "is a symbolic link",
+        ERR_LOST => "earlier changes could not be saved",
         _ => "internal error",
     }
 }

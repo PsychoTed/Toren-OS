@@ -375,6 +375,15 @@ fn a_rust_program_with_heap_input_and_time() {
     }
 }
 
+/// The program with which `tests/linux_programs.py` tries the disk on Toren.
+#[test]
+fn files_for_the_disk() {
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let ours = compare(compile("disk", linked), &["save"], b"");
+        assert_eq!(ours.stdout, b"still here, with 0 names\n");
+    }
+}
+
 #[test]
 fn a_panic_that_aborts() {
     for linked in [Linked::Static, Linked::Dynamic] {
