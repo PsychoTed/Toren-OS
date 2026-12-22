@@ -207,6 +207,24 @@ pub const BACKUP_MOVED: u8 = 16;
 /// ([`metadata_zones`]). The block driver refuses writes to those zones outside the install
 /// boot, so such a table could not be kept consistent: it is served read-only.
 pub const NONSTANDARD: u8 = 32;
+/// MBR only: the chain of logical partitions is damaged, so the ones after the damage are not
+/// listed (what was found before it is).
+pub const LOGICAL_DAMAGED: u8 = 64;
+/// MBR only: there are more logical partitions than are listed: more than [`MAX_LOGICAL`], or a
+/// second extended partition.
+pub const LOGICAL_MORE: u8 = 128;
+
+/// The text of the MBR status bits, for the driver's log line and every listing.
+pub const MBR_PROBLEMS: [(u8, &str); 2] = [
+    (
+        LOGICAL_DAMAGED,
+        "the list of logical partitions is damaged, some may be missing here",
+    ),
+    (
+        LOGICAL_MORE,
+        "there are more logical partitions than are listed here",
+    ),
+];
 
 /// Whether a partition's type allows the FAT/exFAT write endpoint (`block-fat`) to open it:
 /// GPT Microsoft basic data (`gpt` = its type GUID), or MBR FAT12/16/32 or 0x07 (exFAT shares
@@ -259,7 +277,7 @@ pub fn metadata_zones(size: u64, sectors: u64) -> (u64, u64) {
 }
 
 /// Logical partitions listed from an MBR extended partition (its EBR chain). A chain with more
-/// ends the listing there.
+/// ends the listing there, with [`LOGICAL_MORE`] set.
 pub const MAX_LOGICAL: usize = 16;
 /// [`Table::mbr`] slots: the four primary entries, then the logical partitions. Partition
 /// number = slot + 1, so the first logical partition is number 5, as in Linux.
@@ -604,7 +622,7 @@ pub fn read_with(
                 // stacks (16 KiB) another half KiB.
                 let mut table = Table::new(Kind::Mbr);
                 table.mbr[..4].copy_from_slice(&mbr);
-                logical(dev, buf, &mut table.mbr)?;
+                table.status = logical(dev, buf, &mut table.mbr)?;
                 table.used = table.mbr.iter().filter(|m| m.kind != 0).count() as u32;
                 table
             } else {
@@ -655,22 +673,29 @@ pub fn read_with(
 /// Follow the EBR chain of the first extended partition among the primary entries and add its
 /// logical partitions to `mbr[4..]`. Every EBR and every logical partition must lie inside the
 /// extended partition, and each next EBR must come after the current one, so a damaged or
-/// looping chain ends the listing (what was found before stays). `Err` only when the disk
-/// failed to read.
+/// looping chain ends the listing (what was found before stays). Returns the status bits that
+/// say what is missing ([`LOGICAL_DAMAGED`], [`LOGICAL_MORE`]). `Err` only when the disk failed
+/// to read.
 fn logical(
     dev: &mut impl Sectors,
     buf: &mut [u8; MAX_SECTOR],
     mbr: &mut [MbrEntry; MBR_SLOTS],
-) -> Result<(), &'static str> {
-    let Some(ext) = mbr[..4].iter().find(|m| mbr_extended(m.kind)).copied() else {
-        return Ok(());
+) -> Result<u8, &'static str> {
+    let mut extended = mbr[..4].iter().filter(|m| mbr_extended(m.kind)).copied();
+    let Some(ext) = extended.next() else {
+        return Ok(0);
+    };
+    let status = if extended.next().is_some() {
+        LOGICAL_MORE
+    } else {
+        0
     };
     let base = ext.first;
     let Some(end) = base
         .checked_add(ext.sectors)
         .filter(|&end| base > 0 && end > base && end <= dev.sectors())
     else {
-        return Ok(());
+        return Ok(status | LOGICAL_DAMAGED);
     };
     let mut at = base;
     let mut slot = 4;
@@ -679,7 +704,7 @@ fn logical(
         let b = sector(dev, buf)?;
         dev.read(at, b)?;
         if b[510] != 0x55 || b[511] != 0xAA {
-            break;
+            return Ok(status | LOGICAL_DAMAGED);
         }
         let (e, next) = (&b[446..462], &b[462..478]);
         let (kind, start, sectors) = (e[4], u64::from(u32_at(e, 8)), u64::from(u32_at(e, 12)));
@@ -688,10 +713,10 @@ fn logical(
             let first = at.checked_add(start).filter(|_| start != 0);
             let Some(first) = first.filter(|&f| f.checked_add(sectors).is_some_and(|e| e <= end))
             else {
-                break;
+                return Ok(status | LOGICAL_DAMAGED);
             };
             if slot == MBR_SLOTS {
-                break;
+                return Ok(status | LOGICAL_MORE);
             }
             mbr[slot] = MbrEntry {
                 kind,
@@ -702,15 +727,16 @@ fn logical(
         }
         // The next EBR: relative to the extended partition's start.
         let link = u64::from(u32_at(next, 8));
-        if !mbr_extended(next[4]) || link == 0 {
-            break;
+        if next[4] == 0 || link == 0 {
+            return Ok(status);
         }
         match base.checked_add(link) {
-            Some(n) if n > at && n < end => at = n,
-            _ => break,
+            Some(n) if mbr_extended(next[4]) && n > at && n < end => at = n,
+            _ => return Ok(status | LOGICAL_DAMAGED),
         }
     }
-    Ok(())
+    // A chain of (almost only) empty links: given up, not read to its end.
+    Ok(status | LOGICAL_MORE)
 }
 
 /// One used entry, as read again for a listing.
@@ -1134,7 +1160,7 @@ mod tests {
         mbr_entry(&mut img, 3072, 0, 0x07, 1, 1023);
         let t = read(&mut img).unwrap();
         assert_eq!(t.kind, Kind::Mbr);
-        assert_eq!(t.used, 4);
+        assert_eq!((t.used, t.status), (4, 0));
         assert_eq!(t.mbr[0].first, 63);
         assert!(mbr_extended(t.mbr[1].kind));
         assert_eq!(logicals(&t), [(2111, 900), (3073, 1023)]);
@@ -1142,26 +1168,49 @@ mod tests {
 
         // A logical partition past the extended one's end ends the listing.
         mbr_entry(&mut img, 3072, 0, 0x07, 1, 1024);
-        assert_eq!(logicals(&read(&mut img).unwrap()), [(2111, 900)]);
+        let t = read(&mut img).unwrap();
+        assert_eq!(logicals(&t), [(2111, 900)]);
+        assert_eq!(t.status, LOGICAL_DAMAGED);
         mbr_entry(&mut img, 3072, 0, 0x07, 1, 1023);
 
         // A link back to itself or to an earlier EBR ends it too (no loop).
         mbr_entry(&mut img, 3072, 1, 0x05, 1024, 10);
         let reads = img.reads;
-        assert_eq!(logicals(&read(&mut img).unwrap()).len(), 2);
+        let t = read(&mut img).unwrap();
+        assert_eq!((logicals(&t).len(), t.status), (2, LOGICAL_DAMAGED));
         assert!(img.reads - reads < 10);
         mbr_entry(&mut img, 3072, 1, 0x05, 0, 0);
         img.at(3072)[462 + 4] = 0;
 
         // A link outside the extended partition is never read.
         mbr_entry(&mut img, 3072, 1, 0x05, 4000, 10);
-        assert_eq!(logicals(&read(&mut img).unwrap()).len(), 2);
+        let t = read(&mut img).unwrap();
+        assert_eq!((logicals(&t).len(), t.status), (2, LOGICAL_DAMAGED));
+
+        // A second entry that is no link: a partition this parser does not list.
+        mbr_entry(&mut img, 3072, 1, 0x83, 512, 10);
+        assert_eq!(read(&mut img).unwrap().status, LOGICAL_DAMAGED);
+        mbr_entry(&mut img, 3072, 1, 0, 0, 0);
+        assert_eq!(read(&mut img).unwrap().status, 0);
+
+        // An EBR without its signature.
+        img.at(3072)[510] = 0;
+        let t = read(&mut img).unwrap();
+        assert_eq!((logicals(&t).len(), t.status), (1, LOGICAL_DAMAGED));
+        img.at(3072)[510] = 0x55;
+
+        // Only the first of two extended partitions is followed.
+        mbr_entry(&mut img, 0, 2, 0x05, 1000, 10);
+        let t = read(&mut img).unwrap();
+        assert_eq!((logicals(&t).len(), t.status), (2, LOGICAL_MORE));
+        mbr_entry(&mut img, 0, 2, 0, 0, 0);
 
         // An extended partition past the disk's end lists no logical partitions.
         mbr_entry(&mut img, 0, 1, 0x0f, 2048, 4096);
         let t = read(&mut img).unwrap();
         assert_eq!((t.kind, t.used), (Kind::Mbr, 2));
         assert!(logicals(&t).is_empty());
+        assert_eq!(t.status, LOGICAL_DAMAGED);
     }
 
     #[test]
@@ -1177,6 +1226,12 @@ mod tests {
         let t = read(&mut img).unwrap();
         assert_eq!(logicals(&t).len(), MAX_LOGICAL);
         assert_eq!(t.used as usize, 1 + MAX_LOGICAL);
+        assert_eq!(t.status, LOGICAL_MORE);
+        // Exactly the limit: complete.
+        mbr_entry(&mut img, 100 + 15 * 100, 1, 0, 0, 0);
+        let t = read(&mut img).unwrap();
+        assert_eq!((logicals(&t).len(), t.status), (MAX_LOGICAL, 0));
+        mbr_entry(&mut img, 100 + 15 * 100, 1, 0x05, 1600, 100);
         assert_eq!(t.mbr[4].first, 101);
         // Empty EBRs only: the loop is bounded as well.
         for i in 0..40u32 {
@@ -1185,6 +1240,7 @@ mod tests {
         let reads = img.reads;
         let t = read(&mut img).unwrap();
         assert!(logicals(&t).is_empty());
+        assert_eq!(t.status, LOGICAL_DAMAGED); // the last link leads to a sector without an EBR
         assert!(img.reads - reads <= MAX_LOGICAL * 4 + 4);
     }
 

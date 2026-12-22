@@ -366,13 +366,16 @@ run_case_once() {
     fi
     if [[ "$name" = nvme-driver ]]; then
         # One QEMU NVMe controller (MSI-X only) whose block 0 holds the test
-        # marker; 1 MiB of 512-byte blocks.
-        local scratch="$OUT/$name-disk.raw"
-        rm -f "$scratch"
-        truncate -s 1M "$scratch" || return 1
+        # marker; 1 MiB of 512-byte blocks. A second namespace, which the driver
+        # must name and leave alone.
+        local scratch="$OUT/$name-disk.raw" unused="$OUT/$name-unused.raw"
+        rm -f "$scratch" "$unused"
+        truncate -s 1M "$scratch" "$unused" || return 1
         printf 'TOREN-NVME-TEST' | dd of="$scratch" conv=notrunc status=none || return 1
         devices=(-drive "if=none,id=nvme-test,format=raw,file=$scratch"
-            -device nvme,serial=TOREN0001,drive=nvme-test)
+            -device nvme,id=nvme-ctrl,serial=TOREN0001,drive=nvme-test
+            -drive "if=none,id=nvme-unused,format=raw,file=$unused"
+            -device nvme-ns,bus=nvme-ctrl,nsid=2,drive=nvme-unused)
     fi
     if [[ "$name" = linux-programs ]]; then
         # A program to start from a file: Toren copies it from the FAT in partition 2 to the file
@@ -415,7 +418,10 @@ run_case_once() {
         local tfs_disk="$OUT/$name-disk.raw"
         rm -f "$tfs_disk" "$tfs_disk.outside"
         if [[ "$name" = foreign-fs-mbr* ]]; then
-            python3 -I tests/gpt_disk.py foreign-mbr "$tfs_disk" user/foreign-fs/tests/images || return 1
+            # The NVMe variant's EBR chain ends in a damaged link: same partitions, plus a warning.
+            local chain=()
+            [[ "$name" = foreign-fs-mbr-nvme ]] && chain=(damaged)
+            python3 -I tests/gpt_disk.py foreign-mbr "$tfs_disk" user/foreign-fs/tests/images "${chain[@]}" || return 1
         else
             python3 -I tests/gpt_disk.py foreign "$tfs_disk" user/foreign-fs/tests/images || return 1
         fi
@@ -700,6 +706,8 @@ sys.exit(0 if ok else 1)
             ! grep -aqE 'nvme: interrupts=([1-9][0-9]*) requests=\1([^0-9]|$)' "$OUT/$name.log" ||
             ! grep -aqE 'nvme: disk model="QEMU NVMe Ctrl" serial="TOREN0001" .* size=1 MiB' "$OUT/$name.log" ||
             ! grep -aqF 'msix_off=true halted=true' "$OUT/$name.log" ||
+            ! grep -aqF 'nvme: WARNING only namespace 1 is used; 1 more not used: [2]' "$OUT/$name.log" ||
+            ! cmp -s -n 1048576 "$OUT/$name-unused.raw" /dev/zero ||
             ! python3 -I -c '
 import sys
 data = open(sys.argv[1], "rb").read()
@@ -899,6 +907,15 @@ sys.exit(0 if ok else 1)
                 ! grep -aqE '^  5 +4\.0 MiB  Linux +ext2/3/4 "torentest"' "$OUT/$name.log" ||
                 ! grep -aqE '^  6 +8\.0 MiB  NTFS/exFAT +exFAT "TORENTEST"' "$OUT/$name.log" ||
                 ! sha256sum --status -c "$OUT/$name-disk.sha256"; then
+                fails=1
+            fi
+            # A complete list prints no warning; a damaged EBR chain warns in the driver's log
+            # and in `foreign list`.
+            local damaged='the list of logical partitions is damaged, some may be missing here'
+            if [[ "$name" = foreign-fs-mbr-nvme ]]; then
+                grep -aqF "$driver: WARNING $damaged" "$OUT/$name.log" &&
+                    grep -aqF "  warning: $damaged" "$OUT/$name.log" || fails=1
+            elif grep -aqF "$damaged" "$OUT/$name.log"; then
                 fails=1
             fi
         fi

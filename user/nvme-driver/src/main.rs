@@ -772,7 +772,21 @@ mod target {
         disk.identify(l::CNS_CONTROLLER, 0)?;
         disk.controller = with_data_page(|page| l::parse_controller(page, cap.min_page_shift));
         disk.identify(l::CNS_ACTIVE_NAMESPACES, 0)?;
-        let namespace_id = with_data_page(l::first_namespace).ok_or(NO_NAMESPACE)?;
+        let active = with_data_page(l::active_namespaces).ok_or(NO_NAMESPACE)?;
+        let namespace_id = active.first;
+        if active.unused_count > 0 {
+            let named = active.unused_count.min(l::NAMED_UNUSED);
+            report(format_args!(
+                "nvme: WARNING only namespace {namespace_id} is used; {} more not used: {:?}{}\n",
+                active.unused_count,
+                &active.unused[..named],
+                if active.unused_count > named {
+                    " and others"
+                } else {
+                    ""
+                }
+            ));
+        }
         disk.identify(l::CNS_NAMESPACE, namespace_id)?;
         disk.namespace = with_data_page(l::parse_namespace)?;
         disk.namespace_id = namespace_id;
