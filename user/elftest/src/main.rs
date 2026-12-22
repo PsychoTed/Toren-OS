@@ -14,6 +14,7 @@
 #![no_std]
 #![no_main]
 
+mod code;
 mod vm;
 
 use core::arch::asm;
@@ -208,7 +209,7 @@ fn protect_probe(last: &[u8]) -> ! {
             fail(91, b"bad range accepted");
         }
     }
-    for (access, status) in [(WRITE, INVALID_ARGUMENT), (8, INVALID_ARGUMENT), (1 << 63, INVALID_ARGUMENT), (EXEC, NOT_SUPPORTED), (READ | EXEC, NOT_SUPPORTED), (WRITE | EXEC, WX_VIOLATION), (READ | WRITE | EXEC, WX_VIOLATION)] {
+    for (access, status) in [(WRITE, INVALID_ARGUMENT), (8, INVALID_ARGUMENT), (1 << 63, INVALID_ARGUMENT), (EXEC, INVALID_ARGUMENT), (READ | EXEC, NOT_SUPPORTED), (WRITE | EXEC, WX_VIOLATION), (READ | WRITE | EXEC, WX_VIOLATION)] {
         if protect(SHARED, PAGE, access) != (status, 0) {
             fail(92, b"bad access accepted");
         }
@@ -596,6 +597,9 @@ extern "C" fn start(startup: *const u8) -> ! {
                 fail(61, b"boot-file");
             }
             exit(0);
+        }
+        if &e[..len] == b"new-code" {
+            code::probe(u64::from(u32_at(e, 24)), args.strip_prefix(b"code ").unwrap_or(b""));
         }
         if &e[..len] == b"vm-creator" {
             vm::probe(u64::from(u32_at(e, 24)), args.strip_prefix(b"vm ").unwrap_or(b""));

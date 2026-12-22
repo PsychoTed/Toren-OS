@@ -259,7 +259,7 @@ from 364 to 188 KiB.
 |---|---|---|
 | Virtual W^X | No single mapping is both writable and executable. | Everywhere. |
 | Physical W^X | No physical page is executable via one address and writable via another. | The kernel, without exception. |
-| Controlled JIT exception | The same physical page has a writable and an executable view. | Only programs with JIT capability in user mode. |
+| Controlled JIT exception | The same physical page has a writable and an executable view, or goes from one to the other. | Only programs with JIT capability in user mode. Today only the second, for Linux programs (ADR-0047). |
 
 **Correction:** v0.2 had only virtual W^X. Kernel code was mapped read + execute, but all RAM, even the kernel's
 own image, was mirrored read + write via HHDM. All 14 code pages were thus writable via their
@@ -328,14 +328,13 @@ Self-tests `on_demand`, `on_demand_smp` (touches against changes and unmapping o
 ## Changing access (`mem_protect`, ABI 0.48)
 
 A program can take access to its own pages away and give it back: guard pages, memory that is reserved
-before it is used, tables that are read-only between changes. It can never get executable memory this
-way, so the rules of ADR-0015 stay as they are:
+before it is used, tables that are read-only between changes. With a `new-code` capability a Linux program can also
+turn them into code (see below). The rules:
 
 - **Only pages from `mem_map` can change.** They carry a software bit in the page table entry
   (`CHANGEABLE`), which nothing else sets and `mem_read_only` clears. A page that nobody thought of is
   therefore refused.
-- **They were never executable, and never become it.** `mem_map` refuses execute, `mem_protect` has no
-  way to ask for it and refuses an entry without `NX`.
+- **They are never executable from the start.** `mem_map` refuses execute, also with the capability.
 - **No access is an entry that is not present** but keeps the page. A present entry without `U` would
   also stop the program, but SMAP stops the kernel only at pages with `U`. Such an entry holds the address of
   a page that still belongs to the process, so L1TF reveals nothing of others.
@@ -350,10 +349,14 @@ writable frame to verify that the physical audit fails during the mapping and
 passes after it is removed. The test never executes from the alias.
 
 ADR-0015 reserves dynamic code generation for user processes with an explicit
-JIT capability. The current ABI has no JIT operation or grant. A normal
-program can load its executable image, and its `mem_map` requests for
-executable data still fail. Any future JIT grant must be explicit, including
-for system services.
+JIT capability. Linux programs have one since ABI 0.56 ([ADR-0047](adr/0047-code-made-while-a-program-runs.md)):
+`mem_protect` makes their own pages from `mem_map` readable and executable, or takes that back. A native
+program gets `NOT_SUPPORTED`, and all its code still comes from its file.
+
+`AddressSpace::protect_code` does it for 64 pages at a time, with the space's lock held: every page loses all access, every
+core forgets it (one shootdown), and then it gets the new access. So no core can still write to a page through an
+old translation when another runs it, nor the other way around. A thread that touches such a page meanwhile faults, waits for
+the lock in `touch`, and repeats the instruction.
 
 ## Memory pools
 

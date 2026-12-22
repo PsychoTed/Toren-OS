@@ -2,10 +2,9 @@
 //! Puts a Linux program and the runtime that answers its system calls (`../linux-runtime`) into
 //! one ELF file for `process_spawn` (ADR-0017, ADR-0042).
 //!
-//! A Toren process can only get executable pages when it is created (W^X, ADR-0015), so everything
-//! that is code has to be in the file it starts from. The bundle has the runtime's segments, and
-//! only the executable ones of the program: the runtime maps the others itself, from the program
-//! file. The kernel sees an ordinary file with fixed addresses, and starts it in the runtime.
+//! Code that comes later, such as libraries, the runtime maps itself (ADR-0047). The bundle has the
+//! runtime's segments, and only the executable ones of the program: the runtime maps the others too,
+//! from the program file. The kernel sees an ordinary file with fixed addresses, and starts it in the runtime.
 //!
 //! Nothing here is trusted. The kernel checks the bundle like every other file.
 #![no_std]

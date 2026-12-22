@@ -115,12 +115,15 @@ fn start_module(name: &str, terminal: &crate::mm::tryarc::TryArc<Terminal>, scri
     let mut grants = alloc::vec::Vec::new();
     let info = crate::sysinfo::SystemInfoCap::create().ok_or(Error::NoMemory)?;
     let launcher = crate::launcher::LauncherCap::create().ok_or(Error::NoMemory)?;
-    grants.try_reserve_exact(10).map_err(|_| Error::NoMemory)?;
+    grants.try_reserve_exact(12).map_err(|_| Error::NoMemory)?;
     grants.push(Grant { name: "console", object: Object::Console(terminal.clone()), rights: rights::READ | rights::WRITE, under: None, flags: flags::TRANSFERABLE });
     grants.push(Grant { name: "spawner", object: Object::Spawner(spawner), rights: rights::SEND, under: None, flags: 0 });
     grants.push(Grant { name: crate::power::CAP, object: Object::Power(power), rights: rights::SEND, under: None, flags: 0 });
     grants.push(Grant { name: crate::sysinfo::CAP, object: Object::SystemInfo(info), rights: rights::READ, under: None, flags: 0 });
     grants.push(Grant { name: crate::launcher::CAP, object: Object::Launcher(launcher), rights: rights::SEND, under: None, flags: 0 });
+    // The shell hands it to the runtime of a Linux program (`linux`) and cannot
+    // use it itself (ADR-0047).
+    grants.push(Grant { name: "new-code", object: Object::NewCode, rights: rights::EXECUTE, under: None, flags: flags::TRANSFERABLE });
     // Without a file service the shell still runs; its file commands say so.
     let files = match crate::fs::shell_grant() {
         Ok(tfs) => {
