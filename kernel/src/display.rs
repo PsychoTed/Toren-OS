@@ -329,6 +329,18 @@ pub fn test_display() -> bool {
             }
             check("routed", crate::input::poll_console().is_none() && s.input.pending() == 3);
             s.input.reset(true);
+            // A click, a key, and the button's release, all before anybody
+            // looked: they come out in that order (DOS-250).
+            let press = [RawInput::Mouse(0x09), RawInput::Mouse(0), RawInput::Mouse(0)];
+            let release = [RawInput::Mouse(0x08), RawInput::Mouse(0), RawInput::Mouse(0)];
+            for raw in press.into_iter().chain([RawInput::Key(0x1E)]).chain(release).chain([RawInput::Key(0x9E)]) {
+                crate::arch::inject_raw_input(raw);
+            }
+            let mut got = [crate::input::Event { kind: 0, code: 0, value: 0, time_ms: 0 }; 5];
+            let count = if crate::input::poll_console().is_none() { s.input.read(&mut got) } else { 0 };
+            use crate::input::{KIND_BUTTON, KIND_KEY};
+            check("arrival_order", count == 4 && got[..4].iter().map(|e| (e.kind, e.value)).eq([(KIND_BUTTON, 1), (KIND_KEY, 1), (KIND_BUTTON, 0), (KIND_KEY, 0)]));
+            s.input.reset(true);
             // Keys from a driver in user space need no reader (DOS-243).
             check("pushed", crate::input::push_keys(&[0x1E, 0x9E]) && s.input.pending() == 2);
             s.input.reset(true);

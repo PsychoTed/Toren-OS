@@ -43,6 +43,8 @@ enum Todo {
         to: Vec<u8>,
         offset: u64,
     },
+    /// This entry of the trash can.
+    Purge(u64),
 }
 
 pub struct Work {
@@ -61,6 +63,15 @@ impl Work {
     /// `to` must not exist, nor lie inside `from`.
     pub fn copy(from: Vec<u8>, to: Vec<u8>, kind: EntryKind) -> Self {
         Self::new(Todo::Copy { from, to, kind })
+    }
+
+    /// Remove these entries of the trash can for good.
+    pub fn purge(ids: impl Iterator<Item = u64>) -> Self {
+        Self {
+            todo: ids.map(Todo::Purge).collect(),
+            done: 0,
+            skipped: 0,
+        }
     }
 
     fn new(first: Todo) -> Self {
@@ -118,6 +129,15 @@ impl Work {
                 },
                 Todo::CopyPart { from, to, offset } => {
                     copied += self.part(home, from, to, offset)?;
+                }
+                Todo::Purge(id) => {
+                    match home.purge(id) {
+                        Ok(true) | Err(FileError::NotFound) => self.done += 1,
+                        Ok(false) => self.todo.push(Todo::Purge(id)),
+                        Err(e) => return Err(e),
+                    }
+                    // One call removes many files.
+                    copied += BYTES / 4;
                 }
             }
         }

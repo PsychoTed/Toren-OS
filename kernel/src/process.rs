@@ -786,6 +786,10 @@ pub fn user_fault(vector: u64, rip: u64, address: Option<(u64, &'static str)>) {
     // those stay in the event (`log`). One line per process, since the
     // fault ends it. Self-test faults it provoked on purpose stay quiet.
     #[cfg(feature = "selftest")]
+    if address.is_some() {
+        *crate::usertest::LAST_FAULT.lock() = address;
+    }
+    #[cfg(feature = "selftest")]
     let quiet = crate::usertest::quiet_fault();
     #[cfg(not(feature = "selftest"))]
     let quiet = false;

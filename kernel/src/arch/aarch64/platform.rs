@@ -1,0 +1,111 @@
+//! What the board is made of, read once from the device tree at boot.
+//!
+//! The device tree is the only hardware description on this architecture: QEMU
+//! `virt` (started with `acpi=off`) and the Raspberry Pi 5 both have one.
+
+use super::fdt::{self, Fdt};
+use crate::limine::Request;
+use crate::sync::Mutex;
+
+#[repr(C)]
+pub struct DtbResponse {
+    revision: u64,
+    dtb: *const u8,
+}
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static DTB: Request<DtbResponse> = Request::new([0xb40ddb48fb54bac7, 0x545081493f81ffb7], 0);
+
+/// A PL011 serial port: (register address, interrupt).
+#[derive(Clone, Copy)]
+pub struct Uart {
+    pub base: u64,
+    pub irq: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Platform {
+    pub uart: Option<Uart>,
+    /// The GICv2 interrupt controller: distributor and CPU interface.
+    pub gic: Option<(u64, u64)>,
+    /// The interrupt of the timer that the kernel's exception level has.
+    pub timer_irq: Option<u32>,
+    /// How to call the firmware (PSCI), for power-off and restart.
+    pub psci: Option<Conduit>,
+    /// `/chosen/kaslr-seed`, for address layout only.
+    pub seed: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Conduit {
+    Hvc,
+    Smc,
+}
+
+static PLATFORM: Mutex<Platform> = Mutex::new(Platform { uart: None, gic: None, timer_irq: None, psci: None, seed: 0 });
+
+pub fn get() -> Platform {
+    *PLATFORM.lock()
+}
+
+/// The interrupt number of a GIC `interrupts` entry (type, number, flags).
+fn interrupt(n: &fdt::Node, index: usize) -> Option<u32> {
+    let at = index.checked_mul(3)?;
+    let number = n.cell("interrupts", at.checked_add(1)?)?;
+    match n.cell("interrupts", at)? {
+        0 if number < 988 => Some(number + 32),
+        1 if number < 16 => Some(number + 16),
+        _ => None,
+    }
+}
+
+fn read(tree: &Fdt) -> Platform {
+    let uart = |n: &fdt::Node| {
+        n.compatible(&["arm,pl011"]).then_some(())?;
+        Some(Uart { base: n.reg(0)?.0, irq: interrupt(n, 0) })
+    };
+    // The port the firmware names as console, else the first one in use.
+    let console = tree.stdout_path().and_then(|path| tree.find(|n| if n.is_at(path) { uart(n) } else { None }));
+    Platform {
+        uart: console.or_else(|| tree.find(|n| if n.enabled() { uart(n) } else { None })),
+        gic: tree.find(|n| {
+            (n.compatible(&["arm,gic-400", "arm,cortex-a15-gic"]) && n.enabled()).then_some(())?;
+            Some((n.reg(0)?.0, n.reg(1)?.0))
+        }),
+        // Secure, non-secure, virtual, hypervisor: `timer` uses the virtual one in
+        // EL1 and the hypervisor's in EL2.
+        timer_irq: tree.find(|n| {
+            n.compatible(&["arm,armv8-timer"]).then_some(())?;
+            interrupt(n, if super::in_el2() { 3 } else { 2 })
+        }),
+        psci: tree.find(|n| {
+            n.compatible(&["arm,psci-1.0", "arm,psci-0.2"]).then_some(())?;
+            match n.text("method")? {
+                "hvc" => Some(Conduit::Hvc),
+                "smc" => Some(Conduit::Smc),
+                _ => None,
+            }
+        }),
+        seed: tree
+            .find(|n| if n.is_at("/chosen") { Some(u64::from(n.cell("kaslr-seed", 0)?) << 32 | u64::from(n.cell("kaslr-seed", 1)?)) } else { None })
+            .unwrap_or(0),
+    }
+}
+
+/// Read the device tree. Needs only the boot loader's page tables.
+pub fn init() -> Platform {
+    if let Some(r) = DTB.response()
+        && !r.dtb.is_null()
+    {
+        // SAFETY: Limine maps the whole blob, whose first 8 bytes give its size, and
+        // nothing writes it before the bootloader memory is reclaimed.
+        let blob = unsafe {
+            fdt::total_size(&*r.dtb.cast()).map(|size| core::slice::from_raw_parts(r.dtb, size))
+        };
+        if let Some(tree) = blob.and_then(Fdt::new) {
+            *PLATFORM.lock() = read(&tree);
+        }
+    }
+    get()
+}

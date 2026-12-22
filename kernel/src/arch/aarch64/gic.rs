@@ -1,0 +1,76 @@
+//! The GICv2 interrupt controller (ARM IHI 0048B): GIC-400 in the Raspberry
+//! Pi 5, and QEMU `virt` with `gic-version=2`.
+
+use core::sync::atomic::{AtomicU64, Ordering};
+
+const GICD_CTLR: u64 = 0x000;
+const GICD_TYPER: u64 = 0x004;
+const GICD_ISENABLER: u64 = 0x100;
+const GICD_ICENABLER: u64 = 0x180;
+const GICD_IPRIORITYR: u64 = 0x400;
+const GICD_ITARGETSR: u64 = 0x800;
+const GICC_CTLR: u64 = 0x00;
+const GICC_PMR: u64 = 0x04;
+const GICC_IAR: u64 = 0x0c;
+const GICC_EOIR: u64 = 0x10;
+/// Register windows to map.
+pub const DISTRIBUTOR_SIZE: u64 = 0x1000;
+pub const CPU_INTERFACE_SIZE: u64 = 0x2000;
+
+static DISTRIBUTOR: AtomicU64 = AtomicU64::new(0);
+static CPU_INTERFACE: AtomicU64 = AtomicU64::new(0);
+
+/// Everything masked, one priority, delivery on.
+///
+/// # Safety
+/// The addresses are a GICv2's register windows, mapped as device memory for good.
+pub unsafe fn init(distributor: u64, cpu_interface: u64) {
+    // SAFETY: the caller's promise; offsets lie inside the two windows.
+    unsafe {
+        super::write32(distributor + GICD_CTLR, 0);
+        let banks = u64::from(super::read32(distributor + GICD_TYPER) & 0x1f) + 1;
+        for bank in 0..banks {
+            super::write32(distributor + GICD_ICENABLER + bank * 4, u32::MAX);
+        }
+        for group in 0..banks * 8 {
+            super::write32(distributor + GICD_IPRIORITYR + group * 4, 0xa0a0_a0a0);
+        }
+        super::write32(distributor + GICD_CTLR, 1);
+        super::write32(cpu_interface + GICC_PMR, 0xf0);
+        super::write32(cpu_interface + GICC_CTLR, 1);
+    }
+    DISTRIBUTOR.store(distributor, Ordering::Release);
+    CPU_INTERFACE.store(cpu_interface, Ordering::Release);
+}
+
+/// Let interrupt `irq` through, to the boot CPU.
+pub fn enable(irq: u32) {
+    let d = DISTRIBUTOR.load(Ordering::Acquire);
+    if d == 0 || irq >= 1020 {
+        return;
+    }
+    // SAFETY: `init` stored a mapped distributor; `irq` is below 1020, so inside it.
+    unsafe {
+        if irq >= 32 {
+            ((d + GICD_ITARGETSR + u64::from(irq)) as *mut u8).write_volatile(1);
+        }
+        super::write32(d + GICD_ISENABLER + u64::from(irq / 32) * 4, 1 << (irq % 32));
+    }
+}
+
+/// Take the pending interrupt: the raw value for `end`, and its number.
+pub fn acknowledge() -> Option<(u32, u32)> {
+    let c = CPU_INTERFACE.load(Ordering::Acquire);
+    if c == 0 {
+        return None;
+    }
+    // SAFETY: `init` stored a mapped CPU interface.
+    let raw = unsafe { super::read32(c + GICC_IAR) };
+    // 1020-1023: nothing pending any more.
+    (raw & 0x3ff < 1020).then_some((raw, raw & 0x3ff))
+}
+
+pub fn end(raw: u32) {
+    // SAFETY: only called with a value from `acknowledge`, so the interface is mapped.
+    unsafe { super::write32(CPU_INTERFACE.load(Ordering::Acquire) + GICC_EOIR, raw) };
+}

@@ -2,7 +2,7 @@
 //! The app in the toolkit without a window, on a home folder in memory, with
 //! the real Fluent files.
 
-use crate::files::{Access, Ask, Files, PLACES};
+use crate::files::{Access, Ask, FOLDER, Files, PLACES, Shown};
 use crate::format::{self, Column};
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -13,11 +13,14 @@ use std::sync::{Arc, Mutex};
 use toren_gui::Size;
 use toren_gui::app::{
     Button, EntryKind, Environment, FileError, Home, HomeAccess, HomeEntry, Layout, Palette,
-    PickError, Pointer, SemanticRole, Ui,
+    PickError, Pointer, SemanticRole, TrashEntry, Ui,
 };
 
 /// Bytes one call copies in [`Disk`].
 const PART: usize = 4;
+
+/// Number, path, and what was there by its path below that.
+type Removed = (u64, Vec<u8>, BTreeMap<Vec<u8>, Option<Vec<u8>>>);
 
 #[derive(Default)]
 struct State {
@@ -28,6 +31,8 @@ struct State {
     /// Every call that changes something fails with this.
     broken: Option<FileError>,
     copies: usize,
+    trash: Vec<Removed>,
+    trashed: u64,
 }
 
 #[derive(Clone, Default)]
@@ -97,6 +102,15 @@ impl State {
     }
 }
 
+/// What a path stands for, by its content.
+fn kind_of(content: Option<&[u8]>) -> EntryKind {
+    match content {
+        None => EntryKind::Folder,
+        Some(b"->") => EntryKind::Link,
+        Some(_) => EntryKind::File,
+    }
+}
+
 impl HomeAccess for Disk {
     fn writable(&self) -> bool {
         !self.0.lock().unwrap().read_only
@@ -118,11 +132,7 @@ impl HomeAccess for Disk {
         Ok(inside
             .map(|(path, content)| HomeEntry {
                 name: path.rsplit(|&b| b == b'/').next().unwrap().to_vec(),
-                kind: match content.as_deref() {
-                    None => EntryKind::Folder,
-                    Some(b"->") => EntryKind::Link,
-                    Some(_) => EntryKind::File,
-                },
+                kind: kind_of(content.as_deref()),
                 size: content.as_ref().map_or(0, |c| c.len() as u64),
                 modified_ns: 1_798_055_100_000_000_000,
             })
@@ -177,6 +187,64 @@ impl HomeAccess for Disk {
         let next = content.len().min(offset as usize + PART);
         *state.files.get_mut(to).unwrap() = Some(content[..next].to_vec());
         Ok((next as u64, content.len() as u64))
+    }
+
+    fn trash(&self, path: &[u8]) -> Result<(), FileError> {
+        let mut state = self.change()?;
+        if !state.files.contains_key(path) {
+            return Err(FileError::NotFound);
+        }
+        let mut gone = BTreeMap::new();
+        state.files.retain(|p, content| match p.strip_prefix(path) {
+            Some(below) if below.is_empty() || below[0] == b'/' => {
+                gone.insert(below.to_vec(), content.clone());
+                false
+            }
+            _ => true,
+        });
+        state.trashed += 1;
+        let id = state.trashed;
+        state.trash.push((id, path.to_vec(), gone));
+        Ok(())
+    }
+
+    fn list_trash(&self) -> Result<Vec<TrashEntry>, FileError> {
+        let state = self.change()?;
+        let entry = |(id, from, what): &Removed| {
+            let content = what[&b""[..]].as_deref();
+            TrashEntry {
+                id: *id,
+                from: from.clone(),
+                kind: kind_of(content),
+                size: content.map_or(0, |c| c.len() as u64),
+                removed_ns: *id * 60_000_000_000,
+            }
+        };
+        Ok(state.trash.iter().map(entry).collect())
+    }
+
+    fn restore(&self, id: u64, to: &[u8]) -> Result<(), FileError> {
+        let mut state = self.change()?;
+        let at = state.trash.iter().position(|t| t.0 == id);
+        let at = at.ok_or(FileError::NotFound)?;
+        state.make(to, None)?;
+        for (below, content) in state.trash.remove(at).2 {
+            state.files.insert([to, &below].concat(), content);
+        }
+        Ok(())
+    }
+
+    /// One thing at a time, the deepest first.
+    fn purge(&self, id: u64) -> Result<bool, FileError> {
+        let mut state = self.change()?;
+        let at = state.trash.iter().position(|t| t.0 == id);
+        let at = at.ok_or(FileError::NotFound)?;
+        state.trash[at].2.pop_last();
+        let done = state.trash[at].2.is_empty();
+        if done {
+            state.trash.remove(at);
+        }
+        Ok(done)
     }
 }
 
@@ -453,7 +521,7 @@ fn places_back_forward_and_up_move_between_folders() {
     window.click("Documents");
     assert_eq!(window.folder(), "Documents");
     // Network is there, with nothing in it yet.
-    sidebar(&mut window, 6);
+    sidebar(&mut window, 7);
     let nodes = window.ui.semantics();
     assert!(nodes.iter().any(|n| n.name == "Toren has no network yet"));
     assert!(!window.ui.app().ready());
@@ -520,7 +588,7 @@ fn a_new_folder_and_a_new_name_are_typed() {
 }
 
 #[test]
-fn removing_asks_first_and_takes_everything_below() {
+fn removing_past_the_trash_asks_first_and_takes_everything_below() {
     let disk = everything();
     for n in 0..50 {
         disk.put(&format!("Documents/work/{n}/"));
@@ -528,15 +596,15 @@ fn removing_asks_first_and_takes_everything_below() {
     }
     let mut window = open(&disk);
     window.select("Documents");
-    window.tap(DELETE);
+    window.chord(SHIFT, DELETE);
     assert_eq!(
         window.status(),
         "Delete “Documents” and everything in it for good?"
     );
     window.click("Cancel");
     assert_eq!(disk.paths().len(), 106);
-    window.click("Delete");
-    window.tap(ENTER);
+    window.chord(SHIFT, DELETE);
+    window.click("Delete for good");
     // It is not one long call: the window lives, and other work must wait.
     assert!(
         window.status().starts_with("Deleting…"),
@@ -666,6 +734,7 @@ fn the_user_can_turn_it_off_while_it_is_open() {
     window.select("b.txt");
     for key in [F2, DELETE] {
         window.tap(key);
+        window.chord(SHIFT, key);
         assert!(window.ui.app().ask.is_none());
     }
     window.chord(CONTROL, C);
@@ -782,6 +851,151 @@ fn times_and_free_names() {
     assert_eq!(free("a.txt", &[]), "a.txt");
     assert_eq!(free("a.txt", &["a.txt", "a (2).txt"]), "a (3).txt");
     assert_eq!(free(".conf", &[".conf"]), ".conf (2)");
+}
+
+/// Click the Trash in the sidebar.
+fn open_trash(window: &mut Window) {
+    let nodes = window.ui.semantics();
+    let row = nodes
+        .iter()
+        .find(|n| n.name == "Trash" && n.position.is_some());
+    let b = row.unwrap().bounds;
+    window.click_at(b.x as i32 + 60, (b.y + b.height / 2) as i32);
+    assert_eq!(window.ui.app().shown, Shown::Trash);
+}
+
+/// Click an entry of the trash.
+fn select_thrown(window: &mut Window, name: &str) {
+    window.now += Duration::from_secs(1);
+    window.ui.tick(window.now);
+    let nodes = window.ui.semantics();
+    let row = nodes
+        .iter()
+        .rfind(|n| n.position.is_some() && n.name.starts_with(name));
+    let b = row.unwrap().bounds;
+    window.click_at(b.x as i32 + 60, (b.y + b.height / 2) as i32);
+    let chosen = window.ui.app().chosen_thrown().unwrap();
+    assert_eq!(format::name(&chosen.entry.name), name);
+}
+
+fn thrown(window: &Window) -> Vec<String> {
+    let thrown = window.ui.app().thrown.iter();
+    thrown.map(|t| format::name(&t.entry.name)).collect()
+}
+
+#[test]
+fn delete_moves_to_the_trash_and_restore_brings_it_back() {
+    let disk = everything();
+    disk.put("Documents/work/x");
+    let mut window = open(&disk);
+    window.select("b.txt");
+    window.tap(DELETE);
+    assert_eq!(window.status(), "“b.txt” is in the Trash.");
+    assert!(!disk.paths().contains(&"b.txt".into()));
+    // Nothing is selected, so a held key takes one thing only.
+    window.tap(DELETE);
+    window.select("Documents");
+    window.tap(ENTER);
+    window.select("work");
+    window.click("Delete");
+    window.tap(BACKSPACE);
+    window.select("Documents");
+    window.click("Delete");
+    assert_eq!(disk.paths(), ["A.png", "c", "old"]);
+
+    open_trash(&mut window);
+    // The last removed first, folders before files.
+    assert_eq!(thrown(&window), ["Documents", "work", "b.txt"]);
+    let nodes = window.ui.semantics();
+    assert!(
+        nodes
+            .iter()
+            .any(|n| n.name.starts_with("work, 1970-01-01 00:02, Documents")),
+        "{nodes:#?}"
+    );
+    select_thrown(&mut window, "work");
+    window.tap(ENTER);
+    assert_eq!(window.status(), "Restore it first, then open it.");
+    // Its folder is gone too: that is made again.
+    window.click("Restore");
+    assert_eq!(window.status(), "“work” is back in Documents.");
+    assert!(disk.paths().contains(&"Documents/work/x".into()));
+    // Now that name is taken. Nothing is replaced.
+    select_thrown(&mut window, "Documents");
+    window.click("Restore");
+    assert_eq!(window.status(), "“Documents (2)” is back in Home.");
+    // A file has the name of the folder it was in: then to the home.
+    window.click("Back");
+    assert_eq!(window.ui.app().shown, FOLDER);
+    disk.put("Documents/n");
+    window.select("Documents");
+    window.tap(ENTER);
+    window.select("n");
+    window.tap(DELETE);
+    {
+        let mut state = disk.0.lock().unwrap();
+        state
+            .files
+            .retain(|path, _| !path.starts_with(b"Documents/") && path != b"Documents");
+    }
+    disk.put("Documents");
+    open_trash(&mut window);
+    select_thrown(&mut window, "n");
+    window.click("Restore");
+    assert_eq!(window.status(), "“n” is back in Home.");
+    assert!(disk.paths().contains(&"n".into()));
+}
+
+#[test]
+fn the_trash_is_emptied_only_after_a_question() {
+    let disk = everything();
+    disk.put("Documents/work/x");
+    let mut window = open(&disk);
+    for name in ["Documents", "b.txt", "c"] {
+        window.select(name);
+        window.tap(DELETE);
+    }
+    open_trash(&mut window);
+    select_thrown(&mut window, "b.txt");
+    window.tap(DELETE);
+    assert_eq!(window.status(), "Delete “b.txt” for good?");
+    window.click("Cancel");
+    assert_eq!(thrown(&window).len(), 3);
+    window.tap(DELETE);
+    window.click("Delete for good");
+    window.finish();
+    assert_eq!(thrown(&window), ["Documents", "c"]);
+    window.click("Empty the Trash");
+    assert_eq!(
+        window.status(),
+        "Delete all 2 things in the Trash for good?"
+    );
+    window.click("Delete for good");
+    window.finish();
+    assert!(thrown(&window).is_empty());
+    assert_eq!(window.status(), "The Trash is empty.");
+    assert!(disk.0.lock().unwrap().trash.is_empty());
+    // The keys for a folder do nothing here.
+    for key in [F2, DELETE, BACKSPACE] {
+        window.tap(key);
+    }
+    window.chord(CONTROL, V);
+    assert!(window.ui.app().ask.is_none());
+    assert_eq!(disk.paths(), ["A.png", "old"]);
+}
+
+#[test]
+fn a_full_disk_says_how_to_delete_anyway() {
+    let disk = everything();
+    let mut window = open(&disk);
+    window.select("c");
+    disk.0.lock().unwrap().broken = Some(FileError::NoSpace);
+    window.tap(DELETE);
+    assert_eq!(
+        window.status(),
+        "The disk is full. Shift+Delete deletes without the Trash."
+    );
+    assert!(disk.paths().contains(&"c".into()));
 }
 
 /// Every text fits in every language, also at the smallest window.

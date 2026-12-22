@@ -415,3 +415,39 @@ pub extern "C" fn exception(f: &arch::idt::Frame) -> ! {
     say(Color::Normal, format_args!("{}", HALTED));
     arch::halt()
 }
+
+/// A fault in the kernel on aarch64, called from `arch::aarch64::exceptions`.
+/// `registers` writes the register lines through the function it is given.
+#[cfg(target_arch = "aarch64")]
+pub fn kernel_fault(
+    class: u64,
+    name: &str,
+    pc: u64,
+    fault: Option<(u64, FaultReason)>,
+    registers: impl FnOnce(&dyn Fn(core::fmt::Arguments)),
+) -> ! {
+    use crate::event::{Event, EventId, Key, Severity};
+    let all_stopped = enter_panic();
+    let console = take_console(all_stopped);
+    let mut ev = Event::new(EventId::CpuException, Severity::Fatal).with(Key::Vector, class).addr(Key::Rip, pc);
+    if let Some((addr, reason)) = fault {
+        ev = ev.addr(Key::Address, addr).with(Key::Reason, reason.code());
+    }
+    ev.emit();
+    crate::test::on_exception(class, fault.map(|(_, r)| r));
+    let say = |color: Color, args: core::fmt::Arguments| {
+        if console {
+            cprint!(color, "{}\n", args);
+        } else {
+            emergency(format_args!("{}\r\n", args));
+        }
+    };
+    say(Color::Red, format_args!("\n*** CPU EXCEPTION {:#04x}: {} ***", class, name));
+    registers(&|args| say(Color::Normal, args));
+    if let Some((addr, reason)) = fault {
+        say(Color::Normal, format_args!("Address that caused the fault (FAR): {:#018x}", addr));
+        say(Color::Yellow, format_args!("{}", reason.text()));
+    }
+    say(Color::Normal, format_args!("{}", HALTED));
+    arch::halt()
+}

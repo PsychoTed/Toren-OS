@@ -49,6 +49,13 @@ pub const PROTECTED_ROOTS: &[&[u8]] = &[
 /// never sees another app's data. The app's own grant starts below it.
 pub const APPS_ROOT: &[u8] = b"/user/apps";
 
+/// The home of the one user there is until there are accounts (ADR-0038).
+pub const HOME_ROOT: &[u8] = b"/user";
+
+/// What the user removed in the file manager (`trash.rs`). As with [`APPS_ROOT`], a grant on a folder
+/// above it does not reach it.
+pub const TRASH_ROOT: &[u8] = b"/user/.trash";
+
 /// What the endpoint a request came through may do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {

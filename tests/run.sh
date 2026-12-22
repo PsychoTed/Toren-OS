@@ -66,6 +66,8 @@ fi
 
 # Cases: name  firmware  cpu  cores  test value on the boot line  kernel
 # -cpu max: all protections (SMEP, SMAP, UMIP, RDRAND). -cpu qemu64: none.
+# -cpu Skylake-Client: an Intel CPU open to Meltdown, so with page table isolation
+# (DOS-247). QEMU emulates no PCID: that half is only tried under KVM.
 # Cores (-smp): 4 for most, 1 to check that a single core still works,
 # 20 for more cores than MAX_CPUS (16): parking, and that bootloader
 # memory is then not reclaimed (DOS-015).
@@ -93,6 +95,11 @@ ahci-driver              uefi max     2 ahci_driver     selftest
 nvme-driver              uefi max     2 nvme_driver     selftest
 session-launcher         bios max     2 session_launcher selftest
 selftest-bios-epyc-rsb   bios EPYC,+ibpb 1 amd_rsb_fill  selftest
+selftest-bios-intel      bios Skylake-Client 4 selftest  selftest
+selftest-uefi-intel      uefi Skylake-Client 1 selftest  selftest
+stress-intel             bios Skylake-Client 4 stress    selftest
+crash-stack-intel        bios Skylake-Client 2 crash:stack selftest
+crash-panic-smp-intel    bios Skylake-Client 4 crash:panic_smp selftest
 selftest-uefi-qemu64     uefi qemu64  2 selftest        selftest
 stress-bios              bios max     4 stress          selftest
 json-bios                bios max     4 json            selftest
@@ -192,6 +199,8 @@ if [ "$VIRTUAL_GUEST" = 1 ]; then
 driver-vm                  bios $guest_cpu 1 driver_vm                  release
 driver-vm-usb              bios $guest_cpu 1 driver_vm_usb              release
 "
+    elif [ "${TEST_GUEST_CASE:-}" = driver_vm_wifi ]; then
+        CASES="driver-vm-wifi bios max,+svm,+npt 1 driver_vm_wifi release"
     elif [ "$VIRTUAL_GUEST_ACCEL" = tcg ]; then
         # Emulated AMD virtualization, so any machine can run it. Intel's is not emulated by QEMU.
         CASES="
@@ -232,7 +241,7 @@ make_iso() {
         cp "$LINUX_PROGRAMS"/* "$dir/boot/user/"
     fi
     # The ordinary boot: the network service starts with the desktop's services.
-    [[ "$value" = @(usb_net|driver_vm_usb) ]] && cmdline="lang=en keymap=us"
+    [[ "$value" = @(usb_net|driver_vm_usb|driver_vm_wifi) ]] && cmdline="lang=en keymap=us"
     printf 'timeout: 0\n\n/Toren OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    cmdline: %s\n' \
         "$cmdline" > "$dir/boot/limine/limine.conf"
     # Kernel selftests measure resource ownership without desktop services.
@@ -640,6 +649,10 @@ run_case_once() {
         python3 -I tests/usb_net.py "$OUT/$name.mon" "$OUT/$name.log" "$name" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
+    if [[ "$name" = driver-vm-wifi ]]; then
+        python3 -I tests/driver_vm_wifi.py "$OUT/$name.mon" "$OUT/$name.log" >"$OUT/$name.input" 2>&1 &
+        input_pid=$!
+    fi
     if [[ "$name" = hwtest-* ]]; then
         # The hardware test ends in the shell, not by leaving QEMU: stop it once it has said
         # whether the log was saved. The checks below judge the run.
@@ -660,7 +673,7 @@ run_case_once() {
         wait "$input_pid" || input_rc=$?
     fi
     # These end when their input script has judged the run and stopped QEMU.
-    [[ "$name" = @(linux-programs|usb-net|driver-vm-usb) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
+    [[ "$name" = @(linux-programs|usb-net|driver-vm-usb|driver-vm-wifi) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
     [[ -n "$events_pid" ]] && wait "$events_pid"
     kill "$wpid" 2>/dev/null
     wait "$wpid" 2>/dev/null
@@ -1123,8 +1136,8 @@ sys.exit(0 if ok else 1)
     fi
     # The right kernel, and (self-test kernel) every self-test in it: a
     # self-test lost to a wrong `cfg` or a mixed-up ISO fails the case.
-    # `linux-programs`, `usb-net` and `driver-vm-usb` are ordinary boots, where the kernel prints no test lines.
-    if [[ "$verdict" = OK && "$name" != @(linux-programs|usb-net|driver-vm-usb) ]]; then
+    # `linux-programs`, `usb-net`, `driver-vm-usb` and `driver-vm-wifi` are ordinary boots, where the kernel prints no test lines.
+    if [[ "$verdict" = OK && "$name" != @(linux-programs|usb-net|driver-vm-usb|driver-vm-wifi) ]]; then
         local build want_built=0 want_tests=0
         [ "$kernel" = selftest ] && { want_built=1; want_tests=$SELFTESTS; }
         build=$(grep -a -m1 '^TEST: build ' "$OUT/$name.log" | tr -d '\r')
@@ -1136,6 +1149,10 @@ sys.exit(0 if ok else 1)
         if [ "$name" = selftest-bios-epyc-rsb ] &&
             ! grep -aqE '^TEST: amd_rsb_fill pass mode=(ibpb|fill-only)[[:space:]]*$' "$OUT/$name.log"; then
             verdict="FAIL (AMD RSB fill not observed)"
+        fi
+        if [[ "$name" = selftest-*-intel ]] &&
+            ! grep -aqE '^TEST: cpu .* meltdown=true isolation=true[[:space:]]*$' "$OUT/$name.log"; then
+            verdict="FAIL (page table isolation is not on)"
         fi
         if [ "$name" = ram-sparse ] &&
             ! grep -aqF 'Boot direct map mismatch: skipping physical range 0x4000000..0x4001000' "$OUT/$name.log"; then

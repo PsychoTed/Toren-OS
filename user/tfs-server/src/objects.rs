@@ -15,7 +15,7 @@
 //! object number instead.
 
 use super::{Code, Service, code};
-use crate::access::{self, APPS_ROOT, Access, PROTECTED_ROOTS};
+use crate::access::{self, APPS_ROOT, Access, PROTECTED_ROOTS, TRASH_ROOT};
 use crate::protocol::{
     COPY_STEP, ERR_BUSY, ERR_DENIED, ERR_EXISTS, ERR_GRANTS_FULL, ERR_INTERNAL, ERR_INVALID_NAME,
     ERR_IS_A_DIRECTORY, ERR_IS_A_LINK, ERR_MALFORMED, ERR_NOT_A_DIRECTORY, ERR_NOT_FOUND,
@@ -36,7 +36,10 @@ pub const MAX_GRANTS_PER_APP: usize = 1024;
 pub const REPLACE_BUDGET: usize = 2 * MAX_REPLACE as usize;
 /// What no grant on a folder above it reaches.
 fn closed_roots() -> impl Iterator<Item = &'static [u8]> {
-    PROTECTED_ROOTS.iter().copied().chain([APPS_ROOT])
+    PROTECTED_ROOTS
+        .iter()
+        .copied()
+        .chain([APPS_ROOT, TRASH_ROOT])
 }
 
 /// Longest relative path `OPEN` takes, in names.
@@ -158,7 +161,7 @@ fn write_right(rights: u8) -> Result<bool, Code> {
     }
 }
 
-fn kind_byte(kind: ObjKind) -> u8 {
+pub(super) fn kind_byte(kind: ObjKind) -> u8 {
     match kind {
         ObjKind::File => KIND_FILE,
         ObjKind::Dir => KIND_DIR,
@@ -183,7 +186,7 @@ impl<D: BlockDevice> Service<D> {
         out: &mut [u8],
         now_ns: u64,
     ) -> Answer {
-        use crate::protocol::{GRANT, GRANT_OBJECT, REVOKE, REVOKE_APP};
+        use crate::protocol::{GRANT, GRANT_OBJECT, LIST_BELOW, REVOKE, REVOKE_APP, TRASH_LIST};
         let done = |(op, len)| Answer {
             op,
             len,
@@ -193,7 +196,7 @@ impl<D: BlockDevice> Service<D> {
             return done(self.handle(Access::Powerbox, op, payload, out, now_ns));
         }
         // A list changes nothing, and what it kept for its next part must stay.
-        if badge == 0 || op != crate::protocol::LIST_BELOW {
+        if badge == 0 || !matches!(op, LIST_BELOW | TRASH_LIST) {
             self.settle();
         }
         if let Some(fs) = &mut self.fs {
@@ -348,7 +351,8 @@ impl<D: BlockDevice> Service<D> {
     ) -> Result<(usize, Option<u64>), Code> {
         use crate::protocol::{
             COPY_BELOW, CREATE, LIST_AT, LIST_BELOW, MKDIR_BELOW, OPEN, READ_AT, REMOVE_BELOW,
-            RENAME_BELOW, REPLACE_BEGIN, REPLACE_CHUNK, REPLACE_COMMIT, STAT,
+            RENAME_BELOW, REPLACE_BEGIN, REPLACE_CHUNK, REPLACE_COMMIT, STAT, TRASH_BELOW,
+            TRASH_LIST, TRASH_PURGE, TRASH_RESTORE,
         };
         let row = self.grants.rows.get(&badge).ok_or(ERR_REVOKED)?;
         let (obj, kind, write, app) = (row.obj, row.kind, row.write, row.app);
@@ -537,6 +541,11 @@ impl<D: BlockDevice> Service<D> {
                 };
                 Ok((len, None))
             }
+            TRASH_BELOW | TRASH_LIST | TRASH_RESTORE | TRASH_PURGE => {
+                need_dir(kind)?;
+                need_write?;
+                Ok((self.trash(obj, op, payload, out)?, None))
+            }
             _ => Err(ERR_MALFORMED),
         }
     }
@@ -544,7 +553,7 @@ impl<D: BlockDevice> Service<D> {
     /// The folder that the last name of `rel` is in, below `dir`, and that name: for changing
     /// what is there. Refused if that is a closed directory or one above it, so that none of them
     /// can be moved, replaced or removed.
-    fn place<'a>(&mut self, dir: u64, rel: &'a [u8]) -> Result<(u64, &'a [u8]), Code> {
+    pub(super) fn place<'a>(&mut self, dir: u64, rel: &'a [u8]) -> Result<(u64, &'a [u8]), Code> {
         let (folder, name) = match rel.iter().rposition(|&b| b == b'/') {
             Some(cut) => (Some(&rel[..cut]), &rel[cut + 1..]),
             None => (None, rel),
@@ -725,7 +734,8 @@ impl<D: BlockDevice> Service<D> {
     }
 
     /// The objects of the directories no folder grant reaches ([`closed_roots`]) that exist now:
-    /// the settings (ADR-0028), the powerbox's private directory and the apps' private data.
+    /// the settings (ADR-0028), the powerbox's private directory, the apps' private data and the
+    /// trash.
     fn protected_objects(&mut self) -> Result<Vec<u64>, Code> {
         let (fs, vol) = self.fs()?;
         let mut objs = Vec::new();
@@ -770,7 +780,7 @@ fn two_paths(payload: &[u8]) -> Result<(&[u8], &[u8]), Code> {
 }
 
 /// Copy `bytes` to `out[at..]`; returns the end.
-fn put(out: &mut [u8], at: usize, bytes: &[u8]) -> Result<usize, Code> {
+pub(super) fn put(out: &mut [u8], at: usize, bytes: &[u8]) -> Result<usize, Code> {
     let end = at + bytes.len();
     out.get_mut(at..end)
         .ok_or(ERR_INTERNAL)?
