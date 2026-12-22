@@ -1,17 +1,52 @@
-# Automated tests on every push and pull request (docs/TESTING.md).
-# Runs `make test`: builds both kernels (release + self-tests) and the ISO, checks the aarch64 skeleton
-# and boots the test cases in QEMU (BIOS + UEFI). Without KVM (TCG), as locally.
+# Automated tests on every pull request and on main (docs/TESTING.md "In CI").
+# Runs what `make test` runs, split over parallel jobs: builds both kernels (release + self-tests)
+# and the ISO, checks the aarch64 skeleton and boots the test cases in QEMU (BIOS + UEFI). Without
+# KVM (TCG), as locally. `qemu` is the required check: it passes when the jobs it names passed.
 name: test
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
   contents: read
 
+concurrency:
+  # A new push to a pull request replaces its running checks; main always finishes.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      docs-only: ${{ steps.docs.outputs.docs-only }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+      - name: Does the pull request change only documentation?
+        id: docs
+        # A pull request is checked out as its merge with the base: HEAD^1 is the base. On main
+        # everything always runs.
+        run: |
+          answer=false
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            git diff --name-only --no-renames HEAD^1 HEAD > "$RUNNER_TEMP/files"
+            answer=$(tools/docs-only.sh < "$RUNNER_TEMP/files")
+          fi
+          echo "docs-only: $answer"
+          echo "docs-only=$answer" >> "$GITHUB_OUTPUT"
+      - name: The QEMU shards hold every case once
+        run: tests/check_shards.sh 3
+      - name: Metrics history
+        run: python3 -I tests/metrics.py check
+
   kernel-lint:
+    needs: changes
+    if: needs.changes.outputs.docs-only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -20,24 +55,31 @@ jobs:
         run: rustup show && rustup component add clippy
       - name: Clippy (denied lints fail)
         run: make kernel-lint
+      - name: The rest of make test without QEMU cases (aarch64, compile checks)
+        run: make test-build-checks
 
-  qemu:
+  qemu-cases:
+    needs: changes
+    if: needs.changes.outputs.docs-only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v6
-      - uses: ./.github/actions/remove-microsoft-apt-source
-      - name: Tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf xorriso gdisk mtools dosfstools exfatprogs
-      - name: Rust (per rust-toolchain.toml)
-        run: rustup show
-      - name: make test
-        run: TEST_GROUP=general make test
-      - name: Metrics history
-        run: python3 -I tests/metrics.py check
+      - uses: ./.github/actions/qemu-build-setup
+        id: setup
+      - name: Build both kernels
+        run: make iso iso-selftest
+      - name: Run the general test cases
+        run: tests/run.sh
+        env:
+          TEST_GROUP: general
+          TEST_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
       - name: Save ISO
+        if: matrix.shard == 1
         uses: actions/upload-artifact@v6
         with:
           name: toren-os-iso-${{ github.sha }}
@@ -47,25 +89,27 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: test-logs
+          name: test-logs-${{ matrix.shard }}
           path: |
             build/test/*.log
             build/test/*.hang
             build/test/*.crash1/
-
+      # Only main writes the build cache, from a build that did not read it.
+      - name: Save the build cache
+        if: github.ref == 'refs/heads/main' && matrix.shard == 1 && steps.setup.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          key: ${{ steps.setup.outputs.cache-key }}
+          path: ${{ steps.setup.outputs.cache-path }}
 
   qemu-timers:
+    needs: changes
+    if: needs.changes.outputs.docs-only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
-      - uses: ./.github/actions/remove-microsoft-apt-source
-      - name: Tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf xorriso gdisk mtools dosfstools exfatprogs
-      - name: Rust (per rust-toolchain.toml)
-        run: rustup show
+      - uses: ./.github/actions/qemu-build-setup
       - name: Build both kernels
         run: make iso iso-selftest
       - name: Check the ISO boot menu has the install entry
@@ -94,3 +138,24 @@ jobs:
             build/test/*.log
             build/test/*.hang
             build/test/*.crash1/
+
+  # The check that branch protection requires. It always reports: a skipped or cancelled job must
+  # not pass for a tested one, so only a docs-only pull request may skip the cases.
+  qemu:
+    needs: [changes, kernel-lint, qemu-cases]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every job passed
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          DOCS_ONLY: ${{ needs.changes.outputs.docs-only }}
+          LINT: ${{ needs.kernel-lint.result }}
+          CASES: ${{ needs.qemu-cases.result }}
+        run: |
+          echo "changes=$CHANGES docs-only=$DOCS_ONLY kernel-lint=$LINT qemu-cases=$CASES"
+          [ "$CHANGES" = success ] || exit 1
+          want=success
+          [ "$DOCS_ONLY" = true ] && want=skipped
+          [ "$LINT" = "$want" ] && [ "$CASES" = "$want" ]

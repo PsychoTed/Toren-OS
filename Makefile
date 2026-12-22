@@ -86,7 +86,7 @@ ESP_IMAGE := build/esp.img
 ESP_SPARSE := build/esp.sparse
 QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
-.PHONY: all user installer esp-image kernel kernel-selftest iso iso-selftest iso-hwtest img-hwtest run run-selftest run-uefi run-serial check-arm kernel-lint app-docs test metrics metrics-add \
+.PHONY: all user installer esp-image kernel kernel-selftest iso iso-selftest iso-hwtest img-hwtest run run-selftest run-uefi run-serial check-arm kernel-lint app-docs test test-build-checks metrics metrics-add \
         changelog-check changelog-preview changelog-release test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions clean
 
 all: iso
@@ -234,10 +234,13 @@ kernel-lint:
 
 # The tests build both kernels (release and with self-tests), check that the
 # aarch64 skeleton compiles with and without them, and boot both in QEMU.
-test: iso iso-selftest check-arm
+test: iso iso-selftest test-build-checks
+	OVMF=$(OVMF) tests/run.sh
+
+# The part of `make test` that boots nothing (its own step in CI).
+test-build-checks: check-arm
 	tests/compile_fail.sh
 	python3 -I tests/check-vmx-guest-mode.py
-	OVMF=$(OVMF) tests/run.sh
 
 metrics:
 	python3 -I tests/metrics.py trend $(KEYS)

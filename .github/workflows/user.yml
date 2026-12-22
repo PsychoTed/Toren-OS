@@ -2,6 +2,7 @@ name: user
 
 on:
   push:
+    branches: [main]
     paths:
       - "user/**"
       - "gui/proto/**"
@@ -11,11 +12,13 @@ on:
       - "tools/check-menu-growth.py"
       - "tools/rhai-api/**"
       - "docs/RHAI_API.md"
+      # A host test reads its example theme.
+      - "docs/THEMES.md"
       # The compositor's build script reads the app manifests (ADR-0036).
       - "apps/*/app.conf"
       - "apps/*/i18n/**"
       - ".github/workflows/user.yml"
-      - ".github/actions/remove-microsoft-apt-source/**"
+      - ".github/actions/**"
       - "rust-toolchain.toml"
   pull_request:
     paths:
@@ -27,15 +30,22 @@ on:
       - "tools/check-menu-growth.py"
       - "tools/rhai-api/**"
       - "docs/RHAI_API.md"
+      # A host test reads its example theme.
+      - "docs/THEMES.md"
       # The compositor's build script reads the app manifests (ADR-0036).
       - "apps/*/app.conf"
       - "apps/*/i18n/**"
       - ".github/workflows/user.yml"
-      - ".github/actions/remove-microsoft-apt-source/**"
+      - ".github/actions/**"
       - "rust-toolchain.toml"
 
 permissions:
   contents: read
+
+concurrency:
+  # A new push to a pull request replaces its running checks; main always finishes.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   theme-fuzz:
@@ -65,9 +75,7 @@ jobs:
 
   user:
     runs-on: ubuntu-24.04
-    # 13.5 minutes on main before ADR-0040; the Rhai engine (one codegen unit) builds in the
-    # host tests, the API reference check and every `make iso` below.
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
       - run: rustup component add rustfmt clippy
@@ -123,84 +131,23 @@ jobs:
           cargo check --locked --manifest-path gui/keymap/Cargo.toml --target x86_64-unknown-none
           cargo check --locked --manifest-path gui/i18n/Cargo.toml --target x86_64-unknown-none
           python3 user/check-elf.py user/target/x86_64-unknown-none/release/{ipc-demo,gui-control}-{client,server} user/target/x86_64-unknown-none/release/image-decoder user/target/x86_64-unknown-none/release/gui-control-client-alt user/target/x86_64-unknown-none/release/tfs-client user/target/x86_64-unknown-none/release/terminal user/target/x86_64-unknown-none/release/fsread user/target/x86_64-unknown-none/release/rhai-runner user/target/x86_64-unknown-none/release/part-server user/target/x86_64-unknown-none/release/settings-server user/target/x86_64-unknown-none/release/theme-reader user/target/x86_64-unknown-none/release/shell user/target/x86_64-unknown-none/release/unlock user/target/x86_64-unknown-none/release/{hello,ticker} user/target/x86_64-unknown-none/release/acpi-server user/target/x86_64-unknown-none/release/i2c-hid-driver
-      - uses: ./.github/actions/remove-microsoft-apt-source
-      - name: Run GUI control IPC in Toren
+      - name: Every GUI check group has a job
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 xorriso mtools dosfstools ovmf
-          make iso
-          stat -c 'Default ISO: %s bytes' build/toren-x86_64.iso
-          python3 user/check-gui-control.py build/toren-x86_64.iso --test-wallpaper
-          sed 's|^    path: boot():/boot/kernel$|&\n    resolution: 1280x800x32|' limine.conf > build/limine-glass.conf
-          make iso LIMINE_CONFIG=build/limine-glass.conf ISO=build/toren-glass.iso
-          python3 user/check-gui-control.py build/toren-glass.iso --test-glass --screen 1280x800
-          # GUI-097: the wallpaper on a 4K (BIOS) and an 8K (UEFI) screen.
-          sed 's|^    path: boot():/boot/kernel$|&\n    resolution: 3840x2160x32|' limine.conf > build/limine-4k.conf
-          sed 's|^    path: boot():/boot/kernel$|&\n    resolution: 7680x4320x32|' limine.conf > build/limine-8k.conf
-          make iso LIMINE_CONFIG=build/limine-4k.conf ISO=build/toren-4k.iso
-          python3 user/check-gui-control.py build/toren-4k.iso --test-wallpaper --screen 3840x2160
-          make iso LIMINE_CONFIG=build/limine-8k.conf ISO=build/toren-8k.iso
-          python3 user/check-gui-control.py build/toren-8k.iso --test-wallpaper --screen 7680x4320 --uefi /usr/share/ovmf/OVMF.fd
-          make iso USER_FEATURES=image-decoder/test-timeout
-          python3 user/check-gui-control.py build/toren-x86_64.iso --test-wallpaper-timeout
-          # The existing pixel fixtures use solid Toren Night.
-          export USER_CARGO_FLAGS=--no-default-features
-          make iso USER_FEATURES=shell/test-theme-reader,theme-reader/test-reader
-          truncate -s 64M build/reader-test.raw
-          python3 user/check-gui-control.py build/toren-x86_64.iso --test-settings reader --settings-disk build/reader-test.raw
-          make iso
-          stat -c 'ISO without wallpaper: %s bytes' build/toren-x86_64.iso
-          python3 user/check-gui-control.py build/toren-x86_64.iso --test-desktop-panel
-          truncate -s 64M build/settings-test.raw
-          python3 user/check-gui-control.py build/toren-x86_64.iso --test-settings save --settings-disk build/settings-test.raw
-          python3 user/check-gui-control.py build/toren-x86_64.iso --test-settings persisted --settings-disk build/settings-test.raw
-          python3 user/check-gui-control.py build/toren-x86_64.iso --test-window-management
-          python3 user/check-gui-control.py build/toren-x86_64.iso --test-launcher
-          python3 user/check-gui-control.py build/toren-x86_64.iso --test-scale 150
-          python3 user/check-gui-control.py build/toren-x86_64.iso --test-power-action apps-restart
-          python3 user/check-gui-control.py build/toren-x86_64.iso --test-power-action sak-off
-          python3 user/check-gui-control.py build/toren-x86_64.iso --test-terminal-resize
-          python3 user/check-gui-control.py build/toren-x86_64.iso
-          python3 user/check-gui-control.py build/toren-x86_64.iso --test-close
-          { echo 'default_entry: 3'; cat limine.conf; } > build/limine-gui.conf
-          make iso LIMINE_CONFIG=build/limine-gui.conf ISO=build/toren-gui.iso
-          python3 user/check-gui-control.py build/toren-gui.iso --gui-boot
-          sed 's/keymap=us gui-desktop/keymap=se gui-desktop/' build/limine-gui.conf > build/limine-gui-se.conf
-          make iso LIMINE_CONFIG=build/limine-gui-se.conf ISO=build/toren-gui.iso
-          python3 user/check-gui-control.py build/toren-gui.iso --gui-boot --swedish-keymap
-          sed '/\/tfs-server$/d' build/limine-gui.conf > build/limine-gui-no-tfs.conf
-          make iso LIMINE_CONFIG=build/limine-gui-no-tfs.conf ISO=build/toren-gui.iso
-          python3 user/check-gui-control.py build/toren-gui.iso --gui-boot-no-tfs
-          sed '/\/gui-control-server$/d' build/limine-gui.conf > build/limine-gui-missing.conf
-          make iso LIMINE_CONFIG=build/limine-gui-missing.conf ISO=build/toren-gui.iso
-          python3 user/check-gui-control.py build/toren-gui.iso --test-boot-fallback
-          sed -i 's/gui-desktop$/gui-demo/' build/limine-gui.conf
-          make iso LIMINE_CONFIG=build/limine-gui.conf ISO=build/toren-gui.iso
-          python3 user/check-gui-control.py build/toren-gui.iso --test-boot-entry
-          make iso USER_FEATURES=gui-control-client/test-resize
-          python3 user/check-gui-control.py build/toren-x86_64.iso --test-resize
-          python3 user/check-gui-control.py build/toren-x86_64.iso --test-close-resize
-          make iso USER_FEATURES=gui-control-server/test-trace
-          python3 user/check-gui-control.py build/toren-x86_64.iso --test-trace
-          python3 user/check-gui-control.py build/toren-x86_64.iso --test-launcher-sak
-          make iso USER_FEATURES=gui-control-server/test-launcher-start-failure
-          python3 user/check-gui-control.py build/toren-x86_64.iso --test-launcher-start-failure
-          { echo 'default_entry: 3'; sed 's/gui-desktop$/gui-demo nops2/' limine.conf; } > build/limine-gui-usb.conf
-          make iso USER_FEATURES=gui-control-server/test-trace LIMINE_CONFIG=build/limine-gui-usb.conf ISO=build/toren-gui-usb.iso
-          python3 user/check-gui-control.py build/toren-gui-usb.iso --test-boot-usb
-          make iso USER_FEATURES=gui-control-server/test-budget,gui-control-client/test-budget
-          python3 user/check-gui-control.py build/toren-x86_64.iso --test-budget
-          make iso USER_FEATURES=gui-control-server/test-clock-layout
-          # A fresh settings disk: the save/persisted cases left theme Day on the last one.
-          rm -f build/settings-test.raw && truncate -s 64M build/settings-test.raw
-          python3 user/check-gui-control.py build/toren-x86_64.iso --test-settings clock-save --settings-disk build/settings-test.raw
-          python3 user/check-gui-control.py build/toren-x86_64.iso --test-settings clock-persisted --settings-disk build/settings-test.raw
-          python3 user/check-gui-control.py build/toren-x86_64.iso --test-settings apps-save --settings-disk build/settings-test.raw
-          python3 user/check-gui-control.py build/toren-x86_64.iso --test-settings apps-persisted --settings-disk build/settings-test.raw
-          # A layout stored for a larger output: restored clamped on screen.
-          truncate -s 64M build/layout-test.raw
-          make iso USER_FEATURES=gui-control-server/test-layout-seed ISO=build/toren-layout-seed.iso
-          python3 user/check-gui-control.py build/toren-layout-seed.iso --test-settings layout-seed --settings-disk build/layout-test.raw
-          python3 user/check-gui-control.py build/toren-x86_64.iso --test-settings layout-clamped --settings-disk build/layout-test.raw
-          make iso USER_FEATURES=settings-server/test-corrupt,gui-control-server/test-settings-desktop
-          python3 user/check-gui-control.py build/toren-x86_64.iso --test-settings corrupt --settings-disk build/settings-test.raw
+          groups=$(user/gui-checks.sh --groups)
+          grep -qxF "        group: $groups" .github/workflows/user.yml ||
+            { echo "::error::The gui-control matrix must be: group: $groups"; exit 1; }
+
+  # The GUI checks in QEMU (user/gui-checks.sh): each group builds its own ISOs and runs its
+  # checks one at a time, the groups in parallel.
+  gui-control:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [wallpaper, desktop, windows, boot, trace]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/qemu-build-setup
+      - name: Run GUI control IPC in Toren
+        run: user/gui-checks.sh ${{ matrix.group }}

@@ -15,7 +15,9 @@
 #
 # Environment: OVMF (UEFI firmware), TEST_TIMEOUT (seconds per case),
 # TEST_JOBS (QEMU instances in parallel), TEST_FILTER (only run cases whose
-# name contains the text), TEST_GROUP (all, general, or timer).
+# name contains the text), TEST_GROUP (all, general, or timer), TEST_SHARD
+# (`i/n`: part i of n of the selected cases, for parallel CI jobs), TEST_LIST=1
+# (print the selected cases' names and stop, needs no build).
 
 set -u
 cd "$(dirname "$0")/.."
@@ -29,6 +31,10 @@ case "$GROUP" in
     all|general|timer) ;;
     *) echo "Invalid TEST_GROUP '$GROUP'." >&2; exit 2 ;;
 esac
+SHARD=${TEST_SHARD:-1/1}
+[[ "$SHARD" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] && [ "${BASH_REMATCH[1]}" -le "${BASH_REMATCH[2]}" ] ||
+    { echo "Invalid TEST_SHARD '$SHARD' (expected i/n)." >&2; exit 2; }
+LIST=${TEST_LIST:-0}
 VIRTUAL_GUEST=${TEST_VIRTUAL_GUEST:-0}
 KERNEL=kernel/target/x86_64-unknown-none/release/kernel
 KERNEL_SELFTEST=kernel/target/selftest/x86_64-unknown-none/release/kernel
@@ -43,14 +49,15 @@ if [ "$VIRTUAL_GUEST" = 1 ]; then
     ISO_ROOT=build/iso_root_hypervisor
 fi
 
-[ -d "$ISO_ROOT" ] || { echo "Missing ISO staging directory: $ISO_ROOT." >&2; exit 2; }
-if [ "$VIRTUAL_GUEST" != 1 ]; then
-    [ -d "$ISO_ROOT_SELFTEST" ] || { echo "Missing $ISO_ROOT_SELFTEST: run 'make iso-selftest' first." >&2; exit 2; }
-    [ -n "$SELFTESTS" ] || { echo "Missing the self-test count in tests/selftests.txt." >&2; exit 2; }
-    [ -f "$OVMF" ] || { echo "Missing UEFI firmware $OVMF (set OVMF=...)." >&2; exit 2; }
+if [ "$LIST" != 1 ]; then
+    [ -d "$ISO_ROOT" ] || { echo "Missing ISO staging directory: $ISO_ROOT." >&2; exit 2; }
+    if [ "$VIRTUAL_GUEST" != 1 ]; then
+        [ -d "$ISO_ROOT_SELFTEST" ] || { echo "Missing $ISO_ROOT_SELFTEST: run 'make iso-selftest' first." >&2; exit 2; }
+        [ -n "$SELFTESTS" ] || { echo "Missing the self-test count in tests/selftests.txt." >&2; exit 2; }
+        [ -f "$OVMF" ] || { echo "Missing UEFI firmware $OVMF (set OVMF=...)." >&2; exit 2; }
+    fi
+    rm -rf "$OUT" && mkdir -p "$OUT"
 fi
-
-rm -rf "$OUT" && mkdir -p "$OUT"
 
 # Cases: name  firmware  cpu  cores  test value on the boot line  kernel
 # -cpu max: all protections (SMEP, SMAP, UMIP, RDRAND). -cpu qemu64: none.
@@ -1161,7 +1168,18 @@ sys.exit(0 if ok else 1)
 selected=$(echo "$CASES" | awk -v f="$FILTER" -v g="$GROUP" '
     NF==6 && index($1, f) && (g=="all" || (g=="timer" && $1 ~ /^timer-/) || (g=="general" && $1 !~ /^timer-/))
 ')
-[ -n "$selected" ] || { echo "No cases match '$FILTER'." >&2; exit 2; }
+# A shard: the cases the resource budget is measured on (tests/measure.sh) stay
+# together in shard 1, the others are dealt out in turn, so every case is in
+# exactly one shard (tests/check_shards.sh).
+selected=$(awk -v shard="${SHARD%/*}" -v shards="${SHARD#*/}" '
+    $1=="release-boot-bios-smp1" || $1=="release-boot-bios" || $1=="selftest-bios" { if (shard==1) print; next }
+    n++ % shards == shards - shard
+' <<< "$selected")
+[ -n "$selected" ] || { echo "No cases match '$FILTER' in shard $SHARD." >&2; exit 2; }
+if [ "$LIST" = 1 ]; then
+    awk '{ print $1 }' <<< "$selected"
+    exit 0
+fi
 
 echo "$selected" | awk '{print $5, $6}' | sort -u | while read -r v k; do make_iso "$v" "$k"; done
 
