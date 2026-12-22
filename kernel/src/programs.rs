@@ -345,10 +345,12 @@ pub(crate) fn start_pci_keyboard(
 ) -> Result<Arc<Process>, StartError> {
     let source = crate::input::InputSource::create().ok_or(StartError::NoMemory)?;
     let (device, table, root) = crate::arch::pci::assign(address).map_err(StartError::Pci)?;
-    let result = start_module(module, "keyboard", &[
-        Grant { name: "pci-device", object: Object::PciDevice(device.clone()), rights: device.driver_rights(), under: Some((table, root)), flags: 0 },
-        Grant { name: "input-source", object: Object::InputSource(source), rights: crate::cap::rights::SEND, under: None, flags: 0 },
-    ]);
+    let mut grants = alloc::vec::Vec::new();
+    grants.push(Grant { name: "pci-device", object: Object::PciDevice(device.clone()), rights: device.driver_rights(), under: Some((table, root)), flags: 0 });
+    grants.push(Grant { name: "input-source", object: Object::InputSource(source), rights: crate::cap::rights::SEND, under: None, flags: 0 });
+    // A USB network adapter offers its link here (docs/NETWORK.md).
+    grants.extend(crate::net::driver_grant());
+    let result = start_module(module, "keyboard", &grants);
     if result.is_err() {
         crate::arch::pci::cancel_assignment(&device, root);
         crate::arch::pci::note_driver(address, crate::arch::pci::DriverNote::StartFailed);

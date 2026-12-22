@@ -57,8 +57,11 @@ The reasons are in [docs/DESIGN.md](docs/DESIGN.md).
 have both DOS and Linux names; USB keyboards and mice, SATA disks, some laptop touchpads; installing to a disk;
 reading FAT, exFAT, ext4 and NTFS disks.
 
-**Does not work yet:** network, sound, graphics acceleration, a web browser, a store or installer for apps, and
-ARM computers. The machines that have been tried are in [docs/HARDWARE.md](docs/HARDWARE.md), and what comes next is in the
+**Only tried in QEMU:** getting online through a USB network adapter (CDC-ECM), and writing to NVMe disks.
+
+**Does not work yet:** Wi-Fi and network cards, sound, graphics acceleration, a web browser, a store or installer for apps, and
+ARM computers. Without a Toren disk, files live in memory and are gone at
+restart. The machines that have been tried are in [docs/HARDWARE.md](docs/HARDWARE.md), and what comes next is in the
 [roadmap](docs/ROADMAP.md).
 
 ## Try it

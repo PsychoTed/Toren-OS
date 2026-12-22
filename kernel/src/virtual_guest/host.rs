@@ -22,7 +22,10 @@ pub(crate) fn start(args: &str) -> Option<Result<Arc<crate::process::Process>, S
         BootModuleGrant::find(RAMDISK, "ramdisk", MAX_RAMDISK)?,
     ];
     let creator = Grant { name: "vm-creator", object: Object::VmCreator, rights: rights::SEND, under: None, flags: 0 };
-    Some(crate::programs::start_module_with_boot_modules(program, args, &[creator], &files))
+    let mut grants = alloc::vec::Vec::from([creator]);
+    // The guest's network card becomes Toren's.
+    grants.extend(crate::net::driver_grant());
+    Some(crate::programs::start_module_with_boot_modules(program, args, &grants, &files))
 }
 
 /// The case `driver_vm`: Linux boots until its first program says that it runs.

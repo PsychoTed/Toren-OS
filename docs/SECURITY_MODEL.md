@@ -13,7 +13,7 @@ apply as the table below says. What this gives the user today is listed in the n
 
 ## Protections: what exists today
 
-Checked against the code on 2026-12-22 (`main` at dac56b5). A row changes in the same pull request as the code it describes.
+Checked against the code on 2026-12-22 (`main` at b76ac40). A row changes in the same pull request as the code it describes.
 
 * **Works**: in the ordinary system, with the limits named in the row.
 * **Partly**: some of it is there, and the row says what is missing.

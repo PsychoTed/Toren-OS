@@ -146,6 +146,7 @@ release-json-bios        bios max     4 json            release
 tfs-ram                  bios max     2 tfs             release
 user-shell               bios max     2 user_shell      release
 linux-programs           uefi max     2 linux_programs  release
+usb-net                  uefi max     2 usb_net         release
 tfs-disk                 uefi max     2 tfs_disk        release
 tfs-disk-foreign         uefi max     2 tfs_disk        release
 tfs-disk-ahci            uefi max     2 tfs_disk        release
@@ -225,6 +226,8 @@ make_iso() {
         cmdline="lang=en keymap=us"
         cp "$LINUX_PROGRAMS"/* "$dir/boot/user/"
     fi
+    # The ordinary boot: the network service starts with the desktop's services.
+    [ "$value" = usb_net ] && cmdline="lang=en keymap=us"
     printf 'timeout: 0\n\n/Toren OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    cmdline: %s\n' \
         "$cmdline" > "$dir/boot/limine/limine.conf"
     # Kernel selftests measure resource ownership without desktop services.
@@ -312,6 +315,10 @@ run_case_once() {
             -device usb-kbd,bus=xhci.0,port=1.1,id=usbkbd
             -device usb-hub,bus=xhci.0,port=1.3
             -device usb-mouse,bus=xhci.0,port=1.3.2)
+    elif [[ "$name" = usb-net ]]; then
+        # QEMU's own network behind the adapter, which nothing outside sees.
+        devices=(-device qemu-xhci,id=xhci -netdev user,id=net0,restrict=on
+            -device usb-net,id=adapter,netdev=net0,bus=xhci.0)
     elif [[ "$name" = pci-ecam ]]; then
         devices=(-device pcie-root-port,id=pci-test-port -device qemu-xhci,bus=pci-test-port)
     elif [[ "$name" = pci-mcfg-in-ram ]]; then
@@ -624,6 +631,10 @@ run_case_once() {
         python3 -I tests/linux_programs.py "$OUT/$name.mon" "$OUT/$name.log" "$LINUX_PROGRAMS" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
+    if [[ "$name" = usb-net ]]; then
+        python3 -I tests/usb_net.py "$OUT/$name.mon" "$OUT/$name.log" >"$OUT/$name.input" 2>&1 &
+        input_pid=$!
+    fi
     if [[ "$name" = hwtest-* ]]; then
         # The hardware test ends in the shell, not by leaving QEMU: stop it once it has said
         # whether the log was saved. The checks below judge the run.
@@ -643,8 +654,8 @@ run_case_once() {
     if [[ -n "$input_pid" ]]; then
         wait "$input_pid" || input_rc=$?
     fi
-    # This one ends when its input script has judged the programs and stopped QEMU.
-    [[ "$name" = linux-programs && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
+    # These end when their input script has judged the run and stopped QEMU.
+    [[ "$name" = @(linux-programs|usb-net) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
     [[ -n "$events_pid" ]] && wait "$events_pid"
     kill "$wpid" 2>/dev/null
     wait "$wpid" 2>/dev/null
@@ -1107,8 +1118,8 @@ sys.exit(0 if ok else 1)
     fi
     # The right kernel, and (self-test kernel) every self-test in it: a
     # self-test lost to a wrong `cfg` or a mixed-up ISO fails the case.
-    # `linux-programs` is an ordinary boot, where the kernel prints no test lines.
-    if [[ "$verdict" = OK && "$name" != linux-programs ]]; then
+    # `linux-programs` and `usb-net` are ordinary boots, where the kernel prints no test lines.
+    if [[ "$verdict" = OK && "$name" != @(linux-programs|usb-net) ]]; then
         local build want_built=0 want_tests=0
         [ "$kernel" = selftest ] && { want_built=1; want_tests=$SELFTESTS; }
         build=$(grep -a -m1 '^TEST: build ' "$OUT/$name.log" | tr -d '\r')
@@ -1430,6 +1441,11 @@ while read -r name _; do
             *-nvme)
                 echo "      -- disk start and NVMe driver output --"
                 grep -aE '^(nvme:|ahci:|Disk:|PCI|tfs-server:|fsread)' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
+                ;;
+            usb-net)
+                echo "      -- network output --"
+                grep -aE '^(xhci-driver:|net-service:|10\.)' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
+                sed 's/^/      /' "$OUT/$name.input"
                 ;;
             linux-programs)
                 echo "      -- What each program printed --"

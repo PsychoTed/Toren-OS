@@ -931,6 +931,9 @@ once more until Ctrl+D. `terminal` asks for the terminal's settings and changes 
 key at once. On the host it runs on a pseudoterminal, with the same keys.
 It needs the Rust target `x86_64-unknown-linux-musl`.
 
+The QEMU case `usb-net` boots Toren with a USB network adapter on a network inside QEMU. `tests/usb_net.py` waits for the
+address, pings the router, unplugs the adapter, plugs it in again and pings once more.
+
 ## Unsafe audit (K5)
 
 Target state; not built yet. `docs/UNSAFE.md` does not exist, and in the kernel only a few modules carry
