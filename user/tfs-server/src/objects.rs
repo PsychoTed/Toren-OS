@@ -15,12 +15,12 @@
 //! object number instead.
 
 use super::{Code, Service, code};
-use crate::access::{self, Access, PROTECTED_ROOTS};
+use crate::access::{self, APPS_ROOT, Access, PROTECTED_ROOTS};
 use crate::protocol::{
-    ERR_BUSY, ERR_DENIED, ERR_GRANTS_FULL, ERR_INTERNAL, ERR_INVALID_NAME, ERR_IS_A_DIRECTORY,
-    ERR_IS_A_LINK, ERR_MALFORMED, ERR_NOT_A_DIRECTORY, ERR_NOT_FOUND, ERR_REPLACE_STATE,
-    ERR_REVOKED, ERR_TOO_LARGE, KIND_DIR, KIND_FILE, KIND_LINK, LIST, MAX_REPLACE, READ,
-    RIGHT_READ, RIGHT_WRITE, WRITE,
+    COPY_STEP, ERR_BUSY, ERR_DENIED, ERR_EXISTS, ERR_GRANTS_FULL, ERR_INTERNAL, ERR_INVALID_NAME,
+    ERR_IS_A_DIRECTORY, ERR_IS_A_LINK, ERR_MALFORMED, ERR_NOT_A_DIRECTORY, ERR_NOT_FOUND,
+    ERR_REPLACE_STATE, ERR_REVOKED, ERR_TOO_LARGE, KIND_DIR, KIND_FILE, KIND_LINK, LIST,
+    MAX_REPLACE, READ, RIGHT_READ, RIGHT_WRITE, TIMED_ENTRY_HEADER, WRITE,
 };
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -34,6 +34,11 @@ pub const MAX_GRANTS: usize = 4096;
 pub const MAX_GRANTS_PER_APP: usize = 1024;
 /// Most bytes all unfinished saves may stage at once.
 pub const REPLACE_BUDGET: usize = 2 * MAX_REPLACE as usize;
+/// What no grant on a folder above it reaches.
+fn closed_roots() -> impl Iterator<Item = &'static [u8]> {
+    PROTECTED_ROOTS.iter().copied().chain([APPS_ROOT])
+}
+
 /// Longest relative path `OPEN` takes, in names.
 const MAX_OPEN_DEPTH: usize = 64;
 /// Most folders `GRANT_OBJECT` climbs to reach the root; deeper is refused.
@@ -187,7 +192,10 @@ impl<D: BlockDevice> Service<D> {
         if badge == 0 && !matches!(op, GRANT | GRANT_OBJECT | REVOKE | REVOKE_APP) {
             return done(self.handle(Access::Powerbox, op, payload, out, now_ns));
         }
-        self.settle();
+        // A list changes nothing, and what it kept for its next part must stay.
+        if badge == 0 || op != crate::protocol::LIST_BELOW {
+            self.settle();
+        }
         if let Some(fs) = &mut self.fs {
             fs.set_time(now_ns);
         }
@@ -339,7 +347,8 @@ impl<D: BlockDevice> Service<D> {
         out: &mut [u8],
     ) -> Result<(usize, Option<u64>), Code> {
         use crate::protocol::{
-            CREATE, LIST_AT, OPEN, READ_AT, REPLACE_BEGIN, REPLACE_CHUNK, REPLACE_COMMIT, STAT,
+            COPY_BELOW, CREATE, LIST_AT, LIST_BELOW, MKDIR_BELOW, OPEN, READ_AT, REMOVE_BELOW,
+            RENAME_BELOW, REPLACE_BEGIN, REPLACE_CHUNK, REPLACE_COMMIT, STAT,
         };
         let row = self.grants.rows.get(&badge).ok_or(ERR_REVOKED)?;
         let (obj, kind, write, app) = (row.obj, row.kind, row.write, row.app);
@@ -500,8 +509,188 @@ impl<D: BlockDevice> Service<D> {
                     .and_then(|()| fs.write(vol, obj, 0, &data));
                 Ok((self.finish(result)?, None))
             }
+            LIST_BELOW => {
+                need_dir(kind)?;
+                let (start, rel) = payload.split_first_chunk().ok_or(ERR_MALFORMED)?;
+                let start = u32::from_le_bytes(*start) as usize;
+                Ok((self.list_below(obj, start, rel, out)?, None))
+            }
+            REMOVE_BELOW | RENAME_BELOW | COPY_BELOW | MKDIR_BELOW => {
+                need_dir(kind)?;
+                need_write?;
+                let len = match op {
+                    REMOVE_BELOW => {
+                        let (dir, name) = self.place(obj, payload)?;
+                        self.remove_at(dir, name)?
+                    }
+                    RENAME_BELOW => self.rename_below(obj, payload)?,
+                    COPY_BELOW => {
+                        let (offset, paths) = payload.split_first_chunk().ok_or(ERR_MALFORMED)?;
+                        self.copy_below(obj, u64::from_le_bytes(*offset), paths, out)?
+                    }
+                    _ => {
+                        let (dir, name) = self.place(obj, payload)?;
+                        let (fs, vol) = self.fs()?;
+                        let made = fs.mkdir(vol, dir, name).map(drop);
+                        self.finish(made)?
+                    }
+                };
+                Ok((len, None))
+            }
             _ => Err(ERR_MALFORMED),
         }
+    }
+
+    /// The folder that the last name of `rel` is in, below `dir`, and that name: for changing
+    /// what is there. Refused if that is a closed directory or one above it, so that none of them
+    /// can be moved, replaced or removed.
+    fn place<'a>(&mut self, dir: u64, rel: &'a [u8]) -> Result<(u64, &'a [u8]), Code> {
+        let (folder, name) = match rel.iter().rposition(|&b| b == b'/') {
+            Some(cut) => (Some(&rel[..cut]), &rel[cut + 1..]),
+            None => (None, rel),
+        };
+        check_name(name).map_err(|_| ERR_INVALID_NAME)?;
+        let dir = match folder {
+            Some(folder) => match self.walk(dir, folder)? {
+                (obj, ObjKind::Dir, _) => obj,
+                _ => return Err(ERR_NOT_A_DIRECTORY),
+            },
+            None => dir,
+        };
+        if self.settings_link(dir, name)? {
+            return Err(ERR_DENIED);
+        }
+        Ok((dir, name))
+    }
+
+    fn list_below(
+        &mut self,
+        dir: u64,
+        start: usize,
+        rel: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, Code> {
+        let dir = match rel {
+            b"" => dir,
+            rel => match self.walk(dir, rel)? {
+                (obj, ObjKind::Dir, _) => obj,
+                _ => return Err(ERR_NOT_A_DIRECTORY),
+            },
+        };
+        let kept = (self.last_list.dir == dir)
+            .then(|| self.last_list.entries.take())
+            .flatten();
+        let entries = match kept {
+            Some(entries) => entries,
+            None => {
+                let closed = self.protected_objects()?;
+                let (fs, vol) = self.fs()?;
+                let mut entries = fs.read_dir(vol, dir).map_err(code)?;
+                entries.retain(|e| !closed.contains(&e.obj));
+                entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+                entries
+            }
+        };
+        let (fs, vol) = self.fs()?;
+        let total = u32::try_from(entries.len()).map_err(|_| ERR_INTERNAL)?;
+        let mut at = put(out, 0, &total.to_le_bytes())?;
+        for e in entries.iter().skip(start) {
+            if at + TIMED_ENTRY_HEADER + e.name.len() > out.len() {
+                break;
+            }
+            let inode = fs.stat(vol, e.obj).map_err(code)?;
+            let size = if e.kind == ObjKind::Dir {
+                0
+            } else {
+                inode.size
+            };
+            let name_len = u8::try_from(e.name.len()).map_err(|_| ERR_INTERNAL)?;
+            at = put(out, at, &[kind_byte(e.kind), name_len])?;
+            at = put(out, at, &size.to_le_bytes())?;
+            at = put(out, at, &inode.mtime_ns.to_le_bytes())?;
+            at = put(out, at, &e.name)?;
+        }
+        self.last_list = super::LastList {
+            dir,
+            entries: Some(entries),
+        };
+        Ok(at)
+    }
+
+    fn rename_below(&mut self, dir: u64, paths: &[u8]) -> Result<usize, Code> {
+        let (from, to) = two_paths(paths)?;
+        let from = self.place(dir, from)?;
+        let to = self.place(dir, to)?;
+        let (fs, vol) = self.fs()?;
+        if fs.lookup(vol, from.0, from.1).map_err(code)?.is_none() {
+            return Err(ERR_NOT_FOUND);
+        }
+        if fs.lookup(vol, to.0, to.1).map_err(code)?.is_some() {
+            return Err(ERR_EXISTS);
+        }
+        let result = self.rename_held(from, to);
+        self.finish(result)
+    }
+
+    /// One part of a copy. The data never leaves the server, and each part is a transaction, so a
+    /// large file neither needs its size in memory nor blocks the service until it is done.
+    fn copy_below(
+        &mut self,
+        dir: u64,
+        offset: u64,
+        paths: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, Code> {
+        let (from, to) = two_paths(paths)?;
+        let (source, kind, _) = self.walk(dir, from)?;
+        if kind != ObjKind::File {
+            return Err(ERR_IS_A_DIRECTORY);
+        }
+        let (to_dir, name) = self.place(dir, to)?;
+        let (fs, vol) = self.fs()?;
+        let inode = fs.stat(vol, source).map_err(code)?;
+        let there = fs.lookup(vol, to_dir, name).map_err(code)?;
+        let target = match there {
+            Some(_) if offset == 0 => return Err(ERR_EXISTS),
+            Some(e)
+                if e.kind == ObjKind::File
+                    && e.obj != source
+                    && fs.stat(vol, e.obj).map_err(code)?.size == offset =>
+            {
+                Some(e.obj)
+            }
+            None if offset == 0 => None,
+            _ => return Err(ERR_REPLACE_STATE),
+        };
+        let mut chunk = Vec::new();
+        chunk
+            .try_reserve_exact(1 << super::CHUNK_LOG2)
+            .map_err(|_| ERR_BUSY)?;
+        chunk.resize(1 << super::CHUNK_LOG2, 0);
+        let end = inode.size.min(offset.saturating_add(COPY_STEP));
+        let mut at = offset;
+        let copied = (|| {
+            let target = match target {
+                Some(obj) => obj,
+                None => fs.create_at(vol, to_dir, name, Some(super::CHUNK_LOG2))?,
+            };
+            while at < end {
+                let want = (end - at).min(chunk.len() as u64) as usize;
+                let len = fs.read_into(vol, source, at, &mut chunk[..want])?;
+                if len == 0 {
+                    break;
+                }
+                fs.write(vol, target, at, &chunk[..len])?;
+                at += len as u64;
+            }
+            if at >= inode.size {
+                fs.set_mtime(vol, target, inode.mtime_ns)?;
+            }
+            Ok(())
+        })();
+        self.finish(copied)?;
+        put(out, 0, &at.to_le_bytes())?;
+        put(out, 8, &inode.size.to_le_bytes())
     }
 
     /// `OPEN`: follow `rel` from the folder `dir`, name by name, never into a protected
@@ -535,12 +724,12 @@ impl<D: BlockDevice> Service<D> {
         Ok((at.0, at.1, last.to_vec()))
     }
 
-    /// The objects of the protected directories that exist now: the settings (ADR-0028) and
-    /// the powerbox's private directory.
+    /// The objects of the directories no folder grant reaches ([`closed_roots`]) that exist now:
+    /// the settings (ADR-0028), the powerbox's private directory and the apps' private data.
     fn protected_objects(&mut self) -> Result<Vec<u64>, Code> {
         let (fs, vol) = self.fs()?;
         let mut objs = Vec::new();
-        for root in PROTECTED_ROOTS {
+        for root in closed_roots() {
             match fs.resolve(vol, root) {
                 Ok(obj) => objs.push(obj),
                 Err(
@@ -557,7 +746,7 @@ impl<D: BlockDevice> Service<D> {
     /// as `tfs` may not (`access::check`).
     fn settings_link(&mut self, dir: u64, name: &[u8]) -> Result<bool, Code> {
         let (fs, vol) = self.fs()?;
-        for root in PROTECTED_ROOTS {
+        for root in closed_roots() {
             let mut at = ROOT_OBJ;
             for part in root.split(|&b| b == b'/').filter(|p| !p.is_empty()) {
                 if at == dir && part == name {
@@ -573,6 +762,13 @@ impl<D: BlockDevice> Service<D> {
     }
 }
 
+/// `u16 from_len`, from path, to path.
+fn two_paths(payload: &[u8]) -> Result<(&[u8], &[u8]), Code> {
+    let (len, rest) = payload.split_first_chunk().ok_or(ERR_MALFORMED)?;
+    rest.split_at_checked(u16::from_le_bytes(*len) as usize)
+        .ok_or(ERR_MALFORMED)
+}
+
 /// Copy `bytes` to `out[at..]`; returns the end.
 fn put(out: &mut [u8], at: usize, bytes: &[u8]) -> Result<usize, Code> {
     let end = at + bytes.len();
@@ -586,8 +782,9 @@ fn put(out: &mut [u8], at: usize, bytes: &[u8]) -> Result<usize, Code> {
 mod tests {
     use super::*;
     use crate::protocol::{
-        CREATE, ERR_EXISTS, FAILURE, GRANT, GRANT_OBJECT, LIST_AT, MKDIR, OPEN, READ_AT, RENAME,
-        REPLACE_BEGIN, REPLACE_CHUNK, REPLACE_COMMIT, REVOKE, REVOKE_APP, STAT,
+        COPY_BELOW, CREATE, FAILURE, GRANT, GRANT_OBJECT, LIST_AT, LIST_BELOW, MKDIR, MKDIR_BELOW,
+        OPEN, READ_AT, REMOVE_BELOW, RENAME, RENAME_BELOW, REPLACE_BEGIN, REPLACE_CHUNK,
+        REPLACE_COMMIT, REVOKE, REVOKE_APP, STAT,
     };
     use crate::service::{MAX_REPLY, Service};
     use alloc::vec;
@@ -1349,5 +1546,251 @@ mod tests {
             "seed {seed}: only {} grants",
             badges.len()
         );
+    }
+
+    fn two(from: &[u8], to: &[u8]) -> Vec<u8> {
+        [&(from.len() as u16).to_le_bytes(), from, to].concat()
+    }
+
+    /// Everything `LIST_BELOW` gives for `rel`, over as many calls as it takes: kind, size,
+    /// time, name.
+    fn list_below(s: &mut Service, badge: u64, rel: &[u8]) -> Vec<(u8, u64, u64, Vec<u8>)> {
+        let mut all = Vec::new();
+        loop {
+            let start = (all.len() as u32).to_le_bytes();
+            let reply = ok(s, badge, LIST_BELOW, &[&start, rel].concat());
+            let total = u32::from_le_bytes(reply[..4].try_into().unwrap()) as usize;
+            let mut rest = &reply[4..];
+            while !rest.is_empty() {
+                let end = TIMED_ENTRY_HEADER + rest[1] as usize;
+                let word = |at: usize| u64::from_le_bytes(rest[at..at + 8].try_into().unwrap());
+                let name = rest[TIMED_ENTRY_HEADER..end].to_vec();
+                all.push((rest[0], word(2), word(10), name));
+                rest = &rest[end..];
+            }
+            if all.len() >= total {
+                return all;
+            }
+        }
+    }
+
+    fn names(s: &mut Service, badge: u64, rel: &[u8]) -> Vec<Vec<u8>> {
+        list_below(s, badge, rel).into_iter().map(|e| e.3).collect()
+    }
+
+    /// Copy to the end. Returns the number of calls.
+    fn copy(s: &mut Service, badge: u64, from: &[u8], to: &[u8]) -> Result<usize, u32> {
+        let mut offset = 0u64;
+        for calls in 1.. {
+            let payload = [&offset.to_le_bytes()[..], &two(from, to)].concat();
+            let reply = call(s, badge, COPY_BELOW, &payload);
+            if let Some(e) = code(&reply) {
+                return Err(e);
+            }
+            offset = u64::from_le_bytes(reply.1[..8].try_into().unwrap());
+            if offset >= u64::from_le_bytes(reply.1[8..16].try_into().unwrap()) {
+                return Ok(calls);
+            }
+        }
+        unreachable!()
+    }
+
+    /// A home as it is in use, granted whole.
+    fn home(s: &mut Service, rights: u8) -> u64 {
+        for folder in [
+            &b"/user"[..],
+            b"/user/apps",
+            b"/user/apps/game",
+            b"/user/Documents",
+        ] {
+            path_op(s, MKDIR, folder);
+        }
+        let mut out = vec![0; MAX_REPLY];
+        for (op, payload) in [(MKDIR, &b"/user/settings"[..])] {
+            s.handle(Access::Settings, op, payload, &mut out, 2);
+        }
+        write_file(s, b"/user/apps/game/best", b"42");
+        write_file(s, b"/user/a.txt", b"hello");
+        grant(s, rights, 3, b"/user")
+    }
+
+    #[test]
+    fn a_home_grant_lists_without_the_closed_folders_and_leaves_no_rows() {
+        let mut s = service();
+        let b = home(&mut s, RW);
+        assert_eq!(names(&mut s, b, b""), [&b"Documents"[..], b"a.txt"]);
+        let entry = &list_below(&mut s, b, b"")[1];
+        assert_eq!((entry.0, entry.1, entry.2), (KIND_FILE, 5, 2));
+        for rel in [&b"settings"[..], b"apps", b"apps/game", b"apps/game/best"] {
+            let reply = call(&mut s, b, LIST_BELOW, &[&[0; 4], rel].concat());
+            assert_eq!(code(&reply), Some(ERR_DENIED), "{rel:?}");
+            let open = call(&mut s, b, OPEN, &[&[RIGHT_READ], rel].concat());
+            assert_eq!(code(&open), Some(ERR_DENIED), "{rel:?}");
+        }
+        for (rel, want) in [
+            (&b"a.txt"[..], ERR_NOT_A_DIRECTORY),
+            (b"gone", ERR_NOT_FOUND),
+            (b"..", ERR_INVALID_NAME),
+            (b"/Documents", ERR_INVALID_NAME),
+            (b"Documents/", ERR_INVALID_NAME),
+        ] {
+            let reply = call(&mut s, b, LIST_BELOW, &[&[0; 4], rel].concat());
+            assert_eq!(code(&reply), Some(want), "{rel:?}");
+        }
+        assert_eq!(s.grants().len(), 1);
+    }
+
+    #[test]
+    fn a_large_folder_lists_whole_and_shows_a_change_at_once() {
+        let mut s = service();
+        let b = home(&mut s, RW);
+        for i in 0..300 {
+            ok(
+                &mut s,
+                b,
+                MKDIR_BELOW,
+                format!("Documents/{i:03}").as_bytes(),
+            );
+        }
+        let all = names(&mut s, b, b"Documents");
+        assert_eq!(all.len(), 300);
+        assert!(all.is_sorted());
+        assert!(s.last_list.entries.is_some());
+        // A change between two parts of a list, through this grant and by path.
+        ok(&mut s, b, REMOVE_BELOW, b"Documents/000");
+        assert_eq!(names(&mut s, b, b"Documents")[0], b"001");
+        path_op(&mut s, crate::protocol::REMOVE, b"/user/Documents/001");
+        assert_eq!(names(&mut s, b, b"Documents").len(), 298);
+    }
+
+    #[test]
+    fn rename_moves_and_never_replaces() {
+        let mut s = service();
+        let b = home(&mut s, RW);
+        let run = |s: &mut Service, from: &[u8], to: &[u8]| {
+            code(&call(s, b, RENAME_BELOW, &two(from, to)))
+        };
+        assert_eq!(run(&mut s, b"a.txt", b"Documents/b.txt"), None);
+        assert_eq!(names(&mut s, b, b"Documents"), [b"b.txt"]);
+        write_file(&mut s, b"/user/c.txt", b"other");
+        for (from, to, want) in [
+            (&b"c.txt"[..], &b"Documents/b.txt"[..], ERR_EXISTS),
+            (b"c.txt", b"c.txt", ERR_EXISTS),
+            (b"gone", b"new", ERR_NOT_FOUND),
+            (b"gone", b"c.txt", ERR_NOT_FOUND),
+            (b"c.txt", b"gone/c.txt", ERR_NOT_FOUND),
+            (b"c.txt", b"../c.txt", ERR_INVALID_NAME),
+            (b"c.txt", b"", ERR_INVALID_NAME),
+            // The closed folders stay where they are, and nothing gets in or out.
+            (b"apps", b"mine", ERR_DENIED),
+            (b"settings", b"mine", ERR_DENIED),
+            (b"apps/game/best", b"best", ERR_DENIED),
+            (b"c.txt", b"apps/game/c.txt", ERR_DENIED),
+            (b"c.txt", b"settings/c.txt", ERR_DENIED),
+        ] {
+            assert_eq!(run(&mut s, from, to), Some(want), "{from:?} {to:?}");
+        }
+        ok(&mut s, b, MKDIR_BELOW, b"Documents/deep");
+        assert_eq!(
+            run(&mut s, b"Documents", b"Documents/deep/x"),
+            Some(crate::protocol::ERR_INVALID_RENAME)
+        );
+        assert_eq!(
+            code(&call(&mut s, b, RENAME_BELOW, &[9, 0, b'a'])),
+            Some(ERR_MALFORMED)
+        );
+    }
+
+    #[test]
+    fn remove_and_mkdir_below() {
+        let mut s = service();
+        let b = home(&mut s, RW);
+        let run = |s: &mut Service, op, rel: &[u8]| code(&call(s, b, op, rel));
+        assert_eq!(run(&mut s, MKDIR_BELOW, b"Documents/new"), None);
+        assert_eq!(run(&mut s, MKDIR_BELOW, b"Documents/new"), Some(ERR_EXISTS));
+        assert_eq!(
+            run(&mut s, REMOVE_BELOW, b"Documents"),
+            Some(crate::protocol::ERR_NOT_EMPTY)
+        );
+        assert_eq!(run(&mut s, REMOVE_BELOW, b"Documents/new"), None);
+        assert_eq!(run(&mut s, REMOVE_BELOW, b"a.txt"), None);
+        assert_eq!(run(&mut s, REMOVE_BELOW, b"a.txt"), Some(ERR_NOT_FOUND));
+        for rel in [&b"apps"[..], b"settings", b"apps/game/best"] {
+            assert_eq!(run(&mut s, REMOVE_BELOW, rel), Some(ERR_DENIED));
+            assert_eq!(run(&mut s, MKDIR_BELOW, rel), Some(ERR_DENIED));
+        }
+    }
+
+    #[test]
+    fn a_copy_takes_a_part_at_a_time_and_keeps_the_time() {
+        let mut s = service();
+        let b = home(&mut s, RW);
+        let big: Vec<u8> = (0..COPY_STEP + 70_000).map(|i| (i % 251) as u8).collect();
+        for (i, part) in big.chunks(60_000).enumerate() {
+            let mut p = (i as u64 * 60_000).to_le_bytes().to_vec();
+            p.extend_from_slice(&13u16.to_le_bytes());
+            p.extend_from_slice(b"/user/big.bin");
+            p.extend_from_slice(part);
+            path_op(&mut s, crate::protocol::WRITE, &p);
+        }
+        let mut out = vec![0; MAX_REPLY];
+        let first = [&0u64.to_le_bytes()[..], &two(b"big.bin", b"Documents/big")].concat();
+        // Later than the original was written.
+        let answer = s.handle_powerbox(b, COPY_BELOW, &first, &mut out, 99);
+        assert_eq!((answer.op, answer.len), (COPY_BELOW, 16));
+        assert_eq!(out[..8], COPY_STEP.to_le_bytes());
+        // A wrong offset changes nothing; the right one goes on.
+        for offset in [1, COPY_STEP - 1, u64::MAX] {
+            let p = [&offset.to_le_bytes()[..], &first[8..]].concat();
+            assert_eq!(
+                code(&call(&mut s, b, COPY_BELOW, &p)),
+                Some(ERR_REPLACE_STATE)
+            );
+        }
+        let next = [&COPY_STEP.to_le_bytes()[..], &first[8..]].concat();
+        ok(&mut s, b, COPY_BELOW, &next);
+        let entry = list_below(&mut s, b, b"Documents").remove(0);
+        assert_eq!((entry.1, entry.2), (big.len() as u64, 2));
+        let copied = grant(&mut s, RIGHT_READ, 3, b"/user/Documents/big");
+        assert!(read_all(&mut s, copied) == big);
+        assert_eq!(copy(&mut s, b, b"big.bin", b"big2.bin"), Ok(2));
+        write_file(&mut s, b"/user/empty", b"");
+        assert_eq!(copy(&mut s, b, b"empty", b"empty2"), Ok(1));
+        for (from, to, want) in [
+            (&b"empty"[..], &b"empty"[..], ERR_EXISTS),
+            (b"empty", b"empty2", ERR_EXISTS),
+            (b"Documents", b"d", ERR_IS_A_DIRECTORY),
+            (b"apps/game/best", b"best", ERR_DENIED),
+            (b"empty", b"apps/game/empty", ERR_DENIED),
+        ] {
+            assert_eq!(copy(&mut s, b, from, to), Err(want), "{from:?} {to:?}");
+        }
+    }
+
+    #[test]
+    fn a_read_only_or_revoked_home_changes_nothing() {
+        let mut s = service();
+        let b = home(&mut s, RIGHT_READ);
+        assert_eq!(names(&mut s, b, b"").len(), 2);
+        let copy = [&0u64.to_le_bytes()[..], &two(b"a.txt", b"b.txt")].concat();
+        let calls = [
+            (MKDIR_BELOW, b"new".to_vec()),
+            (REMOVE_BELOW, b"a.txt".to_vec()),
+            (RENAME_BELOW, two(b"a.txt", b"b.txt")),
+            (COPY_BELOW, copy),
+        ];
+        for (op, payload) in &calls {
+            let reply = call(&mut s, b, *op, payload);
+            assert_eq!(code(&reply), Some(ERR_DENIED), "{op}");
+        }
+        assert_eq!(names(&mut s, b, b"").len(), 2);
+        let file = grant(&mut s, RW, 3, b"/user/a.txt");
+        for (op, payload) in &calls {
+            let reply = call(&mut s, file, *op, payload);
+            assert_eq!(code(&reply), Some(ERR_NOT_A_DIRECTORY), "{op}");
+        }
+        ok(&mut s, 0, REVOKE, &b.to_le_bytes());
+        let reply = call(&mut s, b, LIST_BELOW, &[0; 4]);
+        assert_eq!(code(&reply), Some(ERR_REVOKED));
     }
 }

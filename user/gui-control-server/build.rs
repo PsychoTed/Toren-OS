@@ -210,16 +210,20 @@ mod apps {
     /// The grants a manifest may ask for and their bits in a launch request
     /// (docs/ABI.md, "Session launcher"). `window` is the reason an app is
     /// launched from the desktop at all, so it must be asked for.
-    const GRANTS: [(&str, u32); 6] = [
+    /// `home` is `picker::GRANT_HOME`, which the kernel never gets.
+    const GRANTS: [(&str, u32); 7] = [
         ("window", 0),
         ("settings-read", 1 << 0),
         ("keymap", 1 << 1),
         ("files", 1 << 2),
         ("files-rw", 1 << 3),
         ("theme-import", 1 << 4),
+        ("home", 1 << 31),
     ];
     /// The one app that may ask the import worker (ADR-0043).
     const THEME_IMPORT: &str = "settings";
+    /// The one app that may have the whole home folder (ADR-0045).
+    const HOME: &str = "files";
     /// The freedesktop.org main categories (Desktop Menu Specification),
     /// in menu order: the sub-groups of Programs, each shown only when it
     /// has an app. The heading is `menu-heading-<lowercase>`.
@@ -346,6 +350,10 @@ mod apps {
         assert!(
             bits & 1 << 4 == 0 || id == THEME_IMPORT,
             "{name}: `theme-import` is for `{THEME_IMPORT}` only"
+        );
+        assert!(
+            bits & 1 << 31 == 0 || (id == HOME && bits & 1 << 2 == 0),
+            "{name}: `home` is for `{HOME}` only, and instead of `files`"
         );
         let labels = super::texts::LANGUAGES
             .iter()

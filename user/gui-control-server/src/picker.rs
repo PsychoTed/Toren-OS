@@ -73,6 +73,10 @@ const GONE: usize = 16;
 /// Launch grant bits (docs/ABI.md, "Session launcher"), from `app.conf`.
 pub const GRANT_FILES: u32 = 1 << 2;
 pub const GRANT_FILES_RW: u32 = 1 << 3;
+/// `home` (ADR-0045): the powerbox gives the app the whole home folder. Between
+/// the compositor and the powerbox only; the kernel never sees it
+/// (`apps::request`).
+pub const GRANT_HOME: u32 = 1 << 31;
 
 /// Open picks at a time, for all windows together. A window has at most
 /// one, and the session at most eight windows.
@@ -314,10 +318,10 @@ impl Picker {
         let needs_rw = request.write && request.kind != PickKind::SaveFile;
         // Every launched app has its own data folder (ADR-0038 section 5):
         // no manifest grant, but never a window the session started itself.
-        let allowed = if request.kind == PickKind::AppData {
-            app.is_some()
-        } else {
-            grants & GRANT_FILES != 0 && (!needs_rw || grants & GRANT_FILES_RW != 0)
+        let allowed = match request.kind {
+            PickKind::AppData => app.is_some(),
+            PickKind::Home => grants & GRANT_HOME != 0,
+            _ => grants & GRANT_FILES != 0 && (!needs_rw || grants & GRANT_FILES_RW != 0),
         };
         if !allowed || (request.kind.shows_dialog() && !input_recent) {
             return Err(Rejection::NotAllowed);
@@ -464,6 +468,27 @@ mod tests {
             ..EDITOR
         };
         assert_eq!(picker.admit(1, Some(no_files), false, &data), Ok(1));
+    }
+
+    #[test]
+    fn only_the_home_grant_gives_the_home() {
+        let picker = connected();
+        let home = PickRequest::home();
+        let app = |grants| Some(AppIdentity { grants, ..EDITOR });
+        // Every other grant together is not enough.
+        for asker in [None, app(!GRANT_HOME)] {
+            assert_eq!(
+                picker.admit(1, asker, true, &home),
+                Err(Rejection::NotAllowed)
+            );
+        }
+        // No dialog, so no user action.
+        assert_eq!(picker.admit(1, app(GRANT_HOME), false, &home), Ok(1));
+        // And it opens nothing else.
+        assert_eq!(
+            picker.admit(1, app(GRANT_HOME), true, &OPEN),
+            Err(Rejection::NotAllowed)
+        );
     }
 
     #[test]

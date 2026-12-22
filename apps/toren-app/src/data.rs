@@ -153,7 +153,7 @@ pub fn read(file: &str) -> Result<Option<Vec<u8>>, DataError> {
     let name = name(file)?;
     match folder()?.open(name, Access::Read) {
         Ok((handle, Kind::File)) => handle.read_to_end().map(Some).map_err(error),
-        Ok((_, Kind::Folder)) => Err(DataError::Failed),
+        Ok((_, Kind::Folder | Kind::Link)) => Err(DataError::Failed),
         Err(FileError::NotFound) => Ok(None),
         Err(e) => Err(error(e)),
     }
@@ -168,7 +168,7 @@ pub fn write(file: &str, bytes: &[u8]) -> Result<(), DataError> {
     let folder = folder()?;
     let handle = match folder.open(name, Access::ReadWrite) {
         Ok((handle, Kind::File)) => handle,
-        Ok((_, Kind::Folder)) => return Err(DataError::Failed),
+        Ok((_, Kind::Folder | Kind::Link)) => return Err(DataError::Failed),
         Err(FileError::NotFound) => folder
             .create(name, Kind::File, Access::ReadWrite)
             .map_err(error)?,

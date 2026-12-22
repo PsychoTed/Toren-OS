@@ -20,7 +20,7 @@ use libtoren::{
     Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, clock_get, flags,
     mem_create, rights, startup::Startup,
 };
-use toren_gui::app::{App, Button, Environment, Layout, PickError, PickedFile, Pointer, Ui};
+use toren_gui::app::{App, Button, Environment, Home, Layout, PickError, PickedFile, Pointer, Ui};
 use toren_gui::{CloseDecision, Size, WindowControl};
 use toren_gui_proto::pick::chosen_name;
 use toren_gui_proto::{
@@ -632,10 +632,19 @@ fn run_window<A: App>(
                     }
                 }
                 CompositorEvent::PickEnded { serial, reason } => {
+                    let home = picks.home();
                     if let Some(result) = picks.ended(serial, reason) {
-                        ui.set_file_picked(result.map(|(name, file)| {
-                            PickedFile::new(name, crate::files::Granted(file))
-                        }));
+                        if home {
+                            ui.set_home_opened(result.and_then(|(_, folder)| {
+                                crate::files::Folder::new(folder)
+                                    .map(Home::new)
+                                    .map_err(|_| PickError::Failed)
+                            }));
+                        } else {
+                            ui.set_file_picked(result.map(|(name, file)| {
+                                PickedFile::new(name, crate::files::Granted(file))
+                            }));
+                        }
                     } else if Some(serial) == data_serial {
                         data_serial = None;
                         // Ended without a folder: none this session.
@@ -713,7 +722,7 @@ fn run_window<A: App>(
                 None => Err(PickError::Failed),
             };
             match started {
-                Ok(serial) => picks.started(serial),
+                Ok(serial) => picks.started(serial, wanted.home),
                 Err(why) => ui.set_file_picked(Err(why)),
             }
         }

@@ -280,7 +280,9 @@ impl<F: Folders> Dialog<F> {
                 path: self.folder_path(),
             }),
             // Answered without a dialog.
-            PickKind::RecentFiles | PickKind::AppData => self.finish(Outcome::Cancelled),
+            PickKind::RecentFiles | PickKind::AppData | PickKind::Home => {
+                self.finish(Outcome::Cancelled)
+            }
         }
     }
 

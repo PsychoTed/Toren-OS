@@ -151,7 +151,10 @@ row's object: `STAT`, `READ_AT`, `LIST_AT`, `OPEN` (a relative path below a fold
 `..`, never into a settings directory, rights at most the folder's), `CREATE`, and
 `REPLACE_BEGIN`/`_CHUNK`/`_COMMIT`, which stage up to 1 MiB in memory (2 MiB for all saves at once)
 and rewrite the file in one TFS transaction, so the file keeps its object number and every grant to
-it. TFS never reuses object numbers, so a grant follows renames and fails with error 2 once the
+it. For the file manager (ADR-0045), `LIST_BELOW`, `REMOVE_BELOW`, `RENAME_BELOW`, `COPY_BELOW` and
+`MKDIR_BELOW` (ops 28-32) take relative paths below a granted folder and make no rows. No op that
+goes down from a folder reaches a settings directory or `/user/apps`, where the apps' private data is.
+TFS never reuses object numbers, so a grant follows renames and fails with error 2 once the
 file is deleted; badges are never reused, so after `REVOKE` (one row, with every row opened or
 created through it) or `REVOKE_APP` (every row of an app) a capability fails with error 18 for good. At most 4,096 rows, 1,024 per app; rows live
 in memory and are gone at restart. The client side is the L3 crate `toren-fs` (`FileHandle`,

@@ -44,6 +44,11 @@ pub const PROTECTED_ROOTS: &[&[u8]] = &[
     UNLINKED_ROOT,
 ];
 
+/// Where each app's private data is (ADR-0038 section 5). An ordinary client reaches it by path; a
+/// grant on a folder above it does not (`objects.rs`), so an app with the whole home (ADR-0045)
+/// never sees another app's data. The app's own grant starts below it.
+pub const APPS_ROOT: &[u8] = b"/user/apps";
+
 /// What the endpoint a request came through may do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
