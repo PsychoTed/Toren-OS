@@ -20,6 +20,7 @@ third-party components are used:
 |[tiny-skia](https://crates.io/crates/tiny-skia) and `tiny-skia-path`, with `arrayref` (BSD-2-Clause), `arrayvec`, `bytemuck`, `log`, `libm` (MIT), `strict-num` (MIT)|0.12.0|BSD-3-Clause|Rasterizing the app toolkit's `canvas` (`toren-gui` feature `app`, `no-std-float`)|
 |[acpi](https://crates.io/crates/acpi) (rust-osdev)|7.0.0-pre2, vendored and patched (see below)|MIT OR Apache-2.0|AML interpreter in `user/acpi-server`|
 |[rhai](https://crates.io/crates/rhai) with `rhai_codegen`, `ahash`, `hashbrown`, `compact_str`, `smallvec`, `thin-vec`, `num-traits`, `libm` (MIT), `bitflags`, `once_cell`, `no-std-compat` (MIT), `core-error`, `foldhash` (Zlib), `const-random` and `tiny-keccak` (CC0-1.0, build time only) and their helpers|1.27.0|MIT OR Apache-2.0 (helpers listed in `user/Cargo.lock`; `smartstring` (MPL-2.0) is a dependency but not linked, ADR-0040)|The Rhai script engine in `user/rhai-runner`; `tools/rhai-api` builds it for the host with `std`, `metadata` and `serde_json` to write `docs/RHAI_API.md`|
+|[linux-raw-sys](https://crates.io/crates/linux-raw-sys) (Bytecode Alliance)|0.12.1|MIT OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception|Linux constants and structure layouts in `linux/`|
 |[BIP-39 English word list](https://github.com/bitcoin/bips/blob/master/bip-0039/english.txt) (Palatinus, Rusnak, Voisine, Bowe)|SHA-256 `2f5eed53…24dbda`|MIT|Recovery key words and passphrase suggestions, `tfs/src/bip39-english.txt`|
 
 The standalone Linux GUI demo links to system SDL2 (Zlib). It uses
@@ -29,7 +30,8 @@ The standalone Linux GUI demo links to system SDL2 (Zlib). It uses
 (MIT).
 
 Used only during development and not shipped: QEMU (GPL-2.0), OVMF/EDK II (BSD-2-Clause-Patent),
-xorriso (GPL-3.0), the Rust toolchain (MIT OR Apache-2.0), proptest (MIT OR Apache-2.0, tests in `tfs/` and `gui/`).
+xorriso (GPL-3.0), the Rust toolchain (MIT OR Apache-2.0), proptest (MIT OR Apache-2.0, tests in `tfs/`, `gui/`, `user/` and `linux/`), `libc` (MIT OR Apache-2.0, tests in `linux/`),
+musl (MIT, linked into the test programs of `linux/`).
 
 The list is updated when dependencies change (`cargo tree` and `Cargo.lock` are the source of truth). Full
 license texts for Limine and Noto Sans Mono must accompany the ISO file (open item for v0.3).

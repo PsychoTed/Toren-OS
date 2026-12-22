@@ -1,6 +1,6 @@
 # ADR-0017: Layer model for programs, Linux as personality and ten requirements on ABI and compatibility
 
-* **Status:** Decided
+* **Status:** Decided, supplemented by [ADR-0042](0042-linux-personality-library-and-process.md)
 * **Type:** Architecture
 * **Date:** 2026-12-09
 
