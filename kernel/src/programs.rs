@@ -177,7 +177,7 @@ pub fn start_module(module: &'static Module, args: &str, grants: &[Grant]) -> Re
 pub fn start_module_with_boot_modules(
     module: &'static Module, args: &str, grants: &[Grant], files: &[BootModuleGrant],
 ) -> Result<Arc<Process>, StartError> {
-    start_image(module.name.as_str(), module.bytes(), args, grants, files, None)
+    start_image(Personality::Native, module.name.as_str(), module.bytes(), args, grants, files, None)
 }
 
 /// Start a module whose end status someone outside the kernel may read
@@ -186,12 +186,12 @@ pub fn start_module_with_boot_modules(
 pub(crate) fn start_watched(
     module: &'static Module, args: &str, grants: &[Grant], record: &spawn::ChildRecordRef,
 ) -> Result<Arc<Process>, StartError> {
-    start_image(module.name.as_str(), module.bytes(), args, grants, &[], Some(record))
+    start_image(Personality::Native, module.name.as_str(), module.bytes(), args, grants, &[], Some(record))
 }
 
 /// Start an ELF image (the self-test also feeds this damaged copies).
 fn start_image(
-    name: &'static str, file: &[u8], args: &str, grants: &[Grant], files: &[BootModuleGrant],
+    personality: Personality, name: &'static str, file: &[u8], args: &str, grants: &[Grant], files: &[BootModuleGrant],
     record: Option<&spawn::ChildRecordRef>,
 ) -> Result<Arc<Process>, StartError> {
     let image = match elf::parse(file, crate::entropy::random_u64()) {
@@ -263,7 +263,7 @@ fn start_image(
         }
         Ok(arg)
     };
-    let p = process::spawn_with(name, Personality::Native, &image.segments, image.entry, None, &init).map_err(StartError::Spawn)?;
+    let p = process::spawn_with(name, personality, &image.segments, image.entry, None, &init).map_err(StartError::Spawn)?;
     #[cfg(target_arch = "x86_64")]
     for grant in grants {
         if let Object::PciDevice(device) = &grant.object {
@@ -956,7 +956,7 @@ pub fn test_elf_load() -> bool {
         let mut f = file.to_vec();
         let at = if matches!(name, "interp" | "dynamic" | "tls") { ph(other) } else { ph(load) };
         change(&mut f, phoff, at, ph(exec));
-        let got = start_image("elf-damaged", &f, "", &[], &[], None);
+        let got = start_image(Personality::Native, "elf-damaged", &f, "", &[], &[], None);
         if !matches!(got, Err(StartError::Elf(e)) if e == want) {
             ok &= fail(name);
             crate::test::line(format_args!("elf_load {} got={:?}", name, got.map(|p| p.id)));
@@ -1119,6 +1119,41 @@ pub fn test_user_protect() -> bool {
         });
         if status != Some(ExitStatus::Faulted(14)) || out != b"elftest: last access\n" {
             crate::test::line(format_args!("user_protect {:?} {:?} {:?}", args, status, core::str::from_utf8(&out)));
+            ok = false;
+        }
+    }
+    ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
+}
+
+/// Self-test of pages that become code while the program runs (ADR-0047):
+/// `elftest code <last access>` checks what is refused, then runs new code in
+/// the same place many times on two threads, and at last does something that
+/// the page does not allow. A native program is refused even with the capability.
+#[cfg(feature = "selftest")]
+pub fn test_user_code() -> bool {
+    use crate::cap::rights;
+    use process::ExitStatus;
+    let Some(Target::Module(module)) = find_any("elftest") else { return false };
+    let threads = crate::sched::list().len();
+    let kept = crate::selftest::kept_frames();
+    let fault = (ExitStatus::Faulted(14), &b"elftest: last access\n"[..]);
+    let mut ok = true;
+    for (personality, args, (want, text)) in [
+        (Personality::Native, "code native", (ExitStatus::Exited(0), &b""[..])),
+        (Personality::Linux, "code write", fault),
+        (Personality::Linux, "code data", fault),
+        (Personality::Linux, "code none", fault),
+    ] {
+        let grant = Grant { name: "new-code", object: Object::NewCode, rights: rights::EXECUTE | rights::GRANT, under: None, flags: 0 };
+        let mut status = None;
+        let out = crate::syscall::capture_debug_write(|| {
+            if want == fault.0 {
+                crate::usertest::expect_user_fault();
+            }
+            status = start_image(personality, module.name.as_str(), module.bytes(), args, &[grant], &[], None).ok().and_then(|p| p.wait(20_000));
+        });
+        if status != Some(want) || out != text {
+            crate::test::line(format_args!("user_code {:?} {:?} {:?}", args, status, core::str::from_utf8(&out)));
             ok = false;
         }
     }

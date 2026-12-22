@@ -1004,6 +1004,16 @@ pub enum Access {
     None,
     Read,
     ReadWrite,
+    ReadExecute,
+}
+
+/// What the program has at an address that it may use (`UserTables::page`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UserPage {
+    /// It has not touched the page, which reads as zeroes.
+    Untouched,
+    /// The physical page.
+    At(u64),
 }
 
 impl UserTables {
@@ -1142,7 +1152,7 @@ impl UserTables {
     }
 
     /// Like `map_changeable`, but without a page: the first touch gets one
-    /// of those promised before (`promise`). Never executable.
+    /// of those promised before (`promise`). Not executable.
     pub fn map_untouched(&mut self, virt: u64, write: bool) -> Result<(), MapError> {
         let flags = if write { MapFlags::RW } else { MapFlags::READ };
         let entry = UNTOUCHED | CHANGEABLE | READABLE | (leaf_bits(MapFlags { user: true, ..flags }, false) & !P);
@@ -1158,11 +1168,20 @@ impl UserTables {
     /// Whether the program may read (or write) at `virt`, also when it never
     /// has.
     pub fn allows(&self, virt: u64, write: bool) -> bool {
-        self.leaf(virt).map(|l| l.load(Ordering::Acquire)).is_some_and(|e| {
-            let there = if e & UNTOUCHED != 0 { READABLE } else { P };
-            let needed = there | U | if write { W } else { 0 };
-            e & needed == needed
-        })
+        self.page(virt, write).is_some()
+    }
+
+    /// The page at `virt`, if the program may read (or write) it.
+    pub fn page(&self, virt: u64, write: bool) -> Option<UserPage> {
+        let e = self.leaf(virt)?.load(Ordering::Acquire);
+        let untouched = e & UNTOUCHED != 0;
+        let needed = if untouched { READABLE } else { P } | U | if write { W } else { 0 };
+        (e & needed == needed).then_some(if untouched { UserPage::Untouched } else { UserPage::At(e & ADDR) })
+    }
+
+    /// Whether the program may run code at `virt`.
+    pub fn executable(&self, virt: u64) -> bool {
+        self.allows(virt, false) && self.leaf(virt).is_some_and(|l| l.load(Ordering::Acquire) & NX == 0)
     }
 
     /// Put a zeroed page at the untouched `virt`, with the access that the
@@ -1191,7 +1210,7 @@ impl UserTables {
     }
 
     /// Like `map`, for a page whose access the program may change later
-    /// (`protect`). Never executable.
+    /// (`protect`). Not for code: a page that starts executable stays so.
     pub fn map_changeable(&mut self, virt: u64, phys: u64, flags: MapFlags) -> Result<(), MapError> {
         self.map(virt, phys, flags)?;
         if !flags.exec
@@ -1202,16 +1221,15 @@ impl UserTables {
         Ok(())
     }
 
-    /// Whether `protect` may change the page at `virt`. That it cannot be
-    /// executed is checked too: this is where W^X would break.
+    /// Whether `protect` may change the page at `virt`.
     pub fn changeable(&self, virt: u64) -> bool {
-        const NEEDED: u64 = CHANGEABLE | NX;
-        self.leaf(virt).is_some_and(|l| l.load(Ordering::Acquire) & (NEEDED | BORROWED) == NEEDED)
+        self.leaf(virt).is_some_and(|l| l.load(Ordering::Acquire) & (CHANGEABLE | BORROWED) == CHANGEABLE)
     }
 
     /// Change what the program may do with the `changeable` page at `virt`.
-    /// The page stays where it is, and never becomes executable. The caller
-    /// does the TLB shootdown.
+    /// The page stays where it is. The caller does the TLB shootdown, and for
+    /// a page that is executable before or after this, `AddressSpace::protect`
+    /// says in which order.
     pub fn protect(&mut self, virt: u64, access: Access) {
         let bits = match access {
             // Not present, rather than present without `U`: SMAP stops the
@@ -1219,15 +1237,17 @@ impl UserTables {
             Access::None => 0,
             Access::Read => P,
             Access::ReadWrite => P | W,
+            Access::ReadExecute => P,
         };
+        let nx = if access == Access::ReadExecute { 0 } else { NX };
         if let Some(leaf) = self.leaf(virt) {
             // The CPU may set A/D bits meanwhile (DOS-014).
             leaf.update(Ordering::AcqRel, Ordering::Acquire, |e| {
                 if e & UNTOUCHED != 0 {
                     let readable = if bits & P != 0 { READABLE } else { 0 };
-                    e & !(READABLE | W) | readable | bits & W
+                    e & !(READABLE | W | NX) | readable | bits & W | nx
                 } else {
-                    e & !(P | W) | bits
+                    e & !(P | W | NX) | bits | nx
                 }
             });
         }

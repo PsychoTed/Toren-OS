@@ -78,8 +78,8 @@ File service codes: `NOT_FOUND` → `NotFound`, `EXISTS` → `AlreadyExists`, `N
 |---|---|---|
 | global allocator for `alloc`/`Vec` | `mem_map` (4), `mem_unmap` (5) | library (each program brings its own heap today) |
 | `MemoryObject::new(pages)`, map, share | `mem_create` (21), `mem_map_object` (22) | partial: map is unsafe raw; at most 16 objects mapped per process |
-| change protection (none, `R`, `R` + `W`) | `mem_protect` (50) | partial: unsafe raw call only; `R` → `X` is missing (kernel) |
-| executable mappings (loaders, JIT per ADR-0015) | `mem_map` flag 1 | missing (kernel): returns `NOT_SUPPORTED` |
+| change protection (none, `R`, `R` + `W`) | `mem_protect` (50) | partial: unsafe raw call only |
+| executable mappings (loaders, JIT per ADR-0015) | `mem_protect` (50) with a `new-code` capability | only for Linux programs (ABI 0.56, ADR-0047); native programs get `NOT_SUPPORTED` |
 | copy-on-write clone of an object | ADR-0017 requirement 5 | missing (kernel) |
 | memory usage / quota left | query call | missing (kernel); quota is 64 MiB per process |
 
@@ -235,7 +235,7 @@ when started.
    (store UTC, as Linux recommends). Blocks `SystemTime`.
 5. **Timer objects** that signal a notification (several deadlines per `WaitSet`). Needed for any GUI
    app with animations or timeouts beside input.
-6. **Executable mappings** within W^X (`mem_protect` without execute: done, ABI 0.48) (ADR-0015): needed for loaders, `PT_TLS`-free
+6. **Executable mappings** within W^X for native programs (Linux programs have them since ABI 0.56, ADR-0047): needed for loaders, `PT_TLS`-free
    dynamic code and JITs (browsers, emulators). Also: ELF loader `PT_TLS` support.
 7. **Async IPC call** (reply delivered as a notification bit). Lets an event loop talk to several
    services without helper threads.

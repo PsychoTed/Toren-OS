@@ -51,11 +51,15 @@ def main():
 
         try:
             wait_for(rb"AP-ENABLED", 0, 180)
+            start = len(text())
+            send("wifi")
+            wait_for(rb"\nThe Wi-Fi card is ready", start, 10)
             join("toren-test", "short", b"A name has at most [^\n]*")
             join("no-such-network", "correct horse", b"No such network in reach")
             join("toren-test", "wrong horse", b"Wrong password")
             start = len(text())
             join("toren-test", "correct horse", b"Connected")
+            wait_for(rb"driver-vm: wifi power saving off", 0, 1)
             # The card is Toren's now. Nobody gives out addresses in that network.
             wait_for(rb"net-service: asking for an address", start, 30)
             start = len(text())
@@ -64,7 +68,7 @@ def main():
             start = len(text())
             send("wifi --leave")
             send("wifi")
-            wait_for(rb"\nNo Wi-Fi network chosen", start, 10)
+            wait_for(rb"\nThe Wi-Fi card is ready", start, 10)
             if b"horse" in log.read_bytes():
                 raise AssertionError("a password is in the log")
             print("left; no password in the log")

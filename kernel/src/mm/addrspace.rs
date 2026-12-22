@@ -38,7 +38,7 @@ use super::frame::{self, PhysicalBlock};
 use super::memobj::MemObject;
 use super::tryarc::TryArc;
 use super::{MapError, MapFlags, PAGE_SIZE};
-use crate::arch::paging::{Access, Removed, USER_END, UserTables};
+use crate::arch::paging::{Access, Removed, USER_END, UserPage, UserTables};
 use crate::sync::Mutex;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -136,12 +136,13 @@ pub enum MapObjectError {
     Revoked,
 }
 
-/// A TLB shootdown for a range of any size: a core has its interrupts off for
-/// 64 pages at a time.
+/// A core has its interrupts off for so many pages at a time.
+const SHOOTDOWN_BATCH: u64 = 64;
+
+/// A TLB shootdown for a range of any size.
 fn shootdown_in_batches(virt: u64, pages: u64) {
-    const BATCH: u64 = 64;
-    for done in (0..pages).step_by(BATCH as usize) {
-        crate::arch::smp::tlb_shootdown(virt + done * PAGE_SIZE, (pages - done).min(BATCH));
+    for done in (0..pages).step_by(SHOOTDOWN_BATCH as usize) {
+        crate::arch::smp::tlb_shootdown(virt + done * PAGE_SIZE, (pages - done).min(SHOOTDOWN_BATCH));
     }
 }
 
@@ -299,10 +300,10 @@ impl AddressSpace {
     /// A program that has the page before this one is most likely filling
     /// its memory from the start, and would fault on every page. It gets the
     /// next ones too, `TOUCH_AHEAD` in all.
-    pub fn touch(&self, addr: u64, write: bool) -> bool {
+    pub fn touch(&self, addr: u64, write: bool, fetch: bool) -> bool {
         let virt = addr & !(PAGE_SIZE - 1);
         let mut t = self.tables.lock();
-        if !t.allows(virt, write) {
+        if !t.allows(virt, write) || fetch && !t.executable(virt) {
             return false;
         }
         if !t.untouched(virt) {
@@ -429,15 +430,23 @@ impl AddressSpace {
     /// `map_new` and is not locked by `make_read_only`. The contents and the
     /// space's page count stay, also without access. On return every core
     /// uses the new access.
+    ///
+    /// The caller checks that the process may have new code before it asks
+    /// for `ReadExecute` (ADR-0047).
     pub fn protect(&self, virt: u64, pages: u64, access: Access) -> bool {
         let Some(end) = pages.checked_mul(PAGE_SIZE).and_then(|len| virt.checked_add(len)) else { return false };
+        let range = || (virt..end).step_by(PAGE_SIZE as usize);
         {
             let mut t = self.tables.lock();
-            if !(virt..end).step_by(PAGE_SIZE as usize).all(|v| t.changeable(v)) {
+            if !range().all(|v| t.changeable(v)) {
                 return false;
             }
+            if access == Access::ReadExecute || range().any(|v| t.executable(v)) {
+                drop(t);
+                return self.protect_code(virt, pages, access);
+            }
             let mut touched = false;
-            for v in (virt..end).step_by(PAGE_SIZE as usize) {
+            for v in range() {
                 touched |= !t.untouched(v);
                 t.protect(v, access);
             }
@@ -452,6 +461,32 @@ impl AddressSpace {
         // thread may have changed it just now, and not come to this line yet.
         shootdown_in_batches(virt, pages);
         true
+    }
+
+    /// `protect` for pages that become code, or are code now. No core may
+    /// have an old writable translation of a page when another gets an
+    /// executable one, or the other way around. So the pages go through a
+    /// state without access, and every core forgets them before they come
+    /// back, all with the lock held: a thread that touches one meanwhile
+    /// faults, waits for the lock in `touch`, and goes on.
+    ///
+    /// The lock is given back after each batch. If another thread takes the
+    /// pages away in between, the answer is `false` with some of them changed.
+    fn protect_code(&self, virt: u64, pages: u64, access: Access) -> bool {
+        (0..pages).step_by(SHOOTDOWN_BATCH as usize).all(|done| {
+            let (start, n) = (virt + done * PAGE_SIZE, (pages - done).min(SHOOTDOWN_BATCH));
+            let batch = || (0..n).map(|i| start + i * PAGE_SIZE);
+            let mut t = self.tables.lock();
+            if !batch().all(|v| t.changeable(v)) {
+                return false;
+            }
+            if !batch().all(|v| t.untouched(v)) {
+                batch().for_each(|v| t.protect(v, Access::None));
+                crate::arch::smp::tlb_shootdown(start, n);
+            }
+            batch().for_each(|v| t.protect(v, access));
+            true
+        })
     }
 
     /// Map all of memory object `obj` from `virt` (page-aligned), writable
@@ -631,25 +666,26 @@ impl AddressSpace {
         }
         let end = user_range_end(addr, len as u64).ok_or(UserCopyError::BadRange)?;
         let mut t = self.tables.lock();
+        // Page by page, so that each is looked up once.
+        let mut pages = [UserPage::Untouched; MAX_USER_COPY / PAGE_SIZE as usize + 1];
         let first = addr & !(PAGE_SIZE - 1);
-        if !(first..end).step_by(PAGE_SIZE as usize).all(|page| t.allows(page, write)) {
-            return Err(UserCopyError::NotMapped);
+        for (state, page) in pages.iter_mut().zip((first..end).step_by(PAGE_SIZE as usize)) {
+            *state = t.page(page, write).ok_or(UserCopyError::NotMapped)?;
         }
         let mut off = 0usize;
-        while off < len {
+        for state in pages {
+            if off == len {
+                break;
+            }
             let virt = addr + off as u64;
             let in_page = (virt & (PAGE_SIZE - 1)) as usize;
             let n = (PAGE_SIZE as usize - in_page).min(len - off);
-            let page = virt & !(PAGE_SIZE - 1);
-            let phys = if !t.untouched(page) {
-                t.translate(page).map(|(phys, _)| phys)
-            } else if write {
-                t.touch(page)
-            } else {
-                Some(super::memobj::zero_page())
+            let phys = match state {
+                UserPage::At(phys) => phys,
+                UserPage::Untouched if write => t.touch(virt & !(PAGE_SIZE - 1)).ok_or(UserCopyError::NotMapped)?,
+                UserPage::Untouched => super::memobj::zero_page(),
             };
-            let phys = phys.ok_or(UserCopyError::NotMapped)? + in_page as u64;
-            f(off, super::phys_to_virt(phys), n);
+            f(off, super::phys_to_virt(phys + in_page as u64), n);
             off += n;
         }
         Ok(())

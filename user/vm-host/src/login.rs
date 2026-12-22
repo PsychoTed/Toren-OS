@@ -4,7 +4,7 @@
 
 use super::memory::Memory;
 use super::port::Port;
-use super::wifi_protocol::{ASKED, BAD_REQUEST, IDLE, JOIN_MAX, is_join};
+use super::wifi_protocol::{IDLE, JOIN_MAX, NO_CARD, WAITING, is_join};
 
 /// Writes zeros that the compiler may not leave out.
 pub fn wipe(bytes: &mut [u8]) {
@@ -17,6 +17,8 @@ pub struct Login {
     /// Of the request that waits for the guest, 0 without one.
     length: usize,
     status: u8,
+    /// Somebody wants a network, so `IDLE` was said before the guest had read its name.
+    named: bool,
 }
 
 impl Login {
@@ -24,7 +26,8 @@ impl Login {
         Self {
             request: [0; JOIN_MAX],
             length: 0,
-            status: IDLE,
+            status: WAITING,
+            named: false,
         }
     }
 
@@ -40,7 +43,8 @@ impl Login {
         wipe(&mut self.request);
         self.request[..request.len()].copy_from_slice(request);
         self.length = request.len();
-        self.status = ASKED;
+        self.named = request[0] != 0;
+        self.status = WAITING;
         true
     }
 
@@ -49,6 +53,7 @@ impl Login {
         port.connect(true);
         port.control(ram);
         let mut news = [0; 16];
+        let named = self.named;
         loop {
             match port.receive(ram, &mut news) {
                 0 => break,
@@ -57,7 +62,7 @@ impl Login {
                 length => {
                     if let Some(&status) = news[..length]
                         .iter()
-                        .rfind(|status| **status <= BAD_REQUEST)
+                        .rfind(|status| **status <= NO_CARD && !(named && **status == IDLE))
                     {
                         self.status = status;
                     }
@@ -87,18 +92,22 @@ mod tests {
         assert!(login.ask(&request[..length]));
         // Linux has not started yet.
         login.exchange(&mut guest.port, &mut guest.ram);
-        assert_eq!(login.status(), ASKED);
+        assert_eq!(login.status(), WAITING);
 
         guest.open();
         let at = guest.room();
         // Something about the network before.
         guest.write(&[JOINED]);
         login.exchange(&mut guest.port, &mut guest.ram);
-        assert_eq!(login.status(), ASKED);
+        assert_eq!(login.status(), WAITING);
         assert_eq!(guest.heard(at, length), b"\x04home\x0dcorrect horse");
         assert_eq!(login.request, [0; JOIN_MAX]);
 
         let at = guest.room();
+        // Said while the request was on its way.
+        guest.write(&[IDLE]);
+        login.exchange(&mut guest.port, &mut guest.ram);
+        assert_eq!(login.status(), WAITING);
         guest.write(&[1, WRONG_PASSWORD, 200]);
         login.exchange(&mut guest.port, &mut guest.ram);
         assert_eq!(login.status(), WRONG_PASSWORD);

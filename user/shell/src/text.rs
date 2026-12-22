@@ -129,6 +129,7 @@ pub enum Msg {
     WifiWrongPassword,
     WifiNotFound,
     WifiBadRequest,
+    WifiNoCard,
     WifiIdle,
     HelpRun,
     ArgProgram,
@@ -512,9 +513,13 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "A name has at most 32 bytes, a password 8 to 63 characters (no å, ä, ö)",
             "Ett namn har högst 32 byte, ett lösenord 8 till 63 tecken (inte å, ä, ö)",
         ),
+        Msg::WifiNoCard => (
+            "The driver VM finds no Wi-Fi card that it can use",
+            "Drivrutins-VM:en hittar inget Wi-Fi-kort som den kan använda",
+        ),
         Msg::WifiIdle => (
-            "No Wi-Fi network chosen, or no Wi-Fi card that the driver VM can use",
-            "Inget nätverk valt, eller inget Wi-Fi-kort som drivrutins-VM:en kan använda",
+            "The Wi-Fi card is ready. Join a network with: wifi <network>",
+            "Wi-Fi-kortet är redo. Anslut till ett nätverk med: wifi <nätverk>",
         ),
         Msg::HelpRun => (
             "Start a program in user mode",
