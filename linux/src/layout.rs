@@ -4,6 +4,8 @@
 //! reaches the program, and no `unsafe` is needed. The tests compare every offset with
 //! `linux-raw-sys`.
 
+use linux_raw_sys::general as raw;
+
 pub fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_le_bytes(*bytes.get(at..)?.first_chunk()?))
 }
@@ -93,8 +95,7 @@ impl Stat {
             self.rdev,
             self.size,
             4096,
-            // In 512-byte units, but disks give out whole blocks of 4 KiB.
-            self.size.div_ceil(4096).saturating_mul(8),
+            self.blocks(),
             time[0],
             time[1],
             time[0],
@@ -106,6 +107,55 @@ impl Stat {
             0,
         ])
     }
+}
+
+pub const STATX_SIZE: usize = 256;
+
+impl Stat {
+    /// The same as `struct statx`, with everything that `struct stat` has.
+    pub fn to_statx(self) -> [u8; STATX_SIZE] {
+        let time = [self.mtime_ns / NS_PER_SEC, self.mtime_ns % NS_PER_SEC];
+        let device = |device: u64| (device >> 8 & 0xFFF) | (device & 0xFF) << 32;
+        let mut fields = [0; STATX_SIZE / 8];
+        let known = [
+            u64::from(raw::STATX_BASIC_STATS) | 4096 << 32,
+            0,
+            u64::from(self.nlink as u32) | u64::from(self.uid) << 32,
+            u64::from(self.gid) | u64::from(self.mode as u16) << 32,
+            self.ino,
+            self.size,
+            self.blocks(),
+            0,
+            // Read, created (not known), changed and written.
+            time[0],
+            time[1],
+            0,
+            0,
+            time[0],
+            time[1],
+            time[0],
+            time[1],
+            device(self.rdev),
+            device(self.dev),
+        ];
+        for (field, value) in fields.iter_mut().zip(known) {
+            *field = value;
+        }
+        bytes(fields)
+    }
+
+    /// In 512-byte units, but disks give out whole blocks of 4 KiB.
+    fn blocks(self) -> u64 {
+        self.size.div_ceil(4096).saturating_mul(8)
+    }
+}
+
+pub const SYSINFO_SIZE: usize = 112;
+
+/// `struct sysinfo`: seconds since the start, and bytes of memory.
+pub fn sysinfo(uptime: u64, [total, free]: [u64; 2]) -> [u8; SYSINFO_SIZE] {
+    // One program, and memory counted in units of one byte.
+    bytes([uptime, 0, 0, 0, total, free, 0, 0, 0, 0, 1, 0, 0, 1])
 }
 
 /// Length of each field in `struct new_utsname`, with its terminating zero.
@@ -128,8 +178,56 @@ pub fn utsname(fields: [&str; 6]) -> [u8; UTSNAME_SIZE] {
 mod tests {
     use super::*;
     use core::mem::{offset_of, size_of};
-    use linux_raw_sys::general as raw;
-    use linux_raw_sys::system::new_utsname;
+    use linux_raw_sys::system::{new_utsname, sysinfo as sysinfo_raw};
+
+    #[test]
+    fn statx_and_sysinfo_match_the_linux_layout() {
+        let stat = Stat {
+            dev: 0x102,
+            ino: 2,
+            nlink: 3,
+            mode: 4,
+            uid: 5,
+            gid: 6,
+            rdev: 0x708,
+            size: 1025,
+            mtime_ns: 9_000_000_010,
+        };
+        let b = stat.to_statx();
+        assert_eq!(size_of::<raw::statx>(), STATX_SIZE);
+        let word = |at| u64_at(&b, at).unwrap();
+        let half = |at| u32_at(&b, at).unwrap();
+        assert_eq!(half(offset_of!(raw::statx, stx_mask)), 0x7FF);
+        assert_eq!(half(offset_of!(raw::statx, stx_blksize)), 4096);
+        assert_eq!(half(offset_of!(raw::statx, stx_nlink)), 3);
+        assert_eq!(half(offset_of!(raw::statx, stx_uid)), 5);
+        assert_eq!(half(offset_of!(raw::statx, stx_gid)), 6);
+        assert_eq!(half(offset_of!(raw::statx, stx_mode)), 4);
+        assert_eq!(word(offset_of!(raw::statx, stx_ino)), 2);
+        assert_eq!(word(offset_of!(raw::statx, stx_size)), 1025);
+        assert_eq!(word(offset_of!(raw::statx, stx_blocks)), 8);
+        for at in [
+            offset_of!(raw::statx, stx_atime),
+            offset_of!(raw::statx, stx_ctime),
+            offset_of!(raw::statx, stx_mtime),
+        ] {
+            assert_eq!((word(at), half(at + 8)), (9, 10));
+        }
+        assert_eq!(word(offset_of!(raw::statx, stx_btime)), 0);
+        assert_eq!(half(offset_of!(raw::statx, stx_rdev_major)), 7);
+        assert_eq!(half(offset_of!(raw::statx, stx_rdev_minor)), 8);
+        assert_eq!(half(offset_of!(raw::statx, stx_dev_major)), 1);
+        assert_eq!(half(offset_of!(raw::statx, stx_dev_minor)), 2);
+
+        let b = sysinfo(1, [2, 3]);
+        assert_eq!(size_of::<sysinfo_raw>(), SYSINFO_SIZE);
+        let word = |at| u64_at(&b, at).unwrap();
+        assert_eq!(word(offset_of!(sysinfo_raw, uptime)), 1);
+        assert_eq!(word(offset_of!(sysinfo_raw, totalram)), 2);
+        assert_eq!(word(offset_of!(sysinfo_raw, freeram)), 3);
+        assert_eq!(b[offset_of!(sysinfo_raw, procs)], 1);
+        assert_eq!(b[offset_of!(sysinfo_raw, mem_unit)], 1);
+    }
 
     #[test]
     fn stat_matches_the_linux_layout() {

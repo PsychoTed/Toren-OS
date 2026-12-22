@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Real Linux programs, statically linked with musl, run through the library and natively. Both
-//! runs must give the same output and the same end, and leave the same files. Needs the Rust target
-//! `x86_64-unknown-linux-musl` (`rustup target add`), which brings its own musl, and a static
-//! BusyBox (`apt install busybox-static`).
+//! Real Linux programs, run through the library and natively. Both runs must give the same output
+//! and the same end, and leave the same files. Most are compiled twice: statically with musl, and
+//! dynamically with this system's glibc. Needs the Rust target `x86_64-unknown-linux-musl`
+//! (`rustup target add`), which brings its own musl, a static BusyBox (`apt install
+//! busybox-static`), and programs that every Ubuntu or Debian for developers has: Bash, coreutils,
+//! Perl and Python.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
@@ -22,34 +24,64 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, UNIX_EPOCH};
 use toren_linux::{ElfError, Files, Kind, LoadError, Node, Program};
 
-/// Compile `tests/programs/<name>.rs`, as a fixed-address or a position-independent program.
-fn compile(name: &str, relocatable: bool) -> PathBuf {
+/// How a test program is linked.
+#[derive(Clone, Copy, Debug)]
+enum Linked {
+    /// Static with musl, at a fixed address.
+    Static,
+    /// Static with musl, at any address.
+    Pie,
+    /// With the C library of this system (glibc), by its `ld.so`.
+    Dynamic,
+}
+
+/// Compile `tests/programs/<name>.rs`.
+fn compile(name: &str, linked: Linked) -> PathBuf {
     static DONE: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
-    let kind = if relocatable { "pie" } else { "static" };
+    let (target, model) = match linked {
+        Linked::Static => ("x86_64-unknown-linux-musl", "static"),
+        Linked::Pie => ("x86_64-unknown-linux-musl", "pie"),
+        Linked::Dynamic => ("x86_64-unknown-linux-gnu", "pic"),
+    };
     // Held while compiling: tests share programs, and one that runs cannot be written.
     let mut done = DONE.lock().unwrap_or_else(PoisonError::into_inner);
-    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{kind}"));
+    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{linked:?}"));
     if done.contains(&out) {
         return out;
     }
     let source = format!("{}/tests/programs/{name}.rs", env!("CARGO_MANIFEST_DIR"));
     let status = Command::new("rustc")
-        .args([
-            "--edition=2024",
-            "-O",
-            "--target=x86_64-unknown-linux-musl",
-            "-C",
-        ])
-        .arg(format!("relocation-model={kind}"))
+        .args(["--edition=2024", "-O", "--target", target])
+        .args(["-C", &format!("relocation-model={model}")])
         .args(["-o".as_ref(), out.as_os_str(), source.as_ref()])
         .status()
         .expect("run rustc");
-    assert!(
-        status.success(),
-        "is the target x86_64-unknown-linux-musl installed?"
-    );
+    assert!(status.success(), "is the target {target} installed?");
     done.insert(out.clone());
     out
+}
+
+/// The loader and the libraries that a program starts with.
+fn libraries(program: &Path) -> Vec<PathBuf> {
+    let out = Command::new("ldd").arg(program).output().expect("run ldd");
+    let text = String::from_utf8(out.stdout).unwrap();
+    text.split_whitespace()
+        .filter(|word| word.starts_with('/') && !word.ends_with(':'))
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// Put a program and its libraries in the test host's files, where this system has them.
+fn install(tree: &mut Tree, program: &Path) {
+    for path in std::iter::once(program.to_owned()).chain(libraries(program)) {
+        let folder = tree.create_folders(path.parent().unwrap().to_str().unwrap());
+        let name = path.file_name().unwrap().as_bytes();
+        if tree.lookup(folder, name).is_err() {
+            let data = fs::read(&path).unwrap();
+            let file = tree.create(folder, name, Kind::File, 0o755).unwrap();
+            assert_eq!(tree.write_file(file, 0, &data), Ok(data.len()));
+        }
+    }
 }
 
 /// The user that both runs have. Root is not held back by permissions, so it becomes another.
@@ -66,8 +98,11 @@ fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
-/// A folder for one test, which the program starts in.
-struct Folder(PathBuf);
+/// A folder for one test, which the program starts in, and the files of the system around it.
+struct Folder {
+    path: PathBuf,
+    system: Tree,
+}
 
 impl Folder {
     fn new(name: &str) -> Folder {
@@ -82,25 +117,28 @@ impl Folder {
             assert!(status.unwrap().success());
             fs::remove_dir_all(&path).unwrap();
         }
-        let folder = Folder(path);
+        let folder = Folder {
+            path,
+            system: Folder::system(),
+        };
         folder.folder("");
         folder
     }
 
     fn own(&self, name: &str) {
         if is_root() {
-            chown(self.0.join(name), Some(user()), Some(user())).unwrap();
+            chown(self.path.join(name), Some(user()), Some(user())).unwrap();
         }
     }
 
     fn folder(&self, name: &str) {
-        fs::create_dir(self.0.join(name)).unwrap();
+        fs::create_dir(self.path.join(name)).unwrap();
         self.mode(name, 0o755);
         self.own(name);
     }
 
     fn file(&self, name: &str, data: &[u8]) {
-        let path = self.0.join(name);
+        let path = self.path.join(name);
         fs::write(&path, data).unwrap();
         self.mode(name, 0o644);
         // Old enough that `ls` shows the year, and not the time of day.
@@ -115,11 +153,11 @@ impl Folder {
     }
 
     fn mode(&self, name: &str, mode: u32) {
-        fs::set_permissions(self.0.join(name), Permissions::from_mode(mode)).unwrap();
+        fs::set_permissions(self.path.join(name), Permissions::from_mode(mode)).unwrap();
     }
 
     fn link(&self, name: &str, target: &str) {
-        let path = self.0.join(name);
+        let path = self.path.join(name);
         symlink(target, &path).unwrap();
         if is_root() {
             lchown(path, Some(user()), Some(user())).unwrap();
@@ -134,7 +172,8 @@ impl Folder {
             let metadata = entry.metadata().unwrap();
             let mode = (metadata.mode() & 0o7777) as u16;
             // The test must see what the program may not.
-            let hidden = !metadata.is_symlink() && mode & 0o500 != 0o500;
+            let needed = if metadata.is_dir() { 0o500 } else { 0o400 };
+            let hidden = !metadata.is_symlink() && mode & needed != needed;
             if hidden {
                 fs::set_permissions(&path, Permissions::from_mode(0o700)).unwrap();
             }
@@ -163,11 +202,8 @@ impl Folder {
         }
     }
 
-    /// The files as the test host has them.
-    fn tree(&self) -> (Tree, Node) {
+    fn system() -> Tree {
         let mut tree = Tree::default();
-        let node = tree.create_folders(self.0.to_str().unwrap());
-        Folder::copy(&self.0, &mut tree, node);
         // Names of users and groups, and the program that the links of the shell test name.
         for (folder, names, mode) in [
             (
@@ -188,6 +224,24 @@ impl Folder {
         // What `system` and `popen` of the C library run.
         let bin = tree.create_folders("/bin");
         tree.create_link(bin, b"sh", b"/usr/bin/busybox").unwrap();
+        tree
+    }
+
+    /// Give the programs a program or a folder of this system.
+    fn needs(&mut self, path: &Path) {
+        if path.is_dir() {
+            let to = self.system.create_folders(path.to_str().unwrap());
+            Folder::copy(path, &mut self.system, to);
+        } else {
+            install(&mut self.system, path);
+        }
+    }
+
+    /// The files as the test host has them.
+    fn tree(&self) -> (Tree, Node) {
+        let mut tree = self.system.clone();
+        let node = tree.create_folders(self.path.to_str().unwrap());
+        Folder::copy(&self.path, &mut tree, node);
         (tree, node)
     }
 
@@ -203,10 +257,16 @@ fn native(path: &Path, args: &[&str], input: &[u8], folder: &Path) -> Finished {
     if is_root() {
         command.uid(user()).gid(user());
     }
-    // SAFETY: `umask` is async-signal-safe.
+    // SAFETY: both functions are async-signal-safe, and the limit outlives the call.
     unsafe {
         command.pre_exec(|| {
             libc::umask(0o022);
+            // No core files among the results.
+            let none = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            libc::setrlimit(libc::RLIMIT_CORE, &raw const none);
             Ok(())
         });
     }
@@ -245,18 +305,12 @@ fn compare_in(folder: &Folder, path: &Path, args: &[&str], input: &[u8]) -> Fini
         name: name.as_bytes(),
         args: &argv,
         env: &[b"GREETING=hej", b"PATH=bin"],
-        folder: folder.0.as_os_str().as_bytes(),
+        folder: folder.path.as_os_str().as_bytes(),
     };
     let (mut tree, node) = folder.tree();
-    // The program can start itself again.
-    let parent = tree.create_folders(path.parent().unwrap().to_str().unwrap());
-    let itself = path.file_name().unwrap().as_bytes();
-    if tree.lookup(parent, itself).is_err() {
-        let node = tree.create(parent, itself, Kind::File, 0o755).unwrap();
-        assert_eq!(tree.write_file(node, 0, &file), Ok(file.len()));
-    }
+    install(&mut tree, path);
     let (ours, mut tree) = host::run(program, user(), input, tree).expect("load the program");
-    let theirs = native(path, args, input, &folder.0);
+    let theirs = native(path, args, input, &folder.path);
     let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
     let lines = |b: &[u8]| text(b).lines().map(String::from).collect::<Vec<_>>();
     let different: Vec<_> = lines(&ours.stdout)
@@ -304,8 +358,8 @@ fn compare(path: PathBuf, args: &[&str], input: &[u8]) -> Finished {
 
 #[test]
 fn hello_through_the_c_library() {
-    for relocatable in [false, true] {
-        let ours = compare(compile("hello", relocatable), &["a", "b c"], b"");
+    for linked in [Linked::Static, Linked::Pie, Linked::Dynamic] {
+        let ours = compare(compile("hello", linked), &["a", "b c"], b"");
         assert_eq!(
             (ours.status, ours.stdout.starts_with(b"hello, 3 arguments")),
             (Some(7), true)
@@ -315,82 +369,94 @@ fn hello_through_the_c_library() {
 
 #[test]
 fn a_rust_program_with_heap_input_and_time() {
-    let ours = compare(compile("work", true), &["work"], b"one\ntwo\nthree\n");
-    assert_eq!(ours.status, Some(0));
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let ours = compare(compile("work", linked), &["work"], b"one\ntwo\nthree\n");
+        assert_eq!(ours.status, Some(0));
+    }
 }
 
 #[test]
 fn a_panic_that_aborts() {
-    let ours = compare(compile("work", true), &["abort"], b"");
-    assert_eq!(ours.signal, Some(libc::SIGABRT));
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let ours = compare(compile("work", linked), &["abort"], b"");
+        assert_eq!(ours.signal, Some(libc::SIGABRT));
+    }
 }
 
 #[test]
 fn answers_to_bad_arguments_are_the_same() {
-    compare(compile("edges", false), &[], b"");
+    for linked in [Linked::Static, Linked::Dynamic] {
+        compare(compile("edges", linked), &[], b"");
+    }
 }
 
 #[test]
 fn files_and_folders() {
-    let f = Folder::new("files");
-    f.file("file", b"contents\n");
-    f.file("secret", b"secret");
-    f.mode("secret", 0o200);
-    f.file("readonly", b"read only");
-    f.mode("readonly", 0o444);
-    f.folder("folder");
-    for name in [
-        "one",
-        "two",
-        "a name that is long enough to fill the buffer",
-        ".hidden",
-    ] {
-        f.file(&format!("folder/{name}"), name.as_bytes());
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let f = Folder::new("files");
+        f.file("file", b"contents\n");
+        f.file("secret", b"secret");
+        f.mode("secret", 0o200);
+        f.file("readonly", b"read only");
+        f.mode("readonly", 0o444);
+        f.folder("folder");
+        for name in [
+            "one",
+            "two",
+            "a name that is long enough to fill the buffer",
+            ".hidden",
+        ] {
+            f.file(&format!("folder/{name}"), name.as_bytes());
+        }
+        f.folder("folder/inside");
+        f.link("folder/link", "one");
+        f.folder("locked");
+        f.file("locked/file", b"locked");
+        f.folder("unsearchable");
+        f.file("unsearchable/a", b"a");
+        f.link("link", "folder/../file");
+        f.link("folder-link", "./folder/");
+        f.link("dangling", "target");
+        f.link("loop", "loop");
+        f.mode("locked", 0o555);
+        f.mode("unsearchable", 0o644);
+        let ours = compare_in(&f, &compile("files", linked), &[], b"");
+        assert_eq!(ours.status, Some(0));
     }
-    f.folder("folder/inside");
-    f.link("folder/link", "one");
-    f.folder("locked");
-    f.file("locked/file", b"locked");
-    f.folder("unsearchable");
-    f.file("unsearchable/a", b"a");
-    f.link("link", "folder/../file");
-    f.link("folder-link", "./folder/");
-    f.link("dangling", "target");
-    f.link("loop", "loop");
-    f.mode("locked", 0o555);
-    f.mode("unsearchable", 0o644);
-    let ours = compare_in(&f, &compile("files", false), &[], b"");
-    assert_eq!(ours.status, Some(0));
 }
 
 #[test]
 fn signals_and_handlers() {
-    let program = compile("signals", true);
-    let ours = compare(program.clone(), &[], b"");
-    assert_eq!(ours.status, Some(0));
-    // Each of these ends the program.
-    for (how, signal) in [
-        ("null", libc::SIGSEGV),
-        ("blocked-fault", libc::SIGSEGV),
-        ("no-stack", libc::SIGSEGV),
-        ("broken-frame", libc::SIGSEGV),
-        ("pipe", libc::SIGPIPE),
-        ("alarm", libc::SIGALRM),
-        ("unblock", libc::SIGTERM),
-        ("overflow", libc::SIGABRT),
-    ] {
-        assert_eq!(
-            compare(program.clone(), &[how], b"").signal,
-            Some(signal),
-            "{how}"
-        );
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let program = compile("signals", linked);
+        let ours = compare(program.clone(), &[], b"");
+        assert_eq!(ours.status, Some(0));
+        // Each of these ends the program.
+        for (how, signal) in [
+            ("null", libc::SIGSEGV),
+            ("blocked-fault", libc::SIGSEGV),
+            ("no-stack", libc::SIGSEGV),
+            ("broken-frame", libc::SIGSEGV),
+            ("pipe", libc::SIGPIPE),
+            ("alarm", libc::SIGALRM),
+            ("unblock", libc::SIGTERM),
+            ("overflow", libc::SIGABRT),
+        ] {
+            assert_eq!(
+                compare(program.clone(), &[how], b"").signal,
+                Some(signal),
+                "{how}"
+            );
+        }
     }
 }
 
 #[test]
 fn pipes() {
-    let ours = compare(compile("pipes", false), &[], b"");
-    assert_eq!(ours.status, Some(0));
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let ours = compare(compile("pipes", linked), &[], b"");
+        assert_eq!(ours.status, Some(0));
+    }
 }
 
 /// BusyBox as distributions ship it, static with glibc. It is GPL software: the test only runs it.
@@ -508,38 +574,42 @@ fn programs_that_cannot_start() {
         host::run(program, 1000, b"", Tree::default()).map(|_| ())
     };
     let dynamic = fs::read("/proc/self/exe").unwrap();
-    let interpreter = LoadError::Elf(ElfError::NeedsInterpreter);
-    assert_eq!(load(&dynamic, "/"), Err(interpreter));
-    let hello = fs::read(compile("hello", false)).unwrap();
+    assert_eq!(load(&dynamic, "/"), Err(LoadError::Interpreter));
+    assert_eq!(load(b"text", "/"), Err(LoadError::Elf(ElfError::Invalid)));
+    let hello = fs::read(compile("hello", Linked::Static)).unwrap();
     assert_eq!(load(&hello, "/missing"), Err(LoadError::Folder));
 }
 
 #[test]
 fn locks_on_files() {
-    let f = Folder::new("locks");
-    f.file("file", &[b'x'; 100]);
-    let program = compile("locks", true);
-    let ours = compare_in(&f, &program, &[], b"");
-    assert_eq!(ours.status, Some(0));
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let f = Folder::new("locks");
+        f.file("file", &[b'x'; 100]);
+        let program = compile("locks", linked);
+        let ours = compare_in(&f, &program, &[], b"");
+        assert_eq!(ours.status, Some(0));
+    }
 }
 
 #[test]
 fn several_processes() {
-    let f = Folder::new("processes");
-    for (name, data, mode) in [
-        ("plain", "text", 0o644),
-        ("text", "only text\n", 0o755),
-        ("empty", "", 0o755),
-        ("lost", "#!/no/such/file\n", 0o755),
-        ("itself", "#!itself\n", 0o755),
-        ("script", "#! /usr/bin/busybox echo\n", 0o755),
-    ] {
-        f.file(name, data.as_bytes());
-        f.mode(name, mode);
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let f = Folder::new("processes");
+        for (name, data, mode) in [
+            ("plain", "text", 0o644),
+            ("text", "only text\n", 0o755),
+            ("empty", "", 0o755),
+            ("lost", "#!/no/such/file\n", 0o755),
+            ("itself", "#!itself\n", 0o755),
+            ("script", "#! /usr/bin/busybox echo\n", 0o755),
+        ] {
+            f.file(name, data.as_bytes());
+            f.mode(name, mode);
+        }
+        let program = compile("processes", linked);
+        let ours = compare_in(&f, &program, &[], b"");
+        assert_eq!(ours.status, Some(0));
     }
-    let program = compile("processes", true);
-    let ours = compare_in(&f, &program, &[], b"");
-    assert_eq!(ours.status, Some(0));
 }
 
 /// The BusyBox shell and its pipelines.
@@ -619,4 +689,98 @@ fn busybox_shell() {
             b"some input\nand more\n",
         );
     }
+}
+
+/// Programs as the distribution ships them, with their libraries. Many are GPL software: the test
+/// only runs them.
+#[test]
+fn distribution_programs() {
+    let mut f = Folder::new("distribution");
+    for name in [
+        "bash",
+        "cat",
+        "ls",
+        "sort",
+        "wc",
+        "head",
+        "seq",
+        "grep",
+        "sed",
+        "tr",
+        "xargs",
+        "find",
+        "sleep",
+        "env",
+        "tee",
+        "mkdir",
+        "rm",
+        "cp",
+        "mv",
+        "stat",
+        "touch",
+        "diff",
+        "tar",
+        "gzip",
+        "sha256sum",
+        "perl",
+        "date",
+        "id",
+        "uname",
+        "nproc",
+        "timeout",
+        "dd",
+        "du",
+        "df",
+        "flock",
+        "echo",
+        "false",
+    ] {
+        f.needs(&Path::new("/usr/bin").join(name));
+    }
+    f.file("poem", b"roses are red\nviolets are blue\n");
+    f.file("numbers", b"3\n1\n2\n2\n");
+    for script in [
+        "echo $((6 * 7)) $BASH_VERSION; ls -l; cat poem | tr a-z A-Z | sort -r",
+        "seq 1 100000 | sort -rn | head -n 3; echo ${PIPESTATUS[@]}",
+        "a=(x y z); for i in \"${!a[@]}\"; do echo $i=${a[$i]}; done; [[ abc =~ b(.) ]] && echo ${BASH_REMATCH[1]}",
+        "mkdir -p d/e; cp -a poem d/e; mv d/e/poem d/other; find d | sort; du -a --apparent-size -b d/other",
+        "tar czf all.tar.gz poem numbers; tar tzf all.tar.gz; mkdir out; tar xzf all.tar.gz -C out; diff -r poem out/poem && echo same",
+        "sed -i s/red/green/ poem; grep -n green poem; sha256sum poem; stat -c '%n %s %a %F' poem numbers",
+        "sort -u numbers > numbers.new; diff numbers numbers.new; echo $?",
+        "find . -type f -print0 | sort -z | xargs -0 wc -c",
+        "date -u -d @1000000000; id -u; uname -s; TZ=UTC touch -d 2001-01-01 new; stat -c %Y new",
+        "sleep 100 & kill %1; wait; echo $?; timeout 0.05 sleep 100; echo $?",
+        "trap 'echo usr1' USR1; kill -USR1 $$; (exit 3); echo $?; missing; echo $?",
+        "coproc cat; echo to it >&${COPROC[1]}; read -r x <&${COPROC[0]}; echo $x; exec {COPROC[1]}>&-",
+        "flock lock -c 'echo locked'; dd if=poem of=part bs=5 count=2 status=none; cat part; cat < <(echo process substitution) || echo no",
+        "cat <<< here; printf '%s\\n' {1..3} | while read n; do echo \"<$n>\"; done; echo -e 'a\\tb'",
+        "exec 5<>file; echo text >&5; cat file; umask; cat /dev/fd/5; cat /proc/self/fd/7",
+        "perl -e 'print join(\",\", map { $_ * 2 } 1..5), \"\\n\"; print `echo from a shell`; system(\"false\"); print $? >> 8, \"\\n\"; $SIG{ALRM} = sub { print \"alarm\\n\"; exit 4 }; alarm 1; sleep 5'; echo $?",
+        "perl -e 'my $pid = fork; if (!$pid) { exit 7 } waitpid $pid, 0; print $? >> 8, \"\\n\"; open my $f, \"<\", \"poem\"; print scalar(<$f>); print -s \"poem\", \"\\n\"'",
+    ] {
+        let script = format!("PATH=/usr/bin; {script}");
+        compare_in(&f, Path::new("/usr/bin/bash"), &["-c", &script], b"input\n");
+    }
+}
+
+/// Python loads parts of itself with `dlopen`, starts programs with `vfork`, and brings SQLite, which
+/// depends on file locks.
+#[test]
+fn python() {
+    let python = fs::canonicalize("/usr/bin/python3").expect("is python3 installed?");
+    let version = python.file_name().unwrap();
+    let library = Path::new("/usr/lib").join(version);
+    let mut f = Folder::new("python");
+    f.needs(&library);
+    let modules = library.join("lib-dynload");
+    for name in fs::read_dir(modules).unwrap() {
+        let name = name.unwrap().path();
+        if name.to_str().unwrap().contains("sqlite3") {
+            f.needs(&name);
+        }
+    }
+    f.needs(Path::new("/usr/bin/sort"));
+    f.file("test.py", include_bytes!("programs/test.py"));
+    let ours = compare_in(&f, &python, &["-B", "test.py"], b"typed\n");
+    assert_eq!(ours.status, Some(3));
 }

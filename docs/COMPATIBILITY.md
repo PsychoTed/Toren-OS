@@ -67,8 +67,8 @@ Toren when the kernel has what it needs.
 | 2 | File tools in one process: BusyBox `cat`, `ls`, `grep` | done | needs kernel items 1–4 and [files over TFS](#files) |
 | 3 | Signals with handlers, timers, pipes | done | kernel item 5 |
 | 4 | Several processes: `fork`, `execve`, `wait4`; the BusyBox shell | done | kernel item 6 and [shared state](#processes) |
-| 5 | Dynamically linked programs (`ld.so`, glibc) | next | kernel item 8 |
-| 6 | Threads | | kernel item 7 |
+| 5 | Dynamically linked programs (`ld.so`, glibc): Bash, coreutils, Perl, Python with SQLite | done | kernel item 8 |
+| 6 | Threads | next | kernel item 7 |
 | 7 | Network | | after 0.9 (ADR-0032) |
 | 8 | Graphical programs (the Wayland protocol against our window system) | | far off |
 
@@ -79,7 +79,8 @@ Not web browsers, Steam or graphics first.
 The library resolves paths, keeps the descriptors and applies the permission bits. Its host gives it one
 tree of files, whose root is the program's `/` (the `Files` trait in `linux/src/host.rs`). A program
 sees only that tree; `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom`, `/dev/tty` and
-`/proc/self/exe` are answered by the library.
+`/proc/self/exe` are answered by the library, and so are open files by number (`/dev/stdin`,
+`/dev/fd/3`, `/proc/self/fd/3`).
 
 A host over TFS has inodes, several names per file, atomic rename and changed times to build on. TFS
 misses three things that Linux programs store:
@@ -113,6 +114,12 @@ shares and holds it, the host copies the memory and starts the copy, and the lib
 as the child. `execve` replaces the program inside the same process, once the new program was read and
 checked, and starts scripts by their `#!` line.
 
+A child of `vfork` or `posix_spawn` borrows the memory: it runs in its parent's process, in the parent's
+place, until it calls `execve` or ends. Only then is a new process made, directly with the new program.
+So starting a program needs no copy of any memory, only a process that starts empty. Bash uses `fork` for
+all its commands, but glibc's `posix_spawn`, `system` and `popen` and Python's
+`subprocess` start programs this way.
+
 What programs share is not in the library but behind the host's traits, and is the work of a service on
 Toren: open files with their positions, pipes, file locks, the numbers of the programs, their
 parents and groups, the signals between them, and how they ended. The service starts with the first Linux
@@ -121,14 +128,24 @@ The programs that one user started see each other; others do not exist for them.
 
 Known differences from Linux:
 
-* A child of `vfork` or `posix_spawn` gets a copy of the memory instead of the parent's own. glibc's
-  `posix_spawn` reports through that memory that the program could not start; here the child
-  ends with status 127 instead.
 * Shared anonymous memory (`MAP_SHARED`) is a copy after `fork`, so programs cannot talk through it yet.
 * Children of a program that ignores `SIGCHLD` still wait to be collected, and `wait4` reports no used
   processor time.
 * `setsid` makes a new group but no session: there is no controlling terminal and no job control.
 * Threads (`clone3` and `clone` with shared memory) and `execveat` with flags get `ENOSYS`.
+
+### Dynamically linked programs
+
+The library loads the program and the loader that it names (`ld.so`) and starts the loader, which does the
+rest with ordinary calls: it opens the libraries in the program's own file tree and maps them. The C library
+is always the program's own, so there is no list of supported versions.
+
+A private mapping is filled when it is made. Every process has its own copy of glibc in memory until files can be
+mapped and shared (kernel items 6 and 8). Pages that are writable and executable at the same time are refused
+(W^X), which so far has stopped none of the programs in the tests.
+
+There are no sockets yet (`EAFNOSUPPORT`) and no extended attributes (`EOPNOTSUPP`). Programs that find that
+a call is missing (`ENOSYS`) usually try an older one, as the C library does for `clone3`.
 
 ### What the kernel needs, in order
 
@@ -147,7 +164,8 @@ None of these is only for Linux; [API.md](API.md) lists most of them for native 
    are made of, and an **interruption** of a running program at a time or by another thread, for timers
    and `kill`. The runtime also reads and sets the interrupted thread's floating point state, because a
    signal handler gets it on its stack and may change it.
-6. **Copy-on-write clones** of memory (requirement 5) for `fork`.
+6. **Copy-on-write clones** of memory (requirement 5) for `fork`. Not for `vfork` and
+   `posix_spawn`.
 7. **Wait on an address** (requirement 3) for `futex`, and more than 16 threads per process.
 8. **Executable mappings from a file** behind a capability, for `ld.so`.
 9. **The time page** (requirement 4). Speed only.

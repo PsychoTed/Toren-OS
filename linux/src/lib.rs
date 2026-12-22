@@ -46,6 +46,7 @@ mod tree;
 
 pub use elf::{ElfError, Image, Segment};
 pub use errno::Errno;
+pub use fork::Spawn;
 pub use host::{
     Children, Clock, End, Entry, ExtendedState, Files, Host, HostError, Kind, Lock, LockOwner,
     Metadata, Node, OpenFile, OpenState, Pipe, PipeState, Pipes, Processes, Protection, Source,

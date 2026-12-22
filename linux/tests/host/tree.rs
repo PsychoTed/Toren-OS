@@ -14,6 +14,7 @@ const ROOT: Node = 1;
 const SPACE: u64 = 1 << 30;
 const MAX_FILE: u64 = 1 << 26;
 
+#[derive(Clone)]
 struct Item {
     metadata: Metadata,
     /// A file's bytes or a link's target.
@@ -22,6 +23,7 @@ struct Item {
     held: u32,
 }
 
+#[derive(Clone)]
 pub struct Tree {
     items: BTreeMap<Node, Item>,
     next: Node,

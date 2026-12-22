@@ -52,6 +52,8 @@ pub struct World {
 pub struct Shared {
     world: Arc<World>,
     pub pid: u32,
+    /// The programs that wait while a child has their memory.
+    lenders: Vec<u32>,
 }
 
 impl State {
@@ -176,6 +178,7 @@ impl Shared {
         Shared {
             world: Arc::new(world),
             pid,
+            lenders: Vec::new(),
         }
     }
 
@@ -206,6 +209,16 @@ impl Shared {
         Shared {
             world: self.world.clone(),
             pid,
+            lenders: Vec::new(),
+        }
+    }
+
+    /// Access for the program that now acts through this one, in its own process.
+    pub fn split(&self) -> Shared {
+        Shared {
+            world: self.world.clone(),
+            pid: self.pid,
+            lenders: Vec::new(),
         }
     }
 
@@ -383,6 +396,31 @@ impl Processes for Shared {
             .unwrap()
             .signals
             .pop_front()
+    }
+
+    fn borrow(&mut self) -> Result<u32, HostError> {
+        let process = self.with(|state| state.members[&self.pid].process);
+        let child = self.fork().pid;
+        self.with(|state| state.members.get_mut(&child).unwrap().process = process);
+        self.lenders.push(std::mem::replace(&mut self.pid, child));
+        Ok(child)
+    }
+
+    fn give_back(&mut self, ended: Option<Status>) {
+        match ended {
+            Some(status) => self.end(status),
+            // It runs elsewhere, and says so itself.
+            None => self.with(|state| {
+                if let Some(member) = state.members.get_mut(&self.pid) {
+                    member.process = None;
+                }
+            }),
+        }
+        self.pid = self.lenders.pop().expect("a program that lent its memory");
+    }
+
+    fn prepare(&mut self) -> Result<(), HostError> {
+        Ok(())
     }
 
     fn reap(&mut self, which: Children) -> Result<Option<(u32, Status)>, HostError> {

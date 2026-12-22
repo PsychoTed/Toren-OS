@@ -4,8 +4,9 @@
 
 use crate::calls::Reply;
 use crate::elf::PHDR_SIZE;
+use crate::file_calls::Attributes;
 use crate::files::Descriptors;
-use crate::fork::Fork;
+use crate::fork::{Exec, Fork, Parent};
 use crate::layout::{bytes, words};
 use crate::memory::{PAGE, Place, align_up};
 use crate::paths::{Found, Location, resolve};
@@ -14,8 +15,9 @@ use crate::signals::Signals;
 use crate::stack;
 use crate::{
     AddressSpace, Clock, ElfError, Errno, Files, Host, HostError, Image, Processes, Protection,
-    Range,
+    Range, Status,
 };
+use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use linux_raw_sys::{auxvec as aux, general as nr};
@@ -69,6 +71,8 @@ pub struct Program<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LoadError {
     Elf(ElfError),
+    /// The loader (`ld.so`) of a dynamically linked program is not there or not a program.
+    Interpreter,
     /// The program does not fit in the address space.
     NoSpace,
     /// Arguments and environment are too long or contain a zero byte.
@@ -132,6 +136,11 @@ pub enum Outcome {
     /// Make a copy of the program: its memory, registers and extended state. In the copy continue
     /// with [`Process::child`], and in this one call [`Process::forked`].
     Fork,
+    /// Start [`Process::take_spawn`] in a new process with an empty address space, the one that
+    /// [`Processes::prepare`] was for, and continue here with [`Process::resume`].
+    ///
+    /// [`Processes::prepare`]: crate::Processes::prepare
+    Spawn,
 }
 
 #[derive(Clone, Debug)]
@@ -156,35 +165,58 @@ pub struct Process {
     pub(crate) comm: [u8; 16],
     /// What the last `fork` asked for.
     pub(crate) fork: Fork,
-    unsupported: BTreeSet<u32>,
+    /// The program whose memory this one borrows (`vfork`).
+    pub(crate) parent: Option<Box<Parent>>,
+    /// What this program will run in a process of its own.
+    pub(crate) next: Option<Box<Exec>>,
+    pub(crate) unsupported: BTreeSet<u32>,
+}
+
+/// A program file that was read and checked.
+#[derive(Clone, Debug)]
+pub(crate) struct Loadable {
+    pub file: Vec<u8>,
+    pub image: Image,
+}
+
+/// Map the segments of `image` at `base` and fill them.
+fn place(
+    host: &mut impl Host,
+    memory: &mut AddressSpace,
+    image: &Image,
+    file: &[u8],
+    base: u64,
+) -> Result<(), LoadError> {
+    let at = |addr: u64| base.checked_add(addr).ok_or(LoadError::NoSpace);
+    for s in &image.segments {
+        let (start, len) = (at(s.start)?, s.end.saturating_sub(s.start));
+        memory
+            .map(host, Place::Free(start), len, Protection::ReadWrite)
+            .map_err(map_error)?;
+        // The range was checked when the file was parsed.
+        host.write_memory(at(s.data_at)?, file.get(s.file.clone()).unwrap_or_default())?;
+        memory
+            .protect(host, start, len, s.prot)
+            .map_err(map_error)?;
+    }
+    Ok(())
 }
 
 impl Process {
-    /// Fill the empty address space `config.space`.
+    /// Fill the empty address space `config.space`. `loader` is what `image` names as its
+    /// interpreter.
     pub(crate) fn load_memory(
         host: &mut impl Host,
         config: &Config,
         image: &Image,
+        loader: Option<&Loadable>,
         program: Program,
     ) -> Result<(AddressSpace, Start), LoadError> {
         let base = if image.relocatable { config.base } else { 0 };
         let at = |addr: u64| base.checked_add(addr).ok_or(LoadError::NoSpace);
         let mut memory = AddressSpace::new(config.space.clone(), &config.reserved);
 
-        for s in &image.segments {
-            let (start, len) = (at(s.start)?, s.end.saturating_sub(s.start));
-            memory
-                .map(host, Place::Free(start), len, Protection::ReadWrite)
-                .map_err(map_error)?;
-            // The range was checked when the file was parsed.
-            host.write_memory(
-                at(s.data_at)?,
-                program.file.get(s.file.clone()).unwrap_or_default(),
-            )?;
-            memory
-                .protect(host, start, len, s.prot)
-                .map_err(map_error)?;
-        }
+        place(host, &mut memory, image, program.file, base)?;
 
         let mut random = [0; 24];
         host.random(&mut random)?;
@@ -198,7 +230,27 @@ impl Process {
             .map_err(map_error)?;
         memory.reserve(bottom.saturating_sub(STACK_GUARD)..bottom);
 
+        // The loader starts first, finds the program through the auxiliary vector, and jumps to it.
         let entry = at(image.entry)?;
+        let (first, loader_base) = match loader {
+            None => (entry, 0),
+            Some(Loadable { file, image }) => {
+                let base = if image.relocatable {
+                    // Find room for all of it, then fill that.
+                    let len = image.end().saturating_sub(image.start());
+                    let start = memory
+                        .map(host, Place::Any(0), len, Protection::None)
+                        .map_err(map_error)?;
+                    memory.unmap(host, start, len).map_err(map_error)?;
+                    start.checked_sub(image.start()).ok_or(LoadError::NoSpace)?
+                } else {
+                    0
+                };
+                place(host, &mut memory, image, file, base)?;
+                let first = base.checked_add(image.entry).ok_or(LoadError::NoSpace)?;
+                (first, base)
+            }
+        };
         let phdrs = image.phdrs.map(at).transpose()?.unwrap_or(0);
         let user = u64::from(config.user);
         let signal_stack = crate::signal_frame::size(&host.extended_state()?);
@@ -210,7 +262,7 @@ impl Process {
                 (aux::AT_PHDR, phdrs),
                 (aux::AT_PHENT, PHDR_SIZE),
                 (aux::AT_PHNUM, u64::from(image.phdr_count)),
-                (aux::AT_BASE, 0),
+                (aux::AT_BASE, loader_base),
                 (aux::AT_FLAGS, 0),
                 (aux::AT_ENTRY, entry),
                 (aux::AT_UID, user),
@@ -239,7 +291,7 @@ impl Process {
         Ok((
             memory,
             Start {
-                entry,
+                entry: first,
                 stack: initial.pointer,
             },
         ))
@@ -252,9 +304,12 @@ impl Process {
         program: Program,
     ) -> Result<(Process, Start), LoadError> {
         let image = Image::parse(program.file)?;
-        let (memory, start) = Process::load_memory(host, &config, &image, program)?;
-
         let root = Location::root(host.files().root());
+        let loader = crate::fork::loader(host, &root, &image, config.user)
+            .map_err(|_| LoadError::Interpreter)?;
+        let (memory, start) =
+            Process::load_memory(host, &config, &image, loader.as_ref(), program)?;
+
         let folder = resolve(host, &root, program.folder, true, config.user)
             .and_then(Found::into_folder)
             .map_err(|_| LoadError::Folder)?;
@@ -284,6 +339,8 @@ impl Process {
             name: program.name.into(),
             comm: crate::calls::short_name(program.name),
             fork: Fork::default(),
+            parent: None,
+            next: None,
             unsupported: BTreeSet::new(),
             config,
         };
@@ -305,7 +362,7 @@ impl Process {
             nr::__NR_rt_sigreturn => self.rt_sigreturn(host, registers),
             nr::__NR_fork | nr::__NR_vfork | nr::__NR_clone => {
                 match self.fork(host, number, registers) {
-                    Ok(()) => Outcome::Fork,
+                    Ok(outcome) => outcome,
                     Err(e) => self.finish(host, registers, number, Err(e)),
                 }
             }
@@ -318,16 +375,28 @@ impl Process {
                 self.finish(host, registers, number, result)
             }
         };
-        self.settle(host, outcome)
+        self.settle(host, registers, outcome)
     }
 
-    /// Give back everything that belongs to the host when the program has ended.
-    pub(crate) fn settle(&mut self, host: &mut impl Host, outcome: Outcome) -> Outcome {
-        if matches!(outcome, Outcome::Exit(_) | Outcome::Killed(_)) {
-            self.files.close_all(host);
-            host.files().release(self.folder.node());
+    /// Give back everything that belongs to the host when the program has ended. The program that
+    /// lent it its memory goes on.
+    pub(crate) fn settle(
+        &mut self,
+        host: &mut impl Host,
+        registers: &mut Registers,
+        outcome: Outcome,
+    ) -> Outcome {
+        let status = match outcome {
+            Outcome::Exit(status) => Status::Exit(status),
+            Outcome::Killed(signal) => Status::Killed(signal),
+            Outcome::Continue | Outcome::Fork | Outcome::Spawn => return outcome,
+        };
+        self.files.close_all(host);
+        host.files().release(self.folder.node());
+        if self.parent.is_none() {
+            return outcome;
         }
-        outcome
+        self.go_back(host, registers, Some(status))
     }
 
     fn answer(&mut self, host: &mut impl Host, number: u32, registers: &Registers) -> Reply {
@@ -353,6 +422,7 @@ impl Process {
             nr::__NR_openat => self.open(host, a, b, c, d),
             nr::__NR_creat => self.open(host, HERE, a, CREATE_FLAGS, b),
             nr::__NR_close => self.close(host, a),
+            nr::__NR_close_range => self.close_range(host, a, b, c),
             nr::__NR_pipe => self.pipe(host, a, 0),
             nr::__NR_pipe2 => self.pipe(host, a, b),
             nr::__NR_dup => self.files.duplicate(a, 0, self.open_files(), false),
@@ -368,6 +438,33 @@ impl Process {
             nr::__NR_lstat => self.stat(host, HERE, a, b, u64::from(nr::AT_SYMLINK_NOFOLLOW)),
             nr::__NR_newfstatat => self.stat(host, a, b, c, d),
             nr::__NR_fstat => self.fstat(host, a, b),
+            nr::__NR_statx => self.statx(host, a, b, c, d, e),
+            nr::__NR_setxattr | nr::__NR_getxattr | nr::__NR_listxattr | nr::__NR_removexattr => {
+                self.attributes(host, a, Attributes::Follow)
+            }
+            nr::__NR_lsetxattr
+            | nr::__NR_lgetxattr
+            | nr::__NR_llistxattr
+            | nr::__NR_lremovexattr => self.attributes(host, a, Attributes::Link),
+            nr::__NR_fsetxattr
+            | nr::__NR_fgetxattr
+            | nr::__NR_flistxattr
+            | nr::__NR_fremovexattr => self.attributes(host, a, Attributes::Open),
+            nr::__NR_fadvise64 => self.fadvise(a, c, d),
+            // There is no network, and no other kind of sockets, yet.
+            nr::__NR_socket | nr::__NR_socketpair => Err(Errno::EAFNOSUPPORT),
+            nr::__NR_connect
+            | nr::__NR_bind
+            | nr::__NR_listen
+            | nr::__NR_accept
+            | nr::__NR_accept4
+            | nr::__NR_shutdown
+            | nr::__NR_getsockname
+            | nr::__NR_getpeername
+            | nr::__NR_getsockopt
+            | nr::__NR_setsockopt
+            | nr::__NR_sendto
+            | nr::__NR_recvfrom => self.not_a_socket(a),
             nr::__NR_statfs => self.statfs_path(host, a, b),
             nr::__NR_fstatfs => self
                 .files
@@ -481,9 +578,14 @@ impl Process {
             nr::__NR_getrlimit => self.prlimit(host, 0, a, 0, b),
             nr::__NR_setrlimit => self.prlimit(host, 0, a, b, 0),
             nr::__NR_uname => self.uname(host, a),
+            nr::__NR_sysinfo => {
+                let uptime = host.now(Clock::Monotonic) / 1_000_000_000;
+                let info = crate::layout::sysinfo(uptime, host.memory());
+                self.memory.write(host, a, &info).map(|()| 0)
+            }
             nr::__NR_getrandom => self.getrandom(host, a, b, c),
             // The list is read when a thread dies holding a lock another process waits for.
-            // There is no such process, so remembering it changes nothing.
+            // Without shared memory there is no such process, so remembering it changes nothing.
             nr::__NR_set_robust_list => {
                 if b == ROBUST_LIST_SIZE {
                     Ok(0)

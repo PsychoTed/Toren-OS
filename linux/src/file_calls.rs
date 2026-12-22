@@ -35,6 +35,26 @@ fn device(path: &[u8]) -> Option<Device> {
     }
 }
 
+// close_range(2). Not in `linux-raw-sys`.
+const CLOSE_RANGE_UNSHARE: u32 = 2;
+const CLOSE_RANGE_CLOEXEC: u32 = 4;
+
+/// The descriptor that a path stands for: opening it opens the same file once more.
+fn descriptor(path: &[u8]) -> Option<u64> {
+    let number = match path {
+        b"/dev/stdin" => b"0",
+        b"/dev/stdout" => b"1",
+        b"/dev/stderr" => b"2",
+        _ => path
+            .strip_prefix(b"/dev/fd/")
+            .or_else(|| path.strip_prefix(b"/proc/self/fd/"))?,
+    };
+    // Not `+1`, which Rust would accept.
+    let digits = number.iter().all(u8::is_ascii_digit);
+    let number = core::str::from_utf8(number).ok().filter(|_| digits)?;
+    number.parse::<u32>().ok().map(u64::from)
+}
+
 fn kind_bits(kind: Kind) -> u32 {
     match kind {
         Kind::File => raw::S_IFREG,
@@ -50,6 +70,17 @@ fn directory_type(kind: Kind) -> u8 {
         Kind::Link => raw::DT_LNK,
     };
     kind as u8
+}
+
+/// What an extended attribute would belong to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Attributes {
+    /// The file at a path.
+    Follow,
+    /// The same, or a link itself.
+    Link,
+    /// An open file.
+    Open,
 }
 
 impl Process {
@@ -116,6 +147,8 @@ impl Process {
         let absolute = found.as_ref().map_or_else(|_| path.clone(), Found::path);
         let file = if let Some(device) = device(&absolute) {
             Object::Device(device)
+        } else if let Some(fd) = descriptor(&absolute) {
+            self.reopen(host, fd, flags)?
         } else if absolute == b"/dev/tty" {
             if host.console_size().is_none() {
                 return Err(Errno::ENXIO);
@@ -127,18 +160,63 @@ impl Process {
         } else {
             self.open_found(host, found?, flags, mode)?
         };
-        let held = match &file {
-            Object::File(node) => Some(*node),
-            Object::Folder(location) => Some(location.node()),
-            _ => None,
-        };
         let close_on_exec = flags & raw::O_CLOEXEC != 0;
-        let open = Open::new(host, file, flags & STATUS_FLAGS);
-        let fd = self.files.open(open, self.open_files(), close_on_exec)?;
-        if let Some(node) = held {
-            host.files().hold(node);
+        match &file {
+            Object::File(node) => host.files().hold(*node),
+            Object::Folder(location) => host.files().hold(location.node()),
+            Object::Pipe(pipe, end) => host.pipes().hold(*pipe, *end),
+            Object::Console { .. } | Object::Device(_) => {}
         }
-        Ok(fd)
+        let open = Open::new(host, file, flags & STATUS_FLAGS);
+        // There is room, as checked above.
+        self.files.open(open, self.open_files(), close_on_exec)
+    }
+
+    /// What `fd` is, for a new open file.
+    fn reopen(&mut self, host: &mut impl Host, fd: u64, flags: u32) -> Result<Object, Errno> {
+        let object = self
+            .files
+            .get(fd)
+            .map_err(|_| Errno::ENOENT)?
+            .object
+            .clone();
+        let mode = flags & raw::O_ACCMODE;
+        let wanted = match mode {
+            raw::O_RDONLY => raw::R_OK,
+            raw::O_WRONLY => raw::W_OK,
+            _ => raw::R_OK | raw::W_OK,
+        };
+        if flags & raw::O_PATH != 0 {
+            return Ok(object);
+        }
+        match &object {
+            Object::File(node) => {
+                let metadata = host.files().metadata(*node)?;
+                self.allowed(&metadata, wanted)?;
+                if flags & raw::O_TRUNC != 0 && mode != raw::O_RDONLY {
+                    host.files().set_size(*node, 0)?;
+                }
+            }
+            Object::Folder(location) => {
+                if wanted != raw::R_OK {
+                    return Err(Errno::EISDIR);
+                }
+                let metadata = host.files().metadata(location.node())?;
+                self.allowed(&metadata, wanted)?;
+            }
+            Object::Pipe(pipe, _) => {
+                let state = host.pipes().state(*pipe);
+                let end = match mode {
+                    raw::O_RDONLY if state.readers => End::Read,
+                    raw::O_WRONLY if state.writers => End::Write,
+                    // Both ends at once, or an end that is gone for good.
+                    _ => return Err(Errno::ENXIO),
+                };
+                return Ok(Object::Pipe(*pipe, end));
+            }
+            Object::Console { .. } | Object::Device(_) => {}
+        }
+        Ok(object)
     }
 
     fn open_found(
@@ -211,6 +289,30 @@ impl Process {
             drop_locks(host, file);
         }
         release(host, closed);
+        Ok(0)
+    }
+
+    pub(crate) fn close_range(
+        &mut self,
+        host: &mut impl Host,
+        first: u64,
+        last: u64,
+        flags: u64,
+    ) -> Reply {
+        let (first, last, flags) = (int(first), int(last), int(flags));
+        // There is no other thread to stop sharing the descriptors with.
+        if first > last || flags & !(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC) != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let end = self.files.end().min(u64::from(last).saturating_add(1));
+        for fd in u64::from(first)..end {
+            // Most of them are not open.
+            let _ = if flags & CLOSE_RANGE_CLOEXEC != 0 {
+                self.files.set_close_on_exec(fd, true).map(|()| 0)
+            } else {
+                self.close(host, fd)
+            };
+        }
         Ok(0)
     }
 
@@ -787,8 +889,14 @@ impl Process {
     }
 
     pub(crate) fn fstat(&mut self, host: &mut impl Host, fd: u64, addr: u64) -> Reply {
+        let stat = self.open_stat(host, fd)?;
+        self.memory.write(host, addr, &stat.to_bytes())?;
+        Ok(0)
+    }
+
+    fn open_stat(&self, host: &mut impl Host, fd: u64) -> Result<Stat, Errno> {
         let user = self.config.user;
-        let stat = match self.files.get(fd)?.object {
+        Ok(match self.files.get(fd)?.object {
             Object::Console { .. } => {
                 // A terminal is a character device; anything else that carries bytes looks like a pipe.
                 let mode = if host.console_size().is_some() {
@@ -821,9 +929,7 @@ impl Process {
             Object::Folder(ref location) => {
                 self.stat_of(location.node(), &host.files().metadata(location.node())?)
             }
-        };
-        self.memory.write(host, addr, &stat.to_bytes())?;
-        Ok(0)
+        })
     }
 
     pub(crate) fn stat(
@@ -834,7 +940,38 @@ impl Process {
         addr: u64,
         flags: u64,
     ) -> Reply {
+        let stat = self.path_stat(host, at, path, int(flags))?;
+        self.memory.write(host, addr, &stat.to_bytes())?;
+        Ok(0)
+    }
+
+    pub(crate) fn statx(
+        &mut self,
+        host: &mut impl Host,
+        at: u64,
+        path: u64,
+        flags: u64,
+        mask: u64,
+        addr: u64,
+    ) -> Reply {
+        // How fresh the answer must be: it always is.
+        const FRESHNESS: u32 = raw::AT_STATX_SYNC_TYPE;
         let flags = int(flags);
+        if flags & FRESHNESS == FRESHNESS || int(mask) & raw::STATX__RESERVED != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let stat = self.path_stat(host, at, path, flags & !FRESHNESS)?;
+        self.memory.write(host, addr, &stat.to_statx())?;
+        Ok(0)
+    }
+
+    fn path_stat(
+        &self,
+        host: &mut impl Host,
+        at: u64,
+        path: u64,
+        flags: u32,
+    ) -> Result<Stat, Errno> {
         if flags & !(raw::AT_SYMLINK_NOFOLLOW | raw::AT_NO_AUTOMOUNT | raw::AT_EMPTY_PATH) != 0 {
             return Err(Errno::EINVAL);
         }
@@ -845,7 +982,7 @@ impl Process {
             self.path(host, path)?
         };
         if path.is_empty() && empty_allowed && int(at) as i32 != raw::AT_FDCWD {
-            return self.fstat(host, at, addr);
+            return self.open_stat(host, at);
         }
         let path = if path.is_empty() && empty_allowed {
             b".".into()
@@ -854,14 +991,46 @@ impl Process {
         };
         let found = self.find(host, at, &path, flags & raw::AT_SYMLINK_NOFOLLOW == 0);
         let absolute = found.as_ref().map_or_else(|_| path.clone(), Found::path);
-        let stat = if let Some(device) = device(&absolute) {
-            self.device_stat(device)
-        } else {
-            let (node, metadata) = found?.existing()?;
-            self.stat_of(node, &metadata)
-        };
-        self.memory.write(host, addr, &stat.to_bytes())?;
+        if let Some(device) = device(&absolute) {
+            return Ok(self.device_stat(device));
+        }
+        if let Some(fd) = descriptor(&absolute) {
+            return self.open_stat(host, fd).map_err(|_| Errno::ENOENT);
+        }
+        let (node, metadata) = found?.existing()?;
+        Ok(self.stat_of(node, &metadata))
+    }
+
+    /// Extended attributes are not kept.
+    pub(crate) fn attributes(&self, host: &mut impl Host, target: u64, how: Attributes) -> Reply {
+        match how {
+            Attributes::Open => {
+                self.files.get(target)?;
+            }
+            Attributes::Follow | Attributes::Link => {
+                let path = self.path(host, target)?;
+                let follow = how == Attributes::Follow;
+                self.find(host, HERE, &path, follow)?.existing()?;
+            }
+        }
+        Err(Errno::EOPNOTSUPP)
+    }
+
+    /// Advice on how a file will be read. Doing nothing with it is a correct answer.
+    pub(crate) fn fadvise(&self, fd: u64, len: u64, advice: u64) -> Reply {
+        if matches!(self.files.get(fd)?.object, Object::Pipe(..)) {
+            return Err(Errno::ESPIPE);
+        }
+        if (len as i64) < 0 || int(advice) > raw::POSIX_FADV_NOREUSE {
+            return Err(Errno::EINVAL);
+        }
         Ok(0)
+    }
+
+    /// A socket call on a descriptor, which cannot be a socket.
+    pub(crate) fn not_a_socket(&self, fd: u64) -> Reply {
+        self.files.get(fd)?;
+        Err(Errno::ENOTSOCK)
     }
 
     pub(crate) fn access(
@@ -880,14 +1049,23 @@ impl Process {
             return Err(Errno::EINVAL);
         }
         let found = self.find(host, at, &path, int(flags) & raw::AT_SYMLINK_NOFOLLOW == 0);
-        if device(&found.as_ref().map_or_else(|_| path.clone(), Found::path)).is_some() {
+        let absolute = found.as_ref().map_or_else(|_| path.clone(), Found::path);
+        if device(&absolute).is_some() {
             return if wanted & raw::X_OK == 0 {
                 Ok(0)
             } else {
                 Err(Errno::EACCES)
             };
         }
-        let (_, metadata) = found?.existing()?;
+        let metadata = if let Some(fd) = descriptor(&absolute) {
+            match self.files.get(fd).map_err(|_| Errno::ENOENT)?.object {
+                Object::File(node) => host.files().metadata(node)?,
+                Object::Folder(ref location) => host.files().metadata(location.node())?,
+                _ => return Ok(0),
+            }
+        } else {
+            found?.existing()?.1
+        };
         self.allowed(&metadata, wanted)?;
         Ok(0)
     }
@@ -1422,7 +1600,7 @@ mod tests {
     use proptest::prelude::*;
 
     const DATA: u64 = 0x40_1000;
-    const PATHS: [&str; 16] = [
+    const PATHS: [&str; 20] = [
         "",
         "/",
         ".",
@@ -1439,6 +1617,10 @@ mod tests {
         "b/..",
         "l",
         "l/b",
+        "/dev/fd/1",
+        "/proc/self/fd/3",
+        "/dev/fd/4",
+        "/dev/stdin",
     ];
     /// Where the paths are, 32 bytes each, before a buffer.
     const BUFFER: u64 = DATA + 32 * PATHS.len() as u64;
@@ -1510,7 +1692,14 @@ mod tests {
         #[test]
         fn any_calls_keep_the_contract_with_the_host(
             calls in prop::collection::vec(
-                (prop::sample::select(CALLS.to_vec()), prop::array::uniform6(argument())),
+                (
+                    prop_oneof![
+                        20 => prop::sample::select(CALLS.to_vec()),
+                        1 => Just(raw::__NR_vfork),
+                        1 => Just(raw::__NR_exit),
+                    ],
+                    prop::array::uniform6(argument()),
+                ),
                 1..60,
             ),
         ) {
@@ -1520,6 +1709,9 @@ mod tests {
             call(&mut p, &mut host, raw::__NR_alarm, [1000, 0, 0, 0, 0, 0]);
             let mut ended = false;
             for (number, args) in calls {
+                if number == raw::__NR_exit && host.alone.lenders == 0 {
+                    continue;
+                }
                 let outcome = call(&mut p, &mut host, number, args);
                 // Writing to a pipe that nobody reads.
                 match outcome {
@@ -1529,8 +1721,15 @@ mod tests {
                         ended = true;
                         break;
                     }
-                    Outcome::Exit(_) | Outcome::Fork => prop_assert!(false),
+                    Outcome::Exit(_) | Outcome::Fork | Outcome::Spawn => prop_assert!(false),
                 }
+                if number == raw::__NR_vfork {
+                    call(&mut p, &mut host, raw::__NR_alarm, [1000, 0, 0, 0, 0, 0]);
+                }
+            }
+            // Children that borrow the memory.
+            while host.alone.lenders > 0 {
+                call(&mut p, &mut host, raw::__NR_exit, [0; 6]);
             }
             for fd in 0..OPEN {
                 call(&mut p, &mut host, raw::__NR_close, [fd, 0, 0, 0, 0, 0]);
@@ -1552,6 +1751,10 @@ mod tests {
 
     const OPEN: u64 = 1024;
     const CALLS: &[u32] = &[
+        raw::__NR_statx,
+        raw::__NR_close_range,
+        raw::__NR_getxattr,
+        raw::__NR_fadvise64,
         raw::__NR_read,
         raw::__NR_write,
         raw::__NR_pread64,

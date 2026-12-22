@@ -58,6 +58,10 @@ const FACCESSAT: usize = 269;
 const UTIMENSAT: usize = 280;
 const RENAMEAT2: usize = 316;
 
+const FADVISE: usize = 221;
+const STATX: usize = 332;
+const CLOSE_RANGE: usize = 436;
+
 const RDONLY: usize = 0;
 const WRONLY: usize = 1;
 const RDWR: usize = 2;
@@ -421,6 +425,75 @@ fn devices() {
     show!("write it", ACCESS, at(c"/dev/null"), 2);
 }
 
+fn describe_more(name: &str, folder: usize, path: usize, flags: usize) {
+    let mut statx = [0u32; 64];
+    let result = call(STATX, [folder, path, flags, 0x7FF, statx.as_mut_ptr() as usize, 0]);
+    // Which fields are filled in, without the one for the mount.
+    println!("statx {name}: {result}, {:x}, mode {:o}", statx[0] & 0x7FF, statx[7] & 0xFFFF);
+    if statx[7] & 0o170000 == 0o100000 {
+        println!("  links {}, size {}, blocks {}", statx[4], statx[10], statx[12]);
+        println!("  written {}", statx[28]);
+    }
+}
+
+fn newer_calls() {
+    const HERE: usize = -100isize as usize;
+    const EMPTY: usize = 0x1000;
+    describe_more("file", HERE, at(c"readonly"), 0);
+    describe_more("folder", HERE, at(c"folder"), 0);
+    describe_more("link", HERE, at(c"link"), 0x100);
+    describe_more("through a link", HERE, at(c"link"), 0);
+    describe_more("missing", HERE, at(c"missing"), 0);
+    describe_more("bad flags", HERE, at(c"file"), 0x20);
+    describe_more("both kinds of freshness", HERE, at(c"file"), 0x6000);
+    describe_more("bad address", HERE, BAD, 0);
+    let file = open(c"readonly", RDONLY);
+    describe_more("open file", file, at(c""), EMPTY);
+    describe_more("closed", 99, at(c""), EMPTY);
+    describe_more("device", HERE, at(c"/dev/null"), 0);
+    show!("reserved", STATX, HERE, at(c"file"), 0, 0x8000_0000);
+
+    let mut buf = [0u8; 16];
+    let b = buf.as_mut_ptr() as usize;
+    show!("read on", READ, file, b, 4);
+    let path = std::ffi::CString::new(format!("/proc/self/fd/{file}")).unwrap();
+    let again = open(&path, RDONLY);
+    show!("its own position", READ, again, b, 16);
+    show!("no more than before", OPEN, at(&path), WRONLY);
+    show!("is it there", ACCESS, at(&path), 0);
+    show!("may it be written", ACCESS, at(&path), 2);
+    show!("closed", OPEN, at(c"/dev/fd/99"), RDONLY);
+    show!("not a number", OPEN, at(c"/dev/fd/+1"), RDONLY);
+    let mut ends = [0u32; 2];
+    show!("pipe", 22, ends.as_mut_ptr() as usize);
+    let path = std::ffi::CString::new(format!("/dev/fd/{}", ends[0])).unwrap();
+    let reader = open(&path, RDONLY);
+    let writer = open(&path, WRONLY);
+    show!("write", WRITE, writer, b, 5);
+    show!("read", READ, reader, b, 16);
+    show!("not that end", READ, writer, b, 16);
+
+    show!("advice", FADVISE, file, 0, 0, 3);
+    show!("bad advice", FADVISE, file, 0, 0, 6);
+    show!("negative length", FADVISE, file, 0, usize::MAX, 0);
+    show!("advice for a pipe", FADVISE, reader, 0, 0, 0);
+    show!("not a socket", 52, file, b, b);
+    show!("closed socket", 52, 99, b, b);
+    show!("attribute of what is missing", 191, at(c"missing"), at(c"user.a"), b, 16);
+    show!("attribute of what is closed", 193, 99, at(c"user.a"), b, 16);
+
+    show!("the wrong way", CLOSE_RANGE, 5, 4);
+    show!("bad flags", CLOSE_RANGE, 5, 6, 1);
+    show!("mark all", CLOSE_RANGE, 3, u32::MAX as usize, 4);
+    show!("marked", 72, file, 1);
+    show!("close one", CLOSE_RANGE, reader, reader);
+    show!("closed", 72, reader, 1);
+    show!("still open", 72, writer, 1);
+    show!("close all", CLOSE_RANGE, 3, u32::MAX as usize);
+    show!("closed", 72, file, 1);
+    show!("nothing left", CLOSE_RANGE, 3, u32::MAX as usize);
+}
+
 fn main() {
     opening();
     reading_and_writing();
@@ -428,4 +501,5 @@ fn main() {
     names_and_links();
     permissions_and_times();
     devices();
+    newer_calls();
 }
