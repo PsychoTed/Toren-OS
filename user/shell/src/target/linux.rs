@@ -8,11 +8,12 @@
 //! (`wake`), and the folder [`FOLDER`], which is its `/` (`files`). It gets nothing else: no other file
 //! of the user's can be reached from there, also not through a symbolic link.
 //!
-//! The shell is the program's terminal: it shows what is typed, and hands over whole lines.
+//! The shell is the keyboard side of the program's terminal: it shows what is typed and hands over whole
+//! lines, or each key at once if the program wants that (`Mode`). The program writes to the console itself.
 
 use super::launch::program_and_args;
 use super::{CHILD, DIM, NORMAL, PENDING, RED, Shell};
-use crate::line::{LINE_MAX, Line, Typing, keys, type_to_program};
+use crate::line::{LINE_MAX, Line, Typing, key_bytes, keys, type_to_program};
 use crate::text::Msg;
 use core::fmt::Write;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE};
@@ -21,7 +22,7 @@ use libtoren::{
     SpawnGrant, clock_get, launch, mem_create, mem_map, mem_map_object, mem_unmap, process_bind,
     process_kill, process_spawn_as, process_status, random_fill, rights, window,
 };
-use linux_image::input::{Input, Writer};
+use linux_image::input::{Input, Mode, Writer};
 use linux_image::{Bundle, BundleError, PAGE, bundle};
 
 #[path = "../../../tfs-protocol.rs"]
@@ -127,6 +128,20 @@ impl Keyboard {
         // SAFETY: the page is zeroed, mapped as long as `self`, and has room for an `Input`, whose
         // fields can all be changed by others.
         (unsafe { &*(self.map.at as *const Input) }, &mut self.writer)
+    }
+
+    fn mode(&mut self) -> Mode {
+        self.parts().0.mode()
+    }
+
+    /// Hand over one key, after what was typed before the program wanted that.
+    fn send_key(&mut self, bytes: &[u8]) {
+        if !self.line.is_empty() {
+            self.send(false);
+        }
+        let (input, writer) = self.parts();
+        writer.write(input, bytes);
+        let _ = Notification(self.wake.handle()).signal(1);
     }
 
     /// Whether the longest line fits.
@@ -355,7 +370,8 @@ impl Shell {
                 _ => Deadline::Never,
             };
             let _ = self.wake.wait(wait);
-            if self.read_keys_with(true).1 {
+            let interrupts = !keyboard.mode().no_interrupt;
+            if self.read_keys_with(interrupts).1 {
                 interrupted = true;
                 let _ = process_kill(child.handle());
                 out!(self, "{DIM}^C{NORMAL}\n");
@@ -369,19 +385,34 @@ impl Shell {
     }
 
     fn typed(&mut self, keyboard: &mut Keyboard, key: u32) {
+        let mode = keyboard.mode();
+        if mode.raw {
+            match (key, char::from_u32(key)) {
+                _ if mode.silent => {}
+                (keys::ENTER, _) => out!(self, "\n"),
+                (_, Some(c)) => out!(self, "{c}"),
+                _ => {}
+            }
+            self.out.flush();
+            keyboard.send_key(key_bytes(key, mode.enter_return, &mut [0; 4]));
+            return;
+        }
         match type_to_program(&mut keyboard.line, key) {
             Typing::None => {}
+            Typing::Echo(_) | Typing::Erase if mode.silent => {}
             Typing::Echo(c) => out!(self, "{c}"),
             Typing::Erase => out!(self, "\x08"),
             Typing::Line => {
-                out!(self, "\n");
+                if !mode.silent {
+                    out!(self, "\n");
+                }
                 // Before the program can answer.
                 self.out.flush();
                 keyboard.send(true);
             }
             Typing::Send => {
                 // The program's output gets a line of its own, and what it got cannot be erased.
-                if !keyboard.line.is_empty() {
+                if !keyboard.line.is_empty() && !mode.silent {
                     out!(self, "\n");
                     self.out.flush();
                 }
@@ -457,6 +488,7 @@ impl Shell {
                 rights::RECEIVE | rights::SEND,
             ),
             grant("files", folder.handle(), rights::SEND),
+            grant("console", self.out.console, rights::WRITE),
         ];
         let image = image.handle();
         Ok(process_spawn_as(

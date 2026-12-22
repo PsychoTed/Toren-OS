@@ -6,13 +6,16 @@ use super::threads::Threads;
 use crate::files::{Disk, Service};
 use crate::pages::{Pages, State};
 use crate::protocol;
-use crate::text::Output;
+use crate::text::{Output, for_console};
 use alloc::vec::Vec;
 use core::ops::Range;
 use core::sync::atomic::{AtomicU32, Ordering};
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE};
-use libtoren::{Deadline, Endpoint, Error, Message, clock_get, debug_write, file_time_ns};
-use linux_image::input::Input;
+use libtoren::{
+    Deadline, Endpoint, Error, Handle, Message, clock_get, console_size, console_write,
+    debug_write, file_time_ns,
+};
+use linux_image::input::{Input, Mode};
 use toren_linux::ram::PipeTable;
 use toren_linux::{
     Children, Clock, ExtendedState, Host, HostError, Info, Processes, Protection, Registers,
@@ -34,6 +37,9 @@ pub struct Toren {
     output: [Output; 2],
     /// What the user types.
     input: &'static Input,
+    /// The program's terminal. Without one it writes as other programs do.
+    console: Option<Handle>,
+    terminal: Terminal,
     pub threads: Threads,
     /// The library has asked whether there is input.
     pub asked_for_input: bool,
@@ -116,6 +122,7 @@ impl Toren {
         code: Vec<Range<u64>>,
         files: Disk<FileService>,
         input: &'static Input,
+        console: Option<Handle>,
         threads: Threads,
     ) -> Toren {
         Toren {
@@ -126,6 +133,8 @@ impl Toren {
             alone: Alone,
             output: Default::default(),
             input,
+            console,
+            terminal: Terminal::default(),
             threads,
             asked_for_input: false,
             deadline: u64::MAX,
@@ -137,8 +146,15 @@ impl Toren {
     /// Write what is left of the output.
     pub fn finish(&mut self) {
         for output in &mut self.output {
-            let _ = debug_write(&output.finish());
+            let _ = show(self.console, &output.finish());
         }
+    }
+}
+
+fn show(console: Option<Handle>, text: &str) -> Result<(), Error> {
+    match console {
+        Some(console) => console_write(console, &for_console(text)).map(drop),
+        None => debug_write(text).map(drop),
     }
 }
 
@@ -324,7 +340,9 @@ impl Host for Toren {
             Stream::Output => &mut self.output[0],
             Stream::Error => &mut self.output[1],
         };
-        debug_write(&output.write(data)).map_err(host_error)?;
+        // At most three times as long as text for the console, whose limit is 4096 bytes in one piece.
+        let data = data.get(..1024).unwrap_or(data);
+        show(self.console, &output.write(data)).map_err(host_error)?;
         Ok(data.len())
     }
 
@@ -332,18 +350,28 @@ impl Host for Toren {
         Ok(self.input.read(buf))
     }
 
-    /// The shell does not follow the settings of a terminal yet, so there is none for the program.
     fn console_size(&mut self) -> Option<(u16, u16)> {
-        None
+        let size = console_size(self.console?);
+        Some(size.ok().flatten().unwrap_or((0, 0)))
     }
 
     fn terminal(&mut self) -> Terminal {
-        Terminal::default()
+        self.terminal
     }
 
-    fn set_terminal(&mut self, _: &Terminal) {}
+    fn set_terminal(&mut self, terminal: &Terminal) {
+        self.terminal = *terminal;
+        self.input.set_mode(Mode {
+            raw: !terminal.lines(),
+            silent: !terminal.echo(),
+            no_interrupt: !terminal.signals(),
+            enter_return: !terminal.enter_is_line_feed(),
+        });
+    }
 
-    fn drop_console_input(&mut self) {}
+    fn drop_console_input(&mut self) {
+        self.input.drop_waiting();
+    }
 
     fn now(&mut self, clock: Clock) -> u64 {
         match clock {
