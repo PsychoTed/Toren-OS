@@ -81,3 +81,21 @@ access-off = Fichiers ne peut pas voir vos fichiers
 access-off-help = Activez-le dans le menu des apps, sous Autorisations des apps.
 access-none = Vos fichiers sont inaccessibles pour le moment
 try-again = Réessayer
+
+place-trash = Corbeille
+restore = Restaurer
+remove-for-good = Supprimer pour de bon
+empty-trash = Vider la corbeille
+trash-contents = Contenu de la corbeille
+removed = Supprimé
+was-in = Était dans
+trashed = « { $name } » est dans la corbeille.
+trash-no-space = Le disque est plein. Maj+Suppr supprime sans passer par la corbeille.
+restored = « { $name } » est de retour dans { $folder }.
+restored-home = « { $name } » est de retour dans le dossier personnel.
+restore-first = Restaurez-le d’abord, puis ouvrez-le.
+trash-is-empty = La corbeille est vide.
+empty-question = Supprimer définitivement { $n ->
+    [one] l’unique élément
+   *[other] les { $n } éléments
+} de la corbeille ?

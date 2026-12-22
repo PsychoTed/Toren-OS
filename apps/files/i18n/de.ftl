@@ -81,3 +81,21 @@ access-off = Dateien darf Ihre Dateien nicht sehen
 access-off-help = Schalten Sie es im Apps-Menü unter App-Berechtigungen ein.
 access-none = Ihre Dateien sind gerade nicht erreichbar
 try-again = Erneut versuchen
+
+place-trash = Papierkorb
+restore = Wiederherstellen
+remove-for-good = Endgültig löschen
+empty-trash = Papierkorb leeren
+trash-contents = Inhalt des Papierkorbs
+removed = Gelöscht
+was-in = War in
+trashed = „{ $name }“ liegt im Papierkorb.
+trash-no-space = Der Datenträger ist voll. Umschalt+Entf löscht ohne den Papierkorb.
+restored = „{ $name }“ ist wieder in { $folder }.
+restored-home = „{ $name }“ ist wieder im persönlichen Ordner.
+restore-first = Zuerst wiederherstellen, dann öffnen.
+trash-is-empty = Der Papierkorb ist leer.
+empty-question = { $n ->
+    [one] Das einzige Element
+   *[other] Alle { $n } Elemente
+} im Papierkorb endgültig löschen?

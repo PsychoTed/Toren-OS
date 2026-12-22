@@ -5,7 +5,8 @@
 //! * `vm-creator`: the right to create virtual machines;
 //! * `linux` and `ramdisk`: the guest's kernel and its initial RAM disk, READ only;
 //! * `net-link`, if Toren has a network service: the right to offer it a network card;
-//! * `usb-link`, if the USB driver can have a device for the guest: the right to receive it.
+//! * `usb-link`, if the USB driver can have a device for the guest: the right to receive it;
+//! * `wifi`, if somebody may name a Wi-Fi network: the right to receive it.
 //!
 //! With the argument `check` it ends with 0 as soon as the guest's own program reports that it runs.
 
@@ -17,6 +18,7 @@ use crate::net;
 use crate::net_device::{Card, Link};
 use crate::uplink::Uplink;
 use crate::usb::Usb;
+use crate::wifi::Wifi;
 use core::fmt::Write;
 use libtoren::startup::Startup;
 use libtoren::vm::{Caller, Exit, Start, Vm};
@@ -199,8 +201,8 @@ unsafe extern "C" {
     fn bell_start();
 }
 
-/// The second thread: the guest runs until something happens, and the network service and the USB driver
-/// only signal a notification.
+/// The second thread: the guest runs until something happens, and the network service, the USB driver
+/// and the shell only signal a notification.
 extern "C" fn bell(handles: u64) -> ! {
     if let (Ok(guest), Ok(wake)) = (
         Handle::from_raw((handles >> 32) as u32),
@@ -231,7 +233,7 @@ pub fn run(start: Startup<'_>) -> u32 {
         ));
         return 1;
     };
-    let outside = [start.capability("net-link"), start.capability("usb-link")];
+    let outside = ["net-link", "usb-link", "wifi"].map(|name| start.capability(name));
     match host(creator, linux, ramdisk, outside, start.args() == "check") {
         Ok(()) => 0,
         // No virtualization, or turned off in the firmware. Not a fault.
@@ -279,7 +281,7 @@ fn host(
     creator: Handle,
     linux: Handle,
     ramdisk: Handle,
-    [service, usb]: [Option<Handle>; 2],
+    [service, usb, wifi]: [Option<Handle>; 3],
     check: bool,
 ) -> Result<(), Failure> {
     let mut parts: [Option<OwnedHandle>; PARTS.len()] = [const { None }; PARTS.len()];
@@ -322,6 +324,7 @@ fn host(
     let mut outside = Outside {
         network: service.map(|service| Network::new(service, wake)),
         usb: usb.map(|drivers| Usb::new(drivers, wake)).transpose()?,
+        wifi: wifi.map(|clients| Wifi::new(clients, wake)).transpose()?,
     };
     let mut answer = 0;
     loop {
@@ -376,6 +379,7 @@ fn host(
 struct Outside {
     network: Option<Network>,
     usb: Option<Usb>,
+    wifi: Option<Wifi>,
 }
 
 impl Outside {
@@ -389,6 +393,10 @@ impl Outside {
         match &mut self.usb {
             Some(usb) => usb.exchange(&mut devices.usb, ram)?,
             None => devices.usb.control(ram),
+        }
+        match &mut self.wifi {
+            Some(wifi) => wifi.exchange(&mut devices.wifi, ram)?,
+            None => devices.wifi.control(ram),
         }
         interrupt(vm, devices);
         Ok(())

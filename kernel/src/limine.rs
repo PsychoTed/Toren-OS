@@ -26,7 +26,7 @@ pub struct Request<R: 'static> {
 unsafe impl<R> Sync for Request<R> {}
 
 impl<R> Request<R> {
-    const fn new(id: [u64; 2], revision: u64) -> Self {
+    pub const fn new(id: [u64; 2], revision: u64) -> Self {
         Self {
             id: [COMMON_MAGIC[0], COMMON_MAGIC[1], id[0], id[1]],
             revision,
@@ -151,6 +151,9 @@ pub const MEMMAP_BAD_MEMORY: u64 = 4;
 pub const MEMMAP_BOOTLOADER_RECLAIMABLE: u64 = 5;
 pub const MEMMAP_EXECUTABLE_AND_MODULES: u64 = 6;
 pub const MEMMAP_FRAMEBUFFER: u64 = 7;
+/// Firmware tables and code that the boot loader maps too (base revision 4 and later).
+#[cfg(target_arch = "aarch64")]
+pub const MEMMAP_RESERVED_MAPPED: u64 = 8;
 
 #[repr(C)]
 pub struct MemmapResponse {
@@ -237,14 +240,20 @@ pub struct HhdmResponse {
     pub offset: u64,
 }
 
-/// Information om en processorkärna (x86_64). Ligger i bootladdarens minne.
+/// Information om en processorkärna . Ligger i bootladdarens minne.
 #[repr(C)]
 pub struct MpInfo {
     pub processor_id: u32,
+    #[cfg(target_arch = "x86_64")]
     pub lapic_id: u32,
+    #[cfg(target_arch = "aarch64")]
+    reserved1: u32,
+    /// The affinity fields of the core's MPIDR_EL1.
+    #[cfg(target_arch = "aarch64")]
+    pub mpidr: u64,
     reserved: u64,
     /// Skriv en adress hit (release) så hoppar den väntande kärnan dit, med
-    /// en pekare till sin `MpInfo` i rdi.
+    /// en pekare till sin `MpInfo` i rdi (x0).
     pub goto_address: core::sync::atomic::AtomicU64,
     pub extra_argument: core::sync::atomic::AtomicU64,
 }
@@ -252,8 +261,14 @@ pub struct MpInfo {
 #[repr(C)]
 pub struct MpResponse {
     pub revision: u64,
+    #[cfg(target_arch = "x86_64")]
     pub flags: u32,
+    #[cfg(target_arch = "x86_64")]
     pub bsp_lapic_id: u32,
+    #[cfg(target_arch = "aarch64")]
+    pub flags: u64,
+    #[cfg(target_arch = "aarch64")]
+    pub bsp_mpidr: u64,
     count: u64,
     cpus: *const *const MpInfo,
 }
@@ -286,7 +301,10 @@ static START: Marker<4> = Marker([
 
 #[used]
 #[unsafe(link_section = ".limine_requests")]
-pub static BASE_REVISION: BaseRevision = BaseRevision::new(3);
+pub static BASE_REVISION: BaseRevision = BaseRevision::new(REVISION);
+
+/// The protocol version we ask for. Limine 11 refuses anything below 6 on aarch64.
+pub const REVISION: u64 = if cfg!(target_arch = "aarch64") { 6 } else { 3 };
 
 #[used]
 #[unsafe(link_section = ".limine_requests")]

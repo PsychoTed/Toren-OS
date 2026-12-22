@@ -36,7 +36,16 @@ SECTIONS
 
     . = ALIGN(4096);
     __text_start = .;
-    .text : { *(.text .text.*) } :text
+    .text : {
+        *(.text .text.*)
+        /* The entry code, on pages of its own: all of the kernel's code that
+         * a program's page tables have (arch/x86_64/isolation.rs). */
+        . = ALIGN(4096);
+        __entry_text_start = .;
+        *(.entry.text)
+        . = ALIGN(4096);
+        __entry_text_end = .;
+    } :text
     __text_end = .;
 
     . = ALIGN(4096);

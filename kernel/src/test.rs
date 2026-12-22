@@ -457,15 +457,14 @@ pub fn run() -> ! {
     let sec = arch::security();
     let on = |p| p == arch::Protection::On;
     line(format_args!(
-        "cpu nx={} smep={} smap={} umip={} rdrand={}",
-        on(sec.nx), on(sec.smep), on(sec.smap), on(sec.umip), sec.hw_random
+        "cpu nx={} smep={} smap={} umip={} rdrand={} meltdown={} isolation={}",
+        on(sec.nx), on(sec.smep), on(sec.smap), on(sec.umip), sec.hw_random, sec.meltdown, sec.isolation
     ));
-    // Före allt annat: kärnstackar som finns efter uppstarten. BSP har fem
-    // (kärnans, tomgångstrådens och tre IST: dubbelfel, NMI, maskinkontroll),
-    // varje AP fyra (start och tre IST). En stack som läckt vid en
-    // misslyckad AP-start syns här (DOS-023).
+    // Before anything else: the kernel stacks that exist after boot, on the
+    // first core and on each of the others (`arch::BOOT_STACKS`). A stack
+    // leaked by a failed core start shows here (DOS-023).
     let boot_stacks = crate::mm::stack::count();
-    let stacks_ok = boot_stacks == 5 + 4 * (arch::smp::online_count() - 1);
+    let stacks_ok = boot_stacks == arch::BOOT_STACKS.0 + arch::BOOT_STACKS.1 * (arch::smp::online_count() - 1);
     line(format_args!("boot_stacks {} count={}", if stacks_ok { "pass" } else { "fail" }, boot_stacks));
     resources("idle");
     if case == CASE_SELFTEST || case == CASE_BOOT {
@@ -609,6 +608,14 @@ pub fn run() -> ! {
         }
         #[cfg(target_arch = "x86_64")]
         line(format_args!("fpu_switch_cost tsc={}", arch::fpu::switch_cost()));
+        #[cfg(target_arch = "x86_64")]
+        match crate::usertest::syscall_tsc() {
+            Some(ticks) => line(format_args!("syscall_cost tsc={ticks}")),
+            None => {
+                line(format_args!("syscall_cost fail"));
+                ipc_ok = false;
+            }
+        }
         let same = crate::usertest::ipc_roundtrip_us(0, 0);
         let cross = if arch::smp::online_count() > 1 { crate::usertest::ipc_roundtrip_us(0, 1).map(Some) } else { Some(None) };
         crate::sched::sleep_ms(20);

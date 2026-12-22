@@ -71,7 +71,7 @@ of the shipped kernel (when decided: 380 KiB with self-tests, 272 KiB without).
   `n` must equal `tests/selftests.txt` exactly, so a self-test cannot be lost to a wrong `cfg` without that
   file changing in the same PR. A case that needs the self-tests (`selftest`, `parked`, `ap_alloc_fail`)
   fails on a kernel without them (`error selftests_not_built`), never an empty pass.
-- `make check-arm` builds the aarch64 skeleton with and without the feature. Both kernels build without warnings.
+- `make check-arm` builds the aarch64 kernel with and without the feature. Both kernels build without warnings.
 
 - The kernel writes machine-readable lines starting with `TEST: ` on the serial port and exits QEMU via
   the `isa-debug-exit` device (port 0xF4): QEMU code **33 = pass, 35 = fail**. Timeout, panic,
@@ -128,7 +128,8 @@ of the shipped kernel (when decided: 380 KiB with self-tests, 272 KiB without).
   through system calls, preemption and moves between CPUs, and that new processes and threads find only the
   initial values (DOS-233). QEMU's TCG never raises #XM, so that part is only tested under KVM and on hardware.
   Before the first case, `tests/check-kernel-simd.py` disassembles both kernels and fails if an instruction uses
-  those registers. The line `fpu_switch_cost` is the time a switch takes for them, for information.
+  those registers. The line `fpu_switch_cost` is the time a switch takes for them, for information. `syscall_cost` is
+  one system call that does nothing, from a program and back, in TSC ticks (meaningful only under KVM or on hardware).
   The stack test fills all slots, reuses a slot 200 times and simulates a page fault mid-allocation
   (see MEMORY.md, Kernel stacks). The test for
   threads requires time slicing: a thread that spins without yielding the CPU must not stall the test.
@@ -139,7 +140,10 @@ of the shipped kernel (when decided: 380 KiB with self-tests, 272 KiB without).
   boot and self-test, it fails. It uses per-id counters (`event::count`), not the 32-entry log, so no
   warning can be evicted unnoticed. Exception: `USER_FAULT` from the programs that fault intentionally,
   but exact the same number as the self-test provoked. Runs for **BIOS and UEFI** (OVMF), and with `-cpu max` (all
-  protections) and `-cpu qemu64` (without SMEP, SMAP, UMIP and RDRAND). The line `TEST: cpu` shows which protections
+  protections) and `-cpu qemu64` (without SMEP, SMAP, UMIP and RDRAND). `-cpu Skylake-Client` is an Intel CPU open to
+  Meltdown, so with page table isolation: the test `page_table_isolation` lists what a program's page tables have of
+  the kernel, and reads kernel addresses from ring 3. The page fault's error code says that nothing is mapped there. It
+  is no attack. QEMU emulates no PCID, so that half needs KVM on an Intel CPU. The line `TEST: cpu` shows which protections
   were actually on.
 - `test=crash:<type>` provokes a fault. Passes only if the exception handler catches **exact** the
   expected fault (right vector or right explanation, e.g. write to read-only page for
@@ -163,7 +167,7 @@ of the shipped kernel (when decided: 380 KiB with self-tests, 272 KiB without).
 - `test=ap_alloc_fail` (the case `ap-alloc-fail`, 4 cores, DOS-023): fault injection when the first AP's
   IST stack is to be allocated. Passes if that specific core was parked, the others started with indices without gaps,
   no index was registered without a core, and the stack was returned. Every test run also checks
-  the number of kernel stacks after boot (`boot_stacks`: 3 for BSP + 2 per AP).
+  the number of kernel stacks after boot (`boot_stacks`: 6 for BSP + 5 per AP).
 - `test=boot_map_fail` (the cases `boot-map-fail` and `boot-map-fail-uefi`, DOS-018): fault injection when
   the page tables are built. Passes only if boot halts with `boot_map_failed` (region, address and
   error in the panic) before CR3 is switched, instead of an incomprehensible page fault later.
@@ -176,6 +180,11 @@ of the shipped kernel (when decided: 380 KiB with self-tests, 272 KiB without).
   functions (DOS-019); add arbitrary memory as free or reclaim bootloader memory
   without `unsafe` (DOS-022). Takes a few seconds.
 - `make check-arm` is included.
+- **aarch64** (`make test-arm`, `tests/aarch64.sh`, [AARCH64.md](AARCH64.md)): boots both aarch64 kernels in
+  QEMU `virt`, in EL1 and EL2, with the self-tests and the crash cases. QEMU code 16 = pass, 17 = fail
+  (semihosting). `tests/aarch64-selftests.txt` lists the self-tests that cannot pass yet; the case fails
+  if another one fails, and also if a listed one starts to pass. In CI it is the job `aarch64`, which
+  `qemu` does not require yet.
 - The test script is `tests/run.sh`. Logs: `build/test/<case>.log` (serial console) and `build/test/<case>.qemu.log` (QEMU's
   resets and guest errors). If QEMU exits without a test result (timeout, triple fault = QEMU code 0)
   the end of both is written directly in the output, so that a failure in CI can be read without the artifacts. On
@@ -345,7 +354,7 @@ The kernel modules where system calls arrive (`syscall.rs`, `arch/x86_64/user.rs
 `arithmetic_side_effects` (DOS-229). Plain arithmetic that could overflow does not pass CI there: values
 from user space use `checked_*` and return an error, intended wrapping is written `wrapping_*`, and an
 exception is an `#[expect]` with its reason. `make kernel-lint` runs clippy on both kernels and the
-aarch64 skeleton; other clippy warnings are shown but do not fail. The remaining modules are tracked in
+aarch64 kernel; other clippy warnings are shown but do not fail. The remaining modules are tracked in
 [#640](https://github.com/PsychoTed/Toren-OS/issues/640).
 
 ## Fuzzing
@@ -939,8 +948,10 @@ The QEMU case `usb-net` boots Toren with a USB network adapter on a network insi
 address, pings the router, unplugs the adapter, plugs it in again and pings once more.
 
 `make test-driver-vm-emulated` runs the same script as the case `driver-vm-usb`: there the adapter must reach Toren through
-Linux in the driver VM. It needs a guest that is built first ([tools/driver-vm](../tools/driver-vm/README.md)), so CI does not
-run it.
+Linux in the driver VM. `make test-driver-vm-wifi` types `wifi` into the shell (`tests/driver_vm_wifi.py`): a password that is
+too short, a network that is not there, a wrong password and the right one, against an access point imitated in the guest.
+None of the passwords may be in the log. Both need a guest that is built first
+([tools/driver-vm](../tools/driver-vm/README.md)), so CI does not run them.
 
 ## Unsafe audit (K5)
 

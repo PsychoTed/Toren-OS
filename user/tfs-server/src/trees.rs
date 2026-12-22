@@ -311,7 +311,7 @@ impl<D: BlockDevice> Service<D> {
     }
 
     /// Remove an empty folder. Clients that hold it still see what it was.
-    fn remove_folder(&mut self, dir: u64, name: &[u8], obj: u64) -> Result<(), FsError> {
+    pub(super) fn remove_folder(&mut self, dir: u64, name: &[u8], obj: u64) -> Result<(), FsError> {
         let (Some(fs), vol) = (&mut self.fs, self.vol) else {
             return Err(FsError::Aborted);
         };

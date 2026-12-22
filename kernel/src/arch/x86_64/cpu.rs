@@ -87,6 +87,27 @@ pub(crate) fn user_speculation_policy() -> UserSpeculation {
     }
 }
 
+const ARCH_CAPABILITIES: u32 = 1 << 29;
+/// "Not susceptible to Rogue Data Cache Load" (Meltdown, CVE-2017-5754).
+const RDCL_NO: u64 = 1 << 0;
+
+/// Can a program on this CPU read the kernel's memory through a transient
+/// load (Meltdown)? Intel's CPUs say when they are not affected, and AMD's
+/// (and Hygon's) never were. Any other is taken to be, as in Linux.
+pub(crate) fn meltdown() -> bool {
+    let [max, ebx, ecx, edx] = cpuid(0, 0);
+    if is_amd_family_vendor(ebx, edx, ecx) {
+        return false;
+    }
+    let intel = (&ebx.to_le_bytes(), &edx.to_le_bytes(), &ecx.to_le_bytes()) == (b"Genu", b"ineI", b"ntel");
+    let enumerated = intel && max >= 7 && cpuid(7, 0)[3] & ARCH_CAPABILITIES != 0;
+    !(enumerated && rdmsr(IA32_ARCH_CAPABILITIES) & RDCL_NO != 0)
+}
+
+pub(crate) fn has_pcid() -> bool {
+    cpuid(1, 0)[2] & (1 << 17) != 0
+}
+
 /// Before a guest runs: empties the L1 data cache of whatever this CPU has worked with, where the processor
 /// lets a guest read it (L1TF, CVE-2018-3646). The same command clears the buffers that `VERW` does.
 /// The other hardware thread of the core can still fill it: SMT is not covered.
@@ -94,9 +115,7 @@ pub(crate) fn user_speculation_policy() -> UserSpeculation {
 pub(crate) fn flush_before_guest() {
     const IA32_FLUSH_CMD: u32 = 0x10b;
     const L1D_FLUSH: u32 = 1 << 28;
-    const ARCH_CAPABILITIES: u32 = 1 << 29;
-    /// Not affected, or the hypervisor below has done it.
-    const RDCL_NO: u64 = 1 << 0;
+    /// The hypervisor below has done it.
     const SKIP_L1DFL_VMENTRY: u64 = 1 << 3;
     if cpuid(0, 0)[0] < 7 {
         return;
@@ -225,7 +244,9 @@ pub fn write_cr3(v: u64) {
 }
 
 const CR0_WP: u64 = 1 << 16;
+const CR4_PGE: u64 = 1 << 7;
 const CR4_UMIP: u64 = 1 << 11;
+const CR4_PCIDE: u64 = 1 << 17;
 const CR4_SMEP: u64 = 1 << 20;
 const CR4_SMAP: u64 = 1 << 21;
 
@@ -345,13 +366,21 @@ fn supported_cr4_pins() -> u64 {
         | (u64::from(ecx & (1 << 2) != 0) * CR4_UMIP)
 }
 
-/// Enable and pin the supported host protections on the current CPU.
+/// Enable and pin the supported host protections on the current CPU. It runs
+/// on the kernel's root (CR4.PCIDE can only be set with PCID 0 in CR3).
 pub fn enable_protections() {
     let cr4 = supported_cr4_pins();
+    // With isolation no kernel page may stay in the TLB while a program runs:
+    // no global pages, also if the firmware or the bootloader had them on.
+    let paging = match (super::isolation::on(), super::isolation::pcid()) {
+        (false, _) => CR4_PGE,
+        (true, true) => CR4_PCIDE,
+        (true, false) => 0,
+    };
     // SAFETY: Boot runs pinned to this CPU and sets only supported bits.
     unsafe {
         Control::Cr0.write(Control::Cr0.read() | CR0_WP).expect("enable WP");
-        Control::Cr4.write(Control::Cr4.read() | cr4 | (1 << 7)).expect("enable PGE and CR4 protections");
+        Control::Cr4.write(Control::Cr4.read() & !CR4_PGE | cr4 | paging).expect("enable CR4 protections");
     }
     let on = PROT_NX | PROT_WP
         | u32::from(cr4 & CR4_SMEP != 0) * PROT_SMEP
