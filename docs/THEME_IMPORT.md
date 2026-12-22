@@ -30,8 +30,14 @@ The compositor's session launcher cannot supply arbitrary child grants.
 IPC already moves capabilities. TFS mints a transferable badged sender.
 Read-only access is enforced by TFS. A call carrying it needs `SEND | GRANT`
 on the destination endpoint. The GUI endpoint goes to the compositor and
-the settings endpoints are send-only and reject attachments. There is no
-worker or matching endpoint today.
+the settings endpoints are send-only and reject attachments.
+
+The worker is `user/theme-importer`, but nothing starts it yet. It accepts
+exactly four capabilities: `theme-import` (receive), `settings-import` (send),
+`spawner` (send) and `image-theme-reader` (read, map), with the image's length as
+`theme-reader=<bytes>`. An app calls it through
+`toren_settings::import::Importer`, which returns a fixed outcome and the
+theme's ID.
 
 [GUI-169 #670](https://github.com/PsychoTed/Toren-OS/issues/670) tracks session
 startup wiring. Give only the designated window the worker sender. Give the

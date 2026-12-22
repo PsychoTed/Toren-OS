@@ -9,6 +9,8 @@ publish = false
 libtoren = { path = "../libtoren" }
 toren-settings = { path = "../toren-settings" }
 theme-reader = { path = "../theme-reader", optional = true }
+theme-importer = { path = "../theme-importer", optional = true }
+toren-fs = { path = "../toren-fs", optional = true }
 
 [features]
-test-theme-reader = ["dep:theme-reader"]
+test-theme-reader = ["dep:theme-reader", "dep:theme-importer", "dep:toren-fs"]

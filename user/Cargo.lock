@@ -1159,7 +1159,9 @@ name = "shell"
 version = "0.1.0"
 dependencies = [
  "libtoren",
+ "theme-importer",
  "theme-reader",
+ "toren-fs",
  "toren-settings",
 ]
 
@@ -1315,6 +1317,16 @@ dependencies = [
  "linked_list_allocator",
  "tfs",
  "zeroize",
+]
+
+[[package]]
+name = "theme-importer"
+version = "0.1.0"
+dependencies = [
+ "libtoren",
+ "theme-reader",
+ "toren-fs",
+ "toren-settings",
 ]
 
 [[package]]
