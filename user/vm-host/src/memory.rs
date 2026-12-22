@@ -5,6 +5,7 @@
 /// everything: read each value once, then check it.
 pub trait Memory {
     fn size(&self) -> u64;
+    fn read(&self, address: u64, data: &mut [u8]) -> bool;
     fn write(&mut self, address: u64, data: &[u8]) -> bool;
 }
 
@@ -25,6 +26,11 @@ pub(crate) mod tests {
     impl Memory for Ram {
         fn size(&self) -> u64 {
             self.0.len() as u64
+        }
+        fn read(&self, address: u64, data: &mut [u8]) -> bool {
+            self.range(address, data.len())
+                .map(|range| data.copy_from_slice(&self.0[range]))
+                .is_some()
         }
         fn write(&mut self, address: u64, data: &[u8]) -> bool {
             self.range(address, data.len())

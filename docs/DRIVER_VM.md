@@ -2,9 +2,9 @@
 
 The main route to hardware support, network cards first: a small Linux guest that is on the ISO with its
 drivers and firmware, owns the devices it is given and offers them to Toren. Decided in
-[ADR-0022](adr/0022-driver-strategy.md); this file is the work plan. **Toren cannot start Linux yet.** What
-exists is the test guest of [ADR-0021](adr/0021-hypervisor-prototype.md) and a Linux guest that works in plain QEMU
-(`tools/driver-vm`): there Toren's own network code gets an address and ping answers through it.
+[ADR-0022](adr/0022-driver-strategy.md); this file is the work plan. **Linux boots in Toren,
+but brings no network yet.** The same guest works in plain QEMU (`tools/driver-vm`): there Toren's own network code gets
+an address and ping answers through it.
 
 ## What exists and what is missing
 
@@ -14,7 +14,6 @@ A Linux guest needs these things that Toren does not have:
 
 | Missing | Where | Today |
 |---|---|---|
-| A virtual network card | user mode | `user/vm-host` loads Linux and gives it a serial port and an I/O APIC, nothing more |
 | A guest image | `tools/driver-vm` | Kernel, init program and Wi-Fi login build and run in QEMU. No firmware yet |
 | Handing over a USB device | `xhci-driver`, VMM | The guest's side works (`try-usb.sh`), nothing in Toren |
 | IOMMU: DMA and interrupt remapping, function reset | kernel | Tables are found (DMAR, IVRS), nothing is enforced |
@@ -38,16 +37,20 @@ Each step ends with something that runs in a test. K = needs the kernel, U = use
    kernel handles only what must be fast or privileged; other exits go to the VMM.
 4. **U: the VMM** (`user/vm-host`): loads the Linux kernel and its initial RAM disk and imitates the few devices
    listed under "What the guest needs". **Done in QEMU:** Linux 7.0 boots to our program, which prints its first
-   line (`make test-driver-vm-emulated`; `make test-driver-vm` on a machine with KVM). Not tried on Intel yet.
+   line (`make test-driver-vm-emulated`; `make test-driver-vm` on a machine with KVM). On an Intel i5-3230M
+   (Toren in KVM) it took about 11 seconds, 5 of 5 times. Why so long is not measured; Toren was itself in a virtual
+   machine there.
 5. **U: a virtual network card** between the guest and `net-service`, by the same link interface as every other
-   driver ([NETWORK.md](NETWORK.md)).
+   driver ([NETWORK.md](NETWORK.md)). **Written:** Linux's driver starts the card, and `vm-host` offers it to
+   `net-service` when the guest reports a real one. No frame has passed yet, because the guest has no real card before
+   step 6.
 6. **U: USB forwarding.** `xhci-driver` passes the transfers of one chosen device to the guest. First Wi-Fi:
    the Surface Pro 2.
 7. **U: choosing a Wi-Fi network** in Settings and at first start.
 8. **K: IOMMU** (Intel VT-d, then AMD-Vi): DMA and interrupt remapping, device groups, function reset. Then
    PCIe Wi-Fi and wired cards go to the guest.
 
-What is left of the risk: Linux on real processors, and the speed of USB forwarding.
+What is left of the risk: Toren with Linux directly on real processors, and the speed of USB forwarding.
 
 ## Which machines it covers
 
