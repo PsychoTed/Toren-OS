@@ -338,6 +338,15 @@ pub trait Host {
 
     /// Map zeroed pages at exactly `addr`, where nothing is mapped. Page-aligned.
     fn map(&mut self, addr: u64, len: u64, prot: Protection) -> Result<(), HostError>;
+    /// Map a part of a program file that is code: pages that can be read and executed, with `code` at `at`
+    /// and zeroes around it, at `addr` where nothing is mapped. This is all that loading a program asks for
+    /// as executable, so a host may refuse to make other memory executable (`NotSupported`).
+    fn map_code(&mut self, addr: u64, len: u64, at: u64, code: &[u8]) -> Result<(), HostError> {
+        debug_assert!(at >= addr);
+        self.map(addr, len, Protection::ReadWrite)?;
+        self.write_memory(at, code)?;
+        self.protect(addr, len, Protection::ReadExecute)
+    }
     /// Remove mapped pages. The whole range is mapped.
     fn unmap(&mut self, addr: u64, len: u64) -> Result<(), HostError>;
     /// Change the access of mapped pages. The whole range is mapped.
@@ -381,8 +390,7 @@ pub trait Host {
 pub mod testing {
     use super::*;
     use crate::memory::PAGE;
-    use crate::pipes::PipeTable;
-    use crate::tree::Tree;
+    use crate::ram::{PipeTable, Tree};
     use crate::{Outcome, Process};
     use std::collections::BTreeMap;
 

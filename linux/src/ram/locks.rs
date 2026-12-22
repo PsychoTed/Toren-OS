@@ -2,8 +2,9 @@
 
 //! Who has locked which files.
 
-use std::collections::BTreeMap;
-use toren_linux::{Lock, LockOwner, Node};
+use crate::{Lock, LockOwner, Node};
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 
 #[derive(Clone, Default)]
 pub struct LockTable {
@@ -60,7 +61,7 @@ impl LockTable {
         let Some(held) = self.files.get_mut(&file) else {
             return;
         };
-        for (holder, lock) in std::mem::take(held) {
+        for (holder, lock) in core::mem::take(held) {
             if !same((holder, lock.owner), (pid, owner)) {
                 held.push((holder, lock));
                 continue;

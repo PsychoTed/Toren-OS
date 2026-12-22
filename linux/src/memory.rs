@@ -292,9 +292,33 @@ impl AddressSpace {
         self.add(host, range, prot)
     }
 
+    /// Map a code segment of a program file at `addr`, where nothing is mapped yet.
+    pub fn map_code(
+        &mut self,
+        host: &mut impl Host,
+        addr: u64,
+        len: u64,
+        at: u64,
+        code: &[u8],
+    ) -> Result<(), Errno> {
+        let range = self.range(addr, len).ok_or(Errno::ENOMEM)?;
+        if !self.is_free(&range) {
+            return Err(Errno::EEXIST);
+        }
+        host.map_code(addr, range.end.saturating_sub(addr), at, code)?;
+        self.insert(range, Protection::ReadExecute);
+        Ok(())
+    }
+
     /// Map a range that is known to be free.
     fn add(&mut self, host: &mut impl Host, range: Range, prot: Protection) -> Result<u64, Errno> {
         host.map(range.start, range.end.saturating_sub(range.start), prot)?;
+        let start = range.start;
+        self.insert(range, prot);
+        Ok(start)
+    }
+
+    fn insert(&mut self, range: Range, prot: Protection) {
         self.areas.insert(
             range.start,
             Area {
@@ -303,7 +327,6 @@ impl AddressSpace {
             },
         );
         self.join(&range);
-        Ok(range.start)
     }
 
     fn remove(&mut self, host: &mut impl Host, range: &Range) -> Result<(), Errno> {

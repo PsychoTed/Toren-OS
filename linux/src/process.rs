@@ -197,11 +197,18 @@ fn place(
     let at = |addr: u64| base.checked_add(addr).ok_or(LoadError::NoSpace);
     for s in &image.segments {
         let (start, len) = (at(s.start)?, s.end.saturating_sub(s.start));
+        // The range was checked when the file was parsed.
+        let data = file.get(s.file.clone()).unwrap_or_default();
+        if s.prot == Protection::ReadExecute {
+            memory
+                .map_code(host, start, len, at(s.data_at)?, data)
+                .map_err(map_error)?;
+            continue;
+        }
         memory
             .map(host, Place::Free(start), len, Protection::ReadWrite)
             .map_err(map_error)?;
-        // The range was checked when the file was parsed.
-        host.write_memory(at(s.data_at)?, file.get(s.file.clone()).unwrap_or_default())?;
+        host.write_memory(at(s.data_at)?, data)?;
         memory
             .protect(host, start, len, s.prot)
             .map_err(map_error)?;

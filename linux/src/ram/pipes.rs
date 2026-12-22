@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Pipes in memory, for the test hosts.
+//! Pipes in memory.
 
-use std::collections::{BTreeMap, VecDeque};
-use toren_linux::{End, HostError, Pipe, PipeState, Pipes, Source};
+use crate::{End, HostError, Pipe, PipeState, Pipes, Source};
+use alloc::collections::{BTreeMap, VecDeque};
 
 const CAPACITY: usize = 65536;
 /// Writes of up to this many bytes are not split.

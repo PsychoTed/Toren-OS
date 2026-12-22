@@ -15,8 +15,6 @@
 #![cfg_attr(not(test), deny(clippy::arithmetic_side_effects))]
 
 extern crate alloc;
-#[cfg(test)]
-extern crate self as toren_linux;
 
 mod calls;
 mod elf;
@@ -26,24 +24,16 @@ mod files;
 mod fork;
 mod host;
 mod layout;
-#[cfg(test)]
-#[path = "../tests/host/lock_table.rs"]
-mod lock_table;
 mod locks;
 mod memory;
 mod paths;
-#[cfg(test)]
-#[path = "../tests/host/pipes.rs"]
-mod pipes;
 mod process;
+pub mod ram;
 mod signal_calls;
 mod signal_frame;
 mod signals;
 mod stack;
 mod threads;
-#[cfg(test)]
-#[path = "../tests/host/tree.rs"]
-mod tree;
 
 pub use elf::{ElfError, Image, Segment};
 pub use errno::Errno;

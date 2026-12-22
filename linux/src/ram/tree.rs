@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Files in memory, for the test hosts (also the one in `src/host.rs`). It panics when the library
-//! breaks the contract of [`Files`].
+//! Files in memory. It panics when the library breaks the contract of [`Files`].
 
-use super::lock_table::LockTable;
-use std::collections::BTreeMap;
-use std::time::UNIX_EPOCH;
-use toren_linux::{
-    Entry, Files, HostError, Kind, Lock, LockOwner, Metadata, Node, OpenFile, OpenState,
-};
+use super::LockTable;
+use crate::{Entry, Files, HostError, Kind, Lock, LockOwner, Metadata, Node, OpenFile, OpenState};
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 const ROOT: Node = 1;
 const SPACE: u64 = 1 << 30;
@@ -31,27 +30,31 @@ pub struct Tree {
     opens: BTreeMap<OpenFile, (OpenState, u32)>,
     next_open: OpenFile,
     pub locks: LockTable,
+    clock: fn() -> u64,
 }
 
-fn now() -> u64 {
-    UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos() as u64
-}
-
+#[cfg(test)]
 impl Default for Tree {
     fn default() -> Self {
+        Tree::new(|| 0)
+    }
+}
+
+impl Tree {
+    /// Only an empty root. `clock` gives the time for changes, in nanoseconds since 1970.
+    pub fn new(clock: fn() -> u64) -> Tree {
         let mut tree = Tree {
             items: BTreeMap::new(),
             next: ROOT,
             opens: BTreeMap::new(),
             next_open: 1,
             locks: LockTable::default(),
+            clock,
         };
         tree.add(Kind::Folder, 0o755, Vec::new());
         tree
     }
-}
 
-impl Tree {
     fn add(&mut self, kind: Kind, permissions: u16, data: Vec<u8>) -> Node {
         let node = self.next;
         self.next += 1;
@@ -62,7 +65,7 @@ impl Tree {
             size,
             permissions,
             links,
-            modified: now(),
+            modified: (self.clock)(),
         };
         self.items.insert(
             node,
@@ -88,13 +91,14 @@ impl Tree {
 
     fn insert(&mut self, folder: Node, name: &[u8], node: Node) {
         assert!(!name.is_empty() && name != b"." && name != b".." && !name.contains(&b'/'));
+        let now = (self.clock)();
         let folder = self.of_kind(folder, Kind::Folder);
         assert_eq!(
             folder.entries.insert(name.into(), node),
             None,
             "the name is taken"
         );
-        folder.metadata.modified = now();
+        folder.metadata.modified = now;
     }
 
     fn check_alive(&mut self, folder: Node) -> Result<(), HostError> {
@@ -113,7 +117,6 @@ impl Tree {
     }
 
     /// Create every folder on an absolute path that is missing. Returns the last.
-    #[allow(dead_code, reason = "only for programs.rs")]
     pub fn create_folders(&mut self, path: &str) -> Node {
         path.split('/')
             .filter(|n| !n.is_empty())
@@ -125,7 +128,6 @@ impl Tree {
     }
 
     /// Everything below a folder: path, kind and permissions, contents.
-    #[allow(dead_code, reason = "only for programs.rs")]
     pub fn contents(
         &mut self,
         folder: Node,
@@ -144,7 +146,6 @@ impl Tree {
         }
     }
 
-    #[allow(dead_code, reason = "only for the test in file_calls.rs")]
     pub fn opens_are_empty(&self) -> bool {
         self.opens.is_empty()
     }
@@ -154,7 +155,6 @@ impl Tree {
     }
 
     /// Nodes that a program still holds.
-    #[allow(dead_code, reason = "only for programs.rs")]
     pub fn held(&self) -> u32 {
         self.items.values().map(|item| item.held).sum()
     }
@@ -207,9 +207,10 @@ impl Files for Tree {
         if end > self.of_kind(file, Kind::File).metadata.size {
             self.set_size(file, end)?;
         }
+        let now = (self.clock)();
         let item = self.item(file);
         item.data[offset as usize..end as usize].copy_from_slice(data);
-        item.metadata.modified = now();
+        item.metadata.modified = now;
         Ok(data.len())
     }
 
@@ -217,10 +218,11 @@ impl Files for Tree {
         if size > MAX_FILE {
             return Err(HostError::TooLarge);
         }
+        let now = (self.clock)();
         let item = self.of_kind(file, Kind::File);
         item.data.resize(size as usize, 0);
         item.metadata.size = size;
-        item.metadata.modified = now();
+        item.metadata.modified = now;
         Ok(())
     }
 
@@ -273,9 +275,10 @@ impl Files for Tree {
         } else {
             item.metadata.links - 1
         };
+        let now = (self.clock)();
         let parent = self.item(folder);
         parent.entries.remove(name);
-        parent.metadata.modified = now();
+        parent.metadata.modified = now;
         self.drop_unused(node);
         Ok(())
     }
