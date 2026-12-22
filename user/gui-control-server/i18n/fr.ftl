@@ -45,6 +45,10 @@ menu-power-restart-question = Redémarrer ?
 menu-power-cancel = Annuler
 menu-power-confirm = Confirmer
 
+# Secure attention view (Ctrl+Alt+Del): the letter in brackets is the key.
+trusted-reset-appearance = Rétablir le style (T)
+trusted-back = Retour au bureau (Esc)
+
 menu-not-installed = Pas encore installé
 
 # Full-screen indicator (ADR-0024, ADR-0033 section 8).

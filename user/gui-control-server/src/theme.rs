@@ -21,6 +21,7 @@ use crate::{connections::THEME_READY, i18n};
 
 const STACK: u64 = 0x2302_1000;
 const STACK_BYTES: u64 = 16 * 1024;
+const RESET_STACK: u64 = STACK + STACK_BYTES + 0x1000;
 static PINS: toren_settings::PinCache = toren_settings::PinCache::initial();
 
 pub fn dock_pins() -> toren_settings::Pins {
@@ -34,6 +35,8 @@ pub fn menu_delay_ns() -> u64 {
 }
 
 const CALL_NS: u64 = 500_000_000;
+/// A reset writes the user's settings file.
+const RESET_NS: u64 = 9_000_000_000;
 
 // Only the compositor publishes ACTIVE. Readers of a single frame never
 // mix a new text palette with a previous tint or contrast decision.
@@ -44,6 +47,8 @@ pub fn begin_frame() {
 static SELECTED: ThemeCache = ThemeCache::empty();
 static NOTIFY: AtomicU32 = AtomicU32::new(0);
 static REVISION: AtomicU64 = AtomicU64::new(0);
+/// Wakes the reset thread; 0 until it runs.
+static RESET: AtomicU32 = AtomicU32::new(0);
 static LANGUAGE_CHANGED: AtomicBool = AtomicBool::new(false);
 
 pub fn style() -> toren_settings::Style {
@@ -78,25 +83,77 @@ pub fn start(settings: Option<Handle>, completion: Notification) {
     );
     begin_frame();
     NOTIFY.store(completion.0.raw(), Ordering::Release);
-    let arg = u64::from(handle.raw());
-    // SAFETY: Reserved disjoint stack with unmapped guard pages around it,
-    // used only by the theme watcher. The trampoline follows the native
-    // entry convention.
+    // SAFETY: the two entry points below, each with its own stack range.
     unsafe {
-        if libtoren::mem_map(libtoren::window(STACK), STACK_BYTES, 1).is_err() {
-            return;
-        }
-        if libtoren::thread_create(
-            theme_watch_entry as *const () as u64,
-            libtoren::window(STACK) + STACK_BYTES,
-            arg,
-        )
-        .is_err()
-        {
-            let _ = libtoren::mem_unmap(libtoren::window(STACK), STACK_BYTES);
+        if !spawn(STACK, theme_watch_entry, handle) {
             let _ = libtoren::debug_write("gui-theme: live theme changes disabled\n");
         }
+        if let Ok(wake) = Notification::create()
+            && {
+                RESET.store(wake.handle().raw(), Ordering::Release);
+                spawn(RESET_STACK, theme_reset_entry, handle)
+            }
+        {
+            // The thread waits on it as long as the desktop runs.
+            core::mem::forget(wake);
+        } else {
+            RESET.store(0, Ordering::Release);
+            let _ = libtoren::debug_write("gui-theme: reset disabled\n");
+        }
     }
+}
+
+/// Start a thread at `entry` with `handle` as its argument.
+///
+/// # Safety
+/// `stack` is a range with unmapped guard pages around it that only this
+/// thread uses, and `entry` follows the native entry convention.
+unsafe fn spawn(stack: u64, entry: unsafe extern "C" fn(), handle: Handle) -> bool {
+    // SAFETY: the caller's promise.
+    unsafe {
+        if libtoren::mem_map(libtoren::window(stack), STACK_BYTES, 1).is_err() {
+            return false;
+        }
+        let started = libtoren::thread_create(
+            entry as *const () as u64,
+            libtoren::window(stack) + STACK_BYTES,
+            u64::from(handle.raw()),
+        )
+        .is_ok();
+        if !started {
+            let _ = libtoren::mem_unmap(libtoren::window(stack), STACK_BYTES);
+        }
+        started
+    }
+}
+
+/// Go back to the built-in look (ADR-0043): the base theme and every style
+/// key. Saved theme files stay. Returns at once; the change arrives like any
+/// other theme change.
+pub fn reset() {
+    if let Ok(wake) = Handle::from_raw(RESET.load(Ordering::Acquire)) {
+        let _ = Notification(wake).signal(1);
+    }
+}
+
+extern "C" fn reset_main(arg: u64) -> ! {
+    if let (Ok(handle), Ok(wake)) = (
+        Handle::from_raw(arg as u32),
+        Handle::from_raw(RESET.load(Ordering::Acquire)),
+    ) {
+        while Notification(wake).wait(Deadline::Never).is_ok() {
+            let Ok(now) = clock_get() else { break };
+            let done = Client(Endpoint(handle))
+                .reset_theme(Deadline::At(now.saturating_add(RESET_NS)))
+                .is_ok();
+            let _ = libtoren::debug_write(if done {
+                "gui-theme: reset to the built-in look\n"
+            } else {
+                "gui-theme: reset failed\n"
+            });
+        }
+    }
+    libtoren::thread_exit()
 }
 
 /// The scale to lay the desktop out at (`display.scale`, ADR-0033 section
@@ -185,8 +242,17 @@ core::arch::global_asm!(
     main = sym watch_main,
 );
 
+core::arch::global_asm!(
+    ".global theme_reset_entry",
+    "theme_reset_entry:",
+    "call {main}",
+    "ud2",
+    main = sym reset_main,
+);
+
 unsafe extern "C" {
     fn theme_watch_entry();
+    fn theme_reset_entry();
 }
 
 extern "C" fn watch_main(arg: u64) -> ! {

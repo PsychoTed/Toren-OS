@@ -132,6 +132,9 @@ blend of the text and dim text roles for readable labels on raised menus. Truste
 decorations, secure attention and the close prompt keep their fixed colours in every theme.
 Trusted window bodies also keep a fixed background while waiting for a frame and along scaling seams.
 
+If a theme leaves the desktop hard to use, press **Ctrl+Alt+Del** (or Super+Esc) and then **T**, or
+click **Reset appearance**. It does the same as `theme reset`, on a screen no theme can change.
+
 ## Save, check and apply a theme
 
 Use the serial shell or the GUI terminal. For example, save your current
