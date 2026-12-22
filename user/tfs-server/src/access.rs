@@ -12,9 +12,10 @@
 //!
 //! The protocol is stateless and a call carries no sender identity, so the endpoint a request
 //! arrived on is what decides. Paths are compared after lexical normalization (`.`, `..` and
-//! repeated or trailing `/` removed). TFS has no symbolic links, the protocol offers no hard
-//! links, and a directory has exactly one parent, so a path that resolves at all names the same
-//! object as its normalized form; one that does not resolve fails in TFS anyway.
+//! repeated or trailing `/` removed). TFS never follows a symbolic link (a path through one does
+//! not resolve, also with `..` after it), the protocol offers no hard links, and a directory has
+//! exactly one parent, so a path that resolves at all names the same object as its normalized
+//! form; one that does not resolve fails in TFS anyway.
 
 use crate::protocol::{DISKS, ERR_DENIED, LIST, MKDIR, READ, REMOVE};
 #[cfg(test)]

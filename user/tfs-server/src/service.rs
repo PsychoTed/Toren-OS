@@ -716,6 +716,11 @@ mod tests {
             call(&mut s, READ, &with_u64(0, b"/up/target")),
             failure(ERR_NOT_A_DIRECTORY)
         );
+        // `access.rs` relies on this: the path would be `/target` without the link.
+        assert_eq!(
+            call(&mut s, READ, &with_u64(0, b"/up/../target")),
+            failure(ERR_NOT_A_DIRECTORY)
+        );
         let rename = rename_payload(b"/link", b"/moved");
         assert_eq!(call(&mut s, RENAME, &rename), (RENAME, Vec::new()));
         let (_, r) = call(&mut s, LIST, &[0, 0, 0, 0, b'/']);
