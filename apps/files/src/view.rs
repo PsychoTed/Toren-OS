@@ -2,8 +2,8 @@
 //! The window: the bar with the path, the commands, the places beside the
 //! folder, and the line that answers the user.
 
-use crate::files::{Access, Ask, Files, Msg, PLACES, leaf};
-use crate::format::{self, Column};
+use crate::files::{Access, Ask, FOLDER, Files, Msg, PLACES, Shown};
+use crate::format::{self, Column, leaf, parent};
 use crate::icons::{Icon, icon};
 use crate::ids;
 use alloc::vec;
@@ -16,7 +16,7 @@ use toren_gui::app::{
 const SIDEBAR: u32 = 176;
 const ROW: u32 = 28;
 const MODIFIED: u32 = 150;
-const KIND: u32 = 120;
+const KIND: u32 = 130;
 const SIZE: u32 = 90;
 /// Folders of the path that have a button; the ones above are behind Up.
 const CRUMBS: usize = 4;
@@ -66,7 +66,7 @@ fn bar(files: &Files) -> Element<'_, Msg> {
         tool(
             ids::BACK,
             Icon::Back,
-            open && (files.network || !files.back.is_empty()),
+            open && (files.shown != FOLDER || !files.back.is_empty()),
             Msg::Back,
         ),
         tool(
@@ -78,14 +78,14 @@ fn bar(files: &Files) -> Element<'_, Msg> {
         tool(
             ids::UP,
             Icon::Up,
-            open && !files.network && !files.folder.is_empty(),
+            open && files.shown == FOLDER && !files.folder.is_empty(),
             Msg::Up,
         ),
         tool(ids::REFRESH, Icon::Refresh, open, Msg::Refresh),
     ];
     // The path, one button per folder.
     let mut crumbs = vec![(Text::id(ids::PLACE_HOME), 4, Vec::new())];
-    if files.network {
+    if files.shown != FOLDER {
         crumbs = Vec::new();
     } else if !files.folder.is_empty() {
         let cuts = (0..files.folder.len()).filter(|&i| files.folder[i] == b'/');
@@ -115,28 +115,44 @@ fn bar(files: &Files) -> Element<'_, Msg> {
 }
 
 fn commands(files: &Files) -> Element<'_, Msg> {
+    if files.shown == Shown::Trash {
+        let ready = files.trash_ready();
+        let chosen = files.chosen_thrown().is_some();
+        return command_row(&[
+            (ids::RESTORE, ready && chosen, Msg::Restore),
+            (ids::REMOVE_FOR_GOOD, ready && chosen, Msg::RemoveForGood),
+            (
+                ids::EMPTY_TRASH,
+                ready && !files.thrown.is_empty(),
+                Msg::Empty,
+            ),
+        ]);
+    }
     let ready = files.ready();
     let chosen = files.chosen().is_some();
-    row([
+    command_row(&[
         (ids::NEW_FOLDER, ready, Msg::NewFolder),
         (ids::RENAME, ready && chosen, Msg::Rename),
         (ids::CUT, ready && chosen, Msg::Cut),
         (ids::COPY, files.job.is_none() && chosen, Msg::Copy),
         (ids::PASTE, ready && files.clip.is_some(), Msg::Paste),
         (ids::REMOVE, ready && chosen, Msg::Remove),
-    ]
-    .into_iter()
-    .map(|(name, on, message)| enabled(button(Text::id(name)).truncate(), on, message))
-    .collect())
-    .spacing(4)
+    ])
+}
+
+fn command_row<'a>(commands: &[(MsgId, bool, Msg)]) -> Element<'a, Msg> {
+    let button = |(name, on, message): &(MsgId, bool, Msg)| {
+        enabled(button(Text::id(*name)).truncate(), *on, message.clone())
+    };
+    row(commands.iter().map(button).collect()).spacing(4)
 }
 
 fn sidebar(files: &Files) -> Element<'_, Msg> {
     list(PLACES.len(), |index| {
         let place = &PLACES[index];
-        let role = match place.folder {
-            Some(_) => Role::Accent,
-            None => Role::TextDim,
+        let (role, text) = match place.shows {
+            Shown::Network => (Role::TextDim, Role::TextDim),
+            _ => (Role::Accent, Role::Text),
         };
         row(vec![
             Element::from(icon(place.icon, role))
@@ -144,11 +160,7 @@ fn sidebar(files: &Files) -> Element<'_, Msg> {
                 .length(Length::Fixed(28)),
             label(Text::id(place.label))
                 .align(Align::Start)
-                .color(if place.folder.is_some() {
-                    Role::Text
-                } else {
-                    Role::TextDim
-                })
+                .color(text)
                 .truncate(),
         ])
         .spacing(4)
@@ -175,10 +187,13 @@ fn message<'a>(text: MsgId, help: Option<MsgId>) -> Element<'a, Msg> {
     column(items).spacing(8)
 }
 
+/// The list with its headings: the open folder, or the trash.
 fn folder(files: &Files) -> Element<'_, Msg> {
-    if files.network {
+    if files.shown == Shown::Network {
         return message(ids::NETWORK_LATER, Some(ids::NETWORK_LATER_HELP));
     }
+    let trash = files.shown == Shown::Trash;
+    let (order, descending) = files.order();
     let heading = |name: MsgId, sorts: Column, width: Option<u32>| {
         let mut items = vec![
             button(Text::id(name))
@@ -187,8 +202,8 @@ fn folder(files: &Files) -> Element<'_, Msg> {
                 .truncate()
                 .on_press(Msg::Sort(sorts)),
         ];
-        if files.column == sorts {
-            let (mark, text) = match files.descending {
+        if order == sorts {
+            let (mark, text) = match descending {
                 false => (Icon::Ascending, ids::ASCENDING),
                 true => (Icon::Descending, ids::DESCENDING),
             };
@@ -212,13 +227,36 @@ fn folder(files: &Files) -> Element<'_, Msg> {
     };
     let headings = row(vec![
         heading(ids::NAME, Column::Name, None),
-        heading(ids::MODIFIED, Column::Modified, Some(MODIFIED)),
-        heading(ids::KIND, Column::Kind, Some(KIND)),
+        heading(
+            if trash { ids::REMOVED } else { ids::MODIFIED },
+            Column::Modified,
+            Some(MODIFIED),
+        ),
+        heading(
+            if trash { ids::WAS_IN } else { ids::KIND },
+            Column::Kind,
+            Some(KIND),
+        ),
         heading(ids::SIZE, Column::Size, Some(SIZE + SCROLL_BAR)),
     ])
     .spacing(4);
-    let entries = list(files.entries.len(), |index| {
-        let entry = &files.entries[index];
+    let count = if trash {
+        files.thrown.len()
+    } else {
+        files.entries.len()
+    };
+    let entries = list(count, move |index| {
+        let (entry, kind) = if trash {
+            let thrown = &files.thrown[index];
+            let was_in = match parent(&thrown.from) {
+                b"" => Text::id(ids::PLACE_HOME),
+                folder => Text::data(format::name(folder)),
+            };
+            (&thrown.entry, was_in)
+        } else {
+            let entry = &files.entries[index];
+            (entry, format::kind(entry))
+        };
         let folder = entry.kind == EntryKind::Folder;
         let cell = |text: Text, width: u32, align: Align| {
             label(text)
@@ -246,13 +284,17 @@ fn folder(files: &Files) -> Element<'_, Msg> {
                 MODIFIED,
                 Align::Start,
             ),
-            cell(format::kind(entry), KIND, Align::Start),
+            cell(kind, KIND, Align::Start),
             cell(size, SIZE, Align::End),
         ])
         .spacing(4)
     })
     .row_height(ROW)
-    .name(Text::id(ids::CONTENTS))
+    .name(Text::id(if trash {
+        ids::TRASH_CONTENTS
+    } else {
+        ids::CONTENTS
+    }))
     .selected(files.selected)
     .on_select(Msg::Select)
     .on_activate(Msg::Open);
@@ -315,7 +357,14 @@ fn answer(files: &Files) -> Element<'_, Msg> {
                 _ => ids::REMOVE_FILE,
             };
             let text = Text::id(id).with("name", format::name(name));
-            question(line(text, Role::Warning), ids::REMOVE, true)
+            question(line(text, Role::Warning), ids::REMOVE_FOR_GOOD, true)
+        }
+        (Some(Ask::Purge { name, ids: purged }), ..) => {
+            let text = match name {
+                Some(name) => Text::id(ids::REMOVE_FILE).with("name", format::name(name)),
+                None => Text::id(ids::EMPTY_QUESTION).with("n", purged.len() as i64),
+            };
+            question(line(text, Role::Warning), ids::REMOVE_FOR_GOOD, true)
         }
         (None, Some(job), _) => row(vec![
             line(
@@ -330,8 +379,15 @@ fn answer(files: &Files) -> Element<'_, Msg> {
         (None, None, Some((text, error))) => {
             line(text.clone(), if *error { Role::Error } else { Role::Text })
         }
-        (None, None, None) if files.access == Access::Open && !files.network => {
-            let text = match files.entries.len() {
+        (None, None, None) if files.access == Access::Open && files.shown != Shown::Network => {
+            let trash = files.shown == Shown::Trash;
+            let count = if trash {
+                files.thrown.len()
+            } else {
+                files.entries.len()
+            };
+            let text = match count {
+                0 if trash => Text::id(ids::TRASH_IS_EMPTY),
                 0 => Text::id(ids::EMPTY),
                 count => Text::id(ids::ITEMS).with("n", count as i64),
             };

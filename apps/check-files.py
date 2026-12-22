@@ -12,8 +12,11 @@ USER_FEATURES=gui-control-server/test-menu-trace` (tools/app-ci.py runs it).
 3. A double click opens a folder in place, and Backspace goes back up.
 4. A new folder, a copy, a new name and a move, with the keyboard; the shell
    sees the result.
-5. Delete asks, and then removes a folder with everything in it.
-6. A place that did not exist is made when it is clicked.
+5. Shift+Delete asks, and then removes a folder with everything in it.
+6. Delete moves a folder to the trash, out of the home;
+   Restore puts it back with its contents, and Empty takes it for
+   good.
+7. A place that did not exist is made when it is clicked.
 
 Usage: check-files.py ISO [--screenshot PNG]
 """
@@ -27,6 +30,8 @@ import time
 from toren_qemu import Toren
 
 TEXT = "the same bytes"
+# Rows in the sidebar, which come before the open folder's in the tree.
+PLACES = 8
 
 
 def command(toren, line):
@@ -42,14 +47,14 @@ def command(toren, line):
 
 
 def rows(nodes):
-    """The names in the open folder: every row but the sidebar's seven."""
+    """The names in the open folder: every row but the sidebar's."""
     names = [n.name for n in nodes if n.role == "ListItem"]
-    return names[7:]
+    return names[PLACES:]
 
 
 def row(toren, name):
     """The row of the entry `name`."""
-    found = [n for n in toren.tree() if n.role == "ListItem"][7:]
+    found = [n for n in toren.tree() if n.role == "ListItem"][PLACES:]
     return next(n for n in found if n.name.startswith(name))
 
 
@@ -59,6 +64,11 @@ def wait_rows(toren, *names):
         shown = rows(nodes)
         return len(shown) == len(names) and all(s.startswith(n) for s, n in zip(shown, names))
     toren.wait(same)
+
+
+def place(toren, name):
+    """Click a place in the sidebar."""
+    toren.click(next(n for n in toren.tree() if n.role == "ListItem" and n.name == name))
 
 
 def type_name(toren, text):
@@ -129,18 +139,50 @@ def main():
         toren.key("backspace")
         wait_rows(toren, "abc", "Documents", "notes.txt")
         toren.key("down")
-        toren.key("delete")
+        toren.key("shift", "delete")
         toren.wait(lambda nodes: any("everything in it" in n.name for n in nodes))
         toren.click(toren.find("Button", "Cancel"))
-        toren.key("delete")
+        # Or the next wait sees this question's tree, not the new one's.
+        toren.wait_for("Status", "3 items")
+        toren.key("shift", "delete")
         toren.wait(lambda nodes: any("everything in it" in n.name for n in nodes))
-        toren.click([n for n in toren.tree() if (n.role, n.name) == ("Button", "Delete")][-1])
+        toren.click(toren.find("Button", "Delete for good"))
         wait_rows(toren, "abc", "notes.txt")
         if TEXT in command(toren, "cat /user/Documents/old/a.txt"):
             raise AssertionError("the folder's file is still there")
-        print("Files: Delete asks, and takes everything in the folder")
+        print("Files: Shift+Delete asks, and takes everything in the folder")
 
-        toren.click(next(n for n in toren.tree() if n.role == "ListItem" and n.name == "Pictures"))
+        toren.click(row(toren, "abc"))
+        toren.key("delete")
+        wait_rows(toren, "notes.txt")
+        if TEXT in command(toren, "cat /user/abc/b.txt"):
+            raise AssertionError("the removed file is still there")
+        place(toren, "Trash")
+        wait_rows(toren, "abc")
+        if args.screenshot:
+            toren.click(row(toren, "abc"))
+            screenshot(toren, args.screenshot.replace(".png", "-trash.png"))
+        toren.click(row(toren, "abc"))
+        toren.click(toren.find("Button", "Restore"))
+        toren.wait_for("Status", "“abc” is back in Home.")
+        if TEXT not in command(toren, "cat /user/abc/b.txt"):
+            raise AssertionError("the restored folder lost its file")
+        place(toren, "Home")
+        wait_rows(toren, "abc", "notes.txt")
+        for name in ("abc", "notes.txt"):
+            toren.click(row(toren, name))
+            toren.click(toren.find("Button", "Delete"))
+            toren.wait_for("Status", f"“{name}” is in the Trash.")
+        place(toren, "Trash")
+        wait_rows(toren, "abc", "notes.txt")
+        toren.click(toren.find("Button", "Empty the Trash"))
+        toren.wait_for("Status", "Delete all 2 things in the Trash for good?")
+        # The last one: the command above the list has the same name.
+        toren.click([n for n in toren.tree() if n.name == "Delete for good"][-1])
+        toren.wait_for("Status", "The Trash is empty.")
+        print("Files: the trash keeps a folder, gives it back and is emptied")
+
+        place(toren, "Pictures")
         toren.wait(lambda nodes: not rows(nodes))
         if "Pictures" not in command(toren, "ls /user"):
             raise AssertionError("Pictures was not made")

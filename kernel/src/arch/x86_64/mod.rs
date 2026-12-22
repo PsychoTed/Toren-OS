@@ -10,6 +10,7 @@ pub(crate) mod cpu;
 pub mod fpu;
 pub mod gdt;
 pub mod idt;
+pub(crate) mod isolation;
 mod irq;
 mod keyboard;
 pub mod paging;
@@ -30,10 +31,10 @@ pub mod user;
 use super::{DateTime, Key, Protection, Security, ring};
 
 pub const NAME: &str = "x86_64";
-/// Kernel stacks that exist after boot: on the first core (the kernel's, the idle thread's and
-/// three IST stacks: double fault, NMI, machine check) and on each of the others (start stack
-/// and three IST stacks). The test mode checks them.
-pub const BOOT_STACKS: (usize, usize) = (5, 4);
+/// Kernel stacks that exist after boot: on the first core (the kernel's, the idle thread's,
+/// three IST stacks: double fault, NMI, machine check, and the entry page, `gdt`) and on each of the
+/// others (start stack, three IST stacks and entry page). The test mode checks them.
+pub const BOOT_STACKS: (usize, usize) = (6, 5);
 /// What the fault report calls an undefined instruction (vector 6, #UD).
 pub const UNDEFINED_INSTRUCTION: u64 = 6;
 
@@ -52,7 +53,13 @@ pub fn init_late(acpi: &crate::acpi::Info, trace: bool, skip_ps2: bool) {
     let ist = core::array::from_fn(|_| {
         crate::mm::stack::alloc(smp::IST_PAGES).expect("no IST stack (double fault, NMI, machine check)").leak()
     });
-    gdt::set_ist_bsp(ist);
+    let entry = crate::mm::stack::alloc(1).expect("no entry page").leak();
+    paging::expose_entry();
+    for top in ist.into_iter().chain([entry]) {
+        paging::expose_stack(top);
+    }
+    gdt::init_cpu(0, entry, ist);
+    isolation::init_cpu(entry);
     idt::use_ist();
     user::init_cpu();
     irq::install();
@@ -188,6 +195,8 @@ pub fn security() -> Security {
         smep: on(cpu::PROT_SMEP),
         smap: on(cpu::PROT_SMAP),
         umip: on(cpu::PROT_UMIP),
+        meltdown: cpu::meltdown(),
+        isolation: isolation::on(),
         hw_random: cpu::has_rdrand(),
         mem_encryption: if cpu::has_sme() {
             Some("AMD SME")

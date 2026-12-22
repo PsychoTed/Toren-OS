@@ -122,7 +122,9 @@ and returns `Result`:
 
 Each process gets its own **user half** (PML4 entries 0–255, addresses below
 `0x0000_8000_0000_0000`). **The kernel half** (entries 256–511) is shared: each new space copies
-the kernel's PML4 entries once, and the tables beneath them are shared.
+the kernel's PML4 entries once, and the tables beneath them are shared. On Intel CPUs open to Meltdown a
+process has two roots, and ring 3 runs on the one without the kernel (ARCHITECTURE.md, "Page table
+isolation"). Both count against its memory quota.
 
 - **Frozen kernel half.** Immediately after the heap starts, all PML4 entries in the kernel half that
   the kernel will ever need (heap, stacks, HHDM for all RAM and the first 4 GiB) are created,
@@ -241,6 +243,7 @@ from 364 to 188 KiB.
 | NX on all data, heap and stack | on | `crash nx` |
 | WP: write protection applies to the kernel too | on | `crash wx` |
 | SMEP, SMAP, UMIP | on if the CPU has them (`-cpu max` in QEMU). The kernel never touches user memory directly | `security`, `crash smap`, `crash smep` |
+| Page table isolation (Meltdown, DOS-247) | on where the CPU needs it: ring 3 runs on page tables with only the kernel's entry code, tables and stacks | `selftest` (page_table_isolation; `selftest-bios-intel` in QEMU), `security` |
 | User-mode programs cannot halt the kernel | exceptions in ring 3 terminate the process (`USER_FAULT`), and so does a fault on the `iretq` back to ring 3 (DOS-204); gates in the IDT have DPL 0; no I/O bitmap | `selftest` (user_faults) |
 | KASLR for the kernel, randomized start for heap and stacks | on (RDRAND if present, otherwise TSC, which is weak) | `security` |
 | Randomized addresses for programs: image, first stack, startup page, and the window with heap, thread stacks and shared buffers (DOS-228) | on, new for every start | `selftest` (aslr) |

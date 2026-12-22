@@ -29,7 +29,7 @@ Three ways were considered. John chose the first.
    keeps the bit with the app and leaves it out of the launch request; the powerbox reads it from the
    job and mints the capability. The app asks with the GUI operation Home (47, protocol 15).
 4. **Settings and app data stay closed.** tfs-server enforces this, not Files: for every folder grant,
-   `/user/settings`, `/user/apps` and the system's own directories are left out of `LIST_BELOW` and
+   `/user/settings`, `/user/apps`, the trash (section 9) and the system's own directories are left out of `LIST_BELOW` and
    refused by name. None of them can be moved, replaced or removed either. The rule follows the object, so
    renaming around it does not help.
 5. **The user can turn it off.** The app's Permissions page has two switches: see the home, and change
@@ -47,6 +47,14 @@ Three ways were considered. John chose the first.
    that is not installed starts locked in: no network and none of the user's files, except those the user
    picks for it in the dialog. The sandbox is the protection. A question the first time such a program
    starts is a trial, and goes if it annoys people (John, 2026-12-22). Not built yet either (GUI-173, issue #760).
+9. **The trash can.** Delete in Files moves to the trash without a question; Shift+Delete asks and then
+   deletes for good (John, 2026-12-22). The trash is `/user/.trash`: one folder per removed thing, with the
+   thing itself and the path it had. `tfs-server` makes both in one transaction, and puts things back the
+   same way (ops 33-36). It is closed like the apps' data: no folder grant and no dialog shows it, so an app
+   cannot read what the user removed. Only the grant on the home itself, with the right to change, can
+   list, restore and empty it. An app that has the removed file open keeps it, because a grant follows
+   its file; that ends with the app. Nothing leaves the trash by itself: it grows until the user empties
+   it. What other programs and the shell remove does not go there.
 
 ## Consequences
 

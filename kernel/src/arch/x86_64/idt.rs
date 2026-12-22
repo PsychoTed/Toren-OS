@@ -29,7 +29,17 @@ struct Pointer {
     base: u64,
 }
 
-static mut IDT: [Entry; 256] = [Entry::EMPTY; 256];
+/// On a page of its own: a program's page tables have it too (`isolation`).
+#[repr(C, align(4096))]
+struct Table([Entry; 256]);
+const _: () = assert!(size_of::<Table>() == 4096);
+
+static mut IDT: Table = Table([Entry::EMPTY; 256]);
+
+/// The table's page, for `paging::expose`.
+pub(super) fn page() -> u64 {
+    &raw const IDT as u64
+}
 
 /// Registren som stubben i assembler sparar på stacken, i minnesordning.
 #[repr(C)]
@@ -54,7 +64,7 @@ macro_rules! isr {
 }
 
 global_asm!(
-    ".section .text",
+    ".section .entry.text,\"ax\"",
     isr!(noerr 0), isr!(noerr 1), isr!(noerr 2), isr!(noerr 3),
     isr!(noerr 4), isr!(noerr 5), isr!(noerr 6), isr!(noerr 7),
     isr!(err 8), isr!(noerr 9), isr!(err 10), isr!(err 11),
@@ -63,6 +73,32 @@ global_asm!(
     isr!(noerr 20), isr!(err 21), isr!(noerr 22), isr!(noerr 23),
     isr!(noerr 24), isr!(noerr 25), isr!(noerr 26), isr!(noerr 27),
     isr!(noerr 28), isr!(err 29), isr!(err 30), isr!(noerr 31),
+    // From a program, after `swapgs`, with the vector, the error code and the
+    // `iretq` frame (7 words) on the stack.
+    ".macro toren_to_thread_stack",
+    "cmp qword ptr gs:[{kernel_cr3}], 0",
+    "je 4f",
+    // Isolated page tables (`isolation`): this is the program's root and the
+    // CPU's entry stack. Load the kernel's root and move what is on the stack
+    // to the thread's kernel stack, with no register but rsp before that.
+    "mov rsp, gs:[{kernel_cr3}]",
+    "mov cr3, rsp",
+    "mov rsp, gs:[{kernel_rsp}]",
+    "sub rsp, 56",
+    "push rax",
+    "push rcx",
+    "mov rcx, gs:[{entry_stack}]",
+    "mov rax, [rcx - 56]", "mov [rsp + 16], rax",
+    "mov rax, [rcx - 48]", "mov [rsp + 24], rax",
+    "mov rax, [rcx - 40]", "mov [rsp + 32], rax",
+    "mov rax, [rcx - 32]", "mov [rsp + 40], rax",
+    "mov rax, [rcx - 24]", "mov [rsp + 48], rax",
+    "mov rax, [rcx - 16]", "mov [rsp + 56], rax",
+    "mov rax, [rcx - 8]", "mov [rsp + 64], rax",
+    "pop rcx",
+    "pop rax",
+    "4: lfence",
+    ".endm",
     // A page fault. From ring 3 it may be the first touch of a page
     // (`page_fault`), and then the program goes on: the same way in and out
     // as an interrupt (`irq_common`), where CS is enough to choose the GS
@@ -76,6 +112,7 @@ global_asm!(
     // CVE-2019-1125, as below.
     "lfence",
     "push 14",
+    "toren_to_thread_stack",
     "push rax", "push rbx", "push rcx", "push rdx", "push rsi", "push rdi", "push rbp",
     "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
     "cld",
@@ -90,6 +127,26 @@ global_asm!(
     "add rsp, 16",
     "jmp toren_irq_return",
     "isr_common:",
+    // From a program, and not one of the three with an IST stack: GS is the
+    // program's, and the stack the one from the TSS.
+    "test byte ptr [rsp + 24], 3",
+    "jz 5f",
+    "cmp qword ptr [rsp], 2",
+    "je 5f",
+    "cmp qword ptr [rsp], 8",
+    "je 5f",
+    "cmp qword ptr [rsp], 18",
+    "je 5f",
+    "swapgs",
+    // Against speculation with the wrong GS (CVE-2019-1125), as below.
+    "lfence",
+    "toren_to_thread_stack",
+    "push rax", "push rbx", "push rcx", "push rdx", "push rsi", "push rdi", "push rbp",
+    "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
+    "cld",
+    "jmp 7f",
+    // From the kernel, or on an IST stack.
+    "5:",
     "push rax", "push rbx", "push rcx", "push rdx", "push rsi", "push rdi", "push rbp",
     "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
     "cld",
@@ -107,6 +164,26 @@ global_asm!(
     // Spekulativ körning förbi grenen ovan med fel GS (CVE-2019-1125):
     // `lfence` på båda vägarna.
     "3: lfence",
+    // Isolated page tables: whichever root this came in on, the kernel's now.
+    // On the entry stack (the way out faulted, `user::bad_user_iret`), move
+    // the frame to the thread's kernel stack, which is empty then: the handler
+    // may switch threads.
+    "mov rax, gs:[{kernel_cr3}]",
+    "test rax, rax",
+    "jz 7f",
+    "mov cr3, rax",
+    "mov rax, gs:[{entry_stack}]",
+    "dec rax",
+    "xor rax, rsp",
+    "test rax, -4096",
+    "jnz 7f",
+    "mov rsi, rsp",
+    "mov rsp, gs:[{kernel_rsp}]",
+    "sub rsp, {frame_size}",
+    "mov rdi, rsp",
+    "mov ecx, {frame_size} / 8",
+    "rep movsq",
+    "7:",
     "mov rdi, rsp",
     "and rsp, -16",
     "call {handler}",
@@ -127,6 +204,10 @@ global_asm!(
     ".quad isr24, isr25, isr26, isr27, isr28, isr29, isr30, isr31",
     ".section .text",
     handler = sym crate::panic::exception,
+    frame_size = const size_of::<Frame>(),
+    kernel_cr3 = const super::smp::PERCPU_KERNEL_CR3,
+    kernel_rsp = const super::smp::PERCPU_KERNEL_RSP,
+    entry_stack = const super::smp::PERCPU_ENTRY_STACK,
     page_fault = sym page_fault,
 );
 
@@ -156,7 +237,7 @@ unsafe extern "C" {
 /// Sätt en post i tabellen. `ist` = 0 betyder vanlig stack, 1–7 en IST-stack.
 pub fn set_gate(vector: u8, addr: u64, ist: u8) {
     unsafe {
-        (*core::ptr::addr_of_mut!(IDT))[vector as usize] = Entry {
+        (*core::ptr::addr_of_mut!(IDT)).0[vector as usize] = Entry {
             offset_low: addr as u16,
             selector: super::gdt::KERNEL_CS,
             ist,
@@ -184,7 +265,7 @@ pub fn use_ist() {
 #[cfg(feature = "selftest")]
 pub fn gate_ist(vector: u8) -> u8 {
     // SAFETY: läsning av en post; tabellen ändras bara vid start.
-    unsafe { (*core::ptr::addr_of!(IDT))[vector as usize].ist }
+    unsafe { (*core::ptr::addr_of!(IDT)).0[vector as usize].ist }
 }
 
 pub fn init() {
@@ -197,7 +278,7 @@ pub fn init() {
 /// Ladda tabellen på den här kärnan (alla kärnor delar samma tabell).
 pub fn load() {
     unsafe {
-        let idt = &*core::ptr::addr_of!(IDT);
+        let idt = &(*core::ptr::addr_of!(IDT)).0;
         let ptr = Pointer { limit: (core::mem::size_of::<[Entry; 256]>() - 1) as u16, base: idt.as_ptr() as u64 };
         core::arch::asm!("lidt [{}]", in(reg) &ptr, options(readonly, nostack, preserves_flags));
     }

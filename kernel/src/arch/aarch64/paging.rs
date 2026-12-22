@@ -572,6 +572,12 @@ pub fn stats() -> (u64, u64) {
 /// holds a copy that could go stale.
 pub fn freeze_kernel_half() {}
 
+/// Pages in a process's root (two on x86_64 with page table isolation).
+#[cfg(feature = "selftest")]
+pub fn root_pages() -> u64 {
+    1
+}
+
 /// The lower half of a thread without a process: empty.
 pub fn root_phys() -> u64 {
     NO_USER.load(Ordering::Relaxed)

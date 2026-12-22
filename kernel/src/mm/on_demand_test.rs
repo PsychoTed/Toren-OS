@@ -35,12 +35,14 @@ pub fn test_on_demand() -> bool {
     let Ok(space) = AddressSpace::new() else { return false };
     let free = || frame::stats().1;
 
-    // Counted in the quota, exactly as pages that are there.
-    c.that("quota", matches!(space.map_on_demand(X, N, true, N + 3), Err(MapNewError::Quota)) && space.pages() == 0);
+    // Counted in the quota, exactly as pages that are there. The range needs
+    // three tables below the root, which is two pages with page table isolation.
+    let tables = crate::arch::paging::root_pages() + 3;
+    c.that("quota", matches!(space.map_on_demand(X, N, true, N + tables - 1), Err(MapNewError::Quota)) && space.pages() == 0);
     for (virt, pages) in [(X, 0), (X + 1, 1), (0, 1), (crate::arch::paging::USER_END - PAGE_SIZE, 2), (X, u64::MAX / 2)] {
         c.that("bad range", matches!(space.map_on_demand(virt, pages, true, LIMIT), Err(MapNewError::BadRange)));
     }
-    c.that("mapped", space.map_on_demand(X, N, true, N + 4).is_ok() && space.pages() == N);
+    c.that("mapped", space.map_on_demand(X, N, true, N + tables).is_ok() && space.pages() == N);
     c.that("promised", frame::promised() == promised + N);
     let before = free();
     c.that("not there", (0..N).all(|i| space.translate(at(i)).is_none()));

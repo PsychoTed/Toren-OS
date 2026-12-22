@@ -33,6 +33,7 @@ debug_write_oom
 fsgsbase
 ist_stacks
 mem_map_table_oom
+page_table_isolation
 personality
 thread_exit_race
 user_caps

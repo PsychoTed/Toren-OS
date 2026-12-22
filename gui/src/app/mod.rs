@@ -145,7 +145,7 @@ pub use canvas::{
 };
 pub use files::{
     EntryKind, FileAccess, FileError, FileFilter, Home, HomeAccess, HomeEntry, OpenFile, PickError,
-    PickedFile, SaveFile, WantedPick, visible,
+    PickedFile, SaveFile, TrashEntry, WantedPick, visible,
 };
 pub use layout::{Rect, WidgetKey};
 pub use list::{List, SCROLL_BAR, list};

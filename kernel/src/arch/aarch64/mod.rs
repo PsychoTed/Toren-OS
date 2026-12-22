@@ -327,6 +327,10 @@ pub fn security() -> Security {
         smep: Protection::On,
         smap: if has_pan() { Protection::On } else { Protection::Unsupported },
         umip: Protection::Unsupported,
+        // Cortex-A75 has it (CVE-2017-5754): to be checked per CPU with the
+        // first program on ARM. Cortex-A76 (Raspberry Pi 5) does not.
+        meltdown: false,
+        isolation: false,
         hw_random: false,
         mem_encryption: None,
     }
