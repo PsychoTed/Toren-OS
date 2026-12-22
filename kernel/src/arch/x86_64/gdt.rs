@@ -13,8 +13,12 @@
 //!   stack som råkar vara aktiv.
 //! - IST 3: maskinkontroll (#MC), av samma skäl.
 //!
-//! Varje kärna har en egen TSS och en egen GDT (TSS-posten pekar på den):
-//! BSP använder de statiska, övriga kärnor får sina från heapen (`init_ap`).
+//! Every CPU has an **entry page** (`EntryPage`) with its GDT, its TSS and, in
+//! the rest of the page, its entry stack: what a program's page tables must
+//! have when those lack the kernel (`isolation`). There `rsp0` is the top of
+//! that stack, always, and the entry code moves on to the thread's kernel
+//! stack by itself. The BSP starts on a static GDT and TSS, until there is
+//! memory management.
 //!
 //! **Selektorernas ordning är bunden av `syscall`/`sysret`** (STAR-registret):
 //! kernel data directly after kernel code, and for `sysret` a base where base
@@ -63,13 +67,15 @@ pub const IST_COUNT: usize = 3;
 
 const GDT_LEN: usize = 8;
 const _: () = assert!(TSS_SEL as usize / 8 + 2 == GDT_LEN);
+/// The accessed bits are set already, so the CPU never writes to the table to
+/// set them.
 const GDT_TEMPLATE: [u64; GDT_LEN] = [
     0,
-    0x00AF_9A00_0000_FFFF, // kärnkod, 64-bitar, DPL 0
-    0x00CF_9200_0000_FFFF, // kärndata, DPL 0
+    0x00AF_9B00_0000_FFFF, // kärnkod, 64-bitar, DPL 0
+    0x00CF_9300_0000_FFFF, // kärndata, DPL 0
     0,                     // 32-bit user code: reserved, empty (USER_CS32)
-    0x00CF_F200_0000_FFFF, // användardata, DPL 3
-    0x00AF_FA00_0000_FFFF, // användarkod, 64-bitar, DPL 3
+    0x00CF_F300_0000_FFFF, // användardata, DPL 3
+    0x00AF_FB00_0000_FFFF, // användarkod, 64-bitar, DPL 3
     0,                     // TSS (låg del), fylls i av load
     0,                     // TSS (hög del)
 ];
@@ -92,33 +98,44 @@ pub fn init() {
     unsafe { load(&mut *(&raw mut GDT), &raw const TSS as u64) };
 }
 
-/// Sätt BSP:s IST-stackar (toppar, i ordningen `IST_*`).
-pub fn set_ist_bsp(tops: [u64; IST_COUNT]) {
-    // SAFETY: BSP:s TSS, ändras bara här vid start innan stackarna används.
-    unsafe {
-        let tss = &mut *(&raw mut TSS);
-        for (i, t) in tops.iter().enumerate() {
-            tss.ist[i] = *t;
-        }
-    }
+/// The start of a CPU's entry page. The entry stack grows down from its end,
+/// and needs a frame with all registers, twice at most.
+#[repr(C, align(16))]
+struct EntryPage {
+    gdt: [u64; GDT_LEN],
+    tss: Tss,
 }
 
-/// GDT och TSS för en annan kärna (AP), med egna IST-stackar.
-pub fn init_ap(index: usize, tops: [u64; IST_COUNT]) {
-    let tss = alloc::boxed::Box::leak(alloc::boxed::Box::new(TSS_EMPTY));
-    for (i, t) in tops.iter().enumerate() {
-        tss.ist[i] = *t;
+/// The CPU's own GDT and TSS, in its entry page (one page, `entry_top` is its
+/// end), with its IST stacks (tops, in the order of `IST_*`). Once per CPU, on
+/// that CPU, interrupts off.
+pub fn init_cpu(index: usize, entry_top: u64, tops: [u64; IST_COUNT]) {
+    let page = (entry_top - crate::mm::PAGE_SIZE) as *mut EntryPage;
+    let mut tss = TSS_EMPTY;
+    for (i, top) in tops.into_iter().enumerate() {
+        tss.ist[i] = top;
     }
-    TSS_OF[index].store(tss as *const Tss as u64, Ordering::Release);
-    let gdt = alloc::boxed::Box::leak(alloc::boxed::Box::new(GDT_TEMPLATE));
-    // SAFETY: nyss allokerade, läckta (lever för alltid), bara den här kärnan.
-    unsafe { load(gdt, tss as *const Tss as u64) };
+    if super::isolation::on() {
+        tss.rsp[0] = entry_top;
+    }
+    // SAFETY: the page is this CPU's, mapped, leaked (never freed) and not in
+    // use yet; the entry stack is used only once the TSS is loaded.
+    unsafe {
+        page.write(EntryPage { gdt: GDT_TEMPLATE, tss });
+        let tss = &raw const (*page).tss as u64;
+        TSS_OF[index].store(tss, Ordering::Release);
+        load(&mut *(&raw mut (*page).gdt), tss);
+    }
 }
 
 /// Stacken processorn byter till när ett avbrott, undantag eller
 /// systemanrop kommer i användarläge på kärnan `cpu`. Anropas av
 /// schemaläggaren med avbrott avstängda, före varje trådbyte.
+/// With isolation the CPU always changes to its entry stack instead.
 pub fn set_kernel_stack(cpu: usize, top: u64) {
+    if super::isolation::on() {
+        return;
+    }
     let tss = TSS_OF[cpu].load(Ordering::Acquire) as *mut Tss;
     if !tss.is_null() {
         // SAFETY: den här kärnans TSS, som bara den här kärnan skriver

@@ -108,6 +108,7 @@ pub const TESTS: &[Test] = &[
     Test { id: "smp", run: test_smp },
     Test { id: "spawn_smp", run: test_spawn_smp },
     Test { id: "tlb_shootdown", run: test_tlb },
+    Test { id: "page_table_isolation", run: crate::usertest::test_page_table_isolation },
     Test { id: "shootdown_stall", run: arch::smp::stall_check },
     Test { id: "pinned_fairness", run: test_pinned_fairness },
     Test { id: "wake_ipi", run: test_wake_ipi },
@@ -726,10 +727,11 @@ fn test_map_new() -> bool {
     ok &= space.pages() == 0;
     // Kvoten: exakt upp till gränsen går, en sida till vägras. The quota
     // counts page tables too (DOS-038): the root plus the three tables the
-    // first page needs make 4.
-    let lim = 6 + 4;
-    ok &= matches!(space.map_new(x, 7, user_rw, lim), Err(MapNewError::Quota)) && space.table_pages() == 1;
-    ok &= space.map_new(x, 4, user_rw, lim).is_ok() && space.table_pages() == 4;
+    // first page needs make 4 (5 with isolated page tables: two roots).
+    let roots = arch::paging::root_pages();
+    let lim = 6 + 3 + roots;
+    ok &= matches!(space.map_new(x, 7, user_rw, lim), Err(MapNewError::Quota)) && space.table_pages() == roots;
+    ok &= space.map_new(x, 4, user_rw, lim).is_ok() && space.table_pages() == roots + 3;
     ok &= matches!(space.map_new(x + 8 * PAGE_SIZE, 3, user_rw, lim), Err(MapNewError::Quota));
     ok &= space.translate(x + 8 * PAGE_SIZE).is_none() && space.pages() == 4;
     ok &= space.map_new(x + 8 * PAGE_SIZE, 2, user_rw, lim).is_ok() && space.pages() == 6;
@@ -857,7 +859,8 @@ fn test_table_quota() -> bool {
     let kept_before = kept_frames();
     let Ok(space) = AddressSpace::new() else { return false };
     let fl = MapFlags { user: true, ..MapFlags::RW };
-    let limit = 20u64;
+    // One more with isolated page tables: the program's own root.
+    let limit = 19 + arch::paging::root_pages();
     let gib = 1u64 << 30;
     let mut mapped = 0;
     let mut quota = false;
@@ -872,8 +875,8 @@ fn test_table_quota() -> bool {
         }
     }
     let total = space.pages() + space.table_pages();
-    // Root + PDPT + (PD + PT + page) per GiB: 2 + 3n <= 20 gives n = 6.
-    let ok = quota && mapped == 6 && total == 2 + 3 * 6 && total <= limit;
+    // Root(s) + PDPT + (PD + PT + page) per GiB: 2 + 3n <= 20 gives n = 6.
+    let ok = quota && mapped == 6 && total == limit;
     if !ok {
         crate::test::line(format_args!("table_quota mapped={} pages={} tables={} quota={}", mapped, space.pages(), space.table_pages(), quota));
     }

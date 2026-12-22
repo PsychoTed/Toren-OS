@@ -230,6 +230,9 @@ pub enum Msg {
     SecSmep,
     SecSmap,
     SecUmip,
+    SecIsolation,
+    SecIsolationNotNeeded,
+    SecIsolationMissing,
     SecKaslr,
     SecGuard,
     SecZero,
@@ -706,6 +709,18 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         Msg::SecUmip => (
             "UMIP (hides kernel addresses from programs)",
             "UMIP (döljer kärnadresser för program)",
+        ),
+        Msg::SecIsolation => (
+            "Page table isolation (against Meltdown)",
+            "Skilda sidtabeller (mot Meltdown)",
+        ),
+        Msg::SecIsolationNotNeeded => (
+            "not needed by this processor",
+            "behövs inte på den här processorn",
+        ),
+        Msg::SecIsolationMissing => (
+            "MISSING, programs can read all memory",
+            "SAKNAS, program kan läsa allt minne",
         ),
         Msg::SecKaslr => (
             "KASLR (kernel at a random address)",

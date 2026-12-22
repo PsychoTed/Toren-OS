@@ -26,7 +26,7 @@ macro_rules! stub {
 }
 
 global_asm!(
-    ".section .text",
+    ".section .entry.text,\"ax\"",
     stub!(32), stub!(33), stub!(34), stub!(35), stub!(36), stub!(37), stub!(38), stub!(39),
     stub!(40), stub!(41), stub!(42), stub!(43), stub!(44), stub!(45), stub!(46), stub!(47),
     stub!(64), stub!(65), stub!(66), stub!(67), stub!(68), stub!(69), stub!(70), stub!(71),
@@ -40,6 +40,27 @@ global_asm!(
     "test byte ptr [rsp + 16], 3",
     "jz 3f",
     "swapgs",
+    "lfence",
+    "cmp qword ptr gs:[{kernel_cr3}], 0",
+    "je 3f",
+    // Isolated page tables (`isolation`): this is the program's root and the
+    // CPU's entry stack. Load the kernel's root and move what is on the stack
+    // to the thread's kernel stack, with no register but rsp before that.
+    "mov rsp, gs:[{kernel_cr3}]",
+    "mov cr3, rsp",
+    "mov rsp, gs:[{kernel_rsp}]",
+    "sub rsp, 48",
+    "push rax",
+    "push rcx",
+    "mov rcx, gs:[{entry_stack}]",
+    "mov rax, [rcx - 48]", "mov [rsp + 16], rax",
+    "mov rax, [rcx - 40]", "mov [rsp + 24], rax",
+    "mov rax, [rcx - 32]", "mov [rsp + 32], rax",
+    "mov rax, [rcx - 24]", "mov [rsp + 40], rax",
+    "mov rax, [rcx - 16]", "mov [rsp + 48], rax",
+    "mov rax, [rcx - 8]", "mov [rsp + 56], rax",
+    "pop rcx",
+    "pop rax",
     "3: lfence",
     "push rax", "push rbx", "push rcx", "push rdx", "push rsi", "push rdi", "push rbp",
     "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
@@ -62,6 +83,8 @@ global_asm!(
     // avstängda ända till `iretq`.
     "test byte ptr [rsp + 8], 3",
     "jz 4f",
+    "cmp qword ptr gs:[{kernel_cr3}], 0",
+    "jne toren_isolated_iret",
     "cmp byte ptr gs:[{clear_buffers}], 0",
     "je 5f",
     "verw word ptr [rip + {verw_selector}]",
@@ -88,6 +111,9 @@ global_asm!(
     clear_buffers = const super::smp::PERCPU_CLEAR_USER_BUFFERS,
     verw_selector = sym super::cpu::VERW_SELECTOR,
     dispatch = sym dispatch,
+    kernel_cr3 = const super::smp::PERCPU_KERNEL_CR3,
+    kernel_rsp = const super::smp::PERCPU_KERNEL_RSP,
+    entry_stack = const super::smp::PERCPU_ENTRY_STACK,
 );
 
 unsafe extern "C" {
