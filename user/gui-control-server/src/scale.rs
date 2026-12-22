@@ -60,6 +60,18 @@ fn from_buffer_at(physical: u32, percent: u16) -> u32 {
     (u64::from(physical) * 100).div_ceil(u64::from(percent.max(1))) as u32
 }
 
+/// The smallest logical rectangle that covers these buffer pixels.
+pub fn covering(part: toren_gui_proto::Damage) -> crate::rect::Rect {
+    covering_at(part, percent())
+}
+
+fn covering_at(part: toren_gui_proto::Damage, percent: u16) -> crate::rect::Rect {
+    let (left, top) = (logical_at(part.x, percent), logical_at(part.y, percent));
+    let right = from_buffer_at(part.x.saturating_add(part.width), percent);
+    let bottom = from_buffer_at(part.y.saturating_add(part.height), percent);
+    crate::rect::Rect(left, top, right - left, bottom - top)
+}
+
 /// A window-relative logical pointer position in buffer pixels.
 pub fn pointer(logical: i32) -> i32 {
     (i64::from(logical) * i64::from(percent()) / 100) as i32
@@ -68,6 +80,35 @@ pub fn pointer(logical: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_covering_rectangle_leaves_no_buffer_pixel_out() {
+        for percent in (100..=400).step_by(25) {
+            // The window's own origin rounds too, at any logical position.
+            for origin in 0..8 {
+                for start in 0..60 {
+                    for length in 1..20 {
+                        let part = toren_gui_proto::Damage {
+                            x: start,
+                            y: 0,
+                            width: length,
+                            height: 1,
+                        };
+                        let crate::rect::Rect(x, _, width, _) = covering_at(part, percent);
+                        // Where the compositor draws the buffer pixels, and
+                        // what it repaints.
+                        let base = physical_at(origin, percent);
+                        let from = physical_at(origin + x, percent);
+                        let to = physical_at(origin + x + width, percent);
+                        assert!(
+                            from <= base + start && base + start + length <= to,
+                            "{start}+{length} at {origin}, {percent} %"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn edges_round_down_and_lengths_round_trip_at_whole_scales() {

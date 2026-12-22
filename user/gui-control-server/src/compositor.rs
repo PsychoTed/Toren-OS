@@ -34,6 +34,9 @@ pub struct Client {
     /// it was last told; `None` until it sent `SelectActivity`.
     activity: Activity,
     told: Option<Activity>,
+    /// The buffer epoch of the frame the transport keeps for this window:
+    /// only then may the next one copy no more than its damage.
+    kept: Option<u64>,
 }
 
 /// Whether keys go to a window and whether it is minimized.
@@ -71,6 +74,7 @@ impl Client {
                 minimized: false,
             },
             told: None,
+            kept: None,
         })
     }
 
@@ -327,8 +331,11 @@ pub struct Reply<T> {
     title: Option<Title>,
     client_id: u64,
     registration: Option<(u64, Registered<T>)>,
+    /// The notification to raise, and its bits.
+    wake: Option<(T, u64)>,
     used: Option<u64>,
-    staged: Option<Damage>,
+    /// The window's area and the part of it that was copied.
+    staged: Option<(Damage, Damage)>,
     resized: Option<Geometry>,
     state_only: bool,
     read_key: bool,
@@ -350,11 +357,21 @@ pub trait PixelTransport<T> {
     fn output(&self, index: usize) -> Option<Output>;
     fn set_title(&mut self, client: u64, title: Title) -> Result<(), Error>;
     fn validate(&self, memory: &T, area: Damage) -> Result<bool, Error>;
-    /// Stage a validated frame privately. The server handles a single reply
-    /// at a time and calls present only after delivering that reply.
-    fn copy_and_check(&mut self, memory: &T, frame: u64, area: Damage)
-    -> Result<CopyResult, Error>;
-    fn present(&mut self, client: u64, area: Damage) -> Result<Option<u64>, Error>;
+    /// Whether the capability is a notification this process may only raise.
+    fn validate_wake(&self, notification: &T) -> bool;
+    /// Stage a validated frame privately: at least the pixels in `damage`,
+    /// which lies inside `area`. The server handles a single reply at a time
+    /// and calls present only after delivering that reply.
+    fn copy_and_check(
+        &mut self,
+        memory: &T,
+        frame: u64,
+        area: Damage,
+        damage: Damage,
+    ) -> Result<CopyResult, Error>;
+    /// Show the staged frame. `Some` means it is on the screen and kept, so
+    /// the next one may damage less than the window.
+    fn present(&mut self, client: u64, area: Damage, damage: Damage) -> Result<Option<u64>, Error>;
     /// The app's size wish arrived (ADR-0033 section 8). Returns the
     /// clamped first size in physical pixels, if the transport places windows.
     fn size_wish(&mut self, _client: u64, _spec: SizeSpec) -> Option<(u32, u32)> {
@@ -389,7 +406,20 @@ struct PickResult<T> {
     name_len: u8,
 }
 
+/// The notification an app sleeps on (protocol 14).
+struct Wake<T> {
+    client: u64,
+    notification: T,
+    bits: u64,
+    /// The app has read all its events since the last raise.
+    armed: bool,
+}
+
+/// One per window.
+const WAKES: usize = 8;
+
 pub struct Compositor<T> {
+    wakes: [Option<Wake<T>>; WAKES],
     buffers: Buffers<Registered<T>>,
     damage: Damage,
     picker: Picker,
@@ -405,6 +435,7 @@ pub struct Compositor<T> {
 impl<T> Compositor<T> {
     pub const fn new(damage: Damage) -> Self {
         Self {
+            wakes: [const { None }; WAKES],
             buffers: Buffers::new(),
             damage,
             picker: Picker::new(),
@@ -424,6 +455,28 @@ impl<T> Compositor<T> {
         (0..RESULTS)
             .filter(|&i| self.results[i].as_ref().is_some_and(|r| r.client == client))
             .min_by_key(|&i| self.result_seq[i])
+    }
+
+    /// Raise the window's notification if an event waits and the app may be
+    /// asleep. `raise` returns false when the notification is gone.
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn wake(&mut self, client: &Client, raise: impl FnOnce(&T, u64) -> bool) {
+        let waits = client.waiting_event() != CompositorEvent::Rejected(Rejection::NoEvent)
+            || self.has_pick_result(client.id);
+        if let Some(slot) = self
+            .wakes
+            .iter_mut()
+            .find(|slot| slot.as_ref().is_some_and(|w| w.client == client.id))
+            && let Some(wake) = slot
+            && wake.armed
+            && waits
+        {
+            if raise(&wake.notification, wake.bits) {
+                wake.armed = false;
+            } else {
+                *slot = None;
+            }
+        }
     }
 
     pub fn has_pick_result(&self, client: u64) -> bool {
@@ -537,6 +590,11 @@ impl<T> Compositor<T> {
     /// capabilities close), its pick ends, and if it was a launched app
     /// the powerbox is told, so that the app's grants go.
     fn forget_client(&mut self, client: &Client) {
+        for slot in &mut self.wakes {
+            if slot.as_ref().is_some_and(|w| w.client == client.id) {
+                *slot = None;
+            }
+        }
         for slot in &mut self.results {
             if slot.as_ref().is_some_and(|r| r.client == client.id) {
                 *slot = None;
@@ -594,6 +652,7 @@ impl<T> Compositor<T> {
                 .session
                 .response(CompositorEvent::Rejected(Rejection::Malformed)),
             registration: None,
+            wake: None,
             used: None,
             staged: None,
             resized: None,
@@ -669,6 +728,19 @@ impl<T> Compositor<T> {
                 reply.select_pointer = true;
                 client.session.response(CompositorEvent::PointerSelected)
             }
+            Request::SelectWake { bits } => match donated {
+                Some(notification)
+                    if transport.validate_wake(&notification)
+                        && self
+                            .wakes
+                            .iter()
+                            .any(|slot| slot.as_ref().is_none_or(|w| w.client == client.id)) =>
+                {
+                    reply.wake = Some((notification, bits));
+                    client.session.response(CompositorEvent::WakeSelected)
+                }
+                _ => reply.message,
+            },
             Request::SelectActivity => client.session.response(client.activity.event()),
             Request::RequestSize(spec) => {
                 reply.size_spec = Some(spec);
@@ -755,7 +827,19 @@ impl<T> Compositor<T> {
                     .buffers
                     .get(client.id, buffer)
                     .filter(|entry| entry.epoch == geometry.epoch);
-                let event = if !state_only && damage != geometry.area {
+                // A frame that answers a configure is a whole one. Any other
+                // may name the part that changed.
+                let fits = if ack.is_some() {
+                    damage == geometry.area
+                } else {
+                    !damage.is_empty() && damage.within(geometry.area)
+                };
+                let damage = if client.kept == Some(geometry.epoch) {
+                    damage
+                } else {
+                    geometry.area
+                };
+                let event = if !state_only && !fits {
                     CompositorEvent::Rejected(Rejection::Malformed)
                 } else if !state_only && !deferred && client.follow_up != FollowUp::Idle {
                     CompositorEvent::Rejected(Rejection::Session)
@@ -765,11 +849,16 @@ impl<T> Compositor<T> {
                     let copied = if state_only {
                         CopyResult::Copied
                     } else {
-                        transport.copy_and_check(&registration.memory, frame, geometry.area)?
+                        transport.copy_and_check(
+                            &registration.memory,
+                            frame,
+                            geometry.area,
+                            damage,
+                        )?
                     };
                     match copied {
                         CopyResult::Copied => {
-                            reply.staged = (!state_only).then_some(geometry.area);
+                            reply.staged = (!state_only).then_some((geometry.area, damage));
                             reply.state_only = state_only;
                             reply.resized = ack;
                             reply.used = Some(buffer);
@@ -868,8 +957,37 @@ impl<T> Compositor<T> {
         if let Some(id) = reply.used {
             self.buffers.refresh(client.id, id, reply.now);
         }
+        if let Some((notification, bits)) = reply.wake {
+            let own = |slot: &Option<Wake<T>>| slot.as_ref().is_some_and(|w| w.client == client.id);
+            let index = self
+                .wakes
+                .iter()
+                .position(own)
+                .or_else(|| self.wakes.iter().position(Option::is_none))
+                .ok_or(Error::InvalidArgument)?;
+            self.wakes[index] = Some(Wake {
+                client: client.id,
+                notification,
+                bits,
+                armed: true,
+            });
+        }
+        if reply.message.event == CompositorEvent::Rejected(Rejection::NoEvent)
+            && let Some(wake) = self
+                .wakes
+                .iter_mut()
+                .flatten()
+                .find(|w| w.client == client.id)
+        {
+            wake.armed = true;
+        }
         let presented = match reply.staged {
-            Some(area) => transport.present(client.id, area)?,
+            Some((area, damage)) => {
+                let presented = transport.present(client.id, area, damage)?;
+                let epoch = reply.resized.unwrap_or(client.geometry()).epoch;
+                client.kept = presented.map(|_| epoch);
+                presented
+            }
             None => None,
         };
         if let Some(geometry) = reply.resized {
@@ -976,6 +1094,10 @@ mod tests {
         [Output; 2],
         Option<u8>,
         Option<(u64, Title)>,
+        /// The damage of the last copy.
+        Option<Damage>,
+        /// What `present` answers: shown at this time, or discarded.
+        Option<u64>,
     );
 
     impl PixelTransport<Buffer> for HostPixels {
@@ -997,7 +1119,9 @@ mod tests {
             memory: &Buffer,
             _: u64,
             _: Damage,
+            damage: Damage,
         ) -> Result<CopyResult, Error> {
+            self.4 = Some(damage);
             Ok(match memory {
                 Buffer::Valid(pixel) => {
                     self.2 = Some(*pixel);
@@ -1008,9 +1132,14 @@ mod tests {
                 Buffer::Unavailable => CopyResult::Unavailable,
             })
         }
-        fn present(&mut self, _: u64, _: Damage) -> Result<Option<u64>, Error> {
+        fn validate_wake(&self, notification: &Buffer) -> bool {
+            matches!(notification, Buffer::Valid(_))
+        }
+
+        fn present(&mut self, _: u64, _: Damage, damage: Damage) -> Result<Option<u64>, Error> {
+            assert_eq!(self.4, Some(damage));
             self.0.set(self.2.take());
-            Ok(None)
+            Ok(self.5)
         }
     }
 
@@ -1041,6 +1170,8 @@ mod tests {
                             height: 720,
                         },
                     ],
+                    None,
+                    None,
                     None,
                     None,
                 ),
@@ -1097,6 +1228,148 @@ mod tests {
             host.call(&mut client, ClientEvent::NextEvent, None);
         }
         client
+    }
+
+    #[test]
+    fn a_frame_copies_its_damage_only_when_the_one_before_is_kept() {
+        let mut host = Harness::new();
+        let mut client = ready(&mut host, 0);
+        host.call(&mut client, REGISTER, Some(Buffer::Valid(1)));
+        let part = Damage {
+            x: 8,
+            y: 16,
+            width: 8,
+            height: 16,
+        };
+        let submit = |host: &mut Harness, client: &mut Client, damage, shown| {
+            host.transport.4 = None;
+            host.transport.5 = shown;
+            let event = ClientEvent::Submit {
+                frame: 1,
+                buffer: 1,
+                configure_serial: 0,
+                damage,
+            };
+            let reply = host.call(client, event, None);
+            while host.call(client, ClientEvent::NextEvent, None)
+                != CompositorEvent::Rejected(Rejection::NoEvent)
+            {}
+            (reply, host.transport.4)
+        };
+        let released = CompositorEvent::Released { frame: 1 };
+        // Nothing kept yet: the whole window, whatever the app says.
+        assert_eq!(
+            submit(&mut host, &mut client, part, None),
+            (released, Some(DAMAGE))
+        );
+        // The last frame was discarded, so once more.
+        assert_eq!(
+            submit(&mut host, &mut client, part, Some(5)),
+            (released, Some(DAMAGE))
+        );
+        assert_eq!(
+            submit(&mut host, &mut client, part, Some(6)),
+            (released, Some(part))
+        );
+        // Outside the window, or empty: refused without a copy.
+        let malformed = (CompositorEvent::Rejected(Rejection::Malformed), None);
+        for bad in [
+            Damage { x: 185, ..part },
+            Damage { y: 65, ..part },
+            Damage {
+                x: u32::MAX - 8,
+                ..part
+            },
+            Damage {
+                width: DAMAGE.width + 1,
+                ..DAMAGE
+            },
+        ] {
+            assert_eq!(submit(&mut host, &mut client, bad, Some(7)), malformed);
+        }
+        // A new size: the frame that answers it is a whole one, and nothing
+        // of the old size is reused.
+        let area = Damage {
+            width: 160,
+            height: 64,
+            ..DAMAGE
+        };
+        assert!(
+            host.compositor
+                .configure(&mut client, 9, area, WindowState::Normal)
+        );
+        host.call(&mut client, ClientEvent::NextEvent, None);
+        host.call(
+            &mut client,
+            ClientEvent::RegisterBuffer { buffer: 2 },
+            Some(Buffer::Valid(2)),
+        );
+        let answer = |damage| ClientEvent::Submit {
+            frame: 2,
+            buffer: 2,
+            configure_serial: 9,
+            damage,
+        };
+        assert_eq!(
+            host.call(&mut client, answer(part), None),
+            CompositorEvent::Rejected(Rejection::Malformed)
+        );
+        assert_eq!(
+            host.call(&mut client, answer(area), None),
+            CompositorEvent::Released { frame: 2 }
+        );
+        assert_eq!(host.transport.4, Some(area));
+    }
+
+    #[test]
+    fn a_sleeping_app_is_raised_once_per_batch_of_events() {
+        let mut host = Harness::new();
+        let mut client = ready(&mut host, 0);
+        let other = ready(&mut host, 1);
+        let wake = ClientEvent::SelectWake { bits: 4 };
+        let malformed = CompositorEvent::Rejected(Rejection::Malformed);
+        assert_eq!(host.call(&mut client, wake, None), malformed);
+        assert_eq!(
+            host.call(&mut client, wake, Some(Buffer::Invalid)),
+            malformed
+        );
+        for id in [1, 2] {
+            // The second one replaces the first.
+            assert_eq!(
+                host.call(&mut client, wake, Some(Buffer::Valid(id))),
+                CompositorEvent::WakeSelected
+            );
+        }
+        let raises = |host: &mut Harness, client: &Client, works| {
+            let mut raised = None;
+            host.compositor.wake(client, |notification, bits| {
+                let Buffer::Valid(id) = notification else {
+                    panic!("an unchecked capability")
+                };
+                raised = Some((*id, bits));
+                works
+            });
+            raised
+        };
+        let empty = CompositorEvent::Rejected(Rejection::NoEvent);
+        assert_eq!(host.call(&mut client, ClientEvent::ReadKey, None), empty);
+        assert_eq!(raises(&mut host, &client, true), None);
+        client.key(0x1e, true);
+        client.key(0x1e, false);
+        assert_eq!(raises(&mut host, &client, true), Some((2, 4)));
+        assert_eq!(raises(&mut host, &client, true), None);
+        assert_eq!(raises(&mut host, &other, true), None);
+        // One key read, one still waits: the app is awake and reads on.
+        assert_ne!(host.call(&mut client, ClientEvent::ReadKey, None), empty);
+        assert_eq!(raises(&mut host, &client, true), None);
+        assert_ne!(host.call(&mut client, ClientEvent::ReadKey, None), empty);
+        assert_eq!(host.call(&mut client, ClientEvent::ReadKey, None), empty);
+        // An event that came before it slept is raised too.
+        client.request_close(3, 0);
+        assert_eq!(raises(&mut host, &client, false), Some((2, 4)));
+        // That one failed: the notification is gone.
+        host.call(&mut client, ClientEvent::ReadKey, None);
+        assert_eq!(raises(&mut host, &client, true), None);
     }
 
     #[test]

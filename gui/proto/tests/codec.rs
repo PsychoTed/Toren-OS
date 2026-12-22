@@ -75,7 +75,7 @@ proptest! {
         width in 1u32..10_000, height in 1u32..10_000,
     ) {
         for event in [
-            ClientEvent::Connect, ClientEvent::NextEvent, ClientEvent::ReadKey, ClientEvent::WaitEvent, ClientEvent::SelectPointer, ClientEvent::SelectActivity, ClientEvent::RegisterBuffer { buffer },
+            ClientEvent::Connect, ClientEvent::NextEvent, ClientEvent::ReadKey, ClientEvent::WaitEvent, ClientEvent::SelectPointer, ClientEvent::SelectActivity, ClientEvent::SelectWake { bits: buffer }, ClientEvent::RegisterBuffer { buffer },
             ClientEvent::GetOutput { index: x },
             ClientEvent::RequestSize(SizeSpec::DEFAULT),
             ClientEvent::RequestSize(SizeSpec {
@@ -117,7 +117,7 @@ proptest! {
             CompositorEvent::Input(Key::Tab), CompositorEvent::Input(Key::ShiftTab),
             CompositorEvent::Input(Key::Enter), CompositorEvent::Input(Key::Space),
             CompositorEvent::ClientBudgetAvailable, CompositorEvent::BufferRegistered { buffer },
-            CompositorEvent::PointerSelected, CompositorEvent::SizeRequested, CompositorEvent::StateRequested,
+            CompositorEvent::PointerSelected, CompositorEvent::WakeSelected, CompositorEvent::SizeRequested, CompositorEvent::StateRequested,
             CompositorEvent::Activity { focused: true, minimized: false },
             CompositorEvent::Activity { focused: false, minimized: false },
             CompositorEvent::Activity { focused: false, minimized: true },
@@ -144,7 +144,7 @@ proptest! {
     }
 
     #[test]
-    fn any_unknown_opcode_is_rejected(op in prop_oneof![Just(0u32), 11u32..=12, 45u32..=u32::MAX]) {
+    fn any_unknown_opcode_is_rejected(op in prop_oneof![Just(0u32), 11u32..=12, 47u32..=u32::MAX]) {
         let mut bytes = [0; MAX_ENCODED];
         let size = CompositorMessage { generation: 1, event: CompositorEvent::DrawNext }.encode(&mut bytes).unwrap();
         bytes[8..12].copy_from_slice(&op.to_le_bytes());

@@ -116,9 +116,8 @@ impl Meter {
         };
         self.key = None;
         let now = now.saturating_sub(own);
-        let us = |from: u64, to: u64| {
-            u32::try_from(to.saturating_sub(from) / 1000).unwrap_or(u32::MAX)
-        };
+        let us =
+            |from: u64, to: u64| u32::try_from(to.saturating_sub(from) / 1000).unwrap_or(u32::MAX);
         self.samples[self.count % KEYS] = [
             us(pushed, seen),
             us(seen, taken),

@@ -1,6 +1,6 @@
 # GUI control protocol
 
-Protocol 2, version 13, with the 16-byte little-endian IPC header. Length counts
+Protocol 2, version 14, with the 16-byte little-endian IPC header. Length counts
 bytes after the header. Flags and padding are zero. The first eight payload
 bytes carry the connection generation.
 
@@ -40,6 +40,8 @@ bytes carry the connection generation.
 | 34 | Compositor to client | StateRequested | Empty |
 | 42 | Client to compositor | SelectActivity | Empty |
 | 43 | Compositor to client | Activity | focused u64, minimized u64 (each 0 or 1, never both 1) |
+| 45 | Client to compositor | SelectWake | bits u64 (nonzero) and one notification capability in IPC slot zero |
+| 46 | Compositor to client | WakeSelected | Empty |
 
 The codec validates message shape. The future compositor still owns geometry,
 validates damage against the registered buffer and associates an endpoint with
@@ -47,7 +49,7 @@ the current generation. Peer loss comes from the kernel IPC status. Reconnection
 transition after the supervisor supplies a replacement endpoint. Opcodes
 11 and 12 are reserved and rejected in both directions.
 Version 2 transfers a capability during RegisterBuffer. Submit refers to a
-buffer id scoped to its session. All messages except RegisterBuffer reject attachments. The
+buffer id scoped to its session. All messages except RegisterBuffer and SelectWake (version 14) reject attachments. The
 receiver validates that the memory-object capability has only READ and MAP.
 
 Version 3 adds output enumeration. After startup, request indexes from zero.
@@ -88,8 +90,8 @@ F8 requests a resize for the selected window, toggling its size between
 192 × 80 and 160 × 64 within the fixed prototype tile. Existing pixels
 remain visible until a matching resize frame is accepted and its reply is
 delivered. A size change requires a buffer registered for that configure.
-The prototype uses tightly packed BGRA rows and requires full damage for a
-pixel frame. Any area of the tile outside the new rectangle is cleared.
+The prototype uses tightly packed BGRA rows. A frame that answers a configure
+requires full damage; other frames may damage less (version 14). Any area of the tile outside the new rectangle is cleared.
 A same-size state change can be acknowledged with canonical zero damage
 and a registered buffer from the active size, without reading or displaying
 pixels. It returns Released for the serial-bearing Submit and does not
@@ -322,6 +324,26 @@ texts stay in the message buffer (`PickTexts::of`, `pick::chosen_name`),
 and `ClientMessage::encode_pick` / `CompositorMessage::encode_chosen`
 write them. The enums are copied through the compositor's call chain on
 its 16 KiB stack; inline names made them 270-400 bytes and overflowed it.
+
+Version 14 lets a frame name only what changed, and an app sleep until its
+window has an event.
+
+Submit's damage may be any nonempty rectangle inside the window when the
+configure serial is zero. The buffer still holds the whole frame: damage is
+what changed since the previous Submit on the connection. The compositor
+copies at least the damaged pixels into private memory and shows them. It
+copies the whole window when it does not have the previous frame: the first
+frame, one after a Discarded frame, or one after a size change. A rectangle
+that reaches outside the window is Malformed.
+
+SelectWake (45) carries a notification with exactly the SEND right. The
+compositor raises `bits` in it when an event waits for NextEvent or ReadKey,
+once until the app's next request, so an app can sleep on one notification
+for its window and its own sources. Raising never blocks, so a stuck app
+cannot hold the compositor up. A second SelectWake replaces the first; a
+notification that can no longer be raised is dropped. Another capability is
+Malformed. An app should still wake now and then: the notification says
+nothing when the compositor itself is gone.
 
 ### The powerbox link (protocol 7 version 2, ADR-0037 steps 4 and 4b)
 
