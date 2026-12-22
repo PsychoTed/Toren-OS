@@ -60,6 +60,10 @@ const NX: u64 = 1 << 63;
 /// borrowed from a memory object (`mm::memobj`), not owned by the tables, so
 /// `unmap` reports it and `Drop` never frees it.
 const BORROWED: u64 = 1 << 9;
+/// Software bit in a user-half leaf: the page came from `mem_map`, so
+/// `mem_protect` may change its access (`UserTables::protect`). Without `P`
+/// the program has no access, but the tables still own the page.
+const CHANGEABLE: u64 = 1 << 10;
 const ADDR: u64 = 0x000f_ffff_ffff_f000;
 const HUGE: u64 = 2 * 1024 * 1024;
 
@@ -178,9 +182,15 @@ fn next(e: &AtomicU64, user: bool) -> Result<u64, MapError> {
     Ok(v & ADDR)
 }
 
+/// Does the leaf entry `e` hold a page? Also one that nobody may access now
+/// (`Access::None`), which is not present for the CPU.
+fn holds_page(e: u64) -> bool {
+    e & (P | CHANGEABLE) != 0
+}
+
 /// Sätt en lövpost om den är ledig. Kräver `LOCK` (eller `init`).
 fn set_leaf(e: &AtomicU64, value: u64) -> Result<(), MapError> {
-    if e.load(Ordering::Acquire) & P != 0 {
+    if holds_page(e.load(Ordering::Acquire)) {
         return Err(MapError::AlreadyMapped);
     }
     e.store(value, Ordering::Release);
@@ -848,6 +858,14 @@ fn path_tables(root: u64, virt: u64) -> u64 {
     3
 }
 
+/// What a program may do with a page of its own (`mem_protect`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Access {
+    None,
+    Read,
+    ReadWrite,
+}
+
 impl UserTables {
     /// Ny, tom användarhalva. Kärnhalvan kopieras från kärnans rot, som är
     /// fryst (`freeze_kernel_half`), så kopian gäller för alltid.
@@ -941,12 +959,48 @@ impl UserTables {
         self.leaf(virt).map(|l| l.load(Ordering::Acquire)).is_some_and(|e| e & P != 0 && e & BORROWED == 0)
     }
 
-    /// Take write access away from the page at `virt`; nothing else in the
-    /// entry changes. The caller does the TLB shootdown.
+    /// Take write access away from the page at `virt` for good: `protect`
+    /// refuses it from now on. The caller does the TLB shootdown.
     pub fn remove_write(&mut self, virt: u64) {
         if let Some(leaf) = self.leaf(virt) {
             // Atomic: the CPU may set A/D bits at the same time (DOS-014).
-            leaf.fetch_and(!W, Ordering::AcqRel);
+            leaf.fetch_and(!(W | CHANGEABLE), Ordering::AcqRel);
+        }
+    }
+
+    /// Like `map`, for a page whose access the program may change later
+    /// (`protect`). Never executable.
+    pub fn map_changeable(&mut self, virt: u64, phys: u64, flags: MapFlags) -> Result<(), MapError> {
+        self.map(virt, phys, flags)?;
+        if !flags.exec
+            && let Some(leaf) = self.leaf(virt)
+        {
+            leaf.fetch_or(CHANGEABLE, Ordering::AcqRel);
+        }
+        Ok(())
+    }
+
+    /// Whether `protect` may change the page at `virt`. That it cannot be
+    /// executed is checked too: this is where W^X would break.
+    pub fn changeable(&self, virt: u64) -> bool {
+        const NEEDED: u64 = CHANGEABLE | NX;
+        self.leaf(virt).is_some_and(|l| l.load(Ordering::Acquire) & (NEEDED | BORROWED) == NEEDED)
+    }
+
+    /// Change what the program may do with the `changeable` page at `virt`.
+    /// The page stays where it is, and never becomes executable. The caller
+    /// does the TLB shootdown.
+    pub fn protect(&mut self, virt: u64, access: Access) {
+        let bits = match access {
+            // Not present, rather than present without `U`: SMAP stops the
+            // kernel only at pages with `U`.
+            Access::None => 0,
+            Access::Read => P,
+            Access::ReadWrite => P | W,
+        };
+        if let Some(leaf) = self.leaf(virt) {
+            // The CPU may set A/D bits meanwhile (DOS-014).
+            leaf.update(Ordering::AcqRel, Ordering::Acquire, |e| e & !(P | W) | bits);
         }
     }
 
@@ -997,7 +1051,7 @@ impl UserTables {
     /// caller does a shootdown before the page is used for anything else.
     pub fn unmap(&mut self, virt: u64) -> Option<(u64, bool)> {
         let old = self.leaf(virt)?.swap(0, Ordering::AcqRel);
-        (old & P != 0).then_some((old & ADDR, old & BORROWED != 0))
+        holds_page(old).then_some((old & ADDR, old & BORROWED != 0))
     }
 
     /// Slå upp en adress i användarhalvan: (fysisk adress, post).
@@ -1016,12 +1070,11 @@ impl Drop for UserTables {
         fn free_table(t: u64, level: u32) {
             for e in entries(t).iter() {
                 let v = e.swap(0, Ordering::AcqRel);
-                if v & P == 0 {
-                    continue;
-                }
                 if level > 0 {
-                    free_table(v & ADDR, level - 1);
-                } else if v & BORROWED == 0 {
+                    if v & P != 0 {
+                        free_table(v & ADDR, level - 1);
+                    }
+                } else if holds_page(v) && v & BORROWED == 0 {
                     // SAFETY: lövet lämnades till tabellerna med into_raw i `map`.
                     unsafe { frame::free_raw(v & ADDR, 0) };
                 }

@@ -99,9 +99,7 @@ What a program does not have there yet:
   the end of the input, which the kernel does not pass on as a key,
 * a second thread or process (kernel items 6 and 7),
 * signals that arrive while it computes, and handlers for its own faults (item 5),
-* dynamic linking (item 8),
-* `mprotect` to no access is remembered but not enforced, and read-only memory cannot be made writable
-  again (item 4).
+* dynamic linking (item 8).
 
 The runtime has 4 MiB for its own bookkeeping, and the program 1 MiB of stack.
 
@@ -253,8 +251,8 @@ None of these is only for Linux; [API.md](API.md) lists most of them for native 
    launcher can put the runtime and the program's code into one file (ADR-0042).
 3. **System calls of a Linux process delivered to its runtime** (ADR-0017 requirement 2, only this
    part of it): *done (ABI 0.46, `syscall_redirect`)*. The way back needs no kernel call.
-4. **`mem_protect`**: change mapped pages between no access, read and write. Today memory can only be
-   mapped and unmapped. Later `mem_reserve` (ADR-0039) for programs that reserve much more than they use.
+4. **`mem_protect`**: *done (ABI 0.48)*. Changes mapped pages between no access, read, and read and write.
+   Later `mem_reserve` (ADR-0039) for programs that reserve much more than they use.
 5. **Faults delivered to the runtime** (the rest of requirement 2), which signals such as `SIGSEGV`
    are made of, and an **interruption** of a running program at a time or by another thread, for timers
    and `kill`. The runtime also reads and sets the interrupted thread's floating point state, because a

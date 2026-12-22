@@ -38,7 +38,7 @@ use super::frame::{self, PhysicalBlock};
 use super::memobj::MemObject;
 use super::tryarc::TryArc;
 use super::{MapError, MapFlags, PAGE_SIZE};
-use crate::arch::paging::{USER_END, UserTables};
+use crate::arch::paging::{Access, USER_END, UserTables};
 use crate::sync::Mutex;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -125,6 +125,15 @@ pub enum MapObjectError {
     Revoked,
 }
 
+/// A TLB shootdown for a range of any size: a core has its interrupts off for
+/// 64 pages at a time.
+fn shootdown_in_batches(virt: u64, pages: u64) {
+    const BATCH: u64 = 64;
+    for done in (0..pages).step_by(BATCH as usize) {
+        crate::arch::smp::tlb_shootdown(virt + done * PAGE_SIZE, (pages - done).min(BATCH));
+    }
+}
+
 impl AddressSpace {
     pub fn new() -> Result<Arc<AddressSpace>, MapError> {
         let tables = UserTables::new()?;
@@ -207,7 +216,7 @@ impl AddressSpace {
             let mut mapped = 0;
             for page in frames.by_ref() {
                 let v = virt + mapped * PAGE_SIZE;
-                match t.map(v, page.phys(), flags) {
+                match t.map_changeable(v, page.phys(), flags) {
                     Ok(()) => {
                         let _ = page.into_raw();
                         self.pages.fetch_add(1, Ordering::Relaxed);
@@ -337,7 +346,8 @@ impl AddressSpace {
     /// Make `pages` pages from `virt` (page-aligned) read-only (DOS-234).
     /// All or nothing: `false`, and nothing changed, unless every page is
     /// mapped and the process's own (a memory object's pages have their
-    /// rights from its capability). On return no core can write to them.
+    /// rights from its capability). On return no core can write to them, and
+    /// `protect` cannot give the access back.
     pub fn make_read_only(&self, virt: u64, pages: u64) -> bool {
         let Some(end) = pages.checked_mul(PAGE_SIZE).and_then(|len| virt.checked_add(len)) else { return false };
         {
@@ -348,7 +358,29 @@ impl AddressSpace {
             (virt..end).step_by(PAGE_SIZE as usize).for_each(|v| t.remove_write(v));
         }
         // Another core may still have the writable translation.
-        crate::arch::smp::tlb_shootdown(virt, pages);
+        shootdown_in_batches(virt, pages);
+        true
+    }
+
+    /// Change the access to `pages` pages from `virt` (page-aligned). All or
+    /// nothing: `false`, and nothing changed, unless every page came from
+    /// `map_new` and is not locked by `make_read_only`. The contents and the
+    /// space's page count stay, also without access. On return every core
+    /// uses the new access.
+    pub fn protect(&self, virt: u64, pages: u64, access: Access) -> bool {
+        let Some(end) = pages.checked_mul(PAGE_SIZE).and_then(|len| virt.checked_add(len)) else { return false };
+        {
+            let mut t = self.tables.lock();
+            if !(virt..end).step_by(PAGE_SIZE as usize).all(|v| t.changeable(v)) {
+                return false;
+            }
+            (virt..end).step_by(PAGE_SIZE as usize).for_each(|v| t.protect(v, access));
+        }
+        // No page is freed, so this can come after the lock. Also when access
+        // was only added (a write through an old read-only translation would
+        // fault), and when the entry was as wanted or not present: another
+        // thread may have changed it just now, and not come to this line yet.
+        shootdown_in_batches(virt, pages);
         true
     }
 

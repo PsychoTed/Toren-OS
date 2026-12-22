@@ -76,6 +76,31 @@ fn main() {
     show!("map more than everything", MMAP, 0, usize::MAX, 0, 0x22, usize::MAX, 0);
     show!("map at an odd address", MMAP, 0x10_0001, PAGE, 3, 0x32, usize::MAX, 0);
 
+    // Access that goes away and comes back. What the pages hold stays.
+    let area = call(MMAP, [0, 2 * PAGE, 3, 0x22, usize::MAX, 0]) as usize;
+    let letter = area as *mut u8;
+    // SAFETY: mapped and writable.
+    unsafe { letter.write_volatile(b'a') };
+    for (access, protection) in [
+        ("no access", 0),
+        ("read", 1),
+        ("no access", 0),
+        ("write", 3),
+        ("read", 1),
+        ("read again", 1),
+        ("write", 3),
+    ] {
+        println!("{access}");
+        show!("protect both", MPROTECT, area, 2 * PAGE, protection);
+        show!("the system reads it", WRITE, 1, area, 1);
+        show!("the system writes to it", CLOCK_GETTIME, 1, area + PAGE);
+        if protection == 3 {
+            // SAFETY: writable again.
+            unsafe { letter.write_volatile(letter.read_volatile() + 1) };
+        }
+    }
+    show!("unmap it", MUNMAP, area, 2 * PAGE);
+
     let area = call(MMAP, [0, 8 * PAGE, 3, 0x22, usize::MAX, 0]) as usize;
     println!("area ok: {}", area.is_multiple_of(PAGE));
     let byte = |page: usize| (area + page * PAGE) as *mut u8;

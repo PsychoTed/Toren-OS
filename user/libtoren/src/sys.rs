@@ -347,6 +347,25 @@ pub unsafe fn thread_set_base(which: u64, value: u64) -> Result<(), Error> {
     invoke(9, [which, value, 0, 0, 0, 0]).map(|_| ())
 }
 
+/// What a program may do with a page of its own.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u64)]
+pub enum Access {
+    None = 0,
+    Read = 1,
+    ReadWrite = 3,
+}
+
+/// Change the access to pages from [`mem_map`], all or nothing. What they hold stays, also
+/// without access.
+///
+/// # Safety
+/// No thread may use them in a way that the new access does not allow, and no reference to them may
+/// live on that needs more.
+pub unsafe fn mem_protect(address: u64, length: u64, access: Access) -> Result<u64, Error> {
+    invoke(50, [address, length, access as u64, 0, 0, 0])
+}
+
 /// Take write access away from the process's own pages for good.
 ///
 /// # Safety

@@ -112,6 +112,10 @@ of the shipped kernel (when decided: 380 KiB with self-tests, 272 KiB without).
   startup page and mapping window every time (DOS-228), and checks the extreme random values.
   `user_relro` checks `mem_read_only` and that a program that writes to its relocated tables is
   stopped by a page fault (DOS-234).
+  `mem_protect` changes 130 pages between all kinds of access and checks contents, quota, shootdowns, refusals and that no
+  page is lost; `user_protect` does it from a program, with a second thread that uses the page 2000 times
+  right after a change, and with a last access that must end the program. QEMU's TCG looks up a page again before it
+  faults, so a missing shootdown after added access would show only in the count, under KVM or on hardware.
   `user_fpu` runs more programs than CPUs with every x87 and SSE register full, checks that each keeps its own
   through system calls, preemption and moves between CPUs, and that new processes and threads find only the
   initial values (DOS-233). QEMU's TCG never raises #XM, so that part is only tested under KVM and on hardware.

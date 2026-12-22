@@ -1085,6 +1085,30 @@ pub fn test_user_relro() -> bool {
     ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
 }
 
+/// Self-test of `mem_protect` from a program: `elftest protect <last access>`
+/// checks the call, then two threads on it, and at last does something that the
+/// page does not allow, which must end it with a page fault (vector 14).
+#[cfg(feature = "selftest")]
+pub fn test_user_protect() -> bool {
+    use process::ExitStatus;
+    let Some(module) = find_any("elftest") else { return false };
+    let threads = crate::sched::list().len();
+    let kept = crate::selftest::kept_frames();
+    let mut ok = true;
+    for args in ["protect read none", "protect write none", "protect write read"] {
+        let mut status = None;
+        let out = crate::syscall::capture_debug_write(|| {
+            crate::usertest::expect_user_fault();
+            status = start_any(module, args).ok().and_then(|p| p.wait(20_000));
+        });
+        if status != Some(ExitStatus::Faulted(14)) || out != b"elftest: last access\n" {
+            crate::test::line(format_args!("user_protect {:?} {:?} {:?}", args, status, core::str::from_utf8(&out)));
+            ok = false;
+        }
+    }
+    ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
+}
+
 /// Self-test of address-space randomization (DOS-228):
 ///
 /// - The places the extreme random values pick are inside their regions:
