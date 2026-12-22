@@ -277,6 +277,13 @@ granted objects and returns `PermissionDenied` elsewhere.
    allow" checkbox and persistent grants, and `RecentFiles` answers. Revocation on app exit is delivered between dialogs (`AppGone` waits while a dialog is
    open), which can delay it by one dialog.
 
+   *Amended for GUI-171 (2026-12-22):* the app chooses when its dialog opens, so it could invite a
+   double click whose second press lands on Open or Save. The compositor therefore drops key and
+   button presses for a trusted window for half a second, counted from its first frame and again each
+   time it returns to the front (`dialog_guard.rs`). It judges a press by the kernel's time stamp, so
+   one that waited in the queue while the dialog was drawn is dropped too. Closing the dialog from
+   its title bar, switching windows and the secure attention keys always work.
+
    *Amended in step 4b (2026-12-20):* the parts moved out of step 4, with these choices:
    - **Opening the page.** The compositor draws a padlock button left of minimize in every launched
      app's title bar (not the terminal's, not a dialog's) instead of a title-bar menu, since there is
