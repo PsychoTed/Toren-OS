@@ -23,3 +23,16 @@ This result covers the single-vCPU test guest with nested KVM. Bare-metal Toren,
 a Linux guest, device passthrough with IOMMU, and ARM virtualization were outside
 this run. The next design milestone is a VMM in userspace once capabilities
 and IPC are available.
+
+## December 22, 2026: with SSE for user programs
+
+John ran the extended and restrictions tests again after user programs got x87 and SSE
+(PR #685), which makes the kernel save and load those registers at every thread switch.
+
+| Linux Mint host | Toren version | Extended | Restrictions |
+| --- | --- | --- | --- |
+| Intel Core i5-3230M | `2f10e9e` (`main` with PR #685) | Pass | Pass |
+| AMD E2-9000e Radeon R2 | `main` after `git pull`, commit not confirmed | Pass | Pass |
+
+The basic test was not run again. The results are the test runner's verdicts; the logs were
+not collected.
