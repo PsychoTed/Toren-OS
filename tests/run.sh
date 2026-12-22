@@ -434,6 +434,7 @@ run_case_once() {
         truncate -s 40M "$fat" || return 1
         mformat -i "$fat" -T 81920 -h 64 -s 32 -F :: || return 1
         mcopy -i "$fat" "$LINUX_PROGRAMS/linux-hello" ::/hello || return 1
+        mcopy -i "$fat" "$LINUX_DISK"/* ::/ || return 1
         python3 -I tests/gpt_disk.py stick "$tfs_disk" "$fat" || return 1
         rm -f "$fat"
         devices=(-device pcie-root-port,id=virtio-port
@@ -631,6 +632,7 @@ run_case_once() {
         fi
     ) &
     local wpid=$!
+    # The scripts that type get as long as QEMU, so that one that hangs fails its case and not the whole run.
     local input_pid="" events_pid=""
     if [[ "$name" = reboot* ]]; then
         python3 -I tests/qmp_events.py "$OUT/$name.qmp" "$TIMEOUT" > "$OUT/$name.events" 2>&1 &
@@ -638,19 +640,19 @@ run_case_once() {
     fi
     if [[ "$name" = xhci-driver || "$name" = usb-keyboard-boot || "$name" = usb-keyboard-shell ||
         "$name" = usb-hub-shell ]]; then
-        python3 -I tests/xhci_input.py "$OUT/$name.mon" "$OUT/$name.log" "$name" >"$OUT/$name.input" 2>&1 &
+        timeout "$TIMEOUT" python3 -I tests/xhci_input.py "$OUT/$name.mon" "$OUT/$name.log" "$name" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
     if [[ "$name" = linux-programs ]]; then
-        python3 -I tests/linux_programs.py "$OUT/$name.mon" "$OUT/$name.log" "$LINUX_PROGRAMS" >"$OUT/$name.input" 2>&1 &
+        timeout "$TIMEOUT" python3 -I tests/linux_programs.py "$OUT/$name.mon" "$OUT/$name.log" "$LINUX_PROGRAMS" "$LINUX_DISK" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
     if [[ "$name" = @(usb-net|driver-vm-usb) ]]; then
-        python3 -I tests/usb_net.py "$OUT/$name.mon" "$OUT/$name.log" "$name" >"$OUT/$name.input" 2>&1 &
+        timeout "$TIMEOUT" python3 -I tests/usb_net.py "$OUT/$name.mon" "$OUT/$name.log" "$name" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
     if [[ "$name" = driver-vm-wifi ]]; then
-        python3 -I tests/driver_vm_wifi.py "$OUT/$name.mon" "$OUT/$name.log" >"$OUT/$name.input" 2>&1 &
+        timeout "$TIMEOUT" python3 -I tests/driver_vm_wifi.py "$OUT/$name.mon" "$OUT/$name.log" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
     if [[ "$name" = hwtest-* ]]; then
@@ -1368,6 +1370,7 @@ fi
 # Linux programs for `linux-programs`: static, at a fixed and at any address, with musl from the
 # Rust target `x86_64-unknown-linux-musl`. The same sources as the host tests in linux/.
 LINUX_PROGRAMS=$OUT/linux-programs
+LINUX_DISK=$OUT/linux-disk
 if grep -q '^linux-programs ' <<< "$selected"; then
     mkdir -p "$LINUX_PROGRAMS"
     while read -r out source model; do
@@ -1381,6 +1384,13 @@ linux-lines lines pie
 linux-disk disk static
 linux-threads threads static
 linux-terminal terminal static"
+    # One with this system's glibc, and the loader and the libraries that it needs.
+    rm -rf "$LINUX_DISK"
+    mkdir -p "$LINUX_DISK"
+    rustc --edition=2024 -O --target x86_64-unknown-linux-gnu -C strip=symbols \
+        -o "$LINUX_DISK/loading" linux/tests/programs/loading.rs ||
+        { echo "The dynamically linked Linux test program failed to build." >&2; exit 2; }
+    ldd "$LINUX_DISK/loading" | grep -o '/[^ :]*' | while read -r library; do cp -L "$library" "$LINUX_DISK/"; done
 fi
 
 echo "$selected" | awk '{print $5, $6}' | sort -u | while read -r v k; do make_iso "$v" "$k"; done
@@ -1430,7 +1440,7 @@ run_case() {
 }
 
 export -f run_case_once run_case tfs_recovery_check
-export TFS_RECOVERY LINUX_PROGRAMS OUT TIMEOUT OVMF KERNEL KERNEL_SELFTEST SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
+export TFS_RECOVERY LINUX_PROGRAMS LINUX_DISK OUT TIMEOUT OVMF KERNEL KERNEL_SELFTEST SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
 # Keep the timer and 20-vCPU parking cases away from the parallel batch.
 # DOS-192: the parking case has aborted in QEMU's host RAM code under load.
 # Keep the vCPU count and accelerator, and propagate any repeat abort.

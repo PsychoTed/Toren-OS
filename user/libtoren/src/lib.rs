@@ -12,8 +12,8 @@ pub use ipc::{Endpoint, Message, Notification, ReplyToken};
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
 pub use sys::relocate;
 pub use sys::{
-    Access, PANIC_EXIT_CODE, PANIC_TEXT_MAX, WINDOW_SPAN, display_info, enter, mem_map,
-    mem_make_code, mem_map_object, mem_protect, mem_read_only, mem_unmap, panic_exit, panic_text,
+    Access, PANIC_EXIT_CODE, PANIC_TEXT_MAX, WINDOW_SPAN, display_info, enter, mem_make_code,
+    mem_map, mem_map_object, mem_protect, mem_read_only, mem_unmap, panic_exit, panic_text,
     syscall_redirect, thread_create, thread_exit, thread_set_base, window,
 };
 

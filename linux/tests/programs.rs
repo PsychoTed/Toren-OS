@@ -511,6 +511,17 @@ fn sockets_with_names() {
 }
 
 #[test]
+fn code_that_is_loaded_later() {
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let program = compile("loading", linked);
+        let mut f = Folder::new("loading");
+        f.needs(&program);
+        let ours = compare_in(&f, &program, &[program.to_str().unwrap()], b"");
+        assert_eq!(ours.status, Some(5));
+    }
+}
+
+#[test]
 fn threads() {
     for linked in [Linked::Static, Linked::Dynamic] {
         let program = compile("threads", linked);

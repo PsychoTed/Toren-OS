@@ -120,6 +120,8 @@ of the shipped kernel (when decided: 380 KiB with self-tests, 272 KiB without).
   page is lost; `user_protect` does it from a program, with a second thread that uses the page 2000 times
   right after a change, and with a last access that must end the program. QEMU's TCG looks up a page again before it
   faults, so a missing shootdown after added access would show only in the count, under KVM or on hardware.
+  `user_code` does the same with code (ADR-0047): what is refused, in a native program everything, then new code in the same
+  place 1000 times, which two threads run, and a last access that must end the program.
   `on_demand` maps 512 pages on demand and counts what each touch costs, by a program and by the kernel, through
   `mem_protect`, `mem_read_only`, a mapping in the way, unmapping and the end of the space. `on_demand_smp` lets several CPUs touch
   the same pages while one changes and unmaps them. `user_demand` does it from a program: two threads add to the same
@@ -942,6 +944,8 @@ partition, `disk` saves files that a second run and the shell read back, `thread
 the signal to a thread that computes, and `lines` reads lines typed to it, in two threads, and
 once more until Ctrl+D. `terminal` asks for the terminal's settings and changes them: a hidden word, and then each
 key at once. On the host it runs on a pseudoterminal, with the same keys.
+`loading` is linked with the glibc of the computer that runs the tests, and is copied to Toren with its loader and
+libraries. It makes code while it runs, and then starts itself again with `execve`.
 It needs the Rust target `x86_64-unknown-linux-musl`.
 
 The QEMU case `usb-net` boots Toren with a USB network adapter on a network inside QEMU. `tests/usb_net.py` waits for the

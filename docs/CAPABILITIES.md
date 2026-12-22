@@ -1,6 +1,6 @@
 # Capabilities
 
-Status: 0.5 steps 1–4 implemented (tables, rights, derivation, revocation, budget, syscalls 10–14 in [ABI.md](ABI.md); `kernel/src/cap.rs`; transfer over IPC and notifications in [IPC.md](IPC.md); `cap list` in the shell) (implementation choices in [ADR-0023](adr/0023-capabilities-and-ipc-implementation.md)). Object kinds today: endpoint, notification, memory object, input queue, input source, PCI device, power, spawner, process, console, system-info, launcher and console-host (ABI 0.33); the `once` flag exists (DOS-060). Invariants I1–I5 and I9 in
+Status: 0.5 steps 1–4 implemented (tables, rights, derivation, revocation, budget, syscalls 10–14 in [ABI.md](ABI.md); `kernel/src/cap.rs`; transfer over IPC and notifications in [IPC.md](IPC.md); `cap list` in the shell) (implementation choices in [ADR-0023](adr/0023-capabilities-and-ipc-implementation.md)). Object kinds today: endpoint, notification, memory object, input queue, input source, PCI device, power, spawner, process, console, system-info, launcher, console-host (ABI 0.33) and new-code (ABI 0.56); the `once` flag exists (DOS-060). Invariants I1–I5 and I9 in
 [SECURITY_MODEL.md](SECURITY_MODEL.md) are the requirements. Binary representation is stated in [ABI.md](ABI.md).
 
 ## What a capability is

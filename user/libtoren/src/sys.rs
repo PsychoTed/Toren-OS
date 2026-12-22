@@ -374,7 +374,10 @@ pub unsafe fn mem_protect(address: u64, length: u64, access: Access) -> Result<u
 /// As for [`mem_protect`], and what the pages hold must be code that may run in this process.
 pub unsafe fn mem_make_code(address: u64, length: u64, right: crate::Handle) -> Result<u64, Error> {
     const READ_EXECUTE: u64 = 5;
-    invoke(50, [address, length, READ_EXECUTE, right.raw().into(), 0, 0])
+    invoke(
+        50,
+        [address, length, READ_EXECUTE, right.raw().into(), 0, 0],
+    )
 }
 
 /// Take write access away from the process's own pages for good.

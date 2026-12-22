@@ -452,6 +452,7 @@ impl Shell {
         keyboard: &Keyboard,
     ) -> Result<OwnedHandle, Failed> {
         let spawner = self.spawner.ok_or(Error::CapDenied)?;
+        let new_code = self.new_code.ok_or(Error::CapDenied)?;
         let (runtime, runtime_len) = launch::image(launcher, RUNTIME)?;
         let tfs = self.tfs.ok_or(Error::CapDenied)?;
         let (program, len) = if name.starts_with('/') {
@@ -489,6 +490,7 @@ impl Shell {
             ),
             grant("files", folder.handle(), rights::SEND),
             grant("console", self.out.console, rights::WRITE),
+            grant("new-code", new_code, rights::EXECUTE),
         ];
         let image = image.handle();
         Ok(process_spawn_as(
