@@ -119,7 +119,15 @@ impl Endpoint0 {
                 break;
             }
         }
-        let Some(info) = found else { return Ok(None) };
+        let Some(info) = found else {
+            if configurations > ecm::MAX_CONFIGURATIONS {
+                report(format_args!(
+                    "xhci-driver: {place} has {configurations} configurations, only the first {} were tried\n",
+                    ecm::MAX_CONFIGURATIONS,
+                ));
+            }
+            return Ok(None);
+        };
         if rings.network_slot != 0 {
             report(format_args!(
                 "xhci-driver: {place} network adapter skipped: another one is in use\n"

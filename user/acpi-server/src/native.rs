@@ -204,6 +204,27 @@ fn report(blob: &'static [u8], nvs: &'static [NvsRange]) -> (u32, Report) {
             report.bad_checksums
         ));
     }
+    // A device whose identification failed may be the touchpad one looks for (DOS-237).
+    let unidentified = || {
+        report
+            .devices
+            .iter()
+            .filter(|d| !d.is_i2c_hid() && !d.errors.is_empty())
+    };
+    for device in unidentified().take(4) {
+        for (method, error) in &device.errors {
+            say(&format!(
+                "acpi-server: {} not fully identified: {method} failed: {error}\n",
+                device.path
+            ));
+        }
+    }
+    let more = unidentified().count().saturating_sub(4);
+    if more > 0 {
+        say(&format!(
+            "acpi-server: {more} more devices not fully identified\n"
+        ));
+    }
     for device in report.devices.iter().filter(|d| d.is_i2c_hid()) {
         let state = if device.present() { "" } else { "(absent) " };
         say(&format!("acpi-server: i2c-hid {state}{device}\n"));
@@ -262,6 +283,17 @@ fn answer(report: &Report, device: u8, function: u8) -> protocol::Answer {
         .iter()
         .filter(|d| d.is_i2c_hid())
         .filter_map(|d| Some((d, d.i2c.iter().find(|b| b.controller == controller.path)?)));
+    let skipped = on_controller
+        .clone()
+        .count()
+        .saturating_sub(protocol::MAX_DEVICES);
+    if skipped > 0 {
+        say(&format!(
+            "acpi-server: {} has {skipped} more i2c-hid devices than the limit of {}: skipped\n",
+            controller.path,
+            protocol::MAX_DEVICES
+        ));
+    }
     for (device, bus) in on_controller.take(protocol::MAX_DEVICES) {
         let mut flags = 0;
         if bus.ten_bit {

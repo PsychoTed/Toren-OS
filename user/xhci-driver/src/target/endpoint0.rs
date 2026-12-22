@@ -669,6 +669,13 @@ impl Endpoint0 {
                 "xhci-driver: {place} boot HID keyboards={} mice={}\n",
                 config.keyboards, config.mice,
             ));
+            if config.reports_skipped > 0 {
+                report(format_args!(
+                    "xhci-driver: {place} {} HID interfaces skipped: limit {}\n",
+                    config.reports_skipped,
+                    crate::descriptor::MAX_REPORT_INTERFACES,
+                ));
+            }
             for (kind, candidate) in [("keyboard", config.keyboard), ("mouse", config.mouse)] {
                 if let Some(endpoint) = candidate {
                     report(format_args!(
@@ -1096,7 +1103,20 @@ impl Endpoint0 {
                 continue;
             };
             let bytes = &buffer[..actual];
-            let layouts = report::layouts(bytes).unwrap_or_default();
+            if actual < usize::from(candidate.report_length) {
+                report(format_args!(
+                    "xhci-driver: {place} interface {} report descriptor incomplete: read {actual} of {} bytes (limit {MAX_CONFIG_SIZE})\n",
+                    ep.interface, candidate.report_length,
+                ));
+            }
+            let parsed = report::layouts(bytes);
+            if parsed.is_none() {
+                report(format_args!(
+                    "xhci-driver: {place} interface {} skipped: report descriptor malformed or over a parser limit\n",
+                    ep.interface,
+                ));
+            }
+            let layouts = parsed.unwrap_or_default();
             // One line per interface: which top-level collections (usage
             // page:usage) and report IDs it has, e.g. 000d:0005 = touch pad.
             let mut summary = [0u8; report::MAX_APPLICATIONS * 18];
@@ -1122,6 +1142,33 @@ impl Endpoint0 {
                 ep.interface,
                 core::str::from_utf8(&summary[..used]).unwrap_or(""),
             ));
+            // A collection that is there but cannot be used must not look like one that is
+            // missing: the reader of the log would search in the wrong place.
+            for (kind, usage, bytes) in [
+                (
+                    "keyboard",
+                    report::KEYBOARD,
+                    layouts.keyboard.map(|k| k.bytes),
+                ),
+                ("mouse", report::MOUSE, layouts.mouse.map(|m| m.bytes)),
+            ] {
+                let declared = layouts
+                    .applications
+                    .iter()
+                    .flatten()
+                    .any(|(u, _)| *u == usage);
+                match bytes {
+                    None if declared => report(format_args!(
+                        "xhci-driver: {place} interface {} {kind} skipped: no report layout this driver supports\n",
+                        ep.interface,
+                    )),
+                    Some(bytes) if bytes > ep.max_packet => report(format_args!(
+                        "xhci-driver: {place} interface {} {kind} skipped: {bytes}-byte report over the endpoint's {}-byte packet\n",
+                        ep.interface, ep.max_packet,
+                    )),
+                    _ => {}
+                }
+            }
             let keyboard = layouts
                 .keyboard
                 .filter(|k| k.bytes <= ep.max_packet && found.keyboard.is_none());
