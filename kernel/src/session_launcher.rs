@@ -8,6 +8,7 @@ use super::{Grant, Module, SESSION_GUI_CAP, StartError, launch_display, start_mo
 use crate::cap::{Endpoint, Object, Table, rights};
 use crate::ipc::{self, Deadline, Pending, Received};
 use crate::process::{Process, SpawnError};
+use crate::programs::theme_import::Importer;
 use crate::programs::spawn::ChildRecordRef;
 use crate::{arch, display, sched, syscall};
 use alloc::sync::{Arc, Weak};
@@ -26,7 +27,11 @@ pub(super) const GRANT_KEYMAP: u32 = 1 << 1;
 /// reads them from the manifest and checks every pick itself.
 pub(super) const GRANT_FILES: u32 = 1 << 2;
 pub(super) const GRANT_FILES_RW: u32 = 1 << 3;
-const GRANTS: u32 = GRANT_SETTINGS_READ | GRANT_KEYMAP | GRANT_FILES | GRANT_FILES_RW;
+/// `theme-import` (ADR-0043): the app may ask the theme import worker. The
+/// desktop's build gives it to the Settings app only.
+pub(super) const GRANT_THEME_IMPORT: u32 = 1 << 4;
+const GRANTS: u32 =
+    GRANT_SETTINGS_READ | GRANT_KEYMAP | GRANT_FILES | GRANT_FILES_RW | GRANT_THEME_IMPORT;
 /// The longest module name a request may carry (a startup block name).
 const NAME_MAX: usize = 24;
 /// Apps from the launcher that may run at once (ADR-0033 section 8). Each
@@ -115,17 +120,21 @@ pub(super) fn start(module: &'static Module) -> Result<Arc<Process>, StartError>
     let (object, receiver) = endpoint(&table)?;
     let claim = display::claim_session().map_err(StartError::Display)?;
     let compositor = launch_compositor(module, claim, object)?;
+    let importer = Importer::start();
     let started = arch::monotonic_ns();
     let original = compositor.clone();
     if let Err(error) = sched::spawn("session-launcher", move || {
         let mut admission = Admission::default();
         let mut budget = RestartBudget::default();
         let (mut current, mut receiver, mut started) = (original, receiver, started);
+        let mut importer = importer;
         loop {
-            serve(&table, receiver, &mut admission, &|| {
+            serve(&table, receiver, &mut admission, importer.as_ref(), &|| {
                 current.status().is_some()
             });
             current.wait_for_exit();
+            // Its worker ends with it; a new desktop gets a new one.
+            drop(importer.take());
             let reservation = display::take_restart_at(current.id);
             drop(current);
             let Some((claim, exited_at)) = reservation else {
@@ -142,6 +151,7 @@ pub(super) fn start(module: &'static Module) -> Result<Arc<Process>, StartError>
                 Ok(replacement) => {
                     started = arch::monotonic_ns();
                     current = replacement;
+                    importer = Importer::start();
                     receiver = next_receiver;
                 }
                 Err(error) => {
@@ -245,7 +255,13 @@ fn launcher_grant(object: Object) -> Grant<'static> {
     }
 }
 
-fn serve(table: &Table, receiver: u32, admission: &mut Admission, stopping: &dyn Fn() -> bool) {
+fn serve(
+    table: &Table,
+    receiver: u32,
+    admission: &mut Admission,
+    importer: Option<&Importer>,
+    stopping: &dyn Fn() -> bool,
+) {
     let pending = Pending::new();
     let deadline = Deadline::from_ns(u64::MAX);
     while let Ok(request) = ipc::recv(table, &pending, receiver, 4 + NAME_MAX, deadline, stopping) {
@@ -253,7 +269,7 @@ fn serve(table: &Table, receiver: u32, admission: &mut Admission, stopping: &dyn
             ipc::abort(&pending, request.token);
             break;
         }
-        if let Err(error) = launch(table, &pending, admission, &request) {
+        if let Err(error) = launch(table, &pending, admission, importer, &request) {
             ipc::reject(&pending, request.token, error);
             sched::yield_now();
         }
@@ -265,6 +281,7 @@ fn launch(
     table: &Table,
     pending: &Pending,
     admission: &mut Admission,
+    importer: Option<&Importer>,
     request: &Received,
 ) -> Result<(), u64> {
     if request.count != 0 {
@@ -294,7 +311,7 @@ fn launch(
         let app = if app == TERMINAL {
             start_terminal(module, arch::keymap().code(), &[gui], Some(&record))
         } else {
-            start_app(module, grants, &[gui], Some(&record))
+            start_app(module, grants, &[gui], importer, Some(&record))
         }
         .map_err(start_status)?;
         Ok((app, record))
@@ -359,17 +376,22 @@ fn start_recorded(module: &'static Module, args: &str, grants: &[Grant], record:
 }
 
 /// Start an app with its window capabilities and the grants its manifest
-/// asks for (`GRANT_*`, ADR-0036): settings read access and the keyboard
-/// layout as its argument. Nothing else, whatever the manifest says.
+/// asks for (`GRANT_*`, ADR-0036): settings read access, the keyboard
+/// layout as its argument and the theme import worker, when `importer` runs.
+/// Nothing else, whatever the manifest says.
 pub(super) fn start_app(
-    module: &'static Module, requested: u32, gui: &[Grant], record: Option<&ChildRecordRef>,
+    module: &'static Module, requested: u32, gui: &[Grant], importer: Option<&Importer>,
+    record: Option<&ChildRecordRef>,
 ) -> Result<Arc<Process>, StartError> {
     let mut grants = alloc::vec::Vec::new();
-    grants.try_reserve_exact(gui.len() + 1).map_err(|_| StartError::NoMemory)?;
+    grants.try_reserve_exact(gui.len() + 2).map_err(|_| StartError::NoMemory)?;
     grants.extend(gui.iter().map(|g| Grant { name: g.name, object: g.object.clone(), rights: g.rights, under: g.under, flags: g.flags }));
     if requested & GRANT_SETTINGS_READ != 0 {
         // Get and watch only (GUI-082): an app cannot change the theme or language.
         grants.extend(crate::settings::read_grant());
+    }
+    if requested & GRANT_THEME_IMPORT != 0 {
+        grants.extend(importer.map(Importer::app_grant));
     }
     let args = if requested & GRANT_KEYMAP != 0 { arch::keymap().code() } else { "" };
     start_recorded(module, args, &grants, record)
@@ -549,7 +571,7 @@ pub(crate) fn test() -> bool {
         let parsed = parse(&request_bytes("some-app", all)) == Ok(("some-app", all))
             && parse(&request_bytes("app-2", 0)) == Ok(("app-2", 0))
             && [
-                request_bytes("some-app", 1 << 4),
+                request_bytes("some-app", 1 << 5),
                 request_bytes("some-app", GRANT_FILES_RW),
                 request_bytes(TERMINAL, GRANT_SETTINGS_READ),
                 request_bytes("Some-App", 0),
@@ -645,7 +667,7 @@ pub(crate) fn test() -> bool {
         .ok()?;
 
         let mut admission = Admission::default();
-        serve(&table, receiver, &mut admission, &|| {
+        serve(&table, receiver, &mut admission, None, &|| {
             stopping.load(Ordering::Acquire)
         });
         let dead = matches!(
@@ -734,5 +756,5 @@ pub(crate) fn test() -> bool {
         && start_status(StartError::Spawn(SpawnError::Thread(
             sched::SpawnError::TooManyThreads,
         ))) == syscall::WOULD_BLOCK;
-    errors && test_restart_budget() && run() == Some(true)
+    errors && test_restart_budget() && run() == Some(true) && super::theme_import::test()
 }
