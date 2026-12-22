@@ -78,6 +78,8 @@ mod cursor;
 #[cfg(any(target_os = "none", test))]
 mod dialog_guard;
 
+#[cfg(any(all(target_os = "none", feature = "test-latency"), test))]
+mod latency;
 #[cfg(target_os = "none")]
 mod launch_worker;
 #[cfg(target_os = "none")]
@@ -322,6 +324,8 @@ mod target {
             managed,
             store: managed_desktop.then(WindowStore::default),
             launcher: launcher.is_some(),
+            #[cfg(feature = "test-latency")]
+            meter: super::latency::Meter::new(),
         };
         // Only the managed desktop follows the theme; the legacy test
         // compositors keep Toren Night.
@@ -666,6 +670,10 @@ mod target {
                         }
                         match event {
                             Update::KeyChanged(key) => {
+                                #[cfg(feature = "test-latency")]
+                                if key.pressed {
+                                    pixels.meter.pressed(time, clock_get()?);
+                                }
                                 #[cfg(feature = "test-glass")]
                                 if key.scancode == 0x41 && !trusted.get() {
                                     if key.pressed {
@@ -1816,6 +1824,17 @@ mod target {
             let _ = token.reply(Message::new(storage)?);
             return Ok(ConnectionStatus::Ready);
         }
+        #[cfg(feature = "test-latency")]
+        if let Some((
+            ClientMessage {
+                event: ClientEvent::Submit { .. },
+                ..
+            },
+            _,
+        )) = decoded
+        {
+            pixels.meter.submitted(clock_get()?);
+        }
         let donated = decoded
             .and_then(|(_, attachment)| attachment)
             .and_then(|_| received[0].take());
@@ -1862,6 +1881,13 @@ mod target {
         let fits = message.bytes().len() <= token.capacity();
         if !fits {
             message.set_len(0)?;
+        }
+        #[cfg(feature = "test-latency")]
+        if matches!(
+            reply.message.event,
+            CompositorEvent::KeyInput { pressed: true, .. }
+        ) {
+            pixels.meter.taken(clock_get()?);
         }
         let sent = token.reply(message);
         finish_reply(
@@ -2176,6 +2202,60 @@ mod target {
             display.fill_rect(x, y, w, h, TRUSTED.surface_raised)?;
             let label = super::i18n::text(label);
             let _ = display.text_in(x + 4, y + 4, w - 8, label, TRUSTED.text);
+        }
+        Ok(())
+    }
+
+    /// Where the typing meter shows: the bottom right, clear of the first
+    /// terminal window.
+    #[cfg(feature = "test-latency")]
+    fn meter_rect(output: Output) -> Rect {
+        let (width, height) = (432, 24 + 16 * (super::latency::STAGES.len() as u32 + 3));
+        Rect(
+            output.width.saturating_sub(width + 16),
+            output.height.saturating_sub(height + 64),
+            width.min(output.width),
+            height.min(output.height),
+        )
+    }
+
+    #[cfg(feature = "test-latency")]
+    fn draw_meter(display: &Display, meter: &super::latency::Meter) -> Result<(), Error> {
+        use core::fmt::Write;
+        let Rect(x, y, w, h) = meter_rect(display.output());
+        display.fill_rect(x, y, w, h, TRUSTED.background)?;
+        let screen = display.physical_output();
+        for row in 0..super::latency::STAGES.len() + 3 {
+            let mut line = TextLine {
+                bytes: [0; 64],
+                len: 0,
+            };
+            let _ = match row {
+                0 => write!(
+                    line,
+                    "Typing meter: {}x{} {} %, last {} keys",
+                    screen.width,
+                    screen.height,
+                    super::scale::percent(),
+                    meter.count()
+                ),
+                1 => write!(line, "{:<28}{:>9}{:>9}", "milliseconds", "average", "worst"),
+                2 => Ok(()),
+                _ => {
+                    let (mean, worst) = meter.stage(row - 3);
+                    write!(
+                        line,
+                        "{:<28}{:>6}.{:02}{:>6}.{:02}",
+                        super::latency::STAGES[row - 3],
+                        mean / 1000,
+                        mean % 1000 / 10,
+                        worst / 1000,
+                        worst % 1000 / 10
+                    )
+                }
+            };
+            let y = y + 12 + 16 * row as u32;
+            let _ = display.text_in(x + 12, y, w - 24, line.as_str(), TRUSTED.text_bright);
         }
         Ok(())
     }
@@ -2706,6 +2786,9 @@ mod target {
         store: Option<WindowStore>,
         /// The desktop launches apps from its menu.
         launcher: bool,
+        /// Times each key press until its frame is on the screen.
+        #[cfg(feature = "test-latency")]
+        meter: super::latency::Meter,
     }
 
     /// Width of the trusted marker at the left of a trusted title bar.
@@ -3107,11 +3190,34 @@ mod target {
                 if let Some(panel) = managed.trial.as_ref() {
                     draw_trial(display, panel)?;
                 }
+                #[cfg(feature = "test-latency")]
+                draw_meter(display, &self.meter)?;
                 let (Point(x, y), shape) = managed.pointer();
                 let colours = palette();
                 display.pointer(x, y, shape, colours.background, colours.text_bright);
                 Ok(())
             })
+        }
+
+        /// The meter's table after each key, and one line on the serial port.
+        #[cfg(feature = "test-latency")]
+        fn show_meter(&mut self) -> Result<(), Error> {
+            use core::fmt::Write;
+            let mut line = TextLine {
+                bytes: [0; 64],
+                len: 0,
+            };
+            let _ = write!(line, "gui-latency: {}", self.meter.count());
+            for stage in 0..super::latency::STAGES.len() {
+                let _ = write!(line, " {}", self.meter.stage(stage).0);
+            }
+            let _ = writeln!(line);
+            let _ = debug_write(line.as_str());
+            if let Some(display) = self.displays.first() {
+                let rect = meter_rect(display.output());
+                self.repaint_managed(rect)?;
+            }
+            Ok(())
         }
 
         fn repaint_title(&mut self, slot: usize) -> Result<(), Error> {
@@ -3430,6 +3536,8 @@ mod target {
                 pixels.copy(&mut self.snapshot[..length])
             };
             pixels.close()?;
+            #[cfg(feature = "test-latency")]
+            self.meter.copied(clock_get()?);
             Ok(if valid {
                 CopyResult::Copied
             } else {
@@ -3444,6 +3552,15 @@ mod target {
             let slot = client as usize;
             if self.visible[slot] == WindowView::Prompt {
                 return Ok(None);
+            }
+            #[cfg(feature = "test-latency")]
+            if self.meter.waiting()
+                && let Some(store) = self.store.as_ref()
+            {
+                let start = clock_get()?;
+                let same = store.unchanged(slot, byte_length(area));
+                self.meter
+                    .compared(same, clock_get()?.saturating_sub(start));
             }
             if let Some(store) = self.store.as_mut() {
                 if store.present(slot, byte_length(area)).is_err() {
@@ -3500,6 +3617,10 @@ mod target {
                     && managed.trusted & (1 << slot) != 0
                 {
                     managed.guard.drawn(slot, now);
+                }
+                #[cfg(feature = "test-latency")]
+                if self.meter.shown(now) {
+                    self.show_meter()?;
                 }
                 return Ok(Some(now));
             }

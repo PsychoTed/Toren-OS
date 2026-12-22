@@ -108,6 +108,20 @@ impl WindowStore {
         Ok(())
     }
 
+    /// Whether the staged frame is what the window already shows.
+    #[cfg(feature = "test-latency")]
+    pub fn unchanged(&self, slot: usize, length: usize) -> bool {
+        // SAFETY: as in `ensure`, shared through `&self`; the staging span
+        // is mapped for at least its length in use.
+        let staged = unsafe {
+            core::slice::from_raw_parts(
+                libtoren::window(STAGING) as *const u8,
+                self.length[SLOTS].min(length),
+            )
+        };
+        self.frame(slot) == Some(staged)
+    }
+
     /// The window's last presented frame, or nothing before its first one.
     pub fn frame(&self, slot: usize) -> Option<&[u8]> {
         let length = *self.length.get(slot)?;
