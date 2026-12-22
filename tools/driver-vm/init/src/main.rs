@@ -64,20 +64,68 @@ fn port(name: &str) -> Option<fs::File> {
         .ok()
 }
 
-/// Waits until the host has connected its end of the port.
-fn connected(port: &fs::File) -> io::Result<()> {
-    loop {
+/// A port whose writes end when the host closes its end. An ordinary write would wait for the host to open it
+/// again, and the host waits for this side to close the port first.
+struct Pipe(fs::File);
+
+impl Pipe {
+    fn new(port: fs::File) -> io::Result<Self> {
+        // SAFETY: an open file, and no memory is involved. A port has no other flags to keep.
+        check(unsafe { libc::fcntl(port.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) })?;
+        Ok(Self(port))
+    }
+
+    /// Waits up to `timeout` milliseconds (-1: for ever) for one of `events`. `false`: the host's end is closed.
+    fn poll(&self, events: libc::c_short, timeout: libc::c_int) -> io::Result<bool> {
         let mut state = libc::pollfd {
-            fd: port.as_raw_fd(),
-            events: libc::POLLIN,
+            fd: self.0.as_raw_fd(),
+            events,
             revents: 0,
         };
-        // SAFETY: one valid entry. It returns at once: without the host's end the port reports a hang-up.
-        check(unsafe { libc::poll(&mut state, 1, 0) })?;
-        if state.revents & libc::POLLHUP == 0 {
-            return Ok(());
+        // SAFETY: one valid entry.
+        check(unsafe { libc::poll(&mut state, 1, timeout) })?;
+        Ok(state.revents & libc::POLLHUP == 0)
+    }
+
+    /// Waits until the host has connected its end.
+    fn connected(&self) -> io::Result<()> {
+        while !self.poll(libc::POLLIN, 0)? {
+            thread::sleep(Duration::from_millis(100));
         }
-        thread::sleep(Duration::from_millis(100));
+        Ok(())
+    }
+}
+
+impl Read for Pipe {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match self.0.read(buffer) {
+                // What arrived before the host closed its end is read first: the port then answers 0.
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    self.poll(libc::POLLIN, -1)?;
+                }
+                done => return done,
+            }
+        }
+    }
+}
+
+impl Write for Pipe {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        loop {
+            match self.0.write(data) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if !self.poll(libc::POLLOUT, -1)? {
+                        return Err(io::ErrorKind::BrokenPipe.into());
+                    }
+                }
+                done => return done,
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -85,8 +133,9 @@ fn connected(port: &fs::File) -> io::Result<()> {
 /// device's speed and number (`u32` each, big-endian, as `enum usb_device_speed` and any value
 /// but 0), then USB/IP messages in both directions until the host closes its end: the device is
 /// unplugged. The host offers the next one after this side has closed the port too.
-fn plug_usb(mut port: fs::File) -> io::Result<()> {
-    connected(&port)?;
+fn plug_usb(port: fs::File) -> io::Result<()> {
+    let mut port = Pipe::new(port)?;
+    port.connected()?;
     let mut head = [0; 8];
     port.read_exact(&mut head)?;
     let [speed, device] =
@@ -118,7 +167,10 @@ fn plug_usb(mut port: fs::File) -> io::Result<()> {
             }
         })
     };
-    let incoming = copy(Box::new(port.try_clone()?), Box::new(ours.try_clone()?));
+    let incoming = copy(
+        Box::new(Pipe(port.0.try_clone()?)),
+        Box::new(ours.try_clone()?),
+    );
     let outgoing = copy(Box::new(ours.try_clone()?), Box::new(port));
     let _ = incoming.join();
     ours.shutdown(std::net::Shutdown::Both)?;

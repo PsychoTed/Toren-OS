@@ -98,13 +98,7 @@ fn run(importer: Importer, job: &Job) -> Answer {
     }
 }
 
-core::arch::global_asm!(
-    ".global settings_worker_entry",
-    "settings_worker_entry:",
-    "call {main}",
-    "ud2",
-    main = sym worker_main,
-);
+libtoren::thread_entry!("settings_worker_entry", worker_main);
 
 unsafe extern "C" {
     fn settings_worker_entry();

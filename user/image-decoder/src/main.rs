@@ -110,21 +110,7 @@ mod native {
 
     // The PNG dependency can use several pages of stack per nested call.
     // Move off the four-page startup stack before invoking the decoder.
-    core::arch::global_asm!(
-        ".global _start",
-        ".type _start,@function",
-        "_start:",
-        "call {relocate}",
-        "mov r12, rdi",
-        "call {stack}",
-        "mov rsp, rax",
-        "mov rdi, r12",
-        "call {enter}",
-        "ud2",
-        relocate = sym libtoren::relocate,
-        stack = sym map_stack,
-        enter = sym enter,
-    );
+    libtoren::entry_on_stack!(map_stack, enter);
 
     extern "C" fn map_stack() -> u64 {
         // SAFETY: This private arena has an unmapped guard page below it.

@@ -382,6 +382,7 @@ pub fn push_keys(keys: &[u16]) -> bool {
     let routed = {
         let _routing = ROUTING.lock();
         crate::display::input_owner().map(|q| {
+            feed_waiting_ps2(q);
             while let Some(entry) = pop_pushed() {
                 q.feed_key_entry(entry);
             }
@@ -391,6 +392,29 @@ pub fn push_keys(keys: &[u16]) -> bool {
         wake_pump();
     }
     true
+}
+
+/// A pointer event from a driver (`feed_pointer`), to the program that owns
+/// the screen. Dropped when nobody does.
+pub fn push_pointer(dx: i32, dy: i32, wheel: i32, changed: u8, down: u8) {
+    let _routing = ROUTING.lock();
+    if let Some(q) = crate::display::input_owner() {
+        feed_waiting_ps2(q);
+        q.feed_pointer(dx, dy, wheel, changed, down);
+    }
+}
+
+/// PS/2 bytes wait for the shell's input loop, events from drivers do not:
+/// take what waits first, so that a click on a USB mouse does not overtake a
+/// key typed before it on a PS/2 keyboard (DOS-251). Call with `ROUTING` held.
+fn feed_waiting_ps2(q: &InputQueue) {
+    for _ in 0..PS2_WAITING {
+        match crate::arch::raw_input() {
+            Some(crate::arch::RawInput::Key(c)) => q.feed_key(c),
+            Some(crate::arch::RawInput::Mouse(b)) => q.feed_mouse(b),
+            None => break,
+        }
+    }
 }
 
 /// The thread that waits for console keys (`wait`). 0 is a thread like any
@@ -438,11 +462,13 @@ static ROUTING: Mutex<()> = Mutex::new(());
 /// Whether the last PS/2 byte was `0xE0`, only for `keytest` lines.
 static PS2_EXTENDED: AtomicBool = AtomicBool::new(false);
 
+/// Two PS/2 rings of 256 bytes each. Bounds the work even if input keeps
+/// arriving meanwhile.
+const PS2_WAITING: usize = 512;
+
 pub(crate) fn activate_display(queue: &InputQueue) {
     let _routing = ROUTING.lock();
-    // Two PS/2 rings of 256 bytes each. Bound work even if input keeps
-    // arriving while the owner changes.
-    for _ in 0..512 {
+    for _ in 0..PS2_WAITING {
         if crate::arch::raw_input().is_none() {
             break;
         }
