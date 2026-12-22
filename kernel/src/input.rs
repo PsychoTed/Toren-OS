@@ -2,8 +2,9 @@
 //! ADR-0019: the compositor gets input from the kernel and routes it to
 //! windows itself).
 //!
-//! The interrupt handlers only queue raw bytes (`arch::raw_input`). The
-//! shell's input loop drains them (`poll_console`): while nobody owns the
+//! The interrupt handlers only queue raw bytes (`arch::raw_input`) and wake
+//! the shell's input loop (`wake_pump`), which sleeps in `wait`. It drains
+//! them (`poll_console`): while nobody owns the
 //! screen the console decodes them as keys; while a program does
 //! (`display`), keyboard and mouse bytes become events in the one input
 //! queue, which that program reads through its `input` capability
@@ -11,8 +12,8 @@
 //! serial console always stays with the shell. Events are raw: scancodes,
 //! not characters (keyboard layouts are the compositor's business).
 //!
-//! Known limit: the queue is filled by the shell thread, so while a shell
-//! command blocks (e.g. `run --json` waiting for a program) input waits too.
+//! Keys from drivers in user space (`push_keys`) go straight to the owner's
+//! queue, without the input loop.
 
 #![deny(clippy::arithmetic_side_effects)] // DOS-229
 
@@ -363,19 +364,66 @@ pub fn valid_key_entry(entry: u16) -> bool {
     entry & !(EXTENDED | KEY_RELEASE | 0x7F) == 0 && entry & 0x7F != 0
 }
 
-/// Queue whole key entries from a keyboard driver, all or none (`false`:
-/// no room, nothing queued). The shell's input loop routes them like PS/2
-/// keys: to the console, or to the program that owns the screen.
+/// Take whole key entries from a keyboard driver, all or none (`false`:
+/// no room, nothing queued). They go to the program that owns the screen
+/// at once; without one the shell's input loop is woken for them (DOS-243).
 pub fn push_keys(keys: &[u16]) -> bool {
-    let mut p = PUSHED.lock();
-    if p.ring.room() < keys.len() {
-        return false;
+    {
+        let mut p = PUSHED.lock();
+        if p.ring.room() < keys.len() {
+            return false;
+        }
+        for &key in keys {
+            let Some(at) = p.ring.push() else { return false };
+            p.keys[at] = key;
+        }
     }
-    for &key in keys {
-        let Some(at) = p.ring.push() else { return false };
-        p.keys[at] = key;
+    // Through the queue also with an owner: older keys come first.
+    let routed = {
+        let _routing = ROUTING.lock();
+        crate::display::input_owner().map(|q| {
+            while let Some(entry) = pop_pushed() {
+                q.feed_key_entry(entry);
+            }
+        })
+    };
+    if routed.is_none() {
+        wake_pump();
     }
     true
+}
+
+/// The thread that waits for console keys (`wait`). 0 is a thread like any
+/// other: the one that started the kernel, which runs the shell's input loop.
+static PUMP: AtomicU64 = AtomicU64::new(NOBODY);
+const NOBODY: u64 = u64::MAX;
+
+/// There is something for `poll_console`. Safe in an interrupt handler.
+pub fn wake_pump() {
+    let id = PUMP.load(Ordering::Acquire);
+    if id != NOBODY {
+        crate::sched::wake(id);
+    }
+}
+
+/// Sleep until there may be something for `poll_console`, at most until the
+/// next timer tick or the one after: the callers also look at other things,
+/// and a keyboard without an interrupt wakes nobody.
+pub fn wait() {
+    if crate::sched::started() {
+        wait_until(crate::sched::deadline_after_ms(1));
+    } else {
+        crate::arch::wait_for_interrupt();
+    }
+}
+
+fn wait_until(tick: u64) {
+    let me = crate::sched::current_id();
+    // A key may have come before this thread was known: look again first.
+    // After that a wake-up between looking and sleeping is kept by `block`.
+    if PUMP.swap(me, Ordering::AcqRel) == me {
+        crate::sched::block(tick);
+    }
 }
 
 fn pop_pushed() -> Option<u16> {
@@ -607,5 +655,41 @@ pub fn test_input() -> bool {
             && !valid_key_entry(0) && !valid_key_entry(KEY_RELEASE) && !valid_key_entry(0x200));
     }
     check("leaks", crate::ipc::live_notifications() == notes);
+    check("pump_woken", pump_is_woken());
     ok
+}
+
+/// A key wakes the thread that waits for it, long before its deadline. The
+/// other thread runs on another core if there is one.
+#[cfg(feature = "selftest")]
+fn pump_is_woken() -> bool {
+    const LIMIT_MS: u64 = 5_000;
+    const KEYS: [u16; 2] = [0x1E, 0x1E | KEY_RELEASE];
+    if crate::display::input_owner().is_some() {
+        return true;
+    }
+    let threads = crate::sched::list().len();
+    while poll_console().is_some() {}
+    wait_until(0);
+    let woken = (0..20).all(|round| {
+        let pushed = crate::sched::spawn("input-push", move || {
+            // Before, and while, the other thread sleeps.
+            if round % 2 == 0 {
+                crate::sched::sleep_ms(1);
+            }
+            push_keys(&KEYS);
+        });
+        let start = crate::time::uptime_ms();
+        let deadline = crate::sched::deadline_after_ms(LIMIT_MS);
+        while pushed.is_ok() && crate::time::ticks() < deadline {
+            if let Some(key) = poll_console() {
+                return key == crate::arch::Key::Char('a') && crate::time::uptime_ms().saturating_sub(start) < LIMIT_MS;
+            }
+            wait_until(deadline);
+        }
+        false
+    });
+    while poll_console().is_some() {}
+    PUMP.store(NOBODY, Ordering::Release);
+    woken && crate::sched::wait_threads(threads, LIMIT_MS)
 }
