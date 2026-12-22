@@ -1253,6 +1253,14 @@ impl Shell {
                 r.u32(4),
                 r.u32(0)
             );
+            let missing = r.u32(0).saturating_sub(r.u32(4));
+            if missing > 0 {
+                out!(
+                    s,
+                    "{YELLOW}Warning   {missing} of {} CPU cores not started{NORMAL}\n",
+                    r.u32(0)
+                );
+            }
         });
         self.info(kind::MEMORY, 0, |s, mut records, _| {
             if let Some(r) = records.find(|r| r.tag == 1) {
@@ -1315,7 +1323,7 @@ impl Shell {
             let tables = records.find(|r| r.tag == 1).map_or(0, |r| r.u32(4));
             out!(s, "ACPI      {tables} tables, IOMMU table: {iommu}\n");
         });
-        self.info(kind::PCI, 0, |s, records, _| s.hwinfo_pci(records));
+        self.info(kind::PCI, 0, |s, records, cut| s.hwinfo_pci(records, cut));
         match screen {
             (0, _) | (_, 0) => out!(self, "Screen    none\n"),
             (w, h) => out!(self, "Screen    {w}x{h}\n"),
@@ -1326,14 +1334,21 @@ impl Shell {
 
     /// The storage, network, USB and display functions, one line each, with the
     /// driver's state. Other functions are only counted.
-    fn hwinfo_pci(&mut self, records: Records<'_>) {
+    fn hwinfo_pci(&mut self, records: Records<'_>, cut: bool) {
         let summary = records.clone().find(|r| r.tag == 1);
-        let (count, complete) = summary.map_or((0, true), |r| (r.u32(0), r.u32(4) != 0));
-        out!(
-            self,
-            "PCI       {count} functions{}\n",
-            if complete { "" } else { " (scan incomplete)" }
+        // The summary is the last record: without it the list was cut.
+        let complete = !cut && summary.is_some_and(|r| r.u32(4) != 0);
+        let count = summary.map_or_else(
+            || records.clone().filter(|r| r.tag == 2).count(),
+            |r| r.u32(0) as usize,
         );
+        out!(self, "PCI       {count} functions\n");
+        if !complete {
+            out!(
+                self,
+                "{YELLOW}Warning   PCI scan incomplete: devices may be missing from this list{NORMAL}\n"
+            );
+        }
         for f in records.filter(|r| r.tag == 2) {
             let class = f.u32(12);
             let kind = match class >> 8 {

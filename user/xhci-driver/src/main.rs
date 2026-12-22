@@ -806,8 +806,18 @@ mod target {
             })?;
             let now = clock_get().map_err(|_| "clock")?;
             let major = self.protocols[port - 1].major;
+            let failed_before = matches!(self.states[port - 1], PortState::Failed);
             match self.states[port - 1].observe(major, status, now) {
-                Action::None => {}
+                Action::None => {
+                    if !matches!(major, 2 | 3)
+                        && !failed_before
+                        && matches!(self.states[port - 1], PortState::Failed)
+                    {
+                        report(format_args!(
+                            "xhci-driver: root port {port} device skipped: the controller names no USB 2 or 3 protocol for this port (usb_major={major})\n"
+                        ));
+                    }
+                }
                 Action::Reset(value) => {
                     regs.write(self.start + (port as u64 - 1) * PORT_STRIDE, value)
                 }

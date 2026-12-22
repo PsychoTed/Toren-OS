@@ -49,6 +49,9 @@ pub struct MouseLayout {
 }
 
 pub const MAX_APPLICATIONS: usize = 8;
+/// Top-level application collections this driver decodes (usage page << 16 | usage).
+pub const KEYBOARD: u32 = 0x0001_0006;
+pub const MOUSE: u32 = 0x0001_0002;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Layouts {
@@ -300,8 +303,8 @@ pub fn layouts(descriptor: &[u8]) -> Option<Layouts> {
                                 applications[index] = Some((usage.unwrap_or(0), 0));
                             }
                             application = match local.usages[..local.used].first() {
-                                Some(0x0001_0006) => Application::Keyboard,
-                                Some(0x0001_0002) => Application::Mouse,
+                                Some(&KEYBOARD) => Application::Keyboard,
+                                Some(&MOUSE) => Application::Mouse,
                                 _ => Application::Other,
                             };
                         }
