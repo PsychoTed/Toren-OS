@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Starts `vm-host`, the program that runs the driver VM (docs/DRIVER_VM.md), when the boot medium has a
-//! guest for it. Only the test case `driver_vm` does so today.
+//! guest for it. The ordinary images have none yet.
 
-use crate::cap::{Object, rights};
+use crate::cap::{Endpoint, Object, rights};
+use crate::mm::tryarc::TryArc;
 use crate::programs::{BootModuleGrant, Grant, StartError, Target};
+use crate::sync::Mutex;
 use alloc::sync::Arc;
 
 /// The guest's 64 MiB and its page tables.
@@ -14,17 +16,51 @@ const RAMDISK: &str = "driver-vm-ramdisk";
 const MAX_LINUX: usize = 32 << 20;
 const MAX_RAMDISK: usize = 16 << 20;
 
-/// `None` without the program or a guest.
-pub(crate) fn start(args: &str) -> Option<Result<Arc<crate::process::Process>, StartError>> {
-    let Some(Target::Module(program)) = crate::programs::find_any("vm-host") else { return None };
-    let files = [
+/// Where the USB drivers offer `vm-host` a device for the guest (user/usb-link.rs).
+static USB_LINK: Mutex<Option<TryArc<Endpoint>>> = Mutex::new(None);
+
+fn usb_grant(rights: u32) -> Option<Grant<'static>> {
+    let mut link = USB_LINK.lock();
+    if link.is_none() {
+        *link = Endpoint::create();
+    }
+    let object = Object::Endpoint(link.as_ref()?.clone());
+    Some(Grant { name: "usb-link", object, rights, under: None, flags: 0 })
+}
+
+fn guest() -> Option<[BootModuleGrant<'static>; 2]> {
+    Some([
         BootModuleGrant::find(LINUX, "linux", MAX_LINUX)?,
         BootModuleGrant::find(RAMDISK, "ramdisk", MAX_RAMDISK)?,
-    ];
+    ])
+}
+
+/// For a USB driver: it may offer the guest a device. `None` without a guest, and the driver uses all it can itself.
+pub(crate) fn usb_driver_grant() -> Option<Grant<'static>> {
+    guest()?;
+    crate::programs::find_any("vm-host")?;
+    // It sends its shared memory and its notification along.
+    usb_grant(rights::SEND | rights::GRANT)
+}
+
+/// The ordinary boot.
+pub(crate) fn start_at_boot() {
+    match start("") {
+        Some(Ok(process)) => crate::println!("Driver VM: started as process {}", process.id),
+        Some(Err(error)) => crate::println!("Driver VM: not started: {error:?}"),
+        None => {}
+    }
+}
+
+/// `None` without the program or a guest.
+fn start(args: &str) -> Option<Result<Arc<crate::process::Process>, StartError>> {
+    let Some(Target::Module(program)) = crate::programs::find_any("vm-host") else { return None };
+    let files = guest()?;
     let creator = Grant { name: "vm-creator", object: Object::VmCreator, rights: rights::SEND, under: None, flags: 0 };
     let mut grants = alloc::vec::Vec::from([creator]);
     // The guest's network card becomes Toren's.
     grants.extend(crate::net::driver_grant());
+    grants.extend(usb_grant(rights::RECEIVE));
     Some(crate::programs::start_module_with_boot_modules(program, args, &grants, &files))
 }
 

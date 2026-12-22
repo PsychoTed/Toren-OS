@@ -11,6 +11,9 @@ mod descriptor;
 #[cfg_attr(not(target_os = "none"), allow(dead_code))] // host: only the unit tests use it
 mod ecm;
 #[cfg(any(test, target_os = "none"))]
+#[cfg_attr(not(target_os = "none"), allow(dead_code))] // host: only the unit tests use it
+mod forward;
+#[cfg(any(test, target_os = "none"))]
 mod hid;
 #[cfg(any(test, target_os = "none"))]
 #[cfg_attr(not(target_os = "none"), allow(dead_code))] // host: only the unit tests use it
@@ -41,8 +44,16 @@ mod disk_protocol;
 mod net_link;
 
 #[cfg(target_os = "none")]
+#[path = "../../link-device.rs"]
+mod link_device;
+#[cfg(target_os = "none")]
 #[path = "../../net-device.rs"]
 mod net_device;
+
+#[cfg(target_os = "none")]
+#[path = "../../usb-link.rs"]
+#[allow(dead_code)] // shared with vm-host
+mod usb_link;
 
 #[cfg(target_os = "none")]
 #[path = "../../disk-serve.rs"]
@@ -61,11 +72,11 @@ mod target {
         Action, CONNECTED, MAX_PORTS, PORT_POWER, PORT_POWER_CONTROL, PortState, Protocol,
         drain_status, power_write, protocols,
     };
-    use crate::{net_device, net_link};
+    use crate::{link_device, net_device, net_link, usb_link};
     use core::fmt::{self, Write};
     use core::sync::atomic::{Ordering, fence};
     use endpoint0::Endpoint0;
-    use endpoint0::{hub, net};
+    use endpoint0::{forward, hub, net};
     use libtoren::startup::Startup;
     use libtoren::{Deadline, Handle, Notification, clock_get, debug_write, yield_now};
 
@@ -88,6 +99,9 @@ mod target {
     /// The network adapter's rings and frames (`endpoint0/net.rs`), above the storage range.
     const NET_DMA_OFFSET: u64 = 0x83_0000;
     const _: () = assert!(STORAGE_DATA_OFFSET + endpoint0::storage::DATA_BYTES <= NET_DMA_OFFSET);
+    /// The driver VM's device (`endpoint0/forward.rs`).
+    const USB_DMA_OFFSET: u64 = 0x84_0000;
+    const _: () = assert!(NET_DMA_OFFSET + net::DMA_PAGES as u64 * PAGE <= USB_DMA_OFFSET);
     const _: () = assert!(EVENT_RING + EVENT_ENTRIES * TRB_SIZE <= ERST);
     const _: () = assert!(
         endpoint0::DMA_OFFSET + endpoint0::DMA_PAGES as u64 * PAGE * endpoint0::MAX_SLOTS as u64
@@ -218,6 +232,7 @@ mod target {
             .contains(&offset)
             || (STORAGE_DMA_OFFSET..STORAGE_DMA_OFFSET + PAGE).contains(&offset)
             || (NET_DMA_OFFSET..NET_DMA_OFFSET + PAGE).contains(&offset)
+            || (USB_DMA_OFFSET..USB_DMA_OFFSET + PAGE).contains(&offset)
     }
 
     fn dma_write(offset: u64, value: u32) {
@@ -331,6 +346,7 @@ mod target {
                     start.capability("input-source"),
                     start.capability("disk"),
                     start.capability("net-link"),
+                    start.capability("usb-link"),
                 )
             }) {
             Ok(()) => {
@@ -353,6 +369,7 @@ mod target {
         keyboard: Option<Handle>,
         disk: Option<Handle>,
         network: Option<Handle>,
+        guest: Option<Handle>,
     ) -> Result<(), &'static str> {
         // `storage` (the hardware test, docs/HWTEST.md): serve the first USB mass-storage
         // device over `disk` until its client is gone, then halt. No keyboard or mouse.
@@ -471,8 +488,15 @@ mod target {
         let net_dma = network
             .and_then(|_| map_dma(device, NET_DMA_OFFSET, net::DMA_PAGES).ok())
             .unwrap_or(0);
+        // The driver VM, if there is one.
+        let extra = net::DMA_PAGES * u32::from(net_dma != 0) + forward::DMA_PAGES;
+        let usb_dma = guest
+            .filter(|_| persistent.is_some() && dma_room(scratchpads, slots_enabled, extra))
+            .and_then(|_| map_dma(device, USB_DMA_OFFSET, forward::DMA_PAGES).ok())
+            .unwrap_or(0);
         let endpoint = Endpoint0 {
             net_dma,
+            usb_dma,
             storage_dma,
             storage_data,
             slot: 0,
@@ -523,6 +547,7 @@ mod target {
             abort_deadline: None,
             deferred: [const { None }; DEFERRED],
             network_slot: 0,
+            guest_slot: 0,
             return_on_wake: false,
         };
         let interrupts = EventRegisters {
@@ -641,6 +666,10 @@ mod target {
                     keys,
                 }),
                 network.map(|service| net::Link::new(service, irq)),
+                guest
+                    .filter(|_| endpoint.usb_dma != 0)
+                    .map(|service| forward::Guest::new(service, irq))
+                    .transpose()?,
             )?;
             if endpoint.wrap_probe {
                 let expired = clock_get().map_err(|_| "clock")?;
@@ -1156,6 +1185,7 @@ mod target {
             keyboard_probe: bool,
             persistent: Option<Persistent<'_>>,
             mut network: Option<net::Link>,
+            mut guest: Option<&'static mut forward::Guest>,
         ) -> Result<(), &'static str> {
             if keyboard_probe
                 && !slots
@@ -1320,6 +1350,9 @@ mod target {
                 if let Some(network) = &mut network {
                     network.service(io, slots, now, &mut wake);
                 }
+                if let Some(guest) = &mut guest {
+                    guest.service(io, rings, self, slots, now, &mut wake);
+                }
 
                 if probe && slots.iter().all(Option::is_none) {
                     if keyboard_probe && !key_seen {
@@ -1356,6 +1389,12 @@ mod target {
                             continue;
                         };
                         let Some(slot) = entry.as_mut() else { continue };
+                        if slot.is_guest() {
+                            if let Some(guest) = &mut guest {
+                                guest.complete(&event);
+                            }
+                            continue;
+                        }
                         if slot.network_endpoint(event.endpoint) {
                             if let Err(error) = slot.complete_network(io, &event, &mut network) {
                                 report(format_args!("xhci-driver: {error}\n"));
@@ -1552,12 +1591,14 @@ mod target {
         deferred: [Option<Event>; DEFERRED],
         /// The slot of the network adapter, which owns the one network DMA range; 0 = none.
         network_slot: u32,
+        /// The same for the driver VM's device.
+        guest_slot: u32,
         /// Whether a wake-up by `net-service` ends `next_event`.
         return_on_wake: bool,
     }
 
     /// Every transfer that can end while something else is waited for.
-    const DEFERRED: usize = endpoint0::MAX_SLOTS * 2 + net::TRANSFERS;
+    const DEFERRED: usize = endpoint0::MAX_SLOTS * 2 + net::TRANSFERS + forward::TRANSFERS;
 
     impl Rings {
         fn defer_transfer(&mut self, event: Event) -> Result<(), &'static str> {
@@ -1574,17 +1615,28 @@ mod target {
         }
 
         fn discard_slot_transfers(&mut self, slot: u32) {
-            if self.network_slot == slot && self.quarantined.checked_shr(slot).unwrap_or(0) & 1 == 0
-            {
-                self.network_slot = 0;
+            if self.quarantined.checked_shr(slot).unwrap_or(0) & 1 == 0 {
+                for owner in [&mut self.network_slot, &mut self.guest_slot] {
+                    if *owner == slot {
+                        *owner = 0;
+                    }
+                }
             }
+            self.keep_deferred(|event| event.slot != slot);
+        }
+
+        fn discard_endpoint_transfers(&mut self, slot: u32, endpoint: u32) {
+            self.keep_deferred(|event| (event.slot, event.endpoint) != (slot, endpoint));
+        }
+
+        #[inline(never)]
+        fn keep_deferred(&mut self, keep: impl Fn(&Event) -> bool) {
             let pending = core::mem::replace(&mut self.deferred, [const { None }; DEFERRED]);
-            for (entry, event) in self.deferred.iter_mut().zip(
-                pending
-                    .into_iter()
-                    .flatten()
-                    .filter(|event| event.slot != slot),
-            ) {
+            for (entry, event) in self
+                .deferred
+                .iter_mut()
+                .zip(pending.into_iter().flatten().filter(keep))
+            {
                 *entry = Some(event);
             }
         }

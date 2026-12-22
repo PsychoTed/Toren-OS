@@ -252,8 +252,8 @@ stack; the largest single frame is 1.2 KiB (release build, 2026-12-22).
 ## Driver VM
 
 `vm-host` ([docs/DRIVER_VM.md](../docs/DRIVER_VM.md)) loads Linux into a virtual machine (ADR-0044) and imitates the
-devices it finds. It is built only with `KERNEL_FEATURES=hypervisor`, and only the test case `driver_vm` starts it.
-What Linux does is hostile input, so everything but `src/host.rs` is free of unsafe code and system calls, and is
+devices it finds. It is built only with `KERNEL_FEATURES=hypervisor`, and the kernel starts it when the
+boot medium has a guest. What Linux does is hostile input, so everything but `src/host.rs` and `src/usb.rs` is free of unsafe code and system calls, and is
 tested on the host:
 
 ```sh
