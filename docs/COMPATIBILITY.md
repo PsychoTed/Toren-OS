@@ -89,21 +89,24 @@ Tried on an HP laptop with an AMD E2-9000e (2026-12-22): two C programs and one 
 arguments, floating point, the heap and a sleep. On the same day on an Asus mini PC with an Intel i5-7200U: the
 same, and `threads` (`alone`), whose visible output was as on Linux.
 
-What things take there (`linux/tests/programs/speed.rs`, files in RAM, main at 59e8b34):
+What things take there in µs (`linux/tests/programs/speed.rs`, files in RAM, one run each):
 
-| | µs |
-|---|---|
-| A system call (`getppid`) | 0.43 |
-| A thread started and joined, with the 2 MiB stack that Rust gives it | 384 |
-| There and back between two threads | 22 |
-| 64 KiB written to a file | 722 |
-| The file saved (`fsync`) | 135 |
-| 512 KiB read back | 25,443 |
+| | main at 59e8b34 | e1c5a3c |
+|---|---|---|
+| A system call (`getppid`) | 0.43 | 0.59 |
+| A thread started and joined, with the 2 MiB stack that Rust gives it | 384 | 345 |
+| The same with a 64 KiB stack | | 75 |
+| There and back between two threads | 22 | 25 |
+| 64 KiB written to a file | 722 | 535 |
+| The file saved (`fsync`) | 135 | 155 |
+| 512 KiB read back | 25,443 | 6,537 |
 
-* **Reading**: this was before `tfs-server` kept the chunk that it read last, which made it 2.5 times as fast in QEMU.
-* **Starting a thread**: in QEMU about three quarters of it is the stack. The kernel zeroes and maps all of its
+* **Reading** became faster because `tfs-server` now keeps the chunk that it read last.
+* **The other differences** are most likely variation between runs: system calls, threads and writing did not change
+  in between. These were averages. The program now shows the shortest of several rounds.
+* **Starting a thread**: more than three quarters of it is the stack. The kernel zeroes and maps all of its
   512 pages at once, and takes them back when the thread has ended, though such a thread touches only a few
-  (kernel item 10). With a 64 KiB stack it takes a quarter of the time.
+  (kernel item 10).
 
 The shell is the program's terminal while it runs (`user/shell/src/target/linux.rs`): it shows what is
 typed, lets Backspace correct it, and hands over whole lines through a page of shared memory. What the

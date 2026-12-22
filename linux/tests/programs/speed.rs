@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! How long things take, one line each (docs/COMPATIBILITY.md, "On Toren"). With an argument it does each
+//! How long things take, one line each (docs/COMPATIBILITY.md, "On Toren"): the shortest of several rounds, which
+//! what else the computer does changes least. With an argument it does each
 //! of them once and prints no times, so that the output can be compared.
 
 use std::fs;
@@ -15,22 +16,25 @@ unsafe extern "C" {
 
 const FILE: &str = "tmp/speed";
 
-fn time(what: &str, times: u32, mut f: impl FnMut()) {
+fn time(what: &str, rounds: u32, times: u32, mut f: impl FnMut()) {
     if std::env::args().len() > 1 {
         f();
         println!("{what}");
         return;
     }
-    let start = Instant::now();
-    for _ in 0..times {
-        f();
-    }
-    let each = start.elapsed().as_nanos() / u128::from(times);
+    let round = |_| {
+        let start = Instant::now();
+        for _ in 0..times {
+            f();
+        }
+        start.elapsed().as_nanos() / u128::from(times)
+    };
+    let each = (0..rounds).map(round).min().unwrap_or(0);
     println!("{what:<40} {:>9}.{:03} us", each / 1000, each % 1000);
 }
 
 fn main() {
-    time("a system call (getppid)", 200_000, || {
+    time("a system call (getppid)", 10, 20_000, || {
         // SAFETY: takes nothing and changes nothing.
         black_box(unsafe { getppid() });
     });
@@ -38,7 +42,7 @@ fn main() {
         ("thread started and joined", 2 << 20),
         ("the same with a stack of 64 KiB", 64 << 10),
     ] {
-        time(what, 500, || {
+        time(what, 10, 50, || {
             let new = thread::Builder::new().stack_size(stack).spawn(|| ());
             new.unwrap().join().unwrap();
         });
@@ -50,7 +54,7 @@ fn main() {
             back.send(()).unwrap();
         }
     });
-    time("there and back between two threads", 5_000, || {
+    time("there and back between two threads", 10, 500, || {
         to.send(()).unwrap();
         from_thread.recv().unwrap();
     });
@@ -61,12 +65,12 @@ fn main() {
     let _ = fs::create_dir("tmp");
     let mut file = fs::File::create(FILE).unwrap();
     let mut written = 0;
-    time("64 KiB written to a file", 8, || {
+    time("64 KiB written to a file", 8, 1, || {
         file.write_all(&data).unwrap();
         written += data.len();
     });
-    time("the file saved (fsync)", 1, || file.sync_all().unwrap());
-    time("all of the file read back", 4, || {
+    time("the file saved (fsync)", 1, 1, || file.sync_all().unwrap());
+    time("all of the file read back", 4, 1, || {
         assert_eq!(fs::read(FILE).unwrap().len(), written);
     });
     fs::remove_file(FILE).unwrap();
