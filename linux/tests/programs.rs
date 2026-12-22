@@ -452,6 +452,28 @@ fn signals_and_handlers() {
 }
 
 #[test]
+fn threads() {
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let program = compile("threads", linked);
+        let mut f = Folder::new("threads");
+        f.needs(&program);
+        for (how, status, signal) in [
+            (None, Some(0), None),
+            (Some("first-ends"), Some(5), None),
+            (Some("exit"), Some(7), None),
+            (Some("main-returns"), Some(0), None),
+            (Some("exec"), Some(0), None),
+            (Some("exec-first"), Some(0), None),
+            (Some("crash"), None, Some(libc::SIGSEGV)),
+            (Some("overflow"), None, Some(libc::SIGABRT)),
+        ] {
+            let ours = compare_in(&f, &program, how.as_slice(), b"");
+            assert_eq!((ours.status, ours.signal), (status, signal), "{how:?}");
+        }
+    }
+}
+
+#[test]
 fn pipes() {
     for linked in [Linked::Static, Linked::Dynamic] {
         let ours = compare(compile("pipes", linked), &[], b"");

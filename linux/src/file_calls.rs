@@ -678,7 +678,7 @@ impl Process {
         }
         let count = count.min(MAX_TRANSFER);
         let mut buf = alloc::vec![0; count.min(CHUNK) as usize];
-        let mut done = self.call().done;
+        let mut done = 0u64;
         while done < count {
             let want = count.saturating_sub(done).min(CHUNK) as usize;
             let part = buf.get_mut(..want).ok_or(Errno::EIO)?;
@@ -697,10 +697,7 @@ impl Process {
                     At::Next(target_open),
                     rest,
                 ) {
-                    Err(Errno::WAIT) => {
-                        self.call().done = done;
-                        return Err(Errno::WAIT);
-                    }
+                    // As on Linux, it does not wait for more room when it has written something.
                     Err(e) if done == 0 => return Err(e),
                     Err(_) | Ok(0) => break,
                     Ok(n) => n,

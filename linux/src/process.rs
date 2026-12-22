@@ -168,8 +168,6 @@ pub struct Process {
     /// The thread that the last call was about, and all others by their keys.
     pub(crate) thread: Thread,
     pub(crate) threads: BTreeMap<u32, Thread>,
-    /// The status of the first thread, when it ended before others.
-    pub(crate) first_status: Option<u8>,
     /// Counts waits for a `futex`, to know their order.
     pub(crate) futexes: u64,
     /// What the last `fork` asked for.
@@ -346,7 +344,6 @@ impl Process {
             name: program.name.into(),
             thread: Thread::new(config.pid, crate::calls::short_name(program.name)),
             threads: BTreeMap::new(),
-            first_status: None,
             futexes: 0,
             fork: Fork::default(),
             parent: None,
@@ -548,8 +545,7 @@ impl Process {
             nr::__NR_sigaltstack => self.sigaltstack(host, a, b, registers.rsp),
             nr::__NR_kill => self.kill(host, a, b),
             nr::__NR_tkill => self.tkill(host, a, b),
-            nr::__NR_tgkill if a as u32 != b as u32 => Err(Errno::ESRCH),
-            nr::__NR_tgkill => self.tkill(host, b, c),
+            nr::__NR_tgkill => self.tgkill(host, a, b, c),
             nr::__NR_pause => self.pause(host),
             nr::__NR_alarm => self.set_alarm_seconds(host, a),
             nr::__NR_getitimer => self.getitimer(host, a, b),

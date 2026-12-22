@@ -229,18 +229,15 @@ impl Process {
         Ok(number.into())
     }
 
-    /// `exit`: only this thread ends, unless it is the last.
+    /// `exit`: only this thread ends, unless it is the last, whose status is the program's.
     pub(crate) fn exit_thread(&mut self, host: &mut impl Host, status: u8) -> Outcome {
-        if self.thread.number == self.config.pid {
-            self.first_status = Some(status);
-        }
         self.release_locks(host);
         if self.thread.clear != 0 {
             let _ = self.memory.write(host, self.thread.clear, &[0; 4]);
             self.wake(self.thread.clear, 1, EVERY_BIT);
         }
         let Some(next) = self.threads.keys().next().copied() else {
-            return Outcome::Exit(self.first_status.unwrap_or(status));
+            return Outcome::Exit(status);
         };
         let ended = self.thread.key;
         self.select(next);
@@ -357,12 +354,7 @@ impl Process {
                     futex.address = second;
                     futex.order = last;
                 });
-                // The older of the two calls does not count those that moved.
-                Ok(if command == raw::FUTEX_REQUEUE {
-                    woken
-                } else {
-                    woken.saturating_add(moved)
-                })
+                Ok(woken.saturating_add(moved))
             }
             _ => Err(Errno::ENOSYS),
         }
@@ -449,7 +441,6 @@ impl Process {
         self.thread.number = self.config.pid;
         self.thread.clear = 0;
         self.thread.robust = 0;
-        self.first_status = None;
     }
 
     /// Something can have happened outside: the time of [`Host::interrupt_at`], or a signal from
@@ -467,7 +458,6 @@ impl Process {
         self.thread.clear = 0;
         self.thread.robust = 0;
         self.thread.call = None;
-        self.first_status = None;
         self.alarm = Alarm::OFF;
     }
 }

@@ -556,6 +556,24 @@ impl Process {
         Ok(0)
     }
 
+    pub(crate) fn tgkill(
+        &mut self,
+        host: &mut impl Host,
+        program: u64,
+        thread: u64,
+        signal: u64,
+    ) -> Reply {
+        if int(program) as i32 <= 0 {
+            return Err(Errno::EINVAL);
+        }
+        // A thread of ours, or the first thread of another program.
+        let ours = int(program) == self.config.pid && self.has_thread(int(thread));
+        if !ours && int(program) != int(thread) && int(thread) as i32 > 0 {
+            return Err(Errno::ESRCH);
+        }
+        self.tkill(host, thread, signal)
+    }
+
     fn kill_one(&mut self, host: &mut impl Host, pid: u32, signal: u32, code: i32) -> Reply {
         // The number of any thread stands for the whole program.
         if pid != self.config.pid && !self.has_thread(pid) {
