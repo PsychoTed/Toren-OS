@@ -45,6 +45,10 @@ menu-power-cancel = Cancel
 menu-power-confirm = Confirm
 
 # Shown when an entry's app is not installed yet.
+# Secure attention view (Ctrl+Alt+Del): the letter in brackets is the key.
+trusted-reset-appearance = Reset appearance (T)
+trusted-back = Back to desktop (Esc)
+
 menu-not-installed = Not installed yet
 
 # Full-screen indicator (ADR-0024, ADR-0033 section 8).

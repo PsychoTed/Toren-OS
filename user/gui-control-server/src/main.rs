@@ -118,7 +118,7 @@ mod target {
     use super::pixels::{BYTES, DAMAGE, Pixels, ROW};
     use super::placement::{Action, Frame, HEIGHT, Placement, Point, Refit, Side, TITLE, WIDTH};
     use super::pointer::{At, Deliveries};
-    use super::power_view::{BUTTONS, Controls};
+    use super::power_view::{Button, Controls, TrustedAction, buttons};
     use super::rect::Rect;
     use super::sak::KeyEvent;
     use super::theme::palette;
@@ -355,7 +355,7 @@ mod target {
         // SAFETY: This entry owns the staging buffer for the lifetime of the desktop.
         let scratch = unsafe { &mut *scratch };
         let trusted = Cell::new(false);
-        let mut trusted_power = TrustedPower::new(start.capability("power"));
+        let mut trusted_power = TrustedPower::new(start.capability("power"), false);
         let mut keyboard = Keyboard::default();
         let _ = debug_write("gui-desktop: ready\n");
         loop {
@@ -509,7 +509,7 @@ mod target {
         let mut keyboard = Keyboard::default();
         let mut window_switch = super::window_switch::WindowSwitch::default();
         let trusted = Cell::new(false);
-        let mut trusted_power = TrustedPower::new(power);
+        let mut trusted_power = TrustedPower::new(power, service.1.managed.is_some());
         let displays = service.1.displays;
         for (index, connection) in connections.iter().enumerate() {
             if let Some(connection) = connection {
@@ -610,6 +610,7 @@ mod target {
                 if bits & POWERBOX_READY != 0 && !trusted.get() {
                     bits |= serve_powerbox(&mut link, slots, compositor, pixels, notification)?;
                 }
+                let mut left_trusted = false;
                 if bits & INPUT_READY != 0
                     && let Some(handle) = input
                 {
@@ -1037,6 +1038,7 @@ mod target {
                         on_input,
                     )
                     .map_err(|_| input_failure(handle))?;
+                    left_trusted = core::mem::take(&mut trusted_power.left) && !trusted.get();
                     #[cfg(feature = "test-menu-trace")]
                     if pointer_moved && let Some(managed) = pixels.managed.as_ref() {
                         let Point(x, y) = managed.layout.cursor();
@@ -1234,18 +1236,36 @@ mod target {
                 if bits & APP_ENDED != 0 {
                     pixels.app_ended(!trusted.get())?;
                 }
-                if bits & THEME_READY != 0 && !trusted.get() {
+                // The releases sent as the view opened end with the Super of
+                // Super+Esc, a bare tap to the Apps menu.
+                if left_trusted
+                    && let Some(menu) = pixels.managed.as_mut().and_then(|m| m.menu.as_mut())
+                {
+                    menu.dismiss();
+                }
+                if (bits & THEME_READY != 0 || left_trusted) && !trusted.get() {
                     pixels.sync_dock()?;
                 }
                 // A new theme repaints everything once. In the secure
                 // attention view the repaint on leaving it applies the theme.
-                if bits & THEME_READY != 0
+                if (bits & THEME_READY != 0 || left_trusted)
                     && !trusted.get()
                     && let Some(display) = pixels.displays.first()
                 {
                     let output = display.output();
                     pixels.repaint_managed(Rect(0, 0, output.width, output.height))?;
-                    let _ = debug_write("gui-theme: applied\n");
+                    if bits & THEME_READY != 0 {
+                        let _ = debug_write("gui-theme: applied\n");
+                    }
+                }
+                if left_trusted {
+                    // Calls that arrived behind the view were left waiting,
+                    // and their notifications are used up.
+                    for index in 0..slots.len() {
+                        bits |= endpoint_bit(index)?;
+                    }
+                    #[cfg(feature = "test-trace")]
+                    let _ = debug_write("gui-control-server: secure attention left\n");
                 }
                 if !trusted.get()
                     && let Some(managed) = pixels.managed.as_deref_mut()
@@ -1850,14 +1870,20 @@ mod target {
         handle: Option<Handle>,
         view: Controls,
         requested: bool,
+        /// A desktop to go back to.
+        desktop: bool,
+        /// The user left the view: everything must be painted and served again.
+        left: bool,
     }
 
     impl TrustedPower {
-        fn new(handle: Option<Handle>) -> Self {
+        fn new(handle: Option<Handle>, desktop: bool) -> Self {
             Self {
                 handle,
-                view: Controls::default(),
+                view: Controls::new(desktop),
                 requested: false,
+                desktop,
+                left: false,
             }
         }
 
@@ -1875,7 +1901,13 @@ mod target {
         }
 
         fn buttons(&self, display: &Display) -> Result<(), Error> {
-            for (Rect(x, y, w, h), label, _) in BUTTONS {
+            for button in buttons(self.desktop) {
+                let &Button {
+                    rect: Rect(x, y, w, h),
+                    label,
+                    ..
+                } = button;
+                let label = super::i18n::text(label);
                 // Trusted surface: fixed system colours, never the theme
                 // (ADR-0028 section 5).
                 display.fill_rect(x, y, w, h, TRUSTED.surface_raised)?;
@@ -1884,11 +1916,22 @@ mod target {
             Ok(())
         }
 
-        fn input(&mut self, update: Update, display: &Display) -> Result<(), Error> {
+        /// Returns true when the user goes back to the desktop.
+        fn input(&mut self, update: Update, display: &Display) -> Result<bool, Error> {
             let output = display.output();
             let old = self.view.cursor();
-            if let Some(action) = self.view.input(update, output.width, output.height) {
-                self.request(action);
+            match self.view.input(update, output.width, output.height) {
+                Some(TrustedAction::Power(action)) => self.request(action),
+                Some(TrustedAction::ResetAppearance) => {
+                    super::theme::reset();
+                    self.left = true;
+                    return Ok(true);
+                }
+                Some(TrustedAction::Back) => {
+                    self.left = true;
+                    return Ok(true);
+                }
+                None => {}
             }
             let current = self.view.cursor();
             if old != current {
@@ -1911,7 +1954,7 @@ mod target {
                     Managed::draw_cursor(display, cursor, None, &TRUSTED, 8)?;
                 }
             }
-            Ok(())
+            Ok(false)
         }
     }
 
@@ -1968,6 +2011,7 @@ mod target {
                     }
                     Update::SecureAttention(..) => {
                         if !trusted.replace(true) {
+                            trusted_power.view = Controls::new(trusted_power.desktop);
                             for display in displays {
                                 display.begin_secure_attention()?;
                                 if trusted_power.handle.is_some() {
@@ -1986,8 +2030,10 @@ mod target {
                     #[cfg(feature = "test-trace")]
                     Update::InjectFailure => return Err(Error::CapDenied),
                     update if trusted.get() && trusted_power.handle.is_some() => {
-                        if let Some(display) = displays.first() {
-                            trusted_power.input(update, display)?;
+                        if let Some(display) = displays.first()
+                            && trusted_power.input(update, display)?
+                        {
+                            trusted.set(false);
                         }
                     }
                     Update::KeyChanged(key) if !trusted.get() => {

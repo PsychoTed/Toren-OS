@@ -43,6 +43,12 @@ fn text_in(language: u8, id: &'static str) -> &'static str {
     IDS.binary_search(&id).map_or(id, |at| table[at])
 }
 
+/// The text of `id` in every language.
+#[cfg(test)]
+pub fn all(id: &'static str) -> impl Iterator<Item = &'static str> {
+    (0..TEXTS.len() as u8).map(move |language| text_in(language, id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

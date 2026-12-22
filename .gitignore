@@ -9,6 +9,7 @@
 /user/target
 /user/*/target
 /tools/rhai-api/target
+/tools/driver-vm/*/target
 /gui/proto/target
 /gui/keymap/target
 /gui/i18n/target
