@@ -393,4 +393,7 @@ extra work per system call. A CPU of any other make counts as affected. There is
 - **What a program can still find out:** the addresses of the kernel's entry code, tables and
   stacks, so Meltdown still gives away the kernel's random address, as on Linux. An interrupted program's `rip`,
   `rsp` and flags also stay on the CPU's entry stack.
+- **Cost,** measured 2026-12-22 on an Intel i5-3230M (KVM guest, median of 5 boots, TSC ticks): an empty system
+  call 658 before, 1110 with isolation (about 0.17 µs more), 1932 without PCID. A message between two processes
+  on one CPU went from about 31000 to about 40000, but varies too much between boots for an exact figure.
 - **Code:** `kernel/src/arch/x86_64/isolation.rs` (start there). `security` shows the state.
