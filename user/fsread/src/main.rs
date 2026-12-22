@@ -183,15 +183,7 @@ mod target {
         libtoren::thread_exit()
     }
 
-    // Entered on a 16-aligned stack with no return address: align for the System V call.
-    core::arch::global_asm!(
-        ".global fsread_worker_start",
-        "fsread_worker_start:",
-        "and rsp, -16",
-        "call {main}",
-        "ud2",
-        main = sym worker_main,
-    );
+    libtoren::thread_entry!("fsread_worker_start", worker_main);
     unsafe extern "C" {
         #[link_name = "fsread_worker_start"]
         fn worker_start();

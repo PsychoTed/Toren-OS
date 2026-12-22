@@ -90,15 +90,7 @@ mod target {
         libtoren::thread_exit()
     }
 
-    // Entered on a 16-aligned stack with no return address: align for the System V call.
-    core::arch::global_asm!(
-        ".global rhai_worker_start",
-        "rhai_worker_start:",
-        "and rsp, -16",
-        "call {main}",
-        "ud2",
-        main = sym worker_main,
-    );
+    libtoren::thread_entry!("rhai_worker_start", worker_main);
     unsafe extern "C" {
         #[link_name = "rhai_worker_start"]
         fn worker_start();

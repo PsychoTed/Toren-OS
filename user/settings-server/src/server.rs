@@ -118,14 +118,7 @@ const STACK_BASE: u64 = 0x3000_1000;
 const STACK_SIZE: u64 = 64 * 1024;
 static LOCK: AtomicU32 = AtomicU32::new(0);
 
-core::arch::global_asm!(
-    ".global toren_settings_receiver_start",
-    "toren_settings_receiver_start:",
-    "and rsp, -16",
-    "call {main}",
-    "ud2",
-    main = sym receiver_main,
-);
+libtoren::thread_entry!("toren_settings_receiver_start", receiver_main);
 
 unsafe extern "C" {
     fn toren_settings_receiver_start();
