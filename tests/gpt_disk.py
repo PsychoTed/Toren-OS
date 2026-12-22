@@ -24,6 +24,10 @@ Toren's own parser and writer (user/gpt.rs), so the two cross-check each other.
       A disk with one Toren TFS partition at 1 MiB exactly as large as the file POOL (an
       encrypted pool made by tfs-server's `write_unlock_test_pool`), POOL copied into it.
       For the unlock cases.
+  gpt_disk.py stick IMG LOGS
+      A USB stick laid out like the hardware test's (`make img-hwtest`): 1 EFI system
+      "TOREN-TEST" (1 MiB, pseudo-random bytes), 2 basic data "TOREN-LOGS" holding the file
+      system image LOGS. Writes IMG.outside like `build`, for partition 2.
   gpt_disk.py foreign IMG IMAGES
       128 MiB for the foreign file system case: 1 FAT32, 2 ext4, 3 NTFS, 4 exFAT (the
       user/foreign-fs test images from IMAGES, unpacked), 5 Toren TFS over the rest (zero).
@@ -223,6 +227,28 @@ def sealed(img, pool):
         f.write(data)
 
 
+def stick(img, logs):
+    with open(logs, "rb") as f:
+        data = f.read()
+    with open(img, "wb") as f:
+        f.truncate((4 << 20) + len(data))
+    end = 4096 + len(data) // SECTOR - 1
+    sgdisk(
+        "-o",
+        "-n", "1:2048:+1M", "-t", "1:EF00", "-c", "1:TOREN-TEST",
+        "-n", f"2:4096:{end}", "-t", "2:0700", "-c", "2:TOREN-LOGS",
+        img,
+    )
+    with open(img, "r+b") as f:
+        first, last, _ = partition(img, 1)
+        f.seek(first * SECTOR)
+        f.write(random.Random(2026_12_22).randbytes((last + 1 - first) * SECTOR))
+        f.seek(4096 * SECTOR)
+        f.write(data)
+    with open(outside_file(img, [2]), "w") as f:
+        f.write(outside_sha(img, 2))
+
+
 def main():
     cmd, img = sys.argv[1], sys.argv[2]
     if cmd == "build":
@@ -243,6 +269,9 @@ def main():
         return 0
     if cmd == "foreign-mbr":
         foreign_mbr(img, sys.argv[3])
+        return 0
+    if cmd == "stick":
+        stick(img, sys.argv[3])
         return 0
     if cmd == "sealed":
         sealed(img, sys.argv[3])
