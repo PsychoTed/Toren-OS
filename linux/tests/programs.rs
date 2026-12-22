@@ -11,10 +11,10 @@
 
 mod host;
 
-use host::{Finished, Tree};
+use host::{Finished, TimeLimit, Tree};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, Permissions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, lchown, symlink};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -283,12 +283,23 @@ fn native(path: &Path, args: &[&str], input: &[u8], folder: &Path) -> Finished {
         .expect("run natively");
     // A program that does not read its input may already have ended.
     let _ = child.stdin.take().unwrap().write_all(input);
-    let out = child.wait_with_output().unwrap();
+    let name = path.file_name().unwrap().display();
+    let limit = TimeLimit::new(child.id(), format!("{name} {args:?} on Linux itself"));
+    // Both are at their end when the program is, or when nobody has them any more.
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let mut errors = child.stderr.take().unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| errors.read_to_end(&mut stderr).unwrap());
+        let mut output = child.stdout.take().unwrap();
+        output.read_to_end(&mut stdout).unwrap();
+    });
+    drop(limit);
+    let status = child.wait().unwrap();
     Finished {
-        status: out.status.code(),
-        signal: out.status.signal(),
-        stdout: out.stdout,
-        stderr: out.stderr,
+        status: status.code(),
+        signal: status.signal(),
+        stdout,
+        stderr,
     }
 }
 
