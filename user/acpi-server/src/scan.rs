@@ -141,6 +141,15 @@ pub fn intel_lpss_adr(path: &str) -> Option<u64> {
     }
 }
 
+/// Whether `path` is one of Intel's I2C controllers (`I2C0`..`I2C5`) or a device directly on
+/// one. The report shows them all: a touchpad that firmware hides, or gives another id than
+/// [`I2C_HID_IDS`], is then in the log with the values that hid it.
+pub fn on_intel_i2c(path: &str) -> bool {
+    path.rsplit('.')
+        .take(2)
+        .any(|seg| matches!(seg.as_bytes(), [b'I', b'2', b'C', b'0'..=b'5']))
+}
+
 /// An I2C controller that an I2C HID device names in its `_CRS`.
 pub struct Controller {
     /// Absolute path, as [`normalize`] writes it.
@@ -320,8 +329,9 @@ fn describe(interpreter: &Interpreter<NoHardware>, path: AmlName) -> Device {
         device.sta = Some(value);
     }
     // Resources are only needed (and only evaluated) for devices a driver could claim
-    // here: evaluating `_CRS` everywhere would run much more firmware code for nothing.
-    if device.is_i2c_hid()
+    // here, and for the report's other I2C devices: evaluating `_CRS` everywhere would run
+    // much more firmware code for nothing.
+    if (device.is_i2c_hid() || on_intel_i2c(&device.path))
         && let Some(crs) = evaluate(interpreter, &mut device, &path, "_CRS")
     {
         match resource_descriptor_list(crs) {
@@ -437,6 +447,15 @@ impl fmt::Display for Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn i2c_controllers_and_their_children() {
+        assert!(on_intel_i2c("\\_SB_.PCI0.I2C0"));
+        assert!(on_intel_i2c("\\_SB_.PCI0.I2C1.ETPD"));
+        assert!(!on_intel_i2c("\\_SB_.PCI0.I2C1.ETPD.SUB0"));
+        assert!(!on_intel_i2c("\\_SB_.PCI0.I2CX"));
+        assert!(!on_intel_i2c("\\_SB_.PCI0"));
+    }
 
     #[test]
     fn intel_lpss_names() {

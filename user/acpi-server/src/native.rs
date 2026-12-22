@@ -211,6 +211,14 @@ fn report(blob: &'static [u8], nvs: &'static [NvsRange]) -> (u32, Report) {
         let state = if device.present() { "" } else { "(absent) " };
         say(&format!("acpi-server: i2c-hid {state}{device}\n"));
     }
+    // The rest of the I2C buses: the controllers, and devices without an I2C HID id.
+    for device in report
+        .devices
+        .iter()
+        .filter(|d| !d.is_i2c_hid() && scan::on_intel_i2c(&d.path))
+    {
+        say(&format!("acpi-server: i2c bus {device}\n"));
+    }
     for controller in &report.controllers {
         let mut line = format!("acpi-server: i2c controller {}", controller.path);
         match (controller.adr, scan::intel_lpss_adr(&controller.path)) {

@@ -148,6 +148,13 @@ pub fn main() -> i32 {
                     if device.present() { "" } else { "(absent) " }
                 );
             }
+            for device in report
+                .devices
+                .iter()
+                .filter(|d| !d.is_i2c_hid() && scan::on_intel_i2c(&d.path))
+            {
+                println!("  i2c bus {device}");
+            }
             for c in &report.controllers {
                 println!(
                     "  controller {} adr={:x?} timings={:?}",
