@@ -6,7 +6,7 @@ use crate::paths::Location;
 use crate::ready::Epoll;
 use crate::sockets::Socket;
 use crate::{
-    Counter, End, Entry, Errno, Files, Host, LockOwner, Node, OpenFile, Pipe, Pipes, Stream,
+    Counter, End, Entry, Errno, Files, Host, LockOwner, Node, OpenFile, Passed, Pipe, Pipes, Stream,
 };
 use alloc::vec::Vec;
 use linux_raw_sys::general as raw;
@@ -65,6 +65,23 @@ impl Object {
 
     /// Give them back.
     fn release(&self, host: &mut impl Host) {
+        self.release_own(host);
+        if matches!(self, Object::Pipe(..) | Object::Socket(_)) {
+            // Those can be sockets too, with more on the way.
+            loop {
+                let lost = host.pipes().lost();
+                if lost.is_empty() {
+                    break;
+                }
+                for Passed(open) in lost {
+                    host.files().release_open(open.shared);
+                    open.object.release_own(host);
+                }
+            }
+        }
+    }
+
+    fn release_own(&self, host: &mut impl Host) {
         match self {
             Object::File(node) => host.files().release(*node),
             Object::Folder(location) => host.files().release(location.node()),
@@ -105,6 +122,15 @@ impl Open {
     pub fn release(self, host: &mut impl Host) {
         host.files().release_open(self.shared);
         self.object.release(host);
+    }
+
+    /// The same open file for another program, held once more.
+    pub fn pass(&self, host: &mut impl Host) -> Passed {
+        self.hold(host);
+        Passed(Open {
+            listing: None,
+            ..self.clone()
+        })
     }
 
     /// The same, for one more program.

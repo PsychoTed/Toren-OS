@@ -4,9 +4,11 @@
 
 use crate::{
     Address, Connect, Connection, Counter, CounterState, End, HostError, Listener, ListenerState,
-    Peer, Pipe, PipeState, Pipes, Source,
+    Passed, Peer, Pipe, PipeState, Pipes, Received, Source,
 };
 use alloc::collections::{BTreeMap, VecDeque};
+use alloc::vec::Vec;
+use core::ops::Range;
 
 const CAPACITY: usize = 65536;
 /// Writes of up to this many bytes are not split.
@@ -15,6 +17,10 @@ const WHOLE: usize = 4096;
 #[derive(Default)]
 struct Contents {
     data: VecDeque<u8>,
+    /// How many bytes were read before those.
+    read: u64,
+    /// Open files, and the bytes that they came with.
+    passed: VecDeque<(Range<u64>, Vec<Passed>)>,
     readers: u32,
     writers: u32,
     /// Ends that nobody can use any more.
@@ -45,6 +51,7 @@ pub struct PipeTable {
     pipes: BTreeMap<Pipe, Contents>,
     counters: BTreeMap<Counter, Value>,
     doors: BTreeMap<Listener, Door>,
+    lost: Vec<Passed>,
     next: Pipe,
 }
 
@@ -102,7 +109,6 @@ impl Pipes for PipeTable {
     fn create(&mut self) -> Result<Pipe, HostError> {
         self.next += 1;
         let contents = Contents {
-            data: VecDeque::new(),
             readers: 1,
             writers: 1,
             ..Contents::default()
@@ -123,21 +129,38 @@ impl Pipes for PipeTable {
         }
     }
 
-    fn read(&mut self, pipe: Pipe, buf: &mut [u8]) -> Result<Option<usize>, HostError> {
+    fn read(&mut self, pipe: Pipe, buf: &mut [u8]) -> Result<Option<Received>, HostError> {
         let pipe = self.pipe(pipe);
         assert!(pipe.readers > 0);
         if pipe.data.is_empty() && pipe.writers > 0 && !pipe.shut_write && !pipe.shut_read {
             return Ok(None);
         }
-        let n = pipe.data.len().min(buf.len());
+        let mut n = pipe.data.len().min(buf.len());
+        let mut received = Received::default();
+        if let Some((bytes, passed)) = pipe
+            .passed
+            .pop_front_if(|(bytes, _)| bytes.start < pipe.read + n as u64)
+        {
+            let left = (bytes.end - pipe.read) as usize;
+            n = n.min(left);
+            received.rest = left - n;
+            received.passed = passed;
+        }
+        received.bytes = n;
+        pipe.read += n as u64;
         for (to, from) in buf.iter_mut().zip(pipe.data.drain(..n)) {
             *to = from;
         }
         pipe.writer_changes += 1;
-        Ok(Some(n))
+        Ok(Some(received))
     }
 
-    fn write(&mut self, pipe: Pipe, data: &[u8]) -> Result<Option<usize>, HostError> {
+    fn write(
+        &mut self,
+        pipe: Pipe,
+        data: &[u8],
+        passed: &mut Vec<Passed>,
+    ) -> Result<Option<usize>, HostError> {
         let pipe = self.pipe(pipe);
         assert!(pipe.writers > 0 && !data.is_empty());
         if pipe.readers == 0 || pipe.shut_read || pipe.shut_write {
@@ -146,6 +169,11 @@ impl Pipes for PipeTable {
         let n = data.len().min(CAPACITY - pipe.data.len());
         if n == 0 || (n < data.len() && data.len() <= WHOLE) {
             return Ok(None);
+        }
+        if !passed.is_empty() {
+            let start = pipe.read + pipe.data.len() as u64;
+            let bytes = start..start + n as u64;
+            pipe.passed.push_back((bytes, core::mem::take(passed)));
         }
         pipe.data.extend(&data[..n]);
         pipe.reader_changes += 1;
@@ -165,9 +193,20 @@ impl Pipes for PipeTable {
             End::Write if contents.writers == 0 => contents.reader_changes += 1,
             _ => {}
         }
+        let lost = if contents.readers == 0 {
+            core::mem::take(&mut contents.passed)
+        } else {
+            VecDeque::new()
+        };
         if contents.readers + contents.writers == 0 {
             self.pipes.remove(&pipe);
         }
+        self.lost
+            .extend(lost.into_iter().flat_map(|(_, passed)| passed));
+    }
+
+    fn lost(&mut self) -> Vec<Passed> {
+        core::mem::take(&mut self.lost)
     }
 
     fn peek(&mut self, pipe: Pipe, buf: &mut [u8]) -> usize {

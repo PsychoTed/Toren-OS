@@ -67,9 +67,9 @@ Toren when the kernel has what it needs.
 | 2 | File tools in one process: BusyBox `cat`, `ls`, `grep` | done | [files over TFS](#files) |
 | 3 | Signals with handlers, timers, pipes | done | kernel item 5 |
 | 4 | Several processes: `fork`, `execve`, `wait4`; the BusyBox shell | done | kernel item 6 and [shared state](#processes) |
-| 5 | Dynamically linked programs (`ld.so`, glibc): Bash, coreutils, Perl, Python with SQLite | done | kernel item 8 |
+| 5 | Dynamically linked programs (`ld.so`, glibc): Bash, coreutils, Perl, Python with SQLite | done | kernel item 8a |
 | 6 | Threads | done | [up to 16](#on-toren) |
-| 7 | Sockets inside the machine, `select`, `epoll`, `eventfd`; Python's `asyncio` | done, except passing descriptors and datagrams | kernel item 7 and [shared state](#processes) |
+| 7 | Sockets inside the machine, `select`, `epoll`, `eventfd`; Python's `asyncio` | done, except datagrams | kernel item 7 and [shared state](#processes) |
 | 8 | Network | | after 0.9 (ADR-0032) |
 | 9 | Graphical programs (the Wayland protocol against our window system) | | far off |
 
@@ -91,24 +91,26 @@ same, and `threads` (`alone`), whose visible output was as on Linux.
 
 What things take there in µs (`linux/tests/programs/speed.rs`, files in RAM, one run each):
 
-| | main at 59e8b34 | e1c5a3c |
-|---|---|---|
-| A system call (`getppid`) | 0.43 | 0.59 |
-| A thread started and joined, with the 2 MiB stack that Rust gives it | 384 | 345 |
-| The same with a 64 KiB stack | | 75 |
-| There and back between two threads | 22 | 25 |
-| 64 KiB written to a file | 722 | 535 |
-| The file saved (`fsync`) | 135 | 155 |
-| 512 KiB read back | 25,443 | 6,537 |
+| | main at 59e8b34 | e1c5a3c | aa34746 | 1a868cd |
+|---|---|---|---|---|
+| A system call (`getppid`) | 0.43 | 0.59 | 0.43 | 0.42 |
+| A thread started and joined, with the 2 MiB stack that Rust gives it | 384 | 345 | 342 | 86 |
+| The same with a 64 KiB stack | | 75 | 59 | 48 |
+| 2 MiB of new memory, all written | | | 506 | 508 |
+| There and back between two threads | 22 | 25 | 21 | 20 |
+| 64 KiB written to a file | 722 | 535 | 352 | 372 |
+| The file saved (`fsync`) | 135 | 155 | 124 | 124 |
+| 512 KiB read back | 25,443 | 6,537 | 6,469 | 6,590 |
+
+The first two columns are averages of one run. The last two are the medians of six and five runs, where each run tells the
+shortest of several rounds; between them came memory on demand.
 
 * **Reading** became faster because `tfs-server` now keeps the chunk that it read last.
-* **The other differences** are most likely variation between runs: system calls, threads and writing did not change
-  in between. These were averages. The program now shows the shortest of several rounds.
 * **Starting a thread**: more than three quarters of it was the stack. The kernel zeroed and mapped all of its
   512 pages at once, and took them back when the thread had ended, though such a thread touches only a few. Since
-  ABI 0.53 the runtime asks for memory on demand (kernel item 10). In QEMU without KVM, the shortest of 12 runs, a thread with
-  the 2 MiB stack went from 2,482 to 664 µs and one with 64 KiB from 665 to 435, and writing 2 MiB of new memory
-  stayed at 2,236. Not measured on this computer yet.
+  ABI 0.53 the runtime asks for memory on demand (kernel item 10), and new memory that is all written costs the same as before.
+* **Files became slower with it**, writing by 6 % and reading by 2 %, in every run. The likely cause, not yet proven, is that the
+  kernel looks up each page three times instead of twice when it copies between programs.
 
 The shell is the program's terminal while it runs (`user/shell/src/target/linux.rs`): it shows what is
 typed, lets Backspace correct it, and hands over whole lines through a page of shared memory. What the
@@ -128,7 +130,7 @@ What a program does not have there yet:
 * a signal when the size of the terminal changes, and Ctrl+Z,
 * a second process (kernel item 6), and more than 16 threads (item 7),
 * signals that arrive while it computes, and handlers for its own faults (item 5),
-* dynamic linking (item 8).
+* dynamic linking (item 8a).
 
 The runtime has 4 MiB for its own bookkeeping, and the program 1 MiB of stack.
 
@@ -241,6 +243,10 @@ A connected socket is two pipes, one in each direction, so the host needs nothin
 abstract name. The host keeps who listens where and who waits to be accepted. On Toren that is part of the
 [shared state](#processes), and only programs that are given the same shared state can reach each other.
 
+A message can take open files along (`SCM_RIGHTS`). They belong to its first byte, are held on the way, and get new
+numbers in the program that receives them. A receiver never gets the files of two messages at once. The host keeps them
+with the pipe, and hands back those that nobody can receive any more.
+
 `poll`, `select` and `epoll` share one mechanism. The host counts the changes of each pipe and counter. A wait
 looks at every descriptor, remembers the counts, and looks again when one of them has changed. The counts also
 tell `epoll` what is new since the last report (`EPOLLET`).
@@ -248,8 +254,9 @@ tell `epoll` what is new since the last report (`EPOLLET`).
 Known differences from Linux:
 
 * Only `AF_UNIX` with a stream of bytes. Network addresses get `EAFNOSUPPORT`. Sockets that keep messages apart
-  (`SOCK_DGRAM`, `SOCK_SEQPACKET`), sending descriptors to other programs, and names that the system chooses are
-  missing.
+  (`SOCK_DGRAM`, `SOCK_SEQPACKET`) and names that the system chooses are missing.
+* `MSG_PEEK` does not show the open files that come with a message, an `epoll` cannot be sent (`EOPNOTSUPP`), and two
+  sockets that were sent through each other stay until all programs have ended.
 * A socket that is made before `fork` and connected or named after it is so only in the program that did it. A
   socket that listens is shared as on Linux.
 * What an `epoll` watches belongs to the process. After `fork` parent and child each have their own copy, where
@@ -268,7 +275,7 @@ rest with ordinary calls: it opens the libraries in the program's own file tree 
 is always the program's own, so there is no list of supported versions.
 
 A private mapping is filled when it is made. Every process has its own copy of glibc in memory until files can be
-mapped and shared (kernel items 6 and 8). Pages that are writable and executable at the same time are refused
+mapped and shared (kernel items 6 and 8b). Pages that are writable and executable at the same time are refused
 (W^X), which so far has stopped none of the programs in the tests.
 
 There are no extended attributes (`EOPNOTSUPP`). Programs that find that
@@ -298,7 +305,11 @@ None of these is only for Linux; [API.md](API.md) lists most of them for native 
 7. **More than 16 threads per process**. For threads that sleep and wake each other, notifications are enough.
    **Wait on an address** (requirement 3) would save calls, which is to be measured, and is needed for `futex` in
    shared memory.
-8. **Executable mappings from a file** behind a capability, for `ld.so`.
+8. **Mapping files**, in two parts:
+   * (a) *A program makes its own pages executable*, behind a capability, never writable at the same time. With that the
+     library can fill pages from a file and then turn them into code, which is enough for `ld.so`.
+   * (b) *Several programs map the same pages of a file.* `wineserver` tells the Windows programs things that way.
+     Otherwise it saves memory: every program would not need its own copy of glibc.
 9. **The time page** (requirement 4). Speed only.
 10. **Memory that is zeroed and mapped when it is first touched**, but counted when it is asked for, as
     [ADR-0039](adr/0039-shared-memory-model-and-swap.md) has it: *done (ABI 0.53, bit 2 of `mem_map`)*. The
@@ -308,6 +319,23 @@ None of these is only for Linux; [API.md](API.md) lists most of them for native 
 ## Windows (Wine)
 
 Wine runs on top of the Linux layer once it is mature. We do not need to defeat Windows on Tuesday.
+
+The first goal is one small Windows program in text mode. Measured on Linux with Wine 9.0 from Ubuntu 24.04 and a program
+of ten lines that prints a text and writes a file, with the prefix (the folder with Wine's `C:` drive) made before:
+
+| | As installed | Without Wine's background programs |
+|---|---|---|
+| Linux processes started | 17 | 5 |
+| Messages with open files (`SCM_RIGHTS`) | 460 | 40 |
+
+In the smaller case three programs run at the same time, and they use 44 files with 40 MB in all. What they need beyond ordinary
+Linux programs:
+
+* open files sent from `wineserver` to the others: done in the library,
+* the GS register, where Windows programs keep what belongs to a thread,
+* memory that is asked for as writable and executable at once while a DLL is loaded, and then gets its final access,
+* pages of a file that `wineserver` writes and the others read (kernel item 8b),
+* several processes (kernel item 6), handlers for faults (item 5) and code from files (item 8a).
 
 ## Emulators
 
