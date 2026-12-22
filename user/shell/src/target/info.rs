@@ -1324,7 +1324,7 @@ impl Shell {
         self.file("lsblk", "--short", None);
     }
 
-    /// The storage, USB and display functions, one line each, with the
+    /// The storage, network, USB and display functions, one line each, with the
     /// driver's state. Other functions are only counted.
     fn hwinfo_pci(&mut self, records: Records<'_>) {
         let summary = records.clone().find(|r| r.tag == 1);
@@ -1348,7 +1348,11 @@ impl Shell {
                     0x00 => "USB UHCI",
                     _ => "USB",
                 },
+                0x0200 => "Ethernet",
+                // Wi-Fi cards report "other network controller".
+                0x0280 => "Wi-Fi",
                 c if c >> 8 == 0x01 => "storage",
+                c if c >> 8 == 0x02 => "network",
                 c if c >> 8 == 0x03 => "display",
                 _ => continue,
             };

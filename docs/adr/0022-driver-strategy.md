@@ -40,6 +40,8 @@ driver is a **justified exception**, decided case by case, for example:
 
 - virtio devices (`virtio-blk` in 0.7, `virtio-net` in 0.10, `virtio-gpu` in 0.12), which are small,
   documented and needed before any VM or compatibility layer exists;
+- the USB CDC-ECM/NCM class (phones and standard USB Ethernet adapters), as the fallback way online
+  (amended 2026-12-22, [ADR-0032](0032-network-stack-and-browser-track.md) section 6);
 - fixed hardware on the Raspberry Pi 5, where a VM is not available (see open questions);
 - the boot framebuffer (section 4).
 
@@ -104,7 +106,10 @@ driver is a **justified exception**, decided case by case, for example:
    would put the Linux guest inside DFS's trust model. Not the GPU (section 5).
 2. **IOMMU (Intel VT-d or AMD-Vi) is mandatory** for passthrough, with interrupt remapping where the
    hardware has it. If isolation cannot be established (no IOMMU, a shared IOMMU group, no usable
-   reset), assignment is refused: **fail closed**, never a fallback without IOMMU.
+   reset), assignment is refused: **fail closed**, never a fallback without IOMMU. This rule is about
+   devices that do DMA themselves. Forwarding the transfers of one USB device, while the host keeps the
+   USB controller, gives the guest no DMA and needs no IOMMU ([DRIVER_VM.md](../DRIVER_VM.md), amended
+   2026-12-22).
 3. **Reset and revocation are required.** Before a device or its memory is reused after a guest
    crashes or is stopped, its DMA is revoked and the device is reset or quarantined, as
    [HARDWARE_PORTABILITY.md](../HARDWARE_PORTABILITY.md) already requires for user-mode drivers.

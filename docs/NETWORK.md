@@ -1,0 +1,115 @@
+# Networking: online from the ISO
+
+How Toren gets a machine online without the user looking for a driver. The architecture is
+[ADR-0032](adr/0032-network-stack-and-browser-track.md) (everything in user mode, network as a
+capability); this file is the driver plan and the status. **Nothing below is built yet** unless its
+status says so.
+
+**The rule:** the network driver is the one driver that can never be downloaded, because every other
+download goes through it. So it is on every ISO and every installed disk, and nobody has to buy an adapter
+to get online (owner decision, 2026-12-22).
+
+## Routes
+
+| | Route | Covers | Status |
+|---|---|---|---|
+| Main | **Linux driver VM**, on the ISO with drivers and firmware ([DRIVER_VM.md](DRIVER_VM.md)) | Wi-Fi and wired cards that Linux knows. USB devices without an IOMMU, PCIe cards only with one | Planned |
+| Fallback | **Phone by USB cable**, and USB Ethernet adapters that follow the standard (CDC-ECM/NCM in `xhci-driver`) | Any machine with a USB port Toren drives; some phones | Next, kept small |
+| Virtual machines | `virtio-net` (`1af4:1041`) | QEMU and others | Planned |
+| **Open: owner decision** | Native drivers for wired cards | Machines without an IOMMU or without virtualization, which the VM leaves out | Not decided |
+
+`net-service` (addresses, names, connections) is the same for all routes and is built first.
+
+### Open: native drivers for wired cards
+
+The VM cannot take a PCIe card on a machine without an IOMMU, and Toren has no IOMMU support yet on any
+machine. A wired card there needs a native driver, which [ADR-0022](adr/0022-driver-strategy.md) allows only as
+a justified exception. Four families cover most wired ports on ordinary PCs (an estimate, not a
+measurement):
+
+| Family | PCI IDs | Reference (license) |
+|---|---|---|
+| Realtek RTL8111/8168, RTL810xE | `10ec:8168`, `8161`, `8136` | FreeBSD `if_re` (BSD-4-Clause: facts only), OpenBSD `re(4)` |
+| Intel 82574L, 82583V, I217, I218, I219 and older on-board parts | `8086:10d3`, `150c`, `153a`, `153b`, `155a`, `1559`, `15a0`–`15a3`, `156f`, `1570`, `15b7`, `15b8`, ... (about 60 for I219 alone) | FreeBSD `e1000` (BSD-3-Clause) |
+| Realtek RTL8125, RTL8126, RTL8127, Killer E3000/E5000 | `10ec:8125`, others from the source | FreeBSD/OpenBSD `rge` (BSD-2-Clause) |
+| Intel I225, I226 | `8086:15f2`, `15f3`, `125b`, `125c`, ... | FreeBSD `igc` (BSD-3-Clause) |
+
+Each needs a retire profile in the kernel ([ADR-0034](adr/0034-driver-manifests.md)). The hardware test log
+lists every network controller (`hwinfo`), so the choice can follow what the machines have: one or two of
+these first, not all four.
+
+## USB: what adapters and phones really offer
+
+* **USB Ethernet adapters.** The common chips offer a standard mode next to the vendor's own one, in
+  a separate USB *configuration*, which the driver must select (it reads only the first one today):
+  * RTL8156 (`0bda:8156`): configuration 1 vendor, 2 NCM, 3 ECM.
+  * RTL8153 (`0bda:8153`): an ECM mode exists (Linux has `r8153_ecm` for it).
+  * ASIX AX88179A: ECM and NCM. The older AX88179 and AX88772 are not covered by this claim.
+  * An adapter with only a vendor mode does not work.
+  * The standard mode can be slower than the vendor mode; Linux developers call NCM on the RTL8156
+    "sub-optimal". Good enough to get online.
+* **Android phones as the way out** (USB tethering). This works with *some* phones, not with "almost
+  any":
+  * Google Pixel from the Pixel 6 tethers with NCM. Covered.
+  * Others vary by maker and model: many still use RNDIS. Some can be switched to NCM with a
+    developer command, which is not "out of the box".
+  * **RNDIS is not planned.** It is a Microsoft protocol that Linux maintainers have tried to disable
+    since 2022 because they consider it impossible to make safe against an untrusted device. (On
+    2026-05-31 that patch was still not merged.) If phones without NCM turn out to matter, RNDIS is a
+    separate decision: its parser would run in `net-service`, never in the USB driver.
+* **iPhone:** tethering uses Apple's own protocol and a pairing step. Not planned.
+
+## How the parts fit
+
+```
+USB adapter / phone          Linux driver VM         native driver, if any
+      |                            |                         |
+ xhci-driver (DMA)            VMM (no DMA)              driver (DMA)
+      | raw USB transfers          | Ethernet frames         | Ethernet frames
+      +----------------------------+-------------------------+
+                                   v
+        net-service (no DMA, no files, no display)
+          NCM/ECM unpacking, smoltcp: ARP, IPv4, IPv6, DHCP, DNS, ICMP, TCP, UDP
+                         |  one endpoint per client
+                         v
+          programs with the network capability
+```
+
+* **A driver with DMA does not parse network data.** `xhci-driver` finds the interface, does the USB
+  control requests and moves whole bulk transfers. Unpacking NCM blocks and everything above happens in
+  `net-service`, which has no DMA. This is the split used for disks, where `part-server` parses the
+  partition table instead of the disk driver.
+* **The link interface is neutral:** `net-service` does not know whether a driver, the VM or a test is behind it.
+  A driver offers a link with one call to `net-service` (address, frame size, framing, a shared memory
+  object with a send and a receive ring, and a notification). After that no frame needs a call, so a
+  slow or dead `net-service` never blocks the USB keyboard.
+* Both sides treat the ring as hostile: indices and lengths are checked and data is copied out before
+  it is parsed.
+
+## Steps
+
+1. **`net-service`**: link interface, DHCP, DNS and `ping`, tested against a small network peer of our own, not
+   the internet.
+2. **USB networking in QEMU** (`usb-net`, which offers ECM), so that step 1 has a real driver under it. Then
+   NCM, with damaged blocks in the tests, and a phone.
+3. **TCP and UDP sockets** for programs, with the per-program network capability.
+4. The VM's network card plugs in here ([DRIVER_VM.md](DRIVER_VM.md) step 5).
+
+The VM steps do not wait for these.
+
+## Sources (read 2026-12-22)
+
+* USB Ethernet: RTL8156 configurations
+  <https://lore.kernel.org/netdev/20230106160739.100708-2-bjorn@mork.no/t/>; RTL8153 ECM
+  <https://lore.kernel.org/all/dc7fd1d4d1c544e8898224c7d9b54bda@realtek.com/T/>; AX88179A
+  <https://asix.com.tw/en/product/USBEthernet/Super-Speed_USB_Ethernet/AX88179A>.
+* Phones: <https://nothing.community/d/57757>, <https://zenn.dev/cyberrex/articles/55cd91137c3a5f>,
+  <https://wiki.gentoo.org/wiki/Android_USB_Tethering> (user reports, not vendor statements); RNDIS
+  <https://phoronix.com/news/rndis-disable-linux-2026-patch>; iPhone
+  <https://synacktiv.com/en/publications/ios-a-journey-in-the-usb-networking-stack>,
+  <https://wiki.gentoo.org/wiki/Iphone_USB_tethering>.
+* Wired: <https://man.openbsd.org/re>, <https://man.openbsd.org/man4/rge.4>, <https://man.openbsd.org/em>,
+  <https://man.openbsd.org/igc>, <https://cgit.freebsd.org/src/plain/sys/dev/rl/if_rlreg.h>,
+  <https://cgit.freebsd.org/src/plain/sys/dev/e1000/e1000_hw.h>,
+  <https://cgit.freebsd.org/src/plain/sys/dev/igc/igc_hw.h>,
+  <https://lists.freebsd.org/archives/dev-commits-src-all/2025-December/065246.html>.

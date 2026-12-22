@@ -25,7 +25,7 @@ only from a real run.
 2. If you reach the shell, run `hwinfo` and take one photo of the
    screen. It shows the Toren version and commit, CPU (brand, family,
    model), RAM, firmware type, security tier, ACPI/IOMMU, the storage,
-   USB and display controllers with their PCI address, vendor:device and
+   network, USB and display controllers with their PCI address, vendor:device and
    driver state (running, ended and why, crashed with vector and
    address, denied, not started), the disk
    (driver, model, size, partition table) and the screen. Secure Boot is

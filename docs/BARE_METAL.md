@@ -36,7 +36,7 @@ memory. Read-only ECAM enumeration starts at the first bus in each
 allocation and follows configured PCI-to-PCI bridges. Root buses that
 require ACPI namespace discovery and ARM device-tree enumeration remain
 future work. The `acpi` command lists the discovered functions by PCI
-address, vendor, product and class; `hwinfo` shows the storage, USB and
+address, vendor, product and class; `hwinfo` shows the storage, network, USB and
 display controllers with their driver state. Alternative Routing-ID Interpretation
 (ARI) and functions beyond the conventional eight per device are not
 supported yet. Device assignment grants mediated configuration reads and
