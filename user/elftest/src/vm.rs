@@ -67,9 +67,17 @@ core::arch::global_asm!(
     "mov ebx, 0x77777777",
     "mov bh, [{device}]",
     "mov [{device} + 4], ebx",
-    // The APIC on, then idle until the program sends vector 0x41.
+    // The APIC on.
     "xor edx, edx",
     "mov ecx, 0x80f", "mov eax, 0x1ff", "wrmsr",
+    // The program sends vector 0x41 at this port write, while interrupts are off. The CPU has it when an
+    // MSR is refused, and still has it at HLT: neither may be forgotten for the other.
+    "xor ebx, ebx",
+    "mov al, 1", "out 0x13, al",
+    "mov ecx, 0x2ff", "rdmsr",
+    "16: cli", "cmp ebx, 0x41", "je 17f", "sti", "hlt", "jmp 16b",
+    "17: mov al, bl", "out 0x12, al",
+    // Idle until the program sends it again.
     "xor ebx, ebx",
     // Interrupts are off for the look, and STI lets none in before HLT: none can come between them.
     "2: cli", "cmp ebx, 0x41", "je 13f", "sti", "hlt", "jmp 2b",
@@ -93,12 +101,16 @@ core::arch::global_asm!(
     "12: xor eax, eax", "xor edx, edx",
     "mov ecx, 0x80b", "wrmsr",
     "iretq",
+    // #GP: past the RDMSR.
+    "18: add rsp, 8", "add qword ptr [rsp], 2", "iretq",
     // Null, unused, the 64-bit code segment that the guest starts with (0x10), data.
     ".balign 8",
     "4: .quad 0, 0, 0x00af9b000000ffff, 0x00cf93000000ffff",
     "5: .word 31", ".quad 4b - guest_start",
-    // Two gates, 0x40 and 0x41: the table begins 0x40 entries before them.
+    // Three gates, 13, 0x40 and 0x41: the table begins 0x40 entries before the last two.
     "6: .word 0x41f", ".quad 7f - guest_start - 0x400",
+    ".org guest_start + 0x2d0",
+    ".word 18b - guest_start, 0x10, 0x8e00, 0", ".quad 0",
     ".org guest_start + 0x600",
     "7: .word 10b - guest_start, 0x10, 0x8e00, 0", ".quad 0",
     ".word 11b - guest_start, 0x10, 0x8e00, 0", ".quad 0",
@@ -263,6 +275,9 @@ pub fn probe(creator: u64, mode: &[u8]) -> ! {
 
     check(syscall(SYS_MEM_MAP, stack_at, PAGE, MAP_WRITE).0 == 0
         && syscall(SYS_THREAD_CREATE, helper as *const () as u64, stack_at + PAGE, vm).0 == 0, 132, b"thread");
+    expect(vm, exit_at, PORT_WRITE, 1, 0x13, 1, 146);
+    check(interrupt(vm, 0x41) == 0, 147, b"early interrupt");
+    expect(vm, exit_at, PORT_WRITE, 1, 0x12, 0x41, 148);
     ROUND.store(1, Ordering::Release);
     expect(vm, exit_at, PORT_WRITE, 1, 0x12, 0x41, 133);
     check(DONE.load(Ordering::Acquire) != u64::MAX, 134, b"helper");

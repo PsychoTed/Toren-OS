@@ -22,7 +22,14 @@ pub(crate) fn queue_pending_event(queue: &mut VecDeque<PendingEvent>, event: Pen
     if event.vector >= 32 && queue.iter().any(|pending| pending.vector == event.vector) {
         return;
     }
-    queue.push_back(event);
+    if event.vector < 32 {
+        // An exception belongs to the instruction the guest is at, whether interrupts are on or not. Behind an
+        // interrupt that is blocked it would never come, and the guest would repeat the instruction and queue
+        // another one for ever.
+        queue.push_front(event);
+    } else {
+        queue.push_back(event);
+    }
 }
 
 #[cfg(test)]
@@ -50,6 +57,17 @@ mod tests {
         assert_eq!(queue.len(), 2);
         assert_eq!(queue[0].vector, 0x31);
         assert_eq!(queue[1].vector, 0x32);
+    }
+
+    #[test]
+    fn an_exception_comes_before_a_blocked_interrupt() {
+        let mut queue = VecDeque::new();
+
+        queue_pending_event(&mut queue, external_event(0x31));
+        queue_pending_event(&mut queue, external_event(13));
+
+        assert_eq!(queue[0].vector, 13);
+        assert_eq!(queue[1].vector, 0x31);
     }
 
     #[test]
