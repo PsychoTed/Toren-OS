@@ -41,6 +41,10 @@ Rule: a milestone in [ROADMAP.md](ROADMAP.md) is complete when its tests exist a
 - **Build cache.** Jobs that build the ISO in a pull request restore third-party crates already
   compiled on `main` (`.github/actions/qemu-build-setup`). Toren's own crates are always rebuilt.
   `main` builds from scratch, and only `main` writes the cache.
+- **Package cache.** Pull requests install QEMU and the other Ubuntu packages from files that `main`
+  downloaded (`.github/actions/apt-packages`), because Ubuntu's servers are sometimes very slow. The
+  files are renewed every week and with every new runner image. If they are missing or do not install,
+  the job downloads as before. `main` and the hardware test release always download.
 
 ## Automated QEMU tests (`make test`)
 
