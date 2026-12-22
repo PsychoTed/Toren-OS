@@ -77,3 +77,21 @@ access-off = Filer får inte se dina filer
 access-off-help = Slå på det i Appmenyn, under Appbehörigheter.
 access-none = Dina filer går inte att nå just nu
 try-again = Försök igen
+
+place-trash = Papperskorg
+restore = Återställ
+remove-for-good = Ta bort för gott
+empty-trash = Töm papperskorgen
+trash-contents = Papperskorgens innehåll
+removed = Borttagen
+was-in = Låg i
+trashed = ”{ $name }” ligger i papperskorgen.
+trash-no-space = Disken är full. Skift+Delete tar bort utan papperskorgen.
+restored = ”{ $name }” är tillbaka i { $folder }.
+restored-home = ”{ $name }” är tillbaka i Hem.
+restore-first = Återställ den först, öppna den sedan.
+trash-is-empty = Papperskorgen är tom.
+empty-question = Ta bort { $n ->
+    [one] det enda
+   *[other] alla { $n } objekt
+} i papperskorgen för gott?

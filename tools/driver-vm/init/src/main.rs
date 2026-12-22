@@ -138,13 +138,15 @@ fn main() {
         }
     }
     println!("driver-vm: started");
-    if let Some(port) = port("wifi") {
-        thread::spawn(|| {
-            let error = wifi::serve(port);
-            println!("driver-vm: FAIL wifi: {error}");
-        });
-    }
-    // Linux learns the port's name a little after this program has started.
+    // Linux learns the ports' names a little after this program has started.
+    thread::spawn(|| {
+        loop {
+            if let Some(port) = port("wifi") {
+                println!("driver-vm: FAIL wifi: {}", wifi::serve(port));
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+    });
     thread::spawn(|| {
         loop {
             match port("usb").map(plug_usb) {

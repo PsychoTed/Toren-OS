@@ -30,6 +30,9 @@
 //! - `hw_seed(&mut [u64]) -> usize`, `cycle_counter() -> u64`  (for `crate::entropy`)
 //! - `paging::{init, map, unmap, translate, page_rights, audit, stats}`
 
+mod ring;
+mod serial_keys;
+
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
 #[cfg(target_arch = "x86_64")]
@@ -52,8 +55,8 @@ pub enum RawInput {
 }
 
 /// En tangenttryckning, oberoende av om den kom från PS/2 eller seriell port.
-#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))] // PS/2-only keys
 pub enum Key {
     Char(char),
     Enter,
@@ -120,6 +123,10 @@ pub struct Security {
     pub smep: Protection,
     pub smap: Protection,
     pub umip: Protection,
+    /// The CPU lets programs read the kernel's memory if it is mapped
+    /// (Meltdown), and whether they run without it for that reason.
+    pub meltdown: bool,
+    pub isolation: bool,
     pub hw_random: bool,
     /// Minneskryptering som CPU:n stöder (inte påslagen av oss än).
     pub mem_encryption: Option<&'static str>,

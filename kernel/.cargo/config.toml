@@ -9,5 +9,7 @@ target = "x86_64-unknown-none"
 [target.x86_64-unknown-none]
 rustflags = ["--cfg", 'chacha20_backend="soft"']
 
-[target.aarch64-unknown-none]
-rustflags = ["-C", "relocation-model=static", "--cfg", 'chacha20_backend="soft"']
+# aarch64: the soft-float target, so that the compiler never puts a program's SIMD registers
+# to use inside the kernel. Position-independent for KASLR (build.rs links it as a PIE).
+[target.aarch64-unknown-none-softfloat]
+rustflags = ["-C", "relocation-model=pic", "--cfg", 'chacha20_backend="soft"']

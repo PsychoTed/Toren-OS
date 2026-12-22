@@ -60,11 +60,17 @@ const USER_FORBIDDEN: u64 = RFLAGS_IOPL | RFLAGS_NT | RFLAGS_RF | RFLAGS_VM | RF
 const SYSCALL_MARK: u64 = 0x100;
 
 global_asm!(
-    ".section .text",
-    ".global toren_syscall_entry",
-    "toren_syscall_entry:",
+    ".section .entry.text,\"ax\"",
+    // The way in and out, twice: as is, and with isolated page tables
+    // (`isolation`). Two entries rather than a branch, so that a CPU that needs
+    // no isolation pays nothing, and none can guess wrong before `sysret`.
+    ".macro toren_syscall isolated",
     "swapgs",
     "mov gs:[{user_rsp}], rsp",
+    ".if \\isolated",
+    "mov rsp, gs:[{kernel_cr3}]",
+    "mov cr3, rsp",
+    ".endif",
     "mov rsp, gs:[{kernel_rsp}]",
     // Samma ram som ett undantag från ring 3: ss, rsp, rflags, cs, rip,
     // felkod, vektor och sedan registren.
@@ -91,13 +97,29 @@ global_asm!(
     "add rsp, 16",
     "mov rcx, [rsp]",
     "mov r11, [rsp + 16]",
+    ".if \\isolated",
+    // The per-CPU table is mapped on both sides, the thread's stack is not.
+    "add rsp, 24",
+    "pop qword ptr gs:[{user_rsp}]",
+    ".else",
     // Från och med här är rsp användarens; ett NMI eller #MC hamnar på sin
     // egen IST-stack (gdt), och undantagsstubben ser användarens GS-bas.
     "mov rsp, [rsp + 24]",
+    ".endif",
     "cmp byte ptr gs:[{clear_buffers}], 0",
     "je 5f",
     "verw word ptr [rip + {verw_selector}]",
-    "5: swapgs",
+    "5:",
+    ".if \\isolated",
+    "mov rsp, gs:[{user_cr3}]",
+    "cmp byte ptr gs:[{flush_user}], 0",
+    "je 8f",
+    "btr rsp, 63",
+    "mov byte ptr gs:[{flush_user}], 0",
+    "8: mov cr3, rsp",
+    "mov rsp, gs:[{user_rsp}]",
+    ".endif",
+    "swapgs",
     "sysretq",
     // Redirected (`process::redirect`): to the program's own entry, with every
     // register as it was, also rcx and r11, which `sysret` would use up. The
@@ -106,12 +128,24 @@ global_asm!(
     "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
     "pop rbp", "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rbx", "pop rax",
     "add rsp, 16",
+    ".if \\isolated",
+    "jmp toren_isolated_iret",
+    ".else",
     "cmp byte ptr gs:[{clear_buffers}], 0",
     "je 7f",
     "verw word ptr [rip + {verw_selector}]",
     "7: swapgs",
     // The `iretq` that `bad_user_iret` knows.
     "jmp toren_irq_return_iret",
+    ".endif",
+    ".endm",
+    ".global toren_syscall_entry",
+    "toren_syscall_entry:",
+    "toren_syscall 0",
+    ".global toren_syscall_entry_isolated",
+    "toren_syscall_entry_isolated:",
+    "toren_syscall 1",
+    ".purgem toren_syscall",
     "",
     // Första hoppet till användarläge. rdi = ingång, rsi = stack, rdx =
     // argument (blir rdi i programmet), rcx = SS (always USER_DS outside the
@@ -130,6 +164,8 @@ global_asm!(
     "xor esi, esi", "xor ebp, ebp",
     "xor r8d, r8d", "xor r9d, r9d", "xor r10d, r10d", "xor r11d, r11d",
     "xor r12d, r12d", "xor r13d, r13d", "xor r14d, r14d", "xor r15d, r15d",
+    "cmp qword ptr gs:[{kernel_cr3}], 0",
+    "jne toren_isolated_iret",
     "cmp byte ptr gs:[{clear_buffers}], 0",
     "je 6f",
     "verw word ptr [rip + {verw_selector}]",
@@ -139,10 +175,14 @@ global_asm!(
     ".hidden toren_enter_user_iret",
     "toren_enter_user_iret:",
     "iretq",
+    ".section .text",
     clear_buffers = const super::smp::PERCPU_CLEAR_USER_BUFFERS,
     verw_selector = sym super::cpu::VERW_SELECTOR,
     user_rsp = const PERCPU_USER_RSP,
     kernel_rsp = const PERCPU_KERNEL_RSP,
+    kernel_cr3 = const super::smp::PERCPU_KERNEL_CR3,
+    user_cr3 = const super::smp::PERCPU_USER_CR3,
+    flush_user = const super::smp::PERCPU_FLUSH_USER,
     user_ds = const USER_DS as u64,
     user_cs = const USER_CS as u64,
     user_flags = const RFLAGS_IF | 0x2,
@@ -152,9 +192,11 @@ global_asm!(
 
 unsafe extern "C" {
     fn toren_syscall_entry();
+    fn toren_syscall_entry_isolated();
     fn toren_enter_user(entry: u64, stack: u64, arg: u64, ss: u64) -> !;
     static toren_enter_user_iret: u8;
     static toren_irq_return_iret: u8;
+    static toren_isolated_iret_iret: u8;
 }
 
 /// Systemanropen på den här kärnan: MSR:erna för `syscall`, och användarens
@@ -172,11 +214,12 @@ pub fn init_cpu() {
     const _: () = assert!(USER_CS32 & 3 == 3);
     const _: () = assert!(USER_DS == USER_CS32 + 8 && USER_CS == USER_CS32 + 16);
     wrmsr(STAR, (sysret_base << 48) | ((KERNEL_CS as u64) << 32));
-    wrmsr(LSTAR, toren_syscall_entry as *const () as u64);
+    let entry = if super::isolation::on() { toren_syscall_entry_isolated } else { toren_syscall_entry };
+    wrmsr(LSTAR, entry as *const () as u64);
     // No 32-bit programs (the 32-bit user code slot is empty); a
     // `syscall` därifrån kan inte förekomma. Ingång 0 vore SMEP-fel i ring 0,
     // så samma ingång, där en icke-kanonisk retur ändå stoppas.
-    wrmsr(CSTAR, toren_syscall_entry as *const () as u64);
+    wrmsr(CSTAR, entry as *const () as u64);
     wrmsr(SFMASK, SYSCALL_MASK);
     wrmsr(KERNEL_GS_BASE, 0);
     wrmsr(FS_BASE, 0);
@@ -251,12 +294,14 @@ pub fn bad_user_iret(f: &Frame) -> Option<u64> {
     let irets = [
         core::ptr::addr_of!(toren_enter_user_iret) as u64,
         core::ptr::addr_of!(toren_irq_return_iret) as u64,
+        core::ptr::addr_of!(toren_isolated_iret_iret) as u64,
     ];
     if !irets.contains(&f.rip) {
         return None;
     }
     // The fault came in ring 0 without a stack switch, so `f.rsp` points at
-    // the five-word frame `iretq` was popping, on this thread's kernel stack.
+    // the five-word frame `iretq` was popping, on this thread's kernel stack
+    // (with isolation: on this CPU's entry stack, and interrupts are off).
     // Check that it is a kernel address, aligned, and inside one page
     // (the frame sits at the top of the stack page).
     const FRAME: u64 = 5 * 8;

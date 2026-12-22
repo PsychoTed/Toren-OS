@@ -65,6 +65,13 @@ impl Line {
         }
     }
 
+    /// Writes zeros over a secret. The compiler may not leave them out.
+    pub fn wipe(&mut self) {
+        self.buf.fill(0);
+        self.len = 0;
+        core::hint::black_box(self);
+    }
+
     pub fn chars(&self) -> usize {
         self.as_str().chars().count()
     }
@@ -221,6 +228,18 @@ pub fn type_to_program(line: &mut Line, key: u32) -> Typing {
     }
 }
 
+/// A password being typed: a star for each character. No other key does anything.
+pub fn type_secret(line: &mut Line, key: u32) -> Typing {
+    match key {
+        keys::ENTER => Typing::Line,
+        keys::BACKSPACE if line.pop() => Typing::Erase,
+        _ => match char::from_u32(key) {
+            Some(c) if !c.is_control() && line.push(c) => Typing::Echo('*'),
+            _ => Typing::None,
+        },
+    }
+}
+
 /// The bytes of a key for a program that wants each key at once, as a Linux console sends them. Nothing for
 /// what is no key.
 pub fn key_bytes(key: u32, enter_return: bool, buf: &mut [u8; 4]) -> &[u8] {
@@ -322,6 +341,22 @@ mod tests {
         for c in text.chars() {
             e.key(c as u32, h);
         }
+    }
+
+    #[test]
+    fn a_secret_is_not_shown() {
+        let mut line = Line::EMPTY;
+        for key in ['a' as u32, 'å' as u32, 'b' as u32] {
+            assert_eq!(type_secret(&mut line, key), Typing::Echo('*'));
+        }
+        assert_eq!(type_secret(&mut line, keys::BACKSPACE), Typing::Erase);
+        assert_eq!(type_secret(&mut line, keys::TAB), Typing::None);
+        assert_eq!(type_secret(&mut line, keys::UP), Typing::None);
+        assert_eq!(line.as_str(), "aå");
+        assert_eq!(type_secret(&mut line, keys::ENTER), Typing::Line);
+        line.wipe();
+        assert!(line.is_empty() && line.buf == [0; LINE_MAX]);
+        assert_eq!(type_secret(&mut line, keys::BACKSPACE), Typing::None);
     }
 
     #[test]

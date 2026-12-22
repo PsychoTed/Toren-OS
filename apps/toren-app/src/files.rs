@@ -7,7 +7,7 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use toren_fs::FileHandle;
-use toren_gui::app::{EntryKind, FileAccess, FileError, HomeAccess, HomeEntry};
+use toren_gui::app::{EntryKind, FileAccess, FileError, HomeAccess, HomeEntry, TrashEntry};
 
 pub(crate) struct Granted(pub FileHandle);
 
@@ -86,44 +86,55 @@ impl Folder {
 /// How often a list starts over because the folder changed meanwhile.
 const LIST_TRIES: usize = 4;
 
+/// A whole list, from calls that each give a part of it from a start on, and
+/// return how many entries there are in all and how many they gave.
+fn whole<T>(
+    part: impl Fn(u32, &mut Vec<T>) -> Result<(u32, u32), toren_fs::FileError>,
+) -> Result<Vec<T>, FileError> {
+    for _ in 0..LIST_TRIES {
+        let mut entries = Vec::new();
+        let mut size = None;
+        loop {
+            let start = u32::try_from(entries.len()).map_err(|_| FileError::TooLarge)?;
+            let (total, given) = part(start, &mut entries).map_err(error)?;
+            if *size.get_or_insert(total) != total {
+                break;
+            }
+            if entries.len() >= total as usize {
+                return Ok(entries);
+            }
+            if given == 0 {
+                return Err(FileError::Failed);
+            }
+        }
+    }
+    Err(FileError::Busy)
+}
+
+fn kind(kind: toren_fs::Kind) -> EntryKind {
+    match kind {
+        toren_fs::Kind::File => EntryKind::File,
+        toren_fs::Kind::Folder => EntryKind::Folder,
+        toren_fs::Kind::Link => EntryKind::Link,
+    }
+}
+
 impl HomeAccess for Folder {
     fn writable(&self) -> bool {
         self.writable
     }
 
     fn list(&self, folder: &[u8]) -> Result<Vec<HomeEntry>, FileError> {
-        for _ in 0..LIST_TRIES {
-            let mut entries = Vec::new();
-            let mut size = None;
-            loop {
-                let start = u32::try_from(entries.len()).map_err(|_| FileError::TooLarge)?;
-                let (total, given) = self
-                    .handle
-                    .list_below(folder, start, |e| {
-                        entries.push(HomeEntry {
-                            name: e.name.to_vec(),
-                            kind: match e.kind {
-                                toren_fs::Kind::File => EntryKind::File,
-                                toren_fs::Kind::Folder => EntryKind::Folder,
-                                toren_fs::Kind::Link => EntryKind::Link,
-                            },
-                            size: e.size,
-                            modified_ns: e.modified_ns,
-                        });
-                    })
-                    .map_err(error)?;
-                if *size.get_or_insert(total) != total {
-                    break;
-                }
-                if entries.len() >= total as usize {
-                    return Ok(entries);
-                }
-                if given == 0 {
-                    return Err(FileError::Failed);
-                }
-            }
-        }
-        Err(FileError::Busy)
+        whole(|start, entries| {
+            self.handle.list_below(folder, start, |e| {
+                entries.push(HomeEntry {
+                    name: e.name.to_vec(),
+                    kind: kind(e.kind),
+                    size: e.size,
+                    modified_ns: e.modified_ns,
+                });
+            })
+        })
     }
 
     fn make_folder(&self, path: &[u8]) -> Result<(), FileError> {
@@ -140,5 +151,31 @@ impl HomeAccess for Folder {
 
     fn copy(&self, from: &[u8], to: &[u8], offset: u64) -> Result<(u64, u64), FileError> {
         self.handle.copy(from, to, offset).map_err(error)
+    }
+
+    fn trash(&self, path: &[u8]) -> Result<(), FileError> {
+        self.handle.trash(path).map_err(error)
+    }
+
+    fn list_trash(&self) -> Result<Vec<TrashEntry>, FileError> {
+        whole(|start, entries| {
+            self.handle.list_trash(start, |e| {
+                entries.push(TrashEntry {
+                    id: e.id,
+                    from: e.from.to_vec(),
+                    kind: kind(e.kind),
+                    size: e.size,
+                    removed_ns: e.removed_ns,
+                });
+            })
+        })
+    }
+
+    fn restore(&self, id: u64, to: &[u8]) -> Result<(), FileError> {
+        self.handle.restore(id, to).map_err(error)
+    }
+
+    fn purge(&self, id: u64) -> Result<bool, FileError> {
+        self.handle.purge(id).map_err(error)
     }
 }

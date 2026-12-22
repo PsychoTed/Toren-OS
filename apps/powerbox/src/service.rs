@@ -9,7 +9,7 @@
 //! exited app's grants away the moment the compositor reports it, so that
 //! never waits behind an open dialog or page.
 
-use crate::appdata::{APP_DATA, HOME, app_data_path, inside_app_data};
+use crate::appdata::{APP_DATA, HOME, app_data_path, never_granted};
 use crate::dialog::{self, Dialog, Entry, Folders, Outcome};
 use crate::page::{self, GRANT_FILES_RW, GRANT_HOME, Grants, Page};
 use crate::state::{Session, Shared};
@@ -482,10 +482,10 @@ fn deliver(
         Outcome::Folder { path } => (path, ObjectKind::Folder),
         Outcome::Cancelled => return Ok(()),
     };
-    // The dialog never lists the apps' private folders; refuse them here
+    // The dialog never lists the apps' private folders or the trash; refuse them here
     // too, whatever path it produced (and `/user` itself, which holds them).
-    if inside_app_data(path) {
-        return Err("app data is private to each app");
+    if never_granted(path) {
+        return Err("app data and the trash are never granted");
     }
     // A save always writes; an open or a folder as the app asked (the
     // compositor checked `files-rw` for that, the powerbox the switch).

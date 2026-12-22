@@ -36,11 +36,25 @@ tools/driver-vm/build-kernel.sh $W/linux $W/ap reference wifi-usb try-ap
 tools/driver-vm/try-wifi.sh $W/ap/arch/x86/boot/bzImage $W/login   # as root
 ```
 
-The login program goes into an initial RAM disk as `build-initramfs.sh OUT $W/login/wpa_supplicant`.
+The same access point in Toren, joined with the shell's `wifi` (emulated virtualization, so any machine can run it):
+
+```sh
+cargo build --locked --release --target x86_64-unknown-linux-musl --manifest-path tools/driver-vm/try-ap/Cargo.toml
+mkdir $W/first && cp tools/driver-vm/try-ap/target/x86_64-unknown-linux-musl/release/driver-vm-try-ap $W/first/init
+tools/driver-vm/build-initramfs.sh $W/initramfs-ap.gz $W/first/init $W/login/wpa_supplicant $W/login/hostapd
+make test-driver-vm-wifi DRIVER_VM_LINUX=$W/ap/arch/x86/boot/bzImage DRIVER_VM_RAMDISK=$W/initramfs-ap.gz
+```
+
+What a real Wi-Fi card needs, the login program and the firmware, goes into the initial RAM disk:
+
+```sh
+tools/driver-vm/fetch-firmware.sh $W/firmware
+tools/driver-vm/build-initramfs.sh $W/initramfs-wifi.gz $W/login/wpa_supplicant $W/firmware
+```
 
 Needs `gcc`, `make`, `flex`, `bison`, `bc`, `cpio`, the headers of libelf and OpenSSL, QEMU and the Rust target
 `x86_64-unknown-linux-musl`. The login program also needs `pkg-config` and the headers and static libraries of
-`libnl-3`, `libnl-genl-3` and OpenSSL. The kernel takes one to two minutes on four cores.
+`libnl-3`, `libnl-genl-3` and OpenSSL, and the firmware `curl`, `dpkg-deb` and `zstd`. The kernel takes one to two minutes on four cores.
 
 | File | |
 |---|---|
@@ -49,7 +63,7 @@ Needs `gcc`, `make`, `flex`, `bison`, `bc`, `cpio`, the headers of libelf and Op
 | `wifi-usb.config` | Wi-Fi drivers for USB devices and the port that Toren forwards them to |
 | `init/` | Passes frames between the network card and Toren, plugs in a forwarded USB device and joins the Wi-Fi network that Toren names |
 | `usb-card.py` | An imitated USB network adapter that answers forwarded transfers, for `try-usb.sh` |
-| `try-ap/`, `try-ap.config` | The imitated access point, only for `try-wifi.sh` |
+| `try-ap/`, `try-ap.config` | The imitated access point, only for `try-wifi.sh` and `make test-driver-vm-wifi` |
 | `wifi-join.py` | Asks the guest to join a network, for `try-wifi.sh` |
 | `peer/` | Toren's side in `try.sh`: the protocol code of `user/net-service` on the host |
 

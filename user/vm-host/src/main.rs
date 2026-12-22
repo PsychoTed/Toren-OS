@@ -24,6 +24,8 @@ mod ioapic;
 #[path = "../../link-device.rs"]
 mod link_device;
 #[cfg(any(test, target_os = "none"))]
+mod login;
+#[cfg(any(test, target_os = "none"))]
 mod memory;
 #[cfg(any(test, target_os = "none"))]
 mod net;
@@ -49,6 +51,12 @@ mod usb;
 mod usb_link;
 #[cfg(any(test, target_os = "none"))]
 mod virtio;
+#[cfg(target_os = "none")]
+mod wifi;
+#[cfg(any(test, target_os = "none"))]
+#[path = "../../wifi-protocol.rs"]
+#[allow(dead_code)] // shared with the shell
+mod wifi_protocol;
 
 #[cfg(target_os = "none")]
 libtoren::entry!(host::run);

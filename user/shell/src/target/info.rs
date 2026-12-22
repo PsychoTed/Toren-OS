@@ -221,6 +221,9 @@ const SEC_KASLR_KNOWN: u32 = 1 << 6;
 const SEC_KASLR: u32 = 1 << 7;
 const SEC_DMAR: u32 = 1 << 8;
 const SEC_IVRS: u32 = 1 << 9;
+/// The processor is open to Meltdown, and programs run without the kernel mapped.
+const SEC_MELTDOWN: u32 = 1 << 10;
+const SEC_ISOLATION: u32 = 1 << 11;
 
 impl Shell {
     /// Ask the kernel for `kind` and give the answer to `f`, with whether
@@ -974,6 +977,12 @@ impl Shell {
                 format_args!("{}", if ok { on } else { unsupported }),
             );
         }
+        let (safe, isolation) = match (bits & SEC_ISOLATION != 0, bits & SEC_MELTDOWN != 0) {
+            (true, _) => (true, on),
+            (false, false) => (true, self.t(Msg::SecIsolationNotNeeded)),
+            (false, true) => (false, self.t(Msg::SecIsolationMissing)),
+        };
+        self.status_line(Msg::SecIsolation, safe, format_args!("{isolation}"));
         if bits & SEC_KASLR_KNOWN != 0 {
             let kaslr = bits & SEC_KASLR != 0;
             // The kernel never reports where it is loaded (DOS-198).
@@ -1056,7 +1065,9 @@ impl Shell {
                 .field_bool("smep", bit(2))
                 .field_bool("smap", bit(3))
                 .field_bool("umip", bit(4))
-                .field_bool("hw_random", bit(5));
+                .field_bool("hw_random", bit(5))
+                .field_bool("meltdown_affected", bits & SEC_MELTDOWN != 0)
+                .field_bool("page_table_isolation", bits & SEC_ISOLATION != 0);
             j.key("kaslr");
             if bits & SEC_KASLR_KNOWN != 0 {
                 j.begin_obj()
@@ -1298,6 +1309,11 @@ impl Shell {
             let bits = r.u32(0);
             let on = |i: u32| if bits & (1 << i) != 0 { "+" } else { "-" };
             let tier = s.t(security_tier(bits & (SEC_DMAR | SEC_IVRS) != 0));
+            let meltdown = match (bits & SEC_ISOLATION != 0, bits & SEC_MELTDOWN != 0) {
+                (true, _) => "isolated",
+                (false, false) => "not affected",
+                (false, true) => "OPEN",
+            };
             let wx = if r.u64(24) == 0 && r.u64(32) == 0 {
                 "ok"
             } else {
@@ -1305,7 +1321,7 @@ impl Shell {
             };
             out!(
                 s,
-                "Security  {tier}; NX{} WP{} SMEP{} SMAP{} UMIP{} RDRAND{} W^X {wx}\n",
+                "Security  {tier}; NX{} WP{} SMEP{} SMAP{} UMIP{} RDRAND{} W^X {wx}; Meltdown: {meltdown}\n",
                 on(0),
                 on(1),
                 on(2),

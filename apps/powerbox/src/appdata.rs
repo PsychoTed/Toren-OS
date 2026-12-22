@@ -24,10 +24,17 @@ pub(crate) fn app_data_path(id: &str) -> Option<Vec<u8>> {
     plain.then(|| [APP_DATA, b"/", id.as_bytes(), b"/data"].concat())
 }
 
-/// `path` is the apps' folder, inside it, or a folder that contains it.
-pub(crate) fn inside_app_data(path: &[u8]) -> bool {
+/// What the user removed in Files (ADR-0045 section 9), closed the same way.
+const TRASH: &[u8] = b"/user/.trash";
+
+/// `path` is the apps' folder or the trash, inside one, or a folder that
+/// contains them.
+pub(crate) fn never_granted(path: &[u8]) -> bool {
     let under = |outer: &[u8], inner: &[u8]| {
         inner.starts_with(outer) && matches!(inner.get(outer.len()), None | Some(b'/'))
     };
-    under(APP_DATA, path) || under(path, APP_DATA) || path == b"/"
+    [APP_DATA, TRASH]
+        .iter()
+        .any(|closed| under(closed, path) || under(path, closed))
+        || path == b"/"
 }
