@@ -821,6 +821,7 @@ sys.exit(0 if ok else 1)
             ! grep -aqE '^PCI       [1-9][0-9]* functions[[:space:]]*$' "$OUT/$name.log" ||
             ! grep -aqE '^  00:1f\.2 8086:2922 SATA     driver serves disk \(pid [0-9]+\)' "$OUT/$name.log" ||
             ! grep -aqE '^  00:02\.0 8086:10d3 Ethernet no driver' "$OUT/$name.log" ||
+            ! grep -aqE '^ {20}Intel 82574L' "$OUT/$name.log" ||
             ! grep -aqE '^  00:01\.0 1234:1111 display  no driver \(firmware framebuffer\)' "$OUT/$name.log" ||
             ! grep -aqE '^disk 0: ahci, model QEMU HARDDISK' "$OUT/$name.log" ||
             ! grep -aqE '^  1 partition\(s\), one served' "$OUT/$name.log"; then
