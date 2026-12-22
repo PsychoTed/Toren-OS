@@ -7,8 +7,8 @@ use crate::calls::{Reply, int};
 use crate::file_calls::HERE;
 use crate::files::{Object, Open};
 use crate::{
-    Address, Connect, Connection, End, Errno, Files, Host, HostError, Kind, Listener, Peer, Pipe,
-    Pipes, Process, Source,
+    Address, Connect, Connection, End, Errno, Files, Host, HostError, Kind, Listener, Passed, Peer,
+    Pipe, Pipes, Process, Source,
 };
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -28,7 +28,15 @@ const HARMLESS: [u32; 8] = [
 /// Room in a socket, as the option tells it.
 const BUFFER: u32 = 65_536;
 const MSGHDR: usize = 56;
-/// For descriptors that arrive, of which there are none. Not in `linux-raw-sys`.
+/// `struct cmsghdr`.
+const CMSGHDR: usize = 16;
+/// The kinds of control data, which are not in `linux-raw-sys`.
+const SCM_RIGHTS: u32 = 1;
+const SCM_CREDENTIALS: u32 = 2;
+/// The most open files in one message, and the most control data (`net.core.optmem_max`).
+const MAX_PASSED: usize = 253;
+const MAX_CONTROL: u64 = 20_480;
+/// Open files that arrive are closed by `execve`. Not in `linux-raw-sys`.
 const MSG_CMSG_CLOEXEC: u32 = 0x4000_0000;
 
 /// The most connections that wait to be accepted, as Linux sets it by default.
@@ -92,6 +100,12 @@ impl Socket {
 fn release(host: &mut impl Host, connection: &Connection) {
     host.pipes().release(connection.receive, End::Read);
     host.pipes().release(connection.send, End::Write);
+}
+
+/// The size of control data with this many descriptors, and where the next one goes.
+fn control_size(descriptors: usize) -> u64 {
+    let numbers = descriptors.saturating_mul(4);
+    CMSGHDR.saturating_add(numbers) as u64
 }
 
 /// `struct sockaddr_un` for a name.
@@ -472,12 +486,11 @@ impl Process {
         Ok(n)
     }
 
-    /// The parts of a `struct msghdr`: where the vectors are, how many, and the size of the control
-    /// data.
-    fn message(&self, host: &mut impl Host, addr: u64) -> Result<[u64; 4], Errno> {
-        let [name, _, vectors, count, _, control, _] =
+    /// The parts of a `struct msghdr`: the name, the vectors and how many, the control data and its size.
+    fn message(&self, host: &mut impl Host, addr: u64) -> Result<[u64; 5], Errno> {
+        let [name, _, vectors, count, control, size, _] =
             crate::layout::words(&self.get::<MSGHDR>(host, addr)?).ok_or(Errno::EFAULT)?;
-        Ok([name, vectors, count, control])
+        Ok([name, vectors, count, control, size])
     }
 
     pub(crate) fn sendmsg(
@@ -488,7 +501,7 @@ impl Process {
         flags: u64,
     ) -> Reply {
         let connected = self.socket(fd)?.connection.is_some();
-        let [name, vectors, count, control] = self.message(host, message)?;
+        let [name, vectors, count, control, size] = self.message(host, message)?;
         if !connected {
             return Err(if name == 0 {
                 Errno::ENOTCONN
@@ -499,11 +512,11 @@ impl Process {
         if name != 0 {
             return Err(Errno::EISCONN);
         }
-        // Descriptors cannot be sent to other programs yet.
-        if control != 0 {
-            return Err(Errno::EOPNOTSUPP);
-        }
         self.set_message_flags(flags)?;
+        // The open files go with the first byte. A repeated call may have sent that already.
+        if self.call().done == 0 {
+            self.read_control(host, control, size)?;
+        }
         self.vectored(host, fd, vectors, count, Self::write)
     }
 
@@ -515,20 +528,128 @@ impl Process {
         flags: u64,
     ) -> Reply {
         self.socket(fd)?;
-        let [_, vectors, count, _] = self.message(host, message)?;
+        let [_, vectors, count, control, room] = self.message(host, message)?;
         self.set_message_flags(flags)?;
         if self.call().peek && count > 1 {
             return Err(Errno::EOPNOTSUPP);
         }
         let n = self.vectored(host, fd, vectors, count, Self::read)?;
-        // No name, no control data, no flags.
-        for (field, size) in [(8, 4), (40, 8), (48, 4)] {
-            let zero = [0u8; 8];
+        let close_on_exec = int(flags) & MSG_CMSG_CLOEXEC != 0;
+        let (used, cut) = self.write_control(host, control, room, close_on_exec)?;
+        let told = if cut { net::MSG_CTRUNC } else { 0 } | int(flags) & MSG_CMSG_CLOEXEC;
+        // No name.
+        for (field, value, size) in [(8, 0, 4), (40, used, 8), (48, told.into(), 4)] {
             let at = message.saturating_add(field);
+            let value = u64::to_le_bytes(value);
             self.memory
-                .write(host, at, zero.get(..size).unwrap_or_default())?;
+                .write(host, at, value.get(..size).unwrap_or_default())?;
         }
         Ok(n)
+    }
+
+    /// Take the open files from a message's control data, held for the program that gets them.
+    fn read_control(&mut self, host: &mut impl Host, addr: u64, size: u64) -> Result<(), Errno> {
+        if size > MAX_CONTROL {
+            return Err(Errno::ENOBUFS);
+        }
+        let mut control = alloc::vec![0; size as usize];
+        self.memory.read(host, addr, &mut control)?;
+        let mut rest = control.as_slice();
+        let mut fds: Vec<u64> = Vec::new();
+        while let Some((head, _)) = rest.split_first_chunk::<CMSGHDR>() {
+            let [len, kind] = crate::layout::words(head).ok_or(Errno::EINVAL)?;
+            let data = usize::try_from(len)
+                .ok()
+                .and_then(|len| rest.get(CMSGHDR..len))
+                .ok_or(Errno::EINVAL)?;
+            let numbers = data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|n| u32::from_le_bytes(*n));
+            match (kind as u32, (kind >> 32) as u32) {
+                (net::SOL_SOCKET, SCM_RIGHTS) => fds.extend(numbers.map(u64::from)),
+                (net::SOL_SOCKET, SCM_CREDENTIALS) => {
+                    let user = self.config.user;
+                    if data.len() != 12 {
+                        return Err(Errno::EINVAL);
+                    }
+                    // A program can only tell the truth about itself.
+                    if !numbers.eq([self.config.pid, user, user]) {
+                        return Err(Errno::EPERM);
+                    }
+                }
+                (net::SOL_SOCKET, _) => return Err(Errno::EINVAL),
+                _ => {}
+            }
+            let next = CMSGHDR.saturating_add(data.len()).next_multiple_of(8);
+            rest = rest.get(next..).unwrap_or_default();
+        }
+        if fds.len() > MAX_PASSED {
+            return Err(Errno::EINVAL);
+        }
+        let opens = fds.into_iter().map(|fd| self.files.get(fd));
+        let opens = opens.collect::<Result<Vec<_>, _>>()?;
+        // What an epoll watches are numbers of this program.
+        if opens
+            .iter()
+            .any(|open| matches!(open.object, Object::Epoll(_)))
+        {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        let passed = opens.into_iter().map(|open| open.pass(host)).collect();
+        self.call().passed = passed;
+        Ok(())
+    }
+
+    /// Give the open files that came with a message numbers in this program, and write these as control data.
+    /// Returns how much of the room that took, and whether some files found no place.
+    fn write_control(
+        &mut self,
+        host: &mut impl Host,
+        addr: u64,
+        room: u64,
+        close_on_exec: bool,
+    ) -> Result<(u64, bool), Errno> {
+        let came = self.call().passed.len();
+        if came == 0 {
+            return Ok((0, false));
+        }
+        let limit = self.open_files();
+        let fits = (room.saturating_sub(CMSGHDR as u64) / 4).min(came as u64) as usize;
+        let mut control = Vec::new();
+        for i in 0..fits {
+            if self.files.check_room(1, limit).is_err() {
+                break;
+            }
+            let Passed(open) = self.call().passed.remove(0);
+            let fd = self.files.open(open, limit, close_on_exec)?;
+            let at = addr.saturating_add(control_size(i));
+            if let Err(e) = self.memory.write(host, at, &(fd as u32).to_le_bytes()) {
+                self.close(host, fd)?;
+                return Err(e);
+            }
+            control.push(fd);
+        }
+        if control.is_empty() {
+            return Ok((0, true));
+        }
+        let len = control_size(control.len());
+        let kind = u64::from(SCM_RIGHTS) << 32 | u64::from(net::SOL_SOCKET);
+        let head = [len, kind].map(u64::to_le_bytes).concat();
+        self.memory.write(host, addr, &head)?;
+        let used = len.next_multiple_of(8).min(room);
+        Ok((used, control.len() < came))
+    }
+
+    /// Give back the open files that a call has not sent, or not given to the program.
+    pub(crate) fn release_passed(&mut self, host: &mut impl Host) {
+        let Some(call) = self.thread.call.as_mut() else {
+            return;
+        };
+        for Passed(open) in core::mem::take(&mut call.passed) {
+            open.release(host);
+        }
     }
 
     pub(crate) fn socket_name(

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The devices the guest finds: a serial port, a network card, a pipe for a USB device and an I/O APIC. Everything else answers as an empty bus does.
+//! The devices the guest finds: a serial port, a network card, a pipe for a USB device, one for the Wi-Fi network's name and password,
+//! and an I/O APIC. Everything else answers as an empty bus does.
 
 use super::ioapic::{self, IoApic};
 use super::net::Net;
@@ -21,16 +22,19 @@ pub struct Devices {
     uart: Uart,
     pub net: Net,
     pub usb: Port,
+    pub wifi: Port,
 }
 
-/// Where Linux finds the network card and the USB pipe, and their interrupt lines. It is told on its command line
+/// Where Linux finds the network card and the pipes, and their interrupt lines. It is told on its command line
 /// ([`CARDS`]).
 const NET: u64 = 0xd000_0000;
 const NET_LINE: usize = 5;
 const USB: u64 = 0xd000_1000;
 const USB_LINE: usize = 6;
-pub const CARDS: &str =
-    "virtio_mmio.device=0x200@0xd0000000:5 virtio_mmio.device=0x200@0xd0001000:6";
+const WIFI: u64 = 0xd000_2000;
+const WIFI_LINE: usize = 7;
+pub const CARDS: &str = "virtio_mmio.device=0x200@0xd0000000:5 \
+    virtio_mmio.device=0x200@0xd0001000:6 virtio_mmio.device=0x200@0xd0002000:7";
 /// The guest's end of the cable between it and Toren. Nobody else sees it.
 const NET_ADDRESS: [u8; 6] = [2, 0, 0, 0, 0, 1];
 const _: () = assert!(virtio::SIZE == 0x200 && NET == 0xd000_0000 && NET_LINE == 5);
@@ -38,6 +42,9 @@ const _: () = assert!(virtio::SIZE == 0x200 && NET == 0xd000_0000 && NET_LINE ==
 /// The old timer chip's speaker channel. Linux counts it down to measure the clock, and gives up at once only
 /// if it reads as finished.
 const TIMER_CHANNEL_2: u16 = 0x42;
+/// The old clock's data. As ones it says that it is being set, and Linux asks again for up to 8 seconds. As zeros it
+/// gives a date without a meaning, which nothing in the guest uses.
+const CLOCK_DATA: u16 = 0x71;
 
 impl Devices {
     pub fn new() -> Self {
@@ -46,6 +53,7 @@ impl Devices {
             uart: Uart::new(),
             net: Net::new(NET_ADDRESS),
             usb: Port::new("usb"),
+            wifi: Port::new("wifi"),
         }
     }
 
@@ -57,7 +65,7 @@ impl Devices {
     pub fn port_read(&mut self, port: u16, width: usize) -> u32 {
         match Self::uart_register(port, width) {
             Some(register) => self.uart.read(register).into(),
-            None if port == TIMER_CHANNEL_2 => 0,
+            None if matches!(port, TIMER_CHANNEL_2 | CLOCK_DATA) => 0,
             None => u32::MAX,
         }
     }
@@ -79,15 +87,21 @@ impl Devices {
     pub fn memory_read(&mut self, address: u64, width: usize) -> u64 {
         match Self::ioapic_register(address, width) {
             Some(offset) => self.ioapic.read(offset).into(),
-            None => match (Self::card(NET, address), Self::card(USB, address)) {
-                (Some(offset), _) => self.net.read(offset, width).into(),
-                (_, Some(offset)) => self.usb.read(offset, width).into(),
-                _ => u64::MAX,
-            },
+            None => {
+                if let Some(offset) = Self::card(NET, address) {
+                    self.net.read(offset, width).into()
+                } else if let Some(offset) = Self::card(USB, address) {
+                    self.usb.read(offset, width).into()
+                } else if let Some(offset) = Self::card(WIFI, address) {
+                    self.wifi.read(offset, width).into()
+                } else {
+                    u64::MAX
+                }
+            }
         }
     }
 
-    /// Answers `true` if the guest wants something of the network card or the USB pipe.
+    /// Answers `true` if the guest wants something of the network card or a pipe.
     pub fn memory_write(&mut self, address: u64, width: usize, value: u64) -> bool {
         if let Some(offset) = Self::ioapic_register(address, width) {
             self.ioapic.write(offset, value as u32);
@@ -95,6 +109,8 @@ impl Devices {
             return self.net.write(offset, width, value as u32);
         } else if let Some(offset) = Self::card(USB, address) {
             return self.usb.write(offset, width, value as u32);
+        } else if let Some(offset) = Self::card(WIFI, address) {
+            return self.wifi.write(offset, width, value as u32);
         }
         false
     }
@@ -105,6 +121,7 @@ impl Devices {
         [
             (self.net.interrupt(), NET_LINE),
             (self.usb.interrupt(), USB_LINE),
+            (self.wifi.interrupt(), WIFI_LINE),
         ]
         .into_iter()
         .filter_map(|(news, line)| news.then(|| self.ioapic.raise(line)).flatten())
@@ -154,7 +171,7 @@ mod tests {
 
     #[test]
     fn the_cards_are_where_linux_is_told() {
-        for (card, queues) in CARDS.split(' ').zip([2, 6]) {
+        for (card, queues) in CARDS.split(' ').zip([2, 6, 6]) {
             let (address, line) = card
                 .strip_prefix("virtio_mmio.device=0x200@0x")
                 .and_then(|place| place.split_once(':'))
@@ -182,6 +199,7 @@ mod tests {
             } else {
                 crate::virtio::tests::start::<6>(&mut write, 2);
                 devices.usb.control(&mut nowhere);
+                devices.wifi.control(&mut nowhere);
             }
             assert_eq!(devices.interrupts().collect::<Vec<_>>(), [0x41]);
         }
@@ -192,6 +210,7 @@ mod tests {
         let mut devices = Devices::new();
         assert_eq!(devices.port_read(0xcf8, 4), u32::MAX);
         assert_eq!(devices.port_read(TIMER_CHANNEL_2, 1), 0);
+        assert_eq!(devices.port_read(CLOCK_DATA, 1), 0);
         assert_eq!(devices.memory_read(0xfee0_0000, 4), u64::MAX);
         assert_eq!(devices.port_write(0x80, 1, 0), Effect::default());
         for address in [

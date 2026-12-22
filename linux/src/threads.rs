@@ -10,7 +10,7 @@ use crate::calls::{Reply, int};
 use crate::memory::check_user;
 use crate::signal_calls::Alarm;
 use crate::signals::{Info, Own};
-use crate::{Clock, Errno, Host, OpenFile, Outcome, Process, Registers, Source};
+use crate::{Clock, Errno, Host, OpenFile, Outcome, Passed, Process, Registers, Source};
 use alloc::vec::Vec;
 use linux_raw_sys::general as raw;
 
@@ -76,6 +76,9 @@ pub struct Call {
     pub quiet: bool,
     pub all: bool,
     pub peek: bool,
+    /// Open files that a socket's message brings, or takes along, and how much of the message is left to read.
+    pub passed: Vec<Passed>,
+    pub rest: Option<usize>,
 }
 
 /// A place in the queue of those that wait for a `futex`.

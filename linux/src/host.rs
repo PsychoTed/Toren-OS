@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::files::Open;
 use crate::{Info, Registers, Terminal};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -228,6 +229,20 @@ pub struct PipeState {
     pub writer_changes: u64,
 }
 
+/// An open file on its way through a socket. It holds what the file stands for.
+#[derive(Clone, Debug)]
+pub struct Passed(pub(crate) Open);
+
+/// What [`Pipes::read`] found.
+#[derive(Clone, Debug, Default)]
+pub struct Received {
+    pub bytes: usize,
+    /// The open files that came with a write, when its first byte was read.
+    pub passed: Vec<Passed>,
+    /// How much of that write is left.
+    pub rest: usize,
+}
+
 /// The host's name for a counter, which `eventfd` makes.
 pub type Counter = u64;
 
@@ -292,11 +307,21 @@ pub trait Pipes {
     /// A new pipe with both ends held once.
     fn create(&mut self) -> Result<Pipe, HostError>;
     fn state(&mut self, pipe: Pipe) -> PipeState;
-    /// `None` when there is nothing yet, 0 when there will never be more.
-    fn read(&mut self, pipe: Pipe, buf: &mut [u8]) -> Result<Option<usize>, HostError>;
+    /// `None` when there is nothing yet, 0 bytes when there will never be more. Stops where a write
+    /// with open files ends, so that the program gets the files of one write at a time.
+    fn read(&mut self, pipe: Pipe, buf: &mut [u8]) -> Result<Option<Received>, HostError>;
     /// `None` when there is no room. Up to `PIPE_BUF` (4,096) bytes are written together or not at
-    /// all. `Broken` when nobody holds the other end.
-    fn write(&mut self, pipe: Pipe, data: &[u8]) -> Result<Option<usize>, HostError>;
+    /// all. `Broken` when nobody holds the other end. Takes the open files if it writes something. They
+    /// belong to the first byte.
+    fn write(
+        &mut self,
+        pipe: Pipe,
+        data: &[u8],
+        passed: &mut Vec<Passed>,
+    ) -> Result<Option<usize>, HostError>;
+    /// Take the open files that were on the way to a reader who is gone. The library asks after it has given
+    /// back an end, and gives them back too. When a program ends without its library, that is up to the host.
+    fn lost(&mut self) -> Vec<Passed>;
     fn hold(&mut self, pipe: Pipe, end: End);
     /// The pipe is gone when nobody holds any end.
     fn release(&mut self, pipe: Pipe, end: End);

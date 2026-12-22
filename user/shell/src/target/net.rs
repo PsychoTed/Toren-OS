@@ -13,14 +13,14 @@ macro_rules! out {
     ($s:expr, $($arg:tt)*) => {{ let _ = write!($s.out, $($arg)*); }};
 }
 
-const SECOND: u64 = 1_000_000_000;
+pub(super) const SECOND: u64 = 1_000_000_000;
 /// Longer than the service's own limit for a name.
 const ANSWER_NS: u64 = 15 * SECOND;
 const PINGS: u32 = 4;
 const PING_MS: u32 = 2_000;
 
 /// The service cannot be reached, or answered nonsense. Never an error code of the protocol.
-const BROKEN: u32 = u32::MAX;
+pub(super) const BROKEN: u32 = u32::MAX;
 
 struct Ip([u8; 4]);
 
@@ -34,14 +34,26 @@ impl core::fmt::Display for Ip {
 /// Asks the service; the answer goes to the start of `reply`.
 fn ask(service: Endpoint, op: u32, payload: &[u8], reply: &mut [u8]) -> Result<usize, u32> {
     let mut buffer = [0; HEADER_SIZE + np::NAME_MAX];
+    let kind = (np::PROTOCOL, np::VERSION, op);
+    call(service, kind, payload, reply, &mut buffer)
+}
+
+/// One call of a protocol (number, version, operation) in which 0 answers a success and `u32::MAX` a failure, with
+/// an error code or nothing. `buffer` has room for the request and the answer.
+pub(super) fn call(
+    service: Endpoint,
+    (protocol, version, op): (u16, u16, u32),
+    payload: &[u8],
+    reply: &mut [u8],
+    buffer: &mut [u8],
+) -> Result<usize, u32> {
     let broken = |_| BROKEN;
-    let length =
-        header(&mut buffer, np::PROTOCOL, np::VERSION, op, 0, payload.len()).map_err(|_| BROKEN)?;
+    let length = header(buffer, protocol, version, op, 0, payload.len()).map_err(|_| BROKEN)?;
     buffer
         .get_mut(HEADER_SIZE..length)
         .ok_or(BROKEN)?
         .copy_from_slice(payload);
-    let mut message = Message::new(&mut buffer).map_err(broken)?;
+    let mut message = Message::new(buffer).map_err(broken)?;
     message.set_len(length).map_err(broken)?;
     let deadline = Deadline::At(clock_get().map_err(broken)?.saturating_add(ANSWER_NS));
     service.call(&mut message, deadline).map_err(broken)?;
@@ -49,15 +61,16 @@ fn ask(service: Endpoint, op: u32, payload: &[u8], reply: &mut [u8]) -> Result<u
         let _ = cap.close();
     });
     let packet = Packet::decode(message.bytes()).map_err(|_| BROKEN)?;
-    match (packet.protocol, packet.version, packet.op) {
-        (np::PROTOCOL, np::VERSION, np::OK) => {
+    if (packet.protocol, packet.version) != (protocol, version) {
+        return Err(BROKEN);
+    }
+    match packet.op {
+        np::OK => {
             let to = reply.get_mut(..packet.payload.len()).ok_or(BROKEN)?;
             to.copy_from_slice(packet.payload);
             Ok(packet.payload.len())
         }
-        (np::PROTOCOL, np::VERSION, np::FAILURE) => {
-            Err(packet.payload.try_into().map_or(BROKEN, u32::from_le_bytes))
-        }
+        np::FAILURE => Err(packet.payload.try_into().map_or(BROKEN, u32::from_le_bytes)),
         _ => Err(BROKEN),
     }
 }
