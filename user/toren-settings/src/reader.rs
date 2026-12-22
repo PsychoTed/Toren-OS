@@ -41,6 +41,10 @@ pub struct Candidate {
 }
 
 impl Candidate {
+    pub(crate) fn record(&self) -> [u8; SIZE] {
+        encode(&self.values, self.panel_height)
+    }
+
     /// Never expose defaults for unrelated preferences to a future writer.
     pub fn settings(&self) -> impl Iterator<Item = super::Value> + '_ {
         keys().map(|k| self.values[k as usize])

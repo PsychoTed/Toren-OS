@@ -1,0 +1,44 @@
+# GUI theme import
+
+**Implemented today.** A caller with the general settings endpoint can use
+`Client::import_theme` with a fresh ID and a validated candidate. The service
+checks the 80-byte numeric record again and serializes a private snapshot.
+The eight-file limit applies. A duplicate ID fails, even for an unreadable
+snapshot. Activation is a separate action. The GUI path below is a proposal.
+
+## From the window to the reader
+
+1. A window with the `files` manifest permission and recent user input requests
+   `PickRequest::open_file(false, false)` from Powerbox through its GUI connection.
+   Accept one `FileChosen` file for that serial and wait for `PickEnded::Done`.
+   Close the handle on cancellation, mismatch or failure.
+2. Move the read-only file capability and expected theme ID to a trusted import
+   worker over a private endpoint. Keep the window responsive while waiting.
+   The worker checks file kind, read-only access and size, reads at most 64 KiB
+   under a deadline and drops the handle. Fail on revocation or a short read.
+3. The worker starts the isolated reader with only input and result memory.
+   It revalidates the output, saves through settings IPC and returns a typed
+   outcome. No paths, source text or file capabilities reach settings-server.
+
+## What is missing
+
+Only shells (console and PTY) hold production `spawner` and `launcher`
+capabilities today. The kernel spawn self-test also holds a test spawner.
+The terminal window, compositor, Powerbox and settings-server have no spawner.
+The compositor's session launcher cannot supply arbitrary child grants.
+
+IPC already moves capabilities. TFS mints a transferable badged sender.
+Read-only access is enforced by TFS. A call carrying it needs `SEND | GRANT`
+on the destination endpoint. The GUI endpoint goes to the compositor and
+the settings endpoints are send-only and reject attachments. There is no
+worker or matching endpoint today.
+
+[GUI-169 #670](https://github.com/PsychoTed/Toren-OS/issues/670) tracks session
+startup wiring. Give only the designated window the worker sender. Give the
+worker the receiver, a one-child spawner, the pinned reader image and length,
+and permission to save a new snapshot. Prefer an import-only settings endpoint.
+Adapt the reader client to use that image instead of general launcher access.
+No new syscall, terminal bridge or broad folder grant is needed.
+
+See `kernel/src/user_shell.rs`, `kernel/src/session_launcher.rs`,
+`kernel/src/ipc.rs` and `user/tfs-server/src/main.rs`.
