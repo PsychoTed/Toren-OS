@@ -72,6 +72,11 @@ impl<'a> Startup<'a> {
         self.args
     }
 
+    /// Number of grants in the validated startup block.
+    pub fn capability_count(&self) -> usize {
+        self.entries.len() / ENTRY
+    }
+
     pub fn capability(&self, name: &str) -> Option<Handle> {
         self.entries
             .as_chunks::<ENTRY>()
