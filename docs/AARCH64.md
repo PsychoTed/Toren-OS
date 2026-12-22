@@ -78,6 +78,9 @@ Cortex-A76, GICv2, device tree and no ACPI.
    generic ECAM host, its DMA is not coherent (buffers need uncached mappings or cache maintenance), and a device
    sees memory at other addresses than the CPU does.
 3. **Graphics** (V3D 7.1): a route is not chosen.
+4. **Linux programs.** Toren runs x86-64 ones through a library of its own (`linux-runtime`). On the Pi they have to
+   be aarch64 programs, and the library has to be ported first: it has x86-64 entry code and uses the x86-64 system
+   call numbers, which differ on aarch64. x86-64 programs do not run on aarch64 without an emulator.
 
 ## Raspberry Pi 5: what is known
 
@@ -85,10 +88,22 @@ Read from sources, not tried. BCM2712: four Cortex-A76 (no pointer authenticatio
 `0x10_7fff9000`, a PL011 debug port at `0x10_7d001000` on its own three-pin connector, PSCI through `smc`. USB, Ethernet and
 the GPIO header sit in the RP1 chip behind PCIe.
 
-- **No serial adapter is at hand**, so nothing may fail before there is text on the screen. The kernel already
+- **No serial adapter is at hand**, so nothing may fail before there is text on the screen. A serial port that never
+  has room is given up after the first byte, so that it does not slow the boot down. The kernel already
   draws on the framebuffer the boot loader gives it, before its own page tables. Whatever starts the kernel must
   therefore supply one.
-- **What starts the kernel** is open. The Pi has no UEFI of its own. Candidates: an EDK2 port
-  ([worproject/rpi5-uefi](https://github.com/worproject/rpi5-uefi), archived; there are forks for newer boards),
-  U-Boot's UEFI, or a small boot shim of our own started directly by the Pi's firmware. With the first two the
-  image is the same as in QEMU.
+- **What starts the kernel** is U-Boot, as a UEFI for Limine; kernel, Limine and disk layout are the same as in
+  QEMU. The Pi has no UEFI of its own. U-Boot has a picture on the Pi 5 since 2026.07 and knows both chip
+  revisions (C1 and D0). The EDK2 port ([worproject/rpi5-uefi](https://github.com/worproject/rpi5-uefi)) is archived.
+- **`tools/pi5-image.sh`** makes the card image. U-Boot (GPL-2.0-or-later) and the device trees come from their own
+  projects and are not in this repository; whoever passes an image on has to follow their licences.
+- **Checked without a Pi.** QEMU's Pi 3B runs the same U-Boot binary with the same card: it finds the picture
+  and the card and starts Limine, which stops there because a Cortex-A53 has no VHE (a Cortex-A76 does). The same
+  card starts to the shell in `virt` with U-Boot built for that. The kernel's device tree reader finds the serial port,
+  the interrupt controller, the timer, PSCI and the cores in the Pi 5's own device trees.
+- **First try on a Pi 5 (2026-12-23):** the firmware and U-Boot started, with only U-Boot's picture in the corner, then
+  a black screen. The firmware gives 16-bit color whatever U-Boot asks for, unless `config.txt` says
+  `framebuffer_depth=32`. U-Boot has no text in 16-bit color by default, and Toren's console needs 24 or 32. The
+  same in QEMU's Pi 3B with 16-bit color forced. The card image now asks for 32; not yet tried on the Pi.
+- **To expect the first time Toren starts:** text on the monitor, no keyboard. Memory order, caches and the real interrupt
+  controller are what QEMU cannot show.

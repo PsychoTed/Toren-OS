@@ -3,6 +3,9 @@
 # user programs as boot modules (`make run-arm`, tests/aarch64.sh).
 #
 #   LIMINE_DIR=vendor/limine tools/arm-image.sh IMAGE KERNEL "BOOT LINE" [MODULE...]
+#
+# RESOLUTION: the screen mode to ask for; empty takes the one that is there.
+# LIMINE_VERBOSE: if set, Limine tells on the screen what it does.
 
 set -eu
 [ $# -ge 3 ] || { echo "Usage: $0 IMAGE KERNEL \"BOOT LINE\" [MODULE...]" >&2; exit 2; }
@@ -12,9 +15,11 @@ config=$(mktemp)
 trap 'rm -f "$config"' EXIT
 
 {
+    [ -z "${LIMINE_VERBOSE:-}" ] || printf 'verbose: yes\n'
     printf 'timeout: 0\n\n/Toren OS\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n'
     # Limine finds no usable mode of its own on QEMU's ramfb.
-    printf '    resolution: 1024x768\n    cmdline: %s\n' "$cmdline"
+    [ -z "${RESOLUTION=1024x768}" ] || printf '    resolution: %s\n' "$RESOLUTION"
+    printf '    cmdline: %s\n' "$cmdline"
     for module; do printf '    module_path: boot():/boot/user/%s\n' "${module##*/}"; done
 } > "$config"
 rm -f "$image"
