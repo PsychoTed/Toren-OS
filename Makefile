@@ -180,21 +180,22 @@ iso-hwtest: kernel-selftest user installer $(LIMINE_DIR)
 # The hardware test as a USB stick image (docs/HWTEST.md): GPT with a FAT32 boot partition
 # (Limine for BIOS and UEFI, the hardware test files), a FAT32 partition named TOREN-LOGS,
 # the only place the test writes its log, and a 1 MiB BIOS boot partition for Limine's BIOS stage.
-# Written to a stick whole (dd, Rufus in DD mode).
+# Written to a stick whole (dd, Rufus in DD mode). 197 MiB in all: docs/HWTEST.md promises that a
+# 256 MB stick is enough.
 img-hwtest: iso-hwtest
 	$(MAKE) -C $(LIMINE_DIR) limine
 	rm -f $(IMG_HWTEST) build/hwtest-boot.img build/hwtest-logs.img
-	mformat -C -i build/hwtest-boot.img -T 131072 -h 64 -s 32 -F -v TOREN-TEST ::
+	mformat -C -i build/hwtest-boot.img -T 262144 -h 64 -s 32 -F -v TOREN-TEST ::
 	mcopy -s -i build/hwtest-boot.img build/iso_root_hwtest/boot build/iso_root_hwtest/EFI ::/
 	mdel -i build/hwtest-boot.img ::/boot/limine/limine-bios-cd.bin ::/boot/limine/limine-uefi-cd.bin
 	mformat -C -i build/hwtest-logs.img -T 131072 -h 64 -s 32 -F -v TOREN-LOGS ::
 	fsck.fat -n build/hwtest-boot.img
 	fsck.fat -n build/hwtest-logs.img
-	truncate -s 133M $(IMG_HWTEST)
-	sgdisk -o -n 1:4096:+64M -t 1:ef00 -c 1:TOREN-TEST -n 2:0:+64M -t 2:0700 -c 2:TOREN-LOGS \
+	truncate -s 197M $(IMG_HWTEST)
+	sgdisk -o -n 1:4096:+128M -t 1:ef00 -c 1:TOREN-TEST -n 2:0:+64M -t 2:0700 -c 2:TOREN-LOGS \
 	    -n 3:2048:4095 -t 3:ef02 -c 3:BIOS-BOOT $(IMG_HWTEST)
 	dd if=build/hwtest-boot.img of=$(IMG_HWTEST) bs=1M seek=2 conv=notrunc status=none
-	dd if=build/hwtest-logs.img of=$(IMG_HWTEST) bs=1M seek=66 conv=notrunc status=none
+	dd if=build/hwtest-logs.img of=$(IMG_HWTEST) bs=1M seek=130 conv=notrunc status=none
 	rm -f build/hwtest-boot.img build/hwtest-logs.img
 	$(LIMINE_DIR)/limine bios-install $(IMG_HWTEST)
 	@echo "Done: $(IMG_HWTEST)"
