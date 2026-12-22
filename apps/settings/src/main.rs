@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `settings`: the Settings app. Its first page, Appearance, shows the look
-//! in use and exports it as a theme file (docs/THEMES.md, ADR-0043). The app
-//! only reads settings: the kernel gives it `settings-read`.
+//! in use, exports it as a theme file, imports theme files and tries themes
+//! (docs/THEMES.md, ADR-0043). The app only reads settings (`settings-read`);
+//! the rest goes through the import worker (`theme-import`), which cannot
+//! keep a look either.
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
 
@@ -15,6 +17,8 @@ mod appearance;
 mod export;
 #[cfg(test)]
 mod tests;
+#[cfg(target_os = "none")]
+mod worker;
 
 // The settings service's strict parser, to read exported files back.
 #[cfg(test)]
@@ -46,7 +50,7 @@ fn main() {}
 
 #[cfg(target_os = "none")]
 mod target {
-    use crate::{appearance::Page, export};
+    use crate::{appearance::Page, export, worker::Calls};
     use libtoren::{Deadline, Endpoint, clock_get, startup::Startup};
     use toren_settings::{Client, Values};
 
@@ -64,6 +68,9 @@ mod target {
             let deadline = Deadline::At(clock_get().ok()?.saturating_add(READ_NS));
             export::snapshot(|key| client.get(key, deadline).ok())
         };
-        toren_app::run(start, "settings", Page::new(look), &crate::TRANSLATIONS)
+        // Without the worker the page still exports.
+        let calls = start.capability("theme-import").and_then(Calls::new);
+        let page = Page::new(look, calls);
+        toren_app::run(start, "settings", page, &crate::TRANSLATIONS)
     }
 }

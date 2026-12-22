@@ -2,12 +2,14 @@
 //! The page without a window, and exported files read back by the settings
 //! service's own strict parser.
 
-use crate::appearance::Page;
+use crate::appearance::{Answer, Job, Page, Worker};
 use crate::export::{snapshot, theme_file};
 use crate::theme;
 use std::sync::{Arc, Mutex};
 use toren_gui::Size;
 use toren_gui::app::*;
+use toren_settings::import::{Look, Outcome, Trial};
+use toren_settings::reader::Rejection;
 use toren_settings::{Key, Theme, ThemeId, ThemeResult, Value, Values, defaults};
 
 fn look() -> Values {
@@ -89,7 +91,33 @@ impl FileAccess for Fake {
     }
 }
 
-fn ui<L: Fn() -> Option<Values>>(look: L, language: &str) -> Ui<Page<L>> {
+/// The jobs the page asked for, and the next answers.
+#[derive(Clone, Default)]
+struct Calls(Arc<Mutex<(Vec<Job>, Vec<Answer>)>>);
+impl Worker for Calls {
+    fn start(&mut self, job: Job) {
+        self.0.lock().unwrap().0.push(job);
+    }
+    fn answer(&mut self) -> Option<Answer> {
+        self.0.lock().unwrap().1.pop()
+    }
+}
+
+/// The smallest windows the page asks for.
+const THEMES: Size = Size {
+    width: 560,
+    height: 560,
+};
+const EXPORT_ONLY: Size = Size {
+    width: 420,
+    height: 300,
+};
+
+fn open<L: Fn() -> Option<Values>>(
+    look: L,
+    worker: Option<Calls>,
+    language: &str,
+) -> Ui<Page<L, Calls>> {
     let environment = Environment {
         language,
         translations: &crate::TRANSLATIONS,
@@ -97,23 +125,36 @@ fn ui<L: Fn() -> Option<Values>>(look: L, language: &str) -> Ui<Page<L>> {
         palette: Palette::NIGHT,
         fonts: Vec::new(),
     };
-    let size = Size {
-        width: 520,
-        height: 330,
+    let size = if worker.is_some() {
+        THEMES
+    } else {
+        EXPORT_ONLY
     };
-    Ui::new(Page::new(look), environment, size).unwrap()
+    Ui::new(Page::new(look, worker), environment, size).unwrap()
 }
 
-fn press_export<L: Fn() -> Option<Values>>(ui: &mut Ui<Page<L>>) {
+fn ui<L: Fn() -> Option<Values>>(look: L, language: &str) -> Ui<Page<L, Calls>> {
+    open(look, None, language)
+}
+
+fn press<A: App>(ui: &mut Ui<A>, name: &str) {
     let nodes = ui.semantics();
-    let button = nodes.iter().find(|n| n.role == SemanticRole::Button);
-    let at = button.unwrap().bounds;
+    let button = nodes
+        .iter()
+        .find(|n| n.role == SemanticRole::Button && n.name == name);
+    let at = button.unwrap_or_else(|| panic!("no {name:?}")).bounds;
     let (x, y) = ((at.x + at.width / 2) as i32, (at.y + at.height / 2) as i32);
     ui.pointer(x, y, Pointer::Press(Button::Primary));
     ui.pointer(x, y, Pointer::Release(Button::Primary));
 }
 
-fn status<L: Fn() -> Option<Values>>(ui: &Ui<Page<L>>) -> String {
+fn press_export<L: Fn() -> Option<Values>>(ui: &mut Ui<Page<L, Calls>>) {
+    let export = ui.semantics().into_iter().rev();
+    let name = { export }.find(|n| n.role == SemanticRole::Button).unwrap();
+    press(ui, &name.name);
+}
+
+fn status<L: Fn() -> Option<Values>>(ui: &Ui<Page<L, Calls>>) -> String {
     let nodes = ui.semantics();
     let status = nodes.iter().find(|n| n.role == SemanticRole::Status);
     status.map(|n| n.name.clone()).unwrap_or_default()
@@ -168,4 +209,169 @@ fn no_dialog_opens_when_the_settings_cannot_be_read() {
     press_export(&mut ui);
     assert_eq!(ui.take_pick(), None);
     assert!(status(&ui).starts_with("The settings service"));
+}
+
+type ReadLook = fn() -> Option<Values>;
+
+/// The page with the worker, and time that moves on.
+struct Themes {
+    ui: Ui<Page<ReadLook, Calls>>,
+    calls: Calls,
+    now: std::time::Duration,
+}
+
+impl Themes {
+    fn new(saved: &[&str]) -> Self {
+        let calls = Calls::default();
+        let look: ReadLook = || Some(look());
+        let ui = open(look, Some(calls.clone()), "en");
+        let mut page = Self {
+            ui,
+            calls,
+            now: std::time::Duration::ZERO,
+        };
+        assert!(matches!(page.jobs()[..], [Job::List]));
+        page.answer(Answer::List(Some(saved.iter().map(|s| id(s)).collect())));
+        page
+    }
+
+    fn jobs(&self) -> Vec<Job> {
+        std::mem::take(&mut self.calls.0.lock().unwrap().0)
+    }
+
+    fn answer(&mut self, answer: Answer) {
+        self.calls.0.lock().unwrap().1.push(answer);
+        self.ui.tick(self.now);
+        self.now += std::time::Duration::from_secs(1);
+        self.ui.tick(self.now);
+        assert!(self.calls.0.lock().unwrap().1.is_empty(), "not polled");
+    }
+
+    fn import(&mut self, outcome: Outcome) -> String {
+        press(&mut self.ui, "Import a theme...");
+        let wanted = self.ui.take_pick().unwrap();
+        assert_eq!((wanted.save, wanted.write), (false, false));
+        assert_eq!(wanted.extensions, ["toml"]);
+        let file = PickedFile::new("x.toml", Fake(Arc::default(), None));
+        self.ui.set_file_picked(Ok(file));
+        assert_eq!(status(&self.ui), "Checking the theme file...");
+        let jobs = self.jobs();
+        assert!(matches!(&jobs[..], [Job::Import(file)] if file.name() == "x.toml"));
+        self.answer(Answer::Import(outcome));
+        status(&self.ui)
+    }
+}
+
+fn id(name: &str) -> ThemeId {
+    ThemeId::new(name).unwrap()
+}
+
+#[test]
+fn without_the_worker_the_page_only_exports() {
+    let mut ui = ui(|| Some(look()), "en");
+    let nodes = ui.semantics();
+    let buttons = nodes.iter().filter(|n| n.role == SemanticRole::Button);
+    assert_eq!(buttons.count(), 1);
+    assert_eq!(ui.next_timer(), None);
+    press(&mut ui, "Export to a file...");
+    assert!(ui.take_pick().unwrap().save);
+}
+
+#[test]
+fn a_press_on_a_theme_only_puts_it_on_trial() {
+    let mut page = Themes::new(&["mine", "calm-sea"]);
+    // Nothing runs while nothing is asked.
+    assert_eq!(page.ui.next_timer(), None);
+    for (button, look, name) in [
+        (
+            "High contrast",
+            Look::Bundled(Theme::HighContrast),
+            "high-contrast",
+        ),
+        ("calm-sea", Look::Saved(id("calm-sea")), "calm-sea"),
+    ] {
+        press(&mut page.ui, button);
+        // A second press waits for the first.
+        press(&mut page.ui, "mine");
+        let jobs = page.jobs();
+        assert!(matches!(jobs[..], [Job::Try(l)] if l == look), "{jobs:?}");
+        page.answer(Answer::Try(look, Trial::Shown));
+        assert!(status(&page.ui).starts_with(&format!("Trying {name}.")));
+        assert_eq!(page.ui.next_timer(), None);
+    }
+    // A theme deleted meanwhile leaves the page.
+    press(&mut page.ui, "mine");
+    page.jobs();
+    page.answer(Answer::Try(Look::Saved(id("mine")), Trial::Missing));
+    assert!(matches!(page.jobs()[..], [Job::List]));
+    page.answer(Answer::List(Some(vec![id("calm-sea")])));
+    assert_eq!(status(&page.ui), "mine is no longer saved.");
+    assert!(page.ui.semantics().iter().all(|n| n.name != "mine"));
+}
+
+#[test]
+fn an_import_lists_the_theme_and_never_shows_it() {
+    let mut page = Themes::new(&[]);
+    let text = page.import(Outcome::Saved(id("calm-sea")));
+    assert_eq!(text, "calm-sea is added. Press it to try it.");
+    assert!(matches!(page.jobs()[..], [Job::List]));
+    page.answer(Answer::List(Some(vec![id("calm-sea")])));
+    assert_eq!(status(&page.ui), text);
+    assert!(page.ui.semantics().iter().any(|n| n.name == "calm-sea"));
+    assert!(page.jobs().is_empty());
+}
+
+#[test]
+fn every_failed_import_says_why_and_changes_nothing() {
+    let mut page = Themes::new(&["mine"]);
+    for (outcome, text) in [
+        (Outcome::Full, "You have 8 saved themes"),
+        (Outcome::Unreadable, "The file could not be read"),
+        (Outcome::Failed, "The theme could not be added"),
+        (Outcome::Rejected(Rejection::Syntax), "This file is not a"),
+        (Outcome::Rejected(Rejection::Contrast), "This theme's texts"),
+        (
+            Outcome::Rejected(Rejection::ReservedColour),
+            "This theme uses a colour",
+        ),
+        (
+            Outcome::Rejected(Rejection::FileTooLarge),
+            "This file is too large",
+        ),
+    ] {
+        let status = page.import(outcome);
+        assert!(status.starts_with(text), "{status}");
+        assert!(page.jobs().is_empty());
+    }
+    assert!(
+        page.import(Outcome::Exists(id("mine")))
+            .starts_with("mine is already saved")
+    );
+}
+
+#[test]
+fn a_full_page_fits_its_smallest_window_in_every_language() {
+    let long = [id(&"w".repeat(32)); 8];
+    for language in ["en", "sv", "de", "fr"] {
+        let calls = Calls::default();
+        calls
+            .0
+            .lock()
+            .unwrap()
+            .1
+            .push(Answer::List(Some(long.into())));
+        let mut ui = open(|| Some(look()), Some(calls), language);
+        ui.tick(std::time::Duration::ZERO);
+        ui.tick(std::time::Duration::from_secs(1));
+        let nodes = ui.semantics();
+        for node in &nodes {
+            let b = node.bounds;
+            assert!(
+                b.x + b.width <= THEMES.width as _ && b.y + b.height <= THEMES.height as _,
+                "{language}: {node:?}"
+            );
+        }
+        let button = |n: &&SemanticNode| n.role == SemanticRole::Button;
+        assert_eq!(nodes.iter().filter(button).count(), 13);
+    }
 }

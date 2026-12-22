@@ -20,6 +20,8 @@
 //! - `settings`: send-only, for `theme` and `settings` (ADR-0028), as the
 //!   GUI terminal has it; not on the install boot, and never
 //!   `settings-desktop`;
+//! - `net`: send-only, the network capability for `net` and `ping`
+//!   (`crate::net`); not on the install boot;
 //! - `image-tfs-client`: the `tfs-client` boot file to start from.
 //! - `block-ro` and `image-fsread`: the disk's read-only endpoint for its
 //!   other partitions and the `fsread` boot file (`foreign`, docs/FOREIGN_FS.md),
@@ -113,7 +115,7 @@ fn start_module(name: &str, terminal: &crate::mm::tryarc::TryArc<Terminal>, scri
     let mut grants = alloc::vec::Vec::new();
     let info = crate::sysinfo::SystemInfoCap::create().ok_or(Error::NoMemory)?;
     let launcher = crate::launcher::LauncherCap::create().ok_or(Error::NoMemory)?;
-    grants.try_reserve_exact(9).map_err(|_| Error::NoMemory)?;
+    grants.try_reserve_exact(10).map_err(|_| Error::NoMemory)?;
     grants.push(Grant { name: "console", object: Object::Console(terminal.clone()), rights: rights::READ | rights::WRITE, under: None, flags: 0 });
     grants.push(Grant { name: "spawner", object: Object::Spawner(spawner), rights: rights::SEND, under: None, flags: 0 });
     grants.push(Grant { name: crate::power::CAP, object: Object::Power(power), rights: rights::SEND, under: None, flags: 0 });
@@ -135,6 +137,9 @@ fn start_module(name: &str, terminal: &crate::mm::tryarc::TryArc<Terminal>, scri
     // install boot, whose files are the installer's, not the user's.
     if files && !crate::fs::install_boot() && let Some(settings) = crate::settings::client_grant() {
         grants.push(settings);
+    }
+    if !crate::fs::install_boot() && let Some(net) = crate::net::client_grant() {
+        grants.push(net);
     }
     // Without a served disk there is nothing foreign to read: no `foreign` command.
     let foreign = crate::fs::foreign_grant();
@@ -466,6 +471,11 @@ pub fn test_case() -> bool {
         ("mem", "Fysiskt RAM (hanterat):"),
         ("lang en", "English"),
         ("hwinfo", "Firmware  "),
+        // The network service without a driver (docs/NETWORK.md).
+        ("net", "No network device"),
+        ("ping 10.0.2.2", "10.0.2.2: not connected"),
+        ("ping example.org", "example.org: not connected"),
+        ("ping", "Usage: ping"),
         // Starting programs (`launcher`, ABI 0.29): `run` and `pair` spawn
         // copies of boot programs; the rest asks the kernel.
         ("cap list", "launcher"),

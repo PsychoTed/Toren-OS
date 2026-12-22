@@ -210,7 +210,7 @@ make_iso() {
     # The settings integration tests boot the normal GUI configuration.
     local m
     for m in "$dir"/boot/user/*; do
-        if [[ "$kernel" = selftest && "${m##*/}" = settings-server ]]; then
+        if [[ "$kernel" = selftest && "${m##*/}" = @(settings-server|net-service) ]]; then
             continue
         fi
         [ -f "$m" ] && printf '    module_path: boot():/boot/user/%s\n' "${m##*/}" >> "$dir/boot/limine/limine.conf"

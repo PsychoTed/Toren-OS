@@ -1950,7 +1950,6 @@ impl<D: BlockDevice> View<'_, D> {
         Ok(out.len())
     }
 
-    /// Skriver `data` från `pos`. Filen växer vid behov; ett glapp före `pos` blir ett hål.
     /// What [`write`](Self::write) of `len` bytes at `pos` stores as data values, from the
     /// inode alone (no chunk is read): every chunk it touches is written whole, as long as the
     /// chunk is after the write (copy-on-write), unless it fits inline in its leaf. An upper

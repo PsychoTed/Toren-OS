@@ -6,164 +6,21 @@
 //! Console lines for the host: `driver-vm: link MAC` once the card is there, then
 //! `driver-vm: carrier 0` or `1` whenever that changes.
 
-use std::ffi::{CStr, CString};
+mod frames;
+mod wifi;
+
+use frames::{Card, attribute, check, find, forward, open};
+use std::ffi::CStr;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::{fs, mem, ptr, thread, time::Duration};
-
-/// The driver of the card towards Toren.
-const TO_TOREN: &str = "virtio_net";
-/// An Ethernet frame with a VLAN tag; what is longer is not for a 1500 byte link.
-const FRAME_MAX: usize = 1518;
-
-fn check(result: libc::c_int) -> io::Result<libc::c_int> {
-    if result < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(result)
-    }
-}
+use std::{fs, ptr, thread, time::Duration};
 
 fn mount(kind: &CStr, at: &CStr) -> io::Result<()> {
     let _ = fs::create_dir(at.to_str().unwrap_or("/"));
     // SAFETY: all strings are zero-terminated, and these file systems take no data.
     let result = unsafe { libc::mount(kind.as_ptr(), at.as_ptr(), kind.as_ptr(), 0, ptr::null()) };
     check(result).map(|_| ())
-}
-
-struct Card {
-    name: String,
-    index: i32,
-    mac: String,
-}
-
-fn attribute(name: &str, attribute: &str) -> Option<String> {
-    let text = fs::read_to_string(format!("/sys/class/net/{name}/{attribute}")).ok()?;
-    Some(text.trim().to_owned())
-}
-
-/// The card with (`true`) or without the driver that leads to Toren.
-fn find(to_toren: bool) -> Option<Card> {
-    let mut names: Vec<String> = fs::read_dir("/sys/class/net")
-        .ok()?
-        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-        .collect();
-    names.sort();
-    names.into_iter().find_map(|name| {
-        // The loopback device has no driver.
-        let driver = fs::read_link(format!("/sys/class/net/{name}/device/driver")).ok()?;
-        if driver.ends_with(TO_TOREN) != to_toren {
-            return None;
-        }
-        Some(Card {
-            index: attribute(&name, "ifindex")?.parse().ok()?,
-            mac: attribute(&name, "address")?,
-            name,
-        })
-    })
-}
-
-/// A raw socket on `card`, with the card switched on. `everything`: also frames to other
-/// addresses than the card's own, which is what comes from Toren.
-fn open(card: &Card, everything: bool) -> io::Result<OwnedFd> {
-    let all = (libc::ETH_P_ALL as u16).to_be();
-    // SAFETY: a new descriptor, owned by nobody else.
-    let socket = unsafe {
-        let kind = libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
-        OwnedFd::from_raw_fd(check(libc::socket(libc::AF_PACKET, kind, all.into()))?)
-    };
-    // SAFETY: both structures are plain data, valid when zero, and outlive the calls that get
-    // their addresses and sizes.
-    unsafe {
-        let mut address: libc::sockaddr_ll = mem::zeroed();
-        address.sll_family = libc::AF_PACKET as u16;
-        address.sll_protocol = all;
-        address.sll_ifindex = card.index;
-        let size = mem::size_of_val(&address) as u32;
-        check(libc::bind(
-            socket.as_raw_fd(),
-            (&raw const address).cast(),
-            size,
-        ))?;
-
-        let mut request: libc::ifreq = mem::zeroed();
-        let name = CString::new(card.name.as_str())?;
-        for (to, from) in request.ifr_name.iter_mut().zip(name.as_bytes_with_nul()) {
-            *to = *from as libc::c_char;
-        }
-        check(libc::ioctl(
-            socket.as_raw_fd(),
-            libc::SIOCGIFFLAGS as _,
-            &raw mut request,
-        ))?;
-        request.ifr_ifru.ifru_flags |= libc::IFF_UP as i16;
-        if everything {
-            request.ifr_ifru.ifru_flags |= libc::IFF_PROMISC as i16;
-        }
-        check(libc::ioctl(
-            socket.as_raw_fd(),
-            libc::SIOCSIFFLAGS as _,
-            &raw mut request,
-        ))?;
-
-        // Frames as they were on the wire: no merging of several into one.
-        #[repr(C)]
-        struct Value {
-            command: u32,
-            data: u32,
-        }
-        for command in [ETHTOOL_SGRO, ETHTOOL_SRXCSUM] {
-            let mut value = Value { command, data: 0 };
-            request.ifr_ifru.ifru_data = (&raw mut value).cast();
-            // A card that cannot merge refuses, which is as good.
-            libc::ioctl(socket.as_raw_fd(), SIOCETHTOOL as _, &raw mut request);
-        }
-    }
-    Ok(socket)
-}
-
-// include/uapi/linux/sockios.h and ethtool.h
-const SIOCETHTOOL: libc::c_ulong = 0x8946;
-const ETHTOOL_SGRO: u32 = 0x2c;
-const ETHTOOL_SRXCSUM: u32 = 0x15;
-
-/// Moves up to 64 frames. A frame that the other card has no room for is dropped, as on any
-/// network.
-fn forward(from: &OwnedFd, to: &OwnedFd) -> io::Result<()> {
-    let mut frame = [0u8; FRAME_MAX];
-    for _ in 0..64 {
-        // SAFETY: as in `open`; the buffer is as long as the call is told.
-        let (length, kind) = unsafe {
-            let mut address: libc::sockaddr_ll = mem::zeroed();
-            let mut size = mem::size_of_val(&address) as u32;
-            let length = libc::recvfrom(
-                from.as_raw_fd(),
-                frame.as_mut_ptr().cast(),
-                frame.len(),
-                libc::MSG_TRUNC,
-                (&raw mut address).cast(),
-                &raw mut size,
-            );
-            (length, address.sll_pkttype)
-        };
-        let Ok(length) = usize::try_from(length) else {
-            let error = io::Error::last_os_error();
-            return match error.kind() {
-                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => Ok(()),
-                // The card went down for a moment; its state is watched elsewhere.
-                _ if error.raw_os_error() == Some(libc::ENETDOWN) => Ok(()),
-                _ => Err(error),
-            };
-        };
-        // What this program sent itself comes by once more.
-        if length > FRAME_MAX || kind == libc::PACKET_OUTGOING {
-            continue;
-        }
-        // SAFETY: `length` bytes of the buffer are filled.
-        unsafe { libc::send(to.as_raw_fd(), frame.as_ptr().cast(), length, 0) };
-    }
-    Ok(())
 }
 
 fn serve(card: &Card, toren: &OwnedFd) -> io::Result<()> {
@@ -191,13 +48,13 @@ fn serve(card: &Card, toren: &OwnedFd) -> io::Result<()> {
     }
 }
 
-/// The virtual port, named `usb`, that a USB device's transfers come through.
-fn usb_port() -> Option<fs::File> {
+/// The virtual port with this name, if the host gave the guest one.
+fn port(name: &str) -> Option<fs::File> {
     let port = fs::read_dir("/sys/class/virtio-ports")
         .ok()?
         .filter_map(Result::ok)
         .find(|port| {
-            fs::read_to_string(port.path().join("name")).is_ok_and(|name| name.trim() == "usb")
+            fs::read_to_string(port.path().join("name")).is_ok_and(|found| found.trim() == name)
         })?;
     let path = std::path::Path::new("/dev").join(port.file_name());
     fs::OpenOptions::new()
@@ -253,7 +110,13 @@ fn main() {
         }
     }
     println!("driver-vm: started");
-    if let Some(port) = usb_port() {
+    if let Some(port) = port("wifi") {
+        thread::spawn(|| {
+            let error = wifi::serve(port);
+            println!("driver-vm: FAIL wifi: {error}");
+        });
+    }
+    if let Some(port) = port("usb") {
         thread::spawn(|| match plug_usb(port) {
             Ok(()) => println!("driver-vm: usb device gone"),
             Err(error) => println!("driver-vm: FAIL usb: {error}"),

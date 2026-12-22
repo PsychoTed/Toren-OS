@@ -48,7 +48,7 @@ OVMF       ?= /usr/share/ovmf/OVMF.fd
 # flags for static PIE are given here: the kernel loads each program at a random
 # address (docs/ABI.md "Process startup").
 USER_PROGRAMS := elftest
-USER_WORKSPACE_PROGRAMS := ipc-demo-server ipc-demo-client gui-control-server gui-control-client gui-control-client-alt xhci-driver virtio-blk-driver ahci-driver nvme-driver part-server tfs-server tfs-client terminal fsread rhai-runner settings-server theme-reader shell unlock hello ticker crash acpi-server i2c-hid-driver linux-runtime
+USER_WORKSPACE_PROGRAMS := ipc-demo-server ipc-demo-client gui-control-server gui-control-client gui-control-client-alt xhci-driver virtio-blk-driver ahci-driver nvme-driver part-server tfs-server tfs-client terminal fsread rhai-runner settings-server theme-reader theme-importer shell unlock hello ticker crash acpi-server i2c-hid-driver linux-runtime net-service
 # The commit shown by the boot banner, `ver` and `hwinfo` (hardware reports).
 export TOREN_COMMIT ?= $(shell git rev-parse --short=12 HEAD 2>/dev/null)
 # Apps on the toolkit (ADR-0033): the apps/ workspace (apps/target). Every folder with an
@@ -164,13 +164,13 @@ iso-selftest: kernel-selftest user installer $(LIMINE_DIR)
 # The hardware test ISO (docs/HWTEST.md): the self-test kernel, booting straight into
 # `test=hwtest` (self-tests, stress, hardware report; disks read-only). Its limine.conf is the
 # default entry of limine.conf with `test=hwtest`, plus the same with `nousb`. Without
-# settings-server, as tests/run.sh boots the self-tests: they measure resource ownership.
+# settings-server and net-service, as tests/run.sh boots the self-tests: they measure resource ownership.
 ISO_HWTEST := build/toren-$(ARCH)-hwtest.iso
 IMG_HWTEST := build/toren-$(ARCH)-hwtest.img
 iso-hwtest: LIMINE_CONFIG := build/limine-hwtest.conf
 iso-hwtest: kernel-selftest user installer $(LIMINE_DIR)
 	mkdir -p build
-	awk '/^\//{ n++ } n == 0 { print; next } n == 1 && !/^\// && !/\/settings-server$$/ { body = body $$0 "\n" } \
+	awk '/^\//{ n++ } n == 0 { print; next } n == 1 && !/^\// && !/\/(settings-server|net-service)$$/ { body = body $$0 "\n" } \
 	    END { sub(/cmdline: lang=en keymap=us/, "cmdline: lang=en keymap=us test=hwtest", body); \
 	          printf "/Toren OS hardware test\n%s", body; usb = body; sub(/test=hwtest/, "test=hwtest nousb", usb); \
 	          printf "/Toren OS hardware test (USB off)\n%s", usb }' limine.conf > $(LIMINE_CONFIG)

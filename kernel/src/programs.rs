@@ -600,6 +600,8 @@ fn wallpaper_unavailable(reason: &str, value: u64) -> Option<Grant<'static>> {
 
 #[path = "session_launcher.rs"]
 pub(crate) mod session_launcher;
+#[path = "theme_import.rs"]
+mod theme_import;
 #[path = "spawn.rs"]
 pub(crate) mod spawn;
 
@@ -664,7 +666,7 @@ pub fn start_session(compositor: Target, clients: &[Target], managed: bool) -> R
             session_launcher::start_terminal(m, crate::arch::keymap().code(), &[gui_grant, reconnect_grant], None)
         } else {
             let grants = session_launcher::GRANT_SETTINGS_READ | session_launcher::GRANT_KEYMAP;
-            session_launcher::start_app(m, grants, &[gui_grant, reconnect_grant], None)
+            session_launcher::start_app(m, grants, &[gui_grant, reconnect_grant], None, None)
         };
         match result {
             Ok(p) => {

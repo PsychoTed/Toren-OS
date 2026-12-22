@@ -15,7 +15,8 @@
 //! move or restyle the desktop. A third endpoint, `settings-read`
 //! ([`read_grant`]), only gets and watches: apps and the terminal window
 //! follow the theme and language through it but cannot change them
-//! (GUI-082). A call carries no sender identity, so the
+//! (GUI-082). A fourth, `settings-import` ([`import_grant`]), saves, lists and
+//! previews themes for the import worker (ADR-0043). A call carries no sender identity, so the
 //! endpoint is the authority. The compositor's grant is SEND only (no
 //! GRANT), so it cannot pass it on; a restarted compositor gets it again. A change notification needs no
 //! kernel part: a client's watch call waits as one IPC call (ADR-0017
@@ -48,6 +49,9 @@ pub const DESKTOP_CAP: &str = "settings-desktop";
 /// The read-only endpoint's name in the server's and the apps' startup
 /// blocks.
 pub const READ_CAP: &str = "settings-read";
+/// The import-only endpoint's name in the server's and the theme import
+/// worker's startup blocks (ADR-0043).
+pub const IMPORT_CAP: &str = "settings-import";
 /// The server's name for its file service endpoint (settings directories only).
 const FILES_CAP: &str = "files";
 /// How often a crashed server is started again before settings stay at
@@ -57,7 +61,7 @@ const MAX_RESTARTS: u32 = 3;
 /// is a few file requests).
 const STOP_WAIT_MS: u64 = 5_000;
 
-/// The server's three endpoints.
+/// The server's four endpoints.
 #[derive(Clone)]
 struct Endpoints {
     /// `settings`: the shell and the compositor.
@@ -66,6 +70,8 @@ struct Endpoints {
     desktop: TryArc<Endpoint>,
     /// `settings-read`: apps and the terminal window.
     read: TryArc<Endpoint>,
+    /// `settings-import`: the theme import worker only.
+    import: TryArc<Endpoint>,
 }
 
 struct Service {
@@ -76,6 +82,7 @@ struct Service {
     send: u32,
     desktop_send: u32,
     read_send: u32,
+    import_send: u32,
 }
 
 static SERVICE: Mutex<Option<Service>> = Mutex::new(None);
@@ -133,11 +140,13 @@ fn create() -> Result<Service, Error> {
         general: Endpoint::create().ok_or(Error::NoMemory)?,
         desktop: Endpoint::create().ok_or(Error::NoMemory)?,
         read: Endpoint::create().ok_or(Error::NoMemory)?,
+        import: Endpoint::create().ok_or(Error::NoMemory)?,
     };
     let holder = Table::with_owner(0).map_err(|_| Error::NoMemory)?;
     let send = holder.insert_root(Object::Endpoint(endpoints.general.clone()), rights::SEND, 0).map_err(|_| Error::NoMemory)?;
     let desktop_send = holder.insert_root(Object::Endpoint(endpoints.desktop.clone()), rights::SEND, 0).map_err(|_| Error::NoMemory)?;
     let read_send = holder.insert_root(Object::Endpoint(endpoints.read.clone()), rights::SEND, 0).map_err(|_| Error::NoMemory)?;
+    let import_send = holder.insert_root(Object::Endpoint(endpoints.import.clone()), rights::SEND, 0).map_err(|_| Error::NoMemory)?;
     let server = launch(module, &endpoints)?;
     // Wait until it receives: its console lines about the settings files
     // then come before the caller's output (the shell's prompt), never
@@ -154,7 +163,7 @@ fn create() -> Result<Service, Error> {
         .map_err(|_| Error::NoMemory)?;
     // Lives as long as the kernel: the service is never torn down.
     let holder = Box::leak(Box::new(holder));
-    Ok(Service { endpoints, holder, send, desktop_send, read_send })
+    Ok(Service { endpoints, holder, send, desktop_send, read_send, import_send })
 }
 
 fn launch(module: &'static crate::limine::Module, endpoints: &Endpoints) -> Result<Arc<Process>, Error> {
@@ -162,7 +171,8 @@ fn launch(module: &'static crate::limine::Module, endpoints: &Endpoints) -> Resu
     let serve = Grant { name: CAP, object: Object::Endpoint(endpoints.general.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
     let desktop = Grant { name: DESKTOP_CAP, object: Object::Endpoint(endpoints.desktop.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
     let read = Grant { name: READ_CAP, object: Object::Endpoint(endpoints.read.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
-    crate::programs::start_module(module, "", &[serve, desktop, read, files]).map_err(Error::Start)
+    let import = Grant { name: IMPORT_CAP, object: Object::Endpoint(endpoints.import.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
+    crate::programs::start_module(module, "", &[serve, desktop, read, import, files]).map_err(Error::Start)
 }
 
 fn watch(module: &'static crate::limine::Module, endpoint: Endpoints, mut server: Arc<Process>) {
@@ -210,11 +220,19 @@ pub fn desktop_grant() -> Option<Grant<'static>> {
     grant(Kind::Desktop)
 }
 
+/// A send-only `settings-import` grant: save a checked theme under a new ID,
+/// list the saved ones and preview one. For the theme import worker alone
+/// (ADR-0043), never for the app that asks it.
+pub fn import_grant() -> Option<Grant<'static>> {
+    grant(Kind::Import)
+}
+
 #[derive(Clone, Copy)]
 enum Kind {
     General,
     Desktop,
     Read,
+    Import,
 }
 
 fn grant(kind: Kind) -> Option<Grant<'static>> {
@@ -231,22 +249,23 @@ fn grant(kind: Kind) -> Option<Grant<'static>> {
     let (name, endpoint, send) = match kind {
         Kind::Desktop => (DESKTOP_CAP, &service.endpoints.desktop, service.desktop_send),
         Kind::Read => (READ_CAP, &service.endpoints.read, service.read_send),
+        Kind::Import => (IMPORT_CAP, &service.endpoints.import, service.import_send),
         Kind::General => (CAP, &service.endpoints.general, service.send),
     };
     // SEND only: no GRANT, so the holder cannot pass it on.
     Some(Grant { name, object: Object::Endpoint(endpoint.clone()), rights: rights::SEND, under: Some((service.holder, send)), flags: 0 })
 }
 
-/// `test=tfs`: the three grants name different endpoints and are SEND only
+/// `test=tfs`: the four grants name different endpoints and are SEND only
 /// (so none can be passed on). `None` without the module.
 pub fn test_grants() -> Option<bool> {
-    let (general, desktop, read) = (client_grant()?, desktop_grant()?, read_grant()?);
-    let (Object::Endpoint(g), Object::Endpoint(d), Object::Endpoint(r)) = (&general.object, &desktop.object, &read.object) else {
-        return Some(false);
-    };
-    Some(general.name == CAP && desktop.name == DESKTOP_CAP && read.name == READ_CAP
-        && [general.rights, desktop.rights, read.rights] == [rights::SEND; 3]
-        && !TryArc::ptr_eq(g, d) && !TryArc::ptr_eq(g, r) && !TryArc::ptr_eq(d, r))
+    let grants = [client_grant()?, desktop_grant()?, read_grant()?, import_grant()?];
+    let distinct = grants.iter().enumerate().all(|(i, a)| {
+        matches!(a.object, Object::Endpoint(_)) && grants[..i].iter().all(|b| a.object.id() != b.object.id())
+    });
+    Some(distinct
+        && grants.each_ref().map(|g| g.name) == [CAP, DESKTOP_CAP, READ_CAP, IMPORT_CAP]
+        && grants.iter().all(|g| g.rights == rights::SEND && g.flags == 0))
 }
 
 /// Before power-off or restart, and before the file service stops: no new
@@ -259,11 +278,13 @@ pub fn stop() {
     crate::ipc::close(&endpoints.general);
     crate::ipc::close(&endpoints.desktop);
     crate::ipc::close(&endpoints.read);
+    crate::ipc::close(&endpoints.import);
     // Idle = a thread waits in `recv` on each again, so the server must
     // receive on every endpoint in blocking `recv` calls (one thread each).
     let idle = || crate::ipc::closed_and_idle(&endpoints.general)
         && crate::ipc::closed_and_idle(&endpoints.desktop)
-        && crate::ipc::closed_and_idle(&endpoints.read);
+        && crate::ipc::closed_and_idle(&endpoints.read)
+        && crate::ipc::closed_and_idle(&endpoints.import);
     let deadline = crate::sched::deadline_after_ms(STOP_WAIT_MS);
     while !GONE.load(Ordering::Acquire) && !idle() && crate::time::ticks() < deadline {
         crate::sched::sleep_ms(1);
