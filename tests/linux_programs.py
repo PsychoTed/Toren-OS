@@ -10,6 +10,7 @@ to it. The monitor gets the keys. Exit status 0 if all programs agreed; QEMU is 
 either case.
 """
 import os
+import pty
 import re
 import socket
 import subprocess
@@ -40,6 +41,10 @@ TYPED = ["one twx<o", "three", "end"]
 PROMPT = b"toren:/>"
 # Then a run whose input ends without a line feed: Ctrl+D hands over `two`, and once more ends the input.
 ENDED = ["one", "two"]
+# Keys for `linux-terminal`: on QEMU's keyboard, and the bytes that a Linux terminal has for them.
+WORDS = ["toren", "secret"]
+SINGLE = [("a", b"a"), ("ret", b"\r"), ("backspace", b"\x7f"), ("up", b"\x1b[A"), ("left", b"\x1b[D"),
+          ("delete", b"\x1b[3~"), ("esc", b"\x1b"), ("ctrl-a", b"\x01"), ("ctrl-c", b"\x03"), ("q", b"q")]
 KEYS = {" ": "spc", "-": "minus", "/": "slash", "<": "backspace"}
 
 
@@ -57,6 +62,35 @@ def wait_for(log, start, seconds, end=PROMPT):
             return new[: new.index(end)]
         time.sleep(0.05)
     raise TimeoutError(f"no {end} after {seconds} s; the output so far:\n{text(log)[start:].decode(errors='replace')}")
+
+
+def on_terminal(command, answers=(), **options):
+    """Run on a Linux terminal. `answers`: what to wait for, and what to type then. Returns the output and
+    the exit status."""
+    ours, its = pty.openpty()
+    child = subprocess.Popen(command, stdin=its if answers else subprocess.DEVNULL, stdout=its, **options)
+    os.close(its)
+    output, seen = b"", 0
+
+    def more():
+        try:
+            return os.read(ours, 65536)
+        except OSError:  # The program has ended.
+            return b""
+
+    for prompt, typed in answers:
+        while prompt not in output[seen:]:
+            new = more()
+            if not new:
+                raise EOFError(f"no {prompt}: {output}")
+            output += new
+        seen = output.index(prompt, seen) + len(prompt)
+        os.write(ours, typed)
+    while new := more():
+        output += new
+    os.close(ours)
+    # The terminal adds the carriage returns, as `text` takes them away.
+    return output.replace(b"\r\n", b"\n"), child.wait(timeout=30)
 
 
 def main():
@@ -85,13 +119,18 @@ def main():
                     send(f"sendkey {KEYS.get(key, key)} 40")
                 send("sendkey ret 40")
 
-            def on_linux(name, arguments, typed=b""):
-                return subprocess.run(
-                    [name, *arguments], executable=(programs / name.replace("/", "linux-")).resolve(),
-                    env={}, cwd=folder,
-                    input=typed, stdout=subprocess.PIPE, timeout=30, check=False,
+            def on_linux(name, arguments, typed=b"", answers=()):
+                options = dict(
+                    executable=(programs / name.replace("/", "linux-")).resolve(), env={}, cwd=folder,
                     # Programs on Toren are never root.
                     user="nobody" if os.geteuid() == 0 else None)
+                command = [name, *arguments]
+                if answers:
+                    return subprocess.CompletedProcess(command, *reversed(on_terminal(command, answers, **options)))
+                if typed:
+                    return subprocess.run(
+                        command, input=typed, stdout=subprocess.PIPE, timeout=30, check=False, **options)
+                return subprocess.CompletedProcess(command, *reversed(on_terminal(command, **options)))
 
             start = len(text(log))
             type_line("foreign copy 2 /hello /hello")
@@ -156,6 +195,29 @@ def main():
             else:
                 failed += 1
                 print(f"linux-lines, Ctrl+D: differs\n--- Expected\n{expected}\n--- Toren\n{output}")
+
+            # On a terminal: each key after the answer to the one before.
+            single = [(b"keys:" if i == 0 else b"]", typed) for i, (_, typed) in enumerate(SINGLE)]
+            answers = [(b"name? ", WORDS[0].encode() + b"\n"), (b"word? ", WORDS[1].encode() + b"\n"), *single]
+            native = on_linux("linux-terminal", [], answers=answers)
+            start = len(text(log))
+            type_line("linux linux-terminal")
+            for (prompt, _), keys in zip(answers, [*([*word, "ret"] for word in WORDS), *([k] for k, _ in SINGLE)]):
+                wait_for(log, start, 30, prompt)
+                start = text(log).index(prompt, start) + len(prompt)
+                for key in keys:
+                    send(f"sendkey {key} 40")
+            wait_for(log, start, 30)
+            shown = text(log)
+            begin = shown.rindex(b"linux linux-terminal\n") + len(b"linux linux-terminal\n")
+            output = shown[begin : shown.index(PROMPT, begin)].decode(errors="replace")
+            # Backspace only moves the cursor there; Toren's console has a sequence for that.
+            expected = native.stdout.decode().replace("\x08", "\x1b[0D")
+            if output == expected and native.returncode == 0:
+                print("linux-terminal: the same as on a Linux terminal")
+            else:
+                failed += 1
+                print(f"linux-terminal: differs\n--- Linux\n{expected}\n--- Toren\n{output}")
         finally:
             send("quit")
     return 1 if failed else 0

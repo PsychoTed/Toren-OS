@@ -384,6 +384,13 @@ fn files_for_the_disk() {
     }
 }
 
+/// What it does on a terminal is compared on Toren (`tests/linux_programs.py`).
+#[test]
+fn no_terminal() {
+    let ours = compare(compile("terminal", Linked::Static), &[], b"");
+    assert_eq!(ours.status, Some(0));
+}
+
 /// Only that the program works. The times that it is for are measured on Toren.
 #[test]
 fn how_long_things_take() {

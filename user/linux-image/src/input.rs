@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! What the user types to a Linux program: one page that the launcher writes and the runtime reads.
+//! What the user types to a Linux program: one page that the launcher writes and the runtime reads, and in
+//! which the runtime says what the program wants of its terminal.
 
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
@@ -15,7 +16,22 @@ pub struct Input {
     read: AtomicU32,
     /// Not 0: nothing more comes after what is written.
     ended: AtomicU32,
+    /// [`Mode`], by the runtime.
+    mode: AtomicU32,
     bytes: [AtomicU8; SIZE],
+}
+
+/// What differs from a terminal that collects lines, shows them and is interrupted with Ctrl+C.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Mode {
+    /// Each key goes to the program at once.
+    pub raw: bool,
+    /// What is typed is not shown.
+    pub silent: bool,
+    /// Ctrl+C is a key.
+    pub no_interrupt: bool,
+    /// Enter gives a carriage return.
+    pub enter_return: bool,
 }
 
 impl Input {
@@ -26,6 +42,7 @@ impl Input {
             written: AtomicU32::new(0),
             read: AtomicU32::new(0),
             ended: AtomicU32::new(0),
+            mode: AtomicU32::new(0),
             bytes: [const { AtomicU8::new(0) }; SIZE],
         }
     }
@@ -38,6 +55,32 @@ impl Input {
     pub fn is_ready(&self) -> bool {
         self.ended.load(Ordering::Acquire) != 0
             || self.written.load(Ordering::Acquire) != self.read.load(Ordering::Relaxed)
+    }
+
+    pub fn mode(&self) -> Mode {
+        let bits = self.mode.load(Ordering::Acquire);
+        let [raw, silent, no_interrupt, enter_return] = [1, 2, 4, 8].map(|bit| bits & bit != 0);
+        Mode {
+            raw,
+            silent,
+            no_interrupt,
+            enter_return,
+        }
+    }
+
+    /// The runtime's side: for the keys that the launcher gets from now on.
+    pub fn set_mode(&self, mode: Mode) {
+        let bits = u32::from(mode.raw)
+            | u32::from(mode.silent) << 1
+            | u32::from(mode.no_interrupt) << 2
+            | u32::from(mode.enter_return) << 3;
+        self.mode.store(bits, Ordering::Release);
+    }
+
+    /// The runtime's side: drop what was not read.
+    pub fn drop_waiting(&self) {
+        let written = self.written.load(Ordering::Acquire);
+        self.read.store(written, Ordering::Release);
     }
 
     /// The runtime's side: up to one line, as a terminal gives it. 0 if there is nothing.
@@ -156,6 +199,29 @@ mod tests {
             assert_eq!(input.read(&mut buf), 1500);
             assert_eq!(buf[..1500], [round; 1500]);
         }
+    }
+
+    #[test]
+    fn modes_and_dropped_input() {
+        let (input, mut writer) = (Input::new(), Writer::default());
+        assert_eq!(input.mode(), Mode::default());
+        for bits in 0..16 {
+            let mode = Mode {
+                raw: bits & 1 != 0,
+                silent: bits & 2 != 0,
+                no_interrupt: bits & 4 != 0,
+                enter_return: bits & 8 != 0,
+            };
+            input.set_mode(mode);
+            assert_eq!(input.mode(), mode);
+        }
+        assert!(writer.write(&input, b"old"));
+        input.drop_waiting();
+        assert!(!input.is_ready());
+        assert!(writer.write(&input, b"new"));
+        let mut buf = [0; 10];
+        assert_eq!(input.read(&mut buf), 3);
+        assert_eq!(&buf[..3], b"new");
     }
 
     #[test]
