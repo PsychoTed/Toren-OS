@@ -942,13 +942,19 @@ impl UserTables {
         if flags.write && flags.exec {
             return Err(MapError::WriteAndExecute);
         }
-        if virt >= USER_END || virt % PAGE_SIZE != 0 {
+        self.add_leaf(virt, |root| map_in(root, virt, phys, PAGE_SIZE, MapFlags { user: true, ..flags }))
+    }
+
+    /// The only way to a new entry in the user half: `set` puts the leaf for
+    /// `virt` under the root it gets, with the tables on the way.
+    fn add_leaf(&mut self, virt: u64, set: impl FnOnce(u64) -> Result<(), MapError>) -> Result<(), MapError> {
+        if virt >= USER_END || !virt.is_multiple_of(PAGE_SIZE) {
             return Err(MapError::InvalidRange);
         }
         // `&mut self`: anroparen har rymdens lås, så `next` kan skapa
         // mellantabeller utan det globala låset (de hör bara till rymden).
         let before = path_tables(self.root, virt);
-        let r = map_in(self.root, virt, phys, PAGE_SIZE, MapFlags { user: true, ..flags });
+        let r = set(self.root);
         // Tables made on the way stay even if the leaf failed: count them.
         self.tables += path_tables(self.root, virt) - before;
         r
@@ -1017,12 +1023,9 @@ impl UserTables {
     /// of those promised before (`promise`). Never executable.
     pub fn map_untouched(&mut self, virt: u64, write: bool) -> Result<(), MapError> {
         let flags = if write { MapFlags::RW } else { MapFlags::READ };
-        // The tables on the way are made now, so that a fault never needs one.
-        let before = path_tables(self.root, virt);
         let entry = UNTOUCHED | CHANGEABLE | READABLE | (leaf_bits(MapFlags { user: true, ..flags }, false) & !P);
-        let r = map_entry(self.root, virt, entry, true);
-        self.tables += path_tables(self.root, virt) - before;
-        r
+        // The tables on the way are made now, so that a fault never needs one.
+        self.add_leaf(virt, |root| map_entry(root, virt, entry, true))
     }
 
     /// Whether the page at `virt` is untouched.

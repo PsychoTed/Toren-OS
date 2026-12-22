@@ -88,12 +88,7 @@ global_asm!(
     "pop rbp", "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rbx", "pop rax",
     // The vector and the error code.
     "add rsp, 16",
-    "cmp byte ptr gs:[{clear_buffers}], 0",
-    "je 7f",
-    "verw word ptr [rip + {verw_selector}]",
-    "7: swapgs",
-    // The `iretq` that `user::bad_user_iret` knows.
-    "jmp toren_irq_return_iret",
+    "jmp toren_irq_return",
     "isr_common:",
     "push rax", "push rbx", "push rcx", "push rdx", "push rsi", "push rdi", "push rbp",
     "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
@@ -133,8 +128,6 @@ global_asm!(
     ".section .text",
     handler = sym crate::panic::exception,
     page_fault = sym page_fault,
-    clear_buffers = const super::smp::PERCPU_CLEAR_USER_BUFFERS,
-    verw_selector = sym super::cpu::VERW_SELECTOR,
 );
 
 /// A page fault in ring 3, with interrupts off. Returns only if the program
