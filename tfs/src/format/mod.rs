@@ -24,7 +24,8 @@ pub use blkptr::{
 pub use checksum::{blake3_256, blake3_trunc128, sha384, sha384_trunc128};
 pub use error::FormatError;
 pub use features::{
-    Features, INCOMPAT_ENCRYPTION, KNOWN_COMPAT, KNOWN_INCOMPAT, KNOWN_RO_COMPAT, MountMode,
+    Features, INCOMPAT_ENCRYPTION, INCOMPAT_FILE_ATTRS, KNOWN_COMPAT, KNOWN_INCOMPAT,
+    KNOWN_RO_COMPAT, MountMode,
 };
 pub use geometry::{Geometry, KEYSLOT_BLOCKS, MIN_DATA_BLOCKS, RING_SLOTS, Region};
 pub use label::{LABEL_MAGIC, Label, LabelCopy};

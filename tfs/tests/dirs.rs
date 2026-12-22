@@ -363,6 +363,7 @@ fn unknown_name_policy_is_refused() {
 enum Node {
     Dir(BTreeMap<Vec<u8>, u64>),
     File(Vec<u8>),
+    Link(Vec<u8>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -396,7 +397,7 @@ impl Model {
     fn entries(&self, dir: u64) -> &BTreeMap<Vec<u8>, u64> {
         match &self.nodes[&dir] {
             Node::Dir(e) => e,
-            Node::File(_) => unreachable!(),
+            Node::File(_) | Node::Link(_) => unreachable!(),
         }
     }
 
@@ -436,6 +437,10 @@ fn assert_same<D: BlockDevice>(fs: &mut Fs<D>, m: &Model) {
                 assert_eq!(ino.nlink as usize, m.links(obj), "nlink för {obj}");
                 assert_eq!(&fs.read(V, obj, 0, want.len() + 1).unwrap(), want);
             }
+            Node::Link(want) => {
+                assert_eq!(fs.stat(V, obj).unwrap().nlink, 1);
+                assert_eq!(&fs.read_link(V, obj).unwrap(), want);
+            }
         }
     }
 }
@@ -444,6 +449,7 @@ fn assert_same<D: BlockDevice>(fs: &mut Fs<D>, m: &Model) {
 enum Op {
     Mkdir(usize, u8),
     Create(usize, u8),
+    Symlink(usize, u8, usize),
     Link(usize, u8, usize),
     Unlink(usize, u8),
     Rmdir(usize, u8),
@@ -462,6 +468,8 @@ fn arb_ops() -> impl Strategy<Value = Vec<Op>> {
     let op = prop_oneof![
         3 => (d.clone(), n.clone()).prop_map(|(d, n)| Op::Mkdir(d, n)),
         3 => (d.clone(), n.clone()).prop_map(|(d, n)| Op::Create(d, n)),
+        1 => (d.clone(), n.clone(), 1..=MAX_LINK_TARGET)
+            .prop_map(|(d, n, len)| Op::Symlink(d, n, len)),
         1 => (d.clone(), n.clone(), d.clone()).prop_map(|(d, n, f)| Op::Link(d, n, f)),
         2 => (d.clone(), n.clone()).prop_map(|(d, n)| Op::Unlink(d, n)),
         2 => (d.clone(), n.clone()).prop_map(|(d, n)| Op::Rmdir(d, n)),
@@ -478,16 +486,16 @@ fn arb_ops() -> impl Strategy<Value = Vec<Op>> {
 fn model_apply(m: &mut Model, op: &Op, new_obj: u64) -> Option<()> {
     let pick = |v: Vec<u64>, i: usize| v[i % v.len()];
     match *op {
-        Op::Mkdir(d, n) | Op::Create(d, n) => {
+        Op::Mkdir(d, n) | Op::Create(d, n) | Op::Symlink(d, n, _) => {
             let dir = pick(m.dirs(), d);
             let name = NAMES[n as usize].to_vec();
             if m.entries(dir).contains_key(&name) {
                 return None;
             }
-            let node = if matches!(op, Op::Mkdir(..)) {
-                Node::Dir(BTreeMap::new())
-            } else {
-                Node::File(Vec::new())
+            let node = match *op {
+                Op::Mkdir(..) => Node::Dir(BTreeMap::new()),
+                Op::Symlink(_, _, len) => Node::Link(vec![b'x'; len]),
+                _ => Node::File(Vec::new()),
             };
             m.nodes.insert(new_obj, node);
             if let Node::Dir(e) = m.nodes.get_mut(&dir).unwrap() {
@@ -599,6 +607,9 @@ fn fs_apply<D: BlockDevice>(fs: &mut Fs<D>, m: &Model, op: &Op) -> Result<(), Fs
         Op::Create(d, n) => fs
             .create_at(V, pick(m.dirs(), d), NAMES[n as usize], Some(12))
             .map(|_| ()),
+        Op::Symlink(d, n, len) => fs
+            .symlink(V, pick(m.dirs(), d), NAMES[n as usize], &vec![b'x'; len])
+            .map(|_| ()),
         Op::Link(d, n, f) => {
             let files = m.files();
             if files.is_empty() {
@@ -660,7 +671,7 @@ proptest! {
             let want = model_apply(&mut m, op, next);
             let got = fs_apply(&mut fs, &before, op);
             prop_assert_eq!(got.is_ok(), want.is_some(), "{:?}: {:?}", op, got);
-            if matches!(op, Op::Mkdir(..) | Op::Create(..)) && got.is_ok() {
+            if matches!(op, Op::Mkdir(..) | Op::Create(..) | Op::Symlink(..)) && got.is_ok() {
                 next += 1;
             }
             assert_same(&mut fs, &m);
@@ -690,6 +701,7 @@ fn snapshot<D: BlockDevice>(fs: &mut Fs<D>) -> Snap {
                     out.insert(p.clone(), None);
                     stack.push((p, e.obj));
                 }
+                ObjKind::Symlink => unreachable!("the workload makes none"),
                 ObjKind::File => {
                     let size = fs.stat(V, e.obj).unwrap().size as usize;
                     out.insert(p, Some(fs.read(V, e.obj, 0, size).unwrap()));

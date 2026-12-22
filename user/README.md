@@ -180,7 +180,7 @@ keeps no per-client state. Integers are little-endian.
 
 | Op | Request | Reply |
 | --- | --- | --- |
-| 1 `LIST` | `u32` start index, path | `u32` total, then entries from the start while they fit: `u8` kind (1 file, 2 directory), `u8` name length, `u64` size, name. Sorted by name |
+| 1 `LIST` | `u32` start index, path | `u32` total, then entries from the start while they fit: `u8` kind (1 file, 2 directory, 3 symbolic link, never followed), `u8` name length, `u64` size, name. Sorted by name |
 | 2 `READ` | `u64` offset, path | `u64` file size, then bytes from the offset while they fit |
 | 3 `WRITE` | `u64` offset, `u16` path length, path, data | Empty. Offset 0 creates the file if needed and truncates it first |
 | 4 `MKDIR` | path | Empty |

@@ -8,7 +8,7 @@
 //! |---|---|
 //! | `(0, 0, 0)` | Filsystemets huvudpost: version och nästa lediga objektnummer |
 //! | `(obj, 1, 0)` | Inod: typ, storlek, länkar, tider, styckstorlek |
-//! | `(obj, 2, pos)` | Filens innehåll från byte `pos`, ett **stycke** (chunk) |
+//! | `(obj, 2, pos)` | Filens innehåll från byte `pos`, ett **stycke** (chunk); a symbolic link's target |
 //! | `(dir, 3, hash)` | Katalogposter vars namn har hashen `hash` |
 //! | `(dir, 4, 0)` | Katalogens förälder (roten är sin egen) |
 //!
@@ -45,7 +45,7 @@ use core::fmt;
 
 use crate::crypto::Entropy;
 use crate::dev::BlockDevice;
-use crate::format::{BLOCK_SIZE, Uuid, sha384};
+use crate::format::{BLOCK_SIZE, INCOMPAT_FILE_ATTRS, Uuid, sha384};
 use crate::keys::{Keystore, Secret, UnlockLimits};
 use crate::space::AllocError;
 use crate::tree::{
@@ -83,11 +83,18 @@ pub const MAX_CHUNK_LOG2: u8 = 17;
 pub const DEFAULT_CHUNK_LOG2: u8 = 17;
 /// Största filstorlek: 2^62 byte. Gränsen gör att `pos + len` aldrig slår runt.
 pub const MAX_FILE_SIZE: u64 = 1 << 62;
+/// Longest target of a symbolic link in bytes, as on Linux (`PATH_MAX` without the final NUL).
+pub const MAX_LINK_TARGET: usize = 4095;
+/// The permission bits an inode can hold: `rwx` for three groups, set-user-ID, set-group-ID and
+/// sticky, as on Linux.
+pub const PERMISSION_BITS: u16 = 0o7777;
 
 const META_MAGIC: [u8; 8] = *b"TFS-FSYS";
 const META_VERSION: u16 = 1;
 const META_SIZE: usize = 32;
 const INODE_VERSION: u8 = 1;
+/// Inode flag: the inode has permission bits.
+const INODE_FLAG_PERMISSIONS: u8 = 1;
 /// Storlek på en kodad inod.
 pub const INODE_SIZE: usize = 64;
 
@@ -153,6 +160,10 @@ pub enum FsError {
     NoSuchName,
     /// Hinken för namnets hash är full (flera namn med samma 64-bitars hash).
     BucketFull,
+    /// The target of a symbolic link is empty, longer than [`MAX_LINK_TARGET`] or has a NUL.
+    InvalidLinkTarget,
+    /// Permissions outside [`PERMISSION_BITS`].
+    InvalidPermissions,
     /// Filen har redan 2^32 − 1 namn.
     TooManyLinks,
     /// Objektet har fortfarande namn och kan inte tas bort direkt.
@@ -224,6 +235,20 @@ pub enum ObjKind {
     File = 1,
     /// Katalog (steg 7c).
     Dir = 2,
+    /// A symbolic link: its content is its target, any bytes but NUL. TFS stores the target and
+    /// never follows it.
+    Symlink = 3,
+}
+
+impl ObjKind {
+    fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            1 => Some(Self::File),
+            2 => Some(Self::Dir),
+            3 => Some(Self::Symlink),
+            _ => None,
+        }
+    }
 }
 
 /// En inod (TFS_FORMAT.md "Filer").
@@ -243,6 +268,10 @@ pub struct Inode {
     pub ctime_ns: u64,
     /// När objektet skapades (ns).
     pub btime_ns: u64,
+    /// Linux permission bits ([`PERMISSION_BITS`]), `None` until somebody sets them. TFS only
+    /// stores them: what a program may reach is decided by its capabilities. Never on a
+    /// symbolic link.
+    pub permissions: Option<u16>,
 }
 
 impl Inode {
@@ -252,26 +281,33 @@ impl Inode {
         b[0] = INODE_VERSION;
         b[1] = self.kind as u8;
         b[2] = self.chunk_log2;
-        // b[3]: flaggor, 0 i v0.
         b[4..8].copy_from_slice(&self.nlink.to_le_bytes());
         b[8..16].copy_from_slice(&self.size.to_le_bytes());
         b[16..24].copy_from_slice(&self.mtime_ns.to_le_bytes());
         b[24..32].copy_from_slice(&self.ctime_ns.to_le_bytes());
         b[32..40].copy_from_slice(&self.btime_ns.to_le_bytes());
+        if let Some(p) = self.permissions {
+            b[3] = INODE_FLAG_PERMISSIONS;
+            b[40..42].copy_from_slice(&p.to_le_bytes());
+        }
         b
     }
 
     /// Avkodar och validerar en inod. `None` om den bryter mot formatet.
     pub fn decode(b: &[u8]) -> Option<Self> {
-        if b.len() != INODE_SIZE || b[0] != INODE_VERSION || b[3] != 0 {
+        if b.len() != INODE_SIZE || b[0] != INODE_VERSION {
             return None;
         }
-        if b[40..].iter().any(|&x| x != 0) {
+        if b[42..].iter().any(|&x| x != 0) {
             return None;
         }
-        let kind = match b[1] {
-            1 => ObjKind::File,
-            2 => ObjKind::Dir,
+        let kind = ObjKind::from_byte(b[1])?;
+        let bits = u16::from_le_bytes([b[40], b[41]]);
+        let permissions = match b[3] {
+            0 if bits == 0 => None,
+            INODE_FLAG_PERMISSIONS if bits & !PERMISSION_BITS == 0 && kind != ObjKind::Symlink => {
+                Some(bits)
+            }
             _ => return None,
         };
         let chunk_log2 = b[2];
@@ -280,7 +316,9 @@ impl Inode {
         }
         let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().expect("8 byte"));
         let size = u64_at(8);
-        if size > MAX_FILE_SIZE {
+        if size > MAX_FILE_SIZE
+            || (kind == ObjKind::Symlink && !(1..=MAX_LINK_TARGET as u64).contains(&size))
+        {
             return None;
         }
         Some(Self {
@@ -291,6 +329,7 @@ impl Inode {
             mtime_ns: u64_at(16),
             ctime_ns: u64_at(24),
             btime_ns: u64_at(32),
+            permissions,
         })
     }
 
@@ -385,11 +424,7 @@ fn decode_bucket_with(b: &[u8], hash: u64, hasher: &dyn Fn(&[u8]) -> u64) -> Opt
             return None;
         }
         let obj = u64::from_le_bytes(rest[0..8].try_into().ok()?);
-        let kind = match rest[8] {
-            1 => ObjKind::File,
-            2 => ObjKind::Dir,
-            _ => return None,
-        };
+        let kind = ObjKind::from_byte(rest[8])?;
         if obj < FIRST_OBJ {
             return None;
         }
@@ -891,6 +926,7 @@ impl<D: BlockDevice> Fs<D> {
             mtime_ns: self.now_ns,
             ctime_ns: self.now_ns,
             btime_ns: self.now_ns,
+            permissions: None,
         };
         let stage_key = !opts.encryption_off && self.tree.keystore().is_some();
         if opts.encryption_off && self.tree.keys_mut().is_none() {
@@ -1397,7 +1433,58 @@ impl<D: BlockDevice> Fs<D> {
         self.admit(vol, PendingWrites::default(), NAME_LEAVES)?;
         self.guarded(vol, |v| v.mkdir(dir, name))
     }
-    /// Ger filen `file` ytterligare ett namn (hård länk). Kataloger kan inte länkas.
+    /// Creates a symbolic link to `target` (1 to [`MAX_LINK_TARGET`] bytes, no NUL) with the name
+    /// `name` in `dir`. Returns its object number. Nothing checks that the target exists, and
+    /// no operation here follows it: [`resolve`](Self::resolve) gives the link itself, or
+    /// `NotADirectory` for a path through it.
+    pub fn symlink(
+        &mut self,
+        vol: VolId,
+        dir: u64,
+        name: &[u8],
+        target: &[u8],
+    ) -> Result<u64, FsError> {
+        if target.is_empty() || target.len() > MAX_LINK_TARGET || target.contains(&0) {
+            return Err(FsError::InvalidLinkTarget);
+        }
+        self.view_mut(vol)?;
+        let mut need = PendingWrites::default();
+        if target.len() > MAX_VALUE {
+            need.add_value(1);
+        }
+        // One leaf more than a file: the target.
+        self.admit(vol, need, NAME_LEAVES + 1)?;
+        let obj = self.guarded(vol, |v| v.symlink(dir, name, target))?;
+        self.tree.require_features(INCOMPAT_FILE_ATTRS);
+        Ok(obj)
+    }
+    /// The target of the symbolic link `obj`.
+    pub fn read_link(&mut self, vol: VolId, obj: u64) -> Result<Vec<u8>, FsError> {
+        self.view(vol)?.read_link(obj)
+    }
+    /// Sets the permission bits ([`PERMISSION_BITS`]) of a file or a directory.
+    pub fn set_permissions(
+        &mut self,
+        vol: VolId,
+        obj: u64,
+        permissions: u16,
+    ) -> Result<(), FsError> {
+        if permissions & !PERMISSION_BITS != 0 {
+            return Err(FsError::InvalidPermissions);
+        }
+        self.view_mut(vol)?;
+        self.admit(vol, PendingWrites::default(), 1)?;
+        self.guarded(vol, |v| v.set_permissions(obj, permissions))?;
+        self.tree.require_features(INCOMPAT_FILE_ATTRS);
+        Ok(())
+    }
+    /// Sets the time `obj`'s content was last changed (ns), of any kind of object.
+    pub fn set_mtime(&mut self, vol: VolId, obj: u64, mtime_ns: u64) -> Result<(), FsError> {
+        self.view_mut(vol)?;
+        self.admit(vol, PendingWrites::default(), 1)?;
+        self.guarded(vol, |v| v.set_mtime(obj, mtime_ns))
+    }
+    /// Gives a file or a symbolic link one more name (a hard link). Not for directories.
     pub fn link(&mut self, vol: VolId, dir: u64, name: &[u8], file: u64) -> Result<(), FsError> {
         self.view_mut(vol)?;
         self.admit(vol, PendingWrites::default(), NAME_LEAVES)?;
@@ -1742,6 +1829,7 @@ impl<D: BlockDevice> View<'_, D> {
             mtime_ns: self.now_ns,
             ctime_ns: self.now_ns,
             btime_ns: self.now_ns,
+            permissions: None,
         };
         self.t().insert(inode_key(obj), &ino.encode())?;
         self.st.next_obj = next;
@@ -2132,6 +2220,7 @@ impl<D: BlockDevice> View<'_, D> {
             mtime_ns: self.now_ns,
             ctime_ns: self.now_ns,
             btime_ns: self.now_ns,
+            permissions: None,
         };
         self.put_inode(obj, &ino)?;
         self.t().insert(parent_key(obj), &dir.to_le_bytes())?;
@@ -2147,7 +2236,67 @@ impl<D: BlockDevice> View<'_, D> {
         Ok(obj)
     }
 
-    /// Ger filen `file` ytterligare ett namn (hård länk). Kataloger kan inte länkas.
+    /// See [`Fs::symlink`], which checks the target.
+    fn symlink(&mut self, dir: u64, name: &[u8], target: &[u8]) -> Result<u64, FsError> {
+        self.check_new_name(dir, name)?;
+        let obj = self.new_obj()?;
+        let ino = Inode {
+            kind: ObjKind::Symlink,
+            chunk_log2: MIN_CHUNK_LOG2,
+            nlink: 1,
+            size: target.len() as u64,
+            mtime_ns: self.now_ns,
+            ctime_ns: self.now_ns,
+            btime_ns: self.now_ns,
+            permissions: None,
+        };
+        self.put_inode(obj, &ino)?;
+        self.store_chunk(obj, 0, target.to_vec())?;
+        self.add_entry(
+            dir,
+            DirEntry {
+                name: name.to_vec(),
+                obj,
+                kind: ObjKind::Symlink,
+            },
+        )?;
+        self.touch_dir(dir)?;
+        Ok(obj)
+    }
+
+    /// See [`Fs::read_link`].
+    fn read_link(&mut self, obj: u64) -> Result<Vec<u8>, FsError> {
+        let ino = self.stat(obj)?;
+        if ino.kind != ObjKind::Symlink {
+            return Err(FsError::WrongType { obj });
+        }
+        let target = self.read_chunk(obj, &ino, 0)?;
+        if target.len() as u64 != ino.size || target.contains(&0) {
+            return Err(FsError::InvalidChunk { obj, pos: 0 });
+        }
+        Ok(target)
+    }
+
+    /// See [`Fs::set_permissions`], which checks the bits.
+    fn set_permissions(&mut self, obj: u64, permissions: u16) -> Result<(), FsError> {
+        let mut ino = self.stat(obj)?;
+        if ino.kind == ObjKind::Symlink {
+            return Err(FsError::WrongType { obj });
+        }
+        ino.permissions = Some(permissions);
+        ino.ctime_ns = self.now_ns;
+        self.put_inode(obj, &ino)
+    }
+
+    /// See [`Fs::set_mtime`].
+    fn set_mtime(&mut self, obj: u64, mtime_ns: u64) -> Result<(), FsError> {
+        let mut ino = self.stat(obj)?;
+        ino.mtime_ns = mtime_ns;
+        ino.ctime_ns = self.now_ns;
+        self.put_inode(obj, &ino)
+    }
+
+    /// Gives a file or a symbolic link one more name (a hard link). Not for directories.
     fn link(&mut self, dir: u64, name: &[u8], file: u64) -> Result<(), FsError> {
         let mut ino = self.stat(file)?;
         if ino.kind == ObjKind::Dir {
@@ -2162,7 +2311,7 @@ impl<D: BlockDevice> View<'_, D> {
             DirEntry {
                 name: name.to_vec(),
                 obj: file,
-                kind: ObjKind::File,
+                kind: ino.kind,
             },
         )?;
         self.touch_dir(dir)
@@ -2280,8 +2429,12 @@ impl<D: BlockDevice> View<'_, D> {
                 return Ok(());
             }
             match (src.kind, v.kind) {
-                (ObjKind::Dir, ObjKind::File) => return Err(FsError::NotADirectory { obj: v.obj }),
-                (ObjKind::File, ObjKind::Dir) => return Err(FsError::IsADirectory { obj: v.obj }),
+                (ObjKind::Dir, ObjKind::File | ObjKind::Symlink) => {
+                    return Err(FsError::NotADirectory { obj: v.obj });
+                }
+                (ObjKind::File | ObjKind::Symlink, ObjKind::Dir) => {
+                    return Err(FsError::IsADirectory { obj: v.obj });
+                }
                 (ObjKind::Dir, ObjKind::Dir) if !self.is_empty_dir(v.obj)? => {
                     return Err(FsError::NotEmpty { obj: v.obj });
                 }
@@ -2303,7 +2456,7 @@ impl<D: BlockDevice> View<'_, D> {
         if let Some(v) = victim {
             self.take_entry(to_dir, to)?;
             match v.kind {
-                ObjKind::File => self.drop_link(v.obj)?,
+                ObjKind::File | ObjKind::Symlink => self.drop_link(v.obj)?,
                 ObjKind::Dir => self.destroy(v.obj)?,
             }
         }

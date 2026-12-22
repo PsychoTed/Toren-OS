@@ -26,8 +26,9 @@ meaning without older code misunderstanding it.
 * **Canonical encoding:** every accepted structure re-encodes to the exact same bytes (tested with
 randomized inputs). There are thus never two different byte sequences for the same value.
 * **Version rule during development:** major version 0 promises no compatibility. Every change of
-the format increments the minor version, and the code reads only its exact own version. From v1 the
-feature flags below apply instead.
+the format increments the minor version, and the code reads only its exact own version. The exception is
+an addition that a feature bit announces: the version stays, so existing disks keep working. From v1
+the feature flags below apply to every change.
 * **Checksums:** the label and the superblock use full SHA-384 (RustCrypto `sha2`); block pointers use
 BLAKE3 (since v0.11; SHA-384 pointers stay readable): all 256 bits for an unencrypted block, the first
 128 for an encrypted one, whose `tag` field holds the AEAD tag. Checksums protect against
@@ -414,15 +415,24 @@ has its own numbers.
 |Position|Size|Field|Rule|
 |-|-|-|-|
 |0|1|`version`|1|
-|1|1|`type`|1 = file, 2 = directory|
+|1|1|`type`|1 = file, 2 = directory, 3 = symbolic link (needs `INCOMPAT\_FILE\_ATTRS`)|
 |2|1|`chunk\_log2`|Chunk size, 12–17 (4 KiB–128 KiB)|
-|3|1|`flags`|0|
+|3|1|`flags`|Bit 0: `permissions` is set (needs `INCOMPAT\_FILE\_ATTRS`). The other bits are 0|
 |4|4|`nlink`|Number of directory links|
 |8|8|`size`|Size in bytes, at most 2^62|
 |16|8|`mtime`|Last modification of contents (ns)|
 |24|8|`ctime`|Last modification of inode (ns)|
 |32|8|`btime`|When the object was created (ns)|
-|40|24|reserved|0|
+|40|2|`permissions`|Linux permission bits, at most `0o7777`. 0 when flag bit 0 is not set, which it never is on a symbolic link|
+|42|22|reserved|0|
+
+**Permissions** are stored for programs that expect them (Linux programs, "may be run" above all). TFS
+applies none of them: what a program may reach is decided by its capabilities.
+
+**Symbolic links:** the content of the object is the link's target, 1 to 4,095 bytes without NUL, in the
+one chunk at position 0 (in the leaf up to 1,024 bytes). `size` is the target's length, and a stored target of another length or
+with a NUL returns `InvalidChunk`. TFS never follows a link: a path through one returns `NotADirectory`.
+Whoever wants to follow it reads the target and decides what it may lead to.
 
 **Chunks:** the file's contents are split into chunks of `2^chunk\_log2` bytes, and `pos` is the chunk's
 first byte (a multiple of the chunk size). A chunk is stored without trailing zeroes and must
@@ -460,7 +470,7 @@ entries, sorted strictly ascending by name (bytewise, without duplicates), with 
 |1|`name\_len`|1–255|
 |`name\_len`|`name`|Follows the name rules and has the bucket's hash|
 |8|`obj`|LE, at least 2|
-|1|`type`|1 = file, 2 = directory; same as the object's inode|
+|1|`type`|1 = file, 2 = directory, 3 = symbolic link; same as the object's inode|
 
 A bucket is never empty (it is removed with its last entry) and fits in a leaf value (1,024 bytes):
 at least three names of 255 bytes. A name that does not fit in its bucket is rejected (`BucketFull`); with a 64-bit
@@ -511,9 +521,10 @@ Defined bits:
 |Class|Bit|Name|Meaning|
 |-|-|-|-|
 |`incompat`|0|`INCOMPAT\_ENCRYPTION`|Every block of the transaction is encrypted (format v0.10, "Encryption" below)|
+|`incompat`|1|`INCOMPAT\_FILE\_ATTRS`|Some inode is a symbolic link or has permission bits. The first transaction that writes one sets the bit, so a pool that never had one still mounts in older code|
 
-A pool gets its features in its first transaction (`Pool::create\_with`) and keeps them in every
-later one. Compression and new pointer types are added as bits when built.
+A pool gets `INCOMPAT\_ENCRYPTION` in its first transaction (`Pool::create\_with`) or never. A bit that a
+transaction sets stays in every later one, also when nothing uses it any more: a snapshot can. Compression and new pointer types are added as bits when built.
 
 ## Block pointer
 
@@ -696,6 +707,4 @@ the microkernel's design run in user mode, where SIMD exists, so this applies on
 |0.12|Volumes with encryption off: in an encrypted pool, a subtree root held by an encrypted leaf may be unencrypted; every other child follows its parent's encryption (crypto step 2)|
 |0.14|Volume record `flags`: system volume and encryption off; a volume gets its own key generation in pools with key slots (crypto step 4)|
 |0.13|Key area in the key slot regions: 8 slots wrapping a random master key (recovery key, key file, Argon2id password), a key table of generations sealed under the master key; a pool with a key area is encrypted (crypto step 3)|
-
-
-
+|0.14 with `INCOMPAT\_FILE\_ATTRS`|Symbolic links (inode type 3) and permission bits (inode flag 0, bytes 40–41). The minor version stays: a disk without the feature is unchanged and works in both directions|

@@ -35,6 +35,9 @@ enum Op {
     Mkdir(u8, Name),
     Create(u8, Name),
     Link(u8, Name, u8),
+    /// Any target, also invalid ones, and a link longer than a leaf value.
+    Symlink(u8, Name, Vec<u8>, bool),
+    Permissions(u8, u16),
     Unlink(u8, Name),
     Rmdir(u8, Name),
     Rename(u8, Name, u8, Name),
@@ -103,6 +106,11 @@ fn walk(fs: &mut Fs<MemDevice>) -> Snap {
                     stack.push((p.clone(), e.obj));
                 }
                 ObjKind::File => *links.entry(e.obj).or_default() += 1,
+                ObjKind::Symlink => {
+                    *links.entry(e.obj).or_default() += 1;
+                    let target = fs.read_link(V, e.obj).expect("read_link");
+                    assert_eq!(target.len() as u64, ino.size);
+                }
             }
             snap.insert(p, (e.obj, e.kind == ObjKind::Dir, ino.nlink, ino.size));
         }
@@ -136,6 +144,18 @@ fuzz_target!(|input: Input| {
                     continue;
                 }
                 fs.link(V, pick(&dirs, *d), &n.bytes(), pick(&files, *f))
+            }
+            Op::Symlink(d, n, target, long) => {
+                let mut target = target.clone();
+                if *long {
+                    target.resize(3000, b'x');
+                }
+                fs.symlink(V, pick(&dirs, *d), &n.bytes(), &target)
+                    .map(|_| ())
+            }
+            Op::Permissions(o, bits) => {
+                let all: Vec<u64> = dirs.iter().chain(&files).copied().collect();
+                fs.set_permissions(V, pick(&all, *o), *bits)
             }
             Op::Unlink(d, n) => fs.unlink(V, pick(&dirs, *d), &n.bytes()),
             Op::Rmdir(d, n) => fs.rmdir(V, pick(&dirs, *d), &n.bytes()),

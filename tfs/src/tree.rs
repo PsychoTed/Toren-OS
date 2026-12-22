@@ -2486,6 +2486,12 @@ impl<D: BlockDevice> Tree<D> {
         r
     }
 
+    /// The pending transaction is the first that uses the `incompat` features in `bits`. Every
+    /// transaction from it on has them, unless [`discard`](Self::discard) drops it.
+    pub(crate) fn require_features(&mut self, bits: u64) {
+        self.pool.require(bits);
+    }
+
     /// Drops every change since the last commit and continues from it, in memory, without a
     /// mount: also after a failed [`commit`](Self::commit), as long as the failure came before
     /// the superblock writes (a full pool, a node write error, a failing entropy source). The

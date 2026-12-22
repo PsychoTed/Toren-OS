@@ -27,7 +27,8 @@ mod gpt;
 #[cfg(target_os = "none")]
 mod target {
     use crate::protocol::{
-        self, ENTRY_HEADER, FAILURE, KIND_DIR, LIST, MKDIR, READ, REMOVE, RENAME, WRITE, error_text,
+        self, ENTRY_HEADER, FAILURE, KIND_DIR, KIND_LINK, LIST, MKDIR, READ, REMOVE, RENAME, WRITE,
+        error_text,
     };
     use core::fmt::Write;
     use libtoren::{
@@ -726,6 +727,7 @@ mod target {
                 let n = reply.get(at + ENTRY_HEADER..end).ok_or(Fail::Ipc)?;
                 let size = u64::from_le_bytes(head[2..10].try_into().map_err(|_| Fail::Ipc)?);
                 let dir = head[0] == KIND_DIR;
+                let link = head[0] == KIND_LINK;
                 if json {
                     let _ = out.write_str(if seen > 0 {
                         ",{\"name\":\""
@@ -736,12 +738,22 @@ mod target {
                     let _ = write!(
                         out,
                         "\",\"kind\":\"{}\",\"size\":{size}}}",
-                        if dir { "dir" } else { "file" }
+                        if dir {
+                            "dir"
+                        } else if link {
+                            "link"
+                        } else {
+                            "file"
+                        }
                     );
                 } else if dir {
                     let _ = out.write_str("   <DIR>  ");
                     name(out, n, false);
                     let _ = out.write_str("/\n");
+                } else if link {
+                    let _ = out.write_str("  <LINK>  ");
+                    name(out, n, false);
+                    let _ = out.write_str("\n");
                 } else {
                     let _ = write!(out, "{size:>8}  ");
                     name(out, n, false);

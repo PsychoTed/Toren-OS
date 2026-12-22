@@ -106,13 +106,10 @@ sees only that tree; `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom`, `/
 `/proc/self/exe` are answered by the library, and so are open files by number (`/dev/stdin`,
 `/dev/fd/3`, `/proc/self/fd/3`).
 
-A host over TFS has inodes, several names per file, atomic rename and changed times to build on. TFS
-misses three things that Linux programs store:
-
-* **Symbolic links.** Shared libraries and most installed Linux software use them.
-* **Permission bits**, at least "may be run". Owners are not needed: everything belongs to the program's
-  one user, and giving a file away is refused.
-* **Setting the changed time**, which `cp -p`, `tar` and `make` do.
+TFS stores what a host over it needs: inodes, several names per file, atomic rename, changed times that
+can be set (`cp -p`, `tar` and `make` do that), symbolic links and permission bits. Owners are not
+needed: everything belongs to the program's one user, and giving a file away is refused. The host itself
+is not written yet, so a program's files on Toren are gone when it ends.
 
 Known differences from Linux, accepted for now: access times are not kept (like `noatime`), a shared
 writable mapping of a file is refused with `ENODEV`, and a private mapping is a copy made at `mmap`.
@@ -266,7 +263,5 @@ emulator.
 * ~~Should the Linux layer reside in a dedicated service or as a library in each program?~~ Answered in
 ADR-0017: runtime in the process on the hot path, shared services for shared state.
 * ~~Which Linux ABI version are we targeting (kernel version that `uname` reports)?~~ 5.15, see ADR-0042.
-* Which directories a Linux program sees, and whether TFS itself stores symbolic links and permission
-  bits or the Linux layer keeps them beside the files. Decided when the first Linux program runs on
-  Toren.
+* Which directories a Linux program sees.
 

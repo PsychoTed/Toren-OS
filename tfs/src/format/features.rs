@@ -18,8 +18,11 @@ pub const KNOWN_RO_COMPAT: u64 = 0;
 /// Incompat feature: the pool's blocks are encrypted (format v0.10). Code that does not know
 /// it must not mount the pool; code that does needs the keys.
 pub const INCOMPAT_ENCRYPTION: u64 = 1 << 0;
+/// Incompat feature: some inode is a symbolic link or has permission bits. Set by
+/// the first transaction that writes one, so a pool without them still mounts in older code.
+pub const INCOMPAT_FILE_ATTRS: u64 = 1 << 1;
 /// Kända incompat-funktioner i den här versionen av koden.
-pub const KNOWN_INCOMPAT: u64 = INCOMPAT_ENCRYPTION;
+pub const KNOWN_INCOMPAT: u64 = INCOMPAT_ENCRYPTION | INCOMPAT_FILE_ATTRS;
 
 /// Funktionsflaggorna i ett överblock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

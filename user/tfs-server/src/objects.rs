@@ -18,8 +18,9 @@ use super::{Code, Service, code};
 use crate::access::{self, Access, PROTECTED_ROOTS};
 use crate::protocol::{
     ERR_BUSY, ERR_DENIED, ERR_GRANTS_FULL, ERR_INTERNAL, ERR_INVALID_NAME, ERR_IS_A_DIRECTORY,
-    ERR_MALFORMED, ERR_NOT_A_DIRECTORY, ERR_NOT_FOUND, ERR_REPLACE_STATE, ERR_REVOKED,
-    ERR_TOO_LARGE, KIND_DIR, KIND_FILE, LIST, MAX_REPLACE, READ, RIGHT_READ, RIGHT_WRITE, WRITE,
+    ERR_IS_A_LINK, ERR_MALFORMED, ERR_NOT_A_DIRECTORY, ERR_NOT_FOUND, ERR_REPLACE_STATE,
+    ERR_REVOKED, ERR_TOO_LARGE, KIND_DIR, KIND_FILE, KIND_LINK, LIST, MAX_REPLACE, READ,
+    RIGHT_READ, RIGHT_WRITE, WRITE,
 };
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -156,6 +157,7 @@ fn kind_byte(kind: ObjKind) -> u8 {
     match kind {
         ObjKind::File => KIND_FILE,
         ObjKind::Dir => KIND_DIR,
+        ObjKind::Symlink => KIND_LINK,
     }
 }
 
@@ -230,6 +232,7 @@ impl<D: BlockDevice> Service<D> {
             (ObjKind::Dir, _) => LIST,
             (ObjKind::File, false) => READ,
             (ObjKind::File, true) => WRITE,
+            (ObjKind::Symlink, _) => return Err(ERR_IS_A_LINK),
         };
         access::check(Access::General, as_op, &[path])?;
         let (parent, name) = match super::split(path) {
@@ -265,6 +268,9 @@ impl<D: BlockDevice> Service<D> {
                 .into_iter()
                 .find(|e| e.obj == obj)
                 .ok_or(ERR_NOT_FOUND)?;
+            if entry.kind == ObjKind::Symlink {
+                return Err(ERR_IS_A_LINK);
+            }
             (entry.kind, entry.name)
         };
         // The object itself, its folder and every folder above it.
@@ -521,6 +527,9 @@ impl<D: BlockDevice> Service<D> {
             }
             at = (entry.obj, entry.kind);
             last = name;
+        }
+        if at.1 == ObjKind::Symlink {
+            return Err(ERR_IS_A_LINK);
         }
         Ok((at.0, at.1, last.to_vec()))
     }

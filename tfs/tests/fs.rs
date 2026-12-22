@@ -299,7 +299,7 @@ fn invalid_inode_and_chunk_are_errors() {
     let f = fs.create_file(V, Some(12)).unwrap();
     let good = fs.stat(V, f).unwrap().encode();
     let mut bad = Vec::new();
-    for (i, v) in [(0, 9u8), (1, 7), (2, 11), (2, 18), (3, 1), (40, 1), (63, 1)] {
+    for (i, v) in [(0, 9u8), (1, 7), (2, 11), (2, 18), (3, 2), (40, 1), (63, 1)] {
         let mut b = good;
         b[i] = v;
         bad.push(b.to_vec());
@@ -352,6 +352,7 @@ fn inode_layout_matches_spec() {
         mtime_ns: 7,
         ctime_ns: 8,
         btime_ns: 9,
+        permissions: None,
     };
     let b = ino.encode();
     assert_eq!(&b[0..4], &[1, 1, 14, 0]);

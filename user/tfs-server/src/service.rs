@@ -6,8 +6,9 @@
 use crate::access::{self, Access};
 use crate::protocol::{
     ENTRY_HEADER, ERR_EXISTS, ERR_INTERNAL, ERR_INVALID_NAME, ERR_INVALID_RENAME,
-    ERR_IS_A_DIRECTORY, ERR_MALFORMED, ERR_NO_SPACE, ERR_NOT_A_DIRECTORY, ERR_NOT_EMPTY,
-    ERR_NOT_FOUND, FAILURE, KIND_DIR, KIND_FILE, LIST, MKDIR, READ, REMOVE, RENAME, WRITE,
+    ERR_IS_A_DIRECTORY, ERR_IS_A_LINK, ERR_MALFORMED, ERR_NO_SPACE, ERR_NOT_A_DIRECTORY,
+    ERR_NOT_EMPTY, ERR_NOT_FOUND, FAILURE, KIND_DIR, KIND_FILE, KIND_LINK, LIST, MKDIR, READ,
+    REMOVE, RENAME, WRITE,
 };
 use alloc::boxed::Box;
 use alloc::vec;
@@ -521,6 +522,7 @@ impl<D: BlockDevice> Service<D> {
             let (kind, size) = match e.kind {
                 ObjKind::Dir => (KIND_DIR, 0),
                 ObjKind::File => (KIND_FILE, fs.stat(vol, e.obj).map_err(code)?.size),
+                ObjKind::Symlink => (KIND_LINK, fs.stat(vol, e.obj).map_err(code)?.size),
             };
             out[at] = kind;
             out[at + 1] = u8::try_from(e.name.len()).map_err(|_| ERR_INTERNAL)?;
@@ -541,8 +543,10 @@ impl<D: BlockDevice> Service<D> {
     fn read_obj(&mut self, offset: u64, obj: u64, out: &mut [u8]) -> Result<usize, Code> {
         let (fs, vol) = self.fs()?;
         let inode = fs.stat(vol, obj).map_err(code)?;
-        if inode.kind != ObjKind::File {
-            return Err(ERR_IS_A_DIRECTORY);
+        match inode.kind {
+            ObjKind::File => {}
+            ObjKind::Dir => return Err(ERR_IS_A_DIRECTORY),
+            ObjKind::Symlink => return Err(ERR_IS_A_LINK),
         }
         let room = out.len().checked_sub(8).ok_or(ERR_INTERNAL)?;
         let len = inode.size.saturating_sub(offset).min(room as u64) as usize;
@@ -562,6 +566,9 @@ impl<D: BlockDevice> Service<D> {
         let (fs, vol) = self.fs()?;
         let dir = fs.resolve(vol, parent).map_err(code)?;
         let entry = fs.lookup(vol, dir, name).map_err(code)?;
+        if entry.as_ref().is_some_and(|e| e.kind == ObjKind::Symlink) {
+            return Err(ERR_IS_A_LINK);
+        }
         let result = (|| {
             let obj = match entry {
                 Some(e) if e.kind == ObjKind::Dir => {
@@ -589,7 +596,7 @@ impl<D: BlockDevice> Service<D> {
             .ok_or(ERR_NOT_FOUND)?;
         let result = match entry.kind {
             ObjKind::Dir => fs.rmdir(vol, dir, name),
-            ObjKind::File => fs.unlink(vol, dir, name),
+            ObjKind::File | ObjKind::Symlink => fs.unlink(vol, dir, name),
         };
         self.finish(result)
     }
@@ -690,6 +697,35 @@ mod tests {
 
     const RECOVERY: [u8; 32] = [0x5a; 32];
     const PASSWORD: &[u8] = b"correct horse battery staple";
+
+    /// The service lists, renames and removes a symbolic link, and never goes through it.
+    #[test]
+    fn links_are_not_followed() {
+        let mut s = service();
+        assert_eq!(write(&mut s, 0, b"/target", b"text").0, WRITE);
+        let root = tfs::fs::ROOT_OBJ;
+        let (fs, vol) = s.fs().unwrap();
+        fs.symlink(vol, root, b"link", b"/target").unwrap();
+        fs.symlink(vol, root, b"up", b"/").unwrap();
+        assert_eq!(
+            call(&mut s, READ, &with_u64(0, b"/link")),
+            failure(ERR_IS_A_LINK)
+        );
+        assert_eq!(write(&mut s, 0, b"/link", b"x"), failure(ERR_IS_A_LINK));
+        assert_eq!(
+            call(&mut s, READ, &with_u64(0, b"/up/target")),
+            failure(ERR_NOT_A_DIRECTORY)
+        );
+        let rename = rename_payload(b"/link", b"/moved");
+        assert_eq!(call(&mut s, RENAME, &rename), (RENAME, Vec::new()));
+        let (_, r) = call(&mut s, LIST, &[0, 0, 0, 0, b'/']);
+        assert!(names(&r).contains(&(KIND_LINK, 7, b"moved".to_vec())));
+        assert_eq!(call(&mut s, REMOVE, b"/moved"), (REMOVE, Vec::new()));
+        assert_eq!(
+            read_all(&mut s, Access::General, b"/target"),
+            (READ, b"text".to_vec())
+        );
+    }
 
     fn sealed_disk() -> MemDevice {
         let mut d = MemDevice::new(2048);

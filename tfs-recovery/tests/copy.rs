@@ -37,6 +37,7 @@ fn whole_volume_copies_and_a_second_copy_overwrites_nothing() {
     let r = copy_out(&mut pool, vol, obj, "/", &dest, &mut |p| {
         seen.push(p.to_string())
     });
+    #[cfg(unix)]
     assert!(r.problems.is_empty(), "{:?}", r.problems);
     assert_eq!(r.files, files().len() as u64);
     assert_eq!(r.dirs, 3, "home, docs, docs/deep");
@@ -51,6 +52,13 @@ fn whole_volume_copies_and_a_second_copy_overwrites_nothing() {
             .unwrap()
             .as_secs();
         assert_eq!(secs, 1_797_597_296, "{p} keeps its time");
+    }
+
+    #[cfg(unix)]
+    {
+        assert_eq!(r.links, 1);
+        let target = std::fs::read_link(dest.join("link")).unwrap();
+        assert_eq!(target, Path::new(LINK_TARGET));
     }
 
     // Again into the same place: everything is reported, nothing touched.

@@ -188,9 +188,10 @@ fn cp(pool: &mut Pool, src: &str, dest: &Path) -> Result<(), Failure> {
         eprintln!("NOT COPIED: {path}: {why}");
     }
     eprintln!(
-        "copied {} files ({}) and {} directories to {}; {} not copied",
+        "copied {} files ({}), {} links and {} directories to {}; {} not copied",
         r.files,
         show::size(r.bytes),
+        r.links,
         r.dirs,
         target.display(),
         r.problems.len()
@@ -310,7 +311,7 @@ fn ls(pool: &mut Pool, path: &str) -> Result<(), String> {
     let p = PoolPath::parse(path);
     let (vol, obj) = tfs_recovery::resolve(pool, &p)?;
     let ino = pool.fs.stat(vol, obj).map_err(|e| format!("{path}: {e}"))?;
-    if ino.kind == ObjKind::File {
+    if ino.kind != ObjKind::Dir {
         println!("{}", line(ino.kind, ino.size, ino.mtime_ns, &p.path));
         return Ok(());
     }
@@ -332,6 +333,7 @@ fn line(kind: ObjKind, size: u64, mtime_ns: u64, name: &[u8]) -> String {
     let (k, slash) = match kind {
         ObjKind::Dir => ('d', "/"),
         ObjKind::File => ('-', ""),
+        ObjKind::Symlink => ('l', ""),
     };
     format!(
         "{k} {:>10}  {}  {}{slash}",

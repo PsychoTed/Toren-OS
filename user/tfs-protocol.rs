@@ -116,6 +116,10 @@ pub const MAX_REPLACE: u64 = 1024 * 1024;
 
 pub const KIND_FILE: u8 = 1;
 pub const KIND_DIR: u8 = 2;
+/// A symbolic link, which Linux programs make. Only `LIST`, `LIST_AT`, `REMOVE` and `RENAME` take
+/// one: the service never follows it, so a link cannot lead anybody out of a granted folder.
+/// Its size is the length of its target.
+pub const KIND_LINK: u8 = 3;
 /// Fixed bytes of one `LIST` entry before its name.
 pub const ENTRY_HEADER: usize = 10;
 
@@ -154,6 +158,8 @@ pub const ERR_REPLACE_STATE: u32 = 20;
 pub const ERR_TOO_LARGE: u32 = 21;
 /// `REPLACE_BEGIN`: other saves hold the staging memory; try again.
 pub const ERR_BUSY: u32 = 22;
+/// The path or name is a symbolic link ([`KIND_LINK`]), which this op does not take.
+pub const ERR_IS_A_LINK: u32 = 23;
 
 #[allow(dead_code)] // the server does not print errors
 pub fn error_text(code: u32) -> &'static str {
@@ -181,6 +187,7 @@ pub fn error_text(code: u32) -> &'static str {
         ERR_REPLACE_STATE => "save interrupted",
         ERR_TOO_LARGE => "file too large to save",
         ERR_BUSY => "busy, try again",
+        ERR_IS_A_LINK => "is a symbolic link",
         _ => "internal error",
     }
 }
