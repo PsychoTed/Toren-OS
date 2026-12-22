@@ -1006,7 +1006,7 @@ fn spawn_probe(spawner: u64, image: u64, len: u64) -> ! {
         (b"same name", spawn_req(spawner, &Spawn { grants: &twice, ..ok(b"x") }, 48).0, INVALID_ARGUMENT),
         (b"no elf", spawn_req(spawner, &Spawn { image: junk, len: 4096, ..ok(b"x") }, 48).0, INVALID_ARGUMENT),
         (b"too long", spawn_req(spawner, &Spawn { len: 1 << 40, ..ok(b"x") }, 48).0, INVALID_ARGUMENT),
-        (b"personality", spawn_req(spawner, &Spawn { personality: 1, ..ok(b"x") }, 48).0, NOT_SUPPORTED),
+        (b"personality", spawn_req(spawner, &Spawn { personality: 2, ..ok(b"x") }, 48).0, NOT_SUPPORTED),
         (b"flags", spawn_req(spawner, &Spawn { flags: 4, ..ok(b"x") }, 48).0, INVALID_ARGUMENT),
         (b"size", spawn_req(spawner, &ok(b"x"), 40).0, INVALID_ARGUMENT),
     ];
@@ -1043,9 +1043,10 @@ fn spawn_probe(spawner: u64, image: u64, len: u64) -> ! {
         fail(81, b"kill on close");
     }
     // Both units came back: two more children fit. `c` keeps its output
-    // for this parent (ABI 0.30); `d` prints it, so it has none to read.
+    // for this parent (ABI 0.30); `d` prints it, so it has none to read. `d`
+    // has the Linux personality, which changes nothing until it asks (ABI 0.46).
     let (s1, c) = spawn_req(spawner, &Spawn { flags: CAPTURE_OUTPUT, ..ok(b"captured") }, 48);
-    let (s2, d) = spawn_req(spawner, &ok(b"hello"), 48);
+    let (s2, d) = spawn_req(spawner, &Spawn { personality: 1, ..ok(b"hello") }, 48);
     if s1 != 0 || s2 != 0 || reap(c, n) != EXITED_0 || reap(d, n) != EXITED_0 {
         fail(82, b"budget returned");
     }

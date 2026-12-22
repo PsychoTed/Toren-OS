@@ -344,9 +344,7 @@ fn spawn(p: &Process, spawner: u64, request: u64, request_len: u64) -> Result<u3
     if spawn_flags & !SPAWN_FLAGS != 0 {
         return Err(INVALID_ARGUMENT);
     }
-    if personality != 0 {
-        return Err(NOT_SUPPORTED);
-    }
+    let personality = Personality::from_raw(personality).map_err(|_| NOT_SUPPORTED)?;
 
     // Arguments: UTF-8, at most a page (the startup block checks the rest).
     if args_len > PAGE_SIZE {
@@ -440,7 +438,7 @@ fn spawn(p: &Process, spawner: u64, request: u64, request_len: u64) -> Result<u3
         let out = unsafe { core::slice::from_raw_parts_mut(dst, n) };
         read_object(&image, off, out);
     };
-    let child = match process::spawn_filled(CHILD_NAME, Personality::Native, &segments, entry, None, &init, Some(&fill)) {
+    let child = match process::spawn_filled(CHILD_NAME, personality, &segments, entry, None, &init, Some(&fill)) {
         Ok(c) => c,
         Err(e) => {
             // No thread ran, so the record was never ended.

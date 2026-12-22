@@ -40,8 +40,11 @@ def wait_text(toren, mark, text, timeout=60):
 
 def main(iso):
     with Toren(iso) as toren:
-        toren.shell("mkdir /user")
-        toren.shell("settings set theme.corner_radius 13")
+        # One line at a time: the serial port keeps only 64 typed bytes for a shell that is busy.
+        for line in ("mkdir /user", "settings set theme.corner_radius 13"):
+            mark = len(toren.transcript)
+            toren.shell(line)
+            wait_text(toren, mark, b"toren:/>")
         toren.launch("settings")
         toren.wait_for("Button", "Export to a file...")
 

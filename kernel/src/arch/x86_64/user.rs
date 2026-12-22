@@ -17,6 +17,12 @@
 //! utanför användarhalvan: processen avslutas i stället
 //! (`process::ExitStatus::BadReturnAddress`). RFLAGS rensas från IOPL, NT,
 //! RF och VM, och IF slås alltid på.
+//!
+//! **The other exit.** A process with the Linux personality can have its
+//! program's syscalls continue at an entry of its own (`process::redirect`).
+//! Those leave through the `iretq` of the interrupt stubs, because the entry
+//! needs the program's `rcx` and `r11`. The frame has the kernel's own CS and
+//! SS values, an entry checked to be in the user half, and cleaned flags.
 
 #![deny(clippy::arithmetic_side_effects)] // DOS-229
 
@@ -76,6 +82,8 @@ global_asm!(
     // rsp är 16-justerad vid `call`.
     "mov rdi, rsp",
     "call {handler}",
+    "test al, al",
+    "jnz 6f",
     // Avbrotten är avstängda igen (handler). Alla användarens register
     // tillbaka, utom rcx och r11 som `sysret` använder.
     "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
@@ -91,6 +99,19 @@ global_asm!(
     "verw word ptr [rip + {verw_selector}]",
     "5: swapgs",
     "sysretq",
+    // Redirected (`process::redirect`): to the program's own entry, with every
+    // register as it was, also rcx and r11, which `sysret` would use up. The
+    // frame's rip and rflags are the handler's; `iretq` takes them from the stack.
+    "6:",
+    "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
+    "pop rbp", "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rbx", "pop rax",
+    "add rsp, 16",
+    "cmp byte ptr gs:[{clear_buffers}], 0",
+    "je 7f",
+    "verw word ptr [rip + {verw_selector}]",
+    "7: swapgs",
+    // The `iretq` that `bad_user_iret` knows.
+    "jmp toren_irq_return_iret",
     "",
     // Första hoppet till användarläge. rdi = ingång, rsi = stack, rdx =
     // argument (blir rdi i programmet), rcx = SS (always USER_DS outside the
@@ -273,7 +294,18 @@ pub fn set_kernel_stack(top: u64) {
     super::gdt::set_kernel_stack(cpu, top);
 }
 
-extern "C" fn syscall_handler(f: &mut Frame) {
+/// Returns whether the call was redirected: the exit is then `iretq` with the
+/// registers unchanged.
+extern "C" fn syscall_handler(f: &mut Frame) -> bool {
+    // Before interrupts are on: the answer is this CPU's, for this thread.
+    // Nothing else happens in the kernel. A killed process ends at the next
+    // interrupt or call, as while it computes.
+    if let Some(entry) = crate::process::redirect(f.rip) {
+        // `redirect_syscalls` checked that `entry` is in the user half.
+        f.rip = entry;
+        f.rflags = (f.rflags & !(USER_FORBIDDEN | SYSCALL_MASK)) | RFLAGS_IF | 0x2;
+        return true;
+    }
     // Avbrott på under själva anropet: det kan ta tid och får schemaläggas.
     super::context::enable_interrupts();
     // Har en annan tråd avslutat processen slutar den här också.
@@ -290,6 +322,7 @@ extern "C" fn syscall_handler(f: &mut Frame) {
     // SAFETY: stänger bara av avbrotten fram till `sysret`.
     unsafe { core::arch::asm!("cli", options(nomem, nostack)) };
     f.rflags = (f.rflags & !USER_FORBIDDEN) | RFLAGS_IF | 0x2;
+    false
 }
 
 /// Avbrott som kommit medan en kärna körde i användarläge (alla kärnor).

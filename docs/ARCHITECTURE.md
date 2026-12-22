@@ -200,11 +200,14 @@ empty)**, user data (0x20), user code 64-bit (0x28), TSS (0x30). The order is fi
 `syscall`/`sysret`: the `sysret` base in STAR is 0x18, so 64-bit code sits at base + 16 and data at
 base + 8, and a future 32-bit path (base + 0) needs no move (ADR-0017 requirement 6). The slot is an
 empty entry: a selector there raises #GP (self-test `user\_faults`, case `user-cs32`).
-* **Personality per process** (ADR-0017 requirement 1): `process::Personality`, Native = 0 and Linux = 1
-(reserved), set in `process::spawn` and never changed. The scheduler writes the running thread's
-personality into a per-CPU table before every switch to a user thread, and the syscall path reads it
-without a lock. Anything but Native gets `NOT\_SUPPORTED` on every call in 0.4 (no Linux table yet); an
-unknown number creates no process (`SpawnError::NotSupported`).
+* **Personality per process** (ADR-0017 requirement 1): `process::Personality`, Native = 0 and Linux = 1,
+set in `process::spawn` and never changed. The kernel has no Linux calls. A process with the Linux
+personality registers an entry and the range of its own runtime code once (`syscall_redirect`, ABI 0.46),
+and every `syscall` from outside that range then continues at the entry in user mode, with `iretq` instead
+of `sysret` because `rcx` and `r11` must survive. The scheduler writes the running process's redirection
+into a per-CPU table before every switch to a user thread, and the syscall path reads it without a lock and
+before interrupts are on. Registering needs a process with one thread, so no other CPU can have an old
+copy. An unknown personality creates no process (`SpawnError::NotSupported`).
 * **Per-core TSS:** `rsp0` = the running thread's kernel stack, set by the scheduler before every
 thread switch (same value in per-CPU data for `syscall`). IST 1 double fault, IST 2 NMI, IST 3
 machine check (DOS-025). No I/O bitmap.

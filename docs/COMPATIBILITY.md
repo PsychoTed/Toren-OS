@@ -208,10 +208,11 @@ None of these is only for Linux; [API.md](API.md) lists most of them for native 
    eagerly per thread because of CVE-2018-3665. AVX is off, and `cpuid` says so through `OSXSAVE`.
    A new Toren thread starts with initial registers, while a Linux `clone` or `fork` child inherits its
    parent's: the library has to copy them itself (`fxsave64` in the parent, `fxrstor64` in the child).
-2. **User-space ASLR** ([#637](https://github.com/PsychoTed/Toren-OS/issues/637)), then a **second image**
-   in one process, with personality 1. The range below 4 GiB stays free for fixed-address programs.
+2. **User-space ASLR** ([#637](https://github.com/PsychoTed/Toren-OS/issues/637)): *done (ABI 0.43)*. The
+   range below 4 GiB stays free for fixed-address programs. A second image in one process is not needed: a
+   launcher can put the runtime and the program's code into one file (ADR-0042).
 3. **System calls of a Linux process delivered to its runtime** (ADR-0017 requirement 2, only this
-   part of it), and the return from there with all registers checked.
+   part of it): *done (ABI 0.46, `syscall_redirect`)*. The way back needs no kernel call.
 4. **`mem_protect`**: change mapped pages between no access, read and write. Today memory can only be
    mapped and unmapped. Later `mem_reserve` (ADR-0039) for programs that reserve much more than they use.
 5. **Faults delivered to the runtime** (the rest of requirement 2), which signals such as `SIGSEGV`
