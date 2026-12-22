@@ -337,7 +337,9 @@ mod tests {
         for random in [0, 1, u64::MAX, 0x0123_4567_89ab_cdef] {
             let mut page = [0; PAGE as usize];
             let b = bundle(&runtime(), &program, [random; 2], &mut page).unwrap();
-            assert!(PROGRAM_REGION.contains(&b.program_base) && b.program_base % PAGE == 0);
+            assert!(
+                PROGRAM_REGION.contains(&b.program_base) && b.program_base.is_multiple_of(PAGE)
+            );
             let parts = parts(&page);
             for part in &parts[..3] {
                 assert!(RUNTIME_REGION.contains(&part.2) && part.2 + part.4 <= RUNTIME_REGION.end);
