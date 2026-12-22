@@ -120,6 +120,23 @@ pub const COPY_BELOW: u32 = 31;
 /// Needs `RIGHT_WRITE`: path of a new folder. Reply: empty.
 pub const MKDIR_BELOW: u32 = 32;
 
+/// Ops 33-36: the user's trash can (ADR-0045 section 9). Object ops that need `RIGHT_WRITE`, and only
+/// on the home folder itself (`ERR_DENIED`). An entry has a number, which is used once.
+///
+/// Path of a file, a link or a folder. Moves it to the trash in one transaction, with everything in
+/// it. `ERR_INVALID_NAME` if the path is too long for `TRASH_LIST`. Reply: empty.
+pub const TRASH_BELOW: u32 = 33;
+/// `u32 start`. Reply: `u32 total`, then entries from `start` while they fit: `u64` number,
+/// `u8 kind`, `u64 size` (0 for a folder), `u64 removed` (ns), `u16 from_len`, the path it had. The
+/// path is empty if it is lost.
+pub const TRASH_LIST: u32 = 34;
+/// `u64` number, path. Moves the entry out of the trash to that path in one transaction. Never
+/// replaces anything (`ERR_EXISTS`). Reply: empty.
+pub const TRASH_RESTORE: u32 = 35;
+/// `u64` number. Removes some of the entry for good, at most a few dozen files and folders. Reply:
+/// `u8`, 1 when all of it is gone, 0 to call again.
+pub const TRASH_PURGE: u32 = 36;
+
 /// Tree ops, through a capability from `TREE`: files as Linux programs use them. They name objects
 /// by number (`node`), which only works for those that the client found from the folder down, and
 /// has not forgotten: the server keeps the last few thousand and those that are held. A symbolic
@@ -212,6 +229,8 @@ pub const KIND_DIR: u8 = 2;
 pub const KIND_LINK: u8 = 3;
 /// Fixed bytes of one `LIST` entry before its name.
 pub const ENTRY_HEADER: usize = 10;
+/// Fixed bytes of one `TRASH_LIST` entry before its path.
+pub const TRASH_ENTRY_HEADER: usize = 27;
 /// Fixed bytes of one `LIST_BELOW` entry before its name.
 pub const TIMED_ENTRY_HEADER: usize = 18;
 

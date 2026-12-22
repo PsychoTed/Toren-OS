@@ -23,7 +23,7 @@ use protocol::{
     COPY_BELOW, CREATE, FAILURE, GRANT, GRANT_OBJECT, KIND_DIR, KIND_FILE, KIND_LINK, LIST,
     LIST_AT, LIST_BELOW, MKDIR, MKDIR_BELOW, OPEN, READ_AT, REMOVE, REMOVE_BELOW, RENAME,
     RENAME_BELOW, REPLACE_BEGIN, REPLACE_CHUNK, REPLACE_COMMIT, REVOKE, REVOKE_APP, RIGHT_READ,
-    RIGHT_WRITE, STAT, WRITE,
+    RIGHT_WRITE, STAT, TRASH_BELOW, TRASH_LIST, TRASH_PURGE, TRASH_RESTORE, WRITE,
 };
 
 pub use protocol::MAX_REPLACE;
@@ -189,6 +189,19 @@ pub struct Entry<'a> {
     /// Last change, ns (TFS's clock). Only [`FileHandle::list_below`] gives it; else 0.
     pub modified_ns: u64,
     pub name: &'a [u8],
+}
+
+/// One entry of the user's trash can ([`FileHandle::list_trash`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Trashed<'a> {
+    /// Its number, used once.
+    pub id: u64,
+    pub kind: Kind,
+    pub size: u64,
+    /// When it was removed, ns (TFS's clock).
+    pub removed_ns: u64,
+    /// The path it had below the home; empty if that is lost.
+    pub from: &'a [u8],
 }
 
 /// A capability for one file or folder. Dropping it closes the capability.
@@ -413,6 +426,42 @@ impl FileHandle {
         let reply = self.below(&mut buf, COPY_BELOW, &parts)?;
         let p = reply.payload(&buf);
         Ok((u64_at(p, 0)?, u64_at(p, 8)?))
+    }
+
+    /// Move the file, link or folder `relative`, with everything in it, to the user's trash can.
+    /// This and the calls below work on the home folder alone (ADR-0045 section 9).
+    pub fn trash(&self, relative: &[u8]) -> Result<(), FileError> {
+        self.below(&mut [0; MAX_MESSAGE], TRASH_BELOW, &[relative])
+            .map(drop)
+    }
+
+    /// The entries of the trash can from number `start` in the list, as [`FileHandle::list`]: how
+    /// many there are in all, and how many this call gave.
+    pub fn list_trash(
+        &self,
+        start: u32,
+        f: impl FnMut(Trashed<'_>),
+    ) -> Result<(u32, u32), FileError> {
+        let mut buf = [0; MAX_MESSAGE];
+        let reply = self.below(&mut buf, TRASH_LIST, &[&start.to_le_bytes()])?;
+        trashed(reply.payload(&buf), f)
+    }
+
+    /// Take the entry `id` out of the trash can, to the path `to`. Never replaces anything.
+    pub fn restore(&self, id: u64, to: &[u8]) -> Result<(), FileError> {
+        let parts: [&[u8]; 2] = [&id.to_le_bytes(), to];
+        self.below(&mut [0; MAX_MESSAGE], TRASH_RESTORE, &parts)
+            .map(drop)
+    }
+
+    /// Remove some of the entry `id` for good. True when all of it is gone; else call again.
+    pub fn purge(&self, id: u64) -> Result<bool, FileError> {
+        let mut buf = [0; MAX_MESSAGE];
+        let reply = self.below(&mut buf, TRASH_PURGE, &[&id.to_le_bytes()])?;
+        match reply.payload(&buf) {
+            [done] => Ok(*done != 0),
+            _ => Err(FileError::Transport),
+        }
     }
 
     /// [`call`] with paths, which may be longer than a message.
@@ -684,6 +733,29 @@ fn entries(p: &[u8], timed: bool, mut f: impl FnMut(Entry<'_>)) -> Result<(u32, 
         at = end;
     }
     Ok((total, given))
+}
+
+/// The payload of a `TRASH_LIST` reply.
+fn trashed(p: &[u8], mut f: impl FnMut(Trashed<'_>)) -> Result<(u32, u32), FileError> {
+    let (total, mut rest) = p.split_first_chunk().ok_or(FileError::Transport)?;
+    let mut given = 0;
+    while !rest.is_empty() {
+        let (head, after) = rest
+            .split_at_checked(protocol::TRASH_ENTRY_HEADER)
+            .ok_or(FileError::Transport)?;
+        let len = u16::from_le_bytes([head[25], head[26]]) as usize;
+        let (from, after) = after.split_at_checked(len).ok_or(FileError::Transport)?;
+        f(Trashed {
+            id: u64_at(head, 0)?,
+            kind: Kind::from_byte(head[8])?,
+            size: u64_at(head, 9)?,
+            removed_ns: u64_at(head, 17)?,
+            from,
+        });
+        given += 1;
+        rest = after;
+    }
+    Ok((u32::from_le_bytes(*total), given))
 }
 
 fn u64_at(b: &[u8], at: usize) -> Result<u64, FileError> {

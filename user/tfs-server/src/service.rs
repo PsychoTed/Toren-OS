@@ -22,6 +22,8 @@ use tfs::tree::TreeError;
 
 #[path = "objects.rs"]
 pub mod objects;
+#[path = "trash.rs"]
+mod trash;
 #[path = "trees.rs"]
 pub mod trees;
 #[cfg(test)]
@@ -753,7 +755,6 @@ impl<D: BlockDevice> Service<D> {
 }
 
 /// The largest reply payload a request can get.
-#[cfg(test)]
 pub const MAX_REPLY: usize = libtoren::wire::MAX_MESSAGE - libtoren::wire::HEADER_SIZE;
 
 #[cfg(test)]

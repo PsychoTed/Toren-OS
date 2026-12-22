@@ -2,7 +2,7 @@
 //! The app: which folder is open, what is selected, and what happens on each
 //! message. `view.rs` draws it.
 
-use crate::format::{self, Column};
+use crate::format::{self, Column, Thrown, leaf, parent};
 use crate::icons::Icon;
 use crate::ids;
 use crate::work::{Work, inside, join};
@@ -15,50 +15,63 @@ use toren_gui::app::{
     Named, PickError, Task, Text, Timer, WindowSpec, every,
 };
 
+/// What a place in the sidebar shows, and what the window shows now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shown {
+    /// In a place: this folder below the home. In the window: the open
+    /// folder, whatever it is.
+    Folder(&'static [u8]),
+    Trash,
+    /// There is nothing there yet.
+    Network,
+}
+
+/// The window shows a folder ([`Files::folder`]).
+pub const FOLDER: Shown = Shown::Folder(b"");
+
 /// A place in the sidebar.
 pub struct Place {
     /// Its name in the Apps menu ([`Home::place`]).
     pub id: &'static str,
     pub label: MsgId,
     pub icon: Icon,
-    /// The folder below the home. `None`: there is nothing there yet.
-    pub folder: Option<&'static [u8]>,
+    pub shows: Shown,
 }
 
-const fn place(id: &'static str, label: MsgId, icon: Icon, folder: Option<&'static [u8]>) -> Place {
+const fn place(id: &'static str, label: MsgId, icon: Icon, shows: Shown) -> Place {
     Place {
         id,
         label,
         icon,
-        folder,
+        shows,
     }
+}
+
+const fn folder(id: &'static str, label: MsgId, icon: Icon, folder: &'static [u8]) -> Place {
+    place(id, label, icon, Shown::Folder(folder))
 }
 
 /// The sidebar. The folders' names on the disk are the same in every language
 /// (ADR-0038). Network waits for the network stack.
-pub const PLACES: [Place; 7] = [
-    place("home", ids::PLACE_HOME, Icon::Home, Some(b"")),
-    place(
+pub const PLACES: [Place; 8] = [
+    folder("home", ids::PLACE_HOME, Icon::Home, b""),
+    folder(
         "documents",
         ids::PLACE_DOCUMENTS,
         Icon::Documents,
-        Some(b"Documents"),
+        b"Documents",
     ),
-    place(
-        "pictures",
-        ids::PLACE_PICTURES,
-        Icon::Pictures,
-        Some(b"Pictures"),
-    ),
-    place(
+    folder("pictures", ids::PLACE_PICTURES, Icon::Pictures, b"Pictures"),
+    folder(
         "downloads",
         ids::PLACE_DOWNLOADS,
         Icon::Downloads,
-        Some(b"Downloads"),
+        b"Downloads",
     ),
-    place("music", ids::PLACE_MUSIC, Icon::Music, Some(b"Music")),
-    place("videos", ids::PLACE_VIDEOS, Icon::Videos, Some(b"Videos")),
-    place("network", ids::PLACE_NETWORK, Icon::Network, None),
+    folder("music", ids::PLACE_MUSIC, Icon::Music, b"Music"),
+    folder("videos", ids::PLACE_VIDEOS, Icon::Videos, b"Videos"),
+    place("trash", ids::PLACE_TRASH, Icon::Trash, Shown::Trash),
+    place("network", ids::PLACE_NETWORK, Icon::Network, Shown::Network),
 ];
 
 /// The longest name TFS stores, in bytes.
@@ -91,7 +104,14 @@ pub enum Msg {
     Rename,
     Type(char),
     Erase,
+    /// To the trash; in the trash: for good.
     Remove,
+    /// For good, past the trash.
+    RemoveForGood,
+    /// Out of the trash, to where it was.
+    Restore,
+    /// Everything in the trash, for good.
+    Empty,
     Cut,
     Copy,
     Paste,
@@ -124,6 +144,12 @@ pub enum Ask {
         name: Vec<u8>,
         kind: EntryKind,
     },
+    /// Remove these entries of the trash for good: the one with this name, or
+    /// all of them.
+    Purge {
+        name: Option<Vec<u8>>,
+        ids: Vec<u64>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,12 +170,16 @@ pub struct Files {
     pub access: Access,
     /// The open folder below the home, empty for the home itself.
     pub folder: Vec<u8>,
-    /// Network is shown instead of the folder.
-    pub network: bool,
+    /// Not always the folder.
+    pub shown: Shown,
+    /// What is in the trash, while it is shown.
+    pub thrown: Vec<Thrown>,
     pub entries: Vec<HomeEntry>,
     pub selected: Option<usize>,
     pub column: Column,
     pub descending: bool,
+    /// The same for the trash: the last removed first.
+    pub trash_order: (Column, bool),
     pub ask: Option<Ask>,
     pub clip: Option<Clip>,
     pub job: Option<Job>,
@@ -167,11 +197,13 @@ impl Default for Files {
             home: None,
             access: Access::Waiting,
             folder: Vec::new(),
-            network: false,
+            shown: FOLDER,
+            thrown: Vec::new(),
             entries: Vec::new(),
             selected: None,
             column: Column::Name,
             descending: false,
+            trash_order: (Column::Modified, true),
             ask: None,
             clip: None,
             job: None,
@@ -196,38 +228,48 @@ fn error_text(error: FileError) -> Text {
     })
 }
 
-/// The folder a path is in.
-fn parent(path: &[u8]) -> &[u8] {
-    path.iter()
-        .rposition(|&b| b == b'/')
-        .map_or(&[], |cut| &path[..cut])
-}
-
-/// The last name of a path.
-pub fn leaf(path: &[u8]) -> &[u8] {
-    path.rsplit(|&b| b == b'/').next().unwrap_or_default()
-}
-
 impl Files {
-    pub fn writable(&self) -> bool {
-        self.home.as_ref().is_some_and(Home::writable) && !self.network
+    /// Nothing else is going on, and the user lets Files change things.
+    fn free(&self) -> bool {
+        self.home.as_ref().is_some_and(Home::writable) && self.job.is_none() && self.ask.is_none()
     }
 
-    /// Commands that change something can be used now.
+    /// Commands that change something in the folder can be used now.
     pub fn ready(&self) -> bool {
-        self.writable() && self.job.is_none() && self.ask.is_none()
+        self.free() && self.shown == FOLDER
+    }
+
+    /// Commands for the trash can be used now.
+    pub fn trash_ready(&self) -> bool {
+        self.free() && self.shown == Shown::Trash
     }
 
     pub fn chosen(&self) -> Option<&HomeEntry> {
-        self.entries.get(self.selected?).filter(|_| !self.network)
+        self.entries
+            .get(self.selected?)
+            .filter(|_| self.shown == FOLDER)
+    }
+
+    pub fn chosen_thrown(&self) -> Option<&Thrown> {
+        self.thrown
+            .get(self.selected?)
+            .filter(|_| self.shown == Shown::Trash)
     }
 
     /// The place in the sidebar that is open.
     pub fn place(&self) -> Option<usize> {
-        PLACES.iter().position(|place| match place.folder {
-            Some(folder) => !self.network && folder == self.folder,
-            None => self.network,
+        PLACES.iter().position(|place| match place.shows {
+            Shown::Folder(folder) => self.shown == FOLDER && folder == self.folder,
+            shows => shows == self.shown,
         })
+    }
+
+    /// How the list that is shown is sorted.
+    pub fn order(&self) -> (Column, bool) {
+        match self.shown {
+            Shown::Trash => self.trash_order,
+            _ => (self.column, self.descending),
+        }
     }
 
     /// Say what went wrong. When the user took the access away, ask again: it
@@ -237,6 +279,7 @@ impl Files {
             self.home = None;
             self.access = Access::Waiting;
             self.entries.clear();
+            self.thrown.clear();
             self.selected = None;
             self.ask = None;
             self.job = None;
@@ -256,6 +299,9 @@ impl Files {
 
     /// Read the open folder again and keep the selection by name.
     fn refresh(&mut self) -> Task {
+        if self.shown == Shown::Trash {
+            return self.refresh_trash();
+        }
         let Some(home) = &self.home else {
             return Task::None;
         };
@@ -284,6 +330,37 @@ impl Files {
         }
     }
 
+    fn refresh_trash(&mut self) -> Task {
+        let Some(home) = &self.home else {
+            return Task::None;
+        };
+        let selected = self.chosen_thrown().map(|t| t.id);
+        let (thrown, task) = match home.list_trash() {
+            Ok(thrown) => (thrown, Task::None),
+            Err(error) => (Vec::new(), self.failed(error)),
+        };
+        self.thrown = thrown
+            .into_iter()
+            .map(|t| Thrown {
+                id: t.id,
+                entry: HomeEntry {
+                    name: leaf(&t.from).to_vec(),
+                    kind: t.kind,
+                    size: t.size,
+                    modified_ns: t.removed_ns,
+                },
+                from: t.from,
+            })
+            .collect();
+        self.sort_trash(selected);
+        task
+    }
+
+    fn sort_trash(&mut self, select: Option<u64>) {
+        format::sort(&mut self.thrown, self.trash_order.0, self.trash_order.1);
+        self.selected = select.and_then(|id| self.thrown.iter().position(|t| t.id == id));
+    }
+
     fn sort(&mut self, select: Option<Vec<u8>>) {
         format::sort(&mut self.entries, self.column, self.descending);
         self.select(select.as_deref());
@@ -301,7 +378,7 @@ impl Files {
         self.notice = None;
         match home.list(&folder) {
             Ok(entries) => {
-                self.network = false;
+                self.shown = FOLDER;
                 self.ask = None;
                 self.folder = folder;
                 self.entries = entries;
@@ -329,11 +406,15 @@ impl Files {
         let Some(place) = PLACES.get(index) else {
             return Task::None;
         };
-        let Some(folder) = place.folder else {
-            self.network = true;
+        let Shown::Folder(folder) = place.shows else {
+            self.shown = place.shows;
+            self.selected = None;
             self.ask = None;
             self.notice = None;
-            return Task::None;
+            return match self.refresh() {
+                Task::None => Task::ScrollTo("files", 0),
+                task => task,
+            };
         };
         // The usual folders exist from the first time somebody opens them.
         if let Some(home) = &self.home
@@ -415,6 +496,78 @@ impl Files {
         }
     }
 
+    /// Move the chosen entry to the trash. No question: it can come back.
+    fn trash(&mut self) -> Task {
+        self.notice = None;
+        let (Some(entry), Some(home)) = (self.chosen(), &self.home) else {
+            return Task::None;
+        };
+        let path = join(&self.folder, &entry.name);
+        let done = Text::id(ids::TRASHED).with("name", format::name(&entry.name));
+        let result = home.trash(&path);
+        let task = self.after(result);
+        match result {
+            Ok(()) => {
+                self.clip.take_if(|clip| inside(&clip.path, &path));
+                self.notice = Some((done, false));
+            }
+            Err(FileError::NoSpace) => {
+                self.notice = Some((Text::id(ids::TRASH_NO_SPACE), true));
+            }
+            Err(_) => {}
+        }
+        task
+    }
+
+    /// Put the chosen entry of the trash back where it was. The folders it was
+    /// in are made again if they are gone, and a taken name gets a number. If
+    /// that place cannot be made, it goes to the home itself.
+    fn restore(&mut self) -> Task {
+        self.notice = None;
+        let (Some(thrown), Some(home)) = (self.chosen_thrown(), &self.home) else {
+            return Task::None;
+        };
+        let mut folder = parent(&thrown.from);
+        let cuts = (0..folder.len()).filter(|&i| folder[i] == b'/');
+        for end in cuts.chain((!folder.is_empty()).then_some(folder.len())) {
+            match home.make_folder(&folder[..end]) {
+                Ok(()) | Err(FileError::Exists) => {}
+                Err(FileError::Revoked) => return self.failed(FileError::Revoked),
+                Err(_) => {
+                    folder = &[];
+                    break;
+                }
+            }
+        }
+        let there = home.list(folder).or_else(|error| {
+            // A file has the folder's name now.
+            folder = &[];
+            if error == FileError::WrongKind {
+                home.list(folder)
+            } else {
+                Err(error)
+            }
+        });
+        let result = there.and_then(|there| {
+            let name = format::free_name(leaf(&thrown.from), &there);
+            home.restore(thrown.id, &join(folder, &name))?;
+            let text = Text::id(match folder {
+                [] => ids::RESTORED_HOME,
+                _ => ids::RESTORED,
+            });
+            Ok(text
+                .with("name", format::name(&name))
+                .with("folder", format::name(folder)))
+        });
+        match result {
+            Ok(text) => {
+                self.notice = Some((text, false));
+                self.refresh()
+            }
+            Err(error) => self.after(Err(error)),
+        }
+    }
+
     fn confirm(&mut self) -> Task {
         let (Some(ask), Some(home)) = (self.ask.take(), &self.home) else {
             return Task::None;
@@ -456,10 +609,20 @@ impl Files {
                     task => task,
                 }
             }
+            Ask::Purge { ids: purged, .. } => {
+                match self.start(ids::REMOVING, Work::purge(purged.into_iter())) {
+                    Task::None => Task::Focus("files"),
+                    task => task,
+                }
+            }
         }
     }
 
     fn open(&mut self, index: usize) -> Task {
+        if self.shown == Shown::Trash {
+            self.notice = Some((Text::id(ids::RESTORE_FIRST), false));
+            return Task::None;
+        }
         let Some(entry) = self.entries.get(index) else {
             return Task::None;
         };
@@ -522,8 +685,12 @@ impl App for Files {
             Msg::Place(index) => return self.go_place(index),
             Msg::Go(folder) => return self.go(folder),
             Msg::Back => {
-                if self.network {
-                    self.network = false;
+                if self.shown != FOLDER {
+                    self.shown = FOLDER;
+                    self.selected = None;
+                    self.ask = None;
+                    self.notice = None;
+                    return self.refresh();
                 } else if let Some(folder) = self.back.pop() {
                     let from = self.folder.clone();
                     let task = self.show(folder);
@@ -544,7 +711,7 @@ impl App for Files {
                 }
             }
             Msg::Up => {
-                if !self.folder.is_empty() && !self.network {
+                if !self.folder.is_empty() && self.shown == FOLDER {
                     let child = leaf(&self.folder).to_vec();
                     let task = self.go(parent(&self.folder).to_vec());
                     self.select(Some(&child));
@@ -571,12 +738,22 @@ impl App for Files {
                 self.ask = None;
             }
             Msg::Entries => {
-                if self.selected.is_none() && !self.entries.is_empty() {
+                let empty = match self.shown {
+                    Shown::Trash => self.thrown.is_empty(),
+                    _ => self.entries.is_empty(),
+                };
+                if self.selected.is_none() && !empty {
                     self.selected = Some(0);
                 }
                 return Task::Focus("files");
             }
             Msg::Open(index) => return self.open(index),
+            Msg::Sort(column) if self.shown == Shown::Trash => {
+                let (old, descending) = self.trash_order;
+                self.trash_order = (column, old == column && !descending);
+                let selected = self.chosen_thrown().map(|t| t.id);
+                self.sort_trash(selected);
+            }
             Msg::Sort(column) => {
                 self.descending = self.column == column && !self.descending;
                 self.column = column;
@@ -618,7 +795,27 @@ impl App for Files {
                     self.notice = None;
                 }
             }
-            Msg::Remove if self.ready() => {
+            Msg::Remove if self.ready() => return self.trash(),
+            Msg::Restore if self.trash_ready() => return self.restore(),
+            Msg::Remove | Msg::RemoveForGood if self.trash_ready() => {
+                if let Some(thrown) = self.chosen_thrown() {
+                    self.ask = Some(Ask::Purge {
+                        name: Some(thrown.entry.name.clone()),
+                        ids: vec![thrown.id],
+                    });
+                    self.notice = None;
+                    return Task::Unfocus;
+                }
+            }
+            Msg::Empty if self.trash_ready() && !self.thrown.is_empty() => {
+                self.ask = Some(Ask::Purge {
+                    name: None,
+                    ids: self.thrown.iter().map(|t| t.id).collect(),
+                });
+                self.notice = None;
+                return Task::Unfocus;
+            }
+            Msg::RemoveForGood if self.ready() => {
                 if let Some(entry) = self.chosen() {
                     self.ask = Some(Ask::Remove {
                         name: entry.name.clone(),
@@ -645,7 +842,15 @@ impl App for Files {
             }
             Msg::Step => return self.step(),
             // A command that cannot be used now.
-            Msg::NewFolder | Msg::Rename | Msg::Remove | Msg::Cut | Msg::Copy | Msg::Paste => {}
+            Msg::NewFolder
+            | Msg::Rename
+            | Msg::Remove
+            | Msg::RemoveForGood
+            | Msg::Restore
+            | Msg::Empty
+            | Msg::Cut
+            | Msg::Copy
+            | Msg::Paste => {}
         }
         Task::None
     }
@@ -675,6 +880,7 @@ impl App for Files {
         match event.key {
             Key::Named(Named::Backspace) => Some(Msg::Up),
             Key::Named(Named::ArrowUp | Named::ArrowDown) => Some(Msg::Entries),
+            Key::Named(Named::Delete) if held(Modifiers::SHIFT) => Some(Msg::RemoveForGood),
             Key::Named(Named::Delete) => Some(Msg::Remove),
             Key::Named(Named::F(2)) => Some(Msg::Rename),
             Key::Character('n') if control && held(Modifiers::SHIFT) => Some(Msg::NewFolder),
