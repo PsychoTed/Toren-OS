@@ -6,7 +6,7 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use common::*;
-use tfs_recovery::copy::{copy_out, host_name};
+use tfs_recovery::copy::{Report, copy_out, host_name};
 use tfs_recovery::{PoolPath, Unlock, open, resolve};
 
 fn fresh_dir(name: &str) -> PathBuf {
@@ -26,6 +26,23 @@ fn host_path(root: &Path, pool_path: &str) -> PathBuf {
     p
 }
 
+/// `/link` becomes the same link where the host has them, and is reported elsewhere. Returns what
+/// else was reported.
+fn problems_besides_the_link(r: &Report, dest: &Path) -> Vec<(String, String)> {
+    let (link, others): (Vec<_>, Vec<_>) =
+        r.problems.iter().cloned().partition(|(p, _)| p == "/link");
+    if cfg!(unix) {
+        assert_eq!((r.links, link.len()), (1, 0), "{link:?}");
+        let target = std::fs::read_link(dest.join("link")).unwrap();
+        assert_eq!(target, Path::new(LINK_TARGET));
+    } else {
+        assert_eq!((r.links, link.len()), (0, 1), "{link:?}");
+        assert!(link[0].1.contains(LINK_TARGET), "{link:?}");
+        assert!(std::fs::symlink_metadata(dest.join("link")).is_err());
+    }
+    others
+}
+
 #[test]
 fn whole_volume_copies_and_a_second_copy_overwrites_nothing() {
     let img = write_temp("cp-all", &sealed_disk());
@@ -37,7 +54,8 @@ fn whole_volume_copies_and_a_second_copy_overwrites_nothing() {
     let r = copy_out(&mut pool, vol, obj, "/", &dest, &mut |p| {
         seen.push(p.to_string())
     });
-    assert!(r.problems.is_empty(), "{:?}", r.problems);
+    let problems = problems_besides_the_link(&r, &dest);
+    assert!(problems.is_empty(), "{problems:?}");
     assert_eq!(r.files, files().len() as u64);
     assert_eq!(r.dirs, 3, "home, docs, docs/deep");
     assert_eq!(r.renamed.len(), 1, "{:?}", r.renamed);
@@ -109,13 +127,16 @@ fn damaged_data_is_reported_and_the_rest_is_copied() {
         let out = fresh_dir(&format!("cp-damaged-{block}"));
         let dest = out.join("home");
         let r = copy_out(&mut pool, vol, obj, "/", &dest, &mut |_| {});
-        if r.problems.len() != 1 || r.files as usize != files().len() - 1 {
+        let only = |(p, _): &&(String, String)| p != "/link";
+        let others = r.problems.iter().filter(only).count();
+        if others != 1 || r.files as usize != files().len() - 1 {
             drop(pool);
             std::fs::remove_dir_all(out).unwrap();
             std::fs::remove_file(img).unwrap();
             continue;
         }
-        let (bad, why) = &r.problems[0];
+        let problems = problems_besides_the_link(&r, &dest);
+        let (bad, why) = &problems[0];
         assert_eq!(bad, "/docs/deep/big.bin", "{why}");
         assert!(why.contains("read failed"), "{why}");
         let partial = host_path(&dest, "/docs/deep/big.bin.partial");

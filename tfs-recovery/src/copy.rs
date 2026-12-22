@@ -28,6 +28,8 @@ pub struct Report {
     pub bytes: u64,
     /// Directories created.
     pub dirs: u64,
+    /// Symbolic links created.
+    pub links: u64,
     /// Names changed for the host: (pool path, host path).
     pub renamed: Vec<(String, PathBuf)>,
     /// Things not copied: (pool path, why).
@@ -71,6 +73,10 @@ pub fn copy_out(
                     r.bytes += ino.size;
                     set_mtime(&dest, ino.mtime_ns);
                 }
+                Err(e) => r.problems.push((label, e)),
+            },
+            ObjKind::Symlink => match copy_link(pool, vol, obj, &dest) {
+                Ok(()) => r.links += 1,
                 Err(e) => r.problems.push((label, e)),
             },
             ObjKind::Dir => {
@@ -153,6 +159,32 @@ fn copy_file(pool: &mut Pool, vol: VolId, obj: u64, size: u64, dest: &Path) -> R
         return Err(format!("{e}{kept}"));
     }
     Ok(())
+}
+
+/// Makes the same symbolic link on the host. Nothing is copied through it: every name in a
+/// directory is copied once, and never to a path that already exists.
+fn copy_link(pool: &mut Pool, vol: VolId, obj: u64, dest: &Path) -> Result<(), String> {
+    let target = pool
+        .fs
+        .read_link(vol, obj)
+        .map_err(|e| format!("unreadable link: {e}"))?;
+    make_link(&target, dest)
+}
+
+#[cfg(unix)]
+fn make_link(target: &[u8], dest: &Path) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(target), dest)
+        .map_err(|e| format!("creating {}: {e}", dest.display()))
+}
+
+/// Links need a privilege on Windows, and a Linux path means nothing there.
+#[cfg(not(unix))]
+fn make_link(target: &[u8], _dest: &Path) -> Result<(), String> {
+    Err(format!(
+        "symbolic link to {}; not made on this system",
+        show::name(target)
+    ))
 }
 
 fn read_error(pos: u64, e: FsError) -> String {

@@ -54,6 +54,9 @@ pub fn files() -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
+/// What `/link` in every test image points at: nothing, outside the copy.
+pub const LINK_TARGET: &str = "../../nowhere";
+
 /// An encrypted pool of `blocks` 4 KiB blocks.
 pub fn sealed_pool(blocks: u64) -> Vec<u8> {
     let mut rng = TestRng(Arc::new(Mutex::new(SimRng::new(5))));
@@ -102,6 +105,9 @@ pub fn sealed_pool(blocks: u64) -> Vec<u8> {
         }
         fs.commit().unwrap();
     }
+    fs.symlink(vol, ROOT_OBJ, b"link", LINK_TARGET.as_bytes())
+        .unwrap();
+    fs.commit().unwrap();
     fs.into_device().into_image()
 }
 

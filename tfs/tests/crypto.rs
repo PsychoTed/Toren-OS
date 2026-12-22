@@ -462,7 +462,7 @@ fn a_forged_sealed_root_stops_the_mount() {
 #[test]
 fn pools_are_created_with_known_features_only() {
     let unknown = Features {
-        incompat: 1 << 1,
+        incompat: 1 << 2,
         ..Features::default()
     };
     assert!(Pool::create_with(MemDevice::new(BLOCKS), POOL, DEV, unknown).is_err());

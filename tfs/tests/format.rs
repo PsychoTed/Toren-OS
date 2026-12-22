@@ -632,11 +632,11 @@ fn uberblock_field_rules() {
         Err(FormatError::InvalidField { field: "txg" })
     );
     // Okänd incompat: giltigt i övrigt, men får inte användas (DFS-004). Bit 0 is
-    // INCOMPAT_ENCRYPTION (format v0.10), so bit 1 is the first unknown one.
-    match with(&|b| b[56] = 2) {
+    // INCOMPAT_ENCRYPTION and bit 1 INCOMPAT_FILE_ATTRS, so bit 2 is the first unknown one.
+    match with(&|b| b[56] = 4) {
         Ok(SlotContent::Unsupported(u)) => assert_eq!(
             u.features.mount_mode(),
-            Err(FormatError::UnsupportedFeatures { incompat: 2 })
+            Err(FormatError::UnsupportedFeatures { incompat: 4 })
         ),
         other => panic!("{other:?}"),
     }

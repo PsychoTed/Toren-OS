@@ -144,6 +144,8 @@ pub struct Pool<D> {
     /// A superblock write failed: the disk may hold that transaction or not, so only a mount
     /// can tell which state is durable ([`recover`](Self::recover) refuses).
     unsure: bool,
+    /// Incompat features the next transaction starts to use ([`require`](Self::require)).
+    required: u64,
 }
 
 impl<D: BlockDevice> Pool<D> {
@@ -219,6 +221,7 @@ impl<D: BlockDevice> Pool<D> {
             mode: MountMode::ReadWrite,
             failed: false,
             unsure: false,
+            required: 0,
         };
         pool.commit(None)?;
         Ok(pool)
@@ -336,6 +339,7 @@ impl<D: BlockDevice> Pool<D> {
                 mode,
                 failed: false,
                 unsure: false,
+                required: 0,
             },
             report,
         ))
@@ -350,11 +354,12 @@ impl<D: BlockDevice> Pool<D> {
     pub fn commit(&mut self, root: Option<BlockPtr>) -> Result<u64, PoolError> {
         self.check_writable()?;
         let txg = self.max_txg.checked_add(1).ok_or(PoolError::TxgOverflow)?;
-        let next = Uberblock {
+        let mut next = Uberblock {
             txg,
             root,
             ..self.current
         };
+        next.features.incompat |= self.required;
         // Validera före första skrivningen: ett fel här är ett programfel och lämnar disken orörd.
         let block = next.encode().map_err(PoolError::Format)?;
         let slot = Uberblock::slot_for(txg) as u64;
@@ -368,6 +373,7 @@ impl<D: BlockDevice> Pool<D> {
         match result {
             Ok(()) => {
                 self.current = next;
+                self.required = 0;
                 self.on_disk
                     .retain(|u| Uberblock::slot_for(u.txg) != Uberblock::slot_for(txg));
                 self.on_disk.insert(0, next);
@@ -451,7 +457,14 @@ impl<D: BlockDevice> Pool<D> {
             return Err(PoolError::Failed);
         }
         self.failed = false;
+        self.required = 0;
         Ok(())
+    }
+
+    /// The next committed transaction, and every one after it, has the `incompat` features in
+    /// `bits`: it is the first that uses them. [`recover`](Self::recover) drops this again.
+    pub(crate) fn require(&mut self, bits: u64) {
+        self.required |= bits;
     }
 
     /// Numret som nästa bekräftade transaktion får.

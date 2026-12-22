@@ -74,7 +74,9 @@ impl FileError {
             protocol::ERR_LOCKED => Self::Locked,
             protocol::ERR_TOO_LARGE => Self::TooLarge,
             protocol::ERR_BUSY | protocol::ERR_GRANTS_FULL => Self::Busy,
-            protocol::ERR_NOT_A_DIRECTORY | protocol::ERR_IS_A_DIRECTORY => Self::WrongKind,
+            protocol::ERR_NOT_A_DIRECTORY
+            | protocol::ERR_IS_A_DIRECTORY
+            | protocol::ERR_IS_A_LINK => Self::WrongKind,
             protocol::ERR_INVALID_NAME => Self::InvalidName,
             c => Self::Other(c),
         }
