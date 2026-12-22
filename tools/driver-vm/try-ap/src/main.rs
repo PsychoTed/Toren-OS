@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Only for `try-wifi.sh`: an imitated access point in the guest, next to the real init
+//! program. Linux has two simulated radios (`mac80211_hwsim`): `hostapd` runs an access point on
+//! `wlan1`, and this program connects that to QEMU's test network. The init program uses
+//! `wlan0` and knows nothing of this.
+
+#[path = "../../init/src/frames.rs"]
+#[allow(dead_code)] // finding a card
+mod frames;
+
+use frames::{Card, attribute, check, forward, open};
+use std::ffi::CString;
+use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
+use std::process::Command;
+use std::{env, fs, io, mem, ptr, thread, time::Duration};
+
+const AP: &str = "wlan1";
+/// The name the card to the test network gets: after `wlan0`, so that the init program, which
+/// takes the first card, does not take this one.
+const WORLD: &str = "world";
+
+fn wait_for<T>(mut look: impl FnMut() -> Option<T>) -> T {
+    loop {
+        if let Some(found) = look() {
+            return found;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn named(name: &str) -> Option<Card> {
+    Some(Card {
+        name: name.to_owned(),
+        index: attribute(name, "ifindex")?.parse().ok()?,
+        mac: attribute(name, "address")?,
+    })
+}
+
+fn rename(from: &str, to: &str) -> io::Result<()> {
+    // SAFETY: plain data, valid when zero, which outlives the call; both names are shorter
+    // than the field and zero-terminated by it.
+    unsafe {
+        let mut request: libc::ifreq = mem::zeroed();
+        for (to, from) in request.ifr_name.iter_mut().zip(from.bytes()) {
+            *to = from as libc::c_char;
+        }
+        for (to, from) in request.ifr_ifru.ifru_newname.iter_mut().zip(to.bytes()) {
+            *to = from as libc::c_char;
+        }
+        let socket = check(libc::socket(libc::AF_PACKET, libc::SOCK_DGRAM, 0))?;
+        let result = check(libc::ioctl(
+            socket,
+            libc::SIOCSIFNAME as _,
+            &raw mut request,
+        ));
+        libc::close(socket);
+        result.map(|_| ())
+    }
+}
+
+/// As the first program: gives the card its name, starts the access point and makes room for
+/// the real init program.
+fn first() -> io::Result<()> {
+    let sysfs = c"sysfs".as_ptr();
+    fs::create_dir_all("/sys")?;
+    // SAFETY: zero-terminated strings, no data.
+    check(unsafe { libc::mount(sysfs, c"/sys".as_ptr(), sysfs, 0, ptr::null()) })?;
+    let card = wait_for(|| {
+        ["eth0", "eth1"].into_iter().find(|name| {
+            fs::read_link(format!("/sys/class/net/{name}/device/driver"))
+                .is_ok_and(|driver| driver.ends_with("e1000e"))
+        })
+    });
+    rename(card, WORLD)?;
+    // SAFETY: a zero-terminated string.
+    check(unsafe { libc::umount(CString::new("/sys")?.as_ptr()) })?;
+    Command::new("/try-ap").arg("serve").spawn()?;
+    Err(Command::new("/init").exec())
+}
+
+fn access_point() -> io::Result<()> {
+    wait_for(|| named(AP));
+    // The parameter `ap` on the kernel's command line.
+    let kind = match env::var("ap").as_deref() {
+        Ok("wpa3") => "wpa_key_mgmt=SAE\nieee80211w=2\n",
+        _ => "wpa_key_mgmt=WPA-PSK\n",
+    };
+    let settings = format!(
+        "interface={AP}\ndriver=nl80211\nssid=toren-test\nhw_mode=g\nchannel=1\nwpa=2\n\
+         rsn_pairwise=CCMP\nwpa_passphrase=correct horse\n{kind}"
+    );
+    fs::write("/ap.conf", settings)?;
+    let mut hostapd = Command::new("/hostapd").arg("/ap.conf").spawn()?;
+    wait_for(|| (attribute(AP, "operstate")? == "up").then_some(()));
+    let sides = [AP, WORLD].map(|name| open(&wait_for(|| named(name)), true));
+    let [Ok(ap), Ok(world)] = sides else {
+        return Err(io::Error::other("no raw socket"));
+    };
+    while hostapd.try_wait()?.is_none() {
+        let mut waiting = [&ap, &world].map(|socket| libc::pollfd {
+            fd: socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        // SAFETY: two valid entries.
+        check(unsafe { libc::poll(waiting.as_mut_ptr(), 2, 1000) })?;
+        forward(&ap, &world)?;
+        forward(&world, &ap)?;
+    }
+    Err(io::Error::other("hostapd ended"))
+}
+
+fn main() {
+    let result = if env::args().nth(1).as_deref() == Some("serve") {
+        access_point()
+    } else {
+        first()
+    };
+    if let Err(error) = result {
+        println!("try-ap: FAIL {error}");
+    }
+}
