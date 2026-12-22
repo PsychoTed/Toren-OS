@@ -419,6 +419,31 @@ fn computing() {
     let tid = receiver.recv().unwrap();
     println!("sent {}", call(TGKILL, [getpid(), tid, SIGUSR1, 0, 0, 0]));
     println!("handled there {}", busy.join().unwrap());
+
+    // Many times, also when the signal comes while the thread changes the memory.
+    static ROUND: AtomicUsize = AtomicUsize::new(0);
+    static BUSY: AtomicUsize = AtomicUsize::new(0);
+    const ROUNDS: usize = 300;
+    let busy = thread::spawn(|| {
+        BUSY.store(gettid(), SeqCst);
+        for round in 1..=ROUNDS {
+            HANDLED.store(0, SeqCst);
+            ROUND.store(round, SeqCst);
+            for _ in 0..round % 4 {
+                drop(std::hint::black_box(vec![1u8; 1 << 20]));
+            }
+            while HANDLED.load(SeqCst) == 0 {
+                std::hint::spin_loop();
+            }
+        }
+    });
+    for round in 1..=ROUNDS {
+        while ROUND.load(SeqCst) != round {
+            thread::yield_now();
+        }
+        call(TGKILL, [getpid(), BUSY.load(SeqCst), SIGUSR1, 0, 0, 0]);
+    }
+    println!("handled every time {}", busy.join().is_ok());
 }
 
 fn thread_signals() {
@@ -508,8 +533,12 @@ fn robust() {
         list.second.store(gettid() as u32, SeqCst);
     });
     let waiter = thread::spawn(|| {
-        while list.lock.load(SeqCst) & 1 << 30 == 0 {
+        // One look for both: the owner can end at any time, and wakes only who sleeps then.
+        loop {
             let value = list.lock.load(SeqCst);
+            if value & 1 << 30 != 0 {
+                break;
+            }
             call(FUTEX, [at(&list.lock), WAIT, value as usize, 0, 0, 0]);
         }
     });
