@@ -385,6 +385,10 @@ fn home(
     } else {
         Access::ReadWrite
     };
+    let place = match job.texts.name {
+        "" => "home",
+        place => place,
+    };
     let files = ctx.files;
     let offered = files.make_folder(HOME).map_err(Some).and_then(|()| {
         offer(
@@ -392,7 +396,7 @@ fn home(
             files,
             job.serial,
             ObjectKind::Folder,
-            None,
+            Some(place),
             pause,
             || files.grant(HOME, access, job.app),
         )

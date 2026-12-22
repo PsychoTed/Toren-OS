@@ -1606,9 +1606,7 @@ mod tests {
             path_op(s, MKDIR, folder);
         }
         let mut out = vec![0; MAX_REPLY];
-        for (op, payload) in [(MKDIR, &b"/user/settings"[..])] {
-            s.handle(Access::Settings, op, payload, &mut out, 2);
-        }
+        s.handle(Access::Settings, MKDIR, b"/user/settings", &mut out, 2);
         write_file(s, b"/user/apps/game/best", b"42");
         write_file(s, b"/user/a.txt", b"hello");
         grant(s, rights, 3, b"/user")

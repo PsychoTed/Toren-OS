@@ -221,43 +221,62 @@ pub trait HomeAccess: Send + Sync {
 /// window waits meanwhile. Every call fails with [`FileError::Revoked`] from
 /// the moment the user turns the access off.
 #[derive(Clone)]
-pub struct Home(Arc<dyn HomeAccess>);
+pub struct Home {
+    access: Arc<dyn HomeAccess>,
+    place: String,
+}
 
 impl Home {
     /// For backends, and for tests.
     pub fn new(access: impl HomeAccess + 'static) -> Self {
-        Self(Arc::new(access))
+        Self {
+            access: Arc::new(access),
+            place: String::new(),
+        }
+    }
+
+    /// For backends: see [`Home::place`].
+    pub fn at(mut self, place: impl Into<String>) -> Self {
+        self.place = place.into();
+        self
+    }
+
+    /// The place in the home that the user opened the app for in the Apps
+    /// menu: `documents`, `pictures`, `downloads`, `music`, `videos`, or
+    /// anything else for the home itself.
+    pub fn place(&self) -> &str {
+        &self.place
     }
 
     /// False if the user turned changing off: only [`Home::list`] works.
     pub fn writable(&self) -> bool {
-        self.0.writable()
+        self.access.writable()
     }
 
     /// Everything in a folder, in no order worth showing.
     pub fn list(&self, folder: &[u8]) -> Result<Vec<HomeEntry>, FileError> {
-        self.0.list(folder)
+        self.access.list(folder)
     }
 
     pub fn make_folder(&self, path: &[u8]) -> Result<(), FileError> {
-        self.0.make_folder(path)
+        self.access.make_folder(path)
     }
 
     /// Remove a file, a link or an empty folder, for good.
     pub fn remove(&self, path: &[u8]) -> Result<(), FileError> {
-        self.0.remove(path)
+        self.access.remove(path)
     }
 
     /// Move or rename in one step. Never replaces anything.
     pub fn rename(&self, from: &[u8], to: &[u8]) -> Result<(), FileError> {
-        self.0.rename(from, to)
+        self.access.rename(from, to)
     }
 
     /// Copy the next part of a file. Start at `offset` 0, which makes `to`
     /// and never replaces anything; go on with the offset returned until it
     /// reaches the size, returned second. Remove `to` if you give up.
     pub fn copy(&self, from: &[u8], to: &[u8], offset: u64) -> Result<(u64, u64), FileError> {
-        self.0.copy(from, to, offset)
+        self.access.copy(from, to, offset)
     }
 }
 
@@ -283,4 +302,45 @@ pub struct WantedPick {
     /// The filter's label, empty without a filter.
     pub label: String,
     pub extensions: &'static [&'static str],
+}
+
+/// A name that somebody else chose, as an app shows it: characters that draw nothing or reorder
+/// text (controls, and Unicode's default ignorables, which include every
+/// bidi control) become a visible `[U+XXXX]`, so two names that would look
+/// the same never do (GUI-057, ADR-0037 section 8).
+pub fn visible(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if ch.is_control() || default_ignorable(ch) || matches!(ch, '\u{2028}' | '\u{2029}') {
+            out.push_str(&alloc::format!("[U+{:04X}]", ch as u32));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+// Unicode 16.0 Default_Ignorable_Code_Point, as the compositor's title
+// filter (user/gui-control-server/src/title.rs).
+fn default_ignorable(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
 }

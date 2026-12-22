@@ -635,9 +635,9 @@ fn run_window<A: App>(
                     let home = picks.home();
                     if let Some(result) = picks.ended(serial, reason) {
                         if home {
-                            ui.set_home_opened(result.and_then(|(_, folder)| {
+                            ui.set_home_opened(result.and_then(|(place, folder)| {
                                 crate::files::Folder::new(folder)
-                                    .map(Home::new)
+                                    .map(|folder| Home::new(folder).at(place))
                                     .map_err(|_| PickError::Failed)
                             }));
                         } else {

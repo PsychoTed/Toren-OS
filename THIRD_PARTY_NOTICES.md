@@ -147,9 +147,9 @@ Versions and SHA-256 checksums are locked in `user/Cargo.lock`.
 
 ## Lucide dock icons
 
-The six SVGs under `assets/dock` and their raster derivatives come from
+The seven SVGs under `assets/dock` and their raster derivatives come from
 [lucide-static 0.468.0](https://www.npmjs.com/package/lucide-static/v/0.468.0).
-They are terminal, calculator, grid-3x3, club, orbit and app-window.
+They are terminal, calculator, grid-3x3, club, orbit, folder and app-window.
 
 ISC License
 

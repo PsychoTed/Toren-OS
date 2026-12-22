@@ -1,0 +1,90 @@
+# Files, the file manager (apps/files, ADR-0045). English is the source
+# (ADR-0033 section 6). File and folder names are data, never translated.
+
+files-title = Files
+
+# The bar.
+back = Back
+forward = Forward
+up = Up
+refresh = Refresh
+
+# The commands. Each has a sixth of the window's width.
+new-folder = New folder
+rename = Rename
+cut = Cut
+copy = Copy
+paste = Paste
+remove = Delete
+create = Create
+cancel = Cancel
+stop = Stop
+
+# The sidebar.
+places = Places
+place-home = Home
+place-documents = Documents
+place-pictures = Pictures
+place-downloads = Downloads
+place-music = Music
+place-videos = Videos
+place-network = Network
+network-later = Toren has no network yet
+network-later-help = Shared folders will be shown here.
+
+# The columns, and the mark on the one the list is sorted by.
+contents = Contents of the folder
+name = Name
+modified = Modified
+kind = Type
+size = Size
+ascending = Lowest first
+descending = Highest first
+
+# What an entry is. $type is the end of its name, such as PNG.
+kind-folder = Folder
+kind-file = File
+kind-typed = { $type } file
+kind-link = Link
+size-bytes = { $n } B
+size-kb = { $n } KB
+size-mb = { $n } MB
+size-gb = { $n } GB
+
+# The bottom line.
+items = { $n ->
+    [one] 1 item
+   *[other] { $n } items
+}
+empty = This folder is empty.
+new-folder-name = Name of the new folder: { $name }|
+rename-to = New name: { $name }|
+remove-file = Delete “{ $name }” for good?
+remove-folder = Delete “{ $name }” and everything in it for good?
+copying = Copying… { $n } done
+removing = Deleting… { $n } done
+stopped = Stopped. What was finished stays.
+cut-done = “{ $name }” moves when you paste it.
+copy-done = “{ $name }” is copied when you paste it.
+links-skipped = Copied, but without { $n ->
+    [one] a link
+   *[other] { $n } links
+}.
+no-app = No app can open “{ $name }” yet.
+link-closed = This is a link made by a Linux program. Files does not follow links.
+
+error-not-found = It is no longer there.
+error-denied = That is not allowed here.
+error-no-space = The disk is full.
+error-exists = That name is already taken here.
+error-name = A name cannot contain / or be longer than 255 bytes.
+error-into-itself = A folder cannot be put inside itself.
+error-busy = The disk is busy. Try again.
+error-failed = That did not work.
+
+# Instead of the folder.
+opening = Opening your files…
+access-off = Files may not see your files
+access-off-help = Turn it on in the Apps menu, under App permissions.
+access-none = Your files cannot be reached now
+try-again = Try again

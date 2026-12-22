@@ -68,7 +68,8 @@ pub enum PickKind {
     /// Op 47 (protocol 15): the user's whole home folder, read-write, or
     /// read-only if the user turned changing off; no dialog. Only for an app
     /// with the manifest grant `home` (ADR-0045). The answer is one
-    /// `FileChosen` folder.
+    /// `FileChosen` folder named after the place the user chose in the Apps
+    /// menu (`documents`), or `home`.
     Home = 47,
 }
 
@@ -165,8 +166,10 @@ impl PickRequest {
             }
             PickKind::OpenFolder => !self.multiple && no_name && no_filter,
             PickKind::RecentFiles => !self.write && !self.multiple && no_name && no_filter,
-            PickKind::AppData | PickKind::Home => {
-                self.write && !self.multiple && no_name && no_filter
+            PickKind::AppData => self.write && !self.multiple && no_name && no_filter,
+            // The name is the compositor's word to the powerbox: a place.
+            PickKind::Home => {
+                self.write && !self.multiple && (no_name || valid_name(texts.name)) && no_filter
             }
         }
     }

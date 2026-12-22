@@ -8,6 +8,7 @@ fn main() {
         "grid-3x3",
         "club",
         "orbit",
+        "folder",
         "app-window",
     ] {
         raster(&format!("../../assets/dock/{name}.alpha"), name);
@@ -241,7 +242,7 @@ mod apps {
         "System",
     ];
     /// Apps the menu already has a row for (dimmed until installed).
-    const PLACEHOLDERS: [(&str, &str); 2] = [("files", "Utility"), ("settings", "")];
+    const PLACEHOLDERS: [(&str, &str); 1] = [("settings", "")];
     /// Built into the kernel's launcher, with its own fixed grants.
     const TERMINAL: &str = "terminal";
 
@@ -298,7 +299,7 @@ mod apps {
         assert!(
             matches!(
                 icon,
-                "calculator" | "grid-3x3" | "club" | "orbit" | "app-window"
+                "calculator" | "grid-3x3" | "club" | "orbit" | "folder" | "app-window"
             ),
             "{name}: unknown icon {icon}"
         );

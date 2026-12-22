@@ -295,7 +295,8 @@ set. Per op: OpenFile names no file; SaveFile is always read-write, never
 multiple, and the name is a suggestion or empty; OpenFolder and
 RecentFiles carry no texts and are never multiple; RecentFiles is
 read-only; AppData and Home carry no texts, are read-write and never
-multiple.
+multiple. In the compositor's job for the powerbox the name of a Home is
+the place the user chose in the Apps menu; an app's own is ignored.
 Anything else is rejected.
 
 The compositor answers PickStarted, or Rejected with NotAllowed (8: the
@@ -326,7 +327,7 @@ without a dialog. The manifest must have the grant `home`, which the build
 gives to the bundled Files app alone. The answer is one FileChosen folder,
 read-write, or read-only if the user turned changing off on the app's
 Permissions page, or PickEnded NotAllowed if the user turned the access
-off. The folder never shows or reaches the settings and `/user/apps`.
+off. Its name is that place (`documents`), or `home`. The folder never shows or reaches the settings and `/user/apps`.
 
 The texts are not part of the decoded enums: `ClientEvent::Pick` holds the
 kind and flags, `CompositorEvent::FileChosen` the serial and kind. The

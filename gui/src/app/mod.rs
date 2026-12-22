@@ -145,7 +145,7 @@ pub use canvas::{
 };
 pub use files::{
     EntryKind, FileAccess, FileError, FileFilter, Home, HomeAccess, HomeEntry, OpenFile, PickError,
-    PickedFile, SaveFile, WantedPick,
+    PickedFile, SaveFile, WantedPick, visible,
 };
 pub use layout::{Rect, WidgetKey};
 pub use list::{List, SCROLL_BAR, list};
@@ -1328,7 +1328,8 @@ impl<A: App> Ui<A> {
     }
 
     /// An arrow key in a focused canvas with regions: move to the nearest
-    /// region that way (from nothing: the first region). True if used.
+    /// region that way (from nothing: the first region). True if used: a
+    /// canvas that is one button leaves the arrows to the app.
     fn arrow(&mut self, key: &Key) -> bool {
         let (dx, dy) = match key {
             Key::Named(Named::ArrowLeft) => (-1.0, 0.0),
@@ -1344,7 +1345,7 @@ impl<A: App> Ui<A> {
             None => canvas.regions.first().map(|r| r.id),
             Some(from) => canvas.neighbour(from, dx, dy),
         };
-        if canvas.regions.is_empty() {
+        if canvas.regions.is_empty() || (canvas.regions.len() == 1 && self.region.is_some()) {
             return false;
         }
         if let Some(target) = target {

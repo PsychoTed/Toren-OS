@@ -98,6 +98,9 @@ pub struct AppIdentity {
     pub id: &'static str,
     /// Its menu label: a message ID in the desktop's texts.
     pub label: &'static str,
+    /// The place it was opened for from the Apps menu, or empty. The powerbox
+    /// passes it on with the home (ADR-0045).
+    pub place: &'static str,
 }
 
 /// A Permissions page to open (ADR-0037 section 5): for the app with this
@@ -356,6 +359,15 @@ impl Picker {
             chosen: 0,
         });
         self.texts[index] = core::mem::replace(&mut self.staged, Texts::NONE);
+        if request.kind == PickKind::Home {
+            // The compositor's word for the place, whatever the app sent.
+            let place = PickTexts {
+                name: app.place,
+                ..PickTexts::NONE
+            };
+            self.texts[index] = Texts::NONE;
+            self.texts[index].store(&place);
+        }
         self.next_serial += 1;
         Some(serial)
     }
@@ -419,6 +431,7 @@ mod tests {
         grants: 0b11 | GRANT_FILES,
         id: "notepad",
         label: "menu-app-notepad",
+        place: "",
     };
     const OPEN: PickRequest = PickRequest::open_file(false, false);
 
@@ -484,6 +497,16 @@ mod tests {
         }
         // No dialog, so no user action.
         assert_eq!(picker.admit(1, app(GRANT_HOME), false, &home), Ok(1));
+        // The powerbox hears which place the menu named.
+        let mut picker = connected();
+        let files = AppIdentity {
+            grants: GRANT_HOME,
+            place: "music",
+            ..EDITOR
+        };
+        let serial = picker.start(1, files, home).unwrap();
+        assert_eq!(picker.texts(serial).unwrap().name, "music");
+        picker.end(serial);
         // And it opens nothing else.
         assert_eq!(
             picker.admit(1, app(GRANT_HOME), true, &OPEN),
