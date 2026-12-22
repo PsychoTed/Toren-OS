@@ -8,7 +8,7 @@ Rule: a milestone in [ROADMAP.md](ROADMAP.md) is complete when its tests exist a
 
 ## Status (`main`, 2026-12-17)
 
-- **`make test`** runs 93 QEMU cases (`CASES` in `tests/run.sh`), without graphics: BIOS and UEFI,
+- **`make test`** runs 96 QEMU cases (`CASES` in `tests/run.sh`), without graphics: BIOS and UEFI,
   1–20 cores, the self-test kernel with 75 self-tests and the release kernel, crash and fault-injection
   cases, user-mode drivers (xHCI, virtio-blk, AHCI), TFS on disk, the installer (its encrypted disk is then read back from the host with `tfs-recovery`), power off and restart.
   See the next section. The graphical session is checked against QEMU framebuffer dumps by
@@ -327,6 +327,8 @@ PC, with every disk read-only, and ends with a PASS/FAIL summary and a machine n
 The case `hwtest-usb-log` runs the same test in QEMU on every pull request, with a USB stick that has a
 `TOREN-LOGS` partition: the test must pass, and its log must be on the stick, whole and in a clean file
 system, with nothing outside the partition changed (DOS-235).
+`hwtest-skipped-acpi` is the same with 60 extra ACPI tables, more than the kernel keeps: the boot log,
+`hwinfo` and the summary's `Warnings` row must all say so, while the plain case must report none (DOS-239).
 
 ## Checked arithmetic (`make kernel-lint`)
 

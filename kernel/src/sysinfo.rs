@@ -51,6 +51,8 @@ pub const PLATFORM: u64 = 10;
 pub const POOLS: u64 = 11;
 /// Clocks: uptime, timer calibration and the RTC date (ABI 0.30).
 pub const CLOCK: u64 = 12;
+/// Hardware and firmware data the kernel left out (ABI 0.50).
+pub const SKIPPED: u64 = 13;
 
 /// PCI driver states (kind PCI, `driver`).
 pub const DRIVER_NONE: u8 = 0;
@@ -220,7 +222,7 @@ impl Out {
 /// `arg` is a pid for [`CAPS`] (0 = every process) and 0 otherwise.
 pub fn sys_call(args: [u64; 6]) -> (u64, u64) {
     let [handle, kind, buf, len, arg, rest] = args;
-    if rest != 0 || (kind != CAPS && arg != 0) || !(MEMORY..=CLOCK).contains(&kind) {
+    if rest != 0 || (kind != CAPS && arg != 0) || !(MEMORY..=SKIPPED).contains(&kind) {
         return (INVALID_ARGUMENT, 0);
     }
     if len != 0 && crate::mm::addrspace::user_range_end(buf, len).is_none() {
@@ -244,7 +246,8 @@ pub fn sys_call(args: [u64; 6]) -> (u64, u64) {
         PCI => pci(&mut out),
         PLATFORM => platform(&mut out),
         POOLS => pools(&mut out),
-        _ => clock(&mut out),
+        CLOCK => clock(&mut out),
+        _ => skipped(&mut out),
     }
     if out.no_memory {
         return (NO_MEMORY, 0);
@@ -596,6 +599,14 @@ fn clock(out: &mut Out) {
         None => r.u64(0),
     };
     out.push(&mut r);
+}
+
+fn skipped(out: &mut Out) {
+    let (list, more) = crate::skipped::list();
+    out.push(Rec::new(1).u64(more as u64));
+    for s in list.iter().flatten() {
+        out.push(Rec::new(2).u64(s.seen).u64(s.used).str(s.what, 32).str(s.why, 48));
+    }
 }
 
 fn pools(out: &mut Out) {

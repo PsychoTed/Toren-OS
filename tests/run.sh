@@ -80,6 +80,8 @@ selftest-no-i8042        uefi max     4 selftest        selftest
 selftest-bios-qemu64     bios qemu64  1 selftest        selftest
 high-memory              uefi max     2 high_memory     selftest
 pci-ecam                 uefi max     1 boot            release
+pci-no-mcfg              bios max     1 boot            release
+pci-mcfg-in-ram          bios max     1 boot            release
 pci-device               uefi max     2 pci_device      selftest
 pci-device-dmar          uefi max     2 pci_device      selftest
 pci-device-legacy        uefi max     2 pci_device_legacy selftest
@@ -138,6 +140,7 @@ usb-keyboard-boot        uefi max     2 usb_keyboard_boot release
 usb-keyboard-shell       uefi max     2 usb_keyboard_shell release
 usb-hub-shell            uefi max     2 usb_keyboard_shell release
 hwtest-usb-log           uefi max     2 hwtest          selftest
+hwtest-skipped-acpi      uefi max     2 hwtest          selftest
 release-boot-qemu64      bios qemu64  1 boot            release
 release-json-bios        bios max     4 json            release
 tfs-ram                  bios max     2 tfs             release
@@ -279,6 +282,9 @@ run_case_once() {
     elif [[ "$name" = ram-* ]]; then
         machine=q35,max-ram-below-4g=2G
         memory=${name#ram-}
+    elif [[ "$name" = pci-no-mcfg || "$name" = pci-mcfg-in-ram ]]; then
+        # An older PC without the ACPI table that says where PCI Express is (MCFG).
+        machine=pc
     fi
     if [[ "$name" = usb-keyboard-boot ]]; then
         devices=(-device pcie-root-port,id=pci-test-port
@@ -302,6 +308,11 @@ run_case_once() {
             -device usb-mouse,bus=xhci.0,port=1.3.2)
     elif [[ "$name" = pci-ecam ]]; then
         devices=(-device pcie-root-port,id=pci-test-port -device qemu-xhci,bus=pci-test-port)
+    elif [[ "$name" = pci-mcfg-in-ram ]]; then
+        # An MCFG whose one segment (buses 0-255) lies at 256 MiB, in the middle of the RAM: the
+        # kernel must refuse it without touching it, and say so.
+        printf '\0\0\0\0\0\0\0\0\0\0\0\x10\0\0\0\0\0\0\0\xff\0\0\0\0' > "$OUT/$name.mcfg" || return 1
+        devices=(-acpitable "sig=MCFG,rev=1,oem_id=TOREN,oem_table_id=TEST,data=$OUT/$name.mcfg")
     elif [[ "$name" = pci-device-legacy ]]; then
         devices=(-device pcie-root-port,id=pci-test-port
             -device pcie-pci-bridge,bus=pci-test-port,id=legacy-pci
@@ -327,7 +338,7 @@ run_case_once() {
                 -device usb-storage,bus=xhci.0,port=2,drive=usb-test-disk)
         fi
     fi
-    if [[ "$name" = hwtest-usb-log ]]; then
+    if [[ "$name" = hwtest-* ]]; then
         # The hardware test saves its log on a USB stick (DOS-235): GPT, partition 2 is
         # TOREN-LOGS, as on the stick image (`make img-hwtest`).
         local stick="$OUT/$name-stick.raw" logs="$OUT/$name-logs.raw"
@@ -339,6 +350,15 @@ run_case_once() {
         devices=(-device qemu-xhci,id=xhci
             -drive "if=none,id=stick,format=raw,file=$stick"
             -device usb-storage,bus=xhci.0,drive=stick)
+    fi
+    if [[ "$name" = hwtest-skipped-acpi ]]; then
+        # 60 more SSDTs (one no-op each): past the kernel's limits for tables (64) and for AML
+        # tables (48). It must say so, not just use fewer (docs/HARDWARE_PORTABILITY.md).
+        local aml="$OUT/$name.aml" i
+        printf '\xa3' > "$aml" || return 1
+        for i in {1..60}; do
+            devices+=(-acpitable "sig=SSDT,rev=2,oem_id=TOREN,oem_table_id=T$i,data=$aml")
+        done
     fi
     if [[ "$name" = virtio-blk-driver ]]; then
         # Modern-only virtio-blk on its own PCIe port, backed by a scratch
@@ -598,7 +618,7 @@ run_case_once() {
         python3 -I tests/linux_programs.py "$OUT/$name.mon" "$OUT/$name.log" "$LINUX_PROGRAMS" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
-    if [[ "$name" = hwtest-usb-log ]]; then
+    if [[ "$name" = hwtest-* ]]; then
         # The hardware test ends in the shell, not by leaving QEMU: stop it once it has said
         # whether the log was saved. The checks below judge the run.
         while kill -0 "$qpid" 2>/dev/null; do
@@ -612,7 +632,7 @@ run_case_once() {
     wait "$qpid"
     local rc=$?
     # QEMU ends with 0 when it is told to stop.
-    [[ "$name" = hwtest-usb-log && "$rc" = 0 ]] && rc=33
+    [[ "$name" = hwtest-* && "$rc" = 0 ]] && rc=33
     local input_rc=0
     if [[ -n "$input_pid" ]]; then
         wait "$input_pid" || input_rc=$?
@@ -638,7 +658,7 @@ run_case_once() {
             verdict="FAIL (HID reports or transfer ring wrap missing)"
         fi
     fi
-    if [[ "$name" = hwtest-usb-log && "$verdict" = OK ]]; then
+    if [[ "$name" = hwtest-* && "$verdict" = OK ]]; then
         # The test passed, and the log it wrote is in the stick's TOREN-LOGS partition, whole
         # and in a file system fsck finds clean, with nothing outside the partition changed.
         local logs="$OUT/$name-logs.raw" saved="$OUT/$name-saved.txt"
@@ -654,6 +674,15 @@ run_case_once() {
             verdict="FAIL (the saved log is not whole on the stick)"
         elif ! python3 -I tests/gpt_disk.py outside "$OUT/$name-stick.raw" 2; then
             verdict="FAIL (the stick changed outside TOREN-LOGS)"
+        elif [[ "$name" = hwtest-usb-log ]] && ! grep -aqF 'TEST: hwtest skipped=0' "$saved"; then
+            verdict="FAIL (hardware data skipped on a plain machine)"
+        elif [[ "$name" = hwtest-skipped-acpi ]] && {
+            ! grep -aqE '^Skipped: ACPI table names: 64 of [0-9]+ used \(limit 64\)' "$OUT/$name.log" ||
+                ! grep -aqE '^Skipped: ACPI AML tables: 48 of [0-9]+ used \(limit 48\)' "$OUT/$name.log" ||
+                ! grep -aqE 'Warning.*ACPI AML tables: 48 of [0-9]+ used' "$saved" ||
+                ! grep -aqE 'TEST: hwtest skipped=[1-9]' "$saved"
+        }; then
+            verdict="FAIL (skipped ACPI tables not reported in the boot log, hwinfo and the summary)"
         fi
     fi
     if [[ "$name" = virtio-blk-driver && "$verdict" = OK ]]; then
@@ -1131,6 +1160,15 @@ sys.exit(0 if ok else 1)
             ! grep -aqE '^PCI: ECAM functions=[1-9][0-9]* xhci=[1-9][0-9]* complete=true[[:space:]]*$' "$OUT/$name.log"; then
             verdict="FAIL (PCI ECAM did not enumerate the xHCI device)"
         fi
+        if [ "$name" = pci-no-mcfg ] &&
+            ! grep -aqF 'Skipped: PCI (every device): 0 of 1 used (no MCFG table)' "$OUT/$name.log"; then
+            verdict="FAIL (missing PCI not reported)"
+        fi
+        if [ "$name" = pci-mcfg-in-ram ] &&
+            { ! grep -aqF 'PCI: segment 0000 buses 00-ff skipped after 0 functions' "$OUT/$name.log" ||
+                ! grep -aqF 'Skipped: PCI segments: 0 of 1 used' "$OUT/$name.log"; }; then
+            verdict="FAIL (refused PCI segment not reported)"
+        fi
         if [ "$name" = pci-device-legacy ] &&
             ! grep -aqF 'PCIe capability absent; no No Snoop control' "$OUT/$name.log"; then
             verdict="FAIL (conventional PCI xHCI activation not observed)"
@@ -1390,7 +1428,7 @@ while read -r name _; do
                 echo "      -- What each program printed --"
                 sed 's/^/      /' "$OUT/$name.input"
                 ;;
-            xhci-driver*|usb-keyboard-boot|usb-keyboard-shell|usb-hub-shell|hwtest-usb-log)
+            xhci-driver*|usb-keyboard-boot|usb-keyboard-shell|usb-hub-shell|hwtest-*)
                 echo "      -- xHCI driver serial output --"
                 grep -aE '^(xhci-driver:|USB probe:|Log |Process |part-server:|fsread:)' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
                 if [ -s "$OUT/$name.input" ]; then
