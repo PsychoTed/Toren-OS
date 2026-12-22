@@ -38,6 +38,8 @@ SHELL = ("cat /linux/box/twin", b"first\nsecond\nthird, after the move\n")
 # Typed to `linux-lines`, one line after the answer to the one before. `<` is Backspace.
 TYPED = ["one twx<o", "three", "end"]
 PROMPT = b"toren:/>"
+# Then a run whose input ends without a line feed: Ctrl+D hands over `two`, and once more ends the input.
+ENDED = ["one", "two"]
 KEYS = {" ": "spc", "-": "minus", "/": "slash", "<": "backspace"}
 
 
@@ -137,6 +139,23 @@ def main():
             else:
                 failed += 1
                 print(f"linux-lines: differs\n--- Expected\n{expected}\n--- Toren\n{output}")
+
+            native = on_linux("linux-lines", [], "\n".join(ENDED).encode())
+            greeting, first, last = native.stdout.decode().splitlines()
+            start = len(text(log))
+            type_line("linux linux-lines")
+            wait_for(log, start, 30, greeting.encode() + b"\n")
+            type_line(ENDED[0])
+            wait_for(log, start, 30, first.encode() + b"\n")
+            for key in [*ENDED[1], "ctrl-d", "ctrl-d"]:
+                send(f"sendkey {key} 40")
+            output = wait_for(log, start, 30).decode(errors="replace")
+            expected = "\n".join(["linux linux-lines", greeting, ENDED[0], first, ENDED[1], last, ""])
+            if output == expected and native.returncode == 0:
+                print("linux-lines: Ctrl+D ends the input as on Linux")
+            else:
+                failed += 1
+                print(f"linux-lines, Ctrl+D: differs\n--- Expected\n{expected}\n--- Toren\n{output}")
         finally:
             send("quit")
     return 1 if failed else 0

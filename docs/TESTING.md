@@ -920,7 +920,8 @@ position independent) and `edges` with musl and adds them to the image as boot m
 `tests/linux_programs.py` types `linux <program>` and requires the same output and exit status as when the
 program runs on the host. `hello` also runs from a file that Toren first copies from a FAT
 partition, `disk` saves files that a second run and the shell read back, `threads` does all but its children and
-the signal to a thread that computes, and `lines` reads lines typed to it, in two threads.
+the signal to a thread that computes, and `lines` reads lines typed to it, in two threads, and
+once more until Ctrl+D.
 It needs the Rust target `x86_64-unknown-linux-musl`.
 
 ## Unsafe audit (K5)

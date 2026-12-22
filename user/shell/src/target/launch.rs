@@ -549,6 +549,7 @@ impl Shell {
                     keys::ENTER => out!(self, "Enter"),
                     keys::BACKSPACE => out!(self, "Backspace"),
                     keys::TAB => out!(self, "Tab"),
+                    keys::CTRL_D => out!(self, "Ctrl+D"),
                     keys::CTRL_L => out!(self, "Ctrl+L"),
                     keys::UP => out!(self, "Up"),
                     keys::DOWN => out!(self, "Down"),

@@ -242,6 +242,7 @@ fn poll_serial() -> Option<Key> {
         0x08 | 0x7F => Some(Key::Backspace),
         b'\t' => Some(Key::Tab),
         0x03 => Some(Key::CtrlC),
+        0x04 => Some(Key::CtrlD),
         0x0C => Some(Key::CtrlL),
         0x20..=0x7E => Some(Key::Char(b as char)),
         _ => None,

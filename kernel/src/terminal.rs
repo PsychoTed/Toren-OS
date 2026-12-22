@@ -57,6 +57,7 @@ pub const KEY_UP: u32 = KEY_BASE + 6;
 pub const KEY_DOWN: u32 = KEY_BASE + 7;
 pub const KEY_LEFT: u32 = KEY_BASE + 8;
 pub const KEY_RIGHT: u32 = KEY_BASE + 9;
+pub const KEY_CTRL_D: u32 = KEY_BASE + 10;
 
 /// Keys the queue holds; more are dropped. The kernel moves a whole burst
 /// at once (a line pasted on the serial console, whose UART must be
@@ -379,7 +380,7 @@ impl Terminal {
 fn valid_key(k: u32) -> bool {
     match char::from_u32(k) {
         Some(c) => !c.is_control(),
-        None => (KEY_ENTER..=KEY_RIGHT).contains(&k),
+        None => (KEY_ENTER..=KEY_CTRL_D).contains(&k),
     }
 }
 
@@ -391,6 +392,7 @@ pub fn encode(key: Key) -> Option<u32> {
         Key::Backspace => KEY_BACKSPACE,
         Key::Tab => KEY_TAB,
         Key::CtrlC => KEY_CTRL_C,
+        Key::CtrlD => KEY_CTRL_D,
         Key::CtrlL => KEY_CTRL_L,
         Key::Up => KEY_UP,
         Key::Down => KEY_DOWN,
@@ -669,10 +671,11 @@ pub fn sys_host(handle: u64, op: u64, a: u64, b: u64) -> (u64, u64) {
 pub fn test_pty_unit() -> bool {
     let Some((t, host)) = Terminal::create_pty() else { return false };
     let mut ok = t.is_pty() && !Terminal::create().is_some_and(|c| c.is_pty());
+    ok &= t.host_push(&[KEY_CTRL_D + 1]) == Err(INVALID_ARGUMENT);
     ok &= t.host_push(&[0x07]) == Err(INVALID_ARGUMENT) && t.host_push(&[0xD800]) == Err(INVALID_ARGUMENT);
-    ok &= t.host_push(&['a' as u32, KEY_ENTER]) == Ok(2) && t.pending() == 2;
+    ok &= t.host_push(&['a' as u32, KEY_CTRL_D]) == Ok(2) && t.pending() == 2;
     let mut keys = [0u32; 4];
-    ok &= t.read(&mut keys) == 2 && keys[..2] == ['a' as u32, KEY_ENTER];
+    ok &= t.read(&mut keys) == 2 && keys[..2] == ['a' as u32, KEY_CTRL_D];
     let full = [u32::from(b'x'); READ_MAX];
     let mut typed = 0usize;
     while let Ok(n) = t.host_push(&full) {

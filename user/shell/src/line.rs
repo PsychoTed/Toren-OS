@@ -17,6 +17,7 @@ pub mod keys {
     pub const CTRL_L: u32 = BASE + 5;
     pub const UP: u32 = BASE + 6;
     pub const DOWN: u32 = BASE + 7;
+    pub const CTRL_D: u32 = BASE + 10;
 }
 
 #[derive(Clone, Copy)]
@@ -201,7 +202,7 @@ pub enum Typing {
 pub fn type_to_program(line: &mut Line, key: u32) -> Typing {
     match key {
         keys::ENTER => Typing::Line,
-        CTRL_D => Typing::Send,
+        keys::CTRL_D => Typing::Send,
         keys::BACKSPACE if line.pop() => Typing::Erase,
         // One column on the screen, so that it can be erased like any other.
         keys::TAB if line.push('\t') => Typing::Echo(' '),
@@ -211,9 +212,6 @@ pub fn type_to_program(line: &mut Line, key: u32) -> Typing {
         },
     }
 }
-
-/// Not a console key yet: the kernel drops it.
-const CTRL_D: u32 = 4;
 
 /// Tab completion of a command name.
 #[derive(Debug, PartialEq, Eq)]
@@ -371,11 +369,11 @@ mod tests {
         assert_eq!(key(keys::TAB), Typing::Echo(' '));
         assert_eq!(key(keys::BACKSPACE), Typing::Erase);
         assert_eq!(key('b'.into()), Typing::Echo('b'));
-        for ignored in [keys::UP, keys::CTRL_L, 7, u32::MAX] {
+        for ignored in [keys::UP, keys::CTRL_L, 4, 7, u32::MAX] {
             assert_eq!(key(ignored), Typing::None);
         }
         assert_eq!(key(keys::ENTER), Typing::Line);
-        assert_eq!(key(CTRL_D), Typing::Send);
+        assert_eq!(key(keys::CTRL_D), Typing::Send);
         assert_eq!(line.as_str(), "åb");
         let mut line = Line::EMPTY;
         assert_eq!(type_to_program(&mut line, keys::BACKSPACE), Typing::None);
