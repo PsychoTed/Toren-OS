@@ -7,7 +7,7 @@
 //! to the user's data. Every visible text is a Fluent message ID from
 //! `i18n/en.ftl` (CONTRIBUTING rule 6); this module never holds a label.
 //!
-//! An entry whose app is not installed yet (Files, Settings) stays in the
+//! An entry whose app or settings page does not exist yet stays in the
 //! tree, drawn dimmed; choosing it yields [`TreeAction::NotInstalled`] so the
 //! menu can say so instead of doing nothing.
 #![forbid(unsafe_code)]

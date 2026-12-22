@@ -1,0 +1,79 @@
+# Filer, filhanteraren (apps/files, ADR-0045).
+
+files-title = Filer
+
+back = Bakåt
+forward = Framåt
+up = Upp
+refresh = Uppdatera
+
+new-folder = Ny mapp
+rename = Byt namn
+cut = Klipp ut
+copy = Kopiera
+paste = Klistra in
+remove = Ta bort
+create = Skapa
+cancel = Avbryt
+stop = Stoppa
+
+places = Platser
+place-home = Hem
+place-documents = Dokument
+place-pictures = Bilder
+place-downloads = Hämtat
+place-music = Musik
+place-videos = Videor
+place-network = Nätverk
+network-later = Toren har inget nätverk än
+network-later-help = Delade mappar kommer att visas här.
+
+contents = Mappens innehåll
+name = Namn
+modified = Ändrad
+kind = Typ
+size = Storlek
+ascending = Lägst först
+descending = Högst först
+
+kind-folder = Mapp
+kind-file = Fil
+kind-typed = { $type }-fil
+kind-link = Länk
+size-bytes = { $n } B
+size-kb = { $n } kB
+size-mb = { $n } MB
+size-gb = { $n } GB
+
+items = { $n } objekt
+empty = Mappen är tom.
+new-folder-name = Den nya mappens namn: { $name }|
+rename-to = Nytt namn: { $name }|
+remove-file = Ta bort ”{ $name }” för gott?
+remove-folder = Ta bort ”{ $name }” och allt i den för gott?
+copying = Kopierar… { $n } klara
+removing = Tar bort… { $n } klara
+stopped = Stoppat. Det som hann bli klart finns kvar.
+cut-done = ”{ $name }” flyttas när du klistrar in.
+copy-done = ”{ $name }” kopieras när du klistrar in.
+links-skipped = Kopierat, men utan { $n ->
+    [one] en länk
+   *[other] { $n } länkar
+}.
+no-app = Ingen app kan öppna ”{ $name }” än.
+link-closed = Det här är en länk från ett Linuxprogram. Filer följer inte länkar.
+
+error-not-found = Den finns inte längre.
+error-denied = Det är inte tillåtet här.
+error-no-space = Disken är full.
+error-exists = Namnet är redan upptaget här.
+error-name = Ett namn får inte innehålla / eller vara längre än 255 byte.
+error-into-itself = En mapp kan inte läggas i sig själv.
+error-busy = Disken är upptagen. Försök igen.
+error-failed = Det gick inte.
+
+opening = Öppnar dina filer…
+access-off = Filer får inte se dina filer
+access-off-help = Slå på det i Appmenyn, under Appbehörigheter.
+access-none = Dina filer går inte att nå just nu
+try-again = Försök igen

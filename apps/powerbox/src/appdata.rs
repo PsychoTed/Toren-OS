@@ -4,6 +4,9 @@
 
 use alloc::vec::Vec;
 
+/// The one home there is until there are user accounts (ADR-0038).
+pub(crate) const HOME: &[u8] = b"/user";
+
 /// Where each app's private folders live today (ADR-0038 section 5 puts
 /// them in `/home/<user>/apps/<id>/` once homes exist; `/user` is the one
 /// home now). The file dialog never shows or grants anything below it.

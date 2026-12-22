@@ -1,0 +1,83 @@
+# status: machine-translated
+# Fichiers (apps/files, ADR-0045).
+
+files-title = Fichiers
+
+back = Précédent
+forward = Suivant
+up = Dossier parent
+refresh = Actualiser
+
+new-folder = Nouveau dossier
+rename = Renommer
+cut = Couper
+copy = Copier
+paste = Coller
+remove = Supprimer
+create = Créer
+cancel = Annuler
+stop = Arrêter
+
+places = Emplacements
+place-home = Dossier personnel
+place-documents = Documents
+place-pictures = Images
+place-downloads = Téléchargements
+place-music = Musique
+place-videos = Vidéos
+place-network = Réseau
+network-later = Toren n’a pas encore de réseau
+network-later-help = Les dossiers partagés seront affichés ici.
+
+contents = Contenu du dossier
+name = Nom
+modified = Modifié
+kind = Type
+size = Taille
+ascending = Croissant
+descending = Décroissant
+
+kind-folder = Dossier
+kind-file = Fichier
+kind-typed = Fichier { $type }
+kind-link = Lien
+size-bytes = { $n } o
+size-kb = { $n } Ko
+size-mb = { $n } Mo
+size-gb = { $n } Go
+
+items = { $n ->
+    [one] { $n } élément
+   *[other] { $n } éléments
+}
+empty = Ce dossier est vide.
+new-folder-name = Nom du nouveau dossier : { $name }|
+rename-to = Nouveau nom : { $name }|
+remove-file = Supprimer définitivement « { $name } » ?
+remove-folder = Supprimer définitivement « { $name } » et tout son contenu ?
+copying = Copie… { $n } terminés
+removing = Suppression… { $n } terminés
+stopped = Arrêté. Ce qui était terminé reste.
+cut-done = « { $name } » sera déplacé quand vous le collerez.
+copy-done = « { $name } » sera copié quand vous le collerez.
+links-skipped = Copié, mais sans { $n ->
+    [one] un lien
+   *[other] { $n } liens
+}.
+no-app = Aucune appli ne peut encore ouvrir « { $name } ».
+link-closed = C’est un lien créé par un programme Linux. Fichiers ne suit pas les liens.
+
+error-not-found = Il n’est plus là.
+error-denied = Ce n’est pas autorisé ici.
+error-no-space = Le disque est plein.
+error-exists = Ce nom est déjà pris ici.
+error-name = Un nom ne peut pas contenir / ni dépasser 255 octets.
+error-into-itself = Un dossier ne peut pas être placé dans lui-même.
+error-busy = Le disque est occupé. Réessayez.
+error-failed = Cela n’a pas fonctionné.
+
+opening = Ouverture de vos fichiers…
+access-off = Fichiers ne peut pas voir vos fichiers
+access-off-help = Activez-le dans le menu des apps, sous Autorisations des apps.
+access-none = Vos fichiers sont inaccessibles pour le moment
+try-again = Réessayer

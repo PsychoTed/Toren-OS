@@ -114,7 +114,8 @@
 //! - input: keys through widgets and [`App::key`], pointer through widgets
 //!   and [`Canvas::on_pointer`], [`App::timers`], focus with [`Task::Focus`];
 //! - files the user picks: [`Task::OpenFile`], [`Task::SaveFile`],
-//!   [`App::file_picked`];
+//!   [`App::file_picked`]; the whole home for the file manager,
+//!   [`Task::OpenHome`];
 //! - the semantic tree ([`Ui::semantics`]), Fluent texts ([`Text`]), theme
 //!   roles ([`Palette`]), logical pixels and output scale.
 //!
@@ -143,7 +144,8 @@ pub use canvas::{
     Canvas, CanvasPointer, Fit, Image, Paint, Path, Region, TextStyle, canvas, path, region,
 };
 pub use files::{
-    FileAccess, FileError, FileFilter, OpenFile, PickError, PickedFile, SaveFile, WantedPick,
+    EntryKind, FileAccess, FileError, FileFilter, Home, HomeAccess, HomeEntry, OpenFile, PickError,
+    PickedFile, SaveFile, WantedPick, visible,
 };
 pub use layout::{Rect, WidgetKey};
 pub use list::{List, SCROLL_BAR, list};
@@ -199,6 +201,11 @@ pub enum Task {
     /// exists, empty, when the answer comes: write it with
     /// [`PickedFile::replace`].
     SaveFile(SaveFile),
+    /// Open the user's whole home folder, without a dialog. Only for the
+    /// file manager (the manifest grant `home`, ADR-0045); any other app
+    /// gets [`PickError::NotAllowed`]. The answer comes to
+    /// [`App::home_opened`]. Ignored while a pick is open.
+    OpenHome,
 }
 
 /// An application.
@@ -406,6 +413,11 @@ pub trait App {
     fn file_picked(&self, _result: Result<PickedFile, PickError>) -> Option<Self::Message> {
         None
     }
+
+    /// The answer to [`Task::OpenHome`], once each time.
+    fn home_opened(&self, _result: Result<Home, PickError>) -> Option<Self::Message> {
+        None
+    }
 }
 
 /// What a window knows about its place on the desktop
@@ -562,7 +574,9 @@ enum Pick {
     /// Asked for; the backend has not seen it yet.
     Wanted(WantedPick),
     /// The backend has it and owes the app an answer.
-    Open,
+    Open {
+        home: bool,
+    },
 }
 
 /// One app in one window.
@@ -881,19 +895,25 @@ impl<A: App> Ui<A> {
             Task::ScrollTo(id, row) => self.scroll(&WidgetKey::Id(id), row),
             Task::OpenFile(open) => self.ask_file(false, open.write, String::new(), open.filter),
             Task::SaveFile(save) => self.ask_file(true, true, save.name, save.filter),
+            Task::OpenHome => self.ask(WantedPick {
+                home: true,
+                save: false,
+                write: false,
+                name: String::new(),
+                label: String::new(),
+                extensions: &[],
+            }),
             Task::None => {}
         }
         self.refocus();
     }
 
     fn ask_file(&mut self, save: bool, write: bool, name: String, filter: Option<FileFilter>) {
-        if !matches!(self.pick, Pick::None) {
-            return;
-        }
         let (label, extensions) = filter.map_or((String::new(), &[][..]), |filter| {
             (filter.label.resolve(&self.localizer), filter.extensions)
         });
-        self.pick = Pick::Wanted(WantedPick {
+        self.ask(WantedPick {
+            home: false,
             save,
             write,
             name,
@@ -902,12 +922,19 @@ impl<A: App> Ui<A> {
         });
     }
 
+    fn ask(&mut self, wanted: WantedPick) {
+        if matches!(self.pick, Pick::None) {
+            self.pick = Pick::Wanted(wanted);
+        }
+    }
+
     /// The pick the app asked for, once: the backend (or a test) shows the
-    /// dialog and answers with [`Ui::set_file_picked`].
+    /// dialog and answers with [`Ui::set_file_picked`], or for the home with
+    /// [`Ui::set_home_opened`].
     pub fn take_pick(&mut self) -> Option<WantedPick> {
         match core::mem::replace(&mut self.pick, Pick::None) {
             Pick::Wanted(wanted) => {
-                self.pick = Pick::Open;
+                self.pick = Pick::Open { home: wanted.home };
                 Some(wanted)
             }
             other => {
@@ -918,14 +945,31 @@ impl<A: App> Ui<A> {
     }
 
     /// The answer to the pick from [`Ui::take_pick`] ([`App::file_picked`]).
-    /// Ignored if none is open.
+    /// Ignored if none is open. An error may also be the home's, so that a
+    /// backend can end any pick without knowing which it was.
     pub fn set_file_picked(&mut self, result: Result<PickedFile, PickError>) {
-        if !matches!(self.pick, Pick::Open) {
-            return;
+        let home = match self.pick {
+            Pick::Open { home } => home,
+            _ => return,
+        };
+        if home {
+            return self.set_home_opened(Err(result.err().unwrap_or(PickError::Failed)));
         }
         // Before the app hears it, so that it may ask again.
         self.pick = Pick::None;
         if let Some(message) = self.app.file_picked(result) {
+            self.send(message);
+        }
+    }
+
+    /// The answer to [`Task::OpenHome`] ([`App::home_opened`]). Ignored if
+    /// the app does not wait for it.
+    pub fn set_home_opened(&mut self, result: Result<Home, PickError>) {
+        if !matches!(self.pick, Pick::Open { home: true }) {
+            return;
+        }
+        self.pick = Pick::None;
+        if let Some(message) = self.app.home_opened(result) {
             self.send(message);
         }
     }
@@ -1284,7 +1328,8 @@ impl<A: App> Ui<A> {
     }
 
     /// An arrow key in a focused canvas with regions: move to the nearest
-    /// region that way (from nothing: the first region). True if used.
+    /// region that way (from nothing: the first region). True if used: a
+    /// canvas that is one button leaves the arrows to the app.
     fn arrow(&mut self, key: &Key) -> bool {
         let (dx, dy) = match key {
             Key::Named(Named::ArrowLeft) => (-1.0, 0.0),
@@ -1300,7 +1345,7 @@ impl<A: App> Ui<A> {
             None => canvas.regions.first().map(|r| r.id),
             Some(from) => canvas.neighbour(from, dx, dy),
         };
-        if canvas.regions.is_empty() {
+        if canvas.regions.is_empty() || (canvas.regions.len() == 1 && self.region.is_some()) {
             return false;
         }
         if let Some(target) = target {

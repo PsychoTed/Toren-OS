@@ -192,8 +192,13 @@ ram-sparse               uefi max     2 sparse_memory   selftest
 fi
 
 if [ "$VIRTUAL_GUEST" = 1 ]; then
-    if [ "${TEST_GUEST_CASE:-}" = driver_vm ] && [ "$VIRTUAL_GUEST_ACCEL" = tcg ]; then
-        CASES="driver-vm bios max,+svm,+npt 1 driver_vm release"
+    if [ "${TEST_GUEST_CASE:-}" = driver_vm ]; then
+        guest_cpu=host
+        [ "$VIRTUAL_GUEST_ACCEL" = tcg ] && guest_cpu=max,+svm,+npt
+        CASES="
+driver-vm                  bios $guest_cpu 1 driver_vm                  release
+driver-vm-usb              bios $guest_cpu 1 driver_vm_usb              release
+"
     elif [ "$VIRTUAL_GUEST_ACCEL" = tcg ]; then
         # Emulated AMD virtualization, so any machine can run it. Intel's is not emulated by QEMU.
         CASES="
@@ -206,7 +211,7 @@ virtual-machine-smp        bios max,+svm,+npt 2 virtual_machine            relea
     else
         CASES="virtual-guest bios host 1 ${TEST_GUEST_CASE:-virtual_guest} release"
     fi
-    FILTER=
+    FILTER=${TEST_FILTER:-}
 fi
 
 # Build one ISO per kernel and test value (only limine.conf differs).
@@ -224,7 +229,7 @@ make_iso() {
     [ "$kernel" = selftest ] && root=$ISO_ROOT_SELFTEST
     [ -f "$dir.iso" ] && return
     cp -r "$root" "$dir"
-    if [ "$value" = driver_vm ]; then
+    if [[ "$value" = driver_vm* ]]; then
         cp "$DRIVER_VM_LINUX" "$dir/boot/user/driver-vm-linux"
         cp "$DRIVER_VM_RAMDISK" "$dir/boot/user/driver-vm-ramdisk"
     fi
@@ -234,7 +239,7 @@ make_iso() {
         cp "$LINUX_PROGRAMS"/* "$dir/boot/user/"
     fi
     # The ordinary boot: the network service starts with the desktop's services.
-    [ "$value" = usb_net ] && cmdline="lang=en keymap=us"
+    [[ "$value" = @(usb_net|driver_vm_usb) ]] && cmdline="lang=en keymap=us"
     printf 'timeout: 0\n\n/Toren OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    cmdline: %s\n' \
         "$cmdline" > "$dir/boot/limine/limine.conf"
     # Kernel selftests measure resource ownership without desktop services.
@@ -322,7 +327,7 @@ run_case_once() {
             -device usb-kbd,bus=xhci.0,port=1.1,id=usbkbd
             -device usb-hub,bus=xhci.0,port=1.3
             -device usb-mouse,bus=xhci.0,port=1.3.2)
-    elif [[ "$name" = usb-net ]]; then
+    elif [[ "$name" = @(usb-net|driver-vm-usb) ]]; then
         # QEMU's own network behind the adapter, which nothing outside sees.
         devices=(-device qemu-xhci,id=xhci -netdev user,id=net0,restrict=on
             -device usb-net,id=adapter,netdev=net0,bus=xhci.0)
@@ -638,8 +643,8 @@ run_case_once() {
         python3 -I tests/linux_programs.py "$OUT/$name.mon" "$OUT/$name.log" "$LINUX_PROGRAMS" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
-    if [[ "$name" = usb-net ]]; then
-        python3 -I tests/usb_net.py "$OUT/$name.mon" "$OUT/$name.log" >"$OUT/$name.input" 2>&1 &
+    if [[ "$name" = @(usb-net|driver-vm-usb) ]]; then
+        python3 -I tests/usb_net.py "$OUT/$name.mon" "$OUT/$name.log" "$name" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
     if [[ "$name" = hwtest-* ]]; then
@@ -662,7 +667,7 @@ run_case_once() {
         wait "$input_pid" || input_rc=$?
     fi
     # These end when their input script has judged the run and stopped QEMU.
-    [[ "$name" = @(linux-programs|usb-net) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
+    [[ "$name" = @(linux-programs|usb-net|driver-vm-usb) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
     [[ -n "$events_pid" ]] && wait "$events_pid"
     kill "$wpid" 2>/dev/null
     wait "$wpid" 2>/dev/null
@@ -1125,8 +1130,8 @@ sys.exit(0 if ok else 1)
     fi
     # The right kernel, and (self-test kernel) every self-test in it: a
     # self-test lost to a wrong `cfg` or a mixed-up ISO fails the case.
-    # `linux-programs` and `usb-net` are ordinary boots, where the kernel prints no test lines.
-    if [[ "$verdict" = OK && "$name" != @(linux-programs|usb-net) ]]; then
+    # `linux-programs`, `usb-net` and `driver-vm-usb` are ordinary boots, where the kernel prints no test lines.
+    if [[ "$verdict" = OK && "$name" != @(linux-programs|usb-net|driver-vm-usb) ]]; then
         local build want_built=0 want_tests=0
         [ "$kernel" = selftest ] && { want_built=1; want_tests=$SELFTESTS; }
         build=$(grep -a -m1 '^TEST: build ' "$OUT/$name.log" | tr -d '\r')

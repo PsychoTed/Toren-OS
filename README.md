@@ -46,7 +46,7 @@ The reasons are in [docs/DESIGN.md](docs/DESIGN.md).
 |⬜|**Verified boot and signed updates**|Designed, planned for 0.8|
 |⬜|**Snapshots to roll back to**|Built and tested in the file system library, not usable in Toren yet|
 |⬜|**Device isolation (IOMMU)**|Hardware is detected, nothing is enforced|
-|⬜|**Linux drivers in a virtual machine**|For network cards, kept away from the rest of the system. Boots in a test build only|
+|⬜|**Linux drivers in a virtual machine**|For network cards, kept away from the rest of the system. In a test build in QEMU, Toren gets online through one|
 
 **[The full list, with the limits of each one](docs/SECURITY_MODEL.md#protections-what-exists-today)** ·
 [Threat model](docs/THREAT_MODEL.md) · [Report a vulnerability](SECURITY.md)

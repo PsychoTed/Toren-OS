@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 use crate::menu_tree::{Row, Target, app};
+use crate::picker::GRANT_HOME;
 
 /// One app the launcher can start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,7 +15,8 @@ pub struct App {
     /// The menu and dock label (a message ID in the desktop's texts).
     pub label: &'static str,
     /// The grant bits its manifest asks for (docs/ABI.md, "Session
-    /// launcher"); the kernel gives no more.
+    /// launcher"); the kernel gives no more. [`GRANT_HOME`] is not for the
+    /// kernel: the powerbox acts on it.
     pub grants: u32,
 }
 
@@ -25,7 +27,7 @@ include!(concat!(env!("OUT_DIR"), "/apps.rs"));
 pub fn request(index: usize, out: &mut [u8; 28]) -> Option<usize> {
     let app = APPS.get(index)?;
     let name = app.id.as_bytes();
-    out[..4].copy_from_slice(&app.grants.to_le_bytes());
+    out[..4].copy_from_slice(&(app.grants & !GRANT_HOME).to_le_bytes());
     out.get_mut(4..4 + name.len())?.copy_from_slice(name);
     Some(4 + name.len())
 }

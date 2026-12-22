@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The devices the guest finds: a serial port, a network card and an I/O APIC. Everything else answers as an empty bus does.
+//! The devices the guest finds: a serial port, a network card, a pipe for a USB device and an I/O APIC. Everything else answers as an empty bus does.
 
 use super::ioapic::{self, IoApic};
 use super::net::Net;
+use super::port::Port;
 use super::uart::{self, Uart};
 use super::virtio;
 
@@ -19,12 +20,17 @@ pub struct Devices {
     ioapic: IoApic,
     uart: Uart,
     pub net: Net,
+    pub usb: Port,
 }
 
-/// Where Linux finds the network card, and its interrupt line. It is told on its command line ([`CARDS`]).
+/// Where Linux finds the network card and the USB pipe, and their interrupt lines. It is told on its command line
+/// ([`CARDS`]).
 const NET: u64 = 0xd000_0000;
 const NET_LINE: usize = 5;
-pub const CARDS: &str = "virtio_mmio.device=0x200@0xd0000000:5";
+const USB: u64 = 0xd000_1000;
+const USB_LINE: usize = 6;
+pub const CARDS: &str =
+    "virtio_mmio.device=0x200@0xd0000000:5 virtio_mmio.device=0x200@0xd0001000:6";
 /// The guest's end of the cable between it and Toren. Nobody else sees it.
 const NET_ADDRESS: [u8; 6] = [2, 0, 0, 0, 0, 1];
 const _: () = assert!(virtio::SIZE == 0x200 && NET == 0xd000_0000 && NET_LINE == 5);
@@ -39,6 +45,7 @@ impl Devices {
             ioapic: IoApic::new(),
             uart: Uart::new(),
             net: Net::new(NET_ADDRESS),
+            usb: Port::new("usb"),
         }
     }
 
@@ -72,35 +79,40 @@ impl Devices {
     pub fn memory_read(&mut self, address: u64, width: usize) -> u64 {
         match Self::ioapic_register(address, width) {
             Some(offset) => self.ioapic.read(offset).into(),
-            None => match Self::net_register(address) {
-                Some(offset) => self.net.read(offset, width).into(),
-                None => u64::MAX,
+            None => match (Self::card(NET, address), Self::card(USB, address)) {
+                (Some(offset), _) => self.net.read(offset, width).into(),
+                (_, Some(offset)) => self.usb.read(offset, width).into(),
+                _ => u64::MAX,
             },
         }
     }
 
-    /// Answers `true` if the network card may have frames from the guest: [`Net::sent`].
+    /// Answers `true` if the guest wants something of the network card or the USB pipe.
     pub fn memory_write(&mut self, address: u64, width: usize, value: u64) -> bool {
         if let Some(offset) = Self::ioapic_register(address, width) {
             self.ioapic.write(offset, value as u32);
-        } else if let Some(offset) = Self::net_register(address) {
+        } else if let Some(offset) = Self::card(NET, address) {
             return self.net.write(offset, width, value as u32);
+        } else if let Some(offset) = Self::card(USB, address) {
+            return self.usb.write(offset, width, value as u32);
         }
         false
     }
 
-    /// The interrupt to give the guest after the network card was used, if it has something to say. One
-    /// too many does no harm.
-    pub fn net_interrupt(&self) -> Option<u8> {
-        self.net
-            .interrupt()
-            .then(|| self.ioapic.raise(NET_LINE))
-            .flatten()
+    /// The interrupts to give the guest after a card was used, if they have something to say. One too many does no
+    /// harm.
+    pub fn interrupts(&self) -> impl Iterator<Item = u8> {
+        [
+            (self.net.interrupt(), NET_LINE),
+            (self.usb.interrupt(), USB_LINE),
+        ]
+        .into_iter()
+        .filter_map(|(news, line)| news.then(|| self.ioapic.raise(line)).flatten())
     }
 
-    fn net_register(address: u64) -> Option<u64> {
+    fn card(at: u64, address: u64) -> Option<u64> {
         address
-            .checked_sub(NET)
+            .checked_sub(at)
             .filter(|offset| *offset < virtio::SIZE)
     }
 
@@ -141,37 +153,38 @@ mod tests {
     }
 
     #[test]
-    fn the_network_card_is_where_linux_is_told() {
-        let (address, line) = CARDS
-            .strip_prefix("virtio_mmio.device=0x200@0x")
-            .and_then(|place| place.split_once(':'))
-            .unwrap();
-        let address = u64::from_str_radix(address, 16).unwrap();
-        let line: u64 = line.parse().unwrap();
-        let mut devices = Devices::new();
-        // The input's vector: 0x41.
-        devices.memory_write(ioapic::ADDRESS, 4, 0x10 + 2 * line);
-        devices.memory_write(ioapic::ADDRESS + 0x10, 4, 0x41);
-        assert_eq!(
-            devices.memory_read(address, 4),
-            u32::from_le_bytes(*b"virt").into()
-        );
-        assert_eq!(devices.net_interrupt(), None);
-        crate::virtio::tests::start::<2>(
-            |offset, value| {
+    fn the_cards_are_where_linux_is_told() {
+        for (card, queues) in CARDS.split(' ').zip([2, 6]) {
+            let (address, line) = card
+                .strip_prefix("virtio_mmio.device=0x200@0x")
+                .and_then(|place| place.split_once(':'))
+                .unwrap();
+            let address = u64::from_str_radix(address, 16).unwrap();
+            let line: u64 = line.parse().unwrap();
+            let mut devices = Devices::new();
+            // The input's vector: 0x41.
+            devices.memory_write(ioapic::ADDRESS, 4, 0x10 + 2 * line);
+            devices.memory_write(ioapic::ADDRESS + 0x10, 4, 0x41);
+            assert_eq!(
+                devices.memory_read(address, 4),
+                u32::from_le_bytes(*b"virt").into()
+            );
+            assert_eq!(devices.interrupts().count(), 0);
+            let mut write = |offset, value: u32| {
                 devices.memory_write(address + offset, 4, value.into());
-            },
-            0,
-        );
-        // A look at a queue in memory that is not there: the card stops, and says so.
-        let nowhere = crate::memory::tests::Ram(Vec::new());
-        assert_eq!(
-            devices
-                .net
-                .sent(&mut { nowhere }, &mut [0; super::super::net::FRAME_MAX]),
-            None
-        );
-        assert_eq!(devices.net_interrupt(), Some(0x41));
+            };
+            // A look at a queue in memory that is not there: the card stops, and says so.
+            let mut nowhere = crate::memory::tests::Ram(Vec::new());
+            if queues == 2 {
+                crate::virtio::tests::start::<2>(&mut write, 0);
+                let frame = &mut [0; super::super::net::FRAME_MAX];
+                assert_eq!(devices.net.sent(&mut nowhere, frame), None);
+            } else {
+                crate::virtio::tests::start::<6>(&mut write, 2);
+                devices.usb.control(&mut nowhere);
+            }
+            assert_eq!(devices.interrupts().collect::<Vec<_>>(), [0x41]);
+        }
     }
 
     #[test]

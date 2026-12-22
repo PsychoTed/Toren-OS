@@ -67,8 +67,8 @@ a capability we do not have yet.
 **Where the first apps stand (John, 2026-12-20).** Echo Grid (mine finder), Halo Deal (solitaire) and
 Ion Weave (brick breaker) exist. They are test apps for the toolkit, built only from the public docs;
 their look is polished later. The next two docs-only test apps, a space shooter (own name and art) and
-the text editor, wait until the pending toolkit changes have landed. Files comes after that, once its
-groundwork is in place.
+the text editor, wait until the pending toolkit changes have landed. The first version of Files exists
+(2026-12-22).
 
 ## Per app
 
@@ -98,6 +98,9 @@ The everyday app after the terminal. Shows the user's own TFS volumes, the snaps
 folder ("previous versions") and foreign disks through the read-only `fsread` service.
 It is the powerbox's natural home: when another app asks for a file, the picker is a trusted
 surface of the system, not Files itself (ADR-0027).
+
+The first version (`apps/files`, [ADR-0045](adr/0045-the-file-managers-access-to-the-home-folder.md))
+shows the home folder. Snapshots, foreign disks and a wastebasket are not in it yet.
 
 ### Text editor
 

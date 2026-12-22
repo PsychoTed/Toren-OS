@@ -2,9 +2,9 @@
 
 How Toren gets a machine online without the user looking for a driver. The architecture is
 [ADR-0032](adr/0032-network-stack-and-browser-track.md) (everything in user mode, network as a
-capability); this file is the driver plan and the status. **No network works yet**: `net-service` runs, and the
-shell's `net` and `ping` ask it, and `xhci-driver` can drive a standard USB adapter, but the kernel does not
-connect the two yet (step 2).
+capability); this file is the driver plan and the status. **Today** Toren gets online through a standard
+USB network adapter, tried in QEMU only (step 2). The driver VM does the same there with Linux's drivers, but no image has
+it yet.
 
 **The rule:** the network driver is the one driver that can never be downloaded, because every other
 download goes through it. So it is on every ISO and every installed disk, and nobody has to buy an adapter
@@ -82,7 +82,7 @@ USB adapter / phone          Linux driver VM         native driver, if any
   partition table instead of the disk driver.
 * **The link interface is neutral:** `net-service` does not know whether a driver, the VM or a test is behind it.
   A driver offers a link with one call to `net-service` (address, frame size, framing, shared memory and a
-  notification; `user/net-link.rs`, the driver's part in `user/net-device.rs`). After that no frame needs a call, so a slow or dead `net-service`
+  notification; `user/net-link.rs`, the driver's part in `user/net-device.rs` and `user/link-device.rs`). After that no frame needs a call, so a slow or dead `net-service`
   never blocks the USB keyboard.
 * **Neither side can crash the other.** There are two memory objects, one per direction. Each side writes
   only its own, which it created and nobody can take away, and maps the other's read-only: if that one is

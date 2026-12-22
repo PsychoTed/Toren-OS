@@ -350,6 +350,8 @@ pub(crate) fn start_pci_keyboard(
     grants.push(Grant { name: "input-source", object: Object::InputSource(source), rights: crate::cap::rights::SEND, under: None, flags: 0 });
     // A USB network adapter offers its link here (docs/NETWORK.md).
     grants.extend(crate::net::driver_grant());
+    #[cfg(feature = "hypervisor")]
+    grants.extend(crate::virtual_guest::host::usb_driver_grant());
     let result = start_module(module, "keyboard", &grants);
     if result.is_err() {
         crate::arch::pci::cancel_assignment(&device, root);

@@ -6,6 +6,7 @@ members = [
     "toren-app",
     "calculator",
     "echo-grid",
+    "files",
     "powerbox",
     "halo-deal",
     "ion-weave",

@@ -87,15 +87,15 @@ pub enum PickError {
     Failed,
 }
 
-/// Why reading or replacing a picked file failed.
+/// Why a file operation failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FileError {
-    /// The file was deleted.
+    /// The file or folder is gone.
     NotFound,
     /// The user took the app's access back.
     Revoked,
-    /// The file was opened read only.
+    /// Opened read only, or a place the app may not touch.
     Denied,
     /// The disk is locked.
     Locked,
@@ -105,6 +105,16 @@ pub enum FileError {
     NoSpace,
     /// The file service is busy with other saves; try again.
     Busy,
+    /// That name is taken ([`Home`]).
+    Exists,
+    /// The folder has something in it ([`Home::remove`]).
+    NotEmpty,
+    /// A name no file can have ([`Home`]).
+    InvalidName,
+    /// A folder cannot be moved into itself ([`Home::rename`]).
+    IntoItself,
+    /// A file where a folder is needed, or the other way round ([`Home`]).
+    WrongKind,
     /// Any other failure.
     Failed,
 }
@@ -172,12 +182,119 @@ impl fmt::Debug for PickedFile {
     }
 }
 
+/// What a name in [`Home`] stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryKind {
+    File,
+    Folder,
+    /// A symbolic link. It can be moved and removed, not opened or copied.
+    Link,
+}
+
+/// One name in a folder ([`Home::list`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HomeEntry {
+    /// Data chosen by whoever named the file: any bytes but `/` and NUL,
+    /// perhaps not UTF-8, perhaps with invisible characters.
+    pub name: Vec<u8>,
+    pub kind: EntryKind,
+    /// Bytes; 0 for a folder.
+    pub size: u64,
+    /// Last change, nanoseconds since 1970 (UTC).
+    pub modified_ns: u64,
+}
+
+/// What a backend (or a test's fake) does for a [`Home`].
+pub trait HomeAccess: Send + Sync {
+    fn writable(&self) -> bool;
+    fn list(&self, folder: &[u8]) -> Result<Vec<HomeEntry>, FileError>;
+    fn make_folder(&self, path: &[u8]) -> Result<(), FileError>;
+    fn remove(&self, path: &[u8]) -> Result<(), FileError>;
+    fn rename(&self, from: &[u8], to: &[u8]) -> Result<(), FileError>;
+    fn copy(&self, from: &[u8], to: &[u8], offset: u64) -> Result<(u64, u64), FileError>;
+}
+
+/// The user's whole home folder, for the file manager alone
+/// ([`Task::OpenHome`](super::Task::OpenHome), ADR-0045). The settings and
+/// other apps' private data are not in it. Paths are relative: names
+/// separated by `/`, the home itself empty. Each call is short, but the
+/// window waits meanwhile. Every call fails with [`FileError::Revoked`] from
+/// the moment the user turns the access off.
+#[derive(Clone)]
+pub struct Home {
+    access: Arc<dyn HomeAccess>,
+    place: String,
+}
+
+impl Home {
+    /// For backends, and for tests.
+    pub fn new(access: impl HomeAccess + 'static) -> Self {
+        Self {
+            access: Arc::new(access),
+            place: String::new(),
+        }
+    }
+
+    /// For backends: see [`Home::place`].
+    pub fn at(mut self, place: impl Into<String>) -> Self {
+        self.place = place.into();
+        self
+    }
+
+    /// The place in the home that the user opened the app for in the Apps
+    /// menu: `documents`, `pictures`, `downloads`, `music`, `videos`, or
+    /// anything else for the home itself.
+    pub fn place(&self) -> &str {
+        &self.place
+    }
+
+    /// False if the user turned changing off: only [`Home::list`] works.
+    pub fn writable(&self) -> bool {
+        self.access.writable()
+    }
+
+    /// Everything in a folder, in no order worth showing.
+    pub fn list(&self, folder: &[u8]) -> Result<Vec<HomeEntry>, FileError> {
+        self.access.list(folder)
+    }
+
+    pub fn make_folder(&self, path: &[u8]) -> Result<(), FileError> {
+        self.access.make_folder(path)
+    }
+
+    /// Remove a file, a link or an empty folder, for good.
+    pub fn remove(&self, path: &[u8]) -> Result<(), FileError> {
+        self.access.remove(path)
+    }
+
+    /// Move or rename in one step. Never replaces anything.
+    pub fn rename(&self, from: &[u8], to: &[u8]) -> Result<(), FileError> {
+        self.access.rename(from, to)
+    }
+
+    /// Copy the next part of a file. Start at `offset` 0, which makes `to`
+    /// and never replaces anything; go on with the offset returned until it
+    /// reaches the size, returned second. Remove `to` if you give up.
+    pub fn copy(&self, from: &[u8], to: &[u8], offset: u64) -> Result<(u64, u64), FileError> {
+        self.access.copy(from, to, offset)
+    }
+}
+
+impl fmt::Debug for Home {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Home").finish_non_exhaustive()
+    }
+}
+
 /// A pick the app asked for, its texts in the user's language: what the
 /// backend sends on ([`Ui::take_pick`](super::Ui::take_pick)).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WantedPick {
     /// The save dialog instead of the open dialog.
     pub save: bool,
+    /// The home folder without a dialog ([`Task::OpenHome`](super::Task::OpenHome));
+    /// nothing else is set then.
+    pub home: bool,
     /// Read-write instead of read only. Always set for a save.
     pub write: bool,
     /// The suggested name of a save, as the app gave it.
@@ -185,4 +302,45 @@ pub struct WantedPick {
     /// The filter's label, empty without a filter.
     pub label: String,
     pub extensions: &'static [&'static str],
+}
+
+/// A name that somebody else chose, as an app shows it: characters that draw nothing or reorder
+/// text (controls, and Unicode's default ignorables, which include every
+/// bidi control) become a visible `[U+XXXX]`, so two names that would look
+/// the same never do (GUI-057, ADR-0037 section 8).
+pub fn visible(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if ch.is_control() || default_ignorable(ch) || matches!(ch, '\u{2028}' | '\u{2029}') {
+            out.push_str(&alloc::format!("[U+{:04X}]", ch as u32));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+// Unicode 16.0 Default_Ignorable_Code_Point, as the compositor's title
+// filter (user/gui-control-server/src/title.rs).
+fn default_ignorable(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
 }

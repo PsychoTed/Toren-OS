@@ -36,6 +36,9 @@ page-title = Permissions: { $app }
 page-intro = What { $app } may do. Changes take effect at once.
 page-files = May ask to open and save files
 page-write = May change the files it opens, and folders
+# For the file manager, which has the whole home folder (ADR-0045).
+page-home = May see everything in your home folder, except settings and what other apps keep for themselves
+page-home-write = May change, move and delete it
 page-nothing-declared = This app cannot ask for files.
 page-granted = Files and folders it may use:
 page-none = Nothing yet.

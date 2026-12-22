@@ -25,8 +25,9 @@ CATEGORIES = {"AudioVideo", "Development", "Education", "Game", "Graphics", "Net
               "Office", "Science", "Settings", "System", "Utility"}
 
 # Apps the desktop itself opens by ID: the Settings group of the Apps menu has
-# an entry per page of this one. The settings service's endpoint has the same name.
-SYSTEM_APPS = {"settings"}
+# an entry per page of `settings`, and Places opens `files`, the one app that may ask for the home
+# folder (ADR-0045). The settings service's and the file service's endpoints have the same names.
+SYSTEM_APPS = {"files", "settings"}
 
 
 def main(argv):

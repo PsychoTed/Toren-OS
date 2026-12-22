@@ -2,6 +2,7 @@
 
 - **Status:** Decided (John, 2026-12-20)
 - **Type:** Architecture
+- **Amended by:** [ADR-0045](0045-the-file-managers-access-to-the-home-folder.md) (the grant `home`)
 - **Supplements:** [ADR-0019](0019-gui-in-user-mode.md), [ADR-0025](0025-secure-attention-key-and-display-path.md), [ADR-0027](0027-app-sandboxing-policy.md), [ADR-0029](0029-app-facing-rust-api.md), [ADR-0033](0033-app-toolkit-api.md), [ADR-0036](0036-app-manifests-and-the-apps-menu.md)
 - **Date:** 2026-12-20
 

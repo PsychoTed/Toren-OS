@@ -145,3 +145,98 @@ fn an_app_may_ask_again_from_the_answer() {
     ui.set_file_picked(Err(PickError::Busy));
     assert!(ui.take_pick().unwrap().write);
 }
+
+/// Asks for the home at `h`, and again when it is refused.
+#[derive(Default)]
+struct Browser {
+    home: Option<Home>,
+    refused: Vec<PickError>,
+}
+
+#[derive(Clone, Debug)]
+enum HomeMsg {
+    Ask,
+    Opened(Result<Home, PickError>),
+}
+
+impl App for Browser {
+    type Message = HomeMsg;
+    fn title(&self) -> Text {
+        Text::id(MsgId("title"))
+    }
+    fn view(&self) -> Element<'_, HomeMsg> {
+        label(Text::id(MsgId("title")))
+    }
+    fn key(&self, _: &KeyEvent) -> Option<HomeMsg> {
+        Some(HomeMsg::Ask)
+    }
+    fn update(&mut self, message: HomeMsg) -> Task {
+        match message {
+            HomeMsg::Ask => return Task::OpenHome,
+            HomeMsg::Opened(Ok(home)) => self.home = Some(home),
+            HomeMsg::Opened(Err(why)) => self.refused.push(why),
+        }
+        Task::None
+    }
+    fn home_opened(&self, result: Result<Home, PickError>) -> Option<HomeMsg> {
+        Some(HomeMsg::Opened(result))
+    }
+}
+
+struct Empty;
+impl HomeAccess for Empty {
+    fn writable(&self) -> bool {
+        false
+    }
+    fn list(&self, _: &[u8]) -> Result<Vec<HomeEntry>, FileError> {
+        Ok(Vec::new())
+    }
+    fn make_folder(&self, _: &[u8]) -> Result<(), FileError> {
+        Err(FileError::Denied)
+    }
+    fn remove(&self, _: &[u8]) -> Result<(), FileError> {
+        Err(FileError::Denied)
+    }
+    fn rename(&self, _: &[u8], _: &[u8]) -> Result<(), FileError> {
+        Err(FileError::Denied)
+    }
+    fn copy(&self, _: &[u8], _: &[u8], _: u64) -> Result<(u64, u64), FileError> {
+        Err(FileError::Denied)
+    }
+}
+
+#[test]
+fn the_home_is_answered_apart_from_files() {
+    let environment = Environment {
+        language: "en",
+        translations: &[("en", "title = Files\n")],
+        keyboard: Layout::Us,
+        palette: Palette::NIGHT,
+        fonts: Vec::new(),
+    };
+    let size = Size {
+        width: 200,
+        height: 100,
+    };
+    let mut ui = Ui::new(Browser::default(), environment, size).unwrap();
+    ui.set_home_opened(Ok(Home::new(Empty)));
+    assert!(ui.app().home.is_none(), "nothing was asked");
+    ui.key(O, true);
+    assert!(ui.take_pick().unwrap().home);
+    // A backend that lost its desktop ends any pick the same way.
+    ui.set_file_picked(Err(PickError::Unavailable));
+    ui.key(S, true);
+    ui.take_pick().unwrap();
+    // A file is no home.
+    ui.set_file_picked(Ok(PickedFile::new("a", Fake(Arc::default()))));
+    assert_eq!(
+        ui.app().refused,
+        [PickError::Unavailable, PickError::Failed]
+    );
+    ui.key(O, true);
+    ui.take_pick().unwrap();
+    ui.set_home_opened(Ok(Home::new(Empty)));
+    let home = ui.app().home.as_ref().unwrap();
+    assert!(!home.writable());
+    assert_eq!(home.list(b""), Ok(Vec::new()));
+}
