@@ -101,6 +101,7 @@ patch and rerun the Intel and AMD guest tests when updating this dependency.
 | `src/vmx/vcpu.rs`, `src/svm/vcpu.rs` | A finished instruction ends the interrupt shadow of STI and MOV SS. |
 | `src/vmx/vcpu.rs`, `src/pending_event.rs`, `src/lib.rs` | A virtual CPU can move to another CPU between runs: `bind` sets the EPT pointer and flushes, and only a bound one is cleared when dropped. |
 | `src/vmx/vcpu.rs`, `src/svm/vcpu.rs`, `src/types.rs`, `src/pending_event.rs` | Guest addresses wrap instead of overflowing, an instruction has at most 15 bytes, running out of memory is an error, and so is an exit or access that cannot be handled (DOS-245). |
+| `src/pending_event.rs` | An exception goes before the interrupts that wait, so a blocked one cannot make the queue grow (DOS-253). |
 | `src/host.rs`, `src/vmx/vcpu.rs`, `src/svm/vcpu.rs` | Require a host protection check after VM exit and before restoring interrupts or dispatching the exit (DOS-054). |
 
 ## GUI component research spike

@@ -72,13 +72,7 @@ fn load(client: Client) -> Option<u64> {
     Some(revision)
 }
 
-core::arch::global_asm!(
-    ".global theme_watch_entry",
-    "theme_watch_entry:",
-    "call {main}",
-    "ud2",
-    main = sym watch_main,
-);
+libtoren::thread_entry!("theme_watch_entry", watch_main);
 
 unsafe extern "C" {
     fn theme_watch_entry();

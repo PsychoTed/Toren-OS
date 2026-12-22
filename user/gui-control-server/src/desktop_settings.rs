@@ -114,13 +114,7 @@ impl Writer {
     }
 }
 
-core::arch::global_asm!(
-    ".global settings_writer_entry",
-    "settings_writer_entry:",
-    "call {main}",
-    "ud2",
-    main = sym writer_main,
-);
+libtoren::thread_entry!("settings_writer_entry", writer_main);
 
 unsafe extern "C" {
     fn settings_writer_entry();

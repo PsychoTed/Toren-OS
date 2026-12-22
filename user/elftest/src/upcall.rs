@@ -39,9 +39,8 @@ const RBX: usize = 1;
 const RSP: usize = 7;
 const RIP: usize = 16;
 const FLAGS: usize = 17;
+/// Then the error code and the address.
 const CAUSE: usize = 18;
-const ERROR: usize = 19;
-const ADDRESS: usize = 20;
 const WORDS: usize = 21;
 
 const TRAP: u64 = 1 << 8;

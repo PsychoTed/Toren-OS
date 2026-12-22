@@ -168,13 +168,7 @@ impl Host {
     }
 }
 
-core::arch::global_asm!(
-    ".global toren_app_ui_entry",
-    "toren_app_ui_entry:",
-    "call {main}",
-    "ud2",
-    main = sym ui_main,
-);
+libtoren::thread_entry!("toren_app_ui_entry", ui_main);
 
 unsafe extern "C" {
     #[link_name = "toren_app_ui_entry"]

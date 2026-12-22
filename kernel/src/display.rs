@@ -341,6 +341,14 @@ pub fn test_display() -> bool {
             use crate::input::{KIND_BUTTON, KIND_KEY};
             check("arrival_order", count == 4 && got[..4].iter().map(|e| (e.kind, e.value)).eq([(KIND_BUTTON, 1), (KIND_KEY, 1), (KIND_BUTTON, 0), (KIND_KEY, 0)]));
             s.input.reset(true);
+            // PS/2 bytes nobody took yet come before a driver's later events (DOS-251).
+            crate::arch::inject_raw_input(RawInput::Key(0x1E));
+            crate::input::push_pointer(0, 0, 0, 1, 1);
+            crate::arch::inject_raw_input(RawInput::Key(0x9E));
+            let pushed = crate::input::push_keys(&[0x30]);
+            let count = s.input.read(&mut got);
+            check("drivers_in_order", pushed && count == 4 && got[..4].iter().map(|e| (e.kind, e.code, e.value)).eq([(KIND_KEY, 0x1E, 1), (KIND_BUTTON, 0, 1), (KIND_KEY, 0x1E, 0), (KIND_KEY, 0x30, 1)]));
+            s.input.reset(true);
             // Keys from a driver in user space need no reader (DOS-243).
             check("pushed", crate::input::push_keys(&[0x1E, 0x9E]) && s.input.pending() == 2);
             s.input.reset(true);

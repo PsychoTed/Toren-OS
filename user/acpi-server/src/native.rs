@@ -36,21 +36,7 @@ const _: () = assert!(NVS + (NVS_MAX as u64) < STACK_BASE);
 
 // Table loading nests one interpreter context per method call on the heap, but the
 // namespace walk and resource parsing recurse: leave the four-page startup stack.
-core::arch::global_asm!(
-    ".global _start",
-    ".type _start,@function",
-    "_start:",
-    "call {relocate}",
-    "mov r12, rdi",
-    "call {stack}",
-    "mov rsp, rax",
-    "mov rdi, r12",
-    "call {enter}",
-    "ud2",
-    relocate = sym libtoren::relocate,
-    stack = sym map_stack,
-    enter = sym enter,
-);
+libtoren::entry_on_stack!(map_stack, enter);
 
 extern "C" fn map_stack() -> u64 {
     // SAFETY: This private arena has an unmapped guard page below it.

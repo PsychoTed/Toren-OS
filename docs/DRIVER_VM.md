@@ -2,9 +2,9 @@
 
 The main route to hardware support, network cards first: a small Linux guest that is on the ISO with its
 drivers and firmware, owns the devices it is given and offers them to Toren. Decided in
-[ADR-0022](adr/0022-driver-strategy.md); this file is the work plan. **In QEMU, Toren
-is online through Linux's driver for a USB network adapter.** No real adapter and no Wi-Fi card has been tried yet, and the
-ordinary images have no guest.
+[ADR-0022](adr/0022-driver-strategy.md); this file is the work plan. **Toren is
+online through Linux's drivers: in QEMU for a USB network adapter, and on a Surface Pro 2 for its Wi-Fi card** ("Wi-Fi"
+below). No real USB adapter has been tried yet, and the ordinary images have no guest.
 
 ## What exists and what is missing
 
@@ -14,8 +14,8 @@ A Linux guest needs these things that Toren does not have:
 
 | Missing | Where | Today |
 |---|---|---|
-| A guest image | `tools/driver-vm` | Kernel, init program and Wi-Fi login build and run in QEMU. `fetch-firmware.sh` gets the firmware for the Surface Pro 2's Wi-Fi, not tried with the card |
-| Handing over a real USB device | `xhci-driver` | Works with QEMU's network adapter ("USB devices" below) |
+| A guest image | `tools/driver-vm` | Kernel, init program and Wi-Fi login build and run in QEMU. `fetch-firmware.sh` gets the firmware for the Surface Pro 2's Wi-Fi |
+| Handing over a real USB device | `xhci-driver` | Works with QEMU's network adapter and the Surface Pro 2's Wi-Fi ("USB devices" below) |
 | IOMMU: DMA and interrupt remapping, function reset | kernel | Tables are found (DMAR, IVRS), nothing is enforced |
 
 The guest keeps x87/SSE only (AVX stays hidden), which 64-bit Linux accepts.
@@ -45,14 +45,16 @@ Each step ends with something that runs in a test. K = needs the kernel, U = use
 6. **U: USB forwarding.** `xhci-driver` passes the transfers of one chosen device to the guest. First Wi-Fi:
    the Surface Pro 2. **Done in QEMU** with its USB network adapter (`driver-vm-usb` in `make
    test-driver-vm-emulated`): an ordinary boot of Toren gets an address through Linux and ping answers, also after the
-   adapter was unplugged and plugged in again. Left: real hardware, and the firmware a Wi-Fi card needs.
+   adapter was unplugged and plugged in again. The same path has carried a real Wi-Fi card with its firmware. Left: a
+   real USB adapter.
 7. **U: choosing a Wi-Fi network** in Settings and at first start. **Begun:** the shell's `wifi` joins a network by name
    ("Wi-Fi" below), tried in QEMU with an imitated access point (`make test-driver-vm-wifi`). Left: a list of the networks
    in reach, Settings, and remembering a network.
 8. **K: IOMMU** (Intel VT-d, then AMD-Vi): DMA and interrupt remapping, device groups, function reset. Then
    PCIe Wi-Fi and wired cards go to the guest.
 
-What is left of the risk: Toren with Linux directly on real processors, and the speed of USB forwarding.
+What is left of the risk: Linux in Toren directly on real processors, tried on one (a Surface Pro 2 with an Intel CPU), and
+the speed of USB forwarding.
 
 ## Which machines it covers
 
@@ -137,6 +139,11 @@ endpoint `wifi` to the shell alone, and only when the boot medium has a guest.
   copies the kernel makes on the way (console keys, messages) are not overwritten. The test looks for it in the log.
 * **Nothing is remembered:** after a restart the network has to be named again.
 * The guest answers with one byte. All it can do with it is to claim a wrong state.
+* `wifi` alone also says whether Linux has a card that it can use.
+* **Tried on a real card** on 2026-12-22: a Surface Pro 2 (Marvell 88W8797 on USB), with Toren directly on the hardware.
+  Linux loaded the firmware, joined a WPA2 network and Toren got an address. Most answers from the internet took 9 ms.
+  The first pings after joining took 150 to 800 ms. The guest now turns the card's power saving off, and 23 of 24 pings
+  took 9 ms, one 210 ms. That costs battery, and there is no setting for it yet (DOS-249, #774).
 
 ## The guest image
 
@@ -155,8 +162,8 @@ repository.
   password, or not found. WPA3 is used where the network has it, otherwise WPA2; WEP and TKIP are refused.
   Login messages (EAPOL) stay in the guest. **Tried on 2026-12-22** (`try-wifi.sh`) against an access point
   imitated by Linux: both kinds of login, right and wrong passwords, then an address and 20 ping answers for Toren's
-  network code. Not tried: a real Wi-Fi card, an open network, company logins (802.1X, not supported). A list of
-  networks to choose from is still missing (step 7).
+  network code. A real card has joined a WPA2 network. Not tried: WPA3 on a real card, an open network, company logins
+  (802.1X, not supported). A list of networks to choose from is still missing (step 7).
 * **USB devices** arrive through `vhci-hcd`, over a local socket and a `virtio` console port, so it works without
   IP. **Tried on 2026-12-22** (`try-usb.sh`): an imitated USB network adapter outside the guest, which plays
   the part of `xhci-driver`, is found by Linux's own driver, and Toren's network code gets an address and 20 ping
@@ -179,7 +186,7 @@ Measured on 2026-12-22:
 
 So the first step costs the ISO almost nothing. The large number belongs to PCIe cards (step 8), and even
 there the packages hold several versions of many files. Time from start to our first line: about 2 s in QEMU
-without hardware virtualization. How it is on real hardware is not measured.
+without hardware virtualization, 4.4 s on an i5-3230M with Toren in KVM.
 
 * **Updates:** the guest is part of the system image and is signed and replaced with it (0.8). Linux Wi-Fi bugs
   are found often, so the image must be rebuilt without waiting for a Toren release.

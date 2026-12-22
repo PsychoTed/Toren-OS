@@ -23,7 +23,23 @@ pub(crate) fn invoke(number: u64, [a, b, mut c, d, e, f]: [u64; 6]) -> Result<u6
     Error::from_status(status, c)
 }
 
-#[cfg(not(all(target_os = "none", target_arch = "x86_64")))]
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+pub(crate) fn invoke(number: u64, [a, b, c, d, e, f]: [u64; 6]) -> Result<u64, Error> {
+    let (status, value);
+    // SAFETY: as on x86-64. The kernel changes no other registers (docs/ABI.md).
+    unsafe {
+        core::arch::asm!(
+            "svc #0",
+            in("x8") number,
+            inlateout("x0") a => status, inlateout("x1") b => value,
+            in("x2") c, in("x3") d, in("x4") e, in("x5") f,
+            options(nostack)
+        );
+    }
+    Error::from_status(status, value)
+}
+
+#[cfg(not(target_os = "none"))]
 pub(crate) fn invoke(_: u64, _: [u64; 6]) -> Result<u64, Error> {
     Error::from_status(9, 0)
 }
@@ -226,10 +242,153 @@ pub unsafe extern "C" fn relocate() {
     )
 }
 
-/// Defines the freestanding x86-64 process entry and panic handler.
+/// The same for aarch64, whose relocations are `R_AARCH64_RELATIVE` (1027). Keeps `x0` (the
+/// startup block), the callee-saved registers and the stack.
+///
+/// # Safety
+/// Once, by the process's first instruction, before anything uses the image.
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+#[unsafe(naked)]
+pub unsafe extern "C" fn relocate() {
+    core::arch::naked_asm!(
+        ".hidden _DYNAMIC",
+        ".hidden __ehdr_start",
+        "adrp x1, _DYNAMIC",
+        "add x1, x1, :lo12:_DYNAMIC",
+        "adrp x2, __ehdr_start",
+        "add x2, x2, :lo12:__ehdr_start",
+        "mov x3, xzr",
+        "mov x4, xzr",
+        "2:",
+        "ldp x5, x6, [x1], #16",
+        "cmp x5, #7",
+        "csel x3, x6, x3, eq",
+        "cmp x5, #8",
+        "csel x4, x6, x4, eq",
+        "cbnz x5, 2b",
+        "add x3, x3, x2",
+        "add x4, x4, x3",
+        "3:",
+        "cmp x3, x4",
+        "b.hs 4f",
+        "ldp x5, x6, [x3]",
+        "cmp x6, #1027",
+        "b.ne 5f",
+        "ldr x7, [x3, #16]",
+        "add x7, x7, x2",
+        "str x7, [x5, x2]",
+        "add x3, x3, #24",
+        "b 3b",
+        "5:",
+        "udf #0",
+        "4:",
+        // PT_GNU_RELRO, as above.
+        "ldr x3, [x2, #32]",
+        "add x3, x3, x2",
+        "ldrh w4, [x2, #56]",
+        "movz w6, #0xe552",
+        "movk w6, #0x6474, lsl #16",
+        "6:",
+        "cbz w4, 5b",
+        "ldr w5, [x3]",
+        "cmp w5, w6",
+        "b.eq 7f",
+        "add x3, x3, #56",
+        "sub w4, w4, #1",
+        "b 6b",
+        "7:",
+        "mov x9, x0",
+        "ldr x0, [x3, #16]",
+        "ldr x1, [x3, #40]",
+        "add x1, x1, x0",
+        "and x0, x0, #-4096",
+        "and x1, x1, #-4096",
+        "sub x1, x1, x0",
+        "add x0, x0, x2",
+        "mov x2, xzr",
+        "mov x3, xzr",
+        "mov x4, xzr",
+        "mov x5, xzr",
+        "mov x8, #48",
+        "svc #0",
+        "cbnz x0, 5b",
+        "mov x0, x9",
+        "ret",
+    )
+}
+
+/// Defines the symbol `$name`, where a thread can start (`thread_create`). It calls `$main`, an
+/// `extern "C" fn(u64) -> !`, with the thread's argument. The kernel enters without a return
+/// address; on x86-64 the call gives the stack the alignment that a function expects.
+#[macro_export]
+macro_rules! thread_entry {
+    ($name:literal, $main:path) => {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::global_asm!(
+            concat!(".global ", $name),
+            concat!($name, ":"),
+            "and rsp, -16",
+            "call {main}",
+            "ud2",
+            main = sym $main,
+        );
+        #[cfg(target_arch = "aarch64")]
+        core::arch::global_asm!(
+            concat!(".global ", $name),
+            concat!($name, ":"),
+            "bl {main}",
+            "udf #0",
+            main = sym $main,
+        );
+    };
+}
+
+/// Defines a process entry that leaves the small startup stack: `$stack`, an
+/// `extern "C" fn() -> u64`, maps a larger one and returns its top, and `$enter`, an
+/// `extern "C" fn(*const u8) -> !`, runs there with the startup block.
+#[macro_export]
+macro_rules! entry_on_stack {
+    ($stack:path, $enter:path) => {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::global_asm!(
+            ".global _start",
+            ".type _start,@function",
+            "_start:",
+            "call {relocate}",
+            "mov r12, rdi",
+            "call {stack}",
+            "mov rsp, rax",
+            "mov rdi, r12",
+            "call {enter}",
+            "ud2",
+            relocate = sym $crate::relocate,
+            stack = sym $stack,
+            enter = sym $enter,
+        );
+        #[cfg(target_arch = "aarch64")]
+        core::arch::global_asm!(
+            ".global _start",
+            ".type _start,@function",
+            "_start:",
+            "bl {relocate}",
+            "mov x19, x0",
+            "bl {stack}",
+            "mov sp, x0",
+            "mov x0, x19",
+            "bl {enter}",
+            "udf #0",
+            relocate = sym $crate::relocate,
+            stack = sym $stack,
+            enter = sym $enter,
+        );
+    };
+}
+
+/// Defines the freestanding process entry and panic handler.
 #[macro_export]
 macro_rules! entry {
     ($main:path) => {
+        #[cfg(target_arch = "x86_64")]
         core::arch::global_asm!(
             ".global _start",
             ".type _start,@function",
@@ -237,6 +396,17 @@ macro_rules! entry {
             "call {relocate}",
             "call {entry}",
             "ud2",
+            relocate = sym $crate::relocate,
+            entry = sym toren_start,
+        );
+        #[cfg(target_arch = "aarch64")]
+        core::arch::global_asm!(
+            ".global _start",
+            ".type _start,@function",
+            "_start:",
+            "bl {relocate}",
+            "bl {entry}",
+            "udf #0",
             relocate = sym $crate::relocate,
             entry = sym toren_start,
         );
@@ -269,12 +439,12 @@ pub fn window(offset: u64) -> u64 {
     window_base() + offset
 }
 
-#[cfg(not(all(target_os = "none", target_arch = "x86_64")))]
+#[cfg(not(target_os = "none"))]
 fn window_base() -> u64 {
     0
 }
 
-#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+#[cfg(target_os = "none")]
 #[inline]
 fn window_base() -> u64 {
     match WINDOW_BASE.load(core::sync::atomic::Ordering::Relaxed) {
@@ -284,10 +454,10 @@ fn window_base() -> u64 {
 }
 
 /// 0 until the first use.
-#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+#[cfg(target_os = "none")]
 static WINDOW_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+#[cfg(target_os = "none")]
 #[cold]
 fn pick_window_base() -> u64 {
     use core::sync::atomic::Ordering::Relaxed;

@@ -805,9 +805,7 @@ fn pointer_push(args: [u64; 6]) -> (u64, u64) {
         Ok(_) => return (CAP_DENIED, 0),
         Err(e) => return (crate::ipc::cap_code(e), 0),
     }
-    if let Some(q) = crate::display::input_owner() {
-        q.feed_pointer(dx, dy, wheel, buttons as u8, (buttons >> 8) as u8);
-    }
+    crate::input::push_pointer(dx, dy, wheel, buttons as u8, (buttons >> 8) as u8);
     (OK, 0)
 }
 

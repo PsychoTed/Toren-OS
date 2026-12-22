@@ -260,39 +260,11 @@ mod target {
         }
     }
 
-    // Entered on a 16-aligned stack with no return address: align for the System V call.
-    core::arch::global_asm!(
-        ".global tfs_serve_start",
-        "tfs_serve_start:",
-        "and rsp, -16",
-        "call {main}",
-        "ud2",
-        ".global tfs_settings_start",
-        "tfs_settings_start:",
-        "and rsp, -16",
-        "call {settings}",
-        "ud2",
-        ".global tfs_unlock_start",
-        "tfs_unlock_start:",
-        "and rsp, -16",
-        "call {unlock}",
-        "ud2",
-        ".global tfs_powerbox_start",
-        "tfs_powerbox_start:",
-        "and rsp, -16",
-        "call {powerbox}",
-        "ud2",
-        ".global tfs_trees_start",
-        "tfs_trees_start:",
-        "and rsp, -16",
-        "call {trees}",
-        "ud2",
-        main = sym serve_main,
-        settings = sym settings_main,
-        unlock = sym unlock_main,
-        powerbox = sym powerbox_main,
-        trees = sym trees_main,
-    );
+    libtoren::thread_entry!("tfs_serve_start", serve_main);
+    libtoren::thread_entry!("tfs_settings_start", settings_main);
+    libtoren::thread_entry!("tfs_unlock_start", unlock_main);
+    libtoren::thread_entry!("tfs_powerbox_start", powerbox_main);
+    libtoren::thread_entry!("tfs_trees_start", trees_main);
     unsafe extern "C" {
         #[link_name = "tfs_serve_start"]
         fn serve_start();

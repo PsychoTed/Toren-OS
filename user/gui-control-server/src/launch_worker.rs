@@ -69,14 +69,7 @@ impl Worker {
     }
 }
 
-// The kernel enters on a 16-byte aligned stack without a return address.
-core::arch::global_asm!(
-    ".global gui_launch_worker_entry",
-    "gui_launch_worker_entry:",
-    "call {main}",
-    "ud2",
-    main = sym worker_main,
-);
+libtoren::thread_entry!("gui_launch_worker_entry", worker_main);
 
 unsafe extern "C" {
     #[link_name = "gui_launch_worker_entry"]
