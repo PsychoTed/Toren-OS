@@ -184,6 +184,37 @@ impl Editor {
     }
 }
 
+/// What a key typed to a running program does.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Typing {
+    None,
+    Echo(char),
+    Erase,
+    /// Enter: the program gets the line and a line feed.
+    Line,
+    /// Ctrl+D: the program gets what there is, without a line feed. Nothing means the end.
+    Send,
+}
+
+/// A line typed to a running program, as a terminal on Linux collects it: the program gets it when
+/// it is finished, and until then it can be corrected.
+pub fn type_to_program(line: &mut Line, key: u32) -> Typing {
+    match key {
+        keys::ENTER => Typing::Line,
+        CTRL_D => Typing::Send,
+        keys::BACKSPACE if line.pop() => Typing::Erase,
+        // One column on the screen, so that it can be erased like any other.
+        keys::TAB if line.push('\t') => Typing::Echo(' '),
+        _ => match char::from_u32(key) {
+            Some(c) if !c.is_control() && line.push(c) => Typing::Echo(c),
+            _ => Typing::None,
+        },
+    }
+}
+
+/// Not a console key yet: the kernel drops it.
+const CTRL_D: u32 = 4;
+
 /// Tab completion of a command name.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Completion<'a> {
@@ -315,5 +346,28 @@ mod tests {
         assert_eq!(split(&"x".repeat(33), &mut buf), None);
         let mut buf = [0; 32];
         assert_eq!(split("Ä", &mut buf), Some(("Ä", "")));
+    }
+
+    #[test]
+    fn typed_to_a_program() {
+        let mut line = Line::EMPTY;
+        let mut key = |k| type_to_program(&mut line, k);
+        assert_eq!(key('å'.into()), Typing::Echo('å'));
+        assert_eq!(key(keys::TAB), Typing::Echo(' '));
+        assert_eq!(key(keys::BACKSPACE), Typing::Erase);
+        assert_eq!(key('b'.into()), Typing::Echo('b'));
+        for ignored in [keys::UP, keys::CTRL_L, 7, u32::MAX] {
+            assert_eq!(key(ignored), Typing::None);
+        }
+        assert_eq!(key(keys::ENTER), Typing::Line);
+        assert_eq!(key(CTRL_D), Typing::Send);
+        assert_eq!(line.as_str(), "åb");
+        let mut line = Line::EMPTY;
+        assert_eq!(type_to_program(&mut line, keys::BACKSPACE), Typing::None);
+        for _ in 0..LINE_MAX {
+            assert_eq!(type_to_program(&mut line, 'x'.into()), Typing::Echo('x'));
+        }
+        assert_eq!(type_to_program(&mut line, 'x'.into()), Typing::None);
+        assert_eq!(type_to_program(&mut line, keys::TAB), Typing::None);
     }
 }

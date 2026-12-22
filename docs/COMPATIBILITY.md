@@ -63,8 +63,8 @@ Toren when the kernel has what it needs.
 
 | # | Milestone | Library | On Toren |
 |---|---|---|---|
-| 1 | A static program (musl): output, input, heap, time | done | [runs](#on-toren), without input |
-| 2 | File tools in one process: BusyBox `cat`, `ls`, `grep` | done | [files over TFS](#files) and console input |
+| 1 | A static program (musl): output, input, heap, time | done | [runs](#on-toren) |
+| 2 | File tools in one process: BusyBox `cat`, `ls`, `grep` | done | [files over TFS](#files) |
 | 3 | Signals with handlers, timers, pipes | done | kernel item 5 |
 | 4 | Several processes: `fork`, `execve`, `wait4`; the BusyBox shell | done | kernel item 6 and [shared state](#processes) |
 | 5 | Dynamically linked programs (`ld.so`, glibc): Bash, coreutils, Perl, Python with SQLite | done | kernel item 8 |
@@ -77,18 +77,26 @@ Not web browsers, Steam or graphics first.
 
 ### On Toren
 
-`linux <program> [arguments]` in the shell starts a boot module that was made for Linux: a static x86-64
-program, at a fixed address or position independent. The shell makes one file of the program and `linux-runtime`
+`linux <program> [arguments]` in the shell starts a program that was made for Linux: a static x86-64
+program, at a fixed address or position independent. With a path from `/` it is a file, for example copied
+from another partition with `foreign copy`, otherwise a boot module. The shell makes one file of the program and `linux-runtime`
 (`user/linux-image`), so that the kernel's ordinary loader starts both, and the runtime
 (`user/linux-runtime`) answers the program's system calls with the library. The process gets that file to
-read and nothing else. Toren ships no Linux programs; the test `linux-programs` adds its own to a test image.
+read, and what the user types to it, and nothing else. Toren ships no Linux programs; the test `linux-programs` adds its own to a test image.
 
 Tried on an HP laptop with an AMD E2-9000e (2026-12-22): two C programs and one in Rust, with
 arguments, floating point, the heap and a sleep. How long a system call takes is not measured yet.
 
+The shell is the program's terminal while it runs (`user/shell/src/target/linux.rs`): it shows what is
+typed, lets Backspace correct it, and hands over whole lines through a page of shared memory. What the
+program has not read when it ends goes to the shell, and Ctrl+C ends the program. In QEMU, BusyBox's `sh`
+runs its built-in commands this way.
+
 What a program does not have there yet:
 
-* console input (it reads the end of the file at once), and files that remain: its files are in its own memory
+* a terminal that it can ask about or change (`isatty` says no, so `sh` shows no prompt), and Ctrl+D for
+  the end of the input, which the kernel does not pass on as a key,
+* files that remain: its files are in its own memory
   and are gone when it ends,
 * a second thread or process (kernel items 6 and 7),
 * signals that arrive while it computes, and handlers for its own faults (item 5),

@@ -8,7 +8,8 @@ use alloc::format;
 use alloc::vec::Vec;
 use core::ops::Range;
 use host::Toren;
-use libtoren::{debug_write, exit, startup::Startup, window};
+use libtoren::{Notification, debug_write, exit, startup::Startup, window};
+use linux_image::input::Input;
 use linux_image::{PAGE, PROGRAM_SPACE};
 use toren_linux::{
     Config, Host, HostError, Image, Outcome, Process, Program, Protection, Registers,
@@ -20,6 +21,7 @@ libtoren::entry!(run);
 const HEAP: u64 = 0x1000_0000;
 const STACK: u64 = 0x2000_0000;
 const PROGRAM: u64 = 0x3000_0000;
+const INPUT: u64 = 0x3800_0000;
 /// The part of the window that the program cannot use.
 const WINDOW: Range<u64> = 0..0x4000_0000;
 
@@ -74,9 +76,22 @@ extern "C" fn begin(startup: u64) -> ! {
     let Some(name) = args.first() else {
         fail("no program");
     };
-    let name = [b"/bin/", *name].concat();
-    let Some(object) = startup.capability("program") else {
-        fail("no program file");
+    let name = match name {
+        [b'/', ..] => name.to_vec(),
+        _ => [b"/bin/", *name].concat(),
+    };
+    let capabilities = ["program", "input", "wake"].map(|name| startup.capability(name));
+    let [Some(object), Some(input), Some(wake)] = capabilities else {
+        fail("a capability is missing");
+    };
+    let at = window(INPUT);
+    // SAFETY: nothing else uses this part of the window, and it is never unmapped. The object is as
+    // long as a page, which has room for an `Input`, whose fields can all be changed by others.
+    let input: &'static Input = unsafe {
+        if libtoren::mem_map_object(input, at, true).is_err() {
+            fail("cannot map the input");
+        }
+        &*(at as *const Input)
     };
     let at = window(PROGRAM);
     // SAFETY: nothing else uses this part of the window.
@@ -102,10 +117,7 @@ extern "C" fn begin(startup: u64) -> ! {
         .filter(|s| s.prot == Protection::ReadExecute)
         .map(|s| base + s.start..base + s.end)
         .collect();
-    let mut host = match Toren::new(code) {
-        Ok(host) => host,
-        Err(e) => fail(&format!("no notification ({e:?})")),
-    };
+    let mut host = Toren::new(code, input, Notification(wake));
     let mut random = [0; 8];
     if host.random(&mut random).is_err() {
         fail("no random numbers");
@@ -182,12 +194,6 @@ impl Runtime {
     fn wait(&mut self, key: u32) {
         while !self.process.can_continue(&mut self.host, key) {
             let deadline = self.process.wakes_at(key).min(self.host.deadline);
-            if deadline == u64::MAX {
-                // Nobody else is there to end the wait.
-                self.host.finish();
-                let _ = debug_write("linux: the program waits for something that never comes\n");
-                exit(NOT_STARTED);
-            }
             self.host.sleep(deadline);
             self.process.look(&mut self.host);
         }
