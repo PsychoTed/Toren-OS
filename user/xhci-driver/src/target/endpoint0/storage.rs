@@ -8,12 +8,11 @@
 
 use super::super::{
     DMA_VA, EventRegisters, LINK, PORT_STATUS_CHANGE, Rings, RootPorts, STORAGE_DATA_OFFSET,
-    STORAGE_DMA_OFFSET, SUCCESS, TOGGLE_CYCLE, TRB_SIZE, dma_read, dma_write, dma_write_pair,
-    report,
+    STORAGE_DMA_OFFSET, SUCCESS, TOGGLE_CYCLE, TRB_SIZE, dma_write, dma_write_pair, report,
 };
 use super::{
-    ActiveSlot, CONFIGURE_ENDPOINT, Endpoint0, INPUT, IOC, NORMAL, OUTPUT, RESET_ENDPOINT,
-    SET_CONFIGURATION, SET_DEQUEUE, SHORT_PACKET, STALL, TRANSFER_EVENT,
+    ActiveSlot, BulkEndpoint, Endpoint0, IOC, NORMAL, RESET_ENDPOINT, SET_DEQUEUE, SHORT_PACKET,
+    STALL, TRANSFER_EVENT,
 };
 use crate::bot::{self, Status};
 use crate::descriptor::BulkOnly;
@@ -31,8 +30,6 @@ const _: () = assert!(CSW + 64 <= super::super::PAGE);
 pub(in crate::target) const DATA_BYTES: u64 = 64 * 1024;
 /// A bulk transfer, a stick's slow first write included, never takes longer.
 const TRANSFER_TIMEOUT_NS: u64 = 20_000_000_000;
-const BULK_OUT: u32 = 2;
-const BULK_IN: u32 = 6;
 const ENDPOINT_HALTED: u32 = 2;
 
 /// The configured bulk endpoints of a storage device.
@@ -57,53 +54,20 @@ impl Endpoint0 {
         value: u8,
         info: BulkOnly,
     ) -> Result<Bulk, &'static str> {
-        let input = self.offset + INPUT;
-        let slot_context = input + self.context_size;
-        for offset in (input..input + 33 * self.context_size).step_by(4) {
-            dma_write(offset, 0);
-        }
         for offset in (STORAGE_DMA_OFFSET..STORAGE_DMA_OFFSET + super::super::PAGE).step_by(4) {
             dma_write(offset, 0);
         }
-        let out_dci = u32::from(info.bulk_out & 15) * 2;
-        let in_dci = u32::from(info.bulk_in & 15) * 2 + 1;
-        for (dci, ring, packet, kind) in [
-            (out_dci, OUT_RING, info.out_packet, BULK_OUT),
-            (in_dci, IN_RING, info.in_packet, BULK_IN),
-        ] {
-            let ctx = slot_context + u64::from(dci) * self.context_size;
-            dma_write(ctx + 4, (u32::from(packet) << 16) | (kind << 3) | (3 << 1));
-            dma_write_pair(ctx + 8, (self.storage_dma + ring) | 1);
-            dma_write(ctx + 16, 3072); // Average TRB length (xHCI 4.14.1.1: 3 KiB for bulk).
-        }
-        let last = out_dci.max(in_dci);
-        dma_write(input + 4, 1 | (1 << out_dci) | (1 << in_dci));
-        self.write_slot_context(slot_context, last, None);
-        if rings.issue(
-            io,
-            ports,
-            self.doorbell,
-            self.dma + INPUT,
-            (CONFIGURE_ENDPOINT << 10) | (self.slot << 24),
-            None,
-        )? != self.slot
-        {
-            return Err("configure completion for wrong slot");
-        }
-        self.control(
-            io,
-            rings,
-            ports,
-            transfer,
-            SET_CONFIGURATION | (u64::from(value) << 16),
-            &mut [],
-        )?
-        .ok_or("SET_CONFIGURATION stalled")?;
-        for dci in [out_dci, in_dci] {
-            if self.endpoint_state(dci) != 1 {
-                return Err("bulk endpoint not running");
-            }
-        }
+        let output = BulkEndpoint {
+            address: info.bulk_out,
+            packet: info.out_packet,
+            ring: self.storage_dma + OUT_RING,
+        };
+        let input = BulkEndpoint {
+            address: info.bulk_in,
+            packet: info.in_packet,
+            ring: self.storage_dma + IN_RING,
+        };
+        self.configure_bulk_pair(io, rings, ports, transfer, value, [output, input], None)?;
         report(format_args!(
             "xhci-driver: {} USB mass storage interface={} bulk in={:#04x}/{} out={:#04x}/{}\n",
             self.location,
@@ -115,15 +79,11 @@ impl Endpoint0 {
         ));
         Ok(Bulk {
             info,
-            out_dci,
-            in_dci,
+            out_dci: output.dci(),
+            in_dci: input.dci(),
             out: Cursor::new(),
             input: Cursor::new(),
         })
-    }
-
-    fn endpoint_state(&self, dci: u32) -> u32 {
-        dma_read(self.offset + OUTPUT + u64::from(dci) * self.context_size) & 7
     }
 }
 
@@ -142,22 +102,23 @@ pub(in crate::target) struct UsbDisk<'a> {
     failed: bool,
 }
 
+/// The address of `offset` in the DMA window, for a range that this process mapped.
+pub(super) fn dma_pointer(offset: u64) -> *mut u8 {
+    (libtoren::window(DMA_VA) + offset) as *mut u8
+}
+
 /// Raw byte copies between DMA memory and other memory: no references are formed to memory
 /// the device writes.
 fn copy_from_dma(offset: u64, to: *mut u8, len: usize) {
     fence(Ordering::Acquire);
     // SAFETY: `offset..offset + len` lies in a storage DMA range this process mapped; the
     // device finished with it (its transfer event was consumed). The caller owns `to`.
-    unsafe {
-        core::ptr::copy_nonoverlapping((libtoren::window(DMA_VA) + offset) as *const u8, to, len)
-    };
+    unsafe { core::ptr::copy_nonoverlapping(dma_pointer(offset).cast_const(), to, len) };
 }
 
 fn copy_to_dma(from: *const u8, offset: u64, len: usize) {
     // SAFETY: as `copy_from_dma`; no transfer uses the range now.
-    unsafe {
-        core::ptr::copy_nonoverlapping(from, (libtoren::window(DMA_VA) + offset) as *mut u8, len)
-    };
+    unsafe { core::ptr::copy_nonoverlapping(from, dma_pointer(offset), len) };
     fence(Ordering::SeqCst);
 }
 

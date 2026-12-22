@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 pub const COMMAND_ENTRIES: u64 = 16;
-pub const EVENT_ENTRIES: u64 = 16;
+/// Room for every transfer that can be under way, commands and port changes.
+pub const EVENT_ENTRIES: u64 = 32;
 pub const TRANSFER_ENTRIES: u64 = 16;
 pub const TRANSFER_SLOTS: u64 = TRANSFER_ENTRIES - 1;
 const DMA_PAGE_QUOTA: u32 = 512;
@@ -39,6 +40,12 @@ pub fn slots_for_dma(scratchpads: u32, requested: u32) -> u32 {
             .saturating_sub(scratchpads)
             / SLOT_DMA_PAGES,
     )
+}
+
+/// Whether the DMA quota has room for `extra` pages beside the slots.
+pub fn dma_room(scratchpads: u32, slots: u32, extra: u32) -> bool {
+    let used = 1 + u32::from(scratchpads != 0) + scratchpads + slots * SLOT_DMA_PAGES;
+    used + extra <= DMA_PAGE_QUOTA
 }
 
 #[derive(Default)]
@@ -134,6 +141,7 @@ mod tests {
             assert_eq!(slots_for_dma(pads, 4), slots);
         }
         assert_eq!(slots_for_dma(0, 2), 2);
+        assert!(dma_room(0, 4, 8) && dma_room(494, 4, 8) && !dma_room(495, 4, 8));
         let mut pages = 510;
         for chunk in [256, 128, 64, 32, 16, 8, 4, 2] {
             assert_eq!(scratchpad_chunk(pages), chunk);

@@ -74,7 +74,7 @@ fn report_descriptor_length(descriptor: &[u8]) -> Option<u16> {
 }
 
 /// Endpoint-context Interval is an exponent in microframes.
-fn interrupt_parameters(major: u8, speed: u32, interval: u8, packet: u16) -> Option<(u8, u16)> {
+pub fn interrupt_parameters(major: u8, speed: u32, interval: u8, packet: u16) -> Option<(u8, u16)> {
     let packet = packet & 0x07ff;
     let (interval, max_packet) = match (major, speed, interval) {
         (2, 1 | 2, 1..=255) => {

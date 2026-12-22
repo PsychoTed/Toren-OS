@@ -8,6 +8,9 @@ fn main() {}
 #[cfg(any(test, target_os = "none"))]
 mod descriptor;
 #[cfg(any(test, target_os = "none"))]
+#[cfg_attr(not(target_os = "none"), allow(dead_code))] // host: only the unit tests use it
+mod ecm;
+#[cfg(any(test, target_os = "none"))]
 mod hid;
 #[cfg(any(test, target_os = "none"))]
 #[cfg_attr(not(target_os = "none"), allow(dead_code))] // host: only the unit tests use it
@@ -33,6 +36,11 @@ mod bot;
 mod disk_protocol;
 
 #[cfg(target_os = "none")]
+#[path = "../../net-link.rs"]
+#[allow(dead_code)] // shared with net-service
+mod net_link;
+
+#[cfg(target_os = "none")]
 #[path = "../../disk-serve.rs"]
 mod serve;
 
@@ -41,8 +49,10 @@ mod target {
     mod endpoint0;
     use crate::keys::{Backlog, Keyboard};
     use crate::layout::{
-        COMMAND_ENTRIES, Cursor, EVENT_ENTRIES, scratchpad_chunk, scratchpad_count, slots_for_dma,
+        COMMAND_ENTRIES, Cursor, EVENT_ENTRIES, dma_room, scratchpad_chunk, scratchpad_count,
+        slots_for_dma,
     };
+    use crate::net_link;
     use crate::pointer::Pointer;
     use crate::ports::{
         Action, CONNECTED, MAX_PORTS, PORT_POWER, PORT_POWER_CONTROL, PortState, Protocol,
@@ -51,7 +61,7 @@ mod target {
     use core::fmt::{self, Write};
     use core::sync::atomic::{Ordering, fence};
     use endpoint0::Endpoint0;
-    use endpoint0::hub;
+    use endpoint0::{hub, net};
     use libtoren::startup::Startup;
     use libtoren::{Deadline, Handle, Notification, clock_get, debug_write, yield_now};
 
@@ -71,6 +81,10 @@ mod target {
     /// 64 KiB data range, above the slots' DMA.
     const STORAGE_DMA_OFFSET: u64 = 0x80_0000;
     const STORAGE_DATA_OFFSET: u64 = 0x81_0000;
+    /// The network adapter's rings and frames (`endpoint0/net.rs`), above the storage range.
+    const NET_DMA_OFFSET: u64 = 0x83_0000;
+    const _: () = assert!(STORAGE_DATA_OFFSET + endpoint0::storage::DATA_BYTES <= NET_DMA_OFFSET);
+    const _: () = assert!(EVENT_RING + EVENT_ENTRIES * TRB_SIZE <= ERST);
     const _: () = assert!(
         endpoint0::DMA_OFFSET + endpoint0::DMA_PAGES as u64 * PAGE * endpoint0::MAX_SLOTS as u64
             <= STORAGE_DMA_OFFSET
@@ -112,6 +126,9 @@ mod target {
 
     const IMAN: u64 = 0;
     const IMOD: u64 = 4;
+    /// At most one interrupt per 100 us (in 250 ns units). A busy network adapter must stay far
+    /// from the 256 interrupts per timer tick at which the kernel shuts a device off.
+    const INTERRUPT_INTERVAL: u32 = 400;
     const ERSTSZ: u64 = 8;
     const ERSTBA: u64 = 0x10;
     const ERDP: u64 = 0x18;
@@ -196,6 +213,7 @@ mod target {
                 + u64::from(endpoint0::DMA_PAGES) * PAGE * endpoint0::MAX_SLOTS as u64)
             .contains(&offset)
             || (STORAGE_DMA_OFFSET..STORAGE_DMA_OFFSET + PAGE).contains(&offset)
+            || (NET_DMA_OFFSET..NET_DMA_OFFSET + PAGE).contains(&offset)
     }
 
     fn dma_write(offset: u64, value: u32) {
@@ -308,6 +326,7 @@ mod target {
                     start.args(),
                     start.capability("input-source"),
                     start.capability("disk"),
+                    start.capability("net-link"),
                 )
             }) {
             Ok(()) => {
@@ -329,6 +348,7 @@ mod target {
         args: &str,
         keyboard: Option<Handle>,
         disk: Option<Handle>,
+        network: Option<Handle>,
     ) -> Result<(), &'static str> {
         // `storage` (the hardware test, docs/HWTEST.md): serve the first USB mass-storage
         // device over `disk` until its client is gone, then halt. No keyboard or mouse.
@@ -439,7 +459,16 @@ mod target {
         } else {
             (0, 0)
         };
+        // Only with a way to hand frames on.
+        let network = network.filter(|_| {
+            persistent.is_some() && dma_room(scratchpads, slots_enabled, net::DMA_PAGES)
+        });
+        // The keyboard works without it.
+        let net_dma = network
+            .and_then(|_| map_dma(device, NET_DMA_OFFSET, net::DMA_PAGES).ok())
+            .unwrap_or(0);
         let endpoint = Endpoint0 {
+            net_dma,
             storage_dma,
             storage_data,
             slot: 0,
@@ -470,7 +499,7 @@ mod target {
         regs.write(op + CONFIG, slots_enabled);
         regs.write_pair(op + DCBAAP, dma + DCBAA);
         regs.write_pair(op + CRCR, (dma + COMMAND_RING) | 1);
-        regs.write(intr + IMOD, 0);
+        regs.write(intr + IMOD, INTERRUPT_INTERVAL);
         regs.write(intr + ERSTSZ, 1);
         regs.write_pair(intr + ERDP, dma + EVENT_RING);
         regs.write_pair(intr + ERSTBA, dma + ERST);
@@ -488,7 +517,9 @@ mod target {
             runtime_command: None,
             command_base: COMMAND_RING,
             abort_deadline: None,
-            deferred: [const { None }; endpoint0::MAX_SLOTS * 2],
+            deferred: [const { None }; DEFERRED],
+            network_slot: 0,
+            return_on_wake: false,
         };
         let interrupts = EventRegisters {
             regs: &regs,
@@ -605,6 +636,7 @@ mod target {
                     slots_enabled,
                     keys,
                 }),
+                network.map(|service| net::Link::new(service, irq)),
             )?;
             if endpoint.wrap_probe {
                 let expired = clock_get().map_err(|_| "clock")?;
@@ -1109,6 +1141,7 @@ mod target {
             exercise_timeout: bool,
             keyboard_probe: bool,
             persistent: Option<Persistent<'_>>,
+            mut network: Option<net::Link>,
         ) -> Result<(), &'static str> {
             if keyboard_probe
                 && !slots
@@ -1270,6 +1303,10 @@ mod target {
                     }
                 }
 
+                if let Some(network) = &mut network {
+                    network.service(io, slots, now, &mut wake);
+                }
+
                 if probe && slots.iter().all(Option::is_none) {
                     if keyboard_probe && !key_seen {
                         return Err("no keyboard input received");
@@ -1288,9 +1325,11 @@ mod target {
                 let event = if let Some(event) = rings.take_deferred() {
                     event
                 } else {
-                    let Some(event) = rings.next_event(io, wake)? else {
-                        continue;
-                    };
+                    // `net-service` wakes this loop too, but never one that waits for an answer.
+                    rings.return_on_wake = true;
+                    let event = rings.next_event(io, wake);
+                    rings.return_on_wake = false;
+                    let Some(event) = event? else { continue };
                     event
                 };
                 match event.kind {
@@ -1303,6 +1342,13 @@ mod target {
                             continue;
                         };
                         let Some(slot) = entry.as_mut() else { continue };
+                        if slot.network_endpoint(event.endpoint) {
+                            if let Err(error) = slot.complete_network(io, &event, &mut network) {
+                                report(format_args!("xhci-driver: {error}\n"));
+                                slot.queue_retirement();
+                            }
+                            continue;
+                        }
                         let keyboard = keyboard_probe && slot.keyboard_endpoint(event.endpoint);
                         let index = slot.slot() - 1;
                         let result = slot.complete_report(io, event, exercise_timeout);
@@ -1489,8 +1535,15 @@ mod target {
         runtime_command: Option<RuntimeCommand>,
         command_base: u64,
         abort_deadline: Option<u64>,
-        deferred: [Option<Event>; endpoint0::MAX_SLOTS * 2],
+        deferred: [Option<Event>; DEFERRED],
+        /// The slot of the network adapter, which owns the one network DMA range; 0 = none.
+        network_slot: u32,
+        /// Whether a wake-up by `net-service` ends `next_event`.
+        return_on_wake: bool,
     }
+
+    /// Every transfer that can end while something else is waited for.
+    const DEFERRED: usize = endpoint0::MAX_SLOTS * 2 + net::TRANSFERS;
 
     impl Rings {
         fn defer_transfer(&mut self, event: Event) -> Result<(), &'static str> {
@@ -1507,10 +1560,11 @@ mod target {
         }
 
         fn discard_slot_transfers(&mut self, slot: u32) {
-            let pending = core::mem::replace(
-                &mut self.deferred,
-                [const { None }; endpoint0::MAX_SLOTS * 2],
-            );
+            if self.network_slot == slot && self.quarantined.checked_shr(slot).unwrap_or(0) & 1 == 0
+            {
+                self.network_slot = 0;
+            }
+            let pending = core::mem::replace(&mut self.deferred, [const { None }; DEFERRED]);
             for (entry, event) in self.deferred.iter_mut().zip(
                 pending
                     .into_iter()
@@ -1655,8 +1709,9 @@ mod target {
                         };
                         self.event.advance(EVENT_ENTRIES);
                         let next = self.dma + EVENT_RING + self.event.index * TRB_SIZE;
-                        io.regs
-                            .write_pair(io.intr + ERDP, next | EVENT_HANDLER_BUSY);
+                        // Leaves EHB set: no new interrupt while this drain goes on, as in
+                        // Linux. The end of the drain clears it.
+                        io.regs.write_pair(io.intr + ERDP, next);
                         return Ok(Some(event));
                     }
                     self.draining = false;
@@ -1688,7 +1743,11 @@ mod target {
                     }
                 };
                 if bits & IRQ_BIT == 0 {
-                    return Err("unexpected notification");
+                    // `net-service` can set any bit. None of them may stop the keyboard.
+                    if self.return_on_wake {
+                        return Ok(None);
+                    }
+                    continue;
                 }
                 if io.regs.read(io.op + USBSTS) & CONTROLLER_ERROR != 0 {
                     return Err("controller error");

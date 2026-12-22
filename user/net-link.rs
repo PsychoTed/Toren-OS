@@ -202,6 +202,13 @@ impl Ring {
         Ok(true)
     }
 
+    /// How many frames the other side has taken, while it has not taken all of them: a count that
+    /// stands still for long is a side that is gone.
+    pub fn untaken(&self) -> Option<u32> {
+        let taken = self.other(TAKEN).load(Acquire);
+        (taken != self.published).then_some(taken)
+    }
+
     /// Whether to signal the other side's notification now. Ask once after a batch of frames.
     pub fn take_signal(&mut self) -> bool {
         core::mem::take(&mut self.signal)
