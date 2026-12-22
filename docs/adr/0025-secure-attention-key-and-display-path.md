@@ -116,6 +116,11 @@ fresh P or R key press and release. Its controls use kernel input and invoke
 the capability directly, so they do not wait for a client or the app launcher.
 They still depend on the current compositor processing input.
 
+With a desktop behind it, the view also offers Reset appearance (T, ADR-0043), which restores the
+built-in look and returns to the desktop, and Back to desktop (Esc). When the view opens, held keys
+and pointer buttons are released for the desktop, so nothing is stuck down on return. The view's
+texts are the system's own, in the selected language.
+
 ## Open questions
 
 * What exactly the SAK view contains, and how it looks. That belongs to the theme and GUI.md section 8.

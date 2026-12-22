@@ -46,7 +46,7 @@ Two facts about today's code matter here:
   the previous values, so a crash of the app or the desktop also reverts.
 - **Reset appearance** in the secure attention view (Ctrl+Alt+Del), drawn in system colours.
 
-Neither is built yet: until then the only way back is `theme reset` typed in a shell. Importing themes
+**Reset appearance** is built (2026-12-22). The timed preview is not yet. Importing themes
 in the GUI can arrive before them, because import never activates (point 5). Applying an imported
 theme from the GUI cannot.
 

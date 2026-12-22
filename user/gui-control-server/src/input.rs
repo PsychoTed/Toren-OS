@@ -48,6 +48,8 @@ pub enum Update {
 #[derive(Default)]
 pub struct Keyboard {
     pressed: [u64; 4],
+    /// Pointer buttons held down, by code.
+    buttons: u8,
     discarding: bool,
     sak: Detector,
 }
@@ -55,6 +57,7 @@ pub struct Keyboard {
 impl Keyboard {
     pub fn reset_focus(&mut self) {
         self.pressed.fill(0);
+        self.buttons = 0;
         self.sak.reset();
     }
 
@@ -91,16 +94,16 @@ impl Keyboard {
             KIND_MOVE if code == 2 && value != 0 => {
                 return Update::PointerWheel { steps: value };
             }
-            KIND_BUTTON if code == 0 && matches!(value, 0 | 1) => {
-                return Update::PointerButton {
-                    pressed: value == 1,
-                };
-            }
-            KIND_BUTTON if matches!(code, 1 | 2) && matches!(value, 0 | 1) => {
-                return Update::PointerOtherButton {
-                    button: code,
-                    pressed: value == 1,
-                };
+            KIND_BUTTON if code <= 2 && matches!(value, 0 | 1) => {
+                let pressed = value == 1;
+                let bit = 1 << code;
+                // A button held across the secure attention view was
+                // released for the desktop when the view opened.
+                if !pressed && self.buttons & bit == 0 {
+                    return Update::Ignored;
+                }
+                self.buttons = self.buttons & !bit | u8::from(pressed) << code;
+                return button(code, pressed);
             }
             KIND_KEY => {}
             _ => return Update::Ignored,
@@ -146,6 +149,13 @@ impl Keyboard {
     }
 }
 
+fn button(code: u16, pressed: bool) -> Update {
+    match code {
+        0 => Update::PointerButton { pressed },
+        button => Update::PointerOtherButton { button, pressed },
+    }
+}
+
 /// Read one batch for this pass and report each update with the time (ns
 /// since boot) the kernel stamped on its event. A nonempty read needs another pass,
 /// including a final empty read to complete overflow recovery.
@@ -168,6 +178,12 @@ pub fn drain_batch(
         let update = keyboard.update(event);
         let time = event_time(event);
         if matches!(update, Update::SecureAttention(_)) {
+            let buttons = core::mem::take(&mut keyboard.buttons);
+            for code in 0..3 {
+                if buttons & (1 << code) != 0 {
+                    report(button(code, false), time)?;
+                }
+            }
             // Release keys already delivered to the client before switching
             // to the trusted view. The trigger never entered this bitmap.
             for (word, mut bits) in core::mem::take(&mut keyboard.pressed)
@@ -346,6 +362,63 @@ mod tests {
                 (0x15b, true),
                 (0x15b, false),
                 (0x1e, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn held_buttons_are_released_once_before_secure_attention() {
+        let button = |code: u16, value: i32| {
+            let mut event = key(code, value);
+            event[0] = KIND_BUTTON;
+            event
+        };
+        let mut keyboard = Keyboard::default();
+        let events = [
+            button(1, 0),
+            button(0, 1),
+            button(2, 1),
+            key(0x15b, KEY_PRESSED),
+            key(0x01, KEY_PRESSED),
+            button(0, 0),
+            button(0, 1),
+            button(0, 0),
+        ];
+        let mut seen = Vec::new();
+        drain_batch(
+            &mut keyboard,
+            |out| {
+                out[..events.len()].copy_from_slice(&events);
+                Ok(events.len())
+            },
+            |update, _| {
+                seen.push(update);
+                Ok(())
+            },
+        )
+        .unwrap();
+        let left = |pressed| Update::PointerButton { pressed };
+        let middle = |pressed| Update::PointerOtherButton { button: 2, pressed };
+        let meta = |pressed| {
+            Update::KeyChanged(KeyEvent {
+                scancode: 0x15b,
+                pressed,
+            })
+        };
+        assert_eq!(
+            seen,
+            [
+                Update::Ignored,
+                left(true),
+                middle(true),
+                meta(true),
+                left(false),
+                middle(false),
+                meta(false),
+                Update::SecureAttention(SakEvent),
+                Update::Ignored,
+                left(true),
+                left(false),
             ]
         );
     }

@@ -44,6 +44,10 @@ menu-power-restart-question = Starta om?
 menu-power-cancel = Avbryt
 menu-power-confirm = Bekräfta
 
+# Secure attention view (Ctrl+Alt+Del): the letter in brackets is the key.
+trusted-reset-appearance = Återställ utseende (T)
+trusted-back = Till skrivbordet (Esc)
+
 menu-not-installed = Inte installerad än
 
 # Full-screen indicator (ADR-0024, ADR-0033 section 8).

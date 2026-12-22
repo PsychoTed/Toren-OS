@@ -345,19 +345,19 @@ def check_secure_attention(monitor, power=False):
     if power:
         button = bytes.fromhex("304258")
         text = bytes.fromhex("c8ccd4")
-        for x in (16, 136):
+        for x, y in ((16, 24), (216, 24), (16, 56), (216, 56)):
             labels = False
-            for row in range(24, 48):
-                for column in range(x, x + 112):
+            for row in range(y, y + 24):
+                for column in range(x, x + 192):
                     offset = (row * width + column) * 3
                     pixel = pixels[offset:offset + 3]
-                    if pixel == text and row in range(28, 44) and column in range(x + 4, x + 108):
+                    if pixel == text and row in range(y + 4, y + 20) and column in range(x + 4, x + 188):
                         labels = True
                         expected[offset:offset + 3] = text
                     else:
                         expected[offset:offset + 3] = button
             if not labels:
-                raise ValueError("the trusted power button has no label")
+                raise ValueError("a trusted button has no label")
     if pixels != expected:
         raise ValueError("secure attention did not replace the entire framebuffer")
     print("Secure attention: entire framebuffer contains only trusted pixels")
@@ -1365,6 +1365,29 @@ def check_settings(monitor, scenario, screenshots=None):
         type_keys([*"theme", "spc", *"set", "spc", *"day", "ret"])
         await_theme("day")
         check_accent("155e75", "day-restored")
+
+        def leave_secure_attention(key):
+            # Enter the view, then leave it with a key. The view has Night's
+            # colours, so wait until its marker is gone.
+            qmp(monitor, "send-key", {"keys": [
+                {"type": "qcode", "data": key} for key in ("meta_l", "esc")
+            ]})
+            wait_for_frame(monitor, "secure attention", lambda w, h, pixel:
+                           pixel(0, 0) == bytes.fromhex("56c8e8"))
+            check_secure_attention(monitor, power=True)
+            type_keys([key])
+            wait_for_frame(monitor, "leaving secure attention", lambda w, h, pixel:
+                           pixel(0, 0) != bytes.fromhex("56c8e8"))
+
+        # Esc gives the same desktop back; T brings the built-in look too
+        # (ADR-0043). The terminal must still take input after both.
+        leave_secure_attention("esc")
+        await_theme("day")
+        leave_secure_attention("t")
+        await_theme("night")
+        print("Secure attention: left with Esc, and with Reset appearance back to Night")
+        type_keys([*"theme", "spc", *"set", "spc", *"day", "ret"])
+        await_theme("day")
         check_square()
         # Launch Calculator from the restored pin. Its live marker must
         # stay at the same centre alongside the terminal, without a duplicate.
