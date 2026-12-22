@@ -142,7 +142,7 @@ bring-up starts with Identify and read operations on an explicitly
 selected namespace. Writes and TFS-backed persistent storage are later
 work.
 
-**Network.** A native wired NIC driver, if one is written, uses the same capabilities as NVMe: rings and
+**Network.** A native wired NIC driver uses the same capabilities as NVMe: rings and
 buffers in DMA memory, MSI or MSI-X, doorbells in a BAR. It needs a retire profile in the kernel
 ([ADR-0034](0034-driver-manifests.md) section 3) before it may do DMA. Frames go to `net-service`
 over shared memory; the driver does not parse them ([NETWORK.md](../NETWORK.md)). USB network devices

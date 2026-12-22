@@ -156,7 +156,8 @@ root. Network and TLS parsing is hostile-input code; in ring 0 one bug in it is 
 * **`net-service` has one neutral link interface** for drivers and the VM alike.
 * **The driver that holds DMA does not parse network data:** it moves frames or whole USB transfers;
   `net-service` unpacks them.
-* Whether some wired cards get native drivers is open ([NETWORK.md](../NETWORK.md)).
+* **One or two wired card families get native drivers**, after the driver VM, for the machines that it leaves
+  out (no IOMMU, or no virtualization). [NETWORK.md](../NETWORK.md) has the candidates.
 
 ## Not chosen
 
@@ -177,8 +178,7 @@ root. Network and TLS parsing is hostile-input code; in ring 0 one bug in it is 
 
 ## Open questions
 
-* Do wired cards on machines that the driver VM leaves out get native drivers, and which
-  ([NETWORK.md](../NETWORK.md))? `hwinfo` in the hardware test logs lists each machine's cards.
+* Which one or two wired card families get the native drivers ([NETWORK.md](../NETWORK.md))? `hwinfo` in the hardware test logs lists each machine's cards.
 * rustls crypto provider and whether its C/assembly parts are acceptable under the dependency policy.
 * Stage 1 scope: is a no-JS browser worth shipping before the Boa-to-DOM bindings exist?
 * DNS privacy default (DNS over HTTPS or TLS) and who chooses the resolver.

@@ -16,15 +16,15 @@ to get online (owner decision, 2026-12-22).
 | Main | **Linux driver VM**, on the ISO with drivers and firmware ([DRIVER_VM.md](DRIVER_VM.md)) | Wi-Fi and wired cards that Linux knows. USB devices without an IOMMU, PCIe cards only with one | Planned |
 | Fallback | **Phone by USB cable**, and USB Ethernet adapters that follow the standard (CDC-ECM/NCM in `xhci-driver`) | Any machine with a USB port Toren drives; some phones | Next, kept small |
 | Virtual machines | `virtio-net` (`1af4:1041`) | QEMU and others | Planned |
-| **Open: owner decision** | Native drivers for wired cards | Machines without an IOMMU or without virtualization, which the VM leaves out | Not decided |
+| Wired gap | **Native drivers for one or two wired card families** | Machines without an IOMMU or without virtualization, which the VM leaves out | Decided 2026-12-22, after the VM steps |
 
 `net-service` (addresses, names, connections) is the same for all routes and is built first.
 
-### Open: native drivers for wired cards
+### Native drivers for one or two wired families
 
 The VM cannot take a PCIe card on a machine without an IOMMU, and Toren has no IOMMU support yet on any
-machine. A wired card there needs a native driver, which [ADR-0022](adr/0022-driver-strategy.md) allows only as
-a justified exception. Four families cover most wired ports on ordinary PCs (an estimate, not a
+machine. A wired card there needs a native driver. The owner decided on 2026-12-22 to write **one or two**, as an
+exception in [ADR-0022](adr/0022-driver-strategy.md), after the VM steps. The candidates: four families cover most wired ports on ordinary PCs (an estimate, not a
 measurement):
 
 | Family | PCI IDs | Reference (license) |
@@ -35,8 +35,7 @@ measurement):
 | Intel I225, I226 | `8086:15f2`, `15f3`, `125b`, `125c`, ... | FreeBSD `igc` (BSD-3-Clause) |
 
 Each needs a retire profile in the kernel ([ADR-0034](adr/0034-driver-manifests.md)). The hardware test log
-lists every network controller (`hwinfo`), so the choice can follow what the machines have: one or two of
-these first, not all four.
+lists every network controller (`hwinfo`), so the choice follows what the machines have.
 
 ## USB: what adapters and phones really offer
 

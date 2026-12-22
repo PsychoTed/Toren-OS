@@ -42,6 +42,8 @@ driver is a **justified exception**, decided case by case, for example:
   documented and needed before any VM or compatibility layer exists;
 - the USB CDC-ECM/NCM class (phones and standard USB Ethernet adapters), as the fallback way online
   (amended 2026-12-22, [ADR-0032](0032-network-stack-and-browser-track.md) section 6);
+- one or two families of wired network cards, for machines where the VM cannot take the card (no IOMMU, or no
+  virtualization; owner decision 2026-12-22, [NETWORK.md](../NETWORK.md));
 - fixed hardware on the Raspberry Pi 5, where a VM is not available (see open questions);
 - the boot framebuffer (section 4).
 
