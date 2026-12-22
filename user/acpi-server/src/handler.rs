@@ -38,6 +38,45 @@ pub fn nvs(ranges: &[NvsRange], address: u64, length: usize) -> Option<&'static 
 /// Accesses that did not reach hardware so far, by space: memory, I/O, PCI configuration.
 pub static DENIED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
+/// Page size used to group the reads in [`MISSED`].
+const PAGE: u64 = 4096;
+
+/// Physical pages of SystemMemory reads that no NVS range holds, with their read counts:
+/// the first few distinct pages. The report names them, so a log shows which firmware
+/// memory the values above were guessed for. A free slot has count 0.
+pub static MISSED: MissedPages = MissedPages::new();
+
+pub struct MissedPages([(AtomicU64, AtomicU64); 8]);
+
+impl MissedPages {
+    const fn new() -> Self {
+        Self([const { (AtomicU64::new(0), AtomicU64::new(0)) }; 8])
+    }
+
+    /// Count a read. One thread evaluates AML at a time, so the slots do not race.
+    fn record(&self, address: u64) {
+        let page = address & !(PAGE - 1);
+        for (slot, reads) in &self.0 {
+            let seen = reads.load(Ordering::Relaxed);
+            if seen == 0 {
+                slot.store(page, Ordering::Relaxed);
+            } else if slot.load(Ordering::Relaxed) != page {
+                continue;
+            }
+            reads.store(seen.saturating_add(1), Ordering::Relaxed);
+            return;
+        }
+    }
+
+    /// Each page and its number of reads, in the order they were first read.
+    pub fn pages(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.0
+            .iter()
+            .map(|(page, reads)| (page.load(Ordering::Relaxed), reads.load(Ordering::Relaxed)))
+            .take_while(|&(_, reads)| reads > 0)
+    }
+}
+
 static NEXT_MUTEX: AtomicU32 = AtomicU32::new(1);
 
 /// No hardware access. `clock` returns monotonic nanoseconds: the interpreter's loop
@@ -149,6 +188,9 @@ impl Handler for NoHardware {
             SERVED.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
+        if space == RegionSpace::SystemMemory && !write {
+            MISSED.record(address);
+        }
         let slot = match space {
             RegionSpace::SystemMemory => 0,
             RegionSpace::SystemIO => 1,
@@ -209,6 +251,22 @@ mod tests {
                 .check_native_access(RegionSpace::SystemIO, 0x1000, 1, false)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn missed_reads_are_grouped_by_page() {
+        let missed = MissedPages::new();
+        missed.record(0x8ae7_4010);
+        missed.record(0);
+        missed.record(0x8ae7_4ffc);
+        assert!(missed.pages().eq([(0x8ae7_4000, 2), (0, 1)]));
+        // Pages past the last slot are left out; known ones still count.
+        for page in 1..20 {
+            missed.record(page * PAGE);
+        }
+        assert_eq!(missed.pages().count(), 8);
+        missed.record(0x8ae7_4000);
+        assert_eq!(missed.pages().next(), Some((0x8ae7_4000, 3)));
     }
 
     fn ranges_static() -> &'static [NvsRange] {

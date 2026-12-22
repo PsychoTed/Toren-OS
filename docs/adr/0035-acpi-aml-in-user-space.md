@@ -42,7 +42,8 @@ serial-bus resource descriptors, and its host callbacks for hardware access cann
    code, which on most machines reads PCI configuration, and the interpreter stops loading at the
    first refused access.
 4. **Later stages add access one space at a time, each checked by the kernel.** Stage 2 (done):
-   `acpi::snapshot_nvs` copies every ACPI NVS range (memory-map type 3) at boot into a header page
+   `acpi::snapshot_nvs` copies the ACPI NVS ranges (memory-map type 3, at most 16 MiB; a range
+   left out is reported on the console) at boot into a header page
    plus the bytes, granted read-only as `acpi-nvs`; `acpi-server` answers SystemMemory reads that
    fall entirely inside one range from that copy. Most `_STA` and `_CRS` values (Intel GNVS and
    similar) live there. It is a snapshot: values firmware changes later are not seen, and

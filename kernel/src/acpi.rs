@@ -530,12 +530,64 @@ fn copy_into(object: &MemObject, mut offset: usize, mut bytes: &[u8]) {
 /// and u64 length), then the ranges' bytes back to back. Held until `take_nvs_snapshot`.
 static NVS_SNAPSHOT: Mutex<Option<(TryArc<MemObject>, usize)>> = Mutex::new(None);
 
-/// Largest NVS snapshot; ranges past it are left out (the server then guesses their reads).
-pub const NVS_SNAPSHOT_MAX: usize = 4 << 20;
+/// Largest NVS snapshot. A range past it is left out, with a line on the console: the server
+/// then guesses its reads, and devices described there look absent. Real laptops have over
+/// 4 MiB in one range (4,468,736 bytes on an Asus GL553VE, issue #718). The copy is freed when
+/// `acpi-server` exits; its arena (`NVS_MAX` there) must hold this much plus the header page.
+pub const NVS_SNAPSHOT_MAX: usize = 16 << 20;
 /// Ranges described in the header page (16 bytes each after an 8-byte header).
 const NVS_MAX_RANGES: usize = 255;
 /// Limine memory-map type for ACPI NVS.
 const MEMMAP_ACPI_NVS: u64 = 3;
+
+/// The NVS ranges (base, length) to copy: every one that fits in `ranges` and, together with
+/// those before it, in [`NVS_SNAPSHOT_MAX`]. The others go to `dropped`; empty ones are
+/// ignored. Returns how many were chosen and their total length.
+fn select_nvs(
+    entries: impl Iterator<Item = (u64, u64)>, ranges: &mut [(u64, u64)], mut dropped: impl FnMut(u64, u64),
+) -> (usize, usize) {
+    let mut count = 0;
+    let mut total = 0usize;
+    for (base, length) in entries.filter(|&(_, length)| length > 0) {
+        let sum = usize::try_from(length).ok().and_then(|n| total.checked_add(n)).filter(|&n| n <= NVS_SNAPSHOT_MAX);
+        match (sum, ranges.get_mut(count)) {
+            (Some(sum), Some(slot)) => {
+                *slot = (base, length);
+                count += 1;
+                total = sum;
+            }
+            _ => dropped(base, length),
+        }
+    }
+    (count, total)
+}
+
+/// The ranges of a real laptop (Asus GL553VE, Linux e820 log: one page, then over 4 MiB with
+/// the touchpad's variables) are all copied; what does not fit is reported, not lost.
+#[cfg(feature = "selftest")]
+pub fn test_nvs_select() -> bool {
+    const MAX: u64 = NVS_SNAPSHOT_MAX as u64;
+    let run = |entries: &[(u64, u64)], slots: usize| {
+        let mut ranges = [(0, 0); 4];
+        let mut lost = [(0, 0); 4];
+        let mut losses = 0;
+        let (count, total) = select_nvs(entries.iter().copied(), &mut ranges[..slots], |base, length| {
+            lost[losses] = (base, length);
+            losses += 1;
+        });
+        (count, total as u64, ranges, losses, lost[0])
+    };
+    let laptop = [(0x6d4f_2000, 0x1000), (0x7aac_8000, 0x44_3000)];
+    let (count, total, ranges, losses, _) = run(&laptop, 4);
+    let copied = count == 2 && total == 0x44_4000 && ranges[..2] == laptop && losses == 0;
+    // Too large, an overflowing sum, an empty range: the ranges around them are still copied.
+    let odd = [(0x1000, 0x1000), (0x10_0000, MAX), (0x20_0000, u64::MAX), (0x30_0000, 0), (0x40_0000, MAX - 0x1000)];
+    let (count, total, ranges, losses, lost) = run(&odd, 4);
+    let bounded = count == 2 && total == MAX && ranges[..2] == [odd[0], odd[4]] && losses == 2 && lost == odd[1];
+    let (count, total, _, losses, lost) = run(&laptop, 1);
+    let full = count == 1 && total == 0x1000 && losses == 1 && lost == laptop[1];
+    copied && bounded && full
+}
 
 /// Copy every ACPI NVS range into one memory object, read-only for `acpi-server`. NVS is
 /// never reclaimed, so the timing only decides how fresh the copy is: values firmware
@@ -543,24 +595,17 @@ const MEMMAP_ACPI_NVS: u64 = 3;
 /// firmware storage, never device registers.
 pub fn snapshot_nvs() {
     let mut ranges: [(u64, u64); NVS_MAX_RANGES] = [(0, 0); NVS_MAX_RANGES];
-    let mut count = 0;
-    let mut total = 0usize;
-    for entry in crate::limine::memmap().iter().filter(|e| e.kind == MEMMAP_ACPI_NVS && e.length > 0) {
-        let Ok(length) = usize::try_from(entry.length) else { continue };
-        let Some(sum) = total.checked_add(length).filter(|&n| n <= NVS_SNAPSHOT_MAX) else { continue };
-        if count == NVS_MAX_RANGES {
-            break;
-        }
-        ranges[count] = (entry.base, entry.length);
-        count += 1;
-        total = sum;
-    }
+    let entries = crate::limine::memmap().iter().filter(|e| e.kind == MEMMAP_ACPI_NVS).map(|e| (e.base, e.length));
+    let (count, total) = select_nvs(entries, &mut ranges, |base, length| {
+        crate::println!("ACPI: NVS range {base:#x} ({} KiB) not copied: over the limit", length / 1024);
+    });
     if count == 0 {
         return;
     }
     let page_size = PAGE_SIZE as usize;
     let bytes = page_size + total;
     let Ok(object) = MemObject::create(bytes.div_ceil(page_size) as u64, &Arc::new(AtomicU64::new(0)), 0, bytes.div_ceil(page_size) as u64) else {
+        crate::println!("ACPI: NVS not copied ({} KiB): no memory", total / 1024);
         return;
     };
     let mut header = [0u8; 8 + 16 * NVS_MAX_RANGES];
@@ -569,7 +614,10 @@ pub fn snapshot_nvs() {
     let mut offset = page_size;
     let mut kept = 0usize;
     for &(base, length) in &ranges[..count] {
-        let Ok(mapped) = mm::map_phys(base, length, MapFlags::READ) else { continue };
+        let Ok(mapped) = mm::map_phys(base, length, MapFlags::READ) else {
+            crate::println!("ACPI: NVS range {base:#x} ({} KiB) not copied: cannot be mapped", length / 1024);
+            continue;
+        };
         // SAFETY: map_phys mapped `length` bytes of firmware RAM read-only; nothing writes
         // NVS from the kernel, and the slice is only read during this copy.
         let source = unsafe { core::slice::from_raw_parts(mapped as *const u8, length as usize) };
