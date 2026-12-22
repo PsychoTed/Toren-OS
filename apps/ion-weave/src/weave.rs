@@ -200,7 +200,7 @@ impl App for Weave {
         }
         Task::Unfocus
     }
-    fn view(&self) -> Element<Msg> {
+    fn view(&self) -> Element<'_, Msg> {
         use Role::{Accent, Background, Ok, SurfaceRaised, TextBright, TextDim, Warning};
         let g = &self.game;
         let status = Text::id(STATUS)

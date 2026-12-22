@@ -10,7 +10,10 @@ use super::theme::{Palette, Role};
 use super::view::Align;
 use crate::Size;
 use alloc::vec::Vec;
-use cosmic_text::{Attrs, Buffer, Color, FontSystem, Metrics, Shaping, SwashCache, fontdb};
+use cosmic_text::{
+    Attrs, Buffer, Color, Ellipsize, EllipsizeHeightLimit, FontSystem, Metrics, Shaping,
+    SwashCache, Wrap, fontdb,
+};
 
 #[cfg(feature = "bundled-font")]
 const BUNDLED: &[u8] = include_bytes!("../../../assets/fonts/NotoSans-Regular.ttf");
@@ -166,11 +169,16 @@ impl TextEngine {
         align: Align,
         rgb: [u8; 3],
         opacity: u8,
+        truncate: bool,
     ) -> Rect {
         // Edges, as left, top, right and bottom; negative ones never show.
         let mut ink = (i32::MAX, i32::MAX, 0, 0);
         let mut buffer = Buffer::new(&mut self.fonts, Metrics::new(metrics.0, metrics.1));
         buffer.set_size(Some(rect.width as f32), Some(rect.height as f32));
+        if truncate {
+            buffer.set_wrap(Wrap::None);
+            buffer.set_ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
+        }
         buffer.set_text(text, &Attrs::new(), Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut self.fonts, false);
         let (mut width, mut lines) = (0.0f32, 0u32);
@@ -267,9 +275,10 @@ pub(crate) fn widget<M>(
             placed.align,
             palette.color(placed.color),
             255,
+            placed.truncate,
         ),
-        // Ui::paint draws canvases with `canvas`.
-        Widget::Canvas(_) => Rect::default(),
+        // Ui::draw uses `canvas` and `list` for these.
+        Widget::Canvas(_) | Widget::List(_) => Rect::default(),
         Widget::Button {
             checked: Some(checked),
             ..
@@ -327,6 +336,7 @@ pub(crate) fn widget<M>(
                 placed.align,
                 palette.color(ink),
                 255,
+                placed.truncate,
             );
             union(face_rect, ink)
         }
@@ -355,6 +365,7 @@ pub(crate) fn widget<M>(
                 placed.align,
                 palette.color(ink),
                 255,
+                placed.truncate,
             );
             union(face_rect, ink)
         }
@@ -387,7 +398,10 @@ pub(crate) fn canvas<M>(
     // so tiny-skia draws into them; one that the clip cuts goes aside first.
     let clip = window.clip();
     let [r, g, b] = palette.background;
-    window.fill(rect, [r, g, b]);
+    // A picture in a list row stands on the row.
+    if placed.row.is_none() {
+        window.fill(rect, [r, g, b]);
+    }
     let local = Rect {
         x: 0,
         y: 0,
@@ -517,6 +531,7 @@ pub(crate) fn canvas<M>(
                 style.align,
                 [r, g, b],
                 a,
+                false,
             );
             piece.bounds = Some(intersect(ink, rect).unwrap_or_default());
         } else if let Some(bounds) = piece.bounds {
@@ -536,6 +551,54 @@ pub(crate) fn canvas<M>(
         };
         window.clipped(rect).border(ring, thickness, palette.accent);
     }
+}
+
+/// Paint a list behind its rows: its face and scroll bar, then the mark of
+/// the selected row or the focus. `pieces` are its own (`scene::list`), and
+/// decide where each of them is.
+pub(crate) fn list<M>(
+    scale: u32,
+    window: &mut Canvas<'_>,
+    palette: &Palette,
+    placed: &Placed<M>,
+    focused: bool,
+    pieces: &[Piece; LIST_PIECES],
+) {
+    let Some(list) = placed.list() else {
+        return;
+    };
+    let [face, mark] = pieces;
+    if let Some(rect) = face.bounds {
+        window.fill(rect, palette.surface);
+    }
+    if let Some(handle) = list.view.handle(placed.rect) {
+        window.fill(scaled_rect(handle, scale), palette.text_dim);
+    }
+    let Some(rect) = mark.bounds else {
+        return;
+    };
+    let line = scaled(2, scale).max(2);
+    if list_mark(placed).is_some() {
+        window.fill(rect, palette.surface_raised);
+        // A bar at the start of the row too, not colour alone.
+        let bar = Rect {
+            width: scaled(3, scale).max(2).min(rect.width),
+            ..rect
+        };
+        window.fill(bar, palette.accent);
+    }
+    if focused {
+        window.border(rect, line, palette.accent);
+    }
+}
+
+/// How many pieces [`list`] draws.
+pub(crate) const LIST_PIECES: usize = 2;
+
+/// The selected row of a list, if it is in view. Logical pixels.
+pub(crate) fn list_mark<M>(placed: &Placed<M>) -> Option<Rect> {
+    let list = placed.list()?;
+    list.view.row_rect(placed.rect, list.state.selected?)
 }
 
 /// The most pixels a shape is drawn aside with (8 MB): larger ones that the

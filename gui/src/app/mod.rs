@@ -47,7 +47,7 @@
 //!         Task::None
 //!     }
 //!
-//!     fn view(&self) -> Element<Msg> {
+//!     fn view(&self) -> Element<'_, Msg> {
 //!         column(vec![
 //!             label(Text::id(TAPS).with("n", self.taps).with("s", self.seconds as i64)).status(),
 //!             // Primary click (or Enter/Space) taps, secondary click
@@ -109,7 +109,8 @@
 //! - widgets: [`label`] (with [`TextSize`], a colour [`Role`], `.status()`),
 //!   [`button`] (primary and secondary press), [`checkbox`], [`canvas`] (an app-drawn area
 //!   with [`region`]s for keyboard and screen reader; images are drawn
-//!   inside a canvas with [`Image`]);
+//!   inside a canvas with [`Image`]), [`list`](list()) (any number of
+//!   rows, built as they come into view; wheel, scroll bar and keys);
 //! - input: keys through widgets and [`App::key`], pointer through widgets
 //!   and [`Canvas::on_pointer`], [`App::timers`], focus with [`Task::Focus`];
 //! - files the user picks: [`Task::OpenFile`], [`Task::SaveFile`],
@@ -117,7 +118,7 @@
 //! - the semantic tree ([`Ui::semantics`]), Fluent texts ([`Text`]), theme
 //!   roles ([`Palette`]), logical pixels and output scale.
 //!
-//! Not yet: text input, list and scroll, tabs, the wheel.
+//! Not yet: text input, scrolling anything but a list, tabs, menus.
 //!
 //! # Units
 //!
@@ -130,6 +131,7 @@
 mod canvas;
 mod files;
 mod layout;
+mod list;
 mod paint;
 mod scene;
 mod text;
@@ -144,6 +146,7 @@ pub use files::{
     FileAccess, FileError, FileFilter, OpenFile, PickError, PickedFile, SaveFile, WantedPick,
 };
 pub use layout::{Rect, WidgetKey};
+pub use list::{List, SCROLL_BAR, list};
 pub use text::{Arg, Text};
 pub use theme::{Palette, Role};
 pub use toren_i18n::MsgId;
@@ -182,6 +185,11 @@ pub enum Task {
     /// the region with this id (see [`region`]). Nothing changes if either
     /// does not exist in the new view.
     FocusRegion(&'static str, u32),
+    /// Scroll the [`list`](list()) with this [`Element::id`] so that this
+    /// row is at the top, or as near to it as the list's end allows. An app
+    /// that shows other content in a list (another folder) goes to row 0.
+    /// Nothing changes if there is no such list.
+    ScrollTo(&'static str, usize),
     /// Ask the user for an existing file in the system's file dialog. The
     /// answer comes to [`App::file_picked`]. Return it straight from the
     /// click or key that asked for it: the system refuses a dialog without
@@ -204,7 +212,7 @@ pub trait App {
     fn update(&mut self, message: Self::Message) -> Task;
 
     /// The widgets for the current state.
-    fn view(&self) -> Element<Self::Message>;
+    fn view(&self) -> Element<'_, Self::Message>;
 
     /// A key no widget used (shortcuts, typing into a calculator).
     ///
@@ -251,7 +259,7 @@ pub trait App {
     /// # type Message = Msg;
     /// # fn title(&self) -> Text { Text::data("Game") } // i18n: data (example)
     /// # fn update(&mut self, Msg::Left(down): Msg) -> Task { self.left = down; Task::None }
-    /// # fn view(&self) -> Element<Msg> { label(Text::data("")) } // i18n: data (example)
+    /// # fn view(&self) -> Element<'_, Msg> { label(Text::data("")) } // i18n: data (example)
     /// // Held from the press until the release; repeats change nothing.
     /// fn key(&self, event: &KeyEvent) -> Option<Msg> {
     ///     (event.key == Key::Named(Named::ArrowLeft)).then_some(Msg::Left(true))
@@ -287,7 +295,7 @@ pub trait App {
     ///     }
     ///     Task::None
     /// }
-    /// # fn view(&self) -> Element<Msg> { label(Text::data("")) } // i18n: data (example)
+    /// # fn view(&self) -> Element<'_, Msg> { label(Text::data("")) } // i18n: data (example)
     ///
     /// fn timers(&self) -> Vec<Timer<Msg>> {
     ///     if self.playing {
@@ -327,7 +335,7 @@ pub trait App {
     /// # type Message = Msg;
     /// # fn title(&self) -> Text { Text::data("Game") } // i18n: data (example)
     /// # fn update(&mut self, _: Msg) -> Task { self.paused = true; Task::None }
-    /// # fn view(&self) -> Element<Msg> { label(Text::data("")) } // i18n: data (example)
+    /// # fn view(&self) -> Element<'_, Msg> { label(Text::data("")) } // i18n: data (example)
     /// fn activity(&self, activity: Activity) -> Option<Msg> {
     ///     // Pause when the player looks away; resuming is their choice.
     ///     (!activity.focused).then_some(Msg::Pause)
@@ -354,7 +362,7 @@ pub trait App {
     /// # type Message = Msg;
     /// # fn title(&self) -> Text { Text::data("Game") } // i18n: data (example)
     /// # fn update(&mut self, _: Msg) -> Task { Task::None }
-    /// # fn view(&self) -> Element<Msg> { label(Text::data("")) } // i18n: data (example)
+    /// # fn view(&self) -> Element<'_, Msg> { label(Text::data("")) } // i18n: data (example)
     /// fn data_ready(&self, available: bool) -> Option<Msg> {
     ///     // In `update`, Msg::Load reads the file (first launch: none yet).
     ///     available.then_some(Msg::Load)
@@ -377,7 +385,7 @@ pub trait App {
     /// # impl App for Notes {
     /// # type Message = Msg;
     /// # fn title(&self) -> Text { Text::data("Notes") } // i18n: data (example)
-    /// # fn view(&self) -> Element<Msg> { label(Text::data("")) } // i18n: data (example)
+    /// # fn view(&self) -> Element<'_, Msg> { label(Text::data("")) } // i18n: data (example)
     /// fn update(&mut self, message: Msg) -> Task {
     ///     match message {
     ///         Msg::Save => return Task::SaveFile(SaveFile::new().suggested_name("notes.txt")),
@@ -479,6 +487,10 @@ pub struct SemanticNode {
     pub selected: bool,
     /// A [`checkbox`]'s state; `None` for everything else.
     pub checked: Option<bool>,
+    /// A list row's place: its number, counted from 0, and how many rows
+    /// the whole list has. For the list itself, its first row in view and
+    /// the same total. `None` for everything else.
+    pub position: Option<(usize, usize)>,
     /// Where it is, in logical pixels (see [`Rect`]). At a scale other than
     /// 100 % the buffer is larger; use [`Ui::to_buffer`] before passing a
     /// point to [`Ui::pointer`].
@@ -505,6 +517,10 @@ pub enum Pointer {
     Motion,
     Press(Button),
     Release(Button),
+    /// The wheel turned this many steps, positive away from the user (up).
+    /// It scrolls the [`list`](list()) under the pointer; a canvas gets it
+    /// in its [`Canvas::on_pointer`].
+    Wheel(i32),
     /// The pointer left the widget or the window (hovering, no button
     /// held on a canvas).
     Leave,
@@ -522,6 +538,10 @@ pub enum Pointer {
 /// release sends no region click (Windows' default drag rectangle is the
 /// same 4 pixels).
 pub const DRAG_DISTANCE: u32 = 4;
+
+/// How soon a second press on the same list row must follow the first to
+/// make a double click ([`List::on_activate`]).
+pub const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 /// Everything an app needs from its environment to start.
 pub struct Environment<'a> {
@@ -580,6 +600,13 @@ pub struct Ui<A: App> {
     refocused: Option<u32>,
     /// The canvas with `on_pointer` the pointer is over, for its `Leave`.
     hover: Option<WidgetKey>,
+    /// How far each list is scrolled.
+    positions: list::Positions,
+    /// The list whose scroll bar is being dragged, and how far below the
+    /// handle's top it was taken (logical pixels).
+    scrolling: Option<(WidgetKey, i32)>,
+    /// The list row pressed last, and when: the first half of a double click.
+    clicked: Option<(WidgetKey, usize, Duration)>,
     timers: timer::Timers<A::Message>,
     /// Keys whose press went to [`App::key`] and are still down, with that
     /// press: their release goes there too, and a reset or focus loss
@@ -610,7 +637,7 @@ impl<A: App> Ui<A> {
     /// #     type Message = ();
     /// #     fn title(&self) -> Text { Text::data("Board") } // i18n: data (example)
     /// #     fn update(&mut self, (): ()) -> Task { Task::None }
-    /// #     fn view(&self) -> Element<()> { label(Text::data("")) } // i18n: data (example)
+    /// #     fn view(&self) -> Element<'_, ()> { label(Text::data("")) } // i18n: data (example)
     /// fn window(&self) -> WindowSpec {
     ///     WindowSpec::new(480, 440) // logical pixels
     /// }
@@ -664,6 +691,9 @@ impl<A: App> Ui<A> {
             dragged: false,
             refocused: None,
             hover: None,
+            positions: list::Positions::default(),
+            scrolling: None,
+            clicked: None,
             held: Vec::new(),
             activity: Activity::INITIAL,
             timers: timer::Timers::new(),
@@ -785,7 +815,7 @@ impl<A: App> Ui<A> {
             .and_then(|id| self.focused_canvas()?.find(id))
             .map(|r| r.area.center());
         let area = self.logical();
-        self.placed = layout::place(self.app.view(), area);
+        self.placed = layout::place(self.app.view(), area, &mut self.positions);
         self.texts = self
             .placed
             .iter()
@@ -816,6 +846,9 @@ impl<A: App> Ui<A> {
         if !alive(&self.hover) {
             self.hover = None;
         }
+        if !alive(&self.scrolling.as_ref().map(|(key, _)| key.clone())) {
+            self.scrolling = None;
+        }
         self.timers.sync(self.app.timers());
         self.dirty = true;
     }
@@ -845,6 +878,7 @@ impl<A: App> Ui<A> {
                 }
             }
             Task::Unfocus => self.set_focus(None),
+            Task::ScrollTo(id, row) => self.scroll(&WidgetKey::Id(id), row),
             Task::OpenFile(open) => self.ask_file(false, open.write, String::new(), open.filter),
             Task::SaveFile(save) => self.ask_file(true, true, save.name, save.filter),
             Task::None => {}
@@ -1007,7 +1041,7 @@ impl<A: App> Ui<A> {
     ///         self.shown = time;
     ///         Task::None
     ///     }
-    ///     fn view(&self) -> Element<Msg> { label(Text::data("")) } // i18n: data (example)
+    ///     fn view(&self) -> Element<'_, Msg> { label(Text::data("")) } // i18n: data (example)
     ///     fn timers(&self) -> Vec<Timer<Msg>> {
     ///         vec![stopwatch("clock", Duration::from_millis(100), Msg::Elapsed)]
     ///     }
@@ -1095,6 +1129,160 @@ impl<A: App> Ui<A> {
         }
     }
 
+    /// Show row `first` of a list at its top, or as near as it gets.
+    fn scroll(&mut self, key: &WidgetKey, first: usize) {
+        if self
+            .placed(key)
+            .and_then(Placed::list)
+            .is_some_and(|list| list.view.first != first)
+        {
+            self.positions.set(key, first);
+            self.rebuild();
+        }
+    }
+
+    /// Send a list's message about one of its rows.
+    fn list_message(&mut self, key: &WidgetKey, row: usize, on: ListEvent) {
+        let message = self.placed(key).and_then(Placed::list).and_then(|list| {
+            let handler = match on {
+                ListEvent::Select => &list.state.on_select,
+                ListEvent::Activate => &list.state.on_activate,
+                ListEvent::Secondary => &list.state.on_secondary,
+            };
+            // A message before this one may have made the list shorter.
+            (row < list.view.count).then_some(())?;
+            handler.as_ref().map(|handler| handler(row))
+        });
+        if let Some(message) = message {
+            self.send(message);
+        }
+    }
+
+    /// A key in a focused list. True if the list used it.
+    fn list_key(&mut self, event: &KeyEvent) -> bool {
+        let Some(key) = self.focus.clone() else {
+            return false;
+        };
+        let Some(list) = self.placed(&key).and_then(Placed::list) else {
+            return false;
+        };
+        let (count, fits, selected) = (list.view.count, list.view.fits, list.state.selected);
+        let (activates, menus) = (
+            list.state.on_activate.is_some(),
+            list.state.on_secondary.is_some(),
+        );
+        let shift = event.modifiers.contains(Modifiers::SHIFT);
+        let last = count.saturating_sub(1);
+        let step = |to: fn(usize, usize) -> usize, by| selected.map_or(0, |row| to(row, by));
+        let wanted = match event.key {
+            Key::Named(Named::Enter) if !shift && activates => {
+                if let Some(row) = selected {
+                    self.list_message(&key, row, ListEvent::Activate);
+                }
+                return selected.is_some();
+            }
+            Key::Named(Named::ContextMenu) if !shift && menus => {
+                if let Some(row) = selected {
+                    self.list_message(&key, row, ListEvent::Secondary);
+                }
+                return selected.is_some();
+            }
+            Key::Named(Named::F(10)) if shift && menus => {
+                if let Some(row) = selected {
+                    self.list_message(&key, row, ListEvent::Secondary);
+                }
+                return selected.is_some();
+            }
+            _ if shift => return false,
+            Key::Named(Named::ArrowUp) => step(usize::saturating_sub, 1),
+            Key::Named(Named::ArrowDown) => step(usize::saturating_add, 1),
+            Key::Named(Named::PageUp) => step(usize::saturating_sub, fits),
+            Key::Named(Named::PageDown) => step(usize::saturating_add, fits),
+            Key::Named(Named::Home) => 0,
+            Key::Named(Named::End) => last,
+            _ => return false,
+        };
+        let wanted = wanted.min(last);
+        if count > 0 && selected != Some(wanted) {
+            self.list_message(&key, wanted, ListEvent::Select);
+        }
+        true
+    }
+
+    /// A pointer event over the list `key`, at a logical point.
+    fn list_pointer(&mut self, key: &WidgetKey, x: i32, y: i32, event: Pointer) {
+        let Some(placed) = self.placed(key) else {
+            return;
+        };
+        let (rect, Some(list)) = (placed.rect, placed.list()) else {
+            return;
+        };
+        let view = list.view;
+        let button = match event {
+            Pointer::Wheel(steps) => {
+                let by = steps.unsigned_abs() as usize * list::WHEEL_ROWS;
+                let first = if steps > 0 {
+                    view.first.saturating_sub(by)
+                } else {
+                    view.first.saturating_add(by)
+                };
+                self.scroll(key, first);
+                return;
+            }
+            Pointer::Press(button @ (Button::Primary | Button::Secondary)) => button,
+            _ => return,
+        };
+        if self.armed.is_some() {
+            return;
+        }
+        self.set_focus(Some(key.clone()));
+        let before = self.clicked.take();
+        if let Some(row) = view.row_at(rect, x, y) {
+            let now = self.timers.now();
+            self.list_message(key, row, ListEvent::Select);
+            if button == Button::Secondary {
+                self.list_message(key, row, ListEvent::Secondary);
+                return;
+            }
+            let double = before.is_some_and(|(list, at, when)| {
+                list == *key
+                    && at == row
+                    && now.is_some_and(|now| now.saturating_sub(when) <= DOUBLE_CLICK)
+            });
+            if double {
+                self.list_message(key, row, ListEvent::Activate);
+            } else {
+                self.clicked = now.map(|now| (key.clone(), row, now));
+            }
+        } else if button == Button::Primary
+            && let Some(handle) = view.handle(rect)
+            && x >= rect.x.saturating_add(rect.width).saturating_sub(SCROLL_BAR) as i32
+        {
+            // On the handle: drag it from there. Beside it: it comes there.
+            let grip = if handle.contains(handle.x as i32, y) {
+                y - handle.y as i32
+            } else {
+                (handle.height / 2) as i32
+            };
+            self.scrolling = Some((key.clone(), grip));
+            self.drag_scroll_bar(y);
+        }
+    }
+
+    /// The scroll bar that is being dragged follows the pointer.
+    fn drag_scroll_bar(&mut self, y: i32) {
+        let Some((key, grip)) = self.scrolling.clone() else {
+            return;
+        };
+        let first = self.placed(&key).and_then(|placed| {
+            let top = y.saturating_sub(grip).saturating_sub(placed.rect.y as i32);
+            Some(placed.list()?.view.dragged(placed.rect, top))
+        });
+        if let Some(first) = first {
+            self.scroll(&key, first);
+        }
+    }
+
     /// An arrow key in a focused canvas with regions: move to the nearest
     /// region that way (from nothing: the first region). True if used.
     fn arrow(&mut self, key: &Key) -> bool {
@@ -1173,6 +1361,9 @@ impl<A: App> Ui<A> {
         let plain = !event.modifiers.contains(Modifiers::CONTROL)
             && !event.modifiers.contains(Modifiers::ALT);
         let shift = event.modifiers.contains(Modifiers::SHIFT);
+        if plain && self.list_key(&event) {
+            return;
+        }
         match event.key {
             Key::Named(Named::Tab) if plain => {
                 self.move_focus(shift);
@@ -1279,6 +1470,16 @@ impl<A: App> Ui<A> {
             .iter()
             .find(|p| p.focusable() && p.rect.contains(lx, ly))
             .map(|p| p.key.clone());
+        if self.scrolling.is_some() {
+            match event {
+                Pointer::Motion => self.drag_scroll_bar(ly),
+                Pointer::Release(Button::Primary) | Pointer::Leave | Pointer::Cancel => {
+                    self.scrolling = None;
+                }
+                _ => {}
+            }
+            return;
+        }
         let is_canvas =
             |ui: &Self, key: &WidgetKey| ui.placed(key).and_then(Placed::canvas).is_some();
         // A canvas that was pressed keeps the pointer until the release.
@@ -1308,6 +1509,13 @@ impl<A: App> Ui<A> {
         }
         if let Some(key) = captured.or_else(|| hit.clone().filter(|k| is_canvas(self, k))) {
             self.canvas_pointer(&key, x, y, event);
+            return;
+        }
+        if let Some(key) = &hit
+            && self.placed(key).and_then(Placed::list).is_some()
+            && matches!(event, Pointer::Wheel(_) | Pointer::Press(_))
+        {
+            self.list_pointer(key, lx, ly, event);
             return;
         }
         match event {
@@ -1340,7 +1548,7 @@ impl<A: App> Ui<A> {
                     self.dirty = true;
                 }
             }
-            Pointer::Motion => {}
+            Pointer::Motion | Pointer::Wheel(_) => {}
         }
     }
 
@@ -1401,8 +1609,10 @@ impl<A: App> Ui<A> {
         });
         let mut click = None;
         match event {
-            Pointer::Press(Button::Middle) | Pointer::Release(Button::Middle) | Pointer::Motion => {
-            }
+            Pointer::Press(Button::Middle)
+            | Pointer::Release(Button::Middle)
+            | Pointer::Motion
+            | Pointer::Wheel(_) => {}
             Pointer::Press(button) => {
                 if self.armed.is_none() {
                     self.set_focus(Some(key.clone()));
@@ -1514,6 +1724,8 @@ impl<A: App> Ui<A> {
             let focused = self.focus.as_ref() == Some(&placed.key);
             if placed.canvas().is_some() {
                 scene::canvas(&look, placed, focused.then_some(self.region), &mut pieces);
+            } else if placed.list().is_some() {
+                pieces.extend(scene::list(&look, placed, focused));
             } else {
                 let pressed = self.pressed(&placed.key);
                 pieces.push(scene::widget(&look, placed, text, focused, pressed));
@@ -1548,6 +1760,13 @@ impl<A: App> Ui<A> {
                 at += count;
                 continue;
             }
+            if placed.list().is_some() {
+                if let Some(own) = pieces[at..].first_chunk() {
+                    paint::list(self.scale, canvas, &self.palette, placed, focused, own);
+                }
+                at += paint::LIST_PIECES;
+                continue;
+            }
             let piece = &mut pieces[at];
             at += 1;
             if !piece.touches(clip) {
@@ -1578,9 +1797,14 @@ impl<A: App> Ui<A> {
             disabled: false,
             selected: false,
             checked: None,
+            position: None,
             bounds: self.logical(),
         });
-        for (p, text) in self.placed.iter().zip(&self.texts) {
+        for (index, (p, text)) in self.placed.iter().zip(&self.texts).enumerate() {
+            // Told as part of its row, below.
+            if p.row.is_some() {
+                continue;
+            }
             let focused = self.focus.as_ref() == Some(&p.key);
             let (role, disabled, selected, checked) = match &p.widget {
                 Widget::Label { role } => (*role, false, false, None),
@@ -1595,6 +1819,7 @@ impl<A: App> Ui<A> {
                     (role, !p.focusable(), *selected, *checked)
                 }
                 Widget::Canvas(_) => (SemanticRole::Canvas, false, false, None),
+                Widget::List(_) => (SemanticRole::List, false, false, None),
             };
             nodes.push(SemanticNode {
                 role,
@@ -1603,8 +1828,12 @@ impl<A: App> Ui<A> {
                 disabled,
                 selected,
                 checked,
+                position: p.list().map(|list| (list.view.first, list.view.count)),
                 bounds: p.rect,
             });
+            if let Widget::List(list) = &p.widget {
+                self.row_semantics(index, list, p.rect, focused, &mut nodes);
+            }
             if let Widget::Canvas(canvas) = &p.widget {
                 let mapping = canvas::Mapping::new(canvas, p.rect);
                 for region in &canvas.regions {
@@ -1615,6 +1844,7 @@ impl<A: App> Ui<A> {
                         disabled: region.disabled,
                         selected: region.selected,
                         checked: None,
+                        position: None,
                         bounds: mapping.to_pixels(region.area, p.rect),
                     });
                 }
@@ -1622,4 +1852,49 @@ impl<A: App> Ui<A> {
         }
         nodes
     }
+
+    /// The rows in view of the list at `index` of the placed widgets, each
+    /// named by the texts in it.
+    fn row_semantics(
+        &self,
+        index: usize,
+        list: &list::PlacedList<A::Message>,
+        rect: Rect,
+        focused: bool,
+        nodes: &mut Vec<SemanticNode>,
+    ) {
+        let mut parts = self.placed[index + 1..]
+            .iter()
+            .zip(&self.texts[index + 1..])
+            .map_while(|(p, text)| Some((p.row?, text)))
+            .peekable();
+        for row in list.view.rows() {
+            let mut name = String::new();
+            while let Some((_, text)) = parts.next_if(|(at, _)| *at == row) {
+                if !name.is_empty() && !text.is_empty() {
+                    name.push_str(", ");
+                }
+                name.push_str(text);
+            }
+            let selected = list.state.selected == Some(row);
+            nodes.push(SemanticNode {
+                role: SemanticRole::ListItem,
+                name,
+                focused: focused && selected,
+                disabled: false,
+                selected,
+                checked: None,
+                position: Some((row, list.view.count)),
+                bounds: list.view.row_rect(rect, row).unwrap_or_default(),
+            });
+        }
+    }
+}
+
+/// What the user did with a list row.
+#[derive(Clone, Copy)]
+enum ListEvent {
+    Select,
+    Activate,
+    Secondary,
 }

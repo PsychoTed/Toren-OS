@@ -32,7 +32,7 @@ impl App for Options {
         Task::None
     }
 
-    fn view(&self) -> Element<Msg> {
+    fn view(&self) -> Element<'_, Msg> {
         column(vec![
             checkbox(Text::id(MsgId("keep")), self.keep).on_press(Msg::Flip),
         ])

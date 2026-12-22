@@ -491,19 +491,18 @@ impl Drop for Surface {
     }
 }
 
-fn pointer(event: PointerEvent) -> Option<Pointer> {
+fn pointer(event: PointerEvent) -> Pointer {
     let button = |button| match button {
         PointerButton::Left => Button::Primary,
         PointerButton::Right => Button::Secondary,
         PointerButton::Middle => Button::Middle,
     };
     match event {
-        PointerEvent::Motion => Some(Pointer::Motion),
-        PointerEvent::Press(b) => Some(Pointer::Press(button(b))),
-        PointerEvent::Release(b) => Some(Pointer::Release(button(b))),
-        PointerEvent::Leave => Some(Pointer::Leave),
-        // The wheel means nothing to the toolkit yet (no scrolling widget).
-        PointerEvent::Wheel(_) => None,
+        PointerEvent::Motion => Pointer::Motion,
+        PointerEvent::Press(b) => Pointer::Press(button(b)),
+        PointerEvent::Release(b) => Pointer::Release(button(b)),
+        PointerEvent::Leave => Pointer::Leave,
+        PointerEvent::Wheel(steps) => Pointer::Wheel(steps),
     }
 }
 
@@ -524,9 +523,7 @@ fn input<A: App>(ui: &mut Ui<A>, event: CompositorEvent) -> bool {
         }
         CompositorEvent::KeyInput { code, pressed } => ui.key(code, pressed),
         CompositorEvent::Pointer { x, y, event } => {
-            if let Some(event) = pointer(event) {
-                ui.pointer(x, y, event);
-            }
+            ui.pointer(x, y, pointer(event));
         }
         // Focus or minimize changed (protocol 13, GUI-112).
         CompositorEvent::Activity { focused, minimized } => ui.set_activity(focused, minimized),

@@ -7,7 +7,7 @@
 
 use super::canvas::{Image, Mapping, Segment, Shape};
 use super::layout::{Placed, Rect, Widget};
-use super::paint::{scaled, scaled_rect};
+use super::paint::{LIST_PIECES, list_mark, scaled, scaled_rect};
 use super::theme::Palette;
 use super::view::Align;
 use alloc::string::String;
@@ -118,6 +118,7 @@ pub(crate) fn widget<M>(
         .word(look.scale)
         .word(placed.padding)
         .align(placed.align)
+        .word(u32::from(placed.truncate))
         .text(text);
     let (size, line) = placed.size.metrics();
     key = key.floats(&[size, line]);
@@ -147,9 +148,33 @@ pub(crate) fn widget<M>(
                 | u32::from(focused) << 5
                 | u32::from(pressed) << 6
         }
-        Widget::Canvas(_) => 1 << 7,
+        Widget::Canvas(_) | Widget::List(_) => 1 << 7,
     };
     Piece::new(key.word(state), None)
+}
+
+/// A list behind its rows, as `paint::list` draws it: its face with the
+/// scroll bar, then the selected row's mark, or the focus ring when no
+/// selected row is in view.
+pub(crate) fn list<M>(look: &Look<'_>, placed: &Placed<M>, focused: bool) -> [Piece; LIST_PIECES] {
+    let p = look.palette;
+    let rgb = |key: Key, [r, g, b]: [u8; 3]| key.rgba([r, g, b, 255]);
+    let rect = scaled_rect(placed.rect, look.scale);
+    let handle = placed
+        .list()
+        .and_then(|list| list.view.handle(placed.rect))
+        .map(|handle| scaled_rect(handle, look.scale))
+        .unwrap_or_default();
+    let face = rgb(rgb(Key::new(14), p.surface), p.text_dim)
+        .rect(rect)
+        .rect(handle);
+    let row = list_mark(placed).map(|row| scaled_rect(row, look.scale));
+    let place = row.or(focused.then_some(rect)).unwrap_or_default();
+    let mark = rgb(rgb(Key::new(15), p.surface_raised), p.accent)
+        .rect(place)
+        .word(look.scale)
+        .word(u32::from(row.is_some()) | u32::from(focused) << 1);
+    [Piece::new(face, Some(rect)), Piece::new(mark, Some(place))]
 }
 
 /// A canvas: its background, its shapes in order, then the focus ring.

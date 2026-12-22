@@ -405,7 +405,7 @@ impl<F: Folders> App for Dialog<F> {
         }
     }
 
-    fn view(&self) -> Element<Msg> {
+    fn view(&self) -> Element<'_, Msg> {
         let hint = match (self.kind, self.write) {
             (PickKind::SaveFile, _) => ids::SAVE_HINT,
             (PickKind::OpenFolder, _) => ids::FOLDER_HINT,

@@ -58,7 +58,7 @@ impl App for Game {
         }
     }
 
-    fn view(&self) -> Element<Msg> {
+    fn view(&self) -> Element<'_, Msg> {
         column(vec![
             button(Text::data("Mode")).on_press(Msg::Toggle).id("mode"), // i18n: data (test)
             button(Text::data("Other")).on_press(Msg::Other).id("other"), // i18n: data (test)
