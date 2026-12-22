@@ -26,7 +26,11 @@ When something goes wrong on a real machine, the log is often half the answer. T
 | System log (`log system`) | The text lines of the kernel, the drivers and the system services, with time and program | Always |
 | Hardware log (`log hw`) | What the kernel and the drivers do with the hardware, step by step | Only when asked: `log hw on` and `log hw off`, or a boot entry |
 
-The boot entry is needed because a machine whose USB fails has no keyboard to type the command on.
+The boot entry ("Toren OS (hardware log)", `hwlog` on the boot line) is needed because a machine whose USB fails has no
+keyboard to type the command on. It also shows each line on the screen, where a photo can be taken of it.
+
+A driver asks the kernel at most four times a second whether the log is on, and formats nothing while it is off. The
+hardware log holds commands, state changes, slow requests and errors, not every read, write or report.
 
 Events from warning up have a ring of their own, so many ordinary events never push a crash out.
 Each log is a ring in memory with a fixed size. When it is full the oldest lines go, and the reader is told how many.
@@ -38,6 +42,8 @@ Each log is a ring in memory with a fixed size. When it is full the oldest lines
   program cannot ask to be on it, and the shell, the installer and the unlock screen are not.
 - The message of a panic in a program, since it can quote the user's data. The file and line are logged.
 - Memory contents, keys, passwords, recovery keys and disk serial numbers.
+- What passes through a device: the reports of a keyboard, network traffic, the contents of a disk, the answers of a USB
+  device. The hardware log names the request, not the data.
 - Where a program was loaded. A place in its code is an offset in its file, which `addr2line` takes as it is.
 
 ### 3. Who may read
@@ -67,4 +73,5 @@ Reading needs a `system-info` capability, which today only the shell has. An app
 - A program that another program started is only called `spawned` in the log, since the parent chooses what it runs.
 - The kernel grows by 8 KiB for step 1, most of it the code that keeps and cleans the lines and a larger event log.
   The 64 KiB of lines are on the heap.
-- The hardware log costs one check per step while it is off.
+- The hardware log costs one check per step while it is off. Its 128 KiB are taken the first time it is turned on. The
+  code for it adds another 8 KiB to the kernel.

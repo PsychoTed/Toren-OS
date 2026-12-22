@@ -262,7 +262,7 @@ mod target {
         },
         Command {
             names: &["log", "dmesg"],
-            usage: Usage::Lit("[system [N|all]] [--json]"),
+            usage: Usage::Lit("[system|hw [N|all]] [--json], log hw on|off"),
             help: Msg::HelpLog,
             run: Shell::log,
         },

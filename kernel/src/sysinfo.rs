@@ -55,6 +55,8 @@ pub const CLOCK: u64 = 12;
 pub const SKIPPED: u64 = 13;
 /// The system log's lines (ABI 0.54); the argument is the first line's number.
 pub const SYSTEM_LOG: u64 = 14;
+/// The hardware log's lines (ABI 0.55), as [`SYSTEM_LOG`], and whether it is on.
+pub const HARDWARE_LOG: u64 = 15;
 
 /// PCI driver states (kind PCI, `driver`).
 pub const DRIVER_NONE: u8 = 0;
@@ -224,11 +226,11 @@ impl Out {
 
 /// `sys_info(handle, kind, buf, len, arg)`: write the records of `kind`
 /// that fit into `buf` (`len` bytes); value = bytes the full answer needs.
-/// `arg` is a pid for [`CAPS`] (0 = every process), a line number for [`SYSTEM_LOG`],
-/// and 0 otherwise.
+/// `arg` is a pid for [`CAPS`] (0 = every process), a line number for [`SYSTEM_LOG`] and
+/// [`HARDWARE_LOG`], and 0 otherwise.
 pub fn sys_call(args: [u64; 6]) -> (u64, u64) {
     let [handle, kind, buf, len, arg, rest] = args;
-    if rest != 0 || (!matches!(kind, CAPS | SYSTEM_LOG) && arg != 0) || !(MEMORY..=SYSTEM_LOG).contains(&kind) {
+    if rest != 0 || (!matches!(kind, CAPS | SYSTEM_LOG | HARDWARE_LOG) && arg != 0) || !(MEMORY..=HARDWARE_LOG).contains(&kind) {
         return (INVALID_ARGUMENT, 0);
     }
     if len != 0 && crate::mm::addrspace::user_range_end(buf, len).is_none() {
@@ -254,7 +256,8 @@ pub fn sys_call(args: [u64; 6]) -> (u64, u64) {
         POOLS => pools(&mut out),
         CLOCK => clock(&mut out),
         SKIPPED => skipped(&mut out),
-        _ => system_log(&mut out, arg),
+        SYSTEM_LOG => log_lines(&mut out, &crate::syslog::SYSTEM, arg, true),
+        _ => log_lines(&mut out, &crate::syslog::HARDWARE, arg, crate::syslog::hardware_on()),
     }
     if out.no_memory {
         return (NO_MEMORY, 0);
@@ -533,21 +536,21 @@ fn acpi(out: &mut Out) {
     }
 }
 
-/// What a system log record holds before its text.
+/// What the record of a log line holds before its text.
 const LINE_FIXED: usize = 24 + crate::syslog::ring::MAX_SOURCE;
 
-fn system_log(out: &mut Out, first: u64) {
+fn log_lines(out: &mut Out, log: &crate::syslog::Log, first: u64, on: bool) {
     // Under the log's lock while visiting: all the room first.
     out.reserve(MAX);
     let mut rec = Rec::new(2);
-    let (total, dropped) = crate::syslog::read(first, &mut |line| {
+    let (total, dropped) = log.read(first, &mut |line| {
         rec = Rec::new(2);
         let text = line.text();
         rec.u64(line.seq).u64(line.time_ms).u32(line.pid).u32(text.len() as u32);
         rec.str(line.source(), crate::syslog::ring::MAX_SOURCE).bytes(text.as_bytes());
         out.push_reserved(&mut rec);
     });
-    out.push(Rec::new(1).u64(total).u64(dropped));
+    out.push(Rec::new(1).u64(total).u64(dropped).u64(u64::from(on)));
 }
 
 #[cfg(target_arch = "x86_64")]

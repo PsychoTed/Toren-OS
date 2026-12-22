@@ -722,8 +722,11 @@ fn start() {
 /// systemanrop eller avbrott i användarläge.
 pub fn exit_current(status: ExitStatus) -> ! {
     if let Some(p) = crate::sched::current_process() {
-        if p.finish(status) && status == ExitStatus::BadReturnAddress {
-            bad_return(&p);
+        if p.finish(status) {
+            crate::syslog::program_ended(&p, status);
+            if status == ExitStatus::BadReturnAddress {
+                bad_return(&p);
+            }
         }
     }
     leave_thread()

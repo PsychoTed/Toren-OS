@@ -28,6 +28,8 @@ pub mod kind {
     pub const SKIPPED: u64 = 13;
     /// The system log's lines (ABI 0.54); the argument is the first line's number.
     pub const SYSTEM_LOG: u64 = 14;
+    /// The hardware log's lines (ABI 0.55), as `SYSTEM_LOG`, and whether it is on.
+    pub const HARDWARE_LOG: u64 = 15;
 }
 
 /// Most bytes one call returns.
