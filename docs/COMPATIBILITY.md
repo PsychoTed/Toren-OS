@@ -86,7 +86,24 @@ read, what the user types to it and its folder ("Files" below), and nothing else
 programs; the test `linux-programs` adds its own to a test image.
 
 Tried on an HP laptop with an AMD E2-9000e (2026-12-22): two C programs and one in Rust, with
-arguments, floating point, the heap and a sleep. How long a system call takes is not measured yet.
+arguments, floating point, the heap and a sleep. On the same day on an Asus mini PC with an Intel i5-7200U: the
+same, and `threads` (`alone`), whose visible output was as on Linux.
+
+What things take there (`linux/tests/programs/speed.rs`, files in RAM, main at 59e8b34):
+
+| | µs |
+|---|---|
+| A system call (`getppid`) | 0.43 |
+| A thread started and joined, with the 2 MiB stack that Rust gives it | 384 |
+| There and back between two threads | 22 |
+| 64 KiB written to a file | 722 |
+| The file saved (`fsync`) | 135 |
+| 512 KiB read back | 25,443 |
+
+* **Reading**: this was before `tfs-server` kept the chunk that it read last, which made it 2.5 times as fast in QEMU.
+* **Starting a thread**: in QEMU about three quarters of it is the stack. The kernel zeroes and maps all of its
+  512 pages at once, and takes them back when the thread has ended, though such a thread touches only a few
+  (kernel item 10). With a 64 KiB stack it takes a quarter of the time.
 
 The shell is the program's terminal while it runs (`user/shell/src/target/linux.rs`): it shows what is
 typed, lets Backspace correct it, and hands over whole lines through a page of shared memory. What the
@@ -271,6 +288,10 @@ None of these is only for Linux; [API.md](API.md) lists most of them for native 
    shared memory.
 8. **Executable mappings from a file** behind a capability, for `ld.so`.
 9. **The time page** (requirement 4). Speed only.
+10. **Memory that is zeroed and mapped when it is first touched**, but counted when it is asked for, as
+    [ADR-0039](adr/0039-shared-memory-model-and-swap.md) has it. Thread stacks and heaps are mostly never
+    touched: 16 threads with 2 MiB stacks take half of the 64 MiB that a process can have, and starting a
+    thread waits for all of its stack.
 
 ## Windows (Wine)
 
