@@ -6,4 +6,4 @@
 - A USB network adapter whose driver was started again gets its connection back. Before, the network service took the new driver for a second adapter and refused it.
 - The hardware test looks at every USB stick for `TOREN-LOGS`, not only at the first one.
 - ABI 0.59: launcher op 10.
-- The kernel grew by 16 KiB, from 592 to 608 (soft limit 512, hard limit 640): the chain to the stick, which only the hardware test's kernel had, and the reading of the machine's name for the file. Its memory at rest does not change.
+- The kernel grew by 16 KiB, to 612 (soft limit 512, hard limit 640): the chain to the stick, which only the hardware test's kernel had, and the reading of the machine's name for the file. Its memory at rest does not change.
