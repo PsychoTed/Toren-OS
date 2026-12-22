@@ -54,7 +54,7 @@ impl App for Cell {
         Task::None
     }
 
-    fn view(&self) -> Element<Msg> {
+    fn view(&self) -> Element<'_, Msg> {
         let cell = button(Text::data(if self.flagged { "F" } else { "?" }));
         let cell = if self.revealed {
             cell

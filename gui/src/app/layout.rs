@@ -4,6 +4,7 @@
 //! natural size, a fixed size, or a share of what is left (`Fill`).
 
 use super::canvas::Canvas;
+use super::list::{PlacedList, Positions};
 use super::text::Text;
 use super::theme::Role;
 use super::view::{Align, Element, Kind, Length, SemanticRole, TextSize};
@@ -72,9 +73,10 @@ pub(crate) enum Widget<M> {
         checked: Option<bool>,
     },
     Canvas(Box<Canvas<M>>),
+    List(PlacedList<M>),
 }
 
-/// One placed label, button or canvas.
+/// One placed label, button, canvas or list.
 #[derive(Debug)]
 pub(crate) struct Placed<M> {
     pub key: WidgetKey,
@@ -85,10 +87,16 @@ pub(crate) struct Placed<M> {
     pub size: TextSize,
     pub color: Role,
     pub padding: u32,
+    pub truncate: bool,
+    /// Part of this row of the list before it: shown, but no input.
+    pub row: Option<usize>,
 }
 
 impl<M> Placed<M> {
     pub fn focusable(&self) -> bool {
+        if self.row.is_some() {
+            return false;
+        }
         match &self.widget {
             Widget::Button {
                 on_press,
@@ -96,6 +104,7 @@ impl<M> Placed<M> {
                 ..
             } => on_press.is_some() || on_secondary.is_some(),
             Widget::Canvas(canvas) => canvas.interactive(),
+            Widget::List(_) => true,
             Widget::Label { .. } => false,
         }
     }
@@ -103,6 +112,13 @@ impl<M> Placed<M> {
     pub fn canvas(&self) -> Option<&Canvas<M>> {
         match &self.widget {
             Widget::Canvas(canvas) => Some(canvas),
+            _ => None,
+        }
+    }
+
+    pub fn list(&self) -> Option<&PlacedList<M>> {
+        match &self.widget {
+            Widget::List(list) => Some(list),
             _ => None,
         }
     }
@@ -114,7 +130,7 @@ fn line_height(size: TextSize) -> u32 {
 
 /// The natural extent of an element along one axis (`vertical` true for
 /// height). Widths of text are not measured: rows share their width.
-fn natural<M>(element: &Element<M>, vertical: bool) -> u32 {
+fn natural<M>(element: &Element<'_, M>, vertical: bool) -> u32 {
     let pad = element.padding.saturating_mul(2);
     let inner = match &element.kind {
         Kind::Label { .. } | Kind::Button { .. } => {
@@ -133,6 +149,13 @@ fn natural<M>(element: &Element<M>, vertical: bool) -> u32 {
             // Whole logical pixels, rounded up; NaN and huge values clamp.
             let pixels = units as u32;
             pixels.saturating_add(u32::from((pixels as f32) < units))
+        }
+        Kind::List(list) => {
+            if vertical {
+                list.state.row_height
+            } else {
+                0
+            }
         }
         Kind::Column(c) => {
             let gaps = c
@@ -178,7 +201,7 @@ fn natural<M>(element: &Element<M>, vertical: bool) -> u32 {
     inner.saturating_add(pad)
 }
 
-fn main_size<M>(element: &Element<M>, vertical: bool) -> u32 {
+fn main_size<M>(element: &Element<'_, M>, vertical: bool) -> u32 {
     match element.length {
         Length::Fixed(n) => n,
         Length::Shrink | Length::Fill => natural(element, vertical),
@@ -187,7 +210,7 @@ fn main_size<M>(element: &Element<M>, vertical: bool) -> u32 {
 
 /// Sizes along the main axis for `children` in `available` pixels.
 fn distribute<M>(
-    children: &[Element<M>],
+    children: &[Element<'_, M>],
     available: u32,
     spacing: u32,
     vertical: bool,
@@ -215,26 +238,40 @@ fn distribute<M>(
         .collect()
 }
 
-pub(crate) fn place<M>(root: Element<M>, area: Rect) -> Vec<Placed<M>> {
-    let mut out = Vec::new();
-    let mut path = Vec::new();
-    place_into(root, area, &mut path, &mut out);
-    out
+/// Place a view in `area`; `positions` knows how far its lists are scrolled.
+pub(crate) fn place<M>(
+    root: Element<'_, M>,
+    area: Rect,
+    positions: &mut Positions,
+) -> Vec<Placed<M>> {
+    let mut placing = Placing {
+        path: Vec::new(),
+        out: Vec::new(),
+        row: None,
+        positions,
+    };
+    placing.positions.begin();
+    place_into(root, area, &mut placing);
+    placing.positions.end();
+    placing.out
 }
 
-fn place_into<M>(element: Element<M>, rect: Rect, path: &mut Vec<u16>, out: &mut Vec<Placed<M>>) {
+struct Placing<'p, M> {
+    path: Vec<u16>,
+    out: Vec<Placed<M>>,
+    /// The list row being placed.
+    row: Option<usize>,
+    positions: &'p mut Positions,
+}
+
+fn place_into<M>(element: Element<'_, M>, rect: Rect, placing: &mut Placing<'_, M>) {
     let key = match element.id {
         Some(id) => WidgetKey::Id(id),
-        None => WidgetKey::Path(path.clone()),
+        None => WidgetKey::Path(placing.path.clone()),
     };
     let inner = rect.inset(element.padding);
-    let mut children = |kids: Vec<Element<M>>, rects: Vec<Rect>, out: &mut Vec<Placed<M>>| {
-        for (index, (child, rect)) in kids.into_iter().zip(rects).enumerate() {
-            path.push(index.min(usize::from(u16::MAX)) as u16);
-            place_into(child, rect, path, out);
-            path.pop();
-        }
-    };
+    let row = placing.row;
+    let truncate = element.truncate || row.is_some();
     match element.kind {
         Kind::Column(c) => {
             let sizes = distribute(&c.children, inner.height, c.spacing, true);
@@ -252,27 +289,25 @@ fn place_into<M>(element: Element<M>, rect: Rect, path: &mut Vec<u16>, out: &mut
                     r
                 })
                 .collect();
-            children(c.children, rects, out);
+            place_children(c.children, rects, placing);
         }
         Kind::Row(c) => {
-            let count = c.children.len() as u32;
-            let gaps = c.spacing.saturating_mul(count.saturating_sub(1));
-            let width = inner
-                .width
-                .saturating_sub(gaps)
-                .checked_div(count)
-                .unwrap_or(0);
-            let rects = (0..count)
-                .map(|i| Rect {
-                    x: inner
-                        .x
-                        .saturating_add(i.saturating_mul(width.saturating_add(c.spacing))),
-                    y: inner.y,
-                    width,
-                    height: inner.height,
+            let widths = share_width(&c.children, inner.width, c.spacing);
+            let mut x = inner.x;
+            let rects = widths
+                .iter()
+                .map(|&width| {
+                    let r = Rect {
+                        x,
+                        y: inner.y,
+                        width,
+                        height: inner.height,
+                    };
+                    x = x.saturating_add(width).saturating_add(c.spacing);
+                    r
                 })
                 .collect();
-            children(c.children, rects, out);
+            place_children(c.children, rects, placing);
         }
         Kind::Grid { columns, inner: c } => {
             let count = c.children.len() as u32;
@@ -297,9 +332,9 @@ fn place_into<M>(element: Element<M>, rect: Rect, path: &mut Vec<u16>, out: &mut
                     height,
                 })
                 .collect();
-            children(c.children, rects, out);
+            place_children(c.children, rects, placing);
         }
-        Kind::Label { text, role } => out.push(Placed {
+        Kind::Label { text, role } => placing.out.push(Placed {
             key,
             rect,
             widget: Widget::Label { role },
@@ -308,8 +343,10 @@ fn place_into<M>(element: Element<M>, rect: Rect, path: &mut Vec<u16>, out: &mut
             size: element.size,
             color: element.color,
             padding: element.padding,
+            truncate,
+            row,
         }),
-        Kind::Canvas(canvas) => out.push(Placed {
+        Kind::Canvas(canvas) => placing.out.push(Placed {
             key,
             rect: inner,
             text: canvas
@@ -321,14 +358,49 @@ fn place_into<M>(element: Element<M>, rect: Rect, path: &mut Vec<u16>, out: &mut
             size: element.size,
             color: element.color,
             padding: 0,
+            truncate,
+            row,
         }),
+        // A list in a list row is left out.
+        Kind::List(_) if row.is_some() => {}
+        Kind::List(list) => {
+            let list = *list;
+            let view = placing
+                .positions
+                .view(&key, &list.state, list.count, inner.height);
+            placing.out.push(Placed {
+                key,
+                rect: inner,
+                text: list.name.unwrap_or_else(|| Text::data(String::new())),
+                widget: Widget::List(PlacedList {
+                    state: list.state,
+                    view,
+                }),
+                align: element.align,
+                size: element.size,
+                color: element.color,
+                padding: 0,
+                truncate,
+                row,
+            });
+            for (index, at) in view.rows().enumerate() {
+                let Some(rect) = view.row_rect(inner, at) else {
+                    break;
+                };
+                placing.row = Some(at);
+                placing.path.push(index.min(usize::from(u16::MAX)) as u16);
+                place_into((list.row)(at), rect, placing);
+                placing.path.pop();
+            }
+            placing.row = None;
+        }
         Kind::Button {
             text,
             on_press,
             on_secondary,
             selected,
             checked,
-        } => out.push(Placed {
+        } => placing.out.push(Placed {
             key,
             rect,
             widget: Widget::Button {
@@ -342,6 +414,40 @@ fn place_into<M>(element: Element<M>, rect: Rect, path: &mut Vec<u16>, out: &mut
             size: element.size,
             color: element.color,
             padding: element.padding,
+            truncate,
+            row,
         }),
     }
+}
+
+fn place_children<M>(
+    children: Vec<Element<'_, M>>,
+    rects: Vec<Rect>,
+    placing: &mut Placing<'_, M>,
+) {
+    for (index, (child, rect)) in children.into_iter().zip(rects).enumerate() {
+        placing.path.push(index.min(usize::from(u16::MAX)) as u16);
+        place_into(child, rect, placing);
+        placing.path.pop();
+    }
+}
+
+/// The widths of a row's children: the fixed ones as asked, the others
+/// equal shares of what is left.
+fn share_width<M>(children: &[Element<'_, M>], available: u32, spacing: u32) -> Vec<u32> {
+    let fixed = |c: &Element<'_, M>| match c.length {
+        Length::Fixed(n) => Some(n),
+        _ => None,
+    };
+    let gaps = spacing.saturating_mul(children.len().saturating_sub(1) as u32);
+    let used = children
+        .iter()
+        .filter_map(fixed)
+        .fold(gaps, u32::saturating_add);
+    let sharing = children.iter().filter(|c| fixed(c).is_none()).count() as u32;
+    let share = available
+        .saturating_sub(used)
+        .checked_div(sharing)
+        .unwrap_or(0);
+    children.iter().map(|c| fixed(c).unwrap_or(share)).collect()
 }

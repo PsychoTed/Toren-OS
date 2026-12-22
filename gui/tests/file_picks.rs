@@ -25,7 +25,7 @@ impl App for Editor {
     fn title(&self) -> Text {
         Text::id(MsgId("title"))
     }
-    fn view(&self) -> Element<Msg> {
+    fn view(&self) -> Element<'_, Msg> {
         label(Text::id(MsgId("title")))
     }
     fn key(&self, event: &KeyEvent) -> Option<Msg> {

@@ -135,6 +135,11 @@ impl<M: Clone> Timers<M> {
         }
     }
 
+    /// The last time given, if any yet.
+    pub fn now(&self) -> Option<Duration> {
+        self.now
+    }
+
     /// Take the message of the first timer that is due, and schedule it on.
     pub fn take_due(&mut self) -> Option<M> {
         let now = self.now?;
