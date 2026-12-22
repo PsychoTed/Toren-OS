@@ -340,18 +340,33 @@ impl<const QUEUES: usize> Transport<QUEUES> {
         chain: &Chain,
         out: &mut [u8],
     ) -> Option<usize> {
+        self.copy_from_offset(memory, queue, chain, 0, out)
+    }
+
+    /// The same for the part of the chain from `offset`.
+    pub fn copy_from_offset(
+        &mut self,
+        memory: &mut impl Memory,
+        queue: usize,
+        chain: &Chain,
+        offset: usize,
+        out: &mut [u8],
+    ) -> Option<usize> {
         let mut length = 0usize;
         let result = self
             .queues
             .get(queue)?
             .walk(memory, chain, false, |memory, address, size| {
-                if let Some(room) = out.get_mut(length..) {
-                    let part = size.min(room.len());
-                    if !memory.read(address, &mut room[..part]) {
+                let end = length.checked_add(size).ok_or(Broken)?;
+                let skipped = offset.saturating_sub(length).min(size);
+                if let Some(room) = out.get_mut((length + skipped).saturating_sub(offset)..) {
+                    let part = (size - skipped).min(room.len());
+                    let from = address.checked_add(skipped as u64).ok_or(Broken)?;
+                    if part > 0 && !memory.read(from, &mut room[..part]) {
                         return Err(Broken);
                     }
                 }
-                length = length.checked_add(size).ok_or(Broken)?;
+                length = end;
                 Ok(true)
             });
         match result {

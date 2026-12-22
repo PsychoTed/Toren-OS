@@ -2,9 +2,9 @@
 
 The main route to hardware support, network cards first: a small Linux guest that is on the ISO with its
 drivers and firmware, owns the devices it is given and offers them to Toren. Decided in
-[ADR-0022](adr/0022-driver-strategy.md); this file is the work plan. **Linux boots in Toren,
-but brings no network yet.** The same guest works in plain QEMU (`tools/driver-vm`): there Toren's own network code gets
-an address and ping answers through it.
+[ADR-0022](adr/0022-driver-strategy.md); this file is the work plan. **In QEMU, Toren
+is online through Linux's driver for a USB network adapter.** No real adapter and no Wi-Fi card has been tried yet, and the
+ordinary images have no guest.
 
 ## What exists and what is missing
 
@@ -15,7 +15,7 @@ A Linux guest needs these things that Toren does not have:
 | Missing | Where | Today |
 |---|---|---|
 | A guest image | `tools/driver-vm` | Kernel, init program and Wi-Fi login build and run in QEMU. No firmware yet |
-| Handing over a USB device | `xhci-driver`, VMM | The guest's side works (`try-usb.sh`), nothing in Toren |
+| Handing over a real USB device | `xhci-driver` | Works with QEMU's network adapter ("USB devices" below) |
 | IOMMU: DMA and interrupt remapping, function reset | kernel | Tables are found (DMAR, IVRS), nothing is enforced |
 
 The guest keeps x87/SSE only (AVX stays hidden), which 64-bit Linux accepts.
@@ -41,11 +41,12 @@ Each step ends with something that runs in a test. K = needs the kernel, U = use
    (Toren in KVM) it took about 11 seconds, 5 of 5 times. Why so long is not measured; Toren was itself in a virtual
    machine there.
 5. **U: a virtual network card** between the guest and `net-service`, by the same link interface as every other
-   driver ([NETWORK.md](NETWORK.md)). **Written:** Linux's driver starts the card, and `vm-host` offers it to
-   `net-service` when the guest reports a real one. No frame has passed yet, because the guest has no real card before
-   step 6.
+   driver ([NETWORK.md](NETWORK.md)). **Done:** `vm-host` offers the card to `net-service` when the guest reports a real
+   one.
 6. **U: USB forwarding.** `xhci-driver` passes the transfers of one chosen device to the guest. First Wi-Fi:
-   the Surface Pro 2.
+   the Surface Pro 2. **Done in QEMU** with its USB network adapter (`driver-vm-usb` in `make
+   test-driver-vm-emulated`): an ordinary boot of Toren gets an address through Linux and ping answers, also after the
+   adapter was unplugged and plugged in again. Left: real hardware, and the firmware a Wi-Fi card needs.
 7. **U: choosing a Wi-Fi network** in Settings and at first start.
 8. **K: IOMMU** (Intel VT-d, then AMD-Vi): DMA and interrupt remapping, device groups, function reset. Then
    PCIe Wi-Fi and wired cards go to the guest.
@@ -67,8 +68,7 @@ driver for the wired card.
 **Why USB needs no IOMMU:** the guest never gets hardware that can do DMA. The USB controller, its rings and
 its buffers stay with `xhci-driver`, which copies each transfer. The guest sees a virtual USB port. Linux
 has the guest side already, `vhci-hcd`, with documented messages (USB/IP: submit, complete, unlink), so no
-Linux driver has to be written. To be proven: speed, and that the forwarder refuses anything but that one
-device.
+Linux driver has to be written. How it is done: "USB devices" below. To be proven: speed.
 
 The Surface Pro 2's Marvell 88W8797 is such a device (`1286:2043` on our machine; Linux `mwifiex_usb`,
 firmware `mrvl/usb8797_uapsta.bin`). The same chip carries Bluetooth, so both follow to the guest.
@@ -92,6 +92,34 @@ Tried on 2026-12-22 with QEMU's `microvm` machine, by taking devices away until 
   ("disabled due to verification failure") and went on without. QEMU's emulated clock may be the cause. Our APIC
   offers only the TSC deadline mode, which needs no such check.
 
+## USB devices
+
+`xhci-driver` hands over one device, and only a kind that is on a short list in `user/xhci-driver/src/forward.rs`. It does
+so only when the boot medium has a guest; otherwise it uses what it can itself.
+
+```text
+Linux: driver, vhci-hcd -- init program -- virtio port `usb` | vm-host -- user/usb-link.rs -- xhci-driver -- device
+                                                        guest | Toren
+```
+
+* **`vm-host` only carries bytes.** The messages are USB/IP; `xhci-driver` reads them. The parser never touches the
+  controller and has tests with arbitrary input (`forward.rs`); the controller's side is
+  `target/endpoint0/forward.rs`.
+* **The guest names an endpoint and a length, never an address.** Every byte is copied through a buffer of the USB
+  driver, one page for each endpoint. An endpoint that the device does not have is answered with an error, and a message
+  that makes no sense ends the connection.
+* **Three requests are more than data:** choosing a configuration, choosing an interface's setting and clearing a halted
+  endpoint. For them the driver also tells the controller to start those endpoints over, as the device does. Setting the
+  address is refused: the address is Toren's.
+* **A closed port means unplugged.** The init program closes its end too, and only then does the next device come.
+
+Limits today: one device at a time, up to USB 2 speed; bulk, interrupt-in and control transfers, the last ones only
+with data from the device; one transfer of at most 4 KiB on each endpoint at a time. A control request that the
+device does not answer holds up the keyboard on the same controller for up to two seconds.
+
+In QEMU with emulated virtualization and one CPU, ping took 7 to 26 ms this way, against 0.6 ms with Toren's own driver
+for the same adapter. Where the time goes is not measured; most values are near 10 ms, Toren's timer tick.
+
 ## The guest image
 
 The recipe is in [`tools/driver-vm`](../tools/driver-vm/README.md): configuration, init program and build
@@ -114,8 +142,7 @@ repository.
 * **USB devices** arrive through `vhci-hcd`, over a local socket and a `virtio` console port, so it works without
   IP. **Tried on 2026-12-22** (`try-usb.sh`): an imitated USB network adapter outside the guest, which plays
   the part of `xhci-driver`, is found by Linux's own driver, and Toren's network code gets an address and 20 ping
-  answers through it. No real device has been forwarded yet, and a Wi-Fi card asks for more: it loads
-  its firmware over USB.
+  answers through it. A Wi-Fi card asks for more: it loads its firmware over USB.
 * **Firmware:** unmodified files from `linux-firmware`, next to the kernel and never built into it (MediaTek's
   terms forbid that).
 * **The same bytes every time:** kernel and RAM disk were built twice in different directories with identical
