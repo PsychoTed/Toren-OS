@@ -2,8 +2,9 @@
 
 The main route to hardware support, network cards first: a small Linux guest that is on the ISO with its
 drivers and firmware, owns the devices it is given and offers them to Toren. Decided in
-[ADR-0022](adr/0022-driver-strategy.md); this file is the work plan. **None of it is built yet** beyond the
-test guest of [ADR-0021](adr/0021-hypervisor-prototype.md).
+[ADR-0022](adr/0022-driver-strategy.md); this file is the work plan. **Toren cannot start Linux yet.** What
+exists is the test guest of [ADR-0021](adr/0021-hypervisor-prototype.md) and a Linux guest that works in plain QEMU
+(`tools/driver-vm`): there Toren's own network code gets an address and ping answers through it.
 
 ## What exists and what is missing
 
@@ -18,7 +19,7 @@ on one virtual CPU, on Intel and AMD. A Linux guest needs these things that it d
 | Guest runs as an ordinary thread next to everything else, on a machine with several CPUs | kernel | The test requires exactly one CPU online |
 | VM and virtual CPU as capabilities, exits handed to user mode | kernel, ABI | Only an in-kernel test may create a guest |
 | A virtual machine monitor: loads Linux, answers exits, virtual console and network card | user mode | Nothing |
-| A guest image | build | Nothing |
+| A guest image | `tools/driver-vm` | Kernel and init program build and run in QEMU. No firmware and no Wi-Fi login yet |
 | Handing over a USB device | `xhci-driver`, VMM | Nothing |
 | IOMMU: DMA and interrupt remapping, function reset | kernel | Tables are found (DMAR, IVRS), nothing is enforced |
 
@@ -40,9 +41,9 @@ Each step ends with something that runs in a test. K = needs the kernel, U = use
 3. **K: VM and virtual CPU capabilities** (new ABI, its own ADR): create a VM with a memory object, run a
    virtual CPU until it exits, inject an interrupt. The kernel handles only what must be fast or privileged;
    other exits go to the VMM.
-4. **U: the VMM** (`vm-host`): loads a Linux kernel and its initial RAM disk, minimal virtual hardware
-   (console, `virtio-net`, no PCI bus, no firmware). **Goal: Linux boots to a program of ours and prints a
-   line.** This is the milestone that proves the route.
+4. **U: the VMM** (`vm-host`): loads the Linux kernel and its initial RAM disk and imitates the few devices
+   listed under "What the guest needs". **Goal: Linux boots to our program and it prints its first line.** This
+   is the milestone that proves the route.
 5. **U: a virtual network card** between the guest and `net-service`, by the same link interface as every other
    driver ([NETWORK.md](NETWORK.md)).
 6. **U: USB forwarding.** `xhci-driver` passes the transfers of one chosen device to the guest. First Wi-Fi:
@@ -74,27 +75,55 @@ device.
 The Surface Pro 2's Marvell 88W8797 is such a device (`1286:2043` on our machine; Linux `mwifiex_usb`,
 firmware `mrvl/usb8797_uapsta.bin`). The same chip carries Bluetooth, so both follow to the guest.
 
+## What the guest needs from the VMM
+
+Tried on 2026-12-22 with QEMU's `microvm` machine, by taking devices away until Linux stopped:
+
+* **Needed:** 64 MiB of memory (32 MiB was enough for the QEMU test kernel, 24 was not), a local APIC with its
+  timer, an I/O APIC, `virtio` devices in memory-mapped form (named on the kernel command line) and a way to
+  print (a 16550 serial port here).
+* **Not needed:** a PCI bus, ACPI tables, firmware, the old interrupt controller and timer (PIC, PIT), a
+  real-time clock.
+* **Then the VMM must say how fast the clock is** (`tsc_early_khz=` on the command line). Without it and
+  without the PIT, Linux finds no clock and hangs.
+* In at least two of four such runs Linux rejected the APIC timer after checking it
+  ("disabled due to verification failure") and went on without. QEMU's emulated clock may be the cause. To be
+  looked at with the TSC deadline timer, which needs no such check.
+
 ## The guest image
 
-* **Kernel:** a long-term Linux release, our own small configuration, no modules that no listed device needs.
-  Built from unmodified source in a repository of its own, not in this one.
-* **User space:** one small program of ours plus the Wi-Fi login program (`iwd` or `wpa_supplicant`, chosen
-  at step 6). No shell, no package manager, no disk.
-* **Firmware:** unmodified files from `linux-firmware`.
-* **Size:** the firmware decides it. Ubuntu 26.04's packages, compressed, on 2026-12-22:
+The recipe is in [`tools/driver-vm`](../tools/driver-vm/README.md): configuration, init program and build
+scripts, all our own files. Linux itself is downloaded unmodified and checked; no Linux code is in this
+repository.
 
-  | Wi-Fi firmware | MiB |
-  |---|---|
-  | Intel | 97 |
-  | Qualcomm/Atheros | 47 |
-  | MediaTek | 27 |
-  | Broadcom | 11 |
-  | Marvell | 7 |
-  | Realtek | 7 |
-  | **All** | **195** |
+* **Kernel:** our own small configuration, everything built in, no loadable modules. The trial uses 7.0. A
+  release needs a long-term version (6.18 has long support) with its fixes.
+* **No IP in the guest.** Linux is built without TCP/IP: it only passes whole Ethernet frames between the
+  card and Toren, which uses the card's hardware address as its own. That removes a large part of what
+  could be attacked, and the guest has no address on the network.
+* **User space:** one program of ours, plus the Wi-Fi login program (`iwd` or `wpa_supplicant`, chosen at step
+  6). No shell, no package manager, no disk.
+* **USB devices** arrive through `vhci-hcd`. It wants a stream socket and does not require TCP, so it should work
+  without IP; not tried yet.
+* **Firmware:** unmodified files from `linux-firmware`, next to the kernel and never built into it (MediaTek's
+  terms forbid that).
+* **The same bytes every time:** kernel and RAM disk were built twice in different directories with identical
+  results (same compiler). Anyone can check that the published source gives the published image.
 
-  Those packages keep several versions of many files, and some hold more than Wi-Fi, so the real need is
-  lower. The image has one file per maker, and only the one for the machine is loaded.
+Measured on 2026-12-22:
+
+| Part | Size |
+|---|---|
+| Kernel with eight USB network drivers | 2.2 MB |
+| RAM disk with the init program | 0.2 MB |
+| Firmware those drivers can ask for, compressed | 1.9 MiB, without the Atheros file (not found in the maker's package) and the radio rules table |
+| **Guest for Wi-Fi on USB** | **about 4.5 MB** |
+| Firmware for *all* Wi-Fi cards, whole Ubuntu packages | 195 MiB (Intel 97, Qualcomm 47, MediaTek 27, Broadcom 11, Marvell 7, Realtek 7) |
+
+So the first step costs the ISO almost nothing. The large number belongs to PCIe cards (step 8), and even
+there the packages hold several versions of many files. Time from start to our first line: about 2 s in QEMU
+without hardware virtualization. How it is on real hardware is not measured.
+
 * **Updates:** the guest is part of the system image and is signed and replaced with it (0.8). Linux Wi-Fi bugs
   are found often, so the image must be rebuilt without waiting for a Toren release.
 
@@ -106,7 +135,9 @@ firmware `mrvl/usb8797_uapsta.bin`). The same chip carries Bluetooth, so both fo
 * **Firmware:** the terms that `linux-firmware` carries for Intel, Realtek and Marvell allow passing on the
   unmodified file with its notice and forbid reverse engineering. Intel and Realtek limit their *patent*
   license to use with an operating system under an OSI-approved license, which Linux and Toren are.
-  Qualcomm, MediaTek and Broadcom are still to be read. Every file is listed in
+  Qualcomm, MediaTek and Broadcom also allow passing the files on, for use with their own chips only.
+  MediaTek adds: not as part of the kernel. Broadcom and the newer Qualcomm terms want the agreement itself
+  to come along, and Broadcom's names countries that it may not be exported to. Every file is listed in
   [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md). (Read by an engineer, not a lawyer.)
 
 ## What the guest can and cannot do
@@ -129,4 +160,5 @@ firmware `mrvl/usb8797_uapsta.bin`). The same chip carries Bluetooth, so both fo
   [Intel](https://kernelsources.org/source/xref/freebsd/sys/contrib/dev/iwlwififw/LICENCE.iwlwifi_firmware?a=true),
   [Realtek](https://src.oper.io/linux/linux-firmware.git/tree/LICENCE.rtlwifi_firmware.txt?h=20230117),
   [Marvell](https://scancode-licensedb.aboutcode.org/marvell-firmware).
+* Qualcomm, MediaTek and Broadcom terms: the license files in Ubuntu 26.04's `linux-firmware-*` packages.
 * GPL duties: [GPLv2 howto](https://landley.net/kdocs/pending/gplv2-howto.html).
