@@ -952,6 +952,8 @@ impl fmt::Write for Console {
     }
 }
 
+// Not inlined: that would put both calls at every `print!` in the kernel.
+#[inline(never)]
 pub fn _print(args: fmt::Arguments) {
     // Before the console's lock, so neither is taken inside the other.
     crate::syslog::kernel(args);

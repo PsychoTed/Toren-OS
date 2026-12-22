@@ -41,46 +41,25 @@ const SOURCES: [&str; 16] = [
 
 /// About 800 lines. On the heap, so it is not part of the kernel image.
 const BYTES: usize = 64 * 1024;
-/// Until the heap exists.
-const EARLY_BYTES: usize = 1024;
-
 struct Log {
     ring: Ring,
-    early: [u8; EARLY_BYTES],
-    /// Empty until [`init`].
-    heap: Vec<u8>,
+    /// Empty until [`init`]: nothing is kept before it.
+    buf: Vec<u8>,
 }
 
-impl Log {
-    fn parts(&mut self) -> (&mut Ring, &mut [u8]) {
-        let buf = if self.heap.is_empty() { &mut self.early[..] } else { &mut self.heap[..] };
-        (&mut self.ring, buf)
-    }
-}
-
-static LOG: Mutex<Log> = Mutex::new(Log { ring: Ring::new(), early: [0; EARLY_BYTES], heap: Vec::new() });
+static LOG: Mutex<Log> = Mutex::new(Log { ring: Ring::new(), buf: Vec::new() });
 /// Writes that found the log busy too long.
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
-/// Move to the large buffer. Without memory for it the small one stays.
+/// Start keeping lines, as soon as there is a heap: before the kernel's first line.
 pub fn init() {
-    let mut heap = Vec::new();
-    if heap.try_reserve_exact(BYTES).is_err() {
-        crate::println!("System log: no memory, only the latest lines are kept");
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(BYTES).is_err() {
+        crate::println!("System log: no memory, no lines are kept");
         return;
     }
-    heap.resize(BYTES, 0);
-    let mut log = LOG.lock();
-    // The early buffer's records keep their places if they do not wrap; so write them again.
-    let mut ring = Ring::new();
-    let Log { ring: old, early, heap: to } = &mut *log;
-    old.read(&early[..], 0, &mut |line| {
-        let from = Origin { time_ms: line.time_ms, pid: line.pid, source: line.source() };
-        ring.write(&mut heap, from, line.text());
-        ring.write(&mut heap, from, "\n");
-    });
-    *old = ring;
-    *to = heap;
+    buf.resize(BYTES, 0);
+    LOG.lock().buf = buf;
 }
 
 /// Run `f` on the log. Never waits for long: the CPU that holds the lock can be the one that is
@@ -88,7 +67,7 @@ pub fn init() {
 fn with(f: impl FnOnce(&mut Ring, &mut [u8])) {
     for _ in 0..10_000 {
         if let Some(mut log) = LOG.try_lock() {
-            let (ring, buf) = log.parts();
+            let Log { ring, buf } = &mut *log;
             f(ring, buf);
             return;
         }
@@ -161,10 +140,9 @@ fn file_name(path: &[u8]) -> Option<&str> {
 /// Every line from number `seq` on, oldest first, under the log's lock: `f` must not print or
 /// allocate. Returns how many lines were ever written, and how many writes were lost.
 pub fn read(seq: u64, f: &mut dyn FnMut(&Line)) -> (u64, u64) {
-    let mut log = LOG.lock();
-    let (ring, buf) = log.parts();
-    ring.read(buf, seq, f);
-    (ring.bounds().1.saturating_sub(1), DROPPED.load(Ordering::Relaxed))
+    let log = LOG.lock();
+    log.ring.read(&log.buf, seq, f);
+    (log.ring.bounds().1.saturating_sub(1), DROPPED.load(Ordering::Relaxed))
 }
 
 #[cfg(feature = "selftest")]
@@ -193,7 +171,7 @@ pub fn test() -> bool {
         && file_name(b"dir/").is_none()
         && file_name(b"\x1b[2Jx").is_none()
         && file_name(b"").is_none();
-    let ok = good == 3 && !secret && names && !LOG.lock().heap.is_empty();
+    let ok = good == 3 && !secret && names && !LOG.lock().buf.is_empty();
     if !ok {
         crate::test::line(format_args!("system_log good={good} secret={secret} names={names}"));
     }

@@ -158,20 +158,23 @@ pub struct Event {
     pub time_ms: u64,
     /// Processen som orsakade händelsen. 0 = kärnan själv (inga processer än).
     pub pid: u32,
-    fields: [(Key, Value); MAX_FIELDS],
+    /// Apart, not as pairs: a pair would take a third more room for padding.
+    keys: [Key; MAX_FIELDS],
+    values: [Value; MAX_FIELDS],
     count: u8,
 }
 
 impl Event {
     pub fn new(id: EventId, severity: Severity) -> Event {
-        Event { id, severity, time_ms: crate::time::uptime_ms(), pid: 0, fields: [(Key::Value, Value::U64(0)); MAX_FIELDS], count: 0 }
+        Event { id, severity, time_ms: crate::time::uptime_ms(), pid: 0, keys: [Key::Value; MAX_FIELDS], values: [Value::U64(0); MAX_FIELDS], count: 0 }
     }
 
     /// Lägg till ett fält. Fält utöver `MAX_FIELDS` ignoreras (fel i koden,
     /// upptäcks av att fältet saknas i loggen, inte av en krasch).
     pub fn with(mut self, key: Key, value: impl Into<Value>) -> Event {
         if (self.count as usize) < MAX_FIELDS {
-            self.fields[self.count as usize] = (key, value.into());
+            self.keys[self.count as usize] = key;
+            self.values[self.count as usize] = value.into();
             self.count += 1;
         }
         self
@@ -181,8 +184,8 @@ impl Event {
         self.with(key, Value::Addr(value))
     }
 
-    pub fn fields(&self) -> &[(Key, Value)] {
-        &self.fields[..self.count as usize]
+    pub fn fields(&self) -> impl ExactSizeIterator<Item = (Key, &Value)> {
+        self.keys.iter().copied().zip(&self.values).take(self.count as usize)
     }
 
     pub fn emit(self) {

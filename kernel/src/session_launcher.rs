@@ -552,12 +552,12 @@ fn test_crash_reports() -> bool {
     crate::event::for_each(&mut |ev| {
         use crate::event::{EventId, Key, Value};
         let has = |key: Key, text: &str| {
-            ev.fields().iter().any(|(k, v)| *k == key && matches!(v, Value::Text(t) if t.as_str() == text))
+            ev.fields().any(|(k, v)| k == key && matches!(v, Value::Text(t) if t.as_str() == text))
         };
         if has(Key::Program, "crash") {
             panicked |= ev.id == EventId::ProgramPanicked
                 && has(Key::File, "crash.rs")
-                && ev.fields().iter().any(|(k, v)| *k == Key::Line && matches!(v, Value::U64(1..)));
+                && ev.fields().any(|(k, v)| k == Key::Line && matches!(v, Value::U64(1..)));
             faulted |= ev.id == EventId::UserFault && has(Key::Reason, "null");
         }
     });

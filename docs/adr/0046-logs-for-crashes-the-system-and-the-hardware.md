@@ -65,6 +65,6 @@ Reading needs a `system-info` capability, which today only the shell has. An app
 - The system log can hold the machine's network address and the names of its disks and USB devices. Look through it
   before posting it in public.
 - A program that another program started is only called `spawned` in the log, since the parent chooses what it runs.
-- The kernel grows by 20 KiB for step 1, most of it the code that keeps and cleans the lines and a larger event log.
+- The kernel grows by 8 KiB for step 1, most of it the code that keeps and cleans the lines and a larger event log.
   The 64 KiB of lines are on the heap.
 - The hardware log costs one check per step while it is off.

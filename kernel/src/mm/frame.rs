@@ -301,12 +301,17 @@ pub fn init() {
     let usable = || entries().filter(|e| e.kind == MEMMAP_USABLE);
     let managed = || entries().filter(|e| matches!(e.kind,
         MEMMAP_USABLE | MEMMAP_BOOTLOADER_RECLAIMABLE | MEMMAP_ACPI_RECLAIMABLE));
-    let mut frames = 0;
+    let (mut frames, mut used, mut conflicts) = (0, 0, 0);
     for entry in managed() {
-        eligible_ranges(&entry, entries(), |_, end| frames = frames.max(end), |start, end| {
+        eligible_ranges(&entry, entries(), |start, end| {
+            frames = frames.max(end);
+            used += end - start;
+        }, |start, end| {
             crate::println!("Memory map conflict: skipping physical pages {start:#x}..{end:#x}");
+            conflicts += end - start;
         });
     }
+    crate::skipped::note("memory map pages", used + conflicts, used, "firmware ranges overlap");
     let meta_pages = frames.div_ceil(PAGE_SIZE);
     #[cfg(feature = "selftest")]
     if crate::test::active() {
@@ -377,6 +382,7 @@ pub fn init() {
             }
         }, |_, _| {});
     }
+    crate::skipped::note("boot memory pages", used, used - b.boot_denied, "not in the boot page tables");
 }
 
 /// Admit usable high frames only after the kernel direct map is active.
