@@ -4,7 +4,8 @@
 //! bevarar (rbx, rbp, r12–r15) plus RFLAGS på den gamla trådens stack,
 //! sparar stackpekaren och laddar den nya trådens. Allt annat har den som
 //! anropade redan sparat. Ingen FPU/SSE-status: kärnan byggs utan flyttal
-//! (målet `x86_64-unknown-none` använder mjukvaruflyttal).
+//! (målet `x86_64-unknown-none` använder mjukvaruflyttal). Programmens
+//! x87- och SSE-register byter schemaläggaren själv (`arch::fpu`).
 //!
 //! RFLAGS följer med så att avbrottsflaggan återställs per tråd: en tråd som
 //! avbröts av timern fortsätter med avbrott avstängda tills `iretq`, och en

@@ -111,7 +111,8 @@ selected last, so every thread that the core is allowed to run is reached within
 shared cursor a pinned thread could be starved out when the other cores constantly moved
 the cursor; self-test `pinned\_fairness`.)
 * **Context switch** (`arch::x86\_64::context`): only the registers the ABI requires preserved, plus RFLAGS,
-are saved on the thread's own stack. No FPU state, since the kernel is built without floating-point.
+are saved on the thread's own stack. No FPU state, since the kernel is built without floating-point;
+the scheduler moves the x87 and SSE registers of user threads itself (`arch::x86\_64::fpu`, below).
 * **Locks disable interrupts** while held (`sync::Mutex`). A thread holding a lock can thus
 not be preempted, and no other thread can spin forever on a lock whose owner never gets to run.
 See Synchronization below. Stacks for dead threads are freed outside scheduling, with interrupts enabled, and only for
@@ -231,12 +232,17 @@ other threads terminate at the next syscall or interrupt in user mode (at least 
 the timer). The process counts as finished once status is set and all threads have terminated. Who is the last
 thread is determined by the decrement itself (compare-exchange), and the last one sets status (`Exited(0)` if
 none was set before) before the counter reaches 0 (DOS-030): 0 threads always means status exists.
-* **Floating-point and SIMD are disabled in user mode** (CR0.EM, without CR4.OSFXSR/OSXSAVE) until
-state is saved per thread: x87 raises #NM and SSE/AVX #UD, so the process terminates instead of
-being able to read another process's registers. The kernel itself uses no floating-point.
+* **x87 and SSE in user mode, never in the kernel** (DOS-233). Every user thread has a 512-byte save area
+(FXSAVE), allocated with the thread; no memory for it is an error from its creation. The scheduler saves the registers
+of the user thread it leaves and loads those of the one it enters, at every switch, never on demand
+through CR0.TS and #NM: that way leaks registers speculatively (LazyFP, CVE-2018-3665). New threads load
+defined initial values, so nothing is left from the thread before. The x87 pointers are cleared before every load, since some
+processors do not load them (CVE-2006-1056). While the kernel runs, the registers still hold a program's values, so
+`tests/check-kernel-simd.py` checks that no instruction in the finished kernel uses them.
+AVX stays off (CR4.OSXSAVE clear, #UD) until the area is saved with XSAVE.
 * **Limitations (still true on `main`):** memory only at fixed addresses and without executable (JIT
 comes with its own capability); no PCID (every switch of space flushes the TLB); shootdown to all
-cores; no floating-point in programs (see above).
+cores; no AVX in programs (see above).
 
 ## Synchronization (0.3)
 

@@ -38,6 +38,8 @@ pub enum Bug {
     /// A spawner's live-children count was given back more often than taken
     /// (ADR-0030).
     SpawnerBudget = 14,
+    /// CR0, CR4 or EFER did not take the bits that user floating point needs (DOS-233).
+    FpuControls = 15,
 }
 
 impl Bug {
@@ -57,6 +59,7 @@ impl Bug {
             Bug::TimerCalibrationFailed => "timer_calibration_failed",
             Bug::ControlPinLost => "control_pin_lost",
             Bug::SpawnerBudget => "spawner_budget",
+            Bug::FpuControls => "fpu_controls",
         }
     }
 }
@@ -94,6 +97,7 @@ pub fn last_bug() -> Option<Bug> {
         12 => Some(Bug::TimerCalibrationFailed),
         13 => Some(Bug::ControlPinLost),
         14 => Some(Bug::SpawnerBudget),
+        15 => Some(Bug::FpuControls),
         _ => None,
     }
 }

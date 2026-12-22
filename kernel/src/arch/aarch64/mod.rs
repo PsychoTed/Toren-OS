@@ -138,6 +138,18 @@ pub fn set_kernel_stack(_top: u64) {}
 /// Stub: the thread pointer (TPIDR_EL0) comes with the aarch64 port.
 pub fn set_user_tls(_fs: u64, _gs: u64) {}
 
+/// Stub: the FP/SIMD registers (V0-V31) come with the aarch64 port.
+pub mod fpu {
+    pub struct State;
+    impl State {
+        pub fn initial() -> State {
+            State
+        }
+        pub fn save(&mut self) {}
+        pub fn load(&self) {}
+    }
+}
+
 pub mod user {
     /// Stomme: användarläge (EL0) kommer med aarch64-porten.
     ///

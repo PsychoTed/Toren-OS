@@ -176,9 +176,10 @@ a call is missing (`ENOSYS`) usually try an older one, as the C library does for
 
 None of these is only for Linux; [API.md](API.md) lists most of them for native programs too.
 
-1. **Floating point and SSE in user mode**, with the state saved per thread (XSAVE; saved eagerly
-   because of CVE-2018-3665). Every x86-64 Linux program needs it. Native programs get hardware
-   floating point as well, which today is done in software.
+1. **Floating point and SSE in user mode**: *done (ABI 0.45, DOS-233)*, for all programs, with the state saved
+   eagerly per thread because of CVE-2018-3665. AVX is off, and `cpuid` says so through `OSXSAVE`.
+   A new Toren thread starts with initial registers, while a Linux `clone` or `fork` child inherits its
+   parent's: the library has to copy them itself (`fxsave64` in the parent, `fxrstor64` in the child).
 2. **User-space ASLR** ([#637](https://github.com/PsychoTed/Toren-OS/issues/637)), then a **second image**
    in one process, with personality 1. The range below 4 GiB stays free for fixed-address programs.
 3. **System calls of a Linux process delivered to its runtime** (ADR-0017 requirement 2, only this
