@@ -7,6 +7,9 @@
 use crate::process::{self, ExitStatus, Segment};
 use crate::mm::{MapFlags, PAGE_SIZE};
 
+#[cfg(target_arch = "x86_64")]
+pub mod fpu;
+
 /// Antal fel i användarläge som självtesten framkallat med flit (testläget
 /// kräver exakt så många `USER_FAULT` i händelseloggen).
 static EXPECTED_FAULTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -133,8 +136,13 @@ core::arch::global_asm!(
     "toren_ut_xstack: sub rsp, 16",
     "mov word ptr [rsp], 0x0b0f",
     "jmp rsp",
-    ".global toren_ut_sse", "toren_ut_sse: xorps xmm0, xmm0",
-    ".global toren_ut_x87", "toren_ut_x87: fninit",
+    // DOS-233: AVX (`vxorps ymm0, ymm0, ymm0`) and `xgetbv` are off. An
+    // unmasked x87 exception (1/0, raised by the `fwait`).
+    ".global toren_ut_avx", "toren_ut_avx: .byte 0xC5, 0xFC, 0x57, 0xC0",
+    ".global toren_ut_xgetbv", "toren_ut_xgetbv: xor ecx, ecx", "xgetbv",
+    ".global toren_ut_mf",
+    "toren_ut_mf: push 0x037B",
+    "fldcw word ptr [rsp]", "fld1", "fldz", "fdivp st(1), st", "fwait",
     // The slot for 32-bit user code (0x18) is reserved but empty
     // (ADR-0017 requirement 6): the selector raises #GP.
     ".global toren_ut_cs32", "toren_ut_cs32: mov ax, 0x1b",
@@ -430,8 +438,9 @@ unsafe extern "C" {
     static toren_ut_kread: u8;
     static toren_ut_wcode: u8;
     static toren_ut_xstack: u8;
-    static toren_ut_sse: u8;
-    static toren_ut_x87: u8;
+    static toren_ut_avx: u8;
+    static toren_ut_xgetbv: u8;
+    static toren_ut_mf: u8;
     static toren_ut_cs32: u8;
     static toren_ut_end: u8;
     static toren_ut_threxit_start: u8;
@@ -890,14 +899,14 @@ pub fn test_user_preempt() -> bool {
 /// stacken och ogiltig instruktion. Sist ett systemanrop på användarhalvans
 /// sista byte, vars returadress inte är kanonisk (`sysret`, CVE-2012-0217),
 /// and a program whose `iretq` into ring 3 faults (DOS-204).
-/// SSE och x87 ger #UD respektive #NM: inget flyttalstillstånd delas mellan
-/// program.
+/// AVX and `xgetbv` raise #UD (off, DOS-233), and an unmasked x87
+/// exception (#MF) ends only the program (SSE's #XM: `fpu::test_user_fpu`).
 #[cfg(target_arch = "x86_64")]
 pub fn test_user_faults() -> bool {
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
     // SAFETY: symboler från global_asm ovan (varje fel slutar vid nästa).
-    let cases: [(&'static str, &'static u8, &'static u8, u8); 11] = unsafe {
+    let cases: [(&'static str, &'static u8, &'static u8, u8); 12] = unsafe {
         [
             ("user-hlt", &toren_ut_hlt, &toren_ut_cli, 13),
             ("user-cli", &toren_ut_cli, &toren_ut_in, 13),
@@ -906,10 +915,10 @@ pub fn test_user_faults() -> bool {
             ("user-ud", &toren_ut_ud, &toren_ut_kread, 6),
             ("user-kread", &toren_ut_kread, &toren_ut_wcode, 14),
             ("user-wcode", &toren_ut_wcode, &toren_ut_xstack, 14),
-            ("user-xstack", &toren_ut_xstack, &toren_ut_sse, 14),
-            // Flyttal/SIMD är av tills tillståndet sparas per tråd.
-            ("user-sse", &toren_ut_sse, &toren_ut_x87, 6),
-            ("user-x87", &toren_ut_x87, &toren_ut_cs32, 7),
+            ("user-xstack", &toren_ut_xstack, &toren_ut_avx, 14),
+            ("user-avx", &toren_ut_avx, &toren_ut_xgetbv, 6),
+            ("user-xgetbv", &toren_ut_xgetbv, &toren_ut_mf, 6),
+            ("user-mf", &toren_ut_mf, &toren_ut_cs32, 16),
             ("user-cs32", &toren_ut_cs32, &toren_ut_end, 13),
         ]
     };

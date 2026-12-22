@@ -7,6 +7,7 @@ pub use apic::{set_test_source, test_cpuid_reference, test_timer_consensus, tsc_
 mod cmos;
 pub mod context;
 pub(crate) mod cpu;
+pub mod fpu;
 pub mod gdt;
 pub mod idt;
 mod irq;
