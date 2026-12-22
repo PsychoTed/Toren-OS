@@ -51,8 +51,15 @@ def check(path):
     for (_, end, _), (next_start, _, _) in zip(segments, segments[1:]):
         if (end + 4095) // 4096 > next_start // 4096:
             raise ValueError(f"{path}: load segments overlap on a page boundary")
-    # libtoren::relocate applies one DT_RELA table of R_X86_64_RELATIVE entries and nothing else.
+    # libtoren::relocate applies one DT_RELA table of relative relocations and nothing else.
+    # The aarch64 libraries keep pointers in .rodata, which user/aarch64.ld moves to the relocated
+    # tables. The linker still marks the file with TEXTREL, although no read-only memory is written:
+    # the loop below checks every relocation.
+    arm = re.search(r"^\s*Machine:\s+AArch64\b", header, re.MULTILINE)
+    relative = "R_AARCH64_RELATIVE" if arm else "R_X86_64_RELATIVE"
     for tag in re.findall(r"^\s*0x[0-9a-f]+\s+\((\w+)\)", readelf(path, "--dynamic"), re.MULTILINE):
+        if tag == "TEXTREL" and arm:
+            continue
         if tag in {"NEEDED", "TEXTREL", "JMPREL", "REL", "RELR"} or tag.startswith("ANDROID"):
             raise ValueError(f"{path}: {tag} in the dynamic section")
     relocations = 0
@@ -61,7 +68,7 @@ def check(path):
         entry = re.match(r"([0-9a-f]{16})\s+[0-9a-f]{16}\s+(\S+)", line)
         if not entry:
             continue
-        if entry[2] != "R_X86_64_RELATIVE":
+        if entry[2] != relative:
             raise ValueError(f"{path}: relocation {entry[2]}")
         target = int(entry[1], 16)
         if not any(start <= target and target + 8 <= end and "W" in flags for start, end, flags in segments):

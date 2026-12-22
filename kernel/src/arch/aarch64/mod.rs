@@ -1,7 +1,7 @@
 //! aarch64 (ARM64): QEMU `virt`, then the Raspberry Pi 5 (docs/AARCH64.md).
 //!
 //! The kernel runs on one core, with its own page tables, interrupts, a timer
-//! and threads. User mode (EL0) and the other cores are still stubs.
+//! and threads, and programs in EL0. The other cores are still a stub.
 //!
 //! **Exception level.** Limine enters in EL2 when the firmware runs there and the
 //! CPU has the Virtualization Host Extensions (the Pi 5 does), else in EL1. With
@@ -29,6 +29,12 @@ pub const NAME: &str = "aarch64";
 pub const BOOT_STACKS: (usize, usize) = (2, 1);
 /// What the fault report calls an undefined instruction (exception class 0, "unknown reason").
 pub const UNDEFINED_INSTRUCTION: u64 = 0;
+/// What a program's process status calls an access to memory it may not use (a data abort from EL0).
+pub const PAGE_FAULT: u8 = 0x24;
+/// The same, for running code from it (an instruction abort).
+#[cfg(feature = "selftest")]
+pub const EXECUTE_FAULT: u8 = 0x20;
+pub use exceptions::class_name as exception_name;
 
 /// Read a 32-bit device register.
 ///
@@ -61,11 +67,13 @@ fn in_el2() -> bool {
 /// Early init: our own stack register and fault handler, then the device tree
 /// and the serial port, so that whatever fails next can be seen.
 pub fn init() {
+    const CPACR_FP_ON: u64 = 0b11 << 20;
     // SAFETY: Limine may enter with SP_EL0 as the stack. Interrupts come on
-    // the exception level's own, so go on with the same stack there. Floating
-    // point stays off: the kernel has no such code.
+    // the exception level's own, so go on with the same stack there. FP and
+    // SIMD are on for programs, and `fpu` switches their registers; the kernel
+    // is built without such code.
     unsafe {
-        asm!("msr daifset, #0xf", "mov {t}, sp", "msr spsel, #1", "mov sp, {t}", "msr cpacr_el1, xzr", "isb", t = out(reg) _, options(preserves_flags));
+        asm!("msr daifset, #0xf", "mov {t}, sp", "msr spsel, #1", "mov sp, {t}", "msr cpacr_el1, {fp}", "isb", t = out(reg) _, fp = in(reg) CPACR_FP_ON, options(preserves_flags));
     }
     exceptions::init();
     if let Some(uart) = platform::init().uart {
@@ -149,36 +157,20 @@ pub fn monotonic_ns() -> u64 {
     timer::monotonic_ns()
 }
 
-/// Stub: SP_EL1 is the thread's own stack already; user mode will need this.
-pub fn set_kernel_stack(_top: u64) {}
-
-/// Stub: the thread pointer (TPIDR_EL0) comes with user mode.
-pub fn set_user_tls(_fs: u64, _gs: u64) {}
-
-/// Stub: the FP/SIMD registers (V0-V31) come with user mode.
-pub mod fpu {
-    pub struct State;
-    impl State {
-        pub fn initial() -> State {
-            State
-        }
-        pub fn save(&mut self) {}
-        pub fn load(&self) {}
-    }
+/// The kernel stack of the program that runs next on this core.
+pub fn set_kernel_stack(top: u64) {
+    user::KERNEL_STACK[cpu_index()].store(top, core::sync::atomic::Ordering::Relaxed);
 }
 
-pub mod user {
-    /// Stub: user mode (EL0).
-    ///
-    /// # Safety
-    /// The same contract as on x86_64.
-    pub unsafe fn enter(_entry: u64, _stack: u64, _arg: u64) -> ! {
-        unimplemented!("aarch64 user mode")
-    }
-    pub fn user_irqs() -> u64 {
-        0
-    }
+/// The thread pointer (TPIDR_EL0). There is no second one. A program can also set it itself,
+/// so a switch keeps the register's value with the FP/SIMD state (`fpu`).
+pub fn set_user_tls(base: u64, _second: u64) {
+    // SAFETY: a register that only programs use.
+    unsafe { asm!("msr tpidr_el0, {}", in(reg) base, options(nomem, nostack, preserves_flags)) };
 }
+
+pub mod fpu;
+pub mod user;
 
 /// Sleep until the next interrupt, and take it. A pending interrupt ends `wfi`
 /// even while masked, so none can slip in between the caller's check and the sleep.
@@ -304,12 +296,23 @@ fn has_pan() -> bool {
 fn enable_protections() {
     const WXN: u64 = 1 << 19;
     const SPAN: u64 = 1 << 23;
+    // What programs may do: ask for the cache line size (UCT) and zero a line at a time
+    // (DZE), as compilers and `memset` expect. Not mask interrupts or maintain caches.
+    const UMA: u64 = 1 << 9;
+    // The stack pointer must be aligned, here (SA) and in programs (SA0).
+    const STACK_ALIGNMENT: u64 = 0b11 << 3;
+    const DZE: u64 = 1 << 14;
+    const UCT: u64 = 1 << 15;
+    const UCI: u64 = 1 << 26;
+    // Of the timers, the virtual counter alone (EL0VCTEN).
+    const COUNTER_ONLY: u64 = 1 << 1;
     let mut sctlr: u64;
     // SAFETY: WXN only takes away the right to run writable memory. With PAN,
     // SPAN = 0 turns it on at every exception; without PAN the bit must stay 1.
     unsafe {
         asm!("mrs {}, sctlr_el1", out(reg) sctlr, options(nomem, nostack, preserves_flags));
-        sctlr |= WXN;
+        asm!("msr cntkctl_el1, {}", in(reg) COUNTER_ONLY, options(nomem, nostack, preserves_flags));
+        sctlr = sctlr & !(UMA | UCI) | WXN | STACK_ALIGNMENT | DZE | UCT;
         if has_pan() {
             sctlr &= !SPAN;
             // `msr pan, #1`, which the assembler only knows with ARMv8.1 on.
@@ -317,6 +320,20 @@ fn enable_protections() {
         }
         asm!("msr sctlr_el1, {}", "isb", "tlbi vmalle1", "dsb nsh", "isb", in(reg) sctlr, options(nostack, preserves_flags));
     }
+}
+
+/// Can a program read kernel memory that its tables map (CVE-2017-5754)? The CPU says no in
+/// ID_AA64PFR0_EL1.CSV3. Older ones that are not affected say nothing: those are listed, as Arm's
+/// advisory has them. Cortex-A75 is affected.
+fn has_meltdown() -> bool {
+    /// Implementer Arm; Cortex-A35, A53, A55, A57, A72 and A73.
+    const NOT_AFFECTED: [u64; 6] = [0xd04, 0xd03, 0xd05, 0xd07, 0xd08, 0xd09];
+    let (pfr0, midr): (u64, u64);
+    // SAFETY: reads two identification registers.
+    unsafe {
+        asm!("mrs {}, id_aa64pfr0_el1", "mrs {}, midr_el1", out(reg) pfr0, out(reg) midr, options(nomem, nostack, preserves_flags))
+    };
+    pfr0 >> 60 == 0 && !(midr >> 24 & 0xff == 0x41 && NOT_AFFECTED.contains(&(midr >> 4 & 0xfff)))
 }
 
 pub fn security() -> Security {
@@ -327,9 +344,7 @@ pub fn security() -> Security {
         smep: Protection::On,
         smap: if has_pan() { Protection::On } else { Protection::Unsupported },
         umip: Protection::Unsupported,
-        // Cortex-A75 has it (CVE-2017-5754): to be checked per CPU with the
-        // first program on ARM. Cortex-A76 (Raspberry Pi 5) does not.
-        meltdown: false,
+        meltdown: has_meltdown(),
         isolation: false,
         hw_random: false,
         mem_encryption: None,

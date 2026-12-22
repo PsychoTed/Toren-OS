@@ -12,8 +12,8 @@
 #   make run-uefi runs in QEMU with UEFI firmware (OVMF)
 #   make run-serial  runs without a window, the terminal becomes the system console
 #   make check-arm   checks that the kernel compiles for aarch64
-#   make test-arm    boots the aarch64 kernel in QEMU's `virt` machine (docs/AARCH64.md)
-#   make run-arm     the same in a window, without tests
+#   make test-arm    builds for aarch64 and boots the tests in QEMU's `virt` machine (docs/AARCH64.md)
+#   make run-arm     the same system to the shell, in a window
 #   make kernel-lint runs clippy on the kernel (denied lints fail)
 #   make test        automated tests in QEMU (BIOS + UEFI), see docs/TESTING.md
 #   make metrics     shows resource metrics over time (tests/metrics.tsv + tests/metrics.d/)
@@ -96,7 +96,7 @@ ESP_IMAGE := build/esp.img
 ESP_SPARSE := build/esp.sparse
 QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
-.PHONY: all user installer esp-image kernel kernel-selftest iso iso-selftest iso-hwtest img-hwtest run run-selftest run-uefi run-serial check-arm test-arm run-arm kernel-lint app-docs test test-build-checks metrics metrics-add \
+.PHONY: all user installer esp-image kernel kernel-selftest iso iso-selftest iso-hwtest img-hwtest run run-selftest run-uefi run-serial check-arm user-arm test-arm run-arm kernel-lint app-docs test test-build-checks metrics metrics-add \
         changelog-check changelog-preview changelog-release test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions test-virtual-machine \
         test-virtual-guest-emulated test-driver-vm test-driver-vm-emulated test-driver-vm-wifi clean
 
@@ -257,21 +257,38 @@ check-arm:
 	cd kernel && cargo build --locked --release --target $(TARGET_ARM)
 	cd kernel && cargo build --locked --release --target $(TARGET_ARM) --features selftest --target-dir target/selftest
 
-test-arm: check-arm $(LIMINE_DIR)
-	AAVMF=$(AAVMF) LIMINE_DIR=$(LIMINE_DIR) tests/aarch64.sh
+# The user programs for aarch64, collected in one folder. Not the ones that are x86-64 only:
+# linux-runtime (runs x86-64 Linux programs), vm-host and the installer.
+# core and alloc are built without position-independent code for this target, so their tables
+# need relocations where the linker script puts them: user/aarch64.ld.
+USER_TARGET_ARM := aarch64-unknown-none
+USER_DIR_ARM := build/arm-user
+USER_PROGRAMS_ARM := $(filter-out linux-runtime vm-host,$(USER_WORKSPACE_PROGRAMS))
+USER_RUSTFLAGS_ARM := $(USER_RUSTFLAGS) $(foreach a,-pie --no-dynamic-linker -znotext -T$(abspath user/aarch64.ld) -zrelro -znow -zmax-page-size=4096,-C link-args=$(a))
+user-arm: export RUSTFLAGS := $(USER_RUSTFLAGS_ARM)
+user-arm:
+	for p in $(USER_PROGRAMS); do (cd user/$$p && cargo build --locked --release --target $(USER_TARGET_ARM)) || exit 1; done
+	cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET_ARM) --workspace --exclude $(INSTALLER) --exclude linux-runtime --exclude vm-host $(USER_CARGO_FLAGS)
+	cargo build --locked --manifest-path apps/Cargo.toml --release --target $(USER_TARGET_ARM) --workspace
+	rm -rf $(USER_DIR_ARM)
+	mkdir -p $(USER_DIR_ARM)
+	cp $(foreach p,$(USER_PROGRAMS),user/$(p)/target/$(USER_TARGET_ARM)/release/$(p)) \
+	    $(addprefix user/target/$(USER_TARGET_ARM)/release/,$(USER_PROGRAMS_ARM)) \
+	    $(addprefix apps/target/$(USER_TARGET_ARM)/release/,$(APP_PROGRAMS) $(APP_SERVICES)) $(USER_DIR_ARM)/
+	python3 -I user/check-elf.py $(USER_DIR_ARM)/*
+	$(if $(WALLPAPER_PNG),cp "assets/wallpaper/$(WALLPAPER_PNG)" $(USER_DIR_ARM)/wallpaper.png)
+	$(if $(WALLPAPER_OVERLAY),cp "assets/logo/$(WALLPAPER_OVERLAY)" $(USER_DIR_ARM)/overlay.png)
 
-# A FAT disk with Limine and the kernel, no programs yet: it ends at the recovery screen.
+test-arm: check-arm user-arm $(LIMINE_DIR)
+	AAVMF=$(AAVMF) LIMINE_DIR=$(LIMINE_DIR) USER_DIR=$(USER_DIR_ARM) tests/aarch64.sh
+
+# Boots to the shell; type in the terminal (there is no keyboard driver yet). The desktop, to
+# look at: make run-arm CMDLINE_ARM="lang=en keymap=us gui-desktop"
 IMG_ARM := build/toren-aarch64.img
-run-arm: check-arm $(LIMINE_DIR)
-	mkdir -p build
-	rm -f $(IMG_ARM)
-	printf 'timeout: 0\n\n/Toren OS\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    resolution: 1024x768\n    cmdline: boottrace\n' > build/limine-arm.conf
-	mformat -C -i $(IMG_ARM) -T 131072 -h 64 -s 32 -F ::
-	mmd -i $(IMG_ARM) ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine
-	mcopy -i $(IMG_ARM) $(LIMINE_DIR)/BOOTAA64.EFI ::/EFI/BOOT/
-	mcopy -i $(IMG_ARM) kernel/target/$(TARGET_ARM)/release/kernel ::/boot/kernel
-	mcopy -i $(IMG_ARM) build/limine-arm.conf ::/boot/limine/limine.conf
-	qemu-system-aarch64 -M virt,gic-version=2,acpi=off -cpu cortex-a76 -m 512M -bios $(AAVMF) \
+CMDLINE_ARM ?= lang=en keymap=us
+run-arm: check-arm user-arm $(LIMINE_DIR)
+	LIMINE_DIR=$(LIMINE_DIR) tools/arm-image.sh $(IMG_ARM) kernel/target/$(TARGET_ARM)/release/kernel "$(CMDLINE_ARM)" $(USER_DIR_ARM)/*
+	qemu-system-aarch64 -M virt,gic-version=2,acpi=off -cpu cortex-a76 -m 1G -bios $(AAVMF) \
 	    -drive file=$(IMG_ARM),format=raw,if=virtio -device ramfb -no-reboot -serial stdio
 
 # Clippy on the kernel. Its warnings are only shown; what fails is a lint a

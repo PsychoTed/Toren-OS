@@ -37,6 +37,12 @@ pub const NAME: &str = "x86_64";
 pub const BOOT_STACKS: (usize, usize) = (6, 5);
 /// What the fault report calls an undefined instruction (vector 6, #UD).
 pub const UNDEFINED_INSTRUCTION: u64 = 6;
+/// What a program's process status calls an access to memory it may not use (#PF).
+#[cfg(feature = "selftest")]
+pub const PAGE_FAULT: u8 = 14;
+/// The same, for running code from it.
+#[cfg(feature = "selftest")]
+pub const EXECUTE_FAULT: u8 = PAGE_FAULT;
 
 /// Tidig init: inga avbrott, seriell port, egen GDT/TSS och undantagstabell.
 pub fn init() {

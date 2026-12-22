@@ -2,51 +2,11 @@
 # if any other self-test fails, and also if one of these passes: whoever ports the missing part
 # removes its lines here in the same PR.
 
-# Need user mode (EL0): page tables for a process, programs built for aarch64.
-acpi_server
-address_space
-address_space_smp
-alias_detection
-argon2_budget
-aslr
-display
-elf_load
-ipc_demo
-map_new
-map_new_smp
-mem_objects
-mem_protect
-mem_revoke
-mem_stale_record
-on_demand
-on_demand_smp
-process_spawn
-programs
-table_quota
-unmap_batch
-user_code
-user_demand
-user_protect
-user_relro
-
-# Test programs in x86-64 assembly (kernel/src/usertest.rs), to be ported with user mode.
-debug_write_oom
-fsgsbase
-ist_stacks
-mem_map_table_oom
-page_table_isolation
+# Runs an x86-64 Linux program.
 personality
-thread_exit_race
-user_caps
-user_faults
-user_image
-user_io
-user_ipc
-user_mem
-user_mode
-user_preempt
-user_smp
-user_tls
+
+# QEMU is started without ACPI, as a Raspberry Pi has none.
+acpi_server
 
 # Needs a second core.
 shootdown_stall

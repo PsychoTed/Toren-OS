@@ -376,25 +376,11 @@ fn zero(disk: &mut impl Device, at: u64, len: u64) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// A random (version 4) GUID for a new table: RDRAND where the CPU has it, mixed with the
-/// TSC. Not secret; it only has to differ between disks.
+/// A random (version 4) GUID for a new table. Not secret; it only has to differ between disks.
 fn random_guid() -> gpt::Guid {
     let mut out = [0u8; 16];
-    for chunk in out.chunks_mut(8) {
-        // SAFETY: RDTSC exists on every x86_64 CPU.
-        let mut x = unsafe { core::arch::x86_64::_rdtsc() };
-        if core::arch::x86_64::__cpuid(1).ecx & (1 << 30) != 0 {
-            let mut value = 0;
-            // SAFETY: the CPU has RDRAND (checked above).
-            if unsafe { core::arch::x86_64::_rdrand64_step(&mut value) } == 1 {
-                x ^= value;
-            }
-        }
-        // splitmix64 finalizer, so TSC-only values still spread.
-        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        chunk.copy_from_slice(&(x ^ (x >> 31)).to_le_bytes());
-    }
+    // Cannot fail: a mapped buffer of 16 bytes.
+    let _ = libtoren::random_fill(&mut out);
     out[7] = (out[7] & 0x0f) | 0x40;
     out[8] = (out[8] & 0x3f) | 0x80;
     out

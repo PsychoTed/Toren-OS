@@ -1,4 +1,4 @@
-//! Self-test for the x87 and SSE registers of user programs (DOS-233, `arch::fpu`).
+//! Self-test for the floating-point and SIMD registers of user programs (DOS-233, `arch::fpu`).
 
 use super::{CODE, bytes, run_wait};
 use crate::mm::{MapFlags, PAGE_SIZE};
@@ -17,6 +17,8 @@ use alloc::vec::Vec;
 //               than the last time, at most 255) << 8.
 //
 // Exit 1 = a register had the wrong value, 2 = `thread_create` failed.
+// The aarch64 version is in aarch64.s.
+#[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
     ".section .rodata.toren_usertest,\"a\"",
     ".global toren_ut_fpu_start",
@@ -105,6 +107,7 @@ unsafe extern "C" {
 
 const LEAVE: u64 = 1 << 32;
 const THREAD: u64 = 1 << 33;
+#[cfg(target_arch = "x86_64")]
 const SSE_FAULT: u64 = 1 << 34;
 
 fn code() -> &'static [u8] {
@@ -174,18 +177,21 @@ pub fn test_user_fpu() -> bool {
     }
     ok &= crate::sched::wait_threads(threads, 5000);
 
-    // #XM ends the program, and only the program. QEMU's TCG never raises it (8.2, any CPU model).
-    let tcg = core::arch::x86_64::__cpuid(0x4000_0000).ebx.to_le_bytes() == *b"TCGT";
-    if !tcg {
-        super::expect_user_fault();
-    }
-    let got = start(SSE_FAULT, None).ok().and_then(|p| p.wait(10_000));
-    if got != Some(if tcg { ExitStatus::Exited(42) } else { ExitStatus::Faulted(19) }) {
-        crate::test::line(format_args!("user_fpu sse exception tcg={tcg} got={got:?}"));
-        ok = false;
+    #[cfg(target_arch = "x86_64")]
+    {
+        // #XM ends the program, and only the program. QEMU's TCG never raises it (8.2, any CPU model).
+        let tcg = core::arch::x86_64::__cpuid(0x4000_0000).ebx.to_le_bytes() == *b"TCGT";
+        if !tcg {
+            super::expect_user_fault();
+        }
+        let got = start(SSE_FAULT, None).ok().and_then(|p| p.wait(10_000));
+        if got != Some(if tcg { ExitStatus::Exited(42) } else { ExitStatus::Faulted(19) }) {
+            crate::test::line(format_args!("user_fpu sse exception tcg={tcg} got={got:?}"));
+            ok = false;
+        }
     }
 
-    // No memory for the save area: 512 bytes, which nothing else in `spawn` asks for.
+    // No memory for the save area, whose size nothing else in `spawn` asks for.
     crate::mm::heap::fail_next_alloc(size_of::<crate::arch::fpu::State>(), Some(crate::arch::cpu_index()));
     let refused = start(0, None);
     crate::mm::heap::fail_next_alloc(0, None);
