@@ -1759,6 +1759,11 @@ pub mod tests {
                 if number == raw::__NR_exit && host.alone.lenders == 0 {
                     continue;
                 }
+                // Chance would seldom find the arguments that give a pair.
+                let args = match (number, args) {
+                    (raw::__NR_socketpair, [_, _, _, addr, ..]) => [1, 1, 0, addr, 0, 0],
+                    _ => args,
+                };
                 let outcome = call(&mut p, &mut host, number, args);
                 // Writing to a pipe that nobody reads.
                 match outcome {
@@ -1850,5 +1855,29 @@ pub mod tests {
         raw::__NR_utimensat,
         raw::__NR_umask,
         raw::__NR_mmap,
+        raw::__NR_socketpair,
+        raw::__NR_socketpair,
+        raw::__NR_sendto,
+        raw::__NR_recvfrom,
+        raw::__NR_sendmsg,
+        raw::__NR_recvmsg,
+        raw::__NR_shutdown,
+        raw::__NR_getsockname,
+        raw::__NR_getsockopt,
+        raw::__NR_setsockopt,
+        raw::__NR_eventfd,
+        raw::__NR_eventfd2,
+        raw::__NR_select,
+        raw::__NR_pselect6,
+        raw::__NR_epoll_create,
+        raw::__NR_epoll_create1,
+        raw::__NR_epoll_ctl,
+        raw::__NR_epoll_ctl,
+        raw::__NR_epoll_ctl,
+        raw::__NR_epoll_wait,
+        raw::__NR_epoll_wait,
+        raw::__NR_epoll_pwait,
+        raw::__NR_epoll_pwait2,
+        raw::__NR_ppoll,
     ];
 }

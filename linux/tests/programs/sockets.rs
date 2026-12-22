@@ -402,6 +402,17 @@ fn epoll() {
     write(b, b"!");
     println!("{} {}", events(e, names), events(e, names));
 
+    write(b, b"input");
+    println!("{}", events(e, names));
+    write(a, b"output");
+    println!("{} {}", read(b), events(e, names));
+    println!("{}: {}", control(e, MODIFY, a, OUT | EDGE), events(e, names));
+    write(b, b"more input");
+    println!("{}", events(e, names));
+    write(a, b"output");
+    println!("{} {}", read(b), events(e, names));
+    write(b, b"!");
+
     println!("the end");
     control(e, MODIFY, a, IN | RDHUP);
     read(a);

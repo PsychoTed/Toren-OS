@@ -438,7 +438,9 @@ impl Process {
             let counted = !matches!(open.object, Object::Console { input: true, .. });
             let old = counted
                 && interest.events & raw::EPOLLET != 0
-                && interest.reported == Some(state.changes);
+                && interest
+                    .reported
+                    .is_some_and(|then| !is_news(interest.events, ready, then, state.changes));
             if ready != 0 && !old {
                 found.push(Event {
                     key: *key,
@@ -534,6 +536,15 @@ impl Epoll {
     pub fn forget(&mut self, shared: OpenFile) {
         self.watched.retain(|(_, open), _| *open != shared);
     }
+}
+
+/// If a change is one that the program wants to hear about. More room is not news for a program that only
+/// waits for input, but the end or an error always is.
+fn is_news(events: u32, ready: u32, then: [u64; 2], now: [u64; 2]) -> bool {
+    let always = ready & ALWAYS != 0;
+    let [input, output] = [0, 1].map(|side: usize| then.get(side) != now.get(side));
+    input && (always || events & (INPUT | raw::POLLRDHUP) != 0)
+        || output && (always || events & OUTPUT != 0)
 }
 
 /// A time limit as `poll` has it: negative for none.
