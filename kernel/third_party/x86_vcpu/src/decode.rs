@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::types::{X86AccessWidth, X86GuestPhysAddr, X86GuestVirtAddr, X86VmExit};
+use crate::types::{X86AccessWidth, X86GuestPhysAddr, X86VmExit};
 
 /// Byte register selected by a ModRM.reg field for byte MOV instructions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -21,6 +21,11 @@ pub struct X86ByteRegister {
     pub(crate) gpr: u8,
     /// When true, the access targets the high byte (AH/CH/DH/BH).
     pub(crate) high: bool,
+}
+
+impl X86ByteRegister {
+    /// Where a byte read from a port goes.
+    pub const AL: Self = Self { gpr: 0, high: false };
 }
 
 /// Decodes the byte register referenced by `modrm_reg` and a REX prefix byte.
@@ -162,18 +167,6 @@ pub(crate) fn mov_mmio_write_exit(
         }),
         _ => None,
     }
-}
-
-/// Decoded instruction context for the LAPIC/IOAPIC MMIO fast path.
-pub(crate) struct X86ApicMmioDecode {
-    pub(crate) start: X86GuestVirtAddr,
-    pub(crate) rip: X86GuestVirtAddr,
-    pub(crate) modrm: u8,
-    pub(crate) rex: u8,
-    pub(crate) opcode: u8,
-    pub(crate) addr: X86GuestPhysAddr,
-    pub(crate) write: bool,
-    pub(crate) local_apic: bool,
 }
 
 /// Returns the encoded immediate size of a MOV memory-store instruction.

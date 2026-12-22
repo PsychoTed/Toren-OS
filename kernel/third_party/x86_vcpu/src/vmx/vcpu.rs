@@ -31,7 +31,6 @@ use x86_64::registers::{
     control::{Cr0, Cr0Flags, Cr3, Cr4, Cr4Flags, EferFlags},
     rflags::RFlags,
 };
-use x86_vlapic::EmulatedLocalApic;
 
 use super::{VmxExitInfo, definitions::*, structs::*, vmcs::*, *};
 use crate::{
@@ -49,10 +48,6 @@ const QEMU_EXIT_PORT: u16 = 0x604;
 const X86_PIT_PORT_BASE: u16 = 0x40;
 const X86_PIT_PORT_COUNT: u32 = 4;
 const X86_PIT_SPEAKER_PORT: u16 = 0x61;
-const X2APIC_MSR_BASE: u32 = 0x800;
-const X2APIC_MSR_END: u32 = 0x8ff;
-const X2APIC_EOI_MSR: u32 = X2APIC_MSR_BASE + 0xb;
-const X86_LOCAL_APIC_EOI_OFFSET: usize = 0xb0;
 const X86_IOAPIC_BASE: usize = 0xfec0_0000;
 const X86_IOAPIC_SIZE: usize = 0x1000;
 
@@ -189,22 +184,6 @@ fn secondary_control_bits_allowed(bits: u32) -> bool {
     ((Msr::IA32_VMX_PROCBASED_CTLS2.read() >> 32) as u32 & bits) == bits
 }
 
-fn supported_apic_virtualization_controls(
-    allowed: impl Fn(u32) -> bool,
-) -> vmcs::controls::SecondaryControls {
-    use vmcs::controls::SecondaryControls;
-
-    let mut controls = SecondaryControls::empty();
-    if allowed(SecondaryControls::VIRTUALIZE_APIC.bits()) {
-        controls |= SecondaryControls::VIRTUALIZE_APIC;
-    }
-    // This backend injects interrupts through VM-entry fields and maintains
-    // the software vLAPIC ISR itself. Virtual-interrupt delivery would require
-    // keeping VMCS GUEST_INTR_STATUS (RVI/SVI) synchronized like KVM's APICv
-    // path; enabling it without that state machine mixes two IRQ owners.
-    controls
-}
-
 /// A virtual CPU within a guest.
 #[repr(C)]
 pub struct VmxVcpu<H: X86HostOps> {
@@ -248,8 +227,6 @@ pub struct VmxVcpu<H: X86HostOps> {
     injecting_event: Option<VmxInjectionEvent>,
     /// Event whose delivery was interrupted by the previous VM exit.
     reinjection_event: Option<VmxInjectionEvent>,
-    /// Emulated Local APIC.
-    vlapic: EmulatedLocalApic<H>,
     /// Guest CR2 is not saved or restored by VMX hardware.
     guest_cr2: usize,
     /// Guest syscall MSRs that are not saved or restored by VMX hardware.
@@ -269,7 +246,7 @@ pub struct VmxVcpu<H: X86HostOps> {
 
 impl<H: X86HostOps> VmxVcpu<H> {
     /// Create a new [`VmxVcpu`].
-    pub fn new(vm_id: usize, vcpu_id: usize) -> X86VcpuResult<Self> {
+    pub fn new() -> X86VcpuResult<Self> {
         let vmcs_revision_id = super::read_vmcs_revision_id();
         let mut xstate = XState::new();
         xstate.restrict_guest_to_legacy();
@@ -288,7 +265,6 @@ impl<H: X86HostOps> VmxVcpu<H> {
             pending_events: VecDeque::with_capacity(8),
             injecting_event: None,
             reinjection_event: None,
-            vlapic: EmulatedLocalApic::<H>::new(vm_id, vcpu_id),
             guest_cr2: 0,
             guest_syscall_msrs: VmxSyscallMsrState::default(),
             guest_memory_regions: Vec::new(),
@@ -415,7 +391,7 @@ impl<H: X86HostOps> VmxVcpu<H> {
         // Handle vm-exits. On a successful VM entry, Intel clears the valid bit
         // in the VM-entry interruption field. IDT-vectoring state is therefore
         // the sole owner of an event whose delivery was interrupted.
-        let exit_info = self.exit_info().unwrap();
+        let exit_info = self.exit_info()?;
         if !exit_info.entry_failure {
             self.complete_event_injection(&exit_info)?;
         }
@@ -440,11 +416,6 @@ impl<H: X86HostOps> VmxVcpu<H> {
     /// Information for VM exits due to nested page table faults (EPT violation).
     pub fn nested_page_fault_info(&self) -> X86VcpuResult<X86NestedPageFaultInfo> {
         vmcs::ept_violation_info()
-    }
-
-    /// Information for VM exits due to APIC access.
-    pub fn apic_access_exit_info(&self) -> X86VcpuResult<vmcs::ApicAccessExitInfo> {
-        vmcs::apic_access_exit_info()
     }
 
     /// Guest general-purpose registers.
@@ -723,32 +694,22 @@ impl<H: X86HostOps> VmxVcpu<H> {
             Msr::IA32_VMX_PROCBASED_CTLS.read() as u32,
             (CpuCtrl::USE_IO_BITMAPS
                 | CpuCtrl::USE_MSR_BITMAPS
-                | CpuCtrl::USE_TPR_SHADOW
+                | CpuCtrl::CR8_LOAD_EXITING
+                | CpuCtrl::CR8_STORE_EXITING
                 | CpuCtrl::HLT_EXITING
                 | CpuCtrl::MONITOR_EXITING
                 | CpuCtrl::MWAIT_EXITING
                 | CpuCtrl::RDPMC_EXITING
                 | CpuCtrl::SECONDARY_CONTROLS)
                 .bits(),
-            (CpuCtrl::CR3_LOAD_EXITING
-                | CpuCtrl::CR3_STORE_EXITING
-                | CpuCtrl::CR8_LOAD_EXITING
-                | CpuCtrl::CR8_STORE_EXITING)
-                .bits(),
+            (CpuCtrl::CR3_LOAD_EXITING | CpuCtrl::CR3_STORE_EXITING).bits(),
         )?;
 
-        // Enable EPT, RDTSCP, INVPCID, and unrestricted guest.
+        // Enable EPT, INVPCID, and unrestricted guest. RDTSCP stays off: its MSR is not the guest's.
         use SecondaryControls as CpuCtrl2;
         let mut val = CpuCtrl2::ENABLE_EPT
             | CpuCtrl2::UNRESTRICTED_GUEST
-            | CpuCtrl2::WBINVD_EXITING
-            | supported_apic_virtualization_controls(secondary_control_bits_allowed);
-        if let Some(features) = raw_cpuid.get_extended_processor_and_feature_identifiers()
-            && features.has_rdtscp()
-            && secondary_control_bits_allowed(CpuCtrl2::ENABLE_RDTSCP.bits())
-        {
-            val |= CpuCtrl2::ENABLE_RDTSCP;
-        }
+            | CpuCtrl2::WBINVD_EXITING;
         if let Some(features) = raw_cpuid.get_extended_feature_info()
             && features.has_invpcid()
             && secondary_control_bits_allowed(CpuCtrl2::ENABLE_INVPCID.bits())
@@ -808,8 +769,8 @@ impl<H: X86HostOps> VmxVcpu<H> {
         // VmcsControlNW::CR4_GUEST_HOST_MASK.write(0)?;
         VmcsControl32::CR3_TARGET_COUNT.write(0)?;
 
-        // Pass through guest exceptions. Linux uses #UD (`ud2`) for BUG/WARN handling.
-        let exception_bitmap: u32 = 1 << 6; // Intercept #UD for the VMM.
+        // The guest handles its own exceptions.
+        let exception_bitmap = if config.intercept_undefined_opcode { 1 << UNDEFINED_OPCODE } else { 0 };
 
         self.setup_io_bitmap(config)?;
 
@@ -817,14 +778,6 @@ impl<H: X86HostOps> VmxVcpu<H> {
         VmcsControl64::IO_BITMAP_A_ADDR.write(self.io_bitmap.phys_addr().0.as_usize() as _)?;
         VmcsControl64::IO_BITMAP_B_ADDR.write(self.io_bitmap.phys_addr().1.as_usize() as _)?;
         VmcsControl64::MSR_BITMAPS_ADDR.write(self.msr_bitmap.phys_addr().as_usize() as _)?;
-
-        VmcsControl64::VIRT_APIC_ADDR.write(self.vlapic.virtual_apic_page_addr().as_usize() as _)?;
-        VmcsControl64::APIC_ACCESS_ADDR
-            .write(EmulatedLocalApic::<H>::virtual_apic_access_addr().as_usize() as _)?;
-        VmcsControl64::EOI_EXIT0.write(u64::MAX)?;
-        VmcsControl64::EOI_EXIT1.write(u64::MAX)?;
-        VmcsControl64::EOI_EXIT2.write(u64::MAX)?;
-        VmcsControl64::EOI_EXIT3.write(u64::MAX)?;
         Ok(())
     }
 
@@ -982,9 +935,6 @@ impl<H: X86HostOps> VmxVcpu<H> {
 
     /// Try to inject a pending event before next VM entry.
     fn inject_pending_events(&mut self) -> X86VcpuResult {
-        if let Some(vector) = self.vlapic.take_pending_timer_interrupt() {
-            self.queue_event(vector, None);
-        }
         if self.injecting_event.is_some() {
             return Ok(());
         }
@@ -1016,10 +966,6 @@ impl<H: X86HostOps> VmxVcpu<H> {
             if event.vector < 32 || self.allow_interrupt() {
                 // if it's an exception, or an interrupt that is not blocked, inject it directly.
                 vmcs::inject_event(event.vector, event.err_code)?;
-                if event.vector >= 32 {
-                    self.vlapic
-                        .accept_interrupt(event.vector, event.level_triggered);
-                }
                 self.injecting_event = Some(VmxInjectionEvent::pending(event));
                 self.pending_events.pop_front();
             } else {
@@ -1050,7 +996,6 @@ impl<H: X86HostOps> VmxVcpu<H> {
     ///
     /// Return the result or None if the vm-exit was not handled.
     fn builtin_vmexit_handler(&mut self, exit_info: &VmxExitInfo) -> Option<X86VcpuResult> {
-        const APIC_BASE_MSR: u32 = 0x1b;
         const AMD64_DE_CFG: u32 = 0xc001_1029;
         // Following vm-exits are handled here:
         // - interrupt window: turn off interrupt window;
@@ -1059,7 +1004,9 @@ impl<H: X86HostOps> VmxVcpu<H> {
         match exit_info.exit_reason {
             VmxExitReason::INTERRUPT_WINDOW => Some(self.handle_interrupt_window()),
             VmxExitReason::XSETBV => Some(self.handle_xsetbv()),
-            VmxExitReason::CR_ACCESS => Some(self.handle_cr()),
+            VmxExitReason::CR_ACCESS => {
+                Some(self.handle_cr(exit_info.exit_instruction_length as u8))
+            }
             VmxExitReason::CPUID => Some(self.handle_cpuid()),
             // Memory is coherent without them, and INVD would drop the host's modified cache lines.
             VmxExitReason::INVD | VmxExitReason::WBINVD => {
@@ -1070,11 +1017,6 @@ impl<H: X86HostOps> VmxVcpu<H> {
             | VmxExitReason::RDPMC => {
                 self.queue_event(UNDEFINED_OPCODE, None);
                 Some(Ok(()))
-            }
-            msr_rw @ (VmxExitReason::MSR_READ | VmxExitReason::MSR_WRITE)
-                if self.regs().rcx as u32 == APIC_BASE_MSR =>
-            {
-                Some(self.handle_apic_base_msr_access(msr_rw == VmxExitReason::MSR_WRITE))
             }
             msr_rw @ (VmxExitReason::MSR_READ | VmxExitReason::MSR_WRITE)
                 if self.regs().rcx as u32 == AMD64_DE_CFG =>
@@ -1096,66 +1038,6 @@ impl<H: X86HostOps> VmxVcpu<H> {
         self.regs_mut().rdx = val >> 32;
     }
 
-    fn handle_apic_base_msr_access(&mut self, write: bool) -> X86VcpuResult {
-        const VMEXIT_INSTR_LEN_RDMSR_WRMSR: u8 = 2;
-
-        self.advance_rip(VMEXIT_INSTR_LEN_RDMSR_WRMSR)?;
-
-        if write {
-            let value = self.read_edx_eax();
-            trace!("handle_vlapic_apic_base_write: value={value:#x}");
-            self.vlapic
-                .set_apic_base(value)
-                .map_err(|_| X86VcpuError::BadState)
-        } else {
-            let value = self.vlapic.apic_base();
-            trace!("handle_vlapic_apic_base_read: value={value:#x}");
-            self.write_edx_eax(value);
-            Ok(())
-        }
-    }
-
-    fn handle_apic_msr_access(&mut self, write: bool, msr: u32) -> X86VcpuResult<X86VmExit> {
-        const VMEXIT_INSTR_LEN_RDMSR_WRMSR: u8 = 2;
-
-        self.advance_rip(VMEXIT_INSTR_LEN_RDMSR_WRMSR)?;
-
-        let reg = msr as usize;
-        if write {
-            let value = self.read_edx_eax() as usize;
-
-            trace!("handle_vlapic_msr_write: msr={msr:#x}, value={value:#x}");
-
-            if msr == X2APIC_EOI_MSR {
-                Ok(X86VmExit::InterruptEnd {
-                    vector: self.vlapic.handle_eoi(),
-                })
-            } else {
-                self.vlapic
-                    .handle_msr_write(
-                        x86_vlapic::X86MsrAddr::new(reg),
-                        x86_vlapic::X86AccessWidth::Qword,
-                        value,
-                    )
-                    .map_err(|_| X86VcpuError::BadState)?;
-                Ok(X86VmExit::Nothing)
-            }
-        } else {
-            let value = self
-                .vlapic
-                .handle_msr_read(
-                    x86_vlapic::X86MsrAddr::new(reg),
-                    x86_vlapic::X86AccessWidth::Qword,
-                )
-                .map_err(|_| X86VcpuError::BadState)? as u64;
-
-            trace!("handle_vlapic_msr_read: msr={msr:#x}, value={value:#x}");
-
-            self.write_edx_eax(value);
-            Ok(X86VmExit::Nothing)
-        }
-    }
-
     fn handle_amd64_de_cfg_msr_access(&mut self, write: bool) -> X86VcpuResult {
         const VMEXIT_INSTR_LEN_RDMSR_WRMSR: u8 = 2;
 
@@ -1166,90 +1048,6 @@ impl<H: X86HostOps> VmxVcpu<H> {
         Ok(())
     }
 
-    fn handle_apic_access(&mut self, exit_info: &VmxExitInfo) -> X86VcpuResult<X86VmExit> {
-        let apic_access_exit_info = self.apic_access_exit_info()?;
-
-        let write = match apic_access_exit_info.access_type {
-            ApicAccessExitType::LinearDataWrite => true,
-            ApicAccessExitType::LinearDataRead => false,
-            _ => {
-                debug!(
-                    "Ignoring non-data APIC access type: {:?}",
-                    apic_access_exit_info.access_type
-                );
-                return Ok(X86VmExit::Nothing);
-            }
-        };
-
-        let reg = apic_access_exit_info.offset as usize;
-        let addr = X86GuestPhysAddr::from(X86_LOCAL_APIC_GPA + reg);
-        let mut exit_reason = X86VmExit::Nothing;
-        if write {
-            let value = self.decode_apic_mmio_write_value(exit_info)?;
-            if reg == X86_LOCAL_APIC_EOI_OFFSET {
-                exit_reason = X86VmExit::InterruptEnd {
-                    vector: self.vlapic.handle_eoi(),
-                };
-            } else {
-                self.vlapic
-                    .handle_mmio_write(
-                        x86_vlapic::X86GuestPhysAddr::from_usize(addr.as_usize()),
-                        x86_vlapic::X86AccessWidth::Dword,
-                        value,
-                    )
-                    .map_err(|_| X86VcpuError::BadState)?;
-            }
-        } else {
-            let value = self
-                .vlapic
-                .handle_mmio_read(
-                    x86_vlapic::X86GuestPhysAddr::from_usize(addr.as_usize()),
-                    x86_vlapic::X86AccessWidth::Dword,
-                )
-                .map_err(|_| X86VcpuError::BadState)?;
-            self.regs_mut().rax = value as u64;
-        }
-
-        self.advance_rip(exit_info.exit_instruction_length as _)?;
-        Ok(exit_reason)
-    }
-
-    fn decode_apic_mmio_write_value(&self, exit_info: &VmxExitInfo) -> X86VcpuResult<usize> {
-        let mut rip = self.gla2gva(X86GuestVirtAddr::from(exit_info.guest_rip));
-        let mut rex = 0u8;
-        let mut _operand_size_override = false;
-
-        Self::skip_simple_prefixes(self, &mut rip, &mut rex, &mut _operand_size_override)?;
-
-        let opcode = self.read_guest_u8(rip)?;
-        rip += 1;
-        let modrm = self.read_guest_u8(rip)?;
-        rip += 1;
-        let mode = modrm >> 6;
-        if mode == 0b11 {
-            return x86_err!(Unsupported, "APIC MMIO write destination is not memory");
-        }
-
-        if opcode == 0x89 {
-            let reg = ((modrm >> 3) & 0x7) | ((rex & 0x4) << 1);
-            return Ok(self.guest_regs.get_reg_of_index(reg) as u32 as usize);
-        }
-
-        if opcode == 0xc7 && (modrm >> 3) & 0x7 == 0 {
-            let imm_addr = self.skip_modrm_memory_operand(rip, modrm, rex)?;
-            let mut value = 0u32;
-            for i in 0..size_of::<u32>() {
-                value |= (self.read_guest_u8(imm_addr + i)? as u32) << (i * 8);
-            }
-            return Ok(value as usize);
-        }
-
-        x86_err!(
-            Unsupported,
-            format_args!("unsupported APIC MMIO write opcode {opcode:#x}")
-        )
-    }
-
     fn decode_ept_mmio_access(
         &mut self,
         exit_info: &VmxExitInfo,
@@ -1257,14 +1055,12 @@ impl<H: X86HostOps> VmxVcpu<H> {
         write: bool,
     ) -> Option<(X86VmExit, u8)> {
         let addr_usize = addr.as_usize();
-        let local_apic =
-            (X86_LOCAL_APIC_GPA..X86_LOCAL_APIC_GPA + X86_LOCAL_APIC_SIZE).contains(&addr_usize);
         let ioapic = (X86_IOAPIC_BASE..X86_IOAPIC_BASE + X86_IOAPIC_SIZE).contains(&addr_usize);
         let device_mmio = self
             .intercepted_mmio
             .iter()
             .any(|range| range.contains(addr));
-        if !local_apic && !ioapic && !device_mmio {
+        if !ioapic && !device_mmio {
             return None;
         }
 
@@ -1286,19 +1082,6 @@ impl<H: X86HostOps> VmxVcpu<H> {
         if modrm >> 6 == 0b11 {
             debug!("EPT MMIO access did not use a memory operand");
             return None;
-        }
-
-        if local_apic || ioapic {
-            return self.decode_ept_apic_mmio_access(crate::decode::X86ApicMmioDecode {
-                start,
-                rip,
-                modrm,
-                rex,
-                opcode,
-                addr,
-                write,
-                local_apic,
-            });
         }
 
         let rex_w = rex & 0x8 != 0;
@@ -1337,7 +1120,7 @@ impl<H: X86HostOps> VmxVcpu<H> {
                 let width = X86AccessWidth::for_mov_opcode(opcode, operand_size_override, rex_w)?;
                 let imm_addr = self.skip_modrm_memory_operand(rip, modrm, rex).ok()?;
                 let data = self.read_mmio_immediate(imm_addr, width).ok()?;
-                let exit = self.handle_decoded_ept_mmio_write(addr, data, false, width)?;
+                let exit = X86VmExit::MmioWrite { addr, width, data };
                 let instr_len = imm_addr.as_usize() + crate::decode::mov_immediate_size(width)
                     - start.as_usize();
                 Some((exit, instr_len as u8))
@@ -1366,84 +1149,6 @@ impl<H: X86HostOps> VmxVcpu<H> {
                     reg_width: width,
                     signed_ext: false,
                     byte_reg: None,
-                };
-                Some((exit, (end.as_usize() - start.as_usize()) as u8))
-            }
-            _ => {
-                debug!("unsupported EPT MMIO opcode {opcode:#x}, write={write}");
-                None
-            }
-        }
-    }
-
-    fn decode_ept_apic_mmio_access(
-        &mut self,
-        decode: crate::decode::X86ApicMmioDecode,
-    ) -> Option<(X86VmExit, u8)> {
-        let crate::decode::X86ApicMmioDecode {
-            start,
-            rip,
-            modrm,
-            rex,
-            opcode,
-            addr,
-            write,
-            local_apic,
-        } = decode;
-
-        match (write, opcode) {
-            (true, 0x89) => {
-                let reg = ((modrm >> 3) & 0x7) | ((rex & 0x4) << 1);
-                let end = self.skip_modrm_memory_operand(rip, modrm, rex).ok()?;
-                let data = self.guest_regs.get_reg_of_index(reg) as u32 as u64;
-                let exit = self.handle_decoded_ept_mmio_write(
-                    addr,
-                    data,
-                    local_apic,
-                    X86AccessWidth::Dword,
-                )?;
-                Some((exit, (end.as_usize() - start.as_usize()) as u8))
-            }
-            (true, 0xc7) if (modrm >> 3) & 0x7 == 0 => {
-                let imm_addr = self.skip_modrm_memory_operand(rip, modrm, rex).ok()?;
-                let mut data = 0u32;
-                for i in 0..size_of::<u32>() {
-                    data |= (self.read_guest_u8(imm_addr + i).ok()? as u32) << (i * 8);
-                }
-                let exit = self.handle_decoded_ept_mmio_write(
-                    addr,
-                    data as u64,
-                    local_apic,
-                    X86AccessWidth::Dword,
-                )?;
-                Some((
-                    exit,
-                    (imm_addr.as_usize() + size_of::<u32>() - start.as_usize()) as u8,
-                ))
-            }
-            (false, 0x8b) => {
-                let reg = (((modrm >> 3) & 0x7) | ((rex & 0x4) << 1)) as usize;
-                let end = self.skip_modrm_memory_operand(rip, modrm, rex).ok()?;
-                let exit = if local_apic {
-                    let val = self
-                        .vlapic
-                        .handle_mmio_read(
-                            x86_vlapic::X86GuestPhysAddr::from_usize(addr.as_usize()),
-                            x86_vlapic::X86AccessWidth::Dword,
-                        )
-                        .ok()?;
-                    self.regs_mut()
-                        .set_reg_of_index(reg as u8, val as u32 as u64);
-                    X86VmExit::Nothing
-                } else {
-                    X86VmExit::MmioRead {
-                        addr,
-                        width: X86AccessWidth::Dword,
-                        reg,
-                        reg_width: X86AccessWidth::Dword,
-                        signed_ext: false,
-                        byte_reg: None,
-                    }
                 };
                 Some((exit, (end.as_usize() - start.as_usize()) as u8))
             }
@@ -1529,34 +1234,6 @@ impl<H: X86HostOps> VmxVcpu<H> {
         let new = crate::decode::x86_word_register_merge(old, value);
         self.regs_mut().set_reg_of_index(reg as u8, new);
         Ok(())
-    }
-
-    fn handle_decoded_ept_mmio_write(
-        &mut self,
-        addr: X86GuestPhysAddr,
-        data: u64,
-        local_apic: bool,
-        width: X86AccessWidth,
-    ) -> Option<X86VmExit> {
-        if !local_apic {
-            return Some(X86VmExit::MmioWrite { addr, width, data });
-        }
-
-        let offset = addr.as_usize() - X86_LOCAL_APIC_GPA;
-        if offset == X86_LOCAL_APIC_EOI_OFFSET {
-            return Some(X86VmExit::InterruptEnd {
-                vector: self.vlapic.handle_eoi(),
-            });
-        }
-
-        self.vlapic
-            .handle_mmio_write(
-                x86_vlapic::X86GuestPhysAddr::from_usize(addr.as_usize()),
-                x86_vlapic::X86AccessWidth::Dword,
-                data as usize,
-            )
-            .ok()?;
-        Some(X86VmExit::Nothing)
     }
 
     fn skip_simple_prefixes(
@@ -1707,9 +1384,7 @@ impl<H: X86HostOps> VmxVcpu<H> {
     }
 
     #[allow(clippy::single_match)]
-    fn handle_cr(&mut self) -> X86VcpuResult {
-        const VM_EXIT_INSTR_LEN_MV_TO_CR: u8 = 3;
-
+    fn handle_cr(&mut self, length: u8) -> X86VcpuResult {
         let cr_access_info = vmcs::cr_access_info()?;
 
         let reg = cr_access_info.gpr;
@@ -1727,7 +1402,7 @@ impl<H: X86HostOps> VmxVcpu<H> {
                     return Err(X86VcpuError::ExtendedStateDenied);
                 }
                 if cr == 0 || cr == 4 {
-                    self.advance_rip(VM_EXIT_INSTR_LEN_MV_TO_CR)?;
+                    self.advance_rip(length)?;
                     // TODO: check for #GP reasons
                     self.set_cr(cr as usize, val);
 
@@ -1736,6 +1411,19 @@ impl<H: X86HostOps> VmxVcpu<H> {
                     }
                     return Ok(());
                 }
+                // The task priority: the guest's APIC takes it by MSR.
+                if cr == 8 {
+                    return self.advance_rip(length);
+                }
+            }
+            // move from cr
+            1 if cr == 8 => {
+                if reg == 4 {
+                    VmcsGuestNW::RSP.write(0)?;
+                } else {
+                    self.regs_mut().set_reg_of_index(reg, 0);
+                }
+                return self.advance_rip(length);
             }
             _ => {}
         };
@@ -1744,86 +1432,12 @@ impl<H: X86HostOps> VmxVcpu<H> {
     }
 
     fn handle_cpuid(&mut self) -> X86VcpuResult {
-        use raw_cpuid::{CpuIdResult, cpuid};
-
         const VM_EXIT_INSTR_LEN_CPUID: u8 = 2;
-        const LEAF_FEATURE_INFO: u32 = 0x1;
-        const LEAF_STRUCTURED_EXTENDED_FEATURE_FLAGS_ENUMERATION: u32 = 0x7;
-        const LEAF_PROCESSOR_EXTENDED_STATE_ENUMERATION: u32 = 0xd;
-        const EAX_FREQUENCY_INFO: u32 = 0x16;
-        const LEAF_HYPERVISOR_INFO: u32 = 0x4000_0000;
-        const LEAF_HYPERVISOR_FEATURE: u32 = 0x4000_0001;
-        const VENDOR_STR: &[u8; 12] = b"RVMRVMRVMRVM";
-        let vendor_regs = unsafe { &*(VENDOR_STR.as_ptr() as *const [u32; 3]) };
-
-        let regs_clone = *self.regs_mut();
-        let function = regs_clone.rax as u32;
-        let res = match function {
-            LEAF_FEATURE_INFO => {
-                const FEATURE_VMX: u32 = 1 << 5;
-                const FEATURE_HYPERVISOR: u32 = 1 << 31;
-                const FEATURE_MCE: u32 = 1 << 7;
-                const FEATURE_X2APIC: u32 = 1 << 21;
-                const FEATURE_TSC_DEADLINE: u32 = 1 << 24;
-                const FEATURE_APIC: u32 = 1 << 9;
-                const MAX_LOGICAL_PROCESSORS_MASK: u32 = 0xff << 16;
-                const INITIAL_APIC_ID_MASK: u32 = 0xff << 24;
-                let mut res = cpuid!(regs_clone.rax, regs_clone.rcx);
-                // Extended register state is disabled for this backend.
-                res.ecx &= !(FEATURE_VMX | crate::xstate::EXTENDED_CPUID_1_ECX);
-                res.ecx |= FEATURE_X2APIC;
-                res.ecx &= !FEATURE_TSC_DEADLINE;
-                res.ecx |= FEATURE_HYPERVISOR;
-                res.edx &= !FEATURE_MCE;
-                res.edx |= FEATURE_APIC;
-                res.ebx &= !(MAX_LOGICAL_PROCESSORS_MASK | INITIAL_APIC_ID_MASK);
-                res.ebx |= 1 << 16;
-                res
-            }
-            0xb | 0x1f => CpuIdResult {
-                eax: 0,
-                ebx: 0,
-                ecx: regs_clone.rcx as u32,
-                edx: 0,
-            },
-            // See SDM Table 3-8. Information Returned by CPUID Instruction (Contd.)
-            LEAF_STRUCTURED_EXTENDED_FEATURE_FLAGS_ENUMERATION
-            | LEAF_PROCESSOR_EXTENDED_STATE_ENUMERATION => CpuIdResult {
-                eax: 0, ebx: 0, ecx: 0, edx: 0,
-            },
-            LEAF_HYPERVISOR_INFO => CpuIdResult {
-                eax: LEAF_HYPERVISOR_FEATURE,
-                ebx: vendor_regs[0],
-                ecx: vendor_regs[1],
-                edx: vendor_regs[2],
-            },
-            LEAF_HYPERVISOR_FEATURE => CpuIdResult {
-                eax: 0,
-                ebx: 0,
-                ecx: 0,
-                edx: 0,
-            },
-            EAX_FREQUENCY_INFO => {
-                const FALLBACK_TSC_FREQUENCY_MHZ: u32 = 3_000;
-                let mut res = cpuid!(regs_clone.rax, regs_clone.rcx);
-                if res.eax == 0 {
-                    let frequency_mhz =
-                        crate::host_tsc_frequency_mhz::<H>().unwrap_or(FALLBACK_TSC_FREQUENCY_MHZ);
-                    warn!(
-                        "handle_cpuid: Failed to get TSC frequency by CPUID, default to \
-                         {frequency_mhz} MHz"
-                    );
-                    res.eax = frequency_mhz;
-                }
-                res
-            }
-            _ => cpuid!(regs_clone.rax, regs_clone.rcx),
-        };
-
-        trace!(
-            "VM exit: CPUID({:#x}, {:#x}): {:?}",
-            regs_clone.rax, regs_clone.rcx, res
-        );
+        const FALLBACK_TSC_FREQUENCY_MHZ: u32 = 3_000;
+        let regs = *self.regs();
+        let res = crate::cpuid::guest_cpuid(regs.rax as u32, regs.rcx as u32, || {
+            crate::host_tsc_frequency_mhz::<H>().unwrap_or(FALLBACK_TSC_FREQUENCY_MHZ)
+        });
 
         let regs = self.regs_mut();
         regs.rax = res.eax as _;
@@ -1926,11 +1540,11 @@ impl<H: X86HostOps> Debug for VmxVcpu<H> {
 
 impl<H: X86HostOps> VmxVcpu<H> {
     pub fn new_with_config(
-        vm_id: usize,
-        vcpu_id: usize,
+        _vm_id: usize,
+        _vcpu_id: usize,
         _config: X86VcpuCreateConfig,
     ) -> X86VcpuResult<Self> {
-        Self::new(vm_id, vcpu_id)
+        Self::new()
     }
 
     pub fn set_entry(&mut self, entry: X86GuestPhysAddr) -> X86VcpuResult {
@@ -2126,19 +1740,6 @@ impl<H: X86HostOps> VmxVcpu<H> {
                         self.advance_rip(exit_info.exit_instruction_length as _)?;
                         X86VmExit::Halt
                     }
-                    VmxExitReason::VIRTUALIZED_EOI => X86VmExit::InterruptEnd {
-                        vector: self.vlapic.handle_eoi(),
-                    },
-                    VmxExitReason::APIC_WRITE => {
-                        let offset = self.apic_access_exit_info()?.offset as usize;
-                        if offset == X86_LOCAL_APIC_EOI_OFFSET {
-                            let vector = self.vlapic.handle_eoi();
-                            X86VmExit::InterruptEnd { vector }
-                        } else {
-                            X86VmExit::Nothing
-                        }
-                    }
-                    VmxExitReason::APIC_ACCESS => self.handle_apic_access(&exit_info)?,
                     VmxExitReason::EPT_VIOLATION => {
                         let info = self.nested_page_fault_info()?;
                         let write = info.access_flags.contains(X86AccessFlags::WRITE);
@@ -2159,30 +1760,13 @@ impl<H: X86HostOps> VmxVcpu<H> {
                             }
                         }
                     }
-                    VmxExitReason::MSR_READ => {
-                        let msr = self.regs().rcx as u32;
-                        if (X2APIC_MSR_BASE..=X2APIC_MSR_END).contains(&msr) {
-                            self.handle_apic_msr_access(false, msr)?
-                        } else {
-                            // `reg` is unused here.
-                            X86VmExit::MsrRead {
-                                addr: X86MsrAddr::new(msr as _),
-                            }
-                        }
-                    }
-                    VmxExitReason::MSR_WRITE => {
-                        let msr = self.regs().rcx as u32;
-                        if (X2APIC_MSR_BASE..=X2APIC_MSR_END).contains(&msr) {
-                            self.handle_apic_msr_access(true, msr)?
-                        } else {
-                            let value = (self.regs().rax & 0xffff_ffff)
-                                | ((self.regs().rdx & 0xffff_ffff) << 32);
-                            X86VmExit::MsrWrite {
-                                addr: X86MsrAddr::new(msr as _),
-                                value,
-                            }
-                        }
-                    }
+                    VmxExitReason::MSR_READ => X86VmExit::MsrRead {
+                        addr: X86MsrAddr::new(self.regs().rcx as u32 as usize),
+                    },
+                    VmxExitReason::MSR_WRITE => X86VmExit::MsrWrite {
+                        addr: X86MsrAddr::new(self.regs().rcx as u32 as usize),
+                        value: self.read_edx_eax(),
+                    },
                     VmxExitReason::TRIPLE_FAULT => X86VmExit::SystemDown,
                     _ => {
                         warn!("VMX unsupported VM-Exit: {exit_info:#x?}");
@@ -2260,8 +1844,7 @@ impl<H: X86HostOps> VmxVcpu<H> {
         if vector != 0 {
             // warn!("interrupt queued in inject_interrupt: vector {:#x}", vector);
         } else {
-            warn!("interrupt queued in inject_interrupt: vector 0");
-            panic!()
+            return Err(X86VcpuError::InvalidInput);
         }
         self.queue_event(vector as u8, None);
         Ok(())
@@ -2273,8 +1856,7 @@ impl<H: X86HostOps> VmxVcpu<H> {
         level_triggered: bool,
     ) -> X86VcpuResult {
         if vector == 0 {
-            warn!("interrupt queued in inject_interrupt_with_trigger: vector 0");
-            panic!()
+            return Err(X86VcpuError::InvalidInput);
         }
         self.queue_event_with_trigger(vector as u8, None, level_triggered);
         Ok(())
@@ -2297,11 +1879,6 @@ impl<H: X86HostOps> VmxVcpu<H> {
         self.injecting_event.is_some()
             || self.reinjection_event.is_some()
             || !self.pending_events.is_empty()
-            || self.vlapic.has_pending_timer_interrupt()
-    }
-
-    pub fn handle_eoi(&mut self) -> Option<u8> {
-        self.vlapic.handle_eoi()
     }
 
     pub fn set_return_value(&mut self, val: usize) {
@@ -2446,15 +2023,5 @@ mod tests {
                 None
             );
         });
-    }
-
-    #[test]
-    fn explicit_irq_injection_does_not_enable_virtual_interrupt_delivery() {
-        use vmcs::controls::SecondaryControls;
-
-        let controls = supported_apic_virtualization_controls(|_| true);
-
-        assert!(controls.contains(SecondaryControls::VIRTUALIZE_APIC));
-        assert!(!controls.contains(SecondaryControls::VIRTUAL_INTERRUPT_DELIVERY));
     }
 }

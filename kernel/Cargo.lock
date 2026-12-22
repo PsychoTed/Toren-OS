@@ -3,12 +3,6 @@
 version = 4
 
 [[package]]
-name = "bit"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b645c5c09a7d4035949cfce1a915785aaad6f17800c35fda8a8c311c491f284"
-
-[[package]]
 name = "bit_field"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -152,7 +146,6 @@ dependencies = [
  "linked_list_allocator",
  "noto-sans-mono-bitmap",
  "x86_vcpu",
- "x86_vlapic",
 ]
 
 [[package]]
@@ -270,19 +263,6 @@ dependencies = [
  "tock-registers",
  "x86",
  "x86_64",
- "x86_vlapic",
-]
-
-[[package]]
-name = "x86_vlapic"
-version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2841d04b3c6b82298610b8c01bfc15ffdd2e4c1a6b79772a262cac49678878b6"
-dependencies = [
- "bit",
- "log",
- "paste",
- "tock-registers",
 ]
 
 [[package]]

@@ -14,7 +14,7 @@ on one virtual CPU, on Intel and AMD. A Linux guest needs these things that it d
 | Missing | Where | Today |
 |---|---|---|
 | Guest memory of many pages, with its own nested page tables | kernel | One page, one fixed mapping |
-| Timer and interrupts into the guest | kernel (`Host` in `runner.rs`) | Every vLAPIC timer and injection callback answers `Unsupported` |
+| Interrupts from devices into the guest | kernel | The guest has a local APIC and its own timer (`lapic.rs`); nothing outside the guest can interrupt it yet |
 | Guest runs as an ordinary thread next to everything else, on a machine with several CPUs | kernel | The test requires exactly one CPU online |
 | VM and virtual CPU as capabilities, exits handed to user mode | kernel, ABI | Only an in-kernel test may create a guest |
 | A virtual machine monitor: loads Linux, answers exits, virtual console and network card | user mode | Nothing |
@@ -35,7 +35,8 @@ Each step ends with something that runs in a test. K = needs the kernel, U = use
 1. **K: a 64-bit test guest in CI. Done.** The test guest starts in 64-bit mode with paging on, as Linux
    does, and CI runs it with QEMU's emulated AMD virtualization (`make test-virtual-guest-emulated`). The
    Intel side still needs a real machine.
-2. **K: guest memory, timer, interrupts, and a normal thread** on a machine with several CPUs.
+2. **K: guest memory, timer, interrupts, and a normal thread** on a machine with several CPUs. Done so far:
+   the local APIC with its timer (tested by a guest that sleeps until its timer wakes it).
 3. **K: VM and virtual CPU capabilities** (new ABI, its own ADR): create a VM with a memory object, run a
    virtual CPU until it exits, inject an interrupt. The kernel handles only what must be fast or privileged;
    other exits go to the VMM.
@@ -84,9 +85,11 @@ Tried on 2026-12-22 with QEMU's `microvm` machine, by taking devices away until 
   real-time clock.
 * **Then the VMM must say how fast the clock is** (`tsc_early_khz=` on the command line). Without it and
   without the PIT, Linux finds no clock and hangs.
+* **The hypervisor must be one that Linux knows**, or it turns the x2APIC off and crashes. Ours says KVM in
+  CPUID and offers none of KVM's features.
 * In at least two of four such runs Linux rejected the APIC timer after checking it
-  ("disabled due to verification failure") and went on without. QEMU's emulated clock may be the cause. To be
-  looked at with the TSC deadline timer, which needs no such check.
+  ("disabled due to verification failure") and went on without. QEMU's emulated clock may be the cause. Our APIC
+  offers only the TSC deadline mode, which needs no such check.
 
 ## The guest image
 

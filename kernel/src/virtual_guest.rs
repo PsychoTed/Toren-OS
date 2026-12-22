@@ -149,5 +149,6 @@ pub(crate) fn memory_selftest() -> bool {
     })
 }
 
+mod lapic;
 mod runner;
 pub(crate) use runner::run_selftest;

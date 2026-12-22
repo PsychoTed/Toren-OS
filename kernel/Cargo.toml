@@ -15,7 +15,7 @@ bench = false
 # On in every test build (`make test`), off in the release kernel and the ISO
 # (`make`): see docs/TESTING.md, "Two kernels".
 selftest = []
-hypervisor = ["dep:x86_vcpu", "dep:x86_vlapic"]
+hypervisor = ["dep:x86_vcpu"]
 
 [dependencies]
 linked_list_allocator = { version = "0.10", default-features = false }
@@ -29,7 +29,6 @@ chacha20 = { version = "=0.10.2", default-features = false, features = ["cipher"
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 x86_vcpu = { version = "=0.7.1", path = "third_party/x86_vcpu", optional = true, features = ["toren-test-probes"] }
 
-x86_vlapic = { version = "=0.5.4", optional = true }
 
 [profile.dev]
 panic = "abort"

@@ -30,7 +30,10 @@ reviewed by an external reviewer (Codex) and checked against the source in this 
   contains none of the hypervisor code. The feature is selected at build time; it is not a loadable
   module, so [ADR-0003](0003-microkernel.md) (no loadable modules in ring 0) is unaffected.
 - `x86_vcpu` **0.7.1** (Apache-2.0) is an optional dependency, enabled only by the feature, together
-  with `x86_vlapic` 0.5.4 (Apache-2.0), which `x86_vcpu` uses for the guest's local APIC.
+  with `x86_vlapic` 0.5.4 (Apache-2.0), which `x86_vcpu` uses for the guest's local APIC. *Amended
+  2026-12-22:* `x86_vlapic` is gone. It could stop the kernel on odd guest input (DOS-244). The guest's
+  APIC is ours, `kernel/src/virtual_guest/lapic.rs`: x2APIC only, with the TSC deadline timer only. The
+  vendored crate hands every APIC access to its caller, like any other MSR.
 - `x86_vcpu` is vendored in `kernel/third_party/x86_vcpu/`, pinned to the published crate (upstream
   commit `d64451917eb513f3737f7366637cd1e8504b0f84`, SHA-256 of the published archive recorded in
   `THIRD_PARTY_NOTICES.md`). The manifest is patched to build on stable Rust
