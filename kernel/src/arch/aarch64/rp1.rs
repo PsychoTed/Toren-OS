@@ -272,7 +272,7 @@ pub fn init() -> Result<(), &'static str> {
     }
 
     let place = |bar: u64, length: u64| (0..4).map(window).find_map(|(bus, base_limit, above)| outbound(bar, length, bus, base_limit, above));
-    let routed = match interrupts(&read, &write, base, u64::from(bar as u32), &place) {
+    let routed = match interrupts(&read, &write, base, bar, &place) {
         Ok(()) => true,
         Err(error) => {
             crate::println!("RP1: no interrupts, looking 100 times a second instead: {error}");
