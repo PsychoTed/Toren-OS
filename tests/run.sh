@@ -344,26 +344,51 @@ installed_sum() {
     local files="$1.files"
     rm -rf "$files" && mkdir "$files" && mcopy -s -m -i "$1@@1M" ::/ "$files" || return 1
     rm -f "$files/NvVars"
-    python3 -I tests/gpt_disk.py keep "$1" || return 1
+    python3 -I tests/gpt_disk.py keep "$1" 1 || return 1
     { cat "$1.kept"; (cd "$files" && find . -type f -print0 | sort -z | xargs -0 sha256sum); } | sha256sum
     rm -rf "$files"
 }
 
 # Whether the FAT images $1 and $2 hold the same files, except the boot settings and what OVMF
-# keeps there: a block that the installer leaves out shows what the disk held before (DOS-268).
+# keeps there, and any more of the files named $3: a block that the installer leaves out shows what the disk held before (DOS-268).
 same_files() {
     local dir="$1.files" ok=0
     rm -rf "$dir" && mkdir -p "$dir/a" "$dir/b" &&
         mcopy -s -m -i "$1" ::/ "$dir/a" && mcopy -s -m -i "$2" ::/ "$dir/b" &&
-        diff -r -x boot.conf -x NvVars "$dir/a" "$dir/b" >/dev/null && ok=1
+        diff -r -x boot.conf -x NvVars -x "${3:-boot.conf}" "$dir/a" "$dir/b" >/dev/null && ok=1
     rm -rf "$dir"
     [ "$ok" = 1 ]
 }
 
-# "Update Toren OS" (ADR-0058, step 1) on the disk an install case made and wrote /a.txt to.
-# Called by run_case_once; $1 is the disk, $2 the test's limine.conf. Says `pass` or what is wrong.
+# The first line of the start menu of the installed disk $1: which slot is the usual one, and what
+# the other one holds (user/boot-slots.rs).
+menu_of() {
+    mtype -i "$1@@1M" ::/boot/limine/limine.conf | sed -n 's/^# TOREN-SLOTS-1 //p'
+}
+
+# Whether the system in partition $2 of the installed disk $1 is the one the installer carries.
+new_system() {
+    local slot="$OUT/$name-slot.img" ok=0
+    python3 -I tests/gpt_disk.py extract "$1" "$2" "$slot" && fsck.fat -n "$slot" >/dev/null &&
+        same_files "$slot" build/system.img && ok=1
+    rm -f "$slot"
+    [ "$ok" = 1 ]
+}
+
+# Whether partition 1 of the installed disk $1 is the selector the installer carries; the menu is
+# `menu_of`'s.
+new_selector() {
+    local esp="$OUT/$name-selector.img" ok=0
+    python3 -I tests/gpt_disk.py extract "$1" 1 "$esp" && fsck.fat -n "$esp" >/dev/null &&
+        same_files "$esp" build/selector.img limine.conf && ok=1
+    rm -f "$esp"
+    [ "$ok" = 1 ]
+}
+
+# "Update Toren OS" (ADR-0058) on the disk an install case made and wrote /a.txt to. Called by
+# run_case_once; $1 is the disk, $2 the test's limine.conf for a slot. Says `pass` or what is wrong.
 update_check() {
-    local disk=$1 conf=$2 log="$OUT/$name-update.log" esp="$OUT/$name-updated-esp.img" before
+    local disk=$1 conf=$2 log="$OUT/$name-update.log" before
     if [[ "$name" = install-ahci ]]; then
         # A wrong code, and then a file system from a version this one does not know.
         before=$(installed_sum "$disk") || { echo "installed_sum"; return; }
@@ -380,30 +405,62 @@ update_check() {
         echo pass
         return
     fi
-    # `install-nvme`: an older system with settings of its own is replaced. `install-plain`: an
-    # update that was cut off is finished. Nothing outside the ESP may change in the update boot.
-    local state=esp-old
-    [[ "$name" = install-plain ]] && state=esp-cut
-    python3 -I tests/gpt_disk.py "$state" "$disk" && python3 -I tests/gpt_disk.py keep "$disk" ||
-        { echo "$state"; return; }
-    extra_boot update "$OUT/iso-release-update.iso" &&
-        grep -aqF 'installer: done. Toren OS is updated.' "$log" &&
-        grep -aqF 'At start: language sv, keyboard se.' "$log" || { echo "the update boot"; return; }
     if [[ "$name" = install-plain ]]; then
+        # The new version goes into the free slot, on trial. Nothing else on the disk changes but
+        # the menu, and the disk starts the version it had.
+        python3 -I tests/gpt_disk.py keep "$disk" 1,4 || { echo "keep"; return; }
+        extra_boot update "$OUT/iso-release-update.iso" &&
+            grep -aqF 'installer: done. The new version is on the disk.' "$log" &&
+            grep -aqF 'At start: language sv, keyboard se.' "$log" || { echo "the update boot"; return; }
+        python3 -I tests/gpt_disk.py kept "$disk" 1,4 ||
+            { echo "the update wrote outside the start partition and the free slot"; return; }
+        [[ $(menu_of "$disk") = "a trial" ]] && new_system "$disk" 4 || { echo "the new version in slot B"; return; }
+        # OVMF keeps its boot order in this file, and the start from the stick took the disk out of it.
+        mdel -i "$disk@@1M" ::/NvVars || { echo "NvVars"; return; }
+        extra_boot usual && grep -aqE '^TEST: tfs_disk phase=read pass' "$OUT/$name-usual.log" ||
+            { echo "the version the disk had did not start after the update"; return; }
+        [[ $(menu_of "$disk") = "a trial" ]] || { echo "the usual version changed the menu"; return; }
+        # Chosen in the menu, the new one starts as for a person, and takes over after a minute.
+        python3 -I tests/gpt_disk.py choose "$disk" || { echo "choose"; return; }
+        local works='the new version works and is the usual one from now on' trial="$OUT/$name-trial.log" qemu n
+        qemu-system-x86_64 -M "$machine" -cpu "$cpu" -m "$memory" -smp "$smp" "${devices[@]}" -no-reboot \
+            -display none -serial "file:$trial" "${fwflag[@]}" >/dev/null 2>&1 &
+        qemu=$!
+        for ((n = 0; n < TIMEOUT; n++)); do
+            grep -aqF "$works" "$trial" 2>/dev/null && break
+            sleep 1
+        done
+        kill "$qemu" 2>/dev/null
+        wait "$qemu" 2>/dev/null
+        grep -aqF "$works" "$trial" && grep -aqF 'started for a try' "$trial" &&
+            [[ $(menu_of "$disk") = "b previous" ]] || { echo "the new version did not become the usual one"; return; }
+        echo pass
+        return
+    fi
+    # A disk from before the slots gets them, and an older system with settings of its own is
+    # replaced. `install-virtio`: the same, cut off while the table was written, and finished here.
+    python3 -I tests/gpt_disk.py to-old "$disk" && before=$(python3 -I tests/gpt_disk.py tfs "$disk") ||
+        { echo "to-old"; return; }
+    if [[ "$name" = install-virtio ]]; then
+        python3 -I tests/gpt_disk.py cut "$disk" || { echo "cut"; return; }
+    fi
+    extra_boot update "$OUT/iso-release-update.iso" &&
+        grep -aqF 'installer: done. Toren OS is updated, and from now on' "$log" &&
+        grep -aqF 'At start: language sv, keyboard se.' "$log" || { echo "the update boot"; return; }
+    if [[ "$name" = install-virtio ]]; then
         grep -aqF 'An earlier update of this disk was cut off' "$log" || { echo "the cut-off update was not seen"; return; }
     fi
-    python3 -I tests/gpt_disk.py kept "$disk" || { echo "the update wrote outside the ESP"; return; }
-    python3 -I tests/gpt_disk.py extract "$disk" 1 "$esp" && fsck.fat -n "$esp" >/dev/null &&
-        same_files "$esp" build/esp.img &&
-        ! mdir -b -i "$esp" ::/boot | grep -q old.txt || { echo "the updated ESP"; return; }
+    python3 -I tests/gpt_disk.py installed "$disk" converted || { echo "the converted table"; return; }
+    [[ $(python3 -I tests/gpt_disk.py tfs "$disk") = "$before" ]] ||
+        { echo "the conversion changed the Toren partition or its entry"; return; }
+    [[ $(menu_of "$disk") = "b none" ]] && new_system "$disk" 4 && new_selector "$disk" || { echo "the new system in slot B, or the start partition"; return; }
     if [[ "$name" = install-nvme ]]; then
-        mtype -i "$esp" ::/toren/boot.conf | grep -qx 'time = "off"' || { echo "a boot setting was lost"; return; }
+        mtype -i "$disk@@1M" ::/toren/boot.conf | grep -qx 'time = "off"' || { echo "a boot setting was lost"; return; }
     fi
-    mcopy -o -i "$disk@@1M" "$conf" ::/boot/limine/limine.conf && extra_boot updated &&
+    mcopy -o -i "$disk@@147M" "$conf" ::/boot/limine/limine.conf && extra_boot updated &&
         grep -aqE '^TEST: tfs_disk phase=read pass' "$OUT/$name-updated.log" &&
         grep -aqF 'Boot settings (toren/boot.conf): lang=sv keymap=se' "$OUT/$name-updated.log" ||
         { echo "the updated disk lost the file or its settings, or did not start"; return; }
-    rm -f "$esp"
     echo pass
 }
 
@@ -720,9 +777,9 @@ run_case_once() {
             truncate -s 2G "$inst_disk" || return 1
             if [[ "$name" = install-plain ]]; then
                 # Left over from an earlier encrypted install: the magic of TFS key area A
-                # (block 1 of the Toren partition at 257 MiB) with no partition table. The
+                # (block 1 of the Toren partition at 577 MiB) with no partition table. The
                 # unencrypted format must clear it, or the new pool reads as encrypted.
-                printf 'TFS-KEYS' | dd of="$inst_disk" bs=1 seek=$((257 * 1024 * 1024 + 4096)) conv=notrunc status=none || return 1
+                printf 'TFS-KEYS' | dd of="$inst_disk" bs=1 seek=$((577 * 1024 * 1024 + 4096)) conv=notrunc status=none || return 1
             fi
             devices=(-device pcie-root-port,id=virtio-port
                 -drive "if=none,id=inst-disk,format=raw,file=$inst_disk"
@@ -1236,8 +1293,9 @@ sys.exit(0 if ok else 1)
         # the first boot writes /a.txt into the installed pool, the second
         # reads it back. The pool is encrypted: each boot finds it locked and
         # unlocks it with the password the install case chose (`install-plain`:
-        # not encrypted, mounted at once, no recovery key shown). Only the ESP's limine.conf is changed for the test
-        # (`test=tfs_disk` on the boot line), after the ESP was checked.
+        # not encrypted, mounted at once, no recovery key shown). The selector starts slot A
+        # ($esp). Only that slot's limine.conf is changed for the test (`test=tfs_disk` on the
+        # boot line), after the partitions were checked.
         local disk="$OUT/$name-disk.raw" esp="$OUT/$name-esp.img" conf="$OUT/$name-limine.conf"
         local boots_ok=1 n boot_rc=none
         local enc_ok=1
@@ -1258,23 +1316,27 @@ sys.exit(0 if ok else 1)
             ! grep -aqF 'After the code you choose: encrypted' "$OUT/$name.log" ||
             ! grep -aqE '^TEST: install questions pass' "$OUT/$name.log" ||
             ! python3 -I tests/gpt_disk.py installed "$disk" ||
-            ! dd if="$disk" of="$esp" bs=1M skip=1 count=256 status=none ||
+            ! python3 -I tests/gpt_disk.py extract "$disk" 1 "$esp" ||
             ! fsck.fat -n "$esp" >/dev/null ||
-            ! mtype -i "$esp" ::/boot/limine/limine.conf | grep -qx '/Toren OS' ||
-            ! mtype -i "$esp" ::/boot/limine/limine.conf | grep -qx '    module_path: boot():/toren/boot.conf' ||
+            [[ $(menu_of "$disk") != "a none" ]] ||
+            ! same_files "$esp" build/selector.img limine.conf ||
             ! mtype -i "$esp" ::/toren/boot.conf | grep -qx 'lang = "sv"' ||
             ! mtype -i "$esp" ::/toren/boot.conf | grep -qx 'keymap = "se"' ||
             ! mdir -i "$esp" ::/toren/boot.conf | grep -qE ' 512 .* boot\.conf$' ||
+            ! python3 -I tests/gpt_disk.py extract "$disk" 3 "$esp" ||
+            ! fsck.fat -n "$esp" >/dev/null ||
+            ! mtype -i "$esp" ::/boot/limine/limine.conf | grep -qx '/Toren OS' ||
+            ! mtype -i "$esp" ::/boot/limine/limine.conf | grep -qx '    module_path: boot(1):/toren/boot.conf' ||
             mtype -i "$esp" ::/boot/limine/limine.conf | grep -q '^/Install' ||
-            ! same_files "$esp" build/esp.img; then
+            ! same_files "$esp" build/system.img; then
             boots_ok=0
         fi
         if [[ "$boots_ok" = 1 ]]; then
-            printf 'timeout: 0\n\n/Toren OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    cmdline: test=tfs_disk\n    module_path: boot():/toren/boot.conf\n' > "$conf"
+            printf 'timeout: 0\n\n/Toren OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    cmdline: test=tfs_disk\n    module_path: boot(1):/toren/boot.conf\n' > "$conf"
             for m in $(mdir -b -i "$esp" ::/boot/user); do
                 printf '    module_path: boot():/boot/user/%s\n' "${m##*/}" >> "$conf"
             done
-            mcopy -o -i "$disk@@1M" "$conf" ::/boot/limine/limine.conf || boots_ok=0
+            mcopy -o -i "$disk@@65M" "$conf" ::/boot/limine/limine.conf || boots_ok=0
         fi
         for n in 1 2; do
             [[ "$boots_ok" = 1 ]] || break
@@ -1296,7 +1358,7 @@ sys.exit(0 if ok else 1)
             ! grep -aqF 'Boot settings (toren/boot.conf): lang=sv keymap=se' "$OUT/$name-disk1.log" ||
             ! grep -aqF "$opened" "$OUT/$name-disk2.log" ||
             ! grep -aqE '^TEST: tfs_disk phase=read pass' "$OUT/$name-disk2.log" ||
-            { [[ "$name" != install-plain ]] && tail -c +$((257 * 1024 * 1024 + 1)) "$disk" | grep -aqF 'persisted across reboot'; } ||
+            { [[ "$name" != install-plain ]] && tail -c +$((577 * 1024 * 1024 + 1)) "$disk" | grep -aqF 'persisted across reboot'; } ||
             grep -aqF 'formatting' "$OUT/$name-disk1.log" "$OUT/$name-disk2.log"; then
             verdict="FAIL (installed disk: table, ESP, or booting from it alone; exit code of QEMU in the last such boot: $boot_rc)"
         fi
@@ -1305,7 +1367,7 @@ sys.exit(0 if ok else 1)
             sed 's/test=tfs_disk/test=driver_vm/' "$conf" > "$conf.driver-vm"
             local listed
             listed=$(mtype -i "$esp" ::/boot/limine/limine.conf | grep -cE '/(vm-host|driver-vm-linux|driver-vm-ramdisk)$')
-            mcopy -o -i "$disk@@1M" "$conf.driver-vm" ::/boot/limine/limine.conf
+            mcopy -o -i "$disk@@65M" "$conf.driver-vm" ::/boot/limine/limine.conf
             timeout "$TIMEOUT" qemu-system-x86_64 -M "$machine" -cpu "$cpu,+svm,+npt" -m "$memory" -smp "$smp" \
                 "${devices[@]}" -no-reboot -display none -serial "file:$OUT/$name-driver-vm.log" \
                 -device isa-debug-exit,iobase=0xf4,iosize=0x04 "${fwflag[@]}" >/dev/null 2>&1
@@ -1334,7 +1396,7 @@ sys.exit(0 if ok else 1)
         if [[ "$verdict" = OK && "$name" != install-plain ]] && ! tfs_recovery_check "$name" "$disk"; then
             verdict="FAIL (tfs-recovery could not read the installed disk from the host)"
         fi
-        if [[ "$verdict" = OK && "$name" != install-virtio ]]; then
+        if [[ "$verdict" = OK ]]; then
             local update
             update=$(update_check "$disk" "$conf")
             [ "$update" = pass ] || verdict="FAIL (update: $update)"
@@ -1348,7 +1410,7 @@ sys.exit(0 if ok else 1)
     fi
     if [[ "$name" = update-refused && "$verdict" = OK ]]; then
         if ! grep -aqF 'there is no complete Toren OS installation on this disk' "$OUT/$name.log" ||
-            ! grep -aqF 'partition table: locked' "$OUT/$name.log" ||
+            ! grep -aqF 'partition table: writable (update boot' "$OUT/$name.log" ||
             ! sha256sum --status -c "$OUT/$name-disk.sha256"; then
             verdict="FAIL (an update of a disk without Toren was not refused, or changed it)"
         fi
@@ -1742,7 +1804,7 @@ fi
 # The install cases go on with an update (`update_check`), which boots ISOs of its own.
 {
     awk '{print $5, $6}' <<< "$selected"
-    grep -qE '^install-(nvme|plain) ' <<< "$selected" && echo "update release"
+    grep -qE '^install-(nvme|plain|virtio) ' <<< "$selected" && echo "update release"
     grep -q '^install-ahci ' <<< "$selected" && printf '%s release\n' update_cancel update_refused
 } | sort -u | while read -r v k; do make_iso "$v" "$k"; done
 
@@ -1790,7 +1852,7 @@ run_case() {
     echo "$n|$verdict|$secs|retried: QEMU crashed, code $rc/$first_boot" > "$OUT/$name.result"
 }
 
-export -f run_case_once run_case tfs_recovery_check extra_boot installed_sum same_files update_check
+export -f run_case_once run_case tfs_recovery_check extra_boot installed_sum same_files update_check menu_of new_system new_selector
 export ISO_ROOT TFS_RECOVERY LINUX_PROGRAMS LINUX_DISK LINUX_SHELL LINUX_WINE LINUX_WINDOWS LINUX_GTK OUT TIMEOUT OVMF KERNEL KERNEL_SELFTEST SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
 # Keep the timer and 20-vCPU parking cases away from the parallel batch.
 # DOS-192: the parking case has aborted in QEMU's host RAM code under load.

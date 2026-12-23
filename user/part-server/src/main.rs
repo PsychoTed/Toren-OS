@@ -11,13 +11,16 @@
 //! The kernel starts it after the driver serves (`kernel/src/fs.rs`), with:
 //! * `disk`: SEND and GRANT on the driver's endpoint (to pass windows on);
 //! * `block`: RECEIVE, the Toren partition for `tfs-server` (or the whole disk for the
-//!   installer, in install mode, or the two partitions of an installed disk, in update mode);
+//!   installer, in install mode, or the partitions of an installed disk, in update mode);
 //! * `block-ro`: RECEIVE, the other partitions, read-only, for `fsread` (only in
 //!   `serve` mode);
 //! * `block-fat`: RECEIVE, one FAT or exFAT partition at a time, read and write (never the EFI
-//!   system partition, Toren's, NTFS or ext; only in `serve` mode).
+//!   system partition, Toren's, NTFS or ext; only in `serve` mode);
+//! * `boot`: RECEIVE and SEND, the notification with which the kernel says that the shell or
+//!   desktop has run for a while (`serve::BOOT_WORKS`; only in `serve` mode, with `boot=`).
 //!
-//! Its argument is `serve` or, only in the "Install Toren OS" boot, `install`, or, only in the
+//! Its argument is `serve`, followed by ` boot=<GUID>` when the kernel was read from a GPT
+//! partition (32 hexadecimal digits, in the order of the table's bytes), or, only in the "Install Toren OS" boot, `install`, or, only in the
 //! "Update Toren OS" boot, `update`.
 //! Console lines carry the driver's name (`virtio-blk:`, `ahci:`, `nvme:`), as when the
 //! partition layer ran inside the driver.
@@ -43,6 +46,11 @@ mod disk_protocol;
 #[allow(dead_code)] // the listing helpers are for tfs-client
 mod gpt;
 
+#[cfg(any(test, target_os = "none"))]
+#[path = "../../boot-slots.rs"]
+#[allow(dead_code)] // shared with the installer
+mod boot_slots;
+
 #[cfg(target_os = "none")]
 #[path = "../../block-serve.rs"]
 mod serve;
@@ -55,13 +63,13 @@ mod target {
         WINDOW_PAGES, WRITE,
     };
     use crate::protocol::ERR_IO;
-    use crate::serve::Mode;
+    use crate::serve::{Boot, Mode};
     use core::fmt::{self, Write};
     use libtoren::startup::Startup;
     use libtoren::wire::{HEADER_SIZE, u32_at, u64_at};
     use libtoren::{
-        Deadline, Endpoint, Error, Handle, Message, OwnedHandle, clock_get, debug_write, flags,
-        mem_create, rights,
+        Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, clock_get,
+        debug_write, flags, mem_create, rights,
     };
 
     libtoren::entry!(run);
@@ -74,7 +82,11 @@ mod target {
     const REQUEST_TIMEOUT_NS: u64 = 20_000_000_000;
 
     fn run(start: Startup<'_>) -> u32 {
-        let mode = match start.args() {
+        let (word, partition) = match start.args().split_once(" boot=") {
+            Some((word, guid)) => (word, parse_guid(guid)),
+            None => (start.args(), None),
+        };
+        let mode = match word {
             "serve" => Mode::Serve,
             "install" => Mode::Install,
             "update" => Mode::Update,
@@ -92,6 +104,12 @@ mod target {
         };
         let foreign = start.capability("block-ro").map(Endpoint);
         let fat = start.capability("block-fat").map(Endpoint);
+        let boot = partition
+            .zip(start.capability("boot"))
+            .map(|(partition, works)| Boot {
+                partition,
+                works: Notification(works),
+            });
         let mut device = match Remote::open(Endpoint(disk)) {
             Ok(device) => device,
             Err(error) => {
@@ -106,16 +124,33 @@ mod target {
             f if f & FLAG_READ_ONLY != 0 => "read-only disk",
             f if f & FLAG_TABLE_WRITES == 0 => "locked, written only from the install boot",
             _ if mode == Mode::Install => "writable (install boot)",
+            _ if mode == Mode::Update => "writable (update boot, to convert an older layout)",
             _ => "writable (virtual test disk)",
         };
         report(format_args!("{name}: partition table: {table}\n"));
-        match crate::serve::serve(&mut device, Endpoint(block), foreign, fat, name, mode) {
+        match crate::serve::serve(&mut device, Endpoint(block), foreign, fat, name, mode, boot) {
             Ok(()) => 0,
             Err(error) => {
                 report(format_args!("{name}: FAIL {error}\n"));
                 1
             }
         }
+    }
+
+    /// 32 hexadecimal digits. An all-zero GUID (no partition) gives `None` too.
+    fn parse_guid(text: &str) -> Option<[u8; 16]> {
+        let mut guid = [0u8; 16];
+        let (pairs, []) = text.as_bytes().as_chunks::<2>() else {
+            return None;
+        };
+        if pairs.len() != guid.len() {
+            return None;
+        }
+        for (byte, pair) in guid.iter_mut().zip(pairs) {
+            let digit = |c: u8| char::from(c).to_digit(16);
+            *byte = (digit(pair[0])? * 16 + digit(pair[1])?) as u8;
+        }
+        (guid != [0; 16]).then_some(guid)
     }
 
     /// The driver's disk, through its raw disk service.

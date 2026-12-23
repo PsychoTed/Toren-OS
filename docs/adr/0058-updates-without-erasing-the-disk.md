@@ -169,6 +169,19 @@ updates close the way through the network and through a forged file. The way thr
    older version. That is weaker than sections 1 and 2, but it is small, and it ends reinstallation at once.
    *Built 2026-12-23:* [INSTALLER.md](../INSTALLER.md), "Update from the stick".
 2. **Two slots:** the new layout in the installer, the conversion, trial start and the previous version in the menu.
+   *Built 2026-12-23:* [INSTALLER.md](../INSTALLER.md), "Two system slots" and "Update from the stick". Differences from the text above:
+   - The Toren partition keeps number 2 in the table, so the slots are 3 and 4 (`boot(3)`, `boot(4)`).
+   - A new version counts as working when the disk is mounted and the shell, or in a desktop boot also the desktop, has run for 60
+     seconds. That the settings service answers is not a condition: the shell and the desktop start without it.
+   - With two versions on the disk both menus wait, the selector 3 seconds. With one, the selector does not wait.
+   - The conversion replaces the old version, since it lies where the slots go. The first update after it is the first with a way back.
+   - *Firmware for many network cards* (John, 2026-12-23: about 400 MB of drivers and firmware so that Wi-Fi and wired cards
+     work from the start is acceptable; all Wi-Fi firmware is 195 MiB, [DRIVER_VM.md](../DRIVER_VM.md)). It does not go into the slots:
+     two copies would take 800 MB, and a converted disk has 62 MiB free in a slot. Proposed: one signed package on the Toren
+     partition, written by `install` and `update` from the stick, which carries all of it, and later updated on its own. It is read after the disk
+     is unlocked, as the saved Wi-Fi networks are. What stays in the slot is the driver VM. The slot layout does not have to change for this, on new
+     or converted disks. Two things follow: `update` must then be able to write to the Toren partition, which it cannot today (the user would
+     type the password), and a stick grows by the same 400 MB. Not built, and not decided.
 3. **Signed update files, installed from the running Toren.** Nothing may write a slot from the running system before the signatures are checked.
 4. **The network.**
 5. **Verified boot, and return after failed starts without a key press** (0.8).
@@ -206,7 +219,7 @@ tried: real firmware, U-Boot, BIOS, loss of power.
 
 - 576 MiB of a new disk goes to the system partitions instead of 256.
 - A converted disk keeps small slots. An image over about 109 MiB would not fit there, and the updater says so.
-- Two menus follow each other at the start. One of them gets no waiting time.
+- Two menus follow each other at the start. The first one waits only when there is a choice.
 - One key press at the first start of a new version, until step 5.
 - A change to TFS takes two releases to reach all disks.
 - If both private keys are lost, installed systems can only be updated from a stick. If both are stolen, the thief can sign updates.

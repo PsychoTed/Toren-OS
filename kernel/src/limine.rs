@@ -199,6 +199,21 @@ pub struct File {
     size: u64,
     path: *const c_char,
     string: *const c_char,
+    media_type: u32,
+    _unused: u32,
+    _tftp: [u32; 2],
+    partition_index: u32,
+    mbr_disk_id: u32,
+    gpt_disk_uuid: [u8; 16],
+    /// The GUID of the GPT partition the file was read from, in the table's byte order; zero
+    /// without one.
+    gpt_part_uuid: [u8; 16],
+}
+
+#[repr(C)]
+pub struct ExecutableFileResponse {
+    pub revision: u64,
+    file: *const File,
 }
 
 impl ModuleResponse {
@@ -333,6 +348,12 @@ pub static HHDM: Request<HhdmResponse> =
 pub static EXECUTABLE_ADDRESS: Request<ExecutableAddressResponse> =
     Request::new([0x71ba76863cc55f63, 0xb2644a48c516a487], 0);
 
+/// The kernel's own file: which partition the running system was started from (ADR-0058).
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+pub static EXECUTABLE_FILE: Request<ExecutableFileResponse> =
+    Request::new([0xad97e90e83f1ed67, 0x31eb5d1c5ff23b69], 0);
+
 #[used]
 #[unsafe(link_section = ".limine_requests")]
 pub static RSDP: Request<RsdpResponse> = Request::new([0xc5e77b6b397e7b43, 0x27637845accdcf3c], 0);
@@ -404,6 +425,7 @@ struct Kept {
     modules: alloc::vec::Vec<Module>,
     firmware: Option<Firmware>,
     smbios: Option<(u64, u64)>,
+    partition: Option<[u8; 16]>,
 }
 
 /// A boot module: a file Limine loaded next to the kernel. Its bytes stay
@@ -467,6 +489,13 @@ pub fn keep_and_release() -> &'static [MemmapEntry] {
             _ => Firmware::Other,
         }),
         smbios: SMBIOS.response().map(|r| (r.entry_32, r.entry_64)),
+        partition: EXECUTABLE_FILE
+            .response()
+            // SAFETY: Limine's pointer to a complete `limine_file` in its own memory, which is
+            // not reclaimed yet.
+            .and_then(|r| unsafe { r.file.as_ref() })
+            .map(|f| f.gpt_part_uuid)
+            .filter(|guid| *guid != [0; 16]),
     });
     KEPT.store(alloc::boxed::Box::leak(k), Ordering::Release);
     RECLAIMED.store(true, Ordering::Release);
@@ -504,6 +533,11 @@ pub fn firmware() -> Option<Firmware> {
 #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
 pub fn smbios() -> Option<(u64, u64)> {
     kept()?.smbios
+}
+
+/// The GUID of the GPT partition the kernel was read from, in the table's byte order.
+pub fn boot_partition() -> Option<[u8; 16]> {
+    kept()?.partition
 }
 
 /// The boot modules (empty before the bootloader memory is reclaimed).

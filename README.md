@@ -119,7 +119,7 @@ It never writes to the computer's own disks, takes a few minutes, and saves a lo
 ||`mv <from> <to>`|renames or moves a file, replacing the target (only in the desktop's terminal window so far)|
 ||`lsblk`, `disks`|the disk and its partitions|
 ||`install \[code]`|installs Toren OS on the disk (only in the "Install Toren OS" boot; lists the disk first, erasing needs the code it shows)|
-||`update \[code]`|replaces the installed Toren OS with the one on the USB stick and keeps the files (only in the "Update Toren OS" boot; shows the disk and a code first)|
+||`update \[code]`|writes the Toren OS on the USB stick to an installed disk, beside the version it has, and keeps the files (only in the "Update Toren OS" boot; shows the disk and a code first)|
 ||`hwinfo`|one-screen hardware report ([docs/HARDWARE.md](docs/HARDWARE.md))|
 |`ver`|`uname \[-a]`|version, bootloader, screen|
 |`mem`|`free \[-v]`|memory map from the bootloader|

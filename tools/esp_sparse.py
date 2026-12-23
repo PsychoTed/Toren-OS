@@ -1,19 +1,26 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT OR Apache-2.0
-"""Pack a FAT32 ESP image (`make esp-image`) into the installer's sparse format
+"""Pack a FAT32 image (`make esp-image`) into the installer's sparse format
 (user/installer/src/image.rs): the zero blocks are left out, and the installer
 writes zeros for them up to the end of the last cluster in use. Only the free
-clusters after that keep what the disk held before (DOS-268). The header
-also records where the bytes of `toren/boot.conf` lie in the image, so the
-installer can write the user's language and keyboard layout there in place.
+clusters after that keep what the disk held before (DOS-268).
 
-Usage: esp_sparse.py <image> <output>
+With `--selector` the image is the EFI system partition of an installed disk
+(ADR-0058): a locator is first written into its reserved sector 16, saying in
+which sectors the start menu and `toren/boot.conf` lie (user/boot-slots.rs), so
+both can be replaced in place without a FAT writer.
+
+Usage: esp_sparse.py [--selector] <image> <output>
 """
 import struct
 import sys
 
 BLOCK = 4096
-MAGIC = b"TOREN-ESP-SPARS2"
+SECTOR = 512
+MAGIC = b"TOREN-ESP-SPARS3"
+LOCATOR = b"TOREN-SELECTOR-1"
+LOCATOR_AT = 16 * SECTOR
+MENU = ("BOOT", "LIMINE", "LIMINE.CONF")
 BOOT_CONF = ("TOREN", "BOOT.CONF")
 
 
@@ -71,13 +78,30 @@ def find_file(data, path):
             sys.exit(f"esp_sparse: {name} is not a directory")
 
 
-def main(src, dst):
+def add_locator(data):
+    """The image with the places of the two files in its locator sector."""
+    places = []
+    for path in (MENU, BOOT_CONF):
+        at, size = find_file(data, path)
+        if size != SECTOR or at % SECTOR:
+            sys.exit(f"esp_sparse: {'/'.join(path)} must be exactly one sector")
+        places.append(at // SECTOR)
+    reserved = struct.unpack_from("<H", data, 14)[0] * struct.unpack_from("<H", data, 11)[0]
+    if reserved < LOCATOR_AT + SECTOR or any(data[LOCATOR_AT:LOCATOR_AT + SECTOR]):
+        sys.exit("esp_sparse: no free reserved sector for the locator")
+    sector = (LOCATOR + struct.pack("<II", *places)).ljust(SECTOR, b"\0")
+    return data[:LOCATOR_AT] + sector + data[LOCATOR_AT + SECTOR:]
+
+
+def main(src, dst, selector=False):
     data = open(src, "rb").read()
     if len(data) % BLOCK:
         sys.exit("esp_sparse: image size is not a multiple of 4 KiB")
     boot = data[:512]
     if boot[510:512] != b"\x55\xaa" or boot[82:90] != b"FAT32   ":
         sys.exit("esp_sparse: not a FAT32 image")
+    if selector:
+        data = add_locator(data)
     bps = struct.unpack_from("<H", boot, 11)[0]
     reserved = struct.unpack_from("<H", boot, 14)[0]
     fats = boot[16]
@@ -99,19 +123,20 @@ def main(src, dst):
                 extents[-1][1] += 1
             else:
                 extents.append([b, 1])
-    conf_at, conf_len = find_file(data, BOOT_CONF)
     with open(dst, "wb") as out:
-        out.write(MAGIC + struct.pack("<QIIQII", blocks, zero_blocks, len(extents), conf_at, conf_len, 0))
+        out.write(MAGIC + struct.pack("<QII", blocks, zero_blocks, len(extents)))
         for first, count in extents:
             out.write(struct.pack("<II", first, count))
         for first, count in extents:
             out.write(data[first * BLOCK:(first + count) * BLOCK])
     used = sum(c for _, c in extents)
     print(f"esp_sparse: {blocks} blocks, {used} with data in {len(extents)} extent(s), "
-          f"zero region {zero_blocks} blocks, boot.conf at byte {conf_at} ({conf_len} bytes)")
+          f"zero region {zero_blocks} blocks")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
+    args = sys.argv[1:]
+    selector = args[:1] == ["--selector"]
+    if len(args) - selector != 2:
         sys.exit(__doc__)
-    main(sys.argv[1], sys.argv[2])
+    main(*args[selector:], selector)

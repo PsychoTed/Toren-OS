@@ -63,14 +63,26 @@ pub const DESCRIBE: u32 = 6;
 /// disk size the user confirmed. Overwrites the partition table with zeros and flushes. Only
 /// after it may `OPEN` (with a `PART_*` payload) serve one of the mode A layout's partitions.
 pub const ERASE: u32 = 7;
-/// Install mode only, after `ERASE`: write the new GPT with the EFI system partition and the
-/// Toren partition, flush, and check that it reads back. Empty payload and reply.
+/// Install mode, after `ERASE`: write the new GPT with the EFI system partition, the Toren
+/// partition and the two system slots, flush, and check that it reads back. Update mode, only
+/// with `UPDATE_CONVERT`: convert the old layout's table to one with two slots, without changing
+/// the Toren partition's entry. Empty payload and reply.
 pub const TABLE: u32 = 8;
+/// Serve mode, after `OPEN`: the client has mounted the file system on the partition (an encrypted
+/// one is unlocked). One of the two signs that a new version of the system works (ADR-0058; the
+/// other comes from the kernel). Empty payload and reply; allowed at any time and more than once.
+pub const MOUNTED: u32 = 9;
 /// `OPEN` payload in install mode: which new partition to serve. Another `OPEN` replaces it.
-/// Also in update mode (`part-server`'s `update` argument, ADR-0058), on a disk with exactly the
-/// installer's layout: the EFI system partition, or the Toren partition read-only.
+/// Also in update mode (`part-server`'s `update` argument, ADR-0058), on a disk with exactly one
+/// of the installer's layouts: the EFI system partition, the Toren partition read-only, and the
+/// two system slots, of which the one that the start menu starts is read-only (`UPDATE_SLOTS`).
 pub const PART_ESP: u32 = 1;
 pub const PART_TOREN: u32 = 2;
+pub const PART_SLOT_A: u32 = 3;
+pub const PART_SLOT_B: u32 = 4;
+/// Update mode, on a disk that still has the old layout: its whole system partition, read-only.
+/// `PART_ESP` and the slots are parts of the same space.
+pub const PART_OLD_ESP: u32 = 5;
 /// Reply to a successful request.
 pub const OK: u32 = 0;
 /// Reply only: `u32` error code (`ERR_*`).
@@ -102,7 +114,8 @@ pub const ERR_DENIED: u32 = 7;
 
 /// `DESCRIBE` reply header: `u64` sectors, `u32` sector size, `u8` table (`TABLE_*`), `u8` table
 /// status (`../gpt.rs` status bits), `u16` served partition number (0: none), `u8` 1 when it is
-/// served read-only, `u8` 1 after a device error, `u16` 0, `u32` partitions in all, `u32`
+/// served read-only, `u8` 1 after a device error, `u8` `UPDATE_*`, `u8` 0, `u32` partitions in
+/// all, `u32`
 /// records in this reply, model (40 bytes), driver name (12 bytes), a reason when the table is
 /// damaged (48 bytes); text is ASCII, zero-padded.
 pub const DESCRIBE_HEADER: usize = 128;
@@ -113,11 +126,22 @@ pub const D_STATUS: usize = 13;
 pub const D_SERVED: usize = 14;
 pub const D_READ_ONLY: usize = 16;
 pub const D_FAILED: usize = 17;
+pub const D_UPDATE: usize = 18;
 pub const D_TOTAL: usize = 20;
 pub const D_COUNT: usize = 24;
 pub const D_MODEL: usize = 28;
 pub const D_DRIVER: usize = 68;
 pub const D_REASON: usize = 80;
+/// Not in update mode, or not a disk with a layout of the installer's and an intact table:
+/// nothing is served in update mode.
+pub const UPDATE_NONE: u8 = 0;
+/// One system partition (the layout before ADR-0058's step 2), or an unfinished conversion of it.
+pub const UPDATE_CONVERT: u8 = 1;
+/// Two system slots and a readable start menu: the usual slot is served read-only.
+pub const UPDATE_SLOTS: u8 = 2;
+/// Two system slots, but the start menu cannot be read, or an update of the whole system was cut
+/// off: every system partition may be written.
+pub const UPDATE_REPAIR: u8 = 3;
 pub const TABLE_NONE: u8 = 0;
 pub const TABLE_GPT: u8 = 1;
 pub const TABLE_MBR: u8 = 2;

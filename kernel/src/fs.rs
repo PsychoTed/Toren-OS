@@ -18,6 +18,7 @@
 
 use crate::arch::pci::DiskBus;
 use crate::cap::{Endpoint, Object, Table, flags, rights};
+use crate::ipc::Notification;
 use crate::mm::tryarc::TryArc;
 use crate::process::{ExitStatus, Process};
 use crate::programs::{Grant, StartError, Target};
@@ -100,13 +101,15 @@ const INSTALL_WAIT_MS: u64 = 60 * 60 * 1000;
 /// Booted from the "Install Toren OS" entry (`install` on the command line,
 /// read before the bootloader's memory is reclaimed), or from "Update Toren OS"
 /// (`update`, which sets [`UPDATE_BOOT`] too). Only then does `installer` get
-/// the partition server's endpoint, and only without `UPDATE_BOOT` does the
-/// disk driver run in install mode. In any other boot no process can write
-/// outside the Toren partition.
+/// the partition server's endpoint and the disk driver run in install mode.
+/// In any other boot no process can write outside the Toren partition (and
+/// FAT data partitions, [`FAT_CAP`]), except that the partition server itself
+/// changes the start menu's one sector when a new version has worked
+/// ([`system_works`]).
 static INSTALL_BOOT: AtomicBool = AtomicBool::new(false);
-/// The installer's boot is an update (ADR-0058 step 1): the driver keeps the
-/// partition table locked, and the partition server lets the installer write
-/// only the EFI system partition of a disk the installer made.
+/// The installer's boot is an update (ADR-0058): the partition server lets the
+/// installer write only the system partitions of a disk the installer made, and
+/// changes the partition table only to convert the old layout.
 static UPDATE_BOOT: AtomicBool = AtomicBool::new(false);
 /// The partition server's endpoint in the installer's boot, kept for `installer`.
 static INSTALL_DISK: Mutex<Option<TryArc<Endpoint>>> = Mutex::new(None);
@@ -116,6 +119,22 @@ struct ForeignDisk {
     endpoint: TryArc<Endpoint>,
     holder: &'static Table,
     send: u32,
+}
+
+/// The partition server's notification for [`system_works`], in its startup block.
+const BOOT_CAP: &str = "boot";
+/// The bit that says so (`BOOT_WORKS` in user/block-serve.rs).
+const BOOT_WORKS: u64 = 1 << 8;
+/// That notification, until it has been raised.
+static WORKS: Mutex<Option<TryArc<Notification>>> = Mutex::new(None);
+
+/// The shell or desktop has run for a while (`user_shell`): tell the partition
+/// server. If this is a new version on trial, and its disk is mounted, the
+/// server makes it the one the start menu starts (ADR-0058, step 2).
+pub fn system_works() {
+    if let Some(works) = WORKS.lock().take() {
+        works.raise(BOOT_WORKS);
+    }
 }
 
 static FOREIGN: Mutex<Option<ForeignDisk>> = Mutex::new(None);
@@ -200,7 +219,22 @@ fn start_partition_server(disk: &TryArc<Endpoint>, disk_holder: Table) -> Option
         (Some((ro, _, _)), Some((fat, _, _))) => {
             let ro = Grant { name: FOREIGN_CAP, object: Object::Endpoint(ro.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
             let fat = Grant { name: FAT_CAP, object: Object::Endpoint(fat.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
-            crate::programs::start_module(server, partition_mode(), &[to_disk, serve, ro, fat])
+            // Started from a GPT partition: perhaps a new version on trial.
+            match (crate::limine::boot_partition(), Notification::create()) {
+                (Some(guid), Some(works)) => {
+                    let boot = Grant {
+                        name: BOOT_CAP,
+                        object: Object::Notification(works.clone()),
+                        rights: rights::SEND | rights::RECEIVE,
+                        under: None,
+                        flags: 0,
+                    };
+                    let args = alloc::format!("{} boot={:032x}", partition_mode(), u128::from_be_bytes(guid));
+                    *WORKS.lock() = Some(works);
+                    crate::programs::start_module(server, &args, &[to_disk, serve, ro, fat, boot])
+                }
+                _ => crate::programs::start_module(server, partition_mode(), &[to_disk, serve, ro, fat]),
+            }
         }
         _ => crate::programs::start_module(server, partition_mode(), &[to_disk, serve]),
     };
@@ -577,10 +611,11 @@ fn partition_mode() -> &'static str {
     }
 }
 
-/// The block drivers' argument: `install` only in the install boot (an update never writes the
-/// partition table), `readonly` in the hardware test boot.
+/// The block drivers' argument: `install`, which lets the partition server write the partition
+/// table, only in the installer's two boots (an update converts the table of an older
+/// installation, and the partition server decides when), `readonly` in the hardware test boot.
 fn driver_mode() -> &'static str {
-    if install_boot() && !update_boot() {
+    if install_boot() {
         "install"
     } else if READ_ONLY_BOOT.load(Ordering::Relaxed) {
         "readonly"

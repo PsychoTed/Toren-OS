@@ -1,22 +1,24 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The boot settings an update carries over (`toren/boot.conf`, ADR-0028, the boot tier) and the
-//! marker that holds them while the EFI system partition is half written (ADR-0058, step 1).
+//! marker that holds them while the EFI system partition is half written (ADR-0058).
 //!
 //! The marker takes the place of the partition's first block, where the FAT boot sector and its
 //! backup are, before anything else is written. So the firmware cannot start a half-written
 //! system, and an update that was cut off finds the settings again when it is run once more. It
 //! fits in the first 512 bytes, which a disk writes whole or not at all.
 
+use crate::boot_slots::{CUT_OFF as MARKER, SECTOR};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
-/// Bytes of the marker.
-const SECTOR: usize = 512;
 /// Longest text of all settings: it must fit in the marker, and in the 512-byte `boot.conf`
 /// after its comments.
 const MAX_LINES: usize = 256;
-const MARKER: &str = "TOREN-UPDATE-1\n";
+/// The start of `toren/boot.conf`.
+const COMMENT: &str = "# Toren OS boot settings (ADR-0028): read before the disk is unlocked.\n\
+                       # Not secret and not encrypted. Written by the installer.\n\
+                       schema = 1\n";
 const END: &str = "end\n";
 
 /// The `key = "value"` lines of a `boot.conf`, each key once, in the file's order.
@@ -98,6 +100,18 @@ impl Settings {
         text
     }
 
+    /// The whole `toren/boot.conf`: always one sector, padded with newlines, so it can be
+    /// replaced in place (`boot-slots.rs`).
+    pub fn file(&self) -> [u8; SECTOR] {
+        const { assert!(COMMENT.len() + MAX_LINES <= SECTOR) };
+        let lines = self.lines();
+        let mut file = [b'\n'; SECTOR];
+        let (comment, rest) = file.split_at_mut(COMMENT.len());
+        comment.copy_from_slice(COMMENT.as_bytes());
+        rest[..lines.len()].copy_from_slice(lines.as_bytes());
+        file
+    }
+
     /// The first sector of the partition while the update writes the rest. Its last bytes are
     /// zero, never the 0x55AA of a boot sector.
     pub fn marker(&self) -> [u8; SECTOR] {
@@ -140,6 +154,10 @@ mod tests {
         assert_eq!(Settings::from_marker(&marker), Some(s));
         // Not a boot sector.
         assert_eq!(marker[510..], [0, 0]);
+        let file = Settings::parse(FILE.as_bytes()).file();
+        assert!(file.starts_with(b"# Toren OS boot settings"));
+        assert!(file.ends_with(b"\n\n"));
+        assert_eq!(Settings::parse(&file), Settings::parse(FILE.as_bytes()));
     }
 
     #[test]
@@ -172,6 +190,7 @@ mod tests {
             }
         }
         assert!(kept > 10 && kept < 676);
+        assert_eq!(Settings::parse(&s.file()), s);
         assert_eq!(Settings::from_marker(&s.marker()), Some(s));
     }
 

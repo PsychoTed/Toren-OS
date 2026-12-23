@@ -263,16 +263,25 @@ protocol; client side: `user/tfs-server/src/block.rs`.
     only in the "Install Toren OS" boot, docs/INSTALLER.md): `ERASE(u64
     sectors)` zeroes the partition table after checking the disk size the
     user confirmed; then `OPEN(window, u32 part)` serves the new EFI system
-    partition (1) or Toren partition (2) of the mode A layout, and may be
+    partition (1), Toren partition (2) or system slot A or B (3, 4), and may be
     repeated; `TABLE` writes the new GPT and reads it back. Outside install
     mode, or before `ERASE`, they get `ERR_DENIED`. Nothing is served in
     install mode until `ERASE`.
   * Update mode only (the partition server's `update` argument, in the "Update
-    Toren OS" boot, docs/INSTALLER.md): `OPEN(window, u32 part)` serves the EFI
-    system partition (1), or the Toren partition (2) read-only, on a disk with
-    an intact table and exactly the installer's layout; on any other disk it
-    gets `ERR_NO_VOLUME`. `ERASE` and `TABLE` get `ERR_DENIED`, and the driver
-    runs in `serve` mode, so it refuses writes to the table as well.
+    Toren OS" boot, docs/INSTALLER.md): `OPEN(window, u32 part)` serves the same
+    partitions on a disk with exactly the installer's layout, the Toren
+    partition read-only, and the slot that the start menu starts read-only as
+    well. On a disk from before the slots, parts 1, 3 and 4 are the pieces
+    that its system partition is divided into, 5 is that whole partition
+    read-only, and `TABLE` converts the table (`gpt::convert`: one copy is
+    valid at any time, the Toren partition's entry is copied byte for byte).
+    On any other disk `OPEN` gets `ERR_NO_VOLUME`. `ERASE` gets `ERR_DENIED`,
+    and so does `TABLE` on a disk that already has slots. `DESCRIBE` says which
+    kind of disk it is (`UPDATE_*`).
+  * `MOUNTED`, from `tfs-server` when the pool on the disk is mounted or
+    unlocked: one of the two signs that a new version of the system on trial
+    works (docs/INSTALLER.md, "Two system slots"). The other is a notification
+    (`boot`) from the kernel.
 * **Checks in the partition server and again in the driver (fail closed):** range against the partition and the disk with
   checked arithmetic (as `check_range` in TFS), window range, block size a
   whole number of device sectors, writes refused on a read-only device.
@@ -448,8 +457,8 @@ part-server: user/gpt.rs + user/block-serve.rs, no DMA grant
   that touches the GPT metadata zones (sectors `0..2 + 16 KiB/sector`: the
   protective MBR, primary header and a standard entry array; the last
   `1 + 16 KiB/sector`: the backup array and header) unless it runs in
-  install mode, which the kernel gives only in the "Install Toren OS"
-  boot, or the disk is a virtual test disk (virtio-blk, which gets a GPT
+  install mode, which the kernel gives only in the "Install Toren OS" and
+  "Update Toren OS" boots, or the disk is a virtual test disk (virtio-blk, which gets a GPT
   when blank). The refusal is `ERR_DENIED` with a console warning, and the
   partition server then fails the disk closed. So a bug in, or an
   attacker in, the partition server can write inside the partitions it
