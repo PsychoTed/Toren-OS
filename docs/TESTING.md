@@ -187,7 +187,8 @@ of the shipped kernel (when decided: 380 KiB with self-tests, 272 KiB without).
   without `unsafe` (DOS-022). Takes a few seconds.
 - `make check-arm` is included.
 - **aarch64** (`make test-arm`, `tests/aarch64.sh`, [AARCH64.md](AARCH64.md)): boots both aarch64 kernels in
-  QEMU `virt`, in EL1 and EL2, with the self-tests, the shell, the file service, a restart and the crash cases. QEMU code 16 = pass, 17 = fail
+  QEMU `virt`, in EL1 and EL2, with one, four and eight cores: the self-tests,
+  the stress test, the shell, the file service, a restart, a core that cannot start and the crash cases. QEMU code 16 = pass, 17 = fail
   (semihosting). `tests/aarch64-selftests.txt` lists the self-tests that cannot pass yet; the case fails
   if another one fails, and also if a listed one starts to pass. In CI it is the job `aarch64`, which
   `qemu` does not require yet.

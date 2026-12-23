@@ -9,6 +9,7 @@ const GICD_ISENABLER: u64 = 0x100;
 const GICD_ICENABLER: u64 = 0x180;
 const GICD_IPRIORITYR: u64 = 0x400;
 const GICD_ITARGETSR: u64 = 0x800;
+const GICD_SGIR: u64 = 0xf00;
 const GICC_CTLR: u64 = 0x00;
 const GICC_PMR: u64 = 0x04;
 const GICC_IAR: u64 = 0x0c;
@@ -20,7 +21,7 @@ pub const CPU_INTERFACE_SIZE: u64 = 0x2000;
 static DISTRIBUTOR: AtomicU64 = AtomicU64::new(0);
 static CPU_INTERFACE: AtomicU64 = AtomicU64::new(0);
 
-/// Everything masked, one priority, delivery on.
+/// Everything masked, one priority, delivery on. Each core then does `init_cpu`.
 ///
 /// # Safety
 /// The addresses are a GICv2's register windows, mapped as device memory for good.
@@ -36,14 +37,45 @@ pub unsafe fn init(distributor: u64, cpu_interface: u64) {
             super::write32(distributor + GICD_IPRIORITYR + group * 4, 0xa0a0_a0a0);
         }
         super::write32(distributor + GICD_CTLR, 1);
-        super::write32(cpu_interface + GICC_PMR, 0xf0);
-        super::write32(cpu_interface + GICC_CTLR, 1);
     }
     DISTRIBUTOR.store(distributor, Ordering::Release);
     CPU_INTERFACE.store(cpu_interface, Ordering::Release);
 }
 
-/// Let interrupt `irq` through, to the boot CPU.
+/// This core's own part: interrupts 0-31, which every core has a copy of, and its interface.
+/// Returns the bit that means this core in the distributor.
+pub fn init_cpu() -> u32 {
+    let (d, c) = (DISTRIBUTOR.load(Ordering::Acquire), CPU_INTERFACE.load(Ordering::Acquire));
+    assert!(d != 0 && c != 0, "no interrupt controller yet");
+    // SAFETY: `init` stored both windows, mapped for good.
+    unsafe {
+        super::write32(d + GICD_ICENABLER, u32::MAX);
+        for group in 0..8 {
+            super::write32(d + GICD_IPRIORITYR + group * 4, 0xa0a0_a0a0);
+        }
+        super::write32(c + GICC_PMR, 0xf0);
+        super::write32(c + GICC_CTLR, 1);
+        // The targets of the core's own interrupts read as the core itself, or as 0 in a
+        // controller for a single core.
+        (super::read32(d + GICD_ITARGETSR) & 0xff).max(1)
+    }
+}
+
+/// Interrupt the cores in `mask` with the software interrupt `irq` (0-15).
+pub fn send(irq: u32, mask: u32) {
+    let d = DISTRIBUTOR.load(Ordering::Acquire);
+    if d == 0 {
+        return;
+    }
+    // SAFETY: as in `enable`. The barrier: what this core wrote before is seen by the one that
+    // is interrupted.
+    unsafe {
+        core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
+        super::write32(d + GICD_SGIR, (mask & 0xff) << 16 | irq & 0xf);
+    }
+}
+
+/// Let interrupt `irq` through: a shared one to the calling core.
 pub fn enable(irq: u32) {
     let d = DISTRIBUTOR.load(Ordering::Acquire);
     if d == 0 || irq >= 1020 {
@@ -52,7 +84,8 @@ pub fn enable(irq: u32) {
     // SAFETY: `init` stored a mapped distributor; `irq` is below 1020, so inside it.
     unsafe {
         if irq >= 32 {
-            ((d + GICD_ITARGETSR + u64::from(irq)) as *mut u8).write_volatile(1);
+            let me = (super::read32(d + GICD_ITARGETSR) & 0xff).max(1) as u8;
+            ((d + GICD_ITARGETSR + u64::from(irq)) as *mut u8).write_volatile(me);
         }
         super::write32(d + GICD_ISENABLER + u64::from(irq / 32) * 4, 1 << (irq % 32));
     }

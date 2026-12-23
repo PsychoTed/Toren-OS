@@ -364,6 +364,11 @@ fn park(info: &'static crate::limine::MpInfo) {
 static PARKED: AtomicU32 = AtomicU32::new(0);
 
 /// Antal parkerade kärnor (för självtest och `SMP_STARTED`).
+/// How many cores the machine has, also those that do not run.
+pub fn present_count() -> usize {
+    crate::acpi::info().cpus as usize
+}
+
 pub fn parked_count() -> usize {
     PARKED.load(Ordering::Acquire) as usize
 }
