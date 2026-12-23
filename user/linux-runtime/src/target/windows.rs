@@ -134,6 +134,7 @@ impl Program {
         server: Endpoint,
         events: Notification,
     ) -> Program {
+        let layout = with_service(|service| service.layout);
         let side = |n: u32| i32::try_from(n).unwrap_or(i32::MAX);
         let screen = toren_wayland::Screen {
             width: side(screen.width),
@@ -144,7 +145,7 @@ impl Program {
         };
         Program {
             connection,
-            client: Client::new(screen),
+            client: Client::new(screen, layout),
             desk: Desk {
                 server,
                 events,
@@ -198,7 +199,9 @@ impl Program {
 
     fn send(&mut self) -> Result<(), Gone> {
         let output = self.client.output();
-        let sent = with_service(|service| service.group.send_to(&self.connection, output));
+        let files = self.client.output_files().iter().flatten();
+        let files: Vec<Node> = files.map(|file| file.0).collect();
+        let sent = with_service(|service| service.group.send_to(&self.connection, output, &files));
         self.client.sent(sent.map_err(|_| Gone)?);
         Ok(())
     }
@@ -224,6 +227,14 @@ impl Program {
             if let Some(told) = news.told {
                 let (width, height) = told.size;
                 self.client.configure(name, width, height, told.states);
+            }
+            let time = (now / 1_000_000) as u32;
+            self.client.focus(name, window.has_focus());
+            for (code, pressed) in news.keys {
+                self.client.key(name, code, pressed, time);
+            }
+            for (place, what) in news.mouse {
+                self.client.pointer(name, place, what, time);
             }
             if news.close {
                 self.client.ask_to_close(name);
@@ -352,6 +363,11 @@ impl Host for Desk {
             file: file?,
         };
         memory.grow(len).then_some(memory)
+    }
+
+    fn text_file(&mut self, text: &str) -> Option<Option<File>> {
+        let file = with_service(|service| service.group.create_window_text(text));
+        file.ok().map(|node| Some(File(node)))
     }
 
     fn grow(&mut self, memory: &mut Memory, len: u32) -> bool {

@@ -6,6 +6,9 @@ description = "The window server's side of Wayland, for Linux programs in Toren 
 license = "MIT OR Apache-2.0"
 publish = false
 
+[dependencies]
+toren-keymap = { path = "../../gui/keymap" }
+
 [dev-dependencies]
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 

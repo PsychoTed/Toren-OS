@@ -27,6 +27,7 @@ use libtoren::{
 };
 use linux_image::input::KEYS;
 use toren_linux::shared::Group;
+use toren_wayland::Layout;
 
 /// In the notification that this process waits for, beside [`KEYS`] from the shell.
 const REQUESTS: u64 = 2;
@@ -73,6 +74,8 @@ pub struct Service {
     /// Raised for everything that the first thread waits for.
     events: Notification,
     windows: WindowServer,
+    /// Of the keyboard, for windows.
+    pub layout: Layout,
 }
 
 /// The thread that shows programs' windows.
@@ -98,7 +101,10 @@ fn badge(process: u32) -> u64 {
 }
 
 pub fn run(startup: &Startup<'_>, requests: Handle) -> ! {
-    let root = u64::from_str_radix(startup.args(), 16);
+    let mut words = startup.args().split_whitespace();
+    let root = u64::from_str_radix(words.next().unwrap_or_default(), 16);
+    // The keyboard's.
+    let layout = words.next().and_then(Layout::from_name).unwrap_or_default();
     let names = ["files", "events", "wake"];
     let [Some(files), Some(events), Some(wake)] = names.map(|name| startup.capability(name)) else {
         fail("a capability is missing");
@@ -123,6 +129,7 @@ pub fn run(startup: &Startup<'_>, requests: Handle) -> ! {
         requests,
         events,
         windows,
+        layout,
     };
     // SAFETY: there is no other thread yet.
     if unsafe { SERVICE.fill(service) }.is_err() {

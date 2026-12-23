@@ -5,8 +5,8 @@
 
 The programs are on the Toren partition: `linux-window` of linux/tests/programs, whose colours are known, and
 `weston-simple-shm`, a real one with the usual library for windows. Checked are the pictures, that a part of one can
-change, more windows than there is room for, the buttons to close and to maximize, and that the windows go with their
-program. Exit status 0 if all of it was seen; QEMU is stopped at the end in either case.
+change, that the program hears of the mouse and the keyboard, more windows than there is room for, the buttons to close
+and to maximize, and that the windows go with their program. Exit status 0 if all of it was seen; QEMU is stopped at the end in either case.
 """
 import re
 import socket
@@ -20,6 +20,10 @@ KEYS = {" ": "spc", "-": "minus", "/": "slash"}
 RED, GREEN, BLUE, YELLOW = [bytes.fromhex(c) for c in ("d03010", "10c040", "2040e0", "e0c020")]
 MIDDLE = bytes.fromhex("e010d0")
 WIDTH, HEIGHT = 320, 200
+# What it draws where the mouse is, 16 by 16: for the left button, for the wheel turned towards the user, and for the
+# key A without and with Shift.
+PRESSED, TURNED, SMALL, CAPITAL = [bytes.fromhex(c) for c in ("10e0e0", "603010", "306090", "f090b0")]
+SQUARE = 16
 FIELD = WIDTH * HEIGHT // 4
 # The window of `weston-simple-shm` has a white border.
 WHITE = b"\xff\xff\xff"
@@ -108,13 +112,16 @@ class Toren:
                 raise TimeoutError(f"not seen: {what}; the colours are {colours}")
             time.sleep(0.2)
 
-    def click(self, x, y):
+    def move(self, x, y):
         """In small steps: a mouse does not lose them."""
         while self.pointer != (x, y):
             dx, dy = (max(-50, min(50, to - at)) for to, at in zip((x, y), self.pointer))
             self.send(f"mouse_move {dx} {dy}")
             self.pointer = (self.pointer[0] + dx, self.pointer[1] + dy)
             time.sleep(0.1)
+
+    def click(self, x, y):
+        self.move(x, y)
         for buttons in (1, 0):
             self.send(f"mouse_button {buttons}")
             time.sleep(0.2)
@@ -158,6 +165,23 @@ def test(toren):
         return check
 
     left, top = toren.wait_until("Four windows", seen(4))
+
+    def square(colour, x, y):
+        """The square is whole, and around that place in the window."""
+        place = (left + x - SQUARE // 2, top + y - SQUARE // 2)
+        # The mouse covers some of it, but not above and left of its tip.
+        return lambda s: next(s.rows(colour, SQUARE), None) == place
+
+    toren.click(left + 40, top + 30)
+    toren.wait_until("The program drew where it was clicked", square(PRESSED, 40, 30))
+    toren.move(left + 280, top + 170)
+    toren.send("mouse_move 0 0 -1")
+    toren.wait_until("And where the wheel was turned", square(TURNED, 280, 170))
+    # The click also gave the window the keyboard.
+    for key, colour, x, y in (("a", SMALL, 40, 170), ("shift-a", CAPITAL, 80, 170), ("a", SMALL, 120, 140)):
+        toren.move(left + x, top + y)
+        toren.key(key)
+        toren.wait_until(f"And what was typed ({key})", square(colour, x, y))
     toren.click(left + WIDTH - CLOSE, top - BAR)
     toren.wait_until("The highest one was closed with its button", seen(3))
     toren.click(*TERMINAL)

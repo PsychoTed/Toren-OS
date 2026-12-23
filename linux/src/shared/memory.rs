@@ -309,7 +309,7 @@ impl<M: Memory> Memories<M> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use proptest::prelude::*;
     use std::cell::{Cell, RefCell};
@@ -317,10 +317,10 @@ mod tests {
 
     thread_local! {
         /// The bytes that there is room for.
-        static ROOM: Cell<u64> = const { Cell::new(u64::MAX) };
+        pub static ROOM: Cell<u64> = const { Cell::new(u64::MAX) };
     }
 
-    struct Bytes(RefCell<Vec<u8>>, bool);
+    pub struct Bytes(RefCell<Vec<u8>>, bool);
 
     impl Memory for Bytes {
         fn new(len: u64) -> Option<Bytes> {

@@ -512,12 +512,16 @@ impl Shell {
         let service = Endpoint(requests.handle()).mint(ask, flags::TRANSFERABLE, 1)?;
         let wake = Notification::create()?;
         let hear = rights::RECEIVE | rights::SEND;
-        let mut root_text = Arguments {
+        let mut service_text = Arguments {
             bytes: [0; ARGUMENTS],
             len: 0,
         };
-        write!(root_text, "{root:x}").map_err(|_| Error::InvalidArgument)?;
-        let root = core::str::from_utf8(&root_text.bytes[..root_text.len]).unwrap_or_default();
+        let mut keymap = [0; 8];
+        let len = launch::keymap(launcher, None, &mut keymap).unwrap_or(0);
+        let keymap = core::str::from_utf8(&keymap[..len]).unwrap_or_default();
+        write!(service_text, "{root:x} {keymap}").map_err(|_| Error::InvalidArgument)?;
+        let service_line =
+            core::str::from_utf8(&service_text.bytes[..service_text.len]).unwrap_or_default();
         let windows = SpawnGrant {
             name: "windows",
             handle: self.windows.unwrap_or(requests.handle()),
@@ -541,7 +545,7 @@ impl Shell {
             runtime_len,
             KILL_ON_CLOSE,
             grants,
-            root,
+            service_line,
         )?;
         let page = rights::READ | rights::WRITE | rights::MAP;
         let grants = [

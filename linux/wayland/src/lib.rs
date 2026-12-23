@@ -20,6 +20,7 @@
 extern crate alloc;
 
 mod client;
+pub mod keymap;
 mod surface;
 #[cfg(test)]
 mod tests;
@@ -27,10 +28,13 @@ mod wire;
 
 use core::ops::BitOr;
 
-pub use client::{Client, Ended};
+pub use client::{Button, Client, Ended, PointerEvent};
 
 /// The name of a window, until [`Host::close`].
 pub type Window = u32;
+
+/// The keyboard layout.
+pub use toren_keymap::Layout;
 
 /// The screen that the program is told about.
 #[derive(Clone, Copy, Debug)]
@@ -116,6 +120,9 @@ pub trait Host {
     /// The first `len` bytes of the file, to read them. `None` if the file is no memory or not that long: a
     /// program must not be able to make it shorter later.
     fn map(&mut self, file: Self::File, len: u32) -> Option<Self::Memory>;
+    /// A new file with this text and a zero after it, which the program can read and map, but not change for others.
+    /// It gets it with [`Client::output_files`]. `None` without memory.
+    fn text_file(&mut self, text: &str) -> Option<Self::File>;
     /// The program made the file longer and wants to use `len` bytes. If it cannot be, `memory` stays.
     fn grow(&mut self, memory: &mut Self::Memory, len: u32) -> bool;
 

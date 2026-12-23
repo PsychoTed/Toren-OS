@@ -35,6 +35,11 @@ impl Host for Log {
         (len <= file).then_some(len)
     }
 
+    fn text_file(&mut self, text: &str) -> Option<u32> {
+        assert!(!text.contains('\0'));
+        Some(text.len() as u32 + 1)
+    }
+
     fn grow(&mut self, memory: &mut u32, len: u32) -> bool {
         assert!(len > *memory);
         *memory = len;
@@ -106,12 +111,15 @@ const SURFACE: u32 = 8;
 const XDG: u32 = 9;
 const TOPLEVEL: u32 = 10;
 const DECORATIONS: u32 = 11;
+const SEAT: u32 = 12;
+const POINTER: u32 = 13;
+const KEYBOARD: u32 = 14;
 const FREE: u32 = 20;
 
 impl Session {
     fn new() -> Session {
         Session {
-            client: Client::new(SCREEN),
+            client: Client::new(SCREEN, Layout::Swedish),
             log: Log::default(),
         }
     }
@@ -183,6 +191,7 @@ impl Session {
             (2, "wl_shm", 1, SHM),
             (4, "xdg_wm_base", 5, SHELL),
             (5, "zxdg_decoration_manager_v1", 1, DECORATIONS),
+            (6, "wl_seat", 5, SEAT),
         ] {
             let bind = |e: &mut Event<'_>| {
                 e.uint(name);
@@ -196,6 +205,7 @@ impl Session {
         s.send(SHM, 0, &[POOL, 40_000]);
         s.send(POOL, 0, &[BUFFER, 0, 100, 100, 400, 1]);
         s.send(COMPOSITOR, 0, &[SURFACE]);
+        s.send(SEAT, 0, &[POINTER]);
         s
     }
 
@@ -289,6 +299,181 @@ fn two_pixels_for_each_unit() {
 }
 
 #[test]
+fn the_mouse() {
+    let mut s = Session::with_window();
+    let left = PointerEvent::Button(Button::Left, true);
+    // Nothing to be over yet.
+    s.client.pointer(SURFACE, [1, 1], left, 5);
+    assert_eq!(s.events(), []);
+    s.send(SURFACE, 8, &[2]);
+    s.send(XDG, 3, &[5, 6, 40, 40]);
+    s.send(SURFACE, 1, &[BUFFER, 0, 0]);
+    s.send(SURFACE, 6, &[]);
+    s.events();
+    // It counts from the corner of the picture, which has a shadow around the window.
+    let [x, y] = [5 * 256 + 128, 6 * 256];
+    s.client
+        .pointer(SURFACE, [128, 0], PointerEvent::Motion, 10);
+    let events = s.events();
+    let [(POINTER, 0, enter), (POINTER, 5, _)] = &events[..] else {
+        panic!("{events:?}");
+    };
+    assert_eq!(enter[1..], [SURFACE, x, y]);
+    // The same place again is no news.
+    s.client
+        .pointer(SURFACE, [128, 0], PointerEvent::Motion, 11);
+    s.client
+        .pointer(SURFACE, [-1280, 0], PointerEvent::Motion, 12);
+    let events = s.events();
+    assert_eq!(events[1], (POINTER, 2, vec![12, 0, y]));
+    s.client.pointer(SURFACE, [-1280, 0], left, 13);
+    let events = s.events();
+    assert_eq!(events[0].2[1..], [13, 0x110, 1]);
+    // Up is negative, and away from the user.
+    s.client
+        .pointer(SURFACE, [-1280, 0], PointerEvent::Wheel(2), 14);
+    let steps = -2i32 as u32;
+    let turned = [
+        (POINTER, 6, vec![0]),
+        (POINTER, 8, vec![0, steps]),
+        (POINTER, 4, vec![14, 0, -5120i32 as u32]),
+        (POINTER, 5, vec![]),
+    ];
+    assert_eq!(s.events(), turned);
+
+    // Another one, of a program that does not know which events belong together.
+    s.try_send(REGISTRY, 0, |e| {
+        e.uint(6);
+        e.string("wl_seat");
+        e.uint(1);
+        e.uint(FREE);
+    })
+    .unwrap();
+    assert_eq!(s.events(), [(FREE, 0, vec![3])]);
+    s.send(FREE, 0, &[FREE + 1]);
+    let events = s.events();
+    let [(entered, 0, _)] = events[..] else {
+        panic!("{events:?}");
+    };
+    assert_eq!(entered, FREE + 1);
+    // A picture for the mouse is no window.
+    s.send(COMPOSITOR, 0, &[FREE + 2]);
+    s.send(POINTER, 0, &[1, FREE + 2, 0, 0]);
+    s.send(POINTER, 0, &[1, 0, 0, 0]);
+
+    // The window goes, and the mouse with it, once.
+    s.lines();
+    s.send(TOPLEVEL, 0, &[]);
+    let events = s.events();
+    let what: Vec<_> = events.iter().map(|(object, n, _)| (*object, *n)).collect();
+    assert_eq!(what, [(POINTER, 1), (FREE + 1, 1), (POINTER, 5), (1, 1)]);
+    s.client.pointer(SURFACE, [0, 0], PointerEvent::Leave, 20);
+    s.client.pointer(SURFACE, [0, 0], PointerEvent::Motion, 20);
+    assert_eq!(s.events(), []);
+    s.send(POINTER, 1, &[]);
+    assert_eq!(s.refused(SHELL, 2, &[FREE + 3, FREE + 2]), (SHELL, 0));
+}
+
+#[test]
+fn the_keyboard() {
+    let mut s = Session::with_window();
+    s.send(COMPOSITOR, 0, &[FREE]);
+    s.client.focus(SURFACE, true);
+    // Nobody hears it, but it is down.
+    s.client.key(SURFACE, 0x2a, true, 1);
+    assert_eq!(s.events(), []);
+    s.send(SEAT, 1, &[KEYBOARD]);
+    let size = s.client.output_files()[0];
+    let events = s.events();
+    assert!(s.client.output_files().is_empty());
+    assert_eq!(events[0], (KEYBOARD, 0, vec![1, size]));
+    assert_eq!(events[1], (KEYBOARD, 5, vec![11, 500]));
+    let [(_, 1, enter), (_, 4, modifiers)] = &events[2..] else {
+        panic!("{events:?}");
+    };
+    assert_eq!(enter[1..], [SURFACE, 4, 42]);
+    // Shift, and Num Lock.
+    assert_eq!(modifiers[1..], [1, 0, 16, 0]);
+
+    let mut key = |window, code, pressed| {
+        s.client.key(window, code, pressed, 7);
+        let events = s.events();
+        let what = events.into_iter().map(|(object, n, words)| {
+            assert_eq!(object, KEYBOARD);
+            (n, words[1..].to_vec())
+        });
+        what.collect::<Vec<_>>()
+    };
+    assert_eq!(key(SURFACE, 0x14b, true), [(3, vec![7, 105, 1])]);
+    // The keyboard repeats, which the program does itself.
+    assert_eq!(key(SURFACE, 0x14b, true), []);
+    assert_eq!(key(SURFACE, 0x14b, false), [(3, vec![7, 105, 0])]);
+    assert_eq!(key(SURFACE, 0x14b, false), []);
+    // An unknown one, and another window.
+    assert_eq!(key(SURFACE, 0x1ff, true), []);
+    assert_eq!(key(FREE, 0x1e, true), []);
+    let caps_lock = [(3, vec![7, 58, 1]), (4, vec![1, 0, 18, 0])];
+    assert_eq!(key(SURFACE, 0x3a, true), caps_lock);
+    // All that are down come up. The locks stay.
+    let up = [
+        (3, vec![7, 42, 0]),
+        (3, vec![7, 58, 0]),
+        (4, vec![0, 0, 18, 0]),
+    ];
+    assert_eq!(key(SURFACE, 0, false), up);
+
+    s.client.key(SURFACE, 0x1e, true, 8);
+    s.events();
+    s.client.focus(FREE, false);
+    assert_eq!(s.events(), []);
+    // This one is no window.
+    s.client.focus(FREE, true);
+    let events = s.events();
+    assert_eq!((events.len(), events[0].1, events[0].2[1]), (1, 2, SURFACE));
+    // No key is down when it comes back.
+    s.client.focus(SURFACE, true);
+    let events = s.events();
+    assert_eq!((events[0].1, &events[0].2[1..]), (1, &[SURFACE, 0][..]));
+    // The focus goes with the window.
+    s.send(TOPLEVEL, 0, &[]);
+    assert_eq!(s.events()[0].1, 2);
+    s.client.key(SURFACE, 0x1e, true, 9);
+    assert_eq!(s.events(), []);
+    s.send(KEYBOARD, 0, &[]);
+    assert_eq!(s.events(), [(1, 1, vec![KEYBOARD])]);
+}
+
+/// It cannot make the host open files without end.
+#[test]
+fn a_program_that_takes_no_files() {
+    let mut s = Session::bound();
+    let refused = (FREE..FREE + 100).find(|n| s.try_send(SEAT, 1, |e| e.uint(*n)).is_err());
+    assert_eq!(refused, Some(FREE + 28));
+}
+
+/// It misses motions, but not the buttons.
+#[test]
+fn a_program_that_does_not_read() {
+    let mut s = Session::with_window();
+    s.send(SURFACE, 1, &[BUFFER, 0, 0]);
+    s.send(SURFACE, 6, &[]);
+    for n in 0..100_000 {
+        s.client.pointer(SURFACE, [n, 0], PointerEvent::Motion, 1);
+    }
+    assert!(s.client.output().len() < 70_000);
+    let up = PointerEvent::Button(Button::Right, false);
+    s.client.pointer(SURFACE, [7, 8], up, 2);
+    let events = s.events();
+    let [.., (POINTER, 2, place), (POINTER, 3, button), _] = &events[..] else {
+        panic!("the button is missing");
+    };
+    assert_eq!(
+        (&place[..], &button[2..]),
+        (&[2, 7, 8][..], &[0x111, 0][..])
+    );
+}
+
+#[test]
 fn wishes_and_limits() {
     let mut s = Session::with_window();
     s.send(TOPLEVEL, 8, &[10, 20]);
@@ -358,6 +543,9 @@ fn what_breaks_the_protocol() {
         (SURFACE, 7, &[1], (1, 3)),
         (SHELL, 2, &[FREE, SHM], (1, 0)),
         (DECORATIONS, 1, &[FREE, SURFACE], (1, 0)),
+        (SEAT, 2, &[FREE], (SEAT, 0)),
+        (SEAT, 1, &[SHM], (1, 0)),
+        (POINTER, 0, &[0, SHM, 0, 0], (1, 0)),
     ] {
         let mut s = Session::bound();
         assert_eq!(
@@ -377,6 +565,7 @@ fn what_breaks_the_protocol() {
         (XDG, 4, &[99], (XDG, 4)),
         (TOPLEVEL, 7, &[bad, 1], (TOPLEVEL, 2)),
         (TOPLEVEL, 14, &[], (TOPLEVEL, 1)),
+        (POINTER, 0, &[0, SURFACE, 0, 0], (POINTER, 0)),
     ] {
         let mut s = Session::with_window();
         assert_eq!(
@@ -427,6 +616,12 @@ proptest! {
             for window in s.log.open.clone() {
                 s.client.configure(window, 5, 5, States::default());
                 s.client.drawn(window, 1);
+                for what in [PointerEvent::Motion, PointerEvent::Wheel(i32::MIN), PointerEvent::Leave] {
+                    s.client.pointer(window, [i32::MAX, i32::MIN], what, 1);
+                }
+                s.client.pointer(window, [cut as i32, 1], PointerEvent::Button(Button::Left, true), 1);
+                s.client.focus(window, cut % 3 > 0);
+                s.client.key(window, cut as u16, true, 1);
             }
             s.events();
         }

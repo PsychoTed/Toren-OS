@@ -29,6 +29,15 @@ impl Layout {
         }
     }
 
+    /// The character on a key of the main block, for tables of the whole layout. [`Keyboard`] is for typing.
+    pub fn character(self, code: u16, shift: bool, alt_graph: bool) -> Option<char> {
+        match self {
+            Self::Us if alt_graph => None,
+            Self::Us => us(code, shift),
+            Self::Swedish => swedish(code, shift, alt_graph),
+        }
+    }
+
     /// The decimal separator on the keypad's decimal key.
     pub fn keypad_decimal(self) -> char {
         match self {
@@ -166,6 +175,14 @@ impl Keyboard {
 
     pub fn set_layout(&mut self, layout: Layout) {
         self.layout = layout;
+    }
+
+    pub fn caps_lock(&self) -> bool {
+        self.caps_lock
+    }
+
+    pub fn num_lock(&self) -> bool {
+        self.num_lock
     }
 
     pub fn modifiers(&self) -> Modifiers {
@@ -315,7 +332,7 @@ impl Keyboard {
             0x4a => (Key::Character('-'), Location::Keypad),
             0x4e => (Key::Character('+'), Location::Keypad),
             0x47..=0x53 => self.keypad(code),
-            _ => match self.character(code, false, false) {
+            _ => match self.layout.character(code, false, false) {
                 Some(c) => (Key::Character(c), Location::Standard),
                 None => (Key::Unidentified(code), Location::Standard),
             },
@@ -356,7 +373,7 @@ impl Keyboard {
             Key::Character(_) => {
                 let shift = modifiers.contains(Modifiers::SHIFT);
                 let alt_graph = modifiers.contains(Modifiers::ALT_GRAPH);
-                let c = self.character(code, shift, alt_graph)?;
+                let c = self.layout.character(code, shift, alt_graph)?;
                 Some(if self.caps_lock && c.is_alphabetic() && !alt_graph {
                     // Caps Lock inverts the case Shift chose, for letters only.
                     if shift {
@@ -369,14 +386,6 @@ impl Keyboard {
                 })
             }
             _ => None,
-        }
-    }
-
-    fn character(&self, code: u16, shift: bool, alt_graph: bool) -> Option<char> {
-        match self.layout {
-            Layout::Us if alt_graph => None,
-            Layout::Us => us(code, shift),
-            Layout::Swedish => swedish(code, shift, alt_graph),
         }
     }
 }

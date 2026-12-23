@@ -4,7 +4,8 @@
 
 use super::PAGE;
 use super::ranges::Range;
-use crate::pixels::{Scale, window_units};
+use crate::pixels::{Scale, window_place, window_units};
+use alloc::vec::Vec;
 use libtoren::{
     Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, flags, mem_create,
     rights,
@@ -13,7 +14,7 @@ use toren_gui_proto::{
     ClientEvent, ClientMessage, CloseDecision, CompositorEvent, CompositorMessage, Damage,
     LogicalSize, MAX_ENCODED, MAX_TITLE_BYTES, Rejection, SizeSpec, Title, WindowState, windows,
 };
-use toren_wayland::{Rect, States};
+use toren_wayland::{Button, PointerEvent, Rect, States};
 
 /// Bytes of a pixel.
 const PIXEL: u64 = 4;
@@ -153,6 +154,10 @@ pub struct Told {
 #[derive(Default)]
 pub struct News {
     pub told: Option<Told>,
+    /// What the user did with the mouse in it, and where, in 256ths of the program's units.
+    pub mouse: Vec<([i32; 2], PointerEvent)>,
+    /// Scancodes, and whether the key is down. 0 for a new start without any.
+    pub keys: Vec<(u16, bool)>,
     /// The picture was shown, and there is room for the next.
     pub shown: bool,
     /// The user wants to close the window.
@@ -313,6 +318,10 @@ impl ToplevelWindow {
             ask(ep, select, Some(raise.handle()))?,
             CompositorEvent::WakeSelected,
         )?;
+        expect(
+            ask(ep, ClientEvent::SelectPointer, None)?,
+            CompositorEvent::PointerSelected,
+        )?;
         match ask(ep, ClientEvent::SelectActivity, None)? {
             Some(CompositorEvent::Activity { focused, .. }) => window.focused = focused,
             _ => return Err(Error::InvalidArgument),
@@ -326,6 +335,11 @@ impl ToplevelWindow {
             ask(self.endpoint.handle(), set, None)?,
             CompositorEvent::TitleSet,
         )
+    }
+
+    /// Whether it gets the keys.
+    pub fn has_focus(&self) -> bool {
+        self.focused
     }
 
     /// The window as the program is to know it.
@@ -380,6 +394,18 @@ impl ToplevelWindow {
     pub fn look(&mut self) -> Result<News, Error> {
         let mut news = News::default();
         let ep = self.endpoint.handle();
+        // Keys and the mouse have a queue of their own. It is first: what the window had to know before, such as
+        // that it has the focus, is in the other one by then.
+        while let Some(event) = ask(ep, ClientEvent::ReadKey, None)? {
+            match event {
+                CompositorEvent::Pointer { x, y, event } => {
+                    let place = [x, y].map(|n| window_place(n, self.percent));
+                    news.mouse.push((place, for_program(event)));
+                }
+                CompositorEvent::KeyInput { code, pressed } => news.keys.push((code, pressed)),
+                _ => break,
+            }
+        }
         loop {
             match ask(ep, ClientEvent::NextEvent, None)? {
                 None | Some(CompositorEvent::Rejected(Rejection::NoEvent)) => break,
@@ -496,6 +522,22 @@ impl ToplevelWindow {
         self.frame += 1;
         (self.room, self.damage) = (false, None);
         Ok(())
+    }
+}
+
+fn for_program(event: toren_gui_proto::PointerEvent) -> PointerEvent {
+    use toren_gui_proto::{PointerButton, PointerEvent as Theirs};
+    let button = |button| match button {
+        PointerButton::Left => Button::Left,
+        PointerButton::Right => Button::Right,
+        PointerButton::Middle => Button::Middle,
+    };
+    match event {
+        Theirs::Motion => PointerEvent::Motion,
+        Theirs::Press(which) => PointerEvent::Button(button(which), true),
+        Theirs::Release(which) => PointerEvent::Button(button(which), false),
+        Theirs::Wheel(steps) => PointerEvent::Wheel(steps),
+        Theirs::Leave => PointerEvent::Leave,
     }
 }
 

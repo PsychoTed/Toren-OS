@@ -47,6 +47,12 @@ pub fn window_units(pixels: u32, percent: u32) -> u32 {
     units.clamp(1, u32::MAX.into()) as u32
 }
 
+/// A place in a window in 256ths of the program's units.
+pub fn window_place(pixels: i32, percent: u32) -> i32 {
+    let place = i64::from(pixels) * 256 * 100 / i64::from(percent.max(1));
+    place.clamp(i32::MIN.into(), i32::MAX.into()) as i32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -76,6 +82,9 @@ mod tests {
         };
         assert_eq!(window_units(300, 150), 200);
         assert_eq!(window_units(1, 400), 1);
+        assert_eq!(window_place(3, 200), 384);
+        assert_eq!(window_place(-3, 150), -512);
+        assert_eq!(window_place(i32::MIN, 100), i32::MIN);
         assert_eq!(scale.shown(0..400), 0..300);
     }
 }

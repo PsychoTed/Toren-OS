@@ -1532,6 +1532,9 @@ version = "0.1.0"
 [[package]]
 name = "toren-wayland"
 version = "0.1.0"
+dependencies = [
+ "toren-keymap",
+]
 
 [[package]]
 name = "typenum"
