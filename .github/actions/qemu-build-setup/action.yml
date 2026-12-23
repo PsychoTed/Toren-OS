@@ -16,7 +16,7 @@ runs:
     - name: Tools
       uses: ./.github/actions/apt-packages
       with:
-        packages: qemu-system-x86 ovmf xorriso gdisk mtools dosfstools exfatprogs busybox-static weston wine64
+        packages: qemu-system-x86 ovmf xorriso gdisk mtools dosfstools exfatprogs busybox-static fonts-dejavu-core libgtk-4-1 weston wine64
     - name: Rust (per rust-toolchain.toml)
       shell: bash
       # The musl target is for the Linux test programs of the cases `linux-programs`, `linux-libraries`, `linux-typing`, `linux-shell` and `linux-windows`, the Windows

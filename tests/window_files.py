@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Collect `weston-simple-shm` and what it needs, and a test program, for the case `linux-windows`.
+"""Collect graphical programs and what they need, for the cases `linux-windows` and `linux-gtk`.
 
     window_files.py <new folder> <program>...
 
-The folder becomes `/` for the programs on Toren, with the programs in `bin`. `weston-simple-shm` is this computer's
-(package `weston`, MIT), with the libraries that it needs.
+The folder becomes `/` for the programs on Toren, with the programs in `bin`, and the libraries of this computer that
+they need. With GTK (LGPL, only run) also what that reads: a font, the keyboard layouts, and the types of files.
 """
 import re
 import shutil
@@ -13,14 +13,31 @@ import sys
 from pathlib import Path
 
 
+FONT = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+FONTS = """<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<fontconfig><dir>/usr/share/fonts</dir><cachedir>/tmp/fonts</cachedir></fontconfig>
+"""
+OF_GTK = ["/usr/share/X11/xkb", "/usr/share/mime/mime.cache"]
+
+
 def main():
     folder, *programs = map(Path, sys.argv[1:])
-    weston = shutil.which("weston-simple-shm")
-    if not weston:
-        return 1
-    needed = subprocess.run(["ldd", weston], stdout=subprocess.PIPE, text=True, check=True).stdout
-    files = {Path("bin") / Path(program).name: program for program in [weston, *programs]}
-    files |= {Path(library.lstrip("/")): library for library in re.findall(r"/\S+", needed)}
+    files = {}
+    for program in programs:
+        found = shutil.which(program)
+        if not found:
+            return 1
+        files[Path("bin") / program.name] = found
+        # It fails for a program without libraries.
+        needed = subprocess.run(["ldd", found], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=False)
+        libraries = re.findall(r"/\S+", needed.stdout)
+        files |= {Path(library.lstrip("/")): library for library in libraries}
+    if any("libgtk" in name.name for name in files):
+        given = [FONT, *(path for top in map(Path, OF_GTK) for path in [top, *top.rglob("*")])]
+        files |= {path.relative_to("/"): path for path in given if path.is_file()}
+        (folder / "etc/fonts").mkdir(parents=True)
+        (folder / "etc/fonts/fonts.conf").write_text(FONTS)
     for target, source in files.items():
         (folder / target).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, folder / target)

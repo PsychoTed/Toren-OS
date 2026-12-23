@@ -646,6 +646,13 @@ impl Process {
             nr::__NR_getuid | nr::__NR_geteuid | nr::__NR_getgid | nr::__NR_getegid => {
                 Ok(u64::from(self.config.user))
             }
+            nr::__NR_getresuid | nr::__NR_getresgid => {
+                for place in [a, b, c] {
+                    self.memory
+                        .write(host, place, &self.config.user.to_le_bytes())?;
+                }
+                Ok(0)
+            }
             // No supplementary groups.
             nr::__NR_getgroups => Ok(0),
             // There is one user, and no way to become another.
