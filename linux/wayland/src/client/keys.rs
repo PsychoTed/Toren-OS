@@ -19,7 +19,7 @@ const MAX_HELD: usize = 32;
 pub struct Keys {
     keyboard: Keyboard,
     /// The window that gets the keys.
-    focus: Option<Window>,
+    pub(super) focus: Option<Window>,
     /// evdev's numbers of the keys that are down.
     held: Vec<u32>,
 }
@@ -55,6 +55,8 @@ impl<H: Host> Client<H> {
         let surface = self.surfaces.get(&window);
         if focused && surface.is_some_and(|surface| surface.shell.is_some()) {
             self.keys.focus = Some(window);
+            // Before the keys, as the protocol wants it.
+            self.offer_clipboard();
             for keyboard in self.keyboards() {
                 self.keyboard_enters(keyboard, window);
             }

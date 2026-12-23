@@ -3,7 +3,7 @@
 use super::group::Group;
 use super::memory::tests::{Bytes, ROOM};
 use super::wire::{Call, Wire};
-use super::{BadRequest, Channel, FromProgram, HasOpenFiles, Member};
+use super::{BadRequest, Channel, FromProgram, HasOpenFiles, Member, WindowFile};
 use crate::files::{Hold, Object, Open};
 use crate::ram::{OpenFiles, Tree};
 use crate::*;
@@ -265,19 +265,26 @@ fn windows() {
         let mut group = near.0.borrow_mut();
         assert!(group.windows_have_news() && !group.windows_have_news());
         let mut buf = [0; 100];
-        let files = vec![None, Some(file)];
-        assert_eq!(
-            group.receive_from(&server, &mut buf),
-            FromProgram::Data(5, files)
-        );
-        assert_eq!(group.receive_from(&server, &mut buf), FromProgram::Nothing);
+        let received = group.receive_from(&server, &mut buf);
+        let FromProgram::Data(5, files) = received else {
+            panic!("{received:?}");
+        };
+        assert!(matches!(files[..], [None, Some(WindowFile::Memory(own))] if own == file));
+        let nothing = group.receive_from(&server, &mut buf);
+        assert!(matches!(nothing, FromProgram::Nothing));
         // Without memory, but it looks at the size first.
         ROOM.set(0);
-        let too_long = group.map_window_file(file, 0, 5001).map(|_| ());
+        let too_long = group
+            .map_window_file(&WindowFile::Memory(file), 0, 5001)
+            .map(|_| ());
         assert_eq!(too_long, Err(HostError::TooLarge));
-        let mapped = group.map_window_file(file, 0, 5000).map(|_| ());
+        let mapped = group
+            .map_window_file(&WindowFile::Memory(file), 0, 5000)
+            .map(|_| ());
         assert_eq!(mapped, Err(HostError::NoMemory));
-        group.release_window_file(file);
+        for file in files.into_iter().flatten() {
+            group.release_window_file(file);
+        }
         assert!(group.memories_are_empty());
     }
     let seen = program.sleep(u64::MAX);
@@ -286,16 +293,17 @@ fn windows() {
     assert_eq!(near.0.borrow_mut().woken(), [0]);
     assert!(program.is_ready(Source::PipeReadable(connection.receive)));
     // A text that the program can only read.
-    assert_eq!(
-        near.0.borrow_mut().create_window_text("keys"),
-        Err(HostError::NoMemory)
-    );
+    let no_text = near.0.borrow_mut().create_window_text("keys");
+    assert_eq!(no_text.err(), Some(HostError::NoMemory));
     ROOM.set(1 << 20);
-    let text = near.0.borrow_mut().create_window_text("keys").unwrap();
+    let own_text = near.0.borrow_mut().create_window_text("keys").unwrap();
+    let WindowFile::Memory(text) = own_text else {
+        panic!("{own_text:?}");
+    };
     {
         let mut group = near.0.borrow_mut();
-        assert_eq!(group.send_to(&server, b"k", &[text]), Ok(1));
-        group.release_window_file(text);
+        assert_eq!(group.send_to(&server, b"k", &[&own_text]), Ok(1));
+        group.release_window_file(own_text);
     }
     let mut buf = [0; 9];
     let read = program.read(connection.receive, &mut buf).unwrap().unwrap();
@@ -310,6 +318,48 @@ fn windows() {
     program.release_open(open.shared);
     Files::release(&mut program, text);
     program.flush();
+    // The writing end of a pipe goes to a program and back, and the reading end does not.
+    let pipe = Pipes::create(&mut program).unwrap();
+    let mut passed = [End::Read, End::Write]
+        .map(|end| {
+            Pipes::hold(&mut program, pipe, end);
+            Passed(Open {
+                object: Object::Pipe(pipe, end),
+                flags: 0,
+                shared: program.open(0),
+                listing: None,
+            })
+        })
+        .to_vec();
+    let written = program.write(connection.send, b"p", &mut passed);
+    assert_eq!(written, Ok(Some(1)));
+    Pipes::release(&mut program, pipe, End::Write);
+    program.flush();
+    {
+        let mut group = near.0.borrow_mut();
+        let received = group.receive_from(&server, &mut [0; 9]);
+        let FromProgram::Data(1, mut files) = received else {
+            panic!("{received:?}");
+        };
+        let writer = files.pop().unwrap().unwrap();
+        assert!(files[0].is_none());
+        assert_eq!(group.send_to(&server, b"w", &[&writer]), Ok(1));
+        group.release_window_file(writer);
+    }
+    let read = program.read(connection.receive, &mut buf).unwrap().unwrap();
+    let [Passed(open)] = &read.passed[..] else {
+        panic!("{read:?}");
+    };
+    assert_eq!(open.object, Object::Pipe(pipe, End::Write));
+    assert_eq!(program.write(pipe, b"copied", &mut Vec::new()), Ok(Some(6)));
+    // Now nobody can write any more.
+    program.release_open(open.shared);
+    Pipes::release(&mut program, pipe, End::Write);
+    program.flush();
+    assert_eq!(program.read(pipe, &mut buf).unwrap().unwrap().bytes, 6);
+    assert_eq!(program.read(pipe, &mut buf).unwrap().unwrap().bytes, 0);
+    Pipes::release(&mut program, pipe, End::Read);
+    program.flush();
     // Without room.
     let full = near
         .0
@@ -318,7 +368,7 @@ fn windows() {
         .unwrap();
     assert_eq!(near.0.borrow_mut().send_to(&server, b"x", &[]), Ok(0));
     let text = near.0.borrow_mut().create_window_text("x").unwrap();
-    assert_eq!(near.0.borrow_mut().send_to(&server, b"x", &[text]), Ok(0));
+    assert_eq!(near.0.borrow_mut().send_to(&server, b"x", &[&text]), Ok(0));
     near.0.borrow_mut().release_window_file(text);
     assert!(near.0.borrow().memories_are_empty());
     near.0.borrow_mut().windows_have_news();
@@ -333,7 +383,8 @@ fn windows() {
     Pipes::release(&mut program, connection.receive, End::Read);
     program.flush();
     let mut group = near.0.borrow_mut();
-    assert_eq!(group.receive_from(&server, &mut [0; 9]), FromProgram::End);
+    let end = group.receive_from(&server, &mut [0; 9]);
+    assert!(matches!(end, FromProgram::End));
     assert_eq!(group.send_to(&server, b"x", &[]), Err(HostError::Broken));
     group.disconnect_window_program(server);
     assert_eq!(group.holds(0), 0);

@@ -3,6 +3,7 @@
 /vendor
 /tfs/target
 /linux/target
+/linux/wayland/target
 
 /gui/target
 /gui/linux/target
