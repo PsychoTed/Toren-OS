@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `udp`: sends one datagram, and shows what comes back (ADR-0053).
 
-use super::fetch::{PIECE, Socket, Stop};
-use super::net::{BROKEN, SECOND, address_of};
-use super::{DIM, NORMAL, Shell};
-use crate::http::{Datagram, Text, datagram};
-use crate::net_protocol as np;
+use super::{DIM, NET, NORMAL, Shell};
 use crate::text::Msg;
 use core::fmt::Write;
-use libtoren::{Endpoint, clock_get};
+use libtoren::{Deadline, Endpoint, clock_get, flags, rights};
+use toren_net::protocol as np;
+use toren_net::web::{Datagram, Text, datagram};
+use toren_net::{BROKEN, PIECE, SECOND, Socket, address_of};
 
 macro_rules! out {
     ($s:expr, $($arg:tt)*) => {{ let _ = write!($s.out, $($arg)*); }};
@@ -16,6 +15,17 @@ macro_rules! out {
 
 /// How long to wait for answers.
 const LISTEN_NS: u64 = 3 * SECOND;
+
+enum Stop {
+    CtrlC,
+    Error(u32),
+}
+
+impl From<u32> for Stop {
+    fn from(code: u32) -> Self {
+        Self::Error(code)
+    }
+}
 
 impl Shell {
     /// `udp <address or name>:<port> <text>`. Ctrl+C ends it.
@@ -72,12 +82,42 @@ impl Shell {
             };
             answers += 1;
             let data = piece.get(np::REMOTE_BYTES..count).ok_or(BROKEN)?;
-            let mut shown = Text::new();
+            let mut shown = Text::default();
             for &byte in data {
                 shown.take(byte, &mut |c| out!(self, "{c}"));
             }
             out!(self, "\n");
             self.out.flush();
+        }
+    }
+
+    /// Asks to be woken when `socket` has something new.
+    fn watch(&self, socket: &Socket) -> Result<(), u32> {
+        let share = self.wake.0.derive(rights::SEND, flags::TRANSFERABLE);
+        let bell = share.map_err(|_| BROKEN)?;
+        let watched = socket.ask(np::WATCH, &NET.to_le_bytes(), Some(bell), &mut []);
+        watched.map(|_| ())
+    }
+
+    /// Tries again every time that the socket has something new, until it is not `ERR_WAIT`, or
+    /// `ERR_TIMEOUT` at the time `end`.
+    fn wait_for_net(
+        &mut self,
+        end: u64,
+        mut attempt: impl FnMut() -> Result<usize, u32>,
+    ) -> Result<usize, Stop> {
+        loop {
+            if self.read_keys_with(true).1 {
+                return Err(Stop::CtrlC);
+            }
+            match attempt() {
+                Err(np::ERR_WAIT) => {}
+                result => return Ok(result?),
+            }
+            if clock_get().map_err(|_| BROKEN)? >= end {
+                return Err(Stop::Error(np::ERR_TIMEOUT));
+            }
+            let _ = self.wake.wait(Deadline::At(end));
         }
     }
 }

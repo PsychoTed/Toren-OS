@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! What `fetch` and `udp` need besides the network: an address taken apart, the little of HTTP
-//! there is, and an answer made into text that can be shown. The other side is a stranger: nothing that it sends reaches the console as
-//! anything but text.
+//! The little of the web that needs no heap and no TLS: an address taken apart, and an answer made into text that can be
+//! shown. The other side is a stranger: nothing that it sends reaches the console as anything but text.
 
 /// Where a page is.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -12,46 +11,57 @@ pub struct Page<'a> {
     pub port: u16,
     /// Begins with `/`, or is empty.
     pub path: &'a str,
+    /// `https`
+    pub is_secure: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Bad {
-    Address,
-    /// `https`: there is no TLS yet.
-    Secure,
-}
-
-/// `[http://]host[:port][/path]`
-pub fn page(text: &str) -> Result<Page<'_>, Bad> {
-    let rest = match text.split_once("://") {
-        Some(("http", rest)) => rest,
-        Some(("https", _)) => return Err(Bad::Secure),
-        Some(_) => return Err(Bad::Address),
-        None => text,
+/// `[http[s]://]host[:port][/path]`
+pub fn page(text: &str) -> Option<Page<'_>> {
+    let (rest, is_secure) = match text.split_once("://") {
+        Some(("http", rest)) => (rest, false),
+        Some(("https", rest)) => (rest, true),
+        Some(_) => return None,
+        None => (text, false),
     };
     // What follows `#` is for whoever shows the page.
     let rest = rest.split('#').next().unwrap_or("");
     let (place, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
     let (host, port) = match place.split_once(':') {
-        Some((host, port)) => (host, port.parse().map_err(|_| Bad::Address)?),
-        None => (place, 80),
+        Some((host, port)) => (host, port.parse().ok()?),
+        None => (place, if is_secure { 443 } else { 80 }),
     };
     // A space or a line end would end the request's first line, and the rest be a header.
     let whole = path.bytes().all(|b| b.is_ascii_graphic());
     if !is_host(host) || port == 0 || !whole {
-        return Err(Bad::Address);
+        return None;
     }
-    Ok(Page {
+    Some(Page {
         place,
         host,
         port,
         path,
+        is_secure,
     })
 }
 
 fn is_host(text: &str) -> bool {
     let valid = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
     !text.is_empty() && text.bytes().all(valid)
+}
+
+/// `a.b.c.d` in decimal, without leading zeros (other systems read those as octal).
+pub fn ipv4(text: &str) -> Option<[u8; 4]> {
+    let mut parts = text.split('.');
+    let mut address = [0; 4];
+    for byte in &mut address {
+        let part = parts.next()?;
+        let digits = !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+        if !digits || (part.len() > 1 && part.starts_with('0')) {
+            return None;
+        }
+        *byte = part.parse().ok()?;
+    }
+    parts.next().is_none().then_some(address)
 }
 
 /// A text for a machine and port.
@@ -82,17 +92,19 @@ pub struct Answer {
     text: Text,
 }
 
-impl Answer {
-    pub const fn new() -> Self {
+impl Default for Answer {
+    fn default() -> Self {
         Self {
             line: [0; LINE],
             length: 0,
             first: true,
             body: false,
-            text: Text::new(),
+            text: Text::default(),
         }
     }
+}
 
+impl Answer {
     /// `show` gets the first line, where the page has moved to, and the page itself.
     pub fn take(&mut self, bytes: &[u8], show: &mut impl FnMut(char)) {
         for &byte in bytes {
@@ -115,7 +127,7 @@ impl Answer {
             .get(..9)
             .is_some_and(|name| name.eq_ignore_ascii_case(b"location:"));
         if self.first || wanted {
-            let mut text = Text::new();
+            let mut text = Text::default();
             line.iter().for_each(|&byte| text.take(byte, show));
             show('\n');
         }
@@ -126,19 +138,13 @@ impl Answer {
 }
 
 /// UTF-8 made into characters that can be shown.
+#[derive(Default)]
 pub struct Text {
     bytes: [u8; 4],
     length: usize,
 }
 
 impl Text {
-    pub const fn new() -> Self {
-        Self {
-            bytes: [0; 4],
-            length: 0,
-        }
-    }
-
     pub fn take(&mut self, byte: u8, show: &mut impl FnMut(char)) {
         self.bytes[self.length] = byte;
         self.length += 1;
@@ -198,14 +204,31 @@ mod tests {
     }
 
     #[test]
+    fn ipv4_addresses() {
+        assert_eq!(ipv4("10.0.2.255"), Some([10, 0, 2, 255]));
+        for wrong in [
+            "",
+            "10.0.2",
+            "10.0.2.256",
+            "10.0.2.2.",
+            "10.0.02.2",
+            "+1.0.0.1",
+            "a.b.c.d",
+        ] {
+            assert_eq!(ipv4(wrong), None, "{wrong}");
+        }
+    }
+
+    #[test]
     fn addresses() {
         let page_at = |place: &'static str, port, path| {
             let host = place.split(':').next().unwrap();
-            Ok(Page {
+            Some(Page {
                 place,
                 host,
                 port,
                 path,
+                is_secure: false,
             })
         };
         assert_eq!(page("example.com"), page_at("example.com", 80, ""));
@@ -217,7 +240,17 @@ mod tests {
             page("10.0.2.100:8080/x"),
             page_at("10.0.2.100:8080", 8080, "/x")
         );
-        assert_eq!(page("https://example.com"), Err(Bad::Secure));
+        for (text, port) in [
+            ("https://example.com/x", 443),
+            ("https://example.com:80/x", 80),
+        ] {
+            let page = page(text).unwrap();
+            assert!(page.is_secure);
+            assert_eq!(
+                (page.host, page.port, page.path),
+                ("example.com", port, "/x")
+            );
+        }
         for bad in [
             "",
             "/x",
@@ -231,12 +264,12 @@ mod tests {
             "a/b c",
             "a/\r\nHost: b",
         ] {
-            assert_eq!(page(bad), Err(Bad::Address), "{bad:?}");
+            assert_eq!(page(bad), None, "{bad:?}");
         }
     }
 
     fn shown(answer: &[u8], piece: usize) -> String {
-        let (mut taken, mut out) = (Answer::new(), String::new());
+        let (mut taken, mut out) = (Answer::default(), String::new());
         for part in answer.chunks(piece.max(1)) {
             taken.take(part, &mut |c| out.push(c));
         }

@@ -49,7 +49,7 @@ Checked against the code on 2026-12-22 (`main` at b76ac40). A row changes in the
 |Guard pages, zeroed memory, overflow checks|Works|Below stacks and before the heap, for every new owner, and in release builds.|
 |Barriers against CPU leaks|Partly|IBPB between programs and buffer clearing (`VERW`) on affected CPUs. On Intel CPUs open to Meltdown a program runs without the kernel in its page tables ([ARCHITECTURE.md](ARCHITECTURE.md#page-table-isolation-meltdown-dos-247)); no attack has been run against it. Meltdown can still reveal where the kernel is. Attacks between two threads of the same core (SMT) are not covered (DOS-267, [#858](https://github.com/PsychoTed/Toren-OS/issues/858)).|
 |Device isolation (IOMMU)|Planned|The tables are found, nothing is enforced.|
-|Drivers from Linux in a virtual machine|Planned|The guest boots in a test build and gets one USB device; it never sees an address of Toren's memory. The code is left out of the ordinary kernel ([DRIVER_VM.md](DRIVER_VM.md)). This is something else than running Linux programs, which needs no virtual machine.|
+|Drivers from Linux in a virtual machine|Partly|Linux gets USB devices for the network, over Toren's own USB driver, and never sees an address of Toren's memory. Other cards need device isolation (IOMMU) first. Runs on the ordinary image, on CPUs with VT-x or AMD-V. The kernel that runs the guest is trusted, the guest is not ([DRIVER_VM.md](DRIVER_VM.md)). This is something else than running Linux programs, which needs no virtual machine.|
 
 ### Data and cryptography
 

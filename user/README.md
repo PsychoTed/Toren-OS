@@ -257,6 +257,17 @@ cargo test --locked --manifest-path user/Cargo.toml -p net-service
 The kernel starts it at boot; no driver offers a link yet. Its deepest call path fits the 16 KiB
 stack; the largest single frame is 1.2 KiB (release build, 2026-12-22).
 
+## Pages from the web
+
+`fetch` shows a page over HTTP or HTTPS for the shell command of that name. It has a network capability and nothing else. Two
+libraries do the work, and other programs can use them: `toren-net` speaks `net-service`'s protocol without a heap, and
+`toren-web` opens a connection to a web server, with `toren-tls` ([ADR-0059](../docs/adr/0059-tls-for-programs.md)) for `https`. The feature
+`test-authority` is only for the QEMU case `usb-net` (`make test-fetch`).
+
+```text
+cargo test --locked --manifest-path user/Cargo.toml -p toren-net -p toren-tls
+```
+
 ## Driver VM
 
 `vm-host` ([docs/DRIVER_VM.md](../docs/DRIVER_VM.md)) loads Linux into a virtual machine (ADR-0044) and imitates the

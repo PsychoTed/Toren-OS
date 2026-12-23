@@ -40,18 +40,11 @@ fn main() {}
 #[cfg(any(test, target_os = "none"))]
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod devices;
-#[cfg(any(test, target_os = "none"))]
-#[cfg_attr(not(target_os = "none"), allow(dead_code))]
-mod http;
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod json;
 #[cfg(any(test, target_os = "none"))]
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod line;
-#[cfg(target_os = "none")]
-#[path = "../../net-protocol.rs"]
-#[allow(dead_code)] // the service's side
-mod net_protocol;
 #[cfg(any(test, target_os = "none"))]
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod text;
