@@ -7,7 +7,7 @@
 
 ## Context
 
-`net-service` gets an address and answers `ping`, but no program can open a connection. Apps, Linux programs and a browser all need it, and all should go through the same rules. Steps 1 and 2 are built, and UDP of step 3.
+`net-service` gets an address and answers `ping`, but no program can open a connection. Apps, Linux programs and a browser all need it, and all should go through the same rules. Steps 1 to 3 are built.
 
 ## Decision
 
@@ -36,10 +36,9 @@
    | `STATE` | What can be done now (read, write, accept), how many bytes wait, and why it ended: refused, unreachable, reset and timed out are different answers |
    | `ADDRESS` | The socket's own address and port, and the other side's |
    | `SHUTDOWN`, `OPTIONS` | Ends one direction; no delay, keep alive |
-   | `LOOKUP` | Takes and answers with a whole DNS message |
 
    A change after the last `STATE`, `SEND` or `RECEIVE` raises the bits again, so a program that asks and then sleeps misses nothing. Addresses have 16 bytes from the start, so IPv6 needs no new protocol.
-7. **`net-service` looks up the names,** also for Linux programs: their `/etc/resolv.conf` says `127.0.0.1`, and the runtime hands those questions to `LOOKUP`. That makes a later rule such as "only example.com" (ADR-0027) possible.
+7. **`net-service` looks up the names,** also for Linux programs: their resolver asks `127.0.0.1`, as it does without a `/etc/resolv.conf`. `net-service` takes a datagram to port 53 of this machine as a question for the network's name servers, checks it, and gives the answer to the same socket. That makes a later rule such as "only example.com" (ADR-0027) possible.
 8. **Data goes in messages.** One holds about 4 KB and a round trip took about 20 µs on a machine with an i5-7200U, which bounds it at roughly 200 MB/s, more than Wi-Fi or a gigabit cable. Shared memory would be faster, and is more code that reads what an untrusted program writes. It comes only if a measurement asks for it.
 9. **Limits:** 64 sockets in all and 32 for each program: a program's table has 255 entries, and `net-service` needs one for each socket and one for each notification. TCP gets 128 KiB for what comes in and 32 KiB for what goes out, at most 10 MiB, taken when a socket is opened. What fits in the first bounds a download to that much for each round trip: 32 KiB would be 13 Mbit/s at 20 ms, 128 KiB are 50. What a program does not read fills only its own socket.
    A UDP socket keeps up to 64 KiB of datagrams that wait for the program, and loses the ones after that.
@@ -55,7 +54,7 @@
 
 1. The two points above.
 2. `connect` for TCP, with a shell command that fetches a page over HTTP. In the test a server in QEMU's own network answers.
-3. UDP and `LOOKUP`.
+3. UDP, and the questions of a program's own resolver.
 4. The rights in the app manifest, the question for `local`, then `listen`.
 5. The Linux library.
 6. IPv6.
