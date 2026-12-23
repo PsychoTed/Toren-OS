@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The programs that know of each other.
+
+use crate::{Children, Detail, HostError, Info, Status, Target};
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::vec::Vec;
+use linux_raw_sys::general as raw;
+
+struct Program {
+    parent: u32,
+    group: u32,
+    signals: VecDeque<Info>,
+    ended: Option<Status>,
+}
+
+/// What a host needs for [`Processes`](crate::Processes) when it has several programs. The first number is
+/// always that of the program that asks. It panics if that one does not exist.
+pub struct ProgramTable {
+    programs: BTreeMap<u32, Program>,
+    next: u32,
+    user: u32,
+    signalled: Vec<u32>,
+}
+
+impl ProgramTable {
+    /// One program with this number, in a group of its own and without a parent. All are the same user's.
+    pub fn new(first: u32, user: u32) -> ProgramTable {
+        let mut table = ProgramTable {
+            programs: BTreeMap::new(),
+            next: first,
+            user,
+            signalled: Vec::new(),
+        };
+        table.add(0, first);
+        table
+    }
+
+    fn add(&mut self, parent: u32, group: u32) -> u32 {
+        let pid = self.new_number();
+        let program = Program {
+            parent,
+            group,
+            signals: VecDeque::new(),
+            ended: None,
+        };
+        self.programs.insert(pid, program);
+        pid
+    }
+
+    /// A number that no program and no thread has, for a thread.
+    pub fn new_number(&mut self) -> u32 {
+        self.next += 1;
+        self.next - 1
+    }
+
+    /// A new child.
+    pub fn fork(&mut self, pid: u32) -> u32 {
+        let group = self.get(pid).group;
+        self.add(pid, group)
+    }
+
+    fn get(&mut self, pid: u32) -> &mut Program {
+        self.programs.get_mut(&pid).expect("a program that exists")
+    }
+
+    /// Whether it runs.
+    pub fn runs(&self, pid: u32) -> bool {
+        self.programs.get(&pid).is_some_and(|p| p.ended.is_none())
+    }
+
+    pub fn parent(&mut self, pid: u32) -> u32 {
+        self.get(pid).parent
+    }
+
+    pub fn group(&self, of: u32) -> Result<u32, HostError> {
+        self.programs
+            .get(&of)
+            .map(|p| p.group)
+            .ok_or(HostError::NotFound)
+    }
+
+    pub fn set_group(&mut self, pid: u32, of: u32, group: u32) -> Result<(), HostError> {
+        let exists = self.programs.values().any(|p| p.group == group);
+        let program = self.programs.get_mut(&of);
+        let program = program.filter(|p| of == pid || p.parent == pid);
+        let program = program.ok_or(HostError::NotFound)?;
+        if of != group && !exists {
+            return Err(HostError::Denied);
+        }
+        program.group = group;
+        Ok(())
+    }
+
+    pub fn send(&mut self, pid: u32, target: Target, info: Info) -> Result<(), HostError> {
+        let wanted = |(to, program): &(&u32, &Program)| match target {
+            Target::Process(target) => **to == target,
+            Target::Group(group) => program.group == group,
+            Target::Others => **to != pid,
+        };
+        let found: Vec<u32> = self
+            .programs
+            .iter()
+            .filter(wanted)
+            .map(|(to, _)| *to)
+            .collect();
+        if found.is_empty() {
+            return Err(HostError::NotFound);
+        }
+        for to in found {
+            self.deliver(pid, to, info);
+        }
+        Ok(())
+    }
+
+    fn deliver(&mut self, from: u32, to: u32, info: Info) {
+        // 0 is only a question.
+        if info.signal == 0 || !self.runs(to) {
+            return;
+        }
+        self.get(to).signals.push_back(info);
+        if from != to {
+            self.signalled.push(to);
+        }
+    }
+
+    /// The programs that got a signal from another one since the last call. They may be running, so the
+    /// host has to interrupt them. A number can be there twice, or belong to a program that has ended.
+    pub fn signalled(&mut self) -> Vec<u32> {
+        core::mem::take(&mut self.signalled)
+    }
+
+    pub fn next_signal(&mut self, pid: u32) -> Option<Info> {
+        self.get(pid).signals.pop_front()
+    }
+
+    fn children(&self, pid: u32, which: Children) -> impl Iterator<Item = (u32, &Program)> {
+        self.programs.iter().filter_map(move |(child, program)| {
+            let wanted = match which {
+                Children::Any => true,
+                Children::Process(pid) => *child == pid,
+                Children::Group(group) => program.group == group,
+            };
+            (program.parent == pid && wanted).then_some((*child, program))
+        })
+    }
+
+    /// Whether [`ProgramTable::reap`] has an answer ([`Source::Child`](crate::Source::Child)).
+    pub fn can_reap(&self, pid: u32, which: Children) -> bool {
+        let mut children = self.children(pid, which).peekable();
+        children.peek().is_none() || children.any(|(_, child)| child.ended.is_some())
+    }
+
+    pub fn reap(&mut self, pid: u32, which: Children) -> Result<Option<(u32, Status)>, HostError> {
+        let mut children = self.children(pid, which).peekable();
+        children.peek().ok_or(HostError::NotFound)?;
+        let ended = children.find_map(|(child, program)| Some((child, program.ended?)));
+        drop(children);
+        if let Some((child, _)) = ended {
+            self.programs.remove(&child);
+        }
+        Ok(ended)
+    }
+
+    /// The program has ended. The parent is told, and has to [`ProgramTable::reap`] it.
+    pub fn end(&mut self, pid: u32, status: Status) {
+        let program = self.get(pid);
+        program.ended = Some(status);
+        let parent = program.parent;
+        self.programs.retain(|_, program| {
+            let orphan = program.parent == pid;
+            if orphan {
+                program.parent = 0;
+            }
+            !orphan || program.ended.is_none()
+        });
+        if !self.programs.contains_key(&parent) {
+            self.programs.remove(&pid);
+            return;
+        }
+        let (code, status) = match status {
+            Status::Exit(status) => (raw::CLD_EXITED, status.into()),
+            Status::Killed(signal) => (raw::CLD_KILLED, signal as i32),
+        };
+        let detail = Detail::Child {
+            pid,
+            user: self.user,
+            status,
+        };
+        let info = Info {
+            signal: raw::SIGCHLD,
+            code: code as i32,
+            detail,
+        };
+        self.deliver(pid, parent, info);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KILL: Info = Info {
+        signal: raw::SIGKILL,
+        code: 0,
+        detail: Detail::None,
+    };
+
+    #[test]
+    fn groups_and_signals() {
+        let mut t = ProgramTable::new(10, 1000);
+        let (a, thread, b) = (t.fork(10), t.new_number(), t.fork(10));
+        assert_eq!((a, thread, b), (11, 12, 13));
+        assert_eq!((t.parent(10), t.parent(b)), (0, 10));
+        assert_eq!(
+            (t.group(a), t.group(thread)),
+            (Ok(10), Err(HostError::NotFound))
+        );
+
+        // Only its own and its children's, and a new group has the number of its first program.
+        assert_eq!(t.set_group(a, b, b), Err(HostError::NotFound));
+        assert_eq!(t.set_group(10, a, 99), Err(HostError::Denied));
+        assert_eq!(t.set_group(10, a, a), Ok(()));
+        assert_eq!(t.set_group(b, b, a), Ok(()));
+
+        assert_eq!(t.send(a, Target::Group(a), KILL), Ok(()));
+        // Not itself: it looks at the end of its call.
+        assert_eq!(t.signalled(), [b]);
+        assert_eq!(
+            (t.next_signal(a), t.next_signal(b)),
+            (Some(KILL), Some(KILL))
+        );
+        assert_eq!(
+            t.send(a, Target::Others, Info { signal: 0, ..KILL }),
+            Ok(())
+        );
+        assert_eq!((t.next_signal(10), t.signalled()), (None, Vec::new()));
+        assert_eq!(
+            t.send(a, Target::Process(thread), KILL),
+            Err(HostError::NotFound)
+        );
+    }
+
+    #[test]
+    fn ends() {
+        let mut t = ProgramTable::new(1, 1000);
+        let a = t.fork(1);
+        let [b, c] = [t.fork(a), t.fork(a)];
+        assert!(!t.can_reap(a, Children::Any) && t.can_reap(b, Children::Any));
+        assert_eq!(t.reap(a, Children::Any), Ok(None));
+        t.end(b, Status::Exit(3));
+        assert!(t.can_reap(a, Children::Process(b)) && !t.can_reap(a, Children::Process(c)));
+        assert_eq!(t.signalled(), [a]);
+        let detail = Detail::Child {
+            pid: b,
+            user: 1000,
+            status: 3,
+        };
+        assert_eq!(t.next_signal(a).map(|info| info.detail), Some(detail));
+        // It stays until its parent asks or ends.
+        assert!(!t.runs(b) && t.send(a, Target::Process(b), KILL).is_ok());
+        t.end(a, Status::Killed(9));
+        assert_eq!((t.group(b), t.parent(c)), (Err(HostError::NotFound), 0));
+        assert_eq!(t.reap(1, Children::Any), Ok(Some((a, Status::Killed(9)))));
+        assert_eq!(t.reap(1, Children::Any), Err(HostError::NotFound));
+        // Nobody asks for these.
+        t.end(c, Status::Exit(0));
+        t.end(1, Status::Exit(0));
+        assert!(t.programs.is_empty());
+    }
+}
