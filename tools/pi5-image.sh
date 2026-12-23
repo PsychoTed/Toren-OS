@@ -50,18 +50,43 @@ mcopy -i "$work/fat" "$work/config.txt" "$PI_FIRMWARE/bcm2712-rpi-5-b.dtb" "$PI_
 mcopy -i "$work/fat" "$UBOOT" ::/u-boot.bin
 mcopy -i "$work/fat" "$PI_FIRMWARE/bcm2712d0.dtbo" ::/overlays/
 
-# A partition table with that one FAT32 partition, 1 MiB in.
+# The rest is a partition for the user's files and settings, with a new file system. It is made here
+# because Toren never formats a real disk by itself. FILES_MIB is its size.
+files_mib=${FILES_MIB:-2048}
+fat_bytes=$(stat -c %s "$work/fat")
+files_at=$((1048576 + fat_bytes)) files_bytes=$((files_mib * 1048576))
 rm -f "$image"
-truncate -s $(($(stat -c %s "$work/fat") + 1048576)) "$image"
-sectors=$(($(stat -c %s "$work/fat") / 512))
-python3 -I - "$image" "$sectors" <<'EOF'
-import struct, sys
-with open(sys.argv[1], "r+b") as disk:
-    disk.seek(446)
-    # Active, type 0x0c (FAT32 by sector number); 0xfe 0xff 0xff: no cylinders and heads.
-    disk.write(struct.pack("<B3sB3sII", 0x80, b"\xfe\xff\xff", 0x0C, b"\xfe\xff\xff", 2048, int(sys.argv[2])))
-    disk.seek(510)
-    disk.write(b"\x55\xaa")
-EOF
+truncate -s $((files_at + files_bytes + 1048576)) "$image"
+cargo run --quiet --locked --release --manifest-path user/Cargo.toml -p tfs-server -- "$image" "$files_at" "$files_bytes"
 dd if="$work/fat" of="$image" bs=1M seek=1 conv=notrunc,sparse status=none
+
+# GPT, which Toren wants for its partition, and in the old table the FAT partition too: what
+# the Pi's firmware and Windows look at. The card is larger than the image; Toren takes the table
+# as made for a smaller disk.
+python3 -I - "$image" "$fat_bytes" "$files_bytes" <<'EOF'
+import os, struct, sys, uuid
+from zlib import crc32
+image, fat, files = sys.argv[1], int(sys.argv[2]) // 512, int(sys.argv[3]) // 512
+last = os.path.getsize(image) // 512 - 1
+def entry(kind, first, sectors, name):
+    return struct.pack("<16s16sQQQ72s", uuid.UUID(kind).bytes_le, uuid.uuid4().bytes_le,
+                       first, first + sectors - 1, 0, name.encode("utf-16-le"))
+entries = (entry("C12A7328-F81F-11D2-BA4B-00A0C93EC93B", 2048, fat, "Toren boot")
+           + entry("74FEEB0D-DC47-4976-8AAB-AE87B2058072", 2048 + fat, files, "Toren TFS")).ljust(128 * 128, b"\0")
+disk_id = uuid.uuid4().bytes_le
+def header(here, other, table):
+    def pack(crc):
+        return struct.pack("<8sIIIIQQQQ16sQIII", b"EFI PART", 0x10000, 92, crc, 0, here, other, 34,
+                           last - 33, disk_id, table, 128, 128, crc32(entries))
+    return pack(crc32(pack(0))).ljust(512, b"\0")
+def old(active, kind, first, sectors):
+    # 0xfe 0xff 0xff: no cylinders and heads.
+    return struct.pack("<B3sB3sII", active, b"\xfe\xff\xff", kind, b"\xfe\xff\xff", first, sectors)
+with open(image, "r+b") as disk:
+    disk.seek(446)
+    disk.write((old(0x80, 0x0C, 2048, fat) + old(0, 0xEE, 1, 2047)).ljust(64, b"\0") + b"\x55\xaa")
+    disk.write(header(1, last, 2) + entries)
+    disk.seek((last - 32) * 512)
+    disk.write(entries + header(last, 1, last - 32))
+EOF
 echo "Done: $image"

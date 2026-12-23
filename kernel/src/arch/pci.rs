@@ -1917,6 +1917,16 @@ pub(super) fn peek<const N: usize>(base: u64, registers: [u64; N]) -> Option<[u3
     Some(values)
 }
 
+/// Write one register of a device before any driver has it.
+#[cfg(target_arch = "aarch64")]
+pub(super) fn poke(base: u64, at: u64, value: u32) -> Option<()> {
+    let page = (base + at) & !(PAGE_SIZE - 1);
+    with_pci_alias(page, AliasAccess::Immediate, || {
+        // SAFETY: a register in the page that is mapped at the alias.
+        unsafe { core::ptr::without_provenance_mut::<u32>((PROBE_VA + (base + at - page)) as usize).write_volatile(value.to_le()) }
+    }).ok()
+}
+
 /// Keep the entire firmware-advertised ECAM aperture out of writable
 /// physical mappings, including buses the scanner did not visit.
 pub(crate) fn ecam_overlaps(start: u64, end: u64) -> bool {

@@ -72,6 +72,45 @@ fn outbound(bar: u64, bus: [u32; 2], base_limit: u32, above: [u32; 2]) -> Option
     (first != 0 && at + BAR1_SIZE <= size).then_some((first << 20) + at)
 }
 
+/// What the firmware left of the network port, for the boot log.
+fn ethernet(base: u64) {
+    const CLOCKS: u64 = 0x1_8000;
+    const PLL: u64 = 0x2_0000;
+    const PINS: u64 = 0xd_4000;
+    const MAC: u64 = 0x10_0000;
+    const SETUP: u64 = 0x10_4000;
+    let show = |what: &str, at: u64, registers: [u64; 6]| match pci::peek(base + at, registers) {
+        Some(v) => crate::println!("RP1: net {what}: {:x} {:x} {:x} {:x} {:x} {:x}", v[0], v[1], v[2], v[3], v[4], v[5]),
+        None => crate::println!("RP1: net {what}: not mapped"),
+    };
+    show("clocks", CLOCKS, [0x14, 0x64, 0x68, 0x70, 0x134, 0x138]);
+    show("pll", PLL, [0x0, 0x4, 0x8, 0xc, 0x10, 0x14]);
+    show("reset pin", PINS, [0x20, 0x24, 0x1_0000, 0x1_0004, 0x1_0008, 0x1_c014]);
+    show("mac", MAC, [0xfc, 0x00, 0x04, 0x08, 0x0c, 0x10]);
+    show("mac", MAC, [0x54, 0x88, 0x8c, 0x284, 0x290, 0x294]);
+    show("setup", SETUP, [0x00, 0x04, 0x08, 0x0c, 0x10, 0x14]);
+    // The chip on the port, through the MAC's management registers: turn them on with the
+    // slowest clock, and read it at address 1.
+    let mac = base + MAC;
+    let phy = |register: u32| {
+        pci::poke(mac, 0x34, 0x6002_0000 | 1 << 23 | register << 18)?;
+        for _ in 0..10 {
+            super::smp::delay_ms(1);
+            if pci::peek(mac, [0x08])?[0] & 1 << 2 != 0 {
+                return Some(pci::peek(mac, [0x34])?[0] & 0xffff);
+            }
+        }
+        None
+    };
+    let ready = pci::peek(mac, [0x00, 0x04]).and_then(|[control, config]| {
+        pci::poke(mac, 0x04, config | 7 << 18)?;
+        pci::poke(mac, 0x00, control | 1 << 4)
+    });
+    if ready.is_some() {
+        crate::println!("RP1: net phy: {:x?}", [0, 1, 2, 3, 5, 10].map(phy));
+    }
+}
+
 /// Give the USB controllers to `arch::pci`. The error is for the boot log.
 pub fn init() -> Result<(), &'static str> {
     let Some(host) = platform::get().pi_pcie else { return Err("the device tree has no usable generic PCIe host") };
@@ -142,6 +181,7 @@ pub fn init() -> Result<(), &'static str> {
     }
 
     msi::poll_instead();
+    ethernet(base);
     let mut found = 0;
     for (device, at) in USB.into_iter().enumerate() {
         let base = base + at;

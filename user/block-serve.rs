@@ -266,7 +266,12 @@ fn probe(
                 state.blocks,
                 if state.read_only { ", read-only" } else { "" }
             ));
-            if table.status != 0 {
+            if table.status == gpt::BACKUP_MOVED {
+                report(format_args!(
+                    "{name}: the partition table was made for a smaller disk; the space after it \
+                     is not used\n"
+                ));
+            } else if table.status != 0 {
                 report(format_args!(
                     "{name}: WARNING the partition table is not intact ({}): the Toren \
                      partition is served read-only until it is repaired\n",
@@ -810,7 +815,7 @@ fn fat_writable(
     }
     let table = state.table;
     let allowed = match kind {
-        PartKind::Gpt(guid) => table.fat_writable() && gpt::fat_type(Some(&guid), 0),
+        PartKind::Gpt(guid) => table.writable() && gpt::fat_type(Some(&guid), 0),
         PartKind::Mbr(byte) => table.kind == Kind::Mbr && gpt::fat_type(None, byte),
         PartKind::Whole => false,
     };
@@ -1230,6 +1235,7 @@ fn table(
     let table = read.unwrap_or(Table::none());
     state.table = table;
     if !table.writable()
+        || table.status != 0
         || table.used != 2
         || table.toren != Some((1, layout.toren.0, layout.toren.1))
     {

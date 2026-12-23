@@ -19,7 +19,7 @@ x86-64 work and is not part of the 0.5 goal.
 | Programs | all but three run: the shell, file, settings and network services, the desktop and the apps. `linux-runtime`, `vm-host` and the installer are x86-64 only |
 | PCIe | works in QEMU: generic ECAM host, message interrupts through GICv2m. Not line interrupts |
 | USB with keyboard, mouse and hubs | works in QEMU, with the same driver process as on x86-64 |
-| Storage | the virtio, AHCI and NVMe driver processes pass their tests; a disk pool has not been tried |
+| Storage | the virtio, AHCI, NVMe and SD driver processes pass their tests; files on an SD card are there after a restart |
 | Real-time clock | not yet: `date` has no reading |
 | Raspberry Pi 5 | starts to the prompt on all four cores (8 GB model). The desktop works, with a USB keyboard and mouse through RP1 |
 
@@ -28,7 +28,8 @@ x86-64 work and is not part of the 0.5 goal.
 `make run-arm` boots to the shell in a QEMU window with a USB keyboard and mouse. The terminal it was started from
 is the serial port and works too. The desktop:
 `make run-arm CMDLINE_ARM="lang=en keymap=us gui-desktop"`. `make test-arm` runs the cases of `tests/aarch64.sh`
-([TESTING.md](TESTING.md)). `make user-arm` builds the programs into `build/arm-user`. Both need `qemu-system-arm`, `qemu-efi-aarch64` and `mtools`.
+([TESTING.md](TESTING.md)). `make user-arm` builds the programs into `build/arm-user`. Both need `qemu-system-arm`, `qemu-efi-aarch64`,
+`mtools` and `gdisk`.
 
 QEMU has no Raspberry Pi 5 (its newest model is the Pi 4B), so the machine is `virt` made as similar as it can be:
 Cortex-A76, GICv2, device tree and no ACPI.
@@ -74,9 +75,8 @@ Cortex-A76, GICv2, device tree and no ACPI.
 ## Next
 
 1. **Raspberry Pi 5:** interrupts for USB instead of polling, the network port.
-2. **Storage on the Pi**: its SD card controller has no driver.
-3. **Graphics** (V3D 7.1): a route is not chosen.
-4. **Linux programs.** Toren runs x86-64 ones through a library of its own (`linux-runtime`). On the Pi they have to
+2. **Graphics** (V3D 7.1): a route is not chosen.
+3. **Linux programs.** Toren runs x86-64 ones through a library of its own (`linux-runtime`). On the Pi they have to
    be aarch64 programs, and the library has to be ported first: it has x86-64 entry code and uses the x86-64 system
    call numbers, which differ on aarch64. x86-64 programs do not run on aarch64 without an emulator.
 
@@ -112,4 +112,13 @@ the GPIO header sit in the RP1 chip behind PCIe.
   memory, and the ordinary driver process gets it. DMA memory is mapped uncached, and devices see it
   0x10_0000_0000 higher. Interrupts are not routed yet: the drivers look at every timer tick (100 a second). In QEMU the
   same path runs with a stand-in controller; the RP1 part itself can only be tried on a Pi, where a keyboard and a mouse work.
+- **The memory card** (`arch/aarch64/sd.rs`) is a standard SD host controller at a fixed address, so the same
+  driver as for a card reader on PCI gets it ([STORAGE_DRIVERS.md](STORAGE_DRIVERS.md), "SD cards"). Its interrupt is
+  a line, which the kernel sets to count rises.
+- **Files on the card.** `tools/pi5-image.sh` makes two partitions: the boot files, marked as an EFI system
+  partition, which Toren never writes, and one with a new, empty file system for files and settings. It is
+  made on the build host because Toren never formats a real disk by itself. It is not encrypted: encryption comes
+  with an installer for aarch64. **Writing a new image to the card replaces the files too.** To update only Toren, copy the
+  new files over the old ones in the boot partition; the image has an old-style partition table beside the GPT, so
+  that every computer shows it.
 - **Random numbers** (`arch/aarch64/rng.rs`): the chip's RNG200 seeds the kernel's generator, as RDSEED does on x86-64.
