@@ -128,7 +128,10 @@ jobs:
         run: python3 -I tools/check-menu-growth.py .
       - name: Freestanding ELF checks
         env:
-          RUSTFLAGS: "-C relocation-model=pic"
+          # As in the Makefile.
+          RUSTFLAGS: '-C relocation-model=pic --cfg curve25519_dalek_backend="serial"'
+          LIBCRUX_DISABLE_SIMD256: 1
+          LIBCRUX_DISABLE_SIMD128: 1
         run: |
           cargo clippy --locked --manifest-path user/Cargo.toml --release --target x86_64-unknown-none -- -D warnings
           cargo build --locked --manifest-path user/Cargo.toml --release --target x86_64-unknown-none
