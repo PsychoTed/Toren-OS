@@ -9,6 +9,8 @@
 //! "zero blocks" that no extent covers are written as zeros (the FAT region must be all zeros
 //! where it is free); other uncovered blocks (free clusters) are not written at all.
 
+use crate::settings::Settings;
+
 pub const MAGIC: &[u8; 16] = b"TOREN-ESP-SPARS2";
 pub const BLOCK: usize = 4096;
 const HEAD: usize = 48;
@@ -82,26 +84,13 @@ impl<'a> Image<'a> {
     }
 
     /// The block that holds `toren/boot.conf` (ADR-0028, the boot tier), with the file
-    /// rewritten for this install's language and keyboard layout: its block number and the
-    /// whole block. The file keeps its size (padded with newlines), so the FAT stays valid
-    /// and no FAT writer is needed. `None` for a code that is not 1-8 lowercase letters or
-    /// digits, or a file that is not in the image's data.
-    pub fn boot_conf(&self, lang: &str, keymap: &str) -> Option<(u64, [u8; BLOCK])> {
-        let code = |c: &str| {
-            (1..=8).contains(&c.len())
-                && c.bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-        };
-        if !code(lang) || !code(keymap) {
-            return None;
-        }
+    /// rewritten with `settings`: its block number and the whole block. The file keeps its
+    /// size (padded with newlines), so the FAT stays valid and no FAT writer is needed.
+    /// `None` when the text does not fit, or for a file that is not in the image's data.
+    pub fn boot_conf(&self, settings: &Settings) -> Option<(u64, [u8; BLOCK])> {
         let (at, len) = self.boot_conf;
         let number = at / BLOCK as u64;
-        let run = self
-            .runs()
-            .find(|r| r.data.is_some() && (r.first..r.first + r.count).contains(&number))?;
-        let from = (number - run.first) as usize * BLOCK;
-        let mut block: [u8; BLOCK] = run.data?[from..from + BLOCK].try_into().ok()?;
+        let mut block: [u8; BLOCK] = self.block(number)?.try_into().ok()?;
         let file = &mut block[(at % BLOCK as u64) as usize..][..len];
         let mut text = Text(file, 0);
         use core::fmt::Write;
@@ -109,12 +98,22 @@ impl<'a> Image<'a> {
             text,
             "# Toren OS boot settings (ADR-0028): read before the disk is unlocked.\n\
              # Not secret and not encrypted. Written by the installer.\n\
-             schema = 1\nlang = \"{lang}\"\nkeymap = \"{keymap}\"\n"
+             schema = 1\n{}",
+            settings.lines()
         )
         .ok()?;
         let end = text.1;
         file[end..].fill(b'\n');
         Some((number, block))
+    }
+
+    /// Block `number` when the image has data for it.
+    pub fn block(&self, number: u64) -> Option<&'a [u8]> {
+        let run = self
+            .runs()
+            .find(|r| (r.first..r.first + r.count).contains(&number))?;
+        let from = (number - run.first) as usize * BLOCK;
+        run.data?.get(from..from + BLOCK)
     }
 
     /// Every range to write, in block order: the extents with their data, and zeros for the
@@ -291,7 +290,8 @@ mod tests {
     fn boot_conf_is_rewritten_in_place() {
         let bytes = build(100, 2, &[(4, 2), (50, 1)]);
         let image = Image::parse(&bytes).unwrap();
-        let (number, block) = image.boot_conf("sv", "se").unwrap();
+        let sv = Settings::new("sv", "se").unwrap();
+        let (number, block) = image.boot_conf(&sv).unwrap();
         assert_eq!(number, 4);
         // Bytes outside the file are the image's own.
         assert!(
@@ -303,8 +303,13 @@ mod tests {
         let file = core::str::from_utf8(&block[100..612]).unwrap();
         assert!(file.contains("lang = \"sv\"\nkeymap = \"se\"\n"));
         assert!(file.ends_with("\n\n"));
-        assert!(image.boot_conf("SV", "se").is_none());
-        assert!(image.boot_conf("sv", "s\"e").is_none());
-        assert!(image.boot_conf("", "se").is_none());
+        // The longest settings there can be still fit after the comments.
+        let mut long = sv.clone();
+        for n in b'a'..=b'z' {
+            let key = [n; 16];
+            long.set(core::str::from_utf8(&key).unwrap(), "12345678");
+        }
+        assert!(long.lines().len() > 200);
+        assert!(image.boot_conf(&long).is_some());
     }
 }

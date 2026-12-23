@@ -2,6 +2,7 @@
 
 //! The program's file descriptors, and the open files they stand for.
 
+use crate::inet::Inet;
 use crate::paths::Location;
 use crate::ready::Epoll;
 use crate::sockets::Socket;
@@ -65,6 +66,8 @@ pub enum Object {
     Device(Device),
     Pipe(Pipe, End),
     Socket(Socket),
+    /// A socket for the network. Only the process that made it can use it.
+    Inet(Inet),
     /// `eventfd`. Reading takes all of the value, or one at a time.
     Counter {
         counter: Counter,
@@ -100,7 +103,9 @@ impl Object {
             Object::Counter { counter, .. } | Object::Timer { counter, .. } => {
                 (Some(Hold::Counter(*counter)), None)
             }
-            Object::Console { .. } | Object::Device(_) | Object::Epoll(_) => (None, None),
+            Object::Console { .. } | Object::Device(_) | Object::Epoll(_) | Object::Inet(_) => {
+                (None, None)
+            }
         };
         one.into_iter()
             .chain(socket.into_iter().flat_map(Socket::holds))
@@ -109,6 +114,11 @@ impl Object {
     /// Hold the host's things once more.
     pub fn hold(&self, host: &mut impl Host) {
         self.holds().for_each(|hold| hold.add(host));
+        if let Object::Inet(inet) = self
+            && let Some(network) = host.network()
+        {
+            network.hold(inet.socket);
+        }
     }
 
     /// Give them back.
@@ -131,6 +141,11 @@ impl Object {
 
     fn release_own(&self, host: &mut impl Host) {
         self.holds().for_each(|hold| hold.release(host));
+        if let Object::Inet(inet) = self
+            && let Some(network) = host.network()
+        {
+            network.release(inet.socket);
+        }
     }
 }
 
@@ -292,6 +307,26 @@ impl Descriptors {
                 Object::Folder(location) => Some(location),
                 _ => None,
             })
+    }
+
+    /// The sockets for the network, one for each open file.
+    pub(crate) fn inet_sockets_mut(&mut self) -> impl Iterator<Item = &mut Inet> {
+        let opens = self.opens.iter_mut().flatten();
+        opens.filter_map(|(open, _)| match &mut open.object {
+            Object::Inet(inet) => Some(inet),
+            _ => None,
+        })
+    }
+
+    /// Give those back that were held for a copy of the table in another process, which cannot use them.
+    pub(crate) fn release_inet(&self, host: &mut impl Host) {
+        for (open, _) in self.opens.iter().flatten() {
+            if let Object::Inet(inet) = &open.object
+                && let Some(network) = host.network()
+            {
+                network.release(inet.socket);
+            }
+        }
     }
 
     /// What all of them hold of the host's.

@@ -23,8 +23,8 @@ const EVENT: usize = 12;
 const MAX_EVENTS: u32 = 1 << 20;
 
 /// There is something to read. `epoll` uses the same numbers as `poll`.
-const INPUT: u32 = raw::POLLIN | raw::POLLRDNORM;
-const OUTPUT: u32 = raw::POLLOUT | raw::POLLWRNORM;
+pub(crate) const INPUT: u32 = raw::POLLIN | raw::POLLRDNORM;
+pub(crate) const OUTPUT: u32 = raw::POLLOUT | raw::POLLWRNORM;
 /// Reported even if the program did not ask.
 const ALWAYS: u32 = raw::POLLERR | raw::POLLHUP;
 /// Not events, but how `epoll` reports them.
@@ -57,16 +57,16 @@ struct Event {
 }
 
 /// The state of one descriptor.
-struct State {
-    ready: u32,
+pub(crate) struct State {
+    pub ready: u32,
     /// How often its input and its output changed.
-    changes: [u64; 2],
+    pub changes: [u64; 2],
     /// Changes with these. Empty for what is always ready.
-    sources: Vec<Source>,
+    pub sources: Vec<Source>,
 }
 
 impl State {
-    fn always(ready: u32) -> State {
+    pub fn always(ready: u32) -> State {
         State {
             ready,
             changes: [0; 2],
@@ -75,7 +75,7 @@ impl State {
     }
 }
 
-fn when(ready: bool, events: u32) -> u32 {
+pub(crate) fn when(ready: bool, events: u32) -> u32 {
     if ready { events } else { 0 }
 }
 
@@ -154,6 +154,7 @@ impl Process {
                 }
                 (None, None) => State::always(OUTPUT | raw::POLLHUP),
             },
+            Object::Inet(inet) => inet.poll(host),
             Object::Counter { counter, .. } => {
                 let state = host.pipes().counter(*counter);
                 // The largest value is one below what `read` could not give.

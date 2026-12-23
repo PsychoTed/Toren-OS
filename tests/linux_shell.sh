@@ -57,9 +57,7 @@ for program in processes pipes locks sockets timers names passing; do
     head -c 100 /dev/zero | tr '\0' x > file
     ../../bin/linux-$program; echo "status $?"
     cd ..
-    # Toren's disk in RAM has 8 MiB, and the programs take most of it (DOS-265).
-    rm ../bin/linux-$program
 done
 
-echo '-- a large file, now that there is room'
+echo '-- a large file'
 seq 60000 > big; md5sum big; dd if=big bs=300000 2>/dev/null | md5sum

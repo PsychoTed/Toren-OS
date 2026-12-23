@@ -241,7 +241,7 @@ variants! {
         0 ConsoleInput 1 PipeReadable(0: pipe) 2 PipeWritable(0: pipe)
         3 PipeChanged(0: pipe, 1: end, 2: seen) 4 CounterChanged(0: counter, 1: seen)
         5 ListenerChanged(0: listener, 1: seen) 6 Child(0: children) 7 Unlocked(0: file, 1: lock)
-        8 Time(0: time)
+        8 Time(0: time) 9 NetChanged(0: socket, 1: came, 2: went)
     }
     Stream { 0 Output 1 Error }
     Device { 0 Null 1 Zero 2 Random }
@@ -358,8 +358,8 @@ impl<'a> Wire<'a> for Object {
                 6u8.put(out);
                 location.put(out);
             }
-            // `sendmsg` refuses it, and `take` would.
-            Object::Epoll(_) => 7u8.put(out),
+            // `sendmsg` refuses them, and `take` would.
+            Object::Epoll(_) | Object::Inet(_) => 7u8.put(out),
         }
     }
 

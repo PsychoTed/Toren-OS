@@ -167,6 +167,7 @@ updates close the way through the network and through a forged file. The way thr
    `boot.conf` and does not touch TFS or the partition table. Before it writes, it checks that the new system can read
    the disk's TFS. If the power goes, the disk does not start until the stick has been run again, and the way back is a stick with the
    older version. That is weaker than sections 1 and 2, but it is small, and it ends reinstallation at once.
+   *Built 2026-12-23:* [INSTALLER.md](../INSTALLER.md), "Update from the stick".
 2. **Two slots:** the new layout in the installer, the conversion, trial start and the previous version in the menu.
 3. **Signed update files, installed from the running Toren.** Nothing may write a slot from the running system before the signatures are checked.
 4. **The network.**

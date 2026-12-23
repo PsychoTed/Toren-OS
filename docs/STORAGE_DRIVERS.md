@@ -267,6 +267,12 @@ protocol; client side: `user/tfs-server/src/block.rs`.
     repeated; `TABLE` writes the new GPT and reads it back. Outside install
     mode, or before `ERASE`, they get `ERR_DENIED`. Nothing is served in
     install mode until `ERASE`.
+  * Update mode only (the partition server's `update` argument, in the "Update
+    Toren OS" boot, docs/INSTALLER.md): `OPEN(window, u32 part)` serves the EFI
+    system partition (1), or the Toren partition (2) read-only, on a disk with
+    an intact table and exactly the installer's layout; on any other disk it
+    gets `ERR_NO_VOLUME`. `ERASE` and `TABLE` get `ERR_DENIED`, and the driver
+    runs in `serve` mode, so it refuses writes to the table as well.
 * **Checks in the partition server and again in the driver (fail closed):** range against the partition and the disk with
   checked arithmetic (as `check_range` in TFS), window range, block size a
   whole number of device sectors, writes refused on a read-only device.

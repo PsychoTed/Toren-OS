@@ -214,6 +214,7 @@ impl Process {
             }
             // As on Linux, these can only be passed on.
             Object::Socket(_)
+            | Object::Inet(_)
             | Object::Counter { .. }
             | Object::Timer { .. }
             | Object::Epoll(_) => {
@@ -416,6 +417,7 @@ impl Process {
                 At::Next(open) => host.files().read_next(open, *node, buf)?,
                 At::Offset(offset) => host.files().read_file(*node, offset, buf)?,
             },
+            Object::Inet(inet) => self.receive_inet(host, inet, flags, buf)?.0,
             Object::Folder(_) => return Err(Errno::EISDIR),
             // Epoll; the others are not read here.
             _ => return Err(Errno::EINVAL),
@@ -475,6 +477,7 @@ impl Process {
                 At::Next(open) => host.files().write_next(open, *node, data)?,
                 At::Offset(offset) => host.files().write_file(*node, offset, data)?,
             }),
+            Object::Inet(inet) => self.send_inet(host, inet, flags, None, data),
             // Epoll; the others are not written here.
             _ => Err(Errno::EINVAL),
         }
@@ -630,6 +633,7 @@ impl Process {
             Object::Console { .. }
             | Object::Pipe(..)
             | Object::Socket(_)
+            | Object::Inet(_)
             | Object::Counter { .. }
             | Object::Timer { .. }
             | Object::Epoll(_) => Err(Errno::ESPIPE),
@@ -789,7 +793,7 @@ impl Process {
         let open = self.files.get(fd)?;
         let shared = open.shared;
         let end = match &open.object {
-            Object::Console { .. } | Object::Pipe(..) | Object::Socket(_) => {
+            Object::Console { .. } | Object::Pipe(..) | Object::Socket(_) | Object::Inet(_) => {
                 return Err(Errno::ESPIPE);
             }
             Object::Device(_)
@@ -986,6 +990,11 @@ impl Process {
                 self.memory.write(host, arg, &bytes.to_le_bytes())?;
                 return Ok(0);
             }
+            Object::Inet(inet) if int(request) == ioctl::FIONREAD => {
+                let bytes = self.inet_waiting(host, inet)?;
+                self.memory.write(host, arg, &bytes.to_le_bytes())?;
+                return Ok(0);
+            }
             _ => return Err(Errno::ENOTTY),
         }
         let (columns, rows) = host.console_size().ok_or(Errno::ENOTTY)?;
@@ -1089,7 +1098,7 @@ impl Process {
                     ..Stat::default()
                 }
             }
-            Object::Socket(_) => Stat {
+            Object::Socket(_) | Object::Inet(_) => Stat {
                 dev: 4,
                 ino: open.shared,
                 nlink: 1,
