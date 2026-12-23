@@ -122,6 +122,15 @@ pub enum Msg {
     NoWifi,
     WifiBroken,
     WifiPassword,
+    WifiRemember,
+    WifiRemembered,
+    WifiNotEncrypted,
+    WifiOpen,
+    WifiFull,
+    WifiUnknown,
+    WifiNotSaved,
+    WifiNone,
+    WifiForgotten,
     WifiJoining,
     WifiStillJoining,
     WifiStarting,
@@ -485,7 +494,10 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "inte en enskild dators adress",
         ),
         Msg::HelpWifi => ("Join a Wi-Fi network", "Ansluter till ett trådlöst nätverk"),
-        Msg::ArgWifi => ("[network | --leave]", "[nätverk | --leave]"),
+        Msg::ArgWifi => (
+            "[network | --leave | --list | --forget <network>]",
+            "[nätverk | --leave | --list | --forget <nätverk>]",
+        ),
         Msg::NoWifi => (
             "No Wi-Fi: this start of Toren has no driver VM",
             "Inget Wi-Fi: den här starten av Toren har ingen drivrutins-VM",
@@ -494,6 +506,36 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "The driver VM does not answer",
             "Drivrutins-VM:en svarar inte",
         ),
+        Msg::WifiRemember => (
+            "Remember this network? [y/N] ",
+            "Ska Toren minnas nätverket? [j/N] ",
+        ),
+        Msg::WifiRemembered => (
+            "Remembered. Toren joins it by itself after a start",
+            "Sparat. Toren ansluter själv efter en start",
+        ),
+        Msg::WifiNotEncrypted => (
+            "Not remembered: Toren keeps passwords only on an encrypted disk",
+            "Sparas inte: Toren sparar bara lösenord på en krypterad disk",
+        ),
+        Msg::WifiOpen => (
+            "Not remembered: without a password, anybody can have a network of that name",
+            "Sparas inte: utan lösenord kan vem som helst ha ett nätverk med det namnet",
+        ),
+        Msg::WifiFull => (
+            "Toren remembers 16 networks already. Remove one with: wifi --forget <network>",
+            "Toren minns redan 16 nätverk. Ta bort ett med: wifi --forget <nätverk>",
+        ),
+        Msg::WifiUnknown => (
+            "Toren does not remember a network of that name",
+            "Toren minns inget nätverk med det namnet",
+        ),
+        Msg::WifiNotSaved => (
+            "The remembered networks cannot be reached: the disk is locked or does not answer",
+            "De sparade nätverken går inte att nå: disken är låst eller svarar inte",
+        ),
+        Msg::WifiNone => ("Toren remembers no networks", "Toren minns inga nätverk"),
+        Msg::WifiForgotten => ("Forgotten", "Borttaget"),
         Msg::WifiPassword => (
             "Password (Enter alone for an open network): ",
             "Lösenord (bara Enter för ett öppet nätverk): ",

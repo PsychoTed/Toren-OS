@@ -15,15 +15,8 @@ mod irq;
 mod keyboard;
 pub mod paging;
 pub mod smp;
-pub(crate) mod pci;
-pub(crate) mod pci_dma;
-mod pci_irq;
-mod irq_line;
-mod pci_ahci;
-mod pci_lpss;
-mod pci_nvme;
-mod pci_virtio;
-mod pci_xhci;
+pub(super) mod irq_line;
+pub(super) mod msi;
 mod port;
 mod serial;
 pub mod user;
@@ -250,10 +243,31 @@ pub fn exit_emulator(code: u8) {
     unsafe { port::outb(0xF4, code) };
 }
 
+/// Where PCI configuration space is.
+pub(super) fn pci_host() -> super::pci::Mcfg {
+    crate::acpi::info().mcfg
+}
+
+/// Why `pci_host` is empty.
+pub(super) fn no_pci_host() -> &'static str {
+    if crate::acpi::info().has_table(b"MCFG") { "MCFG table not usable" } else { "no MCFG table" }
+}
+
+/// Does the range hold registers of an interrupt controller or the timer?
+pub(super) fn platform_registers(base: u64, end: u64) -> bool {
+    use crate::mm::PAGE_SIZE;
+    let acpi = crate::acpi::info();
+    (base < 0xfef0_0000 && 0xfec0_0000 < end)
+        || [acpi.ioapic_addr, acpi.hpet.unwrap_or(0)].into_iter().any(|addr| {
+            let page = addr & !(PAGE_SIZE - 1);
+            page < end && base < page.saturating_add(PAGE_SIZE)
+        })
+}
+
 /// Stop every user-space driver's device (DMA and interrupts off) before
 /// power-off or restart.
 pub fn stop_drivers() {
-    pci::stop_drivers();
+    super::pci::stop_drivers();
 }
 
 /// Restart the machine. Call `crate::power::shutdown` instead: it stops the

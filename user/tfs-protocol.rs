@@ -281,6 +281,8 @@ pub const ERR_BUSY: u32 = 22;
 pub const ERR_IS_A_LINK: u32 = 23;
 /// Tree ops: changes that were already answered could not be written to the disk.
 pub const ERR_LOST: u32 = 24;
+/// Through `tfs-secrets`: nothing is written there unless the pool is encrypted (ADR-0048).
+pub const ERR_NOT_ENCRYPTED: u32 = 25;
 
 #[allow(dead_code)] // the server does not print errors
 pub fn error_text(code: u32) -> &'static str {
@@ -310,6 +312,7 @@ pub fn error_text(code: u32) -> &'static str {
         ERR_BUSY => "busy, try again",
         ERR_IS_A_LINK => "is a symbolic link",
         ERR_LOST => "earlier changes could not be saved",
+        ERR_NOT_ENCRYPTED => "the disk is not encrypted",
         _ => "internal error",
     }
 }

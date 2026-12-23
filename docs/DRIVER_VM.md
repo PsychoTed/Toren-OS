@@ -48,8 +48,8 @@ Each step ends with something that runs in a test. K = needs the kernel, U = use
    adapter was unplugged and plugged in again. The same path has carried a real Wi-Fi card with its firmware. Left: a
    real USB adapter.
 7. **U: choosing a Wi-Fi network** in Settings and at first start. **Begun:** the shell's `wifi` joins a network by name
-   ("Wi-Fi" below), tried in QEMU with an imitated access point (`make test-driver-vm-wifi`). Left: a list of the networks
-   in reach, Settings, and remembering a network.
+   ("Wi-Fi" below), tried in QEMU with an imitated access point (`make test-driver-vm-wifi`). It remembers
+   those the user wants remembered (ADR-0048). Left: a list of the networks in reach, and Settings.
 8. **K: IOMMU** (Intel VT-d, then AMD-Vi): DMA and interrupt remapping, device groups, function reset. Then
    PCIe Wi-Fi and wired cards go to the guest.
 
@@ -141,13 +141,18 @@ wpa_supplicant -- init program -- virtio port `wifi` | vm-host -- user/wifi-prot
                                                guest | Toren
 ```
 
-`wifi <network>` asks for the password, `wifi` says what became of it, and `wifi --leave` leaves. The kernel gives the
-endpoint `wifi` to the shell alone, and only when the boot medium has a guest.
+`wifi <network>` asks for the password, `wifi` says what became of it, and `wifi --leave` leaves. `wifi --list` names the
+remembered networks and `wifi --forget <network>` removes one. The kernel gives the endpoint `wifi` to the shell alone, and only when the boot medium has a guest.
 
 * **The password goes from the shell to `vm-host` to the guest,** and `net-service` never sees it. The shell shows a star
   for each character and does not put it in its history. Our programs overwrite their copies once it is passed on; the
   copies the kernel makes on the way (console keys, messages) are not overwritten. The test looks for it in the log.
-* **Nothing is remembered:** after a restart the network has to be named again.
+* **Remembered networks** ([ADR-0048](adr/0048-remembered-wifi-networks.md)): after a login the shell asks if the network is
+  to be remembered. `vm-host` keeps it in `/system/secrets/wifi`, which only it can reach, and joins the one used last after
+  the next start. Another one is tried when that is not in reach. `tfs-server` refuses to write there unless the disk is
+  encrypted. No call gives a password back. On a disk without encryption, or from a USB stick, nothing is remembered.
+* The guest asks for the network by its name, so that it finds hidden ones too. Everybody nearby can hear that name, also
+  when the network is not there. The next guest is to do it only for networks that are hidden.
 * The guest answers with one byte. All it can do with it is to claim a wrong state.
 * `wifi` alone also says whether Linux has a card that it can use.
 * **Tried on a real card** on 2026-12-22: a Surface Pro 2 (Marvell 88W8797 on USB), with Toren directly on the hardware.

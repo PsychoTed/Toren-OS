@@ -31,6 +31,22 @@
 //! - `paging::{init, map, unmap, translate, page_rights, audit, stats}`
 
 mod keymap;
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod pci;
+#[cfg(target_arch = "x86_64")]
+mod pci_ahci;
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod pci_dma;
+#[cfg(target_arch = "x86_64")]
+mod pci_irq;
+#[cfg(target_arch = "x86_64")]
+mod pci_lpss;
+#[cfg(target_arch = "x86_64")]
+mod pci_nvme;
+#[cfg(target_arch = "x86_64")]
+mod pci_virtio;
+#[cfg(target_arch = "x86_64")]
+mod pci_xhci;
 mod ring;
 mod serial_keys;
 

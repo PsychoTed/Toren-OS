@@ -10,7 +10,7 @@
 Drivers already run as user processes with only the grants of ADR-0026, so a bug in one does not
 crash the kernel. Adding a driver still means editing kernel code in three places:
 
-* `DriverClass` and `driver_class()` in `kernel/src/arch/x86_64/pci.rs` decide which functions may
+* `DriverClass` and `driver_class()` in `kernel/src/arch/pci.rs` decide which functions may
   get MMIO, DMA and bus mastering, and `dma_page_limit()` sets the DMA ceiling per class.
 * `kernel/src/fs.rs` and `kernel/src/main.rs` name each boot module (`ahci-driver`,
   `nvme-driver`, the USB host driver) and decide when it starts and which endpoints it gets.

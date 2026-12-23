@@ -120,6 +120,9 @@ struct Thread {
     user_start: Option<(u64, u64, u64)>,
     /// FS and GS base in user mode (ADR-0017 requirement 6). 0 for a new thread.
     tls: (u64, u64),
+    /// The GS base of a Linux program's runtime (`enter_runtime`), or 0.
+    #[cfg(target_arch = "x86_64")]
+    runtime_gs: u64,
     /// Where a Linux program's faults and interruptions go (`crate::upcall`).
     #[cfg(target_arch = "x86_64")]
     upcall: crate::upcall::Upcall,
@@ -149,6 +152,8 @@ impl Thread {
             process: None,
             user_start: None,
             tls: (0, 0),
+            #[cfg(target_arch = "x86_64")]
+            runtime_gs: 0,
             #[cfg(target_arch = "x86_64")]
             upcall: crate::upcall::Upcall::NONE,
             fpu: None,
@@ -379,8 +384,40 @@ pub fn set_current_tls(gs: bool, value: u64) {
         } else {
             t.tls.0 = value;
         }
-        arch::set_user_tls(t.tls.0, t.tls.1);
+        load_tls(t);
     })
+}
+
+/// The bases of `t`, which this CPU runs or is about to run. Under the scheduler's lock.
+fn load_tls(t: &Thread) {
+    #[cfg(target_arch = "x86_64")]
+    crate::process::set_other_gs(t.runtime_gs != 0 && t.runtime_gs != t.tls.1);
+    arch::set_user_tls(t.tls.0, t.tls.1);
+}
+
+/// The GS base that the current thread gets whenever it goes from the program to the runtime
+/// (`enter_runtime`); 0 for none. Checked as in `set_current_tls`.
+#[cfg(target_arch = "x86_64")]
+pub fn set_runtime_gs(value: u64) {
+    with(|s, c| {
+        let t = s.at(c[arch::cpu_index()].current);
+        t.runtime_gs = value;
+        load_tls(t);
+    })
+}
+
+/// The current thread goes on in its runtime instead of in the program. The runtime sets the
+/// program's own base again before it goes back (`set_current_tls`). Interrupts are off.
+#[cfg(target_arch = "x86_64")]
+pub fn enter_runtime() {
+    // Hardly any program has a GS base of its own: then this is all.
+    if crate::process::other_gs() {
+        with(|s, c| {
+            let t = s.at(c[arch::cpu_index()].current);
+            t.tls.1 = t.runtime_gs;
+            load_tls(t);
+        })
+    }
 }
 
 /// The current thread's upcall state.
@@ -766,8 +803,7 @@ fn schedule_locked() {
     // neither, so they are left as they are.
     if let Some(p) = &s.at(next).process {
         crate::process::set_current_redirect(me, p);
-        let (fs, gs) = s.at(next).tls;
-        arch::set_user_tls(fs, gs);
+        load_tls(s.at(next));
     }
     if let Some(fpu) = &s.at(next).fpu {
         fpu.load();

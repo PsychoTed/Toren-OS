@@ -94,7 +94,7 @@ details follow the AHCI 1.3.1 specification; Linux `libahci` and FreeBSD
 
 **Status (implemented):**
 
-* Kernel (`kernel/src/arch/x86_64/pci_ahci.rs`, `DriverClass::Ahci`): at
+* Kernel (`kernel/src/arch/pci_ahci.rs`, `DriverClass::Ahci`): at
   assignment MSI-X is left off, the BIOS/OS handoff runs (25 ms, 2 s more
   while the BIOS sets `BB`; then ownership is forced with a warning), bus
   mastering is turned off and the HBA is reset (`GHC.HR`, 1 s). Retirement
