@@ -2,8 +2,14 @@
 
 The Linux guest of [docs/DRIVER_VM.md](../../docs/DRIVER_VM.md). This directory holds our own files only: the
 kernel configuration, the guest's one program (`init/`) and the build scripts. No Linux code is
-here; `fetch-source.sh` downloads it unmodified. It can be tried in plain QEMU, without
-Toren.
+here; `fetch-source.sh` downloads it, a long-term version, and takes one file out of a Makefile. It can be tried in
+plain QEMU, without Toren.
+
+Everything that a Toren image carries, with the source and licenses that must go with it:
+`tools/driver-vm/build-release.sh $W $W/out`, about four minutes on four cores. The rest of this page is for work on the parts.
+GitHub runs the same script (`.github/workflows/driver-vm.yml`), tests the result in Toren and, on main,
+publishes it under the name in `guest.txt`. **A new guest:** give it a new name there and the checksums that the build prints;
+merging that publishes it.
 
 ```sh
 W=/tmp/driver-vm                                   # outside the repository
@@ -58,6 +64,9 @@ Needs `gcc`, `make`, `flex`, `bison`, `bc`, `cpio`, the headers of libelf and Op
 
 | File | |
 |---|---|
+| `guest.txt` | The published guest that goes with this commit |
+| `build-release.sh`, `licenses.txt` | The whole guest, its source and its licenses |
+| `build-test-guest.sh` | After it: the same guest with the imitated access point |
 | `base.config` | What every guest has. No IP, no loadable modules |
 | `reference.config` | PCI and the card QEMU imitates, only for `try.sh` |
 | `wifi-usb.config` | Wi-Fi drivers for USB devices and the port that Toren forwards them to |
