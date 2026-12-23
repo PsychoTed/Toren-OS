@@ -145,7 +145,7 @@ The GUI shall follow Toren OS's existing principles of capabilities, least privi
 * Presentation and system functions shall be kept separate so that different visual components can use the same controlled interface.
 * Faults in one component should as far as possible be isolated from other workspaces.
 * Effects, animations and live previews shall be optional and adapted to available resources.
-* **Input:** no program or widget may read keyboard, mouse or other input globally. Input is delivered only to the window that has focus. Global shortcuts are registered via the system and emit only an event, never the keystrokes themselves (protection against keyloggers, as in X11 where all programs can read all input).
+* **Input:** no program or widget may read keyboard, mouse or other input globally. Input is delivered only to the window that has focus. The app the user starts from the Apps menu or the dock gets the focus with its first frame, unless the user has clicked, switched window or typed on in another window since. No program can take it by itself. Global shortcuts are registered via the system and emit only an event, never the keystrokes themselves (protection against keyloggers, as in X11 where all programs can read all input).
 * **Clipboard:** reading the clipboard requires a capability. A program normally receives only what the user pastes into it, when they do so, not free reading in the background.
 * **Screen content:** only the compositor may read other windows' pixels (for Overview, live previews and the like). Programs and widgets never get this by default. Screen recording and screen sharing require an explicit capability that the user grants via the system's own dialog and that is visible while in use.
 
