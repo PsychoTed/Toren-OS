@@ -90,6 +90,11 @@ impl Spawn {
         holds
     }
 
+    /// It has a process of its own now, which cannot use the sockets for the network.
+    pub fn moved_out(&self, host: &mut impl Host) {
+        self.process.files.release_inet(host);
+    }
+
     /// There is no process for it. What it holds goes back.
     pub fn give_up(mut self, host: &mut impl Host) {
         self.process.files.close_all(host);
@@ -354,6 +359,7 @@ impl Process {
     ) -> Outcome {
         let result = match child {
             Ok(pid) => {
+                self.files.release_inet(host);
                 self.tell_parent(host, pid);
                 Ok(pid.into())
             }

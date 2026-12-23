@@ -217,6 +217,9 @@ impl Process {
         kind: u64,
         protocol: u64,
     ) -> Reply {
+        if int(family) == net::AF_INET {
+            return self.new_inet(host, kind, protocol);
+        }
         let options = check_kind(family, kind, protocol)?;
         self.open_socket(host, Socket::default(), options)
     }
@@ -255,6 +258,9 @@ impl Process {
     }
 
     pub(crate) fn bind(&mut self, host: &mut impl Host, fd: u64, addr: u64, len: u64) -> Reply {
+        if self.inet(fd).is_some() {
+            return self.bind_inet(host, fd, addr, len);
+        }
         self.socket(fd)?;
         let name = self.read_address(host, addr, len)?;
         if self.socket(fd)?.listener.is_some() {
@@ -290,6 +296,10 @@ impl Process {
     }
 
     pub(crate) fn listen(&mut self, host: &mut impl Host, fd: u64, backlog: u64) -> Reply {
+        // Others cannot connect to this machine yet.
+        if self.inet(fd).is_some() {
+            return Err(Errno::EACCES);
+        }
         let socket = self.socket(fd)?;
         let Some(listener) = socket.listener.filter(|_| socket.connection.is_none()) else {
             return Err(Errno::EINVAL);
@@ -309,6 +319,9 @@ impl Process {
     }
 
     pub(crate) fn connect(&mut self, host: &mut impl Host, fd: u64, addr: u64, len: u64) -> Reply {
+        if self.inet(fd).is_some() {
+            return self.connect_inet(host, fd, addr, len);
+        }
         self.socket(fd)?;
         let name = self.read_address(host, addr, len)?;
         let address = if let [0, name @ ..] = &*name {
@@ -368,6 +381,9 @@ impl Process {
         [addr, len]: [u64; 2],
         flags: u64,
     ) -> Reply {
+        if self.inet(fd).is_some() {
+            return Err(Errno::EINVAL);
+        }
         let options = int(flags);
         if options & !(raw::O_NONBLOCK | raw::O_CLOEXEC) != 0 {
             return Err(Errno::EINVAL);
@@ -406,6 +422,9 @@ impl Process {
     }
 
     pub(crate) fn shutdown(&mut self, host: &mut impl Host, fd: u64, how: u64) -> Reply {
+        if self.inet(fd).is_some() {
+            return self.shutdown_inet(host, fd, how);
+        }
         let how = int(how);
         let socket = self.socket(fd)?;
         if how > net::SHUT_RDWR {
@@ -431,8 +450,12 @@ impl Process {
         &mut self,
         host: &mut impl Host,
         [fd, addr, len, flags]: [u64; 4],
-        to: u64,
+        [to, to_len]: [u64; 2],
     ) -> Reply {
+        if self.inet(fd).is_some() {
+            self.set_message_flags(flags)?;
+            return self.sendto_inet(host, [fd, addr, len], [to, to_len]);
+        }
         let connected = self.socket(fd)?.connection.is_some();
         match (connected, to) {
             (true, 1..) => return Err(Errno::EISCONN),
@@ -445,7 +468,7 @@ impl Process {
     }
 
     /// `MSG_*` for the call that is being made.
-    fn set_message_flags(&mut self, flags: u64) -> Result<(), Errno> {
+    pub(crate) fn set_message_flags(&mut self, flags: u64) -> Result<(), Errno> {
         let flags = int(flags);
         let known = net::MSG_DONTWAIT
             | net::MSG_NOSIGNAL
@@ -473,6 +496,10 @@ impl Process {
         [fd, addr, len, flags]: [u64; 4],
         [from, from_len]: [u64; 2],
     ) -> Reply {
+        if self.inet(fd).is_some() {
+            self.set_message_flags(flags)?;
+            return self.recvfrom_inet(host, [fd, addr, len, flags], [from, from_len]);
+        }
         if self.socket(fd)?.connection.is_none() {
             return Err(Errno::EINVAL);
         }
@@ -498,6 +525,10 @@ impl Process {
         message: u64,
         flags: u64,
     ) -> Reply {
+        if self.inet(fd).is_some() {
+            self.set_message_flags(flags)?;
+            return self.sendmsg_inet(host, fd, message);
+        }
         let connected = self.socket(fd)?.connection.is_some();
         let [name, vectors, count, control, size] = self.message(host, message)?;
         if !connected {
@@ -525,6 +556,10 @@ impl Process {
         message: u64,
         flags: u64,
     ) -> Reply {
+        if self.inet(fd).is_some() {
+            self.set_message_flags(flags)?;
+            return self.recvmsg_inet(host, fd, message, flags);
+        }
         self.socket(fd)?;
         let [_, vectors, count, control, room] = self.message(host, message)?;
         self.set_message_flags(flags)?;
@@ -588,10 +623,10 @@ impl Process {
         }
         let opens = fds.into_iter().map(|fd| self.files.get(fd));
         let opens = opens.collect::<Result<Vec<_>, _>>()?;
-        // What an epoll watches are numbers of this program.
+        // What an epoll watches are numbers of this program, and a socket for the network is its own.
         if opens
             .iter()
-            .any(|open| matches!(open.object, Object::Epoll(_)))
+            .any(|open| matches!(open.object, Object::Epoll(_) | Object::Inet(_)))
         {
             return Err(Errno::EOPNOTSUPP);
         }
@@ -657,6 +692,9 @@ impl Process {
         addr: u64,
         len: u64,
     ) -> Reply {
+        if let Some(inet) = self.inet(fd) {
+            return self.inet_name(host, &inet, [addr, len], false);
+        }
         let name = self.socket(fd)?.name.clone();
         self.put_address(host, &name, addr, len)
     }
@@ -668,6 +706,9 @@ impl Process {
         addr: u64,
         len: u64,
     ) -> Reply {
+        if let Some(inet) = self.inet(fd) {
+            return self.inet_name(host, &inet, [addr, len], true);
+        }
         let connection = self.socket(fd)?.connection.as_ref();
         let name = connection.ok_or(Errno::ENOTCONN)?.peer.name.clone();
         self.put_address(host, &name, addr, len)
@@ -694,6 +735,9 @@ impl Process {
         addr: u64,
         len: u64,
     ) -> Reply {
+        if self.inet(fd).is_some() {
+            return self.getsockopt_inet(host, [fd, level, option], addr, len);
+        }
         let socket = self.socket(fd)?.clone();
         let room = u32::from_le_bytes(self.get(host, len)?);
         if i32::try_from(room).is_err() {
@@ -734,6 +778,9 @@ impl Process {
         addr: u64,
         len: u64,
     ) -> Reply {
+        if self.inet(fd).is_some() {
+            return self.setsockopt_inet(host, [fd, level, option], addr, len);
+        }
         self.socket(fd)?;
         if int(level) != net::SOL_SOCKET {
             return Err(Errno::EOPNOTSUPP);

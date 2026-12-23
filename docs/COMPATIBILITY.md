@@ -70,7 +70,7 @@ Toren when the kernel has what it needs.
 | 5 | Dynamically linked programs (`ld.so`, glibc): Bash, coreutils, Perl, Python with SQLite | done | [runs](#on-toren) |
 | 6 | Threads | done | [up to 16](#on-toren) |
 | 7 | Sockets inside the machine, `select`, `epoll`, `eventfd`, `timerfd`; Python's `asyncio` | done, except datagrams | runs |
-| 8 | Network | | after 0.9 (ADR-0032) |
+| 8 | Network: TCP and UDP to others, names | [done](#network), except listening and IPv6 | next |
 | 9 | A small Windows program in text mode, through Wine | [done](#windows-wine) | [in QEMU](#windows-wine) |
 | 10 | Graphical programs (the Wayland protocol against our window system) | [simple windows](#graphical-programs-wayland) | [to look at](#graphical-programs-wayland), in QEMU |
 
@@ -333,7 +333,7 @@ tell `epoll` what is new since the last report (`EPOLLET`).
 Known differences from Linux:
 
 * A `timerfd` with a time of the clock of the day does not notice when that clock is set.
-* Only `AF_UNIX` with a stream of bytes. Network addresses get `EAFNOSUPPORT`. Sockets that keep messages apart
+* With `AF_UNIX`, only streams of bytes. Sockets that keep messages apart
   (`SOCK_DGRAM`, `SOCK_SEQPACKET`) and names that the system chooses are missing.
 * `MSG_PEEK` does not show the open files that come with a message, an `epoll` cannot be sent (`EOPNOTSUPP`), and two
   sockets that were sent through each other stay until all programs have ended.
@@ -347,6 +347,28 @@ Known differences from Linux:
 * Closing a socket with unread data ends the stream for the other side, without `ECONNRESET`. The same goes for a
   connection that nobody accepted when the listener ends.
 * With `EPOLLET`, an `eventfd` with `EFD_SEMAPHORE` is also reported again after a read that leaves something.
+
+### Network
+
+`AF_INET` sockets, TCP and UDP, are in `linux/src/inet.rs`. The library keeps what Linux has and Toren's network service has
+not: options, time limits, waiting, the error that is told once. Everything else is a call to the host (`linux/src/network.rs`),
+and on Toren the host will ask `net-service` ([ADR-0053](adr/0053-tcp-and-udp-for-programs.md)). A socket is a capability of the process, so data does not
+pass the service that the programs share. One bit in the process's notification says that some socket changed, and each
+socket counts its changes, which `poll`, `select` and `epoll` compare.
+
+The runtime on Toren does not offer it yet, so there `socket` gives `EAFNOSUPPORT`, as on a Linux without IPv4. The tests in
+`inet.rs` use a small network of their own.
+
+Known differences from Linux:
+
+* Nobody can connect to a Linux program: `listen`, and `bind` to a port of one's own choice, give `EACCES`. Connections to
+  127.0.0.1 are refused, also between the programs of one command.
+* No IPv6 (`EAFNOSUPPORT`), raw sockets, `ping`, broadcast or multicast, and no list of network interfaces.
+* A socket stays with the process that opened it. After `fork` it can be closed in the copy, and any other use gives
+  `EOPNOTSUPP`. It cannot be sent with `SCM_RIGHTS` either. A server that opens a connection and leaves it to a child does not work.
+* `TCP_NODELAY`, `SO_KEEPALIVE` and `SO_LINGER` are accepted and do nothing: small pieces can wait for the answer to the one before.
+* A UDP socket hears only the latest 16 machines and ports that it has sent to, and loses what does not fit in 64 KiB.
+* All programs of one command have 32 network sockets together.
 
 ### Dynamically linked programs
 
