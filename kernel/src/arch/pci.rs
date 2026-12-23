@@ -2658,7 +2658,7 @@ fn memory_decode_on(function: &Function) -> Result<(), ClaimError> {
         register_span(bar).is_some_and(|span| platform_mmio(span.start, span.end)) && bridge_path_contains(&functions, function, bar)
     });
     let on = sound
-        && with_pci_alias(function.config, AliasAccess::Immediate, || {
+        && with_pci_alias(function.config, AliasAccess::START, || {
             let command = probe_command(None);
             command != u16::MAX && probe_command(Some(command | COMMAND_MEMORY)) & COMMAND_MEMORY != 0
         })?;
