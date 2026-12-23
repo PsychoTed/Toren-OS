@@ -693,7 +693,9 @@ fn with_pci_alias<T>(
         super::smp_poll();
         core::hint::spin_loop();
     };
-    crate::arch::paging::map(PROBE_VA, phys, PAGE_SIZE, MapFlags::MMIO)
+    // A configuration page in memory is also read through the kernel's mapping of all memory.
+    let flags = if is_fixed(phys) { MapFlags::RW } else { MapFlags::MMIO };
+    crate::arch::paging::map(PROBE_VA, phys, PAGE_SIZE, flags)
         .map_err(|error| {
             crate::println!("PCI: temporary PCI mapping failed: {:?}", error);
             ClaimError::ProbeMapping
@@ -1270,12 +1272,13 @@ fn prepare_xhci(function: &Function) -> Result<(), ClaimError> {
     disable_bus_master(function.config, AliasAccess::Immediate)?;
     // Give the driver a clean controller before it programs any rings.
     // Bus master activation requires PCIe drain status.
-    if let Some(offset) = pcie_device_control(|reg| read_ecam(function.config, reg as u64))
-        .map_err(|_| ClaimError::Handoff)?
+    let pcie = pcie_device_control(|reg| read_ecam(function.config, reg as u64)).map_err(|_| ClaimError::Handoff)?;
+    if let Some(offset) = pcie
+        && transactions_pending(read_ecam(function.config, offset as u64)) != Ok(false)
     {
-        if transactions_pending(read_ecam(function.config, offset as u64)) != Ok(false) {
-            return Err(ClaimError::Handoff);
-        }
+        return Err(ClaimError::Handoff);
+    }
+    if pcie.is_some() || is_fixed(function.config) {
         xhci_registers(function, AliasAccess::Immediate, XhciWrite::NoReadBack, |size, access| {
             super::pci_xhci::reset(size, access, super::monotonic_ns, || crate::sched::sleep_ms(1))
         })?;
@@ -1694,8 +1697,10 @@ pub fn init(trace: bool) {
     let mcfg = super::pci_host();
     if mcfg.count == 0 {
         // No table, or one `parse_mcfg` refuses: no disk, USB or network controller at all.
-        let why = super::no_pci_host();
-        crate::skipped::note("PCI (every device)", 1, 0, why);
+        match super::no_pci_host() {
+            Ok(()) => SCAN_COMPLETE.store(true, core::sync::atomic::Ordering::Release),
+            Err(why) => crate::skipped::note("PCI (every device)", 1, 0, why),
+        }
         return;
     }
     let mut dropped = 0;
@@ -1743,6 +1748,103 @@ pub fn init(trace: bool) {
     );
     *FUNCTIONS.lock() = found;
     SCAN_COMPLETE.store(complete, core::sync::atomic::Ordering::Release);
+}
+
+/// An xHCI controller at a fixed address, without a PCI function of its own.
+#[cfg(target_arch = "aarch64")]
+pub(super) struct Fixed {
+    /// Its device number on bus 0.
+    pub device: u8,
+    pub vendor: u16,
+    pub product: u16,
+    pub class: u32,
+    pub base: u64,
+    pub size: u64,
+}
+
+/// The configuration pages of the controllers that `add_fixed` added.
+#[cfg(target_arch = "aarch64")]
+static FIXED_PAGES: [core::sync::atomic::AtomicU64; 2] = [const { core::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Is this the configuration page of a fixed controller?
+#[cfg(target_arch = "aarch64")]
+fn is_fixed(config: u64) -> bool {
+    FIXED_PAGES.iter().any(|page| page.load(core::sync::atomic::Ordering::Acquire) == config)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn is_fixed(_config: u64) -> bool {
+    false
+}
+
+/// Give a fixed controller a PCI function: a page of memory stands in for its configuration
+/// space, with one BAR and the MSI capability. What the kernel writes there stays there and
+/// reaches no device, so the caller must have turned on the bus that the controller sits on.
+#[cfg(target_arch = "aarch64")]
+pub(super) fn add_fixed(fixed: Fixed) -> Option<()> {
+    const CAPABILITIES: u32 = 1 << 20;
+    const MSI: usize = 0x40;
+    let slot = FIXED_PAGES.iter().find(|page| page.load(core::sync::atomic::Ordering::Relaxed) == 0)?;
+    // For good, so that it can never be memory for anything else.
+    let config = mm::frame::alloc()?.into_raw();
+    let mut functions = FUNCTIONS.lock();
+    functions.try_reserve(1).ok()?;
+    let bar = [fixed.base as u32 | 4, (fixed.base >> 32) as u32]; // 64-bit memory
+    for (at, value) in [
+        (0x00, u32::from(fixed.product) << 16 | u32::from(fixed.vendor)),
+        (0x04, CAPABILITIES | u32::from(COMMAND_MEMORY)),
+        (0x08, fixed.class << 8),
+        (0x10, bar[0]),
+        (0x14, bar[1]),
+        (0x34, MSI as u32),
+        (MSI, 0x05 | u32::from(MSI_ADDRESS_64) << 16),
+    ] {
+        // SAFETY: inside the new page, which nothing else has.
+        unsafe { mm::phys_to_virt(config).cast::<u32>().add(at / 4).write_volatile(value.to_le()) };
+    }
+    slot.store(config, core::sync::atomic::Ordering::Release);
+    let mut bars = [None; 6];
+    bars[0] = Some(MemoryBar { base: fixed.base, size: fixed.size, prefetchable: false });
+    functions.push(Function {
+        segment: 0,
+        bus: 0,
+        device: fixed.device,
+        function: 0,
+        vendor: fixed.vendor,
+        product: fixed.product,
+        class: fixed.class,
+        config,
+        root_bus: 0,
+        msix: Ok(None),
+        msix_pages: None,
+        bars,
+        rom: None,
+        inventory_complete: true,
+        logged_no_pcie: false,
+        inventory_error: None,
+        quarantine: None,
+        assigned: false,
+        returning_usb_ports: false,
+        note: None,
+        root: None,
+        owner: 0,
+    });
+    Some(())
+}
+
+/// Read registers of a device before any driver has it, without leaving a mapping behind.
+#[cfg(target_arch = "aarch64")]
+pub(super) fn peek<const N: usize>(base: u64, registers: [u64; N]) -> Option<[u32; N]> {
+    let mut values = [0; N];
+    for (value, at) in values.iter_mut().zip(registers) {
+        let page = (base + at) & !(PAGE_SIZE - 1);
+        *value = with_pci_alias(page, AliasAccess::Immediate, || {
+            // SAFETY: a register in the page that is mapped at the alias.
+            unsafe { u32::from_le(core::ptr::without_provenance::<u32>((PROBE_VA + (base + at - page)) as usize).read_volatile()) }
+        }).ok()?;
+    }
+    Some(values)
 }
 
 /// Keep the entire firmware-advertised ECAM aperture out of writable
@@ -4119,6 +4221,7 @@ fn test_msi_preconditions() -> bool {
         })
         && halves(0xff_ffff_f040) == (0xffff_f040, 0xff)
         && super::msi::test()
+        && fixed_test()
 }
 
 #[cfg(feature = "selftest")]
@@ -4935,4 +5038,14 @@ pub fn test_device_grant() -> bool {
     }
     let storm_function = FUNCTIONS.lock().iter().filter(|entry| entry.class == XHCI_CLASS).nth(2).copied();
     storm_function.is_some_and(|function| test_driver_irq(function, module, true))
+}
+
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+fn fixed_test() -> bool {
+    true
+}
+
+#[cfg(all(feature = "selftest", target_arch = "aarch64"))]
+fn fixed_test() -> bool {
+    super::rp1::test()
 }

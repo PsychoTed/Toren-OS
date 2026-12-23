@@ -35,6 +35,9 @@ disable_overscan=1
 framebuffer_depth=32
 # Toren leaves the fourth byte of a pixel 0, which must not mean transparent.
 framebuffer_ignore_alpha=1
+# Leave the PCIe link to the RP1 chip up, which has the USB ports behind it: the kernel uses it as
+# the firmware set it up.
+pciex4_reset=0
 EOF
 
 # The same file system as in QEMU, and what the Pi's own firmware reads.

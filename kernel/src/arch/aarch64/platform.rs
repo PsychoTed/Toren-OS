@@ -36,6 +36,10 @@ pub struct Platform {
     pub msi: Option<u64>,
     /// Configuration space of the PCIe host.
     pub pci: Option<Mcfg>,
+    /// Registers of the Raspberry Pi 5's PCIe host that leads to its RP1 chip.
+    pub pi_pcie: Option<u64>,
+    /// The Raspberry Pi's random number generator.
+    pub rng: Option<u64>,
     /// How to call the firmware (PSCI), for power-off and restart.
     pub psci: Option<Conduit>,
     /// `/chosen/kaslr-seed`, for address layout only.
@@ -48,7 +52,7 @@ pub enum Conduit {
     Smc,
 }
 
-static PLATFORM: Mutex<Platform> = Mutex::new(Platform { uart: None, gic: None, msi: None, pci: None, timer_irq: None, psci: None, seed: 0 });
+static PLATFORM: Mutex<Platform> = Mutex::new(Platform { uart: None, gic: None, msi: None, pci: None, pi_pcie: None, rng: None, timer_irq: None, psci: None, seed: 0 });
 
 pub fn get() -> Platform {
     *PLATFORM.lock()
@@ -106,6 +110,12 @@ fn read(tree: &Fdt) -> Platform {
             Some(n.reg(0)?.0)
         }),
         pci: tree.find(pci),
+        // The chip has three such hosts. RP1's is number 2 on every Pi 5.
+        pi_pcie: tree.find(|n| {
+            (n.compatible(&["brcm,bcm2712-pcie"]) && n.enabled() && n.cell("linux,pci-domain", 0) == Some(2)).then_some(())?;
+            Some(n.reg(0)?.0)
+        }),
+        rng: tree.find(|n| (n.compatible(&["brcm,bcm2711-rng200"]) && n.enabled()).then_some(n.reg(0)?.0)),
         // Secure, non-secure, virtual, hypervisor: `timer` uses the virtual one in
         // EL1 and the hypervisor's in EL2.
         timer_irq: tree.find(|n| {

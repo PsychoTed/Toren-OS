@@ -2,7 +2,7 @@
 //! raises one of the controller's shared interrupts (Arm SBSA, appendix on GICv2m).
 
 use super::{gic, read32};
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// The slots of `crate::arch::pci_irq`.
 pub const SLOTS: usize = 8;
@@ -18,6 +18,23 @@ static FIRST: AtomicU32 = AtomicU32::new(0);
 static COUNT: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "selftest")]
 static MAPPED: AtomicU64 = AtomicU64::new(0);
+
+/// No device's interrupt reaches the CPU: `poll` stands in.
+static POLLED: AtomicBool = AtomicBool::new(false);
+
+pub fn poll_instead() {
+    POLLED.store(true, Ordering::Release);
+}
+
+/// At every timer tick of one core: tell every driver to look at its device, as an interrupt
+/// would. Drivers must bear that anyway, since interrupts can come late or for nothing.
+pub fn poll() {
+    if POLLED.load(Ordering::Acquire) {
+        for slot in 0..SLOTS {
+            crate::arch::pci_irq::dispatch(slot);
+        }
+    }
+}
 
 /// The first interrupt and the count in MSI_TYPER, if the controller can have them.
 fn range(typer: u32) -> Option<(u32, u32)> {
@@ -51,6 +68,10 @@ pub fn slot(irq: u32) -> Option<usize> {
 
 /// The write (address, data) that interrupts this core for `slot`. Lets that interrupt through.
 pub fn message(slot: usize) -> Option<(u64, u16)> {
+    if POLLED.load(Ordering::Acquire) {
+        // Goes into a configuration page that no device reads.
+        return (slot < SLOTS).then_some((0, slot as u16));
+    }
     let irq = interrupt(slot)?;
     gic::set_edge(irq);
     gic::enable(irq);

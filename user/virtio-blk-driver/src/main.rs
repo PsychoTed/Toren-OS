@@ -37,7 +37,8 @@ mod target {
     };
     use crate::serve::Disk as _;
     use core::fmt::{self, Write};
-    use core::sync::atomic::{Ordering, fence};
+    use core::sync::atomic::Ordering;
+    use libtoren::dma::fence;
     use libtoren::startup::Startup;
     use libtoren::{Deadline, Endpoint, Handle, Notification, clock_get, debug_write, yield_now};
 

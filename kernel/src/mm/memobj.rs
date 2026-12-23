@@ -225,7 +225,7 @@ impl MemObject {
     }
 
     pub(crate) fn pci_dma(backing: TryArc<crate::arch::pci_dma::Backing>) -> Option<TryArc<MemObject>> {
-        Self::device_with_lease(backing.phys(), backing.pages(), super::CacheMode::WriteBack, None, Some(backing))
+        Self::device_with_lease(backing.phys(), backing.pages(), crate::arch::dma_cache(), None, Some(backing))
     }
 
     fn device_with_lease(

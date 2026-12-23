@@ -111,6 +111,7 @@ pub(super) fn stage(
         charge.assignment = Some(counter.clone());
     }
     let block = frame::alloc_dma32(order)?;
+    super::dma_ready(block.phys(), crate::mm::PAGE_SIZE << order);
     let backing = TryArc::new(Backing { block: Some(block), state: AtomicU8::new(PRIVATE) }).ok()?;
     Some(Staged { address, backing, charge })
 }
@@ -121,6 +122,7 @@ struct Buffer {
     owner: Owner,
 }
 
+/// Returns the buffer's address for the device.
 pub(super) fn commit(staged: Staged) -> Result<u64, Staged> {
     let mut buffers = BUFFERS.lock();
     if buffers.try_reserve(1).is_err() {
@@ -128,9 +130,9 @@ pub(super) fn commit(staged: Staged) -> Result<u64, Staged> {
     }
     let Staged { address, backing, charge } = staged;
     backing.pin();
-    let phys = backing.phys();
+    let seen = backing.phys() + super::dma_offset();
     buffers.push(Buffer { address, backing, owner: Owner::Driver { _charge: charge } });
-    Ok(phys)
+    Ok(seen)
 }
 
 static BUFFERS: Mutex<Vec<Buffer>> = Mutex::new(Vec::new());

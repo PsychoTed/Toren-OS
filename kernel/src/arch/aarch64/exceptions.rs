@@ -191,6 +191,9 @@ extern "C" fn irq() {
     if is_timer {
         timer::next();
         count_irq(smp::IRQ_TIMER);
+        if super::cpu_index() == 0 {
+            msi::poll();
+        }
     } else if p.uart.and_then(|u| u.irq) == Some(id) {
         serial::irq();
         count_irq(smp::IRQ_SERIAL);

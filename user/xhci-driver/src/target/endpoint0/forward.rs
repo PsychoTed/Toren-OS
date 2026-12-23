@@ -19,7 +19,8 @@ use crate::descriptor::{CONFIG_HEADER_SIZE, MAX_CONFIG_SIZE, configuration_lengt
 use crate::ecm::get_configuration;
 use crate::forward::{BUFFER, Buffer, Fault, Forward, Hardware, MAX_PIPES, Pipe, Pipes, pipes};
 use crate::layout::Cursor;
-use core::sync::atomic::{Ordering, fence};
+use core::sync::atomic::Ordering;
+use libtoren::dma::fence;
 use libtoren::{Endpoint, Handle, Notification, clock_get};
 
 /// TRBs per ring, the last one the Link TRB. One transfer at a time is on it.
