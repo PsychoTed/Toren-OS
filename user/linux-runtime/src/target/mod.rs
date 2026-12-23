@@ -15,7 +15,7 @@ use host::{Capabilities, FileService, Toren};
 use libtoren::{Endpoint, debug_write, exit, startup::Startup, window};
 use link::Shared;
 use linux_image::input::Input;
-use linux_image::{PAGE, PROGRAM_SPACE};
+use linux_image::{PAGE, PROGRAM_REGION, PROGRAM_SPACE};
 use threads::Threads;
 use toren_linux::{
     Config, Files, Host, HostError, Image, Kind, Process, Program, Protection, Registers, Status,
@@ -168,6 +168,7 @@ extern "C" fn begin(startup: u64) -> ! {
         space: PROGRAM_SPACE.start..end,
         reserved: own.into(),
         base,
+        bases: PROGRAM_REGION,
         stack_size: PROGRAM_STACK,
         pid: PID,
         user: USER,

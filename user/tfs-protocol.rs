@@ -164,7 +164,7 @@ pub const TREE_WRITE: u32 = 44;
 pub const TREE_SIZE: u32 = 45;
 /// `u64 link`. Reply: its target.
 pub const TREE_READ_LINK: u32 = 46;
-/// `u64 folder`, `u8 kind` (`KIND_FILE` or `KIND_DIR`), `u16 permissions`, name. Reply: `META`.
+/// `u64 folder`, `u8 kind` (`KIND_FILE`, `KIND_DIR` or `KIND_SOCKET`), `u16 permissions`, name. Reply: `META`.
 pub const TREE_CREATE: u32 = 47;
 /// `u64 folder`, `u8 name_len`, name, target. Reply: `META`.
 pub const TREE_CREATE_LINK: u32 = 48;
@@ -243,6 +243,9 @@ pub const KIND_DIR: u8 = 2;
 /// anybody out of a granted folder.
 /// Its size is the length of its target.
 pub const KIND_LINK: u8 = 3;
+/// A socket that a Linux program gave a name. Only tree ops know it: for all others, and for tree ops too
+/// after the server was started again, it is an empty file.
+pub const KIND_SOCKET: u8 = 4;
 /// Fixed bytes of one `LIST` entry before its name.
 pub const ENTRY_HEADER: usize = 10;
 /// Fixed bytes of one `TRASH_LIST` entry before its path.

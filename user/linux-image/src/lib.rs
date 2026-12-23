@@ -30,7 +30,7 @@ const ET_DYN: u16 = 3;
 
 /// Where a program that can run anywhere goes. The rest of the addresses that Linux programs use
 /// is above and below, see [`PROGRAM_SPACE`].
-const PROGRAM_REGION: Range<u64> = 0x4000_0000_0000..0x5000_0000_0000;
+pub const PROGRAM_REGION: Range<u64> = 0x4000_0000_0000..0x5000_0000_0000;
 const RUNTIME_REGION: Range<u64> = 0x6000_0000_0000..0x7000_0000_0000;
 /// The addresses that a Linux program may use. The runtime is outside, except for the mappings it
 /// makes for itself.

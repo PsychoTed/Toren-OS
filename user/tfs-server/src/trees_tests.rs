@@ -877,6 +877,39 @@ fn a_mapped_file_and_its_memory_are_the_same() {
 }
 
 #[test]
+fn sockets_have_names() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let mut other = open(&shared, 1);
+    let root = files.root();
+    let socket = files.create(root, b"s", Kind::Socket, 0o700).unwrap();
+    assert!(files.create(root, b"s", Kind::File, 0o700).is_err());
+    let kind = |files: &mut Disk<Client>, node| files.metadata(node).unwrap().kind;
+    assert_eq!(kind(&mut files, socket), Kind::Socket);
+    assert_eq!(other.lookup(root, b"s"), Ok(socket));
+    files.rename(root, b"s", root, b"t").unwrap();
+    assert_eq!(other.list(root).unwrap()[0].kind, Kind::Socket);
+    // Others see a file, and can remove it.
+    assert_eq!(
+        read(&mut shared.borrow_mut().0, b"/linux/t"),
+        Ok(Vec::new())
+    );
+    files.hold(socket);
+    other.remove(root, b"t").unwrap();
+    assert_eq!(kind(&mut files, socket), Kind::Socket);
+    files.release(socket);
+    assert!(shared.borrow().0.trees.sockets_are_empty());
+    // After a restart it is a file, to which nobody can connect.
+    files.create(root, b"u", Kind::Socket, 0o700).unwrap();
+    files.sync().unwrap();
+    let mut service = after_crash(&shared);
+    service.open_tree(0, b"/linux", 5).unwrap();
+    let mut again = Disk::new(Client(Rc::new(RefCell::new((service, 9))), 0), root);
+    let node = again.lookup(root, b"u").unwrap();
+    assert_eq!(kind(&mut again, node), Kind::File);
+}
+
+#[test]
 fn others_change_a_mapped_file() {
     let shared = service();
     let mut files = open(&shared, 0);
