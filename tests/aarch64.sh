@@ -89,7 +89,7 @@ case_devices() {
         pci-device)
             devices=(-device pcie-root-port,id=pci-test-port,chassis=1
                 -device nec-usb-xhci,bus=pci-test-port,msi=on
-                -device e1000e,romfile= -device bochs-display -device pcie-root-port,id=pci-timeout-port,chassis=2
+                -device e1000e,romfile= -device bochs-display,romfile= -device pcie-root-port,id=pci-timeout-port,chassis=2
                 -device qemu-xhci,bus=pci-timeout-port
                 -device pcie-root-port,id=pci-storm-port,chassis=3
                 -device nec-usb-xhci,bus=pci-storm-port,msi=on) ;;
