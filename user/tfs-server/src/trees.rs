@@ -39,6 +39,9 @@ const MAX_HELD: usize = 4096;
 const MAX_RECENT: usize = 4096;
 /// Sockets with names.
 const MAX_SOCKETS: usize = 4096;
+/// The file in [`UNLINKED_ROOT`] with the numbers of the sockets, 8 bytes each. Programs leave their
+/// sockets behind when they are ended, and the next ones look whether it is a socket that is in the way.
+const SOCKETS: &[u8] = b"sockets";
 /// The longest that a change waits.
 pub const SAVE_AFTER_NS: u64 = 1_000_000_000;
 /// The most that waits, which is memory of this server.
@@ -62,9 +65,10 @@ pub struct Trees {
     list: BTreeMap<usize, Tree>,
     /// Files without a name that some client holds.
     unlinked: BTreeSet<u64>,
-    /// Files that are sockets. A socket is of no use after a restart, when its program is gone, so the
-    /// disk does not say it.
+    /// Files that are sockets, as [`SOCKETS`] says too after each save. For all others they are empty files.
     sockets: BTreeSet<u64>,
+    /// Whether [`SOCKETS`] is out of date.
+    sockets_changed: bool,
     /// When the oldest change was made that is not saved, and how many bytes wait.
     waiting: Option<(u64, u64)>,
     pub(super) mapped: Mapped,
@@ -84,9 +88,13 @@ impl Trees {
         }
     }
 
+    fn forget_socket(&mut self, obj: u64) {
+        self.sockets_changed |= self.sockets.remove(&obj);
+    }
+
     #[cfg(test)]
-    pub(super) fn sockets_are_empty(&self) -> bool {
-        self.sockets.is_empty()
+    pub(super) fn sockets(&self) -> Vec<u64> {
+        self.sockets.iter().copied().collect()
     }
 
     pub(super) fn is_unlinked(&self, file: u64) -> bool {
@@ -245,6 +253,10 @@ impl<D: BlockDevice> Service<D> {
         if self.trees.waiting.take().is_none() {
             return Ok(());
         }
+        if self.trees.sockets_changed {
+            // Without room for it they are ordinary files after a restart.
+            self.trees.sockets_changed = self.write_sockets().is_err();
+        }
         let (fs, _) = self.fs()?;
         fs.commit().map(drop).map_err(|e| {
             self.lose();
@@ -263,8 +275,6 @@ impl<D: BlockDevice> Service<D> {
     pub(super) fn lose(&mut self) {
         self.drop_changes();
         self.trees.waiting = None;
-        // New files may get their numbers.
-        self.trees.sockets.clear();
         self.trees.mapped.clear();
         for tree in self.trees.list.values_mut() {
             *tree = Tree {
@@ -272,7 +282,51 @@ impl<D: BlockDevice> Service<D> {
                 ..Tree::default()
             };
         }
+        self.clean_up();
+    }
+
+    /// After a mount, or when changes were lost. What cannot be done only takes room.
+    pub(super) fn clean_up(&mut self) {
         let _ = self.empty_unlinked();
+        self.trees.sockets_changed = false;
+        self.trees.sockets = self.read_sockets().unwrap_or_default();
+    }
+
+    fn read_sockets(&mut self) -> Result<BTreeSet<u64>, FsError> {
+        let folder = self.unlinked_folder(false)?.ok_or(FsError::NoSuchName)?;
+        let (Some(fs), vol) = (&mut self.fs, self.vol) else {
+            return Err(FsError::Aborted);
+        };
+        let file = fs
+            .lookup(vol, folder, SOCKETS)?
+            .ok_or(FsError::NoSuchName)?;
+        let list = fs.read(vol, file.obj, 0, MAX_SOCKETS * 8)?;
+        let numbers = list.as_chunks().0.iter().map(|n| u64::from_le_bytes(*n));
+        // Somebody else may have removed one, or written to it.
+        let is_socket = |obj: &u64| {
+            fs.stat(vol, *obj)
+                .is_ok_and(|inode| inode.kind == ObjKind::File && inode.size == 0)
+        };
+        Ok(numbers.filter(is_socket).collect())
+    }
+
+    fn write_sockets(&mut self) -> Result<(), FsError> {
+        let folder = self.unlinked_folder(true)?.ok_or(FsError::NoSuchName)?;
+        let (Some(fs), vol) = (&mut self.fs, self.vol) else {
+            return Err(FsError::Aborted);
+        };
+        let file = match fs.lookup(vol, folder, SOCKETS)? {
+            Some(entry) => entry.obj,
+            None => fs.create_at(vol, folder, SOCKETS, None)?,
+        };
+        let list: Vec<u8> = self
+            .trees
+            .sockets
+            .iter()
+            .flat_map(|obj| obj.to_le_bytes())
+            .collect();
+        fs.write(vol, file, 0, &list)?;
+        fs.truncate(vol, file, list.len() as u64)
     }
 
     /// [`UNLINKED_ROOT`]'s object, if it exists or is to be created.
@@ -305,7 +359,8 @@ impl<D: BlockDevice> Service<D> {
         let (Some(fs), vol) = (&mut self.fs, self.vol) else {
             return Ok(());
         };
-        let entries = fs.read_dir(vol, folder)?;
+        let mut entries = fs.read_dir(vol, folder)?;
+        entries.retain(|entry| entry.name != SOCKETS);
         if entries.is_empty() {
             return Ok(());
         }
@@ -331,7 +386,7 @@ impl<D: BlockDevice> Service<D> {
         };
         fs.unlink(vol, folder, &unlinked_name(obj))?;
         self.trees.unlinked.remove(&obj);
-        self.trees.sockets.remove(&obj);
+        self.trees.forget_socket(obj);
         Ok(true)
     }
 
@@ -360,7 +415,7 @@ impl<D: BlockDevice> Service<D> {
                 let last = fs.stat(vol, obj)?.nlink == 1;
                 fs.unlink(vol, dir, name)?;
                 if last {
-                    self.trees.sockets.remove(&obj);
+                    self.trees.forget_socket(obj);
                 }
                 Ok(())
             }
@@ -631,6 +686,7 @@ impl<D: BlockDevice> Service<D> {
                     }
                     if set.is_ok() && kind == KIND_SOCKET {
                         self.trees.sockets.insert(obj);
+                        self.trees.sockets_changed = true;
                     }
                     set
                 })

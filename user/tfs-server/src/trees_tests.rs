@@ -898,15 +898,30 @@ fn sockets_have_names() {
     other.remove(root, b"t").unwrap();
     assert_eq!(kind(&mut files, socket), Kind::Socket);
     files.release(socket);
-    assert!(shared.borrow().0.trees.sockets_are_empty());
-    // After a restart it is a file, to which nobody can connect.
-    files.create(root, b"u", Kind::Socket, 0o700).unwrap();
-    files.sync().unwrap();
+    assert_eq!(shared.borrow().0.trees.sockets(), []);
+    // The next program that wants the name finds what was there, also after a restart.
+    let [u, v, _] = [b"u", b"v", b"w"].map(|name| {
+        let node = files.create(root, name, Kind::Socket, 0o700).unwrap();
+        files.sync().unwrap();
+        node
+    });
+    // Not by the client that knows of sockets.
+    write_path(&shared, 0, b"/linux/v", b"text");
+    let mut out = [0; 8];
+    let removed = (shared.borrow_mut().0).handle(Access::General, REMOVE, b"/linux/w", &mut out, 6);
+    assert_eq!(removed, (REMOVE, 0));
+    // This one is never saved.
+    files.create(root, b"x", Kind::Socket, 0o700).unwrap();
     let mut service = after_crash(&shared);
+    assert_eq!(service.trees.sockets(), [u]);
     service.open_tree(0, b"/linux", 5).unwrap();
     let mut again = Disk::new(Client(Rc::new(RefCell::new((service, 9))), 0), root);
-    let node = again.lookup(root, b"u").unwrap();
-    assert_eq!(kind(&mut again, node), Kind::File);
+    assert_eq!(again.lookup(root, b"u"), Ok(u));
+    assert_eq!(again.lookup(root, b"v"), Ok(v));
+    assert_eq!(kind(&mut again, u), Kind::Socket);
+    assert_eq!(kind(&mut again, v), Kind::File);
+    again.remove(root, b"u").unwrap();
+    again.sync().unwrap();
 }
 
 #[test]

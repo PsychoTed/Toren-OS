@@ -243,8 +243,7 @@ pub const KIND_DIR: u8 = 2;
 /// anybody out of a granted folder.
 /// Its size is the length of its target.
 pub const KIND_LINK: u8 = 3;
-/// A socket that a Linux program gave a name. Only tree ops know it: for all others, and for tree ops too
-/// after the server was started again, it is an empty file.
+/// A socket that a Linux program gave a name. Only tree ops know it: for all others it is an empty file.
 pub const KIND_SOCKET: u8 = 4;
 /// Fixed bytes of one `LIST` entry before its name.
 pub const ENTRY_HEADER: usize = 10;
