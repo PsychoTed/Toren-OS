@@ -45,8 +45,8 @@ fn new_fs(sealed: bool, blocks: u64, nodes: usize) -> (Fs<Disk>, VolId) {
         Fs::create(dev, POOL, DEV, false).unwrap()
     };
     fs.tree().cache_nodes(nodes);
-    let mut salt = [0; 32];
-    TestRng::new(9).fill(&mut salt).unwrap();
+    let mut rng = SimRng::new(9);
+    let salt = std::array::from_fn(|_| rng.next_u64() as u8);
     let vol = fs.create_volume(b"home", [2; 16], salt).unwrap();
     fs.commit().unwrap();
     (fs, vol)
