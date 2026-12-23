@@ -161,10 +161,13 @@ impl Service for FileService {
         let at = window(SHARED);
         // SAFETY: nothing else uses this part of the window, and only one thread at a time uses the
         // files.
-        let pages = unsafe { libtoren::mem_map_object(memory.handle(), at, false) }.ok()?;
-        let whole = pages == SHARED_PAGES && copy_shared(at, buf);
+        unsafe {
+            libtoren::mem_map_object_part(memory.handle(), at, false, 0, SHARED_PAGES as u32)
+        }
+        .ok()?;
+        let whole = copy_shared(at, buf);
         // SAFETY: just mapped, and `copy_shared` left no references.
-        unsafe { libtoren::mem_unmap(at, pages * PAGE) }.ok()?;
+        unsafe { libtoren::mem_unmap(at, SHARED_PAGES * PAGE) }.ok()?;
         whole.then_some(len)
     }
 }

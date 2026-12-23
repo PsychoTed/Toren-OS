@@ -54,6 +54,7 @@ const SYS_RANDOM_FILL: u64 = 36;
 const SYS_MEM_READ_ONLY: u64 = 48;
 const SYS_MEM_PROTECT: u64 = 50;
 const SYS_THREAD_CREATE: u64 = 6;
+const SYS_CLOCK: u64 = 7;
 const SYS_THREAD_EXIT: u64 = 8;
 const SYS_YIELD: u64 = 2;
 const SYS_PROCESS_SPAWN: u64 = 37;
@@ -318,6 +319,33 @@ extern "C" fn demand_thread(first: *mut u64) -> ! {
     fail(118, b"thread_exit returned")
 }
 
+/// Take all the memory that a program can have, say so in red, and keep it for half a minute (tests/memory_full.py).
+fn hoard() -> ! {
+    const PAGE: u64 = 4096;
+    const HELD: u64 = 30_000_000_000;
+    let (st, never) = syscall(SYS_NOTIFY_CREATE, 0, 0, 0);
+    if st != 0 {
+        fail(119, b"notify_create");
+    }
+    let (mut at, mut pages, mut flags) = (SHARED, 1 << 20, MAP_WRITE);
+    while pages > 0 {
+        // Every other piece is there from the start, the rest when it is touched, which nobody does.
+        match syscall(SYS_MEM_MAP, at, pages * PAGE, flags) {
+            (0, _) => {
+                at += pages * PAGE;
+                flags ^= MAP_ON_DEMAND;
+            }
+            (NO_MEMORY, _) => pages /= 2,
+            _ => fail(119, b"mem_map"),
+        }
+    }
+    write(b"\x1b[91mAll memory is taken, all memory is taken, all memory is taken\x1b[0m\n");
+    let deadline = syscall(SYS_CLOCK, 0, 0, 0).1 + HELD;
+    syscall(SYS_NOTIFY_WAIT, never, deadline, 0);
+    write(b"\x1b[91mThe memory is free, the memory is free, the memory is free\x1b[0m\n");
+    exit(0)
+}
+
 /// `mem_map` with bit 2: the arguments, what the kernel does with a buffer there, two threads that
 /// touch the same new pages at once, and a last access that must fault (but for `end`).
 fn demand_probe(last: &[u8]) -> ! {
@@ -329,12 +357,13 @@ fn demand_probe(last: &[u8]) -> ! {
             fail(110, b"bad flags accepted");
         }
     }
-    // The quota counts pages that nobody has touched.
+    // Until there is no more memory: pages that nobody has touched count.
     let mut mapped = 0;
     while map(SHARED + mapped * PAGE, 4096, MAP_WRITE).0 == 0 {
         mapped += 4096;
     }
-    if !(8192..65536).contains(&mapped) || syscall(SYS_MEM_UNMAP, SHARED, mapped * PAGE, 0) != (0, mapped) {
+    // More than the 64 MiB that a program could have before ADR-0039.
+    if mapped <= 16384 || syscall(SYS_MEM_UNMAP, SHARED, mapped * PAGE, 0) != (0, mapped) {
         fail(111, b"quota");
     }
     if map(SHARED, 4, MAP_WRITE) != (0, 4) || map(SHARED + 4 * PAGE, 1, 0) != (0, 1) || map(SHARED + 4 * PAGE, 1, 0) != (INVALID_ARGUMENT, 0) {
@@ -755,6 +784,9 @@ extern "C" fn start(startup: *const u8) -> ! {
     }
     if args == b"relro" {
         read_only_probe();
+    }
+    if args == b"hoard" {
+        hoard();
     }
     if let Some(last) = args.strip_prefix(b"demand ") {
         demand_probe(last);

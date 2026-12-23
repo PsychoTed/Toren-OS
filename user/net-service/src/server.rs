@@ -22,8 +22,7 @@ use libtoren::{
     debug_write, flags, mem_create, rights,
 };
 
-/// Our object of the link, and the driver's. A driver's object may be larger than it should
-/// (48 MiB at most, docs/ABI.md), so nothing else lies in the 64 MiB behind it.
+/// Our object of the link, and the driver's.
 const MINE_VA: u64 = 0x3000_0000;
 const THEIRS_VA: u64 = 0x3800_0000;
 
@@ -463,18 +462,14 @@ fn attach(
     }
     let no_memory = |_| nl::ERR_NO_MEMORY;
     let mine = mem_create(nl::PAGES).map_err(no_memory)?;
-    // SAFETY: both ranges are reserved for the link (see `THEIRS_VA`) and free: the previous
-    // link is gone.
-    let theirs_pages = unsafe {
+    // SAFETY: both ranges are reserved for the link and free: the previous link is gone. No more than
+    // its room is mapped, however large the driver's object is.
+    unsafe {
         libtoren::mem_map_object(mine.handle(), libtoren::window(MINE_VA), true)
             .map_err(no_memory)?;
-        libtoren::mem_map_object(memory.handle(), libtoren::window(THEIRS_VA), false)
-            .map_err(|_| nl::ERR_MALFORMED)?
-    };
-    if theirs_pages != nl::PAGES {
-        // SAFETY: just mapped, and nothing uses it.
-        let _ = unsafe { libtoren::mem_unmap(libtoren::window(THEIRS_VA), theirs_pages * 4096) };
-        return Err(nl::ERR_MALFORMED);
+        let (at, pages) = (libtoren::window(THEIRS_VA), nl::PAGES as u32);
+        libtoren::mem_map_object_part(memory.handle(), at, false, 0, pages)
+            .map_err(|_| nl::ERR_MALFORMED)?;
     }
     // SAFETY: both objects are mapped, `BYTES` long, and unmapped only after the ring is gone.
     let ring = unsafe {

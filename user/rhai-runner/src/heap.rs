@@ -12,7 +12,7 @@ use linked_list_allocator::Heap;
 pub const MAP_WRITE: u64 = 1;
 /// Reserved for the heap in this program's address space.
 const BASE: u64 = 0x2000_0000;
-/// 16 MiB (`MAX_MAP_PAGES` in the kernel: one map): every script's memory limit. The engine's
+/// Every script's memory limit. The engine's
 /// size limits (`script::LIMITS`) bound single values, not their sum: a script that uses up the
 /// heap ends this process and nothing else.
 const SIZE: u64 = 16 * 1024 * 1024;

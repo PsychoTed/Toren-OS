@@ -18,7 +18,7 @@ pub const MAP_WRITE: u64 = 1;
 /// Reserved for the heap in this program's address space; the stack lies above it.
 const BASE: u64 = 0x2000_0000;
 /// 16 MiB: the 8 MiB RAM device plus TFS's caches, with room to spare (the host test
-/// `peak::peak_heap` measures the peak). `MAX_MAP_PAGES` allows at most 16 MiB per map.
+/// `peak::peak_heap` measures the peak).
 pub const SIZE: u64 = 16 * 1024 * 1024;
 
 /// Allocations at least this large get their own mapped range.
@@ -30,40 +30,25 @@ const LARGE_BASE: u64 = 0x10_0000_0000;
 const LARGE_STRIDE: u64 = 4 << 30;
 /// Large ranges that can exist at once.
 const LARGE_SLOTS: usize = 4;
-/// Pages per `mem_map` call (`MAX_MAP_PAGES` in the kernel: 16 MiB).
-const MAP_CHUNK: u64 = 16 * 1024 * 1024;
+const PAGE: u64 = 4096;
 
 /// Which large ranges are in use, one bit each.
 static LARGE_USED: AtomicU8 = AtomicU8::new(0);
 
-/// Map `len` bytes (rounded up to whole chunks) at `base`, chunk by chunk; on failure unmap
-/// what was mapped. Returns the mapped length.
-fn map_large(base: u64, len: u64) -> Option<u64> {
-    let len = len.div_ceil(MAP_CHUNK) * MAP_CHUNK;
-    let mut done = 0;
-    while done < len {
-        // SAFETY: `base..base + LARGE_STRIDE` belongs to the large slot this caller holds.
-        if unsafe { libtoren::mem_map(base + done, MAP_CHUNK, MAP_WRITE) }.is_err() {
-            unmap_large(base, done);
-            return None;
-        }
-        done += MAP_CHUNK;
-    }
-    Some(len)
+/// Map `len` bytes (rounded up to whole pages) at `base`: all or nothing.
+fn map_large(base: u64, len: u64) -> bool {
+    // SAFETY: `base..base + LARGE_STRIDE` belongs to the large slot this caller holds.
+    unsafe { libtoren::mem_map(base, len.next_multiple_of(PAGE), MAP_WRITE) }.is_ok()
 }
 
 fn unmap_large(base: u64, len: u64) {
-    let mut done = 0;
-    while done < len {
-        // SAFETY: the range was mapped by `map_large` and nothing refers to it any more.
-        let _ = unsafe { libtoren::mem_unmap(base + done, MAP_CHUNK) };
-        done += MAP_CHUNK;
-    }
+    // SAFETY: the range was mapped by `map_large` and nothing refers to it any more.
+    let _ = unsafe { libtoren::mem_unmap(base, len.next_multiple_of(PAGE)) };
 }
 
 fn alloc_large(layout: Layout) -> *mut u8 {
     let size = layout.size() as u64;
-    if size > LARGE_STRIDE || layout.align() as u64 > MAP_CHUNK {
+    if size > LARGE_STRIDE || layout.align() as u64 > PAGE {
         return core::ptr::null_mut();
     }
     for slot in 0..LARGE_SLOTS {
@@ -72,13 +57,11 @@ fn alloc_large(layout: Layout) -> *mut u8 {
             continue;
         }
         let base = libtoren::window(LARGE_BASE) + slot as u64 * LARGE_STRIDE;
-        return match map_large(base, size) {
-            Some(_) => base as *mut u8,
-            None => {
-                LARGE_USED.fetch_and(!bit, Ordering::AcqRel);
-                core::ptr::null_mut()
-            }
-        };
+        if map_large(base, size) {
+            return base as *mut u8;
+        }
+        LARGE_USED.fetch_and(!bit, Ordering::AcqRel);
+        return core::ptr::null_mut();
     }
     core::ptr::null_mut()
 }
@@ -89,10 +72,7 @@ fn dealloc_large(ptr: *mut u8, layout: Layout) {
     if !offset.is_multiple_of(LARGE_STRIDE) || slot >= LARGE_SLOTS {
         return;
     }
-    unmap_large(
-        ptr as u64,
-        (layout.size() as u64).div_ceil(MAP_CHUNK) * MAP_CHUNK,
-    );
+    unmap_large(ptr as u64, layout.size() as u64);
     LARGE_USED.fetch_and(!(1u8 << slot), Ordering::AcqRel);
 }
 
@@ -124,8 +104,7 @@ static HEAP: Locked = Locked {
 
 // SAFETY: small allocations come from `Heap`, which hands out disjoint, aligned blocks of the
 // range mapped in `init` (before `init` it is empty and every allocation fails). Large ones each
-// own a whole slot of address space, mapped page-aligned (so aligned to anything up to
-// `MAP_CHUNK`) and claimed atomically in `LARGE_USED`.
+// own a whole slot of address space, mapped page-aligned and claimed atomically in `LARGE_USED`.
 unsafe impl GlobalAlloc for Locked {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if layout.size() >= LARGE {

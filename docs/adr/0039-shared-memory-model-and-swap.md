@@ -235,6 +235,12 @@ tests, and leaves the system working.
    chunked zeroing replaces per-call caps; `MAX_OBJECT_PAGES` grows to the pool. Test: one app
    allocates until `NO_MEMORY`; compositor, terminal, SAK and closing the app still work; memory
    returns after close.
+   *Done (ABI 0.66).* The reserve has a part for the kernel and one for the trusted programs, and other programs get a page
+   only if what is left of both stays free. Long calls work in steps of 16 MiB. Different from section 1: the kernel and
+   the trusted programs may also use free memory outside the reserve, since `tfs-server` needs up to 1 GiB for Argon2id
+   when a password opens the disk, which no reserve can hold. Each trusted program keeps a fixed budget, so a leak still
+   gives it `NO_MEMORY`. So a password slot cannot be opened while other programs hold nearly all memory. That is for the
+   steps with memory pressure and swap. The test is the QEMU case `memory-full`.
 3. **Address space.** `mem_reserve` syscall (ABI bump), libtoren heap in a large reservation, GUI
    arenas and window store move to reservations; fixed addresses removed.
 4. **Pressure levels and the low-memory view.** Notifications to apps, Critical view in the

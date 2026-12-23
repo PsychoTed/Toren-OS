@@ -982,6 +982,10 @@ The QEMU case `linux-windows` starts graphical Linux programs in the terminal wi
 `weston` (MIT), which is not in Toren. It checks the pictures, that a part of one can change, that a fifth window gets no room, the buttons to close and to maximize, that a click and the wheel of a USB mouse reach the program at the right place, that typed keys do, with Shift and without, and
 that the windows go with their program.
 
+The QEMU case `memory-full` runs `elftest hoard`, which takes all the memory that a program can have, in the terminal window
+(`tests/memory_full.py`). Meanwhile the menu and the secure attention view must open and close, and the terminal must take a
+command. When the program has ended, another terminal window must open.
+
 The QEMU case `usb-log-save` types `log save` on a USB keyboard, the only keyboard there is (`tests/log_save.py`): with no
 stick, with the right one beside another, with two partitions named `TOREN-LOGS` on two sticks and on one, and with a slow
 stick that is pulled out during the write. After each the keyboard must work again. A SATA and an NVMe disk are there the
