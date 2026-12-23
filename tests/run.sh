@@ -1706,6 +1706,10 @@ while read -r name _; do
                 echo "      -- SD driver serial output --"
                 grep -a '^sdhci:' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
                 ;;
+            virtio-blk-driver)
+                echo "      -- virtio-blk driver output --"
+                grep -a '^virtio-blk:' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
+                ;;
             *-nvme)
                 echo "      -- disk start and NVMe driver output --"
                 grep -aE '^(nvme:|ahci:|Disk:|PCI|tfs-server:|fsread)' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
