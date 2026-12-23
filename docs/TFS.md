@@ -408,7 +408,19 @@ volume (then snapshots do not apply fully to that file, and that shall be visibl
 * **Intent log** (like ZFS ZIL) for fast `fsync`. The log is encrypted with the same nonce rule.
 * **Compression** (LZ4 default, zstd optional) often makes writes faster.
 * **Asynchronous I/O** via shared queues (see [IPC.md](IPC.md)), built for NVMe's many queues.
-* **Cache** (ARC-like), shared with programs via memory capabilities.
+* **Tree nodes in memory:** `tfs-server` keeps the 128 nodes (512 KiB) of the file tree that it used last, checked
+and opened. Without them each lookup reads its way from the root through the disk driver again.
+  * A node is found by its whole pointer, with address, transaction, nonce and checksum, never by the address
+  alone. A freed block that is used again has another pointer, and so has a changed node, so a discarded
+  transaction and a snapshot need no special care.
+  * Mounting and scrubbing always read the disk. Other reads do not notice that a node on the disk was damaged
+  after it was read, until it has left the memory.
+  * The nodes of an encrypted pool are in plain text there: names, sizes, times and the contents of files up to
+  1024 bytes. A node is overwritten when another takes its place, and all are when the key ring is
+  replaced or the tree is dropped. An opened pool cannot be locked again before the next boot yet, so a node
+  can stay until then, like the keys themselves.
+  * If the memory cannot be had, the server works without it.
+* **Cache for file contents** (ARC-like), shared with programs via memory capabilities.
 
 ## Indexing
 

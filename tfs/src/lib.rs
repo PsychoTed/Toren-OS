@@ -15,6 +15,7 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+mod cache;
 pub mod crypto;
 pub mod dev;
 pub mod format;
