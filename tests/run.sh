@@ -47,12 +47,14 @@ BUDGET=tests/budget.txt
 if [ "$VIRTUAL_GUEST" = 1 ]; then
     OUT=build/test-virtual-guest
     KERNEL=kernel/target/hypervisor/x86_64-unknown-none/release/kernel
+    KERNEL_SELFTEST=kernel/target/hypervisor-selftest/x86_64-unknown-none/release/kernel
     ISO_ROOT=build/iso_root_hypervisor
+    ISO_ROOT_SELFTEST=build/iso_root_hypervisor_selftest
 fi
 
 if [ "$LIST" != 1 ]; then
-    [ -d "$ISO_ROOT" ] || { echo "Missing ISO staging directory: $ISO_ROOT." >&2; exit 2; }
     if [ "$VIRTUAL_GUEST" != 1 ]; then
+        [ -d "$ISO_ROOT" ] || { echo "Missing ISO staging directory: $ISO_ROOT." >&2; exit 2; }
         [ -d "$ISO_ROOT_SELFTEST" ] || { echo "Missing $ISO_ROOT_SELFTEST: run 'make iso-selftest' first." >&2; exit 2; }
         [ -n "$SELFTESTS" ] || { echo "Missing the self-test count in tests/selftests.txt." >&2; exit 2; }
         [ -f "$OVMF" ] || { echo "Missing UEFI firmware $OVMF (set OVMF=...)." >&2; exit 2; }
@@ -206,14 +208,14 @@ driver-vm-usb              bios $guest_cpu 1 driver_vm_usb              release
     elif [ "$VIRTUAL_GUEST_ACCEL" = tcg ]; then
         # Emulated AMD virtualization, so any machine can run it. Intel's is not emulated by QEMU.
         CASES="
-virtual-guest              bios max,+svm,+npt 1 virtual_guest              release
-virtual-guest-extended     bios max,+svm,+npt 1 virtual_guest_extended     release
-virtual-guest-restrictions bios max,+svm,+npt 1 virtual_guest_restrictions release
-virtual-machine            bios max,+svm,+npt 1 virtual_machine            release
-virtual-machine-smp        bios max,+svm,+npt 2 virtual_machine            release
+virtual-guest              bios max,+svm,+npt 1 virtual_guest              selftest
+virtual-guest-extended     bios max,+svm,+npt 1 virtual_guest_extended     selftest
+virtual-guest-restrictions bios max,+svm,+npt 1 virtual_guest_restrictions selftest
+virtual-machine            bios max,+svm,+npt 1 virtual_machine            selftest
+virtual-machine-smp        bios max,+svm,+npt 2 virtual_machine            selftest
 "
     else
-        CASES="virtual-guest bios host 1 ${TEST_GUEST_CASE:-virtual_guest} release"
+        CASES="virtual-guest bios host 1 ${TEST_GUEST_CASE:-virtual_guest} selftest"
     fi
     FILTER=${TEST_FILTER:-}
 fi

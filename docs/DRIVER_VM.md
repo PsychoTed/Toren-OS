@@ -20,8 +20,9 @@ A Linux guest needs these things that Toren does not have:
 
 The guest keeps x87/SSE only (AVX stays hidden), which 64-bit Linux accepts.
 
-**Size:** the release kernel is 548 KiB, 624 KiB with `hypervisor` (measured on 2026-12-22 with step 3 below). The
-hard limit is 640 KiB, so the budget needs a decision before the feature is turned on in the ordinary image.
+**Size:** the release kernel is 592 KiB, 656 KiB with `hypervisor` (measured on 2026-12-23). The
+hard limit is 640 KiB; it goes to 768 when the feature is turned on in the ordinary image (decided by John 2026-12-22),
+so that other kernel work has room.
 Everything that can live in user mode does.
 
 ## Steps
