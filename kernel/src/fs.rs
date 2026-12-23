@@ -366,9 +366,7 @@ fn create() -> Result<Service, Error> {
     // Argon2id's working memory is mapped only while a password slot is
     // opened, and given back right after (user/tfs-server/src/heap.rs). The
     // allocator maps in 16 MiB steps, so one step more.
-    server.raise_page_limit(
-        crate::process::MAX_PAGES_PER_PROCESS + budget / 4 + crate::process::MAX_MAP_PAGES,
-    );
+    server.raise_page_limit(crate::process::TRUSTED_PAGES + budget / 4 + HEAP_STEP_PAGES);
     drop(disk);
     // Wait until the server receives: its console lines about the disk then
     // come before the boot line, never inside a captured command's output.
@@ -380,6 +378,9 @@ fn create() -> Result<Service, Error> {
     let holder = Box::leak(Box::new(holder));
     Ok(Service { endpoint, holder, send, settings, settings_send, secrets, secrets_send, unlock, unlock_send, powerbox, powerbox_send, server })
 }
+
+/// What the heap of `tfs-server` maps at a time (user/tfs-server/src/heap.rs).
+const HEAP_STEP_PAGES: u64 = 4096;
 
 /// Most Argon2id memory `tfs-server` may use to open a password slot (TFS
 /// key slots, docs/TFS.md): half the RAM free when the service starts, at
@@ -805,8 +806,6 @@ pub fn install_driven(typed: &str, console: Option<TryArc<Terminal>>, mut drive:
     // caller's binding comes back when it has ended.
     let binding = console.as_ref().and_then(|t| t.binding());
     let process = crate::programs::start_module(installer, &args, &grants).map_err(Error::Start)?;
-    // Argon2id for the new password slot, as for `tfs-server` (`create`).
-    process.raise_page_limit(crate::process::MAX_PAGES_PER_PROCESS + budget / 4 + crate::process::MAX_MAP_PAGES);
     let status = match drive.as_mut() {
         None => process.wait(INSTALL_WAIT_MS),
         Some(drive) => {
@@ -850,7 +849,7 @@ pub fn test_argon2_budget() -> bool {
     ok &= argon2_args(1024 * 1024, &mut buf) == "argon2-kib=1048576";
     ok &= argon2_args(0, &mut buf) == "argon2-kib=0";
     let Some(hello) = crate::programs::find_any("hello") else { return false };
-    let default = crate::process::default_page_limit();
+    let default = crate::process::default_page_limit(crate::mm::frame::Account::Apps);
     let mut limits = [0; 3];
     let mut status = None;
     // `hello` prints a line: keep it out of the console (and the `--json` output).

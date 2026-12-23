@@ -34,10 +34,10 @@
 //! (`copy_from_user`, `copy_to_user`). SMAP är på hela tiden; kärnan sätter
 //! aldrig AC (`stac`).
 
-use super::frame::{self, Account, PhysicalBlock};
+use super::frame::{self, Account, PhysicalBlock, Promise};
 use super::memobj::{CreateError, MemObject, PageSet, Part};
 use super::tryarc::TryArc;
-use super::{MapError, MapFlags, PAGE_SIZE};
+use super::{MapError, MapFlags, PAGE_SIZE, Search};
 use crate::arch::paging::{Access, Removed, Share, USER_END, UserPage, UserTables};
 use crate::sync::Mutex;
 use alloc::sync::Arc;
@@ -138,6 +138,15 @@ pub enum MapObjectError {
     Revoked,
 }
 
+/// A call goes on in steps of this many pages (16 MiB), so that no lock is held, with interrupts off,
+/// for longer than a step takes.
+const STEP: u64 = 4096;
+
+/// `pages` pages from `virt` in steps: the start and the number of pages of each.
+fn steps(virt: u64, pages: u64) -> impl Iterator<Item = (u64, u64)> {
+    (0..pages).step_by(STEP as usize).map(move |done| (virt + done * PAGE_SIZE, (pages - done).min(STEP)))
+}
+
 /// A core has its interrupts off for so many pages at a time.
 const SHOOTDOWN_BATCH: u64 = 64;
 
@@ -187,18 +196,53 @@ impl AddressSpace {
         }
     }
 
-    /// Mappa `pages` nya, nollställda sidor från `virt`, allt eller inget, med
-    /// högst `limit` sidor i rymden efteråt (DOS-031).
+    /// Map `pages` new, zeroed pages from `virt`, all or nothing, with at most
+    /// `limit` pages in the space afterwards (DOS-031).
     ///
-    /// Kvotkontrollen, alla mappningar och en eventuell återställning görs
-    /// under **ett** grepp om rymdens lås. Ingen annan tråd kan alltså mappa
-    /// eller avmappa i rymden mitt i: två samtidiga anrop kan inte båda klara
-    /// kvoten och tillsammans gå över den, och återställningen tar bara bort
-    /// sidor som just det här anropet mappade (en annan tråd kan inte ha
-    /// hunnit ersätta dem). Sidorna lämnas tillbaka först efter
-    /// TLB-shootdown, utanför låset.
+    /// All the memory is promised first, so the call does not fail half way
+    /// for lack of pages. Then it goes in steps, each with the quota's check,
+    /// its mappings and what must be undone under **one** hold of the space's
+    /// lock: two calls cannot both pass the quota and exceed it together, and
+    /// only pages that the step mapped are removed again. A later step that
+    /// fails also unmaps the steps before it. If another thread of the
+    /// program has unmapped some of them meanwhile and mapped its own there,
+    /// those go too.
     pub fn map_new(&self, virt: u64, pages: u64, flags: MapFlags, limit: u64) -> Result<(), MapNewError> {
         page_range(virt, pages).ok_or(MapNewError::BadRange)?;
+        let mut promise = self.promise_new(virt, pages, limit)?;
+        for (start, n) in steps(virt, pages) {
+            // Somebody ended the program: it gets no answer.
+            let step = if crate::process::ending() { Err(MapNewError::NoMemory) } else { self.map_step(start, n, flags, limit, &mut promise) };
+            if step.is_err() {
+                self.undo_steps(virt, start);
+                return step;
+            }
+        }
+        Ok(())
+    }
+
+    /// The memory for `pages` new pages, if the quota allows them from `virt`.
+    fn promise_new(&self, virt: u64, pages: u64, limit: u64) -> Result<Promise, MapNewError> {
+        // First without the tables, whose number takes time to work out.
+        if pages > limit || self.pages_after(&self.tables.lock(), virt, pages) > limit {
+            return Err(MapNewError::Quota);
+        }
+        let mut promise = Promise::new(self.account);
+        if !promise.add(pages) {
+            return Err(MapNewError::NoMemory);
+        }
+        Ok(promise)
+    }
+
+    /// Unmap what the steps from `virt` up to `start` mapped.
+    fn undo_steps(&self, virt: u64, start: u64) {
+        if start > virt {
+            self.unmap_range(virt, (start - virt) / PAGE_SIZE);
+        }
+    }
+
+    /// One step of `map_new`, with pages from `promise`.
+    fn map_step(&self, virt: u64, pages: u64, flags: MapFlags, limit: u64, promise: &mut Promise) -> Result<(), MapNewError> {
         // Sidorna (som nollställs) och platsen för återställningen tas före
         // låset: inget nollställande av upp till 16 MiB med låset hållet.
         let mut frames: alloc::vec::Vec<PhysicalBlock> = alloc::vec::Vec::new();
@@ -207,7 +251,7 @@ impl AddressSpace {
             return Err(MapNewError::NoMemory);
         }
         for _ in 0..pages {
-            match frame::alloc_for(self.account) {
+            match promise.take() {
                 Some(page) => frames.push(page),
                 None => {
                     frames.into_iter().for_each(frame::free_block);
@@ -283,14 +327,27 @@ impl AddressSpace {
     /// Everything that can fail does so here: the pages count in the quota
     /// and are promised (`frame::Promise`), and their page tables are made.
     pub fn map_on_demand(&self, virt: u64, pages: u64, write: bool, limit: u64) -> Result<(), MapNewError> {
-        let end = page_range(virt, pages).ok_or(MapNewError::BadRange)?;
+        page_range(virt, pages).ok_or(MapNewError::BadRange)?;
+        // Held until the end, so that it does not fail half way.
+        let mut promise = self.promise_new(virt, pages, limit)?;
+        for (start, n) in steps(virt, pages) {
+            let step = self.map_untouched_step(start, n, write, limit, &mut promise);
+            if step.is_err() {
+                self.undo_steps(virt, start);
+                return step;
+            }
+        }
+        Ok(())
+    }
+
+    /// One step of `map_on_demand`. Its pages leave `promise` for the space's own.
+    fn map_untouched_step(&self, virt: u64, pages: u64, write: bool, limit: u64, promise: &mut Promise) -> Result<(), MapNewError> {
+        let end = virt + pages * PAGE_SIZE;
         let mut t = self.tables.lock();
         if self.pages_after(&t, virt, pages) > limit {
             return Err(MapNewError::Quota);
         }
-        if !t.promise(pages) {
-            return Err(MapNewError::NoMemory);
-        }
+        t.add_promise(promise.split(pages));
         for v in (virt..end).step_by(PAGE_SIZE as usize) {
             if let Err(e) = t.map_untouched(v, write) {
                 // Under the same lock, so nobody has seen or touched them.
@@ -358,9 +415,9 @@ impl AddressSpace {
         let new = AddressSpace::new_for(self.account).map_err(MapNewError::Map)?;
         let mut next = USER_MIN;
         while next < USER_END {
+            let Some(start) = self.next_used(next, USER_END) else { break };
             // Always in this order. Nobody else has the new space.
             let mut from = self.tables.lock();
-            let Some(start) = from.next_used(next, USER_END) else { break };
             let mut to = new.tables.lock();
             let end = (start + SHOOTDOWN_BATCH * PAGE_SIZE).min(USER_END);
             let mut flush = false;
@@ -379,7 +436,11 @@ impl AddressSpace {
                 if result.is_err() {
                     break;
                 }
-                at = from.next_used(virt + PAGE_SIZE, end);
+                at = match from.next_used(virt + PAGE_SIZE, end) {
+                    Search::Found(virt) => Some(virt),
+                    // It looks further than to `end`.
+                    Search::Nothing | Search::GoOn(_) => None,
+                };
             }
             if flush {
                 // Before anybody can get a page of its own here: another CPU might still write to
@@ -393,6 +454,19 @@ impl AddressSpace {
             next = end;
         }
         Ok(new)
+    }
+
+    /// The first address from `at` and before `end` where the program has something, if any. The space's
+    /// lock is not held all the time, so other threads can change that meanwhile.
+    fn next_used(&self, mut at: u64, end: u64) -> Option<u64> {
+        loop {
+            let search = self.tables.lock().next_used(at, end);
+            match search {
+                Search::Found(virt) => return Some(virt),
+                Search::Nothing => return None,
+                Search::GoOn(from) => at = from,
+            }
+        }
     }
 
     /// Ta bort mappningen på `virt` och lämna tillbaka sidan, efter att alla
@@ -417,6 +491,11 @@ impl AddressSpace {
         let mut removed = 0;
         let mut done = 0;
         while done < pages {
+            if pages - done > UNMAP_BATCH {
+                // Most of a large range can be empty.
+                let Some(used) = self.next_used(virt + done * PAGE_SIZE, virt + pages * PAGE_SIZE) else { break };
+                done = (used - virt) / PAGE_SIZE;
+            }
             let n = (pages - done).min(UNMAP_BATCH);
             let start = virt + done * PAGE_SIZE;
             let mut phys = [0u64; UNMAP_BATCH as usize];
@@ -491,9 +570,27 @@ impl AddressSpace {
     /// All or nothing: `false`, and nothing changed, unless every page is
     /// mapped and the process's own (a memory object's pages have their
     /// rights from its capability). On return no core can write to them, and
-    /// `protect` cannot give the access back.
+    /// `protect` cannot give the access back. If another thread takes pages
+    /// away during a call for more than `STEP` pages, the answer is `false`
+    /// with some of them changed.
     pub fn make_read_only(&self, virt: u64, pages: u64) -> bool {
-        let Some(end) = pages.checked_mul(PAGE_SIZE).and_then(|len| virt.checked_add(len)) else { return false };
+        self.in_steps(virt, pages, |t, v| t.owned(v), |virt, pages| self.make_read_only_step(virt, pages))
+    }
+
+    /// `change` for each step of `pages` pages from `virt`, if `may` says yes for every page. `change` asks again.
+    fn in_steps(&self, virt: u64, pages: u64, may: impl Fn(&UserTables, u64) -> bool, change: impl Fn(u64, u64) -> bool) -> bool {
+        if user_range_end(virt, pages.saturating_mul(PAGE_SIZE)).is_none() {
+            return false;
+        }
+        let all_may = || steps(virt, pages).all(|(start, n)| {
+            let t = self.tables.lock();
+            (0..n).all(|i| may(&t, start + i * PAGE_SIZE))
+        });
+        (pages <= STEP || all_may()) && steps(virt, pages).all(|(start, n)| change(start, n))
+    }
+
+    fn make_read_only_step(&self, virt: u64, pages: u64) -> bool {
+        let end = virt + pages * PAGE_SIZE;
         {
             let mut t = self.tables.lock();
             if !(virt..end).step_by(PAGE_SIZE as usize).all(|v| t.owned(v)) {
@@ -513,9 +610,14 @@ impl AddressSpace {
     /// uses the new access.
     ///
     /// The caller checks that the process may have new code before it asks
-    /// for `ReadExecute` (ADR-0047).
+    /// for `ReadExecute` (ADR-0047). For more than `STEP` pages, see
+    /// `make_read_only`.
     pub fn protect(&self, virt: u64, pages: u64, access: Access) -> bool {
-        let Some(end) = pages.checked_mul(PAGE_SIZE).and_then(|len| virt.checked_add(len)) else { return false };
+        self.in_steps(virt, pages, |t, v| t.changeable(v), |virt, pages| self.protect_step(virt, pages, access))
+    }
+
+    fn protect_step(&self, virt: u64, pages: u64, access: Access) -> bool {
+        let end = virt + pages * PAGE_SIZE;
         let range = || (virt..end).step_by(PAGE_SIZE as usize);
         {
             let mut t = self.tables.lock();
@@ -580,8 +682,23 @@ impl AddressSpace {
     /// (the capability was revoked) undoes the mapping (`Revoked`). A
     /// revocation after that waits for the lock and finds the mapping.
     pub fn map_object(&self, obj: &TryArc<MemObject>, part: Part, virt: u64, writable: bool, limit: u64, alive: &dyn Fn() -> bool) -> Result<u64, MapObjectError> {
+        page_range(virt, part.pages).ok_or(MapObjectError::BadRange)?;
+        for (start, n) in steps(virt, part.pages) {
+            let done = (start - virt) / PAGE_SIZE;
+            // Asked when the last one is in place. A revocation before that finds nothing to cut.
+            let alive = || done + n < part.pages || alive();
+            let step = self.map_object_step(obj, Part { first: part.first + done, pages: n }, start, writable, limit, &alive);
+            if step.is_err() {
+                self.undo_steps(virt, start);
+                return step;
+            }
+        }
+        Ok(part.pages)
+    }
+
+    /// One step of `map_object`.
+    fn map_object_step(&self, obj: &TryArc<MemObject>, part: Part, virt: u64, writable: bool, limit: u64, alive: &dyn Fn() -> bool) -> Result<u64, MapObjectError> {
         let pages = part.pages;
-        page_range(virt, pages).ok_or(MapObjectError::BadRange)?;
         let flags = MapFlags { cache: obj.cache(), ..if writable { MapFlags::RW } else { MapFlags::READ } };
         let mut t = self.tables.lock();
         let mut shared = self.shared.lock();

@@ -108,8 +108,12 @@ and returns `Result`:
   trusted programs (`programs::TRUSTED`: the compositor, input, the way to the disk) or for the other programs
   (`frame::Account`). The page's metadata byte says which, so it leaves the right account whoever frees it. An
   address space has an account, and its pages, page tables, promises and memory objects are in it. `mem` shows
-  them, and `ps` shows all that a program pays for. The system's reserve (`mm::reserve`) is computed and shown,
-  but limits nothing yet. Self-test `memory_accounts`.
+  them, and `ps` shows all that a program pays for. Self-test `memory_accounts`.
+- **The system's reserve (ADR-0039, section 2):** `mm::reserve` is computed at boot: a part for the kernel and one for the
+  trusted programs. Another program gets a page only if what is left of both parts stays free, so it can have all the
+  rest, and `NO_MEMORY` after that. The kernel and the trusted programs may take any free page. A trusted program has a
+  fixed budget too (`process::TRUSTED_PAGES`), so a leak in one shows. Self-test `memory_reserve`, and the QEMU case
+  `memory-full`, where one program takes everything while the desktop is used.
 - **Bootloader memory (DOS-022):** there is no function that adds an arbitrary region
   as free. Before selecting allocator metadata, the kernel checks whole-page ranges against
   the memory map. Any overlapping entry with a different type vetoes that page, including
@@ -396,8 +400,8 @@ VRAM pools later, and programs will ask for properties, not for hardware.
   firmware has enabled it and a C-bit in each page table entry. TME is enabled in firmware and is then
   invisible to the OS.
 - **Shared memory model, compressed memory and swap:** proposed in
-  [ADR-0039](adr/0039-shared-memory-model-and-swap.md) (system reserve for trusted parts, no fixed
-  per-app limit, compressed RAM first, then disk swap encrypted with a per-boot key, off on SD/eMMC).
+  [ADR-0039](adr/0039-shared-memory-model-and-swap.md). The reserve and the end of the fixed limit per program are
+  done (above). Compressed RAM, and then disk swap encrypted with a per-boot key, off on SD/eMMC, are not.
 - **Per-CPU slab caches** (multiple cores exist since 0.3, see "Per core").
 - **Pointer authentication and memory tagging** (ARM PAC/MTE) do not exist in Pi 5's Cortex-A76.
 
@@ -578,7 +582,9 @@ and no page fault in the kernel to catch. The lock prevents another thread in th
 `mem_map`/`mem_unmap` in the same process waits during the copy; both are small for the short buffers
 syscalls have in 0.4. The same lock makes `mem_map` atomic (DOS-031, `AddressSpace::map_new`):
 the pages are allocated and zeroed before the lock, and then the quota check, all mappings and any
-rollback are done under **one** hold of the lock. Two concurrent calls can therefore not both pass
+rollback are done under **one** hold of the lock. More than 16 MiB are mapped in steps of 16 MiB, each with its own
+hold, so that the others in the process and on the CPU get their turn (self-test `memory_steps`); all pages are promised before the first step, and a
+step that fails takes back the ones before it. Two concurrent calls can therefore not both pass
 the quota, and rollback removes only the pages that the call itself mapped. The counter `pages` is incremented
 under the lock and decremented only after shootdown on unmapping, so it is never lower than the true
 value while the lock is held (the quota can be too strict for a moment, never too generous). Pages on demand are handled in the same place (above). If large copies, swap or CoW are needed later,
