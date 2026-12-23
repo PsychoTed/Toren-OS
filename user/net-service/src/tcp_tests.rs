@@ -2,7 +2,7 @@
 //! TCP against another machine on the internet, which is a smoltcp of its own.
 
 use crate::protocol::*;
-use crate::stack::Stack;
+use crate::stack::{Socket, Stack};
 use crate::tcp::{PER_OWNER, SOCKETS};
 use crate::tests::{GIVEN, MAC, MS, Net, OUTSIDE, ROUTER_MAC, chance, online};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
@@ -153,9 +153,14 @@ impl World {
         }
     }
 
-    fn connect(&mut self, owner: u64) -> usize {
-        let id = self.stack.open(owner).unwrap();
-        let random = [owner as u8 ^ id as u8; 10];
+    fn open(&mut self, owner: u64) -> Result<Socket, u32> {
+        self.stack.open(TCP, owner, [0; 2])
+    }
+
+    fn connect(&mut self, owner: u64) -> Socket {
+        let id = self.open(owner).unwrap();
+        let Socket::Tcp(number) = id else { panic!() };
+        let random = [owner as u8 ^ number as u8; 10];
         let connect = self
             .stack
             .connect(id, OUTSIDE.octets(), PORT, random, self.now);
@@ -164,12 +169,12 @@ impl World {
         id
     }
 
-    fn state(&mut self, id: usize) -> SocketState {
+    fn state(&mut self, id: Socket) -> SocketState {
         self.stack.state(id).unwrap()
     }
 
     /// Connected, with the other machine's end.
-    fn pair(&mut self) -> (usize, SocketHandle) {
+    fn pair(&mut self) -> (Socket, SocketHandle) {
         let far = self.listen();
         let id = self.connect(APP);
         self.run(100 * MS);
@@ -177,14 +182,14 @@ impl World {
         (id, far)
     }
 
-    fn receive(&mut self, id: usize) -> Result<Vec<u8>, u32> {
+    fn receive(&mut self, id: Socket) -> Result<Vec<u8>, u32> {
         let mut out = vec![0; DATA_MAX];
         let count = self.stack.receive(id, &mut out)?;
         out.truncate(count);
         Ok(out)
     }
 
-    fn news(&mut self) -> Vec<usize> {
+    fn news(&mut self) -> Vec<Socket> {
         std::iter::from_fn(|| self.stack.changed()).collect()
     }
 }
@@ -332,7 +337,7 @@ fn a_program_reaches_only_what_its_rights_allow() {
         [9, 9, 9, 9],
     ];
     let mut connect = |owner, address| {
-        let id = w.stack.open(owner).unwrap();
+        let id = w.open(owner).unwrap();
         let result = w.stack.connect(id, address, PORT, [1; 10], w.now);
         w.stack.release(id, w.now);
         w.run(5 * MS);
@@ -370,17 +375,17 @@ fn a_program_reaches_only_what_its_rights_allow() {
 #[test]
 fn one_program_cannot_take_all_connections() {
     let mut w = World::new();
-    let open = |w: &mut World, owner| -> Vec<usize> {
-        std::iter::from_fn(|| w.stack.open(owner).ok()).collect()
+    let open = |w: &mut World, owner| -> Vec<Socket> {
+        std::iter::from_fn(|| w.open(owner).ok()).collect()
     };
     let first = open(&mut w, 0x101);
     assert_eq!(first.len(), PER_OWNER);
     let second = open(&mut w, 0x201);
     assert_eq!(second.len(), SOCKETS - PER_OWNER);
-    assert_eq!(w.stack.open(0x301), Err(ERR_BUSY));
+    assert_eq!(w.open(0x301), Err(ERR_BUSY));
     w.stack.release(first[0], w.now);
     w.step();
-    assert_eq!(w.stack.open(0x301), Ok(first[0]));
+    assert_eq!(w.open(0x301), Ok(first[0]));
 }
 
 #[test]
@@ -446,14 +451,14 @@ fn a_lost_network_ends_the_connections() {
     assert_eq!(w.news(), [id]);
     let state = w.state(id);
     assert_eq!((state.state, state.reason), (ENDED, ERR_OFFLINE));
-    let new = w.stack.open(APP).unwrap();
+    let new = w.open(APP).unwrap();
     let connect = w.stack.connect(new, OUTSIDE.octets(), PORT, [1; 10], w.now);
     assert_eq!(connect, Err(ERR_OFFLINE));
 }
 
 /// The local port and the first sequence number.
 fn first_frame(w: &mut World, random: [u8; 10]) -> (u16, i32) {
-    let id = w.stack.open(0).unwrap();
+    let id = w.open(0).unwrap();
     let from = w.net.sent.len();
     let connect = w.stack.connect(id, OUTSIDE.octets(), PORT, random, w.now);
     connect.unwrap();

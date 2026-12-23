@@ -7,7 +7,7 @@
 
 ## Context
 
-`net-service` gets an address and answers `ping`, but no program can open a connection. Apps, Linux programs and a browser all need it, and all should go through the same rules. Steps 1 and 2 are built.
+`net-service` gets an address and answers `ping`, but no program can open a connection. Apps, Linux programs and a browser all need it, and all should go through the same rules. Steps 1 and 2 are built, and UDP of step 3.
 
 ## Decision
 
@@ -16,7 +16,7 @@
    | Right | Allows |
    |---|---|
    | `connect` | Connections and datagrams to the internet, and looking up names |
-   | `local` | The same to the home network: private and link-local addresses, broadcast, multicast. Printers, routers and other people's machines are there |
+   | `local` | The same to the home network: private and link-local addresses, broadcast, multicast (the last two are not built yet). Printers, routers and other people's machines are there |
    | `listen` | Waiting for others to connect |
    | `ping` | Ping. The shell has it today |
 
@@ -28,11 +28,11 @@
 
    | Call | Does |
    |---|---|
-   | `OPEN` | A new socket, TCP or UDP, with a local port if one is asked for |
+   | `OPEN` | A new socket, TCP or UDP. A local port of one's own choice comes with `listen` |
    | `WATCH` | Registers a notification and the bits to raise. Each holder has its own, so two processes that share a socket after `fork` are both woken. One notification can serve many sockets |
-   | `CONNECT` | An address or a name, and a port. Does not wait: `STATE` tells how it went. For UDP it sets the other side and drops what others send |
+   | `CONNECT` | An address or a name, and a port. Does not wait: `STATE` tells how it went. Only TCP: every datagram has its address |
    | `LISTEN`, `ACCEPT` | Needs `listen`. `ACCEPT` answers with a new socket |
-   | `SEND`, `RECEIVE` | Never wait. UDP: one datagram a call, with its address. `RECEIVE` can look without taking |
+   | `SEND`, `RECEIVE` | Never wait. UDP: one datagram a call, with its address. `RECEIVE` can look without taking (not built yet) |
    | `STATE` | What can be done now (read, write, accept), how many bytes wait, and why it ended: refused, unreachable, reset and timed out are different answers |
    | `ADDRESS` | The socket's own address and port, and the other side's |
    | `SHUTDOWN`, `OPTIONS` | Ends one direction; no delay, keep alive |
@@ -42,7 +42,8 @@
 7. **`net-service` looks up the names,** also for Linux programs: their `/etc/resolv.conf` says `127.0.0.1`, and the runtime hands those questions to `LOOKUP`. That makes a later rule such as "only example.com" (ADR-0027) possible.
 8. **Data goes in messages.** One holds about 4 KB and a round trip took about 20 µs on a machine with an i5-7200U, which bounds it at roughly 200 MB/s, more than Wi-Fi or a gigabit cable. Shared memory would be faster, and is more code that reads what an untrusted program writes. It comes only if a measurement asks for it.
 9. **Limits:** 64 sockets in all and 32 for each program: a program's table has 255 entries, and `net-service` needs one for each socket and one for each notification. TCP gets 128 KiB for what comes in and 32 KiB for what goes out, at most 10 MiB, taken when a socket is opened. What fits in the first bounds a download to that much for each round trip: 32 KiB would be 13 Mbit/s at 20 ms, 128 KiB are 50. What a program does not read fills only its own socket.
-10. **No firewall is needed for what comes in:** nothing listens unless a program has `listen`, and everything else is dropped.
+   A UDP socket keeps up to 64 KiB of datagrams that wait for the program, and loses the ones after that.
+10. **No firewall is needed for what comes in:** nothing listens unless a program has `listen`, and everything else is dropped. A UDP socket hears only the machines and ports that it has sent to, the latest 16.
 11. **TLS is a library in the program,** never in `net-service` or the kernel (ADR-0032).
 
 ## To solve before the first socket

@@ -8,9 +8,11 @@ use crate::net_link::{FRAME_MAX, HEADER};
 use crate::ntp::{self, Answer, Random};
 use crate::protocol::{
     CONFIGURING, DNS_SERVERS, ERR_ADDRESS, ERR_BUSY, ERR_MALFORMED, ERR_NOT_FOUND, ERR_OFFLINE,
-    ERR_RIGHT, ERR_TIMEOUT, NAME_MAX, NO_CARRIER, ONLINE, PING_MAX_MS, SocketState, Status, rights,
+    ERR_RIGHT, ERR_TIMEOUT, NAME_MAX, NO_CARRIER, ONLINE, PING_MAX_MS, REMOTE_BYTES, SocketState,
+    Status, TCP, UDP, decode_remote, encode_remote, rights,
 };
-use crate::tcp::{After, Connections};
+use crate::tcp::{After, Connections, PER_OWNER, SOCKETS};
+use crate::udp::Sockets;
 use alloc::{boxed::Box, vec, vec::Vec};
 use smoltcp::iface::{Config, Interface, PollIngressSingleResult, SocketHandle, SocketSet};
 use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium};
@@ -43,6 +45,8 @@ const NAME_SERVER_NS: u64 = 2_000_000_000;
 /// one that filters names.
 const NAME_SERVERS_AGAIN_NS: u64 = 300_000_000_000;
 const TIME_TIMEOUT_NS: u64 = 4_000_000_000;
+/// The dynamic ports, 49152 and up.
+const PORTS: u16 = 0xc000;
 /// The DHCP option with the time servers (RFC 2132 section 8.3).
 const OPT_NTP: u8 = 42;
 /// Frames handled before the caller looks at its other work again.
@@ -223,6 +227,13 @@ pub enum Outcome {
     Time(Answer),
 }
 
+/// A program's socket.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Socket {
+    Tcp(usize),
+    Udp(usize),
+}
+
 pub struct Stack {
     interface: Interface,
     sockets: SocketSet<'static>,
@@ -252,6 +263,7 @@ pub struct Stack {
     ping_data: [u8; PING_DATA],
     neighbours: Neighbours,
     connections: Connections,
+    datagrams: Sockets,
 }
 
 /// A link for `Interface::new`, which only asks for the capabilities.
@@ -352,6 +364,7 @@ impl Stack {
             ping_data,
             neighbours: Neighbours::default(),
             connections: Connections::new(),
+            datagrams: Sockets::new(),
         }
     }
 
@@ -413,6 +426,7 @@ impl Stack {
                 .interface
                 .poll_ingress_single(at, &mut port, &mut self.sockets);
             self.connections.check(&mut self.sockets, After::Frame, now);
+            self.datagrams.check(&mut self.sockets, After::Frame, now);
             if result == PollIngressSingleResult::None {
                 break;
             }
@@ -422,6 +436,7 @@ impl Stack {
         self.interface.poll_egress(at, &mut port, &mut self.sockets);
         self.connections
             .check(&mut self.sockets, After::Timers, now);
+        self.datagrams.check(&mut self.sockets, After::Timers, now);
         self.ask_neighbours(link, now);
         if cannot {
             // The next one at the next poll, when `finished` has seen this one's answers.
@@ -478,6 +493,9 @@ impl Stack {
         for (address, connecting) in self.connections.remotes() {
             add(address, if connecting { WAITING_NS } else { CONNECTED_NS });
         }
+        self.datagrams
+            .remotes()
+            .for_each(|address| add(address, WAITING_NS));
         hops
     }
 
@@ -516,6 +534,7 @@ impl Stack {
         let same = |old: Status| config.is_some_and(|new| new.0.address().octets() == old.address);
         if self.config.is_some_and(|old| !same(old)) {
             self.connections.offline(&mut self.sockets);
+            self.datagrams.offline(&mut self.sockets);
         }
         self.config = None;
         self.neighbours.forget();
@@ -599,35 +618,77 @@ impl Stack {
         }
     }
 
-    /// A new TCP connection for the program with the badge `owner`, still without another side.
-    pub fn open(&mut self, owner: u64) -> Result<usize, u32> {
-        self.connections.open(&mut self.sockets, owner)
+    /// A new socket of the `kind` [`TCP`] or [`UDP`] for the program with the badge `owner`.
+    /// `random` picks the local port of UDP.
+    pub fn open(&mut self, kind: u32, owner: u64, random: [u8; 2]) -> Result<Socket, u32> {
+        let count = |owner| self.connections.count(owner) + self.datagrams.count(owner);
+        if count(None) >= SOCKETS || count(Some(owner)) >= PER_OWNER {
+            return Err(ERR_BUSY);
+        }
+        match kind {
+            TCP => self
+                .connections
+                .open(&mut self.sockets, owner)
+                .map(Socket::Tcp),
+            UDP if self.config.is_none() => Err(ERR_OFFLINE),
+            UDP => {
+                // Our own question for the time has a port too.
+                let used = |port| {
+                    let mut all = self.sockets.iter();
+                    all.any(|(_, socket)| {
+                        matches!(socket, smoltcp::socket::Socket::Udp(udp) if udp.endpoint().port == port)
+                    })
+                };
+                let mut port = PORTS | u16::from_le_bytes(random);
+                while used(port) {
+                    port = PORTS | port.wrapping_add(1);
+                }
+                self.datagrams
+                    .open(&mut self.sockets, owner, port)
+                    .map(Socket::Udp)
+            }
+            _ => Err(ERR_MALFORMED),
+        }
     }
 
-    /// Starts to connect; `random` must be really random.
-    pub fn connect(
-        &mut self,
-        id: usize,
-        address: [u8; 4],
-        port: u16,
-        random: [u8; 10],
-        now: u64,
-    ) -> Result<(), u32> {
+    /// Whether `owner` may talk to that machine and port.
+    fn allowed(&self, owner: u64, address: Ipv4Address, port: u16) -> Result<Ipv4Cidr, u32> {
         let config = self.config.ok_or(ERR_OFFLINE)?;
         let network = Ipv4Cidr::new(config.address.into(), config.prefix);
-        let address = Ipv4Address::from(address);
         // This machine's own services are not reached this way.
-        if !is_host(address) || address.is_loopback() || address == network.address() || port == 0 {
+        if !is_host(address)
+            || address.is_loopback()
+            || address == network.address()
+            || network.broadcast() == Some(address)
+            || port == 0
+        {
             return Err(ERR_ADDRESS);
         }
         let right = match is_local(address, network) {
             true => rights::LOCAL,
             false => rights::CONNECT,
         };
-        let owner = self.connections.owner(id).ok_or(ERR_OFFLINE)?;
-        if !rights::allows(owner, right) {
-            return Err(ERR_RIGHT);
+        match rights::allows(owner, right) {
+            true => Ok(network),
+            false => Err(ERR_RIGHT),
         }
+    }
+
+    /// Starts to connect; `random` must be really random. Only for TCP.
+    pub fn connect(
+        &mut self,
+        socket: Socket,
+        address: [u8; 4],
+        port: u16,
+        random: [u8; 10],
+        now: u64,
+    ) -> Result<(), u32> {
+        let Socket::Tcp(id) = socket else {
+            return Err(ERR_MALFORMED);
+        };
+        let address = Ipv4Address::from(address);
+        let owner = self.connections.owner(id).ok_or(ERR_OFFLINE)?;
+        let network = self.allowed(owner, address, port)?;
         let [low, high, seed @ ..] = random;
         let mut chance = interface(self.mac, self.mtu, seed, now);
         chance.update_ip_addrs(|list| {
@@ -643,30 +704,67 @@ impl Stack {
         )
     }
 
-    pub fn send(&mut self, id: usize, data: &[u8]) -> Result<usize, u32> {
-        self.connections.send(id, &mut self.sockets, data)
+    /// How many bytes of `data` were taken. For UDP it is a datagram behind its address, and all
+    /// or nothing.
+    pub fn send(&mut self, socket: Socket, data: &[u8]) -> Result<usize, u32> {
+        let id = match socket {
+            Socket::Tcp(id) => return self.connections.send(id, &mut self.sockets, data),
+            Socket::Udp(id) => id,
+        };
+        let (to, payload) = data
+            .split_at_checked(REMOTE_BYTES)
+            .filter(|(_, payload)| !payload.is_empty())
+            .ok_or(ERR_MALFORMED)?;
+        let (address, port) = decode_remote(to).ok_or(ERR_MALFORMED)?;
+        let address = Ipv4Address::from(address);
+        let owner = self.datagrams.owner(id).ok_or(ERR_OFFLINE)?;
+        self.allowed(owner, address, port)?;
+        self.datagrams
+            .send(id, &mut self.sockets, (address, port), payload, self.mtu)?;
+        Ok(data.len())
     }
 
-    pub fn receive(&mut self, id: usize, out: &mut [u8]) -> Result<usize, u32> {
-        self.connections.receive(id, &mut self.sockets, out)
+    /// How many bytes there are in `out` now. For UDP one datagram behind its address.
+    pub fn receive(&mut self, socket: Socket, out: &mut [u8]) -> Result<usize, u32> {
+        let id = match socket {
+            Socket::Tcp(id) => return self.connections.receive(id, &mut self.sockets, out),
+            Socket::Udp(id) => id,
+        };
+        let (from, payload) = out
+            .split_at_mut_checked(REMOTE_BYTES)
+            .ok_or(ERR_MALFORMED)?;
+        let ((address, port), length) = self.datagrams.receive(id, payload)?;
+        from.copy_from_slice(&encode_remote(address.octets(), port));
+        Ok(REMOTE_BYTES + length)
     }
 
-    pub fn finish(&mut self, id: usize) -> Result<(), u32> {
-        self.connections.finish(id, &mut self.sockets)
+    /// Only for TCP.
+    pub fn finish(&mut self, socket: Socket) -> Result<(), u32> {
+        match socket {
+            Socket::Tcp(id) => self.connections.finish(id, &mut self.sockets),
+            Socket::Udp(_) => Err(ERR_MALFORMED),
+        }
     }
 
-    pub fn state(&mut self, id: usize) -> Result<SocketState, u32> {
-        self.connections.state(id, &self.sockets)
+    pub fn state(&mut self, socket: Socket) -> Result<SocketState, u32> {
+        match socket {
+            Socket::Tcp(id) => self.connections.state(id, &self.sockets),
+            Socket::Udp(id) => self.datagrams.state(id, &self.sockets, self.mtu),
+        }
     }
 
-    pub fn release(&mut self, id: usize, now: u64) {
-        self.connections.release(id, &mut self.sockets, now);
+    pub fn release(&mut self, socket: Socket, now: u64) {
+        match socket {
+            Socket::Tcp(id) => self.connections.release(id, &mut self.sockets, now),
+            Socket::Udp(id) => self.datagrams.release(id),
+        }
     }
 
-    /// The next connection with something new for its owner. Call it after every
-    /// [`Stack::poll`] until `None`.
-    pub fn changed(&mut self) -> Option<usize> {
-        self.connections.changed()
+    /// The next socket with something new for its owner. Call it after every [`Stack::poll`]
+    /// until `None`.
+    pub fn changed(&mut self) -> Option<Socket> {
+        let tcp = self.connections.changed().map(Socket::Tcp);
+        tcp.or_else(|| self.datagrams.changed().map(Socket::Udp))
     }
 
     fn free_slot(&self) -> Result<usize, u32> {
@@ -798,8 +896,7 @@ impl Stack {
             return Err(ERR_ADDRESS);
         }
         let [p0, p1, nonce @ .., _, _, _, _, _, _] = random;
-        // The dynamic ports, 49152 and up.
-        let port = 0xc000 | u16::from_le_bytes([p0, p1]);
+        let port = PORTS | u16::from_le_bytes([p0, p1]);
         let queue =
             || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 2], vec![0; 2 * 128]);
         let mut socket = udp::Socket::new(queue(), queue());
@@ -952,6 +1049,7 @@ impl Stack {
         requests
             .chain(questions)
             .chain(connections)
+            .chain(self.datagrams.next_check())
             .chain(timer)
             .min()
     }

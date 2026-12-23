@@ -131,6 +131,7 @@ impl Shell {
             np::ERR_ADDRESS => Msg::NetAddress,
             np::ERR_RIGHT => Msg::NetRight,
             np::ERR_REFUSED => Msg::NetRefused,
+            np::ERR_TOO_LONG => Msg::NetTooLong,
             np::ERR_RESET | np::ERR_NOT_CONNECTED => Msg::NetReset,
             _ => Msg::NoNet,
         })

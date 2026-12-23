@@ -16,7 +16,7 @@ pub const RESOLVE: u32 = 2;
 /// An IPv4 address, `u32` time limit in milliseconds (`1..=PING_MAX_MS`). Sends one ICMP echo
 /// request. Reply: `u64` nanoseconds until the answer came.
 pub const PING: u32 = 3;
-/// `u32` kind, [`TCP`]. Reply: a capability, the socket. Only it takes the operations below, and
+/// `u32` kind, [`TCP`] or [`UDP`]. Reply: a capability, the socket. Only it takes the operations below, and
 /// the socket ends when the last holder of the capability is gone.
 pub const OPEN: u32 = 4;
 /// `u64` bits and a notification: raises the bits when there is something new for the owner that
@@ -24,19 +24,24 @@ pub const OPEN: u32 = 4;
 /// socket. Reply: empty.
 pub const WATCH: u32 = 5;
 /// An address (16 bytes, IPv4 as `::ffff:a.b.c.d`) and a `u16` port. Reply: empty, at once.
-/// `STATE` tells how it goes.
+/// `STATE` tells how it goes. Only TCP.
 pub const CONNECT: u32 = 6;
-/// `1..=DATA_MAX` bytes. Reply: `u32`, how many of them were taken.
+/// `1..=DATA_MAX` bytes. Reply: `u32`, how many of them were taken. UDP: one datagram, an address
+/// and a port as in `CONNECT` and then at least one byte; it is taken whole.
 pub const SEND: u32 = 7;
 /// `u32`, how many bytes at most (`1..=DATA_MAX`). Reply: the bytes, none when the other side has
-/// said that nothing more comes.
+/// said that nothing more comes. UDP: one datagram from a machine and port that this socket has
+/// sent to, behind their address and port. What there is no room for is lost.
 pub const RECEIVE: u32 = 8;
 /// Empty. Reply: `SOCKET_STATE_BYTES` bytes, see [`SocketState`].
 pub const STATE: u32 = 9;
-/// Empty: nothing more will be sent. Reply: empty.
+/// Empty: nothing more will be sent. Reply: empty. Only TCP.
 pub const FINISH: u32 = 10;
 
 pub const TCP: u32 = 1;
+pub const UDP: u32 = 2;
+/// The address and the port in `CONNECT`, and before every datagram.
+pub const REMOTE_BYTES: usize = 18;
 /// One page less the header of a message.
 pub const DATA_MAX: usize = 4096 - 16;
 pub const WATCHERS: usize = 4;
@@ -68,6 +73,8 @@ pub const ERR_NOT_CONNECTED: u32 = 9;
 pub const ERR_REFUSED: u32 = 10;
 /// The other side broke the connection off.
 pub const ERR_RESET: u32 = 11;
+/// The datagram does not fit in one packet; `room` in the state says how long it may be.
+pub const ERR_TOO_LONG: u32 = 12;
 
 /// What the owner of the network capability may do (ADR-0053): the low bits of its badge. The rest
 /// of the badge tells programs apart. A capability without a badge, which only the system has, may
@@ -103,9 +110,9 @@ pub struct SocketState {
     /// Why it ended (`ERR_*`), 0 when both sides were done.
     pub reason: u32,
     pub can: u32,
-    /// Bytes that can be received now.
+    /// Bytes that can be received now. UDP: in the next datagram, without its address.
     pub waiting: u32,
-    /// Bytes that can be sent now.
+    /// Bytes that can be sent now. UDP: in one datagram.
     pub room: u32,
 }
 
@@ -133,7 +140,7 @@ impl SocketState {
 }
 
 /// An address and a port as in `CONNECT`.
-pub fn encode_remote(address: [u8; 4], port: u16) -> [u8; 18] {
+pub fn encode_remote(address: [u8; 4], port: u16) -> [u8; REMOTE_BYTES] {
     let [a, b, c, d] = address;
     let [low, high] = port.to_le_bytes();
     [

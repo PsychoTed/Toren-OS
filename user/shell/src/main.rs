@@ -80,6 +80,7 @@ mod target {
     #[cfg(feature = "test-theme-reader")]
     mod reader_test;
     mod settings;
+    mod udp;
     mod wifi;
 
     libtoren::entry!(run);
@@ -307,6 +308,12 @@ mod target {
             usage: Usage::Arg(Msg::ArgPage),
             help: Msg::HelpFetch,
             run: Shell::fetch,
+        },
+        Command {
+            names: &["udp"],
+            usage: Usage::Arg(Msg::ArgUdp),
+            help: Msg::HelpUdp,
+            run: Shell::udp,
         },
         Command {
             names: &["wifi"],

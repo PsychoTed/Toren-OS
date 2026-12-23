@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""The network sets Toren's clock (ADR-0056).
+"""The network sets Toren's clock (ADR-0056), and a program talks UDP (ADR-0053).
 
     net_time.py <QEMU monitor socket> <serial log> <our socket> <QEMU's socket>
 
 This program is the network behind the adapter: QEMU's `-netdev dgram` sends every frame here. It hands out an address, a
 time server (DHCP option 42) and two name servers. The time server and the first name server never answer. The second one
 is this program; it says that `time.cloudflare.com` is this program too, and its clock is years ahead of the machine's. A
-stranger's answer comes first each time. Then the shell's `time` must show our time. Exit status 0 if all is well; QEMU is stopped at the end in either case.
+stranger's answer comes first each time. Then the shell's `time` must show our time, and its `udp` two answers to one datagram, but not
+the one that a stranger sends from another port first. Exit status 0 if all is well; QEMU is stopped at the end in either case.
 """
 import calendar
 import re
@@ -22,6 +23,8 @@ SILENT_TIME, SILENT_NAMES = bytes([10, 0, 2, 9]), bytes([10, 0, 2, 8])
 NAME = b"\x04time\x0acloudflare\x03com\x00\x00\x01\x00\x01"
 OUR_MAC = bytes.fromhex("020000000002")
 PROMPT = b"toren:/>"
+UDP_PORT = 4433
+KEYS = {" ": "spc", ".": "dot", ":": "shift-semicolon", "\n": "ret"}
 START = calendar.timegm((2031, 5, 6, 7, 8, 9))
 TO_1970 = 2_208_988_800
 
@@ -90,6 +93,11 @@ class Network:
         elif to_port == 53 and data[12:] == NAME:
             answer = b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04" + OURS
             yield udp(mac, frame[26:30], (53, port), data[:2] + b"\x81\x80\x00\x01\x00\x01" + bytes(4) + NAME + answer)
+        elif to_port == UDP_PORT and frame[30:34] == OURS:
+            data = data[:struct.unpack("!H", frame[38:40])[0] - 8]
+            yield udp(mac, frame[26:30], (UDP_PORT + 1, port), b"a stranger")
+            yield udp(mac, frame[26:30], (UDP_PORT, port), b"you sent " + data)
+            yield udp(mac, frame[26:30], (UDP_PORT, port), b"\x1b[2Jand more")
         elif to_port == 123 and frame[30:34] == OURS:
             self.questions += 1
             # One from a stranger, who does not know the question, and then ours.
@@ -129,10 +137,14 @@ def main():
         connection.connect(monitor)
         line = wait_for(rb"\nClock: set from the network to ([0-9: -]{19}) UTC, it was (?:not set|[0-9]+ s behind)\n", 0, 60)
         is_ours(line[1])
-        start = len(text())
-        for key in ("t", "i", "m", "e", "ret"):
-            connection.sendall(f"sendkey {key} 40\n".encode())
-            time.sleep(0.12)
+        def command(line):
+            start = len(text())
+            for key in line + "\n":
+                connection.sendall(f"sendkey {KEYS.get(key, key)} 40\n".encode())
+                time.sleep(0.12)
+            return start
+
+        start = command("time")
         line = wait_for(rb"\n([0-9: -]{19}) UTC \(from the network\)\n", start, 30)
         is_ours(line[1])
         if network.questions != 1:
@@ -140,6 +152,9 @@ def main():
         if network.unanswered != {(123, SILENT_TIME), (53, SILENT_NAMES)}:
             raise ValueError(f"the silent servers were not asked first: {network.unanswered}")
         print("the clock is set from the network, with one question")
+        start = command(f"udp 10.0.2.2:{UDP_PORT} hello there")
+        wait_for(rb"\nyou sent hello there\n\[2Jand more\ntoren:/>", start, 30)
+        print("a datagram and its two answers")
     finally:
         if connection:
             connection.sendall(b"quit\n")
