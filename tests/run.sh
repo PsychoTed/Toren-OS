@@ -157,6 +157,7 @@ linux-programs           uefi max     2 linux_programs  release
 linux-shell              uefi max     4 linux_shell     release
 linux-wine               uefi max,-smap 4 linux_wine    release
 usb-net                  uefi max     2 usb_net         release
+network-time             uefi max     2 network_time    release
 usb-log-save             bios max     2 usb_log_save    release
 tfs-disk                 uefi max     2 tfs_disk        release
 tfs-disk-foreign         uefi max     2 tfs_disk        release
@@ -255,7 +256,7 @@ make_iso() {
     fi
     [[ "$value" = @(linux_shell|linux_wine) ]] && cmdline="lang=en keymap=us"
     # The ordinary boot: the network service starts with the desktop's services.
-    [[ "$value" = @(usb_net|usb_log_save|driver_vm_usb|driver_vm_wifi*) ]] && cmdline="lang=en keymap=us"
+    [[ "$value" = @(usb_net|network_time|usb_log_save|driver_vm_usb|driver_vm_wifi*) ]] && cmdline="lang=en keymap=us"
     # What Linux says is in the hardware log, which this shows on the screen.
     [ "$value" = driver_vm_usb ] && cmdline+=" hwlog"
     printf 'timeout: 0\n\n/Toren OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    cmdline: %s\n' \
@@ -349,6 +350,11 @@ run_case_once() {
         # QEMU's own network behind the adapter, which nothing outside sees.
         devices=(-device qemu-xhci,id=xhci -netdev user,id=net0,restrict=on
             -device usb-net,id=adapter,netdev=net0,bus=xhci.0)
+    elif [[ "$name" = network-time ]]; then
+        # tests/net_time.py is the network behind the adapter.
+        rm -f "$OUT/$name.net" "$OUT/$name.qemu"
+        devices=(-device qemu-xhci,id=xhci -device usb-net,id=adapter,netdev=net0,bus=xhci.0
+            -netdev "dgram,id=net0,local.type=unix,local.path=$OUT/$name.qemu,remote.type=unix,remote.path=$OUT/$name.net")
     elif [[ "$name" = usb-log-save ]]; then
         # The sticks that tests/log_save.py plugs in, and an SATA and an NVMe disk with a TOREN-LOGS
         # partition each, which nothing may touch. BIOS: OVMF keeps its variables (NvVars) in a file
@@ -723,6 +729,10 @@ run_case_once() {
         timeout "$TIMEOUT" python3 -I tests/usb_net.py "$OUT/$name.mon" "$OUT/$name.log" "$name" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
+    if [[ "$name" = network-time ]]; then
+        timeout "$TIMEOUT" python3 -I tests/net_time.py "$OUT/$name.mon" "$OUT/$name.log" "$OUT/$name.net" "$OUT/$name.qemu" >"$OUT/$name.input" 2>&1 &
+        input_pid=$!
+    fi
     if [[ "$name" = usb-log-save ]]; then
         python3 -I tests/log_save.py "$OUT/$name.mon" "$OUT/$name.log" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
@@ -753,7 +763,7 @@ run_case_once() {
         wait "$input_pid" || input_rc=$?
     fi
     # These end when their input script has judged the run and stopped QEMU.
-    [[ "$name" = @(linux-programs|linux-shell|linux-wine|usb-net|usb-log-save|driver-vm-usb|driver-vm-wifi*) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
+    [[ "$name" = @(linux-programs|linux-shell|linux-wine|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-wifi*) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
     [[ -n "$events_pid" ]] && wait "$events_pid"
     kill "$wpid" 2>/dev/null
     wait "$wpid" 2>/dev/null
@@ -1286,8 +1296,8 @@ sys.exit(0 if ok else 1)
     fi
     # The right kernel, and (self-test kernel) every self-test in it: a
     # self-test lost to a wrong `cfg` or a mixed-up ISO fails the case.
-    # `linux-programs`, `linux-shell`, `linux-wine`, `usb-net`, `usb-log-save`, `driver-vm-usb` and `driver-vm-wifi` are ordinary boots, where the kernel prints no test lines.
-    if [[ "$verdict" = OK && "$name" != @(linux-programs|linux-shell|linux-wine|usb-net|usb-log-save|driver-vm-usb|driver-vm-wifi*) ]]; then
+    # `linux-programs`, `linux-shell`, `linux-wine`, `usb-net`, `network-time`, `usb-log-save`, `driver-vm-usb` and `driver-vm-wifi` are ordinary boots, where the kernel prints no test lines.
+    if [[ "$verdict" = OK && "$name" != @(linux-programs|linux-shell|linux-wine|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-wifi*) ]]; then
         local build want_built=0 want_tests=0
         [ "$kernel" = selftest ] && { want_built=1; want_tests=$SELFTESTS; }
         build=$(grep -a -m1 '^TEST: build ' "$OUT/$name.log" | tr -d '\r')
@@ -1660,9 +1670,9 @@ while read -r name _; do
                 echo "      -- disk start and NVMe driver output --"
                 grep -aE '^(nvme:|ahci:|Disk:|PCI|tfs-server:|fsread)' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
                 ;;
-            usb-net)
+            usb-net|network-time)
                 echo "      -- network output --"
-                grep -aE '^(xhci-driver:|net-service:|10\.)' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
+                grep -aE '^(xhci-driver:|net-service:|Clock:|10\.)' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
                 sed 's/^/      /' "$OUT/$name.input"
                 ;;
             linux-programs|linux-shell|linux-wine)

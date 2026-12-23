@@ -199,6 +199,7 @@ extern "C" fn kmain2() -> ! {
     }
     if !fs::install_boot() {
         net::start();
+        arch::pci::start_network();
         #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
         virtual_guest::host::start_at_boot();
     }
@@ -265,6 +266,7 @@ fn apply_boot_settings() {
                     CMDLINE_KEYMAP.store(true, core::sync::atomic::Ordering::Relaxed);
                 }
             }
+            Some(("time", "off")) => net::keep_own_time(),
             Some(("test", v)) => test::set(v),
             _ => {}
         }
@@ -292,6 +294,8 @@ fn apply_boot_conf() {
                     keymap = value;
                 }
             }
+            // Off here or on the boot line: neither turns it on again.
+            "time" if value == "off" => net::keep_own_time(),
             _ => {}
         }
     }

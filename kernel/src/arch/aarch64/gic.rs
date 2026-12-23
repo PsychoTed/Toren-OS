@@ -7,6 +7,8 @@ const GICD_CTLR: u64 = 0x000;
 const GICD_TYPER: u64 = 0x004;
 const GICD_ISENABLER: u64 = 0x100;
 const GICD_ICENABLER: u64 = 0x180;
+const GICD_ISPENDR: u64 = 0x200;
+const GICD_ICPENDR: u64 = 0x280;
 const GICD_IPRIORITYR: u64 = 0x400;
 const GICD_ITARGETSR: u64 = 0x800;
 const GICD_ICFGR: u64 = 0xc00;
@@ -73,6 +75,21 @@ pub fn send(irq: u32, mask: u32) {
     unsafe {
         core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
         super::write32(d + GICD_SGIR, (mask & 0xff) << 16 | irq & 0xf);
+    }
+}
+
+/// Has shared interrupt `irq`, which is off, arrived? Forgets it.
+pub fn take_pending(irq: u32) -> bool {
+    let d = DISTRIBUTOR.load(Ordering::Acquire);
+    if d == 0 || !(32..1020).contains(&irq) {
+        return false;
+    }
+    let (at, bit) = (u64::from(irq / 32) * 4, 1 << (irq % 32));
+    // SAFETY: as in `enable`.
+    unsafe {
+        let pending = super::read32(d + GICD_ISPENDR + at) & bit != 0;
+        super::write32(d + GICD_ICPENDR + at, bit);
+        pending
     }
 }
 

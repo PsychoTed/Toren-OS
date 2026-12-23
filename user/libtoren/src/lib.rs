@@ -248,6 +248,13 @@ pub fn unix_time_ns() -> Result<u64, Error> {
     call(34, [1, 0, 0, 0, 0, 0])
 }
 
+/// Sets the wall clock (ABI 0.63): at the monotonic time `at` ([`clock_get`]) it was `unix_ns`.
+/// `clock` is the capability of that name, which only the network service has. `InvalidArgument`
+/// for a time before this version of Toren or after 2099, or an `at` that has not been yet.
+pub fn wall_clock_set(clock: Handle, unix_ns: u64, at: u64) -> Result<(), Error> {
+    call(58, [clock.0.into(), unix_ns, at, 0, 0, 0]).map(|_| ())
+}
+
 /// The time to stamp on files: [`unix_time_ns`], tried a few times while the RTC is busy, or 0
 /// (1970-01-01, "unknown") without one. Never the time since boot (DOS-214).
 pub fn file_time_ns() -> u64 {

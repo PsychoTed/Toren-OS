@@ -91,6 +91,11 @@ USB adapter / phone          Linux driver VM         native driver, if any
 * **Programs** ask for the status, a name or a ping (`user/net-protocol.rs`). At most eight requests wait
   at a time, for all programs together; a limit per program comes with the sockets.
 * Toren does not answer pings from others.
+* **The clock** (ADR-0056): `net-service` asks a time server when the machine comes online and every four to six hours,
+  and sets the clock. It asks the servers that the network names (DHCP option 42), otherwise `time.cloudflare.com`, which
+  sees the machine's public address and nothing else. `time` in the shell says if the time is from the network.
+  `time=off` on the boot line, or `time = "off"` in `toren/boot.conf`, turns it off: then no server is asked. The test case
+  `network-time` is a network that names its own time server.
 
 ## Steps
 
@@ -103,9 +108,14 @@ USB adapter / phone          Linux driver VM         native driver, if any
    behind a hub, a flood of frames, a restarted `net-service`. No real adapter has been tried. Left: NCM, with
    damaged blocks in the tests, and a phone.
 
-   Limits: one adapter at a time. An adapter whose transfer fails is left alone until it is plugged in again. If
+   Limits: one adapter at a time. A name server that is silent for two seconds, or cannot answer, goes last for five minutes, and the next one is asked. An adapter whose transfer fails is left alone until it is plugged in again. If
    `net-service` is restarted, the driver notices at the next frame from the network that nobody takes for three
    seconds.
+
+   **The Raspberry Pi 5's own port** (`user/gem-driver`, a driver of our own like those for one or two families of wired
+   cards, ADR-0022) plugs in like the USB one. It works on a Pi 5 (2026-12-23). QEMU has the same controller, but
+   in no machine that runs Toren, so tests in the repository cover only its registers and buffer rules. A flood of 4000
+   packets went through without a loss in a QEMU changed for that.
 3. **TCP and UDP sockets** for programs, with the per-program network capability ([ADR-0053](adr/0053-tcp-and-udp-for-programs.md)).
 4. The VM's network card plugs in here ([DRIVER_VM.md](DRIVER_VM.md) step 5).
 

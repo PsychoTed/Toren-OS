@@ -98,6 +98,7 @@ pub const SYS_THREAD_UPCALL: u64 = 56;
 /// Start a copy of a Linux program (ABI 0.58, ADR-0050).
 #[cfg(target_arch = "x86_64")]
 pub const SYS_PROCESS_CLONE: u64 = 57;
+pub const SYS_WALL_CLOCK_SET: u64 = 58;
 /// Change the access to memory from `mem_map` (ABI 0.48).
 pub const SYS_MEM_PROTECT: u64 = 50;
 /// Virtual machines (ABI 0.51, ADR-0044).
@@ -157,19 +158,17 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         SYS_DEBUG_WRITE => debug_write(args[0], args[1]),
         SYS_CLOCK_GET => (OK, crate::arch::monotonic_ns()),
         SYS_WALL_CLOCK_GET => {
-            #[cfg(target_arch = "x86_64")]
+            // Not set: the RTC may answer later, if the platform has one.
+            let unset = if cfg!(target_arch = "x86_64") { WOULD_BLOCK } else { NOT_SUPPORTED };
             match args[0] {
-                // ABI 0.21: seconds since midnight.
-                0 => crate::arch::rtc().map_or((WOULD_BLOCK, 0), |time| {
-                    (OK, seconds_of_day(time.hour, time.minute, time.second))
-                }),
-                // ABI 0.37 (DOS-214): nanoseconds since 1970, the RTC taken as UTC.
-                1 => crate::time::unix_ns().map_or((WOULD_BLOCK, 0), |ns| (OK, ns)),
+                // ABI 0.21: seconds since midnight, for a clock on the screen.
+                0 => crate::time::seconds_of_day().map_or((unset, 0), |s| (OK, s)),
+                // ABI 0.37 (DOS-214): nanoseconds since 1970.
+                1 => crate::time::unix_ns().map_or((unset, 0), |ns| (OK, ns)),
                 _ => (INVALID_ARGUMENT, 0),
             }
-            #[cfg(not(target_arch = "x86_64"))]
-            (NOT_SUPPORTED, 0)
         }
+        SYS_WALL_CLOCK_SET => wall_clock_set(args),
         SYS_MEM_MAP => mem_map(args[0], args[1], args[2]),
         SYS_MEM_UNMAP => mem_unmap(args[0], args[1]),
         SYS_THREAD_CREATE => match crate::process::spawn_thread(args[0], args[1], args[2]) {
@@ -245,10 +244,21 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[expect(clippy::arithmetic_side_effects, reason = "u8 fields from the RTC: at most 255 * 3661, far below u64::MAX")]
-fn seconds_of_day(hour: u8, minute: u8, second: u8) -> u64 {
-    u64::from(hour) * 3600 + u64::from(minute) * 60 + u64::from(second)
+/// `wall_clock_set(clock, unix_ns, at)`: at the monotonic time `at` it was `unix_ns`
+/// (`crate::time::set_wall`, ADR-0056).
+fn wall_clock_set([handle, unix_ns, at, rest @ ..]: [u64; 6]) -> (u64, u64) {
+    use crate::cap::{Object, rights};
+    if rest != [0; 3] {
+        return (INVALID_ARGUMENT, 0);
+    }
+    let Ok(handle) = u32::try_from(handle) else { return (INVALID_HANDLE, 0) };
+    let Some(p) = crate::sched::current_process() else { return (NOT_SUPPORTED, 0) };
+    match p.caps().object(handle, rights::SEND) {
+        Ok(Object::Clock) if crate::time::set_wall(unix_ns, at) => (OK, 0),
+        Ok(Object::Clock) => (INVALID_ARGUMENT, 0),
+        Ok(_) => (CAP_DENIED, 0),
+        Err(e) => (crate::ipc::cap_code(e), 0),
+    }
 }
 
 /// Validate the bounds of a user buffer before allocating or starting the operation.
