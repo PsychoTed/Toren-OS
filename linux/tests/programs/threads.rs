@@ -14,7 +14,7 @@ use std::os::fd::AsRawFd;
 use std::process::{Command, Stdio};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::SeqCst};
-use std::sync::{Barrier, Condvar, Mutex, OnceLock, RwLock, mpsc};
+use std::sync::{Arc, Barrier, Condvar, Mutex, OnceLock, RwLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -124,14 +124,34 @@ fn answers() {
 }
 
 /// Threads that wait on `first`, moved to `second` one by one, so that their order there is known.
+///
+/// A thread that Linux wakes for another reason after it was moved waits again, but on `first`, and a
+/// wake-up from what it did before can come that late. So this looks after a while whether one went
+/// back, and then starts again with new threads.
 fn queue(first: &'static AtomicU32, second: &AtomicU32, count: u32, woken: &mpsc::Sender<u32>) {
-    for i in 0..count {
-        let woken = woken.clone();
-        thread::spawn(move || {
-            let result = call(FUTEX, [at(first), WAIT_BITSET, 0, 0, 0, 1 << i]);
-            woken.send(i * 100 + result.unsigned_abs() as u32).unwrap();
-        });
-        while call(FUTEX, [at(first), CMP_REQUEUE, 0, 1, at(second), 0]) == 0 {
+    loop {
+        let again = Arc::new(AtomicBool::new(false));
+        let mut threads = Vec::new();
+        for i in 0..count {
+            let (woken, again) = (woken.clone(), again.clone());
+            threads.push(thread::spawn(move || {
+                let result = call(FUTEX, [at(first), WAIT_BITSET, 0, 0, 0, 1 << i]);
+                if !again.load(SeqCst) {
+                    woken.send(i * 100 + result.unsigned_abs() as u32).unwrap();
+                }
+            }));
+            while call(FUTEX, [at(first), CMP_REQUEUE, 0, 1, at(second), 0]) == 0 {
+                thread::yield_now();
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+        if call(FUTEX, [at(first), CMP_REQUEUE, 0, MANY, at(second), 0]) == 0 {
+            return;
+        }
+        again.store(true, SeqCst);
+        while !threads.iter().all(thread::JoinHandle::is_finished) {
+            call(FUTEX, [at(first), WAKE, MANY, 0, 0, 0]);
+            call(FUTEX, [at(second), WAKE, MANY, 0, 0, 0]);
             thread::yield_now();
         }
     }
@@ -697,9 +717,11 @@ fn main() {
             static ONCE: OnceLock<usize> = OnceLock::new();
             println!("{}", ONCE.get_or_init(|| 3));
         }
-        // What Toren can do: no signals to a thread that computes, and no children.
+        // What Toren can do: no children.
         Some("alone") => {
             waiting();
+            handle(SIGUSR1, handler, 0);
+            computing();
             again();
         }
         Some("echo") => println!("{}", args[2]),

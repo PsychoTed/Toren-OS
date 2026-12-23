@@ -94,7 +94,7 @@ Every line also goes to the serial port; the machine-readable ones start with `T
 The stick image (`make img-hwtest`) has three GPT partitions: `TOREN-TEST` (FAT32, Limine for
 BIOS and UEFI and the test files), `TOREN-LOGS` (FAT32, empty) and a 1 MiB BIOS boot partition
 for Limine's BIOS stage. After the summary the kernel starts the USB host driver in storage mode
-(`xhci-driver storage`: Bulk-Only Transport with SCSI commands, `user/xhci-driver/src/bot.rs`),
+(`xhci-driver storage <n>`: Bulk-Only Transport with SCSI commands, `user/xhci-driver/src/bot.rs`),
 the partition server and `fsread putlog`, which writes one file to the partition named
 `TOREN-LOGS` and nowhere else:
 

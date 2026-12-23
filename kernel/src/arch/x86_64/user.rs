@@ -339,6 +339,12 @@ pub fn set_kernel_stack(top: u64) {
     super::gdt::set_kernel_stack(cpu, top);
 }
 
+/// The flags for code that the kernel sends a program to, instead of where it was: the program's own,
+/// without those that `syscall` clears and those that no program may have.
+pub fn entry_flags(rflags: u64) -> u64 {
+    (rflags & !(USER_FORBIDDEN | SYSCALL_MASK)) | RFLAGS_IF | 0x2
+}
+
 /// Returns whether the call was redirected: the exit is then `iretq` with the
 /// registers unchanged.
 extern "C" fn syscall_handler(f: &mut Frame) -> bool {
@@ -348,7 +354,7 @@ extern "C" fn syscall_handler(f: &mut Frame) -> bool {
     if let Some(entry) = crate::process::redirect(f.rip) {
         // `redirect_syscalls` checked that `entry` is in the user half.
         f.rip = entry;
-        f.rflags = (f.rflags & !(USER_FORBIDDEN | SYSCALL_MASK)) | RFLAGS_IF | 0x2;
+        f.rflags = entry_flags(f.rflags);
         return true;
     }
     // Avbrott på under själva anropet: det kan ta tid och får schemaläggas.

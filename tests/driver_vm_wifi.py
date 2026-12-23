@@ -50,12 +50,15 @@ def main():
             print(f"{name}: the answer matched {answer!r}")
 
         try:
-            wait_for(rb"AP-ENABLED", 0, 180)
+            # Nothing for the guest to do yet, so it does not run.
             start = len(text())
             send("wifi")
-            wait_for(rb"\nThe Wi-Fi card is ready", start, 10)
+            wait_for(rb"\nThe driver VM finds no Wi-Fi card", start, 10)
             join("toren-test", "short", b"A name has at most [^\n]*")
+            if b"linux: " in text():
+                raise AssertionError("the guest started without a reason")
             join("no-such-network", "correct horse", b"No such network in reach")
+            wait_for(rb"AP-ENABLED", 0, 60)
             join("toren-test", "wrong horse", b"Wrong password")
             start = len(text())
             join("toren-test", "correct horse", b"Connected")

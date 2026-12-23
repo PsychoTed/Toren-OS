@@ -103,7 +103,7 @@ QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 all: iso
 
 kernel:
-	cd kernel && $(KERNEL_CARGO_ENV) cargo build --locked --release --target $(TARGET) --target-dir $(KERNEL_TARGET_DIR) $(if $(KERNEL_FEATURES),--features $(KERNEL_FEATURES))
+	cd kernel && $(KERNEL_CARGO_ENV) cargo build --locked --release --target $(TARGET) --target-dir $(KERNEL_TARGET_DIR) $(if $(KERNEL_FEATURES),--features '$(KERNEL_FEATURES)')
 
 user:
 	for p in $(USER_PROGRAMS); do (cd user/$$p && cargo build --locked --release) || exit 1; done
@@ -218,8 +218,8 @@ test-virtual-machine: GUEST_CASE := virtual_machine
 test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions test-virtual-machine:
 	@test -r /dev/kvm && test -w /dev/kvm || { echo "The guest test requires access to /dev/kvm." >&2; exit 2; }
 	@command -v qemu-system-x86_64 >/dev/null || { echo "The guest test requires qemu-system-x86_64." >&2; exit 2; }
-	$(MAKE) iso ARCH=x86_64 KERNEL_FEATURES=hypervisor KERNEL_TARGET_DIR=target/hypervisor \
-	    ISO_ROOT=build/iso_root_hypervisor ISO=build/toren-x86_64-hypervisor.iso
+	$(MAKE) iso ARCH=x86_64 KERNEL_FEATURES='hypervisor selftest' KERNEL_TARGET_DIR=target/hypervisor-selftest \
+	    ISO_ROOT=build/iso_root_hypervisor_selftest ISO=build/toren-x86_64-hypervisor-selftest.iso
 	TEST_VIRTUAL_GUEST=1 TEST_GUEST_CASE=$(or $(GUEST_CASE),virtual_guest) bash tests/run.sh
 
 # Linux in the driver VM (user/vm-host), with a guest built by tools/driver-vm:
@@ -237,8 +237,8 @@ test-driver-vm test-driver-vm-emulated test-driver-vm-wifi:
 
 # The same tests with AMD virtualization emulated by QEMU: any machine and CI can run them.
 test-virtual-guest-emulated:
-	$(MAKE) iso ARCH=x86_64 KERNEL_FEATURES=hypervisor KERNEL_TARGET_DIR=target/hypervisor \
-	    ISO_ROOT=build/iso_root_hypervisor ISO=build/toren-x86_64-hypervisor.iso
+	$(MAKE) iso ARCH=x86_64 KERNEL_FEATURES='hypervisor selftest' KERNEL_TARGET_DIR=target/hypervisor-selftest \
+	    ISO_ROOT=build/iso_root_hypervisor_selftest ISO=build/toren-x86_64-hypervisor-selftest.iso
 	TEST_VIRTUAL_GUEST=1 TEST_GUEST_ACCEL=tcg bash tests/run.sh
 
 run: iso

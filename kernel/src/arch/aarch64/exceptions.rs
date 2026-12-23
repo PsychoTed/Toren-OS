@@ -13,6 +13,7 @@
 
 use super::{gic, platform, serial, timer};
 use crate::panic::FaultReason;
+use crate::process::UserFault;
 use core::arch::{asm, global_asm};
 
 #[repr(C)]
@@ -264,7 +265,8 @@ extern "C" fn user_sync(f: &mut Frame) {
         crate::process::check_killed();
         return;
     }
-    crate::process::user_fault(class, f.elr, abort.then(|| (f.far, user_fault_reason(class, f.esr, f.far).code())));
+    let address = abort.then(|| (f.far, user_fault_reason(class, f.esr, f.far).code()));
+    crate::process::user_fault(UserFault { vector: class, rip: f.elr, address });
     // Only comes back without a process, which cannot be.
     fault(8, f)
 }

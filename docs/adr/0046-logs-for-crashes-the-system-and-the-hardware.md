@@ -52,8 +52,14 @@ Reading needs a `system-info` capability, which today only the shell has. An app
 
 ### 4. Keeping a log
 
-- Saving to a USB stick writes one new file to the partition named `TOREN-LOGS` and touches nothing else, as in the
-  hardware test. Internal disks are not written.
+- `log save` writes all three logs as text to one new file in the partition named `TOREN-LOGS` on a USB stick, with the
+  code of the hardware test. Only a person at the shell can ask for it, each time.
+- Internal disks cannot be written: the only driver in that chain is the one for USB controllers. On the stick, only the
+  partition with that name is opened. If there are two on the sticks in the machine, nothing is written, since it would be
+  a guess which one is meant.
+- The file is not encrypted, so that any computer can read it, and `log save` says so before it writes.
+- One driver has the whole USB controller, so USB keyboards and mice stop for some seconds, and always start again: also
+  when the write fails or the stick is pulled out.
 - On an installed system a log service will keep the logs in the `logs` volume of ADR-0038. That is a later step.
 - A kernel panic cannot use a driver. Its screen stays the report.
 

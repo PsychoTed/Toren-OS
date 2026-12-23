@@ -4322,21 +4322,12 @@ pub fn disk_controllers<const N: usize>(nvme: bool) -> ([(u16, u8, u8, u8); N], 
     (found, count)
 }
 
-/// The xHCI controllers, at most `N`: the hardware test looks for its USB stick on each.
-#[cfg(feature = "selftest")]
-pub fn xhci_controllers<const N: usize>() -> ([(u16, u8, u8, u8); N], usize) {
-    let mut found = [(0, 0, 0, 0); N];
-    let mut count = 0;
-    for f in FUNCTIONS
-        .lock()
-        .iter()
+/// The xHCI controllers: a log is saved on a USB stick at one of them (`crate::usb_log`).
+pub fn xhci_controllers() -> alloc::vec::Vec<(u16, u8, u8, u8)> {
+    FUNCTIONS.lock().iter()
         .filter(|f| f.class == XHCI_CLASS)
-        .take(N)
-    {
-        found[count] = (f.segment, f.bus, f.device, f.function);
-        count += 1;
-    }
-    (found, count)
+        .map(|f| (f.segment, f.bus, f.device, f.function))
+        .collect()
 }
 
 /// Print a hint for each storage controller in IDE or RAID mode: Toren
@@ -4364,6 +4355,20 @@ pub fn lpss_i2c_controllers() -> alloc::vec::Vec<((u16, u8, u8, u8), u32)> {
         .collect()
 }
 
+/// The drivers that [`start_usb_input`] started. `None` until then: USB is off (`nousb`).
+static USB_INPUT: Mutex<Option<alloc::vec::Vec<alloc::sync::Weak<crate::process::Process>>>> = Mutex::new(None);
+
+/// End the drivers of [`start_usb_input`], which can be called again when they are gone.
+/// `None` if it never ran.
+pub fn stop_usb_input() -> Option<alloc::vec::Vec<alloc::sync::Arc<crate::process::Process>>> {
+    let drivers = core::mem::take(USB_INPUT.lock().as_mut()?);
+    let running: alloc::vec::Vec<_> = drivers.iter().filter_map(alloc::sync::Weak::upgrade).collect();
+    for driver in &running {
+        driver.kill();
+    }
+    Some(running)
+}
+
 /// Default boot: one persistent USB host driver per xHCI controller, so a
 /// USB keyboard works where there is no PS/2 (and next to it). The driver
 /// keeps running, follows hotplug and feeds boot keyboard reports into the
@@ -4375,24 +4380,20 @@ pub fn start_usb_input() -> usize {
         crate::println!("USB: xhci-driver module missing, no USB keyboard");
         return 0;
     };
-    let mut started = 0;
-    let mut index = 0;
-    loop {
-        let entry = FUNCTIONS.lock().get(index).copied();
-        let Some(function) = entry else { break };
-        index += 1;
-        if function.class != XHCI_CLASS { continue; }
-        let address = (function.segment, function.bus, function.device, function.function);
+    let mut drivers = alloc::vec::Vec::new();
+    for address in xhci_controllers() {
         match programs::start_pci_keyboard(module, address) {
-            Ok(_driver) => {
+            Ok(driver) => {
                 crate::println!("USB: keyboard driver started for xHCI {:04x}:{:02x}:{:02x}.{}",
                     address.0, address.1, address.2, address.3);
-                started += 1;
+                drivers.push(alloc::sync::Arc::downgrade(&driver));
             }
             Err(error) => crate::println!("USB: xHCI {:04x}:{:02x}:{:02x}.{} not started: {error:?}",
                 address.0, address.1, address.2, address.3),
         }
     }
+    let started = drivers.len();
+    *USB_INPUT.lock() = Some(drivers);
     started
 }
 

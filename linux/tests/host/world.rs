@@ -3,7 +3,7 @@
 //! What the programs of one test share: files, pipes, the console and each other. On Toren that is
 //! the work of services; here it is one lock.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Cursor, Read};
 use std::os::fd::FromRawFd;
@@ -11,27 +11,17 @@ use std::os::unix::fs::FileExt;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use toren_linux::ram::{PipeTable, Tree};
+use toren_linux::ram::{PipeTable, ProgramTable, Tree};
 use toren_linux::{
-    Address, Children, Connect, Connection, Counter, CounterState, Detail, End, Entry, Files,
-    HostError, Info, Kind, Listener, ListenerState, Lock, LockOwner, Metadata, Node, OpenFile,
-    OpenState, Passed, Peer, Pipe, PipeState, Pipes, Processes, Received, Source, Status, Stream,
-    Target,
+    Address, Children, Connect, Connection, Counter, CounterState, End, Entry, Files, HostError,
+    Info, Kind, Listener, ListenerState, Lock, LockOwner, Metadata, Node, OpenFile, OpenState,
+    Passed, Peer, Pipe, PipeState, Pipes, Processes, Received, Source, Status, Stream, Target,
 };
 
 /// The number of the first program.
 pub const PID: u32 = 42;
 /// A test that waits longer than this has a program that nobody wakes.
 const TOO_LONG: Duration = Duration::from_secs(60);
-
-struct Member {
-    parent: u32,
-    group: u32,
-    signals: VecDeque<Info>,
-    ended: Option<Status>,
-    /// The Linux process, while it exists.
-    process: Option<i32>,
-}
 
 pub struct State {
     pub tree: Tree,
@@ -42,9 +32,9 @@ pub struct State {
     pub output: Vec<u8>,
     pub errors: Vec<u8>,
     pub threads: Vec<JoinHandle<()>>,
-    members: BTreeMap<u32, Member>,
-    next: u32,
-    user: u32,
+    programs: ProgramTable,
+    /// The Linux process of each program, while it exists.
+    processes: BTreeMap<u32, i32>,
     changes: u64,
 }
 
@@ -113,99 +103,31 @@ impl State {
         Ok(pages)
     }
 
-    fn add(&mut self, parent: u32, group: u32) -> u32 {
-        let pid = self.next;
-        self.next += 1;
-        let member = Member {
-            parent,
-            group,
-            signals: VecDeque::new(),
-            ended: None,
-            process: None,
-        };
-        self.members.insert(pid, member);
-        pid
-    }
-
-    fn children(&self, pid: u32, which: Children) -> Vec<u32> {
-        let wanted = |(child, member): &(&u32, &Member)| {
-            member.parent == pid
-                && match which {
-                    Children::Any => true,
-                    Children::Process(pid) => **child == pid,
-                    Children::Group(group) => member.group == group,
-                }
-        };
-        self.members
-            .iter()
-            .filter(wanted)
-            .map(|(pid, _)| *pid)
-            .collect()
-    }
-
-    fn send(&mut self, from: u32, to: u32, info: Info) {
-        let member = self.members.get_mut(&to).expect("a program that exists");
-        if info.signal == 0 || member.ended.is_some() {
-            return;
-        }
-        member.signals.push_back(info);
-        if let Some(process) = member.process.filter(|_| from != to) {
-            // SAFETY: takes plain numbers. The process is there: its thread removes it first.
-            assert_eq!(unsafe { libc::kill(process, libc::SIGSTOP) }, 0);
-        }
-    }
-
     fn end(&mut self, pid: u32, status: Status) {
         self.tree
+            .opens
             .locks
             .release(|holder, owner| holder == pid && owner == LockOwner::Program);
-        let member = self.members.get_mut(&pid).expect("a program that runs");
-        member.ended = Some(status);
-        member.process = None;
-        let parent = member.parent;
-        for child in self.children(pid, Children::Any) {
-            let member = self.members.get_mut(&child).unwrap();
-            member.parent = 0;
-            if member.ended.is_some() {
-                self.members.remove(&child);
+        self.processes.remove(&pid);
+        self.programs.end(pid, status);
+    }
+
+    /// Interrupt the programs that got a signal.
+    fn interrupt(&mut self) {
+        for pid in self.programs.signalled() {
+            if let Some(process) = self.processes.get(&pid) {
+                // SAFETY: takes plain numbers. The process is there: its thread removes it first.
+                assert_eq!(unsafe { libc::kill(*process, libc::SIGSTOP) }, 0);
             }
         }
-        if !self.members.contains_key(&parent) {
-            self.members.remove(&pid);
-            return;
-        }
-        let (code, status) = match status {
-            Status::Exit(status) => (libc::CLD_EXITED, status.into()),
-            Status::Killed(signal) => (libc::CLD_KILLED, signal as i32),
-        };
-        let detail = Detail::Child {
-            pid,
-            user: self.user,
-            status,
-        };
-        self.send(
-            pid,
-            parent,
-            Info {
-                signal: libc::SIGCHLD as u32,
-                code,
-                detail,
-            },
-        );
     }
 
     fn is_ready(&mut self, pid: u32, source: Source) -> bool {
         match source {
             // The end of the input is also something to read.
             Source::ConsoleInput => true,
-            Source::Child(which) => {
-                let children = self.children(pid, which);
-                children.is_empty()
-                    || children
-                        .iter()
-                        .any(|child| self.members[child].ended.is_some())
-            }
-            Source::Unlocked(file, lock) => self.tree.locks.find(pid, file, lock).is_none(),
+            Source::Child(which) => self.programs.can_reap(pid, which),
+            Source::Unlocked(file, lock) => self.tree.opens.locks.find(pid, file, lock).is_none(),
             pipe => self.pipes.is_ready(pipe),
         }
     }
@@ -214,7 +136,7 @@ impl State {
 impl Shared {
     /// A world with one program.
     pub fn new(input: &[u8], tree: Tree, user: u32) -> Shared {
-        let mut state = State {
+        let state = State {
             tree,
             pages: BTreeMap::new(),
             pipes: PipeTable::default(),
@@ -222,12 +144,10 @@ impl Shared {
             output: Vec::new(),
             errors: Vec::new(),
             threads: Vec::new(),
-            members: BTreeMap::new(),
-            next: PID,
-            user,
+            programs: ProgramTable::new(PID, user),
+            processes: BTreeMap::new(),
             changes: 0,
         };
-        let pid = state.add(0, PID);
         let world = World {
             state: Mutex::new(state),
             changed: Condvar::new(),
@@ -235,7 +155,7 @@ impl Shared {
         };
         Shared {
             world: Arc::new(world),
-            pid,
+            pid: PID,
             lenders: Vec::new(),
         }
     }
@@ -244,6 +164,7 @@ impl Shared {
     pub fn with<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
         let mut state = self.everything();
         let result = change(&mut state);
+        state.interrupt();
         state.changes += 1;
         drop(state);
         self.world.changed.notify_all();
@@ -261,17 +182,14 @@ impl Shared {
         self.world.started.elapsed().as_nanos() as u64
     }
 
-    /// Access for a new child of this program.
     /// The bytes of a file, to map them.
     pub fn pages(&self, file: Node) -> Result<Arc<File>, HostError> {
         self.with(|state| state.pages(file))
     }
 
+    /// Access for a new child of this program.
     pub fn fork(&self) -> Shared {
-        let pid = self.with(|state| {
-            let group = state.members[&self.pid].group;
-            state.add(self.pid, group)
-        });
+        let pid = self.with(|state| state.programs.fork(self.pid));
         Shared {
             world: self.world.clone(),
             pid,
@@ -290,7 +208,7 @@ impl Shared {
 
     /// From now on, signals from others interrupt this Linux process.
     pub fn runs_as(&self, process: i32) {
-        self.with(|state| state.members.get_mut(&self.pid).unwrap().process = Some(process));
+        self.with(|state| state.processes.insert(self.pid, process));
     }
 
     pub fn end(&self, status: Status) {
@@ -339,10 +257,7 @@ impl Shared {
 
     /// The number of a new thread.
     pub fn new_thread(&self) -> u32 {
-        self.with(|state| {
-            state.next += 1;
-            state.next - 1
-        })
+        self.with(|state| state.programs.new_number())
     }
 }
 
@@ -356,7 +271,7 @@ macro_rules! delegate {
 
 impl Files for Shared {
     fn lock(&mut self, file: Node, lock: Lock) -> Result<bool, HostError> {
-        Ok(self.with(|state| state.tree.locks.lock(self.pid, file, lock)))
+        Ok(self.with(|state| state.tree.opens.locks.lock(self.pid, file, lock)))
     }
 
     fn unlock(
@@ -366,12 +281,18 @@ impl Files for Shared {
         start: u64,
         end: u64,
     ) -> Result<(), HostError> {
-        self.with(|state| state.tree.locks.unlock(self.pid, file, owner, start, end));
+        self.with(|state| {
+            state
+                .tree
+                .opens
+                .locks
+                .unlock(self.pid, file, owner, start, end)
+        });
         Ok(())
     }
 
     fn find_lock(&mut self, file: Node, lock: Lock) -> Option<(Lock, u32)> {
-        self.with(|state| state.tree.locks.find(self.pid, file, lock))
+        self.with(|state| state.tree.opens.locks.find(self.pid, file, lock))
     }
 
     fn read_file(&mut self, file: Node, offset: u64, buf: &mut [u8]) -> Result<usize, HostError> {
@@ -494,81 +415,41 @@ impl Pipes for Shared {
 
 impl Processes for Shared {
     fn parent(&mut self) -> u32 {
-        self.with(|state| state.members[&self.pid].parent)
+        self.with(|state| state.programs.parent(self.pid))
     }
 
     fn group(&mut self, pid: u32) -> Result<u32, HostError> {
-        self.with(|state| Ok(state.members.get(&pid).ok_or(HostError::NotFound)?.group))
+        self.with(|state| state.programs.group(pid))
     }
 
     fn set_group(&mut self, pid: u32, group: u32) -> Result<(), HostError> {
-        self.with(|state| {
-            let exists = state.members.values().any(|member| member.group == group);
-            let mine = pid == self.pid
-                || state
-                    .members
-                    .get(&pid)
-                    .is_some_and(|m| m.parent == self.pid);
-            if !mine {
-                return Err(HostError::NotFound);
-            }
-            if pid != group && !exists {
-                return Err(HostError::Denied);
-            }
-            state.members.get_mut(&pid).unwrap().group = group;
-            Ok(())
-        })
+        self.with(|state| state.programs.set_group(self.pid, pid, group))
     }
 
     fn send(&mut self, target: Target, info: Info) -> Result<(), HostError> {
-        self.with(|state| {
-            let wanted = |(pid, member): &(&u32, &Member)| match target {
-                Target::Process(target) => **pid == target,
-                Target::Group(group) => member.group == group,
-                Target::Others => **pid != self.pid,
-            };
-            let found: Vec<u32> = state
-                .members
-                .iter()
-                .filter(wanted)
-                .map(|(pid, _)| *pid)
-                .collect();
-            if found.is_empty() {
-                return Err(HostError::NotFound);
-            }
-            found
-                .into_iter()
-                .for_each(|to| state.send(self.pid, to, info));
-            Ok(())
-        })
+        self.with(|state| state.programs.send(self.pid, target, info))
     }
 
     fn next_signal(&mut self) -> Option<Info> {
-        self.everything()
-            .members
-            .get_mut(&self.pid)
-            .unwrap()
-            .signals
-            .pop_front()
+        self.everything().programs.next_signal(self.pid)
     }
 
     fn borrow(&mut self) -> Result<u32, HostError> {
-        let process = self.with(|state| state.members[&self.pid].process);
-        let child = self.fork().pid;
-        self.with(|state| state.members.get_mut(&child).unwrap().process = process);
+        let child = self.with(|state| {
+            let child = state.programs.fork(self.pid);
+            if let Some(process) = state.processes.get(&self.pid) {
+                state.processes.insert(child, *process);
+            }
+            child
+        });
         self.lenders.push(std::mem::replace(&mut self.pid, child));
         Ok(child)
     }
 
     fn give_back(&mut self, ended: Option<Status>) {
-        match ended {
-            Some(status) => self.end(status),
-            // It runs elsewhere, and says so itself.
-            None => self.with(|state| {
-                if let Some(member) = state.members.get_mut(&self.pid) {
-                    member.process = None;
-                }
-            }),
+        // Without a status it runs in a process of its own, which has said so already (`runs_as`).
+        if let Some(status) = ended {
+            self.end(status);
         }
         self.pid = self.lenders.pop().expect("a program that lent its memory");
     }
@@ -578,18 +459,6 @@ impl Processes for Shared {
     }
 
     fn reap(&mut self, which: Children) -> Result<Option<(u32, Status)>, HostError> {
-        self.with(|state| {
-            let children = state.children(self.pid, which);
-            if children.is_empty() {
-                return Err(HostError::NotFound);
-            }
-            let ended = children
-                .into_iter()
-                .find_map(|pid| Some((pid, state.members[&pid].ended?)));
-            if let Some((pid, _)) = ended {
-                state.members.remove(&pid);
-            }
-            Ok(ended)
-        })
+        self.with(|state| state.programs.reap(self.pid, which))
     }
 }

@@ -120,6 +120,9 @@ struct Thread {
     user_start: Option<(u64, u64, u64)>,
     /// FS and GS base in user mode (ADR-0017 requirement 6). 0 for a new thread.
     tls: (u64, u64),
+    /// Where a Linux program's faults and interruptions go (`crate::upcall`).
+    #[cfg(target_arch = "x86_64")]
+    upcall: crate::upcall::Upcall,
     /// The user thread's x87 and SSE registers while it is not running (DOS-233). `None` for a
     /// kernel thread, which has none. Zeroed by the heap when the thread is reaped.
     fpu: Option<Box<arch::fpu::State>>,
@@ -146,6 +149,8 @@ impl Thread {
             process: None,
             user_start: None,
             tls: (0, 0),
+            #[cfg(target_arch = "x86_64")]
+            upcall: crate::upcall::Upcall::NONE,
             fpu: None,
             wake_pending: false,
         }
@@ -376,6 +381,33 @@ pub fn set_current_tls(gs: bool, value: u64) {
         }
         arch::set_user_tls(t.tls.0, t.tls.1);
     })
+}
+
+/// The current thread's upcall state.
+#[cfg(target_arch = "x86_64")]
+pub fn with_upcall<R>(f: impl FnOnce(&mut crate::upcall::Upcall) -> R) -> R {
+    with(|s, c| f(&mut s.at(c[arch::cpu_index()].current).upcall))
+}
+
+/// Interrupt the program in thread `id` of `process` when the clock shows `at` (nanoseconds since
+/// boot). Returns whether there is such a thread.
+#[cfg(target_arch = "x86_64")]
+pub fn interrupt_thread(process: &crate::process::Process, id: u64, at: u64) -> bool {
+    let now = arch::monotonic_ns();
+    let runs_on = with(|s, _| {
+        let own = |t: &&mut Thread| {
+            t.id == id && t.state != State::Dead && t.process.as_ref().is_some_and(|p| core::ptr::eq(&**p, process))
+        };
+        let t = s.live_mut().iter_mut().flatten().find(own)?;
+        t.upcall.interrupt_at(at);
+        Some((t.on_cpu && at <= now).then_some(t.cpu))
+    });
+    // The interrupt that delivers it, instead of the next tick. A thread that does not run gets it
+    // on its way back to the program, which goes through one as well.
+    if let Some(Some(cpu)) = runs_on {
+        arch::smp::kick(cpu);
+    }
+    runs_on.is_some()
 }
 
 /// Processen som den nuvarande tråden tillhör.

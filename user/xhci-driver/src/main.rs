@@ -371,12 +371,16 @@ mod target {
                 let _ = debug_write("xhci-driver: both rings wrapped; controller halted\n");
                 0
             }
+            // Not a failure: the caller asks for one after the other until there is none.
+            Err(NO_STORAGE) => 3,
             Err(error) => {
                 report(format_args!("xhci-driver: FAIL {error}\n"));
                 1
             }
         }
     }
+
+    const NO_STORAGE: &str = "no such USB mass-storage device";
 
     // Keep enumeration and dispatch frames within the fixed user stack.
     #[inline(never)]
@@ -388,12 +392,15 @@ mod target {
         network: Option<Handle>,
         guest: Option<Handle>,
     ) -> Result<(), &'static str> {
-        // `storage` (the hardware test, docs/HWTEST.md): serve the first USB mass-storage
-        // device over `disk` until its client is gone, then halt. No keyboard or mouse.
-        let storage = match (args, disk) {
-            ("storage", Some(disk)) => Some(disk),
-            ("storage", None) => return Err("storage mode needs the disk capability"),
-            _ => None,
+        // `storage <n>` (a log to a USB stick, docs/HWTEST.md): serve USB mass-storage device
+        // number n over `disk` until its client is gone, then halt. No keyboard or mouse.
+        let storage = match args.strip_prefix("storage ") {
+            Some(number) => {
+                let number = number.parse().map_err(|_| "storage mode needs a number")?;
+                let disk = disk.ok_or("storage mode needs the disk capability")?;
+                Some((disk, number))
+            }
+            None => None,
         };
         // `keyboard`: stay running after enumeration and feed boot keyboard
         // reports into the kernel's keyboard input (default boot).
@@ -659,9 +666,10 @@ mod target {
                 slots_enabled,
                 &mut slots,
             )?;
-            if let Some(disk) = storage {
-                let Some(slot) = slots.iter_mut().flatten().find(|s| s.is_storage()) else {
-                    return Err("no USB mass-storage device");
+            if let Some((disk, number)) = storage {
+                let mut found = slots.iter_mut().flatten().filter(|s| s.is_storage());
+                let Some(slot) = found.nth(number) else {
+                    return Err(NO_STORAGE);
                 };
                 let mut usb =
                     endpoint0::storage::UsbDisk::open(&interrupts, &mut rings, &mut ports, slot)?;

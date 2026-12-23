@@ -65,7 +65,7 @@ Toren when the kernel has what it needs.
 |---|---|---|---|
 | 1 | A static program (musl): output, input, heap, time | done | [runs](#on-toren) |
 | 2 | File tools in one process: BusyBox `cat`, `ls`, `grep` | done | [files over TFS](#files) |
-| 3 | Signals with handlers, timers, pipes | done | kernel item 5 |
+| 3 | Signals with handlers, timers, pipes | done | done |
 | 4 | Several processes: `fork`, `execve`, `wait4`; the BusyBox shell | done | kernel item 6 and [shared state](#processes) |
 | 5 | Dynamically linked programs (`ld.so`, glibc): Bash, coreutils, Perl, Python with SQLite | done | [one process](#on-toren) |
 | 6 | Threads | done | [up to 16](#on-toren) |
@@ -131,8 +131,7 @@ What a program does not have there yet:
 
 * a signal when the size of the terminal changes, and Ctrl+Z,
 * a second process (kernel item 6), and more than 16 threads (item 7),
-* signals that arrive while it computes, and handlers for its own faults (item 5),
-* `execve` while it has other threads (item 5): the program is ended.
+* one step at a time: a program that sets the trap flag gets one `SIGTRAP`, and then runs on.
 
 Dynamically linked programs need their loader and libraries under `/linux`, where the loader looks for them. There is no
 package for that yet; the test copies glibc from the computer that builds it.
@@ -291,7 +290,7 @@ A program may ask for memory that it can both write and execute, but a page neve
 writable. When the program executes it, the processor reports a fault, and the library turns that page into code; when
 the program writes there again, back into data. Loaders and JIT compilers write first and run later, so this
 happens seldom. Known difference from Linux: an instruction that writes to a page that it is in itself gets `SIGSEGV`.
-A host that cannot report faults refuses such memory with `EACCES`, and Toren is one of them until kernel item 5 is done.
+A host that cannot report faults refuses such memory with `EACCES`, which Toren did before ABI 0.57.
 
 There are no extended attributes (`EOPNOTSUPP`). Programs that find that
 a call is missing (`ENOSYS`) usually try an older one, as the C library does for `clone3`.
@@ -311,8 +310,9 @@ None of these is only for Linux; [API.md](API.md) lists most of them for native 
    part of it): *done (ABI 0.46, `syscall_redirect`)*. The way back needs no kernel call.
 4. **`mem_protect`**: *done (ABI 0.48)*. Changes mapped pages between no access, read, and read and write.
    Later `mem_reserve` (ADR-0039) for programs that reserve much more than they use.
-5. **Faults delivered to the runtime** (the rest of requirement 2), which signals such as `SIGSEGV`
-   are made of, and an **interruption** of a running program at a time or by another thread, for timers
+5. **Faults delivered to the runtime** (the rest of requirement 2): *done (ABI 0.57, `thread_upcall`,
+   [ADR-0049](adr/0049-faults-and-interruptions-to-the-linux-runtime.md))*. Signals such as `SIGSEGV`
+   are made of them, and an **interruption** of a running program at a time or by another thread, for timers
    and `kill`. The runtime also reads and sets the interrupted thread's floating point state, because a
    signal handler gets it on its stack and may change it.
 6. **Copy-on-write clones** of memory (requirement 5) for `fork`. Not for `vfork` and
@@ -360,7 +360,7 @@ Linux programs:
 * memory that is asked for as writable and executable at once while a DLL is loaded, and then gets its final access:
   done in the library,
 * pages of a file that `wineserver` writes and the others read: done in the library, kernel item 8b on Toren,
-* several processes (kernel item 6), and handlers for faults (item 5).
+* several processes (kernel item 6). Handlers for faults and memory that is both writable and executable work.
 
 ## Emulators
 

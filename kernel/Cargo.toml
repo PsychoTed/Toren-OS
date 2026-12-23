@@ -14,7 +14,7 @@ bench = false
 # The self-tests (`selftest` in the shell, `test=selftest` on the boot line).
 # On in every test build (`make test`), off in the release kernel and the ISO
 # (`make`): see docs/TESTING.md, "Two kernels".
-selftest = []
+selftest = ["x86_vcpu?/toren-test-probes"]
 hypervisor = ["dep:x86_vcpu"]
 
 [dependencies]
@@ -27,7 +27,7 @@ blake2 = { version = "=0.11.0", default-features = false, features = ["zeroize"]
 chacha20 = { version = "=0.10.2", default-features = false, features = ["cipher", "zeroize"] }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
-x86_vcpu = { version = "=0.7.1", path = "third_party/x86_vcpu", optional = true, features = ["toren-test-probes"] }
+x86_vcpu = { version = "=0.7.1", path = "third_party/x86_vcpu", optional = true }
 
 
 [profile.dev]

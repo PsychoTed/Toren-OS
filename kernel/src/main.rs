@@ -41,7 +41,7 @@ mod ring;
 mod sched;
 mod selftest;
 mod settings;
-#[cfg(feature = "selftest")]
+#[cfg(any(feature = "selftest", target_arch = "x86_64"))]
 mod smbios;
 mod skipped;
 mod sync;
@@ -54,6 +54,10 @@ mod testhook;
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
 mod virtual_guest;
 mod time;
+#[cfg(target_arch = "x86_64")]
+mod upcall;
+#[cfg(target_arch = "x86_64")]
+mod usb_log;
 mod user_shell;
 #[cfg(feature = "selftest")]
 mod usertest;

@@ -556,7 +556,7 @@ fn parse(bytes: &[u8; DESCRIPTION_BYTES]) -> Option<Description> {
 }
 
 /// Virtualization that this CPU has and the firmware lets us use.
-fn supported() -> Option<X86NestedPagingFormat> {
+pub(super) fn supported() -> Option<X86NestedPagingFormat> {
     x86_vcpu::initialize_hardware_support().ok()?;
     let format = x86_vcpu::selected_nested_paging_format().ok()?;
     match format {
@@ -710,6 +710,7 @@ pub fn sys_interrupt([value, vector, rest @ ..]: [u64; 6]) -> (u64, u64) {
     })())
 }
 
+#[cfg(feature = "selftest")]
 /// The case `virtual_machine`: the program `elftest` runs guests, and two are killed: one that never stops and
 /// one that sleeps for good. All memory comes back.
 pub(crate) fn test() -> bool {

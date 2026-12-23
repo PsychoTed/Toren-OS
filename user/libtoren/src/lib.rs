@@ -13,9 +13,10 @@ pub use ipc::{Endpoint, Message, Notification, ReplyToken};
 #[cfg(target_os = "none")]
 pub use sys::relocate;
 pub use sys::{
-    Access, PANIC_EXIT_CODE, PANIC_TEXT_MAX, WINDOW_SPAN, display_info, enter, mem_make_code,
-    mem_map, mem_map_object, mem_protect, mem_read_only, mem_unmap, panic_exit, panic_text,
-    syscall_redirect, thread_create, thread_exit, thread_set_base, window,
+    Access, INTERRUPTED, PANIC_EXIT_CODE, PANIC_TEXT_MAX, WINDOW_SPAN, display_info,
+    end_with_fault, enter, mem_make_code, mem_map, mem_map_object, mem_protect, mem_read_only,
+    mem_unmap, panic_exit, panic_text, syscall_redirect, thread_create, thread_exit,
+    thread_interrupt, thread_set_base, thread_upcall, window,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -816,6 +817,8 @@ pub mod launch {
     pub const INSTALL: u64 = 8;
     /// ABI 0.35.
     pub const KEYTEST: u64 = 9;
+    /// ABI 0.59.
+    pub const SAVE_LOG: u64 = 10;
     /// `SESSION` argument bit: a managed desktop session.
     pub const SESSION_MANAGED: u64 = 1;
     /// The largest request this wrapper builds (the kernel takes 4096).
@@ -937,6 +940,20 @@ pub mod launch {
     /// or stop (0): `keytest` (ABI 0.35, DOS-206).
     pub fn keytest(launcher: Handle, seconds: u64) -> Result<(), Error> {
         raw(launcher, KEYTEST, seconds, &[], &mut []).map(|_| ())
+    }
+
+    /// Write the first `len` bytes of memory object `text` as a new file on the USB stick with a
+    /// partition named `TOREN-LOGS` (ABI 0.59). USB keyboards and mice are away meanwhile. `Ok(true)`
+    /// with the file's name in `out`, or `Ok(false)` with why there is none, and its length.
+    pub fn save_log(
+        launcher: Handle,
+        text: Handle,
+        len: u32,
+        out: &mut [u8],
+    ) -> Result<(bool, usize), Error> {
+        let arg = u64::from(text.raw()) | u64::from(len) << 32;
+        let value = raw(launcher, SAVE_LOG, arg, &[], out)?;
+        Ok((value >> 32 == 0, (value as u32 as usize).min(out.len())))
     }
 
     /// Run the installer with the text the user typed ("" lists the disk

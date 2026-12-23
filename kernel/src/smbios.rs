@@ -10,6 +10,7 @@ use blake2::{Blake2s256, Digest};
 use crate::mm::{self, MapFlags};
 
 /// What the hardware test prints about the machine.
+#[cfg_attr(not(feature = "selftest"), allow(dead_code))] // the rest is for the hardware test
 pub struct Identity {
     /// (major, minor) SMBIOS version.
     pub version: (u8, u8),
@@ -244,6 +245,7 @@ fn parse(version: (u8, u8), table: &[u8]) -> Identity {
 
 /// Self-test: a hand-made table with filler text and a real serial gives
 /// the expected name; the same model without the serial a different one.
+#[cfg(feature = "selftest")]
 pub fn test_parse() -> bool {
     let table: &[u8] = &[
         // Type 0: vendor 1, version 2, date 3.

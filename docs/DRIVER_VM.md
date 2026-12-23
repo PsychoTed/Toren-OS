@@ -20,8 +20,9 @@ A Linux guest needs these things that Toren does not have:
 
 The guest keeps x87/SSE only (AVX stays hidden), which 64-bit Linux accepts.
 
-**Size:** the release kernel is 548 KiB, 624 KiB with `hypervisor` (measured on 2026-12-22 with step 3 below). The
-hard limit is 640 KiB, so the budget needs a decision before the feature is turned on in the ordinary image.
+**Size:** the release kernel is 592 KiB, 656 KiB with `hypervisor` (measured on 2026-12-23). The
+hard limit is 640 KiB; it goes to 768 when the feature is turned on in the ordinary image (decided by John 2026-12-22),
+so that other kernel work has room.
 Everything that can live in user mode does.
 
 ## Steps
@@ -95,6 +96,12 @@ Tried on 2026-12-22 with QEMU's `microvm` machine, by taking devices away until 
   ("disabled due to verification failure") and went on without. QEMU's emulated clock may be the cause. Our APIC
   offers only the TSC deadline mode, which needs no such check.
 
+## When the guest runs
+
+`vm-host` starts with Toren, but the guest and its 64 MiB only when `xhci-driver` offers a device or somebody names a
+Wi-Fi network. From then on it runs until Toren restarts. Until then `wifi` says that there is no card. On a machine
+without virtualization `vm-host` does not start, and the USB driver uses the adapters it can itself.
+
 ## USB devices
 
 `xhci-driver` hands over one device, and only a kind that is on a short list in `user/xhci-driver/src/forward.rs`. It does
@@ -115,6 +122,8 @@ Linux: driver, vhci-hcd -- init program -- virtio port `usb` | vm-host -- user/u
   endpoint. For them the driver also tells the controller to start those endpoints over, as the device does. Setting the
   address is refused: the address is Toren's.
 * **A closed port means unplugged.** The init program closes its end too, and only then does the next device come.
+* **A USB driver that is started again** (`log save`) offers its device anew. `vm-host` knows the driver by the badge of
+  its capability, and unplugs the old device first.
 
 Limits today: one device at a time, up to USB 2 speed; bulk, interrupt-in and control transfers, the last ones only
 with data from the device; one transfer of at most 4 KiB on each endpoint at a time. A control request that the

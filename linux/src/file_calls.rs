@@ -1979,8 +1979,7 @@ pub mod tests {
             }
             // Only the current folder is still in use, or nothing when the program has ended.
             prop_assert_eq!(host.tree.held(), u32::from(!ended));
-            prop_assert!(host.tree.opens_are_empty());
-            prop_assert!(host.tree.locks.is_empty());
+            prop_assert!(host.tree.opens.is_empty());
             prop_assert!(host.pipes.is_empty());
             // And it is a real one: following it from the root ends in the same place.
             if !ended && host.tree.metadata(p.folder.node()).unwrap().links != 0 {

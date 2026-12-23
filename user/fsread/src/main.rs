@@ -198,6 +198,8 @@ mod target {
         let code = match args.and_then(crate::text::parse) {
             Some(command) => match execute(command, &mut out) {
                 Ok(()) => 0,
+                Err(Fail::NoLogPartition) => 3,
+                Err(Fail::TwoLogPartitions) => 4,
                 Err(why) => {
                     let _ = writeln!(out, "foreign: {why}");
                     1
@@ -228,6 +230,10 @@ mod target {
         Block(u32),
         Tfs(u32),
         Text(&'static str),
+        /// `findlog` and `putlog`: these have an exit status each, since the caller has other
+        /// disks to look at.
+        NoLogPartition,
+        TwoLogPartitions,
     }
 
     impl core::fmt::Display for Fail {
@@ -241,6 +247,8 @@ mod target {
                 Fail::Block(code) => write!(f, "the disk driver refused the request ({code})"),
                 Fail::Tfs(code) => write!(f, "TFS: {}", tfsproto::error_text(*code)),
                 Fail::Text(text) => f.write_str(text),
+                Fail::NoLogPartition => f.write_str("no TOREN-LOGS partition"),
+                Fail::TwoLogPartitions => f.write_str("two TOREN-LOGS partitions"),
             }
         }
     }
@@ -486,6 +494,7 @@ mod target {
                 let _ = writeln!(out, "created {}", Clean(path, false));
                 Ok(())
             }
+            Command::FindLog => log_partition(fat_endpoint()?).map(|_| ()),
             Command::PutLog { size, name } => put_log(fat_endpoint()?, size, name, out),
             Command::Rm { part, path } => {
                 let mut volume = open_writable(fat_endpoint()?, part)?;
@@ -509,7 +518,7 @@ mod target {
                 .map_err(Fail::Block)?;
             let reply = &reply[..len];
             if len < DESCRIBE_HEADER || reply[D_TABLE] != TABLE_GPT {
-                return Err(Fail::Text("no GPT partition table on the USB disk"));
+                return Err(Fail::NoLogPartition);
             }
             let count = u32_at(reply, D_COUNT).unwrap_or(0) as usize;
             if count == 0 || DESCRIBE_HEADER + count * RECORD > len {
@@ -530,14 +539,14 @@ mod target {
                     .all(|(i, unit)| unit == [*NAME.get(i).unwrap_or(&0), 0]);
                 if matches {
                     if found.is_some() {
-                        return Err(Fail::Text("more than one TOREN-LOGS partition"));
+                        return Err(Fail::TwoLogPartitions);
                     }
                     found = u32_at(r, R_NUMBER);
                 }
             }
             from = from.saturating_add(count as u32);
         }
-        found.ok_or(Fail::Text("no TOREN-LOGS partition on the USB disk"))
+        found.ok_or(Fail::NoLogPartition)
     }
 
     fn put_log(fat: Endpoint, size: u64, name: &str, out: &mut Out) -> Result<(), Fail> {

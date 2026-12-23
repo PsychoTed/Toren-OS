@@ -5,6 +5,9 @@
 # Runs an x86-64 Linux program.
 personality
 
+# Faults of a Linux program go to its runtime (call 56), which is x86-64 only so far.
+user_upcall
+
 # QEMU is started without ACPI, as a Raspberry Pi has none.
 acpi_server
 
