@@ -866,6 +866,34 @@ pub fn install_layout(size: u64, sectors: u64) -> Option<Layout> {
     })
 }
 
+/// The layout of a disk the installer made, read again with `buf` as the sector buffer: an
+/// intact GPT with exactly the two partitions of [`install_layout`], each with its type. `None`
+/// for any other disk: an update writes only to one it knows completely (ADR-0058).
+pub fn installed_layout(
+    dev: &mut impl Sectors,
+    table: &Table,
+    buf: &mut [u8; MAX_SECTOR],
+) -> Result<Option<Layout>, &'static str> {
+    let Some(layout) = install_layout(dev.sector_size(), dev.sectors()) else {
+        return Ok(None);
+    };
+    if table.kind != Kind::Gpt
+        || table.status != 0
+        || !table.writable()
+        || table.used != 2
+        || table.toren_count != 1
+        || table.toren != Some((1, layout.toren.0, layout.toren.1))
+    {
+        return Ok(None);
+    }
+    let mut esp = false;
+    entries(dev, table, 0, buf, |e| {
+        esp = e.slot == 0 && e.kind == EFI_SYSTEM && (e.first, e.last) == layout.esp;
+        false
+    })?;
+    Ok(esp.then_some(layout))
+}
+
 /// Overwrite every place a partition table of this module's shape can be found with zeros: the
 /// protective MBR, the primary header and entry array, and the backup array and header at the
 /// end of the disk. After this the disk has no table (mode A, step 1 of docs/INSTALLER.md).
@@ -1628,6 +1656,14 @@ mod tests {
             assert_eq!(t.toren, Some((1, l.toren.0, l.toren.1)));
             let e = entry(&mut img, &t, 0).unwrap().unwrap();
             assert_eq!((e.kind, e.first, e.last), (EFI_SYSTEM, l.esp.0, l.esp.1));
+            let mut buf = [0; MAX_SECTOR];
+            assert_eq!(installed_layout(&mut img, &t, &mut buf), Ok(Some(l)));
+            // A damaged backup table: not a disk to update.
+            let last = img.sectors() - 1;
+            img.at(last)[0] ^= 1;
+            let t = read(&mut img).unwrap();
+            assert_ne!(t.status, 0);
+            assert_eq!(installed_layout(&mut img, &t, &mut buf), Ok(None));
             // Erasing leaves no table and nothing but zeros where the table was.
             erase(&mut img).unwrap();
             assert_eq!(read(&mut img).unwrap().kind, Kind::None);
@@ -1638,6 +1674,48 @@ mod tests {
         // Too small for 256 MiB + 1 GiB.
         assert_eq!(install_layout(512, 1280 * MIB / 512), None);
         assert!(install_layout(512, 1300 * MIB / 512).is_some());
+    }
+
+    #[test]
+    fn only_the_installers_own_layout_counts_as_installed() {
+        let mut img = Image::new(512, 2048 * MIB / 512);
+        let l = install_layout(512, img.sectors()).unwrap();
+        let e = |kind, (first, last)| NewEntry {
+            kind,
+            guid: [1; 16],
+            first,
+            last,
+            name: "x",
+        };
+        let esp = e(EFI_SYSTEM, l.esp);
+        let shorter = (l.toren.0, l.toren.1 - 4096);
+        let extra = (l.toren.1 - 4095, l.toren.1);
+        let others: [&[NewEntry<'_>]; 5] = [
+            // Another system's boot partition type, a smaller Toren partition, a third
+            // partition, the types swapped, and a Toren partition without an ESP.
+            &[e(MS_BASIC_DATA, l.esp), e(TOREN_TFS, l.toren)],
+            &[e(EFI_SYSTEM, l.esp), e(TOREN_TFS, shorter)],
+            &[
+                e(EFI_SYSTEM, l.esp),
+                e(TOREN_TFS, shorter),
+                e(MS_BASIC_DATA, extra),
+            ],
+            &[e(TOREN_TFS, l.esp), e(EFI_SYSTEM, l.toren)],
+            &[e(TOREN_TFS, l.toren)],
+        ];
+        let mut buf = [0; MAX_SECTOR];
+        for (i, parts) in others.iter().enumerate() {
+            write_table(&mut img, [1; 16], parts).unwrap();
+            let t = read(&mut img).unwrap();
+            assert_eq!(
+                installed_layout(&mut img, &t, &mut buf),
+                Ok(None),
+                "layout {i}"
+            );
+        }
+        write_table(&mut img, [1; 16], &[esp, e(TOREN_TFS, l.toren)]).unwrap();
+        let t = read(&mut img).unwrap();
+        assert_eq!(installed_layout(&mut img, &t, &mut buf), Ok(Some(l)));
     }
 
     #[test]

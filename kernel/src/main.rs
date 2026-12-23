@@ -114,8 +114,10 @@ extern "C" fn kmain2() -> ! {
     // which is reclaimed below and then reused (DOS-169).
     let gui_demo = has("gui-demo");
     let gui_desktop = has("gui-desktop");
-    if has("install") {
-        fs::set_install_boot();
+    // With both, the one that erases nothing.
+    let update = has("update");
+    if update || has("install") {
+        fs::set_install_boot(update);
     }
     let mark = |stage| {
         if trace {

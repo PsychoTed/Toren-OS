@@ -98,12 +98,17 @@ const INSTALLER: &str = "installer";
 const INSTALL_WAIT_MS: u64 = 60 * 60 * 1000;
 
 /// Booted from the "Install Toren OS" entry (`install` on the command line,
-/// read before the bootloader's memory is reclaimed). Only then does the
-/// disk driver run in install mode, and only then does `installer` get its
-/// endpoint. In any other boot no process can write outside the Toren
-/// partition.
+/// read before the bootloader's memory is reclaimed), or from "Update Toren OS"
+/// (`update`, which sets [`UPDATE_BOOT`] too). Only then does `installer` get
+/// the partition server's endpoint, and only without `UPDATE_BOOT` does the
+/// disk driver run in install mode. In any other boot no process can write
+/// outside the Toren partition.
 static INSTALL_BOOT: AtomicBool = AtomicBool::new(false);
-/// The install-mode partition server's endpoint, kept for `installer`.
+/// The installer's boot is an update (ADR-0058 step 1): the driver keeps the
+/// partition table locked, and the partition server lets the installer write
+/// only the EFI system partition of a disk the installer made.
+static UPDATE_BOOT: AtomicBool = AtomicBool::new(false);
+/// The partition server's endpoint in the installer's boot, kept for `installer`.
 static INSTALL_DISK: Mutex<Option<TryArc<Endpoint>>> = Mutex::new(None);
 
 /// The partition server's read-only endpoint and the kernel's sender on it (`foreign_grant`).
@@ -213,7 +218,9 @@ fn start_partition_server(disk: &TryArc<Endpoint>, disk_holder: Table) -> Option
     }
 }
 
-pub fn set_install_boot() {
+/// The installer's boot: to install, or with `update` to update an installed disk.
+pub fn set_install_boot(update: bool) {
+    UPDATE_BOOT.store(update, Ordering::Relaxed);
     INSTALL_BOOT.store(true, Ordering::Relaxed);
 }
 
@@ -226,8 +233,13 @@ pub fn set_read_only_boot() {
     READ_ONLY_BOOT.store(true, Ordering::Relaxed);
 }
 
+/// The installer's boot, to install or to update: it is the disk's only client.
 pub fn install_boot() -> bool {
     INSTALL_BOOT.load(Ordering::Relaxed)
+}
+
+pub fn update_boot() -> bool {
+    UPDATE_BOOT.load(Ordering::Relaxed)
 }
 /// How long `start` waits for the server to set up its pool (mount or
 /// format a disk) and wait for requests.
@@ -555,13 +567,19 @@ fn start_controllers(bus: DiskBus) -> Option<(TryArc<Endpoint>, Table)> {
 
 /// The partition server's argument: it learns a read-only disk from the driver's `INFO`.
 fn partition_mode() -> &'static str {
-    if install_boot() { "install" } else { "serve" }
+    if update_boot() {
+        "update"
+    } else if install_boot() {
+        "install"
+    } else {
+        "serve"
+    }
 }
 
-/// The block drivers' argument: `install` only in the install boot, `readonly` in the
-/// hardware test boot.
+/// The block drivers' argument: `install` only in the install boot (an update never writes the
+/// partition table), `readonly` in the hardware test boot.
 fn driver_mode() -> &'static str {
-    if install_boot() {
+    if install_boot() && !update_boot() {
         "install"
     } else if READ_ONLY_BOOT.load(Ordering::Relaxed) {
         "readonly"
@@ -752,8 +770,9 @@ pub fn install_code() -> [u8; 4] {
 /// code, the language and keyboard layout for the installed disk's
 /// `toren/boot.conf` (ADR-0028) and the typed text
 /// (`argon2-kib=<budget> lang=<code> keymap=<code> <code> <typed>`). It gets
-/// the install-mode partition server's endpoint only in the install boot; otherwise it
-/// says how to get there and writes nothing. `console` is lent to it for its
+/// the partition server's endpoint only in the installer's boot; otherwise it
+/// says how to get there and writes nothing. In the "Update Toren OS" boot the
+/// arguments start with `mode=update`, and it updates the disk instead. `console` is lent to it for its
 /// questions (the recovery key, the password) and its binding put back when
 /// it ends; without one it erases nothing.
 pub fn install(typed: &str, console: Option<TryArc<Terminal>>) -> Result<ExitStatus, Error> {
@@ -771,7 +790,8 @@ pub fn install_driven(typed: &str, console: Option<TryArc<Terminal>>, mut drive:
     let lang = crate::user_shell::lang();
     let lang = if lang.is_empty() { "en" } else { lang.as_str() };
     let keymap = crate::arch::keymap().code();
-    let args = alloc::format!("argon2-kib={budget} lang={lang} keymap={keymap} {code} {typed}");
+    let mode = if update_boot() { "mode=update " } else { "" };
+    let args = alloc::format!("{mode}argon2-kib={budget} lang={lang} keymap={keymap} {code} {typed}");
     let block = INSTALL_DISK.lock().clone();
     let mut grants = alloc::vec::Vec::new();
     grants.try_reserve_exact(2).map_err(|_| Error::NoMemory)?;
