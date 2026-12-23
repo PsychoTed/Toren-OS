@@ -13,7 +13,7 @@ use crate::net_link::{self as nl, Ring};
 use crate::ntp::Clock;
 use crate::protocol as np;
 use crate::stack::{CLOCK, Link, Outcome, RANDOM, REQUESTS, Stack};
-use alloc::boxed::Box;
+use alloc::{boxed::Box, vec};
 use core::fmt::Write;
 use libtoren::startup::Startup;
 use libtoren::wire::{HEADER_SIZE, Packet, header, u32_at};
@@ -278,14 +278,26 @@ pub fn answer(wire: Wire, token: ReplyToken, payload: &[u8], caps: &[OwnedHandle
     send(wire, token, np::OK, payload, caps);
 }
 
-/// A caller that is gone, or that left no room for the answer, gets none.
-fn send(wire: Wire, mut token: ReplyToken, op: u32, payload: &[u8], caps: &[OwnedHandle]) {
+fn send(wire: Wire, token: ReplyToken, op: u32, payload: &[u8], caps: &[OwnedHandle]) {
     let mut buffer = [0; HEADER_SIZE + np::STATUS_BYTES];
-    let Ok(len) = header(&mut buffer, wire.0, wire.1, op, 0, payload.len()) else {
+    send_with(&mut buffer, wire, token, op, payload, caps);
+}
+
+/// The answer is put together in `buffer`. A caller that is gone, or that left no room for the
+/// answer, gets none.
+fn send_with(
+    buffer: &mut [u8],
+    wire: Wire,
+    mut token: ReplyToken,
+    op: u32,
+    payload: &[u8],
+    caps: &[OwnedHandle],
+) {
+    let Ok(len) = header(&mut *buffer, wire.0, wire.1, op, 0, payload.len()) else {
         return;
     };
     buffer[HEADER_SIZE..len].copy_from_slice(payload);
-    let Ok(mut message) = Message::new(&mut buffer) else {
+    let Ok(mut message) = Message::new(buffer) else {
         return;
     };
     let filled = message.set_len(len).is_ok()
@@ -307,7 +319,7 @@ fn serve_clients(
 ) -> Result<bool, Error> {
     let mut started_any = false;
     for _ in 0..REQUEST_BURST {
-        let mut buffer = [0; HEADER_SIZE + np::NAME_MAX];
+        let mut buffer = [0; HEADER_SIZE + np::LOOKUP_MAX];
         let Some((message, token)) = next(clients, &mut buffer)? else {
             return Ok(started_any);
         };
@@ -337,12 +349,19 @@ fn serve_clients(
                 doors.open(stack, wake, token, (kind, badge), now);
                 continue;
             }
-            (np::RESOLVE, _) if missing(np::rights::CONNECT) => Err(np::ERR_RIGHT),
+            (np::RESOLVE | np::LOOKUP, _) if missing(np::rights::CONNECT) => Err(np::ERR_RIGHT),
             (np::PING, _) if missing(np::rights::PING) => Err(np::ERR_RIGHT),
             (np::RESOLVE, name @ [_, ..]) => stack.map_or(Err(np::ERR_OFFLINE), |stack| {
                 let mut seed = [0; 8];
                 match random(&mut seed) {
                     true => stack.resolve(name, seed, now),
+                    false => Err(np::ERR_BUSY),
+                }
+            }),
+            (np::LOOKUP, message) => stack.map_or(Err(np::ERR_OFFLINE), |stack| {
+                let mut chance = [0; 4];
+                match random(&mut chance) {
+                    true => stack.lookup(message, chance, now),
                     false => Err(np::ERR_BUSY),
                 }
             }),
@@ -367,6 +386,10 @@ fn finish(token: ReplyToken, result: Result<Outcome, u32>) {
     match result {
         Ok(Outcome::Addresses(list, count)) => {
             answer(CLIENT, token, list[..count].as_flattened(), &[]);
+        }
+        Ok(Outcome::Message(message)) => {
+            let mut buffer = vec![0; HEADER_SIZE + message.len()];
+            send_with(&mut buffer, CLIENT, token, np::OK, &message, &[]);
         }
         Ok(Outcome::Echo(ns)) => answer(CLIENT, token, &ns.to_le_bytes(), &[]),
         // Ours, and never a client's.
