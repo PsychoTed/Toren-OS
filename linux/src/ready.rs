@@ -164,6 +164,14 @@ impl Process {
                     sources: alloc::vec![Source::CounterChanged(*counter, state.changes)],
                 }
             }
+            Object::Timer { counter, .. } => {
+                let ((rang, changes), sources) = Self::timer_state(host, *counter);
+                State {
+                    ready: when(rang, raw::POLLIN),
+                    changes: [changes, 0],
+                    sources,
+                }
+            }
             Object::Epoll(epoll) => {
                 let mut sources = Vec::new();
                 let found = !self.events(host, epoll, 1, &mut sources).is_empty();

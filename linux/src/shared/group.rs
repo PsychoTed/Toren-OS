@@ -119,7 +119,7 @@ impl Process {
             Source::CounterChanged(counter, _) => self.has(Hold::Counter(counter)),
             Source::Unlocked(_, lock) => self.has_file_of(lock.owner),
             Source::ListenerChanged(..) | Source::Child(_) => Ok(()),
-            Source::ConsoleInput => Err(BadRequest),
+            Source::ConsoleInput | Source::Time(_) => Err(BadRequest),
         }
     }
 }
@@ -158,6 +158,8 @@ fn changes_something(call: &Call<'_>) -> bool {
         | Call::Lost
         | Call::CreateCounter { .. }
         | Call::Counter { .. }
+        | Call::SetTimer { .. }
+        | Call::TakeRings { .. }
         | Call::Bind { .. }
         | Call::Listener { .. }
         | Call::Parent
@@ -571,6 +573,14 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             Call::Take { counter, one } => {
                 own.has(Hold::Counter(counter))?;
                 pipes.take(counter, one).put(out);
+            }
+            Call::SetTimer { counter, timer } => {
+                own.has(Hold::Counter(counter))?;
+                pipes.set_timer(counter, timer).put(out);
+            }
+            Call::TakeRings { counter, now } => {
+                own.has(Hold::Counter(counter))?;
+                pipes.take_rings(counter, now).put(out);
             }
             Call::Bind { address } => {
                 let listener = pipes.bind(address);

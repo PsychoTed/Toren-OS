@@ -10,6 +10,7 @@ use crate::calls::{Reply, int};
 use crate::memory::check_user;
 use crate::signal_calls::Alarm;
 use crate::signals::{Info, Own};
+use crate::timer_files::is_ready;
 use crate::{Bases, Clock, Errno, Host, OpenFile, Outcome, Passed, Process, Registers, Source};
 use alloc::vec::Vec;
 use linux_raw_sys::general as raw;
@@ -196,7 +197,7 @@ impl Process {
             || call.again
             || self.signals.waiting(own) & call.signals != 0
             || thread.is_woken()
-            || call.sources.iter().any(|source| host.is_ready(*source))
+            || call.sources.iter().any(|source| is_ready(host, *source))
             || call
                 .deadline
                 .is_some_and(|deadline| host.now(Clock::Monotonic) >= deadline)
@@ -204,9 +205,14 @@ impl Process {
 
     /// When a thread that waits can go on although nothing happens; `u64::MAX` for never.
     pub fn wakes_at(&self, key: u32) -> u64 {
-        self.other(key)
-            .and_then(|(thread, _)| thread.call.as_ref()?.deadline)
-            .unwrap_or(u64::MAX)
+        let call = self.other(key).and_then(|(thread, _)| thread.call.as_ref());
+        let sources = call.into_iter().flat_map(|call| &call.sources);
+        let times = sources.filter_map(|source| match source {
+            Source::Time(time) => Some(*time),
+            _ => None,
+        });
+        let deadline = call.and_then(|call| call.deadline);
+        times.chain(deadline).min().unwrap_or(u64::MAX)
     }
 
     /// `clone` with `CLONE_THREAD`. The registers are those of the program that asked.

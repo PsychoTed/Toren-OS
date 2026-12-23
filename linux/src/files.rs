@@ -70,6 +70,11 @@ pub enum Object {
         counter: Counter,
         one_by_one: bool,
     },
+    /// `timerfd`: the timer of this counter, whose times are on the clock of the day if `real`.
+    Timer {
+        counter: Counter,
+        real: bool,
+    },
     Epoll(Epoll),
     File(Node),
     Folder(Location),
@@ -92,7 +97,9 @@ impl Object {
             Object::Folder(location) => (Some(Hold::Node(location.node())), None),
             Object::Pipe(pipe, end) => (Some(Hold::End(*pipe, *end)), None),
             Object::Socket(socket) => (None, Some(socket)),
-            Object::Counter { counter, .. } => (Some(Hold::Counter(*counter)), None),
+            Object::Counter { counter, .. } | Object::Timer { counter, .. } => {
+                (Some(Hold::Counter(*counter)), None)
+            }
             Object::Console { .. } | Object::Device(_) | Object::Epoll(_) => (None, None),
         };
         one.into_iter()

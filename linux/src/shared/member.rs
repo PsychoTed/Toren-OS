@@ -8,6 +8,7 @@ use crate::{
     Address, Children, Connect, Connection, Counter, CounterState, End, Entry, Files, HostError,
     Info, Kind, Listener, ListenerState, Lock, LockOwner, Metadata, Node, OpenFile, OpenState,
     Passed, Peer, Pipe, PipeState, Pipes, Processes, Received, Source, Status, Target, Terminal,
+    Timer,
 };
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -528,6 +529,14 @@ impl<C: Channel> Pipes for Member<C> {
 
     fn take(&mut self, counter: Counter, one: bool) -> Option<u64> {
         self.ask(&Call::Take { counter, one })
+    }
+
+    fn set_timer(&mut self, counter: Counter, timer: Timer) -> Timer {
+        self.ask(&Call::SetTimer { counter, timer })
+    }
+
+    fn take_rings(&mut self, counter: Counter, now: u64) -> u64 {
+        self.ask(&Call::TakeRings { counter, now })
     }
 
     fn hold_counter(&mut self, counter: Counter) {
