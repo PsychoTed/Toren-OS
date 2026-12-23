@@ -211,7 +211,8 @@ def windows(img):
         for n in (1, 4):
             first, _, _ = partition(img, n)
             f.seek(first * SECTOR)
-            f.write(rng.randbytes(1 << 20))
+            # Where the installer puts its system: every block it leaves out shows (DOS-268).
+            f.write(rng.randbytes(64 << 20 if n == 1 else 1 << 20))
 
 
 def installed(img):

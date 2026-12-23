@@ -349,6 +349,17 @@ installed_sum() {
     rm -rf "$files"
 }
 
+# Whether the FAT images $1 and $2 hold the same files, except the boot settings and what OVMF
+# keeps there: a block that the installer leaves out shows what the disk held before (DOS-268).
+same_files() {
+    local dir="$1.files" ok=0
+    rm -rf "$dir" && mkdir -p "$dir/a" "$dir/b" &&
+        mcopy -s -m -i "$1" ::/ "$dir/a" && mcopy -s -m -i "$2" ::/ "$dir/b" &&
+        diff -r -x boot.conf -x NvVars "$dir/a" "$dir/b" >/dev/null && ok=1
+    rm -rf "$dir"
+    [ "$ok" = 1 ]
+}
+
 # "Update Toren OS" (ADR-0058, step 1) on the disk an install case made and wrote /a.txt to.
 # Called by run_case_once; $1 is the disk, $2 the test's limine.conf. Says `pass` or what is wrong.
 update_check() {
@@ -383,7 +394,7 @@ update_check() {
     fi
     python3 -I tests/gpt_disk.py kept "$disk" || { echo "the update wrote outside the ESP"; return; }
     python3 -I tests/gpt_disk.py extract "$disk" 1 "$esp" && fsck.fat -n "$esp" >/dev/null &&
-        mtype -i "$esp" ::/boot/kernel | cmp -s - "$ISO_ROOT/boot/kernel" &&
+        same_files "$esp" build/esp.img &&
         ! mdir -b -i "$esp" ::/boot | grep -q old.txt || { echo "the updated ESP"; return; }
     if [[ "$name" = install-nvme ]]; then
         mtype -i "$esp" ::/toren/boot.conf | grep -qx 'time = "off"' || { echo "a boot setting was lost"; return; }
@@ -1255,7 +1266,7 @@ sys.exit(0 if ok else 1)
             ! mtype -i "$esp" ::/toren/boot.conf | grep -qx 'keymap = "se"' ||
             ! mdir -i "$esp" ::/toren/boot.conf | grep -qE ' 512 .* boot\.conf$' ||
             mtype -i "$esp" ::/boot/limine/limine.conf | grep -q '^/Install' ||
-            ! mtype -i "$esp" ::/EFI/BOOT/BOOTX64.EFI | cmp -s - vendor/limine/BOOTX64.EFI; then
+            ! same_files "$esp" build/esp.img; then
             boots_ok=0
         fi
         if [[ "$boots_ok" = 1 ]]; then
@@ -1779,7 +1790,7 @@ run_case() {
     echo "$n|$verdict|$secs|retried: QEMU crashed, code $rc/$first_boot" > "$OUT/$name.result"
 }
 
-export -f run_case_once run_case tfs_recovery_check extra_boot installed_sum update_check
+export -f run_case_once run_case tfs_recovery_check extra_boot installed_sum same_files update_check
 export ISO_ROOT TFS_RECOVERY LINUX_PROGRAMS LINUX_DISK LINUX_SHELL LINUX_WINE LINUX_WINDOWS LINUX_GTK OUT TIMEOUT OVMF KERNEL KERNEL_SELFTEST SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
 # Keep the timer and 20-vCPU parking cases away from the parallel batch.
 # DOS-192: the parking case has aborted in QEMU's host RAM code under load.
