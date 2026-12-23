@@ -1,0 +1,268 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! A window on a Wayland desktop, without any library: four coloured fields, then a change in the middle of them.
+//! It stays until a line is typed, or the user closes it. With a number it opens as many windows.
+
+// The system reads and writes what the compiler does not see.
+#![allow(unused_assignments)]
+
+#[allow(unused_macros)]
+mod call;
+
+use call::call;
+use std::collections::HashMap;
+use std::io::Read;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+
+const MMAP: usize = 9;
+const POLL: usize = 7;
+const SENDMSG: usize = 46;
+const FCNTL: usize = 72;
+const FTRUNCATE: usize = 77;
+const MEMFD_CREATE: usize = 319;
+
+const WIDTH: usize = 320;
+const HEIGHT: usize = 200;
+const LEN: usize = WIDTH * HEIGHT * 4;
+/// Left and right of the upper half, and of the lower one. Then the field in the middle.
+const FIELDS: [u32; 4] = [0xffd0_3010, 0xff10_c040, 0xff20_40e0, 0xffe0_c020];
+const MIDDLE: u32 = 0xffe0_10d0;
+
+// Our names for the objects. Servers want them to be used in order.
+const DISPLAY: u32 = 1;
+const REGISTRY: u32 = 2;
+const READY: u32 = 3;
+const COMPOSITOR: u32 = 4;
+const SHM: u32 = 5;
+const SHELL: u32 = 6;
+const POOL: u32 = 7;
+/// Of the first window. The next one has the numbers after them.
+const SURFACE: u32 = 8;
+const SHELL_SURFACE: u32 = 9;
+const TOPLEVEL: u32 = 10;
+const BUFFER: u32 = 11;
+const NUMBERS: u32 = 4;
+
+struct Connection {
+    stream: UnixStream,
+    received: Vec<u8>,
+}
+
+fn text(text: &str) -> Vec<u32> {
+    let mut bytes = text.as_bytes().to_vec();
+    bytes.push(0);
+    let len = bytes.len() as u32;
+    bytes.resize(bytes.len().next_multiple_of(4), 0);
+    let words = bytes.chunks(4);
+    let words = words.map(|word| u32::from_ne_bytes(word.try_into().unwrap()));
+    [len].into_iter().chain(words).collect()
+}
+
+impl Connection {
+    /// With an open file, if there is one.
+    fn send(&self, object: u32, opcode: u32, args: &[u32], file: Option<usize>) {
+        let size = 8 + 4 * args.len() as u32;
+        let words: Vec<u32> = [&[object, size << 16 | opcode], args].concat();
+        // One `SCM_RIGHTS` message with one number.
+        let control = [20u64, 1 | 1 << 32, file.unwrap_or(0) as u64];
+        let vector = [words.as_ptr() as usize, size as usize];
+        let (at, len) = match file {
+            Some(_) => (control.as_ptr() as usize, 24),
+            None => (0, 0),
+        };
+        let message = [0, 0, vector.as_ptr() as usize, 1, at, len, 0];
+        let socket = self.stream.as_raw_fd() as usize;
+        let sent = call(SENDMSG, [socket, message.as_ptr() as usize, 0, 0, 0, 0]);
+        assert_eq!(sent, size as isize, "the message was not sent");
+    }
+
+    /// The next event: object, opcode and arguments. `None` at the end of the connection.
+    fn event(&mut self) -> Option<(u32, u32, Vec<u32>)> {
+        loop {
+            let words = self.received.chunks_exact(4);
+            let words = words.map(|word| u32::from_ne_bytes(word.try_into().unwrap()));
+            let words: Vec<u32> = words.collect();
+            if let [object, second, ref args @ ..] = words[..] {
+                let size = (second >> 16) as usize;
+                if self.received.len() >= size {
+                    let args = args[..size / 4 - 2].to_vec();
+                    self.received.drain(..size);
+                    if object == DISPLAY && second & 0xffff == 0 {
+                        panic!("the server reports an error: {args:?}");
+                    }
+                    return Some((object, second & 0xffff, args));
+                }
+            }
+            let mut data = [0; 4096];
+            let len = self.stream.read(&mut data).unwrap_or(0);
+            if len == 0 {
+                return None;
+            }
+            self.received.extend(&data[..len]);
+        }
+    }
+
+    fn sync(&mut self) -> Vec<(u32, u32, Vec<u32>)> {
+        self.send(DISPLAY, 0, &[READY], None);
+        let mut events = Vec::new();
+        loop {
+            match self.event().expect("the server has gone") {
+                (READY, ..) => return events,
+                event => events.push(event),
+            }
+        }
+    }
+}
+
+fn interface(args: &[u32]) -> String {
+    let bytes: Vec<u8> = args[2..]
+        .iter()
+        .flat_map(|word| word.to_ne_bytes())
+        .collect();
+    let len = args[1] as usize - 1;
+    String::from_utf8_lossy(&bytes[..len]).into()
+}
+
+fn main() {
+    let count: u32 = std::env::args().nth(1).map_or(1, |n| n.parse().unwrap());
+    let Ok(path) = std::env::var("WAYLAND_DISPLAY") else {
+        println!("there is no desktop");
+        return;
+    };
+    let path = match std::env::var("XDG_RUNTIME_DIR") {
+        Ok(folder) if !path.starts_with('/') => format!("{folder}/{path}"),
+        _ => path,
+    };
+    let mut server = Connection {
+        stream: UnixStream::connect(path).expect("cannot connect"),
+        received: Vec::new(),
+    };
+
+    server.send(DISPLAY, 1, &[REGISTRY], None);
+    let globals: HashMap<String, u32> = server
+        .sync()
+        .iter()
+        .filter(|(object, ..)| *object == REGISTRY)
+        .map(|(_, _, args)| (interface(args), args[0]))
+        .collect();
+    for (name, version, object) in [
+        ("wl_compositor", 4, COMPOSITOR),
+        ("wl_shm", 1, SHM),
+        ("xdg_wm_base", 1, SHELL),
+    ] {
+        let args = [&[globals[name]][..], &text(name), &[version, object]].concat();
+        server.send(REGISTRY, 0, &args, None);
+    }
+
+    let name = c"picture";
+    let file = call(MEMFD_CREATE, [name.as_ptr() as usize, 3, 0, 0, 0, 0]) as usize;
+    let len = LEN * count as usize;
+    assert_eq!(call(FTRUNCATE, [file, len, 0, 0, 0, 0]), 0);
+    // `F_ADD_SEALS`: it stays as long as it is, as the server may want.
+    assert_eq!(call(FCNTL, [file, 1033, 2, 0, 0, 0]), 0);
+    // To read and to write, shared.
+    let pixels = call(MMAP, [0, len, 3, 1, file, 0]);
+    assert!(pixels > 0, "mmap: {pixels}");
+    // SAFETY: just mapped, and never unmapped. The server only reads it.
+    let pixels = unsafe {
+        std::slice::from_raw_parts_mut(pixels as *mut u32, WIDTH * HEIGHT * count as usize)
+    };
+    server.send(SHM, 0, &[POOL, len as u32], Some(file));
+
+    for window in 0..count {
+        let my = |object: u32| object + window * NUMBERS;
+        server.send(COMPOSITOR, 0, &[my(SURFACE)], None);
+        server.send(SHELL, 2, &[my(SHELL_SURFACE), my(SURFACE)], None);
+        server.send(my(SHELL_SURFACE), 1, &[my(TOPLEVEL)], None);
+        server.send(my(TOPLEVEL), 2, &text("four fields"), None);
+        server.send(my(SURFACE), 6, &[], None);
+        let shape = [
+            LEN as u32 * window,
+            WIDTH as u32,
+            HEIGHT as u32,
+            WIDTH as u32 * 4,
+            0,
+        ];
+        let args = [&[my(BUFFER)], &shape[..]].concat();
+        server.send(POOL, 0, &args, None);
+    }
+    let everything = [0, 0, WIDTH as u32, HEIGHT as u32];
+    let middle = [WIDTH / 4, HEIGHT / 4, WIDTH / 2, HEIGHT / 2].map(|n| n as u32);
+    let first_frame = SURFACE + count * NUMBERS;
+    // For each request to hear when a picture was seen, its window.
+    let mut frames: Vec<u32> = Vec::new();
+    let mut open = vec![true; count as usize];
+    let (mut keyboard, mut typed) = (0u32, false);
+    while open.contains(&true) && !typed {
+        if server.received.is_empty() {
+            // What is typed, or an event.
+            let socket = server.stream.as_raw_fd() as u32;
+            let mut files = [keyboard, socket].map(|file| 1u64 << 32 | u64::from(file));
+            assert!(call(POLL, [files.as_mut_ptr() as usize, 2, usize::MAX, 0, 0, 0]) > 0);
+            if files[0] >> 48 != 0 {
+                typed = std::io::stdin().read(&mut [0]).unwrap() > 0;
+                // Nothing is typed any more.
+                keyboard = u32::MAX;
+            }
+            if files[1] >> 48 == 0 {
+                continue;
+            }
+        }
+        let Some((object, opcode, args)) = server.event() else {
+            println!("the server ended the connection");
+            return;
+        };
+        if object < SURFACE {
+            continue;
+        }
+        let frame = object.checked_sub(first_frame);
+        let window = match frame {
+            Some(frame) => frames[frame as usize],
+            None => (object - SURFACE) / NUMBERS,
+        };
+        if !open[window as usize] {
+            // It came before the server heard of the end.
+            continue;
+        }
+        let my = |object: u32| object + window * NUMBERS;
+        let own = &mut pixels[window as usize * WIDTH * HEIGHT..][..WIDTH * HEIGHT];
+        let show = |server: &Connection, area: [u32; 4]| {
+            server.send(my(SURFACE), 1, &[my(BUFFER), 0, 0], None);
+            server.send(my(SURFACE), 9, &area, None);
+        };
+        match (object.wrapping_sub(my(0)), opcode) {
+            // The four fields were on the screen.
+            _ if frame.is_some() => {
+                let [left, top, width, height] = middle.map(|n| n as usize);
+                for row in own.chunks_mut(WIDTH).skip(top).take(height) {
+                    row[left..left + width].fill(MIDDLE);
+                }
+                show(&server, middle);
+                server.send(my(SURFACE), 6, &[], None);
+                println!("window {window} is shown");
+            }
+            // The size is known.
+            (SHELL_SURFACE, 0) => {
+                server.send(my(SHELL_SURFACE), 4, &args, None);
+                for (at, pixel) in own.iter_mut().enumerate() {
+                    let (x, y) = (at % WIDTH, at / WIDTH);
+                    *pixel = FIELDS[y / (HEIGHT / 2) * 2 + x / (WIDTH / 2)];
+                }
+                show(&server, everything);
+                server.send(my(SURFACE), 3, &[first_frame + frames.len() as u32], None);
+                frames.push(window);
+                server.send(my(SURFACE), 6, &[], None);
+            }
+            (TOPLEVEL, 1) => {
+                println!("window {window} was closed");
+                server.send(my(TOPLEVEL), 0, &[], None);
+                server.send(my(SHELL_SURFACE), 0, &[], None);
+                server.send(my(SURFACE), 0, &[], None);
+                open[window as usize] = false;
+            }
+            _ => {}
+        }
+    }
+    println!("the end");
+}

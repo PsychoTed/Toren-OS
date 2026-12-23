@@ -2,7 +2,7 @@
 
 use super::group::Group;
 use super::wire::{Call, Wire};
-use super::{BadRequest, Channel, HasOpenFiles, Member, Memory};
+use super::{BadRequest, Channel, FromProgram, HasOpenFiles, Member, Memory};
 use crate::files::{Hold, Object, Open};
 use crate::ram::{OpenFiles, Tree};
 use crate::*;
@@ -211,6 +211,92 @@ fn what_belongs_to_others() {
         .borrow_mut()
         .call(process, &request(PID, &Call::Parent));
     assert_eq!(as_parent, Err(BadRequest));
+}
+
+/// The window server is the host's: a program connects to it, passes a file in memory, and is woken by it.
+#[test]
+fn windows() {
+    let near = group();
+    let mut program = Member::new(near.clone(), PID);
+    let connect =
+        |program: &mut Member<Near>| program.connect(&Address::WindowServer, Peer::default());
+    assert_eq!(connect(&mut program), Err(HostError::NotFound));
+    near.0.borrow_mut().serve_windows().unwrap();
+    assert!(!near.0.borrow_mut().windows_have_news());
+    let bind = Call::Bind {
+        address: Address::WindowServer,
+    };
+    let answer = near.0.borrow_mut().call(0, &request(PID, &bind));
+    assert_eq!(answer, Err(BadRequest));
+
+    let Ok(Connect::Done(connection)) = connect(&mut program) else {
+        panic!("not connected");
+    };
+    assert!(near.0.borrow_mut().windows_have_news());
+    let server = near.0.borrow_mut().accept_window_program().unwrap();
+    assert!(near.0.borrow_mut().accept_window_program().is_none());
+    let root = program.root();
+    let on_disk = Files::create(&mut program, root, b"file", Kind::File, 0o644).unwrap();
+    Files::hold(&mut program, on_disk);
+    let file = program.create_memory(0o600, 0, 0).unwrap();
+    program.set_size(file, 5000).unwrap();
+    let mut passed = [on_disk, file]
+        .map(|node| {
+            Passed(Open {
+                object: Object::File(node),
+                flags: 0,
+                shared: program.open(0),
+                listing: None,
+            })
+        })
+        .to_vec();
+    assert_eq!(
+        program.write(connection.send, b"hello", &mut passed),
+        Ok(Some(5))
+    );
+    program.flush();
+    {
+        let mut group = near.0.borrow_mut();
+        assert!(group.windows_have_news() && !group.windows_have_news());
+        let mut buf = [0; 100];
+        let files = vec![None, Some(file)];
+        assert_eq!(
+            group.receive_from(&server, &mut buf),
+            FromProgram::Data(5, files)
+        );
+        assert_eq!(group.receive_from(&server, &mut buf), FromProgram::Nothing);
+        // This host has no memory, but looks at the size first.
+        let too_long = group.map_window_file(file, 0, 5001).map(|_| ());
+        assert_eq!(too_long, Err(HostError::TooLarge));
+        let mapped = group.map_window_file(file, 0, 5000).map(|_| ());
+        assert_eq!(mapped, Err(HostError::NoMemory));
+        group.release_window_file(file);
+        assert!(group.memories_are_empty());
+    }
+    let seen = program.sleep(u64::MAX);
+    assert_eq!(program.sleep(seen), seen);
+    assert_eq!(near.0.borrow_mut().send_to(&server, b"answer"), Ok(6));
+    assert_eq!(near.0.borrow_mut().woken(), [0]);
+    assert!(program.is_ready(Source::PipeReadable(connection.receive)));
+    // Without room.
+    let full = near.0.borrow_mut().send_to(&server, &[1; 70000]).unwrap();
+    assert_eq!(near.0.borrow_mut().send_to(&server, b"x"), Ok(0));
+    near.0.borrow_mut().windows_have_news();
+    let read = program
+        .read(connection.receive, &mut [0; 70000])
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.bytes, full + 6);
+    assert!(near.0.borrow_mut().windows_have_news());
+
+    Pipes::release(&mut program, connection.send, End::Write);
+    Pipes::release(&mut program, connection.receive, End::Read);
+    program.flush();
+    let mut group = near.0.borrow_mut();
+    assert_eq!(group.receive_from(&server, &mut [0; 9]), FromProgram::End);
+    assert_eq!(group.send_to(&server, b"x"), Err(HostError::Broken));
+    group.disconnect_window_program(server);
+    assert_eq!(group.holds(0), 0);
 }
 
 fn hold() -> impl Strategy<Value = Hold> {

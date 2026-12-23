@@ -107,15 +107,17 @@ mod input;
 mod sak;
 
 #[cfg(any(target_os = "none", test))]
+mod linux;
+#[cfg(any(target_os = "none", test))]
 mod title;
 
 #[cfg(target_os = "none")]
 mod target {
     use super::compositor::{Client, Compositor, CopyResult, PixelTransport};
     use super::connections::{
-        APP_ENDED, ConnectionStatus, INPUT_READY, LAUNCH_READY, POWERBOX_READY, SessionError,
-        THEME_READY, endpoint_bit, finish_disconnect, finish_reply, receive_error,
-        serve_connections,
+        APP_ENDED, ConnectionStatus, INPUT_READY, LAUNCH_READY, POWERBOX_READY, RESERVED,
+        SessionError, THEME_READY, WINDOWS_READY, endpoint_bit, finish_disconnect, finish_reply,
+        receive_error, serve_connections,
     };
     use super::cursor::Shape;
     use super::display::Display;
@@ -237,13 +239,19 @@ mod target {
             .then(|| start.capability("powerbox"))
             .flatten()
             .map(OwnedHandle::from_received);
+        let windows = pixels
+            .managed
+            .is_some()
+            .then(|| start.capability("windows"))
+            .flatten()
+            .map(OwnedHandle::from_received);
         serve(
             connections,
             input,
             launcher,
             power,
             settings,
-            powerbox,
+            [powerbox, windows],
             &mut pixels,
         )
     }
@@ -375,6 +383,7 @@ mod target {
             refit: 0,
             autohide_deadline: None,
             trusted: 0,
+            linux: 0,
         }))
     }
 
@@ -476,7 +485,7 @@ mod target {
         launcher: Option<Endpoint>,
         power: Option<Handle>,
         settings: Option<Handle>,
-        powerbox: Option<OwnedHandle>,
+        [powerbox, windows]: [Option<OwnedHandle>; 2],
         pixels: &mut NativePixels<'_>,
     ) -> Result<(), SessionError> {
         let owned_notification = Notification::create()?;
@@ -491,6 +500,10 @@ mod target {
                 waiting_gone: None,
                 connected: false,
             })
+        });
+        let windows = windows.filter(|endpoint| {
+            let bound = Endpoint(endpoint.handle()).bind(Some((notification, WINDOWS_READY)));
+            bound.is_ok()
         });
         // Before the first paint, so the desktop starts in the saved theme.
         super::theme::start(settings, notification);
@@ -658,6 +671,12 @@ mod target {
                 } | opened;
                 if bits & POWERBOX_READY != 0 && !trusted.get() {
                     bits |= serve_powerbox(&mut link, slots, compositor, pixels, notification)?;
+                }
+                // Calls that arrived behind the secure attention view are answered after it.
+                if !trusted.get()
+                    && let Some(windows) = &windows
+                {
+                    open_linux_windows(windows, slots, pixels, notification)?;
                 }
                 let mut left_trusted = false;
                 if bits & INPUT_READY != 0
@@ -1450,11 +1469,7 @@ mod target {
                     }
                     raise_wakes(slots, compositor);
                 }
-                Ok(if trusted.get() {
-                    0
-                } else {
-                    bits & !(INPUT_READY | LAUNCH_READY | THEME_READY | POWERBOX_READY | APP_ENDED)
-                })
+                Ok(if trusted.get() { 0 } else { bits & !RESERVED })
             },
             |connection, (compositor, pixels)| {
                 if trusted.get() {
@@ -1811,6 +1826,76 @@ mod target {
         pixels.visible[slot] = WindowView::Normal;
         slots[slot] = Some(connection);
         Ok(bit)
+    }
+
+    /// Give a new window to each caller on the endpoint `windows` (ADR-0055), or an answer without a
+    /// capability if there is no room. Its title says that it is a Linux program's.
+    fn open_linux_windows(
+        windows: &OwnedHandle,
+        slots: &mut [Option<Connection>],
+        pixels: &mut NativePixels<'_>,
+        notification: Notification,
+    ) -> Result<(), Error> {
+        use toren_gui_proto::windows::{MAX_ENCODED, Request, Screen};
+        let Some(managed) = pixels.managed.as_deref_mut() else {
+            return Ok(());
+        };
+        loop {
+            let mut storage = [0; MAX_ENCODED];
+            let mut request = Message::new(&mut storage)?;
+            let received = Endpoint(windows.handle()).recv(&mut request, Deadline::Now);
+            let Ok(mut token) = received else {
+                return Ok(());
+            };
+            for handle in request.caps() {
+                drop(OwnedHandle::from_received(handle));
+            }
+            let request = Request::decode(request.bytes());
+            let mut reply = Message::new(&mut storage)?;
+            let len = match (request, pixels.displays.first()) {
+                (Ok(Request::Screen), Some(display)) => {
+                    let output = display.physical_output();
+                    let screen = Screen {
+                        width: output.width,
+                        height: output.height,
+                        scale: super::scale::percent(),
+                    };
+                    screen.encode(reply.buffer_mut())
+                }
+                (Ok(Request::Open), _) => Request::Open.encode(reply.buffer_mut()),
+                // An empty answer.
+                _ => Ok(0),
+            };
+            reply.set_len(len.map_err(|_| Error::InvalidArgument)?)?;
+            let reserved = managed.launch;
+            let slot = super::linux::free_slot(managed.linux, |slot| {
+                slots.get(slot).is_some_and(Option::is_none) && reserved != Some(slot)
+            });
+            let Some(slot) = slot.filter(|_| request == Ok(Request::Open)) else {
+                let _ = token.reply(reply);
+                continue;
+            };
+            let root = Endpoint::create()?;
+            let receiver = root.handle().derive(rights::RECEIVE, 0)?;
+            let sender = root
+                .handle()
+                .derive(rights::SEND | rights::GRANT, libtoren::flags::TRANSFERABLE)?;
+            reply.push_cap(sender.handle())?;
+            if token.reply(reply).is_err() {
+                continue;
+            }
+            // It moved with the reply.
+            core::mem::forget(sender);
+            let extent = managed.layout.extent(slot);
+            let connection = Connection::with_extent(receiver, slot as u64, extent)?;
+            let bit = endpoint_bit(slot)?;
+            connection.endpoint.bind(Some((notification, bit)))?;
+            managed.linux |= 1 << slot;
+            pixels.visible[slot] = WindowView::Normal;
+            slots[slot] = Some(connection);
+            // Its first call may have come before that.
+            notification.signal(bit)?;
+        }
     }
 
     fn receive(
@@ -2551,9 +2636,20 @@ mod target {
         /// Trusted windows (the powerbox's dialogs, ADR-0037), a bit per
         /// slot: their title bar has the trusted marker no app can draw.
         trusted: u8,
+        /// Windows of Linux programs (ADR-0055), a bit per slot: their title says so.
+        linux: u8,
     }
 
     impl Managed {
+        fn open_window(&mut self, slot: usize) {
+            if self.linux & (1 << slot) != 0 {
+                let others = self.linux & !(1 << slot);
+                self.layout.open_unfocused(slot, others.count_ones());
+            } else {
+                self.layout.open(slot);
+            }
+        }
+
         /// Change `desktop.autohide` (issue #491): the maximized area follows
         /// and every maximized window is refitted to it once.
         fn set_autohide(&mut self, mode: AutoHideMode) {
@@ -3488,6 +3584,7 @@ mod target {
                     managed.pending_titles[slot] = None;
                     managed.title_after[slot] = 0;
                     managed.trusted &= !(1 << slot);
+                    managed.linux &= !(1 << slot);
                     managed.guard.closed(slot);
                     self.windows[slot].fill(0);
                     if let Some(store) = self.store.as_mut() {
@@ -3528,6 +3625,11 @@ mod target {
         fn set_title(&mut self, client: u64, title: Title) -> Result<(), Error> {
             if let Some(managed) = self.managed.as_mut() {
                 let slot = client as usize;
+                let title = if managed.linux & (1 << slot) != 0 {
+                    super::linux::title(&title)
+                } else {
+                    title
+                };
                 let now = clock_get()?;
                 if managed.titles[slot].as_ref() == Some(&title) {
                     managed.pending_titles[slot] = None;
@@ -3542,7 +3644,7 @@ mod target {
                 managed.title_after[slot] = now.saturating_add(TITLE_INTERVAL_NS);
                 let Point(width, height) = managed.layout.extent(slot);
                 let new = !managed.layout.has_window(slot);
-                managed.layout.open(slot);
+                managed.open_window(slot);
                 // A new trusted dialog takes the focus (ADR-0037).
                 if new && managed.trusted & (1 << slot) != 0 {
                     managed.layout.focus_window(slot);
@@ -3675,7 +3777,7 @@ mod target {
                 }
                 let managed = self.managed.as_mut().ok_or(Error::InvalidArgument)?;
                 let new = !managed.layout.has_window(slot);
-                managed.layout.open(slot);
+                managed.open_window(slot);
                 // The first frame of a keyboard launch takes the focus, and
                 // so does a new trusted dialog (ADR-0037).
                 let focus = (managed.launched == Some(slot)
@@ -3757,7 +3859,7 @@ mod target {
             }
             if let Some(managed) = self.managed.as_mut() {
                 let new = !managed.layout.has_window(slot);
-                managed.layout.open(slot);
+                managed.open_window(slot);
                 let Some(Point(x, y)) = managed.layout.origin(slot) else {
                     return Ok(None);
                 };

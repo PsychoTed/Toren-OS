@@ -9,6 +9,7 @@ pub const MAGIC: u32 = 0x31425354;
 pub const HEADER_SIZE: usize = 32;
 pub const MAX_STARTUP_SIZE: usize = 4096;
 const ENTRY: usize = 32;
+const MAX_CAPABILITIES: usize = 24;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InvalidStartup;
@@ -34,7 +35,7 @@ impl<'a> Startup<'a> {
             return Err(InvalidStartup);
         }
         let count = field(16)? as usize;
-        if count > 16 {
+        if count > MAX_CAPABILITIES {
             return Err(InvalidStartup);
         }
         let table_end = HEADER_SIZE + count * ENTRY;

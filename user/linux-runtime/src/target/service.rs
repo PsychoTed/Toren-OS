@@ -12,8 +12,9 @@ use super::link::{
     ACCESS, CHANGED, LAST, LOST, MAP, MAP_REQUEST, MORE, PIECE, REFUSED, REST, SIGNAL, STARTED,
     map_request, message, number, read,
 };
+use super::lock::Lock;
 use super::memory::Object;
-use super::{PID, USER, fail};
+use super::{PID, USER, fail, windows};
 use crate::files::Disk;
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -62,12 +63,26 @@ impl Place {
     }
 }
 
-struct Service {
-    group: Group<Disk<FileService>, Object>,
+/// For the threads of this process: this one, and the window server's (`windows.rs`).
+pub static SERVICE: Lock<Service> = Lock::empty();
+
+pub struct Service {
+    pub group: Group<Disk<FileService>, Object>,
     places: BTreeMap<u32, Place>,
     requests: Endpoint,
-    /// Raised for everything that this process waits for.
+    /// Raised for everything that the first thread waits for.
     events: Notification,
+    windows: WindowServer,
+}
+
+/// The thread that shows programs' windows.
+enum WindowServer {
+    /// There is no desktop.
+    None,
+    /// The way to ask the compositor for windows. No program has connected yet.
+    NotStarted(Endpoint),
+    /// What wakes it.
+    Runs(Notification),
 }
 
 /// What a request is answered with.
@@ -96,17 +111,29 @@ pub fn run(startup: &Startup<'_>, requests: Handle) -> ! {
         fail("the service cannot start");
     }
     let disk = Disk::new(FileService(Endpoint(files)), root);
-    let mut service = Service {
-        group: Group::new(disk, PID, USER),
+    let mut group = Group::new(disk, PID, USER);
+    let windows = startup.capability("windows").map(Endpoint);
+    let windows = match windows.filter(|_| group.serve_windows().is_ok()) {
+        Some(server) => WindowServer::NotStarted(server),
+        None => WindowServer::None,
+    };
+    let service = Service {
+        group,
         places: [(0, Place::new(Notification(wake), None, 0))].into(),
         requests,
         events,
+        windows,
     };
+    // SAFETY: there is no other thread yet.
+    if unsafe { SERVICE.fill(service) }.is_err() {
+        fail("the service cannot start");
+    }
     loop {
-        service.answer_all();
-        let Ok(bits) = service.events.wait(Deadline::Never) else {
+        answer_all(requests);
+        let Ok(bits) = events.wait(Deadline::Never) else {
             fail("the service cannot wait");
         };
+        let mut service = SERVICE.take();
         if bits & KEYS != 0 {
             for place in service.places.values() {
                 let _ = place.wake.signal(CHANGED);
@@ -118,50 +145,52 @@ pub fn run(startup: &Startup<'_>, requests: Handle) -> ! {
     }
 }
 
-impl Service {
-    fn answer_all(&mut self) {
-        loop {
-            let mut buf = [0; MAX_MESSAGE];
-            let Ok(mut request) = Message::new(&mut buf) else {
-                return;
-            };
-            let Ok(mut token) = self.requests.recv(&mut request, Deadline::Now) else {
-                return;
-            };
-            let mut cap = None;
-            for handle in request.caps() {
-                cap = Some(OwnedHandle::from_received(handle));
-            }
-            let process = token.badge().ok().and_then(|b| b.checked_sub(1));
-            let process = process.and_then(|p| u32::try_from(p).ok());
-            let mut reply = [0; PIECE];
-            let answer = process
-                .and_then(|process| self.answer(process, request.bytes(), cap, &mut reply))
-                .unwrap_or_else(|| {
-                    if let Some(process) = process {
-                        let op = read(request.bytes()).map(|(op, _)| op);
-                        let _ = debug_write(&format!(
-                            "linux: the service refused request {op:?} of program process {process}\n"
-                        ));
-                        self.refuse(process);
-                    }
-                    Answer {
-                        op: REFUSED,
-                        len: 0,
-                        caps: [None, None],
-                    }
-                });
-            let mut buf = [0; MAX_MESSAGE];
-            if let Ok(mut message) = message(&mut buf, answer.op, &[&reply[..answer.len]]) {
-                for cap in answer.caps.iter().flatten() {
-                    let _ = message.push_cap(cap.handle());
-                }
-                let _ = token.reply(message);
-            }
-            self.wake_others();
+/// Answer the requests that wait.
+fn answer_all(requests: Endpoint) {
+    loop {
+        let mut buf = [0; MAX_MESSAGE];
+        let Ok(mut request) = Message::new(&mut buf) else {
+            return;
+        };
+        let Ok(mut token) = requests.recv(&mut request, Deadline::Now) else {
+            return;
+        };
+        let mut cap = None;
+        for handle in request.caps() {
+            cap = Some(OwnedHandle::from_received(handle));
         }
+        let process = token.badge().ok().and_then(|b| b.checked_sub(1));
+        let process = process.and_then(|p| u32::try_from(p).ok());
+        let mut reply = [0; PIECE];
+        let mut service = SERVICE.take();
+        let answer = process
+            .and_then(|process| service.answer(process, request.bytes(), cap, &mut reply))
+            .unwrap_or_else(|| {
+                if let Some(process) = process {
+                    let op = read(request.bytes()).map(|(op, _)| op);
+                    let _ = debug_write(&format!(
+                        "linux: the service refused request {op:?} of program process {process}\n"
+                    ));
+                    service.refuse(process);
+                }
+                Answer {
+                    op: REFUSED,
+                    len: 0,
+                    caps: [None, None],
+                }
+            });
+        let mut buf = [0; MAX_MESSAGE];
+        if let Ok(mut message) = message(&mut buf, answer.op, &[&reply[..answer.len]]) {
+            for cap in answer.caps.iter().flatten() {
+                let _ = message.push_cap(cap.handle());
+            }
+            let _ = token.reply(message);
+        }
+        service.wake_others();
     }
+}
 
+impl Service {
     /// `None` for something that no runtime does.
     fn answer(
         &mut self,
@@ -290,7 +319,11 @@ impl Service {
         }
     }
 
-    fn wake_others(&mut self) {
+    /// After every change of what the programs share.
+    pub fn wake_others(&mut self) {
+        if self.group.windows_have_news() {
+            self.wake_windows();
+        }
         for (processes, bits) in [
             (self.group.signalled(), SIGNAL | CHANGED),
             (self.group.woken(), CHANGED),
@@ -298,6 +331,23 @@ impl Service {
             for place in processes.iter().filter_map(|p| self.places.get(p)) {
                 let _ = place.wake.signal(bits);
             }
+        }
+    }
+}
+
+impl Service {
+    fn wake_windows(&mut self) {
+        if let WindowServer::NotStarted(server) = self.windows {
+            match windows::start(server) {
+                Ok(events) => self.windows = WindowServer::Runs(events),
+                // The program waits. The next change tries again.
+                Err(e) => {
+                    let _ = debug_write(&format!("linux: no window server ({e:?})\n"));
+                }
+            }
+        }
+        if let WindowServer::Runs(events) = self.windows {
+            let _ = events.signal(windows::PROGRAMS);
         }
     }
 }

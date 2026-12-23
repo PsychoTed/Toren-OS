@@ -501,6 +501,8 @@ mod target {
         new_code: Option<Handle>,
         /// Only for `linux`, to pass on (ADR-0050).
         copier: Option<Handle>,
+        /// To ask the desktop for windows of Linux programs, in a terminal window (ADR-0055).
+        windows: Option<Handle>,
         tfs: Option<Handle>,
         power: Option<Handle>,
         system_info: Option<Handle>,
@@ -639,6 +641,7 @@ mod target {
                 spawner: startup.capability("spawner"),
                 new_code: startup.capability("new-code"),
                 copier: startup.capability("copier"),
+                windows: startup.capability("windows"),
                 tfs: startup.capability("tfs"),
                 power: startup.capability("power"),
                 system_info: startup.capability("system-info"),

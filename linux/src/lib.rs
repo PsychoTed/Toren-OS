@@ -49,7 +49,7 @@ pub use host::{
     Address, Bases, Children, Clock, Connect, Connection, Counter, CounterState, End, Entry,
     ExtendedState, Files, Host, HostError, Kind, Listener, ListenerState, Lock, LockOwner,
     Metadata, Node, OpenFile, OpenState, Passed, Peer, Pipe, PipeState, Pipes, Processes,
-    Protection, Received, Source, Status, Stream, Target,
+    Protection, Received, Source, Status, Stream, Target, WINDOW_SERVER,
 };
 pub use memory::{AddressSpace, Mapping, Range, SharedFile};
 pub use process::{Config, LoadError, Outcome, Process, Program, Registers, Start};

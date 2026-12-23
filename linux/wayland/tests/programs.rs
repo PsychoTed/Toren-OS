@@ -21,6 +21,19 @@ fn save(name: &str, shown: &Shown) {
     }
 }
 
+/// Without any library: it reads and writes the messages itself, so it can be on Toren's test images too
+/// (`tests/linux_window.py`).
+fn own_program() -> String {
+    let program = std::env::temp_dir().join(format!("toren-window-{}", std::process::id()));
+    let source = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/programs/window.rs");
+    let done = std::process::Command::new("rustc")
+        .args(["--edition=2024", "-O", source, "-o"])
+        .arg(&program)
+        .status();
+    assert!(done.unwrap().success(), "the program did not compile");
+    program.to_str().unwrap().into()
+}
+
 /// How many different colours there are.
 fn colours(shown: &Shown) -> usize {
     let mut pixels = shown.pixels.clone();
@@ -61,6 +74,30 @@ fn a_still_picture() {
     assert_eq!((shown.width, shown.height), (200, 200));
     assert!(!shown.opaque && colours(&shown) > 10);
     running.client.ask_to_close(window);
+    assert!(!running.run(|_| false));
+    assert!(running.status().success());
+}
+
+/// Two windows, which change in the middle once they were seen. One is closed, and then the other.
+#[test]
+fn our_own() {
+    let program = own_program();
+    let mut running = start(&program, &["2"]);
+    std::fs::remove_file(&program).unwrap();
+    let whole = |w: &host::Windows| w.open.iter().filter(|(_, s)| s.pictures == 2).count();
+    assert!(running.run(|w| whole(w) == 2));
+    for (_, shown) in &running.windows.open {
+        assert_eq!((shown.width, shown.height), (320, 200));
+        assert_eq!(shown.title, "four fields");
+        assert_eq!(colours(shown), 5);
+        assert_eq!(shown.pixels[100 * 320 + 160], 0xffe0_10d0);
+    }
+    for left in [1, 0] {
+        let window = running.windows.open[0].0;
+        running.client.ask_to_close(window);
+        running.run(|w| w.open.len() == left);
+        assert_eq!(running.windows.open.len(), left);
+    }
     assert!(!running.run(|_| false));
     assert!(running.status().success());
 }

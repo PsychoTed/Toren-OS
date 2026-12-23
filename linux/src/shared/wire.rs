@@ -227,7 +227,7 @@ variants! {
     Kind { 0 File 1 Folder 2 Link 3 Socket }
     LockOwner { 0 Program 1 Open(0: open) 2 Whole(0: open) }
     End { 0 Read 1 Write }
-    Address { 0 File(0: node) 1 Name(0: name) }
+    Address { 0 File(0: node) 1 Name(0: name) 2 WindowServer }
     Connect { 0 Done(0: connection) 1 Full(0: listener, 1: changes) }
     Target { 0 Process(0: pid) 1 Group(0: group) 2 Others }
     Children { 0 Any 1 Process(0: pid) 2 Group(0: group) }

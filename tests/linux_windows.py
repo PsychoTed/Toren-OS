@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""Start graphical Linux programs in the terminal window of Toren's desktop, and look at the screen.
+
+    linux_windows.py <QEMU monitor socket> <serial log>
+
+The programs are on the Toren partition: `linux-window` of linux/tests/programs, whose colours are known, and
+`weston-simple-shm`, a real one with the usual library for windows. Checked are the pictures, that a part of one can
+change, more windows than there is room for, the buttons to close and to maximize, and that the windows go with their
+program. Exit status 0 if all of it was seen; QEMU is stopped at the end in either case.
+"""
+import re
+import socket
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+KEYS = {" ": "spc", "-": "minus", "/": "slash"}
+# The colours of linux/tests/programs/window.rs, and how large its windows and the field in the middle are.
+RED, GREEN, BLUE, YELLOW = [bytes.fromhex(c) for c in ("d03010", "10c040", "2040e0", "e0c020")]
+MIDDLE = bytes.fromhex("e010d0")
+WIDTH, HEIGHT = 320, 200
+FIELD = WIDTH * HEIGHT // 4
+# The window of `weston-simple-shm` has a white border.
+WHITE = b"\xff\xff\xff"
+SIDE, BORDER = 250, 20
+# The middle of a title bar's buttons, from the right edge and the top of what is below it.
+CLOSE, MAXIMIZE, BAR = 8, 24, 12
+# The compositor shows what was sent to it well within this many seconds.
+PATIENCE = 60
+# A place in the terminal window that no other window covers.
+TERMINAL = (300, 400)
+
+
+class Screen:
+    """A picture of the screen."""
+
+    def __init__(self, path):
+        data = path.read_bytes()
+        header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", data)
+        self.width, self.height = int(header[1]), int(header[2])
+        self.pixels = data[header.end():]
+        if len(self.pixels) != self.width * self.height * 3:
+            raise ValueError("the picture is not complete")
+
+    def count(self, colour):
+        """Whole pixels: the bytes of two others can look like one."""
+        found, at = 0, self.pixels.find(colour)
+        while at >= 0:
+            found += at % 3 == 0
+            at = self.pixels.find(colour, at + (3 if at % 3 == 0 else 1))
+        return found
+
+    def rows(self, colour, length):
+        """The rows that have so many pixels of the colour side by side: the place of the first pixel in each."""
+        row = self.width * 3
+        for y in range(self.height):
+            x = self.pixels.find(colour * length, y * row, (y + 1) * row)
+            if x >= 0:
+                yield x % row // 3, y
+
+
+class Toren:
+    def __init__(self, monitor, log, folder):
+        self.monitor, self.log, self.picture = monitor, log, Path(folder) / "screen.ppm"
+        self.pointer = (0, 0)
+
+    def send(self, command):
+        self.monitor.sendall(command.encode() + b"\n")
+        time.sleep(0.05)
+
+    def key(self, key):
+        self.send(f"sendkey {key} 40")
+        time.sleep(0.05)
+
+    def type_line(self, line):
+        for character in line:
+            self.key(KEYS.get(character, character))
+        self.key("ret")
+
+    def wait_for(self, words, seconds=PATIENCE):
+        deadline = time.monotonic() + seconds
+        while not self.log.exists() or words not in self.log.read_bytes():
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"no {words}")
+            time.sleep(0.1)
+
+    def look(self):
+        self.picture.unlink(missing_ok=True)
+        self.send(f"screendump {self.picture}")
+        for _ in range(50):
+            try:
+                return Screen(self.picture)
+            except (OSError, ValueError, TypeError):
+                time.sleep(0.05)
+        raise TimeoutError("no picture of the screen")
+
+    def wait_until(self, what, check):
+        """Look until `check` returns something, and return that."""
+        deadline = time.monotonic() + PATIENCE
+        while True:
+            screen = self.look()
+            if seen := check(screen):
+                print(what, flush=True)
+                return seen
+            if time.monotonic() > deadline:
+                colours = {c.hex(): screen.count(c) for c in (RED, GREEN, BLUE, YELLOW, MIDDLE, WHITE)}
+                raise TimeoutError(f"not seen: {what}; the colours are {colours}")
+            time.sleep(0.2)
+
+    def click(self, x, y):
+        """In small steps: a mouse does not lose them."""
+        while self.pointer != (x, y):
+            dx, dy = (max(-50, min(50, to - at)) for to, at in zip((x, y), self.pointer))
+            self.send(f"mouse_move {dx} {dy}")
+            self.pointer = (self.pointer[0] + dx, self.pointer[1] + dy)
+            time.sleep(0.1)
+        for buttons in (1, 0):
+            self.send(f"mouse_button {buttons}")
+            time.sleep(0.2)
+
+
+def windows(screen):
+    """How many windows of `linux-window` there are, and where the picture of the highest one begins.
+
+    Each is a little to the right of the one before and below it, so all of them show some red on the left."""
+    left = {x for x, _ in screen.rows(RED, 8)}
+    highest = next(screen.rows(RED, WIDTH // 2), None)
+    # Its middle was drawn too.
+    return len(left), highest, screen.count(MIDDLE) == FIELD
+
+
+def test(toren):
+    toren.wait_for(b"toren:/>")
+    toren.type_line("session --desktop gui-control-server")
+    toren.wait_for(b"gui-control-server: powerbox connected")
+    # The menu opens on the terminal.
+    toren.key("meta_l")
+    time.sleep(2)
+    toren.key("ret")
+    toren.wait_for(b"gui-terminal: ready")
+
+    toren.type_line("linux /linux/bin/linux-window")
+    whole = [FIELD * 3 // 4] * 4 + [FIELD]
+    toren.wait_until(
+        "One window: four fields, and then another colour in the middle",
+        lambda s: [s.count(c) for c in (RED, GREEN, BLUE, YELLOW, MIDDLE)] == whole)
+    # What is typed still goes to the terminal, and the program ends.
+    toren.key("ret")
+    toren.wait_until("The window went with its program", lambda s: s.count(RED) + s.count(MIDDLE) == 0)
+
+    # There is room for four. The program closes the fifth when it is asked to.
+    toren.type_line("linux /linux/bin/linux-window 5")
+
+    def seen(count):
+        def check(screen):
+            now, highest, drawn = windows(screen)
+            return highest if now == count and highest and drawn else None
+        return check
+
+    left, top = toren.wait_until("Four windows", seen(4))
+    toren.click(left + WIDTH - CLOSE, top - BAR)
+    toren.wait_until("The highest one was closed with its button", seen(3))
+    toren.click(*TERMINAL)
+    toren.key("ctrl-c")
+    toren.wait_until("Ctrl+C ended the program and closed the others", lambda s: s.count(RED) + s.count(MIDDLE) == 0)
+
+    toren.type_line("linux /linux/bin/weston-simple-shm")
+    left, top = toren.wait_until("weston-simple-shm in its window", lambda s: next(s.rows(WHITE, SIDE), None))
+    before = toren.look().pixels
+    toren.wait_until("It moves", lambda s: s.pixels != before)
+    toren.click(left + SIDE - MAXIMIZE, top - BAR)
+    wide = toren.look().width * 3 // 4
+    toren.wait_until("It draws in the size of the screen", lambda s: next(s.rows(WHITE, wide), None))
+
+
+def main():
+    with socket.socket(socket.AF_UNIX) as monitor, tempfile.TemporaryDirectory() as folder:
+        monitor.connect(sys.argv[1])
+        toren = Toren(monitor, Path(sys.argv[2]), folder)
+        try:
+            test(toren)
+        except TimeoutError as error:
+            print(error)
+            return 1
+        finally:
+            toren.send("quit")
+            # QEMU reads its commands until the connection ends.
+            time.sleep(1)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

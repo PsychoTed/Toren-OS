@@ -166,6 +166,9 @@ pub struct Placement {
     permissions: [bool; SLOTS],
 }
 
+/// Between a window and one that opens beside it.
+const BESIDE: u32 = 16;
+
 impl Placement {
     #[cfg(test)]
     pub fn new(width: u32, height: u32, count: usize) -> Option<Self> {
@@ -543,6 +546,41 @@ impl Placement {
             if self.modal[slot].is_some() {
                 self.raise(slot);
             }
+        }
+    }
+
+    /// Open the window of a Linux program (ADR-0055), beside the focused window as far as there is room. It is above
+    /// the others, so that whoever started it sees it, but the keys stay where they are, and the system's dialogs and
+    /// a full screen stay above it. `number` is how many are open already.
+    pub fn open_unfocused(&mut self, slot: usize, number: u32) {
+        if self.windows[slot].is_some() {
+            return;
+        }
+        self.open(slot);
+        let beside = self.focus.and_then(|focus| {
+            let Point(x, y) = self.origin(focus)?;
+            Some(Point(x + self.extent(focus).0 + BESIDE, y))
+        });
+        if let Some(Point(x, y)) = beside {
+            let step = number * 24;
+            let origin = self.clamp(slot, Point(x + step, y + step));
+            if let Some(window) = &mut self.windows[slot] {
+                window.origin = origin;
+            }
+        }
+        let stays_above = |&id: &usize| {
+            self.windows[id].is_some_and(|window| {
+                !window.minimized && (self.dialogs[id] || window.state == WindowState::Fullscreen)
+            })
+        };
+        let from = self.order.iter().position(|&id| id == slot).unwrap_or(0);
+        let to = self
+            .order
+            .iter()
+            .position(stays_above)
+            .unwrap_or(self.order.len());
+        if from < to {
+            self.order[from..to].rotate_left(1);
         }
     }
 
@@ -1051,6 +1089,35 @@ impl Placement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_linux_window_opens_beside_and_above_without_the_focus() {
+        let mut desktop = Placement::new(1280, 800, 3).unwrap();
+        desktop.open(0);
+        desktop.focus_window(0);
+        let Point(x, y) = desktop.origin(0).unwrap();
+        let Point(width, _) = desktop.extent(0);
+        desktop.open_unfocused(7, 0);
+        assert_eq!(desktop.origin(7), Some(Point(x + width + BESIDE, y)));
+        assert_eq!(desktop.focus(), Some(0));
+        assert_eq!(desktop.order()[SLOTS - 1], 7);
+        desktop.open_unfocused(6, 1);
+        assert_eq!(
+            desktop.origin(6),
+            Some(Point(x + width + BESIDE + 24, y + 24))
+        );
+        assert_eq!(desktop.order()[SLOTS - 2..], [7, 6]);
+        // A second time changes nothing.
+        desktop.focus_window(0);
+        desktop.open_unfocused(7, 0);
+        assert_eq!(desktop.order()[SLOTS - 1], 0);
+
+        desktop.set_modal(1, Some(0));
+        desktop.open(1);
+        desktop.open_unfocused(5, 2);
+        assert_eq!(desktop.focus(), Some(1));
+        assert_eq!(desktop.order()[SLOTS - 3..], [0, 5, 1]);
+    }
 
     #[test]
     fn a_modal_dialog_opens_over_its_parent_and_keeps_the_focus() {

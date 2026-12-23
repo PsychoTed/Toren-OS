@@ -5,7 +5,7 @@
 //! manifest asks for (ADR-0036); the kernel never reads the manifest.
 
 use super::{Grant, Module, SESSION_GUI_CAP, StartError, launch_display, start_module};
-use crate::cap::{Endpoint, Object, Table, rights};
+use crate::cap::{Endpoint, Object, Table, flags, rights};
 use crate::ipc::{self, Deadline, Pending, Received};
 use crate::process::{Process, SpawnError};
 use crate::programs::session_worker::Worker;
@@ -115,6 +115,42 @@ impl Admission {
     }
 }
 
+/// The way to ask a managed compositor for a window (ADR-0055): the compositor receives, and the shell of
+/// a terminal window can send. It ends with the compositor.
+struct Windows {
+    /// Holds `send`, which the shells' capabilities are derived from.
+    table: Table,
+    send: u32,
+    object: Object,
+}
+
+/// The name of both ends.
+pub(crate) const WINDOWS_CAP: &str = "windows";
+
+impl Windows {
+    fn create() -> Option<Self> {
+        let object = Object::Endpoint(Endpoint::create()?);
+        let table = Table::with_owner(0).ok()?;
+        let send = table.insert_root(object.clone(), rights::SEND, flags::TRANSFERABLE).ok()?;
+        Some(Self { table, send, object })
+    }
+
+    fn compositor_grant(&self) -> Grant<'static> {
+        Grant { name: WINDOWS_CAP, object: self.object.clone(), rights: rights::RECEIVE, under: None, flags: 0 }
+    }
+
+    /// The shell hands it on to the service of a `linux` command.
+    fn shell_grant(&self) -> Grant<'_> {
+        Grant {
+            name: WINDOWS_CAP,
+            object: self.object.clone(),
+            rights: rights::SEND,
+            under: Some((&self.table, self.send)),
+            flags: flags::TRANSFERABLE,
+        }
+    }
+}
+
 fn endpoint(table: &Table) -> Result<(Object, u32), StartError> {
     let object = Object::Endpoint(Endpoint::create().ok_or(StartError::NoMemory)?);
     let receiver = table
@@ -127,7 +163,9 @@ pub(super) fn start(module: &'static Module) -> Result<Arc<Process>, StartError>
     let table = Table::with_owner(0).map_err(|_| StartError::NoMemory)?;
     let (object, receiver) = endpoint(&table)?;
     let claim = display::claim_session().map_err(StartError::Display)?;
-    let compositor = launch_compositor(module, claim, object)?;
+    // Without memory for it the desktop runs, and Linux programs get no windows.
+    let windows = Windows::create();
+    let compositor = launch_compositor(module, claim, object, windows.as_ref())?;
     let importer = theme_import::start();
     log_worker::apply_saved_choice();
     let started = arch::monotonic_ns();
@@ -136,9 +174,9 @@ pub(super) fn start(module: &'static Module) -> Result<Arc<Process>, StartError>
         let mut admission = Admission::default();
         let mut budget = RestartBudget::default();
         let (mut current, mut receiver, mut started) = (original, receiver, started);
-        let mut importer = importer;
+        let (mut importer, mut windows) = (importer, windows);
         loop {
-            serve(&table, receiver, &mut admission, importer.as_ref(), &|| {
+            serve(&table, receiver, &mut admission, importer.as_ref(), windows.as_ref(), &|| {
                 current.status().is_some()
             });
             current.wait_for_exit();
@@ -156,7 +194,8 @@ pub(super) fn start(module: &'static Module) -> Result<Arc<Process>, StartError>
                 display::abandon();
                 break;
             };
-            match launch_compositor(module, claim, object) {
+            windows = Windows::create();
+            match launch_compositor(module, claim, object, windows.as_ref()) {
                 Ok(replacement) => {
                     started = arch::monotonic_ns();
                     current = replacement;
@@ -180,6 +219,7 @@ fn launch_compositor(
     module: &'static Module,
     claim: display::Claimed,
     object: Object,
+    windows: Option<&Windows>,
 ) -> Result<Arc<Process>, StartError> {
     // The desktop alone may power off or restart (its Apps menu and SAK
     // view): SEND only, so it can never hand the right to an app.
@@ -192,12 +232,13 @@ fn launch_compositor(
     // and `settings-desktop`, the only way to write the desktop layout. The
     // managed compositor alone gets the latter, again at every restart.
     let mut grants = alloc::vec::Vec::new();
-    if grants.try_reserve_exact(5).is_err() {
+    if grants.try_reserve_exact(6).is_err() {
         display::abandon();
         return Err(StartError::NoMemory);
     }
     grants.push(launcher_grant(object));
     grants.push(power);
+    grants.extend(windows.map(Windows::compositor_grant));
     grants.extend(crate::settings::client_grant());
     grants.extend(crate::settings::client_grant().and(crate::settings::desktop_grant()));
     // The file dialog service (ADR-0037), when the ISO has it and the file
@@ -269,6 +310,7 @@ fn serve(
     receiver: u32,
     admission: &mut Admission,
     importer: Option<&Worker>,
+    windows: Option<&Windows>,
     stopping: &dyn Fn() -> bool,
 ) {
     let pending = Pending::new();
@@ -278,7 +320,7 @@ fn serve(
             ipc::abort(&pending, request.token);
             break;
         }
-        if let Err(error) = launch(table, &pending, admission, importer, &request) {
+        if let Err(error) = launch(table, &pending, admission, importer, windows, &request) {
             ipc::reject(&pending, request.token, error);
             sched::yield_now();
         }
@@ -291,6 +333,7 @@ fn launch(
     pending: &Pending,
     admission: &mut Admission,
     importer: Option<&Worker>,
+    windows: Option<&Windows>,
     request: &Received,
 ) -> Result<(), u64> {
     if request.count != 0 {
@@ -318,7 +361,7 @@ fn launch(
     let record = crate::programs::spawn::kernel_record().ok_or(syscall::NO_MEMORY);
     let started = record.and_then(|record| {
         let app = if app == TERMINAL {
-            start_terminal(module, arch::keymap().code(), &[gui], Some(&record))
+            start_terminal(module, arch::keymap().code(), &[gui], windows.map(Windows::shell_grant), Some(&record))
         } else {
             start_app(module, grants, &[gui], importer, Some(&record))
         }
@@ -351,12 +394,12 @@ fn launch(
 
 /// Start the terminal window with a shell on its own pseudo-console: the
 /// window gets `console-host` (not transferable), the shell the same
-/// capabilities as the screen's shell (`user_shell::start_on_pty`). If
+/// capabilities as the screen's shell and `windows` (`user_shell::start_on_pty`). If
 /// the window cannot start, dropping the host kills the shell.
 pub(super) fn start_terminal(
-    module: &'static Module, args: &str, gui: &[Grant], record: Option<&ChildRecordRef>,
+    module: &'static Module, args: &str, gui: &[Grant], windows: Option<Grant>, record: Option<&ChildRecordRef>,
 ) -> Result<Arc<Process>, StartError> {
-    let (host, _shell) = crate::user_shell::start_on_pty().map_err(|e| match e {
+    let (host, _shell) = crate::user_shell::start_on_pty(windows).map_err(|e| match e {
         crate::user_shell::Error::Start(e) => e,
         crate::user_shell::Error::NotInstalled => StartError::Spawn(SpawnError::NotSupported),
         crate::user_shell::Error::NoMemory => StartError::NoMemory,
@@ -696,7 +739,7 @@ pub(crate) fn test() -> bool {
         .ok()?;
 
         let mut admission = Admission::default();
-        serve(&table, receiver, &mut admission, None, &|| {
+        serve(&table, receiver, &mut admission, None, None, &|| {
             stopping.load(Ordering::Acquire)
         });
         let dead = matches!(

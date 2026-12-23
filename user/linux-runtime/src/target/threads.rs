@@ -12,13 +12,13 @@
 use super::enter::{self, Area};
 use super::host::Start;
 use super::link::CHANGED;
+use super::lock::{self, Lock, new_notification};
 use super::{Runtime, STACK, STACK_SIZE, fail, heap};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use libtoren::{CopyStart, Deadline, Error, Handle, Notification, window};
+use libtoren::{CopyStart, Deadline, Error, Notification, window};
 use linux_image::PAGE;
 use toren_linux::{Bases, Exception, HostError, Outcome, Registers, Status};
 
@@ -102,14 +102,6 @@ const NOBODY: Known = Known {
     sleeps: false,
 };
 
-/// One that stays as long as the process.
-fn new_notification() -> Result<Notification, Error> {
-    let new = Notification::create()?;
-    let notification = Notification(new.handle());
-    core::mem::forget(new);
-    Ok(notification)
-}
-
 pub struct Threads {
     known: [Known; THREADS],
     /// The thread that sleeps on the process's notification (`Shared::wake`) instead of its own. One does as
@@ -138,8 +130,7 @@ impl Threads {
 
     /// In a copy of the process, where only the current thread went along, and no capabilities.
     pub fn become_copy(&mut self) -> Result<(), Error> {
-        LOCK.waiters
-            .store(new_notification()?.0.raw(), Ordering::Relaxed);
+        LOCK.renew()?;
         self.listener = None;
         for (i, known) in self.known.iter_mut().enumerate() {
             let Known { has_stack, .. } = *known;
@@ -309,92 +300,19 @@ unsafe fn prepare(area: *mut Area, place: usize, registers: Registers, bases: Ba
 }
 
 /// The library's state, for one thread at a time.
-struct Lock {
-    /// 0: free, 1: taken, 2: taken, and somebody may wait for it.
-    busy: AtomicU32,
-    /// The notification that they wait for.
-    waiters: AtomicU32,
-    runtime: UnsafeCell<Option<Runtime>>,
-}
-
-// SAFETY: `runtime` is only touched by the thread that has the lock.
-unsafe impl Sync for Lock {}
-
-static LOCK: Lock = Lock {
-    busy: AtomicU32::new(0),
-    waiters: AtomicU32::new(0),
-    runtime: UnsafeCell::new(None),
-};
-
-impl Lock {
-    fn waiters(&self) -> Option<Notification> {
-        let handle = Handle::from_raw(self.waiters.load(Ordering::Relaxed));
-        handle.ok().map(Notification)
-    }
-
-    fn take(&self) -> Guard {
-        let free = self
-            .busy
-            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed);
-        if free.is_err() {
-            // Whoever gives the lock back after this wakes one, which does the same for the next.
-            while self.busy.swap(2, Ordering::Acquire) != 0 {
-                if let Some(waiters) = self.waiters() {
-                    let _ = waiters.wait(Deadline::Never);
-                }
-            }
-        }
-        Guard
-    }
-}
-
-/// The lock is taken, and given back when this is dropped.
-struct Guard;
-
-impl Drop for Guard {
-    fn drop(&mut self) {
-        if LOCK.busy.swap(0, Ordering::Release) == 2
-            && let Some(waiters) = LOCK.waiters()
-        {
-            let _ = waiters.signal(1);
-        }
-    }
-}
-
-impl Deref for Guard {
-    type Target = Runtime;
-
-    fn deref(&self) -> &Runtime {
-        // SAFETY: this thread has the lock.
-        match unsafe { &*LOCK.runtime.get() } {
-            Some(runtime) => runtime,
-            None => fail("no program"),
-        }
-    }
-}
-
-impl DerefMut for Guard {
-    fn deref_mut(&mut self) -> &mut Runtime {
-        // SAFETY: this thread has the lock.
-        match unsafe { &mut *LOCK.runtime.get() } {
-            Some(runtime) => runtime,
-            None => fail("no program"),
-        }
-    }
-}
+static LOCK: Lock<Runtime> = Lock::empty();
+type Guard = lock::Guard<'static, Runtime>;
 
 /// Start the program in this process's first thread, which runs on the stack of the first place.
 pub fn run(runtime: Runtime, registers: Registers) -> Error {
-    let waiters = match new_notification() {
-        Ok(waiters) => waiters,
-        Err(e) => return e,
-    };
-    LOCK.waiters.store(waiters.0.raw(), Ordering::Relaxed);
+    // SAFETY: there is no other thread yet.
+    if let Err(e) = unsafe { LOCK.fill(runtime) } {
+        return e;
+    }
     PLACES[0].state.store(TAKEN, Ordering::Relaxed);
     let area = PLACES[0].area.get();
     // SAFETY: there is no other thread yet, and this one takes the first place.
     let Err(e) = unsafe {
-        *LOCK.runtime.get() = Some(runtime);
         prepare(area, 0, registers, Bases::default());
         enter::program(area)
     };
@@ -411,8 +329,8 @@ pub fn first_starts(number: u64) {
 /// In a copy of the process: go on for the thread in `place`, which had the lock and asked for the copy
 /// ([`super::host::Toren::copy`]). `registers` are the program's.
 pub fn go_on(place: usize, number: u64, registers: &mut Registers) {
-    // It is taken in the copy too.
-    let mut runtime = Guard;
+    // SAFETY: it is taken in the copy too, and the guard of it is on the stack that was left.
+    let mut runtime = unsafe { LOCK.taken() };
     let Runtime {
         host,
         process,

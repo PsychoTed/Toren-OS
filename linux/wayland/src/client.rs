@@ -248,6 +248,12 @@ impl<H: Host> Client<H> {
         }
     }
 
+    /// Whether the program waits for [`Client::drawn`]. It can also do that without a new picture.
+    pub fn wants_drawn(&self, window: Window) -> bool {
+        let surface = self.surfaces.get(&window);
+        surface.is_some_and(|surface| !surface.frames.is_empty())
+    }
+
     /// The window's last picture was on the screen, at `milliseconds` of any clock: a good time to draw the next.
     pub fn drawn(&mut self, window: Window, milliseconds: u32) {
         let mut frames = Vec::new();

@@ -974,6 +974,11 @@ the files it needs, and an ignored test in `user/tfs-server` writes them to the 
 kernel did ([fixed in QEMU](https://gitlab.com/qemu-project/qemu/-/commit/0bd385e7e3c33e987d7a8879918be6df7b111ac4)). Real processors do
 not. Without `-smap` Wine takes the same page fault over and over.
 
+The QEMU case `linux-windows` starts graphical Linux programs in the terminal window of the desktop and looks at the screen
+(`tests/linux_windows.py`): `linux/tests/programs/window.rs`, whose colours are known, and `weston-simple-shm` from the package
+`weston` (MIT), which is not in Toren. It checks the pictures, that a part of one can change, that a fifth window gets no room, the buttons to close and to maximize, and
+that the windows go with their program.
+
 The QEMU case `usb-log-save` types `log save` on a USB keyboard, the only keyboard there is (`tests/log_save.py`): with no
 stick, with the right one beside another, with two partitions named `TOREN-LOGS` on two sticks and on one, and with a slow
 stick that is pulled out during the write. After each the keyboard must work again. A SATA and an NVMe disk are there the

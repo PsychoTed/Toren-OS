@@ -51,7 +51,7 @@ const INPUT_AT: u64 = 0x14_0000_0000;
 const FILE_TIME: u64 = 10_000_000_000;
 /// How soon to look again whether the program has read, when no more fits.
 const FULL_TIME: u64 = 50_000_000;
-/// The longest arguments for the runtime, as long as a line can be and four numbers.
+/// The longest arguments for the runtime, as long as a line can be and five numbers.
 const ARGUMENTS: usize = LINE_MAX + 80;
 
 enum Failed {
@@ -486,8 +486,12 @@ impl Shell {
         let inside = name.strip_prefix(FOLDER);
         let name = inside.filter(|n| n.starts_with('/')).unwrap_or(name);
         let (base, at) = (plan.program_base, plan.program_at);
-        write!(line, "{base:x} {at:x} {len:x} {root:x} {name} {args}")
-            .map_err(|_| Error::InvalidArgument)?;
+        let desktop = u8::from(self.windows.is_some());
+        write!(
+            line,
+            "{base:x} {at:x} {len:x} {root:x} {desktop} {name} {args}"
+        )
+        .map_err(|_| Error::InvalidArgument)?;
         let line = core::str::from_utf8(&line.bytes[..line.len]).unwrap_or_default();
         // The program's copies of itself get them too.
         let shared = |name, handle, rights| SpawnGrant {
@@ -514,19 +518,29 @@ impl Shell {
         };
         write!(root_text, "{root:x}").map_err(|_| Error::InvalidArgument)?;
         let root = core::str::from_utf8(&root_text.bytes[..root_text.len]).unwrap_or_default();
+        let windows = SpawnGrant {
+            name: "windows",
+            handle: self.windows.unwrap_or(requests.handle()),
+            rights: rights::SEND,
+            flags: 0,
+        };
         let grants = [
             // It makes the ways to ask for the other programs.
             shared("requests", requests.handle(), rights::RECEIVE | ask),
             own("events", &keyboard.wake, hear),
             own("wake", &wake, rights::SEND),
             own("files", &folder, rights::SEND),
+            // The way to the desktop (ADR-0055), for the service alone, and only from a terminal window.
+            windows,
         ];
+        let without = usize::from(self.windows.is_none());
+        let grants = &grants[..grants.len() - without];
         let service_process = process_spawn(
             spawner,
             runtime.handle(),
             runtime_len,
             KILL_ON_CLOSE,
-            &grants,
+            grants,
             root,
         )?;
         let page = rights::READ | rights::WRITE | rights::MAP;
