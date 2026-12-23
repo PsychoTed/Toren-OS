@@ -9,7 +9,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
-use toren_wayland::{Client, Host, Layout, Picture, Rect, Screen, States, Window, Wish};
+use toren_wayland::{Client, Content, Host, Layout, Rect, Screen, States, Window, Wish};
 
 /// No program of these tests needs this long, also on a busy computer.
 const LIMIT: Duration = Duration::from_secs(60);
@@ -174,25 +174,49 @@ impl Host for Windows {
         self.get(window);
     }
 
-    fn show(&mut self, window: Window, picture: Picture<'_, Mapped>, changed: &[Rect]) {
+    fn show(&mut self, window: Window, content: &Content<'_, Mapped>, changed: &[Rect]) {
         let shown = self.get(window);
-        if (shown.width, shown.height) != (picture.width, picture.height) {
-            (shown.width, shown.height) = (picture.width, picture.height);
+        if (shown.width, shown.height) != (content.width, content.height) {
+            (shown.width, shown.height) = (content.width, content.height);
             shown.pixels = vec![0; (shown.width * shown.height) as usize];
         }
         shown.pictures += 1;
-        shown.opaque = picture.opaque;
+        shown.opaque = content.layers[0].picture.opaque;
         for part in changed {
             for y in part.y..part.y + part.height {
                 for x in part.x..part.x + part.width {
-                    let at = picture.offset + y * picture.stride + x * 4;
-                    let pixel = picture.memory.pixel(at as usize);
+                    let one = Rect {
+                        x,
+                        y,
+                        width: 1,
+                        height: 1,
+                    };
+                    let mut pixel = 0;
+                    for (i, layer) in content.layers.iter().enumerate() {
+                        if layer.covers(one, content.scale).is_none() {
+                            continue;
+                        }
+                        let (column, row) = layer.source(x, y, content.scale);
+                        let picture = &layer.picture;
+                        let at = picture.offset + row * picture.stride + column * 4;
+                        let top = picture.memory.pixel(at as usize);
+                        // The lowest one as it is, so that the tests see what the program drew.
+                        let is_all = i == 0 || picture.opaque;
+                        pixel = if is_all { top } else { over(top, pixel) };
+                    }
                     shown.pixels[(y * shown.width + x) as usize] = pixel;
                 }
             }
         }
         self.drawn.push(window);
     }
+}
+
+fn over(top: u32, bottom: u32) -> u32 {
+    let rest = 255 - (top >> 24);
+    let mix = |(top, bottom): (u8, u8)| (u32::from(top) + u32::from(bottom) * rest / 255) as u8;
+    let mut bytes = top.to_le_bytes().into_iter().zip(bottom.to_le_bytes());
+    u32::from_le_bytes([(); 4].map(|()| mix(bytes.next().unwrap())))
 }
 
 /// Data, and the open files that came with it. No data at the end of the connection.

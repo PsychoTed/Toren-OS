@@ -10,7 +10,7 @@
 use super::lock::new_notification;
 use super::ranges::Range;
 use super::service::{SERVICE, Service};
-use super::window::{Source, ToplevelWindow, Wanted};
+use super::window::{ToplevelWindow, Wanted};
 use super::{PAGE, STACK, STACK_SIZE, heap};
 use alloc::format;
 use alloc::string::String;
@@ -19,7 +19,7 @@ use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, clock_g
 use toren_gui_proto::windows::{MAX_ENCODED, Request, Screen};
 use toren_linux::Node;
 use toren_linux::shared::{FromProgram, WindowProgram};
-use toren_wayland::{Client, Host, Picture, Rect, States, Window, Wish};
+use toren_wayland::{Client, Content, Host, Rect, States, Window, Wish};
 
 /// In the notification that the thread waits for: a program did something.
 pub const PROGRAMS: u64 = 1;
@@ -306,7 +306,7 @@ impl Drop for File {
 }
 
 /// The start of a file, to read it here.
-struct Memory {
+pub struct Memory {
     range: Range,
     /// How much is mapped, in whole pages.
     len: u64,
@@ -314,6 +314,10 @@ struct Memory {
 }
 
 impl Memory {
+    pub fn start(&self) -> u64 {
+        self.range.start()
+    }
+
     fn grow(&mut self, len: u32) -> bool {
         let size = u64::from(len);
         let end = size.next_multiple_of(PAGE);
@@ -404,7 +408,7 @@ impl Host for Desk {
     // A program cannot ask for these yet: the user has the window's own buttons.
     fn wish(&mut self, _: Window, _: Wish) {}
 
-    fn show(&mut self, window: Window, picture: Picture<'_, Memory>, changed: &[Rect]) {
+    fn show(&mut self, window: Window, content: &Content<'_, Memory>, changed: &[Rect]) {
         let (server, events) = (self.server, self.events);
         let Some(open) = self.get(window) else {
             return;
@@ -413,8 +417,8 @@ impl Host for Desk {
             if open.was_refused {
                 return;
             }
-            let units = |pixels: u32| pixels.div_ceil(picture.scale.max(1));
-            open.wanted.size = (units(picture.width), units(picture.height));
+            let units = |pixels: u32| pixels.div_ceil(content.scale.max(1));
+            open.wanted.size = (units(content.width), units(content.height));
             match ToplevelWindow::open(server, open.wanted, &open.title, events, DESKTOP) {
                 Ok(Some(window)) => open.window = Some(window),
                 refused => {
@@ -428,14 +432,7 @@ impl Host for Desk {
             }
         }
         if let Some(window) = &mut open.window {
-            let from = Source {
-                address: picture.memory.range.start() + u64::from(picture.offset),
-                stride: picture.stride,
-                width: picture.width,
-                height: picture.height,
-                scale: picture.scale,
-            };
-            window.paint(&from, changed);
+            window.paint(content, changed);
         }
     }
 }
