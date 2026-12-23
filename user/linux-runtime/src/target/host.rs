@@ -2,24 +2,27 @@
 //! What the library needs from the system, with Toren's system calls.
 
 use super::heap::{MAP_ON_DEMAND, MAP_WRITE};
+use super::link::{Link, Shared};
 use super::threads::Threads;
-use crate::files::{Disk, Service};
+use super::{PAGE, SHARED};
+use crate::files::Service;
 use crate::pages::{Pages, State};
-use crate::protocol;
+use crate::protocol::{self, SHARED_PAGES, TREE_READ_SHARED};
 use crate::text::{Output, for_console};
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ops::Range;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE};
 use libtoren::{
-    Deadline, Endpoint, Error, Handle, Message, clock_get, console_size, console_write,
-    debug_write, file_time_ns,
+    Deadline, Endpoint, Error, Handle, KILL_ON_CLOSE, Message, OwnedHandle, SpawnGrant, clock_get,
+    console_size, console_write, debug_write, file_time_ns, flags, process_clone, rights, window,
 };
 use linux_image::input::{Input, Mode};
-use toren_linux::ram::PipeTable;
+use toren_linux::shared::Member;
 use toren_linux::{
-    Bases, Children, Clock, ExtendedState, Host, HostError, Info, Processes, Protection, Registers,
-    Source, Status, Stream, Target, Terminal,
+    Bases, Clock, ExtendedState, Host, HostError, Node, Protection, Registers, Source, Spawn,
+    Stream, Terminal,
 };
 
 /// The most that the kernel maps in one call.
@@ -27,24 +30,54 @@ const MAX_MAP: u64 = 16 << 20;
 /// What a process can have (docs/MEMORY.md).
 const MEMORY: u64 = 64 << 20;
 
+/// What every program of the group has, by handles that only mean something in its own process.
+#[derive(Clone, Copy)]
+pub struct Capabilities {
+    /// The folder that is the program's `/`.
+    pub files: Handle,
+    /// The right to turn pages into code (`new-code`, ADR-0047).
+    pub new_code: Handle,
+    /// The right to make copies of this process (`copier`, ADR-0050).
+    pub copier: Handle,
+    /// The page for what the user types.
+    pub input: Handle,
+    /// The program's terminal. Without one it writes as other programs do.
+    pub console: Option<Handle>,
+}
+
+/// How a copy of this process goes on.
+pub enum Start {
+    /// As the program's child, which has this number.
+    Child(u32),
+    /// With another program, for the child that borrowed this process and has this number.
+    Program(u32, Box<Spawn>),
+}
+
+impl Start {
+    pub fn pid(&self) -> u32 {
+        match self {
+            Start::Child(pid) | Start::Program(pid, _) => *pid,
+        }
+    }
+}
+
+/// The handles of a copy: for the service, its notification, and the [`Capabilities`].
+static HANDLES: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
+
 pub struct Toren {
     pages: Pages,
     /// The program's code, which the kernel mapped when it created the process.
     code: Vec<Range<u64>>,
-    /// The right to turn pages into code (`new-code`, ADR-0047).
-    new_code: Handle,
-    files: Disk<FileService>,
-    pipes: PipeTable,
-    alone: Alone,
+    /// What is not this program's own.
+    pub shared: Shared,
+    /// Where a copy of this process begins ([`Toren::copy`]).
+    pub start: Option<Start>,
+    /// The other capabilities that a copy gets.
+    capabilities: Capabilities,
     output: [Output; 2],
     /// What the user types.
     input: &'static Input,
-    /// The program's terminal. Without one it writes as other programs do.
-    console: Option<Handle>,
-    terminal: Terminal,
     pub threads: Threads,
-    /// The library has asked whether there is input.
-    pub asked_for_input: bool,
     /// When the library wants to look again ([`Host::interrupt_at`]), and whether that has changed
     /// since the threads that sleep were told.
     pub deadline: u64,
@@ -76,6 +109,49 @@ impl Service for FileService {
         message[..reply.payload.len()].copy_from_slice(reply.payload);
         Ok((reply.op, reply.payload.len()))
     }
+
+    fn read_shared(&mut self, file: Node, offset: u64, buf: &mut [u8]) -> Option<usize> {
+        const REQUEST: usize = 20;
+        let mut bytes = [0; HEADER_SIZE + REQUEST];
+        let size = protocol::encode(&mut bytes, TREE_READ_SHARED, REQUEST).ok()?;
+        let payload = &mut bytes[HEADER_SIZE..size];
+        payload[..8].copy_from_slice(&file.to_le_bytes());
+        payload[8..16].copy_from_slice(&offset.to_le_bytes());
+        payload[16..].copy_from_slice(&u32::try_from(buf.len()).ok()?.to_le_bytes());
+        let mut message = Message::new(&mut bytes).ok()?;
+        message.set_len(size).ok()?;
+        self.0.call(&mut message, Deadline::Never).ok()?;
+        let memory = message.caps().next().map(OwnedHandle::from_received)?;
+        let reply = protocol::decode(message.bytes()).ok()?;
+        if reply.op != TREE_READ_SHARED {
+            return None;
+        }
+        let len = u32::from_le_bytes(*reply.payload.first_chunk()?) as usize;
+        let buf = buf.get_mut(..len)?;
+        let at = window(SHARED);
+        // SAFETY: nothing else uses this part of the window, and only one thread at a time uses the
+        // files.
+        let pages = unsafe { libtoren::mem_map_object(memory.handle(), at, false) }.ok()?;
+        let whole = pages == SHARED_PAGES && copy_shared(at, buf);
+        // SAFETY: just mapped, and `copy_shared` left no references.
+        unsafe { libtoren::mem_unmap(at, pages * PAGE) }.ok()?;
+        whole.then_some(len)
+    }
+}
+
+/// Copy from the second page at `at`. Whether the service had not begun to use the memory again.
+fn copy_shared(at: u64, buf: &mut [u8]) -> bool {
+    const WORD: usize = 8;
+    // SAFETY: the caller mapped as many pages as `SHARED_PAGES`, and `buf` is no longer than what they
+    // hold. The service may write there, and all access here is atomic. If it revokes the mapping
+    // there are zeros.
+    let word = |i: usize| unsafe { AtomicU64::from_ptr((at as *mut u64).add(i)) };
+    for (i, bytes) in buf.chunks_mut(WORD).enumerate() {
+        let word = word(PAGE as usize / WORD + i).load(Ordering::Relaxed);
+        bytes.copy_from_slice(&word.to_ne_bytes()[..bytes.len()]);
+    }
+    fence(Ordering::SeqCst);
+    word(0).load(Ordering::Relaxed) != 0
 }
 
 fn host_error(e: Error) -> HostError {
@@ -122,28 +198,104 @@ fn new_pages(range: Range<u64>, flags: u64) -> Result<(), HostError> {
 impl Toren {
     pub fn new(
         code: Vec<Range<u64>>,
-        new_code: Handle,
-        files: Disk<FileService>,
+        shared: Shared,
+        capabilities: Capabilities,
         input: &'static Input,
-        console: Option<Handle>,
         threads: Threads,
     ) -> Toren {
         Toren {
             pages: Pages::default(),
             code,
-            new_code,
-            files,
-            pipes: PipeTable::default(),
-            alone: Alone::default(),
+            shared,
+            start: None,
+            capabilities,
             output: Default::default(),
             input,
-            console,
-            terminal: Terminal::default(),
             threads,
-            asked_for_input: false,
             deadline: u64::MAX,
             deadline_is_new: false,
             yields: false,
+        }
+    }
+
+    /// Start a copy of this process as `process` of the group. It goes on in `threads::go_on`.
+    pub fn copy(&mut self, process: u32, start: Start) -> Result<(), HostError> {
+        let [service, wake] = self.shared.link().access(process);
+        let Capabilities {
+            files,
+            new_code,
+            copier,
+            input,
+            console,
+        } = self.capabilities;
+        let pass = |name, handle, rights| SpawnGrant {
+            name,
+            handle,
+            rights,
+            flags: flags::TRANSFERABLE,
+        };
+        let page = rights::READ | rights::WRITE | rights::MAP;
+        let own = |name, handle: &OwnedHandle, rights| SpawnGrant {
+            name,
+            handle: handle.handle(),
+            rights,
+            flags: 0,
+        };
+        // In the order of `HANDLES`.
+        let mut grants = Vec::from([
+            own("requests", &service, rights::SEND | rights::GRANT),
+            own("wake", &wake, rights::SEND | rights::RECEIVE),
+            pass("files", files, rights::SEND),
+            pass("new-code", new_code, rights::EXECUTE),
+            pass("copier", copier, rights::EXECUTE),
+            pass("input", input, page),
+        ]);
+        grants.extend(console.map(|console| pass("console", console, rights::WRITE)));
+        self.start = Some(start);
+        let at = self.threads.copy_start();
+        // SAFETY: the copy starts on the stack of this thread's place, of which it needs nothing. The
+        // lock is held, so the state is whole, and `become_copy` replaces the handles.
+        let child = unsafe { process_clone(copier, at, KILL_ON_CLOSE, &grants, &HANDLES) };
+        self.start = None;
+        let child = child.map_err(host_error)?;
+        self.shared.link().started(process, child);
+        Ok(())
+    }
+
+    /// In the copy: use the handles that it got.
+    pub fn become_copy(&mut self, pid: u32) -> Result<(), Error> {
+        let [service, wake, files, new_code, copier, input, console, ..] = &HANDLES;
+        let handle = |at: &AtomicU32| Handle::from_raw(at.load(Ordering::Relaxed));
+        self.capabilities = Capabilities {
+            files: handle(files)?,
+            new_code: handle(new_code)?,
+            copier: handle(copier)?,
+            input: handle(input)?,
+            console: self.capabilities.console.and(handle(console).ok()),
+        };
+        self.shared.became(
+            handle(service)?,
+            handle(wake)?,
+            pid,
+            self.capabilities.files,
+        );
+        // SAFETY: the page was there before, and is not in the copy.
+        unsafe { libtoren::mem_map_object(self.capabilities.input, window(super::INPUT), true)? };
+        self.output = Default::default();
+        self.deadline = u64::MAX;
+        self.deadline_is_new = false;
+        self.threads.become_copy()
+    }
+
+    /// Nothing of the program stays, for another one.
+    pub fn clear(&mut self) {
+        for (range, state) in core::mem::take(&mut self.pages).all() {
+            if state != State::Reserved {
+                drop_pages(range);
+            }
+        }
+        for range in core::mem::take(&mut self.code) {
+            drop_pages(range);
         }
     }
 
@@ -152,16 +304,20 @@ impl Toren {
         // SAFETY: the program's own pages, which the runtime has no references to. What the code
         // does is as much the program's own doing as what the rest of its code does.
         unsafe {
-            libtoren::mem_make_code(range.start, range.end - range.start, self.new_code)
-                .map(drop)
-                .map_err(host_error)
+            libtoren::mem_make_code(
+                range.start,
+                range.end - range.start,
+                self.capabilities.new_code,
+            )
+            .map(drop)
+            .map_err(host_error)
         }
     }
 
     /// Write what is left of the output.
     pub fn finish(&mut self) {
         for output in &mut self.output {
-            let _ = show(self.console, &output.finish());
+            let _ = show(self.capabilities.console, &output.finish());
         }
     }
 }
@@ -174,20 +330,20 @@ fn show(console: Option<Handle>, text: &str) -> Result<(), Error> {
 }
 
 impl Host for Toren {
-    type Files = Disk<FileService>;
-    type Pipes = PipeTable;
-    type Processes = Alone;
+    type Files = Shared;
+    type Pipes = Member<Link>;
+    type Processes = Shared;
 
-    fn files(&mut self) -> &mut Disk<FileService> {
-        &mut self.files
+    fn files(&mut self) -> &mut Shared {
+        &mut self.shared
     }
 
-    fn pipes(&mut self) -> &mut PipeTable {
-        &mut self.pipes
+    fn pipes(&mut self) -> &mut Member<Link> {
+        &mut self.shared.member
     }
 
-    fn processes(&mut self) -> &mut Alone {
-        &mut self.alone
+    fn processes(&mut self) -> &mut Shared {
+        &mut self.shared
     }
 
     fn read_memory(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), HostError> {
@@ -317,7 +473,9 @@ impl Host for Toren {
             return Err(HostError::NotSupported);
         }
         // SAFETY: the runtime does not use FS.
-        unsafe { libtoren::thread_set_base(0, bases.fs) }.map_err(host_error)
+        unsafe { libtoren::thread_set_base(0, bases.fs) }.map_err(host_error)?;
+        self.threads.set_fs(bases.fs);
+        Ok(())
     }
 
     fn extended_state(&mut self) -> Result<ExtendedState, HostError> {
@@ -375,7 +533,7 @@ impl Host for Toren {
         };
         // At most three times as long as text for the console, whose limit is 4096 bytes in one piece.
         let data = data.get(..1024).unwrap_or(data);
-        show(self.console, &output.write(data)).map_err(host_error)?;
+        show(self.capabilities.console, &output.write(data)).map_err(host_error)?;
         Ok(data.len())
     }
 
@@ -384,16 +542,16 @@ impl Host for Toren {
     }
 
     fn console_size(&mut self) -> Option<(u16, u16)> {
-        let size = console_size(self.console?);
+        let size = console_size(self.capabilities.console?);
         Some(size.ok().flatten().unwrap_or((0, 0)))
     }
 
     fn terminal(&mut self) -> Terminal {
-        self.terminal
+        self.shared.member.terminal()
     }
 
     fn set_terminal(&mut self, terminal: &Terminal) {
-        self.terminal = *terminal;
+        self.shared.member.set_terminal(*terminal);
         self.input.set_mode(Mode {
             raw: !terminal.lines(),
             silent: !terminal.echo(),
@@ -419,24 +577,20 @@ impl Host for Toren {
 
     fn is_ready(&mut self, source: Source) -> bool {
         match source {
-            Source::ConsoleInput => {
-                self.asked_for_input = true;
-                self.input.is_ready()
-            }
-            Source::Child(_) => false,
-            Source::Unlocked(file, lock) => {
-                toren_linux::Files::find_lock(&mut self.files, file, lock).is_none()
-            }
-            source => self.pipes.is_ready(source),
+            Source::ConsoleInput => self.input.is_ready(),
+            source => self.shared.member.is_ready(source),
         }
     }
 
     fn new_thread(&mut self, registers: &Registers, bases: Bases) -> Result<u32, HostError> {
-        self.threads.start(registers, bases)
+        // No other program may have the same.
+        let number = self.shared.member.new_number();
+        self.threads.start(number, registers, bases)
     }
 
     fn end_other_threads(&mut self) {
-        self.threads.end_others();
+        let all = self.shared.wake();
+        self.threads.end_others(all);
     }
 
     fn interrupt_at(&mut self, deadline: u64) {
@@ -467,57 +621,3 @@ const FEATURES: u64 = X87 | SSE;
 
 #[repr(C, align(16))]
 struct Area([u8; AREA]);
-
-/// No other Linux program: this one is its group.
-#[derive(Default)]
-pub struct Alone {
-    /// Signals that the program sent to its group. The library takes them at the end of the same call.
-    sent: Vec<Info>,
-}
-
-impl Processes for Alone {
-    fn parent(&mut self) -> u32 {
-        0
-    }
-
-    fn group(&mut self, pid: u32) -> Result<u32, HostError> {
-        if pid == super::PID {
-            Ok(pid)
-        } else {
-            Err(HostError::NotFound)
-        }
-    }
-
-    fn set_group(&mut self, _pid: u32, _group: u32) -> Result<(), HostError> {
-        Err(HostError::NotFound)
-    }
-
-    fn send(&mut self, target: Target, info: Info) -> Result<(), HostError> {
-        if target != Target::Group(super::PID) {
-            return Err(HostError::NotFound);
-        }
-        // 0 is only a question.
-        if info.signal != 0 {
-            self.sent.push(info);
-        }
-        Ok(())
-    }
-
-    fn next_signal(&mut self) -> Option<Info> {
-        self.sent.pop()
-    }
-
-    fn reap(&mut self, _which: Children) -> Result<Option<(u32, Status)>, HostError> {
-        Err(HostError::NotFound)
-    }
-
-    fn borrow(&mut self) -> Result<u32, HostError> {
-        Err(HostError::NotSupported)
-    }
-
-    fn give_back(&mut self, _ended: Option<Status>) {}
-
-    fn prepare(&mut self) -> Result<(), HostError> {
-        Err(HostError::NotSupported)
-    }
-}

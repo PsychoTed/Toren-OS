@@ -149,7 +149,7 @@ fn start_module(name: &str, terminal: &crate::mm::tryarc::TryArc<Terminal>, scri
     }
     if !crate::fs::install_boot() && let Some(net) = crate::net::client_grant() {
         grants.push(net);
-        #[cfg(feature = "hypervisor")]
+        #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
         grants.extend(crate::virtual_guest::host::wifi_grant());
     }
     // Without a served disk there is nothing foreign to read: no `foreign` command.

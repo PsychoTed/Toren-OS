@@ -49,6 +49,12 @@ impl Pages {
             .collect()
     }
 
+    /// Everything, in order.
+    pub fn all(self) -> impl Iterator<Item = (Range<u64>, State)> {
+        let ranges = self.0.into_iter();
+        ranges.map(|(start, (end, state))| (start..end, state))
+    }
+
     pub fn remove(&mut self, start: u64) {
         self.0.remove(&start);
     }

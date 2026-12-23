@@ -66,12 +66,12 @@ Toren when the kernel has what it needs.
 | 1 | A static program (musl): output, input, heap, time | done | [runs](#on-toren) |
 | 2 | File tools in one process: BusyBox `cat`, `ls`, `grep` | done | [files over TFS](#files) |
 | 3 | Signals with handlers, timers, pipes | done | done |
-| 4 | Several processes: `fork`, `execve`, `wait4`; the BusyBox shell | done | kernel item 6 and [shared state](#processes) |
-| 5 | Dynamically linked programs (`ld.so`, glibc): Bash, coreutils, Perl, Python with SQLite | done | [one process](#on-toren) |
+| 4 | Several processes: `fork`, `execve`, `wait4`; the BusyBox shell | done | [runs](#on-toren) |
+| 5 | Dynamically linked programs (`ld.so`, glibc): Bash, coreutils, Perl, Python with SQLite | done | [runs](#on-toren) |
 | 6 | Threads | done | [up to 16](#on-toren) |
-| 7 | Sockets inside the machine, `select`, `epoll`, `eventfd`; Python's `asyncio` | done, except datagrams | kernel item 7 and [shared state](#processes) |
+| 7 | Sockets inside the machine, `select`, `epoll`, `eventfd`; Python's `asyncio` | done, except datagrams | runs, but no [sockets with a path](#files) |
 | 8 | Network | | after 0.9 (ADR-0032) |
-| 9 | A small Windows program in text mode, through Wine | [done](#windows-wine) | kernel items 5, 6, 8 and 11 |
+| 9 | A small Windows program in text mode, through Wine | [done](#windows-wine) | kernel items 8 and 11 |
 | 10 | Graphical programs (the Wayland protocol against our window system) | | far off |
 
 Not web browsers, Steam or graphics first.
@@ -130,8 +130,23 @@ Linux. In QEMU, BusyBox's `vi` edits and saves a file this way, and its `sh` has
 What a program does not have there yet:
 
 * a signal when the size of the terminal changes, and Ctrl+Z,
-* a second process (kernel item 6), and more than 16 threads (item 7),
+* more than 16 threads (kernel item 7), and more than 32 processes for one shell,
 * one step at a time: a program that sets the trap flag gets one `SIGTRAP`, and then runs on.
+
+Programs start others with `fork`, `vfork` and `execve`. In QEMU, BusyBox's `sh` runs scripts with pipelines, background jobs and
+signals and prints the same as on Linux. Ctrl+C ends all programs that the command started, and so does the end of the
+first one. The service behind that is described under [Processes](#processes).
+
+What it costs in QEMU without hardware virtualization, so only the relations say something (milliseconds):
+
+| | |
+|---|---|
+| A copy of the shell that ends at once, `(:)` | 25 |
+| A program of 26 KB started and ended | 60 |
+| BusyBox (2 MB) started and ended | 230 |
+
+Most of the last one is reading the file. Reads of 16 KiB and more go through memory that the file service shares, 128 KiB at a
+time (`TREE_READ_SHARED`); with 4 KiB messages it was 330 ms. It has not been measured on a real computer yet.
 
 Dynamically linked programs need their loader and libraries under `/linux`, where the loader looks for them. There is no
 package for that yet; the test copies glibc from the computer that builds it.
@@ -142,7 +157,7 @@ Each thread of the program is a thread of the process, with 256 KiB of stack for
 next one (`user/linux-runtime/src/target/threads.rs`). One that waits sleeps on a notification of its own, and
 the thread whose call lets it continue raises that. A slow call to the file service holds up
 the calls of the other threads, not the threads themselves. A signal
-to a thread that computes waits for its next system call. The program is told that there is one processor,
+from the same program interrupts a thread that computes at once. The program is told that there is one processor,
 since the kernel does not say how many there are.
 
 ### Files
@@ -169,6 +184,7 @@ as the runtime follows it and the file service never does.
 * Changes are visible to others at once, and are saved after at most a second or a megabyte, when
   another program changes something, or when the program asks (`fsync`). A power cut in between loses
   those changes, but not half of one. If saving fails, the program gets errors from then on.
+* TFS has no sockets, so `bind` to a path gets `ENOSYS`. Abstract names work.
 * Permission bits are stored for the Linux programs. Toren's own programs neither see nor need them.
 
 Programs that map a file with `MAP_SHARED` see each other's changes, and so do those that read and write it. The
@@ -206,11 +222,14 @@ So starting a program needs no copy of any memory, only a process that starts em
 all its commands, but glibc's `posix_spawn`, `system` and `popen` and Python's
 `subprocess` start programs this way.
 
-What programs share is not in the library but behind the host's traits, and is the work of a service on
-Toren: open files with their positions, pipes, file locks, the numbers of the programs, their
-parents and groups, the signals between them, and how they ended. The service starts with the first Linux
-program (ADR-0017 requirement 8) and must end a program's share of all this however the program ends.
-The programs that one user started see each other; others do not exist for them.
+What programs share is not in the library but behind the host's traits: open files with their positions, pipes, file
+locks, the numbers of the programs, their parents and groups, the signals between them, and how they ended.
+`linux/src/shared` keeps it in one place, a `Group`, which each process asks with messages. On Toren that is a service, one for
+each `linux` command ([ADR-0051](adr/0051-a-service-for-what-linux-programs-share.md)). It gives back what a process had,
+however that ends. The programs of one command see each other; others do not exist for them.
+
+What only one process has stays there, so a program without children needs no messages for its files. A thread that waits looks
+again when the service says that something changed. One that computes hears of a signal from another program after 20 ms at the latest.
 
 Known differences from Linux:
 
@@ -316,8 +335,8 @@ None of these is only for Linux; [API.md](API.md) lists most of them for native 
    and `kill`. The runtime also reads and sets the interrupted thread's floating point state, because a
    signal handler gets it on its stack and may change it.
 6. **Copy-on-write clones** of memory (requirement 5) for `fork`: *done (ABI 0.58, `process_clone`,
-   [ADR-0050](adr/0050-a-copy-of-a-process-shares-its-pages.md))*. The runtime does not use it yet: what the programs share
-   after a `fork` needs [a service](#processes) first. `vfork` and `posix_spawn` need no copy. In QEMU without
+   [ADR-0050](adr/0050-a-copy-of-a-process-shares-its-pages.md))*. What the programs share
+   after a `fork` is in [a service](#processes). `vfork` and `posix_spawn` need no copy. In QEMU without
    hardware virtualization, so only the relation says something (a self-test kernel, the best of five, milliseconds):
 
    | Memory in use | Share the pages | The copy then writes to 1 page in 16 | It writes to all | Copy all at once instead |
@@ -370,7 +389,7 @@ Linux programs:
 * memory that is asked for as writable and executable at once while a DLL is loaded, and then gets its final access:
   done in the library,
 * pages of a file that `wineserver` writes and the others read: done in the library, kernel item 8b on Toren,
-* several processes (kernel item 6). Handlers for faults and memory that is both writable and executable work.
+* several processes, handlers for faults, and memory that is both writable and executable: done, also on Toren.
 
 ## Emulators
 

@@ -1,0 +1,410 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! The program's side of what Linux programs share: files, pipes and each other. `service.rs` is the
+//! other side.
+//!
+//! What the files hold comes straight from Toren's file service, for which every program has the same
+//! capability. The service for the programs only knows what is open, held and locked.
+
+use super::host::FileService;
+use crate::files::Disk;
+use alloc::vec::Vec;
+use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE, Packet, header};
+use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle};
+use toren_linux::shared::{Channel, Member};
+use toren_linux::{
+    Children, Entry, Files, HostError, Info, Kind, Lock, LockOwner, Metadata, Node, OpenFile,
+    OpenState, Processes, Status, Target,
+};
+
+const PROTOCOL: u16 = 0x4C58;
+const VERSION: u16 = 1;
+/// The most that one message holds.
+pub const PIECE: usize = MAX_MESSAGE - HEADER_SIZE;
+/// The answer to a request that no runtime makes.
+pub const REFUSED: u32 = 0;
+/// A part of a request that goes on with the next message.
+pub const MORE: u32 = 1;
+/// The last part. The answer is how long the whole answer is (u32), and its first part.
+pub const LAST: u32 = 2;
+/// The next part of the answer.
+pub const REST: u32 = 3;
+/// What a new process (u32) needs: this endpoint and its notification, as capabilities.
+pub const ACCESS: u32 = 4;
+/// The capability is the new process (u32), which the service keeps.
+pub const STARTED: u32 = 5;
+/// The process (u32) could not be started.
+pub const LOST: u32 = 6;
+
+/// In a process's notification: there may be something for a thread that waits.
+pub const CHANGED: u64 = 1;
+/// And: a program in it got a signal.
+pub const SIGNAL: u64 = 2;
+
+/// Put a message together. The parts fit in one ([`PIECE`]).
+pub fn message<'a>(
+    buf: &'a mut [u8; MAX_MESSAGE],
+    op: u32,
+    parts: &[&[u8]],
+) -> Result<Message<'a>, Error> {
+    let mut end = HEADER_SIZE;
+    for part in parts {
+        let start = end;
+        end += part.len();
+        let room = buf.get_mut(start..end).ok_or(Error::InvalidArgument)?;
+        room.copy_from_slice(part);
+    }
+    let len = end - HEADER_SIZE;
+    header(buf, PROTOCOL, VERSION, op, 0, len).map_err(|_| Error::InvalidArgument)?;
+    let mut message = Message::new(buf)?;
+    message.set_len(end)?;
+    Ok(message)
+}
+
+/// The op and the payload.
+pub fn read(message: &[u8]) -> Option<(u32, &[u8])> {
+    let packet = Packet::decode(message).ok()?;
+    let ours = packet.protocol == PROTOCOL && packet.version == VERSION;
+    ours.then_some((packet.op, packet.payload))
+}
+
+/// The number at the start of a payload, and the rest.
+pub fn number(payload: &[u8]) -> Option<(u32, &[u8])> {
+    let (number, rest) = payload.split_first_chunk()?;
+    Some((u32::from_le_bytes(*number), rest))
+}
+
+/// Requests to the service. Without it nothing works any more, so every failure ends this process.
+pub struct Link {
+    service: Endpoint,
+    /// The service wakes this process when something changes: nothing was asked since that was agreed.
+    listens: bool,
+}
+
+fn gone() -> ! {
+    super::fail("the service for Linux programs is gone")
+}
+
+impl Link {
+    /// Returns the answer's payload, and hands its capabilities to `take`.
+    fn ask(
+        &mut self,
+        op: u32,
+        parts: &[&[u8]],
+        cap: Option<OwnedHandle>,
+        mut take: impl FnMut(&[u8], &mut dyn Iterator<Item = Handle>),
+    ) {
+        self.listens = false;
+        let mut buf = [0; MAX_MESSAGE];
+        let Ok(mut request) = message(&mut buf, op, parts) else {
+            gone();
+        };
+        if let Some(cap) = &cap
+            && request.push_cap(cap.handle()).is_err()
+        {
+            gone();
+        }
+        if self.service.call(&mut request, Deadline::Never).is_err() {
+            gone();
+        }
+        match read(request.bytes()) {
+            Some((answer, payload)) if answer == op => take(payload, &mut request.caps()),
+            _ => gone(),
+        }
+    }
+
+    /// What the new process `process` needs, to be passed on to it.
+    pub fn access(&mut self, process: u32) -> [OwnedHandle; 2] {
+        let mut access = [None, None];
+        self.ask(ACCESS, &[&process.to_le_bytes()], None, |_, caps| {
+            access = [caps.next(), caps.next()];
+        });
+        access.map(|handle| OwnedHandle::from_received(handle.unwrap_or_else(|| gone())))
+    }
+
+    /// `child` runs as `process`. From now on the service keeps it.
+    pub fn started(&mut self, process: u32, child: OwnedHandle) {
+        self.ask(STARTED, &[&process.to_le_bytes()], Some(child), |_, _| ());
+    }
+
+    fn lost(&mut self, process: u32) {
+        self.ask(LOST, &[&process.to_le_bytes()], None, |_, _| ());
+    }
+}
+
+impl Channel for Link {
+    fn call(&mut self, request: &[u8], answer: &mut Vec<u8>) {
+        let mut rest = request;
+        while let Some((piece, more)) = rest.split_at_checked(PIECE).filter(|(_, m)| !m.is_empty())
+        {
+            self.ask(MORE, &[piece], None, |_, _| ());
+            rest = more;
+        }
+        let mut len = 0;
+        self.ask(LAST, &[rest], None, |payload, _| {
+            let (total, first) = number(payload).unwrap_or_else(|| gone());
+            len = total as usize;
+            answer.extend_from_slice(first);
+        });
+        while answer.len() < len {
+            let before = answer.len();
+            self.ask(REST, &[], None, |payload, _| {
+                answer.extend_from_slice(payload)
+            });
+            if answer.len() == before {
+                gone();
+            }
+        }
+    }
+}
+
+/// The program's [`Files`] and [`Processes`]. For its pipes, `member` is enough.
+pub struct Shared {
+    pub member: Member<Link>,
+    disk: Disk<FileService>,
+    /// Raised by the service ([`CHANGED`], [`SIGNAL`]).
+    wake: Notification,
+    /// There has never been another program.
+    alone: bool,
+    /// The program's parent, once asked for while it was alone.
+    parent: Option<u32>,
+    /// Signals from others may wait at the service.
+    signals: bool,
+    /// The service's count of changes when this process last looked at everything.
+    seen: u64,
+}
+
+impl Shared {
+    pub fn new(service: Handle, wake: Handle, pid: u32, disk: Disk<FileService>) -> Shared {
+        let link = Link {
+            service: Endpoint(service),
+            listens: false,
+        };
+        Shared {
+            member: Member::new(link, pid),
+            disk,
+            wake: Notification(wake),
+            alone: true,
+            parent: None,
+            signals: false,
+            seen: 0,
+        }
+    }
+
+    /// In a copy of the process, with what it got.
+    pub fn became(&mut self, service: Handle, wake: Handle, pid: u32, files: Handle) {
+        let link = Link {
+            service: Endpoint(service),
+            listens: false,
+        };
+        self.member = Member::new(link, pid);
+        self.wake = Notification(wake);
+        self.disk.set_service(FileService(Endpoint(files)));
+        self.alone = false;
+        self.signals = true;
+    }
+
+    pub fn wake(&self) -> Notification {
+        self.wake
+    }
+
+    pub fn is_alone(&self) -> bool {
+        self.alone
+    }
+
+    pub fn link(&mut self) -> &mut Link {
+        self.member.channel_mut()
+    }
+
+    /// There is no process for the program in `process`, which ends as if it was killed.
+    pub fn lost(&mut self, process: u32) {
+        self.signals = true;
+        self.link().lost(process);
+    }
+
+    /// `bits` were raised for this process.
+    pub fn note(&mut self, bits: u64) {
+        self.signals |= bits & SIGNAL != 0;
+        self.link().listens = false;
+    }
+
+    /// Whether others did something, without waiting.
+    pub fn look(&mut self) {
+        if !self.alone
+            && let Ok(bits) = self.wake.wait(Deadline::Now)
+        {
+            self.note(bits);
+        }
+    }
+
+    /// Before the program goes on.
+    pub fn flush(&mut self) {
+        // Nobody else can see it before that.
+        if !self.alone {
+            self.member.flush();
+        }
+    }
+
+    /// Before threads sleep. Returns whether something may have changed since they looked: then they have to
+    /// look again. If not, `wake` is raised at the next change.
+    pub fn listen(&mut self) -> bool {
+        // Alone, only the keyboard can wake them, and the service passes that on in any case.
+        if self.alone {
+            return false;
+        }
+        self.member.flush();
+        if self.link().listens {
+            return false;
+        }
+        let now = self.member.sleep(self.seen);
+        let changed = now != self.seen;
+        self.seen = now;
+        self.link().listens = !changed;
+        changed
+    }
+}
+
+macro_rules! delegate {
+    ($field:ident: $(fn $name:ident($($arg:ident: $type:ty),*) $(-> $result:ty)?;)*) => {
+        $(fn $name(&mut self, $($arg: $type),*) $(-> $result)? {
+            Files::$name(&mut self.$field, $($arg),*)
+        })*
+    };
+}
+
+/// Changes that can remove a node wait for the service to hold it, if this program has just asked for
+/// that.
+macro_rules! delegate_after_holds {
+    ($(fn $name:ident($($arg:ident: $type:ty),*) $(-> $result:ty)?;)*) => {
+        $(fn $name(&mut self, $($arg: $type),*) $(-> $result)? {
+            self.member.flush();
+            self.disk.$name($($arg),*)
+        })*
+    };
+}
+
+impl Files for Shared {
+    fn read_next(
+        &mut self,
+        open: OpenFile,
+        file: Node,
+        buf: &mut [u8],
+    ) -> Result<usize, HostError> {
+        let Some(position) = self.member.own_position(open) else {
+            return self.member.read_next(open, file, buf);
+        };
+        let n = self.disk.read_file(file, *position, buf)?;
+        *position = position.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn write_next(&mut self, open: OpenFile, file: Node, data: &[u8]) -> Result<usize, HostError> {
+        let Some(position) = self.member.own_position(open) else {
+            return self.member.write_next(open, file, data);
+        };
+        let n = self.disk.write_file(file, *position, data)?;
+        *position = position.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    delegate! { disk:
+        fn root() -> Node;
+        fn lookup(folder: Node, name: &[u8]) -> Result<Node, HostError>;
+        fn metadata(node: Node) -> Result<Metadata, HostError>;
+        fn list(folder: Node) -> Result<Vec<Entry>, HostError>;
+        fn read_file(file: Node, offset: u64, buf: &mut [u8]) -> Result<usize, HostError>;
+        fn write_file(file: Node, offset: u64, data: &[u8]) -> Result<usize, HostError>;
+        fn append(file: Node, data: &[u8]) -> Result<(usize, u64), HostError>;
+        fn set_size(file: Node, size: u64) -> Result<(), HostError>;
+        fn read_link(link: Node) -> Result<Vec<u8>, HostError>;
+        fn create(folder: Node, name: &[u8], kind: Kind, permissions: u16) -> Result<Node, HostError>;
+        fn create_link(folder: Node, name: &[u8], target: &[u8]) -> Result<(), HostError>;
+        fn add_name(file: Node, folder: Node, name: &[u8]) -> Result<(), HostError>;
+        fn set_permissions(node: Node, permissions: u16) -> Result<(), HostError>;
+        fn set_modified(node: Node, time: u64) -> Result<(), HostError>;
+        fn sync() -> Result<(), HostError>;
+        fn space() -> (u64, u64);
+    }
+    delegate_after_holds! {
+        fn remove(folder: Node, name: &[u8]) -> Result<(), HostError>;
+        fn rename(folder: Node, name: &[u8], to: Node, new: &[u8]) -> Result<(), HostError>;
+    }
+    delegate! { member:
+        fn hold(node: Node);
+        fn release(node: Node);
+        fn open(flags: u32) -> OpenFile;
+        fn open_state(open: OpenFile) -> OpenState;
+        fn set_open_state(open: OpenFile, state: OpenState);
+        fn hold_open(open: OpenFile);
+        fn release_open(open: OpenFile);
+        fn lock(file: Node, lock: Lock) -> Result<bool, HostError>;
+        fn unlock(file: Node, owner: LockOwner, start: u64, end: u64) -> Result<(), HostError>;
+        fn find_lock(file: Node, lock: Lock) -> Option<(Lock, u32)>;
+    }
+}
+
+impl Processes for Shared {
+    fn parent(&mut self) -> u32 {
+        // It changes only when the parent ends.
+        if !self.alone {
+            return self.member.parent();
+        }
+        *self.parent.get_or_insert_with(|| self.member.parent())
+    }
+
+    fn group(&mut self, pid: u32) -> Result<u32, HostError> {
+        self.member.group(pid)
+    }
+
+    fn set_group(&mut self, pid: u32, group: u32) -> Result<(), HostError> {
+        self.member.set_group(pid, group)
+    }
+
+    fn send(&mut self, target: Target, info: Info) -> Result<(), HostError> {
+        // It can be for this program too.
+        self.signals = true;
+        self.member.send(target, info)
+    }
+
+    fn next_signal(&mut self) -> Option<Info> {
+        if !self.signals {
+            return None;
+        }
+        let signal = self.member.next_signal();
+        self.signals = signal.is_some();
+        signal
+    }
+
+    fn borrow(&mut self) -> Result<u32, HostError> {
+        self.alone = false;
+        self.member.borrow()
+    }
+
+    fn give_back(&mut self, ended: Option<Status>) {
+        self.signals = true;
+        self.member.give_back(ended);
+    }
+
+    fn prepare(&mut self) -> Result<(), HostError> {
+        self.member.prepare()
+    }
+
+    fn reap(&mut self, which: Children) -> Result<Option<(u32, Status)>, HostError> {
+        self.member.reap(which)
+    }
+}
+
+/// The program becomes two.
+impl Shared {
+    /// The numbers of the new program and its process, which holds the same as this program.
+    pub fn fork(&mut self, holds: Vec<toren_linux::Hold>) -> Result<(u32, u32), HostError> {
+        self.alone = false;
+        self.member.fork(holds)
+    }
+
+    /// There is no process for the child from [`Shared::fork`].
+    pub fn undo_fork(&mut self, child: u32, process: u32) {
+        self.member.undo_fork(child);
+        self.member.flush();
+        self.lost(process);
+    }
+}

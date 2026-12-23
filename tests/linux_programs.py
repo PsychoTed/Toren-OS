@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Type `linux <program>` for real Linux programs and compare what they print with Linux itself.
 
-    linux_programs.py <QEMU monitor socket> <serial log> <folder with the programs> <folder with the disk's files>
+    linux_programs.py <QEMU monitor socket> <serial log> <folder with the programs> <folder with the disk's files> [shell]
 
 Every program is started here on the host too, and its lines must come out the same on Toren, in
 one piece. One program is first copied to Toren's file service, from partition 2 of a disk, and started
 from there, one is linked dynamically and copied with its libraries, one leaves files that its next run and the shell must find, and one reads what is typed
-to it. The monitor gets the keys. Exit status 0 if all programs agreed; QEMU is stopped at the end in
+to it. With `shell`, BusyBox runs `linux_shell.sh` on both instead, which starts many programs. The monitor gets the keys. Exit status 0 if all programs agreed; QEMU is stopped at the end in
 either case.
 """
+import difflib
 import os
 import pty
 import re
@@ -58,6 +59,8 @@ WORDS = ["toren", "secret"]
 SINGLE = [("a", b"a"), ("ret", b"\r"), ("backspace", b"\x7f"), ("up", b"\x1b[A"), ("left", b"\x1b[D"),
           ("delete", b"\x1b[3~"), ("esc", b"\x1b"), ("ctrl-a", b"\x01"), ("ctrl-c", b"\x03"), ("q", b"q")]
 KEYS = {" ": "spc", "-": "minus", "/": "slash", "<": "backspace", ".": "dot", "_": "shift-minus"}
+# Of the package `busybox-static`. It is GPL software: the test only runs it.
+BUSYBOX = "/usr/bin/busybox"
 
 
 def text(log):
@@ -105,6 +108,37 @@ def on_terminal(command, answers=(), **options):
     return output.replace(b"\r\n", b"\n"), child.wait(timeout=30)
 
 
+def in_shell(log, type_line, disk):
+    """Run `disk`/script, which uses the programs in `disk`/bin, on Linux and on Toren. Returns whether they agreed."""
+    folder = Path(tempfile.mkdtemp())
+    shutil.copytree(disk, folder, dirs_exist_ok=True)
+    folder.chmod(0o777)
+    # A user and a group with the same number, as on Toren.
+    user = dict(user=65534, group=65534, extra_groups=[]) if os.geteuid() == 0 else {}
+    native = subprocess.run(
+        [BUSYBOX, "sh", "script"], env={}, cwd=folder, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        timeout=60, check=False, **user)
+    # Whether Linux also wrote a core file depends on how the machine is set up.
+    expected = native.stdout.replace(b" (core dumped)", b"")
+    files = {"busybox": "usr/bin/busybox", "script": "script"}
+    files |= {path.name: f"bin/{path.name}" for path in sorted((disk / "bin").iterdir())}
+    for line in ["mkdir /linux", "mkdir /linux/bin", "mkdir /linux/usr", "mkdir /linux/usr/bin",
+                 *(f"foreign copy 2 /{name} /linux/{path}" for name, path in files.items())]:
+        start = len(text(log))
+        type_line(line)
+        print(wait_for(log, start, 60).decode(errors="replace"))
+    line = "linux /linux/usr/bin/busybox sh script"
+    start = len(text(log))
+    type_line(line)
+    output = wait_for(log, start, 120)
+    if output == line.encode() + b"\n" + expected and native.returncode == 0:
+        print(f"{line}: {len(expected)} bytes, the same as on Linux")
+        return True
+    ours, theirs = (data.decode(errors="replace").splitlines() for data in (output, expected))
+    print(f"{line}: differs", *difflib.unified_diff(theirs, ours[1:], "Linux", "Toren", lineterm=""), sep="\n")
+    return False
+
+
 def main():
     monitor, log, programs, disk = sys.argv[1], *map(Path, sys.argv[2:5])
     wait_for(log, 0, 120)
@@ -144,6 +178,8 @@ def main():
                         command, input=typed, stdout=subprocess.PIPE, timeout=30, check=False, **options)
                 return subprocess.CompletedProcess(command, *reversed(on_terminal(command, **options)))
 
+            if sys.argv[5:] == ["shell"]:
+                return 0 if in_shell(log, type_line, disk) else 1
             start = len(text(log))
             type_line("foreign copy 2 /hello /hello")
             print(wait_for(log, start, 60).decode(errors="replace"))
@@ -181,9 +217,7 @@ def main():
             start = len(text(log))
             type_line(line)
             output = wait_for(log, start, 120)
-            # The library then uses the older call to make a thread.
-            expected = native.stdout + b"linux: system call 435 is not supported\n"
-            expected += f"The program ended: Exited({native.returncode})\n".encode()
+            expected = native.stdout + f"The program ended: Exited({native.returncode})\n".encode()
             if output == line.encode() + b"\n" + expected:
                 print(f"{line}: {len(native.stdout)} bytes and status {native.returncode}, the same as on Linux")
             else:

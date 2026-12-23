@@ -26,7 +26,8 @@ reviewed by an external reviewer (Codex) and checked against the source in this 
 
 ### 1. An optional `hypervisor` cargo feature, off by default
 
-- The kernel gets a cargo feature `hypervisor`. **It is off by default** and the default kernel image
+- *(On by default since 2026-12-23, for the driver VM: [ADR-0044](0044-virtual-machine-capability.md).)* The kernel gets
+  a cargo feature `hypervisor`. **It is off by default** and the default kernel image
   contains none of the hypervisor code. The feature is selected at build time; it is not a loadable
   module, so [ADR-0003](0003-microkernel.md) (no loadable modules in ring 0) is unaffected.
 - `x86_vcpu` **0.7.1** (Apache-2.0) is an optional dependency, enabled only by the feature, together

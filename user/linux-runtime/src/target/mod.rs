@@ -3,19 +3,22 @@
 mod enter;
 mod heap;
 mod host;
+mod link;
+mod service;
 mod threads;
 
 use crate::files::Disk;
 use alloc::format;
 use alloc::vec::Vec;
 use core::ops::Range;
-use host::{FileService, Toren};
-use libtoren::{Endpoint, Notification, debug_write, exit, startup::Startup, window};
+use host::{Capabilities, FileService, Toren};
+use libtoren::{Endpoint, debug_write, exit, startup::Startup, window};
+use link::Shared;
 use linux_image::input::Input;
 use linux_image::{PAGE, PROGRAM_SPACE};
 use threads::Threads;
 use toren_linux::{
-    Config, Files, Host, HostError, Image, Kind, Process, Program, Protection, Registers,
+    Config, Files, Host, HostError, Image, Kind, Process, Program, Protection, Registers, Status,
 };
 
 libtoren::entry!(run);
@@ -26,6 +29,8 @@ const HEAP: u64 = 0x1000_0000;
 const STACK: u64 = 0x2000_0000;
 const PROGRAM: u64 = 0x3000_0000;
 const INPUT: u64 = 0x3800_0000;
+/// What the file service shares for a large read (`host.rs`).
+const SHARED: u64 = 0x3900_0000;
 /// The part of the window that the program cannot use.
 const WINDOW: Range<u64> = 0..0x4000_0000;
 
@@ -35,7 +40,7 @@ const STACK_SIZE: u64 = 256 << 10;
 const PROGRAM_STACK: u64 = 1 << 20;
 /// The end of the program's addresses is up to this many pages lower, at random.
 const RANDOM_PAGES: u64 = 1 << 28;
-/// The program's number. There are no others that it could see.
+/// The first program's number.
 const PID: u32 = 100;
 const USER: u32 = 1000;
 /// As a shell reports a program that could not be started.
@@ -46,6 +51,8 @@ const SIGNALLED: u32 = 128;
 struct Runtime {
     host: Toren,
     process: Process,
+    /// Unknown system calls that the program made before this process was copied from its parent's.
+    reported: Vec<u32>,
 }
 
 fn fail(what: &str) -> ! {
@@ -71,6 +78,9 @@ fn run(startup: Startup<'_>) -> u32 {
 extern "C" fn begin(startup: u64) -> ! {
     // SAFETY: from `run`, whose frame stays.
     let startup = unsafe { &*(startup as *const Startup<'_>) };
+    if let Some(requests) = startup.capability("requests") {
+        service::run(startup, requests);
+    }
     let mut words = startup.args().split_whitespace();
     let mut number = || u64::from_str_radix(words.next()?, 16).ok();
     let numbers = [number(), number(), number(), number()];
@@ -85,17 +95,27 @@ extern "C" fn begin(startup: u64) -> ! {
         [b'/', ..] => name.to_vec(),
         _ => [b"/bin/", *name].concat(),
     };
-    let capabilities =
-        ["program", "input", "wake", "files", "new-code"].map(|name| startup.capability(name));
+    let names = [
+        "program", "service", "wake", "files", "input", "new-code", "copier",
+    ];
     let [
         Some(object),
-        Some(input),
+        Some(service),
         Some(wake),
         Some(files),
+        Some(input),
         Some(new_code),
-    ] = capabilities
+        Some(copier),
+    ] = names.map(|name| startup.capability(name))
     else {
         fail("a capability is missing");
+    };
+    let capabilities = Capabilities {
+        files,
+        new_code,
+        copier,
+        input,
+        console: startup.capability("console"),
     };
     let at = window(INPUT);
     // SAFETY: nothing else uses this part of the window, and it is never unmapped. The object is as
@@ -132,18 +152,12 @@ extern "C" fn begin(startup: u64) -> ! {
     if files.lookup(root, b"tmp") == Err(HostError::NotFound) {
         let _ = files.create(root, b"tmp", Kind::Folder, 0o1777);
     }
-    let threads = match Threads::new(PID, Notification(wake)) {
+    let threads = match Threads::new(PID) {
         Ok(threads) => threads,
         Err(e) => fail(&format!("no notification ({e:?})")),
     };
-    let mut host = Toren::new(
-        code,
-        new_code,
-        files,
-        input,
-        startup.capability("console"),
-        threads,
-    );
+    let shared = Shared::new(service, wake, PID, files);
+    let mut host = Toren::new(code, shared, capabilities, input, threads);
     let mut random = [0; 8];
     if host.random(&mut random).is_err() {
         fail("no random numbers");
@@ -180,26 +194,51 @@ extern "C" fn begin(startup: u64) -> ! {
         rflags: 0x202,
         ..Registers::default()
     };
-    let e = threads::run(Runtime { host, process }, registers);
+    let e = threads::run(
+        Runtime {
+            host,
+            process,
+            reported: Vec::new(),
+        },
+        registers,
+    );
     fail(&format!("this kernel cannot run Linux programs ({e:?})"))
 }
 
+/// glibc tries this call first, and then an older one that does the same.
+const CLONE3: u32 = 435;
+
 impl Runtime {
-    /// Write what is left. Nobody gets the lock after this, so no other thread writes anything more.
-    fn finish(&mut self) {
+    /// Write what is left, and give back what the program shares. Nobody gets the lock after this, so no other
+    /// thread does anything more.
+    fn finish(&mut self, status: Status) {
         self.host.finish();
         for number in self.process.unsupported() {
-            let _ = debug_write(&format!("linux: system call {number} is not supported\n"));
+            if number != CLONE3 && !self.reported.contains(&number) {
+                let _ = debug_write(&format!("linux: system call {number} is not supported\n"));
+            }
         }
+        self.host.shared.member.end(status);
     }
 
-    fn end(&mut self, status: u32, signal: Option<u32>) -> ! {
-        self.finish();
-        if let Some(signal) = signal {
+    fn exit(&mut self, status: u8) -> ! {
+        self.finish(Status::Exit(status));
+        exit(status.into())
+    }
+
+    fn killed(&mut self, signal: u32) -> ! {
+        self.finish(Status::Killed(signal));
+        // Who started another program is told, and says so itself.
+        if self.is_first() {
             let _ = debug_write(&format!(
                 "linux: the program was ended by signal {signal}\n"
             ));
         }
-        exit(status)
+        exit(SIGNALLED + signal)
+    }
+
+    /// The program that the shell started.
+    fn is_first(&self) -> bool {
+        self.host.shared.member.pid() == PID
     }
 }
