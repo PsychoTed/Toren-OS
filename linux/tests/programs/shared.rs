@@ -9,6 +9,7 @@ use call::call;
 use std::fs::{self, File};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 
 const MMAP: usize = 9;
 const MPROTECT: usize = 10;
@@ -100,20 +101,28 @@ fn large() {
     // A thread that reads while the access changes back and forth notices nothing of it.
     let at = all + 20 * PAGE;
     let value = get(at);
-    let reader = std::thread::spawn(move || (0..200_000).all(|_| get(at) == value));
     fs::remove_file("large").unwrap();
-    let mut changes = 0;
-    while !reader.is_finished() {
-        for access in [READ, READ_WRITE] {
-            assert_eq!(call(MPROTECT, [at, PAGE, access, 0, 0, 0]), 0);
+    let (reads, stop) = (AtomicU32::new(0), AtomicBool::new(false));
+    let same = std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            let mut same = true;
+            while !stop.load(SeqCst) {
+                same &= get(at) == value;
+                reads.fetch_add(1, SeqCst);
+            }
+            same
+        });
+        let mut changes = 0;
+        while changes < 200 || reads.load(SeqCst) < 1000 {
+            for access in [READ, READ_WRITE] {
+                assert_eq!(call(MPROTECT, [at, PAGE, access, 0, 0, 0]), 0);
+            }
+            changes += 1;
         }
-        changes += 1;
-    }
-    println!(
-        "while it changes: {}, {}",
-        reader.join().unwrap(),
-        changes > 0
-    );
+        stop.store(true, SeqCst);
+        reader.join().unwrap()
+    });
+    println!("while it changes: {same}");
 }
 
 fn main() {
