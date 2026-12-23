@@ -12,6 +12,8 @@ use crate::text::Msg;
 use core::fmt::Write;
 use libtoren::sysinfo::{Record, kind};
 use libtoren::wall_clock_get;
+use toren_settings::Zone;
+use toren_time::DateTime;
 
 macro_rules! out {
     ($s:expr, $($arg:tt)*) => {{ let _ = write!($s.out, $($arg)*); }};
@@ -24,8 +26,8 @@ struct Clock {
     tsc_hz: u64,
     lapic_hz: u64,
     source: [u8; 16],
-    /// Year, month, day, hour, minute, second; `None` while the clock is not set.
-    date: Option<(u16, u8, u8, u8, u8, u8)>,
+    /// UTC, or what the RTC shows; `None` while the clock is not set.
+    date: Option<DateTime>,
     /// The date is from the network and not from the RTC (ABI 0.63).
     network: bool,
 }
@@ -40,8 +42,14 @@ impl Clock {
             tsc_hz: r.u64(8),
             lapic_hz: r.u64(16),
             source,
-            date: matches!(r.u8(47), 1 | 2)
-                .then(|| (r.u16(40), r.u8(42), r.u8(43), r.u8(44), r.u8(45), r.u8(46))),
+            date: matches!(r.u8(47), 1 | 2).then(|| DateTime {
+                year: r.u16(40).into(),
+                month: r.u8(42),
+                day: r.u8(43),
+                hour: r.u8(44),
+                minute: r.u8(45),
+                second: r.u8(46),
+            }),
             network: r.u8(47) == 2,
         }
     }
@@ -57,13 +65,15 @@ impl Clock {
     }
 }
 
-/// ISO 8601 in UTC, as the kernel shell wrote it.
-struct Iso((u16, u8, u8, u8, u8, u8), &'static str);
+/// ISO 8601: a `T` between the date and the time.
+struct Iso(DateTime);
 
 impl core::fmt::Display for Iso {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let (y, mo, d, h, mi, s) = self.0;
-        write!(f, "{y:04}-{mo:02}-{d:02}{}{h:02}:{mi:02}:{s:02}", self.1)
+        let mut text = Small::default();
+        write!(text, "{}", self.0)?;
+        let (date, time) = text.as_str().split_once(' ').unwrap_or_default();
+        write!(f, "{date}T{time}")
     }
 }
 
@@ -137,12 +147,17 @@ impl Shell {
         });
     }
 
-    /// `time`/`date`: the date and time in UTC, and whether they are from the network; only the time if the
-    /// kernel gives no date (older ABI).
+    /// `time`/`date`: the date and time in the user's zone, and whether they are from the network;
+    /// only the time if the kernel gives no date (older ABI).
     pub(super) fn time(&mut self, args: &str) {
         let (json, _) = json_flag(args);
         let clock = self.clock().unwrap_or_default();
-        let date = clock.date;
+        let zone = self.zone();
+        // Seconds since 1970. Before the network has set the clock there is only the RTC.
+        let unix = clock.date.map(|date| match date {
+            date if !clock.network && self.local_rtc() => zone.unix(date),
+            date => date.seconds(),
+        });
         let from = match clock.network {
             true => self.t(Msg::FromNetwork),
             false => "",
@@ -150,20 +165,33 @@ impl Shell {
         if json {
             return self.json(|j| {
                 j.begin_obj().key("utc");
-                match date {
-                    Some(d) => {
+                match unix {
+                    Some(unix) => {
                         let mut iso = Small::default();
-                        let _ = write!(iso, "{}Z", Iso(d, "T"));
-                        j.str(iso.as_str())
+                        let _ = write!(iso, "{}Z", Iso(DateTime::from_seconds(unix)));
+                        j.str(iso.as_str());
+                        let mut iso = Small::default();
+                        let _ = write!(iso, "{}{}", Iso(zone.date_time(unix)), zone.offset(unix));
+                        j.field_str("local", iso.as_str())
                     }
-                    None => j.null(),
+                    None => j.null().key("local").null(),
                 };
+                j.field_str("timezone", zone.name());
                 j.field_str("source", if clock.network { "network" } else { "rtc" });
                 j.end_obj();
             });
         }
-        match (date, wall_clock_get()) {
-            (Some(d), _) => out!(self, "{} UTC{from}\n", Iso(d, " ")),
+        match (unix, wall_clock_get()) {
+            (Some(unix), _) if zone == Zone::UTC => {
+                out!(self, "{} UTC{from}\n", zone.date_time(unix));
+            }
+            (Some(unix), _) => out!(
+                self,
+                "{} {} {}{from}\n",
+                zone.date_time(unix),
+                zone.offset(unix),
+                zone.name()
+            ),
             (None, Ok(s)) => out!(
                 self,
                 "{:02}:{:02}:{:02} (RTC)\n",

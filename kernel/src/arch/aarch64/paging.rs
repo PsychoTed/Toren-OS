@@ -13,7 +13,8 @@
 
 use super::{platform, serial};
 use crate::limine;
-use crate::mm::{self, CacheMode, MapError, MapFlags, PAGE_SIZE, align_down, align_up, frame, phys_to_virt};
+use crate::mm::frame::{self, Account};
+use crate::mm::{self, CacheMode, MapError, MapFlags, PAGE_SIZE, align_down, align_up, phys_to_virt};
 use crate::sync::Mutex;
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -230,12 +231,12 @@ fn leaf_bits(f: MapFlags, huge: bool) -> u64 {
     }
 }
 
-/// Follow an entry to the next level, making the table if it is missing. Needs `LOCK`.
-fn next(e: &AtomicU64) -> Result<u64, MapError> {
+/// Follow an entry to the next level, making the table for `account` if it is missing. Needs `LOCK`.
+fn next(e: &AtomicU64, account: Account) -> Result<u64, MapError> {
     let mut v = e.load(Ordering::Acquire);
     if v & VALID == 0 {
         // The page comes zeroed; the tables own it from now on.
-        v = frame::alloc().ok_or(MapError::OutOfMemory)?.into_raw() | TABLE | VALID;
+        v = frame::alloc_for(account).ok_or(MapError::OutOfMemory)?.into_raw() | TABLE | VALID;
         TABLES.fetch_add(1, Ordering::Relaxed);
         e.store(v, Ordering::Release);
     } else if v & TABLE == 0 {
@@ -245,6 +246,7 @@ fn next(e: &AtomicU64) -> Result<u64, MapError> {
 }
 
 fn map_in(root: u64, virt: u64, phys: u64, size: u64, flags: MapFlags) -> Result<(), MapError> {
+    let next = |e| next(e, Account::Kernel);
     let l2 = next(&entries(root)[index(virt, 3)])?;
     let l1 = next(&entries(l2)[index(virt, 2)])?;
     let huge = size == HUGE;
@@ -640,7 +642,7 @@ pub fn freeze_kernel_half() {
     let (first, last) = (mm::hhdm_offset(), mm::hhdm_offset() + frame::max_phys() - 1);
     let direct = (index(first, 3)..=index(last, 3)).map(|slot| slot_base(slot as u64));
     for virt in [slot_base(SLOT_HEAP), slot_base(SLOT_STACKS)].into_iter().chain(direct) {
-        if let Err(e) = next(&entries(root)[index(virt, 3)]) {
+        if let Err(e) = next(&entries(root)[index(virt, 3)], Account::Kernel) {
             boot_map_failed("freeze", virt, e);
         }
     }
@@ -803,10 +805,16 @@ fn sync_instructions(phys: u64) {
 }
 
 impl UserTables {
-    pub fn new() -> Result<UserTables, MapError> {
-        let root = frame::alloc().ok_or(MapError::OutOfMemory)?.into_raw();
+    /// Its pages and tables are for `account`, which is not the kernel's.
+    pub fn new(account: Account) -> Result<UserTables, MapError> {
+        let root = frame::alloc_for(account).ok_or(MapError::OutOfMemory)?.into_raw();
         TABLES.fetch_add(1, Ordering::Relaxed);
-        Ok(UserTables { root, tables: 1, promise: frame::Promise::new() })
+        Ok(UserTables { root, tables: 1, promise: frame::Promise::new(account) })
+    }
+
+    /// Whom its pages and tables are for.
+    pub fn account(&self) -> Account {
+        self.promise.account()
     }
 
     pub fn root(&self) -> u64 {
@@ -845,6 +853,8 @@ impl UserTables {
         if before < 3 && FAIL_USER_TABLE.swap(false, Ordering::SeqCst) {
             return Err(MapError::OutOfMemory);
         }
+        let account = self.account();
+        let next = |e| next(e, account);
         let table = next(&entries(self.root)[index(virt, 3)])
             .and_then(|t| next(&entries(t)[index(virt, 2)]))
             .and_then(|t| next(&entries(t)[index(virt, 1)]));

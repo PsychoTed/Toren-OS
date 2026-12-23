@@ -16,7 +16,8 @@
 //! och släpps när tråden städas bort, och starttråden fångar inga värden.
 
 use crate::mm::addrspace::AddressSpace;
-use crate::mm::{self, MapError, MapFlags, PAGE_SIZE, frame};
+use crate::mm::frame::{self, Account};
+use crate::mm::{self, MapError, MapFlags, PAGE_SIZE};
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -344,6 +345,11 @@ impl Process {
         self.page_limit.fetch_max(pages, Ordering::Relaxed);
     }
 
+    /// Whom its memory is for.
+    pub fn account(&self) -> Account {
+        self.space.account()
+    }
+
     /// The personality the process was created with (never changes).
     pub fn personality(&self) -> Personality {
         self.personality
@@ -624,7 +630,7 @@ pub fn map_startup(p: &Process, block: &[u8]) -> Result<u64, SpawnError> {
     if block.len() > PAGE_SIZE as usize {
         return Err(SpawnError::BadSegment);
     }
-    let page = frame::alloc().ok_or(SpawnError::NoMemory)?;
+    let page = frame::alloc_for(p.account()).ok_or(SpawnError::NoMemory)?;
     // SAFETY: the page is newly allocated (zeroed) and ours, reached
     // writably through the HHDM; nothing else sees it yet.
     unsafe { core::ptr::copy_nonoverlapping(block.as_ptr(), mm::phys_to_virt(page.phys()), block.len()) };
@@ -647,21 +653,37 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// Only the self-tests start raw code this way; programs are ELF files.
 #[cfg(feature = "selftest")]
 pub fn spawn(name: &'static str, personality: Personality, segments: &[Segment], entry: u64, cpu: Option<usize>) -> Result<Arc<Process>, SpawnError> {
-    spawn_with(name, personality, segments, entry, cpu, &|_| Ok(0))
+    spawn_with(Identity { name, personality, account: Account::Apps }, segments, entry, cpu, &|_| Ok(0))
+}
+
+/// What a new process is, besides its program.
+#[derive(Clone, Copy)]
+pub struct Identity {
+    pub name: &'static str,
+    pub personality: Personality,
+    /// Whom its memory is for.
+    pub account: Account,
+}
+
+#[cfg(feature = "selftest")]
+impl Identity {
+    /// An ordinary native program.
+    pub fn native(name: &'static str) -> Identity {
+        Identity { name, personality: Personality::Native, account: Account::Apps }
+    }
 }
 
 /// Like `spawn`, but `init` runs on the new process before its first thread
 /// starts (e.g. to give it capabilities) and returns the first thread's
 /// argument (`rdi`).
 pub fn spawn_with(
-    name: &'static str,
-    personality: Personality,
+    identity: Identity,
     segments: &[Segment],
     entry: u64,
     cpu: Option<usize>,
     init: &dyn Fn(&Process) -> Result<u64, SpawnError>,
 ) -> Result<Arc<Process>, SpawnError> {
-    spawn_filled(name, personality, segments, entry, cpu, init, None)
+    spawn_filled(identity, segments, entry, cpu, init, None)
 }
 
 /// Fills page `page` (counted from 0) of segment `segment` after the
@@ -672,21 +694,21 @@ pub type Fill<'a> = &'a dyn Fn(usize, u64, *mut u8);
 
 /// `spawn_with`, with segment contents from `fill` as well.
 pub fn spawn_filled(
-    name: &'static str,
-    personality: Personality,
+    identity: Identity,
     segments: &[Segment],
     entry: u64,
     cpu: Option<usize>,
     init: &dyn Fn(&Process) -> Result<u64, SpawnError>,
     fill: Option<Fill>,
 ) -> Result<Arc<Process>, SpawnError> {
+    let Identity { name, personality, account } = identity;
     check_image(segments, entry)?;
-    let space = AddressSpace::new().map_err(SpawnError::Map)?;
+    let space = AddressSpace::new_for(account).map_err(SpawnError::Map)?;
     for (k, s) in segments.iter().enumerate() {
         // Kontrollerat i `check_image`: `i * PAGE_SIZE` och `vaddr + i *
         // PAGE_SIZE` flödar inte över.
         for i in 0..s.pages {
-            let page = frame::alloc().ok_or(SpawnError::NoMemory)?;
+            let page = frame::alloc_for(account).ok_or(SpawnError::NoMemory)?;
             let off = (i * PAGE_SIZE) as usize;
             let chunk = s.bytes.get(off..s.bytes.len().min(off + PAGE_SIZE as usize)).unwrap_or(&[]);
             // SAFETY: sidan är nyss allokerad (nollad), ägs av oss och nås
@@ -703,7 +725,7 @@ pub fn spawn_filled(
     }
     let place = StackPlace::random();
     for i in 1..=USER_STACK_PAGES {
-        let page = frame::alloc().ok_or(SpawnError::NoMemory)?;
+        let page = frame::alloc_for(account).ok_or(SpawnError::NoMemory)?;
         space.map(place.top - i * PAGE_SIZE, page, MapFlags::RW).map_err(|(e, page)| {
             frame::free_block(page);
             SpawnError::Map(e)

@@ -25,7 +25,8 @@ use crate::ipc::Notification;
 use crate::mm::memobj::MemObject;
 use crate::mm::tryarc::TryArc;
 use crate::mm::PAGE_SIZE;
-use crate::process::{self, ExitStatus, Personality, Process, Segment, SpawnError};
+use crate::mm::frame::Account;
+use crate::process::{self, ExitStatus, Identity, Personality, Process, Segment, SpawnError};
 use crate::syscall::{CAP_DENIED, INVALID_ARGUMENT, INVALID_HANDLE, NO_MEMORY, NOT_SUPPORTED, OK, WOULD_BLOCK};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -488,7 +489,7 @@ fn spawn(p: &Process, spawner: u64, request: u64, request_len: u64) -> Result<u3
         let out = unsafe { core::slice::from_raw_parts_mut(dst, n) };
         read_object(&image, off, out);
     };
-    hand_over(p, process::spawn_filled(CHILD_NAME, personality, &segments, entry, None, &init, Some(&fill)), record, spawn_flags)
+    hand_over(p, process::spawn_filled(Identity { name: CHILD_NAME, personality, account: Account::Apps }, &segments, entry, None, &init, Some(&fill)), record, spawn_flags)
 }
 
 /// `process_clone(spawner, request, request_len)` → process handle (ADR-0050).

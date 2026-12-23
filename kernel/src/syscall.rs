@@ -12,7 +12,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 64;
+pub const ABI_MINOR: u64 = 65;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -623,10 +623,9 @@ fn mem_map(addr: u64, len: u64, flags: u64) -> (u64, u64) {
 /// transferable.
 fn mem_create(pages: u64) -> (u64, u64) {
     use crate::cap::{Object, flags, rights};
-    use crate::mm::memobj::{CreateError, MemObject};
+    use crate::mm::memobj::CreateError;
     let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
-    let (used, charge) = p.space().object_charge();
-    let obj = match MemObject::create(pages, charge, used, p.page_limit()) {
+    let obj = match p.space().create_object(pages, p.page_limit()) {
         Ok(o) => o,
         Err(CreateError::BadSize) => return (INVALID_ARGUMENT, 0),
         Err(CreateError::Quota | CreateError::NoMemory) => return (NO_MEMORY, 0),

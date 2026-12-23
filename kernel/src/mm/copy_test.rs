@@ -48,7 +48,7 @@ fn phys(space: &AddressSpace, page: u64) -> Option<u64> {
 pub fn test_copy() -> bool {
     let (kept, promised) = (kept_frames(), frame::promised());
     let mut c = Checks(true);
-    let (Ok(a), Ok(object)) = (AddressSpace::new(), MemObject::create(1, &Arc::new(0.into()), 0, LIMIT)) else { return false };
+    let (Ok(a), Ok(object)) = (AddressSpace::new(), MemObject::create(crate::mm::frame::Account::Apps, 1, &Arc::new(0.into()), 0, LIMIT)) else { return false };
     // Pages 0 to 7 written, 8 to 11 untouched, 12 from a memory object, 20 far away.
     c.that("mapped", a.map_new(X, 8, MapFlags::RW, LIMIT).is_ok() && a.map_on_demand(at(8), 4, true, LIMIT).is_ok());
     c.that("far away", a.map_new(at(1 << 20), 1, MapFlags::RW, LIMIT).is_ok() && set(&a, 1 << 20, 99));
@@ -123,7 +123,7 @@ pub fn test_copy_limits() -> bool {
 
     // Memory for the tables and half of the pages: the promises run out in the middle.
     {
-        let mut rest = frame::Promise::new();
+        let mut rest = frame::Promise::new(frame::Account::Apps);
         let (_, free) = frame::stats();
         c.that("little memory", rest.add(free - frame::promised() - N / 2));
         c.that("no memory", matches!(a.copy(LIMIT), Err(MapNewError::NoMemory | MapNewError::Map(_))));
@@ -133,7 +133,7 @@ pub fn test_copy_limits() -> bool {
     // With a copy, all other memory is gone, and both can still write everywhere.
     match a.copy(LIMIT) {
         Ok(b) => {
-            let mut rest = frame::Promise::new();
+            let mut rest = frame::Promise::new(frame::Account::Apps);
             let (_, free) = frame::stats();
             c.that("no memory left", rest.add(free - frame::promised()));
             c.that("writes never fail", (0..N).all(|i| set(&a, i, i) && set(&b, i, 0)));

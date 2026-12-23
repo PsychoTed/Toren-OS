@@ -152,7 +152,7 @@ impl Memory {
 
     /// A new empty table.
     fn table(&mut self) -> Result<u64, MemoryError> {
-        let page = frame::alloc().ok_or(MemoryError::NoMemory)?;
+        let page = frame::alloc_for(frame::Account::Apps).ok_or(MemoryError::NoMemory)?;
         let phys = page.phys();
         self.tables.push(page);
         Ok(phys)

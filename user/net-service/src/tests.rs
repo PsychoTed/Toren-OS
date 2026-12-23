@@ -17,7 +17,7 @@ const SEED: [u8; 8] = [7; 8];
 pub const MS: u64 = 1_000_000;
 pub const MAC: [u8; 6] = [2, 0, 0, 0, 0, 1];
 pub const ROUTER_MAC: EthernetAddress = EthernetAddress([2, 0, 0, 0, 0, 2]);
-const ROUTER: Ipv4Address = Ipv4Address::new(10, 0, 2, 2);
+pub const ROUTER: Ipv4Address = Ipv4Address::new(10, 0, 2, 2);
 pub const GIVEN: Ipv4Address = Ipv4Address::new(10, 0, 2, 15);
 pub const OUTSIDE: Ipv4Address = Ipv4Address::new(192, 0, 2, 7);
 
@@ -41,10 +41,10 @@ pub struct Net {
     asked_time: usize,
     asked_names: usize,
     /// From DHCP. Only the last one answers; the others say nothing, or this error.
-    name_servers: Vec<Ipv4Address>,
-    name_error: Option<u8>,
+    pub name_servers: Vec<Ipv4Address>,
+    pub name_error: Option<u8>,
     /// Instead: what the silent ones were asked, to answer late.
-    late: Vec<(Ipv4Address, u16, Vec<u8>)>,
+    pub late: Vec<(Ipv4Address, u16, Vec<u8>)>,
     room: usize,
     /// Frames with TCP, for the machine in `crate::tcp_tests`.
     pub tcp: Vec<Vec<u8>>,

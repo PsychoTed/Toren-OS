@@ -7,3 +7,4 @@ publish = false
 
 [dependencies]
 libtoren = { path = "../libtoren" }
+toren-time = { path = "../toren-time" }

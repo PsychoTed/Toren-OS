@@ -3,16 +3,18 @@
 //! no unsafe code, so the tests run it on the host against a network of their own.
 #![forbid(unsafe_code)]
 
+use crate::names::Question;
 use crate::neighbours::{CONNECTED_NS, Neighbours, WAITING_NS, next_hop};
 use crate::net_link::{FRAME_MAX, HEADER};
 use crate::ntp::{self, Answer, Random};
 use crate::protocol::{
     CONFIGURING, DNS_SERVERS, ERR_ADDRESS, ERR_BUSY, ERR_MALFORMED, ERR_NOT_FOUND, ERR_OFFLINE,
-    ERR_RIGHT, ERR_TIMEOUT, NAME_MAX, NO_CARRIER, ONLINE, PING_MAX_MS, REMOTE_BYTES, SocketState,
-    Status, TCP, UDP, decode_remote, encode_remote, rights,
+    ERR_RIGHT, ERR_TIMEOUT, ERR_TOO_LONG, NAME_MAX, NAME_PORT, NO_CARRIER, ONLINE, PING_MAX_MS,
+    QUESTION_MAX, REMOTE_BYTES, SocketState, Status, TCP, UDP, decode_remote, encode_remote,
+    rights,
 };
 use crate::tcp::{After, Connections, PER_OWNER, SOCKETS};
-use crate::udp::Sockets;
+use crate::udp::{Peer, Sockets};
 use alloc::{boxed::Box, vec, vec::Vec};
 use smoltcp::iface::{Config, Interface, PollIngressSingleResult, SocketHandle, SocketSet};
 use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium};
@@ -44,6 +46,10 @@ const NAME_SERVER_NS: u64 = 2_000_000_000;
 /// How long a silent name server stays last. The network put it first for a reason: it may be the
 /// one that filters names.
 const NAME_SERVERS_AGAIN_NS: u64 = 300_000_000_000;
+/// When to ask a name server the same again.
+const LOOKUP_AGAIN_NS: u64 = 1_000_000_000;
+/// Questions of one program that wait for an answer.
+const LOOKUPS: usize = 4;
 const TIME_TIMEOUT_NS: u64 = 4_000_000_000;
 /// The dynamic ports, 49152 and up.
 const PORTS: u16 = 0xc000;
@@ -196,6 +202,19 @@ enum Work {
         /// When to ask the next name server.
         next_at: u64,
     },
+    /// A program's own question, to the first name server. `socket` is only for this one.
+    Lookup {
+        /// The program's socket, and the address there that it asked.
+        asker: usize,
+        asked: Peer,
+        socket: SocketHandle,
+        server: IpAddress,
+        question: Question,
+        /// When to ask the same one again, as packets get lost.
+        again_at: u64,
+        /// As for `Resolve`.
+        next_at: u64,
+    },
     /// A question to a time server. Its socket and the hardware address are as for `Ping`.
     Time {
         socket: SocketHandle,
@@ -218,8 +237,18 @@ struct Request {
     deadline: u64,
 }
 
+impl Request {
+    /// When a question about a name goes to the next name server. `None` for the others.
+    fn next_name_server(&self) -> Option<u64> {
+        match self.work {
+            Work::Resolve { next_at, .. } | Work::Lookup { next_at, .. } => Some(next_at),
+            _ => None,
+        }
+    }
+}
+
 /// What became of a request; the error is a code from the protocol.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Outcome {
     Addresses([[u8; 4]; ADDRESSES], usize),
     /// Nanoseconds.
@@ -325,6 +354,38 @@ fn is_host(address: Ipv4Address) -> bool {
         && address.octets()[0] != 0
 }
 
+/// A dynamic port that no UDP socket has, our own ones included. `random` picks it.
+fn free_port(sockets: &SocketSet<'_>, random: [u8; 2]) -> u16 {
+    let used = |port| {
+        let mut all = sockets.iter();
+        all.any(|(_, socket)| {
+            matches!(socket, smoltcp::socket::Socket::Udp(udp) if udp.endpoint().port == port)
+        })
+    };
+    let mut port = PORTS | u16::from_le_bytes(random);
+    while used(port) {
+        port = PORTS | port.wrapping_add(1);
+    }
+    port
+}
+
+/// Sends `question` from a new socket. Its number and port are `random`: a stranger would have to
+/// guess both to answer it.
+fn ask(
+    sockets: &mut SocketSet<'static>,
+    server: IpAddress,
+    question: &mut Question,
+    random: [u8; 4],
+) -> SocketHandle {
+    let [a, b, c, d] = random;
+    let queue = |bytes| udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 2], vec![0; bytes]);
+    let mut socket = udp::Socket::new(queue(FRAME_MAX), queue(QUESTION_MAX));
+    // Neither fails: the socket is new and empty, and the port and the address are valid.
+    let _ = socket.bind(free_port(sockets, [c, d]));
+    let _ = socket.send_slice(question.ask([a, b]), IpEndpoint::new(server, NAME_PORT));
+    sockets.add(socket)
+}
+
 impl Stack {
     /// `mac` must be a unicast address, `mtu` within the link protocol's limits and `random`
     /// really random.
@@ -407,6 +468,7 @@ impl Stack {
         }
         // Before frames come in: `finished` has taken every answered query since the last poll.
         self.skip_silent_name_server(now, random);
+        self.repeat_lookups(now);
         let mut cannot = false;
         let at = instant(now);
         let mut port = Port {
@@ -442,7 +504,9 @@ impl Stack {
             // The next one at the next poll, when `finished` has seen this one's answers.
             self.refusals += 1;
             for request in self.requests.iter_mut().flatten() {
-                if let Work::Resolve { next_at, .. } = &mut request.work {
+                if let Work::Resolve { next_at, .. } | Work::Lookup { next_at, .. } =
+                    &mut request.work
+                {
                     *next_at = now;
                 }
             }
@@ -484,7 +548,7 @@ impl Stack {
         for request in self.requests.iter().flatten() {
             match request.work {
                 Work::Ping { address, .. } | Work::Time { address, .. } => add(address, WAITING_NS),
-                Work::Resolve { .. } => {
+                Work::Resolve { .. } | Work::Lookup { .. } => {
                     let servers = config.dns.into_iter();
                     servers.for_each(|server| add(server.into(), WAITING_NS));
                 }
@@ -588,28 +652,48 @@ impl Stack {
         if self.name_servers.len() < 2 {
             return;
         }
-        let late = |r: &Request| matches!(r.work, Work::Resolve { next_at, .. } if now >= next_at);
+        let late = |r: &Request| r.next_name_server().is_some_and(|at| now >= at);
         if !self.requests.iter().flatten().any(late) {
             return;
         }
         self.name_servers.rotate_left(1);
         self.first_again_at = Some(now.saturating_add(NAME_SERVERS_AGAIN_NS));
-        let socket = self.sockets.get_mut::<dns::Socket>(self.dns);
+        let sockets = &mut self.sockets;
+        let socket = sockets.get_mut::<dns::Socket>(self.dns);
         socket.update_servers(&self.name_servers);
         for request in self.requests.iter_mut().flatten() {
-            let Work::Resolve {
-                query,
-                name,
-                next_at,
-            } = &mut request.work
-            else {
-                continue;
+            let (query, name, next_at) = match &mut request.work {
+                Work::Resolve {
+                    query,
+                    name,
+                    next_at,
+                } => (query, name, next_at),
+                Work::Lookup {
+                    socket,
+                    server,
+                    question,
+                    again_at,
+                    next_at,
+                    ..
+                } => {
+                    // Another number and another port, for the reason below.
+                    if let Some([a, b, c, d, ..]) = seed(random) {
+                        *server = self.name_servers[0];
+                        let asked = ask(sockets, *server, question, [a, b, c, d]);
+                        sockets.remove(core::mem::replace(socket, asked));
+                    }
+                    *again_at = now.saturating_add(LOOKUP_AGAIN_NS);
+                    *next_at = now.saturating_add(NAME_SERVER_NS);
+                    continue;
+                }
+                _ => continue,
             };
             // A seed of its own again: the silent server has seen the first question, and must not
             // be able to work out this one. Without random bytes the first question stays.
             if let Some(seed) = seed(random) {
                 let mut chance = interface(self.mac, self.mtu, seed, now);
                 // Does not fail: the name was good the first time, and there is always a free slot.
+                let socket = sockets.get_mut::<dns::Socket>(self.dns);
                 if let Ok(again) = socket.start_query(chance.context(), name, DnsQueryType::A) {
                     socket.cancel_query(core::mem::replace(query, again));
                 }
@@ -632,17 +716,7 @@ impl Stack {
                 .map(Socket::Tcp),
             UDP if self.config.is_none() => Err(ERR_OFFLINE),
             UDP => {
-                // Our own question for the time has a port too.
-                let used = |port| {
-                    let mut all = self.sockets.iter();
-                    all.any(|(_, socket)| {
-                        matches!(socket, smoltcp::socket::Socket::Udp(udp) if udp.endpoint().port == port)
-                    })
-                };
-                let mut port = PORTS | u16::from_le_bytes(random);
-                while used(port) {
-                    port = PORTS | port.wrapping_add(1);
-                }
+                let port = free_port(&self.sockets, random);
                 self.datagrams
                     .open(&mut self.sockets, owner, port)
                     .map(Socket::Udp)
@@ -705,8 +779,14 @@ impl Stack {
     }
 
     /// How many bytes of `data` were taken. For UDP it is a datagram behind its address, and all
-    /// or nothing.
-    pub fn send(&mut self, socket: Socket, data: &[u8]) -> Result<usize, u32> {
+    /// or nothing. `random` must be new and really random.
+    pub fn send(
+        &mut self,
+        socket: Socket,
+        data: &[u8],
+        random: [u8; 4],
+        now: u64,
+    ) -> Result<usize, u32> {
         let id = match socket {
             Socket::Tcp(id) => return self.connections.send(id, &mut self.sockets, data),
             Socket::Udp(id) => id,
@@ -718,6 +798,10 @@ impl Stack {
         let (address, port) = decode_remote(to).ok_or(ERR_MALFORMED)?;
         let address = Ipv4Address::from(address);
         let owner = self.datagrams.owner(id).ok_or(ERR_OFFLINE)?;
+        if address.is_loopback() && port == NAME_PORT {
+            self.lookup((id, owner), (address, port), payload, random, now)?;
+            return Ok(data.len());
+        }
         self.allowed(owner, address, port)?;
         self.datagrams
             .send(id, &mut self.sockets, (address, port), payload, self.mtu)?;
@@ -756,7 +840,18 @@ impl Stack {
     pub fn release(&mut self, socket: Socket, now: u64) {
         match socket {
             Socket::Tcp(id) => self.connections.release(id, &mut self.sockets, now),
-            Socket::Udp(id) => self.datagrams.release(id),
+            Socket::Udp(id) => {
+                self.datagrams.release(id);
+                for request in &mut self.requests {
+                    if let Some(Work::Lookup { asker, socket, .. }) =
+                        request.as_ref().map(|request| &request.work)
+                        && *asker == id
+                    {
+                        self.sockets.remove(*socket);
+                        *request = None;
+                    }
+                }
+            }
         }
     }
 
@@ -799,14 +894,83 @@ impl Stack {
         self.query(CLOCK, name, seed, now)
     }
 
-    fn query(&mut self, slot: usize, name: &str, seed: [u8; 8], now: u64) -> Result<usize, u32> {
+    /// Sends a program's own question to the name servers. The answer comes to its socket. As with
+    /// a real name server, a question can get lost: programs ask again.
+    fn lookup(
+        &mut self,
+        (asker, owner): (usize, u64),
+        asked: Peer,
+        message: &[u8],
+        random: [u8; 4],
+        now: u64,
+    ) -> Result<(), u32> {
+        if !rights::allows(owner, rights::CONNECT) {
+            return Err(ERR_RIGHT);
+        }
+        if message.len() > QUESTION_MAX {
+            return Err(ERR_TOO_LONG);
+        }
+        let mut question = Question::new(message).ok_or(ERR_MALFORMED)?;
+        let same = |request: &&Request| match request.work {
+            Work::Lookup { asker, .. } => self.datagrams.owner(asker) == Some(owner),
+            _ => false,
+        };
+        let waiting = self.requests.iter().flatten().filter(same).count();
+        let slot = match self.free_slot() {
+            Ok(slot) if waiting < LOOKUPS => slot,
+            Err(ERR_OFFLINE) => return Err(ERR_OFFLINE),
+            _ => return Ok(()),
+        };
+        self.choose_name_servers(now)?;
+        let server = *self.name_servers.first().ok_or(ERR_NOT_FOUND)?;
+        let socket = ask(&mut self.sockets, server, &mut question, random);
+        self.requests[slot] = Some(Request {
+            work: Work::Lookup {
+                asker,
+                asked,
+                socket,
+                server,
+                question,
+                again_at: now.saturating_add(LOOKUP_AGAIN_NS),
+                next_at: now.saturating_add(NAME_SERVER_NS),
+            },
+            deadline: now.saturating_add(RESOLVE_TIMEOUT_NS),
+        });
+        Ok(())
+    }
+
+    /// Asks once more what has got no answer for a while.
+    fn repeat_lookups(&mut self, now: u64) {
+        for request in self.requests.iter_mut().flatten() {
+            if let Work::Lookup {
+                socket,
+                server,
+                question,
+                again_at,
+                ..
+            } = &mut request.work
+                && now >= *again_at
+            {
+                *again_at = now.saturating_add(LOOKUP_AGAIN_NS);
+                let socket = self.sockets.get_mut::<udp::Socket>(*socket);
+                // The first may still wait for the server's hardware address.
+                if socket.send_queue() == 0 {
+                    let to = IpEndpoint::new(*server, NAME_PORT);
+                    let _ = socket.send_slice(question.again(), to);
+                }
+            }
+        }
+    }
+
+    /// Before a question about a name: whom to ask first.
+    fn choose_name_servers(&mut self, now: u64) -> Result<(), u32> {
         if self
             .config
             .is_none_or(|config| config.dns == [[0; 4]; DNS_SERVERS])
         {
             return Err(ERR_NOT_FOUND);
         }
-        let resolving = |r: &Request| matches!(r.work, Work::Resolve { .. });
+        let resolving = |r: &Request| r.next_name_server().is_some();
         if !self.requests.iter().flatten().any(resolving) {
             self.refusals = 0;
             if let Some(config) = self.config
@@ -816,6 +980,11 @@ impl Stack {
                 self.use_name_servers(known.map(|&s| IpAddress::Ipv4(s.into())).collect());
             }
         }
+        Ok(())
+    }
+
+    fn query(&mut self, slot: usize, name: &str, seed: [u8; 8], now: u64) -> Result<usize, u32> {
+        self.choose_name_servers(now)?;
         // The question's number and port, which a stranger who wants to answer it has to guess.
         // smoltcp's generator is not made for secrets: who sees some of its numbers can work out
         // the next ones. So this question gets one of its own, which nobody has seen.
@@ -924,6 +1093,9 @@ impl Stack {
     /// `None`.
     pub fn finished(&mut self, now: u64) -> Option<(usize, Result<Outcome, u32>)> {
         for slot in 0..self.requests.len() {
+            if self.check_lookup(slot, now) {
+                continue;
+            }
             if let Some(result) = self.check(slot, now) {
                 if let Some(Request {
                     work: Work::Ping { socket, .. } | Work::Time { socket, .. },
@@ -938,6 +1110,47 @@ impl Stack {
         None
     }
 
+    /// Whether the slot has a program's own question. Its answer goes to the program's socket.
+    fn check_lookup(&mut self, slot: usize, now: u64) -> bool {
+        let Some(Request {
+            work:
+                Work::Lookup {
+                    asker,
+                    asked,
+                    socket,
+                    server,
+                    question,
+                    ..
+                },
+            deadline,
+        }) = &self.requests[slot]
+        else {
+            return false;
+        };
+        let own = self.sockets.get_mut::<udp::Socket>(*socket);
+        let mut over = self.config.is_none();
+        while let Ok((bytes, meta)) = own.recv() {
+            let from = (meta.endpoint.addr, meta.endpoint.port);
+            if from == (*server, NAME_PORT)
+                && let Some(answer) = question.answer(bytes)
+            {
+                self.from_name_servers = 0;
+                self.datagrams.deliver(*asker, *asked, &answer);
+                over = true;
+                break;
+            }
+        }
+        if !over && now >= *deadline {
+            self.unanswered = Some(self.from_name_servers);
+            over = true;
+        }
+        if over {
+            self.sockets.remove(*socket);
+            self.requests[slot] = None;
+        }
+        true
+    }
+
     fn check(&mut self, slot: usize, now: u64) -> Option<Result<Outcome, u32>> {
         let request = self.requests[slot].as_ref()?;
         let over = if self.config.is_none() {
@@ -947,8 +1160,10 @@ impl Stack {
         } else {
             None
         };
-        match request.work {
-            Work::Resolve { query, .. } => {
+        match &request.work {
+            // `check_lookup`
+            Work::Lookup { .. } => None,
+            &Work::Resolve { query, .. } => {
                 let socket = self.sockets.get_mut::<dns::Socket>(self.dns);
                 match socket.get_query_result(query) {
                     Ok(found) => {
@@ -977,7 +1192,7 @@ impl Stack {
                     }),
                 }
             }
-            Work::Time {
+            &Work::Time {
                 socket,
                 address,
                 nonce,
@@ -996,7 +1211,7 @@ impl Stack {
                 }
                 over.map(Err)
             }
-            Work::Ping {
+            &Work::Ping {
                 socket,
                 address,
                 sequence,
@@ -1037,9 +1252,14 @@ impl Stack {
             .interface
             .poll_at(instant(now), &self.sockets)
             .map(|at| (at.total_micros().max(0) as u64).saturating_mul(1000));
-        let requests = self.requests.iter().flatten().map(|r| match r.work {
-            Work::Resolve { next_at, .. } if self.name_servers.len() > 1 => r.deadline.min(next_at),
-            _ => r.deadline,
+        let others = self.name_servers.len() > 1;
+        let requests = self.requests.iter().flatten().flat_map(|r| {
+            let again = match r.work {
+                Work::Lookup { again_at, .. } => Some(again_at),
+                _ => None,
+            };
+            let next = r.next_name_server().filter(|_| others);
+            [Some(r.deadline), next, again].into_iter().flatten()
         });
         // Nobody waits for those of a connection: they are asked for when something else happens.
         let hops = self.next_hops().into_iter();

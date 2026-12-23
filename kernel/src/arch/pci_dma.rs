@@ -110,7 +110,7 @@ pub(super) fn stage(
         reserve(counter, limit)?;
         charge.assignment = Some(counter.clone());
     }
-    let block = frame::alloc_dma32(order)?;
+    let block = frame::alloc_dma32(frame::Account::Trusted, order)?;
     super::dma_ready(block.phys(), crate::mm::PAGE_SIZE << order);
     let backing = TryArc::new(Backing { block: Some(block), state: AtomicU8::new(PRIVATE) }).ok()?;
     Some(Staged { address, backing, charge })

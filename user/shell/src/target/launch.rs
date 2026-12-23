@@ -21,6 +21,7 @@ use libtoren::{
     process_output, process_spawn, rights,
 };
 use libtoren::{Deadline, keys};
+use toren_settings::Zone;
 
 macro_rules! out {
     ($s:expr, $($arg:tt)*) => {{ let _ = write!($s.out, $($arg)*); }};
@@ -577,6 +578,7 @@ impl Shell {
 
     /// `locale`: the shell's language, the keyboard layout and the time zone.
     pub(super) fn locale(&mut self, args: &str) {
+        let zone = self.zone();
         if json_flag(args).0 {
             let mut code = [0u8; 8];
             let n = self
@@ -589,7 +591,7 @@ impl Shell {
                 j.begin_obj()
                     .field_str("lang", lang)
                     .field_str("keymap", keymap)
-                    .field_str("timezone", "UTC")
+                    .field_str("timezone", zone.name())
                     .end_obj();
             });
         }
@@ -605,11 +607,10 @@ impl Shell {
         {
             self.print_keymap(core::str::from_utf8(&code[..n]).unwrap_or("?"));
         }
-        out!(
-            self,
-            "{} {}\n",
-            self.t(Msg::TimeZone),
-            self.t(Msg::TimeZoneUtc)
-        );
+        let name = match zone {
+            Zone::UTC => self.t(Msg::TimeZoneUtc),
+            zone => zone.name(),
+        };
+        out!(self, "{} {name}\n", self.t(Msg::TimeZone));
     }
 }

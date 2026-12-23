@@ -132,6 +132,10 @@ jobs:
               || { echo "::error::$conf install entry lacks the install cmdline flag"; exit 1; }
             awk '/^\//{ e = ($0 == "/Install Toren OS") } e' "$conf" | grep -q 'module_path: boot():/boot/user/installer$' \
               || { echo "::error::$conf install entry lacks the installer module"; exit 1; }
+            for driver in virtio-blk-driver ahci-driver nvme-driver; do
+              awk '/^\//{ e = ($0 == "/Install Toren OS") } e' "$conf" | grep -q "module_path: boot():/boot/user/$driver\$" \
+                || { echo "::error::$conf install entry lacks $driver"; exit 1; }
+            done
           done
           test -f build/iso_root/boot/user/installer || { echo "::error::installer binary missing from ISO"; exit 1; }
           if grep -q '^/Install ' build/limine-disk.conf; then echo "::error::installed-disk limine.conf has an install entry"; exit 1; fi
