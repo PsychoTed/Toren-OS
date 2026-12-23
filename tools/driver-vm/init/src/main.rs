@@ -7,6 +7,7 @@
 //! `driver-vm: carrier 0` or `1` whenever that changes.
 
 mod frames;
+mod nearby;
 mod wifi;
 
 use frames::{Card, attribute, check, find, forward, open};
