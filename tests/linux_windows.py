@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Start graphical Linux programs in the terminal window of Toren's desktop, and look at the screen.
 
-    linux_windows.py <QEMU monitor socket> <serial log>
+    linux_windows.py <QEMU monitor socket> <serial log> windows|gtk
 
 The programs are on the Toren partition: `linux-window` of linux/tests/programs, whose colours are known, and
 `weston-simple-shm`, a real one with the usual library for windows. Checked are the pictures, that a part of one can
 change, that the program hears of the mouse and the keyboard, a menu, more windows than there is room for, the buttons to close
-and to maximize, and that the windows go with their program. Exit status 0 if all of it was seen; QEMU is stopped at the end in either case.
+and to maximize, and that the windows go with their program. With `gtk` it is `linux-gtk`, a program with GTK 4: typing, a
+drop-down list, a button, and the window's own button to close it. Exit status 0 if all of it was seen; QEMU is stopped at the end in either case.
 """
 import re
 import socket
@@ -37,6 +38,11 @@ WHITE = b"\xff\xff\xff"
 SIDE, BORDER = 250, 20
 # The middle of a title bar's buttons, from the right edge and the top of what is below it.
 CLOSE, MAXIMIZE, BAR = 8, 24, 12
+# The colours of linux/tests/programs/gtk.rs, and how wide its window is: the window as it starts, after typing and after
+# the button was pressed, the text field, the drop-down list, its menu, and the button.
+BEFORE, TYPED, PRESSED_BUTTON, FIELD_TEXT, LIST, LIST_MENU, BUTTON = [
+    bytes.fromhex(c) for c in ("205070", "207030", "702050", "e0d010", "e08010", "8040c0", "c02020")]
+GTK_WIDTH = 400
 # The compositor shows what was sent to it well within this many seconds.
 PATIENCE = 60
 # A place in the terminal window that no other window covers.
@@ -155,9 +161,35 @@ def windows(screen):
     return len(left), highest, screen.count(MIDDLE) == FIELD
 
 
-def test(toren):
-    toren.open_terminal()
+def test_gtk(toren):
+    toren.type_line("linux /linux/bin/linux-gtk")
+    # The curved corners have other colours.
+    row = GTK_WIDTH - 20
 
+    def place(colour):
+        """Where the first long row of the colour begins."""
+        return lambda s: next(s.rows(colour, row), None)
+
+    left, top = toren.wait_until("A window of a GTK program", place(BEFORE))
+    x, y = toren.wait_until("Its text field", place(FIELD_TEXT))
+    toren.click(x + 200, y + 15)
+    for key in "hello":
+        toren.key(key)
+    toren.wait_until("It read what was typed", place(TYPED))
+    x, y = toren.wait_until("Its list", place(LIST))
+    toren.click(x + 200, y + 15)
+    toren.wait_until("The list is open", place(LIST_MENU))
+    toren.key("esc")
+    toren.wait_until("And closed again", lambda s: s.count(LIST_MENU) == 0)
+    x, y = toren.wait_until("Its button", place(BUTTON))
+    toren.click(x + 200, y + 15)
+    toren.wait_until("It was pressed", place(PRESSED_BUTTON))
+    # Its own, in the bar that GTK draws.
+    toren.click(left + GTK_WIDTH - 17, top - 52)
+    toren.wait_until("The window closed", lambda s: s.count(PRESSED_BUTTON) == 0)
+
+
+def test_windows(toren):
     toren.type_line("linux /linux/bin/linux-window")
     whole = [FIELD * 3 // 4] * 4 + [FIELD]
     toren.wait_until(
@@ -240,13 +272,14 @@ def test(toren):
 
 
 def run(test):
-    """Do `test` with a Toren that has started. The exit status."""
+    """Open the desktop and its terminal window, and do `test` there. The exit status."""
     with socket.socket(socket.AF_UNIX) as monitor, tempfile.TemporaryDirectory() as folder:
         toren = Toren(monitor, Path(sys.argv[2]), folder)
         # QEMU has made the socket by then, which it may not have yet when this starts.
         toren.wait_for(b"toren:/>", 120)
         monitor.connect(sys.argv[1])
         try:
+            toren.open_terminal()
             test(toren)
         except TimeoutError as error:
             print(error)
@@ -259,4 +292,4 @@ def run(test):
 
 
 if __name__ == "__main__":
-    sys.exit(run(test))
+    sys.exit(run({"windows": test_windows, "gtk": test_gtk}[sys.argv[3]]))

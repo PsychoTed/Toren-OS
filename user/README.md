@@ -7,7 +7,9 @@ so decoders and descriptor handling can be tested on a Linux host.
 ```sh
 cargo test --locked --manifest-path user/Cargo.toml
 cargo test --locked --manifest-path gui/proto/Cargo.toml
-RUSTFLAGS="-C relocation-model=pic" \
+# The flags are those of `USER_RUSTFLAGS` in the Makefile.
+LIBCRUX_DISABLE_SIMD128=1 LIBCRUX_DISABLE_SIMD256=1 \
+RUSTFLAGS='-C relocation-model=pic --cfg curve25519_dalek_backend="serial"' \
   cargo build --locked --manifest-path user/Cargo.toml --release --target x86_64-unknown-none
 python3 user/check-elf.py user/target/x86_64-unknown-none/release/ipc-demo-{client,server}
 ```

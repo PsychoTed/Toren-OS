@@ -159,6 +159,7 @@ linux-typing             uefi max     2 linux_programs  release
 linux-shell              uefi max     4 linux_shell     release
 linux-wine               uefi max,-smap 4 linux_wine    release
 linux-windows            uefi max     4 linux_windows   release
+linux-gtk                uefi max     4 linux_windows   release
 memory-full              uefi max     2 memory_full     release
 usb-net                  uefi max     2 usb_net         release
 network-time             uefi max     2 network_time    release
@@ -592,11 +593,12 @@ run_case_once() {
             -drive "if=none,id=tfs-disk,format=raw,file=$tfs_disk"
             -device virtio-blk-pci,bus=virtio-port,drive=tfs-disk,disable-legacy=on,disable-modern=off)
     fi
-    if [[ "$name" = @(linux-shell|linux-wine|linux-windows) ]]; then
+    if [[ "$name" = @(linux-shell|linux-wine|linux-windows|linux-gtk) ]]; then
         # The files are already on the Toren partition: copying them there one by one takes minutes.
         local tfs_disk="$OUT/$name-disk.raw" pool="$OUT/$name-pool.raw" files="$LINUX_WINE"
         [[ "$name" = linux-shell ]] && files="$LINUX_SHELL"
         [[ "$name" = linux-windows ]] && files="$LINUX_WINDOWS"
+        [[ "$name" = linux-gtk ]] && files="$LINUX_GTK"
         rm -f "$tfs_disk" "$pool"
         TFS_LINUX_BLOCKS=32768 TFS_LINUX_FOLDER="$PWD/$files" TFS_LINUX_POOL="$PWD/$pool" cargo test --locked --quiet \
             --release --manifest-path user/Cargo.toml -p tfs-server write_linux_test_pool -- --ignored \
@@ -831,8 +833,8 @@ run_case_once() {
         timeout "$TIMEOUT" python3 -I tests/linux_programs.py "$OUT/$name.mon" "$OUT/$name.log" "$LINUX_WINE" "$LINUX_WINE" wine >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
-    if [[ "$name" = linux-windows ]]; then
-        timeout "$TIMEOUT" python3 -I tests/linux_windows.py "$OUT/$name.mon" "$OUT/$name.log" >"$OUT/$name.input" 2>&1 &
+    if [[ "$name" = @(linux-windows|linux-gtk) ]]; then
+        timeout "$TIMEOUT" python3 -I tests/linux_windows.py "$OUT/$name.mon" "$OUT/$name.log" "${name#linux-}" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
     if [[ "$name" = memory-full ]]; then
@@ -877,7 +879,7 @@ run_case_once() {
         wait "$input_pid" || input_rc=$?
     fi
     # These end when their input script has judged the run and stopped QEMU.
-    [[ "$name" = @(linux-programs|linux-libraries|linux-typing|linux-shell|linux-wine|linux-windows|memory-full|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-wifi*) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
+    [[ "$name" = @(linux-programs|linux-libraries|linux-typing|linux-shell|linux-wine|linux-windows|linux-gtk|memory-full|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-wifi*) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
     [[ -n "$events_pid" ]] && wait "$events_pid"
     kill "$wpid" 2>/dev/null
     wait "$wpid" 2>/dev/null
@@ -1423,8 +1425,8 @@ sys.exit(0 if ok else 1)
     fi
     # The right kernel, and (self-test kernel) every self-test in it: a
     # self-test lost to a wrong `cfg` or a mixed-up ISO fails the case.
-    # `linux-programs`, `linux-libraries`, `linux-typing`, `linux-shell`, `linux-wine`, `linux-windows`, `memory-full`, `usb-net`, `network-time`, `usb-log-save`, `driver-vm-usb` and `driver-vm-wifi` are ordinary boots, where the kernel prints no test lines.
-    if [[ "$verdict" = OK && "$name" != @(linux-programs|linux-libraries|linux-typing|linux-shell|linux-wine|linux-windows|memory-full|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-wifi*) ]]; then
+    # `linux-programs`, `linux-libraries`, `linux-typing`, `linux-shell`, `linux-wine`, `linux-windows`, `linux-gtk`, `memory-full`, `usb-net`, `network-time`, `usb-log-save`, `driver-vm-usb` and `driver-vm-wifi` are ordinary boots, where the kernel prints no test lines.
+    if [[ "$verdict" = OK && "$name" != @(linux-programs|linux-libraries|linux-typing|linux-shell|linux-wine|linux-windows|linux-gtk|memory-full|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-wifi*) ]]; then
         local build want_built=0 want_tests=0
         [ "$kernel" = selftest ] && { want_built=1; want_tests=$SELFTESTS; }
         build=$(grep -a -m1 '^TEST: build ' "$OUT/$name.log" | tr -d '\r')
@@ -1723,8 +1725,18 @@ LINUX_WINDOWS=$OUT/linux-windows-disk
 if grep -q '^linux-windows ' <<< "$selected"; then
     rm -rf "$LINUX_WINDOWS"
     linux_programs "$OUT" <<< "linux-window window static"
-    python3 -I tests/window_files.py "$LINUX_WINDOWS" "$OUT/linux-window" ||
+    python3 -I tests/window_files.py "$LINUX_WINDOWS" "$OUT/linux-window" weston-simple-shm ||
         { echo "weston-simple-shm is missing (apt install weston)." >&2; exit 2; }
+fi
+# And for `linux-gtk`: a program with this system's GTK 4, which is LGPL software and only run here.
+LINUX_GTK=$OUT/linux-gtk-disk
+if grep -q '^linux-gtk ' <<< "$selected"; then
+    rm -rf "$LINUX_GTK"
+    # Without the packages with the libraries' header files there are only the names with versions.
+    rustc --edition=2024 -O --target x86_64-unknown-linux-gnu -C strip=symbols -o "$OUT/linux-gtk" \
+        -C link-args="-l:libgtk-4.so.1 -l:libgobject-2.0.so.0 -l:libglib-2.0.so.0" linux/tests/programs/gtk.rs &&
+        python3 -I tests/window_files.py "$LINUX_GTK" "$OUT/linux-gtk" ||
+        { echo "GTK 4 or its font is missing (apt install libgtk-4-1 fonts-dejavu-core)." >&2; exit 2; }
 fi
 
 # The install cases go on with an update (`update_check`), which boots ISOs of its own.
@@ -1779,7 +1791,7 @@ run_case() {
 }
 
 export -f run_case_once run_case tfs_recovery_check extra_boot installed_sum same_files update_check
-export ISO_ROOT TFS_RECOVERY LINUX_PROGRAMS LINUX_DISK LINUX_SHELL LINUX_WINE LINUX_WINDOWS OUT TIMEOUT OVMF KERNEL KERNEL_SELFTEST SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
+export ISO_ROOT TFS_RECOVERY LINUX_PROGRAMS LINUX_DISK LINUX_SHELL LINUX_WINE LINUX_WINDOWS LINUX_GTK OUT TIMEOUT OVMF KERNEL KERNEL_SELFTEST SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
 # Keep the timer and 20-vCPU parking cases away from the parallel batch.
 # DOS-192: the parking case has aborted in QEMU's host RAM code under load.
 # Keep the vCPU count and accelerator, and propagate any repeat abort.
@@ -1826,7 +1838,7 @@ while read -r name _; do
                 grep -aE '^(xhci-driver:|net-service:|Clock:|10\.)' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
                 sed 's/^/      /' "$OUT/$name.input"
                 ;;
-            linux-programs|linux-libraries|linux-typing|linux-shell|linux-wine|linux-windows|memory-full)
+            linux-programs|linux-libraries|linux-typing|linux-shell|linux-wine|linux-windows|linux-gtk|memory-full)
                 echo "      -- What each program printed --"
                 sed 's/^/      /' "$OUT/$name.input"
                 ;;

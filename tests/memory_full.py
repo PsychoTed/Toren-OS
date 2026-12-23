@@ -16,7 +16,6 @@ from linux_windows import run  # noqa: E402
 
 
 def test(toren):
-    toren.open_terminal()
     toren.type_line("run elftest hoard")
     toren.wait_until("All memory is taken", lambda s: red(s) > 100)
     before = toren.look()

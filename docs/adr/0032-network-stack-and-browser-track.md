@@ -179,6 +179,6 @@ root. Network and TLS parsing is hostile-input code; in ring 0 one bug in it is 
 ## Open questions
 
 * Which one or two wired card families get the native drivers ([NETWORK.md](../NETWORK.md))? `hwinfo` in the hardware test logs lists each machine's cards.
-* rustls crypto provider and whether its C/assembly parts are acceptable under the dependency policy.
+* rustls crypto provider: [ADR-0059](0059-tls-for-programs.md) proposes one without C or assembly.
 * Stage 1 scope: is a no-JS browser worth shipping before the Boa-to-DOM bindings exist?
 * DNS privacy default (DNS over HTTPS or TLS) and who chooses the resolver.
