@@ -53,7 +53,7 @@ AAVMF      ?= /usr/share/qemu-efi-aarch64/QEMU_EFI.fd
 # flags for static PIE are given here: the kernel loads each program at a random
 # address (docs/ABI.md "Process startup").
 USER_PROGRAMS := elftest
-USER_WORKSPACE_PROGRAMS := ipc-demo-server ipc-demo-client gui-control-server gui-control-client gui-control-client-alt xhci-driver virtio-blk-driver ahci-driver nvme-driver sdhci-driver part-server tfs-server tfs-client terminal fsread rhai-runner settings-server theme-reader theme-importer shell unlock hello ticker crash acpi-server i2c-hid-driver linux-runtime net-service
+USER_WORKSPACE_PROGRAMS := ipc-demo-server ipc-demo-client gui-control-server gui-control-client gui-control-client-alt xhci-driver virtio-blk-driver ahci-driver nvme-driver sdhci-driver gem-driver part-server tfs-server tfs-client terminal fsread rhai-runner settings-server theme-reader theme-importer shell unlock hello ticker crash acpi-server i2c-hid-driver linux-runtime net-service
 # The driver VM (docs/DRIVER_VM.md): its program, and the Linux that it runs, which is published apart from Toren and
 # fetched into this directory. `make DRIVER_VM=` leaves both out. Test images have it only where a case needs it.
 DRIVER_VM ?= vendor/driver-vm

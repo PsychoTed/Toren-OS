@@ -7,7 +7,7 @@
 //! `net` is the network capability: whoever may send on it can ask for the
 //! status, look up names and ping ([`client_grant`]; only the shell today).
 //! `net-link` is for network drivers, which offer a link through it
-//! ([`driver_grant`]; only the USB driver today).
+//! ([`driver_grant`]): the USB driver, that of the wired port, and the driver VM's monitor.
 //!
 //! The service has no device, no files and no display. A crashed one is
 //! started again on the same endpoints, at most [`MAX_RESTARTS`] times per
@@ -38,6 +38,8 @@ const DRIVER_RIGHTS: u32 = rights::SEND | rights::GRANT;
 pub enum Driver {
     /// Of the USB controller at this PCI address.
     Usb((u16, u8, u8, u8)),
+    /// Of the machine's own network port (`arch::pci::start_network`).
+    Wired,
     #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
     VmHost,
 }

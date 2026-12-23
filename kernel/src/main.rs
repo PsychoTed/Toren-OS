@@ -201,6 +201,7 @@ extern "C" fn kmain2() -> ! {
     }
     if !fs::install_boot() {
         net::start();
+        arch::pci::start_network();
         #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
         virtual_guest::host::start_at_boot();
     }

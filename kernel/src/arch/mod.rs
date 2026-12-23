@@ -34,6 +34,7 @@ mod keymap;
 pub(crate) mod pci;
 mod pci_ahci;
 pub(crate) mod pci_dma;
+mod pci_gem;
 mod pci_irq;
 mod pci_lpss;
 mod pci_nvme;

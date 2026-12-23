@@ -13,6 +13,7 @@ members = [
     "ahci-driver",
     "nvme-driver",
     "sdhci-driver",
+    "gem-driver",
     "part-server",
     "net-service",
     "vm-host",

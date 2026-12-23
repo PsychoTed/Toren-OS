@@ -21,9 +21,10 @@ use ring::{Line, Origin, Ring};
 ///
 /// Not here, since what they write is meant for the user or can be secret: `shell`, `installer`
 /// (recovery key), `unlock`, `tfs-client`, `fsread`, `terminal` and the apps.
-const SOURCES: [&str; 17] = [
+const SOURCES: [&str; 18] = [
     "acpi-server",
     "ahci-driver",
+    "gem-driver",
     "gui-control-server",
     "i2c-hid-driver",
     "image-decoder",

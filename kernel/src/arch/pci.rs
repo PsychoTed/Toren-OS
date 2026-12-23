@@ -1614,6 +1614,32 @@ fn reset_sdhci(function: &Function, access: AliasAccess, wait: &mut dyn FnMut())
     })
 }
 
+fn prepare_gem(device: &Device, function: &Function) -> Result<(), ClaimError> {
+    let step = |name, error| prepare_step_failed(function, "Ethernet", name, error);
+    let slot = super::pci_gem::BAR;
+    let bar = function.bars[slot].ok_or_else(|| step("BAR0 inventory", ClaimError::Handoff))?;
+    if !device.bar_matches(slot, bar) {
+        return Err(step("BAR0 changed since boot", ClaimError::Handoff));
+    }
+    let mut wait = || crate::sched::sleep_ms(1);
+    stop_gem(function, AliasAccess::Immediate, &mut wait).map_err(|error| step("stop", error))?;
+    disable_bus_master(function.config, AliasAccess::Immediate)?;
+    if let Some(offset) = pcie_device_control(|reg| read_ecam(function.config, reg as u64))
+        .map_err(|_| step("PCIe capability", ClaimError::Handoff))?
+        && transactions_pending(read_ecam(function.config, offset as u64)) != Ok(false)
+    {
+        return Err(step("PCIe transactions pending", ClaimError::Handoff));
+    }
+    stop_gem(function, AliasAccess::Immediate, &mut wait).map_err(|error| step("second stop", error))?;
+    prepare_coherent_dma(function.config).map_err(|error| step("No Snoop off", error))
+}
+
+fn stop_gem(function: &Function, access: AliasAccess, wait: &mut dyn FnMut()) -> Result<(), ClaimError> {
+    bar_registers(function, super::pci_gem::BAR, access, XhciWrite::NoReadBack, |size, access| {
+        super::pci_gem::stop(size, access, &mut super::monotonic_ns, wait)
+    })
+}
+
 /// `shutdown`: a normal shutdown notification first (retirement only).
 fn disable_nvme(
     function: &Function, access: AliasAccess, wait: &mut dyn FnMut(), shutdown: bool,
@@ -1804,10 +1830,10 @@ struct FixedSlot {
 }
 
 #[cfg(target_arch = "aarch64")]
-static FIXED: [FixedSlot; 3] = [const {
+static FIXED: [FixedSlot; 4] = [const {
     use core::sync::atomic::{AtomicU32, AtomicU64};
     FixedSlot { config: AtomicU64::new(0), device: AtomicU64::new(0), dma_offset: AtomicU64::new(0), irq: AtomicU32::new(0) }
-}; 3];
+}; 4];
 
 /// Are there fixed controllers? None of them sees the CPU's caches.
 #[cfg(target_arch = "aarch64")]
@@ -1954,6 +1980,8 @@ enum DriverClass {
     Ahci,
     Nvme,
     Sdhci,
+    /// The Raspberry Pi 5's network port.
+    Gem,
     /// Intel LPSS I2C (touchpads, issue #334): registers only, never DMA.
     LpssI2c,
 }
@@ -1969,6 +1997,8 @@ fn driver_class(function: &Function) -> Option<DriverClass> {
         Some(DriverClass::Nvme)
     } else if super::pci_sdhci::is_controller(function.class) {
         Some(DriverClass::Sdhci)
+    } else if super::pci_gem::is_controller(function.vendor, function.class) {
+        Some(DriverClass::Gem)
     } else if super::pci_lpss::i2c_clock(function.vendor, function.product).is_some() {
         Some(DriverClass::LpssI2c)
     } else {
@@ -1980,7 +2010,7 @@ fn driver_class(function: &Function) -> Option<DriverClass> {
 fn dma_page_limit(function: &Function) -> u64 {
     match driver_class(function) {
         Some(DriverClass::Xhci) => (2 * 1024 * 1024) / PAGE_SIZE,
-        Some(DriverClass::VirtioBlock | DriverClass::Ahci | DriverClass::Nvme | DriverClass::Sdhci) => (1024 * 1024) / PAGE_SIZE,
+        Some(DriverClass::VirtioBlock | DriverClass::Ahci | DriverClass::Nvme | DriverClass::Sdhci | DriverClass::Gem) => (1024 * 1024) / PAGE_SIZE,
         // No DMA backing means `pci_enable_bus_master` always refuses.
         Some(DriverClass::LpssI2c) | None => 0,
     }
@@ -2905,6 +2935,15 @@ fn assign_root(
         );
         return Err(error);
     }
+    if driver_class(&function) == Some(DriverClass::Gem)
+        && let Err(error) = prepare_gem(&device, &function)
+    {
+        crate::println!(
+            "PCI: {:04x}:{:02x}:{:02x}.{} Ethernet assignment denied: {:?}",
+            function.segment, function.bus, function.device, function.function, error
+        );
+        return Err(error);
+    }
     if driver_class(&function) == Some(DriverClass::LpssI2c)
         && let Err(error) = prepare_lpss(&device, &function)
     {
@@ -3021,6 +3060,12 @@ fn halt_assigned(class: DriverClass, device: &Device, function: &Function, acces
         DriverClass::Sdhci => function.bars[super::pci_sdhci::BAR]
             .is_some_and(|bar| device.bar_matches(super::pci_sdhci::BAR, bar))
             && reset_sdhci(function, access, &mut || {
+                super::smp_poll();
+                core::hint::spin_loop();
+            }).is_ok(),
+        DriverClass::Gem => function.bars[super::pci_gem::BAR]
+            .is_some_and(|bar| device.bar_matches(super::pci_gem::BAR, bar))
+            && stop_gem(function, access, &mut || {
                 super::smp_poll();
                 core::hint::spin_loop();
             }).is_ok(),
@@ -3196,6 +3241,7 @@ fn reset_device_dma(
                 DriverClass::Ahci => reset_ahci(function, alias, &mut || crate::sched::sleep_ms(1)).map_err(|_| ()),
                 DriverClass::Nvme => disable_nvme(function, alias, &mut || crate::sched::sleep_ms(1), false).map_err(|_| ()),
                 DriverClass::Sdhci => reset_sdhci(function, alias, &mut || crate::sched::sleep_ms(1)).map_err(|_| ()),
+                DriverClass::Gem => stop_gem(function, alias, &mut || crate::sched::sleep_ms(1)).map_err(|_| ()),
                 DriverClass::LpssI2c => stop_lpss(false, function, alias, &mut || crate::sched::sleep_ms(1)).map_err(|_| ()),
             }
         },
@@ -4495,6 +4541,7 @@ pub fn test_scan() -> bool {
         && super::pci_ahci::test()
         && super::pci_nvme::test()
         && super::pci_sdhci::test()
+        && super::pci_gem::test()
         && super::pci_lpss::test()
         && test_xhci_register_bounds()
         && test_subpage_bar()
@@ -4645,6 +4692,24 @@ pub fn start_usb_input() -> usize {
     let started = drivers.len();
     *USB_INPUT.lock() = Some(drivers);
     started
+}
+
+/// Default boot: the driver of the wired network port, if the machine has one that Toren has a
+/// driver for. It runs until shutdown and offers `net-service` a link.
+pub fn start_network() {
+    use crate::programs;
+
+    let found = FUNCTIONS.lock().iter().find(|f| driver_class(f) == Some(DriverClass::Gem)).map(Function::address);
+    let Some(address) = found else { return };
+    let Some(programs::Target::Module(module)) = programs::find_any("gem-driver") else {
+        crate::println!("Network: gem-driver module missing, the network port is off");
+        return;
+    };
+    let Some(link) = crate::net::driver_grant(crate::net::Driver::Wired) else { return };
+    match programs::start_pci_service(module, address, "", &[link]) {
+        Ok(_) => crate::println!("Network: driver started for the wired port"),
+        Err(error) => crate::println!("Network: driver for the wired port not started: {error:?}"),
+    }
 }
 
 pub fn boot_keyboard_probe() -> bool {
