@@ -304,6 +304,7 @@ dependencies = [
  "toren-gui",
  "toren-i18n",
  "toren-settings",
+ "toren-time",
 ]
 
 [[package]]

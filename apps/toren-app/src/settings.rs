@@ -56,7 +56,8 @@ pub fn palette() -> toren_gui::app::Palette {
     }
 }
 
-/// The selected language's tag.
+/// The language in use, as a tag: "en" or "sv". For names that are data and not in the app's own
+/// texts, which follow it by themselves.
 pub fn language() -> &'static str {
     match THEME.read().language() {
         Language::Swedish => "sv",

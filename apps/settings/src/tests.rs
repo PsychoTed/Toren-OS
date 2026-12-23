@@ -5,13 +5,15 @@
 use crate::appearance::{Answer, Job, Page, Worker};
 use crate::export::{snapshot, theme_file};
 use crate::theme;
+use crate::time::{Reading, Time};
 use std::sync::{Arc, Mutex};
 use toren_gui::Size;
 use toren_gui::app::*;
 use toren_settings::import::{Look, Outcome, Trial};
 use toren_settings::logs::{self, Trouble};
 use toren_settings::reader::Rejection;
-use toren_settings::{Key, Theme, ThemeId, ThemeResult, Value, Values, defaults};
+use toren_settings::{HardwareClock, Key, Theme, ThemeId, ThemeResult, Value, Values, defaults};
+use toren_time::Zone;
 
 fn look() -> Values {
     let mut values = defaults();
@@ -138,6 +140,19 @@ fn open_with<L: Fn() -> Option<Values>>(
     logs: Option<LogCalls>,
     language: &str,
 ) -> Ui<Page<L, Calls, LogCalls>> {
+    let time = logs
+        .clone()
+        .map(|calls| Time::new(calls, || Reading::UNKNOWN));
+    open_page(look, worker, time, logs, language)
+}
+
+fn open_page<L: Fn() -> Option<Values>>(
+    look: L,
+    worker: Option<Calls>,
+    time: Option<Time<LogCalls>>,
+    logs: Option<LogCalls>,
+    language: &str,
+) -> Ui<Page<L, Calls, LogCalls>> {
     let environment = Environment {
         language,
         translations: &crate::TRANSLATIONS,
@@ -150,7 +165,7 @@ fn open_with<L: Fn() -> Option<Values>>(
     } else {
         EXPORT_ONLY
     };
-    Ui::new(Page::new(look, worker, logs), environment, size).unwrap()
+    Ui::new(Page::new(look, worker, time, logs), environment, size).unwrap()
 }
 
 fn ui<L: Fn() -> Option<Values>>(look: L, language: &str) -> Ui<Page<L, Calls, LogCalls>> {
@@ -405,7 +420,7 @@ fn a_full_page_fits_its_smallest_window_in_every_language() {
             );
         }
         let button = |n: &&SemanticNode| n.role == SemanticRole::Button;
-        assert_eq!(nodes.iter().filter(button).count(), 15);
+        assert_eq!(nodes.iter().filter(button).count(), 16);
     }
 }
 
@@ -569,5 +584,242 @@ fn the_logs_page_fits_and_warns_before_a_save_in_every_language() {
         }
         let usb = |n: &SemanticNode| n.role == SemanticRole::Label && n.name.contains("USB");
         assert_eq!(nodes.iter().filter(|n| usb(n)).count(), 2, "{language}");
+    }
+}
+
+/// The page Date and time, just opened, on a winter evening in Stockholm.
+struct TimePage {
+    ui: Ui<Page<ReadLook, Calls, LogCalls>>,
+    calls: LogCalls,
+    settings: Arc<Mutex<Option<(Zone, bool)>>>,
+    now: std::time::Duration,
+}
+
+/// 2026-12-23 18:05:55 in Stockholm.
+const EVENING: i64 = 1_798_045_555;
+
+impl TimePage {
+    fn new(language: &'static str) -> Self {
+        let calls = LogCalls::default();
+        let stockholm = Zone::from_name("Europe/Stockholm").unwrap();
+        let settings = Arc::new(Mutex::new(Some((stockholm, false))));
+        let kept = settings.clone();
+        let time = Time::new(calls.clone(), move || {
+            let settings = *kept.lock().unwrap();
+            Reading {
+                settings,
+                now: settings.map(|(zone, _)| zone.date_time(EVENING)),
+                unix: Some(EVENING),
+                language,
+            }
+        });
+        let look: ReadLook = || Some(look());
+        let logs = Some(LogCalls::default());
+        let mut ui = open_page(look, None, Some(time), logs, language);
+        assert_eq!(ui.next_timer(), None);
+        let buttons = ui.semantics().into_iter();
+        let mut buttons = buttons.filter(|n| n.role == SemanticRole::Button);
+        press(&mut ui, &buttons.nth(1).unwrap().name);
+        let now = std::time::Duration::ZERO;
+        Self {
+            ui,
+            calls,
+            settings,
+            now,
+        }
+    }
+
+    fn key(&mut self, code: u16) {
+        self.ui.key(code, true);
+        self.ui.key(code, false);
+    }
+
+    /// Lower case letters and spaces on a US keyboard.
+    fn write(&mut self, text: &str) {
+        for ch in text.chars() {
+            let rows = [
+                (16, "qwertyuiop"),
+                (30, "asdfghjkl"),
+                (44, "zxcvbnm"),
+                (57, " "),
+            ];
+            let found = rows
+                .iter()
+                .find_map(|(first, row)| Some(first + row.find(ch)? as u16));
+            self.key(found.unwrap());
+        }
+    }
+
+    fn rows(&self) -> Vec<SemanticNode> {
+        let nodes = self.ui.semantics().into_iter();
+        nodes.filter(|n| n.role == SemanticRole::ListItem).collect()
+    }
+
+    fn chosen(&self) -> String {
+        let row = self.rows().into_iter().find(|n| n.selected);
+        row.map(|n| n.name).unwrap_or_default()
+    }
+
+    fn jobs(&self) -> Vec<logs::Request> {
+        std::mem::take(&mut self.calls.0.lock().unwrap().0)
+    }
+
+    fn answer(&mut self, answer: Option<logs::Answer>) -> String {
+        self.calls.0.lock().unwrap().1.push(answer);
+        self.ui.tick(self.now);
+        self.now += std::time::Duration::from_secs(1);
+        self.ui.tick(self.now);
+        assert!(self.calls.0.lock().unwrap().1.is_empty(), "not polled");
+        status(&self.ui)
+    }
+
+    fn shows(&self, text: &str) -> bool {
+        self.ui.semantics().iter().any(|n| n.name == text)
+    }
+}
+
+const ENTER: u16 = 28;
+const BACKSPACE: u16 = 14;
+const ESCAPE: u16 = 1;
+const DOWN: u16 = scancode::ARROW_DOWN;
+
+#[test]
+fn the_user_types_a_city_and_presses_enter() {
+    use logs::{Answer, Request};
+    let mut page = TimePage::new("sv");
+    assert!(page.shows("2026-12-23 18:05:55"));
+    assert!(page.shows("Stockholm, Sverige (+01:00)"));
+    assert!(page.chosen().starts_with("Stockholm"), "{}", page.chosen());
+
+    page.write("new y");
+    assert!(page.chosen().starts_with("New York"), "{}", page.chosen());
+    page.key(ENTER);
+    let new_york = Zone::from_name("America/New_York").unwrap();
+    assert_eq!(page.jobs(), [Request::Zone(new_york)]);
+    // One request at a time.
+    page.key(ENTER);
+    assert!(page.jobs().is_empty());
+    *page.settings.lock().unwrap() = Some((new_york, false));
+    let status = page.answer(Some(Answer::Clock(true)));
+    assert_eq!(status, "Toren visar nu tiden i New York.");
+    assert!(page.shows("2026-12-23 12:05:55"));
+    assert!(page.shows("New York, USA (-05:00)"));
+
+    for answer in [Some(Answer::Clock(false)), None] {
+        page.key(DOWN);
+        press(&mut page.ui, "Använd staden");
+        assert_eq!(page.jobs().len(), 1);
+        let status = page.answer(answer);
+        assert!(status.starts_with("Valet kunde inte sparas"), "{status}");
+    }
+}
+
+#[test]
+fn a_search_finds_what_a_user_writes() {
+    for (language, text, city) in [
+        ("en", "stockh", "Stockholm"),
+        // A country, in the user's language or in English.
+        ("sv", "tyskl", "Berlin"),
+        ("sv", "germany", "Berlin"),
+        // Without the marks, and by the second word.
+        ("de", "zuri", "Zürich"),
+        ("en", "angeles", "Los Angeles"),
+        ("sv", "copenh", "Köpenhamn"),
+        ("en", "utc", "UTC"),
+    ] {
+        let mut page = TimePage::new(language);
+        page.write(text);
+        let rows = page.rows();
+        let found = rows.iter().any(|n| n.name.starts_with(city));
+        assert!(found, "{language} {text}: {rows:?}");
+        assert!(rows[0].position.unwrap().1 < 8, "{text}: {:?}", rows[0]);
+    }
+    let mut page = TimePage::new("en");
+    page.write("tockh");
+    assert!(page.rows().is_empty(), "only from the start of a word");
+    page.key(ENTER);
+    press(&mut page.ui, "Use this city");
+    assert!(page.jobs().is_empty());
+    page.key(BACKSPACE);
+    assert!(page.rows().is_empty());
+    page.key(ESCAPE);
+    assert!(page.chosen().starts_with("Stockholm"));
+}
+
+#[test]
+fn every_place_has_a_name_and_a_zone_of_its_own() {
+    for language in ["en", "sv", "de", "fr"] {
+        let places = crate::places::places(language);
+        assert_eq!(places.len(), 419);
+        let mut zones: Vec<_> = places.iter().map(|p| p.zone.raw()).collect();
+        zones.sort_unstable();
+        zones.dedup();
+        assert_eq!(zones.len(), places.len());
+        for place in &places {
+            assert!(!place.city.is_empty());
+            assert_eq!(place.country.is_empty(), place.zone == Zone::UTC);
+        }
+    }
+}
+
+#[test]
+fn the_options_open_on_the_same_page() {
+    use logs::{Answer, Request};
+    const CLOCK: &str = "This computer's own clock shows local time";
+    let mut page = TimePage::new("en");
+    assert!(!page.shows(CLOCK));
+    press(&mut page.ui, "More options");
+    let nodes = page.ui.semantics();
+    let at = nodes.iter().find(|n| n.name == CLOCK).unwrap();
+    assert_eq!((at.checked, at.disabled), (Some(false), false));
+    let at = at.bounds;
+    let (x, y) = ((at.x + at.width / 2) as i32, (at.y + at.height / 2) as i32);
+    page.ui.pointer(x, y, Pointer::Press(Button::Primary));
+    page.ui.pointer(x, y, Pointer::Release(Button::Primary));
+    assert_eq!(page.jobs(), [Request::HardwareClock(HardwareClock::Local)]);
+    page.settings.lock().unwrap().as_mut().unwrap().1 = true;
+    assert_eq!(page.answer(Some(Answer::Clock(true))), "");
+    let nodes = page.ui.semantics();
+    let clock = nodes.iter().find(|n| n.name == CLOCK).unwrap();
+    assert_eq!(clock.checked, Some(true));
+    press(&mut page.ui, "More options");
+    assert!(!page.shows(CLOCK));
+}
+
+#[test]
+fn without_the_settings_service_the_time_page_says_so() {
+    let mut page = TimePage::new("en");
+    *page.settings.lock().unwrap() = None;
+    press(&mut page.ui, "Logs");
+    press(&mut page.ui, "Date and time");
+    let status = status(&page.ui);
+    assert!(status.starts_with("The settings service"), "{status}");
+    press(&mut page.ui, "More options");
+    let nodes = page.ui.semantics();
+    let clock = nodes.iter().find(|n| n.checked.is_some()).unwrap();
+    assert!(clock.disabled, "unknown: nothing to press");
+}
+
+#[test]
+fn the_time_page_fits_in_every_language() {
+    for language in ["en", "sv", "de", "fr"] {
+        let mut page = TimePage::new(language);
+        let mut buttons = page.ui.semantics().into_iter();
+        let more = buttons.rfind(|n| n.role == SemanticRole::Button).unwrap();
+        press(&mut page.ui, &more.name);
+        assert!(page.rows().len() >= 3, "{language}: {}", page.rows().len());
+        let nodes = page.ui.semantics();
+        for node in &nodes {
+            let b = node.bounds;
+            assert!(
+                b.x + b.width <= THEMES.width as _ && b.y + b.height <= THEMES.height as _,
+                "{language}: {node:?}"
+            );
+        }
+        for label in nodes.iter().filter(|n| n.role == SemanticRole::Label) {
+            let lines = label.name.chars().count().div_ceil(62);
+            let height = label.bounds.height as usize;
+            assert!(lines * 22 <= height, "{language}: {}", label.name);
+        }
     }
 }

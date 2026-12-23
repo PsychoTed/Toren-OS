@@ -768,8 +768,8 @@ three times; a call in progress then fails with `PEER_DEAD`.
 **The log worker (ADR-0046 section 5).** An app with the grant `logs` gets a worker of its own: a process
 of the boot module `shell` without a console. It gets exactly `logs` (RECEIVE), `settings` (SEND),
 `system-info` (READ) and a `launcher` that allows operation 10 only. It answers whether the hardware log is
-on, turns it on or off and saves that choice, and does what `log save` does (`toren_settings::logs`,
-protocol 12). It never sends a line of a log. It ends with the app, after a save that is going on. A
+on, turns it on or off and saves that choice, does what `log save` does, and saves the time zone and whether the
+computer's own clock has local time (ADR-0057; `toren_settings::logs`, protocol 12). It never sends a line of a log. It ends with the app, after a save that is going on. A
 crashed worker is started again as the import worker is. The first desktop of a boot also starts one that
 nobody can ask, to apply the saved choice.
 

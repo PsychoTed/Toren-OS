@@ -1,0 +1,669 @@
+# Made by tools/places.py from the IANA time zone database and Unicode CLDR. Do not edit.
+# Countries: code, then the name in en, sv, de, fr (empty: as in English).
+AD	Andorra			Andorre
+AE	United Arab Emirates	Förenade Arabemiraten	Vereinigte Arabische Emirate	Émirats arabes unis
+AF	Afghanistan
+AG	Antigua & Barbuda	Antigua och Barbuda	Antigua und Barbuda	Antigua-et-Barbuda
+AI	Anguilla
+AL	Albania	Albanien	Albanien	Albanie
+AM	Armenia	Armenien	Armenien	Arménie
+AO	Angola
+AQ	Antarctica	Antarktis	Antarktis	Antarctique
+AR	Argentina		Argentinien	Argentine
+AS	American Samoa	Amerikanska Samoa	Amerikanisch-Samoa	Samoa américaines
+AT	Austria	Österrike	Österreich	Autriche
+AU	Australia	Australien	Australien	Australie
+AW	Aruba
+AX	Åland Islands	Åland	Ålandinseln	Îles Åland
+AZ	Azerbaijan	Azerbajdzjan	Aserbaidschan	Azerbaïdjan
+BA	Bosnia & Herzegovina	Bosnien och Hercegovina	Bosnien und Herzegowina	Bosnie-Herzégovine
+BB	Barbados			Barbade
+BD	Bangladesh		Bangladesch
+BE	Belgium	Belgien	Belgien	Belgique
+BF	Burkina Faso
+BG	Bulgaria	Bulgarien	Bulgarien	Bulgarie
+BH	Bahrain			Bahreïn
+BI	Burundi
+BJ	Benin			Bénin
+BL	St. Barthélemy	S:t Barthélemy		Saint-Barthélemy
+BM	Bermuda			Bermudes
+BN	Brunei		Brunei Darussalam
+BO	Bolivia		Bolivien	Bolivie
+BQ	Caribbean Netherlands	Karibiska Nederländerna	Karibische Niederlande	Pays-Bas caribéens
+BR	Brazil	Brasilien	Brasilien	Brésil
+BS	Bahamas
+BT	Bhutan			Bhoutan
+BW	Botswana		Botsuana
+BY	Belarus			Biélorussie
+BZ	Belize
+CA	Canada	Kanada	Kanada
+CC	Cocos (Keeling) Islands	Kokosöarna	Kokosinseln	Îles Cocos
+CD	Congo - Kinshasa	Kongo-Kinshasa	Kongo-Kinshasa	Congo-Kinshasa
+CF	Central African Republic	Centralafrikanska republiken	Zentralafrikanische Republik	République centrafricaine
+CG	Congo - Brazzaville	Kongo-Brazzaville	Kongo-Brazzaville	Congo-Brazzaville
+CH	Switzerland	Schweiz	Schweiz	Suisse
+CI	Côte d’Ivoire	Elfenbenskusten
+CK	Cook Islands	Cooköarna	Cookinseln	Îles Cook
+CL	Chile			Chili
+CM	Cameroon	Kamerun	Kamerun	Cameroun
+CN	China	Kina		Chine
+CO	Colombia		Kolumbien	Colombie
+CR	Costa Rica
+CU	Cuba	Kuba	Kuba
+CV	Cape Verde	Kap Verde	Cabo Verde	Cap-Vert
+CW	Curaçao
+CX	Christmas Island	Julön	Weihnachtsinsel	Île Christmas
+CY	Cyprus	Cypern	Zypern	Chypre
+CZ	Czechia	Tjeckien	Tschechien	Tchéquie
+DE	Germany	Tyskland	Deutschland	Allemagne
+DJ	Djibouti		Dschibuti
+DK	Denmark	Danmark	Dänemark	Danemark
+DM	Dominica			Dominique
+DO	Dominican Republic	Dominikanska republiken	Dominikanische Republik	République dominicaine
+DZ	Algeria	Algeriet	Algerien	Algérie
+EC	Ecuador			Équateur
+EE	Estonia	Estland	Estland	Estonie
+EG	Egypt	Egypten	Ägypten	Égypte
+EH	Western Sahara	Västsahara	Westsahara	Sahara occidental
+ER	Eritrea			Érythrée
+ES	Spain	Spanien	Spanien	Espagne
+ET	Ethiopia	Etiopien	Äthiopien	Éthiopie
+FI	Finland		Finnland	Finlande
+FJ	Fiji		Fidschi	Fidji
+FK	Falkland Islands	Falklandsöarna	Falklandinseln	Îles Malouines
+FM	Micronesia	Mikronesien	Mikronesien	Micronésie
+FO	Faroe Islands	Färöarna	Färöer	Îles Féroé
+FR	France	Frankrike	Frankreich
+GA	Gabon		Gabun
+GB	United Kingdom	Storbritannien	Vereinigtes Königreich	Royaume-Uni
+GD	Grenada			Grenade
+GE	Georgia	Georgien	Georgien	Géorgie
+GF	French Guiana	Franska Guyana	Französisch-Guayana	Guyane française
+GG	Guernsey			Guernesey
+GH	Ghana
+GI	Gibraltar
+GL	Greenland	Grönland	Grönland	Groenland
+GM	Gambia			Gambie
+GN	Guinea			Guinée
+GP	Guadeloupe
+GQ	Equatorial Guinea	Ekvatorialguinea	Äquatorialguinea	Guinée équatoriale
+GR	Greece	Grekland	Griechenland	Grèce
+GS	South Georgia & South Sandwich Islands	Sydgeorgien och Sydsandwichöarna	Südgeorgien und die Südlichen Sandwichinseln	Géorgie du Sud-et-les Îles Sandwich du Sud
+GT	Guatemala
+GU	Guam
+GW	Guinea-Bissau			Guinée-Bissau
+GY	Guyana
+HK	Hong Kong SAR China	Hongkong SAR	Sonderverwaltungsregion Hongkong	R.A.S. chinoise de Hong Kong
+HN	Honduras
+HR	Croatia	Kroatien	Kroatien	Croatie
+HT	Haiti			Haïti
+HU	Hungary	Ungern	Ungarn	Hongrie
+ID	Indonesia	Indonesien	Indonesien	Indonésie
+IE	Ireland	Irland	Irland	Irlande
+IL	Israel			Israël
+IM	Isle of Man			Île de Man
+IN	India	Indien	Indien	Inde
+IO	British Indian Ocean Territory	Brittiska territoriet i Indiska oceanen	Britisches Territorium im Indischen Ozean	Territoire britannique de l’océan Indien
+IQ	Iraq	Irak	Irak	Irak
+IR	Iran
+IS	Iceland	Island	Island	Islande
+IT	Italy	Italien	Italien	Italie
+JE	Jersey
+JM	Jamaica		Jamaika	Jamaïque
+JO	Jordan	Jordanien	Jordanien	Jordanie
+JP	Japan			Japon
+KE	Kenya		Kenia
+KG	Kyrgyzstan	Kirgizistan	Kirgisistan	Kirghizstan
+KH	Cambodia	Kambodja	Kambodscha	Cambodge
+KI	Kiribati
+KM	Comoros	Komorerna	Komoren	Comores
+KN	St. Kitts & Nevis	S:t Kitts och Nevis	St. Kitts und Nevis	Saint-Christophe-et-Niévès
+KP	North Korea	Nordkorea	Nordkorea	Corée du Nord
+KR	South Korea	Sydkorea	Südkorea	Corée du Sud
+KW	Kuwait			Koweït
+KY	Cayman Islands	Caymanöarna	Kaimaninseln	Îles Caïmans
+KZ	Kazakhstan	Kazakstan	Kasachstan
+LA	Laos
+LB	Lebanon	Libanon	Libanon	Liban
+LC	St. Lucia	S:t Lucia		Sainte-Lucie
+LI	Liechtenstein
+LK	Sri Lanka
+LR	Liberia
+LS	Lesotho
+LT	Lithuania	Litauen	Litauen	Lituanie
+LU	Luxembourg	Luxemburg	Luxemburg
+LV	Latvia	Lettland	Lettland	Lettonie
+LY	Libya	Libyen	Libyen	Libye
+MA	Morocco	Marocko	Marokko	Maroc
+MC	Monaco
+MD	Moldova	Moldavien	Republik Moldau	Moldavie
+ME	Montenegro			Monténégro
+MF	St. Martin	Saint-Martin		Saint-Martin
+MG	Madagascar	Madagaskar	Madagaskar
+MH	Marshall Islands	Marshallöarna	Marshallinseln	Îles Marshall
+MK	North Macedonia	Nordmakedonien	Nordmazedonien	Macédoine du Nord
+ML	Mali
+MM	Myanmar (Burma)		Myanmar	Myanmar (Birmanie)
+MN	Mongolia	Mongoliet	Mongolei	Mongolie
+MO	Macao SAR China	Macao SAR	Sonderverwaltungsregion Macau	R.A.S. chinoise de Macao
+MP	Northern Mariana Islands	Nordmarianerna	Nördliche Marianen	Îles Mariannes du Nord
+MQ	Martinique
+MR	Mauritania	Mauretanien	Mauretanien	Mauritanie
+MS	Montserrat
+MT	Malta			Malte
+MU	Mauritius			Maurice
+MV	Maldives	Maldiverna	Malediven
+MW	Malawi
+MX	Mexico	Mexiko	Mexiko	Mexique
+MY	Malaysia			Malaisie
+MZ	Mozambique	Moçambique	Mosambik
+NA	Namibia			Namibie
+NC	New Caledonia	Nya Kaledonien	Neukaledonien	Nouvelle-Calédonie
+NE	Niger
+NF	Norfolk Island	Norfolkön	Norfolkinsel	Île Norfolk
+NG	Nigeria
+NI	Nicaragua
+NL	Netherlands	Nederländerna	Niederlande	Pays-Bas
+NO	Norway	Norge	Norwegen	Norvège
+NP	Nepal			Népal
+NR	Nauru
+NU	Niue
+NZ	New Zealand	Nya Zeeland	Neuseeland	Nouvelle-Zélande
+OM	Oman
+PA	Panama
+PE	Peru			Pérou
+PF	French Polynesia	Franska Polynesien	Französisch-Polynesien	Polynésie française
+PG	Papua New Guinea	Papua Nya Guinea	Papua-Neuguinea	Papouasie-Nouvelle-Guinée
+PH	Philippines	Filippinerna	Philippinen
+PK	Pakistan
+PL	Poland	Polen	Polen	Pologne
+PM	St. Pierre & Miquelon	S:t Pierre och Miquelon	St. Pierre und Miquelon	Saint-Pierre-et-Miquelon
+PN	Pitcairn Islands	Pitcairnöarna	Pitcairninseln	Îles Pitcairn
+PR	Puerto Rico			Porto Rico
+PS	Palestinian Territories	Palestinska territorierna	Palästinensische Autonomiegebiete	Territoires palestiniens
+PT	Portugal
+PW	Palau			Palaos
+PY	Paraguay
+QA	Qatar		Katar
+RE	Réunion			La Réunion
+RO	Romania	Rumänien	Rumänien	Roumanie
+RS	Serbia	Serbien	Serbien	Serbie
+RU	Russia	Ryssland	Russland	Russie
+RW	Rwanda		Ruanda
+SA	Saudi Arabia	Saudiarabien	Saudi-Arabien	Arabie saoudite
+SB	Solomon Islands	Salomonöarna	Salomonen	Îles Salomon
+SC	Seychelles	Seychellerna	Seychellen
+SD	Sudan			Soudan
+SE	Sweden	Sverige	Schweden	Suède
+SG	Singapore		Singapur	Singapour
+SH	St. Helena, Ascension & Tristan da Cunha	S:t Helena	St. Helena	Sainte-Hélène
+SI	Slovenia	Slovenien	Slowenien	Slovénie
+SJ	Svalbard & Jan Mayen	Svalbard och Jan Mayen	Spitzbergen und Jan Mayen	Svalbard et Jan Mayen
+SK	Slovakia	Slovakien	Slowakei	Slovaquie
+SL	Sierra Leone
+SM	San Marino			Saint-Marin
+SN	Senegal			Sénégal
+SO	Somalia			Somalie
+SR	Suriname	Surinam
+SS	South Sudan	Sydsudan	Südsudan	Soudan du Sud
+ST	São Tomé & Príncipe	São Tomé och Príncipe	São Tomé und Príncipe	Sao Tomé-et-Principe
+SV	El Salvador			Salvador
+SX	Sint Maarten			Saint-Martin (partie néerlandaise)
+SY	Syria	Syrien	Syrien	Syrie
+SZ	Eswatini
+TC	Turks & Caicos Islands	Turks- och Caicosöarna	Turks- und Caicosinseln	Îles Turques-et-Caïques
+TD	Chad	Tchad	Tschad	Tchad
+TF	French Southern and Antarctic Lands	Franska sydterritorierna	Französische Süd- und Antarktisgebiete	Terres australes françaises
+TG	Togo
+TH	Thailand			Thaïlande
+TJ	Tajikistan	Tadzjikistan	Tadschikistan	Tadjikistan
+TK	Tokelau	Tokelauöarna
+TL	Timor-Leste	Östtimor		Timor oriental
+TM	Turkmenistan			Turkménistan
+TN	Tunisia	Tunisien	Tunesien	Tunisie
+TO	Tonga
+TR	Türkiye	Turkiet	Türkei	Turquie
+TT	Trinidad & Tobago	Trinidad och Tobago	Trinidad und Tobago	Trinité-et-Tobago
+TV	Tuvalu
+TW	Taiwan			Taïwan
+TZ	Tanzania		Tansania	Tanzanie
+UA	Ukraine	Ukraina
+UG	Uganda			Ouganda
+UM	U.S. Outlying Islands	USA:s yttre öar	Amerikanische Überseeinseln	Îles mineures éloignées des États-Unis
+US	United States	USA	Vereinigte Staaten	États-Unis
+UY	Uruguay
+UZ	Uzbekistan		Usbekistan	Ouzbékistan
+VA	Vatican City	Vatikanstaten	Vatikanstadt	État de la Cité du Vatican
+VC	St. Vincent & Grenadines	S:t Vincent och Grenadinerna	St. Vincent und die Grenadinen	Saint-Vincent-et-les Grenadines
+VE	Venezuela
+VG	British Virgin Islands	Brittiska Jungfruöarna	Britische Jungferninseln	Îles Vierges britanniques
+VI	U.S. Virgin Islands	Amerikanska Jungfruöarna	Amerikanische Jungferninseln	Îles Vierges des États-Unis
+VN	Vietnam			Viêt Nam
+VU	Vanuatu
+WF	Wallis & Futuna	Wallis- och Futunaöarna	Wallis und Futuna	Wallis-et-Futuna
+WS	Samoa
+YE	Yemen	Jemen	Jemen	Yémen
+YT	Mayotte
+ZA	South Africa	Sydafrika	Südafrika	Afrique du Sud
+ZM	Zambia		Sambia	Zambie
+ZW	Zimbabwe		Simbabwe
+
+# Cities: zone, country, then the name in the same languages.
+Africa/Abidjan	CI	Abidjan
+Africa/Accra	GH	Accra
+Africa/Addis_Ababa	ET	Addis Ababa	Addis Abeba	Addis Abeba	Addis-Abeba
+Africa/Algiers	DZ	Algiers	Alger	Algier	Alger
+Africa/Asmara	ER	Asmara
+Africa/Bamako	ML	Bamako
+Africa/Bangui	CF	Bangui
+Africa/Banjul	GM	Banjul
+Africa/Bissau	GW	Bissau
+Africa/Blantyre	MW	Blantyre
+Africa/Brazzaville	CG	Brazzaville
+Africa/Bujumbura	BI	Bujumbura
+Africa/Cairo	EG	Cairo	Kairo	Kairo	Le Caire
+Africa/Casablanca	MA	Casablanca
+Africa/Ceuta	ES	Ceuta
+Africa/Conakry	GN	Conakry
+Africa/Dakar	SN	Dakar
+Africa/Dar_es_Salaam	TZ	Dar es Salaam	Dar es-Salaam	Daressalam
+Africa/Djibouti	DJ	Djibouti		Dschibuti
+Africa/Douala	CM	Douala
+Africa/El_Aaiun	EH	El Aaiún	El-Aaiún		Laâyoune
+Africa/Freetown	SL	Freetown
+Africa/Gaborone	BW	Gaborone
+Africa/Harare	ZW	Harare
+Africa/Johannesburg	ZA	Johannesburg
+Africa/Juba	SS	Juba
+Africa/Kampala	UG	Kampala
+Africa/Khartoum	SD	Khartoum		Khartum
+Africa/Kigali	RW	Kigali
+Africa/Kinshasa	CD	Kinshasa
+Africa/Lagos	NG	Lagos
+Africa/Libreville	GA	Libreville
+Africa/Lome	TG	Lomé
+Africa/Luanda	AO	Luanda
+Africa/Lubumbashi	CD	Lubumbashi
+Africa/Lusaka	ZM	Lusaka
+Africa/Malabo	GQ	Malabo
+Africa/Maputo	MZ	Maputo
+Africa/Maseru	LS	Maseru
+Africa/Mbabane	SZ	Mbabane
+Africa/Mogadishu	SO	Mogadishu		Mogadischu	Mogadiscio
+Africa/Monrovia	LR	Monrovia
+Africa/Nairobi	KE	Nairobi
+Africa/Ndjamena	TD	N’Djamena
+Africa/Niamey	NE	Niamey
+Africa/Nouakchott	MR	Nouakchott
+Africa/Ouagadougou	BF	Ouagadougou
+Africa/Porto-Novo	BJ	Porto-Novo		Porto Novo
+Africa/Sao_Tome	ST	São Tomé
+Africa/Tripoli	LY	Tripoli		Tripolis	Tripoli (Libye)
+Africa/Tunis	TN	Tunis
+Africa/Windhoek	NA	Windhoek
+America/Adak	US	Adak
+America/Anchorage	US	Anchorage
+America/Anguilla	AI	Anguilla
+America/Antigua	AG	Antigua
+America/Araguaina	BR	Araguaína
+America/Argentina/Buenos_Aires	AR	Buenos Aires
+America/Argentina/Catamarca	AR	Catamarca
+America/Argentina/Cordoba	AR	Córdoba
+America/Argentina/Jujuy	AR	Jujuy	San Salvador de Jujuy
+America/Argentina/La_Rioja	AR	La Rioja
+America/Argentina/Mendoza	AR	Mendoza
+America/Argentina/Rio_Gallegos	AR	Río Gallegos
+America/Argentina/Salta	AR	Salta
+America/Argentina/San_Juan	AR	San Juan
+America/Argentina/San_Luis	AR	San Luis
+America/Argentina/Tucuman	AR	Tucumán
+America/Argentina/Ushuaia	AR	Ushuaia			Ushuaïa
+America/Aruba	AW	Aruba
+America/Asuncion	PY	Asunción
+America/Atikokan	CA	Atikokan
+America/Bahia	BR	Bahia
+America/Bahia_Banderas	MX	Bahía de Banderas		Bahia Banderas	Bahia de Banderas
+America/Barbados	BB	Barbados			La Barbade
+America/Belem	BR	Belém
+America/Belize	BZ	Belize
+America/Blanc-Sablon	CA	Blanc-Sablon
+America/Boa_Vista	BR	Boa Vista
+America/Bogota	CO	Bogotá
+America/Boise	US	Boise
+America/Cambridge_Bay	CA	Cambridge Bay
+America/Campo_Grande	BR	Campo Grande
+America/Cancun	MX	Cancún
+America/Caracas	VE	Caracas
+America/Cayenne	GF	Cayenne
+America/Cayman	KY	Cayman	Caymanöarna	Kaimaninseln	Caïmans
+America/Chicago	US	Chicago
+America/Chihuahua	MX	Chihuahua
+America/Ciudad_Juarez	MX	Ciudad Juárez
+America/Costa_Rica	CR	Costa Rica
+America/Coyhaique	CL	Coyhaique
+America/Creston	CA	Creston
+America/Cuiaba	BR	Cuiabá
+America/Curacao	CW	Curaçao
+America/Danmarkshavn	GL	Danmarkshavn
+America/Dawson	CA	Dawson
+America/Dawson_Creek	CA	Dawson Creek
+America/Denver	US	Denver
+America/Detroit	US	Detroit			Détroit
+America/Dominica	DM	Dominica			Dominique
+America/Edmonton	CA	Edmonton
+America/Eirunepe	BR	Eirunepé
+America/El_Salvador	SV	El Salvador
+America/Fort_Nelson	CA	Fort Nelson
+America/Fortaleza	BR	Fortaleza
+America/Glace_Bay	CA	Glace Bay
+America/Goose_Bay	CA	Goose Bay
+America/Grand_Turk	TC	Grand Turk
+America/Grenada	GD	Grenada			Grenade
+America/Guadeloupe	GP	Guadeloupe
+America/Guatemala	GT	Guatemala
+America/Guayaquil	EC	Guayaquil
+America/Guyana	GY	Guyana
+America/Halifax	CA	Halifax
+America/Havana	CU	Havana	Havanna	Havanna	La Havane
+America/Hermosillo	MX	Hermosillo
+America/Indiana/Indianapolis	US	Indianapolis
+America/Indiana/Knox	US	Knox, Indiana			Knox [Indiana]
+America/Indiana/Marengo	US	Marengo, Indiana			Marengo [Indiana]
+America/Indiana/Petersburg	US	Petersburg, Indiana			Petersburg [Indiana]
+America/Indiana/Tell_City	US	Tell City, Indiana			Tell City [Indiana]
+America/Indiana/Vevay	US	Vevay, Indiana			Vevay [Indiana]
+America/Indiana/Vincennes	US	Vincennes, Indiana			Vincennes [Indiana]
+America/Indiana/Winamac	US	Winamac, Indiana			Winamac [Indiana]
+America/Inuvik	CA	Inuvik
+America/Iqaluit	CA	Iqaluit
+America/Jamaica	JM	Jamaica		Jamaika	Jamaïque
+America/Juneau	US	Juneau
+America/Kentucky/Louisville	US	Louisville
+America/Kentucky/Monticello	US	Monticello, Kentucky			Monticello [Kentucky]
+America/Kralendijk	BQ	Kralendijk
+America/La_Paz	BO	La Paz
+America/Lima	PE	Lima
+America/Los_Angeles	US	Los Angeles
+America/Lower_Princes	SX	Lower Prince’s Quarter
+America/Maceio	BR	Maceió
+America/Managua	NI	Managua
+America/Manaus	BR	Manaus			Manaos
+America/Marigot	MF	Marigot
+America/Martinique	MQ	Martinique
+America/Matamoros	MX	Matamoros
+America/Mazatlan	MX	Mazatlán
+America/Menominee	US	Menominee
+America/Merida	MX	Mérida		Merida
+America/Metlakatla	US	Metlakatla
+America/Mexico_City	MX	Mexico City	Ciudad de México	Mexiko-Stadt	Mexico
+America/Miquelon	PM	Saint-Pierre
+America/Moncton	CA	Moncton
+America/Monterrey	MX	Monterrey
+America/Montevideo	UY	Montevideo
+America/Montserrat	MS	Montserrat
+America/Nassau	BS	Nassau
+America/New_York	US	New York
+America/Nome	US	Nome
+America/Noronha	BR	Fernando de Noronha
+America/North_Dakota/Beulah	US	Beulah, North Dakota			Beulah (Dakota du Nord)
+America/North_Dakota/Center	US	Center, North Dakota			Center (Dakota du Nord)
+America/North_Dakota/New_Salem	US	New Salem, North Dakota			New Salem (Dakota du Nord)
+America/Nuuk	GL	Nuuk
+America/Ojinaga	MX	Ojinaga
+America/Panama	PA	Panama
+America/Paramaribo	SR	Paramaribo
+America/Phoenix	US	Phoenix
+America/Port-au-Prince	HT	Port-au-Prince
+America/Port_of_Spain	TT	Port of Spain			Port-d’Espagne
+America/Porto_Velho	BR	Porto Velho
+America/Puerto_Rico	PR	Puerto Rico			Porto Rico
+America/Punta_Arenas	CL	Punta Arenas
+America/Rankin_Inlet	CA	Rankin Inlet
+America/Recife	BR	Recife
+America/Regina	CA	Regina
+America/Resolute	CA	Resolute
+America/Rio_Branco	BR	Rio Branco
+America/Santarem	BR	Santarém
+America/Santiago	CL	Santiago
+America/Santo_Domingo	DO	Santo Domingo			Saint-Domingue
+America/Sao_Paulo	BR	São Paulo
+America/Scoresbysund	GL	Ittoqqortoormiit
+America/Sitka	US	Sitka
+America/St_Barthelemy	BL	St. Barthélemy	Saint-Barthélemy	Saint-Barthélemy	Saint-Barthélemy
+America/St_Johns	CA	St. John’s	Saint John’s		Saint-Jean de Terre-Neuve
+America/St_Kitts	KN	St. Kitts	Saint Kitts		Saint-Christophe
+America/St_Lucia	LC	St. Lucia	Saint Lucia		Sainte-Lucie
+America/St_Thomas	VI	St. Thomas	Saint Thomas		Saint-Thomas
+America/St_Vincent	VC	St. Vincent	Saint Vincent		Saint-Vincent
+America/Swift_Current	CA	Swift Current
+America/Tegucigalpa	HN	Tegucigalpa
+America/Thule	GL	Thule	Qaanaaq		Thulé
+America/Tijuana	MX	Tijuana
+America/Toronto	CA	Toronto
+America/Tortola	VG	Tortola
+America/Vancouver	CA	Vancouver
+America/Whitehorse	CA	Whitehorse
+America/Winnipeg	CA	Winnipeg
+America/Yakutat	US	Yakutat
+Antarctica/Casey	AQ	Casey Station	Casey	Casey	Casey
+Antarctica/Davis	AQ	Davis
+Antarctica/DumontDUrville	AQ	Dumont d’Urville Station	Dumont-d’Urville	Dumont-d’Urville	Dumont-d’Urville
+Antarctica/Macquarie	AU	Macquarie Island	Macquarie	Macquarie	Macquarie
+Antarctica/Mawson	AQ	Mawson Station	Mawson	Mawson	Mawson
+Antarctica/McMurdo	AQ	McMurdo Station	McMurdo	McMurdo	McMurdo
+Antarctica/Palmer	AQ	Palmer Land	Palmer	Palmer	Palmer
+Antarctica/Rothera	AQ	Rothera Station	Rothera	Rothera	Rothera
+Antarctica/Syowa	AQ	Showa Station	Showa	Showa	Showa
+Antarctica/Troll	AQ	Troll Station	Troll	Troll	Troll
+Antarctica/Vostok	AQ	Vostok Station	Vostok	Wostok	Vostok
+Arctic/Longyearbyen	SJ	Longyearbyen
+Asia/Aden	YE	Aden
+Asia/Almaty	KZ	Almaty			Alma Ata
+Asia/Amman	JO	Amman
+Asia/Anadyr	RU	Anadyr
+Asia/Aqtau	KZ	Aktau		Aqtau	Aktaou
+Asia/Aqtobe	KZ	Aqtobe	Aqtöbe	Aktobe	Aktioubinsk
+Asia/Ashgabat	TM	Ashgabat	Asjchabad	Aşgabat	Achgabat
+Asia/Atyrau	KZ	Atyrau			Atyraou
+Asia/Baghdad	IQ	Baghdad	Bagdad	Bagdad	Bagdad
+Asia/Bahrain	BH	Bahrain			Bahreïn
+Asia/Baku	AZ	Baku			Bakou
+Asia/Bangkok	TH	Bangkok
+Asia/Barnaul	RU	Barnaul
+Asia/Beirut	LB	Beirut			Beyrouth
+Asia/Bishkek	KG	Bishkek	Bisjkek	Bischkek	Bichkek
+Asia/Brunei	BN	Brunei		Brunei Darussalam
+Asia/Chita	RU	Chita	Tjita	Tschita	Tchita
+Asia/Colombo	LK	Colombo
+Asia/Damascus	SY	Damascus	Damaskus	Damaskus	Damas
+Asia/Dhaka	BD	Dhaka
+Asia/Dili	TL	Dili
+Asia/Dubai	AE	Dubai			Dubaï
+Asia/Dushanbe	TJ	Dushanbe	Dusjanbe	Duschanbe	Douchanbé
+Asia/Famagusta	CY	Famagusta			Famagouste
+Asia/Gaza	PS	Gaza
+Asia/Hebron	PS	Hebron			Hébron
+Asia/Ho_Chi_Minh	VN	Ho Chi Minh City	Ho Chi Minh-staden	Ho-Chi-Minh-Stadt	Hô-Chi-Minh-Ville
+Asia/Hong_Kong	HK	Hong Kong	Hongkong	Hongkong
+Asia/Hovd	MN	Khovd	Chovd	Chowd
+Asia/Irkutsk	RU	Irkutsk			Irkoutsk
+Asia/Jakarta	ID	Jakarta
+Asia/Jayapura	ID	Jayapura
+Asia/Jerusalem	IL	Jerusalem			Jérusalem
+Asia/Kabul	AF	Kabul			Kaboul
+Asia/Kamchatka	RU	Kamchatka	Kamtjatka	Kamtschatka	Kamtchatka
+Asia/Karachi	PK	Karachi		Karatschi
+Asia/Kathmandu	NP	Kathmandu	Katmandu		Katmandou
+Asia/Khandyga	RU	Khandyga	Chandyga	Chandyga
+Asia/Kolkata	IN	Kolkata		Kalkutta	Calcutta
+Asia/Krasnoyarsk	RU	Krasnoyarsk	Krasnojarsk	Krasnojarsk	Krasnoïarsk
+Asia/Kuala_Lumpur	MY	Kuala Lumpur
+Asia/Kuching	MY	Kuching
+Asia/Kuwait	KW	Kuwait			Koweït
+Asia/Macau	MO	Macao		Macau
+Asia/Magadan	RU	Magadan
+Asia/Makassar	ID	Makassar			Macassar
+Asia/Manila	PH	Manila			Manille
+Asia/Muscat	OM	Muscat	Muskat	Maskat	Mascate
+Asia/Nicosia	CY	Nicosia		Nikosia	Nicosie
+Asia/Novokuznetsk	RU	Novokuznetsk		Nowokuznetsk
+Asia/Novosibirsk	RU	Novosibirsk		Nowosibirsk	Novossibirsk
+Asia/Omsk	RU	Omsk
+Asia/Oral	KZ	Oral			Ouralsk
+Asia/Phnom_Penh	KH	Phnom Penh
+Asia/Pontianak	ID	Pontianak
+Asia/Pyongyang	KP	Pyongyang		Pjöngjang
+Asia/Qatar	QA	Qatar		Katar
+Asia/Qostanay	KZ	Kostanay	Kostanaj	Qostanai	Kostanaï
+Asia/Qyzylorda	KZ	Kyzylorda	Qyzylorda	Qysylorda	Kzyl Orda
+Asia/Riyadh	SA	Riyadh		Riad	Riyad
+Asia/Sakhalin	RU	Sakhalin	Sachalin	Sachalin	Sakhaline
+Asia/Samarkand	UZ	Samarkand			Samarcande
+Asia/Seoul	KR	Seoul			Séoul
+Asia/Shanghai	CN	Shanghai
+Asia/Singapore	SG	Singapore		Singapur	Singapour
+Asia/Srednekolymsk	RU	Srednekolymsk
+Asia/Taipei	TW	Taipei		Taipeh
+Asia/Tashkent	UZ	Tashkent	Tasjkent	Taschkent	Tachkent
+Asia/Tbilisi	GE	Tbilisi		Tiflis	Tbilissi
+Asia/Tehran	IR	Tehran	Teheran	Teheran	Téhéran
+Asia/Thimphu	BT	Thimphu
+Asia/Tokyo	JP	Tokyo		Tokio
+Asia/Tomsk	RU	Tomsk
+Asia/Ulaanbaatar	MN	Ulaanbaatar			Oulan-Bator
+Asia/Urumqi	CN	Ürümqi
+Asia/Ust-Nera	RU	Ust-Nera
+Asia/Vientiane	LA	Vientiane
+Asia/Vladivostok	RU	Vladivostok		Wladiwostok
+Asia/Yakutsk	RU	Yakutsk	Jakutsk	Jakutsk	Iakoutsk
+Asia/Yangon	MM	Yangon		Rangun	Rangoun
+Asia/Yekaterinburg	RU	Yekaterinburg	Jekaterinburg	Jekaterinburg	Ekaterinbourg
+Asia/Yerevan	AM	Yerevan	Jerevan	Eriwan	Erevan
+Atlantic/Azores	PT	Azores	Azorerna	Azoren	Açores
+Atlantic/Bermuda	BM	Bermuda			Bermudes
+Atlantic/Canary	ES	Canaries	Kanarieöarna	Kanaren	Îles Canaries
+Atlantic/Cape_Verde	CV	Cape Verde	Kap Verde	Cabo Verde	Cap-Vert
+Atlantic/Faroe	FO	Faroes	Torshamn	Färöer	Îles Féroé
+Atlantic/Madeira	PT	Madeira			Madère
+Atlantic/Reykjavik	IS	Reykjavik		Reykjavík
+Atlantic/South_Georgia	GS	South Georgia	Sydgeorgien	Südgeorgien	Géorgie du Sud
+Atlantic/St_Helena	SH	St. Helena	Sankt Helena		Sainte-Hélène
+Atlantic/Stanley	FK	Stanley
+Australia/Adelaide	AU	Adelaide			Adélaïde
+Australia/Brisbane	AU	Brisbane
+Australia/Broken_Hill	AU	Broken Hill
+Australia/Darwin	AU	Darwin
+Australia/Eucla	AU	Eucla
+Australia/Hobart	AU	Hobart
+Australia/Lindeman	AU	Lindeman
+Australia/Lord_Howe	AU	Lord Howe Island	Lord Howe	Lord Howe	Lord Howe
+Australia/Melbourne	AU	Melbourne
+Australia/Perth	AU	Perth
+Australia/Sydney	AU	Sydney
+Europe/Amsterdam	NL	Amsterdam
+Europe/Andorra	AD	Andorra			Andorre
+Europe/Astrakhan	RU	Astrakhan		Astrachan
+Europe/Athens	GR	Athens	Aten	Athen	Athènes
+Europe/Belgrade	RS	Belgrade	Belgrad	Belgrad
+Europe/Berlin	DE	Berlin
+Europe/Bratislava	SK	Bratislava
+Europe/Brussels	BE	Brussels	Bryssel	Brüssel	Bruxelles
+Europe/Bucharest	RO	Bucharest	Bukarest	Bukarest	Bucarest
+Europe/Budapest	HU	Budapest
+Europe/Busingen	DE	Büsingen	Büsingen am Hochrhein
+Europe/Chisinau	MD	Chișinău
+Europe/Copenhagen	DK	Copenhagen	Köpenhamn	Kopenhagen	Copenhague
+Europe/Dublin	IE	Dublin
+Europe/Gibraltar	GI	Gibraltar
+Europe/Guernsey	GG	Guernsey			Guernesey
+Europe/Helsinki	FI	Helsinki	Helsingfors
+Europe/Isle_of_Man	IM	Isle of Man			Île de Man
+Europe/Istanbul	TR	Istanbul
+Europe/Jersey	JE	Jersey
+Europe/Kaliningrad	RU	Kaliningrad
+Europe/Kirov	RU	Kirov		Kirow
+Europe/Kyiv	UA	Kyiv	Kiev	Kiew	Kiev
+Europe/Lisbon	PT	Lisbon	Lissabon	Lissabon	Lisbonne
+Europe/Ljubljana	SI	Ljubljana
+Europe/London	GB	London			Londres
+Europe/Luxembourg	LU	Luxembourg	Luxemburg	Luxemburg
+Europe/Madrid	ES	Madrid
+Europe/Malta	MT	Malta			Malte
+Europe/Mariehamn	AX	Mariehamn
+Europe/Minsk	BY	Minsk
+Europe/Monaco	MC	Monaco
+Europe/Moscow	RU	Moscow	Moskva	Moskau	Moscou
+Europe/Oslo	NO	Oslo
+Europe/Paris	FR	Paris
+Europe/Podgorica	ME	Podgorica
+Europe/Prague	CZ	Prague	Prag	Prag
+Europe/Riga	LV	Riga
+Europe/Rome	IT	Rome	Rom	Rom
+Europe/Samara	RU	Samara
+Europe/San_Marino	SM	San Marino			Saint-Marin
+Europe/Sarajevo	BA	Sarajevo
+Europe/Saratov	RU	Saratov		Saratow
+Europe/Simferopol	UA	Simferopol
+Europe/Skopje	MK	Skopje
+Europe/Sofia	BG	Sofia
+Europe/Stockholm	SE	Stockholm
+Europe/Tallinn	EE	Tallinn
+Europe/Tirane	AL	Tirana
+Europe/Ulyanovsk	RU	Ulyanovsk	Uljanovsk	Uljanowsk	Oulianovsk
+Europe/Vaduz	LI	Vaduz
+Europe/Vatican	VA	Vatican	Vatikanen	Vatikan	Le Vatican
+Europe/Vienna	AT	Vienna	Wien	Wien	Vienne
+Europe/Vilnius	LT	Vilnius
+Europe/Volgograd	RU	Volgograd		Wolgograd
+Europe/Warsaw	PL	Warsaw	Warszawa	Warschau	Varsovie
+Europe/Zagreb	HR	Zagreb
+Europe/Zurich	CH	Zurich	Zürich	Zürich
+Indian/Antananarivo	MG	Antananarivo
+Indian/Chagos	IO	Chagos Archipelago	Chagos	Chagos	Chagos
+Indian/Christmas	CX	Christmas Island	Julön	Weihnachtsinsel	Christmas
+Indian/Cocos	CC	Cocos Islands	Kokosöarna	Cocos	Cocos
+Indian/Comoro	KM	Comoros	Komorerna	Komoren	Comores
+Indian/Kerguelen	TF	Kerguelen Islands	Kerguelenöarna	Kerguelen	Kerguelen
+Indian/Mahe	SC	Mahé
+Indian/Maldives	MV	Maldives	Maldiverna	Malediven
+Indian/Mauritius	MU	Mauritius			Maurice
+Indian/Mayotte	YT	Mayotte
+Indian/Reunion	RE	Réunion			La Réunion
+Pacific/Apia	WS	Apia
+Pacific/Auckland	NZ	Auckland
+Pacific/Bougainville	PG	Bougainville
+Pacific/Chatham	NZ	Chatham Islands	Chatham	Chatham	Chatham
+Pacific/Chuuk	FM	Chuuk
+Pacific/Easter	CL	Easter Island	Påskön	Osterinsel	Île de Pâques
+Pacific/Efate	VU	Efate			Éfaté
+Pacific/Fakaofo	TK	Fakaofo
+Pacific/Fiji	FJ	Fiji		Fidschi	Fidji
+Pacific/Funafuti	TV	Funafuti
+Pacific/Galapagos	EC	Galápagos Islands	Galápagos	Galápagos	Galápagos
+Pacific/Gambier	PF	Gambier	Gambieröarna
+Pacific/Guadalcanal	SB	Guadalcanal
+Pacific/Guam	GU	Guam
+Pacific/Honolulu	US	Honolulu
+Pacific/Kanton	KI	Canton Island	Kantonatollen	Canton	Canton
+Pacific/Kiritimati	KI	Kiritimati
+Pacific/Kosrae	FM	Kosrae
+Pacific/Kwajalein	MH	Kwajalein Atoll	Kwajalein	Kwajalein	Kwajalein
+Pacific/Majuro	MH	Majuro
+Pacific/Marquesas	PF	Marquesas Islands	Marquesasöarna	Marquesas	Marquises
+Pacific/Midway	UM	Midway Atoll	Midwayöarna	Midway	Midway
+Pacific/Nauru	NR	Nauru
+Pacific/Niue	NU	Niue
+Pacific/Norfolk	NF	Norfolk Island	Norfolk	Norfolk	Norfolk
+Pacific/Noumea	NC	Nouméa
+Pacific/Pago_Pago	AS	Pago Pago
+Pacific/Palau	PW	Palau			Palaos
+Pacific/Pitcairn	PN	Pitcairn Islands	Pitcairnöarna	Pitcairn	Pitcairn
+Pacific/Pohnpei	FM	Pohnpei
+Pacific/Port_Moresby	PG	Port Moresby
+Pacific/Rarotonga	CK	Rarotonga
+Pacific/Saipan	MP	Saipan
+Pacific/Tahiti	PF	Tahiti
+Pacific/Tarawa	KI	Tarawa
+Pacific/Tongatapu	TO	Tongatapu
+Pacific/Wake	UM	Wake Island	Wake	Wake	Wake
+Pacific/Wallis	WF	Wallis & Futuna	Wallisön
