@@ -1467,6 +1467,42 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_table_on_a_larger_disk_is_read_only() {
+        let old = 64 * MIB as usize;
+        // Where the damage is: the protective MBR's signature, the primary header, its
+        // entries, the header at the old end, and that header's entries.
+        for at in [
+            510,
+            512 + 56,
+            2 * 512 + 5,
+            old - 512 + 56,
+            old - 33 * 512 + 5,
+        ] {
+            let mut img = fresh(512, 64 * MIB);
+            img.data[at] ^= 1;
+            img.data.resize((128 * MIB) as usize, 0);
+            assert!(!read(&mut img).unwrap().writable(), "damage at {at}");
+        }
+    }
+
+    #[test]
+    fn another_systems_disk_on_a_larger_one_offers_nothing_to_write() {
+        const LINUX: Guid = [
+            0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47, 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47,
+            0x7D, 0xE4,
+        ];
+        let mut img = fresh(512, 64 * MIB);
+        let t = read(&mut img).unwrap();
+        let (slot, first, last) = t.toren.unwrap();
+        // The same table with Linux's type on its only partition.
+        add(&mut img, slot as usize, LINUX, first, last);
+        img.data.resize((128 * MIB) as usize, 0);
+        let t = read(&mut img).unwrap();
+        assert_eq!((t.status, t.used, t.toren), (BACKUP_MOVED, 1, None));
+        assert!(!fat_type(Some(&LINUX), 0));
+    }
+
+    #[test]
     fn hostile_header_fields_are_rejected() {
         // Each mutation of a field, with the header CRC fixed up, must make that header
         // invalid; the backup then takes over (or both, then damaged).
