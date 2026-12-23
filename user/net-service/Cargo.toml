@@ -14,6 +14,7 @@ smoltcp = { version = "0.14", default-features = false, features = [
     "socket-dhcpv4",
     "socket-dns",
     "socket-icmp",
+    "socket-udp",
     "dns-max-result-count-4",
     "dns-max-server-count-3",
     "iface-neighbor-cache-count-16",

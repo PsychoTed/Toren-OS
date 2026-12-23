@@ -18,6 +18,7 @@ mod platform;
 mod psci;
 mod rng;
 pub(super) mod rp1;
+mod rp1_net;
 mod sd;
 mod serial;
 pub mod smp;

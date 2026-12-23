@@ -24,8 +24,10 @@ struct Clock {
     tsc_hz: u64,
     lapic_hz: u64,
     source: [u8; 16],
-    /// Year, month, day, hour, minute, second; `None` without an RTC.
+    /// Year, month, day, hour, minute, second; `None` while the clock is not set.
     date: Option<(u16, u8, u8, u8, u8, u8)>,
+    /// The date is from the network and not from the RTC (ABI 0.63).
+    network: bool,
 }
 
 impl Clock {
@@ -38,8 +40,9 @@ impl Clock {
             tsc_hz: r.u64(8),
             lapic_hz: r.u64(16),
             source,
-            date: (r.u8(47) == 1)
+            date: matches!(r.u8(47), 1 | 2)
                 .then(|| (r.u16(40), r.u8(42), r.u8(43), r.u8(44), r.u8(45), r.u8(46))),
+            network: r.u8(47) == 2,
         }
     }
 
@@ -134,11 +137,16 @@ impl Shell {
         });
     }
 
-    /// `time`/`date`: the RTC's date and time in UTC; only the time if the
+    /// `time`/`date`: the date and time in UTC, and whether they are from the network; only the time if the
     /// kernel gives no date (older ABI).
     pub(super) fn time(&mut self, args: &str) {
         let (json, _) = json_flag(args);
-        let date = self.clock().and_then(|c| c.date);
+        let clock = self.clock().unwrap_or_default();
+        let date = clock.date;
+        let from = match clock.network {
+            true => self.t(Msg::FromNetwork),
+            false => "",
+        };
         if json {
             return self.json(|j| {
                 j.begin_obj().key("utc");
@@ -150,11 +158,12 @@ impl Shell {
                     }
                     None => j.null(),
                 };
+                j.field_str("source", if clock.network { "network" } else { "rtc" });
                 j.end_obj();
             });
         }
         match (date, wall_clock_get()) {
-            (Some(d), _) => out!(self, "{} UTC\n", Iso(d, " ")),
+            (Some(d), _) => out!(self, "{} UTC{from}\n", Iso(d, " ")),
             (None, Ok(s)) => out!(
                 self,
                 "{:02}:{:02}:{:02} (RTC)\n",

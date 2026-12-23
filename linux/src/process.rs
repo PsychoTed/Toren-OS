@@ -531,6 +531,9 @@ impl Process {
             nr::__NR_recvmsg => self.recvmsg(host, a, b, c),
             nr::__NR_eventfd => self.eventfd(host, a, 0),
             nr::__NR_eventfd2 => self.eventfd(host, a, b),
+            nr::__NR_timerfd_create => self.timerfd(host, a, b),
+            nr::__NR_timerfd_settime => self.timerfd_settime(host, a, b, c, d),
+            nr::__NR_timerfd_gettime => self.timerfd_gettime(host, a, b),
 
             nr::__NR_select => self.select(host, a, [b, c, d], e),
             nr::__NR_pselect6 => self.pselect(host, a, [b, c, d], e, f),

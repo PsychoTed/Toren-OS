@@ -41,7 +41,7 @@ fn protection(prot: u64, faults: bool) -> Result<Access, Errno> {
 }
 
 /// Which host clock serves a Linux clock.
-fn clock(id: u64) -> Result<Clock, Errno> {
+pub(crate) fn clock(id: u64) -> Result<Clock, Errno> {
     match int(id) {
         raw::CLOCK_REALTIME | raw::CLOCK_REALTIME_COARSE => Ok(Clock::Real),
         raw::CLOCK_MONOTONIC

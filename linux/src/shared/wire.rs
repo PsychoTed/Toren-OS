@@ -9,7 +9,7 @@ use crate::sockets::Socket;
 use crate::{
     Address, Children, Connect, Connection, CounterState, Detail, End, Entry, HostError, Info,
     Kind, Listener, ListenerState, Lock, LockOwner, Metadata, Node, OpenFile, OpenState, Passed,
-    Peer, Pipe, PipeState, Source, Status, Stream, Target, Terminal,
+    Peer, Pipe, PipeState, Source, Status, Stream, Target, Terminal, Timer,
 };
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -208,7 +208,8 @@ structures! {
     OpenState { position flags }
     Lock { owner write start end }
     PipeState { bytes room readers writers reader_changes writer_changes }
-    CounterState { value changes }
+    CounterState { value changes timer }
+    Timer { next interval }
     ListenerState { listening waiting news changes }
     Connection { receive send peer }
     Peer { name program }
@@ -240,6 +241,7 @@ variants! {
         0 ConsoleInput 1 PipeReadable(0: pipe) 2 PipeWritable(0: pipe)
         3 PipeChanged(0: pipe, 1: end, 2: seen) 4 CounterChanged(0: counter, 1: seen)
         5 ListenerChanged(0: listener, 1: seen) 6 Child(0: children) 7 Unlocked(0: file, 1: lock)
+        8 Time(0: time)
     }
     Stream { 0 Output 1 Error }
     Device { 0 Null 1 Zero 2 Random }
@@ -309,6 +311,8 @@ variants! {
         61 CreateMemory(permissions: permissions, seals: seals, now: now)
         62 Seals(file: file)
         63 AddSeals(file: file, seals: seals)
+        64 SetTimer(counter: counter, timer: timer)
+        65 TakeRings(counter: counter, now: now)
     }
 }
 
@@ -341,6 +345,11 @@ impl<'a> Wire<'a> for Object {
                 counter.put(out);
                 one_by_one.put(out);
             }
+            Object::Timer { counter, real } => {
+                8u8.put(out);
+                counter.put(out);
+                real.put(out);
+            }
             Object::File(node) => {
                 5u8.put(out);
                 node.put(out);
@@ -369,6 +378,10 @@ impl<'a> Wire<'a> for Object {
             },
             5 => Object::File(Wire::take(from)?),
             6 => Object::Folder(Wire::take(from)?),
+            8 => Object::Timer {
+                counter: Wire::take(from)?,
+                real: Wire::take(from)?,
+            },
             _ => return None,
         })
     }
@@ -523,6 +536,14 @@ pub enum Call<'a> {
         counter: u64,
         one: bool,
     }, // Option<u64>
+    SetTimer {
+        counter: u64,
+        timer: Timer,
+    }, // Timer
+    TakeRings {
+        counter: u64,
+        now: u64,
+    }, // u64
     Bind {
         address: Address,
     }, // Result<Listener>

@@ -69,7 +69,7 @@ Toren when the kernel has what it needs.
 | 4 | Several processes: `fork`, `execve`, `wait4`; the BusyBox shell | done | [runs](#on-toren) |
 | 5 | Dynamically linked programs (`ld.so`, glibc): Bash, coreutils, Perl, Python with SQLite | done | [runs](#on-toren) |
 | 6 | Threads | done | [up to 16](#on-toren) |
-| 7 | Sockets inside the machine, `select`, `epoll`, `eventfd`; Python's `asyncio` | done, except datagrams | runs |
+| 7 | Sockets inside the machine, `select`, `epoll`, `eventfd`, `timerfd`; Python's `asyncio` | done, except datagrams | runs |
 | 8 | Network | | after 0.9 (ADR-0032) |
 | 9 | A small Windows program in text mode, through Wine | [done](#windows-wine) | [in QEMU](#windows-wine) |
 | 10 | Graphical programs (the Wayland protocol against our window system) | [simple windows](#graphical-programs-wayland) | [to look at](#graphical-programs-wayland), in QEMU |
@@ -316,7 +316,7 @@ Known differences from Linux:
 ### Sockets and waiting for many descriptors
 
 A connected socket is two pipes, one in each direction, so the host needs nothing new for the data. An
-`eventfd` is a counter in the host. Programs find each other by a path, which is a file of its own kind, or by an
+`eventfd` is a counter in the host, and so is a timer that is a file (`timerfd`): the host keeps when it rings, and whoever waits for it waits until then. Programs find each other by a path, which is a file of its own kind, or by an
 abstract name. The host keeps who listens where and who waits to be accepted. On Toren that is part of the
 [shared state](#processes), and only programs that are given the same shared state can reach each other.
 
@@ -330,6 +330,7 @@ tell `epoll` what is new since the last report (`EPOLLET`).
 
 Known differences from Linux:
 
+* A `timerfd` with a time of the clock of the day does not notice when that clock is set.
 * Only `AF_UNIX` with a stream of bytes. Network addresses get `EAFNOSUPPORT`. Sockets that keep messages apart
   (`SOCK_DGRAM`, `SOCK_SEQPACKET`) and names that the system chooses are missing.
 * `MSG_PEEK` does not show the open files that come with a message, an `epoll` cannot be sent (`EOPNOTSUPP`), and two
