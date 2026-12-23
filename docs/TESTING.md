@@ -983,8 +983,9 @@ The QEMU case `linux-windows` starts graphical Linux programs in the terminal wi
 that the windows go with their program.
 
 The QEMU case `linux-gtk` does the same with `linux/tests/programs/gtk.rs`, a small program with GTK 4 (LGPL, only run), which is linked with the
-library of the computer that runs the tests (packages `libgtk-4-1` and `fonts-dejavu-core`). It has colours that are easy to find. Checked are a text field, a
-drop-down list, a button, and the button of its own that closes the window.
+library of the computer that runs the tests (packages `libgtk-4-1`, `foot` and `fonts-dejavu-core`). It has colours that are easy to find. Checked are a text field, a
+drop-down list, a button, and the button of its own that closes the window. After that the Linux terminal `foot` starts `colours.rs` from the same folder in its
+window, which reads a line that was corrected with Backspace, hears of Ctrl+C, and ends.
 
 The QEMU case `usb-log-save` types `log save` on a USB keyboard, the only keyboard there is (`tests/log_save.py`): with no
 stick, with the right one beside another, with two partitions named `TOREN-LOGS` on two sticks and on one, and with a slow

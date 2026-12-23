@@ -1610,15 +1610,18 @@ if grep -q '^linux-windows ' <<< "$selected"; then
     python3 -I tests/window_files.py "$LINUX_WINDOWS" "$OUT/linux-window" weston-simple-shm ||
         { echo "weston-simple-shm is missing (apt install weston)." >&2; exit 2; }
 fi
-# And for `linux-gtk`: a program with this system's GTK 4, which is LGPL software and only run here.
+# And for `linux-gtk`: a program with this system's GTK 4, which is LGPL software and only run here, and its terminal `foot`
+# with a program to run in it.
 LINUX_GTK=$OUT/linux-gtk-disk
 if grep -q '^linux-gtk ' <<< "$selected"; then
     rm -rf "$LINUX_GTK"
     # Without the packages with the libraries' header files there are only the names with versions.
     rustc --edition=2024 -O --target x86_64-unknown-linux-gnu -C strip=symbols -o "$OUT/linux-gtk" \
         -C link-args="-l:libgtk-4.so.1 -l:libgobject-2.0.so.0 -l:libglib-2.0.so.0" linux/tests/programs/gtk.rs &&
-        python3 -I tests/window_files.py "$LINUX_GTK" "$OUT/linux-gtk" ||
-        { echo "GTK 4 or its font is missing (apt install libgtk-4-1 fonts-dejavu-core)." >&2; exit 2; }
+        rustc --edition=2024 -O --target x86_64-unknown-linux-musl -C strip=symbols -o "$OUT/linux-colours" \
+            linux/tests/programs/colours.rs &&
+        python3 -I tests/window_files.py "$LINUX_GTK" "$OUT/linux-gtk" foot "$OUT/linux-colours" ||
+        { echo "GTK 4, its font or foot is missing (apt install libgtk-4-1 fonts-dejavu-core foot)." >&2; exit 2; }
 fi
 
 echo "$selected" | awk '{print $5, $6}' | sort -u | while read -r v k; do make_iso "$v" "$k"; done

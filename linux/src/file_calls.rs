@@ -10,7 +10,7 @@ use crate::paths::{Found, Location, allowed, resolve};
 use crate::shared::is_in_memory;
 use crate::{
     Clock, End, Entry, Errno, Files, Host, HostError, Kind, Metadata, Node, OpenFile, OpenState,
-    Pipes, Process, Source, Stream, Terminal,
+    PairNumber, Pipes, Process, Side, Source, Terminal, pair_calls,
 };
 use alloc::vec::Vec;
 use linux_raw_sys::{general as raw, ioctl};
@@ -148,23 +148,21 @@ impl Process {
         let follow = flags & raw::O_NOFOLLOW == 0 && !exclusive;
         let found = self.find(host, at, &path, follow);
         let absolute = found.as_ref().map_or_else(|_| path.clone(), Found::path);
-        let file = if let Some(device) = device(&absolute) {
+        let terminal = self.open_terminal(host, &absolute, flags)?;
+        let is_new = terminal.is_some();
+        let file = if let Some(terminal) = terminal {
+            terminal
+        } else if let Some(device) = device(&absolute) {
             Object::Device(device)
         } else if let Some(fd) = descriptor(&absolute) {
             self.reopen(host, fd, flags)?
-        } else if absolute == b"/dev/tty" {
-            if host.console_size().is_none() {
-                return Err(Errno::ENXIO);
-            }
-            Object::Console {
-                input: true,
-                output: Some(Stream::Output),
-            }
         } else {
             self.open_found(host, found?, flags, mode)?
         };
         let close_on_exec = flags & raw::O_CLOEXEC != 0;
-        file.hold(host);
+        if !is_new {
+            file.hold(host);
+        }
         let open = Open::new(host, file, flags & STATUS_FLAGS);
         // There is room, as checked above.
         self.files.open(open, self.open_files(), close_on_exec)
@@ -216,10 +214,11 @@ impl Process {
             Object::Socket(_)
             | Object::Counter { .. }
             | Object::Timer { .. }
-            | Object::Epoll(_) => {
+            | Object::Epoll(_)
+            | Object::Pair(_, Side::Screen) => {
                 return Err(Errno::ENXIO);
             }
-            Object::Console { .. } | Object::Device(_) => {}
+            Object::Console { .. } | Object::Device(_) | Object::Pair(..) => {}
         }
         Ok(object)
     }
@@ -388,6 +387,7 @@ impl Process {
             };
         }
         let n = match file {
+            Object::Pair(pair, side) => self.read_pair(host, (*pair, *side), deadline, buf)?,
             Object::Console { input: true, .. } => {
                 let patience = match host.console_size() {
                     Some(_) if deadline != 0 => host.terminal().patience(),
@@ -432,12 +432,12 @@ impl Process {
         at: At,
         data: &[u8],
     ) -> Result<usize, Errno> {
+        let deadline = if flags & raw::O_NONBLOCK != 0 || self.call().now {
+            0
+        } else {
+            u64::MAX
+        };
         if let Some(pipe) = file.pipe(End::Write) {
-            let deadline = if flags & raw::O_NONBLOCK != 0 || self.call().now {
-                0
-            } else {
-                u64::MAX
-            };
             return loop {
                 match host.pipes().write(pipe, data, &mut self.call().passed) {
                     Ok(Some(n)) => break Ok(n),
@@ -455,6 +455,7 @@ impl Process {
             };
         }
         match file {
+            Object::Pair(pair, side) => self.write_pair(host, (*pair, *side), deadline, data),
             Object::Console {
                 output: Some(stream),
                 ..
@@ -628,6 +629,7 @@ impl Process {
         }
         match self.files.get(fd)?.object {
             Object::Console { .. }
+            | Object::Pair(..)
             | Object::Pipe(..)
             | Object::Socket(_)
             | Object::Counter { .. }
@@ -789,7 +791,7 @@ impl Process {
         let open = self.files.get(fd)?;
         let shared = open.shared;
         let end = match &open.object {
-            Object::Console { .. } | Object::Pipe(..) | Object::Socket(_) => {
+            Object::Console { .. } | Object::Pair(..) | Object::Pipe(..) | Object::Socket(_) => {
                 return Err(Errno::ESPIPE);
             }
             Object::Device(_)
@@ -977,6 +979,7 @@ impl Process {
         }
         match &self.files.get(fd)?.object {
             Object::Console { .. } => {}
+            Object::Pair(pair, side) => return self.pair_ioctl(host, (*pair, *side), request, arg),
             object @ (Object::Pipe(..) | Object::Socket(_)) if int(request) == ioctl::FIONREAD => {
                 let pipe = match object {
                     Object::Pipe(pipe, _) => Some(*pipe),
@@ -1036,6 +1039,38 @@ impl Process {
         }
     }
 
+    fn pair_stat(&self, pair: PairNumber, side: Side) -> Stat {
+        let (rdev, permissions) = pair_calls::device(pair, side);
+        let owner = match side {
+            Side::Screen => 0,
+            Side::Program => self.config.user,
+        };
+        Stat {
+            dev: 2,
+            ino: rdev,
+            nlink: 1,
+            mode: raw::S_IFCHR | permissions,
+            uid: owner,
+            gid: owner,
+            rdev,
+            ..Stat::default()
+        }
+    }
+
+    /// What `path` says about a pseudoterminal, if it leads to one.
+    fn pair_at(&self, host: &mut impl Host, path: &[u8]) -> Option<Result<Stat, Errno>> {
+        if pair_calls::is_screen(path) {
+            return Some(Ok(self.pair_stat(0, Side::Screen)));
+        }
+        let pair = pair_calls::number(path)?;
+        let exists = host.pipes().has_pair(pair);
+        Some(if exists {
+            Ok(self.pair_stat(pair, Side::Program))
+        } else {
+            Err(Errno::ENOENT)
+        })
+    }
+
     fn device_stat(&self, device: Device) -> Stat {
         let rdev = match device {
             Device::Null => 0x103,
@@ -1077,6 +1112,7 @@ impl Process {
                     ..Stat::default()
                 }
             }
+            Object::Pair(pair, side) => self.pair_stat(pair, side),
             Object::Pipe(pipe, _) => {
                 let mode = raw::S_IFIFO | 0o600;
                 Stat {
@@ -1175,6 +1211,9 @@ impl Process {
         if let Some(device) = device(&absolute) {
             return Ok(self.device_stat(device));
         }
+        if let Some(stat) = self.pair_at(host, &absolute) {
+            return stat;
+        }
         if let Some(fd) = descriptor(&absolute) {
             return self.open_stat(host, fd).map_err(|_| Errno::ENOENT);
         }
@@ -1226,7 +1265,8 @@ impl Process {
         }
         let found = self.find(host, at, &path, int(flags) & raw::AT_SYMLINK_NOFOLLOW == 0);
         let absolute = found.as_ref().map_or_else(|_| path.clone(), Found::path);
-        if device(&absolute).is_some() {
+        let pair = self.pair_at(host, &absolute).transpose()?;
+        if device(&absolute).is_some() || pair.is_some() {
             return if wanted & raw::X_OK == 0 {
                 Ok(0)
             } else {
@@ -1292,7 +1332,11 @@ impl Process {
         match rest {
             b"" => Some(Err(Errno::EINVAL)),
             b"/exe" => Some(Ok(self.name.clone())),
-            _ => None,
+            _ => match self.files.get(descriptor(path)?).ok()?.object {
+                // `ttyname` finds the name of a terminal in this way.
+                Object::Pair(pair, side) => Some(Ok(pair_calls::path(pair, side))),
+                _ => None,
+            },
         }
     }
 

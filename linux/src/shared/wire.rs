@@ -8,8 +8,9 @@ use crate::paths::Location;
 use crate::sockets::Socket;
 use crate::{
     Address, Children, Connect, Connection, CounterState, Detail, End, Entry, HostError, Info,
-    Kind, Listener, ListenerState, Lock, LockOwner, Metadata, Node, OpenFile, OpenState, Passed,
-    Peer, Pipe, PipeState, Source, Status, Stream, Target, Terminal, Timer,
+    Kind, Listener, ListenerState, Lock, LockOwner, Metadata, Node, OpenFile, OpenState,
+    PairChange, PairNumber, PairState, Passed, Peer, Pipe, PipeState, Session, Side, Source,
+    Status, Stream, Target, Terminal, Timer,
 };
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -150,6 +151,17 @@ macro_rules! tuples {
         })*
     };
 }
+
+impl<'a, T: Wire<'a>, const N: usize> Wire<'a> for [T; N] {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.iter().for_each(|item| item.put(out));
+    }
+
+    fn take(from: &mut &'a [u8]) -> Option<Self> {
+        let items: Option<Vec<T>> = (0..N).map(|_| T::take(from)).collect();
+        items?.try_into().ok()
+    }
+}
 tuples!((A B)(A B C));
 
 /// All fields of a structure, in this order.
@@ -208,6 +220,10 @@ structures! {
     OpenState { position flags }
     Lock { owner write start end }
     PipeState { bytes room readers writers reader_changes writer_changes }
+    PairState {
+        bytes readable writable hung_up read_changes write_changes terminal size locked session foreground
+    }
+    Session { number console }
     CounterState { value changes timer }
     Timer { next interval }
     ListenerState { listening waiting news changes }
@@ -228,6 +244,11 @@ variants! {
     Kind { 0 File 1 Folder 2 Link 3 Socket }
     LockOwner { 0 Program 1 Open(0: open) 2 Whole(0: open) }
     End { 0 Read 1 Write }
+    Side { 0 Screen 1 Program }
+    PairChange {
+        0 Terminal(0: terminal) 1 Size(0: size) 2 Locked(0: locked) 3 Stopped(0: stopped)
+        4 Owner(session: session, foreground: foreground) 5 DropInput 6 DropOutput 7 NoOwner
+    }
     Address { 0 File(0: node) 1 Name(0: name) 2 WindowServer }
     Connect { 0 Done(0: connection) 1 Full(0: listener, 1: changes) }
     Target { 0 Process(0: pid) 1 Group(0: group) 2 Others }
@@ -241,11 +262,12 @@ variants! {
         0 ConsoleInput 1 PipeReadable(0: pipe) 2 PipeWritable(0: pipe)
         3 PipeChanged(0: pipe, 1: end, 2: seen) 4 CounterChanged(0: counter, 1: seen)
         5 ListenerChanged(0: listener, 1: seen) 6 Child(0: children) 7 Unlocked(0: file, 1: lock)
-        8 Time(0: time)
+        8 Time(0: time) 9 PairReadable(0: pair, 1: side) 10 PairWritable(0: pair, 1: side)
+        11 PairChanged(0: pair, 1: side, 2: seen)
     }
     Stream { 0 Output 1 Error }
     Device { 0 Null 1 Zero 2 Random }
-    Hold { 0 Node(0: node) 1 Open(0: open) 2 End(0: pipe, 1: end) 3 Listener(0: listener) 4 Counter(0: counter) }
+    Hold { 0 Node(0: node) 1 Open(0: open) 2 End(0: pipe, 1: end) 3 Listener(0: listener) 4 Counter(0: counter) 5 Pair(0: pair, 1: side) }
     Call<'a> {
         0 Root
         1 Lookup(folder: folder, name: name)
@@ -313,6 +335,16 @@ variants! {
         63 AddSeals(file: file, seals: seals)
         64 SetTimer(counter: counter, timer: timer)
         65 TakeRings(counter: counter, now: now)
+        66 CreatePair
+        67 OpenPair(pair: pair, unlock: unlock)
+        68 Pair(pair: pair, side: side)
+        69 PairOf(session: session)
+        70 ReadPair(pair: pair, side: side, len: len)
+        71 WritePair(pair: pair, side: side, data: data)
+        72 ChangePair(pair: pair, change: change)
+        73 Session(of: of)
+        74 NewSession
+        75 HasPair(pair: pair)
     }
 }
 
@@ -350,6 +382,11 @@ impl<'a> Wire<'a> for Object {
                 counter.put(out);
                 real.put(out);
             }
+            Object::Pair(pair, side) => {
+                9u8.put(out);
+                pair.put(out);
+                side.put(out);
+            }
             Object::File(node) => {
                 5u8.put(out);
                 node.put(out);
@@ -382,6 +419,7 @@ impl<'a> Wire<'a> for Object {
                 counter: Wire::take(from)?,
                 real: Wire::take(from)?,
             },
+            9 => Object::Pair(Wire::take(from)?, Wire::take(from)?),
             _ => return None,
         })
     }
@@ -567,7 +605,41 @@ pub enum Call<'a> {
     Accept {
         listener: Listener,
     }, // Option<Connection>
-    Parent, // u32
+    CreatePair, // Result<PairNumber>
+    OpenPair {
+        pair: PairNumber,
+        unlock: bool,
+    }, // Result<()>
+    Pair {
+        pair: PairNumber,
+        side: Side,
+    }, // PairState
+    PairOf {
+        session: u32,
+    }, // Option<PairNumber>
+    ReadPair {
+        pair: PairNumber,
+        side: Side,
+        len: u64,
+    }, // Result<Option<&[u8]>>
+    WritePair {
+        pair: PairNumber,
+        side: Side,
+        data: &'a [u8],
+    }, // Result<Option<usize>>
+    /// No answer.
+    ChangePair {
+        pair: PairNumber,
+        change: PairChange,
+    },
+    Session {
+        of: Target,
+    }, // Result<Session>
+    NewSession, // Result<()>
+    HasPair {
+        pair: PairNumber,
+    }, // bool
+    Parent,     // u32
     Group {
         pid: u32,
     }, // Result<u32>

@@ -7,7 +7,8 @@ The programs are on the Toren partition: `linux-window` of linux/tests/programs,
 `weston-simple-shm`, a real one with the usual library for windows. Checked are the pictures, that a part of one can
 change, that the program hears of the mouse and the keyboard, a menu, more windows than there is room for, the buttons to close
 and to maximize, and that the windows go with their program. With `gtk` it is `linux-gtk`, a program with GTK 4: typing, a
-drop-down list, a button, and the window's own button to close it. Exit status 0 if all of it was seen; QEMU is stopped at the end in either case.
+drop-down list, a button, and the window's own button to close it. Then the Linux terminal `foot`, with a program in it that
+reads a line and hears of Ctrl+C. Exit status 0 if all of it was seen; QEMU is stopped at the end in either case.
 """
 import re
 import socket
@@ -43,6 +44,8 @@ CLOSE, MAXIMIZE, BAR = 8, 24, 12
 BEFORE, TYPED, PRESSED_BUTTON, FIELD_TEXT, LIST, LIST_MENU, BUTTON = [
     bytes.fromhex(c) for c in ("205070", "207030", "702050", "e0d010", "e08010", "8040c0", "c02020")]
 GTK_WIDTH = 400
+# The colours of linux/tests/programs/colours.rs in a Linux terminal: at first, after a line and after Ctrl+C.
+WAITS, READ, INTERRUPTED = [bytes.fromhex(c) for c in ("402090", "904010", "109060")]
 # The compositor shows what was sent to it well within this many seconds.
 PATIENCE = 60
 # A place in the terminal window that no other window covers.
@@ -187,6 +190,20 @@ def test_gtk(toren):
     # Its own, in the bar that GTK draws.
     toren.click(left + GTK_WIDTH - 17, top - 52)
     toren.wait_until("The window closed", lambda s: s.count(PRESSED_BUTTON) == 0)
+
+    toren.click(*TERMINAL)
+    toren.type_line("linux /linux/bin/foot -c /dev/null /bin/linux-colours")
+    # Wider than that in any size of letters.
+    left, top = toren.wait_until("A program in a Linux terminal", lambda s: next(s.rows(WAITS, 300), None))
+    toren.click(left + 200, top + 100)
+    # The first letter is taken back.
+    for key in ["x", "backspace", *"hello", "ret"]:
+        toren.key(key)
+    toren.wait_until("It read a line", lambda s: next(s.rows(READ, 300), None))
+    toren.key("ctrl-c")
+    toren.wait_until("It was interrupted", lambda s: next(s.rows(INTERRUPTED, 300), None))
+    toren.key("ret")
+    toren.wait_until("The terminal closed with it", lambda s: s.count(INTERRUPTED) == 0)
 
 
 def test_windows(toren):

@@ -641,6 +641,7 @@ impl Process {
             nr::__NR_getpgrp => self.getpgid(host, 0),
             nr::__NR_getpgid => self.getpgid(host, a),
             nr::__NR_setpgid => self.setpgid(host, a, b),
+            nr::__NR_getsid => self.getsid(host, a),
             nr::__NR_setsid => self.setsid(host),
             nr::__NR_wait4 => self.wait4(host, a, b, c, d),
             nr::__NR_getuid | nr::__NR_geteuid | nr::__NR_getgid | nr::__NR_getegid => {

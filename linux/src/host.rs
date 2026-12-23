@@ -339,6 +339,61 @@ pub enum Connect {
     Full(Listener, u64),
 }
 
+/// The host's name for a pseudoterminal, `/dev/pts/<number>`: the lowest one that is free.
+pub type PairNumber = u32;
+
+/// The two ends of a pseudoterminal.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Side {
+    /// `/dev/ptmx`: the program that shows the output and sends the keys.
+    Screen,
+    /// `/dev/pts/<number>`: programs that have it as their terminal.
+    Program,
+}
+
+/// What one side of a pseudoterminal finds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PairState {
+    /// How many bytes this side can read.
+    pub bytes: usize,
+    /// A read or write would not wait.
+    pub readable: bool,
+    pub writable: bool,
+    /// The other side is gone: for programs for good, for the screen until a program opens it again.
+    pub hung_up: bool,
+    /// Count what matters to a reader and to a writer on this side.
+    pub read_changes: u64,
+    pub write_changes: u64,
+    pub terminal: Terminal,
+    /// `struct winsize`: rows, columns, and the size in pixels. The host only keeps it.
+    pub size: [u16; 4],
+    /// Programs cannot open it by its name yet.
+    pub locked: bool,
+    /// The session that it belongs to, and the group that gets its signals. 0 for none.
+    pub session: u32,
+    pub foreground: u32,
+}
+
+/// Something new for a pseudoterminal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PairChange {
+    Terminal(Terminal),
+    /// The foreground group gets `SIGWINCH` if it is another size.
+    Size([u16; 4]),
+    Locked(bool),
+    /// Programs cannot write until it goes on.
+    Stopped(bool),
+    Owner {
+        session: u32,
+        foreground: u32,
+    },
+    /// The foreground group gets `SIGHUP`, and the pair belongs to nobody.
+    NoOwner,
+    /// Forget what programs have not read, or what the screen has not.
+    DropInput,
+    DropOutput,
+}
+
 /// Pipes and what else connects programs. Several programs can hold the ends of one, so nothing here waits.
 pub trait Pipes {
     /// A new pipe with both ends held once.
@@ -399,6 +454,36 @@ pub trait Pipes {
     fn hold_listener(&mut self, listener: Listener);
     /// The address is free, and nobody can connect, when nobody holds the listener.
     fn release_listener(&mut self, listener: Listener);
+
+    /// A new pseudoterminal, locked, whose screen is held once. The host sends the signals of its keys.
+    fn create_pair(&mut self) -> Result<PairNumber, HostError>;
+    /// Hold the side of the programs. `NotFound` if there is no such pair or its screen is gone, `Io` if it
+    /// is locked and `unlock` is false.
+    fn open_pair(&mut self, pair: PairNumber, unlock: bool) -> Result<(), HostError>;
+    /// Whether [`Pipes::open_pair`] finds it.
+    fn has_pair(&mut self, pair: PairNumber) -> bool;
+    fn hold_pair(&mut self, pair: PairNumber, side: Side);
+    /// When nobody holds the screen, the first program of the session gets `SIGHUP`. The pair is gone when nobody holds any side.
+    fn release_pair(&mut self, pair: PairNumber, side: Side);
+    fn pair(&mut self, pair: PairNumber, side: Side) -> PairState;
+    /// The one that belongs to this session.
+    fn pair_of(&mut self, session: u32) -> Option<PairNumber>;
+    /// `None` when there is nothing yet. Programs get at most one line, if they want lines, and 0 bytes at
+    /// the end of the input or without a screen. The screen gets `Io` when no program is left.
+    fn read_pair(
+        &mut self,
+        pair: PairNumber,
+        side: Side,
+        buf: &mut [u8],
+    ) -> Result<Option<usize>, HostError>;
+    /// `None` when there is no room, `Io` for programs without a screen.
+    fn write_pair(
+        &mut self,
+        pair: PairNumber,
+        side: Side,
+        data: &[u8],
+    ) -> Result<Option<usize>, HostError>;
+    fn change_pair(&mut self, pair: PairNumber, change: PairChange);
 }
 
 /// Which programs a signal goes to.
@@ -408,6 +493,15 @@ pub enum Target {
     Group(u32),
     /// Every program that this one may reach, except itself.
     Others,
+}
+
+/// The programs that one terminal can control.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Session {
+    /// That of the program that began it.
+    pub number: u32,
+    /// The console belongs to it.
+    pub console: bool,
 }
 
 /// Which children a program waits for.
@@ -431,9 +525,14 @@ pub trait Processes {
     /// The parent's number, 0 when it is not a Linux program.
     fn parent(&mut self) -> u32;
     fn group(&mut self, pid: u32) -> Result<u32, HostError>;
-    /// Only for the program itself and its children, else `NotFound`. `Denied` when nobody is in
-    /// the group and it does not get the number of the program.
+    /// Only for the program itself and its children, else `NotFound`. `Denied` when nobody in the
+    /// session is in the group and it does not get the number of the program, and for a program that began
+    /// a session or is in another one.
     fn set_group(&mut self, pid: u32, group: u32) -> Result<(), HostError>;
+    /// The session of a program or a group.
+    fn session(&mut self, of: Target) -> Result<Session, HostError>;
+    /// Begin a session and a group with the program's own number. `Denied` if there is such a group.
+    fn new_session(&mut self) -> Result<(), HostError>;
     /// Signal 0 only checks that somebody is there (`NotFound`).
     fn send(&mut self, target: Target, info: Info) -> Result<(), HostError>;
     /// Take the next signal that somebody sent to this program.
@@ -471,6 +570,11 @@ pub enum Source {
     CounterChanged(Counter, u64),
     /// [`ListenerState::changes`] is not this number any more.
     ListenerChanged(Listener, u64),
+    /// [`Pipes::read_pair`] or [`Pipes::write_pair`] would not wait.
+    PairReadable(PairNumber, Side),
+    PairWritable(PairNumber, Side),
+    /// [`PairState::read_changes`] and `write_changes` are not these any more.
+    PairChanged(PairNumber, Side, [u64; 2]),
     /// [`Processes::reap`] has an answer.
     Child(Children),
     /// [`Files::lock`] has nothing in its way.
@@ -610,6 +714,14 @@ pub mod testing {
 
         fn set_group(&mut self, _pid: u32, _group: u32) -> Result<(), HostError> {
             Err(HostError::NotFound)
+        }
+
+        fn session(&mut self, _of: Target) -> Result<Session, HostError> {
+            Err(HostError::NotFound)
+        }
+
+        fn new_session(&mut self) -> Result<(), HostError> {
+            Err(HostError::Denied)
         }
 
         fn send(&mut self, _target: Target, _info: Info) -> Result<(), HostError> {

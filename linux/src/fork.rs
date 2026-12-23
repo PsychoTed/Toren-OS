@@ -691,15 +691,15 @@ impl Process {
         }
     }
 
-    /// Sessions are only about terminals, which are not shared yet: a new group is all of it.
+    pub(crate) fn getsid(&mut self, host: &mut impl Host, pid: u64) -> Reply {
+        let pid = Target::Process(self.or_self(pid));
+        let session = host.processes().session(pid).map_err(|_| Errno::ESRCH)?;
+        Ok(session.number.into())
+    }
+
     pub(crate) fn setsid(&mut self, host: &mut impl Host) -> Reply {
         let pid = self.config.pid;
-        if self.getpgid(host, 0)? == u64::from(pid) {
-            return Err(Errno::EPERM);
-        }
-        host.processes()
-            .set_group(pid, pid)
-            .map_err(|_| Errno::EPERM)?;
+        host.processes().new_session().map_err(|_| Errno::EPERM)?;
         Ok(pid.into())
     }
 

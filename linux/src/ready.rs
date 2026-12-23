@@ -9,7 +9,7 @@
 use crate::calls::{Reply, int};
 use crate::files::{Object, Open};
 use crate::layout;
-use crate::{End, Errno, Host, OpenFile, Pipes, Process, Source};
+use crate::{End, Errno, Host, OpenFile, Pipes, Process, Side, Source};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use linux_raw_sys::general as raw;
@@ -101,6 +101,24 @@ impl Process {
                 }
             }
             Object::Console { .. } => State::always(OUTPUT),
+            Object::Pair(pair, side) => {
+                let state = host.pipes().pair(*pair, *side);
+                let changes = [state.read_changes, state.write_changes];
+                // A program without a screen would get an error at once.
+                let failed = state.hung_up && *side == Side::Program;
+                let ready = match side {
+                    Side::Screen => state.bytes > 0,
+                    Side::Program => state.readable,
+                };
+                State {
+                    ready: when(ready, INPUT)
+                        | when(state.writable, OUTPUT)
+                        | when(state.hung_up, raw::POLLHUP)
+                        | when(failed, raw::POLLERR),
+                    changes,
+                    sources: alloc::vec![Source::PairChanged(*pair, *side, changes)],
+                }
+            }
             Object::Pipe(pipe, End::Read) => {
                 let (state, source) = input(*pipe);
                 State {

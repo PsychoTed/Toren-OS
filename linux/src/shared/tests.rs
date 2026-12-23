@@ -556,3 +556,50 @@ proptest! {
         let _ = group().0.borrow_mut().call(0, &bytes);
     }
 }
+
+/// A terminal ends with the screen, and only who has a side may use it.
+#[test]
+fn pseudoterminals() {
+    let near = group();
+    let mut screen = Member::new(near.clone(), PID);
+    let pair = screen.create_pair().unwrap();
+    assert_eq!(screen.open_pair(pair, false), Err(HostError::Io));
+    screen.change_pair(pair, PairChange::Locked(false));
+    let (pid, process) = screen.fork(vec![]).unwrap();
+    let mut shell = Member::new(Near(near.0.clone(), process), pid);
+    let mut bad = Vec::new();
+    1000_u32.put(&mut bad);
+    let side = Side::Program;
+    Call::Pair { pair, side }.put(&mut bad);
+    bad[..4].copy_from_slice(&pid.to_le_bytes());
+    assert!(near.0.borrow_mut().call(process, &bad).is_err());
+
+    assert_eq!(shell.open_pair(pair, false), Ok(()));
+    assert_eq!(shell.new_session(), Ok(()));
+    let owner = PairChange::Owner {
+        session: pid,
+        foreground: pid,
+    };
+    shell.change_pair(pair, owner);
+    assert_eq!(shell.pair_of(pid), Some(pair));
+    assert_eq!(
+        screen.write_pair(pair, Side::Screen, b"ls\r\x03"),
+        Ok(Some(4))
+    );
+    assert_eq!(near.0.borrow_mut().signalled(), [process]);
+    assert_eq!(shell.next_signal().map(|info| info.signal), Some(2));
+    // The interrupt took the line away.
+    assert!(!shell.is_ready(Source::PairReadable(pair, side)));
+    let seen = shell.sleep(u64::MAX);
+    assert_eq!(shell.sleep(seen), seen);
+
+    near.0.borrow_mut().process_ended(0);
+    assert_eq!(near.0.borrow_mut().woken(), [process]);
+    assert_eq!(near.0.borrow_mut().signalled(), [process, process]);
+    assert_eq!(shell.next_signal().map(|info| info.signal), Some(1));
+    assert_eq!(shell.read_pair(pair, side, &mut [0; 9]), Ok(Some(0)));
+    assert_eq!(shell.write_pair(pair, side, b"x"), Err(HostError::Io));
+    shell.release_pair(pair, side);
+    shell.flush();
+    assert!(near.0.borrow().pipes_are_empty());
+}

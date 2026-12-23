@@ -6,8 +6,8 @@ use super::wire::{Call, Wire};
 use crate::files::Hold;
 use crate::ram::{OpenFiles, PipeTable, ProgramTable};
 use crate::{
-    Address, Connect, Connection, End, Files, HostError, LockOwner, Node, Passed, Pipe, Pipes,
-    Source, Status, Terminal,
+    Address, Connect, Connection, End, Files, HostError, LockOwner, Node, PairNumber, Passed, Pipe,
+    Pipes, Side, Source, Status, Terminal,
 };
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -71,6 +71,12 @@ impl Process {
         read.or(self.has(Hold::End(pipe, End::Write)))
     }
 
+    /// Either side.
+    fn has_pair(&self, pair: PairNumber) -> Result<(), BadRequest> {
+        let screen = self.has(Hold::Pair(pair, Side::Screen));
+        screen.or(self.has(Hold::Pair(pair, Side::Program)))
+    }
+
     fn has_file_of(&self, owner: LockOwner) -> Result<(), BadRequest> {
         match owner {
             LockOwner::Program => Ok(()),
@@ -120,6 +126,9 @@ impl Process {
             | Source::PipeChanged(pipe, ..) => self.has_pipe(pipe),
             Source::CounterChanged(counter, _) => self.has(Hold::Counter(counter)),
             Source::Unlocked(_, lock) => self.has_file_of(lock.owner),
+            Source::PairReadable(pair, side)
+            | Source::PairWritable(pair, side)
+            | Source::PairChanged(pair, side, _) => self.has(Hold::Pair(pair, side)),
             Source::ListenerChanged(..) | Source::Child(_) => Ok(()),
             Source::ConsoleInput | Source::Time(_) => Err(BadRequest),
         }
@@ -177,6 +186,12 @@ fn changes_something(call: &Call<'_>) -> bool {
         | Call::AddSeals { .. }
         | Call::Terminal
         | Call::SetTerminal { .. }
+        | Call::CreatePair
+        | Call::Pair { .. }
+        | Call::PairOf { .. }
+        | Call::HasPair { .. }
+        | Call::Session { .. }
+        | Call::NewSession
         | Call::Sleep { .. } => false,
         Call::Release(hold) => !matches!(hold, Hold::Node(_)),
         // Also a lock that lets go of a part.
@@ -191,6 +206,10 @@ fn changes_something(call: &Call<'_>) -> bool {
         | Call::StopListening { .. }
         | Call::Connect { .. }
         | Call::Accept { .. }
+        | Call::OpenPair { .. }
+        | Call::ReadPair { .. }
+        | Call::WritePair { .. }
+        | Call::ChangePair { .. }
         | Call::SetGroup { .. }
         | Call::Send { .. }
         | Call::Reap { .. }
@@ -245,6 +264,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 self.changes = self.changes.wrapping_add(1);
             }
             self.answer(process, pid, call, &mut answer)?;
+            self.deliver_signals(pid);
         }
         Ok(answer)
     }
@@ -460,6 +480,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                     Hold::End(pipe, end) => pipes.hold(pipe, end),
                     Hold::Listener(listener) => pipes.hold_listener(listener),
                     Hold::Counter(counter) => pipes.hold_counter(counter),
+                    Hold::Pair(pair, side) => pipes.hold_pair(pair, side),
                 }
                 own.add(hold);
             }
@@ -626,6 +647,42 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 connection.put(out);
             }
 
+            Call::CreatePair => {
+                let pair = pipes.create_pair();
+                pair.iter()
+                    .for_each(|pair| own.add(Hold::Pair(*pair, Side::Screen)));
+                pair.put(out);
+            }
+            Call::OpenPair { pair, unlock } => {
+                let opened = pipes.open_pair(pair, unlock);
+                opened
+                    .map(|()| own.add(Hold::Pair(pair, Side::Program)))
+                    .put(out);
+            }
+            Call::Pair { pair, side } => {
+                own.has(Hold::Pair(pair, side))?;
+                pipes.pair(pair, side).put(out);
+            }
+            Call::HasPair { pair } => pipes.has_pair(pair).put(out),
+            Call::PairOf { session } => pipes.pair_of(session).put(out),
+            Call::ReadPair { pair, side, len } => {
+                own.has(Hold::Pair(pair, side))?;
+                let mut buf = piece(len);
+                let read = pipes.read_pair(pair, side, &mut buf);
+                read.map(|n| n.map(|n| buf.get(..n).unwrap_or_default()))
+                    .put(out);
+            }
+            Call::WritePair { pair, side, data } => {
+                own.has(Hold::Pair(pair, side))?;
+                pipes.write_pair(pair, side, data).put(out);
+            }
+            Call::ChangePair { pair, change } => {
+                own.has_pair(pair)?;
+                pipes.change_pair(pair, change);
+            }
+            Call::Session { of } => self.programs.session(of).put(out),
+            Call::NewSession => self.programs.new_session(pid).put(out),
+
             Call::Parent => self.programs.parent(pid).put(out),
             Call::Group { pid } => self.programs.group(pid).put(out),
             Call::SetGroup { pid: of, group } => {
@@ -714,6 +771,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             Hold::End(pipe, end) => self.pipes.release(pipe, end),
             Hold::Listener(listener) => self.pipes.release_listener(listener),
             Hold::Counter(counter) => self.pipes.release_counter(counter),
+            Hold::Pair(pair, side) => self.pipes.release_pair(pair, side),
         }
     }
 
@@ -721,6 +779,8 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         self.files.open_files().locks.release_program(pid);
         self.places.remove(&pid);
         self.programs.end(pid, status);
+        self.pipes.pairs.session_ended(pid);
+        self.deliver_signals(0);
     }
 
     /// The process is gone. If a program in it did not say that it ends, it was killed. Everything that it held is
@@ -737,6 +797,16 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             (0..count).for_each(|_| self.release(hold));
         }
         self.release_lost();
+        self.deliver_signals(0);
+    }
+
+    /// Send what the terminals sent, on behalf of the program `from`, which looks for its own at the end
+    /// of its call.
+    fn deliver_signals(&mut self, from: u32) {
+        for (to, info) in self.pipes.pairs.signals() {
+            // Perhaps nobody is left there.
+            let _ = self.programs.send(from, to, info);
+        }
     }
 
     /// Give back what was on the way to a reader who is gone.
