@@ -153,7 +153,8 @@ remembered networks and `wifi --forget <network>` removes one. The kernel gives 
   encrypted. No call gives a password back. On a disk without encryption, or from a USB stick, nothing is remembered.
 * Today's guest asks for the network by its name, so that it finds hidden ones too. Everybody nearby can hear that name, also
   when the network is not there. The guest of `guest.txt` does it only for a network that Toren says is hidden. When
-  `image.txt` names that guest, `wifi` gets an option for hidden networks.
+  `image.txt` names that guest, `wifi` gets an option for hidden networks. It also searches twice before it says that a
+  network is not there, because the first search may have begun before the network was named.
 * The guest answers with one byte. All it can do with it is to claim a wrong state. The guest of `guest.txt` also lists the
   networks in reach when it is asked: name, kind of login and strength of the 32 strongest. Nothing in Toren asks yet.
   Whoever has an access point nearby chooses its name, so Toren must treat the list as untrusted.

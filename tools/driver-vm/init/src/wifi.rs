@@ -278,6 +278,7 @@ pub fn serve(port: fs::File) -> io::Error {
         login: None,
         told: None,
         looking: None,
+        missed: false,
     };
     loop {
         if let Err(error) = wifi.step() {
@@ -301,6 +302,9 @@ struct Wifi {
     told: Option<Status>,
     /// Toren waits for the networks in reach until then.
     looking: Option<Instant>,
+    /// One search has missed the network. It may have started before the network was named, or have
+    /// been unlucky, so there is another one before Toren hears of it.
+    missed: bool,
 }
 
 impl Wifi {
@@ -392,6 +396,7 @@ impl Wifi {
             login.ask(b"SCAN")?;
         }
         let mut status = Status::Idle;
+        self.missed = false;
         if let Some(network) = &self.network {
             login.join(network)?;
             status = Status::Joining;
@@ -406,6 +411,7 @@ impl Wifi {
         if !wanted.is_valid() {
             return self.tell(Status::BadRequest);
         }
+        self.missed = false;
         let leave = wanted.name.is_empty();
         if let Some(login) = &mut self.login {
             login.join(&wanted)?;
@@ -427,8 +433,14 @@ impl Wifi {
                 Event::Looked => self.tell_nearby()?,
                 // Trying again after a wrong password is not news.
                 Event::About(Status::Joining) if self.told == Some(Status::WrongPassword) => {}
-                Event::About(status) if self.network.is_some() => self.tell(status)?,
-                Event::About(_) => {}
+                Event::About(_) if self.network.is_none() => {}
+                Event::About(Status::NotFound) if !self.missed => {
+                    self.missed = true;
+                    if let Some(login) = &mut self.login {
+                        login.ask(b"SCAN")?;
+                    }
+                }
+                Event::About(status) => self.tell(status)?,
             }
         }
         Ok(())

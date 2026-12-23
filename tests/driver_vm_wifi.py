@@ -79,11 +79,13 @@ def main():
             shell("wifi --forget toren-test", b"Toren does not remember a network of that name")
             join("toren-test", "wrong horse", b"Wrong password")
             for key, answer in (("n", rb"n\n"), ("y", rb"y\nRemembered[^\n]*\n")):
+                start = len(text())
                 join("toren-test", "correct horse", b"Connected")
-                wait_for(rb"\nRemember this network\? \[y/N\] $", 0, 10)
+                # Another program's line may follow the question.
+                wait_for(rb"\nRemember this network\? \[y/N\] ", start, 10)
                 start = len(text())
                 connection.sendall(f"sendkey {key} 40\n".encode())
-                wait_for(rb"^" + answer + rb"(?s:.*)toren:/> $", start, 10)
+                wait_for(answer + rb"(?s:.*)toren:/> $", start, 10)
             shell("wifi --list", b"toren-test")
             shell("cat /system/secrets/wifi", rb"[^\n]*permission denied[^\n]*")
             start = len(text())
