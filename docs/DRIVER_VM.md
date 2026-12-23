@@ -4,12 +4,12 @@ The main route to hardware support, network cards first: a small Linux guest tha
 drivers and firmware, owns the devices it is given and offers them to Toren. Decided in
 [ADR-0022](adr/0022-driver-strategy.md); this file is the work plan. **Toren is
 online through Linux's drivers: in QEMU for a USB network adapter, and on a Surface Pro 2 for its Wi-Fi card** ("Wi-Fi"
-below). No real USB adapter has been tried yet, and the ordinary images have no guest.
+below). No real USB adapter has been tried yet. The ordinary ISO has it, and the installer puts it on the disk.
 
 ## What exists and what is missing
 
 A program with the right capability can run a guest with one CPU and up to 192 MiB, on Intel and AMD
-(`kernel/src/virtual_guest`, feature `hypervisor`, off by default; [ADR-0044](adr/0044-virtual-machine-capability.md)).
+(`kernel/src/virtual_guest`, feature `hypervisor`, on by default since 2026-12-23; [ADR-0044](adr/0044-virtual-machine-capability.md)).
 A Linux guest needs these things that Toren does not have:
 
 | Missing | Where | Today |
@@ -20,9 +20,8 @@ A Linux guest needs these things that Toren does not have:
 
 The guest keeps x87/SSE only (AVX stays hidden), which 64-bit Linux accepts.
 
-**Size:** the release kernel is 592 KiB, 656 KiB with `hypervisor` (measured on 2026-12-23). The
-hard limit is 640 KiB; it goes to 768 when the feature is turned on in the ordinary image (decided by John 2026-12-22),
-so that other kernel work has room.
+**Size:** the release kernel is 672 KiB, and 616 KiB without `hypervisor` (measured on 2026-12-23). The hard limit went
+from 640 to 768 KiB for it (decided by John 2026-12-22), so that other kernel work has room.
 Everything that can live in user mode does.
 
 ## Steps
@@ -37,15 +36,15 @@ Each step ends with something that runs in a test. K = needs the kernel, U = use
    [ABI.md](ABI.md)): create a VM with memory objects, run its CPU until it exits, send it an interrupt. The
    kernel handles only what must be fast or privileged; other exits go to the VMM.
 4. **U: the VMM** (`user/vm-host`): loads the Linux kernel and its initial RAM disk and imitates the few devices
-   listed under "What the guest needs". **Done in QEMU:** Linux 7.0 boots to our program, which prints its first
-   line (`make test-driver-vm-emulated`; `make test-driver-vm` on a machine with KVM). On an Intel i5-3230M
+   listed under "What the guest needs". **Done in QEMU:** Linux boots to our program, which prints its first
+   line (the cases `driver-vm` and `driver-vm-usb` of `make test`, with emulated virtualization; `make test-driver-vm` on a machine with KVM). On an Intel i5-3230M
    (Toren in KVM) it takes 4.4 seconds. It was 12 until `vm-host` answered for an old clock that Linux waited for.
 5. **U: a virtual network card** between the guest and `net-service`, by the same link interface as every other
    driver ([NETWORK.md](NETWORK.md)). **Done:** `vm-host` offers the card to `net-service` when the guest reports a real
    one.
 6. **U: USB forwarding.** `xhci-driver` passes the transfers of one chosen device to the guest. First Wi-Fi:
    the Surface Pro 2. **Done in QEMU** with its USB network adapter (`driver-vm-usb` in `make
-   test-driver-vm-emulated`): an ordinary boot of Toren gets an address through Linux and ping answers, also after the
+   test`): an ordinary boot of Toren gets an address through Linux and ping answers, also after the
    adapter was unplugged and plugged in again. The same path has carried a real Wi-Fi card with its firmware. Left: a
    real USB adapter.
 7. **U: choosing a Wi-Fi network** in Settings and at first start. **Begun:** the shell's `wifi` joins a network by name
@@ -99,7 +98,9 @@ Tried on 2026-12-22 with QEMU's `microvm` machine, by taking devices away until 
 ## When the guest runs
 
 `vm-host` starts with Toren, but the guest and its 64 MiB only when `xhci-driver` offers a device or somebody names a
-Wi-Fi network. From then on it runs until Toren restarts. Until then `wifi` says that there is no card. On a machine
+Wi-Fi network. From then on it runs until Toren restarts. Until then `wifi` says that there is no card. What
+Linux prints goes to the hardware log (`log hw on`, then `log hw`), which also gets the latest 32 KiB from before it was turned
+on. On the screen it comes only if the guest ends by itself. On a machine
 without virtualization `vm-host` does not start, and the USB driver uses the adapters it can itself.
 
 ## USB devices
@@ -158,7 +159,8 @@ endpoint `wifi` to the shell alone, and only when the boot medium has a guest.
 
 The recipe is in [`tools/driver-vm`](../tools/driver-vm/README.md): configuration, init program and build
 scripts, all our own files. Linux itself is downloaded and checked, and one file taken out of a Makefile; no Linux
-code is in this repository. GitHub builds the guest from it, tests it in Toren and, on main, publishes the one
+code is in this repository. `make iso` fetches the published guest that `tools/driver-vm/image.txt` names and checks it
+(`make iso DRIVER_VM=` leaves it out). GitHub builds the guest from it, tests it in Toren and, on main, publishes the one
 that `tools/driver-vm/guest.txt` names with its source (`.github/workflows/driver-vm.yml`), so that building Toren does not mean building
 Linux.
 

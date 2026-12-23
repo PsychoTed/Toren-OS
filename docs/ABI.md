@@ -445,10 +445,10 @@ The driver is responsible for controller reset.
 
 ### Virtual machines (ABI 0.51, ADR-0044)
 
-Only on x86-64 and only in a kernel built with the feature `hypervisor`, which is off by default. A virtual
+Only on x86-64, in a kernel with the feature `hypervisor`, which is on by default. A virtual
 machine has one CPU. The kernel enters and leaves the guest, has its page tables, its CPUID, its local APIC
 (x2APIC only, with the TSC deadline timer only) and the short list of MSRs it may reach. Everything else ends
-`vm_run`. No program is given a `vm-creator` capability yet, except by the tests.
+`vm_run`. Only `vm-host` is given a `vm-creator` capability.
 
 `vm_create`'s description, 12 u64:
 

@@ -19,6 +19,7 @@ const SECOND: u64 = 0x20_0000;
 const DEVICE: u64 = 0x30_0000;
 const ENTRY: u64 = 0x100;
 const BROKEN: u64 = 0x700;
+const TRAP: u64 = 0x710;
 
 const PORT_READ: u32 = 1;
 const PORT_WRITE: u32 = 2;
@@ -117,10 +118,14 @@ core::arch::global_asm!(
     // An exception before there is a table of interrupts: the CPU gives up.
     ".org guest_start + {broken}",
     "ud2",
+    // A debug exception after each instruction.
+    ".org guest_start + {trap}",
+    "mov esp, 0x1000", "push 0x102", "popfq", "nop", "nop",
     "guest_end:",
     ".popsection",
     entry = const ENTRY,
     broken = const BROKEN,
+    trap = const TRAP,
     second = const SECOND,
     device = const DEVICE,
 );
@@ -300,6 +305,10 @@ pub fn probe(creator: u64, mode: &[u8]) -> ! {
     check(status == 0, 139, b"third vm");
     let status = run(broken, exit_at);
     check(status == 0 && exit_at.kind == SHUTDOWN, 140, b"shutdown");
+    // And one with an exception that could keep the CPU busy for ever: it never gets it (DOS-256).
+    let (status, trapped, _) = create(creator, with(1, TRAP));
+    check(status == 0, 170, b"fourth vm");
+    expect(trapped, exit_at, FAILED, 0, 0, 0, 171);
 
     REVOKE.store(first, Ordering::Release);
     ROUND.store(3, Ordering::Release);

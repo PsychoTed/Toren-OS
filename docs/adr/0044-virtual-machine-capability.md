@@ -1,6 +1,6 @@
 # ADR-0044: A virtual machine is a capability, and its devices live in user mode
 
-- **Status:** Proposal
+- **Status:** Decided (2026-12-23, John: the driver VM belongs in the ordinary image)
 - **Type:** Kernel interface, security boundary
 - **Supplements:** [ADR-0021](0021-hypervisor-prototype.md), [ADR-0022](0022-driver-strategy.md), [ADR-0026](0026-user-space-driver-abi.md)
 - **Date:** 2026-12-22
@@ -83,14 +83,13 @@ change to the calls.
 * The x87 and SSE registers are swapped. AVX stays hidden.
 * The guest gets no real port, MSR or device memory. Handing over PCI devices is a later decision, and requires the IOMMU.
 * Hypercalls answer "unknown".
+* #DB and #AC in the guest end it. Their delivery can go on for ever without taking an interrupt (DOS-256).
 * Nothing a guest or the program does may reach a panic. An unknown exit ends the guest, never the kernel.
 
 ## Consequences
 
-* **Size:** the release kernel is 548 KiB, and 624 KiB with `hypervisor` (2026-12-22). The hard limit is 640, so this fits,
-  but turning the feature on in the ordinary image leaves little room for anything else. That needs a decision about the
-  budget before then.
-* `hypervisor` must be on in the ordinary image before the driver VM can exist. It stays off for now. On a machine
+* **Size:** the release kernel is 672 KiB, and 616 KiB without `hypervisor` (2026-12-23). The hard limit went from 640 to 768 KiB.
+* `hypervisor` is on in the ordinary image, for the driver VM. On a machine
   without virtualization `vm_create` answers `NOT_SUPPORTED` and nothing else changes.
 * CI tests the calls on the AMD side, emulated by QEMU, with one CPU and with two. The Intel side takes a real
   machine for every change to it: `make test-virtual-machine`.
