@@ -613,7 +613,7 @@ fn clock(out: &mut Out) {
     r.u64(crate::time::uptime_ms()).u64(tsc).u64(lapic).str(source, 16);
     match crate::time::date() {
         // 1: from the RTC, 2: from the network (ABI 0.63).
-        Some((d, network)) => r.u16(d.year).u8(d.month).u8(d.day).u8(d.hour).u8(d.minute).u8(d.second).u8(1 + u8::from(network)),
+        Some((d, network)) => r.u16(d.year).u8(d.month).u8(d.day).u8(d.hour).u8(d.minute).u8(d.second).u8(if network { 2 } else { 1 }),
         None => r.u64(0),
     };
     out.push(&mut r);
