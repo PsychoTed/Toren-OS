@@ -1,0 +1,66 @@
+# ADR-0053: TCP and UDP for programs
+
+- **Status:** Proposal; who gets which right (points 2 and 3) was decided by John on 2026-12-23
+- **Type:** Architecture
+- **Supplements:** [ADR-0027](0027-app-sandboxing-policy.md) (network is a capability), [ADR-0032](0032-network-stack-and-browser-track.md) (all network code in user mode), [ADR-0036](0036-app-manifests-and-the-apps-menu.md) (manifests), [ADR-0037](0037-powerbox-file-open-and-save.md) (badges)
+- **Date:** 2026-12-23
+
+## Context
+
+`net-service` gets an address and answers `ping`, but no program can open a connection. Apps, Linux programs and a browser all need it, and all should go through the same rules. Nothing here is built yet.
+
+## Decision
+
+1. **A program without the capability `net` has no network.** What its owner may do is in the badge that the launcher gives the capability, so a program cannot change it, and `net-service` checks it at every call. A program started by another one gets at most the rights of its parent.
+
+   | Right | Allows |
+   |---|---|
+   | `connect` | Connections and datagrams to the internet, and looking up names |
+   | `local` | The same to the home network: private and link-local addresses, broadcast, multicast. Printers, routers and other people's machines are there |
+   | `listen` | Waiting for others to connect |
+   | `ping` | Ping. The shell has it today |
+
+2. **Apps.** `connect` is given when the app's manifest asks for it, and is shown before the app is installed. `local` and `listen` are asked for the first time that the app uses them.
+3. **Linux programs.** `linux <program>` gives `connect`, because the user started it by hand. `local` and `listen` need a flag to the command.
+4. **A name is judged by the address it leads to.** Otherwise `connect` and a name that points to `192.168.0.1` would reach the router. The machine's own addresses count as `local`.
+5. **`127.0.0.1` never leaves a program and those it started.** Two apps that may not know of each other could otherwise talk there. For Linux programs the service of their command (ADR-0051) connects them itself, as it does for sockets with file names.
+6. **A socket is a capability.** It can be passed on, and `net-service` closes the socket when the last holder is gone, also after a crash.
+
+   | Call | Does |
+   |---|---|
+   | `OPEN` | A new socket, TCP or UDP, with a local port if one is asked for |
+   | `WATCH` | Registers a notification and the bits to raise. Each holder has its own, so two processes that share a socket after `fork` are both woken. One notification can serve many sockets |
+   | `CONNECT` | An address or a name, and a port. Does not wait: `STATE` tells how it went. For UDP it sets the other side and drops what others send |
+   | `LISTEN`, `ACCEPT` | Needs `listen`. `ACCEPT` answers with a new socket |
+   | `SEND`, `RECEIVE` | Never wait. UDP: one datagram a call, with its address. `RECEIVE` can look without taking |
+   | `STATE` | What can be done now (read, write, accept), how many bytes wait, and why it ended: refused, unreachable, reset and timed out are different answers |
+   | `ADDRESS` | The socket's own address and port, and the other side's |
+   | `SHUTDOWN`, `OPTIONS` | Ends one direction; no delay, keep alive |
+   | `LOOKUP` | Takes and answers with a whole DNS message |
+
+   A change after the last `STATE`, `SEND` or `RECEIVE` raises the bits again, so a program that asks and then sleeps misses nothing. Addresses have 16 bytes from the start, so IPv6 needs no new protocol.
+7. **`net-service` looks up the names,** also for Linux programs: their `/etc/resolv.conf` says `127.0.0.1`, and the runtime hands those questions to `LOOKUP`. That makes a later rule such as "only example.com" (ADR-0027) possible.
+8. **Data goes in messages.** One holds about 4 KB and a round trip took about 20 µs on a machine with an i5-7200U, which bounds it at roughly 200 MB/s, more than Wi-Fi or a gigabit cable. Shared memory would be faster, and is more code that reads what an untrusted program writes. It comes only if a measurement asks for it.
+9. **Limits:** 128 sockets in all and 32 for each program, with 32 KiB in each direction for TCP: at most 8 MB, taken when a socket is opened. What a program does not read fills only its own socket.
+10. **No firewall is needed for what comes in:** nothing listens unless a program has `listen`, and everything else is dropped.
+11. **TLS is a library in the program,** never in `net-service` or the kernel (ADR-0032).
+
+## To solve before the first socket
+
+- **Predictable numbers.** Local ports and TCP's first sequence numbers protect a connection from somebody who cannot see it. smoltcp 0.14 takes the sequence numbers from a small generator (PCG, 64 bits of state) that is seeded once and is not made for secrets: a server that sees a few of them can work out the following ones, for connections to others too. They must come from the kernel's generator (`random_fill`). smoltcp has no call for that, so it takes a small change to smoltcp, offered to its authors as well. We choose the ports ourselves.
+- **One silent machine must not hold up the others.** smoltcp asks for one hardware address a second for all sockets together. `net-service` already asks for them itself for ping, and must do so for every socket.
+
+## Steps, one small pull request each
+
+1. The two points above.
+2. `connect` for TCP, with a shell command that fetches a page over HTTP. In the test a server in QEMU's own network answers.
+3. UDP and `LOOKUP`.
+4. The rights in the app manifest, the question for `local`, then `listen`.
+5. The Linux library.
+6. IPv6.
+
+## Consequences
+
+- An app with `connect` can send what it knows to anybody on the internet. The right says so before it is installed; rules for single destinations come later.
+- A program that brings its own encrypted name lookup (DNS over HTTPS) gets past rules by name, but not past `local`, which is judged by the address.
+- Data is copied more often than in a kernel with its own network stack. That is the price for keeping it out of the kernel, and point 8 says when to look at it again.
