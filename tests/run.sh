@@ -203,7 +203,10 @@ driver-vm                  bios $guest_cpu 1 driver_vm                  release
 driver-vm-usb              bios $guest_cpu 1 driver_vm_usb              release
 "
     elif [ "${TEST_GUEST_CASE:-}" = driver_vm_wifi ]; then
-        CASES="driver-vm-wifi bios max,+svm,+npt 1 driver_vm_wifi release"
+        CASES="
+driver-vm-wifi             bios max,+svm,+npt 1 driver_vm_wifi             release
+driver-vm-wifi-known       bios max,+svm,+npt 1 driver_vm_wifi_known       release
+"
     elif [ "$VIRTUAL_GUEST_ACCEL" = tcg ]; then
         # Emulated AMD virtualization, so any machine can run it. Intel's is not emulated by QEMU.
         CASES="
@@ -249,7 +252,7 @@ make_iso() {
     fi
     [ "$value" = linux_shell ] && cmdline="lang=en keymap=us"
     # The ordinary boot: the network service starts with the desktop's services.
-    [[ "$value" = @(usb_net|usb_log_save|driver_vm_usb|driver_vm_wifi) ]] && cmdline="lang=en keymap=us"
+    [[ "$value" = @(usb_net|usb_log_save|driver_vm_usb|driver_vm_wifi*) ]] && cmdline="lang=en keymap=us"
     # What Linux says is in the hardware log, which this shows on the screen.
     [ "$value" = driver_vm_usb ] && cmdline+=" hwlog"
     printf 'timeout: 0\n\n/Toren OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    cmdline: %s\n' \
@@ -546,7 +549,7 @@ run_case_once() {
             -device virtio-blk-pci,bus=virtio-port,drive=tfs-disk,disable-legacy=on,disable-modern=off)
         # SeaBIOS would boot the disk (its protective MBR has a boot signature).
         [[ "$name" = tfs-disk-gpt-backup ]] && devices+=(-boot order=d)
-    elif [[ "$name" = tfs-unlock* ]]; then
+    elif [[ "$name" = tfs-unlock* || "$name" = driver-vm-wifi-known ]]; then
         # An encrypted pool (password `test`, recovery key 0x42, made on the host by
         # tfs-server's ignored test `write_unlock_test_pool`) in the Toren partition of a GPT
         # disk; the kernel case types the password or the recovery words into `unlock`.
@@ -559,6 +562,7 @@ run_case_once() {
         devices=(-device pcie-root-port,id=virtio-port
             -drive "if=none,id=tfs-disk,format=raw,file=$tfs_disk"
             -device virtio-blk-pci,bus=virtio-port,drive=tfs-disk,disable-legacy=on,disable-modern=off)
+        [ "$fw" = bios ] && devices+=(-boot order=d)
     elif [[ "$name" = tfs-disk* || "$name" = poweroff-tfs ]]; then
         # The file service's disk: 64 MiB. `tfs-disk` starts blank (the server
         # formats it) and boots twice; `tfs-disk-foreign` carries an MBR boot
@@ -658,6 +662,8 @@ run_case_once() {
     # triple fault. Only here: the log is large and slows the run down.
     local qmp=()
     [[ "$name" = reboot* ]] && qmp=(-qmp "unix:$OUT/$name.qmp,server=on,wait=off")
+    # The last one counts.
+    [[ "$name" = driver-vm-wifi-known ]] && qmp=(-action reboot=reset)
     local dflags=cpu_reset,guest_errors
     [ "$name" = ap-alloc-fail ] && dflags=$dflags,int
     timeout "$TIMEOUT" qemu-system-x86_64 -M "$machine" "${accelerator[@]}" -cpu "$cpu" -m "$memory" -smp "$smp" \
@@ -701,8 +707,10 @@ run_case_once() {
         python3 -I tests/log_save.py "$OUT/$name.mon" "$OUT/$name.log" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
-    if [[ "$name" = driver-vm-wifi ]]; then
-        timeout "$TIMEOUT" python3 -I tests/driver_vm_wifi.py "$OUT/$name.mon" "$OUT/$name.log" >"$OUT/$name.input" 2>&1 &
+    if [[ "$name" = driver-vm-wifi* ]]; then
+        local known=()
+        [[ "$name" = driver-vm-wifi-known ]] && known=("$OUT/$name-disk.raw")
+        timeout "$TIMEOUT" python3 -I tests/driver_vm_wifi.py "$OUT/$name.mon" "$OUT/$name.log" "${known[@]}" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
     if [[ "$name" = hwtest-* ]]; then
@@ -725,7 +733,7 @@ run_case_once() {
         wait "$input_pid" || input_rc=$?
     fi
     # These end when their input script has judged the run and stopped QEMU.
-    [[ "$name" = @(linux-programs|linux-shell|usb-net|usb-log-save|driver-vm-usb|driver-vm-wifi) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
+    [[ "$name" = @(linux-programs|linux-shell|usb-net|usb-log-save|driver-vm-usb|driver-vm-wifi*) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
     [[ -n "$events_pid" ]] && wait "$events_pid"
     kill "$wpid" 2>/dev/null
     wait "$wpid" 2>/dev/null
@@ -1259,7 +1267,7 @@ sys.exit(0 if ok else 1)
     # The right kernel, and (self-test kernel) every self-test in it: a
     # self-test lost to a wrong `cfg` or a mixed-up ISO fails the case.
     # `linux-programs`, `linux-shell`, `usb-net`, `usb-log-save`, `driver-vm-usb` and `driver-vm-wifi` are ordinary boots, where the kernel prints no test lines.
-    if [[ "$verdict" = OK && "$name" != @(linux-programs|linux-shell|usb-net|usb-log-save|driver-vm-usb|driver-vm-wifi) ]]; then
+    if [[ "$verdict" = OK && "$name" != @(linux-programs|linux-shell|usb-net|usb-log-save|driver-vm-usb|driver-vm-wifi*) ]]; then
         local build want_built=0 want_tests=0
         [ "$kernel" = selftest ] && { want_built=1; want_tests=$SELFTESTS; }
         build=$(grep -a -m1 '^TEST: build ' "$OUT/$name.log" | tr -d '\r')

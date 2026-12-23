@@ -26,6 +26,10 @@ const AREA: u64 = SHARED + PAGE;
 const PROGRAM_STACK: u64 = SHARED + 2 * PAGE + 2048;
 /// Never touched before the program does.
 const UNTOUCHED: u64 = SHARED + 3 * PAGE;
+/// Where GS points in the program. In the handler it points to `AREA`. Each has its own address
+/// at `SELF`, which is behind the registers.
+const PROGRAM_GS: u64 = SHARED + 4 * PAGE;
+const SELF: u64 = 512;
 /// The stacks of the handler and of the second thread.
 const STACK: u64 = SHARED + 6 * PAGE;
 const SECOND_STACK: u64 = SHARED + 8 * PAGE;
@@ -84,6 +88,8 @@ global_asm!(
     "cmp r12, r13",
     "jne 32f",
     "cmp r14, r15",
+    "jne 32f",
+    "cmp qword ptr gs:[{itself}], {program_gs}",
     "je upcall_loop",
     "32: ud2",
     "upcall_program_end:",
@@ -94,6 +100,8 @@ global_asm!(
     ".quad 28b - upcall_program, 29b - upcall_program, 30b - upcall_program",
     ".quad upcall_loop - upcall_program",
     ".text",
+    itself = const SELF,
+    program_gs = const PROGRAM_GS,
 );
 
 const STEPS: usize = 11;
@@ -142,40 +150,47 @@ fn area() -> *mut [u64; WORDS] {
 
 #[unsafe(naked)]
 extern "C" fn entry(_: u64) -> ! {
-    naked_asm!("mov esp, {stack}", "pushfq", "pop rsi", "call {handler}", "jmp {resume}",
-        stack = const STACK, handler = sym handler, resume = sym resume)
+    naked_asm!("mov esp, {stack}", "pushfq", "pop rsi", "mov rdx, gs:[{itself}]", "call {handler}", "jmp {resume}",
+        stack = const STACK, itself = const SELF, handler = sym handler, resume = sym resume)
 }
 
-/// To the program, with the registers in the area, which GS points to.
+/// To the program, with its GS base and the registers in the area.
 #[unsafe(naked)]
 extern "C" fn resume() -> ! {
     naked_asm!(
         "mov esp, {stack}",
-        "push qword ptr gs:[136]",
+        "mov eax, {set_base}",
+        "mov edi, 1",
+        "mov esi, {program_gs}",
+        "syscall",
+        "push qword ptr [{area} + 136]",
         "popfq",
-        "mov rax, gs:[0]",
-        "mov rbx, gs:[8]",
-        "mov rcx, gs:[16]",
-        "mov rdx, gs:[24]",
-        "mov rsi, gs:[32]",
-        "mov rdi, gs:[40]",
-        "mov rbp, gs:[48]",
-        "mov rsp, gs:[56]",
-        "mov r8, gs:[64]",
-        "mov r9, gs:[72]",
-        "mov r10, gs:[80]",
-        "mov r11, gs:[88]",
-        "mov r12, gs:[96]",
-        "mov r13, gs:[104]",
-        "mov r14, gs:[112]",
-        "mov r15, gs:[120]",
-        "jmp qword ptr gs:[128]",
+        "mov rax, [{area} + 0]",
+        "mov rbx, [{area} + 8]",
+        "mov rcx, [{area} + 16]",
+        "mov rdx, [{area} + 24]",
+        "mov rsi, [{area} + 32]",
+        "mov rdi, [{area} + 40]",
+        "mov rbp, [{area} + 48]",
+        "mov rsp, [{area} + 56]",
+        "mov r8, [{area} + 64]",
+        "mov r9, [{area} + 72]",
+        "mov r10, [{area} + 80]",
+        "mov r11, [{area} + 88]",
+        "mov r12, [{area} + 96]",
+        "mov r13, [{area} + 104]",
+        "mov r14, [{area} + 112]",
+        "mov r15, [{area} + 120]",
+        "jmp qword ptr [{area} + 128]",
         stack = const STACK,
+        set_base = const SYS_THREAD_SET_BASE,
+        program_gs = const PROGRAM_GS,
+        area = const AREA,
     )
 }
 
-extern "C" fn handler(at: u64, flags: u64) {
-    if at != AREA || flags & (TRAP | DIRECTION | ALIGNMENT) != 0 || flags & INTERRUPTS == 0 {
+extern "C" fn handler(at: u64, flags: u64, gs: u64) {
+    if at != AREA || gs != AREA || flags & (TRAP | DIRECTION | ALIGNMENT) != 0 || flags & INTERRUPTS == 0 {
         fail(150, b"the handler's start");
     }
     let call = CALLS.fetch_add(1, Ordering::AcqRel);
@@ -364,6 +379,9 @@ pub fn probe(right: u64, what: &[u8]) -> ! {
                 fail(141, b"a native program may");
             }
         }
+        if syscall(SYS_THREAD_SET_BASE, 2, AREA, 0) != (INVALID_ARGUMENT, 0) {
+            fail(141, b"a native program has no runtime");
+        }
         exit(0);
     }
     // Before the kernel knows which code is the runtime's, and with nothing that has happened.
@@ -385,6 +403,10 @@ pub fn probe(right: u64, what: &[u8]) -> ! {
     {
         fail(145, b"a bad call");
     }
+    for base in [AREA, PROGRAM_GS] {
+        // SAFETY: both are there, and nothing else is.
+        unsafe { *((base + SELF) as *mut u64) = base };
+    }
     // SAFETY: both pages are there, and the program is shorter than one.
     unsafe {
         let start = &raw const upcall_program;
@@ -394,7 +416,10 @@ pub fn probe(right: u64, what: &[u8]) -> ! {
         }
         *area() = registers();
     }
-    if syscall5(SYS_MEM_PROTECT, PROGRAM, PAGE, 5, right, 0) != (0, 1) || syscall(SYS_THREAD_SET_BASE, 1, AREA, 0).0 != 0 {
+    if syscall5(SYS_MEM_PROTECT, PROGRAM, PAGE, 5, right, 0) != (0, 1) || syscall(SYS_THREAD_SET_BASE, 2, AREA, 0).0 != 0
+        || syscall(SYS_THREAD_SET_BASE, 2, KERNEL_MEMORY, 0).0 != INVALID_ARGUMENT
+        || syscall(SYS_THREAD_SET_BASE, 3, AREA, 0).0 != INVALID_ARGUMENT
+    {
         fail(146, b"code");
     }
     let mut to = AREA;

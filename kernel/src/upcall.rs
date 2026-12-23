@@ -125,6 +125,7 @@ fn deliver(f: &mut Frame, p: &Process, (entry, area): (u64, u64), [cause, error,
     f.rip = entry;
     f.rdi = area;
     f.rflags = crate::arch::user::entry_flags(f.rflags);
+    crate::sched::enter_runtime();
     true
 }
 

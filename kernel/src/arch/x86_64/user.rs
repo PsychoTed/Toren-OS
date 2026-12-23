@@ -355,6 +355,7 @@ extern "C" fn syscall_handler(f: &mut Frame) -> bool {
         // `redirect_syscalls` checked that `entry` is in the user half.
         f.rip = entry;
         f.rflags = entry_flags(f.rflags);
+        crate::sched::enter_runtime();
         return true;
     }
     // Avbrott på under själva anropet: det kan ta tid och får schemaläggas.

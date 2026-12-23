@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Who may touch which paths (ADR-0028). The kernel gives `tfs-server` two endpoints:
+//! Who may touch which paths (ADR-0028). The kernel gives `tfs-server` these endpoints:
 //!
 //! - `tfs`, for every ordinary client (the shell, the terminal, later apps): the whole volume
-//!   except the settings directories;
-//! - `tfs-settings`, for `settings-server` alone: only the settings directories.
+//!   except the protected directories;
+//! - `tfs-settings`, for `settings-server` alone: only the settings directories;
+//! - `tfs-secrets`, for `vm-host` alone: only [`SECRETS_ROOT`] (ADR-0048).
 //!
 //! The powerbox's own sender on `tfs-powerbox` (badge 0, ADR-0037) is an ordinary client that
 //! may also use the powerbox's private directory ([`POWERBOX_ROOT`]), where it keeps the grants
@@ -31,6 +32,10 @@ pub const SETTINGS_ROOTS: &[&[u8]] = &[b"/system/settings", b"/user/settings"];
 /// that volume exists it is a directory of the one volume.
 pub const POWERBOX_ROOT: &[u8] = b"/config/powerbox";
 
+/// Passwords of Wi-Fi networks (ADR-0048). Nothing is written here unless the pool is encrypted
+/// (`service.rs`).
+pub const SECRETS_ROOT: &[u8] = b"/system/secrets";
+
 /// Files that a tree client (`service/trees.rs`) has open but whose last name is gone. Only the
 /// server itself uses this directory, and empties it when it mounts the volume.
 pub const UNLINKED_ROOT: &[u8] = b"/config/unlinked";
@@ -41,6 +46,7 @@ pub const PROTECTED_ROOTS: &[&[u8]] = &[
     b"/system/settings",
     b"/user/settings",
     POWERBOX_ROOT,
+    SECRETS_ROOT,
     UNLINKED_ROOT,
 ];
 
@@ -67,6 +73,8 @@ pub enum Access {
     /// The powerbox's own sender on `tfs-powerbox`: like `General`, plus its private
     /// directory.
     Powerbox,
+    /// `tfs-secrets`: only inside [`SECRETS_ROOT`], plus creating the directory above it.
+    Secrets,
 }
 
 /// Where a path lies relative to the protected directories.
@@ -76,6 +84,8 @@ enum Place {
     Inside,
     /// The powerbox's private directory or anything under it.
     Private,
+    /// [`SECRETS_ROOT`] or anything under it.
+    Secret,
     /// [`UNLINKED_ROOT`] or anything under it.
     Hidden,
     /// A directory above a protected directory (`/system`, `/user`, `/config`).
@@ -123,6 +133,7 @@ fn place(path: &[u8]) -> Option<Place> {
     }
     for (root, inside) in [
         (POWERBOX_ROOT, Place::Private),
+        (SECRETS_ROOT, Place::Secret),
         (UNLINKED_ROOT, Place::Hidden),
     ] {
         let (root, root_len) = parts(root)?;
@@ -133,6 +144,14 @@ fn place(path: &[u8]) -> Option<Place> {
         above |= root.starts_with(path);
     }
     Some(if above { Place::Above } else { Place::Outside })
+}
+
+/// The name in the directory `path` that a client with `access` is not shown: that of [`SECRETS_ROOT`].
+pub fn hidden(access: Access, path: &[u8]) -> Option<&'static [u8]> {
+    let (path, len) = parts(path)?;
+    let (root, root_len) = parts(SECRETS_ROOT)?;
+    let (name, above) = root[..root_len].split_last()?;
+    (access != Access::Secrets && path[..len] == *above).then_some(*name)
 }
 
 /// May a request `op` on `paths` (one path, two for `RENAME`, none for `DISKS`) come through an
@@ -158,10 +177,14 @@ pub fn check(access: Access, op: u32, paths: &[&[u8]]) -> Result<(), u32> {
             (Access::Settings, Place::Inside) => true,
             (Access::Settings, Place::Above) => op == MKDIR,
             (Access::Settings, Place::Outside) => false,
+            // A secret is for its one service, and that service has no other business here.
+            (Access::Secrets, Place::Secret) => true,
+            (Access::Secrets, Place::Above) => op == MKDIR,
+            (_, Place::Secret) | (Access::Secrets, _) => false,
         };
     }
-    // The disk list is not the settings service's business.
-    allowed &= !(access == Access::Settings && op == DISKS);
+    // The disk list is not these services' business.
+    allowed &= !(matches!(access, Access::Settings | Access::Secrets) && op == DISKS);
     if allowed { Ok(()) } else { Err(ERR_DENIED) }
 }
 
@@ -195,6 +218,8 @@ mod tests {
             b"/config/powerbox",
             b"/config/unlinked",
             b"/config/unlinked/7",
+            b"/system/secrets",
+            b"/system/secrets/wifi",
         ] {
             assert_eq!(check_tree(path), Err(ERR_DENIED), "{path:?}");
         }
@@ -294,6 +319,54 @@ mod tests {
         assert!(!ok(Access::Settings, RENAME, &[b"/user/settings/a", b"/a"]));
         assert!(!ok(Access::Settings, RENAME, &[b"/a", b"/user/settings/a"]));
         assert!(!ok(Access::Settings, DISKS, &[]));
+    }
+
+    #[test]
+    fn only_their_service_reaches_the_secrets() {
+        for op in [LIST, READ, WRITE, MKDIR, REMOVE] {
+            for path in [
+                &b"/system/secrets"[..],
+                b"/system/secrets/wifi",
+                b"/x/../system//./secrets/wifi",
+            ] {
+                for access in [Access::General, Access::Settings, Access::Powerbox] {
+                    assert!(!ok(access, op, &[path]), "{access:?} op {op} {path:?}");
+                }
+                assert!(ok(Access::Secrets, op, &[path]), "op {op} {path:?}");
+            }
+            for path in [
+                &b"/a"[..],
+                b"/system/secrets2",
+                b"/system/settings/a",
+                b"/config/powerbox/grants",
+                b"/config/unlinked/7",
+            ] {
+                assert!(!ok(Access::Secrets, op, &[path]), "op {op} {path:?}");
+            }
+        }
+        assert!(!ok(
+            Access::General,
+            RENAME,
+            &[b"/system/secrets/wifi", b"/a"]
+        ));
+        assert!(!ok(
+            Access::General,
+            RENAME,
+            &[b"/a", b"/system/secrets/wifi"]
+        ));
+        assert!(!ok(
+            Access::Secrets,
+            RENAME,
+            &[b"/system/secrets/wifi", b"/a"]
+        ));
+        assert!(ok(
+            Access::Secrets,
+            RENAME,
+            &[b"/system/secrets/wifi.new", b"/system/secrets/wifi"]
+        ));
+        assert!(ok(Access::Secrets, MKDIR, &[b"/system"]));
+        assert!(!ok(Access::Secrets, LIST, &[b"/system"]));
+        assert!(!ok(Access::Secrets, DISKS, &[]));
     }
 
     #[test]

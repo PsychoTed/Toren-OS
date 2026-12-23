@@ -468,13 +468,10 @@ impl Host for Toren {
     }
 
     fn set_bases(&mut self, bases: Bases) -> Result<(), HostError> {
-        // The runtime finds its own data with GS.
-        if bases.gs != 0 {
-            return Err(HostError::NotSupported);
-        }
         // SAFETY: the runtime does not use FS.
         unsafe { libtoren::thread_set_base(0, bases.fs) }.map_err(host_error)?;
-        self.threads.set_fs(bases.fs);
+        // The runtime uses GS itself: `linux_resume` sets the program's.
+        self.threads.set_bases(bases);
         Ok(())
     }
 

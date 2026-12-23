@@ -12,7 +12,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 59;
+pub const ABI_MINOR: u64 = 60;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -315,7 +315,18 @@ fn debug_write(ptr: u64, len: u64) -> (u64, u64) {
 /// in the user half (0 is fine): the exception stub decides `swapgs` by the
 /// sign of the GS base, so a kernel-half base must never reach the register
 /// (DOS-029). Applies only to the calling thread; a new thread starts at 0.
+///
+/// 2, for a process with the Linux personality: the GS base that the thread gets each time it goes from
+/// the program to the runtime (`sched::enter_runtime`).
 fn thread_set_base(which: u64, value: u64) -> (u64, u64) {
+    #[cfg(target_arch = "x86_64")]
+    if which == 2
+        && value < crate::arch::paging::USER_END
+        && crate::sched::current_process().is_some_and(|p| p.personality() == crate::process::Personality::Linux)
+    {
+        crate::sched::set_runtime_gs(value);
+        return (OK, 0);
+    }
     // aarch64 has only one such register, TPIDR_EL0.
     if which > u64::from(cfg!(target_arch = "x86_64")) || value >= crate::arch::paging::USER_END {
         return (INVALID_ARGUMENT, 0);

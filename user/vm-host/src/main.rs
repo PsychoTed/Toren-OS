@@ -20,6 +20,8 @@ mod devices;
 mod host;
 #[cfg(any(test, target_os = "none"))]
 mod ioapic;
+#[cfg(any(test, target_os = "none"))]
+mod known;
 #[cfg(target_os = "none")]
 #[path = "../../link-device.rs"]
 mod link_device;
@@ -38,6 +40,12 @@ mod net_device;
 mod net_link;
 #[cfg(any(test, target_os = "none"))]
 mod port;
+#[cfg(target_os = "none")]
+mod store;
+#[cfg(target_os = "none")]
+#[path = "../../tfs-protocol.rs"]
+#[allow(dead_code)] // shared with the file service
+mod tfs_protocol;
 #[cfg(any(test, target_os = "none"))]
 #[cfg_attr(target_os = "none", allow(dead_code))] // nothing is sent to the guest's console yet
 mod uart;
@@ -59,4 +67,16 @@ mod wifi;
 mod wifi_protocol;
 
 #[cfg(target_os = "none")]
-libtoren::entry!(host::run);
+libtoren::entry_on_stack!(host::map_stack, enter);
+
+#[cfg(target_os = "none")]
+extern "C" fn enter(block: *const u8) -> ! {
+    // SAFETY: the kernel's startup block, as the entry got it.
+    unsafe { libtoren::enter(block, host::run) }
+}
+
+#[cfg(target_os = "none")]
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    libtoren::panic_exit(info)
+}

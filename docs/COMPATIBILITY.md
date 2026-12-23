@@ -71,7 +71,7 @@ Toren when the kernel has what it needs.
 | 6 | Threads | done | [up to 16](#on-toren) |
 | 7 | Sockets inside the machine, `select`, `epoll`, `eventfd`; Python's `asyncio` | done, except datagrams | runs, but no [sockets with a path](#files) |
 | 8 | Network | | after 0.9 (ADR-0032) |
-| 9 | A small Windows program in text mode, through Wine | [done](#windows-wine) | kernel items 8 and 11 |
+| 9 | A small Windows program in text mode, through Wine | [done](#windows-wine) | kernel item 8b |
 | 10 | Graphical programs (the Wayland protocol against our window system) | | far off |
 
 Not web browsers, Steam or graphics first.
@@ -360,9 +360,9 @@ None of these is only for Linux; [API.md](API.md) lists most of them for native 
     [ADR-0039](adr/0039-shared-memory-model-and-swap.md) has it: *done (ABI 0.53, bit 2 of `mem_map`)*. The
     runtime uses it for the program's memory and its own. It is still counted: 16 threads with 2 MiB stacks take
     half of the 64 MiB that a process can have.
-11. **A GS base for the program.** The runtime finds its own data with GS, so the kernel would have to switch between two
-    values when it hands a system call to the runtime, and back. Until then the runtime refuses any GS but 0.
-    Only Windows programs need it.
+11. **A GS base for the program**, which only Windows programs need: *done (ABI 0.60, `thread_set_base` with 2,
+    [ADR-0049](adr/0049-faults-and-interruptions-to-the-linux-runtime.md) point 9)*. The runtime finds its own data with GS too, so the
+    kernel gives it its own base when it hands over a system call or an event. For a program with a GS base each system call costs one more to go back.
 
 ## Windows (Wine)
 
@@ -385,7 +385,7 @@ In the smaller case three programs run at the same time, and they use 44 files w
 Linux programs:
 
 * open files sent from `wineserver` to the others: done in the library,
-* the GS register, where Windows programs keep what belongs to a thread: done in the library, kernel item 11 on Toren,
+* the GS register, where Windows programs keep what belongs to a thread: done, also on Toren,
 * memory that is asked for as writable and executable at once while a DLL is loaded, and then gets its final access:
   done in the library,
 * pages of a file that `wineserver` writes and the others read: done in the library, kernel item 8b on Toren,
