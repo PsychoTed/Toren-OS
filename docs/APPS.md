@@ -187,7 +187,8 @@ What this needs, in order:
 1. The Linux personality (ADR-0017) far enough for desktop programs: threads, futex, `mmap`,
    files, sockets, time.
 2. Runtime layout: the runtime mounted as `/usr`, the app as `/app`, a private home per app
-   (ADR-0027 item 3).
+   (ADR-0027 item 3). Where they lie on disk: [ADR-0038](adr/0038-filesystem-layout-and-volume-names.md)
+   sections 4a and 5.
 3. A Wayland bridge to our compositor, because Flatpak apps draw through Wayland or X11.
 4. D-Bus and the desktop portals (file chooser, open URI, screenshot, notifications) backed by
    our powerbox and trusted surfaces.
