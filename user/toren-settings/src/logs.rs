@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Protocol 12: ask the log worker (`user/shell`, without a console) about the hardware log and to
-//! save the logs on a USB stick (ADR-0046). No answer ever has a line of a log in it.
+//! save the logs on a USB stick (ADR-0046), and to save the settings of the clock (ADR-0057). No
+//! answer ever has a line of a log in it.
+use crate::{HardwareClock, Zone};
 use libtoren::{
     Deadline, Endpoint, Error, Message,
     wire::{HEADER_SIZE, Packet, header},
@@ -11,6 +13,8 @@ const VERSION: u16 = 1;
 const STATE: u32 = 1;
 const TURN: u32 = 2;
 const SAVE: u32 = 3;
+const ZONE: u32 = 4;
+const HARDWARE_CLOCK: u32 = 5;
 /// The longest file name.
 const NAME: usize = 160;
 /// Room for every request and reply.
@@ -25,6 +29,10 @@ pub enum Request {
     /// Save all the logs as a new file on the USB stick with a partition named `TOREN-LOGS`. USB
     /// mice and keyboards are away meanwhile.
     Save,
+    /// Save the user's time zone.
+    Zone(Zone),
+    /// Save whether the computer's own clock shows local time.
+    HardwareClock(HardwareClock),
 }
 
 impl Request {
@@ -33,6 +41,11 @@ impl Request {
             (STATE, []) => Some(Self::State),
             (TURN, [on @ (0 | 1)]) => Some(Self::Turn(*on == 1)),
             (SAVE, []) => Some(Self::Save),
+            (ZONE, [low, high]) => Some(Self::Zone(Zone::from_raw(u16::from_le_bytes([
+                *low, *high,
+            ]))?)),
+            (HARDWARE_CLOCK, [0]) => Some(Self::HardwareClock(HardwareClock::Utc)),
+            (HARDWARE_CLOCK, [1]) => Some(Self::HardwareClock(HardwareClock::Local)),
             _ => None,
         }
     }
@@ -42,6 +55,8 @@ impl Request {
             Self::State => finish(buf, STATE, &[]),
             Self::Turn(on) => finish(buf, TURN, &[on.into()]),
             Self::Save => finish(buf, SAVE, &[]),
+            Self::Zone(zone) => finish(buf, ZONE, &zone.raw().to_le_bytes()),
+            Self::HardwareClock(clock) => finish(buf, HARDWARE_CLOCK, &[clock as u8]),
         }
     }
 }
@@ -122,11 +137,14 @@ pub enum Answer {
         kept: bool,
     },
     Save(Result<Name, Trouble>),
+    /// Whether a setting of the clock was saved.
+    Clock(bool),
 }
 
 impl Answer {
     fn write(&self, buf: &mut [u8; MESSAGE_BYTES]) -> Result<usize, Error> {
         match self {
+            Self::Clock(saved) => finish(buf, ZONE, &[(*saved).into()]),
             Self::State(on) => finish(buf, STATE, &[on.map_or(2, u8::from)]),
             Self::Turned { done, kept } => finish(buf, TURN, &[u8::from(*done), u8::from(*kept)]),
             Self::Save(Err(why)) => finish(buf, SAVE, &[1, *why as u8]),
@@ -146,6 +164,7 @@ impl Answer {
                 done: *done == 1,
                 kept: *kept == 1,
             },
+            (ZONE, [saved @ (0 | 1)]) => Self::Clock(*saved == 1),
             (SAVE, [0, name @ ..]) => Self::Save(Ok(Name::new(name)?)),
             (SAVE, [1, why]) => Self::Save(Err(Trouble::from_number(*why))),
             _ => return None,
@@ -209,6 +228,7 @@ mod tests {
         }
         for on in [false, true] {
             answers.push(Answer::State(Some(on)));
+            answers.push(Answer::Clock(on));
             answers.extend([false, true].map(|kept| Answer::Turned { done: on, kept }));
         }
         answers.push(Answer::State(None));
@@ -223,6 +243,9 @@ mod tests {
             Request::Turn(false),
             Request::Turn(true),
             Request::Save,
+            Request::Zone(Zone::from_name("Europe/Stockholm").unwrap()),
+            Request::HardwareClock(HardwareClock::Utc),
+            Request::HardwareClock(HardwareClock::Local),
         ] {
             let len = request.write(&mut buf).unwrap();
             assert_eq!(Request::decode(&buf[..len]), Some(request));
@@ -237,6 +260,8 @@ mod tests {
         let len = finish(&mut buf, TURN, &[2]).unwrap();
         assert_eq!(Request::decode(&buf[..len]), None);
         assert_eq!(Request::decode(&[]), None);
+        let len = finish(&mut buf, ZONE, &Zone::COUNT.to_le_bytes()).unwrap();
+        assert_eq!(Request::decode(&buf[..len]), None);
     }
 
     #[test]

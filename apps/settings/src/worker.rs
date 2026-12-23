@@ -14,6 +14,7 @@ use toren_settings::logs::{self, Logs};
 /// unmapped guard pages around each.
 const THEMES_STACK: u64 = 0x2310_1000;
 const LOGS_STACK: u64 = 0x2312_1000;
+const TIME_STACK: u64 = 0x2314_1000;
 const STACK_BYTES: u64 = 32 * 1024;
 /// Another program's request may be running first.
 const WAIT_NS: u64 = 2 * LIMIT_NS;
@@ -57,10 +58,23 @@ pub fn themes(importer: Handle) -> Option<Calls<Job, Answer>> {
     unsafe { start(importer, THEMES_STACK, settings_themes_entry, ask_importer) }
 }
 
-pub fn logs(worker: Handle) -> Option<Calls<logs::Request, Option<logs::Answer>>> {
-    let ask = |to, request| Logs(to).ask(request).ok();
+type LogCalls = Calls<logs::Request, Option<logs::Answer>>;
+
+/// For the page Logs.
+pub fn logs(worker: Handle) -> Option<LogCalls> {
     // SAFETY: as above.
-    unsafe { start(worker, LOGS_STACK, settings_logs_entry, ask) }
+    unsafe { start(worker, LOGS_STACK, settings_logs_entry, ask_log_worker) }
+}
+
+/// For the page about the time: the same worker, on a thread of its own, since each page has one
+/// question at a time. The worker takes them in turn.
+pub fn time(worker: Handle) -> Option<LogCalls> {
+    // SAFETY: as above.
+    unsafe { start(worker, TIME_STACK, settings_logs_entry, ask_log_worker) }
+}
+
+fn ask_log_worker(to: Endpoint, request: logs::Request) -> Option<logs::Answer> {
+    Logs(to).ask(request).ok()
 }
 
 /// Start the thread.
@@ -149,7 +163,7 @@ extern "C" fn themes_main(shared: u64) -> ! {
 }
 
 extern "C" fn logs_main(shared: u64) -> ! {
-    // SAFETY: `logs` started this thread with a `Shared` of these types.
+    // SAFETY: `logs` or `time` started this thread with a `Shared` of these types.
     serve(unsafe { &*(shared as *const Shared<logs::Request, Option<logs::Answer>>) })
 }
 

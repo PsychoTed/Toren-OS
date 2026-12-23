@@ -122,7 +122,7 @@ It never writes to the computer's own disks, takes a few minutes, and saves a lo
 ||`hwinfo`|one-screen hardware report ([docs/HARDWARE.md](docs/HARDWARE.md))|
 |`ver`|`uname \[-a]`|version, bootloader, screen|
 |`mem`|`free \[-v]`|memory map from the bootloader|
-|`time`, `date`|`date`|date and time in your time zone (`settings set locale.timezone Europe/Stockholm`), UTC until you choose one|
+|`time`, `date`|`date`|date and time in your time zone (Date and time in Settings, or `settings set locale.timezone Europe/Stockholm`), UTC until you choose one|
 ||`cpu`, `lscpu`|processor model, cores (hardware id, capacity, cache, what is running)|
 |`echo`|`echo`|prints text|
 ||`whoami`, `history`||
