@@ -234,18 +234,19 @@ a new flower for each click), `weston-smoke` (smoke that follows the mouse) and 
 * When the desktop's scale is not a whole number of hundreds of percent, the picture is stretched and not quite sharp.
 * A program that changes the size of its window itself is cut off at the window's edge.
 * Requests to maximize, minimize or move the window from inside the program do nothing.
+* The clipboard is shared by the programs of one `linux` command. Toren's own programs, and other `linux` commands, do not see it. Only a program whose
+  window has the focus can put something there or hears what is in it.
 * The keyboard layout is the one that Toren had when the `linux` command started. A change after that is not noticed.
 * Caps Lock pressed in another window is not noticed.
 * A program repeats a key that is held itself, as on other Wayland desktops, always after 500 ms and 11 times a second.
 * The pointer keeps Toren's shape: the picture that a program sets for it is not shown.
 
-It has what a program needs for ordinary windows with pictures in shared memory: `wl_compositor`, `wl_shm`, `wl_output`, `wl_seat` (mouse and keyboard),
+It has what a program needs for ordinary windows with pictures in shared memory: `wl_compositor`, `wl_shm`, `wl_output`, `wl_seat` (mouse and keyboard), `wl_subcompositor` (parts of a window with pictures of their own), `wl_data_device_manager` (the clipboard),
 `xdg_wm_base` and `zxdg_decoration_manager_v1`. The frame around a window is always Toren's
 ([ADR-0024](adr/0024-window-decorations.md)). Missing, roughly in the order in which programs need it:
 
 * menus and tooltips (`xdg_popup`): a program can ask for one, and is told at once that it was closed,
-* parts of a window with pictures of their own (`wl_subcompositor`), which the terminal `foot` requires,
-* the clipboard and dragging between programs (`wl_data_device_manager`),
+* dragging between programs, and what is only selected and pasted with the middle button (`zwp_primary_selection_device_manager_v1`),
 * pictures from the graphics card.
 
 Programs for X11 would need Xwayland on top of that.

@@ -28,7 +28,7 @@ mod wire;
 
 use core::ops::BitOr;
 
-pub use client::{Button, Client, Ended, PointerEvent};
+pub use client::{Button, Client, Ended, PointerEvent, Types};
 
 /// The name of a window, until [`Host::close`].
 pub type Window = u32;
@@ -59,7 +59,7 @@ pub struct Rect {
     pub height: u32,
 }
 
-/// What a window shows from now on. The pixels are 32 bits each, blue in the lowest, in the program's memory.
+/// The pixels are 32 bits each, blue in the lowest, in the program's memory.
 /// The program can change them at any time.
 #[derive(Debug)]
 pub struct Picture<'a, M> {
@@ -76,6 +76,67 @@ pub struct Picture<'a, M> {
     pub opaque: bool,
     /// Pixels for each unit of the program's sizes.
     pub scale: u32,
+}
+
+/// A picture in a window.
+#[derive(Debug)]
+pub struct Layer<'a, M> {
+    pub picture: Picture<'a, M>,
+    /// Where its corner is, in the window's pixels. It can be outside, and the picture can reach over the edges.
+    pub x: i32,
+    pub y: i32,
+}
+
+/// What a window shows: its pictures from the lowest to the highest. Where there is none it is black.
+#[derive(Debug)]
+pub struct Content<'a, M> {
+    /// In the window's pixels.
+    pub width: u32,
+    pub height: u32,
+    /// The window's pixels for each unit of the program's sizes. A picture can have others.
+    pub scale: u32,
+    pub layers: &'a [Layer<'a, M>],
+}
+
+impl<M> Layer<'_, M> {
+    /// The pixels of `part` of the window that the picture covers. `scale` is the window's.
+    pub fn covers(&self, part: Rect, scale: u32) -> Option<Rect> {
+        let Picture { width, height, .. } = self.picture;
+        let whole = Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        let window = Rect {
+            x: 0,
+            y: 0,
+            width: part.x.saturating_add(part.width),
+            height: part.y.saturating_add(part.height),
+        };
+        let shown = self.shown(whole, scale, window)?;
+        let cut = |start: u32, end: u32, from: u32| {
+            (start.max(from), end.saturating_sub(start.max(from)))
+        };
+        let (x, width) = cut(shown.x, shown.x.saturating_add(shown.width), part.x);
+        let (y, height) = cut(shown.y, shown.y.saturating_add(shown.height), part.y);
+        (width > 0 && height > 0).then_some(Rect {
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+
+    /// The pixel of the picture that a pixel of the window shows, which has to be one that it covers.
+    pub fn source(&self, x: u32, y: u32, scale: u32) -> (u32, u32) {
+        let find = |at: u32, start: i32| {
+            let inside = i64::from(at).saturating_sub(start.into()).max(0);
+            let pixel = inside.saturating_mul(self.picture.scale.into());
+            pixel.checked_div(scale.into()).unwrap_or(0) as u32
+        };
+        (find(x, self.x), find(y, self.y))
+    }
 }
 
 /// How a window is. Combine them with `|`.
@@ -138,7 +199,13 @@ pub trait Host {
     /// The limits for the size, in the program's units. 0 for none.
     fn set_limits(&mut self, window: Window, least: (u32, u32), most: (u32, u32));
     fn wish(&mut self, window: Window, wish: Wish);
-    /// Copy the parts of the picture that changed. After this the program may draw on it again. If the size is
-    /// a new one, `changed` is everything.
-    fn show(&mut self, window: Window, picture: Picture<'_, Self::Memory>, changed: &[Rect]);
+    /// The program put something in the clipboard, or took it away. All programs, also this one, are to hear it with
+    /// [`Client::set_clipboard`], and the one that had something there before with [`Client::lose_clipboard`].
+    fn copy(&mut self, types: Option<Types>);
+    /// The program wants what is in the clipboard written to the file: [`Client::write_clipboard`] of the program
+    /// that put it there.
+    fn paste(&mut self, form: &str, file: Self::File);
+    /// Copy the parts of the window that changed. After this the program may draw on its pictures again. If the size
+    /// is a new one, `changed` is everything.
+    fn show(&mut self, window: Window, content: &Content<'_, Self::Memory>, changed: &[Rect]);
 }

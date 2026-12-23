@@ -113,12 +113,32 @@ pub(super) fn call_with(
     }
 }
 
+/// Ask the network service for a capability with only `rights`.
+pub(super) fn limit(service: Endpoint, rights: u64) -> Result<OwnedHandle, u32> {
+    let mut buffer = [0; HEADER_SIZE + 8];
+    let request = (np::PROTOCOL, np::VERSION, np::LIMIT);
+    let rights = rights.to_le_bytes();
+    let (_, capability) = call_with(service, request, &rights, None, &mut [], &mut buffer)?;
+    capability.ok_or(BROKEN)
+}
+
 impl Shell {
     pub(super) fn net_service(&mut self) -> Option<Endpoint> {
         if self.net.is_none() {
             out!(self, "{RED}{}{NORMAL}\n", self.t(Msg::NoNet));
         }
         self.net.map(Endpoint)
+    }
+
+    /// A network capability with only `rights`, for one command.
+    pub(super) fn limited_net(&mut self, rights: u64) -> Option<OwnedHandle> {
+        match limit(self.net_service()?, rights) {
+            Ok(capability) => Some(capability),
+            Err(code) => {
+                out!(self, "{RED}{}{NORMAL}\n", self.net_error(code));
+                None
+            }
+        }
     }
 
     fn net_error(&self, code: u32) -> &'static str {

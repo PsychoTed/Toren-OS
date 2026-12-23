@@ -4,7 +4,8 @@
 
 use super::PAGE;
 use super::ranges::Range;
-use crate::pixels::{Scale, window_place, window_units};
+use super::windows::Memory;
+use crate::pixels::{Scale, over, window_place, window_units};
 use alloc::vec::Vec;
 use libtoren::{
     Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, flags, mem_create,
@@ -14,20 +15,10 @@ use toren_gui_proto::{
     ClientEvent, ClientMessage, CloseDecision, CompositorEvent, CompositorMessage, Damage,
     LogicalSize, MAX_ENCODED, MAX_TITLE_BYTES, Rejection, SizeSpec, Title, WindowState, windows,
 };
-use toren_wayland::{Button, PointerEvent, Rect, States};
+use toren_wayland::{Button, Content, Layer, PointerEvent, Rect, States};
 
 /// Bytes of a pixel.
 const PIXEL: u64 = 4;
-
-/// The part of a program's memory that a window shows. All of its rows are mapped.
-pub struct Source {
-    pub address: u64,
-    pub stride: u32,
-    pub width: u32,
-    pub height: u32,
-    /// Its pixels for each of the program's units.
-    pub scale: u32,
-}
 
 /// How large a program wants its window, in its units.
 #[derive(Clone, Copy, Default)]
@@ -83,41 +74,87 @@ impl Surface {
         (self.range.start() + place * PIXEL) as *mut u32
     }
 
-    /// Copy `part`, which is inside the picture. Returns what changed here.
-    fn copy(&mut self, from: &Source, part: Rect, scale: Scale) -> Option<Damage> {
+    /// Draw `part`, which is inside the content. Returns what changed here.
+    fn draw(&mut self, content: &Content<'_, Memory>, part: Rect, scale: Scale) -> Option<Damage> {
+        let damage = self.shows(part, scale)?;
+        let layers = content.layers.iter();
+        let layers = layers.filter_map(|layer| Some((layer, layer.covers(part, content.scale)?)));
+        for (i, (layer, covered)) in layers.enumerate() {
+            if i == 0 && covered != part {
+                self.clear(damage);
+            }
+            if let Some(shown) = self.shows(covered, scale) {
+                // Under the lowest picture is nothing that could be seen through it.
+                let is_all = i == 0 || layer.picture.opaque;
+                self.draw_layer(layer, content.scale, shown, scale, is_all);
+            }
+        }
+        Some(damage)
+    }
+
+    /// Where this part of the content is here.
+    fn shows(&self, part: Rect, scale: Scale) -> Option<Damage> {
         let columns = scale.shown(part.x..part.x.checked_add(part.width)?);
         let rows = scale.shown(part.y..part.y.checked_add(part.height)?);
         let (left, right) = (columns.start, columns.end.min(self.width));
         let (top, bottom) = (rows.start, rows.end.min(self.height));
-        if left >= right || top >= bottom {
-            return None;
-        }
-        let width = right - left;
-        for y in top..bottom {
-            let to = self.row(left, y);
-            let line = from.address + u64::from(scale.source(y)) * u64::from(from.stride);
-            let line = line as *const u32;
-            // SAFETY: `to` has `width` pixels, because `right` and `bottom` are inside the surface. The sources of
-            // the shown pixels are in `part`, so inside the picture, whose rows are mapped, and a multiple of four
-            // bytes is not promised. The program can write there meanwhile: then the window shows some mixture.
+        (left < right && top < bottom).then(|| Damage {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+        })
+    }
+
+    /// `to` is inside the surface, and shows only pixels that the layer covers.
+    fn draw_layer(
+        &mut self,
+        layer: &Layer<'_, Memory>,
+        units: u32,
+        to: Damage,
+        scale: Scale,
+        is_all: bool,
+    ) {
+        let picture = &layer.picture;
+        let first = picture.memory.start() + u64::from(picture.offset);
+        let is_same = scale.is_same() && picture.scale == units;
+        for y in to.y..to.y + to.height {
+            let column = |x: u32| layer.source(scale.source(x), scale.source(y), units);
+            let (left, row) = column(to.x);
+            let line = (first + u64::from(row) * u64::from(picture.stride)) as *const u32;
+            let into = self.row(to.x, y);
+            // SAFETY: `into` has `to.width` pixels. The sources of the shown pixels are in the picture, whose rows
+            // are mapped, and a multiple of four bytes is not promised. The program can write there meanwhile: then
+            // the window shows some mixture.
             unsafe {
-                if scale.is_same() {
+                if is_all && is_same {
                     let line = line.cast::<u8>().add(left as usize * 4);
-                    core::ptr::copy(line, to.cast(), width as usize * 4);
-                } else {
-                    for x in 0..width {
-                        let pixel = line.add(scale.source(left + x) as usize);
-                        to.add(x as usize).write(pixel.read_unaligned());
-                    }
+                    core::ptr::copy(line, into.cast(), to.width as usize * 4);
+                    continue;
+                }
+                for x in 0..to.width {
+                    let from = if is_same {
+                        left + x
+                    } else {
+                        column(to.x + x).0
+                    };
+                    let pixel = line.add(from as usize).read_unaligned();
+                    let into = into.add(x as usize);
+                    into.write(if is_all {
+                        pixel
+                    } else {
+                        over(pixel, into.read())
+                    });
                 }
             }
         }
-        Some(Damage {
-            x: left,
-            y: top,
-            width,
-            height: bottom - top,
-        })
+    }
+
+    fn clear(&mut self, part: Damage) {
+        for y in part.y..part.y + part.height {
+            // SAFETY: the part is inside the surface.
+            unsafe { self.row(part.x, y).write_bytes(0, part.width as usize) };
+        }
     }
 
     /// Black where a picture of this size does not reach.
@@ -363,15 +400,15 @@ impl ToplevelWindow {
         }
     }
 
-    /// Copy what changed in the program's picture. The caller submits it.
-    pub fn paint(&mut self, from: &Source, changed: &[Rect]) {
+    /// Draw what changed in the program's pictures. The caller submits it.
+    pub fn paint(&mut self, content: &Content<'_, Memory>, changed: &[Rect]) {
         let scale = Scale {
-            picture: from.scale.max(1),
+            picture: content.scale.max(1),
             percent: self.percent.max(1),
         };
         let shown = (
-            scale.shown(0..from.width).end,
-            scale.shown(0..from.height).end,
+            scale.shown(0..content.width).end,
+            scale.shown(0..content.height).end,
         );
         let surface = self.next.as_mut().unwrap_or(&mut self.active);
         if shown != self.picture {
@@ -380,7 +417,7 @@ impl ToplevelWindow {
             self.damage = Some(surface.whole());
         }
         for part in changed {
-            if let Some(part) = surface.copy(from, *part, scale) {
+            if let Some(part) = surface.draw(content, *part, scale) {
                 self.damage = Some(self.damage.map_or(part, |old| both(old, part)));
             }
         }

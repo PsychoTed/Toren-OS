@@ -7,7 +7,7 @@
 
 ## Context
 
-`net-service` gets an address and answers `ping`, but no program can open a connection. Apps, Linux programs and a browser all need it, and all should go through the same rules. Steps 1 to 3 are built.
+`net-service` gets an address and answers `ping`, but no program can open a connection. Apps, Linux programs and a browser all need it, and all should go through the same rules. Steps 1 to 3 are built, and `LIMIT`, with which a launcher gets a capability with fewer rights.
 
 ## Decision
 
@@ -32,10 +32,12 @@
    | `WATCH` | Registers a notification and the bits to raise. Each holder has its own, so two processes that share a socket after `fork` are both woken. One notification can serve many sockets |
    | `CONNECT` | An address or a name, and a port. Does not wait: `STATE` tells how it went. Only TCP: every datagram has its address |
    | `LISTEN`, `ACCEPT` | Needs `listen`. `ACCEPT` answers with a new socket |
-   | `SEND`, `RECEIVE` | Never wait. UDP: one datagram a call, with its address. `RECEIVE` can look without taking (not built yet) |
-   | `STATE` | What can be done now (read, write, accept), how many bytes wait, and why it ended: refused, unreachable, reset and timed out are different answers |
+   | `SEND`, `RECEIVE` | Never wait. UDP: one datagram a call, with its address. |
+   | `PEEK` | `RECEIVE` without taking |
+   | `STATE` | What can be done now (read, write, accept), how many bytes wait, and why it ended: refused, unreachable, reset and timed out are different answers. With it come two counts of what changed, one for each direction, so that a program sees if something happened since it last asked |
    | `ADDRESS` | The socket's own address and port, and the other side's |
    | `SHUTDOWN`, `OPTIONS` | Ends one direction; no delay, keep alive |
+   | `LIMIT` | Answers with a new network capability that has only the rights asked for. Only for the system, which has all rights |
 
    A change after the last `STATE`, `SEND` or `RECEIVE` raises the bits again, so a program that asks and then sleeps misses nothing. Addresses have 16 bytes from the start, so IPv6 needs no new protocol.
 7. **`net-service` looks up the names,** also for Linux programs: their resolver asks `127.0.0.1`, as it does without a `/etc/resolv.conf`. `net-service` takes a datagram to port 53 of this machine as a question for the network's name servers, checks it, and gives the answer to the same socket. That makes a later rule such as "only example.com" (ADR-0027) possible.

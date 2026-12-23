@@ -4,6 +4,7 @@
 //! what it looks like there is up to the host.
 
 use super::{Client, Done, Host, Kind, MAX_OUTPUT, NO_METHOD, NO_OBJECT, Window, fault};
+use crate::surface::Place;
 use crate::wire::{Arguments, event};
 use alloc::vec::Vec;
 
@@ -39,9 +40,33 @@ pub enum PointerEvent {
 /// Where the mouse is.
 #[derive(Default)]
 pub struct Pointer {
-    over: Option<Window>,
-    /// In 256ths of the program's units, from the corner of its picture.
+    over: Option<Over>,
+    /// In 256ths of the program's units, from the corner of the surface's picture.
     place: [i32; 2],
+    /// How many buttons are down: until all are released the mouse belongs to the same surface.
+    down: u32,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Over {
+    window: Window,
+    /// The window's own, or a part of it.
+    surface: u32,
+}
+
+impl Pointer {
+    /// The surface of the window that it is over.
+    pub fn over_part(&self, window: Window) -> Option<u32> {
+        let over = self.over.filter(|over| over.window == window);
+        over.map(|over| over.surface)
+    }
+
+    /// The surface is gone, and the program knows.
+    pub fn forget(&mut self, surface: u32) {
+        if self.over.is_some_and(|over| over.surface == surface) {
+            (self.over, self.down) = (None, 0);
+        }
+    }
 }
 
 impl<H: Host> Client<H> {
@@ -75,15 +100,17 @@ impl<H: Host> Client<H> {
         let [left, top] = [view.x, view.y].map(corner);
         let [x, y] = place;
         let place = [x.saturating_add(left), y.saturating_add(top)];
+        let (surface, place) = self.part_at(window, place);
         let before = core::mem::replace(&mut self.pointer.place, place);
         let pointers = self.pointers();
-        if self.pointer.over != Some(window) {
+        let over = Over { window, surface };
+        if self.pointer.over != Some(over) {
             if let Some(other) = self.pointer.over {
-                self.pointer_leaves(other);
+                self.pointer_leaves(other.window);
             }
-            self.pointer.over = Some(window);
+            self.pointer.over = Some(over);
             for (pointer, _) in &pointers {
-                self.pointer_enters(*pointer, window);
+                self.pointer_enters(*pointer, surface);
             }
         } else if place != before {
             for (pointer, _) in &pointers {
@@ -96,6 +123,12 @@ impl<H: Host> Client<H> {
         match what {
             PointerEvent::Motion | PointerEvent::Leave => {}
             PointerEvent::Button(button, down) => {
+                let count = self.pointer.down;
+                self.pointer.down = if down {
+                    count.saturating_add(1)
+                } else {
+                    count.saturating_sub(1)
+                };
                 let serial = self.next_serial();
                 // Linux's numbers for them.
                 let button = match button {
@@ -133,6 +166,37 @@ impl<H: Host> Client<H> {
         self.end_frame(&pointers);
     }
 
+    /// The surface of the window that the mouse is over, and where, if it is at `place` in the window's own one.
+    fn part_at(&self, window: Window, place: [i32; 2]) -> (u32, [i32; 2]) {
+        let shown = self.surfaces.get(&window).map(|window| &window.shown);
+        let places = shown.into_iter().flatten().map(|(place, _)| place);
+        let from = |at: [i32; 2]| {
+            let [x, y] = at.map(|n| n.saturating_mul(256));
+            [place[0].saturating_sub(x), place[1].saturating_sub(y)]
+        };
+        let is_there = |part: &&Place| {
+            let Some(surface) = self.surfaces.get(&part.surface) else {
+                return false;
+            };
+            if self.pointer.down > 0
+                && let Some(over) = self.pointer.over_part(window)
+            {
+                return part.surface == over;
+            }
+            let [x, y] = from(part.at).map(|n| n >> 8);
+            let size = surface.held.as_ref().map(|(_, buffer)| {
+                [buffer.width, buffer.height].map(|n| n.div_ceil(surface.scale.max(1)) as i32)
+            });
+            let takes = surface
+                .input
+                .as_ref()
+                .is_none_or(|input| input.contains(x, y));
+            takes && size.is_some_and(|[w, h]| (0..w).contains(&x) && (0..h).contains(&y))
+        };
+        let found = places.rev().find(is_there);
+        found.map_or((window, place), |part| (part.surface, from(part.at)))
+    }
+
     /// The program's `wl_pointer`s, with their versions.
     fn pointers(&self) -> Vec<(u32, u32)> {
         let objects = self.objects.iter();
@@ -144,26 +208,26 @@ impl<H: Host> Client<H> {
             .collect()
     }
 
-    fn pointer_enters(&mut self, pointer: u32, window: Window) {
+    fn pointer_enters(&mut self, pointer: u32, surface: u32) {
         let (serial, place) = (self.next_serial(), self.pointer.place);
         event(&mut self.output, pointer, 0, |e| {
             e.uint(serial);
-            e.uint(window);
+            e.uint(surface);
             place.into_iter().for_each(|n| e.int(n));
         });
     }
 
     /// If it is there. Also for a window that shows nothing any more, while its surface is still there.
     pub(super) fn pointer_leaves(&mut self, window: Window) {
-        if self.pointer.over != Some(window) {
+        let Some(surface) = self.pointer.over_part(window) else {
             return;
-        }
-        self.pointer.over = None;
+        };
+        (self.pointer.over, self.pointer.down) = (None, 0);
         let (serial, pointers) = (self.next_serial(), self.pointers());
         for (pointer, _) in &pointers {
             event(&mut self.output, *pointer, 1, |e| {
                 e.uint(serial);
-                e.uint(window);
+                e.uint(surface);
             });
         }
         self.end_frame(&pointers);
@@ -195,8 +259,8 @@ impl<H: Host> Client<H> {
             0 => {
                 let pointer = args.uint()?;
                 self.add(pointer, Kind::Pointer(version))?;
-                if let Some(window) = self.pointer.over {
-                    self.pointer_enters(pointer, window);
+                if let Some(over) = self.pointer.over {
+                    self.pointer_enters(pointer, over.surface);
                     self.end_frame(&[(pointer, version)]);
                 }
             }
@@ -226,8 +290,16 @@ impl<H: Host> Client<H> {
                     return Ok(());
                 }
                 match self.surfaces.get_mut(&number) {
-                    Some(surface) if surface.xdg.is_none() => surface.is_cursor = true,
-                    Some(_) => return fault(object, 0, "a window cannot be the mouse's picture"),
+                    Some(surface) if surface.xdg.is_none() && surface.sub.is_none() => {
+                        surface.is_cursor = true;
+                    }
+                    Some(_) => {
+                        return fault(
+                            object,
+                            0,
+                            "a part of a window cannot be the mouse's picture",
+                        );
+                    }
                     None => return fault(super::DISPLAY, NO_OBJECT, "no such surface"),
                 }
             }

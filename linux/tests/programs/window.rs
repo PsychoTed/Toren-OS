@@ -3,6 +3,9 @@
 //! A window on a Wayland desktop, without any library: four coloured fields, then a change in the middle of them.
 //! It stays until a line is typed, or the user closes it. With a number it opens as many windows. A press of a mouse
 //! button, a turn of the wheel and the key A, with Shift or without, leave a small square where the mouse is.
+//! C copies a text to the clipboard, and V leaves a square if that text is there.
+//! With `part` after the number the first window has a part with a picture of its own, half transparent, which follows
+//! the clicks.
 
 // The system reads and writes what the compiler does not see.
 #![allow(unused_assignments)]
@@ -12,15 +15,18 @@ mod call;
 
 use call::call;
 use std::collections::HashMap;
-use std::io::Read;
-use std::os::fd::AsRawFd;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::net::UnixStream;
 
 const MMAP: usize = 9;
 const POLL: usize = 7;
 const SENDMSG: usize = 46;
+const RECVMSG: usize = 47;
 const FCNTL: usize = 72;
 const FTRUNCATE: usize = 77;
+const PIPE2: usize = 293;
 const MEMFD_CREATE: usize = 319;
 
 const WIDTH: usize = 320;
@@ -29,17 +35,22 @@ const LEN: usize = WIDTH * HEIGHT * 4;
 /// Left and right of the upper half, and of the lower one. Then the field in the middle.
 const FIELDS: [u32; 4] = [0xffd0_3010, 0xff10_c040, 0xff20_40e0, 0xffe0_c020];
 const MIDDLE: u32 = 0xffe0_10d0;
-/// Of the squares: for the left button, the others, the wheel turned up, and down, A without Shift, and with it.
-const SQUARES: [u32; 6] = [
+/// Of the squares: for the left button, the others, the wheel turned up, and down, A without Shift, with it, and V.
+const SQUARES: [u32; 7] = [
     0xff10_e0e0,
     0xff80_2080,
     0xffa0_ffa0,
     0xff60_3010,
     0xff30_6090,
     0xfff0_90b0,
+    0xff70_b030,
 ];
 /// Half as wide.
 const SQUARE: usize = 8;
+const TEXT: &str = "A text from the clipboard";
+/// Of the part: half of what is under it is seen.
+const PART: u32 = 0x8000_0080;
+const PART_SIDE: usize = 40;
 
 // Our names for the objects. Servers want them to be used in order.
 const DISPLAY: u32 = 1;
@@ -51,17 +62,21 @@ const SHELL: u32 = 6;
 const SEAT: u32 = 7;
 const POINTER: u32 = 8;
 const KEYBOARD: u32 = 9;
-const POOL: u32 = 10;
+const COPIES: u32 = 10;
+const CLIPBOARD: u32 = 11;
+const SOURCE: u32 = 12;
+const POOL: u32 = 13;
 /// Of the first window. The next one has the numbers after them.
-const SURFACE: u32 = 11;
-const SHELL_SURFACE: u32 = 12;
-const TOPLEVEL: u32 = 13;
-const BUFFER: u32 = 14;
+const SURFACE: u32 = 14;
+const SHELL_SURFACE: u32 = 15;
+const TOPLEVEL: u32 = 16;
+const BUFFER: u32 = 17;
 const NUMBERS: u32 = 4;
 
 struct Connection {
     stream: UnixStream,
     received: Vec<u8>,
+    files: Vec<File>,
 }
 
 fn text(text: &str) -> Vec<u32> {
@@ -109,13 +124,30 @@ impl Connection {
                     return Some((object, second & 0xffff, args));
                 }
             }
-            let mut data = [0; 4096];
-            let len = self.stream.read(&mut data).unwrap_or(0);
-            if len == 0 {
+            if self.receive() == 0 {
                 return None;
             }
-            self.received.extend(&data[..len]);
         }
+    }
+
+    /// More events, and the open files that came with them. Returns how many bytes there were.
+    fn receive(&mut self) -> usize {
+        let (mut data, mut control) = ([0u8; 4096], [0u64; 32]);
+        let vector = [data.as_mut_ptr() as usize, data.len()];
+        let at = control.as_mut_ptr() as usize;
+        let mut message = [0, 0, vector.as_ptr() as usize, 1, at, 256, 0];
+        let socket = self.stream.as_raw_fd() as usize;
+        let len = call(RECVMSG, [socket, message.as_mut_ptr() as usize, 0, 0, 0, 0]);
+        // At most one message with numbers, each of 32 bits.
+        let end = message[5].min(control[0] as usize);
+        for i in 0..end.saturating_sub(16) / 4 {
+            let number = (control[2 + i / 2] >> (i % 2 * 32)) as i32;
+            // SAFETY: the system made it for this program just now.
+            self.files.push(unsafe { File::from_raw_fd(number) });
+        }
+        let len = len.max(0) as usize;
+        self.received.extend(&data[..len]);
+        len
     }
 
     fn sync(&mut self) -> Vec<(u32, u32, Vec<u32>)> {
@@ -141,6 +173,7 @@ fn interface(args: &[u32]) -> String {
 
 fn main() {
     let count: u32 = std::env::args().nth(1).map_or(1, |n| n.parse().unwrap());
+    let with_part = std::env::args().nth(2).is_some_and(|word| word == "part");
     let Ok(path) = std::env::var("WAYLAND_DISPLAY") else {
         println!("there is no desktop");
         return;
@@ -152,6 +185,7 @@ fn main() {
     let mut server = Connection {
         stream: UnixStream::connect(path).expect("cannot connect"),
         received: Vec::new(),
+        files: Vec::new(),
     };
 
     server.send(DISPLAY, 1, &[REGISTRY], None);
@@ -173,10 +207,16 @@ fn main() {
 
     server.send(SEAT, 0, &[POINTER], None);
     server.send(SEAT, 1, &[KEYBOARD], None);
+    let name = "wl_data_device_manager";
+    let args = [&[globals[name]][..], &text(name), &[1, COPIES]].concat();
+    server.send(REGISTRY, 0, &args, None);
+    server.send(COPIES, 1, &[CLIPBOARD, SEAT], None);
+    server.send(COPIES, 0, &[SOURCE], None);
+    server.send(SOURCE, 0, &text("text/plain"), None);
 
     let name = c"picture";
     let file = call(MEMFD_CREATE, [name.as_ptr() as usize, 3, 0, 0, 0, 0]) as usize;
-    let len = LEN * count as usize;
+    let len = LEN * count as usize + PART_SIDE * PART_SIDE * 4;
     assert_eq!(call(FTRUNCATE, [file, len, 0, 0, 0, 0]), 0);
     // `F_ADD_SEALS`: it stays as long as it is, as the server may want.
     assert_eq!(call(FCNTL, [file, 1033, 2, 0, 0, 0]), 0);
@@ -184,9 +224,9 @@ fn main() {
     let pixels = call(MMAP, [0, len, 3, 1, file, 0]);
     assert!(pixels > 0, "mmap: {pixels}");
     // SAFETY: just mapped, and never unmapped. The server only reads it.
-    let pixels = unsafe {
-        std::slice::from_raw_parts_mut(pixels as *mut u32, WIDTH * HEIGHT * count as usize)
-    };
+    let pixels = unsafe { std::slice::from_raw_parts_mut(pixels as *mut u32, len / 4) };
+    let (pixels, of_part) = pixels.split_at_mut(WIDTH * HEIGHT * count as usize);
+    of_part.fill(PART);
     server.send(SHM, 0, &[POOL, len as u32], Some(file));
 
     for window in 0..count {
@@ -206,9 +246,31 @@ fn main() {
         let args = [&[my(BUFFER)], &shape[..]].concat();
         server.send(POOL, 0, &args, None);
     }
+    // The numbers after the windows' own.
+    let [parts, part, sub, picture, region] =
+        std::array::from_fn(|i| SURFACE + count * NUMBERS + i as u32);
+    let set_part = |server: &Connection, x: u32, y: u32| {
+        server.send(sub, 1, &[x, y], None);
+    };
+    if with_part {
+        let name = "wl_subcompositor";
+        let args = [&[globals[name]][..], &text(name), &[1, parts]].concat();
+        server.send(REGISTRY, 0, &args, None);
+        server.send(COMPOSITOR, 0, &[part], None);
+        server.send(parts, 1, &[sub, part, SURFACE], None);
+        let side = PART_SIDE as u32;
+        let shape = [picture, LEN as u32 * count, side, side, side * 4, 0];
+        server.send(POOL, 0, &shape, None);
+        // The mouse goes through it.
+        server.send(COMPOSITOR, 1, &[region], None);
+        server.send(part, 5, &[region], None);
+        server.send(part, 1, &[picture, 0, 0], None);
+        server.send(part, 6, &[], None);
+        set_part(&server, 270, 150);
+    }
     let everything = [0, 0, WIDTH as u32, HEIGHT as u32];
     let middle = [WIDTH / 4, HEIGHT / 4, WIDTH / 2, HEIGHT / 2].map(|n| n as u32);
-    let first_frame = SURFACE + count * NUMBERS;
+    let first_frame = if with_part { region + 1 } else { parts };
     // For each request to hear when a picture was seen, its window.
     let mut frames: Vec<u32> = Vec::new();
     let mut open = vec![true; count as usize];
@@ -217,16 +279,35 @@ fn main() {
     // The window that gets the keys, and whether Shift is held.
     let (mut focus, mut shift) = (0, false);
     let (mut input, mut typed) = (0u32, false);
+    // What stands for the clipboard, and where its text comes from after V.
+    let (mut offer, mut pasting) = (0, None::<File>);
     while open.contains(&true) && !typed {
         if server.received.is_empty() {
             // What is typed, or an event.
             let socket = server.stream.as_raw_fd() as u32;
-            let mut files = [input, socket].map(|file| 1u64 << 32 | u64::from(file));
-            assert!(call(POLL, [files.as_mut_ptr() as usize, 2, usize::MAX, 0, 0, 0]) > 0);
+            let paste = pasting
+                .as_ref()
+                .map_or(u32::MAX, |pipe| pipe.as_raw_fd() as u32);
+            let mut files = [input, socket, paste].map(|file| 1u64 << 32 | u64::from(file));
+            assert!(call(POLL, [files.as_mut_ptr() as usize, 3, usize::MAX, 0, 0, 0]) > 0);
             if files[0] >> 48 != 0 {
                 typed = std::io::stdin().read(&mut [0]).unwrap() > 0;
                 // Nothing is typed any more.
                 input = u32::MAX;
+            }
+            if files[2] >> 48 != 0
+                && let Some(mut pipe) = pasting.take()
+            {
+                let mut pasted = String::new();
+                pipe.read_to_string(&mut pasted).unwrap();
+                println!("pasted: {pasted}");
+                if pasted == TEXT {
+                    // As if the server had sent it: a key that no keyboard has.
+                    let event = [KEYBOARD, 24 << 16 | 3, 0, 0, u32::MAX, 1];
+                    let event = event.into_iter().flat_map(u32::to_ne_bytes);
+                    server.received.extend(event);
+                }
+                continue;
             }
             if files[1] >> 48 == 0 {
                 continue;
@@ -251,15 +332,38 @@ fn main() {
             }
         } else if object == KEYBOARD {
             match (opcode, &args[..]) {
+                // The keymap, which it does not need.
+                (0, _) => drop(server.files.remove(0)),
                 (1, &[_, surface, ..]) => focus = surface,
                 (3, &[_, _, 30, 1]) => square = Some(4 + usize::from(shift)),
+                (3, &[_, _, u32::MAX, 1]) => square = Some(6),
+                (3, &[serial, _, 46, 1]) => server.send(CLIPBOARD, 1, &[SOURCE, serial], None),
+                (3, &[_, _, 47, 1]) if offer != 0 => {
+                    let mut ends = [0i32; 2];
+                    let made = call(PIPE2, [ends.as_mut_ptr() as usize, 0, 0, 0, 0, 0]);
+                    assert_eq!(made, 0);
+                    // SAFETY: they are new.
+                    let [from, to] = ends.map(|end| unsafe { File::from_raw_fd(end) });
+                    let number = to.as_raw_fd() as usize;
+                    server.send(offer, 1, &text("text/plain"), Some(number));
+                    pasting = Some(from);
+                }
                 (4, &[_, held, ..]) => shift = held & 1 != 0,
                 _ => {}
             }
             if square.is_none() {
                 continue;
             }
-        } else if object < SURFACE {
+        } else if object == SOURCE && opcode == 1 {
+            let mut file = server.files.remove(0);
+            file.write_all(TEXT.as_bytes()).unwrap();
+            continue;
+        } else if object == CLIPBOARD {
+            if opcode == 5 {
+                offer = args[0];
+            }
+            continue;
+        } else if object < SURFACE || object >= 0xff00_0000 {
             continue;
         }
         let frame = object.checked_sub(first_frame);
@@ -286,6 +390,9 @@ fn main() {
             for row in own.chunks_mut(WIDTH).skip(y).take(2 * SQUARE) {
                 let row = row.iter_mut().skip(x).take(2 * SQUARE);
                 row.for_each(|pixel| *pixel = SQUARES[square]);
+            }
+            if with_part && window == 0 {
+                set_part(&server, x as u32, y as u32);
             }
             let side = 2 * SQUARE as u32;
             show(&server, [x as u32, y as u32, side, side]);

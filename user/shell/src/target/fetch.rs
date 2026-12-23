@@ -90,9 +90,11 @@ impl Shell {
                 return;
             }
         };
-        let Some(service) = self.net_service() else {
+        // What comes back is a stranger's: this command gets no more than it needs.
+        let Some(net) = self.limited_net(np::rights::CONNECT | np::rights::LOCAL) else {
             return;
         };
+        let service = Endpoint(net.handle());
         self.out.flush();
         match self.show_page(service, page) {
             Ok(()) => {}

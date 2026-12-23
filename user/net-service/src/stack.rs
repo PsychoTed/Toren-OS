@@ -808,16 +808,17 @@ impl Stack {
         Ok(data.len())
     }
 
-    /// How many bytes there are in `out` now. For UDP one datagram behind its address.
-    pub fn receive(&mut self, socket: Socket, out: &mut [u8]) -> Result<usize, u32> {
+    /// How many bytes there are in `out` now. For UDP one datagram behind its address. They stay
+    /// for the next call too with `peek`.
+    pub fn receive(&mut self, socket: Socket, out: &mut [u8], peek: bool) -> Result<usize, u32> {
         let id = match socket {
-            Socket::Tcp(id) => return self.connections.receive(id, &mut self.sockets, out),
+            Socket::Tcp(id) => return self.connections.receive(id, &mut self.sockets, out, peek),
             Socket::Udp(id) => id,
         };
         let (from, payload) = out
             .split_at_mut_checked(REMOTE_BYTES)
             .ok_or(ERR_MALFORMED)?;
-        let ((address, port), length) = self.datagrams.receive(id, payload)?;
+        let ((address, port), length) = self.datagrams.receive(id, payload, peek)?;
         from.copy_from_slice(&encode_remote(address.octets(), port));
         Ok(REMOTE_BYTES + length)
     }
@@ -828,6 +829,24 @@ impl Stack {
             Socket::Tcp(id) => self.connections.finish(id, &mut self.sockets),
             Socket::Udp(_) => Err(ERR_MALFORMED),
         }
+    }
+
+    /// The own address and port, and the other side's, for `ADDRESS`.
+    pub fn addresses(&self, socket: Socket) -> [[u8; REMOTE_BYTES]; 2] {
+        let known = match socket {
+            Socket::Tcp(id) => self.connections.addresses(id, &self.sockets),
+            Socket::Udp(id) => {
+                let own = self.config.zip(self.datagrams.port(id));
+                let own = own.map(|(own, port)| (Ipv4Address::from(own.address), port).into());
+                [own, None]
+            }
+        };
+        known.map(|known| {
+            known.map_or(encode_remote([0; 4], 0), |at| {
+                let IpAddress::Ipv4(address) = at.addr;
+                encode_remote(address.octets(), at.port)
+            })
+        })
     }
 
     pub fn state(&mut self, socket: Socket) -> Result<SocketState, u32> {

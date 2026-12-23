@@ -30,13 +30,21 @@ struct Known {
 #[derive(Debug)]
 pub struct WindowProgram(Connection);
 
+/// An open file of a program that the window server has. It is held until [`Group::release_window_file`].
+#[derive(Debug)]
+pub enum WindowFile {
+    /// With pictures, for example.
+    Memory(Node),
+    /// The end of a pipe that is written to, to be passed on to another program.
+    Writer(Passed),
+}
+
 /// What a program sent.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub enum FromProgram {
     Nothing,
-    /// So many bytes, and the files that came with the first one. `None` is one that is not in memory. The
-    /// others are held until [`Group::release_window_file`].
-    Data(usize, Vec<Option<Node>>),
+    /// So many bytes, and the files that came with the first one. `None` is one of another kind.
+    Data(usize, Vec<Option<WindowFile>>),
     /// It has closed the connection.
     End,
 }
@@ -90,41 +98,55 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         self.changes = self.changes.wrapping_add(1);
         let mut files = Vec::new();
         for passed in received.passed {
-            let node = match &passed.0.object {
-                Object::File(node) if is_in_memory(*node) => Some(*node),
-                _ => None,
-            };
-            // Only the file itself is of use here.
-            for hold in passed.0.holds() {
-                if node.is_none_or(|node| hold != Hold::Node(node)) {
-                    self.release(hold);
+            let file = match &passed.0.object {
+                Object::File(node) if is_in_memory(*node) => {
+                    // Only the file itself is of use here.
+                    self.release(Hold::Open(passed.0.shared));
+                    Some(WindowFile::Memory(*node))
                 }
-            }
-            files.push(node);
+                Object::Pipe(_, End::Write) => Some(WindowFile::Writer(passed)),
+                _ => {
+                    let holds: Vec<Hold> = passed.0.holds().collect();
+                    holds.into_iter().for_each(|hold| self.release(hold));
+                    None
+                }
+            };
+            files.push(file);
         }
         self.release_lost();
         FromProgram::Data(received.bytes, files)
     }
 
     /// How many bytes were taken, 0 without room. `Broken` if the program does not read any more. The files go with
-    /// the first byte, for reading only, and the caller keeps them too.
+    /// the first byte, those in memory for reading only, and the caller keeps them too.
     pub fn send_to(
         &mut self,
         program: &WindowProgram,
         data: &[u8],
-        files: &[Node],
+        files: &[&WindowFile],
     ) -> Result<usize, HostError> {
         if data.is_empty() {
             return Ok(0);
         }
         let mut passed = Vec::new();
-        for node in files {
-            self.memories.hold(*node);
-            passed.push(Passed(Open {
-                object: Object::File(*node),
-                flags: 0,
-                shared: self.files.open_files().open(0),
-                listing: None,
+        for file in files {
+            passed.push(Passed(match file {
+                WindowFile::Memory(node) => {
+                    self.memories.hold(*node);
+                    Open {
+                        object: Object::File(*node),
+                        flags: 0,
+                        shared: self.files.open_files().open(0),
+                        listing: None,
+                    }
+                }
+                WindowFile::Writer(Passed(open)) => {
+                    self.files.hold_open(open.shared);
+                    if let Object::Pipe(pipe, end) = open.object {
+                        self.pipes.hold(pipe, end);
+                    }
+                    open.clone()
+                }
             }));
         }
         let holds: Vec<Hold> = passed.iter().flat_map(|passed| passed.0.holds()).collect();
@@ -138,7 +160,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
 
     /// A file in memory with this text and a zero after it, which nobody can change. Held until
     /// [`Group::release_window_file`].
-    pub fn create_window_text(&mut self, text: &str) -> Result<Node, HostError> {
+    pub fn create_window_text(&mut self, text: &str) -> Result<WindowFile, HostError> {
         let file = self.memories.create(0o400, 0, 0);
         let mut data = Vec::from(text);
         data.push(0);
@@ -149,10 +171,10 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             Err(e) => Err(e),
         };
         if let Err(e) = written {
-            self.release_window_file(file);
+            self.memories.release(file);
             return Err(e);
         }
-        Ok(file)
+        Ok(WindowFile::Memory(file))
     }
 
     pub fn disconnect_window_program(&mut self, program: WindowProgram) {
@@ -169,10 +191,13 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
     /// not `at + len` bytes long.
     pub fn map_window_file(
         &mut self,
-        file: Node,
+        file: &WindowFile,
         at: u64,
         len: u64,
     ) -> Result<(u64, u64, &mut M), HostError> {
+        let WindowFile::Memory(file) = *file else {
+            return Err(HostError::NotSupported);
+        };
         let size = self.memories.metadata(file)?.size;
         if at.checked_add(len).is_none_or(|end| end > size) {
             return Err(HostError::TooLarge);
@@ -180,7 +205,14 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         self.memories.map(file, at, len, false)
     }
 
-    pub fn release_window_file(&mut self, file: Node) {
-        self.release(Hold::Node(file));
+    pub fn release_window_file(&mut self, file: WindowFile) {
+        match file {
+            WindowFile::Memory(node) => self.release(Hold::Node(node)),
+            WindowFile::Writer(Passed(open)) => {
+                open.holds().for_each(|hold| self.release(hold));
+                self.changes = self.changes.wrapping_add(1);
+                self.release_lost();
+            }
+        }
     }
 }

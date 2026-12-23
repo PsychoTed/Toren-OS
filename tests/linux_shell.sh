@@ -22,9 +22,6 @@ echo one > shared; (echo two; sh -c 'echo three'; echo four) >> shared; cat < sh
 (read line; echo "first: $line"; sh -c 'read line; echo "second: $line"') < poem
 exec 3> three; echo via three >&3; sh -c 'echo and again >&3'; exec 3>&-; cat three
 cat poem | tee copy | wc -c; cat copy
-seq 60000 > big; md5sum big; dd if=big bs=300000 2>/dev/null | md5sum
-# Toren's disk in RAM is 8 MiB, and the programs below fill it when their small writes are saved one by one.
-rm big
 
 echo '-- how programs end'
 sh -c 'exit 7'; echo $?
@@ -60,4 +57,9 @@ for program in processes pipes locks sockets timers names passing; do
     head -c 100 /dev/zero | tr '\0' x > file
     ../../bin/linux-$program; echo "status $?"
     cd ..
+    # Toren's disk in RAM has 8 MiB, and the programs take most of it (DOS-265).
+    rm ../bin/linux-$program
 done
+
+echo '-- a large file, now that there is room'
+seq 60000 > big; md5sum big; dd if=big bs=300000 2>/dev/null | md5sum

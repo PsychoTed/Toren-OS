@@ -10,16 +10,15 @@
 use super::lock::new_notification;
 use super::ranges::Range;
 use super::service::{SERVICE, Service};
-use super::window::{Source, ToplevelWindow, Wanted};
+use super::window::{ToplevelWindow, Wanted};
 use super::{PAGE, STACK, STACK_SIZE, heap};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, clock_get, debug_write};
 use toren_gui_proto::windows::{MAX_ENCODED, Request, Screen};
-use toren_linux::Node;
-use toren_linux::shared::{FromProgram, WindowProgram};
-use toren_wayland::{Client, Host, Picture, Rect, States, Window, Wish};
+use toren_linux::shared::{FromProgram, WindowFile, WindowProgram};
+use toren_wayland::{Client, Content, Host, Rect, States, Types, Window, Wish};
 
 /// In the notification that the thread waits for: a program did something.
 pub const PROGRAMS: u64 = 1;
@@ -89,10 +88,16 @@ extern "C" fn serve(arg: u64) -> ! {
     };
     let (server, events) = (Endpoint(server), Notification(events));
     let mut programs: Vec<Program> = Vec::new();
+    let mut clipboard = Clipboard::default();
     loop {
         while let Some(connection) = with_service(|service| service.group.accept_window_program()) {
             match ask_screen(server) {
-                Ok(screen) => programs.push(Program::new(connection, screen, server, events)),
+                Ok(screen) => {
+                    let mut program = Program::new(connection, screen, server, events);
+                    program.number = clipboard.next_program();
+                    program.client.set_clipboard(clipboard.types.clone());
+                    programs.push(program);
+                }
                 Err(e) => {
                     log(&format!("no windows, the desktop does not answer ({e:?})"));
                     with_service(|service| service.group.disconnect_window_program(connection));
@@ -103,17 +108,71 @@ extern "C" fn serve(arg: u64) -> ! {
         let mut again = None::<u64>;
         let mut i = 0;
         while let Some(program) = programs.get_mut(i) {
-            match program.serve(now) {
+            let served = program.serve(now);
+            let number = program.number;
+            let news = match served {
                 Ok(at) => {
                     again = again.into_iter().chain(at).min();
                     i += 1;
+                    core::mem::take(&mut program.desk.clipboard)
                 }
                 Err(Gone) => programs.swap_remove(i).end(),
-            }
+            };
+            clipboard.serve(number, news, &mut programs);
         }
         let until = again.map_or(Deadline::Never, |at| Deadline::At(at.min(u64::MAX - 1)));
         // It stays raised for what came since.
         let _ = events.wait(until);
+    }
+}
+
+/// What the programs of the command have copied. It is theirs alone: Toren's own windows do not see it.
+#[derive(Default)]
+struct Clipboard {
+    types: Option<Types>,
+    /// The program that has it.
+    owner: u64,
+    programs: u64,
+}
+
+/// What a program did with the clipboard since the last look.
+#[derive(Default)]
+struct Copies {
+    /// It has something new for it, or takes its own away.
+    copied: Option<Option<Types>>,
+    /// The forms that it wants, and where to write them.
+    wanted: Vec<(String, File)>,
+}
+
+impl Clipboard {
+    fn next_program(&mut self) -> u64 {
+        self.programs += 1;
+        self.programs
+    }
+
+    fn serve(&mut self, number: u64, news: Copies, programs: &mut [Program]) {
+        for (form, file) in news.wanted {
+            // Without the program the file is closed, and the reader sees the end.
+            if let Some(owner) = programs.iter_mut().find(|p| p.number == self.owner) {
+                owner.client.write_clipboard(&form, Some(file));
+                // If it is gone, its own turn shows that.
+                let _ = owner.send();
+            }
+        }
+        let Some(types) = news.copied else {
+            return;
+        };
+        if types.is_none() && self.owner != number {
+            return;
+        }
+        for program in programs.iter_mut() {
+            if program.number == self.owner && number != self.owner {
+                program.client.lose_clipboard();
+            }
+            program.client.set_clipboard(types.clone());
+            let _ = program.send();
+        }
+        (self.types, self.owner) = (types, number);
     }
 }
 
@@ -122,6 +181,8 @@ struct Gone;
 
 /// One connection.
 struct Program {
+    /// No other one has had it.
+    number: u64,
     connection: WindowProgram,
     client: Client<Desk>,
     desk: Desk,
@@ -144,6 +205,7 @@ impl Program {
             scale: screen.scale.div_ceil(100).into(),
         };
         Program {
+            number: 0,
             connection,
             client: Client::new(screen, layout),
             desk: Desk {
@@ -151,6 +213,7 @@ impl Program {
                 events,
                 open: Vec::new(),
                 new: Vec::new(),
+                clipboard: Copies::default(),
             },
         }
     }
@@ -179,7 +242,8 @@ impl Program {
                 FromProgram::End => return Err(Gone),
                 FromProgram::Data(len, files) => (len, files),
             };
-            let files: Vec<Option<File>> = files.into_iter().map(|node| node.map(File)).collect();
+            let files: Vec<Option<File>> =
+                files.into_iter().map(|file| file.map(File::new)).collect();
             let received = self.client.receive(&mut self.desk, &data[..len], files);
             if let Err(ended) = received {
                 log(&format!(
@@ -200,7 +264,7 @@ impl Program {
     fn send(&mut self) -> Result<(), Gone> {
         let output = self.client.output();
         let files = self.client.output_files().iter().flatten();
-        let files: Vec<Node> = files.map(|file| file.0).collect();
+        let files: Vec<&WindowFile> = files.filter_map(|file| file.0.as_ref()).collect();
         let sent = with_service(|service| service.group.send_to(&self.connection, output, &files));
         self.client.sent(sent.map_err(|_| Gone)?);
         Ok(())
@@ -266,10 +330,12 @@ impl Program {
         Ok(again.into_iter().chain([*due]).min())
     }
 
-    fn end(mut self) {
+    /// Returns what that does to the clipboard.
+    fn end(mut self) -> Copies {
         self.client.end(&mut self.desk);
         let connection = self.connection;
         with_service(|service| service.group.disconnect_window_program(connection));
+        self.desk.clipboard
     }
 }
 
@@ -280,6 +346,7 @@ struct Desk {
     open: Vec<(Window, Open)>,
     /// Those that the program does not know the size of yet.
     new: Vec<Window>,
+    clipboard: Copies,
 }
 
 #[derive(Default)]
@@ -295,18 +362,26 @@ struct Open {
     waits: Option<u64>,
 }
 
-/// A file in memory that a program sent. It is held as long as this is here, so this must not be dropped with the
-/// service's lock.
-struct File(Node);
+/// A file that a program sent, or that it gets. It is held as long as this is here, so this must not be dropped with
+/// the service's lock.
+struct File(Option<WindowFile>);
+
+impl File {
+    fn new(file: WindowFile) -> File {
+        File(Some(file))
+    }
+}
 
 impl Drop for File {
     fn drop(&mut self) {
-        with_service(|service| service.group.release_window_file(self.0));
+        if let Some(file) = self.0.take() {
+            with_service(|service| service.group.release_window_file(file));
+        }
     }
 }
 
 /// The start of a file, to read it here.
-struct Memory {
+pub struct Memory {
     range: Range,
     /// How much is mapped, in whole pages.
     len: u64,
@@ -314,17 +389,21 @@ struct Memory {
 }
 
 impl Memory {
+    pub fn start(&self) -> u64 {
+        self.range.start()
+    }
+
     fn grow(&mut self, len: u32) -> bool {
         let size = u64::from(len);
         let end = size.next_multiple_of(PAGE);
-        if !self.range.has_room(end) {
+        let (Some(file), true) = (&self.file.0, self.range.has_room(end)) else {
             return false;
-        }
+        };
         while self.len < end {
             let mapped = with_service(|service| {
                 let group = &mut service.group;
                 let (start, long, memory) =
-                    group.map_window_file(self.file.0, self.len, size - self.len)?;
+                    group.map_window_file(file, self.len, size - self.len)?;
                 let skip = self.len - start;
                 let pages = (long - skip).min(end - self.len) / PAGE;
                 let place = self.range.start() + self.len;
@@ -367,7 +446,7 @@ impl Host for Desk {
 
     fn text_file(&mut self, text: &str) -> Option<Option<File>> {
         let file = with_service(|service| service.group.create_window_text(text));
-        file.ok().map(|node| Some(File(node)))
+        file.ok().map(|file| Some(File::new(file)))
     }
 
     fn grow(&mut self, memory: &mut Memory, len: u32) -> bool {
@@ -404,7 +483,17 @@ impl Host for Desk {
     // A program cannot ask for these yet: the user has the window's own buttons.
     fn wish(&mut self, _: Window, _: Wish) {}
 
-    fn show(&mut self, window: Window, picture: Picture<'_, Memory>, changed: &[Rect]) {
+    fn copy(&mut self, types: Option<Types>) {
+        self.clipboard.copied = Some(types);
+    }
+
+    fn paste(&mut self, form: &str, file: Option<File>) {
+        if let Some(file) = file {
+            self.clipboard.wanted.push((form.into(), file));
+        }
+    }
+
+    fn show(&mut self, window: Window, content: &Content<'_, Memory>, changed: &[Rect]) {
         let (server, events) = (self.server, self.events);
         let Some(open) = self.get(window) else {
             return;
@@ -413,8 +502,8 @@ impl Host for Desk {
             if open.was_refused {
                 return;
             }
-            let units = |pixels: u32| pixels.div_ceil(picture.scale.max(1));
-            open.wanted.size = (units(picture.width), units(picture.height));
+            let units = |pixels: u32| pixels.div_ceil(content.scale.max(1));
+            open.wanted.size = (units(content.width), units(content.height));
             match ToplevelWindow::open(server, open.wanted, &open.title, events, DESKTOP) {
                 Ok(Some(window)) => open.window = Some(window),
                 refused => {
@@ -428,14 +517,7 @@ impl Host for Desk {
             }
         }
         if let Some(window) = &mut open.window {
-            let from = Source {
-                address: picture.memory.range.start() + u64::from(picture.offset),
-                stride: picture.stride,
-                width: picture.width,
-                height: picture.height,
-                scale: picture.scale,
-            };
-            window.paint(&from, changed);
+            window.paint(content, changed);
         }
     }
 }
