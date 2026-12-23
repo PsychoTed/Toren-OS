@@ -412,8 +412,8 @@ None of these is only for Linux; [API.md](API.md) lists most of them for native 
 9. **The time page** (requirement 4). Speed only.
 10. **Memory that is zeroed and mapped when it is first touched**, but counted when it is asked for, as
     [ADR-0039](adr/0039-shared-memory-model-and-swap.md) has it: *done (ABI 0.53, bit 2 of `mem_map`)*. The
-    runtime uses it for the program's memory and its own. It is still counted: 16 threads with 2 MiB stacks take
-    half of the 64 MiB that a process can have.
+    runtime uses it for the program's memory and its own. It is still counted, also when nobody touches
+    it, but since ABI 0.66 a program can have all the memory that the system's reserve leaves.
 11. **A GS base for the program**, which only Windows programs need: *done (ABI 0.60, `thread_set_base` with 2,
     [ADR-0049](adr/0049-faults-and-interruptions-to-the-linux-runtime.md) point 9)*. The runtime finds its own data with GS too, so the
     kernel gives it its own base when it hands over a system call or an event. For a program with a GS base each system call costs one more to go back.

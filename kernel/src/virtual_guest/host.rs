@@ -10,8 +10,6 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-/// The guest's 64 MiB and its page tables.
-pub(crate) const GUEST_PAGES: u64 = 16 * 1024 + 256;
 /// Boot modules. Neither is part of Toren (tools/driver-vm builds them).
 const LINUX: &str = "driver-vm-linux";
 const RAMDISK: &str = "driver-vm-ramdisk";

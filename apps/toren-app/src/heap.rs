@@ -24,12 +24,11 @@ pub const MAP_WRITE: u64 = 1;
 /// powerbox's exit stack (0x2401_0000).
 const BASE: u64 = 0x4000_0000;
 /// Mapped on first use: the font (0.6 MiB), the shaping and glyph caches
-/// and the app's state. Also the most one `mem_map` takes.
+/// and the app's state.
 const INITIAL: u64 = 16 * 1024 * 1024;
-/// The most the heap grows to: the kernel's base per-process budget
-/// (`MAX_PAGES_PER_PROCESS`, 64 MiB with code and stacks), so the budget,
-/// not this range, decides.
-pub const RESERVE: u64 = 64 * 1024 * 1024;
+/// The most the heap grows to: up to the pixel arenas. The kernel says no
+/// before that only when the machine has no more memory for apps.
+pub const RESERVE: u64 = 256 * 1024 * 1024;
 /// Growth steps are whole MiB, at least [`MIN_GROWTH`], so a frame that
 /// grows by a row does not map pages one call at a time.
 const STEP: u64 = 1024 * 1024;

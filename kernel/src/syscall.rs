@@ -12,7 +12,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 65;
+pub const ABI_MINOR: u64 = 66;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -572,13 +572,13 @@ fn ipc(nr: u64, args: [u64; 6]) -> (u64, u64) {
 
 /// Sidorna `[addr, addr + len)`, om intervallet är sidjusterat, inte tomt
 /// och helt i användarhalvan.
-fn user_pages(addr: u64, len: u64, max_pages: u64) -> Option<(u64, u64)> {
+fn user_pages(addr: u64, len: u64) -> Option<(u64, u64)> {
     use crate::mm::PAGE_SIZE;
     if addr % PAGE_SIZE != 0 || len % PAGE_SIZE != 0 || len == 0 {
         return None;
     }
     let pages = len / PAGE_SIZE;
-    (pages <= max_pages && user_buffer(addr, len)).then_some((addr, pages))
+    user_buffer(addr, len).then_some((addr, pages))
 }
 
 /// `mem_map(addr, len, flags)`: nollställt minne på en fast, sidjusterad
@@ -597,7 +597,7 @@ fn mem_map(addr: u64, len: u64, flags: u64) -> (u64, u64) {
     if flags & MAP_EXEC != 0 {
         return (NOT_SUPPORTED, 0);
     }
-    let Some((addr, pages)) = user_pages(addr, len, crate::process::MAX_MAP_PAGES) else { return (INVALID_ARGUMENT, 0) };
+    let Some((addr, pages)) = user_pages(addr, len) else { return (INVALID_ARGUMENT, 0) };
     let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
     let fl = if flags & MAP_WRITE != 0 { MapFlags::RW } else { MapFlags::READ };
     // Kvot, mappning och återställning under ett grepp om rymdens lås
@@ -617,8 +617,7 @@ fn mem_map(addr: u64, len: u64, flags: u64) -> (u64, u64) {
     }
 }
 
-/// `mem_create(pages)`: a new memory object of `pages` zeroed pages (at
-/// most `memobj::MAX_OBJECT_PAGES`), charged to the caller's quota for as
+/// `mem_create(pages)`: a new memory object of `pages` zeroed pages, charged to the caller's quota for as
 /// long as it exists. Value: a handle with READ, WRITE, MAP and REVOKE,
 /// transferable.
 fn mem_create(pages: u64) -> (u64, u64) {
@@ -946,7 +945,7 @@ fn endpoint_bind(handle: u64, notify: u64, bits: u64) -> (u64, u64) {
 /// gives it back. A program uses it on its relocated pointer tables.
 /// Value: page count.
 fn mem_read_only([addr, len, rest @ ..]: [u64; 6]) -> (u64, u64) {
-    let Some((addr, pages)) = user_pages(addr, len, crate::process::MAX_PAGES_PER_PROCESS) else { return (INVALID_ARGUMENT, 0) };
+    let Some((addr, pages)) = user_pages(addr, len) else { return (INVALID_ARGUMENT, 0) };
     let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
     if rest != [0; 4] || !p.space().make_read_only(addr, pages) {
         return (INVALID_ARGUMENT, 0);
@@ -976,7 +975,7 @@ fn mem_protect([addr, len, access, code, rest @ ..]: [u64; 6]) -> (u64, u64) {
     if rest != [0; 2] || access != Access::ReadExecute && code != 0 {
         return (INVALID_ARGUMENT, 0);
     }
-    let Some((addr, pages)) = user_pages(addr, len, crate::process::MAX_PAGES_PER_PROCESS) else { return (INVALID_ARGUMENT, 0) };
+    let Some((addr, pages)) = user_pages(addr, len) else { return (INVALID_ARGUMENT, 0) };
     let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
     if access == Access::ReadExecute && let Err(e) = may_make_code(&p, code) {
         return (e, 0);
@@ -1020,7 +1019,7 @@ fn syscall_redirect([entry, code, len, rest @ ..]: [u64; 6]) -> (u64, u64) {
 /// `mem_unmap(addr, len)`: ta bort mappningarna i intervallet (sidor som
 /// inte var mappade hoppas över). Värde: antal borttagna sidor.
 fn mem_unmap(addr: u64, len: u64) -> (u64, u64) {
-    let Some((addr, pages)) = user_pages(addr, len, crate::process::MAX_PAGES_PER_PROCESS) else { return (INVALID_ARGUMENT, 0) };
+    let Some((addr, pages)) = user_pages(addr, len) else { return (INVALID_ARGUMENT, 0) };
     let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
     // One TLB shootdown per batch, not per page (DOS-037).
     (OK, p.space().unmap_range(addr, pages))
@@ -1075,7 +1074,7 @@ fn pci_map_mmio([handle, bar, offset, addr, len, flags]: [u64; 6]) -> (u64, u64)
     use crate::mm::addrspace::MapObjectError;
     use crate::mm::memobj::{MapThroughError, MemObject};
 
-    if flags & !MAP_WRITE != 0 || user_pages(addr, len, crate::process::MAX_PAGES_PER_PROCESS).is_none() {
+    if flags & !MAP_WRITE != 0 || user_pages(addr, len).is_none() {
         return (INVALID_ARGUMENT, 0);
     }
     let Some(process) = crate::sched::current_process() else { return (NOT_SUPPORTED, 0) };
@@ -1136,7 +1135,7 @@ fn pci_dma_alloc_map([handle, addr, len, reserved0, reserved1, reserved2]: [u64;
     use crate::mm::memobj::{MapThroughError, MemObject};
 
     const MAX_DMA_PAGES: u64 = 256;
-    let Some((addr, pages)) = user_pages(addr, len, MAX_DMA_PAGES) else { return (INVALID_ARGUMENT, 0) };
+    let Some((addr, pages)) = user_pages(addr, len).filter(|&(_, pages)| pages <= MAX_DMA_PAGES) else { return (INVALID_ARGUMENT, 0) };
     if !pages.is_power_of_two() || reserved0 | reserved1 | reserved2 != 0 {
         return (INVALID_ARGUMENT, 0);
     }

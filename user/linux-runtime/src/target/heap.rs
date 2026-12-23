@@ -14,7 +14,6 @@ pub const MAP_WRITE: u64 = 1;
 pub const MAP_ON_DEMAND: u64 = 4;
 /// Reserved for the heap in this program's address space.
 const BASE: u64 = super::HEAP;
-/// Counts against the 64 MiB that a process can have.
 const SIZE: u64 = 4 << 20;
 
 struct Locked {

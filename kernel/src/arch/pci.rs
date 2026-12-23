@@ -2058,7 +2058,7 @@ impl Device {
         use crate::cap::CapError;
         let function = self.dma_function(pid)?;
         let (used, charge) = space.object_charge();
-        let limit = crate::process::MAX_PAGES_PER_PROCESS.saturating_sub(used);
+        let limit = crate::process::TRUSTED_PAGES.saturating_sub(used);
         super::pci_dma::stage(
             (function.segment, function.bus, function.device, function.function), order, charge, limit,
             Some((&self.dma_pages, dma_page_limit(&function))),
@@ -2677,7 +2677,7 @@ impl Device {
         use crate::cap::CapError;
         let failure = |error, reason| (error, MmioDenial { reason, conflict: None, detail: None, subpage: None });
         if offset % PAGE_SIZE != 0 || len % PAGE_SIZE != 0
-            || len / PAGE_SIZE > crate::process::MAX_PAGES_PER_PROCESS
+            || len / PAGE_SIZE > crate::process::TRUSTED_PAGES
         {
             return Err(failure(CapError::InvalidArgument, "invalid mapping alignment or length"));
         }
