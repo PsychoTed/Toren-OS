@@ -8,7 +8,7 @@ Rule: a milestone in [ROADMAP.md](ROADMAP.md) is complete when its tests exist a
 
 ## Status (`main`, 2026-12-17)
 
-- **`make test`** runs 97 QEMU cases (`CASES` in `tests/run.sh`), without graphics: BIOS and UEFI,
+- **`make test`** runs 98 QEMU cases (`CASES` in `tests/run.sh`), without graphics: BIOS and UEFI,
   1–20 cores, the self-test kernel with 75 self-tests and the release kernel, crash and fault-injection
   cases, user-mode drivers (xHCI, virtio-blk, AHCI), TFS on disk, the installer (its encrypted disk is then read back from the host with `tfs-recovery`), power off and restart.
   See the next section. The graphical session is checked against QEMU framebuffer dumps by
@@ -949,6 +949,12 @@ key at once. On the host it runs on a pseudoterminal, with the same keys.
 `loading` is linked with the glibc of the computer that runs the tests, and is copied to Toren with its loader and
 libraries. It makes code while it runs, and then starts itself again with `execve`.
 It needs the Rust target `x86_64-unknown-linux-musl`.
+
+The QEMU case `usb-log-save` types `log save` on a USB keyboard, the only keyboard there is (`tests/log_save.py`): with no
+stick, with the right one beside another, with two partitions named `TOREN-LOGS` on two sticks and on one, and with a slow
+stick that is pulled out during the write. After each the keyboard must work again. A SATA and an NVMe disk are there the
+whole time with a partition of the same name. At the end they and the sticks that were not written to must be unchanged to
+the last byte, and the right stick must hold one whole file and no change outside that partition.
 
 The QEMU case `usb-net` boots Toren with a USB network adapter on a network inside QEMU. `tests/usb_net.py` waits for the
 address, pings the router, unplugs the adapter, plugs it in again and pings once more.

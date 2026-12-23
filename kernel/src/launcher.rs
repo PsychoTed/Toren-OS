@@ -22,6 +22,7 @@
 //!   screen can type it back (docs/INSTALLER.md). Since ABI 0.31 the
 //!   caller lends its `console` for the installer's questions (recovery
 //!   key, password); the keys go to the installer until it ends.
+//! - [`OP_SAVE_LOG`]: write a text of the caller's to a USB stick (ABI 0.59, `crate::usb_log`).
 //!
 //! The kernel parses no command line here. The request is a fixed `u64`
 //! argument followed by zero or more UTF-8 strings separated by one zero
@@ -53,6 +54,7 @@ pub const OP_SESSION: u64 = 6;
 pub const OP_KEYMAP: u64 = 7;
 pub const OP_INSTALL: u64 = 8;
 pub const OP_KEYTEST: u64 = 9;
+pub const OP_SAVE_LOG: u64 = 10;
 
 /// `OP_SESSION` argument bit: a managed desktop session (`--desktop`).
 pub const SESSION_MANAGED: u64 = 1;
@@ -316,8 +318,28 @@ fn operate(caller: &crate::process::Process, op: u64, raw: &[u8], out_len: usize
             let status = crate::fs::install(typed, console).map_err(|e| install_error(&e))?;
             Ok(Answer { out: Vec::new(), value: status.code() })
         }
+        #[cfg(target_arch = "x86_64")]
+        OP_SAVE_LOG => {
+            // The memory object with the text, and how many bytes of it.
+            if !s.is_empty() {
+                return Err(INVALID_ARGUMENT);
+            }
+            let text = match caller.caps().object(req.arg as u32, rights::READ) {
+                Ok(Object::Memory(text)) if !text.is_device() => text,
+                Ok(_) => return Err(CAP_DENIED),
+                Err(e) => return Err(crate::ipc::cap_code(e)),
+            };
+            let saved = crate::usb_log::save(&text, req.arg >> 32);
+            let said = saved.as_ref().map_or_else(|why| why.as_bytes(), |name| name.as_bytes());
+            let mut out = Vec::new();
+            out.try_reserve_exact(said.len()).map_err(|_| NO_MEMORY)?;
+            out.extend_from_slice(said);
+            // The length of the file's name, or of why there is no file.
+            let failed = u64::from(saved.is_err()) << 32;
+            Ok(Answer { value: said.len() as u64 | failed, out })
+        }
         #[cfg(not(target_arch = "x86_64"))]
-        OP_DRIVER | OP_REVOKE => Err(NOT_SUPPORTED),
+        OP_DRIVER | OP_REVOKE | OP_SAVE_LOG => Err(NOT_SUPPORTED),
         _ => Err(INVALID_ARGUMENT),
     }
 }

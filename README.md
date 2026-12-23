@@ -145,7 +145,7 @@ It never writes to the computer's own disks, takes a few minutes, and saves a lo
 ||`cap list \[pid]`|capabilities each process holds now: kind, rights, flags, origin|
 ||`irq`, `interrupts`|interrupts per core (timer, keyboard, serial port, TLB shootdown, reschedule IPI)|
 ||`stress \[s]`|stress tests threads on all cores (shared lock, allocations)|
-||`log`, `dmesg`|the event log: what happened, and which program crashed, why and where. `log system [N\|all]`: the lines of the kernel, drivers and services, also on the desktop. `log hw on\|off`, `log hw`: what the drivers do with the hardware, step by step ([ADR-0046](docs/adr/0046-logs-for-crashes-the-system-and-the-hardware.md))|
+||`log`, `dmesg`|the event log: what happened, and which program crashed, why and where. `log system [N\|all]`: the lines of the kernel, drivers and services, also on the desktop. `log hw on\|off`, `log hw`: what the drivers do with the hardware, step by step. `log save`: all of them in a file on a USB stick with a partition named `TOREN-LOGS` ([ADR-0046](docs/adr/0046-logs-for-crashes-the-system-and-the-hardware.md))|
 ||`--json`|after `ver`, `mem`, `cpu`, `date`, `uptime`, `locale`, `ls`, `pools`, `security`, `acpi`, `selftest`, `ps`, `run`, `irq`, `log`: machine-readable output (`run --json` waits for the program and returns its exit status and output)|
 ||`pools`|memory pools|
 ||`acpi`|the machine's ACPI tables|

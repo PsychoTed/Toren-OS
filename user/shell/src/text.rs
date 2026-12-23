@@ -301,6 +301,10 @@ pub enum Msg {
     HwLogOff,
     HwLogEmpty,
     HwLogFailed,
+    LogSaveOpen,
+    LogSaving,
+    LogSaved,
+    LogNotSaved,
     EvBootComplete,
     EvCpuException,
     EvKernelPanic,
@@ -879,6 +883,16 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "Could not switch the hardware log",
             "Kunde inte slå på eller av hårdvaruloggen",
         ),
+        Msg::LogSaveOpen => (
+            "The file is not encrypted: anyone who has the stick can read it.",
+            "Filen är inte krypterad: den som har stickan kan läsa den.",
+        ),
+        Msg::LogSaving => (
+            "Saving. USB keyboards and mice stop until it is done...",
+            "Sparar. USB-tangentbord och USB-möss står stilla tills det är klart...",
+        ),
+        Msg::LogSaved => ("Saved:", "Sparad:"),
+        Msg::LogNotSaved => ("Not saved", "Inte sparad"),
         Msg::LogDropped => ("lost (log busy)", "förlorade (loggen upptagen)"),
         Msg::EvBootComplete => ("System started", "Systemet har startat"),
         Msg::EvCpuException => ("CPU exception", "CPU-undantag"),
@@ -921,9 +935,70 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
     }
 }
 
+/// Text without colour codes, in memory with a fixed size.
+pub struct Plain<'a> {
+    room: &'a mut [u8],
+    len: usize,
+    in_code: bool,
+    full: bool,
+}
+
+impl<'a> Plain<'a> {
+    const CUT: &'static [u8] = b"\n(cut: no more room)\n";
+
+    pub fn new(room: &'a mut [u8]) -> Self {
+        Plain {
+            room,
+            len: 0,
+            in_code: false,
+            full: false,
+        }
+    }
+
+    pub fn add(&mut self, text: &[u8]) {
+        for &byte in text {
+            if self.in_code {
+                // ESC [ digits and semicolons, then a letter.
+                self.in_code = !byte.is_ascii_alphabetic();
+            } else if byte == 0x1b {
+                self.in_code = true;
+            } else if self.len + Self::CUT.len() < self.room.len() {
+                self.room[self.len] = byte;
+                self.len += 1;
+            } else {
+                self.full = true;
+            }
+        }
+    }
+
+    /// How many bytes there are, with a last line that says so if some did not fit.
+    pub fn finish(self) -> usize {
+        if !self.full {
+            return self.len;
+        }
+        let end = self.len + Self::CUT.len();
+        self.room[self.len..end].copy_from_slice(Self::CUT);
+        end
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_text_has_no_colour_codes_and_says_when_it_is_cut() {
+        let mut room = [0u8; 64];
+        let mut plain = Plain::new(&mut room);
+        plain.add(b"\x1b[31mred\x1b[");
+        plain.add(b"0m, plain");
+        let len = plain.finish();
+        assert_eq!(&room[..len], b"red, plain");
+        let mut plain = Plain::new(&mut room);
+        plain.add(&[b'x'; 100]);
+        let len = plain.finish();
+        assert!(len <= 64 && room[..len].ends_with(b"x\n(cut: no more room)\n"));
+    }
 
     #[test]
     fn codes_round_trip() {

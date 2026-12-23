@@ -878,22 +878,14 @@ fn save_log(machine: &str) {
         );
         return;
     }
-    let when = arch::rtc().map_or(alloc::string::String::from("nodate"), |t| {
-        alloc::format!(
-            "{:04}{:02}{:02}-{:02}{:02}{:02}",
-            t.year,
-            t.month,
-            t.day,
-            t.hour,
-            t.minute,
-            t.second
-        )
-    });
-    let name = alloc::format!("{machine}-{when}.txt");
+    #[cfg(target_arch = "x86_64")]
+    let name = crate::usb_log::file_name(machine);
+    #[cfg(not(target_arch = "x86_64"))]
+    let name = machine;
     crate::println!("Saving the log to the USB stick (TOREN-LOGS\\{name})...");
     let text = captured_text();
     #[cfg(target_arch = "x86_64")]
-    let result = crate::fs::write_usb_log(&name, &text);
+    let result = crate::usb_log::save_bytes(&name, &text);
     #[cfg(not(target_arch = "x86_64"))]
     let result: Result<(), &str> = Err("no USB storage on this architecture");
     CAPTURING.store(false, Ordering::Release);
