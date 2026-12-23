@@ -39,11 +39,54 @@ const NONE_HERE: ExitStatus = ExitStatus::Exited(3);
 /// `fsread` when the disk has two of them.
 const TWO_HERE: ExitStatus = ExitStatus::Exited(4);
 
-const NO_MEMORY: &str = "no memory";
-const NO_PARTITION: &str = "no USB stick has a partition named TOREN-LOGS";
-const UNUSABLE: &str = "the USB stick could not be used (the lines above say why)";
-const NO_ANSWER: &str = "the USB stick did not answer in time";
-const TWO_PARTITIONS: &str = "two partitions are named TOREN-LOGS";
+/// Why there is no file.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Trouble {
+    /// Something that no user can do anything about: no memory, a missing boot module.
+    Other(&'static str),
+    NoPartition,
+    TwoPartitions,
+    Unusable,
+    NoAnswer,
+    Busy,
+    UsbOff,
+}
+use Trouble::{NoAnswer, NoPartition, Other, TwoPartitions, Unusable};
+
+impl Trouble {
+    pub fn text(self) -> &'static str {
+        match self {
+            Other(text) => text,
+            NoPartition => "no USB stick has a partition named TOREN-LOGS",
+            TwoPartitions => "two partitions are named TOREN-LOGS",
+            Unusable => "the USB stick could not be used (the lines above say why)",
+            NoAnswer => "the USB stick did not answer in time",
+            Trouble::Busy => "a log is being saved already",
+            Trouble::UsbOff => "USB is off in this boot entry",
+        }
+    }
+
+    /// The number in `launch`'s answer (docs/ABI.md).
+    pub fn number(self) -> u64 {
+        match self {
+            Other(_) => 0,
+            NoPartition => 1,
+            TwoPartitions => 2,
+            Unusable => 3,
+            NoAnswer => 4,
+            Trouble::Busy => 5,
+            Trouble::UsbOff => 6,
+        }
+    }
+}
+
+impl core::fmt::Display for Trouble {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.text())
+    }
+}
+
+const NO_MEMORY: Trouble = Other("no memory");
 
 static SAVING: Mutex<bool> = Mutex::new(false);
 
@@ -57,12 +100,12 @@ pub fn file_name(machine: &str) -> String {
 
 /// `log save`: the first `len` bytes of the caller's `text` as a new file, whose name is the answer.
 /// They are copied first, so the caller cannot change them while they are written.
-pub fn save(text: &MemObject, len: u64) -> Result<String, &'static str> {
+pub fn save(text: &MemObject, len: u64) -> Result<String, Trouble> {
     if len == 0 || len > MAX_BYTES || len > text.pages().saturating_mul(PAGE_SIZE) {
-        return Err("the log is empty or too large");
+        return Err(Other("the log is empty or too large"));
     }
     if core::mem::replace(&mut *SAVING.lock(), true) {
-        return Err("a log is being saved already");
+        return Err(Trouble::Busy);
     }
     let machine = crate::smbios::read().map_or(String::from("unknown"), |id| id.machine_id);
     let name = file_name(&machine);
@@ -78,7 +121,7 @@ pub fn save(text: &MemObject, len: u64) -> Result<String, &'static str> {
 
 /// The hardware test: before the USB keyboard's driver has started.
 #[cfg(feature = "selftest")]
-pub fn save_bytes(name: &str, text: &[u8]) -> Result<(), &'static str> {
+pub fn save_bytes(name: &str, text: &[u8]) -> Result<(), Trouble> {
     let len = text.len() as u64;
     let log = copy(len, |index, page| {
         let rest = text.chunks(PAGE_SIZE as usize).nth(index as usize).unwrap_or(&[]);
@@ -89,7 +132,7 @@ pub fn save_bytes(name: &str, text: &[u8]) -> Result<(), &'static str> {
 }
 
 /// A new memory object with room for `len` bytes, its pages filled by `fill`.
-fn copy(len: u64, fill: impl Fn(u64, *mut u8)) -> Result<TryArc<MemObject>, &'static str> {
+fn copy(len: u64, fill: impl Fn(u64, *mut u8)) -> Result<TryArc<MemObject>, Trouble> {
     let pages = len.div_ceil(PAGE_SIZE).max(1);
     let object = MemObject::create(pages, &Arc::new(AtomicU64::new(0)), 0, pages).map_err(|_| NO_MEMORY)?;
     for index in 0..pages {
@@ -100,12 +143,13 @@ fn copy(len: u64, fill: impl Fn(u64, *mut u8)) -> Result<TryArc<MemObject>, &'st
 }
 
 /// Run `f` while no driver has the USB controllers.
-fn without_usb_input<T>(f: impl FnOnce() -> Result<T, &'static str>) -> Result<T, &'static str> {
-    let drivers = crate::arch::pci::stop_usb_input().ok_or("USB is off in this boot entry")?;
+fn without_usb_input<T>(f: impl FnOnce() -> Result<T, Trouble>) -> Result<T, Trouble> {
+    let drivers = crate::arch::pci::stop_usb_input().ok_or(Trouble::UsbOff)?;
     for driver in &drivers {
         wait_retired(driver);
     }
     drop(drivers);
+    crate::input::release_pushed();
     let result = f();
     crate::arch::pci::start_usb_input();
     result
@@ -113,7 +157,7 @@ fn without_usb_input<T>(f: impl FnOnce() -> Result<T, &'static str>) -> Result<T
 
 /// Look at every USB disk, then write to the one that has the partition. Two of them are an
 /// error: it would be a guess which one is meant.
-fn write(name: &str, len: u64, log: &TryArc<MemObject>) -> Result<(), &'static str> {
+fn write(name: &str, len: u64, log: &TryArc<MemObject>) -> Result<(), Trouble> {
     let mut place = None;
     let mut trouble = None;
     for address in crate::arch::pci::xhci_controllers() {
@@ -123,8 +167,8 @@ fn write(name: &str, len: u64, log: &TryArc<MemObject>) -> Result<(), &'static s
                 break;
             }
             match on_disk(address, disk, "findlog", None, FIND_WAIT_MS) {
-                Ok(Outcome::Done) if place.is_some() => return Err(TWO_PARTITIONS),
-                Ok(Outcome::TwoPartitions) => return Err(TWO_PARTITIONS),
+                Ok(Outcome::Done) if place.is_some() => return Err(TwoPartitions),
+                Ok(Outcome::TwoPartitions) => return Err(TwoPartitions),
                 Ok(Outcome::Done) => place = Some((address, disk)),
                 Ok(Outcome::NoPartition) => {}
                 Ok(Outcome::NoDisk) => break,
@@ -139,10 +183,10 @@ fn write(name: &str, len: u64, log: &TryArc<MemObject>) -> Result<(), &'static s
             }
         }
     }
-    let (address, disk) = place.ok_or(trouble.unwrap_or(NO_PARTITION))?;
+    let (address, disk) = place.ok_or(trouble.unwrap_or(NoPartition))?;
     match on_disk(address, disk, &alloc::format!("putlog {len} {name}"), Some(log), WRITE_WAIT_MS)? {
         Outcome::Done => Ok(()),
-        _ => Err("the USB stick was changed"),
+        _ => Err(Other("the USB stick was changed")),
     }
 }
 
@@ -161,25 +205,25 @@ fn on_disk(
     command: &str,
     log: Option<&TryArc<MemObject>>,
     wait_ms: u64,
-) -> Result<Outcome, &'static str> {
+) -> Result<Outcome, Trouble> {
     let raw = endpoint()?;
     // Holds a sender until the partition server has its own, or the driver would see no client.
     let raw_holder = Table::with_owner(0).map_err(|_| NO_MEMORY)?;
     raw_holder.insert_root(Object::Endpoint(raw.clone()), rights::SEND, 0).map_err(|_| NO_MEMORY)?;
     let driver = start_pci_service(
-        module("xhci-driver").map_err(|_| "xhci-driver module missing")?,
+        module("xhci-driver").map_err(|_| Other("xhci-driver module missing"))?,
         address,
         &alloc::format!("storage {disk}"),
         &[grant("disk", &raw, rights::RECEIVE)],
     )
-    .map_err(|_| "USB driver not started")?;
+    .map_err(|_| Other("USB driver not started"))?;
     let result = match until_serving(&driver, &raw) {
         Ok(()) => through_partitions(&raw, raw_holder, command, log, wait_ms),
         Err(Some(NONE_HERE)) => Ok(Outcome::NoDisk),
-        Err(Some(_)) => Err(UNUSABLE),
+        Err(Some(_)) => Err(Unusable),
         Err(None) => {
             driver.kill();
-            Err(NO_ANSWER)
+            Err(NoAnswer)
         }
     };
     // Its last client is gone, so it stops the controller and ends.
@@ -209,7 +253,7 @@ fn through_partitions(
     command: &str,
     log: Option<&TryArc<MemObject>>,
     wait_ms: u64,
-) -> Result<Outcome, &'static str> {
+) -> Result<Outcome, Trouble> {
     let (block, read, fat) = (endpoint()?, endpoint()?, endpoint()?);
     let holder = Table::with_owner(0).map_err(|_| NO_MEMORY)?;
     let send = rights::SEND | rights::GRANT;
@@ -219,7 +263,7 @@ fn through_partitions(
     insert(&block)?;
     let (read_send, fat_send) = (insert(&read)?, insert(&fat)?);
     let server = start_module(
-        module("part-server").map_err(|_| "part-server module missing")?,
+        module("part-server").map_err(|_| Other("part-server module missing"))?,
         "serve",
         &[
             grant("disk", raw, send),
@@ -228,7 +272,7 @@ fn through_partitions(
             grant("block-fat", &fat, rights::RECEIVE),
         ],
     )
-    .map_err(|_| "partition server not started")?;
+    .map_err(|_| Other("partition server not started"))?;
     drop(raw_holder);
     let mut grants = alloc::vec::Vec::from([
         Grant { under: Some((&holder, read_send)), ..grant("block-ro", &read, send) },
@@ -239,8 +283,8 @@ fn through_partitions(
         grants.push(Grant { name: "log", object, rights: rights::READ | rights::MAP, under: None, flags: 0 });
     }
     let status = module("fsread")
-        .map_err(|_| "fsread module missing")
-        .and_then(|fsread| start_module(fsread, command, &grants).map_err(|_| "fsread not started"))
+        .map_err(|_| Other("fsread module missing"))
+        .and_then(|fsread| start_module(fsread, command, &grants).map_err(|_| Other("fsread not started")))
         .map(|client| {
             let status = client.wait(wait_ms);
             if status.is_none() {
@@ -260,12 +304,12 @@ fn through_partitions(
         Some(ExitStatus::Exited(0)) => Ok(Outcome::Done),
         Some(NONE_HERE) => Ok(Outcome::NoPartition),
         Some(TWO_HERE) => Ok(Outcome::TwoPartitions),
-        Some(_) => Err(UNUSABLE),
-        None => Err(NO_ANSWER),
+        Some(_) => Err(Unusable),
+        None => Err(NoAnswer),
     }
 }
 
-fn endpoint() -> Result<TryArc<Endpoint>, &'static str> {
+fn endpoint() -> Result<TryArc<Endpoint>, Trouble> {
     Endpoint::create().ok_or(NO_MEMORY)
 }
 

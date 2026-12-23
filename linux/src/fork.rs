@@ -4,7 +4,7 @@
 
 use crate::calls::{Reply, int, short_name};
 use crate::files::Hold;
-use crate::memory::{AddressSpace, Mapping};
+use crate::memory::{AddressSpace, Mapping, PAGE};
 use crate::paths::{Found, Location, allowed, resolve};
 use crate::process::{ARGUMENT_SHARE, Contents, Loadable, Texts};
 use crate::signals::{Detail, Info};
@@ -514,6 +514,12 @@ impl Process {
         self.thread.clear = 0;
         self.thread.robust = 0;
         host.set_extended_state(&[])?;
+        let mut random = [0; 8];
+        host.random(&mut random)?;
+        let bases = &self.config.bases;
+        let page = bases.end.saturating_sub(bases.start) / PAGE;
+        let page = u64::from_le_bytes(random).checked_rem(page).unwrap_or(0);
+        self.config.base = bases.start.saturating_add(page.saturating_mul(PAGE));
         let args: Vec<&[u8]> = exec.args.iter().map(Vec::as_slice).collect();
         let env: Vec<&[u8]> = exec.env.iter().map(Vec::as_slice).collect();
         let texts = Texts {

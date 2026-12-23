@@ -165,9 +165,23 @@ pub fn turn_hardware(on: bool) -> bool {
     true
 }
 
+/// Whether the user's saved choice (`system.hardware_log`) is still to be applied. The first
+/// program that can read it does that, once per boot: a shell or the log worker.
+static CHOICE_WAITS: AtomicBool = AtomicBool::new(false);
+
+pub fn choice_waits() -> bool {
+    CHOICE_WAITS.load(Ordering::Relaxed)
+}
+
+/// True for the caller that is to apply the saved choice.
+pub fn take_choice() -> bool {
+    CHOICE_WAITS.swap(false, Ordering::Relaxed)
+}
+
 /// On from the start, for as long as Toren is in development: to be decided again before 1.0
-/// (ADR-0046). `shown`: on the screen too (`hwlog` on the boot line).
+/// (ADR-0046). `shown`: on the screen too (`hwlog` on the boot line), whatever the saved choice is.
 pub fn start_hardware(shown: bool) {
+    CHOICE_WAITS.store(!shown, Ordering::Relaxed);
     HARDWARE_SHOWN.store(shown, Ordering::Relaxed);
     if !turn_hardware(true) {
         crate::println!("Hardware log: no memory");

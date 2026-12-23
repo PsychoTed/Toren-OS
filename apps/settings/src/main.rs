@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `settings`: the Settings app. Its first page, Appearance, shows the look
 //! in use, exports it as a theme file, imports theme files and tries themes
-//! (docs/THEMES.md, ADR-0043). The app only reads settings (`settings-read`);
-//! the rest goes through the import worker (`theme-import`), which cannot
-//! keep a look either.
+//! (docs/THEMES.md, ADR-0043). The page Logs turns the hardware log on or off
+//! and saves the logs on a USB stick (ADR-0046). The app only reads settings
+//! (`settings-read`); the rest goes through the import worker
+//! (`theme-import`), which cannot keep a look either, and the log worker
+//! (`logs`), which never tells what is in a log.
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
 
@@ -15,6 +17,8 @@ extern crate alloc;
 mod appearance;
 #[cfg(any(target_os = "none", test))]
 mod export;
+#[cfg(any(target_os = "none", test))]
+mod logs;
 #[cfg(test)]
 mod tests;
 #[cfg(target_os = "none")]
@@ -50,7 +54,7 @@ fn main() {}
 
 #[cfg(target_os = "none")]
 mod target {
-    use crate::{appearance::Page, export, worker::Calls};
+    use crate::{appearance::Page, export, worker};
     use libtoren::{Deadline, Endpoint, clock_get, startup::Startup};
     use toren_settings::{Client, Values};
 
@@ -68,9 +72,11 @@ mod target {
             let deadline = Deadline::At(clock_get().ok()?.saturating_add(READ_NS));
             export::snapshot(|key| client.get(key, deadline).ok())
         };
-        // Without the worker the page still exports.
-        let calls = start.capability("theme-import").and_then(Calls::new);
-        let page = Page::new(look, calls);
+        // Without the import worker the page still exports; without the log worker there is no
+        // page about the logs.
+        let themes = start.capability("theme-import").and_then(worker::themes);
+        let logs = start.capability("logs").and_then(worker::logs);
+        let page = Page::new(look, themes, logs);
         toren_app::run(start, "settings", page, &crate::TRANSLATIONS)
     }
 }

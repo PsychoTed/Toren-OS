@@ -357,6 +357,10 @@ impl<'a> Request<'a> {
     }
 }
 
+/// Nodes of the file tree that stay in memory, 4 KiB each. 64 were as good as 256 for Wine's 80 MB of
+/// files; a larger tree has more.
+const CACHED_NODES: usize = 128;
+
 /// The pool and device UUIDs from the first and second half of `seed`.
 fn uuids(seed: &[u8; 32]) -> ([u8; 16], [u8; 16]) {
     let mut pool_uuid = [0; 16];
@@ -430,6 +434,7 @@ impl<D: BlockDevice> Service<D> {
         };
         let vol = fs.create_volume_with(VOLUME, volume_uuid, salt, options)?;
         fs.commit()?;
+        fs.tree().cache_nodes(CACHED_NODES);
         let mut service = Service {
             fs: Some(fs),
             vol,
@@ -481,6 +486,7 @@ impl<D: BlockDevice> Service<D> {
     fn serve(mut fs: Fs<D>, now_ns: u64, sealed: bool) -> Result<Self, FsError> {
         fs.set_time(now_ns);
         let vol = fs.volume_by_name(VOLUME)?.ok_or(FsError::NoSuchName)?;
+        fs.tree().cache_nodes(CACHED_NODES);
         let mut service = Service {
             fs: Some(fs),
             vol,
@@ -490,8 +496,7 @@ impl<D: BlockDevice> Service<D> {
             last_read: LastRead::default(),
             last_list: LastList::default(),
         };
-        // What a crash left. If it cannot be removed it only takes room.
-        let _ = service.empty_unlinked();
+        service.clean_up();
         Ok(service)
     }
 
@@ -788,6 +793,7 @@ impl<D: BlockDevice> Service<D> {
         if let Ok((mut fs, _)) = Fs::open(fs.into_device(), false)
             && let Ok(Some(vol)) = fs.volume_by_name(VOLUME)
         {
+            fs.tree().cache_nodes(CACHED_NODES);
             self.fs = Some(fs);
             self.vol = vol;
         }

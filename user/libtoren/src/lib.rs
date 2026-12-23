@@ -998,18 +998,35 @@ pub mod launch {
         raw(launcher, KEYTEST, seconds, &[], &mut []).map(|_| ())
     }
 
+    /// The answer of [`save_log`], with the length of its text.
+    pub enum SavedLog {
+        /// The text is the name of the new file.
+        File(usize),
+        /// The text says why there is none, in English. So does the number `reason` (ABI 0.62;
+        /// docs/ABI.md, "Launcher").
+        Nothing { reason: u8, len: usize },
+    }
+
     /// Write the first `len` bytes of memory object `text` as a new file on the USB stick with a
-    /// partition named `TOREN-LOGS` (ABI 0.59). USB keyboards and mice are away meanwhile. `Ok(true)`
-    /// with the file's name in `out`, or `Ok(false)` with why there is none, and its length.
+    /// partition named `TOREN-LOGS` (ABI 0.59). USB keyboards and mice are away meanwhile.
+    /// `out` gets the file's name, or why there is none.
     pub fn save_log(
         launcher: Handle,
         text: Handle,
         len: u32,
         out: &mut [u8],
-    ) -> Result<(bool, usize), Error> {
+    ) -> Result<SavedLog, Error> {
         let arg = u64::from(text.raw()) | u64::from(len) << 32;
         let value = raw(launcher, SAVE_LOG, arg, &[], out)?;
-        Ok((value >> 32 == 0, (value as u32 as usize).min(out.len())))
+        let len = (value as u32 as usize).min(out.len());
+        Ok(if value >> 32 == 0 {
+            SavedLog::File(len)
+        } else {
+            SavedLog::Nothing {
+                reason: (value >> 40) as u8,
+                len,
+            }
+        })
     }
 
     /// Run the installer with the text the user typed ("" lists the disk

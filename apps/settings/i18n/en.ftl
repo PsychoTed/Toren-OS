@@ -47,3 +47,27 @@ try-shown = Trying { $name }. Answer at the top of the screen to keep it.
 try-missing = { $name } is no longer saved.
 try-unusable = { $name } is damaged and cannot be used.
 try-failed = { $name } could not be shown. Try again.
+
+# The page about the logs. It is also the button that opens it.
+logs = Logs
+logs-hint = The logs tell what the system and its programs did. They help to find out what went wrong.
+# A check box.
+hardware-log = Log what the hardware does
+hardware-log-hint = Your choice is remembered after a restart when Toren is installed on a disk.
+hardware-log-failed = The hardware log could not be turned on or off. Try again.
+hardware-log-not-kept = This applies now, but the choice could not be saved for the next start.
+# TOREN-LOGS is a name and is not translated.
+logs-save-hint = Save all the logs as a file on a USB stick with a partition named TOREN-LOGS. The file is not encrypted.
+logs-save-warning = A USB mouse or keyboard stops while the logs are saved, usually for a few seconds.
+logs-save = Save the logs
+logs-saving = Saving the logs. Leave the USB stick in...
+# $name is the file's name.
+logs-saved = Saved on the USB stick as { $name }
+logs-no-stick = No USB stick has a partition named TOREN-LOGS. Nothing was saved.
+logs-two-sticks = More than one partition is named TOREN-LOGS. Leave one in and try again.
+logs-stick-unusable = The USB stick could not be used. Try again, or try another one.
+logs-stick-silent = The USB stick did not answer in time. Try again, or try another one.
+logs-busy = The logs are being saved already.
+logs-usb-off = USB is turned off in this start of Toren. Nothing was saved.
+logs-not-saved = The logs could not be saved. Try again.
+logs-no-answer = The log service does not answer. Try again.

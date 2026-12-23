@@ -664,6 +664,7 @@ pub fn run(
         space: SPACE,
         reserved: Vec::new(),
         base: BASE,
+        bases: BASE..BASE + (1 << 30),
         stack_size: 1 << 20,
         pid: PID,
         user,
