@@ -967,6 +967,13 @@ The QEMU case `linux-shell` is about several programs at once. BusyBox (from the
 jobs and signals, and then `processes`, `pipes`, `locks`, `sockets` and `passing`. The programs are copied from a FAT
 partition to Toren's files.
 
+The QEMU case `linux-wine` runs a small Windows program (`linux/tests/programs/windows.rs`) through Wine, on Toren and on the
+host, and both must print the same. Wine is LGPL software from the package `wine64`, only run here. `tests/wine_files.py` collects
+the files it needs, and an ignored test in `user/tfs-server` writes them to the Toren partition. The case needs the Rust target
+`x86_64-pc-windows-msvc`. SMAP is off: Wine uses `iretq` in its own code, and QEMU before 9.1 reads the program's stack then as if the
+kernel did ([fixed in QEMU](https://gitlab.com/qemu-project/qemu/-/commit/0bd385e7e3c33e987d7a8879918be6df7b111ac4)). Real processors do
+not. Without `-smap` Wine takes the same page fault over and over.
+
 The QEMU case `usb-log-save` types `log save` on a USB keyboard, the only keyboard there is (`tests/log_save.py`): with no
 stick, with the right one beside another, with two partitions named `TOREN-LOGS` on two sticks and on one, and with a slow
 stick that is pulled out during the write. After each the keyboard must work again. A SATA and an NVMe disk are there the

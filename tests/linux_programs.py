@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Type `linux <program>` for real Linux programs and compare what they print with Linux itself.
 
-    linux_programs.py <QEMU monitor socket> <serial log> <folder with the programs> <folder with the disk's files> [shell]
+    linux_programs.py <QEMU monitor socket> <serial log> <folder with the programs> <folder with the disk's files> [shell|wine]
 
 Every program is started here on the host too, and its lines must come out the same on Toren, in
 one piece. One program is first copied to Toren's file service, from partition 2 of a disk, and started
 from there, one is linked dynamically and copied with its libraries, one leaves files that its next run and the shell must find, and one reads what is typed
-to it. With `shell`, BusyBox runs `linux_shell.sh` on both instead, which starts many programs. The monitor gets the keys. Exit status 0 if all programs agreed; QEMU is stopped at the end in
+to it. With `shell`, BusyBox runs `linux_shell.sh` on both instead, which starts many programs. With `wine`, the folder is already on Toren (`wine_files.py`), and `run` in it starts
+a Windows program on both. The monitor gets the keys. Exit status 0 if all programs agreed; QEMU is stopped at the end in
 either case.
 """
 import difflib
@@ -140,6 +141,31 @@ def in_shell(log, type_line, disk):
     return False
 
 
+def as_text(output):
+    """What a terminal shows. Wine moves the cursor to the right instead of writing spaces."""
+    output = re.sub(rb"\x1b\[(\d*)C", lambda m: b" " * int(m[1] or 1), output)
+    return re.sub(rb"\x1b\[[?\d;]*[A-Za-z]|\r", b"", output).decode(errors="replace").splitlines()
+
+
+def in_wine(log, type_line, disk):
+    """Start the Windows program on Linux and on Toren. Returns whether they agreed."""
+    folder = Path(tempfile.mkdtemp())
+    shutil.copytree(disk / "w", folder / "w", symlinks=True)
+    native, status = on_terminal([BUSYBOX, "sh", disk.resolve() / "run"], env={}, cwd=folder)
+    theirs = as_text(native)
+    line = "linux /linux/usr/bin/busybox sh run"
+    start = len(text(log))
+    type_line(line)
+    began = time.monotonic()
+    ours = as_text(wait_for(log, start, 150))[1:]
+    # The program ends with status 3.
+    if ours == theirs and status == 0 and theirs[-1] == "status 3":
+        print(f"{line}: {len(theirs)} lines, the same as on Linux, after {time.monotonic() - began:.0f} s")
+        return True
+    print(f"{line}: differs", *difflib.unified_diff(theirs, ours, "Linux", "Toren", lineterm=""), sep="\n")
+    return False
+
+
 def main():
     monitor, log, programs, disk = sys.argv[1], *map(Path, sys.argv[2:5])
     wait_for(log, 0, 120)
@@ -181,6 +207,8 @@ def main():
 
             if sys.argv[5:] == ["shell"]:
                 return 0 if in_shell(log, type_line, disk) else 1
+            if sys.argv[5:] == ["wine"]:
+                return 0 if in_wine(log, type_line, disk) else 1
             start = len(text(log))
             type_line("foreign copy 2 /hello /hello")
             print(wait_for(log, start, 60).decode(errors="replace"))
