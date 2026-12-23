@@ -45,6 +45,8 @@ pub const TESTS: &[Test] = &[
     Test { id: "frame_ownership", run: test_frame_ownership },
     Test { id: "frame_promise", run: crate::mm::frame::test_promise },
     Test { id: "memory_accounts", run: crate::mm::account_test::test_accounts },
+    Test { id: "memory_reserve", run: crate::mm::account_test::test_reserve },
+    Test { id: "memory_steps", run: crate::mm::account_test::test_steps },
     Test { id: "sleep_contract", run: test_sleep },
     Test { id: "cpu_index", run: test_cpu_index },
     Test { id: "cpu_info", run: test_cpu_info },

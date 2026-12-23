@@ -66,13 +66,10 @@ impl Peer {
         let (Some(theirs), Some(bell)) = self.call(self.terms.attach, request, Some(caps))? else {
             return Err(Error::InvalidArgument);
         };
-        // SAFETY: the range is reserved for the other object (see `windows`) and free.
-        let pages = unsafe { libtoren::mem_map_object(theirs.handle(), theirs_at, false)? };
-        if pages != self.terms.pages {
-            // SAFETY: just mapped, and nothing uses it.
-            let _ = unsafe { libtoren::mem_unmap(theirs_at, pages * PAGE) };
-            return Err(Error::InvalidArgument);
-        }
+        let pages = self.terms.pages as u32;
+        // SAFETY: the range is reserved for the other object (see `windows`) and free. No more than its room is
+        // mapped, however large the object is.
+        unsafe { libtoren::mem_map_object_part(theirs.handle(), theirs_at, false, 0, pages)? };
         Ok(Connection {
             mine: mine_at as *mut u8,
             theirs: theirs_at as *const u8,

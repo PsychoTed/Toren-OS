@@ -41,6 +41,8 @@ struct Datagrams {
     stuck: Option<(u64, usize)>,
     could_send: bool,
     changed: bool,
+    /// `came` and `went` of the state.
+    changes: [u32; 2],
     /// The owner is gone; the socket goes with its last datagram.
     goodbye: bool,
 }
@@ -50,7 +52,15 @@ impl Datagrams {
     fn take(&mut self, from: Peer, data: &[u8]) {
         if let Ok(room) = self.received.enqueue(data.len(), from) {
             room.copy_from_slice(data);
-            self.changed = true;
+            self.note([true, false]);
+        }
+    }
+
+    /// There is something new to receive, or room to send.
+    fn note(&mut self, news: [bool; 2]) {
+        for (count, new) in self.changes.iter_mut().zip(news) {
+            *count = count.wrapping_add(new.into());
+            self.changed |= new;
         }
     }
 }
@@ -94,6 +104,11 @@ impl Sockets {
             .count()
     }
 
+    /// The local one.
+    pub fn port(&self, id: usize) -> Option<u16> {
+        self.0[id].as_ref().map(|socket| socket.port)
+    }
+
     pub fn owner(&self, id: usize) -> Option<u64> {
         self.0[id].as_ref().map(|socket| socket.owner)
     }
@@ -121,6 +136,7 @@ impl Sockets {
             stuck: None,
             could_send: true,
             changed: false,
+            changes: [0; 2],
             goodbye: false,
         });
         Ok(id)
@@ -159,9 +175,13 @@ impl Sockets {
     }
 
     /// The next datagram: who sent it, and how long it was. What `out` has no room for is lost.
-    pub fn receive(&mut self, id: usize, out: &mut [u8]) -> Result<(Peer, usize), u32> {
+    pub fn receive(&mut self, id: usize, out: &mut [u8], peek: bool) -> Result<(Peer, usize), u32> {
         let own = self.0[id].as_mut().ok_or(ERR_NOT_CONNECTED)?;
-        match own.received.dequeue() {
+        let next = match peek {
+            true => own.received.peek().map(|(from, data)| (*from, data)),
+            false => own.received.dequeue().map(|(from, data)| (from, &*data)),
+        };
+        match next {
             Ok((from, data)) => {
                 let length = data.len().min(out.len());
                 out[..length].copy_from_slice(&data[..length]);
@@ -189,6 +209,7 @@ impl Sockets {
         let next = own.received.peek().ok().map(|(_, data)| data.len() as u32);
         let read = if next.is_some() { CAN_READ } else { 0 };
         let waiting = next.unwrap_or(0);
+        let [came, went] = own.changes;
         let Some(handle) = own.socket else {
             return Ok(SocketState {
                 state: ENDED,
@@ -196,6 +217,8 @@ impl Sockets {
                 can: CAN_READ | CAN_WRITE,
                 waiting,
                 room: 0,
+                came,
+                went,
             });
         };
         own.could_send = can_send(sockets.get::<Socket<'_>>(handle));
@@ -208,6 +231,8 @@ impl Sockets {
                 true => (mtu - HEADERS) as u32,
                 false => 0,
             },
+            came,
+            went,
         })
     }
 
@@ -266,7 +291,7 @@ impl Sockets {
             }
             if let Some(handle) = own.socket {
                 let can = can_send(sockets.get::<Socket<'_>>(handle));
-                own.changed |= can && !own.could_send;
+                own.note([false, can && !own.could_send]);
                 own.could_send = can;
             }
         }
@@ -277,7 +302,7 @@ impl Sockets {
         for own in self.0.iter_mut().flatten() {
             if let Some(handle) = own.socket.take() {
                 sockets.remove(handle);
-                own.changed = true;
+                own.note([true; 2]);
             }
         }
     }

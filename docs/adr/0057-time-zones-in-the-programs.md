@@ -33,9 +33,10 @@ is in the public domain, and is what Linux, macOS, Android and most programming 
      local time; then it is shown as it is.
    - Toren does not guess from the presence of Windows or of its disks: Windows can be told to use UTC, and a wrong guess is
      harder to understand than a setting.
-6. **In Settings** the user chooses a city from a list, or types a part of its name. The Settings app cannot write settings;
-   it asks its log worker (ADR-0046 section 5), which can already change the settings that a shell can, for this one too.
-   This is the next step.
+6. **In Settings** the user chooses a city from a list, or types the start of its name, or of its country's. The
+   names are those of Unicode CLDR in the user's language, made into `apps/settings/src/places.txt` by `tools/places.py`.
+   The Settings app cannot write settings. It asks its log worker (ADR-0046 section 5), which can already change the
+   settings that a shell can, and takes only these two from the app: the zone, and what the RTC shows.
 
 ## Alternatives considered
 

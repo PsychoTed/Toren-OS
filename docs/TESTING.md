@@ -986,6 +986,10 @@ The QEMU case `linux-gtk` does the same with `linux/tests/programs/gtk.rs`, a sm
 library of the computer that runs the tests (packages `libgtk-4-1` and `fonts-dejavu-core`). It has colours that are easy to find. Checked are a text field, a
 drop-down list, a button, and the button of its own that closes the window.
 
+The QEMU case `memory-full` runs `elftest hoard`, which takes all the memory that a program can have, in the terminal window
+(`tests/memory_full.py`). Meanwhile the menu and the secure attention view must open and close, and the terminal must take a
+command. When the program has ended, another terminal window must open.
+
 The QEMU case `usb-log-save` types `log save` on a USB keyboard, the only keyboard there is (`tests/log_save.py`): with no
 stick, with the right one beside another, with two partitions named `TOREN-LOGS` on two sticks and on one, and with a slow
 stick that is pulled out during the write. After each the keyboard must work again. A SATA and an NVMe disk are there the

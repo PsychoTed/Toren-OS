@@ -35,6 +35,7 @@ pub mod stack;
 pub mod tryarc;
 
 use crate::arch;
+use frame::Reserve;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 pub const PAGE_SIZE: u64 = 4096;
@@ -408,13 +409,18 @@ const RESERVE_FOR_PROGRAMS: u64 = ((64 + 48) << 20) / PAGE_SIZE;
 /// Whole frames of the screen that the compositor may have besides (GUI-097, GUI-123).
 const RESERVE_FRAMES: u64 = 3;
 
-/// How many of `total` pages of memory are for the kernel and the programs of `Account::Trusted`, when a frame of
-/// the screen is `frame` pages (ADR-0039, section 1). At most a quarter.
-const fn reserve_of(total: u64, frame: u64) -> u64 {
+/// What is kept for the kernel and the programs of `Account::Trusted` when there are `total` pages of memory, and a
+/// frame of the screen is `frame` pages (ADR-0039, section 1). Together at most a quarter.
+const fn reserve_of(total: u64, frame: u64) -> Reserve {
     let share = total / 50;
     let kernel = if share > RESERVE_FOR_KERNEL { share } else { RESERVE_FOR_KERNEL };
-    let needed = RESERVE_FOR_PROGRAMS + kernel + frame.saturating_mul(RESERVE_FRAMES);
-    if needed > total / 4 { total / 4 } else { needed }
+    let trusted = RESERVE_FOR_PROGRAMS + frame.saturating_mul(RESERVE_FRAMES);
+    let (needed, most) = (trusted.saturating_add(kernel), total / 4);
+    if needed <= most {
+        return Reserve { kernel, trusted };
+    }
+    let kernel = most * kernel / needed;
+    Reserve { kernel, trusted: most - kernel }
 }
 
 const _: () = {
@@ -422,12 +428,25 @@ const _: () = {
     // 4 bytes for each of 1920 x 1080 and 3840 x 2160 pixels.
     const FULL_HD: u64 = 2025;
     const UHD: u64 = 8100;
-    assert!(reserve_of(256 * MIB, FULL_HD) == 64 * MIB);
-    assert!(reserve_of(1024 * MIB, FULL_HD) == 144 * MIB + 3 * FULL_HD);
-    assert!(reserve_of(8192 * MIB, UHD) == 112 * MIB + 8192 * MIB / 50 + 3 * UHD);
+    let small = reserve_of(256 * MIB, FULL_HD);
+    assert!(small.kernel + small.trusted == 64 * MIB && small.kernel > 10 * MIB);
+    let laptop = reserve_of(1024 * MIB, FULL_HD);
+    assert!(laptop.kernel == 32 * MIB && laptop.trusted == 112 * MIB + 3 * FULL_HD);
+    let desktop = reserve_of(8192 * MIB, UHD);
+    assert!(desktop.kernel == 8192 * MIB / 50 && desktop.trusted == 112 * MIB + 3 * UHD);
 };
 
-/// The system's reserve on this machine, in pages.
-pub fn reserve() -> u64 {
+/// The system's reserve on this machine.
+pub fn reserve() -> Reserve {
     reserve_of(frame::stats().0, crate::display::frame_pages())
+}
+
+/// How far a search went (`UserTables::next_used`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Search {
+    Found(u64),
+    /// Nothing up to the end.
+    Nothing,
+    /// Nothing before this address, and it has not looked further.
+    GoOn(u64),
 }

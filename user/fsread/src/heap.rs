@@ -12,7 +12,7 @@ use linked_list_allocator::Heap;
 pub const MAP_WRITE: u64 = 1;
 /// Reserved for the heap in this program's address space.
 const BASE: u64 = 0x2000_0000;
-/// 16 MiB (`MAX_MAP_PAGES` in the kernel: one map). The parsers keep a 32-block cache and
+/// The parsers keep a 32-block cache and
 /// one directory's names at a time; NTFS and ext4 metadata of a large volume fit easily.
 const SIZE: u64 = 16 * 1024 * 1024;
 

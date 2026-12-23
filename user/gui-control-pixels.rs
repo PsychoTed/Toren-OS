@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Raw shared pixel access for the single-threaded GUI IPC demo.
 
-use libtoren::{Error, Handle, mem_map_object, mem_unmap};
+use libtoren::{Error, Handle, mem_map_object_part, mem_unmap};
 use toren_gui_proto::Damage;
 
 pub const DAMAGE: Damage = Damage {
@@ -72,13 +72,10 @@ impl Pixels {
         if length == 0 || length as u64 > ARENA_BYTES {
             return Err(Error::InvalidArgument);
         }
+        // No more than that: a peer decides how large its object is.
+        let pages = (length as u64).div_ceil(PAGE) as u32;
         // SAFETY: The caller reserves the entire possible mapping range.
-        let pages = unsafe { mem_map_object(handle, address, writable) }?;
-        if pages != (length as u64).div_ceil(PAGE) {
-            // SAFETY: The successful map returned the actual range to remove.
-            unsafe { mem_unmap(address, pages * PAGE) }?;
-            return Err(Error::InvalidArgument);
-        }
+        unsafe { mem_map_object_part(handle, address, writable, 0, pages) }?;
         Ok(Self {
             address,
             writable,

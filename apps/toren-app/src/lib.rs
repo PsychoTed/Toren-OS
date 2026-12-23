@@ -140,9 +140,8 @@
 //! ends. So the app value given to [`run`] may allocate (`Vec`, `String`)
 //! when it is built, before `run` is called. When something does not fit
 //! (a maximized window's frame is 7.6 MiB at 1920x1080), the heap grows
-//! within the kernel's per-process budget (64 MiB with the code, stacks
-//! and the window's shared buffers). Everything the toolkit, the text
-//! engine and the app allocate shares it.
+//! to at most 256 MiB, as long as the machine has memory for it. Everything
+//! the toolkit, the text engine and the app allocate shares it.
 //!
 //! # Getting the app started
 //!
@@ -169,6 +168,8 @@ mod spec;
 #[cfg(target_os = "none")]
 mod window;
 
+#[cfg(target_os = "none")]
+pub use settings::language;
 #[cfg(target_os = "none")]
 pub use window::{Host, run, serve};
 

@@ -96,9 +96,13 @@ USB adapter / phone          Linux driver VM         native driver, if any
 * **UDP sockets** work the same way, one datagram a call. A socket hears only those that it has sent to. A datagram for a
   machine nearby that is not there is dropped after three seconds, with what waits behind it.
 * **Questions to a name server that a program wrote itself** (`user/net-service/src/names.rs`): Linux programs bring their
-  own resolver, and ask port 53 of this machine (127.0.0.0/8) with an ordinary UDP socket. `net-service` checks that it is one plain question, gives it a number and a port that
-  nobody can guess, and asks the network's name servers. The answer comes to the same socket, and has to fit in one packet. One program
-  can have four questions waiting. No program uses it yet.
+  own resolver, and ask port 53 of this machine (127.0.0.0/8) with an ordinary UDP socket. `net-service` checks that it
+  is one plain question, gives it a number and a port that nobody can guess, and asks the network's name servers. The
+  answer comes to the same socket, and has to fit in one packet. One program can have four questions waiting. No program
+  uses it yet.
+* **A capability with fewer rights** (`LIMIT`) is what a program gets that the user starts. `net-service` makes it with the
+  rights and a number of its own in the badge, and it cannot be turned into one with more. The program, with those it
+  starts, may have 32 sockets and four waiting requests. The shell's `fetch` and `udp` use one too.
 * Toren does not answer pings from others.
 * **The clock** (ADR-0056): `net-service` asks a time server when the machine comes online and every four to six hours,
   and sets the clock. It asks the servers that the network names (DHCP option 42), otherwise `time.cloudflare.com`, which

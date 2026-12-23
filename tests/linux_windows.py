@@ -95,12 +95,23 @@ class Toren:
             self.key(KEYS.get(character, character))
         self.key("ret")
 
-    def wait_for(self, words, seconds=PATIENCE):
+    def wait_for(self, words, seconds=PATIENCE, count=1):
         deadline = time.monotonic() + seconds
-        while not self.log.exists() or words not in self.log.read_bytes():
+        while not self.log.exists() or self.log.read_bytes().count(words) < count:
             if time.monotonic() > deadline:
                 raise TimeoutError(f"no {words}")
             time.sleep(0.1)
+
+    def open_terminal(self, count=1):
+        """Open the desktop for the first terminal window, and then window number `count`."""
+        if count == 1:
+            self.type_line("session --desktop gui-control-server")
+            self.wait_for(b"gui-control-server: powerbox connected")
+        # The menu opens on the terminal.
+        self.key("meta_l")
+        time.sleep(2)
+        self.key("ret")
+        self.wait_for(b"gui-terminal: ready", count=count)
 
     def look(self):
         self.picture.unlink(missing_ok=True)
@@ -148,17 +159,6 @@ def windows(screen):
     highest = next(screen.rows(RED, WIDTH // 2), None)
     # Its middle was drawn too.
     return len(left), highest, screen.count(MIDDLE) == FIELD
-
-
-def desktop(toren):
-    """Start the desktop and its terminal window."""
-    toren.type_line("session --desktop gui-control-server")
-    toren.wait_for(b"gui-control-server: powerbox connected")
-    # The menu opens on the terminal.
-    toren.key("meta_l")
-    time.sleep(2)
-    toren.key("ret")
-    toren.wait_for(b"gui-terminal: ready")
 
 
 def test_gtk(toren):
@@ -271,15 +271,16 @@ def test_windows(toren):
     toren.wait_until("It draws in the size of the screen", lambda s: next(s.rows(WHITE, wide), None))
 
 
-def main():
+def run(test):
+    """Open the desktop and its terminal window, and do `test` there. The exit status."""
     with socket.socket(socket.AF_UNIX) as monitor, tempfile.TemporaryDirectory() as folder:
         toren = Toren(monitor, Path(sys.argv[2]), folder)
         # QEMU has made the socket by then, which it may not have yet when this starts.
         toren.wait_for(b"toren:/>", 120)
         monitor.connect(sys.argv[1])
         try:
-            desktop(toren)
-            {"windows": test_windows, "gtk": test_gtk}[sys.argv[3]](toren)
+            toren.open_terminal()
+            test(toren)
         except TimeoutError as error:
             print(error)
             return 1
@@ -291,4 +292,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run({"windows": test_windows, "gtk": test_gtk}[sys.argv[3]]))
