@@ -5,6 +5,7 @@ pub const DOCK: u8 = 2;
 pub const MENU: u8 = 4;
 pub const TITLE: u8 = 16;
 
+#[cfg(target_os = "none")]
 use toren_settings::Zone;
 
 const SECOND: u64 = 1_000_000_000;
