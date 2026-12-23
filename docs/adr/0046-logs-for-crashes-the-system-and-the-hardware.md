@@ -24,16 +24,21 @@ When something goes wrong on a real machine, the log is often half the answer. T
 |---|---|---|
 | Events (`log`) | What happened, as stable codes and fields. A crash names the program, the cause and the place in its code | Always |
 | System log (`log system`) | The text lines of the kernel, the drivers and the system services, with time and program | Always |
-| Hardware log (`log hw`) | What the kernel and the drivers do with the hardware, step by step | Only when asked: `log hw on` and `log hw off`, or a boot entry |
+| Hardware log (`log hw`) | What the kernel and the drivers do with the hardware, step by step | From the start, until `log hw off` |
 
-The boot entry ("Toren OS (hardware log)", `hwlog` on the boot line) is needed because a machine whose USB fails has no
-keyboard to type the command on. It also shows each line on the screen, where a photo can be taken of it.
+The hardware log was off until asked for at first. Since 2026-12-23 (John) it is on from the start in every boot, for as
+long as Toren is in development: the log is then there when something has gone wrong. **To be decided again before 1.0.**
+
+The boot entry ("Toren OS (hardware log)", `hwlog` on the boot line) also shows each line on the screen, where a photo
+can be taken of it: a machine whose USB fails has no keyboard to type a command on and no stick to save the log to.
 
 A driver asks the kernel at most four times a second whether the log is on, and formats nothing while it is off. The
 hardware log holds commands, state changes, slow requests and errors, not every read, write or report.
 
 Events from warning up have a ring of their own, so many ordinary events never push a crash out.
-Each log is a ring in memory with a fixed size. When it is full the oldest lines go, and the reader is told how many.
+Each log has a fixed size in memory. In the system log and the hardware log the first quarter is for the first lines, from
+the start of the machine, and they stay for good. The rest is a ring: when it is full the oldest lines go, and the reader
+is told how many.
 
 ### 2. What is never logged
 
@@ -44,6 +49,8 @@ Each log is a ring in memory with a fixed size. When it is full the oldest lines
 - Memory contents, keys, passwords, recovery keys and disk serial numbers.
 - What passes through a device: the reports of a keyboard, network traffic, the contents of a disk, the answers of a USB
   device. The hardware log names the request, not the data.
+- Half of every network address and all of every USB serial number in what the driver VM's Linux prints: they tell one
+  device from all others, and the address of a Wi-Fi base station tells where the machine is.
 - Where a program was loaded. A place in its code is an offset in its file, which `addr2line` takes as it is.
 
 ### 3. Who may read
@@ -79,5 +86,6 @@ Reading needs a `system-info` capability, which today only the shell has. An app
 - A program that another program started is only called `spawned` in the log, since the parent chooses what it runs.
 - The kernel grows by 8 KiB for step 1, most of it the code that keeps and cleans the lines and a larger event log.
   The 64 KiB of lines are on the heap.
-- The hardware log costs one check per step while it is off. Its 128 KiB are taken the first time it is turned on. The
-  code for it adds another 8 KiB to the kernel.
+- The hardware log costs one check per step while it is off. While it is on, an ordinary boot in QEMU writes about 50 lines
+  and takes no measurably longer time. Its 128 KiB fit in the kernel's heap as it is. The code for it adds another 8 KiB
+  to the kernel.

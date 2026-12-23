@@ -1028,6 +1028,11 @@ impl Shell {
             let mut more = false;
             self.info(kind, next, |s, records, cut| {
                 for r in records.filter(|r| r.tag == 2 && r.u64(0) <= total) {
+                    // The first lines stay in a log, and the newest: some between them can be gone.
+                    let gone = r.u64(0).saturating_sub(next);
+                    if gone > 0 {
+                        out!(s, "{YELLOW}({gone} {}){NORMAL}\n", s.t(Msg::LogGone));
+                    }
                     let ms = r.u64(8);
                     let (pid, source) = (r.u32(16), r.str(24, 24));
                     out!(s, "{DIM}[{:>5}.{:03}] ", ms / 1000, ms % 1000);

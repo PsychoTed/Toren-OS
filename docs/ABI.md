@@ -587,7 +587,7 @@ code below is stable (`user/libtoren/src/sysinfo.rs` reads them). Offsets are in
 | 12 clock (ABI 0.30) | 1 | 0 uptime ms, 8 TSC Hz, 16 local APIC timer Hz divided by 16 (u64, 0 = not calibrated), 24 timer calibration source [16] ("" = none), 40 RTC year u16, 42 month, 43 day, 44 hour, 45 minute, 46 second (u8, UTC), 47 1 if the RTC was read (u8; else the date fields are 0) |
 | 13 skipped (ABI 0.50) | 1 | 0 number of entries that did not fit (u64) |
 | | 2 | 0 seen, 8 used (u64), 16 what [32], 48 why [48]: hardware or firmware data the kernel left out |
-| 14 system log (ABI 0.54) | 2 | a line, oldest first: 0 its number (from 1), 8 time ms (u64), 16 pid (0 = kernel), 20 text length (u32), 24 source [24], 48 the text, UTF-8, at most 200 bytes, padded with zeros to a multiple of 8. A longer line is several records |
+| 14 system log (ABI 0.54) | 2 | a line, oldest first: 0 its number (from 1), 8 time ms (u64), 16 pid (0 = kernel), 20 text length (u32), 24 source [24], 48 the text, UTF-8, at most 200 bytes, padded with zeros to a multiple of 8. A longer line is several records. The first lines stay for good, so the numbers can have one gap where lines are gone |
 | 15 hardware log (ABI 0.55) | 2 | a line, as in kind 14. Record 1 has one more field: 16 whether the log is on (u64; always 1 in kind 14) |
 | | 1 | last: 0 lines since start, 8 writes lost because the log was busy (u64) |
 

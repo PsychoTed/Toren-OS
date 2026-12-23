@@ -99,8 +99,8 @@ Tried on 2026-12-22 with QEMU's `microvm` machine, by taking devices away until 
 
 `vm-host` starts with Toren, but the guest and its 64 MiB only when `xhci-driver` offers a device or somebody names a
 Wi-Fi network. From then on it runs until Toren restarts. Until then `wifi` says that there is no card. What
-Linux prints goes to the hardware log (`log hw on`, then `log hw`), which also gets the latest 32 KiB from before it was turned
-on. On the screen it comes only if the guest ends by itself. On a machine
+Linux prints goes to the hardware log (`log hw`), which also gets the latest 32 KiB from a time when it was turned off.
+Half of each network address, and USB serial numbers, are replaced with `x`. On the screen it comes only if the guest ends by itself. On a machine
 without virtualization `vm-host` does not start, and the USB driver uses the adapters it can itself.
 
 ## USB devices
