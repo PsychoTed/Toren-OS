@@ -13,11 +13,11 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 /// Where the self-test's raw program is placed in its address space.
-#[cfg(all(target_arch = "x86_64", feature = "selftest"))]
+#[cfg(feature = "selftest")]
 const CODE: u64 = 0x40_0000;
 
 /// Bytes from `start` to `end` (symbols in `.rodata`).
-#[cfg(all(target_arch = "x86_64", feature = "selftest"))]
+#[cfg(feature = "selftest")]
 fn bytes(start: &'static u8, end: &'static u8) -> &'static [u8] {
     let (s, e) = (start as *const u8, end as *const u8);
     // SAFETY: both symbols are in the same section, `start` before `end`.
@@ -863,6 +863,22 @@ core::arch::global_asm!(
     "toren_prog_writero_end:",
 );
 
+#[cfg(all(target_arch = "aarch64", feature = "selftest"))]
+core::arch::global_asm!(
+    ".section .rodata.toren_programs,\"a\"",
+    ".balign 4",
+    ".global toren_prog_writero_start",
+    "toren_prog_writero_start:",
+    "strb wzr, [x0]",
+    "mov x0, #0",
+    "mov x8, #1",
+    "svc #0",
+    "udf #0",
+    ".global toren_prog_writero_end",
+    "toren_prog_writero_end:",
+    ".text",
+);
+
 /// Self-test of the ELF loader with the boot module `elftest` (user/elftest):
 ///
 /// - The module is there and parses: entry point and four segments.
@@ -1027,7 +1043,6 @@ pub fn test_elf_load() -> bool {
     }
 
     // The startup page is read-only.
-    #[cfg(target_arch = "x86_64")]
     {
         unsafe extern "C" {
             static toren_prog_writero_start: u8;
@@ -1040,7 +1055,7 @@ pub fn test_elf_load() -> bool {
         let st = process::spawn_with("elf-writero", Personality::Native, &[seg], CODE, None, &|p| process::map_startup(p, &[0u8; 32]))
             .ok()
             .and_then(|p| p.wait(10_000));
-        if st != Some(ExitStatus::Faulted(14)) {
+        if st != Some(ExitStatus::Faulted(crate::arch::PAGE_FAULT)) {
             ok &= fail("startup page writable");
         }
     }
@@ -1094,7 +1109,7 @@ pub fn test_user_relro() -> bool {
         crate::usertest::expect_user_fault();
         status = start_any(module, "relro").ok().and_then(|p| p.wait(10_000));
     });
-    let ok = status == Some(ExitStatus::Faulted(14)) && out == b"elftest: relro write\n";
+    let ok = status == Some(ExitStatus::Faulted(crate::arch::PAGE_FAULT)) && out == b"elftest: relro write\n";
     if !ok {
         crate::test::line(format_args!("user_relro {:?} {:?}", status, core::str::from_utf8(&out)));
     }
@@ -1117,7 +1132,7 @@ pub fn test_user_protect() -> bool {
             crate::usertest::expect_user_fault();
             status = start_any(module, args).ok().and_then(|p| p.wait(20_000));
         });
-        if status != Some(ExitStatus::Faulted(14)) || out != b"elftest: last access\n" {
+        if status != Some(ExitStatus::Faulted(crate::arch::PAGE_FAULT)) || out != b"elftest: last access\n" {
             crate::test::line(format_args!("user_protect {:?} {:?} {:?}", args, status, core::str::from_utf8(&out)));
             ok = false;
         }
@@ -1175,18 +1190,18 @@ pub fn test_user_code() -> bool {
     let Some(Target::Module(module)) = find_any("elftest") else { return false };
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
-    let fault = (ExitStatus::Faulted(14), &b"elftest: last access\n"[..]);
+    let fault = |vector| (ExitStatus::Faulted(vector), &b"elftest: last access\n"[..]);
     let mut ok = true;
     for (personality, args, (want, text)) in [
         (Personality::Native, "code native", (ExitStatus::Exited(0), &b""[..])),
-        (Personality::Linux, "code write", fault),
-        (Personality::Linux, "code data", fault),
-        (Personality::Linux, "code none", fault),
+        (Personality::Linux, "code write", fault(crate::arch::PAGE_FAULT)),
+        (Personality::Linux, "code data", fault(crate::arch::EXECUTE_FAULT)),
+        (Personality::Linux, "code none", fault(crate::arch::EXECUTE_FAULT)),
     ] {
         let grant = Grant { name: "new-code", object: Object::NewCode, rights: rights::EXECUTE | rights::GRANT, under: None, flags: 0 };
         let mut status = None;
         let out = crate::syscall::capture_debug_write(|| {
-            if want == fault.0 {
+            if matches!(want, ExitStatus::Faulted(_)) {
                 crate::usertest::expect_user_fault();
             }
             status = start_image(personality, module.name.as_str(), module.bytes(), args, &[grant], &[], None).ok().and_then(|p| p.wait(20_000));
@@ -1207,6 +1222,9 @@ pub fn test_user_code() -> bool {
 pub fn test_user_upcall() -> bool {
     use crate::cap::rights;
     use process::ExitStatus::{Exited, Faulted};
+    if cfg!(not(target_arch = "x86_64")) {
+        return false; // There is no call 56 yet (tests/aarch64-selftests.txt).
+    }
     let Some(Target::Module(module)) = find_any("elftest") else { return false };
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
@@ -1257,10 +1275,14 @@ pub fn test_user_demand() -> bool {
     let (kept, promised) = (crate::selftest::kept_frames(), crate::mm::frame::promised());
     let mut ok = true;
     for args in ["demand end", "demand read-only", "demand none", "demand below", "demand jump"] {
-        let end = if args == "demand end" { ExitStatus::Exited(0) } else { ExitStatus::Faulted(14) };
+        let end = match args {
+            "demand end" => ExitStatus::Exited(0),
+            "demand jump" => ExitStatus::Faulted(crate::arch::EXECUTE_FAULT),
+            _ => ExitStatus::Faulted(crate::arch::PAGE_FAULT),
+        };
         let mut status = None;
         let out = crate::syscall::capture_debug_write(|| {
-            if end == ExitStatus::Faulted(14) {
+            if end != ExitStatus::Exited(0) {
                 crate::usertest::expect_user_fault();
             }
             status = start_any(module, args).ok().and_then(|p| p.wait(20_000));

@@ -431,6 +431,11 @@ pub fn script_json(commands: &[&str]) -> bool {
 /// (children ended, budget back). Uses the file service in RAM.
 pub fn test_case() -> bool {
     use crate::test::line;
+    /// What the same line answers on x86-64 and on aarch64, where nothing reads PCI, a clock or
+    /// ACPI (QEMU gives a device tree instead) and there is no installer yet.
+    const fn on(x86: &'static str, arm: &'static str) -> &'static str {
+        if cfg!(target_arch = "aarch64") { arm } else { x86 }
+    }
     const STEPS: &[(&str, &str)] = &[
         ("echo hello user mode", "hello user mode\n"),
         ("ver", "Toren OS"),
@@ -472,8 +477,8 @@ pub fn test_case() -> bool {
         ("cap list --json", "\"kind\":\"console\""),
         ("log", "Events since start:"),
         ("log --json", "\"events\":["),
-        // The drivers' lines are there, with their program (ADR-0046).
-        ("log system", "ahci-driver["),
+        // The lines of programs are there, with the program (ADR-0046).
+        ("log system", on("ahci-driver[", "tfs-server[")),
         ("log system 1", "\n\x1b[90m1/"),
         ("log system all", "every line kept"),
         ("log system 5 --json", "\"lines\":[{\"number\":"),
@@ -487,7 +492,7 @@ pub fn test_case() -> bool {
         ("log hw on off", "Usage: log"),
         ("security", "NX (data cannot be executed)"),
         ("security --json", "\"nx\":true"),
-        ("acpi", "ACPI tables:"),
+        ("acpi", on("ACPI tables:", "No ACPI found.")),
         ("acpi --json", "\"tables\":["),
         ("pools", "System RAM"),
         ("pools --json", "\"kind\":\"system\""),
@@ -510,7 +515,7 @@ pub fn test_case() -> bool {
         ("pair only-two elftest", "Usage: pair"),
         ("display", "Usage: display"),
         ("session nosuch", "Unknown program: nosuch"),
-        ("driver revoke 0000:00:1f.7", "No active PCI assignment"),
+        ("driver revoke 0000:00:1f.7", on("No active PCI assignment", "(NotSupported)")),
         ("driver 0000:00:20.0 elftest", "Invalid PCI address"),
         ("keymap us", "US English (us)"),
         ("keymap xx", "Unknown keyboard layout: xx"),
@@ -522,14 +527,14 @@ pub fn test_case() -> bool {
         // with the program's captured output, `install` through the
         // kernel, and the kernel's own tests as boot-line cases.
         ("ver --json", "\"os\":\"Toren OS\""),
-        ("date", " UTC"),
-        ("date --json", "\"utc\":\""),
+        ("date", on(" UTC", "No real-time clock reading.")),
+        ("date --json", on("\"utc\":\"", "\"utc\":null")),
         ("uptime", "Up:"),
         ("uptime --json", "\"uptime_ms\":"),
         ("locale --json", "\"keymap\":\"se\",\"timezone\":\"UTC\""),
         ("run hello --json", "\"program\":\"hello\",\"status\":\"exited\",\"code\":0,\"output\":\"Hello from user mode (ring 3).\\n\"}"),
         ("run nosuch --json", "\"error\":\"unknown_program\""),
-        ("install", "installer: no disk access"),
+        ("install", on("installer: no disk access", "(NotSupported)")),
         ("selftest", "test=selftest"),
         ("crash", "test=crash:"),
         // Settings (ADR-0028 section 7): the same `settings` grant as the

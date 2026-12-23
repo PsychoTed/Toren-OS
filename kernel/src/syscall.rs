@@ -320,12 +320,13 @@ fn debug_write(ptr: u64, len: u64) -> (u64, u64) {
 }
 
 /// `thread_set_base(which, value)`: the calling thread's FS base (`which` =
-/// 0) or GS base (1) in user mode (ADR-0017 requirement 6). `value` must be
+/// 0) or GS base (1) in user mode, on aarch64 its TPIDR_EL0 (0) (ADR-0017 requirement 6). `value` must be
 /// in the user half (0 is fine): the exception stub decides `swapgs` by the
 /// sign of the GS base, so a kernel-half base must never reach the register
 /// (DOS-029). Applies only to the calling thread; a new thread starts at 0.
 fn thread_set_base(which: u64, value: u64) -> (u64, u64) {
-    if which > 1 || value >= crate::arch::paging::USER_END {
+    // aarch64 has only one such register, TPIDR_EL0.
+    if which > u64::from(cfg!(target_arch = "x86_64")) || value >= crate::arch::paging::USER_END {
         return (INVALID_ARGUMENT, 0);
     }
     crate::sched::set_current_tls(which == 1, value);

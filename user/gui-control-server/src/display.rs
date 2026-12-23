@@ -792,6 +792,11 @@ impl Display {
         unsafe {
             core::arch::x86_64::_mm_sfence()
         };
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: as above; a barrier changes nothing.
+        unsafe {
+            core::arch::asm!("dsb st", options(nostack, preserves_flags))
+        };
     }
 }
 
