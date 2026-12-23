@@ -7,7 +7,7 @@
 
 ## Context
 
-`net-service` gets an address and answers `ping`, but no program can open a connection. Apps, Linux programs and a browser all need it, and all should go through the same rules. Steps 1 to 3 and 5 are built. Step 5 came before step 4.
+`net-service` gets an address and answers `ping`, but no program can open a connection. Apps, Linux programs and a browser all need it, and all should go through the same rules. Steps 1 to 3 and 5 are built, and the first part of step 4.
 
 ## Decision
 
@@ -58,7 +58,7 @@
 1. The two points above.
 2. `connect` for TCP, with a shell command that fetches a page over HTTP. In the test a server in QEMU's own network answers.
 3. UDP, and the questions of a program's own resolver.
-4. The rights in the app manifest, the question for `local`, then `listen`.
+4. The rights in the app manifest, the question for `local`, then `listen`. **Built:** the grant `network` in a manifest, which gives `connect`. Apps come with Toren today, so there is no installation yet to show it at.
 5. The Linux library. **Built:** connections, datagrams and names. A process that `fork` makes gets its sockets as capabilities when it starts, one `SHARE` for each.
 6. IPv6.
 

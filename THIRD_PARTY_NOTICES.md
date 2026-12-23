@@ -21,6 +21,7 @@ third-party components are used:
 |[acpi](https://crates.io/crates/acpi) (rust-osdev)|7.0.0-pre2, vendored and patched (see below)|MIT OR Apache-2.0|AML interpreter in `user/acpi-server`|
 |[smoltcp](https://crates.io/crates/smoltcp) with `managed` (0BSD), `heapless`, `hash32`, `byteorder`, `bitflags`, `cfg-if` (MIT OR Apache-2.0 or as listed in `user/Cargo.lock`)|0.14.0|0BSD|The network protocols in `user/net-service`|
 |[rustls](https://crates.io/crates/rustls) with `rustls-pki-types`, `once_cell`, `subtle`, [rustls-webpki](https://crates.io/crates/rustls-webpki) (ISC) and `untrusted` (ISC)|0.23.49, 0.103.17|Apache-2.0 OR ISC OR MIT|TLS in `user/toren-tls`|
+|[serde_json](https://crates.io/crates/serde_json) with `serde_core`, `itoa` (MIT OR Apache-2.0), `zmij` (MIT) and `memchr` (Unlicense OR MIT)|1.0.157|MIT OR Apache-2.0|Reading the weather service's answer in `user/toren-weather`|
 |[webpki-roots](https://crates.io/crates/webpki-roots)|1.0.12|CDLA-Permissive-2.0|Mozilla's list of certificate authorities, in `user/toren-tls`|
 |[aes-gcm](https://crates.io/crates/aes-gcm), [hmac](https://crates.io/crates/hmac), [p256](https://crates.io/crates/p256), [p384](https://crates.io/crates/p384), [rsa](https://crates.io/crates/rsa) (RustCrypto, with `sha2` and their helpers, listed in `user/Cargo.lock`)|0.11.1, 0.13.0, 0.14.0, 0.14.0, 0.10.0|MIT OR Apache-2.0|Encryption and signature checks in `user/toren-tls`|
 |[x25519-dalek](https://crates.io/crates/x25519-dalek) and [curve25519-dalek](https://crates.io/crates/curve25519-dalek)|3.0.0, 5.1.0|BSD-3-Clause|Key exchange in `user/toren-tls`|
@@ -159,9 +160,9 @@ Versions and SHA-256 checksums are locked in `user/Cargo.lock`.
 
 ## Lucide dock icons
 
-The seven SVGs under `assets/dock` and their raster derivatives come from
+The eight SVGs under `assets/dock` and their raster derivatives come from
 [lucide-static 0.468.0](https://www.npmjs.com/package/lucide-static/v/0.468.0).
-They are terminal, calculator, grid-3x3, club, orbit, folder and app-window.
+They are terminal, calculator, grid-3x3, club, orbit, folder, app-window and cloud-sun.
 
 ISC License
 

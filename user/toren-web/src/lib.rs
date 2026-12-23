@@ -6,6 +6,10 @@
 
 extern crate alloc;
 
+mod response;
+
+pub use response::{Response, get};
+
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;

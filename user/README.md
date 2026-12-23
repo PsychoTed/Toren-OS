@@ -261,11 +261,12 @@ stack; the largest single frame is 1.2 KiB (release build, 2026-12-22).
 
 `fetch` shows a page over HTTP or HTTPS for the shell command of that name. It has a network capability and nothing else. Two
 libraries do the work, and other programs can use them: `toren-net` speaks `net-service`'s protocol without a heap, and
-`toren-web` opens a connection to a web server, with `toren-tls` ([ADR-0059](../docs/adr/0059-tls-for-programs.md)) for `https`. The feature
+`toren-web` opens a connection to a web server, with `toren-tls` ([ADR-0059](../docs/adr/0059-tls-for-programs.md)) for `https`, and gets one whole answer with `get`.
+`toren-weather` is the weather in a town, for `apps/weather` and later for the desktop's panel. The feature
 `test-authority` is only for the QEMU case `usb-net` (`make test-fetch`).
 
 ```text
-cargo test --locked --manifest-path user/Cargo.toml -p toren-net -p toren-tls
+cargo test --locked --manifest-path user/Cargo.toml -p toren-net -p toren-tls -p toren-web -p toren-weather
 ```
 
 ## Driver VM

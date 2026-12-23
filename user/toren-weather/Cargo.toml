@@ -1,0 +1,19 @@
+[package]
+name = "toren-weather"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[features]
+# Asks the server of apps/check-weather.py instead. Never in an image that somebody uses.
+test-server = ["toren-web/test-authority"]
+
+[dependencies]
+libtoren = { path = "../libtoren" }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+toren-net = { path = "../toren-net" }
+toren-web = { path = "../toren-web" }
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }

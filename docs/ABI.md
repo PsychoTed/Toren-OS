@@ -727,6 +727,7 @@ startup"), shows that the app stopped unexpectedly (DOS-202).
 | 3 | `files-rw` (ABI 0.40) | nothing from the kernel: the compositor also allows read-write opens and folder picks. Needs bit 2 |
 | 4 | `theme-import` (ABI 0.47) | `theme-import`: SEND and GRANT to the theme import worker, not transferable, when it runs (ADR-0043). The desktop's build allows it for the Settings app only |
 | 5 | `logs` (ABI 0.62) | `logs`: SEND to a log worker of its own, not transferable, when the settings service runs (ADR-0046 section 5). The desktop's build allows it for the Settings app only |
+| 6 | `network` (ABI 0.67) | `net`: SEND to the network service, not transferable, when it runs. Its badge has a number of the app's own and the one right `connect` (ADR-0053): the internet and name lookup, not the home network, and nothing that listens |
 
 Any other bit, or bit 3 without bit 2, gives `INVALID_ARGUMENT`: the set is closed, and a new grant kind
 is a kernel change. The name `terminal` takes no bits and gets its own grants: the

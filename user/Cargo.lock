@@ -2398,6 +2398,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "toren-weather"
+version = "0.1.0"
+dependencies = [
+ "libtoren",
+ "proptest",
+ "serde_json",
+ "toren-net",
+ "toren-web",
+]
+
+[[package]]
 name = "toren-web"
 version = "0.1.0"
 dependencies = [

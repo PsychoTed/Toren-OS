@@ -10,6 +10,7 @@ fn main() {
         "orbit",
         "folder",
         "app-window",
+        "cloud-sun",
     ] {
         raster(&format!("../../assets/dock/{name}.alpha"), name);
     }
@@ -212,7 +213,7 @@ mod apps {
     /// (docs/ABI.md, "Session launcher"). `window` is the reason an app is
     /// launched from the desktop at all, so it must be asked for.
     /// `home` is `picker::GRANT_HOME`, which the kernel never gets.
-    const GRANTS: [(&str, u32); 8] = [
+    const GRANTS: [(&str, u32); 9] = [
         ("window", 0),
         ("settings-read", 1 << 0),
         ("keymap", 1 << 1),
@@ -220,6 +221,7 @@ mod apps {
         ("files-rw", 1 << 3),
         ("theme-import", 1 << 4),
         ("logs", 1 << 5),
+        ("network", 1 << 6),
         ("home", 1 << 31),
     ];
     /// The one app that may ask the import worker (ADR-0043).
@@ -302,7 +304,13 @@ mod apps {
         assert!(
             matches!(
                 icon,
-                "calculator" | "grid-3x3" | "club" | "orbit" | "folder" | "app-window"
+                "calculator"
+                    | "grid-3x3"
+                    | "club"
+                    | "orbit"
+                    | "folder"
+                    | "app-window"
+                    | "cloud-sun"
             ),
             "{name}: unknown icon {icon}"
         );

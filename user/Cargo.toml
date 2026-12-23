@@ -26,6 +26,7 @@ members = [
     "toren-net",
     "toren-tls",
     "toren-web",
+    "toren-weather",
     "settings-server",
     "installer",
     "unlock",

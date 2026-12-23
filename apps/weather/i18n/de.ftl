@@ -1,0 +1,43 @@
+# status: machine-translated
+# Wetter (apps/weather).
+
+weather-title = Wetter
+towns = Orte
+choose-town = Ort wählen
+choose = Wählen
+cancel = Abbrechen
+other-town = Anderer Ort
+refresh = Aktualisieren
+source = Wetterdaten von { $source } ({ $licence }), gerundet
+sent = Der Dienst sieht den Ort, auf etwa 10 km genau, und Ihre Internetadresse. Sonst erhält er nichts.
+asking = Das Wetter wird abgerufen…
+up-to-date = Aktuell. Es wird jede halbe Stunde neu abgerufen.
+offline = Dieser Computer hat kein Netz. Verbinden Sie ihn und wählen Sie Aktualisieren.
+not-allowed = Die App darf diese Adresse nicht erreichen.
+no-answer = Der Wetterdienst antwortet nicht. Versuchen Sie es später erneut.
+distrusted = Der Wetterdienst konnte sich nicht ausweisen, daher wurde nichts abgerufen. Prüfen Sie die Uhrzeit.
+strange-answer = Die Antwort des Wetterdienstes ist nicht verwendbar.
+degrees = { $n }°
+feels-like = Gefühlt { $n }°
+wind = Wind { $n } m/s
+millimetres = { $n } mm
+today = Heute
+monday = Montag
+tuesday = Dienstag
+wednesday = Mittwoch
+thursday = Donnerstag
+friday = Freitag
+saturday = Samstag
+sunday = Sonntag
+clear = Klar
+partly-cloudy = Teils bewölkt
+cloudy = Bedeckt
+fog = Nebel
+drizzle = Nieselregen
+rain = Regen
+freezing-rain = Gefrierender Regen
+snow = Schnee
+showers = Regenschauer
+snow-showers = Schneeschauer
+thunder = Gewitter
+unknown = Unbekanntes Wetter

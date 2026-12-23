@@ -1,0 +1,43 @@
+# Weather (apps/weather). English is the source (ADR-0033 section 6).
+
+weather-title = Weather
+towns = Towns
+choose-town = Choose a town
+choose = Choose
+cancel = Cancel
+other-town = Other town
+refresh = Update
+# The licence asks for the source beside the weather.
+source = Weather data by { $source } ({ $licence }), rounded
+sent = The service sees the town, to about 10 km, and the internet address you use. It gets nothing else.
+asking = Fetching the weather…
+up-to-date = Up to date. It is fetched again every half hour.
+offline = This computer has no network. Connect to one and choose Update.
+not-allowed = The app may not reach this address.
+no-answer = The weather service does not answer. Try again in a while.
+distrusted = The weather service could not prove who it is, so nothing was fetched. Check that the clock is right.
+strange-answer = The weather service answered something that cannot be used.
+degrees = { $n }°
+feels-like = Feels like { $n }°
+wind = Wind { $n } m/s
+millimetres = { $n } mm
+today = Today
+monday = Monday
+tuesday = Tuesday
+wednesday = Wednesday
+thursday = Thursday
+friday = Friday
+saturday = Saturday
+sunday = Sunday
+clear = Clear
+partly-cloudy = Partly cloudy
+cloudy = Cloudy
+fog = Fog
+drizzle = Drizzle
+rain = Rain
+freezing-rain = Freezing rain
+snow = Snow
+showers = Showers
+snow-showers = Snow showers
+thunder = Thunder
+unknown = Unknown weather

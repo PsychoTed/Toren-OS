@@ -9,6 +9,8 @@ An app takes part by convention, never by a workflow edit:
 - `test-trace` in apps/<id>/Cargo.toml's [features]
                                     the app's trace feature is in the ISO the
                                     QEMU checks boot (APP_FEATURES).
+- `test-server` there               in the same ISO: the app asks a server that its
+                                    QEMU check runs, not one on the internet.
 - `apps/check-<id>.py`              its QEMU check; run as
                                     `python3 apps/check-<id>.py ISO`, exit 0 = pass.
 
@@ -32,10 +34,10 @@ def apps(root):
     return sorted(p.parent.name for p in (root / "apps").glob("*/app.conf"))
 
 
-def has_trace(root, app):
+def has_feature(root, app, feature):
     text = (root / "apps" / app / "Cargo.toml").read_text(encoding="utf-8")
     features = re.search(r"^\[features\]\s*$(.*?)(?=^\[|\Z)", text, re.M | re.S)
-    return bool(features and re.search(r"^\s*test-trace\s*=", features.group(1), re.M))
+    return bool(features and re.search(rf"^\s*{feature}\s*=", features.group(1), re.M))
 
 
 def qemu_check(root, app):
@@ -69,11 +71,12 @@ def main(argv):
     ids = apps(root)
     issues = problems(root)
     if command == "features":
-        print(",".join(f"{app}/test-trace" for app in ids if has_trace(root, app)))
+        print(",".join(f"{app}/{feature}" for app in ids for feature in ("test-trace", "test-server")
+                       if has_feature(root, app, feature)))
     elif command == "list":
         for app in ids:
             check = qemu_check(root, app)
-            print(f"{app}: release ELF; trace {'yes' if has_trace(root, app) else 'no'}; "
+            print(f"{app}: release ELF; trace {'yes' if has_feature(root, app, 'test-trace') else 'no'}; "
                   f"QEMU check {check.relative_to(root) if check else 'none'}")
     elif command == "elf":
         for app in ids:

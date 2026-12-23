@@ -105,6 +105,14 @@ USB adapter / phone          Linux driver VM         native driver, if any
 * **`fetch` is a program of its own** (`user/fetch`), because what a server sends is a stranger's: it gets a capability for the
   internet and the home network, the page's address, and nothing else. What it receives is written as plain text, without control characters. Its
   exit code tells the shell what went wrong. `toren-net` (calls, no heap) and `toren-web` (connections with or without TLS) are for other programs too.
+* **An app** gets the internet when its manifest asks for `network` (apps/README.md). The kernel makes the capability, with
+  the one right `connect` and a number of the app's own in the badge.
+* **The weather app** (`apps/weather`) is the first one. `user/toren-weather` asks for the forecast and reads the answer, and has no
+  window, so the desktop's panel can use it later. The source is [Open-Meteo](https://open-meteo.com/en/terms). Its data are free with attribution (CC BY 4.0), which the app shows.
+  **Its server is free only for non-commercial use:** no subscriptions and no advertising, and fewer than 10,000 questions a day.
+  Whoever sells Toren, or ships it with something that is sold, must pay for the server or choose another source first. All that is particular to
+  the source is in `user/toren-weather/src/lib.rs`. The server gets to know the chosen town, to a tenth of a degree, and the address the question comes from.
+  Its terms say that it keeps logs for 90 days. A question names no user, no installation and no Toren (read 2026-12-23).
 * **Linux programs** started with `linux <program>` reach the internet, and the home network with `linux --home <program>`.
   Their calls are translated in `linux/src/inet.rs` ([COMPATIBILITY.md](COMPATIBILITY.md#network)). In QEMU, Ubuntu's own `curl` fetched a page (2026-12-23).
 * Toren does not answer pings from others.
@@ -135,8 +143,8 @@ USB adapter / phone          Linux driver VM         native driver, if any
    packets went through without a loss in a QEMU changed for that.
 3. **TCP and UDP sockets** for programs, with the per-program network capability ([ADR-0053](adr/0053-tcp-and-udp-for-programs.md)).
    **TCP and UDP to others work**: the shell command `fetch` shows a page over HTTP or HTTPS ([ADR-0059](adr/0059-tls-for-programs.md)), and `udp`
-   sends one datagram and shows the answers. Left: names in `CONNECT` itself, broadcast, listening,
-   the rights in the app manifest.
+   sends one datagram and shows the answers. An app gets the internet with the grant
+   `network`. Left: names in `CONNECT` itself, broadcast, listening, and the question for the home network.
 4. The VM's network card plugs in here ([DRIVER_VM.md](DRIVER_VM.md) step 5).
 
 The VM steps do not wait for these.
