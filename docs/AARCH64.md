@@ -19,16 +19,17 @@ x86-64 work and is not part of the 0.5 goal.
 | Programs | all but three run: the shell, file, settings and network services, the desktop and the apps. `linux-runtime`, `vm-host` and the installer are x86-64 only |
 | PCIe | works in QEMU: generic ECAM host, message interrupts through GICv2m. Not line interrupts |
 | USB with keyboard, mouse and hubs | works in QEMU, with the same driver process as on x86-64 |
-| Storage | the virtio, AHCI and NVMe driver processes pass their tests; a disk pool has not been tried |
+| Storage | the virtio, AHCI, NVMe and SD driver processes pass their tests; files on an SD card are there after a restart |
 | Real-time clock | not yet: `date` has no reading |
-| Raspberry Pi 5 | never tried |
+| Raspberry Pi 5 | starts to the prompt on all four cores (8 GB model). The desktop works, with a USB keyboard and mouse through RP1 |
 
 ## Run and test
 
 `make run-arm` boots to the shell in a QEMU window with a USB keyboard and mouse. The terminal it was started from
 is the serial port and works too. The desktop:
 `make run-arm CMDLINE_ARM="lang=en keymap=us gui-desktop"`. `make test-arm` runs the cases of `tests/aarch64.sh`
-([TESTING.md](TESTING.md)). `make user-arm` builds the programs into `build/arm-user`. Both need `qemu-system-arm`, `qemu-efi-aarch64` and `mtools`.
+([TESTING.md](TESTING.md)). `make user-arm` builds the programs into `build/arm-user`. Both need `qemu-system-arm`, `qemu-efi-aarch64`,
+`mtools` and `gdisk`.
 
 QEMU has no Raspberry Pi 5 (its newest model is the Pi 4B), so the machine is `virt` made as similar as it can be:
 Cortex-A76, GICv2, device tree and no ACPI.
@@ -73,22 +74,51 @@ Cortex-A76, GICv2, device tree and no ACPI.
 
 ## Next
 
-1. **Raspberry Pi 5**, with the monitor as the only debug output: see below.
-2. **Its PCIe and USB.** The driver process is there, but the host is not one the kernel accepts yet: it is not a
-   generic ECAM host, its DMA is not coherent (buffers need uncached mappings or cache maintenance), and a device
-   sees memory at other addresses than the CPU does.
-3. **Graphics** (V3D 7.1): a route is not chosen.
+1. **Raspberry Pi 5:** interrupts for USB instead of polling, the network port.
+2. **Graphics** (V3D 7.1): a route is not chosen.
+3. **Linux programs.** Toren runs x86-64 ones through a library of its own (`linux-runtime`). On the Pi they have to
+   be aarch64 programs, and the library has to be ported first: it has x86-64 entry code and uses the x86-64 system
+   call numbers, which differ on aarch64. x86-64 programs do not run on aarch64 without an emulator.
 
 ## Raspberry Pi 5: what is known
 
-Read from sources, not tried. BCM2712: four Cortex-A76 (no pointer authentication or BTI), GIC-400 (a GICv2) at
+BCM2712: four Cortex-A76 (no pointer authentication or BTI), GIC-400 (a GICv2) at
 `0x10_7fff9000`, a PL011 debug port at `0x10_7d001000` on its own three-pin connector, PSCI through `smc`. USB, Ethernet and
 the GPIO header sit in the RP1 chip behind PCIe.
 
-- **No serial adapter is at hand**, so nothing may fail before there is text on the screen. The kernel already
+- **No serial adapter is at hand**, so nothing may fail before there is text on the screen. A serial port that never
+  has room is given up after the first byte, so that it does not slow the boot down. The kernel already
   draws on the framebuffer the boot loader gives it, before its own page tables. Whatever starts the kernel must
   therefore supply one.
-- **What starts the kernel** is open. The Pi has no UEFI of its own. Candidates: an EDK2 port
-  ([worproject/rpi5-uefi](https://github.com/worproject/rpi5-uefi), archived; there are forks for newer boards),
-  U-Boot's UEFI, or a small boot shim of our own started directly by the Pi's firmware. With the first two the
-  image is the same as in QEMU.
+- **What starts the kernel** is U-Boot, as a UEFI for Limine; kernel, Limine and disk layout are the same as in
+  QEMU. The Pi has no UEFI of its own. U-Boot has a picture on the Pi 5 since 2026.07 and knows both chip
+  revisions (C1 and D0). The EDK2 port ([worproject/rpi5-uefi](https://github.com/worproject/rpi5-uefi)) is archived.
+- **`tools/pi5-image.sh`** makes the card image. U-Boot (GPL-2.0-or-later) and the device trees come from their own
+  projects and are not in this repository; whoever passes an image on has to follow their licences.
+- **Checked without a Pi.** QEMU's Pi 3B runs the same U-Boot binary with the same card: it finds the picture
+  and the card and starts Limine, which stops there because a Cortex-A53 has no VHE (a Cortex-A76 does). The same
+  card starts to the shell in `virt` with U-Boot built for that. The kernel's device tree reader finds the serial port,
+  the interrupt controller, the timer, PSCI and the cores in the Pi 5's own device trees.
+- **What it took to get to the prompt (2026-12-23),** with a photo of the screen as the only trace:
+  - The firmware gives 16-bit color whatever U-Boot asks for, unless `config.txt` says `framebuffer_depth=32`. U-Boot
+    has no text in 16-bit color by default, and Toren's console needs 24 or 32.
+  - Limine 11.4.1 turns on the E2H mode of EL2 with the MMU on. That changes how the page table registers are read, and
+    the Pi stops there. So does `virt` with 8 GB. `tools/limine-el2-mmu-off.patch` turns the MMU off around it. Limine
+    12.12.0 has the same fault. Until it is fixed there, the card needs a Limine built with the patch.
+  - U-Boot maps the framebuffer cached and Limine keeps that, so what the kernel drew before its own page tables stayed
+    in the cache. `arch::show_pixels` writes it out.
+- **USB** (`arch/aarch64/rp1.rs`). With `pciex4_reset=0` the firmware leaves the PCIe link to RP1 up, so the kernel only
+  checks its windows. Each of RP1's two xHCI controllers becomes a PCI function whose configuration space is a page of
+  memory, and the ordinary driver process gets it. DMA memory is mapped uncached, and devices see it
+  0x10_0000_0000 higher. Interrupts are not routed yet: the drivers look at every timer tick (100 a second). In QEMU the
+  same path runs with a stand-in controller; the RP1 part itself can only be tried on a Pi, where a keyboard and a mouse work.
+- **The memory card** (`arch/aarch64/sd.rs`) is a standard SD host controller at a fixed address, so the same
+  driver as for a card reader on PCI gets it ([STORAGE_DRIVERS.md](STORAGE_DRIVERS.md), "SD cards"). Its interrupt is
+  a line, which the kernel sets to count rises.
+- **Files on the card.** `tools/pi5-image.sh` makes two partitions: the boot files, marked as an EFI system
+  partition, which Toren never writes, and one with a new, empty file system for files and settings. It is
+  made on the build host because Toren never formats a real disk by itself. It is not encrypted: encryption comes
+  with an installer for aarch64. **Writing a new image to the card replaces the files too.** To update only Toren, copy the
+  new files over the old ones in the boot partition; the image has an old-style partition table beside the GPT, so
+  that every computer shows it.
+- **Random numbers** (`arch/aarch64/rng.rs`): the chip's RNG200 seeds the kernel's generator, as RDSEED does on x86-64.

@@ -90,6 +90,7 @@ xhci-driver-empty        uefi max     2 xhci_driver     selftest
 virtio-blk-driver        uefi max     2 virtio_blk_driver selftest
 ahci-driver              uefi max     2 ahci_driver     selftest
 nvme-driver              uefi max     2 nvme_driver     selftest
+sdhci-driver             uefi max     2 sdhci_driver    selftest
 session-launcher         bios max     2 session_launcher selftest
 selftest-bios-epyc-rsb   bios EPYC,+ibpb 1 amd_rsb_fill  selftest
 selftest-bios-intel      bios Skylake-Client 4 selftest  selftest
@@ -458,6 +459,14 @@ run_case_once() {
             -drive "if=none,id=nvme-unused,format=raw,file=$unused"
             -device nvme-ns,bus=nvme-ctrl,nsid=2,drive=nvme-unused)
     fi
+    if [[ "$name" = sdhci-driver ]]; then
+        # A memory card of 4 MiB, which counts in bytes (tests/aarch64.sh has a large one).
+        local scratch="$OUT/$name-disk.raw"
+        rm -f "$scratch"
+        truncate -s 4M "$scratch" || return 1
+        printf 'TOREN-SDHCI-TEST' | dd of="$scratch" conv=notrunc status=none || return 1
+        devices=(-device sdhci-pci -drive "if=none,id=sd-test,format=raw,file=$scratch" -device sd-card,drive=sd-test)
+    fi
     if [[ "$name" = @(linux-programs|linux-shell) ]]; then
         # Programs to start from files: Toren copies them from the FAT in partition 2 to the file
         # service (which keeps files in RAM, without a partition of its own).
@@ -810,6 +819,26 @@ ok = data.startswith(b"TOREN-AHCI-TEST") and all(
 sys.exit(0 if ok else 1)
 ' "$OUT/$name-disk.raw"; then
             verdict="FAIL (AHCI writes, interrupts, or the foreign disk)"
+        fi
+    fi
+    if [[ "$name" = sdhci-driver && "$verdict" = OK ]]; then
+        # The writes reached the image, and retirement stopped the card's clock.
+        if ! grep -aqF 'sdhci: write, read back and flush OK' "$OUT/$name.log" ||
+            ! grep -aqF 'sdhci: out-of-range requests refused' "$OUT/$name.log" ||
+            ! grep -aqE 'sdhci: disk model="SD card QEMU!" .* size=4 MiB' "$OUT/$name.log" ||
+            [ "$(grep -acF 'halted=true' "$OUT/$name.log")" != 2 ] ||
+            ! python3 -I -c '
+import sys
+data = open(sys.argv[1], "rb").read()
+def pattern(sector):
+    return bytes((((sector & 0xff) * 31) ^ i ^ 0x5a) & 0xff for i in range(512))
+last = len(data) // 512 - 1
+written = [1, 2, 3, 4, last] + list(range(8, 136))
+ok = data.startswith(b"TOREN-SDHCI-TEST") and all(
+    data[s * 512:(s + 1) * 512] == (pattern(s) if s in written else bytes(512)) for s in range(1, last + 1))
+sys.exit(0 if ok else 1)
+' "$OUT/$name-disk.raw"; then
+            verdict="FAIL (SD card writes or retirement)"
         fi
     fi
     if [[ "$name" = nvme-driver && "$verdict" = OK ]]; then
@@ -1589,6 +1618,10 @@ while read -r name _; do
             nvme-driver)
                 echo "      -- NVMe driver serial output --"
                 grep -a '^nvme:' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
+                ;;
+            sdhci-driver)
+                echo "      -- SD driver serial output --"
+                grep -a '^sdhci:' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
                 ;;
             *-nvme)
                 echo "      -- disk start and NVMe driver output --"

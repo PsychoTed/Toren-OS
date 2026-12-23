@@ -2,7 +2,7 @@
 //! raises one of the controller's shared interrupts (Arm SBSA, appendix on GICv2m).
 
 use super::{gic, read32};
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// The slots of `crate::arch::pci_irq`.
 pub const SLOTS: usize = 8;
@@ -18,6 +18,23 @@ static FIRST: AtomicU32 = AtomicU32::new(0);
 static COUNT: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "selftest")]
 static MAPPED: AtomicU64 = AtomicU64::new(0);
+
+/// No device's interrupt reaches the CPU: `poll` stands in.
+static POLLED: AtomicBool = AtomicBool::new(false);
+
+pub fn poll_instead() {
+    POLLED.store(true, Ordering::Release);
+}
+
+/// At every timer tick of one core: tell every driver to look at its device, as an interrupt
+/// would. Drivers must bear that anyway, since interrupts can come late or for nothing.
+pub fn poll() {
+    if POLLED.load(Ordering::Acquire) {
+        for slot in 0..SLOTS {
+            crate::arch::pci_irq::dispatch(slot);
+        }
+    }
+}
 
 /// The first interrupt and the count in MSI_TYPER, if the controller can have them.
 fn range(typer: u32) -> Option<(u32, u32)> {
@@ -43,14 +60,32 @@ fn interrupt(slot: usize) -> Option<u32> {
         .then(|| FIRST.load(Ordering::Relaxed) + slot as u32)
 }
 
+/// Interrupt lines of controllers that send no messages, by slot (0: none).
+static LINES: [AtomicU32; SLOTS] = [const { AtomicU32::new(0) }; SLOTS];
+
+/// The controller of `slot` raises the line `irq`. Lets that interrupt through to this core.
+pub fn add_line(slot: usize, irq: u32) {
+    LINES[slot].store(irq, Ordering::Release);
+    gic::set_edge(irq);
+    gic::enable(irq);
+}
+
 /// The slot of a taken interrupt.
 pub fn slot(irq: u32) -> Option<usize> {
+    // Below 32 are the cores' own, and 0 is no line.
+    if irq >= 32 && let Some(slot) = LINES.iter().position(|line| line.load(Ordering::Acquire) == irq) {
+        return Some(slot);
+    }
     let slot = irq.checked_sub(FIRST.load(Ordering::Relaxed))? as usize;
     interrupt(slot).map(|_| slot)
 }
 
 /// The write (address, data) that interrupts this core for `slot`. Lets that interrupt through.
 pub fn message(slot: usize) -> Option<(u64, u16)> {
+    if POLLED.load(Ordering::Acquire) {
+        // Goes into a configuration page that no device reads.
+        return (slot < SLOTS).then_some((0, slot as u16));
+    }
     let irq = interrupt(slot)?;
     gic::set_edge(irq);
     gic::enable(irq);

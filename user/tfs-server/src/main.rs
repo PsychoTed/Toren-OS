@@ -32,8 +32,14 @@ extern crate alloc;
 #[cfg(not(target_os = "none"))]
 extern crate std;
 
+/// On the build host this program makes a pool for a disk image (tools/pi5-image.sh).
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() -> std::process::ExitCode {
+    make::main()
+}
+
+#[cfg(not(target_os = "none"))]
+mod make;
 
 #[path = "../../tfs-protocol.rs"]
 #[allow(dead_code)] // shared with the client

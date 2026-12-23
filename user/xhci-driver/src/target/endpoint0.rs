@@ -11,7 +11,8 @@ use crate::descriptor::{
 use crate::hub::{Hub, Location};
 use crate::layout::{Cursor, TRANSFER_ENTRIES, TRANSFER_SLOTS};
 use crate::ports::PortState;
-use core::sync::atomic::{Ordering, fence};
+use core::sync::atomic::Ordering;
+use libtoren::dma::fence;
 
 pub(super) mod forward;
 pub(super) mod hub;

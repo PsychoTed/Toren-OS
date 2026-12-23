@@ -38,6 +38,8 @@ xhci-driver-wrap    el2 4 xhci_driver_wrap   selftest
 virtio-blk-driver   el1 4 virtio_blk_driver  selftest
 ahci-driver         el1 4 ahci_driver        selftest
 nvme-driver         el1 4 nvme_driver        selftest
+sdhci-driver        el1 4 sdhci_driver       selftest
+tfs-disk-sd         el2 4 tfs_disk           release
 usb-keyboard-shell  el1 4 usb_keyboard_shell release
 usb-hub-shell       el2 4 usb_keyboard_shell release
 user-shell          el1 4 user_shell         release
@@ -127,6 +129,21 @@ case_devices() {
                 -device nvme,id=nvme-ctrl,serial=TOREN0001,drive=test-disk
                 -drive "if=none,id=unused-disk,format=raw,file=$foreign"
                 -device nvme-ns,bus=nvme-ctrl,nsid=2,drive=unused-disk) ;;
+        sdhci-driver)
+            # Over 2 GB, so that the card counts in sectors. tests/run.sh has a small one.
+            truncate -s 4G "$scratch"
+            printf 'TOREN-SDHCI-TEST' | dd of="$scratch" conv=notrunc status=none
+            devices=(-device sdhci-pci -drive "if=none,id=test-disk,format=raw,file=$scratch"
+                -device sd-card,drive=test-disk) ;;
+        tfs-disk-sd)
+            # A card as tools/pi5-image.sh makes it, with a file system from the build host, on a
+            # card larger than the image.
+            truncate -s 256M "$foreign"
+            cargo run --quiet --locked --release --manifest-path user/Cargo.toml -p tfs-server -- "$foreign" 0 268435456 &&
+                python3 -I tests/gpt_disk.py sealed "$scratch" "$foreign" && truncate -s 4G "$scratch"
+            rm -f "$foreign"
+            devices=(-device sdhci-pci -drive "if=none,id=test-disk,format=raw,file=$scratch"
+                -device sd-card,drive=test-disk) ;;
         usb-keyboard-shell)
             devices=(-device pcie-root-port,id=pci-test-port
                 -device nec-usb-xhci,bus=pci-test-port,id=xhci,msi=on
@@ -144,7 +161,7 @@ case_devices() {
 }
 
 run_case() {
-    local name=$1 level=$2 cores=$3 value=$4 kernel=$5 dir=kernel/target img="$OUT/$1.img" log="$OUT/$1.log" machine code why= module modules=() devices input= input_rc=0
+    local name=$1 level=$2 cores=$3 value=$4 kernel=$5 dir=kernel/target img="$OUT/$1.img" log="$OUT/$1.log" machine code why= module modules=() devices qemu input= input_rc=0
     local cmdline="test=$value boottrace"
     [ "$kernel" = selftest ] && dir=kernel/target/selftest
     machine=virt,gic-version=2,acpi=off
@@ -170,9 +187,12 @@ run_case() {
         input=$!
     fi
     # The boot disk is on virtio-mmio, so that PCI holds only what the case puts there.
-    timeout "$TIMEOUT" qemu-system-aarch64 -M "$machine" -cpu cortex-a76 -smp "$cores" -m 1G -bios "$AAVMF" \
-        -drive "file=$img,format=raw,if=none,id=boot" -device virtio-blk-device,drive=boot "${devices[@]}" -nic none -device ramfb -display none -no-reboot \
-        -semihosting -serial "file:$log.raw" -monitor "unix:$OUT/$name.mon,server,nowait" > "$OUT/$name.qemu.log" 2>&1
+    qemu=(timeout "$TIMEOUT" qemu-system-aarch64 -M "$machine" -cpu cortex-a76 -smp "$cores" -m 1G -bios "$AAVMF"
+        -drive "file=$img,format=raw,if=none,id=boot" -device virtio-blk-device,drive=boot "${devices[@]}" -nic none -device ramfb -display none -no-reboot
+        -semihosting)
+    # The first boot writes a file, which the second has to find.
+    [ "$value" != tfs_disk ] || "${qemu[@]}" -serial "file:$OUT/$name-boot1.log" -monitor none > "$OUT/$name.qemu.log" 2>&1
+    "${qemu[@]}" -serial "file:$log.raw" -monitor "unix:$OUT/$name.mon,server,nowait" > "$OUT/$name.qemu.log" 2>&1
     code=$?
     if [ -n "$input" ]; then
         [ "$code" = 16 ] || kill "$input" 2> /dev/null
@@ -199,6 +219,11 @@ run_case() {
         ! grep -q '^TEST: result fail' "$log" || why="result fail"
     elif [ "$code" != 16 ]; then
         why="QEMU code $code"
+    fi
+    if [ -z "$why" ] && [ "$value" = tfs_disk ]; then
+        grep -q '^TEST: tfs_disk phase=write pass' "$OUT/$name-boot1.log" || why="the first boot wrote no file"
+        grep -q '^TEST: tfs_disk phase=read pass' "$log" || why="the file is gone after a restart"
+        grep -q '^TEST: tfs_disk lsblk pass' "$log" && grep -q 'made for a smaller disk' "$log" || why="lsblk"
     fi
     if [ -z "$why" ] && [ -n "$input" ]; then
         [ "$input_rc" = 0 ] || why="input script: $(tail -n 1 "$OUT/$name.input")"

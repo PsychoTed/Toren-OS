@@ -2,7 +2,7 @@
 
 Storage drivers are user-space programs on the driver ABI of
 [ADR-0026](adr/0026-user-space-driver-abi.md). Order: virtio-blk (QEMU),
-then AHCI, then NVMe. This file records what exists and the planned block
+then AHCI, then NVMe, then SD cards. This file records what exists and the planned block
 service between a driver and `tfs-server`.
 
 ## virtio-blk driver (`user/virtio-blk-driver`)
@@ -287,14 +287,34 @@ protocol; client side: `user/tfs-server/src/block.rs`.
   per-request grant; driver restart and reset after `ERR_IO`; the AHCI
   and NVMe drivers use the same protocol.
 
+## SD cards
+
+`user/sdhci-driver` drives the card in a standard SD host controller ("SD Host Controller
+Simplified Specification", SD Association): the slot of the Raspberry Pi 5, and card readers that are such a
+controller on PCI (class `08:05`; many laptops have readers of another kind, on USB or with registers of their own).
+
+* **Kernel (driver class `Sdhci`, BAR0).** Bus mastering off and a software reset before the grant, the same reset
+  when the driver ends. `pci_sdhci.rs` is pure and model-tested.
+* **Driver.** Identifies the card (SD version 1 and 2, up to 2 TB), four data lines and high speed (50 MHz) where
+  both sides have them, 64 KiB per command through a bounce buffer with ADMA2. A read or write whose data
+  arrived damaged is tried three times. Every write waits until the card says it is stored, so `FLUSH` has nothing left
+  to do. Completion is the controller's interrupt, or polling without one (QEMU's controller has only the old line
+  interrupts).
+* **Not done:** the faster modes with 1.8 V signals (they need tuning and a voltage switch outside the controller), eMMC,
+  noticing that a card is taken out while Toren runs (the next request fails, and the driver stops).
+* **On the Raspberry Pi 5** the slot is not on PCI. The kernel gives it a PCI function as it does RP1's USB controllers
+  ([AARCH64.md](AARCH64.md)).
+* **Tests:** `sdhci-driver` (a small card on x86-64, a large one on aarch64) and, on aarch64, `tfs-disk-sd`: two boots
+  with a card laid out as `tools/pi5-image.sh` does it; the second must find the first one's file.
+
 ## Which disk the file service uses
 
 At boot the kernel starts `virtio-blk-driver` in `serve` mode on the first
 modern virtio-blk function, if there is one, and then `tfs-server` with the
 `block` endpoint; without one, `ahci-driver` on the first AHCI controller
 with an ATA disk, and without that `nvme-driver` on the first NVMe
-controller with an active namespace (read-only; never in the install
-boot). Boot waits (up to 20 s) until the server is ready, so its
+controller with an active namespace, and at last `sdhci-driver` on the
+first SD host controller with a card. Boot waits (up to 20 s) until the server is ready, so its
 console lines come before the shell.
 
 Before it serves, the driver reads the disk's partition table (the
@@ -304,6 +324,7 @@ type, and the server only ever sees that partition:
 | Disk | What happens | Console (driver, then `tfs-server`) |
 | --- | --- | --- |
 | GPT with a Toren TFS partition, table intact | That partition is served | `GPT with N partition(s); serving partition K (Toren TFS, ...)` |
+| The same, but the table was made for a smaller disk (an image copied to a larger card) | Served; the space after the table's end is not used | `the partition table was made for a smaller disk` |
 | The same, but primary or backup GPT damaged, the two differ, or no protective MBR | Served read-only until the table is repaired | `WARNING the partition table is not intact (...)` |
 | GPT without a Toren partition | Not served; files in RAM | `none of them Toren's: not serving the disk` |
 | MBR without GPT | Listed by `lsblk`, not served to `tfs-server`; readable by `foreign` | `MBR partition table without GPT ...` |
@@ -369,7 +390,7 @@ not. Toren needs the layer to share a disk with an EFI system partition or
 with other operating systems:
 
 ```
-block driver (virtio-blk, AHCI, NVMe): DMA grant, sectors only (user/disk-serve.rs)
+block driver (virtio-blk, AHCI, NVMe, SD): DMA grant, sectors only (user/disk-serve.rs)
   ^ disk: raw disk protocol 6 (user/disk-protocol.rs), one client
 part-server: user/gpt.rs + user/block-serve.rs, no DMA grant
   ^ block: the Toren partition (tfs-server, or the installer in the install boot)
@@ -442,13 +463,13 @@ part-server: user/gpt.rs + user/block-serve.rs, no DMA grant
   the sector, at most 1 MiB of entries, at most 128 used entries, used
   entries inside the usable range and not overlapping). A table is
   writable only when the protective MBR and both GPTs are valid and agree;
-  anything less (one damaged copy, copies that differ, no protective MBR,
-  a backup not at the end of the disk) serves the Toren partition
-  read-only until the user repairs it (the installer, later). A backup
-  not at the end alone (an image copied to a bigger disk, such as the
-  hardware test stick) is judged against the disk size it was made for,
-  and FAT/exFAT partitions on it stay writable: those writes stay inside
-  the primary's usable range, never in the table. Nothing
+  anything less (one damaged copy, copies that differ, no protective MBR)
+  serves the Toren partition read-only until the user repairs it (the
+  installer, later). A backup not at the end alone (an image copied to a
+  bigger disk, such as the hardware test stick or the Raspberry Pi's
+  card) is judged against the disk size it was made for, and its
+  partitions stay writable: those writes stay inside the primary's usable
+  range, never in the table. Nothing
   valid at all fails closed: nothing is served to `tfs-server`. A plain
   MBR disk (primary partitions and the logical ones of its first extended
   partition) is listed, and its partitions are readable only through the

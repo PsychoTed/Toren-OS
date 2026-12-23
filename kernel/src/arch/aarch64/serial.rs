@@ -17,6 +17,9 @@ const RX_INTERRUPTS: u32 = 1 << 4 | 1 << 6;
 static BASE: AtomicU64 = AtomicU64::new(0);
 static QUEUE: Ring = Ring::new();
 static IRQ_MODE: AtomicBool = AtomicBool::new(false);
+/// The port never made room. A port the firmware left switched off does that, and waiting in
+/// full for each byte would make the boot look dead on the screen.
+static STUCK: AtomicBool = AtomicBool::new(false);
 
 /// # Safety
 /// `base` is 0 or the virtual address of a PL011's registers, mapped as device
@@ -33,10 +36,15 @@ pub fn write(byte: u8) {
     let Some(base) = base() else { return };
     // SAFETY: see `set_base`.
     unsafe {
-        let mut spins = 0u32;
-        while super::read32(base + FR) & FR_TXFF != 0 && spins < 1_000_000 {
-            spins += 1;
+        let mut spins = if STUCK.load(Ordering::Relaxed) { 0 } else { 1_000_000u32 };
+        while super::read32(base + FR) & FR_TXFF != 0 {
+            if spins == 0 {
+                STUCK.store(true, Ordering::Relaxed);
+                return;
+            }
+            spins -= 1;
         }
+        STUCK.store(false, Ordering::Relaxed);
         super::write32(base + DR, u32::from(byte));
     }
 }

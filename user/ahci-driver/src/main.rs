@@ -41,7 +41,8 @@ mod target {
     use crate::layout::{self as l, Attached, DATA, DATA_BYTES, DMA_PAGES, Identity, PAGE};
     use crate::serve::Disk as _;
     use core::fmt::{self, Write};
-    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering, fence};
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use libtoren::dma::fence;
     use libtoren::startup::Startup;
     use libtoren::{
         Deadline, Endpoint, Handle, Notification, clock_get, debug_write, hwlog, yield_now,

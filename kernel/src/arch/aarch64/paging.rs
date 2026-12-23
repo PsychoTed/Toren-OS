@@ -344,6 +344,11 @@ fn remove(virt: u64) -> Option<u64> {
     (old & VALID != 0).then_some(old & ADDR)
 }
 
+/// Are the kernel's own tables in use, and not the boot loader's?
+pub fn own_tables() -> bool {
+    ROOT.load(Ordering::Relaxed) != 0
+}
+
 /// Look up an address in the kernel half, without a lock: its tables are never freed.
 pub fn translate(virt: u64) -> Option<(u64, u64)> {
     match ROOT.load(Ordering::Relaxed) {

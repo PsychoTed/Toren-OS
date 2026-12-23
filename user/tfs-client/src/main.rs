@@ -230,10 +230,18 @@ mod target {
         }
     }
 
+    #[inline(never)] // its buffer must not be in the frame of `powerbox_check`: the stack is 16 KiB
+    fn refuses_paths(badged: Endpoint) -> bool {
+        let mut buf = [0; MAX_MESSAGE];
+        let answer = call(badged, &mut buf, LIST, &[&0u32.to_le_bytes(), b"/"]);
+        matches!(answer, Err(Fail::Code(protocol::ERR_MALFORMED)))
+    }
+
     /// `powerbox-check <folder>`: only with the powerbox's capability (the kernel's test case
     /// `tfs` gives it). Grants the folder as the powerbox would, then works only through the
     /// badged capabilities (`toren-fs`, ADR-0037): create, save, open, read, the refusals, and
     /// revocation. Prints one line per step and `powerbox-check pass` at the end.
+    #[inline(never)] // its buffer must not be in the frame of `run`: the stack is 16 KiB
     fn powerbox_check(ep: Endpoint, folder: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
         use toren_fs::{Access, FileError, Grantor, Kind};
         const APP: u64 = 42;
@@ -280,17 +288,7 @@ mod target {
             dir.handle.open(b"../readme.txt", Access::Read).err() == Some(FileError::InvalidName),
         );
         // A badged capability reaches no path op.
-        let mut buf = [0; MAX_MESSAGE];
-        let path_op = call(
-            Endpoint(file.handle()),
-            &mut buf,
-            LIST,
-            &[&0u32.to_le_bytes(), b"/"],
-        );
-        pass &= step(
-            "no-paths",
-            matches!(path_op, Err(Fail::Code(protocol::ERR_MALFORMED))),
-        );
+        pass &= step("no-paths", refuses_paths(Endpoint(file.handle())));
         let mut names = 0;
         let listed = dir
             .handle
@@ -414,6 +412,7 @@ mod target {
 
     /// `lsblk`: the disk behind the file service and its partitions.
     /// `short` (`hwinfo`): the disk line with a partition count, no table.
+    #[inline(never)] // its buffer must not be in the frame of `run`: the stack is 16 KiB
     fn lsblk(ep: Endpoint, out: &mut Out<'_>, short: bool) -> Result<(), Fail> {
         use crate::blockproto::*;
         let mut buf = [0; MAX_MESSAGE];
@@ -558,6 +557,11 @@ mod target {
                     let _ = writeln!(out, "  warning: {text}");
                 }
             }
+        } else if warning == crate::gpt::BACKUP_MOVED {
+            let _ = writeln!(
+                out,
+                "  the partition table was made for a smaller disk; the space after it is not used"
+            );
         } else if warning != 0 {
             let _ = write!(out, "  warning:");
             for (bit, text) in [
@@ -632,17 +636,20 @@ mod target {
         }
     }
 
+    #[inline(never)] // its buffer must not be in the frame of `run`: the stack is 16 KiB
     fn simple(ep: Endpoint, op: u32, path: &[u8]) -> Result<(), Fail> {
         let mut buf = [0; MAX_MESSAGE];
         call(ep, &mut buf, op, &[path]).map(drop)
     }
 
+    #[inline(never)] // its buffer must not be in the frame of `run`: the stack is 16 KiB
     fn rename(ep: Endpoint, from: &[u8], to: &[u8]) -> Result<(), Fail> {
         let mut buf = [0; MAX_MESSAGE];
         let from_len = u16::try_from(from.len()).map_err(|_| Fail::PathTooLong)?;
         call(ep, &mut buf, RENAME, &[&from_len.to_le_bytes(), from, to]).map(drop)
     }
 
+    #[inline(never)] // its buffer must not be in the frame of `run`: the stack is 16 KiB
     fn write(ep: Endpoint, path: &[u8], text: &[u8]) -> Result<(), Fail> {
         let mut buf = [0; MAX_MESSAGE];
         let path_len = u16::try_from(path.len()).map_err(|_| Fail::PathTooLong)?;
@@ -665,6 +672,7 @@ mod target {
         Ok(())
     }
 
+    #[inline(never)] // its buffer must not be in the frame of `run`: the stack is 16 KiB
     fn cat(ep: Endpoint, path: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
         let mut buf = [0; MAX_MESSAGE];
         let mut offset = 0u64;
@@ -714,6 +722,7 @@ mod target {
         }
     }
 
+    #[inline(never)] // its buffer must not be in the frame of `run`: the stack is 16 KiB
     fn list(ep: Endpoint, path: &[u8], json: bool, out: &mut Out<'_>) -> Result<(), Fail> {
         let mut buf = [0; MAX_MESSAGE];
         let (mut seen, mut files, mut dirs, mut bytes) = (0u32, 0u32, 0u32, 0u64);

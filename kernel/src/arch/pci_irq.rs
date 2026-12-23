@@ -135,6 +135,10 @@ pub(super) fn reserve(
         return Err(CapError::Busy);
     }
     notification.holder_added(rights::SEND);
+    #[cfg(target_arch = "aarch64")]
+    if let Some(irq) = super::pci::fixed_irq(config) {
+        msi::add_line(index, irq);
+    }
     // Keep the reservation even if enabling fails with uncertain readback.
     route.binding = Some(Binding {
         control, owner, notification, bits, active: false,

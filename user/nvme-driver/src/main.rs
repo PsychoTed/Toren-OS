@@ -42,7 +42,8 @@ mod target {
         self as l, Capabilities, Command, Controller, DATA, DATA_BYTES, DMA_PAGES, Namespace, PAGE,
     };
     use core::fmt::{self, Write};
-    use core::sync::atomic::{AtomicBool, Ordering, fence};
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use libtoren::dma::fence;
     use libtoren::startup::Startup;
     use libtoren::{
         Deadline, Endpoint, Handle, Notification, clock_get, debug_write, hwlog, yield_now,

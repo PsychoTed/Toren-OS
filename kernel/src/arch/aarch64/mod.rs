@@ -16,6 +16,9 @@ pub(super) mod msi;
 pub mod paging;
 mod platform;
 mod psci;
+mod rng;
+pub(super) mod rp1;
+mod sd;
 mod serial;
 pub mod smp;
 mod timer;
@@ -103,6 +106,10 @@ pub fn init_late(_acpi: &crate::acpi::Info, trace: bool, _skip_ps2: bool) {
         if !usable {
             crate::println!("Interrupts: the GICv2m frame at {frame:#x} is not usable, so PCI drivers get no interrupts");
         }
+    }
+    if let Some(at) = p.rng {
+        // SAFETY: as above.
+        unsafe { rng::init(map(at, rng::SIZE)) };
     }
     smp::init_interrupts();
     start_timer();
@@ -210,6 +217,35 @@ pub fn halt() -> ! {
     }
 }
 
+/// Write `len` bytes of the picture from the CPU's cache to memory, where the display controller
+/// reads them. Only the boot loader's tables may map the picture as ordinary cached memory (U-Boot
+/// does on the Raspberry Pi, and Limine keeps it): without this, what the kernel draws before
+/// `paging::init`, its first failures above all, never shows.
+pub fn show_pixels(from: *const u8, len: usize) {
+    if paging::own_tables() || len == 0 {
+        return;
+    }
+    clean_cache(from as usize, len);
+}
+
+/// Write the range back to memory and drop it from the caches.
+fn clean_cache(from: usize, len: usize) {
+    let ctr: u64;
+    // SAFETY: reads an identification register.
+    unsafe { asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags)) };
+    let line = 4usize << (ctr >> 16 & 0xf);
+    let end = from + len;
+    let mut at = from & !(line - 1);
+    // SAFETY: cache maintenance on memory that is mapped changes no data.
+    unsafe {
+        while at < end {
+            asm!("dc civac, {}", in(reg) at, options(nostack, preserves_flags));
+            at += line;
+        }
+        asm!("dsb sy", options(nostack, preserves_flags));
+    }
+}
+
 /// End QEMU with `code` through semihosting (test mode only; `-semihosting`).
 pub fn exit_emulator(code: u8) {
     const SYS_EXIT: u64 = 0x18;
@@ -225,16 +261,45 @@ pub(super) fn pci_host() -> super::pci::Mcfg {
     platform::get().pci.unwrap_or(super::pci::Mcfg::EMPTY)
 }
 
-/// Why `pci_host` is empty.
-pub(super) fn no_pci_host() -> &'static str {
-    "the device tree has no usable generic PCIe host"
+/// What to do without a PCI host. An error says why there is no controller.
+pub(super) fn no_pci_host() -> Result<(), &'static str> {
+    let card = sd::init().is_some();
+    if card {
+        msi::poll_instead();
+    }
+    match rp1::init() {
+        Err(why) if card => {
+            crate::skipped::note("USB controllers of the Raspberry Pi", 1, 0, why);
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+/// What a device adds to the address of memory it is given.
+pub(super) fn dma_offset(device: super::pci_dma::Address) -> u64 {
+    super::pci::fixed_dma_offset(device)
+}
+
+/// How drivers map the memory they share with a device.
+pub fn dma_cache() -> crate::mm::CacheMode {
+    if super::pci::has_fixed() { crate::mm::CacheMode::WriteCombining } else { crate::mm::CacheMode::WriteBack }
+}
+
+/// Take new, zeroed DMA memory out of the caches, if devices do not see those. No one writes it
+/// through the kernel's own cached mapping until the device has been reset.
+pub(super) fn dma_ready(phys: u64, len: u64) {
+    if super::pci::has_fixed() {
+        clean_cache(crate::mm::phys_to_virt(phys) as usize, len as usize);
+    }
 }
 
 /// Does the range hold registers of the interrupt controller or the serial port?
 pub(super) fn platform_registers(base: u64, end: u64) -> bool {
     let p = platform::get();
     let gic = p.gic.map(|(d, c)| [(d, gic::DISTRIBUTOR_SIZE), (c, gic::CPU_INTERFACE_SIZE)]);
-    let others = [p.msi.map(|m| (m, msi::FRAME_SIZE)), p.uart.map(|u| (u.base, crate::mm::PAGE_SIZE))];
+    let others = [p.msi.map(|m| (m, msi::FRAME_SIZE)), p.uart.map(|u| (u.base, crate::mm::PAGE_SIZE)),
+        p.pi_pcie.map(|at| (at, rp1::HOST_SIZE)), p.rng.map(|at| (at & !(crate::mm::PAGE_SIZE - 1), rng::SIZE))];
     gic.into_iter().flatten().chain(others.into_iter().flatten()).any(|(at, size)| at < end && base < at + size)
 }
 
@@ -308,10 +373,10 @@ pub fn random_u64() -> u64 {
     z ^ z >> 31
 }
 
-/// No hardware seed source yet: the Cortex-A76 has no RNDR, and the Pi 5's own
-/// random number generator needs a driver.
-pub fn hw_seed(_out: &mut [u64]) -> usize {
-    0
+/// The Cortex-A76 has no RNDR. The Pi 5's chip has a generator of its own, QEMU `virt` none. A
+/// whole seed is worth a wait for the generator to warm up; one more word is not.
+pub fn hw_seed(out: &mut [u64]) -> usize {
+    rng::fill(out, if out.len() > 1 { 500_000_000 } else { 200_000 })
 }
 
 /// The virtual counter, for timing jitter in `crate::entropy`.
@@ -390,7 +455,7 @@ pub fn security() -> Security {
         umip: Protection::Unsupported,
         meltdown: has_meltdown(),
         isolation: false,
-        hw_random: false,
+        hw_random: rng::present(),
         mem_encryption: None,
     }
 }

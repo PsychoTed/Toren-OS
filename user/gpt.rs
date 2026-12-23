@@ -342,16 +342,13 @@ impl Table {
 
     /// Whether a partition on this table may be written: both headers and the protective MBR
     /// are valid and agree. Anything less is served read-only.
+    ///
+    /// A table made for a smaller disk ([`BACKUP_MOVED`] alone, e.g. the hardware test image on
+    /// a bigger USB stick, or the Raspberry Pi's on a bigger memory card) is fine too. Such
+    /// writes stay inside the partition, which lies inside the primary's usable range, so the
+    /// table itself is never touched; Linux and Windows treat this case the same (a warning,
+    /// the partitions usable).
     pub fn writable(&self) -> bool {
-        self.kind == Kind::Gpt && self.status == 0
-    }
-
-    /// Whether a FAT or exFAT partition on this table may be written: as [`Table::writable`],
-    /// but a table made for a smaller disk ([`BACKUP_MOVED`] alone, e.g. the hardware test
-    /// image written to a bigger USB stick) is fine too. Such writes stay inside the partition,
-    /// which lies inside the primary's usable range, so the table itself is never touched;
-    /// Linux and Windows treat this case the same (a warning, the partitions usable).
-    pub fn fat_writable(&self) -> bool {
         self.kind == Kind::Gpt && self.status & !BACKUP_MOVED == 0
     }
 }
@@ -1443,17 +1440,16 @@ mod tests {
     }
 
     #[test]
-    fn a_table_made_for_a_smaller_disk_allows_fat_writes_only() {
+    fn a_table_made_for_a_smaller_disk_allows_writes() {
         // The hardware test image copied whole to a bigger USB stick: the backup header sits
-        // at the image's end, not the stick's. Read-only for Toren's partition, but FAT
-        // partitions may be written (they stay inside the primary's usable range).
+        // at the image's end, not the stick's. Its partitions may be written: they stay
+        // inside the primary's usable range.
         for size in [512, 4096] {
             let mut img = fresh(size, 64 * MIB);
             img.data.resize((128 * MIB) as usize, 0);
             let t = read(&mut img).unwrap();
             assert_eq!(t.status, BACKUP_MOVED, "sector {size}");
-            assert!(!t.writable());
-            assert!(t.fat_writable());
+            assert!(t.writable());
             assert_eq!(t.used, 1);
         }
         // A grown table whose usable range reaches the old backup array stays read-only.
@@ -1467,7 +1463,7 @@ mod tests {
         img.data.resize((128 * MIB) as usize, 0);
         let t = read(&mut img).unwrap();
         assert_ne!(t.status & NONSTANDARD, 0);
-        assert!(!t.fat_writable());
+        assert!(!t.writable());
     }
 
     #[test]
