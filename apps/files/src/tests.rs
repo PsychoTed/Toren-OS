@@ -836,6 +836,11 @@ fn times_and_free_names() {
     assert_eq!(format::time(0), "");
     assert_eq!(format::time(951_782_400_000_000_000), "2000-02-29 00:00");
     assert_eq!(format::time(1_735_689_599_000_000_000), "2024-12-31 23:59");
+    // Two of the same clock time, in winter and in summer.
+    let stockholm = toren_time::Zone::from_name("Europe/Stockholm").unwrap();
+    let time = |ns| format::time_in(stockholm, ns);
+    assert_eq!(time(1_798_068_600_000_000_000), "2026-12-24 00:30");
+    assert_eq!(time(1_782_945_000_000_000_000), "2026-07-02 00:30");
     let taken = |names: &[&str]| -> Vec<HomeEntry> {
         let entry = |name: &&str| HomeEntry {
             name: name.as_bytes().to_vec(),

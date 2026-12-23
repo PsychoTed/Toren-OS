@@ -34,8 +34,8 @@
 //! (`copy_from_user`, `copy_to_user`). SMAP är på hela tiden; kärnan sätter
 //! aldrig AC (`stac`).
 
-use super::frame::{self, PhysicalBlock};
-use super::memobj::{MemObject, PageSet, Part};
+use super::frame::{self, Account, PhysicalBlock};
+use super::memobj::{CreateError, MemObject, PageSet, Part};
 use super::tryarc::TryArc;
 use super::{MapError, MapFlags, PAGE_SIZE};
 use crate::arch::paging::{Access, Removed, Share, USER_END, UserPage, UserTables};
@@ -99,6 +99,8 @@ pub struct AddressSpace {
     tables: Mutex<UserTables>,
     /// Rotens fysiska adress (ändras aldrig), för CR3 utan lås.
     root: u64,
+    /// Whom its memory is for: its pages, their tables and the memory objects that its process creates.
+    account: Account,
     /// Kärnor som har rymden laddad (bit = kärnindex).
     active: AtomicU64,
     /// Sidor som rymden äger. Ökas under låset (`map`, `map_new`) och
@@ -147,12 +149,19 @@ fn shootdown_in_batches(virt: u64, pages: u64) {
 }
 
 impl AddressSpace {
+    /// The space of an ordinary program.
     pub fn new() -> Result<Arc<AddressSpace>, MapError> {
-        let tables = UserTables::new()?;
+        AddressSpace::new_for(Account::Apps)
+    }
+
+    /// A space whose memory is for `account`, which is not the kernel's.
+    pub fn new_for(account: Account) -> Result<Arc<AddressSpace>, MapError> {
+        let tables = UserTables::new(account)?;
         let root = tables.root();
         Ok(Arc::new(AddressSpace {
             tables: Mutex::new(tables),
             root,
+            account,
             active: AtomicU64::new(0),
             pages: AtomicU64::new(0),
             object_pages: Arc::new(AtomicU64::new(0)),
@@ -198,7 +207,7 @@ impl AddressSpace {
             return Err(MapNewError::NoMemory);
         }
         for _ in 0..pages {
-            match frame::alloc() {
+            match frame::alloc_for(self.account) {
                 Some(page) => frames.push(page),
                 None => {
                     frames.into_iter().for_each(frame::free_block);
@@ -346,7 +355,7 @@ impl AddressSpace {
     /// Other threads can go on meanwhile. For each page there is one moment when it is shared, and what
     /// they write after that is not in the copy.
     pub fn copy(&self, limit: u64) -> Result<Arc<AddressSpace>, MapNewError> {
-        let new = AddressSpace::new().map_err(MapNewError::Map)?;
+        let new = AddressSpace::new_for(self.account).map_err(MapNewError::Map)?;
         let mut next = USER_MIN;
         while next < USER_END {
             // Always in this order. Nobody else has the new space.
@@ -688,7 +697,25 @@ impl AddressSpace {
         (used, &self.object_pages)
     }
 
+    /// A new memory object of `pages` pages, which its process pays for, with at most `limit` pages in all.
+    pub fn create_object(&self, pages: u64, limit: u64) -> Result<TryArc<MemObject>, CreateError> {
+        let (used, charge) = self.object_charge();
+        MemObject::create(self.account, pages, charge, used, limit)
+    }
+
+    pub fn account(&self) -> Account {
+        self.account
+    }
+
+    /// Everything that its process pays for: its pages, touched or not, their tables, and the memory
+    /// objects that it created and that still exist.
+    pub fn charged_pages(&self) -> u64 {
+        let (used, objects) = self.object_charge();
+        used.saturating_add(objects.load(Ordering::Acquire))
+    }
+
     /// Page-table pages this space owns, the root included (DOS-038).
+    #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
     pub fn table_pages(&self) -> u64 {
         self.tables.lock().table_pages()
     }
@@ -778,6 +805,7 @@ impl AddressSpace {
     }
 
     /// Antal sidor som är mappade.
+    #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
     pub fn pages(&self) -> u64 {
         self.pages.load(Ordering::Relaxed)
     }

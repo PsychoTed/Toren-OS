@@ -265,10 +265,16 @@ make_iso() {
     [ "$value" = driver_vm_usb ] && cmdline+=" hwlog"
     printf 'timeout: 0\n\n/Toren OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    cmdline: %s\n' \
         "$cmdline" > "$dir/boot/limine/limine.conf"
+    # The install boot gets exactly the programs of the real boot entry, so a disk driver
+    # missing there fails its install case (DOS-263).
+    if [[ "$cmdline" = *" install" ]]; then
+        entry_modules '/Install Toren OS' "$root/boot/limine/limine.conf" >> "$dir/boot/limine/limine.conf"
+    fi
     # Kernel selftests measure resource ownership without desktop services.
     # The settings integration tests boot the normal GUI configuration.
     local m
     for m in "$dir"/boot/user/*; do
+        [[ "$cmdline" = *" install" ]] && break
         if [[ "$kernel" = selftest && "${m##*/}" = @(settings-server|net-service) ]]; then
             continue
         fi
@@ -279,6 +285,11 @@ make_iso() {
         -hfsplus -apm-block-size 2048 \
         --efi-boot boot/limine/limine-uefi-cd.bin -efi-boot-part --efi-boot-image \
         --protective-msdos-label "$dir" -o "$dir.iso" >/dev/null 2>&1
+}
+
+# The module lines of boot entry $1 in the limine.conf $2.
+entry_modules() {
+    awk -v title="$1" '/^\//{ on = ($0 == title) } on && /^    module_path: /' "$2"
 }
 
 # tfs-recovery on an installed disk (see the install cases). Output in

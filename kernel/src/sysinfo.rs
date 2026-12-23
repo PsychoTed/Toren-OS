@@ -269,6 +269,7 @@ pub fn sys_call(args: [u64; 6]) -> (u64, u64) {
 }
 
 fn memory(out: &mut Out) {
+    use crate::mm::PAGE_SIZE;
     let st = crate::mm::stats();
     let reclaimed = u64::from(crate::limine::reclaimed());
     out.push(
@@ -284,7 +285,12 @@ fn memory(out: &mut Out) {
             // to user space (DOS-198). Kept as 0 so the record layout stays.
             .u64(0)
             .u64(reclaimed)
-            .u64(st.phys_promised),
+            .u64(st.phys_promised)
+            .u64(st.charged.kernel.saturating_mul(PAGE_SIZE))
+            .u64(st.charged.trusted.saturating_mul(PAGE_SIZE))
+            .u64(st.charged.trusted_peak.saturating_mul(PAGE_SIZE))
+            .u64(st.charged.apps.saturating_mul(PAGE_SIZE))
+            .u64(crate::mm::reserve().saturating_mul(PAGE_SIZE)),
     );
     for c in crate::mm::heap::slab_stats() {
         out.push(Rec::new(2).u64(c.size as u64).u64(c.slabs).u64(c.in_use).u64(c.capacity));
@@ -371,7 +377,7 @@ fn processes(out: &mut Out) {
     let orphans = crate::arch::pci_dma::orphan_pages();
     out.push(Rec::new(1).u64(crate::sched::switches()).u64(orphans));
     for p in crate::sched::processes() {
-        let pages = p.space().pages().saturating_add(p.space().table_pages());
+        let pages = p.space().charged_pages();
         let personality = match p.personality() {
             crate::process::Personality::Native => 0,
             crate::process::Personality::Linux => 1,

@@ -562,7 +562,7 @@ code below is stable (`user/libtoren/src/sysinfo.rs` reads them). Offsets are in
 
 | Kind | Tag | Payload |
 |-|-|-|
-| 1 memory | 1 | 0 RAM managed, 8 free (without what is promised), 16 reclaimed from the bootloader, 24 heap size, 32 heap used (bytes), 40 page tables, 48 2 MiB pages, 56 always 0 (was the HHDM offset; the kernel gives no randomized address to user space, DOS-198), 64 1 if bootloader memory was reclaimed, 72 promised to programs that have not touched it yet (`mem_map` on demand, ABI 0.53) (all u64) |
+| 1 memory | 1 | 0 RAM managed, 8 free (without what is promised), 16 reclaimed from the bootloader, 24 heap size, 32 heap used (bytes), 40 page tables, 48 2 MiB pages, 56 always 0 (was the HHDM offset; the kernel gives no randomized address to user space, DOS-198), 64 1 if bootloader memory was reclaimed, 72 promised to programs that have not touched it yet (`mem_map` on demand, ABI 0.53), and since ABI 0.65 in bytes, with what is promised: 80 the kernel's own, 88 what the system's programs have, 96 the most they have had, 104 what the other programs have, 112 the reserve for the kernel and the system's programs (all u64) |
 | | 2 | slab class: 0 object size, 8 slabs, 16 objects in use, 24 capacity |
 | | 3 | free buddy blocks: 0 order u32 (block = 4 KiB << order), 8 count u64 |
 | | 4 | memory-map region: 0 base, 8 length, 16 Limine type (0 usable, 1 reserved, 2 ACPI reclaimable, 3 ACPI NVS, 4 bad, 5 bootloader reclaimable, 6 kernel and modules, 7 framebuffer) |
@@ -571,7 +571,7 @@ code below is stable (`user/libtoren/src/sysinfo.rs` reads them). Offsets are in
 | 3 irq | 1 | counter name: 0 index u32, 8 name [16] |
 | | 2 | per CPU: 0 index u32, 4 count n u32, 8 n × u64 counters in index order |
 | 4 processes | 1 | 0 thread switches, 8 orphaned DMA pages |
-| | 2 | process: 0 pid, 8 memory KiB (u64), 16 threads u32, 20 personality u32 (0 native, 1 Linux), 24 name [32] |
+| | 2 | process: 0 pid, 8 memory KiB (u64; since ABI 0.65 with its memory objects, all that counts against its quota), 16 threads u32, 20 personality u32 (0 native, 1 Linux), 24 name [32] |
 | | 3 | thread: 0 id, 8 pid (0 = kernel), 16 CPU time ms, 24 stack KiB (u64), 32 CPU u32, 40 name [32], 72 state [16] (`running`, `ready`, `sleeping`, `blocked`, `dead`) |
 | 5 caps | 1 | process: 0 pid u64, 8 budget used u32, 12 budget u32, 16 1 if its list could not be made (no memory) u32, 24 name [32]; its capabilities follow |
 | | 2 | capability: 0 handle u32, 4 kind u32 (0 = revoked), 8 rights, 12 flags, 16 depth (u32), 24 object id, 32 origin pid (u64, 0 = kernel) |
