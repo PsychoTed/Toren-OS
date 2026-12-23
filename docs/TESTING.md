@@ -995,6 +995,14 @@ question, and forgotten. The password may not be readable on the disk, nor the f
 None of the passwords may be in the log. It needs a guest that is built first ([tools/driver-vm](../tools/driver-vm/README.md)), so
 CI runs it only when that directory changes.
 
+### Windows of Linux programs (`linux/wayland`)
+
+`cd linux/wayland && cargo test`, in the same CI workflow. `tests/programs.rs` runs `weston-simple-shm` and `weston-flower` (MIT,
+only run, from the package `weston`) against the library over a real socket, and checks their windows, pictures and how they end
+when the user closes them. `PICTURES=<folder> cargo test` saves what they drew. The unit tests cover the protocol's errors and
+limits, and a property test sends random requests in random pieces: nothing may panic, every picture must be inside the program's
+memory, and no window may be left when the connection ends.
+
 ## Unsafe audit (K5)
 
 Target state; not built yet. `docs/UNSAFE.md` does not exist, and in the kernel only a few modules carry

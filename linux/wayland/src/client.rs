@@ -1,0 +1,846 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use crate::surface::{
+    Area, Buffer, Limits, MAX_SIDE, Next, Pool, Shell, State, Surface, add, clip,
+};
+use crate::wire::{Arguments, Malformed, event, request};
+use crate::{Host, Rect, Screen, States, Window, Wish};
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::cell::RefCell;
+
+/// Numbers from here on are for objects that the server makes.
+const SERVERS: u32 = 0xff00_0000;
+const MAX_OBJECTS: usize = 4096;
+/// Open files that no request has taken yet.
+const MAX_FILES: usize = 64;
+/// Events that the program does not fetch.
+const MAX_OUTPUT: usize = 1 << 20;
+/// Sizes that the program was told and never answered.
+const MAX_TOLD: usize = 64;
+
+const DISPLAY: u32 = 1;
+
+/// What the program can bind: the interface, and the newest version of it that is known here. The names of the
+/// globals are the places in this table, from 1.
+const GLOBALS: [(&str, u32, Kind); 5] = [
+    ("wl_compositor", 4, Kind::Compositor),
+    ("wl_shm", 1, Kind::Shm),
+    ("wl_output", 3, Kind::Output),
+    ("xdg_wm_base", 5, Kind::Shell(0)),
+    ("zxdg_decoration_manager_v1", 1, Kind::Decorations),
+];
+
+/// `wl_shm.format`: blue in the lowest byte.
+const ARGB: u32 = 0;
+const XRGB: u32 = 1;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Kind {
+    Display,
+    Registry,
+    Callback,
+    Compositor,
+    Region,
+    Shm,
+    Pool,
+    Buffer,
+    Surface,
+    Output,
+    /// `xdg_wm_base`, with its version.
+    Shell(u32),
+    Positioner,
+    // All these with the number of their surface.
+    ShellSurface(u32, u32),
+    Toplevel(u32),
+    Popup,
+    Decorations,
+    Decoration(u32),
+}
+
+/// The program broke the protocol, or takes too much. It has been told, and its windows are closed. Send the rest
+/// of the output and end the connection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Ended {
+    /// For the log.
+    pub reason: &'static str,
+}
+
+struct Fault {
+    object: u32,
+    code: u32,
+    reason: &'static str,
+}
+
+fn fault<T>(object: u32, code: u32, reason: &'static str) -> Result<T, Fault> {
+    Err(Fault {
+        object,
+        code,
+        reason,
+    })
+}
+
+// Codes of `wl_display.error`.
+const NO_OBJECT: u32 = 0;
+const NO_METHOD: u32 = 1;
+const NO_MEMORY: u32 = 2;
+const IMPLEMENTATION: u32 = 3;
+
+impl From<Malformed> for Fault {
+    fn from(_: Malformed) -> Fault {
+        Fault {
+            object: DISPLAY,
+            code: NO_METHOD,
+            reason: "a message that cannot be read",
+        }
+    }
+}
+
+type Done = Result<(), Fault>;
+
+/// One connection of a program.
+pub struct Client<H: Host> {
+    screen: Screen,
+    input: Vec<u8>,
+    files: VecDeque<H::File>,
+    output: Vec<u8>,
+    objects: BTreeMap<u32, Kind>,
+    pools: BTreeMap<u32, Rc<RefCell<Pool<H::Memory>>>>,
+    buffers: BTreeMap<u32, Rc<Buffer<H::Memory>>>,
+    surfaces: BTreeMap<u32, Surface<H::Memory>>,
+    serial: u32,
+    ended: Option<Ended>,
+}
+
+impl<H: Host> Client<H> {
+    pub fn new(screen: Screen) -> Client<H> {
+        Client {
+            screen,
+            input: Vec::new(),
+            files: VecDeque::new(),
+            output: Vec::new(),
+            objects: [(DISPLAY, Kind::Display)].into(),
+            pools: BTreeMap::new(),
+            buffers: BTreeMap::new(),
+            surfaces: BTreeMap::new(),
+            serial: 0,
+            ended: None,
+        }
+    }
+
+    /// What the program sent, in pieces of any size, with the open files that came with it.
+    pub fn receive(
+        &mut self,
+        host: &mut H,
+        data: &[u8],
+        files: impl IntoIterator<Item = H::File>,
+    ) -> Result<(), Ended> {
+        if let Some(ended) = self.ended {
+            return Err(ended);
+        }
+        self.files.extend(files);
+        self.input.extend_from_slice(data);
+        let input = core::mem::take(&mut self.input);
+        let mut rest = &input[..];
+        if let Err(fault) = self.answer_all(host, &mut rest) {
+            return Err(self.fail(host, &fault));
+        }
+        self.input = rest.into();
+        Ok(())
+    }
+
+    fn answer_all(&mut self, host: &mut H, data: &mut &[u8]) -> Done {
+        while let Some(request) = request(data)? {
+            let object = request.object;
+            let Some(kind) = self.objects.get(&object).copied() else {
+                return fault(
+                    DISPLAY,
+                    NO_OBJECT,
+                    "a request for an object that is not there",
+                );
+            };
+            self.answer(host, object, kind, request.opcode, request.arguments)?;
+            if self.output.len() > MAX_OUTPUT {
+                return fault(DISPLAY, NO_MEMORY, "the program does not read its events");
+            }
+        }
+        if self.files.len() > MAX_FILES {
+            return fault(DISPLAY, NO_MEMORY, "too many open files");
+        }
+        Ok(())
+    }
+
+    fn fail(&mut self, host: &mut H, fault: &Fault) -> Ended {
+        event(&mut self.output, DISPLAY, 0, |e| {
+            e.uint(fault.object);
+            e.uint(fault.code);
+            e.string(fault.reason);
+        });
+        let ended = Ended {
+            reason: fault.reason,
+        };
+        self.end(host);
+        self.ended = Some(ended);
+        ended
+    }
+
+    /// The connection is over: close the windows, and give back the memory.
+    pub fn end(&mut self, host: &mut H) {
+        for (window, surface) in core::mem::take(&mut self.surfaces) {
+            if surface.shell.is_some_and(|shell| shell.state != State::New) {
+                host.close(window);
+            }
+        }
+        self.buffers.clear();
+        self.pools.clear();
+        self.files.clear();
+        self.input.clear();
+        self.ended = Some(Ended { reason: "it ended" });
+    }
+
+    /// What to send to the program.
+    pub fn output(&self) -> &[u8] {
+        &self.output
+    }
+
+    /// The first `len` bytes of the output were sent.
+    pub fn sent(&mut self, len: usize) {
+        self.output.drain(..len.min(self.output.len()));
+    }
+
+    fn next_serial(&mut self) -> u32 {
+        self.serial = self.serial.wrapping_add(1);
+        self.serial
+    }
+
+    /// Tell the program how its window is to be: its size in the program's units, 0 to choose itself.
+    pub fn configure(&mut self, window: Window, width: u32, height: u32, states: States) {
+        let serial = self.next_serial();
+        let Some(surface) = self.surfaces.get_mut(&window) else {
+            return;
+        };
+        let (Some(shell), Some(xdg)) = (&mut surface.shell, surface.xdg) else {
+            return;
+        };
+        if shell.state == State::New {
+            return;
+        }
+        if shell.told.len() >= MAX_TOLD {
+            shell.told.pop_front();
+        }
+        shell.told.push_back(serial);
+        event(&mut self.output, shell.toplevel, 0, |e| {
+            e.uint(width);
+            e.uint(height);
+            // The bits have the protocol's numbers.
+            e.words((1..=4).filter(|state| states.0 & 1 << state != 0));
+        });
+        event(&mut self.output, xdg, 0, |e| e.uint(serial));
+    }
+
+    /// The user wants to close the window. The program may ask back, or do nothing.
+    pub fn ask_to_close(&mut self, window: Window) {
+        let surface = self.surfaces.get(&window);
+        if let Some(shell) = surface.and_then(|surface| surface.shell.as_ref()) {
+            event(&mut self.output, shell.toplevel, 1, |_| ());
+        }
+    }
+
+    /// The window's last picture was on the screen, at `milliseconds` of any clock: a good time to draw the next.
+    pub fn drawn(&mut self, window: Window, milliseconds: u32) {
+        let mut frames = Vec::new();
+        for (number, surface) in &mut self.surfaces {
+            // Nothing tells when others are seen.
+            if *number == window || surface.shell.is_none() {
+                frames.append(&mut surface.frames);
+            }
+        }
+        for frame in frames {
+            event(&mut self.output, frame, 0, |e| e.uint(milliseconds));
+            self.remove(frame);
+        }
+    }
+
+    /// The program can use the number again.
+    fn remove(&mut self, object: u32) {
+        if self.objects.remove(&object).is_some() {
+            event(&mut self.output, DISPLAY, 1, |e| e.uint(object));
+        }
+    }
+
+    fn add(&mut self, object: u32, kind: Kind) -> Done {
+        if object == 0 || object >= SERVERS || self.objects.contains_key(&object) {
+            return fault(
+                DISPLAY,
+                NO_OBJECT,
+                "a number for a new object that cannot be used",
+            );
+        }
+        if self.objects.len() >= MAX_OBJECTS {
+            return fault(DISPLAY, NO_MEMORY, "too many objects");
+        }
+        self.objects.insert(object, kind);
+        Ok(())
+    }
+
+    fn answer(
+        &mut self,
+        host: &mut H,
+        object: u32,
+        kind: Kind,
+        opcode: u16,
+        mut args: Arguments<'_>,
+    ) -> Done {
+        let args = &mut args;
+        match (kind, opcode) {
+            (Kind::Display, 0) => {
+                let callback = args.uint()?;
+                self.add(callback, Kind::Callback)?;
+                let serial = self.serial;
+                event(&mut self.output, callback, 0, |e| e.uint(serial));
+                self.remove(callback);
+            }
+            (Kind::Display, 1) => {
+                let registry = args.uint()?;
+                self.add(registry, Kind::Registry)?;
+                for (name, (interface, version, _)) in (1..).zip(GLOBALS) {
+                    event(&mut self.output, registry, 0, |e| {
+                        e.uint(name);
+                        e.string(interface);
+                        e.uint(version);
+                    });
+                }
+            }
+            (Kind::Registry, 0) => self.bind(object, args)?,
+            (Kind::Compositor, 0) => {
+                let surface = args.uint()?;
+                self.add(surface, Kind::Surface)?;
+                self.surfaces.insert(surface, Surface::default());
+            }
+            (Kind::Compositor, 1) => self.add(args.uint()?, Kind::Region)?,
+            // Nothing here asks what is in a region: where windows are transparent is seen in their pixels.
+            (Kind::Region, 1 | 2) => drop(args.ints::<4>()?),
+            (Kind::Shm, 0) => self.create_pool(host, object, args)?,
+            (Kind::Pool, 0) => self.create_buffer(object, args)?,
+            (Kind::Pool, 1) => {
+                // Its buffers keep the memory.
+                self.pools.remove(&object);
+                self.remove(object);
+            }
+            (Kind::Pool, 2) => self.resize_pool(host, object, args)?,
+            (Kind::Buffer, 0) => {
+                self.buffers.remove(&object);
+                self.remove(object);
+            }
+            (Kind::Surface, _) => self.answer_surface(host, object, opcode, args)?,
+            (Kind::Shell(_), 1) => self.add(args.uint()?, Kind::Positioner)?,
+            (Kind::Shell(version), 2) => self.shell_surface(object, version, args)?,
+            // The answer to a ping, and nobody pings.
+            (Kind::Shell(_), 3) => drop(args.uint()?),
+            (Kind::Positioner, 1 | 6 | 8) => drop(args.ints::<2>()?),
+            (Kind::Positioner, 2) => drop(args.ints::<4>()?),
+            (Kind::Positioner, 3 | 4 | 5 | 9) => drop(args.uint()?),
+            (Kind::Positioner, 7) => {}
+            (Kind::ShellSurface(surface, version), _) => {
+                self.answer_shell_surface(object, surface, version, opcode, args)?;
+            }
+            (Kind::Toplevel(surface), _) => {
+                self.answer_toplevel(host, object, surface, opcode, args)?;
+            }
+            // It is dismissed already, but the program may not know it.
+            (Kind::Popup, 1) => drop(args.ints::<2>()?),
+            (Kind::Popup, 2) => drop(args.ints::<2>()?),
+            (Kind::Decorations, 1) => self.decorate(object, args)?,
+            (Kind::Decoration(surface), 0) => {
+                if let Some(shell) = self.shell(surface) {
+                    shell.decoration = None;
+                }
+                self.remove(object);
+            }
+            (Kind::Decoration(_), 1 | 2) => {
+                if opcode == 1 && !matches!(args.uint()?, 1 | 2) {
+                    return fault(object, 3, "no such mode");
+                }
+                // Whatever the program wants, the frame is Toren's (ADR-0024).
+                event(&mut self.output, object, 0, |e| e.uint(2));
+            }
+            (
+                Kind::Region | Kind::Output | Kind::Positioner | Kind::Popup | Kind::Decorations,
+                0,
+            ) => self.remove(object),
+            (Kind::Shell(_), 0) => {
+                if self.surfaces.values().any(|surface| surface.xdg.is_some()) {
+                    return fault(object, 1, "it still has surfaces");
+                }
+                self.remove(object);
+            }
+            _ => return fault(object, NO_METHOD, "an unknown request"),
+        }
+        args.end()?;
+        Ok(())
+    }
+
+    fn bind(&mut self, registry: u32, args: &mut Arguments<'_>) -> Done {
+        let (name, interface, version, object) =
+            (args.uint()?, args.string()?, args.uint()?, args.uint()?);
+        let global = name.checked_sub(1).and_then(|i| GLOBALS.get(i as usize));
+        let global = global
+            .filter(|(known, newest, _)| *known == interface && (1..=*newest).contains(&version));
+        let Some((_, _, kind)) = global else {
+            return fault(registry, NO_METHOD, "no such global");
+        };
+        let kind = match kind {
+            Kind::Shell(_) => Kind::Shell(version),
+            kind => *kind,
+        };
+        self.add(object, kind)?;
+        match kind {
+            Kind::Shm => {
+                for format in [ARGB, XRGB] {
+                    event(&mut self.output, object, 0, |e| e.uint(format));
+                }
+            }
+            Kind::Output => self.describe_screen(object, version),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn describe_screen(&mut self, output: u32, version: u32) {
+        let screen = self.screen;
+        let out = &mut self.output;
+        event(out, output, 0, |e| {
+            let (width, height) = screen.millimetres;
+            // The place, the size, and that nothing is known of its pixels.
+            [0, 0, width, height, 0].into_iter().for_each(|n| e.int(n));
+            e.string("Toren");
+            e.string("screen");
+            e.int(0);
+        });
+        event(out, output, 1, |e| {
+            // The current mode, and the best one.
+            e.uint(3);
+            e.int(screen.width);
+            e.int(screen.height);
+            e.int(screen.refresh);
+        });
+        if version >= 2 {
+            event(out, output, 3, |e| e.int(screen.scale));
+            event(out, output, 2, |_| ());
+        }
+    }
+
+    fn create_pool(&mut self, host: &mut H, shm: u32, args: &mut Arguments<'_>) -> Done {
+        let (pool, len) = (args.uint()?, args.int()?);
+        let Some(file) = self.files.pop_front() else {
+            return fault(shm, 2, "no open file came with the pool");
+        };
+        let len = match u32::try_from(len) {
+            Ok(len @ 1..) => len,
+            _ => return fault(shm, 1, "a pool without a size"),
+        };
+        self.add(pool, Kind::Pool)?;
+        let Some(memory) = host.map(file, len) else {
+            return fault(shm, 2, "the pool's memory cannot be used");
+        };
+        let memory = Rc::new(RefCell::new(Pool { memory, len }));
+        self.pools.insert(pool, memory);
+        Ok(())
+    }
+
+    fn resize_pool(&mut self, host: &mut H, object: u32, args: &mut Arguments<'_>) -> Done {
+        let len = args.int()?;
+        let Some(pool) = self.pools.get(&object) else {
+            return fault(object, NO_OBJECT, "no pool");
+        };
+        let mut pool = pool.borrow_mut();
+        let len = u32::try_from(len).unwrap_or(0);
+        if len < pool.len {
+            return fault(object, NO_METHOD, "a pool cannot be made smaller");
+        }
+        if len > pool.len {
+            if !host.grow(&mut pool.memory, len) {
+                return fault(DISPLAY, NO_MEMORY, "the pool's memory cannot grow");
+            }
+            pool.len = len;
+        }
+        Ok(())
+    }
+
+    fn create_buffer(&mut self, object: u32, args: &mut Arguments<'_>) -> Done {
+        let buffer = args.uint()?;
+        let [offset, width, height, stride] = args.ints()?;
+        let format = args.uint()?;
+        if !matches!(format, ARGB | XRGB) {
+            return fault(object, 0, "a format that was not offered");
+        }
+        let Some(pool) = self.pools.get(&object) else {
+            return fault(object, NO_OBJECT, "no pool");
+        };
+        let sides = 1..=MAX_SIDE;
+        let whole = sides.contains(&width) && sides.contains(&height) && offset >= 0;
+        // The last row can be shorter than the others, but no program relies on it, and Weston refuses it.
+        let row = i64::from(width).saturating_mul(4);
+        let end = i64::from(stride)
+            .saturating_mul(height.into())
+            .saturating_add(offset.into());
+        let len = i64::from(pool.borrow().len);
+        if !whole || i64::from(stride) < row || end > len {
+            return fault(object, 1, "a picture that is not inside its pool");
+        }
+        let made = Buffer {
+            pool: pool.clone(),
+            offset: offset as u32,
+            width: width as u32,
+            height: height as u32,
+            stride: stride as u32,
+            opaque: format == XRGB,
+        };
+        self.add(buffer, Kind::Buffer)?;
+        self.buffers.insert(buffer, Rc::new(made));
+        Ok(())
+    }
+
+    fn shell(&mut self, surface: u32) -> Option<&mut Shell> {
+        self.surfaces.get_mut(&surface)?.shell.as_mut()
+    }
+
+    fn answer_surface(
+        &mut self,
+        host: &mut H,
+        object: u32,
+        opcode: u16,
+        args: &mut Arguments<'_>,
+    ) -> Done {
+        let Some(surface) = self.surfaces.get_mut(&object) else {
+            return fault(DISPLAY, NO_OBJECT, "no surface");
+        };
+        match opcode {
+            0 => {
+                if surface.xdg.is_some() {
+                    return fault(object, 4, "its window has to go first");
+                }
+                let surface = self.surfaces.remove(&object).unwrap_or_default();
+                for frame in surface.frames.into_iter().chain(surface.next.frames) {
+                    self.remove(frame);
+                }
+                self.remove(object);
+            }
+            1 => {
+                let (buffer, _) = (args.uint()?, args.ints::<2>()?);
+                surface.next.attached = Some(if buffer == 0 {
+                    None
+                } else if let Some(attached) = self.buffers.get(&buffer) {
+                    Some((buffer, attached.clone()))
+                } else {
+                    return fault(DISPLAY, NO_OBJECT, "no such picture");
+                });
+            }
+            2 => add(&mut surface.next.damage, args.ints()?),
+            3 => {
+                let frame = args.uint()?;
+                surface.next.frames.push(frame);
+                self.add(frame, Kind::Callback)?;
+            }
+            4 | 5 => drop(args.uint()?),
+            6 => self.commit(host, object)?,
+            7 => {
+                // The screen is not turned, so no program has a reason to.
+                if args.int()? != 0 {
+                    return fault(DISPLAY, IMPLEMENTATION, "turned pictures are not supported");
+                }
+            }
+            8 => match args.int()? {
+                scale @ 1..=8 => surface.next.scale = Some(scale as u32),
+                _ => return fault(object, 0, "no such scale"),
+            },
+            9 => add(&mut surface.next.pixel_damage, args.ints()?),
+            _ => return fault(object, NO_METHOD, "an unknown request"),
+        }
+        Ok(())
+    }
+
+    fn commit(&mut self, host: &mut H, object: u32) -> Done {
+        let Some(surface) = self.surfaces.get_mut(&object) else {
+            return Ok(());
+        };
+        let Next {
+            attached,
+            scale,
+            geometry,
+            damage,
+            pixel_damage,
+            mut frames,
+        } = core::mem::take(&mut surface.next);
+        surface.frames.append(&mut frames);
+        surface.scale = scale.unwrap_or(surface.scale);
+        surface.geometry = geometry.or(surface.geometry);
+        let Some(shell) = &mut surface.shell else {
+            // A cursor, or a surface that is nothing yet.
+            if let Some(Some((number, buffer))) = attached {
+                self.give_back(number, &buffer);
+            }
+            return Ok(());
+        };
+        if let Some(limits) = shell.limits.next.take() {
+            shell.limits.now = limits;
+            if shell.state != State::New {
+                host.set_limits(object, limits.least, limits.most);
+            }
+        }
+        let xdg = surface.xdg.unwrap_or(object);
+        match (shell.state, attached) {
+            (State::New | State::Waiting, Some(Some(_))) => {
+                return fault(xdg, 3, "a picture before the window's size was known");
+            }
+            (State::New, _) => {
+                shell.state = State::Waiting;
+                host.open(object);
+                if !shell.title.is_empty() {
+                    host.set_title(object, &shell.title);
+                }
+                if !shell.program.is_empty() {
+                    host.set_program(object, &shell.program);
+                }
+                if shell.limits.now != Limits::default() {
+                    host.set_limits(object, shell.limits.now.least, shell.limits.now.most);
+                }
+            }
+            (State::Shown, Some(None)) => {
+                // As if it had just been made.
+                *shell = Shell::new(shell.toplevel, shell.decoration);
+                (surface.view, surface.geometry) = (None, None);
+                host.close(object);
+            }
+            (_, Some(Some((number, buffer)))) => {
+                let first = shell.state != State::Shown;
+                shell.state = State::Shown;
+                let scale = surface.scale;
+                let view = buffer.view(surface.geometry, scale);
+                let now = Some((view, (buffer.width, buffer.height)));
+                let everything = Rect { x: 0, y: 0, ..view };
+                let changed: Vec<Rect> = if now == surface.view {
+                    let damage = damage.into_iter().map(|area| (area, scale));
+                    let pixels = pixel_damage.into_iter().map(|area| (area, 1));
+                    let all = damage.chain(pixels);
+                    all.filter_map(|(area, scale)| clip(area, scale, view))
+                        .collect()
+                } else {
+                    [everything].into()
+                };
+                surface.view = now;
+                if let Some(picture) = buffer.picture(&buffer.pool.borrow().memory, view, scale) {
+                    host.show(object, picture, &changed);
+                }
+                self.give_back(number, &buffer);
+                if first {
+                    self.enter_screen(object);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The program can draw on the picture again, if it still has it.
+    fn give_back(&mut self, number: u32, buffer: &Rc<Buffer<H::Memory>>) {
+        let same = self.buffers.get(&number);
+        if same.is_some_and(|same| Rc::ptr_eq(same, buffer)) {
+            event(&mut self.output, number, 0, |_| ());
+        }
+    }
+
+    /// The window is on the screen, by all names that the program has for that.
+    fn enter_screen(&mut self, surface: u32) {
+        for (number, kind) in &self.objects {
+            if *kind == Kind::Output {
+                event(&mut self.output, surface, 0, |e| e.uint(*number));
+            }
+        }
+    }
+
+    fn shell_surface(&mut self, base: u32, version: u32, args: &mut Arguments<'_>) -> Done {
+        let (object, number) = (args.uint()?, args.uint()?);
+        let Some(surface) = self.surfaces.get_mut(&number) else {
+            return fault(DISPLAY, NO_OBJECT, "no such surface");
+        };
+        if surface.xdg.is_some() {
+            return fault(base, 0, "the surface is a window already");
+        }
+        if matches!(surface.next.attached, Some(Some(_))) {
+            return fault(base, 4, "the surface has a picture already");
+        }
+        surface.xdg = Some(object);
+        self.add(object, Kind::ShellSurface(number, version))
+    }
+
+    fn answer_shell_surface(
+        &mut self,
+        object: u32,
+        number: u32,
+        version: u32,
+        opcode: u16,
+        args: &mut Arguments<'_>,
+    ) -> Done {
+        let Some(surface) = self.surfaces.get_mut(&number) else {
+            return fault(DISPLAY, NO_OBJECT, "no surface");
+        };
+        match opcode {
+            0 => {
+                if surface.shell.is_some() {
+                    return fault(object, 6, "its window has to go first");
+                }
+                surface.xdg = None;
+                self.remove(object);
+            }
+            1 => {
+                let toplevel = args.uint()?;
+                if surface.shell.is_some() {
+                    return fault(object, 2, "it is a window already");
+                }
+                surface.shell = Some(Shell::new(toplevel, None));
+                self.add(toplevel, Kind::Toplevel(number))?;
+                if version >= 5 {
+                    // It can be maximized, fill the screen, and be minimized. There is no menu.
+                    event(&mut self.output, toplevel, 3, |e| e.words([2, 3, 4]));
+                }
+            }
+            2 => {
+                let (popup, _) = (args.uint()?, args.ints::<2>()?);
+                self.add(popup, Kind::Popup)?;
+                // Not supported yet. The program sees that the user did not want it.
+                event(&mut self.output, popup, 1, |_| ());
+            }
+            3 => {
+                let geometry: Area = args.ints()?;
+                if geometry[2] <= 0 || geometry[3] <= 0 {
+                    return fault(object, 5, "a window without a size");
+                }
+                surface.next.geometry = Some(geometry);
+            }
+            4 => {
+                let serial = args.uint()?;
+                let Some(shell) = &mut surface.shell else {
+                    return fault(object, 1, "it is no window yet");
+                };
+                let Some(place) = shell.told.iter().position(|told| *told == serial) else {
+                    return fault(object, 4, "a number that it was not told");
+                };
+                shell.told.drain(..=place);
+                if shell.state == State::Waiting {
+                    shell.state = State::Ready;
+                }
+            }
+            _ => return fault(object, NO_METHOD, "an unknown request"),
+        }
+        Ok(())
+    }
+
+    fn answer_toplevel(
+        &mut self,
+        host: &mut H,
+        object: u32,
+        window: Window,
+        opcode: u16,
+        args: &mut Arguments<'_>,
+    ) -> Done {
+        let Some(shell) = self.shell(window) else {
+            return fault(DISPLAY, NO_OBJECT, "no window");
+        };
+        let known = shell.state != State::New;
+        let mut wish = |wish| {
+            if known {
+                host.wish(window, wish);
+            }
+        };
+        match opcode {
+            0 => {
+                if shell.decoration.is_some() {
+                    return fault(object, 2, "its frame has to go first");
+                }
+                if known {
+                    host.close(window);
+                }
+                if let Some(surface) = self.surfaces.get_mut(&window) {
+                    (surface.shell, surface.view, surface.geometry) = (None, None, None);
+                }
+                self.remove(object);
+            }
+            // Which window a dialog belongs to: not shown yet.
+            1 => drop(args.uint()?),
+            2 => {
+                shell.title = args.string()?.into();
+                if known {
+                    host.set_title(window, &shell.title);
+                }
+            }
+            3 => {
+                shell.program = args.string()?.into();
+                if known {
+                    host.set_program(window, &shell.program);
+                }
+            }
+            4 => drop(args.ints::<4>()?),
+            5 => {
+                args.ints::<2>()?;
+                wish(Wish::Move);
+            }
+            6 => {
+                args.ints::<3>()?;
+                wish(Wish::Resize);
+            }
+            7 | 8 => {
+                let [width, height] = args.ints()?.map(u32::try_from);
+                let (Ok(width), Ok(height)) = (width, height) else {
+                    return fault(object, 2, "a size below zero");
+                };
+                let mut limits = shell.limits.next.unwrap_or(shell.limits.now);
+                if opcode == 7 {
+                    limits.most = (width, height);
+                } else {
+                    limits.least = (width, height);
+                }
+                shell.limits.next = Some(limits);
+            }
+            9 | 10 => wish(Wish::Maximize(opcode == 9)),
+            11 => {
+                args.uint()?;
+                wish(Wish::Fullscreen(true));
+            }
+            12 => wish(Wish::Fullscreen(false)),
+            13 => wish(Wish::Minimize),
+            _ => return fault(object, NO_METHOD, "an unknown request"),
+        }
+        Ok(())
+    }
+
+    fn decorate(&mut self, manager: u32, args: &mut Arguments<'_>) -> Done {
+        let (object, toplevel) = (args.uint()?, args.uint()?);
+        let Some(Kind::Toplevel(window)) = self.objects.get(&toplevel).copied() else {
+            return fault(DISPLAY, NO_OBJECT, "no such window");
+        };
+        self.add(object, Kind::Decoration(window))?;
+        match self.shell(window) {
+            Some(shell) if shell.decoration.is_none() => shell.decoration = Some(object),
+            _ => return fault(manager, 1, "the window has a frame already"),
+        }
+        event(&mut self.output, object, 0, |e| e.uint(2));
+        Ok(())
+    }
+}
+
+impl Shell {
+    fn new(toplevel: u32, decoration: Option<u32>) -> Shell {
+        Shell {
+            toplevel,
+            decoration,
+            state: State::New,
+            told: VecDeque::new(),
+            title: String::new(),
+            program: String::new(),
+            limits: Default::default(),
+        }
+    }
+}

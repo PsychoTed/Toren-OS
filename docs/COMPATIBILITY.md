@@ -72,7 +72,7 @@ Toren when the kernel has what it needs.
 | 7 | Sockets inside the machine, `select`, `epoll`, `eventfd`; Python's `asyncio` | done, except datagrams | runs |
 | 8 | Network | | after 0.9 (ADR-0032) |
 | 9 | A small Windows program in text mode, through Wine | [done](#windows-wine) | [in QEMU](#windows-wine) |
-| 10 | Graphical programs (the Wayland protocol against our window system) | | far off |
+| 10 | Graphical programs (the Wayland protocol against our window system) | [simple windows](#graphical-programs-wayland) | next |
 
 Not web browsers, Steam or graphics first.
 
@@ -205,6 +205,24 @@ file is copied by `fork`.
 Locks (`fcntl`, also those of the open file, and `flock`) hold between programs, and end when their owner
 does. Two programs that wait for each other's `fcntl` locks are not told so (`EDEADLK`); they wait
 until a signal arrives.
+
+### Graphical programs (Wayland)
+
+Graphical Linux programs speak the Wayland protocol with a window server. The crate `linux/wayland` is the server's side of it: it
+keeps a program's objects, checks everything that the program sends, and tells its host which windows there are and which parts of
+their pictures changed. It is tested with real programs on Linux and is not connected to Toren's windows yet.
+
+It has what a program needs for ordinary windows with pictures in shared memory: `wl_compositor`, `wl_shm`, `wl_output`,
+`xdg_wm_base` and `zxdg_decoration_manager_v1`. The frame around a window is always Toren's
+([ADR-0024](adr/0024-window-decorations.md)). Missing, roughly in the order in which programs need it:
+
+* the mouse and the keyboard (`wl_seat`),
+* menus and tooltips (`xdg_popup`): a program can ask for one, and is told at once that it was closed,
+* parts of a window with pictures of their own (`wl_subcompositor`), which the terminal `foot` requires,
+* the clipboard and dragging between programs (`wl_data_device_manager`),
+* pictures from the graphics card.
+
+Programs for X11 would need Xwayland on top of that.
 
 ### Signals
 

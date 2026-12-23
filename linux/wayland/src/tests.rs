@@ -1,0 +1,434 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use crate::wire::{Event, event};
+use crate::*;
+use alloc::string::String;
+use alloc::vec::Vec;
+use proptest::prelude::*;
+
+const SCREEN: Screen = Screen {
+    width: 800,
+    height: 600,
+    millimetres: (0, 0),
+    refresh: 60_000,
+    scale: 1,
+};
+
+/// Its memories are as long as the files say.
+#[derive(Default)]
+struct Log {
+    open: Vec<Window>,
+    lines: Vec<String>,
+}
+
+impl Log {
+    fn known(&self, window: Window) {
+        assert!(self.open.contains(&window), "window {window} is not open");
+    }
+}
+
+impl Host for Log {
+    type File = u32;
+    type Memory = u32;
+
+    fn map(&mut self, file: u32, len: u32) -> Option<u32> {
+        (len <= file).then_some(len)
+    }
+
+    fn grow(&mut self, memory: &mut u32, len: u32) -> bool {
+        assert!(len > *memory);
+        *memory = len;
+        len < 1 << 20
+    }
+
+    fn open(&mut self, window: Window) {
+        assert!(!self.open.contains(&window));
+        self.open.push(window);
+        self.lines.push("open".into());
+    }
+
+    fn close(&mut self, window: Window) {
+        self.known(window);
+        self.open.retain(|open| *open != window);
+        self.lines.push("close".into());
+    }
+
+    fn set_title(&mut self, window: Window, title: &str) {
+        self.known(window);
+        self.lines.push(format!("title {title}"));
+    }
+
+    fn set_program(&mut self, window: Window, name: &str) {
+        self.known(window);
+        self.lines.push(format!("program {name}"));
+    }
+
+    fn set_limits(&mut self, window: Window, least: (u32, u32), most: (u32, u32)) {
+        self.known(window);
+        self.lines.push(format!("limits {least:?} {most:?}"));
+    }
+
+    fn wish(&mut self, window: Window, wish: Wish) {
+        self.known(window);
+        self.lines.push(format!("{wish:?}"));
+    }
+
+    fn show(&mut self, window: Window, picture: Picture<'_, u32>, changed: &[Rect]) {
+        self.known(window);
+        // What the host is promised.
+        let Picture { width, height, .. } = picture;
+        assert!(width > 0 && height > 0 && picture.stride >= width * 4);
+        let end = picture.offset + picture.stride * (height - 1) + width * 4;
+        assert!(end <= *picture.memory, "outside the memory");
+        let mut line = format!("{width}x{height} at {}:", picture.offset);
+        for part in changed {
+            assert!(part.width > 0 && part.x + part.width <= width);
+            assert!(part.height > 0 && part.y + part.height <= height);
+            line += &format!(" {},{} {}x{}", part.x, part.y, part.width, part.height);
+        }
+        self.lines.push(line);
+    }
+}
+
+struct Session {
+    client: Client<Log>,
+    log: Log,
+}
+
+/// The numbers that [`Session::with_window`] uses.
+const REGISTRY: u32 = 2;
+const COMPOSITOR: u32 = 3;
+const SHM: u32 = 4;
+const SHELL: u32 = 5;
+const POOL: u32 = 6;
+const BUFFER: u32 = 7;
+const SURFACE: u32 = 8;
+const XDG: u32 = 9;
+const TOPLEVEL: u32 = 10;
+const DECORATIONS: u32 = 11;
+const FREE: u32 = 20;
+
+impl Session {
+    fn new() -> Session {
+        Session {
+            client: Client::new(SCREEN),
+            log: Log::default(),
+        }
+    }
+
+    fn try_send(
+        &mut self,
+        object: u32,
+        opcode: u16,
+        put: impl FnOnce(&mut Event<'_>),
+    ) -> Result<(), Ended> {
+        let mut data = Vec::new();
+        event(&mut data, object, opcode, put);
+        self.client.receive(&mut self.log, &data, [])
+    }
+
+    fn text(&mut self, object: u32, opcode: u16, text: &str) {
+        self.try_send(object, opcode, |e| e.string(text)).unwrap();
+    }
+
+    fn send(&mut self, object: u32, opcode: u16, words: &[u32]) {
+        let sent = self.try_send(object, opcode, |e| words.iter().for_each(|w| e.uint(*w)));
+        sent.unwrap();
+    }
+
+    /// The object, and the code of the error.
+    fn refused(&mut self, object: u32, opcode: u16, words: &[u32]) -> (u32, u32) {
+        self.events();
+        let sent = self.try_send(object, opcode, |e| words.iter().for_each(|w| e.uint(*w)));
+        let ended = sent.unwrap_err();
+        let events = self.events();
+        let (display, 0, error) = events.last().unwrap() else {
+            panic!("{events:?}");
+        };
+        assert_eq!(*display, 1);
+        // It stays ended.
+        let again = self.client.receive(&mut self.log, &[], []);
+        assert_eq!(again, Err(ended));
+        (error[0], error[1])
+    }
+
+    /// The objects, the numbers of the events and the words in them.
+    fn events(&mut self) -> Vec<(u32, u32, Vec<u32>)> {
+        let words: Vec<u32> = self
+            .client
+            .output()
+            .as_chunks()
+            .0
+            .iter()
+            .map(|w| u32::from_le_bytes(*w))
+            .collect();
+        self.client.sent(usize::MAX);
+        let mut rest = &words[..];
+        let mut events = Vec::new();
+        while let [object, second, ..] = rest {
+            let (now, later) = rest.split_at((second >> 16) as usize / 4);
+            events.push((*object, second & 0xffff, now[2..].to_vec()));
+            rest = later;
+        }
+        assert!(rest.is_empty());
+        events
+    }
+
+    /// Everything bound, and a pool of 100 rows of 100 pixels with one picture of them.
+    fn bound() -> Session {
+        let mut s = Session::new();
+        s.send(1, 1, &[REGISTRY]);
+        for (name, interface, version, object) in [
+            (1, "wl_compositor", 4, COMPOSITOR),
+            (2, "wl_shm", 1, SHM),
+            (4, "xdg_wm_base", 5, SHELL),
+            (5, "zxdg_decoration_manager_v1", 1, DECORATIONS),
+        ] {
+            let bind = |e: &mut Event<'_>| {
+                e.uint(name);
+                e.string(interface);
+                e.uint(version);
+                e.uint(object);
+            };
+            s.try_send(REGISTRY, 0, bind).unwrap();
+        }
+        s.client.receive(&mut s.log, &[], [40_000]).unwrap();
+        s.send(SHM, 0, &[POOL, 40_000]);
+        s.send(POOL, 0, &[BUFFER, 0, 100, 100, 400, 1]);
+        s.send(COMPOSITOR, 0, &[SURFACE]);
+        s
+    }
+
+    /// And a window that knows its size.
+    fn with_window() -> Session {
+        let mut s = Session::bound();
+        s.send(SHELL, 2, &[XDG, SURFACE]);
+        s.send(XDG, 1, &[TOPLEVEL]);
+        s.text(TOPLEVEL, 2, "A title");
+        s.send(SURFACE, 6, &[]);
+        assert_eq!(s.lines(), ["open", "title A title"]);
+        s.client.configure(SURFACE, 0, 0, States::ACTIVE);
+        let events = s.events();
+        let [.., (TOPLEVEL, 0, size), (XDG, 0, serial)] = &events[..] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(size[..], [0, 0, 4, 4]);
+        s.send(XDG, 4, serial);
+        s
+    }
+
+    fn lines(&mut self) -> Vec<String> {
+        core::mem::take(&mut self.log.lines)
+    }
+}
+
+#[test]
+fn a_window_from_its_first_picture_to_its_end() {
+    let mut s = Session::with_window();
+    s.send(SURFACE, 1, &[BUFFER, 0, 0]);
+    s.send(SURFACE, 2, &[0, 0, 5, 5]);
+    s.send(SURFACE, 3, &[FREE]);
+    assert_eq!(s.lines(), [""; 0]);
+    s.send(SURFACE, 6, &[]);
+    // All of it, whatever the program says that it changed.
+    assert_eq!(s.lines(), ["100x100 at 0: 0,0 100x100"]);
+    assert_eq!(s.events(), [(BUFFER, 0, vec![])]);
+    s.client.drawn(SURFACE, 77);
+    s.client.drawn(SURFACE, 78);
+    assert_eq!(s.events(), [(FREE, 0, vec![77]), (1, 1, vec![FREE])]);
+
+    s.send(SURFACE, 1, &[BUFFER, 0, 0]);
+    s.send(SURFACE, 2, &[90, 95, 20, 20]);
+    s.send(SURFACE, 9, &[1, 2, 3, 4]);
+    s.send(SURFACE, 9, &[200, 0, 3, 4]);
+    s.send(SURFACE, 6, &[]);
+    assert_eq!(s.lines(), ["100x100 at 0: 90,95 10x5 1,2 3x4"]);
+    // The part without the program's own shadow.
+    s.send(XDG, 3, &[10, 20, 50, 60]);
+    s.send(SURFACE, 1, &[BUFFER, 0, 0]);
+    s.send(SURFACE, 6, &[]);
+    assert_eq!(s.lines(), ["50x60 at 8040: 0,0 50x60"]);
+    s.send(SURFACE, 1, &[BUFFER, 0, 0]);
+    s.send(SURFACE, 2, &[0, 0, 12, 21]);
+    s.send(SURFACE, 6, &[]);
+    assert_eq!(s.lines(), ["50x60 at 8040: 0,0 2x1"]);
+
+    // Nothing to show: it has to begin again.
+    s.events();
+    s.send(SURFACE, 1, &[0, 0, 0]);
+    s.send(SURFACE, 6, &[]);
+    s.send(SURFACE, 6, &[]);
+    assert_eq!(s.lines(), ["close", "open"]);
+    s.client.ask_to_close(SURFACE);
+    assert_eq!(s.events(), [(TOPLEVEL, 1, vec![])]);
+    s.send(TOPLEVEL, 0, &[]);
+    assert_eq!(s.lines(), ["close"]);
+    s.send(XDG, 0, &[]);
+    s.send(SURFACE, 0, &[]);
+    let gone = [TOPLEVEL, XDG, SURFACE].map(|object| (1, 1, vec![object]));
+    assert_eq!(s.events(), gone);
+    // The numbers are free.
+    s.send(COMPOSITOR, 0, &[XDG]);
+}
+
+#[test]
+fn two_pixels_for_each_unit() {
+    let mut s = Session::with_window();
+    s.send(SURFACE, 8, &[2]);
+    s.send(XDG, 3, &[5, 5, 40, 40]);
+    s.send(SURFACE, 1, &[BUFFER, 0, 0]);
+    s.send(SURFACE, 6, &[]);
+    assert_eq!(s.lines(), ["80x80 at 4040: 0,0 80x80"]);
+    s.send(SURFACE, 1, &[BUFFER, 0, 0]);
+    s.send(SURFACE, 2, &[6, 7, 1, 1]);
+    s.send(SURFACE, 9, &[12, 14, 1, 1]);
+    s.send(SURFACE, 6, &[]);
+    assert_eq!(s.lines(), ["80x80 at 4040: 2,4 2x2 2,4 1x1"]);
+}
+
+#[test]
+fn wishes_and_limits() {
+    let mut s = Session::with_window();
+    s.send(TOPLEVEL, 8, &[10, 20]);
+    s.send(TOPLEVEL, 7, &[30, 0]);
+    s.send(TOPLEVEL, 9, &[]);
+    s.send(TOPLEVEL, 12, &[]);
+    s.send(TOPLEVEL, 13, &[]);
+    s.send(SURFACE, 6, &[]);
+    let wanted = [
+        "Maximize(true)",
+        "Fullscreen(false)",
+        "Minimize",
+        "limits (10, 20) (30, 0)",
+    ];
+    assert_eq!(s.lines(), wanted);
+    s.events();
+    s.send(DECORATIONS, 1, &[FREE, TOPLEVEL]);
+    s.send(FREE, 1, &[1]);
+    // The frame is always Toren's.
+    assert_eq!(s.events(), [(FREE, 0, vec![2]), (FREE, 0, vec![2])]);
+}
+
+/// The memory stays for the picture, also when the program has given up its names for both.
+#[test]
+fn a_pool_and_a_picture_that_go_early() {
+    let mut s = Session::with_window();
+    s.send(POOL, 2, &[50_000]);
+    s.send(POOL, 1, &[]);
+    s.send(SURFACE, 1, &[BUFFER, 0, 0]);
+    s.send(BUFFER, 0, &[]);
+    s.events();
+    s.send(SURFACE, 6, &[]);
+    assert_eq!(s.lines(), ["100x100 at 0: 0,0 100x100"]);
+    assert_eq!(s.events(), []);
+}
+
+#[test]
+fn what_breaks_the_protocol() {
+    let bad = u32::MAX;
+    // Without a window, on the objects of `bound`.
+    for (object, opcode, words, error) in [
+        (99, 0, &[][..], (1, 0)),
+        (1, 7, &[], (1, 1)),
+        // Numbers that are used, or not the program's.
+        (1, 0, &[SHM], (1, 0)),
+        (1, 0, &[0], (1, 0)),
+        (1, 0, &[0xff00_0000], (1, 0)),
+        // Too little, and too much.
+        (COMPOSITOR, 0, &[], (1, 1)),
+        (COMPOSITOR, 0, &[FREE, 1], (1, 1)),
+        // No file came.
+        (SHM, 0, &[FREE, 1], (SHM, 2)),
+        (POOL, 2, &[39_999], (POOL, 1)),
+        (POOL, 2, &[1 << 20], (1, 2)),
+        // Pictures.
+        (POOL, 0, &[FREE, 0, 100, 100, 400, 7], (POOL, 0)),
+        (POOL, 0, &[FREE, 4, 100, 100, 400, 1], (POOL, 1)),
+        (POOL, 0, &[FREE, 0, 100, 101, 400, 1], (POOL, 1)),
+        (POOL, 0, &[FREE, 0, 100, 1, 399, 1], (POOL, 1)),
+        (POOL, 0, &[FREE, 0, 0, 1, 400, 1], (POOL, 1)),
+        (POOL, 0, &[FREE, 0, 1, bad, 400, 1], (POOL, 1)),
+        (POOL, 0, &[FREE, bad, 1, 1, 400, 1], (POOL, 1)),
+        (POOL, 0, &[FREE, 0, 1 << 30, 1, 0, 1], (POOL, 1)),
+        (POOL, 0, &[FREE, 0, 1, 1, bad, 1], (POOL, 1)),
+        (SURFACE, 1, &[SHM, 0, 0], (1, 0)),
+        (SURFACE, 8, &[0], (SURFACE, 0)),
+        (SURFACE, 7, &[1], (1, 3)),
+        (SHELL, 2, &[FREE, SHM], (1, 0)),
+        (DECORATIONS, 1, &[FREE, SURFACE], (1, 0)),
+    ] {
+        let mut s = Session::bound();
+        assert_eq!(
+            s.refused(object, opcode, words),
+            error,
+            "{object} {opcode} {words:?}"
+        );
+    }
+    // With one.
+    for (object, opcode, words, error) in [
+        (SHELL, 0, &[][..], (SHELL, 1)),
+        (SHELL, 2, &[FREE, SURFACE], (SHELL, 0)),
+        (SURFACE, 0, &[], (SURFACE, 4)),
+        (XDG, 0, &[], (XDG, 6)),
+        (XDG, 1, &[FREE], (XDG, 2)),
+        (XDG, 3, &[0, 0, 0, 5], (XDG, 5)),
+        (XDG, 4, &[99], (XDG, 4)),
+        (TOPLEVEL, 7, &[bad, 1], (TOPLEVEL, 2)),
+        (TOPLEVEL, 14, &[], (TOPLEVEL, 1)),
+    ] {
+        let mut s = Session::with_window();
+        assert_eq!(
+            s.refused(object, opcode, words),
+            error,
+            "{object} {opcode} {words:?}"
+        );
+        assert_eq!(s.lines(), ["close"]);
+    }
+    // A picture before the size.
+    let mut s = Session::bound();
+    s.send(SHELL, 2, &[XDG, SURFACE]);
+    s.send(XDG, 1, &[TOPLEVEL]);
+    s.send(SURFACE, 1, &[BUFFER, 0, 0]);
+    assert_eq!(s.refused(SURFACE, 6, &[]), (XDG, 3));
+}
+
+#[test]
+fn too_much() {
+    let mut s = Session::bound();
+    let made = (FREE..).find(|object| s.try_send(COMPOSITOR, 1, |e| e.uint(*object)).is_err());
+    assert!(made.unwrap() < 5000);
+    let mut s = Session::bound();
+    // It never reads.
+    let asked = (0..1 << 20).find(|_| s.try_send(1, 0, |e| e.uint(FREE)).is_err());
+    assert!(asked.is_some());
+    let mut s = Session::bound();
+    assert!(s.client.receive(&mut s.log, &[], 0..65).is_err());
+}
+
+proptest! {
+    /// Whatever a program sends, in whatever pieces, nothing panics, the host gets only what it was promised,
+    /// and in the end no window is left.
+    #[test]
+    fn any_requests(
+        requests in prop::collection::vec((1..24u32, 0..14u16, prop::collection::vec(prop_oneof![4 => 0..24u32, 1 => 0..500u32, 1 => any::<u32>()], 0..7)), 0..60),
+        cut in 1..40usize,
+    ) {
+        let mut s = Session::with_window();
+        for (object, opcode, words) in requests {
+            let mut data = Vec::new();
+            event(&mut data, object, opcode, |e| words.iter().for_each(|w| e.uint(*w)));
+            // One mistake ends the connection, so what follows is tried with a new one.
+            if data.chunks(cut).any(|data| s.client.receive(&mut s.log, data, [1000]).is_err()) {
+                prop_assert!(s.log.open.is_empty());
+                s = Session::with_window();
+            }
+            for window in s.log.open.clone() {
+                s.client.configure(window, 5, 5, States::default());
+                s.client.drawn(window, 1);
+            }
+            s.events();
+        }
+        s.client.end(&mut s.log);
+        prop_assert!(s.log.open.is_empty());
+    }
+}

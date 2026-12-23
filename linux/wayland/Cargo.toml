@@ -1,0 +1,17 @@
+[package]
+name = "toren-wayland"
+version = "0.1.0"
+edition = "2024"
+description = "The window server's side of Wayland, for Linux programs in Toren windows, no_std + alloc"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dev-dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+
+# The test host that shows pictures of real Linux programs (tests/programs.rs).
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2"
+
+[profile.release]
+overflow-checks = true
