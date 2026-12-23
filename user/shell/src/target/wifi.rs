@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `wifi`: names the network that Linux in the driver VM logs in to (docs/DRIVER_VM.md, "Wi-Fi"). The password is
-//! typed on its own, never shown, and wiped as soon as it is sent; the history never has it.
+//! typed on its own, never shown, and wiped as soon as it is sent; the history never has it. `vm-host` keeps those that
+//! the user wants remembered (ADR-0048), and tells nobody more than their names.
 
 use super::net::{BROKEN, SECOND, call};
 use super::{BRIGHT, DIM, NORMAL, RED, Shell};
@@ -20,9 +21,11 @@ const JOIN_NS: u64 = 45 * SECOND;
 const CARD_NS: u64 = 15 * SECOND;
 const LOOK_NS: u64 = SECOND / 4;
 const LEAVE: &str = "--leave";
+const LIST: &str = "--list";
+const FORGET: &str = "--forget";
 
 fn ask(service: Endpoint, op: u32, payload: &[u8], reply: &mut [u8]) -> Result<usize, u32> {
-    let mut buffer = [0; libtoren::wire::HEADER_SIZE + wp::JOIN_MAX];
+    let mut buffer = [0; libtoren::wire::HEADER_SIZE + wp::LIST_MAX];
     let result = call(
         service,
         (wp::PROTOCOL, wp::VERSION, op),
@@ -40,16 +43,22 @@ fn wipe(bytes: &mut [u8]) {
     core::hint::black_box(bytes);
 }
 
-fn status(service: Endpoint) -> Result<u8, u32> {
+/// For what is answered with one byte.
+fn answer(service: Endpoint, op: u32, payload: &[u8]) -> Result<u8, u32> {
     let mut reply = [0];
-    match ask(service, wp::STATUS, &[], &mut reply)? {
+    match ask(service, op, payload, &mut reply)? {
         1 => Ok(reply[0]),
         _ => Err(BROKEN),
     }
 }
 
+fn status(service: Endpoint) -> Result<u8, u32> {
+    answer(service, wp::STATUS, &[])
+}
+
 impl Shell {
-    /// `wifi`: what became of the network; `wifi <name>`: join it; `wifi --leave`.
+    /// `wifi`: what became of the network; `wifi <name>`: join it; `wifi --leave`; `wifi --list` and
+    /// `wifi --forget <name>`: the remembered networks.
     pub(super) fn wifi(&mut self, args: &str) {
         let Some(service) = self.wifi.map(Endpoint) else {
             out!(self, "{RED}{}{NORMAL}\n", self.t(Msg::NoWifi));
@@ -62,6 +71,20 @@ impl Shell {
                 Err(_) => out!(self, "{RED}{}{NORMAL}\n", self.t(Msg::WifiBroken)),
             }
             return;
+        }
+        if name == LIST {
+            return self.wifi_list(service);
+        }
+        if let Some(name) = name.strip_prefix(FORGET)
+            && (name.is_empty() || name.starts_with(' '))
+        {
+            return self.wifi_forget(service, name.trim_start());
+        }
+        if name != LEAVE && answer(service, wp::JOIN_KNOWN, name.as_bytes()) == Ok(wp::KEPT) {
+            // With another password than the remembered one it goes on below.
+            if self.wait_for_wifi(service) != Some(wp::WRONG_PASSWORD) {
+                return;
+            }
         }
         let mut request = [0; wp::JOIN_MAX];
         let length = if name == LEAVE {
@@ -82,8 +105,73 @@ impl Shell {
         wipe(&mut request);
         if asked.is_err() {
             out!(self, "{RED}{}{NORMAL}\n", self.t(Msg::WifiBroken));
-        } else if name != LEAVE {
-            self.wait_for_wifi(service);
+        } else if name != LEAVE && self.wait_for_wifi(service) == Some(wp::JOINED) {
+            self.offer_to_remember(service);
+        }
+    }
+
+    fn offer_to_remember(&mut self, service: Endpoint) {
+        match answer(service, wp::REMEMBER, &[0]) {
+            Ok(wp::POSSIBLE) => {}
+            Ok(wp::KEPT) => return,
+            Ok(why) => return self.wifi_kept(why),
+            Err(_) => return,
+        }
+        out!(self, "{}", self.t(Msg::WifiRemember));
+        self.out.flush();
+        let key = self.next_key();
+        let key = char::from_u32(key).unwrap_or('n');
+        let yes = matches!(key, 'y' | 'Y' | 'j' | 'J');
+        out!(self, "{}\n", if yes { key } else { 'n' });
+        if yes {
+            self.wifi_kept(answer(service, wp::REMEMBER, &[1]).unwrap_or(wp::NOT_SAVED));
+        }
+    }
+
+    fn wifi_kept(&mut self, result: u8) {
+        let (colour, text) = match result {
+            wp::KEPT => (NORMAL, Msg::WifiRemembered),
+            wp::NOT_ENCRYPTED => (DIM, Msg::WifiNotEncrypted),
+            wp::OPEN => (DIM, Msg::WifiOpen),
+            wp::FULL => (RED, Msg::WifiFull),
+            wp::UNKNOWN => (RED, Msg::WifiUnknown),
+            _ => (RED, Msg::WifiNotSaved),
+        };
+        out!(self, "{colour}{}{NORMAL}\n", self.t(text));
+    }
+
+    fn wifi_list(&mut self, service: Endpoint) {
+        let mut names = [0; wp::LIST_MAX];
+        let Ok(length) = ask(service, wp::LIST, &[], &mut names) else {
+            out!(self, "{RED}{}{NORMAL}\n", self.t(Msg::WifiNotSaved));
+            return;
+        };
+        let mut rest = &names[..length];
+        if rest.is_empty() {
+            out!(self, "{}\n", self.t(Msg::WifiNone));
+        }
+        while let Some((&length, more)) = rest.split_first() {
+            let Some((name, more)) = more.split_at_checked(length.into()) else {
+                return;
+            };
+            // Whoever has the access point chose the name.
+            for part in name.utf8_chunks() {
+                for c in part.valid().chars() {
+                    out!(self, "{}", if c.is_control() { '?' } else { c });
+                }
+                if !part.invalid().is_empty() {
+                    out!(self, "?");
+                }
+            }
+            out!(self, "\n");
+            rest = more;
+        }
+    }
+
+    fn wifi_forget(&mut self, service: Endpoint, name: &str) {
+        match answer(service, wp::FORGET, name.as_bytes()) {
+            Ok(wp::KEPT) => out!(self, "{}\n", self.t(Msg::WifiForgotten)),
+            result => self.wifi_kept(result.unwrap_or(wp::NOT_SAVED)),
         }
     }
 
@@ -110,8 +198,8 @@ impl Shell {
         }
     }
 
-    /// Until the login succeeds or fails. Ctrl+C ends only the wait.
-    fn wait_for_wifi(&mut self, service: Endpoint) {
+    /// Until the login succeeds or fails, and says so. Ctrl+C ends only the wait (`None`).
+    fn wait_for_wifi(&mut self, service: Endpoint) -> Option<u8> {
         out!(self, "{}\n", self.t(Msg::WifiJoining));
         self.out.flush();
         let now = || clock_get().unwrap_or(u64::MAX);
@@ -121,18 +209,19 @@ impl Shell {
                 Ok(status) => status,
                 Err(_) => {
                     out!(self, "{RED}{}{NORMAL}\n", self.t(Msg::WifiBroken));
-                    return;
+                    return None;
                 }
             };
             let end = if status == wp::NO_CARD { card_end } else { end };
             if !matches!(status, wp::WAITING | wp::JOINING | wp::NO_CARD) || now() >= end {
-                return self.wifi_status(status);
+                self.wifi_status(status);
+                return Some(status);
             }
             let next = now().saturating_add(LOOK_NS);
             while now() < next {
                 if self.read_keys_with(true).1 {
                     out!(self, "{DIM}^C{NORMAL}\n");
-                    return;
+                    return None;
                 }
                 let _ = self.wake.wait(Deadline::At(next));
             }

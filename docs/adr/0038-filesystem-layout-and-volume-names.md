@@ -51,6 +51,7 @@ enforced by directory permissions:
 | `/system` | `system` | the updater only | one per update (A/B, see 3) | always (TFS rule) | the OS image: services, drivers, compositor, bundled apps' code, fonts, themes, translations |
 | `/apps` | one `app-<id>` volume per installed app, in any library (see 4) | the package service only | at most one: the previous version | on | `/apps/<id>/<version>/`: installed apps' code and read-only assets |
 | `/config` | `config` | the settings service only | on save (ADR-0028 section 4) | on | `/config/system/*.conf`, `/config/users/<user>/*.conf`, the app registry and persistent grants (ADR-0037) |
+| `/system/secrets` | `secrets` ([ADR-0048](0048-remembered-wifi-networks.md)) | the services that own a directory in it | none | always | passwords of Wi-Fi networks |
 | `/home/<user>` | `home-<user>`, one per user | that user's session | default retention (24 h / 7 d / 4 w) | on, the user's own key and lock class | the user's files (`Documents`, `Pictures`, `Music`, `Videos`, `Downloads`, `Desktop`) and per-app data (section 5) |
 | `/logs` | `logs` | the log service only | none | on | system and per-app logs, with its own quota so logs can never fill the disk |
 | `/temp` | `temp` | sessions, per app | none | on, **fresh key each boot** | temporary files; destroying the key at boot erases it in O(1) (crypto-erasure, TFS.md) |
