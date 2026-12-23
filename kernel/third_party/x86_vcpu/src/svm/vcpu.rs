@@ -538,6 +538,13 @@ impl<H: X86HostOps> SvmVcpu<H> {
         })
     }
 
+    /// RIP, CR3 and what the CPU says about the access (EXITINFO1), after a nested page fault.
+    pub fn fault_context(&self) -> X86VcpuResult<[u64; 3]> {
+        let info = self.exit_info()?;
+        let cr3 = unsafe { self.vmcb.as_vmcb_ref().state.cr3.get() };
+        Ok([info.guest_rip, cr3, info.exit_info_1])
+    }
+
     pub fn regs(&self) -> &GeneralRegisters {
         &self.world_switch.guest_regs
     }

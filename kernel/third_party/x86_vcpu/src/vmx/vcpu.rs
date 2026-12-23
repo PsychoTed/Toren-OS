@@ -423,6 +423,13 @@ impl<H: X86HostOps> VmxVcpu<H> {
         vmcs::ept_violation_info()
     }
 
+    /// RIP, CR3 and what the CPU says about the access (the exit qualification), after an EPT violation.
+    pub fn fault_context(&self) -> X86VcpuResult<[u64; 3]> {
+        let cr3 = VmcsGuestNW::CR3.read()? as u64;
+        let access = vmcs::VmcsReadOnlyNW::EXIT_QUALIFICATION.read()? as u64;
+        Ok([self.exit_info()?.guest_rip as u64, cr3, access])
+    }
+
     /// Guest general-purpose registers.
     pub fn regs(&self) -> &GeneralRegisters {
         &self.guest_regs

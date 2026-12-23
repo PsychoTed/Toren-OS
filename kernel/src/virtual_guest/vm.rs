@@ -247,6 +247,8 @@ struct Cpu {
     read: Option<Target>,
     /// The guest cannot run again: what every later `vm_run` answers.
     ended: Option<Exit>,
+    /// Its RIP and CR3, and the access in the CPU's words, if it ended by reaching outside its memory.
+    fault: Option<[u64; 3]>,
 }
 
 pub struct Vm {
@@ -340,6 +342,13 @@ impl Vm {
                 Ok(Burst::Exit(exit)) => {
                     if exit.kind >= Exit::SHUTDOWN.kind {
                         cpu.ended = Some(exit);
+                        if let Some([rip, cr3, access]) = cpu.fault {
+                            // Without this nobody can tell a broken guest from a mistake of ours (DOS-259).
+                            crate::println!(
+                                "virtual machine: ended by an access to {:#x}, outside its memory (rip {rip:#x}, cr3 {cr3:#x}, access {access:#x})",
+                                exit.address,
+                            );
+                        }
                     }
                     return Ok(exit);
                 }
@@ -485,7 +494,10 @@ impl Vm {
                 X86VmExit::MmioWrite { addr, width, data } => Exit::access(Exit::MEMORY_WRITE, width, addr.as_usize() as u64, data),
                 X86VmExit::SystemDown => Exit::SHUTDOWN,
                 // An access that cannot be decoded, code outside memory: where it was helps whoever debugs it.
-                X86VmExit::NestedPageFault { addr, .. } => Exit { address: addr.as_usize() as u64, ..Exit::FAILED },
+                X86VmExit::NestedPageFault { addr, .. } => {
+                    cpu.fault = cpu.vcpu.fault_context().ok();
+                    Exit { address: addr.as_usize() as u64, ..Exit::FAILED }
+                }
                 _ => Exit::FAILED,
             };
             return Ok(Burst::Exit(exit));
@@ -628,6 +640,7 @@ fn create(process: &crate::process::Process, description: &Description) -> Resul
         halted: false,
         read: None,
         ended: None,
+        fault: None,
     }).map_err(|_| NO_MEMORY)?;
     TryArc::new(Vm {
         cpu: UnsafeCell::new(cpu),
