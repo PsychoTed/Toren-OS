@@ -245,7 +245,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
 }
 
 /// `wall_clock_set(clock, unix_ns, at)`: at the monotonic time `at` it was `unix_ns`
-/// (`crate::time::set_wall`, ADR-0054).
+/// (`crate::time::set_wall`, ADR-0056).
 fn wall_clock_set([handle, unix_ns, at, rest @ ..]: [u64; 6]) -> (u64, u64) {
     use crate::cap::{Object, rights};
     if rest != [0; 3] {

@@ -155,7 +155,7 @@ fn rtc_offset(rtc: u64, utc: u64) -> i64 {
     0
 }
 
-/// `wall_clock_set` (ABI 0.63, ADR-0054): at the monotonic time `at` it was `unix_ns`. Only
+/// `wall_clock_set` (ABI 0.63, ADR-0056): at the monotonic time `at` it was `unix_ns`. Only
 /// for the holder of the `clock` capability, the network service. The RTC is left alone. A
 /// step of a second or more is a line in the log.
 pub fn set_wall(unix_ns: u64, at: u64) -> bool {

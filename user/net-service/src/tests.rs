@@ -3,7 +3,7 @@
 //! server), and the shared memory ring against itself and a hostile peer.
 
 use crate::net_link::{BYTES, Broken, FRAME_MAX, Ring, SLOTS};
-use crate::ntp::{self, Answer, Clock, Set};
+use crate::ntp::{self, Answer, Clock, Set, Trouble};
 use crate::protocol::*;
 use crate::stack::{CLOCK, Link, Outcome, RANDOM, Stack};
 use proptest::prelude::*;
@@ -715,6 +715,9 @@ fn silent_time_servers_are_asked_less_and_less() {
     let mut clock = Clock::default();
     let sets = run_clock(&mut stack, &mut net, &mut clock, &mut now, 24 * HOUR);
     assert_eq!(sets, []);
+    // The log gets the reason, once.
+    assert_eq!(clock.trouble(), Some(Trouble::NoAnswer));
+    assert_eq!(clock.trouble(), None);
     // Both, about once an hour in the end.
     assert!((40..=70).contains(&net.asked_time), "{}", net.asked_time);
 }
@@ -727,6 +730,7 @@ fn a_server_that_wants_no_questions_gets_none() {
     let mut clock = Clock::default();
     let sets = run_clock(&mut stack, &mut net, &mut clock, &mut now, 23 * HOUR);
     assert_eq!(sets, []);
+    assert_eq!(clock.trouble(), Some(Trouble::Refused));
     // The network's and the named one, once each.
     assert_eq!(net.asked_time, 2);
 }

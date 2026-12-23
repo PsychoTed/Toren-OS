@@ -153,7 +153,9 @@ fn serve(clients: Endpoint, drivers: Endpoint, wall: Option<Handle>) -> Result<(
                     if let (Some(set), Some(wall)) = (set, wall) {
                         // The kernel writes the line in the log, and refuses a time that is
                         // too old. There is nothing else to do then than to ask again later.
-                        let _ = libtoren::wall_clock_set(wall, set.unix_ns, set.at);
+                        if let Err(error) = libtoren::wall_clock_set(wall, set.unix_ns, set.at) {
+                            report(format_args!("net-service: clock not set: {error:?}\n"));
+                        }
                     }
                     again = true;
                 } else if let Some(token) = waiting[slot].take() {
@@ -162,6 +164,12 @@ fn serve(clients: Endpoint, drivers: Endpoint, wall: Option<Handle>) -> Result<(
             }
             if wall.is_some() {
                 clock.poll(&mut attached.stack, now, &mut random);
+                if let Some(trouble) = clock.trouble() {
+                    let why = trouble.text();
+                    report(format_args!(
+                        "net-service: clock not set: {why}; will try again\n"
+                    ));
+                }
             }
             if attached.port.broken {
                 let _ = debug_write("net-service: the network driver broke the protocol\n");

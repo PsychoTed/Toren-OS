@@ -91,7 +91,7 @@ USB adapter / phone          Linux driver VM         native driver, if any
 * **Programs** ask for the status, a name or a ping (`user/net-protocol.rs`). At most eight requests wait
   at a time, for all programs together; a limit per program comes with the sockets.
 * Toren does not answer pings from others.
-* **The clock** (ADR-0054): `net-service` asks a time server when the machine comes online and every four to six hours,
+* **The clock** (ADR-0056): `net-service` asks a time server when the machine comes online and every four to six hours,
   and sets the clock. It asks the servers that the network names (DHCP option 42), otherwise `time.cloudflare.com`, which
   sees the machine's public address and nothing else. `time` in the shell says if the time is from the network.
   `time=off` on the boot line, or `time = "off"` in `toren/boot.conf`, turns it off: then no server is asked. The test case

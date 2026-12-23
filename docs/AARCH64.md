@@ -21,7 +21,7 @@ x86-64 work and is not part of the 0.5 goal.
 | USB with keyboard, mouse and hubs | works in QEMU, with the same driver process as on x86-64 |
 | Storage | the virtio, AHCI, NVMe and SD driver processes pass their tests; files on an SD card are there after a restart |
 | Network | the Pi 5's own port works (`gem-driver`). In QEMU's `virt` also USB adapters |
-| Clock | from the network ([ADR-0054](adr/0054-the-clock-from-the-network.md)); no driver for the Pi 5's own yet, which has no battery as delivered |
+| Clock | from the network ([ADR-0056](adr/0056-the-clock-from-the-network.md)); no driver for the Pi 5's own yet, which has no battery as delivered |
 | Raspberry Pi 5 | starts to the prompt on all four cores (8 GB model). The desktop works, with a USB keyboard and mouse through RP1 |
 
 ## Run and test

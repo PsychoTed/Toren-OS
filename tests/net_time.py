@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The network sets Toren's clock (ADR-0054).
+"""The network sets Toren's clock (ADR-0056).
 
     net_time.py <QEMU monitor socket> <serial log> <our socket> <QEMU's socket>
 

@@ -29,7 +29,7 @@ const SERVER: &str = "net-service";
 const CAP: &str = "net";
 /// The network drivers' endpoint.
 const LINK_CAP: &str = "net-link";
-/// The right to set the wall clock (ADR-0054).
+/// The right to set the wall clock (ADR-0056).
 const CLOCK_CAP: &str = "clock";
 /// Whether the clock is set from the network; `time=off` turns it off ([`keep_own_time`]).
 static NETWORK_TIME: AtomicBool = AtomicBool::new(true);

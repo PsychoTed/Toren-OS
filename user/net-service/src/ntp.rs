@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The clock from the network (ADR-0054): simple NTP (RFC 4330 and RFC 5905 section 14), one
+//! The clock from the network (ADR-0056): simple NTP (RFC 4330 and RFC 5905 section 14), one
 //! question to one server at a time.
 //!
 //! Plain NTP is not signed. Whoever can change the traffic on the way can give a wrong time;
@@ -111,6 +111,31 @@ impl Set {
     }
 }
 
+/// Why a round gave no time, for the log.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Trouble {
+    /// The question could not be sent: no random bytes, or no usable address.
+    NotSent,
+    /// The name lookup of [`SERVER`] failed or got no answer.
+    NoName,
+    NoAnswer,
+    Unfit,
+    Refused,
+}
+
+impl Trouble {
+    #[cfg_attr(test, allow(dead_code))] // `server.rs` writes the line.
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::NotSent => "the question could not be sent",
+            Self::NoName => "the name lookup of time.cloudflare.com failed",
+            Self::NoAnswer => "no answer from the time server",
+            Self::Unfit => "the time server has no good time itself",
+            Self::Refused => "the time server wants no more questions",
+        }
+    }
+}
+
 /// Random bytes; `false`: there are none.
 pub type Random<'r> = &'r mut dyn FnMut(&mut [u8; 16]) -> bool;
 
@@ -127,6 +152,9 @@ pub struct Clock {
     set: Option<Set>,
     /// A large change that waits for a second answer.
     unconfirmed: Option<Set>,
+    looking_up: bool,
+    /// Why the last round failed, and whether the log has it.
+    trouble: Option<(Trouble, bool)>,
 }
 
 impl Clock {
@@ -144,13 +172,30 @@ impl Clock {
             return;
         }
         self.ask_at = None;
+        self.looking_up = false;
         let started = match stack.time_servers().get(self.source) {
-            _ if now < self.barred[self.source] => Err(0),
+            _ if now < self.barred[self.source] => Err(Trouble::Refused),
             Some(&server) => ask(stack, server, now, random),
-            None => stack.resolve_time_server(SERVER, now),
+            None => {
+                self.looking_up = true;
+                stack
+                    .resolve_time_server(SERVER, now)
+                    .map_err(|_| Trouble::NoName)
+            }
         };
-        if started.is_err() {
-            self.failed(stack, now, random);
+        if let Err(trouble) = started {
+            self.failed(trouble, stack, now, random);
+        }
+    }
+
+    /// Why no server gave the time, once for each new reason.
+    pub fn trouble(&mut self) -> Option<Trouble> {
+        match &mut self.trouble {
+            Some((trouble, said @ false)) => {
+                *said = true;
+                Some(*trouble)
+            }
+            _ => None,
         }
     }
 
@@ -172,8 +217,12 @@ impl Clock {
                 let mut bytes = [0; 16];
                 let pick = if random(&mut bytes) { bytes[0] } else { 0 };
                 let server = list[..count].get(usize::from(pick) % count.max(1));
-                if server.is_none_or(|&server| ask(stack, server, now, random).is_err()) {
-                    self.failed(stack, now, random);
+                self.looking_up = false;
+                let asked = server.map_or(Err(Trouble::NoName), |&server| {
+                    ask(stack, server, now, random)
+                });
+                if let Err(trouble) = asked {
+                    self.failed(trouble, stack, now, random);
                 }
                 None
             }
@@ -182,11 +231,19 @@ impl Clock {
             }
             Ok(Outcome::Time(Answer::Refused)) => {
                 self.barred[self.source] = now + BARRED_NS;
-                self.failed(stack, now, random);
+                self.failed(Trouble::Refused, stack, now, random);
+                None
+            }
+            Ok(Outcome::Time(Answer::Unfit)) => {
+                self.failed(Trouble::Unfit, stack, now, random);
                 None
             }
             _ => {
-                self.failed(stack, now, random);
+                let trouble = match self.looking_up {
+                    true => Trouble::NoName,
+                    false => Trouble::NoAnswer,
+                };
+                self.failed(trouble, stack, now, random);
                 None
             }
         }
@@ -201,6 +258,7 @@ impl Clock {
             return None;
         }
         self.unconfirmed = None;
+        self.trouble = None;
         self.set = Some(new);
         self.source = 0;
         self.rounds_failed = 0;
@@ -209,12 +267,16 @@ impl Clock {
     }
 
     /// On to the next server, or a new round later.
-    fn failed(&mut self, stack: &Stack, now: u64, random: Random<'_>) {
+    fn failed(&mut self, trouble: Trouble, stack: &Stack, now: u64, random: Random<'_>) {
         self.source += 1;
         let wait = if self.source <= stack.time_servers().len() {
             NEXT_NS
         } else {
             self.source = 0;
+            // Offline is no trouble with the clock, and has its own line in the log.
+            if stack.online() && self.trouble.is_none_or(|(old, _)| old != trouble) {
+                self.trouble = Some((trouble, false));
+            }
             let wait = RETRY_NS << self.rounds_failed.min(8);
             self.rounds_failed = self.rounds_failed.saturating_add(1);
             with_chance(wait.min(RETRY_MAX_NS), random)
@@ -223,12 +285,14 @@ impl Clock {
     }
 }
 
-fn ask(stack: &mut Stack, server: [u8; 4], now: u64, random: Random<'_>) -> Result<usize, u32> {
+fn ask(stack: &mut Stack, server: [u8; 4], now: u64, random: Random<'_>) -> Result<usize, Trouble> {
     let mut bytes = [0; 16];
     if !random(&mut bytes) {
-        return Err(0);
+        return Err(Trouble::NotSent);
     }
-    stack.ask_time(server, bytes, now)
+    stack
+        .ask_time(server, bytes, now)
+        .map_err(|_| Trouble::NotSent)
 }
 
 /// Up to half as long again, so that machines that started together do not ask together.

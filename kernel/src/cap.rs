@@ -108,7 +108,7 @@ pub enum Kind {
     /// The right to turn its own pages into code (`mem_protect`, ADR-0047,
     /// ABI 0.56).
     NewCode = 16,
-    /// The right to set the wall clock (`wall_clock_set`, ADR-0054, ABI 0.63).
+    /// The right to set the wall clock (`wall_clock_set`, ADR-0056, ABI 0.63).
     Clock = 17,
 }
 
