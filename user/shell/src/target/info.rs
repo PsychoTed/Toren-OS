@@ -13,6 +13,7 @@ use crate::json::Json;
 use crate::text::{Msg, Plain};
 use core::fmt::Write;
 use libtoren::Handle;
+use libtoren::launch::SavedLog;
 use libtoren::sysinfo::{MAX, NONE_U32, Record, Records, kind};
 
 /// Room for all three logs as text: the kernel keeps at most 64, 128 and a few KiB.
@@ -20,11 +21,20 @@ const SAVE_BYTES: usize = 512 * 1024;
 const SAVE_AT: u64 = 0x15_0000_0000;
 
 /// The kernel's answer to `log save`: a file's name, or what went wrong.
-struct Name([u8; 160], usize);
+pub(super) struct Name([u8; 160], usize);
+
+/// Whether there is a file, or the number of the reason why not, with the kernel's text.
+pub(super) type Written = (Result<(), u8>, Name);
+
+impl Name {
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.0[..self.1]
+    }
+}
 
 impl core::fmt::Display for Name {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(core::str::from_utf8(&self.0[..self.1]).unwrap_or("?"))
+        f.write_str(core::str::from_utf8(self.bytes()).unwrap_or("?"))
     }
 }
 
@@ -913,22 +923,26 @@ impl Shell {
             self.t(Msg::LogSaving)
         );
         self.out.flush();
-        let result = self.write_log(launcher);
-        // Also when the text could not be made: from here on it goes to the screen.
-        self.out.file = None;
-        // SAFETY: only `write_log` maps there, and the slice went with `file`.
-        let _ = unsafe { libtoren::mem_unmap(libtoren::window(SAVE_AT), SAVE_BYTES as u64) };
-        match result {
-            Ok((true, name)) => out!(self, "{} TOREN-LOGS\\{name}\n", self.t(Msg::LogSaved)),
-            Ok((false, why)) => out!(self, "{RED}{}: {why}{NORMAL}\n", self.t(Msg::LogNotSaved)),
+        match self.write_log(launcher) {
+            Ok((Ok(()), name)) => out!(self, "{} TOREN-LOGS\\{name}\n", self.t(Msg::LogSaved)),
+            Ok((Err(_), why)) => out!(self, "{RED}{}: {why}{NORMAL}\n", self.t(Msg::LogNotSaved)),
             Err(e) => out!(self, "{RED}{}: {e:?}{NORMAL}\n", self.t(Msg::LogNotSaved)),
         }
     }
 
-    fn write_log(&mut self, launcher: Handle) -> Result<(bool, Name), libtoren::Error> {
+    pub(super) fn write_log(&mut self, launcher: Handle) -> Result<Written, libtoren::Error> {
+        let result = self.write_log_text(launcher);
+        // Also when the text could not be made: from here on it goes to the screen.
+        self.out.file = None;
+        // SAFETY: only `write_log_text` maps there, and the slice went with `file`.
+        let _ = unsafe { libtoren::mem_unmap(libtoren::window(SAVE_AT), SAVE_BYTES as u64) };
+        result
+    }
+
+    fn write_log_text(&mut self, launcher: Handle) -> Result<Written, libtoren::Error> {
         let object = libtoren::mem_create((SAVE_BYTES / 4096) as u64)?;
         let at = libtoren::window(SAVE_AT);
-        // SAFETY: nothing else is mapped at SAVE_AT, and the pages stay until `save_log` has
+        // SAFETY: nothing else is mapped at SAVE_AT, and the pages stay until `write_log` has
         // dropped the slice.
         let room = unsafe {
             libtoren::mem_map_object(object.handle(), at, true)?;
@@ -945,17 +959,18 @@ impl Shell {
         self.out.flush();
         let len = self.out.file.take().map_or(0, Plain::finish);
         let mut name = Name([0; 160], 0);
-        let (saved, n) =
+        let answer =
             libtoren::launch::save_log(launcher, object.handle(), len as u32, &mut name.0)?;
+        let (saved, n) = match answer {
+            SavedLog::File(len) => (Ok(()), len),
+            SavedLog::Nothing { reason, len } => (Err(reason), len),
+        };
         name.1 = n;
         Ok((saved, name))
     }
 
     fn turn_hardware_log(&mut self, json: bool, on: bool) {
-        let result = self
-            .system_info
-            .ok_or(libtoren::Error::CapDenied)
-            .and_then(|system| libtoren::hwlog::turn(system, on));
+        let result = self.hardware_log(on);
         if json {
             self.json(|j| {
                 j.begin_obj().field_bool("ok", result.is_ok());
@@ -981,16 +996,26 @@ impl Shell {
         }
     }
 
-    /// The `last` lines of the system or the hardware log (`sys_info` kinds 14 and 15, ADR-0046).
-    fn log_lines(&mut self, json: bool, kind: u64, last: u64) {
-        // Past the end: only the totals.
+    pub(super) fn hardware_log(&self, on: bool) -> Result<(), libtoren::Error> {
+        let system = self.system_info.ok_or(libtoren::Error::CapDenied)?;
+        libtoren::hwlog::turn(system, on)
+    }
+
+    /// How many lines the system or the hardware log ever got and lost, and whether it is on.
+    pub(super) fn log_totals(&mut self, kind: u64) -> Option<(u64, u64, bool)> {
         let mut totals = None;
+        // Past the end: only the totals.
         self.info(kind, u64::MAX, |_, mut records, _| {
             totals = records
                 .find(|r| r.tag == 1)
                 .map(|r| (r.u64(0), r.u64(8), r.u64(16) != 0));
         });
-        let Some((total, dropped, on)) = totals else {
+        totals
+    }
+
+    /// The `last` lines of the system or the hardware log (`sys_info` kinds 14 and 15, ADR-0046).
+    fn log_lines(&mut self, json: bool, kind: u64, last: u64) {
+        let Some((total, dropped, on)) = self.log_totals(kind) else {
             return;
         };
         if total == 0 && !on && !json {

@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! The shell without a console: the log worker (ADR-0046 section 5, `kernel/src/log_worker.rs`).
+//! It turns the hardware log on or off and saves the logs for the Settings app, which gets no line
+//! of them. A file it saves is the one of `log save`.
+
+use super::{Shell, arg};
+use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, startup::Startup};
+use libtoren::{clock_get, sysinfo::kind};
+use toren_settings::logs::{Answer, MESSAGE_BYTES, Name, Request, Trouble};
+use toren_settings::{Client, Key, Value};
+
+/// As for the shell's own settings: a save writes a file and renames it.
+const SETTINGS_NS: u64 = 9_000_000_000;
+
+pub fn run(startup: &Startup<'_>, logs: Handle) -> u32 {
+    let Ok(wake) = Notification::create() else {
+        return 1;
+    };
+    let Some(mut shell) = Shell::new(startup, None, Notification(wake.handle())) else {
+        return 1;
+    };
+    shell.apply_saved_log_choice(startup.args());
+    // The app has ended when its sender is gone.
+    u32::from(shell.serve(Endpoint(logs)) != Error::PeerDead)
+}
+
+impl Shell {
+    /// Turn the hardware log off if that is the user's saved choice. The kernel asks one program
+    /// per boot to do it (`hwlog=saved`).
+    pub(super) fn apply_saved_log_choice(&mut self, args: &str) {
+        if arg(args, "hwlog") == Some("saved")
+            && let Some(settings) = self.settings
+            && let Ok((Value::HardwareLog(false), _)) =
+                Client(Endpoint(settings)).get(Key::HardwareLog, deadline())
+        {
+            let _ = self.hardware_log(false);
+        }
+    }
+
+    /// Answer requests until receiving fails, and return why.
+    fn serve(&mut self, endpoint: Endpoint) -> Error {
+        loop {
+            let mut buf = [0; MESSAGE_BYTES];
+            let (mut token, request) = {
+                let mut message = match Message::new(&mut buf) {
+                    Ok(message) => message,
+                    Err(error) => return error,
+                };
+                match endpoint.recv(&mut message, Deadline::Never) {
+                    // The endpoint has no GRANT: a request never carries a capability.
+                    Ok(token) => (token, Request::decode(message.bytes())),
+                    Err(error) => return error,
+                }
+            };
+            let (Some(request), true) = (request, token.capacity() >= MESSAGE_BYTES) else {
+                // Not a request, or no room for its answer: do nothing silently.
+                if let Ok(empty) = Message::new(&mut [0]) {
+                    let _ = token.reply(empty);
+                }
+                continue;
+            };
+            let answer = self.answer(request);
+            if let Ok(reply) = answer.message(&mut buf) {
+                // An app that is gone does not stop the worker: the next `recv` does.
+                let _ = token.reply(reply);
+            }
+        }
+    }
+
+    fn answer(&mut self, request: Request) -> Answer {
+        match request {
+            Request::State => {
+                Answer::State(self.log_totals(kind::HARDWARE_LOG).map(|(_, _, on)| on))
+            }
+            Request::Turn(on) => {
+                let done = self.hardware_log(on).is_ok();
+                let kept = done
+                    && self.settings.is_some_and(|settings| {
+                        Client(Endpoint(settings))
+                            .set(Value::HardwareLog(on), deadline())
+                            .is_ok()
+                    });
+                Answer::Turned { done, kept }
+            }
+            Request::Save => Answer::Save(match self.launcher.map(|l| self.write_log(l)) {
+                Some(Ok((Ok(()), name))) => Name::new(name.bytes()).ok_or(Trouble::Other),
+                Some(Ok((Err(reason), _))) => Err(Trouble::from_number(reason)),
+                None | Some(Err(_)) => Err(Trouble::Other),
+            }),
+        }
+    }
+}
+
+fn deadline() -> Deadline {
+    clock_get().map_or(Deadline::Now, |now| {
+        Deadline::At(now.saturating_add(SETTINGS_NS))
+    })
+}

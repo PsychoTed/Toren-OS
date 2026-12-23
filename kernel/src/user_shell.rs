@@ -111,6 +111,25 @@ pub fn start_on_pty() -> Result<(crate::mm::tryarc::TryArc<terminal::ConsoleHost
     Ok((host, shell))
 }
 
+/// The arguments of a shell and of the log worker, which is a shell without a console
+/// (`crate::programs::log_worker`). `settings`: it can read the saved settings, so the first one
+/// applies the choice about the hardware log.
+pub fn common_args(settings: bool) -> alloc::string::String {
+    let mut buf = [0u8; 48];
+    alloc::format!(
+        "lang={} version={} commit={} arch={} cpu={}{}",
+        match lang().as_str() {
+            "" => "en",
+            l => l,
+        },
+        OS_VERSION,
+        OS_COMMIT,
+        arch::NAME,
+        arch::cpu_model(&mut buf).replace(' ', "_"),
+        if settings && crate::syslog::take_choice() { " hwlog=saved" } else { "" },
+    )
+}
+
 fn start_module(name: &str, terminal: &crate::mm::tryarc::TryArc<Terminal>, script: bool) -> Result<Arc<crate::process::Process>, Error> {
     let Some(Target::Module(module)) = find_any(name) else { return Err(Error::NotInstalled) };
     let spawner = crate::programs::spawn::Spawner::create(CHILDREN).ok_or(Error::NoMemory)?;
@@ -141,11 +160,13 @@ fn start_module(name: &str, terminal: &crate::mm::tryarc::TryArc<Terminal>, scri
             false
         }
     };
+    let mut choice = false;
     // `theme` and `settings` (ADR-0028): the same send-only `settings`
     // grant as the GUI terminal, never `settings-desktop`. Not on the
     // install boot, whose files are the installer's, not the user's.
     if files && !crate::fs::install_boot() && let Some(settings) = crate::settings::client_grant() {
         grants.push(settings);
+        choice = true;
     }
     if !crate::fs::install_boot() && let Some(net) = crate::net::client_grant() {
         grants.push(net);
@@ -166,20 +187,12 @@ fn start_module(name: &str, terminal: &crate::mm::tryarc::TryArc<Terminal>, scri
     let image = BootModuleGrant::find(crate::fs::CLIENT, "image-tfs-client", IMAGE_MAX);
     // `rhai` (ADR-0040): only with a file service, where scripts are read from.
     let rhai = if files { BootModuleGrant::find(RHAI, "image-rhai", IMAGE_MAX) } else { None };
-    let mut buf = [0u8; 48];
     let args = alloc::format!(
-        "lang={} tfs-client={} fsread={} rhai={} version={} commit={} arch={} cpu={}{}{}",
-        match lang().as_str() {
-            "" => "en",
-            l => l,
-        },
+        "{} tfs-client={} fsread={} rhai={}{}{}",
+        common_args(choice),
         image.as_ref().map_or(0, |i| i.len()),
         fsread.as_ref().map_or(0, |i| i.len()),
         rhai.as_ref().map_or(0, |i| i.len()),
-        OS_VERSION,
-        OS_COMMIT,
-        arch::NAME,
-        arch::cpu_model(&mut buf).replace(' ', "_"),
         if script { " script=json" } else { "" },
         if crate::fs::install_boot() { " install" } else { "" },
     );

@@ -235,8 +235,9 @@ record the last line, then try the relevant bypass independently.
   stages. PCI tracing reports MCFG ranges, each bus mapping, the first
   config-space access for a BDF and the BAR inventory of each function.
 - `hwlog` (the entry **hardware log**, a normal boot) shows the lines of the hardware log on the
-  screen, each beginning with `hw`. The log itself (`log hw`) is on in every boot: what the kernel and the drivers do with
-  the hardware, step by step ([ADR-0046](adr/0046-logs-for-crashes-the-system-and-the-hardware.md)).
+  screen, each beginning with `hw`. The log itself (`log hw`) is on in every boot unless
+  it is turned off in Settings, and here always: what the kernel and the drivers do with the hardware, step by step
+  ([ADR-0046](adr/0046-logs-for-crashes-the-system-and-the-hardware.md)).
 - `pci=off` skips enumeration and BAR inventory. Devices are unavailable
   through the PCI driver interface in this mode.
 - `nosmp` leaves secondary CPUs parked and keeps Limine memory they may

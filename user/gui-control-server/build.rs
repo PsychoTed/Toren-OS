@@ -212,17 +212,20 @@ mod apps {
     /// (docs/ABI.md, "Session launcher"). `window` is the reason an app is
     /// launched from the desktop at all, so it must be asked for.
     /// `home` is `picker::GRANT_HOME`, which the kernel never gets.
-    const GRANTS: [(&str, u32); 7] = [
+    const GRANTS: [(&str, u32); 8] = [
         ("window", 0),
         ("settings-read", 1 << 0),
         ("keymap", 1 << 1),
         ("files", 1 << 2),
         ("files-rw", 1 << 3),
         ("theme-import", 1 << 4),
+        ("logs", 1 << 5),
         ("home", 1 << 31),
     ];
     /// The one app that may ask the import worker (ADR-0043).
     const THEME_IMPORT: &str = "settings";
+    /// The one app that may ask the log worker (ADR-0046).
+    const LOGS: &str = "settings";
     /// The one app that may have the whole home folder (ADR-0045).
     const HOME: &str = "files";
     /// The freedesktop.org main categories (Desktop Menu Specification),
@@ -351,6 +354,10 @@ mod apps {
         assert!(
             bits & 1 << 4 == 0 || id == THEME_IMPORT,
             "{name}: `theme-import` is for `{THEME_IMPORT}` only"
+        );
+        assert!(
+            bits & 1 << 5 == 0 || id == LOGS,
+            "{name}: `logs` is for `{LOGS}` only"
         );
         assert!(
             bits & 1 << 31 == 0 || (id == HOME && bits & 1 << 2 == 0),

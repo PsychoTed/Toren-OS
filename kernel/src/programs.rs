@@ -616,8 +616,12 @@ fn wallpaper_unavailable(reason: &str, value: u64) -> Option<Grant<'static>> {
 
 #[path = "session_launcher.rs"]
 pub(crate) mod session_launcher;
+#[path = "session_worker.rs"]
+mod session_worker;
 #[path = "theme_import.rs"]
 mod theme_import;
+#[path = "log_worker.rs"]
+mod log_worker;
 #[path = "spawn.rs"]
 pub(crate) mod spawn;
 

@@ -71,6 +71,7 @@ mod target {
     mod info;
     mod launch;
     mod linux;
+    mod logs;
     mod net;
     #[cfg(feature = "test-theme-reader")]
     mod reader_test;
@@ -400,7 +401,8 @@ mod target {
 
     /// Console output, buffered; `console_write` takes 4096 bytes at most.
     struct Out {
-        console: Handle,
+        /// `None` for the log worker: what does not go to `file` is not shown.
+        console: Option<Handle>,
         buf: [u8; 1024],
         len: usize,
         /// `log save`: the text goes here instead.
@@ -412,8 +414,10 @@ mod target {
             if self.len > 0 {
                 if let Some(file) = &mut self.file {
                     file.add(&self.buf[..self.len]);
-                } else if let Ok(s) = core::str::from_utf8(&self.buf[..self.len]) {
-                    let _ = console_write(self.console, s);
+                } else if let Some(console) = self.console
+                    && let Ok(s) = core::str::from_utf8(&self.buf[..self.len])
+                {
+                    let _ = console_write(console, s);
                 }
                 self.len = 0;
             }
@@ -549,6 +553,9 @@ mod target {
     fn run(startup: Startup<'_>) -> u32 {
         #[cfg(feature = "test-theme-reader")]
         reader_test::run(&startup);
+        if let Some(logs) = startup.capability("logs") {
+            return logs::run(&startup, logs);
+        }
         let Some(console) = startup.capability("console") else {
             let _ = libtoren::debug_write("shell: FAIL no console capability\n");
             return 1;
@@ -560,63 +567,11 @@ mod target {
         if console_bind(console, Some((notify, KEYS))).is_err() {
             return 1;
         }
-        let Some(history) = history() else {
+        let args = startup.args();
+        let Some(mut shell) = Shell::new(&startup, Some(console), notify) else {
             return 1;
         };
-        let args = startup.args();
-        let tfs_client = startup.capability("image-tfs-client").zip(
-            arg(args, "tfs-client")
-                .and_then(|n| n.parse().ok())
-                .filter(|&n| n > 0),
-        );
-        let fsread = startup.capability("image-fsread").zip(
-            arg(args, "fsread")
-                .and_then(|n| n.parse().ok())
-                .filter(|&n| n > 0),
-        );
-        let rhai = startup.capability("image-rhai").zip(
-            arg(args, "rhai")
-                .and_then(|n| n.parse().ok())
-                .filter(|&n| n > 0),
-        );
-        let mut shell = Shell {
-            out: Out {
-                console,
-                buf: [0; 1024],
-                len: 0,
-                file: None,
-            },
-            lang: arg(args, "lang")
-                .and_then(Lang::from_code)
-                .unwrap_or(Lang::En),
-            history,
-            pending: [0; PENDING],
-            head: 0,
-            count: 0,
-            wake: notify,
-            spawner: startup.capability("spawner"),
-            new_code: startup.capability("new-code"),
-            copier: startup.capability("copier"),
-            tfs: startup.capability("tfs"),
-            power: startup.capability("power"),
-            system_info: startup.capability("system-info"),
-            launcher: startup.capability("launcher"),
-            settings: startup.capability("settings"),
-            net: startup.capability("net"),
-            wifi: startup.capability("wifi"),
-            info_buf: info::buffer(),
-            tfs_client,
-            foreign: startup.capability("block-ro"),
-            foreign_write: startup.capability("block-fat"),
-            fsread,
-            rhai,
-            version: Text::new(arg(args, "version").unwrap_or("?")),
-            commit: Text::new(arg(args, "commit").unwrap_or("?")),
-            arch: Text::new(arg(args, "arch").unwrap_or("?")),
-            cpu: Text::new(arg(args, "cpu").unwrap_or("?")),
-            exit: false,
-            script: arg(args, "script") == Some("json"),
-        };
+        shell.apply_saved_log_choice(args);
         // The greeting under the kernel's boot banner, in the user's language.
         if !shell.script {
             let (motd, help) = (shell.t(Msg::Motd), shell.t(Msg::TypeHelp));
@@ -642,6 +597,70 @@ mod target {
     }
 
     impl Shell {
+        /// `console`: `None` for the log worker (`logs.rs`). Once per process: the history and
+        /// the answer buffer are handed out only once.
+        fn new(
+            startup: &Startup<'_>,
+            console: Option<Handle>,
+            notify: Notification,
+        ) -> Option<Self> {
+            let history = history()?;
+            let args = startup.args();
+            let tfs_client = startup.capability("image-tfs-client").zip(
+                arg(args, "tfs-client")
+                    .and_then(|n| n.parse().ok())
+                    .filter(|&n| n > 0),
+            );
+            let fsread = startup.capability("image-fsread").zip(
+                arg(args, "fsread")
+                    .and_then(|n| n.parse().ok())
+                    .filter(|&n| n > 0),
+            );
+            let rhai = startup.capability("image-rhai").zip(
+                arg(args, "rhai")
+                    .and_then(|n| n.parse().ok())
+                    .filter(|&n| n > 0),
+            );
+            Some(Shell {
+                out: Out {
+                    console,
+                    buf: [0; 1024],
+                    len: 0,
+                    file: None,
+                },
+                lang: arg(args, "lang")
+                    .and_then(Lang::from_code)
+                    .unwrap_or(Lang::En),
+                history,
+                pending: [0; PENDING],
+                head: 0,
+                count: 0,
+                wake: notify,
+                spawner: startup.capability("spawner"),
+                new_code: startup.capability("new-code"),
+                copier: startup.capability("copier"),
+                tfs: startup.capability("tfs"),
+                power: startup.capability("power"),
+                system_info: startup.capability("system-info"),
+                launcher: startup.capability("launcher"),
+                settings: startup.capability("settings"),
+                net: startup.capability("net"),
+                wifi: startup.capability("wifi"),
+                info_buf: info::buffer(),
+                tfs_client,
+                foreign: startup.capability("block-ro"),
+                foreign_write: startup.capability("block-fat"),
+                fsread,
+                rhai,
+                version: Text::new(arg(args, "version").unwrap_or("?")),
+                commit: Text::new(arg(args, "commit").unwrap_or("?")),
+                arch: Text::new(arg(args, "arch").unwrap_or("?")),
+                cpu: Text::new(arg(args, "cpu").unwrap_or("?")),
+                exit: false,
+                script: arg(args, "script") == Some("json"),
+            })
+        }
+
         fn t(&self, msg: Msg) -> &'static str {
             t(self.lang, msg)
         }
@@ -672,7 +691,7 @@ mod target {
         /// (and not kept) when `take_ctrl_c`. Returns keys read.
         fn read_keys_with(&mut self, take_ctrl_c: bool) -> (usize, bool) {
             let mut keys = [0u32; 32];
-            let Ok(n) = console_read(self.out.console, &mut keys) else {
+            let Some(Ok(n)) = self.out.console.map(|c| console_read(c, &mut keys)) else {
                 return (0, false);
             };
             let mut ctrl_c = false;
