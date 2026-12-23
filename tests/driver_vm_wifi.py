@@ -15,6 +15,17 @@ import sys
 import time
 from pathlib import Path
 
+# These programs print when they have something to say, also after the prompt and in the middle of what is typed. If
+# the cursor was not at the start of a line, a line break of their own comes first.
+NEWS = rb"(?:^(?:net-service|vm-host): [^\n]*\n)+"
+
+
+def seen(what, screen):
+    """Whether `what` is on the screen, as it is or without the news."""
+    without = [re.sub(before + NEWS, b"", screen, flags=re.M) for before in (b"", rb"\n+")]
+    return any(re.search(what, text) for text in [screen, *without])
+
+
 KEYS = {" ": "spc", "-": "minus", "/": "slash"}
 
 
@@ -29,7 +40,7 @@ def main():
     def wait_for(what, start, seconds):
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
-            if re.search(what, text()[start:]):
+            if seen(what, text()[start:]):
                 return
             time.sleep(0.05)
         raise TimeoutError(f"no {what} after {seconds} s; the output so far:\n{text()[start:].decode(errors='replace')}")
@@ -81,8 +92,7 @@ def main():
             for key, answer in (("n", rb"n\n"), ("y", rb"y\nRemembered[^\n]*\n")):
                 start = len(text())
                 join("toren-test", "correct horse", b"Connected")
-                # Another program's line may follow the question.
-                wait_for(rb"\nRemember this network\? \[y/N\] ", start, 10)
+                wait_for(rb"\nRemember this network\? \[y/N\] $", start, 10)
                 start = len(text())
                 connection.sendall(f"sendkey {key} 40\n".encode())
                 wait_for(answer + rb"(?s:.*)toren:/> $", start, 10)
