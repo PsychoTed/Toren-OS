@@ -34,6 +34,10 @@
 //! but only the holder of the promise can get them: every other allocation
 //! fails as if they were gone. Single pages only, so that fragmentation
 //! cannot break a promise.
+//!
+//! **Accounts (ADR-0039, section 1).** Every allocated page and every promised one is
+//! counted in the [`Account`] that asked for it. The page itself says which
+//! (its metadata byte), so it leaves the right one whoever frees it.
 
 use super::{PAGE_SIZE, phys_to_virt};
 use crate::limine::{self, MEMMAP_ACPI_RECLAIMABLE, MEMMAP_BOOTLOADER_RECLAIMABLE, MEMMAP_USABLE, MemmapEntry};
@@ -63,10 +67,15 @@ fn zone(pfn: u64) -> usize {
 }
 // Metadata per sida:
 // 0..=MAX_ORDER        början på ett ledigt block av den storleken
-const ALLOC_HEAD: u8 = 0x40; // | order: början på ett allokerat block
+/// `| account << 4 | order`: the first page of an allocated block.
+const ALLOC_HEAD: u8 = 0x40;
+/// The first page of the largest block of the last account.
+const ALLOC_HEAD_LAST: u8 = Account::Apps.head(MAX_ORDER);
 const ALLOC_TAIL: u8 = 0x80; // inne i ett allokerat block
 /// `ALLOC_TAIL + n`: one allocated page with `n` owners, from 2 to `MAX_OWNERS`. With one owner it is
 /// `ALLOC_HEAD`, as any page. For each owner after the first, one page is promised (`Buddy::share`).
+/// Only pages of [`Account::Apps`] have several owners.
+const ONE_OWNER: u8 = Account::Apps.head(0);
 const SHARED_BY_2: u8 = ALLOC_TAIL + 2;
 const SHARED_BY_MAX: u8 = ALLOC_TAIL + MAX_OWNERS;
 /// More than there can be processes that share a page, and far from the values below.
@@ -75,6 +84,40 @@ const ACPI_PENDING: u8 = 0xFC;
 const BOOTLOADER_PENDING: u8 = 0xFD;
 const FREE_TAIL: u8 = 0xFE; // inne i ett ledigt block
 const UNMANAGED: u8 = 0xFF; // inte i allokatorn (kärnan, metadatan, ...)
+
+/// Who memory is for (ADR-0039, section 1).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Account {
+    /// The kernel itself: its heap, stacks and page tables.
+    Kernel,
+    /// The programs that must go on working when memory is short, so that the user can end the one that
+    /// took it (`programs::TRUSTED`).
+    Trusted,
+    /// Every other program.
+    Apps,
+}
+
+impl Account {
+    const COUNT: usize = 3;
+
+    const fn head(self, order: usize) -> u8 {
+        ALLOC_HEAD | (self as u8) << 4 | order as u8
+    }
+
+    /// The account and the order of the allocated block whose first page has `meta`.
+    fn of_head(meta: u8) -> Option<(Account, usize)> {
+        if !(ALLOC_HEAD..=ALLOC_HEAD_LAST).contains(&meta) {
+            return None;
+        }
+        let account = match (meta - ALLOC_HEAD) >> 4 {
+            0 => Account::Kernel,
+            1 => Account::Trusted,
+            _ => Account::Apps,
+        };
+        Some((account, usize::from(meta & 0xF)))
+    }
+}
 
 #[repr(C)]
 struct Node {
@@ -90,19 +133,47 @@ struct Buddy {
     free: u64,
     /// Of the free pages, those that belong to a [`Promise`]. Never more than `free`.
     promised: u64,
+    /// Pages allocated or promised, for each [`Account`].
+    charged: [u64; Account::COUNT],
+    /// The most that [`Account::Trusted`] has had.
+    trusted_peak: u64,
     boot_denied: u64,
 }
 
 unsafe impl Send for Buddy {}
 
-static BUDDY: Mutex<Buddy> =
-    Mutex::new(Buddy { meta: core::ptr::null_mut(), frames: 0, heads: [[NONE; MAX_ORDER + 1]; 2], total: 0, free: 0, promised: 0, boot_denied: 0 });
+static BUDDY: Mutex<Buddy> = Mutex::new(Buddy::empty());
 
 fn node(pfn: u64) -> *mut Node {
     phys_to_virt(pfn * PAGE_SIZE) as *mut Node
 }
 
 impl Buddy {
+    const fn empty() -> Buddy {
+        Buddy {
+            meta: core::ptr::null_mut(),
+            frames: 0,
+            heads: [[NONE; MAX_ORDER + 1]; 2],
+            total: 0,
+            free: 0,
+            promised: 0,
+            charged: [0; Account::COUNT],
+            trusted_peak: 0,
+            boot_denied: 0,
+        }
+    }
+
+    fn charge(&mut self, account: Account, pages: u64) {
+        self.charged[account as usize] += pages;
+        if account == Account::Trusted {
+            self.trusted_peak = self.trusted_peak.max(self.charged[Account::Trusted as usize]);
+        }
+    }
+
+    fn uncharge(&mut self, account: Account, pages: u64) {
+        self.charged[account as usize] -= pages;
+    }
+
     fn meta(&self, pfn: u64) -> u8 {
         unsafe { *self.meta.add(pfn as usize) }
     }
@@ -148,18 +219,24 @@ impl Buddy {
         self.free - self.promised >= 1 << order
     }
 
-    fn promise(&mut self, pages: u64) -> bool {
+    fn promise(&mut self, pages: u64, account: Account) -> bool {
         let ok = self.free - self.promised >= pages;
         if ok {
             self.promised += pages;
+            self.charge(account, pages);
         }
         ok
     }
 
-    /// One of the promised pages. There is always one: any free block will do.
-    fn alloc_promised(&mut self) -> Option<u64> {
-        self.promised -= 1;
-        self.alloc(0)
+    fn give_back(&mut self, pages: u64, account: Account) {
+        self.promised -= pages;
+        self.uncharge(account, pages);
+    }
+
+    /// One of the pages promised to `account`. There is always one: any free block will do.
+    fn alloc_promised(&mut self, account: Account) -> Option<u64> {
+        self.give_back(1, account);
+        self.alloc(0, account)
     }
 
     /// One more owner for the allocated page `pfn`, and the promise of a page, for when one of them
@@ -167,11 +244,11 @@ impl Buddy {
     /// has all the owners that can be counted.
     fn share(&mut self, pfn: u64) -> bool {
         let shared = match self.meta(pfn) {
-            ALLOC_HEAD => SHARED_BY_2,
+            ONE_OWNER => SHARED_BY_2,
             m @ SHARED_BY_2..SHARED_BY_MAX => m + 1,
             _ => return false,
         };
-        let ok = self.promise(1);
+        let ok = self.promise(1, Account::Apps);
         if ok {
             self.set_meta(pfn, shared);
         }
@@ -185,7 +262,7 @@ impl Buddy {
     /// One owner less for `pfn`, if it has several. Its promise is the caller's.
     fn leave(&mut self, pfn: u64) -> bool {
         let left = match self.meta(pfn) {
-            SHARED_BY_2 => ALLOC_HEAD,
+            SHARED_BY_2 => ONE_OWNER,
             m @ SHARED_BY_2..=SHARED_BY_MAX => m - 1,
             _ => return false,
         };
@@ -202,41 +279,47 @@ impl Buddy {
         None
     }
 
-    fn alloc(&mut self, order: usize) -> Option<u64> {
+    fn alloc(&mut self, order: usize, account: Account) -> Option<u64> {
         if !self.can_spare(order) {
             return None;
         }
         let (pfn, k) = self.find_general_block(order)?;
-        Some(self.take_block(pfn, k, order))
+        Some(self.take_block(pfn, k, order, account))
     }
 
-    fn alloc_dma32(&mut self, order: usize) -> Option<u64> {
+    fn alloc_dma32(&mut self, order: usize, account: Account) -> Option<u64> {
         if !self.can_spare(order) {
             return None;
         }
         let k = (order..=MAX_ORDER).find(|&k| self.heads[LOW][k] != NONE)?;
-        Some(self.take_block(self.heads[LOW][k], k, order))
+        Some(self.take_block(self.heads[LOW][k], k, order, account))
     }
 
-    fn take_block(&mut self, pfn: u64, mut k: usize, order: usize) -> u64 {
+    fn take_block(&mut self, pfn: u64, mut k: usize, order: usize, account: Account) -> u64 {
         self.remove(k, pfn);
         while k > order {
             k -= 1;
             self.push(k, pfn + (1 << k));
         }
         self.free -= 1 << order;
-        self.mark(pfn, order, ALLOC_HEAD | order as u8, ALLOC_TAIL);
+        self.charge(account, 1 << order);
+        self.mark(pfn, order, account.head(order), ALLOC_TAIL);
         pfn
     }
 
     /// Kontrollera att `pfn` är början på ett allokerat block om 2^order sidor.
-    fn check_free(&self, pfn: u64, order: usize) -> Result<(), crate::panic::Bug> {
+    /// The account it is in.
+    fn check_free(&self, pfn: u64, order: usize) -> Result<Account, crate::panic::Bug> {
         use crate::panic::Bug;
         if order > MAX_ORDER || pfn >= self.frames || pfn & ((1 << order) - 1) != 0 {
             return Err(Bug::FrameInvalid);
         }
-        match self.meta(pfn) {
-            m if m == ALLOC_HEAD | order as u8 => Ok(()),
+        let meta = self.meta(pfn);
+        match Account::of_head(meta) {
+            Some((account, of)) if of == order => return Ok(account),
+            _ => {}
+        }
+        match meta {
             m if m <= MAX_ORDER as u8 || m == FREE_TAIL => Err(Bug::FrameDoubleFree),
             _ => Err(Bug::FrameInvalid),
         }
@@ -266,7 +349,6 @@ impl Buddy {
                 k -= 1;
             }
             self.total += 1 << k;
-            self.mark(p, k, ALLOC_HEAD | k as u8, ALLOC_TAIL);
             self.free(p, k);
             p += 1 << k;
         }
@@ -591,10 +673,15 @@ impl PhysicalBlock {
 
 /// Allokera 2^order sammanhängande, nollställda sidor.
 pub fn alloc_block(order: usize) -> Option<PhysicalBlock> {
+    alloc_block_for(Account::Kernel, order)
+}
+
+/// 2^order zeroed pages in a row for `account`.
+pub fn alloc_block_for(account: Account, order: usize) -> Option<PhysicalBlock> {
     if order > MAX_ORDER {
         return None;
     }
-    let pfn = BUDDY.lock().alloc(order);
+    let pfn = BUDDY.lock().alloc(order, account);
     let Some(pfn) = pfn else {
         let free = {
             let b = BUDDY.lock();
@@ -612,12 +699,12 @@ pub fn alloc_block(order: usize) -> Option<PhysicalBlock> {
     Some(PhysicalBlock { phys, order: order as u8 })
 }
 
-/// Allocate a naturally aligned, zeroed block wholly below 4 GiB.
-pub fn alloc_dma32(order: usize) -> Option<PhysicalBlock> {
+/// Allocate a naturally aligned, zeroed block wholly below 4 GiB, for `account`.
+pub fn alloc_dma32(account: Account, order: usize) -> Option<PhysicalBlock> {
     if order > MAX_ORDER {
         return None;
     }
-    let pfn = BUDDY.lock().alloc_dma32(order)?;
+    let pfn = BUDDY.lock().alloc_dma32(order, account)?;
     let phys = pfn * PAGE_SIZE;
     // SAFETY: the allocator owns the entire block and has not published it.
     unsafe { core::ptr::write_bytes(phys_to_virt(phys), 0, (PAGE_SIZE << order) as usize) };
@@ -626,24 +713,34 @@ pub fn alloc_dma32(order: usize) -> Option<PhysicalBlock> {
 
 /// En nollställd sida.
 pub fn alloc() -> Option<PhysicalBlock> {
-    alloc_block(0)
+    alloc_for(Account::Kernel)
+}
+
+/// A zeroed page for `account`.
+pub fn alloc_for(account: Account) -> Option<PhysicalBlock> {
+    alloc_block_for(account, 0)
 }
 
 /// Pages that will be there when they are needed. Dropping it gives back those that were not taken.
 pub struct Promise {
     pages: u64,
+    account: Account,
 }
 
 impl Promise {
-    /// Of no pages.
-    pub const fn new() -> Self {
-        Self { pages: 0 }
+    /// Of no pages. Those that are added are for `account`.
+    pub const fn new(account: Account) -> Self {
+        Self { pages: 0, account }
+    }
+
+    pub fn account(&self) -> Account {
+        self.account
     }
 
     /// Promise so many more pages. False, and nothing changed, if there are not that many.
     #[must_use]
     pub fn add(&mut self, pages: u64) -> bool {
-        let ok = BUDDY.lock().promise(pages);
+        let ok = BUDDY.lock().promise(pages, self.account);
         if ok {
             self.pages += pages;
         }
@@ -653,7 +750,7 @@ impl Promise {
     /// One of the pages, zeroed. `None` only if none is left of this promise.
     pub fn take(&mut self) -> Option<PhysicalBlock> {
         self.pages = self.pages.checked_sub(1)?;
-        let pfn = BUDDY.lock().alloc_promised().expect("a promised page");
+        let pfn = BUDDY.lock().alloc_promised(self.account).expect("a promised page");
         let phys = pfn * PAGE_SIZE;
         // SAFETY: the allocator owned the page and nobody else has it yet.
         unsafe { core::ptr::write_bytes(phys_to_virt(phys), 0, PAGE_SIZE as usize) };
@@ -663,7 +760,7 @@ impl Promise {
     /// Give back so many of the pages that were not taken.
     pub fn give_back(&mut self, pages: u64) {
         self.pages -= pages;
-        BUDDY.lock().promised -= pages;
+        BUDDY.lock().give_back(pages, self.account);
     }
 
     #[cfg(feature = "selftest")]
@@ -710,7 +807,7 @@ pub fn own(phys: u64) -> Option<PhysicalBlock> {
         return None;
     }
     // `share` promised it.
-    let copy = b.alloc_promised().expect("a promised page") * PAGE_SIZE;
+    let copy = b.alloc_promised(Account::Apps).expect("a promised page") * PAGE_SIZE;
     // SAFETY: the allocator owned the new page and nobody else has it yet. The old one is allocated,
     // and has nobody who may write to it.
     unsafe { core::ptr::copy_nonoverlapping(phys_to_virt(phys), phys_to_virt(copy), PAGE_SIZE as usize) };
@@ -734,13 +831,17 @@ pub unsafe fn free_raw(phys: u64, order: usize) {
     }
     if order == 0 && pfn < b.frames && b.leave(pfn) {
         // The others keep it, and need one copy less.
-        b.promised -= 1;
+        b.give_back(1, Account::Apps);
         return;
     }
-    if let Err(bug) = b.check_free(pfn, order) {
-        drop(b);
-        crate::panic::bug(bug);
-    }
+    let account = match b.check_free(pfn, order) {
+        Ok(account) => account,
+        Err(bug) => {
+            drop(b);
+            crate::panic::bug(bug);
+        }
+    };
+    b.uncharge(account, 1 << order);
     b.free(pfn, order);
 }
 
@@ -759,6 +860,29 @@ pub fn stats() -> (u64, u64) {
 /// How many of the free pages belong to a [`Promise`].
 pub fn promised() -> u64 {
     BUDDY.lock().promised
+}
+
+/// What the accounts have: pages in use, and those promised.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Charged {
+    pub kernel: u64,
+    pub trusted: u64,
+    pub apps: u64,
+    /// The most that `trusted` has been.
+    pub trusted_peak: u64,
+}
+
+pub fn charged() -> Charged {
+    let b = BUDDY.lock();
+    let [kernel, trusted, apps] = b.charged;
+    Charged { kernel, trusted, apps, trusted_peak: b.trusted_peak }
+}
+
+/// Whether every page is either free or in one account. A promised page is both.
+#[cfg(feature = "selftest")]
+pub fn accounts_add_up() -> bool {
+    let b = BUDDY.lock();
+    b.charged.iter().sum::<u64>() + b.free - b.promised == b.total
 }
 
 /// Antal lediga block per storlek, för `mem -v`.
@@ -781,15 +905,7 @@ pub fn free_blocks() -> [u64; MAX_ORDER + 1] {
 #[cfg(feature = "selftest")]
 pub fn test_dma32_zone_choice() -> bool {
     // Exercise the selector without changing the live allocator inventory.
-    let mut buddy = Buddy {
-        meta: core::ptr::null_mut(),
-        frames: 0,
-        heads: [[NONE; MAX_ORDER + 1]; 2],
-        total: 0,
-        free: 0,
-        promised: 0,
-        boot_denied: 0,
-    };
+    let mut buddy = Buddy::empty();
     let low = DMA32_END_PFN - 1;
     let high = DMA32_END_PFN;
     buddy.heads[LOW][0] = low;
@@ -813,15 +929,7 @@ pub fn test_promise() -> bool {
     // The block and its buddy, which is not in this allocator.
     let base = first & !(2 * PAGES - 1);
     let mut meta = [UNMANAGED; 2 * PAGES as usize];
-    let mut b = Buddy {
-        meta: meta.as_mut_ptr().wrapping_sub(base as usize),
-        frames: base + 2 * PAGES,
-        heads: [[NONE; MAX_ORDER + 1]; 2],
-        total: 0,
-        free: 0,
-        promised: 0,
-        boot_denied: 0,
-    };
+    let mut b = Buddy { meta: meta.as_mut_ptr().wrapping_sub(base as usize), frames: base + 2 * PAGES, ..Buddy::empty() };
     b.add_range(first, first + PAGES);
     let mut ok = true;
     let mut check = |what: &str, good: bool| {
@@ -830,34 +938,35 @@ pub fn test_promise() -> bool {
         }
         ok &= good;
     };
-    check("more than there is", !b.promise(PAGES + 1) && b.promised == 0);
-    check("some", b.promise(PAGES - 3));
-    check("more than is left", !b.promise(4) && b.promised == PAGES - 3);
-    check("a block that would break it", b.alloc(2).is_none() && b.free == PAGES);
-    let other = b.alloc(1);
+    check("more than there is", !b.promise(PAGES + 1, Account::Apps) && b.promised == 0);
+    check("some", b.promise(PAGES - 3, Account::Apps));
+    check("more than is left", !b.promise(4, Account::Apps) && b.promised == PAGES - 3);
+    check("a block that would break it", b.alloc(2, Account::Apps).is_none() && b.free == PAGES);
+    let other = b.alloc(1, Account::Apps);
     check("a block that fits", other.is_some());
-    check("the rest", b.promise(1));
-    check("one page more", b.alloc(0).is_none());
-    check("one page more for a device", b.alloc_dma32(0).is_none());
+    check("the rest", b.promise(1, Account::Apps));
+    check("one page more", b.alloc(0, Account::Apps).is_none());
+    check("one page more for a device", b.alloc_dma32(0, Account::Trusted).is_none());
     let mut taken = [0u64; PAGES as usize - 2];
     for slot in &mut taken {
         // 0 is never a page of this block.
-        *slot = b.alloc_promised().unwrap_or(0);
+        *slot = b.alloc_promised(Account::Apps).unwrap_or(0);
     }
     check("every promised page", taken.iter().all(|pfn| (first..first + PAGES).contains(pfn)));
-    check("nothing is left", b.free == 0 && b.promised == 0 && !b.promise(1));
+    check("nothing is left", b.free == 0 && b.promised == 0 && !b.promise(1, Account::Apps));
     for pfn in taken {
         b.free(pfn, 0);
     }
     if let Some(pfn) = other {
         b.free(pfn, 1);
     }
+    check("the account", b.charged == [0, 0, PAGES]);
     check("all came back in one block", b.heads[zone(first)][ORDER] == first && b.free == PAGES);
     free_block(block);
 
     // The real one: what is taken, given back and dropped.
     let before = promised();
-    let mut promise = Promise::new();
+    let mut promise = Promise::new(Account::Apps);
     check("an empty promise has nothing", promise.take().is_none());
     check("too much", !promise.add(u64::MAX) && promise.pages() == 0);
     check("ten", promise.add(10) && promised() == before + 10);

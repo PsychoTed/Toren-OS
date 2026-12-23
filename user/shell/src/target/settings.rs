@@ -9,6 +9,7 @@ use crate::text::Msg;
 use core::fmt::Write;
 use libtoren::{Deadline, Endpoint, clock_get};
 use toren_settings::{Batch, Client, ClientError, Key, MAX_BATCH, Scope, Status, Theme, Value};
+use toren_settings::{HardwareClock, Zone};
 use toren_settings::{ThemeId, ThemeOp, ThemeResult};
 
 macro_rules! out {
@@ -26,6 +27,25 @@ impl Shell {
             out!(self, "{RED}{}{NORMAL}\n", self.t(Msg::NoSettings));
         }
         client
+    }
+
+    /// The user's time zone; UTC without the settings service.
+    pub(super) fn zone(&self) -> Zone {
+        match self.setting(Key::TimeZone) {
+            Some(Value::TimeZone(zone)) => zone,
+            _ => Zone::UTC,
+        }
+    }
+
+    /// Whether the user says that the computer's own clock shows local time (ADR-0057).
+    pub(super) fn local_rtc(&self) -> bool {
+        self.setting(Key::HardwareClock) == Some(Value::HardwareClock(HardwareClock::Local))
+    }
+
+    fn setting(&self, key: Key) -> Option<Value> {
+        let client = Client(Endpoint(self.settings?));
+        let (value, _) = client.get(key, Self::deadline(GET_NS)).ok()?;
+        Some(value)
     }
 
     fn deadline(ns: u64) -> Deadline {

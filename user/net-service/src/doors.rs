@@ -226,7 +226,11 @@ fn call(
             Ok(0)
         }
         (np::SEND, data @ [_, ..]) => {
-            let taken = stack.send(socket, data)?;
+            let mut chance = [0; 4];
+            if !random(&mut chance) {
+                return Err(np::ERR_BUSY);
+            }
+            let taken = stack.send(socket, data, chance, now)?;
             put(&(taken as u32).to_le_bytes())
         }
         (np::RECEIVE, &[_, _, _, _]) => {

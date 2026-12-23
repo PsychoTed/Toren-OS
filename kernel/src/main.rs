@@ -347,8 +347,9 @@ fn banner() {
     let audit = arch::paging::audit();
     cprint!(
         Color::Dim,
-        "Free RAM: {} MiB · W^X: {}\n",
+        "Free RAM: {} MiB · reserved for the system: {} MiB · W^X: {}\n",
         s.phys_free / (1024 * 1024),
+        mm::reserve() * mm::PAGE_SIZE / (1024 * 1024),
         if audit.ok() { "ok" } else { "VIOLATED" }
     );
 }

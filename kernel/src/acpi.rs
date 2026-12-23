@@ -541,7 +541,7 @@ pub fn snapshot_aml() {
     }
     let pages = total.div_ceil(PAGE_SIZE as usize) as u64;
     let charge = Arc::new(AtomicU64::new(0));
-    let Ok(object) = MemObject::create(pages, &charge, 0, pages) else {
+    let Ok(object) = MemObject::create(crate::mm::frame::Account::Kernel, pages, &charge, 0, pages) else {
         crate::skipped::note("ACPI AML for acpi-server", count as u64, 0, "out of memory");
         return;
     };
@@ -652,7 +652,7 @@ pub fn snapshot_nvs() {
     }
     let page_size = PAGE_SIZE as usize;
     let bytes = page_size + total;
-    let Ok(object) = MemObject::create(bytes.div_ceil(page_size) as u64, &Arc::new(AtomicU64::new(0)), 0, bytes.div_ceil(page_size) as u64) else {
+    let Ok(object) = MemObject::create(crate::mm::frame::Account::Kernel, bytes.div_ceil(page_size) as u64, &Arc::new(AtomicU64::new(0)), 0, bytes.div_ceil(page_size) as u64) else {
         crate::println!("ACPI: NVS not copied ({} KiB): no memory", total / 1024);
         return;
     };

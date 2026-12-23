@@ -21,6 +21,8 @@
 
 pub mod addrspace;
 #[cfg(feature = "selftest")]
+pub mod account_test;
+#[cfg(feature = "selftest")]
 pub mod copy_test;
 pub mod frame;
 pub mod heap;
@@ -385,6 +387,8 @@ pub struct Stats {
     pub heap_used: u64,
     pub page_tables: u64,
     pub huge_pages: u64,
+    /// What each account has, in pages.
+    pub charged: frame::Charged,
 }
 
 pub fn stats() -> Stats {
@@ -393,5 +397,37 @@ pub fn stats() -> Stats {
     let free = free.saturating_sub(promised);
     let (heap_size, heap_used) = heap::stats();
     let (page_tables, huge_pages) = arch::paging::stats();
-    Stats { phys_total: total * PAGE_SIZE, phys_free: free * PAGE_SIZE, phys_promised: promised * PAGE_SIZE, heap_size, heap_used, page_tables, huge_pages }
+    Stats { phys_total: total * PAGE_SIZE, phys_free: free * PAGE_SIZE, phys_promised: promised * PAGE_SIZE, heap_size, heap_used, page_tables, huge_pages, charged: frame::charged() }
+}
+
+/// The least that the kernel's own allocations have left of the reserve.
+const RESERVE_FOR_KERNEL: u64 = (32 << 20) / PAGE_SIZE;
+/// What the programs of `Account::Trusted` need: the compositor all that it may have (64 MiB and the frames below),
+/// the others together 48 MiB. Measured in QEMU with four windows that fill a 1920 x 1080 screen: 46 and 47 MiB.
+const RESERVE_FOR_PROGRAMS: u64 = ((64 + 48) << 20) / PAGE_SIZE;
+/// Whole frames of the screen that the compositor may have besides (GUI-097, GUI-123).
+const RESERVE_FRAMES: u64 = 3;
+
+/// How many of `total` pages of memory are for the kernel and the programs of `Account::Trusted`, when a frame of
+/// the screen is `frame` pages (ADR-0039, section 1). At most a quarter.
+const fn reserve_of(total: u64, frame: u64) -> u64 {
+    let share = total / 50;
+    let kernel = if share > RESERVE_FOR_KERNEL { share } else { RESERVE_FOR_KERNEL };
+    let needed = RESERVE_FOR_PROGRAMS + kernel + frame.saturating_mul(RESERVE_FRAMES);
+    if needed > total / 4 { total / 4 } else { needed }
+}
+
+const _: () = {
+    const MIB: u64 = (1 << 20) / PAGE_SIZE;
+    // 4 bytes for each of 1920 x 1080 and 3840 x 2160 pixels.
+    const FULL_HD: u64 = 2025;
+    const UHD: u64 = 8100;
+    assert!(reserve_of(256 * MIB, FULL_HD) == 64 * MIB);
+    assert!(reserve_of(1024 * MIB, FULL_HD) == 144 * MIB + 3 * FULL_HD);
+    assert!(reserve_of(8192 * MIB, UHD) == 112 * MIB + 8192 * MIB / 50 + 3 * UHD);
+};
+
+/// The system's reserve on this machine, in pages.
+pub fn reserve() -> u64 {
+    reserve_of(frame::stats().0, crate::display::frame_pages())
 }

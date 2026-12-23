@@ -19,6 +19,10 @@ mod doors;
 #[cfg(target_os = "none")]
 mod heap;
 #[cfg(any(test, target_os = "none"))]
+mod names;
+#[cfg(test)]
+mod names_tests;
+#[cfg(any(test, target_os = "none"))]
 mod neighbours;
 #[cfg(any(test, target_os = "none"))]
 #[path = "../../net-link.rs"]

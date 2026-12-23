@@ -826,8 +826,8 @@ pub fn test_user_ipc() -> bool {
         // yet). Since wake-ups use an IPI the server starts on another core
         // at once, and the race showed up (server and client exit 22).
         let starting = crate::cap::Table::new().ok().filter(|t| t.insert_root(Object::Endpoint(ep.clone()), rights::SEND, 0).is_ok());
-        let s = process::spawn_with("user-ipcsrv", process::Personality::Native, &[seg(srv)], CODE, None, &give(rights::RECEIVE));
-        let c = process::spawn_with("user-ipccli", process::Personality::Native, &[seg(cli)], CODE, None, &give(rights::SEND));
+        let s = process::spawn_with(process::Identity::native("user-ipcsrv"), &[seg(srv)], CODE, None, &give(rights::RECEIVE));
+        let c = process::spawn_with(process::Identity::native("user-ipccli"), &[seg(cli)], CODE, None, &give(rights::SEND));
         let held = starting.is_some();
         drop(starting);
         if let (true, Ok(s), Ok(c)) = (held, s, c) {
@@ -843,7 +843,7 @@ pub fn test_user_ipc() -> bool {
                 kernel_side = Some(t);
             }
         }
-        let b = process::spawn_with("user-ipcblk", process::Personality::Native, &[seg(blk)], CODE, None, &give(rights::RECEIVE));
+        let b = process::spawn_with(process::Identity::native("user-ipcblk"), &[seg(blk)], CODE, None, &give(rights::RECEIVE));
         blocked = b.ok().and_then(|b| b.wait(10_000).map(|st| (st, b.threads())));
         drop(kernel_side);
     }
@@ -944,8 +944,8 @@ fn ipc_roundtrip(server_cpu: usize, client_cpu: usize, tsc: bool) -> Option<u32>
     kernel_side.insert_root(Object::Endpoint(ep.clone()), rights::SEND, 0).ok()?;
     // SAFETY: symbols from the global_asm blocks above.
     let (srv, cli) = unsafe { (bytes(&toren_ut_ipcsrv_start, &toren_ut_ipcsrv_end), bytes(&toren_ut_ipcbench_start, &toren_ut_ipcbench_end)) };
-    let s = process::spawn_with("ipc-bench-srv", process::Personality::Native, &[seg(srv)], CODE, Some(server_cpu), &give(rights::RECEIVE, 0)).ok()?;
-    let c = process::spawn_with("ipc-bench-cli", process::Personality::Native, &[seg(cli)], CODE, Some(client_cpu), &give(rights::SEND, u64::from(tsc) << 32));
+    let s = process::spawn_with(process::Identity::native("ipc-bench-srv"), &[seg(srv)], CODE, Some(server_cpu), &give(rights::RECEIVE, 0)).ok()?;
+    let c = process::spawn_with(process::Identity::native("ipc-bench-cli"), &[seg(cli)], CODE, Some(client_cpu), &give(rights::SEND, u64::from(tsc) << 32));
     drop(kernel_side);
     drop(ep);
     let Ok(c) = c else {
@@ -1206,7 +1206,7 @@ pub fn test_page_table_isolation() -> bool {
     for (what, address) in probes {
         expect_user_fault();
         let seg = Segment { vaddr: CODE, bytes: code, pages: 1, flags: MapFlags::RX };
-        let got = process::spawn_with("user-kprobe", process::Personality::Native, &[seg], CODE, None, &|_| Ok(address))
+        let got = process::spawn_with(process::Identity::native("user-kprobe"), &[seg], CODE, None, &|_| Ok(address))
             .ok()
             .and_then(|p| p.wait(10_000));
         let reason = LAST_FAULT.lock().take().filter(|f| f.0 == address).map(|f| f.1);
