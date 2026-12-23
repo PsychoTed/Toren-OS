@@ -21,7 +21,7 @@ x86-64 work and is not part of the 0.5 goal.
 | USB with keyboard, mouse and hubs | works in QEMU, with the same driver process as on x86-64 |
 | Storage | the virtio, AHCI and NVMe driver processes pass their tests; a disk pool has not been tried |
 | Real-time clock | not yet: `date` has no reading |
-| Raspberry Pi 5 | starts to the prompt on all four cores (text, 8 GB). USB through RP1 is written, not tried on a Pi yet |
+| Raspberry Pi 5 | starts to the prompt on all four cores (8 GB model). The desktop works, with a USB keyboard and mouse through RP1 |
 
 ## Run and test
 
@@ -73,7 +73,7 @@ Cortex-A76, GICv2, device tree and no ACPI.
 
 ## Next
 
-1. **Raspberry Pi 5: USB** on the real chip, and interrupts for it. Then the desktop with CPU rendering.
+1. **Raspberry Pi 5:** interrupts for USB instead of polling, the network port.
 2. **Storage on the Pi**: its SD card controller has no driver.
 3. **Graphics** (V3D 7.1): a route is not chosen.
 4. **Linux programs.** Toren runs x86-64 ones through a library of its own (`linux-runtime`). On the Pi they have to
@@ -111,5 +111,5 @@ the GPIO header sit in the RP1 chip behind PCIe.
   checks its windows. Each of RP1's two xHCI controllers becomes a PCI function whose configuration space is a page of
   memory, and the ordinary driver process gets it. DMA memory is mapped uncached, and devices see it
   0x10_0000_0000 higher. Interrupts are not routed yet: the drivers look at every timer tick (100 a second). In QEMU the
-  same path runs with a stand-in controller; the RP1 part itself can only be tried on a Pi.
+  same path runs with a stand-in controller; the RP1 part itself can only be tried on a Pi, where a keyboard and a mouse work.
 - **Random numbers** (`arch/aarch64/rng.rs`): the chip's RNG200 seeds the kernel's generator, as RDSEED does on x86-64.
