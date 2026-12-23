@@ -217,7 +217,7 @@ pub trait Files {
 /// The host's name for a pipe.
 pub type Pipe = u64;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum End {
     Read,
     Write,

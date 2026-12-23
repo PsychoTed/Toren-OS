@@ -65,6 +65,12 @@ fn zone(pfn: u64) -> usize {
 // 0..=MAX_ORDER        början på ett ledigt block av den storleken
 const ALLOC_HEAD: u8 = 0x40; // | order: början på ett allokerat block
 const ALLOC_TAIL: u8 = 0x80; // inne i ett allokerat block
+/// `ALLOC_TAIL + n`: one allocated page with `n` owners, from 2 to `MAX_OWNERS`. With one owner it is
+/// `ALLOC_HEAD`, as any page. For each owner after the first, one page is promised (`Buddy::share`).
+const SHARED_BY_2: u8 = ALLOC_TAIL + 2;
+const SHARED_BY_MAX: u8 = ALLOC_TAIL + MAX_OWNERS;
+/// More than there can be processes that share a page, and far from the values below.
+pub const MAX_OWNERS: u8 = 100;
 const ACPI_PENDING: u8 = 0xFC;
 const BOOTLOADER_PENDING: u8 = 0xFD;
 const FREE_TAIL: u8 = 0xFE; // inne i ett ledigt block
@@ -154,6 +160,37 @@ impl Buddy {
     fn alloc_promised(&mut self) -> Option<u64> {
         self.promised -= 1;
         self.alloc(0)
+    }
+
+    /// One more owner for the allocated page `pfn`, and the promise of a page, for when one of them
+    /// writes to it (`own`). False, and nothing changed, if that cannot be promised, or if the page
+    /// has all the owners that can be counted.
+    fn share(&mut self, pfn: u64) -> bool {
+        let shared = match self.meta(pfn) {
+            ALLOC_HEAD => SHARED_BY_2,
+            m @ SHARED_BY_2..SHARED_BY_MAX => m + 1,
+            _ => return false,
+        };
+        let ok = self.promise(1);
+        if ok {
+            self.set_meta(pfn, shared);
+        }
+        ok
+    }
+
+    fn is_shared(&self, pfn: u64) -> bool {
+        (SHARED_BY_2..=SHARED_BY_MAX).contains(&self.meta(pfn))
+    }
+
+    /// One owner less for `pfn`, if it has several. Its promise is the caller's.
+    fn leave(&mut self, pfn: u64) -> bool {
+        let left = match self.meta(pfn) {
+            SHARED_BY_2 => ALLOC_HEAD,
+            m @ SHARED_BY_2..=SHARED_BY_MAX => m - 1,
+            _ => return false,
+        };
+        self.set_meta(pfn, left);
+        true
     }
 
     fn find_general_block(&self, order: usize) -> Option<(u64, usize)> {
@@ -650,6 +687,38 @@ pub fn free_block(block: PhysicalBlock) {
     unsafe { free_raw(block.into_raw(), order) }
 }
 
+/// One more owner for a page that was handed out with `into_raw`: each gives it back with `free_raw`,
+/// and may write to it only after `own`. False, and nothing changed, if there is no memory for the
+/// copy that may be needed, or if the page has `MAX_OWNERS`.
+#[must_use]
+pub fn share(phys: u64) -> bool {
+    BUDDY.lock().share(phys / PAGE_SIZE)
+}
+
+/// Whether the page at `phys` has several owners. If not, an owner that asks can rely on it: only it
+/// can add one.
+pub fn is_shared(phys: u64) -> bool {
+    BUDDY.lock().is_shared(phys / PAGE_SIZE)
+}
+
+/// An owner of the page at `phys` wants to write to it. `None` if it has no other owner: write. Else
+/// a copy, which only the caller has, and `phys` has one owner less.
+///
+/// The copy is made with the lock held. Without it the owner that is left could write to the page, or
+/// free it, before the copy is complete.
+pub fn own(phys: u64) -> Option<PhysicalBlock> {
+    let mut b = BUDDY.lock();
+    if !b.leave(phys / PAGE_SIZE) {
+        return None;
+    }
+    // `share` promised it.
+    let copy = b.alloc_promised().expect("a promised page") * PAGE_SIZE;
+    // SAFETY: the allocator owned the new page and nobody else has it yet. The old one is allocated,
+    // and has nobody who may write to it.
+    unsafe { core::ptr::copy_nonoverlapping(phys_to_virt(phys), phys_to_virt(copy), PAGE_SIZE as usize) };
+    Some(PhysicalBlock { phys: copy, order: 0 })
+}
+
 /// Lämna tillbaka ett block som lämnats ut med `into_raw`.
 ///
 /// # Safety
@@ -664,6 +733,11 @@ pub unsafe fn free_raw(phys: u64, order: usize) {
     if !phys.is_multiple_of(PAGE_SIZE) {
         drop(b);
         crate::panic::bug(crate::panic::Bug::FrameInvalid);
+    }
+    if order == 0 && pfn < b.frames && b.leave(pfn) {
+        // The others keep it, and need one copy less.
+        b.promised -= 1;
+        return;
     }
     if let Err(bug) = b.check_free(pfn, order) {
         drop(b);

@@ -1,0 +1,594 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The messages between a program and its group. Both are the same build of this library, so there are no
+//! versions. The program can write what it wants, so nothing here panics or trusts a length.
+
+use crate::files::{Device, Hold, Object, Open};
+use crate::paths::Location;
+use crate::sockets::Socket;
+use crate::{
+    Address, Children, Connect, Connection, CounterState, Detail, End, Entry, HostError, Info,
+    Kind, Listener, ListenerState, Lock, LockOwner, Metadata, Node, OpenFile, OpenState, Passed,
+    Peer, Pipe, PipeState, Source, Status, Stream, Target, Terminal,
+};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+pub trait Wire<'a>: Sized {
+    fn put(&self, out: &mut Vec<u8>);
+    /// Take it from the front. `None` if it is not there.
+    fn take(from: &mut &'a [u8]) -> Option<Self>;
+}
+
+macro_rules! numbers {
+    ($($ty:ty)*) => {
+        $(impl Wire<'_> for $ty {
+            fn put(&self, out: &mut Vec<u8>) {
+                out.extend_from_slice(&self.to_le_bytes());
+            }
+
+            fn take(from: &mut &[u8]) -> Option<Self> {
+                let (bytes, rest) = from.split_first_chunk()?;
+                *from = rest;
+                Some(<$ty>::from_le_bytes(*bytes))
+            }
+        })*
+    };
+}
+numbers!(u8 u16 u32 u64 i32);
+
+/// Nothing here is larger than memory, on 64-bit systems.
+impl Wire<'_> for usize {
+    fn put(&self, out: &mut Vec<u8>) {
+        (*self as u64).put(out);
+    }
+
+    fn take(from: &mut &[u8]) -> Option<Self> {
+        u64::take(from)?.try_into().ok()
+    }
+}
+
+impl Wire<'_> for bool {
+    fn put(&self, out: &mut Vec<u8>) {
+        u8::from(*self).put(out);
+    }
+
+    fn take(from: &mut &[u8]) -> Option<Self> {
+        Some(u8::take(from)? != 0)
+    }
+}
+
+impl Wire<'_> for () {
+    fn put(&self, _: &mut Vec<u8>) {}
+
+    fn take(_: &mut &[u8]) -> Option<Self> {
+        Some(())
+    }
+}
+
+impl<'a> Wire<'a> for &'a [u8] {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.len().put(out);
+        out.extend_from_slice(self);
+    }
+
+    fn take(from: &mut &'a [u8]) -> Option<Self> {
+        let len = usize::take(from)?;
+        let (bytes, rest) = from.split_at_checked(len)?;
+        *from = rest;
+        Some(bytes)
+    }
+}
+
+impl Wire<'_> for Arc<[u8]> {
+    fn put(&self, out: &mut Vec<u8>) {
+        (&**self).put(out);
+    }
+
+    fn take(from: &mut &[u8]) -> Option<Self> {
+        <&[u8]>::take(from).map(Arc::from)
+    }
+}
+
+impl<'a, T: Wire<'a>> Wire<'a> for Vec<T> {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.len().put(out);
+        self.iter().for_each(|item| item.put(out));
+    }
+
+    fn take(from: &mut &'a [u8]) -> Option<Self> {
+        // The length is not to be trusted: memory only for what is there.
+        (0..usize::take(from)?).map(|_| T::take(from)).collect()
+    }
+}
+
+impl<'a, T: Wire<'a>> Wire<'a> for Option<T> {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.is_some().put(out);
+        self.iter().for_each(|value| value.put(out));
+    }
+
+    fn take(from: &mut &'a [u8]) -> Option<Self> {
+        Some(if bool::take(from)? {
+            Some(T::take(from)?)
+        } else {
+            None
+        })
+    }
+}
+
+impl<'a, T: Wire<'a>> Wire<'a> for Result<T, HostError> {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.is_ok().put(out);
+        match self {
+            Ok(value) => value.put(out),
+            Err(e) => e.put(out),
+        }
+    }
+
+    fn take(from: &mut &'a [u8]) -> Option<Self> {
+        Some(if bool::take(from)? {
+            Ok(T::take(from)?)
+        } else {
+            Err(HostError::take(from)?)
+        })
+    }
+}
+
+macro_rules! tuples {
+    ($(($($name:ident)*))*) => {
+        $(impl<'a, $($name: Wire<'a>),*> Wire<'a> for ($($name,)*) {
+            #[expect(non_snake_case, reason = "the type parameters are also the names")]
+            fn put(&self, out: &mut Vec<u8>) {
+                let ($($name,)*) = self;
+                $($name.put(out);)*
+            }
+
+            fn take(from: &mut &'a [u8]) -> Option<Self> {
+                Some(($($name::take(from)?,)*))
+            }
+        })*
+    };
+}
+tuples!((A B)(A B C));
+
+/// All fields of a structure, in this order.
+macro_rules! structures {
+    ($($name:ident { $($field:tt)* })*) => {
+        $(impl<'a> Wire<'a> for $name {
+            fn put(&self, out: &mut Vec<u8>) {
+                $(self.$field.put(out);)*
+            }
+
+            fn take(from: &mut &'a [u8]) -> Option<Self> {
+                Some($name { $($field: Wire::take(from)?),* })
+            }
+        })*
+    };
+}
+
+/// All variants, each with its number. The fields of a tuple have numbers as names.
+macro_rules! variants {
+    ($($name:ident $(<$life:lifetime>)? { $($tag:literal $variant:ident $(($($field:tt: $var:ident),*))?)* })*) => {
+        $(impl<'a> Wire<'a> for $name$(<$life>)? {
+            fn put(&self, out: &mut Vec<u8>) {
+                match self {
+                    $($name::$variant { $($($field: $var),*)? } => {
+                        ($tag as u8).put(out);
+                        $($($var.put(out);)*)?
+                    })*
+                }
+            }
+
+            fn take(from: &mut &'a [u8]) -> Option<Self> {
+                Some(match u8::take(from)? {
+                    $($tag => $name::$variant { $($($field: Wire::take(from)?),*)? },)*
+                    _ => return None,
+                })
+            }
+        })*
+    };
+}
+
+impl Wire<'_> for Terminal {
+    fn put(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_bytes());
+    }
+
+    fn take(from: &mut &[u8]) -> Option<Self> {
+        let (bytes, rest) = from.split_first_chunk()?;
+        *from = rest;
+        Some(Terminal::from_bytes(*bytes))
+    }
+}
+
+structures! {
+    Metadata { kind size permissions links modified }
+    Entry { node kind name }
+    OpenState { position flags }
+    Lock { owner write start end }
+    PipeState { bytes room readers writers reader_changes writer_changes }
+    CounterState { value changes }
+    ListenerState { listening waiting news changes }
+    Connection { receive send peer }
+    Peer { name program }
+    Info { signal code detail }
+    Passed { 0 }
+    Open { object flags shared listing }
+    Socket { name listener connection }
+    Location { root steps }
+}
+
+variants! {
+    HostError {
+        0 Fault 1 NoMemory 2 Denied 3 NotSupported 4 Io 5 NotFound 6 Exists 7 NotFolder 8 IsFolder
+        9 NotEmpty 10 NoSpace 11 ReadOnly 12 TooLarge 13 Broken 14 BadName
+    }
+    Kind { 0 File 1 Folder 2 Link 3 Socket }
+    LockOwner { 0 Program 1 Open(0: open) 2 Whole(0: open) }
+    End { 0 Read 1 Write }
+    Address { 0 File(0: node) 1 Name(0: name) }
+    Connect { 0 Done(0: connection) 1 Full(0: listener, 1: changes) }
+    Target { 0 Process(0: pid) 1 Group(0: group) 2 Others }
+    Children { 0 Any 1 Process(0: pid) 2 Group(0: group) }
+    Status { 0 Exit(0: status) 1 Killed(0: signal) }
+    Detail {
+        0 None 1 Sender(pid: pid, user: user) 2 Address(0: address)
+        3 Child(pid: pid, user: user, status: status)
+    }
+    Source {
+        0 ConsoleInput 1 PipeReadable(0: pipe) 2 PipeWritable(0: pipe)
+        3 PipeChanged(0: pipe, 1: end, 2: seen) 4 CounterChanged(0: counter, 1: seen)
+        5 ListenerChanged(0: listener, 1: seen) 6 Child(0: children) 7 Unlocked(0: file, 1: lock)
+    }
+    Stream { 0 Output 1 Error }
+    Device { 0 Null 1 Zero 2 Random }
+    Hold { 0 Node(0: node) 1 Open(0: open) 2 End(0: pipe, 1: end) 3 Listener(0: listener) 4 Counter(0: counter) }
+    Call<'a> {
+        0 Root
+        1 Lookup(folder: folder, name: name)
+        2 Metadata(node: node)
+        3 List(folder: folder)
+        4 ReadFile(file: file, offset: offset, len: len)
+        5 WriteFile(file: file, offset: offset, data: data)
+        6 SetSize(file: file, size: size)
+        7 ReadLink(link: link)
+        8 Create(folder: folder, name: name, kind: kind, permissions: permissions)
+        9 CreateLink(folder: folder, name: name, target: target)
+        10 AddName(file: file, folder: folder, name: name)
+        11 Remove(folder: folder, name: name)
+        12 Rename(folder: folder, name: name, to: to, new: new)
+        13 SetPermissions(node: node, permissions: permissions)
+        14 SetModified(node: node, time: time)
+        15 Hold(0: hold)
+        16 Release(0: hold)
+        17 Open(flags: flags)
+        18 OpenState(open: open)
+        19 SetOpenState(open: open, state: state)
+        20 ReadNext(open: open, file: file, len: len)
+        21 WriteNext(open: open, file: file, data: data)
+        22 Append(file: file, data: data)
+        23 Lock(file: file, lock: lock)
+        24 Unlock(file: file, owner: owner, start: start, end: end)
+        25 FindLock(file: file, lock: lock)
+        26 Sync
+        27 Space
+        28 CreatePipe
+        29 PipeState(pipe: pipe)
+        30 ReadPipe(pipe: pipe, len: len)
+        31 WritePipe(pipe: pipe, data: data, passed: passed)
+        32 Peek(pipe: pipe, len: len)
+        33 Shut(pipe: pipe, end: end)
+        34 Lost
+        35 CreateCounter(value: value)
+        36 Counter(counter: counter)
+        37 Add(counter: counter, value: value)
+        38 Take(counter: counter, one: one)
+        39 Bind(address: address)
+        40 Listen(listener: listener, backlog: backlog, peer: peer)
+        41 StopListening(listener: listener)
+        42 Listener(listener: listener)
+        43 Connect(address: address, from: from)
+        44 Accept(listener: listener)
+        45 Parent
+        46 Group(pid: pid)
+        47 SetGroup(pid: pid, group: group)
+        48 Send(target: target, info: info)
+        49 NextSignal
+        50 Reap(which: which)
+        51 Borrow
+        52 End(status: status)
+        53 Fork(holds: holds)
+        54 UndoFork(child: child)
+        55 MoveOut(holds: holds)
+        56 NewNumbers
+        57 IsReady(source: source)
+        58 Terminal
+        59 SetTerminal(terminal: terminal)
+        60 Sleep(seen: seen)
+    }
+}
+
+impl<'a> Wire<'a> for Object {
+    fn put(&self, out: &mut Vec<u8>) {
+        match self {
+            Object::Console { input, output } => {
+                0u8.put(out);
+                input.put(out);
+                output.put(out);
+            }
+            Object::Device(device) => {
+                1u8.put(out);
+                device.put(out);
+            }
+            Object::Pipe(pipe, end) => {
+                2u8.put(out);
+                pipe.put(out);
+                end.put(out);
+            }
+            Object::Socket(socket) => {
+                3u8.put(out);
+                socket.put(out);
+            }
+            Object::Counter {
+                counter,
+                one_by_one,
+            } => {
+                4u8.put(out);
+                counter.put(out);
+                one_by_one.put(out);
+            }
+            Object::File(node) => {
+                5u8.put(out);
+                node.put(out);
+            }
+            Object::Folder(location) => {
+                6u8.put(out);
+                location.put(out);
+            }
+            // `sendmsg` refuses it, and `take` would.
+            Object::Epoll(_) => 7u8.put(out),
+        }
+    }
+
+    fn take(from: &mut &'a [u8]) -> Option<Self> {
+        Some(match u8::take(from)? {
+            0 => Object::Console {
+                input: Wire::take(from)?,
+                output: Wire::take(from)?,
+            },
+            1 => Object::Device(Wire::take(from)?),
+            2 => Object::Pipe(Wire::take(from)?, Wire::take(from)?),
+            3 => Object::Socket(Wire::take(from)?),
+            4 => Object::Counter {
+                counter: Wire::take(from)?,
+                one_by_one: Wire::take(from)?,
+            },
+            5 => Object::File(Wire::take(from)?),
+            6 => Object::Folder(Wire::take(from)?),
+            _ => return None,
+        })
+    }
+}
+
+/// What a program asks its group: mostly [`Files`](crate::Files), [`Pipes`](crate::Pipes) and
+/// [`Processes`](crate::Processes) with their arguments. A comment has the type of the answer.
+#[derive(Clone, Debug)]
+pub enum Call<'a> {
+    Root, // Node
+    Lookup {
+        folder: Node,
+        name: &'a [u8],
+    }, // Result<Node>
+    Metadata {
+        node: Node,
+    }, // Result<Metadata>
+    List {
+        folder: Node,
+    }, // Result<Vec<Entry>>
+    ReadFile {
+        file: Node,
+        offset: u64,
+        len: u64,
+    }, // Result<&[u8]>
+    WriteFile {
+        file: Node,
+        offset: u64,
+        data: &'a [u8],
+    }, // Result<usize>
+    SetSize {
+        file: Node,
+        size: u64,
+    }, // Result<()>
+    ReadLink {
+        link: Node,
+    }, // Result<Vec<u8>>
+    Create {
+        folder: Node,
+        name: &'a [u8],
+        kind: Kind,
+        permissions: u16,
+    }, // Result<Node>
+    CreateLink {
+        folder: Node,
+        name: &'a [u8],
+        target: &'a [u8],
+    }, // Result<()>
+    AddName {
+        file: Node,
+        folder: Node,
+        name: &'a [u8],
+    }, // Result<()>
+    Remove {
+        folder: Node,
+        name: &'a [u8],
+    }, // Result<()>
+    Rename {
+        folder: Node,
+        name: &'a [u8],
+        to: Node,
+        new: &'a [u8],
+    }, // Result<()>
+    SetPermissions {
+        node: Node,
+        permissions: u16,
+    }, // Result<()>
+    SetModified {
+        node: Node,
+        time: u64,
+    }, // Result<()>
+    /// No answer.
+    Hold(Hold),
+    /// No answer.
+    Release(Hold),
+    Open {
+        flags: u32,
+    }, // OpenFile
+    OpenState {
+        open: OpenFile,
+    }, // OpenState
+    /// No answer.
+    SetOpenState {
+        open: OpenFile,
+        state: OpenState,
+    },
+    ReadNext {
+        open: OpenFile,
+        file: Node,
+        len: u64,
+    }, // Result<&[u8]>
+    WriteNext {
+        open: OpenFile,
+        file: Node,
+        data: &'a [u8],
+    }, // Result<usize>
+    Append {
+        file: Node,
+        data: &'a [u8],
+    }, // Result<(usize, u64)>
+    Lock {
+        file: Node,
+        lock: Lock,
+    }, // Result<bool>
+    /// No answer.
+    Unlock {
+        file: Node,
+        owner: LockOwner,
+        start: u64,
+        end: u64,
+    },
+    FindLock {
+        file: Node,
+        lock: Lock,
+    }, // Option<(Lock, u32)>
+    Sync,       // Result<()>
+    Space,      // (u64, u64)
+    CreatePipe, // Result<Pipe>
+    PipeState {
+        pipe: Pipe,
+    }, // PipeState
+    ReadPipe {
+        pipe: Pipe,
+        len: u64,
+    }, // Result<Option<(&[u8], Vec<Passed>, usize)>>
+    WritePipe {
+        pipe: Pipe,
+        data: &'a [u8],
+        passed: Vec<Passed>,
+    }, // Result<Option<usize>>
+    Peek {
+        pipe: Pipe,
+        len: u64,
+    }, // &[u8]
+    /// No answer.
+    Shut {
+        pipe: Pipe,
+        end: End,
+    },
+    Lost, // Vec<Passed>
+    CreateCounter {
+        value: u64,
+    }, // Result<Counter>
+    Counter {
+        counter: u64,
+    }, // CounterState
+    Add {
+        counter: u64,
+        value: u64,
+    }, // bool
+    Take {
+        counter: u64,
+        one: bool,
+    }, // Option<u64>
+    Bind {
+        address: Address,
+    }, // Result<Listener>
+    /// No answer.
+    Listen {
+        listener: Listener,
+        backlog: u32,
+        peer: Peer,
+    },
+    /// No answer.
+    StopListening {
+        listener: Listener,
+    },
+    Listener {
+        listener: Listener,
+    }, // ListenerState
+    Connect {
+        address: Address,
+        from: Peer,
+    }, // Result<Connect>
+    Accept {
+        listener: Listener,
+    }, // Option<Connection>
+    Parent, // u32
+    Group {
+        pid: u32,
+    }, // Result<u32>
+    SetGroup {
+        pid: u32,
+        group: u32,
+    }, // Result<()>
+    Send {
+        target: Target,
+        info: Info,
+    }, // Result<()>
+    NextSignal, // Option<Info>
+    Reap {
+        which: Children,
+    }, // Result<Option<(u32, Status)>>
+    /// A child in the same process.
+    Borrow, // Result<u32>
+    /// The program has ended. No answer.
+    End {
+        status: Status,
+    },
+    /// A child in a process of its own, which gets these of what this one holds.
+    Fork {
+        holds: Vec<Hold>,
+    }, // Result<(u32, u32)>: the program, the process
+    /// The child never came to be. No answer: the parent has what it was given again.
+    UndoFork {
+        child: u32,
+    },
+    /// The program, a child that borrowed, goes on in a process of its own.
+    MoveOut {
+        holds: Vec<Hold>,
+    }, // Result<u32>: the process
+    /// [`NUMBERS`](super::group::NUMBERS) in a row.
+    NewNumbers, // u32
+    IsReady {
+        source: Source,
+    }, // bool
+    Terminal, // Terminal
+    /// No answer.
+    SetTerminal {
+        terminal: Terminal,
+    },
+    /// Wake this process when something changes, unless something already has.
+    Sleep {
+        seen: u64,
+    }, // u64: how much has changed
+}

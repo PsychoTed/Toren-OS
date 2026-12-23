@@ -157,11 +157,14 @@ endpoint `wifi` to the shell alone, and only when the boot medium has a guest.
 ## The guest image
 
 The recipe is in [`tools/driver-vm`](../tools/driver-vm/README.md): configuration, init program and build
-scripts, all our own files. Linux itself is downloaded unmodified and checked; no Linux code is in this
-repository.
+scripts, all our own files. Linux itself is downloaded and checked, and one file taken out of a Makefile; no Linux
+code is in this repository. GitHub builds the guest from it, tests it in Toren and, on main, publishes the one
+that `tools/driver-vm/guest.txt` names with its source (`.github/workflows/driver-vm.yml`), so that building Toren does not mean building
+Linux.
 
-* **Kernel:** our own small configuration, everything built in, no loadable modules. The trial uses 7.0. A
-  release needs a long-term version (6.18 has long support) with its fixes.
+* **Kernel:** our own small configuration, everything built in, no loadable modules. Linux 6.18, a
+  long-term version: [kernel.org](https://www.kernel.org/category/releases.html) plans fixes for it until December 2028.
+  The first trials used 7.0. 6.18 has been tried in QEMU, not yet on a real card.
 * **No IP in the guest.** Linux is built without TCP/IP: it only passes whole Ethernet frames between the
   card and Toren, which uses the card's hardware address as its own. That removes a large part of what
   could be attacked, and the guest has no address on the network.
@@ -190,7 +193,7 @@ Measured on 2026-12-22:
 | RAM disk with the init program | 0.2 MB |
 | Wi-Fi login program, compressed | 2.4 MB, most of it unused parts of OpenSSL; can probably shrink |
 | Firmware those drivers can ask for, compressed | 1.9 MiB, without the Atheros file (not found in the maker's package) and the radio rules table |
-| **Guest for Wi-Fi on USB** | **about 7 MB** |
+| **Guest for Wi-Fi on USB** | **about 7 MB**; 5.2 MB with the one firmware file it has today |
 | Firmware for *all* Wi-Fi cards, whole Ubuntu packages | 195 MiB (Intel 97, Qualcomm 47, MediaTek 27, Broadcom 11, Marvell 7, Realtek 7) |
 
 So the first step costs the ISO almost nothing. The large number belongs to PCIe cards (step 8), and even
@@ -203,11 +206,11 @@ without hardware virtualization, 4.4 s on an i5-3230M with Toren in KVM.
 ### Licenses
 
 * **Linux and the GPL:** the guest is a separate program (ADR-0022 section 7), but whoever hands out the
-  binary must also hand out its source. Each release therefore publishes, next to the ISO, the exact kernel
-  source, our configuration, our patches if any and the build script. That is a duty for every published ISO.
+  binary must also hand out its source. The published guest therefore comes with `driver-vm-sources.tar`: the exact
+  kernel source, our configuration and the build scripts. That is a duty for every published ISO that has the guest.
 * **The login program:** `wpa_supplicant` is BSD, OpenSSL is Apache-2.0. `libnl` and the C library are LGPL and
   linked in statically, so a release must also let others link the program again with their own version of
-  them; publishing the source and the build script is meant to cover that, to be settled before the first release.
+  them; the same file has their source, from Ubuntu in exactly the version that was linked in, and `build-login.sh`.
 * **Firmware:** the terms that `linux-firmware` carries for Intel, Realtek and Marvell allow passing on the
   unmodified file with its notice and forbid reverse engineering. Intel and Realtek limit their *patent*
   license to use with an operating system under an OSI-approved license, which Linux and Toren are.

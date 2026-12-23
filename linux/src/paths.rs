@@ -13,8 +13,8 @@ const MAX_LINKS: u32 = 40;
 /// names, so it is the one that was taken when the folder was opened.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Location {
-    root: Node,
-    steps: Vec<(Node, Vec<u8>)>,
+    pub(crate) root: Node,
+    pub(crate) steps: Vec<(Node, Vec<u8>)>,
 }
 
 impl Location {

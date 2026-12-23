@@ -16,6 +16,8 @@
 
 mod code;
 #[cfg(target_arch = "x86_64")]
+mod copy;
+#[cfg(target_arch = "x86_64")]
 mod upcall;
 #[cfg(target_arch = "x86_64")]
 mod vm;
@@ -699,6 +701,10 @@ extern "C" fn start(startup: *const u8) -> ! {
                 upcall::probe(right, what);
             }
             code::probe(right, args.strip_prefix(b"code ").unwrap_or(b""));
+        }
+        #[cfg(target_arch = "x86_64")]
+        if &e[..len] == b"copier" {
+            copy::probe(u64::from(u32_at(e, 24)), args.strip_prefix(b"copy ").unwrap_or(b""));
         }
         #[cfg(target_arch = "x86_64")]
         if &e[..len] == b"vm-creator" {

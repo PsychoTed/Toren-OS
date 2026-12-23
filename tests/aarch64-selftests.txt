@@ -8,5 +8,8 @@ personality
 # Faults of a Linux program go to its runtime (call 56), which is x86-64 only so far.
 user_upcall
 
+# Only a Linux program can start copies of itself (call 57). The kernel's part has its own tests.
+user_copy
+
 # QEMU is started without ACPI, as a Raspberry Pi has none.
 acpi_server

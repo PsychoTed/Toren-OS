@@ -55,6 +55,9 @@ Cortex-A76, GICv2, device tree and no ACPI.
   tables); the proof has to come from real hardware.
 - **User page tables** hang in TTBR0, the kernel's in TTBR1, so entering the kernel changes neither. A live entry
   is never replaced by another one directly: it is emptied and flushed first (break-before-make).
+- **Pages shared until a write** ([ADR-0050](adr/0050-a-copy-of-a-process-shares-its-pages.md)) work as on x86-64, with
+  one flush more: after a fault the CPU keeps the read-only entry, so the TLBs are flushed also when a page
+  only becomes writable. `process_clone` itself is for Linux programs, which are x86-64 only.
 - **Programs** are built for `aarch64-unknown-none`, whose ready-made `core` and `alloc` are not
   position-independent. `user/aarch64.ld` therefore puts their constant tables among the data that is made
   read-only after relocation. No text is relocated; `user/check-elf.py` checks that.

@@ -289,6 +289,30 @@ pub fn default_page_limit() -> u64 {
 }
 
 impl Process {
+    /// With one thread, which the caller starts, and no capabilities.
+    fn new(name: &'static str, personality: Personality, space: Arc<AddressSpace>, place: StackPlace, image: core::ops::Range<u64>) -> Result<Arc<Process>, SpawnError> {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let caps = crate::cap::Table::with_owner(id).map_err(|_| SpawnError::NoMemory)?;
+        Ok(Arc::new(Process {
+            id,
+            name,
+            personality,
+            redirect: Redirect::none(),
+            space,
+            place,
+            image,
+            status: AtomicU64::new(0),
+            threads: AtomicU32::new(1),
+            exit_waiter: AtomicU64::new(0),
+            caps,
+            ipc: crate::ipc::Pending::new(),
+            fault: crate::sync::Mutex::new(None),
+            child: crate::sync::Mutex::new(None),
+            tty: crate::sync::Mutex::new(None),
+            page_limit: AtomicU64::new(default_page_limit()),
+        }))
+    }
+
     /// Most pages the process may hold (see the field).
     pub fn page_limit(&self) -> u64 {
         self.page_limit.load(Ordering::Relaxed)
@@ -668,11 +692,44 @@ pub fn spawn_filled(
             SpawnError::Map(e)
         })?;
     }
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let caps = crate::cap::Table::with_owner(id).map_err(|_| SpawnError::NoMemory)?;
-    let p = Arc::new(Process { id, name, personality, redirect: Redirect::none(), space, place, image: random_image(segments), status: AtomicU64::new(0), threads: AtomicU32::new(1), exit_waiter: AtomicU64::new(0), caps, ipc: crate::ipc::Pending::new(), fault: crate::sync::Mutex::new(None), child: crate::sync::Mutex::new(None), tty: crate::sync::Mutex::new(None), page_limit: AtomicU64::new(default_page_limit()) });
+    let p = Process::new(name, personality, space, place, random_image(segments))?;
     let arg = init(&p)?;
     crate::sched::spawn_user(p.clone(), cpu, name, (entry, place.top, arg), start).map_err(SpawnError::Thread)?;
+    Ok(p)
+}
+
+/// Where the first thread of a copied process starts ([`copy`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Start {
+    pub entry: u64,
+    pub stack: u64,
+    pub arg: u64,
+}
+
+impl Start {
+    fn valid(self) -> bool {
+        use crate::arch::paging::USER_END;
+        use crate::mm::addrspace::USER_MIN;
+        (USER_MIN..USER_END).contains(&self.entry) && (USER_MIN..=USER_END).contains(&self.stack) && self.stack.is_multiple_of(16)
+    }
+}
+
+/// A process with the memory that `original` has now (`AddressSpace::copy`), and nothing else of it: no
+/// capabilities, no redirection of system calls, one thread. `init` runs before that thread starts.
+#[cfg(target_arch = "x86_64")]
+pub fn copy(original: &Process, name: &'static str, start_at: Start, init: impl FnOnce(&Process) -> Result<(), SpawnError>) -> Result<Arc<Process>, SpawnError> {
+    use crate::mm::addrspace::MapNewError;
+    if !start_at.valid() {
+        return Err(SpawnError::BadEntry);
+    }
+    let space = original.space.copy(default_page_limit()).map_err(|e| match e {
+        MapNewError::Map(e) => SpawnError::Map(e),
+        MapNewError::Quota => SpawnError::TooLarge,
+        MapNewError::BadRange | MapNewError::NoMemory => SpawnError::NoMemory,
+    })?;
+    let p = Process::new(name, original.personality, space, original.place, original.image.clone())?;
+    init(&p)?;
+    crate::sched::spawn_user(p.clone(), None, name, (start_at.entry, start_at.stack, start_at.arg), start).map_err(SpawnError::Thread)?;
     Ok(p)
 }
 
@@ -680,10 +737,8 @@ pub fn spawn_filled(
 /// startar på `entry` med `stack` som stackpekare och `arg` i första
 /// argumentregistret. Programmet äger stacken (mappad med `mem_map`).
 pub fn spawn_thread(entry: u64, stack: u64, arg: u64) -> Result<u64, ThreadError> {
-    use crate::arch::paging::USER_END;
-    use crate::mm::addrspace::USER_MIN;
     let p = crate::sched::current_process().ok_or(ThreadError::NoProcess)?;
-    if !(USER_MIN..USER_END).contains(&entry) || !(USER_MIN..=USER_END).contains(&stack) || stack % 16 != 0 {
+    if !(Start { entry, stack, arg }).valid() {
         return Err(ThreadError::BadArgument);
     }
     // Platsen reserveras först, så att två samtidiga anrop inte båda kommer

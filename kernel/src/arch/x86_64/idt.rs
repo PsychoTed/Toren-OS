@@ -212,13 +212,16 @@ extern "C" fn from_user(f: &mut Frame) {
     crate::process::check_killed();
 }
 
-/// Whether the fault was the first touch of a page, which the program has now.
+/// Whether the fault was the first touch of a page, or the first write to one that was shared
+/// (`AddressSpace::copy`), and the program may go on.
 fn fills_page(f: &Frame, fault: &crate::process::UserFault) -> bool {
+    const PRESENT: u64 = 1 << 0;
     const WRITE: u64 = 1 << 1;
     const USER: u64 = 1 << 2;
     const FETCH: u64 = 1 << 4;
-    // Any other bit is a page that is there, or a broken entry.
-    if f.vector != 14 || f.error & !(WRITE | FETCH) != USER {
+    // For a page that is there, only a write can be allowed after all. Any other bit is a broken entry.
+    let present = f.error & (PRESENT | WRITE) == PRESENT | WRITE;
+    if f.vector != 14 || f.error & !(WRITE | FETCH) != USER | u64::from(present) {
         return false;
     }
     let (Some((address, _)), Some(p)) = (fault.address, crate::sched::current_process()) else { return false };

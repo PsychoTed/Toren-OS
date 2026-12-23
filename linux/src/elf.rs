@@ -6,6 +6,7 @@ use crate::Protection;
 use crate::layout::{u16_at, u32_at, u64_at};
 use crate::memory::{PAGE, align_down, align_up};
 use alloc::vec::Vec;
+use core::ops::Range;
 
 const HEADER: usize = 64;
 const PHDR: usize = 56;
@@ -37,7 +38,7 @@ pub struct Segment {
     pub end: u64,
     /// Where the file's bytes go, and which they are.
     pub data_at: u64,
-    pub file: core::ops::Range<usize>,
+    pub file: Range<usize>,
     pub prot: Protection,
 }
 
@@ -59,7 +60,17 @@ pub struct Image {
 
 impl Image {
     pub fn parse(file: &[u8]) -> Result<Image, ElfError> {
-        parse(file).unwrap_or(Err(ElfError::Invalid))
+        let read = |range| file.get(range).map(Vec::from);
+        Image::read(file.len() as u64, read)
+    }
+
+    /// From a file of `size` bytes, of which only the headers are read. `read` returns all of a part, or
+    /// `None` if it is not there.
+    pub fn read(
+        size: u64,
+        read: impl FnMut(Range<usize>) -> Option<Vec<u8>>,
+    ) -> Result<Image, ElfError> {
+        parse(size, read).unwrap_or(Err(ElfError::Invalid))
     }
 
     /// The address of the first segment.
@@ -74,8 +85,11 @@ impl Image {
 }
 
 /// `None` when a field lies outside the file or a sum overflows.
-fn parse(file: &[u8]) -> Option<Result<Image, ElfError>> {
-    let header = file.get(..HEADER)?;
+fn parse(
+    size: u64,
+    mut read: impl FnMut(Range<usize>) -> Option<Vec<u8>>,
+) -> Option<Result<Image, ElfError>> {
+    let header = &read(0..HEADER)?;
     // Magic, 64-bit, little-endian, version 1.
     if !header.starts_with(b"\x7fELF\x02\x01\x01") || u16_at(header, 18)? != EM_X86_64 {
         return None;
@@ -93,7 +107,7 @@ fn parse(file: &[u8]) -> Option<Result<Image, ElfError>> {
     }
     let table_len = usize::from(phdr_count).checked_mul(PHDR)?;
     let table_end = table_at.checked_add(table_len as u64)?;
-    let table = file.get(usize::try_from(table_at).ok()?..usize::try_from(table_end).ok()?)?;
+    let table = read(usize::try_from(table_at).ok()?..usize::try_from(table_end).ok()?)?;
 
     let mut segments: Vec<Segment> = Vec::new();
     let mut phdrs = None;
@@ -106,11 +120,14 @@ fn parse(file: &[u8]) -> Option<Result<Image, ElfError>> {
         let file_end = offset.checked_add(file_size)?;
         if kind == PT_INTERP && interpreter.is_none() {
             let range = usize::try_from(offset).ok()?..usize::try_from(file_end).ok()?;
-            let (last, path) = file.get(range)?.split_last()?;
-            if *last != 0 || path.is_empty() || path.contains(&0) || file_size > MAX_INTERPRETER {
+            if file_size > MAX_INTERPRETER {
                 return None;
             }
-            interpreter = Some(path.to_vec());
+            let mut path = read(range)?;
+            if path.pop()? != 0 || path.is_empty() || path.contains(&0) {
+                return None;
+            }
+            interpreter = Some(path);
         }
         if kind != PT_LOAD || mem_size == 0 {
             continue;
@@ -126,7 +143,9 @@ fn parse(file: &[u8]) -> Option<Result<Image, ElfError>> {
             (false, false) => Protection::Read,
         };
         let range = usize::try_from(offset).ok()?..usize::try_from(file_end).ok()?;
-        file.get(range.clone())?;
+        if file_end > size {
+            return None;
+        }
         let segment = Segment {
             start: align_down(vaddr),
             end: align_up(mem_end)?,

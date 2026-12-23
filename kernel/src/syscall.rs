@@ -99,6 +99,9 @@ pub const SYS_SYSCALL_REDIRECT: u64 = 49;
 /// Faults and interruptions go to the runtime of a Linux program (ABI 0.57, ADR-0049).
 #[cfg(target_arch = "x86_64")]
 pub const SYS_THREAD_UPCALL: u64 = 56;
+/// Start a copy of a Linux program (ABI 0.58, ADR-0050).
+#[cfg(target_arch = "x86_64")]
+pub const SYS_PROCESS_CLONE: u64 = 57;
 /// Change the access to memory from `mem_map` (ABI 0.48).
 pub const SYS_MEM_PROTECT: u64 = 50;
 /// Virtual machines (ABI 0.51, ADR-0044).
@@ -238,6 +241,8 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         SYS_SYSCALL_REDIRECT => syscall_redirect(args),
         #[cfg(target_arch = "x86_64")]
         SYS_THREAD_UPCALL => crate::upcall::sys_call(args),
+        #[cfg(target_arch = "x86_64")]
+        SYS_PROCESS_CLONE => crate::programs::spawn::sys_clone(args[0], args[1], args[2]),
         SYS_MEM_PROTECT => mem_protect(args),
         #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
         SYS_VM_CREATE => crate::virtual_guest::vm::sys_create(args),
