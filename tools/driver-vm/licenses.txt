@@ -1,0 +1,16 @@
+The driver VM of Toren OS: a small Linux system that runs the drivers of network cards, in a virtual machine.
+It is a separate program and not part of Toren. Its parts, each under its own license, with the texts below:
+
+Linux (one line of a Makefile changed)          GPL-2.0-only with the syscall note
+wpa_supplicant (one line changed)               BSD-3-Clause
+libnl, linked into wpa_supplicant               LGPL-2.1-only
+The GNU C library, linked into wpa_supplicant   LGPL-2.1-or-later and others
+OpenSSL, linked into wpa_supplicant             Apache-2.0
+Our init program (tools/driver-vm/init)         MIT OR Apache-2.0
+  with Rust's standard library and libc crate   MIT OR Apache-2.0
+  and musl                                      MIT, Copyright (C) 2005-2020 Rich Felker, et al.
+Firmware of Marvell's 88W8797, unmodified       Marvell's terms
+
+The source of all of these except the firmware, and the scripts that build them, is published with them as
+`driver-vm-sources.tar`, on https://github.com/PsychoTed/Toren-OS/releases. With it you can also change a library
+and link wpa_supplicant again. Start at driver-vm-sources/driver-vm/README.md.
