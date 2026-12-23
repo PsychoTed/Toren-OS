@@ -565,28 +565,25 @@ run_case_once() {
         printf 'TOREN-SDHCI-TEST' | dd of="$scratch" conv=notrunc status=none || return 1
         devices=(-device sdhci-pci -drive "if=none,id=sd-test,format=raw,file=$scratch" -device sd-card,drive=sd-test)
     fi
-    if [[ "$name" = @(linux-programs|linux-libraries|linux-shell) ]]; then
+    if [[ "$name" = @(linux-programs|linux-libraries) ]]; then
         # Programs to start from files: Toren copies them from the FAT in partition 2 to the file
         # service (which keeps files in RAM, without a partition of its own).
         local tfs_disk="$OUT/$name-disk.raw" fat="$OUT/$name-fat.raw"
         rm -f "$tfs_disk" "$fat"
         truncate -s 40M "$fat" || return 1
         mformat -i "$fat" -T 81920 -h 64 -s 32 -F :: || return 1
-        if [[ "$name" != linux-shell ]]; then
-            mcopy -i "$fat" "$LINUX_PROGRAMS/linux-hello" ::/hello || return 1
-            mcopy -i "$fat" "$LINUX_DISK"/* ::/ || return 1
-        else
-            mcopy -i "$fat" "$LINUX_SHELL"/{busybox,script} "$LINUX_SHELL"/bin/* ::/ || return 1
-        fi
+        mcopy -i "$fat" "$LINUX_PROGRAMS/linux-hello" ::/hello || return 1
+        mcopy -i "$fat" "$LINUX_DISK"/* ::/ || return 1
         python3 -I tests/gpt_disk.py stick "$tfs_disk" "$fat" || return 1
         rm -f "$fat"
         devices=(-device pcie-root-port,id=virtio-port
             -drive "if=none,id=tfs-disk,format=raw,file=$tfs_disk"
             -device virtio-blk-pci,bus=virtio-port,drive=tfs-disk,disable-legacy=on,disable-modern=off)
     fi
-    if [[ "$name" = @(linux-wine|linux-windows) ]]; then
+    if [[ "$name" = @(linux-shell|linux-wine|linux-windows) ]]; then
         # The files are already on the Toren partition: copying them there one by one takes minutes.
         local tfs_disk="$OUT/$name-disk.raw" pool="$OUT/$name-pool.raw" files="$LINUX_WINE"
+        [[ "$name" = linux-shell ]] && files="$LINUX_SHELL"
         [[ "$name" = linux-windows ]] && files="$LINUX_WINDOWS"
         rm -f "$tfs_disk" "$pool"
         TFS_LINUX_BLOCKS=32768 TFS_LINUX_FOLDER="$PWD/$files" TFS_LINUX_POOL="$PWD/$pool" cargo test --locked --quiet \
@@ -1689,7 +1686,8 @@ linux-timers timers static
 linux-names names static
 linux-passing passing static"
     cp tests/linux_shell.sh "$LINUX_SHELL/script"
-    cp /usr/bin/busybox "$LINUX_SHELL/" ||
+    mkdir -p "$LINUX_SHELL/usr/bin"
+    cp /usr/bin/busybox "$LINUX_SHELL/usr/bin/" ||
         { echo "BusyBox is missing (apt install busybox-static)." >&2; exit 2; }
 fi
 # And for `linux-wine`: a Windows program, built with Rust's own linker, and the Wine of this computer. It is LGPL
