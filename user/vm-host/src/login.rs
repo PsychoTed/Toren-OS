@@ -19,6 +19,8 @@ pub struct Login {
     status: u8,
     /// Somebody wants a network, so `IDLE` was said before the guest had read its name.
     named: bool,
+    /// There is a guest to ask.
+    running: bool,
 }
 
 impl Login {
@@ -26,9 +28,21 @@ impl Login {
         Self {
             request: [0; JOIN_MAX],
             length: 0,
-            status: WAITING,
             named: false,
+            status: NO_CARD,
+            running: false,
         }
+    }
+
+    /// Until then no card is known. From now on the guest says it.
+    pub fn guest_starts(&mut self) {
+        self.running = true;
+        self.status = WAITING;
+    }
+
+    /// The guest has not got the network yet that somebody wants to join. There is nothing to leave without one.
+    pub fn waits(&self) -> bool {
+        self.named && self.length != 0
     }
 
     pub fn status(&self) -> u8 {
@@ -44,7 +58,9 @@ impl Login {
         self.request[..request.len()].copy_from_slice(request);
         self.length = request.len();
         self.named = request[0] != 0;
-        self.status = WAITING;
+        if self.running {
+            self.status = WAITING;
+        }
         true
     }
 
@@ -87,9 +103,15 @@ mod tests {
     fn a_request_reaches_the_guest_once_and_its_answer_comes_back() {
         let mut guest = Guest::new("wifi");
         let mut login = Login::new();
+        assert_eq!(login.status(), NO_CARD);
         let mut request = [0; JOIN_MAX];
+        let length = encode(b"", b"", &mut request).unwrap();
+        assert!(login.ask(&request[..length]) && !login.waits());
         let length = encode(b"home", b"correct horse", &mut request).unwrap();
         assert!(login.ask(&request[..length]));
+        assert!(login.waits());
+        assert_eq!(login.status(), NO_CARD);
+        login.guest_starts();
         // Linux has not started yet.
         login.exchange(&mut guest.port, &mut guest.ram);
         assert_eq!(login.status(), WAITING);
