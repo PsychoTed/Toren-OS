@@ -576,6 +576,28 @@ fn wishes_and_limits() {
     assert_eq!(s.events(), [(FREE, 0, vec![2]), (FREE, 0, vec![2])]);
 }
 
+#[test]
+fn who_draws_the_frame_in_the_older_protocol() {
+    let mut s = Session::bound();
+    s.events();
+    let bind = |e: &mut Event<'_>| {
+        e.uint(9);
+        e.string("org_kde_kwin_server_decoration_manager");
+        e.uint(1);
+        e.uint(FREE);
+    };
+    s.try_send(REGISTRY, 0, bind).unwrap();
+    // Before there is any window.
+    assert_eq!(s.events(), [(FREE, 0, vec![2])]);
+    s.send(FREE, 0, &[FREE + 1, SURFACE]);
+    // Neither none nor the program's own.
+    s.send(FREE + 1, 1, &[0]);
+    s.send(FREE + 1, 1, &[1]);
+    assert_eq!(s.events(), vec![(FREE + 1, 0, vec![2]); 3]);
+    s.send(FREE + 1, 0, &[]);
+    assert_eq!(s.refused(FREE, 0, &[FREE + 1, SHM]), (1, 0));
+}
+
 /// The memory stays for the picture, also when the program has given up its names for both.
 #[test]
 fn a_pool_and_a_picture_that_go_early() {

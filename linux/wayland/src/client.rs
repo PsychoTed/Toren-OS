@@ -39,7 +39,7 @@ const DISPLAY: u32 = 1;
 
 /// What the program can bind: the interface, and the newest version of it that is known here. The names of the
 /// globals are the places in this table, from 1.
-const GLOBALS: [(&str, u32, Kind); 8] = [
+const GLOBALS: [(&str, u32, Kind); 9] = [
     ("wl_compositor", 4, Kind::Compositor),
     ("wl_shm", 1, Kind::Shm),
     ("wl_output", 3, Kind::Output),
@@ -48,6 +48,11 @@ const GLOBALS: [(&str, u32, Kind); 8] = [
     ("wl_seat", 5, Kind::Seat(0)),
     ("wl_subcompositor", 1, Kind::Subcompositor),
     ("wl_data_device_manager", 3, Kind::DataManager),
+    (
+        "org_kde_kwin_server_decoration_manager",
+        1,
+        Kind::OldDecorations,
+    ),
 ];
 
 /// `wl_shm.format`: blue in the lowest byte.
@@ -78,6 +83,9 @@ enum Kind {
     Subsurface(u32),
     Decorations,
     Decoration(u32),
+    /// The same in the protocol from before that one, which GTK still asks with.
+    OldDecorations,
+    OldDecoration,
     // Both with their version.
     Seat(u32),
     Pointer(u32),
@@ -461,8 +469,18 @@ impl<H: Host> Client<H> {
                 // Whatever the program wants, the frame is Toren's (ADR-0024).
                 event(&mut self.output, object, 0, |e| e.uint(2));
             }
-            (Kind::Output | Kind::Decorations, 0) => {
-                self.remove(object);
+            (Kind::Output | Kind::Decorations | Kind::OldDecoration, 0) => self.remove(object),
+            (Kind::OldDecorations, 0) => {
+                let (frame, surface) = (args.uint()?, args.uint()?);
+                if !matches!(self.objects.get(&surface), Some(Kind::Surface)) {
+                    return fault(DISPLAY, NO_OBJECT, "no such surface");
+                }
+                self.add(frame, Kind::OldDecoration)?;
+                event(&mut self.output, frame, 0, |e| e.uint(2));
+            }
+            (Kind::OldDecoration, 1) => {
+                args.uint()?;
+                event(&mut self.output, object, 0, |e| e.uint(2));
             }
             (Kind::Shell(_), 0) => {
                 if self.surfaces.values().any(|surface| surface.xdg.is_some()) {
@@ -499,6 +517,8 @@ impl<H: Host> Client<H> {
             }
             Kind::Output => self.describe_screen(object, version),
             Kind::Subcompositor => self.has_parts = true,
+            // Programs that never ask for a frame of their own hear it here.
+            Kind::OldDecorations => event(&mut self.output, object, 0, |e| e.uint(2)),
             Kind::Seat(_) => self.describe_seat(object, version),
             _ => {}
         }

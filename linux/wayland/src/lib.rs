@@ -12,6 +12,7 @@
 //! for it, and its connection ends.
 //!
 //! Written from the protocol's descriptions, `wayland.xml`, `xdg-shell.xml` and `xdg-decoration-unstable-v1.xml`.
+//! The older `org_kde_kwin_server_decoration` has only three requests and two events, and is written from its interface.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
