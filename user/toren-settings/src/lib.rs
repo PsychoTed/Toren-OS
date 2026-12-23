@@ -4,6 +4,7 @@
 
 use core::fmt;
 use libtoren::{Deadline, Endpoint, Error, Message, wire::Packet};
+pub use toren_time::{Zone, local as local_zone};
 
 pub mod import;
 pub mod logs;
@@ -61,6 +62,8 @@ pub enum Key {
     MenuHoverDelay = 29,
     DockPins = 30,
     HardwareLog = 31,
+    TimeZone = 32,
+    HardwareClock = 33,
 }
 
 /// A movable desktop component (ADR-0028 section 6).
@@ -186,6 +189,14 @@ pub enum Language {
     Swedish,
 }
 
+/// What the computer's own clock (the RTC) shows (ADR-0057). Toren never sets it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HardwareClock {
+    Utc,
+    /// The time of the user's zone, as Windows keeps it.
+    Local,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Theme {
     Night,
@@ -273,6 +284,9 @@ pub enum Value {
     LayoutLocked(bool),
     /// `system.hardware_log`: whether the hardware log is on after a start.
     HardwareLog(bool),
+    /// `locale.timezone`: the zone whose time is shown.
+    TimeZone(Zone),
+    HardwareClock(HardwareClock),
     RepeatDelay(u16),
     MenuHoverDelay(u16),
     DockPins(Pins),
@@ -355,7 +369,7 @@ pub fn auto_scale(width: u32, height: u32, (width_cm, height_cm): (u8, u8)) -> u
 }
 
 impl Key {
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 34] = [
         Self::Language,
         Self::Theme,
         Self::LayoutLocked,
@@ -388,6 +402,8 @@ impl Key {
         Self::MenuHoverDelay,
         Self::DockPins,
         Self::HardwareLog,
+        Self::TimeZone,
+        Self::HardwareClock,
     ];
 
     /// The component whose placement this key stores.
@@ -408,6 +424,8 @@ impl Key {
             Self::Theme => "theme.selected",
             Self::LayoutLocked => "desktop.layout_locked",
             Self::HardwareLog => "system.hardware_log",
+            Self::TimeZone => "locale.timezone",
+            Self::HardwareClock => "system.hardware_clock",
             Self::DockPins => "desktop.dock.pins",
             Self::MenuHoverDelay => "menu.hover_delay_ms",
             Self::RepeatDelay => "input.repeat_delay_ms",
@@ -462,7 +480,9 @@ impl Key {
 
     pub fn scope(self) -> Scope {
         match self {
-            Self::Language | Self::HardwareLog => Scope::System,
+            Self::Language | Self::HardwareLog | Self::TimeZone | Self::HardwareClock => {
+                Scope::System
+            }
             Self::LayoutLocked
             | Self::ClockPosition
             | Self::AppsButtonPosition
@@ -482,6 +502,8 @@ impl Key {
             Self::LayoutLocked => Value::LayoutLocked(false),
             // While Toren is in development (ADR-0046).
             Self::HardwareLog => Value::HardwareLog(true),
+            Self::TimeZone => Value::TimeZone(Zone::UTC),
+            Self::HardwareClock => Value::HardwareClock(HardwareClock::Utc),
             Self::DockPins => Value::DockPins(Pins::DEFAULT),
             Self::MenuHoverDelay => Value::MenuHoverDelay(200),
             Self::RepeatDelay => Value::RepeatDelay(400),
@@ -510,6 +532,9 @@ impl Key {
             (Self::Theme, 2) => Value::Theme(Theme::HighContrast),
             (Self::LayoutLocked, 0 | 1) => Value::LayoutLocked(raw == 1),
             (Self::HardwareLog, 0 | 1) => Value::HardwareLog(raw == 1),
+            (Self::TimeZone, raw) => Value::TimeZone(Zone::from_raw(raw.try_into().ok()?)?),
+            (Self::HardwareClock, 0) => Value::HardwareClock(HardwareClock::Utc),
+            (Self::HardwareClock, 1) => Value::HardwareClock(HardwareClock::Local),
             (key, _) if key.component().is_some() => {
                 Value::Position(key.component()?, Placement::from_raw(raw)?)
             }
@@ -536,6 +561,9 @@ impl Key {
             (Self::LayoutLocked | Self::HardwareLog, "false") => 0,
             (Self::LayoutLocked | Self::HardwareLog, "true") => 1,
             (Self::Theme, "high-contrast") => 2,
+            (Self::TimeZone, name) => Zone::from_name(name)?.raw().into(),
+            (Self::HardwareClock, "utc") => 0,
+            (Self::HardwareClock, "local") => 1,
             (key, position) if key.component().is_some() => Placement::parse(position)?.raw(),
             (Self::ClockLook, "panel") => 0,
             (Self::ClockLook, "transparent") => 1,
@@ -560,6 +588,8 @@ impl Value {
             Self::Theme(_) => Key::Theme,
             Self::LayoutLocked(_) => Key::LayoutLocked,
             Self::HardwareLog(_) => Key::HardwareLog,
+            Self::TimeZone(_) => Key::TimeZone,
+            Self::HardwareClock(_) => Key::HardwareClock,
             Self::DockPins(_) => Key::DockPins,
             Self::MenuHoverDelay(_) => Key::MenuHoverDelay,
             Self::RepeatDelay(_) => Key::RepeatDelay,
@@ -576,6 +606,8 @@ impl Value {
             Self::Language(language) => language as u32,
             Self::Theme(theme) => theme as u32,
             Self::LayoutLocked(on) | Self::HardwareLog(on) => u32::from(on),
+            Self::TimeZone(zone) => zone.raw().into(),
+            Self::HardwareClock(clock) => clock as u32,
             Self::DockPins(_) => unreachable!("text setting"),
             Self::RepeatDelay(ms) | Self::MenuHoverDelay(ms) => u32::from(ms),
             Self::Position(_, placement) => placement.raw(),
@@ -597,6 +629,9 @@ impl fmt::Display for Value {
             Self::Theme(Theme::Day) => text.write_str("day"),
             Self::Theme(Theme::HighContrast) => text.write_str("high-contrast"),
             Self::LayoutLocked(value) | Self::HardwareLog(value) => value.fmt(text),
+            Self::TimeZone(zone) => text.write_str(zone.name()),
+            Self::HardwareClock(HardwareClock::Utc) => text.write_str("utc"),
+            Self::HardwareClock(HardwareClock::Local) => text.write_str("local"),
             Self::DockPins(pins) => pins.fmt(text),
             Self::RepeatDelay(value) | Self::MenuHoverDelay(value) => value.fmt(text),
             Self::Position(_, Placement::Docked) => text.write_str("docked"),
@@ -987,6 +1022,14 @@ impl From<Error> for ClientError {
 pub struct Client(pub Endpoint);
 
 impl Client {
+    /// Read the user's time zone, for [`local_zone`] in this whole program. Without an answer it
+    /// stays as it was.
+    pub fn load_zone(self, deadline: Deadline) {
+        if let Ok((Value::TimeZone(zone), _)) = self.get(Key::TimeZone, deadline) {
+            toren_time::set_local(zone);
+        }
+    }
+
     pub fn get(self, key: Key, deadline: Deadline) -> Result<(Value, u64), ClientError> {
         let reply = self.call(Request::Get(key), Some(key), deadline)?;
         Ok((reply.value.ok_or(Error::InvalidArgument)?, reply.revision))

@@ -197,3 +197,9 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+## IANA time zone database
+
+`user/toren-time/src/tables.rs` is made by `tools/timezones.py` from version 2026f of the
+[time zone database](https://www.iana.org/time-zones), which is in the public domain, as packaged in
+[tzdata 2026.6](https://pypi.org/project/tzdata/2026.6/) on PyPI. Nothing of the package itself is included.

@@ -1254,6 +1254,7 @@ dependencies = [
  "theme-reader",
  "toren-fs",
  "toren-settings",
+ "toren-time",
 ]
 
 [[package]]
@@ -1521,7 +1522,12 @@ name = "toren-settings"
 version = "0.1.0"
 dependencies = [
  "libtoren",
+ "toren-time",
 ]
+
+[[package]]
+name = "toren-time"
+version = "0.1.0"
 
 [[package]]
 name = "toren-wayland"

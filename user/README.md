@@ -328,6 +328,8 @@ entries are preserved when the service updates a known entry.
 | Key | Scope | Default | Values |
 | --- | --- | --- | --- |
 | `locale.language` | System | `en` | `en`, `sv` |
+| `locale.timezone` | System | `UTC` | a name from the IANA time zone database, such as `Europe/Stockholm` ([ADR-0057](../docs/adr/0057-time-zones-in-the-programs.md)) |
+| `system.hardware_clock` | System | `utc` | what the computer's own clock shows until the network has set the time: `utc` or `local` (usual with Windows) |
 | `theme.selected` | User | `night` | `night`, `day`, `high-contrast` |
 | `theme.override.<role>` | User | `inherit` | `#RRGGBB` or `inherit` for any [colour role](../docs/adr/0028-settings-storage-and-themes.md) |
 | `theme.corner_radius` | User | 8 | 0–16 logical pixels |

@@ -13,6 +13,7 @@ test-trace = ["toren-app/test-trace"]
 [dependencies]
 toren-gui = { path = "../../gui", default-features = false, features = ["app", "bundled-font"] }
 toren-i18n = { path = "../../gui/i18n" }
+toren-time = { path = "../../user/toren-time" }
 
 [target.'cfg(target_os = "none")'.dependencies]
 toren-app = { path = "../toren-app" }

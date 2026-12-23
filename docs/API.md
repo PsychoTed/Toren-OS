@@ -103,7 +103,8 @@ File service codes: `NOT_FOUND` → `NotFound`, `EXISTS` → `AlreadyExists`, `N
 | app timers (game clock, delayed message) | toolkit `App::timers` (`every`, `stopwatch`, `after`) on `clock_get` deadlines | exists (toolkit apps) |
 | fast `Instant::now()` without a syscall | time page / vDSO (ADR-0017 req. 4) | missing (kernel) |
 | `SystemTime::now()` (date and time, UTC) | `wall_clock_get` (34) | partial: seconds since midnight only, no date, RTC time zone unknown |
-| time zone, locale | settings service | missing (service) |
+| time zone | `toren-time`, with the user's zone from the settings service ([ADR-0057](adr/0057-time-zones-in-the-programs.md)) | exists (`toren_time::local` in toolkit apps) |
+| locale | settings service | missing (service) |
 
 ### Files (TFS through the file service)
 
