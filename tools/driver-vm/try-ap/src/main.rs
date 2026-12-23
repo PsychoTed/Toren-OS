@@ -12,7 +12,7 @@
 mod frames;
 
 use frames::{Card, attribute, check, forward, open};
-use std::ffi::CString;
+use std::ffi::CStr;
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
@@ -69,17 +69,29 @@ fn rename(from: &str, to: &str) -> io::Result<()> {
     }
 }
 
+fn mount(kind: &CStr, at: &CStr) -> io::Result<()> {
+    fs::create_dir_all(at.to_string_lossy().as_ref())?;
+    // SAFETY: zero-terminated strings, no data.
+    check(unsafe { libc::mount(kind.as_ptr(), at.as_ptr(), kind.as_ptr(), 0, ptr::null()) })?;
+    Ok(())
+}
+
 /// As the first program: gives the card its name, starts the access point and makes room for
 /// the real init program.
 fn first() -> io::Result<()> {
+    mount(c"sysfs", c"/sys")?;
     if in_toren() {
+        // `hostapd` wants random numbers from it.
+        mount(c"devtmpfs", c"/dev")?;
         Command::new("/init").arg("serve").spawn()?;
+        // The init program looks for networks at once, and this one is to be there.
+        wait_for(|| (attribute(AP, "operstate")? == "up").then_some(()));
+        for at in [c"/dev", c"/sys"] {
+            // SAFETY: a zero-terminated string. The access point keeps what it has open.
+            check(unsafe { libc::umount2(at.as_ptr(), libc::MNT_DETACH) })?;
+        }
         return Err(Command::new(OURS).exec());
     }
-    let sysfs = c"sysfs".as_ptr();
-    fs::create_dir_all("/sys")?;
-    // SAFETY: zero-terminated strings, no data.
-    check(unsafe { libc::mount(sysfs, c"/sys".as_ptr(), sysfs, 0, ptr::null()) })?;
     let card = wait_for(|| {
         ["eth0", "eth1"].into_iter().find(|name| {
             fs::read_link(format!("/sys/class/net/{name}/device/driver"))
@@ -88,7 +100,7 @@ fn first() -> io::Result<()> {
     });
     rename(card, WORLD)?;
     // SAFETY: a zero-terminated string.
-    check(unsafe { libc::umount(CString::new("/sys")?.as_ptr()) })?;
+    check(unsafe { libc::umount(c"/sys".as_ptr()) })?;
     Command::new("/try-ap").arg("serve").spawn()?;
     Err(Command::new("/init").exec())
 }
