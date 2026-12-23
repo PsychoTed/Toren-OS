@@ -9,7 +9,7 @@ use crate::protocol::{
     CONFIGURING, DNS_SERVERS, ERR_ADDRESS, ERR_BUSY, ERR_MALFORMED, ERR_NOT_FOUND, ERR_OFFLINE,
     ERR_TIMEOUT, NAME_MAX, NO_CARRIER, ONLINE, PING_MAX_MS, Status,
 };
-use alloc::{boxed::Box, vec};
+use alloc::{boxed::Box, vec, vec::Vec};
 use smoltcp::iface::{Config, Interface, PollIngressSingleResult, SocketHandle, SocketSet};
 use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium};
 use smoltcp::socket::{dhcpv4, dns, icmp, udp};
@@ -35,6 +35,9 @@ pub const RANDOM: usize = 8 + PING_DATA;
 const ARP_BYTES: usize = 28;
 const ASK_EVERY_NS: u64 = 1_000_000_000;
 const RESOLVE_TIMEOUT_NS: u64 = 10_000_000_000;
+/// How long one name server may be silent before the next is asked. smoltcp waits 10 s, as long
+/// as the whole lookup may take: it would never ask the second one.
+const NAME_SERVER_NS: u64 = 2_000_000_000;
 const TIME_TIMEOUT_NS: u64 = 4_000_000_000;
 /// The DHCP option with the time servers (RFC 2132 section 8.3).
 const OPT_NTP: u8 = 42;
@@ -159,7 +162,12 @@ fn time_servers(frame: &[u8]) -> Option<[[u8; 4]; ntp::SERVERS]> {
 }
 
 enum Work {
-    Resolve(dns::QueryHandle),
+    Resolve {
+        query: dns::QueryHandle,
+        name: Box<str>,
+        /// When to ask the next name server.
+        next_at: u64,
+    },
     /// A question to a time server. Its socket and the hardware address are as for `Ping`.
     Time {
         socket: SocketHandle,
@@ -199,6 +207,8 @@ pub struct Stack {
     sockets: SocketSet<'static>,
     dhcp: SocketHandle,
     dns: SocketHandle,
+    /// Those of `config`, the one that is asked first in front.
+    name_servers: Vec<IpAddress>,
     rx: Box<[u8; FRAME_MAX]>,
     tx: Box<[u8; FRAME_MAX]>,
     mtu: usize,
@@ -269,6 +279,7 @@ impl Stack {
             sockets,
             dhcp,
             dns,
+            name_servers: vec![],
             rx,
             tx,
             mtu,
@@ -320,6 +331,8 @@ impl Stack {
         if !self.carrier {
             return false;
         }
+        // Before frames come in: `finished` has taken every answered query since the last poll.
+        self.skip_silent_name_server(now);
         let at = instant(now);
         let mut port = Port {
             link,
@@ -444,9 +457,41 @@ impl Stack {
                 dns: dns.map(|server| server.octets()),
             });
         }
+        self.name_servers = servers[..count].to_vec();
         self.sockets
             .get_mut::<dns::Socket>(self.dns)
-            .update_servers(&servers[..count]);
+            .update_servers(&self.name_servers);
+    }
+
+    /// Asks the next name server when the first has been silent for a while. The silent one goes
+    /// last, for later lookups too.
+    fn skip_silent_name_server(&mut self, now: u64) {
+        if self.name_servers.len() < 2 {
+            return;
+        }
+        let late = |r: &Request| matches!(r.work, Work::Resolve { next_at, .. } if now >= next_at);
+        if !self.requests.iter().flatten().any(late) {
+            return;
+        }
+        self.name_servers.rotate_left(1);
+        let socket = self.sockets.get_mut::<dns::Socket>(self.dns);
+        socket.update_servers(&self.name_servers);
+        for request in self.requests.iter_mut().flatten() {
+            let Work::Resolve {
+                query,
+                name,
+                next_at,
+            } = &mut request.work
+            else {
+                continue;
+            };
+            // Does not fail: the name was good the first time, and there is always a free slot.
+            let context = self.interface.context();
+            if let Ok(again) = socket.start_query(context, name, DnsQueryType::A) {
+                socket.cancel_query(core::mem::replace(query, again));
+            }
+            *next_at = now.saturating_add(NAME_SERVER_NS);
+        }
     }
 
     fn free_slot(&self) -> Result<usize, u32> {
@@ -492,7 +537,11 @@ impl Stack {
                 _ => ERR_MALFORMED,
             })?;
         self.requests[slot] = Some(Request {
-            work: Work::Resolve(query),
+            work: Work::Resolve {
+                query,
+                name: name.into(),
+                next_at: now.saturating_add(NAME_SERVER_NS),
+            },
             deadline: now.saturating_add(RESOLVE_TIMEOUT_NS),
         });
         Ok(slot)
@@ -610,7 +659,7 @@ impl Stack {
             None
         };
         match request.work {
-            Work::Resolve(query) => {
+            Work::Resolve { query, .. } => {
                 let socket = self.sockets.get_mut::<dns::Socket>(self.dns);
                 match socket.get_query_result(query) {
                     Ok(found) => {
@@ -691,7 +740,8 @@ impl Stack {
             .map(|at| (at.total_micros().max(0) as u64).saturating_mul(1000));
         let requests = self.requests.iter().flatten().map(|r| match r.work {
             Work::Ping { ask_at, .. } | Work::Time { ask_at, .. } => r.deadline.min(ask_at),
-            Work::Resolve(_) => r.deadline,
+            Work::Resolve { next_at, .. } if self.name_servers.len() > 1 => r.deadline.min(next_at),
+            Work::Resolve { .. } => r.deadline,
         });
         requests.chain(timer).min()
     }

@@ -39,6 +39,8 @@ struct Net {
     wrong_once: bool,
     asked_time: usize,
     asked_names: usize,
+    /// From DHCP. Only the last one answers.
+    name_servers: Vec<Ipv4Address>,
     room: usize,
 }
 
@@ -56,6 +58,7 @@ impl Net {
             wrong_once: false,
             asked_time: 0,
             asked_names: 0,
+            name_servers: vec![ROUTER],
             room: usize::MAX,
         }
     }
@@ -138,7 +141,7 @@ impl Net {
                         let udp = UdpPacket::new_checked(packet.payload()).unwrap();
                         match udp.dst_port() {
                             67 => self.answer_dhcp(udp.payload()),
-                            53 => self.answer_dns(udp.src_port(), udp.payload()),
+                            53 => self.answer_dns(packet.dst_addr(), udp.src_port(), udp.payload()),
                             123 => self.answer_time(packet.dst_addr(), &udp),
                             port => panic!("unexpected port {port}"),
                         }
@@ -189,7 +192,7 @@ impl Net {
             client_identifier: None,
             server_identifier: Some(ROUTER),
             parameter_request_list: None,
-            dns_servers: Some([ROUTER].into_iter().collect()),
+            dns_servers: Some(self.name_servers.iter().copied().collect()),
             max_size: None,
             lease_duration: Some(3600),
             renew_duration: None,
@@ -228,8 +231,11 @@ impl Net {
     }
 
     /// `toren.test` and the time server have two addresses, every other name none.
-    fn answer_dns(&mut self, port: u16, query: &[u8]) {
+    fn answer_dns(&mut self, server: Ipv4Address, port: u16, query: &[u8]) {
         self.asked_names += 1;
+        if self.name_servers.last() != Some(&server) {
+            return;
+        }
         let known = query.windows(12).any(|w| w == b"\x05toren\x04test\x00")
             || query.windows(16).any(|w| w == b"\x0acloudflare\x03com\x00");
         let mut out = query.to_vec();
@@ -242,7 +248,7 @@ impl Net {
                 out.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, last]);
             }
         }
-        self.udp(GIVEN, (53, port), &out);
+        self.udp_from(server, GIVEN, (53, port), &out);
     }
 }
 
@@ -449,6 +455,30 @@ fn a_full_link_delays_but_loses_nothing() {
     let until = now + 5_000 * MS;
     let done = run(&mut stack, &mut net, &mut now, until);
     assert!(matches!(done, Some((s, Ok(_))) if s == slot), "{done:?}");
+}
+
+/// The first name server may be gone; the second one is asked in time, and first from then on.
+#[test]
+fn a_silent_name_server_is_skipped() {
+    let (mut stack, mut net, mut now) = (stack(), Net::new(), 0);
+    let far = |last| Ipv4Address::new(198, 51, 100, last);
+    net.name_servers = vec![far(1), far(2), far(3)];
+    run(&mut stack, &mut net, &mut now, 2_000 * MS);
+    for limit in [4_100, 100] {
+        let slot = stack.resolve(b"toren.test", now).unwrap();
+        let until = now + limit * MS;
+        let done = run(&mut stack, &mut net, &mut now, until);
+        assert!(
+            matches!(done, Some((s, Ok(Outcome::Addresses(_, 2)))) if s == slot),
+            "{done:?}"
+        );
+    }
+    // Nobody answers: it still ends in time, with nothing left behind.
+    net.name_servers.push(far(4));
+    let slot = stack.resolve(b"toren.test", now).unwrap();
+    let until = now + 10_100 * MS;
+    let done = run(&mut stack, &mut net, &mut now, until);
+    assert_eq!(done, Some((slot, Err(ERR_TIMEOUT))));
 }
 
 proptest! {
