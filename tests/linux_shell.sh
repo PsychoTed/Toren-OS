@@ -23,6 +23,8 @@ echo one > shared; (echo two; sh -c 'echo three'; echo four) >> shared; cat < sh
 exec 3> three; echo via three >&3; sh -c 'echo and again >&3'; exec 3>&-; cat three
 cat poem | tee copy | wc -c; cat copy
 seq 60000 > big; md5sum big; dd if=big bs=300000 2>/dev/null | md5sum
+# Toren's disk in RAM is 8 MiB, and the programs below fill it when their small writes are saved one by one.
+rm big
 
 echo '-- how programs end'
 sh -c 'exit 7'; echo $?
