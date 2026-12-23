@@ -8,6 +8,7 @@
 //!
 //! It has no files, no device and no display. One thread sleeps on one notification.
 
+use crate::doors::Doors;
 use crate::net_link::{self as nl, Ring};
 use crate::ntp::Clock;
 use crate::protocol as np;
@@ -137,6 +138,8 @@ fn serve(clients: Endpoint, drivers: Endpoint, wall: Option<Handle>) -> Result<(
     let mut link: Option<Attached> = None;
     let mut waiting: [Option<ReplyToken>; REQUESTS] = [const { None }; REQUESTS];
     let mut clock = Clock::default();
+    let mut doors = Doors::new();
+    let mut ready = 0;
     let mut said = np::Status::default();
     let mut silent_names = None;
     loop {
@@ -173,6 +176,9 @@ fn serve(clients: Endpoint, drivers: Endpoint, wall: Option<Handle>) -> Result<(
                     "net-service: no answer to a name lookup from {servers:?} ({frames} frames came)\n"
                 ));
             }
+            while let Some(socket) = attached.stack.changed() {
+                doors.ring(socket);
+            }
             if wall.is_some() {
                 clock.poll(&mut attached.stack, now, &mut random);
                 if let Some(trouble) = clock.trouble() {
@@ -185,10 +191,17 @@ fn serve(clients: Endpoint, drivers: Endpoint, wall: Option<Handle>) -> Result<(
             if attached.port.broken {
                 let _ = debug_write("net-service: the network driver broke the protocol\n");
                 link = None;
+                doors.offline();
             }
         }
-        again |= serve_drivers(drivers, &mut link, wake, &mut waiting)?;
-        again |= serve_clients(clients, &mut link, &mut waiting)?;
+        again |= serve_drivers(drivers, &mut link, wake, &mut waiting, &mut doors)?;
+        again |= serve_clients(clients, &mut link, wake, &mut waiting, &mut doors)?;
+        if ready != 0 {
+            let stack = link.as_mut().map(|link| &mut *link.stack);
+            ready = doors.serve(ready, stack, clock_get()?)?;
+            // What the programs sent goes out at once.
+            again = true;
+        }
 
         let status = status(&link);
         if status != said {
@@ -206,13 +219,14 @@ fn serve(clients: Endpoint, drivers: Endpoint, wall: Option<Handle>) -> Result<(
             next.map_or(Deadline::Never, |at| Deadline::At(at.max(now + TICK_NS)))
         };
         match wake.wait(deadline) {
-            Ok(_) | Err(Error::TimedOut | Error::WouldBlock) => {}
+            Ok(bits) => ready |= bits & !(CLIENTS | DRIVERS),
+            Err(Error::TimedOut | Error::WouldBlock) => {}
             Err(error) => return Err(error),
         }
     }
 }
 
-fn random<const N: usize>(bytes: &mut [u8; N]) -> bool {
+pub fn random<const N: usize>(bytes: &mut [u8; N]) -> bool {
     libtoren::random_fill(bytes).is_ok()
 }
 
@@ -250,17 +264,17 @@ fn next<'b>(
 }
 
 /// The two protocols' identification in a reply; `OK` and `FAILURE` are the same in both.
-type Wire = (u16, u16);
-const CLIENT: Wire = (np::PROTOCOL, np::VERSION);
+pub type Wire = (u16, u16);
+pub const CLIENT: Wire = (np::PROTOCOL, np::VERSION);
 const DRIVER: Wire = (nl::PROTOCOL, nl::VERSION);
 const _: () = assert!(np::OK == nl::OK && np::FAILURE == nl::FAILURE);
 
-fn fail(wire: Wire, token: ReplyToken, code: u32) {
+pub fn fail(wire: Wire, token: ReplyToken, code: u32) {
     send(wire, token, np::FAILURE, &code.to_le_bytes(), &[]);
 }
 
 /// The capabilities move to the caller.
-fn answer(wire: Wire, token: ReplyToken, payload: &[u8], caps: &[OwnedHandle]) {
+pub fn answer(wire: Wire, token: ReplyToken, payload: &[u8], caps: &[OwnedHandle]) {
     send(wire, token, np::OK, payload, caps);
 }
 
@@ -287,7 +301,9 @@ fn send(wire: Wire, mut token: ReplyToken, op: u32, payload: &[u8], caps: &[Owne
 fn serve_clients(
     clients: Endpoint,
     link: &mut Option<Attached>,
+    wake: Notification,
     waiting: &mut [Option<ReplyToken>; REQUESTS],
+    doors: &mut Doors,
 ) -> Result<bool, Error> {
     let mut started_any = false;
     for _ in 0..REQUEST_BURST {
@@ -307,6 +323,8 @@ fn serve_clients(
             fail(CLIENT, token, np::ERR_MALFORMED);
             continue;
         };
+        let badge = token.badge()?;
+        let missing = |right| !np::rights::allows(badge, right);
         let stack = link.as_mut().map(|link| &mut *link.stack);
         let started = match (packet.op, packet.payload) {
             (np::STATUS, []) => {
@@ -314,6 +332,12 @@ fn serve_clients(
                 answer(CLIENT, token, &status, &[]);
                 continue;
             }
+            (np::OPEN, kind) if kind == np::TCP.to_le_bytes() => {
+                doors.open(stack, wake, token, badge, now);
+                continue;
+            }
+            (np::RESOLVE, _) if missing(np::rights::CONNECT) => Err(np::ERR_RIGHT),
+            (np::PING, _) if missing(np::rights::PING) => Err(np::ERR_RIGHT),
             (np::RESOLVE, name @ [_, ..]) => stack.map_or(Err(np::ERR_OFFLINE), |stack| {
                 let mut seed = [0; 8];
                 match random(&mut seed) {
@@ -356,6 +380,7 @@ fn serve_drivers(
     link: &mut Option<Attached>,
     wake: Notification,
     waiting: &mut [Option<ReplyToken>; REQUESTS],
+    doors: &mut Doors,
 ) -> Result<bool, Error> {
     let mut buffer = [0; HEADER_SIZE + nl::ATTACH_BYTES];
     let Some((message, token)) = next(drivers, &mut buffer)? else {
@@ -375,7 +400,7 @@ fn serve_drivers(
                 fail(DRIVER, token, nl::ERR_BUSY);
                 return Ok(true);
             }
-            drop_link(link, waiting);
+            drop_link(link, waiting, doors);
             match attach(p.payload, &memory, driver_wake, wake, badge) {
                 Ok((attached, ours, bell)) => {
                     // The driver goes on once it has both; frames may come from then on.
@@ -393,7 +418,7 @@ fn serve_drivers(
                 fail(DRIVER, token, nl::ERR_BUSY);
                 return Ok(true);
             }
-            drop_link(link, waiting);
+            drop_link(link, waiting, doors);
             answer(DRIVER, token, &[], &[]);
         }
         _ => fail(DRIVER, token, nl::ERR_MALFORMED),
@@ -402,8 +427,13 @@ fn serve_drivers(
 }
 
 /// Ends the link and the requests that wait on it.
-fn drop_link(link: &mut Option<Attached>, waiting: &mut [Option<ReplyToken>; REQUESTS]) {
+fn drop_link(
+    link: &mut Option<Attached>,
+    waiting: &mut [Option<ReplyToken>; REQUESTS],
+    doors: &mut Doors,
+) {
     *link = None;
+    doors.offline();
     for token in waiting.iter_mut().filter_map(Option::take) {
         fail(CLIENT, token, np::ERR_OFFLINE);
     }

@@ -3,13 +3,14 @@
 //! no unsafe code, so the tests run it on the host against a network of their own.
 #![forbid(unsafe_code)]
 
-use crate::neighbours::{Neighbours, next_hop};
+use crate::neighbours::{CONNECTED_NS, Neighbours, WAITING_NS, next_hop};
 use crate::net_link::{FRAME_MAX, HEADER};
 use crate::ntp::{self, Answer, Random};
 use crate::protocol::{
     CONFIGURING, DNS_SERVERS, ERR_ADDRESS, ERR_BUSY, ERR_MALFORMED, ERR_NOT_FOUND, ERR_OFFLINE,
-    ERR_TIMEOUT, NAME_MAX, NO_CARRIER, ONLINE, PING_MAX_MS, Status,
+    ERR_RIGHT, ERR_TIMEOUT, NAME_MAX, NO_CARRIER, ONLINE, PING_MAX_MS, SocketState, Status, rights,
 };
+use crate::tcp::{After, Connections};
 use alloc::{boxed::Box, vec, vec::Vec};
 use smoltcp::iface::{Config, Interface, PollIngressSingleResult, SocketHandle, SocketSet};
 use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium};
@@ -250,6 +251,7 @@ pub struct Stack {
     sequence: u16,
     ping_data: [u8; PING_DATA],
     neighbours: Neighbours,
+    connections: Connections,
 }
 
 /// A link for `Interface::new`, which only asks for the capabilities.
@@ -292,6 +294,17 @@ pub fn seed(random: Random<'_>) -> Option<[u8; 8]> {
 /// smoltcp's clock, from nanoseconds since boot.
 fn instant(ns: u64) -> Instant {
     Instant::from_micros((ns / 1000) as i64)
+}
+
+/// An address in the home network or in this machine, for the right `local`. A private or
+/// link-local address counts also when it lies behind the router.
+fn is_local(address: Ipv4Address, network: Ipv4Cidr) -> bool {
+    let shared = address.octets()[0] == 100 && address.octets()[1] & 0xc0 == 64;
+    network.contains_addr(&address)
+        || address.is_private()
+        || address.is_link_local()
+        || address.is_loopback()
+        || shared
 }
 
 /// An address one machine can have on this side of a router.
@@ -338,6 +351,7 @@ impl Stack {
             sequence: 0,
             ping_data,
             neighbours: Neighbours::default(),
+            connections: Connections::new(),
         }
     }
 
@@ -364,7 +378,7 @@ impl Stack {
     }
 
     /// The device's connection came or went. A new connection may be another network, so the
-    /// address is asked for again.
+    /// address is asked for again, and the connections end.
     pub fn set_carrier(&mut self, up: bool) {
         if up != self.carrier {
             self.carrier = up;
@@ -398,6 +412,7 @@ impl Stack {
             let result = self
                 .interface
                 .poll_ingress_single(at, &mut port, &mut self.sockets);
+            self.connections.check(&mut self.sockets, After::Frame, now);
             if result == PollIngressSingleResult::None {
                 break;
             }
@@ -405,6 +420,8 @@ impl Stack {
         }
         self.interface.poll_maintenance(at);
         self.interface.poll_egress(at, &mut port, &mut self.sockets);
+        self.connections
+            .check(&mut self.sockets, After::Timers, now);
         self.ask_neighbours(link, now);
         if cannot {
             // The next one at the next poll, when `finished` has seen this one's answers.
@@ -436,32 +453,39 @@ impl Stack {
         true
     }
 
-    /// The machines that the waiting requests need, the same one perhaps more than once.
-    fn next_hops(&self) -> Vec<Ipv4Address> {
+    /// The machines to ask for and how often, the same one perhaps more than once.
+    fn next_hops(&self) -> Vec<(Ipv4Address, u64)> {
         let Some(config) = self.config else {
             return vec![];
         };
         let network = Ipv4Cidr::new(config.address.into(), config.prefix);
         let mut hops = vec![];
+        let mut add = |address, every| {
+            let hop = next_hop(network, config.router.into(), address);
+            if is_host(address) && !hop.is_unspecified() {
+                hops.push((hop, every));
+            }
+        };
         for request in self.requests.iter().flatten() {
-            let addresses = match &request.work {
-                Work::Ping { address, .. } | Work::Time { address, .. } => {
-                    core::slice::from_ref(address)
+            match request.work {
+                Work::Ping { address, .. } | Work::Time { address, .. } => add(address, WAITING_NS),
+                Work::Resolve { .. } => {
+                    let servers = config.dns.into_iter();
+                    servers.for_each(|server| add(server.into(), WAITING_NS));
                 }
-                Work::Resolve { .. } => &config.dns.map(Ipv4Address::from),
-            };
-            let used = addresses.iter().filter(|address| is_host(**address));
-            hops.extend(used.map(|&address| next_hop(network, config.router.into(), address)));
+            }
         }
-        hops.retain(|hop| !hop.is_unspecified());
+        for (address, connecting) in self.connections.remotes() {
+            add(address, if connecting { WAITING_NS } else { CONNECTED_NS });
+        }
         hops
     }
 
     /// See [`Neighbours`].
     fn ask_neighbours(&mut self, link: &mut impl Link, now: u64) {
         let Some(config) = self.config else { return };
-        for hop in self.next_hops() {
-            if now < self.neighbours.ask_at(hop, now) || !link.can_send() {
+        for (hop, every) in self.next_hops() {
+            if now < self.neighbours.ask_at(hop, every, now) || !link.can_send() {
                 continue;
             }
             self.neighbours.asked(hop, now);
@@ -488,6 +512,11 @@ impl Stack {
         &mut self,
         config: Option<(Ipv4Cidr, Option<Ipv4Address>, [Ipv4Address; DNS_SERVERS])>,
     ) {
+        // A renewed address keeps the connections.
+        let same = |old: Status| config.is_some_and(|new| new.0.address().octets() == old.address);
+        if self.config.is_some_and(|old| !same(old)) {
+            self.connections.offline(&mut self.sockets);
+        }
         self.config = None;
         self.neighbours.forget();
         self.interface.update_ip_addrs(|list| list.clear());
@@ -568,6 +597,76 @@ impl Stack {
             }
             *next_at = now.saturating_add(NAME_SERVER_NS);
         }
+    }
+
+    /// A new TCP connection for the program with the badge `owner`, still without another side.
+    pub fn open(&mut self, owner: u64) -> Result<usize, u32> {
+        self.connections.open(&mut self.sockets, owner)
+    }
+
+    /// Starts to connect; `random` must be really random.
+    pub fn connect(
+        &mut self,
+        id: usize,
+        address: [u8; 4],
+        port: u16,
+        random: [u8; 10],
+        now: u64,
+    ) -> Result<(), u32> {
+        let config = self.config.ok_or(ERR_OFFLINE)?;
+        let network = Ipv4Cidr::new(config.address.into(), config.prefix);
+        let address = Ipv4Address::from(address);
+        // This machine's own services are not reached this way.
+        if !is_host(address) || address.is_loopback() || address == network.address() || port == 0 {
+            return Err(ERR_ADDRESS);
+        }
+        let right = match is_local(address, network) {
+            true => rights::LOCAL,
+            false => rights::CONNECT,
+        };
+        let owner = self.connections.owner(id).ok_or(ERR_OFFLINE)?;
+        if !rights::allows(owner, right) {
+            return Err(ERR_RIGHT);
+        }
+        let [low, high, seed @ ..] = random;
+        let mut chance = interface(self.mac, self.mtu, seed, now);
+        chance.update_ip_addrs(|list| {
+            let _ = list.push(IpCidr::Ipv4(network));
+        });
+        self.connections.connect(
+            id,
+            &mut self.sockets,
+            &mut chance,
+            (address, port),
+            u16::from_le_bytes([low, high]),
+            now,
+        )
+    }
+
+    pub fn send(&mut self, id: usize, data: &[u8]) -> Result<usize, u32> {
+        self.connections.send(id, &mut self.sockets, data)
+    }
+
+    pub fn receive(&mut self, id: usize, out: &mut [u8]) -> Result<usize, u32> {
+        self.connections.receive(id, &mut self.sockets, out)
+    }
+
+    pub fn finish(&mut self, id: usize) -> Result<(), u32> {
+        self.connections.finish(id, &mut self.sockets)
+    }
+
+    pub fn state(&mut self, id: usize) -> Result<SocketState, u32> {
+        self.connections.state(id, &self.sockets)
+    }
+
+    pub fn release(&mut self, id: usize, now: u64) {
+        self.connections.release(id, &mut self.sockets, now);
+    }
+
+    /// The next connection with something new for its owner. Call it after every
+    /// [`Stack::poll`] until `None`.
+    pub fn changed(&mut self) -> Option<usize> {
+        self.connections.changed()
     }
 
     fn free_slot(&self) -> Result<usize, u32> {
@@ -845,8 +944,15 @@ impl Stack {
             Work::Resolve { next_at, .. } if self.name_servers.len() > 1 => r.deadline.min(next_at),
             _ => r.deadline,
         });
+        // Nobody waits for those of a connection: they are asked for when something else happens.
         let hops = self.next_hops().into_iter();
-        let questions = hops.map(|hop| self.neighbours.ask_at(hop, now));
-        requests.chain(questions).chain(timer).min()
+        let waited = hops.filter(|(_, every)| *every == WAITING_NS);
+        let questions = waited.map(|(hop, every)| self.neighbours.ask_at(hop, every, now));
+        let connections = self.connections.next_check();
+        requests
+            .chain(questions)
+            .chain(connections)
+            .chain(timer)
+            .min()
     }
 }

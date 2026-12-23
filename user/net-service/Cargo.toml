@@ -15,9 +15,11 @@ smoltcp = { version = "0.14", default-features = false, features = [
     "socket-dns",
     "socket-icmp",
     "socket-udp",
+    "socket-tcp",
+    "socket-tcp-reno",
     "dns-max-result-count-4",
     "dns-max-server-count-3",
-    "iface-neighbor-cache-count-16",
+    "iface-neighbor-cache-count-64",
 ] }
 
 [target.'cfg(target_os = "none")'.dependencies]

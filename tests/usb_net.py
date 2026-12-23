@@ -2,6 +2,8 @@
 """A USB network adapter brings Toren online, also after it was unplugged and plugged in again
 and after the USB driver was started again.
 
+Then a page is fetched over TCP.
+
     usb_net.py <QEMU monitor socket> <serial log> [driver-vm-usb]
 
 With the last argument the adapter must reach Toren through Linux in the driver VM (docs/DRIVER_VM.md), and not through
@@ -19,7 +21,9 @@ from pathlib import Path
 PROMPT = b"toren:/>"
 ONLINE = b"net-service: online as 10.0.2.15/24"
 ROUTER = "10.0.2.2"
-KEYS = {" ": "spc", ".": "dot"}
+KEYS = {" ": "spc", ".": "dot", "/": "slash", ":": "shift-semicolon"}
+# tests/http_answer.py, and an address in the same network where nobody is.
+SERVER = "10.0.2.100"
 
 
 def main():
@@ -49,14 +53,28 @@ def main():
             connection.sendall(command.encode() + b"\n")
             time.sleep(0.12)
 
-        def ping():
+        def command(line):
             start = len(text())
-            for key in f"ping {ROUTER}":
+            for key in line:
                 send(f"sendkey {KEYS.get(key, key)} 40")
             send("sendkey ret 40")
+            return start
+
+        def ping():
+            start = command(f"ping {ROUTER}")
             # Four answers, each with its time.
             for number in range(1, 5):
                 wait_for(rf"\n{re.escape(ROUTER)} +{number} +[0-9.]+ ms".encode(), start, 30)
+
+        def fetch():
+            start = command(f"fetch http://{SERVER}/a")
+            page = f"\nHTTP/1.0 200 OK\nyou sent\nGET /a HTTP/1.0\nHost: {SERVER}\n\\[2Jnot cleared: åäö\ntoren:/>"
+            wait_for(page.encode(), start, 30)
+            start = command(f"fetch {SERVER}/long")
+            end = wait_for(rb"\nthe end\ntoren:/>", start, 120)
+            lines = re.findall(rb"^(\d{5}) (x+)$", text()[start:end], re.MULTILINE)
+            if [int(number) for number, _ in lines] != list(range(200)) or any(len(x) != 1000 for _, x in lines):
+                raise ValueError(f"the long page came with {len(lines)} whole lines of 200")
 
         def online(start):
             if guest:
@@ -67,6 +85,8 @@ def main():
             online(0)
             ping()
             print("online, four answers")
+            fetch()
+            print("a short page and a long one over TCP")
             start = len(text())
             send("device_del adapter")
             start = wait_for(b"net-service: no network device", start, 30)
@@ -75,10 +95,7 @@ def main():
             ping()
             print("online again after unplugging, four answers")
             # `log save` ends the USB driver and starts it again (tests/log_save.py).
-            start = len(text())
-            for key in "log save":
-                send(f"sendkey {KEYS.get(key, key)} 40")
-            send("sendkey ret 40")
+            start = command("log save")
             wait_for(rb"\nNot saved: no USB stick has a partition named TOREN-LOGS\n", start, 60)
             online(start)
             ping()

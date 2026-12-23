@@ -7,7 +7,7 @@
 
 ## Context
 
-`net-service` gets an address and answers `ping`, but no program can open a connection. Apps, Linux programs and a browser all need it, and all should go through the same rules. Step 1 is built.
+`net-service` gets an address and answers `ping`, but no program can open a connection. Apps, Linux programs and a browser all need it, and all should go through the same rules. Steps 1 and 2 are built.
 
 ## Decision
 
@@ -41,7 +41,7 @@
    A change after the last `STATE`, `SEND` or `RECEIVE` raises the bits again, so a program that asks and then sleeps misses nothing. Addresses have 16 bytes from the start, so IPv6 needs no new protocol.
 7. **`net-service` looks up the names,** also for Linux programs: their `/etc/resolv.conf` says `127.0.0.1`, and the runtime hands those questions to `LOOKUP`. That makes a later rule such as "only example.com" (ADR-0027) possible.
 8. **Data goes in messages.** One holds about 4 KB and a round trip took about 20 µs on a machine with an i5-7200U, which bounds it at roughly 200 MB/s, more than Wi-Fi or a gigabit cable. Shared memory would be faster, and is more code that reads what an untrusted program writes. It comes only if a measurement asks for it.
-9. **Limits:** 128 sockets in all and 32 for each program, with 32 KiB in each direction for TCP: at most 8 MB, taken when a socket is opened. What a program does not read fills only its own socket.
+9. **Limits:** 64 sockets in all and 32 for each program: a program's table has 255 entries, and `net-service` needs one for each socket and one for each notification. TCP gets 128 KiB for what comes in and 32 KiB for what goes out, at most 10 MiB, taken when a socket is opened. What fits in the first bounds a download to that much for each round trip: 32 KiB would be 13 Mbit/s at 20 ms, 128 KiB are 50. What a program does not read fills only its own socket.
 10. **No firewall is needed for what comes in:** nothing listens unless a program has `listen`, and everything else is dropped.
 11. **TLS is a library in the program,** never in `net-service` or the kernel (ADR-0032).
 
