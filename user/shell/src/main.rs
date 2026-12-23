@@ -262,7 +262,7 @@ mod target {
         },
         Command {
             names: &["log", "dmesg"],
-            usage: Usage::Lit("[system|hw [N|all]] [--json], log hw on|off"),
+            usage: Usage::Lit("[system|hw [N|all]] [--json], log hw on|off, log save"),
             help: Msg::HelpLog,
             run: Shell::log,
         },
@@ -403,12 +403,16 @@ mod target {
         console: Handle,
         buf: [u8; 1024],
         len: usize,
+        /// `log save`: the text goes here instead.
+        file: Option<crate::text::Plain<'static>>,
     }
 
     impl Out {
         fn flush(&mut self) {
             if self.len > 0 {
-                if let Ok(s) = core::str::from_utf8(&self.buf[..self.len]) {
+                if let Some(file) = &mut self.file {
+                    file.add(&self.buf[..self.len]);
+                } else if let Ok(s) = core::str::from_utf8(&self.buf[..self.len]) {
                     let _ = console_write(self.console, s);
                 }
                 self.len = 0;
@@ -578,6 +582,7 @@ mod target {
                 console,
                 buf: [0; 1024],
                 len: 0,
+                file: None,
             },
             lang: arg(args, "lang")
                 .and_then(Lang::from_code)

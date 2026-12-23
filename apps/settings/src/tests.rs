@@ -322,6 +322,18 @@ fn an_import_lists_the_theme_and_never_shows_it() {
 }
 
 #[test]
+fn a_press_while_the_list_is_read_again_is_not_lost() {
+    let mut page = Themes::new(&["mine"]);
+    page.import(Outcome::Exists(id("mine")));
+    assert!(matches!(page.jobs()[..], [Job::List]));
+    press(&mut page.ui, "Import a theme...");
+    assert_eq!(page.ui.take_pick(), None);
+    page.answer(Answer::List(Some(vec![id("mine")])));
+    assert!(!page.ui.take_pick().unwrap().save);
+    assert_eq!(status(&page.ui), "");
+}
+
+#[test]
 fn every_failed_import_says_why_and_changes_nothing() {
     let mut page = Themes::new(&["mine"]);
     for (outcome, text) in [

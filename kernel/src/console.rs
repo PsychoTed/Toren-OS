@@ -590,7 +590,9 @@ impl Console {
     }
 
     fn draw_at(&self, col: usize, row: usize, cell: Cell) {
-        if self.screen.is_none() {
+        // While a program owns the screen nothing would be seen, and `resume` draws it all again:
+        // do not work out every pixel of each line that is logged meanwhile.
+        if self.screen.is_none() || PAUSED.load(core::sync::atomic::Ordering::Relaxed) {
             return;
         }
         let cell = if cell == UNKNOWN { BLANK } else { cell };
