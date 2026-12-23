@@ -435,6 +435,24 @@ fn only_what_the_owner_does_not_know_is_news() {
 }
 
 #[test]
+fn small_pieces_go_at_once_when_the_program_wants_it() {
+    for (options, at_once) in [(0, 1), (crate::protocol::NO_DELAY, 2)] {
+        let mut w = World::new();
+        let (id, far) = w.pair();
+        w.stack.set_options(id, options).unwrap();
+        // The other side waits a little with its answer to the first one.
+        for piece in [b"a", b"b"] {
+            w.send(id, piece).unwrap();
+            w.step();
+        }
+        assert_eq!(w.far(far).recv_queue(), at_once);
+        w.run(100 * MS);
+        assert_eq!(w.far(far).recv_queue(), 2);
+        assert_eq!(w.stack.set_options(id, 2), Err(ERR_MALFORMED));
+    }
+}
+
+#[test]
 fn what_was_sent_still_arrives_when_the_program_is_gone() {
     let mut w = World::new();
     let (id, far) = w.pair();

@@ -375,7 +375,7 @@ Known differences from Linux:
 * A process gets at most 15 network sockets from the one that made it with `fork`, or that starts it, and more if there is no
   console to pass on. Any use of the others but closing them gives `EOPNOTSUPP`. Options and time limits that one process sets
   later are not seen by the other. A network socket cannot be sent with `SCM_RIGHTS`.
-* `TCP_NODELAY`, `SO_KEEPALIVE` and `SO_LINGER` are accepted and do nothing: small pieces can wait for the answer to the one before.
+* `SO_KEEPALIVE`, `SO_LINGER` and `TCP_CORK` are accepted and do nothing.
 * A UDP socket hears only the latest 16 machines and ports that it has sent to, and loses what does not fit in 64 KiB.
 * All programs of one command have 32 network sockets together.
 

@@ -64,6 +64,7 @@ fn two_threads(server: SocketAddr) -> io::Result<()> {
 fn without_waiting(server: SocketAddr) -> io::Result<()> {
     let mut stream = TcpStream::connect(server)?;
     stream.set_nodelay(true)?;
+    assert!(stream.nodelay()?);
     stream.set_nonblocking(true)?;
     let error = stream.read(&mut [0; 8]).expect_err("nothing was asked");
     assert_eq!(error.kind(), ErrorKind::WouldBlock);

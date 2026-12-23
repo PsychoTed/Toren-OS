@@ -108,6 +108,8 @@ pub trait Network {
     ) -> Result<(usize, Remote), NetError>;
     /// Nothing more will be sent over this TCP connection.
     fn finish(&mut self, socket: NetSocket) -> Result<(), NetError>;
+    /// Send small pieces of a TCP connection at once, also while the other side has not answered to the one before.
+    fn set_no_delay(&mut self, socket: NetSocket, on: bool) -> Result<(), NetError>;
     fn state(&mut self, socket: NetSocket) -> NetState;
     /// The socket's own address, zeros if it has none yet.
     fn own_address(&mut self, socket: NetSocket) -> Remote;

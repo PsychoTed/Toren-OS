@@ -831,6 +831,13 @@ impl Stack {
         }
     }
 
+    pub fn set_options(&mut self, socket: Socket, options: u32) -> Result<(), u32> {
+        match socket {
+            Socket::Tcp(id) => self.connections.set_options(id, &mut self.sockets, options),
+            Socket::Udp(_) => Err(ERR_MALFORMED),
+        }
+    }
+
     /// The own address and port, and the other side's, for `ADDRESS`.
     pub fn addresses(&self, socket: Socket) -> [[u8; REMOTE_BYTES]; 2] {
         let known = match socket {

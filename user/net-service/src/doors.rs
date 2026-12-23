@@ -301,6 +301,10 @@ fn call(
         }
         (np::STATE, []) => put(&stack.state(socket)?.encode()),
         (np::ADDRESS, []) => put(stack.addresses(socket).as_flattened()),
+        (np::OPTIONS, &[_, _, _, _]) => {
+            let options = u32_at(payload, 0).unwrap_or(0);
+            stack.set_options(socket, options).map(|()| 0)
+        }
         (np::FINISH, []) => stack.finish(socket).map(|()| 0),
         _ => Err(np::ERR_MALFORMED),
     }

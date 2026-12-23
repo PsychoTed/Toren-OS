@@ -28,7 +28,7 @@ const KIND: u32 = 0xF;
 const BUFFER: u32 = 65_536;
 
 /// Options that change nothing here, or only how fast something goes.
-const HARMLESS: [(u32, u32); 21] = [
+const HARMLESS: [(u32, u32); 20] = [
     (net::SOL_SOCKET, net::SO_SNDBUF),
     (net::SOL_SOCKET, net::SO_RCVBUF),
     (net::SOL_SOCKET, net::SO_REUSEADDR),
@@ -37,7 +37,6 @@ const HARMLESS: [(u32, u32); 21] = [
     (net::SOL_SOCKET, net::SO_PRIORITY),
     (net::SOL_SOCKET, net::SO_OOBINLINE),
     (net::SOL_SOCKET, net::SO_LINGER),
-    (TCP, net::TCP_NODELAY),
     (TCP, net::TCP_CORK),
     (TCP, net::TCP_KEEPIDLE),
     (TCP, net::TCP_KEEPINTVL),
@@ -67,6 +66,8 @@ pub struct Inet {
     told: bool,
     /// What `shutdown` has ended: receiving and sending.
     shut: [bool; 2],
+    /// `TCP_NODELAY`.
+    no_delay: bool,
     /// How long to wait at most for receiving and for sending (`SO_RCVTIMEO`), in nanoseconds.
     patience: [u64; 2],
 }
@@ -181,6 +182,7 @@ impl Process {
             announced: false,
             told: false,
             shut: [false; 2],
+            no_delay: false,
             patience: [u64::MAX; 2],
         };
         let flags = raw::O_RDWR | options & raw::O_NONBLOCK;
@@ -720,6 +722,7 @@ impl Process {
                 };
                 error.map_or(0, |e| e.code().into())
             }
+            (TCP, net::TCP_NODELAY) if tcp => inet.no_delay.into(),
             option if HARMLESS.contains(&option) => 0,
             _ => return Err(Errno::ENOPROTOOPT),
         };
@@ -741,6 +744,19 @@ impl Process {
         let side = match (int(level), int(option)) {
             (net::SOL_SOCKET, net::SO_RCVTIMEO) => 0,
             (net::SOL_SOCKET, net::SO_SNDTIMEO) => 1,
+            (TCP, net::TCP_NODELAY) => {
+                if int(len) < 4 {
+                    return Err(Errno::EINVAL);
+                }
+                let on = self.get::<4>(host, addr)? != [0; 4];
+                let inet = self.inet_mut(fd)?;
+                if inet.transport == Transport::Udp {
+                    return Err(Errno::ENOPROTOOPT);
+                }
+                network(host)?.set_no_delay(inet.socket, on)?;
+                inet.no_delay = on;
+                return Ok(0);
+            }
             option if HARMLESS.contains(&option) => {
                 // Some may be one byte long.
                 if int(len) == 0 {
@@ -790,6 +806,7 @@ mod tests {
         changes: [u32; 2],
         holds: u32,
         full: bool,
+        no_delay: bool,
     }
 
     /// Everybody answers with what was sent, after so many more calls of the library.
@@ -852,6 +869,7 @@ mod tests {
                 changes: [0; 2],
                 holds: 1,
                 full: false,
+                no_delay: false,
             };
             self.sockets.insert(self.last, far);
             Ok(self.last)
@@ -945,6 +963,13 @@ mod tests {
         fn finish(&mut self, socket: NetSocket) -> Result<(), NetError> {
             assert_eq!(self.at(socket).phase, Phase::Connected);
             self.soon(socket, Event::Phase(Phase::Ended(None)));
+            Ok(())
+        }
+
+        fn set_no_delay(&mut self, socket: NetSocket, on: bool) -> Result<(), NetError> {
+            let far = self.at(socket);
+            assert_eq!(far.transport, Transport::Tcp);
+            far.no_delay = on;
             Ok(())
         }
 
@@ -1060,6 +1085,27 @@ mod tests {
             let args = [fd, net::SOL_SOCKET.into(), option.into(), BUFFER, AT];
             assert_eq!(self.call(__NR_getsockopt, &args), 0);
             u32::from_le_bytes(self.bytes(BUFFER))
+        }
+    }
+
+    #[test]
+    fn small_pieces_can_go_at_once() {
+        let mut w = World::new(0);
+        let (tcp, udp) = (w.socket(net::SOCK_STREAM), w.socket(net::SOCK_DGRAM));
+        for on in [0u32, 1, 0] {
+            w.write(BUFFER, &on.to_le_bytes());
+            let mut args = [tcp, TCP.into(), net::TCP_NODELAY.into(), BUFFER, 4];
+            assert_eq!(w.call(__NR_setsockopt, &args), 0);
+            args[0] = udp;
+            assert_eq!(w.call(__NR_setsockopt, &args), error(Errno::ENOPROTOOPT));
+            args[0] = tcp;
+            args[4] = 3;
+            assert_eq!(w.call(__NR_setsockopt, &args), error(Errno::EINVAL));
+            w.write(AT, &4u32.to_le_bytes());
+            w.write(BUFFER, &[9; 4]);
+            args[4] = AT;
+            assert_eq!(w.call(__NR_getsockopt, &args), 0);
+            assert_eq!(w.bytes(BUFFER), on.to_le_bytes());
         }
     }
 

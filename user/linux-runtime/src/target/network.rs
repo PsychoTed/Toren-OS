@@ -355,6 +355,12 @@ impl Network for Net {
         self.ask(id, np::FINISH, [&[]; 2]).map(drop)
     }
 
+    fn set_no_delay(&mut self, id: NetSocket, on: bool) -> Result<(), NetError> {
+        let options = if on { np::NO_DELAY } else { 0 };
+        self.ask(id, np::OPTIONS, [&options.to_le_bytes(), &[]])
+            .map(drop)
+    }
+
     fn state(&mut self, id: NetSocket) -> NetState {
         let state = match self.watch(id).and_then(|()| self.look(id)) {
             Ok(state) => state,

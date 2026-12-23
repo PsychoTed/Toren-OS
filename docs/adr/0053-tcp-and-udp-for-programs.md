@@ -37,7 +37,7 @@
    | `STATE` | What can be done now (read, write, accept), how many bytes wait, and why it ended: refused, unreachable, reset and timed out are different answers. With it come two counts of what changed, one for each direction, so that a program sees if something happened since it last asked |
    | `SHARE` | Another capability for the same socket, for another process. The socket ends with the last one, and what one of them registered with `WATCH` goes when it ends |
    | `ADDRESS` | The socket's own address and port, and the other side's |
-   | `SHUTDOWN`, `OPTIONS` | Ends one direction; no delay, keep alive |
+   | `SHUTDOWN`, `OPTIONS` | Ends one direction; no delay (keep alive is not built) |
    | `LIMIT` | Answers with a new network capability that has only the rights asked for. Only for the system, which has all rights |
 
    A change after the last `STATE`, `SEND` or `RECEIVE` raises the bits again, so a program that asks and then sleeps misses nothing. Addresses have 16 bytes from the start, so IPv6 needs no new protocol.

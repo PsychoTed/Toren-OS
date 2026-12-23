@@ -52,6 +52,11 @@ pub const PEEK: u32 = 13;
 /// Empty. Reply: another capability for the same socket, for a process that shares it. The socket ends
 /// when both are gone, and each has its own [`WATCHERS`], which go with it.
 pub const SHARE: u32 = 14;
+/// `u32`, all that shall be on of [`NO_DELAY`]. Reply: empty. At any time, only TCP.
+pub const OPTIONS: u32 = 15;
+
+/// Send small pieces at once, instead of keeping them until the other side has everything before them.
+pub const NO_DELAY: u32 = 1;
 
 pub const TCP: u32 = 1;
 pub const UDP: u32 = 2;
