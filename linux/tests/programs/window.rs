@@ -3,6 +3,8 @@
 //! A window on a Wayland desktop, without any library: four coloured fields, then a change in the middle of them.
 //! It stays until a line is typed, or the user closes it. With a number it opens as many windows. A press of a mouse
 //! button, a turn of the wheel and the key A, with Shift or without, leave a small square where the mouse is.
+//! With `part` after the number the first window has a part with a picture of its own, half transparent, which follows
+//! the clicks.
 
 // The system reads and writes what the compiler does not see.
 #![allow(unused_assignments)]
@@ -40,6 +42,9 @@ const SQUARES: [u32; 6] = [
 ];
 /// Half as wide.
 const SQUARE: usize = 8;
+/// Of the part: half of what is under it is seen.
+const PART: u32 = 0x8000_0080;
+const PART_SIDE: usize = 40;
 
 // Our names for the objects. Servers want them to be used in order.
 const DISPLAY: u32 = 1;
@@ -141,6 +146,7 @@ fn interface(args: &[u32]) -> String {
 
 fn main() {
     let count: u32 = std::env::args().nth(1).map_or(1, |n| n.parse().unwrap());
+    let with_part = std::env::args().nth(2).is_some_and(|word| word == "part");
     let Ok(path) = std::env::var("WAYLAND_DISPLAY") else {
         println!("there is no desktop");
         return;
@@ -176,7 +182,7 @@ fn main() {
 
     let name = c"picture";
     let file = call(MEMFD_CREATE, [name.as_ptr() as usize, 3, 0, 0, 0, 0]) as usize;
-    let len = LEN * count as usize;
+    let len = LEN * count as usize + PART_SIDE * PART_SIDE * 4;
     assert_eq!(call(FTRUNCATE, [file, len, 0, 0, 0, 0]), 0);
     // `F_ADD_SEALS`: it stays as long as it is, as the server may want.
     assert_eq!(call(FCNTL, [file, 1033, 2, 0, 0, 0]), 0);
@@ -184,9 +190,9 @@ fn main() {
     let pixels = call(MMAP, [0, len, 3, 1, file, 0]);
     assert!(pixels > 0, "mmap: {pixels}");
     // SAFETY: just mapped, and never unmapped. The server only reads it.
-    let pixels = unsafe {
-        std::slice::from_raw_parts_mut(pixels as *mut u32, WIDTH * HEIGHT * count as usize)
-    };
+    let pixels = unsafe { std::slice::from_raw_parts_mut(pixels as *mut u32, len / 4) };
+    let (pixels, of_part) = pixels.split_at_mut(WIDTH * HEIGHT * count as usize);
+    of_part.fill(PART);
     server.send(SHM, 0, &[POOL, len as u32], Some(file));
 
     for window in 0..count {
@@ -206,9 +212,31 @@ fn main() {
         let args = [&[my(BUFFER)], &shape[..]].concat();
         server.send(POOL, 0, &args, None);
     }
+    // The numbers after the windows' own.
+    let [parts, part, sub, picture, region] =
+        std::array::from_fn(|i| SURFACE + count * NUMBERS + i as u32);
+    let set_part = |server: &Connection, x: u32, y: u32| {
+        server.send(sub, 1, &[x, y], None);
+    };
+    if with_part {
+        let name = "wl_subcompositor";
+        let args = [&[globals[name]][..], &text(name), &[1, parts]].concat();
+        server.send(REGISTRY, 0, &args, None);
+        server.send(COMPOSITOR, 0, &[part], None);
+        server.send(parts, 1, &[sub, part, SURFACE], None);
+        let side = PART_SIDE as u32;
+        let shape = [picture, LEN as u32 * count, side, side, side * 4, 0];
+        server.send(POOL, 0, &shape, None);
+        // The mouse goes through it.
+        server.send(COMPOSITOR, 1, &[region], None);
+        server.send(part, 5, &[region], None);
+        server.send(part, 1, &[picture, 0, 0], None);
+        server.send(part, 6, &[], None);
+        set_part(&server, 270, 150);
+    }
     let everything = [0, 0, WIDTH as u32, HEIGHT as u32];
     let middle = [WIDTH / 4, HEIGHT / 4, WIDTH / 2, HEIGHT / 2].map(|n| n as u32);
-    let first_frame = SURFACE + count * NUMBERS;
+    let first_frame = if with_part { region + 1 } else { parts };
     // For each request to hear when a picture was seen, its window.
     let mut frames: Vec<u32> = Vec::new();
     let mut open = vec![true; count as usize];
@@ -286,6 +314,9 @@ fn main() {
             for row in own.chunks_mut(WIDTH).skip(y).take(2 * SQUARE) {
                 let row = row.iter_mut().skip(x).take(2 * SQUARE);
                 row.for_each(|pixel| *pixel = SQUARES[square]);
+            }
+            if with_part && window == 0 {
+                set_part(&server, x as u32, y as u32);
             }
             let side = 2 * SQUARE as u32;
             show(&server, [x as u32, y as u32, side, side]);

@@ -24,6 +24,9 @@ WIDTH, HEIGHT = 320, 200
 # key A without and with Shift.
 PRESSED, TURNED, SMALL, CAPITAL = [bytes.fromhex(c) for c in ("10e0e0", "603010", "306090", "f090b0")]
 SQUARE = 16
+# Its part with a picture of its own, 40 by 40, over the yellow field and over the red one.
+OVER_YELLOW, OVER_RED = [bytes.fromhex(c) for c in ("706090", "681888")]
+PART = 40 * 40
 FIELD = WIDTH * HEIGHT // 4
 # The window of `weston-simple-shm` has a white border.
 WHITE = b"\xff\xff\xff"
@@ -159,6 +162,19 @@ def test(toren):
     # What is typed still goes to the terminal, and the program ends.
     toren.key("ret")
     toren.wait_until("The window went with its program", lambda s: s.count(RED) + s.count(MIDDLE) == 0)
+
+    # With a part that lies over it, and the mouse goes through that.
+    toren.type_line("linux /linux/bin/linux-window 1 part")
+    toren.wait_until("A part with a picture of its own", lambda s: s.count(OVER_YELLOW) == PART and s.count(MIDDLE) == FIELD)
+    left, top = next(toren.look().rows(RED, WIDTH // 2))
+    toren.click(left + 40, top + 30)
+    # The mouse would cover some of it.
+    toren.move(*TERMINAL)
+    # The square is under its corner.
+    toren.wait_until("It moved", lambda s: s.count(OVER_RED) == PART - SQUARE**2 and s.count(OVER_YELLOW) == 0)
+    toren.click(*TERMINAL)
+    toren.key("ret")
+    toren.wait_until("And went with its window", lambda s: s.count(RED) + s.count(OVER_RED) == 0)
 
     # There is room for four. The program closes the fifth when it is asked to.
     toren.type_line("linux /linux/bin/linux-window 5")

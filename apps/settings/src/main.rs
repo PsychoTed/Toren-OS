@@ -2,10 +2,11 @@
 //! `settings`: the Settings app. Its first page, Appearance, shows the look
 //! in use, exports it as a theme file, imports theme files and tries themes
 //! (docs/THEMES.md, ADR-0043). The page Logs turns the hardware log on or off
-//! and saves the logs on a USB stick (ADR-0046). The app only reads settings
+//! and saves the logs on a USB stick (ADR-0046). The page Date and time chooses the time zone
+//! (ADR-0057). The app only reads settings
 //! (`settings-read`); the rest goes through the import worker
 //! (`theme-import`), which cannot keep a look either, and the log worker
-//! (`logs`), which never tells what is in a log.
+//! (`logs`), which never tells what is in a log and also saves the time zone.
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
 
@@ -19,8 +20,12 @@ mod appearance;
 mod export;
 #[cfg(any(target_os = "none", test))]
 mod logs;
+#[cfg(any(target_os = "none", test))]
+mod places;
 #[cfg(test)]
 mod tests;
+#[cfg(any(target_os = "none", test))]
+mod time;
 #[cfg(target_os = "none")]
 mod worker;
 
@@ -54,14 +59,39 @@ fn main() {}
 
 #[cfg(target_os = "none")]
 mod target {
-    use crate::{appearance::Page, export, worker};
+    use crate::appearance::Page;
+    use crate::time::{Reading, Time};
+    use crate::{export, worker};
     use libtoren::{Deadline, Endpoint, clock_get, startup::Startup};
-    use toren_settings::{Client, Values};
+    use toren_settings::{Client, HardwareClock, Key, Value, Values};
 
     libtoren::entry!(run);
 
     /// For all the reads of one export together.
     const READ_NS: u64 = 500_000_000;
+
+    /// What the page about the time shows, read once a second while it is open.
+    fn reading(client: Client) -> Reading {
+        let get = |key| {
+            let deadline = Deadline::At(clock_get().ok()?.saturating_add(READ_NS));
+            client.get(key, deadline).ok().map(|(value, _)| value)
+        };
+        let (Some(Value::TimeZone(zone)), Some(Value::HardwareClock(clock))) =
+            (get(Key::TimeZone), get(Key::HardwareClock))
+        else {
+            return Reading::UNKNOWN;
+        };
+        let local_rtc = clock == HardwareClock::Local;
+        let shown = libtoren::wall_clock_get().ok();
+        let utc = libtoren::unix_time_ns().ok();
+        let utc = utc.map(|ns| (ns / 1_000_000_000) as i64);
+        Reading {
+            settings: Some((zone, local_rtc)),
+            now: shown.zip(utc).map(|(s, utc)| zone.clock(s, utc, local_rtc)),
+            unix: utc,
+            language: toren_app::language(),
+        }
+    }
 
     fn run(start: Startup<'_>) -> u32 {
         let client = start
@@ -75,8 +105,12 @@ mod target {
         // Without the import worker the page still exports; without the log worker there is no
         // page about the logs.
         let themes = start.capability("theme-import").and_then(worker::themes);
-        let logs = start.capability("logs").and_then(worker::logs);
-        let page = Page::new(look, themes, logs);
+        let log_worker = start.capability("logs");
+        let logs = log_worker.and_then(worker::logs);
+        let time = log_worker
+            .and_then(worker::time)
+            .map(|worker| Time::new(worker, move || client.map_or(Reading::UNKNOWN, reading)));
+        let page = Page::new(look, themes, time, logs);
         toren_app::run(start, "settings", page, &crate::TRANSLATIONS)
     }
 }

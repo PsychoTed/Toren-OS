@@ -41,6 +41,28 @@ impl Scale {
     }
 }
 
+/// `top` drawn over `bottom`. The highest 8 bits are alpha, and the other parts of `top` are already multiplied by it.
+pub fn over(top: u32, bottom: u32) -> u32 {
+    let rest = 255 - (top >> 24);
+    if rest == 0 {
+        return top;
+    }
+    // Two parts at a time, each with 16 bits: divided by 255, rounded.
+    let mix = |pair: u32| {
+        let product = (pair & 0xff_00ff) * rest + 0x80_0080;
+        ((product + ((product >> 8) & 0xff_00ff)) >> 8) & 0xff_00ff
+    };
+    // A program can break the rule for its colours. Then they are as bright as they get.
+    let add = |a: u32, b: u32| {
+        let sum = a + b;
+        let full = sum & 0x100_0100;
+        (sum | (full - (full >> 8))) & 0xff_00ff
+    };
+    let low = add(top & 0xff_00ff, mix(bottom));
+    let high = add((top >> 8) & 0xff_00ff, mix(bottom >> 8));
+    high << 8 | low
+}
+
 /// The program's units in so many pixels of a window, at least 1.
 pub fn window_units(pixels: u32, percent: u32) -> u32 {
     let units = u64::from(pixels) * 100 / u64::from(percent.max(1));
@@ -69,6 +91,23 @@ mod tests {
                         let inside = (start..end).contains(&scale.source(n));
                         assert_eq!(shown.contains(&n), inside, "{scale:?} {start}..{end} {n}");
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_colour_over_another() {
+        for alpha in 0..=255 {
+            for (top, bottom) in [(0, 255), (255, 0), (7, 200), (255, 255), (128, 1)] {
+                let expected = (top + (bottom * (255 - alpha) + 127) / 255).min(255);
+                for shift in [0, 8, 16] {
+                    let mixed = over(alpha << 24 | top << shift, 0xff00_0000 | bottom << shift);
+                    assert_eq!(
+                        mixed,
+                        0xff00_0000 | expected << shift,
+                        "{alpha} {top} {bottom}"
+                    );
                 }
             }
         }

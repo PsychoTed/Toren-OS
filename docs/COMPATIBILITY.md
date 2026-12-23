@@ -239,13 +239,12 @@ a new flower for each click), `weston-smoke` (smoke that follows the mouse) and 
 * A program repeats a key that is held itself, as on other Wayland desktops, always after 500 ms and 11 times a second.
 * The pointer keeps Toren's shape: the picture that a program sets for it is not shown.
 
-It has what a program needs for ordinary windows with pictures in shared memory: `wl_compositor`, `wl_shm`, `wl_output`, `wl_seat` (mouse and keyboard),
+It has what a program needs for ordinary windows with pictures in shared memory: `wl_compositor`, `wl_shm`, `wl_output`, `wl_seat` (mouse and keyboard), `wl_subcompositor` (parts of a window with pictures of their own),
 `xdg_wm_base` and `zxdg_decoration_manager_v1`. The frame around a window is always Toren's
 ([ADR-0024](adr/0024-window-decorations.md)). Missing, roughly in the order in which programs need it:
 
 * menus and tooltips (`xdg_popup`): a program can ask for one, and is told at once that it was closed,
-* parts of a window with pictures of their own (`wl_subcompositor`), which the terminal `foot` requires,
-* the clipboard and dragging between programs (`wl_data_device_manager`),
+* the clipboard and dragging between programs (`wl_data_device_manager`), which the terminal `foot` requires,
 * pictures from the graphics card.
 
 Programs for X11 would need Xwayland on top of that.

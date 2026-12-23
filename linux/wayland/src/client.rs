@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 mod keys;
+mod parts;
 mod seat;
 
 use crate::surface::{
-    Area, Buffer, Limits, MAX_SIDE, Next, Pool, Shell, State, Surface, add, clip,
+    Area, Buffer, Limits, MAX_SIDE, Next, Numbered, Pool, Region, Shell, State, Surface, add, clip,
 };
 use crate::wire::{Arguments, Malformed, event, request};
 use crate::{Host, Layout, Rect, Screen, States, Window, Wish};
@@ -33,13 +34,14 @@ const DISPLAY: u32 = 1;
 
 /// What the program can bind: the interface, and the newest version of it that is known here. The names of the
 /// globals are the places in this table, from 1.
-const GLOBALS: [(&str, u32, Kind); 6] = [
+const GLOBALS: [(&str, u32, Kind); 7] = [
     ("wl_compositor", 4, Kind::Compositor),
     ("wl_shm", 1, Kind::Shm),
     ("wl_output", 3, Kind::Output),
     ("xdg_wm_base", 5, Kind::Shell(0)),
     ("zxdg_decoration_manager_v1", 1, Kind::Decorations),
     ("wl_seat", 5, Kind::Seat(0)),
+    ("wl_subcompositor", 1, Kind::Subcompositor),
 ];
 
 /// `wl_shm.format`: blue in the lowest byte.
@@ -65,6 +67,9 @@ enum Kind {
     ShellSurface(u32, u32),
     Toplevel(u32),
     Popup,
+    Subcompositor,
+    /// With the number of its surface.
+    Subsurface(u32),
     Decorations,
     Decoration(u32),
     // Both with their version.
@@ -124,6 +129,9 @@ pub struct Client<H: Host> {
     pools: BTreeMap<u32, Rc<RefCell<Pool<H::Memory>>>>,
     buffers: BTreeMap<u32, Rc<Buffer<H::Memory>>>,
     surfaces: BTreeMap<u32, Surface<H::Memory>>,
+    regions: BTreeMap<u32, Rc<Region>>,
+    /// It can have parts of windows, so what is under them has to stay known.
+    has_parts: bool,
     serial: u32,
     pointer: Pointer,
     keys: Keys,
@@ -142,6 +150,8 @@ impl<H: Host> Client<H> {
             pools: BTreeMap::new(),
             buffers: BTreeMap::new(),
             surfaces: BTreeMap::new(),
+            regions: BTreeMap::new(),
+            has_parts: false,
             serial: 0,
             pointer: Pointer::default(),
             keys: Keys::new(layout),
@@ -212,6 +222,7 @@ impl<H: Host> Client<H> {
                 host.close(window);
             }
         }
+        self.regions.clear();
         self.buffers.clear();
         self.pools.clear();
         self.files.clear();
@@ -277,16 +288,26 @@ impl<H: Host> Client<H> {
 
     /// Whether the program waits for [`Client::drawn`]. It can also do that without a new picture.
     pub fn wants_drawn(&self, window: Window) -> bool {
-        let surface = self.surfaces.get(&window);
-        surface.is_some_and(|surface| !surface.frames.is_empty())
+        let mut surfaces = self.surfaces.iter();
+        surfaces.any(|(number, s)| !s.frames.is_empty() && self.window_of(*number) == window)
     }
 
     /// The window's last picture was on the screen, at `milliseconds` of any clock: a good time to draw the next.
     pub fn drawn(&mut self, window: Window, milliseconds: u32) {
+        let waiting = self.surfaces.iter().filter(|(_, s)| !s.frames.is_empty());
+        let of_window = |number: &u32| {
+            let root = self.window_of(*number);
+            // Nothing tells when what is in no window is seen.
+            let surface = self.surfaces.get(&root);
+            root == window || surface.is_none_or(|surface| surface.shell.is_none())
+        };
+        let seen: Vec<u32> = waiting
+            .map(|(number, _)| *number)
+            .filter(of_window)
+            .collect();
         let mut frames = Vec::new();
-        for (number, surface) in &mut self.surfaces {
-            // Nothing tells when others are seen.
-            if *number == window || surface.shell.is_none() {
+        for number in seen {
+            if let Some(surface) = self.surfaces.get_mut(&number) {
                 frames.append(&mut surface.frames);
             }
         }
@@ -352,9 +373,25 @@ impl<H: Host> Client<H> {
                 self.add(surface, Kind::Surface)?;
                 self.surfaces.insert(surface, Surface::default());
             }
-            (Kind::Compositor, 1) => self.add(args.uint()?, Kind::Region)?,
-            // Nothing here asks what is in a region: where windows are transparent is seen in their pixels.
-            (Kind::Region, 1 | 2) => drop(args.ints::<4>()?),
+            (Kind::Compositor, 1) => {
+                let region = args.uint()?;
+                self.add(region, Kind::Region)?;
+                self.regions.insert(region, Rc::default());
+            }
+            (Kind::Region, 0) => {
+                self.regions.remove(&object);
+                self.remove(object);
+            }
+            (Kind::Region, 1 | 2) => {
+                let area = args.ints()?;
+                if let Some(region) = self.regions.get_mut(&object) {
+                    Rc::make_mut(region).change(opcode == 1, area);
+                }
+            }
+            (Kind::Subcompositor, _) => self.answer_parts(object, opcode, args)?,
+            (Kind::Subsurface(surface), _) => {
+                self.answer_part(host, object, surface, opcode, args)?;
+            }
             (Kind::Shm, 0) => self.create_pool(host, object, args)?,
             (Kind::Pool, 0) => self.create_buffer(object, args)?,
             (Kind::Pool, 1) => {
@@ -403,10 +440,9 @@ impl<H: Host> Client<H> {
                 // Whatever the program wants, the frame is Toren's (ADR-0024).
                 event(&mut self.output, object, 0, |e| e.uint(2));
             }
-            (
-                Kind::Region | Kind::Output | Kind::Positioner | Kind::Popup | Kind::Decorations,
-                0,
-            ) => self.remove(object),
+            (Kind::Output | Kind::Positioner | Kind::Popup | Kind::Decorations, 0) => {
+                self.remove(object);
+            }
             (Kind::Shell(_), 0) => {
                 if self.surfaces.values().any(|surface| surface.xdg.is_some()) {
                     return fault(object, 1, "it still has surfaces");
@@ -441,6 +477,7 @@ impl<H: Host> Client<H> {
                 }
             }
             Kind::Output => self.describe_screen(object, version),
+            Kind::Subcompositor => self.has_parts = true,
             Kind::Seat(_) => self.describe_seat(object, version),
             _ => {}
         }
@@ -561,6 +598,16 @@ impl<H: Host> Client<H> {
                 if surface.xdg.is_some() {
                     return fault(object, 4, "its window has to go first");
                 }
+                let parts = [
+                    &surface.order,
+                    surface.next_order.as_ref().unwrap_or(&surface.order),
+                ];
+                let parts: Vec<u32> = parts.into_iter().flatten().copied().collect();
+                for part in parts {
+                    self.take_out(host, part);
+                }
+                self.take_out(host, object);
+                self.pointer.forget(object);
                 let surface = self.surfaces.remove(&object).unwrap_or_default();
                 for frame in surface.frames.into_iter().chain(surface.next.frames) {
                     self.remove(frame);
@@ -583,7 +630,18 @@ impl<H: Host> Client<H> {
                 surface.next.frames.push(frame);
                 self.add(frame, Kind::Callback)?;
             }
-            4 | 5 => drop(args.uint()?),
+            // Where it is transparent is seen in its pixels.
+            4 => drop(args.uint()?),
+            5 => {
+                let region = args.uint()?;
+                surface.next.input = Some(if region == 0 {
+                    None
+                } else if let Some(region) = self.regions.get(&region) {
+                    Some(region.clone())
+                } else {
+                    return fault(DISPLAY, NO_OBJECT, "no such region");
+                });
+            }
             6 => self.commit(host, object)?,
             7 => {
                 // The screen is not turned, so no program has a reason to.
@@ -605,84 +663,142 @@ impl<H: Host> Client<H> {
         let Some(surface) = self.surfaces.get_mut(&object) else {
             return Ok(());
         };
+        let next = core::mem::take(&mut surface.next);
+        if self.waits(object) {
+            self.cache(object, next);
+            return Ok(());
+        }
+        let has_picture = matches!(next.attached, Some(Some(_)));
+        self.apply(host, object, next)?;
+        self.refresh(host, object, has_picture);
+        if !self.has_parts
+            && let Some(surface) = self.surfaces.get_mut(&object)
+            && let Some((number, buffer)) = surface.held.take()
+        {
+            // The host has copied it.
+            self.give_back(number, &buffer);
+        }
+        Ok(())
+    }
+
+    /// What the program committed is what the surface is now. The caller shows it.
+    fn apply(&mut self, host: &mut H, object: u32, next: Next<H::Memory>) -> Done {
+        let Some(surface) = self.surfaces.get_mut(&object) else {
+            return Ok(());
+        };
         let Next {
             attached,
             scale,
             geometry,
+            input,
             damage,
             pixel_damage,
             mut frames,
-        } = core::mem::take(&mut surface.next);
+        } = next;
         surface.frames.append(&mut frames);
         surface.scale = scale.unwrap_or(surface.scale);
         surface.geometry = geometry.or(surface.geometry);
-        let Some(shell) = &mut surface.shell else {
+        surface.input = input.unwrap_or(surface.input.take());
+        if surface.shell.is_none() && surface.sub.is_none() {
             // A cursor, or a surface that is nothing yet.
             if let Some(Some((number, buffer))) = attached {
-                self.give_back(number, &buffer);
+                self.give_back_unless_in_use(number, &buffer);
             }
-            return Ok(());
+            return self.apply_parts(host, object);
+        }
+        if let Some(shell) = &mut surface.shell {
+            if let Some(limits) = shell.limits.next.take() {
+                shell.limits.now = limits;
+                if shell.state != State::New {
+                    host.set_limits(object, limits.least, limits.most);
+                }
+            }
+            let xdg = surface.xdg.unwrap_or(object);
+            match (shell.state, &attached) {
+                (State::New | State::Waiting, Some(Some(_))) => {
+                    return fault(xdg, 3, "a picture before the window's size was known");
+                }
+                (State::New, _) => {
+                    shell.state = State::Waiting;
+                    host.open(object);
+                    if !shell.title.is_empty() {
+                        host.set_title(object, &shell.title);
+                    }
+                    if !shell.program.is_empty() {
+                        host.set_program(object, &shell.program);
+                    }
+                    if shell.limits.now != Limits::default() {
+                        host.set_limits(object, shell.limits.now.least, shell.limits.now.most);
+                    }
+                }
+                (State::Shown, Some(None)) => {
+                    // As if it had just been made.
+                    *shell = Shell::new(shell.toplevel, shell.decoration);
+                    host.close(object);
+                    self.is_hidden(object);
+                }
+                (_, Some(Some(_))) => shell.state = State::Shown,
+                _ => {}
+            }
+        }
+        self.attach(object, attached, damage, pixel_damage);
+        self.apply_parts(host, object)
+    }
+
+    /// The surface has a new picture, or none, or parts of the one that it has are new.
+    fn attach(
+        &mut self,
+        object: u32,
+        attached: Option<Option<Numbered<H::Memory>>>,
+        damage: Vec<Area>,
+        pixel_damage: Vec<Area>,
+    ) {
+        let Some(surface) = self.surfaces.get_mut(&object) else {
+            return;
         };
-        if let Some(limits) = shell.limits.next.take() {
-            shell.limits.now = limits;
-            if shell.state != State::New {
-                host.set_limits(object, limits.least, limits.most);
-            }
-        }
-        let xdg = surface.xdg.unwrap_or(object);
-        match (shell.state, attached) {
-            (State::New | State::Waiting, Some(Some(_))) => {
-                return fault(xdg, 3, "a picture before the window's size was known");
-            }
-            (State::New, _) => {
-                shell.state = State::Waiting;
-                host.open(object);
-                if !shell.title.is_empty() {
-                    host.set_title(object, &shell.title);
+        let Some(attached) = attached else {
+            return;
+        };
+        let before = core::mem::replace(&mut surface.held, attached);
+        if let Some((_, buffer)) = &surface.held {
+            let scale = surface.scale;
+            let view = if surface.shell.is_some() {
+                buffer.view(surface.geometry, scale)
+            } else {
+                buffer.whole()
+            };
+            let now = Some((view, (buffer.width, buffer.height)));
+            if now == surface.view {
+                let damage = damage.into_iter().map(|area| (area, scale));
+                let pixels = pixel_damage.into_iter().map(|area| (area, 1));
+                for (area, scale) in damage.chain(pixels) {
+                    if let Some(part) = clip(area, scale, view) {
+                        surface.damage(part);
+                    }
                 }
-                if !shell.program.is_empty() {
-                    host.set_program(object, &shell.program);
-                }
-                if shell.limits.now != Limits::default() {
-                    host.set_limits(object, shell.limits.now.least, shell.limits.now.most);
-                }
-            }
-            (State::Shown, Some(None)) => {
-                // As if it had just been made.
-                *shell = Shell::new(shell.toplevel, shell.decoration);
-                (surface.view, surface.geometry) = (None, None);
-                host.close(object);
-                self.pointer_leaves(object);
-                self.focus(object, false);
-            }
-            (_, Some(Some((number, buffer)))) => {
-                let first = shell.state != State::Shown;
-                shell.state = State::Shown;
-                let scale = surface.scale;
-                let view = buffer.view(surface.geometry, scale);
-                let now = Some((view, (buffer.width, buffer.height)));
-                let everything = Rect { x: 0, y: 0, ..view };
-                let changed: Vec<Rect> = if now == surface.view {
-                    let damage = damage.into_iter().map(|area| (area, scale));
-                    let pixels = pixel_damage.into_iter().map(|area| (area, 1));
-                    let all = damage.chain(pixels);
-                    all.filter_map(|(area, scale)| clip(area, scale, view))
-                        .collect()
-                } else {
-                    [everything].into()
-                };
+            } else {
                 surface.view = now;
-                if let Some(picture) = buffer.picture(&buffer.pool.borrow().memory, view, scale) {
-                    host.show(object, picture, &changed);
-                }
-                self.give_back(number, &buffer);
-                if first {
-                    self.enter_screen(object);
-                }
+                surface.damage.clear();
+                surface.damage.push(Rect { x: 0, y: 0, ..view });
             }
-            _ => {}
         }
-        Ok(())
+        if let Some((number, buffer)) = before {
+            self.give_back_unless_in_use(number, &buffer);
+        }
+    }
+
+    /// The window shows nothing any more.
+    fn is_hidden(&mut self, window: Window) {
+        self.pointer_leaves(window);
+        self.focus(window, false);
+        let Some(surface) = self.surfaces.get_mut(&window) else {
+            return;
+        };
+        (surface.view, surface.geometry) = (None, None);
+        surface.shown.clear();
+        if let Some((number, buffer)) = surface.held.take() {
+            self.give_back_unless_in_use(number, &buffer);
+        }
     }
 
     /// The program can draw on the picture again, if it still has it.
@@ -707,7 +823,7 @@ impl<H: Host> Client<H> {
         let Some(surface) = self.surfaces.get_mut(&number) else {
             return fault(DISPLAY, NO_OBJECT, "no such surface");
         };
-        if surface.xdg.is_some() || surface.is_cursor {
+        if surface.xdg.is_some() || surface.is_cursor || surface.sub.is_some() {
             return fault(base, 0, "the surface is something else already");
         }
         if matches!(surface.next.attached, Some(Some(_))) {
@@ -805,10 +921,9 @@ impl<H: Host> Client<H> {
                     host.close(window);
                 }
                 if let Some(surface) = self.surfaces.get_mut(&window) {
-                    (surface.shell, surface.view, surface.geometry) = (None, None, None);
+                    surface.shell = None;
                 }
-                self.pointer_leaves(window);
-                self.focus(window, false);
+                self.is_hidden(window);
                 self.remove(object);
             }
             // Which window a dialog belongs to: not shown yet.
