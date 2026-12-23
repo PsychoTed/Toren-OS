@@ -175,3 +175,28 @@ fn our_own() {
     assert!(!running.run(|_| false));
     assert!(running.status().success());
 }
+
+/// With a part that has a picture of its own, red with a line that turns. The other part, a triangle, would need a
+/// graphics card.
+#[test]
+fn a_part_that_moves_by_itself() {
+    // The red is transparent, and the window is green.
+    let count = |shown: &Shown, colour: u32| {
+        let pixels = shown.pixels.iter();
+        pixels.filter(|pixel| **pixel & 0xff_ffff == colour).count()
+    };
+    let red = |shown: &Shown| count(shown, 0xa3_2000);
+    let green = |shown: &Shown| count(shown, 0x00_a300);
+    let mut running = start("weston-subsurfaces", &["--no-triangle", "--red-mode=0"]);
+    let is_red = |w: &host::Windows| w.open.first().is_some_and(|(_, s)| red(s) > 1000);
+    assert!(running.run(is_red));
+    let (window, before) = running.windows.open[0].clone();
+    save("subsurfaces", &before);
+    assert!(red(&before) < green(&before) / 4);
+    // Only the part draws again.
+    assert!(running.run(|w| w.open[0].1.pixels != before.pixels));
+    assert_eq!(green(&running.windows.open[0].1), green(&before));
+    running.client.ask_to_close(window);
+    assert!(!running.run(|_| false));
+    assert!(running.status().success());
+}

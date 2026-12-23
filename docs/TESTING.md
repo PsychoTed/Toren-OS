@@ -979,7 +979,7 @@ not. Without `-smap` Wine takes the same page fault over and over.
 
 The QEMU case `linux-windows` starts graphical Linux programs in the terminal window of the desktop and looks at the screen
 (`tests/linux_windows.py`): `linux/tests/programs/window.rs`, whose colours are known, and `weston-simple-shm` from the package
-`weston` (MIT), which is not in Toren. It checks the pictures, that a part of one can change, that a fifth window gets no room, the buttons to close and to maximize, that a click and the wheel of a USB mouse reach the program at the right place, that typed keys do, with Shift and without, and
+`weston` (MIT), which is not in Toren. It checks the pictures, that a part of one can change, a half transparent part with a picture of its own (`wl_subsurface`), that a fifth window gets no room, the buttons to close and to maximize, that a click and the wheel of a USB mouse reach the program at the right place, that typed keys do, with Shift and without, and
 that the windows go with their program.
 
 The QEMU case `usb-log-save` types `log save` on a USB keyboard, the only keyboard there is (`tests/log_save.py`): with no

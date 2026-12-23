@@ -78,14 +78,43 @@ impl Host for Log {
         self.lines.push(format!("{wish:?}"));
     }
 
-    fn show(&mut self, window: Window, picture: Picture<'_, u32>, changed: &[Rect]) {
+    fn show(&mut self, window: Window, content: &Content<'_, u32>, changed: &[Rect]) {
         self.known(window);
         // What the host is promised.
-        let Picture { width, height, .. } = picture;
-        assert!(width > 0 && height > 0 && picture.stride >= width * 4);
-        let end = picture.offset + picture.stride * (height - 1) + width * 4;
-        assert!(end <= *picture.memory, "outside the memory");
-        let mut line = format!("{width}x{height} at {}:", picture.offset);
+        for (i, layer) in content.layers.iter().enumerate() {
+            let picture = &layer.picture;
+            let Picture { width, height, .. } = *picture;
+            assert!(width > 0 && height > 0 && picture.stride >= width * 4);
+            let end = picture.offset + picture.stride * (height - 1) + width * 4;
+            assert!(end <= *picture.memory, "outside the memory");
+            if content.layers.len() == 1 {
+                let whole = (content.width, content.height, content.scale);
+                assert_eq!(whole, (width, height, picture.scale));
+                assert_eq!((layer.x, layer.y), (0, 0));
+                continue;
+            }
+            self.lines
+                .push(format!("{i}: {width}x{height} at {},{}", layer.x, layer.y));
+            for part in changed {
+                if let Some(covered) = layer.covers(*part, content.scale) {
+                    assert!(part.x <= covered.x && part.y <= covered.y);
+                    let (right, bottom) = (
+                        covered.x + covered.width - 1,
+                        covered.y + covered.height - 1,
+                    );
+                    assert!(right < part.x + part.width && bottom < part.y + part.height);
+                    for (x, y) in [(covered.x, covered.y), (right, bottom)] {
+                        let (x, y) = layer.source(x, y, content.scale);
+                        assert!(x < width && y < height, "outside the picture");
+                    }
+                }
+            }
+        }
+        let Content { width, height, .. } = *content;
+        let mut line = match content.layers {
+            [layer] => format!("{width}x{height} at {}:", layer.picture.offset),
+            _ => format!("{width}x{height}:"),
+        };
         for part in changed {
             assert!(part.width > 0 && part.x + part.width <= width);
             assert!(part.height > 0 && part.y + part.height <= height);
@@ -114,6 +143,12 @@ const DECORATIONS: u32 = 11;
 const SEAT: u32 = 12;
 const POINTER: u32 = 13;
 const KEYBOARD: u32 = 14;
+const SUBCOMPOSITOR: u32 = 15;
+const PART: u32 = 16;
+const SUBSURFACE: u32 = 17;
+/// 10 by 10 pixels of the pool, with alpha.
+const SMALL: u32 = 18;
+const REGION: u32 = 19;
 const FREE: u32 = 20;
 
 impl Session {
@@ -225,6 +260,43 @@ impl Session {
         assert_eq!(size[..], [0, 0, 4, 4]);
         s.send(XDG, 4, serial);
         s
+    }
+
+    /// The window shows a picture, and a small part of its own is at 20,30 in it.
+    fn with_part() -> Session {
+        let mut s = Session::with_window();
+        let bind = |e: &mut Event<'_>| {
+            e.uint(7);
+            e.string("wl_subcompositor");
+            e.uint(1);
+            e.uint(SUBCOMPOSITOR);
+        };
+        s.try_send(REGISTRY, 0, bind).unwrap();
+        s.send(COMPOSITOR, 0, &[PART]);
+        s.send(COMPOSITOR, 1, &[REGION]);
+        s.send(POOL, 0, &[SMALL, 0, 10, 10, 400, 0]);
+        s.send(SUBCOMPOSITOR, 1, &[SUBSURFACE, PART, SURFACE]);
+        s.send(SUBSURFACE, 1, &[20, 30]);
+        s.show(PART, SMALL);
+        assert_eq!(s.lines(), [""; 0]);
+        s.show(SURFACE, BUFFER);
+        let first = [
+            "0: 100x100 at 0,0",
+            "1: 10x10 at 20,30",
+            "100x100: 0,0 100x100",
+        ];
+        assert_eq!(s.lines(), first);
+        assert_eq!(s.events(), []);
+        s
+    }
+
+    fn show(&mut self, surface: u32, buffer: u32) {
+        self.send(surface, 1, &[buffer, 0, 0]);
+        self.send(surface, 6, &[]);
+    }
+
+    fn changed(&mut self) -> String {
+        self.lines().pop().unwrap_or_default()
     }
 
     fn lines(&mut self) -> Vec<String> {
@@ -511,6 +583,190 @@ fn a_pool_and_a_picture_that_go_early() {
 }
 
 #[test]
+fn a_part_with_a_picture_of_its_own() {
+    let mut s = Session::with_part();
+    // It waits for the window, also with the place.
+    s.send(PART, 9, &[1, 2, 3, 4]);
+    s.send(PART, 3, &[FREE]);
+    s.show(PART, SMALL);
+    s.send(SUBSURFACE, 1, &[50, 60]);
+    assert!(s.lines().is_empty() && !s.client.wants_drawn(SURFACE));
+    s.send(SURFACE, 6, &[]);
+    assert_eq!(s.changed(), "100x100: 20,30 10x10 50,60 10x10");
+    assert!(s.client.wants_drawn(SURFACE));
+    s.client.drawn(SURFACE, 5);
+    assert_eq!(s.events(), [(FREE, 0, vec![5]), (1, 1, vec![FREE])]);
+    // Now it does not.
+    s.send(SUBSURFACE, 5, &[]);
+    s.send(PART, 9, &[1, 2, 3, 4]);
+    s.show(PART, SMALL);
+    assert_eq!(s.changed(), "100x100: 51,62 3x4");
+    // The window has twice as many pixels for a unit, and the part has not.
+    s.send(SURFACE, 8, &[2]);
+    s.send(SURFACE, 9, &[0, 0, 1, 1]);
+    s.show(SURFACE, BUFFER);
+    s.send(SUBSURFACE, 1, &[-2i32 as u32, 45]);
+    s.send(SURFACE, 6, &[]);
+    assert_eq!(s.changed(), "100x100: 0,90 16x10");
+    s.send(PART, 9, &[1, 2, 3, 3]);
+    s.show(PART, SMALL);
+    assert_eq!(s.changed(), "100x100: 0,94 4x6");
+    // Nothing was given back, because both pictures are still shown.
+    assert_eq!(s.events(), []);
+    s.send(POOL, 0, &[FREE, 0, 10, 10, 400, 1]);
+    s.show(PART, FREE);
+    assert_eq!(s.events(), [(SMALL, 0, vec![])]);
+    // Without a picture it is not there, and the window is as before.
+    s.lines();
+    s.show(PART, 0);
+    assert_eq!(s.lines(), ["100x100 at 0: 0,0 100x100"]);
+    assert_eq!(s.events(), [(FREE, 0, vec![])]);
+    s.show(PART, SMALL);
+    assert_eq!(s.lines().len(), 3);
+    // Also when it ends, and then the others that belong to it are left alone.
+    s.send(PART, 0, &[]);
+    assert_eq!(s.lines(), ["100x100 at 0: 0,0 100x100"]);
+    s.send(SUBSURFACE, 1, &[1, 1]);
+    s.send(SUBSURFACE, 2, &[SURFACE]);
+    s.send(SUBSURFACE, 0, &[]);
+    s.show(SURFACE, 0);
+    assert_eq!(s.lines(), ["close"]);
+}
+
+#[test]
+fn parts_in_their_order_and_in_each_other() {
+    let mut s = Session::with_part();
+    let (second, second_part) = (FREE, FREE + 1);
+    s.send(COMPOSITOR, 0, &[second]);
+    s.send(SUBCOMPOSITOR, 1, &[second_part, second, PART]);
+    s.send(SUBSURFACE, 5, &[]);
+    // It waits for the first part, which waits for nothing.
+    s.send(POOL, 0, &[FREE + 2, 0, 5, 5, 400, 0]);
+    s.show(second, FREE + 2);
+    assert_eq!(s.lines(), [""; 0]);
+    s.send(PART, 6, &[]);
+    let three = |first: &str, second: &str, third: &str| {
+        [
+            format!("0: {first}"),
+            format!("1: {second}"),
+            format!("2: {third}"),
+            "100x100: 0,0 100x100".into(),
+        ]
+    };
+    let (window, part, small) = ("100x100 at 0,0", "10x10 at 20,30", "5x5 at 20,30");
+    assert_eq!(s.lines(), three(window, part, small));
+    s.send(second_part, 3, &[PART]);
+    s.send(PART, 6, &[]);
+    assert_eq!(s.lines(), three(window, small, part));
+    // Under the window, with everything in it.
+    s.send(SUBSURFACE, 3, &[SURFACE]);
+    s.send(SURFACE, 6, &[]);
+    assert_eq!(s.lines(), three(small, part, window));
+    // Without the first part the second has no place.
+    s.send(SUBSURFACE, 0, &[]);
+    assert_eq!(s.lines(), ["100x100 at 0: 0,0 100x100"]);
+    s.send(SUBCOMPOSITOR, 1, &[FREE + 3, PART, SURFACE]);
+    // The surface itself is no part of what is in it.
+    assert_eq!(
+        s.refused(SUBCOMPOSITOR, 1, &[FREE + 4, SURFACE, second]),
+        (SUBCOMPOSITOR, 0)
+    );
+
+    let mut s = Session::with_part();
+    assert_eq!(
+        s.refused(SUBCOMPOSITOR, 1, &[FREE, PART, SURFACE]),
+        (SUBCOMPOSITOR, 0)
+    );
+    let mut s = Session::with_part();
+    assert_eq!(s.refused(SUBSURFACE, 2, &[PART]), (SUBSURFACE, 0));
+    let mut s = Session::with_part();
+    s.send(COMPOSITOR, 0, &[FREE]);
+    s.send(COMPOSITOR, 0, &[FREE + 1]);
+    s.send(SUBCOMPOSITOR, 1, &[FREE + 2, FREE, FREE + 1]);
+    assert_eq!(
+        s.refused(SUBCOMPOSITOR, 1, &[FREE + 3, FREE + 1, FREE]),
+        (SUBCOMPOSITOR, 1)
+    );
+    // One in the other, and so on.
+    let mut s = Session::with_part();
+    let mut above = PART;
+    let refused = (0..20).find(|n| {
+        let new = FREE + 2 * n;
+        s.send(COMPOSITOR, 0, &[new]);
+        let words = [new + 1, new, core::mem::replace(&mut above, new)];
+        s.try_send(SUBCOMPOSITOR, 1, |e| words.iter().for_each(|w| e.uint(*w)))
+            .is_err()
+    });
+    assert_eq!(refused, Some(6));
+}
+
+#[test]
+fn the_mouse_over_a_part() {
+    let mut s = Session::with_part();
+    s.events();
+    let at = |s: &mut Session, x: i32, y: i32, what| {
+        s.client.pointer(SURFACE, [x * 256, y * 256], what, 1);
+        let mut events = s.events();
+        events.retain(|(object, event, _)| *object == POINTER && *event != 5);
+        // Without the serials.
+        let words = events.into_iter().map(|(_, event, words)| match event {
+            0 | 1 => (event, words[1..].to_vec()),
+            _ => (event, words),
+        });
+        words.collect::<Vec<_>>()
+    };
+    let motion = PointerEvent::Motion;
+    assert_eq!(
+        at(&mut s, 19, 30, motion),
+        [(0, vec![SURFACE, 19 * 256, 30 * 256])]
+    );
+    let enters = [(1, vec![SURFACE]), (0, vec![PART, 0, 0])];
+    assert_eq!(at(&mut s, 20, 30, motion), enters);
+    assert_eq!(at(&mut s, 29, 39, motion), [(2, vec![1, 9 * 256, 9 * 256])]);
+    // With a button down it stays there.
+    at(&mut s, 29, 39, PointerEvent::Button(Button::Left, true));
+    assert_eq!(
+        at(&mut s, 31, 39, motion),
+        [(2, vec![1, 11 * 256, 9 * 256])]
+    );
+    let up = at(&mut s, 31, 39, PointerEvent::Button(Button::Left, false));
+    assert_eq!(up.len(), 1);
+    assert_eq!(
+        at(&mut s, 31, 39, motion)[1].1,
+        [SURFACE, 31 * 256, 39 * 256]
+    );
+    // It takes the mouse only in its left half, without the corner.
+    s.send(REGION, 1, &[0, 0, 5, 10]);
+    s.send(REGION, 2, &[0, 0, 1, 1]);
+    s.send(PART, 5, &[REGION]);
+    s.send(REGION, 0, &[]);
+    s.send(PART, 6, &[]);
+    s.send(SURFACE, 6, &[]);
+    assert_eq!(
+        at(&mut s, 25, 30, motion),
+        [(2, vec![1, 25 * 256, 30 * 256])]
+    );
+    assert_eq!(
+        at(&mut s, 20, 30, motion),
+        [(2, vec![1, 20 * 256, 30 * 256])]
+    );
+    assert_eq!(at(&mut s, 21, 30, motion)[1].1, [PART, 256, 0]);
+    // It goes, and then the mouse is over the window.
+    s.show(PART, 0);
+    s.send(SURFACE, 6, &[]);
+    let left = s.events();
+    assert!(
+        left.iter()
+            .any(|(object, event, words)| (*object, *event, words.get(1))
+                == (POINTER, 1, Some(&PART)))
+    );
+    assert_eq!(
+        at(&mut s, 21, 30, motion),
+        [(0, vec![SURFACE, 21 * 256, 30 * 256])]
+    );
+}
+
+#[test]
 fn what_breaks_the_protocol() {
     let bad = u32::MAX;
     // Without a window, on the objects of `bound`.
@@ -603,15 +859,17 @@ proptest! {
     fn any_requests(
         requests in prop::collection::vec((1..24u32, 0..14u16, prop::collection::vec(prop_oneof![4 => 0..24u32, 1 => 0..500u32, 1 => any::<u32>()], 0..7)), 0..60),
         cut in 1..40usize,
+        parts: bool,
     ) {
-        let mut s = Session::with_window();
+        let start = if parts { Session::with_part } else { Session::with_window };
+        let mut s = start();
         for (object, opcode, words) in requests {
             let mut data = Vec::new();
             event(&mut data, object, opcode, |e| words.iter().for_each(|w| e.uint(*w)));
             // One mistake ends the connection, so what follows is tried with a new one.
             if data.chunks(cut).any(|data| s.client.receive(&mut s.log, data, [1000]).is_err()) {
                 prop_assert!(s.log.open.is_empty());
-                s = Session::with_window();
+                s = start();
             }
             for window in s.log.open.clone() {
                 s.client.configure(window, 5, 5, States::default());
