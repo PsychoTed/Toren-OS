@@ -302,6 +302,12 @@ test case `sdhci-driver` runs its self-test modes, which write only to a card wh
 cargo test --locked --manifest-path user/Cargo.toml -p sdhci-driver
 ```
 
+`gem-driver` drives the Raspberry Pi 5's wired network port (docs/AARCH64.md) and offers a link to `net-service`:
+
+```sh
+cargo test --locked --manifest-path user/Cargo.toml -p gem-driver
+```
+
 ## Desktop settings service
 
 The kernel starts `settings-server` for the desktop and grants it the

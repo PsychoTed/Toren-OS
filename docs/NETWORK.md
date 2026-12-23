@@ -112,6 +112,10 @@ USB adapter / phone          Linux driver VM         native driver, if any
    `net-service` is restarted, the driver notices at the next frame from the network that nobody takes for three
    seconds.
 3. **TCP and UDP sockets** for programs, with the per-program network capability.
+   **The Raspberry Pi 5's own port** (`user/gem-driver`, a driver of our own like those for one or two families of wired
+   cards, ADR-0022) plugs in like the USB one. QEMU has the same controller, but in no machine with an aarch64
+   Toren, so the driver was tried with a QEMU changed for that (address, ping, 4000 packets without a loss). Tests in
+   the repository cover only its registers and buffer rules.
 4. The VM's network card plugs in here ([DRIVER_VM.md](DRIVER_VM.md) step 5).
 
 The VM steps do not wait for these.

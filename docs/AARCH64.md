@@ -20,7 +20,8 @@ x86-64 work and is not part of the 0.5 goal.
 | PCIe | works in QEMU: generic ECAM host, message interrupts through GICv2m. Not line interrupts |
 | USB with keyboard, mouse and hubs | works in QEMU, with the same driver process as on x86-64 |
 | Storage | the virtio, AHCI, NVMe and SD driver processes pass their tests; files on an SD card are there after a restart |
-| Real-time clock | not yet: `date` has no reading |
+| Network | the Pi 5's port: `gem-driver`, tried in QEMU with the same controller, not yet on a Pi. In QEMU's `virt` also USB adapters |
+| Clock | from the network ([ADR-0054](adr/0054-the-clock-from-the-network.md)); no driver for the Pi 5's own yet, which has no battery as delivered |
 | Raspberry Pi 5 | starts to the prompt on all four cores (8 GB model). The desktop works, with a USB keyboard and mouse through RP1 |
 
 ## Run and test
@@ -74,7 +75,7 @@ Cortex-A76, GICv2, device tree and no ACPI.
 
 ## Next
 
-1. **Raspberry Pi 5:** interrupts for USB instead of polling, the network port.
+1. **Raspberry Pi 5:** its own clock (RTC), the network port at 10 and 100 Mbit/s.
 2. **Graphics** (V3D 7.1): a route is not chosen.
 3. **Linux programs.** Toren runs x86-64 ones through a library of its own (`linux-runtime`). On the Pi they have to
    be aarch64 programs, and the library has to be ported first: it has x86-64 entry code and uses the x86-64 system
@@ -110,8 +111,15 @@ the GPIO header sit in the RP1 chip behind PCIe.
 - **USB** (`arch/aarch64/rp1.rs`). With `pciex4_reset=0` the firmware leaves the PCIe link to RP1 up, so the kernel only
   checks its windows. Each of RP1's two xHCI controllers becomes a PCI function whose configuration space is a page of
   memory, and the ordinary driver process gets it. DMA memory is mapped uncached, and devices see it
-  0x10_0000_0000 higher. Interrupts are not routed yet: the drivers look at every timer tick (100 a second). In QEMU the
+  0x10_0000_0000 higher. In QEMU the
   same path runs with a stand-in controller; the RP1 part itself can only be tried on a Pi, where a keyboard and a mouse work.
+- **Interrupts of RP1** go from its own MSI-X table through the BCM2712's message controller (MIP) to the GIC as
+  160 + n. RP1 can raise each of them for a test, and the kernel does so at boot: only one that arrives is used
+  (`RP1: interrupt ... arrives` in the log), otherwise the driver looks at every timer tick, 100 times a second.
+- **The network port** (`arch/aarch64/rp1_net.rs`, `user/gem-driver`) is a Cadence GEM in RP1 with a separate port chip
+  (BCM54213PE). The kernel sets the clock, releases the port chip's reset and takes the hardware address from the device tree.
+  The driver process does the rest and offers a link to `net-service` ([NETWORK.md](NETWORK.md)). 1000 Mbit/s only so
+  far: the slower speeds need another clock in RP1, and the log says so when the other end is slower.
 - **The memory card** (`arch/aarch64/sd.rs`) is a standard SD host controller at a fixed address, so the same
   driver as for a card reader on PCI gets it ([STORAGE_DRIVERS.md](STORAGE_DRIVERS.md), "SD cards"). Its interrupt is
   a line, which the kernel sets to count rises.
