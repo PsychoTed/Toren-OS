@@ -9,8 +9,8 @@ use crate::paths::{Found, Location, allowed, resolve};
 use crate::process::{ARGUMENT_SHARE, Contents, Loadable, Texts};
 use crate::signals::{Detail, Info};
 use crate::{
-    Bases, Children, Errno, ExtendedState, Files, Host, HostError, Image, Kind, LoadError, Node,
-    Outcome, Process, Processes, Registers, Source, Status, Target,
+    Bases, Children, Errno, ExtendedState, Files, Host, HostError, Image, Kind, LoadError,
+    NetSocket, Node, Outcome, Process, Processes, Registers, Source, Status, Target,
 };
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -90,9 +90,14 @@ impl Spawn {
         holds
     }
 
-    /// It has a process of its own now, which cannot use the sockets for the network.
-    pub fn moved_out(&self, host: &mut impl Host) {
-        self.process.files.release_inet(host);
+    /// Its sockets for the network, each as often as it holds them.
+    pub fn sockets(&self) -> Vec<NetSocket> {
+        self.process.sockets()
+    }
+
+    /// Those that the program will still have. The others are closed before it starts.
+    pub fn kept_sockets(&self) -> Vec<NetSocket> {
+        self.process.files.kept_inet_sockets().collect()
     }
 
     /// There is no process for it. What it holds goes back.
@@ -323,6 +328,12 @@ impl Process {
         holds.push(Hold::Node(self.folder.node()));
         self.memory.each_file(|node| holds.push(Hold::Node(node)));
         holds
+    }
+
+    /// Its sockets for the network, and also its child's after [`Outcome::Fork`], each as often as it holds
+    /// them. They are not in [`Process::holds`]: they belong to the process and not to the shared state.
+    pub fn sockets(&self) -> Vec<NetSocket> {
+        self.files.inet_sockets().collect()
     }
 
     /// The new program after [`Outcome::Fork`], to be called in the copy (`host` is the copy's) with

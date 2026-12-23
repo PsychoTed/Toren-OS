@@ -30,7 +30,7 @@ LINUX = """GET /a HTTP/1.0
 two threads: 201441 bytes
 without waiting: ok
 the copy: GET /copy HTTP/1.0
-after it: GET /b HTTP/1.0
+another program: exit status: 0, GET /other HTTP/1.0
 nobody there: Err(ConnectionRefused)
 listen: Err(PermissionDenied)
 toren:/>"""

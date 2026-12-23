@@ -36,7 +36,7 @@ pub enum NetError {
     Reset,
     TimedOut,
     TooLong,
-    /// The socket belongs to the process that this one was copied from.
+    /// This process was copied from the one with the socket, and did not get it.
     Elsewhere,
     Invalid,
 }

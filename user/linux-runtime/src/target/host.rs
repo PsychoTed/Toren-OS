@@ -18,14 +18,15 @@ use core::ops::Range;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE};
 use libtoren::{
-    Deadline, Endpoint, Error, Handle, KILL_ON_CLOSE, Message, OwnedHandle, SpawnGrant, clock_get,
-    console_size, console_write, debug_write, file_time_ns, flags, process_clone, rights, window,
+    Deadline, Endpoint, Error, Handle, KILL_ON_CLOSE, MAX_GRANTS, Message, OwnedHandle, SpawnGrant,
+    clock_get, console_size, console_write, debug_write, file_time_ns, flags, process_clone,
+    rights, window,
 };
 use linux_image::input::{Input, Mode};
 use toren_linux::shared::{Member, is_in_memory};
 use toren_linux::{
-    Bases, Clock, Exception, ExtendedState, Host, HostError, Network, Node, Protection, Registers,
-    SharedFile, Source, Spawn, Stream, Terminal,
+    Bases, Clock, Exception, ExtendedState, Host, HostError, NetSocket, Network, Node, Protection,
+    Registers, SharedFile, Source, Spawn, Stream, Terminal,
 };
 
 /// The most that the kernel maps in one call.
@@ -65,8 +66,8 @@ impl Start {
 }
 
 /// The handles of a copy: for the service, its notification, the [`Capabilities`], and the network. The last two
-/// are only there if this process has them.
-static HANDLES: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
+/// are only there if this process has them. Then come the sockets for the network.
+static HANDLES: [AtomicU32; MAX_GRANTS] = [const { AtomicU32::new(0) }; MAX_GRANTS];
 
 pub struct Toren {
     pages: Pages,
@@ -257,7 +258,13 @@ impl Toren {
     }
 
     /// Start a copy of this process as `process` of the group. It goes on in `threads::go_on`.
-    pub fn copy(&mut self, process: u32, start: Start) -> Result<(), HostError> {
+    /// It gets `sockets`, as many as there is room for.
+    pub fn copy(
+        &mut self,
+        process: u32,
+        start: Start,
+        sockets: Vec<NetSocket>,
+    ) -> Result<(), HostError> {
         let [service, wake] = self.shared.link().access(process);
         let Capabilities {
             files,
@@ -292,19 +299,24 @@ impl Toren {
         grants.extend(console.map(|console| pass("console", console, rights::WRITE)));
         let net = self.net.service();
         grants.extend(net.map(|net| pass("net", net, rights::SEND)));
+        let sockets = self.net.hand_over(sockets, MAX_GRANTS - grants.len());
+        let sockets = sockets.into_iter();
+        grants.extend(sockets.map(|door| pass("socket", door, rights::SEND | rights::GRANT)));
         self.start = Some(start);
         let at = self.threads.copy_start();
         // SAFETY: the copy starts on the stack of this thread's place, of which it needs nothing. The
         // lock is held, so the state is whole, and `become_copy` replaces the handles.
         let child = unsafe { process_clone(copier, at, KILL_ON_CLOSE, &grants, &HANDLES) };
         self.start = None;
+        self.net.handed_over();
         let child = child.map_err(host_error)?;
         self.shared.link().started(process, child);
         Ok(())
     }
 
     /// In the copy: use the handles that it got.
-    pub fn become_copy(&mut self, pid: u32) -> Result<(), Error> {
+    /// `sockets`: those for the network that its program holds.
+    pub fn become_copy(&mut self, pid: u32, sockets: &[NetSocket]) -> Result<(), Error> {
         let [service, wake, files, new_code, copier, input, others @ ..] = &HANDLES;
         let handle = |at: &AtomicU32| Handle::from_raw(at.load(Ordering::Relaxed));
         let mut others = others.iter().map(handle);
@@ -324,7 +336,8 @@ impl Toren {
             pid,
             self.capabilities.files,
         );
-        self.net.became(net, self.shared.wake());
+        let doors = others.map_while(|door| door.ok().map(OwnedHandle::from_received));
+        self.net.became(net, self.shared.wake(), doors, sockets);
         // SAFETY: the page was there before, and is not in the copy.
         unsafe { libtoren::mem_map_object(self.capabilities.input, window(super::INPUT), true)? };
         self.output = Default::default();

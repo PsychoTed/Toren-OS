@@ -22,7 +22,7 @@ pub const PING: u32 = 3;
 pub const OPEN: u32 = 4;
 /// `u64` bits and a notification: raises the bits when there is something new for the owner that
 /// the answer to the last `STATE`, `SEND` or `RECEIVE` did not say. At most [`WATCHERS`] for one
-/// socket. Reply: empty.
+/// capability. Reply: empty.
 pub const WATCH: u32 = 5;
 /// An address (16 bytes, IPv4 as `::ffff:a.b.c.d`) and a `u16` port. Reply: empty, at once.
 /// `STATE` tells how it goes. Only TCP.
@@ -49,6 +49,9 @@ pub const LIMIT: u32 = 11;
 pub const ADDRESS: u32 = 12;
 /// As `RECEIVE`, but what it answers with stays there for the next one.
 pub const PEEK: u32 = 13;
+/// Empty. Reply: another capability for the same socket, for a process that shares it. The socket ends
+/// when both are gone, and each has its own [`WATCHERS`], which go with it.
+pub const SHARE: u32 = 14;
 
 pub const TCP: u32 = 1;
 pub const UDP: u32 = 2;
