@@ -78,6 +78,14 @@ impl Host for Log {
         self.lines.push(format!("{wish:?}"));
     }
 
+    fn copy(&mut self, types: Option<Types>) {
+        self.lines.push(format!("copy {types:?}"));
+    }
+
+    fn paste(&mut self, form: &str, file: u32) {
+        self.lines.push(format!("paste {form} {file}"));
+    }
+
     fn show(&mut self, window: Window, content: &Content<'_, u32>, changed: &[Rect]) {
         self.known(window);
         // What the host is promised.
@@ -767,6 +775,97 @@ fn the_mouse_over_a_part() {
 }
 
 #[test]
+fn the_clipboard() {
+    const MANAGER: u32 = FREE;
+    const DEVICE: u32 = FREE + 1;
+    const SOURCE: u32 = FREE + 2;
+    let start = || {
+        let mut s = Session::with_window();
+        let bind = |e: &mut Event<'_>| {
+            e.uint(8);
+            e.string("wl_data_device_manager");
+            e.uint(3);
+            e.uint(MANAGER);
+        };
+        s.try_send(REGISTRY, 0, bind).unwrap();
+        s.send(MANAGER, 1, &[DEVICE, SEAT]);
+        s.send(MANAGER, 0, &[SOURCE]);
+        s.text(SOURCE, 0, "text/plain");
+        s
+    };
+    let of_clipboard = |s: &mut Session| {
+        let mut events = s.events();
+        events.retain(|(object, ..)| *object >= FREE);
+        let events = events
+            .into_iter()
+            .map(|(object, event, words)| (object, event, words.first().copied()));
+        events.collect::<Vec<_>>()
+    };
+    let mut s = start();
+    let types = |names: &[&str]| -> Option<Types> {
+        Some(names.iter().map(|n| String::from(*n)).collect())
+    };
+    // Without the focus it hears nothing, and can put nothing there.
+    s.client.set_clipboard(types(&["a", "b"]));
+    s.send(DEVICE, 1, &[SOURCE, 0]);
+    assert_eq!(of_clipboard(&mut s), [(SOURCE, 2, None)]);
+    assert_eq!(s.lines(), [""; 0]);
+    let offer = 0xff00_0000;
+    s.client.focus(SURFACE, true);
+    let offered = [
+        (DEVICE, 0, Some(offer)),
+        (offer, 0, Some(2)),
+        (offer, 0, Some(2)),
+        (DEVICE, 5, Some(offer)),
+    ];
+    assert_eq!(of_clipboard(&mut s), offered);
+    let receive = |s: &mut Session, form: &str, file| {
+        let mut data = Vec::new();
+        event(&mut data, offer, 1, |e| e.string(form));
+        s.client.receive(&mut s.log, &data, [file]).unwrap();
+        s.lines()
+    };
+    assert_eq!(receive(&mut s, "b", 77), ["paste b 77"]);
+    assert_eq!(receive(&mut s, "c", 78), [""; 0]);
+    // An old offer stands for nothing, and its number comes back when the program has given it up.
+    s.client.set_clipboard(types(&["b"]));
+    assert_eq!(of_clipboard(&mut s)[0], (DEVICE, 0, Some(offer + 1)));
+    assert_eq!(receive(&mut s, "b", 79), [""; 0]);
+    s.send(offer, 2, &[]);
+    s.client.set_clipboard(types(&["b"]));
+    assert_eq!(of_clipboard(&mut s)[0], (DEVICE, 0, Some(offer)));
+    s.client.set_clipboard(None);
+    assert_eq!(of_clipboard(&mut s), [(DEVICE, 5, Some(0))]);
+
+    // Its own.
+    s.client.write_clipboard("text/plain", 5);
+    assert!(s.client.output_files().is_empty());
+    s.send(DEVICE, 1, &[SOURCE, 0]);
+    assert_eq!(s.lines(), ["copy Some([\"text/plain\"])"]);
+    s.client.write_clipboard("text/plain", 5);
+    assert_eq!(s.client.output_files(), [5]);
+    assert_eq!(of_clipboard(&mut s), [(SOURCE, 1, Some(11))]);
+    s.client.lose_clipboard();
+    assert_eq!(of_clipboard(&mut s), [(SOURCE, 2, None)]);
+    s.send(DEVICE, 1, &[SOURCE, 0]);
+    s.send(SOURCE, 1, &[]);
+    assert_eq!(s.lines()[1..], ["copy None"]);
+    // It is gone with the program.
+    let mut s = start();
+    s.client.focus(SURFACE, true);
+    s.send(DEVICE, 1, &[SOURCE, 0]);
+    s.lines();
+    s.client.end(&mut s.log);
+    assert_eq!(s.lines(), ["close", "copy None"]);
+    // Dragging ends at once.
+    let mut s = start();
+    s.events();
+    s.send(DEVICE, 0, &[SOURCE, SURFACE, 0, 0]);
+    assert_eq!(of_clipboard(&mut s), [(SOURCE, 2, None)]);
+    assert_eq!(s.refused(DEVICE, 1, &[SURFACE, 0]), (1, 0));
+}
+
+#[test]
 fn what_breaks_the_protocol() {
     let bad = u32::MAX;
     // Without a window, on the objects of `bound`.
@@ -863,6 +962,16 @@ proptest! {
     ) {
         let start = if parts { Session::with_part } else { Session::with_window };
         let mut s = start();
+        s.client.set_clipboard(Some([String::from("x")].into()));
+        let bind = |e: &mut Event<'_>| {
+            e.uint(8);
+            e.string("wl_data_device_manager");
+            e.uint(3);
+            e.uint(FREE);
+        };
+        s.try_send(REGISTRY, 0, bind).unwrap();
+        s.send(FREE, 0, &[FREE + 1]);
+        s.send(FREE, 1, &[FREE + 2, SEAT]);
         for (object, opcode, words) in requests {
             let mut data = Vec::new();
             event(&mut data, object, opcode, |e| words.iter().for_each(|w| e.uint(*w)));
@@ -879,6 +988,10 @@ proptest! {
                 }
                 s.client.pointer(window, [cut as i32, 1], PointerEvent::Button(Button::Left, true), 1);
                 s.client.focus(window, cut % 3 > 0);
+                s.client.write_clipboard("x", 1);
+                if cut % 5 == 0 {
+                    s.client.lose_clipboard();
+                }
                 s.client.key(window, cut as u16, true, 1);
             }
             s.events();

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+mod clipboard;
 mod keys;
 mod parts;
 mod seat;
@@ -13,6 +14,8 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
+use clipboard::Clipboard;
+pub use clipboard::Types;
 use core::cell::RefCell;
 use keys::Keys;
 use seat::Pointer;
@@ -34,7 +37,7 @@ const DISPLAY: u32 = 1;
 
 /// What the program can bind: the interface, and the newest version of it that is known here. The names of the
 /// globals are the places in this table, from 1.
-const GLOBALS: [(&str, u32, Kind); 7] = [
+const GLOBALS: [(&str, u32, Kind); 8] = [
     ("wl_compositor", 4, Kind::Compositor),
     ("wl_shm", 1, Kind::Shm),
     ("wl_output", 3, Kind::Output),
@@ -42,6 +45,7 @@ const GLOBALS: [(&str, u32, Kind); 7] = [
     ("zxdg_decoration_manager_v1", 1, Kind::Decorations),
     ("wl_seat", 5, Kind::Seat(0)),
     ("wl_subcompositor", 1, Kind::Subcompositor),
+    ("wl_data_device_manager", 3, Kind::DataManager),
 ];
 
 /// `wl_shm.format`: blue in the lowest byte.
@@ -76,6 +80,10 @@ enum Kind {
     Seat(u32),
     Pointer(u32),
     Keyboard,
+    DataManager,
+    DataSource,
+    DataDevice,
+    DataOffer,
 }
 
 /// The program broke the protocol, or takes too much. It has been told, and its windows are closed. Send the rest
@@ -135,6 +143,7 @@ pub struct Client<H: Host> {
     serial: u32,
     pointer: Pointer,
     keys: Keys,
+    clipboard: Clipboard,
     ended: Option<Ended>,
 }
 
@@ -155,6 +164,7 @@ impl<H: Host> Client<H> {
             serial: 0,
             pointer: Pointer::default(),
             keys: Keys::new(layout),
+            clipboard: Clipboard::default(),
             ended: None,
         }
     }
@@ -221,6 +231,9 @@ impl<H: Host> Client<H> {
             if surface.shell.is_some_and(|shell| shell.state != State::New) {
                 host.close(window);
             }
+        }
+        if core::mem::take(&mut self.clipboard).has_own() {
+            host.copy(None);
         }
         self.regions.clear();
         self.buffers.clear();
@@ -319,7 +332,8 @@ impl<H: Host> Client<H> {
 
     /// The program can use the number again.
     fn remove(&mut self, object: u32) {
-        if self.objects.remove(&object).is_some() {
+        // The numbers of the server's own are free without a word.
+        if self.objects.remove(&object).is_some() && object < SERVERS {
             event(&mut self.output, DISPLAY, 1, |e| e.uint(object));
         }
     }
@@ -426,6 +440,10 @@ impl<H: Host> Client<H> {
             (Kind::Pointer(_), _) => self.answer_pointer(object, opcode, args)?,
             // The only request that there is.
             (Kind::Keyboard, 0) => self.remove(object),
+            (Kind::DataManager, _) => self.answer_data_manager(object, opcode, args)?,
+            (Kind::DataSource, _) => self.answer_data_source(host, object, opcode, args)?,
+            (Kind::DataDevice, _) => self.answer_data_device(host, object, opcode, args)?,
+            (Kind::DataOffer, _) => self.answer_data_offer(host, object, opcode, args)?,
             (Kind::Decorations, 1) => self.decorate(object, args)?,
             (Kind::Decoration(surface), 0) => {
                 if let Some(shell) = self.shell(surface) {

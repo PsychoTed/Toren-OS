@@ -21,8 +21,9 @@ RED, GREEN, BLUE, YELLOW = [bytes.fromhex(c) for c in ("d03010", "10c040", "2040
 MIDDLE = bytes.fromhex("e010d0")
 WIDTH, HEIGHT = 320, 200
 # What it draws where the mouse is, 16 by 16: for the left button, for the wheel turned towards the user, and for the
-# key A without and with Shift.
-PRESSED, TURNED, SMALL, CAPITAL = [bytes.fromhex(c) for c in ("10e0e0", "603010", "306090", "f090b0")]
+# key A without and with Shift, and for what V pastes if it is what C copied.
+PRESSED, TURNED, SMALL, CAPITAL, PASTED = [
+    bytes.fromhex(c) for c in ("10e0e0", "603010", "306090", "f090b0", "70b030")]
 SQUARE = 16
 # Its part with a picture of its own, 40 by 40, over the yellow field and over the red one.
 OVER_YELLOW, OVER_RED = [bytes.fromhex(c) for c in ("706090", "681888")]
@@ -194,8 +195,10 @@ def test(toren):
     toren.send("mouse_move 0 0 -1")
     toren.wait_until("And where the wheel was turned", square(TURNED, 280, 170))
     # The click also gave the window the keyboard.
-    for key, colour, x, y in (("a", SMALL, 40, 170), ("shift-a", CAPITAL, 80, 170), ("a", SMALL, 120, 140)):
+    for key, colour, x, y in (("a", SMALL, 40, 170), ("shift-a", CAPITAL, 80, 170), ("a", SMALL, 120, 140), ("v", PASTED, 160, 170)):
         toren.move(left + x, top + y)
+        if key == "v":
+            toren.key("c")
         toren.key(key)
         toren.wait_until(f"And what was typed ({key})", square(colour, x, y))
     toren.click(left + WIDTH - CLOSE, top - BAR)

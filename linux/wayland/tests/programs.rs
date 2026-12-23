@@ -166,6 +166,24 @@ fn our_own() {
         assert_eq!(shown.pixels[y * 320 + x], colour, "{x} {y}");
     }
     assert_eq!(running.windows.open[1].1.pictures, 2);
+    // C copies, and V pastes.
+    running.client.focus(window, true);
+    let key = |running: &mut Running, code| {
+        running.client.key(window, code, true, 1);
+        running.client.key(window, code, false, 1);
+    };
+    key(&mut running, 0x2e);
+    assert!(running.run(|w| w.copied.is_some()));
+    let types = running.windows.copied.take().unwrap();
+    assert_eq!(types.as_deref(), Some(&["text/plain".to_string()][..]));
+    running.client.set_clipboard(types);
+    key(&mut running, 0x2f);
+    assert!(running.run(|w| !w.pasted.is_empty()));
+    let (form, file) = running.windows.pasted.remove(0);
+    running.client.write_clipboard(&form, file);
+    assert!(running.run(|w| w.open[0].1.pictures == 5));
+    let shown = &running.windows.open[0].1;
+    assert_eq!(shown.pixels[190 * 320 + 300], 0xff70_b030);
     for left in [1, 0] {
         let window = running.windows.open[0].0;
         running.client.ask_to_close(window);
@@ -199,4 +217,41 @@ fn a_part_that_moves_by_itself() {
     running.client.ask_to_close(window);
     assert!(!running.run(|_| false));
     assert!(running.status().success());
+}
+
+/// It has a thread for each processor to draw with, parts in its window, and wants a clipboard.
+#[test]
+fn a_terminal() {
+    let answer = std::env::temp_dir().join(format!("toren-typed-{}", std::process::id()));
+    let shell = "printf '\\033[41m\\033[2J'; read line; echo \"$line\" > \"$0\"";
+    let args = [
+        "--config=/dev/null",
+        "sh",
+        "-c",
+        shell,
+        answer.to_str().unwrap(),
+    ];
+    let mut running = Running::start("foot", &args)
+        .unwrap_or_else(|| panic!("foot is missing: sudo apt install foot"));
+    // It is all red when the shell is there.
+    let is_red = |shown: &Shown| {
+        let middle = shown
+            .pixels
+            .get(shown.pixels.len() / 2 + shown.width as usize / 2);
+        middle.is_some_and(|pixel| pixel >> 16 & 0xff > 2 * (pixel >> 8 & 0xff))
+    };
+    assert!(running.run(|w| w.open.iter().any(|(_, s)| is_red(s))));
+    let (window, shown) = running.windows.open[0].clone();
+    save("foot", &shown);
+    running.client.focus(window, true);
+    for code in [0x23, 0x12, 0x17, 0x1c] {
+        running.client.key(window, code, true, 1);
+        running.client.key(window, code, false, 1);
+    }
+    // The shell has ended, and with it the terminal.
+    assert!(!running.run(|_| false));
+    assert!(running.status().success());
+    let typed = std::fs::read_to_string(&answer).unwrap();
+    std::fs::remove_file(&answer).unwrap();
+    assert_eq!(typed, "hei\n");
 }

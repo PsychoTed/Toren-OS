@@ -28,7 +28,7 @@ mod wire;
 
 use core::ops::BitOr;
 
-pub use client::{Button, Client, Ended, PointerEvent};
+pub use client::{Button, Client, Ended, PointerEvent, Types};
 
 /// The name of a window, until [`Host::close`].
 pub type Window = u32;
@@ -199,6 +199,12 @@ pub trait Host {
     /// The limits for the size, in the program's units. 0 for none.
     fn set_limits(&mut self, window: Window, least: (u32, u32), most: (u32, u32));
     fn wish(&mut self, window: Window, wish: Wish);
+    /// The program put something in the clipboard, or took it away. All programs, also this one, are to hear it with
+    /// [`Client::set_clipboard`], and the one that had something there before with [`Client::lose_clipboard`].
+    fn copy(&mut self, types: Option<Types>);
+    /// The program wants what is in the clipboard written to the file: [`Client::write_clipboard`] of the program
+    /// that put it there.
+    fn paste(&mut self, form: &str, file: Self::File);
     /// Copy the parts of the window that changed. After this the program may draw on its pictures again. If the size
     /// is a new one, `changed` is everything.
     fn show(&mut self, window: Window, content: &Content<'_, Self::Memory>, changed: &[Rect]);

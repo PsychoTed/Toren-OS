@@ -9,7 +9,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
-use toren_wayland::{Client, Content, Host, Layout, Rect, Screen, States, Window, Wish};
+use toren_wayland::{Client, Content, Host, Layout, Rect, Screen, States, Types, Window, Wish};
 
 /// No program of these tests needs this long, also on a busy computer.
 const LIMIT: Duration = Duration::from_secs(60);
@@ -104,6 +104,9 @@ pub struct Windows {
     /// What there is to tell the program.
     opened: Vec<Window>,
     drawn: Vec<Window>,
+    /// What the program did with the clipboard last.
+    pub copied: Option<Option<Types>>,
+    pub pasted: Vec<(String, OwnedFd)>,
 }
 
 impl Windows {
@@ -172,6 +175,14 @@ impl Host for Windows {
 
     fn wish(&mut self, window: Window, _: Wish) {
         self.get(window);
+    }
+
+    fn copy(&mut self, types: Option<Types>) {
+        self.copied = Some(types);
+    }
+
+    fn paste(&mut self, form: &str, file: OwnedFd) {
+        self.pasted.push((form.into(), file));
     }
 
     fn show(&mut self, window: Window, content: &Content<'_, Mapped>, changed: &[Rect]) {
