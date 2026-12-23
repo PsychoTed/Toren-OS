@@ -38,6 +38,8 @@ pub struct Platform {
     pub pci: Option<Mcfg>,
     /// Registers of the Raspberry Pi 5's PCIe host that leads to its RP1 chip.
     pub pi_pcie: Option<u64>,
+    /// The Raspberry Pi 5's memory card slot: registers and interrupt.
+    pub sd: Option<(u64, u32)>,
     /// The Raspberry Pi's random number generator.
     pub rng: Option<u64>,
     /// How to call the firmware (PSCI), for power-off and restart.
@@ -52,7 +54,7 @@ pub enum Conduit {
     Smc,
 }
 
-static PLATFORM: Mutex<Platform> = Mutex::new(Platform { uart: None, gic: None, msi: None, pci: None, pi_pcie: None, rng: None, timer_irq: None, psci: None, seed: 0 });
+static PLATFORM: Mutex<Platform> = Mutex::new(Platform { uart: None, gic: None, msi: None, pci: None, pi_pcie: None, sd: None, rng: None, timer_irq: None, psci: None, seed: 0 });
 
 pub fn get() -> Platform {
     *PLATFORM.lock()
@@ -114,6 +116,12 @@ fn read(tree: &Fdt) -> Platform {
         pi_pcie: tree.find(|n| {
             (n.compatible(&["brcm,bcm2712-pcie"]) && n.enabled() && n.cell("linux,pci-domain", 0) == Some(2)).then_some(())?;
             Some(n.reg(0)?.0)
+        }),
+        // A second one of these leads to the Wi-Fi chip. Only the slot has a pin that says if a
+        // card is there.
+        sd: tree.find(|n| {
+            (n.compatible(&["brcm,bcm2712-sdhci"]) && n.enabled() && n.cell("cd-gpios", 0).is_some()).then_some(())?;
+            Some((n.reg(0)?.0, interrupt(n, 0)?))
         }),
         rng: tree.find(|n| (n.compatible(&["brcm,bcm2711-rng200"]) && n.enabled()).then_some(n.reg(0)?.0)),
         // Secure, non-secure, virtual, hypervisor: `timer` uses the virtual one in

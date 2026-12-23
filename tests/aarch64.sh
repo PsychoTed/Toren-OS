@@ -38,6 +38,7 @@ xhci-driver-wrap    el2 4 xhci_driver_wrap   selftest
 virtio-blk-driver   el1 4 virtio_blk_driver  selftest
 ahci-driver         el1 4 ahci_driver        selftest
 nvme-driver         el1 4 nvme_driver        selftest
+sdhci-driver        el1 4 sdhci_driver       selftest
 usb-keyboard-shell  el1 4 usb_keyboard_shell release
 usb-hub-shell       el2 4 usb_keyboard_shell release
 user-shell          el1 4 user_shell         release
@@ -127,6 +128,12 @@ case_devices() {
                 -device nvme,id=nvme-ctrl,serial=TOREN0001,drive=test-disk
                 -drive "if=none,id=unused-disk,format=raw,file=$foreign"
                 -device nvme-ns,bus=nvme-ctrl,nsid=2,drive=unused-disk) ;;
+        sdhci-driver)
+            # Over 2 GB, so that the card counts in sectors. tests/run.sh has a small one.
+            truncate -s 4G "$scratch"
+            printf 'TOREN-SDHCI-TEST' | dd of="$scratch" conv=notrunc status=none
+            devices=(-device sdhci-pci -drive "if=none,id=test-disk,format=raw,file=$scratch"
+                -device sd-card,drive=test-disk) ;;
         usb-keyboard-shell)
             devices=(-device pcie-root-port,id=pci-test-port
                 -device nec-usb-xhci,bus=pci-test-port,id=xhci,msi=on

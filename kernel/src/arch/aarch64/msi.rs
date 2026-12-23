@@ -60,8 +60,22 @@ fn interrupt(slot: usize) -> Option<u32> {
         .then(|| FIRST.load(Ordering::Relaxed) + slot as u32)
 }
 
+/// Interrupt lines of controllers that send no messages, by slot (0: none).
+static LINES: [AtomicU32; SLOTS] = [const { AtomicU32::new(0) }; SLOTS];
+
+/// The controller of `slot` raises the line `irq`. Lets that interrupt through to this core.
+pub fn add_line(slot: usize, irq: u32) {
+    LINES[slot].store(irq, Ordering::Release);
+    gic::set_edge(irq);
+    gic::enable(irq);
+}
+
 /// The slot of a taken interrupt.
 pub fn slot(irq: u32) -> Option<usize> {
+    // Below 32 are the cores' own, and 0 is no line.
+    if irq >= 32 && let Some(slot) = LINES.iter().position(|line| line.load(Ordering::Acquire) == irq) {
+        return Some(slot);
+    }
     let slot = irq.checked_sub(FIRST.load(Ordering::Relaxed))? as usize;
     interrupt(slot).map(|_| slot)
 }

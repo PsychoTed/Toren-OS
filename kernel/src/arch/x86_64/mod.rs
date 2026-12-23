@@ -111,7 +111,7 @@ pub fn show_pixels(_from: *const u8, _len: usize) {}
 
 /// Devices see the CPU's addresses and caches.
 #[inline]
-pub(super) fn dma_offset() -> u64 {
+pub(super) fn dma_offset(_device: super::pci_dma::Address) -> u64 {
     0
 }
 

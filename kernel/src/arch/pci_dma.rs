@@ -124,13 +124,14 @@ struct Buffer {
 
 /// Returns the buffer's address for the device.
 pub(super) fn commit(staged: Staged) -> Result<u64, Staged> {
+    let offset = super::dma_offset(staged.address);
     let mut buffers = BUFFERS.lock();
     if buffers.try_reserve(1).is_err() {
         return Err(staged);
     }
     let Staged { address, backing, charge } = staged;
     backing.pin();
-    let seen = backing.phys() + super::dma_offset();
+    let seen = backing.phys() + offset;
     buffers.push(Buffer { address, backing, owner: Owner::Driver { _charge: charge } });
     Ok(seen)
 }

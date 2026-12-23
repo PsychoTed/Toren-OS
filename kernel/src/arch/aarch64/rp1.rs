@@ -8,7 +8,7 @@
 //! assignment, reset and retirement of `arch::pci` then work as for any other controller.
 //!
 //! Two things differ from the PCIe hosts that `platform::pci` accepts. The devices do not see the
-//! CPU's caches, and memory begins at another address for them: see `DMA_OFFSET`. And their
+//! CPU's caches, and memory begins at another address for them: see `Fixed::dma_offset`. And their
 //! interrupts are not routed yet: `msi::poll` wakes the drivers at every timer tick instead.
 //!
 //! Register names and places: the Linux and U-Boot drivers `pcie-brcmstb`.
@@ -16,7 +16,6 @@
 use super::{msi, platform, read32, write32};
 use crate::arch::pci::{self, Fixed};
 use crate::mm::{MapFlags, map_phys};
-use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Size of the host's registers.
 pub const HOST_SIZE: u64 = 0xa000;
@@ -52,17 +51,6 @@ const BAR1_SIZE: u64 = 0x40_0000;
 /// The controllers in BAR 1.
 const USB: [u64; 2] = [0x20_0000, 0x30_0000];
 const USB_SIZE: u64 = 0x10_0000;
-
-/// What the devices add to a memory address: where the host shows them memory.
-static DMA_OFFSET: AtomicU64 = AtomicU64::new(0);
-
-/// `None` when devices see the CPU's caches and addresses.
-pub fn dma_offset() -> Option<u64> {
-    match DMA_OFFSET.load(Ordering::Acquire) {
-        0 => None,
-        offset => Some(offset),
-    }
-}
 
 /// Where memory begins for the devices, from the inbound window's registers. The window has to
 /// begin at physical address 0 and hold all memory that `frame::alloc_dma32` can give.
@@ -153,7 +141,6 @@ pub fn init() -> Result<(), &'static str> {
         write(at, read(at) & 0xffff | MEMORY_AND_MASTER);
     }
 
-    DMA_OFFSET.store(offset, Ordering::Release);
     msi::poll_instead();
     let mut found = 0;
     for (device, at) in USB.into_iter().enumerate() {
@@ -164,7 +151,7 @@ pub fn init() -> Result<(), &'static str> {
         if version >> 16 < 0x100 || version == u32::MAX {
             continue;
         }
-        pci::add_fixed(Fixed { device: device as u8, vendor: RP1 as u16, product: (RP1 >> 16) as u16, class: 0x0c_0330, base, size: USB_SIZE })
+        pci::add_fixed(Fixed { device: device as u8, vendor: RP1 as u16, product: (RP1 >> 16) as u16, class: 0x0c_0330, base, size: USB_SIZE, dma_offset: offset, irq: 0 })
             .ok_or("no memory for a USB controller")?;
         found += 1;
     }

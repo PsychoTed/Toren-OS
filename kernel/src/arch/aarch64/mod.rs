@@ -18,6 +18,7 @@ mod platform;
 mod psci;
 mod rng;
 pub(super) mod rp1;
+mod sd;
 mod serial;
 pub mod smp;
 mod timer;
@@ -262,26 +263,33 @@ pub(super) fn pci_host() -> super::pci::Mcfg {
 
 /// What to do without a PCI host. An error says why there is no controller.
 pub(super) fn no_pci_host() -> Result<(), &'static str> {
-    rp1::init()
+    let card = sd::init().is_some();
+    if card {
+        msi::poll_instead();
+    }
+    match rp1::init() {
+        Err(why) if card => {
+            crate::skipped::note("USB controllers of the Raspberry Pi", 1, 0, why);
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 /// What a device adds to the address of memory it is given.
-pub(super) fn dma_offset() -> u64 {
-    rp1::dma_offset().unwrap_or(0)
+pub(super) fn dma_offset(device: super::pci_dma::Address) -> u64 {
+    super::pci::fixed_dma_offset(device)
 }
 
 /// How drivers map the memory they share with a device.
 pub fn dma_cache() -> crate::mm::CacheMode {
-    match rp1::dma_offset() {
-        Some(_) => crate::mm::CacheMode::WriteCombining,
-        None => crate::mm::CacheMode::WriteBack,
-    }
+    if super::pci::has_fixed() { crate::mm::CacheMode::WriteCombining } else { crate::mm::CacheMode::WriteBack }
 }
 
 /// Take new, zeroed DMA memory out of the caches, if devices do not see those. No one writes it
 /// through the kernel's own cached mapping until the device has been reset.
 pub(super) fn dma_ready(phys: u64, len: u64) {
-    if rp1::dma_offset().is_some() {
+    if super::pci::has_fixed() {
         clean_cache(crate::mm::phys_to_virt(phys) as usize, len as usize);
     }
 }

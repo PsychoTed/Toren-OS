@@ -1586,6 +1586,34 @@ fn prepare_nvme(device: &Device, function: &Function) -> Result<(), ClaimError> 
     prepare_coherent_dma(function.config)
 }
 
+/// Take an SD host controller from the firmware: a software reset, bus mastering off, and a reset
+/// again, so that the driver starts from a controller at rest.
+fn prepare_sdhci(device: &Device, function: &Function) -> Result<(), ClaimError> {
+    let step = |name, error| prepare_step_failed(function, "SD", name, error);
+    let slot = super::pci_sdhci::BAR;
+    let bar = function.bars[slot].ok_or_else(|| step("BAR0 inventory", ClaimError::Handoff))?;
+    if !device.bar_matches(slot, bar) {
+        return Err(step("BAR0 changed since boot", ClaimError::Handoff));
+    }
+    let mut wait = || crate::sched::sleep_ms(1);
+    reset_sdhci(function, AliasAccess::Immediate, &mut wait).map_err(|error| step("reset", error))?;
+    disable_bus_master(function.config, AliasAccess::Immediate)?;
+    if let Some(offset) = pcie_device_control(|reg| read_ecam(function.config, reg as u64))
+        .map_err(|_| step("PCIe capability", ClaimError::Handoff))?
+        && transactions_pending(read_ecam(function.config, offset as u64)) != Ok(false)
+    {
+        return Err(step("PCIe transactions pending", ClaimError::Handoff));
+    }
+    reset_sdhci(function, AliasAccess::Immediate, &mut wait).map_err(|error| step("second reset", error))?;
+    prepare_coherent_dma(function.config).map_err(|error| step("No Snoop off", error))
+}
+
+fn reset_sdhci(function: &Function, access: AliasAccess, wait: &mut dyn FnMut()) -> Result<(), ClaimError> {
+    bar_registers(function, super::pci_sdhci::BAR, access, XhciWrite::NoReadBack, |size, access| {
+        super::pci_sdhci::reset(size, access, &mut super::monotonic_ns, wait)
+    })
+}
+
 /// `shutdown`: a normal shutdown notification first (retirement only).
 fn disable_nvme(
     function: &Function, access: AliasAccess, wait: &mut dyn FnMut(), shutdown: bool,
@@ -1750,7 +1778,7 @@ pub fn init(trace: bool) {
     SCAN_COMPLETE.store(complete, core::sync::atomic::Ordering::Release);
 }
 
-/// An xHCI controller at a fixed address, without a PCI function of its own.
+/// A controller at a fixed address, without a PCI function of its own.
 #[cfg(target_arch = "aarch64")]
 pub(super) struct Fixed {
     /// Its device number on bus 0.
@@ -1760,16 +1788,55 @@ pub(super) struct Fixed {
     pub class: u32,
     pub base: u64,
     pub size: u64,
+    /// What it adds to a memory address: where its bus shows it memory.
+    pub dma_offset: u64,
+    /// Its line to the interrupt controller, or 0.
+    pub irq: u32,
 }
 
-/// The configuration pages of the controllers that `add_fixed` added.
+/// What `add_fixed` keeps of a controller. `config`, its configuration page, is written last.
 #[cfg(target_arch = "aarch64")]
-static FIXED_PAGES: [core::sync::atomic::AtomicU64; 2] = [const { core::sync::atomic::AtomicU64::new(0) }; 2];
+struct FixedSlot {
+    config: core::sync::atomic::AtomicU64,
+    device: core::sync::atomic::AtomicU64,
+    dma_offset: core::sync::atomic::AtomicU64,
+    irq: core::sync::atomic::AtomicU32,
+}
+
+#[cfg(target_arch = "aarch64")]
+static FIXED: [FixedSlot; 3] = [const {
+    use core::sync::atomic::{AtomicU32, AtomicU64};
+    FixedSlot { config: AtomicU64::new(0), device: AtomicU64::new(0), dma_offset: AtomicU64::new(0), irq: AtomicU32::new(0) }
+}; 3];
+
+/// Are there fixed controllers? None of them sees the CPU's caches.
+#[cfg(target_arch = "aarch64")]
+pub(super) fn has_fixed() -> bool {
+    FIXED[0].config.load(core::sync::atomic::Ordering::Acquire) != 0
+}
+
+/// The interrupt line of a fixed controller.
+#[cfg(target_arch = "aarch64")]
+pub(super) fn fixed_irq(config: u64) -> Option<u32> {
+    use core::sync::atomic::Ordering::{Acquire, Relaxed};
+    let slot = FIXED.iter().find(|slot| slot.config.load(Acquire) == config)?;
+    Some(slot.irq.load(Relaxed)).filter(|&irq| irq != 0)
+}
+
+/// What the device at `address` adds to a memory address.
+#[cfg(target_arch = "aarch64")]
+pub(super) fn fixed_dma_offset((segment, bus, device, function): super::pci_dma::Address) -> u64 {
+    use core::sync::atomic::Ordering::{Acquire, Relaxed};
+    FIXED.iter()
+        .find(|slot| slot.config.load(Acquire) != 0
+            && (segment, bus, function) == (0, 0, 0) && slot.device.load(Relaxed) == u64::from(device))
+        .map_or(0, |slot| slot.dma_offset.load(Relaxed))
+}
 
 /// Is this the configuration page of a fixed controller?
 #[cfg(target_arch = "aarch64")]
 fn is_fixed(config: u64) -> bool {
-    FIXED_PAGES.iter().any(|page| page.load(core::sync::atomic::Ordering::Acquire) == config)
+    FIXED.iter().any(|slot| slot.config.load(core::sync::atomic::Ordering::Acquire) == config)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1785,7 +1852,7 @@ fn is_fixed(_config: u64) -> bool {
 pub(super) fn add_fixed(fixed: Fixed) -> Option<()> {
     const CAPABILITIES: u32 = 1 << 20;
     const MSI: usize = 0x40;
-    let slot = FIXED_PAGES.iter().find(|page| page.load(core::sync::atomic::Ordering::Relaxed) == 0)?;
+    let slot = FIXED.iter().find(|slot| slot.config.load(core::sync::atomic::Ordering::Relaxed) == 0)?;
     // For good, so that it can never be memory for anything else.
     let config = mm::frame::alloc()?.into_raw();
     let mut functions = FUNCTIONS.lock();
@@ -1803,7 +1870,10 @@ pub(super) fn add_fixed(fixed: Fixed) -> Option<()> {
         // SAFETY: inside the new page, which nothing else has.
         unsafe { mm::phys_to_virt(config).cast::<u32>().add(at / 4).write_volatile(value.to_le()) };
     }
-    slot.store(config, core::sync::atomic::Ordering::Release);
+    slot.device.store(u64::from(fixed.device), core::sync::atomic::Ordering::Relaxed);
+    slot.dma_offset.store(fixed.dma_offset, core::sync::atomic::Ordering::Relaxed);
+    slot.irq.store(fixed.irq, core::sync::atomic::Ordering::Relaxed);
+    slot.config.store(config, core::sync::atomic::Ordering::Release);
     let mut bars = [None; 6];
     bars[0] = Some(MemoryBar { base: fixed.base, size: fixed.size, prefetchable: false });
     functions.push(Function {
@@ -1873,6 +1943,7 @@ enum DriverClass {
     VirtioBlock,
     Ahci,
     Nvme,
+    Sdhci,
     /// Intel LPSS I2C (touchpads, issue #334): registers only, never DMA.
     LpssI2c,
 }
@@ -1886,6 +1957,8 @@ fn driver_class(function: &Function) -> Option<DriverClass> {
         Some(DriverClass::Ahci)
     } else if function.class == super::pci_nvme::CLASS {
         Some(DriverClass::Nvme)
+    } else if super::pci_sdhci::is_controller(function.class) {
+        Some(DriverClass::Sdhci)
     } else if super::pci_lpss::i2c_clock(function.vendor, function.product).is_some() {
         Some(DriverClass::LpssI2c)
     } else {
@@ -1897,7 +1970,7 @@ fn driver_class(function: &Function) -> Option<DriverClass> {
 fn dma_page_limit(function: &Function) -> u64 {
     match driver_class(function) {
         Some(DriverClass::Xhci) => (2 * 1024 * 1024) / PAGE_SIZE,
-        Some(DriverClass::VirtioBlock | DriverClass::Ahci | DriverClass::Nvme) => (1024 * 1024) / PAGE_SIZE,
+        Some(DriverClass::VirtioBlock | DriverClass::Ahci | DriverClass::Nvme | DriverClass::Sdhci) => (1024 * 1024) / PAGE_SIZE,
         // No DMA backing means `pci_enable_bus_master` always refuses.
         Some(DriverClass::LpssI2c) | None => 0,
     }
@@ -2813,6 +2886,15 @@ fn assign_root(
         );
         return Err(error);
     }
+    if driver_class(&function) == Some(DriverClass::Sdhci)
+        && let Err(error) = prepare_sdhci(&device, &function)
+    {
+        crate::println!(
+            "PCI: {:04x}:{:02x}:{:02x}.{} SD assignment denied: {:?}",
+            function.segment, function.bus, function.device, function.function, error
+        );
+        return Err(error);
+    }
     if driver_class(&function) == Some(DriverClass::LpssI2c)
         && let Err(error) = prepare_lpss(&device, &function)
     {
@@ -2926,6 +3008,12 @@ fn halt_assigned(class: DriverClass, device: &Device, function: &Function, acces
                 super::smp_poll();
                 core::hint::spin_loop();
             }, true).is_ok(),
+        DriverClass::Sdhci => function.bars[super::pci_sdhci::BAR]
+            .is_some_and(|bar| device.bar_matches(super::pci_sdhci::BAR, bar))
+            && reset_sdhci(function, access, &mut || {
+                super::smp_poll();
+                core::hint::spin_loop();
+            }).is_ok(),
         DriverClass::LpssI2c => function.bars[super::pci_lpss::BAR]
             .is_some_and(|bar| device.bar_matches(super::pci_lpss::BAR, bar))
             && stop_lpss(false, function, access, &mut || {
@@ -3097,6 +3185,7 @@ fn reset_device_dma(
                 DriverClass::VirtioBlock => reset_virtio(None, function, alias).map_err(|_| ()),
                 DriverClass::Ahci => reset_ahci(function, alias, &mut || crate::sched::sleep_ms(1)).map_err(|_| ()),
                 DriverClass::Nvme => disable_nvme(function, alias, &mut || crate::sched::sleep_ms(1), false).map_err(|_| ()),
+                DriverClass::Sdhci => reset_sdhci(function, alias, &mut || crate::sched::sleep_ms(1)).map_err(|_| ()),
                 DriverClass::LpssI2c => stop_lpss(false, function, alias, &mut || crate::sched::sleep_ms(1)).map_err(|_| ()),
             }
         },
@@ -4395,6 +4484,7 @@ pub fn test_scan() -> bool {
     super::pci_xhci::test()
         && super::pci_ahci::test()
         && super::pci_nvme::test()
+        && super::pci_sdhci::test()
         && super::pci_lpss::test()
         && test_xhci_register_bounds()
         && test_subpage_bar()
@@ -4447,10 +4537,22 @@ pub fn first_virtio_block() -> Option<(u16, u8, u8, u8)> {
         .map(|f| (f.segment, f.bus, f.device, f.function))
 }
 
-/// AHCI controllers (`nvme` false) or NVMe controllers, in enumeration
-/// order (at most `N`).
-pub fn disk_controllers<const N: usize>(nvme: bool) -> ([(u16, u8, u8, u8); N], usize) {
-    let class = if nvme { DriverClass::Nvme } else { DriverClass::Ahci };
+/// The kinds of controller that a real disk can sit behind.
+#[derive(Clone, Copy)]
+pub enum DiskBus {
+    Ahci,
+    Nvme,
+    /// A memory card.
+    Sd,
+}
+
+/// The controllers for one kind of disk, in enumeration order (at most `N`).
+pub fn disk_controllers<const N: usize>(bus: DiskBus) -> ([(u16, u8, u8, u8); N], usize) {
+    let class = match bus {
+        DiskBus::Ahci => DriverClass::Ahci,
+        DiskBus::Nvme => DriverClass::Nvme,
+        DiskBus::Sd => DriverClass::Sdhci,
+    };
     let mut found = [(0, 0, 0, 0); N];
     let mut count = 0;
     for f in FUNCTIONS.lock().iter().filter(|f| driver_class(f) == Some(class)).take(N) {
@@ -4649,6 +4751,13 @@ pub fn test_nvme_driver() -> bool {
     test_block_driver(DriverClass::Nvme, "nvme-driver", "nvme_driver")
 }
 
+/// The same for the driver of memory cards on the first SD host controller (without interrupts:
+/// QEMU's has only the old kind).
+#[cfg(feature = "selftest")]
+pub fn test_sdhci_driver() -> bool {
+    test_block_driver(DriverClass::Sdhci, "sdhci-driver", "sdhci_driver")
+}
+
 #[cfg(feature = "selftest")]
 fn test_block_driver(class: DriverClass, name: &str, label: &str) -> bool {
     use crate::process::ExitStatus;
@@ -4692,15 +4801,19 @@ fn test_block_driver(class: DriverClass, name: &str, label: &str) -> bool {
         // AHCI: the HBA reset at retirement stopped every port. NVMe: the
         // controller is disabled.
         let halted = match class {
-            DriverClass::Ahci | DriverClass::Nvme => {
+            DriverClass::Ahci | DriverClass::Nvme | DriverClass::Sdhci => {
                 let mut idle = false;
-                let slot = if class == DriverClass::Ahci { super::pci_ahci::ABAR } else { super::pci_nvme::BAR };
+                let slot = match class {
+                    DriverClass::Ahci => super::pci_ahci::ABAR,
+                    DriverClass::Sdhci => super::pci_sdhci::BAR,
+                    _ => super::pci_nvme::BAR,
+                };
                 let _ = bar_registers(&function, slot, AliasAccess::Immediate,
                     XhciWrite::ReadBack, |size, access| {
-                        idle = if class == DriverClass::Ahci {
-                            super::pci_ahci::test_idle(size, access)
-                        } else {
-                            super::pci_nvme::test_idle(access)
+                        idle = match class {
+                            DriverClass::Ahci => super::pci_ahci::test_idle(size, access),
+                            DriverClass::Sdhci => super::pci_sdhci::test_idle(access),
+                            _ => super::pci_nvme::test_idle(access),
                         };
                         Ok::<(), ()>(())
                     });

@@ -118,6 +118,8 @@ const CASE_AHCI_DRIVER: u8 = 234;
 #[cfg(feature = "selftest")]
 const CASE_NVME_DRIVER: u8 = 224;
 #[cfg(feature = "selftest")]
+const CASE_SDHCI_DRIVER: u8 = 220;
+#[cfg(feature = "selftest")]
 const CASE_SESSION_LAUNCHER: u8 = 233;
 
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
@@ -184,6 +186,8 @@ pub fn set(value: &str) {
         "ahci_driver" => CASE_AHCI_DRIVER,
         #[cfg(feature = "selftest")]
         "nvme_driver" => CASE_NVME_DRIVER,
+        #[cfg(feature = "selftest")]
+        "sdhci_driver" => CASE_SDHCI_DRIVER,
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
         "high_memory" => CASE_HIGH_MEMORY,
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
@@ -440,6 +444,12 @@ pub fn run() -> ! {
     if case == CASE_NVME_DRIVER {
         let ok = arch::pci::test_nvme_driver();
         line(format_args!("nvme_driver {}", if ok { "pass" } else { "fail" }));
+        exit(ok);
+    }
+    #[cfg(feature = "selftest")]
+    if case == CASE_SDHCI_DRIVER {
+        let ok = arch::pci::test_sdhci_driver();
+        line(format_args!("sdhci_driver {}", if ok { "pass" } else { "fail" }));
         exit(ok);
     }
     #[cfg(feature = "selftest")]
