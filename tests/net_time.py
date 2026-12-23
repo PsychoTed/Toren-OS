@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""The network sets Toren's clock (ADR-0054).
+
+    net_time.py <QEMU monitor socket> <serial log> <our socket> <QEMU's socket>
+
+This program is the network behind the adapter: QEMU's `-netdev dgram` sends every frame here. It hands out an address and
+itself as time server (DHCP option 42), and its clock is years ahead of the machine's. A stranger's answer comes first each
+time. Then the shell's `time` must show our time. Exit status 0 if all is well; QEMU is stopped at the end in either case.
+"""
+import calendar
+import re
+import socket
+import struct
+import sys
+import threading
+import time
+from pathlib import Path
+
+OURS, THEIRS = bytes([10, 0, 2, 2]), bytes([10, 0, 2, 15])
+OUR_MAC = bytes.fromhex("020000000002")
+PROMPT = b"toren:/>"
+START = calendar.timegm((2031, 5, 6, 7, 8, 9))
+TO_1970 = 2_208_988_800
+
+
+def checksum(data):
+    total = sum(struct.unpack(f"!{len(data) // 2}H", data))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return ~total & 0xFFFF
+
+
+def udp(to_mac, to, ports, payload):
+    """A frame from us. The UDP checksum is left out, which IPv4 allows."""
+    datagram = struct.pack("!4H", *ports, 8 + len(payload), 0) + payload
+    head = struct.pack("!BBHHHBBH", 0x45, 0, 20 + len(datagram), 0, 0, 64, 17, 0) + OURS + to
+    head = head[:10] + struct.pack("!H", checksum(head)) + head[12:]
+    return to_mac + OUR_MAC + b"\x08\x00" + head + datagram
+
+
+def ntp(question, seconds):
+    whole, part = int(seconds), int(seconds % 1 * 2**32)
+    stamp = struct.pack("!2I", whole + TO_1970, part)
+    return bytes([0x24, 2, 6, 0xEC]) + bytes(12) + stamp + question[40:48] + stamp + stamp
+
+
+class Network:
+    def __init__(self, ours, qemus):
+        Path(ours).unlink(missing_ok=True)
+        self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.socket.bind(ours)
+        self.qemus = qemus
+        self.began = time.monotonic()
+        self.questions = 0
+
+    def now(self):
+        return START + time.monotonic() - self.began
+
+    def run(self):
+        while True:
+            frame = self.socket.recv(2048)
+            for answer in self.answers(frame):
+                try:
+                    self.socket.sendto(answer, self.qemus)
+                except OSError:
+                    pass  # QEMU is gone
+
+    def answers(self, frame):
+        mac, kind = frame[6:12], frame[12:14]
+        if kind == b"\x08\x06" and frame[20:22] == b"\x00\x01" and frame[38:42] == OURS:
+            yield mac + OUR_MAC + kind + frame[14:20] + b"\x00\x02" + OUR_MAC + OURS + frame[22:32]
+        if kind != b"\x08\x00" or frame[23] != 17:
+            return
+        port, to_port = struct.unpack("!2H", frame[34:38])
+        data = frame[42:]
+        if to_port == 67:
+            # The type of the message is the first option of smoltcp's.
+            reply = b"\x05" if b"\x35\x01\x03" in data[240:] else b"\x02"
+            options = b"\x35\x01" + reply + b"\x36\x04" + OURS + b"\x33\x04\x00\x00\x0e\x10"
+            options += b"\x01\x04\xff\xff\xff\x00" + b"\x03\x04" + OURS + b"\x2a\x04" + OURS + b"\xff"
+            head = b"\x02" + data[1:4] + data[4:8] + bytes(8) + THEIRS + OURS + bytes(4) + data[28:236]
+            yield udp(mac, THEIRS, (67, 68), head + data[236:240] + options)
+        elif to_port == 123 and frame[30:34] == OURS:
+            self.questions += 1
+            # One from a stranger, who does not know the question, and then ours.
+            yield udp(mac, frame[26:30], (123, port), ntp(bytes(48), self.now() - 1e8))
+            yield udp(mac, frame[26:30], (123, port), ntp(data, self.now()))
+
+
+def main():
+    monitor, log, ours, qemus = sys.argv[1], Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+    network = Network(ours, qemus)
+    threading.Thread(target=network.run, daemon=True).start()
+
+    def text():
+        data = log.read_bytes() if log.exists() else b""
+        return re.sub(rb"\x1b\[[0-9;]*m", b"", data).replace(b"\r", b"")
+
+    def wait_for(what, start, seconds):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            found = re.search(what, text()[start:])
+            if found:
+                return found
+            time.sleep(0.05)
+        raise TimeoutError(f"no {what} after {seconds} s; the output so far:\n{text()[start:].decode(errors='replace')}")
+
+    def is_ours(stamp):
+        shown = calendar.timegm(time.strptime(stamp.decode(), "%Y-%m-%d %H:%M:%S"))
+        # The shell's own time to answer, on a busy test machine.
+        if not network.now() - 20 < shown <= network.now() + 1:
+            raise ValueError(f"the clock shows {stamp}, and ours {time.gmtime(network.now())}")
+
+    connection = None
+    try:
+        wait_for(PROMPT, 0, 120)
+        connection = socket.socket(socket.AF_UNIX)
+        connection.settimeout(3)
+        connection.connect(monitor)
+        line = wait_for(rb"\nClock: set from the network to ([0-9: -]{19}) UTC, it was (?:not set|[0-9]+ s behind)\n", 0, 60)
+        is_ours(line[1])
+        start = len(text())
+        for key in ("t", "i", "m", "e", "ret"):
+            connection.sendall(f"sendkey {key} 40\n".encode())
+            time.sleep(0.12)
+        line = wait_for(rb"\n([0-9: -]{19}) UTC \(from the network\)\n", start, 30)
+        is_ours(line[1])
+        if network.questions != 1:
+            raise ValueError(f"{network.questions} questions instead of one")
+        print("the clock is set from the network, with one question")
+    finally:
+        if connection:
+            connection.sendall(b"quit\n")
+            time.sleep(0.2)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

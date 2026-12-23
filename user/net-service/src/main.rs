@@ -21,6 +21,8 @@ mod heap;
 #[allow(dead_code)] // shared with the drivers
 mod net_link;
 #[cfg(any(test, target_os = "none"))]
+mod ntp;
+#[cfg(any(test, target_os = "none"))]
 #[path = "../../net-protocol.rs"]
 #[allow(dead_code)] // shared with the clients
 mod protocol;

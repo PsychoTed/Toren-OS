@@ -3,13 +3,15 @@
 //!
 //! The kernel starts it with:
 //! * `net`: RECEIVE, the programs with the network capability (`../../net-protocol.rs`);
-//! * `net-link`: RECEIVE, the network drivers (`../../net-link.rs`).
+//! * `net-link`: RECEIVE, the network drivers (`../../net-link.rs`);
+//! * `clock`: SEND, the wall clock. Without it (`time=off`) no time server is asked.
 //!
 //! It has no files, no device and no display. One thread sleeps on one notification.
 
 use crate::net_link::{self as nl, Ring};
+use crate::ntp::Clock;
 use crate::protocol as np;
-use crate::stack::{Link, Outcome, RANDOM, REQUESTS, Stack};
+use crate::stack::{CLOCK, Link, Outcome, RANDOM, REQUESTS, Stack};
 use alloc::boxed::Box;
 use core::fmt::Write;
 use libtoren::startup::Startup;
@@ -42,7 +44,11 @@ pub fn run(start: Startup<'_>) -> u32 {
         let _ = debug_write("net-service: FAIL no memory\n");
         return 1;
     }
-    match serve(Endpoint(clients), Endpoint(drivers)) {
+    match serve(
+        Endpoint(clients),
+        Endpoint(drivers),
+        start.capability("clock"),
+    ) {
         Ok(()) => 0,
         Err(error) => {
             report(format_args!("net-service: FAIL {error:?}\n"));
@@ -123,13 +129,14 @@ fn unmap() {
     }
 }
 
-fn serve(clients: Endpoint, drivers: Endpoint) -> Result<(), Error> {
+fn serve(clients: Endpoint, drivers: Endpoint, wall: Option<Handle>) -> Result<(), Error> {
     let bell = Notification::create()?;
     let wake = Notification(bell.handle());
     clients.bind(Some((wake, CLIENTS)))?;
     drivers.bind(Some((wake, DRIVERS)))?;
     let mut link: Option<Attached> = None;
     let mut waiting: [Option<ReplyToken>; REQUESTS] = [const { None }; REQUESTS];
+    let mut clock = Clock::default();
     let mut said = np::Status::default();
     loop {
         let mut again = false;
@@ -141,9 +148,20 @@ fn serve(clients: Endpoint, drivers: Endpoint) -> Result<(), Error> {
             }
             let now = clock_get()?;
             while let Some((slot, result)) = attached.stack.finished(now) {
-                if let Some(token) = waiting[slot].take() {
+                if slot == CLOCK {
+                    let set = clock.finished(&mut attached.stack, result, now, &mut random);
+                    if let (Some(set), Some(wall)) = (set, wall) {
+                        // The kernel writes the line in the log, and refuses a time that is
+                        // too old. There is nothing else to do then than to ask again later.
+                        let _ = libtoren::wall_clock_set(wall, set.unix_ns, set.at);
+                    }
+                    again = true;
+                } else if let Some(token) = waiting[slot].take() {
                     finish(token, result);
                 }
+            }
+            if wall.is_some() {
+                clock.poll(&mut attached.stack, now, &mut random);
             }
             if attached.port.broken {
                 let _ = debug_write("net-service: the network driver broke the protocol\n");
@@ -162,7 +180,10 @@ fn serve(clients: Endpoint, drivers: Endpoint) -> Result<(), Error> {
             Deadline::Now
         } else {
             let now = clock_get()?;
-            let next = link.as_mut().and_then(|l| l.stack.next_poll(now));
+            let next = link.as_mut().and_then(|l| {
+                let timers = [l.stack.next_poll(now), clock.next_poll()];
+                timers.into_iter().flatten().min()
+            });
             next.map_or(Deadline::Never, |at| Deadline::At(at.max(now + TICK_NS)))
         };
         match wake.wait(deadline) {
@@ -170,6 +191,10 @@ fn serve(clients: Endpoint, drivers: Endpoint) -> Result<(), Error> {
             Err(error) => return Err(error),
         }
     }
+}
+
+fn random(bytes: &mut [u8; 16]) -> bool {
+    libtoren::random_fill(bytes).is_ok()
 }
 
 fn status(link: &Option<Attached>) -> np::Status {
@@ -296,6 +321,8 @@ fn finish(token: ReplyToken, result: Result<Outcome, u32>) {
             answer(CLIENT, token, list[..count].as_flattened(), &[]);
         }
         Ok(Outcome::Echo(ns)) => answer(CLIENT, token, &ns.to_le_bytes(), &[]),
+        // Ours, and never a client's.
+        Ok(Outcome::Time(_)) => fail(CLIENT, token, np::ERR_MALFORMED),
         Err(code) => fail(CLIENT, token, code),
     }
 }

@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use crate::net_link::{FRAME_MAX, HEADER};
+use crate::ntp::{self, Answer};
 use crate::protocol::{
     CONFIGURING, DNS_SERVERS, ERR_ADDRESS, ERR_BUSY, ERR_MALFORMED, ERR_NOT_FOUND, ERR_OFFLINE,
     ERR_TIMEOUT, NAME_MAX, NO_CARRIER, ONLINE, PING_MAX_MS, Status,
@@ -11,18 +12,20 @@ use crate::protocol::{
 use alloc::{boxed::Box, vec};
 use smoltcp::iface::{Config, Interface, PollIngressSingleResult, SocketHandle, SocketSet};
 use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium};
-use smoltcp::socket::{dhcpv4, dns, icmp};
+use smoltcp::socket::{dhcpv4, dns, icmp, udp};
 use smoltcp::time::Instant;
 use smoltcp::wire::{
-    ArpOperation, ArpPacket, ArpRepr, DnsQueryType, EthernetAddress, EthernetFrame,
-    EthernetProtocol, HardwareAddress, Icmpv4Packet, Icmpv4Repr, IpAddress, IpCidr, Ipv4Address,
-    Ipv4Cidr,
+    ArpOperation, ArpPacket, ArpRepr, DhcpMessageType, DhcpPacket, DnsQueryType, EthernetAddress,
+    EthernetFrame, EthernetProtocol, HardwareAddress, Icmpv4Packet, Icmpv4Repr, IpAddress, IpCidr,
+    IpEndpoint, IpProtocol, Ipv4Address, Ipv4Cidr, Ipv4Packet, UdpPacket,
 };
 
 /// Addresses in one answer to a name lookup (the `dns-max-result-count` feature).
 pub const ADDRESSES: usize = 4;
 /// Requests that wait for the network at the same time.
 pub const REQUESTS: usize = 8;
+/// The slot of our own requests, for the clock (`crate::ntp`).
+pub const CLOCK: usize = REQUESTS;
 /// Random bytes in every echo request, so that only an answer to it counts.
 const PING_DATA: usize = 32;
 const ECHO_BYTES: usize = 8 + PING_DATA;
@@ -32,6 +35,9 @@ pub const RANDOM: usize = 8 + PING_DATA;
 const ARP_BYTES: usize = 28;
 const ASK_EVERY_NS: u64 = 1_000_000_000;
 const RESOLVE_TIMEOUT_NS: u64 = 10_000_000_000;
+const TIME_TIMEOUT_NS: u64 = 4_000_000_000;
+/// The DHCP option with the time servers (RFC 2132 section 8.3).
+const OPT_NTP: u8 = 42;
 /// Frames handled before the caller looks at its other work again.
 const BURST: usize = 64;
 
@@ -48,6 +54,9 @@ struct Port<'p, L> {
     rx: &'p mut [u8; FRAME_MAX],
     tx: &'p mut [u8; FRAME_MAX],
     mtu: usize,
+    /// The time servers in the last DHCP acknowledgement: smoltcp keeps no options it does not
+    /// know, unless it gets a buffer that is never freed.
+    time_servers: &'p mut [[u8; 4]; ntp::SERVERS],
 }
 
 struct Received<'t>(&'t [u8]);
@@ -88,6 +97,9 @@ impl<L: Link> Device for Port<'_, L> {
             return None;
         }
         let len = self.link.receive(self.rx)?;
+        if let Some(servers) = self.rx.get(..len).and_then(time_servers) {
+            *self.time_servers = servers;
+        }
         Some((
             Received(self.rx.get(..len)?),
             Sender {
@@ -112,8 +124,50 @@ impl<L: Link> Device for Port<'_, L> {
     }
 }
 
+/// The time servers in a DHCP acknowledgement, `None` for every other frame. It is not known yet
+/// whether it answers our question; smoltcp checks that before the address is used.
+fn time_servers(frame: &[u8]) -> Option<[[u8; 4]; ntp::SERVERS]> {
+    let frame = EthernetFrame::new_checked(frame).ok()?;
+    if frame.ethertype() != EthernetProtocol::Ipv4 {
+        return None;
+    }
+    let packet = Ipv4Packet::new_checked(frame.payload()).ok()?;
+    if packet.next_header() != IpProtocol::Udp {
+        return None;
+    }
+    let datagram = UdpPacket::new_checked(packet.payload()).ok()?;
+    if (datagram.src_port(), datagram.dst_port()) != (67, 68) {
+        return None;
+    }
+    let message = DhcpPacket::new_checked(datagram.payload()).ok()?;
+    let mut servers = [[0; 4]; ntp::SERVERS];
+    let mut acknowledged = false;
+    for option in message.options() {
+        match (option.kind, option.data) {
+            (53, &[kind]) => acknowledged = DhcpMessageType::from(kind) == DhcpMessageType::Ack,
+            (OPT_NTP, list) => {
+                let usable = list.as_chunks::<4>().0.iter();
+                let usable = usable.filter(|&&server| is_host(server.into()));
+                for (to, from) in servers.iter_mut().zip(usable) {
+                    *to = *from;
+                }
+            }
+            _ => {}
+        }
+    }
+    acknowledged.then_some(servers)
+}
+
 enum Work {
     Resolve(dns::QueryHandle),
+    /// A question to a time server. Its socket and the hardware address are as for `Ping`.
+    Time {
+        socket: SocketHandle,
+        address: Ipv4Address,
+        nonce: [u8; 8],
+        sent: u64,
+        ask_at: u64,
+    },
     /// A socket of its own: a request that waits for a silent neighbour's hardware address holds
     /// up its socket, and must not hold up the other pings.
     Ping {
@@ -137,6 +191,7 @@ pub enum Outcome {
     Addresses([[u8; 4]; ADDRESSES], usize),
     /// Nanoseconds.
     Echo(u64),
+    Time(Answer),
 }
 
 pub struct Stack {
@@ -150,7 +205,10 @@ pub struct Stack {
     mac: [u8; 6],
     carrier: bool,
     config: Option<Status>,
-    requests: [Option<Request>; REQUESTS],
+    /// From DHCP, 0.0.0.0 for none: the last seen, and those that came with `config`.
+    heard_time_servers: [[u8; 4]; ntp::SERVERS],
+    time_servers: [[u8; 4]; ntp::SERVERS],
+    requests: [Option<Request>; REQUESTS + 1],
     sequence: u16,
     ping_data: [u8; PING_DATA],
 }
@@ -196,11 +254,15 @@ impl Stack {
                 rx: &mut rx,
                 tx: &mut tx,
                 mtu,
+                time_servers: &mut Default::default(),
             },
             instant(now),
         );
         let mut sockets = SocketSet::new(vec![]);
-        let dhcp = sockets.add(dhcpv4::Socket::new());
+        let mut dhcp = dhcpv4::Socket::new();
+        // Subnet mask, router, name servers and time servers.
+        dhcp.set_parameter_request_list(&[1, 3, 6, OPT_NTP]);
+        let dhcp = sockets.add(dhcp);
         let dns = sockets.add(dns::Socket::new(&[], vec![]));
         Self {
             interface,
@@ -213,7 +275,9 @@ impl Stack {
             mac,
             carrier: false,
             config: None,
-            requests: [const { None }; REQUESTS],
+            heard_time_servers: Default::default(),
+            time_servers: Default::default(),
+            requests: [const { None }; REQUESTS + 1],
             sequence: 0,
             ping_data,
         }
@@ -229,6 +293,16 @@ impl Stack {
             mac: self.mac,
             ..Status::default()
         })
+    }
+
+    pub fn online(&self) -> bool {
+        self.config.is_some()
+    }
+
+    /// The time servers that this network names.
+    pub fn time_servers(&self) -> &[[u8; 4]] {
+        let count = self.time_servers.iter().take_while(|&&s| s != [0; 4]);
+        &self.time_servers[..count.count()]
     }
 
     /// The device's connection came or went. A new connection may be another network, so the
@@ -252,6 +326,7 @@ impl Stack {
             rx: &mut self.rx,
             tx: &mut self.tx,
             mtu: self.mtu,
+            time_servers: &mut self.heard_time_servers,
         };
         let mut left = BURST;
         while left > 0 {
@@ -275,6 +350,7 @@ impl Stack {
                 Some((config.address, config.router, config.dns_servers))
             }
         };
+        self.time_servers = self.heard_time_servers;
         self.configure(config.map(|(address, router, servers)| {
             let mut dns = [Ipv4Address::UNSPECIFIED; DNS_SERVERS];
             let usable = servers.iter().copied().filter(|&server| is_host(server));
@@ -286,7 +362,7 @@ impl Stack {
         true
     }
 
-    /// Asks for the hardware address behind every waiting ping, once a second. smoltcp asks too,
+    /// Asks for the hardware address behind every waiting ping and question to a time server, once a second. smoltcp asks too,
     /// but for one address a second in all, and always for the oldest socket's first: one silent
     /// neighbour would keep all later pings from finding theirs. It learns from the answers to
     /// these requests just as well.
@@ -295,9 +371,12 @@ impl Stack {
         let own = Ipv4Address::from(config.address);
         let network = Ipv4Cidr::new(own, config.prefix);
         for request in self.requests.iter_mut().flatten() {
-            let Work::Ping {
+            let (Work::Ping {
                 address, ask_at, ..
-            } = &mut request.work
+            }
+            | Work::Time {
+                address, ask_at, ..
+            }) = &mut request.work
             else {
                 continue;
             };
@@ -374,7 +453,7 @@ impl Stack {
         if self.config.is_none() {
             return Err(ERR_OFFLINE);
         }
-        self.requests
+        self.requests[..REQUESTS]
             .iter()
             .position(Option::is_none)
             .ok_or(ERR_BUSY)
@@ -388,6 +467,16 @@ impl Stack {
         }
         let name = core::str::from_utf8(name).map_err(|_| ERR_MALFORMED)?;
         let slot = self.free_slot()?;
+        self.query(slot, name, now)
+    }
+
+    /// Looks up the name of a time server, in the slot [`CLOCK`], which must be free.
+    pub fn resolve_time_server(&mut self, name: &[u8], now: u64) -> Result<usize, u32> {
+        let name = core::str::from_utf8(name).map_err(|_| ERR_MALFORMED)?;
+        self.query(CLOCK, name, now)
+    }
+
+    fn query(&mut self, slot: usize, name: &str, now: u64) -> Result<usize, u32> {
         if self
             .config
             .is_none_or(|config| config.dns == [[0; 4]; DNS_SERVERS])
@@ -456,13 +545,50 @@ impl Stack {
         Ok(slot)
     }
 
+    /// Asks a time server, in the slot [`CLOCK`], which must be free. `random` is the port and the
+    /// nonce of the question: a stranger would have to guess both to answer it.
+    pub fn ask_time(&mut self, server: [u8; 4], random: [u8; 16], now: u64) -> Result<usize, u32> {
+        let address = Ipv4Address::from(server);
+        if self.config.is_none() {
+            return Err(ERR_OFFLINE);
+        }
+        if !is_host(address) {
+            return Err(ERR_ADDRESS);
+        }
+        let [p0, p1, nonce @ .., _, _, _, _, _, _] = random;
+        // The dynamic ports, 49152 and up.
+        let port = 0xc000 | u16::from_le_bytes([p0, p1]);
+        let queue =
+            || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 2], vec![0; 2 * 128]);
+        let mut socket = udp::Socket::new(queue(), queue());
+        // Neither fails: the socket is new and empty, the port and address are valid.
+        socket.bind(port).map_err(|_| ERR_ADDRESS)?;
+        socket
+            .send_slice(
+                &ntp::question(nonce),
+                IpEndpoint::new(IpAddress::Ipv4(address), ntp::PORT),
+            )
+            .map_err(|_| ERR_ADDRESS)?;
+        self.requests[CLOCK] = Some(Request {
+            work: Work::Time {
+                socket: self.sockets.add(socket),
+                address,
+                nonce,
+                sent: now,
+                ask_at: now,
+            },
+            deadline: now.saturating_add(TIME_TIMEOUT_NS),
+        });
+        Ok(CLOCK)
+    }
+
     /// The next request that is done, with its slot. Call it after every [`Stack::poll`] until
     /// `None`.
     pub fn finished(&mut self, now: u64) -> Option<(usize, Result<Outcome, u32>)> {
-        for slot in 0..REQUESTS {
+        for slot in 0..self.requests.len() {
             if let Some(result) = self.check(slot, now) {
                 if let Some(Request {
-                    work: Work::Ping { socket, .. },
+                    work: Work::Ping { socket, .. } | Work::Time { socket, .. },
                     ..
                 }) = self.requests[slot].take()
                 {
@@ -509,6 +635,25 @@ impl Stack {
                     }),
                 }
             }
+            Work::Time {
+                socket,
+                address,
+                nonce,
+                sent,
+                ..
+            } => {
+                let from = IpEndpoint::new(IpAddress::Ipv4(address), ntp::PORT);
+                let socket = self.sockets.get_mut::<udp::Socket>(socket);
+                while let Ok((bytes, meta)) = socket.recv() {
+                    let answer = ntp::answer(bytes, nonce, now.saturating_sub(sent));
+                    if let Some(answer) = answer
+                        && meta.endpoint == from
+                    {
+                        return Some(Ok(Outcome::Time(answer)));
+                    }
+                }
+                over.map(Err)
+            }
             Work::Ping {
                 socket,
                 address,
@@ -545,7 +690,7 @@ impl Stack {
             .poll_at(instant(now), &self.sockets)
             .map(|at| (at.total_micros().max(0) as u64).saturating_mul(1000));
         let requests = self.requests.iter().flatten().map(|r| match r.work {
-            Work::Ping { ask_at, .. } => r.deadline.min(ask_at),
+            Work::Ping { ask_at, .. } | Work::Time { ask_at, .. } => r.deadline.min(ask_at),
             Work::Resolve(_) => r.deadline,
         });
         requests.chain(timer).min()

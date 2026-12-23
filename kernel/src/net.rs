@@ -29,6 +29,10 @@ const SERVER: &str = "net-service";
 const CAP: &str = "net";
 /// The network drivers' endpoint.
 const LINK_CAP: &str = "net-link";
+/// The right to set the wall clock (ADR-0054).
+const CLOCK_CAP: &str = "clock";
+/// Whether the clock is set from the network; `time=off` turns it off ([`keep_own_time`]).
+static NETWORK_TIME: AtomicBool = AtomicBool::new(true);
 const MAX_RESTARTS: u32 = 3;
 /// A driver sends its shared memory and its notification along.
 const DRIVER_RIGHTS: u32 = rights::SEND | rights::GRANT;
@@ -67,6 +71,11 @@ static SERVICE: Mutex<Option<Service>> = Mutex::new(None);
 /// The one attempt to start the service has begun (it spawns, so not under
 /// `SERVICE`).
 static TRIED: AtomicBool = AtomicBool::new(false);
+
+/// The boot setting `time=off`: the clock is not set from the network.
+pub fn keep_own_time() {
+    NETWORK_TIME.store(false, Ordering::Relaxed);
+}
 
 /// Start the service, once per boot. Without the module nothing happens, and
 /// no program gets the network capability.
@@ -108,8 +117,12 @@ fn launch(module: &'static Module, endpoints: &Endpoints) -> Result<Arc<Process>
         under: None,
         flags: 0,
     };
-    let grants = [receive(CAP, &endpoints.clients), receive(LINK_CAP, &endpoints.drivers)];
-    crate::programs::start_module(module, "", &grants)
+    // The right to set the clock, unless the machine is told to keep its own (`time=off`):
+    // without it the service asks no time server at all.
+    let clock = Grant { name: CLOCK_CAP, object: Object::Clock, rights: rights::SEND, under: None, flags: 0 };
+    let grants = [receive(CAP, &endpoints.clients), receive(LINK_CAP, &endpoints.drivers), clock];
+    let count = if NETWORK_TIME.load(Ordering::Relaxed) { grants.len() } else { grants.len() - 1 };
+    crate::programs::start_module(module, "", &grants[..count])
 }
 
 fn watch(module: &'static Module, endpoints: &Endpoints, mut server: Arc<Process>) {

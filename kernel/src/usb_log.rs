@@ -49,7 +49,7 @@ static SAVING: Mutex<bool> = Mutex::new(false);
 
 /// `<machine>-<YYYYMMDD>-<HHMMSS>.txt`, by the machine's own clock.
 pub fn file_name(machine: &str) -> String {
-    let when = crate::arch::rtc().map_or(String::from("nodate"), |t| {
+    let when = crate::time::date().map_or(String::from("nodate"), |(t, _)| {
         alloc::format!("{:04}{:02}{:02}-{:02}{:02}{:02}", t.year, t.month, t.day, t.hour, t.minute, t.second)
     });
     alloc::format!("{machine}-{when}.txt")
