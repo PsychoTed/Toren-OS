@@ -121,7 +121,7 @@ impl Process {
             Source::CounterChanged(counter, _) => self.has(Hold::Counter(counter)),
             Source::Unlocked(_, lock) => self.has_file_of(lock.owner),
             Source::ListenerChanged(..) | Source::Child(_) => Ok(()),
-            Source::ConsoleInput | Source::Time(_) => Err(BadRequest),
+            Source::ConsoleInput | Source::NetChanged(..) | Source::Time(_) => Err(BadRequest),
         }
     }
 }
