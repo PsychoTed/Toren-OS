@@ -21,7 +21,8 @@ use crate::programs::{Grant, StartError, Target};
 use crate::sync::Mutex;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 const SERVER: &str = "net-service";
 /// The clients' endpoint, by its name in the startup blocks.
@@ -31,9 +32,15 @@ const LINK_CAP: &str = "net-link";
 const MAX_RESTARTS: u32 = 3;
 /// A driver sends its shared memory and its notification along.
 const DRIVER_RIGHTS: u32 = rights::SEND | rights::GRANT;
-/// The badge of the next driver: the service keeps one's link apart from
-/// another's.
-static NEXT_DRIVER: AtomicU64 = AtomicU64::new(1);
+
+/// Who offers the network a link.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Driver {
+    /// Of the USB controller at this PCI address.
+    Usb((u16, u8, u8, u8)),
+    #[cfg(feature = "hypervisor")]
+    VmHost,
+}
 
 #[derive(Clone)]
 struct Endpoints {
@@ -49,6 +56,9 @@ struct Service {
     drivers: TryArc<Endpoint>,
     /// `SEND | GRANT | RECEIVE` in `holder`: what badged senders are made from.
     drivers_root: u32,
+    /// The senders made so far. A driver that is started again gets the same one, with the same
+    /// badge: that is how the service knows that its link replaces the old one.
+    senders: Vec<(Driver, u32)>,
 }
 
 static SERVICE: Mutex<Option<Service>> = Mutex::new(None);
@@ -85,7 +95,7 @@ fn create(module: &'static Module) -> Result<Service, StartError> {
     crate::sched::spawn("net-restart", move || watch(module, &endpoints, server))
         .map_err(|error| StartError::Spawn(crate::process::SpawnError::Thread(error)))?;
     // Lives as long as the kernel, like the settings service's.
-    Ok(Service { clients, holder: Box::leak(Box::new(holder)), send, drivers, drivers_root })
+    Ok(Service { clients, holder: Box::leak(Box::new(holder)), send, drivers, drivers_root, senders: Vec::new() })
 }
 
 fn launch(module: &'static Module, endpoints: &Endpoints) -> Result<Arc<Process>, StartError> {
@@ -137,15 +147,23 @@ pub fn client_grant() -> Option<Grant<'static>> {
 /// For a driver of a device that can be a network adapter: it may offer a
 /// link. Starts the service if nobody has; `None` when there is none, as on
 /// the install boot.
-pub fn driver_grant() -> Option<Grant<'static>> {
+pub fn driver_grant(driver: Driver) -> Option<Grant<'static>> {
     if crate::fs::install_boot() {
         return None;
     }
     start();
-    let guard = SERVICE.lock();
-    let service = guard.as_ref()?;
-    let badge = NEXT_DRIVER.fetch_add(1, Ordering::Relaxed);
-    let send = service.holder.mint_badge(service.drivers_root, DRIVER_RIGHTS, 0, badge).ok()?;
+    let mut guard = SERVICE.lock();
+    let service = guard.as_mut()?;
+    let send = match service.senders.iter().find(|(known, _)| *known == driver) {
+        Some(&(_, send)) => send,
+        None => {
+            // From 1: a badge is not 0.
+            let badge = service.senders.len() as u64 + 1;
+            let send = service.holder.mint_badge(service.drivers_root, DRIVER_RIGHTS, 0, badge).ok()?;
+            service.senders.push((driver, send));
+            send
+        }
+    };
     Some(Grant {
         name: LINK_CAP,
         object: Object::Endpoint(service.drivers.clone()),

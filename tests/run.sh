@@ -47,12 +47,14 @@ BUDGET=tests/budget.txt
 if [ "$VIRTUAL_GUEST" = 1 ]; then
     OUT=build/test-virtual-guest
     KERNEL=kernel/target/hypervisor/x86_64-unknown-none/release/kernel
+    KERNEL_SELFTEST=kernel/target/hypervisor-selftest/x86_64-unknown-none/release/kernel
     ISO_ROOT=build/iso_root_hypervisor
+    ISO_ROOT_SELFTEST=build/iso_root_hypervisor_selftest
 fi
 
 if [ "$LIST" != 1 ]; then
-    [ -d "$ISO_ROOT" ] || { echo "Missing ISO staging directory: $ISO_ROOT." >&2; exit 2; }
     if [ "$VIRTUAL_GUEST" != 1 ]; then
+        [ -d "$ISO_ROOT" ] || { echo "Missing ISO staging directory: $ISO_ROOT." >&2; exit 2; }
         [ -d "$ISO_ROOT_SELFTEST" ] || { echo "Missing $ISO_ROOT_SELFTEST: run 'make iso-selftest' first." >&2; exit 2; }
         [ -n "$SELFTESTS" ] || { echo "Missing the self-test count in tests/selftests.txt." >&2; exit 2; }
         [ -f "$OVMF" ] || { echo "Missing UEFI firmware $OVMF (set OVMF=...)." >&2; exit 2; }
@@ -155,6 +157,7 @@ tfs-ram                  bios max     2 tfs             release
 user-shell               bios max     2 user_shell      release
 linux-programs           uefi max     2 linux_programs  release
 usb-net                  uefi max     2 usb_net         release
+usb-log-save             bios max     2 usb_log_save    release
 tfs-disk                 uefi max     2 tfs_disk        release
 tfs-disk-foreign         uefi max     2 tfs_disk        release
 tfs-disk-ahci            uefi max     2 tfs_disk        release
@@ -205,14 +208,14 @@ driver-vm-usb              bios $guest_cpu 1 driver_vm_usb              release
     elif [ "$VIRTUAL_GUEST_ACCEL" = tcg ]; then
         # Emulated AMD virtualization, so any machine can run it. Intel's is not emulated by QEMU.
         CASES="
-virtual-guest              bios max,+svm,+npt 1 virtual_guest              release
-virtual-guest-extended     bios max,+svm,+npt 1 virtual_guest_extended     release
-virtual-guest-restrictions bios max,+svm,+npt 1 virtual_guest_restrictions release
-virtual-machine            bios max,+svm,+npt 1 virtual_machine            release
-virtual-machine-smp        bios max,+svm,+npt 2 virtual_machine            release
+virtual-guest              bios max,+svm,+npt 1 virtual_guest              selftest
+virtual-guest-extended     bios max,+svm,+npt 1 virtual_guest_extended     selftest
+virtual-guest-restrictions bios max,+svm,+npt 1 virtual_guest_restrictions selftest
+virtual-machine            bios max,+svm,+npt 1 virtual_machine            selftest
+virtual-machine-smp        bios max,+svm,+npt 2 virtual_machine            selftest
 "
     else
-        CASES="virtual-guest bios host 1 ${TEST_GUEST_CASE:-virtual_guest} release"
+        CASES="virtual-guest bios host 1 ${TEST_GUEST_CASE:-virtual_guest} selftest"
     fi
     FILTER=${TEST_FILTER:-}
 fi
@@ -243,7 +246,7 @@ make_iso() {
         cp "$LINUX_PROGRAMS"/* "$dir/boot/user/"
     fi
     # The ordinary boot: the network service starts with the desktop's services.
-    [[ "$value" = @(usb_net|driver_vm_usb|driver_vm_wifi) ]] && cmdline="lang=en keymap=us"
+    [[ "$value" = @(usb_net|usb_log_save|driver_vm_usb|driver_vm_wifi) ]] && cmdline="lang=en keymap=us"
     printf 'timeout: 0\n\n/Toren OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    cmdline: %s\n' \
         "$cmdline" > "$dir/boot/limine/limine.conf"
     # Kernel selftests measure resource ownership without desktop services.
@@ -296,7 +299,7 @@ run_case_once() {
     [ "$kernel" = selftest ] && elf=$KERNEL_SELFTEST
     local fwflag=() accelerator=() devices=() machine=q35 memory=512M
     if [[ "$name" = boot-diag-no-i8042 || "$name" = selftest-no-i8042 || "$name" = usb-keyboard-shell ||
-        "$name" = @(usb-hub-shell|usb-hardware-log) ]]; then
+        "$name" = @(usb-hub-shell|usb-hardware-log|usb-log-save) ]]; then
         machine=q35,i8042=off
     elif [[ "$name" = high-memory ]]; then
         machine=q35,max-ram-below-4g=2G
@@ -335,6 +338,26 @@ run_case_once() {
         # QEMU's own network behind the adapter, which nothing outside sees.
         devices=(-device qemu-xhci,id=xhci -netdev user,id=net0,restrict=on
             -device usb-net,id=adapter,netdev=net0,bus=xhci.0)
+    elif [[ "$name" = usb-log-save ]]; then
+        # The sticks that tests/log_save.py plugs in, and an SATA and an NVMe disk with a TOREN-LOGS
+        # partition each, which nothing may touch. BIOS: OVMF keeps its variables (NvVars) in a file
+        # on the first FAT partition it finds.
+        local fat="$OUT/$name-fat.raw" image drive
+        rm -f "$fat"
+        truncate -s 64M "$fat" || return 1
+        mformat -i "$fat" -T 131072 -h 64 -s 32 -F -v TOREN-LOGS :: || return 1
+        devices=(-device qemu-xhci,id=xhci,p2=8,p3=8 -device usb-kbd,bus=xhci.0,port=1)
+        for image in other logs logs2 twice slow sata nvme; do
+            drive="$OUT/$name-$image.raw"
+            rm -f "$drive"
+            python3 -I tests/gpt_disk.py stick "$drive" "$fat" || return 1
+            [ "$image" = other ] && { sgdisk -c 2:PICTURES "$drive" >/dev/null || return 1; }
+            [ "$image" = twice ] && { sgdisk -c 1:TOREN-LOGS "$drive" >/dev/null || return 1; }
+            devices+=(-drive "if=none,id=$image,format=raw,file=$drive$([ "$image" = slow ] && echo ,throttling.bps-write=4000)")
+        done
+        rm -f "$fat"
+        (cd "$OUT" && sha256sum "$name"-{other,logs2,twice,sata,nvme}.raw > "$name.sha256") || return 1
+        devices+=(-device ide-hd,drive=sata,bus=ide.1 -device nvme,serial=1,drive=nvme -boot d)
     elif [[ "$name" = pci-ecam ]]; then
         devices=(-device pcie-root-port,id=pci-test-port -device qemu-xhci,bus=pci-test-port)
     elif [[ "$name" = pci-mcfg-in-ram ]]; then
@@ -653,6 +676,10 @@ run_case_once() {
         timeout "$TIMEOUT" python3 -I tests/usb_net.py "$OUT/$name.mon" "$OUT/$name.log" "$name" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
+    if [[ "$name" = usb-log-save ]]; then
+        python3 -I tests/log_save.py "$OUT/$name.mon" "$OUT/$name.log" >"$OUT/$name.input" 2>&1 &
+        input_pid=$!
+    fi
     if [[ "$name" = driver-vm-wifi ]]; then
         timeout "$TIMEOUT" python3 -I tests/driver_vm_wifi.py "$OUT/$name.mon" "$OUT/$name.log" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
@@ -677,7 +704,7 @@ run_case_once() {
         wait "$input_pid" || input_rc=$?
     fi
     # These end when their input script has judged the run and stopped QEMU.
-    [[ "$name" = @(linux-programs|usb-net|driver-vm-usb|driver-vm-wifi) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
+    [[ "$name" = @(linux-programs|usb-net|usb-log-save|driver-vm-usb|driver-vm-wifi) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
     [[ -n "$events_pid" ]] && wait "$events_pid"
     kill "$wpid" 2>/dev/null
     wait "$wpid" 2>/dev/null
@@ -1111,6 +1138,29 @@ sys.exit(0 if ok else 1)
             verdict="FAIL (the installer reached the disk outside the install boot)"
         fi
     fi
+    if [[ "$name" = usb-log-save && "$verdict" = OK ]]; then
+        # One whole file on the right stick, nothing outside its partition, and every other disk as
+        # it was. The slow stick was pulled out in the middle: its other partition is as it was too.
+        local logs="$OUT/$name-saved.raw" saved="$OUT/$name-saved.txt"
+        rm -f "$saved"
+        if ! (cd "$OUT" && sha256sum --status -c "$name.sha256"); then
+            verdict="FAIL (a disk that is not the log stick changed)"
+        elif ! python3 -I tests/gpt_disk.py outside "$OUT/$name-logs.raw" 2 ||
+            ! python3 -I tests/gpt_disk.py outside "$OUT/$name-slow.raw" 2; then
+            verdict="FAIL (the stick changed outside TOREN-LOGS)"
+        elif ! python3 -I tests/gpt_disk.py extract "$OUT/$name-logs.raw" 2 "$logs" ||
+            ! fsck.fat -n "$logs" > "$OUT/$name-fsck.log" 2>&1 ||
+            [ "$(mdir -b -i "$logs" :: | wc -l)" != 1 ] ||
+            ! mcopy -n -i "$logs" '::/*.txt' "$saved" ||
+            ! grep -aqF '== log ==' "$saved" ||
+            ! grep -aqE '^\[ *[0-9]+\.[0-9]{3}\] xhci-driver\[[0-9]+\] ' "$saved" ||
+            ! grep -aqF '== log hw ==' "$saved" ||
+            grep -aqP '\x1b|\x00|log save' "$saved"; then
+            verdict="FAIL (the saved log is not whole on the stick)"
+        elif grep -aqE '^Process [0-9]+ .* faulted' "$OUT/$name.log"; then
+            verdict="FAIL (a program crashed)"
+        fi
+    fi
     if [[ "$name" = usb-hardware-log && "$verdict" = OK ]]; then
         # `hwlog` on the boot line shows each step on the screen, and nothing that was typed.
         local step
@@ -1153,8 +1203,8 @@ sys.exit(0 if ok else 1)
     fi
     # The right kernel, and (self-test kernel) every self-test in it: a
     # self-test lost to a wrong `cfg` or a mixed-up ISO fails the case.
-    # `linux-programs`, `usb-net`, `driver-vm-usb` and `driver-vm-wifi` are ordinary boots, where the kernel prints no test lines.
-    if [[ "$verdict" = OK && "$name" != @(linux-programs|usb-net|driver-vm-usb|driver-vm-wifi) ]]; then
+    # `linux-programs`, `usb-net`, `usb-log-save`, `driver-vm-usb` and `driver-vm-wifi` are ordinary boots, where the kernel prints no test lines.
+    if [[ "$verdict" = OK && "$name" != @(linux-programs|usb-net|usb-log-save|driver-vm-usb|driver-vm-wifi) ]]; then
         local build want_built=0 want_tests=0
         [ "$kernel" = selftest ] && { want_built=1; want_tests=$SELFTESTS; }
         build=$(grep -a -m1 '^TEST: build ' "$OUT/$name.log" | tr -d '\r')
@@ -1498,7 +1548,7 @@ while read -r name _; do
                 echo "      -- What each program printed --"
                 sed 's/^/      /' "$OUT/$name.input"
                 ;;
-            xhci-driver*|usb-keyboard-boot|usb-keyboard-shell|usb-hub-shell|usb-hardware-log|hwtest-*)
+            xhci-driver*|usb-keyboard-boot|usb-keyboard-shell|usb-hub-shell|usb-hardware-log|usb-log-save|hwtest-*)
                 echo "      -- xHCI driver serial output --"
                 grep -aE '^(hw |xhci-driver:|USB probe:|Log |Process |part-server:|fsread:)' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
                 if [ -s "$OUT/$name.input" ]; then

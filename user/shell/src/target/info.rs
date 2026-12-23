@@ -10,9 +10,23 @@
 
 use super::{CYAN, DIM, GREEN, NORMAL, RED, Shell, YELLOW};
 use crate::json::Json;
-use crate::text::Msg;
+use crate::text::{Msg, Plain};
 use core::fmt::Write;
+use libtoren::Handle;
 use libtoren::sysinfo::{MAX, NONE_U32, Record, Records, kind};
+
+/// Room for all three logs as text: the kernel keeps at most 64, 128 and a few KiB.
+const SAVE_BYTES: usize = 512 * 1024;
+const SAVE_AT: u64 = 0x15_0000_0000;
+
+/// The kernel's answer to `log save`: a file's name, or what went wrong.
+struct Name([u8; 160], usize);
+
+impl core::fmt::Display for Name {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(core::str::from_utf8(&self.0[..self.1]).unwrap_or("?"))
+    }
+}
 
 macro_rules! out {
     ($s:expr, $($arg:tt)*) => {{ let _ = write!($s.out, $($arg)*); }};
@@ -856,6 +870,7 @@ impl Shell {
         let kind = match log {
             _ if words.next().is_some() => None,
             None => return self.events(json),
+            Some("save") if rest.is_none() && !json => return self.save_log(),
             Some("system") => Some(kind::SYSTEM_LOG),
             Some("hw") => match rest {
                 Some("on") => return self.turn_hardware_log(json, true),
@@ -879,11 +894,61 @@ impl Shell {
             }),
             None => out!(
                 self,
-                "{} log [system|hw [<{}>|all]] [--json], log hw on|off\n",
+                "{} log [system|hw [<{}>|all]] [--json], log hw on|off, log save\n",
                 self.t(Msg::Usage),
                 self.t(Msg::ArgLines)
             ),
         }
+    }
+
+    /// `log save`: every log as text, in a new file on a USB stick (ADR-0046 section 4).
+    fn save_log(&mut self) {
+        let Some(launcher) = self.launcher() else {
+            return;
+        };
+        out!(
+            self,
+            "{YELLOW}{}{NORMAL}\n{}\n",
+            self.t(Msg::LogSaveOpen),
+            self.t(Msg::LogSaving)
+        );
+        self.out.flush();
+        let result = self.write_log(launcher);
+        // Also when the text could not be made: from here on it goes to the screen.
+        self.out.file = None;
+        // SAFETY: only `write_log` maps there, and the slice went with `file`.
+        let _ = unsafe { libtoren::mem_unmap(libtoren::window(SAVE_AT), SAVE_BYTES as u64) };
+        match result {
+            Ok((true, name)) => out!(self, "{} TOREN-LOGS\\{name}\n", self.t(Msg::LogSaved)),
+            Ok((false, why)) => out!(self, "{RED}{}: {why}{NORMAL}\n", self.t(Msg::LogNotSaved)),
+            Err(e) => out!(self, "{RED}{}: {e:?}{NORMAL}\n", self.t(Msg::LogNotSaved)),
+        }
+    }
+
+    fn write_log(&mut self, launcher: Handle) -> Result<(bool, Name), libtoren::Error> {
+        let object = libtoren::mem_create((SAVE_BYTES / 4096) as u64)?;
+        let at = libtoren::window(SAVE_AT);
+        // SAFETY: nothing else is mapped at SAVE_AT, and the pages stay until `save_log` has
+        // dropped the slice.
+        let room = unsafe {
+            libtoren::mem_map_object(object.handle(), at, true)?;
+            core::slice::from_raw_parts_mut(at as *mut u8, SAVE_BYTES)
+        };
+        self.out.file = Some(Plain::new(room));
+        self.ver("");
+        out!(self, "\n== log ==\n");
+        self.events(false);
+        out!(self, "\n== log system ==\n");
+        self.log_lines(false, kind::SYSTEM_LOG, u64::MAX);
+        out!(self, "\n== log hw ==\n");
+        self.log_lines(false, kind::HARDWARE_LOG, u64::MAX);
+        self.out.flush();
+        let len = self.out.file.take().map_or(0, Plain::finish);
+        let mut name = Name([0; 160], 0);
+        let (saved, n) =
+            libtoren::launch::save_log(launcher, object.handle(), len as u32, &mut name.0)?;
+        name.1 = n;
+        Ok((saved, name))
     }
 
     fn turn_hardware_log(&mut self, json: bool, on: bool) {
