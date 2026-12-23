@@ -4,9 +4,13 @@ mod enter;
 mod heap;
 mod host;
 mod link;
+mod lock;
 mod memory;
+mod ranges;
 mod service;
 mod threads;
+mod window;
+mod windows;
 
 use crate::files::Disk;
 use alloc::format;
@@ -20,6 +24,7 @@ use linux_image::{PAGE, PROGRAM_REGION, PROGRAM_SPACE, RUNTIME_REGION};
 use threads::Threads;
 use toren_linux::{
     Config, Files, Host, HostError, Image, Kind, Process, Program, Protection, Registers, Status,
+    WINDOW_SERVER,
 };
 
 libtoren::entry!(run);
@@ -32,6 +37,8 @@ const PROGRAM: u64 = 0x3000_0000;
 const INPUT: u64 = 0x3800_0000;
 /// What the file service shares for a large read (`host.rs`).
 const SHARED: u64 = 0x3900_0000;
+/// In the service: the memory of windows (`ranges.rs`).
+const RANGES: u64 = 0x10_0000_0000;
 /// The part of the window that the program cannot use.
 const WINDOW: Range<u64> = 0..0x4000_0000;
 
@@ -87,8 +94,8 @@ extern "C" fn begin(startup: u64) -> ! {
     }
     let mut words = startup.args().split_whitespace();
     let mut number = || u64::from_str_radix(words.next()?, 16).ok();
-    let numbers = [number(), number(), number(), number()];
-    let [Some(base), Some(from), Some(len), Some(root)] = numbers else {
+    let numbers = [number(), number(), number(), number(), number()];
+    let [Some(base), Some(from), Some(len), Some(root), Some(windows)] = numbers else {
         fail("this program is started with the command `linux`");
     };
     let args: Vec<&[u8]> = words.map(str::as_bytes).collect();
@@ -189,11 +196,16 @@ extern "C" fn begin(startup: u64) -> ! {
         hwcap: core::arch::x86_64::__cpuid(1).edx,
         release: "5.15.0-toren",
     };
+    let window_server = [b"WAYLAND_DISPLAY=", WINDOW_SERVER].concat();
+    let mut env: Vec<&[u8]> = Vec::from([&b"PATH=/bin"[..], b"HOME=/", b"TERM=ansi"]);
+    if windows != 0 {
+        env.push(&window_server);
+    }
     let program = Program {
         file,
         name: &name,
         args: &args,
-        env: &[b"PATH=/bin", b"HOME=/", b"TERM=ansi"],
+        env: &env,
         folder: b"/",
     };
     let (process, start) = match Process::load(&mut host, config, program) {

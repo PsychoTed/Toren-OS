@@ -1,0 +1,425 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Linux programs' windows on Toren's desktop (ADR-0055): the window server that they connect to, in the service
+//! that they share. A thread of its own, which starts with the first program that connects: what the compositor takes
+//! time for keeps no program from its system calls.
+//!
+//! It has the library for the protocol (`linux/wayland`) for each connection, and copies the pictures that programs
+//! draw into memory that only it and the compositor can reach. So a program can change neither what the compositor
+//! reads nor how much of it. The programs get no capability for any of this.
+
+use super::lock::new_notification;
+use super::ranges::Range;
+use super::service::{SERVICE, Service};
+use super::window::{Source, ToplevelWindow, Wanted};
+use super::{PAGE, STACK, STACK_SIZE, heap};
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, clock_get, debug_write};
+use toren_gui_proto::windows::{MAX_ENCODED, Request, Screen};
+use toren_linux::Node;
+use toren_linux::shared::{FromProgram, WindowProgram};
+use toren_wayland::{Client, Host, Picture, Rect, States, Window, Wish};
+
+/// In the notification that the thread waits for: a program did something.
+pub const PROGRAMS: u64 = 1;
+/// The compositor did.
+const DESKTOP: u64 = 2;
+/// So often in a row a program is read before the others get their turn.
+const TURNS: usize = 16;
+/// When a program that has drawn nothing new is told to draw the next picture, in nanoseconds.
+const PACE: u64 = 16_000_000;
+/// The refresh rate that programs are told, in thousandths of a hertz.
+const REFRESH: i32 = 60_000;
+
+libtoren::thread_entry!("linux_windows_entry", serve);
+
+unsafe extern "C" {
+    fn linux_windows_entry();
+}
+
+/// Start the thread. The answer is what to raise when [`PROGRAMS`] did something.
+pub fn start(server: Endpoint) -> Result<Notification, Error> {
+    let events = new_notification()?;
+    // The service's first thread has the first of the runtime's stacks, and there are no others here.
+    let stack = window_stack();
+    let arg = u64::from(server.0.raw()) | u64::from(events.0.raw()) << 32;
+    // SAFETY: nothing else uses this part of the window, and the thread never ends.
+    unsafe {
+        libtoren::mem_map(stack, STACK_SIZE, heap::MAP_WRITE | heap::MAP_ON_DEMAND)?;
+        let entry = linux_windows_entry as *const () as u64;
+        if let Err(e) = libtoren::thread_create(entry, stack + STACK_SIZE, arg) {
+            let _ = libtoren::mem_unmap(stack, STACK_SIZE);
+            return Err(e);
+        }
+    }
+    Ok(events)
+}
+
+/// With a page without memory below it.
+fn window_stack() -> u64 {
+    libtoren::window(STACK) + STACK_SIZE + PAGE
+}
+
+/// Work with what the programs share.
+fn with_service<R>(work: impl FnOnce(&mut Service) -> R) -> R {
+    let mut service = SERVICE.take();
+    let result = work(&mut service);
+    service.wake_others();
+    result
+}
+
+fn log(what: &str) {
+    let _ = debug_write(&format!("linux: {what}\n"));
+}
+
+fn ask_screen(server: Endpoint) -> Result<Screen, Error> {
+    let mut storage = [0; MAX_ENCODED];
+    let mut message = Message::new(&mut storage)?;
+    let len = Request::Screen.encode(message.buffer_mut());
+    message.set_len(len.map_err(|_| Error::InvalidArgument)?)?;
+    server.call(&mut message, Deadline::Never)?;
+    Screen::decode(message.bytes()).map_err(|_| Error::InvalidArgument)
+}
+
+extern "C" fn serve(arg: u64) -> ! {
+    let handles = [arg as u32, (arg >> 32) as u32].map(Handle::from_raw);
+    let [Ok(server), Ok(events)] = handles else {
+        super::fail("the window server has no capabilities");
+    };
+    let (server, events) = (Endpoint(server), Notification(events));
+    let mut programs: Vec<Program> = Vec::new();
+    loop {
+        while let Some(connection) = with_service(|service| service.group.accept_window_program()) {
+            match ask_screen(server) {
+                Ok(screen) => programs.push(Program::new(connection, screen, server, events)),
+                Err(e) => {
+                    log(&format!("no windows, the desktop does not answer ({e:?})"));
+                    with_service(|service| service.group.disconnect_window_program(connection));
+                }
+            }
+        }
+        let now = clock_get().unwrap_or(0);
+        let mut again = None::<u64>;
+        let mut i = 0;
+        while let Some(program) = programs.get_mut(i) {
+            match program.serve(now) {
+                Ok(at) => {
+                    again = again.into_iter().chain(at).min();
+                    i += 1;
+                }
+                Err(Gone) => programs.swap_remove(i).end(),
+            }
+        }
+        let until = again.map_or(Deadline::Never, |at| Deadline::At(at.min(u64::MAX - 1)));
+        // It stays raised for what came since.
+        let _ = events.wait(until);
+    }
+}
+
+/// The connection is over.
+struct Gone;
+
+/// One connection.
+struct Program {
+    connection: WindowProgram,
+    client: Client<Desk>,
+    desk: Desk,
+}
+
+impl Program {
+    fn new(
+        connection: WindowProgram,
+        screen: Screen,
+        server: Endpoint,
+        events: Notification,
+    ) -> Program {
+        let side = |n: u32| i32::try_from(n).unwrap_or(i32::MAX);
+        let screen = toren_wayland::Screen {
+            width: side(screen.width),
+            height: side(screen.height),
+            millimetres: (0, 0),
+            refresh: REFRESH,
+            scale: screen.scale.div_ceil(100).into(),
+        };
+        Program {
+            connection,
+            client: Client::new(screen),
+            desk: Desk {
+                server,
+                events,
+                open: Vec::new(),
+                new: Vec::new(),
+            },
+        }
+    }
+
+    /// Returns when to come back without a reason, if at all.
+    fn serve(&mut self, now: u64) -> Result<Option<u64>, Gone> {
+        let mut again = self.receive(now)?;
+        for i in 0..self.desk.open.len() {
+            let at = self.serve_window(i, now)?;
+            again = again.into_iter().chain(at).min();
+        }
+        self.send()?;
+        Ok(again)
+    }
+
+    /// Take what the program sent. If that was not all, there is a time to come back, which is now.
+    fn receive(&mut self, now: u64) -> Result<Option<u64>, Gone> {
+        for _ in 0..TURNS {
+            let mut data = [0; 4096];
+            let received = with_service(|service| {
+                let group = &mut service.group;
+                group.receive_from(&self.connection, &mut data)
+            });
+            let (len, files) = match received {
+                FromProgram::Nothing => return Ok(None),
+                FromProgram::End => return Err(Gone),
+                FromProgram::Data(len, files) => (len, files),
+            };
+            let files: Vec<Option<File>> = files.into_iter().map(|node| node.map(File)).collect();
+            let received = self.client.receive(&mut self.desk, &data[..len], files);
+            if let Err(ended) = received {
+                log(&format!(
+                    "a program's windows were closed: {}",
+                    ended.reason
+                ));
+                // It is told why, if it still reads.
+                let _ = self.send();
+                return Err(Gone);
+            }
+            for window in core::mem::take(&mut self.desk.new) {
+                self.client.configure(window, 0, 0, States::ACTIVE);
+            }
+        }
+        Ok(Some(now))
+    }
+
+    fn send(&mut self) -> Result<(), Gone> {
+        let output = self.client.output();
+        let sent = with_service(|service| service.group.send_to(&self.connection, output));
+        self.client.sent(sent.map_err(|_| Gone)?);
+        Ok(())
+    }
+
+    fn serve_window(&mut self, i: usize, now: u64) -> Result<Option<u64>, Gone> {
+        let Some((name, open)) = self.desk.open.get_mut(i) else {
+            return Ok(None);
+        };
+        let name = *name;
+        if core::mem::take(&mut open.refused) {
+            self.client.ask_to_close(name);
+        }
+        let mut again = None;
+        if let Some(window) = &mut open.window {
+            let lost = |e| {
+                log(&format!("a window was lost ({e:?})"));
+                Gone
+            };
+            let news = window.look().map_err(lost)?;
+            if news.closed {
+                return Err(Gone);
+            }
+            if let Some(told) = news.told {
+                let (width, height) = told.size;
+                self.client.configure(name, width, height, told.states);
+            }
+            if news.close {
+                self.client.ask_to_close(name);
+            }
+            window.submit().map_err(lost)?;
+            if window.is_short() {
+                again = Some(now.saturating_add(PACE));
+            }
+            if !window.is_idle() {
+                open.waits = None;
+                return Ok(again);
+            }
+            if news.shown {
+                // The best time for the next picture.
+                open.waits = Some(0);
+            }
+        }
+        if !self.client.wants_drawn(name) {
+            open.waits = None;
+            return Ok(again);
+        }
+        // Nothing of it is on its way to the screen, so only time paces it.
+        let due = open.waits.get_or_insert(now.saturating_add(PACE));
+        if *due <= now {
+            open.waits = None;
+            self.client.drawn(name, (now / 1_000_000) as u32);
+            return Ok(again);
+        }
+        Ok(again.into_iter().chain([*due]).min())
+    }
+
+    fn end(mut self) {
+        self.client.end(&mut self.desk);
+        let connection = self.connection;
+        with_service(|service| service.group.disconnect_window_program(connection));
+    }
+}
+
+/// A program's windows.
+struct Desk {
+    server: Endpoint,
+    events: Notification,
+    open: Vec<(Window, Open)>,
+    /// Those that the program does not know the size of yet.
+    new: Vec<Window>,
+}
+
+#[derive(Default)]
+struct Open {
+    title: String,
+    wanted: Wanted,
+    /// `None` until there is a picture, or when there is no room for it.
+    window: Option<ToplevelWindow>,
+    /// The desktop had no room for it: the program is to close it.
+    refused: bool,
+    was_refused: bool,
+    /// When the program is told to draw its next picture.
+    waits: Option<u64>,
+}
+
+/// A file in memory that a program sent. It is held as long as this is here, so this must not be dropped with the
+/// service's lock.
+struct File(Node);
+
+impl Drop for File {
+    fn drop(&mut self) {
+        with_service(|service| service.group.release_window_file(self.0));
+    }
+}
+
+/// The start of a file, to read it here.
+struct Memory {
+    range: Range,
+    /// How much is mapped, in whole pages.
+    len: u64,
+    file: File,
+}
+
+impl Memory {
+    fn grow(&mut self, len: u32) -> bool {
+        let size = u64::from(len);
+        let end = size.next_multiple_of(PAGE);
+        if !self.range.has_room(end) {
+            return false;
+        }
+        while self.len < end {
+            let mapped = with_service(|service| {
+                let group = &mut service.group;
+                let (start, long, memory) =
+                    group.map_window_file(self.file.0, self.len, size - self.len)?;
+                let skip = self.len - start;
+                let pages = (long - skip).min(end - self.len) / PAGE;
+                let place = self.range.start() + self.len;
+                // SAFETY: the range is this one's alone, and nothing is mapped at `place` yet. The memory stays as
+                // long as the file is held, which is longer than the range is mapped.
+                unsafe { memory.map(place, (skip / PAGE) as u32, pages as u32) }
+                    .map_err(super::host::host_error)?;
+                Ok::<u64, toren_linux::HostError>(pages * PAGE)
+            });
+            match mapped {
+                Ok(more) if more > 0 => self.len += more,
+                // What was mapped stays, and does no harm.
+                _ => return false,
+            }
+            self.range.mapped(self.len);
+        }
+        true
+    }
+}
+
+impl Desk {
+    fn get(&mut self, window: Window) -> Option<&mut Open> {
+        let mut open = self.open.iter_mut();
+        open.find(|(name, _)| *name == window).map(|(_, open)| open)
+    }
+}
+
+impl Host for Desk {
+    type File = Option<File>;
+    type Memory = Memory;
+
+    fn map(&mut self, file: Option<File>, len: u32) -> Option<Memory> {
+        let mut memory = Memory {
+            range: Range::new(len.into())?,
+            len: 0,
+            file: file?,
+        };
+        memory.grow(len).then_some(memory)
+    }
+
+    fn grow(&mut self, memory: &mut Memory, len: u32) -> bool {
+        memory.grow(len)
+    }
+
+    fn open(&mut self, window: Window) {
+        self.open.push((window, Open::default()));
+        self.new.push(window);
+    }
+
+    fn close(&mut self, window: Window) {
+        self.open.retain(|(name, _)| *name != window);
+        self.new.retain(|name| *name != window);
+    }
+
+    fn set_title(&mut self, window: Window, title: &str) {
+        if let Some(open) = self.get(window) {
+            open.title = title.into();
+            // If the window is lost, the next look says so.
+            let _ = open.window.as_mut().map(|window| window.set_title(title));
+        }
+    }
+
+    // There are no icons for them yet.
+    fn set_program(&mut self, _: Window, _: &str) {}
+
+    fn set_limits(&mut self, window: Window, least: (u32, u32), most: (u32, u32)) {
+        if let Some(open) = self.get(window) {
+            (open.wanted.least, open.wanted.most) = (least, most);
+        }
+    }
+
+    // A program cannot ask for these yet: the user has the window's own buttons.
+    fn wish(&mut self, _: Window, _: Wish) {}
+
+    fn show(&mut self, window: Window, picture: Picture<'_, Memory>, changed: &[Rect]) {
+        let (server, events) = (self.server, self.events);
+        let Some(open) = self.get(window) else {
+            return;
+        };
+        if open.window.is_none() {
+            if open.was_refused {
+                return;
+            }
+            let units = |pixels: u32| pixels.div_ceil(picture.scale.max(1));
+            open.wanted.size = (units(picture.width), units(picture.height));
+            match ToplevelWindow::open(server, open.wanted, &open.title, events, DESKTOP) {
+                Ok(Some(window)) => open.window = Some(window),
+                refused => {
+                    log(&match refused {
+                        Err(e) => format!("a window could not be opened ({e:?})"),
+                        Ok(_) => "a window could not be opened: there are too many".into(),
+                    });
+                    (open.refused, open.was_refused) = (true, true);
+                    return;
+                }
+            }
+        }
+        if let Some(window) = &mut open.window {
+            let from = Source {
+                address: picture.memory.range.start() + u64::from(picture.offset),
+                stride: picture.stride,
+                width: picture.width,
+                height: picture.height,
+                scale: picture.scale,
+            };
+            window.paint(&from, changed);
+        }
+    }
+}

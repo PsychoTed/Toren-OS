@@ -233,7 +233,9 @@ fn a_window_from_its_first_picture_to_its_end() {
     // All of it, whatever the program says that it changed.
     assert_eq!(s.lines(), ["100x100 at 0: 0,0 100x100"]);
     assert_eq!(s.events(), [(BUFFER, 0, vec![])]);
+    assert!(s.client.wants_drawn(SURFACE));
     s.client.drawn(SURFACE, 77);
+    assert!(!s.client.wants_drawn(SURFACE));
     s.client.drawn(SURFACE, 78);
     assert_eq!(s.events(), [(FREE, 0, vec![77]), (1, 1, vec![FREE])]);
 

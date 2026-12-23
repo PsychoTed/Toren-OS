@@ -889,7 +889,9 @@ dependencies = [
  "libtoren",
  "linked_list_allocator",
  "linux-image",
+ "toren-gui-proto",
  "toren-linux",
+ "toren-wayland",
 ]
 
 [[package]]
@@ -1520,6 +1522,10 @@ version = "0.1.0"
 dependencies = [
  "libtoren",
 ]
+
+[[package]]
+name = "toren-wayland"
+version = "0.1.0"
 
 [[package]]
 name = "typenum"

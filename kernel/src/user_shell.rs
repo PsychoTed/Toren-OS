@@ -97,16 +97,16 @@ pub enum Error {
 /// Start the shell on `terminal`; `script` puts it in script mode
 /// (`script=json`, the protocol of `test=json`).
 pub fn start(terminal: &crate::mm::tryarc::TryArc<Terminal>, script: bool) -> Result<Arc<crate::process::Process>, Error> {
-    start_module(MODULE, terminal, script)
+    start_module(MODULE, terminal, None, script)
 }
 
 /// Start a shell for a terminal window (ABI 0.33): on a new
 /// pseudo-console, with the same capabilities as the screen's shell (the
-/// same person uses both). The window gets the returned `console-host`
+/// same person uses both), and `windows`, if there is a desktop to ask for them. The window gets the returned `console-host`
 /// object; closing its last capability kills this shell.
-pub fn start_on_pty() -> Result<(crate::mm::tryarc::TryArc<terminal::ConsoleHost>, Arc<crate::process::Process>), Error> {
+pub fn start_on_pty(windows: Option<Grant>) -> Result<(crate::mm::tryarc::TryArc<terminal::ConsoleHost>, Arc<crate::process::Process>), Error> {
     let (t, host) = Terminal::create_pty().ok_or(Error::NoMemory)?;
-    let shell = start_module(MODULE, &t, false)?;
+    let shell = start_module(MODULE, &t, windows, false)?;
     t.set_leader(&shell);
     Ok((host, shell))
 }
@@ -130,7 +130,7 @@ pub fn common_args(settings: bool) -> alloc::string::String {
     )
 }
 
-fn start_module(name: &str, terminal: &crate::mm::tryarc::TryArc<Terminal>, script: bool) -> Result<Arc<crate::process::Process>, Error> {
+fn start_module(name: &str, terminal: &crate::mm::tryarc::TryArc<Terminal>, windows: Option<Grant>, script: bool) -> Result<Arc<crate::process::Process>, Error> {
     let Some(Target::Module(module)) = find_any(name) else { return Err(Error::NotInstalled) };
     let spawner = crate::programs::spawn::Spawner::create(CHILDREN).ok_or(Error::NoMemory)?;
     let copier = crate::programs::spawn::Spawner::create(LINUX_COPIES).ok_or(Error::NoMemory)?;
@@ -138,7 +138,7 @@ fn start_module(name: &str, terminal: &crate::mm::tryarc::TryArc<Terminal>, scri
     let mut grants = alloc::vec::Vec::new();
     let info = crate::sysinfo::SystemInfoCap::create().ok_or(Error::NoMemory)?;
     let launcher = crate::launcher::LauncherCap::create().ok_or(Error::NoMemory)?;
-    grants.try_reserve_exact(13).map_err(|_| Error::NoMemory)?;
+    grants.try_reserve_exact(14).map_err(|_| Error::NoMemory)?;
     grants.push(Grant { name: "console", object: Object::Console(terminal.clone()), rights: rights::READ | rights::WRITE, under: None, flags: flags::TRANSFERABLE });
     grants.push(Grant { name: "spawner", object: Object::Spawner(spawner), rights: rights::SEND, under: None, flags: 0 });
     grants.push(Grant { name: crate::power::CAP, object: Object::Power(power), rights: rights::SEND, under: None, flags: 0 });
@@ -149,6 +149,8 @@ fn start_module(name: &str, terminal: &crate::mm::tryarc::TryArc<Terminal>, scri
     grants.push(Grant { name: "new-code", object: Object::NewCode, rights: rights::EXECUTE, under: None, flags: flags::TRANSFERABLE });
     // Also only for that runtime: it can make copies of itself, and start nothing else (ADR-0050).
     grants.push(Grant { name: "copier", object: Object::Spawner(copier), rights: rights::EXECUTE, under: None, flags: flags::TRANSFERABLE });
+    // Also only for that runtime: it can ask the desktop for windows (ADR-0055).
+    grants.extend(windows);
     // Without a file service the shell still runs; its file commands say so.
     let files = match crate::fs::shell_grant() {
         Ok(tfs) => {
@@ -283,7 +285,7 @@ fn supervise(module: &str, next_key: &mut dyn FnMut() -> crate::arch::Key) -> Ch
                 println!("Shell: out of memory for the shell");
                 true
             }
-            Some(t) => match start_module(module, &t, false) {
+            Some(t) => match start_module(module, &t, None, false) {
                 Err(e) => {
                     println!("Shell: cannot start the shell ({e:?})");
                     true
@@ -744,7 +746,7 @@ fn test_pty() -> bool {
     let mut screen = alloc::vec::Vec::new();
     let mut out = alloc::string::String::new();
     let started = crate::syscall::capture_debug_write(|| {
-        let (host, shell) = match start_on_pty() {
+        let (host, shell) = match start_on_pty(None) {
             Ok(s) => s,
             Err(e) => {
                 ok = check(&alloc::format!("start {e:?}"), false);
@@ -774,7 +776,7 @@ fn test_pty() -> bool {
         ok &= check("exit reads PEER_DEAD", ended && shell.wait(5_000) == Some(ExitStatus::Exited(0)));
         ok &= check("keys after exit", host.terminal().host_push(&['x' as u32]) == Err(crate::syscall::PEER_DEAD));
         // Hangup: the window closes while its shell runs.
-        match start_on_pty() {
+        match start_on_pty(None) {
             Ok((host, shell)) => {
                 let mut prompt = alloc::string::String::new();
                 ok &= check("second prompt", read_until(&host, &mut prompt, "toren:/> ") == Ok(true));

@@ -680,7 +680,7 @@ pub const CAPTURE_OUTPUT: u32 = 1 << 1;
 
 /// Start a native program from an ELF image in a memory object (`spawner`
 /// capability with `SEND`, ABI 0.26). Returns the child's `process`
-/// capability. At most 16 grants; names are at most 24 bytes.
+/// capability. At most 24 grants; names are at most 24 bytes.
 pub fn process_spawn(
     spawner: Handle,
     image: Handle,

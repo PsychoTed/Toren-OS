@@ -295,7 +295,12 @@ pub enum Address {
     File(Node),
     /// Any bytes, an abstract name. The programs of one world share these names.
     Name(Vec<u8>),
+    /// The host's window server, which programs find at [`WINDOW_SERVER`]. Only the host itself binds it.
+    WindowServer,
 }
+
+/// Where programs connect to for windows (Wayland), if the host has them. It is no file.
+pub const WINDOW_SERVER: &[u8] = b"/run/wayland-0";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ListenerState {

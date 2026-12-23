@@ -72,7 +72,7 @@ Toren when the kernel has what it needs.
 | 7 | Sockets inside the machine, `select`, `epoll`, `eventfd`, `timerfd`; Python's `asyncio` | done, except datagrams | runs |
 | 8 | Network | | after 0.9 (ADR-0032) |
 | 9 | A small Windows program in text mode, through Wine | [done](#windows-wine) | [in QEMU](#windows-wine) |
-| 10 | Graphical programs (the Wayland protocol against our window system) | [simple windows](#graphical-programs-wayland) | next |
+| 10 | Graphical programs (the Wayland protocol against our window system) | [simple windows](#graphical-programs-wayland) | [to look at](#graphical-programs-wayland), in QEMU |
 
 Not web browsers, Steam or graphics first.
 
@@ -221,7 +221,19 @@ until a signal arrives.
 
 Graphical Linux programs speak the Wayland protocol with a window server. The crate `linux/wayland` is the server's side of it: it
 keeps a program's objects, checks everything that the program sends, and tells its host which windows there are and which parts of
-their pictures changed. It is tested with real programs on Linux and is not connected to Toren's windows yet.
+their pictures changed. It is tested with real programs on Linux.
+
+On Toren the service that the programs of a `linux` command share is the window server, when the command is given in a terminal window
+of the desktop ([ADR-0055](adr/0055-windows-of-linux-programs.md)). Each window of a program is an ordinary Toren window, whose title begins with
+"Linux: ". It can be moved, resized, maximized and closed, and the program draws in the new size. The mouse and the keyboard do not reach the program
+yet. `weston-simple-shm` (moving) and `weston-flower` (still, with cairo) show their pictures in QEMU, not yet tried on a real
+computer. Known differences:
+
+* At most four windows of Linux programs at a time, all programs together. The next one is closed at once, and the terminal says why.
+* What is transparent is black.
+* When the desktop's scale is not a whole number of hundreds of percent, the picture is stretched and not quite sharp.
+* A program that changes the size of its window itself is cut off at the window's edge.
+* Requests to maximize, minimize or move the window from inside the program do nothing.
 
 It has what a program needs for ordinary windows with pictures in shared memory: `wl_compositor`, `wl_shm`, `wl_output`,
 `xdg_wm_base` and `zxdg_decoration_manager_v1`. The frame around a window is always Toren's

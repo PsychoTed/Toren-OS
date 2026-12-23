@@ -6,6 +6,7 @@ pub mod control;
 pub mod pick;
 pub mod powerbox;
 mod title;
+pub mod windows;
 pub use pick::{ObjectKind, PickEnd, PickKind, PickRequest, PickTexts};
 pub use title::{MAX_TITLE_BYTES, Title};
 #[cfg(feature = "toolkit")]

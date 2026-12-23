@@ -1,0 +1,526 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! One window on Toren's desktop, with a picture that a Linux program drew: a client of the compositor
+//! (`gui/proto`), as every Toren app is.
+
+use super::PAGE;
+use super::ranges::Range;
+use crate::pixels::{Scale, window_units};
+use libtoren::{
+    Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, flags, mem_create,
+    rights,
+};
+use toren_gui_proto::{
+    ClientEvent, ClientMessage, CloseDecision, CompositorEvent, CompositorMessage, Damage,
+    LogicalSize, MAX_ENCODED, MAX_TITLE_BYTES, Rejection, SizeSpec, Title, WindowState, windows,
+};
+use toren_wayland::{Rect, States};
+
+/// Bytes of a pixel.
+const PIXEL: u64 = 4;
+
+/// The part of a program's memory that a window shows. All of its rows are mapped.
+pub struct Source {
+    pub address: u64,
+    pub stride: u32,
+    pub width: u32,
+    pub height: u32,
+    /// Its pixels for each of the program's units.
+    pub scale: u32,
+}
+
+/// How large a program wants its window, in its units.
+#[derive(Clone, Copy, Default)]
+pub struct Wanted {
+    pub size: (u32, u32),
+    pub least: (u32, u32),
+    /// 0 for no limit.
+    pub most: (u32, u32),
+}
+
+/// Pixels that the compositor can read, and that programs cannot reach.
+struct Surface {
+    memory: OwnedHandle,
+    range: Range,
+    width: u32,
+    height: u32,
+    /// The compositor's number for the size that it answers, 0 for the size that the window has.
+    configure: u64,
+    /// The compositor's name for it.
+    buffer: u64,
+}
+
+impl Surface {
+    /// All black.
+    fn new(width: u32, height: u32, configure: u64) -> Result<Surface, Error> {
+        let len = u64::from(width) * u64::from(height) * PIXEL;
+        let range = Range::new(len).ok_or(Error::NoMemory)?;
+        let memory = mem_create(len.div_ceil(PAGE))?;
+        // SAFETY: the range is this surface's alone, and long enough.
+        let pages = unsafe { libtoren::mem_map_object(memory.handle(), range.start(), true)? };
+        range.mapped(pages * PAGE);
+        Ok(Surface {
+            memory,
+            range,
+            width,
+            height,
+            configure,
+            buffer: configure.checked_add(1).ok_or(Error::InvalidArgument)?,
+        })
+    }
+
+    fn whole(&self) -> Damage {
+        Damage {
+            x: 0,
+            y: 0,
+            width: self.width,
+            height: self.height,
+        }
+    }
+
+    fn row(&self, x: u32, y: u32) -> *mut u32 {
+        let place = u64::from(y) * u64::from(self.width) + u64::from(x);
+        (self.range.start() + place * PIXEL) as *mut u32
+    }
+
+    /// Copy `part`, which is inside the picture. Returns what changed here.
+    fn copy(&mut self, from: &Source, part: Rect, scale: Scale) -> Option<Damage> {
+        let columns = scale.shown(part.x..part.x.checked_add(part.width)?);
+        let rows = scale.shown(part.y..part.y.checked_add(part.height)?);
+        let (left, right) = (columns.start, columns.end.min(self.width));
+        let (top, bottom) = (rows.start, rows.end.min(self.height));
+        if left >= right || top >= bottom {
+            return None;
+        }
+        let width = right - left;
+        for y in top..bottom {
+            let to = self.row(left, y);
+            let line = from.address + u64::from(scale.source(y)) * u64::from(from.stride);
+            let line = line as *const u32;
+            // SAFETY: `to` has `width` pixels, because `right` and `bottom` are inside the surface. The sources of
+            // the shown pixels are in `part`, so inside the picture, whose rows are mapped, and a multiple of four
+            // bytes is not promised. The program can write there meanwhile: then the window shows some mixture.
+            unsafe {
+                if scale.is_same() {
+                    let line = line.cast::<u8>().add(left as usize * 4);
+                    core::ptr::copy(line, to.cast(), width as usize * 4);
+                } else {
+                    for x in 0..width {
+                        let pixel = line.add(scale.source(left + x) as usize);
+                        to.add(x as usize).write(pixel.read_unaligned());
+                    }
+                }
+            }
+        }
+        Some(Damage {
+            x: left,
+            y: top,
+            width,
+            height: bottom - top,
+        })
+    }
+
+    /// Black where a picture of this size does not reach.
+    fn clear_outside(&mut self, width: u32, height: u32) {
+        for y in 0..self.height {
+            let from = if y < height { width.min(self.width) } else { 0 };
+            // SAFETY: `from..self.width` is inside the row.
+            unsafe {
+                self.row(from, y)
+                    .write_bytes(0, (self.width - from) as usize)
+            };
+        }
+    }
+
+    /// As much of `old` as there is room for.
+    fn take_over(&mut self, old: &Surface) {
+        let width = self.width.min(old.width) as usize;
+        for y in 0..self.height.min(old.height) {
+            // SAFETY: both rows are that long, and the surfaces have memory of their own.
+            unsafe { core::ptr::copy_nonoverlapping(old.row(0, y), self.row(0, y), width) };
+        }
+    }
+}
+
+/// What a program is told about its window.
+#[derive(Clone, Copy, Debug)]
+pub struct Told {
+    /// In its units.
+    pub size: (u32, u32),
+    pub states: States,
+}
+
+/// What came from the compositor since the last look.
+#[derive(Default)]
+pub struct News {
+    pub told: Option<Told>,
+    /// The picture was shown, and there is room for the next.
+    pub shown: bool,
+    /// The user wants to close the window.
+    pub close: bool,
+    /// The user has closed it without asking the program.
+    pub closed: bool,
+}
+
+pub struct ToplevelWindow {
+    endpoint: OwnedHandle,
+    active: Surface,
+    /// For a new size, until the compositor has taken it.
+    next: Option<Surface>,
+    /// A new size that there was no memory for yet.
+    wanted: Option<(u32, u32, u64)>,
+    /// The compositor waits with the new size.
+    deferred: bool,
+    percent: u32,
+    /// The size of the program's last picture, in the window's pixels.
+    picture: (u32, u32),
+    damage: Option<Damage>,
+    /// The compositor takes a picture.
+    room: bool,
+    frame: u64,
+    state: WindowState,
+    focused: bool,
+}
+
+/// Ask the compositor. `None` is an empty answer.
+fn ask(
+    endpoint: Handle,
+    event: ClientEvent,
+    capability: Option<Handle>,
+) -> Result<Option<CompositorEvent>, Error> {
+    let mut storage = [0; MAX_ENCODED];
+    let mut message = Message::new(&mut storage)?;
+    let request = ClientMessage {
+        generation: 0,
+        event,
+    };
+    match capability {
+        Some(capability) => request.write_registration(&mut message, capability),
+        None => request.write_ipc(&mut message),
+    }
+    .map_err(|_| Error::InvalidArgument)?;
+    Endpoint(endpoint).call(&mut message, Deadline::Never)?;
+    for handle in message.caps() {
+        // Nothing here asks for one.
+        drop(OwnedHandle::from_received(handle));
+    }
+    if message.bytes().is_empty() {
+        return Ok(None);
+    }
+    let answer = CompositorMessage::decode(message.bytes()).map_err(|_| Error::InvalidArgument)?;
+    Ok(Some(answer.event))
+}
+
+/// An answer that can only be this one.
+fn expect(answer: Option<CompositorEvent>, expected: CompositorEvent) -> Result<(), Error> {
+    if answer == Some(expected) {
+        Ok(())
+    } else {
+        Err(Error::InvalidArgument)
+    }
+}
+
+fn size_spec(wanted: Wanted) -> SizeSpec {
+    let size = |(width, height)| LogicalSize { width, height };
+    let whole = SizeSpec {
+        default: size(wanted.size),
+        min: size((wanted.least.0.max(1), wanted.least.1.max(1))),
+        max: size(wanted.most),
+        uses_escape: true,
+    };
+    if whole.valid() {
+        return whole;
+    }
+    // Limits that do not fit its own picture.
+    SizeSpec {
+        min: size((1, 1)),
+        max: size((0, 0)),
+        ..whole
+    }
+}
+
+/// The part of a title that Toren has room for.
+fn title(text: &str) -> Title {
+    let end = text.floor_char_boundary(MAX_TITLE_BYTES);
+    Title::new(&text[..end]).unwrap_or(Title::EMPTY)
+}
+
+impl ToplevelWindow {
+    /// `None` if the desktop has no room for one more. `events` is raised with `bits` when there is something to
+    /// [`look`](Self::look) for.
+    pub fn open(
+        server: Endpoint,
+        wanted: Wanted,
+        name: &str,
+        events: Notification,
+        bits: u64,
+    ) -> Result<Option<ToplevelWindow>, Error> {
+        let mut storage = [0; windows::MAX_ENCODED];
+        let mut message = Message::new(&mut storage)?;
+        let len = windows::Request::Open.encode(message.buffer_mut());
+        message.set_len(len.map_err(|_| Error::InvalidArgument)?)?;
+        server.call(&mut message, Deadline::Never)?;
+        let endpoint = message.caps().map(OwnedHandle::from_received).next();
+        let Some(endpoint) = endpoint else {
+            return Ok(None);
+        };
+        let ep = endpoint.handle();
+        expect(
+            ask(ep, ClientEvent::Connect, None)?,
+            CompositorEvent::Connected,
+        )?;
+        let spec = size_spec(wanted);
+        if !spec.valid() {
+            return Err(Error::InvalidArgument);
+        }
+        expect(
+            ask(ep, ClientEvent::RequestSize(spec), None)?,
+            CompositorEvent::SizeRequested,
+        )?;
+        let Some(CompositorEvent::Configure {
+            width,
+            height,
+            serial: 0,
+            state,
+            scale,
+        }) = ask(ep, ClientEvent::NextEvent, None)?
+        else {
+            return Err(Error::InvalidArgument);
+        };
+        expect(
+            ask(ep, ClientEvent::NextEvent, None)?,
+            CompositorEvent::DrawNext,
+        )?;
+        let active = Surface::new(width, height, 0)?;
+        let mut window = ToplevelWindow {
+            endpoint,
+            active,
+            next: None,
+            wanted: None,
+            deferred: false,
+            percent: scale.into(),
+            picture: (0, 0),
+            damage: None,
+            room: true,
+            frame: 1,
+            state,
+            focused: false,
+        };
+        window.set_title(name)?;
+        register(ep, &window.active)?;
+        let raise = events.0.derive(rights::SEND, flags::TRANSFERABLE)?;
+        let select = ClientEvent::SelectWake { bits };
+        expect(
+            ask(ep, select, Some(raise.handle()))?,
+            CompositorEvent::WakeSelected,
+        )?;
+        match ask(ep, ClientEvent::SelectActivity, None)? {
+            Some(CompositorEvent::Activity { focused, .. }) => window.focused = focused,
+            _ => return Err(Error::InvalidArgument),
+        }
+        Ok(Some(window))
+    }
+
+    pub fn set_title(&mut self, name: &str) -> Result<(), Error> {
+        let set = ClientEvent::SetTitle(title(name));
+        expect(
+            ask(self.endpoint.handle(), set, None)?,
+            CompositorEvent::TitleSet,
+        )
+    }
+
+    /// The window as the program is to know it.
+    pub fn told(&self) -> Told {
+        let surface = self.next.as_ref().unwrap_or(&self.active);
+        let (mut states, percent) = (States::default(), self.percent);
+        if self.focused {
+            states = states | States::ACTIVE;
+        }
+        match self.state {
+            WindowState::Maximized => states = states | States::MAXIMIZED,
+            WindowState::Fullscreen => states = states | States::FULLSCREEN,
+            WindowState::Normal | WindowState::Tiled => {}
+        }
+        Told {
+            size: (
+                window_units(surface.width, percent),
+                window_units(surface.height, percent),
+            ),
+            states,
+        }
+    }
+
+    /// Copy what changed in the program's picture. The caller submits it.
+    pub fn paint(&mut self, from: &Source, changed: &[Rect]) {
+        let scale = Scale {
+            picture: from.scale.max(1),
+            percent: self.percent.max(1),
+        };
+        let shown = (
+            scale.shown(0..from.width).end,
+            scale.shown(0..from.height).end,
+        );
+        let surface = self.next.as_mut().unwrap_or(&mut self.active);
+        if shown != self.picture {
+            self.picture = shown;
+            surface.clear_outside(shown.0, shown.1);
+            self.damage = Some(surface.whole());
+        }
+        for part in changed {
+            if let Some(part) = surface.copy(from, *part, scale) {
+                self.damage = Some(self.damage.map_or(part, |old| both(old, part)));
+            }
+        }
+    }
+
+    /// Nothing is on its way to the screen.
+    pub fn is_idle(&self) -> bool {
+        self.room && self.damage.is_none()
+    }
+
+    pub fn look(&mut self) -> Result<News, Error> {
+        let mut news = News::default();
+        let ep = self.endpoint.handle();
+        loop {
+            match ask(ep, ClientEvent::NextEvent, None)? {
+                None | Some(CompositorEvent::Rejected(Rejection::NoEvent)) => break,
+                Some(CompositorEvent::SurfaceClosed) => {
+                    news.closed = true;
+                    return Ok(news);
+                }
+                Some(CompositorEvent::DrawNext) => (self.room, news.shown) = (true, true),
+                Some(CompositorEvent::CloseRequested { serial }) => {
+                    // The program decides, and may ask the user first. A second try offers to end it.
+                    let decision = CloseDecision::Pending;
+                    ask(ep, ClientEvent::CloseAnswer { serial, decision }, None)?;
+                    news.close = true;
+                }
+                Some(CompositorEvent::Activity { focused, .. }) => {
+                    if focused != self.focused {
+                        self.focused = focused;
+                        news.told = Some(self.told());
+                    }
+                }
+                Some(CompositorEvent::Configure {
+                    width,
+                    height,
+                    serial,
+                    state,
+                    scale,
+                }) => {
+                    (self.state, self.percent) = (state, scale.into());
+                    self.wanted = Some((width, height, serial));
+                    self.deferred = false;
+                    if self.resize()? {
+                        news.told = Some(self.told());
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        if self.wanted.is_some() && self.resize()? {
+            news.told = Some(self.told());
+        }
+        Ok(news)
+    }
+
+    /// Get pixels for the new size. Returns whether there is one, and memory for it.
+    fn resize(&mut self) -> Result<bool, Error> {
+        let Some((width, height, serial)) = self.wanted else {
+            return Ok(false);
+        };
+        if self.next.as_ref().map(|next| next.configure) == Some(serial) {
+            self.wanted = None;
+            return Ok(true);
+        }
+        self.next = None;
+        let made = Surface::new(width, height, serial).and_then(|surface| {
+            register(self.endpoint.handle(), &surface)?;
+            Ok(surface)
+        });
+        match made {
+            Ok(mut surface) => {
+                surface.take_over(&self.active);
+                self.damage = Some(surface.whole());
+                (self.next, self.wanted) = (Some(surface), None);
+                Ok(true)
+            }
+            Err(Error::NoMemory | Error::WouldBlock) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// There was no memory for a new size, so [`look`](Self::look) should be called again soon.
+    pub fn is_short(&self) -> bool {
+        self.wanted.is_some()
+    }
+
+    /// Give the compositor what changed, if it takes it.
+    pub fn submit(&mut self) -> Result<(), Error> {
+        let Some(damage) = self.damage.filter(|_| self.room && !self.deferred) else {
+            return Ok(());
+        };
+        let ep = self.endpoint.handle();
+        let surface = self.next.as_ref().unwrap_or(&self.active);
+        let frame = self.frame;
+        let submit = ClientEvent::Submit {
+            frame,
+            buffer: surface.buffer,
+            configure_serial: surface.configure,
+            // An answer to a new size is always all of it.
+            damage: if surface.configure == 0 {
+                damage
+            } else {
+                surface.whole()
+            },
+        };
+        let mut answer = ask(ep, submit, None)?;
+        if answer == Some(CompositorEvent::Rejected(Rejection::UnknownBuffer)) {
+            register(ep, surface)?;
+            answer = ask(ep, submit, None)?;
+        }
+        match answer {
+            Some(CompositorEvent::Released { frame: taken }) if taken == frame => {}
+            Some(CompositorEvent::Rejected(Rejection::ResizeDeferred)) => {
+                // The same size comes again.
+                self.deferred = true;
+                return Ok(());
+            }
+            // Closed meanwhile: `look` says so.
+            None | Some(CompositorEvent::SurfaceClosed) => return Ok(()),
+            _ => return Err(Error::InvalidArgument),
+        }
+        if let Some(mut next) = self.next.take() {
+            next.configure = 0;
+            self.active = next;
+        }
+        self.frame += 1;
+        (self.room, self.damage) = (false, None);
+        Ok(())
+    }
+}
+
+fn register(endpoint: Handle, surface: &Surface) -> Result<(), Error> {
+    let to_read = rights::READ | rights::MAP;
+    let readable = surface.memory.handle();
+    let readable = readable.derive(to_read, flags::TRANSFERABLE)?;
+    let buffer = surface.buffer;
+    let register = ClientEvent::RegisterBuffer { buffer };
+    match ask(endpoint, register, Some(readable.handle()))? {
+        Some(CompositorEvent::BufferRegistered { buffer: known }) if known == buffer => Ok(()),
+        Some(CompositorEvent::Rejected(Rejection::BufferBudget)) => Err(Error::WouldBlock),
+        _ => Err(Error::InvalidArgument),
+    }
+}
+
+/// The smallest rectangle around both, which are inside a surface.
+fn both(a: Damage, b: Damage) -> Damage {
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    let right = (a.x + a.width).max(b.x + b.width);
+    let bottom = (a.y + a.height).max(b.y + b.height);
+    Damage {
+        x,
+        y,
+        width: right - x,
+        height: bottom - y,
+    }
+}

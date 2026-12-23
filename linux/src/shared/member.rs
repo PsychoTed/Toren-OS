@@ -42,6 +42,8 @@ pub struct Member<C> {
     own: BTreeMap<OpenFile, (OpenState, usize)>,
     /// For new threads.
     numbers: Range<u32>,
+    /// A program here has connected to the window server, which can answer at any time.
+    windows: bool,
     request: Vec<u8>,
     answer: Vec<u8>,
 }
@@ -55,9 +57,15 @@ impl<C: Channel> Member<C> {
             lenders: Vec::new(),
             own: BTreeMap::new(),
             numbers: 0..0,
+            windows: false,
             request: Vec::new(),
             answer: Vec::new(),
         }
+    }
+
+    /// Whether the window server may do something that the programs here wait for.
+    pub fn has_windows(&self) -> bool {
+        self.windows
     }
 
     pub fn channel(&self) -> &C {
@@ -568,6 +576,7 @@ impl<C: Channel> Pipes for Member<C> {
     }
 
     fn connect(&mut self, address: &Address, from: Peer) -> Result<Connect, HostError> {
+        self.windows |= *address == Address::WindowServer;
         let address = address.clone();
         self.ask(&Call::Connect { address, from })
     }

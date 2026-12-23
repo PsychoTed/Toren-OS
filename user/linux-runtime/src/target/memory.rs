@@ -31,6 +31,16 @@ impl Object {
         writers.handle().derive(WRITE, flags::TRANSFERABLE)
     }
 
+    /// Map `pages` pages from page `first` at `address`, to read.
+    ///
+    /// # Safety
+    /// As for [`libtoren::mem_map_object_part`].
+    pub unsafe fn map(&self, address: u64, first: u32, pages: u32) -> Result<(), Error> {
+        let memory = self.memory.handle();
+        // SAFETY: from the contract.
+        unsafe { libtoren::mem_map_object_part(memory, address, false, first, pages) }
+    }
+
     /// Map the pages of the `len` bytes from `at` here while `with` gets the address of the first byte.
     fn with(
         &self,
@@ -50,8 +60,8 @@ impl Object {
         };
         let address = window(SHARED);
         let memory = self.memory.handle();
-        // SAFETY: the service has one thread, and uses this part of the window only here and for the length of
-        // a read from the file service.
+        // SAFETY: the service uses this part of the window only here and for the length of a read from the file
+        // service, both with its lock.
         unsafe { libtoren::mem_map_object_part(memory, address, writable, first, count) }
             .map_err(host_error)?;
         with((address + within) as *mut u8);
