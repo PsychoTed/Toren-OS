@@ -59,13 +59,13 @@ static LINES: Mutex<[Option<Line>; (LAST - FIRST + 1) as usize]> =
 
 /// Whether `gsi` may be bound at all: an I/O APIC pin outside the ISA range the kernel
 /// routes itself (IRQ 0-15 and their MADT overrides).
-pub(super) fn usable(gsi: u32) -> bool {
+pub(in crate::arch) fn usable(gsi: u32) -> bool {
     !crate::acpi::info().gsi_is_isa(gsi) && super::apic::has_gsi(gsi)
 }
 
 /// Bind `gsi` for the PCI function `config`. The caller holds the PCI function lock and
 /// has checked that the caller owns it, so retirement cannot pass in between.
-pub(super) fn bind(
+pub(in crate::arch) fn bind(
     config: u64, gsi: u32, mode: u64, notification: TryArc<Notification>, bits: u64,
 ) -> Result<(), CapError> {
     if mode & !(MODE_LEVEL | MODE_ACTIVE_LOW) != 0 || bits == 0 || !usable(gsi) {
@@ -104,7 +104,7 @@ pub(super) fn bind(
 }
 
 /// The driver serviced the device: unmask a level line that fired.
-pub(super) fn ack(config: u64) -> Result<(), CapError> {
+pub(in crate::arch) fn ack(config: u64) -> Result<(), CapError> {
     let mut lines = LINES.lock();
     let line = lines.iter_mut().flatten().find(|line| line.config == config).ok_or(CapError::Denied)?;
     if line.stormed {
@@ -121,7 +121,7 @@ pub(super) fn ack(config: u64) -> Result<(), CapError> {
 }
 
 /// Mask and forget `config`'s line. False if it had none.
-pub(super) fn unbind(config: u64) -> bool {
+pub(in crate::arch) fn unbind(config: u64) -> bool {
     let line = {
         let mut lines = LINES.lock();
         let Some(slot) = lines.iter_mut().find(|slot| slot.as_ref().is_some_and(|l| l.config == config)) else {
@@ -135,7 +135,7 @@ pub(super) fn unbind(config: u64) -> bool {
     true
 }
 
-pub(super) fn dispatch(vector: u8) {
+pub(in crate::arch) fn dispatch(vector: u8) {
     dispatch_at(vector, crate::time::ticks());
 }
 
@@ -170,7 +170,7 @@ fn dispatch_at(vector: u8, tick: u64) {
 /// GL504's GSI 119, active-low), and its real interrupt masked the pin between the test's
 /// writes and readbacks. Anything it raises is delivered after `unbind`, to an empty slot.
 #[cfg(feature = "selftest")]
-pub(super) fn test_lines() -> bool {
+pub(in crate::arch) fn test_lines() -> bool {
     use super::apic::{RTE_ACTIVE_LOW, RTE_LEVEL, RTE_MASKED, read_gsi};
     let _irqs_off = crate::sync::IrqGuard::new();
     let Some(gsi) = super::apic::last_gsi().filter(|&gsi| usable(gsi)) else {

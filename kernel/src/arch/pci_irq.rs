@@ -4,10 +4,8 @@ use crate::cap::{CapError, rights};
 use crate::ipc::Notification;
 use crate::mm::tryarc::TryArc;
 use crate::sync::Mutex;
+use super::msi::{self, SLOTS};
 use core::sync::atomic::{AtomicU64, Ordering};
-
-pub(super) const FIRST: u8 = 64;
-pub(super) const LAST: u8 = 71;
 
 const IRQ_LIMIT_PER_TICK: u16 = 256;
 const WORKER_STARTING: u64 = u64::MAX;
@@ -109,7 +107,7 @@ struct Binding {
     bits: u64,
     active: bool,
     #[cfg(feature = "selftest")]
-    apic: u32,
+    target: u32,
 }
 
 impl Drop for Binding {
@@ -118,20 +116,20 @@ impl Drop for Binding {
     }
 }
 
-// Vectors remain reserved for the same function until reboot. An old
+// Slots remain reserved for the same function until reboot. An old
 // interrupt can never become a notification for a different function.
-static ROUTES: Mutex<[Option<Route>; (LAST - FIRST + 1) as usize]> =
-    Mutex::new([const { None }; (LAST - FIRST + 1) as usize]);
+static ROUTES: Mutex<[Option<Route>; SLOTS]> = Mutex::new([const { None }; SLOTS]);
 
-/// Reserve a vector for `config` and install an inactive binding. The
-/// binding delivers nothing until `activate`. A failed caller leaves the
+/// Reserve a slot for `config` and install an inactive binding. Returns the
+/// message (address, data) that interrupts the calling core for it. The binding delivers nothing until `activate`. A failed caller leaves the
 /// binding for retirement (`unbind`) to clear.
 pub(super) fn reserve(
     config: u64, owner: u64, control: Control, notification: TryArc<Notification>, bits: u64,
-) -> Result<u8, CapError> {
+) -> Result<(u64, u16), CapError> {
     let mut routes = ROUTES.lock();
     let index = routes.iter().position(|route| route.as_ref().is_some_and(|r| r.config == config))
         .or_else(|| routes.iter().position(Option::is_none)).ok_or(CapError::NoMemory)?;
+    let message = msi::message(index).ok_or(CapError::Denied)?;
     let route = routes[index].get_or_insert(Route { config, binding: None });
     if route.binding.is_some() {
         return Err(CapError::Busy);
@@ -142,9 +140,9 @@ pub(super) fn reserve(
         control, owner, notification, bits, active: false,
         budget: InterruptBudget::default(), retirement_pending: false,
         #[cfg(feature = "selftest")]
-        apic: super::apic::lapic_id(),
+        target: msi::test_target(),
     });
-    Ok(FIRST + index as u8)
+    Ok(message)
 }
 
 /// Start delivering interrupts for the binding that `reserve` installed.
@@ -159,10 +157,10 @@ pub(super) fn activate(config: u64) -> bool {
 
 pub(super) fn bind(
     config: u64, owner: u64, control: Control, notification: TryArc<Notification>, bits: u64,
-    program: impl FnOnce(u8) -> bool,
+    program: impl FnOnce((u64, u16)) -> bool,
 ) -> Result<(), CapError> {
-    let vector = reserve(config, owner, control, notification, bits)?;
-    if !program(vector) || !activate(config) {
+    let message = reserve(config, owner, control, notification, bits)?;
+    if !program(message) || !activate(config) {
         return Err(CapError::Denied);
     }
     Ok(())
@@ -174,14 +172,14 @@ pub(super) fn unbind(config: u64) -> Option<Control> {
     Some(binding.control)
 }
 
-pub(super) fn dispatch(vector: u8) {
-    dispatch_at(vector, crate::time::ticks());
+pub(super) fn dispatch(slot: usize) {
+    dispatch_at(slot, crate::time::ticks());
 }
 
-fn dispatch_at(vector: u8, tick: u64) {
+fn dispatch_at(slot: usize, tick: u64) {
     let wake = {
         let mut routes = ROUTES.lock();
-        let Some(binding) = routes[(vector - FIRST) as usize].as_mut()
+        let Some(binding) = routes.get_mut(slot).and_then(Option::as_mut)
             .and_then(|route| route.binding.as_mut()).filter(|binding| binding.active)
         else { return };
         match binding.budget.record(tick) {
@@ -217,17 +215,17 @@ pub(super) fn test_interrupt_budget() -> bool {
 }
 
 #[cfg(feature = "selftest")]
-pub(super) fn test_route(config: u64) -> Option<(u8, u32)> {
+pub(super) fn test_route(config: u64) -> Option<(usize, u32)> {
     ROUTES.lock().iter().enumerate().find_map(|(index, route)| {
         let binding = route.as_ref().filter(|r| r.config == config)?.binding.as_ref().filter(|binding| binding.active)?;
-        Some((FIRST + index as u8, binding.apic))
+        Some((index, binding.target))
     })
 }
 
 #[cfg(feature = "selftest")]
-pub(super) fn test_dispatch_storm(vector: u8) {
+pub(super) fn test_dispatch_storm(slot: usize) {
     let tick = crate::time::ticks();
     for _ in 0..=IRQ_LIMIT_PER_TICK {
-        dispatch_at(vector, tick);
+        dispatch_at(slot, tick);
     }
 }
