@@ -372,9 +372,10 @@ Known differences from Linux:
 * Nobody can connect to a Linux program: `listen`, and `bind` to a port of one's own choice, give `EACCES`. Connections to
   127.0.0.1 are refused, also between the programs of one command.
 * No IPv6 (`EAFNOSUPPORT`), raw sockets, `ping`, broadcast or multicast, and no list of network interfaces.
-* A socket stays with the process that opened it. After `fork` it can be closed in the copy, and any other use gives
-  `EOPNOTSUPP`. It cannot be sent with `SCM_RIGHTS` either. A server that opens a connection and leaves it to a child does not work.
-* `TCP_NODELAY`, `SO_KEEPALIVE` and `SO_LINGER` are accepted and do nothing: small pieces can wait for the answer to the one before.
+* A process gets at most 15 network sockets from the one that made it with `fork`, or that starts it, and more if there is no
+  console to pass on. Any use of the others but closing them gives `EOPNOTSUPP`. Options and time limits that one process sets
+  later are not seen by the other. A network socket cannot be sent with `SCM_RIGHTS`.
+* `SO_KEEPALIVE`, `SO_LINGER` and `TCP_CORK` are accepted and do nothing.
 * A UDP socket hears only the latest 16 machines and ports that it has sent to, and loses what does not fit in 64 KiB.
 * All programs of one command have 32 network sockets together.
 

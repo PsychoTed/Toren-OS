@@ -20,7 +20,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use libtoren::{CopyStart, Deadline, Error, Notification, window};
 use linux_image::PAGE;
-use toren_linux::{Bases, Exception, HostError, Outcome, Registers, Status};
+use toren_linux::{Bases, Exception, HostError, Network, Outcome, Registers, Status};
 
 /// What a process can have (docs/ABI.md, `thread_create`).
 pub const THREADS: usize = 16;
@@ -333,7 +333,11 @@ pub fn go_on(place: usize, number: u64, registers: &mut Registers) {
         fail("a copy of the program has nothing to do");
     };
     let pid = start.pid();
-    if let Err(e) = host.become_copy(pid) {
+    let sockets = match &start {
+        Start::Child(_) => process.sockets(),
+        Start::Program(_, spawn) => spawn.sockets(),
+    };
+    if let Err(e) = host.become_copy(pid, &sockets) {
         fail(&alloc::format!(
             "a copy of the program cannot start ({e:?})"
         ));
@@ -505,7 +509,7 @@ impl Runtime {
     fn fork(&mut self, registers: &mut Registers) -> Outcome {
         let Runtime { process, host, .. } = self;
         let child = host.shared.fork(process.holds()).and_then(|(pid, place)| {
-            host.copy(place, Start::Child(pid))
+            host.copy(place, Start::Child(pid), process.sockets())
                 .inspect_err(|_| host.shared.undo_fork(pid, place))
                 .map(|()| pid)
         });
@@ -520,15 +524,15 @@ impl Runtime {
             fail("no program to start");
         };
         let pid = host.shared.member.pid();
-        spawn.moved_out(host);
+        let sockets = spawn.kept_sockets();
         match host.shared.member.move_out(spawn.holds()) {
             Ok(place) => {
-                if host
-                    .copy(place, Start::Program(pid, Box::new(spawn)))
-                    .is_err()
-                {
+                let held = spawn.sockets();
+                let start = Start::Program(pid, Box::new(spawn));
+                if host.copy(place, start, sockets).is_err() {
                     host.shared.lost(place);
                 }
+                held.into_iter().for_each(|id| host.net.release(id));
             }
             Err(_) => {
                 spawn.give_up(host);

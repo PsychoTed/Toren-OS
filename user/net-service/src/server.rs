@@ -216,7 +216,7 @@ fn serve(clients: Endpoint, drivers: Endpoint, wall: Option<Handle>) -> Result<(
         }
         if ready != 0 {
             let stack = link.as_mut().map(|link| &mut *link.stack);
-            ready = doors.serve(ready, stack, clock_get()?)?;
+            ready = doors.serve(ready, stack, wake, clock_get()?)?;
             // What the programs sent goes out at once.
             again = true;
         }

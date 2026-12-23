@@ -2,6 +2,7 @@
 
 //! The program's file descriptors, and the open files they stand for.
 
+use crate::NetSocket;
 use crate::inet::Inet;
 use crate::paths::Location;
 use crate::ready::Epoll;
@@ -66,7 +67,7 @@ pub enum Object {
     Device(Device),
     Pipe(Pipe, End),
     Socket(Socket),
-    /// A socket for the network. Only the process that made it can use it.
+    /// A socket for the network.
     Inet(Inet),
     /// `eventfd`. Reading takes all of the value, or one at a time.
     Counter {
@@ -89,6 +90,13 @@ impl Object {
         match self {
             Object::Pipe(pipe, own) if *own == end => Some(*pipe),
             Object::Socket(socket) => socket.pipe(end),
+            _ => None,
+        }
+    }
+
+    fn inet_socket(&self) -> Option<NetSocket> {
+        match self {
+            Object::Inet(inet) => Some(inet.socket),
             _ => None,
         }
     }
@@ -318,7 +326,19 @@ impl Descriptors {
         })
     }
 
-    /// Give those back that were held for a copy of the table in another process, which cannot use them.
+    /// The program's sockets for the network, each as often as it holds them.
+    pub(crate) fn inet_sockets(&self) -> impl Iterator<Item = NetSocket> {
+        let opens = self.opens.iter().flatten();
+        opens.filter_map(|(open, _)| open.object.inet_socket())
+    }
+
+    /// Those that `execve` leaves open.
+    pub(crate) fn kept_inet_sockets(&self) -> impl Iterator<Item = NetSocket> {
+        let kept = (0..self.end()).filter(|fd| self.close_on_exec(*fd) == Ok(false));
+        kept.filter_map(|fd| self.get(fd).ok()?.object.inet_socket())
+    }
+
+    /// Give those back that were held for a copy of the table in another process, which has its own.
     pub(crate) fn release_inet(&self, host: &mut impl Host) {
         for (open, _) in self.opens.iter().flatten() {
             if let Object::Inet(inet) = &open.object

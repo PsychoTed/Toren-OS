@@ -10,9 +10,12 @@
 mod call;
 
 use call::call;
+use std::fs::{self, Permissions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
-use std::process::{ExitCode, exit};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::PermissionsExt;
+use std::process::{Command, ExitCode, exit};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use std::{env, io, thread};
@@ -61,6 +64,7 @@ fn two_threads(server: SocketAddr) -> io::Result<()> {
 fn without_waiting(server: SocketAddr) -> io::Result<()> {
     let mut stream = TcpStream::connect(server)?;
     stream.set_nodelay(true)?;
+    assert!(stream.nodelay()?);
     stream.set_nonblocking(true)?;
     let error = stream.read(&mut [0; 8]).expect_err("nothing was asked");
     assert_eq!(error.kind(), ErrorKind::WouldBlock);
@@ -75,23 +79,120 @@ fn without_waiting(server: SocketAddr) -> io::Result<()> {
     Ok(())
 }
 
-/// A copy of this program, while it has a connection.
+/// A copy of this program asks on the connection that it was given, and this one reads the answer.
 fn with_a_copy(server: SocketAddr) -> io::Result<()> {
     let mut stream = TcpStream::connect(server)?;
+    // Each copy that ends leaves nothing behind in the network service, which has room for four at a time.
+    for _ in 0..6 {
+        let pid = call(FORK, [0; 6]);
+        if pid == 0 {
+            stream.set_read_timeout(Some(Duration::from_millis(10)))?;
+            let nothing = stream.read(&mut [0; 8]);
+            exit(i32::from(nothing.is_ok()));
+        }
+        assert_eq!(wait(pid), 0);
+    }
     let pid = call(FORK, [0; 6]);
     if pid == 0 {
-        // What the copy does with the connection differs from Linux (docs/COMPATIBILITY.md), closing it does not.
-        drop(stream);
-        let page = page(server, "/copy").unwrap_or_else(|e| format!("{:?}\n", e.kind()));
-        println!("the copy: {}", question(&page));
-        exit(0);
+        exit(i32::from(
+            stream.write_all(b"GET /copy HTTP/1.0\r\n").is_err(),
+        ));
     }
-    assert!(pid > 0, "fork: {pid}");
-    call(WAIT4, [pid as usize, 0, 0, 0, 0, 0]);
-    stream.write_all(b"GET /b HTTP/1.0\r\n\r\n")?;
+    assert_eq!(wait(pid), 0);
+    stream.write_all(b"\r\n")?;
     let mut page = String::new();
     stream.read_to_string(&mut page)?;
-    println!("after it: {}", question(&page));
+    println!("the copy: {}", question(&page));
+    Ok(())
+}
+
+fn wait(pid: isize) -> i32 {
+    assert!(pid > 0, "fork: {pid}");
+    let mut status = 0i32;
+    let at = &raw mut status as usize;
+    call(WAIT4, [pid as usize, at, 0, 0, 0, 0]);
+    status
+}
+
+// A program that writes its question to its standard input, and then waits for the first bytes of the answer.
+std::arch::global_asm!(
+    ".pushsection .rodata",
+    "small_start:",
+    "xor edi, edi",
+    "lea rsi, [rip + 2f]",
+    "mov edx, 23",
+    "mov eax, 1",
+    "syscall",
+    "xor edi, edi",
+    "sub rsp, 16",
+    "mov rsi, rsp",
+    "mov edx, 4",
+    "xor eax, eax",
+    "syscall",
+    "lea edi, [rax - 4]",
+    "mov eax, 60",
+    "syscall",
+    "2: .ascii \"GET /other HTTP/1.0\\r\\n\\r\\n\"",
+    "small_end:",
+    ".popsection",
+);
+
+unsafe extern "C" {
+    static small_start: u8;
+    static small_end: u8;
+}
+
+/// An executable file for it.
+fn small_program() -> Vec<u8> {
+    const AT: u64 = 0x40_0000;
+    const HEADERS: u64 = 64 + 56;
+    // SAFETY: the two labels are the ends of the same read-only bytes.
+    let code = unsafe {
+        let (start, end) = (&raw const small_start, &raw const small_end);
+        std::slice::from_raw_parts(start, end.offset_from(start) as usize)
+    };
+    let mut file = b"\x7fELF\x02\x01\x01".to_vec();
+    file.resize(16, 0);
+    let mut put = |value: u64, size: usize| file.extend(&value.to_le_bytes()[..size]);
+    // For x86-64, starting behind the headers, with one of the second kind and none of the third.
+    let header = [
+        (2, 2),
+        (62, 2),
+        (1, 4),
+        (AT + HEADERS, 8),
+        (64, 8),
+        (0, 8),
+        (0, 4),
+    ];
+    let sizes = [(64, 2), (56, 2), (1, 2), (64, 2), (0, 2), (0, 2)];
+    let size = HEADERS + code.len() as u64;
+    let segment = [
+        (1, 4),
+        (5, 4),
+        (0, 8),
+        (AT, 8),
+        (AT, 8),
+        (size, 8),
+        (size, 8),
+        (4096, 8),
+    ];
+    for (value, size) in header.into_iter().chain(sizes).chain(segment) {
+        put(value, size);
+    }
+    file.extend(code);
+    file
+}
+
+/// Another program gets the connection as its standard input, as from a server that starts one for each.
+fn with_another_program(server: SocketAddr) -> io::Result<()> {
+    let mut stream = TcpStream::connect(server)?;
+    fs::write("./small", small_program())?;
+    fs::set_permissions("./small", Permissions::from_mode(0o755))?;
+    let input = OwnedFd::from(stream.try_clone()?);
+    let status = Command::new("./small").stdin(input).status()?;
+    let mut page = String::from("HTTP");
+    stream.read_to_string(&mut page)?;
+    println!("another program: {status}, {}", question(&page));
     Ok(())
 }
 
@@ -105,6 +206,7 @@ fn get(server: SocketAddr) -> io::Result<()> {
     two_threads(server)?;
     without_waiting(server)?;
     with_a_copy(server)?;
+    with_another_program(server)?;
     let nobody = SocketAddr::new(server.ip(), 81);
     println!(
         "nobody there: {:?}",

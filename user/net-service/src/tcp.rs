@@ -3,8 +3,8 @@
 //! connection ended, and the limits. No system calls: `crate::doors` gives them to the programs.
 
 use crate::protocol::{
-    CAN_READ, CAN_WRITE, CONNECTED, CONNECTING, ENDED, ERR_BUSY, ERR_NOT_CONNECTED, ERR_OFFLINE,
-    ERR_REFUSED, ERR_RESET, ERR_TIMEOUT, ERR_WAIT, SocketState, UNCONNECTED,
+    CAN_READ, CAN_WRITE, CONNECTED, CONNECTING, ENDED, ERR_BUSY, ERR_MALFORMED, ERR_NOT_CONNECTED,
+    ERR_OFFLINE, ERR_REFUSED, ERR_RESET, ERR_TIMEOUT, ERR_WAIT, NO_DELAY, SocketState, UNCONNECTED,
 };
 use alloc::vec::Vec;
 use smoltcp::iface::{Interface, SocketHandle, SocketSet};
@@ -130,7 +130,7 @@ impl Connections {
         }
         let connection = self.0[id].as_mut().ok_or(ERR_NOT_CONNECTED)?;
         if connection.phase != Phase::Unconnected {
-            return Err(crate::protocol::ERR_MALFORMED);
+            return Err(ERR_MALFORMED);
         }
         let socket = sockets.get_mut::<Socket<'_>>(connection.socket);
         let to = IpEndpoint::new(IpAddress::Ipv4(remote.0), remote.1);
@@ -141,6 +141,21 @@ impl Connections {
         connection.phase = Phase::Connecting(now.saturating_add(CONNECT_NS));
         connection.state = socket.state();
         connection.remote = remote.0;
+        Ok(())
+    }
+
+    pub fn set_options(
+        &mut self,
+        id: usize,
+        sockets: &mut SocketSet<'_>,
+        options: u32,
+    ) -> Result<(), u32> {
+        let connection = self.0[id].as_ref().ok_or(ERR_NOT_CONNECTED)?;
+        if options & !NO_DELAY != 0 {
+            return Err(ERR_MALFORMED);
+        }
+        let socket = sockets.get_mut::<Socket<'_>>(connection.socket);
+        socket.set_nagle_enabled(options & NO_DELAY == 0);
         Ok(())
     }
 

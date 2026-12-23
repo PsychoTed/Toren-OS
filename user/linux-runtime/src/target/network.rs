@@ -6,6 +6,8 @@
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+use core::mem::ManuallyDrop;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE, Packet, header};
 use libtoren::{Deadline, Endpoint, Handle, Message, Notification, OwnedHandle, flags, rights};
 use protocol as np;
@@ -24,6 +26,8 @@ const DATAGRAM: usize = np::DATA_MAX - np::REMOTE_BYTES;
 struct Socket {
     door: OwnedHandle,
     transport: Transport,
+    /// [`NETWORK`] is raised when something changes. In a copy of a process only once it asks for the state.
+    is_watched: bool,
     holds: u32,
     /// The state when it was last asked for, and [`Net::news`] then.
     seen: Option<(u64, NetState)>,
@@ -35,6 +39,8 @@ pub struct Net {
     wake: Notification,
     sockets: BTreeMap<NetSocket, Socket>,
     last: NetSocket,
+    /// Those that go to the copy of the process that is being made, in the order of its handles.
+    handed: Vec<(NetSocket, OwnedHandle)>,
     /// How often [`NETWORK`] was raised. While it is the same, so are the sockets that a thread sleeps for:
     /// a change after that raises it again.
     news: u64,
@@ -58,7 +64,7 @@ fn error(code: u32) -> NetError {
     }
 }
 
-/// What a socket of another process looks like: at its end.
+/// What a socket looks like that a copy of the process did not get: at its end.
 const GONE: NetState = NetState {
     phase: Phase::Ended(Some(NetError::Elsewhere)),
     can_receive: true,
@@ -74,6 +80,7 @@ impl Net {
             wake,
             sockets: BTreeMap::new(),
             last: 0,
+            handed: Vec::new(),
             news: 0,
             buffer: Box::new([0; MAX_MESSAGE]),
         }
@@ -83,12 +90,70 @@ impl Net {
         self.service
     }
 
-    /// In a copy of the process, with what it got.
-    pub fn became(&mut self, service: Option<Handle>, wake: Notification) {
+    /// Prepare to hand `sockets` to a copy of the process, at most `most` of them. What is returned has to be
+    /// granted to it, in this order. Each is a capability of its own, so that the network service sees when
+    /// the copy ends.
+    pub fn hand_over(&mut self, sockets: Vec<NetSocket>, most: usize) -> Vec<Handle> {
+        for id in sockets {
+            let is_new = self.handed.iter().all(|(handed, _)| *handed != id);
+            if self.handed.len() < most
+                && is_new
+                && let Some(door) = self.sockets.get(&id).map(|socket| socket.door.handle())
+                && let Ok((_, Some(door))) = self.call(door, np::SHARE, [&[]; 2], None)
+            {
+                self.handed.push((id, door));
+            }
+        }
+        self.handed.iter().map(|(_, door)| door.handle()).collect()
+    }
+
+    /// The copy was made, or could not be.
+    pub fn handed_over(&mut self) {
+        self.handed.clear();
+    }
+
+    /// In a copy of the process, with what it got: `doors` for what was handed over. It has `holds`.
+    pub fn became(
+        &mut self,
+        service: Option<Handle>,
+        wake: Notification,
+        doors: impl Iterator<Item = OwnedHandle>,
+        holds: &[NetSocket],
+    ) {
         self.service = service;
         self.wake = wake;
         // The handles are numbers in the other process, and must not be closed here.
-        core::mem::forget(core::mem::take(&mut self.sockets));
+        let mut before = ManuallyDrop::new(core::mem::take(&mut self.sockets));
+        let handed = ManuallyDrop::new(core::mem::take(&mut self.handed));
+        for ((id, _), door) in handed.iter().zip(doors) {
+            let holds = holds.iter().filter(|held| *held == id).count() as u32;
+            if let Some(socket) = before.get_mut(id) {
+                let socket = Socket {
+                    door,
+                    transport: socket.transport,
+                    is_watched: false,
+                    holds,
+                    seen: None,
+                };
+                self.sockets.insert(*id, socket);
+            }
+        }
+    }
+
+    /// Have [`NETWORK`] raised from now on.
+    fn watch(&mut self, id: NetSocket) -> Result<(), NetError> {
+        let socket = self.sockets.get(&id).ok_or(NetError::Elsewhere)?;
+        if socket.is_watched {
+            return Ok(());
+        }
+        let door = socket.door.handle();
+        let wake = self.wake.0.derive(rights::SEND, flags::TRANSFERABLE);
+        let wake = wake.map_err(|_| NetError::Busy)?;
+        self.call(door, np::WATCH, [&NETWORK.to_le_bytes(), &[]], Some(&wake))?;
+        if let Some(socket) = self.sockets.get_mut(&id) {
+            socket.is_watched = true;
+        }
+        Ok(())
     }
 
     /// `bits` were raised for this process.
@@ -190,19 +255,18 @@ impl Network for Net {
         };
         let (_, door) = self.call(service, np::OPEN, [&kind.to_le_bytes(), &[]], None)?;
         let door = door.ok_or(NetError::Offline)?;
-        let wake = self.wake.0.derive(rights::SEND, flags::TRANSFERABLE);
-        let wake = wake.map_err(|_| NetError::Busy)?;
-        let bits = NETWORK.to_le_bytes();
-        self.call(door.handle(), np::WATCH, [&bits, &[]], Some(&wake))?;
         self.last += 1;
+        let id = self.last;
         let socket = Socket {
             door,
             transport,
+            is_watched: false,
             holds: 1,
             seen: None,
         };
-        self.sockets.insert(self.last, socket);
-        Ok(self.last)
+        self.sockets.insert(id, socket);
+        self.watch(id).inspect_err(|_| self.release(id))?;
+        Ok(id)
     }
 
     fn hold(&mut self, id: NetSocket) {
@@ -291,11 +355,17 @@ impl Network for Net {
         self.ask(id, np::FINISH, [&[]; 2]).map(drop)
     }
 
+    fn set_no_delay(&mut self, id: NetSocket, on: bool) -> Result<(), NetError> {
+        let options = if on { np::NO_DELAY } else { 0 };
+        self.ask(id, np::OPTIONS, [&options.to_le_bytes(), &[]])
+            .map(drop)
+    }
+
     fn state(&mut self, id: NetSocket) -> NetState {
-        let state = match self.look(id) {
+        let state = match self.watch(id).and_then(|()| self.look(id)) {
             Ok(state) => state,
             Err(NetError::Elsewhere) => return GONE,
-            // The network service is gone.
+            // The network service is gone, or full.
             Err(why) => NetState {
                 phase: Phase::Ended(Some(why)),
                 changes: [u32::MAX; 2],
