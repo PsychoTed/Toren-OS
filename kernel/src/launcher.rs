@@ -5,7 +5,8 @@
 //! capability (kind 12).
 //!
 //! Only the kernel creates the capability, and it cannot be passed on; the
-//! shell in user mode gets one (`crate::user_shell`). Its operations:
+//! shell in user mode gets one (`crate::user_shell`), and the log worker one that allows only
+//! [`OP_SAVE_LOG`]. The operations:
 //!
 //! - [`OP_PROGRAMS`]: the names of the boot modules that are programs;
 //! - [`OP_IMAGE`]: a private copy of one such module as a memory object,
@@ -63,21 +64,32 @@ pub const SESSION_MANAGED: u64 = 1;
 pub struct LauncherCap {
     /// For `cap list`.
     pub id: u64,
+    /// The one operation it allows; `None` = all of them.
+    only: Option<u64>,
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 impl LauncherCap {
     pub fn create() -> Option<TryArc<LauncherCap>> {
-        TryArc::new(LauncherCap { id: NEXT_ID.fetch_add(1, Ordering::Relaxed) }).ok()
+        Self::new(None)
+    }
+
+    /// A capability for operation `op` and no other.
+    pub fn only(op: u64) -> Option<TryArc<LauncherCap>> {
+        Self::new(Some(op))
+    }
+
+    fn new(only: Option<u64>) -> Option<TryArc<LauncherCap>> {
+        TryArc::new(LauncherCap { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), only }).ok()
     }
 }
 
-/// Whether handle `h` in `t` is a `launcher` capability with SEND: the
-/// syscall's error code otherwise.
-pub fn authorized(t: &Table, h: u32) -> Result<(), u64> {
+/// Whether handle `h` in `t` is a `launcher` capability with SEND that allows
+/// operation `op`: the syscall's error code otherwise.
+pub fn authorized(t: &Table, h: u32, op: u64) -> Result<(), u64> {
     match t.object(h, rights::SEND) {
-        Ok(Object::Launcher(_)) => Ok(()),
+        Ok(Object::Launcher(cap)) if cap.only.is_none_or(|only| only == op) => Ok(()),
         Ok(_) => Err(CAP_DENIED),
         Err(e) => Err(crate::ipc::cap_code(e)),
     }
@@ -322,12 +334,13 @@ fn operate(caller: &crate::process::Process, op: u64, raw: &[u8], out_len: usize
                 Err(e) => return Err(crate::ipc::cap_code(e)),
             };
             let saved = crate::usb_log::save(&text, req.arg >> 32);
-            let said = saved.as_ref().map_or_else(|why| why.as_bytes(), |name| name.as_bytes());
+            let said = saved.as_ref().map_or_else(|why| why.text().as_bytes(), |name| name.as_bytes());
             let mut out = Vec::new();
             out.try_reserve_exact(said.len()).map_err(|_| NO_MEMORY)?;
             out.extend_from_slice(said);
-            // The length of the file's name, or of why there is no file.
-            let failed = u64::from(saved.is_err()) << 32;
+            // The length of the file's name, or of why there is no file, and then the reason's
+            // number too (ABI 0.62).
+            let failed = saved.as_ref().map_or_else(|why| 1 << 32 | why.number() << 40, |_| 0);
             Ok(Answer { value: said.len() as u64 | failed, out })
         }
         _ => Err(INVALID_ARGUMENT),
@@ -353,7 +366,7 @@ pub fn sys_call(args: [u64; 6]) -> (u64, u64) {
     }
     let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
     let Ok(h) = u32::try_from(handle) else { return (INVALID_HANDLE, 0) };
-    if let Err(code) = authorized(p.caps(), h) {
+    if let Err(code) = authorized(p.caps(), h, op) {
         return (code, 0);
     }
     let mut raw = Vec::new();
@@ -392,10 +405,10 @@ pub fn test_cap_and_requests() -> bool {
     ) else {
         return false;
     };
-    let caps_ok = authorized(&t, good).is_ok()
-        && authorized(&t, weak).is_err()
-        && authorized(&t, wrong) == Err(CAP_DENIED)
-        && authorized(&t, good.wrapping_add(1000)).is_err()
+    let caps_ok = (OP_PROGRAMS..=OP_SAVE_LOG).all(|op| authorized(&t, good, op).is_ok())
+        && authorized(&t, weak, OP_KEYMAP).is_err()
+        && authorized(&t, wrong, OP_KEYMAP) == Err(CAP_DENIED)
+        && authorized(&t, good.wrapping_add(1000), OP_KEYMAP).is_err()
         && t.detach(&[good]).is_err();
     t.close_all();
     let mut req = [0u8; 16];

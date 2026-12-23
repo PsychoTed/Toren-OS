@@ -16,11 +16,24 @@ USER_FEATURES=gui-control-server/test-menu-trace` (tools/app-ci.py runs it).
 6. Importing it again changes nothing, and a file that is no theme is refused.
 7. Pressing the theme shows Night for 15 seconds, then Day is back. Pressed
    again and answered with Super+K, it stays.
+
+Then the page Logs, in a computer with a USB mouse, keyboard and stick, and a disk:
+
+8. Enter on the button that saves the logs, let go while the USB keyboard is away: the file is on
+   the stick, it is saved once, and mouse and keyboard are back.
+9. A click turns the hardware log off. After a restart it is off, and the page says so. Without a
+   stick the page says why nothing is saved.
 """
+import os
+import pathlib
+import subprocess
 import sys
+import tempfile
 import time
 
 from toren_qemu import Toren
+
+REPOSITORY = pathlib.Path(__file__).resolve().parent.parent
 
 NAME = "my-theme.toml"
 DIALOG = b'powerbox: semantics [Window "Save file"'
@@ -86,7 +99,110 @@ def import_file(toren, status, down=1):
     toren.wait_for("Status", status)
 
 
+def key(toren, name, down):
+    toren.qmp("input-send-event", {"events": [
+        {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": name}}}]})
+
+
+def status(toren):
+    return next(n.name for n in toren.tree() if n.role == "Status")
+
+
+def hardware_log(toren):
+    """Whether the kernel says that the hardware log is on."""
+    mark = len(toren.transcript)
+    command(toren, "log hw 1 --json")
+    return b'"on":true' in toren.transcript[mark:]
+
+
+def open_logs(toren):
+    toren.launch("settings")
+    toren.wait_for("Button", "Logs")
+    focus(toren, "Logs")
+    toren.key("ret")
+    toren.wait_for("Button", "Save the logs")
+
+
+def wait_usb_input(toren, mark=0):
+    """Until the USB driver that starts after `mark` has both the keyboard and the mouse."""
+    wait_text(toren, mark, b"USB: keyboard driver")
+    mark = bytes(toren.transcript).rfind(b"USB: keyboard driver")
+    for _ in range(2):
+        wait_text(toren, mark, b"report ring armed")
+        mark = toren.transcript.index(b"report ring armed", mark) + 1
+    time.sleep(1)
+
+
+def saved_files(stick):
+    """The names of the files on the stick's partition TOREN-LOGS, and what they hold."""
+    # Where tests/gpt_disk.py puts it.
+    image = f"{stick}@@{4096 * 512}"
+    listed = subprocess.run(["mdir", "-b", "-i", image, "::"], check=True, capture_output=True, text=True)
+    names = [line.removeprefix("::/") for line in listed.stdout.split()]
+    text = lambda name: subprocess.run(["mtype", "-i", image, f"::{name}"], check=True, capture_output=True, text=True)
+    return {name: text(name).stdout for name in names}
+
+
+def check_logs(iso, folder):
+    fat, stick, disk = (os.path.join(folder, name) for name in ("fat", "stick", "disk"))
+    with open(fat, "wb") as image:
+        image.truncate(64 * 1024 * 1024)
+    subprocess.run(["mformat", "-i", fat, "-T", "131072", "-h", "64", "-s", "32", "-F", "::"], check=True)
+    subprocess.run([sys.executable, "-I", REPOSITORY / "tests/gpt_disk.py", "stick", stick, fat], check=True)
+    usb = ["-device", "qemu-xhci,id=xhci", "-device", "usb-kbd,bus=xhci.0", "-device", "usb-mouse,bus=xhci.0"]
+    storage = ["-drive", f"if=none,id=stick,format=raw,file={stick}", "-device", "usb-storage,bus=xhci.0,drive=stick"]
+    with Toren(iso, disk=disk, devices=usb + storage) as toren:
+        wait_usb_input(toren)
+        open_logs(toren)
+        toren.wait_for("CheckBox", "Log what the hardware does", "checked")
+        focus(toren, "Save the logs")
+        mark = len(toren.transcript)
+        key(toren, "ret", True)
+        toren.wait_for("Status", "Saving the logs. Leave the USB stick in...")
+        wait_text(toren, mark, b"USB storage ")
+        key(toren, "ret", False)
+        toren.wait(lambda _: status(toren).startswith("Saved on the USB stick as "), timeout=120)
+        saved = status(toren).removeprefix("Saved on the USB stick as ")
+        wait_usb_input(toren, mark)
+        # A key that stays down is pressed again after half a second.
+        time.sleep(2)
+        if status(toren) != f"Saved on the USB stick as {saved}":
+            raise AssertionError(f"Enter is still down: {status(toren)}")
+        print("Settings: Enter saves the logs on the USB stick, once")
+
+        toren.home()
+        toren.click(toren.find("CheckBox", "Log what the hardware does"))
+        toren.wait(lambda nodes: not any("checked" in n.flags for n in nodes))
+        if hardware_log(toren):
+            raise AssertionError("the hardware log is still on")
+        print("Settings: a click with the USB mouse turns the hardware log off")
+    files = saved_files(stick)
+    if list(files) != [saved]:
+        raise AssertionError(f"not only {saved!r} on the stick: {list(files)}")
+    for text in ("Toren OS", "== log ==", "== log system ==", "== log hw ==", "xhci-driver"):
+        if text not in files[saved]:
+            raise AssertionError(f"{text!r} is not in the saved file")
+
+    with Toren(iso, disk=disk, devices=usb) as toren:
+        if hardware_log(toren):
+            raise AssertionError("the hardware log is on after a restart")
+        wait_usb_input(toren)
+        open_logs(toren)
+        time.sleep(1)
+        toren.wait(lambda nodes: not any("checked" in n.flags for n in nodes))
+        focus(toren, "Save the logs")
+        toren.key("ret")
+        toren.wait_for("Status", "No USB stick has a partition named TOREN-LOGS. Nothing was saved.")
+        print("Settings: the log is off after a restart, and without a stick the page says so")
+
+
 def main(iso):
+    with tempfile.TemporaryDirectory(prefix="toren-settings-") as folder:
+        check_logs(iso, folder)
+    check_themes(iso)
+
+
+def check_themes(iso):
     with Toren(iso) as toren:
         command(toren, "mkdir /user")
         command(toren, "settings set theme.corner_radius 13")

@@ -659,6 +659,10 @@ enum AliasAccess {
 }
 
 impl AliasAccess {
+    /// While a function is made ready for its driver. The driver of another one can be starting
+    /// meanwhile, and nobody tries again after `Busy`: the disk would be missing (DOS-260).
+    const START: Self = Self::Wait(RETIRE_ALIAS_TIMEOUT_NS);
+
     fn deadline(self, now: impl FnOnce() -> u64) -> Option<u64> {
         match self {
             Self::Immediate => None,
@@ -671,17 +675,13 @@ impl AliasAccess {
 static ALIAS_CONTENDED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-fn with_pci_alias<T>(
-    phys: u64, access: AliasAccess, operation: impl FnOnce() -> T,
-) -> Result<T, ClaimError> {
-    // Keep ownership through TLB invalidation, including the interval
-    // after the leaf is gone but before every CPU has dropped it.
+fn probe_slot(access: AliasAccess) -> Result<crate::sync::Guard<'static, ()>, ClaimError> {
     // A controller may sleep between MMIO accesses. Only time spent
     // acquiring the alias for this access counts against its lock budget.
     let deadline = access.deadline(super::monotonic_ns);
-    let probe = loop {
+    loop {
         if let Some(probe) = PROBE_SLOT.try_lock() {
-            break probe;
+            return Ok(probe);
         }
         let Some(deadline) = deadline else { return Err(ClaimError::Busy) };
         if super::monotonic_ns() >= deadline {
@@ -692,7 +692,15 @@ fn with_pci_alias<T>(
         // Retirement can run in a fault handler with interrupts disabled.
         super::smp_poll();
         core::hint::spin_loop();
-    };
+    }
+}
+
+fn with_pci_alias<T>(
+    phys: u64, access: AliasAccess, operation: impl FnOnce() -> T,
+) -> Result<T, ClaimError> {
+    // Keep ownership through TLB invalidation, including the interval
+    // after the leaf is gone but before every CPU has dropped it.
+    let probe = probe_slot(access)?;
     crate::arch::paging::map(PROBE_VA, phys, PAGE_SIZE, MapFlags::MMIO)
         .map_err(|error| {
             crate::println!("PCI: temporary PCI mapping failed: {:?}", error);
@@ -1215,7 +1223,7 @@ fn prepare_coherent_dma(config: u64) -> Result<(), ClaimError> {
     if no_snoop_disabled(read_ecam(config, offset as u64) as u16) {
         return Ok(());
     }
-    let verified = with_pci_alias(config, AliasAccess::Immediate, || {
+    let verified = with_pci_alias(config, AliasAccess::START, || {
         clear_no_snoop(|write| probe_config_halfword(offset, write))
     })?;
     if !verified {
@@ -1255,7 +1263,7 @@ fn route_shared_xhci_ports(function: &Function, to_xhci: bool, access: AliasAcce
 }
 
 fn prepare_xhci(function: &Function) -> Result<(), ClaimError> {
-    xhci_registers(function, AliasAccess::Immediate, XhciWrite::ReadBack, |size, access| {
+    xhci_registers(function, AliasAccess::START, XhciWrite::ReadBack, |size, access| {
         super::pci_xhci::handoff(
             size,
             access,
@@ -1267,7 +1275,7 @@ fn prepare_xhci(function: &Function) -> Result<(), ClaimError> {
             ),
         )
     })?;
-    disable_bus_master(function.config, AliasAccess::Immediate)?;
+    disable_bus_master(function.config, AliasAccess::START)?;
     // Give the driver a clean controller before it programs any rings.
     // Bus master activation requires PCIe drain status.
     if let Some(offset) = pcie_device_control(|reg| read_ecam(function.config, reg as u64))
@@ -1276,7 +1284,7 @@ fn prepare_xhci(function: &Function) -> Result<(), ClaimError> {
         if transactions_pending(read_ecam(function.config, offset as u64)) != Ok(false) {
             return Err(ClaimError::Handoff);
         }
-        xhci_registers(function, AliasAccess::Immediate, XhciWrite::NoReadBack, |size, access| {
+        xhci_registers(function, AliasAccess::START, XhciWrite::NoReadBack, |size, access| {
             super::pci_xhci::reset(size, access, super::monotonic_ns, || crate::sched::sleep_ms(1))
         })?;
     }
@@ -1293,19 +1301,19 @@ fn prepare_virtio(device: &Device, function: &Function) -> Result<(), ClaimError
     let mut read = |reg| read_ecam(function.config, reg as u64);
     let header = (read(0x0c) >> 16) as u8;
     if let Some(cap) = conventional_capability(&mut read, header, 0x11).map_err(|_| ClaimError::Handoff)?
-        && !with_pci_alias(function.config, AliasAccess::Immediate, || msix_off(cap + 2))?
+        && !with_pci_alias(function.config, AliasAccess::START, || msix_off(cap + 2))?
     {
         return Err(ClaimError::Handoff);
     }
-    reset_virtio(Some(device), function, AliasAccess::Immediate)?;
-    disable_bus_master(function.config, AliasAccess::Immediate)?;
+    reset_virtio(Some(device), function, AliasAccess::START)?;
+    disable_bus_master(function.config, AliasAccess::START)?;
     if let Some(offset) = pcie_device_control(|reg| read_ecam(function.config, reg as u64))
         .map_err(|_| ClaimError::Handoff)?
     {
         if transactions_pending(read_ecam(function.config, offset as u64)) != Ok(false) {
             return Err(ClaimError::Handoff);
         }
-        reset_virtio(Some(device), function, AliasAccess::Immediate)?;
+        reset_virtio(Some(device), function, AliasAccess::START)?;
     }
     prepare_coherent_dma(function.config)
 }
@@ -1338,12 +1346,12 @@ fn prepare_ahci(device: &Device, function: &Function) -> Result<(), ClaimError> 
     let msix = conventional_capability(&mut read, header, 0x11)
         .map_err(|_| step("capability list", ClaimError::Handoff))?;
     if let Some(cap) = msix
-        && !with_pci_alias(function.config, AliasAccess::Immediate, || msix_off(cap + 2))
+        && !with_pci_alias(function.config, AliasAccess::START, || msix_off(cap + 2))
             .map_err(|error| step("MSI-X off", error))?
     {
         return Err(step("MSI-X off", ClaimError::Handoff));
     }
-    bar_registers(function, slot, AliasAccess::Immediate, XhciWrite::ReadBack, |size, access| {
+    bar_registers(function, slot, AliasAccess::START, XhciWrite::ReadBack, |size, access| {
         super::pci_ahci::handoff(size, access, &mut super::monotonic_ns, &mut || crate::sched::sleep_ms(1), |bohc, elapsed| {
             crate::println!(
                 "PCI warning: {:04x}:{:02x}:{:02x}.{} AHCI BIOS ownership timed out (BOHC {:#x} after {} ms); forcing handoff",
@@ -1351,14 +1359,14 @@ fn prepare_ahci(device: &Device, function: &Function) -> Result<(), ClaimError> 
             )
         })
     }).map_err(|error| step("BIOS/OS handoff", error))?;
-    disable_bus_master(function.config, AliasAccess::Immediate)?;
+    disable_bus_master(function.config, AliasAccess::START)?;
     if let Some(offset) = pcie_device_control(|reg| read_ecam(function.config, reg as u64))
         .map_err(|_| step("PCIe capability", ClaimError::Handoff))?
         && transactions_pending(read_ecam(function.config, offset as u64)) != Ok(false)
     {
         return Err(step("PCIe transactions pending", ClaimError::Handoff));
     }
-    reset_ahci(function, AliasAccess::Immediate, &mut || crate::sched::sleep_ms(1))
+    reset_ahci(function, AliasAccess::START, &mut || crate::sched::sleep_ms(1))
         .map_err(|error| step("HBA reset", error))?;
     if !device.bar_matches(slot, bar) {
         return Err(step("ABAR changed by reset", ClaimError::Handoff));
@@ -1399,7 +1407,7 @@ fn prepare_lpss(device: &Device, function: &Function) -> Result<(), ClaimError> 
     if let Some(pm) = pm {
         let pmcsr = read(pm + 4) as u16;
         if pmcsr & 3 != 0 {
-            let state = with_pci_alias(function.config, AliasAccess::Immediate, || {
+            let state = with_pci_alias(function.config, AliasAccess::START, || {
                 probe_config_halfword(pm + 4, Some(pmcsr & !3))
             })?;
             // PCI PM 1.2, 5.6.1: 10 ms from D3hot to D0 before the next access.
@@ -1413,16 +1421,16 @@ fn prepare_lpss(device: &Device, function: &Function) -> Result<(), ClaimError> 
             }
         }
     }
-    disable_bus_master(function.config, AliasAccess::Immediate)?;
+    disable_bus_master(function.config, AliasAccess::START)?;
     if read_ecam(function.config, 4) as u16 & COMMAND_MEMORY == 0
-        && !with_pci_alias(function.config, AliasAccess::Immediate, || {
+        && !with_pci_alias(function.config, AliasAccess::START, || {
             let command = probe_command(None);
             probe_command(Some(command | COMMAND_MEMORY)) & COMMAND_MEMORY != 0
         })?
     {
         return Err(step("memory decode on", ClaimError::Handoff));
     }
-    stop_lpss(true, function, AliasAccess::Immediate, &mut || crate::sched::sleep_ms(1))
+    stop_lpss(true, function, AliasAccess::START, &mut || crate::sched::sleep_ms(1))
         .map_err(|error| step("controller registers", error))
 }
 
@@ -1533,7 +1541,7 @@ fn lpss_bar_write(config: u64, reg: usize, wide: bool, low: u32, high: u32) -> R
     let dword = |offset: usize| {
         u32::from(probe_config_halfword(offset, None)) | u32::from(probe_config_halfword(offset + 2, None)) << 16
     };
-    with_pci_alias(config, AliasAccess::Immediate, || {
+    with_pci_alias(config, AliasAccess::START, || {
         probe_config_dword(reg, low);
         if wide {
             probe_config_dword(reg + 4, high);
@@ -1564,19 +1572,19 @@ fn prepare_nvme(device: &Device, function: &Function) -> Result<(), ClaimError> 
     let mut read = |reg| read_ecam(function.config, reg as u64);
     let header = (read(0x0c) >> 16) as u8;
     if let Some(cap) = conventional_capability(&mut read, header, 0x11).map_err(|_| ClaimError::Handoff)?
-        && !with_pci_alias(function.config, AliasAccess::Immediate, || msix_off(cap + 2))?
+        && !with_pci_alias(function.config, AliasAccess::START, || msix_off(cap + 2))?
     {
         return Err(ClaimError::Handoff);
     }
-    disable_nvme(function, AliasAccess::Immediate, &mut || crate::sched::sleep_ms(1), false)?;
-    disable_bus_master(function.config, AliasAccess::Immediate)?;
+    disable_nvme(function, AliasAccess::START, &mut || crate::sched::sleep_ms(1), false)?;
+    disable_bus_master(function.config, AliasAccess::START)?;
     if let Some(offset) = pcie_device_control(|reg| read_ecam(function.config, reg as u64))
         .map_err(|_| ClaimError::Handoff)?
         && transactions_pending(read_ecam(function.config, offset as u64)) != Ok(false)
     {
         return Err(ClaimError::Handoff);
     }
-    disable_nvme(function, AliasAccess::Immediate, &mut || crate::sched::sleep_ms(1), false)?;
+    disable_nvme(function, AliasAccess::START, &mut || crate::sched::sleep_ms(1), false)?;
     if !device.bar_matches(slot, bar) {
         return Err(ClaimError::Handoff);
     }
@@ -2650,7 +2658,7 @@ fn memory_decode_on(function: &Function) -> Result<(), ClaimError> {
         register_span(bar).is_some_and(|span| platform_mmio(span.start, span.end)) && bridge_path_contains(&functions, function, bar)
     });
     let on = sound
-        && with_pci_alias(function.config, AliasAccess::Immediate, || {
+        && with_pci_alias(function.config, AliasAccess::START, || {
             let command = probe_command(None);
             command != u16::MAX && probe_command(Some(command | COMMAND_MEMORY)) & COMMAND_MEMORY != 0
         })?;
@@ -2671,7 +2679,7 @@ fn assign_root(
     let device = claim(address)?;
     let table = supervisor()?;
     let function = {
-        let _probe = PROBE_SLOT.try_lock().ok_or(ClaimError::Busy)?;
+        let _probe = probe_slot(AliasAccess::START)?;
         FUNCTIONS.lock()[device.index]
     };
     #[cfg(target_arch = "aarch64")]
@@ -2739,7 +2747,7 @@ fn assign_root(
     // Route only once a supervisor root exists. Before publishing the root,
     // no driver can access the controller and the assignment is exclusive.
     if function.class == XHCI_CLASS
-        && let Err(error) = route_shared_xhci_ports(&function, true, AliasAccess::Immediate)
+        && let Err(error) = route_shared_xhci_ports(&function, true, AliasAccess::START)
     {
         let _ = table.close(root);
         return Err(error);

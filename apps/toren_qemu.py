@@ -126,7 +126,7 @@ def parse(line):
 
 class Toren:
     def __init__(self, iso, qemu="qemu-system-x86_64", scale=100, memory="1G", disk=None,
-                 screen=None):
+                 screen=None, devices=()):
         """`disk`: a path to a raw image for the file service (see "A disk
         that outlives one run" in the module docstring), or None for a pool
         in RAM that is gone when QEMU stops."""
@@ -135,6 +135,8 @@ class Toren:
         # (width, height) of the output, such as (3840, 2160); None: QEMU's
         # default VGA, 1280x800.
         self.screen = screen
+        # More QEMU arguments, such as a USB controller with a stick.
+        self.devices = devices
         self.pool = None
         self.transcript = bytearray()
         self.app = None
@@ -146,13 +148,13 @@ class Toren:
     def __enter__(self):
         self.directory = tempfile.TemporaryDirectory(prefix="toren-qemu-")
         self.monitor = os.path.join(self.directory.name, "qmp")
-        devices = []
+        devices = list(self.devices)
         if self.disk is not None:
             if not os.path.exists(self.disk):
                 # Blank: the file service formats it (a virtio test disk only).
                 with open(self.disk, "wb") as image:
                     image.truncate(DISK_SIZE)
-            devices = ["-device", "pcie-root-port,id=virtio-port",
+            devices += ["-device", "pcie-root-port,id=virtio-port",
                        "-drive", f"if=none,id=tfs-disk,format=raw,file={self.disk}",
                        "-device", "virtio-blk-pci,bus=virtio-port,drive=tfs-disk,"
                        "disable-legacy=on,disable-modern=off",

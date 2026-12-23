@@ -967,6 +967,8 @@ stick, with the right one beside another, with two partitions named `TOREN-LOGS`
 stick that is pulled out during the write. After each the keyboard must work again. A SATA and an NVMe disk are there the
 whole time with a partition of the same name. At the end they and the sticks that were not written to must be unchanged to
 the last byte, and the right stick must hold one whole file and no change outside that partition.
+`apps/check-settings.py` saves from the Settings app, with a USB keyboard, mouse and stick, and checks that the choice about
+the hardware log is there after a restart.
 
 The QEMU case `usb-net` boots Toren with a USB network adapter on a network inside QEMU. `tests/usb_net.py` waits for the
 address, pings the router, unplugs the adapter, plugs it in again and pings once more.

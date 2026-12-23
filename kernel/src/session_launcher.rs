@@ -8,8 +8,9 @@ use super::{Grant, Module, SESSION_GUI_CAP, StartError, launch_display, start_mo
 use crate::cap::{Endpoint, Object, Table, rights};
 use crate::ipc::{self, Deadline, Pending, Received};
 use crate::process::{Process, SpawnError};
-use crate::programs::theme_import::Importer;
+use crate::programs::session_worker::Worker;
 use crate::programs::spawn::ChildRecordRef;
+use crate::programs::{log_worker, theme_import};
 use crate::{arch, display, sched, syscall};
 use alloc::sync::{Arc, Weak};
 
@@ -30,8 +31,15 @@ pub(super) const GRANT_FILES_RW: u32 = 1 << 3;
 /// `theme-import` (ADR-0043): the app may ask the theme import worker. The
 /// desktop's build gives it to the Settings app only.
 pub(super) const GRANT_THEME_IMPORT: u32 = 1 << 4;
-const GRANTS: u32 =
-    GRANT_SETTINGS_READ | GRANT_KEYMAP | GRANT_FILES | GRANT_FILES_RW | GRANT_THEME_IMPORT;
+/// `logs` (ADR-0046): the app may ask the log worker to turn the hardware log on or off and to save
+/// the logs on a USB stick. The desktop's build gives it to the Settings app only.
+pub(super) const GRANT_LOGS: u32 = 1 << 5;
+const GRANTS: u32 = GRANT_SETTINGS_READ
+    | GRANT_KEYMAP
+    | GRANT_FILES
+    | GRANT_FILES_RW
+    | GRANT_THEME_IMPORT
+    | GRANT_LOGS;
 /// The longest module name a request may carry (a startup block name).
 const NAME_MAX: usize = 24;
 /// Apps from the launcher that may run at once (ADR-0033 section 8). Each
@@ -120,7 +128,8 @@ pub(super) fn start(module: &'static Module) -> Result<Arc<Process>, StartError>
     let (object, receiver) = endpoint(&table)?;
     let claim = display::claim_session().map_err(StartError::Display)?;
     let compositor = launch_compositor(module, claim, object)?;
-    let importer = Importer::start();
+    let importer = theme_import::start();
+    log_worker::apply_saved_choice();
     let started = arch::monotonic_ns();
     let original = compositor.clone();
     if let Err(error) = sched::spawn("session-launcher", move || {
@@ -151,7 +160,7 @@ pub(super) fn start(module: &'static Module) -> Result<Arc<Process>, StartError>
                 Ok(replacement) => {
                     started = arch::monotonic_ns();
                     current = replacement;
-                    importer = Importer::start();
+                    importer = theme_import::start();
                     receiver = next_receiver;
                 }
                 Err(error) => {
@@ -259,7 +268,7 @@ fn serve(
     table: &Table,
     receiver: u32,
     admission: &mut Admission,
-    importer: Option<&Importer>,
+    importer: Option<&Worker>,
     stopping: &dyn Fn() -> bool,
 ) {
     let pending = Pending::new();
@@ -281,7 +290,7 @@ fn launch(
     table: &Table,
     pending: &Pending,
     admission: &mut Admission,
-    importer: Option<&Importer>,
+    importer: Option<&Worker>,
     request: &Received,
 ) -> Result<(), u64> {
     if request.count != 0 {
@@ -377,22 +386,26 @@ fn start_recorded(module: &'static Module, args: &str, grants: &[Grant], record:
 
 /// Start an app with its window capabilities and the grants its manifest
 /// asks for (`GRANT_*`, ADR-0036): settings read access, the keyboard
-/// layout as its argument and the theme import worker, when `importer` runs.
+/// layout as its argument, the theme import worker, when `importer` runs, and a log worker of its
+/// own.
 /// Nothing else, whatever the manifest says.
 pub(super) fn start_app(
-    module: &'static Module, requested: u32, gui: &[Grant], importer: Option<&Importer>,
+    module: &'static Module, requested: u32, gui: &[Grant], importer: Option<&Worker>,
     record: Option<&ChildRecordRef>,
 ) -> Result<Arc<Process>, StartError> {
     let mut grants = alloc::vec::Vec::new();
-    grants.try_reserve_exact(gui.len() + 2).map_err(|_| StartError::NoMemory)?;
+    grants.try_reserve_exact(gui.len() + 3).map_err(|_| StartError::NoMemory)?;
     grants.extend(gui.iter().map(|g| Grant { name: g.name, object: g.object.clone(), rights: g.rights, under: g.under, flags: g.flags }));
     if requested & GRANT_SETTINGS_READ != 0 {
         // Get and watch only (GUI-082): an app cannot change the theme or language.
         grants.extend(crate::settings::read_grant());
     }
     if requested & GRANT_THEME_IMPORT != 0 {
-        grants.extend(importer.map(Importer::app_grant));
+        grants.extend(importer.map(Worker::app_grant));
     }
+    // It ends with the app: from here on the app has the only sender.
+    let logs = if requested & GRANT_LOGS != 0 { log_worker::start() } else { None };
+    grants.extend(logs.as_ref().map(Worker::app_grant));
     let args = if requested & GRANT_KEYMAP != 0 { arch::keymap().code() } else { "" };
     start_recorded(module, args, &grants, record)
 }
@@ -587,7 +600,7 @@ pub(crate) fn test() -> bool {
         let parsed = parse(&request_bytes("some-app", all)) == Ok(("some-app", all))
             && parse(&request_bytes("app-2", 0)) == Ok(("app-2", 0))
             && [
-                request_bytes("some-app", 1 << 5),
+                request_bytes("some-app", 1 << 6),
                 request_bytes("some-app", GRANT_FILES_RW),
                 request_bytes(TERMINAL, GRANT_SETTINGS_READ),
                 request_bytes("Some-App", 0),
@@ -772,5 +785,5 @@ pub(crate) fn test() -> bool {
         && start_status(StartError::Spawn(SpawnError::Thread(
             sched::SpawnError::TooManyThreads,
         ))) == syscall::WOULD_BLOCK;
-    errors && test_restart_budget() && run() == Some(true) && super::theme_import::test()
+    errors && test_restart_budget() && run() == Some(true) && theme_import::test() && log_worker::test()
 }

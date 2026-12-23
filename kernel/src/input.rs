@@ -355,9 +355,30 @@ impl InputSource {
 struct Pushed {
     keys: [u16; PUSHED_KEYS],
     ring: RingIndex<PUSHED_KEYS>,
+    /// What the screen's owner believes is held down: keys by code (the extended ones from 128
+    /// on) and mouse buttons ([`release_pushed`]).
+    down: [u128; 2],
+    buttons: u8,
 }
 
-static PUSHED: Mutex<Pushed> = Mutex::new(Pushed { keys: [0; PUSHED_KEYS], ring: RingIndex::new() });
+static PUSHED: Mutex<Pushed> = Mutex::new(Pushed { keys: [0; PUSHED_KEYS], ring: RingIndex::new(), down: [0; 2], buttons: 0 });
+
+/// The input drivers are gone, and what was held down then would stay so for the screen's owner:
+/// nobody is left to report its release. The click that starts a save of the log is one.
+pub fn release_pushed() {
+    let (down, buttons) = {
+        let mut p = PUSHED.lock();
+        (core::mem::take(&mut p.down), p.buttons)
+    };
+    for (keys, extended) in down.into_iter().zip([0, EXTENDED]) {
+        for code in (1..128u16).filter(|&code| keys >> code & 1 != 0) {
+            push_keys(&[code | extended | KEY_RELEASE]);
+        }
+    }
+    if buttons != 0 {
+        push_pointer(0, 0, 0, buttons, 0);
+    }
+}
 
 /// Whether `entry` is a key entry `push_keys` accepts.
 pub fn valid_key_entry(entry: u16) -> bool {
@@ -376,6 +397,9 @@ pub fn push_keys(keys: &[u16]) -> bool {
         for &key in keys {
             let Some(at) = p.ring.push() else { return false };
             p.keys[at] = key;
+            let bit = 1 << (key & 0x7F);
+            let down = &mut p.down[usize::from(key & EXTENDED != 0)];
+            *down = if key & KEY_RELEASE == 0 { *down | bit } else { *down & !bit };
         }
     }
     // Through the queue also with an owner: older keys come first.
@@ -400,6 +424,10 @@ pub fn push_pointer(dx: i32, dy: i32, wheel: i32, changed: u8, down: u8) {
     let _routing = ROUTING.lock();
     if let Some(q) = crate::display::input_owner() {
         feed_waiting_ps2(q);
+        {
+            let mut p = PUSHED.lock();
+            p.buttons = p.buttons & !changed | down & changed;
+        }
         q.feed_pointer(dx, dy, wheel, changed, down);
     }
 }
@@ -684,6 +712,14 @@ pub fn test_input() -> bool {
     }
     check("leaks", crate::ipc::live_notifications() == notes);
     check("pump_woken", pump_is_woken());
+    // What a driver that is gone held down, and nothing else, is released once.
+    if crate::display::input_owner().is_none() {
+        push_keys(&[0x2A, 0x1E, 0x1E | KEY_RELEASE, 0x1D | EXTENDED]);
+        release_pushed();
+        release_pushed();
+        let left: [Option<u16>; 7] = core::array::from_fn(|_| pop_pushed());
+        check("released", left[4..] == [Some(0x2A | KEY_RELEASE), Some(0x1D | EXTENDED | KEY_RELEASE), None]);
+    }
     ok
 }
 
