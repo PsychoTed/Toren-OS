@@ -1125,6 +1125,45 @@ pub fn test_user_protect() -> bool {
     ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
 }
 
+/// Self-test of a program that starts copies of itself (ADR-0050): `elftest copy check` does all of
+/// it. The spawner has a budget of 4 and only the right to make copies.
+#[cfg(feature = "selftest")]
+pub fn test_user_copy() -> bool {
+    use crate::cap::{flags, rights};
+    use process::ExitStatus::Exited;
+    let Some(Target::Module(module)) = find_any("elftest") else { return false };
+    let threads = crate::sched::list().len();
+    let (kept, promised) = (crate::selftest::kept_frames(), crate::mm::frame::promised());
+    let mut ok = true;
+    for (personality, args, text) in [
+        (Personality::Native, "copy native", ""),
+        (Personality::Linux, "copy check", "elftest: copies work\n"),
+    ] {
+        let Some(spawner) = spawn::Spawner::create(4) else { return false };
+        let grant = Grant { name: "copier", object: Object::Spawner(spawner), rights: rights::EXECUTE | rights::GRANT, under: None, flags: flags::TRANSFERABLE };
+        let mut end = None;
+        let out = crate::syscall::capture_debug_write(|| {
+            if personality == Personality::Linux {
+                // One of the copies reads what it does not have.
+                crate::usertest::expect_user_fault();
+            }
+            let program = start_image(personality, module.name.as_str(), module.bytes(), args, &[grant], &[], None);
+            end = program.ok().and_then(|p| Some((p.wait(60_000)?, p.fault())));
+        });
+        if end.map(|(status, _)| status) != Some(Exited(0)) || out != text.as_bytes() {
+            crate::test::line(format_args!("user_copy {:?} {:?} {:?}", args, end, core::str::from_utf8(&out)));
+            ok = false;
+        }
+    }
+    let ended = crate::sched::wait_threads(threads, 3000);
+    let left = (crate::mm::frame::promised(), crate::selftest::kept_frames());
+    if !ended || left != (promised, kept) {
+        crate::test::line(format_args!("user_copy ended {ended}, promised {promised} and {}, frames {kept} and {}", left.0, left.1));
+        ok = false;
+    }
+    ok
+}
+
 /// Self-test of pages that become code while the program runs (ADR-0047):
 /// `elftest code <last access>` checks what is refused, then runs new code in
 /// the same place many times on two threads, and at last does something that

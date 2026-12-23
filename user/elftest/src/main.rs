@@ -15,6 +15,7 @@
 #![no_main]
 
 mod code;
+mod copy;
 mod upcall;
 mod vm;
 
@@ -605,6 +606,9 @@ extern "C" fn start(startup: *const u8) -> ! {
                 upcall::probe(right, what);
             }
             code::probe(right, args.strip_prefix(b"code ").unwrap_or(b""));
+        }
+        if &e[..len] == b"copier" {
+            copy::probe(u64::from(u32_at(e, 24)), args.strip_prefix(b"copy ").unwrap_or(b""));
         }
         if &e[..len] == b"vm-creator" {
             vm::probe(u64::from(u32_at(e, 24)), args.strip_prefix(b"vm ").unwrap_or(b""));

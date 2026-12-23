@@ -622,7 +622,18 @@ pub enum Access {
 pub enum UserPage {
     Untouched,
     At(u64),
+    Shared(u64),
 }
+
+/// What `UserTables::share` did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Share {
+    Nothing,
+    Done { flush: bool },
+}
+
+/// A program's own copy of a page that was shared (`UserTables::own`).
+pub struct OwnPage;
 
 /// What `UserTables::unmap` took away.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -684,6 +695,18 @@ impl UserTables {
         None
     }
     pub fn protect(&mut self, _virt: u64, _access: Access) {}
+    pub fn next_used(&self, _virt: u64, _end: u64) -> Option<u64> {
+        None
+    }
+    pub fn share(&mut self, _virt: u64, _copy: &mut UserTables) -> Result<Share, MapError> {
+        Err(MapError::OutOfMemory)
+    }
+    pub fn own(&mut self, _virt: u64) -> Option<OwnPage> {
+        None
+    }
+    pub fn put(&mut self, _virt: u64, _page: OwnPage) -> u64 {
+        0
+    }
     pub fn table_pages(&self) -> u64 {
         0
     }

@@ -315,8 +315,18 @@ None of these is only for Linux; [API.md](API.md) lists most of them for native 
    are made of them, and an **interruption** of a running program at a time or by another thread, for timers
    and `kill`. The runtime also reads and sets the interrupted thread's floating point state, because a
    signal handler gets it on its stack and may change it.
-6. **Copy-on-write clones** of memory (requirement 5) for `fork`. Not for `vfork` and
-   `posix_spawn`.
+6. **Copy-on-write clones** of memory (requirement 5) for `fork`: *done (ABI 0.58, `process_clone`,
+   [ADR-0050](adr/0050-a-copy-of-a-process-shares-its-pages.md))*. The runtime does not use it yet: what the programs share
+   after a `fork` needs [a service](#processes) first. `vfork` and `posix_spawn` need no copy. In QEMU without
+   hardware virtualization, so only the relation says something (a self-test kernel, the best of five, milliseconds):
+
+   | Memory in use | Share the pages | The copy then writes to 1 page in 16 | It writes to all | Copy all at once instead |
+   |---|---|---|---|---|
+   | 1 MiB | 0.37 | 0.42 | 1.1 | 1.3 |
+   | 8 MiB | 2.1 | 2.5 | 8.9 | 13.3 |
+   | 64 MiB | 16.9 | 20.5 | 77.4 | 108.4 |
+
+   The columns in the middle include the time to share. Not measured on a real computer yet.
 7. **More than 16 threads per process**. For threads that sleep and wake each other, notifications are enough.
    **Wait on an address** (requirement 3) would save calls, which is to be measured, and is needed for `futex` in
    shared memory.

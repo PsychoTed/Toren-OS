@@ -325,6 +325,22 @@ flag. It is the first part of ADR-0039's step 5, and the only one that is approv
 
 Self-tests `on_demand`, `on_demand_smp` (touches against changes and unmapping on several CPUs) and `user_demand` (`elftest`).
 
+## Pages shared until somebody writes (`process_clone`, ABI 0.58)
+
+`AddressSpace::copy` makes a new space with the caller's own pages, for a Linux program that starts a copy of itself
+([ADR-0050](adr/0050-a-copy-of-a-process-shares-its-pages.md)). It is the only thing that shares a page this way.
+
+- **Entries.** A shared page has the software bit `SHARED` and never `W`. Whether the program may write is in the software bit
+  `WRITABLE`, which `mem_protect` and `mem_read_only` change instead of `W`. A page that nobody has touched stays a promise,
+  one for each space.
+- **Owners.** The frame allocator's byte for the page has their number, from 2 to 100 (`frame::share`). `free_raw` lowers it, so
+  whatever gives a page back does not need to know that it was shared. For every owner after the first, one page is
+  promised.
+- **A write**, by the program or by the kernel for it (`copy_to_user`), goes to `AddressSpace::own`: the last owner gets `W` back,
+  any other gets one of the promised pages with a copy, and lets go of the old one after the TLB shootdown. It cannot fail.
+- **Pages of memory objects** are not shared this way and not in the copy.
+- Self-tests: `copy`, `copy_limits`, `copy_smp` and `user_copy`.
+
 ## Changing access (`mem_protect`, ABI 0.48)
 
 A program can take access to its own pages away and give it back: guard pages, memory that is reserved

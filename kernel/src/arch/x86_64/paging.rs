@@ -54,6 +54,9 @@ const W: u64 = 1 << 1;
 const U: u64 = 1 << 2;
 const PWT: u64 = 1 << 3;
 const PCD: u64 = 1 << 4;
+/// Accessed and dirty, which the CPU sets.
+const A: u64 = 1 << 5;
+const D: u64 = 1 << 6;
 const PS: u64 = 1 << 7;
 const G: u64 = 1 << 8;
 const NX: u64 = 1 << 63;
@@ -72,6 +75,11 @@ const CHANGEABLE: u64 = 1 << 10;
 const UNTOUCHED: u64 = 1 << 11;
 /// Software bit, only with `UNTOUCHED`: the program may read the page.
 const READABLE: u64 = 1 << 52;
+/// Software bit in a user-half leaf with a page: other processes may have the same page (`frame::share`),
+/// so the entry never has `W`. `WRITABLE` says whether the program may write.
+const SHARED: u64 = 1 << 53;
+/// Software bit, only with `SHARED`: the program may write to the page, once it has its own copy.
+const WRITABLE: u64 = 1 << 54;
 const ADDR: u64 = 0x000f_ffff_ffff_f000;
 const HUGE: u64 = 2 * 1024 * 1024;
 
@@ -1014,6 +1022,23 @@ pub enum UserPage {
     Untouched,
     /// The physical page.
     At(u64),
+    /// Asked for writing: the physical page, which others may have too. `AddressSpace::own` first.
+    Shared(u64),
+}
+
+/// What `UserTables::share` did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Share {
+    /// Nothing there that is shared this way.
+    Nothing,
+    /// The copy has it too. With `flush`, a TLB may still have the right to write to the page.
+    Done { flush: bool },
+}
+
+/// A program's own copy of a page that was shared, not yet mapped (`UserTables::own`).
+#[must_use = "the page leaks, and the program has none"]
+pub struct OwnPage {
+    entry: u64,
 }
 
 impl UserTables {
@@ -1174,9 +1199,14 @@ impl UserTables {
     /// The page at `virt`, if the program may read (or write) it.
     pub fn page(&self, virt: u64, write: bool) -> Option<UserPage> {
         let e = self.leaf(virt)?.load(Ordering::Acquire);
-        let untouched = e & UNTOUCHED != 0;
-        let needed = if untouched { READABLE } else { P } | U | if write { W } else { 0 };
-        (e & needed == needed).then_some(if untouched { UserPage::Untouched } else { UserPage::At(e & ADDR) })
+        let (untouched, shared) = (e & UNTOUCHED != 0, e & SHARED != 0);
+        let writable = if shared { WRITABLE } else { W };
+        let needed = if untouched { READABLE } else { P } | U | if write { writable } else { 0 };
+        (e & needed == needed).then_some(match e & ADDR {
+            _ if untouched => UserPage::Untouched,
+            phys if shared && write => UserPage::Shared(phys),
+            phys => UserPage::At(phys),
+        })
     }
 
     /// Whether the program may run code at `virt`.
@@ -1200,12 +1230,96 @@ impl UserTables {
         Some(phys)
     }
 
+    /// The first address from `virt` and before `end` where the program has something, if any.
+    pub fn next_used(&self, mut virt: u64, end: u64) -> Option<u64> {
+        'next: while virt < end {
+            let mut t = self.root;
+            for level in (1..=3).rev() {
+                let e = entry(t, index(virt, level));
+                if e & P == 0 {
+                    let size = PAGE_SIZE << (9 * level);
+                    virt = (virt & !(size - 1)) + size;
+                    continue 'next;
+                }
+                t = e & ADDR;
+            }
+            if in_use(entry(t, index(virt, 0))) {
+                return Some(virt);
+            }
+            virt += PAGE_SIZE;
+        }
+        None
+    }
+
+    /// Give `copy` what this program has at `virt`, at the same address and with the same access: the
+    /// same page, which from now on nobody writes to (`SHARED`), or the promise of one. Nothing for
+    /// a page of a memory object. The answer says what the caller has to do.
+    pub fn share(&mut self, virt: u64, copy: &mut UserTables) -> Result<Share, MapError> {
+        let Some(leaf) = self.leaf(virt) else { return Ok(Share::Nothing) };
+        let e = leaf.load(Ordering::Acquire);
+        if e & UNTOUCHED != 0 {
+            if !copy.promise(1) {
+                return Err(MapError::OutOfMemory);
+            }
+            return match copy.add_leaf(virt, |root| map_entry(root, virt, e, true)) {
+                Ok(()) => Ok(Share::Done { flush: false }),
+                Err(error) => {
+                    copy.give_back(1);
+                    Err(error)
+                }
+            };
+        }
+        if !holds_page(e) || e & BORROWED != 0 {
+            return Ok(Share::Nothing);
+        }
+        let phys = e & ADDR;
+        if !frame::share(phys) {
+            return Err(MapError::OutOfMemory);
+        }
+        let shared = |e: u64| if e & W != 0 { e & !W | WRITABLE | SHARED } else { e | SHARED };
+        // Without the CPU's accessed and dirty bits, which nothing reads.
+        let entry = shared(e) & !(A | D);
+        if let Err(error) = copy.add_leaf(virt, |root| map_entry(root, virt, entry, true)) {
+            // SAFETY: the owner that `frame::share` added, whom no table names.
+            unsafe { frame::free_raw(phys, 0) };
+            return Err(error);
+        }
+        // The CPU may set A/D bits meanwhile (DOS-014).
+        leaf.update(Ordering::AcqRel, Ordering::Acquire, shared);
+        Ok(Share::Done { flush: e & W != 0 })
+    }
+
+    /// Before the program's first write to the shared page at `virt` (`page` said so). If no other
+    /// process has it any more, the program may write to it now. Else its entry is empty afterwards,
+    /// and what `put` needs comes back, for after a TLB shootdown. The program is an owner of the page
+    /// until then: a CPU that still reads it must not find what the next owner puts there.
+    pub fn own(&mut self, virt: u64) -> Option<OwnPage> {
+        let leaf = self.leaf(virt)?;
+        let e = leaf.load(Ordering::Acquire);
+        let entry = e & !(SHARED | WRITABLE | A | D) | W;
+        let shared = frame::is_shared(e & ADDR);
+        leaf.store(if shared { 0 } else { entry }, Ordering::Release);
+        shared.then_some(OwnPage { entry })
+    }
+
+    /// Put a copy where the shared page was, or the page itself if the others have let go of it
+    /// meanwhile, and return where it is in memory. The caller has held the space's lock since `own`, and no
+    /// TLB has the old entry.
+    pub fn put(&mut self, virt: u64, page: OwnPage) -> u64 {
+        let leaf = self.leaf(virt).expect("paging: the table of a shared page");
+        let old = page.entry & ADDR;
+        let phys = frame::own(old).map_or(old, frame::PhysicalBlock::into_raw);
+        // The copy is written before it can be seen.
+        leaf.store(page.entry & !ADDR | phys, Ordering::Release);
+        phys
+    }
+
     /// Take write access away from the page at `virt` for good: `protect`
     /// refuses it from now on. The caller does the TLB shootdown.
     pub fn remove_write(&mut self, virt: u64) {
         if let Some(leaf) = self.leaf(virt) {
             // Atomic: the CPU may set A/D bits at the same time (DOS-014).
-            leaf.fetch_and(!(W | CHANGEABLE), Ordering::AcqRel);
+            leaf.fetch_and(!(W | WRITABLE | CHANGEABLE), Ordering::AcqRel);
         }
     }
 
@@ -1246,6 +1360,9 @@ impl UserTables {
                 if e & UNTOUCHED != 0 {
                     let readable = if bits & P != 0 { READABLE } else { 0 };
                     e & !(READABLE | W | NX) | readable | bits & W | nx
+                } else if e & SHARED != 0 {
+                    let writable = if bits & W != 0 { WRITABLE } else { 0 };
+                    e & !(P | WRITABLE | NX) | bits & !W | writable | nx
                 } else {
                     e & !(P | W | NX) | bits | nx
                 }

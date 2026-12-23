@@ -38,7 +38,7 @@ use super::frame::{self, PhysicalBlock};
 use super::memobj::MemObject;
 use super::tryarc::TryArc;
 use super::{MapError, MapFlags, PAGE_SIZE};
-use crate::arch::paging::{Access, Removed, USER_END, UserPage, UserTables};
+use crate::arch::paging::{Access, Removed, Share, USER_END, UserPage, UserTables};
 use crate::sync::Mutex;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -307,11 +307,83 @@ impl AddressSpace {
             return false;
         }
         if !t.untouched(virt) {
+            if write && let Some(UserPage::Shared(phys)) = t.page(virt, true) {
+                self.own(&mut t, virt, phys);
+            }
             return true;
         }
         let pages = if t.translate(virt.wrapping_sub(PAGE_SIZE)).is_some() { TOUCH_AHEAD } else { 1 };
         // Stops at the first one that is there, is closed, or is not mapped.
         (0..pages).take_while(|i| t.touch(virt + i * PAGE_SIZE).is_some()).count() > 0
+    }
+
+    /// The program, or the kernel for it, is about to write to a page that other processes may have
+    /// too (`copy`): from now on it has one of its own. Returns where it is. Cannot fail, the memory was
+    /// promised when the page was shared.
+    ///
+    /// Another thread may be reading the old page. So the entry is empty until every CPU has
+    /// forgotten it: nobody sees the old contents after somebody wrote to the new.
+    fn own(&self, t: &mut UserTables, virt: u64, phys: u64) -> u64 {
+        let Some(page) = t.own(virt) else { return phys };
+        self.forget(virt, 1);
+        t.put(virt, page)
+    }
+
+    /// Every CPU that runs in this space forgets `pages` pages from `virt`. The caller has changed the
+    /// entries. A CPU that loads the space from now on finds the new ones: it marks itself before it
+    /// loads (`mark_active`), and a load empties its TLB, also for the program's own root
+    /// (`isolation::prepare`). One that has left has loaded another root.
+    fn forget(&self, virt: u64, pages: u64) {
+        // The entries are written before the mask is read, as `mark_active` does it the other way around.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        crate::arch::smp::tlb_shootdown_on(self.active.load(Ordering::SeqCst), virt, pages);
+    }
+
+    /// A new space with what the program has here, at the same addresses and with the same access, but
+    /// without the pages of memory objects (ADR-0050). Each page is shared until one of the two
+    /// writes to it (`own`). Both count it, and the memory for the copies is promised now.
+    ///
+    /// Other threads can go on meanwhile. For each page there is one moment when it is shared, and what
+    /// they write after that is not in the copy.
+    pub fn copy(&self, limit: u64) -> Result<Arc<AddressSpace>, MapNewError> {
+        let new = AddressSpace::new().map_err(MapNewError::Map)?;
+        let mut next = USER_MIN;
+        while next < USER_END {
+            // Always in this order. Nobody else has the new space.
+            let mut from = self.tables.lock();
+            let Some(start) = from.next_used(next, USER_END) else { break };
+            let mut to = new.tables.lock();
+            let end = (start + SHOOTDOWN_BATCH * PAGE_SIZE).min(USER_END);
+            let mut flush = false;
+            let mut result = Ok(());
+            let mut at = Some(start);
+            while let Some(virt) = at {
+                match from.share(virt, &mut to) {
+                    Ok(Share::Nothing) => {}
+                    Ok(Share::Done { flush: f }) => {
+                        flush |= f;
+                        new.pages.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(MapError::OutOfMemory) => result = Err(MapNewError::NoMemory),
+                    Err(e) => result = Err(MapNewError::Map(e)),
+                }
+                if result.is_err() {
+                    break;
+                }
+                at = from.next_used(virt + PAGE_SIZE, end);
+            }
+            if flush {
+                // Before anybody can get a page of its own here: another CPU might still write to
+                // the shared one.
+                self.forget(start, (end - start) / PAGE_SIZE);
+            }
+            result?;
+            if new.pages.load(Ordering::Relaxed) + to.table_pages() > limit {
+                return Err(MapNewError::Quota);
+            }
+            next = end;
+        }
+        Ok(new)
     }
 
     /// Ta bort mappningen på `virt` och lämna tillbaka sidan, efter att alla
@@ -635,7 +707,7 @@ impl AddressSpace {
     /// (unmap tar samma lås), så kärnan rör aldrig en frigjord sida, och SMAP
     /// är på hela tiden: kärnan rör aldrig användaradresser direkt.
     pub fn copy_from_user(&self, src: u64, buf: &mut [u8]) -> Result<(), UserCopyError> {
-        self.copy(src, buf.len(), false, |off, page, n| {
+        self.copy_user(src, buf.len(), false, |off, page, n| {
             // SAFETY: sidan är mappad i rymden och kan inte frigöras medan
             // låset hålls; HHDM-adressen är kärnans egen.
             unsafe { core::ptr::copy_nonoverlapping(page, buf[off..].as_mut_ptr(), n) }
@@ -645,7 +717,7 @@ impl AddressSpace {
     /// Kopiera `data` till användarminne från `dst`. Varje sida måste vara
     /// skrivbar för programmet. Se `copy_from_user`.
     pub fn copy_to_user(&self, dst: u64, data: &[u8]) -> Result<(), UserCopyError> {
-        self.copy(dst, data.len(), true, |off, page, n| {
+        self.copy_user(dst, data.len(), true, |off, page, n| {
             // SAFETY: som ovan; sidan är skrivbar för programmet och ägs av rymden.
             unsafe { core::ptr::copy_nonoverlapping(data[off..].as_ptr(), page, n) }
         })
@@ -657,7 +729,7 @@ impl AddressSpace {
     ///
     /// An untouched page reads as zeroes without getting a page. A write
     /// gives it one, so at most 17 pages are zeroed with the lock held.
-    fn copy(&self, addr: u64, len: usize, write: bool, mut f: impl FnMut(usize, *mut u8, usize)) -> Result<(), UserCopyError> {
+    fn copy_user(&self, addr: u64, len: usize, write: bool, mut f: impl FnMut(usize, *mut u8, usize)) -> Result<(), UserCopyError> {
         if len == 0 {
             return Ok(());
         }
@@ -682,6 +754,7 @@ impl AddressSpace {
             let n = (PAGE_SIZE as usize - in_page).min(len - off);
             let phys = match state {
                 UserPage::At(phys) => phys,
+                UserPage::Shared(phys) => self.own(&mut t, virt & !(PAGE_SIZE - 1), phys),
                 UserPage::Untouched if write => t.touch(virt & !(PAGE_SIZE - 1)).ok_or(UserCopyError::NotMapped)?,
                 UserPage::Untouched => super::memobj::zero_page(),
             };

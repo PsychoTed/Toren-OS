@@ -54,6 +54,9 @@ pub const MODULE: &str = "shell";
 const RHAI: &str = "rhai-runner";
 /// Live children the shell may have at once.
 const CHILDREN: u32 = 16;
+/// Live copies that the Linux programs of one shell may have made of themselves, all together
+/// (`process_clone`, ADR-0050).
+const LINUX_COPIES: u32 = 32;
 /// The largest program image the shell is given (a boot file is copied
 /// into a memory object of the shell's own).
 const IMAGE_MAX: usize = 4 * 1024 * 1024;
@@ -111,11 +114,12 @@ pub fn start_on_pty() -> Result<(crate::mm::tryarc::TryArc<terminal::ConsoleHost
 fn start_module(name: &str, terminal: &crate::mm::tryarc::TryArc<Terminal>, script: bool) -> Result<Arc<crate::process::Process>, Error> {
     let Some(Target::Module(module)) = find_any(name) else { return Err(Error::NotInstalled) };
     let spawner = crate::programs::spawn::Spawner::create(CHILDREN).ok_or(Error::NoMemory)?;
+    let copier = crate::programs::spawn::Spawner::create(LINUX_COPIES).ok_or(Error::NoMemory)?;
     let power = crate::power::PowerCap::create().ok_or(Error::NoMemory)?;
     let mut grants = alloc::vec::Vec::new();
     let info = crate::sysinfo::SystemInfoCap::create().ok_or(Error::NoMemory)?;
     let launcher = crate::launcher::LauncherCap::create().ok_or(Error::NoMemory)?;
-    grants.try_reserve_exact(12).map_err(|_| Error::NoMemory)?;
+    grants.try_reserve_exact(13).map_err(|_| Error::NoMemory)?;
     grants.push(Grant { name: "console", object: Object::Console(terminal.clone()), rights: rights::READ | rights::WRITE, under: None, flags: flags::TRANSFERABLE });
     grants.push(Grant { name: "spawner", object: Object::Spawner(spawner), rights: rights::SEND, under: None, flags: 0 });
     grants.push(Grant { name: crate::power::CAP, object: Object::Power(power), rights: rights::SEND, under: None, flags: 0 });
@@ -124,6 +128,8 @@ fn start_module(name: &str, terminal: &crate::mm::tryarc::TryArc<Terminal>, scri
     // The shell hands it to the runtime of a Linux program (`linux`) and cannot
     // use it itself (ADR-0047).
     grants.push(Grant { name: "new-code", object: Object::NewCode, rights: rights::EXECUTE, under: None, flags: flags::TRANSFERABLE });
+    // Also only for that runtime: it can make copies of itself, and start nothing else (ADR-0050).
+    grants.push(Grant { name: "copier", object: Object::Spawner(copier), rights: rights::EXECUTE, under: None, flags: flags::TRANSFERABLE });
     // Without a file service the shell still runs; its file commands say so.
     let files = match crate::fs::shell_grant() {
         Ok(tfs) => {
