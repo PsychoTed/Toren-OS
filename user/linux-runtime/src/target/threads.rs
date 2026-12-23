@@ -476,6 +476,7 @@ fn wait(mut runtime: Guard, place: usize, key: u32) -> Guard {
         runtime = LOCK.take();
         if listens {
             runtime.host.shared.note(bits);
+            runtime.host.net.note(bits);
         }
         let threads = &mut runtime.host.threads;
         threads.known[place].sleeps = false;
@@ -494,7 +495,8 @@ impl Runtime {
     fn look(&mut self) {
         // A thread that listens hears it itself, and must not miss what it is woken with.
         if self.host.threads.listener.is_none() {
-            self.host.shared.look();
+            let bits = self.host.shared.look();
+            self.host.net.note(bits);
         }
         self.process.look(&mut self.host);
     }
@@ -518,6 +520,7 @@ impl Runtime {
             fail("no program to start");
         };
         let pid = host.shared.member.pid();
+        spawn.moved_out(host);
         match host.shared.member.move_out(spawn.holds()) {
             Ok(place) => {
                 if host

@@ -98,11 +98,12 @@ USB adapter / phone          Linux driver VM         native driver, if any
 * **Questions to a name server that a program wrote itself** (`user/net-service/src/names.rs`): Linux programs bring their
   own resolver, and ask port 53 of this machine (127.0.0.0/8) with an ordinary UDP socket. `net-service` checks that it
   is one plain question, gives it a number and a port that nobody can guess, and asks the network's name servers. The
-  answer comes to the same socket, and has to fit in one packet. One program can have four questions waiting. No program
-  uses it yet.
+  answer comes to the same socket, and has to fit in one packet. One program can have four questions waiting.
 * **A capability with fewer rights** (`LIMIT`) is what a program gets that the user starts. `net-service` makes it with the
   rights and a number of its own in the badge, and it cannot be turned into one with more. The program, with those it
   starts, may have 32 sockets and four waiting requests. The shell's `fetch` and `udp` use one too.
+* **Linux programs** started with `linux <program>` reach the internet, and the home network with `linux --home <program>`.
+  Their calls are translated in `linux/src/inet.rs` ([COMPATIBILITY.md](COMPATIBILITY.md#network)). In QEMU, Ubuntu's own `curl` fetched a page (2026-12-23).
 * Toren does not answer pings from others.
 * **The clock** (ADR-0056): `net-service` asks a time server when the machine comes online and every four to six hours,
   and sets the clock. It asks the servers that the network names (DHCP option 42), otherwise `time.cloudflare.com`, which
@@ -132,7 +133,7 @@ USB adapter / phone          Linux driver VM         native driver, if any
 3. **TCP and UDP sockets** for programs, with the per-program network capability ([ADR-0053](adr/0053-tcp-and-udp-for-programs.md)).
    **TCP and UDP to others work**: the shell command `fetch` shows a page over HTTP (no TLS yet, so not `https`), and `udp`
    sends one datagram and shows the answers. Left: names in `CONNECT` itself, broadcast, listening,
-   the rights in the app manifest, Linux programs.
+   the rights in the app manifest.
 4. The VM's network card plugs in here ([DRIVER_VM.md](DRIVER_VM.md) step 5).
 
 The VM steps do not wait for these.

@@ -269,13 +269,16 @@ impl Shared {
         self.link().listens = false;
     }
 
-    /// Whether others did something, without waiting.
-    pub fn look(&mut self) {
-        if !self.is_alone()
-            && let Ok(bits) = self.wake.wait(Deadline::Now)
-        {
+    /// What was raised for this process, without waiting.
+    pub fn look(&mut self) -> u64 {
+        if self.is_alone() {
+            return 0;
+        }
+        let bits = self.wake.wait(Deadline::Now).unwrap_or(0);
+        if bits != 0 {
             self.note(bits);
         }
+        bits
     }
 
     /// Before the program goes on.
@@ -289,7 +292,7 @@ impl Shared {
     /// Before threads sleep. Returns whether something may have changed since they looked: then they have to
     /// look again. If not, `wake` is raised at the next change.
     pub fn listen(&mut self) -> bool {
-        // Alone, only the keyboard can wake them, and the service passes that on in any case.
+        // Alone, only the keyboard and the network can wake them, and both raise `wake` in any case.
         if self.is_alone() {
             return false;
         }

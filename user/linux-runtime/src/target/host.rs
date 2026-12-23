@@ -3,6 +3,7 @@
 
 use super::heap::{MAP_ON_DEMAND, MAP_WRITE};
 use super::link::{Link, Shared};
+use super::network::Net;
 use super::threads::Threads;
 use super::{PAGE, SHARED};
 use crate::files::Service;
@@ -23,7 +24,7 @@ use libtoren::{
 use linux_image::input::{Input, Mode};
 use toren_linux::shared::{Member, is_in_memory};
 use toren_linux::{
-    Bases, Clock, Exception, ExtendedState, Host, HostError, Node, Protection, Registers,
+    Bases, Clock, Exception, ExtendedState, Host, HostError, Network, Node, Protection, Registers,
     SharedFile, Source, Spawn, Stream, Terminal,
 };
 
@@ -63,7 +64,8 @@ impl Start {
     }
 }
 
-/// The handles of a copy: for the service, its notification, and the [`Capabilities`].
+/// The handles of a copy: for the service, its notification, the [`Capabilities`], and the network. The last two
+/// are only there if this process has them.
 static HANDLES: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
 
 pub struct Toren {
@@ -80,6 +82,7 @@ pub struct Toren {
     /// What the user types.
     input: &'static Input,
     pub threads: Threads,
+    pub net: Net,
     /// When the library wants to look again ([`Host::interrupt_at`]), and whether that has changed
     /// since the threads that sleep were told.
     pub deadline: u64,
@@ -235,6 +238,7 @@ impl Toren {
         capabilities: Capabilities,
         input: &'static Input,
         threads: Threads,
+        net: Net,
     ) -> Toren {
         Toren {
             pages: Pages::default(),
@@ -245,6 +249,7 @@ impl Toren {
             output: Default::default(),
             input,
             threads,
+            net,
             deadline: u64::MAX,
             deadline_is_new: false,
             yields: false,
@@ -268,22 +273,25 @@ impl Toren {
             flags: flags::TRANSFERABLE,
         };
         let page = rights::READ | rights::WRITE | rights::MAP;
-        let own = |name, handle: &OwnedHandle, rights| SpawnGrant {
-            name,
-            handle: handle.handle(),
-            rights,
+        let requests = SpawnGrant {
+            name: "requests",
+            handle: service.handle(),
+            rights: rights::SEND | rights::GRANT,
             flags: 0,
         };
         // In the order of `HANDLES`.
         let mut grants = Vec::from([
-            own("requests", &service, rights::SEND | rights::GRANT),
-            own("wake", &wake, rights::SEND | rights::RECEIVE),
+            requests,
+            // The network service raises it too.
+            pass("wake", wake.handle(), rights::SEND | rights::RECEIVE),
             pass("files", files, rights::SEND),
             pass("new-code", new_code, rights::EXECUTE),
             pass("copier", copier, rights::EXECUTE),
             pass("input", input, page),
         ]);
         grants.extend(console.map(|console| pass("console", console, rights::WRITE)));
+        let net = self.net.service();
+        grants.extend(net.map(|net| pass("net", net, rights::SEND)));
         self.start = Some(start);
         let at = self.threads.copy_start();
         // SAFETY: the copy starts on the stack of this thread's place, of which it needs nothing. The
@@ -297,14 +305,18 @@ impl Toren {
 
     /// In the copy: use the handles that it got.
     pub fn become_copy(&mut self, pid: u32) -> Result<(), Error> {
-        let [service, wake, files, new_code, copier, input, console, ..] = &HANDLES;
+        let [service, wake, files, new_code, copier, input, others @ ..] = &HANDLES;
         let handle = |at: &AtomicU32| Handle::from_raw(at.load(Ordering::Relaxed));
+        let mut others = others.iter().map(handle);
+        let mut next = |had: Option<Handle>| had.and_then(|_| others.next()).transpose();
+        let console = next(self.capabilities.console)?;
+        let net = next(self.net.service())?;
         self.capabilities = Capabilities {
             files: handle(files)?,
             new_code: handle(new_code)?,
             copier: handle(copier)?,
             input: handle(input)?,
-            console: self.capabilities.console.and(handle(console).ok()),
+            console,
         };
         self.shared.became(
             handle(service)?,
@@ -312,6 +324,7 @@ impl Toren {
             pid,
             self.capabilities.files,
         );
+        self.net.became(net, self.shared.wake());
         // SAFETY: the page was there before, and is not in the copy.
         unsafe { libtoren::mem_map_object(self.capabilities.input, window(super::INPUT), true)? };
         self.output = Default::default();
@@ -440,6 +453,11 @@ impl Host for Toren {
 
     fn processes(&mut self) -> &mut Shared {
         &mut self.shared
+    }
+
+    fn network(&mut self) -> Option<&mut dyn Network> {
+        self.net.service()?;
+        Some(&mut self.net)
     }
 
     fn read_memory(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), HostError> {
@@ -699,6 +717,7 @@ impl Host for Toren {
     fn is_ready(&mut self, source: Source) -> bool {
         match source {
             Source::ConsoleInput => self.input.is_ready(),
+            Source::NetChanged(socket, came, went) => self.net.has_changed(socket, [came, went]),
             source => self.shared.member.is_ready(source),
         }
     }
