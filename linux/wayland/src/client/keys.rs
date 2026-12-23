@@ -20,6 +20,8 @@ pub struct Keys {
     keyboard: Keyboard,
     /// The window that gets the keys.
     pub(super) focus: Option<Window>,
+    /// The surface of it that the program was told, which can be a menu.
+    told: Option<u32>,
     /// evdev's numbers of the keys that are down.
     held: Vec<u32>,
 }
@@ -29,6 +31,7 @@ impl Keys {
         Keys {
             keyboard: Keyboard::new(layout),
             focus: None,
+            told: None,
             held: Vec::new(),
         }
     }
@@ -36,7 +39,7 @@ impl Keys {
 
 impl<H: Host> Client<H> {
     /// The window gets the keys from now on, or not any more.
-    pub fn focus(&mut self, window: Window, focused: bool) {
+    pub fn focus(&mut self, host: &mut H, window: Window, focused: bool) {
         if focused == (self.keys.focus == Some(window)) {
             return;
         }
@@ -44,6 +47,25 @@ impl<H: Host> Client<H> {
             // The program knows that no key is down any more.
             self.keys.held.clear();
             self.keys.keyboard.reset();
+            self.move_keys();
+            self.leave_popups(host, old);
+        }
+        let surface = self.surfaces.get(&window);
+        if focused && surface.is_some_and(|surface| surface.shell.is_some()) {
+            self.keys.focus = Some(window);
+            // Before the keys, as the protocol wants it.
+            self.offer_clipboard();
+            self.move_keys();
+        }
+    }
+
+    /// Tell the program if another of its surfaces gets the keys now.
+    pub(super) fn move_keys(&mut self) {
+        let surface = self.keys.focus.map(|window| self.takes_keys(window));
+        if surface == self.keys.told {
+            return;
+        }
+        if let Some(old) = core::mem::replace(&mut self.keys.told, surface) {
             let serial = self.next_serial();
             for keyboard in self.keyboards() {
                 event(&mut self.output, keyboard, 2, |e| {
@@ -52,13 +74,9 @@ impl<H: Host> Client<H> {
                 });
             }
         }
-        let surface = self.surfaces.get(&window);
-        if focused && surface.is_some_and(|surface| surface.shell.is_some()) {
-            self.keys.focus = Some(window);
-            // Before the keys, as the protocol wants it.
-            self.offer_clipboard();
+        if let Some(surface) = surface {
             for keyboard in self.keyboards() {
-                self.keyboard_enters(keyboard, window);
+                self.keyboard_enters(keyboard, surface);
             }
         }
     }
@@ -120,12 +138,12 @@ impl<H: Host> Client<H> {
             .collect()
     }
 
-    fn keyboard_enters(&mut self, keyboard: u32, window: Window) {
+    fn keyboard_enters(&mut self, keyboard: u32, surface: u32) {
         let serial = self.next_serial();
         let held = &self.keys.held;
         event(&mut self.output, keyboard, 1, |e| {
             e.uint(serial);
-            e.uint(window);
+            e.uint(surface);
             e.words(held.iter().copied());
         });
         self.tell_modifiers(keyboard);
@@ -160,8 +178,8 @@ impl<H: Host> Client<H> {
                 e.int(REPEAT.1);
             });
         }
-        if let Some(window) = self.keys.focus {
-            self.keyboard_enters(keyboard, window);
+        if let Some(surface) = self.keys.told {
+            self.keyboard_enters(keyboard, surface);
         }
         Ok(())
     }

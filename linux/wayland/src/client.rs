@@ -3,8 +3,10 @@
 mod clipboard;
 mod keys;
 mod parts;
+mod popups;
 mod seat;
 
+use crate::positioner::Positioner;
 use crate::surface::{
     Area, Buffer, Limits, MAX_SIDE, Next, Numbered, Pool, Region, Shell, State, Surface, add, clip,
 };
@@ -70,7 +72,7 @@ enum Kind {
     // All these with the number of their surface.
     ShellSurface(u32, u32),
     Toplevel(u32),
-    Popup,
+    Popup(u32),
     Subcompositor,
     /// With the number of its surface.
     Subsurface(u32),
@@ -138,7 +140,8 @@ pub struct Client<H: Host> {
     buffers: BTreeMap<u32, Rc<Buffer<H::Memory>>>,
     surfaces: BTreeMap<u32, Surface<H::Memory>>,
     regions: BTreeMap<u32, Rc<Region>>,
-    /// It can have parts of windows, so what is under them has to stay known.
+    positioners: BTreeMap<u32, Positioner>,
+    /// It can have parts of windows, or menus, so what is under them has to stay known.
     has_parts: bool,
     serial: u32,
     pointer: Pointer,
@@ -160,6 +163,7 @@ impl<H: Host> Client<H> {
             buffers: BTreeMap::new(),
             surfaces: BTreeMap::new(),
             regions: BTreeMap::new(),
+            positioners: BTreeMap::new(),
             has_parts: false,
             serial: 0,
             pointer: Pointer::default(),
@@ -419,23 +423,22 @@ impl<H: Host> Client<H> {
                 self.remove(object);
             }
             (Kind::Surface, _) => self.answer_surface(host, object, opcode, args)?,
-            (Kind::Shell(_), 1) => self.add(args.uint()?, Kind::Positioner)?,
+            (Kind::Shell(_), 1) => {
+                let positioner = args.uint()?;
+                self.add(positioner, Kind::Positioner)?;
+                self.positioners.insert(positioner, Positioner::default());
+            }
             (Kind::Shell(version), 2) => self.shell_surface(object, version, args)?,
             // The answer to a ping, and nobody pings.
             (Kind::Shell(_), 3) => drop(args.uint()?),
-            (Kind::Positioner, 1 | 6 | 8) => drop(args.ints::<2>()?),
-            (Kind::Positioner, 2) => drop(args.ints::<4>()?),
-            (Kind::Positioner, 3 | 4 | 5 | 9) => drop(args.uint()?),
-            (Kind::Positioner, 7) => {}
+            (Kind::Positioner, _) => self.answer_positioner(object, opcode, args)?,
             (Kind::ShellSurface(surface, version), _) => {
                 self.answer_shell_surface(object, surface, version, opcode, args)?;
             }
             (Kind::Toplevel(surface), _) => {
                 self.answer_toplevel(host, object, surface, opcode, args)?;
             }
-            // It is dismissed already, but the program may not know it.
-            (Kind::Popup, 1) => drop(args.ints::<2>()?),
-            (Kind::Popup, 2) => drop(args.ints::<2>()?),
+            (Kind::Popup(surface), _) => self.answer_popup(host, object, surface, opcode, args)?,
             (Kind::Seat(version), _) => self.answer_seat(host, object, version, opcode, args)?,
             (Kind::Pointer(_), _) => self.answer_pointer(object, opcode, args)?,
             // The only request that there is.
@@ -458,7 +461,7 @@ impl<H: Host> Client<H> {
                 // Whatever the program wants, the frame is Toren's (ADR-0024).
                 event(&mut self.output, object, 0, |e| e.uint(2));
             }
-            (Kind::Output | Kind::Positioner | Kind::Popup | Kind::Decorations, 0) => {
+            (Kind::Output | Kind::Decorations, 0) => {
                 self.remove(object);
             }
             (Kind::Shell(_), 0) => {
@@ -691,9 +694,10 @@ impl<H: Host> Client<H> {
         self.refresh(host, object, has_picture);
         if !self.has_parts
             && let Some(surface) = self.surfaces.get_mut(&object)
-            && let Some((number, buffer)) = surface.held.take()
+            && let Some((number, buffer)) = &mut surface.held
         {
-            // The host has copied it.
+            // The host has copied it. It stays here in case the program opens a menu over it.
+            let (number, buffer) = (core::mem::take(number), buffer.clone());
             self.give_back(number, &buffer);
         }
         Ok(())
@@ -717,13 +721,21 @@ impl<H: Host> Client<H> {
         surface.scale = scale.unwrap_or(surface.scale);
         surface.geometry = geometry.or(surface.geometry);
         surface.input = input.unwrap_or(surface.input.take());
-        if surface.shell.is_none() && surface.sub.is_none() {
-            // A cursor, or a surface that is nothing yet.
+        let mut is_shown = surface.shell.is_some() || surface.sub.is_some();
+        if surface.popup.is_some() {
+            let picture = attached.as_ref().map(Option::is_some);
+            is_shown = self.commit_popup(host, object, picture)?;
+        }
+        if !is_shown {
+            // A cursor, a surface that is nothing yet, or a menu that is closed.
             if let Some(Some((number, buffer))) = attached {
                 self.give_back_unless_in_use(number, &buffer);
             }
             return self.apply_parts(host, object);
         }
+        let Some(surface) = self.surfaces.get_mut(&object) else {
+            return Ok(());
+        };
         if let Some(shell) = &mut surface.shell {
             if let Some(limits) = shell.limits.next.take() {
                 shell.limits.now = limits;
@@ -753,7 +765,7 @@ impl<H: Host> Client<H> {
                     // As if it had just been made.
                     *shell = Shell::new(shell.toplevel, shell.decoration);
                     host.close(object);
-                    self.is_hidden(object);
+                    self.is_hidden(host, object);
                 }
                 (_, Some(Some(_))) => shell.state = State::Shown,
                 _ => {}
@@ -806,9 +818,10 @@ impl<H: Host> Client<H> {
     }
 
     /// The window shows nothing any more.
-    fn is_hidden(&mut self, window: Window) {
+    fn is_hidden(&mut self, host: &mut H, window: Window) {
+        self.close_popups(host, window);
         self.pointer_leaves(window);
-        self.focus(window, false);
+        self.focus(host, window, false);
         let Some(surface) = self.surfaces.get_mut(&window) else {
             return;
         };
@@ -864,7 +877,7 @@ impl<H: Host> Client<H> {
         };
         match opcode {
             0 => {
-                if surface.shell.is_some() {
+                if surface.shell.is_some() || surface.popup.is_some() {
                     return fault(object, 6, "its window has to go first");
                 }
                 surface.xdg = None;
@@ -872,7 +885,7 @@ impl<H: Host> Client<H> {
             }
             1 => {
                 let toplevel = args.uint()?;
-                if surface.shell.is_some() {
+                if surface.shell.is_some() || surface.popup.is_some() {
                     return fault(object, 2, "it is a window already");
                 }
                 surface.shell = Some(Shell::new(toplevel, None));
@@ -883,10 +896,10 @@ impl<H: Host> Client<H> {
                 }
             }
             2 => {
-                let (popup, _) = (args.uint()?, args.ints::<2>()?);
-                self.add(popup, Kind::Popup)?;
-                // Not supported yet. The program sees that the user did not want it.
-                event(&mut self.output, popup, 1, |_| ());
+                if surface.shell.is_some() || surface.popup.is_some() {
+                    return fault(object, 2, "it is a window already");
+                }
+                self.new_popup(object, number, args)?;
             }
             3 => {
                 let geometry: Area = args.ints()?;
@@ -897,6 +910,19 @@ impl<H: Host> Client<H> {
             }
             4 => {
                 let serial = args.uint()?;
+                if let Some(popup) = &mut surface.popup {
+                    let mut told = popup.told.iter();
+                    // One that is closed may answer late.
+                    if let Some(place) = told.position(|(told, _)| *told == serial) {
+                        popup.next_at = popup.told.drain(..=place).next_back().map(|(_, at)| at);
+                        if popup.state == State::Waiting {
+                            popup.state = State::Ready;
+                        }
+                    } else if !popup.is_dismissed {
+                        return fault(object, 4, "a number that it was not told");
+                    }
+                    return Ok(());
+                }
                 let Some(shell) = &mut surface.shell else {
                     return fault(object, 1, "it is no window yet");
                 };
@@ -941,7 +967,7 @@ impl<H: Host> Client<H> {
                 if let Some(surface) = self.surfaces.get_mut(&window) {
                     surface.shell = None;
                 }
-                self.is_hidden(window);
+                self.is_hidden(host, window);
                 self.remove(object);
             }
             // Which window a dialog belongs to: not shown yet.

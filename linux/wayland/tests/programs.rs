@@ -106,7 +106,7 @@ fn what_is_typed() {
     let mut running = start("weston-eventdemo", &["--log-key"]);
     assert!(running.run(|w| w.open.iter().any(|(_, s)| s.pictures > 0)));
     let window = running.windows.open[0].0;
-    running.client.focus(window, true);
+    running.client.focus(&mut running.windows, window, true);
     // Shift, and then å, @ with the right Alt, and a on a Swedish keyboard.
     for (code, pressed) in [
         (0x2a, true),
@@ -167,7 +167,7 @@ fn our_own() {
     }
     assert_eq!(running.windows.open[1].1.pictures, 2);
     // C copies, and V pastes.
-    running.client.focus(window, true);
+    running.client.focus(&mut running.windows, window, true);
     let key = |running: &mut Running, code| {
         running.client.key(window, code, true, 1);
         running.client.key(window, code, false, 1);
@@ -184,6 +184,21 @@ fn our_own() {
     assert!(running.run(|w| w.open[0].1.pictures == 5));
     let shown = &running.windows.open[0].1;
     assert_eq!(shown.pixels[190 * 320 + 300], 0xff70_b030);
+    // M opens a menu, which is moved so that it is inside. The next key closes it.
+    key(&mut running, 0x32);
+    let corner = 199 * 320 + 319;
+    let menu = |w: &host::Windows| w.open[0].1.pixels[corner] == 0xff20_60f0;
+    assert!(running.run(menu));
+    let shown = &running.windows.open[0].1;
+    let size = shown.pixels.iter().filter(|pixel| **pixel == 0xff20_60f0);
+    assert_eq!(size.count(), 64 * 32);
+    key(&mut running, 0x32);
+    assert!(running.run(|w| !menu(w)));
+    // Or the user goes elsewhere.
+    key(&mut running, 0x32);
+    assert!(running.run(menu));
+    running.client.focus(&mut running.windows, window, false);
+    assert!(running.run(|w| !menu(w)));
     for left in [1, 0] {
         let window = running.windows.open[0].0;
         running.client.ask_to_close(window);
@@ -243,7 +258,7 @@ fn a_terminal() {
     assert!(running.run(|w| w.open.iter().any(|(_, s)| is_red(s))));
     let (window, shown) = running.windows.open[0].clone();
     save("foot", &shown);
-    running.client.focus(window, true);
+    running.client.focus(&mut running.windows, window, true);
     for code in [0x23, 0x12, 0x17, 0x1c] {
         running.client.key(window, code, true, 1);
         running.client.key(window, code, false, 1);
@@ -254,4 +269,28 @@ fn a_terminal() {
     let typed = std::fs::read_to_string(&answer).unwrap();
     std::fs::remove_file(&answer).unwrap();
     assert_eq!(typed, "hei\n");
+}
+
+/// The right button opens a menu of the program's own library.
+#[test]
+fn a_menu() {
+    let mut running = start("weston-resizor", &[]);
+    assert!(running.run(|w| w.open.iter().any(|(_, s)| s.pictures > 0)));
+    let (window, before) = running.windows.open[0].clone();
+    running.client.focus(&mut running.windows, window, true);
+    let place = [100 * 256, 100 * 256];
+    for (time, down) in [(1, true), (2, false)] {
+        let what = PointerEvent::Button(Button::Right, down);
+        running.client.pointer(window, place, what, time);
+    }
+    let differs = |shown: &Shown| {
+        let pixels = shown.pixels.iter().zip(&before.pixels);
+        pixels.filter(|(new, old)| new != old).count()
+    };
+    assert!(running.run(|w| differs(&w.open[0].1) > 1000));
+    save("menu", &running.windows.open[0].1);
+    running.client.focus(&mut running.windows, window, false);
+    assert!(running.run(|w| differs(&w.open[0].1) == 0));
+    running.client.ask_to_close(window);
+    assert!(!running.run(|_| false));
 }

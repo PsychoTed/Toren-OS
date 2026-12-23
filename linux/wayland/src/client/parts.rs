@@ -7,7 +7,7 @@
 //! they are copied: what is under a part has to be shown again when the part changes.
 
 use super::{Client, DISPLAY, Done, Host, Kind, NO_MEMORY, NO_METHOD, NO_OBJECT, Window, fault};
-use crate::surface::{Buffer, Next, Place, State, Sub, Surface, both_ends};
+use crate::surface::{Area, Buffer, Next, Place, State, Sub, Surface, both_ends};
 use crate::wire::Arguments;
 use crate::{Content, Layer, Rect};
 use alloc::rc::Rc;
@@ -134,8 +134,17 @@ impl<H: Host> Client<H> {
         deepest.unwrap_or(0).saturating_add(1)
     }
 
+    /// The window that shows the surface, also if it is a menu or a part of one. A surface in none is its own.
     pub(super) fn window_of(&self, surface: u32) -> Window {
-        self.line(surface).last().copied().unwrap_or(surface)
+        let mut window = surface;
+        loop {
+            window = self.line(window).last().copied().unwrap_or(window);
+            let popup = self.surfaces.get(&window).and_then(|s| s.popup.as_ref());
+            match popup {
+                Some(popup) if !popup.is_dismissed => window = popup.parent,
+                _ => return window,
+            }
+        }
     }
 
     /// Whether what the program commits for the surface waits for the one that it is a part of.
@@ -233,21 +242,26 @@ impl<H: Host> Client<H> {
         let scale = root.scale;
         let mut places = Vec::new();
         self.collect(window, [0, 0], &mut places);
+        self.collect_popups(window, &mut places);
         let everything = Rect { x: 0, y: 0, ..view };
         let areas: Vec<_> = places
             .iter()
             .filter_map(|place| Some((place, self.area(place, view, scale)?)))
             .collect();
 
+        // Where they are the same surfaces in the same order, only what each of them changed is new.
         let before = &root.shown;
-        let same = before.len() == areas.len()
-            && before
-                .iter()
-                .zip(&areas)
-                .all(|((old, _), (new, _))| old.surface == new.surface);
+        let is_in = |list: &[(Place, Area)], surface: u32| {
+            list.iter().any(|(place, _)| place.surface == surface)
+        };
+        let areas: Vec<_> = areas.into_iter().map(|(p, area)| (*p, area)).collect();
+        let old = before.iter().filter(|(old, _)| is_in(&areas, old.surface));
+        let kept = areas.iter().filter(|(new, _)| is_in(before, new.surface));
+        let same = old.map(|(p, _)| p.surface).eq(kept.map(|(p, _)| p.surface));
         let mut changed: Vec<Rect> = Vec::new();
-        for (i, (place, area)) in areas.iter().enumerate() {
-            match before.get(i).filter(|_| same) {
+        for (place, area) in &areas {
+            let old = before.iter().find(|(old, _)| old.surface == place.surface);
+            match old {
                 Some((_, old)) if old == area => {
                     let surface = self.surfaces.get(&place.surface);
                     let Some((surface, (_, buffer))) =
@@ -263,18 +277,17 @@ impl<H: Host> Client<H> {
                     let parts = surface.damage.iter();
                     changed.extend(parts.filter_map(|part| layer.shown(*part, scale, everything)));
                 }
-                Some((_, old)) if place.surface != window => {
-                    let both = [old, area];
-                    changed.extend(both.into_iter().filter_map(|a| cut(*a, everything)));
-                }
-                // The window has a new size, or other parts.
-                _ => {
-                    changed = [everything].into();
-                    break;
+                old => {
+                    // For the window itself this is everything.
+                    let both = [old.map(|(_, old)| *old), Some(*area)];
+                    let both = both.into_iter().flatten();
+                    changed.extend(both.filter_map(|area| cut(area, everything)));
                 }
             }
         }
-        if before.len() > areas.len() {
+        let gone = before.iter().filter(|(old, _)| !is_in(&areas, old.surface));
+        changed.extend(gone.filter_map(|(_, area)| cut(*area, everything)));
+        if !same || changed.contains(&everything) {
             changed = [everything].into();
         }
 
@@ -314,7 +327,6 @@ impl<H: Host> Client<H> {
         let new: Vec<u32> = new
             .filter(|new| !before.iter().any(|(old, _)| old.surface == *new))
             .collect();
-        let areas: Vec<_> = areas.into_iter().map(|(p, area)| (*p, area)).collect();
         for (place, _) in &areas {
             if let Some(surface) = self.surfaces.get_mut(&place.surface) {
                 surface.damage.clear();
@@ -335,7 +347,7 @@ impl<H: Host> Client<H> {
     }
 
     /// The surface and its parts that have a picture, from the lowest.
-    fn collect(&self, number: u32, at: [i32; 2], places: &mut Vec<Place>) {
+    pub(super) fn collect(&self, number: u32, at: [i32; 2], places: &mut Vec<Place>) {
         let Some(surface) = self.surfaces.get(&number) else {
             return;
         };
@@ -369,7 +381,7 @@ impl<H: Host> Client<H> {
     fn area(&self, place: &Place, view: Rect, scale: u32) -> Option<[i32; 4]> {
         let surface = self.surfaces.get(&place.surface)?;
         let (_, buffer) = surface.held.as_ref()?;
-        if surface.sub.is_none() {
+        if surface.shell.is_some() {
             return Some([0, 0, view.width as i32, view.height as i32]);
         }
         let start = |at: i32, corner: u32| {

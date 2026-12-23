@@ -458,7 +458,7 @@ fn the_mouse() {
 fn the_keyboard() {
     let mut s = Session::with_window();
     s.send(COMPOSITOR, 0, &[FREE]);
-    s.client.focus(SURFACE, true);
+    s.client.focus(&mut s.log, SURFACE, true);
     // Nobody hears it, but it is down.
     s.client.key(SURFACE, 0x2a, true, 1);
     assert_eq!(s.events(), []);
@@ -504,14 +504,14 @@ fn the_keyboard() {
 
     s.client.key(SURFACE, 0x1e, true, 8);
     s.events();
-    s.client.focus(FREE, false);
+    s.client.focus(&mut s.log, FREE, false);
     assert_eq!(s.events(), []);
     // This one is no window.
-    s.client.focus(FREE, true);
+    s.client.focus(&mut s.log, FREE, true);
     let events = s.events();
     assert_eq!((events.len(), events[0].1, events[0].2[1]), (1, 2, SURFACE));
     // No key is down when it comes back.
-    s.client.focus(SURFACE, true);
+    s.client.focus(&mut s.log, SURFACE, true);
     let events = s.events();
     assert_eq!((events[0].1, &events[0].2[1..]), (1, &[SURFACE, 0][..]));
     // The focus goes with the window.
@@ -627,13 +627,13 @@ fn a_part_with_a_picture_of_its_own() {
     // Without a picture it is not there, and the window is as before.
     s.lines();
     s.show(PART, 0);
-    assert_eq!(s.lines(), ["100x100 at 0: 0,0 100x100"]);
+    assert_eq!(s.lines(), ["100x100 at 0: 0,90 16x10"]);
     assert_eq!(s.events(), [(FREE, 0, vec![])]);
     s.show(PART, SMALL);
     assert_eq!(s.lines().len(), 3);
     // Also when it ends, and then the others that belong to it are left alone.
     s.send(PART, 0, &[]);
-    assert_eq!(s.lines(), ["100x100 at 0: 0,0 100x100"]);
+    assert_eq!(s.lines(), ["100x100 at 0: 0,90 16x10"]);
     s.send(SUBSURFACE, 1, &[1, 1]);
     s.send(SUBSURFACE, 2, &[SURFACE]);
     s.send(SUBSURFACE, 0, &[]);
@@ -653,26 +653,27 @@ fn parts_in_their_order_and_in_each_other() {
     s.show(second, FREE + 2);
     assert_eq!(s.lines(), [""; 0]);
     s.send(PART, 6, &[]);
-    let three = |first: &str, second: &str, third: &str| {
+    let everything = "0,0 100x100";
+    let three = |first: &str, second: &str, third: &str, changed: &str| {
         [
             format!("0: {first}"),
             format!("1: {second}"),
             format!("2: {third}"),
-            "100x100: 0,0 100x100".into(),
+            format!("100x100: {changed}"),
         ]
     };
     let (window, part, small) = ("100x100 at 0,0", "10x10 at 20,30", "5x5 at 20,30");
-    assert_eq!(s.lines(), three(window, part, small));
+    assert_eq!(s.lines(), three(window, part, small, "20,30 5x5"));
     s.send(second_part, 3, &[PART]);
     s.send(PART, 6, &[]);
-    assert_eq!(s.lines(), three(window, small, part));
+    assert_eq!(s.lines(), three(window, small, part, everything));
     // Under the window, with everything in it.
     s.send(SUBSURFACE, 3, &[SURFACE]);
     s.send(SURFACE, 6, &[]);
-    assert_eq!(s.lines(), three(small, part, window));
+    assert_eq!(s.lines(), three(small, part, window, everything));
     // Without the first part the second has no place.
     s.send(SUBSURFACE, 0, &[]);
-    assert_eq!(s.lines(), ["100x100 at 0: 0,0 100x100"]);
+    assert_eq!(s.lines(), ["100x100 at 0: 20,30 5x5 20,30 10x10"]);
     s.send(SUBCOMPOSITOR, 1, &[FREE + 3, PART, SURFACE]);
     // The surface itself is no part of what is in it.
     assert_eq!(
@@ -811,7 +812,7 @@ fn the_clipboard() {
     assert_eq!(of_clipboard(&mut s), [(SOURCE, 2, None)]);
     assert_eq!(s.lines(), [""; 0]);
     let offer = 0xff00_0000;
-    s.client.focus(SURFACE, true);
+    s.client.focus(&mut s.log, SURFACE, true);
     let offered = [
         (DEVICE, 0, Some(offer)),
         (offer, 0, Some(2)),
@@ -852,7 +853,7 @@ fn the_clipboard() {
     assert_eq!(s.lines()[1..], ["copy None"]);
     // It is gone with the program.
     let mut s = start();
-    s.client.focus(SURFACE, true);
+    s.client.focus(&mut s.log, SURFACE, true);
     s.send(DEVICE, 1, &[SOURCE, 0]);
     s.lines();
     s.client.end(&mut s.log);
@@ -863,6 +864,256 @@ fn the_clipboard() {
     s.send(DEVICE, 0, &[SOURCE, SURFACE, 0, 0]);
     assert_eq!(of_clipboard(&mut s), [(SOURCE, 2, None)]);
     assert_eq!(s.refused(DEVICE, 1, &[SURFACE, 0]), (1, 0));
+}
+
+const PLACE: u32 = 30;
+const MENU: u32 = 31;
+const MENU_XDG: u32 = 32;
+const POPUP: u32 = 33;
+
+impl Session {
+    /// A menu of 40 by 30 below the button of 20 by 10 at `x`, `y`. `changes` is what may be done to it.
+    fn menu(&mut self, x: i32, y: i32, changes: u32) {
+        self.send(SHELL, 1, &[PLACE]);
+        self.send(PLACE, 1, &[40, 30]);
+        self.send(PLACE, 2, &[x as u32, y as u32, 20, 10]);
+        self.send(PLACE, 3, &[6]);
+        self.send(PLACE, 4, &[8]);
+        self.send(PLACE, 5, &[changes]);
+        self.send(COMPOSITOR, 0, &[MENU]);
+        self.send(SHELL, 2, &[MENU_XDG, MENU]);
+        self.send(MENU_XDG, 2, &[POPUP, XDG, PLACE]);
+        self.send(PLACE, 0, &[]);
+        self.events();
+    }
+
+    /// What the program hears of its place, and it shows this picture there.
+    fn open_menu(&mut self, buffer: u32) -> [i32; 4] {
+        self.send(MENU, 6, &[]);
+        let events = self.events();
+        let [(POPUP, 0, area), (MENU_XDG, 0, serial)] = &events[..] else {
+            panic!("{events:?}");
+        };
+        self.send(MENU_XDG, 4, serial);
+        self.show(MENU, buffer);
+        area.iter()
+            .map(|n| *n as i32)
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap()
+    }
+}
+
+#[test]
+fn a_menu() {
+    let mut s = Session::with_part();
+    s.menu(10, 20, 0);
+    assert_eq!(s.open_menu(SMALL), [10, 30, 40, 30]);
+    // Over the window and its part, and only there something is new.
+    let shown = [
+        "0: 100x100 at 0,0",
+        "1: 10x10 at 20,30",
+        "2: 10x10 at 10,30",
+        "100x100: 10,30 10x10",
+    ];
+    assert_eq!(s.lines(), shown);
+    // The mouse is over the menu, and then beside it.
+    let at = [15 * 256, 35 * 256];
+    s.client.pointer(SURFACE, at, PointerEvent::Motion, 1);
+    assert_eq!(s.events()[0].2[1..], [MENU, 5 * 256, 5 * 256]);
+    s.client.pointer(SURFACE, [0, 0], PointerEvent::Motion, 1);
+    assert_eq!(s.events()[2].2[1..], [SURFACE, 0, 0]);
+    // The corner without the shadow is where it was.
+    s.send(MENU_XDG, 3, &[2, 3, 6, 6]);
+    s.send(MENU, 6, &[]);
+    assert_eq!(s.changed(), "100x100: 10,30 10x10 8,27 10x10");
+    // It wants another place.
+    s.send(SHELL, 1, &[PLACE]);
+    s.send(PLACE, 1, &[5, 6]);
+    s.send(PLACE, 2, &[50, 50, 0, 0]);
+    s.send(POPUP, 2, &[PLACE, 77]);
+    let events = s.events();
+    assert_eq!(events[0], (POPUP, 2, vec![77]));
+    assert_eq!(events[1], (POPUP, 0, vec![48, 47, 5, 6]));
+    s.send(MENU_XDG, 4, &events[2].2);
+    assert_eq!(s.lines(), [""; 0]);
+    s.send(MENU, 6, &[]);
+    assert_eq!(s.changed(), "100x100: 8,27 10x10 46,44 10x10");
+    // Without a picture it is gone, and it can come again.
+    s.show(MENU, 0);
+    assert_eq!(s.changed(), "100x100: 46,44 10x10");
+    assert_eq!(s.open_menu(SMALL), [48, 47, 5, 6]);
+    assert_eq!(s.changed(), "100x100: 46,44 10x10");
+    s.events();
+    s.send(POPUP, 0, &[]);
+    assert_eq!(s.changed(), "100x100: 46,44 10x10");
+    s.send(MENU_XDG, 0, &[]);
+    s.send(MENU, 0, &[]);
+    s.show(SURFACE, 0);
+    assert_eq!(s.lines(), ["close"]);
+}
+
+#[test]
+fn a_menu_that_does_not_fit() {
+    for (x, y, changes, place) in [
+        // It slides, on one axis and on both.
+        (70, 0, 1, [60, 10, 40, 30]),
+        (70, 80, 3, [60, 70, 40, 30]),
+        (-10, 80, 3, [0, 70, 40, 30]),
+        // Above the button instead, and if there is no room there either, where it was.
+        (0, 80, 8, [0, 50, 40, 30]),
+        // The other side is only better if it fits there.
+        (30, 0, 4, [30, 10, 40, 30]),
+        // Smaller.
+        (70, 80, 48, [70, 90, 30, 10]),
+        (0, 100, 32, [0, 110, 40, 30]),
+        // First the other side, then sliding, and only then smaller.
+        (90, 80, 63, [60, 50, 40, 30]),
+    ] {
+        let mut s = Session::with_window();
+        s.show(SURFACE, BUFFER);
+        s.menu(x, y, changes);
+        assert_eq!(s.open_menu(BUFFER), place, "{x} {y} {changes}");
+    }
+    // It is larger than the window.
+    let mut s = Session::with_window();
+    s.send(POOL, 0, &[SMALL, 0, 25, 25, 400, 0]);
+    s.show(SURFACE, SMALL);
+    s.menu(5, 5, 63);
+    assert_eq!(s.open_menu(BUFFER), [0, 0, 25, 25]);
+    assert_eq!(s.changed(), "25x25: 0,0 25x25");
+}
+
+#[test]
+fn menus_of_menus_and_the_keys() {
+    let mut s = Session::with_window();
+    s.show(SURFACE, BUFFER);
+    s.send(POOL, 0, &[SMALL, 0, 10, 10, 400, 0]);
+    s.send(SEAT, 1, &[KEYBOARD]);
+    s.client.focus(&mut s.log, SURFACE, true);
+    s.menu(10, 20, 0);
+    s.send(POPUP, 1, &[SEAT, 1]);
+    s.open_menu(SMALL);
+    // The window has the keys no more, and the menu has.
+    let events = s.events();
+    let of_keys = |events: &[(u32, u32, Vec<u32>)]| {
+        let keys = events.iter().filter(|e| e.0 == KEYBOARD && e.1 < 3);
+        keys.map(|e| (e.1, e.2[1])).collect::<Vec<_>>()
+    };
+    assert_eq!(of_keys(&events), [(2, SURFACE), (1, MENU)]);
+    s.client.key(SURFACE, 0x1e, true, 1);
+    assert_eq!(s.events()[0].1, 3);
+
+    // A menu of the menu, for the button at 5,5 in it.
+    let [place, menu, xdg, popup] = [40, 41, 42, 43];
+    s.send(SHELL, 1, &[place]);
+    s.send(place, 1, &[8, 8]);
+    s.send(place, 2, &[5, 5, 0, 0]);
+    s.send(place, 4, &[8]);
+    s.send(COMPOSITOR, 0, &[menu]);
+    s.send(SHELL, 2, &[xdg, menu]);
+    s.send(xdg, 2, &[popup, MENU_XDG, place]);
+    s.send(popup, 1, &[SEAT, 1]);
+    s.send(menu, 6, &[]);
+    let events = s.events();
+    assert_eq!(events[0], (popup, 0, vec![5, 5, 8, 8]));
+    s.send(xdg, 4, &events[1].2);
+    s.lines();
+    s.show(menu, SMALL);
+    assert_eq!(
+        s.lines()[2..],
+        ["2: 10x10 at 15,35", "100x100: 15,35 10x10"]
+    );
+    assert_eq!(of_keys(&s.events()), [(2, MENU), (1, menu)]);
+
+    // The user goes to another window: both close, the last one first.
+    s.client.focus(&mut s.log, SURFACE, false);
+    let events = s.events();
+    assert_eq!(of_keys(&events), [(2, menu)]);
+    let closed: Vec<_> = events
+        .iter()
+        .filter(|e| e.1 == 1 && e.2.is_empty())
+        .collect();
+    assert_eq!(closed, [&(popup, 1, vec![]), &(POPUP, 1, vec![])]);
+    assert_eq!(s.changed(), "100x100 at 0: 10,30 10x10");
+    // What the program does with them before it hears that has no effect.
+    s.show(menu, SMALL);
+    s.send(xdg, 4, &[12345]);
+    s.send(popup, 2, &[place, 5]);
+    assert_eq!(s.lines(), [""; 0]);
+    assert_eq!(s.events(), [(SMALL, 0, vec![])]);
+    for (object, opcode) in [(popup, 0), (xdg, 0), (menu, 0), (POPUP, 0)] {
+        s.send(object, opcode, &[]);
+    }
+    // One that is open when its window goes.
+    s.send(SHELL, 1, &[PLACE]);
+    s.send(PLACE, 1, &[8, 8]);
+    s.send(PLACE, 2, &[5, 5, 0, 0]);
+    s.send(MENU_XDG, 2, &[POPUP, XDG, PLACE]);
+    s.events();
+    s.open_menu(SMALL);
+    s.send(TOPLEVEL, 0, &[]);
+    assert_eq!(s.lines().last().unwrap(), "close");
+    assert!(s.events().contains(&(POPUP, 1, vec![])));
+}
+
+#[test]
+fn a_menu_over_a_picture_that_was_given_back() {
+    // The program has nothing of `wl_subcompositor`, so it gets its pictures back at once.
+    let mut s = Session::with_window();
+    s.show(SURFACE, BUFFER);
+    assert!(s.events().contains(&(BUFFER, 0, vec![])));
+    s.send(POOL, 0, &[SMALL, 0, 10, 10, 400, 0]);
+    s.lines();
+    s.menu(0, 0, 0);
+    s.open_menu(SMALL);
+    let shown = [
+        "0: 100x100 at 0,0",
+        "1: 10x10 at 0,10",
+        "100x100: 0,10 10x10",
+    ];
+    assert_eq!(s.lines(), shown);
+    s.show(SURFACE, SMALL);
+    s.show(SURFACE, BUFFER);
+    // Not a second time.
+    assert_eq!(s.events(), []);
+}
+
+#[test]
+fn mistakes_with_menus() {
+    for (object, opcode, words, error) in [
+        (PLACE, 1, &[0, 5][..], (PLACE, 0)),
+        (PLACE, 2, &[0, 0, 1, u32::MAX], (PLACE, 0)),
+        (PLACE, 3, &[9], (PLACE, 0)),
+        (PLACE, 4, &[9], (PLACE, 0)),
+        // Nobody has said how large.
+        (MENU_XDG, 2, &[FREE, XDG, PLACE], (MENU_XDG, 5)),
+        (MENU_XDG, 2, &[FREE, MENU_XDG, PLACE], (MENU_XDG, 1)),
+        (MENU_XDG, 2, &[FREE, 0, PLACE], (1, 0)),
+        (MENU_XDG, 2, &[FREE, XDG, XDG], (1, 0)),
+        (XDG, 2, &[FREE, XDG, PLACE], (XDG, 2)),
+    ] {
+        let mut s = Session::with_window();
+        s.send(SHELL, 1, &[PLACE]);
+        s.send(COMPOSITOR, 0, &[MENU]);
+        s.send(SHELL, 2, &[MENU_XDG, MENU]);
+        assert_eq!(
+            s.refused(object, opcode, words),
+            error,
+            "{object} {opcode} {words:?}"
+        );
+    }
+    let mut s = Session::with_part();
+    s.menu(0, 0, 0);
+    s.send(MENU, 1, &[SMALL, 0, 0]);
+    assert_eq!(s.refused(MENU, 6, &[]), (MENU_XDG, 3));
+    let mut s = Session::with_part();
+    s.menu(0, 0, 0);
+    s.open_menu(SMALL);
+    assert_eq!(s.refused(POPUP, 1, &[SEAT, 1]), (POPUP, 0));
+    let mut s = Session::with_part();
+    s.menu(0, 0, 0);
+    assert_eq!(s.refused(MENU_XDG, 0, &[]), (MENU_XDG, 6));
 }
 
 #[test]
@@ -956,11 +1207,21 @@ proptest! {
     /// and in the end no window is left.
     #[test]
     fn any_requests(
-        requests in prop::collection::vec((1..24u32, 0..14u16, prop::collection::vec(prop_oneof![4 => 0..24u32, 1 => 0..500u32, 1 => any::<u32>()], 0..7)), 0..60),
+        requests in prop::collection::vec((1..36u32, 0..14u16, prop::collection::vec(prop_oneof![4 => 0..36u32, 1 => 0..500u32, 1 => any::<u32>()], 0..7)), 0..60),
         cut in 1..40usize,
-        parts: bool,
+        kind in 0..3,
     ) {
-        let start = if parts { Session::with_part } else { Session::with_window };
+        let start = match kind {
+            0 => Session::with_window,
+            1 => Session::with_part,
+            _ => || {
+                let mut s = Session::with_part();
+                s.menu(5, 5, 63);
+                s.send(POPUP, 1, &[SEAT, 1]);
+                s.open_menu(SMALL);
+                s
+            },
+        };
         let mut s = start();
         s.client.set_clipboard(Some([String::from("x")].into()));
         let bind = |e: &mut Event<'_>| {
@@ -987,7 +1248,7 @@ proptest! {
                     s.client.pointer(window, [i32::MAX, i32::MIN], what, 1);
                 }
                 s.client.pointer(window, [cut as i32, 1], PointerEvent::Button(Button::Left, true), 1);
-                s.client.focus(window, cut % 3 > 0);
+                s.client.focus(&mut s.log, window, cut % 3 > 0);
                 s.client.write_clipboard("x", 1);
                 if cut % 5 == 0 {
                     s.client.lose_clipboard();

@@ -21,6 +21,7 @@ extern crate alloc;
 
 mod client;
 pub mod keymap;
+mod positioner;
 mod surface;
 #[cfg(test)]
 mod tests;
