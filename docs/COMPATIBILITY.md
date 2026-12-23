@@ -180,12 +180,13 @@ links to elsewhere lead to nothing outside, whatever the runtime does. A link to
 as the runtime follows it and the file service never does.
 
 * A file that is removed or replaced while a program has it open stays until it is closed. Until then it
-  lies in `/config/unlinked`, which nobody can open, and which is emptied when the disk is mounted.
+  lies in `/config/unlinked`, which nobody can open, and which is emptied (except for the list of sockets below) when the disk is mounted.
 * Changes are visible to others at once, and are saved after at most a second or a megabyte, when
   another program changes something, or when the program asks (`fsync`). A power cut in between loses
   those changes, but not half of one. If saving fails, the program gets errors from then on.
-* `tfs-server` remembers in memory which files are sockets, at most 4096. The disk does not say it: after a restart,
-  when the programs behind them are gone, they are empty files.
+* A socket with a name is an empty file on the disk, and `tfs-server` keeps a list of which files are sockets, at most
+  4096, in `/config/unlinked/sockets`. So a program finds what an earlier one left behind, also after a restart, as on
+  Linux. Wine does not start if the name of its server's socket is taken by something else.
 * Permission bits are stored for the Linux programs. Toren's own programs neither see nor need them.
 
 Programs that map a file with `MAP_SHARED` see each other's changes, and so do those that read and write it. On
