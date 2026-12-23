@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The shared memory for `TREE_READ_SHARED`.
+//! The memory that clients share with the server: for `TREE_READ_SHARED` ([`Buffers`]) and for files that
+//! programs map ([`part`]).
 //!
-//! The server makes the memory, and clients get a capability to read it only. So no client can take
-//! it away while the server writes, or make it the server's to pay for more than this. Before an
-//! object is used again, the last client's capability and mapping are revoked.
+//! The server makes the memory, and clients get a capability for it. So no client can take it away while
+//! the server uses it, or make the server pay for more than this. A buffer's last client loses its
+//! capability and mapping before the buffer is used again, and a part's clients when it is dropped.
 
-use crate::protocol::{SHARED_BYTES, SHARED_PAGES};
-use core::sync::atomic::{AtomicU64, Ordering, fence};
+use crate::protocol::{MAPPED_BYTES, SHARED_BYTES, SHARED_PAGES};
+use crate::service::mapped::Pages;
+use alloc::boxed::Box;
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, fence};
 use libtoren::{Error, OwnedHandle, flags, mem_create, rights, window};
 
 /// Above the window of `block.rs`.
@@ -15,84 +18,192 @@ const PAGE: u64 = 4096;
 const WORD: usize = 8;
 /// So many clients can read at the same time. One more only makes the slowest start over.
 const OBJECTS: usize = 8;
-const _: () = assert!(SHARED_BYTES.is_multiple_of(WORD));
+const PARTS_START: u64 = START + OBJECTS as u64 * SHARED_PAGES * PAGE;
+/// The parts of files that can be mapped at the same time: 6 MiB. The kernel maps at most 128 objects in
+/// a process.
+const PARTS: usize = 96;
+const _: () = assert!(PARTS + OBJECTS < 128 && MAPPED_BYTES.is_multiple_of(PAGE as usize));
+
+/// An object that is mapped here.
+struct Memory {
+    object: OwnedHandle,
+    address: u64,
+    pages: u64,
+}
+
+impl Memory {
+    /// # Safety
+    /// The range must be reserved for this object.
+    unsafe fn new(address: u64, pages: u64) -> Result<Memory, Error> {
+        let object = mem_create(pages)?;
+        // SAFETY: see the function's contract. Only `at` leads there.
+        unsafe { libtoren::mem_map_object(object.handle(), address, true)? };
+        Ok(Memory {
+            object,
+            address,
+            pages,
+        })
+    }
+
+    /// The address of the `len` bytes from `at`. Clients use them too, so all access is atomic.
+    fn at(&self, at: usize, len: usize) -> *mut u8 {
+        let end = at.checked_add(len);
+        assert!(end.is_some_and(|end| end as u64 <= self.pages * PAGE));
+        (self.address as *mut u8).wrapping_add(at)
+    }
+
+    fn byte(&self, at: usize) -> &AtomicU8 {
+        // SAFETY: inside the mapping, which `self` keeps. Its root capability made it, so nobody can
+        // revoke it.
+        unsafe { AtomicU8::from_ptr(self.at(at, 1)) }
+    }
+
+    fn word(&self, at: usize) -> &AtomicU64 {
+        assert!(at.is_multiple_of(WORD));
+        // SAFETY: as in `byte`, and aligned.
+        unsafe { AtomicU64::from_ptr(self.at(at, WORD).cast()) }
+    }
+
+    /// Exactly these bytes: a program may write those beside them at the same time.
+    fn write(&self, mut at: usize, mut data: &[u8]) {
+        while let Some((first, rest)) = data.split_first() {
+            if let (true, Some((word, rest))) = (at.is_multiple_of(WORD), data.split_first_chunk())
+            {
+                self.word(at)
+                    .store(u64::from_ne_bytes(*word), Ordering::Relaxed);
+                (at, data) = (at + WORD, rest);
+            } else {
+                self.byte(at).store(*first, Ordering::Relaxed);
+                (at, data) = (at + 1, rest);
+            }
+        }
+    }
+
+    fn read(&self, mut at: usize, mut out: &mut [u8]) {
+        while !out.is_empty() {
+            if at.is_multiple_of(WORD) && out.len() >= WORD {
+                let (word, rest) = out.split_at_mut(WORD);
+                word.copy_from_slice(&self.word(at).load(Ordering::Relaxed).to_ne_bytes());
+                (at, out) = (at + WORD, rest);
+            } else {
+                let (byte, rest) = out.split_at_mut(1);
+                byte.fill(self.byte(at).load(Ordering::Relaxed));
+                (at, out) = (at + 1, rest);
+            }
+        }
+    }
+
+    fn client(&self, access: u32) -> Result<OwnedHandle, Error> {
+        self.object
+            .handle()
+            .derive(access | rights::MAP, flags::TRANSFERABLE)
+    }
+}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        let _ = self.object.handle().revoke();
+        // SAFETY: mapped by `new`, and nothing borrows from `self` now.
+        let _ = unsafe { libtoren::mem_unmap(self.address, self.pages * PAGE) };
+    }
+}
 
 #[derive(Default)]
 pub struct Buffers {
-    objects: [Option<OwnedHandle>; OBJECTS],
+    objects: [Option<Memory>; OBJECTS],
     next: usize,
 }
 
 /// An object that no client can see yet.
-pub struct Buffer<'a> {
-    object: &'a OwnedHandle,
-    address: u64,
-}
+pub struct Buffer<'a>(&'a Memory);
 
 impl Buffers {
     /// The one that was used longest ago.
     pub fn take(&mut self) -> Result<Buffer<'_>, Error> {
         let i = self.next;
         self.next = (i + 1) % OBJECTS;
-        let address = window(START) + i as u64 * SHARED_PAGES * PAGE;
         let slot = &mut self.objects[i];
         if slot.is_none() {
-            let object = mem_create(SHARED_PAGES)?;
-            // SAFETY: the range is reserved for this object, and only `Buffer` uses it.
-            unsafe { libtoren::mem_map_object(object.handle(), address, true)? };
-            *slot = Some(object);
+            let address = window(START) + i as u64 * SHARED_PAGES * PAGE;
+            // SAFETY: the range is reserved for this buffer.
+            *slot = Some(unsafe { Memory::new(address, SHARED_PAGES)? });
         }
-        let object = slot.as_ref().ok_or(Error::InvalidArgument)?;
-        let buffer = Buffer { object, address };
-        buffer.word(0).store(0, Ordering::Relaxed);
+        let memory = slot.as_ref().ok_or(Error::InvalidArgument)?;
+        memory.word(0).store(0, Ordering::Relaxed);
         // A client that finds zeros or anything new in the rest must then find this 0.
         fence(Ordering::SeqCst);
-        object.handle().revoke()?;
-        Ok(buffer)
+        memory.object.handle().revoke()?;
+        Ok(Buffer(memory))
     }
 
     /// Nobody uses them now.
     pub fn clear(&mut self) {
-        for (i, slot) in self.objects.iter_mut().enumerate() {
-            if slot.take().is_some() {
-                let address = window(START) + i as u64 * SHARED_PAGES * PAGE;
-                // SAFETY: mapped by `take`, and no `Buffer` is left.
-                let _ = unsafe { libtoren::mem_unmap(address, SHARED_PAGES * PAGE) };
-            }
-        }
+        self.objects = Default::default();
     }
 }
 
 impl Buffer<'_> {
-    fn word(&self, index: usize) -> &AtomicU64 {
-        assert!(index < SHARED_PAGES as usize * PAGE as usize / WORD);
-        // SAFETY: inside the mapping, which `Buffers` keeps, and aligned. Its root capability made it,
-        // so nobody can revoke it. All access is atomic.
-        unsafe { AtomicU64::from_ptr((self.address as *mut u64).add(index)) }
-    }
-
-    /// Fill the bytes from `at`, a multiple of 8. An end that is no such multiple is filled up with
-    /// zeros.
     pub fn write(&self, at: usize, data: &[u8]) {
-        let first = (PAGE as usize + at) / WORD;
-        for (i, bytes) in data.chunks(WORD).enumerate() {
-            let mut word = [0; WORD];
-            word[..bytes.len()].copy_from_slice(bytes);
-            self.word(first + i)
-                .store(u64::from_ne_bytes(word), Ordering::Relaxed);
-        }
+        self.0.write(PAGE as usize + at, data);
     }
 
     /// The first `len` bytes are filled: the capability for the client.
     pub fn finish(self, len: usize) -> Result<OwnedHandle, Error> {
         // What another client read stays its own.
-        for i in len.div_ceil(WORD)..SHARED_BYTES / WORD {
-            self.word(PAGE as usize / WORD + i)
-                .store(0, Ordering::Relaxed);
+        const ZEROS: [u8; PAGE as usize] = [0; PAGE as usize];
+        let mut at = len;
+        while at < SHARED_BYTES {
+            let zeros = ZEROS.len().min(SHARED_BYTES - at);
+            self.write(at, &ZEROS[..zeros]);
+            at += zeros;
         }
-        self.word(0).store(1, Ordering::Release);
-        self.object
-            .handle()
-            .derive(rights::READ | rights::MAP, flags::TRANSFERABLE)
+        self.0.word(0).store(1, Ordering::Release);
+        self.0.client(rights::READ)
+    }
+}
+
+/// Which places from `PARTS_START` are used.
+static USED: [AtomicBool; PARTS] = [const { AtomicBool::new(false) }; PARTS];
+
+/// A place that is used.
+struct Place(usize);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        USED[self.0].store(false, Ordering::Release);
+    }
+}
+
+/// The memory goes before its place is free.
+struct Part {
+    memory: Memory,
+    _place: Place,
+}
+
+/// Memory for one part of a file.
+pub fn part() -> Option<Box<dyn Pages>> {
+    let free = |used: &AtomicBool| !used.swap(true, Ordering::Acquire);
+    let place = Place(USED.iter().position(free)?);
+    let address = window(PARTS_START) + (place.0 * MAPPED_BYTES) as u64;
+    // SAFETY: the range is reserved for this place, which was free.
+    let memory = unsafe { Memory::new(address, MAPPED_BYTES as u64 / PAGE) }.ok()?;
+    Some(Box::new(Part {
+        memory,
+        _place: place,
+    }))
+}
+
+impl Pages for Part {
+    fn read(&self, at: usize, out: &mut [u8]) {
+        self.memory.read(at, out);
+    }
+
+    fn write(&self, at: usize, data: &[u8]) {
+        self.memory.write(at, data);
+    }
+
+    fn share(&self, writable: bool) -> Result<OwnedHandle, Error> {
+        self.memory
+            .client(rights::READ | if writable { rights::WRITE } else { 0 })
     }
 }

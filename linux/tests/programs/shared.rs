@@ -13,6 +13,7 @@ use std::os::unix::fs::FileExt;
 const MMAP: usize = 9;
 const MPROTECT: usize = 10;
 const MUNMAP: usize = 11;
+const MSYNC: usize = 26;
 const MADVISE: usize = 28;
 const FORK: usize = 57;
 const EXECVE: usize = 59;
@@ -72,8 +73,53 @@ fn child(run: impl FnOnce() -> u8) -> i32 {
     }
 }
 
+/// A child reads what this program writes all over a file, and the other way around.
+fn large() {
+    const PAGES: usize = 40;
+    const START: usize = 5;
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open("large")
+        .unwrap();
+    file.set_len(((START + PAGES) * PAGE) as u64).unwrap();
+    let all = mapped(PAGES, READ_WRITE, &file, START);
+    let places = (0..PAGES).map(|page| (all + page * PAGE + page, page as u8 + 1));
+    places.clone().for_each(|(at, value)| set(at, value));
+    let sum = places.clone().map(|(_, value)| value as u32).sum::<u32>();
+    let status = child(|| {
+        let found = places.clone().map(|(at, _)| get(at) as u32).sum::<u32>();
+        places.clone().for_each(|(at, value)| set(at + 1, value));
+        u8::from(found == sum)
+    });
+    let data = fs::read("large").unwrap();
+    let found = (0..PAGES).map(|page| data[(START + page) * PAGE + page + 1] as u32);
+    println!("large: {status:#x}, {}", found.sum::<u32>() == sum);
+    // A thread that reads while the access changes back and forth notices nothing of it.
+    let at = all + 20 * PAGE;
+    let value = get(at);
+    let reader = std::thread::spawn(move || (0..200_000).all(|_| get(at) == value));
+    fs::remove_file("large").unwrap();
+    let mut changes = 0;
+    while !reader.is_finished() {
+        for access in [READ, READ_WRITE] {
+            assert_eq!(call(MPROTECT, [at, PAGE, access, 0, 0, 0]), 0);
+        }
+        changes += 1;
+    }
+    println!(
+        "while it changes: {}, {}",
+        reader.join().unwrap(),
+        changes > 0
+    );
+}
+
 fn main() {
-    if std::env::args().len() > 1 {
+    // Toren gives zeros after the end of the file, and this program is not among its files there.
+    let on_toren = std::env::args().nth(1).as_deref() == Some("toren");
+    if !on_toren && std::env::args().len() > 1 {
         println!("another program");
         return;
     }
@@ -121,6 +167,16 @@ fn main() {
     show!("madvise", MADVISE, all, 3 * PAGE, DONT_NEED);
     println!("kept: {}, {}", get(all), get(all + PAGE));
 
+    const ASYNC: usize = 1;
+    const SYNC: usize = 4;
+    show!("msync", MSYNC, all, 3 * PAGE - 1, SYNC);
+    show!("later", MSYNC, all, PAGE, ASYNC);
+    show!("both", MSYNC, all, PAGE, ASYNC | SYNC);
+    show!("neither", MSYNC, all, PAGE, 0);
+    show!("unknown", MSYNC, all, PAGE, 8);
+    show!("inside a page", MSYNC, all + 1, PAGE, SYNC);
+    show!("nothing", MSYNC, all, 0, SYNC);
+    show!("nothing there", MSYNC, PAGE, PAGE, SYNC);
     println!(
         "writing without the right: {}",
         map(0, 1, READ_WRITE, &reader, 0)
@@ -134,7 +190,9 @@ fn main() {
 
     // The end of the file moves.
     file.set_len(PAGE as u64).unwrap();
-    println!("behind the end: {:#x}", child(|| get(all + PAGE)));
+    if !on_toren {
+        println!("behind the end: {:#x}", child(|| get(all + PAGE)));
+    }
     file.set_len(3 * PAGE as u64).unwrap();
     println!("longer again: {}, {}", get(all), get(all + PAGE));
 
@@ -147,6 +205,10 @@ fn main() {
     });
     println!("without a name: {status:#x}, {}", get(all));
 
+    large();
+    if on_toren {
+        return;
+    }
     let word = c"x".as_ptr() as usize;
     let arguments = [word, word, 0];
     let own = fs::read_link("/proc/self/exe").unwrap();

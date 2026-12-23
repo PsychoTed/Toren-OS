@@ -439,6 +439,9 @@ pub fn go_on(place: usize, number: u64, registers: &mut Registers) {
             if unsafe { libtoren::thread_set_base(0, fs) }.is_err() {
                 fail("a copy of the program cannot start");
             }
+            if host.map_files().is_err() {
+                fail("a copy of the program cannot have the files that it maps");
+            }
             *process = process.child(host, pid, registers);
         }
         Start::Program(_, spawn) => {
@@ -491,6 +494,7 @@ pub fn answer(place: usize, registers: &mut Registers, mut event: Event) {
         let mut outcome = match event {
             Event::Syscall => process.syscall(host, key, registers),
             Event::Interrupt => process.interrupt(host, key, registers),
+            Event::Fault(exception) if host.restore(&exception) => Outcome::Continue,
             Event::Fault(exception) => process.exception(host, key, registers, exception),
         };
         if outcome == Outcome::Fork {

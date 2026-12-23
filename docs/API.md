@@ -77,7 +77,7 @@ File service codes: `NOT_FOUND` → `NotFound`, `EXISTS` → `AlreadyExists`, `N
 | Call | Backed by | Status |
 |---|---|---|
 | global allocator for `alloc`/`Vec` | `mem_map` (4), `mem_unmap` (5) | library (each program brings its own heap today) |
-| `MemoryObject::new(pages)`, map, share | `mem_create` (21), `mem_map_object` (22) | partial: map is unsafe raw; at most 16 objects mapped per process |
+| `MemoryObject::new(pages)`, map, share | `mem_create` (21), `mem_map_object` (22) | partial: map is unsafe raw; at most 128 objects mapped per process |
 | change protection (none, `R`, `R` + `W`) | `mem_protect` (50) | partial: unsafe raw call only |
 | executable mappings (loaders, JIT per ADR-0015) | `mem_protect` (50) with a `new-code` capability | only for Linux programs (ABI 0.56, ADR-0047); native programs get `NOT_SUPPORTED` |
 | copy-on-write clone of an object | ADR-0017 requirement 5 | missing (kernel) |
@@ -240,7 +240,7 @@ when started.
 7. **Async IPC call** (reply delivered as a notification bit). Lets an event loop talk to several
    services without helper threads.
 8. **Time page / vDSO** (ADR-0017 req. 4): performance only; `clock_get` works meanwhile.
-9. **Copy-on-write memory objects** (ADR-0017 req. 5), raising the 16-object mapping limit, and a
+9. **Copy-on-write memory objects** (ADR-0017 req. 5), and a
    quota query.
 10. **More than one IRQ vector per device** (drivers, not apps).
 

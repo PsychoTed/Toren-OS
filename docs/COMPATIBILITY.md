@@ -71,7 +71,7 @@ Toren when the kernel has what it needs.
 | 6 | Threads | done | [up to 16](#on-toren) |
 | 7 | Sockets inside the machine, `select`, `epoll`, `eventfd`; Python's `asyncio` | done, except datagrams | runs, but no [sockets with a path](#files) |
 | 8 | Network | | after 0.9 (ADR-0032) |
-| 9 | A small Windows program in text mode, through Wine | [done](#windows-wine) | kernel item 8b |
+| 9 | A small Windows program in text mode, through Wine | [done](#windows-wine) | the kernel has what it needs, not tried yet |
 | 10 | Graphical programs (the Wayland protocol against our window system) | | far off |
 
 Not web browsers, Steam or graphics first.
@@ -187,9 +187,14 @@ as the runtime follows it and the file service never does.
 * TFS has no sockets, so `bind` to a path gets `ENOSYS`. Abstract names work.
 * Permission bits are stored for the Linux programs. Toren's own programs neither see nor need them.
 
-Programs that map a file with `MAP_SHARED` see each other's changes, and so do those that read and write it. The
-host must be able to do that (`Host::map_file`), and Toren cannot yet (kernel item 8b). There a shared
-mapping for reading is a copy, and one for writing is refused with `ENODEV`.
+Programs that map a file with `MAP_SHARED` see each other's changes, and so do those that read and write it. On
+Toren `tfs-server` owns that memory, in parts of 64 KiB ([ADR-0052](adr/0052-the-file-service-owns-shared-file-pages.md)):
+
+* All programs together can have 96 parts (6 MiB) mapped. After that a file that a program opened only for reading
+  is copied, and a mapping of any other gets `ENOMEM`.
+* What a program stores there is on the disk after `fsync`, `msync` or `sync`, when no program has the file any more, or when
+  other changes are saved. Reading the file shows it at once.
+* After the end of the file there are zeros. On Linux whole pages there give `SIGBUS`.
 
 Known differences from Linux, accepted for now: access times are not kept (like `noatime`), a private mapping is a copy
 made at `mmap`, a shared mapping cannot grow (`mremap`) or hold code that others see change, and shared memory without a
@@ -302,8 +307,8 @@ The library loads the program and the loader that it names (`ld.so`) and starts 
 rest with ordinary calls: it opens the libraries in the program's own file tree and maps them. The C library
 is always the program's own, so there is no list of supported versions.
 
-A private mapping is filled when it is made. Every process has its own copy of glibc in memory until files can be
-mapped and shared (kernel items 6 and 8b).
+A private mapping is filled when it is made. Every program that is started has its own copy of glibc in memory.
+Only copies made by `fork` share it.
 
 A program may ask for memory that it can both write and execute, but a page never allows both at once (W^X). It starts
 writable. When the program executes it, the processor reports a fault, and the library turns that page into code; when
@@ -353,8 +358,8 @@ None of these is only for Linux; [API.md](API.md) lists most of them for native 
    * (a) *A program makes its own pages executable*, behind a capability, never writable at the same time: *done (ABI 0.56,
      [ADR-0047](adr/0047-code-made-while-a-program-runs.md))*. The runtime fills pages from a file and then turns them into
      code, which is enough for `ld.so`, `execve` and programs that make code themselves.
-   * (b) *Several programs map the same pages of a file.* `wineserver` tells the Windows programs things that way.
-     Otherwise it saves memory: every program would not need its own copy of glibc.
+   * (b) *Several programs map the same pages of a file*, as `wineserver` does to tell the Windows programs things: *done
+     (ABI 0.61, parts of an object in `mem_map_object`, [ADR-0052](adr/0052-the-file-service-owns-shared-file-pages.md))*.
 9. **The time page** (requirement 4). Speed only.
 10. **Memory that is zeroed and mapped when it is first touched**, but counted when it is asked for, as
     [ADR-0039](adr/0039-shared-memory-model-and-swap.md) has it: *done (ABI 0.53, bit 2 of `mem_map`)*. The
@@ -388,7 +393,7 @@ Linux programs:
 * the GS register, where Windows programs keep what belongs to a thread: done, also on Toren,
 * memory that is asked for as writable and executable at once while a DLL is loaded, and then gets its final access:
   done in the library,
-* pages of a file that `wineserver` writes and the others read: done in the library, kernel item 8b on Toren,
+* pages of a file that `wineserver` writes and the others read: done, also on Toren,
 * several processes, handlers for faults, and memory that is both writable and executable: done, also on Toren.
 
 ## Emulators

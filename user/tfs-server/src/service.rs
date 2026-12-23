@@ -7,8 +7,8 @@ use crate::access::{self, Access};
 use crate::protocol::{
     ENTRY_HEADER, ERR_EXISTS, ERR_INTERNAL, ERR_INVALID_NAME, ERR_INVALID_RENAME,
     ERR_IS_A_DIRECTORY, ERR_IS_A_LINK, ERR_MALFORMED, ERR_NO_SPACE, ERR_NOT_A_DIRECTORY,
-    ERR_NOT_EMPTY, ERR_NOT_FOUND, FAILURE, KIND_DIR, KIND_FILE, KIND_LINK, LIST, MKDIR, READ,
-    REMOVE, RENAME, WRITE,
+    ERR_NOT_EMPTY, ERR_NOT_FOUND, FAILURE, KIND_DIR, KIND_FILE, KIND_LINK, LIST, MAPPED_BYTES,
+    MKDIR, READ, REMOVE, RENAME, WRITE,
 };
 use alloc::boxed::Box;
 use alloc::vec;
@@ -20,6 +20,8 @@ use tfs::fs::{DirEntry, Fs, FsError, ObjKind, SALT_SIZE, VolId, VolumeOptions};
 use tfs::keys::{Argon2Params, Keystore, Secret, UnlockLimits};
 use tfs::tree::TreeError;
 
+#[path = "mapped.rs"]
+pub mod mapped;
 #[path = "objects.rs"]
 pub mod objects;
 #[path = "trash.rs"]
@@ -609,6 +611,18 @@ impl<D: BlockDevice> Service<D> {
             let Some(at) = offset.checked_add(done as u64) else {
                 break;
             };
+            if let Some((pages, within)) = self.trees.mapped.find(obj, at) {
+                let (fs, vol) = (self.fs.as_mut().ok_or(ERR_INTERNAL)?, self.vol);
+                let size = fs.stat(vol, obj).map_err(code)?.size;
+                let len = (out.len() - done).min(MAPPED_BYTES - within);
+                let len = size.saturating_sub(at).min(len as u64) as usize;
+                if len == 0 {
+                    break;
+                }
+                pages.read(within, &mut out[done..done + len]);
+                done += len;
+                continue;
+            }
             let start = at & !(CHUNK as u64 - 1);
             let last = &self.last_read;
             if last.data.is_empty() || (last.obj, last.start) != (obj, start) {
@@ -648,6 +662,7 @@ impl<D: BlockDevice> Service<D> {
         if entry.as_ref().is_some_and(|e| e.kind == ObjKind::Symlink) {
             return Err(ERR_IS_A_LINK);
         }
+        let mut changed = None;
         let result = (|| {
             let obj = match entry {
                 Some(e) if e.kind == ObjKind::Dir => {
@@ -657,12 +672,18 @@ impl<D: BlockDevice> Service<D> {
                 None if offset == 0 => fs.create_at(vol, dir, name, Some(CHUNK_LOG2))?,
                 None => return Err(FsError::NoSuchName),
             };
+            let from = fs.stat(vol, obj)?.size.min(offset);
+            changed = Some((obj, from));
             if offset == 0 {
                 fs.truncate(vol, obj, 0)?;
             }
             fs.write(vol, obj, offset, data)
         })();
-        self.finish(result)
+        let done = self.finish(result)?;
+        if let Some((obj, from)) = changed {
+            self.reload(obj, from, u64::MAX);
+        }
+        Ok(done)
     }
 
     fn remove(&mut self, path: &[u8]) -> Result<usize, Code> {

@@ -6,7 +6,7 @@
 use crate::file_calls::fill;
 use crate::layout::{self, bytes, words};
 use crate::memory::{Access, CHUNK, Place, SharedFile};
-use crate::{Clock, Errno, Host, Process, Protection};
+use crate::{Clock, Errno, Files, Host, Process, Protection};
 use linux_raw_sys::{general as raw, prctl};
 
 pub(crate) type Reply = Result<u64, Errno>;
@@ -200,6 +200,23 @@ impl Process {
             raw::MREMAP_MAYMOVE => self.memory.remap(host, addr, old, new, true),
             _ => Err(Errno::EINVAL),
         }
+    }
+
+    pub(crate) fn msync(&mut self, host: &mut impl Host, addr: u64, len: u64, flags: u64) -> Reply {
+        let flags = int(flags);
+        let both = raw::MS_ASYNC | raw::MS_SYNC;
+        if flags & !(both | raw::MS_INVALIDATE) != 0
+            || flags & both == both
+            || !addr.is_multiple_of(crate::memory::PAGE)
+        {
+            return Err(Errno::EINVAL);
+        }
+        let (whole, file) = self.memory.shares_file(addr, len)?;
+        // For `MS_ASYNC` Linux does nothing either.
+        if file && flags & raw::MS_SYNC != 0 {
+            host.files().sync()?;
+        }
+        if whole { Ok(0) } else { Err(Errno::ENOMEM) }
     }
 
     pub(crate) fn madvise(
