@@ -151,9 +151,12 @@ remembered networks and `wifi --forget <network>` removes one. The kernel gives 
   to be remembered. `vm-host` keeps it in `/system/secrets/wifi`, which only it can reach, and joins the one used last after
   the next start. Another one is tried when that is not in reach. `tfs-server` refuses to write there unless the disk is
   encrypted. No call gives a password back. On a disk without encryption, or from a USB stick, nothing is remembered.
-* The guest asks for the network by its name, so that it finds hidden ones too. Everybody nearby can hear that name, also
-  when the network is not there. The next guest is to do it only for networks that are hidden.
-* The guest answers with one byte. All it can do with it is to claim a wrong state.
+* Today's guest asks for the network by its name, so that it finds hidden ones too. Everybody nearby can hear that name, also
+  when the network is not there. The guest of `guest.txt` does it only for a network that Toren says is hidden. When
+  `image.txt` names that guest, `wifi` gets an option for hidden networks.
+* The guest answers with one byte. All it can do with it is to claim a wrong state. The guest of `guest.txt` also lists the
+  networks in reach when it is asked: name, kind of login and strength of the 32 strongest. Nothing in Toren asks yet.
+  Whoever has an access point nearby chooses its name, so Toren must treat the list as untrusted.
 * `wifi` alone also says whether Linux has a card that it can use.
 * **Tried on a real card** on 2026-12-22: a Surface Pro 2 (Marvell 88W8797 on USB), with Toren directly on the hardware.
   Linux loaded the firmware, joined a WPA2 network and Toren got an address. Most answers from the internet took 9 ms.

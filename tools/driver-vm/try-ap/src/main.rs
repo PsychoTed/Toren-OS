@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Only for tests: an imitated access point in the guest, next to the real init
 //! program. Linux has two simulated radios (`mac80211_hwsim`): `hostapd` runs an access point on
-//! `wlan1`. The init program uses `wlan0` and knows nothing of this.
+//! `wlan1`, and next to it a second network that hides its name. The init program uses `wlan0` and knows
+//! nothing of this.
 //!
 //! `try-wifi.sh` starts it as `/try-ap`, and it connects the access point to QEMU's test network. In Toren
 //! (`make test-driver-vm-wifi`) it is `/init`, and there is nothing behind the access point.
@@ -101,6 +102,8 @@ fn access_point() -> io::Result<()> {
     };
     let settings = format!(
         "interface={AP}\ndriver=nl80211\nssid=toren-test\nhw_mode=g\nchannel=1\nwpa=2\n\
+         rsn_pairwise=CCMP\nwpa_passphrase=correct horse\n{kind}\
+         bss={AP}_1\nssid=toren-hidden\nignore_broadcast_ssid=1\nwpa=2\n\
          rsn_pairwise=CCMP\nwpa_passphrase=correct horse\n{kind}"
     );
     fs::write("/ap.conf", settings)?;

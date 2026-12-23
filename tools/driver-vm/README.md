@@ -34,7 +34,8 @@ The guest's side of that alone, with an adapter imitated by a script:
 tools/driver-vm/try-usb.sh $W/wifi/arch/x86/boot/bzImage $W/initramfs.gz
 ```
 
-Joining an imitated Wi-Fi network, with WPA3 and WPA2, right and wrong passwords:
+Joining an imitated Wi-Fi network, with WPA3 and WPA2, right and wrong passwords, a network that hides its name, and the
+list of networks in reach:
 
 ```sh
 tools/driver-vm/build-login.sh $W/login
@@ -74,7 +75,7 @@ Needs `gcc`, `make`, `flex`, `bison`, `bc`, `cpio`, the headers of libelf and Op
 | `init/` | Passes frames between the network card and Toren, plugs in a forwarded USB device and joins the Wi-Fi network that Toren names |
 | `usb-card.py` | An imitated USB network adapter that answers forwarded transfers, for `try-usb.sh` |
 | `try-ap/`, `try-ap.config` | The imitated access point, only for `try-wifi.sh` and `make test-driver-vm-wifi` |
-| `wifi-join.py` | Asks the guest to join a network, for `try-wifi.sh` |
+| `wifi-join.py` | Asks the guest to join a network, or which there are, for `try-wifi.sh` |
 | `peer/` | Toren's side in `try.sh`: the protocol code of `user/net-service` on the host |
 
 `build-kernel.sh` stops if Kconfig dropped an option that a fragment asks for.
