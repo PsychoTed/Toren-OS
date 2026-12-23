@@ -1,0 +1,138 @@
+# Builds and tests the guest of the driver VM (docs/DRIVER_VM.md) when a pull request changes it.
+# On main it also publishes the guest that tools/driver-vm/guest.txt names, once: a pre-release with that tag,
+# together with its source and licenses, which the GPL asks for. `make iso` fetches it from there, so that
+# building Toren does not mean building Linux. What is published has the checksums of guest.txt, or the run fails.
+name: driver-vm
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "tools/driver-vm/**"
+      - ".github/workflows/driver-vm.yml"
+  pull_request:
+    paths:
+      - "tools/driver-vm/**"
+      - ".github/workflows/driver-vm.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  published:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.look.outputs.tag }}
+      missing: ${{ steps.look.outputs.missing }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Is the guest of guest.txt published?
+        id: look
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          tag=$(sed -n 's/^release //p' tools/driver-vm/guest.txt)
+          [[ "$tag" =~ ^driver-vm-[0-9a-z.-]+$ ]]
+          # The list, because asking for one release cannot tell "missing" from an error.
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate --jq '.[].tag_name' > tags.txt
+          if grep -qxF "$tag" tags.txt; then missing=false; else missing=true; fi
+          echo "$tag missing=$missing"
+          { echo "tag=$tag"; echo "missing=$missing"; } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: published
+    if: github.event_name == 'pull_request' || needs.published.outputs.missing == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/remove-microsoft-apt-source
+      - name: Tools
+        # Always from Ubuntu and never from our cache: the libraries end up in the guest, and Ubuntu keeps the source
+        # of the newest version only. The compiler by its full name, or the runner's older one stays, and with it
+        # other checksums than guest.txt has.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 xorriso mtools gdisk dosfstools exfatprogs \
+            gcc-13 binutils flex bison bc cpio zstd libelf-dev pkg-config libnl-3-dev libnl-genl-3-dev libssl-dev libc6-dev
+          dpkg-query --show gcc-13 binutils libnl-3-dev libssl-dev libc6-dev
+      - name: Rust (per rust-toolchain.toml)
+        run: |
+          rustup show
+          rustup target add x86_64-unknown-linux-musl
+      - name: Tests of the init program
+        run: |
+          cargo test --locked --manifest-path tools/driver-vm/init/Cargo.toml
+          cargo clippy --locked --all-targets --manifest-path tools/driver-vm/init/Cargo.toml -- -D warnings
+      - name: Build the guest
+        run: tools/driver-vm/build-release.sh build/driver-vm dist
+      - name: Is it the guest of guest.txt?
+        # Asked until it is published. Later Ubuntu's libraries or the compiler may have moved on, which is fine for a
+        # pull request that changes nothing in the guest.
+        if: needs.published.outputs.missing == 'true'
+        run: |
+          grep -v '^#\|^release ' tools/driver-vm/guest.txt > dist/guest.sha256
+          cat dist/SHA256SUMS.txt
+          (cd dist && sha256sum --check --strict guest.sha256 && rm guest.sha256)
+      - name: Build the same guest with an imitated access point
+        run: tools/driver-vm/build-test-guest.sh build/driver-vm
+      - name: Test in Toren (Linux starts, a USB network adapter, a Wi-Fi network)
+        run: |
+          make test-driver-vm-emulated DRIVER_VM_LINUX="$PWD/dist/driver-vm-linux" DRIVER_VM_RAMDISK="$PWD/dist/driver-vm-ramdisk"
+          make test-driver-vm-wifi DRIVER_VM_LINUX="$PWD/build/driver-vm/ap/arch/x86/boot/bzImage" DRIVER_VM_RAMDISK="$PWD/build/driver-vm/initramfs-ap.gz"
+      - name: Save logs
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: driver-vm-logs
+          path: build/test-virtual-guest/*.log
+          retention-days: 7
+      - name: Hand the guest to the next job
+        if: github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v6
+        with:
+          name: driver-vm
+          path: dist
+          retention-days: 1
+          compression-level: 0
+
+  # Apart from the build, so that nothing that was downloaded runs with the right to publish.
+  publish:
+    needs: [published, build]
+    if: github.ref == 'refs/heads/main' && needs.published.outputs.missing == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: driver-vm
+          path: dist
+      - name: Publish the pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.published.outputs.tag }}
+        run: |
+          set -eu
+          (cd dist && sha256sum --check SHA256SUMS.txt)
+          cat > notes.md <<EOF
+          The Linux guest of Toren's driver VM, built from commit ${GITHUB_SHA:0:12}. \`make iso\` fetches it. It is of no use alone.
+
+          - \`driver-vm-linux\` and \`driver-vm-ramdisk\`: the guest.
+          - \`driver-vm-sources.tar\`: the source of its parts and the scripts that build them.
+          - \`driver-vm-licenses.txt\`: their licenses.
+          - \`SHA256SUMS.txt\`: check with \`sha256sum -c SHA256SUMS.txt\`.
+
+          What it is: [docs/DRIVER_VM.md](https://github.com/${GITHUB_REPOSITORY}/blob/$GITHUB_SHA/docs/DRIVER_VM.md).
+          EOF
+          gh release create "$TAG" --prerelease --target "$GITHUB_SHA" --title "Driver VM guest ${TAG#driver-vm-}" \
+            --notes-file notes.md dist/*

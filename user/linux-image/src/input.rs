@@ -105,9 +105,9 @@ impl Input {
                     break;
                 }
             }
-            let taken =
-                self.read
-                    .compare_exchange(from, at, Ordering::AcqRel, Ordering::Relaxed);
+            let taken = self
+                .read
+                .compare_exchange(from, at, Ordering::AcqRel, Ordering::Relaxed);
             if taken.is_ok() {
                 return len;
             }

@@ -1,11 +1,22 @@
 #!/bin/sh
-# fetch-source.sh DIR: the unmodified Linux source the guest is built from, checked, into DIR.
-# Linux 7.0 as Ubuntu 26.04 publishes it (`linux_7.0.0.orig.tar.gz`, the upstream tree without
-# Ubuntu's patches). A release will use a long-term version from kernel.org (docs/DRIVER_VM.md).
+# fetch-source.sh DIR: the Linux source the guest is built from, checked, into DIR.
+# A long-term version (6.18, with fixes until December 2028, kernel.org plans) from the repository of
+# its maintainer. A new version: change both lines, and rerun the driver VM's tests.
 set -eu
-url=http://archive.ubuntu.com/ubuntu/pool/main/l/linux/linux_7.0.0.orig.tar.gz
-sum=c6343795c8c7e4feff55f5b309365c8e0eaf49cd6abcb412e32315313f149536
+version=6.18.70
+# Of the unpacked archive: GitHub may pack the same files anew.
+sum=0a71e6030011fb59755fc8283303a12f296d9e6b9f968ae5e3b992a715e3ffdc
 mkdir -p "$1"
-curl --fail --silent --show-error --location --output "$1.tar.gz" "$url"
-echo "$sum  $1.tar.gz" | sha256sum --check
-tar -xzf "$1.tar.gz" -C "$1" --strip-components=1
+curl --fail --silent --show-error --location --output "$1.tar.gz" \
+    "https://codeload.github.com/gregkh/linux/tar.gz/refs/tags/v$version"
+gzip -dc "$1.tar.gz" >"$1.tar"
+echo "$sum  $1.tar" | sha256sum --check
+tar -xf "$1.tar" -C "$1" --strip-components=1
+rm "$1.tar"
+# Our one change. Only IP uses this file, and 6.18 does not link without IP while it is there. Linux 7.0 has moved it.
+file=$1/net/core/Makefile
+sed -i 's/^\(obj-y := .*\) request_sock\.o /\1 /' "$file"
+if grep -q 'request_sock\.o' "$file"; then
+    echo "fetch-source.sh: $file has changed" >&2
+    exit 1
+fi
