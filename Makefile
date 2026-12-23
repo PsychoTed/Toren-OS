@@ -288,7 +288,7 @@ IMG_ARM := build/toren-aarch64.img
 CMDLINE_ARM ?= lang=en keymap=us
 run-arm: check-arm user-arm $(LIMINE_DIR)
 	LIMINE_DIR=$(LIMINE_DIR) tools/arm-image.sh $(IMG_ARM) kernel/target/$(TARGET_ARM)/release/kernel "$(CMDLINE_ARM)" $(USER_DIR_ARM)/*
-	qemu-system-aarch64 -M virt,gic-version=2,acpi=off -cpu cortex-a76 -m 1G -bios $(AAVMF) \
+	qemu-system-aarch64 -M virt,gic-version=2,acpi=off -cpu cortex-a76 -smp 4 -m 1G -bios $(AAVMF) \
 	    -drive file=$(IMG_ARM),format=raw,if=virtio -device ramfb -no-reboot -serial stdio
 
 # Clippy on the kernel. Its warnings are only shown; what fails is a lint a
