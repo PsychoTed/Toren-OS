@@ -45,6 +45,8 @@ pub struct Config {
     pub reserved: Vec<Range>,
     /// Where a position-independent program goes. Random, chosen by the host.
     pub base: u64,
+    /// The same for programs that take its place later (`execve`), each at a random page.
+    pub bases: Range,
     pub stack_size: u64,
     pub pid: u32,
     /// Both the user and the group. It names nobody and gives no rights.

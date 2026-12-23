@@ -8,7 +8,7 @@
 use crate::protocol::{
     APPEND, ERR_EXISTS, ERR_GRANTS_FULL, ERR_INVALID_NAME, ERR_INVALID_RENAME, ERR_IS_A_DIRECTORY,
     ERR_NO_SPACE, ERR_NOT_A_DIRECTORY, ERR_NOT_EMPTY, ERR_NOT_FOUND, FAILURE, KIND_DIR, KIND_FILE,
-    KIND_LINK, META_SIZE, NO_PERMISSIONS, SHARED_BYTES, TREE_ADD_NAME, TREE_CREATE,
+    KIND_LINK, KIND_SOCKET, META_SIZE, NO_PERMISSIONS, SHARED_BYTES, TREE_ADD_NAME, TREE_CREATE,
     TREE_CREATE_LINK, TREE_HOLD, TREE_LIST, TREE_LOOKUP, TREE_MODIFIED, TREE_PERMISSIONS,
     TREE_READ, TREE_READ_LINK, TREE_RELEASE, TREE_REMOVE, TREE_RENAME, TREE_SIZE, TREE_SPACE,
     TREE_STAT, TREE_SYNC, TREE_WRITE,
@@ -79,6 +79,7 @@ fn kind(byte: u8) -> Result<Kind, HostError> {
         KIND_FILE => Ok(Kind::File),
         KIND_DIR => Ok(Kind::Folder),
         KIND_LINK => Ok(Kind::Link),
+        KIND_SOCKET => Ok(Kind::Socket),
         _ => Err(HostError::Io),
     }
 }
@@ -311,8 +312,8 @@ impl<S: Service> Files for Disk<S> {
         let kind = match kind {
             Kind::File => KIND_FILE,
             Kind::Folder => KIND_DIR,
-            // A socket with a name needs a second program to be of use.
-            Kind::Link | Kind::Socket => return Err(HostError::NotSupported),
+            Kind::Socket => KIND_SOCKET,
+            Kind::Link => return Err(HostError::NotSupported),
         };
         let folder = folder.to_le_bytes();
         let permissions = permissions.to_le_bytes();

@@ -15,7 +15,7 @@ use host::{Capabilities, FileService, Toren};
 use libtoren::{Endpoint, debug_write, exit, startup::Startup, window};
 use link::Shared;
 use linux_image::input::Input;
-use linux_image::{PAGE, PROGRAM_SPACE};
+use linux_image::{PAGE, PROGRAM_REGION, PROGRAM_SPACE, RUNTIME_REGION};
 use threads::Threads;
 use toren_linux::{
     Config, Files, Host, HostError, Image, Kind, Process, Program, Protection, Registers, Status,
@@ -33,6 +33,9 @@ const INPUT: u64 = 0x3800_0000;
 const SHARED: u64 = 0x3900_0000;
 /// The part of the window that the program cannot use.
 const WINDOW: Range<u64> = 0..0x4000_0000;
+
+/// The kernel puts the first stack and the startup page in parts of this size, with nothing else.
+const FIRST_PAGES: u64 = 2 << 20;
 
 /// For the library. The kernel gives a program 16 KiB.
 const STACK_SIZE: u64 = 256 << 10;
@@ -163,11 +166,20 @@ extern "C" fn begin(startup: u64) -> ! {
         fail("no random numbers");
     }
     let end = PROGRAM_SPACE.end - u64::from_le_bytes(random) % RANDOM_PAGES * PAGE;
-    let own = [WINDOW].map(|w| window(w.start)..window(w.end));
+    let [stack, page] = [&raw const *startup as u64, startup.args().as_ptr() as u64].map(|at| {
+        let start = at - at % FIRST_PAGES;
+        start..start + FIRST_PAGES
+    });
     let config = Config {
         space: PROGRAM_SPACE.start..end,
-        reserved: own.into(),
+        reserved: Vec::from([
+            window(WINDOW.start)..window(WINDOW.end),
+            RUNTIME_REGION,
+            stack,
+            page,
+        ]),
         base,
+        bases: PROGRAM_REGION,
         stack_size: PROGRAM_STACK,
         pid: PID,
         user: USER,

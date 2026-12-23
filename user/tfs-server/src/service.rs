@@ -496,8 +496,7 @@ impl<D: BlockDevice> Service<D> {
             last_read: LastRead::default(),
             last_list: LastList::default(),
         };
-        // What a crash left. If it cannot be removed it only takes room.
-        let _ = service.empty_unlinked();
+        service.clean_up();
         Ok(service)
     }
 
