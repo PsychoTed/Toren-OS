@@ -3,13 +3,14 @@
 //! More than one program: `fork`, `execve`, `wait4`, process groups and signals to others.
 
 use crate::calls::{Reply, int, short_name};
+use crate::files::Hold;
 use crate::memory::{AddressSpace, Mapping};
 use crate::paths::{Found, Location, allowed, resolve};
-use crate::process::{ARGUMENT_SHARE, Loadable};
+use crate::process::{ARGUMENT_SHARE, Contents, Loadable, Texts};
 use crate::signals::{Detail, Info};
 use crate::{
-    Bases, Children, Errno, ExtendedState, Files, Host, HostError, Image, Kind, LoadError, Outcome,
-    Process, Processes, Program, Registers, Source, Status, Target,
+    Bases, Children, Errno, ExtendedState, Files, Host, HostError, Image, Kind, LoadError, Node,
+    Outcome, Process, Processes, Registers, Source, Status, Target,
 };
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -25,7 +26,6 @@ const MAX_BORROWED: u32 = 16;
 const MAX_INTERPRETERS: u32 = 5;
 /// The part of a script that is searched for the interpreter's name.
 const INTERPRETER_LINE: usize = 256;
-const MAX_FILE: u64 = 1 << 30;
 const RUSAGE: usize = 144;
 /// Interrupts on, as every program starts.
 const START_FLAGS: u64 = 0x202;
@@ -57,8 +57,7 @@ pub struct Parent {
 /// A program to run, with everything that can fail before the old one is gone already done.
 #[derive(Clone, Debug)]
 pub struct Exec {
-    file: Vec<u8>,
-    image: Image,
+    program: Loadable,
     loader: Option<Loadable>,
     path: Vec<u8>,
     args: Vec<Vec<u8>>,
@@ -72,7 +71,32 @@ pub struct Spawn {
     exec: Box<Exec>,
 }
 
+impl Exec {
+    fn files(&self) -> impl Iterator<Item = Node> {
+        let loader = self.loader.as_ref();
+        core::iter::once(self.program.file).chain(loader.map(|loader| loader.file))
+    }
+
+    fn release(&self, host: &mut impl Host) {
+        self.files().for_each(|file| host.files().release(file));
+    }
+}
+
 impl Spawn {
+    /// What it holds of the host's.
+    pub fn holds(&self) -> Vec<Hold> {
+        let mut holds = self.process.holds();
+        holds.extend(self.exec.files().map(Hold::Node));
+        holds
+    }
+
+    /// There is no process for it. What it holds goes back.
+    pub fn give_up(mut self, host: &mut impl Host) {
+        self.process.files.close_all(host);
+        host.files().release(self.process.folder.node());
+        self.exec.release(host);
+    }
+
     /// Load it. `host` is the new process's, with an empty address space. Go on with the outcome as
     /// after a system call.
     pub fn start(self, host: &mut impl Host) -> (Process, Registers, Outcome) {
@@ -85,26 +109,53 @@ impl Spawn {
     }
 }
 
-/// The bytes of a file that `user` may run.
-fn read_program(host: &mut impl Host, found: &Found, user: u32) -> Result<Vec<u8>, Errno> {
+/// A file that `user` may run, and its size.
+fn runnable(found: &Found, user: u32) -> Result<(Node, u64), Errno> {
     let (node, metadata) = found.existing()?;
     if metadata.kind != Kind::File {
         return Err(Errno::EACCES);
     }
     allowed(&metadata, user, raw::X_OK)?;
-    if metadata.size > MAX_FILE {
-        return Err(Errno::ENOMEM);
-    }
-    let mut file = alloc::vec![0; metadata.size as usize];
+    Ok((node, metadata.size))
+}
+
+/// A part of a file, or less if it ends before that.
+fn read_part(
+    host: &mut impl Host,
+    file: Node,
+    offset: u64,
+    len: usize,
+) -> Result<Vec<u8>, HostError> {
+    let mut part = alloc::vec![0; len];
     let mut done = 0usize;
-    while let Some(rest) = file.get_mut(done..).filter(|rest| !rest.is_empty()) {
-        match host.files().read_file(node, done as u64, rest)? {
+    while let Some(rest) = part.get_mut(done..).filter(|rest| !rest.is_empty()) {
+        let at = offset.saturating_add(done as u64);
+        match host.files().read_file(file, at, rest)? {
             0 => break,
             n => done = done.saturating_add(n),
         }
     }
-    file.truncate(done);
-    Ok(file)
+    part.truncate(done);
+    Ok(part)
+}
+
+/// Read what a program file says about itself.
+fn check(
+    host: &mut impl Host,
+    (file, size): (Node, u64),
+    invalid: Errno,
+) -> Result<Loadable, Errno> {
+    let mut error = None;
+    let image = Image::read(size, |range| {
+        let part = read_part(host, file, range.start as u64, range.len());
+        let part = part.map_err(|e| error = Some(e)).ok()?;
+        (part.len() == range.len()).then_some(part)
+    });
+    match (image, error) {
+        (_, Some(e)) => Err(e.into()),
+        (Err(_), None) => Err(invalid),
+        (Ok(image), None) => Ok(Loadable { file, image }),
+    }
 }
 
 /// The program that has to start `image`, if it names one.
@@ -118,9 +169,8 @@ pub(crate) fn loader(
         return Ok(None);
     };
     let found = resolve(host, folder, path, true, user)?;
-    let file = read_program(host, &found, user)?;
-    let image = Image::parse(&file).map_err(|_| Errno::ELIBBAD)?;
-    Ok(Some(Loadable { file, image }))
+    let file = runnable(&found, user)?;
+    check(host, file, Errno::ELIBBAD).map(Some)
 }
 
 impl Process {
@@ -261,6 +311,15 @@ impl Process {
         }
     }
 
+    /// What it holds of the host's, and also its child after [`Outcome::Fork`]: the library has asked the
+    /// host to hold all of this once more.
+    pub fn holds(&self) -> Vec<Hold> {
+        let mut holds: Vec<Hold> = self.files.holds().collect();
+        holds.push(Hold::Node(self.folder.node()));
+        self.memory.each_file(|node| holds.push(Hold::Node(node)));
+        holds
+    }
+
     /// The new program after [`Outcome::Fork`], to be called in the copy (`host` is the copy's) with
     /// the registers that this program had. `pid` is its number.
     pub fn child(&self, host: &mut impl Host, pid: u32, registers: &mut Registers) -> Process {
@@ -335,13 +394,13 @@ impl Process {
         Ok(strings)
     }
 
-    /// Read a file that is to be run. Also returns its absolute path.
+    /// A file that is to be run, its size and its absolute path.
     fn program_file(
         &self,
         host: &mut impl Host,
         at: u64,
         path: &[u8],
-    ) -> Result<(Vec<u8>, Vec<u8>), Errno> {
+    ) -> Result<((Node, u64), Vec<u8>), Errno> {
         // Some programs start themselves again this way.
         let path = if path == b"/proc/self/exe" {
             &self.name
@@ -349,7 +408,7 @@ impl Process {
             path
         };
         let found = self.find(host, at, path, true)?;
-        Ok((read_program(host, &found, self.config.user)?, found.path()))
+        Ok((runnable(&found, self.config.user)?, found.path()))
     }
 
     /// `execve` and `execveat`: another program in this one's place. After an error the program
@@ -382,7 +441,11 @@ impl Process {
         let (mut file, mut name) = self.program_file(host, at, &path)?;
         let mut interpreters = 0u32;
         let mut script = path.clone();
-        while let Some(line) = file.strip_prefix(b"#!") {
+        loop {
+            let start = read_part(host, file.0, 0, INTERPRETER_LINE)?;
+            let Some(line) = start.strip_prefix(b"#!") else {
+                break;
+            };
             interpreters = interpreters.saturating_add(1);
             if interpreters > MAX_INTERPRETERS {
                 return Err(Errno::ELOOP);
@@ -396,12 +459,11 @@ impl Process {
             (file, name) = self.program_file(host, raw::AT_FDCWD as u64, &interpreter)?;
             script = interpreter;
         }
-        let image = Image::parse(&file).map_err(|_| Errno::ENOEXEC)?;
-        let loader = loader(host, &self.folder, &image, self.config.user)?;
+        let program = check(host, file, Errno::ENOEXEC)?;
+        let loader = loader(host, &self.folder, &program.image, self.config.user)?;
 
         let exec = Exec {
-            file,
-            image,
+            program,
             loader,
             path,
             args,
@@ -411,7 +473,8 @@ impl Process {
             host.processes().prepare()?;
         }
 
-        // No way back from here.
+        // No way back from here. The files are needed until the program is in memory.
+        exec.files().for_each(|file| host.files().hold(file));
         self.name = name;
         self.thread.name = short_name(&exec.path);
         if self.parent.is_some() {
@@ -431,7 +494,9 @@ impl Process {
 
     /// Start a new program in this process, whose address space is empty.
     fn run(&mut self, host: &mut impl Host, registers: &mut Registers, exec: &Exec) -> Outcome {
-        match self.replace(host, exec) {
+        let replaced = self.replace(host, exec);
+        exec.release(host);
+        match replaced {
             Ok(new) => {
                 *registers = new;
                 Outcome::Continue
@@ -451,16 +516,15 @@ impl Process {
         host.set_extended_state(&[])?;
         let args: Vec<&[u8]> = exec.args.iter().map(Vec::as_slice).collect();
         let env: Vec<&[u8]> = exec.env.iter().map(Vec::as_slice).collect();
-        let program = Program {
-            file: &exec.file,
+        let texts = Texts {
             name: &exec.path,
             args: &args,
             env: &env,
-            folder: b"",
         };
         let loader = exec.loader.as_ref();
+        let file = Contents::File(exec.program.file);
         let (memory, start) =
-            Process::load_memory(host, &self.config, &exec.image, loader, program)?;
+            Process::load_memory(host, &self.config, &exec.program.image, loader, file, texts)?;
         self.memory = memory;
         Ok(Registers {
             rip: start.entry,
