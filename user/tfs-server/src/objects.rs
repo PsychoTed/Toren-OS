@@ -511,7 +511,9 @@ impl<D: BlockDevice> Service<D> {
                 let result = fs
                     .truncate(vol, obj, 0)
                     .and_then(|()| fs.write(vol, obj, 0, &data));
-                Ok((self.finish(result)?, None))
+                let done = self.finish(result)?;
+                self.reload(obj, 0, u64::MAX);
+                Ok((done, None))
             }
             LIST_BELOW => {
                 need_dir(kind)?;
@@ -679,6 +681,7 @@ impl<D: BlockDevice> Service<D> {
         let end = inode.size.min(offset.saturating_add(COPY_STEP));
         let mut at = offset;
         let copied = (|| {
+            // A new file is nobody's yet.
             let target = match target {
                 Some(obj) => obj,
                 None => fs.create_at(vol, to_dir, name, Some(super::CHUNK_LOG2))?,
@@ -698,6 +701,9 @@ impl<D: BlockDevice> Service<D> {
             Ok(())
         })();
         self.finish(copied)?;
+        if let Some(target) = target {
+            self.reload(target, offset, at);
+        }
         put(out, 0, &at.to_le_bytes())?;
         put(out, 8, &inode.size.to_le_bytes())
     }

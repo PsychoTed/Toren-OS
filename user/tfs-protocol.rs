@@ -192,6 +192,14 @@ pub const TREE_SPACE: u32 = 57;
 /// page. The server uses the object again for others: the first 8 bytes are 0 if it had begun to
 /// before the client looked at them, and what the client read before that is then worth nothing.
 pub const TREE_READ_SHARED: u32 = 58;
+/// `u64 file` (held), `u64 offset` (a multiple of [`MAPPED_BYTES`]), `u8` 1 to write. Reply: empty, and a
+/// capability to map the [`MAPPED_BYTES`] bytes of the file from there. The memory is the same for all
+/// clients, and goes when none of them holds the file. After the end of the file it is zeros, which stay
+/// out of the file. What programs change there is saved with `TREE_SYNC`, when nobody holds the file any
+/// more, and with other changes.
+pub const TREE_MAP: u32 = 59;
+
+pub const MAPPED_BYTES: usize = 64 << 10;
 
 pub const SHARED_BYTES: usize = 128 << 10;
 pub const SHARED_PAGES: u64 = 1 + (SHARED_BYTES / 4096) as u64;

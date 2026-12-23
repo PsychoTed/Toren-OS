@@ -3,19 +3,31 @@
 //!
 //! The virtual port `wifi` carries, from Toren: the length of a network name (a byte), the
 //! name, the length of a password (a byte), the password. No password means an open network, no
-//! name means leaving. Every message replaces the one before. To Toren: one byte, a [`Status`],
-//! whenever it changes. The password is in memory only.
+//! name means leaving. Every message replaces the one before. [`HIDDEN`] added to the first length
+//! says that the network hides its name; only then is the name sent out to look for it. The single
+//! byte [`LOOK`] instead of all that asks what networks there are.
+//!
+//! To Toren: one byte, a [`Status`], whenever it changes, and once for every [`LOOK`] the byte
+//! [`NETWORKS`] with what `nearby::encode` writes. The password is in memory only.
 
 use crate::frames::{attribute, check};
+use crate::nearby::{self, Nearby};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixDatagram;
 use std::process::{Child, Command, Stdio};
-use std::{fs, thread, time::Duration};
+use std::time::{Duration, Instant};
+use std::{collections::VecDeque, fs, thread};
 
 const PROGRAM: &str = "/wpa_supplicant";
 const CONTROL: &str = "/run/wpa";
 const OURS: &str = "/run/driver-vm";
+
+const HIDDEN: u8 = 0x80;
+const LOOK: u8 = 0xff;
+const NETWORKS: u8 = 0x80;
+/// After this Toren gets what is known by then.
+const LOOK_TIME: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[repr(u8)]
@@ -36,23 +48,40 @@ enum Status {
 struct Network {
     name: Vec<u8>,
     password: Vec<u8>,
+    hidden: bool,
+}
+
+/// What Toren asks for.
+enum Request {
+    Join(Network),
+    Look,
+}
+
+impl Request {
+    fn read(port: &mut fs::File) -> io::Result<Self> {
+        let mut byte = || {
+            let mut byte = [0];
+            port.read_exact(&mut byte).map(|()| byte[0])
+        };
+        let first = byte()?;
+        if first == LOOK {
+            return Ok(Self::Look);
+        }
+        let mut text = |length: u8| {
+            let mut text = vec![0; length.into()];
+            port.read_exact(&mut text).map(|()| text)
+        };
+        let name = text(first & !HIDDEN)?;
+        let length = text(1)?[0];
+        Ok(Self::Join(Network {
+            name,
+            password: text(length)?,
+            hidden: first & HIDDEN != 0,
+        }))
+    }
 }
 
 impl Network {
-    fn read(port: &mut fs::File) -> io::Result<Self> {
-        let mut text = || {
-            let mut length = [0];
-            port.read_exact(&mut length)?;
-            let mut text = vec![0; length[0].into()];
-            port.read_exact(&mut text)?;
-            Ok::<_, io::Error>(text)
-        };
-        Ok(Self {
-            name: text()?,
-            password: text()?,
-        })
-    }
-
     /// The standard's limits, which also keep the password to what `wpa_supplicant` reads
     /// between quotation marks.
     fn is_valid(&self) -> bool {
@@ -66,11 +95,19 @@ impl Network {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Event {
+    About(Status),
+    /// The card has listened on all channels.
+    Looked,
+}
+
 /// A running `wpa_supplicant` for one card.
 struct Login {
     card: String,
     process: Child,
     control: UnixDatagram,
+    events: VecDeque<Event>,
 }
 
 impl Login {
@@ -84,6 +121,7 @@ impl Login {
                 card,
                 process,
                 control,
+                events: VecDeque::new(),
             }),
             Err(error) => {
                 let _ = process.kill();
@@ -109,35 +147,53 @@ impl Login {
         Ok(control)
     }
 
-    /// Sends a command. Events that come before the answer belong to the network before.
-    fn ask(&self, command: &[u8]) -> io::Result<()> {
+    /// Waits for the next message. An event is put aside.
+    fn hear(&mut self) -> io::Result<Option<Vec<u8>>> {
+        let mut heard = [0; 4096];
+        let length = self.control.recv(&mut heard)?;
+        let heard = &heard[..length];
+        if heard.first() == Some(&b'<') {
+            self.events.extend(meaning(&String::from_utf8_lossy(heard)));
+            return Ok(None);
+        }
+        Ok(Some(heard.to_vec()))
+    }
+
+    /// Sends a command and waits for the answer.
+    fn ask(&mut self, command: &[u8]) -> io::Result<Vec<u8>> {
         self.control.send(command)?;
-        let mut answer = [0; 4096];
         loop {
-            let length = self.control.recv(&mut answer)?;
-            match &answer[..length] {
-                [b'<', ..] => {}
-                b"FAIL\n" => {
+            match self.hear()? {
+                None => {}
+                Some(answer) if answer == b"FAIL\n" => {
                     // Without its value, which may be the password.
                     let name = command.split(|byte| *byte == b'"').next().unwrap_or(b"");
                     let name = String::from_utf8_lossy(name).into_owned();
                     return Err(io::Error::other(format!("{name}: refused")));
                 }
-                _ => return Ok(()),
+                Some(answer) => return Ok(answer),
             }
         }
     }
 
-    fn join(&self, network: &Network) -> io::Result<()> {
+    fn join(&mut self, network: &Network) -> io::Result<()> {
         self.ask(b"REMOVE_NETWORK all")?;
-        if network.name.is_empty() {
-            return Ok(());
+        if !network.name.is_empty() {
+            self.select(network)?;
         }
+        // They belong to the network before.
+        self.events.retain(|event| *event == Event::Looked);
+        Ok(())
+    }
+
+    fn select(&mut self, network: &Network) -> io::Result<()> {
         self.ask(b"ADD_NETWORK")?;
         let name: String = network.name.iter().map(|b| format!("{b:02x}")).collect();
         self.ask(format!("SET_NETWORK 0 ssid {name}").as_bytes())?;
-        // Also find networks that hide their name.
-        self.ask(b"SET_NETWORK 0 scan_ssid 1")?;
+        if network.hidden {
+            // Calls the network by its name, which everybody nearby can hear.
+            self.ask(b"SET_NETWORK 0 scan_ssid 1")?;
+        }
         if network.password.is_empty() {
             self.ask(b"SET_NETWORK 0 key_mgmt NONE")?;
         } else {
@@ -149,14 +205,21 @@ impl Login {
             let command = [b"SET_NETWORK 0 psk \"", &network.password[..], b"\""].concat();
             self.ask(&command)?;
         }
-        self.ask(b"SELECT_NETWORK 0")
+        self.ask(b"SELECT_NETWORK 0").map(drop)
     }
 
-    /// What the next event says about the network, if it says something.
-    fn event(&self) -> io::Result<Option<Status>> {
-        let mut event = [0; 4096];
-        let length = self.control.recv(&mut event)?;
-        Ok(meaning(&String::from_utf8_lossy(&event[..length])))
+    /// The networks that the card has heard. An answer has room for some of them.
+    fn nearby(&mut self) -> io::Result<Vec<Nearby>> {
+        let mut found = Vec::new();
+        let mut next = 0;
+        loop {
+            let command = format!("BSS RANGE={next}- MASK={}", nearby::FIELDS);
+            let answer = self.ask(command.as_bytes())?;
+            match nearby::parse(&String::from_utf8_lossy(&answer), &mut found) {
+                Some(last) if last >= next => next = last.saturating_add(1),
+                _ => return Ok(found),
+            }
+        }
     }
 }
 
@@ -168,10 +231,11 @@ impl Drop for Login {
 }
 
 /// An event is `<LEVEL>NAME DETAILS`.
-fn meaning(event: &str) -> Option<Status> {
+fn meaning(event: &str) -> Option<Event> {
     let (_, event) = event.split_once('>')?;
     let (name, details) = event.split_once(' ').unwrap_or((event, ""));
-    match name {
+    let status = match name {
+        "CTRL-EVENT-SCAN-RESULTS" | "CTRL-EVENT-SCAN-FAILED" => return Some(Event::Looked),
         "CTRL-EVENT-CONNECTED" => Some(Status::Joined),
         "CTRL-EVENT-DISCONNECTED" => Some(Status::Joining),
         "CTRL-EVENT-NETWORK-NOT-FOUND" => Some(Status::NotFound),
@@ -185,7 +249,8 @@ fn meaning(event: &str) -> Option<Status> {
             Some(Status::WrongPassword)
         }
         _ => None,
-    }
+    };
+    status.map(Event::About)
 }
 
 fn wifi_card() -> Option<String> {
@@ -206,108 +271,180 @@ fn without_login() -> Status {
 }
 
 /// Returns only when the port fails.
-pub fn serve(mut port: fs::File) -> io::Error {
-    let mut network: Option<Network> = None;
-    let mut login: Option<Login> = None;
-    let mut told = None;
+pub fn serve(port: fs::File) -> io::Error {
+    let mut wifi = Wifi {
+        port,
+        network: None,
+        login: None,
+        told: None,
+        looking: None,
+        missed: false,
+    };
     loop {
-        if let Err(error) = step(&mut port, &mut network, &mut login, &mut told) {
+        if let Err(error) = wifi.step() {
             // The login program ended or stopped answering: once more from the start. A broken
             // port fails here again.
             println!("driver-vm: wifi: {error}");
-            login = None;
+            wifi.login = None;
             thread::sleep(Duration::from_secs(1));
-            if let Err(error) = tell(&mut port, &mut told, without_login()) {
+            if let Err(error) = wifi.tell(without_login()) {
                 return error;
             }
         }
     }
 }
 
-fn tell(port: &mut fs::File, told: &mut Option<Status>, status: Status) -> io::Result<()> {
-    if *told != Some(status) {
-        println!("driver-vm: wifi {status:?}");
-        port.write_all(&[status as u8])?;
-        *told = Some(status);
-    }
-    Ok(())
+struct Wifi {
+    port: fs::File,
+    network: Option<Network>,
+    login: Option<Login>,
+    /// The last status that Toren got.
+    told: Option<Status>,
+    /// Toren waits for the networks in reach until then.
+    looking: Option<Instant>,
+    /// One search has missed the network. It may have started before the network was named, or have
+    /// been unlucky, so there is another one before Toren hears of it.
+    missed: bool,
 }
 
-fn step(
-    port: &mut fs::File,
-    network: &mut Option<Network>,
-    login: &mut Option<Login>,
-    told: &mut Option<Status>,
-) -> io::Result<()> {
-    if login
-        .as_ref()
-        .is_some_and(|login| attribute(&login.card, "ifindex").is_none())
-    {
-        *login = None;
-    }
-    if let (None, Some(wanted), Some(card)) = (&login, &network, wifi_card()) {
-        let started = Login::start(card)?;
-        started.ask(b"ATTACH")?;
-        // A card that saves power sleeps between two packets, and answers can come late (DOS-249).
-        match started.ask(b"SET ps 0") {
-            Ok(()) => println!("driver-vm: wifi power saving off"),
-            Err(error) => println!("driver-vm: wifi power saving stays: {error}"),
+impl Wifi {
+    fn tell(&mut self, status: Status) -> io::Result<()> {
+        if self.told != Some(status) {
+            println!("driver-vm: wifi {status:?}");
+            self.port.write_all(&[status as u8])?;
+            self.told = Some(status);
         }
-        started.join(wanted)?;
-        *login = Some(started);
-        tell(port, told, Status::Joining)?;
+        Ok(())
     }
-    if login.is_none() && *told != Some(Status::BadRequest) {
-        tell(port, told, without_login())?;
-    }
-    let mut waiting = [
-        Some(port.as_raw_fd()),
-        login.as_ref().map(|login| login.control.as_raw_fd()),
-    ]
-    .map(|fd| libc::pollfd {
-        fd: fd.unwrap_or(-1),
-        events: libc::POLLIN,
-        revents: 0,
-    });
-    // SAFETY: two valid entries. A second at most, to look for the card again.
-    check(unsafe { libc::poll(waiting.as_mut_ptr(), 2, 1000) })?;
-    if waiting[0].revents & libc::POLLHUP != 0 {
-        // Nobody at the other end; the network stays.
-        thread::sleep(Duration::from_millis(100));
-    } else if waiting[0].revents != 0 {
-        let wanted = Network::read(port)?;
-        // Told anew even if it is the same as for the network before.
-        *told = None;
-        if !wanted.is_valid() {
-            return tell(port, told, Status::BadRequest);
-        }
-        let leave = wanted.name.is_empty();
-        if let Some(login) = login {
-            login.join(&wanted)?;
-        }
-        *network = (!leave).then_some(wanted);
-        if !leave && login.is_none() && wifi_card().is_some() {
-            // The next step starts the login and says so.
+
+    fn tell_nearby(&mut self) -> io::Result<()> {
+        if self.looking.take().is_none() {
             return Ok(());
         }
-        let status = match login {
+        let found = match &mut self.login {
+            Some(login) => login.nearby()?,
+            None => Vec::new(),
+        };
+        println!("driver-vm: wifi networks: {}", found.len());
+        let list = [vec![NETWORKS], nearby::encode(found)].concat();
+        self.port.write_all(&list)
+    }
+
+    fn step(&mut self) -> io::Result<()> {
+        if self
+            .login
+            .as_ref()
+            .is_some_and(|login| attribute(&login.card, "ifindex").is_none())
+        {
+            self.login = None;
+        }
+        if self.looking.is_some_and(|end| Instant::now() >= end) {
+            self.tell_nearby()?;
+        }
+        if self.login.is_none() && (self.network.is_some() || self.looking.is_some()) {
+            match wifi_card() {
+                Some(card) => self.start_login(card)?,
+                None => self.tell_nearby()?,
+            }
+        }
+        if self.login.is_none() && self.told != Some(Status::BadRequest) {
+            self.tell(without_login())?;
+        }
+        let mut waiting = [
+            Some(self.port.as_raw_fd()),
+            self.login.as_ref().map(|login| login.control.as_raw_fd()),
+        ]
+        .map(|fd| libc::pollfd {
+            fd: fd.unwrap_or(-1),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        // SAFETY: two valid entries. A second at most, to look for the card again.
+        check(unsafe { libc::poll(waiting.as_mut_ptr(), 2, 1000) })?;
+        if waiting[0].revents & libc::POLLHUP != 0 {
+            // Nobody at the other end; the network stays.
+            thread::sleep(Duration::from_millis(100));
+        } else if waiting[0].revents != 0 {
+            match Request::read(&mut self.port)? {
+                Request::Join(network) => self.join(network)?,
+                Request::Look => {
+                    self.looking = Some(Instant::now() + LOOK_TIME);
+                    if let Some(login) = &mut self.login {
+                        // Busy means that it is looking already.
+                        login.ask(b"SCAN")?;
+                    }
+                }
+            }
+        }
+        if waiting[1].revents != 0
+            && let Some(login) = &mut self.login
+        {
+            login.hear()?;
+        }
+        self.events()
+    }
+
+    fn start_login(&mut self, card: String) -> io::Result<()> {
+        let mut login = Login::start(card)?;
+        login.ask(b"ATTACH")?;
+        // A card that saves power sleeps between two packets, and answers can come late (DOS-249).
+        match login.ask(b"SET ps 0") {
+            Ok(_) => println!("driver-vm: wifi power saving off"),
+            Err(error) => println!("driver-vm: wifi power saving stays: {error}"),
+        }
+        if self.looking.is_some() {
+            login.ask(b"SCAN")?;
+        }
+        let mut status = Status::Idle;
+        self.missed = false;
+        if let Some(network) = &self.network {
+            login.join(network)?;
+            status = Status::Joining;
+        }
+        self.login = Some(login);
+        self.tell(status)
+    }
+
+    fn join(&mut self, wanted: Network) -> io::Result<()> {
+        // Told anew even if it is the same as for the network before.
+        self.told = None;
+        if !wanted.is_valid() {
+            return self.tell(Status::BadRequest);
+        }
+        self.missed = false;
+        let leave = wanted.name.is_empty();
+        if let Some(login) = &mut self.login {
+            login.join(&wanted)?;
+        }
+        self.network = (!leave).then_some(wanted);
+        let status = match self.login {
+            // The next step starts the login and says so.
+            None if !leave && wifi_card().is_some() => return Ok(()),
             None => without_login(),
             Some(_) if leave => Status::Idle,
             Some(_) => Status::Joining,
         };
-        return tell(port, told, status);
+        self.tell(status)
     }
-    if waiting[1].revents != 0
-        && let Some(login) = login
-        && let Some(status) = login.event()?
-    {
-        // Trying again after a wrong password is not news.
-        if network.is_some() && !(status == Status::Joining && *told == Some(Status::WrongPassword))
-        {
-            tell(port, told, status)?;
+
+    fn events(&mut self) -> io::Result<()> {
+        while let Some(event) = self.login.as_mut().and_then(|l| l.events.pop_front()) {
+            match event {
+                Event::Looked => self.tell_nearby()?,
+                // Trying again after a wrong password is not news.
+                Event::About(Status::Joining) if self.told == Some(Status::WrongPassword) => {}
+                Event::About(_) if self.network.is_none() => {}
+                Event::About(Status::NotFound) if !self.missed => {
+                    self.missed = true;
+                    if let Some(login) = &mut self.login {
+                        login.ask(b"SCAN")?;
+                    }
+                }
+                Event::About(status) => self.tell(status)?,
+            }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -319,17 +456,17 @@ mod tests {
         let said = |event| meaning(event);
         assert_eq!(
             said("<3>CTRL-EVENT-CONNECTED - Connection to 02"),
-            Some(Status::Joined)
+            Some(Event::About(Status::Joined))
         );
         assert_eq!(
             said("<3>CTRL-EVENT-NETWORK-NOT-FOUND "),
-            Some(Status::NotFound)
+            Some(Event::About(Status::NotFound))
         );
         let wrong = "<3>CTRL-EVENT-SSID-TEMP-DISABLED id=0 ssid=\"x\" reason=WRONG_KEY";
-        assert_eq!(said(wrong), Some(Status::WrongPassword));
+        assert_eq!(said(wrong), Some(Event::About(Status::WrongPassword)));
         let wrong = "<3>CTRL-EVENT-AUTH-REJECT 02 auth_type=3 auth_transaction=2 status_code=15";
-        assert_eq!(said(wrong), Some(Status::WrongPassword));
-        assert_eq!(said("<3>CTRL-EVENT-SCAN-RESULTS "), None);
+        assert_eq!(said(wrong), Some(Event::About(Status::WrongPassword)));
+        assert_eq!(said("<3>CTRL-EVENT-SCAN-RESULTS "), Some(Event::Looked));
         assert_eq!(said("OK\n"), None);
     }
 
@@ -339,6 +476,7 @@ mod tests {
             let network = Network {
                 name: name.into(),
                 password: password.into(),
+                hidden: false,
             };
             network.is_valid()
         };

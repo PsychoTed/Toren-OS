@@ -306,6 +306,7 @@ pub enum Msg {
     LogTotal,
     LogDropped,
     LogLines,
+    LogGone,
     ArgLines,
     HwLogOn,
     HwLogOff,
@@ -912,6 +913,10 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         Msg::LogLines => (
             "lines (with \"all\" after the command: every line kept)",
             "rader (med \"all\" efter kommandot: alla sparade rader)",
+        ),
+        Msg::LogGone => (
+            "lines are gone, there was no room",
+            "rader är borta, de fick inte plats",
         ),
         Msg::ArgLines => ("lines", "rader"),
         Msg::HwLogOn => (

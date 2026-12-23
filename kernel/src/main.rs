@@ -104,9 +104,7 @@ extern "C" fn kmain2() -> ! {
     let cmdline = limine::CMDLINE.response().map_or("", |response| response.cmdline());
     let has = |flag| cmdline.split_whitespace().any(|option| option == flag);
     let trace = has("boottrace");
-    if has("hwlog") {
-        syslog::start_hardware();
-    }
+    syslog::start_hardware(has("hwlog"));
     let single_cpu = has("nosmp");
     let skip_ps2 = has("nops2");
     let skip_pci = has("pci=off");

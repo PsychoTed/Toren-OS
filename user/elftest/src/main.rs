@@ -1248,6 +1248,19 @@ fn client(ep: u64) -> ! {
     if st != 0 {
         fail(37, b"mem derive");
     }
+    // Only its last page, and no pages that it does not have (ABI 0.61).
+    let last = SHARED_PAGES - 1;
+    let at = SHARED + 0x20_0000;
+    let part = |first: u64, pages: u64| syscall6(SYS_MEM_MAP_OBJECT, ro, at, 0, 0, 0, first | pages << 32);
+    let refused = [(1, 0), (last, 2), (SHARED_PAGES, 1), (0, SHARED_PAGES + 1), (0xffff_ffff, 0xffff_ffff)];
+    if refused.iter().any(|(first, pages)| part(*first, *pages) != (INVALID_ARGUMENT, 0)) || part(last, 1) != (0, 1) {
+        fail(36, b"mem map part");
+    }
+    // SAFETY: just mapped, one page.
+    let same = (0..4096).all(|i| unsafe { ((at + i) as *const u8).read_volatile() } == ((last * 4096 + i) % 251) as u8);
+    if !same || syscall(SYS_MEM_UNMAP, at, 4096, 0) != (0, 1) {
+        fail(36, b"mem part");
+    }
     buf[..3].copy_from_slice(b"mem");
     let mut m = Msg::new(&mut buf, 3);
     m.caps[0] = ro as u32;

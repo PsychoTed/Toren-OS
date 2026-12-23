@@ -75,7 +75,7 @@ mod target {
     use crate::access::{self, Access};
     use crate::block::BlockClient;
     use crate::protocol::{
-        self, ERR_MALFORMED, FAILURE, SHARED_BYTES, TREE_READ, TREE_READ_SHARED,
+        self, ERR_MALFORMED, FAILURE, SHARED_BYTES, TREE_MAP, TREE_READ, TREE_READ_SHARED,
     };
     use crate::service::{
         CHUNK_LOG2, DiskKind, POOL_BLOCKS, Service, classify,
@@ -670,6 +670,11 @@ mod target {
                     memory = object;
                     (op, len)
                 }
+                Ok(p) if !has_caps && p.op == TREE_MAP => {
+                    let (op, len, object) = map_part(id, p.payload, out)?;
+                    memory = object;
+                    (op, len)
+                }
                 Ok(p) if !has_caps => tree_request(id, p.op, p.payload, out)?,
                 _ => failure(out, ERR_MALFORMED),
             };
@@ -700,6 +705,27 @@ mod target {
         with_pool(|pool| match &mut pool.service {
             Some(service) => service.handle_tree(id, op, payload, out, file_time_ns()),
             None => failure(out, protocol::ERR_INTERNAL),
+        })
+    }
+
+    /// `TREE_MAP`.
+    fn map_part(
+        id: usize,
+        payload: &[u8],
+        out: &mut [u8],
+    ) -> Result<(u32, usize, Option<OwnedHandle>), Error> {
+        let shared = with_pool(|pool| {
+            let service = pool.service.as_mut().ok_or(protocol::ERR_INTERNAL)?;
+            let (pages, writable) = service.map_part(id, payload, crate::shared::part)?;
+            // Only a full table of capabilities refuses.
+            pages.share(writable).map_err(|_| protocol::ERR_GRANTS_FULL)
+        })?;
+        Ok(match shared {
+            Ok(object) => (TREE_MAP, 0, Some(object)),
+            Err(code) => {
+                let (op, len) = failure(out, code);
+                (op, len, None)
+            }
         })
     }
 

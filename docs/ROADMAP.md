@@ -124,6 +124,8 @@ affinity, locked memory), which must land before audio.
 
 ## Open questions
 
+* Before 1.0: is the hardware log still on from the start? It is while Toren is in development
+  ([ADR-0046](adr/0046-logs-for-crashes-the-system-and-the-hardware.md)).
 * Which display path does 0.5 need on each test machine: is the firmware framebuffer (GOP) enough
   everywhere, or does some machine need a fallback?
 * How much of the toolkit API in 0.7 must be frozen before the first outside apps are written?

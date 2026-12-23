@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The system log (ADR-0046): the text lines of the kernel, the drivers and the system services,
 //! with time and program, so they can be read on the desktop too (`log system`, `sys_info`
-//! kind 14). And the hardware log, which is off until asked for (`log hw`, kind 15): what the
-//! kernel ([`hwlog!`](crate::hwlog)) and the drivers (`hw_log`) do with the hardware, step by step.
+//! kind 14). And the hardware log, which can be turned off (`log hw`, kind 15): what the kernel
+//! ([`hwlog!`](crate::hwlog)) and the drivers (`hw_log`) do with the hardware, step by step.
 //!
 //! What never gets here: other programs' output, what the shell shows, and what is typed. A
 //! service's panic message can quote its data, so [`program_panicked`] logs only the place.
@@ -44,7 +44,7 @@ const SOURCES: [&str; 18] = [
 
 /// About 800 lines. On the heap, so it is not part of the kernel image.
 const SYSTEM_BYTES: usize = 64 * 1024;
-/// Taken the first time the hardware log is turned on.
+/// About 1300 lines. A quarter of each buffer is for the first lines, which stay ([`ring`]).
 const HARDWARE_BYTES: usize = 128 * 1024;
 pub struct Log {
     lines: Mutex<Lines>,
@@ -109,7 +109,7 @@ impl Log {
     pub fn read(&self, seq: u64, f: &mut dyn FnMut(&Line)) -> (u64, u64) {
         let lines = self.lines.lock();
         lines.ring.read(&lines.buf, seq, f);
-        (lines.ring.bounds().1.saturating_sub(1), self.dropped.load(Ordering::Relaxed))
+        (lines.ring.next().saturating_sub(1), self.dropped.load(Ordering::Relaxed))
     }
 }
 
@@ -162,14 +162,14 @@ pub fn turn_hardware(on: bool) -> bool {
     if HARDWARE_ON.swap(on, Ordering::Relaxed) != on {
         let state = if on { "on" } else { "off" };
         hardware(0, "kernel", format_args!("hardware log {state}"));
-        crate::println!("Hardware log: {state}");
     }
     true
 }
 
-/// On from the start, and on the screen (`hwlog` on the boot line).
-pub fn start_hardware() {
-    HARDWARE_SHOWN.store(true, Ordering::Relaxed);
+/// On from the start, for as long as Toren is in development: to be decided again before 1.0
+/// (ADR-0046). `shown`: on the screen too (`hwlog` on the boot line).
+pub fn start_hardware(shown: bool) {
+    HARDWARE_SHOWN.store(shown, Ordering::Relaxed);
     if !turn_hardware(true) {
         crate::println!("Hardware log: no memory");
     }

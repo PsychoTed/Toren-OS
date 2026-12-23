@@ -591,6 +591,7 @@ impl Process {
             nr::__NR_munmap => self.memory.unmap(host, a, b).map(|()| 0),
             nr::__NR_mprotect => self.mprotect(host, a, b, c),
             nr::__NR_mremap => self.mremap(host, a, b, c, d),
+            nr::__NR_msync => self.msync(host, a, b, c),
             nr::__NR_madvise => self.madvise(host, a, b, c),
             nr::__NR_brk => Ok(self.memory.set_brk(host, a)),
 

@@ -99,8 +99,8 @@ Tried on 2026-12-22 with QEMU's `microvm` machine, by taking devices away until 
 
 `vm-host` starts with Toren, but the guest and its 64 MiB only when `xhci-driver` offers a device or somebody names a
 Wi-Fi network. From then on it runs until Toren restarts. Until then `wifi` says that there is no card. What
-Linux prints goes to the hardware log (`log hw on`, then `log hw`), which also gets the latest 32 KiB from before it was turned
-on. On the screen it comes only if the guest ends by itself. On a machine
+Linux prints goes to the hardware log (`log hw`), which also gets the latest 32 KiB from a time when it was turned off.
+Half of each network address, and USB serial numbers, are replaced with `x`. On the screen it comes only if the guest ends by itself. On a machine
 without virtualization `vm-host` does not start, and the USB driver uses the adapters it can itself.
 
 ## USB devices
@@ -151,9 +151,13 @@ remembered networks and `wifi --forget <network>` removes one. The kernel gives 
   to be remembered. `vm-host` keeps it in `/system/secrets/wifi`, which only it can reach, and joins the one used last after
   the next start. Another one is tried when that is not in reach. `tfs-server` refuses to write there unless the disk is
   encrypted. No call gives a password back. On a disk without encryption, or from a USB stick, nothing is remembered.
-* The guest asks for the network by its name, so that it finds hidden ones too. Everybody nearby can hear that name, also
-  when the network is not there. The next guest is to do it only for networks that are hidden.
-* The guest answers with one byte. All it can do with it is to claim a wrong state.
+* Today's guest asks for the network by its name, so that it finds hidden ones too. Everybody nearby can hear that name, also
+  when the network is not there. The guest of `guest.txt` does it only for a network that Toren says is hidden. When
+  `image.txt` names that guest, `wifi` gets an option for hidden networks. It also searches twice before it says that a
+  network is not there, because the first search may have begun before the network was named.
+* The guest answers with one byte. All it can do with it is to claim a wrong state. The guest of `guest.txt` also lists the
+  networks in reach when it is asked: name, kind of login and strength of the 32 strongest. Nothing in Toren asks yet.
+  Whoever has an access point nearby chooses its name, so Toren must treat the list as untrusted.
 * `wifi` alone also says whether Linux has a card that it can use.
 * **Tried on a real card** on 2026-12-22: a Surface Pro 2 (Marvell 88W8797 on USB), with Toren directly on the hardware.
   Linux loaded the firmware, joined a WPA2 network and Toren got an address. Most answers from the internet took 9 ms.

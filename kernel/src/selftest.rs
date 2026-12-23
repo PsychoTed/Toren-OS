@@ -94,6 +94,7 @@ pub const TESTS: &[Test] = &[
     Test { id: "display", run: crate::display::test_display },
     Test { id: "mem_revoke", run: crate::mm::memobj::test_mem_revoke },
     Test { id: "mem_stale_record", run: crate::mm::memobj::test_mem_stale_record },
+    Test { id: "mem_parts", run: crate::mm::memobj::test_mem_parts },
     Test { id: "debug_write_oom", run: crate::usertest::test_debug_write_oom },
     Test { id: "thread_exit_race", run: crate::usertest::test_thread_exit_race },
     Test { id: "caps", run: crate::cap::test_caps },

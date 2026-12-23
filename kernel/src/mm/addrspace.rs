@@ -35,7 +35,7 @@
 //! aldrig AC (`stac`).
 
 use super::frame::{self, PhysicalBlock};
-use super::memobj::MemObject;
+use super::memobj::{MemObject, PageSet, Part};
 use super::tryarc::TryArc;
 use super::{MapError, MapFlags, PAGE_SIZE};
 use crate::arch::paging::{Access, Removed, Share, USER_END, UserPage, UserTables};
@@ -120,7 +120,7 @@ pub struct AddressSpace {
 }
 
 /// At most this many different memory objects mapped in one space.
-pub const MAX_SHARED_OBJECTS: usize = 16;
+pub const MAX_SHARED_OBJECTS: usize = 128;
 
 /// Why `map_object` was refused. Nothing is mapped when it returns an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -416,10 +416,10 @@ impl AddressSpace {
             let mut untouched = 0;
             // Objects whose last page here went in this batch: let go of
             // them only after the shootdown.
-            let mut released: [Option<TryArc<MemObject>>; MAX_SHARED_OBJECTS] = [const { None }; MAX_SHARED_OBJECTS];
+            let mut released: [Option<TryArc<MemObject>>; UNMAP_BATCH as usize] = [const { None }; UNMAP_BATCH as usize];
             // Objects one of whose mappings lost its last page here: their
             // records (and nodes) go after the locks are released (DOS-056).
-            let mut emptied: [Option<TryArc<MemObject>>; MAX_SHARED_OBJECTS] = [const { None }; MAX_SHARED_OBJECTS];
+            let mut emptied: [Option<TryArc<MemObject>>; UNMAP_BATCH as usize] = [const { None }; UNMAP_BATCH as usize];
             {
                 let mut t = self.tables.lock();
                 let mut shared = self.shared.lock();
@@ -561,7 +561,7 @@ impl AddressSpace {
         })
     }
 
-    /// Map all of memory object `obj` from `virt` (page-aligned), writable
+    /// Map `part` of memory object `obj` from `virt` (page-aligned), writable
     /// or read-only, never executable. All or nothing. Its pages do not
     /// count in this space's pages (the creator pays for them); the page
     /// tables the call creates do, checked against `limit` like `map_new`.
@@ -570,8 +570,8 @@ impl AddressSpace {
     /// `alive` is asked under the lock once everything is mapped: `false`
     /// (the capability was revoked) undoes the mapping (`Revoked`). A
     /// revocation after that waits for the lock and finds the mapping.
-    pub fn map_object(&self, obj: &TryArc<MemObject>, virt: u64, writable: bool, limit: u64, alive: &dyn Fn() -> bool) -> Result<u64, MapObjectError> {
-        let pages = obj.pages();
+    pub fn map_object(&self, obj: &TryArc<MemObject>, part: Part, virt: u64, writable: bool, limit: u64, alive: &dyn Fn() -> bool) -> Result<u64, MapObjectError> {
+        let pages = part.pages;
         page_range(virt, pages).ok_or(MapObjectError::BadRange)?;
         let flags = MapFlags { cache: obj.cache(), ..if writable { MapFlags::RW } else { MapFlags::READ } };
         let mut t = self.tables.lock();
@@ -590,7 +590,7 @@ impl AddressSpace {
         let mut mapped = 0;
         let mut err = None;
         while mapped < pages {
-            match t.map_borrowed(virt + mapped * PAGE_SIZE, obj.frame(mapped), flags) {
+            match t.map_borrowed(virt + mapped * PAGE_SIZE, obj.frame(part.first + mapped), flags) {
                 Ok(()) => mapped += 1,
                 Err(MapError::AlreadyMapped) => {
                     err = Some(MapObjectError::Overlap);
@@ -630,12 +630,13 @@ impl AddressSpace {
     /// revoked, `MemObject::node_gone`): every page there that is still
     /// that page of the object is unmapped if `writable`, else pointed at
     /// the zero page (read-only, so a reader sees zeros and never faults).
-    /// Pages unmapped or replaced since are left alone. In batches with one
+    /// Pages unmapped or replaced since are left alone (`left`: those that the
+    /// mapping still had, from page `part.first` of the object). In batches with one
     /// shootdown each, like `unmap_range`. Returns the pages cut.
-    pub fn revoke_object(&self, obj: &MemObject, virt: u64, writable: bool) -> u64 {
+    pub fn revoke_object(&self, obj: &MemObject, part: Part, left: &PageSet, virt: u64, writable: bool) -> u64 {
         const BATCH: u64 = 64;
         let zero = super::memobj::zero_page();
-        let pages = obj.pages();
+        let pages = part.pages;
         let mut cut = 0;
         let mut done = 0;
         while done < pages {
@@ -649,7 +650,8 @@ impl AddressSpace {
                 let Some(k) = shared.iter().position(|(o, _)| core::ptr::eq(&**o, obj)) else { break };
                 for i in 0..n {
                     let v = start + i * PAGE_SIZE;
-                    let ours = t.translate(v).is_some_and(|(p, e)| crate::arch::paging::borrowed(e) && p == obj.frame(done + i));
+                    let page = obj.frame(part.first + done + i);
+                    let ours = left.has(done + i) && t.translate(v).is_some_and(|(p, e)| crate::arch::paging::borrowed(e) && p == page);
                     if !ours {
                         continue;
                     }

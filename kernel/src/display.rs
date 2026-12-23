@@ -355,7 +355,7 @@ pub fn test_display() -> bool {
         }
         let va = 0x4000_0000;
         let mapped = match t.derive_mapping(h, rights::MAP | rights::READ | rights::WRITE) {
-            Ok((node, Object::Memory(m))) => MemObject::map_through(&m, node, &space, va, true, 4242, None, 1 << 20),
+            Ok((node, Object::Memory(m))) => MemObject::map_through(&m, m.whole(), node, &space, va, true, 4242, None, 1 << 20),
             _ => Err(MapThroughError::Revoked),
         };
         check("map", mapped == Ok(s.obj.pages()));

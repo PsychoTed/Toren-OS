@@ -421,6 +421,15 @@ impl AddressSpace {
             .any(|area| area.file.is_some_and(|file| file.node == node))
     }
 
+    /// Whether all pages from `addr` are mapped, and whether some of them are a file's that programs share.
+    pub fn shares_file(&self, addr: u64, len: u64) -> Result<(bool, bool), Errno> {
+        let end = align_up(len).and_then(|len| addr.checked_add(len));
+        let range = addr..end.ok_or(Errno::ENOMEM)?;
+        let file = |(_, area): (u64, Area)| area.file.is_some();
+        let whole = self.covered(&range) == range.end;
+        Ok((whole, !range.is_empty() && self.touching(&range).any(file)))
+    }
+
     /// Hold the files that are mapped, or give them back, for one more program with these mappings.
     pub fn each_file(&self, mut with: impl FnMut(Node)) {
         let files = self.areas.values().filter_map(|area| area.file);
