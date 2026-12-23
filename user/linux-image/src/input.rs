@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! What the user types to a Linux program: one page that the launcher writes and the runtime reads, and in
-//! which the runtime says what the program wants of its terminal.
+//! What the user types to a Linux program: one page that the launcher writes and the runtimes of the
+//! programs read, and in which they say what is wanted of the terminal.
 
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 /// How many bytes can wait. A power of two, so that the counts can wrap.
 const SIZE: usize = 2048;
+
+/// The bit that the launcher raises in the notification of the programs' service when it has written.
+pub const KEYS: u64 = 1;
 
 /// Shared, at the start of a zeroed page. Both sides can write anything here at any time.
 #[repr(C)]
@@ -83,24 +86,32 @@ impl Input {
         self.read.store(written, Ordering::Release);
     }
 
-    /// The runtime's side: up to one line, as a terminal gives it. 0 if there is nothing.
+    /// The runtime's side: up to one line, as a terminal gives it. 0 if there is nothing. When several
+    /// programs read, each byte goes to one of them.
     pub fn read(&self, buf: &mut [u8]) -> usize {
-        let written = self.written.load(Ordering::Acquire);
-        let mut at = self.read.load(Ordering::Relaxed);
-        let mut len = 0_usize;
-        for to in buf {
-            if at == written {
-                break;
+        loop {
+            let from = self.read.load(Ordering::Acquire);
+            let written = self.written.load(Ordering::Acquire);
+            let mut at = from;
+            let mut len = 0_usize;
+            for to in &mut *buf {
+                if at == written {
+                    break;
+                }
+                *to = self.byte(at).map_or(0, |b| b.load(Ordering::Relaxed));
+                at = at.wrapping_add(1);
+                len = len.saturating_add(1);
+                if *to == b'\n' {
+                    break;
+                }
             }
-            *to = self.byte(at).map_or(0, |b| b.load(Ordering::Relaxed));
-            at = at.wrapping_add(1);
-            len = len.saturating_add(1);
-            if *to == b'\n' {
-                break;
+            let taken =
+                self.read
+                    .compare_exchange(from, at, Ordering::AcqRel, Ordering::Relaxed);
+            if taken.is_ok() {
+                return len;
             }
         }
-        self.read.store(at, Ordering::Release);
-        len
     }
 }
 

@@ -156,6 +156,7 @@ release-json-bios        bios max     4 json            release
 tfs-ram                  bios max     2 tfs             release
 user-shell               bios max     2 user_shell      release
 linux-programs           uefi max     2 linux_programs  release
+linux-shell              uefi max     4 linux_shell     release
 usb-net                  uefi max     2 usb_net         release
 usb-log-save             bios max     2 usb_log_save    release
 tfs-disk                 uefi max     2 tfs_disk        release
@@ -245,6 +246,7 @@ make_iso() {
         cmdline="lang=en keymap=us"
         cp "$LINUX_PROGRAMS"/* "$dir/boot/user/"
     fi
+    [ "$value" = linux_shell ] && cmdline="lang=en keymap=us"
     # The ordinary boot: the network service starts with the desktop's services.
     [[ "$value" = @(usb_net|usb_log_save|driver_vm_usb|driver_vm_wifi) ]] && cmdline="lang=en keymap=us"
     printf 'timeout: 0\n\n/Toren OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    cmdline: %s\n' \
@@ -451,15 +453,19 @@ run_case_once() {
             -drive "if=none,id=nvme-unused,format=raw,file=$unused"
             -device nvme-ns,bus=nvme-ctrl,nsid=2,drive=nvme-unused)
     fi
-    if [[ "$name" = linux-programs ]]; then
-        # A program to start from a file: Toren copies it from the FAT in partition 2 to the file
+    if [[ "$name" = @(linux-programs|linux-shell) ]]; then
+        # Programs to start from files: Toren copies them from the FAT in partition 2 to the file
         # service (which keeps files in RAM, without a partition of its own).
         local tfs_disk="$OUT/$name-disk.raw" fat="$OUT/$name-fat.raw"
         rm -f "$tfs_disk" "$fat"
         truncate -s 40M "$fat" || return 1
         mformat -i "$fat" -T 81920 -h 64 -s 32 -F :: || return 1
-        mcopy -i "$fat" "$LINUX_PROGRAMS/linux-hello" ::/hello || return 1
-        mcopy -i "$fat" "$LINUX_DISK"/* ::/ || return 1
+        if [[ "$name" = linux-programs ]]; then
+            mcopy -i "$fat" "$LINUX_PROGRAMS/linux-hello" ::/hello || return 1
+            mcopy -i "$fat" "$LINUX_DISK"/* ::/ || return 1
+        else
+            mcopy -i "$fat" "$LINUX_SHELL"/{busybox,script} "$LINUX_SHELL"/bin/* ::/ || return 1
+        fi
         python3 -I tests/gpt_disk.py stick "$tfs_disk" "$fat" || return 1
         rm -f "$fat"
         devices=(-device pcie-root-port,id=virtio-port
@@ -672,6 +678,10 @@ run_case_once() {
         timeout "$TIMEOUT" python3 -I tests/linux_programs.py "$OUT/$name.mon" "$OUT/$name.log" "$LINUX_PROGRAMS" "$LINUX_DISK" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
+    if [[ "$name" = linux-shell ]]; then
+        timeout "$TIMEOUT" python3 -I tests/linux_programs.py "$OUT/$name.mon" "$OUT/$name.log" "$LINUX_SHELL" "$LINUX_SHELL" shell >"$OUT/$name.input" 2>&1 &
+        input_pid=$!
+    fi
     if [[ "$name" = @(usb-net|driver-vm-usb) ]]; then
         timeout "$TIMEOUT" python3 -I tests/usb_net.py "$OUT/$name.mon" "$OUT/$name.log" "$name" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
@@ -704,7 +714,7 @@ run_case_once() {
         wait "$input_pid" || input_rc=$?
     fi
     # These end when their input script has judged the run and stopped QEMU.
-    [[ "$name" = @(linux-programs|usb-net|usb-log-save|driver-vm-usb|driver-vm-wifi) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
+    [[ "$name" = @(linux-programs|linux-shell|usb-net|usb-log-save|driver-vm-usb|driver-vm-wifi) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
     [[ -n "$events_pid" ]] && wait "$events_pid"
     kill "$wpid" 2>/dev/null
     wait "$wpid" 2>/dev/null
@@ -1203,8 +1213,8 @@ sys.exit(0 if ok else 1)
     fi
     # The right kernel, and (self-test kernel) every self-test in it: a
     # self-test lost to a wrong `cfg` or a mixed-up ISO fails the case.
-    # `linux-programs`, `usb-net`, `usb-log-save`, `driver-vm-usb` and `driver-vm-wifi` are ordinary boots, where the kernel prints no test lines.
-    if [[ "$verdict" = OK && "$name" != @(linux-programs|usb-net|usb-log-save|driver-vm-usb|driver-vm-wifi) ]]; then
+    # `linux-programs`, `linux-shell`, `usb-net`, `usb-log-save`, `driver-vm-usb` and `driver-vm-wifi` are ordinary boots, where the kernel prints no test lines.
+    if [[ "$verdict" = OK && "$name" != @(linux-programs|linux-shell|usb-net|usb-log-save|driver-vm-usb|driver-vm-wifi) ]]; then
         local build want_built=0 want_tests=0
         [ "$kernel" = selftest ] && { want_built=1; want_tests=$SELFTESTS; }
         build=$(grep -a -m1 '^TEST: build ' "$OUT/$name.log" | tr -d '\r')
@@ -1436,13 +1446,18 @@ fi
 # Rust target `x86_64-unknown-linux-musl`. The same sources as the host tests in linux/.
 LINUX_PROGRAMS=$OUT/linux-programs
 LINUX_DISK=$OUT/linux-disk
-if grep -q '^linux-programs ' <<< "$selected"; then
-    mkdir -p "$LINUX_PROGRAMS"
+# Reads lines with: the file to make, the source, and the relocation model.
+linux_programs() {
+    mkdir -p "$1"
+    local out source model
     while read -r out source model; do
         rustc --edition=2024 -O --target x86_64-unknown-linux-musl -C "relocation-model=$model" -C strip=symbols \
-            -o "$LINUX_PROGRAMS/$out" "linux/tests/programs/$source.rs" ||
+            -o "$1/$out" "linux/tests/programs/$source.rs" ||
             { echo "A Linux test program failed to build (rustup target add x86_64-unknown-linux-musl)." >&2; exit 2; }
-    done <<< "linux-hello hello static
+    done
+}
+if grep -q '^linux-programs ' <<< "$selected"; then
+    linux_programs "$LINUX_PROGRAMS" <<< "linux-hello hello static
 linux-hello-pie hello pie
 linux-edges edges static
 linux-lines lines pie
@@ -1458,6 +1473,19 @@ linux-terminal terminal static"
         -o "$LINUX_DISK/loading" linux/tests/programs/loading.rs ||
         { echo "The dynamically linked Linux test program failed to build." >&2; exit 2; }
     ldd "$LINUX_DISK/loading" | grep -o '/[^ :]*' | while read -r library; do cp -L "$library" "$LINUX_DISK/"; done
+fi
+# And for `linux-shell`: programs that start others, and BusyBox as the shell. It is GPL software, only run here.
+LINUX_SHELL=$OUT/linux-shell-disk
+if grep -q '^linux-shell ' <<< "$selected"; then
+    rm -rf "$LINUX_SHELL"
+    linux_programs "$LINUX_SHELL/bin" <<< "linux-processes processes static
+linux-pipes pipes static
+linux-locks locks static
+linux-sockets sockets static
+linux-passing passing static"
+    cp tests/linux_shell.sh "$LINUX_SHELL/script"
+    cp /usr/bin/busybox "$LINUX_SHELL/" ||
+        { echo "BusyBox is missing (apt install busybox-static)." >&2; exit 2; }
 fi
 
 echo "$selected" | awk '{print $5, $6}' | sort -u | while read -r v k; do make_iso "$v" "$k"; done
@@ -1507,7 +1535,7 @@ run_case() {
 }
 
 export -f run_case_once run_case tfs_recovery_check
-export TFS_RECOVERY LINUX_PROGRAMS LINUX_DISK OUT TIMEOUT OVMF KERNEL KERNEL_SELFTEST SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
+export TFS_RECOVERY LINUX_PROGRAMS LINUX_DISK LINUX_SHELL OUT TIMEOUT OVMF KERNEL KERNEL_SELFTEST SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
 # Keep the timer and 20-vCPU parking cases away from the parallel batch.
 # DOS-192: the parking case has aborted in QEMU's host RAM code under load.
 # Keep the vCPU count and accelerator, and propagate any repeat abort.
@@ -1546,7 +1574,7 @@ while read -r name _; do
                 grep -aE '^(xhci-driver:|net-service:|10\.)' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
                 sed 's/^/      /' "$OUT/$name.input"
                 ;;
-            linux-programs)
+            linux-programs|linux-shell)
                 echo "      -- What each program printed --"
                 sed 's/^/      /' "$OUT/$name.input"
                 ;;

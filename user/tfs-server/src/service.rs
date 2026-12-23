@@ -38,7 +38,7 @@ pub const POOL_BLOCKS: u64 = 2048;
 /// (copy-on-write) and freed blocks wait 32 commits, so with one commit per request small
 /// appends fill an 8 MiB pool at 48% of it with 128 KiB chunks and at 76% with 16 KiB
 /// (John's choice, 2026-12-15; reports/tfs-capacity-8mib.md in the project files).
-const CHUNK_LOG2: u8 = 14;
+pub const CHUNK_LOG2: u8 = 14;
 
 /// The chunk that was read last. TFS reads and checks a chunk whole, but a request asks for at
 /// most a message of it: without this, reading a file in order reads every chunk about five times.

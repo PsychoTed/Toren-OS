@@ -5,8 +5,8 @@
 use super::*;
 use crate::files::{Disk, Service as Channel};
 use crate::protocol::{
-    ERR_GRANTS_FULL, ERR_LOST, KIND_FILE, TREE_CREATE, TREE_HOLD, TREE_LOOKUP, TREE_READ,
-    TREE_STAT, TREE_SYNC, TREE_WRITE,
+    ERR_GRANTS_FULL, ERR_LOST, KIND_FILE, SHARED_BYTES, TREE_CREATE, TREE_HOLD, TREE_LOOKUP,
+    TREE_READ, TREE_STAT, TREE_SYNC, TREE_WRITE,
 };
 use alloc::rc::Rc;
 use alloc::vec::Vec;
@@ -658,4 +658,71 @@ fn a_file_read_in_order_is_read_once() {
     std::println!("{read} blocks read for {}", SIZE / BLOCK_SIZE);
     // The data, and for each of the 32 chunks the few blocks that lead to it.
     assert!(read <= SIZE / BLOCK_SIZE + 32 * 8, "{read} blocks read");
+}
+
+/// Shared memory that works only every third time, and what was read through it.
+struct Sharing(Client, usize, Rc<RefCell<Vec<(u64, usize)>>>);
+
+impl Channel for Sharing {
+    fn call(
+        &mut self,
+        op: u32,
+        message: &mut [u8; 4080],
+        len: usize,
+    ) -> Result<(u32, usize), HostError> {
+        self.0.call(op, message, len)
+    }
+
+    fn read_shared(&mut self, file: Node, offset: u64, buf: &mut [u8]) -> Option<usize> {
+        assert!(buf.len() <= SHARED_BYTES);
+        self.1 += 1;
+        if !self.1.is_multiple_of(3) {
+            // What a reader finds that lost the memory to another.
+            buf.fill(0xaa);
+            return None;
+        }
+        let Client(shared, _) = &self.0;
+        let n = shared.borrow_mut().0.read_file(file, offset, buf).unwrap();
+        self.2.borrow_mut().push((offset, n));
+        Some(n)
+    }
+}
+
+#[test]
+fn large_reads_use_shared_memory_when_it_works() {
+    const SIZE: usize = 300_001;
+    let shared = service();
+    let root = shared.borrow_mut().0.open_tree(0, b"/linux", 5).unwrap();
+    let reads = Rc::new(RefCell::new(Vec::new()));
+    let client = Sharing(Client(shared.clone(), 0), 0, reads.clone());
+    let mut files = Disk::new(client, root);
+    let file = files.create(root, b"big", Kind::File, 0o644).unwrap();
+    let data: Vec<u8> = (0..SIZE).map(|i| (i / 7) as u8).collect();
+    assert_eq!(files.write_file(file, 0, &data), Ok(SIZE));
+
+    // Two attempts that fail cost a message each, for 4080 bytes.
+    let mut buf = std::vec![1; SIZE + 50_000];
+    assert_eq!(files.read_file(file, 0, &mut buf), Ok(SIZE));
+    assert!(buf[..SIZE] == data);
+    let second = 8160 + SHARED_BYTES as u64;
+    let expected = [
+        (8160, SHARED_BYTES),
+        (second + 8160, SHARED_BYTES),
+        (second + 8160 + SHARED_BYTES as u64 + 8160, 13_377),
+    ];
+    assert_eq!(*reads.borrow(), expected);
+
+    // Small ones never ask for it.
+    reads.borrow_mut().clear();
+    for _ in 0..3 {
+        assert_eq!(files.read_file(file, 5, &mut buf[..16_000]), Ok(16_000));
+        assert!(buf[..16_000] == data[5..16_005]);
+    }
+    assert!(reads.borrow().is_empty());
+
+    // The copy of a process goes on with another capability for the same folder.
+    files.set_service(Sharing(Client(shared, 0), 2, reads.clone()));
+    assert_eq!(files.read_file(file, 7, &mut buf[..20_000]), Ok(20_000));
+    assert!(buf[..20_000] == data[7..20_007]);
+    assert_eq!(*reads.borrow(), [(7, 20_000)]);
 }

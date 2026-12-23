@@ -245,6 +245,37 @@ pub unsafe fn program(area: *mut Area) -> Result<Infallible, Error> {
     }
 }
 
+/// Where a copy of this process starts, on the runtime stack of the thread that made it.
+///
+/// # Safety
+/// Only for `process_clone`, with that thread's area.
+#[unsafe(naked)]
+pub unsafe extern "C" fn copy_entry(area: *mut Area) -> ! {
+    naked_asm!("call {}", "ud2", sym copy_started)
+}
+
+/// # Safety
+/// As for `copy_entry`.
+unsafe extern "C" fn copy_started(area: *mut Area) -> ! {
+    // SAFETY: this is the only thread here, and the area is the one of the thread that it goes on for. As
+    // in `program` and `started`.
+    unsafe {
+        let ready = own_code()
+            .ok_or(Error::NotSupported)
+            .and_then(|(code, len)| {
+                libtoren::thread_set_base(1, area as u64)?;
+                libtoren::syscall_redirect(linux_entry as *const () as u64, code, len)?;
+                receive_events(area)
+            });
+        let Ok(number) = ready else {
+            super::fail("a copy of the program cannot start");
+        };
+        core::arch::asm!("fxrstor64 [{}]", in(reg) &raw const (*area).vectors);
+        threads::go_on((*area).place, number, &mut (*area).registers);
+        linux_resume()
+    }
+}
+
 /// Where a new thread starts, on its own runtime stack.
 ///
 /// # Safety

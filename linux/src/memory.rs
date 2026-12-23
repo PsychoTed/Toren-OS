@@ -15,7 +15,7 @@ const USER_END: u64 = 0x7FFF_FFFF_F000;
 /// Linux allows 65,530 mappings by default (`vm.max_map_count`).
 const MAX_AREAS: usize = 65_530;
 /// Copies between the program and the library go through a buffer of at most this size.
-pub const CHUNK: u64 = 64 * 1024;
+pub const CHUNK: u64 = 128 * 1024;
 
 pub type Range = core::ops::Range<u64>;
 
