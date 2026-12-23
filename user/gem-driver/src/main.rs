@@ -55,6 +55,8 @@ mod target {
     const PHY_RESET_NS: u64 = 500_000_000;
     /// The pause between two looks at the cable, and the longest wait without an interrupt.
     const LOOK_NS: u64 = 500_000_000;
+    /// The least time between two sleeps that an interrupt can end.
+    const BUSY_NS: u64 = 50_000;
 
     fn report(args: fmt::Arguments<'_>) {
         struct Line {
@@ -300,13 +302,21 @@ mod target {
             }
         }
 
+        /// Has the controller given back a buffer?
+        fn work(&self) -> bool {
+            let received = l::RECEIVE_DESCRIPTORS + self.next * l::DESCRIPTOR_BYTES;
+            dma_read(received) & l::RECEIVED != 0 || self.in_flight > 0 && self.sent()
+        }
+
+        /// Is the oldest frame of those in flight sent?
+        fn sent(&self) -> bool {
+            let n = (self.fill + l::TRANSMIT_BUFFERS - self.in_flight) % l::TRANSMIT_BUFFERS;
+            dma_read(l::TRANSMIT_DESCRIPTORS + n * l::DESCRIPTOR_BYTES + 4) & l::SENT != 0
+        }
+
         /// The buffers of sent frames are free again.
         fn reclaim(&mut self) {
-            while self.in_flight > 0 {
-                let n = (self.fill + l::TRANSMIT_BUFFERS - self.in_flight) % l::TRANSMIT_BUFFERS;
-                if dma_read(l::TRANSMIT_DESCRIPTORS + n * l::DESCRIPTOR_BYTES + 4) & l::SENT == 0 {
-                    return;
-                }
+            while self.in_flight > 0 && self.sent() {
                 self.in_flight -= 1;
             }
         }
@@ -429,6 +439,10 @@ mod target {
         libtoren::pci_enable_bus_master(device).map_err(|_| "bus master denied")?;
 
         r.write(l::CONTROL, l::CLEAR_COUNTERS);
+        // The controller takes frames for this address from the write of the second half on.
+        for at in l::ADDRESS {
+            r.write(at, r.read(at));
+        }
         r.write(l::CONFIG, l::config(r.read(l::BUILT_1)));
         r.write(l::USER, l::USER_RGMII);
         r.write(l::DMA_CONFIG, l::DMA_CONFIG_VALUE);
@@ -449,11 +463,11 @@ mod target {
         };
         port.start();
         r.write(l::INTERRUPTS, u32::MAX);
-        r.write(l::INTERRUPTS_ON, l::WANTED);
 
         let mut link = Link::new("gem-driver", service, wake, LINK_VA);
         let mut state = phy::Link::Down;
         let mut look = 0;
+        let mut slept = 0;
         loop {
             let time = now()?;
             hwlog::refresh(time);
@@ -473,6 +487,7 @@ mod target {
                     ));
                 }
             }
+            r.write(l::INTERRUPTS_OFF, l::WANTED);
             port.acknowledge()?;
             port.receive(&mut link);
             port.reclaim();
@@ -486,6 +501,18 @@ mod target {
             link.service(Some(card), time, &mut end, report, |ring| {
                 port.transmit(ring)
             });
+            // Not more than 200 interrupts in one of the kernel's ticks of 10 ms: it takes a
+            // device with more than 256 for a broken one. Under that load, look again instead.
+            if now()?.saturating_sub(slept) < BUSY_NS {
+                let _ = yield_now();
+                continue;
+            }
+            // A frame that came while the interrupts were off raises none afterwards.
+            r.write(l::INTERRUPTS_ON, l::WANTED);
+            if port.work() {
+                continue;
+            }
+            slept = now()?;
             match wake.wait(Deadline::At(end)) {
                 Ok(_) | Err(libtoren::Error::TimedOut) => {}
                 Err(_) => return Err("interrupt wait failed"),

@@ -45,6 +45,7 @@ pub const RECEIVE_STATUS: u64 = 0x020;
 /// The interrupt status, by writing the bits back or by reading, depending on how it was built.
 pub const INTERRUPTS: u64 = 0x024;
 pub const INTERRUPTS_ON: u64 = 0x028;
+pub const INTERRUPTS_OFF: u64 = 0x02c;
 /// Received, no free buffer, transmit errors (3), transmitted, overrun, failed memory access.
 pub const WANTED: u32 = 1 << 1 | 1 << 2 | 1 << 4 | 1 << 5 | 1 << 6 | 1 << 7 | 1 << 10 | 1 << 11;
 /// The memory did not take or give data: the device's addresses are wrong.

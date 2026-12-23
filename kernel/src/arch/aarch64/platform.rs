@@ -40,6 +40,8 @@ pub struct Platform {
     pub pi_pcie: Option<u64>,
     /// The Raspberry Pi 5's memory card slot: registers and interrupt.
     pub sd: Option<(u64, u32)>,
+    /// The address of its network port.
+    pub ethernet_mac: Option<[u8; 6]>,
     /// The Raspberry Pi's random number generator.
     pub rng: Option<u64>,
     /// How to call the firmware (PSCI), for power-off and restart.
@@ -54,7 +56,7 @@ pub enum Conduit {
     Smc,
 }
 
-static PLATFORM: Mutex<Platform> = Mutex::new(Platform { uart: None, gic: None, msi: None, pci: None, pi_pcie: None, sd: None, rng: None, timer_irq: None, psci: None, seed: 0 });
+static PLATFORM: Mutex<Platform> = Mutex::new(Platform { uart: None, gic: None, msi: None, pci: None, pi_pcie: None, sd: None, ethernet_mac: None, rng: None, timer_irq: None, psci: None, seed: 0 });
 
 pub fn get() -> Platform {
     *PLATFORM.lock()
@@ -122,6 +124,10 @@ fn read(tree: &Fdt) -> Platform {
         sd: tree.find(|n| {
             (n.compatible(&["brcm,bcm2712-sdhci"]) && n.enabled() && n.cell("cd-gpios", 0).is_some()).then_some(())?;
             Some((n.reg(0)?.0, interrupt(n, 0)?))
+        }),
+        ethernet_mac: tree.find(|n| {
+            n.compatible(&["raspberrypi,rp1-gem", "cdns,macb"]).then_some(())?;
+            n.prop("local-mac-address")?.try_into().ok()
         }),
         rng: tree.find(|n| (n.compatible(&["brcm,bcm2711-rng200"]) && n.enabled()).then_some(n.reg(0)?.0)),
         // Secure, non-secure, virtual, hypervisor: `timer` uses the virtual one in

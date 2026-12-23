@@ -1820,6 +1820,10 @@ pub(super) struct Fixed {
     pub irq: u32,
 }
 
+/// How a fixed network port presents itself.
+#[cfg(target_arch = "aarch64")]
+pub(super) use super::pci_gem::{CLASS as NET_CLASS, PRODUCT as NET_PRODUCT, VENDOR as NET_VENDOR};
+
 /// What `add_fixed` keeps of a controller. `config`, its configuration page, is written last.
 #[cfg(target_arch = "aarch64")]
 struct FixedSlot {

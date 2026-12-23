@@ -129,14 +129,22 @@ pub(super) fn reserve(
     let mut routes = ROUTES.lock();
     let index = routes.iter().position(|route| route.as_ref().is_some_and(|r| r.config == config))
         .or_else(|| routes.iter().position(Option::is_none)).ok_or(CapError::NoMemory)?;
-    let message = msi::message(index).ok_or(CapError::Denied)?;
+    #[cfg(target_arch = "aarch64")]
+    let line = super::pci::fixed_irq(config);
+    #[cfg(target_arch = "x86_64")]
+    let line = None::<u32>;
+    let message = match line {
+        // Goes into a configuration page that no device reads.
+        Some(_) => (0, index as u16),
+        None => msi::message(index).ok_or(CapError::Denied)?,
+    };
     let route = routes[index].get_or_insert(Route { config, binding: None });
     if route.binding.is_some() {
         return Err(CapError::Busy);
     }
     notification.holder_added(rights::SEND);
     #[cfg(target_arch = "aarch64")]
-    if let Some(irq) = super::pci::fixed_irq(config) {
+    if let Some(irq) = line {
         msi::add_line(index, irq);
     }
     // Keep the reservation even if enabling fails with uncertain readback.
