@@ -117,6 +117,8 @@ pub const TESTS: &[Test] = &[
     Test { id: "spawn_smp", run: test_spawn_smp },
     Test { id: "tlb_shootdown", run: test_tlb },
     Test { id: "page_table_isolation", run: crate::usertest::test_page_table_isolation },
+    #[cfg(target_arch = "x86_64")]
+    Test { id: "wake_flush", run: crate::usertest::test_wake_flush },
     // On aarch64 the hardware does what the shootdowns do, and nothing waits.
     #[cfg(target_arch = "x86_64")]
     Test { id: "shootdown_stall", run: arch::smp::stall_check },

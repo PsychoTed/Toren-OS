@@ -585,13 +585,21 @@ pub fn shootdowns() -> u64 {
 }
 
 pub fn tlb_shootdown(start: u64, pages: u64) {
-    tlb_shootdown_on(u64::MAX, start, pages);
+    shootdown(|| u64::MAX, start, pages);
 }
 
-/// `tlb_shootdown` for the CPUs in `cpus` (bit = index) and this one. The caller knows that no other can
-/// have these translations.
-pub fn tlb_shootdown_on(cpus: u64, start: u64, pages: u64) {
+/// `tlb_shootdown` for the CPUs in `active` (bit = index) and this one. Only they have the program loaded. One that
+/// loads it later marks itself first, and then finds that something has changed (`isolation::prepare`).
+pub fn tlb_shootdown_on(active: &AtomicU64, start: u64, pages: u64) {
+    shootdown(|| active.load(Ordering::SeqCst), start, pages);
+}
+
+fn shootdown(cpus: impl FnOnce() -> u64, start: u64, pages: u64) {
     SHOOTDOWNS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    if start < super::paging::USER_END {
+        super::isolation::user_changed();
+    }
+    let cpus = cpus();
     let _irq = crate::sync::IrqGuard::new();
     let me = cpu_index();
     invalidate(start, pages);

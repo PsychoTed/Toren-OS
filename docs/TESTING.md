@@ -149,7 +149,8 @@ of the shipped kernel (when decided: 380 KiB with self-tests, 272 KiB without).
   protections) and `-cpu qemu64` (without SMEP, SMAP, UMIP and RDRAND). `-cpu Skylake-Client` is an Intel CPU open to
   Meltdown, so with page table isolation: the test `page_table_isolation` lists what a program's page tables have of
   the kernel, and reads kernel addresses from ring 3. The page fault's error code says that nothing is mapped there. It
-  is no attack. QEMU emulates no PCID, so that half needs KVM on an Intel CPU. The line `TEST: cpu` shows which protections
+  is no attack. `wake_flush` checks when a program's TLB entries are to be flushed. QEMU emulates no PCID, so that they
+  are flushed, and otherwise kept, needs KVM on an Intel CPU or a real one. The line `TEST: cpu` shows which protections
   were actually on.
 - `test=crash:<type>` provokes a fault. Passes only if the exception handler catches **exact** the
   expected fault (right vector or right explanation, e.g. write to read-only page for

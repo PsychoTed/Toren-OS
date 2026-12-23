@@ -247,7 +247,7 @@ processors do not load them (CVE-2006-1056). While the kernel runs, the register
 `tests/check-kernel-simd.py` checks that no instruction in the finished kernel uses them.
 AVX stays off (CR4.OSXSAVE clear, #UD) until the area is saved with XSAVE.
 * **Limitations (still true on `main`):** memory only at fixed addresses and without executable (JIT
-comes with its own capability); no PCID (every switch of space flushes the TLB); shootdown to all
+comes with its own capability); PCID only with page table isolation (otherwise every switch of space flushes the TLB); shootdown to all
 cores; no AVX in programs (see above).
 
 ## Synchronization (0.3)
@@ -391,7 +391,9 @@ extra work per system call. A CPU of any other make counts as affected. There is
   kernel's root, so its first instruction faults.
 - **TLB:** global pages are off on these CPUs, since a global entry would survive the switch. With PCID
   the kernel runs as 0 and the program as 1, and the switches flush nothing. A changed or removed user
-  mapping, or another process, flushes PCID 1 at the CPU's next return to a program.
+  mapping, or another process, flushes PCID 1 at the CPU's next return to a program. A program that comes back
+  to a CPU where only the kernel ran meanwhile keeps its entries, unless some program's mappings have changed since:
+  a CPU without the program loaded is not told of a change, so it compares a counter of all changes (`USER_CHANGES`).
 - **What a program can still find out:** the addresses of the kernel's entry code, tables and
   stacks, so Meltdown still gives away the kernel's random address, as on Linux. An interrupted program's `rip`,
   `rsp` and flags also stay on the CPU's entry stack.

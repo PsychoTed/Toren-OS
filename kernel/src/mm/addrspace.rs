@@ -331,12 +331,12 @@ impl AddressSpace {
 
     /// Every CPU that runs in this space forgets `pages` pages from `virt`. The caller has changed the
     /// entries. A CPU that loads the space from now on finds the new ones: it marks itself before it
-    /// loads (`mark_active`), and a load empties its TLB, also for the program's own root
-    /// (`isolation::prepare`). One that has left has loaded another root.
+    /// loads (`mark_active`), and then sees that something has changed (`isolation::prepare`). One that has
+    /// left has loaded another root.
     fn forget(&self, virt: u64, pages: u64) {
         // The entries are written before the mask is read, as `mark_active` does it the other way around.
         core::sync::atomic::fence(Ordering::SeqCst);
-        crate::arch::smp::tlb_shootdown_on(self.active.load(Ordering::SeqCst), virt, pages);
+        crate::arch::smp::tlb_shootdown_on(&self.active, virt, pages);
     }
 
     /// A new space with what the program has here, at the same addresses and with the same access, but
@@ -777,6 +777,12 @@ impl AddressSpace {
         self.active.load(Ordering::Acquire)
     }
 
+    /// The mask itself, for a shootdown.
+    #[cfg(feature = "selftest")]
+    pub fn active(&self) -> &AtomicU64 {
+        &self.active
+    }
+
     /// Antal sidor som är mappade.
     pub fn pages(&self) -> u64 {
         self.pages.load(Ordering::Relaxed)
@@ -784,7 +790,7 @@ impl AddressSpace {
 
     /// Schemaläggaren: kärna `cpu` laddar rymden (före CR3-bytet).
     pub(crate) fn mark_active(&self, cpu: usize) {
-        self.active.fetch_or(1 << cpu, Ordering::AcqRel);
+        self.active.fetch_or(1 << cpu, Ordering::SeqCst);
     }
 
     /// Schemaläggaren: kärna `cpu` har lämnat rymden (efter CR3-bytet).

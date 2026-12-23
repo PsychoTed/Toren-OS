@@ -936,7 +936,7 @@ pub fn active_root() -> u64 {
 /// icke-globala TLB-poster och sidtabellscacher, så den gamla adressrymden
 /// finns inte kvar någonstans på den här kärnan efteråt.
 /// With PCID (`isolation`) it does so for the kernel's PCID, and the program's
-/// is flushed before the next program runs. Until then nothing uses it.
+/// is flushed before another program runs. Until then nothing uses it.
 ///
 /// # Safety
 /// `root` är kärnans rot eller roten i en levande `UserTables` vars
@@ -1452,6 +1452,8 @@ impl Drop for UserTables {
             unsafe { frame::free_raw(t, 0) };
             TABLES.fetch_sub(1, Ordering::Relaxed);
         }
+        // Before the root can be another program's.
+        super::isolation::user_changed();
         let u = entries(self.root);
         for e in u.iter().take(256) {
             let v = e.swap(0, Ordering::AcqRel);

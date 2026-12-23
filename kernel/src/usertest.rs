@@ -1220,6 +1220,112 @@ pub fn test_page_table_isolation() -> bool {
     ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
 }
 
+/// With page table isolation, a CPU keeps a program's TLB entries while only the kernel runs there, and flushes them
+/// if anything has changed since. Whether a flush is due is the same with and without PCID, so QEMU can tell.
+#[cfg(target_arch = "x86_64")]
+pub fn test_wake_flush() -> bool {
+    use crate::arch::{self, isolation, paging};
+    use crate::mm::addrspace::AddressSpace;
+    use crate::sync::Mutex;
+    use core::sync::atomic::{AtomicU64, Ordering};
+    if !isolation::on() {
+        return true;
+    }
+    // The program runs, ends its time and leaves the CPU to the kernel.
+    fn enter(space: &AddressSpace, me: usize) {
+        space.mark_active(me);
+        // SAFETY: the caller holds the space, its kernel half is the kernel's, and interrupts are off.
+        unsafe { paging::load_root(space.root()) };
+    }
+    fn leave(space: &AddressSpace, me: usize) {
+        // SAFETY: the kernel's own root.
+        unsafe { paging::load_root(paging::root_phys()) };
+        space.mark_inactive(me);
+    }
+    fn run(space: &AddressSpace) -> bool {
+        let _irq = crate::sync::IrqGuard::new();
+        let me = arch::cpu_index();
+        enter(space, me);
+        let flushed = isolation::take_flush();
+        leave(space, me);
+        flushed
+    }
+    let threads = crate::sched::list().len();
+    static STEPS: Mutex<[bool; 9]> = Mutex::new([false; 9]);
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    *STEPS.lock() = [false; 9];
+    NEXT.store(0, Ordering::SeqCst);
+    let rw = MapFlags { user: true, ..MapFlags::RW };
+    let (Ok(a), Ok(b)) = (AddressSpace::new(), AddressSpace::new()) else { return false };
+    if a.map_new(CODE, 1, rw, 1 << 20).is_err() {
+        return false;
+    }
+    // The other CPU changes the program: once while this one has left it, once while it is loaded.
+    let other = (0..arch::smp::online_count()).find(|c| *c != 0);
+    let shared = a.clone();
+    if let Some(cpu) = other
+        && crate::sched::spawn_on(cpu, "wake-flush-change", move || {
+            for turn in [1, 3] {
+                while NEXT.load(Ordering::SeqCst) != turn {
+                    crate::sched::yield_now();
+                }
+                arch::smp::tlb_shootdown_on(shared.active(), CODE, 1);
+                NEXT.store(turn + 1, Ordering::SeqCst);
+            }
+        })
+        .is_err()
+    {
+        return false;
+    }
+    let spawned = crate::sched::spawn_on(0, "wake-flush", move || {
+        let change = |turn: u64| {
+            if other.is_none() {
+                isolation::user_changed();
+                return;
+            }
+            NEXT.store(turn, Ordering::SeqCst);
+            while NEXT.load(Ordering::SeqCst) == turn {
+                // Answers the other CPU also with interrupts off.
+                arch::smp::poll();
+                core::hint::spin_loop();
+            }
+        };
+        let mut steps = [run(&a), !run(&a), false, false, false, false, false, false, false];
+        change(1);
+        steps[2] = run(&a);
+        steps[3] = {
+            let _irq = crate::sync::IrqGuard::new();
+            enter(&a, 0);
+            let before = isolation::take_flush();
+            change(3);
+            let after = isolation::take_flush();
+            leave(&a, 0);
+            !before && (after || other.is_none())
+        };
+        // Another program in between, and one that got the same root.
+        steps[4] = run(&b) && run(&a);
+        let root = a.root();
+        drop(a);
+        steps[5] = match AddressSpace::new() {
+            Ok(c) => run(&c) || c.root() != root,
+            Err(_) => false,
+        };
+        // A flush that is due when the program leaves the CPU stays due.
+        isolation::forget_user();
+        steps[6] = run(&b);
+        steps[7] = !run(&b);
+        isolation::user_changed();
+        steps[8] = run(&b);
+        *STEPS.lock() = steps;
+    });
+    let done = spawned.is_ok() && crate::sched::wait_threads(threads, 5000);
+    let steps = *STEPS.lock();
+    if !steps.iter().all(|ok| *ok) {
+        crate::test::line(format_args!("wake_flush steps={steps:?}"));
+    }
+    done && steps.iter().all(|ok| *ok)
+}
+
 /// There is no isolation on aarch64, so the CPU must be one that does not need it.
 #[cfg(target_arch = "aarch64")]
 pub fn test_page_table_isolation() -> bool {

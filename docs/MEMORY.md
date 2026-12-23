@@ -143,8 +143,9 @@ isolation"). Both count against its memory quota.
   space takes over, marks the new space active on the core **before** the switch and the old one left
   **after**. `Drop` halts the kernel (`address_space_active`) if any core is still marked.
   Without PCID, the CR3 switch flushes all non-global TLB entries and page table caches, so a core that has
-  left the space has nothing left of it. With PCID (later) that must be supplemented with a flush of
-  the space's PCID before the tables are freed.
+  left the space has nothing left of it. With PCID, which page table isolation uses, entries of the program's own
+  PCID can stay after the switch. Nothing uses them until a program runs there, and they are flushed first if any
+  mapping has changed or any space has been freed since (`isolation::prepare`).
 - **`unmap` in a space:** the entry is removed under the lock, then TLB shootdown, and only after that is
   the page returned. The shootdown goes to all cores for now; sending only to the cores in
   the space's `active` mask is an optimization for later.
@@ -244,7 +245,7 @@ from 364 to 188 KiB.
 | NX on all data, heap and stack | on | `crash nx` |
 | WP: write protection applies to the kernel too | on | `crash wx` |
 | SMEP, SMAP, UMIP | on if the CPU has them (`-cpu max` in QEMU). The kernel never touches user memory directly | `security`, `crash smap`, `crash smep` |
-| Page table isolation (Meltdown, DOS-247) | on where the CPU needs it: ring 3 runs on page tables with only the kernel's entry code, tables and stacks | `selftest` (page_table_isolation; `selftest-bios-intel` in QEMU), `security` |
+| Page table isolation (Meltdown, DOS-247) | on where the CPU needs it: ring 3 runs on page tables with only the kernel's entry code, tables and stacks | `selftest` (page_table_isolation, wake_flush; `selftest-bios-intel` in QEMU), `security` |
 | User-mode programs cannot halt the kernel | exceptions in ring 3 terminate the process (`USER_FAULT`), and so does a fault on the `iretq` back to ring 3 (DOS-204); gates in the IDT have DPL 0; no I/O bitmap | `selftest` (user_faults) |
 | KASLR for the kernel, randomized start for heap and stacks | on (RDRAND if present, otherwise TSC, which is weak) | `security` |
 | Randomized addresses for programs: image, first stack, startup page, and the window with heap, thread stacks and shared buffers (DOS-228) | on, new for every start | `selftest` (aslr) |

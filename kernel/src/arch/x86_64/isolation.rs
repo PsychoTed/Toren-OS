@@ -34,12 +34,17 @@
 //! PCID 1 to be flushed at the CPU's next way out. A CPU without PCID flushes
 //! everything at each switch by itself.
 //!
+//! A program that comes back to a CPU where only the kernel ran meanwhile finds
+//! its entries still there. That needs care, because a CPU that has left a
+//! program is not told when its mappings change: `USER_CHANGES` counts every
+//! change, in any program, and the entries are kept only if it has not moved.
+//!
 //! The decision is made once, on the boot CPU, before the first process.
 
 use super::cpu;
 use super::smp::{self, this_cpu};
 use core::arch::global_asm;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The program's root is the page after the kernel's: one block of two pages.
 pub const USER_ROOT_OFFSET: u64 = 4096;
@@ -49,6 +54,15 @@ const NO_FLUSH: u64 = 1 << 63;
 
 static ON: AtomicBool = AtomicBool::new(false);
 static PCID: AtomicBool = AtomicBool::new(false);
+
+/// Changes in any program's mappings since the start, and page tables freed: a root that is used
+/// again for another program is told apart by it. 64 bits do not run out.
+static USER_CHANGES: AtomicU64 = AtomicU64::new(1);
+
+/// Whose entries PCID 1 has on each CPU: the root, and `USER_CHANGES` when it was loaded. Not in the
+/// per-CPU table, which programs' page tables have. Written by the CPU itself, interrupts off.
+static LOADED: [(AtomicU64, AtomicU64); smp::MAX_CPUS] =
+    [const { (AtomicU64::new(0), AtomicU64::new(0)) }; smp::MAX_CPUS];
 
 /// Do programs run on page tables of their own, without the kernel?
 pub fn on() -> bool {
@@ -92,8 +106,30 @@ pub fn prepare(root: u64) {
     };
     let local = this_cpu();
     local.user_cr3.store(user, Ordering::Relaxed);
-    local.flush_user.store(true, Ordering::Relaxed);
     local.kernel_cr3.store(root | keep, Ordering::Relaxed);
+    // Under the kernel's own root nothing uses PCID 1. A flush that is due stays due.
+    if user != 0 {
+        let (loaded, seen) = &LOADED[smp::cpu_index()];
+        // After `AddressSpace::mark_active`: a change that this misses finds the CPU marked, and interrupts it.
+        let changes = USER_CHANGES.load(Ordering::SeqCst);
+        if loaded.load(Ordering::Relaxed) != root || seen.load(Ordering::Relaxed) != changes {
+            local.flush_user.store(true, Ordering::Relaxed);
+            loaded.store(root, Ordering::Relaxed);
+            seen.store(changes, Ordering::Relaxed);
+        }
+    }
+}
+
+/// A program's mappings have changed, or its page tables are about to be freed. Before the CPUs that have it
+/// loaded are looked up.
+pub fn user_changed() {
+    USER_CHANGES.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Self-test: whether PCID 1 is flushed at the next way out, and from now on no longer due.
+#[cfg(feature = "selftest")]
+pub fn take_flush() -> bool {
+    this_cpu().flush_user.swap(false, Ordering::Relaxed)
 }
 
 /// A mapping in the user half is gone or changed: `invlpg` has reached the
