@@ -681,8 +681,7 @@ pub fn run(
     shared.with(|state| {
         // Everybody gave everything back.
         assert_eq!(state.tree.held(), 0);
-        assert!(state.tree.opens_are_empty());
-        assert!(state.tree.locks.is_empty());
+        assert!(state.tree.opens.is_empty());
         assert!(state.pipes.is_empty());
         let (stdout, stderr) = (take(&mut state.output), take(&mut state.errors));
         Ok((

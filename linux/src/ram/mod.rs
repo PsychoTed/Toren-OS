@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Files and pipes in the host's own memory, for hosts that have nothing better: the tests, and
-//! programs on Toren until they reach the file service.
+//! What programs share, kept in the host's own memory. On Toren the files are on a disk; the tests have
+//! them here too.
 
 #![expect(
     clippy::arithmetic_side_effects,
@@ -9,9 +9,13 @@
 )]
 
 mod locks;
+mod opens;
 mod pipes;
+mod programs;
 mod tree;
 
 pub use locks::LockTable;
+pub use opens::OpenFiles;
 pub use pipes::PipeTable;
+pub use programs::ProgramTable;
 pub use tree::Tree;
