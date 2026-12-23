@@ -378,9 +378,9 @@ The first goal is one small Windows program in text mode. In the library's tests
 file and threads, and makes code while it runs (`linux/tests/programs/windows.rs`). That is on an ordinary
 Linux machine, with the smallest `C:` drive that Wine accepts and without its background programs.
 
-The same program has also run on Toren in QEMU, with the same `C:` drive and with its output through a pipe. That is not
-an automatic test yet. Directly in a terminal it cannot print, on Linux either: Wine needs its `conhost.exe` for that, which this
-`C:` drive does not have.
+The same program has also run on Toren in QEMU, with the same `C:` drive, both with its output through a pipe and directly in
+the terminal. That is not an automatic test yet. For the terminal Wine needs its `conhost.exe`, on Linux too, and that needs seven more
+DLLs.
 
 Measured on Linux with Wine 9.0 from Ubuntu 24.04 and a program
 of ten lines that prints a text and writes a file, with the prefix (the folder with Wine's `C:` drive) made before:
@@ -398,6 +398,7 @@ Linux programs:
 * memory that is asked for as writable and executable at once while a DLL is loaded, and then gets its final access:
   done in the library,
 * pages of a file that `wineserver` writes and the others read: done, also on Toren,
+* the addresses that Wine's DLLs are made for, just below `0x7000_0000_0000`: free, so the runtime lies lower,
 * several processes, handlers for faults, and memory that is both writable and executable: done, also on Toren.
 
 ## Emulators

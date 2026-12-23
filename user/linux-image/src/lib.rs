@@ -28,13 +28,13 @@ const PF_X: u32 = 1;
 const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 
-/// Where a program that can run anywhere goes. The rest of the addresses that Linux programs use
-/// is above and below, see [`PROGRAM_SPACE`].
+/// Where a program that can run anywhere goes.
 pub const PROGRAM_REGION: Range<u64> = 0x4000_0000_0000..0x5000_0000_0000;
-const RUNTIME_REGION: Range<u64> = 0x6000_0000_0000..0x7000_0000_0000;
-/// The addresses that a Linux program may use. The runtime is outside, except for the mappings it
-/// makes for itself.
-pub const PROGRAM_SPACE: Range<u64> = 0x1_0000..RUNTIME_REGION.start;
+/// Where the runtime goes. Not higher: Windows libraries are made for addresses below 0x7000_0000_0000.
+pub const RUNTIME_REGION: Range<u64> = PROGRAM_REGION.end..0x6000_0000_0000;
+/// The addresses that a Linux program may use, except for the runtime's. As on Linux, the last page
+/// is not one of them.
+pub const PROGRAM_SPACE: Range<u64> = 0x1_0000..0x7fff_ffff_f000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BundleError {
@@ -226,7 +226,7 @@ pub fn bundle(
         s.offset = s.offset.checked_add(at).ok_or(Invalid)?;
         let end = s.address.checked_add(s.size).ok_or(Address)?;
         let own = n < runtime.segments().count();
-        if !own && (s.address < PROGRAM_SPACE.start || end > PROGRAM_SPACE.end) {
+        if !own && (s.address < PROGRAM_SPACE.start || end > RUNTIME_REGION.start) {
             return Err(Address);
         }
         header.segment(&s).ok_or(Segments)?;
