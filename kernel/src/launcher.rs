@@ -124,13 +124,9 @@ fn start_error(e: &StartError) -> u64 {
         StartError::NoMemory | StartError::Spawn(crate::process::SpawnError::NoMemory) => NO_MEMORY,
         StartError::Display(crate::display::ClaimError::Busy) => WOULD_BLOCK,
         StartError::Display(crate::display::ClaimError::NoDisplay) => NOT_SUPPORTED,
-        #[cfg(target_arch = "x86_64")]
         StartError::Pci(crate::arch::pci::ClaimError::Busy) => WOULD_BLOCK,
-        #[cfg(target_arch = "x86_64")]
         StartError::Pci(crate::arch::pci::ClaimError::NoMemory) => NO_MEMORY,
-        #[cfg(target_arch = "x86_64")]
         StartError::Pci(crate::arch::pci::ClaimError::NotFound) => INVALID_ARGUMENT,
-        #[cfg(target_arch = "x86_64")]
         StartError::Pci(_) => CAP_DENIED,
         StartError::Elf(_) | StartError::Spawn(_) | StartError::TooLong => INVALID_ARGUMENT,
     }
@@ -149,7 +145,6 @@ fn install_error(e: &crate::fs::Error) -> u64 {
 
 /// `arg` as a PCI address: segment in bits 24-39, bus 16-23, device 8-15,
 /// function 0-7. Device above 31 or function above 7 is invalid.
-#[cfg(target_arch = "x86_64")]
 fn pci_address(arg: u64) -> Result<(u16, u8, u8, u8), u64> {
     if arg >> 40 != 0 {
         return Err(INVALID_ARGUMENT);
@@ -217,7 +212,6 @@ fn operate(caller: &crate::process::Process, op: u64, raw: &[u8], out_len: usize
             out.extend_from_slice(&(image.len() as u64).to_le_bytes());
             Ok(Answer { out, value: u64::from(handle) })
         }
-        #[cfg(target_arch = "x86_64")]
         OP_DRIVER => {
             let [name] = s[..] else { return Err(INVALID_ARGUMENT) };
             let bdf = pci_address(req.arg)?;
@@ -225,7 +219,6 @@ fn operate(caller: &crate::process::Process, op: u64, raw: &[u8], out_len: usize
             let p = crate::programs::start_pci_driver(Target::Module(module), bdf).map_err(|e| start_error(&e))?;
             pids(&[&p])
         }
-        #[cfg(target_arch = "x86_64")]
         OP_REVOKE => {
             if !s.is_empty() {
                 return Err(INVALID_ARGUMENT);
@@ -318,7 +311,6 @@ fn operate(caller: &crate::process::Process, op: u64, raw: &[u8], out_len: usize
             let status = crate::fs::install(typed, console).map_err(|e| install_error(&e))?;
             Ok(Answer { out: Vec::new(), value: status.code() })
         }
-        #[cfg(target_arch = "x86_64")]
         OP_SAVE_LOG => {
             // The memory object with the text, and how many bytes of it.
             if !s.is_empty() {
@@ -338,8 +330,6 @@ fn operate(caller: &crate::process::Process, op: u64, raw: &[u8], out_len: usize
             let failed = u64::from(saved.is_err()) << 32;
             Ok(Answer { value: said.len() as u64 | failed, out })
         }
-        #[cfg(not(target_arch = "x86_64"))]
-        OP_DRIVER | OP_REVOKE | OP_SAVE_LOG => Err(NOT_SUPPORTED),
         _ => Err(INVALID_ARGUMENT),
     }
 }
@@ -414,12 +404,9 @@ pub fn test_cap_and_requests() -> bool {
         && parse(&req[..8]).is_ok_and(|r| r.arg == 0 && r.strings.is_empty())
         && parse(&req[..11]).is_ok_and(|r| r.strings[..] == ["a", "b"])
         && parse(&[0, 0, 0, 0, 0, 0, 0, 0, 0xff]).is_err();
-    #[cfg(target_arch = "x86_64")]
     let pci_ok = pci_address(0x0001_0203_07) == Ok((0x0001, 0x02, 0x03, 0x07))
         && pci_address(0x20_00) .is_err()
         && pci_address(0x08).is_err()
         && pci_address(1 << 40).is_err();
-    #[cfg(not(target_arch = "x86_64"))]
-    let pci_ok = true;
     caps_ok && parse_ok && pci_ok
 }

@@ -7,8 +7,8 @@ use crate::access::{self, Access};
 use crate::protocol::{
     ENTRY_HEADER, ERR_EXISTS, ERR_INTERNAL, ERR_INVALID_NAME, ERR_INVALID_RENAME,
     ERR_IS_A_DIRECTORY, ERR_IS_A_LINK, ERR_MALFORMED, ERR_NO_SPACE, ERR_NOT_A_DIRECTORY,
-    ERR_NOT_EMPTY, ERR_NOT_FOUND, FAILURE, KIND_DIR, KIND_FILE, KIND_LINK, LIST, MAPPED_BYTES,
-    MKDIR, READ, REMOVE, RENAME, WRITE,
+    ERR_NOT_EMPTY, ERR_NOT_ENCRYPTED, ERR_NOT_FOUND, FAILURE, KIND_DIR, KIND_FILE, KIND_LINK, LIST,
+    MAPPED_BYTES, MKDIR, READ, REMOVE, RENAME, WRITE,
 };
 use alloc::boxed::Box;
 use alloc::vec;
@@ -525,10 +525,15 @@ impl<D: BlockDevice> Service<D> {
                     Some(second) => access::check(access, op, &[first, second]),
                     None => access::check(access, op, &[first]),
                 }?;
+                // Here and not in the client, so that no mistake there puts a password on an
+                // open disk.
+                if access == Access::Secrets && !self.sealed && !matches!(op, LIST | READ) {
+                    return Err(ERR_NOT_ENCRYPTED);
+                }
                 Ok(request)
             })
             .and_then(|request| match request {
-                Request::List { start, path } => self.list(start, path, out),
+                Request::List { start, path } => self.list(access, start, path, out),
                 Request::Read { offset, path } => self.read(offset, path, out),
                 Request::Write { offset, path, data } => self.write(path, offset, data),
                 Request::Mkdir(path) => self.mutate(path, |fs, vol, dir, name| {
@@ -543,19 +548,37 @@ impl<D: BlockDevice> Service<D> {
         }
     }
 
-    fn list(&mut self, start: usize, path: &[u8], out: &mut [u8]) -> Result<usize, Code> {
+    fn list(
+        &mut self,
+        access: Access,
+        start: usize,
+        path: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, Code> {
         let (fs, vol) = self.fs()?;
         let dir = fs.resolve(vol, path).map_err(code)?;
-        self.list_obj(start, dir, out)
+        self.list_obj_but(access::hidden(access, path), start, dir, out)
     }
 
     /// `LIST` of the directory object `dir`.
     fn list_obj(&mut self, start: usize, dir: u64, out: &mut [u8]) -> Result<usize, Code> {
+        self.list_obj_but(None, start, dir, out)
+    }
+
+    /// As [`Self::list_obj`], as if there were nothing named `hidden`.
+    fn list_obj_but(
+        &mut self,
+        hidden: Option<&[u8]>,
+        start: usize,
+        dir: u64,
+        out: &mut [u8],
+    ) -> Result<usize, Code> {
         let (fs, vol) = self.fs()?;
         if fs.stat(vol, dir).map_err(code)?.kind != ObjKind::Dir {
             return Err(ERR_NOT_A_DIRECTORY);
         }
         let mut entries = fs.read_dir(vol, dir).map_err(code)?;
+        entries.retain(|entry| Some(&entry.name[..]) != hidden);
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         let total = u32::try_from(entries.len()).map_err(|_| ERR_INTERNAL)?;
         out.get_mut(..4)
@@ -911,6 +934,51 @@ mod tests {
         let r = Service::unlock(&mut d, Secret::Password(b""), limits, rng(6), 2);
         assert_eq!(r.err().map(|e| e.0), Some(UnlockError::WrongSecret));
         assert!(Service::unlock(&mut d, Secret::Recovery(&RECOVERY), limits, rng(6), 2).is_ok());
+    }
+
+    #[test]
+    fn secrets_are_written_only_in_an_encrypted_pool() {
+        let path = b"/system/secrets/wifi";
+        let mut request = 0u64.to_le_bytes().to_vec();
+        request.extend_from_slice(&(path.len() as u16).to_le_bytes());
+        request.extend_from_slice(path);
+        request.extend_from_slice(b"secret");
+        let ask = |s: &mut Service, access, op, payload: &[u8]| {
+            let mut out = [0; 256];
+            let (answer, len) = s.handle(access, op, payload, &mut out, 1);
+            match answer {
+                FAILURE => Err(u32::from_le_bytes(out[..4].try_into().unwrap())),
+                _ => Ok(out[..len].to_vec()),
+            }
+        };
+        let read = [&0u64.to_le_bytes()[..], path].concat();
+
+        let mut open = Service::new(1024, [7; 32], 1).unwrap();
+        for (op, payload) in [(MKDIR, &b"/system"[..]), (WRITE, &request)] {
+            assert_eq!(
+                ask(&mut open, Access::Secrets, op, payload),
+                Err(ERR_NOT_ENCRYPTED)
+            );
+        }
+
+        open.sealed = true;
+        for path in [&b"/system"[..], b"/system/secrets"] {
+            ask(&mut open, Access::Secrets, MKDIR, path).unwrap();
+        }
+        ask(&mut open, Access::Secrets, WRITE, &request).unwrap();
+        let all = ask(&mut open, Access::Secrets, READ, &read).unwrap();
+        assert_eq!(&all[8..], b"secret");
+        // Nobody else sees that there is something.
+        let list = [&0u32.to_le_bytes()[..], b"/system/"].concat();
+        for access in [Access::General, Access::Powerbox] {
+            assert_eq!(ask(&mut open, access, LIST, &list), Ok(vec![0; 4]));
+        }
+        for access in [Access::General, Access::Settings, Access::Powerbox] {
+            assert_eq!(
+                ask(&mut open, access, READ, &read),
+                Err(crate::protocol::ERR_DENIED)
+            );
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! aarch64 (ARM64): QEMU `virt`, then the Raspberry Pi 5 (docs/AARCH64.md).
 //!
-//! The kernel runs on one core, with its own page tables, interrupts, a timer
-//! and threads, and programs in EL0. The other cores are still a stub.
+//! Several cores, with the kernel's own page tables, interrupts, a timer and threads,
+//! and programs in EL0.
 //!
 //! **Exception level.** Limine enters in EL2 when the firmware runs there and the
 //! CPU has the Virtualization Host Extensions (the Pi 5 does), else in EL1. With
@@ -12,6 +12,7 @@ pub mod context;
 mod exceptions;
 mod fdt;
 mod gic;
+pub(super) mod msi;
 pub mod paging;
 mod platform;
 mod psci;
@@ -26,7 +27,7 @@ use core::arch::asm;
 pub const NAME: &str = "aarch64";
 /// Kernel stacks that exist after boot: on the first core (the kernel's and the idle thread's;
 /// the fault stack is static) and on each of the others.
-pub const BOOT_STACKS: (usize, usize) = (2, 1);
+pub const BOOT_STACKS: (usize, usize) = (2, 2);
 /// What the fault report calls an undefined instruction (exception class 0, "unknown reason").
 pub const UNDEFINED_INSTRUCTION: u64 = 0;
 /// What a program's process status calls an access to memory it may not use (a data abort from EL0).
@@ -64,9 +65,8 @@ fn in_el2() -> bool {
     el >> 2 & 3 == 2
 }
 
-/// Early init: our own stack register and fault handler, then the device tree
-/// and the serial port, so that whatever fails next can be seen.
-pub fn init() {
+/// What every core sets first: interrupts masked, its own stack register, FP and SIMD on.
+fn init_cpu() {
     const CPACR_FP_ON: u64 = 0b11 << 20;
     // SAFETY: Limine may enter with SP_EL0 as the stack. Interrupts come on
     // the exception level's own, so go on with the same stack there. FP and
@@ -75,6 +75,13 @@ pub fn init() {
     unsafe {
         asm!("msr daifset, #0xf", "mov {t}, sp", "msr spsel, #1", "mov sp, {t}", "msr cpacr_el1, {fp}", "isb", t = out(reg) _, fp = in(reg) CPACR_FP_ON, options(preserves_flags));
     }
+}
+
+/// Early init: our own stack register and fault handler, then the device tree
+/// and the serial port, so that whatever fails next can be seen.
+pub fn init() {
+    init_cpu();
+    smp::init_first(exceptions::fault_stack());
     exceptions::init();
     if let Some(uart) = platform::init().uart {
         paging::early_serial(uart.base);
@@ -90,8 +97,15 @@ pub fn init_late(_acpi: &crate::acpi::Info, trace: bool, _skip_ps2: bool) {
     let map = |phys, size| map_phys(phys, size, MapFlags::MMIO).expect("cannot map the interrupt controller") as u64;
     // SAFETY: the windows the device tree gives for the controller, mapped for good.
     unsafe { gic::init(map(distributor, gic::DISTRIBUTOR_SIZE), map(cpu, gic::CPU_INTERFACE_SIZE)) };
-    gic::enable(timer_irq);
-    timer::start();
+    if let Some(frame) = p.msi {
+        // SAFETY: as above.
+        let usable = unsafe { msi::init(frame, map(frame, msi::FRAME_SIZE)) };
+        if !usable {
+            crate::println!("Interrupts: the GICv2m frame at {frame:#x} is not usable, so PCI drivers get no interrupts");
+        }
+    }
+    smp::init_interrupts();
+    start_timer();
     if let Some(irq) = p.uart.and_then(|u| u.irq) {
         serial::enable_irq();
         gic::enable(irq);
@@ -102,6 +116,14 @@ pub fn init_late(_acpi: &crate::acpi::Info, trace: bool, _skip_ps2: bool) {
     // SError too, from here on: there is a console to report it on.
     // SAFETY: the vectors, the controller and the timer are ready.
     unsafe { asm!("msr daifclr, #7", options(nostack, preserves_flags)) };
+}
+
+/// This core's own timer interrupts.
+fn start_timer() {
+    if let Some(irq) = platform::get().timer_irq {
+        gic::enable(irq);
+        timer::start();
+    }
 }
 
 pub fn interrupts_enabled() -> bool {
@@ -133,7 +155,9 @@ pub fn timer_latency_us() -> Option<(u64, u64, u64)> {
     None
 }
 
-pub fn smp_poll() {}
+pub fn smp_poll() {
+    smp::poll()
+}
 
 pub fn serial_write(byte: u8) {
     serial::write(byte)
@@ -196,8 +220,28 @@ pub fn exit_emulator(code: u8) {
     unsafe { asm!("hlt #0xf000", inout("x0") SYS_EXIT => _, in("x1") &block, options(nostack)) };
 }
 
-/// No user-space drivers on this architecture yet.
-pub fn stop_drivers() {}
+/// Where PCI configuration space is.
+pub(super) fn pci_host() -> super::pci::Mcfg {
+    platform::get().pci.unwrap_or(super::pci::Mcfg::EMPTY)
+}
+
+/// Why `pci_host` is empty.
+pub(super) fn no_pci_host() -> &'static str {
+    "the device tree has no usable generic PCIe host"
+}
+
+/// Does the range hold registers of the interrupt controller or the serial port?
+pub(super) fn platform_registers(base: u64, end: u64) -> bool {
+    let p = platform::get();
+    let gic = p.gic.map(|(d, c)| [(d, gic::DISTRIBUTOR_SIZE), (c, gic::CPU_INTERFACE_SIZE)]);
+    let others = [p.msi.map(|m| (m, msi::FRAME_SIZE)), p.uart.map(|u| (u.base, crate::mm::PAGE_SIZE))];
+    gic.into_iter().flatten().chain(others.into_iter().flatten()).any(|(at, size)| at < end && base < at + size)
+}
+
+/// Stop every user-space driver's device (DMA and interrupts off) before power-off or restart.
+pub fn stop_drivers() {
+    super::pci::stop_drivers();
+}
 
 pub fn reboot() -> ! {
     crate::println!("Restart: firmware (PSCI)");

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Only for tests: an imitated access point in the guest, next to the real init
 //! program. Linux has two simulated radios (`mac80211_hwsim`): `hostapd` runs an access point on
-//! `wlan1`. The init program uses `wlan0` and knows nothing of this.
+//! `wlan1`, and next to it a second network that hides its name. The init program uses `wlan0` and knows
+//! nothing of this.
 //!
 //! `try-wifi.sh` starts it as `/try-ap`, and it connects the access point to QEMU's test network. In Toren
 //! (`make test-driver-vm-wifi`) it is `/init`, and there is nothing behind the access point.
@@ -11,7 +12,7 @@
 mod frames;
 
 use frames::{Card, attribute, check, forward, open};
-use std::ffi::CString;
+use std::ffi::CStr;
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
@@ -68,17 +69,29 @@ fn rename(from: &str, to: &str) -> io::Result<()> {
     }
 }
 
+fn mount(kind: &CStr, at: &CStr) -> io::Result<()> {
+    fs::create_dir_all(at.to_string_lossy().as_ref())?;
+    // SAFETY: zero-terminated strings, no data.
+    check(unsafe { libc::mount(kind.as_ptr(), at.as_ptr(), kind.as_ptr(), 0, ptr::null()) })?;
+    Ok(())
+}
+
 /// As the first program: gives the card its name, starts the access point and makes room for
 /// the real init program.
 fn first() -> io::Result<()> {
+    mount(c"sysfs", c"/sys")?;
     if in_toren() {
+        // `hostapd` wants random numbers from it.
+        mount(c"devtmpfs", c"/dev")?;
         Command::new("/init").arg("serve").spawn()?;
+        // The init program looks for networks at once, and this one is to be there.
+        wait_for(|| (attribute(AP, "operstate")? == "up").then_some(()));
+        for at in [c"/dev", c"/sys"] {
+            // SAFETY: a zero-terminated string. The access point keeps what it has open.
+            check(unsafe { libc::umount2(at.as_ptr(), libc::MNT_DETACH) })?;
+        }
         return Err(Command::new(OURS).exec());
     }
-    let sysfs = c"sysfs".as_ptr();
-    fs::create_dir_all("/sys")?;
-    // SAFETY: zero-terminated strings, no data.
-    check(unsafe { libc::mount(sysfs, c"/sys".as_ptr(), sysfs, 0, ptr::null()) })?;
     let card = wait_for(|| {
         ["eth0", "eth1"].into_iter().find(|name| {
             fs::read_link(format!("/sys/class/net/{name}/device/driver"))
@@ -87,7 +100,7 @@ fn first() -> io::Result<()> {
     });
     rename(card, WORLD)?;
     // SAFETY: a zero-terminated string.
-    check(unsafe { libc::umount(CString::new("/sys")?.as_ptr()) })?;
+    check(unsafe { libc::umount(c"/sys".as_ptr()) })?;
     Command::new("/try-ap").arg("serve").spawn()?;
     Err(Command::new("/init").exec())
 }
@@ -101,6 +114,8 @@ fn access_point() -> io::Result<()> {
     };
     let settings = format!(
         "interface={AP}\ndriver=nl80211\nssid=toren-test\nhw_mode=g\nchannel=1\nwpa=2\n\
+         rsn_pairwise=CCMP\nwpa_passphrase=correct horse\n{kind}\
+         bss={AP}_1\nssid=toren-hidden\nignore_broadcast_ssid=1\nwpa=2\n\
          rsn_pairwise=CCMP\nwpa_passphrase=correct horse\n{kind}"
     );
     fs::write("/ap.conf", settings)?;

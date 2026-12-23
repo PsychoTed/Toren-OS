@@ -58,9 +58,7 @@ const CASE_BOOT_MAP: u8 = 255;
 const CASE_HWTEST: u8 = 223;
 const CASE_AP_ALLOC: u8 = 254;
 const CASE_BOOT: u8 = 253;
-#[cfg(target_arch = "x86_64")]
 const CASE_USB_KEYBOARD_BOOT: u8 = 240;
-#[cfg(target_arch = "x86_64")]
 const CASE_USB_KEYBOARD_SHELL: u8 = 238;
 /// The file service: TFS in RAM through `tfs-server` and `tfs-client`.
 const CASE_TFS: u8 = 237;
@@ -95,29 +93,29 @@ enum InstallTyping {
     Plain,
 }
 static INSTALL_CASE: crate::sync::Mutex<(InstallTyping, u32)> = crate::sync::Mutex::new((InstallTyping::Code, 0));
-#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+#[cfg(feature = "selftest")]
 const CASE_PCI_DEVICE_LEGACY: u8 = 239;
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 const CASE_TIMER_FAILURE: u8 = 247;
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 const CASE_AMD_RSB_FILL: u8 = 246;
-#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+#[cfg(feature = "selftest")]
 const CASE_PCI_DEVICE: u8 = 245;
-#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+#[cfg(feature = "selftest")]
 const CASE_XHCI_DRIVER: u8 = 244;
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 const CASE_HIGH_MEMORY: u8 = 243;
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 const CASE_SPARSE_MEMORY: u8 = 242;
-#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+#[cfg(feature = "selftest")]
 const CASE_XHCI_DRIVER_WRAP: u8 = 241;
-#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+#[cfg(feature = "selftest")]
 const CASE_VIRTIO_BLK_DRIVER: u8 = 236;
 /// The AHCI driver's test on the q35 controller (tests/run.sh).
-#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+#[cfg(feature = "selftest")]
 const CASE_AHCI_DRIVER: u8 = 234;
 /// The NVMe driver's test on a QEMU NVMe controller (tests/run.sh).
-#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+#[cfg(feature = "selftest")]
 const CASE_NVME_DRIVER: u8 = 224;
 #[cfg(feature = "selftest")]
 const CASE_SESSION_LAUNCHER: u8 = 233;
@@ -172,19 +170,19 @@ pub fn set(value: &str) {
         "session_launcher" => CASE_SESSION_LAUNCHER,
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
         "amd_rsb_fill" => CASE_AMD_RSB_FILL,
-        #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+        #[cfg(feature = "selftest")]
         "pci_device" => CASE_PCI_DEVICE,
-        #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+        #[cfg(feature = "selftest")]
         "pci_device_legacy" => CASE_PCI_DEVICE_LEGACY,
-        #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+        #[cfg(feature = "selftest")]
         "xhci_driver" => CASE_XHCI_DRIVER,
-        #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+        #[cfg(feature = "selftest")]
         "xhci_driver_wrap" => CASE_XHCI_DRIVER_WRAP,
-        #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+        #[cfg(feature = "selftest")]
         "virtio_blk_driver" => CASE_VIRTIO_BLK_DRIVER,
-        #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+        #[cfg(feature = "selftest")]
         "ahci_driver" => CASE_AHCI_DRIVER,
-        #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+        #[cfg(feature = "selftest")]
         "nvme_driver" => CASE_NVME_DRIVER,
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
         "high_memory" => CASE_HIGH_MEMORY,
@@ -213,9 +211,7 @@ pub fn set(value: &str) {
         }
         "ap_alloc_fail" => CASE_AP_ALLOC,
         "boot" => CASE_BOOT,
-        #[cfg(target_arch = "x86_64")]
         "usb_keyboard_boot" => CASE_USB_KEYBOARD_BOOT,
-        #[cfg(target_arch = "x86_64")]
         "usb_keyboard_shell" => CASE_USB_KEYBOARD_SHELL,
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
         "timer_cpuid" | "timer_cpuid_delayed" | "timer_cpuid_mismatch" | "timer_pm" | "timer_hpet" | "timer_pit" | "timer_pit_retry" | "timer_failure" => {
@@ -344,13 +340,11 @@ pub fn run() -> ! {
         line(format_args!("boot_memory kernel_boot_ms={ms}"));
     }
     let case = CASE.load(Ordering::Relaxed);
-    #[cfg(target_arch = "x86_64")]
     if case == CASE_USB_KEYBOARD_BOOT {
         let ok = arch::pci::boot_keyboard_probe();
         line(format_args!("usb_keyboard_boot {}", if ok { "pass" } else { "fail" }));
         exit(ok);
     }
-    #[cfg(target_arch = "x86_64")]
     if case == CASE_USB_KEYBOARD_SHELL {
         exit(usb_keyboard_shell());
     }
@@ -409,13 +403,13 @@ pub fn run() -> ! {
         line(format_args!("amd_rsb_fill pass mode={mode}"));
         exit(true);
     }
-    #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+    #[cfg(feature = "selftest")]
     if case == CASE_PCI_DEVICE_LEGACY {
         let ok = arch::pci::test_legacy_dma();
         line(format_args!("pci_device_legacy {}", if ok { "pass" } else { "fail" }));
         exit(ok);
     }
-    #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+    #[cfg(feature = "selftest")]
     if case == CASE_PCI_DEVICE {
         let ok = arch::pci::test_device_grant();
         if ok {
@@ -424,25 +418,25 @@ pub fn run() -> ! {
         line(format_args!("pci_device {}", if ok { "pass" } else { "fail" }));
         exit(ok);
     }
-    #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+    #[cfg(feature = "selftest")]
     if matches!(case, CASE_XHCI_DRIVER | CASE_XHCI_DRIVER_WRAP) {
         let ok = arch::pci::test_xhci_driver(case == CASE_XHCI_DRIVER_WRAP);
         line(format_args!("xhci_driver {}", if ok { "pass" } else { "fail" }));
         exit(ok);
     }
-    #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+    #[cfg(feature = "selftest")]
     if case == CASE_VIRTIO_BLK_DRIVER {
         let ok = arch::pci::test_virtio_blk_driver();
         line(format_args!("virtio_blk_driver {}", if ok { "pass" } else { "fail" }));
         exit(ok);
     }
-    #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+    #[cfg(feature = "selftest")]
     if case == CASE_AHCI_DRIVER {
         let ok = arch::pci::test_ahci_driver();
         line(format_args!("ahci_driver {}", if ok { "pass" } else { "fail" }));
         exit(ok);
     }
-    #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+    #[cfg(feature = "selftest")]
     if case == CASE_NVME_DRIVER {
         let ok = arch::pci::test_nvme_driver();
         line(format_args!("nvme_driver {}", if ok { "pass" } else { "fail" }));
@@ -705,7 +699,7 @@ pub fn run() -> ! {
         let online = arch::smp::online_count();
         let parked = arch::smp::parked_count();
         let contiguous = (0..online).all(|i| crate::cpu::info(i).is_some()) && crate::cpu::info(online).is_none();
-        let started_ok = parked == 1 && online + parked == crate::acpi::info().cpus as usize && contiguous && expected_warnings == 2;
+        let started_ok = parked == 1 && online + parked == arch::smp::present_count() && contiguous && expected_warnings == 2;
         line(format_args!(
             "ap_alloc_check {} online={} parked={} contiguous={} expected_warnings={}",
             if started_ok { "pass" } else { "fail" }, online, parked, contiguous, expected_warnings
@@ -802,7 +796,6 @@ fn hwtest_report(checks_ok: bool, passed: usize, total: usize) -> ! {
     save_log(machine);
     // USB keyboard and mouse as a normal boot starts them, unless `nousb`: after the log,
     // whose USB storage driver needed the controller.
-    #[cfg(target_arch = "x86_64")]
     if USB_ALLOWED.load(Ordering::Relaxed) {
         arch::pci::start_usb_input();
     }
@@ -878,16 +871,10 @@ fn save_log(machine: &str) {
         );
         return;
     }
-    #[cfg(target_arch = "x86_64")]
     let name = crate::usb_log::file_name(machine);
-    #[cfg(not(target_arch = "x86_64"))]
-    let name = machine;
     crate::println!("Saving the log to the USB stick (TOREN-LOGS\\{name})...");
     let text = captured_text();
-    #[cfg(target_arch = "x86_64")]
     let result = crate::usb_log::save_bytes(&name, &text);
-    #[cfg(not(target_arch = "x86_64"))]
-    let result: Result<(), &str> = Err("no USB storage on this architecture");
     CAPTURING.store(false, Ordering::Release);
     match result {
         Ok(()) => crate::cprint!(
@@ -1084,7 +1071,6 @@ pub(crate) fn line(args: fmt::Arguments) {
 /// unplugs and plugs the keyboard back in, then types "ok" and Enter. Then
 /// the test takes the screen, as the compositor would, and the script
 /// moves the USB mouse and clicks: pointer events reach the owner's queue.
-#[cfg(target_arch = "x86_64")]
 fn usb_keyboard_shell() -> bool {
     use crate::arch::Key;
     if arch::pci::start_usb_input() == 0 {
@@ -1120,7 +1106,6 @@ fn usb_keyboard_shell() -> bool {
     pass && usb_pointer()
 }
 
-#[cfg(target_arch = "x86_64")]
 fn usb_pointer() -> bool {
     use crate::input::{AXIS_X, AXIS_Y, BUTTON_LEFT, Event, KIND_BUTTON, KIND_MOVE};
     let Ok(_claimed) = crate::display::claim() else {

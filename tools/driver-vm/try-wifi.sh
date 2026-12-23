@@ -34,6 +34,10 @@ for kind in wpa3 wpa2; do
     done
     join toren-test short bad-request
     join no-such-network "correct horse" not-found
+    python3 "$here/wifi-join.py" "$dir/wifi" --look toren-test
+    # Found only by a guest that calls its name.
+    join toren-hidden "correct horse" not-found
+    join --hidden toren-hidden "correct horse" joined
     join toren-test "wrong horse" wrong-password
     join toren-test "correct horse" joined
     "$peer" 7002 7001 $mac

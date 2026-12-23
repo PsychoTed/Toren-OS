@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 //   0:          `fresh`: exit 42 if every register has its initial value.
 //   otherwise:  fill them, then compare them 300 times with system calls and long stretches without
 //               any (so the timer interrupts) in between. Exits with 42 | (times on another CPU
-//               than the last time, at most 255) << 8.
+//               than the last time, at most 255) << 8 (aarch64: 0).
 //
 // Exit 1 = a register had the wrong value, 2 = `thread_create` failed.
 // The aarch64 version is in aarch64.s.
@@ -146,6 +146,11 @@ pub fn test_user_fpu() -> bool {
     let mut moves = 0;
     for round in 0..5u64 {
         let running: Vec<_> = (0..(cpus + 2).min(8) as u64).map(|k| start(1 + k + 16 * round, None)).collect();
+        // A program cannot see which CPU it runs on there: the scheduler tells.
+        #[cfg(target_arch = "aarch64")]
+        {
+            moves += moves_until_done(&running);
+        }
         for p in running {
             match finish("keep", p) {
                 Some(n) => moves += n,
@@ -203,6 +208,23 @@ pub fn test_user_fpu() -> bool {
     ok & (run_wait("user-fpu", code(), None) == Some(ExitStatus::Exited(42)))
         & crate::sched::wait_threads(threads, 5000)
         & (crate::selftest::kept_frames() == kept)
+}
+
+/// How many times the threads of `running` were seen on another CPU than the last time.
+#[cfg(target_arch = "aarch64")]
+fn moves_until_done(running: &[Result<Arc<Process>, process::SpawnError>]) -> u32 {
+    let mut last = alloc::collections::BTreeMap::new();
+    let mut moves = 0;
+    let deadline = crate::sched::deadline_after_ms(20_000);
+    while running.iter().flatten().any(|p| p.status().is_none()) && crate::time::ticks() < deadline {
+        for t in crate::sched::list() {
+            if running.iter().flatten().any(|p| p.id == t.pid) && last.insert(t.id, t.cpu).is_some_and(|cpu| cpu != t.cpu) {
+                moves += 1;
+            }
+        }
+        crate::sched::sleep_ms(1);
+    }
+    moves
 }
 
 /// The control registers of every CPU that runs, read there.

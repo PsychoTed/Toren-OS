@@ -60,7 +60,7 @@ reading FAT, exFAT, ext4 and NTFS disks.
 **Only tried in QEMU:** getting online through a USB network adapter (CDC-ECM), and writing to NVMe disks.
 
 **Does not work yet:** Wi-Fi and network cards, sound, graphics acceleration, a web browser, a store or installer for apps, and
-ARM computers (the shell runs in QEMU, no real machine has been tried: [docs/AARCH64.md](docs/AARCH64.md)). Without a Toren disk, files live in memory and are gone at
+ARM computers (the shell and the desktop run in QEMU, no real machine has been tried: [docs/AARCH64.md](docs/AARCH64.md)). Without a Toren disk, files live in memory and are gone at
 restart. The machines that have been tried are in [docs/HARDWARE.md](docs/HARDWARE.md), and what comes next is in the
 [roadmap](docs/ROADMAP.md).
 
@@ -145,7 +145,7 @@ It never writes to the computer's own disks, takes a few minutes, and saves a lo
 ||`cap list \[pid]`|capabilities each process holds now: kind, rights, flags, origin|
 ||`irq`, `interrupts`|interrupts per core (timer, keyboard, serial port, TLB shootdown, reschedule IPI)|
 ||`stress \[s]`|stress tests threads on all cores (shared lock, allocations)|
-||`log`, `dmesg`|the event log: what happened, and which program crashed, why and where. `log system [N\|all]`: the lines of the kernel, drivers and services, also on the desktop. `log hw on\|off`, `log hw`: what the drivers do with the hardware, step by step. `log save`: all of them in a file on a USB stick with a partition named `TOREN-LOGS` ([ADR-0046](docs/adr/0046-logs-for-crashes-the-system-and-the-hardware.md))|
+||`log`, `dmesg`|the event log: what happened, and which program crashed, why and where. `log system [N\|all]`: the lines of the kernel, drivers and services, also on the desktop. `log hw on\|off`, `log hw`: what the drivers do with the hardware, step by step (on from the start). `log save`: all of them in a file on a USB stick with a partition named `TOREN-LOGS` ([ADR-0046](docs/adr/0046-logs-for-crashes-the-system-and-the-hardware.md))|
 ||`--json`|after `ver`, `mem`, `cpu`, `date`, `uptime`, `locale`, `ls`, `pools`, `security`, `acpi`, `selftest`, `ps`, `run`, `irq`, `log`: machine-readable output (`run --json` waits for the program and returns its exit status and output)|
 ||`pools`|memory pools|
 ||`acpi`|the machine's ACPI tables|

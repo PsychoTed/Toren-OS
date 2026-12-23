@@ -187,7 +187,9 @@ of the shipped kernel (when decided: 380 KiB with self-tests, 272 KiB without).
   without `unsafe` (DOS-022). Takes a few seconds.
 - `make check-arm` is included.
 - **aarch64** (`make test-arm`, `tests/aarch64.sh`, [AARCH64.md](AARCH64.md)): boots both aarch64 kernels in
-  QEMU `virt`, in EL1 and EL2, with the self-tests, the shell, the file service, a restart and the crash cases. QEMU code 16 = pass, 17 = fail
+  QEMU `virt`, in EL1 and EL2, with one, four and eight cores: the self-tests,
+  the stress test, the PCI, USB and storage driver cases, typing in the shell on a USB keyboard (also behind a hub),
+  the shell, the file service, a restart, a core that cannot start and the crash cases. QEMU code 16 = pass, 17 = fail
   (semihosting). `tests/aarch64-selftests.txt` lists the self-tests that cannot pass yet; the case fails
   if another one fails, and also if a listed one starts to pass. In CI it is the job `aarch64`, which
   `qemu` does not require yet.
@@ -269,12 +271,13 @@ When the hard limit is reached, a documented revision of the budget is proposed 
 code. First time: 0.4 step 3 reached 256 KiB, and John decided soft 300, hard 384 KiB. Second time: 0.5
 (memory objects) reached 304 KiB, and John decided soft 400, hard 512 KiB: the limits are there to keep the
 kernel lean, not to stop needed work. For the driver ABI work, John revised the limits to
-512 KiB soft and 640 KiB hard on 2026-12-13. Review the release kernel's size after the
+512 KiB soft and 640 KiB hard on 2026-12-13, and to 768 KiB hard on 2026-12-22, so that virtual machines (the driver VM,
+which brings Wi-Fi) fit in the ordinary kernel. Review the release kernel's size after the
 first successful USB boot on real hardware.
 
 | Metric | What | Current limits |
 |---|---|---|
-| `kernel_kib` | The release kernel's image in memory (the ELF segments, page-rounded). Not the file size, which contains debug info. 0.2.1: 336 KiB. Before 0.5 the self-tests were included | soft 512, hard 640 (previous: 400/512, 0.4: 300/384, 0.3: 230/256) |
+| `kernel_kib` | The release kernel's image in memory (the ELF segments, page-rounded). Not the file size, which contains debug info. 0.2.1: 336 KiB. Before 0.5 the self-tests were included | soft 512, hard 768 (previous: 512/640, 0.5: 400/512, 0.4: 300/384, 0.3: 230/256) |
 | `text_kib`, `rodata_kib`, `data_kib`, `bss_kib` | Same per section: code, constants, initialized data, zeroed data | measured |
 | `ram_used_kib` | Physical memory taken by the kernel from the allocator at rest after boot (heap, page tables, stacks), 512 MiB RAM, one core. 0.2.1: 1,244 KiB | measured (hard 1,370 until #592) |
 | `ram_kernel_kib` | `ram_used_kib` without page tables. The same on every run; the page tables are not (random heap and stack placement, boot module layout in the direct map) | hard 1,242 |
@@ -968,11 +971,15 @@ the last byte, and the right stick must hold one whole file and no change outsid
 The QEMU case `usb-net` boots Toren with a USB network adapter on a network inside QEMU. `tests/usb_net.py` waits for the
 address, pings the router, unplugs the adapter, plugs it in again and pings once more.
 
-`make test-driver-vm-emulated` runs the same script as the case `driver-vm-usb`: there the adapter must reach Toren through
-Linux in the driver VM. `make test-driver-vm-wifi` types `wifi` into the shell (`tests/driver_vm_wifi.py`): a password that is
+The case `driver-vm-usb` runs the same script: there the adapter must reach Toren through Linux in the driver VM, on AMD
+virtualization that QEMU emulates. `driver-vm` waits for Linux to start, and `install-virtio` ends by starting it from the installed
+disk. The other cases have no guest on their medium. `make test-driver-vm-emulated` and `make test-driver-vm` (with KVM) run
+the first two with a guest of your own. `make test-driver-vm-wifi` types `wifi` into the shell (`tests/driver_vm_wifi.py`): a password that is
 too short, a network that is not there, a wrong password and the right one, against an access point imitated in the guest.
-None of the passwords may be in the log. Both need a guest that is built first
-([tools/driver-vm](../tools/driver-vm/README.md)), so CI does not run them.
+Its second case, `driver-vm-wifi-known`, has an encrypted disk: the network is remembered, joined again after a restart without a
+question, and forgotten. The password may not be readable on the disk, nor the file through `cat`.
+None of the passwords may be in the log. It needs a guest that is built first ([tools/driver-vm](../tools/driver-vm/README.md)), so
+CI runs it only when that directory changes.
 
 ## Unsafe audit (K5)
 

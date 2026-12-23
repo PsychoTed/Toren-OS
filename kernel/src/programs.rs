@@ -60,7 +60,6 @@ pub enum StartError {
     NoMemory,
     /// `display`: no screen, or another program owns it.
     Display(crate::display::ClaimError),
-    #[cfg(target_arch = "x86_64")]
     Pci(crate::arch::pci::ClaimError),
 }
 
@@ -255,7 +254,6 @@ fn start_image(
                 p.set_tty(t);
             }
         }
-        #[cfg(target_arch = "x86_64")]
         for grant in grants {
             if let Object::PciDevice(device) = &grant.object {
                 device.bind(p.id);
@@ -303,13 +301,11 @@ pub const DISPLAY_CAP: &str = "display";
 /// The name of the keyboard and mouse capability that comes with it.
 pub const INPUT_CAP: &str = "input";
 
-#[cfg(target_arch = "x86_64")]
 pub fn start_pci_driver(target: Target, address: (u16, u8, u8, u8)) -> Result<Arc<Process>, StartError> {
     let Target::Module(module) = target;
     start_pci_module(module, address, "")
 }
 
-#[cfg(target_arch = "x86_64")]
 pub(crate) fn start_pci_module(
     module: &'static Module, address: (u16, u8, u8, u8), args: &str,
 ) -> Result<Arc<Process>, StartError> {
@@ -318,7 +314,6 @@ pub(crate) fn start_pci_module(
 
 /// `start_pci_module` plus up to two more capabilities: a storage driver
 /// gets the endpoints it serves its block service on (`block`, `block-ro`).
-#[cfg(target_arch = "x86_64")]
 pub(crate) fn start_pci_service(
     module: &'static Module, address: (u16, u8, u8, u8), args: &str, extra: &[Grant],
 ) -> Result<Arc<Process>, StartError> {
@@ -346,7 +341,6 @@ pub(crate) fn start_pci_service(
 /// `start_pci_module` for the boot USB host driver: also an `input-source`
 /// capability (SEND only, not transferable), so the keys and pointer moves
 /// it reads reach the console and the screen owner like PS/2 input.
-#[cfg(target_arch = "x86_64")]
 pub(crate) fn start_pci_keyboard(
     module: &'static Module, address: (u16, u8, u8, u8),
 ) -> Result<Arc<Process>, StartError> {
@@ -357,7 +351,7 @@ pub(crate) fn start_pci_keyboard(
     grants.push(Grant { name: "input-source", object: Object::InputSource(source), rights: crate::cap::rights::SEND, under: None, flags: 0 });
     // A USB network adapter offers its link here (docs/NETWORK.md).
     grants.extend(crate::net::driver_grant(crate::net::Driver::Usb(address)));
-    #[cfg(feature = "hypervisor")]
+    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
     grants.extend(crate::virtual_guest::host::usb_driver_grant(address));
     let result = start_module(module, "keyboard", &grants);
     if result.is_err() {
@@ -414,7 +408,6 @@ fn launch_display(
 pub fn start_acpi_server(drivers: bool) -> Option<Arc<Process>> {
     let Target::Module(module) = find_any("acpi-server")?;
     let tables = crate::acpi::take_aml_snapshot()?;
-    #[cfg(target_arch = "x86_64")]
     if drivers
         && let Some(Target::Module(driver)) = find_any("i2c-hid-driver")
         && let controllers = crate::arch::pci::lpss_i2c_controllers()
@@ -1146,6 +1139,9 @@ pub fn test_user_protect() -> bool {
 pub fn test_user_copy() -> bool {
     use crate::cap::{flags, rights};
     use process::ExitStatus::Exited;
+    if cfg!(not(target_arch = "x86_64")) {
+        return false; // There is no call 57 yet (tests/aarch64-selftests.txt).
+    }
     let Some(Target::Module(module)) = find_any("elftest") else { return false };
     let threads = crate::sched::list().len();
     let (kept, promised) = (crate::selftest::kept_frames(), crate::mm::frame::promised());

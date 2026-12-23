@@ -94,7 +94,7 @@ register_bitfields![u32,
         WRITE_DR0 16, WRITE_DR7 23,
     ],
     pub InterceptExceptions [
-        DE 0, DB 1, BP 3, OF 4, UD 6, DF 8, GP 13, PF 14, MC 18,
+        DE 0, DB 1, BP 3, OF 4, UD 6, DF 8, GP 13, PF 14, AC 17, MC 18,
     ],
     pub VmcbCleanBits [
         INTERCEPTS 0, IOPM 1, ASID 2, TPR 3, NP 4, CRx 5, DRx 6,

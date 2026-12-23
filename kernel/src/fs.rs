@@ -47,6 +47,9 @@ const UNLOCK_CAP: &str = "tfs-unlock";
 /// transferable, so the badged senders it mints can be passed on; the
 /// powerbox's own sender is not ([`powerbox_grant`]).
 const POWERBOX_CAP: &str = "tfs-powerbox";
+/// The fifth endpoint (ADR-0048): calls on it reach only the directory for secrets, and calls on
+/// the others never do. Only `vm-host` gets a sender ([`secrets_grant`]).
+const SECRETS_CAP: &str = "tfs-secrets";
 /// The partition server's block service endpoint (the Toren partition), in its
 /// and the file server's startup blocks.
 const BLOCK_CAP: &str = "block";
@@ -114,7 +117,6 @@ static FAT: Mutex<Option<ForeignDisk>> = Mutex::new(None);
 /// A new read-only endpoint for the partition server, with the kernel's sender (SEND to call, GRANT
 /// to pass the window; transferable, so the user shell can hand it to `fsread`). `None` in the
 /// install boot, where the installer is the disk's only client.
-#[cfg(target_arch = "x86_64")]
 fn foreign_endpoint() -> Option<(TryArc<Endpoint>, Table, u32)> {
     if install_boot() {
         return None;
@@ -129,7 +131,6 @@ fn foreign_endpoint() -> Option<(TryArc<Endpoint>, Table, u32)> {
 
 /// The partition server given `endpoint` serves the disk: keep it for `foreign_grant` or
 /// `fat_grant`.
-#[cfg(target_arch = "x86_64")]
 fn publish_foreign(to: &Mutex<Option<ForeignDisk>>, endpoint: Option<(TryArc<Endpoint>, Table, u32)>) {
     if let Some((endpoint, holder, send)) = endpoint {
         // Lives as long as the kernel, like the file service's holder.
@@ -139,7 +140,6 @@ fn publish_foreign(to: &Mutex<Option<ForeignDisk>>, endpoint: Option<(TryArc<End
 }
 
 /// Start block driver `driver` on `address` serving `endpoint` (`disk`, RECEIVE).
-#[cfg(target_arch = "x86_64")]
 fn start_block_driver(
     driver: &'static crate::limine::Module, address: (u16, u8, u8, u8), endpoint: &TryArc<Endpoint>,
 ) -> Result<Arc<Process>, StartError> {
@@ -152,7 +152,6 @@ fn start_block_driver(
 /// kernel's PCI register window, so the next controller's assignment waits
 /// until they are done (DOS-201). Not a timing guess: this waits for the
 /// retirement itself, bounded only in case the hardware hangs.
-#[cfg(target_arch = "x86_64")]
 pub(crate) fn wait_retired(process: &Process) {
     let deadline = crate::sched::deadline_after_ms(RETIRE_WAIT_MS);
     while process.threads() != 0 || crate::arch::pci::retirement_pending() {
@@ -174,7 +173,6 @@ pub(crate) const RETIRE_WAIT_MS: u64 = 30_000;
 /// `block` endpoint and a holder of a sender on it, so the server never sees
 /// "no sender" before the file service exists. `disk_holder` keeps the
 /// driver's endpoint alive until the partition server holds it.
-#[cfg(target_arch = "x86_64")]
 fn start_partition_server(disk: &TryArc<Endpoint>, disk_holder: Table) -> Option<(TryArc<Endpoint>, Table)> {
     let Ok(server) = module(PART_SERVER) else {
         crate::println!("Disk: {PART_SERVER} module missing, files stay in RAM");
@@ -241,6 +239,8 @@ struct Service {
     /// The settings endpoint and the kernel's sender on it.
     settings: TryArc<Endpoint>,
     settings_send: u32,
+    secrets: TryArc<Endpoint>,
+    secrets_send: u32,
     /// The unlock endpoint and the kernel's sender on it ([`unlock_grant`]).
     unlock: TryArc<Endpoint>,
     unlock_send: u32,
@@ -313,6 +313,9 @@ fn create() -> Result<Service, Error> {
     let settings = Endpoint::create().ok_or(Error::NoMemory)?;
     let settings_send = holder.insert_root(Object::Endpoint(settings.clone()), rights::SEND, 0).map_err(|_| Error::NoMemory)?;
     let settings_grant = Grant { name: SETTINGS_CAP, object: Object::Endpoint(settings.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
+    let secrets = Endpoint::create().ok_or(Error::NoMemory)?;
+    let secrets_send = holder.insert_root(Object::Endpoint(secrets.clone()), rights::SEND, 0).map_err(|_| Error::NoMemory)?;
+    let secrets_grant = Grant { name: SECRETS_CAP, object: Object::Endpoint(secrets.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
     let unlock = Endpoint::create().ok_or(Error::NoMemory)?;
     let unlock_send = holder.insert_root(Object::Endpoint(unlock.clone()), rights::SEND, 0).map_err(|_| Error::NoMemory)?;
     let unlock_grant = Grant { name: UNLOCK_CAP, object: Object::Endpoint(unlock.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
@@ -340,9 +343,9 @@ fn create() -> Result<Service, Error> {
     let server = match &disk {
         Some((block, _)) => {
             let to_disk = Grant { name: BLOCK_CAP, object: Object::Endpoint(block.clone()), rights: rights::SEND | rights::GRANT, under: None, flags: 0 };
-            crate::programs::start_module(server, args, &[grant, settings_grant, unlock_grant, powerbox_grant, to_disk])
+            crate::programs::start_module(server, args, &[grant, settings_grant, secrets_grant, unlock_grant, powerbox_grant, to_disk])
         }
-        None => crate::programs::start_module(server, args, &[grant, settings_grant, unlock_grant, powerbox_grant]),
+        None => crate::programs::start_module(server, args, &[grant, settings_grant, secrets_grant, unlock_grant, powerbox_grant]),
     }
     .map_err(Error::Start)?;
     // Argon2id's working memory is mapped only while a password slot is
@@ -360,7 +363,7 @@ fn create() -> Result<Service, Error> {
     }
     // Lives as long as the kernel: the service is never torn down.
     let holder = Box::leak(Box::new(holder));
-    Ok(Service { endpoint, holder, send, settings, settings_send, unlock, unlock_send, powerbox, powerbox_send, server })
+    Ok(Service { endpoint, holder, send, settings, settings_send, secrets, secrets_send, unlock, unlock_send, powerbox, powerbox_send, server })
 }
 
 /// Most Argon2id memory `tfs-server` may use to open a password slot (TFS
@@ -399,7 +402,6 @@ fn argon2_args(budget_kib: u64, buf: &mut [u8; 32]) -> &str {
 /// block service on a new endpoint. Returns the endpoint and a table holding
 /// a send capability to it, or `None` (with the reason on the console) when
 /// there is no disk or the driver did not start.
-#[cfg(target_arch = "x86_64")]
 fn start_disk() -> Option<(TryArc<Endpoint>, Table)> {
     crate::arch::pci::sata_mode_hints();
     if READ_ONLY_BOOT.load(Ordering::Relaxed) {
@@ -435,7 +437,6 @@ fn start_disk() -> Option<(TryArc<Endpoint>, Table)> {
 /// before that every AHCI and NVMe controller's driver runs once with `list`. It
 /// prints each disk's model and size (serial hidden), touches no sector and
 /// ends, so the log names all of the machine's disks (DOS-217).
-#[cfg(target_arch = "x86_64")]
 fn list_disks() {
     use crate::arch::pci::{DriverNote, note_driver};
     for nvme in [false, true] {
@@ -480,7 +481,6 @@ fn list_disks() {
 /// Start `ahci-driver` (`nvme` false) or `nvme-driver` on each such
 /// controller in turn until one finds a disk and serves it. Neither formats;
 /// `tfs-server` never formats a disk behind them (no `FLAG_AUTO_FORMAT`).
-#[cfg(target_arch = "x86_64")]
 fn start_controllers(nvme: bool) -> Option<(TryArc<Endpoint>, Table)> {
     let (controllers, count) = crate::arch::pci::disk_controllers::<4>(nvme);
     if count == 0 {
@@ -540,14 +540,12 @@ fn start_controllers(nvme: bool) -> Option<(TryArc<Endpoint>, Table)> {
 }
 
 /// The partition server's argument: it learns a read-only disk from the driver's `INFO`.
-#[cfg(target_arch = "x86_64")]
 fn partition_mode() -> &'static str {
     if install_boot() { "install" } else { "serve" }
 }
 
 /// The block drivers' argument: `install` only in the install boot, `readonly` in the
 /// hardware test boot.
-#[cfg(target_arch = "x86_64")]
 fn driver_mode() -> &'static str {
     if install_boot() {
         "install"
@@ -556,11 +554,6 @@ fn driver_mode() -> &'static str {
     } else {
         "serve"
     }
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn start_disk() -> Option<(TryArc<Endpoint>, Table)> {
-    None
 }
 
 /// Before power-off or restart: stop the file service taking new requests
@@ -668,6 +661,15 @@ pub fn settings_grant(name: &'static str) -> Result<Grant<'static>, Error> {
     let guard = SERVICE.lock();
     let service = guard.as_ref().ok_or(Error::NoMemory)?;
     Ok(Grant { name, object: Object::Endpoint(service.settings.clone()), rights: rights::SEND, under: Some((service.holder, service.settings_send)), flags: 0 })
+}
+
+/// A send-only grant on the secrets endpoint, for `vm-host` alone (`crate::virtual_guest::host`).
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+pub fn secrets_grant() -> Result<Grant<'static>, Error> {
+    start()?;
+    let guard = SERVICE.lock();
+    let service = guard.as_ref().ok_or(Error::NoMemory)?;
+    Ok(Grant { name: SECRETS_CAP, object: Object::Endpoint(service.secrets.clone()), rights: rights::SEND, under: Some((service.holder, service.secrets_send)), flags: 0 })
 }
 
 /// A send-only grant on the unlock endpoint, for the boot module `unlock`

@@ -9,7 +9,7 @@ Everything that a Toren image carries, with the source and licenses that must go
 `tools/driver-vm/build-release.sh $W $W/out`, about four minutes on four cores. The rest of this page is for work on the parts.
 GitHub runs the same script (`.github/workflows/driver-vm.yml`), tests the result in Toren and, on main,
 publishes it under the name in `guest.txt`. **A new guest:** give it a new name there and the checksums that the build prints;
-merging that publishes it.
+merging that publishes it. Then copy the file to `image.txt` in the next pull request, and images have it.
 
 ```sh
 W=/tmp/driver-vm                                   # outside the repository
@@ -34,7 +34,8 @@ The guest's side of that alone, with an adapter imitated by a script:
 tools/driver-vm/try-usb.sh $W/wifi/arch/x86/boot/bzImage $W/initramfs.gz
 ```
 
-Joining an imitated Wi-Fi network, with WPA3 and WPA2, right and wrong passwords:
+Joining an imitated Wi-Fi network, with WPA3 and WPA2, right and wrong passwords, a network that hides its name, and the
+list of networks in reach:
 
 ```sh
 tools/driver-vm/build-login.sh $W/login
@@ -64,7 +65,8 @@ Needs `gcc`, `make`, `flex`, `bison`, `bc`, `cpio`, the headers of libelf and Op
 
 | File | |
 |---|---|
-| `guest.txt` | The published guest that goes with this commit |
+| `guest.txt` | The guest that main publishes |
+| `image.txt`, `fetch-guest.sh` | The published guest that `make iso` puts into an image |
 | `build-release.sh`, `licenses.txt` | The whole guest, its source and its licenses |
 | `build-test-guest.sh` | After it: the same guest with the imitated access point |
 | `base.config` | What every guest has. No IP, no loadable modules |
@@ -73,7 +75,7 @@ Needs `gcc`, `make`, `flex`, `bison`, `bc`, `cpio`, the headers of libelf and Op
 | `init/` | Passes frames between the network card and Toren, plugs in a forwarded USB device and joins the Wi-Fi network that Toren names |
 | `usb-card.py` | An imitated USB network adapter that answers forwarded transfers, for `try-usb.sh` |
 | `try-ap/`, `try-ap.config` | The imitated access point, only for `try-wifi.sh` and `make test-driver-vm-wifi` |
-| `wifi-join.py` | Asks the guest to join a network, for `try-wifi.sh` |
+| `wifi-join.py` | Asks the guest to join a network, or which there are, for `try-wifi.sh` |
 | `peer/` | Toren's side in `try.sh`: the protocol code of `user/net-service` on the host |
 
 `build-kernel.sh` stops if Kconfig dropped an option that a fragment asks for.

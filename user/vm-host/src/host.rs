@@ -6,14 +6,18 @@
 //! * `linux` and `ramdisk`: the guest's kernel and its initial RAM disk, READ only;
 //! * `net-link`, if Toren has a network service: the right to offer it a network card;
 //! * `usb-link`, if the USB driver can have a device for the guest: the right to receive it;
-//! * `wifi`, if somebody may name a Wi-Fi network: the right to receive it.
+//! * `wifi`, if somebody may name a Wi-Fi network: the right to receive it;
+//! * `tfs-secrets`, if there is a file service: where it keeps the networks to remember (ADR-0048).
 //!
 //! Until a device or the name of a network comes, it only waits: a guest without work would take 64 MiB.
+//!
+//! What Linux prints goes to the hardware log (`log hw`, ADR-0046). Until that is on, the latest lines wait here, and
+//! they come on the screen if the guest ends.
 //!
 //! With the argument `check` it does not wait, and ends with 0 as soon as the guest's own program reports that it runs.
 
 use crate::boot;
-use crate::console::Lines;
+use crate::console::{Held, Lines};
 use crate::devices::{CARDS, Devices};
 use crate::memory::Memory;
 use crate::net;
@@ -25,7 +29,7 @@ use core::fmt::Write;
 use libtoren::startup::Startup;
 use libtoren::vm::{Caller, Exit, Start, Vm};
 use libtoren::{
-    Deadline, Error, Handle, Notification, OwnedHandle, clock_get, debug_write, mem_create,
+    Deadline, Error, Handle, Notification, OwnedHandle, clock_get, debug_write, hwlog, mem_create,
     mem_map, mem_map_object, thread_create, thread_exit, window,
 };
 
@@ -41,6 +45,12 @@ const RAMDISK_VA: u64 = 0x2400_0000;
 const LINK_VA: [u64; 2] = [0x2800_0000, 0x2900_0000];
 const BELL_STACK_VA: u64 = 0x2d00_0000;
 const BELL_STACK: u64 = 4 * PAGE;
+/// The kernel's 16 KiB are too few for the frames, the guest's lines and the remembered networks together.
+const STACK_VA: u64 = 0x2d40_0000;
+const STACK: u64 = 16 * PAGE;
+/// What Linux printed: all of its start, and some more.
+const HELD_VA: u64 = 0x2d10_0000;
+const HELD: u64 = 8 * PAGE;
 /// `mem_map`: writable (docs/ABI.md).
 pub const MAP_WRITE: u64 = 1;
 /// The link is looked after at least this often: a service that was started again is found, and a new
@@ -223,6 +233,17 @@ extern "C" fn bell(handles: u64) -> ! {
     thread_exit()
 }
 
+/// The first thread's stack. Answers its top.
+pub extern "C" fn map_stack() -> u64 {
+    let stack = window(STACK_VA);
+    // SAFETY: nothing else in this program uses these addresses, and the page below them is not mapped.
+    if unsafe { mem_map(stack, STACK, MAP_WRITE) }.is_err() {
+        say(format_args!("vm-host: FAIL no memory for the stack\n"));
+        libtoren::exit(1);
+    }
+    stack + STACK
+}
+
 pub fn run(start: Startup<'_>) -> u32 {
     let (Some(creator), Some(linux), Some(ramdisk)) = (
         start.capability("vm-creator"),
@@ -234,8 +255,19 @@ pub fn run(start: Startup<'_>) -> u32 {
         ));
         return 1;
     };
-    let outside = ["net-link", "usb-link", "wifi"].map(|name| start.capability(name));
-    match host(creator, linux, ramdisk, outside, start.args() == "check") {
+    let outside =
+        ["net-link", "usb-link", "wifi", "tfs-secrets"].map(|name| start.capability(name));
+    let held = window(HELD_VA);
+    // SAFETY: nothing else in this program uses these addresses.
+    if let Err(error) = unsafe { mem_map(held, HELD, MAP_WRITE) } {
+        say(format_args!("vm-host: FAIL {error:?}\n"));
+        return 1;
+    }
+    // SAFETY: just mapped, zeroed and writable, for as long as the program lives, and used only through this.
+    let mut held =
+        Held::new(unsafe { core::slice::from_raw_parts_mut(held as *mut u8, HELD as usize) });
+    let check = start.args() == "check";
+    match host(creator, linux, ramdisk, outside, &mut held, check) {
         Ok(()) => 0,
         // No virtualization, or turned off in the firmware. Not a fault.
         Err(Failure::Create(Error::NotSupported)) => {
@@ -245,6 +277,7 @@ pub fn run(start: Startup<'_>) -> u32 {
             2
         }
         Err(error) => {
+            held.take(|line| say(format_args!("linux: {line}\n")));
             say(format_args!("vm-host: FAIL {error:?}\n"));
             1
         }
@@ -282,7 +315,8 @@ fn host(
     creator: Handle,
     linux: Handle,
     ramdisk: Handle,
-    [service, usb, wifi]: [Option<Handle>; 3],
+    [service, usb, wifi, secrets]: [Option<Handle>; 4],
+    held: &mut Held<'_>,
     check: bool,
 ) -> Result<(), Failure> {
     let bell = Notification::create()?;
@@ -291,11 +325,23 @@ fn host(
     let mut outside = Outside {
         network: service.map(|service| Network::new(service, wake)),
         usb: usb.map(|drivers| Usb::new(drivers, wake)).transpose()?,
-        wifi: wifi.map(|clients| Wifi::new(clients, wake)).transpose()?,
+        wifi: wifi
+            .map(|clients| Wifi::new(clients, wake, secrets))
+            .transpose()?,
     };
     if !check {
         while !outside.needs_guest(&mut devices)? {
-            wake.wait(Deadline::Never)?;
+            let end = match &outside.wifi {
+                // Nobody says when the disk is unlocked.
+                Some(wifi) if wifi.waits_for_disk() => {
+                    Deadline::At(clock_get()?.saturating_add(LOOK_NS))
+                }
+                _ => Deadline::Never,
+            };
+            match wake.wait(end) {
+                Ok(_) | Err(Error::TimedOut) => {}
+                Err(error) => return Err(error.into()),
+            }
         }
     }
 
@@ -343,8 +389,11 @@ fn host(
                 let mut called = false;
                 if let Some(byte) = effect.printed {
                     lines.push(byte, |line| {
-                        say(format_args!("linux: {line}\n"));
-                        started |= line == STARTED;
+                        held.push(line);
+                        if line == STARTED {
+                            started = true;
+                            say(format_args!("vm-host: Linux has started\n"));
+                        }
                         if let Some(network) = &mut outside.network {
                             called |= network.uplink.line(line);
                         }
@@ -377,7 +426,14 @@ fn host(
                     interrupt(&vm, &devices);
                 }
             }
-            Exit::CalledBack => outside.exchange(&vm, &mut devices, &mut ram)?,
+            // At least every `LOOK_NS`.
+            Exit::CalledBack => {
+                hwlog::refresh(clock_get()?);
+                if hwlog::is_on() {
+                    held.take(|line| hwlog::write(format_args!("linux: {line}")));
+                }
+                outside.exchange(&vm, &mut devices, &mut ram)?;
+            }
             exit => return Err(Failure::Guest(exit)),
         }
     }

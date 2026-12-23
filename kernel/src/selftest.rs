@@ -34,7 +34,6 @@ pub const TESTS: &[Test] = &[
     Test { id: "hhdm_readonly", run: test_hhdm_readonly },
     Test { id: "alias_detection", run: test_alias_detection },
     Test { id: "guard_pages", run: test_guard },
-    #[cfg(target_arch = "x86_64")]
     Test { id: "pci_mcfg", run: || crate::arch::pci::test_mcfg() && crate::arch::pci::test_scan() },
     Test { id: "timer", run: test_timer },
     #[cfg(target_arch = "x86_64")]
@@ -118,6 +117,8 @@ pub const TESTS: &[Test] = &[
     Test { id: "spawn_smp", run: test_spawn_smp },
     Test { id: "tlb_shootdown", run: test_tlb },
     Test { id: "page_table_isolation", run: crate::usertest::test_page_table_isolation },
+    // On aarch64 the hardware does what the shootdowns do, and nothing waits.
+    #[cfg(target_arch = "x86_64")]
     Test { id: "shootdown_stall", run: arch::smp::stall_check },
     Test { id: "pinned_fairness", run: test_pinned_fairness },
     Test { id: "wake_ipi", run: test_wake_ipi },
@@ -1947,6 +1948,9 @@ pub fn trigger(crash: Crash) {
                 loop {
                     PANIC_SMP_COUNTER.fetch_add(1, Ordering::SeqCst);
                     core::hint::spin_loop();
+                    // No interrupt reaches a core that masks them there, so the kernel's own loops ask.
+                    #[cfg(target_arch = "aarch64")]
+                    crate::arch::smp_poll();
                 }
             });
             let deadline = crate::time::ticks() + 2 * crate::time::HZ;

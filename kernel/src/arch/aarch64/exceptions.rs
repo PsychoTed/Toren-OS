@@ -11,7 +11,7 @@
 //! is saved there, also the program's own stack pointer, which the next thread
 //! would overwrite.
 
-use super::{gic, platform, serial, timer};
+use super::{gic, msi, platform, serial, smp, timer};
 use crate::panic::FaultReason;
 use crate::process::UserFault;
 use core::arch::{asm, global_asm};
@@ -29,6 +29,8 @@ pub struct Frame {
 const FRAME: usize = size_of::<Frame>();
 const _: () = assert!(FRAME == 288);
 
+/// The other cores get theirs when they start (`smp`).
+pub const FAULT_STACK_PAGES: u64 = 4;
 const FAULT_STACK: usize = 16 * 1024;
 #[repr(C, align(16))]
 struct FaultStack(core::cell::UnsafeCell<[u8; FAULT_STACK]>);
@@ -137,9 +139,8 @@ global_asm!(
     "isb",
     "mrs x1, par_el1",
     "tbz x1, #0, 1f",
-    "adrp x1, {stack}",
-    "add x1, x1, :lo12:{stack}",
-    "add x1, x1, #{stack_size}",
+    "mrs x1, tpidr_el1",
+    "ldr x1, [x1, #{stack}]",
     "mov sp, x1",
     "1: sub sp, sp, #{frame}",
     "stp x2, x3, [sp, #16]", "stp x4, x5, [sp, #32]", "stp x6, x7, [sp, #48]",
@@ -155,8 +156,7 @@ global_asm!(
     "bl {fault}",
     "brk #0",
     frame = const FRAME,
-    stack = sym STACK,
-    stack_size = const FAULT_STACK,
+    stack = const smp::PERCPU_FAULT_STACK,
     irq = sym irq,
     fault = sym fault,
     user_sync = sym user_sync,
@@ -168,6 +168,11 @@ unsafe extern "C" {
     static toren_vectors: u8;
 }
 
+/// The top of the first core's fault stack.
+pub fn fault_stack() -> u64 {
+    STACK.0.get() as u64 + FAULT_STACK as u64
+}
+
 pub fn init() {
     // SAFETY: the table above is aligned and stays mapped and executable.
     unsafe { asm!("msr vbar_el1, {}", "isb", in(reg) &raw const toren_vectors, options(nomem, nostack, preserves_flags)) };
@@ -176,7 +181,7 @@ pub fn init() {
 /// An interrupt, with interrupts masked. Threads are switched after the
 /// interrupt is ended, so that the next one can reach the new thread.
 extern "C" fn irq() {
-    use super::smp::{self, count_irq};
+    use smp::count_irq;
     let Some((raw, id)) = gic::acknowledge() else {
         count_irq(smp::IRQ_SPURIOUS);
         return;
@@ -190,10 +195,18 @@ extern "C" fn irq() {
         serial::irq();
         count_irq(smp::IRQ_SERIAL);
         crate::input::wake_pump();
+    } else if let Some(slot) = msi::slot(id) {
+        crate::arch::pci_irq::dispatch(slot);
+    } else if id == smp::SGI_RESCHED {
+        count_irq(smp::IRQ_RESCHED);
+    } else if id == smp::SGI_STOP {
+        smp::stop_this_cpu();
     }
     gic::end(raw);
     if is_timer {
         crate::sched::on_timer();
+    } else if id == smp::SGI_RESCHED {
+        crate::sched::on_resched();
     } else {
         crate::sched::on_device_interrupt();
     }

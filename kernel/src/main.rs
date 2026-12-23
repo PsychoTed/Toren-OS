@@ -11,7 +11,7 @@
 
 #![no_std]
 #![no_main]
-// aarch64 är bara en stomme än: mycket generell kod används inte där ännu.
+// Drivers and ACPI are x86-64 only so far, so much shared code is unused on aarch64.
 #![cfg_attr(target_arch = "aarch64", allow(dead_code))]
 
 extern crate alloc;
@@ -41,7 +41,6 @@ mod ring;
 mod sched;
 mod selftest;
 mod settings;
-#[cfg(any(feature = "selftest", target_arch = "x86_64"))]
 mod smbios;
 mod skipped;
 mod sync;
@@ -56,7 +55,6 @@ mod virtual_guest;
 mod time;
 #[cfg(target_arch = "x86_64")]
 mod upcall;
-#[cfg(target_arch = "x86_64")]
 mod usb_log;
 mod user_shell;
 #[cfg(feature = "selftest")]
@@ -106,16 +104,11 @@ extern "C" fn kmain2() -> ! {
     let cmdline = limine::CMDLINE.response().map_or("", |response| response.cmdline());
     let has = |flag| cmdline.split_whitespace().any(|option| option == flag);
     let trace = has("boottrace");
-    if has("hwlog") {
-        syslog::start_hardware();
-    }
+    syslog::start_hardware(has("hwlog"));
     let single_cpu = has("nosmp");
     let skip_ps2 = has("nops2");
-    #[cfg(target_arch = "x86_64")]
     let skip_pci = has("pci=off");
-    #[cfg(target_arch = "x86_64")]
     let usb_probe = has("usb-keyboard-probe");
-    #[cfg(target_arch = "x86_64")]
     let usb_input = !usb_probe && !skip_pci && !has("nousb");
     // Every flag is read here: the command line lies in bootloader memory,
     // which is reclaimed below and then reused (DOS-169).
@@ -173,29 +166,25 @@ extern "C" fn kmain2() -> ! {
     let _ = acpi_reclaimed;
     mark("ACPI memory reclaim done");
     apply_boot_conf();
-    #[cfg(target_arch = "x86_64")]
     if skip_pci {
         crate::println!("Boot: PCI skipped (pci=off)");
     } else {
         mark("PCI begin");
-        arch::pci::init(acpi.mcfg, trace);
+        arch::pci::init(trace);
         mark("PCI done");
     }
     boot_stage(BootStage::Ready);
     console::finish_boot_diagnostics();
     boot_events(cpus, single_cpu);
     banner();
-    #[cfg(target_arch = "x86_64")]
     if usb_probe {
         arch::pci::boot_keyboard_probe();
     }
     // Test cases claim the controllers themselves.
-    #[cfg(target_arch = "x86_64")]
     if usb_input && !test::active() {
         arch::pci::start_usb_input();
     }
     if test::active() {
-        #[cfg(target_arch = "x86_64")]
         test::set_usb_allowed(usb_input);
         test::run()
     }
@@ -215,10 +204,7 @@ extern "C" fn kmain2() -> ! {
     }
     // Firmware AML runs only in its own process; it reports, answers the I2C touchpad
     // drivers started with it, and exits (ADR-0035, issue #334).
-    #[cfg(target_arch = "x86_64")]
     programs::start_acpi_server(usb_input);
-    #[cfg(not(target_arch = "x86_64"))]
-    programs::start_acpi_server(false);
     if gui_desktop {
         start_session("gui-control-server", &[], true);
     } else if gui_demo {
@@ -335,7 +321,7 @@ fn boot_events(cpus: usize, single_cpu: bool) {
             .emit();
     }
     // Varning om inte alla kärnor startade (fler än 16, eller ingen stack).
-    let expected = crate::acpi::info().cpus as u64;
+    let expected = arch::smp::present_count() as u64;
     let severity = if !single_cpu && (cpus as u64) < expected { Severity::Warning } else { Severity::Info };
     Event::new(EventId::SmpStarted, severity).with(Key::Cpus, cpus as u64).with(Key::Expected, expected).emit();
     Event::new(EventId::BootComplete, Severity::Info)

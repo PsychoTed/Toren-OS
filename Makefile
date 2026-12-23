@@ -54,10 +54,12 @@ AAVMF      ?= /usr/share/qemu-efi-aarch64/QEMU_EFI.fd
 # address (docs/ABI.md "Process startup").
 USER_PROGRAMS := elftest
 USER_WORKSPACE_PROGRAMS := ipc-demo-server ipc-demo-client gui-control-server gui-control-client gui-control-client-alt xhci-driver virtio-blk-driver ahci-driver nvme-driver part-server tfs-server tfs-client terminal fsread rhai-runner settings-server theme-reader theme-importer shell unlock hello ticker crash acpi-server i2c-hid-driver linux-runtime net-service
-# Only a kernel with virtual machines can run it (docs/DRIVER_VM.md).
-ifneq ($(filter hypervisor,$(KERNEL_FEATURES)),)
+# The driver VM (docs/DRIVER_VM.md): its program, and the Linux that it runs, which is published apart from Toren and
+# fetched into this directory. `make DRIVER_VM=` leaves both out. Test images have it only where a case needs it.
+DRIVER_VM ?= vendor/driver-vm
+DRIVER_VM_GUEST := driver-vm-linux driver-vm-ramdisk
 USER_WORKSPACE_PROGRAMS += vm-host
-endif
+iso-selftest iso-hwtest: DRIVER_VM :=
 # The commit shown by the boot banner, `ver` and `hwinfo` (hardware reports).
 export TOREN_COMMIT ?= $(shell git rev-parse --short=12 HEAD 2>/dev/null)
 # Apps on the toolkit (ADR-0033): the apps/ workspace (apps/target). Every folder with an
@@ -80,7 +82,7 @@ $(warning No wallpaper in $(WALLPAPER_THEME): the desktop gets its solid backgro
 endif
 endif
 endif
-# Keep only module entries for wallpaper assets that are actually packaged.
+# Keep only module entries for wallpaper assets and the driver VM if they are actually packaged.
 # An installed disk takes language and keyboard layout from toren/boot.conf (ADR-0028), which
 # the installer writes: the default entries leave them off the boot line, which would win.
 boot_conf_config = sed -e 's/^\(    cmdline:.*\)lang=en keymap=us */\1/' -e '/^    cmdline: *$$/d' \
@@ -88,7 +90,7 @@ boot_conf_config = sed -e 's/^\(    cmdline:.*\)lang=en keymap=us */\1/' -e '/^ 
 # Expand the `# apps` line of every boot entry into one module per app manifest.
 apps_config = awk -v apps="$(APP_PROGRAMS) $(APP_SERVICES)" '/^    \# apps: /{ n = split(apps, a, " "); \
 	for (i = 1; i <= n; i++) print "    module_path: boot():/boot/user/" a[i]; next } 1'
-wallpaper_config = sed $(if $(WALLPAPER_PNG),,-e '/module_path:.*\/wallpaper\.png$$/d' -e '/module_path:.*\/image-decoder$$/d') $(if $(WALLPAPER_OVERLAY),,-e '/module_path:.*\/overlay\.png$$/d') -e ''
+wallpaper_config = sed $(if $(WALLPAPER_PNG),,-e '/module_path:.*\/wallpaper\.png$$/d' -e '/module_path:.*\/image-decoder$$/d') $(if $(WALLPAPER_OVERLAY),,-e '/module_path:.*\/overlay\.png$$/d') $(if $(DRIVER_VM),,-e '/module_path:.*\/vm-host$$/d' -e '/module_path:.*\/driver-vm-[a-z]*$$/d') -e ''
 USER_RUSTFLAGS := -C relocation-model=pic
 # The installer (user/installer) carries the ESP image, so it is built after it, on its own.
 INSTALLER := installer
@@ -96,7 +98,7 @@ ESP_IMAGE := build/esp.img
 ESP_SPARSE := build/esp.sparse
 QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
-.PHONY: all user installer esp-image kernel kernel-selftest iso iso-selftest iso-hwtest img-hwtest run run-selftest run-uefi run-serial check-arm user-arm test-arm run-arm kernel-lint app-docs test test-build-checks metrics metrics-add \
+.PHONY: all driver-vm-guest user installer esp-image kernel kernel-selftest iso iso-selftest iso-hwtest img-hwtest run run-selftest run-uefi run-serial check-arm user-arm test-arm run-arm kernel-lint app-docs test test-build-checks metrics metrics-add \
         changelog-check changelog-preview changelog-release test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions test-virtual-machine \
         test-virtual-guest-emulated test-driver-vm test-driver-vm-emulated test-driver-vm-wifi clean
 
@@ -112,7 +114,7 @@ user:
 
 # The ESP of an installed disk: Limine, limine.conf without the install entry, the kernel and
 # the user programs (not the installer). 256 MiB FAT32, laid out on the build host.
-esp-image: kernel user $(LIMINE_DIR)
+esp-image: kernel user driver-vm-guest $(LIMINE_DIR)
 	mkdir -p build
 	rm -f $(ESP_IMAGE)
 	mformat -C -i $(ESP_IMAGE) -T 524288 -h 64 -s 32 -F -v TOREN-ESP ::
@@ -128,8 +130,15 @@ esp-image: kernel user $(LIMINE_DIR)
 	for p in $(APP_PROGRAMS) $(APP_SERVICES); do mcopy -i $(ESP_IMAGE) apps/target/$(USER_TARGET)/release/$$p ::/boot/user/$$p || exit 1; done
 	$(if $(WALLPAPER_PNG),mcopy -i $(ESP_IMAGE) "assets/wallpaper/$(WALLPAPER_PNG)" ::/boot/user/wallpaper.png)
 	$(if $(WALLPAPER_OVERLAY),mcopy -i $(ESP_IMAGE) "assets/logo/$(WALLPAPER_OVERLAY)" ::/boot/user/overlay.png)
+	$(if $(DRIVER_VM),mmd -i $(ESP_IMAGE) ::/licenses)
+	$(if $(DRIVER_VM),mcopy -i $(ESP_IMAGE) $(addprefix $(DRIVER_VM)/,$(DRIVER_VM_GUEST)) ::/boot/user/)
+	$(if $(DRIVER_VM),mcopy -i $(ESP_IMAGE) $(DRIVER_VM)/driver-vm-licenses.txt ::/licenses/driver-vm.txt)
 	fsck.fat -n $(ESP_IMAGE)
 	python3 -I tools/esp_sparse.py $(ESP_IMAGE) $(ESP_SPARSE)
+
+# Fetched once and checked every time.
+driver-vm-guest:
+	$(if $(DRIVER_VM),tools/driver-vm/fetch-guest.sh $(DRIVER_VM))
 
 installer: esp-image
 	TOREN_ESP_IMAGE=$(abspath $(ESP_SPARSE)) RUSTFLAGS="$(USER_RUSTFLAGS)" cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET) -p $(INSTALLER)
@@ -154,6 +163,9 @@ define make_iso
 	for p in $(APP_PROGRAMS) $(APP_SERVICES); do cp apps/target/$(USER_TARGET)/release/$$p $(2)/boot/user/ || exit 1; done
 	$(if $(WALLPAPER_PNG),cp "assets/wallpaper/$(WALLPAPER_PNG)" $(2)/boot/user/wallpaper.png)
 	$(if $(WALLPAPER_OVERLAY),cp "assets/logo/$(WALLPAPER_OVERLAY)" $(2)/boot/user/overlay.png)
+	$(if $(DRIVER_VM),mkdir -p $(2)/licenses)
+	$(if $(DRIVER_VM),cp $(addprefix $(DRIVER_VM)/,$(DRIVER_VM_GUEST)) $(2)/boot/user/)
+	$(if $(DRIVER_VM),cp $(DRIVER_VM)/driver-vm-licenses.txt $(2)/licenses/driver-vm.txt)
 	cp $(LIMINE_DIR)/limine-bios.sys $(LIMINE_DIR)/limine-bios-cd.bin \
 	   $(LIMINE_DIR)/limine-uefi-cd.bin $(2)/boot/limine/
 	cp $(LIMINE_DIR)/BOOTX64.EFI $(LIMINE_DIR)/BOOTAA64.EFI $(2)/EFI/BOOT/
@@ -165,7 +177,7 @@ define make_iso
 	@echo "Done: $(3)"
 endef
 
-iso: kernel user installer $(LIMINE_DIR)
+iso: kernel user installer driver-vm-guest $(LIMINE_DIR)
 	$(call make_iso,$(KERNEL),$(ISO_ROOT),$(ISO))
 
 iso-selftest: kernel-selftest user installer $(LIMINE_DIR)
@@ -218,11 +230,10 @@ test-virtual-machine: GUEST_CASE := virtual_machine
 test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions test-virtual-machine:
 	@test -r /dev/kvm && test -w /dev/kvm || { echo "The guest test requires access to /dev/kvm." >&2; exit 2; }
 	@command -v qemu-system-x86_64 >/dev/null || { echo "The guest test requires qemu-system-x86_64." >&2; exit 2; }
-	$(MAKE) iso ARCH=x86_64 KERNEL_FEATURES='hypervisor selftest' KERNEL_TARGET_DIR=target/hypervisor-selftest \
-	    ISO_ROOT=build/iso_root_hypervisor_selftest ISO=build/toren-x86_64-hypervisor-selftest.iso
+	$(MAKE) iso-selftest ARCH=x86_64
 	TEST_VIRTUAL_GUEST=1 TEST_GUEST_CASE=$(or $(GUEST_CASE),virtual_guest) bash tests/run.sh
 
-# Linux in the driver VM (user/vm-host), with a guest built by tools/driver-vm:
+# Linux in the driver VM (user/vm-host), with a guest built by tools/driver-vm (`make test` does it with the published one):
 #   make test-driver-vm DRIVER_VM_LINUX=.../bzImage DRIVER_VM_RAMDISK=.../initramfs.gz
 # `-wifi` needs a guest with an imitated access point (tools/driver-vm/README.md).
 test-driver-vm test-driver-vm-emulated: GUEST_CASE := driver_vm
@@ -230,15 +241,13 @@ test-driver-vm-wifi: GUEST_CASE := driver_vm_wifi
 test-driver-vm-emulated test-driver-vm-wifi: GUEST_ACCEL := tcg
 test-driver-vm test-driver-vm-emulated test-driver-vm-wifi:
 	@test -f "$(DRIVER_VM_LINUX)" && test -f "$(DRIVER_VM_RAMDISK)" || { echo "Set DRIVER_VM_LINUX and DRIVER_VM_RAMDISK (tools/driver-vm/README.md)." >&2; exit 2; }
-	$(MAKE) iso ARCH=x86_64 KERNEL_FEATURES=hypervisor KERNEL_TARGET_DIR=target/hypervisor \
-	    ISO_ROOT=build/iso_root_hypervisor ISO=build/toren-x86_64-hypervisor.iso
+	$(MAKE) iso ARCH=x86_64 DRIVER_VM=
 	DRIVER_VM_LINUX="$(DRIVER_VM_LINUX)" DRIVER_VM_RAMDISK="$(DRIVER_VM_RAMDISK)" \
 	    TEST_VIRTUAL_GUEST=1 TEST_GUEST_CASE=$(GUEST_CASE) TEST_GUEST_ACCEL=$(GUEST_ACCEL) bash tests/run.sh
 
 # The same tests with AMD virtualization emulated by QEMU: any machine and CI can run them.
 test-virtual-guest-emulated:
-	$(MAKE) iso ARCH=x86_64 KERNEL_FEATURES='hypervisor selftest' KERNEL_TARGET_DIR=target/hypervisor-selftest \
-	    ISO_ROOT=build/iso_root_hypervisor_selftest ISO=build/toren-x86_64-hypervisor-selftest.iso
+	$(MAKE) iso-selftest ARCH=x86_64
 	TEST_VIRTUAL_GUEST=1 TEST_GUEST_ACCEL=tcg bash tests/run.sh
 
 run: iso
@@ -282,14 +291,15 @@ user-arm:
 test-arm: check-arm user-arm $(LIMINE_DIR)
 	AAVMF=$(AAVMF) LIMINE_DIR=$(LIMINE_DIR) USER_DIR=$(USER_DIR_ARM) tests/aarch64.sh
 
-# Boots to the shell; type in the terminal (there is no keyboard driver yet). The desktop, to
-# look at: make run-arm CMDLINE_ARM="lang=en keymap=us gui-desktop"
+# Boots to the shell with a USB keyboard and mouse. The desktop:
+# make run-arm CMDLINE_ARM="lang=en keymap=us gui-desktop"
 IMG_ARM := build/toren-aarch64.img
 CMDLINE_ARM ?= lang=en keymap=us
 run-arm: check-arm user-arm $(LIMINE_DIR)
 	LIMINE_DIR=$(LIMINE_DIR) tools/arm-image.sh $(IMG_ARM) kernel/target/$(TARGET_ARM)/release/kernel "$(CMDLINE_ARM)" $(USER_DIR_ARM)/*
-	qemu-system-aarch64 -M virt,gic-version=2,acpi=off -cpu cortex-a76 -m 1G -bios $(AAVMF) \
-	    -drive file=$(IMG_ARM),format=raw,if=virtio -device ramfb -no-reboot -serial stdio
+	qemu-system-aarch64 -M virt,gic-version=2,acpi=off -cpu cortex-a76 -smp 4 -m 1G -bios $(AAVMF) \
+	    -drive file=$(IMG_ARM),format=raw,if=virtio -device ramfb -no-reboot -serial stdio \
+	    -device qemu-xhci -device usb-kbd -device usb-mouse
 
 # Clippy on the kernel. Its warnings are only shown; what fails is a lint a
 # module denies itself: `arithmetic_side_effects` in the modules where system

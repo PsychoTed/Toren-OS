@@ -149,7 +149,7 @@ fn start_module(name: &str, terminal: &crate::mm::tryarc::TryArc<Terminal>, scri
     }
     if !crate::fs::install_boot() && let Some(net) = crate::net::client_grant() {
         grants.push(net);
-        #[cfg(feature = "hypervisor")]
+        #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
         grants.extend(crate::virtual_guest::host::wifi_grant());
     }
     // Without a served disk there is nothing foreign to read: no `foreign` command.
@@ -483,12 +483,12 @@ pub fn test_case() -> bool {
         ("log system all", "every line kept"),
         ("log system 5 --json", "\"lines\":[{\"number\":"),
         ("log system 0", "Usage: log"),
-        ("log hw", "The hardware log is off and empty."),
-        ("log hw on", "Hardware log on."),
-        ("log hw", "hardware log on"),
+        // On from the start, and its first lines are still there.
+        ("log hw all", "hardware log on"),
         ("log hw --json", "\"on\":true"),
         ("log hw off --json", "{\"ok\":true,\"on\":false}"),
         ("log hw", "hardware log off"),
+        ("log hw on", "Hardware log on."),
         ("log hw on off", "Usage: log"),
         ("security", "NX (data cannot be executed)"),
         ("security --json", "\"nx\":true"),
@@ -515,7 +515,7 @@ pub fn test_case() -> bool {
         ("pair only-two elftest", "Usage: pair"),
         ("display", "Usage: display"),
         ("session nosuch", "Unknown program: nosuch"),
-        ("driver revoke 0000:00:1f.7", on("No active PCI assignment", "(NotSupported)")),
+        ("driver revoke 0000:00:1f.7", "No active PCI assignment"),
         ("driver 0000:00:20.0 elftest", "Invalid PCI address"),
         ("keymap us", "US English (us)"),
         ("keymap xx", "Unknown keyboard layout: xx"),

@@ -1,4 +1,5 @@
-//! PCI enumeration through ACPI MCFG and PCIe ECAM.
+//! PCI enumeration through PCIe ECAM, which ACPI MCFG or a device tree describes, and the
+//! assignment of functions to user-space drivers.
 
 use crate::cap::{Object, Table, rights};
 use crate::mm::{self, MapFlags, PAGE_SIZE, tryarc::TryArc};
@@ -50,6 +51,13 @@ impl Mcfg {
         }; MAX_REGIONS],
         count: 0,
     };
+
+    #[cfg(target_arch = "aarch64")]
+    pub fn one(region: Region) -> Self {
+        let mut mcfg = Self { count: 1, ..Self::EMPTY };
+        mcfg.regions[0] = region;
+        mcfg
+    }
 }
 
 impl Region {
@@ -733,9 +741,9 @@ const MSIX_FUNCTION_MASK: u16 = 1 << 14;
 const MSIX_ENTRY_SIZE: u64 = 16;
 const MSIX_VECTOR_MASKED: u32 = 1;
 
-fn msi_address(apic: u32) -> Option<u32> {
-    // xAPIC physical destination 255 is reserved for broadcast.
-    (apic < 255).then(|| 0xfee0_0000 | (apic << 12))
+/// The two halves of a message address, as the capability holds them.
+fn halves(address: u64) -> (u32, u32) {
+    (address as u32, (address >> 32) as u32)
 }
 
 fn disable_intx(mut access: impl FnMut(Option<u16>) -> u16) -> bool {
@@ -941,7 +949,6 @@ fn platform_mmio(base: u64, end: u64) -> bool {
 }
 
 fn platform_mmio_denial(base: u64, end: u64) -> Option<&'static str> {
-    let acpi = crate::acpi::info();
     if base < 0x10_0000 || base % PAGE_SIZE != 0 || end % PAGE_SIZE != 0
         || mm::hhdm_offset().checked_add(end)
             .is_none_or(|address| address > mm::slot_base(mm::SLOT_HEAP))
@@ -949,12 +956,7 @@ fn platform_mmio_denial(base: u64, end: u64) -> Option<&'static str> {
         Some("outside the platform MMIO window")
     } else if ecam_overlaps(base, end) {
         Some("overlaps PCI ECAM")
-    } else if (base < 0xfef0_0000 && 0xfec0_0000 < end)
-        || [acpi.ioapic_addr, acpi.hpet.unwrap_or(0)].into_iter().any(|addr| {
-            let page = addr & !(PAGE_SIZE - 1);
-            page < end && base < page.saturating_add(PAGE_SIZE)
-        })
-    {
+    } else if super::platform_registers(base, end) {
         Some("overlaps a platform interrupt controller or timer")
     } else if crate::limine::memmap().iter().any(|entry| {
         entry.kind != crate::limine::MEMMAP_RESERVED
@@ -1688,10 +1690,11 @@ fn reset_virtio(device: Option<&Device>, function: &Function, access: AliasAcces
     })
 }
 
-pub fn init(mcfg: Mcfg, trace: bool) {
+pub fn init(trace: bool) {
+    let mcfg = super::pci_host();
     if mcfg.count == 0 {
         // No table, or one `parse_mcfg` refuses: no disk, USB or network controller at all.
-        let why = if crate::acpi::info().has_table(b"MCFG") { "MCFG table not usable" } else { "no MCFG table" };
+        let why = super::no_pci_host();
         crate::skipped::note("PCI (every device)", 1, 0, why);
         return;
     }
@@ -1745,7 +1748,7 @@ pub fn init(mcfg: Mcfg, trace: bool) {
 /// Keep the entire firmware-advertised ECAM aperture out of writable
 /// physical mappings, including buses the scanner did not visit.
 pub(crate) fn ecam_overlaps(start: u64, end: u64) -> bool {
-    let mcfg = crate::acpi::info().mcfg;
+    let mcfg = super::pci_host();
     mcfg.regions[..mcfg.count].iter().any(|region| {
         let (base, limit) = region.extent();
         start < limit && base < end
@@ -1962,19 +1965,21 @@ impl Device {
             {
                 return Err(CapError::Denied);
             }
-            let address = msi_address(super::apic::lapic_id()).ok_or(CapError::Denied)?;
-            let result = super::pci_irq::bind(self.config, pid, super::pci_irq::Control::Msi(cap + 2), notification, bits, |vector| {
+            let result = super::pci_irq::bind(self.config, pid, super::pci_irq::Control::Msi(cap + 2), notification, bits, |(address, message)| {
+                let (address, high) = halves(address);
+                if high != 0 && !wide {
+                    return false;
+                }
                 if !disable_intx(probe_command) {
                     unverified = true;
                     return false;
                 }
                 probe_config_dword(cap + 4, address);
                 if wide {
-                    probe_config_dword(cap + 8, 0);
+                    probe_config_dword(cap + 8, high);
                 }
-                let message = u16::from(vector);
                 if probe_config_halfword(data, Some(message)) != message
-                    || read(cap + 4) != address || (wide && read(cap + 8) != 0)
+                    || read(cap + 4) != address || (wide && read(cap + 8) != high)
                 {
                     unverified = true;
                     return false;
@@ -2010,6 +2015,7 @@ impl Device {
     /// `irq_line` (syscall 45): bind (`Some`) a firmware-described interrupt line of a
     /// device behind this controller, or ack (`None`, `ack` true) or unbind it. Only
     /// classes whose devices interrupt through such lines (Intel LPSS I2C) may bind.
+    #[cfg(target_arch = "x86_64")]
     pub(crate) fn irq_line(
         &self, pid: u64, bind: Option<(u32, u64, TryArc<crate::ipc::Notification>, u64)>, ack: bool,
     ) -> Result<(), crate::cap::CapError> {
@@ -2061,7 +2067,6 @@ impl Device {
                 return Err(CapError::Denied);
             };
             let (table, entries) = self.msix_table(&functions, &function).ok_or(CapError::Denied)?;
-            let address = msi_address(super::apic::lapic_id()).ok_or(CapError::Denied)?;
             let control = probe_config_halfword(cap + 2, None);
             if control == u16::MAX || control & MSIX_CONTROL_ENABLE != 0 {
                 return Err(CapError::Denied);
@@ -2071,15 +2076,15 @@ impl Device {
                 functions[self.index].quarantine = Some(Quarantine::Retirement);
                 return Err(CapError::Denied);
             }
-            let vector = reserve(self.config, pid, Control::MsiX { control: cap + 2, entry: table },
+            let message = reserve(self.config, pid, Control::MsiX { control: cap + 2, entry: table },
                 notification, bits)?;
-            Ok((cap + 2, table, entries, address, vector))
+            Ok((cap + 2, table, entries, message))
         }).map_err(|error| match error {
             ClaimError::Busy => CapError::Busy,
             ClaimError::ProbeMapping => CapError::NoMemory,
             _ => CapError::Denied,
         }).and_then(|result| result);
-        let (control, table, entries, address, vector) = match reserved {
+        let (control, table, entries, (address, data)) = match reserved {
             Ok(reserved) => reserved,
             Err(error) => {
                 if unverified {
@@ -2093,6 +2098,7 @@ impl Device {
         };
         // Program entry 0 while it and the function are masked, then
         // mask every other entry. Writes are checked by reading back.
+        let (address, high) = halves(address);
         let programmed = msix_entries(table, 0..entries, AliasAccess::Immediate, |index, entry| {
             if index != 0 {
                 entry.write(3, entry.read(3) | MSIX_VECTOR_MASKED);
@@ -2100,9 +2106,9 @@ impl Device {
             }
             entry.write(3, entry.read(3) | MSIX_VECTOR_MASKED);
             entry.write(0, address);
-            entry.write(1, 0);
-            entry.write(2, u32::from(vector));
-            if entry.read(0) != address || entry.read(1) != 0 || entry.read(2) != u32::from(vector) {
+            entry.write(1, high);
+            entry.write(2, u32::from(data));
+            if entry.read(0) != address || entry.read(1) != high || entry.read(2) != u32::from(data) {
                 return false;
             }
             entry.write(3, entry.read(3) & !MSIX_VECTOR_MASKED);
@@ -2632,6 +2638,33 @@ pub fn assign(
     result
 }
 
+/// UEFI on Arm (EDK2) gives every function its BARs, but turns off those it does not use
+/// itself. Turn the function on, if each of its memory BARs is where one may be.
+#[cfg(target_arch = "aarch64")]
+fn memory_decode_on(function: &Function) -> Result<(), ClaimError> {
+    if read_ecam(function.config, 4) as u16 & COMMAND_MEMORY != 0 {
+        return Ok(());
+    }
+    let functions = FUNCTIONS.lock().clone();
+    let sound = function.bars.iter().flatten().all(|&bar| {
+        register_span(bar).is_some_and(|span| platform_mmio(span.start, span.end)) && bridge_path_contains(&functions, function, bar)
+    });
+    let on = sound
+        && with_pci_alias(function.config, AliasAccess::Immediate, || {
+            let command = probe_command(None);
+            command != u16::MAX && probe_command(Some(command | COMMAND_MEMORY)) & COMMAND_MEMORY != 0
+        })?;
+    if !on {
+        crate::println!(
+            "PCI: {:04x}:{:02x}:{:02x}.{} is off, and {}",
+            function.segment, function.bus, function.device, function.function,
+            if sound { "does not turn on" } else { "a BAR is not at a usable address" }
+        );
+        return Err(ClaimError::Handoff);
+    }
+    Ok(())
+}
+
 fn assign_root(
     address: (u16, u8, u8, u8),
 ) -> Result<(TryArc<Device>, &'static Table, u32), ClaimError> {
@@ -2641,6 +2674,10 @@ fn assign_root(
         let _probe = PROBE_SLOT.try_lock().ok_or(ClaimError::Busy)?;
         FUNCTIONS.lock()[device.index]
     };
+    #[cfg(target_arch = "aarch64")]
+    if driver_class(&function).is_some() {
+        memory_decode_on(&function)?;
+    }
     if function.class == XHCI_CLASS {
         let prepared = function.bars[0].filter(|&bar| device.bar_matches(0, bar))
             .ok_or(ClaimError::Handoff)
@@ -2821,6 +2858,7 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
     // Cut userspace register access first. Keep the supervisor root live
     // while stopping the controller, so the assignment cannot be reused.
     let irq_control = super::pci_irq::unbind(function.config);
+    #[cfg(target_arch = "x86_64")]
     super::irq_line::unbind(function.config);
     let _ = table.revoke(root);
     if let Some(class) = driver_class(&function) {
@@ -3214,7 +3252,7 @@ fn test_drain_worker(function: Function, module: &'static crate::limine::Module)
         let Ok(driver) = crate::programs::start_pci_module(module, address, "pci-fault") else {
             return false;
         };
-        let faulted = driver.wait(5_000) == Some(ExitStatus::Faulted(6));
+        let faulted = driver.wait(5_000) == Some(ExitStatus::Faulted(super::UNDEFINED_INSTRUCTION as u8));
         let irq_off = DRAIN_FIXTURE_IRQ_OFF.load(Ordering::Acquire);
         let busy = matches!(claim(address), Err(ClaimError::Busy));
         let return_pending = usb_port_returns_pending();
@@ -3238,7 +3276,7 @@ fn test_drain_worker(function: Function, module: &'static crate::limine::Module)
         let released = state.is_some_and(|f| f.quarantine.is_none() && f.root.is_none());
         // `hwinfo` must say how the driver died, with where (DOS-186).
         let noted = state.is_some_and(|f| matches!(f.note,
-            Some(DriverNote::Faulted { vector: 6, rip, address: None }) if rip != 0));
+            Some(DriverNote::Faulted { vector, rip, address: None }) if u64::from(vector) == super::UNDEFINED_INSTRUCTION && rip != 0));
         crate::println!("TEST: pci_drain_fault faulted={} irq_off={} busy={} released={} return_pending={} returned={} noted={}",
             faulted, irq_off, busy, released, return_pending, returned, noted);
         if !(faulted && irq_off && busy && released && return_pending && returned && noted) {
@@ -3285,13 +3323,13 @@ fn test_driver_irq(function: Function, module: &'static crate::limine::Module, s
     let Ok(driver) = crate::programs::start_pci_module(module, bdf, args) else { return false };
     let deadline = crate::sched::deadline_after_ms(3_000);
     let delivered = loop {
-        if let Some((vector, apic)) = super::pci_irq::test_route(function.config) {
-            // Exercise the real IDT stub and notification independently of
+        if let Some((slot, target)) = super::pci_irq::test_route(function.config) {
+            // Exercise the real interrupt entry and notification independently of
             // the controller's transfer ring, which is not yet implemented.
             if storm {
-                super::pci_irq::test_dispatch_storm(vector);
+                super::pci_irq::test_dispatch_storm(slot);
             } else {
-                crate::sync::without_interrupts(|| super::apic::send_ipi(apic, vector));
+                super::msi::test_send(slot, target);
             }
             break true;
         }
@@ -3576,7 +3614,7 @@ pub fn snapshot(visit: &mut dyn FnMut(&FunctionInfo)) -> (usize, bool) {
     (functions.len(), SCAN_COMPLETE.load(core::sync::atomic::Ordering::Acquire))
 }
 
-#[cfg(feature = "selftest")]
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 pub fn test_irq_line() -> bool {
     super::irq_line::test_lines()
 }
@@ -4079,11 +4117,8 @@ fn test_msi_preconditions() -> bool {
             assert!(write.is_none());
             u16::MAX
         })
-        && msi_address(0) == Some(0xfee0_0000)
-        && msi_address(254) == Some(0xfeef_e000)
-        && msi_address(255).is_none()
-        && msi_address(256).is_none()
-        && msi_address(u32::MAX).is_none()
+        && halves(0xff_ffff_f040) == (0xffff_f040, 0xff)
+        && super::msi::test()
 }
 
 #[cfg(feature = "selftest")]
@@ -4289,7 +4324,7 @@ pub fn test_scan() -> bool {
 fn test_mmio_ecam_guard() -> bool {
     use crate::cap::CapError;
 
-    let mcfg = crate::acpi::info().mcfg;
+    let mcfg = super::pci_host();
     let Some(region) = mcfg.regions[..mcfg.count].first() else { return false };
     let (base, end) = region.extent();
     let Some(before) = base.checked_sub(PAGE_SIZE) else { return false };

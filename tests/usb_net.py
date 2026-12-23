@@ -60,7 +60,7 @@ def main():
 
         def online(start):
             if guest:
-                wait_for(rb"\nlinux: driver-vm: carrier 1", start, 180)
+                wait_for(rb"linux: driver-vm: carrier 1", start, 180)
             wait_for(re.escape(ONLINE), start, 60)
 
         try:

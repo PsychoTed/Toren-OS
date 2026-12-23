@@ -13,6 +13,9 @@ global_asm!(
     ".global toren_switch",
     // x0 = &mut old sp, x1 = new sp
     "toren_switch:",
+    // A `dsb` only waits for the TLB and cache maintenance of its own core: done here, so that
+    // a thread can be moved between the two.
+    "dsb ish",
     "sub sp, sp, #{frame}",
     "stp x19, x20, [sp]", "stp x21, x22, [sp, #16]", "stp x23, x24, [sp, #32]",
     "stp x25, x26, [sp, #48]", "stp x27, x28, [sp, #64]", "stp x29, x30, [sp, #80]",

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The system log's lines in a fixed buffer: the newest push the oldest out. Pure logic, also
-//! compiled for the build host (tools/kernel-host-tests).
+//! A log's lines in a fixed buffer. The first ones, from the start of the machine, stay for good;
+//! after them the newest push the oldest out. Pure logic, also compiled for the build host
+//! (tools/kernel-host-tests).
 
 /// The longest text of one record in bytes; a longer line becomes several records.
 pub const MAX_TEXT: usize = 200;
@@ -10,6 +11,8 @@ pub const MAX_SOURCE: usize = 24;
 const HEADER: usize = 14;
 /// The smallest buffer that holds any record.
 pub const MIN_BUFFER: usize = HEADER + MAX_SOURCE + MAX_TEXT;
+/// The first lines get at most one part in this many of the buffer.
+const FIRST_PART: usize = 4;
 
 /// What a program's line shows instead of the value of `serial="..."`.
 const SERIAL: &[u8] = b"serial=\"";
@@ -17,6 +20,11 @@ const HIDDEN: &str = "(hidden)";
 
 /// Where the records are in a buffer that the caller keeps and always passes in the same.
 pub struct Ring {
+    /// How many bytes at the front of the buffer, and how many records, that stay for good. Both are
+    /// 0 until `full`, when no more fit there. What follows is about the rest of the buffer.
+    head: usize,
+    head_lines: u64,
+    full: bool,
     /// The oldest record, and how many bytes all records take.
     start: usize,
     used: usize,
@@ -66,12 +74,12 @@ pub struct Origin<'a> {
 
 impl Ring {
     pub const fn new() -> Ring {
-        Ring { start: 0, used: 0, first: 0, next: 0, open: None }
+        Ring { head: 0, head_lines: 0, full: false, start: 0, used: 0, first: 0, next: 0, open: None }
     }
 
-    /// The number of the oldest line kept, and of the next one to come.
-    pub fn bounds(&self) -> (u64, u64) {
-        (self.first + 1, self.next + 1)
+    /// The number of the next line to come.
+    pub fn next(&self) -> u64 {
+        self.next + 1
     }
 
     /// Add `text`, which can hold several lines or a part of one: a part goes on the same line as
@@ -120,10 +128,15 @@ impl Ring {
         self.append(buf, from, &piece[..len]);
     }
 
-    /// Every line from number `seq` on, oldest first.
+    /// Every line from number `seq` on, oldest first. The numbers have a gap where lines are gone.
     pub fn read(&self, buf: &[u8], seq: u64, f: &mut dyn FnMut(&Line)) {
-        let mut at = self.start;
-        for n in self.first..self.next {
+        let (head, rest) = buf.split_at(self.head);
+        Self::read_part(head, 0, 0..self.head_lines, seq, f);
+        Self::read_part(rest, self.start, self.first..self.next, seq, f);
+    }
+
+    fn read_part(buf: &[u8], mut at: usize, lines: core::ops::Range<u64>, seq: u64, f: &mut dyn FnMut(&Line)) {
+        for n in lines {
             let line = get(buf, at, n + 1);
             at = (at + HEADER + line.source.1 + line.text.1) % buf.len();
             if line.seq >= seq {
@@ -136,6 +149,22 @@ impl Ring {
         if text.is_empty() || buf.len() < MIN_BUFFER {
             return;
         }
+        let mut end = from.source.len().min(MAX_SOURCE);
+        while !from.source.is_char_boundary(end) {
+            end -= 1;
+        }
+        let source = &from.source.as_bytes()[..end];
+        let size = HEADER + source.len() + text.len();
+        let room = if buf.len() < 2 * MIN_BUFFER { 0 } else { buf.len() / FIRST_PART };
+        if !self.full && self.used + size > room {
+            // What is there stays, but for a line that has not ended: it begins the rest.
+            let rest = self.open.map_or(self.used, |open| open.at);
+            self.first = self.next - u64::from(self.open.is_some());
+            (self.head, self.head_lines, self.full) = (rest, self.first, true);
+            self.used -= rest;
+            self.open = self.open.map(|open| Open { at: 0, ..open });
+        }
+        let buf = &mut buf[self.head..];
         if let Some(open) = self.open
             && open.pid == from.pid
             && open.len + text.len() <= MAX_TEXT
@@ -149,12 +178,6 @@ impl Ring {
             self.open = Some(Open { len, ..open });
             return;
         }
-        let mut end = from.source.len().min(MAX_SOURCE);
-        while !from.source.is_char_boundary(end) {
-            end -= 1;
-        }
-        let source = &from.source.as_bytes()[..end];
-        let size = HEADER + source.len() + text.len();
         self.make_room(buf, size);
         let at = (self.start + self.used) % buf.len();
         put(buf, at, &from.time_ms.to_le_bytes());
@@ -250,7 +273,7 @@ mod tests {
         assert_eq!(texts(&ring, &buf), ["a b", "c", "d", "driver", "e"]);
         assert_eq!(got[0], (2, 0, "kernel".into(), "c".into()));
         assert_eq!(got[2], (4, 3, "ahci-driver".into(), "driver".into()));
-        assert_eq!(ring.bounds(), (1, 6));
+        assert_eq!(ring.next(), 6);
     }
 
     #[test]
@@ -282,13 +305,13 @@ mod tests {
     }
 
     #[test]
-    fn the_oldest_lines_go_first_at_every_buffer_size() {
+    fn the_first_lines_stay_and_then_the_oldest_go_at_every_buffer_size() {
         for size in [0, 1, MIN_BUFFER - 1] {
             let (mut ring, mut buf) = (Ring::new(), vec![0; size]);
             ring.write(&mut buf, KERNEL, "no room\n");
-            assert_eq!(ring.bounds(), (1, 1));
+            assert_eq!(ring.next(), 1);
         }
-        for size in MIN_BUFFER..MIN_BUFFER + 300 {
+        for size in MIN_BUFFER..6 * MIN_BUFFER {
             let (mut ring, mut buf) = (Ring::new(), vec![0; size]);
             let mut all = Vec::new();
             for i in 0..200usize {
@@ -300,10 +323,19 @@ mod tests {
                 ring.write(&mut buf, from, b);
                 ring.write(&mut buf, from, "\n");
                 all.push(text);
-                let kept = texts(&ring, &buf);
-                assert!(!kept.is_empty() && all.ends_with(&kept), "size {size}, line {i}");
-                assert_eq!(ring.bounds().1, i as u64 + 2);
+                let kept = lines(&ring, &buf, 0);
+                let first = kept.iter().zip(1..).take_while(|(l, n)| l.0 == *n).count();
+                let (head, tail) = kept.split_at(first);
+                assert!(head.iter().zip(&all).all(|(l, text)| l.3 == *text), "size {size}, line {i}");
+                assert!(kept.last().is_some_and(|l| l.0 == i as u64 + 1), "size {size}, line {i}");
+                for (l, next) in tail.iter().zip(tail.iter().skip(1)) {
+                    assert_eq!(l.0 + 1, next.0, "size {size}, line {i}: only one gap");
+                }
+                assert!(tail.iter().all(|l| l.3 == all[l.0 as usize - 1]), "size {size}, line {i}");
+                assert_eq!(ring.next(), i as u64 + 2);
             }
+            // The first line is there still, unless the buffer is too small to be split.
+            assert_eq!(texts(&ring, &buf)[0] == all[0], size >= 2 * MIN_BUFFER, "size {size}");
         }
     }
 }
