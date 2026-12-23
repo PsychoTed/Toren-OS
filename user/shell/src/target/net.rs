@@ -169,6 +169,11 @@ impl Shell {
                 match ask(service, np::RESOLVE, target.as_bytes(), &mut reply) {
                     Ok(4..) => [reply[0], reply[1], reply[2], reply[3]],
                     Ok(_) => return self.ping_failed(target, BROKEN),
+                    Err(np::ERR_TIMEOUT) => {
+                        let why = self.t(Msg::NetNoNameServer);
+                        out!(self, "{RED}{target}: {why}{NORMAL}\n");
+                        return;
+                    }
                     Err(code) => return self.ping_failed(target, code),
                 }
             }

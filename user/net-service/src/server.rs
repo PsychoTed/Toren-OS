@@ -138,6 +138,7 @@ fn serve(clients: Endpoint, drivers: Endpoint, wall: Option<Handle>) -> Result<(
     let mut waiting: [Option<ReplyToken>; REQUESTS] = [const { None }; REQUESTS];
     let mut clock = Clock::default();
     let mut said = np::Status::default();
+    let mut silent_names = None;
     loop {
         let mut again = false;
         if let Some(attached) = &mut link {
@@ -161,6 +162,16 @@ fn serve(clients: Endpoint, drivers: Endpoint, wall: Option<Handle>) -> Result<(
                 } else if let Some(token) = waiting[slot].take() {
                     finish(token, result);
                 }
+            }
+            if let Some(frames) = attached.stack.unanswered_lookup()
+                && silent_names != Some(frames)
+            {
+                // Once, until something is different.
+                silent_names = Some(frames);
+                let servers = attached.stack.status().dns.map(core::net::Ipv4Addr::from);
+                report(format_args!(
+                    "net-service: no answer to a name lookup from {servers:?} ({frames} frames came)\n"
+                ));
             }
             if wall.is_some() {
                 clock.poll(&mut attached.stack, now, &mut random);

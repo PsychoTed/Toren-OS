@@ -116,6 +116,7 @@ pub enum Msg {
     NetOffline,
     NetBusy,
     NetTimeout,
+    NetNoNameServer,
     NetNotFound,
     NetAddress,
     HelpWifi,
@@ -490,6 +491,10 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "för många nätverksfrågor samtidigt",
         ),
         Msg::NetTimeout => ("no answer", "inget svar"),
+        Msg::NetNoNameServer => (
+            "no answer from the name servers",
+            "inget svar från namnservrarna",
+        ),
         Msg::NetNotFound => ("no such name", "namnet finns inte"),
         Msg::NetAddress => (
             "not the address of one machine",

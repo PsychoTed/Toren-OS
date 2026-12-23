@@ -60,6 +60,8 @@ struct Port<'p, L> {
     /// The time servers in the last DHCP acknowledgement: smoltcp keeps no options it does not
     /// know, unless it gets a buffer that is never freed.
     time_servers: &'p mut [[u8; 4]; ntp::SERVERS],
+    /// Counts the frames from name servers.
+    from_name_servers: &'p mut u32,
 }
 
 struct Received<'t>(&'t [u8]);
@@ -102,6 +104,10 @@ impl<L: Link> Device for Port<'_, L> {
         let len = self.link.receive(self.rx)?;
         if let Some(servers) = self.rx.get(..len).and_then(time_servers) {
             *self.time_servers = servers;
+        }
+        // Without IP options, which nobody uses: IPv4, UDP, from port 53.
+        if self.rx[12..15] == [8, 0, 0x45] && self.rx[23] == 17 && self.rx[34..36] == [0, 53] {
+            *self.from_name_servers = self.from_name_servers.saturating_add(1);
         }
         Some((
             Received(self.rx.get(..len)?),
@@ -209,6 +215,10 @@ pub struct Stack {
     dns: SocketHandle,
     /// Those of `config`, the one that is asked first in front.
     name_servers: Vec<IpAddress>,
+    /// Frames from name servers since the last lookup that ended well.
+    from_name_servers: u32,
+    /// A lookup without an answer, for the log.
+    unanswered: Option<u32>,
     rx: Box<[u8; FRAME_MAX]>,
     tx: Box<[u8; FRAME_MAX]>,
     mtu: usize,
@@ -265,6 +275,7 @@ impl Stack {
                 tx: &mut tx,
                 mtu,
                 time_servers: &mut Default::default(),
+                from_name_servers: &mut 0,
             },
             instant(now),
         );
@@ -280,6 +291,8 @@ impl Stack {
             dhcp,
             dns,
             name_servers: vec![],
+            from_name_servers: 0,
+            unanswered: None,
             rx,
             tx,
             mtu,
@@ -340,6 +353,7 @@ impl Stack {
             tx: &mut self.tx,
             mtu: self.mtu,
             time_servers: &mut self.heard_time_servers,
+            from_name_servers: &mut self.from_name_servers,
         };
         let mut left = BURST;
         while left > 0 {
@@ -663,6 +677,7 @@ impl Stack {
                 let socket = self.sockets.get_mut::<dns::Socket>(self.dns);
                 match socket.get_query_result(query) {
                     Ok(found) => {
+                        self.from_name_servers = 0;
                         let mut list = [[0; 4]; ADDRESSES];
                         let mut count = 0;
                         for (to, address) in list.iter_mut().zip(&found) {
@@ -680,6 +695,9 @@ impl Stack {
                     Err(dns::GetQueryResultError::Failed) => Some(Err(ERR_NOT_FOUND)),
                     Err(dns::GetQueryResultError::Pending) => over.map(|code| {
                         socket.cancel_query(query);
+                        if code == ERR_TIMEOUT {
+                            self.unanswered = Some(self.from_name_servers);
+                        }
                         Err(code)
                     }),
                 }
@@ -727,6 +745,12 @@ impl Stack {
                 over.map(Err)
             }
         }
+    }
+
+    /// Whether a name lookup has got no answer since the last call, and how many frames from name
+    /// servers came since one went well: more than none means that they came but did not fit.
+    pub fn unanswered_lookup(&mut self) -> Option<u32> {
+        self.unanswered.take()
     }
 
     /// When to call [`Stack::poll`] again if nothing else happens, in nanoseconds since boot.

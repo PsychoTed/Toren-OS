@@ -479,6 +479,8 @@ fn a_silent_name_server_is_skipped() {
     let until = now + 10_100 * MS;
     let done = run(&mut stack, &mut net, &mut now, until);
     assert_eq!(done, Some((slot, Err(ERR_TIMEOUT))));
+    assert_eq!(stack.unanswered_lookup(), Some(0));
+    assert_eq!(stack.unanswered_lookup(), None);
 }
 
 proptest! {
