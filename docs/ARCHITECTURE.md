@@ -226,7 +226,9 @@ registers except `rcx`, `r11` (and the return values `rax`, `rdx`) are preserved
 the user half terminates the process instead of `sysret` (non-canonical RCX otherwise raises #GP in
 ring 0 with the user's stack on Intel, CVE-2012-0217). RFLAGS is cleared of IOPL, NT, RF and VM.
 * **Faults in user mode** (page fault, #GP, #UD …) terminate the process and are logged as `USER\_FAULT`; the kernel
-continues. NMI, double fault and machine check from user mode count as kernel/hardware faults
+continues. In a Linux process they can go to the runtime instead (`kernel/src/upcall.rs`, ADR-0049): the kernel writes the
+registers to memory of the thread's choice and continues it in the runtime's code. Exceptions and interrupts from a program
+have one way in (`toren_from_user`) and one way out (`toren_irq_return`). NMI, double fault and machine check from user mode count as kernel/hardware faults
 (they run on IST stacks which must not be left via a thread switch).
 * **SMEP/SMAP** are enabled when the CPU has them: the kernel can neither execute nor read user memory by accident
 (`crash smep`, `crash smap`). Syscalls with pointers copy via the space's lock and HHDM, never with

@@ -134,7 +134,7 @@ impl Toren {
             new_code,
             files,
             pipes: PipeTable::default(),
-            alone: Alone,
+            alone: Alone::default(),
             output: Default::default(),
             input,
             console,
@@ -435,10 +435,8 @@ impl Host for Toren {
         self.threads.start(registers, bases)
     }
 
-    /// Only `execve` needs it. A thread that makes no system calls cannot be stopped yet, and its
-    /// memory is about to go.
     fn end_other_threads(&mut self) {
-        super::fail("a program with several threads cannot start another in its place yet");
+        self.threads.end_others();
     }
 
     fn interrupt_at(&mut self, deadline: u64) {
@@ -470,28 +468,43 @@ const FEATURES: u64 = X87 | SSE;
 #[repr(C, align(16))]
 struct Area([u8; AREA]);
 
-/// No other Linux program.
-pub struct Alone;
+/// No other Linux program: this one is its group.
+#[derive(Default)]
+pub struct Alone {
+    /// Signals that the program sent to its group. The library takes them at the end of the same call.
+    sent: Vec<Info>,
+}
 
 impl Processes for Alone {
     fn parent(&mut self) -> u32 {
         0
     }
 
-    fn group(&mut self, _pid: u32) -> Result<u32, HostError> {
-        Err(HostError::NotFound)
+    fn group(&mut self, pid: u32) -> Result<u32, HostError> {
+        if pid == super::PID {
+            Ok(pid)
+        } else {
+            Err(HostError::NotFound)
+        }
     }
 
     fn set_group(&mut self, _pid: u32, _group: u32) -> Result<(), HostError> {
         Err(HostError::NotFound)
     }
 
-    fn send(&mut self, _target: Target, _info: Info) -> Result<(), HostError> {
-        Err(HostError::NotFound)
+    fn send(&mut self, target: Target, info: Info) -> Result<(), HostError> {
+        if target != Target::Group(super::PID) {
+            return Err(HostError::NotFound);
+        }
+        // 0 is only a question.
+        if info.signal != 0 {
+            self.sent.push(info);
+        }
+        Ok(())
     }
 
     fn next_signal(&mut self) -> Option<Info> {
-        None
+        self.sent.pop()
     }
 
     fn reap(&mut self, _which: Children) -> Result<Option<(u32, Status)>, HostError> {

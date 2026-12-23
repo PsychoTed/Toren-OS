@@ -15,6 +15,7 @@
 #![no_main]
 
 mod code;
+mod upcall;
 mod vm;
 
 use core::arch::asm;
@@ -599,7 +600,11 @@ extern "C" fn start(startup: *const u8) -> ! {
             exit(0);
         }
         if &e[..len] == b"new-code" {
-            code::probe(u64::from(u32_at(e, 24)), args.strip_prefix(b"code ").unwrap_or(b""));
+            let right = u64::from(u32_at(e, 24));
+            if let Some(what) = args.strip_prefix(b"upcall ") {
+                upcall::probe(right, what);
+            }
+            code::probe(right, args.strip_prefix(b"code ").unwrap_or(b""));
         }
         if &e[..len] == b"vm-creator" {
             vm::probe(u64::from(u32_at(e, 24)), args.strip_prefix(b"vm ").unwrap_or(b""));

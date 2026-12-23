@@ -323,6 +323,14 @@ impl Process {
         &self.space
     }
 
+    /// The code that keeps its system calls after `redirect_syscalls`: the runtime of a Linux
+    /// program. `None` before that, and in every native process.
+    #[cfg(target_arch = "x86_64")]
+    pub fn own_code(&self) -> Option<core::ops::Range<u64>> {
+        let [entry, start, end] = self.redirect.get();
+        (entry != 0).then_some(start..end)
+    }
+
     /// The instruction pointer as reports show it: inside a randomly placed
     /// image the offset from its start, which is the address in the ELF file
     /// (`addr2line` takes it as it is) and says nothing about where the
@@ -784,12 +792,22 @@ fn leave_thread() -> ! {
     crate::sched::exit()
 }
 
+/// An exception in a program, for [`user_fault`].
+#[derive(Clone, Copy)]
+pub struct UserFault {
+    pub vector: u64,
+    /// The address itself, not what reports show.
+    pub rip: u64,
+    /// For a page fault: the address and the reason (a stable code).
+    pub address: Option<(u64, &'static str)>,
+}
+
 /// Ett undantag i användarläge: logga och avsluta processen. Anropas från
 /// undantagshanteraren (avbrott avstängda) på trådens kärnstack, aldrig
 /// för undantag med egen IST-stack (NMI, dubbelfel, maskinkontroll), som
 /// inte får lämnas genom ett trådbyte. Returnerar om det inte finns någon
 /// process (då är felet kärnans).
-pub fn user_fault(vector: u64, rip: u64, address: Option<(u64, &'static str)>) {
+pub fn user_fault(UserFault { vector, rip, address }: UserFault) {
     let Some(p) = crate::sched::current_process() else { return };
     let rip = p.fault_rip(rip);
     {

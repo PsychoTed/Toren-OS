@@ -25,6 +25,7 @@ programs
 table_quota
 unmap_batch
 user_code
+user_upcall
 user_demand
 user_protect
 user_relro
