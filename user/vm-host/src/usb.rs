@@ -19,6 +19,8 @@ const BYTES_VA: u64 = 0x2d80_0000;
 const CHUNK: usize = PAGE as usize;
 
 struct Link {
+    /// Which driver it is: the badge of its capability. A driver that was started again has the same.
+    driver: u64,
     stream: ul::Stream,
     bell: OwnedHandle,
     /// What the guest hears first: the device's speed and number, big-endian.
@@ -55,6 +57,12 @@ impl Usb {
             closing: false,
             bytes,
         })
+    }
+
+    /// Answers the driver before the guest runs. `true`: it has a device.
+    pub fn offered(&mut self, port: &mut Port) -> Result<bool, Error> {
+        while self.answer(port)? {}
+        Ok(self.link.is_some())
     }
 
     /// Answers the driver, and moves the bytes that wait on either side.
@@ -129,6 +137,7 @@ impl Usb {
             Err(Error::TimedOut | Error::WouldBlock | Error::PeerDead) => return Ok(false),
             Err(error) => return Err(error),
         };
+        let driver = token.badge()?;
         let mut caps = message.caps().map(OwnedHandle::from_received);
         let (memory, bell) = (caps.next(), caps.next());
         let rest = caps.count();
@@ -137,11 +146,14 @@ impl Usb {
             .filter(|p| (p.protocol, p.version, p.flags) == (ul::PROTOCOL, ul::VERSION, 0));
         match (packet, memory, bell, rest) {
             (Some(p), Some(memory), Some(bell), 0) if p.op == ul::ATTACH => {
-                if self.link.is_some() {
+                if self.link.as_ref().is_some_and(|link| link.driver != driver) {
                     fail(token, ul::ERR_BUSY);
                     return Ok(true);
                 }
-                match self.attach(p.payload, memory, bell) {
+                // The driver was started again and knows nothing of the old link. For the guest its device is
+                // unplugged, and the new one comes after it has closed the port.
+                self.disconnect(port);
+                match self.attach(p.payload, memory, bell, driver) {
                     Ok(caps) => reply(token, ul::OK, &[], &caps),
                     Err(code) => {
                         self.link = None;
@@ -151,7 +163,9 @@ impl Usb {
                 }
             }
             (Some(p), None, None, 0) if p.op == ul::DETACH && p.payload.is_empty() => {
-                self.disconnect(port);
+                if self.link.as_ref().is_some_and(|link| link.driver == driver) {
+                    self.disconnect(port);
+                }
                 reply(token, ul::OK, &[], &[]);
             }
             _ => fail(token, ul::ERR_MALFORMED),
@@ -165,6 +179,7 @@ impl Usb {
         payload: &[u8],
         theirs: OwnedHandle,
         bell: OwnedHandle,
+        driver: u64,
     ) -> Result<[OwnedHandle; 2], u32> {
         let (Some(speed), Some(device)) = (u32_at(payload, 0), u32_at(payload, 4)) else {
             return Err(ul::ERR_MALFORMED);
@@ -194,6 +209,7 @@ impl Usb {
         head[..4].copy_from_slice(&speed.to_be_bytes());
         head[4..].copy_from_slice(&device.to_be_bytes());
         self.link = Some(Link {
+            driver,
             // SAFETY: both objects are mapped, `BYTES` long, and unmapped only after the stream is gone.
             stream: unsafe { ul::Stream::new(mine_at as *mut u8, theirs_at as *const u8) },
             bell,

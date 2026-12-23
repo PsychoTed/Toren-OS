@@ -8,7 +8,9 @@
 //! * `usb-link`, if the USB driver can have a device for the guest: the right to receive it;
 //! * `wifi`, if somebody may name a Wi-Fi network: the right to receive it.
 //!
-//! With the argument `check` it ends with 0 as soon as the guest's own program reports that it runs.
+//! Until a device or the name of a network comes, it only waits: a guest without work would take 64 MiB.
+//!
+//! With the argument `check` it does not wait, and ends with 0 as soon as the guest's own program reports that it runs.
 
 use crate::boot;
 use crate::console::Lines;
@@ -172,19 +174,18 @@ impl Network {
     }
 }
 
-/// Starts the thread that calls the guest back when somebody signals the notification it answers.
-fn hang_bell(vm: &Vm) -> Result<OwnedHandle, Error> {
-    let wake = Notification::create()?;
+/// Starts the thread that calls the guest back when somebody signals `wake`.
+fn hang_bell(vm: &Vm, wake: Notification) -> Result<(), Error> {
     let stack = window(BELL_STACK_VA);
     let Caller(guest) = vm.caller();
-    let handles = u64::from(guest.raw()) << 32 | u64::from(wake.handle().raw());
+    let handles = u64::from(guest.raw()) << 32 | u64::from(wake.0.raw());
     // SAFETY: nothing else in this program uses these addresses, and `bell_start` keeps to the convention of
     // a new thread.
     unsafe {
         mem_map(stack, BELL_STACK, MAP_WRITE)?;
         thread_create(bell_start as *const () as u64, stack + BELL_STACK, handles)?;
     }
-    Ok(wake)
+    Ok(())
 }
 
 // Entered on a 16-aligned stack with no return address: align for the System V call.
@@ -284,6 +285,20 @@ fn host(
     [service, usb, wifi]: [Option<Handle>; 3],
     check: bool,
 ) -> Result<(), Failure> {
+    let bell = Notification::create()?;
+    let wake = Notification(bell.handle());
+    let mut devices = Devices::new();
+    let mut outside = Outside {
+        network: service.map(|service| Network::new(service, wake)),
+        usb: usb.map(|drivers| Usb::new(drivers, wake)).transpose()?,
+        wifi: wifi.map(|clients| Wifi::new(clients, wake)).transpose()?,
+    };
+    if !check {
+        while !outside.needs_guest(&mut devices)? {
+            wake.wait(Deadline::Never)?;
+        }
+    }
+
     let mut parts: [Option<OwnedHandle>; PARTS.len()] = [const { None }; PARTS.len()];
     let mut regions = [(creator, 0); PARTS.len()];
     let mut at = 0;
@@ -316,16 +331,9 @@ fn host(
     )
     .map_err(Failure::Load)?;
 
-    let mut devices = Devices::new();
     let mut lines = Lines::new();
     let mut started = false;
-    let bell = hang_bell(&vm)?;
-    let wake = Notification(bell.handle());
-    let mut outside = Outside {
-        network: service.map(|service| Network::new(service, wake)),
-        usb: usb.map(|drivers| Usb::new(drivers, wake)).transpose()?,
-        wifi: wifi.map(|clients| Wifi::new(clients, wake)).transpose()?,
-    };
+    hang_bell(&vm, wake)?;
     let mut answer = 0;
     loop {
         match vm.run(answer)? {
@@ -383,6 +391,25 @@ struct Outside {
 }
 
 impl Outside {
+    /// Answers who calls before there is a guest. `true`: there is something for it to do.
+    fn needs_guest(&mut self, devices: &mut Devices) -> Result<bool, Error> {
+        let device = match &mut self.usb {
+            Some(usb) => usb.offered(&mut devices.usb)?,
+            None => false,
+        };
+        let network = match &mut self.wifi {
+            Some(wifi) => wifi.wanted()?,
+            None => false,
+        };
+        if device || network {
+            // From now on the guest says whether there is a card.
+            if let Some(wifi) = &mut self.wifi {
+                wifi.guest_starts();
+            }
+        }
+        Ok(device || network)
+    }
+
     /// Moves what waits, and tells the guest if a card has news.
     fn exchange(&mut self, vm: &Vm, devices: &mut Devices, ram: &mut Ram) -> Result<(), Error> {
         match &mut self.network {
