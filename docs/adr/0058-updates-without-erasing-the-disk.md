@@ -1,6 +1,6 @@
 # ADR-0058: An installed Toren is updated without erasing the disk
 
-- **Status:** Proposal
+- **Status:** Decided (John, 2026-12-23): the design and its order, starting with step 1. Still open before step 3: that a running Toren may write the other slot (section 4), and who holds the signing keys (section 5)
 - **Type:** Architecture, security policy
 - **Supplements:** [ADR-0005](0005-limine.md), [ADR-0009](0009-post-quantum-cryptography.md), [ADR-0038](0038-filesystem-layout-and-volume-names.md) section 3, [BOOT.md](../BOOT.md) "A/B updates"
 - **Date:** 2026-12-23

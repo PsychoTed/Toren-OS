@@ -40,7 +40,7 @@ update signatures and TPM measurements.
 
 ## A/B updates
 
-Where the slots lie, who writes them and in which order this is built: proposed in
+Where the slots lie, who writes them and in which order this is built:
 [ADR-0058](adr/0058-updates-without-erasing-the-disk.md).
 
 - Two slots for the system (A and B). An update is written to the inactive slot and verified
