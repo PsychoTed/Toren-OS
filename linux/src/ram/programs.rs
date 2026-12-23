@@ -50,8 +50,13 @@ impl ProgramTable {
 
     /// A number that no program and no thread has, for a thread.
     pub fn new_number(&mut self) -> u32 {
-        self.next += 1;
-        self.next - 1
+        self.new_numbers(1)
+    }
+
+    /// The first of `count` such numbers in a row.
+    pub fn new_numbers(&mut self, count: u32) -> u32 {
+        self.next += count;
+        self.next - count
     }
 
     /// A new child.

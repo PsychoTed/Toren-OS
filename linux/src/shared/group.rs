@@ -15,6 +15,8 @@ use linux_raw_sys::general::SIGKILL;
 const MAX_PROCESSES: usize = 64;
 /// The most bytes of one answer. The program asks again for the rest.
 pub(super) const MAX_PIECE: usize = 1 << 16;
+/// How many numbers for threads a process gets at once.
+pub(super) const NUMBERS: u32 = 16;
 
 /// Files whose open files and locks are in this table.
 pub trait HasOpenFiles: Files {
@@ -161,7 +163,7 @@ fn changes_something(call: &Call<'_>) -> bool {
         | Call::Borrow
         | Call::Fork { .. }
         | Call::MoveOut { .. }
-        | Call::NewNumber
+        | Call::NewNumbers
         | Call::IsReady { .. }
         | Call::Terminal
         | Call::SetTerminal { .. }
@@ -536,7 +538,7 @@ impl<F: HasOpenFiles> Group<F> {
                 self.places.insert(pid, place);
                 Ok(place).put(out);
             }
-            Call::NewNumber => self.programs.new_number().put(out),
+            Call::NewNumbers => self.programs.new_numbers(NUMBERS).put(out),
             Call::IsReady { source } => {
                 own.may_ask(source)?;
                 match source {

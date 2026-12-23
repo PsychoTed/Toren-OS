@@ -113,6 +113,49 @@ fn a_child_that_is_not_started() {
     assert_eq!(near.0.borrow().holds(0), 0);
 }
 
+/// A position is with the process until somebody else has the open file too.
+#[test]
+fn positions() {
+    let near = group();
+    let mut parent = Member::new(near.clone(), PID);
+    let root = parent.root();
+    let file = Files::create(&mut parent, root, b"a", Kind::File, 0o644).unwrap();
+    let [kept, sent] = [parent.open(0), parent.open(0)];
+    assert_eq!(parent.write_next(kept, file, b"abcdef"), Ok(6));
+    let mut buf = [0; 4];
+    assert_eq!(parent.read_next(sent, file, &mut buf[..2]), Ok(2));
+    let shared = |open| near.0.borrow_mut().files().open_state(open).position;
+    assert_eq!((shared(kept), shared(sent)), (0, 0));
+
+    let pipe = Pipes::create(&mut parent).unwrap();
+    Files::hold(&mut parent, file);
+    parent.hold_open(sent);
+    let message = Open {
+        object: Object::File(file),
+        flags: 0,
+        shared: sent,
+        listing: None,
+    };
+    let written = parent.write(pipe, b"x", &mut vec![Passed(message)]);
+    assert_eq!(written, Ok(Some(1)));
+    assert_eq!((shared(kept), shared(sent)), (0, 2));
+
+    parent.hold_open(kept);
+    let (pid, process) = parent.fork(vec![Hold::Open(kept)]).unwrap();
+    assert_eq!(shared(kept), 6);
+    let mut child = Member::new(Near(near.0.clone(), process), pid);
+    assert_eq!(child.write_next(kept, file, b"gh"), Ok(2));
+    assert_eq!(parent.open_state(kept).position, 8);
+    let state = OpenState {
+        position: 5,
+        flags: 0,
+    };
+    parent.set_open_state(kept, state);
+    parent.flush();
+    assert_eq!(child.read_next(kept, file, &mut buf), Ok(3));
+    assert_eq!(&buf[..3], b"fgh");
+}
+
 /// One process cannot touch what another one has, or act as another program.
 #[test]
 fn what_belongs_to_others() {

@@ -301,7 +301,7 @@ variants! {
         53 Fork(holds: holds)
         54 UndoFork(child: child)
         55 MoveOut(holds: holds)
-        56 NewNumber
+        56 NewNumbers
         57 IsReady(source: source)
         58 Terminal
         59 SetTerminal(terminal: terminal)
@@ -577,11 +577,12 @@ pub enum Call<'a> {
     MoveOut {
         holds: Vec<Hold>,
     }, // Result<u32>: the process
-    NewNumber, // u32
+    /// [`NUMBERS`](super::group::NUMBERS) in a row.
+    NewNumbers, // u32
     IsReady {
         source: Source,
     }, // bool
-    Terminal,  // Terminal
+    Terminal, // Terminal
     /// No answer.
     SetTerminal {
         terminal: Terminal,

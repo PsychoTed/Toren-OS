@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::group::MAX_PIECE;
+use super::group::{MAX_PIECE, NUMBERS};
 use super::wire::{Call, Wire};
 use crate::files::Hold;
 use crate::{
@@ -8,7 +8,9 @@ use crate::{
     Info, Kind, Listener, ListenerState, Lock, LockOwner, Metadata, Node, OpenFile, OpenState,
     Passed, Peer, Pipe, PipeState, Pipes, Processes, Received, Source, Status, Target, Terminal,
 };
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 /// Calls without an answer wait until there are this many bytes of them.
 const MAX_WAITING: usize = 2048;
@@ -25,11 +27,19 @@ pub trait Channel {
 ///
 /// Calls that have no answer are sent with the next one that has. The host calls [`Member::flush`] before
 /// the program goes on, or waits, so that the others see them.
+///
+/// An open file that only this process has keeps its position here, so that reading and writing need no
+/// calls to the group. The group is told when another process gets the open file: by [`Member::fork`],
+/// [`Member::move_out`], or in a message.
 pub struct Member<C> {
     channel: C,
     pid: u32,
     /// The programs that wait while a child has their memory.
     lenders: Vec<u32>,
+    /// The open files that no other process has had, and how often this one holds them.
+    own: BTreeMap<OpenFile, (OpenState, usize)>,
+    /// For new threads.
+    numbers: Range<u32>,
     request: Vec<u8>,
     answer: Vec<u8>,
 }
@@ -41,6 +51,8 @@ impl<C: Channel> Member<C> {
             channel,
             pid,
             lenders: Vec::new(),
+            own: BTreeMap::new(),
+            numbers: 0..0,
             request: Vec::new(),
             answer: Vec::new(),
         }
@@ -79,9 +91,30 @@ impl<C: Channel> Member<C> {
         T::take(&mut self.answer.as_slice()).expect("the answer to this question")
     }
 
+    /// The position of an open file that only this process has. After reading or writing there, add to it.
+    pub fn own_position(&mut self, open: OpenFile) -> Option<&mut u64> {
+        self.own
+            .get_mut(&open)
+            .map(|(state, _)| &mut state.position)
+    }
+
+    /// Another process gets this open file.
+    fn share(&mut self, open: OpenFile) {
+        if let Some((state, _)) = self.own.remove(&open) {
+            self.tell(&Call::SetOpenState { open, state });
+        }
+    }
+
+    fn share_all(&mut self) {
+        while let Some((&open, _)) = self.own.first_key_value() {
+            self.share(open);
+        }
+    }
+
     /// A child in a process of its own, which gets these of what this one holds. Returns the numbers of the
     /// program and of the process. After an error in starting it, call [`Member::undo_fork`].
     pub fn fork(&mut self, holds: Vec<Hold>) -> Result<(u32, u32), HostError> {
+        self.share_all();
         self.ask(&Call::Fork { holds })
     }
 
@@ -93,6 +126,7 @@ impl<C: Channel> Member<C> {
     /// The program that borrowed this process gets one of its own, and these holds. Returns the number of the
     /// process. After [`Processes::give_back`] this one acts for the lender again.
     pub fn move_out(&mut self, holds: Vec<Hold>) -> Result<u32, HostError> {
+        self.share_all();
         self.ask(&Call::MoveOut { holds })
     }
 
@@ -104,7 +138,12 @@ impl<C: Channel> Member<C> {
 
     /// A number for a new thread.
     pub fn new_number(&mut self) -> u32 {
-        self.ask(&Call::NewNumber)
+        if let Some(number) = self.numbers.next() {
+            return number;
+        }
+        let first: u32 = self.ask(&Call::NewNumbers);
+        self.numbers = first.saturating_add(1)..first.saturating_add(NUMBERS);
+        first
     }
 
     /// For all sources but the console.
@@ -276,22 +315,40 @@ impl<C: Channel> Files for Member<C> {
     }
 
     fn open(&mut self, flags: u32) -> OpenFile {
-        self.ask(&Call::Open { flags })
+        let open = self.ask(&Call::Open { flags });
+        let state = OpenState { position: 0, flags };
+        self.own.insert(open, (state, 1));
+        open
     }
 
     fn open_state(&mut self, open: OpenFile) -> OpenState {
-        self.ask(&Call::OpenState { open })
+        match self.own.get(&open) {
+            Some((state, _)) => *state,
+            None => self.ask(&Call::OpenState { open }),
+        }
     }
 
     fn set_open_state(&mut self, open: OpenFile, state: OpenState) {
-        self.tell(&Call::SetOpenState { open, state });
+        match self.own.get_mut(&open) {
+            Some((own, _)) => *own = state,
+            None => self.tell(&Call::SetOpenState { open, state }),
+        }
     }
 
     fn hold_open(&mut self, open: OpenFile) {
+        if let Some((_, holds)) = self.own.get_mut(&open) {
+            *holds = holds.saturating_add(1);
+        }
         self.tell(&Call::Hold(Hold::Open(open)));
     }
 
     fn release_open(&mut self, open: OpenFile) {
+        if let Some((_, holds)) = self.own.get_mut(&open) {
+            *holds = holds.saturating_sub(1);
+            if *holds == 0 {
+                self.own.remove(&open);
+            }
+        }
         self.tell(&Call::Release(Hold::Open(open)));
     }
 
@@ -301,13 +358,27 @@ impl<C: Channel> Files for Member<C> {
         file: Node,
         buf: &mut [u8],
     ) -> Result<usize, HostError> {
-        self.read_pieces(buf, |_, len| Call::ReadNext { open, file, len })
+        let Some(&mut position) = self.own_position(open) else {
+            return self.read_pieces(buf, |_, len| Call::ReadNext { open, file, len });
+        };
+        let n = self.read_file(file, position, buf)?;
+        if let Some(position) = self.own_position(open) {
+            *position = position.saturating_add(n as u64);
+        }
+        Ok(n)
     }
 
     fn write_next(&mut self, open: OpenFile, file: Node, data: &[u8]) -> Result<usize, HostError> {
-        self.pieces(data, |member, _, data| {
-            member.ask(&Call::WriteNext { open, file, data })
-        })
+        let Some(&mut position) = self.own_position(open) else {
+            return self.pieces(data, |member, _, data| {
+                member.ask(&Call::WriteNext { open, file, data })
+            });
+        };
+        let n = self.write_file(file, position, data)?;
+        if let Some(position) = self.own_position(open) {
+            *position = position.saturating_add(n as u64);
+        }
+        Ok(n)
     }
 
     fn append(&mut self, file: Node, data: &[u8]) -> Result<(usize, u64), HostError> {
@@ -379,6 +450,9 @@ impl<C: Channel> Pipes for Member<C> {
         data: &[u8],
         passed: &mut Vec<Passed>,
     ) -> Result<Option<usize>, HostError> {
+        for passed in passed.iter() {
+            self.share(passed.0.shared);
+        }
         let call = Call::WritePipe {
             pipe,
             // More than that is not promised to stay together.
