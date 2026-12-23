@@ -10,7 +10,7 @@ use crate::files::Disk;
 use alloc::vec::Vec;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE, Packet, header};
 use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle};
-use toren_linux::shared::{Channel, Member};
+use toren_linux::shared::{Channel, Member, is_in_memory};
 use toren_linux::{
     Children, Entry, Files, HostError, Info, Kind, Lock, LockOwner, Metadata, Node, OpenFile,
     OpenState, Processes, Status, Target,
@@ -34,6 +34,11 @@ pub const ACCESS: u32 = 4;
 pub const STARTED: u32 = 5;
 /// The process (u32) could not be started.
 pub const LOST: u32 = 6;
+/// A capability for memory of a file that is only memory: `u64` file, `u64` where in it, `u64` for how many
+/// bytes, `u8` 1 to write. The answer is where in the file the memory starts (u64), and how long it is (u64),
+/// which can be less than asked for. Empty, and without a capability, if there is none.
+pub const MAP: u32 = 7;
+pub const MAP_REQUEST: usize = 25;
 
 /// In a process's notification: there may be something for a thread that waits.
 pub const CHANGED: u64 = 1;
@@ -71,6 +76,12 @@ pub fn read(message: &[u8]) -> Option<(u32, &[u8])> {
 pub fn number(payload: &[u8]) -> Option<(u32, &[u8])> {
     let (number, rest) = payload.split_first_chunk()?;
     Some((u32::from_le_bytes(*number), rest))
+}
+
+pub fn map_request(request: &[u8; MAP_REQUEST]) -> (Node, u64, u64, bool) {
+    let (numbers, _) = request.as_chunks();
+    let [file, at, len] = core::array::from_fn(|i| u64::from_le_bytes(numbers[i]));
+    (file, at, len, request[MAP_REQUEST - 1] == 1)
 }
 
 /// Requests to the service. Without it nothing works any more, so every failure ends this process.
@@ -124,6 +135,27 @@ impl Link {
     /// `child` runs as `process`. From now on the service keeps it.
     pub fn started(&mut self, process: u32, child: OwnedHandle) {
         self.ask(STARTED, &[&process.to_le_bytes()], Some(child), |_, _| ());
+    }
+
+    /// Memory of `file`, a file in memory, for the program's pages: `len` bytes from `at`. Returns where in
+    /// the file it starts, how long it is, which can be too little, and the capability.
+    pub fn memory(
+        &mut self,
+        file: Node,
+        at: u64,
+        len: u64,
+        writable: bool,
+    ) -> Result<(u64, u64, OwnedHandle), HostError> {
+        let numbers = [file, at, len].map(u64::to_le_bytes);
+        let mut found = Err(HostError::NoMemory);
+        let parts = [numbers.as_flattened(), &[u8::from(writable)]];
+        self.ask(MAP, &parts, None, |payload, caps| {
+            if let ([start, len], Some(memory)) = (payload.as_chunks().0, caps.next()) {
+                let memory = OwnedHandle::from_received(memory);
+                found = Ok((u64::from_le_bytes(*start), u64::from_le_bytes(*len), memory));
+            }
+        });
+        found
     }
 
     fn lost(&mut self, process: u32) {
@@ -271,6 +303,19 @@ macro_rules! delegate {
     };
 }
 
+/// What the service has itself, files that are only memory, comes from there.
+macro_rules! delegate_by_file {
+    ($(fn $name:ident($file:ident: Node $(, $arg:ident: $type:ty)*) -> $result:ty;)*) => {
+        $(fn $name(&mut self, $file: Node $(, $arg: $type)*) -> $result {
+            if is_in_memory($file) {
+                Files::$name(&mut self.member, $file $(, $arg)*)
+            } else {
+                Files::$name(&mut self.disk, $file $(, $arg)*)
+            }
+        })*
+    };
+}
+
 /// Changes that can remove a node wait for the service to hold it, if this program has just asked for
 /// that.
 macro_rules! delegate_after_holds {
@@ -292,8 +337,11 @@ impl Files for Shared {
         let Some(position) = self.member.own_position(open) else {
             return self.member.read_next(open, file, buf);
         };
-        let n = self.disk.read_file(file, *position, buf)?;
-        *position = position.saturating_add(n as u64);
+        let at = *position;
+        let n = self.read_file(file, at, buf)?;
+        if let Some(position) = self.member.own_position(open) {
+            *position = at.saturating_add(n as u64);
+        }
         Ok(n)
     }
 
@@ -301,34 +349,42 @@ impl Files for Shared {
         let Some(position) = self.member.own_position(open) else {
             return self.member.write_next(open, file, data);
         };
-        let n = self.disk.write_file(file, *position, data)?;
-        *position = position.saturating_add(n as u64);
+        let at = *position;
+        let n = self.write_file(file, at, data)?;
+        if let Some(position) = self.member.own_position(open) {
+            *position = at.saturating_add(n as u64);
+        }
         Ok(n)
     }
 
     delegate! { disk:
         fn root() -> Node;
         fn lookup(folder: Node, name: &[u8]) -> Result<Node, HostError>;
-        fn metadata(node: Node) -> Result<Metadata, HostError>;
         fn list(folder: Node) -> Result<Vec<Entry>, HostError>;
-        fn read_file(file: Node, offset: u64, buf: &mut [u8]) -> Result<usize, HostError>;
-        fn write_file(file: Node, offset: u64, data: &[u8]) -> Result<usize, HostError>;
-        fn append(file: Node, data: &[u8]) -> Result<(usize, u64), HostError>;
-        fn set_size(file: Node, size: u64) -> Result<(), HostError>;
         fn read_link(link: Node) -> Result<Vec<u8>, HostError>;
         fn create(folder: Node, name: &[u8], kind: Kind, permissions: u16) -> Result<Node, HostError>;
         fn create_link(folder: Node, name: &[u8], target: &[u8]) -> Result<(), HostError>;
         fn add_name(file: Node, folder: Node, name: &[u8]) -> Result<(), HostError>;
-        fn set_permissions(node: Node, permissions: u16) -> Result<(), HostError>;
-        fn set_modified(node: Node, time: u64) -> Result<(), HostError>;
         fn sync() -> Result<(), HostError>;
         fn space() -> (u64, u64);
+    }
+    delegate_by_file! {
+        fn metadata(node: Node) -> Result<Metadata, HostError>;
+        fn read_file(file: Node, offset: u64, buf: &mut [u8]) -> Result<usize, HostError>;
+        fn write_file(file: Node, offset: u64, data: &[u8]) -> Result<usize, HostError>;
+        fn append(file: Node, data: &[u8]) -> Result<(usize, u64), HostError>;
+        fn set_size(file: Node, size: u64) -> Result<(), HostError>;
+        fn set_permissions(node: Node, permissions: u16) -> Result<(), HostError>;
+        fn set_modified(node: Node, time: u64) -> Result<(), HostError>;
     }
     delegate_after_holds! {
         fn remove(folder: Node, name: &[u8]) -> Result<(), HostError>;
         fn rename(folder: Node, name: &[u8], to: Node, new: &[u8]) -> Result<(), HostError>;
     }
     delegate! { member:
+        fn create_memory(permissions: u16, seals: u32, now: u64) -> Result<Node, HostError>;
+        fn seals(file: Node) -> Result<u32, HostError>;
+        fn add_seals(file: Node, seals: u32) -> Result<(), HostError>;
         fn hold(node: Node);
         fn release(node: Node);
         fn open(flags: u32) -> OpenFile;

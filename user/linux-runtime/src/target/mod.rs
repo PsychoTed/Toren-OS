@@ -4,6 +4,7 @@ mod enter;
 mod heap;
 mod host;
 mod link;
+mod memory;
 mod service;
 mod threads;
 

@@ -72,9 +72,8 @@ of the memory is never written again, and often the copy is replaced by another 
 
 ## Known gaps
 
-- `MAP_SHARED` memory without a file is not shared after `fork` on Toren yet, as in the library today. The plan is that
-  the service that the programs share holds a memory object for it, which the copy maps again at the same place, together
-  with shared file pages (kernel item 8b, now [ADR-0052](0052-the-file-service-owns-shared-file-pages.md)).
+- `MAP_SHARED` memory without a file was not shared after `fork`. Now it is: the service that the programs share has it, and
+  the copy maps it again at the same place ([ADR-0054](0054-files-in-memory-belong-to-the-programs-service.md)).
 
 ## Alternatives considered
 

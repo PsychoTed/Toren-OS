@@ -55,6 +55,7 @@ impl From<HostError> for Errno {
             HostError::TooLarge => Errno::EFBIG,
             HostError::Broken => Errno::EPIPE,
             HostError::BadName => Errno::EINVAL,
+            HostError::Sealed => Errno::EPERM,
         }
     }
 }

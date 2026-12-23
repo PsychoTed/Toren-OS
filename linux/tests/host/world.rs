@@ -12,7 +12,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use toren_linux::ram::{OpenFiles, Tree};
-use toren_linux::shared::{Channel, Group, HasOpenFiles, Member};
+use toren_linux::shared::{Channel, Group, HasOpenFiles, Member, Memory, is_in_memory};
 use toren_linux::{
     Entry, Files, HostError, Kind, Lock, LockOwner, Metadata, Node, OpenFile, OpenState, Stream,
 };
@@ -23,7 +23,7 @@ pub const PID: u32 = 42;
 const TOO_LONG: Duration = Duration::from_secs(60);
 
 pub struct State {
-    pub group: Group<MappedFiles>,
+    pub group: Group<MappedFiles, MemoryFile>,
     pub input: Cursor<Vec<u8>>,
     pub output: Vec<u8>,
     pub errors: Vec<u8>,
@@ -108,9 +108,30 @@ impl Shared {
         self.world.started.elapsed().as_nanos() as u64
     }
 
-    /// The bytes of a file, to map them.
-    pub fn pages(&self, file: Node) -> Result<Arc<File>, HostError> {
-        self.state().group.files().pages(file)
+    /// What a program maps when it maps `len` bytes of a file from `offset`: files of this system, where in
+    /// them, and how many bytes.
+    pub fn pages(
+        &self,
+        file: Node,
+        offset: u64,
+        len: u64,
+        writable: bool,
+    ) -> Result<Vec<(Arc<File>, u64, u64)>, HostError> {
+        let mut state = self.state();
+        if !is_in_memory(file) {
+            return Ok(vec![(state.group.files().pages(file)?, offset, len)]);
+        }
+        let (mut at, end) = (offset, offset + len);
+        let mut parts = Vec::new();
+        while at < end {
+            let group = &mut state.group;
+            let (start, size, memory) =
+                group.map_memory(self.process, file, at, end - at, writable)?;
+            let next = end.min(start + size);
+            parts.push((memory.0.clone(), at - start, next - at));
+            at = next;
+        }
+        Ok(parts)
     }
 
     /// Access for another program, in another process of the group.
@@ -167,6 +188,37 @@ impl Shared {
     }
 }
 
+/// A part of a program's file that is only memory.
+pub struct MemoryFile(Arc<File>);
+
+fn memory_file() -> File {
+    // SAFETY: the name is a string that ends with a zero, and the descriptor is new.
+    unsafe {
+        let fd = libc::memfd_create(c"toren-linux".as_ptr(), libc::MFD_CLOEXEC);
+        assert!(fd >= 0, "a file in memory");
+        File::from_raw_fd(fd)
+    }
+}
+
+impl Memory for MemoryFile {
+    fn new(len: u64) -> Option<MemoryFile> {
+        let file = memory_file();
+        file.set_len(len).ok()?;
+        Some(MemoryFile(file.into()))
+    }
+
+    fn read(&self, at: u64, out: &mut [u8]) -> Result<(), HostError> {
+        self.0.read_exact_at(out, at).map_err(|_| HostError::Io)
+    }
+
+    fn write(&self, at: u64, data: &[u8]) -> Result<(), HostError> {
+        self.0.write_all_at(data, at).map_err(|_| HostError::Io)
+    }
+
+    /// Not possible here, so no test may count on it.
+    fn take_writers(&mut self) {}
+}
+
 /// Files in memory that programs can map, to share their bytes.
 pub struct MappedFiles {
     pub tree: Tree,
@@ -184,12 +236,7 @@ impl MappedFiles {
         if let Some(pages) = self.pages.get(&file) {
             return Ok(pages.clone());
         }
-        // SAFETY: the name is a string that ends with a zero, and the descriptor is new.
-        let pages = unsafe {
-            let fd = libc::memfd_create(c"toren-linux".as_ptr(), libc::MFD_CLOEXEC);
-            assert!(fd >= 0, "a file in memory");
-            File::from_raw_fd(fd)
-        };
+        let pages = memory_file();
         let mut data = vec![0; self.tree.metadata(file)?.size as usize];
         let n = self.tree.read_file(file, 0, &mut data)?;
         assert_eq!(n, data.len());

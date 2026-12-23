@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use super::memory::{Memories, Memory, is_in_memory};
 use super::wire::{Call, Wire};
 use crate::files::Hold;
 use crate::ram::{OpenFiles, PipeTable, ProgramTable};
 use crate::{
-    Connect, Connection, End, Files, HostError, LockOwner, Passed, Pipe, Pipes, Source, Status,
-    Terminal,
+    Connect, Connection, End, Files, HostError, LockOwner, Node, Passed, Pipe, Pipes, Source,
+    Status, Terminal,
 };
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -32,8 +33,10 @@ pub struct BadRequest;
 ///
 /// The host gives each process a number (see [`Group::call`]), and has to know for sure which one is asking.
 /// There can be several programs in a process, after `vfork`: only one of them runs.
-pub struct Group<F> {
+pub struct Group<F, M> {
     files: F,
+    /// Files that are not among the host's.
+    memories: Memories<M>,
     pipes: PipeTable,
     programs: ProgramTable,
     terminal: Terminal,
@@ -165,6 +168,9 @@ fn changes_something(call: &Call<'_>) -> bool {
         | Call::MoveOut { .. }
         | Call::NewNumbers
         | Call::IsReady { .. }
+        | Call::CreateMemory { .. }
+        | Call::Seals { .. }
+        | Call::AddSeals { .. }
         | Call::Terminal
         | Call::SetTerminal { .. }
         | Call::Sleep { .. } => false,
@@ -199,11 +205,12 @@ fn put_read(read: Result<usize, HostError>, buf: &[u8], out: &mut Vec<u8>) {
     read.map(|n| buf.get(..n).unwrap_or_default()).put(out);
 }
 
-impl<F: HasOpenFiles> Group<F> {
+impl<F: HasOpenFiles, M: Memory> Group<F, M> {
     /// With one program, `pid`, in the process 0. All programs are `user`'s.
-    pub fn new(files: F, pid: u32, user: u32) -> Group<F> {
+    pub fn new(files: F, pid: u32, user: u32) -> Group<F, M> {
         Group {
             files,
+            memories: Memories::default(),
             pipes: PipeTable::default(),
             programs: ProgramTable::new(pid, user),
             terminal: Terminal::default(),
@@ -269,6 +276,11 @@ impl<F: HasOpenFiles> Group<F> {
         self.pipes.is_empty()
     }
 
+    #[cfg(test)]
+    pub fn memories_are_empty(&self) -> bool {
+        self.memories.is_empty()
+    }
+
     /// Whether there is a process with this number, or will be: [`Call::Fork`] and [`Call::MoveOut`] make the
     /// number first.
     pub fn has_process(&self, process: u32) -> bool {
@@ -279,6 +291,95 @@ impl<F: HasOpenFiles> Group<F> {
     pub fn holds(&self, process: u32) -> usize {
         let process = self.processes.get(&process);
         process.map_or(0, |process| process.holds.len())
+    }
+
+    /// Memory of `file`, which is a file in memory that `process` holds, for pages that the program maps:
+    /// `len` bytes from `at`. Returns where in the file that memory starts, how long it is, and the memory. If
+    /// it ends too early, ask for the rest.
+    pub fn map_memory(
+        &mut self,
+        process: u32,
+        file: Node,
+        at: u64,
+        len: u64,
+        writable: bool,
+    ) -> Result<(u64, u64, &mut M), HostError> {
+        let holds = self.processes.get(&process).map(|own| &own.holds);
+        if !holds.is_some_and(|holds| holds.contains_key(&Hold::Node(file))) {
+            return Err(HostError::NotFound);
+        }
+        self.memories.map(file, at, len, writable)
+    }
+
+    /// Answer a call about a file in memory. Returns all others.
+    fn answer_memory<'a>(
+        &mut self,
+        process: u32,
+        call: Call<'a>,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<Call<'a>>, BadRequest> {
+        let own = self.processes.entry(process).or_default();
+        let memories = &mut self.memories;
+        let positions = self.files.open_files();
+        match call {
+            Call::CreateMemory {
+                permissions,
+                seals,
+                now,
+            } => {
+                let node = memories.create(permissions, seals, now);
+                own.add(Hold::Node(node));
+                Ok::<_, HostError>(node).put(out);
+            }
+            Call::Seals { file } => memories.seals(file).put(out),
+            Call::AddSeals { file, seals } => memories.add_seals(file, seals).put(out),
+            Call::Hold(hold @ Hold::Node(node)) if is_in_memory(node) => {
+                memories.hold(node);
+                own.add(hold);
+            }
+            Call::Metadata { node } if is_in_memory(node) => memories.metadata(node).put(out),
+            Call::ReadFile { file, offset, len } if is_in_memory(file) => {
+                let mut buf = piece(len);
+                put_read(memories.read(file, offset, &mut buf), &buf, out);
+            }
+            Call::WriteFile { file, offset, data } if is_in_memory(file) => {
+                memories.write(file, offset, data).put(out);
+            }
+            Call::SetSize { file, size } if is_in_memory(file) => {
+                memories.set_size(file, size).put(out);
+            }
+            Call::SetPermissions { node, permissions } if is_in_memory(node) => {
+                memories.set_permissions(node, permissions).put(out);
+            }
+            Call::SetModified { node, time } if is_in_memory(node) => {
+                memories.set_modified(node, time).put(out);
+            }
+            Call::ReadNext { open, file, len } if is_in_memory(file) => {
+                own.has(Hold::Open(open))?;
+                let mut buf = piece(len);
+                let position = &mut positions.state(open).position;
+                let read = memories.read(file, *position, &mut buf);
+                *position = position.saturating_add(read.unwrap_or(0) as u64);
+                put_read(read, &buf, out);
+            }
+            Call::WriteNext { open, file, data } if is_in_memory(file) => {
+                own.has(Hold::Open(open))?;
+                let position = &mut positions.state(open).position;
+                let written = memories.write(file, *position, data);
+                *position = position.saturating_add(written.unwrap_or(0) as u64);
+                written.put(out);
+            }
+            Call::Append { file, data } if is_in_memory(file) => {
+                let end = memories.metadata(file).map(|metadata| metadata.size);
+                let written = end.and_then(|end| {
+                    let n = memories.write(file, end, data)?;
+                    Ok((n, end.saturating_add(n as u64)))
+                });
+                written.put(out);
+            }
+            call => return Ok(Some(call)),
+        }
+        Ok(None)
     }
 
     fn process(&mut self, process: u32) -> &mut Process {
@@ -292,10 +393,15 @@ impl<F: HasOpenFiles> Group<F> {
         call: Call<'_>,
         out: &mut Vec<u8>,
     ) -> Result<(), BadRequest> {
+        let Some(call) = self.answer_memory(process, call, out)? else {
+            return Ok(());
+        };
         let own = self.processes.entry(process).or_default();
         let files = &mut self.files;
         let pipes = &mut self.pipes;
         match call {
+            // Answered above.
+            Call::CreateMemory { .. } | Call::Seals { .. } | Call::AddSeals { .. } => {}
             Call::Root => files.root().put(out),
             Call::Lookup { folder, name } => files.lookup(folder, name).put(out),
             Call::Metadata { node } => files.metadata(node).put(out),
@@ -577,6 +683,7 @@ impl<F: HasOpenFiles> Group<F> {
 
     fn release(&mut self, hold: Hold) {
         match hold {
+            Hold::Node(node) if is_in_memory(node) => self.memories.release(node),
             Hold::Node(node) => self.files.release(node),
             Hold::Open(open) => self.files.release_open(open),
             Hold::End(pipe, end) => self.pipes.release(pipe, end),
