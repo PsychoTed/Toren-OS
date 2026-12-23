@@ -8,9 +8,11 @@
 
 mod group;
 mod member;
+mod memory;
 #[cfg(test)]
 mod tests;
 mod wire;
 
 pub use group::{BadRequest, Group, HasOpenFiles};
 pub use member::{Channel, Member};
+pub use memory::{Memory, is_in_memory};

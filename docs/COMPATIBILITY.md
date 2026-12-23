@@ -199,8 +199,19 @@ Toren `tfs-server` owns that memory, in parts of 64 KiB ([ADR-0052](adr/0052-the
 * After the end of the file there are zeros. On Linux whole pages there give `SIGBUS`.
 
 Known differences from Linux, accepted for now: access times are not kept (like `noatime`), a private mapping is a copy
-made at `mmap`, a shared mapping cannot grow (`mremap`) or hold code that others see change, and shared memory without a
-file is copied by `fork`.
+made at `mmap`, a shared mapping cannot grow (`mremap`) or hold code that others see change, and `fallocate` only makes a file longer: it
+checks that there is room on the disk, but sets none aside.
+
+**Files in memory** (`memfd_create`) are what graphical programs share their pictures in. They belong to the service that the
+programs of one `linux` command share, so nothing of them reaches the disk
+([ADR-0054](adr/0054-files-in-memory-belong-to-the-programs-service.md)). Programs can seal them (`F_ADD_SEALS`). Shared memory
+without a file (`MAP_SHARED` with `MAP_ANONYMOUS`) is the same thing inside. Differences from Linux:
+
+* All of them in one `linux` command have about 60 MiB together, and the memory is taken when a program maps it or writes to it. More
+  gives `ENOMEM`.
+* A file that is made shorter keeps its memory until nobody has it, and gives zeros after its end instead of `SIGBUS`.
+* `F_SEAL_WRITE` gives `EBUSY` only if the program itself can still write to its pages. Another program that could loses them, and
+  gets `SIGSEGV` when it writes.
 
 Locks (`fcntl`, also those of the open file, and `flock`) hold between programs, and end when their owner
 does. Two programs that wait for each other's `fcntl` locks are not told so (`EDEADLK`); they wait
@@ -240,7 +251,8 @@ again when the service says that something changed. One that computes hears of a
 
 Known differences from Linux:
 
-* Shared anonymous memory (`MAP_SHARED`) is a copy after `fork`, so programs cannot talk through it yet.
+* A `futex` in shared memory wakes only threads of the same program, so locks between programs (`PTHREAD_PROCESS_SHARED`) do
+  not work yet.
 * Children of a program that ignores `SIGCHLD` still wait to be collected, and `wait4` reports no used
   processor time.
 * `setsid` makes a new group but no session: there is no controlling terminal and no job control.

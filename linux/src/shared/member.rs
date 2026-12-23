@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::group::{MAX_PIECE, NUMBERS};
+use super::memory::is_in_memory;
 use super::wire::{Call, Wire};
 use crate::files::Hold;
 use crate::{
@@ -417,6 +418,28 @@ impl<C: Channel> Files for Member<C> {
 
     fn find_lock(&mut self, file: Node, lock: Lock) -> Option<(Lock, u32)> {
         self.ask(&Call::FindLock { file, lock })
+    }
+
+    fn create_memory(&mut self, permissions: u16, seals: u32, now: u64) -> Result<Node, HostError> {
+        self.ask(&Call::CreateMemory {
+            permissions,
+            seals,
+            now,
+        })
+    }
+
+    fn seals(&mut self, file: Node) -> Result<u32, HostError> {
+        if !is_in_memory(file) {
+            return Err(HostError::NotSupported);
+        }
+        self.ask(&Call::Seals { file })
+    }
+
+    fn add_seals(&mut self, file: Node, seals: u32) -> Result<(), HostError> {
+        if !is_in_memory(file) {
+            return Err(HostError::NotSupported);
+        }
+        self.ask(&Call::AddSeals { file, seals })
     }
 
     fn sync(&mut self) -> Result<(), HostError> {

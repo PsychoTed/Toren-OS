@@ -222,7 +222,7 @@ structures! {
 variants! {
     HostError {
         0 Fault 1 NoMemory 2 Denied 3 NotSupported 4 Io 5 NotFound 6 Exists 7 NotFolder 8 IsFolder
-        9 NotEmpty 10 NoSpace 11 ReadOnly 12 TooLarge 13 Broken 14 BadName
+        9 NotEmpty 10 NoSpace 11 ReadOnly 12 TooLarge 13 Broken 14 BadName 15 Sealed
     }
     Kind { 0 File 1 Folder 2 Link 3 Socket }
     LockOwner { 0 Program 1 Open(0: open) 2 Whole(0: open) }
@@ -306,6 +306,9 @@ variants! {
         58 Terminal
         59 SetTerminal(terminal: terminal)
         60 Sleep(seen: seen)
+        61 CreateMemory(permissions: permissions, seals: seals, now: now)
+        62 Seals(file: file)
+        63 AddSeals(file: file, seals: seals)
     }
 }
 
@@ -591,4 +594,17 @@ pub enum Call<'a> {
     Sleep {
         seen: u64,
     }, // u64: how much has changed
+    /// Held once.
+    CreateMemory {
+        permissions: u16,
+        seals: u32,
+        now: u64,
+    }, // Result<Node>
+    Seals {
+        file: Node,
+    }, // Result<u32>
+    AddSeals {
+        file: Node,
+        seals: u32,
+    }, // Result<()>
 }

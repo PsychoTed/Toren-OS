@@ -71,6 +71,8 @@ pub enum HostError {
     Broken,
     /// The file name is not allowed there.
     BadName,
+    /// The file was sealed against that ([`Files::add_seals`]).
+    Sealed,
 }
 
 /// The host's name for a file, folder or link. It names the same object as long as the object
@@ -207,6 +209,27 @@ pub trait Files {
     ) -> Result<(), HostError>;
     /// A lock that is in the way of this one, and the number of the program that made it.
     fn find_lock(&mut self, file: Node, lock: Lock) -> Option<(Lock, u32)>;
+
+    /// A new empty file in memory, without a name and held once, made at the time `now`. Only these have
+    /// seals: Linux `F_SEAL_*`, which forbid some changes for good.
+    fn create_memory(
+        &mut self,
+        _permissions: u16,
+        _seals: u32,
+        _now: u64,
+    ) -> Result<Node, HostError> {
+        Err(HostError::NotSupported)
+    }
+    /// `NotSupported` for a file that has none, here and in `add_seals`.
+    fn seals(&mut self, _file: Node) -> Result<u32, HostError> {
+        Err(HostError::NotSupported)
+    }
+    /// Add to its seals, or `Sealed` when that was forbidden too. `BadName` for unknown ones. After
+    /// `F_SEAL_WRITE` no program can write to pages of it that it had mapped. The library adds that one only
+    /// when its own program has none.
+    fn add_seals(&mut self, _file: Node, _seals: u32) -> Result<(), HostError> {
+        Err(HostError::NotSupported)
+    }
 
     /// Everything written so far survives a crash.
     fn sync(&mut self) -> Result<(), HostError>;

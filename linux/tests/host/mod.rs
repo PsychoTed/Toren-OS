@@ -402,6 +402,36 @@ impl Tracee {
         Ok(())
     }
 
+    /// Map a part of a file of this system.
+    fn map_part(
+        &self,
+        addr: u64,
+        len: u64,
+        prot: Protection,
+        file: &File,
+        offset: u64,
+    ) -> Result<(), HostError> {
+        // The path is behind the system call instruction in the helper page.
+        let path = format!("/proc/{}/fd/{}\0", std::process::id(), file.as_raw_fd());
+        let name = HELPER + 8;
+        for (at, word) in (name..).step_by(8).zip(path.as_bytes().chunks(8)) {
+            let mut bytes = [0; 8];
+            bytes[..word.len()].copy_from_slice(word);
+            self.trace_at(libc::PTRACE_POKETEXT, at, u64::from_le_bytes(bytes))
+                .map_err(|_| HostError::Io)?;
+        }
+        let fd = self
+            .call(libc::SYS_open, [name, libc::O_RDWR as u64, 0, 0, 0, 0])
+            .map_err(|_| HostError::Io)?;
+        let flags = (libc::MAP_SHARED | libc::MAP_FIXED_NOREPLACE) as u64;
+        let result = self.change_memory(
+            libc::SYS_mmap,
+            [addr, len, linux_protection(prot), flags, fd, offset],
+        );
+        self.change_memory(libc::SYS_close, [fd, 0, 0, 0, 0, 0])?;
+        result
+    }
+
     fn change_memory(&self, number: libc::c_long, args: [u64; 6]) -> Result<(), HostError> {
         self.call(number, args)
             .map(drop)
@@ -473,26 +503,17 @@ impl Host for Tracee {
         prot: Protection,
         file: SharedFile,
     ) -> Result<(), HostError> {
-        let pages = self.shared().pages(file.node)?;
-        // The path is behind the system call instruction in the helper page.
-        let path = format!("/proc/{}/fd/{}\0", std::process::id(), pages.as_raw_fd());
-        let name = HELPER + 8;
-        for (at, word) in (name..).step_by(8).zip(path.as_bytes().chunks(8)) {
-            let mut bytes = [0; 8];
-            bytes[..word.len()].copy_from_slice(word);
-            self.trace_at(libc::PTRACE_POKETEXT, at, u64::from_le_bytes(bytes))
-                .map_err(|_| HostError::Io)?;
+        let writable = prot == Protection::ReadWrite;
+        let parts = self.shared().pages(file.node, file.offset, len, writable)?;
+        let mut at = addr;
+        for (pages, offset, len) in parts {
+            if let Err(e) = self.map_part(at, len, prot, &pages, offset) {
+                self.unmap(addr, at - addr)?;
+                return Err(e);
+            }
+            at += len;
         }
-        let fd = self
-            .call(libc::SYS_open, [name, libc::O_RDWR as u64, 0, 0, 0, 0])
-            .map_err(|_| HostError::Io)?;
-        let flags = (libc::MAP_SHARED | libc::MAP_FIXED_NOREPLACE) as u64;
-        let result = self.change_memory(
-            libc::SYS_mmap,
-            [addr, len, linux_protection(prot), flags, fd, file.offset],
-        );
-        self.change_memory(libc::SYS_close, [fd, 0, 0, 0, 0, 0])?;
-        result
+        Ok(())
     }
 
     fn unmap(&mut self, addr: u64, len: u64) -> Result<(), HostError> {

@@ -2,7 +2,7 @@
 
 use super::group::Group;
 use super::wire::{Call, Wire};
-use super::{BadRequest, Channel, HasOpenFiles, Member};
+use super::{BadRequest, Channel, HasOpenFiles, Member, Memory};
 use crate::files::{Hold, Object, Open};
 use crate::ram::{OpenFiles, Tree};
 use crate::*;
@@ -18,9 +18,27 @@ impl HasOpenFiles for Tree {
     }
 }
 
+struct NoMemory;
+
+impl Memory for NoMemory {
+    fn new(_: u64) -> Option<NoMemory> {
+        None
+    }
+
+    fn read(&self, _: u64, _: &mut [u8]) -> Result<(), HostError> {
+        Err(HostError::Io)
+    }
+
+    fn write(&self, _: u64, _: &[u8]) -> Result<(), HostError> {
+        Err(HostError::Io)
+    }
+
+    fn take_writers(&mut self) {}
+}
+
 /// A process of a group that is in the same program.
 #[derive(Clone)]
-struct Near(Rc<RefCell<Group<Tree>>>, u32);
+struct Near(Rc<RefCell<Group<Tree, NoMemory>>>, u32);
 
 impl Channel for Near {
     fn call(&mut self, request: &[u8], answer: &mut Vec<u8>) {
@@ -198,6 +216,8 @@ fn what_belongs_to_others() {
 fn hold() -> impl Strategy<Value = Hold> {
     prop_oneof![
         Just(Hold::Node(1)),
+        // The first file in memory.
+        Just(Hold::Node(1 << 63)),
         (1..4u64).prop_map(Hold::Open),
         (1..6u64, end()).prop_map(|(pipe, end)| Hold::End(pipe, end)),
         (1..6u64).prop_map(Hold::Listener),
@@ -261,6 +281,11 @@ fn call() -> impl Strategy<Value = Call<'static>> {
         Just(Call::CreatePipe),
         Just(Call::Open { flags: 0 }),
         Just(Call::CreateCounter { value: 1 }),
+        Just(Call::CreateMemory {
+            permissions: 0,
+            seals: 0,
+            now: 0
+        }),
         address.clone().prop_map(|address| Call::Bind { address }),
         address.prop_map(|address| Call::Connect {
             address,
@@ -282,7 +307,12 @@ fn call() -> impl Strategy<Value = Call<'static>> {
         (id, end()).prop_map(|(pipe, end)| Call::IsReady {
             source: Source::PipeChanged(pipe, end, 0)
         }),
-        (open, 0..9u64).prop_map(|(open, len)| Call::ReadNext { open, file: 2, len }),
+        (open.clone(), 0..9u64).prop_map(|(open, len)| Call::ReadNext { open, file: 2, len }),
+        open.prop_map(|open| Call::WriteNext {
+            open,
+            file: 1 << 63,
+            data: b"abc"
+        }),
         lock.clone().prop_map(|lock| Call::Lock { file: 2, lock }),
         lock.prop_map(|l| Call::Unlock {
             file: 2,
@@ -334,6 +364,7 @@ proptest! {
         (0..80).for_each(|process| group.process_ended(process));
         prop_assert_eq!(group.files().held(), 0);
         prop_assert!(group.files().opens.is_empty() && group.pipes_are_empty());
+        prop_assert!(group.memories_are_empty());
     }
 
     #[test]

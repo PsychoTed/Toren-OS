@@ -6,7 +6,7 @@
 use crate::file_calls::fill;
 use crate::layout::{self, bytes, words};
 use crate::memory::{Access, CHUNK, Place, SharedFile};
-use crate::{Clock, Errno, Files, Host, Process, Protection};
+use crate::{Clock, Errno, Files, Host, HostError, Process, Protection};
 use linux_raw_sys::{general as raw, prctl};
 
 pub(crate) type Reply = Result<u64, Errno>;
@@ -139,13 +139,21 @@ impl Process {
         } else {
             Place::Any(addr)
         };
-        // Anonymous memory is private also when it should be shared: a child gets a copy.
+        let shared = flags & raw::MAP_TYPE != raw::MAP_PRIVATE;
         let Some((node, writable)) = file else {
+            if shared {
+                return self.map_shared_memory(host, place, len, access);
+            }
             return self.memory.map(host, place, len, access);
         };
-        if flags & raw::MAP_TYPE != raw::MAP_PRIVATE {
+        if shared {
             if access.writable() && !writable {
                 return Err(Errno::EACCES);
+            }
+            let seals = host.files().seals(node).unwrap_or(0);
+            let writable = writable && seals & (raw::F_SEAL_WRITE | raw::F_SEAL_FUTURE_WRITE) == 0;
+            if access.writable() && !writable {
+                return Err(Errno::EPERM);
             }
             let file = SharedFile {
                 node,
@@ -173,6 +181,36 @@ impl Process {
             return Err(e);
         }
         Ok(start)
+    }
+
+    /// Memory that the children of this program will share: a file that nobody can open.
+    fn map_shared_memory(
+        &mut self,
+        host: &mut impl Host,
+        place: Place,
+        len: u64,
+        access: Access,
+    ) -> Reply {
+        let prot = access.only().filter(|p| *p != Protection::ReadExecute);
+        let now = host.now(Clock::Real);
+        let made = prot.map(|prot| Ok((prot, host.files().create_memory(0, 0, now)?)));
+        let (prot, node) = match made {
+            // No program can write to code, so a copy for each is as good. Where the host cannot do it they get
+            // one too.
+            None | Some(Err(HostError::NotSupported)) => {
+                return self.memory.map(host, place, len, access);
+            }
+            Some(made) => made?,
+        };
+        let file = SharedFile {
+            node,
+            offset: 0,
+            writable: true,
+        };
+        let mapped = self.memory.map_file(host, place, len, prot, file);
+        // From here on the mapping holds it.
+        host.files().release(node);
+        mapped
     }
 
     pub(crate) fn mprotect(

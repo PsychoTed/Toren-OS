@@ -7,6 +7,7 @@ use crate::files::{CHANGEABLE, Device, Object, Open, drop_locks};
 use crate::layout::{self, Stat, bytes, words};
 use crate::memory::{CHUNK, check_user};
 use crate::paths::{Found, Location, allowed, resolve};
+use crate::shared::is_in_memory;
 use crate::{
     Clock, End, Entry, Errno, Files, Host, HostError, Kind, Metadata, Node, OpenFile, OpenState,
     Pipes, Process, Source, Stream, Terminal,
@@ -884,8 +885,70 @@ impl Process {
             | raw::F_OFD_GETLK
             | raw::F_OFD_SETLK
             | raw::F_OFD_SETLKW) => self.fcntl_lock(host, fd, command, arg),
+            command @ (raw::F_GET_SEALS | raw::F_ADD_SEALS) => {
+                let writable = open.writable();
+                let Object::File(node) = open.object else {
+                    return Err(Errno::EINVAL);
+                };
+                self.seals(host, node, writable, command == raw::F_ADD_SEALS, int(arg))
+            }
             _ => Err(Errno::EINVAL),
         }
+    }
+
+    fn seals(
+        &mut self,
+        host: &mut impl Host,
+        file: Node,
+        writable: bool,
+        add: bool,
+        new: u32,
+    ) -> Reply {
+        let seals = match host.files().seals(file) {
+            Err(HostError::NotSupported) => return Err(Errno::EINVAL),
+            seals => seals?,
+        };
+        if !add {
+            return Ok(seals.into());
+        }
+        if !writable {
+            return Err(Errno::EPERM);
+        }
+        let ends_writing = new & !seals & raw::F_SEAL_WRITE != 0 && seals & raw::F_SEAL_SEAL == 0;
+        if ends_writing && self.memory.may_write_to(file) {
+            return Err(Errno::EBUSY);
+        }
+        host.files().add_seals(file, new)?;
+        Ok(0)
+    }
+
+    /// The name is only checked: there is no `/proc/self/maps` that could show it.
+    pub(crate) fn memfd_create(&mut self, host: &mut impl Host, name: u64, flags: u64) -> Reply {
+        /// Linux puts `memfd:` before it, and that has to fit in a file name.
+        const LONGEST_NAME: u64 = 249;
+        let flags = int(flags);
+        let run = flags & (raw::MFD_EXEC | raw::MFD_NOEXEC_SEAL);
+        let known = raw::MFD_CLOEXEC | raw::MFD_ALLOW_SEALING;
+        if flags & !(known | run) != 0 || run == raw::MFD_EXEC | raw::MFD_NOEXEC_SEAL {
+            return Err(Errno::EINVAL);
+        }
+        let name = self.memory.read_text(host, name, LONGEST_NAME + 1)?;
+        if name.len() as u64 > LONGEST_NAME {
+            return Err(Errno::EINVAL);
+        }
+        self.files.check_room(1, self.open_files())?;
+        let (permissions, seals) = match run {
+            raw::MFD_NOEXEC_SEAL => (0o666, raw::F_SEAL_EXEC),
+            _ if flags & raw::MFD_ALLOW_SEALING != 0 => (0o777, 0),
+            _ => (0o777, raw::F_SEAL_SEAL),
+        };
+        let now = host.now(Clock::Real);
+        // Held once, by the open file from here on.
+        let node = host.files().create_memory(permissions, seals, now)?;
+        let open = Open::new(host, Object::File(node), raw::O_RDWR);
+        // There is room, as checked above.
+        let close_on_exec = flags & raw::MFD_CLOEXEC != 0;
+        self.files.open(open, self.open_files(), close_on_exec)
     }
 
     pub(crate) fn ioctl(&mut self, host: &mut impl Host, fd: u64, request: u64, arg: u64) -> Reply {
@@ -1560,6 +1623,45 @@ impl Process {
         match open.object {
             Object::File(node) if open.writable() => host.files().set_size(node, size)?,
             _ => return Err(Errno::EINVAL),
+        }
+        Ok(0)
+    }
+
+    /// Only to make the file longer. Room on the disk is not set aside, but it is checked that there is
+    /// some: the disk is one that writes nothing in place, so the promise of Linux could not be kept.
+    pub(crate) fn fallocate(
+        &mut self,
+        host: &mut impl Host,
+        fd: u64,
+        mode: u64,
+        offset: u64,
+        len: u64,
+    ) -> Reply {
+        let open = self.files.get(fd)?;
+        if offset > i64::MAX as u64 || len == 0 || len > i64::MAX as u64 {
+            return Err(Errno::EINVAL);
+        }
+        if int(mode) != 0 {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        if !open.writable() {
+            return Err(Errno::EBADF);
+        }
+        let node = match open.object {
+            Object::File(node) => node,
+            Object::Pipe(..) => return Err(Errno::ESPIPE),
+            _ => return Err(Errno::ENODEV),
+        };
+        let end = offset.saturating_add(len);
+        if end > i64::MAX as u64 {
+            return Err(Errno::EFBIG);
+        }
+        let size = host.files().metadata(node)?.size;
+        if end > size {
+            if !is_in_memory(node) && end.saturating_sub(size) > host.files().space().1 {
+                return Err(Errno::ENOSPC);
+            }
+            host.files().set_size(node, end)?;
         }
         Ok(0)
     }
