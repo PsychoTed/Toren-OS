@@ -971,6 +971,10 @@ the last byte, and the right stick must hold one whole file and no change outsid
 The QEMU case `usb-net` boots Toren with a USB network adapter on a network inside QEMU. `tests/usb_net.py` waits for the
 address, pings the router, unplugs the adapter, plugs it in again and pings once more.
 
+In the QEMU case `network-time` the script itself is the network (`tests/net_time.py`): it hands out an address, names
+itself as time server and answers with a time in 2031, each time after a stranger's answer with another one. The kernel's
+line in the log and the shell's `time` must show 2031, after one question.
+
 The case `driver-vm-usb` runs the same script: there the adapter must reach Toren through Linux in the driver VM, on AMD
 virtualization that QEMU emulates. `driver-vm` waits for Linux to start, and `install-virtio` ends by starting it from the installed
 disk. The other cases have no guest on their medium. `make test-driver-vm-emulated` and `make test-driver-vm` (with KVM) run
