@@ -1146,6 +1146,9 @@ pub fn test_user_protect() -> bool {
 pub fn test_user_copy() -> bool {
     use crate::cap::{flags, rights};
     use process::ExitStatus::Exited;
+    if cfg!(not(target_arch = "x86_64")) {
+        return false; // There is no call 57 yet (tests/aarch64-selftests.txt).
+    }
     let Some(Target::Module(module)) = find_any("elftest") else { return false };
     let threads = crate::sched::list().len();
     let (kept, promised) = (crate::selftest::kept_frames(), crate::mm::frame::promised());
