@@ -273,6 +273,12 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             .collect()
     }
 
+    /// How many programs run.
+    #[cfg(test)]
+    pub fn places(&self) -> usize {
+        self.places.len()
+    }
+
     #[cfg(test)]
     pub fn pipes_are_empty(&self) -> bool {
         self.pipes.is_empty()
@@ -643,8 +649,11 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 if place == process || self.programs.parent(child) != pid {
                     return Err(BadRequest);
                 }
-                self.places.remove(&child);
-                self.programs.forget(child);
+                // Also those that it started and that borrow its process.
+                for (pid, _) in self.places.extract_if(.., |_, other| *other == place) {
+                    files.open_files().locks.release_program(pid);
+                    self.programs.forget(pid);
+                }
                 let holds = self.processes.remove(&place).unwrap_or_default().holds;
                 let own = self.process(process);
                 for (hold, count) in holds {
@@ -703,10 +712,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
     }
 
     fn end(&mut self, pid: u32, status: Status) {
-        self.files
-            .open_files()
-            .locks
-            .release(|holder, owner| holder == pid && owner == LockOwner::Program);
+        self.files.open_files().locks.release_program(pid);
         self.places.remove(&pid);
         self.programs.end(pid, status);
     }

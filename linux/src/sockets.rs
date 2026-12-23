@@ -379,8 +379,12 @@ impl Process {
             if let Some(connection) = host.pipes().accept(listener) {
                 break (socket.name.clone(), connection);
             }
-            let seen = host.pipes().listener(listener).changes;
-            let source = Source::ListenerChanged(listener, seen);
+            let state = host.pipes().listener(listener);
+            if state.waiting > 0 || !state.listening {
+                // Another program did that just now. The count has it already, so nothing would end a wait.
+                continue;
+            }
+            let source = Source::ListenerChanged(listener, state.changes);
             if !self.wait(host, &[source], deadline)? {
                 return Err(Errno::EAGAIN);
             }
@@ -774,7 +778,7 @@ impl Process {
             if let Some(value) = host.pipes().take(counter, one) {
                 break value;
             }
-            self.wait_counter(host, counter, flags)?;
+            self.wait_counter(host, counter, flags, |now| now > 0)?;
         };
         self.memory.write(host, addr, &value.to_le_bytes())?;
         Ok(8)
@@ -795,27 +799,120 @@ impl Process {
             return Err(Errno::EINVAL);
         }
         while !host.pipes().add(counter, value) {
-            self.wait_counter(host, counter, flags)?;
+            let has_room = |now: u64| now.checked_add(value).is_some_and(|sum| sum != u64::MAX);
+            self.wait_counter(host, counter, flags, has_room)?;
         }
         Ok(8)
     }
 
+    /// Wait for a change, if the value is not already one to go on with.
     fn wait_counter(
         &mut self,
         host: &mut impl Host,
         counter: u64,
         flags: u32,
+        goes_on: impl Fn(u64) -> bool,
     ) -> Result<(), Errno> {
-        let changes = host.pipes().counter(counter).changes;
+        let state = host.pipes().counter(counter);
+        if goes_on(state.value) {
+            // Another program changed it just now, and the count has that already.
+            return Ok(());
+        }
         let deadline = if flags & raw::O_NONBLOCK != 0 {
             0
         } else {
             u64::MAX
         };
-        if self.wait(host, &[Source::CounterChanged(counter, changes)], deadline)? {
+        if self.wait(
+            host,
+            &[Source::CounterChanged(counter, state.changes)],
+            deadline,
+        )? {
             Ok(())
         } else {
             Err(Errno::EAGAIN)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::file_calls::tests::{DATA, start};
+    use crate::host::testing::{Other, TestHost, syscall};
+    use crate::ram::PipeTable;
+    use crate::{Address, Connect, Host, Outcome, Peer, Pipes, Process, Registers};
+    use linux_raw_sys::general as raw;
+
+    const AT: u64 = DATA + 0xE00;
+
+    fn call(p: &mut Process, host: &mut TestHost, number: u32, args: [u64; 3]) -> u64 {
+        let [rdi, rsi, rdx] = args;
+        let mut registers = Registers {
+            rax: number.into(),
+            rdi,
+            rsi,
+            rdx,
+            ..Registers::default()
+        };
+        assert_eq!(syscall(p, host, &mut registers), Outcome::Continue);
+        registers.rax
+    }
+
+    /// Whatever moment another program chooses, one that waits for it goes on.
+    fn at_any_moment(
+        prepare: impl Fn(&mut Process, &mut TestHost),
+        other: Other,
+        number: u32,
+        args: [u64; 3],
+        result: u64,
+    ) {
+        for uses in 0..12 {
+            let mut host = TestHost::default();
+            let mut p = start(&mut host);
+            prepare(&mut p, &mut host);
+            host.other = Some((uses, other));
+            assert_eq!(
+                call(&mut p, &mut host, number, args),
+                result,
+                "after {uses}"
+            );
+        }
+    }
+
+    #[test]
+    fn others_come_at_any_moment() {
+        let name = b"\0door";
+        let listen = |p: &mut Process, host: &mut TestHost| {
+            let address = [&[1, 0], &name[..]].concat();
+            host.write_memory(AT, &address).unwrap();
+            assert_eq!(call(p, host, raw::__NR_socket, [1, 1, 0]), 3);
+            let bind = [3, AT, address.len() as u64];
+            assert_eq!(call(p, host, raw::__NR_bind, bind), 0);
+            assert_eq!(call(p, host, raw::__NR_listen, [3, 1, 0]), 0);
+        };
+        let connect = |pipes: &mut PipeTable| {
+            let from = Peer {
+                name: b""[..].into(),
+                program: 2,
+            };
+            let done = pipes.connect(&Address::Name(b"door".to_vec()), from);
+            assert!(matches!(done, Ok(Connect::Done(_))));
+        };
+        at_any_moment(listen, connect, raw::__NR_accept, [3, 0, 0], 4);
+
+        // The host numbers from 1.
+        let counter = |p: &mut Process, host: &mut TestHost| {
+            assert_eq!(call(p, host, raw::__NR_eventfd2, [0; 3]), 3);
+        };
+        let add = |pipes: &mut PipeTable| assert!(pipes.add(1, 5));
+        at_any_moment(counter, add, raw::__NR_read, [3, AT, 8], 8);
+
+        let full = |p: &mut Process, host: &mut TestHost| {
+            counter(p, host);
+            assert!(host.pipes.add(1, u64::MAX - 1));
+            host.write_memory(AT, &1u64.to_le_bytes()).unwrap();
+        };
+        let take = |pipes: &mut PipeTable| assert_eq!(pipes.take(1, false), Some(u64::MAX - 1));
+        at_any_moment(full, take, raw::__NR_write, [3, AT, 8], 8);
     }
 }
