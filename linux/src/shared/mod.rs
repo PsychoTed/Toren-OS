@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! What Linux programs share after `fork`: open files, pipes, sockets, locks and each other.
+//!
+//! Each program has the library, and with it all that is its own, in its own process. The rest is in one
+//! [`Group`]. A host puts it where all its programs can reach it (on Toren in a service), and gives each
+//! program a [`Member`], which turns what the library asks the host into messages for the group.
+
+mod group;
+mod member;
+#[cfg(test)]
+mod tests;
+mod wire;
+
+pub use group::{BadRequest, Group, HasOpenFiles};
+pub use member::{Channel, Member};

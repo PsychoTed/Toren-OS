@@ -6,13 +6,47 @@ use crate::paths::Location;
 use crate::ready::Epoll;
 use crate::sockets::Socket;
 use crate::{
-    Counter, End, Entry, Errno, Files, Host, LockOwner, Node, OpenFile, Passed, Pipe, Pipes, Stream,
+    Counter, End, Entry, Errno, Files, Host, Listener, LockOwner, Node, OpenFile, Passed, Pipe,
+    Pipes, Stream,
 };
 use alloc::vec::Vec;
 use linux_raw_sys::general as raw;
 
 /// The flags that `fcntl(F_SETFL)` can change.
 pub const CHANGEABLE: u32 = raw::O_APPEND | raw::O_NONBLOCK;
+
+/// Something of the host's that a program holds.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Hold {
+    Node(Node),
+    Open(OpenFile),
+    End(Pipe, End),
+    Listener(Listener),
+    Counter(Counter),
+}
+
+impl Hold {
+    /// Hold it once more.
+    fn add(self, host: &mut impl Host) {
+        match self {
+            Hold::Node(node) => host.files().hold(node),
+            Hold::Open(open) => host.files().hold_open(open),
+            Hold::End(pipe, end) => host.pipes().hold(pipe, end),
+            Hold::Listener(listener) => host.pipes().hold_listener(listener),
+            Hold::Counter(counter) => host.pipes().hold_counter(counter),
+        }
+    }
+
+    pub(crate) fn release(self, host: &mut impl Host) {
+        match self {
+            Hold::Node(node) => host.files().release(node),
+            Hold::Open(open) => host.files().release_open(open),
+            Hold::End(pipe, end) => host.pipes().release(pipe, end),
+            Hold::Listener(listener) => host.pipes().release_listener(listener),
+            Hold::Counter(counter) => host.pipes().release_counter(counter),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Device {
@@ -51,16 +85,23 @@ impl Object {
         }
     }
 
+    /// What it holds of the host's.
+    pub(crate) fn holds(&self) -> impl Iterator<Item = Hold> {
+        let (one, socket) = match self {
+            Object::File(node) => (Some(Hold::Node(*node)), None),
+            Object::Folder(location) => (Some(Hold::Node(location.node())), None),
+            Object::Pipe(pipe, end) => (Some(Hold::End(*pipe, *end)), None),
+            Object::Socket(socket) => (None, Some(socket)),
+            Object::Counter { counter, .. } => (Some(Hold::Counter(*counter)), None),
+            Object::Console { .. } | Object::Device(_) | Object::Epoll(_) => (None, None),
+        };
+        one.into_iter()
+            .chain(socket.into_iter().flat_map(Socket::holds))
+    }
+
     /// Hold the host's things once more.
     pub fn hold(&self, host: &mut impl Host) {
-        match self {
-            Object::File(node) => host.files().hold(*node),
-            Object::Folder(location) => host.files().hold(location.node()),
-            Object::Pipe(pipe, end) => host.pipes().hold(*pipe, *end),
-            Object::Socket(socket) => socket.hold(host),
-            Object::Counter { counter, .. } => host.pipes().hold_counter(*counter),
-            Object::Console { .. } | Object::Device(_) | Object::Epoll(_) => {}
-        }
+        self.holds().for_each(|hold| hold.add(host));
     }
 
     /// Give them back.
@@ -82,14 +123,7 @@ impl Object {
     }
 
     fn release_own(&self, host: &mut impl Host) {
-        match self {
-            Object::File(node) => host.files().release(*node),
-            Object::Folder(location) => host.files().release(location.node()),
-            Object::Pipe(pipe, end) => host.pipes().release(*pipe, *end),
-            Object::Socket(socket) => socket.release(host),
-            Object::Counter { counter, .. } => host.pipes().release_counter(*counter),
-            Object::Console { .. } | Object::Device(_) | Object::Epoll(_) => {}
-        }
+        self.holds().for_each(|hold| hold.release(host));
     }
 }
 
@@ -131,6 +165,11 @@ impl Open {
             listing: None,
             ..self.clone()
         })
+    }
+
+    /// What it holds of the host's.
+    pub(crate) fn holds(&self) -> impl Iterator<Item = Hold> {
+        core::iter::once(Hold::Open(self.shared)).chain(self.object.holds())
     }
 
     /// The same, for one more program.
@@ -246,6 +285,14 @@ impl Descriptors {
                 Object::Folder(location) => Some(location),
                 _ => None,
             })
+    }
+
+    /// What all of them hold of the host's.
+    pub(crate) fn holds(&self) -> impl Iterator<Item = Hold> {
+        self.opens
+            .iter()
+            .flatten()
+            .flat_map(|(open, _)| open.holds())
     }
 
     /// Hold every open file once more, for a copy of the table.
