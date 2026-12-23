@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use crate::files::Open;
-use crate::{Info, Registers, SharedFile, Terminal};
+use crate::{Info, Registers, SharedFile, Terminal, Timer};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -274,14 +274,15 @@ pub struct Received {
     pub rest: usize,
 }
 
-/// The host's name for a counter, which `eventfd` makes.
+/// The host's name for a counter, which `eventfd` makes. One of `timerfd` has a timer, and no value.
 pub type Counter = u64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CounterState {
     pub value: u64,
-    /// Counts every change of the value.
+    /// Counts every change of the value and the timer.
     pub changes: u64,
+    pub timer: Timer,
 }
 
 /// The host's name for a socket with an address, which programs can connect to while it listens.
@@ -369,6 +370,10 @@ pub trait Pipes {
     fn add(&mut self, counter: Counter, value: u64) -> bool;
     /// Take everything, or `one`. `None` if the value is 0.
     fn take(&mut self, counter: Counter, one: bool) -> Option<u64>;
+    /// Set the timer, and return how it was. The host only keeps it: nothing happens when it rings.
+    fn set_timer(&mut self, counter: Counter, timer: Timer) -> Timer;
+    /// How often the timer has rung until `now`. Those are over then ([`Timer::at`]).
+    fn take_rings(&mut self, counter: Counter, now: u64) -> u64;
     fn hold_counter(&mut self, counter: Counter);
     fn release_counter(&mut self, counter: Counter);
 
@@ -465,6 +470,8 @@ pub enum Source {
     Child(Children),
     /// [`Files::lock`] has nothing in its way.
     Unlocked(Node, Lock),
+    /// This time of [`Clock::Monotonic`] is there. The library never asks the host for it.
+    Time(u64),
 }
 
 /// Floating point and vector registers.

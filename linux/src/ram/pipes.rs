@@ -4,7 +4,7 @@
 
 use crate::{
     Address, Connect, Connection, Counter, CounterState, End, HostError, Listener, ListenerState,
-    Passed, Peer, Pipe, PipeState, Pipes, Received, Source,
+    Passed, Peer, Pipe, PipeState, Pipes, Received, Source, Timer,
 };
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
@@ -34,6 +34,7 @@ struct Value {
     value: u64,
     changes: u64,
     holders: u32,
+    timer: Timer,
 }
 
 struct Door {
@@ -234,14 +235,19 @@ impl Pipes for PipeTable {
             value,
             changes: 0,
             holders: 1,
+            timer: Timer::default(),
         };
         self.counters.insert(self.next, value);
         Ok(self.next)
     }
 
     fn counter(&mut self, counter: Counter) -> CounterState {
-        let Value { value, changes, .. } = self.counters[&counter];
-        CounterState { value, changes }
+        let counter = &self.counters[&counter];
+        CounterState {
+            value: counter.value,
+            changes: counter.changes,
+            timer: counter.timer,
+        }
     }
 
     fn add(&mut self, counter: Counter, value: u64) -> bool {
@@ -251,7 +257,7 @@ impl Pipes for PipeTable {
             return false;
         };
         counter.value = sum;
-        counter.changes += 1;
+        counter.changes = counter.changes.wrapping_add(1);
         true
     }
 
@@ -262,8 +268,25 @@ impl Pipes for PipeTable {
         }
         let taken = if one { 1 } else { counter.value };
         counter.value -= taken;
-        counter.changes += 1;
+        counter.changes = counter.changes.wrapping_add(1);
         Some(taken)
+    }
+
+    fn set_timer(&mut self, counter: Counter, timer: Timer) -> Timer {
+        let counter = self.counters.get_mut(&counter).expect("a counter");
+        counter.changes = counter.changes.wrapping_add(1);
+        core::mem::replace(&mut counter.timer, timer)
+    }
+
+    fn take_rings(&mut self, counter: Counter, now: u64) -> u64 {
+        let counter = self.counters.get_mut(&counter).expect("a counter");
+        let (rings, timer) = counter.timer.at(now);
+        if rings != 0 {
+            // Each of them was a change already.
+            counter.changes = counter.changes.wrapping_add(rings);
+            counter.timer = timer;
+        }
+        rings
     }
 
     fn hold_counter(&mut self, counter: Counter) {

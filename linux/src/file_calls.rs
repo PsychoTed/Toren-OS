@@ -213,7 +213,10 @@ impl Process {
                 return Ok(Object::Pipe(*pipe, end));
             }
             // As on Linux, these can only be passed on.
-            Object::Socket(_) | Object::Counter { .. } | Object::Epoll(_) => {
+            Object::Socket(_)
+            | Object::Counter { .. }
+            | Object::Timer { .. }
+            | Object::Epoll(_) => {
                 return Err(Errno::ENXIO);
             }
             Object::Console { .. } | Object::Device(_) => {}
@@ -504,6 +507,9 @@ impl Process {
         {
             return self.read_counter(host, counter, one_by_one, flags, [addr, len]);
         }
+        if let Object::Timer { counter, .. } = file {
+            return self.read_timer(host, counter, flags, [addr, len]);
+        }
         let len = len.min(MAX_TRANSFER);
         let mut buf = Vec::new();
         let all = self.call().all;
@@ -570,6 +576,9 @@ impl Process {
         if let Object::Counter { counter, .. } = file {
             return self.write_counter(host, counter, flags, [addr, len]);
         }
+        if matches!(file, Object::Timer { .. }) {
+            return Err(Errno::EINVAL);
+        }
         if matches!(&file, Object::Socket(socket) if socket.connection().is_none()) {
             return Err(Errno::ENOTCONN);
         }
@@ -622,6 +631,7 @@ impl Process {
             | Object::Pipe(..)
             | Object::Socket(_)
             | Object::Counter { .. }
+            | Object::Timer { .. }
             | Object::Epoll(_) => Err(Errno::ESPIPE),
             _ => Ok(offset),
         }
@@ -782,7 +792,10 @@ impl Process {
             Object::Console { .. } | Object::Pipe(..) | Object::Socket(_) => {
                 return Err(Errno::ESPIPE);
             }
-            Object::Device(_) | Object::Counter { .. } | Object::Epoll(_) => return Ok(0),
+            Object::Device(_)
+            | Object::Counter { .. }
+            | Object::Timer { .. }
+            | Object::Epoll(_) => return Ok(0),
             Object::File(node) => host.files().metadata(*node)?.size,
             Object::Folder(_) => i64::MAX as u64,
         };
@@ -1085,7 +1098,7 @@ impl Process {
                 gid: user,
                 ..Stat::default()
             },
-            Object::Counter { .. } | Object::Epoll(_) => Stat {
+            Object::Counter { .. } | Object::Timer { .. } | Object::Epoll(_) => Stat {
                 dev: 5,
                 ino: 1,
                 nlink: 1,
@@ -2180,6 +2193,9 @@ pub mod tests {
         raw::__NR_setsockopt,
         raw::__NR_eventfd,
         raw::__NR_eventfd2,
+        raw::__NR_timerfd_create,
+        raw::__NR_timerfd_settime,
+        raw::__NR_timerfd_gettime,
         raw::__NR_select,
         raw::__NR_pselect6,
         raw::__NR_epoll_create,

@@ -39,6 +39,7 @@ mod sockets;
 mod stack;
 mod terminal;
 mod threads;
+mod timer_files;
 
 pub use elf::{ElfError, Image, Segment};
 pub use errno::Errno;
@@ -56,3 +57,4 @@ pub use process::{Config, LoadError, Outcome, Process, Program, Registers, Start
 pub use signal_calls::Fault;
 pub use signals::{Detail, Info};
 pub use terminal::Terminal;
+pub use timer_files::Timer;

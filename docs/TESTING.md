@@ -935,7 +935,7 @@ of the address space equal to what the host really mapped, over random sequences
 runs leave (kind, permissions, contents). A row of about 75 BusyBox commands, each starting with what the
 one before it left, shows that ordinary tools work; BusyBox (GPL) is only run, from the package
 `busybox-static`. `signals` prints what signal handlers see and how waits end, and `pipes` what pipes
-answer. `processes` does it for `fork`, `wait4`, `execve`, groups and the signals between programs, and
+answer. `timers` does it for `timerfd`, `processes` for `fork`, `wait4`, `execve`, groups and the signals between programs, and
 `threads` for threads, `futex` and signals to one thread, `sockets` for pairs of sockets, `eventfd`, `select` and
 `epoll`, `names` for sockets that programs find by name, `memfd` for files in memory and what programs seal them against, `locks` for file locks, among them four programs that add to one number under a lock. About 40 lines of
 BusyBox shell (pipelines, background jobs, traps, scripts) run on top of that. Then come programs as Ubuntu
@@ -964,7 +964,7 @@ It needs the Rust target `x86_64-unknown-linux-musl`.
 
 The QEMU case `linux-shell` is about several programs at once. BusyBox (from the package `busybox-static`, only run) runs
 `tests/linux_shell.sh` on Toren and on the host, and both must print the same: pipelines, shared open files, how programs end, background
-jobs and signals, and then `processes`, `pipes`, `locks`, `sockets` and `passing`. The programs are copied from a FAT
+jobs and signals, and then `processes`, `pipes`, `locks`, `sockets`, `timers` and `passing`. The programs are copied from a FAT
 partition to Toren's files.
 
 The QEMU case `linux-wine` runs a small Windows program (`linux/tests/programs/windows.rs`) through Wine, on Toren and on the

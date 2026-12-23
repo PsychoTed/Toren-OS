@@ -1567,6 +1567,7 @@ if grep -q '^linux-shell ' <<< "$selected"; then
 linux-pipes pipes pie
 linux-locks locks static
 linux-sockets sockets static
+linux-timers timers static
 linux-names names static
 linux-passing passing static"
     cp tests/linux_shell.sh "$LINUX_SHELL/script"
