@@ -21,7 +21,7 @@ x86-64 work and is not part of the 0.5 goal.
 | USB with keyboard, mouse and hubs | works in QEMU, with the same driver process as on x86-64 |
 | Storage | the virtio, AHCI and NVMe driver processes pass their tests; a disk pool has not been tried |
 | Real-time clock | not yet: `date` has no reading |
-| Raspberry Pi 5 | never tried |
+| Raspberry Pi 5 | starts to the prompt on all four cores (text, 8 GB). USB through RP1 is written, not tried on a Pi yet |
 
 ## Run and test
 
@@ -73,10 +73,8 @@ Cortex-A76, GICv2, device tree and no ACPI.
 
 ## Next
 
-1. **Raspberry Pi 5**, with the monitor as the only debug output: see below.
-2. **Its PCIe and USB.** The driver process is there, but the host is not one the kernel accepts yet: it is not a
-   generic ECAM host, its DMA is not coherent (buffers need uncached mappings or cache maintenance), and a device
-   sees memory at other addresses than the CPU does.
+1. **Raspberry Pi 5: USB** on the real chip, and interrupts for it. Then the desktop with CPU rendering.
+2. **Storage on the Pi**: its SD card controller has no driver.
 3. **Graphics** (V3D 7.1): a route is not chosen.
 4. **Linux programs.** Toren runs x86-64 ones through a library of its own (`linux-runtime`). On the Pi they have to
    be aarch64 programs, and the library has to be ported first: it has x86-64 entry code and uses the x86-64 system
@@ -84,7 +82,7 @@ Cortex-A76, GICv2, device tree and no ACPI.
 
 ## Raspberry Pi 5: what is known
 
-Read from sources, not tried. BCM2712: four Cortex-A76 (no pointer authentication or BTI), GIC-400 (a GICv2) at
+BCM2712: four Cortex-A76 (no pointer authentication or BTI), GIC-400 (a GICv2) at
 `0x10_7fff9000`, a PL011 debug port at `0x10_7d001000` on its own three-pin connector, PSCI through `smc`. USB, Ethernet and
 the GPIO header sit in the RP1 chip behind PCIe.
 
@@ -101,9 +99,17 @@ the GPIO header sit in the RP1 chip behind PCIe.
   and the card and starts Limine, which stops there because a Cortex-A53 has no VHE (a Cortex-A76 does). The same
   card starts to the shell in `virt` with U-Boot built for that. The kernel's device tree reader finds the serial port,
   the interrupt controller, the timer, PSCI and the cores in the Pi 5's own device trees.
-- **First try on a Pi 5 (2026-12-23):** the firmware and U-Boot started, with only U-Boot's picture in the corner, then
-  a black screen. The firmware gives 16-bit color whatever U-Boot asks for, unless `config.txt` says
-  `framebuffer_depth=32`. U-Boot has no text in 16-bit color by default, and Toren's console needs 24 or 32. The
-  same in QEMU's Pi 3B with 16-bit color forced. The card image now asks for 32; not yet tried on the Pi.
-- **To expect the first time Toren starts:** text on the monitor, no keyboard. Memory order, caches and the real interrupt
-  controller are what QEMU cannot show.
+- **What it took to get to the prompt (2026-12-23),** with a photo of the screen as the only trace:
+  - The firmware gives 16-bit color whatever U-Boot asks for, unless `config.txt` says `framebuffer_depth=32`. U-Boot
+    has no text in 16-bit color by default, and Toren's console needs 24 or 32.
+  - Limine 11.4.1 turns on the E2H mode of EL2 with the MMU on. That changes how the page table registers are read, and
+    the Pi stops there. So does `virt` with 8 GB. `tools/limine-el2-mmu-off.patch` turns the MMU off around it. Limine
+    12.12.0 has the same fault. Until it is fixed there, the card needs a Limine built with the patch.
+  - U-Boot maps the framebuffer cached and Limine keeps that, so what the kernel drew before its own page tables stayed
+    in the cache. `arch::show_pixels` writes it out.
+- **USB** (`arch/aarch64/rp1.rs`). With `pciex4_reset=0` the firmware leaves the PCIe link to RP1 up, so the kernel only
+  checks its windows. Each of RP1's two xHCI controllers becomes a PCI function whose configuration space is a page of
+  memory, and the ordinary driver process gets it. DMA memory is mapped uncached, and devices see it
+  0x10_0000_0000 higher. Interrupts are not routed yet: the drivers look at every timer tick (100 a second). In QEMU the
+  same path runs with a stand-in controller; the RP1 part itself can only be tried on a Pi.
+- **Random numbers** (`arch/aarch64/rng.rs`): the chip's RNG200 seeds the kernel's generator, as RDSEED does on x86-64.

@@ -4,6 +4,9 @@
 #   make check-arm user-arm
 #   UBOOT=u-boot.bin PI_FIRMWARE=DIR LIMINE_DIR=vendor/limine tools/pi5-image.sh IMAGE "BOOT LINE"
 #
+# LIMINE_DIR holds a BOOTAA64.EFI built from Limine's source with tools/limine-el2-mmu-off.patch
+# (docs/AARCH64.md): the released one stops on a Pi 5.
+#
 # Neither of these two is in the repository, and neither is part of Toren:
 #   UBOOT        U-Boot 2026.07 or newer, built from rpi_arm64_defconfig with CONFIG_BOOTDELAY=-2,
 #                CONFIG_VIDEO_BPP16=y and CONFIG_PREBOOT="bdinfo; sleep 8". Older ones have no
