@@ -262,6 +262,7 @@ make_iso() {
         cp "$LINUX_PROGRAMS"/* "$dir/boot/user/"
     fi
     [[ "$value" = @(usb_net|network_time) ]] && { cp "$LINUX_NETWORK"/* "$dir/boot/user/" || exit 2; }
+    [ "$value" = usb_net ] && { cp "$TEST_FETCH" "$dir/boot/user/fetch" || exit 2; }
     [[ "$value" = @(linux_shell|linux_wine|linux_windows|memory_full) ]] && cmdline="lang=en keymap=us"
     # The ordinary boot: the network service starts with the desktop's services.
     [[ "$value" = @(usb_net|network_time|usb_log_save|driver_vm_usb|driver_vm_wifi*) ]] && cmdline="lang=en keymap=us"
@@ -437,9 +438,11 @@ run_case_once() {
             -device usb-hub,bus=xhci.0,port=1.3
             -device usb-mouse,bus=xhci.0,port=1.3.2)
     elif [[ "$name" = @(usb-net|driver-vm-usb) ]]; then
-        # QEMU's own network behind the adapter, which nothing outside sees, with a web server.
+        # QEMU's own network behind the adapter, which nothing outside sees, with a web server on three ports: HTTP,
+        # and HTTPS with a certificate from the authority that TEST_FETCH trusts and from another.
+        local web="guestfwd=tcp:10.0.2.100" answer="cmd:python3 -I tests/http_answer.py"
         devices=(-device qemu-xhci,id=xhci
-            -netdev "user,id=net0,restrict=on,guestfwd=tcp:10.0.2.100:80-cmd:python3 -I tests/http_answer.py"
+            -netdev "user,id=net0,restrict=on,$web:80-$answer,$web:443-$answer p256,$web:444-$answer rsa"
             -device usb-net,id=adapter,netdev=net0,bus=xhci.0)
     elif [[ "$name" = network-time ]]; then
         # tests/net_time.py is the network behind the adapter.
@@ -1649,6 +1652,8 @@ LINUX_PROGRAMS=$OUT/linux-programs
 LINUX_DISK=$OUT/linux-disk
 # The one for `usb-net` and `network-time`.
 LINUX_NETWORK=$OUT/linux-network
+# `fetch` for `usb-net`, which trusts an authority of toren-tls's tests. Built apart, so that no image can get it.
+TEST_FETCH=$OUT/fetch
 # Reads lines with: the file to make, the source, and the relocation model.
 linux_programs() {
     mkdir -p "$1"
@@ -1659,6 +1664,9 @@ linux_programs() {
             { echo "A Linux test program failed to build (rustup target add x86_64-unknown-linux-musl)." >&2; exit 2; }
     done
 }
+if grep -q '^usb-net ' <<< "$selected"; then
+    make --no-print-directory TEST_FETCH="$TEST_FETCH" test-fetch || { echo "The test's \`fetch\` failed to build." >&2; exit 2; }
+fi
 if grep -qE '^(usb-net|network-time) ' <<< "$selected"; then
     linux_programs "$LINUX_NETWORK" <<< "linux-network network static"
 fi

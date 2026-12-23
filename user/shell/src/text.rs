@@ -128,7 +128,13 @@ pub enum Msg {
     NetReset,
     HelpFetch,
     ArgPage,
-    FetchSecure,
+    TlsUntrusted,
+    TlsOtherName,
+    TlsTime,
+    TlsCertificate,
+    TlsIncompatible,
+    TlsBroken,
+    TlsCut,
     HelpUdp,
     ArgUdp,
     NetTooLong,
@@ -543,11 +549,38 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         ),
         Msg::NetReset => ("the connection broke", "anslutningen bröts"),
         Msg::HelpFetch => (
-            "Show a web page as it is sent (http only)",
-            "Visar en webbsida som den skickas (bara http)",
+            "Show a web page as it is sent",
+            "Visar en webbsida som den skickas",
         ),
         Msg::ArgPage => ("<address of a page>", "<adress till en sida>"),
-        Msg::FetchSecure => ("https is not supported yet", "https stöds inte än"),
+        Msg::TlsUntrusted => (
+            "nobody that Toren trusts vouches for this machine",
+            "ingen som Toren litar på går i god för datorn",
+        ),
+        Msg::TlsOtherName => (
+            "the machine has another name in its certificate",
+            "datorn har ett annat namn i sitt certifikat",
+        ),
+        Msg::TlsTime => (
+            "the certificate is not valid today, or the clock here is wrong",
+            "certifikatet gäller inte idag, eller så går klockan här fel",
+        ),
+        Msg::TlsCertificate => (
+            "the machine's certificate cannot be used",
+            "datorns certifikat går inte att använda",
+        ),
+        Msg::TlsIncompatible => (
+            "the machine has no encryption that is good enough (TLS 1.3)",
+            "datorn har ingen kryptering som duger (TLS 1.3)",
+        ),
+        Msg::TlsBroken => (
+            "the encrypted connection broke, or somebody changed it on the way",
+            "den krypterade anslutningen bröts, eller så ändrade någon den på vägen",
+        ),
+        Msg::TlsCut => (
+            "the connection ended early, so the end of the page may be missing",
+            "anslutningen tog slut för tidigt, så slutet av sidan kan saknas",
+        ),
         Msg::HelpUdp => (
             "Send a text in one UDP packet and show the answers",
             "Skickar en text i ett UDP-paket och visar svaren",

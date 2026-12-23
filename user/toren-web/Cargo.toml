@@ -1,0 +1,15 @@
+[package]
+name = "toren-web"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[features]
+# Trusts the authorities of toren-tls's tests too (tests/usb_net.py). Never in an image that somebody uses.
+test-authority = []
+
+[dependencies]
+libtoren = { path = "../libtoren" }
+toren-net = { path = "../toren-net" }
+toren-tls = { path = "../toren-tls" }

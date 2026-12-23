@@ -8,6 +8,7 @@ publish = false
 [target.'cfg(target_os = "none")'.dependencies]
 libtoren = { path = "../libtoren" }
 linux-image = { path = "../linux-image" }
+toren-net = { path = "../toren-net" }
 toren-settings = { path = "../toren-settings" }
 toren-time = { path = "../toren-time" }
 theme-reader = { path = "../theme-reader", optional = true }

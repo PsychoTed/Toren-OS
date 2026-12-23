@@ -101,7 +101,10 @@ USB adapter / phone          Linux driver VM         native driver, if any
   answer comes to the same socket, and has to fit in one packet. One program can have four questions waiting.
 * **A capability with fewer rights** (`LIMIT`) is what a program gets that the user starts. `net-service` makes it with the
   rights and a number of its own in the badge, and it cannot be turned into one with more. The program, with those it
-  starts, may have 32 sockets and four waiting requests. The shell's `fetch` and `udp` use one too.
+  starts, may have 32 sockets and four waiting requests. The shell's `udp` uses one too.
+* **`fetch` is a program of its own** (`user/fetch`), because what a server sends is a stranger's: it gets a capability for the
+  internet and the home network, the page's address, and nothing else. What it receives is written as plain text, without control characters. Its
+  exit code tells the shell what went wrong. `toren-net` (calls, no heap) and `toren-web` (connections with or without TLS) are for other programs too.
 * **Linux programs** started with `linux <program>` reach the internet, and the home network with `linux --home <program>`.
   Their calls are translated in `linux/src/inet.rs` ([COMPATIBILITY.md](COMPATIBILITY.md#network)). In QEMU, Ubuntu's own `curl` fetched a page (2026-12-23).
 * Toren does not answer pings from others.
@@ -131,7 +134,7 @@ USB adapter / phone          Linux driver VM         native driver, if any
    in no machine that runs Toren, so tests in the repository cover only its registers and buffer rules. A flood of 4000
    packets went through without a loss in a QEMU changed for that.
 3. **TCP and UDP sockets** for programs, with the per-program network capability ([ADR-0053](adr/0053-tcp-and-udp-for-programs.md)).
-   **TCP and UDP to others work**: the shell command `fetch` shows a page over HTTP (no TLS yet, so not `https`), and `udp`
+   **TCP and UDP to others work**: the shell command `fetch` shows a page over HTTP or HTTPS ([ADR-0059](adr/0059-tls-for-programs.md)), and `udp`
    sends one datagram and shows the answers. Left: names in `CONNECT` itself, broadcast, listening,
    the rights in the app manifest.
 4. The VM's network card plugs in here ([DRIVER_VM.md](DRIVER_VM.md) step 5).

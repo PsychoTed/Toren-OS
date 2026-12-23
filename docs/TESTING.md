@@ -999,9 +999,12 @@ the last byte, and the right stick must hold one whole file and no change outsid
 the hardware log is there after a restart.
 
 The QEMU case `usb-net` boots Toren with a USB network adapter on a network inside QEMU. `tests/usb_net.py` waits for the
-address, pings the router, fetches a short page and one of 200 KB with `fetch`, does the same and more with a Linux program
+address, pings the router, fetches a short page and one of 200 KB with `fetch`, over HTTP and HTTPS, does the same and more with a Linux program
 (`linux/tests/programs/network.rs`), which must be refused without `--home`, unplugs the adapter, plugs it in again and
-pings once more. The web server is `tests/http_answer.py`, which QEMU starts for each connection. The host tests of
+pings once more. The web server is `tests/http_answer.py`, which QEMU starts for each connection, with OpenSSL for HTTPS.
+Its certificates come from `user/toren-tls/tests/certificates`, so this case has a `fetch` that trusts one of the two authorities there
+(`make test-fetch`, built apart from all images); a server of the other must be refused, and a page that is cut off must be reported. In `driver-vm-usb` the
+`fetch` of the ordinary image must refuse the first one too. The host tests of
 `net-service` try what the case cannot: lost frames, silence, connections that are refused or broken off, and the limits.
 
 In the QEMU case `network-time` the script itself is the network (`tests/net_time.py`): it hands out an address, names
