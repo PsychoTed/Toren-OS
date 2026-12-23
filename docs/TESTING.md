@@ -611,6 +611,11 @@ entire chunk, a fast path that drops the end of a chunk, removal that leaves the
 super-record never written and no check of chunk length. Every bug fails at least one
 test. The fuzz target `fs_ops` performs the same operations on a small device so that space runs out.
 
+**Tree nodes in memory** (`tfs/tests/cache.rs`): two small pools get the same 3000 random steps (writes, removals,
+commits, discarded transactions, snapshots), one without and one with room for 1, 3 or 40 nodes, plain and
+encrypted. Every answer and at last every byte on the disks must be the same. A scrub and a mount find damage that the
+memory hides from ordinary reads, and new keys empty it.
+
 **Subtrees** (step 8a, `tfs/tests/subtree.rs`):
 
 - `subtrees_match_model` (proptest): create and remove subtrees, insert (inline and in data
