@@ -8,7 +8,8 @@ use crate::cap::Object;
 use crate::elf::{self, ElfError};
 use crate::limine::Module;
 use crate::mm::PAGE_SIZE;
-use crate::process::{self, Personality, Process, SpawnError};
+use crate::mm::frame::Account;
+use crate::process::{self, Identity, Personality, Process, SpawnError};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -62,6 +63,16 @@ pub enum StartError {
     Display(crate::display::ClaimError),
     Pci(crate::arch::pci::ClaimError),
 }
+
+/// The programs that must go on working when memory is short, so that the user can end the one that
+/// took it (ADR-0039, section 1): the compositor, which has the lock view and the secure attention key,
+/// the input drivers with the ACPI service that finds them, and the way to the disk that Toren started
+/// from. The names of modules in the boot image: a program that another program starts is never one of them.
+const TRUSTED: [&str; 12] = [
+    "gui-control-server", "powerbox", "unlock",
+    "xhci-driver", "i2c-hid-driver", "acpi-server",
+    "virtio-blk-driver", "ahci-driver", "nvme-driver", "sdhci-driver", "part-server", "tfs-server",
+];
 
 /// The startup block's magic, "TSB1" little-endian.
 pub const STARTUP_MAGIC: u32 = 0x3142_5354;
@@ -141,12 +152,11 @@ impl<'a> BootModuleGrant<'a> {
 
     pub(crate) fn install(&self, process: &Process) -> Result<u32, SpawnError> {
         use crate::cap::rights;
-        let (used, charge) = process.space().object_charge();
         let pages = self.bytes.len().div_ceil(PAGE_SIZE as usize) as u64;
         // Leave space for the startup page and up to three intermediate
         // page tables. The startup block is installed after its handles.
         let limit = process::MAX_PAGES_PER_PROCESS - 4;
-        let object = crate::mm::memobj::MemObject::create(pages, charge, used, limit)
+        let object = process.space().create_object(pages, limit)
             .map_err(|_| SpawnError::NoMemory)?;
         for (index, source) in self.bytes.chunks(PAGE_SIZE as usize).enumerate() {
             let physical = object.frame(index as u64);
@@ -261,7 +271,8 @@ fn start_image(
         }
         Ok(arg)
     };
-    let p = process::spawn_with(name, personality, &image.segments, image.entry, None, &init).map_err(StartError::Spawn)?;
+    let account = if TRUSTED.contains(&name) { Account::Trusted } else { Account::Apps };
+    let p = process::spawn_with(Identity { name, personality, account }, &image.segments, image.entry, None, &init).map_err(StartError::Spawn)?;
     #[cfg(target_arch = "x86_64")]
     for grant in grants {
         if let Object::PciDevice(device) = &grant.object {
@@ -565,7 +576,7 @@ fn wallpaper_grant() -> Option<Grant<'static>> {
     }
     let args = alloc::format!("{} {}", base.len(), overlay.as_ref().map_or(0, BootModuleGrant::len));
     let charge = Arc::new(AtomicU64::new(0));
-    let Ok(pixels) = MemObject::create(OUTPUT_PAGES, &charge, 0, OUTPUT_PAGES) else {
+    let Ok(pixels) = MemObject::create(Account::Trusted, OUTPUT_PAGES, &charge, 0, OUTPUT_PAGES) else {
         return wallpaper_unavailable("no_memory", 0);
     };
     let pixels = Object::Memory(pixels);
@@ -1049,7 +1060,7 @@ pub fn test_elf_load() -> bool {
         let code = bytes(unsafe { &toren_prog_writero_start }, unsafe { &toren_prog_writero_end });
         let seg = process::Segment { vaddr: CODE, bytes: code, pages: 1, flags: crate::mm::MapFlags::RX };
         crate::usertest::expect_user_fault();
-        let st = process::spawn_with("elf-writero", Personality::Native, &[seg], CODE, None, &|p| process::map_startup(p, &[0u8; 32]))
+        let st = process::spawn_with(Identity::native("elf-writero"), &[seg], CODE, None, &|p| process::map_startup(p, &[0u8; 32]))
             .ok()
             .and_then(|p| p.wait(10_000));
         if st != Some(ExitStatus::Faulted(crate::arch::PAGE_FAULT)) {

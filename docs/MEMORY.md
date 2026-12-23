@@ -104,6 +104,12 @@ and returns `Result`:
   allocation, also `alloc_dma32`, fails as if they were gone. Only single pages can be promised, so
   fragmentation cannot break a promise. Dropping it gives back the rest. Used by memory that is mapped on
   demand (below). Self-test `frame_promise`.
+- **Accounts (ADR-0039, section 1):** every allocated and every promised page is counted for the kernel, for the
+  trusted programs (`programs::TRUSTED`: the compositor, input, the way to the disk) or for the other programs
+  (`frame::Account`). The page's metadata byte says which, so it leaves the right account whoever frees it. An
+  address space has an account, and its pages, page tables, promises and memory objects are in it. `mem` shows
+  them, and `ps` shows all that a program pays for. The system's reserve (`mm::reserve`) is computed and shown,
+  but limits nothing yet. Self-test `memory_accounts`.
 - **Bootloader memory (DOS-022):** there is no function that adds an arbitrary region
   as free. Before selecting allocator metadata, the kernel checks whole-page ranges against
   the memory map. Any overlapping entry with a different type vetoes that page, including

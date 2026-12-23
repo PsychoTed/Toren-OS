@@ -32,7 +32,7 @@
 //! system (decided by John 2026-12-11).
 
 use super::addrspace::{AddressSpace, MapObjectError};
-use super::frame;
+use super::frame::{self, Account};
 use super::tryarc::TryArc;
 use crate::cap::MappingNode;
 use crate::ipc::Notification;
@@ -201,9 +201,10 @@ pub enum CreateError {
 }
 
 impl MemObject {
-    /// A new object of `pages` zeroed pages, charged to `charge` (checked
-    /// against `limit` together with `used`, the creator's other pages).
-    pub fn create(pages: u64, charge: &Arc<AtomicU64>, used: u64, limit: u64) -> Result<TryArc<MemObject>, CreateError> {
+    /// A new object of `pages` zeroed pages for `account`, charged to `charge`
+    /// (checked against `limit` together with `used`, the creator's other
+    /// pages). See `AddressSpace::create_object`.
+    pub fn create(account: Account, pages: u64, charge: &Arc<AtomicU64>, used: u64, limit: u64) -> Result<TryArc<MemObject>, CreateError> {
         if pages == 0 || pages > MAX_OBJECT_PAGES {
             return Err(CreateError::BadSize);
         }
@@ -219,7 +220,7 @@ impl MemObject {
             return Err(CreateError::NoMemory);
         }
         for _ in 0..pages {
-            match frame::alloc() {
+            match frame::alloc_for(account) {
                 // Zeroed by the allocator.
                 Some(page) => frames.push(page.into_raw()),
                 None => {
@@ -537,16 +538,16 @@ pub fn test_mem_objects() -> bool {
     const LIMIT: u64 = 1 << 20;
     let (used, charge) = a.object_charge();
     let charge = charge.clone();
-    let Ok(obj) = MemObject::create(3, &charge, used, LIMIT) else { return false };
+    let Ok(obj) = MemObject::create(crate::mm::frame::Account::Apps, 3, &charge, used, LIMIT) else { return false };
     check("charged", charge.load(Ordering::Acquire) == 3 && live() == live0 + 1);
-    check("bad_size", MemObject::create(0, &charge, 0, LIMIT).err() == Some(CreateError::BadSize));
+    check("bad_size", MemObject::create(crate::mm::frame::Account::Apps, 0, &charge, 0, LIMIT).err() == Some(CreateError::BadSize));
     let near_max = Arc::new(AtomicU64::new(u64::MAX - 1));
-    check("charge_overflow", MemObject::create(2, &near_max, 0, u64::MAX).err() == Some(CreateError::Quota)
+    check("charge_overflow", MemObject::create(crate::mm::frame::Account::Apps, 2, &near_max, 0, u64::MAX).err() == Some(CreateError::Quota)
         && near_max.load(Ordering::Acquire) == u64::MAX - 1);
-    check("total_overflow", MemObject::create(1, &near_max, 1, u64::MAX).err() == Some(CreateError::Quota)
+    check("total_overflow", MemObject::create(crate::mm::frame::Account::Apps, 1, &near_max, 1, u64::MAX).err() == Some(CreateError::Quota)
         && near_max.load(Ordering::Acquire) == u64::MAX - 1);
-    check("too_big", MemObject::create(MAX_OBJECT_PAGES + 1, &charge, 0, LIMIT).err() == Some(CreateError::BadSize));
-    check("quota", MemObject::create(8, &charge, LIMIT - 10, LIMIT).err() == Some(CreateError::Quota) && charge.load(Ordering::Acquire) == 3);
+    check("too_big", MemObject::create(crate::mm::frame::Account::Apps, MAX_OBJECT_PAGES + 1, &charge, 0, LIMIT).err() == Some(CreateError::BadSize));
+    check("quota", MemObject::create(crate::mm::frame::Account::Apps, 8, &charge, LIMIT - 10, LIMIT).err() == Some(CreateError::Quota) && charge.load(Ordering::Acquire) == 3);
     let (va, vb) = (0x40_0000, 0x80_0000);
     check("map_rw", a.map_object(&obj, obj.whole(), va, true, LIMIT, &|| true) == Ok(3));
     check("map_ro", b.map_object(&obj, obj.whole(), vb, false, LIMIT, &|| true) == Ok(3));
@@ -566,7 +567,7 @@ pub fn test_mem_objects() -> bool {
     // At most MAX_SHARED_OBJECTS different objects in one space.
     let mut many = alloc::vec::Vec::new();
     for i in 0..MAX_SHARED_OBJECTS {
-        let Ok(o) = MemObject::create(1, &charge, 0, LIMIT) else { return false };
+        let Ok(o) = MemObject::create(crate::mm::frame::Account::Apps, 1, &charge, 0, LIMIT) else { return false };
         let r = a.map_object(&o, o.whole(), 0x100_0000 + i as u64 * PAGE_SIZE, false, LIMIT, &|| true);
         // `obj` is already one of them.
         check("many", if i + 1 < MAX_SHARED_OBJECTS { r == Ok(1) } else { r == Err(MapObjectError::NoMemory) });
@@ -624,7 +625,7 @@ pub fn test_mem_revoke() -> bool {
         let Ok(t) = Table::new() else { return false };
         let (used, charge) = a.object_charge();
         let charge = charge.clone();
-        let Ok(obj) = MemObject::create(2, &charge, used, LIMIT) else { return false };
+        let Ok(obj) = MemObject::create(crate::mm::frame::Account::Apps, 2, &charge, used, LIMIT) else { return false };
         let Ok(h) = t.insert_root(Object::Memory(obj.clone()), READ | WRITE | MAP | REVOKE, flags::TRANSFERABLE) else { return false };
         let Ok(c) = t.derive(h, READ | WRITE | MAP | REVOKE, 0) else { return false };
         let Some(n) = Notification::create() else { return false };
@@ -700,7 +701,7 @@ pub fn test_mem_parts() -> bool {
         let Ok(t) = Table::new() else { return false };
         let (used, charge) = a.object_charge();
         let charge = charge.clone();
-        let Ok(obj) = MemObject::create(PAGES, &charge, used, LIMIT) else { return false };
+        let Ok(obj) = MemObject::create(crate::mm::frame::Account::Apps, PAGES, &charge, used, LIMIT) else { return false };
         let all = READ | WRITE | MAP | REVOKE;
         let Ok(h) = t.insert_root(Object::Memory(obj.clone()), all, flags::TRANSFERABLE) else { return false };
         let (Ok(s1), Ok(s2)) = (t.derive(h, all, 0), t.derive(h, all, 0)) else { return false };
@@ -772,7 +773,7 @@ pub fn test_mem_stale_record() -> bool {
         let Ok(t) = Table::new() else { return false };
         let (used, charge) = a.object_charge();
         let charge = charge.clone();
-        let Ok(obj) = MemObject::create(2, &charge, used, LIMIT) else { return false };
+        let Ok(obj) = MemObject::create(crate::mm::frame::Account::Apps, 2, &charge, used, LIMIT) else { return false };
         let all = READ | WRITE | MAP | REVOKE;
         let Ok(h) = t.insert_root(Object::Memory(obj.clone()), all, flags::TRANSFERABLE) else { return false };
         let (Ok(s1), Ok(s2), Ok(s3)) = (t.derive(h, all, 0), t.derive(h, all, 0), t.derive(h, all, 0)) else { return false };

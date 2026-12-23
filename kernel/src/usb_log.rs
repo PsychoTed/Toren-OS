@@ -134,7 +134,7 @@ pub fn save_bytes(name: &str, text: &[u8]) -> Result<(), Trouble> {
 /// A new memory object with room for `len` bytes, its pages filled by `fill`.
 fn copy(len: u64, fill: impl Fn(u64, *mut u8)) -> Result<TryArc<MemObject>, Trouble> {
     let pages = len.div_ceil(PAGE_SIZE).max(1);
-    let object = MemObject::create(pages, &Arc::new(AtomicU64::new(0)), 0, pages).map_err(|_| NO_MEMORY)?;
+    let object = MemObject::create(crate::mm::frame::Account::Kernel, pages, &Arc::new(AtomicU64::new(0)), 0, pages).map_err(|_| NO_MEMORY)?;
     for index in 0..pages {
         // No capability or mapping of the object exists yet.
         fill(index, phys_to_virt(object.frame(index)));

@@ -481,6 +481,8 @@ pub fn test_case() -> bool {
         ("ps", " shell"),
         ("ps --json", "\"processes\":[{"),
         ("mem", "Physical RAM (managed):"),
+        ("mem", "reserved for Toren"),
+        ("mem --json", "\"system_programs\":"),
         ("mem -v", "regions in the memory map"),
         ("mem --json", "\"phys_total\":"),
         ("cpu", "Architecture:"),
