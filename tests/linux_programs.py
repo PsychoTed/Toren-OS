@@ -117,6 +117,8 @@ def in_shell(log, type_line, disk):
     folder = Path(tempfile.mkdtemp())
     shutil.copytree(disk, folder, dirs_exist_ok=True)
     folder.chmod(0o777)
+    # The script removes the programs that it is done with.
+    (folder / "bin").chmod(0o777)
     # A user and a group with the same number, as on Toren.
     user = dict(user=65534, group=65534, extra_groups=[]) if os.geteuid() == 0 else {}
     native = subprocess.run(

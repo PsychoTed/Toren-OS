@@ -8,7 +8,7 @@ use crate::http::{Datagram, Text, datagram};
 use crate::net_protocol as np;
 use crate::text::Msg;
 use core::fmt::Write;
-use libtoren::clock_get;
+use libtoren::{Endpoint, clock_get};
 
 macro_rules! out {
     ($s:expr, $($arg:tt)*) => {{ let _ = write!($s.out, $($arg)*); }};
@@ -25,9 +25,11 @@ impl Shell {
             out!(self, "{usage} udp {}\n", self.t(Msg::ArgUdp));
             return;
         };
-        let Some(service) = self.net_service() else {
+        // What comes back is a stranger's: this command gets no more than it needs.
+        let Some(net) = self.limited_net(np::rights::CONNECT | np::rights::LOCAL) else {
             return;
         };
+        let service = Endpoint(net.handle());
         self.out.flush();
         let result = address_of(service, datagram.host).and_then(|address| {
             let socket = Socket::open(service, np::UDP)?;

@@ -9,7 +9,8 @@
 pub const PROTOCOL: u16 = 8;
 pub const VERSION: u16 = 1;
 
-/// Empty. Reply: `STATUS_BYTES` bytes, see [`Status`].
+/// Empty. Reply: `STATUS_BYTES` bytes, see [`Status`]. A capability from `LIMIT` gets no hardware
+/// address.
 pub const STATUS: u32 = 1;
 /// A host name, `1..=NAME_MAX` ASCII bytes. Reply: one to four IPv4 addresses.
 pub const RESOLVE: u32 = 2;
@@ -39,6 +40,15 @@ pub const RECEIVE: u32 = 8;
 pub const STATE: u32 = 9;
 /// Empty: nothing more will be sent. Reply: empty. Only TCP.
 pub const FINISH: u32 = 10;
+/// `u64` rights ([`rights`]), at least one. Reply: a network capability with just those, to pass on
+/// to one program and those that it starts, which count as one for the limits. Only for the holder
+/// of a capability without a badge: others would get around the limits.
+pub const LIMIT: u32 = 11;
+/// Empty. Reply: the socket's own address and port and then the other side's, each as in
+/// `CONNECT`. 0.0.0.0 and 0 for what there is not (yet), and always for the other side of UDP.
+pub const ADDRESS: u32 = 12;
+/// As `RECEIVE`, but what it answers with stays there for the next one.
+pub const PEEK: u32 = 13;
 
 pub const TCP: u32 = 1;
 pub const UDP: u32 = 2;
@@ -91,6 +101,9 @@ pub mod rights {
     /// Waiting for others to connect.
     pub const LISTEN: u64 = 4;
     pub const PING: u64 = 8;
+    pub const ALL: u64 = CONNECT | LOCAL | LISTEN | PING;
+    /// The rest of the badge begins here.
+    pub const BITS: u32 = 8;
 
     pub const fn allows(badge: u64, right: u64) -> bool {
         badge == 0 || badge & right == right
@@ -106,7 +119,7 @@ pub const ENDED: u32 = 3;
 pub const CAN_READ: u32 = 1;
 pub const CAN_WRITE: u32 = 2;
 
-pub const SOCKET_STATE_BYTES: usize = 20;
+pub const SOCKET_STATE_BYTES: usize = 28;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SocketState {
@@ -118,12 +131,25 @@ pub struct SocketState {
     pub waiting: u32,
     /// Bytes that can be sent now. UDP: in one datagram.
     pub room: u32,
+    /// Another number when something new has come, or it ended. Who remembers it does not miss
+    /// what happens between a look and a sleep.
+    pub came: u32,
+    /// The same for room to send after there was none.
+    pub went: u32,
 }
 
 impl SocketState {
     pub fn encode(&self) -> [u8; SOCKET_STATE_BYTES] {
         let mut out = [0; SOCKET_STATE_BYTES];
-        let fields = [self.state, self.reason, self.can, self.waiting, self.room];
+        let fields = [
+            self.state,
+            self.reason,
+            self.can,
+            self.waiting,
+            self.room,
+            self.came,
+            self.went,
+        ];
         for (to, from) in out.as_chunks_mut::<4>().0.iter_mut().zip(fields) {
             *to = from.to_le_bytes();
         }
@@ -139,6 +165,8 @@ impl SocketState {
             can: field(2),
             waiting: field(3),
             room: field(4),
+            came: field(5),
+            went: field(6),
         })
     }
 }

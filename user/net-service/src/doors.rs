@@ -12,7 +12,7 @@ use libtoren::{Endpoint, Error, Message, Notification, OwnedHandle, ReplyToken, 
 
 /// The lowest bit that a door raises on the service's notification. The bits below are the
 /// server's; the doors share the others.
-const FIRST_BIT: u32 = 2;
+const FIRST_BIT: u32 = 3;
 /// Calls through one door before the next one gets its turn.
 const TURN: usize = 16;
 /// Notifications of all sockets together. A program's table has 255 entries, and the sockets and
@@ -208,6 +208,9 @@ fn call(
             state: np::ENDED,
             reason: np::ERR_OFFLINE,
             can: np::CAN_READ | np::CAN_WRITE,
+            // Nobody counts that far.
+            came: u32::MAX,
+            went: u32::MAX,
             ..Default::default()
         };
         return match (packet.op, payload) {
@@ -233,16 +236,17 @@ fn call(
             let taken = stack.send(socket, data, chance, now)?;
             put(&(taken as u32).to_le_bytes())
         }
-        (np::RECEIVE, &[_, _, _, _]) => {
+        (np::RECEIVE | np::PEEK, &[_, _, _, _]) => {
             let most = u32_at(payload, 0).unwrap_or(0) as usize;
             // What the caller has no room for would be lost.
             let room = token.capacity().saturating_sub(HEADER_SIZE).min(out.len());
             if most == 0 || room == 0 {
                 return Err(np::ERR_MALFORMED);
             }
-            stack.receive(socket, &mut out[..most.min(room)])
+            stack.receive(socket, &mut out[..most.min(room)], packet.op == np::PEEK)
         }
         (np::STATE, []) => put(&stack.state(socket)?.encode()),
+        (np::ADDRESS, []) => put(stack.addresses(socket).as_flattened()),
         (np::FINISH, []) => stack.finish(socket).map(|()| 0),
         _ => Err(np::ERR_MALFORMED),
     }

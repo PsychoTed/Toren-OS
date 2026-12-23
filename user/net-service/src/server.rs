@@ -29,9 +29,13 @@ const THEIRS_VA: u64 = 0x3800_0000;
 
 const CLIENTS: u64 = 1;
 const DRIVERS: u64 = 2;
+/// Calls through a capability from `LIMIT`.
+const LIMITED: u64 = 4;
 
 /// Requests answered before the link gets its turn.
 const REQUEST_BURST: usize = 16;
+/// Requests of one program that wait for the network at the same time, of all [`REQUESTS`].
+const PROGRAM_REQUESTS: usize = 4;
 /// The shortest sleep, so that a timer that cannot be served yet does not spin.
 const TICK_NS: u64 = 1_000_000;
 
@@ -134,6 +138,12 @@ fn serve(clients: Endpoint, drivers: Endpoint, wall: Option<Handle>) -> Result<(
     let bell = Notification::create()?;
     let wake = Notification(bell.handle());
     clients.bind(Some((wake, CLIENTS)))?;
+    // The kernel's endpoint cannot be used to make capabilities, so those with fewer rights lead
+    // to one of our own.
+    let own = Endpoint::create()?;
+    let limited = Endpoint(own.handle());
+    limited.bind(Some((wake, LIMITED)))?;
+    let mut programs = 0;
     drivers.bind(Some((wake, DRIVERS)))?;
     let mut link: Option<Attached> = None;
     let mut waiting: [Option<ReplyToken>; REQUESTS] = [const { None }; REQUESTS];
@@ -195,7 +205,16 @@ fn serve(clients: Endpoint, drivers: Endpoint, wall: Option<Handle>) -> Result<(
             }
         }
         again |= serve_drivers(drivers, &mut link, wake, &mut waiting, &mut doors)?;
-        again |= serve_clients(clients, &mut link, wake, &mut waiting, &mut doors)?;
+        for endpoint in [clients, limited] {
+            again |= serve_clients(
+                endpoint,
+                (limited, &mut programs),
+                &mut link,
+                wake,
+                &mut waiting,
+                &mut doors,
+            )?;
+        }
         if ready != 0 {
             let stack = link.as_mut().map(|link| &mut *link.stack);
             ready = doors.serve(ready, stack, clock_get()?)?;
@@ -219,7 +238,7 @@ fn serve(clients: Endpoint, drivers: Endpoint, wall: Option<Handle>) -> Result<(
             next.map_or(Deadline::Never, |at| Deadline::At(at.max(now + TICK_NS)))
         };
         match wake.wait(deadline) {
-            Ok(bits) => ready |= bits & !(CLIENTS | DRIVERS),
+            Ok(bits) => ready |= bits & !(CLIENTS | DRIVERS | LIMITED),
             Err(Error::TimedOut | Error::WouldBlock) => {}
             Err(error) => return Err(error),
         }
@@ -298,8 +317,10 @@ fn send(wire: Wire, mut token: ReplyToken, op: u32, payload: &[u8], caps: &[Owne
 }
 
 /// `true`: more calls may wait, or the stack has something new to send.
+/// `limited`: where capabilities with fewer rights lead, and how many there have been.
 fn serve_clients(
     clients: Endpoint,
+    (limited, programs): (Endpoint, &mut u64),
     link: &mut Option<Attached>,
     wake: Notification,
     waiting: &mut [Option<ReplyToken>; REQUESTS],
@@ -324,18 +345,35 @@ fn serve_clients(
             continue;
         };
         let badge = token.badge()?;
+        let same = |token: &&ReplyToken| token.badge() == Ok(badge);
+        let own = waiting.iter().flatten().filter(same).count();
         let missing = |right| !np::rights::allows(badge, right);
         let stack = link.as_mut().map(|link| &mut *link.stack);
         let started = match (packet.op, packet.payload) {
             (np::STATUS, []) => {
-                let status = status(link).encode();
-                answer(CLIENT, token, &status, &[]);
+                let mut status = status(link);
+                if badge != 0 {
+                    // It names the machine, wherever it is.
+                    status.mac = [0; 6];
+                }
+                answer(CLIENT, token, &status.encode(), &[]);
                 continue;
             }
             (np::OPEN, &[a, b, c, d]) => {
                 let kind = u32::from_le_bytes([a, b, c, d]);
                 doors.open(stack, wake, token, (kind, badge), now);
                 continue;
+            }
+            (np::LIMIT, &[a, b, c, d, e, f, g, h]) => {
+                let rights = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
+                match limit(limited, programs, badge, rights) {
+                    Ok(capability) => answer(CLIENT, token, &[], &[capability]),
+                    Err(code) => fail(CLIENT, token, code),
+                }
+                continue;
+            }
+            (np::RESOLVE | np::PING, _) if badge != 0 && own >= PROGRAM_REQUESTS => {
+                Err(np::ERR_BUSY)
             }
             (np::RESOLVE, _) if missing(np::rights::CONNECT) => Err(np::ERR_RIGHT),
             (np::PING, _) if missing(np::rights::PING) => Err(np::ERR_RIGHT),
@@ -361,6 +399,26 @@ fn serve_clients(
         }
     }
     Ok(true)
+}
+
+/// A new capability with only `rights`, and a badge that no other has.
+fn limit(
+    limited: Endpoint,
+    programs: &mut u64,
+    badge: u64,
+    rights: u64,
+) -> Result<OwnedHandle, u32> {
+    if rights == 0 || rights & !np::rights::ALL != 0 {
+        return Err(np::ERR_MALFORMED);
+    }
+    if badge != 0 {
+        return Err(np::ERR_RIGHT);
+    }
+    *programs += 1;
+    let badge = *programs << np::rights::BITS | rights;
+    limited
+        .mint(rights::SEND, flags::TRANSFERABLE, badge)
+        .map_err(|_| np::ERR_BUSY)
 }
 
 fn finish(token: ReplyToken, result: Result<Outcome, u32>) {
