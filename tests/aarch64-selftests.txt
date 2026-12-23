@@ -9,6 +9,9 @@ address_space_smp
 alias_detection
 argon2_budget
 aslr
+copy
+copy_limits
+copy_smp
 display
 elf_load
 ipc_demo
@@ -25,6 +28,7 @@ programs
 table_quota
 unmap_batch
 user_code
+user_copy
 user_upcall
 user_demand
 user_protect
