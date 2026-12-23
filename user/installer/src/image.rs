@@ -6,8 +6,8 @@
 //! zero blocks, `u32` extents, `u64` byte offset and `u32` size of `toren/boot.conf` in the
 //! image (contiguous, inside one block; `u32` reserved), then each extent as `u32` first block and `u32` block count
 //! (sorted, not overlapping, inside the image), then the extents' data in order. Blocks below
-//! "zero blocks" that no extent covers are written as zeros (the FAT region must be all zeros
-//! where it is free); other uncovered blocks (free clusters) are not written at all.
+//! "zero blocks" that no extent covers are written as zeros (free entries of the FAT, and the zero
+//! blocks inside files: the region ends with the last cluster in use, DOS-268); other uncovered blocks (free clusters) are not written at all.
 
 use crate::settings::Settings;
 
