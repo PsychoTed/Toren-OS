@@ -128,7 +128,8 @@ pub fn date() -> Option<(DateTime, bool)> {
 }
 
 /// Seconds since midnight for a clock on the screen: what the RTC shows, or would show if it
-/// went right. Without an RTC it is UTC (Toren has no time zones yet).
+/// went right. Without an RTC it is UTC. The programs know
+/// the time zone (ADR-0057), the kernel does not.
 pub fn seconds_of_day() -> Option<u64> {
     let wall = WALL.lock().filter(|wall| wall.network);
     let seconds = match wall {

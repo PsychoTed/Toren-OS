@@ -410,10 +410,7 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "Skript behöver filtjänsten och skriptköraren",
         ),
         Msg::HelpVer => ("Show system version", "Visar systemversion"),
-        Msg::HelpTime => (
-            "Show date and time (RTC, UTC)",
-            "Visar datum och tid (RTC, UTC)",
-        ),
+        Msg::HelpTime => ("Show date and time", "Visar datum och tid"),
         Msg::HelpWhoami => ("Who are you?", "Vem är du?"),
         Msg::HelpHistory => (
             "Show previous commands (arrow keys browse)",
@@ -727,8 +724,8 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         Msg::KeymapUs => ("US English", "amerikanskt"),
         Msg::TimeZone => ("Time zone:", "Tidszon:"),
         Msg::TimeZoneUtc => (
-            "UTC (time zones are not supported yet)",
-            "UTC (tidszoner stöds inte än)",
+            "UTC (another: settings set locale.timezone Europe/Stockholm)",
+            "UTC (en annan: settings set locale.timezone Europe/Stockholm)",
         ),
         Msg::NoLauncher => (
             "No right to start programs.",

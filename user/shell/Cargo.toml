@@ -9,6 +9,7 @@ publish = false
 libtoren = { path = "../libtoren" }
 linux-image = { path = "../linux-image" }
 toren-settings = { path = "../toren-settings" }
+toren-time = { path = "../toren-time" }
 theme-reader = { path = "../theme-reader", optional = true }
 theme-importer = { path = "../theme-importer", optional = true }
 toren-fs = { path = "../toren-fs", optional = true }

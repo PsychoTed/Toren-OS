@@ -22,6 +22,7 @@ members = [
     "toren-fs",
     "terminal",
     "toren-settings",
+    "toren-time",
     "settings-server",
     "installer",
     "unlock",

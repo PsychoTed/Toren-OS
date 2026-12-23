@@ -14,7 +14,8 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use libtoren::{Deadline, Endpoint, Error, Handle, Notification, clock_get};
 use toren_settings::{
-    Client, ClientError, Key, Language, MAX_WATCH_NS, Palette, Scale, Status, ThemeCache, Value,
+    Client, ClientError, HardwareClock, Key, Language, MAX_WATCH_NS, Palette, Scale, Status,
+    ThemeCache, Value,
 };
 
 use crate::{connections::THEME_READY, i18n};
@@ -32,6 +33,13 @@ static MENU_DELAY_MS: AtomicU32 = AtomicU32::new(200);
 
 pub fn menu_delay_ns() -> u64 {
     u64::from(MENU_DELAY_MS.load(Ordering::Relaxed)) * 1_000_000
+}
+
+static LOCAL_RTC: AtomicBool = AtomicBool::new(false);
+
+/// Whether the user says that the computer's own clock shows local time (ADR-0057).
+pub fn local_rtc() -> bool {
+    LOCAL_RTC.load(Ordering::Relaxed)
 }
 
 const CALL_NS: u64 = 500_000_000;
@@ -252,6 +260,11 @@ fn load(client: Client) -> Option<u64> {
     }
     if let Ok((Value::DockPins(pins), _)) = client.get(Key::DockPins, deadline) {
         PINS.publish(pins);
+    }
+    // The clock is painted each second and reads both then.
+    client.load_zone(deadline);
+    if let Ok((Value::HardwareClock(clock), _)) = client.get(Key::HardwareClock, deadline) {
+        LOCAL_RTC.store(clock == HardwareClock::Local, Ordering::Relaxed);
     }
     let language = match snapshot.language() {
         Language::English => i18n::Language::English,
