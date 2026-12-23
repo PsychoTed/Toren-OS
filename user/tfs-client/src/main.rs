@@ -230,6 +230,13 @@ mod target {
         }
     }
 
+    #[inline(never)] // its buffer must not be in the frame of `powerbox_check`: the stack is 16 KiB
+    fn refuses_paths(badged: Endpoint) -> bool {
+        let mut buf = [0; MAX_MESSAGE];
+        let answer = call(badged, &mut buf, LIST, &[&0u32.to_le_bytes(), b"/"]);
+        matches!(answer, Err(Fail::Code(protocol::ERR_MALFORMED)))
+    }
+
     /// `powerbox-check <folder>`: only with the powerbox's capability (the kernel's test case
     /// `tfs` gives it). Grants the folder as the powerbox would, then works only through the
     /// badged capabilities (`toren-fs`, ADR-0037): create, save, open, read, the refusals, and
@@ -281,17 +288,7 @@ mod target {
             dir.handle.open(b"../readme.txt", Access::Read).err() == Some(FileError::InvalidName),
         );
         // A badged capability reaches no path op.
-        let mut buf = [0; MAX_MESSAGE];
-        let path_op = call(
-            Endpoint(file.handle()),
-            &mut buf,
-            LIST,
-            &[&0u32.to_le_bytes(), b"/"],
-        );
-        pass &= step(
-            "no-paths",
-            matches!(path_op, Err(Fail::Code(protocol::ERR_MALFORMED))),
-        );
+        pass &= step("no-paths", refuses_paths(Endpoint(file.handle())));
         let mut names = 0;
         let listed = dir
             .handle
