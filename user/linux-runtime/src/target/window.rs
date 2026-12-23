@@ -13,9 +13,10 @@ use libtoren::{
 };
 use toren_gui_proto::{
     ClientEvent, ClientMessage, CloseDecision, CompositorEvent, CompositorMessage, Damage,
-    LogicalSize, MAX_ENCODED, MAX_TITLE_BYTES, Rejection, SizeSpec, Title, WindowState, windows,
+    LogicalSize, MAX_ENCODED, MAX_TITLE_BYTES, Rejection, SizeSpec, Title, WindowAction,
+    WindowState, windows,
 };
-use toren_wayland::{Button, Content, Layer, PointerEvent, Rect, States};
+use toren_wayland::{Button, Content, Layer, PointerEvent, Rect, States, Wish};
 
 /// Bytes of a pixel.
 const PIXEL: u64 = 4;
@@ -372,6 +373,26 @@ impl ToplevelWindow {
             ask(self.endpoint.handle(), set, None)?,
             CompositorEvent::TitleSet,
         )
+    }
+
+    /// The compositor refuses what does not follow on something that the user did.
+    pub fn ask_for(&mut self, wish: Wish) -> Result<(), Error> {
+        let is = |state| self.state == state;
+        let event = match wish {
+            Wish::Maximize(true) => ClientEvent::RequestState(WindowState::Maximized),
+            Wish::Fullscreen(true) => ClientEvent::RequestState(WindowState::Fullscreen),
+            Wish::Maximize(false) if is(WindowState::Maximized) => {
+                ClientEvent::RequestState(WindowState::Normal)
+            }
+            Wish::Fullscreen(false) if is(WindowState::Fullscreen) => {
+                ClientEvent::RequestState(WindowState::Normal)
+            }
+            Wish::Move => ClientEvent::RequestAction(WindowAction::Move),
+            Wish::Minimize => ClientEvent::RequestAction(WindowAction::Minimize),
+            // Every window has edges of Toren's to drag.
+            Wish::Resize | Wish::Maximize(false) | Wish::Fullscreen(false) => return Ok(()),
+        };
+        ask(self.endpoint.handle(), event, None).map(drop)
     }
 
     /// Whether it gets the keys.

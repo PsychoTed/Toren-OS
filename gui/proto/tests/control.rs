@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use toren_gui_proto::{
-    ClientEvent, ClientMessage, CompositorEvent, Damage, Rejection, SizeSpec, WindowState,
+    ClientEvent, ClientMessage, CompositorEvent, Damage, Rejection, SizeSpec, WindowAction,
+    WindowState,
     control::{Request, Session},
 };
 
@@ -136,5 +137,9 @@ fn a_size_request_before_the_first_configure_sets_its_size() {
     assert_eq!(
         session.route(state),
         Request::RequestState(WindowState::Maximized)
+    );
+    assert_eq!(
+        session.route(request(ClientEvent::RequestAction(WindowAction::Move))),
+        Request::RequestAction(WindowAction::Move)
     );
 }

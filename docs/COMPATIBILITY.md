@@ -240,7 +240,8 @@ a new flower for each click), `weston-smoke` (smoke that follows the mouse) and 
 * Large programs with GTK stop at the memory that a process may have, 64 MiB: `gtk4-widget-factory` does. Those that put buttons in a title bar of their own, as many with GTK do, have two: Toren's and their own.
 * When the desktop's scale is not a whole number of hundreds of percent, the picture is stretched and not quite sharp.
 * A program that changes the size of its window itself is cut off at the window's edge.
-* Requests to maximize, minimize or move the window from inside the program do nothing.
+* A program with a title bar of its own can move, maximize and minimize its window with it, and fill the screen, but only right after the user pressed
+  a key or a button in the window. The edges are always Toren's to drag, so its own controls for those do nothing.
 * Menus and tooltips (`xdg_popup`) are drawn inside their window and cannot reach over its edge. Programs hear how much room there is, and
   move or shrink them. One that is still too large is cut off, which small windows with long menus show.
 * The clipboard is shared by the programs of one `linux` command. Toren's own programs, and other `linux` commands, do not see it. Only a program whose

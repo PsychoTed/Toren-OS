@@ -230,6 +230,39 @@ def test_windows(toren):
     toren.key("ret")
     toren.wait_until("And went with its window", lambda s: s.count(RED) + s.count(OVER_RED) == 0)
 
+    # With its own controls, as programs with a title bar of their own have.
+    toren.type_line("linux /linux/bin/linux-window 1 bar")
+    toren.wait_until("A window with a bar of its own", lambda s: s.count(MIDDLE) == FIELD)
+
+    def place(screen):
+        return next(screen.rows(RED, WIDTH // 2), None)
+
+    left, top = place(toren.look())
+    toren.move(left + 40, top + 30)
+    toren.send("mouse_button 1")
+    # The program hears of the button, and asks.
+    time.sleep(2)
+    toren.move(left + 100, top + 70)
+    toren.send("mouse_button 0")
+    toren.wait_until("It followed the mouse", lambda s: place(s) == (left + 60, top + 40))
+    toren.move(left + 40, top + 90)
+    time.sleep(2)
+    toren.wait_until("Until the button was released", lambda s: place(s) == (left + 60, top + 40))
+    toren.key("n")
+    toren.wait_until("It minimized itself", lambda s: s.count(RED) == 0)
+    # The first goes to the terminal, since no window has the focus.
+    for _ in range(2):
+        toren.key("alt-tab")
+        time.sleep(1)
+    toren.wait_until("And came back", lambda s: place(s) == (left + 60, top + 40))
+    # It keeps the size of its picture, which is then in the corner of the screen.
+    toren.key("f")
+    toren.wait_until("It maximized itself", lambda s: (place(s) or (left, top))[0] < left // 2)
+    # The window covers the terminal, so its own button closes it.
+    toren.click(toren.look().width - 2 * CLOSE, place(toren.look())[1] - BAR)
+    toren.wait_until("And was closed with Toren's button", lambda s: s.count(RED) == 0)
+    toren.click(*TERMINAL)
+
     # There is room for four. The program closes the fifth when it is asked to.
     toren.type_line("linux /linux/bin/linux-window 5")
 

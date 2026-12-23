@@ -489,8 +489,11 @@ impl Host for Desk {
         }
     }
 
-    // A program cannot ask for these yet: the user has the window's own buttons.
-    fn wish(&mut self, _: Window, _: Wish) {}
+    fn wish(&mut self, window: Window, wish: Wish) {
+        let window = self.get(window).and_then(|open| open.window.as_mut());
+        // If the window is lost, the next look says so.
+        let _ = window.map(|window| window.ask_for(wish));
+    }
 
     fn copy(&mut self, types: Option<Types>) {
         self.clipboard.copied = Some(types);

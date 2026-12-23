@@ -113,7 +113,7 @@ mod title;
 
 #[cfg(target_os = "none")]
 mod target {
-    use super::compositor::{Client, Compositor, CopyResult, PixelTransport};
+    use super::compositor::{Client, Compositor, CopyResult, PixelTransport, Wish};
     use super::connections::{
         APP_ENDED, ConnectionStatus, INPUT_READY, LAUNCH_READY, POWERBOX_READY, RESERVED,
         SessionError, THEME_READY, WINDOWS_READY, endpoint_bit, finish_disconnect, finish_reply,
@@ -142,7 +142,7 @@ mod target {
     };
     use toren_gui_proto::{
         ClientEvent, ClientMessage, CompositorEvent, Damage, Output, PointerButton, Rejection,
-        SizeSpec, Title, WindowState,
+        SizeSpec, Title, WindowAction, WindowState,
     };
     use toren_settings::AutoHide as AutoHideMode;
     use toren_settings::Component::{AppsButton as AppsId, Dock as DockId};
@@ -376,7 +376,7 @@ mod target {
             trial: None,
             pointer: super::pointer::Route::default(),
             guard: super::dialog_guard::DialogGuard::default(),
-            state_requests: [None; 8],
+            wishes: [None; 8],
             indicator_until: None,
             swallowed: 0,
             uses_escape: [false; 8],
@@ -1364,19 +1364,47 @@ mod target {
                     #[cfg(feature = "test-trace")]
                     let _ = debug_write("gui-control-server: secure attention left\n");
                 }
-                if !trusted.get()
-                    && let Some(managed) = pixels.managed.as_deref_mut()
-                {
+                if !trusted.get() {
                     for slot in 0..slots.len().min(8) {
-                        if let Some(state) = managed.state_requests[slot].take() {
-                            request_state(
+                        let Some(managed) = pixels.managed.as_deref_mut() else {
+                            break;
+                        };
+                        match managed.wishes[slot].take() {
+                            None => {}
+                            Some(Wish::State(state)) => request_state(
                                 managed,
                                 slots,
                                 compositor,
                                 &mut window_serial,
                                 slot,
                                 state,
-                            )?;
+                            )?,
+                            Some(Wish::Action(WindowAction::Move)) => {
+                                // Only if the press was in its content.
+                                if managed.pointer.grabbed() == Some(slot)
+                                    && managed.layout.grab(slot)
+                                    && let Some(connection) = &mut slots[slot]
+                                {
+                                    connection.client.clear_keys();
+                                    managed.pointer.reset();
+                                }
+                            }
+                            Some(Wish::Action(WindowAction::Minimize)) => {
+                                let layout = &mut managed.layout;
+                                let origins = core::array::from_fn(|slot| layout.origin(slot));
+                                let (focus, order) = (layout.focus(), layout.order());
+                                layout.minimize(slot);
+                                if !layout.minimized(slot) || focus != Some(slot) {
+                                    continue;
+                                }
+                                selected = usize::MAX;
+                                managed.pointer.reset();
+                                if let Some(connection) = &mut slots[slot] {
+                                    connection.client.clear_keys();
+                                }
+                                pixels.repaint_pointer_damage(origins, focus, order)?;
+                                pixels.sync_dock()?;
+                            }
                         }
                     }
                 }
@@ -2620,8 +2648,8 @@ mod target {
         pointer: super::pointer::Route,
         /// Keeps presses from a trusted dialog that just came to the front.
         guard: super::dialog_guard::DialogGuard,
-        /// Window states apps asked for, applied in the next pass.
-        state_requests: [Option<WindowState>; 8],
+        /// What apps asked for their windows, applied in the next pass.
+        wishes: [Option<Wish>; 8],
         /// The full-screen indicator shows until then.
         indicator_until: Option<u64>,
         /// F11 and Esc presses the compositor used: their releases stay too.
@@ -3672,11 +3700,11 @@ mod target {
             Some((super::scale::buffer(width), super::scale::buffer(height)))
         }
 
-        fn state_wish(&mut self, client: u64, state: WindowState) {
+        fn window_wish(&mut self, client: u64, wish: Wish) {
             if let Some(managed) = self.managed.as_deref_mut()
-                && let Some(request) = managed.state_requests.get_mut(client as usize)
+                && let Some(last) = managed.wishes.get_mut(client as usize)
             {
-                *request = Some(state);
+                *last = Some(wish);
             }
         }
 

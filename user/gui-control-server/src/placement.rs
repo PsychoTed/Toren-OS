@@ -823,6 +823,38 @@ impl Placement {
         }
     }
 
+    /// Minimize the window that has the focus. One with an open dialog stays
+    /// up: the dialog would float over nothing.
+    pub fn minimize(&mut self, slot: usize) {
+        if self.focus != Some(slot) || self.dialog_of(slot).is_some() {
+            return;
+        }
+        if let Some(window) = &mut self.windows[slot]
+            && window.state != WindowState::Fullscreen
+        {
+            window.minimized = true;
+            self.focus = None;
+        }
+    }
+
+    /// Let the window follow the pointer, after a press inside it, until the
+    /// button is released. Tells whether it does.
+    pub fn grab(&mut self, slot: usize) -> bool {
+        let movable = self.left_down
+            && self.focus == Some(slot)
+            && self.drag.is_none()
+            && self.resizing.is_none()
+            && self.windows[slot].is_some_and(|window| {
+                window.pending.is_none() && window.state == WindowState::Normal
+            });
+        let Some(Point(left, top)) = self.origin(slot).filter(|_| movable) else {
+            return false;
+        };
+        let Point(x, y) = self.cursor;
+        self.drag = Some((slot, Point(x.saturating_sub(left), y.saturating_sub(top))));
+        true
+    }
+
     pub fn button(&mut self, pressed: bool) -> Action {
         if self.left_down == pressed {
             return Action::None;
@@ -847,19 +879,12 @@ impl Placement {
             return match control {
                 Control::Close => Action::Close(slot),
                 Control::Maximize => Action::State(slot, self.toggled(slot)),
-                // A window with an open dialog stays up: the dialog
-                // would float over nothing.
-                Control::Minimize | Control::Permissions if self.dialog_of(slot).is_some() => {
-                    Action::None
-                }
-                Control::Permissions => Action::Permissions(slot),
                 Control::Minimize => {
-                    if let Some(window) = &mut self.windows[slot] {
-                        window.minimized = true;
-                    }
-                    self.focus = None;
+                    self.minimize(slot);
                     Action::None
                 }
+                Control::Permissions if self.dialog_of(slot).is_some() => Action::None,
+                Control::Permissions => Action::Permissions(slot),
             };
         }
         let Point(x, y) = self.cursor;
@@ -1401,6 +1426,36 @@ mod tests {
         desktop.button(false);
         assert_eq!(desktop.origin(0), Some(Point(160, 136)));
         assert!(Placement::with_extent(639, 600, 2, extent).is_none());
+    }
+
+    #[test]
+    fn an_app_moves_its_window_only_while_the_button_is_down() {
+        let mut desktop = Placement::new(640, 480, 2).unwrap();
+        desktop.open(0);
+        let Point(left, top) = desktop.origin(0).unwrap();
+        desktop.motion(0, left as i32 + 30);
+        desktop.motion(1, (top + TITLE) as i32 + 10);
+        assert!(!desktop.grab(0));
+        desktop.button(true);
+        assert!(!desktop.grab(1));
+        assert!(desktop.grab(0));
+        // One at a time.
+        assert!(!desktop.grab(0));
+        desktop.motion(0, 12);
+        desktop.motion(1, 7);
+        assert_eq!(desktop.origin(0), Some(Point(left + 12, top + 7)));
+        desktop.button(false);
+        desktop.motion(0, 5);
+        assert_eq!(desktop.origin(0), Some(Point(left + 12, top + 7)));
+        assert!(!desktop.grab(0));
+        // Another window has the focus after this.
+        desktop.open(1);
+        desktop.focus_window(1);
+        desktop.minimize(0);
+        assert!(!desktop.minimized(0));
+        desktop.minimize(1);
+        assert!(desktop.minimized(1));
+        assert_eq!(desktop.focus(), None);
     }
 
     #[test]
