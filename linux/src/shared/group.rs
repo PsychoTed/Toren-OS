@@ -269,6 +269,12 @@ impl<F: HasOpenFiles> Group<F> {
         self.pipes.is_empty()
     }
 
+    /// Whether there is a process with this number, or will be: [`Call::Fork`] and [`Call::MoveOut`] make the
+    /// number first.
+    pub fn has_process(&self, process: u32) -> bool {
+        self.processes.contains_key(&process)
+    }
+
     /// How many different things the process holds.
     pub fn holds(&self, process: u32) -> usize {
         let process = self.processes.get(&process);

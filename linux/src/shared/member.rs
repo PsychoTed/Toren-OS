@@ -62,6 +62,10 @@ impl<C: Channel> Member<C> {
         &self.channel
     }
 
+    pub fn channel_mut(&mut self) -> &mut C {
+        &mut self.channel
+    }
+
     /// The program that runs in this process now.
     pub fn pid(&self) -> u32 {
         self.pid
