@@ -368,10 +368,7 @@ fn irq(out: &mut Out) {
 }
 
 fn processes(out: &mut Out) {
-    #[cfg(target_arch = "x86_64")]
     let orphans = crate::arch::pci_dma::orphan_pages();
-    #[cfg(not(target_arch = "x86_64"))]
-    let orphans = 0;
     out.push(Rec::new(1).u64(crate::sched::switches()).u64(orphans));
     for p in crate::sched::processes() {
         let pages = p.space().pages().saturating_add(p.space().table_pages());
@@ -496,10 +493,7 @@ fn security(out: &mut Out) {
     bits |= u32::from(acpi.has_table(b"IVRS")) << 9;
     bits |= u32::from(sec.meltdown) << 10;
     bits |= u32::from(sec.isolation) << 11;
-    #[cfg(target_arch = "x86_64")]
     let orphans = crate::arch::pci_dma::orphan_pages();
-    #[cfg(not(target_arch = "x86_64"))]
-    let orphans = 0;
     out.push(
         Rec::new(1)
             .u32(bits)
@@ -512,7 +506,6 @@ fn security(out: &mut Out) {
             .u64(orphans)
             .str(sec.mem_encryption.unwrap_or(""), 16),
     );
-    #[cfg(target_arch = "x86_64")]
     {
         use crate::arch::pci_dma::RetentionReason;
         // The visitor runs under the DMA registry's lock: no allocation.
@@ -553,7 +546,6 @@ fn log_lines(out: &mut Out, log: &crate::syslog::Log, first: u64, on: bool) {
     out.push(Rec::new(1).u64(total).u64(dropped).u64(u64::from(on)));
 }
 
-#[cfg(target_arch = "x86_64")]
 fn pci(out: &mut Out) {
     // The visitor runs under the PCI registry's lock: room for 256
     // functions first, never allocate there.
@@ -583,11 +575,6 @@ fn pci(out: &mut Out) {
         );
     });
     out.push(Rec::new(1).u32(count as u32).u32(u32::from(complete)));
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn pci(out: &mut Out) {
-    out.push(Rec::new(1).u32(0).u32(1));
 }
 
 fn platform(out: &mut Out) {

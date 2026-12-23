@@ -60,7 +60,7 @@ reading FAT, exFAT, ext4 and NTFS disks.
 **Only tried in QEMU:** getting online through a USB network adapter (CDC-ECM), and writing to NVMe disks.
 
 **Does not work yet:** Wi-Fi and network cards, sound, graphics acceleration, a web browser, a store or installer for apps, and
-ARM computers (the shell runs in QEMU, no real machine has been tried: [docs/AARCH64.md](docs/AARCH64.md)). Without a Toren disk, files live in memory and are gone at
+ARM computers (the shell and the desktop run in QEMU, no real machine has been tried: [docs/AARCH64.md](docs/AARCH64.md)). Without a Toren disk, files live in memory and are gone at
 restart. The machines that have been tried are in [docs/HARDWARE.md](docs/HARDWARE.md), and what comes next is in the
 [roadmap](docs/ROADMAP.md).
 

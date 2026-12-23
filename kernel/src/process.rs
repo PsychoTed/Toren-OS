@@ -479,7 +479,6 @@ impl Process {
                 // Callers waiting for this process's replies get PEER_DEAD.
                 self.ipc.fail_all();
                 self.caps.close_all();
-                #[cfg(target_arch = "x86_64")]
                 crate::arch::pci::process_gone(self);
                 crate::display::process_gone(self.id, self.status() == Some(ExitStatus::Exited(2)));
                 // Last: the parent's budget unit returns only once nothing

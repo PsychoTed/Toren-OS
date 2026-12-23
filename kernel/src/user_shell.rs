@@ -515,7 +515,7 @@ pub fn test_case() -> bool {
         ("pair only-two elftest", "Usage: pair"),
         ("display", "Usage: display"),
         ("session nosuch", "Unknown program: nosuch"),
-        ("driver revoke 0000:00:1f.7", on("No active PCI assignment", "(NotSupported)")),
+        ("driver revoke 0000:00:1f.7", "No active PCI assignment"),
         ("driver 0000:00:20.0 elftest", "Invalid PCI address"),
         ("keymap us", "US English (us)"),
         ("keymap xx", "Unknown keyboard layout: xx"),
