@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use toren_gui::Size;
 use toren_gui::app::*;
 use toren_settings::import::{Look, Outcome, Trial};
+use toren_settings::logs::{self, Trouble};
 use toren_settings::reader::Rejection;
 use toren_settings::{Key, Theme, ThemeId, ThemeResult, Value, Values, defaults};
 
@@ -92,13 +93,23 @@ impl FileAccess for Fake {
 }
 
 /// The jobs the page asked for, and the next answers.
-#[derive(Clone, Default)]
-struct Calls(Arc<Mutex<(Vec<Job>, Vec<Answer>)>>);
-impl Worker for Calls {
-    fn start(&mut self, job: Job) {
+struct Calls<J = Job, A = Answer>(Arc<Mutex<(Vec<J>, Vec<A>)>>);
+type LogCalls = Calls<logs::Request, Option<logs::Answer>>;
+impl<J, A> Default for Calls<J, A> {
+    fn default() -> Self {
+        Self(Arc::default())
+    }
+}
+impl<J, A> Clone for Calls<J, A> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+impl<J, A> Worker<J, A> for Calls<J, A> {
+    fn start(&mut self, job: J) {
         self.0.lock().unwrap().0.push(job);
     }
-    fn answer(&mut self) -> Option<Answer> {
+    fn answer(&mut self) -> Option<A> {
         self.0.lock().unwrap().1.pop()
     }
 }
@@ -106,7 +117,7 @@ impl Worker for Calls {
 /// The smallest windows the page asks for.
 const THEMES: Size = Size {
     width: 560,
-    height: 560,
+    height: 610,
 };
 const EXPORT_ONLY: Size = Size {
     width: 420,
@@ -117,7 +128,16 @@ fn open<L: Fn() -> Option<Values>>(
     look: L,
     worker: Option<Calls>,
     language: &str,
-) -> Ui<Page<L, Calls>> {
+) -> Ui<Page<L, Calls, LogCalls>> {
+    open_with(look, worker, None, language)
+}
+
+fn open_with<L: Fn() -> Option<Values>>(
+    look: L,
+    worker: Option<Calls>,
+    logs: Option<LogCalls>,
+    language: &str,
+) -> Ui<Page<L, Calls, LogCalls>> {
     let environment = Environment {
         language,
         translations: &crate::TRANSLATIONS,
@@ -125,15 +145,15 @@ fn open<L: Fn() -> Option<Values>>(
         palette: Palette::NIGHT,
         fonts: Vec::new(),
     };
-    let size = if worker.is_some() {
+    let size = if worker.is_some() || logs.is_some() {
         THEMES
     } else {
         EXPORT_ONLY
     };
-    Ui::new(Page::new(look, worker), environment, size).unwrap()
+    Ui::new(Page::new(look, worker, logs), environment, size).unwrap()
 }
 
-fn ui<L: Fn() -> Option<Values>>(look: L, language: &str) -> Ui<Page<L, Calls>> {
+fn ui<L: Fn() -> Option<Values>>(look: L, language: &str) -> Ui<Page<L, Calls, LogCalls>> {
     open(look, None, language)
 }
 
@@ -148,13 +168,13 @@ fn press<A: App>(ui: &mut Ui<A>, name: &str) {
     ui.pointer(x, y, Pointer::Release(Button::Primary));
 }
 
-fn press_export<L: Fn() -> Option<Values>>(ui: &mut Ui<Page<L, Calls>>) {
+fn press_export<L: Fn() -> Option<Values>>(ui: &mut Ui<Page<L, Calls, LogCalls>>) {
     let export = ui.semantics().into_iter().rev();
     let name = { export }.find(|n| n.role == SemanticRole::Button).unwrap();
     press(ui, &name.name);
 }
 
-fn status<L: Fn() -> Option<Values>>(ui: &Ui<Page<L, Calls>>) -> String {
+fn status<L: Fn() -> Option<Values>>(ui: &Ui<Page<L, Calls, LogCalls>>) -> String {
     let nodes = ui.semantics();
     let status = nodes.iter().find(|n| n.role == SemanticRole::Status);
     status.map(|n| n.name.clone()).unwrap_or_default()
@@ -215,7 +235,7 @@ type ReadLook = fn() -> Option<Values>;
 
 /// The page with the worker, and time that moves on.
 struct Themes {
-    ui: Ui<Page<ReadLook, Calls>>,
+    ui: Ui<Page<ReadLook, Calls, LogCalls>>,
     calls: Calls,
     now: std::time::Duration,
 }
@@ -372,7 +392,8 @@ fn a_full_page_fits_its_smallest_window_in_every_language() {
             .unwrap()
             .1
             .push(Answer::List(Some(long.into())));
-        let mut ui = open(|| Some(look()), Some(calls), language);
+        let logs = Some(LogCalls::default());
+        let mut ui = open_with(|| Some(look()), Some(calls), logs, language);
         ui.tick(std::time::Duration::ZERO);
         ui.tick(std::time::Duration::from_secs(1));
         let nodes = ui.semantics();
@@ -384,6 +405,169 @@ fn a_full_page_fits_its_smallest_window_in_every_language() {
             );
         }
         let button = |n: &&SemanticNode| n.role == SemanticRole::Button;
-        assert_eq!(nodes.iter().filter(button).count(), 13);
+        assert_eq!(nodes.iter().filter(button).count(), 15);
+    }
+}
+
+/// The page Logs, just opened.
+struct LogPage {
+    ui: Ui<Page<ReadLook, Calls, LogCalls>>,
+    calls: LogCalls,
+    now: std::time::Duration,
+}
+
+impl LogPage {
+    fn new(language: &str) -> Self {
+        let calls = LogCalls::default();
+        let look: ReadLook = || Some(look());
+        let mut ui = open_with(look, None, Some(calls.clone()), language);
+        // Nothing is asked before the page is open.
+        assert_eq!(ui.next_timer(), None);
+        let name = ui.semantics().into_iter().rev();
+        let name = { name }.filter(|n| n.role == SemanticRole::Button).nth(1);
+        press(&mut ui, &name.unwrap().name);
+        Self {
+            ui,
+            calls,
+            now: std::time::Duration::ZERO,
+        }
+    }
+
+    fn jobs(&self) -> Vec<logs::Request> {
+        std::mem::take(&mut self.calls.0.lock().unwrap().0)
+    }
+
+    fn answer(&mut self, answer: Option<logs::Answer>) -> String {
+        self.calls.0.lock().unwrap().1.push(answer);
+        self.ui.tick(self.now);
+        self.now += std::time::Duration::from_secs(1);
+        self.ui.tick(self.now);
+        assert!(self.calls.0.lock().unwrap().1.is_empty(), "not polled");
+        status(&self.ui)
+    }
+
+    fn on(&self) -> (bool, bool) {
+        let nodes = self.ui.semantics();
+        let mut boxes = nodes.iter().filter_map(|n| Some((n.checked?, n.disabled)));
+        let found = boxes.next().unwrap();
+        assert_eq!(boxes.next(), None);
+        found
+    }
+}
+
+const SWITCH: &str = "Log what the hardware does";
+
+fn press_switch(page: &mut LogPage) {
+    let nodes = page.ui.semantics();
+    let at = nodes.iter().find(|n| n.name == SWITCH).unwrap().bounds;
+    let (x, y) = ((at.x + at.width / 2) as i32, (at.y + at.height / 2) as i32);
+    page.ui.pointer(x, y, Pointer::Press(Button::Primary));
+    page.ui.pointer(x, y, Pointer::Release(Button::Primary));
+}
+
+#[test]
+fn the_switch_shows_what_the_log_does() {
+    use logs::{Answer::*, Request};
+    let mut page = LogPage::new("en");
+    assert_eq!(page.jobs(), [Request::State]);
+    assert_eq!(page.on(), (false, true), "unknown: no switch to press");
+    assert_eq!(page.answer(Some(State(Some(true)))), "");
+    assert_eq!(page.on(), (true, false));
+    assert_eq!(page.ui.next_timer(), None);
+
+    for (answer, text, on) in [
+        // It shows what is, not what was asked for.
+        (
+            Some(Turned {
+                done: false,
+                kept: false,
+            }),
+            "The hardware log could not",
+            true,
+        ),
+        (None, "The log service does not answer", true),
+        (
+            Some(Turned {
+                done: true,
+                kept: false,
+            }),
+            "This applies now, but",
+            false,
+        ),
+    ] {
+        press_switch(&mut page);
+        // A second press waits for no one.
+        press_switch(&mut page);
+        assert_eq!(page.jobs(), [Request::Turn(false)]);
+        let status = page.answer(answer);
+        assert!(status.starts_with(text), "{status}");
+        assert_eq!(page.on(), (on, false));
+    }
+    press_switch(&mut page);
+    assert_eq!(page.jobs(), [Request::Turn(true)]);
+    let done = Turned {
+        done: true,
+        kept: true,
+    };
+    assert_eq!(page.answer(Some(done)), "");
+    assert_eq!(page.on(), (true, false));
+}
+
+#[test]
+fn a_save_is_asked_for_once_and_says_how_it_went() {
+    use logs::{Answer, Request};
+    let mut page = LogPage::new("en");
+    page.jobs();
+    // The state is not here yet: the press waits for it.
+    press(&mut page.ui, "Save the logs");
+    assert!(page.jobs().is_empty());
+    let saving = "Saving the logs. Leave the USB stick in...";
+    assert_eq!(page.answer(Some(Answer::State(Some(true)))), saving);
+    let name = logs::Name::new(b"asus-20261223-114700.txt").unwrap();
+    let mut answers = vec![(
+        Ok(name),
+        "Saved on the USB stick as asus-20261223-114700.txt",
+    )];
+    answers.extend([
+        (Err(Trouble::NoPartition), "No USB stick has a partition"),
+        (Err(Trouble::TwoPartitions), "More than one partition"),
+        (Err(Trouble::Unusable), "The USB stick could not be used"),
+        (Err(Trouble::NoAnswer), "The USB stick did not answer"),
+        (Err(Trouble::Busy), "The logs are being saved already"),
+        (Err(Trouble::UsbOff), "USB is turned off"),
+        (Err(Trouble::Other), "The logs could not be saved"),
+    ]);
+    for (answer, text) in answers {
+        // The first is the one that waited; more presses while it runs change nothing.
+        press(&mut page.ui, "Save the logs");
+        assert_eq!(page.jobs(), [Request::Save]);
+        assert_eq!(status(&page.ui), saving);
+        let status = page.answer(Some(Answer::Save(answer)));
+        assert!(status.starts_with(text), "{status}");
+    }
+}
+
+#[test]
+fn the_logs_page_fits_and_warns_before_a_save_in_every_language() {
+    for language in ["en", "sv", "de", "fr"] {
+        let mut page = LogPage::new(language);
+        let state = Some(logs::Answer::State(Some(true)));
+        page.answer(state);
+        let nodes = page.ui.semantics();
+        for node in &nodes {
+            let b = node.bounds;
+            assert!(
+                b.x + b.width <= THEMES.width as _ && b.y + b.height <= THEMES.height as _,
+                "{language}: {node:?}"
+            );
+        }
+        // About 66 letters fit on a line of the smallest window, and a line is 22 high.
+        for label in nodes.iter().filter(|n| n.role == SemanticRole::Label) {
+            let lines = label.name.chars().count().div_ceil(62);
+            let height = label.bounds.height as usize;
+            assert!(lines * 22 <= height, "{language}: {}", label.name);
+        }
+        let usb = |n: &SemanticNode| n.role == SemanticRole::Label && n.name.contains("USB");
+        assert_eq!(nodes.iter().filter(|n| usb(n)).count(), 2, "{language}");
     }
 }

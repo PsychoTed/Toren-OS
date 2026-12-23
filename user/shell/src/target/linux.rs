@@ -468,6 +468,7 @@ impl Shell {
         let spawner = self.spawner.ok_or(Error::CapDenied)?;
         let new_code = self.new_code.ok_or(Error::CapDenied)?;
         let copier = self.copier.ok_or(Error::CapDenied)?;
+        let console = self.out.console.ok_or(Error::CapDenied)?;
         let (runtime, runtime_len) = launch::image(launcher, RUNTIME)?;
         let tfs = self.tfs.ok_or(Error::CapDenied)?;
         let (program, len) = if name.starts_with('/') {
@@ -535,7 +536,7 @@ impl Shell {
             own("wake", &wake, hear),
             shared("input", keyboard.object.handle(), page),
             shared("files", folder.handle(), rights::SEND),
-            shared("console", self.out.console, rights::WRITE),
+            shared("console", console, rights::WRITE),
             shared("new-code", new_code, rights::EXECUTE),
             shared("copier", copier, rights::EXECUTE),
         ];

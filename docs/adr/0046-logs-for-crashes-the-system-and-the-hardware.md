@@ -24,10 +24,15 @@ When something goes wrong on a real machine, the log is often half the answer. T
 |---|---|---|
 | Events (`log`) | What happened, as stable codes and fields. A crash names the program, the cause and the place in its code | Always |
 | System log (`log system`) | The text lines of the kernel, the drivers and the system services, with time and program | Always |
-| Hardware log (`log hw`) | What the kernel and the drivers do with the hardware, step by step | From the start, until `log hw off` |
+| Hardware log (`log hw`) | What the kernel and the drivers do with the hardware, step by step | From the start, unless the user has turned it off |
 
 The hardware log was off until asked for at first. Since 2026-12-23 (John) it is on from the start in every boot, for as
 long as Toren is in development: the log is then there when something has gone wrong. **To be decided again before 1.0.**
+
+The setting `system.hardware_log` (the page Logs in Settings, or `settings set`) turns it on or off now and after each
+start. The kernel cannot read settings, so the first shell or log worker of a boot applies the choice, and the start
+itself is always logged. `log hw on|off` in the shell lasts until the next start. The boot entry below has the log on
+whatever is saved.
 
 The boot entry ("Toren OS (hardware log)", `hwlog` on the boot line) also shows each line on the screen, where a photo
 can be taken of it: a machine whose USB fails has no keyboard to type a command on and no stick to save the log to.
@@ -55,12 +60,12 @@ is told how many.
 
 ### 3. Who may read
 
-Reading needs a `system-info` capability, which today only the shell has. An app cannot read any log, not even its own.
+Reading needs a `system-info` capability, which today only the shell and the log worker (section 5) have. An app cannot read any log, not even its own.
 
 ### 4. Keeping a log
 
 - `log save` writes all three logs as text to one new file in the partition named `TOREN-LOGS` on a USB stick, with the
-  code of the hardware test. Only a person at the shell can ask for it, each time.
+  code of the hardware test. Only a person can ask for it, each time: at the shell or in Settings.
 - Internal disks cannot be written: the only driver in that chain is the one for USB controllers. On the stick, only the
   partition with that name is opened. If there are two on the sticks in the machine, nothing is written, since it would be
   a guess which one is meant.
@@ -69,6 +74,20 @@ Reading needs a `system-info` capability, which today only the shell has. An app
   when the write fails or the stick is pulled out.
 - On an installed system a log service will keep the logs in the `logs` volume of ADR-0038. That is a later step.
 - A kernel panic cannot use a driver. Its screen stays the report.
+
+### 5. The page in Settings
+
+The Settings app shows whether the hardware log is on, turns it on or off and saves the logs. It must not be able to read
+them, to change other settings or to start programs, so it gets one narrow right (the grant `logs`, for this app only) to
+ask a log worker for those three things. The answers are a state, the name of the saved file or the number of a reason.
+
+- The worker is the shell without a console, so the file is made by the code of `log save`. It costs no program of its
+  own, and runs only while the app is open.
+- It can read all logs and change the settings that a shell can. Of the shell's other rights it has one operation of the
+  `launcher`: to save a log. It cannot start programs, reach files or turn the computer off.
+- The page says before the press that a USB mouse and keyboard stop during a save and that the file is not encrypted.
+- What the USB keyboard and mouse held down when their driver ended is released for the desktop. Otherwise the Enter that
+  starts a save would stay down for good.
 
 ## Order
 

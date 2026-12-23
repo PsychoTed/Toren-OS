@@ -1543,9 +1543,10 @@ LINUX_SHELL=$OUT/linux-shell-disk
 if grep -q '^linux-shell ' <<< "$selected"; then
     rm -rf "$LINUX_SHELL"
     linux_programs "$LINUX_SHELL/bin" <<< "linux-processes processes static
-linux-pipes pipes static
+linux-pipes pipes pie
 linux-locks locks static
 linux-sockets sockets static
+linux-names names static
 linux-passing passing static"
     cp tests/linux_shell.sh "$LINUX_SHELL/script"
     cp /usr/bin/busybox "$LINUX_SHELL/" ||

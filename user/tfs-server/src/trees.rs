@@ -19,7 +19,7 @@ use super::{Code, Service, code};
 use crate::access::{self, UNLINKED_ROOT};
 use crate::protocol::{
     APPEND, ERR_GRANTS_FULL, ERR_INTERNAL, ERR_LOST, ERR_MALFORMED, ERR_NOT_A_DIRECTORY,
-    ERR_NOT_FOUND, FAILURE, KIND_DIR, KIND_FILE, KIND_LINK, META_SIZE, NO_PERMISSIONS,
+    ERR_NOT_FOUND, FAILURE, KIND_DIR, KIND_FILE, KIND_LINK, KIND_SOCKET, META_SIZE, NO_PERMISSIONS,
     TREE_ADD_NAME, TREE_CREATE, TREE_CREATE_LINK, TREE_HOLD, TREE_LIST, TREE_LOOKUP, TREE_MODIFIED,
     TREE_PERMISSIONS, TREE_READ, TREE_READ_LINK, TREE_RELEASE, TREE_REMOVE, TREE_RENAME, TREE_SIZE,
     TREE_SPACE, TREE_STAT, TREE_SYNC, TREE_WRITE,
@@ -37,6 +37,11 @@ const MAX_HELD: usize = 4096;
 /// Objects that are known without being held. The client looks a path up again for each use, so this
 /// needs to be no more than the parts of a long path.
 const MAX_RECENT: usize = 4096;
+/// Sockets with names.
+const MAX_SOCKETS: usize = 4096;
+/// The file in [`UNLINKED_ROOT`] with the numbers of the sockets, 8 bytes each. Programs leave their
+/// sockets behind when they are ended, and the next ones look whether it is a socket that is in the way.
+const SOCKETS: &[u8] = b"sockets";
 /// The longest that a change waits.
 pub const SAVE_AFTER_NS: u64 = 1_000_000_000;
 /// The most that waits, which is memory of this server.
@@ -60,6 +65,10 @@ pub struct Trees {
     list: BTreeMap<usize, Tree>,
     /// Files without a name that some client holds.
     unlinked: BTreeSet<u64>,
+    /// Files that are sockets, as [`SOCKETS`] says too after each save. For all others they are empty files.
+    sockets: BTreeSet<u64>,
+    /// Whether [`SOCKETS`] is out of date.
+    sockets_changed: bool,
     /// When the oldest change was made that is not saved, and how many bytes wait.
     waiting: Option<(u64, u64)>,
     pub(super) mapped: Mapped,
@@ -77,6 +86,15 @@ impl Trees {
         } else {
             Err(ERR_NOT_FOUND)
         }
+    }
+
+    fn forget_socket(&mut self, obj: u64) {
+        self.sockets_changed |= self.sockets.remove(&obj);
+    }
+
+    #[cfg(test)]
+    pub(super) fn sockets(&self) -> Vec<u64> {
+        self.sockets.iter().copied().collect()
     }
 
     pub(super) fn is_unlinked(&self, file: u64) -> bool {
@@ -145,8 +163,9 @@ impl<'a> Fields<'a> {
     }
 }
 
-fn kind_byte(kind: ObjKind) -> u8 {
+fn kind_byte(kind: ObjKind, is_socket: bool) -> u8 {
     match kind {
+        ObjKind::File if is_socket => KIND_SOCKET,
         ObjKind::File => KIND_FILE,
         ObjKind::Dir => KIND_DIR,
         ObjKind::Symlink => KIND_LINK,
@@ -160,7 +179,7 @@ fn put(out: &mut [u8], at: usize, bytes: &[u8]) -> Result<usize, Code> {
     Ok(end)
 }
 
-fn put_meta(out: &mut [u8], node: u64, inode: &Inode) -> Result<usize, Code> {
+fn put_meta(out: &mut [u8], node: u64, inode: &Inode, is_socket: bool) -> Result<usize, Code> {
     let mut b = [0; META_SIZE];
     b[..8].copy_from_slice(&node.to_le_bytes());
     b[8..16].copy_from_slice(&inode.size.to_le_bytes());
@@ -168,7 +187,7 @@ fn put_meta(out: &mut [u8], node: u64, inode: &Inode) -> Result<usize, Code> {
     b[24..28].copy_from_slice(&inode.nlink.to_le_bytes());
     let permissions = inode.permissions.unwrap_or(NO_PERMISSIONS);
     b[28..30].copy_from_slice(&permissions.to_le_bytes());
-    b[30] = kind_byte(inode.kind);
+    b[30] = kind_byte(inode.kind, is_socket);
     put(out, 0, &b)
 }
 
@@ -234,6 +253,10 @@ impl<D: BlockDevice> Service<D> {
         if self.trees.waiting.take().is_none() {
             return Ok(());
         }
+        if self.trees.sockets_changed {
+            // Without room for it they are ordinary files after a restart.
+            self.trees.sockets_changed = self.write_sockets().is_err();
+        }
         let (fs, _) = self.fs()?;
         fs.commit().map(drop).map_err(|e| {
             self.lose();
@@ -259,7 +282,51 @@ impl<D: BlockDevice> Service<D> {
                 ..Tree::default()
             };
         }
+        self.clean_up();
+    }
+
+    /// After a mount, or when changes were lost. What cannot be done only takes room.
+    pub(super) fn clean_up(&mut self) {
         let _ = self.empty_unlinked();
+        self.trees.sockets_changed = false;
+        self.trees.sockets = self.read_sockets().unwrap_or_default();
+    }
+
+    fn read_sockets(&mut self) -> Result<BTreeSet<u64>, FsError> {
+        let folder = self.unlinked_folder(false)?.ok_or(FsError::NoSuchName)?;
+        let (Some(fs), vol) = (&mut self.fs, self.vol) else {
+            return Err(FsError::Aborted);
+        };
+        let file = fs
+            .lookup(vol, folder, SOCKETS)?
+            .ok_or(FsError::NoSuchName)?;
+        let list = fs.read(vol, file.obj, 0, MAX_SOCKETS * 8)?;
+        let numbers = list.as_chunks().0.iter().map(|n| u64::from_le_bytes(*n));
+        // Somebody else may have removed one, or written to it.
+        let is_socket = |obj: &u64| {
+            fs.stat(vol, *obj)
+                .is_ok_and(|inode| inode.kind == ObjKind::File && inode.size == 0)
+        };
+        Ok(numbers.filter(is_socket).collect())
+    }
+
+    fn write_sockets(&mut self) -> Result<(), FsError> {
+        let folder = self.unlinked_folder(true)?.ok_or(FsError::NoSuchName)?;
+        let (Some(fs), vol) = (&mut self.fs, self.vol) else {
+            return Err(FsError::Aborted);
+        };
+        let file = match fs.lookup(vol, folder, SOCKETS)? {
+            Some(entry) => entry.obj,
+            None => fs.create_at(vol, folder, SOCKETS, None)?,
+        };
+        let list: Vec<u8> = self
+            .trees
+            .sockets
+            .iter()
+            .flat_map(|obj| obj.to_le_bytes())
+            .collect();
+        fs.write(vol, file, 0, &list)?;
+        fs.truncate(vol, file, list.len() as u64)
     }
 
     /// [`UNLINKED_ROOT`]'s object, if it exists or is to be created.
@@ -292,7 +359,8 @@ impl<D: BlockDevice> Service<D> {
         let (Some(fs), vol) = (&mut self.fs, self.vol) else {
             return Ok(());
         };
-        let entries = fs.read_dir(vol, folder)?;
+        let mut entries = fs.read_dir(vol, folder)?;
+        entries.retain(|entry| entry.name != SOCKETS);
         if entries.is_empty() {
             return Ok(());
         }
@@ -318,6 +386,7 @@ impl<D: BlockDevice> Service<D> {
         };
         fs.unlink(vol, folder, &unlinked_name(obj))?;
         self.trees.unlinked.remove(&obj);
+        self.trees.forget_socket(obj);
         Ok(true)
     }
 
@@ -342,7 +411,14 @@ impl<D: BlockDevice> Service<D> {
                 self.trees.unlinked.insert(obj);
                 Ok(())
             }
-            _ => fs.unlink(vol, dir, name),
+            _ => {
+                let last = fs.stat(vol, obj)?.nlink == 1;
+                fs.unlink(vol, dir, name)?;
+                if last {
+                    self.trees.forget_socket(obj);
+                }
+                Ok(())
+            }
         }
     }
 
@@ -477,6 +553,7 @@ impl<D: BlockDevice> Service<D> {
                     fs.read_dir(vol, node).map_err(code)?
                 };
                 entries.sort_by(|a, b| a.name.cmp(&b.name));
+                let sockets = &self.trees.sockets;
                 let total = u32::try_from(entries.len()).map_err(|_| ERR_INTERNAL)?;
                 let mut at = put(out, 0, &total.to_le_bytes())?;
                 for e in entries.iter().skip(start) {
@@ -485,7 +562,7 @@ impl<D: BlockDevice> Service<D> {
                     }
                     let len = u8::try_from(e.name.len()).map_err(|_| ERR_INTERNAL)?;
                     at = put(out, at, &e.obj.to_le_bytes())?;
-                    at = put(out, at, &[kind_byte(e.kind), len])?;
+                    at = put(out, at, &[kind_byte(e.kind, sockets.contains(&e.obj)), len])?;
                     at = put(out, at, &e.name)?;
                 }
                 Ok(at)
@@ -545,7 +622,7 @@ impl<D: BlockDevice> Service<D> {
         if self.trees.unlinked.contains(&obj) {
             inode.nlink = 0;
         }
-        put_meta(out, obj, &inode)
+        put_meta(out, obj, &inode, self.trees.sockets.contains(&obj))
     }
 
     fn tree_change(
@@ -588,8 +665,13 @@ impl<D: BlockDevice> Service<D> {
                 let [kind] = fields.take()?;
                 let permissions = fields.u16()?;
                 let name = fields.0;
+                if kind == KIND_SOCKET && self.trees.sockets.len() >= MAX_SOCKETS {
+                    return Err(ERR_GRANTS_FULL);
+                }
                 let made = match kind {
-                    KIND_FILE => fs.create_at(vol, node, name, Some(super::CHUNK_LOG2)),
+                    KIND_FILE | KIND_SOCKET => {
+                        fs.create_at(vol, node, name, Some(super::CHUNK_LOG2))
+                    }
                     KIND_DIR => fs.mkdir(vol, node, name),
                     _ => return Err(ERR_MALFORMED),
                 };
@@ -598,9 +680,13 @@ impl<D: BlockDevice> Service<D> {
                     let set = fs.set_permissions(vol, obj, permissions);
                     if set.is_err() && !fs.is_aborted() {
                         match kind {
-                            KIND_FILE => fs.unlink(vol, node, name)?,
-                            _ => fs.rmdir(vol, node, name)?,
+                            KIND_DIR => fs.rmdir(vol, node, name)?,
+                            _ => fs.unlink(vol, node, name)?,
                         }
+                    }
+                    if set.is_ok() && kind == KIND_SOCKET {
+                        self.trees.sockets.insert(obj);
+                        self.trees.sockets_changed = true;
                     }
                     set
                 })

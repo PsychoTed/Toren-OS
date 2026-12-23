@@ -6,6 +6,7 @@ use core::fmt;
 use libtoren::{Deadline, Endpoint, Error, Message, wire::Packet};
 
 pub mod import;
+pub mod logs;
 pub mod reader;
 mod theme_file;
 pub use theme_file::*;
@@ -59,6 +60,7 @@ pub enum Key {
     GlassSurfaces = 28,
     MenuHoverDelay = 29,
     DockPins = 30,
+    HardwareLog = 31,
 }
 
 /// A movable desktop component (ADR-0028 section 6).
@@ -269,6 +271,8 @@ pub enum Value {
     Language(Language),
     Theme(Theme),
     LayoutLocked(bool),
+    /// `system.hardware_log`: whether the hardware log is on after a start.
+    HardwareLog(bool),
     RepeatDelay(u16),
     MenuHoverDelay(u16),
     DockPins(Pins),
@@ -351,7 +355,7 @@ pub fn auto_scale(width: u32, height: u32, (width_cm, height_cm): (u8, u8)) -> u
 }
 
 impl Key {
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 32] = [
         Self::Language,
         Self::Theme,
         Self::LayoutLocked,
@@ -383,6 +387,7 @@ impl Key {
         Self::GlassSurfaces,
         Self::MenuHoverDelay,
         Self::DockPins,
+        Self::HardwareLog,
     ];
 
     /// The component whose placement this key stores.
@@ -402,6 +407,7 @@ impl Key {
             Self::Language => "locale.language",
             Self::Theme => "theme.selected",
             Self::LayoutLocked => "desktop.layout_locked",
+            Self::HardwareLog => "system.hardware_log",
             Self::DockPins => "desktop.dock.pins",
             Self::MenuHoverDelay => "menu.hover_delay_ms",
             Self::RepeatDelay => "input.repeat_delay_ms",
@@ -440,6 +446,7 @@ impl Key {
         !matches!(
             self,
             Self::LayoutLocked
+                | Self::HardwareLog
                 | Self::RepeatDelay
                 | Self::MenuHoverDelay
                 | Self::CornerRadius
@@ -455,7 +462,7 @@ impl Key {
 
     pub fn scope(self) -> Scope {
         match self {
-            Self::Language => Scope::System,
+            Self::Language | Self::HardwareLog => Scope::System,
             Self::LayoutLocked
             | Self::ClockPosition
             | Self::AppsButtonPosition
@@ -473,6 +480,8 @@ impl Key {
             Self::Language => Value::Language(Language::English),
             Self::Theme => Value::Theme(Theme::Night),
             Self::LayoutLocked => Value::LayoutLocked(false),
+            // While Toren is in development (ADR-0046).
+            Self::HardwareLog => Value::HardwareLog(true),
             Self::DockPins => Value::DockPins(Pins::DEFAULT),
             Self::MenuHoverDelay => Value::MenuHoverDelay(200),
             Self::RepeatDelay => Value::RepeatDelay(400),
@@ -500,6 +509,7 @@ impl Key {
             (Self::Theme, 1) => Value::Theme(Theme::Day),
             (Self::Theme, 2) => Value::Theme(Theme::HighContrast),
             (Self::LayoutLocked, 0 | 1) => Value::LayoutLocked(raw == 1),
+            (Self::HardwareLog, 0 | 1) => Value::HardwareLog(raw == 1),
             (key, _) if key.component().is_some() => {
                 Value::Position(key.component()?, Placement::from_raw(raw)?)
             }
@@ -521,8 +531,10 @@ impl Key {
             return Setting::parse(self, text).map(Value::Appearance);
         }
         let raw = match (self, text) {
-            (Self::Language, "en") | (Self::Theme, "night") | (Self::LayoutLocked, "false") => 0,
-            (Self::Language, "sv") | (Self::Theme, "day") | (Self::LayoutLocked, "true") => 1,
+            (Self::Language, "en") | (Self::Theme, "night") => 0,
+            (Self::Language, "sv") | (Self::Theme, "day") => 1,
+            (Self::LayoutLocked | Self::HardwareLog, "false") => 0,
+            (Self::LayoutLocked | Self::HardwareLog, "true") => 1,
             (Self::Theme, "high-contrast") => 2,
             (key, position) if key.component().is_some() => Placement::parse(position)?.raw(),
             (Self::ClockLook, "panel") => 0,
@@ -547,6 +559,7 @@ impl Value {
             Self::Language(_) => Key::Language,
             Self::Theme(_) => Key::Theme,
             Self::LayoutLocked(_) => Key::LayoutLocked,
+            Self::HardwareLog(_) => Key::HardwareLog,
             Self::DockPins(_) => Key::DockPins,
             Self::MenuHoverDelay(_) => Key::MenuHoverDelay,
             Self::RepeatDelay(_) => Key::RepeatDelay,
@@ -562,7 +575,7 @@ impl Value {
         match self {
             Self::Language(language) => language as u32,
             Self::Theme(theme) => theme as u32,
-            Self::LayoutLocked(locked) => u32::from(locked),
+            Self::LayoutLocked(on) | Self::HardwareLog(on) => u32::from(on),
             Self::DockPins(_) => unreachable!("text setting"),
             Self::RepeatDelay(ms) | Self::MenuHoverDelay(ms) => u32::from(ms),
             Self::Position(_, placement) => placement.raw(),
@@ -583,7 +596,7 @@ impl fmt::Display for Value {
             Self::Theme(Theme::Night) => text.write_str("night"),
             Self::Theme(Theme::Day) => text.write_str("day"),
             Self::Theme(Theme::HighContrast) => text.write_str("high-contrast"),
-            Self::LayoutLocked(value) => value.fmt(text),
+            Self::LayoutLocked(value) | Self::HardwareLog(value) => value.fmt(text),
             Self::DockPins(pins) => pins.fmt(text),
             Self::RepeatDelay(value) | Self::MenuHoverDelay(value) => value.fmt(text),
             Self::Position(_, Placement::Docked) => text.write_str("docked"),
@@ -1410,6 +1423,15 @@ mod tests {
                 assert!(Request::decode(&bytes[..len - 1]).is_err());
             }
         }
+        assert_eq!(
+            Key::HardwareLog.parse("false"),
+            Some(Value::HardwareLog(false))
+        );
+        assert!(Key::HardwareLog.parse("off").is_none());
+        // Never through the endpoint that apps have.
+        let set = Request::Set(Value::HardwareLog(false));
+        assert!(set.authorize(Authority::Read).is_err());
+        assert_eq!(set.authorize(Authority::General), Ok(set));
         assert!(Key::RepeatDelay.parse("99").is_none());
         assert!(Key::Theme.parse("arbitrary-file.png").is_none());
     }

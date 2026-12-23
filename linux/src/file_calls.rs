@@ -1765,6 +1765,7 @@ pub mod tests {
             space: 0x1_0000..0x7000_0000_0000,
             reserved: Vec::new(),
             base: 0x5555_5555_4000,
+            bases: 0x5555_5555_4000..0x5555_5555_5000,
             stack_size: 1 << 16,
             pid: 1,
             user: 1000,

@@ -69,9 +69,9 @@ Toren when the kernel has what it needs.
 | 4 | Several processes: `fork`, `execve`, `wait4`; the BusyBox shell | done | [runs](#on-toren) |
 | 5 | Dynamically linked programs (`ld.so`, glibc): Bash, coreutils, Perl, Python with SQLite | done | [runs](#on-toren) |
 | 6 | Threads | done | [up to 16](#on-toren) |
-| 7 | Sockets inside the machine, `select`, `epoll`, `eventfd`; Python's `asyncio` | done, except datagrams | runs, but no [sockets with a path](#files) |
+| 7 | Sockets inside the machine, `select`, `epoll`, `eventfd`; Python's `asyncio` | done, except datagrams | runs |
 | 8 | Network | | after 0.9 (ADR-0032) |
-| 9 | A small Windows program in text mode, through Wine | [done](#windows-wine) | the kernel has what it needs, not tried yet |
+| 9 | A small Windows program in text mode, through Wine | [done](#windows-wine) | ran once in QEMU, [not in a test yet](#windows-wine) |
 | 10 | Graphical programs (the Wayland protocol against our window system) | | far off |
 
 Not web browsers, Steam or graphics first.
@@ -180,11 +180,13 @@ links to elsewhere lead to nothing outside, whatever the runtime does. A link to
 as the runtime follows it and the file service never does.
 
 * A file that is removed or replaced while a program has it open stays until it is closed. Until then it
-  lies in `/config/unlinked`, which nobody can open, and which is emptied when the disk is mounted.
+  lies in `/config/unlinked`, which nobody can open, and which is emptied (except for the list of sockets below) when the disk is mounted.
 * Changes are visible to others at once, and are saved after at most a second or a megabyte, when
   another program changes something, or when the program asks (`fsync`). A power cut in between loses
   those changes, but not half of one. If saving fails, the program gets errors from then on.
-* TFS has no sockets, so `bind` to a path gets `ENOSYS`. Abstract names work.
+* A socket with a name is an empty file on the disk, and `tfs-server` keeps a list of which files are sockets, at most
+  4096, in `/config/unlinked/sockets`. So a program finds what an earlier one left behind, also after a restart, as on
+  Linux. Wine does not start if the name of its server's socket is taken by something else.
 * Permission bits are stored for the Linux programs. Toren's own programs neither see nor need them.
 
 Programs that map a file with `MAP_SHARED` see each other's changes, and so do those that read and write it. On
@@ -375,8 +377,11 @@ Wine runs on top of the Linux layer once it is mature. We do not need to defeat 
 
 The first goal is one small Windows program in text mode. In the library's tests, Wine 9.0 runs one: it prints, uses a
 file and threads, and makes code while it runs (`linux/tests/programs/windows.rs`). That is on an ordinary
-Linux machine, with the smallest `C:` drive that Wine accepts and without its background programs. Toren still lacks what the
-list below says.
+Linux machine, with the smallest `C:` drive that Wine accepts and without its background programs.
+
+The same program has also run on Toren in QEMU, with the same `C:` drive, both with its output through a pipe and directly in
+the terminal. That is not an automatic test yet. For the terminal Wine needs its `conhost.exe`, on Linux too, and that needs seven more
+DLLs.
 
 Measured on Linux with Wine 9.0 from Ubuntu 24.04 and a program
 of ten lines that prints a text and writes a file, with the prefix (the folder with Wine's `C:` drive) made before:
@@ -394,6 +399,7 @@ Linux programs:
 * memory that is asked for as writable and executable at once while a DLL is loaded, and then gets its final access:
   done in the library,
 * pages of a file that `wineserver` writes and the others read: done, also on Toren,
+* the addresses that Wine's DLLs are made for, just below `0x7000_0000_0000`: free, so the runtime lies lower,
 * several processes, handlers for faults, and memory that is both writable and executable: done, also on Toren.
 
 ## Emulators

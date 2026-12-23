@@ -32,6 +32,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
+use crate::cache::NodeCache;
 use crate::crypto::{Crypt, CryptError, Entropy, KeyRing};
 use crate::dev::{BlockDevice, IoError};
 use crate::format::{
@@ -283,6 +284,8 @@ struct Reads {
     /// Keys of an encrypted pool. `Some` means every block must be encrypted, `None` that none
     /// may be: a pointer that says otherwise is rejected before anything is read.
     crypt: Option<Crypt>,
+    /// Off until [`Tree::cache_nodes`].
+    nodes: NodeCache,
 }
 
 #[derive(Debug)]
@@ -664,9 +667,18 @@ fn read_verified<D: BlockDevice>(
     stats: &mut Reads,
 ) -> Result<[u8; BLOCK_SIZE], TreeError> {
     check_node_ptr(p, &stats.data, stats.crypt.is_some())?;
+    // A scrub is about what the disk has.
+    if !stats.check_all
+        && let Some(b) = stats.nodes.get(p)
+    {
+        return Ok(*b);
+    }
     let v = read_copies(dev, p, stats)?;
     let mut b = [0u8; BLOCK_SIZE];
     b.copy_from_slice(&v);
+    if !stats.check_all {
+        stats.nodes.put(p, &b);
+    }
     Ok(b)
 }
 
@@ -1539,6 +1551,7 @@ impl<D: BlockDevice> Tree<D> {
                 unflushed: 0,
                 data: pool_data,
                 crypt,
+                nodes: NodeCache::default(),
             },
         })
     }
@@ -1685,6 +1698,7 @@ impl<D: BlockDevice> Tree<D> {
             unflushed: 0,
             data: pool.label().geometry.data,
             crypt,
+            nodes: NodeCache::default(),
         };
         let ring: Vec<_> = pool.ring().to_vec();
         // block → (längd, högsta txg som pekar på det)
@@ -1762,6 +1776,15 @@ impl<D: BlockDevice> Tree<D> {
                 rewound,
             },
         ))
+    }
+
+    /// Keeps up to `limit` tree nodes in memory, 4 KiB each, so that they are read from the disk
+    /// only once. In an encrypted pool they are in plain text; they are overwritten when
+    /// they are thrown out, when the keys are replaced and with the tree. The memory for all of them is
+    /// taken now; without it none are kept. 0, as from the start, keeps none.
+    /// [`scrub`](Self::scrub) always reads the disk.
+    pub fn cache_nodes(&mut self, limit: usize) {
+        self.stats.nodes = NodeCache::new(limit);
     }
 
     /// The key ring of an encrypted pool (`None` when unencrypted), to add keys and assign
@@ -1946,6 +1969,8 @@ impl<D: BlockDevice> Tree<D> {
             ring.assign_plain(o);
         }
         crypt.replace_ring(ring);
+        // Nothing stays readable after its key is gone.
+        self.stats.nodes.clear();
         Ok(())
     }
 

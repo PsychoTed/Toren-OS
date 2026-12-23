@@ -111,11 +111,12 @@ USB adapter / phone          Linux driver VM         native driver, if any
    Limits: one adapter at a time. An adapter whose transfer fails is left alone until it is plugged in again. If
    `net-service` is restarted, the driver notices at the next frame from the network that nobody takes for three
    seconds.
-3. **TCP and UDP sockets** for programs, with the per-program network capability.
+
    **The Raspberry Pi 5's own port** (`user/gem-driver`, a driver of our own like those for one or two families of wired
-   cards, ADR-0022) plugs in like the USB one. QEMU has the same controller, but in no machine with an aarch64
-   Toren, so the driver was tried with a QEMU changed for that (address, ping, 4000 packets without a loss). Tests in
-   the repository cover only its registers and buffer rules.
+   cards, ADR-0022) plugs in like the USB one. It works on a Pi 5 (2026-12-23). QEMU has the same controller, but
+   in no machine that runs Toren, so tests in the repository cover only its registers and buffer rules. A flood of 4000
+   packets went through without a loss in a QEMU changed for that.
+3. **TCP and UDP sockets** for programs, with the per-program network capability ([ADR-0053](adr/0053-tcp-and-udp-for-programs.md)).
 4. The VM's network card plugs in here ([DRIVER_VM.md](DRIVER_VM.md) step 5).
 
 The VM steps do not wait for these.

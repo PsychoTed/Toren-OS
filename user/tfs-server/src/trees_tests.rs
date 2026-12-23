@@ -877,6 +877,54 @@ fn a_mapped_file_and_its_memory_are_the_same() {
 }
 
 #[test]
+fn sockets_have_names() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let mut other = open(&shared, 1);
+    let root = files.root();
+    let socket = files.create(root, b"s", Kind::Socket, 0o700).unwrap();
+    assert!(files.create(root, b"s", Kind::File, 0o700).is_err());
+    let kind = |files: &mut Disk<Client>, node| files.metadata(node).unwrap().kind;
+    assert_eq!(kind(&mut files, socket), Kind::Socket);
+    assert_eq!(other.lookup(root, b"s"), Ok(socket));
+    files.rename(root, b"s", root, b"t").unwrap();
+    assert_eq!(other.list(root).unwrap()[0].kind, Kind::Socket);
+    // Others see a file, and can remove it.
+    assert_eq!(
+        read(&mut shared.borrow_mut().0, b"/linux/t"),
+        Ok(Vec::new())
+    );
+    files.hold(socket);
+    other.remove(root, b"t").unwrap();
+    assert_eq!(kind(&mut files, socket), Kind::Socket);
+    files.release(socket);
+    assert_eq!(shared.borrow().0.trees.sockets(), []);
+    // The next program that wants the name finds what was there, also after a restart.
+    let [u, v, _] = [b"u", b"v", b"w"].map(|name| {
+        let node = files.create(root, name, Kind::Socket, 0o700).unwrap();
+        files.sync().unwrap();
+        node
+    });
+    // Not by the client that knows of sockets.
+    write_path(&shared, 0, b"/linux/v", b"text");
+    let mut out = [0; 8];
+    let removed = (shared.borrow_mut().0).handle(Access::General, REMOVE, b"/linux/w", &mut out, 6);
+    assert_eq!(removed, (REMOVE, 0));
+    // This one is never saved.
+    files.create(root, b"x", Kind::Socket, 0o700).unwrap();
+    let mut service = after_crash(&shared);
+    assert_eq!(service.trees.sockets(), [u]);
+    service.open_tree(0, b"/linux", 5).unwrap();
+    let mut again = Disk::new(Client(Rc::new(RefCell::new((service, 9))), 0), root);
+    assert_eq!(again.lookup(root, b"u"), Ok(u));
+    assert_eq!(again.lookup(root, b"v"), Ok(v));
+    assert_eq!(kind(&mut again, u), Kind::Socket);
+    assert_eq!(kind(&mut again, v), Kind::File);
+    again.remove(root, b"u").unwrap();
+    again.sync().unwrap();
+}
+
+#[test]
 fn others_change_a_mapped_file() {
     let shared = service();
     let mut files = open(&shared, 0);
