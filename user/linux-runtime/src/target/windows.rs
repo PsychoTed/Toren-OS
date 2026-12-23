@@ -225,6 +225,10 @@ impl Program {
                 let (width, height) = told.size;
                 self.client.configure(name, width, height, told.states);
             }
+            for (place, what) in news.mouse {
+                let time = (now / 1_000_000) as u32;
+                self.client.pointer(name, place, what, time);
+            }
             if news.close {
                 self.client.ask_to_close(name);
             }

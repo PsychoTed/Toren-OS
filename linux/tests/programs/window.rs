@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! A window on a Wayland desktop, without any library: four coloured fields, then a change in the middle of them.
-//! It stays until a line is typed, or the user closes it. With a number it opens as many windows.
+//! It stays until a line is typed, or the user closes it. With a number it opens as many windows. A press of a mouse
+//! button and a turn of the wheel leave a small square where the mouse is.
 
 // The system reads and writes what the compiler does not see.
 #![allow(unused_assignments)]
@@ -28,6 +29,10 @@ const LEN: usize = WIDTH * HEIGHT * 4;
 /// Left and right of the upper half, and of the lower one. Then the field in the middle.
 const FIELDS: [u32; 4] = [0xffd0_3010, 0xff10_c040, 0xff20_40e0, 0xffe0_c020];
 const MIDDLE: u32 = 0xffe0_10d0;
+/// Of the squares: for the left button, the others, the wheel turned up, and down.
+const SQUARES: [u32; 4] = [0xff10_e0e0, 0xff80_2080, 0xffa0_ffa0, 0xff60_3010];
+/// Half as wide.
+const SQUARE: usize = 8;
 
 // Our names for the objects. Servers want them to be used in order.
 const DISPLAY: u32 = 1;
@@ -36,12 +41,14 @@ const READY: u32 = 3;
 const COMPOSITOR: u32 = 4;
 const SHM: u32 = 5;
 const SHELL: u32 = 6;
-const POOL: u32 = 7;
+const SEAT: u32 = 7;
+const POINTER: u32 = 8;
+const POOL: u32 = 9;
 /// Of the first window. The next one has the numbers after them.
-const SURFACE: u32 = 8;
-const SHELL_SURFACE: u32 = 9;
-const TOPLEVEL: u32 = 10;
-const BUFFER: u32 = 11;
+const SURFACE: u32 = 10;
+const SHELL_SURFACE: u32 = 11;
+const TOPLEVEL: u32 = 12;
+const BUFFER: u32 = 13;
 const NUMBERS: u32 = 4;
 
 struct Connection {
@@ -150,10 +157,13 @@ fn main() {
         ("wl_compositor", 4, COMPOSITOR),
         ("wl_shm", 1, SHM),
         ("xdg_wm_base", 1, SHELL),
+        ("wl_seat", 1, SEAT),
     ] {
         let args = [&[globals[name]][..], &text(name), &[version, object]].concat();
         server.send(REGISTRY, 0, &args, None);
     }
+
+    server.send(SEAT, 0, &[POINTER], None);
 
     let name = c"picture";
     let file = call(MEMFD_CREATE, [name.as_ptr() as usize, 3, 0, 0, 0, 0]) as usize;
@@ -193,6 +203,8 @@ fn main() {
     // For each request to hear when a picture was seen, its window.
     let mut frames: Vec<u32> = Vec::new();
     let mut open = vec![true; count as usize];
+    // The window that the mouse is over, and where, in whole pixels.
+    let mut mouse = (0, [0, 0]);
     let (mut keyboard, mut typed) = (0u32, false);
     while open.contains(&true) && !typed {
         if server.received.is_empty() {
@@ -213,11 +225,25 @@ fn main() {
             println!("the server ended the connection");
             return;
         };
-        if object < SURFACE {
+        let mut square = None;
+        if object == POINTER {
+            let place = |x: u32, y: u32| [x, y].map(|n| (n as i32 >> 8).max(0) as usize);
+            match (opcode, &args[..]) {
+                (0, &[_, surface, x, y]) => mouse = (surface, place(x, y)),
+                (2, &[_, x, y]) => mouse.1 = place(x, y),
+                (3, &[_, _, button, 1]) => square = Some(usize::from(button != 0x110)),
+                (4, &[_, 0, value]) => square = Some(2 + usize::from(value as i32 > 0)),
+                _ => {}
+            }
+            if square.is_none() {
+                continue;
+            }
+        } else if object < SURFACE {
             continue;
         }
         let frame = object.checked_sub(first_frame);
         let window = match frame {
+            _ if square.is_some() => (mouse.0 - SURFACE) / NUMBERS,
             Some(frame) => frames[frame as usize],
             None => (object - SURFACE) / NUMBERS,
         };
@@ -231,6 +257,18 @@ fn main() {
             server.send(my(SURFACE), 1, &[my(BUFFER), 0, 0], None);
             server.send(my(SURFACE), 9, &area, None);
         };
+        if let Some(square) = square {
+            let [x, y] = mouse.1.map(|n| n.saturating_sub(SQUARE));
+            for row in own.chunks_mut(WIDTH).skip(y).take(2 * SQUARE) {
+                let row = row.iter_mut().skip(x).take(2 * SQUARE);
+                row.for_each(|pixel| *pixel = SQUARES[square]);
+            }
+            let side = 2 * SQUARE as u32;
+            show(&server, [x as u32, y as u32, side, side]);
+            server.send(my(SURFACE), 6, &[], None);
+            println!("a square in window {window}");
+            continue;
+        }
         match (object.wrapping_sub(my(0)), opcode) {
             // The four fields were on the screen.
             _ if frame.is_some() => {
@@ -242,9 +280,13 @@ fn main() {
                 server.send(my(SURFACE), 6, &[], None);
                 println!("window {window} is shown");
             }
-            // The size is known.
+            // The size is known. Later also that the window got the focus, or lost it, which changes nothing.
             (SHELL_SURFACE, 0) => {
                 server.send(my(SHELL_SURFACE), 4, &args, None);
+                if frames.contains(&window) {
+                    server.send(my(SURFACE), 6, &[], None);
+                    continue;
+                }
                 for (at, pixel) in own.iter_mut().enumerate() {
                     let (x, y) = (at % WIDTH, at / WIDTH);
                     *pixel = FIELDS[y / (HEIGHT / 2) * 2 + x / (WIDTH / 2)];

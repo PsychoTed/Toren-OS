@@ -9,6 +9,7 @@ mod host;
 
 use host::{Running, Shown};
 use std::path::Path;
+use toren_wayland::{Button, PointerEvent};
 
 fn start(program: &str, args: &[&str]) -> Running {
     Running::start(program, args)
@@ -22,7 +23,7 @@ fn save(name: &str, shown: &Shown) {
 }
 
 /// Without any library: it reads and writes the messages itself, so it can be on Toren's test images too
-/// (`tests/linux_window.py`).
+/// (`tests/linux_windows.py`).
 fn own_program() -> String {
     let program = std::env::temp_dir().join(format!("toren-window-{}", std::process::id()));
     let source = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/programs/window.rs");
@@ -78,6 +79,27 @@ fn a_still_picture() {
     assert!(running.status().success());
 }
 
+/// With cairo and the usual library for the mouse: smoke, where the mouse was.
+#[test]
+fn smoke_that_follows_the_mouse() {
+    let mut running = start("weston-smoke", &[]);
+    assert!(running.run(|w| w.open.iter().any(|(_, s)| s.pictures > 3)));
+    let (window, before) = running.windows.open[0].clone();
+    assert!(colours(&before) < 5);
+    for n in 0..40 {
+        let place = [(40 + n) * 256, 100 * 256];
+        (running.client).pointer(window, place, PointerEvent::Motion, n as u32 * 10);
+        let next = running.windows.open[0].1.pictures + 1;
+        assert!(running.run(|w| w.open[0].1.pictures >= next));
+    }
+    let after = running.windows.open[0].1.clone();
+    save("smoke", &after);
+    assert!(colours(&after) > 10, "{} colours", colours(&after));
+    running.client.ask_to_close(window);
+    assert!(!running.run(|_| false));
+    assert!(running.status().success());
+}
+
 /// Two windows, which change in the middle once they were seen. One is closed, and then the other.
 #[test]
 fn our_own() {
@@ -92,6 +114,24 @@ fn our_own() {
         assert_eq!(colours(shown), 5);
         assert_eq!(shown.pixels[100 * 320 + 160], 0xffe0_10d0);
     }
+    // A press and a turn of the wheel, in the corners of the first one.
+    let window = running.windows.open[0].0;
+    let press = PointerEvent::Button(Button::Left, true);
+    let place = |x: i32, y: i32| [x * 256, y * 256 + 255];
+    running.client.pointer(window, place(20, 30), press, 1);
+    let turn = PointerEvent::Wheel(-1);
+    running.client.pointer(window, place(300, 190), turn, 2);
+    assert!(running.run(|w| w.open[0].1.pictures == 4));
+    let shown = &running.windows.open[0].1;
+    for (x, y, colour) in [
+        (12, 22, 0xff10_e0e0),
+        (27, 37, 0xff10_e0e0),
+        (28, 38, 0xffd0_3010),
+        (307, 197, 0xff60_3010),
+    ] {
+        assert_eq!(shown.pixels[y * 320 + x], colour, "{x} {y}");
+    }
+    assert_eq!(running.windows.open[1].1.pictures, 2);
     for left in [1, 0] {
         let window = running.windows.open[0].0;
         running.client.ask_to_close(window);

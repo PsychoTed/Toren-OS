@@ -108,6 +108,8 @@ pub struct Surface<M> {
     /// Its `xdg_surface`.
     pub xdg: Option<u32>,
     pub shell: Option<Shell>,
+    /// The program wants the mouse to look like it.
+    pub is_cursor: bool,
     pub next: Next<M>,
     pub scale: u32,
     pub geometry: Option<Area>,
@@ -121,6 +123,7 @@ impl<M> Default for Surface<M> {
         Surface {
             xdg: None,
             shell: None,
+            is_cursor: false,
             next: Next::default(),
             scale: 1,
             geometry: None,

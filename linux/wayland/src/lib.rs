@@ -27,7 +27,7 @@ mod wire;
 
 use core::ops::BitOr;
 
-pub use client::{Client, Ended};
+pub use client::{Button, Client, Ended, PointerEvent};
 
 /// The name of a window, until [`Host::close`].
 pub type Window = u32;
