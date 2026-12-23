@@ -285,10 +285,7 @@ mod tests {
     fn the_question_has_the_town_and_nothing_else() {
         let london = TOWNS.iter().find(|town| town.name == "London").unwrap();
         let address = address(london);
-        assert!(
-            address.contains("latitude=51.5&longitude=-0.1&"),
-            "{address}"
-        );
+        assert!(address.contains("latitude=51.5&longitude=-0.1&"));
         let page = page(&address).unwrap();
         assert!(page.is_secure && page.port == 443);
         assert_eq!(degrees(-584), "-58.4");
