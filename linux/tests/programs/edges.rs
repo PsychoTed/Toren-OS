@@ -31,7 +31,11 @@ const NANOSLEEP: usize = 35;
 const FCNTL: usize = 72;
 const SIGALTSTACK: usize = 131;
 const PRCTL: usize = 157;
+const GETUID: usize = 102;
+const GETGID: usize = 104;
 const SETUID: usize = 105;
+const GETRESUID: usize = 118;
+const GETRESGID: usize = 120;
 const ARCH_PRCTL: usize = 158;
 const FUTEX: usize = 202;
 const SETAFFINITY_GET: usize = 204;
@@ -184,6 +188,14 @@ fn main() {
     println!("{:x?}", &buf[..2]);
     show!("name at a bad address", PRCTL, 15, bad);
     show!("become root", SETUID, 0);
+    let user = call(GETUID, [0; 6]) as u32;
+    let mut users = [user + 1; 3];
+    let [real, now, saved] = [0, 1, 2].map(|i| &raw mut users[i] as usize);
+    show!("all users", GETRESUID, real, now, saved);
+    println!("the same: {}", users == [user; 3]);
+    show!("all groups", GETRESGID, real, now, saved);
+    println!("the same: {}", users == [call(GETGID, [0; 6]) as u32; 3]);
+    show!("users at a bad address", GETRESUID, real, bad, saved);
 
     show!("small CPU set", SETAFFINITY_GET, 0, 4, buf_at);
     show!("odd CPU set", SETAFFINITY_GET, 0, 9, buf_at);

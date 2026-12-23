@@ -982,6 +982,10 @@ The QEMU case `linux-windows` starts graphical Linux programs in the terminal wi
 `weston` (MIT), which is not in Toren. It checks the pictures, that a part of one can change, a half transparent part with a picture of its own (`wl_subsurface`), that a fifth window gets no room, the buttons to close and to maximize, that a click and the wheel of a USB mouse reach the program at the right place, that typed keys do, with Shift and without, that a text goes through the clipboard, that a menu opens, stays inside its window and closes, and
 that the windows go with their program.
 
+The QEMU case `linux-gtk` does the same with `linux/tests/programs/gtk.rs`, a small program with GTK 4 (LGPL, only run), which is linked with the
+library of the computer that runs the tests (packages `libgtk-4-1` and `fonts-dejavu-core`). It has colours that are easy to find. Checked are a text field, a
+drop-down list, a button, and the button of its own that closes the window.
+
 The QEMU case `memory-full` runs `elftest hoard`, which takes all the memory that a program can have, in the terminal window
 (`tests/memory_full.py`). Meanwhile the menu and the secure attention view must open and close, and the terminal must take a
 command. When the program has ended, another terminal window must open.
