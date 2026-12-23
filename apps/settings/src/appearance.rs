@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The Appearance page.
+//! The window, and its page Appearance.
 
-use crate::{export, ids};
+use crate::{export, ids, logs::Logs};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
@@ -12,6 +12,7 @@ use toren_gui::app::{
     Task, Text, TextSize, Timer, WindowSpec, button, column, every, grid, label, row,
 };
 use toren_settings::import::{Look, Outcome, Trial};
+use toren_settings::logs;
 use toren_settings::reader::Rejection;
 use toren_settings::theme_text::EXTENSION;
 use toren_settings::{Theme, ThemeId, Values};
@@ -25,7 +26,16 @@ pub enum Msg {
     Import,
     Try(Look),
     Poll,
+    /// Go to this page.
+    Open(Section),
+    Logs(logs::Request),
     Picked(Result<PickedFile, PickError>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    Appearance,
+    Logs,
 }
 
 /// Work for the import worker (`user/theme-importer`).
@@ -44,13 +54,13 @@ pub enum Answer {
 }
 
 /// Runs one job at a time without holding up the window.
-pub trait Worker {
-    fn start(&mut self, job: Job);
+pub trait Worker<J, A> {
+    fn start(&mut self, job: J);
     /// The answer to the last job, once.
-    fn answer(&mut self) -> Option<Answer>;
+    fn answer(&mut self) -> Option<A>;
 }
 
-enum Status {
+pub enum Status {
     None,
     /// About the theme or file with this name, unless empty.
     Good(MsgId, String),
@@ -66,8 +76,11 @@ enum Picking {
 }
 
 /// `look` reads the theme settings in use, all from one revision.
-pub struct Page<L, W> {
+pub struct Page<L, W, G> {
     look: L,
+    section: Section,
+    /// `None` without the log worker: then there is no such page.
+    logs: Option<Logs<G>>,
     /// `None` without the import worker: then the page only exports.
     worker: Option<W>,
     /// A job is running. The buttons stay on, so that they keep the focus.
@@ -81,10 +94,17 @@ pub struct Page<L, W> {
     status: Status,
 }
 
-impl<L: Fn() -> Option<Values>, W: Worker> Page<L, W> {
-    pub fn new(look: L, worker: Option<W>) -> Self {
+impl<L, W, G> Page<L, W, G>
+where
+    L: Fn() -> Option<Values>,
+    W: Worker<Job, Answer>,
+    G: Worker<logs::Request, Option<logs::Answer>>,
+{
+    pub fn new(look: L, worker: Option<W>, logs: Option<G>) -> Self {
         let mut page = Self {
             look,
+            section: Section::Appearance,
+            logs: logs.map(Logs::new),
             worker,
             busy: false,
             listing: false,
@@ -145,6 +165,45 @@ impl<L: Fn() -> Option<Values>, W: Worker> Page<L, W> {
         }
     }
 
+    fn appearance(&self) -> Vec<Element<'_, Msg>> {
+        // Role colours follow the theme live, so the samples always show it.
+        let samples = [
+            (ids::SAMPLE_TEXT, Role::Text),
+            (ids::SAMPLE_DIM, Role::TextDim),
+            (ids::SAMPLE_ACCENT, Role::Accent),
+            (ids::SAMPLE_OK, Role::Ok),
+            (ids::SAMPLE_WARNING, Role::Warning),
+            (ids::SAMPLE_ERROR, Role::Error),
+        ]
+        .map(|(id, role)| label(Text::id(id)).color(role));
+        let mut page = vec![
+            label(Text::id(ids::APPEARANCE))
+                .size(TextSize::Title)
+                .align(Align::Start),
+            label(Text::id(ids::CURRENT_LOOK)).align(Align::Start),
+            row(samples.into()).spacing(8),
+        ];
+        let mut files = Vec::new();
+        if self.worker.is_some() {
+            page.extend(self.themes());
+            files.push(
+                button(Text::id(ids::IMPORT))
+                    .on_press(Msg::Import)
+                    .id("import"),
+            );
+        }
+        files.push(
+            button(Text::id(ids::EXPORT))
+                .on_press(Msg::Export)
+                .id("export"),
+        );
+        page.extend([
+            label(Text::id(ids::EXPORT_HINT)).align(Align::Start),
+            row(files).spacing(8),
+        ]);
+        page
+    }
+
     fn themes(&self) -> Vec<Element<'_, Msg>> {
         let theme = |text, look| button(text).on_press(Msg::Try(look));
         let bundled = [
@@ -192,7 +251,12 @@ fn imported(outcome: Outcome) -> Status {
     Status::Failed(id, String::new())
 }
 
-impl<L: Fn() -> Option<Values>, W: Worker> App for Page<L, W> {
+impl<L, W, G> App for Page<L, W, G>
+where
+    L: Fn() -> Option<Values>,
+    W: Worker<Job, Answer>,
+    G: Worker<logs::Request, Option<logs::Answer>>,
+{
     type Message = Msg;
 
     fn title(&self) -> Text {
@@ -200,15 +264,15 @@ impl<L: Fn() -> Option<Values>, W: Worker> App for Page<L, W> {
     }
 
     fn window(&self) -> WindowSpec {
-        if self.worker.is_some() {
-            WindowSpec::new(600, 570).min(560, 560)
+        if self.worker.is_some() || self.logs.is_some() {
+            WindowSpec::new(600, 620).min(560, 610)
         } else {
             WindowSpec::new(520, 330).min(420, 300)
         }
     }
 
     fn timers(&self) -> Vec<Timer<Msg>> {
-        if self.busy {
+        if self.busy || self.logs.as_ref().is_some_and(Logs::busy) {
             vec![every("worker", POLL, Msg::Poll)]
         } else {
             Vec::new()
@@ -219,7 +283,26 @@ impl<L: Fn() -> Option<Values>, W: Worker> App for Page<L, W> {
         // One dialog at a time.
         let picking = !matches!(self.picking, Picking::No);
         match message {
+            Msg::Open(section) => {
+                self.section = section;
+                if section == Section::Logs
+                    && let Some(logs) = &mut self.logs
+                {
+                    logs.open();
+                }
+            }
+            Msg::Logs(request) => {
+                if let Some(logs) = &mut self.logs {
+                    logs.press(request);
+                }
+            }
             Msg::Poll => {
+                if let Some(logs) = &mut self.logs {
+                    logs.poll();
+                }
+                if !self.busy {
+                    return Task::None;
+                }
                 if let Some(answer) = self.worker.as_mut().and_then(W::answer) {
                     self.busy = false;
                     self.answered(answer);
@@ -285,16 +368,31 @@ impl<L: Fn() -> Option<Values>, W: Worker> App for Page<L, W> {
     }
 
     fn view(&self) -> Element<'_, Msg> {
-        // Role colours follow the theme live, so the samples always show it.
-        let samples = [
-            (ids::SAMPLE_TEXT, Role::Text),
-            (ids::SAMPLE_DIM, Role::TextDim),
-            (ids::SAMPLE_ACCENT, Role::Accent),
-            (ids::SAMPLE_OK, Role::Ok),
-            (ids::SAMPLE_WARNING, Role::Warning),
-            (ids::SAMPLE_ERROR, Role::Error),
-        ]
-        .map(|(id, role)| label(Text::id(id)).color(role));
+        let mut page = Vec::new();
+        if self.logs.is_some() {
+            let go = |id, section| {
+                button(Text::id(id))
+                    .on_press(Msg::Open(section))
+                    .selected(self.section == section)
+            };
+            page.push(
+                row(vec![
+                    go(ids::APPEARANCE, Section::Appearance).id("go-appearance"),
+                    go(ids::LOGS, Section::Logs).id("go-logs"),
+                ])
+                .spacing(8),
+            );
+        }
+        let status = match &self.logs {
+            Some(logs) if self.section == Section::Logs => {
+                page.extend(logs.view());
+                &logs.status
+            }
+            _ => {
+                page.extend(self.appearance());
+                &self.status
+            }
+        };
         let text = |id: MsgId, name: &String| {
             let text = Text::id(id);
             label(if name.is_empty() {
@@ -303,38 +401,13 @@ impl<L: Fn() -> Option<Values>, W: Worker> App for Page<L, W> {
                 text.with("name", name.clone())
             })
         };
-        let status = match &self.status {
+        let status = match status {
             Status::None => label(Text::data("")), // i18n: data (no message)
             Status::Good(id, name) => text(*id, name).color(Role::Ok),
             Status::Failed(id, name) => text(*id, name).color(Role::Error),
         };
-        let mut page = vec![
-            label(Text::id(ids::APPEARANCE))
-                .size(TextSize::Title)
-                .align(Align::Start),
-            label(Text::id(ids::CURRENT_LOOK)).align(Align::Start),
-            row(samples.into()).spacing(8),
-        ];
-        let mut files = Vec::new();
-        if self.worker.is_some() {
-            page.extend(self.themes());
-            files.push(
-                button(Text::id(ids::IMPORT))
-                    .on_press(Msg::Import)
-                    .id("import"),
-            );
-        }
-        files.push(
-            button(Text::id(ids::EXPORT))
-                .on_press(Msg::Export)
-                .id("export"),
-        );
-        page.extend([
-            label(Text::id(ids::EXPORT_HINT)).align(Align::Start),
-            row(files).spacing(8),
-            // The rest of the window, so a long message can take two lines.
-            status.align(Align::Start).fill().status(),
-        ]);
+        // The rest of the window, so a long message can take two lines.
+        page.push(status.align(Align::Start).fill().status());
         column(page).spacing(10).padding(16)
     }
 }

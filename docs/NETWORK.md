@@ -106,7 +106,7 @@ USB adapter / phone          Linux driver VM         native driver, if any
    Limits: one adapter at a time. An adapter whose transfer fails is left alone until it is plugged in again. If
    `net-service` is restarted, the driver notices at the next frame from the network that nobody takes for three
    seconds.
-3. **TCP and UDP sockets** for programs, with the per-program network capability.
+3. **TCP and UDP sockets** for programs, with the per-program network capability ([ADR-0053](adr/0053-tcp-and-udp-for-programs.md)).
 4. The VM's network card plugs in here ([DRIVER_VM.md](DRIVER_VM.md) step 5).
 
 The VM steps do not wait for these.

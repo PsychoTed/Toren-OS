@@ -60,6 +60,11 @@ impl Shell {
                         self.t(done),
                         value.key().name()
                     );
+                    if let Value::HardwareLog(on) = *value
+                        && let Err(e) = self.hardware_log(on)
+                    {
+                        out!(self, "{RED}{}: {e:?}{NORMAL}\n", self.t(Msg::HwLogFailed));
+                    }
                 }
                 true
             }

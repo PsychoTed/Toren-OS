@@ -1,80 +1,116 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The calls to the import worker, on a thread of their own: an import may
-//! take seconds, and the window must go on drawing meanwhile.
+//! The calls to the import worker and to the log worker, each on a thread of its own: an import may
+//! take seconds and a save of the logs minutes, and the window must go on drawing meanwhile.
 
 use crate::appearance::{Answer, Job, Worker};
 use alloc::boxed::Box;
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
-use libtoren::{Deadline, Error, Handle, Notification, clock_get};
+use core::sync::atomic::{AtomicPtr, Ordering};
+use libtoren::{Deadline, Endpoint, Error, Handle, Notification, clock_get};
 use toren_settings::import::{Importer, LIMIT_NS, Outcome, Trial};
+use toren_settings::logs::{self, Logs};
 
 /// Between the settings watcher's stack (0x2302_1000) and the heap, with
-/// unmapped guard pages around it.
-const STACK: u64 = 0x2310_1000;
+/// unmapped guard pages around each.
+const THEMES_STACK: u64 = 0x2310_1000;
+const LOGS_STACK: u64 = 0x2312_1000;
 const STACK_BYTES: u64 = 32 * 1024;
 /// Another program's request may be running first.
 const WAIT_NS: u64 = 2 * LIMIT_NS;
 
-/// The next job, and the last answer: each a `Box`, taken with a swap.
-static JOB: AtomicPtr<Job> = AtomicPtr::new(null_mut());
-static ANSWER: AtomicPtr<Answer> = AtomicPtr::new(null_mut());
-/// Wakes the thread for a job.
-static WAKE: AtomicU32 = AtomicU32::new(0);
+/// The next job, or the last answer: a `Box`, taken with a swap.
+struct Slot<T>(AtomicPtr<T>);
 
-fn put<T>(slot: &AtomicPtr<T>, value: T) {
-    drop(take_from(
-        slot.swap(Box::into_raw(Box::new(value)), Ordering::AcqRel),
-    ));
-}
+impl<T> Slot<T> {
+    fn put(&self, value: T) {
+        self.swap(Box::into_raw(Box::new(value)));
+    }
 
-fn take<T>(slot: &AtomicPtr<T>) -> Option<Box<T>> {
-    take_from(slot.swap(null_mut(), Ordering::AcqRel))
-}
+    fn take(&self) -> Option<T> {
+        self.swap(null_mut())
+    }
 
-fn take_from<T>(raw: *mut T) -> Option<Box<T>> {
-    // SAFETY: only `put` fills a slot, with `Box::into_raw`, and the swap
-    // gives each pointer to one thread.
-    (!raw.is_null()).then(|| unsafe { Box::from_raw(raw) })
-}
-
-pub struct Calls(Notification);
-
-impl Calls {
-    /// Start the thread. `importer` is the app's `theme-import` capability.
-    pub fn new(importer: Handle) -> Option<Self> {
-        let wake = Notification::create().ok()?;
-        let handle = wake.handle();
-        WAKE.store(handle.raw(), Ordering::Release);
-        // SAFETY: a stack of its own for the one thread started here, once.
-        // The trampoline follows the native entry convention.
-        unsafe {
-            libtoren::mem_map(libtoren::window(STACK), STACK_BYTES, 1).ok()?;
-            libtoren::thread_create(
-                settings_worker_entry as *const () as u64,
-                libtoren::window(STACK) + STACK_BYTES,
-                u64::from(importer.raw()),
-            )
-            .ok()?;
-        }
-        // The thread waits on it for as long as the app runs.
-        core::mem::forget(wake);
-        Some(Self(Notification(handle)))
+    fn swap(&self, new: *mut T) -> Option<T> {
+        let old = self.0.swap(new, Ordering::AcqRel);
+        // SAFETY: only `put` fills a slot, with `Box::into_raw`, and the swap
+        // gives each pointer to one thread.
+        (!old.is_null()).then(|| *unsafe { Box::from_raw(old) })
     }
 }
 
-impl Worker for Calls {
-    fn start(&mut self, job: Job) {
-        put(&JOB, job);
-        let _ = self.0.signal(1);
+/// What the app and one of its threads share.
+struct Shared<J, A> {
+    job: Slot<J>,
+    answer: Slot<A>,
+    /// Wakes the thread for a job.
+    wake: Notification,
+    /// The worker's endpoint.
+    to: Endpoint,
+    run: fn(Endpoint, J) -> A,
+}
+
+/// A thread that does one job at a time.
+pub struct Calls<J: 'static, A: 'static>(&'static Shared<J, A>);
+
+pub fn themes(importer: Handle) -> Option<Calls<Job, Answer>> {
+    // SAFETY: nothing else uses the stack, and the app calls this once.
+    unsafe { start(importer, THEMES_STACK, settings_themes_entry, ask_importer) }
+}
+
+pub fn logs(worker: Handle) -> Option<Calls<logs::Request, Option<logs::Answer>>> {
+    let ask = |to, request| Logs(to).ask(request).ok();
+    // SAFETY: as above.
+    unsafe { start(worker, LOGS_STACK, settings_logs_entry, ask) }
+}
+
+/// Start the thread.
+///
+/// # Safety
+/// `stack` is for this thread alone, and `entry` leads to [`serve`] with the same `J` and `A`.
+unsafe fn start<J, A>(
+    to: Handle,
+    stack: u64,
+    entry: unsafe extern "C" fn(),
+    run: fn(Endpoint, J) -> A,
+) -> Option<Calls<J, A>> {
+    let wake = Notification::create().ok()?;
+    // SAFETY: the caller's promise.
+    unsafe { libtoren::mem_map(libtoren::window(stack), STACK_BYTES, 1).ok()? };
+    // For as long as the app runs, as the thread.
+    let shared: &'static Shared<J, A> = Box::leak(Box::new(Shared {
+        job: Slot(AtomicPtr::new(null_mut())),
+        answer: Slot(AtomicPtr::new(null_mut())),
+        wake: Notification(wake.handle()),
+        to: Endpoint(to),
+        run,
+    }));
+    core::mem::forget(wake);
+    // SAFETY: a mapped stack for the one thread started on it. The trampoline follows the native
+    // entry convention, and its argument lives for good.
+    unsafe {
+        libtoren::thread_create(
+            entry as *const () as u64,
+            libtoren::window(stack) + STACK_BYTES,
+            core::ptr::from_ref(shared) as u64,
+        )
+        .ok()?;
+    }
+    Some(Calls(shared))
+}
+
+impl<J, A> Worker<J, A> for Calls<J, A> {
+    fn start(&mut self, job: J) {
+        self.0.job.put(job);
+        let _ = self.0.wake.signal(1);
     }
 
-    fn answer(&mut self) -> Option<Answer> {
-        take(&ANSWER).map(|answer| *answer)
+    fn answer(&mut self) -> Option<A> {
+        self.0.answer.take()
     }
 }
 
-fn run(importer: Importer, job: &Job) -> Answer {
+fn ask_importer(to: Endpoint, job: Job) -> Answer {
+    let importer = Importer(to);
     let deadline = clock_get().map_or(Deadline::Now, |now| {
         Deadline::At(now.saturating_add(WAIT_NS))
     });
@@ -84,9 +120,10 @@ fn run(importer: Importer, job: &Job) -> Answer {
             Answer::List(installed.map(|ids| ids.into_iter().flatten().collect()))
         }
         Job::Try(look) => {
-            let trial = importer.try_look(*look, deadline);
-            Answer::Try(*look, trial.unwrap_or(Trial::Failed))
+            let trial = importer.try_look(look, deadline);
+            Answer::Try(look, trial.unwrap_or(Trial::Failed))
         }
+        // The app's own reference to the picked file ends here too.
         Job::Import(file) => {
             let outcome = file
                 .share()
@@ -98,25 +135,28 @@ fn run(importer: Importer, job: &Job) -> Answer {
     }
 }
 
-libtoren::thread_entry!("settings_worker_entry", worker_main);
+libtoren::thread_entry!("settings_themes_entry", themes_main);
+libtoren::thread_entry!("settings_logs_entry", logs_main);
 
 unsafe extern "C" {
-    fn settings_worker_entry();
+    fn settings_themes_entry();
+    fn settings_logs_entry();
 }
 
-extern "C" fn worker_main(importer: u64) -> ! {
-    if let (Ok(importer), Ok(wake)) = (
-        Handle::from_raw(importer as u32),
-        Handle::from_raw(WAKE.load(Ordering::Acquire)),
-    ) {
-        let importer = Importer(libtoren::Endpoint(importer));
-        while Notification(wake).wait(Deadline::Never).is_ok() {
-            if let Some(job) = take(&JOB) {
-                let answer = run(importer, &job);
-                // The app's own reference to a picked file ends here too.
-                drop(job);
-                put(&ANSWER, answer);
-            }
+extern "C" fn themes_main(shared: u64) -> ! {
+    // SAFETY: `themes` started this thread with a `Shared` of these types.
+    serve(unsafe { &*(shared as *const Shared<Job, Answer>) })
+}
+
+extern "C" fn logs_main(shared: u64) -> ! {
+    // SAFETY: `logs` started this thread with a `Shared` of these types.
+    serve(unsafe { &*(shared as *const Shared<logs::Request, Option<logs::Answer>>) })
+}
+
+fn serve<J, A>(shared: &Shared<J, A>) -> ! {
+    while shared.wake.wait(Deadline::Never).is_ok() {
+        if let Some(job) = shared.job.take() {
+            shared.answer.put((shared.run)(shared.to, job));
         }
     }
     libtoren::thread_exit()
