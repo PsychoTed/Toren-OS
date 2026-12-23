@@ -210,6 +210,30 @@ pub fn halt() -> ! {
     }
 }
 
+/// Write `len` bytes of the picture from the CPU's cache to memory, where the display controller
+/// reads them. Only the boot loader's tables may map the picture as ordinary cached memory (U-Boot
+/// does on the Raspberry Pi, and Limine keeps it): without this, what the kernel draws before
+/// `paging::init`, its first failures above all, never shows.
+pub fn show_pixels(from: *const u8, len: usize) {
+    if paging::own_tables() || len == 0 {
+        return;
+    }
+    let ctr: u64;
+    // SAFETY: reads an identification register.
+    unsafe { asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags)) };
+    let line = 4usize << (ctr >> 16 & 0xf);
+    let end = from as usize + len;
+    let mut at = from as usize & !(line - 1);
+    // SAFETY: cache maintenance on memory that is mapped changes no data.
+    unsafe {
+        while at < end {
+            asm!("dc civac, {}", in(reg) at, options(nostack, preserves_flags));
+            at += line;
+        }
+        asm!("dsb sy", options(nostack, preserves_flags));
+    }
+}
+
 /// End QEMU with `code` through semihosting (test mode only; `-semihosting`).
 pub fn exit_emulator(code: u8) {
     const SYS_EXIT: u64 = 0x18;

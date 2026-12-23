@@ -105,6 +105,10 @@ pub fn monotonic_ns() -> u64 {
     apic::monotonic_ns()
 }
 
+/// The boot loader's tables never have the picture as cached memory here.
+#[inline(always)]
+pub fn show_pixels(_from: *const u8, _len: usize) {}
+
 /// Sov tills nästa avbrott (tangent, timer). `sti; hlt` i följd är atomiskt:
 /// ett avbrott kan inte smita in mellan kontrollen och sömnen.
 pub fn wait_for_interrupt() {
