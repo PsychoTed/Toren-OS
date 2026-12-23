@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The window, and its page Appearance.
 
-use crate::{export, ids, logs::Logs};
+use crate::{export, ids, logs::Logs, time, time::Time};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::time::Duration;
 use toren_gui::app::{
-    Align, App, Element, FileError, Length, MsgId, OpenFile, PickError, PickedFile, Role, SaveFile,
-    Task, Text, TextSize, Timer, WindowSpec, button, column, every, grid, label, row,
+    Align, App, Element, FileError, KeyEvent, Length, MsgId, OpenFile, PickError, PickedFile, Role,
+    SaveFile, Task, Text, TextSize, Timer, WindowSpec, button, column, every, grid, label, row,
 };
 use toren_settings::import::{Look, Outcome, Trial};
 use toren_settings::logs;
@@ -29,12 +29,14 @@ pub enum Msg {
     /// Go to this page.
     Open(Section),
     Logs(logs::Request),
+    Time(time::Msg),
     Picked(Result<PickedFile, PickError>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
     Appearance,
+    Time,
     Logs,
 }
 
@@ -81,6 +83,8 @@ pub struct Page<L, W, G> {
     section: Section,
     /// `None` without the log worker: then there is no such page.
     logs: Option<Logs<G>>,
+    /// Also from the log worker.
+    time: Option<Time<G>>,
     /// `None` without the import worker: then the page only exports.
     worker: Option<W>,
     /// A job is running. The buttons stay on, so that they keep the focus.
@@ -100,11 +104,12 @@ where
     W: Worker<Job, Answer>,
     G: Worker<logs::Request, Option<logs::Answer>>,
 {
-    pub fn new(look: L, worker: Option<W>, logs: Option<G>) -> Self {
+    pub fn new(look: L, worker: Option<W>, time: Option<Time<G>>, logs: Option<G>) -> Self {
         let mut page = Self {
             look,
             section: Section::Appearance,
             logs: logs.map(Logs::new),
+            time,
             worker,
             busy: false,
             listing: false,
@@ -272,11 +277,18 @@ where
     }
 
     fn timers(&self) -> Vec<Timer<Msg>> {
-        if self.busy || self.logs.as_ref().is_some_and(Logs::busy) {
-            vec![every("worker", POLL, Msg::Poll)]
-        } else {
-            Vec::new()
+        let asked = self.busy
+            || self.logs.as_ref().is_some_and(Logs::busy)
+            || self.time.as_ref().is_some_and(Time::busy);
+        let mut timers = Vec::new();
+        if asked {
+            timers.push(every("worker", POLL, Msg::Poll));
         }
+        if self.section == Section::Time {
+            let tick = Msg::Time(time::Msg::Tick);
+            timers.push(every("clock", Duration::from_secs(1), tick));
+        }
+        timers
     }
 
     fn update(&mut self, message: Msg) -> Task {
@@ -290,13 +302,26 @@ where
                 {
                     logs.open();
                 }
+                if section == Section::Time
+                    && let Some(time) = &mut self.time
+                {
+                    return time.update(time::Msg::Open);
+                }
             }
             Msg::Logs(request) => {
                 if let Some(logs) = &mut self.logs {
                     logs.press(request);
                 }
             }
+            Msg::Time(message) => {
+                if let Some(time) = &mut self.time {
+                    return time.update(message);
+                }
+            }
             Msg::Poll => {
+                if let Some(time) = &mut self.time {
+                    time.poll();
+                }
                 if let Some(logs) = &mut self.logs {
                     logs.poll();
                 }
@@ -367,6 +392,12 @@ where
         Some(Msg::Picked(result))
     }
 
+    fn key(&self, event: &KeyEvent) -> Option<Msg> {
+        (self.section == Section::Time)
+            .then(|| time::key(event).map(Msg::Time))
+            .flatten()
+    }
+
     fn view(&self) -> Element<'_, Msg> {
         let mut page = Vec::new();
         if self.logs.is_some() {
@@ -375,18 +406,25 @@ where
                     .on_press(Msg::Open(section))
                     .selected(self.section == section)
             };
-            page.push(
-                row(vec![
-                    go(ids::APPEARANCE, Section::Appearance).id("go-appearance"),
-                    go(ids::LOGS, Section::Logs).id("go-logs"),
-                ])
-                .spacing(8),
-            );
+            let mut pages = vec![go(ids::APPEARANCE, Section::Appearance).id("go-appearance")];
+            if self.time.is_some() {
+                pages.push(go(ids::TIME, Section::Time).id("go-time"));
+            }
+            pages.push(go(ids::LOGS, Section::Logs).id("go-logs"));
+            page.push(row(pages).spacing(8));
         }
-        let status = match &self.logs {
-            Some(logs) if self.section == Section::Logs => {
+        // The rest of the window, so a long message can take two lines.
+        let mut room = Length::Fill;
+        let status = match (self.section, &self.time, &self.logs) {
+            (Section::Logs, _, Some(logs)) => {
                 page.extend(logs.view());
                 &logs.status
+            }
+            (Section::Time, Some(time), _) => {
+                page.extend(time.view());
+                // Here the list has the rest.
+                room = Length::Fixed(44);
+                &time.status
             }
             _ => {
                 page.extend(self.appearance());
@@ -406,8 +444,7 @@ where
             Status::Good(id, name) => text(*id, name).color(Role::Ok),
             Status::Failed(id, name) => text(*id, name).color(Role::Error),
         };
-        // The rest of the window, so a long message can take two lines.
-        page.push(status.align(Align::Start).fill().status());
+        page.push(status.align(Align::Start).length(room).status());
         column(page).spacing(10).padding(16)
     }
 }

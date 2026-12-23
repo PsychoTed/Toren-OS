@@ -46,7 +46,7 @@ fn wait(stack: &mut Stack, id: Socket, net: &mut Net, now: &mut u64, ms: u64) ->
     let until = *now + ms * MS;
     assert_eq!(run(stack, net, now, until), None);
     let mut out = vec![0; DATA_MAX];
-    match stack.receive(id, &mut out) {
+    match stack.receive(id, &mut out, false) {
         Ok(count) => {
             let (from, answer) = out[..count].split_at(REMOTE_BYTES);
             assert_eq!(decode_remote(from), Some(HERE));

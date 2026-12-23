@@ -170,6 +170,8 @@ mod spec;
 mod window;
 
 #[cfg(target_os = "none")]
+pub use settings::language;
+#[cfg(target_os = "none")]
 pub use window::{Host, run, serve};
 
 /// The pixel layout the compositor reads (B, G, R, unused) from the

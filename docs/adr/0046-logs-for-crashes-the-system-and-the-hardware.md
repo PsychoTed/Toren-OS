@@ -79,7 +79,8 @@ Reading needs a `system-info` capability, which today only the shell and the log
 
 The Settings app shows whether the hardware log is on, turns it on or off and saves the logs. It must not be able to read
 them, to change other settings or to start programs, so it gets one narrow right (the grant `logs`, for this app only) to
-ask a log worker for those three things. The answers are a state, the name of the saved file or the number of a reason.
+ask a log worker for those three things, and to save the two settings of the clock (ADR-0057 point 6). The answers are a
+state, the name of the saved file or the number of a reason.
 
 - The worker is the shell without a console, so the file is made by the code of `log save`. It costs no program of its
   own, and runs only while the app is open.
