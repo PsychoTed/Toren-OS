@@ -112,7 +112,7 @@ affinity, locked memory), which must land before audio.
 |**Crypto format and signing tools**|Key packages, manifest format, `dsign` tool ([CRYPTO.md](CRYPTO.md))|Test vectors, audited libraries|
 |**Linux personality** ([ADR-0042](adr/0042-linux-personality-library-and-process.md))|Library [`linux/`](../linux/README.md) that answers Linux system calls, tested with real programs on ordinary Linux. Unmodified programs from Ubuntu work there: BusyBox, Bash, coreutils, Perl, Python, also with threads and `asyncio`. On Toren, static programs with one thread run (`linux` in the shell)|The kernel items in [COMPATIBILITY.md](COMPATIBILITY.md), next `mem_protect`, faults and sleeping threads|
 |**aarch64**|`make check-arm` in every test run and `make test-arm` in CI, so the architecture layer does not rot|Runs automatically|
-|**Hypervisor prototype** ([ADR-0021](adr/0021-hypervisor-prototype.md))|Optional `hypervisor` feature (off by default) with x86_vcpu: minimal guest, host timer and FPU isolation, no leaks. Proven on Intel hardware; AMD and full XSAVE open|Runs on real hardware (CI cannot run nested VMX), code reviewed, `THIRD_PARTY_NOTICES.md` complete before merge|
+|**Hypervisor prototype** ([ADR-0021](adr/0021-hypervisor-prototype.md))|`hypervisor` feature (on by default since 2026-12-23, for the driver VM) with x86_vcpu: minimal guest, host timer and FPU isolation, no leaks. Proven on Intel hardware; AMD and full XSAVE open|Runs on real hardware (CI cannot run nested VMX), code reviewed, `THIRD_PARTY_NOTICES.md` complete before merge|
 
 ## Investigations before a milestone
 

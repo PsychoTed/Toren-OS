@@ -74,7 +74,7 @@ cp kernel/src/main.rs "$WORK/kernel/src/main.rs"
 runner="$WORK/kernel/src/virtual_guest/runner.rs"
 sed -i '/^    fn verify_host_protections() {$/,/^    }$/d' "$runner"
 out=$(cd "$WORK/kernel" && cargo check --locked --release --target x86_64-unknown-none \
-    --features hypervisor --message-format short 2>&1)
+    --message-format short 2>&1)
 rc=$?
 if [ "$rc" -ne 0 ] && grep -q 'virtual_guest/runner.rs.*error\[E0046\].*verify_host_protections' <<< "$out"; then
     printf '  %-20s OK (E0046)\n' vm_host_check_required

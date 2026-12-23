@@ -1,4 +1,6 @@
-# The driver VM's guest that goes with this commit (tools/driver-vm/README.md): the release that has it, and the
+# The guest that main publishes: the name of its release, and the checksums of the files that go into an image.
+# Changed only together, with a new name. An image gets it when image.txt says so, in the next pull request.
+release that has it, and the
 # checksums of the files that go into an image. Changed only together, with a new name for the release.
 release driver-vm-6.18.70-1
 a0f7930bf3f6420d86f033e9a230ca82519065c97916dd0df051fd3bd6916774  driver-vm-linux
