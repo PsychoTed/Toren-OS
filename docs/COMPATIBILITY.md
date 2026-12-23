@@ -127,7 +127,13 @@ the program has ended. The arrows and the other keys without a character arrive 
 the cursor (`docs/ABI.md`, "Moving the cursor"). A program can therefore write over what is on the screen, as on
 Linux. In QEMU, BusyBox's `vi` edits and saves a file this way, and its `sh` has a prompt and a history.
 
-What a program does not have there yet:
+Programs can make terminals of their own (`/dev/ptmx` and `/dev/pts`, `linux/src/ram/pairs.rs`), as terminal windows, `ssh` and
+`script` do. The service that the programs share does there what the kernel does on Linux: it edits lines, shows what is typed,
+sends the signals of the keys to the group in front, tells it about a new size, and hangs up when the window closes. A test
+program compares about 100 answers with Linux itself. The terminal `foot`, unchanged from Ubuntu, works on Toren in QEMU with
+a shell in it. Not there: packet mode (`TIOCPKT`), and listing `/dev/pts`. `VTIME` counts only until the first key.
+
+What a program does not have on the shell's own terminal yet:
 
 * a signal when the size of the terminal changes, and Ctrl+Z,
 * more than 16 threads (kernel item 7), and more than 32 processes for one shell,
@@ -291,7 +297,8 @@ Known differences from Linux:
   not work yet.
 * Children of a program that ignores `SIGCHLD` still wait to be collected, and `wait4` reports no used
   processor time.
-* `setsid` makes a new group but no session: there is no controlling terminal and no job control.
+* No program can be stopped (Ctrl+Z, `SIGSTOP`), so programs in the background may read from their terminal and there is
+  no `SIGTTIN` or `SIGTTOU`. A program cannot give up the terminal of its session unless it began the session (`TIOCNOTTY`).
 * `clone3`, `clone` with shared memory for anything but a thread, and `execveat` with flags get `ENOSYS`.
 
 ### Threads

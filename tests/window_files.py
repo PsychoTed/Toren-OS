@@ -4,7 +4,8 @@
     window_files.py <new folder> <program>...
 
 The folder becomes `/` for the programs on Toren, with the programs in `bin`, and the libraries of this computer that
-they need. With GTK (LGPL, only run) also what that reads: a font, the keyboard layouts, and the types of files.
+they need. Those that draw text (GTK, which is LGPL and only run, and the terminal `foot`)
+also get what they read: a font, the keyboard layouts, the types of files, and the language of the C library.
 """
 import re
 import shutil
@@ -18,7 +19,7 @@ FONTS = """<?xml version="1.0"?>
 <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
 <fontconfig><dir>/usr/share/fonts</dir><cachedir>/tmp/fonts</cachedir></fontconfig>
 """
-OF_GTK = ["/usr/share/X11/xkb", "/usr/share/mime/mime.cache"]
+WITH_TEXT = ["/usr/share/X11/xkb", "/usr/share/mime/mime.cache", "/usr/lib/locale/C.utf8"]
 
 
 def main():
@@ -33,8 +34,8 @@ def main():
         needed = subprocess.run(["ldd", found], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=False)
         libraries = re.findall(r"/\S+", needed.stdout)
         files |= {Path(library.lstrip("/")): library for library in libraries}
-    if any("libgtk" in name.name for name in files):
-        given = [FONT, *(path for top in map(Path, OF_GTK) for path in [top, *top.rglob("*")])]
+    if any("libfontconfig" in name.name for name in files):
+        given = [FONT, *(path for top in map(Path, WITH_TEXT) for path in [top, *top.rglob("*")])]
         files |= {path.relative_to("/"): path for path in given if path.is_file()}
         (folder / "etc/fonts").mkdir(parents=True)
         (folder / "etc/fonts/fonts.conf").write_text(FONTS)

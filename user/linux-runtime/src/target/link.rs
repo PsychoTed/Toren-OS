@@ -14,7 +14,7 @@ use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHa
 use toren_linux::shared::{Channel, Member, is_in_memory};
 use toren_linux::{
     Children, Entry, Files, HostError, Info, Kind, Lock, LockOwner, Metadata, Node, OpenFile,
-    OpenState, Processes, Status, Target,
+    OpenState, Processes, Session, Status, Target,
 };
 
 const PROTOCOL: u16 = 0x4C58;
@@ -428,6 +428,14 @@ impl Processes for Shared {
         self.member.set_group(pid, group)
     }
 
+    fn session(&mut self, of: Target) -> Result<Session, HostError> {
+        self.member.session(of)
+    }
+
+    fn new_session(&mut self) -> Result<(), HostError> {
+        self.member.new_session()
+    }
+
     fn send(&mut self, target: Target, info: Info) -> Result<(), HostError> {
         // It can be for this program too.
         self.signals = true;
@@ -435,6 +443,7 @@ impl Processes for Shared {
     }
 
     fn next_signal(&mut self) -> Option<Info> {
+        self.signals |= self.member.may_signal_itself();
         if !self.signals {
             return None;
         }

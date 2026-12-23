@@ -62,6 +62,29 @@ impl Default for Terminal {
 }
 
 impl Terminal {
+    pub(crate) fn input(&self, flag: u32) -> bool {
+        self.input & flag == flag
+    }
+
+    pub(crate) fn output(&self, flag: u32) -> bool {
+        self.output & flag == flag
+    }
+
+    pub(crate) fn local(&self, flag: u32) -> bool {
+        self.local & flag == flag
+    }
+
+    /// The byte of a special key, such as `VINTR`, unless it is switched off.
+    pub(crate) fn key(&self, key: u32) -> Option<u8> {
+        self.special.get(key as usize).copied().filter(|b| *b != 0)
+    }
+
+    /// How many bytes a read of single keys waits for. With a time between keys the first one is enough.
+    pub(crate) fn least(&self) -> usize {
+        let least = self.key(raw::VMIN).unwrap_or(0);
+        usize::from(least.min(self.key(raw::VTIME).map_or(least, |_| 1)))
+    }
+
     /// The program gets whole lines, which can be corrected until then. Else it gets each key at once.
     pub fn lines(&self) -> bool {
         self.local & raw::ICANON != 0

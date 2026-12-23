@@ -402,6 +402,15 @@ fn no_terminal() {
     assert_eq!(ours.status, Some(0));
 }
 
+/// What programs like terminals and `ssh` do with `/dev/ptmx`.
+#[test]
+fn pseudoterminals() {
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let ours = compare(compile("ptys", linked), &[], b"");
+        assert_eq!(ours.status, Some(0));
+    }
+}
+
 /// Only that the program works. The times that it is for are measured on Toren.
 #[test]
 fn how_long_things_take() {
