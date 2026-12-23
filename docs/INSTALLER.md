@@ -238,6 +238,43 @@ the parser) and a CI check that `make esp-image` output is a valid FAT32 image (
    button) and check that the pool mounts or is refused cleanly, never silently damaged.
 5. The installed system is then the SSD half of the 0.6 TFS measurement gate.
 
+## Update from the stick
+
+Step 1 of [ADR-0058](adr/0058-updates-without-erasing-the-disk.md). The boot entry "Update Toren OS" on a
+stick with the new version replaces the system on a disk the installer made (mode A) and keeps the user's
+files. In that boot the shell's `update` shows the disk and a code, and `update <code>` writes. The program is the same
+`installer`, with the same ESP image, started with `mode=update`.
+
+**What it can reach.** The driver runs in its ordinary mode, so the partition table is locked. The partition server
+runs in `update` mode: it serves the EFI system partition, and the Toren partition read-only, and only
+on a disk with an intact GPT that has exactly the installer's two partitions. Any other disk is refused, and nothing
+offers to format it. As in the install boot the installer is the disk's only client.
+
+**Checked before anything is written:** the layout, the built-in image, and that this version can use the disk's TFS (format
+version, feature bits, key area; no password is needed for that). So a stick with an older version refuses a disk whose
+files use something it does not know.
+
+**What is kept:** the TFS partition (files, settings, password, recovery key) and the settings in
+`toren/boot.conf`: every `key = "value"` line, not comments. **What is not:** everything else on the EFI system partition, also
+files that somebody or the firmware put there.
+
+**Write order,** each step flushed and read back:
+
+1. A marker with the boot settings over the partition's first 4 KiB block, where the FAT boot sector and
+   its backup are. From here the firmware does not see a file system there and cannot start a mixture of two versions.
+2. The rest of the image, and `toren/boot.conf` with the kept settings.
+3. The image's own first block. From here the disk starts the new version.
+
+If the power goes between 1 and 3, the disk does not start. Running `update` from the stick again finds the settings
+in the marker and finishes. If the old system is damaged so that `boot.conf` cannot be read, the language and keyboard
+layout of the running boot are used, and the screen says so before the code. The way back to an older version is
+`update` from a stick with that version.
+
+**Tests:** `install-nvme` goes on with an update from an "older" system with a setting of its own; `install-plain` with one that
+was cut off; both then start from the disk and read the file from before, and no byte outside the EFI system
+partition may have changed. `install-ahci` goes on with a wrong code and with a TFS of an unknown version, `update-refused` has a
+disk with Windows: nothing may be written. Not tried on real hardware.
+
 ## Open questions
 
 * ESP size (256 MiB proposed) and whether the A/B slots of 0.8 live in one ESP or in two.

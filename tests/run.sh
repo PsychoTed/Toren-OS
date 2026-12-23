@@ -182,6 +182,7 @@ install-nvme             uefi max     2 install_ahci    release
 install-cancel           uefi max     2 install_cancel  release
 install-plain            uefi max     2 install_plain   release
 install-refused          uefi max     2 install_refused release
+update-refused           uefi max     2 update_refused  release
 poweroff-tfs             uefi max     2 poweroff        release
 reboot                   bios max     2 reboot          release
 reboot-uefi              uefi max     2 reboot          release
@@ -242,6 +243,7 @@ make_iso() {
         boot_diag_nops2) cmdline="test=boot boottrace nops2" ;;
         usb_hardware_log) cmdline="test=usb_keyboard_shell hwlog" ;;
         install_virtio|install_ahci|install_cancel|install_plain) cmdline="test=$value install" ;;
+        update|update_cancel|update_refused) cmdline="test=$value update" ;;
     esac
     [ "$kernel" = selftest ] && root=$ISO_ROOT_SELFTEST
     [ -f "$dir.iso" ] && return
@@ -265,16 +267,17 @@ make_iso() {
     [ "$value" = driver_vm_usb ] && cmdline+=" hwlog"
     printf 'timeout: 0\n\n/Toren OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    cmdline: %s\n' \
         "$cmdline" > "$dir/boot/limine/limine.conf"
-    # The install boot gets exactly the programs of the real boot entry, so a disk driver
-    # missing there fails its install case (DOS-263).
-    if [[ "$cmdline" = *" install" ]]; then
-        entry_modules '/Install Toren OS' "$root/boot/limine/limine.conf" >> "$dir/boot/limine/limine.conf"
-    fi
+    # The install and update boots get exactly the programs of the real boot entry, so a disk
+    # driver missing there fails its case (DOS-263).
+    local entry=
+    [[ "$cmdline" = *" install" ]] && entry='/Install Toren OS'
+    [[ "$cmdline" = *" update" ]] && entry='/Update Toren OS'
+    [ -n "$entry" ] && entry_modules "$entry" "$root/boot/limine/limine.conf" >> "$dir/boot/limine/limine.conf"
     # Kernel selftests measure resource ownership without desktop services.
     # The settings integration tests boot the normal GUI configuration.
     local m
     for m in "$dir"/boot/user/*; do
-        [[ "$cmdline" = *" install" ]] && break
+        [ -n "$entry" ] && break
         if [[ "$kernel" = selftest && "${m##*/}" = @(settings-server|net-service) ]]; then
             continue
         fi
@@ -319,6 +322,76 @@ tfs_recovery_check() {
         [[ $? = 3 ]] || return 1
         [[ $(sha256sum < "$disk") = "$before" ]] || { echo "the disk changed"; return 1; }
     } > "$log" 2>&1
+}
+
+# One more boot of the case that calls it, on the same machine and disk: serial output in
+# $OUT/<case>-$1.log, from the ISO $2 if there is one, else from the disk alone.
+extra_boot() {
+    local cd=()
+    # UEFI follows `bootindex`, not `-boot`: the disk could start too.
+    [ -n "${2:-}" ] && cd=(-drive "if=none,id=stick,media=cdrom,readonly=on,file=$2" -device ide-cd,drive=stick,bootindex=0)
+    timeout "$TIMEOUT" qemu-system-x86_64 -M "$machine" -cpu "$cpu" -m "$memory" -smp "$smp" \
+        "${devices[@]}" "${cd[@]}" -no-reboot -display none -serial "file:$OUT/$name-$1.log" \
+        -device isa-debug-exit,iobase=0xf4,iosize=0x04 "${fwflag[@]}" >/dev/null 2>&1
+    [[ $? = 33 ]]
+}
+
+# One checksum for the installed disk $1: the files on its ESP and every byte outside it. Not the
+# whole image: OVMF without variable storage writes its variables to the file NvVars on the ESP.
+installed_sum() {
+    local files="$1.files"
+    rm -rf "$files" && mkdir "$files" && mcopy -s -m -i "$1@@1M" ::/ "$files" || return 1
+    rm -f "$files/NvVars"
+    python3 -I tests/gpt_disk.py keep "$1" || return 1
+    { cat "$1.kept"; (cd "$files" && find . -type f -print0 | sort -z | xargs -0 sha256sum); } | sha256sum
+    rm -rf "$files"
+}
+
+# "Update Toren OS" (ADR-0058, step 1) on the disk an install case made and wrote /a.txt to.
+# Called by run_case_once; $1 is the disk, $2 the test's limine.conf. Says `pass` or what is wrong.
+update_check() {
+    local disk=$1 conf=$2 log="$OUT/$name-update.log" esp="$OUT/$name-updated-esp.img" before
+    if [[ "$name" = install-ahci ]]; then
+        # A wrong code, and then a file system from a version this one does not know.
+        before=$(installed_sum "$disk") || { echo "installed_sum"; return; }
+        extra_boot update-cancel "$OUT/iso-release-update_cancel.iso" &&
+            grep -aqF 'is not the code that `update` shows: nothing was written' "$OUT/$name-update-cancel.log" ||
+            { echo "a wrong update code"; return; }
+        [[ $(installed_sum "$disk") = "$before" ]] || { echo "a wrong update code changed the disk"; return; }
+        python3 -I tests/gpt_disk.py tfs-newer "$disk" || { echo "tfs-newer"; return; }
+        before=$(installed_sum "$disk") || { echo "installed_sum"; return; }
+        extra_boot update-newer "$OUT/iso-release-update_refused.iso" &&
+            grep -aqF 'cannot use the files on the disk' "$OUT/$name-update-newer.log" ||
+            { echo "files of a newer version were not refused"; return; }
+        [[ $(installed_sum "$disk") = "$before" ]] || { echo "a refused update changed the disk"; return; }
+        echo pass
+        return
+    fi
+    # `install-nvme`: an older system with settings of its own is replaced. `install-plain`: an
+    # update that was cut off is finished. Nothing outside the ESP may change in the update boot.
+    local state=esp-old
+    [[ "$name" = install-plain ]] && state=esp-cut
+    python3 -I tests/gpt_disk.py "$state" "$disk" && python3 -I tests/gpt_disk.py keep "$disk" ||
+        { echo "$state"; return; }
+    extra_boot update "$OUT/iso-release-update.iso" &&
+        grep -aqF 'installer: done. Toren OS is updated.' "$log" &&
+        grep -aqF 'At start: language sv, keyboard se.' "$log" || { echo "the update boot"; return; }
+    if [[ "$name" = install-plain ]]; then
+        grep -aqF 'An earlier update of this disk was cut off' "$log" || { echo "the cut-off update was not seen"; return; }
+    fi
+    python3 -I tests/gpt_disk.py kept "$disk" || { echo "the update wrote outside the ESP"; return; }
+    python3 -I tests/gpt_disk.py extract "$disk" 1 "$esp" && fsck.fat -n "$esp" >/dev/null &&
+        mtype -i "$esp" ::/boot/kernel | cmp -s - "$ISO_ROOT/boot/kernel" &&
+        ! mdir -b -i "$esp" ::/boot | grep -q old.txt || { echo "the updated ESP"; return; }
+    if [[ "$name" = install-nvme ]]; then
+        mtype -i "$esp" ::/toren/boot.conf | grep -qx 'time = "off"' || { echo "a boot setting was lost"; return; }
+    fi
+    mcopy -o -i "$disk@@1M" "$conf" ::/boot/limine/limine.conf && extra_boot updated &&
+        grep -aqE '^TEST: tfs_disk phase=read pass' "$OUT/$name-updated.log" &&
+        grep -aqF 'Boot settings (toren/boot.conf): lang=sv keymap=se' "$OUT/$name-updated.log" ||
+        { echo "the updated disk lost the file or its settings, or did not start"; return; }
+    rm -f "$esp"
+    echo pass
 }
 
 run_case_once() {
@@ -492,28 +565,25 @@ run_case_once() {
         printf 'TOREN-SDHCI-TEST' | dd of="$scratch" conv=notrunc status=none || return 1
         devices=(-device sdhci-pci -drive "if=none,id=sd-test,format=raw,file=$scratch" -device sd-card,drive=sd-test)
     fi
-    if [[ "$name" = @(linux-programs|linux-libraries|linux-shell) ]]; then
+    if [[ "$name" = @(linux-programs|linux-libraries) ]]; then
         # Programs to start from files: Toren copies them from the FAT in partition 2 to the file
         # service (which keeps files in RAM, without a partition of its own).
         local tfs_disk="$OUT/$name-disk.raw" fat="$OUT/$name-fat.raw"
         rm -f "$tfs_disk" "$fat"
         truncate -s 40M "$fat" || return 1
         mformat -i "$fat" -T 81920 -h 64 -s 32 -F :: || return 1
-        if [[ "$name" != linux-shell ]]; then
-            mcopy -i "$fat" "$LINUX_PROGRAMS/linux-hello" ::/hello || return 1
-            mcopy -i "$fat" "$LINUX_DISK"/* ::/ || return 1
-        else
-            mcopy -i "$fat" "$LINUX_SHELL"/{busybox,script} "$LINUX_SHELL"/bin/* ::/ || return 1
-        fi
+        mcopy -i "$fat" "$LINUX_PROGRAMS/linux-hello" ::/hello || return 1
+        mcopy -i "$fat" "$LINUX_DISK"/* ::/ || return 1
         python3 -I tests/gpt_disk.py stick "$tfs_disk" "$fat" || return 1
         rm -f "$fat"
         devices=(-device pcie-root-port,id=virtio-port
             -drive "if=none,id=tfs-disk,format=raw,file=$tfs_disk"
             -device virtio-blk-pci,bus=virtio-port,drive=tfs-disk,disable-legacy=on,disable-modern=off)
     fi
-    if [[ "$name" = @(linux-wine|linux-windows) ]]; then
+    if [[ "$name" = @(linux-shell|linux-wine|linux-windows) ]]; then
         # The files are already on the Toren partition: copying them there one by one takes minutes.
         local tfs_disk="$OUT/$name-disk.raw" pool="$OUT/$name-pool.raw" files="$LINUX_WINE"
+        [[ "$name" = linux-shell ]] && files="$LINUX_SHELL"
         [[ "$name" = linux-windows ]] && files="$LINUX_WINDOWS"
         rm -f "$tfs_disk" "$pool"
         TFS_LINUX_BLOCKS=32768 TFS_LINUX_FOLDER="$PWD/$files" TFS_LINUX_POOL="$PWD/$pool" cargo test --locked --quiet \
@@ -619,7 +689,7 @@ run_case_once() {
             -drive "if=none,id=tfs-disk,format=raw,file=$tfs_disk"
             -device virtio-blk-pci,bus=virtio-port,drive=tfs-disk,disable-legacy=on,disable-modern=off)
     fi
-    if [[ "$name" = install-* ]]; then
+    if [[ "$name" = install-* || "$name" = update-refused ]]; then
         # The installer (docs/INSTALLER.md). `install-virtio`: a blank 2 GiB
         # virtio disk. The others: a SATA disk laid out like a Windows install
         # filling it; `install-ahci` erases it after the typed code (as does
@@ -628,7 +698,8 @@ run_case_once() {
         # `install-plain` chooses a disk that is not encrypted on a virtio disk holding
         # only an old encrypted install's key area,
         # `install-cancel` types a wrong code and `install-refused` runs
-        # `install` in a normal boot: neither may change one byte.
+        # `install` in a normal boot: neither may change one byte. `update-refused` is the
+        # "Update Toren OS" boot with that Windows disk: nor may it.
         local inst_disk="$OUT/$name-disk.raw"
         rm -f "$inst_disk"
         if [[ "$name" = install-virtio || "$name" = install-plain ]]; then
@@ -1154,7 +1225,7 @@ sys.exit(0 if ok else 1)
         # not encrypted, mounted at once, no recovery key shown). Only the ESP's limine.conf is changed for the test
         # (`test=tfs_disk` on the boot line), after the ESP was checked.
         local disk="$OUT/$name-disk.raw" esp="$OUT/$name-esp.img" conf="$OUT/$name-limine.conf"
-        local boots_ok=1 n
+        local boots_ok=1 n boot_rc=none
         local enc_ok=1
         if [[ "$name" = install-plain ]]; then
             if grep -aqF 'Your recovery key' "$OUT/$name.log" ||
@@ -1196,7 +1267,8 @@ sys.exit(0 if ok else 1)
             timeout "$TIMEOUT" qemu-system-x86_64 -M "$machine" -cpu "$cpu" -m "$memory" -smp "$smp" \
                 "${devices[@]}" -no-reboot -display none -serial "file:$OUT/$name-disk$n.log" \
                 -device isa-debug-exit,iobase=0xf4,iosize=0x04 "${fwflag[@]}" >/dev/null 2>&1
-            [[ $? = 33 ]] || boots_ok=0
+            boot_rc=$?
+            [[ $boot_rc = 33 ]] || boots_ok=0
         done
         local opened="tfs-server: encrypted pool unlocked" locked="tfs-server: the TFS pool on the disk is encrypted: locked until unlocked"
         if [[ "$name" = install-plain ]]; then
@@ -1212,7 +1284,7 @@ sys.exit(0 if ok else 1)
             ! grep -aqE '^TEST: tfs_disk phase=read pass' "$OUT/$name-disk2.log" ||
             { [[ "$name" != install-plain ]] && tail -c +$((257 * 1024 * 1024 + 1)) "$disk" | grep -aqF 'persisted across reboot'; } ||
             grep -aqF 'formatting' "$OUT/$name-disk1.log" "$OUT/$name-disk2.log"; then
-            verdict="FAIL (installed disk: table, ESP, or booting from it alone)"
+            verdict="FAIL (installed disk: table, ESP, or booting from it alone; exit code of QEMU in the last such boot: $boot_rc)"
         fi
         # The driver VM is on the installed disk too, and its Linux starts from there.
         if [[ "$name" = install-virtio && "$verdict" = OK ]]; then
@@ -1248,11 +1320,23 @@ sys.exit(0 if ok else 1)
         if [[ "$verdict" = OK && "$name" != install-plain ]] && ! tfs_recovery_check "$name" "$disk"; then
             verdict="FAIL (tfs-recovery could not read the installed disk from the host)"
         fi
+        if [[ "$verdict" = OK && "$name" != install-virtio ]]; then
+            local update
+            update=$(update_check "$disk" "$conf")
+            [ "$update" = pass ] || verdict="FAIL (update: $update)"
+        fi
     fi
     if [[ "$name" = install-cancel && "$verdict" = OK ]]; then
         if ! grep -aqF 'is not the code that `install` shows: nothing was written' "$OUT/$name.log" ||
             ! sha256sum --status -c "$OUT/$name-disk.sha256"; then
             verdict="FAIL (a wrong confirmation changed the disk)"
+        fi
+    fi
+    if [[ "$name" = update-refused && "$verdict" = OK ]]; then
+        if ! grep -aqF 'there is no complete Toren OS installation on this disk' "$OUT/$name.log" ||
+            ! grep -aqF 'partition table: locked' "$OUT/$name.log" ||
+            ! sha256sum --status -c "$OUT/$name-disk.sha256"; then
+            verdict="FAIL (an update of a disk without Toren was not refused, or changed it)"
         fi
     fi
     if [[ "$name" = install-refused && "$verdict" = OK ]]; then
@@ -1602,7 +1686,8 @@ linux-timers timers static
 linux-names names static
 linux-passing passing static"
     cp tests/linux_shell.sh "$LINUX_SHELL/script"
-    cp /usr/bin/busybox "$LINUX_SHELL/" ||
+    mkdir -p "$LINUX_SHELL/usr/bin"
+    cp /usr/bin/busybox "$LINUX_SHELL/usr/bin/" ||
         { echo "BusyBox is missing (apt install busybox-static)." >&2; exit 2; }
 fi
 # And for `linux-wine`: a Windows program, built with Rust's own linker, and the Wine of this computer. It is LGPL
@@ -1625,7 +1710,12 @@ if grep -q '^linux-windows ' <<< "$selected"; then
         { echo "weston-simple-shm is missing (apt install weston)." >&2; exit 2; }
 fi
 
-echo "$selected" | awk '{print $5, $6}' | sort -u | while read -r v k; do make_iso "$v" "$k"; done
+# The install cases go on with an update (`update_check`), which boots ISOs of its own.
+{
+    awk '{print $5, $6}' <<< "$selected"
+    grep -qE '^install-(nvme|plain) ' <<< "$selected" && echo "update release"
+    grep -q '^install-ahci ' <<< "$selected" && printf '%s release\n' update_cancel update_refused
+} | sort -u | while read -r v k; do make_iso "$v" "$k"; done
 
 # The installed-disk cases also read the encrypted pool back from the host with
 # tfs-recovery (the 0.6 recovery tool): built once here, not per case.
@@ -1671,8 +1761,8 @@ run_case() {
     echo "$n|$verdict|$secs|retried: QEMU crashed, code $rc/$first_boot" > "$OUT/$name.result"
 }
 
-export -f run_case_once run_case tfs_recovery_check
-export TFS_RECOVERY LINUX_PROGRAMS LINUX_DISK LINUX_SHELL LINUX_WINE LINUX_WINDOWS OUT TIMEOUT OVMF KERNEL KERNEL_SELFTEST SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
+export -f run_case_once run_case tfs_recovery_check extra_boot installed_sum update_check
+export ISO_ROOT TFS_RECOVERY LINUX_PROGRAMS LINUX_DISK LINUX_SHELL LINUX_WINE LINUX_WINDOWS OUT TIMEOUT OVMF KERNEL KERNEL_SELFTEST SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
 # Keep the timer and 20-vCPU parking cases away from the parallel batch.
 # DOS-192: the parking case has aborted in QEMU's host RAM code under load.
 # Keep the vCPU count and accelerator, and propagate any repeat abort.

@@ -12,7 +12,8 @@
 //! service also `image-rhai` (the script runner for `rhai`, ADR-0040). Its
 //! arguments: `lang=<code> tfs-client=<bytes> fsread=<bytes> rhai=<bytes> version=<v>
 //! commit=<c> arch=<a> cpu=<model>`,
-//! and `install` on an install boot (the greeting then names `install`).
+//! and `install` or `update` on an installer boot (the greeting then names that
+//! command).
 //!
 //! File commands start `tfs-client` from that image with the command line as
 //! its arguments and a copy of `tfs`, exactly as the kernel shell does; the
@@ -20,7 +21,7 @@
 //! `cpu`, `irq`, `cap list`, `log`, `security`, `acpi`, `pools` and `hwinfo`
 //! read binary records from `sys_info` and make the text and `--json` here
 //! (`info.rs`). `run` and `pair` start boot programs with `process_spawn`;
-//! `driver`, `display`, `session`, `keymap` and `install` ask the kernel
+//! `driver`, `display`, `session`, `keymap`, `install` and `update` ask the kernel
 //! through `launcher` (`launch.rs`). `selftest`, `stress` and `crash` are
 //! tests of the kernel itself: they run only as boot-line test cases
 //! (`test=selftest`, `test=stress`, `test=crash:<type>`).
@@ -188,6 +189,12 @@ mod target {
             usage: Usage::Arg(Msg::ArgCode),
             help: Msg::HelpInstall,
             run: Shell::install,
+        },
+        Command {
+            names: &["update"],
+            usage: Usage::Arg(Msg::ArgCode),
+            help: Msg::HelpUpdate,
+            run: Shell::update,
         },
         Command {
             names: &["ver", "uname"],
@@ -546,6 +553,7 @@ mod target {
         exit: bool,
         /// Script mode (`script=json`, module comment).
         script: bool,
+        boot: Boot,
     }
 
     macro_rules! out {
@@ -568,6 +576,27 @@ mod target {
         // SAFETY: `TAKEN` lets this run once, so this is the only reference
         // to `HISTORY` there ever is.
         unsafe { (&raw mut HISTORY).as_mut() }
+    }
+
+    /// Which boot entry this is (the kernel's `install` or `update` argument).
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Boot {
+        Normal,
+        Install,
+        Update,
+    }
+
+    impl Boot {
+        fn from_args(args: &str) -> Self {
+            let has = |word| args.split_whitespace().any(|a| a == word);
+            if has("update") {
+                Boot::Update
+            } else if has("install") {
+                Boot::Install
+            } else {
+                Boot::Normal
+            }
+        }
     }
 
     fn run(startup: Startup<'_>) -> u32 {
@@ -596,8 +625,13 @@ mod target {
         if !shell.script {
             let (motd, help) = (shell.t(Msg::Motd), shell.t(Msg::TypeHelp));
             out!(shell, "{YELLOW}{motd}{NORMAL}\n{help}\n\n");
-            if args.split_whitespace().any(|a| a == "install") {
-                let hint = shell.t(Msg::InstallBoot);
+            let hint = match shell.boot {
+                Boot::Normal => None,
+                Boot::Install => Some(Msg::InstallBoot),
+                Boot::Update => Some(Msg::UpdateBoot),
+            };
+            if let Some(hint) = hint {
+                let hint = shell.t(hint);
                 out!(shell, "{BRIGHT}{hint}{NORMAL}\n");
             }
         }
@@ -679,6 +713,7 @@ mod target {
                 cpu: Text::new(arg(args, "cpu").unwrap_or("?")),
                 exit: false,
                 script: arg(args, "script") == Some("json"),
+                boot: Boot::from_args(args),
             })
         }
 

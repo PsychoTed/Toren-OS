@@ -91,6 +91,8 @@ enum InstallTyping {
     WrongCode,
     /// The code as shown, then a disk that is not encrypted (choice 2).
     Plain,
+    /// The code as shown, in the "Update Toren OS" boot: no questions.
+    Update,
 }
 static INSTALL_CASE: crate::sync::Mutex<(InstallTyping, u32)> = crate::sync::Mutex::new((InstallTyping::Code, 0));
 #[cfg(feature = "selftest")]
@@ -202,13 +204,15 @@ pub fn set(value: &str) {
         "user_shell" => CASE_USER_SHELL,
         "foreign_fs" => CASE_FOREIGN_FS,
         "foreign_fs_mbr" => CASE_FOREIGN_FS_MBR,
-        "install_virtio" | "install_ahci" | "install_cancel" | "install_refused" | "install_plain" => {
+        "install_virtio" | "install_ahci" | "install_cancel" | "install_refused" | "install_plain" | "update" | "update_cancel" | "update_refused" => {
             *INSTALL_CASE.lock() = match value {
                 "install_virtio" => (InstallTyping::Code, 0),
                 "install_plain" => (InstallTyping::Plain, 0),
                 // Case and spaces do not matter.
                 "install_ahci" => (InstallTyping::CodeLoose, 0),
-                "install_cancel" => (InstallTyping::WrongCode, 2),
+                "install_cancel" | "update_cancel" => (InstallTyping::WrongCode, 2),
+                "update" => (InstallTyping::Update, 0),
+                "update_refused" => (InstallTyping::Update, 1),
                 _ => (InstallTyping::Code, 2),
             };
             CASE_INSTALL
@@ -1516,17 +1520,22 @@ fn poweroff_case() -> bool {
 /// `test=install_*` (tests/run.sh): `install` lists the disk, then
 /// `install <text>` must give the expected exit code. `install_refused` runs
 /// in a normal boot, where the installer has no disk access at all.
+/// `test=update*` is the same in the "Update Toren OS" boot; `update_refused`
+/// has a disk that must not be updated.
 fn install_case() -> bool {
     let (typing, want) = *INSTALL_CASE.lock();
     // The installed disk's `toren/boot.conf` gets the current language and
     // layout (ADR-0028): tests/run.sh checks them on the ESP and at its boot.
-    crate::user_shell::set_lang("sv");
-    crate::arch::set_keymap(crate::arch::Keymap::Se);
+    // An update keeps the disk's own, so there this boot has others.
+    if !crate::fs::update_boot() {
+        crate::user_shell::set_lang("sv");
+        crate::arch::set_keymap(crate::arch::Keymap::Se);
+    }
     let code = crate::fs::install_code();
     let mut typed = alloc::string::String::new();
     for (i, &c) in code.iter().enumerate() {
         match typing {
-            InstallTyping::Code | InstallTyping::Plain => typed.push(char::from(c)),
+            InstallTyping::Code | InstallTyping::Plain | InstallTyping::Update => typed.push(char::from(c)),
             InstallTyping::CodeLoose => {
                 typed.push(' ');
                 typed.push(char::from(c.to_ascii_lowercase()));
@@ -1539,7 +1548,11 @@ fn install_case() -> bool {
         }
     }
     let typed = typed.as_str();
-    let list_want = if crate::fs::install_boot() { 0 } else { 2 };
+    let list_want = match (crate::fs::install_boot(), typing) {
+        (false, _) => 2,
+        (true, InstallTyping::Update) => want,
+        (true, _) => 0,
+    };
     let code = |r: Result<crate::process::ExitStatus, crate::fs::Error>| match r {
         Ok(crate::process::ExitStatus::Exited(c)) => Some(c),
         _ => None,
@@ -1561,7 +1574,7 @@ fn install_case() -> bool {
     t.unbind();
     let done = result.and_then(code);
     line(format_args!("install confirm -> {done:?}"));
-    let asked = want != 0 || answers.done();
+    let asked = want != 0 || typing == InstallTyping::Update || answers.done();
     line(format_args!("install questions {}", if asked { "pass" } else { "fail" }));
     let pass = listed == Some(list_want) && done == Some(want) && asked;
     line(format_args!("result {}", if pass { "pass" } else { "fail" }));

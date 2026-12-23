@@ -810,6 +810,7 @@ dependencies = [
 name = "installer"
 version = "0.1.0"
 dependencies = [
+ "foreign-fs",
  "libtoren",
  "linked_list_allocator",
  "tfs",

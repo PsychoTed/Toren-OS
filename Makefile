@@ -112,7 +112,7 @@ user:
 	RUSTFLAGS="$(USER_RUSTFLAGS)" cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET) --workspace --exclude $(INSTALLER) $(USER_CARGO_FLAGS) $(if $(USER_FEATURES),--features $(USER_FEATURES))
 	RUSTFLAGS="$(USER_RUSTFLAGS)" cargo build --locked --manifest-path apps/Cargo.toml --release --target $(USER_TARGET) --workspace $(if $(APP_FEATURES),--features $(APP_FEATURES))
 
-# The ESP of an installed disk: Limine, limine.conf without the install entry, the kernel and
+# The ESP of an installed disk: Limine, limine.conf without the install and update entries, the kernel and
 # the user programs (not the installer). 256 MiB FAT32, laid out on the build host.
 esp-image: kernel user driver-vm-guest $(LIMINE_DIR)
 	mkdir -p build
@@ -120,7 +120,7 @@ esp-image: kernel user driver-vm-guest $(LIMINE_DIR)
 	mformat -C -i $(ESP_IMAGE) -T 524288 -h 64 -s 32 -F -v TOREN-ESP ::
 	mmd -i $(ESP_IMAGE) ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine ::/boot/user ::/toren
 	mcopy -i $(ESP_IMAGE) $(LIMINE_DIR)/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
-	awk '/^\//{ skip = ($$0 ~ /^\/Install /) } !skip' "$(LIMINE_CONFIG)" | $(wallpaper_config) | $(apps_config) | $(boot_conf_config) > build/limine-disk.conf
+	awk '/^\//{ skip = ($$0 ~ /^\/(Install|Update) /) } !skip' "$(LIMINE_CONFIG)" | $(wallpaper_config) | $(apps_config) | $(boot_conf_config) > build/limine-disk.conf
 	python3 -I tools/boot_conf.py build/boot.conf
 	mcopy -i $(ESP_IMAGE) build/boot.conf ::/toren/boot.conf
 	mcopy -i $(ESP_IMAGE) build/limine-disk.conf ::/boot/limine/limine.conf

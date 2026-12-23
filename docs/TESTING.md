@@ -967,8 +967,8 @@ key at once. On the host it runs on a pseudoterminal, with the same keys.
 
 The QEMU case `linux-shell` is about several programs at once. BusyBox (from the package `busybox-static`, only run) runs
 `tests/linux_shell.sh` on Toren and on the host, and both must print the same: pipelines, shared open files, how programs end, background
-jobs and signals, and then `processes`, `pipes`, `locks`, `sockets`, `timers` and `passing`. The programs are copied from a FAT
-partition to Toren's files.
+jobs and signals, and then `processes`, `pipes`, `locks`, `sockets`, `timers` and `passing`. An ignored test in `user/tfs-server`
+writes the programs to the Toren partition first: typing the commands that copy them took more than half of the case.
 
 The QEMU case `linux-wine` runs a small Windows program (`linux/tests/programs/windows.rs`) through Wine, on Toren and on the
 host, and both must print the same. Wine is LGPL software from the package `wine64`, only run here. `tests/wine_files.py` collects

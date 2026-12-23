@@ -22,6 +22,11 @@
 //! the "Install Toren OS" entry, docs/INSTALLER.md): nothing is served until the client erases
 //! the partition table (`ERASE`); it then writes the mode A layout's two partitions (`OPEN` with
 //! the partition) and finally the new table (`TABLE`).
+//!
+//! Update mode (`update`, only in the "Update Toren OS" boot, ADR-0058 step 1): the client may
+//! open the EFI system partition for reading and writing and the Toren partition for reading,
+//! and only on a disk with exactly the layout the installer makes and an intact table
+//! (`gpt::installed_layout`). Nothing else is served, and the table is never written.
 
 use crate::disk_protocol::{SLOT_FAT, SLOT_FOREIGN, SLOT_MAIN};
 use crate::gpt::{self, Kind, Layout, Table};
@@ -33,6 +38,14 @@ use crate::protocol::{
 use crate::target::report;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE, u32_at, u64_at};
 use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, ReplyToken};
+
+/// What the partition server was started for (its argument).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Serve,
+    Install,
+    Update,
+}
 
 /// The disk as the partition server reaches it: the driver's raw disk service
 /// (`disk-protocol.rs`), in disk sectors, with data in the windows attached to the driver.
@@ -92,25 +105,26 @@ struct State {
     sectors_per_block: u64,
     open: bool,
     failed: bool,
-    /// Install mode: the layout the installer writes, set by a successful `ERASE`.
-    install: bool,
-    erased: Option<Layout>,
+    mode: Mode,
+    /// The two partitions the installer may open: in install mode set by a successful `ERASE`,
+    /// in update mode by `probe` when the disk has exactly these.
+    layout: Option<Layout>,
     foreign: Foreign,
     /// The partition the FAT/exFAT write endpoint serves.
     fat: Foreign,
 }
 
 /// Serve until the client is gone (`Ok`) or the endpoint fails. `name` prefixes console lines.
-/// `install`: install mode (see the module documentation). `foreign`: the read-only endpoint
+/// `mode`: see the module documentation. `foreign`: the read-only endpoint
 /// for the disk's other partitions, if the kernel gave one; `fat`: the FAT/exFAT write
-/// endpoint, likewise (neither in install mode).
+/// endpoint, likewise (both only in `Mode::Serve`).
 pub fn serve(
     disk: &mut impl Device,
     endpoint: Endpoint,
     foreign: Option<Endpoint>,
     fat: Option<Endpoint>,
     name: &str,
-    install: bool,
+    mode: Mode,
 ) -> Result<(), &'static str> {
     let sector = disk.sector_size();
     if sector == 0 || !BLOCK.is_multiple_of(sector) || sector > gpt::MAX_SECTOR as u64 {
@@ -125,8 +139,8 @@ pub fn serve(
         sectors_per_block: BLOCK / sector,
         open: false,
         failed: false,
-        install,
-        erased: None,
+        mode,
+        layout: None,
         foreign: Foreign::default(),
         fat: Foreign::default(),
     };
@@ -140,8 +154,11 @@ pub fn serve(
         ));
     }
     let others = [
-        foreign.filter(|_| !install).map(|e| (Source::Foreign, e)),
-        fat.filter(|_| !install).map(|e| (Source::Fat, e)),
+        foreign
+            .filter(|_| mode == Mode::Serve)
+            .map(|e| (Source::Foreign, e)),
+        fat.filter(|_| mode == Mode::Serve)
+            .map(|e| (Source::Fat, e)),
     ];
     serve_loop(disk, &mut state, buffers, endpoint, others, name)
 }
@@ -202,7 +219,20 @@ fn probe(
     name: &str,
 ) -> Result<(), &'static str> {
     let mut table = gpt::read_with(&mut Raw(disk), scratch)?;
-    if state.install {
+    if state.mode == Mode::Update {
+        state.table = table;
+        state.layout = gpt::installed_layout(&mut Raw(disk), &table, scratch)?;
+        report(format_args!(
+            "{name}: update mode: {}\n",
+            if state.layout.is_some() {
+                "the system partition is written only after the installer's confirmation"
+            } else {
+                "not a complete Toren installation, nothing on the disk is served"
+            }
+        ));
+        return Ok(());
+    }
+    if state.mode == Mode::Install {
         state.table = table;
         report(format_args!(
             "{name}: install mode: the disk is listed, and written only after the installer's \
@@ -555,17 +585,20 @@ fn open(
     out: &mut [u8],
 ) -> Result<usize, u32> {
     let window = window.ok_or(ERR_MALFORMED)?;
-    if state.install {
-        // One of the two new partitions, after `ERASE`. The installer opens them in turn: a
-        // new window replaces the old one.
-        let chosen = match (state.erased, u32_at(payload, 0), payload.len()) {
+    if state.mode != Mode::Serve {
+        // One of the two partitions of the installer's layout (install mode: after `ERASE`).
+        // The installer opens them in turn: a new window replaces the old one.
+        let update = state.mode == Mode::Update;
+        let chosen = match (state.layout, u32_at(payload, 0), payload.len()) {
             _ if state.failed => Err(ERR_IO),
+            (None, _, _) if update => Err(ERR_NO_VOLUME),
             (None, _, _) => Err(ERR_DENIED),
-            (Some(l), Some(PART_ESP), 4) => Ok(l.esp),
-            (Some(l), Some(PART_TOREN), 4) => Ok(l.toren),
+            (Some(l), Some(PART_ESP), 4) => Ok((l.esp, false)),
+            // An update only looks at the user's files.
+            (Some(l), Some(PART_TOREN), 4) => Ok((l.toren, update)),
             _ => Err(ERR_MALFORMED),
         };
-        let (first, last) = match chosen.and_then(|range| {
+        let ((first, last), read_only) = match chosen.and_then(|range| {
             if out.len() >= 16 {
                 Ok(range)
             } else {
@@ -582,7 +615,7 @@ fn open(
         state.open = false;
         state.first = first;
         state.blocks = (last + 1 - first) / state.sectors_per_block;
-        state.read_only = disk.is_read_only();
+        state.read_only = read_only || disk.is_read_only();
     } else if state.blocks == 0 {
         let _ = window.close();
         return Err(if state.failed { ERR_IO } else { ERR_NO_VOLUME });
@@ -853,7 +886,7 @@ fn foreign_partition(
     scratch: &mut [u8; MAX_MESSAGE],
     name: &str,
 ) -> Result<(u64, u64, PartKind), u32> {
-    if state.install {
+    if state.mode != Mode::Serve {
         return Err(ERR_DENIED);
     }
     if state.failed {
@@ -1161,7 +1194,7 @@ fn erase(
     let (Some(sectors), 8) = (u64_at(payload, 0), payload.len()) else {
         return Err(ERR_MALFORMED);
     };
-    if !state.install {
+    if state.mode != Mode::Install {
         return Err(ERR_DENIED);
     }
     if state.failed {
@@ -1185,7 +1218,7 @@ fn erase(
     let read = gpt::read_with(&mut Raw(disk), scratch);
     device(state, read.map(|_| ()), name)?;
     state.table = read.unwrap_or(Table::none());
-    state.erased = Some(layout);
+    state.layout = Some(layout);
     Ok(0)
 }
 
@@ -1203,7 +1236,7 @@ fn table(
     if !payload.is_empty() {
         return Err(ERR_MALFORMED);
     }
-    let Some(layout) = state.erased.filter(|_| state.install) else {
+    let Some(layout) = state.layout.filter(|_| state.mode == Mode::Install) else {
         return Err(ERR_DENIED);
     };
     if state.failed {
