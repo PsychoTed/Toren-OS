@@ -75,9 +75,9 @@ mod target {
     use crate::{link_device, net_device, net_link, usb_link};
     use core::fmt::{self, Write};
     use core::sync::atomic::Ordering;
-    use libtoren::dma::fence;
     use endpoint0::Endpoint0;
     use endpoint0::{forward, hub, net};
+    use libtoren::dma::fence;
     use libtoren::startup::Startup;
     use libtoren::{Deadline, Handle, Notification, clock_get, debug_write, hwlog, yield_now};
 
