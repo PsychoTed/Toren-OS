@@ -17,7 +17,8 @@ use super::{
 use crate::bot::{self, Status};
 use crate::descriptor::BulkOnly;
 use crate::layout::Cursor;
-use core::sync::atomic::{Ordering, fence};
+use core::sync::atomic::Ordering;
+use libtoren::dma::fence;
 
 /// TRBs per bulk ring, the last one the Link TRB.
 const RING_ENTRIES: u64 = 16;

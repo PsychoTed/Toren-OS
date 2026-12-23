@@ -105,6 +105,24 @@ pub fn monotonic_ns() -> u64 {
     apic::monotonic_ns()
 }
 
+/// The boot loader's tables never have the picture as cached memory here.
+#[inline(always)]
+pub fn show_pixels(_from: *const u8, _len: usize) {}
+
+/// Devices see the CPU's addresses and caches.
+#[inline]
+pub(super) fn dma_offset(_device: super::pci_dma::Address) -> u64 {
+    0
+}
+
+#[inline]
+pub fn dma_cache() -> crate::mm::CacheMode {
+    crate::mm::CacheMode::WriteBack
+}
+
+#[inline]
+pub(super) fn dma_ready(_phys: u64, _len: u64) {}
+
 /// Sov tills nästa avbrott (tangent, timer). `sti; hlt` i följd är atomiskt:
 /// ett avbrott kan inte smita in mellan kontrollen och sömnen.
 pub fn wait_for_interrupt() {
@@ -249,8 +267,8 @@ pub(super) fn pci_host() -> super::pci::Mcfg {
 }
 
 /// Why `pci_host` is empty.
-pub(super) fn no_pci_host() -> &'static str {
-    if crate::acpi::info().has_table(b"MCFG") { "MCFG table not usable" } else { "no MCFG table" }
+pub(super) fn no_pci_host() -> Result<(), &'static str> {
+    Err(if crate::acpi::info().has_table(b"MCFG") { "MCFG table not usable" } else { "no MCFG table" })
 }
 
 /// Does the range hold registers of an interrupt controller or the timer?

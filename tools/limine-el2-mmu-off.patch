@@ -1,0 +1,60 @@
+diff -ru orig/common/lib/spinup.asm_aarch64 clean/common/lib/spinup.asm_aarch64
+--- orig/common/lib/spinup.asm_aarch64	2026-12-23 10:38:35.831473940 +0000
++++ clean/common/lib/spinup.asm_aarch64	2026-12-23 10:58:59.164564697 +0000
+@@ -66,11 +66,45 @@
+     msr spsel, #0
+     mov sp, x1
+ 
+-    // Enable E2H if not already set
+-    mrs x8, hcr_el2
+-    orr x8, x8, #(1 << 34)
++    // Changing HCR_EL2.E2H changes what TCR_EL2 and the page tables mean, so it must not
++    // happen while the MMU translates with the firmware's. Turn the MMU off first. From
++    // there on instructions come from memory: write this code out of the caches.
++    adr x8, enter_in_el2
++    adr x9, 5f
++    mrs x10, ctr_el0
++    ubfx x10, x10, #16, #4
++    mov x11, #4
++    lsl x10, x11, x10
++    sub x11, x10, #1
++    bic x8, x8, x11
++0:
++    dc cvac, x8
++    add x8, x8, x10
++    cmp x8, x9
++    b.lo 0b
++    dsb sy
++    isb
++
++    mrs x8, sctlr_el2
++    bic x8, x8, #(1 << 0)
++    bic x8, x8, #(1 << 2)
++    msr sctlr_el2, x8
++    isb
++    ic iallu
++    dsb nsh
++    isb
++
++    // HCR: E2H + TGE + RW + SWIO
++    mov x8, #(1 << 34)
++    orr x8, x8, #(1 << 31)
++    orr x8, x8, #(1 << 27)
++    orr x8, x8, #(1 << 1)
+     msr hcr_el2, x8
+     isb
++    tlbi alle2
++    tlbi vmalle1
++    dsb nsh
++    isb
+ 
+     // Switch page tables using VHE-redirected register names.
+     // Under VHE, *_el1 writes go to the EL2 register bank.
+@@ -90,6 +124,7 @@
+     msr tcr_el1, x4
+     msr ttbr0_el1, x5
+     msr ttbr1_el1, x6
++    isb
+     msr sctlr_el1, x2
+     isb
+     dsb sy

@@ -342,16 +342,13 @@ impl Table {
 
     /// Whether a partition on this table may be written: both headers and the protective MBR
     /// are valid and agree. Anything less is served read-only.
+    ///
+    /// A table made for a smaller disk ([`BACKUP_MOVED`] alone, e.g. the hardware test image on
+    /// a bigger USB stick, or the Raspberry Pi's on a bigger memory card) is fine too. Such
+    /// writes stay inside the partition, which lies inside the primary's usable range, so the
+    /// table itself is never touched; Linux and Windows treat this case the same (a warning,
+    /// the partitions usable).
     pub fn writable(&self) -> bool {
-        self.kind == Kind::Gpt && self.status == 0
-    }
-
-    /// Whether a FAT or exFAT partition on this table may be written: as [`Table::writable`],
-    /// but a table made for a smaller disk ([`BACKUP_MOVED`] alone, e.g. the hardware test
-    /// image written to a bigger USB stick) is fine too. Such writes stay inside the partition,
-    /// which lies inside the primary's usable range, so the table itself is never touched;
-    /// Linux and Windows treat this case the same (a warning, the partitions usable).
-    pub fn fat_writable(&self) -> bool {
         self.kind == Kind::Gpt && self.status & !BACKUP_MOVED == 0
     }
 }
@@ -1443,17 +1440,16 @@ mod tests {
     }
 
     #[test]
-    fn a_table_made_for_a_smaller_disk_allows_fat_writes_only() {
+    fn a_table_made_for_a_smaller_disk_allows_writes() {
         // The hardware test image copied whole to a bigger USB stick: the backup header sits
-        // at the image's end, not the stick's. Read-only for Toren's partition, but FAT
-        // partitions may be written (they stay inside the primary's usable range).
+        // at the image's end, not the stick's. Its partitions may be written: they stay
+        // inside the primary's usable range.
         for size in [512, 4096] {
             let mut img = fresh(size, 64 * MIB);
             img.data.resize((128 * MIB) as usize, 0);
             let t = read(&mut img).unwrap();
             assert_eq!(t.status, BACKUP_MOVED, "sector {size}");
-            assert!(!t.writable());
-            assert!(t.fat_writable());
+            assert!(t.writable());
             assert_eq!(t.used, 1);
         }
         // A grown table whose usable range reaches the old backup array stays read-only.
@@ -1467,7 +1463,43 @@ mod tests {
         img.data.resize((128 * MIB) as usize, 0);
         let t = read(&mut img).unwrap();
         assert_ne!(t.status & NONSTANDARD, 0);
-        assert!(!t.fat_writable());
+        assert!(!t.writable());
+    }
+
+    #[test]
+    fn a_damaged_table_on_a_larger_disk_is_read_only() {
+        let old = 64 * MIB as usize;
+        // Where the damage is: the protective MBR's signature, the primary header, its
+        // entries, the header at the old end, and that header's entries.
+        for at in [
+            510,
+            512 + 56,
+            2 * 512 + 5,
+            old - 512 + 56,
+            old - 33 * 512 + 5,
+        ] {
+            let mut img = fresh(512, 64 * MIB);
+            img.data[at] ^= 1;
+            img.data.resize((128 * MIB) as usize, 0);
+            assert!(!read(&mut img).unwrap().writable(), "damage at {at}");
+        }
+    }
+
+    #[test]
+    fn another_systems_disk_on_a_larger_one_offers_nothing_to_write() {
+        const LINUX: Guid = [
+            0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47, 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47,
+            0x7D, 0xE4,
+        ];
+        let mut img = fresh(512, 64 * MIB);
+        let t = read(&mut img).unwrap();
+        let (slot, first, last) = t.toren.unwrap();
+        // The same table with Linux's type on its only partition.
+        add(&mut img, slot as usize, LINUX, first, last);
+        img.data.resize((128 * MIB) as usize, 0);
+        let t = read(&mut img).unwrap();
+        assert_eq!((t.status, t.used, t.toren), (BACKUP_MOVED, 1, None));
+        assert!(!fat_type(Some(&LINUX), 0));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![no_std]
 
+pub mod dma;
 pub mod hwlog;
 mod ipc;
 pub mod startup;

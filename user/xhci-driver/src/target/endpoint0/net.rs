@@ -16,7 +16,8 @@ use super::{
 use crate::descriptor::{CONFIG_HEADER_SIZE, InterruptIn, MAX_CONFIG_SIZE, configuration_length};
 use crate::ecm;
 use crate::layout::Cursor;
-use core::sync::atomic::{Ordering, fence};
+use core::sync::atomic::Ordering;
+use libtoren::dma::fence;
 use libtoren::{Handle, Notification};
 
 /// TRBs per ring, the last one the Link TRB.

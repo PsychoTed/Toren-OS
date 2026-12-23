@@ -522,6 +522,16 @@ impl Console {
                     self.put_pixel(x, y, rgb);
                 }
             }
+            self.show(0, MARGIN);
+        }
+    }
+
+    /// Make rows that were just drawn reach the screen, where the picture may still be in the
+    /// CPU's cache (`arch::show_pixels`).
+    fn show(&self, y: usize, rows: usize) {
+        if let Some(s) = &self.screen {
+            let rows = rows.min(s.height.saturating_sub(y));
+            arch::show_pixels(s.addr.wrapping_add(y * s.pitch), rows * s.pitch);
         }
     }
 
@@ -577,6 +587,7 @@ impl Console {
                 self.put_pixel(x, y, rgb);
             }
         }
+        self.show(0, s.height);
     }
 
     fn draw_cell(&self, col: usize, row: usize) {
@@ -606,6 +617,7 @@ impl Console {
                 self.put_pixel(x0 + x, y0 + y, blend(BACKGROUND, fg, i));
             }
         }
+        self.show(y0, self.cell_h);
     }
 
     fn draw_cursor(&self, visible: bool) {
@@ -620,6 +632,7 @@ impl Console {
                     self.put_pixel(x0 + x, y0 + y, Color::Bright.rgb());
                 }
             }
+            self.show(y0, 2);
         } else {
             self.draw_cell(self.cx, self.cy);
         }

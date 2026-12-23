@@ -12,6 +12,7 @@ members = [
     "virtio-blk-driver",
     "ahci-driver",
     "nvme-driver",
+    "sdhci-driver",
     "part-server",
     "net-service",
     "vm-host",

@@ -293,6 +293,15 @@ first block carries the test marker.
 cargo test --locked --manifest-path user/Cargo.toml -p nvme-driver
 ```
 
+## SD card driver
+
+`sdhci-driver` drives a memory card in a standard SD host controller (docs/STORAGE_DRIVERS.md "SD cards"). The QEMU
+test case `sdhci-driver` runs its self-test modes, which write only to a card whose first sector carries the test marker.
+
+```sh
+cargo test --locked --manifest-path user/Cargo.toml -p sdhci-driver
+```
+
 ## Desktop settings service
 
 The kernel starts `settings-server` for the desktop and grants it the

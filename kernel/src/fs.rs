@@ -16,6 +16,7 @@
 //! the settings directories; ordinary clients' calls never do (ADR-0028).
 //! Only `settings-server` gets a sender on it (`crate::settings`).
 
+use crate::arch::pci::DiskBus;
 use crate::cap::{Endpoint, Object, Table, flags, rights};
 use crate::mm::tryarc::TryArc;
 use crate::process::{ExitStatus, Process};
@@ -79,12 +80,14 @@ const AHCI_DRIVER: &str = "ahci-driver";
 /// The boot module that drives an NVMe controller's first namespace, read-only
 /// (docs/STORAGE_DRIVERS.md "NVMe driver plan").
 const NVME_DRIVER: &str = "nvme-driver";
-/// `ahci-driver` and `nvme-driver` exit with this code when their controller
-/// has no disk (no ATA disk, no active namespace).
+/// The boot module that drives a memory card in an SD host controller.
+const SD_DRIVER: &str = "sdhci-driver";
+/// These three exit with this code when their controller has no disk (no ATA
+/// disk, no active namespace, no card).
 const AHCI_NO_DISK: u32 = 4;
 /// ... and with this one after `list` (the hardware test) named every disk they found.
 const DISKS_LISTED: u32 = 5;
-/// How long an AHCI or NVMe driver may take to bring up its ports or
+/// How long one of these drivers may take to bring up its ports or
 /// controller (link detection, disk spin-up, `CAP.TO`) before it serves.
 const AHCI_READY_MS: u64 = 15_000;
 /// How long a file command may take.
@@ -408,8 +411,8 @@ fn start_disk() -> Option<(TryArc<Endpoint>, Table)> {
         list_disks();
     }
     let Some(address) = crate::arch::pci::first_virtio_block() else {
-        // SATA first, then NVMe; both in the install boot too.
-        return start_controllers(false).or_else(|| start_controllers(true));
+        // SATA first, then NVMe, then a memory card; in the install boot too.
+        return DISK_BUSES.into_iter().find_map(start_controllers);
     };
     let Ok(driver) = module(DISK_DRIVER) else {
         crate::println!("Disk: {DISK_DRIVER} module missing, files stay in RAM");
@@ -434,14 +437,14 @@ fn start_disk() -> Option<(TryArc<Endpoint>, Table)> {
 }
 
 /// The hardware test boot: a normal boot serves only the first disk found, so
-/// before that every AHCI and NVMe controller's driver runs once with `list`. It
+/// before that the driver of every controller in `DISK_BUSES` runs once with `list`. It
 /// prints each disk's model and size (serial hidden), touches no sector and
 /// ends, so the log names all of the machine's disks (DOS-217).
 fn list_disks() {
     use crate::arch::pci::{DriverNote, note_driver};
-    for nvme in [false, true] {
-        let (controllers, count) = crate::arch::pci::disk_controllers::<4>(nvme);
-        let (name, kind) = if nvme { (NVME_DRIVER, "NVMe") } else { (AHCI_DRIVER, "AHCI") };
+    for bus in DISK_BUSES {
+        let (controllers, count) = crate::arch::pci::disk_controllers::<4>(bus);
+        let (name, kind, _) = disk_driver(bus);
         if count == 0 {
             continue;
         }
@@ -478,16 +481,27 @@ fn list_disks() {
     }
 }
 
-/// Start `ahci-driver` (`nvme` false) or `nvme-driver` on each such
-/// controller in turn until one finds a disk and serves it. Neither formats;
+/// Where to look for a disk, in this order.
+const DISK_BUSES: [DiskBus; 3] = [DiskBus::Ahci, DiskBus::Nvme, DiskBus::Sd];
+
+/// The driver's boot module, the controller's name, and what it lacks without a disk.
+fn disk_driver(bus: DiskBus) -> (&'static str, &'static str, &'static str) {
+    match bus {
+        DiskBus::Ahci => (AHCI_DRIVER, "AHCI", "no ATA disk"),
+        DiskBus::Nvme => (NVME_DRIVER, "NVMe", "no active namespace"),
+        DiskBus::Sd => (SD_DRIVER, "SD", "no card"),
+    }
+}
+
+/// Start the driver for `bus` on each such controller in turn until one
+/// finds a disk and serves it. None of them formats;
 /// `tfs-server` never formats a disk behind them (no `FLAG_AUTO_FORMAT`).
-fn start_controllers(nvme: bool) -> Option<(TryArc<Endpoint>, Table)> {
-    let (controllers, count) = crate::arch::pci::disk_controllers::<4>(nvme);
+fn start_controllers(bus: DiskBus) -> Option<(TryArc<Endpoint>, Table)> {
+    let (controllers, count) = crate::arch::pci::disk_controllers::<4>(bus);
     if count == 0 {
         return None;
     }
-    let (name, kind, empty) =
-        if nvme { (NVME_DRIVER, "NVMe", "no active namespace") } else { (AHCI_DRIVER, "AHCI", "no ATA disk") };
+    let (name, kind, empty) = disk_driver(bus);
     let Ok(driver) = module(name) else {
         crate::println!("Disk: {name} module missing, files stay in RAM");
         return None;
