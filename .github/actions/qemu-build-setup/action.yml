@@ -16,11 +16,12 @@ runs:
     - name: Tools
       uses: ./.github/actions/apt-packages
       with:
-        packages: qemu-system-x86 ovmf xorriso gdisk mtools dosfstools exfatprogs busybox-static
+        packages: qemu-system-x86 ovmf xorriso gdisk mtools dosfstools exfatprogs busybox-static wine64
     - name: Rust (per rust-toolchain.toml)
       shell: bash
-      # The musl target is for the Linux test programs of the cases `linux-programs` and `linux-shell`.
-      run: rustup show && rustup target add x86_64-unknown-linux-musl
+      # The musl target is for the Linux test programs of the cases `linux-programs` and `linux-shell`, the Windows
+      # target for `linux-wine`.
+      run: rustup show && rustup target add x86_64-unknown-linux-musl x86_64-pc-windows-msvc
     # The cache saves pull requests from compiling the third-party crates again. Toren's own
     # crates are always rebuilt: the checkout's files are newer than anything in the cache.
     # Main never reads it (its builds stay from scratch) and alone writes it (test.yml), and

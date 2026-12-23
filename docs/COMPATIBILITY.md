@@ -71,7 +71,7 @@ Toren when the kernel has what it needs.
 | 6 | Threads | done | [up to 16](#on-toren) |
 | 7 | Sockets inside the machine, `select`, `epoll`, `eventfd`; Python's `asyncio` | done, except datagrams | runs |
 | 8 | Network | | after 0.9 (ADR-0032) |
-| 9 | A small Windows program in text mode, through Wine | [done](#windows-wine) | ran once in QEMU, [not in a test yet](#windows-wine) |
+| 9 | A small Windows program in text mode, through Wine | [done](#windows-wine) | [in QEMU](#windows-wine) |
 | 10 | Graphical programs (the Wayland protocol against our window system) | | far off |
 
 Not web browsers, Steam or graphics first.
@@ -379,8 +379,8 @@ The first goal is one small Windows program in text mode. In the library's tests
 file and threads, and makes code while it runs (`linux/tests/programs/windows.rs`). That is on an ordinary
 Linux machine, with the smallest `C:` drive that Wine accepts and without its background programs.
 
-The same program has also run on Toren in QEMU, with the same `C:` drive, both with its output through a pipe and directly in
-the terminal. That is not an automatic test yet. For the terminal Wine needs its `conhost.exe`, on Linux too, and that needs seven more
+The same program runs on Toren in QEMU, with the same `C:` drive, directly in the terminal (the case `linux-wine`,
+[TESTING.md](TESTING.md)). It has not run on a real computer yet. For the terminal Wine needs its `conhost.exe`, on Linux too, and that needs seven more
 DLLs.
 
 Measured on Linux with Wine 9.0 from Ubuntu 24.04 and a program
