@@ -4,8 +4,7 @@
 
 use crate::calls::Reply;
 use crate::elf::PHDR_SIZE;
-use crate::file_calls::Attributes;
-use crate::file_calls::HERE;
+use crate::file_calls::{Attributes, HERE, fill};
 use crate::files::Descriptors;
 use crate::fork::{Exec, Fork, Parent};
 use crate::layout::{bytes, words};
@@ -16,8 +15,8 @@ use crate::signals::Signals;
 use crate::stack;
 use crate::threads::Thread;
 use crate::{
-    AddressSpace, Clock, ElfError, Errno, Files, Host, HostError, Image, Processes, Protection,
-    Range, Status,
+    AddressSpace, Clock, ElfError, Errno, Files, Host, HostError, Image, Node, Processes,
+    Protection, Range, Status,
 };
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -183,36 +182,58 @@ pub struct Process {
     pub(crate) unsupported: BTreeSet<u32>,
 }
 
-/// A program file that was read and checked.
+/// A program file that was checked.
 #[derive(Clone, Debug)]
 pub(crate) struct Loadable {
-    pub file: Vec<u8>,
+    pub file: Node,
     pub image: Image,
 }
 
+/// What a program finds on its stack.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Texts<'a> {
+    pub name: &'a [u8],
+    pub args: &'a [&'a [u8]],
+    pub env: &'a [&'a [u8]],
+}
+
+/// Where the bytes of a program file are.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Contents<'a> {
+    Memory(&'a [u8]),
+    /// They go straight to where the program needs them. Large programs do not fit in the host's own memory.
+    File(Node),
+}
+
 /// Map the segments of `image` at `base` and fill them.
-fn place(
+fn place<'a>(
     host: &mut impl Host,
     memory: &mut AddressSpace,
     image: &Image,
-    file: &[u8],
+    file: Contents<'a>,
     base: u64,
 ) -> Result<(), LoadError> {
     let at = |addr: u64| base.checked_add(addr).ok_or(LoadError::NoSpace);
     for s in &image.segments {
         let (start, len) = (at(s.start)?, s.end.saturating_sub(s.start));
         // The range was checked when the file was parsed.
-        let data = file.get(s.file.clone()).unwrap_or_default();
-        if s.prot == Protection::ReadExecute {
+        let part = |file: &'a [u8]| file.get(s.file.clone()).unwrap_or_default();
+        if let (Protection::ReadExecute, Contents::Memory(file)) = (s.prot, file) {
             memory
-                .map_code(host, start, len, at(s.data_at)?, data)
+                .map_code(host, start, len, at(s.data_at)?, part(file))
                 .map_err(map_error)?;
             continue;
         }
         memory
             .map(host, Place::Free(start), len, Protection::ReadWrite)
             .map_err(map_error)?;
-        host.write_memory(at(s.data_at)?, data)?;
+        match file {
+            Contents::Memory(file) => host.write_memory(at(s.data_at)?, part(file))?,
+            Contents::File(node) => {
+                let len = s.file.len() as u64;
+                fill(host, node, s.file.start as u64, at(s.data_at)?, len)?;
+            }
+        }
         memory
             .protect(host, start, len, s.prot)
             .map_err(map_error)?;
@@ -228,13 +249,14 @@ impl Process {
         config: &Config,
         image: &Image,
         loader: Option<&Loadable>,
-        program: Program,
+        file: Contents<'_>,
+        texts: Texts<'_>,
     ) -> Result<(AddressSpace, Start), LoadError> {
         let base = if image.relocatable { config.base } else { 0 };
         let at = |addr: u64| base.checked_add(addr).ok_or(LoadError::NoSpace);
         let mut memory = AddressSpace::new(config.space.clone(), &config.reserved);
 
-        place(host, &mut memory, image, program.file, base)?;
+        place(host, &mut memory, image, file, base)?;
 
         let mut random = [0; 24];
         host.random(&mut random)?;
@@ -264,7 +286,7 @@ impl Process {
                 } else {
                     0
                 };
-                place(host, &mut memory, image, file, base)?;
+                place(host, &mut memory, image, Contents::File(*file), base)?;
                 let first = base.checked_add(image.entry).ok_or(LoadError::NoSpace)?;
                 (first, base)
             }
@@ -297,9 +319,9 @@ impl Process {
         let initial = stack::build(
             bottom.saturating_add(stack_size),
             stack_size / ARGUMENT_SHARE,
-            program.name,
-            program.args,
-            program.env,
+            texts.name,
+            texts.args,
+            texts.env,
             bytes([canary_low, canary_high]),
             vector,
         )
@@ -325,8 +347,14 @@ impl Process {
         let root = Location::root(host.files().root());
         let loader = crate::fork::loader(host, &root, &image, config.user)
             .map_err(|_| LoadError::Interpreter)?;
+        let file = Contents::Memory(program.file);
+        let texts = Texts {
+            name: program.name,
+            args: program.args,
+            env: program.env,
+        };
         let (memory, start) =
-            Process::load_memory(host, &config, &image, loader.as_ref(), program)?;
+            Process::load_memory(host, &config, &image, loader.as_ref(), file, texts)?;
 
         let folder = resolve(host, &root, program.folder, true, config.user)
             .and_then(Found::into_folder)
