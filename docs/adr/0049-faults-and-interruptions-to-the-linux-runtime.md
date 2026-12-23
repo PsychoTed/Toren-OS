@@ -42,6 +42,11 @@ could have changed, and loads them.
    exists. The processor's own answer would show a program where the kernel has memory.
 8. **An interruption comes with the next interrupt.** The kernel sends one to the CPU that runs the thread. If that is not
    possible, or for a time in the future, it comes with the timer, at most 10 ms late.
+9. **The runtime has a GS base of its own** (`thread_set_base` with 2, ABI 0.60), since it finds a thread's data with GS, and Windows programs
+   want GS for theirs. The kernel sets it on the two ways in, a system call and an event. It is an address in the user half, checked when it is
+   registered; the kernel's own base is never involved, and FSGSBASE stays off (DOS-029). On the way back the runtime sets the
+   program's with an ordinary system call. Each thread then has two instructions of its own that load the last register and jump. A
+   program that leaves GS at 0 costs one comparison each way.
 
 ## The contract of ADR-0017
 
@@ -57,7 +62,7 @@ could have changed, and loads them.
 ## Alternatives considered
 
 - **A call that returns from the handler** (`sigreturn`), as ADR-0017 assumed. It is needed when the kernel saves something
-  that user mode cannot load itself. Here there is nothing like that: with the personality's GS base the runtime can load all registers and jump without using any.
+  that user mode cannot load itself. Here there is nothing like that: the runtime can load all registers and jump without using any (point 9).
 - **The frame on the program's stack**, as Linux does. The runtime does that anyway, when the program has a handler, because it
   has to follow Linux's rules for `sigaltstack` and the red zone. The kernel would only do it twice.
 - **An exception port**: another process gets the fault as a message. Two thread switches for each fault, and the

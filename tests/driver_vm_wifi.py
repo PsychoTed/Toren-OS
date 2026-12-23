@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """The shell's `wifi` joins an imitated Wi-Fi network through Linux in the driver VM (docs/DRIVER_VM.md).
 
-    driver_vm_wifi.py <QEMU monitor socket> <serial log>
+    driver_vm_wifi.py <QEMU monitor socket> <serial log> [disk image]
+
+With the disk (encrypted, password `test`) Toren must remember the network across a restart, and tell nobody the
+password (ADR-0048).
 
 The guest has the access point `toren-test` itself (tools/driver-vm/try-ap), with nothing behind it. The monitor gets
 the keys. Exit status 0 if all is well; QEMU is stopped at the end in either case.
@@ -12,11 +15,12 @@ import sys
 import time
 from pathlib import Path
 
-KEYS = {" ": "spc", "-": "minus"}
+KEYS = {" ": "spc", "-": "minus", "/": "slash"}
 
 
 def main():
     monitor, log = sys.argv[1], Path(sys.argv[2])
+    disk = Path(sys.argv[3]) if sys.argv[3:] else None
 
     def text():
         data = log.read_bytes() if log.exists() else b""
@@ -30,7 +34,7 @@ def main():
             time.sleep(0.05)
         raise TimeoutError(f"no {what} after {seconds} s; the output so far:\n{text()[start:].decode(errors='replace')}")
 
-    wait_for(rb"toren:/> ", 0, 120)
+    wait_for(rb"\nPassword: $" if disk else rb"toren:/> ", 0, 120)
     with socket.socket(socket.AF_UNIX) as connection:
         connection.settimeout(3)
         connection.connect(monitor)
@@ -59,7 +63,56 @@ def main():
                 time.sleep(2)
             raise TimeoutError(f"no {what} in the hardware log:\n{text()[start:].decode(errors='replace')}")
 
+        def shell(line, answer, seconds=10):
+            start = len(text())
+            send(line)
+            wait_for(rb"\n" + answer + rb"\n(?s:.*)toren:/> $", start, seconds)
+
+        def unlock():
+            start = len(text())
+            send("test")
+            wait_for(rb"\nUnlocked\.\n(?s:.*)toren:/> $", start, 60)
+
+        def remembers():
+            unlock()
+            shell("wifi --list", b"Toren remembers no networks")
+            shell("wifi --forget toren-test", b"Toren does not remember a network of that name")
+            join("toren-test", "wrong horse", b"Wrong password")
+            for key, answer in (("n", rb"n\n"), ("y", rb"y\nRemembered[^\n]*\n")):
+                join("toren-test", "correct horse", b"Connected")
+                wait_for(rb"\nRemember this network\? \[y/N\] $", 0, 10)
+                start = len(text())
+                connection.sendall(f"sendkey {key} 40\n".encode())
+                wait_for(rb"^" + answer + rb"(?s:.*)toren:/> $", start, 10)
+            shell("wifi --list", b"toren-test")
+            shell("cat /system/secrets/wifi", rb"[^\n]*permission denied[^\n]*")
+            start = len(text())
+            send("ls /system")
+            wait_for(rb"\ntoren:/> $", start, 10)
+            if b"secrets" in text()[start:]:
+                raise AssertionError("the directory for secrets is listed")
+
+            start = len(text())
+            connection.sendall(b"system_reset\n")
+            wait_for(rb"\nPassword: $", start, 120)
+            start = len(text())
+            unlock()
+            # Nobody asks for it.
+            wait_for(rb"net-service: asking for an address", start, 90)
+            shell("wifi", b"Connected")
+            shell("wifi toren-test", b"Connected", 60)
+            if b"Password (" in text()[start:]:
+                raise AssertionError("asked for the password of a remembered network")
+            shell("wifi --forget toren-test", b"Forgotten")
+            shell("wifi --list", b"Toren remembers no networks")
+            if b"horse" in log.read_bytes() or b"horse" in disk.read_bytes():
+                raise AssertionError("a password is in the log or can be read on the disk")
+            print("remembered across a restart, and forgotten; no password in the log or in the clear on the disk")
+
         try:
+            if disk:
+                remembers()
+                return 0
             # Nothing for the guest to do yet, so it does not run.
             start = len(text())
             send("wifi")
@@ -77,6 +130,7 @@ def main():
             join("toren-test", "wrong horse", b"Wrong password")
             start = len(text())
             join("toren-test", "correct horse", b"Connected")
+            wait_for(rb"\nNot remembered: [^\n]* encrypted disk\n", start, 10)
             in_log(rb"linux: driver-vm: wifi power saving off")
             # The card is Toren's now. Nobody gives out addresses in that network.
             wait_for(rb"net-service: asking for an address", start, 30)
