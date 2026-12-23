@@ -23,7 +23,7 @@ use linux_image::PAGE;
 use toren_linux::{Bases, Exception, HostError, Outcome, Registers, Status};
 
 /// What a process can have (docs/ABI.md, `thread_create`).
-const THREADS: usize = 16;
+pub const THREADS: usize = 16;
 /// A thread that has left its place still counts for the kernel for a moment. So long a new one tries
 /// again, in nanoseconds.
 const PATIENCE: u64 = 100_000_000;
@@ -57,8 +57,9 @@ pub enum Event {
 }
 
 /// Room for one thread. Its stack stays mapped for the next one.
-struct Place {
-    area: UnsafeCell<Area>,
+#[repr(C)]
+pub struct Place {
+    pub area: UnsafeCell<Area>,
     state: AtomicU32,
     /// The thread runs the program, or is about to.
     in_program: AtomicBool,
@@ -67,7 +68,7 @@ struct Place {
 // SAFETY: a free place belongs to whoever holds the lock, one that is taken to its thread.
 unsafe impl Sync for Place {}
 
-static PLACES: [Place; THREADS] = [const {
+pub static PLACES: [Place; THREADS] = [const {
     Place {
         area: UnsafeCell::new(Area::EMPTY),
         state: AtomicU32::new(FREE),
@@ -84,8 +85,6 @@ struct Known {
     number: u64,
     /// When the kernel will interrupt it.
     asked: u64,
-    /// The program's own base address, for its thread data.
-    fs: u64,
     /// Raised to wake it. Made for the first thread in this place.
     wake: Option<Notification>,
     /// The place has a stack.
@@ -98,7 +97,6 @@ const NOBODY: Known = Known {
     key: 0,
     number: 0,
     asked: NEVER,
-    fs: 0,
     wake: None,
     has_stack: false,
     sleeps: false,
@@ -144,13 +142,12 @@ impl Threads {
             .store(new_notification()?.0.raw(), Ordering::Relaxed);
         self.listener = None;
         for (i, known) in self.known.iter_mut().enumerate() {
-            let Known { fs, has_stack, .. } = *known;
+            let Known { has_stack, .. } = *known;
             *known = Known {
                 has_stack,
                 ..NOBODY
             };
             if i == self.current {
-                known.fs = fs;
                 known.wake = Some(new_notification()?);
             } else {
                 PLACES[i].state.store(FREE, Ordering::Relaxed);
@@ -172,9 +169,10 @@ impl Threads {
         }
     }
 
-    /// The current thread's base address was changed.
-    pub fn set_fs(&mut self, fs: u64) {
-        self.known[self.current].fs = fs;
+    /// The current thread's base addresses were changed.
+    pub fn set_bases(&self, bases: Bases) {
+        // SAFETY: the area is this thread's, and nothing has a reference to this part of it.
+        unsafe { (*PLACES[self.current].area.get()).bases = bases };
     }
 
     /// Start a thread that is like the calling one but for these values, and has the number `key` for the
@@ -243,7 +241,6 @@ impl Threads {
             key,
             number,
             asked: NEVER,
-            fs: bases.fs,
             sleeps: false,
             ..*known
         };
@@ -306,6 +303,7 @@ unsafe fn prepare(area: *mut Area, place: usize, registers: Registers, bases: Ba
         (*area).stack = stack(place) + STACK_SIZE;
         (*area).itself = area as u64;
         (*area).place = place;
+        (*area).last_jump = enter::last_jump(place);
         (*area).bases = bases;
     }
 }
@@ -432,7 +430,8 @@ pub fn go_on(place: usize, number: u64, registers: &mut Registers) {
     *reported = process.unsupported().collect();
     let known = &mut host.threads.known[place];
     (known.key, known.number) = (pid, number);
-    let fs = known.fs;
+    // SAFETY: the area is this thread's, and nothing has a reference to this part of it.
+    let fs = unsafe { (*PLACES[place].area.get()).bases.fs };
     let mut outcome = Outcome::Continue;
     match start {
         Start::Child(_) => {

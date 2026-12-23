@@ -54,7 +54,7 @@ fn map(pages: usize, access: usize) -> usize {
     at as usize
 }
 
-fn written_and_run(children: bool) {
+fn written_and_run() {
     let at = map(3, ALL);
     for value in [1, 2, 3] {
         write(at, &returns(value));
@@ -102,14 +102,12 @@ fn written_and_run(children: bool) {
     write(at, &returns(7));
     println!("code: {}", run(at));
 
-    if children {
-        let status = child(|| {
-            assert_eq!(run(at), 7);
-            write(at, &returns(8));
-            run(at)
-        });
-        println!("a child: {status:#x}, here: {}", run(at));
-    }
+    let status = child(|| {
+        assert_eq!(run(at), 7);
+        write(at, &returns(8));
+        run(at)
+    });
+    println!("a child: {status:#x}, here: {}", run(at));
 
     // One thread runs what another one replaces.
     let other = at + 2 * PAGE;
@@ -164,6 +162,9 @@ fn gs() {
     show!("in the kernel", ARCH_PRCTL, SET_GS, 1 << 63);
     show!("to a bad address", ARCH_PRCTL, GET_GS, 8);
     println!("after that: {}", first_word());
+    // Its faults do not change GS, nor any other register.
+    written_and_run();
+    println!("after faults: {}", first_word());
 }
 
 fn links() {
@@ -180,12 +181,7 @@ fn links() {
 }
 
 fn main() {
-    // What Toren can do: no children, and its runtime needs GS itself.
-    let alone = std::env::args().nth(1).is_some_and(|what| what == "alone");
-    written_and_run(!alone);
-    if alone {
-        return;
-    }
+    written_and_run();
     gs();
     links();
 }

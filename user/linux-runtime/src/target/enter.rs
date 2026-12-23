@@ -16,7 +16,7 @@
 //! runtime's own code: an interruption waits until the jump at the end, and a fault here ends the
 //! process.
 
-use super::threads::{self, Event, FREE, LAST_CALL};
+use super::threads::{self, Event, FREE, LAST_CALL, Place};
 use core::arch::{global_asm, naked_asm};
 use core::convert::Infallible;
 use core::mem::offset_of;
@@ -39,7 +39,9 @@ pub struct Area {
     pub itself: u64,
     /// The place among the threads.
     pub place: usize,
-    /// What a new thread starts with.
+    /// The last two instructions on the way to a program with a GS base of its own (`last_jumps`).
+    pub last_jump: u64,
+    /// The program's.
     pub bases: Bases,
     pub vectors: Vectors,
 }
@@ -76,6 +78,7 @@ impl Area {
         stack: 0,
         itself: 0,
         place: 0,
+        last_jump: 0,
         bases: Bases { fs: 0, gs: 0 },
         vectors: Vectors([0; 512]),
     };
@@ -125,6 +128,8 @@ global_asm!(
     ".global linux_resume",
     ".hidden linux_resume",
     "linux_resume:",
+    "cmp qword ptr gs:[{gs}], 0",
+    "jne 2f",
     "mov rsp, gs:[{stack}]",
     "push qword ptr gs:[{rflags}]",
     "popfq",
@@ -145,6 +150,40 @@ global_asm!(
     "mov r15, gs:[{r15}]",
     "mov rsp, gs:[{rsp}]",
     "jmp qword ptr gs:[{rip}]",
+    // The program has a GS base of its own. After this call the runtime's is gone, so all registers come
+    // from the area by its address. The kernel gives the runtime's back at the next entry.
+    "2:",
+    "mov rbx, gs:[{itself}]",
+    "mov rsi, gs:[{gs}]",
+    "mov edi, 1",
+    "mov eax, 9",
+    "syscall",
+    "test eax, eax",
+    "jnz 3f",
+    // Nothing is pushed from here on: what is below `rsp` is the area.
+    "lea rsp, [rbx + {rflags}]",
+    "popfq",
+    "mov rsp, rbx",
+    "pop rax",
+    "pop rbx",
+    "pop rcx",
+    "pop rdx",
+    "pop rsi",
+    "pop rdi",
+    "pop rbp",
+    "lea rsp, [rsp + 8]",
+    "pop r8",
+    "pop r9",
+    "pop r10",
+    "pop r11",
+    "pop r12",
+    "pop r13",
+    "pop r14",
+    "pop r15",
+    "jmp qword ptr [rsp + {last_jump} - {rip}]",
+    "3: ud2",
+    gs = const offset_of!(Area, bases) + offset_of!(Bases, gs),
+    last_jump = const offset_of!(Area, last_jump),
     stack = const offset_of!(Area, stack),
     itself = const offset_of!(Area, itself),
     rax = const offset_of!(Area, registers.rax),
@@ -169,7 +208,38 @@ global_asm!(
     event = sym event,
 );
 
+/// How many bytes each of `linux_last_jumps` has.
+const LAST_JUMP: usize = 16;
+
+// The last register is `rsp`, and then nothing is left to find the area with. So each place has two
+// instructions of its own, which know where its area is.
+global_asm!(
+    ".balign {size}",
+    ".global linux_last_jumps",
+    ".hidden linux_last_jumps",
+    "linux_last_jumps:",
+    ".set linux_area, 0",
+    ".rept {places}",
+    "mov rsp, [rip + {first} + linux_area + {rsp}]",
+    "jmp qword ptr [rip + {first} + linux_area + {rip}]",
+    ".balign {size}",
+    ".set linux_area, linux_area + {stride}",
+    ".endr",
+    size = const LAST_JUMP,
+    places = const threads::THREADS,
+    stride = const size_of::<Place>(),
+    first = sym threads::PLACES,
+    rsp = const offset_of!(Place, area) + offset_of!(Area, registers.rsp),
+    rip = const offset_of!(Place, area) + offset_of!(Area, registers.rip),
+);
+
+/// Where a program that uses `place` leaves the runtime.
+pub fn last_jump(place: usize) -> u64 {
+    linux_last_jumps as *const () as u64 + (place * LAST_JUMP) as u64
+}
+
 unsafe extern "C" {
+    fn linux_last_jumps();
     fn linux_entry();
     fn linux_event();
     fn linux_resume() -> !;
@@ -200,6 +270,18 @@ unsafe extern "C" fn event(area: *mut Area) {
         })
     };
     threads::answer(area.place, &mut area.registers, event);
+}
+
+/// GS points to `area`, now and each time this thread comes here from the program.
+///
+/// # Safety
+/// `area` is ready and belongs to this thread.
+unsafe fn set_own_base(area: *mut Area) -> Result<(), Error> {
+    // SAFETY: nothing in the runtime uses GS otherwise.
+    unsafe {
+        libtoren::thread_set_base(1, area as u64)?;
+        libtoren::thread_set_base(2, area as u64)
+    }
 }
 
 /// Let the kernel send this thread's faults and interruptions here. Returns the thread's number.
@@ -238,7 +320,7 @@ pub unsafe fn program(area: *mut Area) -> Result<Infallible, Error> {
     // SAFETY: nothing in the runtime uses GS otherwise. `linux_entry` follows the contract of the
     // redirection, and the area is ready for it.
     unsafe {
-        libtoren::thread_set_base(1, area as u64)?;
+        set_own_base(area)?;
         libtoren::syscall_redirect(linux_entry as *const () as u64, code, len)?;
         threads::first_starts(receive_events(area)?);
         linux_resume()
@@ -263,7 +345,7 @@ unsafe extern "C" fn copy_started(area: *mut Area) -> ! {
         let ready = own_code()
             .ok_or(Error::NotSupported)
             .and_then(|(code, len)| {
-                libtoren::thread_set_base(1, area as u64)?;
+                set_own_base(area)?;
                 libtoren::syscall_redirect(linux_entry as *const () as u64, code, len)?;
                 receive_events(area)
             });
@@ -293,7 +375,7 @@ unsafe extern "C" fn started(area: *mut Area) -> ! {
     // uses FS or GS otherwise, nor the vector registers.
     unsafe {
         let fs_base = (*area).bases.fs;
-        if libtoren::thread_set_base(1, area as u64).is_err()
+        if set_own_base(area).is_err()
             || libtoren::thread_set_base(0, fs_base).is_err()
             || receive_events(area).is_err()
         {

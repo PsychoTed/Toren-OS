@@ -176,6 +176,24 @@ pub fn set_current_redirect(cpu: usize, p: &Process) {
     }
 }
 
+/// Whether the thread running on each CPU has another GS base in the program than in the runtime
+/// (`sched::enter_runtime`). Only its own CPU uses a slot.
+#[cfg(target_arch = "x86_64")]
+static OTHER_GS: [core::sync::atomic::AtomicBool; crate::sync::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicBool::new(false) }; crate::sync::MAX_CPUS];
+
+/// The scheduler, under its lock, for the thread that this CPU runs or is about to run.
+#[cfg(target_arch = "x86_64")]
+pub fn set_other_gs(other: bool) {
+    OTHER_GS[crate::arch::cpu_index()].store(other, Ordering::Relaxed);
+}
+
+/// Interrupts are off.
+#[cfg(target_arch = "x86_64")]
+pub fn other_gs() -> bool {
+    OTHER_GS[crate::arch::cpu_index()].load(Ordering::Relaxed)
+}
+
 /// Where the syscall that returns to `rip` goes instead of the kernel, if it
 /// was not made by the code that the process registered. Interrupts are off.
 #[cfg(target_arch = "x86_64")]
