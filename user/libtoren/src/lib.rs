@@ -778,7 +778,14 @@ pub unsafe fn process_clone(
     let length = size_of_val(&request) as u64;
     OwnedHandle::from_result(call(
         57,
-        [spawner.raw().into(), request.as_ptr() as u64, length, 0, 0, 0],
+        [
+            spawner.raw().into(),
+            request.as_ptr() as u64,
+            length,
+            0,
+            0,
+            0,
+        ],
     ))
 }
 
