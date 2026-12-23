@@ -954,13 +954,16 @@ The QEMU case `linux-programs` runs some of the same programs on Toren: `tests/r
 position independent) and `edges` with musl and adds them to the image as boot modules, and
 `tests/linux_programs.py` types `linux <program>` and requires the same output and exit status as when the
 program runs on the host. `hello` also runs from a file that Toren first copies from a FAT
-partition, `disk` saves files that a second run and the shell read back, `threads` does all but its children and
-the signal to a thread that computes, and `lines` reads lines typed to it, in two threads, and
+partition, `disk` saves files that a second run and the shell read back, and `threads` does all but its children and
+the signal to a thread that computes.
+It needs the Rust target `x86_64-unknown-linux-musl`.
+
+The QEMU case `linux-libraries` starts one program. `loading` is linked with the glibc of the computer that runs
+the tests, and is copied to Toren with its loader and libraries. It makes code while it runs, and then starts itself again with `execve`.
+
+The QEMU case `linux-typing` starts programs that read the keyboard: `lines` reads lines typed to it, in two threads, and
 once more until Ctrl+D. `terminal` asks for the terminal's settings and changes them: a hidden word, and then each
 key at once. On the host it runs on a pseudoterminal, with the same keys.
-`loading` is linked with the glibc of the computer that runs the tests, and is copied to Toren with its loader and
-libraries. It makes code while it runs, and then starts itself again with `execve`.
-It needs the Rust target `x86_64-unknown-linux-musl`.
 
 The QEMU case `linux-shell` is about several programs at once. BusyBox (from the package `busybox-static`, only run) runs
 `tests/linux_shell.sh` on Toren and on the host, and both must print the same: pipelines, shared open files, how programs end, background
