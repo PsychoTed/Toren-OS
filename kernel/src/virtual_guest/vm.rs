@@ -710,6 +710,7 @@ pub fn sys_interrupt([value, vector, rest @ ..]: [u64; 6]) -> (u64, u64) {
     })())
 }
 
+#[cfg(feature = "selftest")]
 /// The case `virtual_machine`: the program `elftest` runs guests, and two are killed: one that never stops and
 /// one that sleeps for good. All memory comes back.
 pub(crate) fn test() -> bool {

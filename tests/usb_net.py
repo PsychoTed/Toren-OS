@@ -73,6 +73,16 @@ def main():
             online(start)
             ping()
             print("online again after unplugging, four answers")
+            if not guest:
+                # `log save` ends the USB driver and starts it again (tests/log_save.py).
+                start = len(text())
+                for key in "log save":
+                    send(f"sendkey {KEYS.get(key, key)} 40")
+                send("sendkey ret 40")
+                wait_for(rb"\nNot saved: no USB stick has a partition named TOREN-LOGS\n", start, 60)
+                online(start)
+                ping()
+                print("online again after `log save`")
         finally:
             send("quit")
     return 0
