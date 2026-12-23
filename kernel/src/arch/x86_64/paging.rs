@@ -45,7 +45,8 @@
 use super::cpu;
 use super::isolation::USER_ROOT_OFFSET;
 use crate::limine;
-use crate::mm::{self, CacheMode, MapError, MapFlags, PAGE_SIZE, align_down, align_up, frame, phys_to_virt};
+use crate::mm::frame::{self, Account};
+use crate::mm::{self, CacheMode, MapError, MapFlags, PAGE_SIZE, align_down, align_up, phys_to_virt};
 use crate::sync::Mutex;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -180,8 +181,10 @@ pub fn fail_next_user_table(on: bool) {
 }
 
 /// Följ en post till nästa nivå och skapa tabellen om den saknas. Kräver
-/// `LOCK` (eller att tabellerna ännu inte används, se `init`).
-fn next(e: &AtomicU64, user: bool) -> Result<u64, MapError> {
+/// `LOCK` (eller att tabellerna ännu inte används, se `init`). The table is
+/// for `account`, and is in the user half if that is not the kernel's.
+fn next(e: &AtomicU64, account: Account) -> Result<u64, MapError> {
+    let user = account != Account::Kernel;
     let mut v = e.load(Ordering::Acquire);
     if v & P == 0 {
         if user && FAIL_USER_TABLE.load(Ordering::Relaxed) && FAIL_USER_TABLE.swap(false, Ordering::SeqCst) {
@@ -190,7 +193,7 @@ fn next(e: &AtomicU64, user: bool) -> Result<u64, MapError> {
         // Sidtabellen äger sidan (tabeller frigörs aldrig, se ovan). Ramen
         // kommer nollställd; `Release` gör nollorna synliga för den som
         // följer posten med `Acquire`.
-        let f = frame::alloc().ok_or(MapError::OutOfMemory)?.into_raw();
+        let f = frame::alloc_for(account).ok_or(MapError::OutOfMemory)?.into_raw();
         TABLES.fetch_add(1, Ordering::Relaxed);
         v = f | P | W | if user { U } else { 0 };
         e.store(v, Ordering::Release);
@@ -221,31 +224,32 @@ fn set_leaf(e: &AtomicU64, value: u64) -> Result<(), MapError> {
     Ok(())
 }
 
+/// Map a page in the kernel half.
 fn map_in(root: u64, virt: u64, phys: u64, size: u64, flags: MapFlags) -> Result<(), MapError> {
     if size != HUGE {
-        return map_entry(root, virt, phys | leaf_bits(flags, false), flags.user);
+        return map_entry(root, virt, phys | leaf_bits(flags, false), Account::Kernel);
     }
-    let l2 = directory(root, virt, flags.user)?;
+    let l2 = directory(root, virt, Account::Kernel)?;
     set_leaf(&entries(l2)[index(virt, 1)], phys | leaf_bits(flags, true))?;
     HUGE_PAGES.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
 
 /// Set the leaf entry for one 4 KiB page, and make the tables on the way.
-fn map_entry(root: u64, virt: u64, value: u64, user: bool) -> Result<(), MapError> {
-    let l2 = directory(root, virt, user)?;
-    let l1 = next(&entries(l2)[index(virt, 1)], user)?;
+fn map_entry(root: u64, virt: u64, value: u64, account: Account) -> Result<(), MapError> {
+    let l2 = directory(root, virt, account)?;
+    let l1 = next(&entries(l2)[index(virt, 1)], account)?;
     set_leaf(&entries(l1)[index(virt, 0)], value)
 }
 
 /// The page directory for `virt`.
-fn directory(root: u64, virt: u64, user: bool) -> Result<u64, MapError> {
+fn directory(root: u64, virt: u64, account: Account) -> Result<u64, MapError> {
     let top = &entries(root)[index(virt, 3)];
     if virt >= USER_END && FROZEN.load(Ordering::Acquire) && top.load(Ordering::Acquire) & P == 0 {
         return Err(MapError::KernelSlotMissing);
     }
-    let l3 = next(top, user)?;
-    next(&entries(l3)[index(virt, 2)], user)
+    let l3 = next(top, account)?;
+    next(&entries(l3)[index(virt, 2)], account)
 }
 
 /// Map a non-executable page (4 KiB or 2 MiB) in the kernel half.
@@ -827,7 +831,7 @@ pub fn freeze_kernel_half() {
     let _g = LOCK.lock();
     let root = root();
     let ensure = |virt: u64| {
-        if next(&entries(root)[index(virt, 3)], false).is_err() {
+        if next(&entries(root)[index(virt, 3)], Account::Kernel).is_err() {
             boot_map_failed("freeze", virt, MapError::OutOfMemory);
         }
     };
@@ -855,7 +859,7 @@ fn expose(start: u64, end: u64) {
     for virt in (start..end).step_by(PAGE_SIZE as usize) {
         let r = match mapping(virt) {
             // The slot itself: `map_in` makes none once the kernel half is frozen.
-            Some((phys, flags)) => next(&entries(to)[index(virt, 3)], false)
+            Some((phys, flags)) => next(&entries(to)[index(virt, 3)], Account::Kernel)
                 .and_then(|_| map_in(to, virt, phys, PAGE_SIZE, flags)),
             None => Err(MapError::InvalidRange),
         };
@@ -1044,11 +1048,12 @@ pub struct OwnPage {
 impl UserTables {
     /// Ny, tom användarhalva. Kärnhalvan kopieras från kärnans rot, som är
     /// fryst (`freeze_kernel_half`), så kopian gäller för alltid.
-    pub fn new() -> Result<UserTables, MapError> {
+    /// Its pages and tables are for `account`, which is not the kernel's.
+    pub fn new(account: Account) -> Result<UserTables, MapError> {
         if !FROZEN.load(Ordering::Acquire) {
             return Err(MapError::KernelSlotMissing);
         }
-        let new_root = frame::alloc_block(root_order()).ok_or(MapError::OutOfMemory)?.into_raw();
+        let new_root = frame::alloc_block_for(account, root_order()).ok_or(MapError::OutOfMemory)?.into_raw();
         let copy_kernel_half = |from: u64, to: u64| {
             for (from, to) in entries(from).iter().zip(entries(to)).skip(256) {
                 to.store(from.load(Ordering::Acquire), Ordering::Release);
@@ -1059,7 +1064,7 @@ impl UserTables {
             copy_kernel_half(ENTRY_ROOT.load(Ordering::Relaxed), new_root + USER_ROOT_OFFSET);
         }
         TABLES.fetch_add(root_pages(), Ordering::Relaxed);
-        Ok(UserTables { root: new_root, tables: root_pages(), promise: frame::Promise::new() })
+        Ok(UserTables { root: new_root, tables: root_pages(), promise: frame::Promise::new(account) })
     }
 
     /// With isolation: a top-level entry `map` made for `virt` goes into the
@@ -1076,6 +1081,11 @@ impl UserTables {
             // Atomic: the CPU may set the A bit at the same time (DOS-014).
             theirs.store(ours.fetch_or(NX, Ordering::AcqRel), Ordering::Release);
         }
+    }
+
+    /// Whom its pages and tables are for.
+    pub fn account(&self) -> Account {
+        self.promise.account()
     }
 
     pub fn root(&self) -> u64 {
@@ -1098,7 +1108,8 @@ impl UserTables {
         if flags.write && flags.exec {
             return Err(MapError::WriteAndExecute);
         }
-        self.add_leaf(virt, |root| map_in(root, virt, phys, PAGE_SIZE, MapFlags { user: true, ..flags }))
+        let (entry, account) = (phys | leaf_bits(MapFlags { user: true, ..flags }, false), self.account());
+        self.add_leaf(virt, |root| map_entry(root, virt, entry, account))
     }
 
     /// The only way to a new entry in the user half: `set` puts the leaf for
@@ -1182,7 +1193,8 @@ impl UserTables {
         let flags = if write { MapFlags::RW } else { MapFlags::READ };
         let entry = UNTOUCHED | CHANGEABLE | READABLE | (leaf_bits(MapFlags { user: true, ..flags }, false) & !P);
         // The tables on the way are made now, so that a fault never needs one.
-        self.add_leaf(virt, |root| map_entry(root, virt, entry, true))
+        let account = self.account();
+        self.add_leaf(virt, |root| map_entry(root, virt, entry, account))
     }
 
     /// Whether the page at `virt` is untouched.
@@ -1256,12 +1268,13 @@ impl UserTables {
     /// a page of a memory object. The answer says what the caller has to do.
     pub fn share(&mut self, virt: u64, copy: &mut UserTables) -> Result<Share, MapError> {
         let Some(leaf) = self.leaf(virt) else { return Ok(Share::Nothing) };
+        let account = copy.account();
         let e = leaf.load(Ordering::Acquire);
         if e & UNTOUCHED != 0 {
             if !copy.promise(1) {
                 return Err(MapError::OutOfMemory);
             }
-            return match copy.add_leaf(virt, |root| map_entry(root, virt, e, true)) {
+            return match copy.add_leaf(virt, |root| map_entry(root, virt, e, account)) {
                 Ok(()) => Ok(Share::Done { flush: false }),
                 Err(error) => {
                     copy.give_back(1);
@@ -1279,7 +1292,7 @@ impl UserTables {
         let shared = |e: u64| if e & W != 0 { e & !W | WRITABLE | SHARED } else { e | SHARED };
         // Without the CPU's accessed and dirty bits, which nothing reads.
         let entry = shared(e) & !(A | D);
-        if let Err(error) = copy.add_leaf(virt, |root| map_entry(root, virt, entry, true)) {
+        if let Err(error) = copy.add_leaf(virt, |root| map_entry(root, virt, entry, account)) {
             // SAFETY: the owner that `frame::share` added, whom no table names.
             unsafe { frame::free_raw(phys, 0) };
             return Err(error);

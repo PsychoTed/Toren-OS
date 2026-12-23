@@ -35,7 +35,7 @@ impl World {
 
     fn send(&mut self, id: Socket, to: [u8; 4], port: u16, data: &[u8]) -> Result<usize, u32> {
         let whole = [&encode_remote(to, port)[..], data].concat();
-        let sent = self.stack.send(id, &whole)?;
+        let sent = self.stack.send(id, &whole, [0; 4], self.now)?;
         assert_eq!(sent, whole.len());
         Ok(data.len())
     }
@@ -148,7 +148,10 @@ fn the_rights_decide_at_every_datagram() {
     }
     assert_eq!(w.send(all, router, 0, b"x"), Err(ERR_ADDRESS));
     assert_eq!(w.send(all, router, PORT, b""), Err(ERR_MALFORMED));
-    assert_eq!(w.stack.send(all, b"short"), Err(ERR_MALFORMED));
+    assert_eq!(
+        w.stack.send(all, b"short", [0; 4], w.now),
+        Err(ERR_MALFORMED)
+    );
     let connect = w.stack.connect(all, router, PORT, [0; 10], w.now);
     assert_eq!(connect, Err(ERR_MALFORMED));
     assert_eq!(w.stack.finish(all), Err(ERR_MALFORMED));

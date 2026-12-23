@@ -72,6 +72,10 @@ struct World {
 }
 
 impl World {
+    fn send(&mut self, id: Socket, data: &[u8]) -> Result<usize, u32> {
+        self.stack.send(id, data, [0; 4], self.now)
+    }
+
     fn new() -> Self {
         let (stack, net, now) = online();
         let mut wire = Wire::default();
@@ -199,12 +203,12 @@ fn a_question_and_its_answer() {
     let mut w = World::new();
     let far = w.listen();
     let id = w.connect(APP);
-    assert_eq!(w.stack.send(id, b"early"), Err(ERR_WAIT));
+    assert_eq!(w.send(id, b"early"), Err(ERR_WAIT));
     assert_eq!(w.receive(id), Err(ERR_WAIT));
     w.run(100 * MS);
     let state = w.state(id);
     assert_eq!((state.state, state.can), (CONNECTED, CAN_WRITE));
-    assert_eq!(w.stack.send(id, b"question"), Ok(8));
+    assert_eq!(w.send(id, b"question"), Ok(8));
     w.run(100 * MS);
     let mut question = [0; 100];
     assert_eq!(w.far(far).recv_slice(&mut question), Ok(8));
@@ -218,7 +222,7 @@ fn a_question_and_its_answer() {
     assert_eq!(w.receive(id).unwrap(), b"");
     assert_eq!(w.state(id).can, CAN_READ | CAN_WRITE);
     w.stack.finish(id).unwrap();
-    assert_eq!(w.stack.send(id, b"late"), Err(ERR_NOT_CONNECTED));
+    assert_eq!(w.send(id, b"late"), Err(ERR_NOT_CONNECTED));
     w.run(100 * MS);
     let state = w.state(id);
     assert_eq!((state.state, state.reason), (ENDED, 0));
@@ -239,7 +243,7 @@ fn much_data_arrives_whole_when_frames_are_lost() {
     while arrived.len() < data.len() || came.len() < data.len() {
         assert!(w.now < limit, "{} {}", arrived.len(), came.len());
         while up < data.len() {
-            match w.stack.send(id, &data[up..data.len().min(up + DATA_MAX)]) {
+            match w.send(id, &data[up..data.len().min(up + DATA_MAX)]) {
                 Ok(count) => up += count,
                 Err(error) => {
                     assert_eq!(error, ERR_WAIT);
@@ -268,7 +272,7 @@ fn every_end_has_its_reason() {
     w.run(1_500 * MS);
     let state = w.state(id);
     assert_eq!((state.state, state.reason), (ENDED, ERR_REFUSED));
-    assert_eq!(w.stack.send(id, b"x"), Err(ERR_REFUSED));
+    assert_eq!(w.send(id, b"x"), Err(ERR_REFUSED));
     assert_eq!(w.receive(id), Err(ERR_REFUSED));
 
     // Nobody answers.
@@ -299,7 +303,7 @@ fn every_end_has_its_reason() {
     let mut w = World::new();
     let (id, _) = w.pair();
     w.connected = false;
-    w.stack.send(id, b"anybody?").unwrap();
+    w.send(id, b"anybody?").unwrap();
     w.run(119 * SECOND);
     assert_eq!(w.state(id).state, CONNECTED);
     w.run(10 * SECOND);
@@ -313,7 +317,7 @@ fn a_quiet_connection_stays() {
     for _ in 0..2 {
         w.run(400 * SECOND);
         assert_eq!(w.state(id).state, CONNECTED);
-        w.stack.send(id, b"still there").unwrap();
+        w.send(id, b"still there").unwrap();
         w.run(SECOND);
         assert_eq!(w.far(far).recv_slice(&mut [0; 100]), Ok(11));
     }
@@ -408,7 +412,7 @@ fn only_what_the_owner_does_not_know_is_news() {
     w.run(100 * MS);
     assert_eq!(w.news(), []);
     // Full, and then there is room again.
-    while w.stack.send(id, &[7; DATA_MAX]).is_ok() {}
+    while w.send(id, &[7; DATA_MAX]).is_ok() {}
     w.far(far).recv_slice(&mut [0; 10]).ok();
     w.run(100 * MS);
     assert_eq!(w.news(), [id]);
@@ -422,7 +426,7 @@ fn only_what_the_owner_does_not_know_is_news() {
 fn what_was_sent_still_arrives_when_the_program_is_gone() {
     let mut w = World::new();
     let (id, far) = w.pair();
-    w.stack.send(id, b"goodbye").unwrap();
+    w.send(id, b"goodbye").unwrap();
     w.stack.release(id, w.now);
     w.run(100 * MS);
     let mut out = [0; 100];
