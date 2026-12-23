@@ -326,6 +326,15 @@ impl<H: X86HostOps> X86Vcpu<H> {
         }
     }
 
+    /// After `NestedPageFault`, for whoever debugs it: the guest's RIP and CR3, and the access in the CPU's own
+    /// words. Only while bound.
+    pub fn fault_context(&self) -> X86VcpuResult<[u64; 3]> {
+        match &self.inner {
+            X86VcpuInner::Vmx(vcpu) => vcpu.fault_context(),
+            X86VcpuInner::Svm(vcpu) => vcpu.fault_context(),
+        }
+    }
+
     /// Set the guest return register value.
     pub fn set_return_value(&mut self, value: usize) {
         dispatch_vcpu!(self, set_return_value, value)
