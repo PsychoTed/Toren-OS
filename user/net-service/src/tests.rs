@@ -39,8 +39,11 @@ struct Net {
     wrong_once: bool,
     asked_time: usize,
     asked_names: usize,
-    /// From DHCP. Only the last one answers.
+    /// From DHCP. Only the last one answers; the others say nothing, or this error.
     name_servers: Vec<Ipv4Address>,
+    name_error: Option<u8>,
+    /// Instead: what the silent ones were asked, to answer late.
+    late: Vec<(Ipv4Address, u16, Vec<u8>)>,
     room: usize,
 }
 
@@ -59,6 +62,8 @@ impl Net {
             asked_time: 0,
             asked_names: 0,
             name_servers: vec![ROUTER],
+            name_error: None,
+            late: vec![],
             room: usize::MAX,
         }
     }
@@ -234,6 +239,13 @@ impl Net {
     fn answer_dns(&mut self, server: Ipv4Address, port: u16, query: &[u8]) {
         self.asked_names += 1;
         if self.name_servers.last() != Some(&server) {
+            if let Some(error) = self.name_error {
+                let mut out = query.to_vec();
+                (out[2], out[3]) = (0x81, 0x80 | error);
+                self.udp_from(server, GIVEN, (53, port), &out);
+            } else {
+                self.late.push((server, port, query.to_vec()));
+            }
             return;
         }
         let known = query.windows(12).any(|w| w == b"\x05toren\x04test\x00")
@@ -457,6 +469,53 @@ fn a_full_link_delays_but_loses_nothing() {
     assert!(matches!(done, Some((s, Ok(_))) if s == slot), "{done:?}");
 }
 
+/// A slow name server's answer to a question that was given up is nobody's answer.
+#[test]
+fn a_late_name_server_disturbs_nothing() {
+    let (mut stack, mut net, mut now) = (stack(), Net::new(), 0);
+    let slow = Ipv4Address::new(198, 51, 100, 1);
+    net.name_servers = vec![slow, ROUTER];
+    run(&mut stack, &mut net, &mut now, 2_000 * MS);
+    let first = stack.resolve(b"toren.test", now).unwrap();
+    let until = now + 2_100 * MS;
+    let done = run(&mut stack, &mut net, &mut now, until);
+    assert!(matches!(done, Some((s, Ok(Outcome::Addresses(_, 2)))) if s == first));
+    stack.resolve(b"nobody.test", now).unwrap();
+    net.name_servers = vec![slow];
+    for (server, port, query) in core::mem::take(&mut net.late) {
+        net.answer_dns(server, port, &query);
+    }
+    net.name_servers.push(ROUTER);
+    let until = now + 100 * MS;
+    let done = run(&mut stack, &mut net, &mut now, until);
+    assert!(matches!(done, Some((_, Err(ERR_NOT_FOUND)))), "{done:?}");
+}
+
+/// A name server that says it cannot answer (its own way out is broken) is passed over at once.
+/// When none can, that is the result.
+#[test]
+fn a_name_server_that_cannot_answer_is_skipped() {
+    let (mut stack, mut net, mut now) = (stack(), Net::new(), 0);
+    let far = |last| Ipv4Address::new(198, 51, 100, last);
+    net.name_servers = vec![far(1), far(2), far(3)];
+    net.name_error = Some(2);
+    run(&mut stack, &mut net, &mut now, 2_000 * MS);
+    let slot = stack.resolve(b"toren.test", now).unwrap();
+    let until = now + 100 * MS;
+    let done = run(&mut stack, &mut net, &mut now, until);
+    assert!(
+        matches!(done, Some((s, Ok(Outcome::Addresses(_, 2)))) if s == slot),
+        "{done:?}"
+    );
+    net.name_servers.push(far(4));
+    net.asked_names = 0;
+    let slot = stack.resolve(b"toren.test", now).unwrap();
+    let until = now + 100 * MS;
+    let done = run(&mut stack, &mut net, &mut now, until);
+    assert_eq!(done, Some((slot, Err(ERR_NOT_FOUND))));
+    assert_eq!(net.asked_names, 3);
+}
+
 /// The first name server may be gone; the second one is asked in time, and first from then on.
 #[test]
 fn a_silent_name_server_is_skipped() {
@@ -473,6 +532,13 @@ fn a_silent_name_server_is_skipped() {
             "{done:?}"
         );
     }
+    // After a while the network's first one gets a new chance.
+    now += 301_000 * MS;
+    net.asked_names = 0;
+    stack.resolve(b"toren.test", now).unwrap();
+    let until = now + 4_100 * MS;
+    assert!(run(&mut stack, &mut net, &mut now, until).is_some());
+    assert!(net.asked_names >= 3);
     // Nobody answers: it still ends in time, with nothing left behind.
     net.name_servers.push(far(4));
     let slot = stack.resolve(b"toren.test", now).unwrap();

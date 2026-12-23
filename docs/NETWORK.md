@@ -108,7 +108,7 @@ USB adapter / phone          Linux driver VM         native driver, if any
    behind a hub, a flood of frames, a restarted `net-service`. No real adapter has been tried. Left: NCM, with
    damaged blocks in the tests, and a phone.
 
-   Limits: one adapter at a time. A name server that is silent for two seconds goes last, and the next one is asked. An adapter whose transfer fails is left alone until it is plugged in again. If
+   Limits: one adapter at a time. A name server that is silent for two seconds, or cannot answer, goes last for five minutes, and the next one is asked. An adapter whose transfer fails is left alone until it is plugged in again. If
    `net-service` is restarted, the driver notices at the next frame from the network that nobody takes for three
    seconds.
 

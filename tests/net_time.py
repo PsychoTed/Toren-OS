@@ -3,9 +3,10 @@
 
     net_time.py <QEMU monitor socket> <serial log> <our socket> <QEMU's socket>
 
-This program is the network behind the adapter: QEMU's `-netdev dgram` sends every frame here. It hands out an address and
-itself as time server (DHCP option 42), and its clock is years ahead of the machine's. A stranger's answer comes first each
-time. Then the shell's `time` must show our time. Exit status 0 if all is well; QEMU is stopped at the end in either case.
+This program is the network behind the adapter: QEMU's `-netdev dgram` sends every frame here. It hands out an address, a
+time server (DHCP option 42) and two name servers. The time server and the first name server never answer. The second one
+is this program; it says that `time.cloudflare.com` is this program too, and its clock is years ahead of the machine's. A
+stranger's answer comes first each time. Then the shell's `time` must show our time. Exit status 0 if all is well; QEMU is stopped at the end in either case.
 """
 import calendar
 import re
@@ -17,6 +18,8 @@ import time
 from pathlib import Path
 
 OURS, THEIRS = bytes([10, 0, 2, 2]), bytes([10, 0, 2, 15])
+SILENT_TIME, SILENT_NAMES = bytes([10, 0, 2, 9]), bytes([10, 0, 2, 8])
+NAME = b"\x04time\x0acloudflare\x03com\x00\x00\x01\x00\x01"
 OUR_MAC = bytes.fromhex("020000000002")
 PROMPT = b"toren:/>"
 START = calendar.timegm((2031, 5, 6, 7, 8, 9))
@@ -52,6 +55,7 @@ class Network:
         self.qemus = qemus
         self.began = time.monotonic()
         self.questions = 0
+        self.unanswered = set()
 
     def now(self):
         return START + time.monotonic() - self.began
@@ -67,8 +71,8 @@ class Network:
 
     def answers(self, frame):
         mac, kind = frame[6:12], frame[12:14]
-        if kind == b"\x08\x06" and frame[20:22] == b"\x00\x01" and frame[38:42] == OURS:
-            yield mac + OUR_MAC + kind + frame[14:20] + b"\x00\x02" + OUR_MAC + OURS + frame[22:32]
+        if kind == b"\x08\x06" and frame[20:22] == b"\x00\x01" and frame[38:42] in (OURS, SILENT_TIME, SILENT_NAMES):
+            yield mac + OUR_MAC + kind + frame[14:20] + b"\x00\x02" + OUR_MAC + frame[38:42] + frame[22:32]
         if kind != b"\x08\x00" or frame[23] != 17:
             return
         port, to_port = struct.unpack("!2H", frame[34:38])
@@ -77,9 +81,15 @@ class Network:
             # The type of the message is the first option of smoltcp's.
             reply = b"\x05" if b"\x35\x01\x03" in data[240:] else b"\x02"
             options = b"\x35\x01" + reply + b"\x36\x04" + OURS + b"\x33\x04\x00\x00\x0e\x10"
-            options += b"\x01\x04\xff\xff\xff\x00" + b"\x03\x04" + OURS + b"\x2a\x04" + OURS + b"\xff"
+            options += b"\x01\x04\xff\xff\xff\x00" + b"\x03\x04" + OURS + b"\x2a\x04" + SILENT_TIME
+            options += b"\x06\x08" + SILENT_NAMES + OURS + b"\xff"
             head = b"\x02" + data[1:4] + data[4:8] + bytes(8) + THEIRS + OURS + bytes(4) + data[28:236]
             yield udp(mac, THEIRS, (67, 68), head + data[236:240] + options)
+        elif to_port in (53, 123) and frame[30:34] != OURS:
+            self.unanswered.add((to_port, frame[30:34]))
+        elif to_port == 53 and data[12:] == NAME:
+            answer = b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04" + OURS
+            yield udp(mac, frame[26:30], (53, port), data[:2] + b"\x81\x80\x00\x01\x00\x01" + bytes(4) + NAME + answer)
         elif to_port == 123 and frame[30:34] == OURS:
             self.questions += 1
             # One from a stranger, who does not know the question, and then ours.
@@ -127,6 +137,8 @@ def main():
         is_ours(line[1])
         if network.questions != 1:
             raise ValueError(f"{network.questions} questions instead of one")
+        if network.unanswered != {(123, SILENT_TIME), (53, SILENT_NAMES)}:
+            raise ValueError(f"the silent servers were not asked first: {network.unanswered}")
         print("the clock is set from the network, with one question")
     finally:
         if connection:

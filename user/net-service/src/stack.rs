@@ -38,6 +38,9 @@ const RESOLVE_TIMEOUT_NS: u64 = 10_000_000_000;
 /// How long one name server may be silent before the next is asked. smoltcp waits 10 s, as long
 /// as the whole lookup may take: it would never ask the second one.
 const NAME_SERVER_NS: u64 = 2_000_000_000;
+/// How long a silent name server stays last. The network put it first for a reason: it may be the
+/// one that filters names.
+const NAME_SERVERS_AGAIN_NS: u64 = 300_000_000_000;
 const TIME_TIMEOUT_NS: u64 = 4_000_000_000;
 /// The DHCP option with the time servers (RFC 2132 section 8.3).
 const OPT_NTP: u8 = 42;
@@ -62,6 +65,10 @@ struct Port<'p, L> {
     time_servers: &'p mut [[u8; 4]; ntp::SERVERS],
     /// Counts the frames from name servers.
     from_name_servers: &'p mut u32,
+    /// The name server that is asked now, if there are more to try. Its "I cannot" is not shown to
+    /// smoltcp, which would end the lookup there, but noted in `cannot`.
+    name_server: Option<IpAddress>,
+    cannot: &'p mut bool,
 }
 
 struct Received<'t>(&'t [u8]);
@@ -108,6 +115,16 @@ impl<L: Link> Device for Port<'_, L> {
         // Without IP options, which nobody uses: IPv4, UDP, from port 53.
         if self.rx[12..15] == [8, 0, 0x45] && self.rx[23] == 17 && self.rx[34..36] == [0, 53] {
             *self.from_name_servers = self.from_name_servers.saturating_add(1);
+            let from = [26, 27, 28, 29].map(|at| self.rx[at]);
+            // SERVFAIL, NOTIMP and REFUSED. "No such name" is an answer.
+            if self.name_server == Some(IpAddress::Ipv4(from.into()))
+                && len > 45
+                && matches!(self.rx[45] & 15, 2 | 4 | 5)
+            {
+                *self.cannot = true;
+                // A type that nothing listens to.
+                self.rx[12..14].copy_from_slice(&[0xff, 0xff]);
+            }
         }
         Some((
             Received(self.rx.get(..len)?),
@@ -217,6 +234,10 @@ pub struct Stack {
     name_servers: Vec<IpAddress>,
     /// Frames from name servers since the last lookup that ended well.
     from_name_servers: u32,
+    /// How many of them said that they cannot answer, in this lookup.
+    refusals: usize,
+    /// When to go back to the network's own order.
+    first_again_at: Option<u64>,
     /// A lookup without an answer, for the log.
     unanswered: Option<u32>,
     rx: Box<[u8; FRAME_MAX]>,
@@ -276,6 +297,8 @@ impl Stack {
                 mtu,
                 time_servers: &mut Default::default(),
                 from_name_servers: &mut 0,
+                name_server: None,
+                cannot: &mut false,
             },
             instant(now),
         );
@@ -292,6 +315,8 @@ impl Stack {
             dns,
             name_servers: vec![],
             from_name_servers: 0,
+            refusals: 0,
+            first_again_at: None,
             unanswered: None,
             rx,
             tx,
@@ -346,6 +371,7 @@ impl Stack {
         }
         // Before frames come in: `finished` has taken every answered query since the last poll.
         self.skip_silent_name_server(now);
+        let mut cannot = false;
         let at = instant(now);
         let mut port = Port {
             link,
@@ -354,6 +380,9 @@ impl Stack {
             mtu: self.mtu,
             time_servers: &mut self.heard_time_servers,
             from_name_servers: &mut self.from_name_servers,
+            name_server: (self.name_servers.len() > self.refusals + 1)
+                .then(|| self.name_servers[0]),
+            cannot: &mut cannot,
         };
         let mut left = BURST;
         while left > 0 {
@@ -368,10 +397,19 @@ impl Stack {
         self.interface.poll_maintenance(at);
         self.interface.poll_egress(at, &mut port, &mut self.sockets);
         self.ask_neighbours(link, now);
+        if cannot {
+            // The next one at the next poll, when `finished` has seen this one's answers.
+            self.refusals += 1;
+            for request in self.requests.iter_mut().flatten() {
+                if let Work::Resolve { next_at, .. } = &mut request.work {
+                    *next_at = now;
+                }
+            }
+        }
 
         let event = self.sockets.get_mut::<dhcpv4::Socket>(self.dhcp).poll();
         let config = match event {
-            None => return left == 0,
+            None => return left == 0 || cannot,
             Some(dhcpv4::Event::Deconfigured) => None,
             Some(dhcpv4::Event::Configured(config)) => {
                 Some((config.address, config.router, config.dns_servers))
@@ -471,10 +509,16 @@ impl Stack {
                 dns: dns.map(|server| server.octets()),
             });
         }
-        self.name_servers = servers[..count].to_vec();
+        self.use_name_servers(servers[..count].to_vec());
+    }
+
+    fn use_name_servers(&mut self, servers: Vec<IpAddress>) {
         self.sockets
             .get_mut::<dns::Socket>(self.dns)
-            .update_servers(&self.name_servers);
+            .update_servers(&servers);
+        self.name_servers = servers;
+        self.first_again_at = None;
+        self.refusals = 0;
     }
 
     /// Asks the next name server when the first has been silent for a while. The silent one goes
@@ -488,6 +532,7 @@ impl Stack {
             return;
         }
         self.name_servers.rotate_left(1);
+        self.first_again_at = Some(now.saturating_add(NAME_SERVERS_AGAIN_NS));
         let socket = self.sockets.get_mut::<dns::Socket>(self.dns);
         socket.update_servers(&self.name_servers);
         for request in self.requests.iter_mut().flatten() {
@@ -541,6 +586,16 @@ impl Stack {
             .is_none_or(|config| config.dns == [[0; 4]; DNS_SERVERS])
         {
             return Err(ERR_NOT_FOUND);
+        }
+        let resolving = |r: &Request| matches!(r.work, Work::Resolve { .. });
+        if !self.requests.iter().flatten().any(resolving) {
+            self.refusals = 0;
+            if let Some(config) = self.config
+                && self.first_again_at.is_some_and(|at| now >= at)
+            {
+                let known = config.dns.iter().filter(|&&server| server != [0; 4]);
+                self.use_name_servers(known.map(|&s| IpAddress::Ipv4(s.into())).collect());
+            }
         }
         let query = self
             .sockets
