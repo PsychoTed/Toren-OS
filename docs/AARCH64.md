@@ -14,15 +14,19 @@ x86-64 work and is not part of the 0.5 goal.
 | Text on the framebuffer, serial console with keys | works |
 | Power off, restart (PSCI) | works |
 | Several cores | not yet: the others stay in the boot loader |
-| User mode, system calls, programs built for aarch64 | not yet, so no shell |
-| Floating point and SIMD for programs | not yet |
+| User mode, system calls, address space per process | works, same ABI ([ABI.md](ABI.md)) |
+| Floating point and SIMD for programs | works |
+| Programs | all but three run: the shell, file, settings and network services, the desktop and the apps. `linux-runtime`, `vm-host` and the installer are x86-64 only |
+| Keyboard and mouse | not yet: the shell is used over the serial port, the desktop can only be looked at |
+| Real-time clock | not yet: `date` has no reading |
 | PCIe, USB, storage | not yet |
 | Raspberry Pi 5 | never tried |
 
 ## Run and test
 
-`make run-arm` opens the kernel in a QEMU window; `make test-arm` runs the cases of `tests/aarch64.sh`
-([TESTING.md](TESTING.md)). Both need `qemu-system-arm`, `qemu-efi-aarch64` and `mtools`.
+`make run-arm` boots to the shell in a QEMU window; type in the terminal it was started from. The desktop:
+`make run-arm CMDLINE_ARM="lang=en keymap=us gui-desktop"`. `make test-arm` runs the cases of `tests/aarch64.sh`
+([TESTING.md](TESTING.md)). `make user-arm` builds the programs into `build/arm-user`. Both need `qemu-system-arm`, `qemu-efi-aarch64` and `mtools`.
 
 QEMU has no Raspberry Pi 5 (its newest model is the Pi 4B), so the machine is `virt` made as similar as it can be:
 Cortex-A76, GICv2, device tree and no ACPI.
@@ -42,13 +46,17 @@ Cortex-A76, GICv2, device tree and no ACPI.
 - **Soft float.** The kernel is built for `aarch64-unknown-none-softfloat` and leaves the FPU off for itself.
 - **TLB maintenance** is broadcast by the hardware (`TLBI ...IS`); no interrupts between cores are needed for it.
 
+- **User page tables** hang in TTBR0, the kernel's in TTBR1, so entering the kernel changes neither. A live entry
+  is never replaced by another one directly: it is emptied and flushed first (break-before-make).
+- **Programs** are built for `aarch64-unknown-none`, whose ready-made `core` and `alloc` are not
+  position-independent. `user/aarch64.ld` therefore puts their constant tables among the data that is made
+  read-only after relocation. No text is relocated; `user/check-elf.py` checks that.
+
 ## Next
 
-1. **User mode**: EL0, a process's page tables (TTBR0), system calls, `libtoren` and the programs built for
-   aarch64. Done when the shell runs and `tests/aarch64-selftests.txt` is empty.
-2. **Several cores**, saved floating point, then PCIe with virtio devices in QEMU.
-3. **Raspberry Pi 5**, with the monitor as the only debug output: see below.
-4. **Graphics** (V3D 7.1): a route is not chosen.
+1. **Several cores**, then PCIe with virtio devices in QEMU.
+2. **Raspberry Pi 5**, with the monitor as the only debug output: see below.
+3. **Graphics** (V3D 7.1): a route is not chosen.
 
 ## Raspberry Pi 5: what is known
 

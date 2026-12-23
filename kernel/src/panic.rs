@@ -245,10 +245,7 @@ pub fn exception_name(vector: u64) -> &'static str {
     #[cfg(target_arch = "x86_64")]
     return EXCEPTIONS.get(vector as usize).copied().unwrap_or("Exception");
     #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = vector;
-        "Exception"
-    }
+    arch::exception_name(vector)
 }
 
 /// Why a page fault (or double fault) happened. The kernel's own panic

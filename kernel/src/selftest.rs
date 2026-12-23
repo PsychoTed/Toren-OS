@@ -53,6 +53,7 @@ pub const TESTS: &[Test] = &[
     Test { id: "address_space_smp", run: test_address_space_smp },
     Test { id: "map_new", run: test_map_new },
     Test { id: "map_new_smp", run: test_map_new_smp },
+    #[cfg(target_arch = "x86_64")]
     Test { id: "ist_stacks", run: crate::usertest::test_ist },
     Test { id: "user_mode", run: crate::usertest::test_user_mode },
     Test { id: "user_preempt", run: crate::usertest::test_user_preempt },
@@ -61,8 +62,8 @@ pub const TESTS: &[Test] = &[
     Test { id: "user_mem", run: crate::usertest::test_user_mem },
     Test { id: "user_smp", run: crate::usertest::test_user_smp },
     Test { id: "user_image", run: crate::usertest::test_user_image },
-    #[cfg(target_arch = "x86_64")]
     Test { id: "user_fpu", run: crate::usertest::fpu::test_user_fpu },
+    #[cfg(target_arch = "x86_64")]
     Test { id: "fsgsbase", run: crate::usertest::test_fsgsbase },
     Test { id: "mem_map_table_oom", run: crate::usertest::test_mem_map_table_oom },
     Test { id: "user_tls", run: crate::usertest::test_user_tls },
@@ -195,10 +196,7 @@ fn test_hhdm_readonly() -> bool {
 
 #[cfg(feature = "selftest")]
 fn test_alias_detection() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    return arch::paging::test_alias_detection();
-    #[cfg(not(target_arch = "x86_64"))]
-    false
+    arch::paging::test_alias_detection()
 }
 
 #[cfg(feature = "selftest")]

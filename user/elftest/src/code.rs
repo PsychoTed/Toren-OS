@@ -17,10 +17,22 @@ const CHANGING: u64 = SHARED + 2 * PAGE;
 const CHANGING_CODE: u64 = CHANGING + PAGE;
 const STACK_END: u64 = SHARED + 8 * PAGE;
 
-/// `mov eax, value; ret`.
+/// A function that returns `value`. The kernel makes the instruction cache see it (`mem_protect`).
 fn write_code(at: u64, value: u32) {
-    let [a, b, c, d] = value.to_le_bytes();
-    for (i, byte) in [0xb8, a, b, c, d, 0xc3].into_iter().enumerate() {
+    // mov eax, value; ret
+    #[cfg(target_arch = "x86_64")]
+    let code = {
+        let [a, b, c, d] = value.to_le_bytes();
+        [0xb8, a, b, c, d, 0xc3]
+    };
+    // movz w0, low; movk w0, high, lsl #16; ret
+    #[cfg(target_arch = "aarch64")]
+    let code = {
+        let ([a, b, c, d], [e, f, g, h]) =
+            ((0x5280_0000 | (value & 0xffff) << 5).to_le_bytes(), (0x72a0_0000 | (value >> 16) << 5).to_le_bytes());
+        [a, b, c, d, e, f, g, h, 0xc0, 0x03, 0x5f, 0xd6]
+    };
+    for (i, byte) in code.into_iter().enumerate() {
         // SAFETY: the callers pass a page that is mapped and writable, and nobody runs it now.
         unsafe { (at as *mut u8).add(i).write_volatile(byte) };
     }

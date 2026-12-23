@@ -34,6 +34,8 @@ An unknown call number returns `NOT_SUPPORTED`. On x86_64 the processor overwrit
 (`syscall`); all registers other than `rax` and `rdx` are unchanged after the call, the x87 and SSE registers included. The flags IOPL, NT,
 RF and VM can never be set by a program.
 
+On aarch64 every register other than `x0` and `x1` is unchanged after the call, the SIMD registers and flags included.
+
 ### Startup and faults (x86_64, since 0.4)
 
 - The program starts in 64-bit mode at its entry point with `rsp` = top of the stack (16 KiB, at a
@@ -49,6 +51,17 @@ RF and VM can never be set by a program.
 - An exception in the program terminates the process and emits the event `USER_FAULT`, unless it is a Linux program whose runtime
   receives it (`thread_upcall`). A syscall whose
   return address does not lie in the user half also terminates the process.
+
+### Startup and faults (aarch64)
+
+- The program starts in EL0 (AArch64) at its entry point with `sp` = top of the stack (16-aligned, always), the
+  address of the startup block in `x0`, all other registers 0 and interrupts enabled.
+- **Floating point and SIMD** (`v0`–`v31`, `fpcr`, `fpsr`) and `tpidr_el0` work in every program and belong to the
+  thread. They start at 0. The program sets `tpidr_el0` itself.
+- The counter (`cntvct_el0`), `dc zva` and `ctr_el0` can be used. Cache maintenance by address and the interrupt
+  masks cannot.
+- Pages that become executable have their instruction cache cleaned by the kernel.
+- An exception in the program terminates the process and emits the event `USER_FAULT`.
 
 ## Error codes (stable numbers)
 
@@ -143,10 +156,10 @@ never a fault in the kernel.
 | 3 | `debug_write` | `ptr`, `len` (at most 4096, UTF-8) → byte count. `NO_MEMORY` if the kernel cannot allocate the buffer. Temporary: removed when the console becomes a service |
 | 4 | `mem_map` | `addr`, `len` (page-aligned, at most 16 MiB), `flags` (bit 0 writable, bit 1 executable, bit 2 on demand, ABI 0.53) → page count. Zeroed memory. **On demand:** the kernel zeroes and maps each page when the program, or the kernel for it, first touches it. Nothing else differs: the call fails when it would without the bit, the pages count in the quota at once, and a touch never fails for lack of memory. A program that may not wait at a first touch leaves the bit out. Writable + executable returns `WX_VIOLATION`; executable-only returns `NOT_SUPPORTED` in 0.4. All or nothing. At most 64 MiB per process plus one 4-byte-per-pixel frame of the real screen (ABI 0.42, GUI-123: an app can hold a full-screen window buffer and the next one while it resizes; an interim rule until a later ADR replaces fixed per-process limits) (`NO_MEMORY`; the kernel may raise this for a program it starts itself: `tfs-server` for Argon2id (user/README.md), and a program it gives the screen by three 4-byte-per-pixel frames of the real screen instead, for the compositor's composition frame (GUI-097) and a maximized window's copy and staged next frame (GUI-123: 3 x 33 MB at 4K)), page tables included (DOS-038): the quota counts mapped pages plus the page-table pages the process's half owns, and a call that would create tables is checked with exactly those. Tables are not given back by `mem_unmap`, only when the process ends. `NO_MEMORY` also on memory exhaustion, including when a page table cannot be created (DOS-034). Quota, mapping and any rollback happen as one unit per address space: concurrent calls never exceed the limit together, and a failed call removes only its own pages (DOS-031) |
 | 5 | `mem_unmap` | `addr`, `len` (page-aligned) → removed page count. One TLB shootdown per 64 pages (DOS-037) |
-| 6 | `thread_create` | `entry`, `stack` (16-aligned), `arg` (becomes `rdi`) → thread id. At most 16 threads per process; `NO_MEMORY` also when the kernel lacks memory for the thread |
+| 6 | `thread_create` | `entry`, `stack` (16-aligned), `arg` (becomes `rdi`, `x0` on aarch64) → thread id. At most 16 threads per process; `NO_MEMORY` also when the kernel lacks memory for the thread |
 | 7 | `clock_get` | → monotonic time in nanoseconds since boot (TSC) |
 | 8 | `thread_exit` | Terminates the calling thread; if it was the last one, the process exits with code 0 |
-| 9 | `thread_set_base` | `which` (0 = FS, 1 = GS), `value` (in the user half, 0 is fine) → 0. The calling thread's base for `fs:`/`gs:` addressing (TLS). Another `which` or a value in the kernel half returns `INVALID_ARGUMENT` and changes nothing. A new thread starts at 0. The FSGSBASE instructions are off (DOS-029), so this is the only way (ADR-0017 requirement 6) |
+| 9 | `thread_set_base` | `which` (0 = FS, 1 = GS), `value` (in the user half, 0 is fine) → 0. The calling thread's base for `fs:`/`gs:` addressing (TLS). Another `which` or a value in the kernel half returns `INVALID_ARGUMENT` and changes nothing. A new thread starts at 0. The FSGSBASE instructions are off (DOS-029), so this is the only way (ADR-0017 requirement 6). On aarch64, 0 sets `tpidr_el0` and 1 is refused with `INVALID_ARGUMENT` |
 
 | 10 | `cap_derive` | `handle`, `rights`, `flags` → new handle. `rights` must be a subset of the handle's (`CAP_DENIED` otherwise); `TRANSFERABLE` may be dropped but not added, `ONCE` may be added. Derivation from an `ONCE` handle returns `CAP_DENIED`. Unknown bits, also above bit 31: `INVALID_ARGUMENT`. Full table, empty budget, depth 64 reached or no kernel memory: `NO_MEMORY`. The new capability is charged to the caller (creator pays) |
 | 11 | `cap_revoke` | `handle` (needs `REVOKE`) → number of capabilities freed. Frees every capability derived from it, in any process, but not the handle itself. When the call returns, none of them works (`CAP_REVOKED`) and nothing can be derived below the handle while it runs |
@@ -620,7 +633,7 @@ in limine.conf, files in `/boot/user/`); there is no filesystem in the kernel ye
 [arguments]` starts one by its file name, and `pair <service> <server> <client>` starts two that
 share a new endpoint (until there is an init process, this is how programs get connected).
 
-**The file** (`kernel/src/elf.rs`): ELF64, little-endian, System V ABI, for x86_64, one of two types:
+**The file** (`kernel/src/elf.rs`): ELF64, little-endian, System V ABI, for the machine the kernel runs on, one of two types:
 
 - `ET_DYN`, a static PIE (since ABI 0.43): the kernel loads it at a random page-aligned address (or
   at the segments' alignment, up to 2 MiB) between `0x4000_0000_0000` and `0x7000_0000_0000`, a new
@@ -648,7 +661,7 @@ Programs on `libtoren` pass `libtoren::window(offset)`, not a constant: the wind
 page for every process (docs/MEMORY.md, "Address randomization for programs").
 
 **The startup block**: the first thread starts with `rdi` = the address of a read-only page that
-holds the block (at a random address for every process; `rdi` is the only way to find it). Little-endian:
+holds the block (`x0` on aarch64; at a random address for every process, and this register is the only way to find it). Little-endian:
 
 | Offset | Size | Field |
 |---|---|---|

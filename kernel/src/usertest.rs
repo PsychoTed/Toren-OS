@@ -7,7 +7,6 @@
 use crate::process::{self, ExitStatus, Segment};
 use crate::mm::{MapFlags, PAGE_SIZE};
 
-#[cfg(target_arch = "x86_64")]
 pub mod fpu;
 
 /// Antal fel i användarläge som självtesten framkallat med flit (testläget
@@ -66,6 +65,13 @@ pub static LAST_FAULT: crate::sync::Mutex<Option<(u64, &'static str)>> = crate::
 
 /// Där testprogrammen läggs i sin adressrymd.
 const CODE: u64 = 0x40_0000;
+
+// The same programs for aarch64, and that of `fpu`.
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    include_str!("usertest/aarch64.s"),
+    expected_abi = const ((crate::syscall::ABI_MAJOR << 32) | crate::syscall::ABI_MINOR),
+);
 
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
@@ -514,28 +520,52 @@ core::arch::global_asm!(
     user_end = const crate::arch::paging::USER_END,
 );
 
-#[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
     static toren_ut_exit42_start: u8;
     static toren_ut_exit42_end: u8;
     static toren_ut_spin_start: u8;
+    #[cfg(target_arch = "aarch64")]
+    static toren_ut_daif: u8;
+    #[cfg(target_arch = "aarch64")]
+    static toren_ut_sysreg: u8;
+    #[cfg(target_arch = "aarch64")]
+    static toren_ut_counter: u8;
+    #[cfg(target_arch = "aarch64")]
+    static toren_ut_cache: u8;
+    #[cfg(target_arch = "aarch64")]
+    static toren_ut_hvc: u8;
+    #[cfg(target_arch = "aarch64")]
+    static toren_ut_brk: u8;
+    #[cfg(target_arch = "aarch64")]
+    static toren_ut_faults_end: u8;
     static toren_ut_spin_end: u8;
+    #[cfg(target_arch = "x86_64")]
     static toren_ut_hlt: u8;
+    #[cfg(target_arch = "x86_64")]
     static toren_ut_cli: u8;
+    #[cfg(target_arch = "x86_64")]
     static toren_ut_in: u8;
+    #[cfg(target_arch = "x86_64")]
     static toren_ut_int: u8;
     static toren_ut_ud: u8;
     static toren_ut_kread: u8;
     static toren_ut_wcode: u8;
     static toren_ut_xstack: u8;
+    #[cfg(target_arch = "x86_64")]
     static toren_ut_avx: u8;
+    #[cfg(target_arch = "x86_64")]
     static toren_ut_xgetbv: u8;
+    #[cfg(target_arch = "x86_64")]
     static toren_ut_mf: u8;
+    #[cfg(target_arch = "x86_64")]
     static toren_ut_cs32: u8;
+    #[cfg(target_arch = "x86_64")]
     static toren_ut_end: u8;
     static toren_ut_threxit_start: u8;
     static toren_ut_threxit_end: u8;
+    #[cfg(target_arch = "x86_64")]
     static toren_ut_rdgsbase_start: u8;
+    #[cfg(target_arch = "x86_64")]
     static toren_ut_rdgsbase_end: u8;
     static toren_ut_io_start: u8;
     static toren_ut_io_end: u8;
@@ -547,11 +577,17 @@ unsafe extern "C" {
     static toren_ut_tblom_end: u8;
     static toren_ut_tls_start: u8;
     static toren_ut_tls_end: u8;
+    #[cfg(target_arch = "x86_64")]
     static toren_ut_gsfault_start: u8;
+    #[cfg(target_arch = "x86_64")]
     static toren_ut_gsfault_end: u8;
+    #[cfg(target_arch = "x86_64")]
     static toren_ut_linux_start: u8;
+    #[cfg(target_arch = "x86_64")]
     static toren_ut_linux_end: u8;
+    #[cfg(target_arch = "x86_64")]
     static toren_ut_native_redirect_start: u8;
+    #[cfg(target_arch = "x86_64")]
     static toren_ut_native_redirect_end: u8;
 }
 
@@ -635,7 +671,6 @@ core::arch::global_asm!(
     ".text",
 );
 
-#[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
     static toren_ut_caps_start: u8;
     static toren_ut_caps_end: u8;
@@ -645,7 +680,6 @@ unsafe extern "C" {
 /// docs/ABI.md says, misuse gives the right error and nothing else, and the
 /// 255 capabilities the program leaves open are freed when it ends (no
 /// node, endpoint or budget left behind).
-#[cfg(target_arch = "x86_64")]
 pub fn test_user_caps() -> bool {
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
@@ -663,11 +697,6 @@ pub fn test_user_caps() -> bool {
     }
     drop(p);
     ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-pub fn test_user_caps() -> bool {
-    false
 }
 
 // ipcsrv / ipccli: a server and a client over one endpoint (handle in rdi).
@@ -764,7 +793,6 @@ core::arch::global_asm!(
     ".text",
 );
 
-#[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
     static toren_ut_ipcsrv_start: u8;
     static toren_ut_ipcsrv_end: u8;
@@ -777,7 +805,6 @@ unsafe extern "C" {
 /// A server and a client process over one endpoint the kernel gives them
 /// (receive to the server, send to the client): 100 round trips, misuse
 /// refused, `PEER_DEAD` when the server ends, and nothing left behind.
-#[cfg(target_arch = "x86_64")]
 pub fn test_user_ipc() -> bool {
     use crate::cap::{Endpoint, Object, rights};
     let threads = crate::sched::list().len();
@@ -826,11 +853,6 @@ pub fn test_user_ipc() -> bool {
         crate::test::line(format_args!("user_ipc client={:?} server={:?} blocked={:?} nodes={}->{} endpoints={}->{}", got.0, got.1, blocked, base.0, after.0, base.1, after.1));
     }
     ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-pub fn test_user_ipc() -> bool {
-    false
 }
 
 // ipcbench (0.5 step 5): the client half of a round-trip measurement against
@@ -886,7 +908,6 @@ core::arch::global_asm!(
     ".text",
 );
 
-#[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
     static toren_ut_ipcbench_start: u8;
     static toren_ut_ipcbench_end: u8;
@@ -898,7 +919,6 @@ unsafe extern "C" {
 /// under TCG); the mean includes it. Server on `server_cpu`, client on
 /// `client_cpu` (0.5 step 5, measurement only). `None` if a call failed, a
 /// process did not end as expected, or it took longer than 10 s.
-#[cfg(target_arch = "x86_64")]
 pub fn ipc_roundtrip_us(server_cpu: usize, client_cpu: usize) -> Option<(u32, u32)> {
     ipc_roundtrip(server_cpu, client_cpu, false).map(|v| (v >> 16, v & 0xFFFF))
 }
@@ -908,7 +928,6 @@ pub fn ipc_roundtrip_tsc(server_cpu: usize, client_cpu: usize) -> Option<u32> {
     ipc_roundtrip(server_cpu, client_cpu, true)
 }
 
-#[cfg(target_arch = "x86_64")]
 fn ipc_roundtrip(server_cpu: usize, client_cpu: usize, tsc: bool) -> Option<u32> {
     use crate::cap::{Endpoint, Object, rights};
     let ep = Endpoint::create()?;
@@ -937,11 +956,6 @@ fn ipc_roundtrip(server_cpu: usize, client_cpu: usize, tsc: bool) -> Option<u32>
         (Some(ExitStatus::Exited(v)), Some(ExitStatus::Exited(42))) if v != u32::MAX => Some(v),
         _ => None,
     }
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-pub fn ipc_roundtrip_us(_: usize, _: usize) -> Option<(u32, u32)> {
-    None
 }
 
 // syscallbench: what the way into the kernel and back costs. 20 batches of 1000 calls that do
@@ -983,7 +997,6 @@ pub fn syscall_tsc() -> Option<u32> {
 }
 
 /// Bytes från `start` till `end` (symboler i `.rodata` ovan).
-#[cfg(target_arch = "x86_64")]
 fn bytes(start: &'static u8, end: &'static u8) -> &'static [u8] {
     let (s, e) = (start as *const u8, end as *const u8);
     // SAFETY: båda symbolerna ligger i samma sektion, `start` före `end`.
@@ -1001,7 +1014,6 @@ fn run_wait(name: &'static str, code: &[u8], cpu: Option<usize>) -> Option<ExitS
 
 /// Ett program i ring 3: systemanrop, register som bevaras, ABI-version och
 /// `exit` med kod.
-#[cfg(target_arch = "x86_64")]
 pub fn test_user_mode() -> bool {
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
@@ -1013,7 +1025,6 @@ pub fn test_user_mode() -> bool {
 
 /// Timern avbryter ett program som aldrig gör systemanrop (vägen ring 3 ->
 /// avbrott -> ring 3 med `swapgs`), och programmet kör vidare till slutet.
-#[cfg(target_arch = "x86_64")]
 pub fn test_user_preempt() -> bool {
     let threads = crate::sched::list().len();
     let before = crate::arch::user::user_irqs();
@@ -1031,11 +1042,29 @@ pub fn test_user_preempt() -> bool {
 /// and a program whose `iretq` into ring 3 faults (DOS-204).
 /// AVX and `xgetbv` raise #UD (off, DOS-233), and an unmasked x87
 /// exception (#MF) ends only the program (SSE's #XM: `fpu::test_user_fpu`).
-#[cfg(target_arch = "x86_64")]
 pub fn test_user_faults() -> bool {
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
+    // On aarch64 the number is the exception class: interrupt masks and cache maintenance (0x18)
+    // and registers and calls that programs do not have (0) included.
+    // SAFETY: symbols from the assembly above; each case ends where the next one starts.
+    #[cfg(target_arch = "aarch64")]
+    let cases: [(&'static str, &'static u8, &'static u8, u8); 10] = unsafe {
+        [
+            ("user-daif", &toren_ut_daif, &toren_ut_sysreg, 0x18),
+            ("user-sysreg", &toren_ut_sysreg, &toren_ut_counter, 0),
+            ("user-counter", &toren_ut_counter, &toren_ut_cache, 0x18),
+            ("user-cache", &toren_ut_cache, &toren_ut_hvc, 0x18),
+            ("user-hvc", &toren_ut_hvc, &toren_ut_brk, 0),
+            ("user-brk", &toren_ut_brk, &toren_ut_ud, 0x3c),
+            ("user-ud", &toren_ut_ud, &toren_ut_kread, 0),
+            ("user-kread", &toren_ut_kread, &toren_ut_wcode, 0x24),
+            ("user-wcode", &toren_ut_wcode, &toren_ut_xstack, 0x24),
+            ("user-xstack", &toren_ut_xstack, &toren_ut_faults_end, 0x20),
+        ]
+    };
     // SAFETY: symboler från global_asm ovan (varje fel slutar vid nästa).
+    #[cfg(target_arch = "x86_64")]
     let cases: [(&'static str, &'static u8, &'static u8, u8); 12] = unsafe {
         [
             ("user-hlt", &toren_ut_hlt, &toren_ut_cli, 13),
@@ -1061,6 +1090,21 @@ pub fn test_user_faults() -> bool {
             ok = false;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        ok &= last_instruction();
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        ok &= bad_returns();
+    }
+    ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
+}
+
+/// Returns to user mode that the CPU refuses.
+#[cfg(target_arch = "x86_64")]
+fn bad_returns() -> bool {
+    let mut ok = true;
     // Sista sidan i användarhalvan: `mov eax, 2` (yield), `jmp` till de två
     // sista byten, där `syscall` ligger. Returadressen blir USER_END.
     let mut page = alloc::vec![0xCCu8; PAGE_SIZE as usize];
@@ -1086,7 +1130,25 @@ pub fn test_user_faults() -> bool {
         crate::test::line(format_args!("user_fault bad_iret got={:?}", got));
         ok = false;
     }
-    ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
+    ok
+}
+
+/// A system call in the user half's last instruction returns to the first address above it, which
+/// is an error in the program and nothing else.
+#[cfg(target_arch = "aarch64")]
+fn last_instruction() -> bool {
+    let mut page = alloc::vec![0u8; PAGE_SIZE as usize];
+    // mov x8, #2 (yield); b to the last instruction: svc #0
+    page[..8].copy_from_slice(&[0x48, 0x00, 0x80, 0xD2, 0xFE, 0x03, 0x00, 0x14]);
+    page[PAGE_SIZE as usize - 4..].copy_from_slice(&[0x01, 0x00, 0x00, 0xD4]);
+    let last = crate::arch::paging::USER_END - PAGE_SIZE;
+    let seg = Segment { vaddr: last, bytes: &page, pages: 1, flags: MapFlags::RX };
+    expect_user_fault();
+    let got = process::spawn("user-last", process::Personality::Native, &[seg], last, None).ok().and_then(|p| p.wait(10_000));
+    if got != Some(ExitStatus::Faulted(0x20)) {
+        crate::test::line(format_args!("user_fault last instruction got={:?}", got));
+    }
+    got == Some(ExitStatus::Faulted(0x20))
 }
 
 // kprobe: read the address in the startup argument, which must fault.
@@ -1158,12 +1220,15 @@ pub fn test_page_table_isolation() -> bool {
     ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+/// There is no isolation on aarch64, so the CPU must be one that does not need it.
+#[cfg(target_arch = "aarch64")]
 pub fn test_page_table_isolation() -> bool {
-    false
+    let s = crate::arch::security();
+    s.isolation == s.meltdown
 }
 
 /// The process that `process::start` sends to user mode with a bad SS.
+#[cfg(target_arch = "x86_64")]
 pub const BAD_IRET: &str = "user-bad-iret";
 
 /// Systemanrop med pekare: `debug_write` med en giltig text och med pekare
@@ -1172,7 +1237,6 @@ pub const BAD_IRET: &str = "user-bad-iret";
 /// (alla ska ge `INVALID_ARGUMENT` utan fel i kärnan), och `clock_get` som
 /// aldrig går bakåt. Programmet avslutas med 42 bara om alla svar stämmer,
 /// och texten som skrevs är exakt `hello\n` (fångad, inte till konsolen).
-#[cfg(target_arch = "x86_64")]
 pub fn test_user_io() -> bool {
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
@@ -1236,7 +1300,6 @@ fn copy_checks() -> bool {
 /// tråd som skriver en flagga och avslutar sig själv, och `exit` medan en
 /// annan tråd snurrar: processen räknas som slut först när alla trådar
 /// avslutats. Inget minne läcker.
-#[cfg(target_arch = "x86_64")]
 pub fn test_user_mem() -> bool {
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
@@ -1251,7 +1314,6 @@ pub fn test_user_mem() -> bool {
 
 /// Program på alla kärnor samtidigt (TSS, kärnstack och GS-bas per kärna):
 /// två per kärna, nålade, alla avslutas med rätt kod och inget minne läcker.
-#[cfg(target_arch = "x86_64")]
 pub fn test_user_smp() -> bool {
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
@@ -1278,7 +1340,6 @@ pub fn test_user_smp() -> bool {
 /// precis efter ett segment och på 0. Varje fall ska ge exakt det väntade
 /// felet. Därefter `spawn` med felaktiga avbilder: inget minne tas och ingen
 /// tråd skapas.
-#[cfg(target_arch = "x86_64")]
 pub fn test_user_image() -> bool {
     use crate::arch::paging::USER_END;
     use crate::mm::addrspace::USER_MIN;
@@ -1424,7 +1485,6 @@ pub fn test_fsgsbase() -> bool {
 /// samtidigt. Varje process ska sluta med `Exited(0)` och 0 trådar; förut
 /// kunde två trådar båda tro att de inte var sist och lämna processen utan
 /// status (då ger `wait` `None`).
-#[cfg(target_arch = "x86_64")]
 pub fn test_thread_exit_race() -> bool {
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
@@ -1464,7 +1524,6 @@ pub fn test_thread_exit_race() -> bool {
 /// så programmet får NO_MEMORY och kärnan kör vidare. Felet injiceras för
 /// exakt den storleken (3001 byte, ingen annan kod allokerar just den) och
 /// bara en gång; nästa anrop lyckas.
-#[cfg(target_arch = "x86_64")]
 pub fn test_debug_write_oom() -> bool {
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
@@ -1487,7 +1546,6 @@ pub fn test_debug_write_oom() -> bool {
 /// felkoden ska vara NO_MEMORY som vid annan minnesbrist, inget ska ligga
 /// kvar, och samma anrop ska lyckas när minnet räcker igen. Felet injiceras
 /// först när programmet kört igång (dess egna tabeller är redan skapade).
-#[cfg(target_arch = "x86_64")]
 pub fn test_mem_map_table_oom() -> bool {
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
@@ -1523,7 +1581,6 @@ pub fn test_mem_map_table_oom() -> bool {
 /// switches and interrupts, and an exception with the user's GS base set is
 /// handled correctly (DOS-029). Once pinned to each CPU (main thread) and
 /// once unpinned.
-#[cfg(target_arch = "x86_64")]
 pub fn test_user_tls() -> bool {
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
@@ -1539,15 +1596,18 @@ pub fn test_user_tls() -> bool {
         }
         ok &= crate::sched::wait_threads(threads, 3000);
     }
-    // An exception with the user's GS base set (once: every `USER_FAULT`
-    // is counted by test mode and lands in the 32-entry event log).
-    // SAFETY: symbols from the global_asm above.
-    let gsfault = unsafe { bytes(&toren_ut_gsfault_start, &toren_ut_gsfault_end) };
-    EXPECTED_FAULTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    let got = run_wait("user-gsfault", gsfault, None);
-    if got != Some(ExitStatus::Faulted(6)) {
-        crate::test::line(format_args!("user_tls gsfault got={:?}", got));
-        ok = false;
+    #[cfg(target_arch = "x86_64")]
+    {
+        // An exception with the user's GS base set (once: every `USER_FAULT`
+        // is counted by test mode and lands in the 32-entry event log).
+        // SAFETY: symbols from the global_asm above.
+        let gsfault = unsafe { bytes(&toren_ut_gsfault_start, &toren_ut_gsfault_end) };
+        EXPECTED_FAULTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let got = run_wait("user-gsfault", gsfault, None);
+        if got != Some(ExitStatus::Faulted(6)) {
+            crate::test::line(format_args!("user_tls gsfault got={:?}", got));
+            ok = false;
+        }
     }
     ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
 }
@@ -1622,60 +1682,8 @@ pub fn test_ist() -> bool {
     gates && stacks
 }
 
-// The programs above are x86-64 code. Until they are ported these tests fail on other
-// architectures (tests/aarch64-selftests.txt): a test that did not run must not pass.
-#[cfg(not(target_arch = "x86_64"))]
-pub fn test_user_mode() -> bool {
-    false
-}
-#[cfg(not(target_arch = "x86_64"))]
-pub fn test_user_preempt() -> bool {
-    false
-}
-#[cfg(not(target_arch = "x86_64"))]
-pub fn test_user_faults() -> bool {
-    false
-}
-#[cfg(not(target_arch = "x86_64"))]
-pub fn test_user_smp() -> bool {
-    false
-}
-#[cfg(not(target_arch = "x86_64"))]
-pub fn test_user_io() -> bool {
-    false
-}
-#[cfg(not(target_arch = "x86_64"))]
-pub fn test_user_mem() -> bool {
-    false
-}
-#[cfg(not(target_arch = "x86_64"))]
-pub fn test_ist() -> bool {
-    false
-}
-#[cfg(not(target_arch = "x86_64"))]
-pub fn test_user_image() -> bool {
-    false
-}
-#[cfg(not(target_arch = "x86_64"))]
-pub fn test_fsgsbase() -> bool {
-    false
-}
-#[cfg(not(target_arch = "x86_64"))]
-pub fn test_thread_exit_race() -> bool {
-    false
-}
-#[cfg(not(target_arch = "x86_64"))]
-pub fn test_debug_write_oom() -> bool {
-    false
-}
-#[cfg(not(target_arch = "x86_64"))]
-pub fn test_mem_map_table_oom() -> bool {
-    false
-}
-#[cfg(not(target_arch = "x86_64"))]
-pub fn test_user_tls() -> bool {
-    false
-}
+// Waits for Linux programs on aarch64 (tests/aarch64-selftests.txt): a test that did not run must
+// not pass.
 #[cfg(not(target_arch = "x86_64"))]
 pub fn test_personality() -> bool {
     false

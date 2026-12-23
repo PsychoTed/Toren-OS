@@ -1,7 +1,7 @@
 //! Test program for the kernel's ELF loader (boot module `elftest`).
 //!
 //! It checks what the loader promises (docs/ABI.md, "Process startup"): the
-//! startup block in `rdi`, initialized data, zeroed `.bss`, read-only data,
+//! startup block in the first argument register, initialized data, zeroed `.bss`, read-only data,
 //! and the arguments. Started by `pair` it finds a capability named `test`
 //! and becomes the server (RECEIVE) or the client (SEND + GRANT) of a short
 //! IPC exchange that also passes a notification capability and a shared
@@ -15,7 +15,9 @@
 #![no_main]
 
 mod code;
+#[cfg(target_arch = "x86_64")]
 mod upcall;
+#[cfg(target_arch = "x86_64")]
 mod vm;
 
 use core::arch::asm;
@@ -93,9 +95,16 @@ fn syscall6(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> (u64, u6
     let (status, value);
     // SAFETY: the native ABI (docs/ABI.md): the kernel validates every
     // argument and clobbers only rcx and r11 besides rax and rdx.
+    #[cfg(target_arch = "x86_64")]
     unsafe {
         asm!("syscall", inlateout("rax") nr => status, in("rdi") a, in("rsi") b, inlateout("rdx") c => value,
              in("r10") d, in("r8") e, in("r9") f, out("rcx") _, out("r11") _, options(nostack));
+    }
+    // SAFETY: as above, and no register but x0 and x1 changes.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        asm!("svc #0", in("x8") nr, inlateout("x0") a => status, inlateout("x1") b => value,
+             in("x2") c, in("x3") d, in("x4") e, in("x5") f, options(nostack));
     }
     (status, value)
 }
@@ -379,6 +388,9 @@ fn demand_probe(last: &[u8]) -> ! {
             b"below" => {
                 page.sub(1).read_volatile();
             }
+            #[cfg(target_arch = "aarch64")]
+            _ => asm!("br {}", in(reg) page, options(noreturn)),
+            #[cfg(target_arch = "x86_64")]
             _ => asm!("jmp {}", in(reg) page, options(noreturn)),
         }
     }
@@ -391,7 +403,13 @@ unsafe extern "C" {
 }
 
 // A thread starts with an aligned stack, and a function expects one after a call.
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(".hidden thread_entry", ".global thread_entry", "thread_entry:", "bl {}", "udf #0", sym other_thread);
+#[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(".hidden thread_entry", ".global thread_entry", "thread_entry:", "call {}", "ud2", sym other_thread);
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(".hidden demand_entry", ".global demand_entry", "demand_entry:", "bl {}", "udf #0", sym demand_thread);
+#[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(".hidden demand_entry", ".global demand_entry", "demand_entry:", "call {}", "ud2", sym demand_thread);
 
 fn u32_at(b: &[u8], off: usize) -> u32 {
@@ -425,6 +443,81 @@ impl Msg {
 }
 
 // The entry point. The relocation code is the same as in `libtoren::entry!`.
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".global _start",
+    ".type _start,@function",
+    "_start:",
+    // As for x86-64 below: x0 holds the startup block, and the relocations are
+    // R_AARCH64_RELATIVE (1027).
+    ".hidden _DYNAMIC",
+    ".hidden __ehdr_start",
+    "adrp x1, _DYNAMIC",
+    "add x1, x1, :lo12:_DYNAMIC",
+    "adrp x2, __ehdr_start",
+    "add x2, x2, :lo12:__ehdr_start",
+    "mov x3, xzr",
+    "mov x4, xzr",
+    "2:",
+    "ldp x5, x6, [x1], #16",
+    "cmp x5, #7",
+    "csel x3, x6, x3, eq",
+    "cmp x5, #8",
+    "csel x4, x6, x4, eq",
+    "cbnz x5, 2b",
+    "add x3, x3, x2",
+    "add x4, x4, x3",
+    "3:",
+    "cmp x3, x4",
+    "b.hs 4f",
+    "ldp x5, x6, [x3]",
+    "cmp x6, #1027",
+    "b.ne 5f",
+    "ldr x7, [x3, #16]",
+    "add x7, x7, x2",
+    "str x7, [x5, x2]",
+    "add x3, x3, #24",
+    "b 3b",
+    "5:",
+    "udf #0",
+    "4:",
+    // PT_GNU_RELRO
+    "ldr x3, [x2, #32]",
+    "add x3, x3, x2",
+    "ldrh w4, [x2, #56]",
+    "movz w6, #0xe552",
+    "movk w6, #0x6474, lsl #16",
+    "6:",
+    "cbz w4, 5b",
+    "ldr w5, [x3]",
+    "cmp w5, w6",
+    "b.eq 7f",
+    "add x3, x3, #56",
+    "sub w4, w4, #1",
+    "b 6b",
+    "7:",
+    "mov x9, x0",
+    "ldr x0, [x3, #16]",
+    "ldr x1, [x3, #40]",
+    "add x1, x1, x0",
+    "and x0, x0, #-4096",
+    "and x1, x1, #-4096",
+    "sub x1, x1, x0",
+    "add x0, x0, x2",
+    "mov x2, xzr",
+    "mov x3, xzr",
+    "mov x4, xzr",
+    "mov x5, xzr",
+    "mov x8, #48",
+    "svc #0",
+    "cbnz x0, 5b",
+    "mov x0, x9",
+    "bl {entry}",
+    "udf #0",
+    entry = sym start,
+);
+
+#[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
     ".global _start",
     ".type _start,@function",
@@ -601,18 +694,24 @@ extern "C" fn start(startup: *const u8) -> ! {
         }
         if &e[..len] == b"new-code" {
             let right = u64::from(u32_at(e, 24));
+            #[cfg(target_arch = "x86_64")]
             if let Some(what) = args.strip_prefix(b"upcall ") {
                 upcall::probe(right, what);
             }
             code::probe(right, args.strip_prefix(b"code ").unwrap_or(b""));
         }
+        #[cfg(target_arch = "x86_64")]
         if &e[..len] == b"vm-creator" {
             vm::probe(u64::from(u32_at(e, 24)), args.strip_prefix(b"vm ").unwrap_or(b""));
         }
         if &e[..len] == b"pci-device" {
             if args == b"pci-fault" {
-                // SAFETY: deliberately raise #UD in this test process.
+                // SAFETY: deliberately run an undefined instruction in this test process.
+                #[cfg(target_arch = "x86_64")]
                 unsafe { asm!("ud2", options(noreturn, nostack)) };
+                // SAFETY: as above.
+                #[cfg(target_arch = "aarch64")]
+                unsafe { asm!("udf #0", options(noreturn, nostack)) };
             }
             let handle = u64::from(u32_at(e, 24));
             if args == b"pci-irq" || args == b"pci-irq-storm" {
