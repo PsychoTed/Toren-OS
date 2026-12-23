@@ -131,7 +131,6 @@ def windows(screen):
 
 
 def test(toren):
-    toren.wait_for(b"toren:/>")
     toren.type_line("session --desktop gui-control-server")
     toren.wait_for(b"gui-control-server: powerbox connected")
     # The menu opens on the terminal.
@@ -176,8 +175,10 @@ def test(toren):
 
 def main():
     with socket.socket(socket.AF_UNIX) as monitor, tempfile.TemporaryDirectory() as folder:
-        monitor.connect(sys.argv[1])
         toren = Toren(monitor, Path(sys.argv[2]), folder)
+        # QEMU has made the socket by then, which it may not have yet when this starts.
+        toren.wait_for(b"toren:/>", 120)
+        monitor.connect(sys.argv[1])
         try:
             test(toren)
         except TimeoutError as error:
