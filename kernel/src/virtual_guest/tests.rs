@@ -579,7 +579,8 @@ fn run_timer(guest: &mut X86Vcpu<Host>) -> X86VcpuResult {
                 Ok(()) => guest.finish_msr_access(None)?,
                 Err(_) => return unexpected_exit(X86VmExit::MsrWrite { addr, value }),
             },
-            X86VmExit::Halt => halted = true,
+            // An interrupt that came before the `hlt` still waits to be delivered (DOS-261).
+            X86VmExit::Halt => halted = !guest.has_pending_event(),
             X86VmExit::Hypercall { nr: GUEST_RESULT, .. } if fired && apic.read(0x812) == Ok(0) => return Ok(()),
             X86VmExit::Nothing | X86VmExit::PreemptionTimer => {}
             exit => return unexpected_exit(exit),
