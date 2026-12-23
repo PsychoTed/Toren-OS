@@ -16,25 +16,26 @@ macro_rules! out {
 }
 
 /// Bytes received in one call: the shell's stack is small.
-const PIECE: usize = 1024;
+pub(super) const PIECE: usize = 1024;
 /// A longer page is cut here: nobody reads more on a console.
 const PAGE_MAX: usize = 256 * 1024;
 /// How long a server may say nothing.
 const SILENCE_NS: u64 = 30 * SECOND;
 
 /// A socket of `net-service`. It ends with the value.
-struct Socket(OwnedHandle);
+pub(super) struct Socket(OwnedHandle);
 
 impl Socket {
-    fn open(service: Endpoint) -> Result<Self, u32> {
-        let kind = np::TCP.to_le_bytes();
+    /// `kind`: `np::TCP` or `np::UDP`.
+    pub(super) fn open(service: Endpoint, kind: u32) -> Result<Self, u32> {
+        let kind = kind.to_le_bytes();
         let mut buffer = [0; HEADER_SIZE + 8];
         let request = (np::PROTOCOL, np::VERSION, np::OPEN);
         let (_, socket) = call_with(service, request, &kind, None, &mut [], &mut buffer)?;
         socket.map(Self).ok_or(BROKEN)
     }
 
-    fn ask(
+    pub(super) fn ask(
         &self,
         op: u32,
         payload: &[u8],
@@ -49,7 +50,7 @@ impl Socket {
     }
 
     /// All of `data` that there is room for, with how much that was.
-    fn send(&self, data: &[u8]) -> Result<usize, u32> {
+    pub(super) fn send(&self, data: &[u8]) -> Result<usize, u32> {
         let mut taken = [0; 4];
         let data = &data[..data.len().min(PIECE)];
         self.ask(np::SEND, data, None, &mut taken)?;
@@ -57,7 +58,7 @@ impl Socket {
     }
 }
 
-enum Stop {
+pub(super) enum Stop {
     CtrlC,
     Error(u32),
 }
@@ -66,6 +67,12 @@ impl From<u32> for Stop {
     fn from(code: u32) -> Self {
         Self::Error(code)
     }
+}
+
+/// When a server that says nothing from now on has been silent for too long.
+fn silence() -> Result<u64, u32> {
+    let now = clock_get().map_err(|_| BROKEN)?;
+    Ok(now.saturating_add(SILENCE_NS))
 }
 
 impl Shell {
@@ -96,10 +103,8 @@ impl Shell {
 
     fn show_page(&mut self, service: Endpoint, page: Page<'_>) -> Result<(), Stop> {
         let address = address_of(service, page.host)?;
-        let socket = Socket::open(service)?;
-        let share = self.wake.0.derive(rights::SEND, flags::TRANSFERABLE);
-        let bell = share.map_err(|_| BROKEN)?;
-        socket.ask(np::WATCH, &NET.to_le_bytes(), Some(bell), &mut [])?;
+        let socket = Socket::open(service, np::TCP)?;
+        self.watch(&socket)?;
         let remote = np::encode_remote(address, page.port);
         socket.ask(np::CONNECT, &remote, None, &mut [])?;
 
@@ -108,7 +113,7 @@ impl Shell {
         for part in ["GET ", path, " HTTP/1.0\r\nHost: ", page.place, "\r\n\r\n"] {
             let mut part = part.as_bytes();
             while !part.is_empty() {
-                let sent = self.wait_for_net(|| socket.send(part))?;
+                let sent = self.wait_for_net(silence()?, || socket.send(part))?;
                 part = part.get(sent..).ok_or(BROKEN)?;
             }
         }
@@ -118,7 +123,9 @@ impl Shell {
         let mut piece = [0; PIECE];
         let most = (PIECE as u32).to_le_bytes();
         while total < PAGE_MAX {
-            let count = self.wait_for_net(|| socket.ask(np::RECEIVE, &most, None, &mut piece))?;
+            let count = self.wait_for_net(silence()?, || {
+                socket.ask(np::RECEIVE, &most, None, &mut piece)
+            })?;
             if count == 0 {
                 break;
             }
@@ -135,12 +142,21 @@ impl Shell {
         Ok(())
     }
 
-    /// Tries again every time that the socket has something new, until it is not `ERR_WAIT`.
-    fn wait_for_net(
+    /// Asks to be woken when `socket` has something new.
+    pub(super) fn watch(&self, socket: &Socket) -> Result<(), u32> {
+        let share = self.wake.0.derive(rights::SEND, flags::TRANSFERABLE);
+        let bell = share.map_err(|_| BROKEN)?;
+        let watched = socket.ask(np::WATCH, &NET.to_le_bytes(), Some(bell), &mut []);
+        watched.map(|_| ())
+    }
+
+    /// Tries again every time that the socket has something new, until it is not `ERR_WAIT`, or
+    /// `ERR_TIMEOUT` at the time `end`.
+    pub(super) fn wait_for_net(
         &mut self,
+        end: u64,
         mut attempt: impl FnMut() -> Result<usize, u32>,
     ) -> Result<usize, Stop> {
-        let end = clock_get().map_err(|_| BROKEN)?.saturating_add(SILENCE_NS);
         loop {
             if self.read_keys_with(true).1 {
                 return Err(Stop::CtrlC);

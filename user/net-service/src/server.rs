@@ -332,8 +332,9 @@ fn serve_clients(
                 answer(CLIENT, token, &status, &[]);
                 continue;
             }
-            (np::OPEN, kind) if kind == np::TCP.to_le_bytes() => {
-                doors.open(stack, wake, token, badge, now);
+            (np::OPEN, &[a, b, c, d]) => {
+                let kind = u32::from_le_bytes([a, b, c, d]);
+                doors.open(stack, wake, token, (kind, badge), now);
                 continue;
             }
             (np::RESOLVE, _) if missing(np::rights::CONNECT) => Err(np::ERR_RIGHT),

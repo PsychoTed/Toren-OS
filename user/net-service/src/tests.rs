@@ -48,6 +48,8 @@ pub struct Net {
     room: usize,
     /// Frames with TCP, for the machine in `crate::tcp_tests`.
     pub tcp: Vec<Vec<u8>>,
+    /// Other datagrams: to whom and which port, from which port, and what.
+    pub datagrams: Vec<(Ipv4Address, u16, u16, Vec<u8>)>,
 }
 
 impl Net {
@@ -69,6 +71,7 @@ impl Net {
             late: vec![],
             room: usize::MAX,
             tcp: vec![],
+            datagrams: vec![],
         }
     }
 
@@ -101,7 +104,13 @@ impl Net {
         self.udp_from(ROUTER, to, ports, payload);
     }
 
-    fn udp_from(&mut self, from: Ipv4Address, to: Ipv4Address, ports: (u16, u16), payload: &[u8]) {
+    pub fn udp_from(
+        &mut self,
+        from: Ipv4Address,
+        to: Ipv4Address,
+        ports: (u16, u16),
+        payload: &[u8],
+    ) {
         let repr = UdpRepr {
             src_port: ports.0,
             dst_port: ports.1,
@@ -152,7 +161,12 @@ impl Net {
                             67 => self.answer_dhcp(udp.payload()),
                             53 => self.answer_dns(packet.dst_addr(), udp.src_port(), udp.payload()),
                             123 => self.answer_time(packet.dst_addr(), &udp),
-                            port => panic!("unexpected port {port}"),
+                            port => self.datagrams.push((
+                                packet.dst_addr(),
+                                port,
+                                udp.src_port(),
+                                udp.payload().to_vec(),
+                            )),
                         }
                     }
                     IpProtocol::Icmp => {
@@ -301,7 +315,7 @@ pub fn chance(now: u64) -> impl FnMut(&mut [u8; 16]) -> bool {
 }
 
 /// Runs the stack on its own timers until `until`, or until a request is done.
-fn run(
+pub fn run(
     stack: &mut Stack,
     net: &mut Net,
     now: &mut u64,

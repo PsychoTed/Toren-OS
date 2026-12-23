@@ -40,6 +40,10 @@ mod tcp;
 mod tcp_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(any(test, target_os = "none"))]
+mod udp;
+#[cfg(test)]
+mod udp_tests;
 
 #[cfg(target_os = "none")]
 libtoren::entry!(server::run);
