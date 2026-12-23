@@ -1,0 +1,30 @@
+[package]
+name = "toren-tls"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "zeroize"] }
+hmac = { version = "0.13", default-features = false }
+libcrux-ml-kem = { version = "0.0.13", default-features = false, features = ["mlkem768"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
+p384 = { version = "0.14", default-features = false, features = ["ecdsa"] }
+rsa = { version = "0.10", default-features = false, features = ["encoding", "pkcs1v15"] }
+rustls = { version = "0.23.49", default-features = false, features = ["custom-provider"] }
+sha2 = { version = "0.11", default-features = false }
+webpki-roots = "1"
+x25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
+zeroize = { version = "1.9", default-features = false }
+
+[target.'cfg(target_os = "none")'.dependencies]
+libtoren = { path = "../libtoren" }
+
+[target.'cfg(not(target_os = "none"))'.dependencies]
+getrandom = "0.4"
+
+# The other side in the tests has none of the code above but rustls itself.
+[dev-dependencies]
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+proptest = { version = "1.12", default-features = false, features = ["std"] }

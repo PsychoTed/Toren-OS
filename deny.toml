@@ -2,7 +2,7 @@
 yanked = "deny"
 
 [licenses]
-allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "Unicode-3.0"]
+allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0"]
 
 # These licenses are required by the existing font and Linux demo.
 [[licenses.exceptions]]
@@ -42,6 +42,11 @@ allow = ["0BSD"]
 [[licenses.exceptions]]
 name = "managed"
 allow = ["0BSD"]
+
+# The list of certificate authorities for TLS (ADR-0059), which is data from Mozilla.
+[[licenses.exceptions]]
+name = "webpki-roots"
+allow = ["CDLA-Permissive-2.0"]
 
 # Fuzz-only dependencies carry additional permissive licenses.
 [[licenses.exceptions]]
