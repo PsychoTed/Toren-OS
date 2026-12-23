@@ -100,6 +100,40 @@ fn smoke_that_follows_the_mouse() {
     assert!(running.status().success());
 }
 
+/// With the usual library for the keyboard, which reads the keymap.
+#[test]
+fn what_is_typed() {
+    let mut running = start("weston-eventdemo", &["--log-key"]);
+    assert!(running.run(|w| w.open.iter().any(|(_, s)| s.pictures > 0)));
+    let window = running.windows.open[0].0;
+    running.client.focus(window, true);
+    // Shift, and then å, @ with the right Alt, and a on a Swedish keyboard.
+    for (code, pressed) in [
+        (0x2a, true),
+        (0x2a, false),
+        (0x1a, true),
+        (0x1a, false),
+        (0x138, true),
+        (0x03, true),
+        (0x03, false),
+        (0x138, false),
+        (0x1e, true),
+        (0x1e, false),
+    ] {
+        running.client.key(window, code, pressed, 1);
+    }
+    running.client.ask_to_close(window);
+    assert!(!running.run(|_| false));
+    let written = running.written();
+    let typed: Vec<_> = (written.lines())
+        .filter(|line| line.contains("pressed"))
+        .filter_map(|line| line.split("unicode: ").nth(1)?.split(',').next())
+        .collect();
+    // The keys without a character have the numbers of their symbols.
+    assert_eq!(typed, ["65505", "229", "65027", "64", "97"], "{written}");
+    assert!(running.status().success());
+}
+
 /// Two windows, which change in the middle once they were seen. One is closed, and then the other.
 #[test]
 fn our_own() {

@@ -6,9 +6,10 @@
 
 use super::group::{Group, HasOpenFiles};
 use super::memory::{Memory, is_in_memory};
-use crate::files::{Hold, Object};
-use crate::{Address, Connection, End, HostError, Listener, Node, Peer, Pipes};
+use crate::files::{Hold, Object, Open};
+use crate::{Address, Connection, End, HostError, Listener, Node, Passed, Peer, Pipes};
 use alloc::vec::Vec;
+use linux_raw_sys::general::{F_SEAL_GROW, F_SEAL_SEAL, F_SEAL_SHRINK, F_SEAL_WRITE};
 
 /// The most connections at a time, with those that wait.
 const MAX_PROGRAMS: usize = 32;
@@ -105,14 +106,53 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         FromProgram::Data(received.bytes, files)
     }
 
-    /// How many bytes were taken, 0 without room. `Broken` if the program does not read any more.
-    pub fn send_to(&mut self, program: &WindowProgram, data: &[u8]) -> Result<usize, HostError> {
+    /// How many bytes were taken, 0 without room. `Broken` if the program does not read any more. The files go with
+    /// the first byte, for reading only, and the caller keeps them too.
+    pub fn send_to(
+        &mut self,
+        program: &WindowProgram,
+        data: &[u8],
+        files: &[Node],
+    ) -> Result<usize, HostError> {
         if data.is_empty() {
             return Ok(0);
         }
-        let sent = self.pipes.write(program.0.send, data, &mut Vec::new())?;
+        let mut passed = Vec::new();
+        for node in files {
+            self.memories.hold(*node);
+            passed.push(Passed(Open {
+                object: Object::File(*node),
+                flags: 0,
+                shared: self.files.open_files().open(0),
+                listing: None,
+            }));
+        }
+        let holds: Vec<Hold> = passed.iter().flat_map(|passed| passed.0.holds()).collect();
+        let sent = self.pipes.write(program.0.send, data, &mut passed);
+        if !matches!(sent, Ok(Some(_))) {
+            holds.into_iter().for_each(|hold| self.release(hold));
+        }
         self.changes = self.changes.wrapping_add(1);
-        Ok(sent.unwrap_or(0))
+        Ok(sent?.unwrap_or(0))
+    }
+
+    /// A file in memory with this text and a zero after it, which nobody can change. Held until
+    /// [`Group::release_window_file`].
+    pub fn create_window_text(&mut self, text: &str) -> Result<Node, HostError> {
+        let file = self.memories.create(0o400, 0, 0);
+        let mut data = Vec::from(text);
+        data.push(0);
+        let seals = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
+        let written = match self.memories.write(file, 0, &data) {
+            Ok(n) if n == data.len() => self.memories.add_seals(file, seals),
+            Ok(_) => Err(HostError::NoMemory),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = written {
+            self.release_window_file(file);
+            return Err(e);
+        }
+        Ok(file)
     }
 
     pub fn disconnect_window_program(&mut self, program: WindowProgram) {

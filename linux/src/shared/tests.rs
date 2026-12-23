@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::group::Group;
+use super::memory::tests::{Bytes, ROOM};
 use super::wire::{Call, Wire};
-use super::{BadRequest, Channel, FromProgram, HasOpenFiles, Member, Memory};
+use super::{BadRequest, Channel, FromProgram, HasOpenFiles, Member};
 use crate::files::{Hold, Object, Open};
 use crate::ram::{OpenFiles, Tree};
 use crate::*;
@@ -18,27 +19,9 @@ impl HasOpenFiles for Tree {
     }
 }
 
-struct NoMemory;
-
-impl Memory for NoMemory {
-    fn new(_: u64) -> Option<NoMemory> {
-        None
-    }
-
-    fn read(&self, _: u64, _: &mut [u8]) -> Result<(), HostError> {
-        Err(HostError::Io)
-    }
-
-    fn write(&self, _: u64, _: &[u8]) -> Result<(), HostError> {
-        Err(HostError::Io)
-    }
-
-    fn take_writers(&mut self) {}
-}
-
 /// A process of a group that is in the same program.
 #[derive(Clone)]
-struct Near(Rc<RefCell<Group<Tree, NoMemory>>>, u32);
+struct Near(Rc<RefCell<Group<Tree, Bytes>>>, u32);
 
 impl Channel for Near {
     fn call(&mut self, request: &[u8], answer: &mut Vec<u8>) {
@@ -288,7 +271,8 @@ fn windows() {
             FromProgram::Data(5, files)
         );
         assert_eq!(group.receive_from(&server, &mut buf), FromProgram::Nothing);
-        // This host has no memory, but looks at the size first.
+        // Without memory, but it looks at the size first.
+        ROOM.set(0);
         let too_long = group.map_window_file(file, 0, 5001).map(|_| ());
         assert_eq!(too_long, Err(HostError::TooLarge));
         let mapped = group.map_window_file(file, 0, 5000).map(|_| ());
@@ -298,18 +282,51 @@ fn windows() {
     }
     let seen = program.sleep(u64::MAX);
     assert_eq!(program.sleep(seen), seen);
-    assert_eq!(near.0.borrow_mut().send_to(&server, b"answer"), Ok(6));
+    assert_eq!(near.0.borrow_mut().send_to(&server, b"answer", &[]), Ok(6));
     assert_eq!(near.0.borrow_mut().woken(), [0]);
     assert!(program.is_ready(Source::PipeReadable(connection.receive)));
+    // A text that the program can only read.
+    assert_eq!(
+        near.0.borrow_mut().create_window_text("keys"),
+        Err(HostError::NoMemory)
+    );
+    ROOM.set(1 << 20);
+    let text = near.0.borrow_mut().create_window_text("keys").unwrap();
+    {
+        let mut group = near.0.borrow_mut();
+        assert_eq!(group.send_to(&server, b"k", &[text]), Ok(1));
+        group.release_window_file(text);
+    }
+    let mut buf = [0; 9];
+    let read = program.read(connection.receive, &mut buf).unwrap().unwrap();
+    assert_eq!((read.bytes, &buf[..7]), (7, &b"answerk"[..]));
+    let [Passed(open)] = &read.passed[..] else {
+        panic!("{read:?}");
+    };
+    assert_eq!((&open.object, open.flags), (&Object::File(text), 0));
+    assert_eq!(program.read_file(text, 0, &mut buf), Ok(5));
+    assert_eq!(&buf[..5], b"keys\0");
+    assert!(program.write_file(text, 0, b"x").is_err());
+    program.release_open(open.shared);
+    Files::release(&mut program, text);
+    program.flush();
     // Without room.
-    let full = near.0.borrow_mut().send_to(&server, &[1; 70000]).unwrap();
-    assert_eq!(near.0.borrow_mut().send_to(&server, b"x"), Ok(0));
+    let full = near
+        .0
+        .borrow_mut()
+        .send_to(&server, &[1; 70000], &[])
+        .unwrap();
+    assert_eq!(near.0.borrow_mut().send_to(&server, b"x", &[]), Ok(0));
+    let text = near.0.borrow_mut().create_window_text("x").unwrap();
+    assert_eq!(near.0.borrow_mut().send_to(&server, b"x", &[text]), Ok(0));
+    near.0.borrow_mut().release_window_file(text);
+    assert!(near.0.borrow().memories_are_empty());
     near.0.borrow_mut().windows_have_news();
     let read = program
         .read(connection.receive, &mut [0; 70000])
         .unwrap()
         .unwrap();
-    assert_eq!(read.bytes, full + 6);
+    assert_eq!(read.bytes, full);
     assert!(near.0.borrow_mut().windows_have_news());
 
     Pipes::release(&mut program, connection.send, End::Write);
@@ -317,7 +334,7 @@ fn windows() {
     program.flush();
     let mut group = near.0.borrow_mut();
     assert_eq!(group.receive_from(&server, &mut [0; 9]), FromProgram::End);
-    assert_eq!(group.send_to(&server, b"x"), Err(HostError::Broken));
+    assert_eq!(group.send_to(&server, b"x", &[]), Err(HostError::Broken));
     group.disconnect_window_program(server);
     assert_eq!(group.holds(0), 0);
 }

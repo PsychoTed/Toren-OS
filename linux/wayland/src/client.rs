@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+mod keys;
 mod seat;
 
 use crate::surface::{
     Area, Buffer, Limits, MAX_SIDE, Next, Pool, Shell, State, Surface, add, clip,
 };
 use crate::wire::{Arguments, Malformed, event, request};
-use crate::{Host, Rect, Screen, States, Window, Wish};
+use crate::{Host, Layout, Rect, Screen, States, Window, Wish};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use keys::Keys;
 use seat::Pointer;
 pub use seat::{Button, PointerEvent};
 
@@ -20,6 +22,8 @@ const SERVERS: u32 = 0xff00_0000;
 const MAX_OBJECTS: usize = 4096;
 /// Open files that no request has taken yet.
 const MAX_FILES: usize = 64;
+/// Open files for the program that it does not fetch: as many as `libwayland` takes with one message.
+const MAX_OUTPUT_FILES: usize = 28;
 /// Events that the program does not fetch.
 const MAX_OUTPUT: usize = 1 << 20;
 /// Sizes that the program was told and never answered.
@@ -66,6 +70,7 @@ enum Kind {
     // Both with their version.
     Seat(u32),
     Pointer(u32),
+    Keyboard,
 }
 
 /// The program broke the protocol, or takes too much. It has been told, and its windows are closed. Send the rest
@@ -114,28 +119,32 @@ pub struct Client<H: Host> {
     input: Vec<u8>,
     files: VecDeque<H::File>,
     output: Vec<u8>,
+    output_files: Vec<H::File>,
     objects: BTreeMap<u32, Kind>,
     pools: BTreeMap<u32, Rc<RefCell<Pool<H::Memory>>>>,
     buffers: BTreeMap<u32, Rc<Buffer<H::Memory>>>,
     surfaces: BTreeMap<u32, Surface<H::Memory>>,
     serial: u32,
     pointer: Pointer,
+    keys: Keys,
     ended: Option<Ended>,
 }
 
 impl<H: Host> Client<H> {
-    pub fn new(screen: Screen) -> Client<H> {
+    pub fn new(screen: Screen, layout: Layout) -> Client<H> {
         Client {
             screen,
             input: Vec::new(),
             files: VecDeque::new(),
             output: Vec::new(),
+            output_files: Vec::new(),
             objects: [(DISPLAY, Kind::Display)].into(),
             pools: BTreeMap::new(),
             buffers: BTreeMap::new(),
             surfaces: BTreeMap::new(),
             serial: 0,
             pointer: Pointer::default(),
+            keys: Keys::new(layout),
             ended: None,
         }
     }
@@ -172,7 +181,7 @@ impl<H: Host> Client<H> {
                 );
             };
             self.answer(host, object, kind, request.opcode, request.arguments)?;
-            if self.output.len() > MAX_OUTPUT {
+            if self.output.len() > MAX_OUTPUT || self.output_files.len() > MAX_OUTPUT_FILES {
                 return fault(DISPLAY, NO_MEMORY, "the program does not read its events");
             }
         }
@@ -215,8 +224,16 @@ impl<H: Host> Client<H> {
         &self.output
     }
 
-    /// The first `len` bytes of the output were sent.
+    /// Open files that have to go with the first byte of the output.
+    pub fn output_files(&self) -> &[H::File] {
+        &self.output_files
+    }
+
+    /// The first `len` bytes of the output were sent, and all the files if that is not 0.
     pub fn sent(&mut self, len: usize) {
+        if len > 0 {
+            self.output_files.clear();
+        }
         self.output.drain(..len.min(self.output.len()));
     }
 
@@ -368,8 +385,10 @@ impl<H: Host> Client<H> {
             // It is dismissed already, but the program may not know it.
             (Kind::Popup, 1) => drop(args.ints::<2>()?),
             (Kind::Popup, 2) => drop(args.ints::<2>()?),
-            (Kind::Seat(version), _) => self.answer_seat(object, version, opcode, args)?,
+            (Kind::Seat(version), _) => self.answer_seat(host, object, version, opcode, args)?,
             (Kind::Pointer(_), _) => self.answer_pointer(object, opcode, args)?,
+            // The only request that there is.
+            (Kind::Keyboard, 0) => self.remove(object),
             (Kind::Decorations, 1) => self.decorate(object, args)?,
             (Kind::Decoration(surface), 0) => {
                 if let Some(shell) = self.shell(surface) {
@@ -634,6 +653,7 @@ impl<H: Host> Client<H> {
                 (surface.view, surface.geometry) = (None, None);
                 host.close(object);
                 self.pointer_leaves(object);
+                self.focus(object, false);
             }
             (_, Some(Some((number, buffer)))) => {
                 let first = shell.state != State::Shown;
@@ -788,6 +808,7 @@ impl<H: Host> Client<H> {
                     (surface.shell, surface.view, surface.geometry) = (None, None, None);
                 }
                 self.pointer_leaves(window);
+                self.focus(window, false);
                 self.remove(object);
             }
             // Which window a dialog belongs to: not shown yet.

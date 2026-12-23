@@ -3,13 +3,13 @@
 //! A window server without a screen, for real programs: their windows are pictures in memory.
 
 use std::fs::File;
-use std::io::{self, Error, ErrorKind};
+use std::io::{self, Error, ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
-use toren_wayland::{Client, Host, Picture, Rect, Screen, States, Window, Wish};
+use toren_wayland::{Client, Host, Layout, Picture, Rect, Screen, States, Window, Wish};
 
 /// No program of these tests needs this long, also on a busy computer.
 const LIMIT: Duration = Duration::from_secs(60);
@@ -124,6 +124,18 @@ impl Host for Windows {
         Some(Mapped { file, address, len })
     }
 
+    fn text_file(&mut self, text: &str) -> Option<OwnedFd> {
+        // SAFETY: the name ends with a zero, and the descriptor is new.
+        let mut file = unsafe {
+            let fd = libc::memfd_create(c"text".as_ptr(), libc::MFD_CLOEXEC);
+            assert!(fd >= 0);
+            File::from_raw_fd(fd)
+        };
+        file.write_all(text.as_bytes()).unwrap();
+        file.write_all(&[0]).unwrap();
+        Some(file.into())
+    }
+
     fn grow(&mut self, memory: &mut Mapped, len: u32) -> bool {
         let Some(address) = map(&memory.file, len) else {
             return false;
@@ -221,6 +233,32 @@ fn receive(stream: &UnixStream) -> io::Result<(Vec<u8>, Vec<OwnedFd>)> {
     Ok((data, files))
 }
 
+/// Send one byte with these files. Returns how many bytes were sent.
+fn send_files(stream: &UnixStream, mut byte: u8, files: &[RawFd]) -> usize {
+    let mut control = [0u64; 32];
+    let mut part = libc::iovec {
+        iov_base: (&raw mut byte).cast(),
+        iov_len: 1,
+    };
+    let len = size_of_val(files) as u32;
+    // SAFETY: zero is fine for the message, `control` has room for 28 files, and `message` leads to nothing else.
+    unsafe {
+        let mut message: libc::msghdr = std::mem::zeroed();
+        message.msg_iov = &mut part;
+        message.msg_iovlen = 1;
+        message.msg_control = control.as_mut_ptr().cast();
+        message.msg_controllen = libc::CMSG_SPACE(len) as usize;
+        assert!(message.msg_controllen <= size_of_val(&control));
+        let header = libc::CMSG_FIRSTHDR(&message);
+        (*header).cmsg_level = libc::SOL_SOCKET;
+        (*header).cmsg_type = libc::SCM_RIGHTS;
+        (*header).cmsg_len = libc::CMSG_LEN(len) as usize;
+        let data = libc::CMSG_DATA(header);
+        data.copy_from_nonoverlapping(files.as_ptr().cast(), len as usize);
+        libc::sendmsg(stream.as_raw_fd(), &message, libc::MSG_NOSIGNAL).max(0) as usize
+    }
+}
+
 /// A program and its connection.
 pub struct Running {
     pub client: Client<Windows>,
@@ -247,6 +285,7 @@ impl Running {
             .env("WAYLAND_DISPLAY", "wayland-0")
             .env_remove("WAYLAND_SOCKET")
             .stdin(Stdio::null())
+            .stdout(Stdio::piped())
             .spawn();
         let mut child = match child {
             Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -272,7 +311,7 @@ impl Running {
             .set_read_timeout(Some(Duration::from_millis(20)))
             .unwrap();
         Some(Running {
-            client: Client::new(SCREEN),
+            client: Client::new(SCREEN, Layout::Swedish),
             windows: Windows::default(),
             stream,
             child,
@@ -317,11 +356,28 @@ impl Running {
     }
 
     pub fn send(&mut self) {
-        use std::io::Write;
+        let files = self.client.output_files();
+        let files: Vec<RawFd> = files.iter().map(AsRawFd::as_raw_fd).collect();
+        let output = self.client.output();
+        let len = output.len();
         // The program may be gone: then reading says so.
-        let len = self.client.output().len();
-        let _ = self.stream.write_all(self.client.output());
+        let sent = if files.is_empty() {
+            0
+        } else {
+            send_files(&self.stream, output[0], &files)
+        };
+        let _ = self.stream.write_all(&output[sent..]);
         self.client.sent(len);
+    }
+
+    /// What the program wrote, when its connection has ended.
+    pub fn written(&mut self) -> String {
+        let mut text = String::new();
+        let output = self.child.stdout.take().expect("the first time");
+        io::BufReader::new(output)
+            .read_to_string(&mut text)
+            .unwrap();
+        text
     }
 
     /// Wait for the end of the program, whose connection has ended.

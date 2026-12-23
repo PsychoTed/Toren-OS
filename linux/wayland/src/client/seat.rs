@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The mouse (`wl_seat`, `wl_pointer`). The program hears of it only while it is over one of its windows, and
+//! The seat (`wl_seat`) and its mouse (`wl_pointer`; the keyboard is in `keys.rs`). The program hears of it only while it is over one of its windows, and
 //! what it looks like there is up to the host.
 
 use super::{Client, Done, Host, Kind, MAX_OUTPUT, NO_METHOD, NO_OBJECT, Window, fault};
@@ -16,6 +16,7 @@ const FRAMES: u32 = 5;
 
 /// `wl_seat.capability`.
 const POINTER: u32 = 1;
+const KEYBOARD: u32 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Button {
@@ -176,7 +177,7 @@ impl<H: Host> Client<H> {
     }
 
     pub(super) fn describe_seat(&mut self, seat: u32, version: u32) {
-        event(&mut self.output, seat, 0, |e| e.uint(POINTER));
+        event(&mut self.output, seat, 0, |e| e.uint(POINTER | KEYBOARD));
         if version >= 2 {
             event(&mut self.output, seat, 1, |e| e.string("seat0"));
         }
@@ -184,6 +185,7 @@ impl<H: Host> Client<H> {
 
     pub(super) fn answer_seat(
         &mut self,
+        host: &mut H,
         object: u32,
         version: u32,
         opcode: u16,
@@ -198,8 +200,12 @@ impl<H: Host> Client<H> {
                     self.end_frame(&[(pointer, version)]);
                 }
             }
+            1 => {
+                let keyboard = args.uint()?;
+                self.new_keyboard(host, keyboard, version)?;
+            }
             // It was told so.
-            1 | 2 => return fault(object, 0, "there is no keyboard and no touch screen"),
+            2 => return fault(object, 0, "there is no touch screen"),
             3 => self.remove(object),
             _ => return fault(object, NO_METHOD, "an unknown request"),
         }

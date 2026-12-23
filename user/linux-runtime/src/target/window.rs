@@ -156,6 +156,8 @@ pub struct News {
     pub told: Option<Told>,
     /// What the user did with the mouse in it, and where, in 256ths of the program's units.
     pub mouse: Vec<([i32; 2], PointerEvent)>,
+    /// Scancodes, and whether the key is down. 0 for a new start without any.
+    pub keys: Vec<(u16, bool)>,
     /// The picture was shown, and there is room for the next.
     pub shown: bool,
     /// The user wants to close the window.
@@ -335,6 +337,11 @@ impl ToplevelWindow {
         )
     }
 
+    /// Whether it gets the keys.
+    pub fn has_focus(&self) -> bool {
+        self.focused
+    }
+
     /// The window as the program is to know it.
     pub fn told(&self) -> Told {
         let surface = self.next.as_ref().unwrap_or(&self.active);
@@ -387,6 +394,18 @@ impl ToplevelWindow {
     pub fn look(&mut self) -> Result<News, Error> {
         let mut news = News::default();
         let ep = self.endpoint.handle();
+        // Keys and the mouse have a queue of their own. It is first: what the window had to know before, such as
+        // that it has the focus, is in the other one by then.
+        while let Some(event) = ask(ep, ClientEvent::ReadKey, None)? {
+            match event {
+                CompositorEvent::Pointer { x, y, event } => {
+                    let place = [x, y].map(|n| window_place(n, self.percent));
+                    news.mouse.push((place, for_program(event)));
+                }
+                CompositorEvent::KeyInput { code, pressed } => news.keys.push((code, pressed)),
+                _ => break,
+            }
+        }
         loop {
             match ask(ep, ClientEvent::NextEvent, None)? {
                 None | Some(CompositorEvent::Rejected(Rejection::NoEvent)) => break,
@@ -426,17 +445,6 @@ impl ToplevelWindow {
         }
         if self.wanted.is_some() && self.resize()? {
             news.told = Some(self.told());
-        }
-        // Keys and the mouse have a queue of their own.
-        while let Some(event) = ask(ep, ClientEvent::ReadKey, None)? {
-            match event {
-                CompositorEvent::Pointer { x, y, event } => {
-                    let place = [x, y].map(|n| window_place(n, self.percent));
-                    news.mouse.push((place, for_program(event)));
-                }
-                CompositorEvent::KeyInput { .. } => {}
-                _ => break,
-            }
         }
         Ok(news)
     }
