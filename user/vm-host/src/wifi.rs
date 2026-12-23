@@ -2,7 +2,7 @@
 //! Whoever may name a Wi-Fi network (`../../wifi-protocol.rs`), the networks that are remembered (ADR-0048), and the
 //! guest's port `wifi`.
 
-use super::known::{Known, is_open, name};
+use super::known::{Known, is_open};
 use super::login::{Login, wipe};
 use super::memory::Memory;
 use super::port::Port;
@@ -46,11 +46,11 @@ impl Wifi {
         self.unread
     }
 
-    /// Answers the shell before the guest runs. `true`: there is a network to join.
+    /// Answers the shell before the guest runs. `true`: there is a network to join, or to look for.
     pub fn wanted(&mut self) -> Result<bool, Error> {
         while self.answer()? {}
         self.first_look();
-        Ok(self.login.waits())
+        Ok(self.login.waits() || self.login.nearby.is_wanted())
     }
 
     /// The network that was used last, once the disk can be read, unless the user was faster.
@@ -199,14 +199,14 @@ impl Wifi {
         self.place = self
             .login
             .joined()
-            .and_then(|network| known.find(name(network)));
+            .and_then(|network| known.find(wp::name(network)));
         wp::KEPT
     }
 
     /// The next call. `false`: none waits.
     fn answer(&mut self) -> Result<bool, Error> {
-        const { assert!(wp::JOIN_MAX <= wp::LIST_MAX) };
-        let mut buffer = [0; HEADER_SIZE + wp::LIST_MAX];
+        const { assert!(wp::JOIN_MAX <= wp::NEARBY_MAX && wp::LIST_MAX <= wp::NEARBY_MAX) };
+        let mut buffer = [0; HEADER_SIZE + wp::NEARBY_MAX];
         let mut message = Message::new(&mut buffer)?;
         let mut token = match self.clients.recv(&mut message, Deadline::Now) {
             Ok(token) => token,
@@ -218,7 +218,7 @@ impl Wifi {
         let packet = Packet::decode(message.bytes()).ok().filter(|p| {
             (p.protocol, p.version, p.flags, caps) == (wp::PROTOCOL, wp::VERSION, 0, 0)
         });
-        let mut reply = [0; wp::LIST_MAX];
+        let mut reply = [0; wp::NEARBY_MAX];
         let mut byte = |value| {
             reply[0] = value;
             Some(1)
@@ -230,11 +230,20 @@ impl Wifi {
             Some((wp::REMEMBER, &[save @ 0..=1])) => byte(self.remember(save == 1)),
             Some((wp::FORGET, name)) => byte(self.forget(name)),
             Some((wp::LIST, [])) => match self.store.map(Store::load) {
-                Some(Ok(known)) => Some(known.names(&mut reply)),
+                Some(Ok(known)) => reply.first_chunk_mut().map(|names| known.names(names)),
                 // The disk is locked or failed.
                 Some(Err(_)) => None,
                 None => Some(0),
             },
+            Some((wp::LOOK, [])) => {
+                self.login.nearby.look();
+                Some(0)
+            }
+            Some((wp::NEARBY, [])) => {
+                let list = self.login.nearby.list();
+                reply[..list.len()].copy_from_slice(list);
+                Some(list.len())
+            }
             _ => None,
         };
         // It may have held the password.

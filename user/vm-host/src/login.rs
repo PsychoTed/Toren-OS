@@ -3,6 +3,7 @@
 //! (tools/driver-vm/init/src/wifi.rs), and what the guest says about it.
 
 use super::memory::Memory;
+use super::nearby::{LOOK, Nearby};
 use super::port::Port;
 use super::wifi_protocol::{IDLE, JOIN_MAX, JOINED, NO_CARD, WAITING, WRONG_PASSWORD, is_join};
 
@@ -24,6 +25,7 @@ pub struct Login {
     named: bool,
     /// There is a guest to ask.
     running: bool,
+    pub nearby: Nearby,
 }
 
 impl Login {
@@ -35,6 +37,7 @@ impl Login {
             named: false,
             status: NO_CARD,
             running: false,
+            nearby: Nearby::new(),
         }
     }
 
@@ -88,19 +91,21 @@ impl Login {
         let named = self.named;
         let mut said = None;
         loop {
-            match port.receive(ram, &mut news) {
-                0 => break,
-                // About the network before, if another one waits.
-                _ if self.length != 0 && !self.sent => {}
-                length => {
-                    if let Some(&status) = news[..length]
-                        .iter()
-                        .rfind(|status| **status <= NO_CARD && !(named && **status == IDLE))
-                    {
-                        self.status = status;
-                        said = Some(status);
-                    }
+            let length = port.receive(ram, &mut news);
+            if length == 0 {
+                break;
+            }
+            for &byte in &news[..length] {
+                if self.nearby.takes(byte)
+                    || byte > NO_CARD
+                    || (named && byte == IDLE)
+                    // About the network before, if another one waits.
+                    || (self.length != 0 && !self.sent)
+                {
+                    continue;
                 }
+                self.status = byte;
+                said = Some(byte);
             }
         }
         // A whole request or nothing: it is far smaller than the guest's buffers.
@@ -109,6 +114,14 @@ impl Login {
         }
         if self.sent && (!self.named || self.status == WRONG_PASSWORD) {
             self.drop_request();
+        }
+        // A card that is still starting has heard nothing.
+        if self.nearby.is_wanted()
+            && self.running
+            && !matches!(self.status, WAITING | NO_CARD)
+            && port.send(ram, &[LOOK]) != 0
+        {
+            self.nearby.asked();
         }
         said
     }
@@ -126,9 +139,9 @@ mod tests {
         let mut login = Login::new();
         assert_eq!(login.status(), NO_CARD);
         let mut request = [0; JOIN_MAX];
-        let length = encode(b"", b"", &mut request).unwrap();
+        let length = encode(b"", false, b"", &mut request).unwrap();
         assert!(login.ask(&request[..length]) && !login.waits());
-        let length = encode(b"home", b"correct horse", &mut request).unwrap();
+        let length = encode(b"home", false, b"correct horse", &mut request).unwrap();
         assert!(login.ask(&request[..length]));
         assert!(login.waits());
         assert_eq!(login.status(), NO_CARD);
@@ -166,11 +179,39 @@ mod tests {
     }
 
     #[test]
+    fn the_guest_looks_once_it_has_a_card() {
+        let mut guest = Guest::new("wifi");
+        let mut login = Login::new();
+        login.guest_starts();
+        guest.open();
+        let at = guest.room();
+        login.nearby.look();
+        for status in [None, Some(NO_CARD)] {
+            guest.write(status.as_slice());
+            login.exchange(&mut guest.port, &mut guest.ram);
+            assert!(login.nearby.is_wanted());
+        }
+        guest.write(&[IDLE]);
+        login.exchange(&mut guest.port, &mut guest.ram);
+        assert_eq!(guest.heard(at, 1), [LOOK]);
+        // The list comes in parts, with a status before it and one after it.
+        guest.write(b"\x01\x80\x01\x04ho");
+        login.exchange(&mut guest.port, &mut guest.ram);
+        assert_eq!(login.nearby.list(), b"");
+        guest.write(b"me\x01\x64\x04");
+        assert_eq!(login.exchange(&mut guest.port, &mut guest.ram), Some(4));
+        assert_eq!(login.nearby.list(), b"\x01\x04home\x01\x64");
+    }
+
+    #[test]
     fn only_what_a_network_can_have_is_asked_for() {
         let mut out = [0; JOIN_MAX];
-        assert_eq!(encode(&[b'x'; 32], &[b'y'; 63], &mut out), Some(JOIN_MAX));
+        assert_eq!(
+            encode(&[b'x'; 32], false, &[b'y'; 63], &mut out),
+            Some(JOIN_MAX)
+        );
         assert!(is_join(&out));
-        assert_eq!(encode(b"", b"", &mut out), Some(2));
+        assert_eq!(encode(b"", false, b"", &mut out), Some(2));
         assert!(is_join(&out[..2]));
         for (name, password) in [
             (&[b'x'; 33][..], &b""[..]),
@@ -178,7 +219,7 @@ mod tests {
             (b"home", &[b'y'; 64]),
             (b"home", b"line\nbreak"),
         ] {
-            assert_eq!(encode(name, password, &mut out), None);
+            assert_eq!(encode(name, false, password, &mut out), None);
         }
         for bytes in [
             &b""[..],

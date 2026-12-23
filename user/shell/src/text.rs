@@ -131,6 +131,11 @@ pub enum Msg {
     WifiNotSaved,
     WifiNone,
     WifiForgotten,
+    WifiMayHide,
+    WifiScanning,
+    WifiNothing,
+    WifiNoPassword,
+    WifiOtherLogin,
     WifiJoining,
     WifiStillJoining,
     WifiStarting,
@@ -495,8 +500,8 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         ),
         Msg::HelpWifi => ("Join a Wi-Fi network", "Ansluter till ett trådlöst nätverk"),
         Msg::ArgWifi => (
-            "[network | --leave | --list | --forget <network>]",
-            "[nätverk | --leave | --list | --forget <nätverk>]",
+            "[network | --hidden <network> | --scan | --leave | --list | --forget <network>]",
+            "[nätverk | --hidden <nätverk> | --scan | --leave | --list | --forget <nätverk>]",
         ),
         Msg::NoWifi => (
             "No Wi-Fi: this start of Toren has no driver VM",
@@ -536,6 +541,20 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         ),
         Msg::WifiNone => ("Toren remembers no networks", "Toren minns inga nätverk"),
         Msg::WifiForgotten => ("Forgotten", "Borttaget"),
+        Msg::WifiMayHide => (
+            "If it hides its name: wifi --hidden <network>. See those in reach with: wifi --scan",
+            "Om det döljer sitt namn: wifi --hidden <nätverk>. Se de som finns här med: wifi --scan",
+        ),
+        Msg::WifiScanning => (
+            "Looking for networks... (Ctrl+C stops waiting)",
+            "Letar efter nätverk... (Ctrl+C slutar vänta)",
+        ),
+        Msg::WifiNothing => ("No networks in reach", "Inga nätverk hittas här"),
+        Msg::WifiNoPassword => ("open, no password", "öppet, inget lösenord"),
+        Msg::WifiOtherLogin => (
+            "Toren cannot log in to this kind",
+            "Toren kan inte logga in på den här sorten",
+        ),
         Msg::WifiPassword => (
             "Password (Enter alone for an open network): ",
             "Lösenord (bara Enter för ett öppet nätverk): ",

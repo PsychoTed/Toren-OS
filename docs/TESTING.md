@@ -982,7 +982,7 @@ The case `driver-vm-usb` runs the same script: there the adapter must reach Tore
 virtualization that QEMU emulates. `driver-vm` waits for Linux to start, and `install-virtio` ends by starting it from the installed
 disk. The other cases have no guest on their medium. `make test-driver-vm-emulated` and `make test-driver-vm` (with KVM) run
 the first two with a guest of your own. `make test-driver-vm-wifi` types `wifi` into the shell (`tests/driver_vm_wifi.py`): a password that is
-too short, a network that is not there, a wrong password and the right one, against an access point imitated in the guest.
+too short, a network that is not there, the list of those in reach, one that hides its name, a wrong password and the right one, against an access point imitated in the guest.
 Its second case, `driver-vm-wifi-known`, has an encrypted disk: the network is remembered, joined again after a restart without a
 question, and forgotten. The password may not be readable on the disk, nor the file through `cat`.
 None of the passwords may be in the log. It needs a guest that is built first ([tools/driver-vm](../tools/driver-vm/README.md)), so

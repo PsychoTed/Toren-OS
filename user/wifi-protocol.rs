@@ -20,6 +20,20 @@ pub const REMEMBER: u32 = 4;
 pub const LIST: u32 = 5;
 /// The name of a remembered network. Reply: one byte, [`KEPT`] if it is gone now, or why not.
 pub const FORGET: u32 = 6;
+/// Empty: look for the networks in reach. Reply: empty. [`NEARBY`] has them some seconds later.
+pub const LOOK: u32 = 7;
+/// Empty. Reply: empty until they are found, then how many (a byte) and for each the length of its name (a byte), the
+/// name, the kind of login below (a byte) and the strength, 0 to 100 (a byte). The strongest is first. Whoever has an access
+/// point nearby chose the names, and the list comes through Linux: nothing in it is certain.
+pub const NEARBY: u32 = 8;
+
+pub const NO_LOGIN: u8 = 0;
+pub const PASSWORD_LOGIN: u8 = 1;
+/// One that Toren cannot do: an old, broken one, or one with user names. So is every higher number.
+pub const OTHER_LOGIN: u8 = 2;
+pub const IN_REACH_MAX: usize = 32;
+/// The longest list, and the longest reply of all.
+pub const NEARBY_MAX: usize = 1 + IN_REACH_MAX * (3 + NAME_MAX);
 
 /// It is remembered, or was.
 pub const KEPT: u8 = 0;
@@ -36,7 +50,6 @@ pub const UNKNOWN: u8 = 5;
 /// The disk is locked or failed.
 pub const NOT_SAVED: u8 = 6;
 pub const REMEMBERED_MAX: usize = 16;
-/// The longest reply.
 pub const LIST_MAX: usize = REMEMBERED_MAX * (1 + NAME_MAX);
 
 pub const OK: u32 = 0;
@@ -60,15 +73,23 @@ pub const NAME_MAX: usize = 32;
 pub const PASSWORD_MIN: usize = 8;
 pub const PASSWORD_MAX: usize = 63;
 pub const JOIN_MAX: usize = 2 + NAME_MAX + PASSWORD_MAX;
+/// Added to the length of the name: the network hides it. Linux then calls out the name to find the network, which
+/// everybody nearby can hear, and does so for no other network.
+pub const HIDDEN: u8 = 0x80;
 
 /// Name and password, each after a byte with its length. Answers the length of the whole, `None` if a network cannot
 /// have them.
-pub fn encode(name: &[u8], password: &[u8], out: &mut [u8; JOIN_MAX]) -> Option<usize> {
+pub fn encode(
+    name: &[u8],
+    hidden: bool,
+    password: &[u8],
+    out: &mut [u8; JOIN_MAX],
+) -> Option<usize> {
     if !valid(name, password) {
         return None;
     }
     let (first, second) = (1 + name.len(), 2 + name.len() + password.len());
-    out[0] = name.len() as u8;
+    out[0] = name.len() as u8 | if hidden { HIDDEN } else { 0 };
     out[1..first].copy_from_slice(name);
     out[first] = password.len() as u8;
     out[first + 1..second].copy_from_slice(password);
@@ -77,15 +98,55 @@ pub fn encode(name: &[u8], password: &[u8], out: &mut [u8; JOIN_MAX]) -> Option<
 
 /// `true` for exactly what [`encode`] writes.
 pub fn is_join(bytes: &[u8]) -> bool {
-    let field = |bytes: &[u8]| {
-        let (&length, rest) = bytes.split_first()?;
-        (usize::from(length) <= rest.len()).then_some(1 + usize::from(length))
-    };
-    let Some(first) = field(bytes) else {
+    let name = name(bytes);
+    let Some((&length, password)) = bytes.get(1 + name.len()..).and_then(<[u8]>::split_first)
+    else {
         return false;
     };
-    let (name, password) = bytes.split_at(first);
-    field(password) == Some(password.len()) && valid(&name[1..], &password[1..])
+    // Leaving has nothing to hide.
+    usize::from(length) == password.len() && bytes[0] != HIDDEN && valid(name, password)
+}
+
+/// Of a network as [`encode`] writes it. Empty if there is less than its length says.
+pub fn name(network: &[u8]) -> &[u8] {
+    let (&length, rest) = network.split_first().unwrap_or((&0, &[]));
+    rest.get(..usize::from(length & !HIDDEN)).unwrap_or(&[])
+}
+
+/// Where the list that `list` starts with ends, `None` if more is to come. An error: it is not a list.
+pub fn nearby_end(list: &[u8]) -> Result<Option<usize>, ()> {
+    let Some(&count) = list.first() else {
+        return Ok(None);
+    };
+    if usize::from(count) > IN_REACH_MAX {
+        return Err(());
+    }
+    let mut end = 1;
+    for _ in 0..count {
+        match list.get(end) {
+            None => return Ok(None),
+            Some(&length) if (1..=NAME_MAX).contains(&length.into()) => {
+                end += 3 + usize::from(length)
+            }
+            Some(_) => return Err(()),
+        }
+    }
+    Ok((end <= list.len()).then_some(end))
+}
+
+/// The name, kind of login and strength of each network in a reply to [`NEARBY`].
+pub fn networks(list: &[u8]) -> impl Iterator<Item = (&[u8], u8, u8)> {
+    let mut rest = match nearby_end(list) {
+        Ok(Some(end)) => &list[1..end],
+        _ => &[],
+    };
+    core::iter::from_fn(move || {
+        let (&length, more) = rest.split_first()?;
+        let (name, more) = more.split_at_checked(length.into())?;
+        let (&[login, strength], more) = more.split_first_chunk()?;
+        rest = more;
+        Some((name, login, strength))
+    })
 }
 
 fn valid(name: &[u8], password: &[u8]) -> bool {
