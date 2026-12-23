@@ -117,7 +117,7 @@ fn code() -> &'static [u8] {
 
 fn start(arg: u64, cpu: Option<usize>) -> Result<Arc<Process>, process::SpawnError> {
     let seg = Segment { vaddr: CODE, bytes: code(), pages: 1, flags: MapFlags::RX };
-    process::spawn_with("user-fpu", process::Personality::Native, &[seg], CODE, cpu, &move |_| Ok(arg))
+    process::spawn_with(process::Identity::native("user-fpu"), &[seg], CODE, cpu, &move |_| Ok(arg))
 }
 
 fn finish(what: &str, p: Result<Arc<Process>, process::SpawnError>) -> Option<u32> {

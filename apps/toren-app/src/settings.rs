@@ -8,7 +8,9 @@
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use libtoren::{Deadline, Endpoint, Error, Handle, Notification, clock_get};
-use toren_settings::{Client, ClientError, Language, MAX_WATCH_NS, Palette, Status, ThemeCache};
+use toren_settings::{
+    Client, ClientError, Language, MAX_WATCH_NS, Palette, Status, ThemeCache, Zone, local_zone,
+};
 
 /// The window's notification bit for a theme or language change.
 pub const CHANGED: u64 = 1 << 1;
@@ -21,9 +23,9 @@ static THEME: ThemeCache = ThemeCache::empty();
 static NOTIFY: AtomicU32 = AtomicU32::new(0);
 static REVISION: AtomicU64 = AtomicU64::new(0);
 
-/// The selected theme and language, compared to notice a change.
-pub fn selected() -> u32 {
-    THEME.generation()
+/// The selected theme and language, and the time zone, compared to notice a change.
+pub fn selected() -> (u32, Zone) {
+    (THEME.generation(), local_zone())
 }
 
 /// The toolkit palette of the selected theme: the same roles by name.
@@ -93,11 +95,13 @@ pub fn start(settings: Option<Handle>, completion: Notification, program: &str) 
     }
 }
 
-/// Store the selected theme and language; returns the service revision.
+/// Store the selected theme, language and time zone; returns the service revision.
 fn load(client: Client) -> Option<u64> {
     let now = clock_get().ok()?;
     let deadline = Deadline::At(now.saturating_add(CALL_NS));
     let (snapshot, revision) = client.appearance(deadline).ok()?;
+    // Before the theme: `toren_time::local` in the app is right from the first frame.
+    client.load_zone(deadline);
     THEME.publish(snapshot);
     Some(revision)
 }

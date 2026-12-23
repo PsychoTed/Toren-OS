@@ -243,7 +243,7 @@ fn window<A: App>(
 struct State {
     program: &'static str,
     notify: Notification,
-    selected: u32,
+    selected: (u32, toren_settings::Zone),
     frames: u64,
     #[cfg(feature = "test-trace")]
     traced: String,

@@ -5,11 +5,18 @@ pub const DOCK: u8 = 2;
 pub const MENU: u8 = 4;
 pub const TITLE: u8 = 16;
 
+use toren_settings::Zone;
+
 const SECOND: u64 = 1_000_000_000;
 
-fn clock_label(seconds: Option<u64>) -> [u8; 12] {
+/// Only the time in the user's own zone (`zoned`): then nobody has to be told whose it is.
+fn clock_label(seconds: Option<u64>, zoned: bool) -> [u8; 12] {
     let Some(seconds) = seconds.filter(|&seconds| seconds < 86_400) else {
-        return *b"--:--:-- RTC";
+        return *if zoned {
+            b"  --:--:--  "
+        } else {
+            b"--:--:-- RTC"
+        };
     };
     fn digits(value: u64) -> [u8; 2] {
         [b'0' + (value / 10) as u8, b'0' + (value % 10) as u8]
@@ -17,7 +24,28 @@ fn clock_label(seconds: Option<u64>) -> [u8; 12] {
     let [h1, h2] = digits(seconds / 3600);
     let [m1, m2] = digits((seconds / 60) % 60);
     let [s1, s2] = digits(seconds % 60);
-    [h1, h2, b':', m1, m2, b':', s1, s2, b' ', b'R', b'T', b'C']
+    if zoned {
+        [b' ', b' ', h1, h2, b':', m1, m2, b':', s1, s2, b' ', b' ']
+    } else {
+        [h1, h2, b':', m1, m2, b':', s1, s2, b' ', b'R', b'T', b'C']
+    }
+}
+
+/// Seconds since midnight in `zone` (ADR-0057). `shown` is what the kernel gives for a clock on a
+/// screen: what the RTC shows. `utc` is seconds since 1970, from the network or else from an RTC
+/// taken as UTC. `local_rtc`: the user says that the RTC shows the time of the zone.
+fn day_seconds(shown: u64, utc: u64, zone: Zone, local_rtc: bool) -> u64 {
+    let day = |seconds: i64| seconds.rem_euclid(86_400) as u64;
+    let Ok(utc) = i64::try_from(utc) else {
+        return shown;
+    };
+    // The two differ by a time zone, whole quarters of an hour, only when `utc` is from the
+    // network. Otherwise by the little that the RTC gained or lost since the start.
+    let apart = day(shown as i64 - utc);
+    if local_rtc && apart.min(86_400 - apart) < 450 {
+        return shown;
+    }
+    day(utc + i64::from(zone.offset(utc).seconds()))
 }
 
 fn next_tick(now: u64) -> u64 {
@@ -42,7 +70,8 @@ const USAGE_WIDTH: u32 = 8 + 14 * 7 + 8;
 
 #[cfg(target_os = "none")]
 mod native {
-    use super::{CLOCK_WIDTH, GAP, ROW, SECOND, USAGE_WIDTH, clock_label, next_tick};
+    use super::{CLOCK_WIDTH, GAP, ROW, SECOND, USAGE_WIDTH};
+    use super::{Zone, clock_label, next_tick, read_clock};
     use crate::autohide::{self, AutoHide, Edge};
     use crate::components::{Component, Output, Release, TRUST_MARGIN};
     use crate::desktop_settings::{Layout, Writer};
@@ -111,7 +140,7 @@ mod native {
                 wallpaper: Default::default(),
                 clock_second: None,
                 retrying_clock: false,
-                label: clock_label(None),
+                label: clock_label(None, false),
                 components: [
                     Component::new(Point(CLOCK_WIDTH, ROW), false),
                     Component::new(Point(Menu::BUTTON.2, ROW), true),
@@ -723,7 +752,8 @@ mod native {
         pub fn refresh_clock(&mut self, now: u64) -> (u64, bool) {
             let second = now / SECOND;
             if self.clock_second != Some(second) {
-                let time = libtoren::wall_clock_get();
+                let zone = toren_settings::local_zone();
+                let time = read_clock(zone);
                 if time == Err(Error::WouldBlock) && !self.retrying_clock {
                     // A periodic wake can align with the RTC update window.
                     // Retry once outside it without flashing the placeholder.
@@ -731,7 +761,7 @@ mod native {
                     return (now.saturating_add(5_000_000).min(u64::MAX - 1), false);
                 }
                 self.retrying_clock = false;
-                self.label = clock_label(time.ok());
+                self.label = clock_label(time.ok(), zone != Zone::UTC);
                 self.clock_second = Some(second);
                 return (next_tick(now), true);
             }
@@ -743,16 +773,49 @@ mod native {
 #[cfg(target_os = "none")]
 pub use native::Desktop;
 
+/// Seconds since midnight to show. Without a zone it is what the computer's own clock shows.
+#[cfg(target_os = "none")]
+fn read_clock(zone: Zone) -> Result<u64, libtoren::Error> {
+    let shown = libtoren::wall_clock_get()?;
+    if zone == Zone::UTC {
+        return Ok(shown);
+    }
+    let utc = libtoren::unix_time_ns()? / SECOND;
+    Ok(day_seconds(shown, utc, zone, crate::theme::local_rtc()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn clock_shows_the_time_of_the_zone() {
+        let zone = Zone::from_name("Europe/Stockholm").unwrap();
+        // 2026-12-23 and 2026-07-01, 23:30 UTC.
+        let (winter, summer) = (1_798_068_600, 1_782_948_600);
+        let night = 23 * 3600 + 1800;
+        for local_rtc in [false, true] {
+            // The network set the clock, and the RTC shows local time.
+            assert_eq!(day_seconds(1800, winter, zone, local_rtc), 1800);
+            assert_eq!(day_seconds(5400, summer, zone, local_rtc), 5400);
+        }
+        // An RTC in UTC, also a second later.
+        assert_eq!(day_seconds(night, winter, zone, false), 1800);
+        assert_eq!(day_seconds(night + 1, winter, zone, false), 1800);
+        assert_eq!(day_seconds(night, summer, zone, false), 5400);
+        // Not set from the network yet: all there is to go by is an RTC in local time.
+        assert_eq!(day_seconds(night, winter, zone, true), night);
+        assert_eq!(day_seconds(night + 60, winter, zone, true), night + 60);
+    }
+
+    #[test]
     fn clock_formats_rtc_and_advances_on_monotonic_second_boundaries() {
-        assert_eq!(&clock_label(Some(0)), b"00:00:00 RTC");
-        assert_eq!(&clock_label(Some(3723)), b"01:02:03 RTC");
-        assert_eq!(&clock_label(Some(86_400)), b"--:--:-- RTC");
-        assert_eq!(&clock_label(None), b"--:--:-- RTC");
+        assert_eq!(&clock_label(Some(0), false), b"00:00:00 RTC");
+        assert_eq!(&clock_label(Some(3723), false), b"01:02:03 RTC");
+        assert_eq!(&clock_label(Some(86_400), false), b"--:--:-- RTC");
+        assert_eq!(&clock_label(None, false), b"--:--:-- RTC");
+        assert_eq!(&clock_label(Some(3723), true), b"  01:02:03  ");
+        assert_eq!(&clock_label(None, true), b"  --:--:--  ");
         assert_eq!(next_tick(SECOND - 1), SECOND);
         assert_eq!(next_tick(SECOND), 2 * SECOND);
         assert_eq!(next_tick(u64::MAX - 2), u64::MAX - 1);

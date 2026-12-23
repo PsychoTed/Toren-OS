@@ -6,8 +6,9 @@
 This program is the network behind the adapter: QEMU's `-netdev dgram` sends every frame here. It hands out an address, a
 time server (DHCP option 42) and two name servers. The time server and the first name server never answer. The second one
 is this program; it says that `time.cloudflare.com` is this program too, and its clock is years ahead of the machine's. A
-stranger's answer comes first each time. Then the shell's `time` must show our time, and its `udp` two answers to one datagram, but not
-the one that a stranger sends from another port first. Exit status 0 if all is well; QEMU is stopped at the end in either case.
+stranger's answer comes first each time. Then the shell's `time` must show our time, first in UTC and then in the time
+zone that the test chooses, and its `udp` two answers to one datagram, but not the one that a stranger sends from another
+port first. Exit status 0 if all is well; QEMU is stopped at the end in either case.
 """
 import calendar
 import re
@@ -24,7 +25,7 @@ NAME = b"\x04time\x0acloudflare\x03com\x00\x00\x01\x00\x01"
 OUR_MAC = bytes.fromhex("020000000002")
 PROMPT = b"toren:/>"
 UDP_PORT = 4433
-KEYS = {" ": "spc", ".": "dot", ":": "shift-semicolon", "\n": "ret"}
+KEYS = {" ": "spc", ".": "dot", "/": "slash", ":": "shift-semicolon", "\n": "ret"}
 START = calendar.timegm((2031, 5, 6, 7, 8, 9))
 TO_1970 = 2_208_988_800
 
@@ -123,11 +124,20 @@ def main():
             time.sleep(0.05)
         raise TimeoutError(f"no {what} after {seconds} s; the output so far:\n{text()[start:].decode(errors='replace')}")
 
-    def is_ours(stamp):
-        shown = calendar.timegm(time.strptime(stamp.decode(), "%Y-%m-%d %H:%M:%S"))
+    def is_ours(stamp, ahead=0):
+        shown = calendar.timegm(time.strptime(stamp.decode(), "%Y-%m-%d %H:%M:%S")) - ahead
         # The shell's own time to answer, on a busy test machine.
         if not network.now() - 20 < shown <= network.now() + 1:
             raise ValueError(f"the clock shows {stamp}, and ours {time.gmtime(network.now())}")
+
+    def command(line):
+        """Type a line for the shell, and return where its output starts."""
+        start = len(text())
+        for char in line + "\n":
+            key = f"shift-{char.lower()}" if char.isupper() else KEYS.get(char, char)
+            connection.sendall(f"sendkey {key} 40\n".encode())
+            time.sleep(0.12)
+        return start
 
     connection = None
     try:
@@ -137,16 +147,15 @@ def main():
         connection.connect(monitor)
         line = wait_for(rb"\nClock: set from the network to ([0-9: -]{19}) UTC, it was (?:not set|[0-9]+ s behind)\n", 0, 60)
         is_ours(line[1])
-        def command(line):
-            start = len(text())
-            for key in line + "\n":
-                connection.sendall(f"sendkey {KEYS.get(key, key)} 40\n".encode())
-                time.sleep(0.12)
-            return start
-
         start = command("time")
         line = wait_for(rb"\n([0-9: -]{19}) UTC \(from the network\)\n", start, 30)
         is_ours(line[1])
+        # START is in May: summer time in Stockholm (ADR-0057).
+        start = command("settings set locale.timezone Europe/Stockholm")
+        wait_for(rb"locale.timezone = Europe/Stockholm\n", start, 30)
+        start = command("time")
+        line = wait_for(rb"\n([0-9: -]{19}) \+02:00 Europe/Stockholm \(from the network\)\n", start, 30)
+        is_ours(line[1], 2 * 3600)
         if network.questions != 1:
             raise ValueError(f"{network.questions} questions instead of one")
         if network.unanswered != {(123, SILENT_TIME), (53, SILENT_NAMES)}:

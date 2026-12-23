@@ -331,6 +331,18 @@ impl Shell {
         out!(self, "{:>7} MiB\n", mib(free));
         self.label(Msg::MemUsed, 26);
         out!(self, "{:>7} MiB\n", mib(total.saturating_sub(free)));
+        self.label(Msg::MemPrograms, 26);
+        out!(self, "{:>7} MiB\n", mib(sum(104)));
+        self.label(Msg::MemSystem, 26);
+        out!(
+            self,
+            "{:>7} MiB  ({} {} MiB, {} {} MiB)\n",
+            mib(sum(80).saturating_add(sum(88))),
+            self.t(Msg::MemOfWhichPrograms),
+            mib(sum(88)),
+            self.t(Msg::MemReserve),
+            mib(sum(112))
+        );
         self.label(Msg::MemHeap, 26);
         out!(
             self,
@@ -436,7 +448,12 @@ impl Shell {
                 .field_u64("heap_size", sum(24))
                 .field_u64("heap_used", sum(32))
                 .field_u64("page_tables", sum(40))
-                .field_u64("huge_pages", sum(48));
+                .field_u64("huge_pages", sum(48))
+                .field_u64("kernel", sum(80))
+                .field_u64("system_programs", sum(88))
+                .field_u64("system_programs_peak", sum(96))
+                .field_u64("programs", sum(104))
+                .field_u64("reserve", sum(112));
             j.key("slab_classes").begin_arr();
             for r in records.clone().filter(|r| r.tag == 2) {
                 j.begin_obj()

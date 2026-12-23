@@ -71,6 +71,8 @@ pub fn load(bytes: &[u8], scope: Scope) -> Option<([Value; Key::ALL.len()], bool
             match value.and_then(|text| key.parse(text)) {
                 Some(v) => values[key as usize] = v,
                 None if key.is_style() => recovered = true,
+                // A zone that only a newer Toren has: UTC, and the line stays.
+                None if key == Key::TimeZone && value.is_some() => {}
                 None => return None,
             }
         } else if !valid_unknown(raw) {
@@ -231,6 +233,35 @@ mod tests {
             parse(
                 b"[settings]\nschema = 1\ndesktop.primary.clock.position = \"4096,8\"\n",
                 Scope::Desktop
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn a_zone_of_a_newer_version_is_utc_and_stays() {
+        let mut document = [0; 512];
+        let zone = Key::TimeZone.parse("Europe/Stockholm").unwrap();
+        let len = replace(b"", zone, &mut document).unwrap();
+        let text = core::str::from_utf8(&document[..len]).unwrap();
+        assert!(text.contains("locale.timezone = \"Europe/Stockholm\""));
+        let parsed = parse(&document[..len], Scope::System).unwrap();
+        assert_eq!(parsed[Key::TimeZone as usize], zone);
+
+        let newer = b"[settings]\nschema = 1\nlocale.timezone = \"Mars/Base\"\n";
+        let parsed = parse(newer, Scope::System).unwrap();
+        assert_eq!(
+            parsed[Key::TimeZone as usize],
+            Key::TimeZone.default_value()
+        );
+        let swedish = Value::Language(Language::Swedish);
+        let len = replace(newer, swedish, &mut document).unwrap();
+        assert!(document[..len].windows(9).any(|part| part == b"Mars/Base"));
+        // Not a string: the file is damaged.
+        assert!(
+            parse(
+                b"[settings]\nschema = 1\nlocale.timezone = 1\n",
+                Scope::System
             )
             .is_none()
         );

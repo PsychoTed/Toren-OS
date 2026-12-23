@@ -1,6 +1,6 @@
 # ADR-0039: Shared memory model: a protected system reserve, apps share the rest, compressed RAM and encrypted swap
 
-- **Status:** Proposal (questions 1-5 decided by John, 2026-12-20; of the migration, only zero-fill on first touch for programs that ask for it is approved, by John, 2026-12-22, see step 5)
+- **Status:** Proposal (questions 1-5 decided by John, 2026-12-20; of the migration, zero-fill on first touch for programs that ask for it is approved, by John, 2026-12-22, see step 5, and steps 1 and 2, by John, 2026-12-23)
 - **Type:** Architecture
 - **Replaces:** the interim fixed per-process limits (ABI 0.42: `MAX_PAGES_PER_PROCESS`, `default_page_limit()`, the `mem_map` and `mem_create` size caps) and the "no swap to disk at all" line in [MEMORY.md](../MEMORY.md)
 - **Date:** 2026-12-20
@@ -226,6 +226,11 @@ tests, and leaves the system working.
 1. **Accounting only.** Two accounts (reserve, user pool), trusted flag on kernel-started programs,
    reserve computed and printed at boot, `mem` shows per-process charge. No limits change. Measure the
    trusted set's peak at 1080p and 4K.
+   *Done (ABI 0.65).* Measured in QEMU with a file service in RAM and four windows that fill the screen: 93 MiB at
+   1920 x 1080 and 138 MiB at 2560 x 1600, so about 46 MiB and six frames of the screen (4K was not measured, QEMU's
+   firmware gave no such mode). At 1920 x 1080 the compositor had 46 MiB, the file dialog 21 and the others 26. The
+   formula became `reserve = 112 MiB + 3 frames + max(32 MiB, 2 % of RAM)`, at most 25 % of RAM: the compositor's
+   whole budget (64 MiB and 3 frames) and 48 MiB for the others. The trusted set is `programs::TRUSTED`.
 2. **Drop fixed per-app limits.** Default limit = user pool; trusted processes charge the reserve;
    chunked zeroing replaces per-call caps; `MAX_OBJECT_PAGES` grows to the pool. Test: one app
    allocates until `NO_MEMORY`; compositor, terminal, SAK and closing the app still work; memory
@@ -295,8 +300,7 @@ Decided (John, 2026-12-20):
 
 Still open:
 
-1. **Reserve size**: the formula in section 1 is a placeholder until step 1 has measured the
-   trusted set at 1080p and 4K.
+1. **Reserve size**: measured in step 1, see there. To be checked on hardware with a disk and at 4K.
 2. **Hibernation**: leave out (recommended) or plan a sealed swap key later?
 
 ## Sources
