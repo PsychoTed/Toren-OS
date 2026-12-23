@@ -318,21 +318,6 @@ pub fn split<'a>(input: &'a str, out: &'a mut [u8; 32]) -> Option<(&'a str, &'a 
     Some((core::str::from_utf8(dst).ok()?, args))
 }
 
-/// `a.b.c.d` in decimal, without leading zeros (other systems read those as octal).
-pub fn ipv4(text: &str) -> Option<[u8; 4]> {
-    let mut parts = text.split('.');
-    let mut address = [0; 4];
-    for byte in &mut address {
-        let part = parts.next()?;
-        let digits = !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
-        if !digits || (part.len() > 1 && part.starts_with('0')) {
-            return None;
-        }
-        *byte = part.parse().ok()?;
-    }
-    parts.next().is_none().then_some(address)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -479,21 +464,5 @@ mod tests {
         }
         assert_eq!(bytes(keys::ENTER, false), b"\n");
         assert_eq!(bytes(keys::ENTER, true), b"\r");
-    }
-
-    #[test]
-    fn ipv4_addresses() {
-        assert_eq!(ipv4("10.0.2.255"), Some([10, 0, 2, 255]));
-        for wrong in [
-            "",
-            "10.0.2",
-            "10.0.2.256",
-            "10.0.2.2.",
-            "10.0.02.2",
-            "+1.0.0.1",
-            "a.b.c.d",
-        ] {
-            assert_eq!(ipv4(wrong), None, "{wrong}");
-        }
     }
 }

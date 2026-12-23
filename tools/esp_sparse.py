@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """Pack a FAT32 ESP image (`make esp-image`) into the installer's sparse format
-(user/installer/src/image.rs): the zero blocks are left out, except that the
-installer writes zeros over the whole reserved and FAT region. The header
+(user/installer/src/image.rs): the zero blocks are left out, and the installer
+writes zeros for them up to the end of the last cluster in use. Only the free
+clusters after that keep what the disk held before (DOS-268). The header
 also records where the bytes of `toren/boot.conf` lie in the image, so the
 installer can write the user's language and keyboard layout there in place.
 
@@ -81,7 +82,14 @@ def main(src, dst):
     reserved = struct.unpack_from("<H", boot, 14)[0]
     fats = boot[16]
     fat_size = struct.unpack_from("<I", boot, 36)[0]
-    zero_blocks = -(-(reserved + fats * fat_size) * bps // BLOCK)
+    # Files have zero blocks too, so the zeros reach past the FAT to the last
+    # cluster in use (DOS-268).
+    cluster_bytes = boot[13] * bps
+    fat = memoryview(data)[reserved * bps:(reserved + fat_size) * bps].cast("I")
+    data_start = (reserved + fats * fat_size) * bps
+    clusters = min(len(fat), (len(data) - data_start) // cluster_bytes + 2)
+    last = max(c for c in range(2, clusters) if fat[c])
+    zero_blocks = -(-(data_start + (last - 1) * cluster_bytes) // BLOCK)
     blocks = len(data) // BLOCK
     zero = bytes(BLOCK)
     extents = []

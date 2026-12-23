@@ -8,8 +8,8 @@ use crate::paths::Location;
 use crate::ready::Epoll;
 use crate::sockets::Socket;
 use crate::{
-    Counter, End, Entry, Errno, Files, Host, Listener, LockOwner, Node, OpenFile, Passed, Pipe,
-    Pipes, Stream,
+    Counter, End, Entry, Errno, Files, Host, Listener, LockOwner, Node, OpenFile, PairNumber,
+    Passed, Pipe, Pipes, Side, Stream,
 };
 use alloc::vec::Vec;
 use linux_raw_sys::general as raw;
@@ -25,6 +25,7 @@ pub enum Hold {
     End(Pipe, End),
     Listener(Listener),
     Counter(Counter),
+    Pair(PairNumber, Side),
 }
 
 impl Hold {
@@ -36,6 +37,7 @@ impl Hold {
             Hold::End(pipe, end) => host.pipes().hold(pipe, end),
             Hold::Listener(listener) => host.pipes().hold_listener(listener),
             Hold::Counter(counter) => host.pipes().hold_counter(counter),
+            Hold::Pair(pair, side) => host.pipes().hold_pair(pair, side),
         }
     }
 
@@ -46,6 +48,7 @@ impl Hold {
             Hold::End(pipe, end) => host.pipes().release(pipe, end),
             Hold::Listener(listener) => host.pipes().release_listener(listener),
             Hold::Counter(counter) => host.pipes().release_counter(counter),
+            Hold::Pair(pair, side) => host.pipes().release_pair(pair, side),
         }
     }
 }
@@ -64,6 +67,8 @@ pub enum Object {
         input: bool,
         output: Option<Stream>,
     },
+    /// One side of a pseudoterminal.
+    Pair(PairNumber, Side),
     Device(Device),
     Pipe(Pipe, End),
     Socket(Socket),
@@ -107,6 +112,7 @@ impl Object {
             Object::File(node) => (Some(Hold::Node(*node)), None),
             Object::Folder(location) => (Some(Hold::Node(location.node())), None),
             Object::Pipe(pipe, end) => (Some(Hold::End(*pipe, *end)), None),
+            Object::Pair(pair, side) => (Some(Hold::Pair(*pair, *side)), None),
             Object::Socket(socket) => (None, Some(socket)),
             Object::Counter { counter, .. } | Object::Timer { counter, .. } => {
                 (Some(Hold::Counter(*counter)), None)

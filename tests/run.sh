@@ -262,6 +262,7 @@ make_iso() {
         cp "$LINUX_PROGRAMS"/* "$dir/boot/user/"
     fi
     [[ "$value" = @(usb_net|network_time) ]] && { cp "$LINUX_NETWORK"/* "$dir/boot/user/" || exit 2; }
+    [ "$value" = usb_net ] && { cp "$TEST_FETCH" "$dir/boot/user/fetch" || exit 2; }
     [[ "$value" = @(linux_shell|linux_wine|linux_windows|memory_full) ]] && cmdline="lang=en keymap=us"
     # The ordinary boot: the network service starts with the desktop's services.
     [[ "$value" = @(usb_net|network_time|usb_log_save|driver_vm_usb|driver_vm_wifi*) ]] && cmdline="lang=en keymap=us"
@@ -349,6 +350,17 @@ installed_sum() {
     rm -rf "$files"
 }
 
+# Whether the FAT images $1 and $2 hold the same files, except the boot settings and what OVMF
+# keeps there: a block that the installer leaves out shows what the disk held before (DOS-268).
+same_files() {
+    local dir="$1.files" ok=0
+    rm -rf "$dir" && mkdir -p "$dir/a" "$dir/b" &&
+        mcopy -s -m -i "$1" ::/ "$dir/a" && mcopy -s -m -i "$2" ::/ "$dir/b" &&
+        diff -r -x boot.conf -x NvVars "$dir/a" "$dir/b" >/dev/null && ok=1
+    rm -rf "$dir"
+    [ "$ok" = 1 ]
+}
+
 # "Update Toren OS" (ADR-0058, step 1) on the disk an install case made and wrote /a.txt to.
 # Called by run_case_once; $1 is the disk, $2 the test's limine.conf. Says `pass` or what is wrong.
 update_check() {
@@ -383,7 +395,7 @@ update_check() {
     fi
     python3 -I tests/gpt_disk.py kept "$disk" || { echo "the update wrote outside the ESP"; return; }
     python3 -I tests/gpt_disk.py extract "$disk" 1 "$esp" && fsck.fat -n "$esp" >/dev/null &&
-        mtype -i "$esp" ::/boot/kernel | cmp -s - "$ISO_ROOT/boot/kernel" &&
+        same_files "$esp" build/esp.img &&
         ! mdir -b -i "$esp" ::/boot | grep -q old.txt || { echo "the updated ESP"; return; }
     if [[ "$name" = install-nvme ]]; then
         mtype -i "$esp" ::/toren/boot.conf | grep -qx 'time = "off"' || { echo "a boot setting was lost"; return; }
@@ -437,9 +449,11 @@ run_case_once() {
             -device usb-hub,bus=xhci.0,port=1.3
             -device usb-mouse,bus=xhci.0,port=1.3.2)
     elif [[ "$name" = @(usb-net|driver-vm-usb) ]]; then
-        # QEMU's own network behind the adapter, which nothing outside sees, with a web server.
+        # QEMU's own network behind the adapter, which nothing outside sees, with a web server on three ports: HTTP,
+        # and HTTPS with a certificate from the authority that TEST_FETCH trusts and from another.
+        local web="guestfwd=tcp:10.0.2.100" answer="cmd:python3 -I tests/http_answer.py"
         devices=(-device qemu-xhci,id=xhci
-            -netdev "user,id=net0,restrict=on,guestfwd=tcp:10.0.2.100:80-cmd:python3 -I tests/http_answer.py"
+            -netdev "user,id=net0,restrict=on,$web:80-$answer,$web:443-$answer p256,$web:444-$answer rsa"
             -device usb-net,id=adapter,netdev=net0,bus=xhci.0)
     elif [[ "$name" = network-time ]]; then
         # tests/net_time.py is the network behind the adapter.
@@ -1255,7 +1269,7 @@ sys.exit(0 if ok else 1)
             ! mtype -i "$esp" ::/toren/boot.conf | grep -qx 'keymap = "se"' ||
             ! mdir -i "$esp" ::/toren/boot.conf | grep -qE ' 512 .* boot\.conf$' ||
             mtype -i "$esp" ::/boot/limine/limine.conf | grep -q '^/Install' ||
-            ! mtype -i "$esp" ::/EFI/BOOT/BOOTX64.EFI | cmp -s - vendor/limine/BOOTX64.EFI; then
+            ! same_files "$esp" build/esp.img; then
             boots_ok=0
         fi
         if [[ "$boots_ok" = 1 ]]; then
@@ -1649,6 +1663,8 @@ LINUX_PROGRAMS=$OUT/linux-programs
 LINUX_DISK=$OUT/linux-disk
 # The one for `usb-net` and `network-time`.
 LINUX_NETWORK=$OUT/linux-network
+# `fetch` for `usb-net`, which trusts an authority of toren-tls's tests. Built apart, so that no image can get it.
+TEST_FETCH=$OUT/fetch
 # Reads lines with: the file to make, the source, and the relocation model.
 linux_programs() {
     mkdir -p "$1"
@@ -1659,6 +1675,9 @@ linux_programs() {
             { echo "A Linux test program failed to build (rustup target add x86_64-unknown-linux-musl)." >&2; exit 2; }
     done
 }
+if grep -q '^usb-net ' <<< "$selected"; then
+    make --no-print-directory TEST_FETCH="$TEST_FETCH" test-fetch || { echo "The test's \`fetch\` failed to build." >&2; exit 2; }
+fi
 if grep -qE '^(usb-net|network-time) ' <<< "$selected"; then
     linux_programs "$LINUX_NETWORK" <<< "linux-network network static"
 fi
@@ -1717,15 +1736,18 @@ if grep -q '^linux-windows ' <<< "$selected"; then
     python3 -I tests/window_files.py "$LINUX_WINDOWS" "$OUT/linux-window" weston-simple-shm ||
         { echo "weston-simple-shm is missing (apt install weston)." >&2; exit 2; }
 fi
-# And for `linux-gtk`: a program with this system's GTK 4, which is LGPL software and only run here.
+# And for `linux-gtk`: a program with this system's GTK 4, which is LGPL software and only run here, and its terminal `foot`
+# with a program to run in it.
 LINUX_GTK=$OUT/linux-gtk-disk
 if grep -q '^linux-gtk ' <<< "$selected"; then
     rm -rf "$LINUX_GTK"
     # Without the packages with the libraries' header files there are only the names with versions.
     rustc --edition=2024 -O --target x86_64-unknown-linux-gnu -C strip=symbols -o "$OUT/linux-gtk" \
         -C link-args="-l:libgtk-4.so.1 -l:libgobject-2.0.so.0 -l:libglib-2.0.so.0" linux/tests/programs/gtk.rs &&
-        python3 -I tests/window_files.py "$LINUX_GTK" "$OUT/linux-gtk" ||
-        { echo "GTK 4 or its font is missing (apt install libgtk-4-1 fonts-dejavu-core)." >&2; exit 2; }
+        rustc --edition=2024 -O --target x86_64-unknown-linux-musl -C strip=symbols -o "$OUT/linux-colours" \
+            linux/tests/programs/colours.rs &&
+        python3 -I tests/window_files.py "$LINUX_GTK" "$OUT/linux-gtk" foot "$OUT/linux-colours" ||
+        { echo "GTK 4, its font or foot is missing (apt install libgtk-4-1 fonts-dejavu-core foot)." >&2; exit 2; }
 fi
 
 # The install cases go on with an update (`update_check`), which boots ISOs of its own.
@@ -1779,7 +1801,7 @@ run_case() {
     echo "$n|$verdict|$secs|retried: QEMU crashed, code $rc/$first_boot" > "$OUT/$name.result"
 }
 
-export -f run_case_once run_case tfs_recovery_check extra_boot installed_sum update_check
+export -f run_case_once run_case tfs_recovery_check extra_boot installed_sum same_files update_check
 export ISO_ROOT TFS_RECOVERY LINUX_PROGRAMS LINUX_DISK LINUX_SHELL LINUX_WINE LINUX_WINDOWS LINUX_GTK OUT TIMEOUT OVMF KERNEL KERNEL_SELFTEST SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
 # Keep the timer and 20-vCPU parking cases away from the parallel batch.
 # DOS-192: the parking case has aborted in QEMU's host RAM code under load.

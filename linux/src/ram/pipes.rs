@@ -2,9 +2,11 @@
 
 //! Pipes in memory.
 
+use super::PairTable;
 use crate::{
     Address, Connect, Connection, Counter, CounterState, End, HostError, Listener, ListenerState,
-    Passed, Peer, Pipe, PipeState, Pipes, Received, Source, Timer,
+    PairChange, PairNumber, PairState, Passed, Peer, Pipe, PipeState, Pipes, Received, Side,
+    Source, Timer,
 };
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
@@ -52,6 +54,7 @@ pub struct PipeTable {
     pipes: BTreeMap<Pipe, Contents>,
     counters: BTreeMap<Counter, Value>,
     doors: BTreeMap<Listener, Door>,
+    pub pairs: PairTable,
     lost: Vec<Passed>,
     next: Pipe,
 }
@@ -90,7 +93,7 @@ impl PipeTable {
             }
             Source::CounterChanged(counter, seen) => self.counter(counter).changes != seen,
             Source::ListenerChanged(listener, seen) => self.listener(listener).changes != seen,
-            _ => unreachable!("not a pipe"),
+            source => self.pairs.is_ready(source),
         }
     }
 
@@ -102,7 +105,10 @@ impl PipeTable {
 
     /// Whether some program still has a pipe.
     pub fn is_empty(&self) -> bool {
-        self.pipes.is_empty() && self.counters.is_empty() && self.doors.is_empty()
+        self.pipes.is_empty()
+            && self.counters.is_empty()
+            && self.doors.is_empty()
+            && self.pairs.is_empty()
     }
 }
 
@@ -395,5 +401,55 @@ impl Pipes for PipeTable {
             self.stop_listening(listener);
             self.doors.remove(&listener);
         }
+    }
+
+    fn create_pair(&mut self) -> Result<PairNumber, HostError> {
+        Ok(self.pairs.create())
+    }
+
+    fn open_pair(&mut self, pair: PairNumber, unlock: bool) -> Result<(), HostError> {
+        self.pairs.open(pair, unlock)
+    }
+
+    fn has_pair(&mut self, pair: PairNumber) -> bool {
+        self.pairs.has(pair)
+    }
+
+    fn hold_pair(&mut self, pair: PairNumber, side: Side) {
+        self.pairs.hold(pair, side);
+    }
+
+    fn release_pair(&mut self, pair: PairNumber, side: Side) {
+        self.pairs.release(pair, side);
+    }
+
+    fn pair(&mut self, pair: PairNumber, side: Side) -> PairState {
+        self.pairs.state(pair, side)
+    }
+
+    fn pair_of(&mut self, session: u32) -> Option<PairNumber> {
+        self.pairs.of_session(session)
+    }
+
+    fn read_pair(
+        &mut self,
+        pair: PairNumber,
+        side: Side,
+        buf: &mut [u8],
+    ) -> Result<Option<usize>, HostError> {
+        self.pairs.read(pair, side, buf)
+    }
+
+    fn write_pair(
+        &mut self,
+        pair: PairNumber,
+        side: Side,
+        data: &[u8],
+    ) -> Result<Option<usize>, HostError> {
+        self.pairs.write(pair, side, data)
+    }
+
+    fn change_pair(&mut self, pair: PairNumber, change: PairChange) {
+        self.pairs.change(pair, change);
     }
 }

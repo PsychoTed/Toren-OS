@@ -7,8 +7,8 @@ use crate::files::Hold;
 use crate::{
     Address, Children, Connect, Connection, Counter, CounterState, End, Entry, Files, HostError,
     Info, Kind, Listener, ListenerState, Lock, LockOwner, Metadata, Node, OpenFile, OpenState,
-    Passed, Peer, Pipe, PipeState, Pipes, Processes, Received, Source, Status, Target, Terminal,
-    Timer,
+    PairChange, PairNumber, PairState, Passed, Peer, Pipe, PipeState, Pipes, Processes, Received,
+    Session, Side, Source, Status, Target, Terminal, Timer,
 };
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -44,6 +44,8 @@ pub struct Member<C> {
     numbers: Range<u32>,
     /// A program here has connected to the window server, which can answer at any time.
     windows: bool,
+    /// A pseudoterminal may have sent a signal to the program itself.
+    typed: bool,
     request: Vec<u8>,
     answer: Vec<u8>,
 }
@@ -58,6 +60,7 @@ impl<C: Channel> Member<C> {
             own: BTreeMap::new(),
             numbers: 0..0,
             windows: false,
+            typed: false,
             request: Vec::new(),
             answer: Vec::new(),
         }
@@ -66,6 +69,11 @@ impl<C: Channel> Member<C> {
     /// Whether the window server may do something that the programs here wait for.
     pub fn has_windows(&self) -> bool {
         self.windows
+    }
+
+    /// Whether this program did something since the last call that can make a terminal send it a signal.
+    pub fn may_signal_itself(&mut self) -> bool {
+        core::mem::take(&mut self.typed)
     }
 
     pub fn channel(&self) -> &C {
@@ -461,6 +469,62 @@ impl<C: Channel> Files for Member<C> {
 }
 
 impl<C: Channel> Pipes for Member<C> {
+    fn create_pair(&mut self) -> Result<PairNumber, HostError> {
+        self.ask(&Call::CreatePair)
+    }
+
+    fn open_pair(&mut self, pair: PairNumber, unlock: bool) -> Result<(), HostError> {
+        self.ask(&Call::OpenPair { pair, unlock })
+    }
+
+    fn has_pair(&mut self, pair: PairNumber) -> bool {
+        self.ask(&Call::HasPair { pair })
+    }
+
+    fn hold_pair(&mut self, pair: PairNumber, side: Side) {
+        self.tell(&Call::Hold(Hold::Pair(pair, side)));
+    }
+
+    fn release_pair(&mut self, pair: PairNumber, side: Side) {
+        self.typed = true;
+        self.tell(&Call::Release(Hold::Pair(pair, side)));
+    }
+
+    fn pair(&mut self, pair: PairNumber, side: Side) -> PairState {
+        self.ask(&Call::Pair { pair, side })
+    }
+
+    fn pair_of(&mut self, session: u32) -> Option<PairNumber> {
+        self.ask(&Call::PairOf { session })
+    }
+
+    fn read_pair(
+        &mut self,
+        pair: PairNumber,
+        side: Side,
+        buf: &mut [u8],
+    ) -> Result<Option<usize>, HostError> {
+        let len = buf.len() as u64;
+        let read: Result<Option<&[u8]>, _> = self.ask(&Call::ReadPair { pair, side, len });
+        Ok(read?.map(|data| copy(data, buf)))
+    }
+
+    fn write_pair(
+        &mut self,
+        pair: PairNumber,
+        side: Side,
+        data: &[u8],
+    ) -> Result<Option<usize>, HostError> {
+        let data = data.get(..MAX_PIECE).unwrap_or(data);
+        self.typed = true;
+        self.ask(&Call::WritePair { pair, side, data })
+    }
+
+    fn change_pair(&mut self, pair: PairNumber, change: PairChange) {
+        self.typed = true;
+        self.tell(&Call::ChangePair { pair, change });
+    }
+
     fn create(&mut self) -> Result<Pipe, HostError> {
         self.ask(&Call::CreatePipe)
     }
@@ -595,6 +659,14 @@ impl<C: Channel> Pipes for Member<C> {
 }
 
 impl<C: Channel> Processes for Member<C> {
+    fn session(&mut self, of: Target) -> Result<Session, HostError> {
+        self.ask(&Call::Session { of })
+    }
+
+    fn new_session(&mut self) -> Result<(), HostError> {
+        self.ask(&Call::NewSession)
+    }
+
     fn parent(&mut self) -> u32 {
         self.ask(&Call::Parent)
     }

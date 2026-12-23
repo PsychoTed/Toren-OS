@@ -53,7 +53,7 @@ AAVMF      ?= /usr/share/qemu-efi-aarch64/QEMU_EFI.fd
 # flags for static PIE are given here: the kernel loads each program at a random
 # address (docs/ABI.md "Process startup").
 USER_PROGRAMS := elftest
-USER_WORKSPACE_PROGRAMS := ipc-demo-server ipc-demo-client gui-control-server gui-control-client gui-control-client-alt xhci-driver virtio-blk-driver ahci-driver nvme-driver sdhci-driver gem-driver part-server tfs-server tfs-client terminal fsread rhai-runner settings-server theme-reader theme-importer shell unlock hello ticker crash acpi-server i2c-hid-driver linux-runtime net-service
+USER_WORKSPACE_PROGRAMS := ipc-demo-server ipc-demo-client gui-control-server gui-control-client gui-control-client-alt xhci-driver virtio-blk-driver ahci-driver nvme-driver sdhci-driver gem-driver part-server tfs-server tfs-client terminal fsread rhai-runner settings-server theme-reader theme-importer shell unlock hello ticker crash acpi-server i2c-hid-driver linux-runtime net-service fetch
 # The driver VM (docs/DRIVER_VM.md): its program, and the Linux that it runs, which is published apart from Toren and
 # fetched into this directory. `make DRIVER_VM=` leaves both out. Test images have it only where a case needs it.
 DRIVER_VM ?= vendor/driver-vm
@@ -102,7 +102,7 @@ ESP_IMAGE := build/esp.img
 ESP_SPARSE := build/esp.sparse
 QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
-.PHONY: all driver-vm-guest user installer esp-image kernel kernel-selftest iso iso-selftest iso-hwtest img-hwtest run run-selftest run-uefi run-serial check-arm user-arm test-arm run-arm kernel-lint app-docs test test-build-checks metrics metrics-add \
+.PHONY: all driver-vm-guest user test-fetch installer esp-image kernel kernel-selftest iso iso-selftest iso-hwtest img-hwtest run run-selftest run-uefi run-serial check-arm user-arm test-arm run-arm kernel-lint app-docs test test-build-checks metrics metrics-add \
         changelog-check changelog-preview changelog-release test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions test-virtual-machine \
         test-virtual-guest-emulated test-driver-vm test-driver-vm-emulated test-driver-vm-wifi clean
 
@@ -143,6 +143,11 @@ esp-image: kernel user driver-vm-guest $(LIMINE_DIR)
 # Fetched once and checked every time.
 driver-vm-guest:
 	$(if $(DRIVER_VM),tools/driver-vm/fetch-guest.sh $(DRIVER_VM))
+
+# `fetch` that trusts an authority of toren-tls's tests, for the case `usb-net` (tests/run.sh), as the file TEST_FETCH.
+test-fetch:
+	RUSTFLAGS='$(USER_RUSTFLAGS)' cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET) --target-dir build/test-fetch -p fetch --features test-authority
+	cp build/test-fetch/$(USER_TARGET)/release/fetch "$(TEST_FETCH)"
 
 installer: esp-image
 	TOREN_ESP_IMAGE=$(abspath $(ESP_SPARSE)) RUSTFLAGS='$(USER_RUSTFLAGS)' cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET) -p $(INSTALLER)

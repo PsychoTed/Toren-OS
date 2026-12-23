@@ -2,7 +2,7 @@
 """A USB network adapter brings Toren online, also after it was unplugged and plugged in again
 and after the USB driver was started again.
 
-Then a page is fetched over TCP, by the shell and by a Linux program (linux/tests/programs/network.rs), which may only
+Then a page is fetched with `fetch`, over HTTP and HTTPS, and by a Linux program (linux/tests/programs/network.rs), which may only
 reach this network with `--home`.
 
     usb_net.py <QEMU monitor socket> <serial log> [driver-vm-usb]
@@ -25,6 +25,8 @@ ROUTER = "10.0.2.2"
 KEYS = {" ": "spc", ".": "dot", "/": "slash", ":": "shift-semicolon", "-": "minus"}
 # tests/http_answer.py, and an address in the same network where nobody is.
 SERVER = "10.0.2.100"
+
+REFUSED = f"\n.*{re.escape(SERVER)}: nobody that Toren trusts vouches for this machine\ntoren:/>".encode()
 
 LINUX = """GET /a HTTP/1.0
 two threads: 201441 bytes
@@ -86,6 +88,23 @@ def main():
             if [int(number) for number, _ in lines] != list(range(200)) or any(len(x) != 1000 for _, x in lines):
                 raise ValueError(f"the long page came with {len(lines)} whole lines of 200")
 
+        def encrypted():
+            """`fetch` in the case `usb-net` trusts the test's authority, the one in an image does not (tests/run.sh)."""
+            start = command(f"fetch https://{SERVER}/a")
+            if guest:
+                wait_for(REFUSED, start, 60)
+                return
+            page = f"\nHTTP/1.0 200 OK\nyou sent\nGET /a HTTP/1.0\nHost: {SERVER}\n\\[2Jnot cleared: åäö\ntoren:/>"
+            wait_for(page.encode(), start, 60)
+            start = command(f"fetch https://{SERVER}/long")
+            end = wait_for(rb"\nthe end\ntoren:/>", start, 120)
+            if len(re.findall(rb"^\d{5} x{1000}$", text()[start:end], re.MULTILINE)) != 200:
+                raise ValueError("the long page did not come whole over https")
+            start = command(f"fetch https://{SERVER}/cut")
+            wait_for(rb"\nnot the end\n.*the connection ended early.*\ntoren:/>", start, 60)
+            start = command(f"fetch https://{SERVER}:444/a")
+            wait_for(REFUSED, start, 60)
+
         def linux():
             start = command(f"linux linux-network get {SERVER}:80")
             wait_for(rb"\nfailed: PermissionDenied\n(.*\n)*toren:/>", start, 30)
@@ -106,6 +125,8 @@ def main():
             print("online, four answers")
             fetch()
             print("a short page and a long one over TCP")
+            encrypted()
+            print("the certificate refused" if guest else "the same over https, and another authority refused")
             if not guest:
                 linux()
                 print("the same for a Linux program")

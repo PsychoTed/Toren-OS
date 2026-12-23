@@ -17,10 +17,8 @@
 //! lines, or each key at once if the program wants that (`Mode`). The program writes to the console itself.
 
 use super::launch::program_and_args;
-use super::net::limit;
 use super::{CHILD, DIM, NORMAL, PENDING, RED, Shell};
 use crate::line::{LINE_MAX, Line, Typing, key_bytes, keys, type_to_program};
-use crate::net_protocol as np;
 use crate::text::Msg;
 use core::fmt::Write;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE};
@@ -32,6 +30,7 @@ use libtoren::{
 };
 use linux_image::input::{Input, KEYS, Mode, Writer};
 use linux_image::{Bundle, BundleError, PAGE, bundle};
+use toren_net::{limit, protocol as np};
 
 #[path = "../../../tfs-protocol.rs"]
 #[allow(dead_code)] // Only reading is needed.

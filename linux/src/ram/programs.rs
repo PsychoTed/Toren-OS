@@ -2,7 +2,7 @@
 
 //! The programs that know of each other.
 
-use crate::{Children, Detail, HostError, Info, Status, Target};
+use crate::{Children, Detail, HostError, Info, Session, Status, Target};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use linux_raw_sys::general as raw;
@@ -10,6 +10,7 @@ use linux_raw_sys::general as raw;
 struct Program {
     parent: u32,
     group: u32,
+    session: u32,
     signals: VecDeque<Info>,
     ended: Option<Status>,
 }
@@ -18,6 +19,8 @@ struct Program {
 /// always that of the program that asks. It panics if that one does not exist.
 pub struct ProgramTable {
     programs: BTreeMap<u32, Program>,
+    /// Whose session has the console.
+    first: u32,
     next: u32,
     user: u32,
     signalled: Vec<u32>,
@@ -28,19 +31,21 @@ impl ProgramTable {
     pub fn new(first: u32, user: u32) -> ProgramTable {
         let mut table = ProgramTable {
             programs: BTreeMap::new(),
+            first,
             next: first,
             user,
             signalled: Vec::new(),
         };
-        table.add(0, first);
+        table.add(0, first, first);
         table
     }
 
-    fn add(&mut self, parent: u32, group: u32) -> u32 {
+    fn add(&mut self, parent: u32, group: u32, session: u32) -> u32 {
         let pid = self.new_number();
         let program = Program {
             parent,
             group,
+            session,
             signals: VecDeque::new(),
             ended: None,
         };
@@ -61,8 +66,8 @@ impl ProgramTable {
 
     /// A new child.
     pub fn fork(&mut self, pid: u32) -> u32 {
-        let group = self.get(pid).group;
-        self.add(pid, group)
+        let Program { group, session, .. } = *self.get(pid);
+        self.add(pid, group, session)
     }
 
     /// The child was never started. Nobody is told.
@@ -91,14 +96,39 @@ impl ProgramTable {
     }
 
     pub fn set_group(&mut self, pid: u32, of: u32, group: u32) -> Result<(), HostError> {
-        let exists = self.programs.values().any(|p| p.group == group);
+        let own = self.get(pid).session;
+        let mut programs = self.programs.values();
+        let exists = programs.any(|p| p.group == group && p.session == own);
         let program = self.programs.get_mut(&of);
         let program = program.filter(|p| of == pid || p.parent == pid);
         let program = program.ok_or(HostError::NotFound)?;
-        if of != group && !exists {
+        let other_session = program.session != own || program.session == of;
+        if other_session || (of != group && !exists) {
             return Err(HostError::Denied);
         }
         program.group = group;
+        Ok(())
+    }
+
+    pub fn session(&self, of: Target) -> Result<Session, HostError> {
+        let found = match of {
+            Target::Process(pid) => self.programs.get(&pid),
+            Target::Group(group) => self.programs.values().find(|p| p.group == group),
+            Target::Others => None,
+        };
+        let number = found.ok_or(HostError::NotFound)?.session;
+        Ok(Session {
+            number,
+            console: number == self.first,
+        })
+    }
+
+    pub fn new_session(&mut self, pid: u32) -> Result<(), HostError> {
+        if self.programs.values().any(|p| p.group == pid) {
+            return Err(HostError::Denied);
+        }
+        let program = self.get(pid);
+        (program.group, program.session) = (pid, pid);
         Ok(())
     }
 

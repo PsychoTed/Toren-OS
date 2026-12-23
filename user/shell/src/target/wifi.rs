@@ -3,13 +3,13 @@
 //! typed on its own, never shown, and wiped as soon as it is sent; the history never has it. `vm-host` keeps those that
 //! the user wants remembered (ADR-0048), and tells nobody more than their names.
 
-use super::net::{BROKEN, SECOND, call};
 use super::{BRIGHT, DIM, NORMAL, RED, Shell};
 use crate::line::{Line, Typing, type_secret};
 use crate::text::Msg;
 use crate::wifi_protocol as wp;
 use core::fmt::Write;
 use libtoren::{Deadline, Endpoint, clock_get};
+use toren_net::{BROKEN, SECOND, call};
 
 macro_rules! out {
     ($s:expr, $($arg:tt)*) => {{ let _ = write!($s.out, $($arg)*); }};

@@ -784,6 +784,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fetch"
+version = "0.1.0"
+dependencies = [
+ "libtoren",
+ "linked_list_allocator",
+ "toren-net",
+ "toren-web",
+]
+
+[[package]]
 name = "ff"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2049,6 +2059,7 @@ dependencies = [
  "theme-importer",
  "theme-reader",
  "toren-fs",
+ "toren-net",
  "toren-settings",
  "toren-time",
 ]
@@ -2340,6 +2351,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "toren-net"
+version = "0.1.0"
+dependencies = [
+ "libtoren",
+ "proptest",
+]
+
+[[package]]
 name = "toren-settings"
 version = "0.1.0"
 dependencies = [
@@ -2376,6 +2395,15 @@ name = "toren-wayland"
 version = "0.1.0"
 dependencies = [
  "toren-keymap",
+]
+
+[[package]]
+name = "toren-web"
+version = "0.1.0"
+dependencies = [
+ "libtoren",
+ "toren-net",
+ "toren-tls",
 ]
 
 [[package]]

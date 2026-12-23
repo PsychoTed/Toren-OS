@@ -10,12 +10,14 @@
 
 mod locks;
 mod opens;
+mod pairs;
 mod pipes;
 mod programs;
 mod tree;
 
 pub use locks::LockTable;
 pub use opens::OpenFiles;
+pub use pairs::PairTable;
 pub use pipes::PipeTable;
 pub use programs::ProgramTable;
 pub use tree::Tree;
