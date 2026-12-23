@@ -2059,6 +2059,7 @@ dependencies = [
  "theme-importer",
  "theme-reader",
  "toren-fs",
+ "toren-gui-proto",
  "toren-net",
  "toren-settings",
  "toren-time",

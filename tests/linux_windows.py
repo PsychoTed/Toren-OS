@@ -191,11 +191,10 @@ def test_gtk(toren):
     toren.click(left + GTK_WIDTH - 17, top - 52)
     toren.wait_until("The window closed", lambda s: s.count(PRESSED_BUTTON) == 0)
 
-    toren.click(*TERMINAL)
+    # The terminal has the keyboard again.
     toren.type_line("linux /linux/bin/foot -c /dev/null /bin/linux-colours")
     # Wider than that in any size of letters.
     left, top = toren.wait_until("A program in a Linux terminal", lambda s: next(s.rows(WAITS, 300), None))
-    toren.click(left + 200, top + 100)
     # The first letter is taken back.
     for key in ["x", "backspace", *"hello", "ret"]:
         toren.key(key)
@@ -212,7 +211,13 @@ def test_windows(toren):
     toren.wait_until(
         "One window: four fields, and then another colour in the middle",
         lambda s: [s.count(c) for c in (RED, GREEN, BLUE, YELLOW, MIDDLE)] == whole)
-    # What is typed still goes to the terminal, and the program ends.
+    # It has the keyboard, without a click: the letter leaves a square where the mouse is.
+    left, top = next(toren.look().rows(RED, WIDTH // 2))
+    toren.move(left + 40, top + 170)
+    toren.key("a")
+    toren.wait_until("It got the keyboard when it opened", lambda s: next(s.rows(SMALL, SQUARE), None))
+    # A line in the terminal ends the program.
+    toren.click(*TERMINAL)
     toren.key("ret")
     toren.wait_until("The window went with its program", lambda s: s.count(RED) + s.count(MIDDLE) == 0)
 
@@ -225,10 +230,10 @@ def test_windows(toren):
     toren.move(*TERMINAL)
     # The square is under its corner.
     toren.wait_until("It moved", lambda s: s.count(OVER_RED) == PART - SQUARE**2 and s.count(OVER_YELLOW) == 0)
-    toren.click(*TERMINAL)
-    toren.key("ret")
+    toren.click(left + WIDTH - CLOSE, top - BAR)
     toren.wait_until("And went with its window", lambda s: s.count(RED) + s.count(OVER_RED) == 0)
 
+    # The terminal has the keyboard again, without a click.
     # There is room for four. The program closes the fifth when it is asked to.
     toren.type_line("linux /linux/bin/linux-window 5")
 

@@ -232,7 +232,7 @@ their pictures changed. It is tested with real programs on Linux.
 On Toren the service that the programs of a `linux` command share is the window server, when the command is given in a terminal window
 of the desktop ([ADR-0055](adr/0055-windows-of-linux-programs.md)). Each window of a program is an ordinary Toren window, whose title begins with
 "Linux: ". It can be moved, resized, maximized and closed, and the program draws in the new size. The program gets the mouse when it is over the
-window: moves, buttons and the wheel. It gets the keys when its window has the focus. `weston-simple-shm` (moving), `weston-flower` (with cairo,
+window: moves, buttons and the wheel. It gets the keys when its window has the focus. The windows of a command that was just typed get it as they open, until the user presses a key or clicks, and the terminal gets it back when they close. `weston-simple-shm` (moving), `weston-flower` (with cairo,
 a new flower for each click), `weston-smoke` (smoke that follows the mouse) and `weston-eventdemo` (which prints the keys) work in QEMU, and so does a small program with GTK 4. None was tried on a real computer yet. Known differences:
 
 * At most four windows of Linux programs at a time, all programs together. The next one is closed at once, and the terminal says why.

@@ -775,9 +775,10 @@ nobody can ask, to apply the saved choice.
 
 **Windows for Linux programs (ABI 0.64, ADR-0055).** Every start of an empty managed session's compositor makes an
 endpoint `windows`. The compositor gets its RECEIVE side. The shell of each terminal window that is started from then
-on gets its SEND side, transferable, and hands it to the service of each `linux` command, not to the programs. The
-screen's shell and apps never get it. A caller asks for the size of the screen or for a window
-(GUI repository `gui/proto`, protocol 13), and a window is a GUI endpoint like an app's. When the compositor ends, the calls fail with
+on gets its SEND side, transferable. The screen's shell and apps never get it. For each `linux` command the shell asks
+the compositor for an endpoint for that command alone, which the compositor makes itself and gives a badge, and hands that to the
+command's service, not to the programs. Through either a caller asks for the size of the screen or for a window (GUI repository `gui/proto`,
+protocol 13), and a window is a GUI endpoint like an app's. When the compositor ends, the calls fail with
 `PEER_DEAD`; a terminal window that is opened after that has the new endpoint.
 
 This is a temporary kernel session service pending the user-space supervisor

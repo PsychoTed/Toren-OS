@@ -7,6 +7,16 @@
 //! also as soon as the user does something else: clicks, switches window or
 //! types into the window that has the focus. An app that is slow to start can
 //! therefore not take the keys in the middle of a word or a password.
+//!
+//! A command that the user types in a terminal window is a start too
+//! (ADR-0055). The compositor sees the Enter, and the terminal's shell asks
+//! for the command's ticket: the badge of the endpoint through which the
+//! command asks for its windows. They get the focus as they come until the
+//! user does something, so a program may show a splash screen first.
+
+/// How soon after the Enter the shell has read it. A shell that was busy
+/// and reads later gets no right: the line may be an old one.
+const READ_NS: u64 = 1_000_000_000;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub enum LaunchFocus {
@@ -14,6 +24,17 @@ pub enum LaunchFocus {
     None,
     /// The user started an app; its window has no slot yet.
     Starting,
+    /// The last thing the user did was to press Enter in the window in
+    /// `slot`, at `at`.
+    Entered { slot: usize, at: u64 },
+    /// The command with this ticket was started, and the user has done
+    /// nothing since. `waiting` has a bit for each slot with a window of it
+    /// that has not drawn yet.
+    Command {
+        ticket: u64,
+        terminal: usize,
+        waiting: u8,
+    },
     /// The app is connected in this slot and has not drawn yet.
     Connected(usize),
 }
@@ -22,6 +43,49 @@ impl LaunchFocus {
     /// The user started an app. Only the newest start counts.
     pub fn start(&mut self) {
         *self = Self::Starting;
+    }
+
+    /// A key was pressed at `at`, for the window with the focus in `focus`:
+    /// the user types on. With none, a started app hears the key.
+    pub fn pressed(&mut self, focus: Option<usize>, enter: bool, at: u64) {
+        *self = match (focus, &self) {
+            (Some(slot), _) if enter => Self::Entered { slot, at },
+            (None, Self::Starting) => Self::Starting,
+            (None, Self::Connected(slot)) => Self::Connected(*slot),
+            _ => Self::None,
+        };
+    }
+
+    /// A shell starts a command that ends with an Enter it read at `read`.
+    /// `terminal` is the focused window, if it is a terminal's. One Enter
+    /// starts one command.
+    pub fn command(&mut self, ticket: u64, terminal: Option<usize>, read: u64) {
+        if let Self::Entered { slot, at } = *self
+            && terminal == Some(slot)
+            && read.checked_sub(at).is_some_and(|late| late <= READ_NS)
+        {
+            *self = Self::Command {
+                ticket,
+                terminal: slot,
+                waiting: 0,
+            };
+        }
+    }
+
+    /// The command with this ticket opens a window in `slot`. If it is to
+    /// get the focus, the terminal that gets it back afterwards.
+    pub fn opened(&mut self, by: u64, slot: usize) -> Option<usize> {
+        match self {
+            Self::Command {
+                ticket,
+                terminal,
+                waiting,
+            } if *ticket == by => {
+                *waiting |= 1 << slot;
+                Some(*terminal)
+            }
+            _ => None,
+        }
     }
 
     /// The app behind the newest start got its slot.
@@ -36,10 +100,12 @@ impl LaunchFocus {
         *self = Self::None;
     }
 
-    /// The window in `slot` is gone.
+    /// The window in `slot` is gone, or no longer waits for its first frame.
     pub fn closed(&mut self, slot: usize) {
-        if *self == Self::Connected(slot) {
-            self.cancel();
+        match self {
+            Self::Connected(connected) if *connected == slot => self.cancel(),
+            Self::Command { waiting, .. } => *waiting &= !(1 << slot),
+            _ => {}
         }
     }
 
@@ -56,10 +122,12 @@ impl LaunchFocus {
     /// The window in `slot` shows a frame: whether it gets the focus now.
     /// A trusted dialog in front keeps it.
     pub fn first_frame(&mut self, slot: usize, trusted_front: bool) -> bool {
-        let started = *self == Self::Connected(slot);
-        if started {
-            self.cancel();
-        }
+        let started = match self {
+            Self::Connected(connected) => *connected == slot,
+            Self::Command { waiting, .. } => *waiting & (1 << slot) != 0,
+            _ => false,
+        };
+        self.closed(slot);
         started && !trusted_front
     }
 }
@@ -118,6 +186,92 @@ mod tests {
         launch.connected(3);
         launch.closed(2);
         assert!(launch.first_frame(3, false));
+    }
+
+    const ENTER: u64 = 5_000_000_000;
+
+    fn entered(slot: usize) -> LaunchFocus {
+        let mut launch = LaunchFocus::default();
+        launch.pressed(Some(slot), true, ENTER);
+        launch
+    }
+
+    /// Whether the command `ticket` has the right now.
+    fn holds(launch: &LaunchFocus, ticket: u64) -> bool {
+        matches!(launch, LaunchFocus::Command { ticket: t, .. } if *t == ticket)
+    }
+
+    #[test]
+    fn a_typed_commands_windows_get_the_focus_until_the_user_does_something() {
+        let mut launch = entered(0);
+        launch.command(1, Some(0), ENTER + 1);
+        assert_eq!(launch.opened(1, 7), Some(0));
+        assert!(!launch.first_frame(6, false));
+        assert!(launch.first_frame(7, false));
+        assert!(!launch.first_frame(7, false));
+        // After a splash screen, the program's own window.
+        launch.closed(7);
+        assert_eq!(launch.opened(1, 7), Some(0));
+        assert!(launch.first_frame(7, false));
+        launch.pressed(Some(7), false, ENTER + 9);
+        assert_eq!(launch.opened(1, 6), None);
+        assert!(!launch.first_frame(6, false));
+    }
+
+    #[test]
+    fn typing_on_after_the_command_ends_the_right() {
+        // An Enter too: it is a new line, for another command. And keys
+        // that no window hears.
+        for (focus, enter) in [(Some(0), false), (Some(0), true), (None, false)] {
+            let mut launch = entered(0);
+            launch.command(1, Some(0), ENTER);
+            launch.opened(1, 7);
+            launch.pressed(focus, enter, ENTER + 2);
+            assert!(!launch.first_frame(7, false));
+        }
+    }
+
+    #[test]
+    fn keys_without_a_focused_window_leave_a_started_app_its_right() {
+        let mut launch = connected(2);
+        launch.pressed(None, true, ENTER);
+        assert!(launch.first_frame(2, false));
+    }
+
+    #[test]
+    fn a_command_needs_the_enter_that_started_it() {
+        let refused = |mut launch: LaunchFocus, terminal, read| {
+            launch.command(1, terminal, read);
+            !holds(&launch, 1)
+        };
+        assert!(!refused(entered(0), Some(0), ENTER + READ_NS));
+        // Read before that Enter, or long after it: another terminal's.
+        assert!(refused(entered(0), Some(0), ENTER - 1));
+        assert!(refused(entered(0), Some(0), ENTER + READ_NS + 1));
+        // Another window has the focus now, or one without a shell.
+        assert!(refused(entered(0), Some(1), ENTER));
+        assert!(refused(entered(0), None, ENTER));
+        // The last key was another, or there was none.
+        let mut other = entered(0);
+        other.pressed(Some(0), false, ENTER);
+        assert!(refused(other, Some(0), ENTER));
+        assert!(refused(LaunchFocus::default(), Some(0), ENTER));
+        // One Enter, one command.
+        let mut launch = entered(0);
+        launch.command(1, Some(0), ENTER);
+        launch.command(2, Some(0), ENTER);
+        assert!(holds(&launch, 1));
+    }
+
+    #[test]
+    fn another_command_cannot_use_the_right() {
+        let mut launch = entered(0);
+        launch.command(2, Some(0), ENTER);
+        assert_eq!(launch.opened(1, 7), None);
+        assert_eq!(launch.opened(0, 7), None);
+        assert!(!launch.first_frame(7, false));
+        launch.opened(2, 6);
+        assert!(launch.first_frame(6, false));
     }
 
     #[test]

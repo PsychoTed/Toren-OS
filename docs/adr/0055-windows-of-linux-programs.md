@@ -14,6 +14,9 @@ windows on Toren's desktop.
 An app gets the endpoint of its one window from the session launcher, before it starts (ADR-0036). A Linux program is started
 from a shell, may open several windows or none, and nobody knows before.
 
+The first version never gave a new window the focus. Somebody who has just typed `linux foot` then types on in the wrong window, so
+point 5 below was added the same day.
+
 ## Decision
 
 1. **The service of the `linux` command is the window server** (ADR-0051). It has the programs' sockets and the memory with their pictures
@@ -26,6 +29,11 @@ from a shell, may open several windows or none, and nobody knows before.
    its size and its buffers. It needs to know nothing about Wayland.
 4. **Pictures are copied once, into memory of the service.** The compositor reads only that. A program can write to its own picture at any time, make the
    file shorter or never let go of it, and none of that reaches the compositor.
+5. **A command that the user has just typed gives its windows the focus**, until the user presses a key, clicks or switches window. The compositor itself
+   sees the Enter in the terminal window. The shell then asks it, through `windows`, to start a command, and says when it read that Enter. The
+   compositor answers with an endpoint for this command alone, which has the command's number as its badge (ADR-0037), and the shell hands that to
+   the service instead of its own. This is the one-time token of [ADR-0019](0019-gui-in-user-mode.md): the kernel keeps the number, so nobody can
+   guess it, change it or use another command's. When such a window closes while it has the focus, the terminal gets it back.
 
 What somebody with `windows` can do at most, which is also the most that a Linux program can do through its service:
 
@@ -34,8 +42,8 @@ What somebody with `windows` can do at most, which is also the most that a Linux
 | Number | Four windows of Linux programs at a time, all commands together. The slots that are left are for the terminal, Toren's apps and the system's dialogs. |
 | Memory | For each window what an app has. The service pays for its own copies, within the limit that each process has. |
 | Name | The compositor puts "Linux: " before every title. The mark of the system's own dialogs (ADR-0037) cannot be had this way. |
-| Place | A new window opens beside the one that has the focus, below system dialogs and what fills the screen. It does not choose its place. |
-| Focus | A new window never gets it. The user gives it, with a click or a key. |
+| Place | A new window opens beside the one that has the focus, or over it if that is a Linux program's too, below system dialogs and what fills the screen. It does not choose its place. |
+| Focus | Only by point 5, and never from a system dialog. A service cannot start a command itself: only a shell's own endpoint can. Otherwise the user gives it, with a click or a key. |
 | Input | Only what is meant for its own window, as for apps. The service does not pass any on to the programs yet. |
 | Closing | The program is asked. If it does not close the window, the user can end it with the second try, as with an app. |
 | Ctrl+Alt+Del | Unaffected (ADR-0025). While that view is up, requests for windows wait. |
@@ -54,10 +62,15 @@ its stack instead of 640.
   on every program to say when it is done. To be measured again when large windows move.
 - **The programs get `windows` themselves.** Nothing would be gained: they do not know Toren's protocol.
 
+- **The first new window after an Enter in a terminal gets the focus**, without a token. A program that has waited in another terminal could take the keys then,
+  for example of a password that is asked for next.
+- **The focus for the first window only.** A program that shows a splash screen first would lose it when that closes.
+
 ## Consequences
 
 - Any program that is started with `linux` in a terminal window can open windows without a question, as on Linux. It cannot from the screen's shell without a desktop.
 - When the compositor starts again after a fault, the Linux windows are gone, and terminals that were open can open no new ones.
 - With four windows for all, a program with many windows does not work well. The limit is the compositor's eight slots.
-- A new window without the focus is unusual for somebody who has just started a program. When Linux programs can be started from the menu, that start can give the
-  focus, as with apps.
+- A command gets no focus when its shell reads the Enter more than a second after it was pressed, because the shell was busy with the line before. The window opens
+  and waits for a click.
+- When Linux programs can be started from the menu, that start can give the focus too, as with apps.
