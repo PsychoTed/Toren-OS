@@ -13,17 +13,18 @@ use std::collections::VecDeque;
 use std::mem::take;
 use std::result::Result;
 
-const MS: u64 = 1_000_000;
-const MAC: [u8; 6] = [2, 0, 0, 0, 0, 1];
-const ROUTER_MAC: EthernetAddress = EthernetAddress([2, 0, 0, 0, 0, 2]);
+const SEED: [u8; 8] = [7; 8];
+pub const MS: u64 = 1_000_000;
+pub const MAC: [u8; 6] = [2, 0, 0, 0, 0, 1];
+pub const ROUTER_MAC: EthernetAddress = EthernetAddress([2, 0, 0, 0, 0, 2]);
 const ROUTER: Ipv4Address = Ipv4Address::new(10, 0, 2, 2);
-const GIVEN: Ipv4Address = Ipv4Address::new(10, 0, 2, 15);
-const OUTSIDE: Ipv4Address = Ipv4Address::new(192, 0, 2, 7);
+pub const GIVEN: Ipv4Address = Ipv4Address::new(10, 0, 2, 15);
+pub const OUTSIDE: Ipv4Address = Ipv4Address::new(192, 0, 2, 7);
 
 /// The network at the other end of the cable.
-struct Net {
-    to_stack: VecDeque<Vec<u8>>,
-    sent: Vec<Vec<u8>>,
+pub struct Net {
+    pub to_stack: VecDeque<Vec<u8>>,
+    pub sent: Vec<Vec<u8>>,
     /// Off: DHCP requests go unanswered.
     dhcp: bool,
     /// What DHCP hands out.
@@ -45,6 +46,8 @@ struct Net {
     /// Instead: what the silent ones were asked, to answer late.
     late: Vec<(Ipv4Address, u16, Vec<u8>)>,
     room: usize,
+    /// Frames with TCP, for the machine in `crate::tcp_tests`.
+    pub tcp: Vec<Vec<u8>>,
 }
 
 impl Net {
@@ -65,6 +68,7 @@ impl Net {
             name_error: None,
             late: vec![],
             room: usize::MAX,
+            tcp: vec![],
         }
     }
 
@@ -165,6 +169,7 @@ impl Net {
                             &reply,
                         );
                     }
+                    IpProtocol::Tcp => self.tcp.push(bytes.to_vec()),
                     other => panic!("unexpected protocol {other}"),
                 }
             }
@@ -286,6 +291,15 @@ fn stack() -> Stack {
     stack
 }
 
+/// Random bytes for the tests: others at every time.
+pub fn chance(now: u64) -> impl FnMut(&mut [u8; 16]) -> bool {
+    move |bytes| {
+        bytes.fill(0xa5);
+        bytes[..8].copy_from_slice(&now.to_le_bytes());
+        true
+    }
+}
+
 /// Runs the stack on its own timers until `until`, or until a request is done.
 fn run(
     stack: &mut Stack,
@@ -295,7 +309,9 @@ fn run(
 ) -> Option<(usize, Result<Outcome, u32>)> {
     loop {
         // A new frame wakes the service, as here.
-        while stack.poll(net, *now) || (!net.to_stack.is_empty() && net.room > 0) {}
+        while stack.poll(net, *now, &mut chance(*now)) || (!net.to_stack.is_empty() && net.room > 0)
+        {
+        }
         if let Some(done) = stack.finished(*now) {
             return Some(done);
         }
@@ -308,7 +324,7 @@ fn run(
     }
 }
 
-fn online() -> (Stack, Net, u64) {
+pub fn online() -> (Stack, Net, u64) {
     let (mut stack, mut net, mut now) = (stack(), Net::new(), 0);
     run(&mut stack, &mut net, &mut now, 2_000 * MS);
     assert_eq!(stack.status().state, ONLINE);
@@ -338,7 +354,7 @@ fn without_a_connection_or_an_address_requests_fail_at_once() {
     let mut stack = Stack::new(MAC, 1500, [1; RANDOM], 0);
     let mut net = Net::new();
     net.dhcp = false;
-    assert!(!stack.poll(&mut net, 0));
+    assert!(!stack.poll(&mut net, 0, &mut chance(0)));
     assert!(net.sent.is_empty());
     assert_eq!(stack.status().state, NO_CARRIER);
     stack.set_carrier(true);
@@ -347,7 +363,7 @@ fn without_a_connection_or_an_address_requests_fail_at_once() {
     assert!(net.sent.len() > 1, "DHCP asks again");
     assert_eq!(stack.status().state, CONFIGURING);
     assert_eq!(stack.ping(ROUTER.octets(), 1000, now), Err(ERR_OFFLINE));
-    assert_eq!(stack.resolve(b"toren.test", now), Err(ERR_OFFLINE));
+    assert_eq!(stack.resolve(b"toren.test", SEED, now), Err(ERR_OFFLINE));
     // The server comes back.
     net.dhcp = true;
     run(&mut stack, &mut net, &mut now, 200_000 * MS);
@@ -371,7 +387,7 @@ fn an_address_no_machine_can_have_is_refused() {
 #[test]
 fn names_become_addresses() {
     let (mut stack, mut net, mut now) = online();
-    let slot = stack.resolve(b"toren.test", now).unwrap();
+    let slot = stack.resolve(b"toren.test", SEED, now).unwrap();
     let until = now + 20_000 * MS;
     let mut addresses = [[0; 4]; 4];
     addresses[0] = [192, 0, 2, 7];
@@ -380,14 +396,14 @@ fn names_become_addresses() {
         run(&mut stack, &mut net, &mut now, until),
         Some((slot, Ok(Outcome::Addresses(addresses, 2))))
     );
-    let slot = stack.resolve(b"nowhere.test", now).unwrap();
+    let slot = stack.resolve(b"nowhere.test", SEED, now).unwrap();
     assert_eq!(
         run(&mut stack, &mut net, &mut now, until),
         Some((slot, Err(ERR_NOT_FOUND)))
     );
     let long = [b'a'; NAME_MAX + 1];
     for bad in [&b""[..], b"a b", b"a..b", b"\xc3\xa5.se", b"a\0", &long] {
-        assert_eq!(stack.resolve(bad, now), Err(ERR_MALFORMED), "{bad:?}");
+        assert_eq!(stack.resolve(bad, SEED, now), Err(ERR_MALFORMED), "{bad:?}");
     }
 }
 
@@ -434,6 +450,102 @@ fn a_silent_neighbour_does_not_hold_up_the_others() {
     assert!((3000 * MS..3100 * MS).contains(&(now - start)));
 }
 
+/// The machines asked for in the frames sent since `from`.
+fn asked_for(net: &Net, from: usize) -> Vec<Ipv4Address> {
+    let arp = net.sent[from..].iter().filter_map(|bytes| {
+        let frame = EthernetFrame::new_checked(&bytes[..]).unwrap();
+        let arp = (frame.ethertype() == EthernetProtocol::Arp).then(|| frame.payload().to_vec())?;
+        match ArpRepr::parse(&ArpPacket::new_checked(&arp[..]).unwrap()).unwrap() {
+            ArpRepr::EthernetIpv4 {
+                operation: ArpOperation::Request,
+                target_protocol_addr,
+                ..
+            } => Some(target_protocol_addr),
+            _ => None,
+        }
+    });
+    arp.collect()
+}
+
+#[test]
+fn a_machine_is_asked_for_once_a_second_however_many_wait() {
+    let (mut stack, mut net, mut now) = online();
+    let silent = Ipv4Address::new(10, 0, 2, 99);
+    let from = net.sent.len();
+    for _ in 0..8 {
+        stack.ping(silent.octets(), 3000, now).unwrap();
+    }
+    let until = now + 2_500 * MS;
+    assert_eq!(run(&mut stack, &mut net, &mut now, until), None);
+    // At 0, 1 and 2 seconds by us, and as often at most by smoltcp.
+    let asked = asked_for(&net, from);
+    assert!((3..=6).contains(&asked.len()), "{asked:?}");
+    assert!(asked.iter().all(|address| *address == silent));
+}
+
+#[test]
+fn many_silent_machines_do_not_hold_up_the_next() {
+    let (mut stack, mut net, mut now) = online();
+    // Another network, so that nothing is known about the machines there.
+    stack.set_carrier(false);
+    stack.set_carrier(true);
+    while stack.poll(&mut net, now, &mut chance(now)) || !net.to_stack.is_empty() {}
+    for host in 90..97 {
+        stack.ping([10, 0, 2, host], 3000, now).unwrap();
+    }
+    let start = now;
+    let slot = stack.ping(ROUTER.octets(), 3000, now).unwrap();
+    let until = now + 10_000 * MS;
+    let done = run(&mut stack, &mut net, &mut now, until);
+    assert!(matches!(done, Some((s, Ok(_))) if s == slot), "{done:?}");
+    assert!(now - start < 1_100 * MS, "{}", now - start);
+}
+
+/// The number and the port of the question about a name in a stack that started with `first`.
+fn question(first: u8, seed: [u8; 8], lookups_before: usize) -> (u16, u16) {
+    let mut stack = Stack::new(MAC, 1500, [first; RANDOM], 0);
+    stack.set_carrier(true);
+    let (mut net, mut now) = (Net::new(), 0);
+    run(&mut stack, &mut net, &mut now, 5_000 * MS);
+    for _ in 0..lookups_before {
+        stack.resolve(b"toren.test", SEED, now).unwrap();
+        let until = now + 5_000 * MS;
+        run(&mut stack, &mut net, &mut now, until)
+            .unwrap()
+            .1
+            .unwrap();
+    }
+    let from = net.sent.len();
+    stack.resolve(b"toren.test", seed, now).unwrap();
+    let until = now + 5_000 * MS;
+    run(&mut stack, &mut net, &mut now, until)
+        .unwrap()
+        .1
+        .unwrap();
+    let mut questions = net.sent[from..].iter().filter_map(|bytes| {
+        let frame = EthernetFrame::new_checked(&bytes[..]).unwrap();
+        if frame.ethertype() != EthernetProtocol::Ipv4 {
+            return None;
+        }
+        let packet = Ipv4Packet::new_checked(frame.payload()).unwrap();
+        let udp = UdpPacket::new_checked(packet.payload()).unwrap();
+        let id = u16::from_be_bytes([udp.payload()[0], udp.payload()[1]]);
+        (udp.dst_port() == 53).then_some((id, udp.src_port()))
+    });
+    questions.next_back().unwrap()
+}
+
+#[test]
+fn a_question_about_a_name_is_as_random_as_its_seed() {
+    let seed = [1, 2, 3, 4, 5, 6, 7, 8];
+    let one = question(1, seed, 0);
+    // Not from the generator that all other packets show numbers of.
+    assert_eq!(one, question(2, seed, 0));
+    assert_eq!(one, question(1, seed, 3));
+    let other = question(1, [8, 7, 6, 5, 4, 3, 2, 1], 0);
+    assert!(one.0 != other.0 && one.1 != other.1, "{one:?} {other:?}");
+}
+
 #[test]
 fn requests_are_limited_and_end_with_the_connection() {
     let (mut stack, mut net, mut now) = online();
@@ -441,7 +553,7 @@ fn requests_are_limited_and_end_with_the_connection() {
         stack.ping([10, 0, 2, 99], 3000, now).unwrap();
     }
     assert_eq!(stack.ping(ROUTER.octets(), 3000, now), Err(ERR_BUSY));
-    assert_eq!(stack.resolve(b"toren.test", now), Err(ERR_BUSY));
+    assert_eq!(stack.resolve(b"toren.test", SEED, now), Err(ERR_BUSY));
     stack.set_carrier(false);
     for _ in 0..8 {
         assert_eq!(stack.finished(now).unwrap().1, Err(ERR_OFFLINE));
@@ -476,11 +588,11 @@ fn a_late_name_server_disturbs_nothing() {
     let slow = Ipv4Address::new(198, 51, 100, 1);
     net.name_servers = vec![slow, ROUTER];
     run(&mut stack, &mut net, &mut now, 2_000 * MS);
-    let first = stack.resolve(b"toren.test", now).unwrap();
+    let first = stack.resolve(b"toren.test", SEED, now).unwrap();
     let until = now + 2_100 * MS;
     let done = run(&mut stack, &mut net, &mut now, until);
     assert!(matches!(done, Some((s, Ok(Outcome::Addresses(_, 2)))) if s == first));
-    stack.resolve(b"nobody.test", now).unwrap();
+    stack.resolve(b"nobody.test", SEED, now).unwrap();
     net.name_servers = vec![slow];
     for (server, port, query) in core::mem::take(&mut net.late) {
         net.answer_dns(server, port, &query);
@@ -500,7 +612,7 @@ fn a_name_server_that_cannot_answer_is_skipped() {
     net.name_servers = vec![far(1), far(2), far(3)];
     net.name_error = Some(2);
     run(&mut stack, &mut net, &mut now, 2_000 * MS);
-    let slot = stack.resolve(b"toren.test", now).unwrap();
+    let slot = stack.resolve(b"toren.test", SEED, now).unwrap();
     let until = now + 100 * MS;
     let done = run(&mut stack, &mut net, &mut now, until);
     assert!(
@@ -509,7 +621,7 @@ fn a_name_server_that_cannot_answer_is_skipped() {
     );
     net.name_servers.push(far(4));
     net.asked_names = 0;
-    let slot = stack.resolve(b"toren.test", now).unwrap();
+    let slot = stack.resolve(b"toren.test", SEED, now).unwrap();
     let until = now + 100 * MS;
     let done = run(&mut stack, &mut net, &mut now, until);
     assert_eq!(done, Some((slot, Err(ERR_NOT_FOUND))));
@@ -524,7 +636,7 @@ fn a_silent_name_server_is_skipped() {
     net.name_servers = vec![far(1), far(2), far(3)];
     run(&mut stack, &mut net, &mut now, 2_000 * MS);
     for limit in [4_100, 100] {
-        let slot = stack.resolve(b"toren.test", now).unwrap();
+        let slot = stack.resolve(b"toren.test", SEED, now).unwrap();
         let until = now + limit * MS;
         let done = run(&mut stack, &mut net, &mut now, until);
         assert!(
@@ -535,18 +647,54 @@ fn a_silent_name_server_is_skipped() {
     // After a while the network's first one gets a new chance.
     now += 301_000 * MS;
     net.asked_names = 0;
-    stack.resolve(b"toren.test", now).unwrap();
+    stack.resolve(b"toren.test", SEED, now).unwrap();
     let until = now + 4_100 * MS;
     assert!(run(&mut stack, &mut net, &mut now, until).is_some());
     assert!(net.asked_names >= 3);
     // Nobody answers: it still ends in time, with nothing left behind.
     net.name_servers.push(far(4));
-    let slot = stack.resolve(b"toren.test", now).unwrap();
+    let slot = stack.resolve(b"toren.test", SEED, now).unwrap();
     let until = now + 10_100 * MS;
     let done = run(&mut stack, &mut net, &mut now, until);
     assert_eq!(done, Some((slot, Err(ERR_TIMEOUT))));
     assert_eq!(stack.unanswered_lookup(), Some(0));
     assert_eq!(stack.unanswered_lookup(), None);
+}
+
+/// The silent one saw the first question: from that it must not know the next one's number and
+/// port, which come from new random bytes. Without any, it is not asked.
+#[test]
+fn a_skipped_name_server_cannot_foresee_the_next_question() {
+    let questions = |random: &mut dyn FnMut(&mut [u8; 16]) -> bool| {
+        let (mut stack, mut net, mut now) = (stack(), Net::new(), 0);
+        let far = |last| Ipv4Address::new(198, 51, 100, last);
+        net.name_servers = vec![far(1), far(2), far(3)];
+        run(&mut stack, &mut net, &mut now, 2_000 * MS);
+        stack.resolve(b"toren.test", SEED, now).unwrap();
+        for _ in 0..30 {
+            while stack.poll(&mut net, now, random) || !net.to_stack.is_empty() {}
+            now += 100 * MS;
+        }
+        let of = |server| {
+            let mut late = net.late.iter().filter(|(to, ..)| *to == server);
+            late.next()
+                .map(|(_, port, query)| (*port, [query[0], query[1]]))
+        };
+        (of(far(1)).unwrap(), of(far(2)))
+    };
+    let (first, second) = questions(&mut |bytes| {
+        bytes.fill(1);
+        true
+    });
+    let (same, other) = questions(&mut |bytes| {
+        bytes.fill(2);
+        true
+    });
+    assert_eq!(first, same);
+    let (second, other) = (second.unwrap(), other.unwrap());
+    assert!(second.0 != other.0 && second.1 != other.1);
+    assert!(first.0 != second.0 && first.1 != second.1);
+    assert_eq!(questions(&mut |_| false), (first, None));
 }
 
 proptest! {
@@ -566,9 +714,9 @@ proptest! {
             net.to_stack.push_back(frame);
         }
         for _ in 0..60 {
-            stack.poll(&mut net, now);
+            stack.poll(&mut net, now, &mut chance(now));
             while stack.finished(now).is_some() {}
-            let _ = stack.resolve(b"toren.test", now);
+            let _ = stack.resolve(b"toren.test", SEED, now);
             let _ = stack.ping(ROUTER.octets(), 500, now);
             for frame in &mut net.to_stack {
                 if let Some((at, value, cut)) = changes.next() {
@@ -763,7 +911,7 @@ fn run_clock(
         true
     };
     while *now < until {
-        while stack.poll(net, *now) || !net.to_stack.is_empty() {}
+        while stack.poll(net, *now, &mut chance(*now)) || !net.to_stack.is_empty() {}
         while let Some((slot, result)) = stack.finished(*now) {
             assert_eq!(slot, CLOCK);
             sets.extend(clock.finished(stack, result, *now, &mut random));

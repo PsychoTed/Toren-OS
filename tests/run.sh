@@ -350,8 +350,9 @@ run_case_once() {
             -device usb-hub,bus=xhci.0,port=1.3
             -device usb-mouse,bus=xhci.0,port=1.3.2)
     elif [[ "$name" = @(usb-net|driver-vm-usb) ]]; then
-        # QEMU's own network behind the adapter, which nothing outside sees.
-        devices=(-device qemu-xhci,id=xhci -netdev user,id=net0,restrict=on
+        # QEMU's own network behind the adapter, which nothing outside sees, with a web server.
+        devices=(-device qemu-xhci,id=xhci
+            -netdev "user,id=net0,restrict=on,guestfwd=tcp:10.0.2.100:80-cmd:python3 -I tests/http_answer.py"
             -device usb-net,id=adapter,netdev=net0,bus=xhci.0)
     elif [[ "$name" = network-time ]]; then
         # tests/net_time.py is the network behind the adapter.

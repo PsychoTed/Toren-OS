@@ -7,7 +7,7 @@
 
 ## Context
 
-`net-service` gets an address and answers `ping`, but no program can open a connection. Apps, Linux programs and a browser all need it, and all should go through the same rules. Nothing here is built yet.
+`net-service` gets an address and answers `ping`, but no program can open a connection. Apps, Linux programs and a browser all need it, and all should go through the same rules. Steps 1 and 2 are built.
 
 ## Decision
 
@@ -41,14 +41,14 @@
    A change after the last `STATE`, `SEND` or `RECEIVE` raises the bits again, so a program that asks and then sleeps misses nothing. Addresses have 16 bytes from the start, so IPv6 needs no new protocol.
 7. **`net-service` looks up the names,** also for Linux programs: their `/etc/resolv.conf` says `127.0.0.1`, and the runtime hands those questions to `LOOKUP`. That makes a later rule such as "only example.com" (ADR-0027) possible.
 8. **Data goes in messages.** One holds about 4 KB and a round trip took about 20 µs on a machine with an i5-7200U, which bounds it at roughly 200 MB/s, more than Wi-Fi or a gigabit cable. Shared memory would be faster, and is more code that reads what an untrusted program writes. It comes only if a measurement asks for it.
-9. **Limits:** 128 sockets in all and 32 for each program, with 32 KiB in each direction for TCP: at most 8 MB, taken when a socket is opened. What a program does not read fills only its own socket.
+9. **Limits:** 64 sockets in all and 32 for each program: a program's table has 255 entries, and `net-service` needs one for each socket and one for each notification. TCP gets 128 KiB for what comes in and 32 KiB for what goes out, at most 10 MiB, taken when a socket is opened. What fits in the first bounds a download to that much for each round trip: 32 KiB would be 13 Mbit/s at 20 ms, 128 KiB are 50. What a program does not read fills only its own socket.
 10. **No firewall is needed for what comes in:** nothing listens unless a program has `listen`, and everything else is dropped.
 11. **TLS is a library in the program,** never in `net-service` or the kernel (ADR-0032).
 
 ## To solve before the first socket
 
-- **Predictable numbers.** Local ports and TCP's first sequence numbers protect a connection from somebody who cannot see it. smoltcp 0.14 takes the sequence numbers from a small generator (PCG, 64 bits of state) that is seeded once and is not made for secrets: a server that sees a few of them can work out the following ones, for connections to others too. They must come from the kernel's generator (`random_fill`). smoltcp has no call for that, so it takes a small change to smoltcp, offered to its authors as well. We choose the ports ourselves.
-- **One silent machine must not hold up the others.** smoltcp asks for one hardware address a second for all sockets together. `net-service` already asks for them itself for ping, and must do so for every socket.
+- **Predictable numbers.** Local ports and TCP's first sequence numbers protect a connection from somebody who cannot see it. smoltcp 0.14 takes the sequence numbers from a small generator (PCG, 64 bits of state) that is seeded once and is not made for secrets: a server that sees a few of them can work out the following ones, for connections to others too. They must come from the kernel's generator (`random_fill`). smoltcp takes them, and the number and port of a question about a name, from the interface that it is given for the call. So every connection and every question gets an interface of its own for that moment, with a seed that nobody has seen, and smoltcp stays unchanged. We choose the local ports ourselves. A connection that somebody else opens gets its number later, from the real interface: to solve before `LISTEN`.
+- **One silent machine must not hold up the others.** smoltcp asks for one hardware address a second for all sockets together. `net-service` asks for them itself instead, once a second for each machine that something waits for.
 
 ## Steps, one small pull request each
 

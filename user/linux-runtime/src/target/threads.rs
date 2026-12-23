@@ -24,9 +24,6 @@ use toren_linux::{Bases, Exception, HostError, Outcome, Registers, Status};
 
 /// What a process can have (docs/ABI.md, `thread_create`).
 pub const THREADS: usize = 16;
-/// A thread that has left its place still counts for the kernel for a moment. So long a new one tries
-/// again, in nanoseconds.
-const PATIENCE: u64 = 100_000_000;
 /// Between two stacks is a page without memory.
 const STRIDE: u64 = STACK_SIZE + PAGE;
 /// `thread_exit` (docs/ABI.md).
@@ -174,20 +171,16 @@ impl Threads {
         registers: &Registers,
         bases: Bases,
     ) -> Result<u32, HostError> {
-        let mut deadline = None;
         loop {
-            let state = |place: &Place| place.state.load(Ordering::Acquire);
-            if let Some(free) = PLACES.iter().position(|place| state(place) == FREE) {
-                match self.start_in(free, key, registers, bases) {
-                    Err(Error::NoMemory) => {}
-                    Err(_) => return Err(HostError::NoMemory),
-                    Ok(()) => return Ok(key),
-                }
-                let now = libtoren::clock_get().unwrap_or(u64::MAX);
-                if now >= *deadline.get_or_insert(now.saturating_add(PATIENCE)) {
-                    return Err(HostError::NoMemory);
-                }
-            } else if !PLACES.iter().any(|place| state(place) == ENDING) {
+            let state = |i: usize| PLACES[i].state.load(Ordering::Acquire);
+            // A thread that has left its place still counts for the kernel until it is gone.
+            let is_gone =
+                |i: usize| libtoren::thread_interrupt(self.known[i].number, NEVER).is_err();
+            if let Some(free) = (0..THREADS).find(|&i| state(i) == FREE && is_gone(i)) {
+                let started = self.start_in(free, key, registers, bases);
+                return started.map(|()| key).map_err(|_| HostError::NoMemory);
+            }
+            if (0..THREADS).all(|i| state(i) == TAKEN) {
                 return Err(HostError::NoMemory);
             }
             let _ = libtoren::yield_now();

@@ -51,6 +51,29 @@ fn group() -> Near {
     Near(Rc::new(RefCell::new(group)), 0)
 }
 
+/// A child that is taken back leaves nothing, whatever it and the program that it started have done.
+#[test]
+fn a_child_that_is_taken_back() {
+    let near = group();
+    let mut parent = Member::new(near.clone(), PID);
+    let (pid, process) = parent.fork(Vec::new()).unwrap();
+    let mut child = Member::new(Near(near.0.clone(), process), pid);
+    let lock = |start| Lock {
+        owner: LockOwner::Program,
+        write: true,
+        start,
+        end: start + 1,
+    };
+    assert_eq!(child.lock(2, lock(0)), Ok(true));
+    child.borrow().unwrap();
+    assert_eq!(child.lock(2, lock(1)), Ok(true));
+    child.flush();
+    parent.undo_fork(pid);
+    parent.flush();
+    assert_eq!(near.0.borrow().places(), 1);
+    assert!(near.0.borrow_mut().files().opens.is_empty());
+}
+
 fn request(pid: u32, call: &Call<'_>) -> Vec<u8> {
     let mut request = Vec::new();
     pid.put(&mut request);

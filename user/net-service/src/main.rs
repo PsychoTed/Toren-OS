@@ -15,7 +15,11 @@ fn main() {}
 extern crate alloc;
 
 #[cfg(target_os = "none")]
+mod doors;
+#[cfg(target_os = "none")]
 mod heap;
+#[cfg(any(test, target_os = "none"))]
+mod neighbours;
 #[cfg(any(test, target_os = "none"))]
 #[path = "../../net-link.rs"]
 #[allow(dead_code)] // shared with the drivers
@@ -30,6 +34,10 @@ mod protocol;
 mod server;
 #[cfg(any(test, target_os = "none"))]
 mod stack;
+#[cfg(any(test, target_os = "none"))]
+mod tcp;
+#[cfg(test)]
+mod tcp_tests;
 #[cfg(test)]
 mod tests;
 

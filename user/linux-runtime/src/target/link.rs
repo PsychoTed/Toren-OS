@@ -5,11 +5,12 @@
 //! What the files hold comes straight from Toren's file service, for which every program has the same
 //! capability. The service for the programs only knows what is open, held and locked.
 
+use super::NOT_STARTED;
 use super::host::FileService;
 use crate::files::Disk;
 use alloc::vec::Vec;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE, Packet, header};
-use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle};
+use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, exit};
 use toren_linux::shared::{Channel, Member, is_in_memory};
 use toren_linux::{
     Children, Entry, Files, HostError, Info, Kind, Lock, LockOwner, Metadata, Node, OpenFile,
@@ -89,6 +90,8 @@ pub struct Link {
     service: Endpoint,
     /// The service wakes this process when something changes: nothing was asked since that was agreed.
     listens: bool,
+    /// This is the process of the first program, which the shell waits for.
+    first: bool,
 }
 
 fn gone() -> ! {
@@ -115,6 +118,10 @@ impl Link {
             gone();
         }
         if self.service.call(&mut request, Deadline::Never).is_err() {
+            if !self.first {
+                // The first program has ended, and with it the command. That is nothing to report.
+                exit(NOT_STARTED);
+            }
             gone();
         }
         match read(request.bytes()) {
@@ -210,6 +217,7 @@ impl Shared {
         let link = Link {
             service: Endpoint(service),
             listens: false,
+            first: true,
         };
         Shared {
             member: Member::new(link, pid),
@@ -227,6 +235,7 @@ impl Shared {
         let link = Link {
             service: Endpoint(service),
             listens: false,
+            first: false,
         };
         self.member = Member::new(link, pid);
         self.wake = Notification(wake);

@@ -1249,6 +1249,7 @@ version = "0.1.0"
 dependencies = [
  "libtoren",
  "linux-image",
+ "proptest",
  "theme-importer",
  "theme-reader",
  "toren-fs",

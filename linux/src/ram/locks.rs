@@ -89,6 +89,11 @@ impl LockTable {
         });
     }
 
+    /// The program is gone.
+    pub fn release_program(&mut self, pid: u32) {
+        self.release(|holder, owner| holder == pid && owner == LockOwner::Program);
+    }
+
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
     }
