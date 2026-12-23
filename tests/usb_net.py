@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""A USB network adapter brings Toren online, also after it was unplugged and plugged in again.
+"""A USB network adapter brings Toren online, also after it was unplugged and plugged in again
+and after the USB driver was started again.
 
     usb_net.py <QEMU monitor socket> <serial log> [driver-vm-usb]
 
@@ -73,16 +74,15 @@ def main():
             online(start)
             ping()
             print("online again after unplugging, four answers")
-            if not guest:
-                # `log save` ends the USB driver and starts it again (tests/log_save.py).
-                start = len(text())
-                for key in "log save":
-                    send(f"sendkey {KEYS.get(key, key)} 40")
-                send("sendkey ret 40")
-                wait_for(rb"\nNot saved: no USB stick has a partition named TOREN-LOGS\n", start, 60)
-                online(start)
-                ping()
-                print("online again after `log save`")
+            # `log save` ends the USB driver and starts it again (tests/log_save.py).
+            start = len(text())
+            for key in "log save":
+                send(f"sendkey {KEYS.get(key, key)} 40")
+            send("sendkey ret 40")
+            wait_for(rb"\nNot saved: no USB stick has a partition named TOREN-LOGS\n", start, 60)
+            online(start)
+            ping()
+            print("online again after `log save`")
         finally:
             send("quit")
     return 0

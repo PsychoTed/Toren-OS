@@ -556,7 +556,7 @@ fn parse(bytes: &[u8; DESCRIPTION_BYTES]) -> Option<Description> {
 }
 
 /// Virtualization that this CPU has and the firmware lets us use.
-fn supported() -> Option<X86NestedPagingFormat> {
+pub(super) fn supported() -> Option<X86NestedPagingFormat> {
     x86_vcpu::initialize_hardware_support().ok()?;
     let format = x86_vcpu::selected_nested_paging_format().ok()?;
     match format {

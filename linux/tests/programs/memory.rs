@@ -54,7 +54,7 @@ fn map(pages: usize, access: usize) -> usize {
     at as usize
 }
 
-fn written_and_run() {
+fn written_and_run(children: bool) {
     let at = map(3, ALL);
     for value in [1, 2, 3] {
         write(at, &returns(value));
@@ -102,12 +102,14 @@ fn written_and_run() {
     write(at, &returns(7));
     println!("code: {}", run(at));
 
-    let status = child(|| {
-        assert_eq!(run(at), 7);
-        write(at, &returns(8));
-        run(at)
-    });
-    println!("a child: {status:#x}, here: {}", run(at));
+    if children {
+        let status = child(|| {
+            assert_eq!(run(at), 7);
+            write(at, &returns(8));
+            run(at)
+        });
+        println!("a child: {status:#x}, here: {}", run(at));
+    }
 
     // One thread runs what another one replaces.
     let other = at + 2 * PAGE;
@@ -178,7 +180,12 @@ fn links() {
 }
 
 fn main() {
-    written_and_run();
+    // What Toren can do: no children, and its runtime needs GS itself.
+    let alone = std::env::args().nth(1).is_some_and(|what| what == "alone");
+    written_and_run(!alone);
+    if alone {
+        return;
+    }
     gs();
     links();
 }

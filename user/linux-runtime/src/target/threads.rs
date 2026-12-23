@@ -5,15 +5,19 @@
 //! gives the lock back first. The library says which threads can go on: whoever has changed
 //! something asks it for all that sleep, and wakes those. A wake-up between the question and the
 //! sleep is not lost, because a notification stays raised until somebody has waited for it.
+//!
+//! A thread that runs the program is interrupted instead. It is known to be in the runtime as soon as it has
+//! cleared `in_program`, and from then on it touches the program's memory only with the lock.
 
 use super::enter::{self, Area};
 use super::{Runtime, STACK, STACK_SIZE, fail, heap};
+use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use libtoren::{Deadline, Error, Handle, Notification, window};
 use linux_image::PAGE;
-use toren_linux::{Bases, HostError, Outcome, Registers};
+use toren_linux::{Bases, Exception, HostError, Outcome, Registers};
 
 /// What a process can have (docs/ABI.md, `thread_create`).
 const THREADS: usize = 16;
@@ -28,13 +32,29 @@ pub const LAST_CALL: u32 = 8;
 /// The states of a place.
 pub const FREE: u32 = 0;
 const TAKEN: u32 = 1;
-/// The program knows that the thread has ended, and it is on its way out.
+/// The program knows that the thread has ended, and it is on its way out: at the latest when it gets the
+/// lock the next time.
 const ENDING: u32 = 2;
+/// For [`Known::asked`]: no interruption is on its way.
+const NEVER: u64 = u64::MAX;
+/// The flag for one step of a debugger. With it set not even the way back would come to its end.
+const SINGLE_STEP: u64 = 1 << 8;
+
+/// Why a thread comes to the runtime.
+#[derive(Clone, Copy)]
+pub enum Event {
+    Syscall,
+    /// Because of [`libtoren::thread_interrupt`].
+    Interrupt,
+    Fault(Exception),
+}
 
 /// Room for one thread. Its stack stays mapped for the next one.
 struct Place {
     area: UnsafeCell<Area>,
     state: AtomicU32,
+    /// The thread runs the program, or is about to.
+    in_program: AtomicBool,
 }
 
 // SAFETY: a free place belongs to whoever holds the lock, one that is taken to its thread.
@@ -44,6 +64,7 @@ static PLACES: [Place; THREADS] = [const {
     Place {
         area: UnsafeCell::new(Area::EMPTY),
         state: AtomicU32::new(FREE),
+        in_program: AtomicBool::new(false),
     }
 }; THREADS];
 
@@ -52,6 +73,10 @@ static PLACES: [Place; THREADS] = [const {
 struct Known {
     /// The library's number for it.
     key: u32,
+    /// The kernel's number for it.
+    number: u64,
+    /// When the kernel will interrupt it.
+    asked: u64,
     /// Raised to wake it. Made for the first thread in this place.
     wake: Option<Notification>,
     /// It sleeps, and nobody has woken it.
@@ -68,6 +93,8 @@ pub struct Threads {
     keyboard: Notification,
     /// The thread that sleeps on `keyboard` instead of its own notification.
     reader: Option<usize>,
+    /// The thread that has the lock.
+    current: usize,
 }
 
 impl Threads {
@@ -76,6 +103,8 @@ impl Threads {
         let wake = Notification::create()?;
         let nobody = Known {
             key: 0,
+            number: 0,
+            asked: NEVER,
             wake: None,
             sleeps: false,
             reads: false,
@@ -85,6 +114,7 @@ impl Threads {
             last: key,
             keyboard,
             reader: None,
+            current: 0,
         };
         threads.known[0] = Known {
             key,
@@ -139,14 +169,63 @@ impl Threads {
         let entry = enter::thread_entry as *const () as u64;
         // SAFETY: the area is ready, and the stack belongs to this place.
         let new = unsafe { libtoren::thread_create(entry, stack + STACK_SIZE, area as u64) };
-        if let Err(e) = new {
-            place.state.store(FREE, Ordering::Release);
-            return Err(e);
-        }
+        let number = match new {
+            Ok(number) => number,
+            Err(e) => {
+                place.state.store(FREE, Ordering::Release);
+                return Err(e);
+            }
+        };
         self.last += 1;
-        known.key = self.last;
-        known.sleeps = false;
+        *known = Known {
+            key: self.last,
+            number,
+            asked: NEVER,
+            sleeps: false,
+            ..*known
+        };
         Ok(self.last)
+    }
+
+    /// End all threads but the current one. When this returns, none of them runs the program any
+    /// more, and none will touch its memory: each leaves when it gets the lock.
+    pub fn end_others(&mut self) {
+        let others =
+            |i: &usize| *i != self.current && PLACES[*i].state.load(Ordering::Relaxed) == TAKEN;
+        let others: Vec<usize> = (0..THREADS).filter(others).collect();
+        for &i in &others {
+            PLACES[i].state.store(ENDING, Ordering::Relaxed);
+            if self.known[i].sleeps {
+                self.wake(i);
+            }
+        }
+        for &i in &others {
+            while PLACES[i].in_program.load(Ordering::Acquire) {
+                // Until it gets there: it can have been on its way to the program the last time.
+                let _ = libtoren::thread_interrupt(self.known[i].number, 0);
+                let _ = libtoren::yield_now();
+            }
+        }
+    }
+
+    fn wake(&mut self, place: usize) {
+        self.known[place].sleeps = false;
+        let wake = if self.reader == Some(place) {
+            Some(self.keyboard)
+        } else {
+            self.known[place].wake
+        };
+        if let Some(wake) = wake {
+            let _ = wake.signal(1);
+        }
+    }
+
+    /// The kernel shall interrupt the thread in `place` at `time`.
+    fn interrupt(&mut self, place: usize, time: u64) {
+        let Known { number, asked, .. } = &mut self.known[place];
+        if *asked != time && libtoren::thread_interrupt(*number, time).is_ok() {
+            *asked = time;
+        }
     }
 }
 
@@ -262,47 +341,80 @@ pub fn run(runtime: Runtime, registers: Registers) -> Error {
     e
 }
 
-/// A new thread must not run before the call that started it is over.
-pub fn wait_for_start() {
-    drop(LOCK.take());
+/// The first thread is about to run the program. The kernel's number for it is `number`.
+pub fn first_starts(number: u64) {
+    let mut runtime = LOCK.take();
+    runtime.host.threads.known[0].number = number;
+    runtime.go(0);
 }
 
-/// Answer a system call of the thread in `place`. Returns when the program can go on.
-pub fn syscall(place: usize, registers: &mut Registers) {
+/// A new thread must not run before the call that started it is over.
+pub fn wait_for_start(place: usize) {
+    let mut runtime = take(place);
+    runtime.go(place);
+}
+
+/// The lock, for the thread in `place`. Does not return if the thread has ended meanwhile.
+fn take(place: usize) -> Guard {
     let mut runtime = LOCK.take();
+    if PLACES[place].state.load(Ordering::Relaxed) == ENDING {
+        leave(runtime, place);
+    }
+    runtime.host.threads.current = place;
+    runtime
+}
+
+fn leave(mut runtime: Guard, place: usize) -> ! {
+    runtime.wake_others();
+    drop(runtime);
+    // SAFETY: the library does not know the thread any more, and nothing here has a destructor that
+    // matters.
+    unsafe { enter::leave(&PLACES[place].state) }
+}
+
+/// The thread in `place` has left the program. Returns when it can go on.
+pub fn answer(place: usize, registers: &mut Registers, mut event: Event) {
+    PLACES[place].in_program.store(false, Ordering::Release);
+    let mut runtime = take(place);
     let key = runtime.host.threads.known[place].key;
+    if let Event::Interrupt = event {
+        runtime.host.threads.known[place].asked = NEVER;
+    }
     runtime.look();
-    let mut interrupted = false;
     loop {
         let Runtime { process, host } = &mut *runtime;
-        let mut outcome = if interrupted {
-            process.interrupt(host, key, registers)
-        } else {
-            process.syscall(host, key, registers)
+        let mut outcome = match event {
+            Event::Syscall => process.syscall(host, key, registers),
+            Event::Interrupt => process.interrupt(host, key, registers),
+            Event::Fault(exception) => process.exception(host, key, registers, exception),
         };
         // There is only one process yet.
         if outcome == Outcome::Fork {
             outcome = process.forked(host, registers, Err(HostError::NotSupported));
         }
         match outcome {
-            Outcome::Continue if process.must_stop(key) => interrupted = true,
+            Outcome::Continue if process.must_stop(key) => event = Event::Interrupt,
             Outcome::Continue => break,
             Outcome::Wait => runtime = wait(runtime, place, key),
             Outcome::Exit(status) => runtime.end(status.into(), None),
-            Outcome::Killed(signal) => runtime.end(super::SIGNALLED + signal, Some(signal)),
+            Outcome::Killed(signal) => {
+                if let Event::Fault(_) = event {
+                    // Reported like the fault of any other program. Nobody gets the lock any more.
+                    runtime.finish();
+                    libtoren::end_with_fault();
+                }
+                runtime.end(super::SIGNALLED + signal, Some(signal))
+            }
             Outcome::Fork | Outcome::Spawn => fail("a second process"),
             Outcome::EndThread => {
                 PLACES[place].state.store(ENDING, Ordering::Relaxed);
-                runtime.wake_others();
-                drop(runtime);
-                // SAFETY: the library does not know the thread any more, and nothing here has a
-                // destructor that matters.
-                unsafe { enter::leave(&PLACES[place].state) }
+                leave(runtime, place)
             }
         }
     }
-    runtime.wake_others();
+    registers.rflags &= !SINGLE_STEP;
     let yields = core::mem::take(&mut runtime.host.yields);
+    runtime.go(place);
     drop(runtime);
     if yields {
         let _ = libtoren::yield_now();
@@ -339,6 +451,10 @@ fn wait(mut runtime: Guard, place: usize, key: u32) -> Guard {
         if reads {
             threads.reader = None;
         }
+        if PLACES[place].state.load(Ordering::Relaxed) == ENDING {
+            leave(runtime, place);
+        }
+        threads.current = place;
         runtime.look();
     }
 }
@@ -346,6 +462,12 @@ fn wait(mut runtime: Guard, place: usize, key: u32) -> Guard {
 impl Runtime {
     fn look(&mut self) {
         self.process.look(&mut self.host);
+    }
+
+    /// The thread in `place` goes on in the program when the lock is given back.
+    fn go(&mut self, place: usize) {
+        PLACES[place].in_program.store(true, Ordering::Release);
+        self.wake_others();
     }
 
     /// Asks the library, and notes whether the thread waits for the keyboard.
@@ -356,7 +478,8 @@ impl Runtime {
         can
     }
 
-    /// Wake every thread that has something to do now. Before the lock is given back.
+    /// Wake every thread that has something to do now, and interrupt those that run the program and have to
+    /// do something else. Before the lock is given back.
     fn wake_others(&mut self) {
         // A new time to look again is for all: each of them has to sleep shorter.
         let all = core::mem::take(&mut self.host.deadline_is_new);
@@ -364,6 +487,14 @@ impl Runtime {
             let Known {
                 key, sleeps, reads, ..
             } = self.host.threads.known[place];
+            if PLACES[place].state.load(Ordering::Relaxed) != TAKEN {
+                continue;
+            }
+            if PLACES[place].in_program.load(Ordering::Relaxed) {
+                let now = self.process.must_stop(key);
+                let time = if now { 0 } else { self.host.deadline };
+                self.host.threads.interrupt(place, time);
+            }
             if !sleeps {
                 continue;
             }
@@ -372,16 +503,7 @@ impl Runtime {
             if !(all || is_next || self.can_continue(place, key)) {
                 continue;
             }
-            let threads = &mut self.host.threads;
-            threads.known[place].sleeps = false;
-            let wake = if threads.reader == Some(place) {
-                Some(threads.keyboard)
-            } else {
-                threads.known[place].wake
-            };
-            if let Some(wake) = wake {
-                let _ = wake.signal(1);
-            }
+            self.host.threads.wake(place);
         }
     }
 }

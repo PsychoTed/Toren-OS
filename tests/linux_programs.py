@@ -20,9 +20,13 @@ import tempfile
 import time
 from pathlib import Path
 
+# What the kernel says when a Linux program has no handler for its own fault, as for every program.
+FAULT = "Process N (spawned) faulted: #PF Page fault (null)\nThe program ended: Faulted(14)\n"
+# The runtime's word when a signal ended the program.
+SIGNAL = "linux: the program was ended by signal {0}\nThe program ended: Exited({1})\n"
 RUNS = [
     # Program, arguments, seconds it may take on Toren, and what the runtime says about calls that it
-    # does not know.
+    # does not know, or how a program ends that Linux ends with a signal.
     ("linux-hello", ["one", "two"], 30, ""),
     ("linux-hello-pie", [], 30, ""),
     ("linux-edges", [], 60, "linux: system call 5000 is not supported\n"),
@@ -31,6 +35,13 @@ RUNS = [
     ("linux-disk", ["save"], 60, ""),
     ("linux-disk", ["show"], 60, ""),
     ("linux-threads", ["alone"], 120, ""),
+    ("linux-threads", ["crash"], 30, FAULT),
+    ("linux-signals", [], 120, ""),
+    ("linux-signals", ["alarm"], 30, SIGNAL),
+    ("linux-signals", ["null"], 30, FAULT),
+    ("linux-signals", ["overflow"], 30, SIGNAL),
+    ("linux-signals", ["no-stack"], 30, SIGNAL),
+    ("linux-memory", ["alone"], 60, ""),
     ("linux-threads", ["first-ends"], 30, ""),
     ("linux-threads", ["exit"], 30, ""),
     ("linux-threads", ["main-returns"], 30, ""),
@@ -142,8 +153,10 @@ def main():
                 start = len(text(log))
                 type_line(line)
                 output = wait_for(log, start, seconds)
-                expected = native.stdout + note.encode()
-                if native.returncode != 0:
+                signal = -native.returncode
+                expected = native.stdout + note.format(signal, 128 + signal).encode()
+                output = re.sub(rb"^Process \d+ ", b"Process N ", output, flags=re.M)
+                if native.returncode > 0:
                     expected += f"The program ended: Exited({native.returncode})\n".encode()
                 if output == line.encode() + b"\n" + expected:
                     print(f"{line}: {len(native.stdout)} bytes and status {native.returncode}, the same as on Linux")
@@ -168,7 +181,9 @@ def main():
             start = len(text(log))
             type_line(line)
             output = wait_for(log, start, 120)
-            expected = native.stdout + f"The program ended: Exited({native.returncode})\n".encode()
+            # The library then uses the older call to make a thread.
+            expected = native.stdout + b"linux: system call 435 is not supported\n"
+            expected += f"The program ended: Exited({native.returncode})\n".encode()
             if output == line.encode() + b"\n" + expected:
                 print(f"{line}: {len(native.stdout)} bytes and status {native.returncode}, the same as on Linux")
             else:

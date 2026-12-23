@@ -358,7 +358,7 @@ pub(crate) fn start_pci_keyboard(
     // A USB network adapter offers its link here (docs/NETWORK.md).
     grants.extend(crate::net::driver_grant(crate::net::Driver::Usb(address)));
     #[cfg(feature = "hypervisor")]
-    grants.extend(crate::virtual_guest::host::usb_driver_grant());
+    grants.extend(crate::virtual_guest::host::usb_driver_grant(address));
     let result = start_module(module, "keyboard", &grants);
     if result.is_err() {
         crate::arch::pci::cancel_assignment(&device, root);
@@ -1154,6 +1154,52 @@ pub fn test_user_code() -> bool {
         });
         if status != Some(want) || out != text {
             crate::test::line(format_args!("user_code {:?} {:?} {:?}", args, status, core::str::from_utf8(&out)));
+            ok = false;
+        }
+    }
+    ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
+}
+
+/// Self-test of faults and interruptions that go to the program's runtime
+/// (`crate::upcall`): `elftest upcall check` goes through all kinds of faults and
+/// some hundred interruptions. The other cases end with a fault, and it must be
+/// the program's own, except where the handler itself faults.
+#[cfg(feature = "selftest")]
+pub fn test_user_upcall() -> bool {
+    use crate::cap::rights;
+    use process::ExitStatus::{Exited, Faulted};
+    let Some(Target::Module(module)) = find_any("elftest") else { return false };
+    let threads = crate::sched::list().len();
+    let kept = crate::selftest::kept_frames();
+    let (native, linux) = (Personality::Native, Personality::Linux);
+    let start = "elftest: start\n";
+    let mut ok = true;
+    let mut own_fault = None;
+    for (personality, args, want, text) in [
+        (native, "upcall native", Exited(0), ""),
+        (linux, "upcall check", Exited(0), "elftest: start\nelftest: upcalls work\n"),
+        // Without a handler, and then what has to look the same in the reports.
+        (linux, "upcall off", Faulted(6), start),
+        (linux, "upcall end", Faulted(6), start),
+        (linux, "upcall no-area", Faulted(6), start),
+        (linux, "upcall half-area", Faulted(6), start),
+        (linux, "upcall read-only", Faulted(6), start),
+        (linux, "upcall handler", Faulted(14), start),
+        (linux, "upcall no-area-interrupt", Faulted(14), start),
+    ] {
+        let grant = Grant { name: "new-code", object: Object::NewCode, rights: rights::EXECUTE | rights::GRANT, under: None, flags: 0 };
+        let mut end = None;
+        let out = crate::syscall::capture_debug_write(|| {
+            if want != Exited(0) {
+                crate::usertest::expect_user_fault();
+            }
+            let program = start_image(personality, module.name.as_str(), module.bytes(), args, &[grant], &[], None);
+            end = program.ok().and_then(|p| Some((p.wait(20_000)?, p.fault())));
+        });
+        let fault = end.and_then(|(_, fault)| fault).map(|fault| (fault.rip, fault.address));
+        let same = want != Faulted(6) || fault.is_some() && *own_fault.get_or_insert(fault) == fault;
+        if end.map(|(status, _)| status) != Some(want) || out != text.as_bytes() || !same {
+            crate::test::line(format_args!("user_upcall {:?} {:?} {:?}", args, end, core::str::from_utf8(&out)));
             ok = false;
         }
     }

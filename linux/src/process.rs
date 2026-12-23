@@ -105,8 +105,10 @@ pub struct Start {
     pub stack: u64,
 }
 
-/// The general registers of the program.
+/// The general registers of the program, in the order in which Toren's kernel hands them over
+/// (`thread_upcall` in docs/ABI.md).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(C)]
 pub struct Registers {
     pub rax: u64,
     pub rbx: u64,

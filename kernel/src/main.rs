@@ -55,6 +55,8 @@ mod testhook;
 mod virtual_guest;
 mod time;
 #[cfg(target_arch = "x86_64")]
+mod upcall;
+#[cfg(target_arch = "x86_64")]
 mod usb_log;
 mod user_shell;
 #[cfg(feature = "selftest")]

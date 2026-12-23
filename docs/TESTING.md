@@ -122,6 +122,10 @@ of the shipped kernel (when decided: 380 KiB with self-tests, 272 KiB without).
   faults, so a missing shootdown after added access would show only in the count, under KVM or on hardware.
   `user_code` does the same with code (ADR-0047): what is refused, in a native program everything, then new code in the same
   place 1000 times, which two threads run, and a last access that must end the program.
+  `user_upcall` sends a program's faults to a handler in the same process (ADR-0049): eleven faults of different kinds with
+  every register checked, 300 interruptions of a loop, some by another thread and some at a time, and that none comes while the
+  handler's own code runs. A fault in the handler and an area that cannot be written end the program, and without a
+  handler the report is the same as when the handler gives the fault back.
   `on_demand` maps 512 pages on demand and counts what each touch costs, by a program and by the kernel, through
   `mem_protect`, `mem_read_only`, a mapping in the way, unmapping and the end of the space. `on_demand_smp` lets several CPUs touch
   the same pages while one changes and unmaps them. `user_demand` does it from a program: two threads add to the same

@@ -25,8 +25,8 @@ and Wine make code themselves. ADR-0015 left room for this, behind a capability,
    until every CPU has forgotten the page, and then gives the new access, with the address space locked. A thread
    that touches the page meanwhile waits for the lock in the page fault, and goes on.
 5. **A request for both at once stays refused** (`WX_VIOLATION`), with or without the capability. A program that asks
-   Linux for that has to be served by switching, page by page, which needs faults delivered to the runtime
-   ([COMPATIBILITY.md](../COMPATIBILITY.md), kernel item 5).
+   Linux for that is served by switching, page by page, with the faults that the runtime gets
+   ([ADR-0049](0049-faults-and-interruptions-to-the-linux-runtime.md)).
 6. **`mem_map` still refuses executable memory.** New pages are empty, so there is no use for it.
 
 ## What this protects against, and what not
@@ -51,8 +51,7 @@ ring 3.
 
 ## Consequences
 
-- Dynamically linked programs run on Toren, and `execve` works in a program with one thread. With several, the program is ended
-  until the runtime can interrupt a thread (item 5).
+- Dynamically linked programs run on Toren, and `execve` works, with several threads since ABI 0.57.
 - The launcher still puts the program's own code in the file that the process starts from. That is no longer necessary. The
   runtime could load it like all other code, and the launcher would get simpler.
 - A change to or from code costs one round to all CPUs for each 64 pages, with the address space locked meanwhile.

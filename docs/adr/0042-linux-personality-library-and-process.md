@@ -18,7 +18,7 @@ State of ADR-0017's requirements on `main` (ABI 0.42):
 | Requirement | State |
 |---|---|
 | 1 personality per process | done: Linux is reserved, every call gets `NOT_SUPPORTED`, `process_spawn` takes only 0 |
-| 2 upcalls | missing |
+| 2 upcalls | system calls since ABI 0.46, faults and interruptions since 0.57 ([ADR-0049](0049-faults-and-interruptions-to-the-linux-runtime.md)) |
 | 3 wait on address | missing |
 | 4 time page | missing; `clock_get` and `wall_clock_get` work meanwhile |
 | 5 memory objects | sharing done, copy-on-write clones missing |

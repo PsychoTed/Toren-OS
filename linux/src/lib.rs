@@ -19,6 +19,7 @@ extern crate alloc;
 mod calls;
 mod elf;
 mod errno;
+mod exception;
 mod file_calls;
 mod files;
 mod fork;
@@ -41,6 +42,7 @@ mod threads;
 
 pub use elf::{ElfError, Image, Segment};
 pub use errno::Errno;
+pub use exception::Exception;
 pub use files::Hold;
 pub use fork::Spawn;
 pub use host::{
