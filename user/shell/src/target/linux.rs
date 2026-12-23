@@ -4,9 +4,13 @@
 //!
 //! The process starts from a bundle of `linux-runtime` and the program (`linux-image`), and gets the
 //! same bundle to read as the capability `program`, for the parts that are not code. It also gets a
-//! page in which this shell puts what the user types (`input`), a notification that says when
-//! (`wake`), and the folder [`FOLDER`], which is its `/` (`files`). It gets nothing else: no other file
-//! of the user's can be reached from there, also not through a symbolic link.
+//! page in which this shell puts what the user types (`input`), and the folder [`FOLDER`], which is its `/`
+//! (`files`). It gets nothing else: no other file of the user's can be reached from there, also not
+//! through a symbolic link.
+//!
+//! What the program shares with others that it starts is in a service of its own, a second process of
+//! `linux-runtime`. It hears of what is typed first, and wakes the programs. It ends after the first program,
+//! and the others with it.
 //!
 //! The shell is the keyboard side of the program's terminal: it shows what is typed and hands over whole
 //! lines, or each key at once if the program wants that (`Mode`). The program writes to the console itself.
@@ -19,10 +23,11 @@ use core::fmt::Write;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE};
 use libtoren::{
     Deadline, Endpoint, Error, Handle, KILL_ON_CLOSE, LINUX, Message, Notification, OwnedHandle,
-    SpawnGrant, clock_get, launch, mem_create, mem_map, mem_map_object, mem_unmap, process_bind,
-    process_kill, process_spawn_as, process_status, random_fill, rights, window,
+    SpawnGrant, clock_get, flags, launch, mem_create, mem_map, mem_map_object, mem_unmap,
+    process_bind, process_kill, process_spawn, process_spawn_as, process_status, random_fill,
+    rights, window,
 };
-use linux_image::input::{Input, Mode, Writer};
+use linux_image::input::{Input, KEYS, Mode, Writer};
 use linux_image::{Bundle, BundleError, PAGE, bundle};
 
 #[path = "../../../tfs-protocol.rs"]
@@ -101,11 +106,17 @@ impl Mapping {
     }
 }
 
+/// Both end when this is dropped.
+struct Programs {
+    first: OwnedHandle,
+    _service: OwnedHandle,
+}
+
 /// The page that the program reads what the user types from.
 struct Keyboard {
     object: OwnedHandle,
     map: Mapping,
-    /// Wakes the program.
+    /// Wakes the programs' service.
     wake: OwnedHandle,
     writer: Writer,
     /// Not finished yet.
@@ -141,7 +152,7 @@ impl Keyboard {
         }
         let (input, writer) = self.parts();
         writer.write(input, bytes);
-        let _ = Notification(self.wake.handle()).signal(1);
+        let _ = Notification(self.wake.handle()).signal(KEYS);
     }
 
     /// Whether the longest line fits.
@@ -162,7 +173,7 @@ impl Keyboard {
         if line_feed {
             writer.write(input, b"\n");
         }
-        let _ = Notification(self.wake.handle()).signal(1);
+        let _ = Notification(self.wake.handle()).signal(KEYS);
     }
 }
 
@@ -327,7 +338,7 @@ impl Shell {
             .map_err(Failed::Toren)
             .and_then(|k| Ok((self.start_linux(launcher, name, rest, &k)?, k)));
         match started {
-            Ok((child, keyboard)) => self.wait_linux(child, keyboard),
+            Ok((programs, keyboard)) => self.wait_linux(programs, keyboard),
             Err(e) => {
                 let text = self.t(Msg::LinuxFailed);
                 let _ = match e {
@@ -350,7 +361,8 @@ impl Shell {
     }
 
     /// Hand the program what is typed until it ends. Ctrl+C ends it.
-    fn wait_linux(&mut self, child: OwnedHandle, mut keyboard: Keyboard) {
+    fn wait_linux(&mut self, programs: Programs, mut keyboard: Keyboard) {
+        let child = &programs.first;
         let bound = process_bind(child.handle(), Some((self.wake, CHILD)));
         if bound.is_err() {
             let _ = process_kill(child.handle());
@@ -377,6 +389,8 @@ impl Shell {
                 out!(self, "{DIM}^C{NORMAL}\n");
             }
         };
+        // With it all programs that are left.
+        drop(programs);
         // Ctrl+C also cancels what was typed before it, as on Linux.
         if !interrupted {
             self.take_back(keyboard);
@@ -450,9 +464,10 @@ impl Shell {
         name: &str,
         args: &str,
         keyboard: &Keyboard,
-    ) -> Result<OwnedHandle, Failed> {
+    ) -> Result<Programs, Failed> {
         let spawner = self.spawner.ok_or(Error::CapDenied)?;
         let new_code = self.new_code.ok_or(Error::CapDenied)?;
+        let copier = self.copier.ok_or(Error::CapDenied)?;
         let (runtime, runtime_len) = launch::image(launcher, RUNTIME)?;
         let tfs = self.tfs.ok_or(Error::CapDenied)?;
         let (program, len) = if name.starts_with('/') {
@@ -473,34 +488,69 @@ impl Shell {
         write!(line, "{base:x} {at:x} {len:x} {root:x} {name} {args}")
             .map_err(|_| Error::InvalidArgument)?;
         let line = core::str::from_utf8(&line.bytes[..line.len]).unwrap_or_default();
-        let grant = |name, handle, rights| SpawnGrant {
+        // The program's copies of itself get them too.
+        let shared = |name, handle, rights| SpawnGrant {
             name,
             handle,
             rights,
+            flags: flags::TRANSFERABLE,
+        };
+        let own = |name, handle: &OwnedHandle, rights| SpawnGrant {
+            name,
+            handle: handle.handle(),
+            rights,
             flags: 0,
         };
-        let shared = rights::READ | rights::WRITE | rights::MAP;
+        let requests = Endpoint::create()?;
+        // The number of the first process, plus one.
+        let ask = rights::SEND | rights::GRANT;
+        let service = Endpoint(requests.handle()).mint(ask, flags::TRANSFERABLE, 1)?;
+        let wake = Notification::create()?;
+        let hear = rights::RECEIVE | rights::SEND;
+        let mut root_text = Arguments {
+            bytes: [0; ARGUMENTS],
+            len: 0,
+        };
+        write!(root_text, "{root:x}").map_err(|_| Error::InvalidArgument)?;
+        let root = core::str::from_utf8(&root_text.bytes[..root_text.len]).unwrap_or_default();
         let grants = [
-            grant("program", image.handle(), rights::READ | rights::MAP),
-            grant("input", keyboard.object.handle(), shared),
-            grant(
-                "wake",
-                keyboard.wake.handle(),
-                rights::RECEIVE | rights::SEND,
-            ),
-            grant("files", folder.handle(), rights::SEND),
-            grant("console", self.out.console, rights::WRITE),
-            grant("new-code", new_code, rights::EXECUTE),
+            // It makes the ways to ask for the other programs.
+            shared("requests", requests.handle(), rights::RECEIVE | ask),
+            own("events", &keyboard.wake, hear),
+            own("wake", &wake, rights::SEND),
+            own("files", &folder, rights::SEND),
         ];
-        let image = image.handle();
-        Ok(process_spawn_as(
+        let service_process = process_spawn(
+            spawner,
+            runtime.handle(),
+            runtime_len,
+            KILL_ON_CLOSE,
+            &grants,
+            root,
+        )?;
+        let page = rights::READ | rights::WRITE | rights::MAP;
+        let grants = [
+            own("program", &image, rights::READ | rights::MAP),
+            own("service", &service, ask),
+            own("wake", &wake, hear),
+            shared("input", keyboard.object.handle(), page),
+            shared("files", folder.handle(), rights::SEND),
+            shared("console", self.out.console, rights::WRITE),
+            shared("new-code", new_code, rights::EXECUTE),
+            shared("copier", copier, rights::EXECUTE),
+        ];
+        let first = process_spawn_as(
             LINUX,
             spawner,
-            image,
+            image.handle(),
             plan.len,
             KILL_ON_CLOSE,
             &grants,
             line,
-        )?)
+        )?;
+        Ok(Programs {
+            first,
+            _service: service_process,
+        })
     }
 }

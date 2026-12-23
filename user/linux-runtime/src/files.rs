@@ -8,21 +8,24 @@
 use crate::protocol::{
     APPEND, ERR_EXISTS, ERR_GRANTS_FULL, ERR_INVALID_NAME, ERR_INVALID_RENAME, ERR_IS_A_DIRECTORY,
     ERR_NO_SPACE, ERR_NOT_A_DIRECTORY, ERR_NOT_EMPTY, ERR_NOT_FOUND, FAILURE, KIND_DIR, KIND_FILE,
-    KIND_LINK, META_SIZE, NO_PERMISSIONS, TREE_ADD_NAME, TREE_CREATE, TREE_CREATE_LINK, TREE_HOLD,
-    TREE_LIST, TREE_LOOKUP, TREE_MODIFIED, TREE_PERMISSIONS, TREE_READ, TREE_READ_LINK,
-    TREE_RELEASE, TREE_REMOVE, TREE_RENAME, TREE_SIZE, TREE_SPACE, TREE_STAT, TREE_SYNC,
-    TREE_WRITE,
+    KIND_LINK, META_SIZE, NO_PERMISSIONS, SHARED_BYTES, TREE_ADD_NAME, TREE_CREATE,
+    TREE_CREATE_LINK, TREE_HOLD, TREE_LIST, TREE_LOOKUP, TREE_MODIFIED, TREE_PERMISSIONS,
+    TREE_READ, TREE_READ_LINK, TREE_RELEASE, TREE_REMOVE, TREE_RENAME, TREE_SIZE, TREE_SPACE,
+    TREE_STAT, TREE_SYNC, TREE_WRITE,
 };
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE};
 use toren_linux::ram::OpenFiles;
+use toren_linux::shared::HasOpenFiles;
 use toren_linux::{
     Entry, Files, HostError, Kind, Lock, LockOwner, Metadata, Node, OpenFile, OpenState,
 };
 
 /// The most that a request or a reply holds.
 const PAYLOAD: usize = MAX_MESSAGE - HEADER_SIZE;
+/// Reads from this size go through shared memory. Smaller ones cost less as messages.
+const SHARED_FROM: usize = 4 * PAYLOAD;
 /// File contents in one request, after the node and the offset.
 const PIECE: usize = PAYLOAD - 16;
 /// For files that came from somewhere without permissions, such as another program of Toren. They
@@ -40,6 +43,12 @@ pub trait Service {
         message: &mut [u8; PAYLOAD],
         len: usize,
     ) -> Result<(u32, usize), HostError>;
+
+    /// Read from `offset` to `buf`, at most [`SHARED_BYTES`], through shared memory. Fewer only at the
+    /// end of the file. `None`: it did not work out, and messages have to do.
+    fn read_shared(&mut self, _file: Node, _offset: u64, _buf: &mut [u8]) -> Option<usize> {
+        None
+    }
 }
 
 pub struct Disk<S> {
@@ -136,6 +145,11 @@ impl<S: Service> Disk<S> {
         }
     }
 
+    /// Go on with another capability for the same folder.
+    pub fn set_service(&mut self, service: S) {
+        self.service = service;
+    }
+
     /// Send the parts in one request, and get the reply's payload.
     fn call(&mut self, op: u32, parts: &[&[u8]]) -> Result<&[u8], HostError> {
         let mut len = 0;
@@ -192,6 +206,12 @@ fn counted(name: &[u8]) -> Result<[u8; 1], HostError> {
     Ok([len])
 }
 
+impl<S: Service> HasOpenFiles for Disk<S> {
+    fn open_files(&mut self) -> &mut OpenFiles {
+        &mut self.opens
+    }
+}
+
 impl<S: Service> Files for Disk<S> {
     fn root(&mut self) -> Node {
         self.root
@@ -232,11 +252,24 @@ impl<S: Service> Files for Disk<S> {
 
     fn read_file(&mut self, file: Node, offset: u64, buf: &mut [u8]) -> Result<usize, HostError> {
         let mut done = 0;
-        for piece in buf.chunks_mut(PAYLOAD) {
+        while done < buf.len() {
             let Some(at) = offset.checked_add(done as u64) else {
                 break;
             };
-            let len = piece.len() as u32;
+            let rest = &mut buf[done..];
+            if rest.len() >= SHARED_FROM {
+                let len = rest.len().min(SHARED_BYTES);
+                if let Some(n) = self.service.read_shared(file, at, &mut rest[..len]) {
+                    done += n;
+                    if n < len {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            let len = rest.len().min(PAYLOAD);
+            let piece = &mut rest[..len];
+            let len = len as u32;
             let parts: [&[u8]; 3] = [&file.to_le_bytes(), &at.to_le_bytes(), &len.to_le_bytes()];
             let reply = match self.call(TREE_READ, &parts) {
                 Ok(reply) => reply,

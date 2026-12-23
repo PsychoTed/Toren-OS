@@ -49,20 +49,35 @@ def main():
             wait_for(rb"\n" + answer + rb"\n", start, 60)
             print(f"{name}: the answer matched {answer!r}")
 
+        def in_log(what):
+            for _ in range(20):
+                start = len(text())
+                send("log hw")
+                wait_for(rb"\ntoren:/> $", start, 30)
+                if re.search(what, text()[start:]):
+                    return
+                time.sleep(2)
+            raise TimeoutError(f"no {what} in the hardware log:\n{text()[start:].decode(errors='replace')}")
+
         try:
             # Nothing for the guest to do yet, so it does not run.
             start = len(text())
             send("wifi")
             wait_for(rb"\nThe driver VM finds no Wi-Fi card", start, 10)
             join("toren-test", "short", b"A name has at most [^\n]*")
-            if b"linux: " in text():
+            if b"Linux has started" in text():
                 raise AssertionError("the guest started without a reason")
             join("no-such-network", "correct horse", b"No such network in reach")
-            wait_for(rb"AP-ENABLED", 0, 60)
+            if b"linux: " in text():
+                raise AssertionError("what Linux says is on the screen")
+            # The log has what Linux said before it was turned on.
+            send("log hw on")
+            in_log(rb"linux: driver-vm: started")
+            in_log(rb"linux: [^\n]*AP-ENABLED")
             join("toren-test", "wrong horse", b"Wrong password")
             start = len(text())
             join("toren-test", "correct horse", b"Connected")
-            wait_for(rb"driver-vm: wifi power saving off", 0, 1)
+            in_log(rb"linux: driver-vm: wifi power saving off")
             # The card is Toren's now. Nobody gives out addresses in that network.
             wait_for(rb"net-service: asking for an address", start, 30)
             start = len(text())

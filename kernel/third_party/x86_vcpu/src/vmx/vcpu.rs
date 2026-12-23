@@ -780,8 +780,11 @@ impl<H: X86HostOps> VmxVcpu<H> {
         // VmcsControlNW::CR4_GUEST_HOST_MASK.write(0)?;
         VmcsControl32::CR3_TARGET_COUNT.write(0)?;
 
-        // The guest handles its own exceptions.
-        let exception_bitmap = if config.intercept_undefined_opcode { 1 << UNDEFINED_OPCODE } else { 0 };
+        // The guest handles its own exceptions, apart from two.
+        let mut exception_bitmap = crate::ENDLESS_EXCEPTIONS;
+        if config.intercept_undefined_opcode {
+            exception_bitmap |= 1 << UNDEFINED_OPCODE;
+        }
 
         self.setup_io_bitmap(config)?;
 

@@ -53,6 +53,8 @@ mod service;
 
 #[cfg(target_os = "none")]
 mod heap;
+#[cfg(target_os = "none")]
+mod shared;
 
 /// The client of the file trees, for the tests.
 #[cfg(all(test, not(target_os = "none")))]
@@ -66,14 +68,17 @@ mod peak;
 mod target {
     use crate::access::{self, Access};
     use crate::block::BlockClient;
-    use crate::protocol::{self, ERR_MALFORMED, FAILURE};
+    use crate::protocol::{
+        self, ERR_MALFORMED, FAILURE, SHARED_BYTES, TREE_READ, TREE_READ_SHARED,
+    };
     use crate::service::{
-        DiskKind, POOL_BLOCKS, Service, classify,
+        CHUNK_LOG2, DiskKind, POOL_BLOCKS, Service, classify,
         objects::Answer,
         parse_unlock, sealed,
         trees::{MAX_TREES, SAVE_AFTER_NS},
         unlock_code, unlock_limits,
     };
+    use crate::shared::Buffers;
     use alloc::boxed::Box;
     use core::cell::UnsafeCell;
     use core::sync::atomic::{AtomicU32, Ordering};
@@ -81,7 +86,7 @@ mod target {
         Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, RandomQuality,
         clock_get, debug_write, exit, file_time_ns, random_fill,
         startup::Startup,
-        wire::{HEADER_SIZE, MAX_MESSAGE},
+        wire::{HEADER_SIZE, MAX_MESSAGE, u32_at, u64_at},
     };
     use tfs::crypto::{Entropy, EntropyError};
     use tfs::dev::{BlockDevice, IoError, MemDevice};
@@ -554,6 +559,7 @@ mod target {
     fn serve_trees(wake: Notification) -> Result<(), Error> {
         let mut request = [0; MAX_MESSAGE];
         let mut reply = [0; MAX_MESSAGE];
+        let mut buffers = Buffers::default();
         let mut save_at = None;
         loop {
             let deadline = save_at.map_or(Deadline::Never, Deadline::At);
@@ -563,7 +569,7 @@ mod target {
                 Err(e) => return Err(e),
             };
             for id in (0..MAX_TREES).filter(|id| ready & (1 << id) != 0) {
-                serve_tree(id, &mut request, &mut reply)?;
+                serve_tree(id, &mut request, &mut reply, &mut buffers)?;
             }
             let now = clock_get()?;
             let waiting = with_pool(|pool| {
@@ -583,7 +589,12 @@ mod target {
     }
 
     /// Answer what waits on tree `id`, but let the others have their turn too.
-    fn serve_tree(id: usize, request: &mut [u8], reply: &mut [u8]) -> Result<(), Error> {
+    fn serve_tree(
+        id: usize,
+        request: &mut [u8],
+        reply: &mut [u8],
+        buffers: &mut Buffers,
+    ) -> Result<(), Error> {
         const TURN: usize = 64;
         let endpoint = with_pool(|pool| pool.trees[id].as_ref().map(OwnedHandle::handle))?;
         let Some(endpoint) = endpoint else {
@@ -600,6 +611,9 @@ mod target {
                         if let Some(service) = &mut pool.service {
                             service.close_tree(id);
                         }
+                        if pool.trees.iter().all(Option::is_none) {
+                            buffers.clear();
+                        }
                     });
                 }
                 Err(e) => return Err(e),
@@ -611,11 +625,14 @@ mod target {
             }
             let capacity = token.capacity().max(HEADER_SIZE);
             let out = &mut reply[HEADER_SIZE..capacity];
+            let mut memory = None;
             let (op, len) = match protocol::decode(message.bytes()) {
-                Ok(p) if !has_caps => with_pool(|pool| match &mut pool.service {
-                    Some(service) => service.handle_tree(id, p.op, p.payload, out, file_time_ns()),
-                    None => failure(out, protocol::ERR_INTERNAL),
-                })?,
+                Ok(p) if !has_caps && p.op == TREE_READ_SHARED => {
+                    let (op, len, object) = read_shared(id, p.payload, out, buffers)?;
+                    memory = object;
+                    (op, len)
+                }
+                Ok(p) if !has_caps => tree_request(id, p.op, p.payload, out)?,
                 _ => failure(out, ERR_MALFORMED),
             };
             let mut answer = Message::new(reply)?;
@@ -623,6 +640,9 @@ mod target {
                 let size = protocol::encode(answer.buffer_mut(), op, len)
                     .map_err(|_| Error::InvalidArgument)?;
                 answer.set_len(size)?;
+                if let Some(memory) = &memory {
+                    answer.push_cap(memory.handle())?;
+                }
             }
             match token.reply(answer) {
                 Ok(()) | Err(Error::PeerDead) => {}
@@ -631,6 +651,75 @@ mod target {
         }
         // Look at this one again: the kernel raises the bit only for what comes from now on.
         Notification(Handle::from_raw(TREES.load(Ordering::Acquire))?).signal(1 << id)
+    }
+
+    fn tree_request(
+        id: usize,
+        op: u32,
+        payload: &[u8],
+        out: &mut [u8],
+    ) -> Result<(u32, usize), Error> {
+        with_pool(|pool| match &mut pool.service {
+            Some(service) => service.handle_tree(id, op, payload, out, file_time_ns()),
+            None => failure(out, protocol::ERR_INTERNAL),
+        })
+    }
+
+    /// `TREE_READ_SHARED`: read piece by piece, so that others can use the pool in between.
+    fn read_shared(
+        id: usize,
+        payload: &[u8],
+        out: &mut [u8],
+        buffers: &mut Buffers,
+    ) -> Result<(u32, usize, Option<OwnedHandle>), Error> {
+        const PIECE: usize = 1 << CHUNK_LOG2;
+        let refuse = |out: &mut [u8], code| {
+            let (op, len) = failure(out, code);
+            Ok((op, len, None))
+        };
+        let (Some(node), Some(offset), Some(len), 20) = (
+            u64_at(payload, 0),
+            u64_at(payload, 8),
+            u32_at(payload, 16),
+            payload.len(),
+        ) else {
+            return refuse(out, ERR_MALFORMED);
+        };
+        // The client can still read without.
+        let Ok(buffer) = buffers.take() else {
+            return refuse(out, protocol::ERR_GRANTS_FULL);
+        };
+        let len = (len as usize).min(SHARED_BYTES);
+        let mut piece = alloc::vec![0; PIECE];
+        let mut done = 0;
+        while done < len {
+            let wanted = (len - done).min(PIECE);
+            let mut request = [0; 20];
+            request[..8].copy_from_slice(&node.to_le_bytes());
+            request[8..16].copy_from_slice(&offset.saturating_add(done as u64).to_le_bytes());
+            request[16..].copy_from_slice(&(wanted as u32).to_le_bytes());
+            let (op, n) = tree_request(id, TREE_READ, &request, &mut piece[..wanted])?;
+            if op != TREE_READ {
+                if done > 0 {
+                    break;
+                }
+                let code = piece.first_chunk().map_or(0, |c| u32::from_le_bytes(*c));
+                return refuse(out, code);
+            }
+            buffer.write(done, &piece[..n]);
+            done += n;
+            if n < wanted {
+                break;
+            }
+        }
+        let Ok(memory) = buffer.finish(done) else {
+            return refuse(out, protocol::ERR_GRANTS_FULL);
+        };
+        let Some(count) = out.first_chunk_mut() else {
+            return refuse(out, protocol::ERR_INTERNAL);
+        };
+        *count = (done as u32).to_le_bytes();
+        Ok((TREE_READ_SHARED, 4, Some(memory)))
     }
 
     /// Remove the grant `badge` whose capability never reached anyone.

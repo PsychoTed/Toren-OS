@@ -3,8 +3,8 @@
 How Toren gets a machine online without the user looking for a driver. The architecture is
 [ADR-0032](adr/0032-network-stack-and-browser-track.md) (everything in user mode, network as a
 capability); this file is the driver plan and the status. **Today** Toren gets online through a standard
-USB network adapter, tried in QEMU only (step 2). The driver VM does the same there with Linux's drivers, but no image has
-it yet.
+USB network adapter, tried in QEMU only (step 2), and through Linux's drivers in the driver VM, which has also brought a Surface
+Pro 2 online over Wi-Fi.
 
 **The rule:** the network driver is the one driver that can never be downloaded, because every other
 download goes through it. So it is on every ISO and every installed disk, and nobody has to buy an adapter
@@ -14,7 +14,7 @@ to get online (owner decision, 2026-12-22).
 
 | | Route | Covers | Status |
 |---|---|---|---|
-| Main | **Linux driver VM**, on the ISO with drivers and firmware ([DRIVER_VM.md](DRIVER_VM.md)) | Wi-Fi and wired cards that Linux knows. USB devices without an IOMMU, PCIe cards only with one | Planned |
+| Main | **Linux driver VM**, on the ISO with drivers and firmware ([DRIVER_VM.md](DRIVER_VM.md)) | Wi-Fi and wired cards that Linux knows. USB devices without an IOMMU, PCIe cards only with one | In the ordinary ISO since 2026-12-23. USB devices only, and firmware for one card |
 | Fallback | **Phone by USB cable**, and USB Ethernet adapters that follow the standard (CDC-ECM/NCM in `xhci-driver`) | Any machine with a USB port Toren drives; some phones | ECM adapters written, tried in QEMU; NCM next, kept small |
 | Virtual machines | `virtio-net` (`1af4:1041`) | QEMU and others | Planned |
 | Wired gap | **Native drivers for one or two wired card families** | Machines without an IOMMU or without virtualization, which the VM leaves out | Decided 2026-12-22, after the VM steps |

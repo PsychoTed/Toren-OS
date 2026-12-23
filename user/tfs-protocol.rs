@@ -187,6 +187,14 @@ pub const TREE_RELEASE: u32 = 55;
 pub const TREE_SYNC: u32 = 56;
 /// Empty. Reply: `u64` bytes in all, `u64` free.
 pub const TREE_SPACE: u32 = 57;
+/// As `TREE_READ`, but the bytes are in shared memory, up to [`SHARED_BYTES`]. Reply: `u32` count, and
+/// a capability to map an object of [`SHARED_PAGES`] pages read-only. The bytes begin at its second
+/// page. The server uses the object again for others: the first 8 bytes are 0 if it had begun to
+/// before the client looked at them, and what the client read before that is then worth nothing.
+pub const TREE_READ_SHARED: u32 = 58;
+
+pub const SHARED_BYTES: usize = 128 << 10;
+pub const SHARED_PAGES: u64 = 1 + (SHARED_BYTES / 4096) as u64;
 
 /// The size of `META`.
 pub const META_SIZE: usize = 32;

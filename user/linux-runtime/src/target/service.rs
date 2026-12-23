@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! What the Linux programs of one `linux` command share, in a process of its own: this same program, started
+//! with the capability `requests` and without the personality for Linux.
+//!
+//! Each program has the library in its own process and asks here for what is not its own (`link.rs`). The
+//! badge of its capability says which process it is, so no program can speak for another. The first program's
+//! process belongs to the shell. The others are kept here, and end with this process, which
+//! the shell ends after the first program.
+
+use super::host::FileService;
+use super::link::{
+    ACCESS, CHANGED, LAST, LOST, MORE, PIECE, REFUSED, REST, SIGNAL, STARTED, message, number, read,
+};
+use super::{PID, USER, fail};
+use crate::files::Disk;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::vec::Vec;
+use libtoren::startup::Startup;
+use libtoren::wire::MAX_MESSAGE;
+use libtoren::{
+    Deadline, Endpoint, Handle, Message, Notification, OwnedHandle, debug_write, flags,
+    process_bind, process_kill, process_status, rights,
+};
+use linux_image::input::KEYS;
+use toren_linux::shared::Group;
+
+/// In the notification that this process waits for, beside [`KEYS`] from the shell.
+const REQUESTS: u64 = 2;
+const ENDED: u64 = 4;
+/// The longest request: what may wait, and one call with the most that is written at once.
+const LONGEST: usize = 128 << 10;
+
+/// What is known of a process.
+struct Place {
+    /// `None` for the first one, and until the process has started.
+    process: Option<OwnedHandle>,
+    /// Who starts it.
+    parent: u32,
+    wake: Notification,
+    _wake: Option<OwnedHandle>,
+    /// The parts of a request that came so far.
+    request: Vec<u8>,
+    /// The parts of the answer that it has not fetched, and how many bytes it has.
+    answer: Vec<u8>,
+    fetched: usize,
+}
+
+impl Place {
+    fn new(wake: Notification, keep: Option<OwnedHandle>, parent: u32) -> Place {
+        Place {
+            process: None,
+            parent,
+            wake,
+            _wake: keep,
+            request: Vec::new(),
+            answer: Vec::new(),
+            fetched: 0,
+        }
+    }
+}
+
+struct Service {
+    group: Group<Disk<FileService>>,
+    places: BTreeMap<u32, Place>,
+    requests: Endpoint,
+    /// Raised for everything that this process waits for.
+    events: Notification,
+}
+
+/// What a request is answered with.
+struct Answer {
+    op: u32,
+    len: usize,
+    caps: [Option<OwnedHandle>; 2],
+}
+
+/// The process number for a badge, which is never 0.
+fn badge(process: u32) -> u64 {
+    u64::from(process) + 1
+}
+
+pub fn run(startup: &Startup<'_>, requests: Handle) -> ! {
+    let root = u64::from_str_radix(startup.args(), 16);
+    let names = ["files", "events", "wake"];
+    let [Some(files), Some(events), Some(wake)] = names.map(|name| startup.capability(name)) else {
+        fail("a capability is missing");
+    };
+    let Ok(root) = root else {
+        fail("the service has no folder");
+    };
+    let (requests, events) = (Endpoint(requests), Notification(events));
+    if requests.bind(Some((events, REQUESTS))).is_err() {
+        fail("the service cannot start");
+    }
+    let disk = Disk::new(FileService(Endpoint(files)), root);
+    let mut service = Service {
+        group: Group::new(disk, PID, USER),
+        places: [(0, Place::new(Notification(wake), None, 0))].into(),
+        requests,
+        events,
+    };
+    loop {
+        service.answer_all();
+        let Ok(bits) = service.events.wait(Deadline::Never) else {
+            fail("the service cannot wait");
+        };
+        if bits & KEYS != 0 {
+            for place in service.places.values() {
+                let _ = place.wake.signal(CHANGED);
+            }
+        }
+        if bits & ENDED != 0 {
+            service.look_for_ended();
+        }
+    }
+}
+
+impl Service {
+    fn answer_all(&mut self) {
+        loop {
+            let mut buf = [0; MAX_MESSAGE];
+            let Ok(mut request) = Message::new(&mut buf) else {
+                return;
+            };
+            let Ok(mut token) = self.requests.recv(&mut request, Deadline::Now) else {
+                return;
+            };
+            let mut cap = None;
+            for handle in request.caps() {
+                cap = Some(OwnedHandle::from_received(handle));
+            }
+            let process = token.badge().ok().and_then(|b| b.checked_sub(1));
+            let process = process.and_then(|p| u32::try_from(p).ok());
+            let mut reply = [0; PIECE];
+            let answer = process
+                .and_then(|process| self.answer(process, request.bytes(), cap, &mut reply))
+                .unwrap_or_else(|| {
+                    if let Some(process) = process {
+                        let op = read(request.bytes()).map(|(op, _)| op);
+                        let _ = debug_write(&format!(
+                            "linux: the service refused request {op:?} of program process {process}\n"
+                        ));
+                        self.refuse(process);
+                    }
+                    Answer {
+                        op: REFUSED,
+                        len: 0,
+                        caps: [None, None],
+                    }
+                });
+            let mut buf = [0; MAX_MESSAGE];
+            if let Ok(mut message) = message(&mut buf, answer.op, &[&reply[..answer.len]]) {
+                for cap in answer.caps.iter().flatten() {
+                    let _ = message.push_cap(cap.handle());
+                }
+                let _ = token.reply(message);
+            }
+            self.wake_others();
+        }
+    }
+
+    /// `None` for something that no runtime does.
+    fn answer(
+        &mut self,
+        process: u32,
+        request: &[u8],
+        cap: Option<OwnedHandle>,
+        reply: &mut [u8; PIECE],
+    ) -> Option<Answer> {
+        let (op, payload) = read(request)?;
+        let place = self.places.get_mut(&process)?;
+        let mut answer = Answer {
+            op,
+            len: 0,
+            caps: [None, None],
+        };
+        match op {
+            MORE | LAST => {
+                if place.request.len() + payload.len() > LONGEST {
+                    return None;
+                }
+                place.request.extend_from_slice(payload);
+                if op == LAST {
+                    let request = core::mem::take(&mut place.request);
+                    place.answer = self.group.call(process, &request).ok()?;
+                    let len = u32::try_from(place.answer.len()).ok()?;
+                    let (total, rest) = reply.split_first_chunk_mut()?;
+                    *total = len.to_le_bytes();
+                    place.fetched = 0;
+                    answer.len = total.len() + place.fetch(rest);
+                }
+            }
+            REST => answer.len = place.fetch(reply),
+            ACCESS => {
+                let (new, _) = number(payload)?;
+                if !self.group.has_process(new) || self.places.contains_key(&new) {
+                    return None;
+                }
+                let wake = Notification::create().ok()?;
+                let given = rights::SEND | rights::RECEIVE;
+                let theirs = wake.handle().derive(given, flags::TRANSFERABLE).ok()?;
+                let may = rights::SEND | rights::GRANT;
+                let ask = self
+                    .requests
+                    .mint(may, flags::TRANSFERABLE, badge(new))
+                    .ok()?;
+                let keep = Notification(wake.handle());
+                self.places
+                    .insert(new, Place::new(keep, Some(wake), process));
+                answer.caps = [Some(ask), Some(theirs)];
+            }
+            STARTED => {
+                let (new, _) = number(payload)?;
+                let place = self.starts(process, new)?;
+                place.process = cap;
+                let handle = place.process.as_ref()?.handle();
+                process_bind(handle, Some((self.events, ENDED))).ok()?;
+                // It can have ended before that.
+                let _ = self.events.signal(ENDED);
+            }
+            LOST => {
+                let (new, _) = number(payload)?;
+                self.starts(process, new)?;
+                self.ended(new);
+            }
+            _ => return None,
+        }
+        Some(answer)
+    }
+
+    /// The place of `new`, which `process` is starting.
+    fn starts(&mut self, process: u32, new: u32) -> Option<&mut Place> {
+        let place = self.places.get_mut(&new);
+        place.filter(|place| place.parent == process && place.process.is_none())
+    }
+
+    /// The process has done something that the library never does, so it has to end.
+    fn refuse(&mut self, process: u32) {
+        let place = self.places.get(&process);
+        if let Some(handle) = place.and_then(|place| place.process.as_ref()) {
+            let _ = process_kill(handle.handle());
+        }
+        self.ended(process);
+    }
+
+    fn look_for_ended(&mut self) {
+        let has_ended = |place: &Place| {
+            let process = place.process.as_ref();
+            process.is_some_and(|p| !matches!(process_status(p.handle()), Ok(None)))
+        };
+        let ended = self.places.iter().filter(|(_, place)| has_ended(place));
+        for process in ended.map(|(number, _)| *number).collect::<Vec<_>>() {
+            self.ended(process);
+        }
+        self.wake_others();
+    }
+
+    /// Give back what the process has, and also a process that it was starting.
+    fn ended(&mut self, process: u32) {
+        let started =
+            |(_, place): &(&u32, &Place)| place.parent == process && place.process.is_none();
+        let mut gone: Vec<u32> = self
+            .places
+            .iter()
+            .filter(started)
+            .map(|(n, _)| *n)
+            .collect();
+        gone.retain(|number| *number != 0);
+        gone.push(process);
+        for process in gone {
+            self.places.remove(&process);
+            self.group.process_ended(process);
+        }
+    }
+
+    fn wake_others(&mut self) {
+        for (processes, bits) in [
+            (self.group.signalled(), SIGNAL | CHANGED),
+            (self.group.woken(), CHANGED),
+        ] {
+            for place in processes.iter().filter_map(|p| self.places.get(p)) {
+                let _ = place.wake.signal(bits);
+            }
+        }
+    }
+}
+
+impl Place {
+    /// The next part of the answer. Returns how long it is.
+    fn fetch(&mut self, to: &mut [u8]) -> usize {
+        let rest = self.answer.get(self.fetched..).unwrap_or_default();
+        let len = rest.len().min(to.len());
+        to[..len].copy_from_slice(&rest[..len]);
+        self.fetched += len;
+        if self.fetched == self.answer.len() {
+            (self.answer, self.fetched) = (Vec::new(), 0);
+        }
+        len
+    }
+}

@@ -15,7 +15,9 @@ bench = false
 # On in every test build (`make test`), off in the release kernel and the ISO
 # (`make`): see docs/TESTING.md, "Two kernels".
 selftest = ["x86_vcpu?/toren-test-probes"]
+# Virtual machines for programs (ADR-0044), which the driver VM needs (docs/DRIVER_VM.md). x86-64 only.
 hypervisor = ["dep:x86_vcpu"]
+default = ["hypervisor"]
 
 [dependencies]
 linked_list_allocator = { version = "0.10", default-features = false }

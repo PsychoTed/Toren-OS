@@ -435,7 +435,10 @@ impl<H: X86HostOps> SvmVcpu<H> {
         control.intercept_cr.modify(
             InterceptCrRw::WRITE_CR0::SET + InterceptCrRw::WRITE_CR4::SET,
         );
-        // The guest handles its own exceptions.
+        // The guest handles its own exceptions, apart from two.
+        control
+            .intercept_exceptions
+            .modify(InterceptExceptions::DB::SET + InterceptExceptions::AC::SET);
         if config.intercept_undefined_opcode {
             control
                 .intercept_exceptions

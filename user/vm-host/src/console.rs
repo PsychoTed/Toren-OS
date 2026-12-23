@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! What Linux prints, as lines for our log. It could print anything, so only plain ASCII gets through.
 
-const MAX: usize = 200;
+/// Fits the hardware log, with `linux: ` in front.
+pub const MAX: usize = 190;
 
 pub struct Lines {
     line: [u8; MAX],
@@ -35,6 +36,74 @@ impl Lines {
     }
 }
 
+/// The latest lines, in order, until somebody wants them. The oldest make room.
+pub struct Held<'a> {
+    bytes: &'a mut [u8],
+    /// Where the oldest line starts, and how many bytes there are. Every line ends with a newline.
+    start: usize,
+    length: usize,
+    lost: usize,
+}
+
+impl<'a> Held<'a> {
+    /// `bytes` has room for a line of [`MAX`] at least.
+    pub fn new(bytes: &'a mut [u8]) -> Self {
+        Self {
+            bytes,
+            start: 0,
+            length: 0,
+            lost: 0,
+        }
+    }
+
+    pub fn push(&mut self, line: &str) {
+        while self.length + line.len() + 1 > self.bytes.len() {
+            if self.pop(&mut [0; MAX]).is_none() {
+                return;
+            }
+            self.lost += 1;
+        }
+        for byte in line.bytes().chain(*b"\n") {
+            let at = (self.start + self.length) % self.bytes.len();
+            self.bytes[at] = byte;
+            self.length += 1;
+        }
+    }
+
+    /// Empties it into `print`, which hears first how many lines are gone.
+    pub fn take(&mut self, mut print: impl FnMut(core::fmt::Arguments<'_>)) {
+        let lost = core::mem::take(&mut self.lost);
+        if lost > 0 {
+            print(format_args!("({lost} earlier lines are gone)"));
+        }
+        let mut line = [0; MAX];
+        while let Some(length) = self.pop(&mut line) {
+            print(format_args!(
+                "{}",
+                str::from_utf8(&line[..length]).unwrap_or("")
+            ));
+        }
+    }
+
+    /// Moves the oldest line into `line`. Its length, without the newline.
+    fn pop(&mut self, line: &mut [u8; MAX]) -> Option<usize> {
+        let mut length = 0;
+        while self.length > 0 {
+            let byte = self.bytes[self.start];
+            self.start = (self.start + 1) % self.bytes.len();
+            self.length -= 1;
+            if byte == b'\n' {
+                return Some(length);
+            }
+            if let Some(place) = line.get_mut(length) {
+                *place = byte;
+                length += 1;
+            }
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -54,6 +123,33 @@ mod tests {
             lines(b"one\r\n\x1b[31mtwo\xff\xc3\xa5\tx\nrest"),
             ["one", "[31mtwo x"]
         );
+    }
+
+    fn taken(held: &mut Held<'_>) -> Vec<String> {
+        let mut out = Vec::new();
+        held.take(|line| out.push(line.to_string()));
+        out
+    }
+
+    #[test]
+    fn the_latest_lines_are_held_until_taken() {
+        let mut bytes = [0; 12];
+        let mut held = Held::new(&mut bytes);
+        assert!(taken(&mut held).is_empty());
+        held.push("one");
+        held.push("");
+        assert_eq!(taken(&mut held), ["one", ""]);
+        for line in ["two", "three", "four"] {
+            held.push(line);
+        }
+        assert_eq!(
+            taken(&mut held),
+            ["(1 earlier lines are gone)", "three", "four"]
+        );
+        assert!(taken(&mut held).is_empty());
+        held.push("longer than all of it");
+        held.push("five");
+        assert_eq!(taken(&mut held), ["five"]);
     }
 
     #[test]

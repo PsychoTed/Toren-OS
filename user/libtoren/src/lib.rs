@@ -9,6 +9,7 @@ pub mod sysinfo;
 pub mod vm;
 pub mod wire;
 
+use core::sync::atomic::AtomicU32;
 pub use ipc::{Endpoint, Message, Notification, ReplyToken};
 #[cfg(target_os = "none")]
 pub use sys::relocate;
@@ -698,20 +699,7 @@ pub fn process_spawn_as(
     grants: &[SpawnGrant<'_>],
     args: &str,
 ) -> Result<OwnedHandle, Error> {
-    if grants.len() > 16 {
-        return Err(Error::InvalidArgument);
-    }
-    let mut table = [[0u8; 40]; 16];
-    for (entry, g) in table.iter_mut().zip(grants) {
-        let name = g.name.as_bytes();
-        if name.is_empty() || name.len() > 24 {
-            return Err(Error::InvalidArgument);
-        }
-        entry[..name.len()].copy_from_slice(name);
-        entry[24..28].copy_from_slice(&g.handle.raw().to_le_bytes());
-        entry[28..32].copy_from_slice(&g.rights.to_le_bytes());
-        entry[32..36].copy_from_slice(&g.flags.to_le_bytes());
-    }
+    let table = grant_table(grants)?;
     let mut request = [0u8; 48];
     request[0..4].copy_from_slice(&image.raw().to_le_bytes());
     request[4..8].copy_from_slice(&flags.to_le_bytes());
@@ -727,6 +715,73 @@ pub fn process_spawn_as(
             spawner.raw().into(),
             request.as_ptr() as u64,
             request.len() as u64,
+            0,
+            0,
+            0,
+        ],
+    ))
+}
+
+/// The grants as the kernel reads them. Only as many entries as there are grants mean anything.
+fn grant_table(grants: &[SpawnGrant<'_>]) -> Result<[[u8; 40]; 16], Error> {
+    if grants.len() > 16 {
+        return Err(Error::InvalidArgument);
+    }
+    let mut table = [[0u8; 40]; 16];
+    for (entry, g) in table.iter_mut().zip(grants) {
+        let name = g.name.as_bytes();
+        if name.is_empty() || name.len() > 24 {
+            return Err(Error::InvalidArgument);
+        }
+        entry[..name.len()].copy_from_slice(name);
+        entry[24..28].copy_from_slice(&g.handle.raw().to_le_bytes());
+        entry[28..32].copy_from_slice(&g.rights.to_le_bytes());
+        entry[32..36].copy_from_slice(&g.flags.to_le_bytes());
+    }
+    Ok(table)
+}
+
+/// Where a copy of this process starts ([`process_clone`]).
+#[derive(Clone, Copy, Debug)]
+pub struct CopyStart {
+    pub entry: u64,
+    /// The end of its stack, aligned to 16 bytes.
+    pub stack: u64,
+    /// Its `rdi`.
+    pub arg: u64,
+}
+
+/// Start a copy of this process, which has the personality [`LINUX`] (ABI 0.58, ADR-0050; `spawner`
+/// with `EXECUTE`). Its memory is as this one's at that moment, but for mappings of memory objects, which it
+/// does not have. It gets no capabilities but `grants`, whose handles are in *its* copy of `handles`, in
+/// the same order. Returns its `process` capability.
+///
+/// # Safety
+/// The code at `entry` must cope with memory that other threads were working on, and with handles that
+/// mean nothing any more. Nothing else uses the stack in the copy.
+pub unsafe fn process_clone(
+    spawner: Handle,
+    start: CopyStart,
+    flags: u32,
+    grants: &[SpawnGrant<'_>],
+    handles: &[AtomicU32; 16],
+) -> Result<OwnedHandle, Error> {
+    let table = grant_table(grants)?;
+    let request = [
+        start.entry,
+        start.stack,
+        start.arg,
+        u64::from(flags) | (grants.len() as u64) << 32,
+        table.as_ptr() as u64,
+        handles.as_ptr() as u64,
+    ];
+    let length = size_of_val(&request) as u64;
+    OwnedHandle::from_result(call(
+        57,
+        [
+            spawner.raw().into(),
+            request.as_ptr() as u64,
+            length,
             0,
             0,
             0,

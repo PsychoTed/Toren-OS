@@ -1,0 +1,61 @@
+# Several Linux programs at once, for tests/linux_programs.py: BusyBox runs this on Toren and on Linux, and
+# both must print the same. The programs are in the folder `bin`, and it starts in the folder above that.
+exec 2>&1
+mkdir work
+cd work
+
+printf 'roses are red\nviolets are blue\n' > poem
+printf '#!/usr/bin/busybox sh\necho "$# arguments: $*"\nexit 3\n' > script
+chmod 755 script
+
+echo '-- pipes'
+cat poem | tr a-z A-Z | sort -r
+seq 1 2000 | sort -n | head -n 3
+seq 1 20000 | wc
+yes | head -n 2
+lines=$(cat poem | wc -l); echo "lines: $lines"
+seq 5 | while read n; do echo "<$n>"; done
+seq 9 | xargs -n 3 echo row
+
+echo '-- open files'
+echo one > shared; (echo two; sh -c 'echo three'; echo four) >> shared; cat < shared
+(read line; echo "first: $line"; sh -c 'read line; echo "second: $line"') < poem
+exec 3> three; echo via three >&3; sh -c 'echo and again >&3'; exec 3>&-; cat three
+cat poem | tee copy | wc -c; cat copy
+seq 60000 > big; md5sum big; dd if=big bs=300000 2>/dev/null | md5sum
+
+echo '-- how programs end'
+sh -c 'exit 7'; echo $?
+sh -c 'kill -9 $$'; echo $?
+./script a 'b c'; echo $?
+./missing; echo $?
+sh -c 'kill -SEGV $$'; echo $?
+timeout 1 sleep 100; echo $?
+seq 100000 | head -n 1; echo $?
+
+echo '-- in the background'
+sleep 1 & echo started; wait; echo ended
+(exit 3) & wait $!; echo $?
+sleep 100 & p=$!; (sleep 1; kill $p) & wait $p; echo $?
+sh -c 'trap "echo stop; exit 4" TERM; echo ready > flag; while :; do sleep 1; done' &
+while [ ! -s flag ]; do sleep 1; done; kill $!; wait $!; echo $?
+# Its loop makes no system calls.
+sh -c 'echo ready > busy; while :; do :; done' &
+while [ ! -s busy ]; do sleep 1; done; kill $!; wait $!; echo $?
+
+for program in processes pipes locks sockets passing; do
+    echo "-- $program"
+    mkdir $program
+    cd $program
+    # What the first and the third of them expect (`linux/tests/programs.rs`).
+    printf text > plain
+    printf 'only text\n' > text
+    : > empty
+    printf '#!/no/such/file\n' > lost
+    printf '#!itself\n' > itself
+    printf '#! /usr/bin/busybox echo\n' > script
+    chmod 755 text empty lost itself script
+    head -c 100 /dev/zero | tr '\0' x > file
+    ../../bin/linux-$program; echo "status $?"
+    cd ..
+done
