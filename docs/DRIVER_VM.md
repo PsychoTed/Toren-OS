@@ -49,7 +49,7 @@ Each step ends with something that runs in a test. K = needs the kernel, U = use
    real USB adapter.
 7. **U: choosing a Wi-Fi network** in Settings and at first start. **Begun:** the shell's `wifi` joins a network by name
    ("Wi-Fi" below), tried in QEMU with an imitated access point (`make test-driver-vm-wifi`). It remembers
-   those the user wants remembered (ADR-0048). Left: a list of the networks in reach, and Settings.
+   those the user wants remembered (ADR-0048). `wifi --scan` lists those in reach. Left: Settings.
 8. **K: IOMMU** (Intel VT-d, then AMD-Vi): DMA and interrupt remapping, device groups, function reset. Then
    PCIe Wi-Fi and wired cards go to the guest.
 
@@ -151,13 +151,13 @@ remembered networks and `wifi --forget <network>` removes one. The kernel gives 
   to be remembered. `vm-host` keeps it in `/system/secrets/wifi`, which only it can reach, and joins the one used last after
   the next start. Another one is tried when that is not in reach. `tfs-server` refuses to write there unless the disk is
   encrypted. No call gives a password back. On a disk without encryption, or from a USB stick, nothing is remembered.
-* Today's guest asks for the network by its name, so that it finds hidden ones too. Everybody nearby can hear that name, also
-  when the network is not there. The guest of `guest.txt` does it only for a network that Toren says is hidden. When
-  `image.txt` names that guest, `wifi` gets an option for hidden networks. It also searches twice before it says that a
-  network is not there, because the first search may have begun before the network was named.
-* The guest answers with one byte. All it can do with it is to claim a wrong state. The guest of `guest.txt` also lists the
-  networks in reach when it is asked: name, kind of login and strength of the 32 strongest. Nothing in Toren asks yet.
-  Whoever has an access point nearby chooses its name, so Toren must treat the list as untrusted.
+* **The name of a network is called out only when the user says that it is hidden** (`wifi --hidden <network>`), because
+  everybody nearby can hear it. All others are only listened for. Toren remembers which are hidden.
+* `wifi --scan` lists the networks in reach, the 32 strongest, with their strength. Whoever has an access point nearby
+  chooses its name and the list comes through Linux, so `vm-host` checks its form and the shell shows no control
+  characters. The names are not in the log.
+* The guest searches twice before it says that a network is not there, because the first search may have begun before the
+  network was named. All a bad guest can do with its answers is to claim a wrong state or wrong networks.
 * `wifi` alone also says whether Linux has a card that it can use.
 * **Tried on a real card** on 2026-12-22: a Surface Pro 2 (Marvell 88W8797 on USB), with Toren directly on the hardware.
   Linux loaded the firmware, joined a WPA2 network and Toren got an address. Most answers from the internet took 9 ms.
