@@ -102,7 +102,7 @@ impl Attached {
     /// Handles frames and timers. `true`: poll again soon.
     fn poll(&mut self, now: u64) -> bool {
         self.stack.set_carrier(self.port.ring.carrier());
-        let more = self.stack.poll(&mut self.port, now);
+        let more = self.stack.poll(&mut self.port, now, &mut random);
         if self.port.ring.take_signal()
             && Notification(self.port.wake.handle())
                 .signal(nl::SIGNAL)
@@ -212,7 +212,7 @@ fn serve(clients: Endpoint, drivers: Endpoint, wall: Option<Handle>) -> Result<(
     }
 }
 
-fn random(bytes: &mut [u8; 16]) -> bool {
+fn random<const N: usize>(bytes: &mut [u8; N]) -> bool {
     libtoren::random_fill(bytes).is_ok()
 }
 
@@ -314,9 +314,13 @@ fn serve_clients(
                 answer(CLIENT, token, &status, &[]);
                 continue;
             }
-            (np::RESOLVE, name @ [_, ..]) => {
-                stack.map_or(Err(np::ERR_OFFLINE), |stack| stack.resolve(name, now))
-            }
+            (np::RESOLVE, name @ [_, ..]) => stack.map_or(Err(np::ERR_OFFLINE), |stack| {
+                let mut seed = [0; 8];
+                match random(&mut seed) {
+                    true => stack.resolve(name, seed, now),
+                    false => Err(np::ERR_BUSY),
+                }
+            }),
             (np::PING, &[a, b, c, d, l0, l1, l2, l3]) => stack
                 .map_or(Err(np::ERR_OFFLINE), |stack| {
                     stack.ping([a, b, c, d], u32::from_le_bytes([l0, l1, l2, l3]), now)

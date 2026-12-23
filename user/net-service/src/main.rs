@@ -17,6 +17,8 @@ extern crate alloc;
 #[cfg(target_os = "none")]
 mod heap;
 #[cfg(any(test, target_os = "none"))]
+mod neighbours;
+#[cfg(any(test, target_os = "none"))]
 #[path = "../../net-link.rs"]
 #[allow(dead_code)] // shared with the drivers
 mod net_link;

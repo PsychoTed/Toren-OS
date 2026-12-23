@@ -7,7 +7,7 @@
 
 ## Context
 
-`net-service` gets an address and answers `ping`, but no program can open a connection. Apps, Linux programs and a browser all need it, and all should go through the same rules. Nothing here is built yet.
+`net-service` gets an address and answers `ping`, but no program can open a connection. Apps, Linux programs and a browser all need it, and all should go through the same rules. Step 1 is built.
 
 ## Decision
 
@@ -47,8 +47,8 @@
 
 ## To solve before the first socket
 
-- **Predictable numbers.** Local ports and TCP's first sequence numbers protect a connection from somebody who cannot see it. smoltcp 0.14 takes the sequence numbers from a small generator (PCG, 64 bits of state) that is seeded once and is not made for secrets: a server that sees a few of them can work out the following ones, for connections to others too. They must come from the kernel's generator (`random_fill`). smoltcp has no call for that, so it takes a small change to smoltcp, offered to its authors as well. We choose the ports ourselves.
-- **One silent machine must not hold up the others.** smoltcp asks for one hardware address a second for all sockets together. `net-service` already asks for them itself for ping, and must do so for every socket.
+- **Predictable numbers.** Local ports and TCP's first sequence numbers protect a connection from somebody who cannot see it. smoltcp 0.14 takes the sequence numbers from a small generator (PCG, 64 bits of state) that is seeded once and is not made for secrets: a server that sees a few of them can work out the following ones, for connections to others too. They must come from the kernel's generator (`random_fill`). smoltcp takes them, and the number and port of a question about a name, from the interface that it is given for the call. So every connection and every question gets an interface of its own for that moment, with a seed that nobody has seen, and smoltcp stays unchanged. We choose the local ports ourselves. A connection that somebody else opens gets its number later, from the real interface: to solve before `LISTEN`.
+- **One silent machine must not hold up the others.** smoltcp asks for one hardware address a second for all sockets together. `net-service` asks for them itself instead, once a second for each machine that something waits for.
 
 ## Steps, one small pull request each
 
