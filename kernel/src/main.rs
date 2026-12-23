@@ -41,7 +41,6 @@ mod ring;
 mod sched;
 mod selftest;
 mod settings;
-#[cfg(any(feature = "selftest", target_arch = "x86_64"))]
 mod smbios;
 mod skipped;
 mod sync;
@@ -56,7 +55,6 @@ mod virtual_guest;
 mod time;
 #[cfg(target_arch = "x86_64")]
 mod upcall;
-#[cfg(target_arch = "x86_64")]
 mod usb_log;
 mod user_shell;
 #[cfg(feature = "selftest")]
@@ -109,11 +107,8 @@ extern "C" fn kmain2() -> ! {
     syslog::start_hardware(has("hwlog"));
     let single_cpu = has("nosmp");
     let skip_ps2 = has("nops2");
-    #[cfg(target_arch = "x86_64")]
     let skip_pci = has("pci=off");
-    #[cfg(target_arch = "x86_64")]
     let usb_probe = has("usb-keyboard-probe");
-    #[cfg(target_arch = "x86_64")]
     let usb_input = !usb_probe && !skip_pci && !has("nousb");
     // Every flag is read here: the command line lies in bootloader memory,
     // which is reclaimed below and then reused (DOS-169).
@@ -171,7 +166,6 @@ extern "C" fn kmain2() -> ! {
     let _ = acpi_reclaimed;
     mark("ACPI memory reclaim done");
     apply_boot_conf();
-    #[cfg(target_arch = "x86_64")]
     if skip_pci {
         crate::println!("Boot: PCI skipped (pci=off)");
     } else {
@@ -183,17 +177,14 @@ extern "C" fn kmain2() -> ! {
     console::finish_boot_diagnostics();
     boot_events(cpus, single_cpu);
     banner();
-    #[cfg(target_arch = "x86_64")]
     if usb_probe {
         arch::pci::boot_keyboard_probe();
     }
     // Test cases claim the controllers themselves.
-    #[cfg(target_arch = "x86_64")]
     if usb_input && !test::active() {
         arch::pci::start_usb_input();
     }
     if test::active() {
-        #[cfg(target_arch = "x86_64")]
         test::set_usb_allowed(usb_input);
         test::run()
     }
@@ -213,10 +204,7 @@ extern "C" fn kmain2() -> ! {
     }
     // Firmware AML runs only in its own process; it reports, answers the I2C touchpad
     // drivers started with it, and exits (ADR-0035, issue #334).
-    #[cfg(target_arch = "x86_64")]
     programs::start_acpi_server(usb_input);
-    #[cfg(not(target_arch = "x86_64"))]
-    programs::start_acpi_server(false);
     if gui_desktop {
         start_session("gui-control-server", &[], true);
     } else if gui_demo {

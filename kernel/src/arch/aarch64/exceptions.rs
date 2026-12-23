@@ -11,7 +11,7 @@
 //! is saved there, also the program's own stack pointer, which the next thread
 //! would overwrite.
 
-use super::{gic, platform, serial, smp, timer};
+use super::{gic, msi, platform, serial, smp, timer};
 use crate::panic::FaultReason;
 use crate::process::UserFault;
 use core::arch::{asm, global_asm};
@@ -195,6 +195,8 @@ extern "C" fn irq() {
         serial::irq();
         count_irq(smp::IRQ_SERIAL);
         crate::input::wake_pump();
+    } else if let Some(slot) = msi::slot(id) {
+        crate::arch::pci_irq::dispatch(slot);
     } else if id == smp::SGI_RESCHED {
         count_irq(smp::IRQ_RESCHED);
     } else if id == smp::SGI_STOP {

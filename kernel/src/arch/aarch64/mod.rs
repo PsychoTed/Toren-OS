@@ -1,7 +1,7 @@
 //! aarch64 (ARM64): QEMU `virt`, then the Raspberry Pi 5 (docs/AARCH64.md).
 //!
-//! The kernel runs on one core, with its own page tables, interrupts, a timer
-//! and threads, and programs in EL0. The other cores are still a stub.
+//! Several cores, with the kernel's own page tables, interrupts, a timer and threads,
+//! and programs in EL0.
 //!
 //! **Exception level.** Limine enters in EL2 when the firmware runs there and the
 //! CPU has the Virtualization Host Extensions (the Pi 5 does), else in EL1. With
@@ -12,6 +12,7 @@ pub mod context;
 mod exceptions;
 mod fdt;
 mod gic;
+pub(super) mod msi;
 pub mod paging;
 mod platform;
 mod psci;
@@ -96,6 +97,13 @@ pub fn init_late(_acpi: &crate::acpi::Info, trace: bool, _skip_ps2: bool) {
     let map = |phys, size| map_phys(phys, size, MapFlags::MMIO).expect("cannot map the interrupt controller") as u64;
     // SAFETY: the windows the device tree gives for the controller, mapped for good.
     unsafe { gic::init(map(distributor, gic::DISTRIBUTOR_SIZE), map(cpu, gic::CPU_INTERFACE_SIZE)) };
+    if let Some(frame) = p.msi {
+        // SAFETY: as above.
+        let usable = unsafe { msi::init(frame, map(frame, msi::FRAME_SIZE)) };
+        if !usable {
+            crate::println!("Interrupts: the GICv2m frame at {frame:#x} is not usable, so PCI drivers get no interrupts");
+        }
+    }
     smp::init_interrupts();
     start_timer();
     if let Some(irq) = p.uart.and_then(|u| u.irq) {
@@ -212,8 +220,28 @@ pub fn exit_emulator(code: u8) {
     unsafe { asm!("hlt #0xf000", inout("x0") SYS_EXIT => _, in("x1") &block, options(nostack)) };
 }
 
-/// No user-space drivers on this architecture yet.
-pub fn stop_drivers() {}
+/// Where PCI configuration space is.
+pub(super) fn pci_host() -> super::pci::Mcfg {
+    platform::get().pci.unwrap_or(super::pci::Mcfg::EMPTY)
+}
+
+/// Why `pci_host` is empty.
+pub(super) fn no_pci_host() -> &'static str {
+    "the device tree has no usable generic PCIe host"
+}
+
+/// Does the range hold registers of the interrupt controller or the serial port?
+pub(super) fn platform_registers(base: u64, end: u64) -> bool {
+    let p = platform::get();
+    let gic = p.gic.map(|(d, c)| [(d, gic::DISTRIBUTOR_SIZE), (c, gic::CPU_INTERFACE_SIZE)]);
+    let others = [p.msi.map(|m| (m, msi::FRAME_SIZE)), p.uart.map(|u| (u.base, crate::mm::PAGE_SIZE))];
+    gic.into_iter().flatten().chain(others.into_iter().flatten()).any(|(at, size)| at < end && base < at + size)
+}
+
+/// Stop every user-space driver's device (DMA and interrupts off) before power-off or restart.
+pub fn stop_drivers() {
+    super::pci::stop_drivers();
+}
 
 pub fn reboot() -> ! {
     crate::println!("Restart: firmware (PSCI)");

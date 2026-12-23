@@ -51,6 +51,13 @@ impl Mcfg {
         }; MAX_REGIONS],
         count: 0,
     };
+
+    #[cfg(target_arch = "aarch64")]
+    pub fn one(region: Region) -> Self {
+        let mut mcfg = Self { count: 1, ..Self::EMPTY };
+        mcfg.regions[0] = region;
+        mcfg
+    }
 }
 
 impl Region {
@@ -2639,6 +2646,33 @@ pub fn assign(
     result
 }
 
+/// UEFI on Arm (EDK2) gives every function its BARs, but turns off those it does not use
+/// itself. Turn the function on, if each of its memory BARs is where one may be.
+#[cfg(target_arch = "aarch64")]
+fn memory_decode_on(function: &Function) -> Result<(), ClaimError> {
+    if read_ecam(function.config, 4) as u16 & COMMAND_MEMORY != 0 {
+        return Ok(());
+    }
+    let functions = FUNCTIONS.lock().clone();
+    let sound = function.bars.iter().flatten().all(|&bar| {
+        register_span(bar).is_some_and(|span| platform_mmio(span.start, span.end)) && bridge_path_contains(&functions, function, bar)
+    });
+    let on = sound
+        && with_pci_alias(function.config, AliasAccess::Immediate, || {
+            let command = probe_command(None);
+            command != u16::MAX && probe_command(Some(command | COMMAND_MEMORY)) & COMMAND_MEMORY != 0
+        })?;
+    if !on {
+        crate::println!(
+            "PCI: {:04x}:{:02x}:{:02x}.{} is off, and {}",
+            function.segment, function.bus, function.device, function.function,
+            if sound { "does not turn on" } else { "a BAR is not at a usable address" }
+        );
+        return Err(ClaimError::Handoff);
+    }
+    Ok(())
+}
+
 fn assign_root(
     address: (u16, u8, u8, u8),
 ) -> Result<(TryArc<Device>, &'static Table, u32), ClaimError> {
@@ -2648,6 +2682,10 @@ fn assign_root(
         let _probe = probe_slot(AliasAccess::START)?;
         FUNCTIONS.lock()[device.index]
     };
+    #[cfg(target_arch = "aarch64")]
+    if driver_class(&function).is_some() {
+        memory_decode_on(&function)?;
+    }
     if function.class == XHCI_CLASS {
         let prepared = function.bars[0].filter(|&bar| device.bar_matches(0, bar))
             .ok_or(ClaimError::Handoff)
@@ -3222,7 +3260,7 @@ fn test_drain_worker(function: Function, module: &'static crate::limine::Module)
         let Ok(driver) = crate::programs::start_pci_module(module, address, "pci-fault") else {
             return false;
         };
-        let faulted = driver.wait(5_000) == Some(ExitStatus::Faulted(6));
+        let faulted = driver.wait(5_000) == Some(ExitStatus::Faulted(super::UNDEFINED_INSTRUCTION as u8));
         let irq_off = DRAIN_FIXTURE_IRQ_OFF.load(Ordering::Acquire);
         let busy = matches!(claim(address), Err(ClaimError::Busy));
         let return_pending = usb_port_returns_pending();
@@ -3246,7 +3284,7 @@ fn test_drain_worker(function: Function, module: &'static crate::limine::Module)
         let released = state.is_some_and(|f| f.quarantine.is_none() && f.root.is_none());
         // `hwinfo` must say how the driver died, with where (DOS-186).
         let noted = state.is_some_and(|f| matches!(f.note,
-            Some(DriverNote::Faulted { vector: 6, rip, address: None }) if rip != 0));
+            Some(DriverNote::Faulted { vector, rip, address: None }) if u64::from(vector) == super::UNDEFINED_INSTRUCTION && rip != 0));
         crate::println!("TEST: pci_drain_fault faulted={} irq_off={} busy={} released={} return_pending={} returned={} noted={}",
             faulted, irq_off, busy, released, return_pending, returned, noted);
         if !(faulted && irq_off && busy && released && return_pending && returned && noted) {
@@ -3584,7 +3622,7 @@ pub fn snapshot(visit: &mut dyn FnMut(&FunctionInfo)) -> (usize, bool) {
     (functions.len(), SCAN_COMPLETE.load(core::sync::atomic::Ordering::Acquire))
 }
 
-#[cfg(feature = "selftest")]
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 pub fn test_irq_line() -> bool {
     super::irq_line::test_lines()
 }

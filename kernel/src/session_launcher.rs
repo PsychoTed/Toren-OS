@@ -459,7 +459,6 @@ pub(crate) fn start_status(error: StartError) -> u64 {
         | StartError::Display(
             crate::display::ClaimError::NoDisplay | crate::display::ClaimError::Busy,
         ) => syscall::INVALID_ARGUMENT,
-        #[cfg(target_arch = "x86_64")]
         StartError::Pci(
             crate::arch::pci::ClaimError::NotFound
             | crate::arch::pci::ClaimError::Busy

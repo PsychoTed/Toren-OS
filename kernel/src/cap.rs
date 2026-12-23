@@ -81,7 +81,6 @@ pub enum Kind {
     Notification = 2,
     Memory = 3,
     Input = 4,
-    #[cfg(target_arch = "x86_64")]
     PciDevice = 5,
     InputSource = 6,
     /// The right to power off or restart the machine (`crate::power`).
@@ -199,7 +198,6 @@ pub enum Object {
     Notification(TryArc<crate::ipc::Notification>),
     Memory(TryArc<crate::mm::memobj::MemObject>),
     Input(TryArc<crate::input::InputQueue>),
-    #[cfg(target_arch = "x86_64")]
     PciDevice(TryArc<crate::arch::pci::Device>),
     InputSource(TryArc<crate::input::InputSource>),
     Power(TryArc<crate::power::PowerCap>),
@@ -226,7 +224,6 @@ impl Object {
             Object::Notification(_) => Kind::Notification,
             Object::Memory(_) => Kind::Memory,
             Object::Input(_) => Kind::Input,
-            #[cfg(target_arch = "x86_64")]
             Object::PciDevice(_) => Kind::PciDevice,
             Object::InputSource(_) => Kind::InputSource,
             Object::Power(_) => Kind::Power,
@@ -252,7 +249,6 @@ impl Object {
             Object::Notification(n) => n.id,
             Object::Memory(m) => m.id,
             Object::Input(q) => q.id,
-            #[cfg(target_arch = "x86_64")]
             Object::PciDevice(d) => d.id(),
             Object::InputSource(k) => k.id,
             Object::Power(p) => p.id,
@@ -280,7 +276,6 @@ pub enum CapError {
     /// The handle lacks the right, or derivation would add rights.
     Denied,
     /// A nonblocking capability operation can be retried.
-    #[cfg(target_arch = "x86_64")]
     Busy,
     /// The capability was revoked.
     Revoked,
@@ -419,7 +414,6 @@ impl Arena {
             Some(Object::Memory(_) | Object::Input(_) | Object::InputSource(_) | Object::Power(_) | Object::Spawner(_) | Object::Process(_) | Object::Console(_) | Object::SystemInfo(_) | Object::Launcher(_) | Object::ConsoleHost(_) | Object::NewCode) | None => {}
             #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
             Some(Object::VmCreator | Object::Vm(_) | Object::GuestMemory(_)) => {}
-            #[cfg(target_arch = "x86_64")]
             Some(Object::PciDevice(_)) => {}
         }
         let generation = self.node_mut(i).generation;
@@ -526,7 +520,6 @@ impl Drop for Freed {
             Some(Object::GuestMemory(stop)) => stop.now(),
             #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
             Some(Object::VmCreator | Object::Vm(_)) => {}
-            #[cfg(target_arch = "x86_64")]
             Some(Object::PciDevice(_)) => {}
         }
     }
@@ -1305,7 +1298,6 @@ fn endpoint_id(t: &Table, h: u32) -> Option<u64> {
         Object::Notification(_) | Object::Memory(_) | Object::Input(_) | Object::InputSource(_) | Object::Power(_) | Object::Spawner(_) | Object::Process(_) | Object::Console(_) | Object::SystemInfo(_) | Object::Launcher(_) | Object::ConsoleHost(_) | Object::NewCode => None,
         #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
         Object::VmCreator | Object::Vm(_) | Object::GuestMemory(_) => None,
-        #[cfg(target_arch = "x86_64")]
         Object::PciDevice(_) => None,
     }
 }

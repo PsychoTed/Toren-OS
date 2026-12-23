@@ -4,6 +4,7 @@
 //! `virt` (started with `acpi=off`) and the Raspberry Pi 5 both have one.
 
 use super::fdt::{self, Fdt};
+use crate::arch::pci::{Mcfg, Region};
 use crate::limine::Request;
 use crate::sync::Mutex;
 
@@ -31,6 +32,10 @@ pub struct Platform {
     pub gic: Option<(u64, u64)>,
     /// The interrupt of the timer that the kernel's exception level has.
     pub timer_irq: Option<u32>,
+    /// The GICv2m frame, for the interrupts of PCI devices.
+    pub msi: Option<u64>,
+    /// Configuration space of the PCIe host.
+    pub pci: Option<Mcfg>,
     /// How to call the firmware (PSCI), for power-off and restart.
     pub psci: Option<Conduit>,
     /// `/chosen/kaslr-seed`, for address layout only.
@@ -43,7 +48,7 @@ pub enum Conduit {
     Smc,
 }
 
-static PLATFORM: Mutex<Platform> = Mutex::new(Platform { uart: None, gic: None, timer_irq: None, psci: None, seed: 0 });
+static PLATFORM: Mutex<Platform> = Mutex::new(Platform { uart: None, gic: None, msi: None, pci: None, timer_irq: None, psci: None, seed: 0 });
 
 pub fn get() -> Platform {
     *PLATFORM.lock()
@@ -60,6 +65,29 @@ fn interrupt(n: &fdt::Node, index: usize) -> Option<u32> {
     }
 }
 
+/// A PCIe host whose configuration space is plain memory (ECAM). Only one whose devices see
+/// the same addresses as the CPU, and the CPU's caches: drivers count on both.
+fn pci(n: &fdt::Node) -> Option<Mcfg> {
+    const MEMORY_SPACE: u32 = 1 << 25;
+    (n.compatible(&["pci-host-ecam-generic"]) && n.enabled() && n.prop("dma-coherent").is_some()).then_some(())?;
+    let (base, size) = n.reg(0)?;
+    // Three cells of PCI address (the first is flags), two of CPU address, two of size.
+    let windows = n.prop("ranges")?.len() / 28;
+    for at in (0..windows).map(|w| w * 7) {
+        let same = n.cell("ranges", at + 1)? == n.cell("ranges", at + 3)? && n.cell("ranges", at + 2)? == n.cell("ranges", at + 4)?;
+        if n.cell("ranges", at)? & MEMORY_SPACE != 0 && !same {
+            return None;
+        }
+    }
+    let first = u8::try_from(n.cell("bus-range", 0).unwrap_or(0)).ok()?;
+    let last = u8::try_from(n.cell("bus-range", 1).unwrap_or(255)).ok()?;
+    let segment = u16::try_from(n.cell("linux,pci-domain", 0).unwrap_or(0)).ok()?;
+    // `reg` begins at the first bus, a region at bus 0.
+    let base = base.checked_sub(u64::from(first) << 20)?;
+    (first <= last && size >= (u64::from(last - first) + 1) << 20 && base.is_multiple_of(1 << 20)).then_some(())?;
+    Some(Mcfg::one(Region { base, segment, first_bus: first, last_bus: last }))
+}
+
 fn read(tree: &Fdt) -> Platform {
     let uart = |n: &fdt::Node| {
         n.compatible(&["arm,pl011"]).then_some(())?;
@@ -73,6 +101,11 @@ fn read(tree: &Fdt) -> Platform {
             (n.compatible(&["arm,gic-400", "arm,cortex-a15-gic"]) && n.enabled()).then_some(())?;
             Some((n.reg(0)?.0, n.reg(1)?.0))
         }),
+        msi: tree.find(|n| {
+            (n.compatible(&["arm,gic-v2m-frame"]) && n.enabled()).then_some(())?;
+            Some(n.reg(0)?.0)
+        }),
+        pci: tree.find(pci),
         // Secure, non-secure, virtual, hypervisor: `timer` uses the virtual one in
         // EL1 and the hypervisor's in EL2.
         timer_irq: tree.find(|n| {
