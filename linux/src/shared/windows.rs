@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The group's side of a window server that is not one of its programs: the host answers for it, with the
+//! crate `linux/wayland`. Programs connect to [`Address::WindowServer`] and share their pictures as files in
+//! memory.
+
+use super::group::{Group, HasOpenFiles};
+use super::memory::{Memory, is_in_memory};
+use crate::files::{Hold, Object};
+use crate::{Address, Connection, End, HostError, Listener, Node, Peer, Pipes};
+use alloc::vec::Vec;
+
+/// The most connections at a time, with those that wait.
+const MAX_PROGRAMS: usize = 32;
+
+#[derive(Default)]
+pub struct Windows {
+    listener: Option<Listener>,
+    programs: Vec<Known>,
+}
+
+struct Known {
+    connection: Connection,
+    /// The pipes' counts of changes when [`Group::windows_have_news`] looked.
+    seen: (u64, u64),
+}
+
+/// A connection of a program to the window server. Give it back with [`Group::disconnect_window_program`].
+#[derive(Debug)]
+pub struct WindowProgram(Connection);
+
+/// What a program sent.
+#[derive(Debug, Eq, PartialEq)]
+pub enum FromProgram {
+    Nothing,
+    /// So many bytes, and the files that came with the first one. `None` is one that is not in memory. The
+    /// others are held until [`Group::release_window_file`].
+    Data(usize, Vec<Option<Node>>),
+    /// It has closed the connection.
+    End,
+}
+
+impl<F: HasOpenFiles, M: Memory> Group<F, M> {
+    /// Programs can connect from now on.
+    pub fn serve_windows(&mut self) -> Result<(), HostError> {
+        let listener = self.pipes.bind(Address::WindowServer)?;
+        self.pipes
+            .listen(listener, MAX_PROGRAMS as u32, Peer::default());
+        self.windows.listener = Some(listener);
+        Ok(())
+    }
+
+    /// Whether a program did something that matters to the window server since the last call.
+    pub fn windows_have_news(&mut self) -> bool {
+        let pipes = &mut self.pipes;
+        let listener = self.windows.listener;
+        let mut news = listener.is_some_and(|listener| pipes.listener(listener).waiting > 0);
+        for known in &mut self.windows.programs {
+            let now = (
+                pipes.state(known.connection.receive).reader_changes,
+                pipes.state(known.connection.send).writer_changes,
+            );
+            news |= now != known.seen;
+            known.seen = now;
+        }
+        news
+    }
+
+    pub fn accept_window_program(&mut self) -> Option<WindowProgram> {
+        let listener = self.windows.listener?;
+        if self.windows.programs.len() >= MAX_PROGRAMS {
+            return None;
+        }
+        let connection = self.pipes.accept(listener)?;
+        self.changes = self.changes.wrapping_add(1);
+        self.windows.programs.push(Known {
+            connection: connection.clone(),
+            seen: (0, 0),
+        });
+        Some(WindowProgram(connection))
+    }
+
+    pub fn receive_from(&mut self, program: &WindowProgram, buf: &mut [u8]) -> FromProgram {
+        let received = match self.pipes.read(program.0.receive, buf) {
+            Ok(None) => return FromProgram::Nothing,
+            Ok(Some(received)) if received.bytes > 0 => received,
+            _ => return FromProgram::End,
+        };
+        self.changes = self.changes.wrapping_add(1);
+        let mut files = Vec::new();
+        for passed in received.passed {
+            let node = match &passed.0.object {
+                Object::File(node) if is_in_memory(*node) => Some(*node),
+                _ => None,
+            };
+            // Only the file itself is of use here.
+            for hold in passed.0.holds() {
+                if node.is_none_or(|node| hold != Hold::Node(node)) {
+                    self.release(hold);
+                }
+            }
+            files.push(node);
+        }
+        self.release_lost();
+        FromProgram::Data(received.bytes, files)
+    }
+
+    /// How many bytes were taken, 0 without room. `Broken` if the program does not read any more.
+    pub fn send_to(&mut self, program: &WindowProgram, data: &[u8]) -> Result<usize, HostError> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let sent = self.pipes.write(program.0.send, data, &mut Vec::new())?;
+        self.changes = self.changes.wrapping_add(1);
+        Ok(sent.unwrap_or(0))
+    }
+
+    pub fn disconnect_window_program(&mut self, program: WindowProgram) {
+        let WindowProgram(connection) = program;
+        let programs = &mut self.windows.programs;
+        programs.retain(|known| known.connection != connection);
+        self.changes = self.changes.wrapping_add(1);
+        self.release(Hold::End(connection.receive, End::Read));
+        self.release(Hold::End(connection.send, End::Write));
+        self.release_lost();
+    }
+
+    /// Memory of a file that came from a program, to read: as [`Group::map_memory`]. `TooLarge` if the file is
+    /// not `at + len` bytes long.
+    pub fn map_window_file(
+        &mut self,
+        file: Node,
+        at: u64,
+        len: u64,
+    ) -> Result<(u64, u64, &mut M), HostError> {
+        let size = self.memories.metadata(file)?.size;
+        if at.checked_add(len).is_none_or(|end| end > size) {
+            return Err(HostError::TooLarge);
+        }
+        self.memories.map(file, at, len, false)
+    }
+
+    pub fn release_window_file(&mut self, file: Node) {
+        self.release(Hold::Node(file));
+    }
+}

@@ -248,8 +248,9 @@ impl Shared {
         self.wake
     }
 
+    /// Nobody can have done anything that this program can see.
     pub fn is_alone(&self) -> bool {
-        self.alone
+        self.alone && !self.member.has_windows()
     }
 
     pub fn link(&mut self) -> &mut Link {
@@ -270,7 +271,7 @@ impl Shared {
 
     /// Whether others did something, without waiting.
     pub fn look(&mut self) {
-        if !self.alone
+        if !self.is_alone()
             && let Ok(bits) = self.wake.wait(Deadline::Now)
         {
             self.note(bits);
@@ -280,7 +281,7 @@ impl Shared {
     /// Before the program goes on.
     pub fn flush(&mut self) {
         // Nobody else can see it before that.
-        if !self.alone {
+        if !self.is_alone() {
             self.member.flush();
         }
     }
@@ -289,7 +290,7 @@ impl Shared {
     /// look again. If not, `wake` is raised at the next change.
     pub fn listen(&mut self) -> bool {
         // Alone, only the keyboard can wake them, and the service passes that on in any case.
-        if self.alone {
+        if self.is_alone() {
             return false;
         }
         self.member.flush();
@@ -410,7 +411,7 @@ impl Files for Shared {
 impl Processes for Shared {
     fn parent(&mut self) -> u32 {
         // It changes only when the parent ends.
-        if !self.alone {
+        if !self.is_alone() {
             return self.member.parent();
         }
         *self.parent.get_or_insert_with(|| self.member.parent())

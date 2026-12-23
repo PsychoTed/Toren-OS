@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::memory::{Memories, Memory, is_in_memory};
+use super::windows::Windows;
 use super::wire::{Call, Wire};
 use crate::files::Hold;
 use crate::ram::{OpenFiles, PipeTable, ProgramTable};
 use crate::{
-    Connect, Connection, End, Files, HostError, LockOwner, Node, Passed, Pipe, Pipes, Source,
-    Status, Terminal,
+    Address, Connect, Connection, End, Files, HostError, LockOwner, Node, Passed, Pipe, Pipes,
+    Source, Status, Terminal,
 };
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -34,17 +35,18 @@ pub struct BadRequest;
 /// The host gives each process a number (see [`Group::call`]), and has to know for sure which one is asking.
 /// There can be several programs in a process, after `vfork`: only one of them runs.
 pub struct Group<F, M> {
-    files: F,
+    pub(super) files: F,
     /// Files that are not among the host's.
-    memories: Memories<M>,
-    pipes: PipeTable,
+    pub(super) memories: Memories<M>,
+    pub(super) pipes: PipeTable,
     programs: ProgramTable,
     terminal: Terminal,
     /// The process of each program that runs.
     places: BTreeMap<u32, u32>,
     processes: BTreeMap<u32, Process>,
     next_process: u32,
-    changes: u64,
+    pub(super) changes: u64,
+    pub(super) windows: Windows,
 }
 
 #[derive(Default)]
@@ -220,6 +222,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             processes: [(0, Process::default())].into(),
             next_process: 1,
             changes: 0,
+            windows: Windows::default(),
         }
     }
 
@@ -589,6 +592,9 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 pipes.take_rings(counter, now).put(out);
             }
             Call::Bind { address } => {
+                if address == Address::WindowServer {
+                    return Err(BadRequest);
+                }
                 let listener = pipes.bind(address);
                 listener.iter().for_each(|l| own.add(Hold::Listener(*l)));
                 listener.put(out);
@@ -700,7 +706,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         Ok(number)
     }
 
-    fn release(&mut self, hold: Hold) {
+    pub(super) fn release(&mut self, hold: Hold) {
         match hold {
             Hold::Node(node) if is_in_memory(node) => self.memories.release(node),
             Hold::Node(node) => self.files.release(node),
@@ -730,6 +736,11 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         for (hold, count) in holds {
             (0..count).for_each(|_| self.release(hold));
         }
+        self.release_lost();
+    }
+
+    /// Give back what was on the way to a reader who is gone.
+    pub(super) fn release_lost(&mut self) {
         loop {
             // Those can be sockets too, with more on the way.
             let lost = self.pipes.lost();

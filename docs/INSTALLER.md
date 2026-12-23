@@ -241,6 +241,7 @@ the parser) and a CI check that `make esp-image` output is a valid FAT32 image (
 ## Open questions
 
 * ESP size (256 MiB proposed) and whether the A/B slots of 0.8 live in one ESP or in two.
+  Decided in [ADR-0058](adr/0058-updates-without-erasing-the-disk.md): a small ESP and two slot partitions.
 * Whether mode A should also write a small "Toren install record" (version, date, disk GUID) to
   the ESP for later updates and support.
 * BIOS (non-UEFI) installs for the test machines: not planned for the first step.

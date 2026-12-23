@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Type `linux <program>` for real Linux programs and compare what they print with Linux itself.
 
-    linux_programs.py <QEMU monitor socket> <serial log> <folder with the programs> <folder with the disk's files> [shell|wine]
+    linux_programs.py <QEMU monitor socket> <serial log> <folder with the programs> <folder with the disk's files> [libraries|typing|shell|wine]
 
 Every program is started here on the host too, and its lines must come out the same on Toren, in
 one piece. One program is first copied to Toren's file service, from partition 2 of a disk, and started
-from there, one is linked dynamically and copied with its libraries, one leaves files that its next run and the shell must find, and one reads what is typed
-to it. With `shell`, BusyBox runs `linux_shell.sh` on both instead, which starts many programs. With `wine`, the folder is already on Toren (`wine_files.py`), and `run` in it starts
+from there, and one leaves files that its next run and the shell must find. With `libraries`, one is linked
+dynamically and copied with its libraries. With `typing`, it
+starts the programs that read what is typed to them. With `shell`, BusyBox runs `linux_shell.sh` on both instead, which starts many programs. With `wine`, the folder is already on Toren (`wine_files.py`), and `run` in it starts
 a Windows program on both. The monitor gets the keys. Exit status 0 if all programs agreed; QEMU is stopped at the end in
 either case.
 """
@@ -167,6 +168,96 @@ def in_wine(log, type_line, disk):
     return False
 
 
+def with_libraries(log, type_line, disk, folder):
+    """A program that is linked dynamically, with the loader and the libraries where the loader looks for them. It
+    makes code while it runs, and then `execve` starts it again. Returns whether it did the same as on Linux."""
+    shutil.copy(disk / "loading", folder / "loading")
+    for made in ["/linux", "/linux/lib", "/linux/lib64"]:
+        start = len(text(log))
+        type_line(f"mkdir {made}")
+        wait_for(log, start, 30)
+    for file in sorted(path.name for path in disk.iterdir()):
+        place = "" if file == "loading" else "lib64/" if file.startswith("ld-") else "lib/"
+        start = len(text(log))
+        type_line(f"foreign copy 2 /{file} /linux/{place}{file}")
+        print(wait_for(log, start, 60).decode(errors="replace"))
+    native = subprocess.run(["./loading", "./loading"], cwd=folder, stdout=subprocess.PIPE, timeout=30, check=False)
+    line = "linux /linux/loading ./loading"
+    start = len(text(log))
+    type_line(line)
+    output = wait_for(log, start, 120)
+    expected = native.stdout + f"The program ended: Exited({native.returncode})\n".encode()
+    if output == line.encode() + b"\n" + expected:
+        print(f"{line}: {len(native.stdout)} bytes and status {native.returncode}, the same as on Linux")
+        return True
+    print(f"{line}: differs\n--- Linux\n{expected.decode(errors='replace')}\n--- Toren\n{output.decode(errors='replace')}")
+    return False
+
+
+def typed_to(log, type_line, send, on_linux):
+    """The programs that read what is typed. Returns how many did something else than on Linux."""
+    failed = 0
+    corrected = [re.sub(".<", "", line) for line in TYPED]
+    native = on_linux("linux-lines", [], "".join(line + "\n" for line in corrected).encode())
+    answers = native.stdout.decode().splitlines()
+    start = len(text(log))
+    type_line("linux linux-lines")
+    for line, before in zip(TYPED, answers, strict=True):
+        wait_for(log, start, 30, before.encode() + b"\n")
+        type_line(line)
+    output = wait_for(log, start, 30)
+    # The screen shows the typed lines between the answers.
+    shown = ["linux linux-lines"] + [part for pair in zip(answers, corrected) for part in pair]
+    expected = "\n".join([*shown, f"The program ended: Exited({native.returncode})\n"])
+    output = re.sub(rb".\x08( \x08)?", b"", output).decode(errors="replace")
+    if output == expected:
+        print(f"linux-lines: {len(TYPED)} typed lines and status {native.returncode}, the same as on Linux")
+    else:
+        failed += 1
+        print(f"linux-lines: differs\n--- Expected\n{expected}\n--- Toren\n{output}")
+
+    native = on_linux("linux-lines", [], "\n".join(ENDED).encode())
+    greeting, first, last = native.stdout.decode().splitlines()
+    start = len(text(log))
+    type_line("linux linux-lines")
+    wait_for(log, start, 30, greeting.encode() + b"\n")
+    type_line(ENDED[0])
+    wait_for(log, start, 30, first.encode() + b"\n")
+    for key in [*ENDED[1], "ctrl-d", "ctrl-d"]:
+        send(f"sendkey {key} 40")
+    output = wait_for(log, start, 30).decode(errors="replace")
+    expected = "\n".join(["linux linux-lines", greeting, ENDED[0], first, ENDED[1], last, ""])
+    if output == expected and native.returncode == 0:
+        print("linux-lines: Ctrl+D ends the input as on Linux")
+    else:
+        failed += 1
+        print(f"linux-lines, Ctrl+D: differs\n--- Expected\n{expected}\n--- Toren\n{output}")
+
+    # On a terminal: each key after the answer to the one before.
+    single = [(b"keys:" if i == 0 else b"]", typed) for i, (_, typed) in enumerate(SINGLE)]
+    answers = [(b"name? ", WORDS[0].encode() + b"\n"), (b"word? ", WORDS[1].encode() + b"\n"), *single]
+    native = on_linux("linux-terminal", [], answers=answers)
+    start = len(text(log))
+    type_line("linux linux-terminal")
+    for (prompt, _), keys in zip(answers, [*([*word, "ret"] for word in WORDS), *([k] for k, _ in SINGLE)]):
+        wait_for(log, start, 30, prompt)
+        start = text(log).index(prompt, start) + len(prompt)
+        for key in keys:
+            send(f"sendkey {key} 40")
+    wait_for(log, start, 30)
+    shown = text(log)
+    begin = shown.rindex(b"linux linux-terminal\n") + len(b"linux linux-terminal\n")
+    output = shown[begin : shown.index(PROMPT, begin)].decode(errors="replace")
+    # Backspace only moves the cursor there; Toren's console has a sequence for that.
+    expected = native.stdout.decode().replace("\x08", "\x1b[0D")
+    if output == expected and native.returncode == 0:
+        print("linux-terminal: the same as on a Linux terminal")
+    else:
+        failed += 1
+        print(f"linux-terminal: differs\n--- Linux\n{expected}\n--- Toren\n{output}")
+    return failed
+
+
 def main():
     monitor, log, programs, disk = sys.argv[1], *map(Path, sys.argv[2:5])
     wait_for(log, 0, 120)
@@ -206,6 +297,10 @@ def main():
                         command, input=typed, stdout=subprocess.PIPE, timeout=30, check=False, **options)
                 return subprocess.CompletedProcess(command, *reversed(on_terminal(command, **options)))
 
+            if sys.argv[5:] == ["libraries"]:
+                return 0 if with_libraries(log, type_line, disk, folder) else 1
+            if sys.argv[5:] == ["typing"]:
+                return 1 if typed_to(log, type_line, send, on_linux) else 0
             if sys.argv[5:] == ["shell"]:
                 return 0 if in_shell(log, type_line, disk) else 1
             if sys.argv[5:] == ["wine"]:
@@ -230,30 +325,6 @@ def main():
                     failed += 1
                     print(f"{line}: differs\n--- Linux\n{expected.decode(errors='replace')}\n--- Toren\n{output.decode(errors='replace')}")
 
-            # Linked dynamically, with the loader and the libraries where the loader looks for them. It
-            # makes code while it runs, and then `execve` starts it again.
-            shutil.copy(disk / "loading", folder / "loading")
-            for made in ["lib", "lib64"]:
-                start = len(text(log))
-                type_line(f"mkdir /linux/{made}")
-                wait_for(log, start, 30)
-            for file in sorted(path.name for path in disk.iterdir()):
-                place = "" if file == "loading" else "lib64/" if file.startswith("ld-") else "lib/"
-                start = len(text(log))
-                type_line(f"foreign copy 2 /{file} /linux/{place}{file}")
-                print(wait_for(log, start, 60).decode(errors="replace"))
-            native = subprocess.run(["./loading", "./loading"], cwd=folder, stdout=subprocess.PIPE, timeout=30, check=False)
-            line = "linux /linux/loading ./loading"
-            start = len(text(log))
-            type_line(line)
-            output = wait_for(log, start, 120)
-            expected = native.stdout + f"The program ended: Exited({native.returncode})\n".encode()
-            if output == line.encode() + b"\n" + expected:
-                print(f"{line}: {len(native.stdout)} bytes and status {native.returncode}, the same as on Linux")
-            else:
-                failed += 1
-                print(f"{line}: differs\n--- Linux\n{expected.decode(errors='replace')}\n--- Toren\n{output.decode(errors='replace')}")
-
             line, expected = SHELL
             start = len(text(log))
             type_line(line)
@@ -263,65 +334,6 @@ def main():
             else:
                 failed += 1
                 print(f"{line}: differs\n--- Toren\n{output.decode(errors='replace')}")
-
-            corrected = [re.sub(".<", "", line) for line in TYPED]
-            native = on_linux("linux-lines", [], "".join(line + "\n" for line in corrected).encode())
-            answers = native.stdout.decode().splitlines()
-            start = len(text(log))
-            type_line("linux linux-lines")
-            for line, before in zip(TYPED, answers, strict=True):
-                wait_for(log, start, 30, before.encode() + b"\n")
-                type_line(line)
-            output = wait_for(log, start, 30)
-            # The screen shows the typed lines between the answers.
-            shown = ["linux linux-lines"] + [part for pair in zip(answers, corrected) for part in pair]
-            expected = "\n".join([*shown, f"The program ended: Exited({native.returncode})\n"])
-            output = re.sub(rb".\x08( \x08)?", b"", output).decode(errors="replace")
-            if output == expected:
-                print(f"linux-lines: {len(TYPED)} typed lines and status {native.returncode}, the same as on Linux")
-            else:
-                failed += 1
-                print(f"linux-lines: differs\n--- Expected\n{expected}\n--- Toren\n{output}")
-
-            native = on_linux("linux-lines", [], "\n".join(ENDED).encode())
-            greeting, first, last = native.stdout.decode().splitlines()
-            start = len(text(log))
-            type_line("linux linux-lines")
-            wait_for(log, start, 30, greeting.encode() + b"\n")
-            type_line(ENDED[0])
-            wait_for(log, start, 30, first.encode() + b"\n")
-            for key in [*ENDED[1], "ctrl-d", "ctrl-d"]:
-                send(f"sendkey {key} 40")
-            output = wait_for(log, start, 30).decode(errors="replace")
-            expected = "\n".join(["linux linux-lines", greeting, ENDED[0], first, ENDED[1], last, ""])
-            if output == expected and native.returncode == 0:
-                print("linux-lines: Ctrl+D ends the input as on Linux")
-            else:
-                failed += 1
-                print(f"linux-lines, Ctrl+D: differs\n--- Expected\n{expected}\n--- Toren\n{output}")
-
-            # On a terminal: each key after the answer to the one before.
-            single = [(b"keys:" if i == 0 else b"]", typed) for i, (_, typed) in enumerate(SINGLE)]
-            answers = [(b"name? ", WORDS[0].encode() + b"\n"), (b"word? ", WORDS[1].encode() + b"\n"), *single]
-            native = on_linux("linux-terminal", [], answers=answers)
-            start = len(text(log))
-            type_line("linux linux-terminal")
-            for (prompt, _), keys in zip(answers, [*([*word, "ret"] for word in WORDS), *([k] for k, _ in SINGLE)]):
-                wait_for(log, start, 30, prompt)
-                start = text(log).index(prompt, start) + len(prompt)
-                for key in keys:
-                    send(f"sendkey {key} 40")
-            wait_for(log, start, 30)
-            shown = text(log)
-            begin = shown.rindex(b"linux linux-terminal\n") + len(b"linux linux-terminal\n")
-            output = shown[begin : shown.index(PROMPT, begin)].decode(errors="replace")
-            # Backspace only moves the cursor there; Toren's console has a sequence for that.
-            expected = native.stdout.decode().replace("\x08", "\x1b[0D")
-            if output == expected and native.returncode == 0:
-                print("linux-terminal: the same as on a Linux terminal")
-            else:
-                failed += 1
-                print(f"linux-terminal: differs\n--- Linux\n{expected}\n--- Toren\n{output}")
         finally:
             send("quit")
     return 1 if failed else 0

@@ -154,8 +154,11 @@ release-json-bios        bios max     4 json            release
 tfs-ram                  bios max     2 tfs             release
 user-shell               bios max     2 user_shell      release
 linux-programs           uefi max     2 linux_programs  release
+linux-libraries          uefi max     2 linux_programs  release
+linux-typing             uefi max     2 linux_programs  release
 linux-shell              uefi max     4 linux_shell     release
 linux-wine               uefi max,-smap 4 linux_wine    release
+linux-windows            uefi max     4 linux_windows   release
 usb-net                  uefi max     2 usb_net         release
 network-time             uefi max     2 network_time    release
 usb-log-save             bios max     2 usb_log_save    release
@@ -254,7 +257,7 @@ make_iso() {
         cmdline="lang=en keymap=us"
         cp "$LINUX_PROGRAMS"/* "$dir/boot/user/"
     fi
-    [[ "$value" = @(linux_shell|linux_wine) ]] && cmdline="lang=en keymap=us"
+    [[ "$value" = @(linux_shell|linux_wine|linux_windows) ]] && cmdline="lang=en keymap=us"
     # The ordinary boot: the network service starts with the desktop's services.
     [[ "$value" = @(usb_net|network_time|usb_log_save|driver_vm_usb|driver_vm_wifi*) ]] && cmdline="lang=en keymap=us"
     # What Linux says is in the hardware log, which this shows on the screen.
@@ -477,14 +480,14 @@ run_case_once() {
         printf 'TOREN-SDHCI-TEST' | dd of="$scratch" conv=notrunc status=none || return 1
         devices=(-device sdhci-pci -drive "if=none,id=sd-test,format=raw,file=$scratch" -device sd-card,drive=sd-test)
     fi
-    if [[ "$name" = @(linux-programs|linux-shell) ]]; then
+    if [[ "$name" = @(linux-programs|linux-libraries|linux-shell) ]]; then
         # Programs to start from files: Toren copies them from the FAT in partition 2 to the file
         # service (which keeps files in RAM, without a partition of its own).
         local tfs_disk="$OUT/$name-disk.raw" fat="$OUT/$name-fat.raw"
         rm -f "$tfs_disk" "$fat"
         truncate -s 40M "$fat" || return 1
         mformat -i "$fat" -T 81920 -h 64 -s 32 -F :: || return 1
-        if [[ "$name" = linux-programs ]]; then
+        if [[ "$name" != linux-shell ]]; then
             mcopy -i "$fat" "$LINUX_PROGRAMS/linux-hello" ::/hello || return 1
             mcopy -i "$fat" "$LINUX_DISK"/* ::/ || return 1
         else
@@ -496,11 +499,12 @@ run_case_once() {
             -drive "if=none,id=tfs-disk,format=raw,file=$tfs_disk"
             -device virtio-blk-pci,bus=virtio-port,drive=tfs-disk,disable-legacy=on,disable-modern=off)
     fi
-    if [[ "$name" = linux-wine ]]; then
+    if [[ "$name" = @(linux-wine|linux-windows) ]]; then
         # The files are already on the Toren partition: copying them there one by one takes minutes.
-        local tfs_disk="$OUT/$name-disk.raw" pool="$OUT/$name-pool.raw"
+        local tfs_disk="$OUT/$name-disk.raw" pool="$OUT/$name-pool.raw" files="$LINUX_WINE"
+        [[ "$name" = linux-windows ]] && files="$LINUX_WINDOWS"
         rm -f "$tfs_disk" "$pool"
-        TFS_LINUX_BLOCKS=32768 TFS_LINUX_FOLDER="$PWD/$LINUX_WINE" TFS_LINUX_POOL="$PWD/$pool" cargo test --locked --quiet \
+        TFS_LINUX_BLOCKS=32768 TFS_LINUX_FOLDER="$PWD/$files" TFS_LINUX_POOL="$PWD/$pool" cargo test --locked --quiet \
             --release --manifest-path user/Cargo.toml -p tfs-server write_linux_test_pool -- --ignored \
             > "$OUT/$name-pool.log" 2>&1 || return 1
         python3 -I tests/gpt_disk.py sealed "$tfs_disk" "$pool" || return 1
@@ -718,12 +722,20 @@ run_case_once() {
         timeout "$TIMEOUT" python3 -I tests/linux_programs.py "$OUT/$name.mon" "$OUT/$name.log" "$LINUX_PROGRAMS" "$LINUX_DISK" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
+    if [[ "$name" = @(linux-libraries|linux-typing) ]]; then
+        timeout "$TIMEOUT" python3 -I tests/linux_programs.py "$OUT/$name.mon" "$OUT/$name.log" "$LINUX_PROGRAMS" "$LINUX_DISK" "${name#linux-}" >"$OUT/$name.input" 2>&1 &
+        input_pid=$!
+    fi
     if [[ "$name" = linux-shell ]]; then
         timeout "$TIMEOUT" python3 -I tests/linux_programs.py "$OUT/$name.mon" "$OUT/$name.log" "$LINUX_SHELL" "$LINUX_SHELL" shell >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
     if [[ "$name" = linux-wine ]]; then
         timeout "$TIMEOUT" python3 -I tests/linux_programs.py "$OUT/$name.mon" "$OUT/$name.log" "$LINUX_WINE" "$LINUX_WINE" wine >"$OUT/$name.input" 2>&1 &
+        input_pid=$!
+    fi
+    if [[ "$name" = linux-windows ]]; then
+        timeout "$TIMEOUT" python3 -I tests/linux_windows.py "$OUT/$name.mon" "$OUT/$name.log" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
     if [[ "$name" = @(usb-net|driver-vm-usb) ]]; then
@@ -764,7 +776,7 @@ run_case_once() {
         wait "$input_pid" || input_rc=$?
     fi
     # These end when their input script has judged the run and stopped QEMU.
-    [[ "$name" = @(linux-programs|linux-shell|linux-wine|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-wifi*) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
+    [[ "$name" = @(linux-programs|linux-libraries|linux-typing|linux-shell|linux-wine|linux-windows|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-wifi*) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
     [[ -n "$events_pid" ]] && wait "$events_pid"
     kill "$wpid" 2>/dev/null
     wait "$wpid" 2>/dev/null
@@ -1297,8 +1309,8 @@ sys.exit(0 if ok else 1)
     fi
     # The right kernel, and (self-test kernel) every self-test in it: a
     # self-test lost to a wrong `cfg` or a mixed-up ISO fails the case.
-    # `linux-programs`, `linux-shell`, `linux-wine`, `usb-net`, `network-time`, `usb-log-save`, `driver-vm-usb` and `driver-vm-wifi` are ordinary boots, where the kernel prints no test lines.
-    if [[ "$verdict" = OK && "$name" != @(linux-programs|linux-shell|linux-wine|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-wifi*) ]]; then
+    # `linux-programs`, `linux-libraries`, `linux-typing`, `linux-shell`, `linux-wine`, `linux-windows`, `usb-net`, `network-time`, `usb-log-save`, `driver-vm-usb` and `driver-vm-wifi` are ordinary boots, where the kernel prints no test lines.
+    if [[ "$verdict" = OK && "$name" != @(linux-programs|linux-libraries|linux-typing|linux-shell|linux-wine|linux-windows|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-wifi*) ]]; then
         local build want_built=0 want_tests=0
         [ "$kernel" = selftest ] && { want_built=1; want_tests=$SELFTESTS; }
         build=$(grep -a -m1 '^TEST: build ' "$OUT/$name.log" | tr -d '\r')
@@ -1526,7 +1538,7 @@ if [ "$LIST" = 1 ]; then
     exit 0
 fi
 
-# Linux programs for `linux-programs`: static, at a fixed and at any address, with musl from the
+# Linux programs for `linux-programs`, `linux-libraries` and `linux-typing`: static, at a fixed and at any address, with musl from the
 # Rust target `x86_64-unknown-linux-musl`. The same sources as the host tests in linux/.
 LINUX_PROGRAMS=$OUT/linux-programs
 LINUX_DISK=$OUT/linux-disk
@@ -1540,7 +1552,7 @@ linux_programs() {
             { echo "A Linux test program failed to build (rustup target add x86_64-unknown-linux-musl)." >&2; exit 2; }
     done
 }
-if grep -q '^linux-programs ' <<< "$selected"; then
+if grep -q '^linux-\(programs\|libraries\|typing\) ' <<< "$selected"; then
     linux_programs "$LINUX_PROGRAMS" <<< "linux-hello hello static
 linux-hello-pie hello pie
 linux-edges edges static
@@ -1585,6 +1597,14 @@ if grep -q '^linux-wine ' <<< "$selected"; then
         { echo "The Windows test program failed to build (rustup target add x86_64-pc-windows-msvc)." >&2; exit 2; }
     python3 -I tests/wine_files.py "$LINUX_WINE" "$OUT/windows.exe" ||
         { echo "Wine is missing (apt install wine64)." >&2; exit 2; }
+fi
+# And for `linux-windows`: a program that opens windows, and one of Weston's.
+LINUX_WINDOWS=$OUT/linux-windows-disk
+if grep -q '^linux-windows ' <<< "$selected"; then
+    rm -rf "$LINUX_WINDOWS"
+    linux_programs "$OUT" <<< "linux-window window static"
+    python3 -I tests/window_files.py "$LINUX_WINDOWS" "$OUT/linux-window" ||
+        { echo "weston-simple-shm is missing (apt install weston)." >&2; exit 2; }
 fi
 
 echo "$selected" | awk '{print $5, $6}' | sort -u | while read -r v k; do make_iso "$v" "$k"; done
@@ -1634,7 +1654,7 @@ run_case() {
 }
 
 export -f run_case_once run_case tfs_recovery_check
-export TFS_RECOVERY LINUX_PROGRAMS LINUX_DISK LINUX_SHELL LINUX_WINE OUT TIMEOUT OVMF KERNEL KERNEL_SELFTEST SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
+export TFS_RECOVERY LINUX_PROGRAMS LINUX_DISK LINUX_SHELL LINUX_WINE LINUX_WINDOWS OUT TIMEOUT OVMF KERNEL KERNEL_SELFTEST SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
 # Keep the timer and 20-vCPU parking cases away from the parallel batch.
 # DOS-192: the parking case has aborted in QEMU's host RAM code under load.
 # Keep the vCPU count and accelerator, and propagate any repeat abort.
@@ -1677,7 +1697,7 @@ while read -r name _; do
                 grep -aE '^(xhci-driver:|net-service:|Clock:|10\.)' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
                 sed 's/^/      /' "$OUT/$name.input"
                 ;;
-            linux-programs|linux-shell|linux-wine)
+            linux-programs|linux-libraries|linux-typing|linux-shell|linux-wine|linux-windows)
                 echo "      -- What each program printed --"
                 sed 's/^/      /' "$OUT/$name.input"
                 ;;
