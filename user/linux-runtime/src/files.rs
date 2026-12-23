@@ -16,7 +16,7 @@ use crate::protocol::{
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE};
-use toren_linux::ram::LockTable;
+use toren_linux::ram::OpenFiles;
 use toren_linux::{
     Entry, Files, HostError, Kind, Lock, LockOwner, Metadata, Node, OpenFile, OpenState,
 };
@@ -48,10 +48,7 @@ pub struct Disk<S> {
     root: Node,
     /// How often each node is held here. The service only knows that it is.
     held: BTreeMap<Node, u32>,
-    /// Open files and how many hold each.
-    opens: BTreeMap<OpenFile, (OpenState, u32)>,
-    next_open: OpenFile,
-    locks: LockTable,
+    opens: OpenFiles,
 }
 
 fn host_error(code: u32) -> HostError {
@@ -135,9 +132,7 @@ impl<S: Service> Disk<S> {
             message: [0; PAYLOAD],
             root,
             held: BTreeMap::new(),
-            opens: BTreeMap::new(),
-            next_open: 1,
-            locks: LockTable::default(),
+            opens: OpenFiles::default(),
         }
     }
 
@@ -188,10 +183,6 @@ impl<S: Service> Disk<S> {
             done += piece.len();
         }
         Ok((done, end))
-    }
-
-    fn open_file(&mut self, open: OpenFile) -> &mut (OpenState, u32) {
-        self.opens.get_mut(&open).expect("an open file")
     }
 }
 
@@ -343,34 +334,23 @@ impl<S: Service> Files for Disk<S> {
     }
 
     fn open(&mut self, flags: u32) -> OpenFile {
-        let open = self.next_open;
-        self.next_open += 1;
-        let state = OpenState { position: 0, flags };
-        self.opens.insert(open, (state, 1));
-        open
+        self.opens.open(flags)
     }
 
     fn open_state(&mut self, open: OpenFile) -> OpenState {
-        self.open_file(open).0
+        *self.opens.state(open)
     }
 
     fn set_open_state(&mut self, open: OpenFile, state: OpenState) {
-        self.open_file(open).0 = state;
+        *self.opens.state(open) = state;
     }
 
     fn hold_open(&mut self, open: OpenFile) {
-        self.open_file(open).1 += 1;
+        self.opens.hold(open);
     }
 
     fn release_open(&mut self, open: OpenFile) {
-        let held = &mut self.open_file(open).1;
-        *held -= 1;
-        if *held == 0 {
-            self.opens.remove(&open);
-            self.locks.release(|_, owner| {
-                owner == LockOwner::Open(open) || owner == LockOwner::Whole(open)
-            });
-        }
+        self.opens.release(open);
     }
 
     fn read_next(
@@ -381,14 +361,14 @@ impl<S: Service> Files for Disk<S> {
     ) -> Result<usize, HostError> {
         let position = self.open_state(open).position;
         let n = self.read_file(file, position, buf)?;
-        self.open_file(open).0.position += n as u64;
+        self.opens.state(open).position += n as u64;
         Ok(n)
     }
 
     fn write_next(&mut self, open: OpenFile, file: Node, data: &[u8]) -> Result<usize, HostError> {
         let position = self.open_state(open).position;
         let n = self.write_file(file, position, data)?;
-        self.open_file(open).0.position += n as u64;
+        self.opens.state(open).position += n as u64;
         Ok(n)
     }
 
@@ -397,7 +377,7 @@ impl<S: Service> Files for Disk<S> {
     }
 
     fn lock(&mut self, file: Node, lock: Lock) -> Result<bool, HostError> {
-        Ok(self.locks.lock(SELF, file, lock))
+        Ok(self.opens.locks.lock(SELF, file, lock))
     }
 
     fn unlock(
@@ -407,12 +387,12 @@ impl<S: Service> Files for Disk<S> {
         start: u64,
         end: u64,
     ) -> Result<(), HostError> {
-        self.locks.unlock(SELF, file, owner, start, end);
+        self.opens.locks.unlock(SELF, file, owner, start, end);
         Ok(())
     }
 
     fn find_lock(&mut self, file: Node, lock: Lock) -> Option<(Lock, u32)> {
-        self.locks.find(SELF, file, lock)
+        self.opens.locks.find(SELF, file, lock)
     }
 
     fn sync(&mut self) -> Result<(), HostError> {

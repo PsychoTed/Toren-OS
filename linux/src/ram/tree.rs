@@ -2,7 +2,7 @@
 
 //! Files in memory. It panics when the library breaks the contract of [`Files`].
 
-use super::LockTable;
+use super::OpenFiles;
 use crate::{Entry, Files, HostError, Kind, Lock, LockOwner, Metadata, Node, OpenFile, OpenState};
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -26,10 +26,7 @@ struct Item {
 pub struct Tree {
     items: BTreeMap<Node, Item>,
     next: Node,
-    /// Open files and how many hold each.
-    opens: BTreeMap<OpenFile, (OpenState, u32)>,
-    next_open: OpenFile,
-    pub locks: LockTable,
+    pub opens: OpenFiles,
     clock: fn() -> u64,
 }
 
@@ -46,9 +43,7 @@ impl Tree {
         let mut tree = Tree {
             items: BTreeMap::new(),
             next: ROOT,
-            opens: BTreeMap::new(),
-            next_open: 1,
-            locks: LockTable::default(),
+            opens: OpenFiles::default(),
             clock,
         };
         tree.add(Kind::Folder, 0o755, Vec::new());
@@ -144,14 +139,6 @@ impl Tree {
                 self.contents(node, &path, out);
             }
         }
-    }
-
-    pub fn opens_are_empty(&self) -> bool {
-        self.opens.is_empty()
-    }
-
-    fn open_file(&mut self, open: OpenFile) -> &mut (OpenState, u32) {
-        self.opens.get_mut(&open).expect("an open file")
     }
 
     pub fn exists(&self, node: Node) -> bool {
@@ -323,34 +310,23 @@ impl Files for Tree {
     }
 
     fn open(&mut self, flags: u32) -> OpenFile {
-        let open = self.next_open;
-        self.next_open += 1;
-        self.opens
-            .insert(open, (OpenState { position: 0, flags }, 1));
-        open
+        self.opens.open(flags)
     }
 
     fn open_state(&mut self, open: OpenFile) -> OpenState {
-        self.open_file(open).0
+        *self.opens.state(open)
     }
 
     fn set_open_state(&mut self, open: OpenFile, state: OpenState) {
-        self.open_file(open).0 = state;
+        *self.opens.state(open) = state;
     }
 
     fn hold_open(&mut self, open: OpenFile) {
-        self.open_file(open).1 += 1;
+        self.opens.hold(open);
     }
 
     fn release_open(&mut self, open: OpenFile) {
-        let held = &mut self.open_file(open).1;
-        *held -= 1;
-        if *held == 0 {
-            self.opens.remove(&open);
-            self.locks.release(|_, owner| {
-                owner == LockOwner::Open(open) || owner == LockOwner::Whole(open)
-            });
-        }
+        self.opens.release(open);
     }
 
     fn read_next(
@@ -361,14 +337,14 @@ impl Files for Tree {
     ) -> Result<usize, HostError> {
         let position = self.open_state(open).position;
         let n = self.read_file(file, position, buf)?;
-        self.open_file(open).0.position += n as u64;
+        self.opens.state(open).position += n as u64;
         Ok(n)
     }
 
     fn write_next(&mut self, open: OpenFile, file: Node, data: &[u8]) -> Result<usize, HostError> {
         let position = self.open_state(open).position;
         let n = self.write_file(file, position, data)?;
-        self.open_file(open).0.position += n as u64;
+        self.opens.state(open).position += n as u64;
         Ok(n)
     }
 
@@ -380,7 +356,7 @@ impl Files for Tree {
 
     // For a host with one program.
     fn lock(&mut self, file: Node, lock: Lock) -> Result<bool, HostError> {
-        Ok(self.locks.lock(1, file, lock))
+        Ok(self.opens.locks.lock(1, file, lock))
     }
 
     fn unlock(
@@ -390,12 +366,12 @@ impl Files for Tree {
         start: u64,
         end: u64,
     ) -> Result<(), HostError> {
-        self.locks.unlock(1, file, owner, start, end);
+        self.opens.locks.unlock(1, file, owner, start, end);
         Ok(())
     }
 
     fn find_lock(&mut self, file: Node, lock: Lock) -> Option<(Lock, u32)> {
-        self.locks.find(1, file, lock)
+        self.opens.locks.find(1, file, lock)
     }
 
     fn sync(&mut self) -> Result<(), HostError> {
