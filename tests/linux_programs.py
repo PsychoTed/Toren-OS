@@ -43,6 +43,7 @@ RUNS = [
     ("linux-signals", ["overflow"], 30, SIGNAL),
     ("linux-signals", ["no-stack"], 30, SIGNAL),
     ("linux-memory", [], 60, ""),
+    ("linux-shared", ["toren"], 60, ""),
     ("linux-threads", ["first-ends"], 30, ""),
     ("linux-threads", ["exit"], 30, ""),
     ("linux-threads", ["main-returns"], 30, ""),

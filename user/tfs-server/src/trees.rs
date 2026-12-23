@@ -14,6 +14,7 @@
 //! dropped what waited, the clients were told that changes were done which are gone, and new objects may
 //! get the numbers of lost ones. Every tree then ends: all its requests fail with `ERR_LOST`.
 
+use super::mapped::Mapped;
 use super::{Code, Service, code};
 use crate::access::{self, UNLINKED_ROOT};
 use crate::protocol::{
@@ -39,7 +40,7 @@ const MAX_RECENT: usize = 4096;
 /// The longest that a change waits.
 pub const SAVE_AFTER_NS: u64 = 1_000_000_000;
 /// The most that waits, which is memory of this server.
-const SAVE_AFTER_BYTES: u64 = 1 << 20;
+pub(super) const SAVE_AFTER_BYTES: u64 = 1 << 20;
 /// What a request counts for besides its data: the parts of the tree that it changes.
 const REQUEST_BYTES: u64 = 4096;
 
@@ -61,6 +62,33 @@ pub struct Trees {
     unlinked: BTreeSet<u64>,
     /// When the oldest change was made that is not saved, and how many bytes wait.
     waiting: Option<(u64, u64)>,
+    pub(super) mapped: Mapped,
+}
+
+impl Trees {
+    /// Whether the client of tree `id` holds `node`.
+    pub(super) fn holds(&self, id: usize, node: u64) -> Result<(), Code> {
+        let tree = self.list.get(&id).ok_or(ERR_INTERNAL)?;
+        if tree.lost {
+            return Err(ERR_LOST);
+        }
+        if tree.held.contains(&node) {
+            Ok(())
+        } else {
+            Err(ERR_NOT_FOUND)
+        }
+    }
+
+    pub(super) fn is_unlinked(&self, file: u64) -> bool {
+        self.unlinked.contains(&file)
+    }
+
+    /// `bytes` more wait to be saved, since `now_ns`. Returns how many that is.
+    pub(super) fn wait(&mut self, now_ns: u64, bytes: u64) -> u64 {
+        let (_, waiting) = self.waiting.get_or_insert((now_ns, 0));
+        *waiting = waiting.saturating_add(bytes).saturating_add(REQUEST_BYTES);
+        *waiting
+    }
 }
 
 impl Tree {
@@ -180,6 +208,8 @@ impl<D: BlockDevice> Service<D> {
         self.forget_read();
         if let Some(tree) = self.trees.list.remove(&id) {
             for node in tree.held {
+                // Nobody is left to tell.
+                let _ = self.let_go(node);
                 // If it cannot be removed now, the next mount does it.
                 if matches!(self.drop_unlinked(node), Ok(true)) {
                     self.trees.waiting.get_or_insert((0, 0));
@@ -194,8 +224,13 @@ impl<D: BlockDevice> Service<D> {
         self.trees.waiting.is_some()
     }
 
-    /// Save what waits.
+    /// Save what waits, and what programs changed in files that they map.
     pub fn save(&mut self) -> Result<(), Code> {
+        let collected = self.collect();
+        self.commit_waiting().and(collected)
+    }
+
+    pub(super) fn commit_waiting(&mut self) -> Result<(), Code> {
         if self.trees.waiting.take().is_none() {
             return Ok(());
         }
@@ -217,6 +252,7 @@ impl<D: BlockDevice> Service<D> {
     pub(super) fn lose(&mut self) {
         self.drop_changes();
         self.trees.waiting = None;
+        self.trees.mapped.clear();
         for tree in self.trees.list.values_mut() {
             *tree = Tree {
                 lost: true,
@@ -285,7 +321,7 @@ impl<D: BlockDevice> Service<D> {
         Ok(true)
     }
 
-    fn is_held(&self, obj: u64) -> bool {
+    pub(super) fn is_held(&self, obj: u64) -> bool {
         self.trees.list.values().any(|t| t.held.contains(&obj))
     }
 
@@ -484,11 +520,12 @@ impl<D: BlockDevice> Service<D> {
                 if tree.gone.remove(&node).is_none() && !self.trees.unlinked.contains(&node) {
                     tree.learn(node);
                 }
+                let let_go = self.let_go(node);
                 match self.drop_unlinked(node) {
                     Ok(false) => {}
                     result => self.changed(result.map(drop), 0, now_ns)?,
                 }
-                Ok(0)
+                let_go.map(|()| 0)
             }
             _ => self.tree_change(id, op, node, fields, out, now_ns),
         }
@@ -524,6 +561,8 @@ impl<D: BlockDevice> Service<D> {
         let (fs, vol) = (self.fs.as_mut().ok_or(ERR_INTERNAL)?, self.vol);
         let tree = self.trees.list.get(&id).ok_or(ERR_INTERNAL)?;
         let mut bytes = 0;
+        // What a write or a new size changed.
+        let mut range = None;
         // The new object, or the end of what was written.
         let mut answer = 0;
         let result = match op {
@@ -535,11 +574,14 @@ impl<D: BlockDevice> Service<D> {
                 }
                 bytes = fields.0.len() as u64;
                 answer = offset.checked_add(bytes).ok_or(ERR_MALFORMED)?;
+                range = Some((size.min(offset), answer));
                 fs.write(vol, node, offset, fields.0)
             }
             TREE_SIZE => {
                 let size = fields.u64()?;
                 fields.end()?;
+                let before = fs.stat(vol, node).map_err(code)?.size;
+                range = Some((size.min(before), u64::MAX));
                 fs.truncate(vol, node, size)
             }
             TREE_CREATE => {
@@ -608,6 +650,9 @@ impl<D: BlockDevice> Service<D> {
             _ => return Err(ERR_MALFORMED),
         };
         self.changed(result, bytes, now_ns)?;
+        if let Some((from, to)) = range {
+            self.reload(node, from, to);
+        }
         match op {
             TREE_WRITE => put(out, 0, &answer.to_le_bytes()),
             TREE_CREATE | TREE_CREATE_LINK => self.found(id, answer, out),
@@ -622,20 +667,21 @@ impl<D: BlockDevice> Service<D> {
         bytes: u64,
         now_ns: u64,
     ) -> Result<(), Code> {
-        if let Err(e) = result {
-            let (fs, _) = self.fs()?;
-            if fs.is_aborted() {
-                self.lose();
-            }
-            return Err(code(e));
-        }
-        let (since, waiting) = self.trees.waiting.unwrap_or((now_ns, 0));
-        let waiting = waiting.saturating_add(bytes).saturating_add(REQUEST_BYTES);
-        self.trees.waiting = Some((since, waiting));
+        result.map_err(|e| self.failed(e))?;
+        let waiting = self.trees.wait(now_ns, bytes);
+        let since = self.trees.waiting.map_or(now_ns, |(since, _)| since);
         // The clock may have been set back.
         if waiting >= SAVE_AFTER_BYTES || now_ns.abs_diff(since) >= SAVE_AFTER_NS {
             self.save()?;
         }
         Ok(())
+    }
+
+    /// A change of a client here failed, which may have dropped all that waited.
+    pub(super) fn failed(&mut self, e: FsError) -> Code {
+        if self.fs.as_ref().is_none_or(|fs| fs.is_aborted()) {
+            self.lose();
+        }
+        code(e)
     }
 }

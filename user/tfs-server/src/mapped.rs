@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Pages of files that programs map and share (`TREE_MAP`, ADR-0052).
+//!
+//! While some client has a part of a file mapped, the part's memory is what the file holds. Reads take
+//! their bytes from there ([`Service::read_file`]), and what changes the file in any other way is copied
+//! there ([`Service::reload`]). What the programs store themselves nobody tells the server. So before
+//! changes are saved, the pages are compared with the file, and those that differ are written to it.
+//!
+//! The memory is the server's, so a client that ends takes nothing from the others. It lives until no
+//! client holds the file ([`Service::let_go`]).
+
+use super::trees::SAVE_AFTER_BYTES;
+use super::{Code, Service, code};
+use crate::protocol::{
+    ERR_GRANTS_FULL, ERR_INTERNAL, ERR_IS_A_DIRECTORY, ERR_LOST, ERR_MALFORMED, MAPPED_BYTES,
+};
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+use libtoren::{Error, OwnedHandle};
+use tfs::dev::BlockDevice;
+use tfs::fs::ObjKind;
+
+const PART: u64 = MAPPED_BYTES as u64;
+const PAGE: usize = 4096;
+
+/// The memory of one part, all zeros at first. Dropped, no client can reach it any more.
+pub trait Pages {
+    /// `at` and what follows must be inside the part, here and in `write`.
+    fn read(&self, at: usize, out: &mut [u8]);
+    fn write(&self, at: usize, data: &[u8]);
+    /// The capability for a client.
+    fn share(&self, writable: bool) -> Result<OwnedHandle, Error>;
+}
+
+struct Part {
+    pages: Box<dyn Pages>,
+    /// Some client can change it.
+    writable: bool,
+}
+
+#[derive(Default)]
+pub struct Mapped {
+    /// By file, and where in it the part starts.
+    parts: BTreeMap<(u64, u64), Part>,
+}
+
+impl Mapped {
+    /// The part of `file` that `at` is in, and where in the part that is.
+    pub(super) fn find(&self, file: u64, at: u64) -> Option<(&dyn Pages, usize)> {
+        let within = at % PART;
+        let part = self.parts.get(&(file, at - within))?;
+        Some((&*part.pages, within as usize))
+    }
+
+    fn of(&self, file: u64) -> impl Iterator<Item = (u64, &Part)> {
+        self.parts
+            .range((file, 0)..=(file, u64::MAX))
+            .map(|((_, start), part)| (*start, part))
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.parts.clear();
+    }
+}
+
+impl<D: BlockDevice> Service<D> {
+    /// `TREE_MAP` from the client of tree `id`: the memory that it gets a capability for, and whether it
+    /// may write there. `make` makes a part's memory, or gives `None` when there is no more.
+    #[allow(dead_code)] // the installer, which shares this file, serves nobody
+    pub fn map_part(
+        &mut self,
+        id: usize,
+        payload: &[u8],
+        make: impl FnOnce() -> Option<Box<dyn Pages>>,
+    ) -> Result<(&dyn Pages, bool), Code> {
+        let (node, rest) = payload.split_first_chunk().ok_or(ERR_MALFORMED)?;
+        let (start, rest) = rest.split_first_chunk().ok_or(ERR_MALFORMED)?;
+        let writable = match *rest {
+            [0] => false,
+            [1] => true,
+            _ => return Err(ERR_MALFORMED),
+        };
+        let key @ (node, start) = (u64::from_le_bytes(*node), u64::from_le_bytes(*start));
+        if !start.is_multiple_of(PART) || start > i64::MAX as u64 {
+            return Err(ERR_MALFORMED);
+        }
+        self.trees.holds(id, node)?;
+        if !self.trees.mapped.parts.contains_key(&key) {
+            let (fs, vol) = self.fs()?;
+            if fs.stat(vol, node).map_err(code)?.kind != ObjKind::File {
+                return Err(ERR_IS_A_DIRECTORY);
+            }
+            let mut data = buffer(MAPPED_BYTES)?;
+            fs.read_into(vol, node, start, &mut data).map_err(code)?;
+            let pages = make().ok_or(ERR_GRANTS_FULL)?;
+            pages.write(0, &data);
+            let part = Part {
+                pages,
+                writable: false,
+            };
+            self.trees.mapped.parts.insert(key, part);
+        }
+        let part = self.trees.mapped.parts.get_mut(&key).ok_or(ERR_INTERNAL)?;
+        part.writable |= writable;
+        Ok((&*part.pages, writable))
+    }
+
+    /// The bytes `from..to` of `file` were changed, other than by a program in its memory.
+    pub(super) fn reload(&mut self, file: u64, from: u64, to: u64) {
+        let (Some(fs), vol) = (&mut self.fs, self.vol) else {
+            return;
+        };
+        let mut unreadable = Vec::new();
+        for (start, part) in self.trees.mapped.of(file) {
+            let from = from.clamp(start, start + PART);
+            let to = to.clamp(start, start + PART);
+            if from >= to {
+                continue;
+            }
+            // Zeros after the end of the file.
+            let read = buffer((to - from) as usize).and_then(|mut data| {
+                fs.read_into(vol, file, from, &mut data).map_err(code)?;
+                Ok(data)
+            });
+            match read {
+                Ok(data) => part.pages.write((from - start) as usize, &data),
+                Err(_) => unreadable.push((file, start)),
+            }
+        }
+        // Better none than one that is not the file's.
+        for key in unreadable {
+            self.trees.mapped.parts.remove(&key);
+        }
+    }
+
+    /// Write to the files what programs changed in their memory.
+    pub(super) fn collect(&mut self) -> Result<(), Code> {
+        let parts = &self.trees.mapped.parts;
+        let changing = parts.iter().filter(|(_, part)| part.writable);
+        let changing: Vec<_> = changing.map(|(key, _)| *key).collect();
+        let mut result = Ok(());
+        for (file, start) in changing {
+            result = result.and(self.collect_part(file, start));
+        }
+        result
+    }
+
+    fn collect_part(&mut self, file: u64, start: u64) -> Result<(), Code> {
+        let Some((pages, 0)) = self.trees.mapped.find(file, start) else {
+            // An earlier one failed, and everything is lost.
+            return Err(ERR_LOST);
+        };
+        let (fs, vol) = (self.fs.as_mut().ok_or(ERR_INTERNAL)?, self.vol);
+        let size = fs.stat(vol, file).map_err(code)?.size;
+        let len = size.saturating_sub(start).min(PART) as usize;
+        if len == 0 {
+            return Ok(());
+        }
+        let (mut now, mut before) = (buffer(len)?, buffer(len)?);
+        pages.read(0, &mut now);
+        fs.read_into(vol, file, start, &mut before).map_err(code)?;
+        let mut bytes = 0;
+        let mut written = Ok(());
+        let both = now.chunks(PAGE).zip(before.chunks(PAGE));
+        for (i, (now, _)) in both.enumerate().filter(|(_, (now, before))| now != before) {
+            bytes += now.len() as u64;
+            written = fs.write(vol, file, start + (i * PAGE) as u64, now);
+            if written.is_err() {
+                break;
+            }
+        }
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.forget_read();
+        if let Err(e) = written {
+            return Err(self.failed(e));
+        }
+        if self.trees.wait(0, bytes) >= SAVE_AFTER_BYTES {
+            self.commit_waiting()?;
+        }
+        Ok(())
+    }
+
+    /// Some client does not hold `file` any more. If nobody does, its memory goes.
+    pub(super) fn let_go(&mut self, file: u64) -> Result<(), Code> {
+        if self.is_held(file) {
+            return Ok(());
+        }
+        let parts = self.trees.mapped.of(file);
+        let parts: Vec<_> = parts.map(|(start, part)| (start, part.writable)).collect();
+        // What nobody can open again needs no writing.
+        let keep = !self.trees.is_unlinked(file);
+        let mut result = Ok(());
+        for (start, writable) in parts {
+            if keep && writable {
+                result = result.and(self.collect_part(file, start));
+            }
+            self.trees.mapped.parts.remove(&(file, start));
+        }
+        result
+    }
+}
+
+/// Zeros. `ERR_GRANTS_FULL` without memory.
+fn buffer(len: usize) -> Result<Vec<u8>, Code> {
+    let mut data = Vec::new();
+    data.try_reserve_exact(len).map_err(|_| ERR_GRANTS_FULL)?;
+    data.resize(len, 0);
+    Ok(data)
+}

@@ -628,6 +628,26 @@ pub unsafe fn mem_map_object(
     )
 }
 
+/// Map `pages` pages of a shared memory object, from its page `first`.
+///
+/// # Safety
+/// As for [`mem_map_object`].
+pub unsafe fn mem_map_object_part(
+    handle: crate::Handle,
+    address: u64,
+    writable: bool,
+    first: u32,
+    pages: u32,
+) -> Result<(), Error> {
+    let part = u64::from(first) | u64::from(pages) << 32;
+    let handle = handle.raw().into();
+    let mapped = invoke(22, [handle, address, u64::from(writable), 0, 0, part])?;
+    if mapped != u64::from(pages) {
+        return Err(Error::InvalidArgument);
+    }
+    Ok(())
+}
+
 /// Read the fixed-size screen descriptor defined by ABI 0.9.
 pub fn display_info(handle: crate::Handle) -> Result<[u8; 24], Error> {
     let mut bytes = [0; 24];

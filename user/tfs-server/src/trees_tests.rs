@@ -8,6 +8,7 @@ use crate::protocol::{
     ERR_GRANTS_FULL, ERR_LOST, KIND_FILE, SHARED_BYTES, TREE_CREATE, TREE_HOLD, TREE_LOOKUP,
     TREE_READ, TREE_STAT, TREE_SYNC, TREE_WRITE,
 };
+use crate::service::mapped::Pages;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
@@ -725,4 +726,187 @@ fn large_reads_use_shared_memory_when_it_works() {
     assert_eq!(files.read_file(file, 7, &mut buf[..20_000]), Ok(20_000));
     assert!(buf[..20_000] == data[7..20_007]);
     assert_eq!(*reads.borrow(), [(7, 20_000)]);
+}
+
+/// A part's memory, which the test reaches as a program does.
+#[derive(Clone)]
+struct Memory(Rc<RefCell<Vec<u8>>>);
+
+impl Pages for Memory {
+    fn read(&self, at: usize, out: &mut [u8]) {
+        out.copy_from_slice(&self.0.borrow()[at..at + out.len()]);
+    }
+
+    fn write(&self, at: usize, data: &[u8]) {
+        self.0.borrow_mut()[at..at + data.len()].copy_from_slice(data);
+    }
+
+    fn share(&self, _: bool) -> Result<libtoren::OwnedHandle, libtoren::Error> {
+        Err(libtoren::Error::NotSupported)
+    }
+}
+
+/// `TREE_MAP`. `Ok(None)`: the part had memory already.
+fn map(
+    shared: &Shared,
+    id: usize,
+    node: Node,
+    start: u64,
+    writable: bool,
+) -> Result<Option<Memory>, Code> {
+    let request = [
+        &node.to_le_bytes()[..],
+        &start.to_le_bytes(),
+        &[u8::from(writable)],
+    ];
+    let mut made = None;
+    let service = &mut shared.borrow_mut().0;
+    service.map_part(id, &request.concat(), || {
+        let memory = Memory(Rc::new(RefCell::new(vec![0; MAPPED_BYTES])));
+        made = Some(memory.clone());
+        Some(Box::new(memory))
+    })?;
+    Ok(made)
+}
+
+/// `WRITE`, as other programs do.
+fn write_path(shared: &Shared, offset: u64, path: &[u8], data: &[u8]) {
+    let len = path.len() as u16;
+    let payload = [&offset.to_le_bytes()[..], &len.to_le_bytes(), path, data].concat();
+    let service = &mut shared.borrow_mut().0;
+    let done = service.handle(Access::General, WRITE, &payload, &mut [0; 8], 6);
+    assert_eq!(done, (WRITE, 0));
+}
+
+/// Whether the server still has it.
+fn lives(memory: &Memory) -> bool {
+    Rc::strong_count(&memory.0) > 1
+}
+
+fn all(files: &mut Disk<Client>, file: Node) -> Vec<u8> {
+    let mut data = vec![0; files.metadata(file).unwrap().size as usize + 1];
+    let len = files.read_file(file, 0, &mut data).unwrap();
+    data.truncate(len);
+    data
+}
+
+#[test]
+fn a_mapped_file_and_its_memory_are_the_same() {
+    const PART: u64 = MAPPED_BYTES as u64;
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let mut other = open(&shared, 1);
+    let root = files.root();
+    let file = files.create(root, b"f", Kind::File, 0o644).unwrap();
+    let mut wanted: Vec<u8> = (0..MAPPED_BYTES + 5000).map(|i| i as u8 | 1).collect();
+    files.write_file(file, 0, &wanted).unwrap();
+    files.sync().unwrap();
+    // Only who holds the file can map it, and only its parts.
+    assert_eq!(map(&shared, 0, file, 0, true).err(), Some(ERR_NOT_FOUND));
+    files.hold(file);
+    assert_eq!(map(&shared, 1, file, 0, true).err(), Some(ERR_NOT_FOUND));
+    assert_eq!(map(&shared, 0, file, 4096, true).err(), Some(ERR_MALFORMED));
+    let folder = files.create(root, b"d", Kind::Folder, 0o755).unwrap();
+    files.hold(folder);
+    assert_eq!(
+        map(&shared, 0, folder, 0, false).err(),
+        Some(ERR_IS_A_DIRECTORY)
+    );
+    let first = map(&shared, 0, file, 0, true).unwrap().unwrap();
+    let second = map(&shared, 0, file, PART, true).unwrap().unwrap();
+    assert_eq!(first.0.borrow()[..], wanted[..MAPPED_BYTES]);
+    assert_eq!(second.0.borrow()[..5000], wanted[MAPPED_BYTES..]);
+    assert!(second.0.borrow()[5000..].iter().all(|b| *b == 0));
+    // Everybody shares the same.
+    assert_eq!(other.lookup(root, b"f"), Ok(file));
+    other.hold(file);
+    assert!(map(&shared, 1, file, 0, false).unwrap().is_none());
+
+    // What a program stores is read by all, also through the paths, and nothing after the end.
+    first.write(4090, b"across a page");
+    wanted[4090..4103].copy_from_slice(b"across a page");
+    second.write(4998, b"over");
+    wanted[MAPPED_BYTES + 4998..].copy_from_slice(b"ov");
+    assert!(all(&mut other, file) == wanted);
+    let text = read(&mut shared.borrow_mut().0, b"/linux/f").unwrap();
+    assert!(text[..] == wanted[..text.len()]);
+
+    // What is written is in the memory, and leaves alone what a program stored beside it.
+    other.write_file(file, 4100, b"new").unwrap();
+    wanted[4100..4103].copy_from_slice(b"new");
+    assert!(first.0.borrow()[..] == wanted[..MAPPED_BYTES]);
+    // A larger file begins with zeros where nothing was written.
+    other.write_file(file, PART + 5010, b"end").unwrap();
+    wanted.resize(MAPPED_BYTES + 5010, 0);
+    wanted.extend(b"end");
+    assert!(second.0.borrow()[..5013] == wanted[MAPPED_BYTES..]);
+
+    // It is on the disk after `TREE_SYNC`, and not before.
+    first.write(0, b"stored");
+    wanted[..6].copy_from_slice(b"stored");
+    let mut out = [0; 6];
+    let mut on_disk = |offset| {
+        let mut service = after_crash(&shared);
+        let (fs, vol) = service.fs().unwrap();
+        fs.read_into(vol, file, offset, &mut out).unwrap();
+        out
+    };
+    assert_ne!(on_disk(0), *b"stored");
+    files.sync().unwrap();
+    assert_eq!(on_disk(0), *b"stored");
+    assert!(all(&mut files, file) == wanted);
+
+    // A shorter file, and longer again.
+    first.write(200, b"cut");
+    files.set_size(file, 100).unwrap();
+    files.set_size(file, 300).unwrap();
+    wanted.truncate(100);
+    wanted.resize(300, 0);
+    assert!(all(&mut files, file) == wanted);
+    assert!(first.0.borrow()[100..].iter().all(|b| *b == 0));
+    assert!(second.0.borrow().iter().all(|b| *b == 0));
+
+    // The memory goes with the last who holds the file, and what is in it is kept.
+    first.write(10, b"last");
+    wanted[10..14].copy_from_slice(b"last");
+    files.release(file);
+    assert!(lives(&first));
+    other.release(file);
+    assert!(!lives(&first) && !lives(&second));
+    assert!(all(&mut files, file) == wanted);
+}
+
+#[test]
+fn others_change_a_mapped_file() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    let file = files.create(root, b"f", Kind::File, 0o644).unwrap();
+    files.write_file(file, 0, b"some text").unwrap();
+    files.hold(file);
+    let memory = map(&shared, 0, file, 0, true).unwrap().unwrap();
+    // A program has just stored something when another file changes.
+    memory.write(0, b"S");
+    write_path(&shared, 0, b"/other", b"x");
+    let text = read(&mut shared.borrow_mut().0, b"/linux/f");
+    assert_eq!(text.unwrap(), b"Some text");
+    assert_eq!(
+        read(&mut after_crash(&shared), b"/linux/f").unwrap(),
+        b"Some text"
+    );
+    // And this one.
+    write_path(&shared, 0, b"/linux/f", b"new");
+    assert_eq!(memory.0.borrow()[..10], *b"new\0\0\0\0\0\0\0");
+    write_path(&shared, 3, b"/linux/f", b"er");
+    assert_eq!(memory.0.borrow()[..10], *b"newer\0\0\0\0\0");
+    // Without a name it is not written, and goes with the client.
+    write_path(&shared, 0, b"/linux/g", b"x");
+    let mut out = [0; 8];
+    let removed = (shared.borrow_mut().0).handle(Access::General, REMOVE, b"/linux/f", &mut out, 6);
+    assert_eq!(removed, (REMOVE, 0));
+    memory.write(0, b"N");
+    assert_eq!(all(&mut files, file), b"Newer");
+    shared.borrow_mut().0.close_tree(0);
+    assert!(!lives(&memory));
+    assert_eq!(unlinked(&mut shared.borrow_mut().0), 0);
 }

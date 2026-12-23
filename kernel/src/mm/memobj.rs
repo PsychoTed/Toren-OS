@@ -65,15 +65,49 @@ pub fn zero_page() -> u64 {
     ZERO_PAGE.load(Ordering::Acquire)
 }
 
+/// Which pages of an object a mapping shows: not empty, and inside the object (`MemObject::part`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Part {
+    pub first: u64,
+    pub pages: u64,
+}
+
+/// The pages that a mapping still has, counted from its start. A process can unmap some of them and
+/// map the same pages of the object there again, so what is mapped at an address does not say which
+/// mapping it belongs to.
+pub struct PageSet {
+    bits: Vec<u64>,
+    count: u64,
+}
+
+impl PageSet {
+    /// All of `pages`. `None` without kernel memory.
+    fn all(pages: u64) -> Option<PageSet> {
+        let mut bits = Vec::new();
+        bits.try_reserve_exact(pages.div_ceil(64) as usize).ok()?;
+        bits.extend((0..pages).step_by(64).map(|at| u64::MAX >> (64 - (pages - at).min(64))));
+        Some(PageSet { bits, count: pages })
+    }
+
+    pub fn has(&self, page: u64) -> bool {
+        self.bits.get((page / 64) as usize).is_some_and(|word| word >> (page % 64) & 1 != 0)
+    }
+
+    /// `has` said that it is there.
+    fn remove(&mut self, page: u64) {
+        self.bits[(page / 64) as usize] &= !(1 << (page % 64));
+        self.count -= 1;
+    }
+}
+
 /// Where a mapping stands (DOS-056).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     /// Recorded, not mapped yet (`map_through` before `map_object`
     /// commits). Nothing to cut: a revocation now makes the mapping fail.
     Pending,
-    /// Mapped; this many of its pages are still mapped (partial
-    /// `mem_unmap` counts down, `unmapped`).
-    Mapped(u64),
+    /// Mapped: the pages in `Record::left` still are (`unmapped`).
+    Mapped,
     /// Every page unmapped by the process: nothing to cut, the record and
     /// its node go (`reap`).
     Unmapped,
@@ -83,9 +117,11 @@ enum State {
 struct Record {
     node: MappingNode,
     space: Weak<AddressSpace>,
+    part: Part,
     virt: u64,
     writable: bool,
     state: State,
+    left: PageSet,
     pid: u64,
     /// The notification and the bits to raise in it. Counted as a sender
     /// while the record exists, so a waiter is not told that no signal
@@ -277,6 +313,16 @@ impl MemObject {
         self.cache
     }
 
+    /// Every page.
+    pub fn whole(&self) -> Part {
+        Part { first: 0, pages: self.pages() }
+    }
+
+    /// `pages` pages from `first`, if the object has them.
+    pub fn part(&self, first: u64, pages: u64) -> Option<Part> {
+        (pages > 0 && first.checked_add(pages)? <= self.pages()).then_some(Part { first, pages })
+    }
+
     /// The physical page `i` of the object.
     pub fn frame(&self, i: u64) -> u64 {
         self.frames[i as usize]
@@ -287,13 +333,14 @@ impl MemObject {
         self.sorted.binary_search(&phys).is_ok()
     }
 
-    /// Map `obj` into `space` from `virt` under the capability node `node`
+    /// Map `part` of `obj` into `space` from `virt` under the capability node `node`
     /// (made by `Table::derive_mapping` for this object), on behalf of
     /// process `pid`. When the node is revoked the mapping is cut and
     /// `notify`'s bits are raised. On failure the node is freed.
     #[allow(clippy::too_many_arguments)]
     pub fn map_through(
         obj: &TryArc<MemObject>,
+        part: Part,
         node: MappingNode,
         space: &Arc<AddressSpace>,
         virt: u64,
@@ -303,24 +350,26 @@ impl MemObject {
         limit: u64,
     ) -> Result<u64, MapThroughError> {
         {
+            let left = PageSet::all(part.pages);
             let mut records = obj.records.lock();
-            if records.len() == MAX_MAPPINGS || records.try_reserve(1).is_err() {
+            let room = records.len() < MAX_MAPPINGS && records.try_reserve(1).is_ok();
+            let Some(left) = left.filter(|_| room) else {
                 drop(records);
                 crate::cap::close_mapping_node(node);
                 return Err(MapThroughError::NoMemory);
-            }
+            };
             if let Some((n, _)) = &notify {
                 n.holder_added(crate::cap::rights::SEND);
             }
             // Recorded before mapping: a revocation from now on finds the
             // record and cuts whatever the mapping got (it waits for the
             // space's lock if the mapping is under way).
-            records.push(Record { node, space: Arc::downgrade(space), virt, writable, state: State::Pending, pid, notify });
+            records.push(Record { node, space: Arc::downgrade(space), part, virt, writable, state: State::Pending, left, pid, notify });
         }
         // The node is checked under the space's lock after mapping, and the
         // record becomes `Mapped` under it: if the node was revoked before
         // that (or its record taken by `node_gone`), nothing stays mapped.
-        let r = space.map_object(obj, virt, writable, limit, &|| crate::cap::mapping_node_alive(node) && obj.activate(node));
+        let r = space.map_object(obj, part, virt, writable, limit, &|| crate::cap::mapping_node_alive(node) && obj.activate(node));
         match r {
             Ok(n) => Ok(n),
             Err(e) => {
@@ -341,7 +390,7 @@ impl MemObject {
         let mut records = self.records.lock();
         match records.iter_mut().find(|r| r.node == node && r.state == State::Pending) {
             Some(r) => {
-                r.state = State::Mapped(self.pages());
+                r.state = State::Mapped;
                 true
             }
             None => false,
@@ -350,25 +399,27 @@ impl MemObject {
 
     /// `space` unmapped its page `phys` of this object at `virt` (under the
     /// space's locks, from `unmap_range`): count it off the one mapping it
-    /// belonged to. Two mappings in a space never hold the same page at
-    /// the same address (that would be the same address for the whole
-    /// object, and mapped pages never overlap), so the page names its
-    /// mapping exactly. `true` when that was the mapping's last page: call
+    /// belonged to: the one that still has it (`PageSet`). `true` when that was the mapping's last page: call
     /// `reap` once the space's locks are released.
     pub fn unmapped(&self, space: *const AddressSpace, virt: u64, phys: u64) -> bool {
-        let size = self.pages() * super::PAGE_SIZE;
         let mut records = self.records.lock();
+        let page_in = |r: &Record| virt.wrapping_sub(r.virt) / super::PAGE_SIZE;
         let found = records.iter_mut().find(|r| {
-            matches!(r.state, State::Mapped(_))
+            let page = page_in(r);
+            r.state == State::Mapped
                 && core::ptr::eq(r.space.as_ptr(), space)
                 && virt >= r.virt
-                && virt - r.virt < size
-                && self.frame((virt - r.virt) / super::PAGE_SIZE) == phys
+                && page < r.part.pages
+                && self.frame(r.part.first + page) == phys
+                && r.left.has(page)
         });
         let Some(r) = found else { return false };
-        let State::Mapped(left) = r.state else { return false };
-        r.state = if left > 1 { State::Mapped(left - 1) } else { State::Unmapped };
-        left == 1
+        let page = page_in(r);
+        r.left.remove(page);
+        if r.left.count == 0 {
+            r.state = State::Unmapped;
+        }
+        r.left.count == 0
     }
 
     fn take_record(&self, node: MappingNode) -> Option<Record> {
@@ -387,7 +438,7 @@ impl MemObject {
         let Some(rec) = self.take_record(node) else { return };
         // Pending: its `activate` fails now and the mapping is undone.
         // Unmapped: the process let go of every page already.
-        if !matches!(rec.state, State::Mapped(_)) {
+        if rec.state != State::Mapped {
             return;
         }
         let Some(space) = rec.space.upgrade() else { return };
@@ -397,7 +448,7 @@ impl MemObject {
         let unmap = rec.writable;
         #[cfg(target_arch = "x86_64")]
         let unmap = unmap || self.pci_lease.is_some();
-        let cut = space.revoke_object(self, rec.virt, unmap);
+        let cut = space.revoke_object(self, rec.part, &rec.left, rec.virt, unmap);
         if cut == 0 {
             // Already unmapped by the process itself: nothing happened to it.
             return;
@@ -507,8 +558,8 @@ pub fn test_mem_objects() -> bool {
     check("too_big", MemObject::create(MAX_OBJECT_PAGES + 1, &charge, 0, LIMIT).err() == Some(CreateError::BadSize));
     check("quota", MemObject::create(8, &charge, LIMIT - 10, LIMIT).err() == Some(CreateError::Quota) && charge.load(Ordering::Acquire) == 3);
     let (va, vb) = (0x40_0000, 0x80_0000);
-    check("map_rw", a.map_object(&obj, va, true, LIMIT, &|| true) == Ok(3));
-    check("map_ro", b.map_object(&obj, vb, false, LIMIT, &|| true) == Ok(3));
+    check("map_rw", a.map_object(&obj, obj.whole(), va, true, LIMIT, &|| true) == Ok(3));
+    check("map_ro", b.map_object(&obj, obj.whole(), vb, false, LIMIT, &|| true) == Ok(3));
     // Borrowed pages are not the mapper's: `pages` counts only its own.
     check("not_counted", a.pages() == 0 && b.pages() == 0);
     let data = [0x5au8; 100];
@@ -518,15 +569,15 @@ pub fn test_mem_objects() -> bool {
     check("b_read_only", b.copy_to_user(vb, &data).is_err());
     check("same_frames", a.translate(va).map(|t| t.0) == b.translate(vb).map(|t| t.0) && a.translate(va).is_some_and(|t| !t.1.exec));
     // Refusals leave nothing mapped.
-    check("overlap", a.map_object(&obj, va + PAGE_SIZE, false, LIMIT, &|| true) == Err(MapObjectError::Overlap) && a.translate(va + 3 * PAGE_SIZE).is_none());
-    check("unaligned", a.map_object(&obj, va + 1, false, LIMIT, &|| true) == Err(MapObjectError::BadRange));
-    check("kernel_half", a.map_object(&obj, crate::arch::paging::USER_END - PAGE_SIZE, false, LIMIT, &|| true) == Err(MapObjectError::BadRange));
-    check("table_quota", a.map_object(&obj, 0x4000_0000_0000, false, 0, &|| true) == Err(MapObjectError::NoMemory));
+    check("overlap", a.map_object(&obj, obj.whole(), va + PAGE_SIZE, false, LIMIT, &|| true) == Err(MapObjectError::Overlap) && a.translate(va + 3 * PAGE_SIZE).is_none());
+    check("unaligned", a.map_object(&obj, obj.whole(), va + 1, false, LIMIT, &|| true) == Err(MapObjectError::BadRange));
+    check("kernel_half", a.map_object(&obj, obj.whole(), crate::arch::paging::USER_END - PAGE_SIZE, false, LIMIT, &|| true) == Err(MapObjectError::BadRange));
+    check("table_quota", a.map_object(&obj, obj.whole(), 0x4000_0000_0000, false, 0, &|| true) == Err(MapObjectError::NoMemory));
     // At most MAX_SHARED_OBJECTS different objects in one space.
     let mut many = alloc::vec::Vec::new();
     for i in 0..MAX_SHARED_OBJECTS {
         let Ok(o) = MemObject::create(1, &charge, 0, LIMIT) else { return false };
-        let r = a.map_object(&o, 0x100_0000 + i as u64 * PAGE_SIZE, false, LIMIT, &|| true);
+        let r = a.map_object(&o, o.whole(), 0x100_0000 + i as u64 * PAGE_SIZE, false, LIMIT, &|| true);
         // `obj` is already one of them.
         check("many", if i + 1 < MAX_SHARED_OBJECTS { r == Ok(1) } else { r == Err(MapObjectError::NoMemory) });
         many.push(o);
@@ -541,7 +592,7 @@ pub fn test_mem_objects() -> bool {
     drop(a);
     check("b_after_a", b.copy_from_user(vb + 2 * PAGE_SIZE - 50, &mut got).is_ok() && got == data);
     // Same object twice in one space.
-    check("twice", b.map_object(&obj, vb + 16 * PAGE_SIZE, false, LIMIT, &|| true) == Ok(3));
+    check("twice", b.map_object(&obj, obj.whole(), vb + 16 * PAGE_SIZE, false, LIMIT, &|| true) == Ok(3));
     drop(obj);
     check("alive_while_mapped", live() == live0 + 1);
     check("unmap_all", b.unmap_range(vb, 3) == 3 && live() == live0 + 1 && b.unmap_range(vb + 16 * PAGE_SIZE, 3) == 3);
@@ -591,7 +642,7 @@ pub fn test_mem_revoke() -> bool {
         let map = |via: u32, space: &Arc<AddressSpace>, virt: u64, writable: bool, notify: Option<(TryArc<Notification>, u64)>| {
             let need = MAP | READ | if writable { WRITE } else { 0 };
             match t.derive_mapping(via, need) {
-                Ok((node, Object::Memory(m))) => MemObject::map_through(&m, node, space, virt, writable, 7, notify, LIMIT),
+                Ok((node, Object::Memory(m))) => MemObject::map_through(&m, m.whole(), node, space, virt, writable, 7, notify, LIMIT),
                 Ok(_) => Err(MapThroughError::NoMemory),
                 Err(_) => Err(MapThroughError::Revoked),
             }
@@ -612,7 +663,7 @@ pub fn test_mem_revoke() -> bool {
         check("intact", b.copy_from_user(vb + PAGE_SIZE, &mut got).is_ok() && got == data && a.translate(va).is_some());
         check("no_signal_yet", crate::ipc::wait(&t, nh, crate::ipc::Deadline::from_ns(0), &never) == Err(crate::syscall::WOULD_BLOCK));
         // `alive` false (revoked during the call): nothing stays mapped.
-        check("alive_false", a.map_object(&obj, 0x300_0000, false, LIMIT, &|| false) == Err(MapObjectError::Revoked) && a.translate(0x300_0000).is_none());
+        check("alive_false", a.map_object(&obj, obj.whole(), 0x300_0000, false, LIMIT, &|| false) == Err(MapObjectError::Revoked) && a.translate(0x300_0000).is_none());
         // Revoke the root: the two mappings made through `c` are cut now.
         check("revoke_h", t.revoke(h).is_ok());
         check("reader_zeros", b.copy_from_user(vb + PAGE_SIZE, &mut got).is_ok() && got == [0u8; 64]);
@@ -632,6 +683,71 @@ pub fn test_mem_revoke() -> bool {
         let _ = t.close(h);
     }
     check("leaks", (live(), crate::cap::live_nodes(), crate::ipc::live_notifications()) == base);
+    check("frames", crate::selftest::kept_frames() == kept);
+    ok
+}
+
+/// Self-test of mappings of a part of an object (ABI 0.61). Two mappings of one object take turns at the
+/// same addresses with the same pages; unmapping and revoking must hit the right one, also when the
+/// pages do not fit in one word of `PageSet`.
+#[cfg(feature = "selftest")]
+pub fn test_mem_parts() -> bool {
+    use super::PAGE_SIZE;
+    use crate::cap::{Object, Table, flags, rights::*};
+    let kept = crate::selftest::kept_frames();
+    let base = (live(), crate::cap::live_nodes());
+    let mut ok = true;
+    let mut check = |name: &str, c: bool| {
+        if !c {
+            crate::test::line(format_args!("mem_parts {}", name));
+            ok = false;
+        }
+    };
+    {
+        const LIMIT: u64 = 1 << 20;
+        const PAGES: u64 = 70;
+        let Ok(a) = AddressSpace::new() else { return false };
+        let Ok(t) = Table::new() else { return false };
+        let (used, charge) = a.object_charge();
+        let charge = charge.clone();
+        let Ok(obj) = MemObject::create(PAGES, &charge, used, LIMIT) else { return false };
+        let all = READ | WRITE | MAP | REVOKE;
+        let Ok(h) = t.insert_root(Object::Memory(obj.clone()), all, flags::TRANSFERABLE) else { return false };
+        let (Ok(s1), Ok(s2)) = (t.derive(h, all, 0), t.derive(h, all, 0)) else { return false };
+        let (Ok(c1), Ok(c2)) = (t.derive(s1, all, 0), t.derive(s2, all, 0)) else { return false };
+        let map = |via: u32, first: u64, pages: u64, virt: u64| {
+            let part = obj.part(first, pages)?;
+            let Ok((node, Object::Memory(m))) = t.derive_mapping(via, MAP | READ | WRITE) else { return None };
+            MemObject::map_through(&m, part, node, &a, virt, true, 7, None, LIMIT).ok()
+        };
+        let shows = |virt: u64, page: u64| a.translate(virt).is_some_and(|(p, _)| p == obj.frame(page));
+        for (first, pages) in [(0, 0), (0, PAGES + 1), (PAGES, 1), (u64::MAX, 2)] {
+            check("outside", obj.part(first, pages).is_none());
+        }
+        let v = 0x40_0000;
+        let at = |page: u64| v + (page - 1) * PAGE_SIZE;
+        // Pages 1 to 68 of the object, with one page before and one after them.
+        check("part", map(c1, 1, 68, v) == Some(68) && (1..69).all(|i| shows(at(i), i)));
+        check("no_more", a.translate(v - PAGE_SIZE).is_none() && a.translate(at(69)).is_none());
+        // A hole, which another mapping fills with the same pages: 65 and 66.
+        check("hole", a.unmap_range(at(65), 2) == 2 && obj.mappings() == 1);
+        check("filled", map(c2, 65, 2, at(65)) == Some(2) && obj.mappings() == 2);
+        // Unmapped again, one page: it was the second mapping's, not the first's.
+        check("one_less", a.unmap_range(at(65), 1) == 1 && obj.mappings() == 2);
+        // All that the first one has left goes, and its record with it.
+        check("rest", a.unmap_range(v, 64) == 64 && a.unmap_range(at(67), 2) == 2 && obj.mappings() == 1);
+        check("still", shows(at(66), 66));
+        check("again", map(c1, 60, 6, at(60)) == Some(6) && obj.mappings() == 2);
+        // Revoked: only the pages that came through that capability.
+        check("revoke_first", t.revoke(s1).is_ok() && a.translate(at(65)).is_none() && shows(at(66), 66));
+        check("revoke_second", t.revoke(s2).is_ok() && a.translate(at(66)).is_none() && obj.mappings() == 0);
+        drop(a);
+        drop(obj);
+        for handle in [s1, s2, h] {
+            let _ = t.close(handle);
+        }
+    }
+    check("leaks", (live(), crate::cap::live_nodes()) == base);
     check("frames", crate::selftest::kept_frames() == kept);
     ok
 }
@@ -674,7 +790,7 @@ pub fn test_mem_stale_record() -> bool {
         let map = |via: u32, virt: u64, writable: bool| {
             let need = MAP | READ | if writable { WRITE } else { 0 };
             match t.derive_mapping(via, need) {
-                Ok((node, Object::Memory(m))) => MemObject::map_through(&m, node, &a, virt, writable, 7, None, LIMIT),
+                Ok((node, Object::Memory(m))) => MemObject::map_through(&m, m.whole(), node, &a, virt, writable, 7, None, LIMIT),
                 Ok(_) => Err(MapThroughError::NoMemory),
                 Err(_) => Err(MapThroughError::Revoked),
             }

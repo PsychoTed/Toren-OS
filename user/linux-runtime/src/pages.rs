@@ -4,6 +4,7 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::ops::Range;
+use toren_linux::{Node, Protection};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum State {
@@ -17,6 +18,32 @@ pub enum State {
     Code,
     /// Code that was loaded or made later.
     NewCode,
+    File(FilePages),
+}
+
+/// Pages of a file that programs share.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FilePages {
+    pub node: Node,
+    /// What to add to an address for the place in the file, so that it is the same for every part.
+    base: u64,
+    /// With `None` nothing is mapped.
+    pub access: Protection,
+}
+
+impl FilePages {
+    /// The pages of `node` from `offset` on are at `address`.
+    pub fn new(node: Node, offset: u64, address: u64, access: Protection) -> FilePages {
+        FilePages {
+            node,
+            base: offset.wrapping_sub(address),
+            access,
+        }
+    }
+
+    pub fn offset(&self, address: u64) -> u64 {
+        address.wrapping_add(self.base)
+    }
 }
 
 /// Ranges of whole pages that do not overlap, by their start.
@@ -55,15 +82,34 @@ impl Pages {
         ranges.map(|(start, (end, state))| (start..end, state))
     }
 
+    /// Pages of files, in order.
+    pub fn files(&self) -> Vec<(Range<u64>, FilePages)> {
+        let ranges = self.0.iter();
+        ranges
+            .filter_map(|(&start, &(end, state))| match state {
+                State::File(file) => Some((start..end, file)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The file whose page is at `address`.
+    pub fn file_at(&self, address: u64) -> Option<FilePages> {
+        match self.0.range(..=address).next_back()? {
+            (_, &(end, State::File(file))) if address < end => Some(file),
+            _ => None,
+        }
+    }
+
     pub fn remove(&mut self, start: u64) {
         self.0.remove(&start);
     }
 
-    /// Bytes of memory in use.
+    /// Bytes of memory in use. What is in files is not this process's.
     pub fn used(&self) -> u64 {
         self.0
             .iter()
-            .filter(|(_, (_, state))| *state != State::Reserved)
+            .filter(|(_, (_, state))| !matches!(state, State::Reserved | State::File(_)))
             .map(|(start, (end, _))| end - start)
             .sum()
     }
@@ -73,6 +119,21 @@ impl Pages {
 mod tests {
     use super::State::{Reserved, Writable};
     use super::*;
+
+    #[test]
+    fn parts_of_a_file_know_their_place_in_it() {
+        let mut pages = Pages::default();
+        let file = FilePages::new(7, 0x3000, 0x10_0000, Protection::Read);
+        pages.insert(0x10_0000..0x10_4000, State::File(file));
+        assert_eq!(pages.used(), 0);
+        assert_eq!(pages.file_at(0x10_4000), None);
+        assert_eq!(pages.file_at(0xf_ffff), None);
+        let parts = pages.parts(0x10_1000..0x10_2000);
+        assert_eq!(parts, [(0x10_1000..0x10_2000, State::File(file))]);
+        let part = pages.file_at(0x10_1fff).unwrap();
+        assert_eq!(part.offset(0x10_1000), 0x4000);
+        assert_eq!(pages.files().len(), 3);
+    }
 
     #[test]
     fn parts_are_split_at_the_edges() {

@@ -12,7 +12,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 60;
+pub const ABI_MINOR: u64 = 61;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -187,7 +187,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         SYS_IPC_CALL..=SYS_IPC_REPLY => ipc(nr, args),
         SYS_NOTIFY_CREATE..=SYS_NOTIFY_WAIT => notify(nr, args),
         SYS_MEM_CREATE => mem_create(args[0]),
-        SYS_MEM_MAP_OBJECT => mem_map_object(args[0], args[1], args[2], args[3], args[4]),
+        SYS_MEM_MAP_OBJECT => mem_map_object(args),
         SYS_DISPLAY_INFO => display_info(args[0], args[1], args[2]),
         SYS_INPUT_READ => input_read(args[0], args[1], args[2]),
         SYS_INPUT_BIND => input_bind(args[0], args[1], args[2]),
@@ -638,14 +638,15 @@ fn mem_create(pages: u64) -> (u64, u64) {
     }
 }
 
-/// `mem_map_object(handle, addr, flags, notify, bits)`: map the whole
-/// object from `addr`. Needs MAP and READ, and WRITE for `MAP_WRITE`.
+/// `mem_map_object(handle, addr, flags, notify, bits, part)`: map the object
+/// from `addr`: all of it, or with `part` the pages from its bits 0-31, as
+/// many as bits 32-63 say (`INVALID_ARGUMENT` if the object has not got them). Needs MAP and READ, and WRITE for `MAP_WRITE`.
 /// Executable mappings of shared memory are refused (`NOT_SUPPORTED`; W^X
 /// across processes needs its own rules). If a capability above `handle`
 /// is revoked, the mapping is cut (read-only pages show zeros, writable
 /// pages are unmapped) and, when `notify` is a notification handle (needs
 /// SEND; 0 = none), `bits` (not 0) are raised in it. Value: page count.
-fn mem_map_object(handle: u64, addr: u64, flags: u64, notify: u64, bits: u64) -> (u64, u64) {
+fn mem_map_object([handle, addr, flags, notify, bits, part]: [u64; 6]) -> (u64, u64) {
     use crate::cap::{Object, rights};
     use crate::mm::addrspace::MapObjectError;
     use crate::mm::memobj::{MapThroughError, MemObject};
@@ -690,7 +691,12 @@ fn mem_map_object(handle: u64, addr: u64, flags: u64, notify: u64, bits: u64) ->
         }
         Err(e) => return (crate::ipc::cap_code(e), 0),
     };
-    match MemObject::map_through(&obj, node, p.space(), addr, writable, p.id, notify, p.page_limit()) {
+    let part = if part == 0 { Some(obj.whole()) } else { obj.part(part & 0xffff_ffff, part >> 32) };
+    let Some(part) = part else {
+        crate::cap::close_mapping_node(node);
+        return (INVALID_ARGUMENT, 0);
+    };
+    match MemObject::map_through(&obj, part, node, p.space(), addr, writable, p.id, notify, p.page_limit()) {
         Ok(n) => (OK, n),
         Err(MapThroughError::NoMemory | MapThroughError::Map(MapObjectError::NoMemory)) => (NO_MEMORY, 0),
         Err(MapThroughError::Revoked | MapThroughError::Map(MapObjectError::Revoked)) => (CAP_REVOKED, 0),
@@ -1111,7 +1117,7 @@ fn pci_map_mmio([handle, bar, offset, addr, len, flags]: [u64; 6]) -> (u64, u64)
         }
     };
     match MemObject::map_through(
-        &object, node, process.space(), addr, flags & MAP_WRITE != 0, process.id, None,
+        &object, object.whole(), node, process.space(), addr, flags & MAP_WRITE != 0, process.id, None,
         process.page_limit()
     ) {
         Ok(pages) => {
@@ -1155,7 +1161,7 @@ fn pci_dma_alloc_map([handle, addr, len, reserved0, reserved1, reserved2]: [u64;
     };
     let (device, staged) = pending.expect("PCI DMA mapping constructor staged a buffer");
     match MemObject::map_through(
-        &object, node, process.space(), addr, true, process.id, None,
+        &object, object.whole(), node, process.space(), addr, true, process.id, None,
         process.page_limit(),
     ) {
         Ok(_) => {}

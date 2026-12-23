@@ -171,15 +171,16 @@ isolation"). Both count against its memory quota.
   it), writable leaves are unmapped; one shootdown per 64 pages. Only leaves that still hold the object's
   page are touched. A mapping made while a revocation runs is checked under the `tables` lock after it
   is mapped (`map_object`'s `alive`): if its node is already gone it is undone, otherwise the
-  revocation finds the record and waits for the lock. A record counts the pages its mapping still
-  maps: `unmap_range` counts each unmapped object page off the one record it belongs to (same space,
-  address and page of the object; two mappings never hold the same page at the same address), and a
-  record that reaches 0 is dropped with its node after the locks are released (`MemObject::reap`,
+  revocation finds the record and waits for the lock. A mapping can show a part of the object (ABI 0.61). Its
+  record keeps one bit for each page that the mapping still has: `unmap_range` clears the bit of each
+  unmapped object page in the one record that it belongs to (same space, address and page of the object, and
+  the bit is set). The bits are needed because a hole in one mapping can be filled with the same pages through
+  another. A record without pages is dropped with its node after the locks are released (`MemObject::reap`,
   DOS-056). So a stale record can never cut a later mapping at the same address. When a space lets go
   of an object it forgets its records (`MemObject::forget`), also in `Drop` (after moving the objects
   out of `shared`). Lock order `tables` → `shared` → an object's records, a leaf lock: the capability
   arena and notifications are never taken under it, and a node is closed only without a space's
-  locks. Self-tests `mem_revoke`, `mem_stale_record`; `elftest` checks it end to end.
+  locks. Self-tests `mem_revoke`, `mem_stale_record`, `mem_parts`; `elftest` checks it end to end.
 - **The screen as a memory object (ABI 0.9, `display.rs`):** `MemObject::device` covers the
   framebuffer's physical pages (not owned, never freed, charged to nobody) with cache mode
   write-combining. User mappings are write-back only (`UserTables::map`); only memory objects map with

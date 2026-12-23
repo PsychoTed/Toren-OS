@@ -52,7 +52,7 @@ pub fn test_copy() -> bool {
     // Pages 0 to 7 written, 8 to 11 untouched, 12 from a memory object, 20 far away.
     c.that("mapped", a.map_new(X, 8, MapFlags::RW, LIMIT).is_ok() && a.map_on_demand(at(8), 4, true, LIMIT).is_ok());
     c.that("far away", a.map_new(at(1 << 20), 1, MapFlags::RW, LIMIT).is_ok() && set(&a, 1 << 20, 99));
-    c.that("object", a.map_object(&object, at(12), true, LIMIT, &|| true).is_ok());
+    c.that("object", a.map_object(&object, object.whole(), at(12), true, LIMIT, &|| true).is_ok());
     c.that("filled", (0..8).all(|i| set(&a, i, i)));
     c.that("read only", a.protect(at(4), 1, Access::Read) && a.make_read_only(at(5), 1));
     c.that("closed", a.protect(at(6), 1, Access::None) && a.protect(at(7), 1, Access::ReadExecute));
