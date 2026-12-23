@@ -627,6 +627,9 @@ pub mod testing {
         }
     }
 
+    /// What another program does with the pipes.
+    pub type Other = fn(&mut PipeTable);
+
     /// A host in memory. It panics when the library breaks the contract of [`Host`].
     #[derive(Default)]
     pub struct TestHost {
@@ -648,6 +651,8 @@ pub mod testing {
         pub interrupt_at: Option<u64>,
         /// How many were started.
         pub threads: u32,
+        /// Another program, and how often this one uses the pipes before it does.
+        pub other: Option<(u32, Other)>,
     }
 
     /// One system call of the only thread. Time passes at once while it waits.
@@ -658,7 +663,9 @@ pub mod testing {
                 Outcome::Wait => {}
                 end => return end,
             }
-            if !p.can_continue(host, thread) {
+            if !p.can_continue(host, thread) && host.other.is_some() {
+                host.let_other();
+            } else if !p.can_continue(host, thread) {
                 let end = p
                     .wakes_at(thread)
                     .min(host.interrupt_at.unwrap_or(u64::MAX));
@@ -677,6 +684,13 @@ pub mod testing {
         (addr..addr + len).step_by(PAGE as usize)
     }
 
+    impl TestHost {
+        fn let_other(&mut self) {
+            let other = self.other.take().expect("another program");
+            other.1(&mut self.pipes);
+        }
+    }
+
     impl Host for TestHost {
         type Files = Tree;
         type Pipes = PipeTable;
@@ -687,6 +701,11 @@ pub mod testing {
         }
 
         fn pipes(&mut self) -> &mut PipeTable {
+            match &mut self.other {
+                Some((0, _)) => self.let_other(),
+                Some((left, _)) => *left -= 1,
+                None => {}
+            }
             &mut self.pipes
         }
 
@@ -815,7 +834,7 @@ pub mod testing {
             match source {
                 Source::ConsoleInput => !self.input.is_empty(),
                 Source::Unlocked(file, lock) => self.tree.find_lock(file, lock).is_none(),
-                source => self.pipes.is_ready(source),
+                source => self.pipes().is_ready(source),
             }
         }
 
