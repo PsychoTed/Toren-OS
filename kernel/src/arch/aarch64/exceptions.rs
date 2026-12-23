@@ -260,7 +260,10 @@ extern "C" fn user_sync(f: &mut Frame) {
     let abort = matches!(class, INSTRUCTION_ABORT_USER | DATA_ABORT_USER);
     // No entry for the address. The page may be untouched so far, or another core was changing
     // the entry just now (`swap_borrowed_readonly`): then the program repeats the instruction.
-    if abort && f.esr & 0x3c == 0x04 && there_now(class == INSTRUCTION_ABORT_USER, f.esr & 1 << 6 != 0, f.far) {
+    // The same after a write that the entry forbids, if the page was shared (`AddressSpace::copy`).
+    let write = class == DATA_ABORT_USER && f.esr & 1 << 6 != 0;
+    let may_go_on = matches!((f.esr & 0x3c, write), (0x04, _) | (0x0c, true));
+    if abort && may_go_on && there_now(class == INSTRUCTION_ABORT_USER, write, f.far) {
         // As after an interrupt: another thread may have ended the process.
         crate::process::check_killed();
         return;

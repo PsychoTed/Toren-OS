@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Self-tests of spaces that share their pages until one of them writes (`AddressSpace::copy`,
+//! ADR-0050). What a program sees is in `elftest copy`.
+
+use super::addrspace::{AddressSpace, MapNewError};
+use super::memobj::MemObject;
+use super::{MapFlags, PAGE_SIZE, frame};
+use crate::arch::paging::Access;
+use crate::selftest::kept_frames;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+const X: u64 = 0x40_0000;
+const LIMIT: u64 = 1 << 20;
+
+fn at(page: u64) -> u64 {
+    X + page * PAGE_SIZE
+}
+
+/// Named checks: the failed ones go to the test log.
+struct Checks(bool);
+
+impl Checks {
+    fn that(&mut self, what: &str, good: bool) {
+        if !good {
+            crate::test::line(format_args!("copy {what}"));
+            self.0 = false;
+        }
+    }
+}
+
+fn word(space: &AddressSpace, page: u64) -> Option<u64> {
+    let mut b = [0; 8];
+    space.copy_from_user(at(page), &mut b).ok()?;
+    Some(u64::from_le_bytes(b))
+}
+
+fn set(space: &AddressSpace, page: u64, value: u64) -> bool {
+    space.copy_to_user(at(page), &value.to_le_bytes()).is_ok()
+}
+
+fn phys(space: &AddressSpace, page: u64) -> Option<u64> {
+    space.translate(at(page)).map(|(phys, _)| phys)
+}
+
+/// One thread: who has which page when, what is promised, and that all of it comes back.
+pub fn test_copy() -> bool {
+    let (kept, promised) = (kept_frames(), frame::promised());
+    let mut c = Checks(true);
+    let (Ok(a), Ok(object)) = (AddressSpace::new(), MemObject::create(1, &Arc::new(0.into()), 0, LIMIT)) else { return false };
+    // Pages 0 to 7 written, 8 to 11 untouched, 12 from a memory object, 20 far away.
+    c.that("mapped", a.map_new(X, 8, MapFlags::RW, LIMIT).is_ok() && a.map_on_demand(at(8), 4, true, LIMIT).is_ok());
+    c.that("far away", a.map_new(at(1 << 20), 1, MapFlags::RW, LIMIT).is_ok() && set(&a, 1 << 20, 99));
+    c.that("object", a.map_object(&object, at(12), true, LIMIT, &|| true).is_ok());
+    c.that("filled", (0..8).all(|i| set(&a, i, i)));
+    c.that("read only", a.protect(at(4), 1, Access::Read) && a.make_read_only(at(5), 1));
+    c.that("closed", a.protect(at(6), 1, Access::None) && a.protect(at(7), 1, Access::ReadExecute));
+    let (free, before) = (frame::stats().1, frame::promised());
+
+    let Ok(b) = a.copy(LIMIT) else { return false };
+    // 9 pages that are there, and the 4 that are untouched.
+    c.that("counted in both", b.pages() == a.pages() && b.pages() == 13);
+    c.that("only tables", free - frame::stats().1 == b.table_pages());
+    c.that("promised", frame::promised() == before + 13);
+    c.that("the same pages", (0..8).chain([1 << 20]).filter(|i| *i != 6).all(|i| phys(&a, i).is_some() && phys(&a, i) == phys(&b, i)));
+    c.that("no object", word(&b, 12).is_none() && word(&a, 12) == Some(0));
+    c.that("nobody writes", (0..4).all(|i| [&a, &b].iter().all(|s| s.translate(at(i)).is_some_and(|(_, f)| !f.write))));
+
+    // The first to write gets a page, the last one keeps the page.
+    let old = phys(&a, 0);
+    c.that("the copy writes", set(&b, 0, 100) && phys(&b, 0) != old && frame::promised() == before + 12);
+    c.that("the original does not see it", word(&a, 0) == Some(0) && phys(&a, 0) == old);
+    c.that("the original writes", a.touch(at(0), true, false) && phys(&a, 0) == old && frame::promised() == before + 12);
+    c.that("the program writes", a.touch(at(1), true, false) && phys(&a, 1) != phys(&b, 1) && word(&a, 1) == Some(1));
+    c.that("only read", b.touch(at(2), false, false) && phys(&a, 2) == phys(&b, 2));
+    c.that("untouched", set(&b, 8, 5) && word(&a, 8) == Some(0) && set(&a, 9, 6) && word(&b, 9) == Some(0));
+
+    // The access goes with the page, and changes for one of them.
+    c.that("still read only", [4, 5].iter().all(|i| !set(&b, *i, 1) && !b.touch(at(*i), true, false) && word(&b, *i) == Some(*i)));
+    c.that("for good", !b.protect(at(5), 1, Access::ReadWrite));
+    c.that("opened", b.protect(at(4), 1, Access::ReadWrite) && phys(&a, 4) == phys(&b, 4) && b.translate(at(4)).is_some_and(|(_, f)| !f.write));
+    c.that("written", set(&b, 4, 44) && word(&a, 4) == Some(4) && !set(&a, 4, 1));
+    c.that("still closed", word(&b, 6).is_none() && b.protect(at(6), 1, Access::ReadWrite) && set(&b, 6, 66));
+    c.that("the other is closed", word(&a, 6).is_none() && a.protect(at(6), 1, Access::Read) && word(&a, 6) == Some(6));
+    c.that("code", b.touch(at(7), false, true) && !set(&b, 7, 1) && b.protect(at(7), 1, Access::ReadWrite));
+    c.that("no longer code", set(&b, 7, 77) && !b.touch(at(7), false, true) && a.touch(at(7), false, true) && word(&a, 7) == Some(7));
+    c.that("read only for good", b.make_read_only(at(2), 1) && !set(&b, 2, 1) && set(&a, 2, 22) && word(&b, 2) == Some(2));
+
+    // Three owners, and one that unmaps.
+    let Ok(d) = b.copy(LIMIT) else { return false };
+    let page = phys(&a, 3);
+    c.that("three", phys(&b, 3) == page && phys(&d, 3) == page);
+    c.that("unmapped", b.unmap(at(3)) && word(&b, 3).is_none() && word(&a, 3) == Some(3) && word(&d, 3) == Some(3));
+    c.that("two left", set(&d, 3, 33) && phys(&d, 3) != page && set(&a, 3, 34) && phys(&a, 3) == page);
+    // The original goes first.
+    drop(a);
+    c.that("without the original", word(&b, 1) == Some(1) && set(&b, 1, 11) && word(&d, 1) == Some(1) && word(&d, 1 << 20) == Some(99));
+    drop(b);
+    c.that("the last one", (0..2).all(|i| set(&d, i, 7)));
+    drop(d);
+    drop(object);
+    c.that("the promises came back", frame::promised() == promised);
+    c.that("the pages came back", kept_frames() == kept);
+    c.0
+}
+
+/// What a copy is refused for. Nothing is left of it, and the original goes on.
+pub fn test_copy_limits() -> bool {
+    const N: u64 = 200;
+    let (kept, promised) = (kept_frames(), frame::promised());
+    let mut c = Checks(true);
+    let Ok(a) = AddressSpace::new() else { return false };
+    c.that("mapped", a.map_new(X, N, MapFlags::RW, LIMIT).is_ok() && (0..N).all(|i| set(&a, i, i)));
+    let intact = |c: &mut Checks, what: &str| {
+        c.that(what, frame::promised() == promised && (0..N).all(|i| word(&a, i) == Some(i)));
+    };
+
+    c.that("quota", matches!(a.copy(N + a.table_pages() - 1), Err(MapNewError::Quota)));
+    intact(&mut c, "after the quota");
+    c.that("at the quota", a.copy(N + a.table_pages()).is_ok());
+    intact(&mut c, "after a copy");
+
+    // Memory for the tables and half of the pages: the promises run out in the middle.
+    {
+        let mut rest = frame::Promise::new();
+        let (_, free) = frame::stats();
+        c.that("little memory", rest.add(free - frame::promised() - N / 2));
+        c.that("no memory", matches!(a.copy(LIMIT), Err(MapNewError::NoMemory | MapNewError::Map(_))));
+        drop(rest);
+    }
+    intact(&mut c, "after no memory");
+    // With a copy, all other memory is gone, and both can still write everywhere.
+    match a.copy(LIMIT) {
+        Ok(b) => {
+            let mut rest = frame::Promise::new();
+            let (_, free) = frame::stats();
+            c.that("no memory left", rest.add(free - frame::promised()));
+            c.that("writes never fail", (0..N).all(|i| set(&a, i, i) && set(&b, i, 0)));
+        }
+        Err(_) => c.that("copy", false),
+    }
+    intact(&mut c, "after the writes");
+
+    // As many owners as can be counted, and one more.
+    let Ok(one) = AddressSpace::new() else { return false };
+    c.that("one page", one.map_new(X, 1, MapFlags::RW, LIMIT).is_ok() && set(&one, 0, 5));
+    let copies: Vec<_> = (1..frame::MAX_OWNERS).map_while(|_| one.copy(LIMIT).ok()).collect();
+    c.that("many owners", copies.len() == usize::from(frame::MAX_OWNERS) - 1);
+    c.that("one too many", matches!(one.copy(LIMIT), Err(MapNewError::NoMemory)));
+    c.that("each its own", copies.iter().zip(6..).all(|(s, i)| set(s, 0, i)) && word(&one, 0) == Some(5));
+    c.that("and nobody else's", copies.iter().zip(6..).all(|(s, i)| word(s, 0) == Some(i)));
+    c.that("room again", one.copy(LIMIT).is_ok());
+    drop(copies);
+    drop(one);
+    drop(a);
+    c.that("the promises came back", frame::promised() == promised);
+    c.that("the pages came back", kept_frames() == kept);
+    c.0
+}
+
+/// Several CPUs with the same pages: all write at once, each in its own space, and some let go of it while
+/// others write. Nobody sees another's writes, no page is lost and none is freed twice.
+pub fn test_copy_smp() -> bool {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static GO: AtomicU64 = AtomicU64::new(0);
+    static BAD: AtomicU64 = AtomicU64::new(0);
+    const N: u64 = 40;
+    const ROUNDS: u64 = 20;
+    let cpus = crate::arch::smp::online_count();
+    let workers = cpus.clamp(2, 4);
+    let threads = crate::sched::list().len();
+    let (kept, promised) = (kept_frames(), frame::promised());
+    let mut c = Checks(true);
+    BAD.store(0, Ordering::SeqCst);
+    for round in 0..ROUNDS {
+        GO.store(0, Ordering::SeqCst);
+        let Ok(space) = AddressSpace::new() else { return false };
+        c.that("mapped", space.map_new(X, N, MapFlags::RW, LIMIT).is_ok() && (0..N).all(|i| set(&space, i, i)));
+        for w in 0..workers {
+            // Two of them in the same space, the others in copies.
+            let own = if w < 2 { Ok(space.clone()) } else { space.copy(LIMIT) };
+            let copy = space.copy(LIMIT);
+            let (Ok(own), Ok(copy)) = (own, copy) else { return false };
+            let me = w as u64 + 1;
+            let started = crate::sched::spawn_on(w % cpus, "copy-race", move || {
+                while GO.load(Ordering::SeqCst) == 0 {
+                    core::hint::spin_loop();
+                }
+                let mine = |i: u64| at(i) + 8 * me;
+                for i in 0..N {
+                    let good = own.copy_to_user(mine(i), &(round + me).to_le_bytes()).is_ok()
+                        // Another owner of the same page goes away in between.
+                        && copy.unmap(at(i))
+                        && word(&own, i) == Some(i);
+                    BAD.fetch_add((!good).into(), Ordering::SeqCst);
+                }
+                drop(copy);
+                for i in 0..N {
+                    let mut words = [0; 64];
+                    let read = own.copy_from_user(at(i), &mut words).is_ok();
+                    let mut words = words.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap_or_default()));
+                    let others = if me <= 2 { 1..3 } else { me..me + 1 };
+                    let good = read && words.next() == Some(i)
+                        && (1..).zip(words).all(|(k, v)| if k == me { v == round + me } else { v == 0 || others.contains(&k) && v == round + k });
+                    BAD.fetch_add((!good).into(), Ordering::SeqCst);
+                }
+            });
+            c.that("thread", started.is_ok());
+        }
+        GO.store(1, Ordering::SeqCst);
+        // The original lets go while they write, or after.
+        if round % 2 == 0 {
+            crate::sched::yield_now();
+        }
+        drop(space);
+        c.that("threads ended", crate::sched::wait_threads(threads, 10_000));
+        c.that("contents", BAD.load(Ordering::SeqCst) == 0);
+        c.that("the promises came back", frame::promised() == promised);
+        c.that("the pages came back", kept_frames() == kept);
+        if !c.0 {
+            return false;
+        }
+    }
+    true
+}

@@ -3,8 +3,9 @@
 //! User-space process creation (ADR-0030): `process_spawn` (37) and
 //! `process_ctl` (38).
 //!
-//! The authority is a `spawner` capability, which only the kernel creates
-//! and which cannot be passed on. The image comes from a memory object: the
+//! The authority is a `spawner` capability, which only the kernel creates.
+//! With `SEND` it starts programs and cannot be passed on. With `EXECUTE` it
+//! only makes copies of a Linux program (`process_clone`, ADR-0050). The image comes from a memory object: the
 //! ELF header and the program header table are copied into the kernel and
 //! checked there, and only the checked copy decides what is loaded, so the
 //! caller cannot change a header between check and use. Segment bytes are
@@ -32,6 +33,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// Size of the `process_spawn` request (docs/ABI.md).
 pub const REQUEST_SIZE: usize = 48;
+/// Size of the `process_clone` request (docs/ABI.md).
+pub const CLONE_REQUEST_SIZE: usize = 48;
 /// Size of one grant entry in the request.
 pub const GRANT_SIZE: usize = 40;
 /// Spawn flag: end the child when the last capability to its process
@@ -318,6 +321,74 @@ fn read_grants(p: &Process, ptr: u64, count: usize) -> Result<Vec<GrantReq>, u64
     Ok(out)
 }
 
+/// The spawner behind the caller's `handle`, if it has `right`: `SEND` for new programs, `EXECUTE` for
+/// copies of the caller.
+fn spawner_with(p: &Process, handle: u64, right: u32) -> Result<TryArc<Spawner>, u64> {
+    let handle = u32::try_from(handle).map_err(|_| INVALID_HANDLE)?;
+    match p.caps().object(handle, right).map_err(cap_err)? {
+        Object::Spawner(s) => Ok(s),
+        _ => Err(CAP_DENIED),
+    }
+}
+
+/// Take one child from the budget. The record gives it back.
+fn admit(spawner: &TryArc<Spawner>, flags: u32) -> Result<TryArc<ChildRecord>, u64> {
+    let record = TryArc::new(ChildRecord {
+        status: AtomicU64::new(0),
+        binding: crate::sync::Mutex::new(None),
+        spawner: Some(spawner.clone()),
+        refunded: AtomicBool::new(true),
+        output: crate::sync::Mutex::new((flags & CAPTURE_OUTPUT != 0).then(|| (Vec::new(), false))),
+    })
+    .map_err(|_| NO_MEMORY)?;
+    if !spawner.take() {
+        return Err(WOULD_BLOCK);
+    }
+    // From here the unit is the record's to give back.
+    record.refunded.store(false, Ordering::Release);
+    Ok(record)
+}
+
+/// Derive what `g` says under the caller's capability, for the child. Everything is checked again on the
+/// lookup that derives it: the handle may name another capability since `read_grants` (DOS-196).
+fn give(p: &Process, g: &GrantReq, child: &Process) -> Result<u32, SpawnError> {
+    p.caps().derive_transfer_into(g.handle, g.rights, g.flags, child.caps()).map_err(|_| SpawnError::NoMemory)
+}
+
+/// The last before the child's first thread runs.
+fn join(p: &Process, child: &Process, record: &TryArc<ChildRecord>) {
+    child.set_child(record.clone());
+    // A child of a program in a terminal window writes there too.
+    if let Some(t) = p.tty() {
+        child.set_tty(&t);
+    }
+}
+
+/// The caller's handle to the child that was made.
+fn hand_over(p: &Process, child: Result<Arc<Process>, SpawnError>, record: TryArc<ChildRecord>, flags: u32) -> Result<u32, u64> {
+    let child = match child {
+        Ok(c) => c,
+        Err(e) => {
+            // No thread ran, so the record was never ended.
+            record.refund();
+            return Err(start_err(StartError::Spawn(e)));
+        }
+    };
+    let kill_on_close = flags & KILL_ON_CLOSE != 0;
+    let object = TryArc::new(ProcessHandle { id: child.id, process: Arc::downgrade(&child), record, kill_on_close });
+    let inserted = object
+        .map_err(|_| CapError::NoMemory)
+        .and_then(|o| p.caps().insert_root(Object::Process(o), HANDLE_RIGHTS, crate::cap::flags::TRANSFERABLE));
+    match inserted {
+        Ok(h) => Ok(h),
+        Err(e) => {
+            // The child already runs and nobody could ever reach it.
+            child.kill();
+            Err(cap_err(e))
+        }
+    }
+}
+
 /// `process_spawn(spawner, request, request_len)` → process handle.
 pub fn sys_spawn(spawner: u64, request: u64, request_len: u64) -> (u64, u64) {
     let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
@@ -328,11 +399,7 @@ pub fn sys_spawn(spawner: u64, request: u64, request_len: u64) -> (u64, u64) {
 }
 
 fn spawn(p: &Process, spawner: u64, request: u64, request_len: u64) -> Result<u32, u64> {
-    let sh = u32::try_from(spawner).map_err(|_| INVALID_HANDLE)?;
-    let spawner = match p.caps().object(sh, rights::SEND).map_err(cap_err)? {
-        Object::Spawner(s) => s,
-        _ => return Err(CAP_DENIED),
-    };
+    let spawner = spawner_with(p, spawner, rights::SEND)?;
     if request_len != REQUEST_SIZE as u64 {
         return Err(INVALID_ARGUMENT);
     }
@@ -395,34 +462,17 @@ fn spawn(p: &Process, spawner: u64, request: u64, request_len: u64) -> Result<u3
     names.extend(grants.iter().map(|g| (g.name(), 0)));
     drop(startup_block(args, &names).map_err(start_err)?);
 
-    let record = TryArc::new(ChildRecord {
-        status: AtomicU64::new(0),
-        binding: crate::sync::Mutex::new(None),
-        spawner: Some(spawner.clone()),
-        refunded: AtomicBool::new(true),
-        output: crate::sync::Mutex::new((spawn_flags & CAPTURE_OUTPUT != 0).then(|| (Vec::new(), false))),
-    })
-    .map_err(|_| NO_MEMORY)?;
-    if !spawner.take() {
-        return Err(WOULD_BLOCK);
-    }
-    // From here the unit is the record's to give back.
-    record.refunded.store(false, Ordering::Release);
-
+    let record = admit(&spawner, spawn_flags)?;
     let init = |child: &Process| {
         let mut names = super::try_clone_names(&names)?;
         for (slot, g) in names.iter_mut().zip(&grants) {
             // Checked again here, on the lookup that derives it: the handle
             // may name another capability since `read_grants` (DOS-196).
-            slot.1 = p.caps().derive_transfer_into(g.handle, g.rights, g.flags, child.caps()).map_err(|_| SpawnError::NoMemory)?;
+            slot.1 = give(p, g, child)?;
         }
         let block = startup_block(args, &names).map_err(|_| SpawnError::NoMemory)?;
         let arg = process::map_startup(child, &block)?;
-        child.set_child(record.clone());
-        // A child of a program in a terminal window writes there too.
-        if let Some(t) = p.tty() {
-            child.set_tty(&t);
-        }
+        join(p, child, &record);
         Ok(arg)
     };
     let fill = |k: usize, page: u64, dst: *mut u8| {
@@ -438,27 +488,51 @@ fn spawn(p: &Process, spawner: u64, request: u64, request_len: u64) -> Result<u3
         let out = unsafe { core::slice::from_raw_parts_mut(dst, n) };
         read_object(&image, off, out);
     };
-    let child = match process::spawn_filled(CHILD_NAME, personality, &segments, entry, None, &init, Some(&fill)) {
-        Ok(c) => c,
-        Err(e) => {
-            // No thread ran, so the record was never ended.
-            record.refund();
-            return Err(start_err(StartError::Spawn(e)));
-        }
-    };
-    let kill_on_close = spawn_flags & KILL_ON_CLOSE != 0;
-    let object = TryArc::new(ProcessHandle { id: child.id, process: Arc::downgrade(&child), record, kill_on_close });
-    let inserted = object
-        .map_err(|_| CapError::NoMemory)
-        .and_then(|o| p.caps().insert_root(Object::Process(o), HANDLE_RIGHTS, flags::TRANSFERABLE));
-    match inserted {
-        Ok(h) => Ok(h),
-        Err(e) => {
-            // The child already runs and nobody could ever reach it.
-            child.kill();
-            Err(cap_err(e))
-        }
+    hand_over(p, process::spawn_filled(CHILD_NAME, personality, &segments, entry, None, &init, Some(&fill)), record, spawn_flags)
+}
+
+/// `process_clone(spawner, request, request_len)` → process handle (ADR-0050).
+#[cfg(target_arch = "x86_64")]
+pub fn sys_clone(spawner: u64, request: u64, request_len: u64) -> (u64, u64) {
+    let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
+    match clone(&p, spawner, request, request_len) {
+        Ok(h) => (OK, h.into()),
+        Err(code) => (code, 0),
     }
+}
+
+/// A process with the caller's memory, and the capabilities that the request lists. It is told their
+/// handles in its own copy of the array at `handles`.
+#[cfg(target_arch = "x86_64")]
+fn clone(p: &Process, spawner: u64, request: u64, request_len: u64) -> Result<u32, u64> {
+    if p.personality() != Personality::Linux {
+        return Err(NOT_SUPPORTED);
+    }
+    let spawner = spawner_with(p, spawner, rights::EXECUTE)?;
+    if request_len != CLONE_REQUEST_SIZE as u64 {
+        return Err(INVALID_ARGUMENT);
+    }
+    let mut req = [0u8; CLONE_REQUEST_SIZE];
+    p.space().copy_from_user(request, &mut req).map_err(|_| INVALID_ARGUMENT)?;
+    let start = process::Start { entry: le64(&req, 0), stack: le64(&req, 8), arg: le64(&req, 16) };
+    let (clone_flags, grant_count) = (le32(&req, 24), le32(&req, 28));
+    let (grants_ptr, handles_ptr) = (le64(&req, 32), le64(&req, 40));
+    if clone_flags & !SPAWN_FLAGS != 0 {
+        return Err(INVALID_ARGUMENT);
+    }
+    let grants = read_grants(p, grants_ptr, grant_count as usize)?;
+    let record = admit(&spawner, clone_flags)?;
+    let init = |child: &Process| {
+        let mut handles = [0u8; STARTUP_MAX_CAPS * 4];
+        for (handle, g) in handles.chunks_exact_mut(4).zip(&grants) {
+            handle.copy_from_slice(&give(p, g, child)?.to_le_bytes());
+        }
+        child.space().copy_to_user(handles_ptr, &handles[..grants.len() * 4]).map_err(|_| SpawnError::BadRange)?;
+        join(p, child, &record);
+        Ok(())
+    };
+    let child = process::copy(p, CHILD_NAME, start, init);
+    hand_over(p, child, record, clone_flags)
 }
 
 /// `process_ctl(handle, op, a, b)`.

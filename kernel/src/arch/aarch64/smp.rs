@@ -57,6 +57,11 @@ pub fn delay_ms(ms: u64) {
     }
 }
 
+/// As below. The instruction reaches all CPUs anyway.
+pub fn tlb_shootdown_on(_cpus: u64, start: u64, pages: u64) {
+    tlb_shootdown(start, pages);
+}
+
 pub fn tlb_shootdown(start: u64, pages: u64) {
     SHOOTDOWNS.fetch_add(1, Ordering::Relaxed);
     super::paging::flush(start, pages);

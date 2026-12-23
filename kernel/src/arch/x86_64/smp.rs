@@ -580,11 +580,17 @@ pub fn shootdowns() -> u64 {
 }
 
 pub fn tlb_shootdown(start: u64, pages: u64) {
+    tlb_shootdown_on(u64::MAX, start, pages);
+}
+
+/// `tlb_shootdown` for the CPUs in `cpus` (bit = index) and this one. The caller knows that no other can
+/// have these translations.
+pub fn tlb_shootdown_on(cpus: u64, start: u64, pages: u64) {
     SHOOTDOWNS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let _irq = crate::sync::IrqGuard::new();
     let me = cpu_index();
     invalidate(start, pages);
-    if online_count() < 2 {
+    if online_count() < 2 || cpus & !(1 << me) == 0 {
         return;
     }
     let queue = || (TLB_SEQ.load(Ordering::Acquire), TLB_PENDING.load(Ordering::Acquire));
@@ -600,7 +606,7 @@ pub fn tlb_shootdown(start: u64, pages: u64) {
     }
     let mut mask = 0u64;
     for (i, p) in PERCPU.iter().enumerate() {
-        if i != me && p.online.load(Ordering::Acquire) {
+        if i != me && cpus & (1 << i) != 0 && p.online.load(Ordering::Acquire) {
             mask |= 1 << i;
         }
     }
@@ -608,7 +614,13 @@ pub fn tlb_shootdown(start: u64, pages: u64) {
     TLB_PAGES.store(pages, Ordering::Relaxed);
     TLB_PENDING.store(mask, Ordering::Release);
     TLB_SEQ.fetch_add(1, Ordering::AcqRel);
-    apic::send_ipi_all_but_self(super::irq::VEC_TLB);
+    if cpus == u64::MAX {
+        apic::send_ipi_all_but_self(super::irq::VEC_TLB);
+    } else {
+        for info in (0..PERCPU.len()).filter(|i| mask & (1 << i) != 0).filter_map(crate::cpu::info) {
+            apic::send_ipi(info.hw_id as u32, super::irq::VEC_TLB);
+        }
+    }
     // Varje bekräftelse startar om tidsgränsen; en kärna som aldrig svarar
     // stoppar systemet senast `SHOOTDOWN_TIMEOUT_MS` efter den sista som gjorde det.
     let mut stall = Stall::new(SHOOTDOWN_TIMEOUT_MS, (0, mask));

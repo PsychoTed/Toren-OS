@@ -20,6 +20,8 @@
 //! | 511        | kärnans kod och data (slumpad av Limine, KASLR) |
 
 pub mod addrspace;
+#[cfg(feature = "selftest")]
+pub mod copy_test;
 pub mod frame;
 pub mod heap;
 pub mod memobj;
