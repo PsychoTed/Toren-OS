@@ -519,6 +519,14 @@ fn shared_files() {
 }
 
 #[test]
+fn files_in_memory() {
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let ours = compare(compile("memfd", linked), &[], b"");
+        assert_eq!(ours.status, Some(0));
+    }
+}
+
+#[test]
 fn sockets_with_names() {
     for linked in [Linked::Static, Linked::Dynamic] {
         let ours = compare(compile("names", linked), &[], b"");

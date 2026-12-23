@@ -421,6 +421,12 @@ impl AddressSpace {
             .any(|area| area.file.is_some_and(|file| file.node == node))
     }
 
+    /// Whether the program can write to pages of this file, or make them so with `mprotect`.
+    pub fn may_write_to(&self, node: Node) -> bool {
+        let mut files = self.areas.values().filter_map(|area| area.file);
+        files.any(|file| file.node == node && file.writable)
+    }
+
     /// Whether all pages from `addr` are mapped, and whether some of them are a file's that programs share.
     pub fn shares_file(&self, addr: u64, len: u64) -> Result<(bool, bool), Errno> {
         let end = align_up(len).and_then(|len| addr.checked_add(len));

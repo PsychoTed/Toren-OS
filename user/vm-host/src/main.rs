@@ -30,6 +30,8 @@ mod login;
 #[cfg(any(test, target_os = "none"))]
 mod memory;
 #[cfg(any(test, target_os = "none"))]
+mod nearby;
+#[cfg(any(test, target_os = "none"))]
 mod net;
 #[cfg(target_os = "none")]
 #[path = "../../net-device.rs"]

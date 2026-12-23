@@ -36,7 +36,7 @@ The standalone Linux GUI demo links to system SDL2 (Zlib). It uses
 
 Used only during development and not shipped: QEMU (GPL-2.0), OVMF/EDK II (BSD-2-Clause-Patent),
 xorriso (GPL-3.0), the Rust toolchain (MIT OR Apache-2.0), proptest (MIT OR Apache-2.0, tests in `tfs/`, `gui/`, `user/` and `linux/`), `libc` (MIT OR Apache-2.0, tests in `linux/`),
-musl (MIT, linked into the test programs of `linux/`), BusyBox (GPL-2.0, run by the tests of `linux/`).
+musl (MIT, linked into the test programs of `linux/`), BusyBox (GPL-2.0, run by the tests of `linux/`), Weston's example programs (MIT, run by the tests of `linux/wayland/`).
 
 The list is updated when dependencies change (`cargo tree` and `Cargo.lock` are the source of truth). Full
 license texts for Limine and Noto Sans Mono must accompany the ISO file (open item for v0.3).
@@ -107,6 +107,7 @@ patch and rerun the Intel and AMD guest tests when updating this dependency.
 | `src/vmx/vcpu.rs`, `src/svm/vcpu.rs`, `src/types.rs`, `src/pending_event.rs` | Guest addresses wrap instead of overflowing, an instruction has at most 15 bytes, running out of memory is an error, and so is an exit or access that cannot be handled (DOS-245). |
 | `src/pending_event.rs` | An exception goes before the interrupts that wait, so a blocked one cannot make the queue grow (DOS-253). |
 | `src/lib.rs`, `src/vmx/vcpu.rs`, `src/svm/vcpu.rs`, `src/svm/vmcb.rs` | #DB and #AC in the guest always leave it, since their delivery can keep the CPU busy for ever (DOS-256). |
+| `src/runtime.rs`, `src/vmx/vcpu.rs`, `src/svm/vcpu.rs` | `fault_context`: where the guest was when it reached outside its memory (DOS-259). |
 | `src/host.rs`, `src/vmx/vcpu.rs`, `src/svm/vcpu.rs` | Require a host protection check after VM exit and before restoring interrupts or dispatching the exit (DOS-054). |
 
 ## GUI component research spike

@@ -958,3 +958,57 @@ fn others_change_a_mapped_file() {
     assert!(!lives(&memory));
     assert_eq!(unlinked(&mut shared.borrow_mut().0), 0);
 }
+
+/// Copy the folder `from` of this computer into the folder `to`.
+fn import(files: &mut Disk<Client>, to: Node, from: &std::path::Path) {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let (name, path) = (entry.file_name(), entry.path());
+        let kind = entry.file_type().unwrap();
+        if kind.is_symlink() {
+            let target = std::fs::read_link(&path).unwrap();
+            files
+                .create_link(to, name.as_bytes(), target.as_os_str().as_bytes())
+                .unwrap();
+            continue;
+        }
+        let permissions = entry.metadata().unwrap().permissions().mode() as u16 & 0o7777;
+        let (made, data) = if kind.is_dir() {
+            (Kind::Folder, Vec::new())
+        } else {
+            (Kind::File, std::fs::read(&path).unwrap())
+        };
+        let node = files
+            .create(to, name.as_bytes(), made, permissions)
+            .unwrap();
+        if made == Kind::Folder {
+            import(files, node, &path);
+        }
+        assert_eq!(files.write_file(node, 0, &data), Ok(data.len()));
+    }
+}
+
+#[test]
+#[ignore = "writes a QEMU test pool with the files of a folder"]
+fn write_linux_test_pool() {
+    let var = |name| std::env::var(name).expect(name);
+    let mut device = MemDevice::new(var("TFS_LINUX_BLOCKS").parse().unwrap());
+    drop(Service::create(&mut device, [7; 32], 1).unwrap());
+    let mut service = Service::mount(device, 1).unwrap();
+    service
+        .mutate(b"/linux", |fs, vol, dir, name| {
+            fs.mkdir(vol, dir, name).map(drop)
+        })
+        .unwrap();
+    let shared = Rc::new(RefCell::new((service, 5)));
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    import(&mut files, root, var("TFS_LINUX_FOLDER").as_ref());
+    files.sync().unwrap();
+    let (service, _) = &mut *shared.borrow_mut();
+    let (fs, _) = service.fs().unwrap();
+    let device = fs.tree().pool().device_mut().unwrap().clone();
+    std::fs::write(var("TFS_LINUX_POOL"), device.into_image()).unwrap();
+}

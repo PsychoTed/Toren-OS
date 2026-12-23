@@ -9,8 +9,10 @@
 
 use super::host::FileService;
 use super::link::{
-    ACCESS, CHANGED, LAST, LOST, MORE, PIECE, REFUSED, REST, SIGNAL, STARTED, message, number, read,
+    ACCESS, CHANGED, LAST, LOST, MAP, MAP_REQUEST, MORE, PIECE, REFUSED, REST, SIGNAL, STARTED,
+    map_request, message, number, read,
 };
+use super::memory::Object;
 use super::{PID, USER, fail};
 use crate::files::Disk;
 use alloc::collections::BTreeMap;
@@ -61,7 +63,7 @@ impl Place {
 }
 
 struct Service {
-    group: Group<Disk<FileService>>,
+    group: Group<Disk<FileService>, Object>,
     places: BTreeMap<u32, Place>,
     requests: Endpoint,
     /// Raised for everything that this process waits for.
@@ -223,6 +225,20 @@ impl Service {
                 let (new, _) = number(payload)?;
                 self.starts(process, new)?;
                 self.ended(new);
+            }
+            MAP => {
+                let request = <&[u8; MAP_REQUEST]>::try_from(payload).ok()?;
+                let (file, at, len, writable) = map_request(request);
+                // Without the capability the program gets `ENOMEM`.
+                let mapped = self.group.map_memory(process, file, at, len, writable);
+                if let Ok((start, len, memory)) = mapped
+                    && let Ok(memory) = memory.share(writable)
+                {
+                    reply[..8].copy_from_slice(&start.to_le_bytes());
+                    reply[8..16].copy_from_slice(&len.to_le_bytes());
+                    answer.len = 16;
+                    answer.caps[0] = Some(memory);
+                }
             }
             _ => return None,
         }

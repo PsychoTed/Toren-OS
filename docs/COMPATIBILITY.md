@@ -71,8 +71,8 @@ Toren when the kernel has what it needs.
 | 6 | Threads | done | [up to 16](#on-toren) |
 | 7 | Sockets inside the machine, `select`, `epoll`, `eventfd`; Python's `asyncio` | done, except datagrams | runs |
 | 8 | Network | | after 0.9 (ADR-0032) |
-| 9 | A small Windows program in text mode, through Wine | [done](#windows-wine) | ran once in QEMU, [not in a test yet](#windows-wine) |
-| 10 | Graphical programs (the Wayland protocol against our window system) | | far off |
+| 9 | A small Windows program in text mode, through Wine | [done](#windows-wine) | [in QEMU](#windows-wine) |
+| 10 | Graphical programs (the Wayland protocol against our window system) | [simple windows](#graphical-programs-wayland) | next |
 
 Not web browsers, Steam or graphics first.
 
@@ -199,12 +199,41 @@ Toren `tfs-server` owns that memory, in parts of 64 KiB ([ADR-0052](adr/0052-the
 * After the end of the file there are zeros. On Linux whole pages there give `SIGBUS`.
 
 Known differences from Linux, accepted for now: access times are not kept (like `noatime`), a private mapping is a copy
-made at `mmap`, a shared mapping cannot grow (`mremap`) or hold code that others see change, and shared memory without a
-file is copied by `fork`.
+made at `mmap`, a shared mapping cannot grow (`mremap`) or hold code that others see change, and `fallocate` only makes a file longer: it
+checks that there is room on the disk, but sets none aside.
+
+**Files in memory** (`memfd_create`) are what graphical programs share their pictures in. They belong to the service that the
+programs of one `linux` command share, so nothing of them reaches the disk
+([ADR-0054](adr/0054-files-in-memory-belong-to-the-programs-service.md)). Programs can seal them (`F_ADD_SEALS`). Shared memory
+without a file (`MAP_SHARED` with `MAP_ANONYMOUS`) is the same thing inside. Differences from Linux:
+
+* All of them in one `linux` command have about 60 MiB together, and the memory is taken when a program maps it or writes to it. More
+  gives `ENOMEM`.
+* A file that is made shorter keeps its memory until nobody has it, and gives zeros after its end instead of `SIGBUS`.
+* `F_SEAL_WRITE` gives `EBUSY` only if the program itself can still write to its pages. Another program that could loses them, and
+  gets `SIGSEGV` when it writes.
 
 Locks (`fcntl`, also those of the open file, and `flock`) hold between programs, and end when their owner
 does. Two programs that wait for each other's `fcntl` locks are not told so (`EDEADLK`); they wait
 until a signal arrives.
+
+### Graphical programs (Wayland)
+
+Graphical Linux programs speak the Wayland protocol with a window server. The crate `linux/wayland` is the server's side of it: it
+keeps a program's objects, checks everything that the program sends, and tells its host which windows there are and which parts of
+their pictures changed. It is tested with real programs on Linux and is not connected to Toren's windows yet.
+
+It has what a program needs for ordinary windows with pictures in shared memory: `wl_compositor`, `wl_shm`, `wl_output`,
+`xdg_wm_base` and `zxdg_decoration_manager_v1`. The frame around a window is always Toren's
+([ADR-0024](adr/0024-window-decorations.md)). Missing, roughly in the order in which programs need it:
+
+* the mouse and the keyboard (`wl_seat`),
+* menus and tooltips (`xdg_popup`): a program can ask for one, and is told at once that it was closed,
+* parts of a window with pictures of their own (`wl_subcompositor`), which the terminal `foot` requires,
+* the clipboard and dragging between programs (`wl_data_device_manager`),
+* pictures from the graphics card.
+
+Programs for X11 would need Xwayland on top of that.
 
 ### Signals
 
@@ -240,7 +269,8 @@ again when the service says that something changed. One that computes hears of a
 
 Known differences from Linux:
 
-* Shared anonymous memory (`MAP_SHARED`) is a copy after `fork`, so programs cannot talk through it yet.
+* A `futex` in shared memory wakes only threads of the same program, so locks between programs (`PTHREAD_PROCESS_SHARED`) do
+  not work yet.
 * Children of a program that ignores `SIGCHLD` still wait to be collected, and `wait4` reports no used
   processor time.
 * `setsid` makes a new group but no session: there is no controlling terminal and no job control.
@@ -379,8 +409,8 @@ The first goal is one small Windows program in text mode. In the library's tests
 file and threads, and makes code while it runs (`linux/tests/programs/windows.rs`). That is on an ordinary
 Linux machine, with the smallest `C:` drive that Wine accepts and without its background programs.
 
-The same program has also run on Toren in QEMU, with the same `C:` drive, both with its output through a pipe and directly in
-the terminal. That is not an automatic test yet. For the terminal Wine needs its `conhost.exe`, on Linux too, and that needs seven more
+The same program runs on Toren in QEMU, with the same `C:` drive, directly in the terminal (the case `linux-wine`,
+[TESTING.md](TESTING.md)). It has not run on a real computer yet. For the terminal Wine needs its `conhost.exe`, on Linux too, and that needs seven more
 DLLs.
 
 Measured on Linux with Wine 9.0 from Ubuntu 24.04 and a program

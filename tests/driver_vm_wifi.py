@@ -67,7 +67,7 @@ def main():
         def in_log(what):
             for _ in range(20):
                 start = len(text())
-                send("log hw")
+                send("log hw all")
                 wait_for(rb"\ntoren:/> $", start, 30)
                 if re.search(what, text()[start:]):
                     return
@@ -133,12 +133,26 @@ def main():
             if b"Linux has started" in text():
                 raise AssertionError("the guest started without a reason")
             join("no-such-network", "correct horse", b"No such network in reach")
+            wait_for(rb"\nIf it hides its name: ", 0, 10)
+            start = len(text())
+            send("wifi --scan")
+            # The other network in the guest hides its name.
+            wait_for(rb"\nLooking for networks[^\n]*\n +\d+ %  toren-test\ntoren:/> $", start, 40)
+            join("toren-hidden", "correct horse", b"No such network in reach")
+            join("--hidden toren-hidden", "correct horse", b"Connected")
             if b"linux: " in text():
                 raise AssertionError("what Linux says is on the screen")
             # The log has what Linux said before it was turned on.
             send("log hw on")
             in_log(rb"linux: driver-vm: started")
             in_log(rb"linux: [^\n]*AP-ENABLED")
+            # The names of the networks around are not for the log, which can be saved and shown to others.
+            start = len(text())
+            send("log hw all")
+            wait_for(rb"\ntoren:/> $", start, 30)
+            for name in (b"toren-hidden", b"no-such-network", b"toren-test".hex().encode()):
+                if name in text()[start:]:
+                    raise AssertionError(f"{name} is in the hardware log")
             join("toren-test", "wrong horse", b"Wrong password")
             start = len(text())
             join("toren-test", "correct horse", b"Connected")

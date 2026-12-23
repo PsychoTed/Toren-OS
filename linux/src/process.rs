@@ -579,6 +579,8 @@ impl Process {
             nr::__NR_fchownat => self.chown(host, a, b, [c, d], e),
             nr::__NR_fchown => self.fchown(a, b, c),
             nr::__NR_truncate => self.truncate(host, a, b),
+            nr::__NR_fallocate => self.fallocate(host, a, b, c, d),
+            nr::__NR_memfd_create => self.memfd_create(host, a, b),
             nr::__NR_ftruncate => self.ftruncate(host, a, b),
             nr::__NR_utimensat => self.utimensat(host, a, b, c, d),
             nr::__NR_umask => Ok(u64::from(core::mem::replace(

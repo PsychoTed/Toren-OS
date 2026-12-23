@@ -3,7 +3,7 @@
 //! `../../wifi-protocol.rs` writes it, the one used last first.
 
 use super::login::wipe;
-use super::wifi_protocol::{JOIN_MAX, LIST_MAX, REMEMBERED_MAX, is_join};
+use super::wifi_protocol::{JOIN_MAX, LIST_MAX, REMEMBERED_MAX, is_join, name};
 
 pub const FILE_MAX: usize = MARK.len() + REMEMBERED_MAX * JOIN_MAX;
 const MARK: &[u8] = b"wifi1\n";
@@ -22,16 +22,10 @@ impl Drop for Known {
 
 /// Where the network at the start of `bytes` ends.
 fn end(bytes: &[u8]) -> Option<usize> {
-    let name = usize::from(*bytes.first()?);
+    let name = name(bytes).len();
     let password = usize::from(*bytes.get(1 + name)?);
     let end = 2 + name + password;
     is_join(bytes.get(..end)?).then_some(end)
-}
-
-/// Of a network as the protocol writes it.
-pub fn name(network: &[u8]) -> &[u8] {
-    let (&length, rest) = network.split_first().unwrap_or((&0, &[]));
-    rest.get(..length.into()).unwrap_or(&[])
 }
 
 /// `true` for an open network. Anybody can have an access point of that name, so it is not remembered.
@@ -131,9 +125,10 @@ impl Known {
     pub fn names(&self, out: &mut [u8; LIST_MAX]) -> usize {
         let mut at = 0;
         for network in self.networks() {
-            let length = 1 + name(network).len();
-            out[at..at + length].copy_from_slice(&network[..length]);
-            at += length;
+            let name = name(network);
+            out[at] = name.len() as u8;
+            out[at + 1..at + 1 + name.len()].copy_from_slice(name);
+            at += 1 + name.len();
         }
         at
     }
@@ -142,11 +137,11 @@ impl Known {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wifi_protocol::{NAME_MAX, encode};
+    use crate::wifi_protocol::{HIDDEN, NAME_MAX, encode};
 
     fn network(name: &[u8], password: &[u8]) -> Vec<u8> {
         let mut out = [0; JOIN_MAX];
-        let length = encode(name, password, &mut out).unwrap();
+        let length = encode(name, false, password, &mut out).unwrap();
         out[..length].to_vec()
     }
 
@@ -181,6 +176,21 @@ mod tests {
         let mut out = [0; LIST_MAX];
         let length = again.names(&mut out);
         assert_eq!(&out[..length], b"\x04home\x04work");
+    }
+
+    #[test]
+    fn a_hidden_network_stays_hidden() {
+        let mut hidden = network(b"home", b"correct horse");
+        hidden[0] |= HIDDEN;
+        let mut known = Known::new();
+        assert!(known.put_first(&network(b"home", b"correct horse")));
+        assert!(known.put_first(&hidden));
+        assert_eq!(names(&known), [b"home"]);
+        assert_eq!(read(known.bytes()).networks().next(), Some(&hidden[..]));
+        let mut out = [0; LIST_MAX];
+        let length = known.names(&mut out);
+        assert_eq!(&out[..length], b"\x04home");
+        assert!(known.forget(b"home"));
     }
 
     #[test]

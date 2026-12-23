@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Real programs draw their windows through the library. They come from the package `weston` (MIT) and are only
+//! run. Set `PICTURES` to a folder to look at what they drew.
+
+#![cfg(target_os = "linux")]
+
+mod host;
+
+use host::{Running, Shown};
+use std::path::Path;
+
+fn start(program: &str, args: &[&str]) -> Running {
+    Running::start(program, args)
+        .unwrap_or_else(|| panic!("{program} is missing: sudo apt install weston"))
+}
+
+fn save(name: &str, shown: &Shown) {
+    if let Some(folder) = std::env::var_os("PICTURES") {
+        shown.save(&Path::new(&folder).join(format!("{name}.ppm")));
+    }
+}
+
+/// How many different colours there are.
+fn colours(shown: &Shown) -> usize {
+    let mut pixels = shown.pixels.clone();
+    pixels.sort_unstable();
+    pixels.dedup();
+    pixels.len()
+}
+
+/// It draws a new picture each time it hears that the last one was seen.
+#[test]
+fn a_moving_pattern() {
+    let mut running = start("weston-simple-shm", &[]);
+    let pictures = |running: &Running| running.windows.open.first().map_or(0, |(_, s)| s.pictures);
+    assert!(running.run(|w| w.open.first().is_some_and(|(_, s)| s.pictures >= 2)));
+    let (window, first) = running.windows.open[0].clone();
+    assert!(running.run(|w| w.open[0].1.pictures >= 30), "it ended");
+    let last = running.windows.open[0].1.clone();
+    save("simple-shm", &last);
+    assert!(pictures(&running) >= 30);
+    assert_eq!((last.width, last.height), (250, 250));
+    assert_eq!(last.title, "simple-shm");
+    assert!(last.opaque);
+    assert!(first.pixels != last.pixels, "nothing moves");
+    assert!(colours(&last) > 100, "{} colours", colours(&last));
+    running.client.ask_to_close(window);
+    assert!(!running.run(|_| false));
+    assert_eq!(running.windows.closed.len(), 1);
+    assert!(running.status().success());
+}
+
+/// Drawn once, with cairo, in a pool that grows.
+#[test]
+fn a_still_picture() {
+    let mut running = start("weston-flower", &[]);
+    assert!(running.run(|w| w.open.iter().any(|(_, s)| s.pictures > 0)));
+    let (window, shown) = running.windows.open[0].clone();
+    save("flower", &shown);
+    assert_eq!((shown.width, shown.height), (200, 200));
+    assert!(!shown.opaque && colours(&shown) > 10);
+    running.client.ask_to_close(window);
+    assert!(!running.run(|_| false));
+    assert!(running.status().success());
+}

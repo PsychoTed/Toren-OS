@@ -21,7 +21,7 @@ use libtoren::{
     console_size, console_write, debug_write, file_time_ns, flags, process_clone, rights, window,
 };
 use linux_image::input::{Input, Mode};
-use toren_linux::shared::Member;
+use toren_linux::shared::{Member, is_in_memory};
 use toren_linux::{
     Bases, Clock, Exception, ExtendedState, Host, HostError, Node, Protection, Registers,
     SharedFile, Source, Spawn, Stream, Terminal,
@@ -184,7 +184,7 @@ fn copy_shared(at: u64, buf: &mut [u8]) -> bool {
     word(0).load(Ordering::Relaxed) != 0
 }
 
-fn host_error(e: Error) -> HostError {
+pub fn host_error(e: Error) -> HostError {
     match e {
         Error::NoMemory => HostError::NoMemory,
         Error::CapDenied | Error::CapRevoked => HostError::Denied,
@@ -318,7 +318,7 @@ impl Toren {
     }
 
     /// Map `range` of the program to pages of a file, which can have other pages of it now.
-    fn map_pages(&self, range: Range<u64>, file: FilePages) -> Result<(), HostError> {
+    fn map_pages(&mut self, range: Range<u64>, file: FilePages) -> Result<(), HostError> {
         const PART: u64 = MAPPED_BYTES as u64;
         if file.access == Protection::None {
             drop_pages(range);
@@ -329,9 +329,19 @@ impl Toren {
         let mut at = range.start;
         while at < range.end {
             let offset = file.offset(at);
-            let within = offset % PART;
-            let len = (PART - within).min(range.end - at);
-            let memory = service.part(file.node, offset - within, writable)?;
+            let (start, size, memory) = if is_in_memory(file.node) {
+                // The service has to know first that this process holds it.
+                self.shared.member.flush();
+                let wanted = range.end - at;
+                self.shared
+                    .link()
+                    .memory(file.node, offset, wanted, writable)?
+            } else {
+                let start = offset - offset % PART;
+                (start, PART, service.part(file.node, start, writable)?)
+            };
+            let within = offset - start;
+            let len = (size - within).min(range.end - at);
             let (first, pages) = ((within / PAGE) as u32, (len / PAGE) as u32);
             // Another thread that uses the pages just now comes to `restore`.
             drop_pages(at..at + len);
@@ -344,7 +354,7 @@ impl Toren {
     }
 
     /// In a copy of this process: the pages of files are not in it.
-    pub fn map_files(&self) -> Result<(), HostError> {
+    pub fn map_files(&mut self) -> Result<(), HostError> {
         let mut files = self.pages.files().into_iter();
         files.try_for_each(|(range, file)| self.map_pages(range, file))
     }
@@ -352,7 +362,7 @@ impl Toren {
     /// After a fault of the program: whether it was at a page of a file that was not there only because
     /// another thread was changing its access, or because the file service took it back. It is there
     /// now, unless the service has none for it any more.
-    pub fn restore(&self, exception: &Exception) -> bool {
+    pub fn restore(&mut self, exception: &Exception) -> bool {
         const PAGE_FAULT: u32 = 14;
         const WRITE: u32 = 2;
         const FETCH: u32 = 16;

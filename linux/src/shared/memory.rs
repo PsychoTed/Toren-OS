@@ -1,0 +1,471 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Files that are only memory (`memfd_create`). The group has them, so they never reach the host's disk,
+//! and programs map the same pages.
+
+use crate::{HostError, Kind, Metadata, Node};
+use alloc::collections::BTreeMap;
+use core::ops::Range;
+use linux_raw_sys::general as raw;
+
+/// In the number of every such file, and in no other [`Node`].
+const MARK: Node = 1 << 63;
+/// Pieces start at multiples of this.
+const STEP: u64 = 64 << 10;
+/// The longest piece. More makes the next one.
+const LONGEST: u64 = 32 << 20;
+const SEALS: u32 = raw::F_SEAL_SEAL
+    | raw::F_SEAL_SHRINK
+    | raw::F_SEAL_GROW
+    | raw::F_SEAL_WRITE
+    | raw::F_SEAL_FUTURE_WRITE
+    | raw::F_SEAL_EXEC;
+const EXECUTE: u16 = 0o111;
+
+/// Whether the group has this file, and not the host.
+pub fn is_in_memory(node: Node) -> bool {
+    node & MARK != 0
+}
+
+/// Memory of the host's that programs can map. It is given back when this is dropped, also what they have
+/// mapped of it.
+pub trait Memory: Sized {
+    /// `len` zeros, a multiple of 64 KiB. `None` without room.
+    fn new(len: u64) -> Option<Self>;
+    /// `at` and what follows are inside, here and in `write`.
+    fn read(&self, at: u64, out: &mut [u8]) -> Result<(), HostError>;
+    fn write(&self, at: u64, data: &[u8]) -> Result<(), HostError>;
+    /// Programs that can write there cannot any more.
+    fn take_writers(&mut self);
+}
+
+/// A part of a file that is there. What is between the pieces reads as zeros.
+struct Piece<M> {
+    len: u64,
+    memory: M,
+}
+
+struct File<M> {
+    /// How often programs hold it.
+    holds: u32,
+    size: u64,
+    permissions: u16,
+    modified: u64,
+    /// Linux `F_SEAL_*`.
+    seals: u32,
+    /// By where they start. They do not overlap.
+    pieces: BTreeMap<u64, Piece<M>>,
+}
+
+impl<M: Memory> File<M> {
+    /// The piece that `at` is in, and where it starts.
+    fn piece(&self, at: u64) -> Option<(u64, &Piece<M>)> {
+        let (&start, piece) = self.pieces.range(..=at).next_back()?;
+        (at.saturating_sub(start) < piece.len).then_some((start, piece))
+    }
+
+    /// The same, made if it is not there. A new one goes on to `end` if it can, and to `wish` if there is
+    /// room for that.
+    fn make(&mut self, at: u64, end: u64, wish: u64) -> Result<(u64, &mut Piece<M>), HostError> {
+        let start = match self.piece(at) {
+            Some((start, _)) => start,
+            None => {
+                let start = at.saturating_sub(at % STEP);
+                let next = self.pieces.range(at..).next().map_or(u64::MAX, |(s, _)| *s);
+                // The next one starts at a multiple of `STEP` too.
+                let until = |end: u64| {
+                    let len = end.saturating_sub(start).clamp(1, LONGEST);
+                    len.next_multiple_of(STEP).min(next.saturating_sub(start))
+                };
+                let piece = |len| M::new(len).map(|memory| Piece { len, memory });
+                let made = piece(until(wish)).or_else(|| piece(until(end)));
+                self.pieces.insert(start, made.ok_or(HostError::NoMemory)?);
+                start
+            }
+        };
+        let piece = self.pieces.get_mut(&start).ok_or(HostError::Io)?;
+        Ok((start, piece))
+    }
+
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<usize, HostError> {
+        let len = self.size.saturating_sub(offset).min(out.len() as u64) as usize;
+        let mut out = out.get_mut(..len).unwrap_or_default();
+        let mut at = offset;
+        while !out.is_empty() {
+            let (end, piece) = match self.piece(at) {
+                Some((start, piece)) => (start.saturating_add(piece.len), Some((start, piece))),
+                None => {
+                    let next = self.pieces.range(at..).next();
+                    (next.map_or(u64::MAX, |(start, _)| *start), None)
+                }
+            };
+            let n = end.saturating_sub(at).min(out.len() as u64) as usize;
+            let (now, rest) = out.split_at_mut_checked(n).ok_or(HostError::Io)?;
+            match piece {
+                Some((start, piece)) => piece.memory.read(at.saturating_sub(start), now)?,
+                None => now.fill(0),
+            }
+            (at, out) = (at.saturating_add(n as u64), rest);
+        }
+        Ok(len)
+    }
+
+    fn write(&mut self, offset: u64, data: &[u8]) -> Result<usize, HostError> {
+        let end = offset.saturating_add(data.len() as u64);
+        if end > i64::MAX as u64 {
+            return Err(HostError::TooLarge);
+        }
+        if self.seals & (raw::F_SEAL_WRITE | raw::F_SEAL_FUTURE_WRITE) != 0
+            || end > self.size && self.seals & raw::F_SEAL_GROW != 0
+        {
+            return Err(HostError::Sealed);
+        }
+        // A file that is written little by little gets larger and larger pieces, not many small ones.
+        let half = self.pieces.values().map(|piece| piece.len / 2).sum();
+        let wish = end.max(offset.saturating_add(half));
+        let (mut at, mut rest) = (offset, data);
+        while !rest.is_empty() {
+            let (start, piece) = match self.make(at, end, wish) {
+                Ok(made) => made,
+                Err(_) if at > offset => break,
+                Err(e) => return Err(e),
+            };
+            let within = at.saturating_sub(start);
+            let n = piece.len.saturating_sub(within).min(rest.len() as u64) as usize;
+            let (now, later) = rest.split_at_checked(n).ok_or(HostError::Io)?;
+            piece.memory.write(within, now)?;
+            (at, rest) = (at.saturating_add(n as u64), later);
+            self.size = self.size.max(at);
+        }
+        Ok(at.saturating_sub(offset) as usize)
+    }
+
+    fn set_size(&mut self, size: u64) -> Result<(), HostError> {
+        let sealed = match size {
+            _ if size < self.size => raw::F_SEAL_SHRINK,
+            _ if size > self.size => raw::F_SEAL_GROW,
+            _ => 0,
+        };
+        if self.seals & sealed != 0 {
+            return Err(HostError::Sealed);
+        }
+        // What is cut off is zeros if the file grows again. The pieces stay: programs may have mapped them.
+        // Also behind the end, where a program can have written to its pages.
+        for (&start, piece) in &self.pieces {
+            let from = size.saturating_sub(start);
+            zero(&piece.memory, from..piece.len)?;
+        }
+        self.size = size;
+        Ok(())
+    }
+
+    fn add_seals(&mut self, seals: u32) -> Result<(), HostError> {
+        if seals & !SEALS != 0 {
+            return Err(HostError::BadName);
+        }
+        if self.seals & raw::F_SEAL_SEAL != 0 {
+            return Err(HostError::Sealed);
+        }
+        self.seals |= seals;
+        if seals & raw::F_SEAL_WRITE != 0 {
+            let pieces = self.pieces.values_mut();
+            pieces.for_each(|piece| piece.memory.take_writers());
+        }
+        Ok(())
+    }
+}
+
+fn zero(memory: &impl Memory, range: Range<u64>) -> Result<(), HostError> {
+    const ZEROS: [u8; 4096] = [0; 4096];
+    let mut at = range.start;
+    while at < range.end {
+        let len = range.end.saturating_sub(at).min(ZEROS.len() as u64);
+        memory.write(at, ZEROS.get(..len as usize).unwrap_or_default())?;
+        at = at.saturating_add(len);
+    }
+    Ok(())
+}
+
+pub struct Memories<M> {
+    files: BTreeMap<Node, File<M>>,
+    made: u64,
+}
+
+impl<M> Default for Memories<M> {
+    fn default() -> Self {
+        Memories {
+            files: BTreeMap::new(),
+            made: 0,
+        }
+    }
+}
+
+impl<M: Memory> Memories<M> {
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    /// An empty file, held once.
+    pub fn create(&mut self, permissions: u16, seals: u32, now: u64) -> Node {
+        let node = MARK | self.made;
+        self.made = self.made.wrapping_add(1);
+        let file = File {
+            holds: 1,
+            size: 0,
+            permissions,
+            modified: now,
+            seals: seals & SEALS,
+            pieces: BTreeMap::new(),
+        };
+        self.files.insert(node, file);
+        node
+    }
+
+    fn file(&mut self, node: Node) -> Result<&mut File<M>, HostError> {
+        self.files.get_mut(&node).ok_or(HostError::NotFound)
+    }
+
+    pub fn hold(&mut self, node: Node) {
+        if let Ok(file) = self.file(node) {
+            file.holds = file.holds.saturating_add(1);
+        }
+    }
+
+    pub fn release(&mut self, node: Node) {
+        if let Ok(file) = self.file(node) {
+            file.holds = file.holds.saturating_sub(1);
+            if file.holds == 0 {
+                self.files.remove(&node);
+            }
+        }
+    }
+
+    pub fn metadata(&mut self, node: Node) -> Result<Metadata, HostError> {
+        let file = self.file(node)?;
+        Ok(Metadata {
+            kind: Kind::File,
+            size: file.size,
+            permissions: file.permissions,
+            links: 0,
+            modified: file.modified,
+        })
+    }
+
+    pub fn read(&mut self, node: Node, offset: u64, out: &mut [u8]) -> Result<usize, HostError> {
+        self.file(node)?.read(offset, out)
+    }
+
+    pub fn write(&mut self, node: Node, offset: u64, data: &[u8]) -> Result<usize, HostError> {
+        self.file(node)?.write(offset, data)
+    }
+
+    pub fn set_size(&mut self, node: Node, size: u64) -> Result<(), HostError> {
+        self.file(node)?.set_size(size)
+    }
+
+    pub fn set_permissions(&mut self, node: Node, permissions: u16) -> Result<(), HostError> {
+        let file = self.file(node)?;
+        if file.seals & raw::F_SEAL_EXEC != 0 && (file.permissions ^ permissions) & EXECUTE != 0 {
+            return Err(HostError::Sealed);
+        }
+        file.permissions = permissions;
+        Ok(())
+    }
+
+    pub fn set_modified(&mut self, node: Node, time: u64) -> Result<(), HostError> {
+        self.file(node)?.modified = time;
+        Ok(())
+    }
+
+    pub fn seals(&mut self, node: Node) -> Result<u32, HostError> {
+        self.file(node).map(|file| file.seals)
+    }
+
+    pub fn add_seals(&mut self, node: Node, seals: u32) -> Result<(), HostError> {
+        self.file(node)?.add_seals(seals)
+    }
+
+    /// The memory of the file at `at`, for a program that maps `len` bytes from there: where in the file
+    /// it starts, how long it is, and the memory. It can end before the program's pages do. It can also be
+    /// behind the end of the file, which may grow later.
+    pub fn map(
+        &mut self,
+        node: Node,
+        at: u64,
+        len: u64,
+        writable: bool,
+    ) -> Result<(u64, u64, &mut M), HostError> {
+        let file = self.file(node)?;
+        // A program that had its pages before `F_SEAL_FUTURE_WRITE` keeps them, also in its children. The
+        // library lets nobody map new ones.
+        if writable && file.seals & raw::F_SEAL_WRITE != 0 {
+            return Err(HostError::Sealed);
+        }
+        let end = at.saturating_add(len);
+        let (start, piece) = file.make(at, end, end)?;
+        Ok((start, piece.len, &mut piece.memory))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+    use std::cell::{Cell, RefCell};
+    use std::vec::Vec;
+
+    thread_local! {
+        /// The bytes that there is room for.
+        static ROOM: Cell<u64> = const { Cell::new(u64::MAX) };
+    }
+
+    struct Bytes(RefCell<Vec<u8>>, bool);
+
+    impl Memory for Bytes {
+        fn new(len: u64) -> Option<Bytes> {
+            assert!(len > 0 && len <= LONGEST && len.is_multiple_of(STEP));
+            ROOM.set(ROOM.get().checked_sub(len)?);
+            Some(Bytes(vec![0; len as usize].into(), false))
+        }
+
+        fn read(&self, at: u64, out: &mut [u8]) -> Result<(), HostError> {
+            out.copy_from_slice(&self.0.borrow()[at as usize..][..out.len()]);
+            Ok(())
+        }
+
+        fn write(&self, at: u64, data: &[u8]) -> Result<(), HostError> {
+            self.0.borrow_mut()[at as usize..][..data.len()].copy_from_slice(data);
+            Ok(())
+        }
+
+        fn take_writers(&mut self) {
+            self.1 = true;
+        }
+    }
+
+    fn one() -> (Memories<Bytes>, Node) {
+        let mut files = Memories::default();
+        let node = files.create(0o777, 0, 5);
+        (files, node)
+    }
+
+    #[test]
+    fn pieces() {
+        let (mut files, node) = one();
+        assert!(is_in_memory(node) && !is_in_memory(1));
+        // A window's pixels are one piece, and what is added to them another.
+        files.set_size(node, 1_000_000).unwrap();
+        let (start, len, _) = files.map(node, 0, 1_000_000, true).unwrap();
+        assert_eq!((start, len), (0, 16 * STEP));
+        let (start, len, _) = files.map(node, 999_424, 4096, true).unwrap();
+        assert_eq!((start, len), (0, 16 * STEP));
+        let (start, len, _) = files.map(node, 16 * STEP + 4096, 2 * STEP, true).unwrap();
+        assert_eq!((start, len), (16 * STEP, 3 * STEP));
+        // One in front of another ends there.
+        let (mut files, node) = one();
+        files.map(node, 3 * STEP, 1, false).unwrap();
+        let (start, len, _) = files.map(node, STEP, 10 * STEP, false).unwrap();
+        assert_eq!((start, len), (STEP, 2 * STEP));
+        let (_, len, _) = files.map(node, 1 << 40, u64::MAX, false).unwrap();
+        assert_eq!(len, LONGEST);
+        // Many small writes do not make many pieces.
+        let (mut files, node) = one();
+        for i in 0..4096 {
+            assert_eq!(files.write(node, i * 4096, &[1; 4096]), Ok(4096));
+        }
+        let pieces = files.files[&node].pieces.len();
+        assert!(pieces < 20, "{pieces} pieces");
+    }
+
+    #[test]
+    fn without_room() {
+        let (mut files, node) = one();
+        ROOM.set(5 * STEP);
+        assert_eq!(files.write(node, 0, &[1; 4 * STEP as usize]), Ok(4 << 16));
+        // Less than it wants, but enough.
+        assert_eq!(files.write(node, 4 * STEP, b"x"), Ok(1));
+        assert_eq!(files.write(node, 5 * STEP - 1, b"xyz"), Ok(1));
+        assert_eq!(files.write(node, 5 * STEP, b"yz"), Err(HostError::NoMemory));
+        assert_eq!(files.metadata(node).unwrap().size, 5 * STEP);
+        assert!(files.map(node, 5 * STEP, 1, true).is_err());
+        ROOM.set(u64::MAX);
+        let end = i64::MAX as u64;
+        assert_eq!(files.write(node, end, b"x"), Err(HostError::TooLarge));
+    }
+
+    #[test]
+    fn seals() {
+        let (mut files, node) = one();
+        files.write(node, 0, b"text").unwrap();
+        files.add_seals(node, raw::F_SEAL_GROW).unwrap();
+        assert_eq!(files.write(node, 3, b"xy"), Err(HostError::Sealed));
+        assert_eq!(files.write(node, 3, b"x"), Ok(1));
+        assert_eq!(files.set_size(node, 5), Err(HostError::Sealed));
+        assert_eq!(files.add_seals(node, 64), Err(HostError::BadName));
+        files.map(node, 0, 1, true).unwrap();
+        files.add_seals(node, raw::F_SEAL_WRITE).unwrap();
+        assert!(files.files[&node].pieces[&0].memory.1);
+        assert_eq!(files.write(node, 0, b"x"), Err(HostError::Sealed));
+        assert!(files.map(node, 0, 1, true).is_err());
+        assert!(files.map(node, 0, 1, false).is_ok());
+        files.set_size(node, 2).unwrap();
+        files
+            .add_seals(node, raw::F_SEAL_SHRINK | raw::F_SEAL_SEAL)
+            .unwrap();
+        assert_eq!(files.set_size(node, 1), Err(HostError::Sealed));
+        assert_eq!(files.set_size(node, 2), Ok(()));
+        assert_eq!(files.add_seals(node, 0), Err(HostError::Sealed));
+        assert_eq!(files.seals(node), Ok(0b1111));
+        let node = files.create(0o666, raw::F_SEAL_EXEC, 0);
+        assert_eq!(files.set_permissions(node, 0o700), Err(HostError::Sealed));
+        assert_eq!(files.set_permissions(node, 0o600), Ok(()));
+    }
+
+    #[test]
+    fn a_file_goes_with_its_last_holder() {
+        let (mut files, node) = one();
+        files.hold(node);
+        files.release(node);
+        assert!(files.metadata(node).is_ok());
+        files.release(node);
+        assert_eq!(files.metadata(node), Err(HostError::NotFound));
+        // Somebody guesses numbers.
+        files.hold(node);
+        files.release(node);
+        assert_ne!(files.create(0, 0, 0), node);
+    }
+
+    proptest! {
+        /// The same as in one long vector.
+        #[test]
+        fn contents(changes in prop::collection::vec((0u8..4, 0..9 * STEP, 1..3 * STEP), 1..30)) {
+            let (mut files, node) = one();
+            let mut wanted: Vec<u8> = Vec::new();
+            for (i, (what, at, len)) in changes.into_iter().enumerate() {
+                match what {
+                    0 => {
+                        files.set_size(node, at).unwrap();
+                        wanted.resize(at as usize, 0);
+                    }
+                    1 => {
+                        files.map(node, at, len, true).unwrap();
+                    }
+                    _ => {
+                        let data = vec![i as u8 + 1; len as usize];
+                        prop_assert_eq!(files.write(node, at, &data), Ok(data.len()));
+                        let end = data.len() + at as usize;
+                        wanted.resize(wanted.len().max(end), 0);
+                        wanted[at as usize..end].copy_from_slice(&data);
+                    }
+                }
+                let mut found = vec![7; wanted.len() + 1];
+                prop_assert_eq!(files.read(node, 0, &mut found), Ok(wanted.len()));
+                prop_assert!(found[..wanted.len()] == wanted[..]);
+                let from = (at as usize).min(wanted.len());
+                let n = files.read(node, at, &mut found).unwrap();
+                prop_assert!(found[..n] == wanted[from..]);
+            }
+        }
+    }
+}

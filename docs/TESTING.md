@@ -937,7 +937,7 @@ one before it left, shows that ordinary tools work; BusyBox (GPL) is only run, f
 `busybox-static`. `signals` prints what signal handlers see and how waits end, and `pipes` what pipes
 answer. `processes` does it for `fork`, `wait4`, `execve`, groups and the signals between programs, and
 `threads` for threads, `futex` and signals to one thread, `sockets` for pairs of sockets, `eventfd`, `select` and
-`epoll`, `names` for sockets that programs find by name, `locks` for file locks, among them four programs that add to one number under a lock. About 40 lines of
+`epoll`, `names` for sockets that programs find by name, `memfd` for files in memory and what programs seal them against, `locks` for file locks, among them four programs that add to one number under a lock. About 40 lines of
 BusyBox shell (pipelines, background jobs, traps, scripts) run on top of that. Then come programs as Ubuntu
 ships them: Bash scripts with coreutils, `find`, `tar` and Perl, and Python with `subprocess` and with four
 processes and with threads that write to one SQLite database, Python's `asyncio` with ten connections at a time and servers
@@ -967,6 +967,13 @@ The QEMU case `linux-shell` is about several programs at once. BusyBox (from the
 jobs and signals, and then `processes`, `pipes`, `locks`, `sockets` and `passing`. The programs are copied from a FAT
 partition to Toren's files.
 
+The QEMU case `linux-wine` runs a small Windows program (`linux/tests/programs/windows.rs`) through Wine, on Toren and on the
+host, and both must print the same. Wine is LGPL software from the package `wine64`, only run here. `tests/wine_files.py` collects
+the files it needs, and an ignored test in `user/tfs-server` writes them to the Toren partition. The case needs the Rust target
+`x86_64-pc-windows-msvc`. SMAP is off: Wine uses `iretq` in its own code, and QEMU before 9.1 reads the program's stack then as if the
+kernel did ([fixed in QEMU](https://gitlab.com/qemu-project/qemu/-/commit/0bd385e7e3c33e987d7a8879918be6df7b111ac4)). Real processors do
+not. Without `-smap` Wine takes the same page fault over and over.
+
 The QEMU case `usb-log-save` types `log save` on a USB keyboard, the only keyboard there is (`tests/log_save.py`): with no
 stick, with the right one beside another, with two partitions named `TOREN-LOGS` on two sticks and on one, and with a slow
 stick that is pulled out during the write. After each the keyboard must work again. A SATA and an NVMe disk are there the
@@ -986,11 +993,19 @@ The case `driver-vm-usb` runs the same script: there the adapter must reach Tore
 virtualization that QEMU emulates. `driver-vm` waits for Linux to start, and `install-virtio` ends by starting it from the installed
 disk. The other cases have no guest on their medium. `make test-driver-vm-emulated` and `make test-driver-vm` (with KVM) run
 the first two with a guest of your own. `make test-driver-vm-wifi` types `wifi` into the shell (`tests/driver_vm_wifi.py`): a password that is
-too short, a network that is not there, a wrong password and the right one, against an access point imitated in the guest.
+too short, a network that is not there, the list of those in reach, one that hides its name, a wrong password and the right one, against an access point imitated in the guest.
 Its second case, `driver-vm-wifi-known`, has an encrypted disk: the network is remembered, joined again after a restart without a
 question, and forgotten. The password may not be readable on the disk, nor the file through `cat`.
 None of the passwords may be in the log. It needs a guest that is built first ([tools/driver-vm](../tools/driver-vm/README.md)), so
 CI runs it only when that directory changes.
+
+### Windows of Linux programs (`linux/wayland`)
+
+`cd linux/wayland && cargo test`, in the same CI workflow. `tests/programs.rs` runs `weston-simple-shm` and `weston-flower` (MIT,
+only run, from the package `weston`) against the library over a real socket, and checks their windows, pictures and how they end
+when the user closes them. `PICTURES=<folder> cargo test` saves what they drew. The unit tests cover the protocol's errors and
+limits, and a property test sends random requests in random pieces: nothing may panic, every picture must be inside the program's
+memory, and no window may be left when the connection ends.
 
 ## Unsafe audit (K5)
 

@@ -63,6 +63,8 @@ fi
 
 # Cases: name  firmware  cpu  cores  test value on the boot line  kernel
 # -cpu max: all protections (SMEP, SMAP, UMIP, RDRAND). -cpu qemu64: none.
+# -cpu max,-smap: for programs that use `iretq` themselves, as Wine does. QEMU 8.2 reads their stack as if the kernel
+# did, which SMAP forbids. No real processor does that.
 # -cpu Skylake-Client: an Intel CPU open to Meltdown, so with page table isolation
 # (DOS-247). QEMU emulates no PCID: that half is only tried under KVM.
 # Cores (-smp): 4 for most, 1 to check that a single core still works,
@@ -153,6 +155,7 @@ tfs-ram                  bios max     2 tfs             release
 user-shell               bios max     2 user_shell      release
 linux-programs           uefi max     2 linux_programs  release
 linux-shell              uefi max     4 linux_shell     release
+linux-wine               uefi max,-smap 4 linux_wine    release
 usb-net                  uefi max     2 usb_net         release
 network-time             uefi max     2 network_time    release
 usb-log-save             bios max     2 usb_log_save    release
@@ -251,7 +254,7 @@ make_iso() {
         cmdline="lang=en keymap=us"
         cp "$LINUX_PROGRAMS"/* "$dir/boot/user/"
     fi
-    [ "$value" = linux_shell ] && cmdline="lang=en keymap=us"
+    [[ "$value" = @(linux_shell|linux_wine) ]] && cmdline="lang=en keymap=us"
     # The ordinary boot: the network service starts with the desktop's services.
     [[ "$value" = @(usb_net|network_time|usb_log_save|driver_vm_usb|driver_vm_wifi*) ]] && cmdline="lang=en keymap=us"
     # What Linux says is in the hardware log, which this shows on the screen.
@@ -492,6 +495,19 @@ run_case_once() {
             -drive "if=none,id=tfs-disk,format=raw,file=$tfs_disk"
             -device virtio-blk-pci,bus=virtio-port,drive=tfs-disk,disable-legacy=on,disable-modern=off)
     fi
+    if [[ "$name" = linux-wine ]]; then
+        # The files are already on the Toren partition: copying them there one by one takes minutes.
+        local tfs_disk="$OUT/$name-disk.raw" pool="$OUT/$name-pool.raw"
+        rm -f "$tfs_disk" "$pool"
+        TFS_LINUX_BLOCKS=32768 TFS_LINUX_FOLDER="$PWD/$LINUX_WINE" TFS_LINUX_POOL="$PWD/$pool" cargo test --locked --quiet \
+            --release --manifest-path user/Cargo.toml -p tfs-server write_linux_test_pool -- --ignored \
+            > "$OUT/$name-pool.log" 2>&1 || return 1
+        python3 -I tests/gpt_disk.py sealed "$tfs_disk" "$pool" || return 1
+        rm -f "$pool"
+        devices=(-device pcie-root-port,id=virtio-port
+            -drive "if=none,id=tfs-disk,format=raw,file=$tfs_disk"
+            -device virtio-blk-pci,bus=virtio-port,drive=tfs-disk,disable-legacy=on,disable-modern=off)
+    fi
     local boot1_devices=()
     if [[ "$name" = tfs-disk-ahci* ]]; then
         # The file service on a SATA disk. `tfs-disk-ahci`: the first boot
@@ -705,6 +721,10 @@ run_case_once() {
         timeout "$TIMEOUT" python3 -I tests/linux_programs.py "$OUT/$name.mon" "$OUT/$name.log" "$LINUX_SHELL" "$LINUX_SHELL" shell >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
+    if [[ "$name" = linux-wine ]]; then
+        timeout "$TIMEOUT" python3 -I tests/linux_programs.py "$OUT/$name.mon" "$OUT/$name.log" "$LINUX_WINE" "$LINUX_WINE" wine >"$OUT/$name.input" 2>&1 &
+        input_pid=$!
+    fi
     if [[ "$name" = @(usb-net|driver-vm-usb) ]]; then
         timeout "$TIMEOUT" python3 -I tests/usb_net.py "$OUT/$name.mon" "$OUT/$name.log" "$name" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
@@ -743,7 +763,7 @@ run_case_once() {
         wait "$input_pid" || input_rc=$?
     fi
     # These end when their input script has judged the run and stopped QEMU.
-    [[ "$name" = @(linux-programs|linux-shell|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-wifi*) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
+    [[ "$name" = @(linux-programs|linux-shell|linux-wine|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-wifi*) && "$rc" = 0 && "$input_rc" = 0 ]] && rc=33
     [[ -n "$events_pid" ]] && wait "$events_pid"
     kill "$wpid" 2>/dev/null
     wait "$wpid" 2>/dev/null
@@ -1276,8 +1296,8 @@ sys.exit(0 if ok else 1)
     fi
     # The right kernel, and (self-test kernel) every self-test in it: a
     # self-test lost to a wrong `cfg` or a mixed-up ISO fails the case.
-    # `linux-programs`, `linux-shell`, `usb-net`, `network-time`, `usb-log-save`, `driver-vm-usb` and `driver-vm-wifi` are ordinary boots, where the kernel prints no test lines.
-    if [[ "$verdict" = OK && "$name" != @(linux-programs|linux-shell|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-wifi*) ]]; then
+    # `linux-programs`, `linux-shell`, `linux-wine`, `usb-net`, `network-time`, `usb-log-save`, `driver-vm-usb` and `driver-vm-wifi` are ordinary boots, where the kernel prints no test lines.
+    if [[ "$verdict" = OK && "$name" != @(linux-programs|linux-shell|linux-wine|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-wifi*) ]]; then
         local build want_built=0 want_tests=0
         [ "$kernel" = selftest ] && { want_built=1; want_tests=$SELFTESTS; }
         build=$(grep -a -m1 '^TEST: build ' "$OUT/$name.log" | tr -d '\r')
@@ -1529,6 +1549,7 @@ linux-threads threads static
 linux-signals signals static
 linux-memory memory static
 linux-shared shared static
+linux-memfd memfd static
 linux-terminal terminal static"
     # One with this system's glibc, and the loader and the libraries that it needs.
     rm -rf "$LINUX_DISK"
@@ -1551,6 +1572,17 @@ linux-passing passing static"
     cp tests/linux_shell.sh "$LINUX_SHELL/script"
     cp /usr/bin/busybox "$LINUX_SHELL/" ||
         { echo "BusyBox is missing (apt install busybox-static)." >&2; exit 2; }
+fi
+# And for `linux-wine`: a Windows program, built with Rust's own linker, and the Wine of this computer. It is LGPL
+# software, only run here.
+LINUX_WINE=$OUT/linux-wine-disk
+if grep -q '^linux-wine ' <<< "$selected"; then
+    rm -rf "$LINUX_WINE"
+    rustc --edition=2024 -O --target x86_64-pc-windows-msvc -C panic=abort -C linker=rust-lld \
+        -C link-arg=/entry:start -C link-arg=/nodefaultlib -o "$OUT/windows.exe" linux/tests/programs/windows.rs ||
+        { echo "The Windows test program failed to build (rustup target add x86_64-pc-windows-msvc)." >&2; exit 2; }
+    python3 -I tests/wine_files.py "$LINUX_WINE" "$OUT/windows.exe" ||
+        { echo "Wine is missing (apt install wine64)." >&2; exit 2; }
 fi
 
 echo "$selected" | awk '{print $5, $6}' | sort -u | while read -r v k; do make_iso "$v" "$k"; done
@@ -1600,7 +1632,7 @@ run_case() {
 }
 
 export -f run_case_once run_case tfs_recovery_check
-export TFS_RECOVERY LINUX_PROGRAMS LINUX_DISK LINUX_SHELL OUT TIMEOUT OVMF KERNEL KERNEL_SELFTEST SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
+export TFS_RECOVERY LINUX_PROGRAMS LINUX_DISK LINUX_SHELL LINUX_WINE OUT TIMEOUT OVMF KERNEL KERNEL_SELFTEST SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
 # Keep the timer and 20-vCPU parking cases away from the parallel batch.
 # DOS-192: the parking case has aborted in QEMU's host RAM code under load.
 # Keep the vCPU count and accelerator, and propagate any repeat abort.
@@ -1643,7 +1675,7 @@ while read -r name _; do
                 grep -aE '^(xhci-driver:|net-service:|Clock:|10\.)' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
                 sed 's/^/      /' "$OUT/$name.input"
                 ;;
-            linux-programs|linux-shell)
+            linux-programs|linux-shell|linux-wine)
                 echo "      -- What each program printed --"
                 sed 's/^/      /' "$OUT/$name.input"
                 ;;
