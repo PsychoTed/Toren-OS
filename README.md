@@ -83,7 +83,7 @@ make run
 
 `make` fetches the boot loader (Limine) the first time. The result, `build/toren-x86_64.iso`, can also be written
 to a USB stick. A normal start on a real computer never writes to disks that do not belong to Toren. The menu entry "Install Toren OS" erases a
-whole disk, after you type a code.
+whole disk, after you type a code. "Update Toren OS" replaces the system on a disk that already has Toren and keeps the files.
 
 Other ways to start it: `make run-uefi` (UEFI), `make run-serial` (in your terminal, Ctrl+A X exits) and `make test`
 (the automated tests, [docs/TESTING.md](docs/TESTING.md)).
@@ -119,10 +119,11 @@ It never writes to the computer's own disks, takes a few minutes, and saves a lo
 ||`mv <from> <to>`|renames or moves a file, replacing the target (only in the desktop's terminal window so far)|
 ||`lsblk`, `disks`|the disk and its partitions|
 ||`install \[code]`|installs Toren OS on the disk (only in the "Install Toren OS" boot; lists the disk first, erasing needs the code it shows)|
+||`update \[code]`|replaces the installed Toren OS with the one on the USB stick and keeps the files (only in the "Update Toren OS" boot; shows the disk and a code first)|
 ||`hwinfo`|one-screen hardware report ([docs/HARDWARE.md](docs/HARDWARE.md))|
 |`ver`|`uname \[-a]`|version, bootloader, screen|
 |`mem`|`free \[-v]`|memory map from the bootloader|
-|`time`, `date`|`date`|date and time in your time zone (`settings set locale.timezone Europe/Stockholm`), UTC until you choose one|
+|`time`, `date`|`date`|date and time in your time zone (Date and time in Settings, or `settings set locale.timezone Europe/Stockholm`), UTC until you choose one|
 ||`cpu`, `lscpu`|processor model, cores (hardware id, capacity, cache, what is running)|
 |`echo`|`echo`|prints text|
 ||`whoami`, `history`||

@@ -7,7 +7,9 @@ so decoders and descriptor handling can be tested on a Linux host.
 ```sh
 cargo test --locked --manifest-path user/Cargo.toml
 cargo test --locked --manifest-path gui/proto/Cargo.toml
-RUSTFLAGS="-C relocation-model=pic" \
+# The flags are those of `USER_RUSTFLAGS` in the Makefile.
+LIBCRUX_DISABLE_SIMD128=1 LIBCRUX_DISABLE_SIMD256=1 \
+RUSTFLAGS='-C relocation-model=pic --cfg curve25519_dalek_backend="serial"' \
   cargo build --locked --manifest-path user/Cargo.toml --release --target x86_64-unknown-none
 python3 user/check-elf.py user/target/x86_64-unknown-none/release/ipc-demo-{client,server}
 ```
@@ -423,7 +425,7 @@ tested on the host. `ps`, `mem`, `cpu`, `irq`, `cap list`, `log`, `security`, `a
 make their text and `--json` in `shell/src/target/info.rs`. `run` and `pair` start boot
 programs with `process_spawn` from images its `launcher` capability hands out (`launch`, ABI
 0.29); `driver`, `display`, `session` and `keymap` ask the kernel through the same capability
-(`shell/src/target/launch.rs`), and so does `install` (launcher op 8, ABI 0.30: the kernel runs
+(`shell/src/target/launch.rs`), and so do `install` and `update` (launcher op 8, ABI 0.30: the kernel runs
 the installer with this boot's code, which the shell never sees; since ABI 0.31 the shell lends it
 its console for the recovery key and password questions). `run --json` spawns with
 `CAPTURE_OUTPUT` and reads the child's output back (`process_ctl` op 5); `ver`, `date` and

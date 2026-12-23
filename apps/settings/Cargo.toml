@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
-description = "Settings: the pages Appearance (with theme export, ADR-0043) and Logs (ADR-0046)"
+description = "Settings: the pages Appearance (with theme export, ADR-0043), Date and time (ADR-0057) and Logs (ADR-0046)"
 
 [features]
 # Print the semantic tree after each frame (QEMU tests).
@@ -14,6 +14,7 @@ test-trace = ["toren-app/test-trace"]
 toren-gui = { path = "../../gui", default-features = false, features = ["app", "bundled-font"] }
 toren-i18n = { path = "../../gui/i18n" }
 toren-settings = { path = "../../user/toren-settings" }
+toren-time = { path = "../../user/toren-time" }
 
 [target.'cfg(target_os = "none")'.dependencies]
 toren-app = { path = "../toren-app" }

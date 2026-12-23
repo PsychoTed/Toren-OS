@@ -42,8 +42,7 @@ const _: () = assert!(IN_BUFFERS < RING_SLOTS && OUT_BUFFERS < RING_SLOTS);
 // One byte more than a frame: see `Adapter::transmit`.
 const _: () = assert!((nl::FRAME_MAX as u64) < BUFFER_BYTES);
 
-/// Our object of the link, and the service's. Nothing else lies in the 64 MiB behind the latter:
-/// an object can be 48 MiB (docs/ABI.md).
+/// Our object of the link, and the service's.
 const MINE_VA: u64 = 0x3500_0000;
 const THEIRS_VA: u64 = 0x3800_0000;
 

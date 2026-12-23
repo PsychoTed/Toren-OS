@@ -290,7 +290,7 @@ fn memory(out: &mut Out) {
             .u64(st.charged.trusted.saturating_mul(PAGE_SIZE))
             .u64(st.charged.trusted_peak.saturating_mul(PAGE_SIZE))
             .u64(st.charged.apps.saturating_mul(PAGE_SIZE))
-            .u64(crate::mm::reserve().saturating_mul(PAGE_SIZE)),
+            .u64(crate::mm::reserve().pages().saturating_mul(PAGE_SIZE)),
     );
     for c in crate::mm::heap::slab_stats() {
         out.push(Rec::new(2).u64(c.size as u64).u64(c.slabs).u64(c.in_use).u64(c.capacity));

@@ -967,8 +967,8 @@ key at once. On the host it runs on a pseudoterminal, with the same keys.
 
 The QEMU case `linux-shell` is about several programs at once. BusyBox (from the package `busybox-static`, only run) runs
 `tests/linux_shell.sh` on Toren and on the host, and both must print the same: pipelines, shared open files, how programs end, background
-jobs and signals, and then `processes`, `pipes`, `locks`, `sockets`, `timers` and `passing`. The programs are copied from a FAT
-partition to Toren's files.
+jobs and signals, and then `processes`, `pipes`, `locks`, `sockets`, `timers` and `passing`. An ignored test in `user/tfs-server`
+writes the programs to the Toren partition first: typing the commands that copy them took more than half of the case.
 
 The QEMU case `linux-wine` runs a small Windows program (`linux/tests/programs/windows.rs`) through Wine, on Toren and on the
 host, and both must print the same. Wine is LGPL software from the package `wine64`, only run here. `tests/wine_files.py` collects
@@ -987,6 +987,10 @@ library of the computer that runs the tests (packages `libgtk-4-1`, `foot` and `
 drop-down list, a button, and the button of its own that closes the window. After that the Linux terminal `foot` starts `colours.rs` from the same folder in its
 window, which reads a line that was corrected with Backspace, hears of Ctrl+C, and ends.
 
+The QEMU case `memory-full` runs `elftest hoard`, which takes all the memory that a program can have, in the terminal window
+(`tests/memory_full.py`). Meanwhile the menu and the secure attention view must open and close, and the terminal must take a
+command. When the program has ended, another terminal window must open.
+
 The QEMU case `usb-log-save` types `log save` on a USB keyboard, the only keyboard there is (`tests/log_save.py`): with no
 stick, with the right one beside another, with two partitions named `TOREN-LOGS` on two sticks and on one, and with a slow
 stick that is pulled out during the write. After each the keyboard must work again. A SATA and an NVMe disk are there the
@@ -996,14 +1000,16 @@ the last byte, and the right stick must hold one whole file and no change outsid
 the hardware log is there after a restart.
 
 The QEMU case `usb-net` boots Toren with a USB network adapter on a network inside QEMU. `tests/usb_net.py` waits for the
-address, pings the router, fetches a short page and one of 200 KB with `fetch`, unplugs the adapter, plugs it in again and
+address, pings the router, fetches a short page and one of 200 KB with `fetch`, does the same and more with a Linux program
+(`linux/tests/programs/network.rs`), which must be refused without `--home`, unplugs the adapter, plugs it in again and
 pings once more. The web server is `tests/http_answer.py`, which QEMU starts for each connection. The host tests of
 `net-service` try what the case cannot: lost frames, silence, connections that are refused or broken off, and the limits.
 
 In the QEMU case `network-time` the script itself is the network (`tests/net_time.py`): it hands out an address, names
 itself as time server and answers with a time in 2031, each time after a stranger's answer with another one. The kernel's
 line in the log and the shell's `time` must show 2031, after one question. Then the shell's `udp` sends it a datagram, and must
-show its two answers but not what comes from another port.
+show its two answers but not what comes from another port. A Linux program looks up a name, which leads to an address outside,
+and talks UDP with it.
 
 The case `driver-vm-usb` runs the same script: there the adapter must reach Toren through Linux in the driver VM, on AMD
 virtualization that QEMU emulates. `driver-vm` waits for Linux to start, and `install-virtio` ends by starting it from the installed

@@ -46,6 +46,7 @@ pub enum Msg {
     Motd,
     TypeHelp,
     InstallBoot,
+    UpdateBoot,
     HelpTitle,
     HelpAliases,
     HelpFooter,
@@ -94,6 +95,9 @@ pub enum Msg {
     FsUnavailable,
     BootTestOnly,
     HelpInstall,
+    HelpUpdate,
+    InstallElsewhere,
+    UpdateElsewhere,
     ArgCode,
     InstallFailed,
     TimerCalibration,
@@ -159,6 +163,7 @@ pub enum Msg {
     HelpRun,
     ArgProgram,
     HelpLinux,
+    ArgLinux,
     LinuxFailed,
     HelpPair,
     ArgPair,
@@ -362,6 +367,10 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "Install boot: type 'install' to see the disk and what installing does.",
             "Installationsstart: skriv 'install' för att se disken och vad installationen gör.",
         ),
+        Msg::UpdateBoot => (
+            "Update boot: type 'update' to see the disk and what updating does.",
+            "Uppdateringsstart: skriv 'update' för att se disken och vad uppdateringen gör.",
+        ),
         Msg::HelpTitle => ("Commands", "Kommandon"),
         Msg::HelpAliases => (
             "(DOS and Linux names both work)",
@@ -460,6 +469,18 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         Msg::HelpInstall => (
             "Install Toren OS on the disk (lists it and shows a code first; erasing needs the code typed)",
             "Installerar Toren OS på disken (listar den och visar en kod först; radering kräver att koden skrivs)",
+        ),
+        Msg::HelpUpdate => (
+            "Update the Toren OS on the disk from this USB stick, keeping the files (shows a code first)",
+            "Uppdaterar Toren OS på disken från USB-stickan och behåller filerna (visar en kod först)",
+        ),
+        Msg::InstallElsewhere => (
+            "This boot only updates. To install and erase the disk, restart and choose \"Install Toren OS\" in the boot menu.",
+            "Den här starten kan bara uppdatera. För att installera och radera disken: starta om och välj \"Install Toren OS\" i startmenyn.",
+        ),
+        Msg::UpdateElsewhere => (
+            "Toren is updated from a USB stick with the new version: start the computer from it and choose \"Update Toren OS\" in the boot menu.",
+            "Toren uppdateras från en USB-sticka med den nya versionen: starta datorn från den och välj \"Update Toren OS\" i startmenyn.",
         ),
         Msg::ArgCode => ("[code]", "[kod]"),
         Msg::InstallFailed => (
@@ -627,6 +648,10 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         ),
         Msg::ArgProgram => ("<program> [arguments]", "<program> [argument]"),
         Msg::HelpLinux => ("Run a program for Linux", "Kör ett program för Linux"),
+        Msg::ArgLinux => (
+            "[--home] <program> [arguments]   (--home: it may also reach your home network)",
+            "[--home] <program> [argument]   (--home: det får även nå ditt hemnätverk)",
+        ),
         Msg::LinuxFailed => (
             "Could not start the Linux program",
             "Linux-programmet kunde inte startas",

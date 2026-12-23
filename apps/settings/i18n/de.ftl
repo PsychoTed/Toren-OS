@@ -60,3 +60,14 @@ logs-busy = Die Protokolle werden bereits gespeichert.
 logs-usb-off = USB ist bei diesem Start von Toren ausgeschaltet. Es wurde nichts gespeichert.
 logs-not-saved = Die Protokolle konnten nicht gespeichert werden. Versuchen Sie es erneut.
 logs-no-answer = Der Protokolldienst antwortet nicht. Versuchen Sie es erneut.
+
+time = Datum und Uhrzeit
+city-search = Tippen, um Stadt oder Land zu suchen: { $text }|
+cities = Städte
+no-city = Keine Stadt passt. Versuchen Sie eine andere Stadt in derselben Zeitzone.
+use-city = Diese Stadt verwenden
+time-zone-saved = Toren zeigt jetzt die Zeit in { $name }.
+time-not-saved = Die Auswahl konnte nicht gespeichert werden. Versuchen Sie es erneut.
+more-options = Weitere Optionen
+hardware-clock = Die eigene Uhr dieses Computers zeigt Ortszeit
+hardware-clock-hint = Wählen Sie dies, wenn hier auch Windows läuft. Es zählt nur, bis Toren die Zeit aus dem Netz hat.

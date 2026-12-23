@@ -730,12 +730,15 @@ pub fn process_spawn_as(
     ))
 }
 
+/// The most capabilities that a process can be started with (docs/ABI.md).
+pub const MAX_GRANTS: usize = 24;
+
 /// The grants as the kernel reads them. Only as many entries as there are grants mean anything.
-fn grant_table(grants: &[SpawnGrant<'_>]) -> Result<[[u8; 40]; 16], Error> {
-    if grants.len() > 16 {
+fn grant_table(grants: &[SpawnGrant<'_>]) -> Result<[[u8; 40]; MAX_GRANTS], Error> {
+    if grants.len() > MAX_GRANTS {
         return Err(Error::InvalidArgument);
     }
-    let mut table = [[0u8; 40]; 16];
+    let mut table = [[0u8; 40]; MAX_GRANTS];
     for (entry, g) in table.iter_mut().zip(grants) {
         let name = g.name.as_bytes();
         if name.is_empty() || name.len() > 24 {
@@ -772,7 +775,7 @@ pub unsafe fn process_clone(
     start: CopyStart,
     flags: u32,
     grants: &[SpawnGrant<'_>],
-    handles: &[AtomicU32; 16],
+    handles: &[AtomicU32; MAX_GRANTS],
 ) -> Result<OwnedHandle, Error> {
     let table = grant_table(grants)?;
     let request = [

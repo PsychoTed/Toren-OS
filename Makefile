@@ -91,7 +91,11 @@ boot_conf_config = sed -e 's/^\(    cmdline:.*\)lang=en keymap=us */\1/' -e '/^ 
 apps_config = awk -v apps="$(APP_PROGRAMS) $(APP_SERVICES)" '/^    \# apps: /{ n = split(apps, a, " "); \
 	for (i = 1; i <= n; i++) print "    module_path: boot():/boot/user/" a[i]; next } 1'
 wallpaper_config = sed $(if $(WALLPAPER_PNG),,-e '/module_path:.*\/wallpaper\.png$$/d' -e '/module_path:.*\/image-decoder$$/d') $(if $(WALLPAPER_OVERLAY),,-e '/module_path:.*\/overlay\.png$$/d') $(if $(DRIVER_VM),,-e '/module_path:.*\/vm-host$$/d' -e '/module_path:.*\/driver-vm-[a-z]*$$/d') -e ''
-USER_RUSTFLAGS := -C relocation-model=pic
+# The target has no vector registers for the compiler: AVX2 code in curve25519-dalek crashes it, and
+# libcrux would build its own (user/toren-tls).
+USER_RUSTFLAGS := -C relocation-model=pic --cfg curve25519_dalek_backend="serial"
+export LIBCRUX_DISABLE_SIMD256 := 1
+export LIBCRUX_DISABLE_SIMD128 := 1
 # The installer (user/installer) carries the ESP image, so it is built after it, on its own.
 INSTALLER := installer
 ESP_IMAGE := build/esp.img
@@ -109,10 +113,10 @@ kernel:
 
 user:
 	for p in $(USER_PROGRAMS); do (cd user/$$p && cargo build --locked --release) || exit 1; done
-	RUSTFLAGS="$(USER_RUSTFLAGS)" cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET) --workspace --exclude $(INSTALLER) $(USER_CARGO_FLAGS) $(if $(USER_FEATURES),--features $(USER_FEATURES))
-	RUSTFLAGS="$(USER_RUSTFLAGS)" cargo build --locked --manifest-path apps/Cargo.toml --release --target $(USER_TARGET) --workspace $(if $(APP_FEATURES),--features $(APP_FEATURES))
+	RUSTFLAGS='$(USER_RUSTFLAGS)' cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET) --workspace --exclude $(INSTALLER) $(USER_CARGO_FLAGS) $(if $(USER_FEATURES),--features $(USER_FEATURES))
+	RUSTFLAGS='$(USER_RUSTFLAGS)' cargo build --locked --manifest-path apps/Cargo.toml --release --target $(USER_TARGET) --workspace $(if $(APP_FEATURES),--features $(APP_FEATURES))
 
-# The ESP of an installed disk: Limine, limine.conf without the install entry, the kernel and
+# The ESP of an installed disk: Limine, limine.conf without the install and update entries, the kernel and
 # the user programs (not the installer). 256 MiB FAT32, laid out on the build host.
 esp-image: kernel user driver-vm-guest $(LIMINE_DIR)
 	mkdir -p build
@@ -120,7 +124,7 @@ esp-image: kernel user driver-vm-guest $(LIMINE_DIR)
 	mformat -C -i $(ESP_IMAGE) -T 524288 -h 64 -s 32 -F -v TOREN-ESP ::
 	mmd -i $(ESP_IMAGE) ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine ::/boot/user ::/toren
 	mcopy -i $(ESP_IMAGE) $(LIMINE_DIR)/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
-	awk '/^\//{ skip = ($$0 ~ /^\/Install /) } !skip' "$(LIMINE_CONFIG)" | $(wallpaper_config) | $(apps_config) | $(boot_conf_config) > build/limine-disk.conf
+	awk '/^\//{ skip = ($$0 ~ /^\/(Install|Update) /) } !skip' "$(LIMINE_CONFIG)" | $(wallpaper_config) | $(apps_config) | $(boot_conf_config) > build/limine-disk.conf
 	python3 -I tools/boot_conf.py build/boot.conf
 	mcopy -i $(ESP_IMAGE) build/boot.conf ::/toren/boot.conf
 	mcopy -i $(ESP_IMAGE) build/limine-disk.conf ::/boot/limine/limine.conf
@@ -141,7 +145,7 @@ driver-vm-guest:
 	$(if $(DRIVER_VM),tools/driver-vm/fetch-guest.sh $(DRIVER_VM))
 
 installer: esp-image
-	TOREN_ESP_IMAGE=$(abspath $(ESP_SPARSE)) RUSTFLAGS="$(USER_RUSTFLAGS)" cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET) -p $(INSTALLER)
+	TOREN_ESP_IMAGE=$(abspath $(ESP_SPARSE)) RUSTFLAGS='$(USER_RUSTFLAGS)' cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET) -p $(INSTALLER)
 
 kernel-selftest:
 	cd kernel && $(KERNEL_CARGO_ENV) cargo build --locked --release --target $(TARGET) --features selftest --target-dir target/selftest

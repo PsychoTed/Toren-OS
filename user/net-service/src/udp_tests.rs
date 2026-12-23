@@ -42,7 +42,7 @@ impl World {
 
     fn receive(&mut self, id: Socket) -> Result<([u8; 4], u16, Vec<u8>), u32> {
         let mut out = vec![0; DATA_MAX];
-        let count = self.stack.receive(id, &mut out)?;
+        let count = self.stack.receive(id, &mut out, false)?;
         let (from, data) = out[..count].split_at(REMOTE_BYTES);
         let (address, port) = decode_remote(from).unwrap();
         Ok((address, port, data.to_vec()))
@@ -82,16 +82,26 @@ fn a_datagram_and_its_answers() {
     w.from(OUTSIDE, (PORT, own), &[3; MOST]);
     w.run(10);
     assert_eq!(w.news(), [id]);
+    let before = state;
     let state = w.stack.state(id).unwrap();
     assert_eq!((state.can, state.waiting), (CAN_READ | CAN_WRITE, 3));
+    assert_eq!((state.came, state.went), (before.came + 3, before.went));
+    let addresses = [encode_remote(GIVEN.octets(), own), encode_remote([0; 4], 0)];
+    assert_eq!(w.stack.addresses(id), addresses);
     let from = OUTSIDE.octets();
+    let mut out = [0; REMOTE_BYTES + 5];
+    assert_eq!(w.stack.receive(id, &mut out, true), Ok(REMOTE_BYTES + 3));
+    assert_eq!(&out[REMOTE_BYTES..][..3], b"one");
     assert_eq!(w.receive(id), Ok((from, PORT, b"one".to_vec())));
     assert_eq!(w.receive(id), Ok((from, PORT, vec![])));
     // Without room for all of it the rest is lost, not kept for the next call.
     let mut out = [0; REMOTE_BYTES + 5];
-    assert_eq!(w.stack.receive(id, &mut out), Ok(REMOTE_BYTES + 5));
+    assert_eq!(w.stack.receive(id, &mut out, false), Ok(REMOTE_BYTES + 5));
     assert_eq!(w.receive(id), Err(ERR_WAIT));
-    assert_eq!(w.stack.receive(id, &mut out[..5]), Err(ERR_MALFORMED));
+    assert_eq!(
+        w.stack.receive(id, &mut out[..5], false),
+        Err(ERR_MALFORMED)
+    );
 }
 
 #[test]

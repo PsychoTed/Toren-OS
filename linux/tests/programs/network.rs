@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! TCP, UDP and names as Rust's standard library uses them, against the servers of Toren's QEMU cases `usb-net` and
+//! `network-time` (`tests/http_answer.py`, `tests/net_time.py`).
+//!
+//!     network get <address:port>         a page over TCP, in several ways
+//!     network ask <name:port> <text>     the name's address, and a datagram to it
+
+#[allow(unused_macros)]
+mod call;
+
+use call::call;
+use std::fs::{self, Permissions};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::PermissionsExt;
+use std::process::{Command, ExitCode, exit};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+use std::{env, io, thread};
+
+const FORK: usize = 57;
+const WAIT4: usize = 61;
+
+/// Longer than a server needs, also on a busy test machine.
+const LONG: Duration = Duration::from_secs(30);
+
+fn page(server: SocketAddr, path: &str) -> io::Result<String> {
+    let mut stream = TcpStream::connect(server)?;
+    assert_eq!(stream.peer_addr()?, server);
+    assert_ne!(stream.local_addr()?.port(), 0);
+    write!(stream, "GET {path} HTTP/1.0\r\n\r\n")?;
+    let mut page = String::new();
+    stream.read_to_string(&mut page)?;
+    Ok(page)
+}
+
+/// Nothing comes before the question, so the reader waits first.
+fn two_threads(server: SocketAddr) -> io::Result<()> {
+    let mut stream = TcpStream::connect_timeout(&server, LONG)?;
+    stream.set_read_timeout(Some(Duration::from_millis(50)))?;
+    let began = Instant::now();
+    let error = stream.read(&mut [0; 8]).expect_err("nothing was asked");
+    assert_eq!(error.kind(), ErrorKind::WouldBlock);
+    assert!(began.elapsed() >= Duration::from_millis(50));
+    stream.set_read_timeout(None)?;
+
+    let mut reader = stream.try_clone()?;
+    let (ready, started) = mpsc::channel();
+    let reading = thread::spawn(move || {
+        ready.send(()).expect("the main thread waits");
+        let mut page = Vec::new();
+        reader.read_to_end(&mut page).map(|_| page)
+    });
+    started.recv().expect("the thread runs");
+    thread::sleep(Duration::from_millis(100));
+    stream.write_all(b"GET /long HTTP/1.0\r\n\r\n")?;
+    let page = reading.join().expect("the thread is well")?;
+    println!("two threads: {} bytes", page.len());
+    Ok(())
+}
+
+fn without_waiting(server: SocketAddr) -> io::Result<()> {
+    let mut stream = TcpStream::connect(server)?;
+    stream.set_nodelay(true)?;
+    assert!(stream.nodelay()?);
+    stream.set_nonblocking(true)?;
+    let error = stream.read(&mut [0; 8]).expect_err("nothing was asked");
+    assert_eq!(error.kind(), ErrorKind::WouldBlock);
+    stream.write_all(b"GET /b HTTP/1.0\r\n\r\n")?;
+    stream.set_nonblocking(false)?;
+    let (mut seen, mut read) = ([0; 4], [0; 4]);
+    assert_eq!(stream.peek(&mut seen)?, 4);
+    stream.read_exact(&mut read)?;
+    assert_eq!((&seen, &read), (b"HTTP", b"HTTP"));
+    stream.shutdown(Shutdown::Both)?;
+    println!("without waiting: ok");
+    Ok(())
+}
+
+/// A copy of this program asks on the connection that it was given, and this one reads the answer.
+fn with_a_copy(server: SocketAddr) -> io::Result<()> {
+    let mut stream = TcpStream::connect(server)?;
+    // Each copy that ends leaves nothing behind in the network service, which has room for four at a time.
+    for _ in 0..6 {
+        let pid = call(FORK, [0; 6]);
+        if pid == 0 {
+            stream.set_read_timeout(Some(Duration::from_millis(10)))?;
+            let nothing = stream.read(&mut [0; 8]);
+            exit(i32::from(nothing.is_ok()));
+        }
+        assert_eq!(wait(pid), 0);
+    }
+    let pid = call(FORK, [0; 6]);
+    if pid == 0 {
+        exit(i32::from(
+            stream.write_all(b"GET /copy HTTP/1.0\r\n").is_err(),
+        ));
+    }
+    assert_eq!(wait(pid), 0);
+    stream.write_all(b"\r\n")?;
+    let mut page = String::new();
+    stream.read_to_string(&mut page)?;
+    println!("the copy: {}", question(&page));
+    Ok(())
+}
+
+fn wait(pid: isize) -> i32 {
+    assert!(pid > 0, "fork: {pid}");
+    let mut status = 0i32;
+    let at = &raw mut status as usize;
+    call(WAIT4, [pid as usize, at, 0, 0, 0, 0]);
+    status
+}
+
+// A program that writes its question to its standard input, and then waits for the first bytes of the answer.
+std::arch::global_asm!(
+    ".pushsection .rodata",
+    "small_start:",
+    "xor edi, edi",
+    "lea rsi, [rip + 2f]",
+    "mov edx, 23",
+    "mov eax, 1",
+    "syscall",
+    "xor edi, edi",
+    "sub rsp, 16",
+    "mov rsi, rsp",
+    "mov edx, 4",
+    "xor eax, eax",
+    "syscall",
+    "lea edi, [rax - 4]",
+    "mov eax, 60",
+    "syscall",
+    "2: .ascii \"GET /other HTTP/1.0\\r\\n\\r\\n\"",
+    "small_end:",
+    ".popsection",
+);
+
+unsafe extern "C" {
+    static small_start: u8;
+    static small_end: u8;
+}
+
+/// An executable file for it.
+fn small_program() -> Vec<u8> {
+    const AT: u64 = 0x40_0000;
+    const HEADERS: u64 = 64 + 56;
+    // SAFETY: the two labels are the ends of the same read-only bytes.
+    let code = unsafe {
+        let (start, end) = (&raw const small_start, &raw const small_end);
+        std::slice::from_raw_parts(start, end.offset_from(start) as usize)
+    };
+    let mut file = b"\x7fELF\x02\x01\x01".to_vec();
+    file.resize(16, 0);
+    let mut put = |value: u64, size: usize| file.extend(&value.to_le_bytes()[..size]);
+    // For x86-64, starting behind the headers, with one of the second kind and none of the third.
+    let header = [
+        (2, 2),
+        (62, 2),
+        (1, 4),
+        (AT + HEADERS, 8),
+        (64, 8),
+        (0, 8),
+        (0, 4),
+    ];
+    let sizes = [(64, 2), (56, 2), (1, 2), (64, 2), (0, 2), (0, 2)];
+    let size = HEADERS + code.len() as u64;
+    let segment = [
+        (1, 4),
+        (5, 4),
+        (0, 8),
+        (AT, 8),
+        (AT, 8),
+        (size, 8),
+        (size, 8),
+        (4096, 8),
+    ];
+    for (value, size) in header.into_iter().chain(sizes).chain(segment) {
+        put(value, size);
+    }
+    file.extend(code);
+    file
+}
+
+/// Another program gets the connection as its standard input, as from a server that starts one for each.
+fn with_another_program(server: SocketAddr) -> io::Result<()> {
+    let mut stream = TcpStream::connect(server)?;
+    fs::write("./small", small_program())?;
+    fs::set_permissions("./small", Permissions::from_mode(0o755))?;
+    let input = OwnedFd::from(stream.try_clone()?);
+    let status = Command::new("./small").stdin(input).status()?;
+    let mut page = String::from("HTTP");
+    stream.read_to_string(&mut page)?;
+    println!("another program: {status}, {}", question(&page));
+    Ok(())
+}
+
+/// The server says what it was asked.
+fn question(page: &str) -> &str {
+    page.lines().nth(4).unwrap_or(page)
+}
+
+fn get(server: SocketAddr) -> io::Result<()> {
+    println!("{}", question(&page(server, "/a")?));
+    two_threads(server)?;
+    without_waiting(server)?;
+    with_a_copy(server)?;
+    with_another_program(server)?;
+    let nobody = SocketAddr::new(server.ip(), 81);
+    println!(
+        "nobody there: {:?}",
+        page(nobody, "/").map_err(|e| e.kind())
+    );
+    let own = TcpListener::bind("0.0.0.0:8080").map(|_| ());
+    println!("listen: {:?}", own.map_err(|e| e.kind()));
+    Ok(())
+}
+
+fn ask(name: &str, text: &str) -> io::Result<()> {
+    let server = name
+        .to_socket_addrs()?
+        .next()
+        .ok_or(ErrorKind::AddrNotAvailable)?;
+    println!("{name} is {server}");
+    let socket = UdpSocket::bind("0.0.0.0:0")?;
+    socket.set_read_timeout(Some(LONG))?;
+    let mut buffer = [0; 100];
+    socket.send_to(text.as_bytes(), server)?;
+    let (length, from) = socket.recv_from(&mut buffer)?;
+    println!("{from}: {}", String::from_utf8_lossy(&buffer[..length]));
+
+    let socket = UdpSocket::bind("0.0.0.0:0")?;
+    socket.set_read_timeout(Some(LONG))?;
+    socket.connect(server)?;
+    socket.send(b"again")?;
+    // Only as much as fits. The rest of the datagram is gone.
+    let length = socket.recv(&mut buffer[..8])?;
+    println!("connected: {}", String::from_utf8_lossy(&buffer[..length]));
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let arguments: Vec<String> = env::args().skip(1).collect();
+    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    let address = |text: &str| text.parse().expect("an address and a port");
+    let done = match arguments[..] {
+        ["get", server] => get(address(server)),
+        ["ask", name, text] => ask(name, text),
+        _ => panic!("usage: get <address:port> | ask <name:port> <text>"),
+    };
+    match done {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            println!("failed: {:?}", e.kind());
+            ExitCode::FAILURE
+        }
+    }
+}

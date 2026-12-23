@@ -24,9 +24,11 @@ mod file_calls;
 mod files;
 mod fork;
 mod host;
+mod inet;
 mod layout;
 mod locks;
 mod memory;
+mod network;
 mod pair_calls;
 mod paths;
 mod process;
@@ -55,6 +57,7 @@ pub use host::{
     Target, WINDOW_SERVER,
 };
 pub use memory::{AddressSpace, Mapping, Range, SharedFile};
+pub use network::{NetError, NetSocket, NetState, Network, Phase, Remote, Transport};
 pub use process::{Config, LoadError, Outcome, Process, Program, Registers, Start};
 pub use signal_calls::Fault;
 pub use signals::{Detail, Info};

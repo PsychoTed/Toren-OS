@@ -188,7 +188,7 @@ impl World {
 
     fn receive(&mut self, id: Socket) -> Result<Vec<u8>, u32> {
         let mut out = vec![0; DATA_MAX];
-        let count = self.stack.receive(id, &mut out)?;
+        let count = self.stack.receive(id, &mut out, false)?;
         out.truncate(count);
         Ok(out)
     }
@@ -205,9 +205,14 @@ fn a_question_and_its_answer() {
     let id = w.connect(APP);
     assert_eq!(w.send(id, b"early"), Err(ERR_WAIT));
     assert_eq!(w.receive(id), Err(ERR_WAIT));
+    let first = w.state(id);
     w.run(100 * MS);
     let state = w.state(id);
     assert_eq!((state.state, state.can), (CONNECTED, CAN_WRITE));
+    assert_ne!((state.came, state.went), (first.came, first.went));
+    let [own, other] = w.stack.addresses(id).map(|at| decode_remote(&at).unwrap());
+    assert_eq!((own.0, own.1 >= 0xc000), (GIVEN.octets(), true));
+    assert_eq!(other.0, OUTSIDE.octets());
     assert_eq!(w.send(id, b"question"), Ok(8));
     w.run(100 * MS);
     let mut question = [0; 100];
@@ -216,8 +221,15 @@ fn a_question_and_its_answer() {
     w.far(far).send_slice(b"answer").unwrap();
     w.far(far).close();
     w.run(100 * MS);
-    assert_eq!(w.state(id).waiting, 6);
+    let answered = w.state(id);
+    assert_eq!(answered.waiting, 6);
+    assert_ne!(answered.came, state.came);
+    let mut out = [0; 4];
+    assert_eq!(w.stack.receive(id, &mut out, true), Ok(4));
+    assert_eq!(&out, b"answ");
     assert_eq!(w.receive(id).unwrap(), b"answer");
+    // What the owner does itself is not news.
+    assert_eq!(w.state(id).came, answered.came);
     // The end, as often as somebody asks.
     assert_eq!(w.receive(id).unwrap(), b"");
     assert_eq!(w.state(id).can, CAN_READ | CAN_WRITE);
@@ -420,6 +432,24 @@ fn only_what_the_owner_does_not_know_is_news() {
     w.far(far).close();
     w.run(100 * MS);
     assert_eq!(w.news(), [id]);
+}
+
+#[test]
+fn small_pieces_go_at_once_when_the_program_wants_it() {
+    for (options, at_once) in [(0, 1), (crate::protocol::NO_DELAY, 2)] {
+        let mut w = World::new();
+        let (id, far) = w.pair();
+        w.stack.set_options(id, options).unwrap();
+        // The other side waits a little with its answer to the first one.
+        for piece in [b"a", b"b"] {
+            w.send(id, piece).unwrap();
+            w.step();
+        }
+        assert_eq!(w.far(far).recv_queue(), at_once);
+        w.run(100 * MS);
+        assert_eq!(w.far(far).recv_queue(), 2);
+        assert_eq!(w.stack.set_options(id, 2), Err(ERR_MALFORMED));
+    }
 }
 
 #[test]

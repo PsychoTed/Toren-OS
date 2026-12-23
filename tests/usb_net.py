@@ -2,7 +2,8 @@
 """A USB network adapter brings Toren online, also after it was unplugged and plugged in again
 and after the USB driver was started again.
 
-Then a page is fetched over TCP.
+Then a page is fetched over TCP, by the shell and by a Linux program (linux/tests/programs/network.rs), which may only
+reach this network with `--home`.
 
     usb_net.py <QEMU monitor socket> <serial log> [driver-vm-usb]
 
@@ -21,9 +22,18 @@ from pathlib import Path
 PROMPT = b"toren:/>"
 ONLINE = b"net-service: online as 10.0.2.15/24"
 ROUTER = "10.0.2.2"
-KEYS = {" ": "spc", ".": "dot", "/": "slash", ":": "shift-semicolon"}
+KEYS = {" ": "spc", ".": "dot", "/": "slash", ":": "shift-semicolon", "-": "minus"}
 # tests/http_answer.py, and an address in the same network where nobody is.
 SERVER = "10.0.2.100"
+
+LINUX = """GET /a HTTP/1.0
+two threads: 201441 bytes
+without waiting: ok
+the copy: GET /copy HTTP/1.0
+another program: exit status: 0, GET /other HTTP/1.0
+nobody there: Err(ConnectionRefused)
+listen: Err(PermissionDenied)
+toren:/>"""
 
 
 def main():
@@ -76,6 +86,15 @@ def main():
             if [int(number) for number, _ in lines] != list(range(200)) or any(len(x) != 1000 for _, x in lines):
                 raise ValueError(f"the long page came with {len(lines)} whole lines of 200")
 
+        def linux():
+            start = command(f"linux linux-network get {SERVER}:80")
+            wait_for(rb"\nfailed: PermissionDenied\n(.*\n)*toren:/>", start, 30)
+            start = command(f"linux --home linux-network get {SERVER}:80")
+            end = wait_for(rb"\ntoren:/>", start, 60)
+            output = text()[start:end].decode(errors="replace").split("\n", 1)[1]
+            if output.rstrip() != LINUX:
+                raise ValueError(f"the Linux program wrote\n{output}")
+
         def online(start):
             if guest:
                 wait_for(rb"linux: driver-vm: carrier 1", start, 180)
@@ -87,6 +106,9 @@ def main():
             print("online, four answers")
             fetch()
             print("a short page and a long one over TCP")
+            if not guest:
+                linux()
+                print("the same for a Linux program")
             start = len(text())
             send("device_del adapter")
             start = wait_for(b"net-service: no network device", start, 30)

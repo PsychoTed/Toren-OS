@@ -114,8 +114,10 @@ extern "C" fn kmain2() -> ! {
     // which is reclaimed below and then reused (DOS-169).
     let gui_demo = has("gui-demo");
     let gui_desktop = has("gui-desktop");
-    if has("install") {
-        fs::set_install_boot();
+    // With both, the one that erases nothing.
+    let update = has("update");
+    if update || has("install") {
+        fs::set_install_boot(update);
     }
     let mark = |stage| {
         if trace {
@@ -165,6 +167,8 @@ extern "C" fn kmain2() -> ! {
     #[cfg(not(feature = "selftest"))]
     let _ = acpi_reclaimed;
     mark("ACPI memory reclaim done");
+    // Now all memory is there, and no program has started.
+    mm::frame::set_reserve(mm::reserve());
     apply_boot_conf();
     if skip_pci {
         crate::println!("Boot: PCI skipped (pci=off)");
@@ -349,7 +353,7 @@ fn banner() {
         Color::Dim,
         "Free RAM: {} MiB · reserved for the system: {} MiB · W^X: {}\n",
         s.phys_free / (1024 * 1024),
-        mm::reserve() * mm::PAGE_SIZE / (1024 * 1024),
+        mm::reserve().pages() * mm::PAGE_SIZE / (1024 * 1024),
         if audit.ok() { "ok" } else { "VIOLATED" }
     );
 }

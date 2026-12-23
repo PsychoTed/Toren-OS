@@ -3,6 +3,7 @@
 
 use super::heap::{MAP_ON_DEMAND, MAP_WRITE};
 use super::link::{Link, Shared};
+use super::network::Net;
 use super::threads::Threads;
 use super::{PAGE, SHARED};
 use crate::files::Service;
@@ -17,14 +18,15 @@ use core::ops::Range;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE};
 use libtoren::{
-    Deadline, Endpoint, Error, Handle, KILL_ON_CLOSE, Message, OwnedHandle, SpawnGrant, clock_get,
-    console_size, console_write, debug_write, file_time_ns, flags, process_clone, rights, window,
+    Deadline, Endpoint, Error, Handle, KILL_ON_CLOSE, MAX_GRANTS, Message, OwnedHandle, SpawnGrant,
+    clock_get, console_size, console_write, debug_write, file_time_ns, flags, process_clone,
+    rights, window,
 };
 use linux_image::input::{Input, Mode};
 use toren_linux::shared::{Member, is_in_memory};
 use toren_linux::{
-    Bases, Clock, Exception, ExtendedState, Host, HostError, Node, Protection, Registers,
-    SharedFile, Source, Spawn, Stream, Terminal,
+    Bases, Clock, Exception, ExtendedState, Host, HostError, NetSocket, Network, Node, Protection,
+    Registers, SharedFile, Source, Spawn, Stream, Terminal,
 };
 
 /// The most that the kernel maps in one call.
@@ -63,8 +65,9 @@ impl Start {
     }
 }
 
-/// The handles of a copy: for the service, its notification, and the [`Capabilities`].
-static HANDLES: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
+/// The handles of a copy: for the service, its notification, the [`Capabilities`], and the network. The last two
+/// are only there if this process has them. Then come the sockets for the network.
+static HANDLES: [AtomicU32; MAX_GRANTS] = [const { AtomicU32::new(0) }; MAX_GRANTS];
 
 pub struct Toren {
     pages: Pages,
@@ -80,6 +83,7 @@ pub struct Toren {
     /// What the user types.
     input: &'static Input,
     pub threads: Threads,
+    pub net: Net,
     /// When the library wants to look again ([`Host::interrupt_at`]), and whether that has changed
     /// since the threads that sleep were told.
     pub deadline: u64,
@@ -161,10 +165,13 @@ impl Service for FileService {
         let at = window(SHARED);
         // SAFETY: nothing else uses this part of the window, and only one thread at a time uses the
         // files.
-        let pages = unsafe { libtoren::mem_map_object(memory.handle(), at, false) }.ok()?;
-        let whole = pages == SHARED_PAGES && copy_shared(at, buf);
+        unsafe {
+            libtoren::mem_map_object_part(memory.handle(), at, false, 0, SHARED_PAGES as u32)
+        }
+        .ok()?;
+        let whole = copy_shared(at, buf);
         // SAFETY: just mapped, and `copy_shared` left no references.
-        unsafe { libtoren::mem_unmap(at, pages * PAGE) }.ok()?;
+        unsafe { libtoren::mem_unmap(at, SHARED_PAGES * PAGE) }.ok()?;
         whole.then_some(len)
     }
 }
@@ -232,6 +239,7 @@ impl Toren {
         capabilities: Capabilities,
         input: &'static Input,
         threads: Threads,
+        net: Net,
     ) -> Toren {
         Toren {
             pages: Pages::default(),
@@ -242,6 +250,7 @@ impl Toren {
             output: Default::default(),
             input,
             threads,
+            net,
             deadline: u64::MAX,
             deadline_is_new: false,
             yields: false,
@@ -249,7 +258,13 @@ impl Toren {
     }
 
     /// Start a copy of this process as `process` of the group. It goes on in `threads::go_on`.
-    pub fn copy(&mut self, process: u32, start: Start) -> Result<(), HostError> {
+    /// It gets `sockets`, as many as there is room for.
+    pub fn copy(
+        &mut self,
+        process: u32,
+        start: Start,
+        sockets: Vec<NetSocket>,
+    ) -> Result<(), HostError> {
         let [service, wake] = self.shared.link().access(process);
         let Capabilities {
             files,
@@ -265,43 +280,55 @@ impl Toren {
             flags: flags::TRANSFERABLE,
         };
         let page = rights::READ | rights::WRITE | rights::MAP;
-        let own = |name, handle: &OwnedHandle, rights| SpawnGrant {
-            name,
-            handle: handle.handle(),
-            rights,
+        let requests = SpawnGrant {
+            name: "requests",
+            handle: service.handle(),
+            rights: rights::SEND | rights::GRANT,
             flags: 0,
         };
         // In the order of `HANDLES`.
         let mut grants = Vec::from([
-            own("requests", &service, rights::SEND | rights::GRANT),
-            own("wake", &wake, rights::SEND | rights::RECEIVE),
+            requests,
+            // The network service raises it too.
+            pass("wake", wake.handle(), rights::SEND | rights::RECEIVE),
             pass("files", files, rights::SEND),
             pass("new-code", new_code, rights::EXECUTE),
             pass("copier", copier, rights::EXECUTE),
             pass("input", input, page),
         ]);
         grants.extend(console.map(|console| pass("console", console, rights::WRITE)));
+        let net = self.net.service();
+        grants.extend(net.map(|net| pass("net", net, rights::SEND)));
+        let sockets = self.net.hand_over(sockets, MAX_GRANTS - grants.len());
+        let sockets = sockets.into_iter();
+        grants.extend(sockets.map(|door| pass("socket", door, rights::SEND | rights::GRANT)));
         self.start = Some(start);
         let at = self.threads.copy_start();
         // SAFETY: the copy starts on the stack of this thread's place, of which it needs nothing. The
         // lock is held, so the state is whole, and `become_copy` replaces the handles.
         let child = unsafe { process_clone(copier, at, KILL_ON_CLOSE, &grants, &HANDLES) };
         self.start = None;
+        self.net.handed_over();
         let child = child.map_err(host_error)?;
         self.shared.link().started(process, child);
         Ok(())
     }
 
     /// In the copy: use the handles that it got.
-    pub fn become_copy(&mut self, pid: u32) -> Result<(), Error> {
-        let [service, wake, files, new_code, copier, input, console, ..] = &HANDLES;
+    /// `sockets`: those for the network that its program holds.
+    pub fn become_copy(&mut self, pid: u32, sockets: &[NetSocket]) -> Result<(), Error> {
+        let [service, wake, files, new_code, copier, input, others @ ..] = &HANDLES;
         let handle = |at: &AtomicU32| Handle::from_raw(at.load(Ordering::Relaxed));
+        let mut others = others.iter().map(handle);
+        let mut next = |had: Option<Handle>| had.and_then(|_| others.next()).transpose();
+        let console = next(self.capabilities.console)?;
+        let net = next(self.net.service())?;
         self.capabilities = Capabilities {
             files: handle(files)?,
             new_code: handle(new_code)?,
             copier: handle(copier)?,
             input: handle(input)?,
-            console: self.capabilities.console.and(handle(console).ok()),
+            console,
         };
         self.shared.became(
             handle(service)?,
@@ -309,6 +336,8 @@ impl Toren {
             pid,
             self.capabilities.files,
         );
+        let doors = others.map_while(|door| door.ok().map(OwnedHandle::from_received));
+        self.net.became(net, self.shared.wake(), doors, sockets);
         // SAFETY: the page was there before, and is not in the copy.
         unsafe { libtoren::mem_map_object(self.capabilities.input, window(super::INPUT), true)? };
         self.output = Default::default();
@@ -437,6 +466,11 @@ impl Host for Toren {
 
     fn processes(&mut self) -> &mut Shared {
         &mut self.shared
+    }
+
+    fn network(&mut self) -> Option<&mut dyn Network> {
+        self.net.service()?;
+        Some(&mut self.net)
     }
 
     fn read_memory(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), HostError> {
@@ -696,6 +730,7 @@ impl Host for Toren {
     fn is_ready(&mut self, source: Source) -> bool {
         match source {
             Source::ConsoleInput => self.input.is_ready(),
+            Source::NetChanged(socket, came, went) => self.net.has_changed(socket, [came, went]),
             source => self.shared.member.is_ready(source),
         }
     }

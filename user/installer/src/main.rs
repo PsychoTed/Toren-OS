@@ -14,6 +14,10 @@
 //! encrypted TFS in the Toren partition and open it again with each secret, write the new GPT,
 //! and read the table back. A crash before the last step leaves a disk without a partition table, never a
 //! table pointing at half-written partitions.
+//!
+//! In the "Update Toren OS" boot (`mode=update` before the other arguments, the shell's
+//! `update`) it replaces only the system on an installed disk (`target/update.rs`, ADR-0058
+//! step 1).
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
 
@@ -30,6 +34,9 @@ mod image;
 
 #[cfg_attr(not(target_os = "none"), allow(dead_code))] // the host runs only its tests
 mod secrets;
+
+#[cfg_attr(not(target_os = "none"), allow(dead_code))] // the host runs only its tests
+mod settings;
 
 #[cfg(target_os = "none")]
 mod ask;
@@ -119,6 +126,7 @@ mod target {
     use crate::gpt;
     use crate::image::{BLOCK, Image};
     use crate::service::{self, NewKeys, Service};
+    use crate::settings::Settings;
     use alloc::string::String;
     use alloc::vec;
     use core::fmt::Write;
@@ -153,6 +161,8 @@ mod target {
     /// bytes each, set like `TYPED`; zero = the default (`en`, `us`).
     static LANG: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     static KEYMAP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    /// `mode=update`, set like `TYPED`.
+    static UPDATE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
     fn pack(code: &str) -> u64 {
         let mut b = [0u8; 8];
@@ -170,6 +180,22 @@ mod target {
         }
     }
 
+    /// The boot settings of the running boot: what it was started with, or the defaults.
+    fn running_settings() -> Settings {
+        let (mut lang, mut keymap) = ([0; 8], [0; 8]);
+        let lang = unpack(
+            LANG.load(core::sync::atomic::Ordering::Acquire),
+            "en",
+            &mut lang,
+        );
+        let keymap = unpack(
+            KEYMAP.load(core::sync::atomic::Ordering::Acquire),
+            "us",
+            &mut keymap,
+        );
+        Settings::new(lang, keymap).unwrap_or_default()
+    }
+
     macro_rules! say {
         ($($arg:tt)*) => {{
             let mut text = String::new();
@@ -177,6 +203,9 @@ mod target {
             let _ = debug_write(&text);
         }};
     }
+
+    // After `say!`, which it uses.
+    mod update;
 
     fn run(start: Startup<'_>) -> u32 {
         let Some(block) = start.capability("block") else {
@@ -186,8 +215,8 @@ mod target {
             );
             return 2;
         };
-        // `argon2-kib=<budget> lang=<code> keymap=<code> <code> <typed>`, from the kernel's
-        // `install` command; the `key=value` words come first, in any order.
+        // `[mode=update] argon2-kib=<budget> lang=<code> keymap=<code> <code> <typed>`, from the
+        // kernel's `install` command; the `key=value` words come first, in any order.
         let mut args = start.args().trim();
         loop {
             let (word, rest) = args.split_once(' ').unwrap_or((args, ""));
@@ -195,6 +224,9 @@ mod target {
                 break;
             };
             match key {
+                "mode" if value == "update" => {
+                    UPDATE.store(true, core::sync::atomic::Ordering::Release)
+                }
                 "argon2-kib" => ARGON2_KIB.store(
                     value.parse().unwrap_or(0),
                     core::sync::atomic::Ordering::Release,
@@ -255,6 +287,9 @@ mod target {
         let args = core::str::from_utf8(&bytes[..*len]).unwrap_or("");
         let (expected, typed) = args.split_once(' ').unwrap_or((args, ""));
         let code = match Handle::from_raw(arg as u32) {
+            Ok(block) if UPDATE.load(core::sync::atomic::Ordering::Acquire) => {
+                update::update(block, expected, typed.trim())
+            }
             Ok(block) => install(block, expected, typed.trim()),
             Err(_) => 1,
         };
@@ -270,6 +305,9 @@ mod target {
         partitions: u32,
         model: String,
         driver: String,
+        /// The table is intact and has exactly the installer's two partitions. For the messages:
+        /// the partition server decides by itself what it serves (`gpt::installed_layout`).
+        installed: bool,
     }
 
     impl Disk {
@@ -316,7 +354,7 @@ mod target {
         if head.len() < DESCRIBE_HEADER {
             return Err(blockproto::ERR_MALFORMED);
         }
-        let disk = Disk {
+        let mut disk = Disk {
             sectors: u64_at(head, D_SECTORS),
             sector_size: u64::from(u32_at(head, D_SECTOR_SIZE)),
             table: head[D_TABLE],
@@ -324,7 +362,21 @@ mod target {
             partitions: u32_at(head, D_TOTAL),
             model: text(&head[D_MODEL..D_MODEL + 40]),
             driver: text(&head[D_DRIVER..D_DRIVER + 12]),
+            installed: false,
         };
+        let (records, _) = head[DESCRIBE_HEADER..].as_chunks::<RECORD>();
+        let is = |number: usize, kind: &gpt::Guid, range: (u64, u64)| {
+            records.get(number - 1).is_some_and(|r| {
+                u32_at(r, R_NUMBER) == number as u32
+                    && r[R_TYPE..R_TYPE + 16] == kind[..]
+                    && (u64_at(r, R_FIRST), u64_at(r, R_LAST)) == range
+            })
+        };
+        disk.installed = disk.table == blockproto::TABLE_GPT
+            && disk.status == 0
+            && disk.partitions == 2
+            && gpt::install_layout(disk.sector_size, disk.sectors)
+                .is_some_and(|l| is(1, &gpt::EFI_SYSTEM, l.esp) && is(2, &gpt::TOREN_TFS, l.toren));
         if !list {
             return Ok(disk);
         }
@@ -354,12 +406,7 @@ mod target {
             disk.partitions
         );
         let count = u32_at(head, D_COUNT) as usize;
-        for r in head[DESCRIBE_HEADER..]
-            .as_chunks::<RECORD>()
-            .0
-            .iter()
-            .take(count.min(blockproto::RECORDS_MAX))
-        {
+        for r in records.iter().take(count.min(blockproto::RECORDS_MAX)) {
             let mut kind = [0u8; 16];
             kind.copy_from_slice(&r[R_TYPE..R_TYPE + 16]);
             let name = if r[R_MBR_TYPE] != 0 {
@@ -466,18 +513,8 @@ mod target {
             );
             return 2;
         }
-        let image = match Image::parse(IMAGE) {
-            Ok(image) if image.blocks * BLOCK as u64 == gpt::ESP_BYTES => image,
-            Ok(_) => {
-                say!(
-                    "installer: FAIL the built-in ESP image has the wrong size: nothing written\n"
-                );
-                return 3;
-            }
-            Err(why) => {
-                say!("installer: FAIL {why}: nothing written\n");
-                return 3;
-            }
+        let Some(image) = esp_image() else {
+            return 3;
         };
         let Some(params) = argon2_params() else {
             say!(
@@ -547,6 +584,89 @@ mod target {
         }
     }
 
+    /// The built-in ESP image; `None` (after a message) when it is missing or wrong.
+    fn esp_image() -> Option<Image<'static>> {
+        match Image::parse(IMAGE) {
+            Ok(image) if image.blocks * BLOCK as u64 == gpt::ESP_BYTES => Some(image),
+            Ok(_) => {
+                say!(
+                    "installer: FAIL the built-in ESP image has the wrong size: nothing written\n"
+                );
+                None
+            }
+            Err(why) => {
+                say!("installer: FAIL {why}: nothing written\n");
+                None
+            }
+        }
+    }
+
+    const ESP_IO: &str = "disk error in the EFI system partition";
+
+    /// Call `each` with the image's data from block `from` on, in pieces of at most 16 blocks.
+    fn pieces(
+        image: &Image<'_>,
+        from: u64,
+        mut each: impl FnMut(u64, &[u8]) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        let zeros = vec![0u8; 16 * BLOCK];
+        for run in image.runs() {
+            let mut at = run.first.max(from);
+            let end = run.first + run.count;
+            while at < end {
+                let n = (end - at).min(16);
+                let len = n as usize * BLOCK;
+                let data = match run.data {
+                    Some(data) => {
+                        let off = (at - run.first) as usize * BLOCK;
+                        &data[off..off + len]
+                    }
+                    None => &zeros[..len],
+                };
+                each(at, data)?;
+                at += n;
+            }
+        }
+        Ok(())
+    }
+
+    /// Write the image from block `from` on, flush, and compare it with what reads back.
+    fn write_image(
+        esp: &mut BlockClient,
+        image: &Image<'_>,
+        from: u64,
+    ) -> Result<(), &'static str> {
+        pieces(image, from, |at, data| {
+            esp.write(at, data).map_err(|_| ESP_IO)
+        })?;
+        esp.flush().map_err(|_| ESP_IO)?;
+        let mut back = vec![0u8; 16 * BLOCK];
+        pieces(image, from, |at, data| {
+            let back = &mut back[..data.len()];
+            esp.read(at, back).map_err(|_| ESP_IO)?;
+            if back != data {
+                return Err("the EFI system partition does not read back as written");
+            }
+            Ok(())
+        })
+    }
+
+    /// Write one block, flush, and compare it with what reads back.
+    fn write_block(
+        esp: &mut BlockClient,
+        number: u64,
+        data: &[u8; BLOCK],
+    ) -> Result<(), &'static str> {
+        esp.write(number, data).map_err(|_| ESP_IO)?;
+        esp.flush().map_err(|_| ESP_IO)?;
+        let mut back = vec![0u8; BLOCK];
+        esp.read(number, &mut back).map_err(|_| ESP_IO)?;
+        if back != data {
+            return Err("the EFI system partition does not read back as written");
+        }
+        Ok(())
+    }
+
     fn request(block: Handle, op: u32, payload: &[u8]) -> Result<(), &'static str> {
         call(&Endpoint(block), op, payload, None, &mut [])
             .map(|_| ())
@@ -579,74 +699,21 @@ mod target {
         if esp.block_count() != image.blocks {
             return Err("the ESP has an unexpected size");
         }
-        let zeros = vec![0u8; 16 * BLOCK];
-        let mut back = vec![0u8; 16 * BLOCK];
-        let io = |_| "disk error in the EFI system partition";
-        for run in image.runs() {
-            let mut at = run.first;
-            let end = run.first + run.count;
-            while at < end {
-                let n = (end - at).min(16);
-                let len = n as usize * BLOCK;
-                let from = match run.data {
-                    Some(data) => {
-                        let off = (at - run.first) as usize * BLOCK;
-                        &data[off..off + len]
-                    }
-                    None => &zeros[..len],
-                };
-                esp.write(at, from).map_err(io)?;
-                at += n;
-            }
-        }
-        esp.flush().map_err(io)?;
-        for run in image.runs() {
-            let mut at = run.first;
-            let end = run.first + run.count;
-            while at < end {
-                let n = (end - at).min(16);
-                let len = n as usize * BLOCK;
-                esp.read(at, &mut back[..len]).map_err(io)?;
-                let want = match run.data {
-                    Some(data) => {
-                        let off = (at - run.first) as usize * BLOCK;
-                        &data[off..off + len]
-                    }
-                    None => &zeros[..len],
-                };
-                if back[..len] != *want {
-                    return Err("the EFI system partition does not read back as written");
-                }
-                at += n;
-            }
-        }
-        drop(esp);
+        write_image(&mut esp, image, 0)?;
 
         // 2b. The boot tier (ADR-0028): the language and keyboard layout the unlock prompt
         // needs, written over the image's default `toren/boot.conf` in place, read back.
-        let (mut lang, mut keymap) = ([0; 8], [0; 8]);
-        let lang = unpack(
-            LANG.load(core::sync::atomic::Ordering::Acquire),
-            "en",
-            &mut lang,
-        );
-        let keymap = unpack(
-            KEYMAP.load(core::sync::atomic::Ordering::Acquire),
-            "us",
-            &mut keymap,
-        );
+        let settings = running_settings();
         let (number, conf) = image
-            .boot_conf(lang, keymap)
+            .boot_conf(&settings)
             .ok_or("the boot settings (language, keyboard layout) are not valid")?;
-        let mut esp = BlockClient::open_with(block, &PART_ESP.to_le_bytes())?;
-        esp.write(number, &conf).map_err(io)?;
-        esp.flush().map_err(io)?;
-        esp.read(number, &mut back[..BLOCK]).map_err(io)?;
-        if back[..BLOCK] != conf {
-            return Err("the boot settings do not read back as written");
-        }
+        write_block(&mut esp, number, &conf)?;
         drop(esp);
-        say!("installer: boot settings: language {lang}, keyboard {keymap}\n");
+        say!(
+            "installer: boot settings: language {}, keyboard {}\n",
+            settings.get("lang").unwrap_or("?"),
+            settings.get("keymap").unwrap_or("?")
+        );
 
         // 3. TFS in the Toren partition (encrypted unless the person chose otherwise), then
         // opened again (with each secret).

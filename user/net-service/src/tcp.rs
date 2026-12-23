@@ -3,8 +3,8 @@
 //! connection ended, and the limits. No system calls: `crate::doors` gives them to the programs.
 
 use crate::protocol::{
-    CAN_READ, CAN_WRITE, CONNECTED, CONNECTING, ENDED, ERR_BUSY, ERR_NOT_CONNECTED, ERR_OFFLINE,
-    ERR_REFUSED, ERR_RESET, ERR_TIMEOUT, ERR_WAIT, SocketState, UNCONNECTED,
+    CAN_READ, CAN_WRITE, CONNECTED, CONNECTING, ENDED, ERR_BUSY, ERR_MALFORMED, ERR_NOT_CONNECTED,
+    ERR_OFFLINE, ERR_REFUSED, ERR_RESET, ERR_TIMEOUT, ERR_WAIT, NO_DELAY, SocketState, UNCONNECTED,
 };
 use alloc::vec::Vec;
 use smoltcp::iface::{Interface, SocketHandle, SocketSet};
@@ -47,6 +47,8 @@ struct Connection {
     /// What the owner knows: the bytes that wait, and whether there is room to send.
     seen: (usize, bool),
     changed: bool,
+    /// `came` and `went` of the state.
+    changes: [u32; 2],
     /// The owner is gone; the connection goes at this time at the latest.
     goodbye: Option<u64>,
 }
@@ -97,6 +99,7 @@ impl Connections {
             state: State::Closed,
             seen: (0, false),
             changed: false,
+            changes: [0; 2],
             goodbye: None,
         });
         Ok(id)
@@ -127,7 +130,7 @@ impl Connections {
         }
         let connection = self.0[id].as_mut().ok_or(ERR_NOT_CONNECTED)?;
         if connection.phase != Phase::Unconnected {
-            return Err(crate::protocol::ERR_MALFORMED);
+            return Err(ERR_MALFORMED);
         }
         let socket = sockets.get_mut::<Socket<'_>>(connection.socket);
         let to = IpEndpoint::new(IpAddress::Ipv4(remote.0), remote.1);
@@ -138,6 +141,21 @@ impl Connections {
         connection.phase = Phase::Connecting(now.saturating_add(CONNECT_NS));
         connection.state = socket.state();
         connection.remote = remote.0;
+        Ok(())
+    }
+
+    pub fn set_options(
+        &mut self,
+        id: usize,
+        sockets: &mut SocketSet<'_>,
+        options: u32,
+    ) -> Result<(), u32> {
+        let connection = self.0[id].as_ref().ok_or(ERR_NOT_CONNECTED)?;
+        if options & !NO_DELAY != 0 {
+            return Err(ERR_MALFORMED);
+        }
+        let socket = sockets.get_mut::<Socket<'_>>(connection.socket);
+        socket.set_nagle_enabled(options & NO_DELAY == 0);
         Ok(())
     }
 
@@ -167,12 +185,17 @@ impl Connections {
         id: usize,
         sockets: &mut SocketSet<'_>,
         out: &mut [u8],
+        peek: bool,
     ) -> Result<usize, u32> {
         let connection = self.0[id].as_mut().ok_or(ERR_NOT_CONNECTED)?;
         let socket = sockets.get_mut::<Socket<'_>>(connection.socket);
         let result = match connection.phase {
             // What came before the end can still be read.
-            _ if socket.can_recv() => socket.recv_slice(out).map_err(|_| ERR_NOT_CONNECTED),
+            _ if socket.can_recv() => match peek {
+                true => socket.peek_slice(out),
+                false => socket.recv_slice(out),
+            }
+            .map_err(|_| ERR_NOT_CONNECTED),
             Phase::Unconnected => Err(ERR_NOT_CONNECTED),
             Phase::Connecting(_) => Err(ERR_WAIT),
             Phase::Ended(0) => Ok(0),
@@ -214,6 +237,8 @@ impl Connections {
             can: if read { CAN_READ } else { 0 } | if write { CAN_WRITE } else { 0 },
             waiting: socket.recv_queue() as u32,
             room: (socket.send_capacity() - socket.send_queue()) as u32,
+            came: connection.changes[0],
+            went: connection.changes[1],
         })
     }
 
@@ -269,8 +294,10 @@ impl Connections {
             socket.set_timeout(unanswered.then_some(ANSWER));
             let seen = connection.seen;
             connection.look(socket);
-            let more = connection.seen.0 > seen.0 || connection.seen.1 && !seen.1;
-            connection.changed |= news || more;
+            connection.note([
+                news || connection.seen.0 > seen.0,
+                news || connection.seen.1 && !seen.1,
+            ]);
 
             let Some(until) = connection.goodbye else {
                 continue;
@@ -293,7 +320,7 @@ impl Connections {
             if matches!(connection.phase, Phase::Connecting(_) | Phase::Connected) {
                 sockets.get_mut::<Socket<'_>>(connection.socket).abort();
                 connection.phase = Phase::Ended(ERR_OFFLINE);
-                connection.changed = true;
+                connection.note([true; 2]);
             }
         }
     }
@@ -332,12 +359,29 @@ impl Connections {
         times.flatten().min()
     }
 
+    /// The own address and port, and the other side's.
+    pub fn addresses(&self, id: usize, sockets: &SocketSet<'_>) -> [Option<IpEndpoint>; 2] {
+        let Some(connection) = &self.0[id] else {
+            return [None; 2];
+        };
+        let socket = sockets.get::<Socket<'_>>(connection.socket);
+        [socket.local_endpoint(), socket.remote_endpoint()]
+    }
+
     pub fn owner(&self, id: usize) -> Option<u64> {
         self.0[id].as_ref().map(|connection| connection.owner)
     }
 }
 
 impl Connection {
+    /// There is something new to receive, or room to send.
+    fn note(&mut self, news: [bool; 2]) {
+        for (count, new) in self.changes.iter_mut().zip(news) {
+            *count = count.wrapping_add(new.into());
+            self.changed |= new;
+        }
+    }
+
     /// The owner is told what there is now, so only what comes later is news.
     fn look(&mut self, socket: &Socket<'_>) {
         self.seen = (socket.recv_queue(), socket.can_send());

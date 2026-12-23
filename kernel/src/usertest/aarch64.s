@@ -225,9 +225,9 @@ program mem
     sys 4, x9, #4096, #1
     want 5
     step
-    load x9, 0x1001000
+    mov x9, #0x10000000000
     sys 4, x20, x9, #1
-    want 5
+    want 4
     step
     // Ranges and counts that cannot be represented (DOS-070, DOS-229).
     sys 4, #-4096, #4096, #1
@@ -235,7 +235,7 @@ program mem
     sys 5, x19, #-4096
     want 5
     sys 21, #-1
-    want 5
+    want 4
     sys 24, #0, x19, #-1
     want 5
     sys 23, #0, x19, #-1

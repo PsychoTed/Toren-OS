@@ -196,7 +196,11 @@ fn start_module(name: &str, terminal: &crate::mm::tryarc::TryArc<Terminal>, wind
         fsread.as_ref().map_or(0, |i| i.len()),
         rhai.as_ref().map_or(0, |i| i.len()),
         if script { " script=json" } else { "" },
-        if crate::fs::install_boot() { " install" } else { "" },
+        match (crate::fs::install_boot(), crate::fs::update_boot()) {
+            (true, true) => " update",
+            (true, false) => " install",
+            _ => "",
+        },
     );
     let mut files = alloc::vec::Vec::new();
     files.try_reserve_exact(3).map_err(|_| Error::NoMemory)?;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The sockets as capabilities (ADR-0053). Every socket has an endpoint of its own, a door: the
-//! kernel tells when the last holder of its capability is gone, and the socket ends with it.
+//! kernel tells when the last holder of its capability is gone, and the socket ends with it. Processes that
+//! share a socket have a door each (`SHARE`), so that what one of them leaves behind goes when it ends.
 
 use crate::protocol as np;
 use crate::server::{CLIENT, answer, fail, random};
@@ -12,7 +13,11 @@ use libtoren::{Endpoint, Error, Message, Notification, OwnedHandle, ReplyToken, 
 
 /// The lowest bit that a door raises on the service's notification. The bits below are the
 /// server's; the doors share the others.
-const FIRST_BIT: u32 = 2;
+const FIRST_BIT: u32 = 3;
+/// All of them: more than one for a socket that is shared.
+const DOORS: usize = SOCKETS + 32;
+/// Those of one program, with the ones that it started.
+const PROGRAM_DOORS: usize = 48;
 /// Calls through one door before the next one gets its turn.
 const TURN: usize = 16;
 /// Notifications of all sockets together. A program's table has 255 entries, and the sockets and
@@ -23,6 +28,8 @@ struct Door {
     endpoint: OwnedHandle,
     /// `None` when the link that it was on is gone.
     socket: Option<Socket>,
+    /// The badge of the program that opened it.
+    owner: u64,
     watchers: Vec<(OwnedHandle, u64)>,
 }
 
@@ -39,7 +46,7 @@ fn bit(id: usize) -> u64 {
 impl Doors {
     pub fn new() -> Self {
         Self {
-            doors: (0..SOCKETS).map(|_| None).collect(),
+            doors: (0..DOORS).map(|_| None).collect(),
             input: Box::new([0; MAX_MESSAGE]),
             output: Box::new([0; MAX_MESSAGE]),
         }
@@ -55,14 +62,13 @@ impl Doors {
         now: u64,
     ) {
         let opened = stack.ok_or(np::ERR_OFFLINE).and_then(|stack| {
-            let free = self.doors.iter().position(Option::is_none);
-            let id = free.ok_or(np::ERR_BUSY)?;
+            let id = self.free(owner)?;
             let mut port = [0; 2];
             if !random(&mut port) {
                 return Err(np::ERR_BUSY);
             }
             let socket = stack.open(kind, owner, port)?;
-            door(id, socket, wake)
+            door(id, Some(socket), owner, wake)
                 .map_err(|_| {
                     stack.release(socket, now);
                     np::ERR_BUSY
@@ -79,6 +85,30 @@ impl Doors {
         }
     }
 
+    /// The place for a new door of the program with the badge `owner`.
+    fn free(&self, owner: u64) -> Result<usize, u32> {
+        let doors = self.doors.iter().flatten();
+        let own = doors.filter(|door| door.owner == owner).count();
+        if owner != 0 && own >= PROGRAM_DOORS {
+            return Err(np::ERR_BUSY);
+        }
+        let free = self.doors.iter().position(Option::is_none);
+        free.ok_or(np::ERR_BUSY)
+    }
+
+    /// Answers `SHARE`: another door to the socket `socket` of `owner`.
+    fn share(&mut self, socket: Option<Socket>, owner: u64, wake: Notification, token: ReplyToken) {
+        let shared = self.free(owner).and_then(|id| {
+            let (door, sender) = door(id, socket, owner, wake).map_err(|_| np::ERR_BUSY)?;
+            self.doors[id] = Some(door);
+            Ok(sender)
+        });
+        match shared {
+            Ok(sender) => answer(CLIENT, token, &[], &[sender]),
+            Err(code) => fail(CLIENT, token, code),
+        }
+    }
+
     /// The link is gone, and the sockets with it. Their holders are told when they ask.
     pub fn offline(&mut self) {
         for door in self.doors.iter_mut().flatten() {
@@ -89,10 +119,10 @@ impl Doors {
 
     /// Tells the holders of `socket` that there is something new.
     pub fn ring(&mut self, socket: Socket) {
-        let mut doors = self.doors.iter_mut().flatten();
-        if let Some(door) = doors.find(|door| door.socket == Some(socket)) {
-            door.ring();
-        }
+        let doors = self.doors.iter_mut().flatten();
+        doors
+            .filter(|door| door.socket == Some(socket))
+            .for_each(Door::ring);
     }
 
     /// Answers the calls through the doors in `ready`, bits of the service's notification.
@@ -101,10 +131,11 @@ impl Doors {
         &mut self,
         ready: u64,
         mut stack: Option<&mut Stack>,
+        wake: Notification,
         now: u64,
     ) -> Result<u64, Error> {
         let mut more = 0;
-        for id in (0..SOCKETS).filter(|id| ready & bit(*id) != 0) {
+        for id in (0..DOORS).filter(|id| ready & bit(*id) != 0) {
             for turn in 0..=TURN {
                 let watchers = self.doors.iter().flatten();
                 let watchers = watchers.map(|door| door.watchers.len()).sum::<usize>();
@@ -120,15 +151,24 @@ impl Doors {
                 let token = match endpoint.recv(&mut message, libtoren::Deadline::Now) {
                     Ok(token) => token,
                     Err(Error::PeerDead) => {
-                        if let (Some(stack), Some(socket)) = (&mut stack, door.socket) {
+                        let socket = door.socket;
+                        self.doors[id] = None;
+                        let mut others = self.doors.iter().flatten();
+                        if let (Some(stack), Some(socket)) = (&mut stack, socket)
+                            && others.all(|door| door.socket != Some(socket))
+                        {
                             stack.release(socket, now);
                         }
-                        self.doors[id] = None;
                         break;
                     }
                     Err(Error::TimedOut | Error::WouldBlock) => break,
                     Err(error) => return Err(error),
                 };
+                if is_share(&message) {
+                    let (socket, owner) = (door.socket, door.owner);
+                    self.share(socket, owner, wake, token);
+                    continue;
+                }
                 let stack = stack.as_deref_mut().zip(door.socket);
                 let output = &mut self.output[HEADER_SIZE..];
                 let result = call(door, watchers, stack, &message, &token, output, now);
@@ -140,7 +180,12 @@ impl Doors {
 }
 
 /// A new door and the capability to it.
-fn door(id: usize, socket: Socket, wake: Notification) -> Result<(Door, OwnedHandle), Error> {
+fn door(
+    id: usize,
+    socket: Option<Socket>,
+    owner: u64,
+    wake: Notification,
+) -> Result<(Door, OwnedHandle), Error> {
     let root = Endpoint::create()?;
     let endpoint = root.handle().derive(rights::RECEIVE, 0)?;
     // `GRANT`: `WATCH` carries a notification.
@@ -152,7 +197,8 @@ fn door(id: usize, socket: Socket, wake: Notification) -> Result<(Door, OwnedHan
     Endpoint(endpoint.handle()).bind(Some((wake, bit(id))))?;
     let door = Door {
         endpoint,
-        socket: Some(socket),
+        socket,
+        owner,
         watchers: Vec::new(),
     };
     Ok((door, sender))
@@ -164,6 +210,14 @@ impl Door {
         self.watchers
             .retain(|(watcher, bits)| Notification(watcher.handle()).signal(*bits).is_ok());
     }
+}
+
+/// Without a capability, which [`call`] refuses.
+fn is_share(message: &Message<'_>) -> bool {
+    let share = (np::PROTOCOL, np::VERSION, 0, np::SHARE);
+    let packet = Packet::decode(message.bytes());
+    packet.is_ok_and(|p| (p.protocol, p.version, p.flags, p.op) == share && p.payload.is_empty())
+        && message.caps().next().is_none()
 }
 
 /// One call through `door`. `watchers`: those of all doors. Returns the length of the answer in
@@ -208,6 +262,9 @@ fn call(
             state: np::ENDED,
             reason: np::ERR_OFFLINE,
             can: np::CAN_READ | np::CAN_WRITE,
+            // Nobody counts that far.
+            came: u32::MAX,
+            went: u32::MAX,
             ..Default::default()
         };
         return match (packet.op, payload) {
@@ -233,16 +290,21 @@ fn call(
             let taken = stack.send(socket, data, chance, now)?;
             put(&(taken as u32).to_le_bytes())
         }
-        (np::RECEIVE, &[_, _, _, _]) => {
+        (np::RECEIVE | np::PEEK, &[_, _, _, _]) => {
             let most = u32_at(payload, 0).unwrap_or(0) as usize;
             // What the caller has no room for would be lost.
             let room = token.capacity().saturating_sub(HEADER_SIZE).min(out.len());
             if most == 0 || room == 0 {
                 return Err(np::ERR_MALFORMED);
             }
-            stack.receive(socket, &mut out[..most.min(room)])
+            stack.receive(socket, &mut out[..most.min(room)], packet.op == np::PEEK)
         }
         (np::STATE, []) => put(&stack.state(socket)?.encode()),
+        (np::ADDRESS, []) => put(stack.addresses(socket).as_flattened()),
+        (np::OPTIONS, &[_, _, _, _]) => {
+            let options = u32_at(payload, 0).unwrap_or(0);
+            stack.set_options(socket, options).map(|()| 0)
+        }
         (np::FINISH, []) => stack.finish(socket).map(|()| 0),
         _ => Err(np::ERR_MALFORMED),
     }

@@ -14,7 +14,7 @@
 use super::{platform, serial};
 use crate::limine;
 use crate::mm::frame::{self, Account};
-use crate::mm::{self, CacheMode, MapError, MapFlags, PAGE_SIZE, align_down, align_up, phys_to_virt};
+use crate::mm::{self, CacheMode, MapError, MapFlags, PAGE_SIZE, Search, align_down, align_up, phys_to_virt};
 use crate::sync::Mutex;
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -892,6 +892,11 @@ impl UserTables {
         self.promise.add(pages)
     }
 
+    /// Like `promise`, with one that the caller already has.
+    pub fn add_promise(&mut self, promise: frame::Promise) {
+        self.promise.join(promise);
+    }
+
     /// Give back the promise of pages that `unmap` found untouched, or that were never mapped.
     pub fn give_back(&mut self, pages: u64) {
         self.promise.give_back(pages);
@@ -953,9 +958,16 @@ impl UserTables {
         Some(phys)
     }
 
-    /// The first address from `virt` and before `end` where the program has something, if any.
-    pub fn next_used(&self, mut virt: u64, end: u64) -> Option<u64> {
+    /// The first address from `virt` and before `end` where the program has something, if any. Looks at `STEPS`
+    /// places at most, so that the caller does not hold the space's lock for long.
+    pub fn next_used(&self, mut virt: u64, end: u64) -> Search {
+        const STEPS: usize = 1 << 14;
+        let mut steps = 0;
         'next: while virt < end {
+            if steps == STEPS {
+                return Search::GoOn(virt);
+            }
+            steps += 1;
             let mut table = self.root;
             for level in (1..=3).rev() {
                 let e = entry(table, index(virt, level));
@@ -967,11 +979,11 @@ impl UserTables {
                 table = e & ADDR;
             }
             if in_use(entry(table, index(virt, 0))) {
-                return Some(virt);
+                return Search::Found(virt);
             }
             virt += PAGE_SIZE;
         }
-        None
+        Search::Nothing
     }
 
     /// Give `copy` what this program has at `virt`, at the same address and with the same access: the
