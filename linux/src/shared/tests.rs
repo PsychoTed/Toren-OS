@@ -1,0 +1,307 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use super::group::Group;
+use super::wire::{Call, Wire};
+use super::{BadRequest, Channel, HasOpenFiles, Member};
+use crate::files::{Hold, Object, Open};
+use crate::ram::{OpenFiles, Tree};
+use crate::*;
+use proptest::prelude::*;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+const PID: u32 = 7;
+
+impl HasOpenFiles for Tree {
+    fn open_files(&mut self) -> &mut OpenFiles {
+        &mut self.opens
+    }
+}
+
+/// A process of a group that is in the same program.
+#[derive(Clone)]
+struct Near(Rc<RefCell<Group<Tree>>>, u32);
+
+impl Channel for Near {
+    fn call(&mut self, request: &[u8], answer: &mut Vec<u8>) {
+        *answer = self.0.borrow_mut().call(self.1, request).unwrap();
+    }
+}
+
+fn group() -> Near {
+    let group = Group::new(Tree::default(), PID, 1000);
+    Near(Rc::new(RefCell::new(group)), 0)
+}
+
+fn request(pid: u32, call: &Call<'_>) -> Vec<u8> {
+    let mut request = Vec::new();
+    pid.put(&mut request);
+    call.put(&mut request);
+    request
+}
+
+/// Everything that the dead process held goes back, also what was on its way through its sockets, and its
+/// parent hears of it.
+#[test]
+fn a_process_that_dies() {
+    let near = group();
+    let mut parent = Member::new(near.clone(), PID);
+    let root = parent.root();
+    let file = Files::create(&mut parent, root, b"file", Kind::File, 0o644).unwrap();
+    let pipe = Pipes::create(&mut parent).unwrap();
+    // Like the library before `fork`, for one end of the pipe.
+    let holds = vec![Hold::End(pipe, End::Write)];
+    Pipes::hold(&mut parent, pipe, End::Write);
+    let (pid, process) = parent.fork(holds).unwrap();
+    Pipes::release(&mut parent, pipe, End::Write);
+
+    let mut child = Member::new(Near(near.0.clone(), process), pid);
+    let (way, held) = (Pipes::create(&mut child).unwrap(), child.open(0));
+    Files::hold(&mut child, file);
+    let open = Open {
+        object: Object::File(file),
+        flags: 0,
+        shared: held,
+        listing: None,
+    };
+    assert_eq!(child.write(way, b"x", &mut vec![Passed(open)]), Ok(Some(1)));
+    Files::hold(&mut child, file);
+    let grandchild = child.borrow().unwrap();
+    Files::remove(&mut child, root, b"file").unwrap();
+    let whole = Lock {
+        owner: LockOwner::Program,
+        write: true,
+        start: 0,
+        end: 1 << 63,
+    };
+    assert_eq!(child.lock(root, whole), Ok(true));
+    assert!(!parent.is_ready(Source::PipeReadable(pipe)));
+    let seen = parent.sleep(u64::MAX);
+    assert_eq!(parent.sleep(seen), seen);
+    assert!(near.0.borrow().sleeps(0) && !near.0.borrow().sleeps(process));
+
+    near.0.borrow_mut().process_ended(process);
+    assert_eq!(near.0.borrow_mut().woken(), [0]);
+    assert_eq!(near.0.borrow_mut().signalled(), [0]);
+    assert!(parent.is_ready(Source::PipeReadable(pipe)));
+    assert!(parent.is_ready(Source::Unlocked(root, whole)));
+    let killed = Status::Killed(9);
+    assert_eq!(parent.reap(Children::Any), Ok(Some((pid, killed))));
+    assert_eq!(parent.group(grandchild), Err(HostError::NotFound));
+    Pipes::release(&mut parent, pipe, End::Read);
+    parent.end(Status::Exit(0));
+    let mut group = near.0.borrow_mut();
+    assert_eq!((group.holds(0), group.files().held()), (0, 0));
+    assert!(group.files().opens.is_empty() && !group.files().exists(file));
+}
+
+#[test]
+fn a_child_that_is_not_started() {
+    let near = group();
+    let mut parent = Member::new(near.clone(), PID);
+    let open = parent.open(0);
+    parent.hold_open(open);
+    let (child, process) = parent.fork(vec![Hold::Open(open)]).unwrap();
+    assert_eq!(
+        (near.0.borrow().holds(0), near.0.borrow().holds(process)),
+        (1, 1)
+    );
+    parent.undo_fork(child);
+    parent.release_open(open);
+    parent.release_open(open);
+    assert_eq!(parent.reap(Children::Any), Err(HostError::NotFound));
+    assert_eq!(near.0.borrow().holds(0), 0);
+}
+
+/// One process cannot touch what another one has, or act as another program.
+#[test]
+fn what_belongs_to_others() {
+    let near = group();
+    let mut parent = Member::new(near.clone(), PID);
+    let pipe = Pipes::create(&mut parent).unwrap();
+    let open = parent.open(0);
+    let listener = parent.bind(Address::Name(b"x".into())).unwrap();
+    let (pid, process) = parent.fork(Vec::new()).unwrap();
+    let peer = Peer::default();
+    for call in [
+        Call::Hold(Hold::End(pipe, End::Read)),
+        Call::Release(Hold::Open(open)),
+        Call::ReadPipe { pipe, len: 1 },
+        Call::PipeState { pipe },
+        Call::OpenState { open },
+        Call::Listen {
+            listener,
+            backlog: 1,
+            peer,
+        },
+        Call::IsReady {
+            source: Source::PipeReadable(pipe),
+        },
+        Call::Fork {
+            holds: vec![Hold::Open(open)],
+        },
+        Call::UndoFork { child: pid },
+    ] {
+        let answer = near.0.borrow_mut().call(process, &request(pid, &call));
+        assert_eq!(answer, Err(BadRequest), "{call:?}");
+    }
+    let as_parent = near
+        .0
+        .borrow_mut()
+        .call(process, &request(PID, &Call::Parent));
+    assert_eq!(as_parent, Err(BadRequest));
+}
+
+fn hold() -> impl Strategy<Value = Hold> {
+    prop_oneof![
+        Just(Hold::Node(1)),
+        (1..4u64).prop_map(Hold::Open),
+        (1..6u64, end()).prop_map(|(pipe, end)| Hold::End(pipe, end)),
+        (1..6u64).prop_map(Hold::Listener),
+        (1..6u64).prop_map(Hold::Counter),
+    ]
+}
+
+/// A process and a program in it, most often the first.
+fn program() -> impl Strategy<Value = (u32, u32)> {
+    prop_oneof![3 => Just((0, PID)), 1 => (0..4u32, PID..PID + 6)]
+}
+
+fn end() -> impl Strategy<Value = End> {
+    prop_oneof![Just(End::Read), Just(End::Write)]
+}
+
+fn call() -> impl Strategy<Value = Call<'static>> {
+    let id = 1..6u64;
+    let open = 1..4u64;
+    let owner = prop_oneof![
+        Just(LockOwner::Program),
+        open.clone().prop_map(LockOwner::Open),
+        open.clone().prop_map(LockOwner::Whole)
+    ];
+    let lock =
+        (owner, any::<bool>(), 0..4u64, 1..4u64).prop_map(|(owner, write, start, len)| Lock {
+            owner,
+            write,
+            start,
+            end: start + len,
+        });
+    let address = (0..2u8).prop_map(|name| Address::Name(vec![name]));
+    let write =
+        (1..6u64, prop::collection::vec((hold(), 1..4u64), 0..3)).prop_map(|(pipe, files)| {
+            let passed = files.into_iter().map(|(hold, shared)| {
+                let object = match hold {
+                    Hold::Node(node) => Object::File(node),
+                    // Not in a circle: a pipe that is in itself stays until the group ends.
+                    Hold::End(other, end) if other > pipe => Object::Pipe(other, end),
+                    _ => Object::Device(crate::files::Device::Null),
+                };
+                Passed(Open {
+                    object,
+                    flags: 0,
+                    shared,
+                    listing: None,
+                })
+            });
+            Call::WritePipe {
+                pipe,
+                data: b"abc",
+                passed: passed.collect(),
+            }
+        });
+    let info = Info {
+        signal: 15,
+        code: 0,
+        detail: Detail::None,
+    };
+    prop_oneof![
+        Just(Call::CreatePipe),
+        Just(Call::Open { flags: 0 }),
+        Just(Call::CreateCounter { value: 1 }),
+        address.clone().prop_map(|address| Call::Bind { address }),
+        address.prop_map(|address| Call::Connect {
+            address,
+            from: Peer::default()
+        }),
+        id.clone().prop_map(|listener| Call::Listen {
+            listener,
+            backlog: 1,
+            peer: Peer::default()
+        }),
+        id.clone()
+            .prop_map(|listener| Call::StopListening { listener }),
+        id.clone().prop_map(|listener| Call::Accept { listener }),
+        id.clone()
+            .prop_map(|counter| Call::Take { counter, one: true }),
+        (id.clone(), 0..9u64).prop_map(|(pipe, len)| Call::ReadPipe { pipe, len }),
+        write,
+        (id.clone(), end()).prop_map(|(pipe, end)| Call::Shut { pipe, end }),
+        (id, end()).prop_map(|(pipe, end)| Call::IsReady {
+            source: Source::PipeChanged(pipe, end, 0)
+        }),
+        (open, 0..9u64).prop_map(|(open, len)| Call::ReadNext { open, file: 2, len }),
+        lock.clone().prop_map(|lock| Call::Lock { file: 2, lock }),
+        lock.prop_map(|l| Call::Unlock {
+            file: 2,
+            owner: l.owner,
+            start: l.start,
+            end: l.end
+        }),
+        Just(Call::Lost),
+        Just(Call::Borrow),
+        (0..3u8).prop_map(|status| Call::End {
+            status: Status::Exit(status)
+        }),
+        prop::collection::vec(hold(), 0..3).prop_map(|holds| Call::Fork { holds }),
+        prop::collection::vec(hold(), 0..3).prop_map(|holds| Call::MoveOut { holds }),
+        (PID..PID + 6).prop_map(|child| Call::UndoFork { child }),
+        Just(Call::Reap {
+            which: Children::Any
+        }),
+        Just(Call::Send {
+            target: Target::Others,
+            info
+        }),
+        Just(Call::NextSignal),
+        any::<u64>().prop_map(|seen| Call::Sleep { seen }),
+        hold().prop_map(Call::Hold),
+        hold().prop_map(Call::Release),
+        hold().prop_map(Call::Release),
+    ]
+}
+
+proptest! {
+    /// Whatever the programs ask and whenever they die, nothing is left and nothing panics.
+    #[test]
+    fn any_calls(calls in prop::collection::vec((program(), call()), 0..100)) {
+        let near = group();
+        let root = near.0.borrow_mut().files().root();
+        let created = near.0.borrow_mut().files().create(root, b"a", Kind::File, 0o644);
+        prop_assert_eq!(created, Ok(2));
+        for ((process, pid), call) in calls {
+            let request = request(pid, &call);
+            let mut rest = request.get(4..).unwrap();
+            let again = Call::take(&mut rest).map(|call| format!("{call:?}"));
+            prop_assert_eq!((again, rest.len()), (Some(format!("{call:?}")), 0));
+            let mut group = near.0.borrow_mut();
+            // A process with a bad request goes on here, which is harder for the group than what a host does.
+            let _ = group.call(process, &request);
+        }
+        let mut group = near.0.borrow_mut();
+        (0..80).for_each(|process| group.process_ended(process));
+        prop_assert_eq!(group.files().held(), 0);
+        prop_assert!(group.files().opens.is_empty() && group.pipes_are_empty());
+    }
+
+    #[test]
+    fn any_bytes(mut bytes in prop::collection::vec(prop_oneof![any::<u8>(), 0..3u8], 0..60), known in any::<bool>()) {
+        if let Some(first) = bytes.first_chunk_mut().filter(|_| known) {
+            *first = PID.to_le_bytes();
+            // Which files there are is for the file service to check.
+            if bytes.get(4).is_some_and(|tag| *tag < 26) {
+                return Ok(());
+            }
+        }
+        let _ = group().0.borrow_mut().call(0, &bytes);
+    }
+}

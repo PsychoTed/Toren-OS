@@ -23,12 +23,13 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 pub use toren_linux::ram::Tree;
+use toren_linux::shared::Member;
 use toren_linux::{
     AddressSpace, Bases, Clock, Config, ExtendedState, Fault, Host, HostError, LoadError, Mapping,
     Outcome, Process, Program, Protection, Range, Registers, SharedFile, Source, Spawn, Status,
     Stream, Terminal,
 };
-use world::Shared;
+use world::{PID, Shared};
 
 /// What the program may use. The end is lower than on Linux, to have a place for the helper page.
 const SPACE: Range = 0x1_0000..0x7000_0000_0000;
@@ -80,7 +81,10 @@ struct Thread {
 
 pub struct Tracee {
     child: Child,
-    shared: Shared,
+    /// What this program shares with others.
+    member: Member<Shared>,
+    /// How much had changed there when this last looked at what the program waits for.
+    seen: u64,
     /// By the numbers that the library knows.
     threads: BTreeMap<u32, Thread>,
     /// The thread that is stopped and that everything is about, by its number on this Linux.
@@ -135,7 +139,7 @@ fn check(result: libc::c_long) -> io::Result<libc::c_long> {
 
 impl Tracee {
     /// A stopped process with nothing in its address space but the helper page.
-    fn new(shared: Shared) -> io::Result<Tracee> {
+    fn new(member: Member<Shared>) -> io::Result<Tracee> {
         let mut command = Command::new("/proc/self/exe");
         // SAFETY: the closure only makes two async-signal-safe system calls.
         unsafe {
@@ -153,7 +157,8 @@ impl Tracee {
         let t = Tracee {
             current: child.id() as i32,
             child,
-            shared,
+            member,
+            seen: 0,
             threads: BTreeMap::new(),
             interrupt_at: u64::MAX,
         };
@@ -187,8 +192,12 @@ impl Tracee {
         Ok(t)
     }
 
+    fn shared(&self) -> &Shared {
+        self.member.channel()
+    }
+
     fn time(&self) -> u64 {
-        self.shared.time()
+        self.shared().time()
     }
 
     fn pid(&self) -> i32 {
@@ -424,20 +433,20 @@ fn linux_protection(prot: Protection) -> u64 {
 }
 
 impl Host for Tracee {
-    type Files = Shared;
-    type Pipes = Shared;
-    type Processes = Shared;
+    type Files = Member<Shared>;
+    type Pipes = Member<Shared>;
+    type Processes = Member<Shared>;
 
-    fn files(&mut self) -> &mut Shared {
-        &mut self.shared
+    fn files(&mut self) -> &mut Member<Shared> {
+        &mut self.member
     }
 
-    fn pipes(&mut self) -> &mut Shared {
-        &mut self.shared
+    fn pipes(&mut self) -> &mut Member<Shared> {
+        &mut self.member
     }
 
-    fn processes(&mut self) -> &mut Shared {
-        &mut self.shared
+    fn processes(&mut self) -> &mut Member<Shared> {
+        &mut self.member
     }
 
     fn read_memory(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), HostError> {
@@ -464,7 +473,7 @@ impl Host for Tracee {
         prot: Protection,
         file: SharedFile,
     ) -> Result<(), HostError> {
-        let pages = self.shared.pages(file.node)?;
+        let pages = self.shared().pages(file.node)?;
         // The path is behind the system call instruction in the helper page.
         let path = format!("/proc/{}/fd/{}\0", std::process::id(), pages.as_raw_fd());
         let name = HELPER + 8;
@@ -504,12 +513,12 @@ impl Host for Tracee {
     }
 
     fn write_console(&mut self, stream: Stream, data: &[u8]) -> Result<usize, HostError> {
-        self.shared.write_console(stream, data);
+        self.shared().write_console(stream, data);
         Ok(data.len())
     }
 
     fn read_console(&mut self, buf: &mut [u8]) -> Result<usize, HostError> {
-        Ok(self.shared.read_console(buf))
+        Ok(self.shared().read_console(buf))
     }
 
     fn extended_state(&mut self) -> Result<ExtendedState, HostError> {
@@ -570,7 +579,8 @@ impl Host for Tracee {
     }
 
     fn is_ready(&mut self, source: Source) -> bool {
-        self.shared.is_ready(source)
+        // The end of the input is also something to read.
+        source == Source::ConsoleInput || self.member.is_ready(source)
     }
 
     fn new_thread(&mut self, registers: &Registers, bases: Bases) -> Result<u32, HostError> {
@@ -591,7 +601,7 @@ impl Host for Tracee {
         let set = self.set_bases(bases);
         self.current = before;
         set?;
-        let key = self.shared.new_thread();
+        let key = self.member.new_number();
         self.threads.insert(key, Thread::new(id, *registers));
         Ok(key)
     }
@@ -648,14 +658,14 @@ pub fn run(
     tree: Tree,
 ) -> Result<(Finished, Tree), LoadError> {
     let shared = Shared::new(input, tree, user);
-    let mut host = Tracee::new(shared.clone()).expect("start a traced process");
+    let mut host = Tracee::new(shared.process(0, PID)).expect("start a traced process");
     let config = Config {
         faults: true,
         space: SPACE,
         reserved: Vec::new(),
         base: BASE,
         stack_size: 1 << 20,
-        pid: shared.pid,
+        pid: PID,
         user,
         cpus: 1,
         hwcap: std::arch::x86_64::__cpuid(1).edx,
@@ -671,29 +681,28 @@ pub fn run(
     shared.runs_as(host.pid());
     let status = host.execute(process, regs);
     // Children can have children.
-    while let Some(thread) = shared.with(|state| state.threads.pop()) {
+    loop {
+        let thread = shared.state().threads.pop();
+        let Some(thread) = thread else { break };
         thread.join().expect("the thread of a child");
     }
     let (status, signal) = match status {
         Status::Exit(status) => (Some(status.into()), None),
         Status::Killed(signal) => (None, Some(signal as i32)),
     };
-    shared.with(|state| {
-        // Everybody gave everything back.
-        assert_eq!(state.tree.held(), 0);
-        assert!(state.tree.opens.is_empty());
-        assert!(state.pipes.is_empty());
-        let (stdout, stderr) = (take(&mut state.output), take(&mut state.errors));
-        Ok((
-            Finished {
-                status,
-                signal,
-                stdout,
-                stderr,
-            },
-            std::mem::replace(&mut state.tree, no_files()),
-        ))
-    })
+    let mut state = shared.state();
+    // Everybody gave everything back.
+    let tree = &state.group.files().tree;
+    assert_eq!(tree.held(), 0);
+    assert!(tree.opens.is_empty());
+    let finished = Finished {
+        status,
+        signal,
+        stdout: take(&mut state.output),
+        stderr: take(&mut state.errors),
+    };
+    let tree = std::mem::replace(&mut state.group.files().tree, no_files());
+    Ok((finished, tree))
 }
 
 impl Thread {
@@ -714,25 +723,25 @@ impl Tracee {
         // Somebody can already have sent a signal.
         first.state = State::Asks(Event::Interrupt);
         self.threads.insert(process.thread(), first);
-        let what = format!("program {} in the library", self.shared.pid);
+        let what = format!("program {} in the library", self.member.pid());
         let limit = TimeLimit::new(self.child.id(), what);
         let status = loop {
-            let seen = self.shared.changes();
             process.look(&mut self);
             match self.advance(&mut process) {
                 (_, Some(status)) => break status,
                 (true, None) => {}
-                (false, None) => self.wait_for_something(&process, seen),
+                (false, None) => self.wait_for_something(&process),
             }
         };
         drop(limit);
         for number in process.unsupported() {
             eprintln!(
                 "program {}: system call {number} is not supported",
-                self.shared.pid
+                self.member.pid()
             );
         }
-        self.shared.end(status);
+        self.member.end(status);
+        self.shared().ended();
         status
     }
 
@@ -800,7 +809,8 @@ impl Tracee {
     }
 
     /// Let the current thread run.
-    fn go(&self, regs: &Registers) {
+    fn go(&mut self, regs: &Registers) {
+        self.member.flush();
         let mut linux = self.registers().expect("registers");
         to_linux(regs, &mut linux);
         self.set_registers(&linux).expect("registers");
@@ -808,9 +818,14 @@ impl Tracee {
             .expect("continue the program");
     }
 
-    /// Wait until a thread stops, or until one that waits may be able to continue. `seen` is from
-    /// before the library said that none can.
-    fn wait_for_something(&mut self, process: &Process, seen: u64) {
+    /// Wait until a thread stops, or until one that waits may be able to continue.
+    fn wait_for_something(&mut self, process: &Process) {
+        let changes = self.member.sleep(self.seen);
+        if changes != self.seen {
+            // Maybe after the library said that none can.
+            self.seen = changes;
+            return;
+        }
         let is_running = |thread: &&Thread| matches!(thread.state, State::Runs);
         let running = self.threads.values().filter(is_running).count();
         let deadline = self
@@ -819,7 +834,7 @@ impl Tracee {
             .map(|key| process.wakes_at(*key))
             .fold(self.interrupt_at, u64::min);
         if running == 0 {
-            return self.shared.wait(seen, deadline);
+            return self.shared().wait(deadline);
         }
         let alone = running == self.threads.len() && deadline == u64::MAX;
         let flags = if alone { 0 } else { libc::WNOHANG };
@@ -828,7 +843,7 @@ impl Tracee {
             if id != 0 {
                 return self.stopped(id, signal);
             }
-            if self.time() >= deadline || self.shared.changes() != seen {
+            if self.time() >= deadline || !self.shared().sleeps() {
                 return;
             }
             if turn < 50 {
@@ -865,28 +880,36 @@ impl Tracee {
 
     /// Start a new program on a thread of its own. Returns when its process is there.
     fn spawn(&mut self, spawn: Spawn) {
-        let shared = self.shared.split();
+        let place = self.member.move_out(spawn.holds());
+        let place = place.expect("one more process in the group");
+        let pid = self.member.pid();
+        let member = self.shared().process(place, pid);
         let (ready, started) = mpsc::channel();
         let run = move || {
-            let mut host = Tracee::new(shared).expect("start a traced process");
-            host.shared.runs_as(host.pid());
+            let mut host = Tracee::new(member).expect("start a traced process");
+            host.shared().runs_as(host.pid());
             ready.send(()).unwrap();
             let (process, regs, outcome) = spawn.start(&mut host);
             match outcome {
-                Outcome::Killed(signal) => host.shared.end(Status::Killed(signal)),
+                Outcome::Killed(signal) => {
+                    host.member.end(Status::Killed(signal));
+                    host.shared().ended();
+                }
                 _ => drop(host.execute(process, regs)),
             }
         };
         let thread = std::thread::spawn(run);
-        self.shared.with(|state| state.threads.push(thread));
+        self.shared().state().threads.push(thread);
         started.recv().expect("a new process");
     }
 
     /// Start a copy of the program on a thread of its own: only the thread that started a traced
     /// process can control it. Returns when the copy is made.
     fn fork(&mut self, process: &Process, mut regs: Registers) -> u32 {
-        let shared = self.shared.fork();
-        let (child, parent) = (shared.pid, self.current);
+        let forked = self.member.fork(process.holds());
+        let (child, place) = forked.expect("one more process in the group");
+        let member = self.shared().process(place, child);
+        let parent = self.current;
         let process = process.clone();
         let state = self.extended_state().expect("floating point registers");
         let registers = self.registers().expect("registers");
@@ -896,19 +919,19 @@ impl Tracee {
         };
         let (ready, copied) = mpsc::channel();
         let run = move || {
-            let mut host = Tracee::new(shared).expect("start a traced process");
+            let mut host = Tracee::new(member).expect("start a traced process");
             host.copy_memory(parent, process.memory())
                 .expect("copy the memory");
             host.set_extended_state(&state.bytes)
                 .expect("floating point registers");
             host.set_bases(bases).expect("registers");
             let process = process.child(&mut host, child, &mut regs);
-            host.shared.runs_as(host.pid());
+            host.shared().runs_as(host.pid());
             ready.send(()).unwrap();
             host.execute(process, regs);
         };
         let thread = std::thread::spawn(run);
-        self.shared.with(|state| state.threads.push(thread));
+        self.shared().state().threads.push(thread);
         copied.recv().expect("a copy of the program");
         child
     }

@@ -1,0 +1,521 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use super::group::MAX_PIECE;
+use super::wire::{Call, Wire};
+use crate::files::Hold;
+use crate::{
+    Address, Children, Connect, Connection, Counter, CounterState, End, Entry, Files, HostError,
+    Info, Kind, Listener, ListenerState, Lock, LockOwner, Metadata, Node, OpenFile, OpenState,
+    Passed, Peer, Pipe, PipeState, Pipes, Processes, Received, Source, Status, Target, Terminal,
+};
+use alloc::vec::Vec;
+
+/// Calls without an answer wait until there are this many bytes of them.
+const MAX_WAITING: usize = 2048;
+
+/// The way to [`Group::call`](super::Group::call) for one process.
+pub trait Channel {
+    /// Send a request and put the answer in `answer`, which is empty. Does not return without one: a program
+    /// without its group cannot go on.
+    fn call(&mut self, request: &[u8], answer: &mut Vec<u8>);
+}
+
+/// One process's access to its [`Group`](super::Group), for [`Host::files`](crate::Host::files) and the
+/// others.
+///
+/// Calls that have no answer are sent with the next one that has. The host calls [`Member::flush`] before
+/// the program goes on, or waits, so that the others see them.
+pub struct Member<C> {
+    channel: C,
+    pid: u32,
+    /// The programs that wait while a child has their memory.
+    lenders: Vec<u32>,
+    request: Vec<u8>,
+    answer: Vec<u8>,
+}
+
+impl<C: Channel> Member<C> {
+    /// For the program `pid`.
+    pub fn new(channel: C, pid: u32) -> Member<C> {
+        Member {
+            channel,
+            pid,
+            lenders: Vec::new(),
+            request: Vec::new(),
+            answer: Vec::new(),
+        }
+    }
+
+    pub fn channel(&self) -> &C {
+        &self.channel
+    }
+
+    /// The program that runs in this process now.
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Send what waits.
+    pub fn flush(&mut self) {
+        if !self.request.is_empty() {
+            self.answer.clear();
+            self.channel.call(&self.request, &mut self.answer);
+            self.request.clear();
+        }
+    }
+
+    fn tell(&mut self, call: &Call<'_>) {
+        self.pid.put(&mut self.request);
+        call.put(&mut self.request);
+        if self.request.len() > MAX_WAITING {
+            self.flush();
+        }
+    }
+
+    fn ask<'a, T: Wire<'a>>(&'a mut self, call: &Call<'_>) -> T {
+        self.pid.put(&mut self.request);
+        call.put(&mut self.request);
+        self.flush();
+        T::take(&mut self.answer.as_slice()).expect("the answer to this question")
+    }
+
+    /// A child in a process of its own, which gets these of what this one holds. Returns the numbers of the
+    /// program and of the process. After an error in starting it, call [`Member::undo_fork`].
+    pub fn fork(&mut self, holds: Vec<Hold>) -> Result<(u32, u32), HostError> {
+        self.ask(&Call::Fork { holds })
+    }
+
+    /// The child from [`Member::fork`] does not come to be.
+    pub fn undo_fork(&mut self, child: u32) {
+        self.tell(&Call::UndoFork { child });
+    }
+
+    /// The program that borrowed this process gets one of its own, and these holds. Returns the number of the
+    /// process. After [`Processes::give_back`] this one acts for the lender again.
+    pub fn move_out(&mut self, holds: Vec<Hold>) -> Result<u32, HostError> {
+        self.ask(&Call::MoveOut { holds })
+    }
+
+    /// The program has ended, and with it this process.
+    pub fn end(&mut self, status: Status) {
+        self.tell(&Call::End { status });
+        self.flush();
+    }
+
+    /// A number for a new thread.
+    pub fn new_number(&mut self) -> u32 {
+        self.ask(&Call::NewNumber)
+    }
+
+    /// For all sources but the console.
+    pub fn is_ready(&mut self, source: Source) -> bool {
+        self.ask(&Call::IsReady { source })
+    }
+
+    pub fn terminal(&mut self) -> Terminal {
+        self.ask(&Call::Terminal)
+    }
+
+    pub fn set_terminal(&mut self, terminal: Terminal) {
+        self.tell(&Call::SetTerminal { terminal });
+    }
+
+    /// Get woken when something changes that a program may wait for, if this returns `seen` again. Else that has
+    /// happened already since then, and the process has to look at what it waits for.
+    pub fn sleep(&mut self, seen: u64) -> u64 {
+        self.ask(&Call::Sleep { seen })
+    }
+
+    /// Write in pieces with `write`, which returns how much it wrote. The error comes only if nothing was written.
+    fn pieces(
+        &mut self,
+        data: &[u8],
+        mut write: impl FnMut(&mut Self, usize, &[u8]) -> Result<usize, HostError>,
+    ) -> Result<usize, HostError> {
+        let mut done = 0;
+        for piece in data.chunks(MAX_PIECE) {
+            match write(self, done, piece) {
+                Ok(n) => {
+                    done = done.saturating_add(n);
+                    if n < piece.len() {
+                        break;
+                    }
+                }
+                Err(_) if done > 0 => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(done)
+    }
+
+    fn read_pieces(
+        &mut self,
+        buf: &mut [u8],
+        call: impl Fn(usize, u64) -> Call<'static>,
+    ) -> Result<usize, HostError> {
+        let mut done = 0;
+        for piece in buf.chunks_mut(MAX_PIECE) {
+            let len = piece.len() as u64;
+            match self.ask::<Result<&[u8], HostError>>(&call(done, len)) {
+                Ok(data) => {
+                    let n = copy(data, piece);
+                    done = done.saturating_add(n);
+                    if n < piece.len() {
+                        break;
+                    }
+                }
+                Err(_) if done > 0 => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(done)
+    }
+}
+
+fn copy(from: &[u8], to: &mut [u8]) -> usize {
+    to.iter_mut()
+        .zip(from)
+        .map(|(to, from)| *to = *from)
+        .count()
+}
+
+impl<C: Channel> Files for Member<C> {
+    fn root(&mut self) -> Node {
+        self.ask(&Call::Root)
+    }
+
+    fn lookup(&mut self, folder: Node, name: &[u8]) -> Result<Node, HostError> {
+        self.ask(&Call::Lookup { folder, name })
+    }
+
+    fn metadata(&mut self, node: Node) -> Result<Metadata, HostError> {
+        self.ask(&Call::Metadata { node })
+    }
+
+    fn list(&mut self, folder: Node) -> Result<Vec<Entry>, HostError> {
+        self.ask(&Call::List { folder })
+    }
+
+    fn read_file(&mut self, file: Node, offset: u64, buf: &mut [u8]) -> Result<usize, HostError> {
+        self.read_pieces(buf, |done, len| Call::ReadFile {
+            file,
+            offset: offset.saturating_add(done as u64),
+            len,
+        })
+    }
+
+    fn write_file(&mut self, file: Node, offset: u64, data: &[u8]) -> Result<usize, HostError> {
+        self.pieces(data, |member, done, data| {
+            let offset = offset.saturating_add(done as u64);
+            member.ask(&Call::WriteFile { file, offset, data })
+        })
+    }
+
+    fn set_size(&mut self, file: Node, size: u64) -> Result<(), HostError> {
+        self.ask(&Call::SetSize { file, size })
+    }
+
+    fn read_link(&mut self, link: Node) -> Result<Vec<u8>, HostError> {
+        self.ask(&Call::ReadLink { link })
+    }
+
+    fn create(
+        &mut self,
+        folder: Node,
+        name: &[u8],
+        kind: Kind,
+        permissions: u16,
+    ) -> Result<Node, HostError> {
+        self.ask(&Call::Create {
+            folder,
+            name,
+            kind,
+            permissions,
+        })
+    }
+
+    fn create_link(&mut self, folder: Node, name: &[u8], target: &[u8]) -> Result<(), HostError> {
+        self.ask(&Call::CreateLink {
+            folder,
+            name,
+            target,
+        })
+    }
+
+    fn add_name(&mut self, file: Node, folder: Node, name: &[u8]) -> Result<(), HostError> {
+        self.ask(&Call::AddName { file, folder, name })
+    }
+
+    fn remove(&mut self, folder: Node, name: &[u8]) -> Result<(), HostError> {
+        self.ask(&Call::Remove { folder, name })
+    }
+
+    fn rename(&mut self, folder: Node, name: &[u8], to: Node, new: &[u8]) -> Result<(), HostError> {
+        self.ask(&Call::Rename {
+            folder,
+            name,
+            to,
+            new,
+        })
+    }
+
+    fn set_permissions(&mut self, node: Node, permissions: u16) -> Result<(), HostError> {
+        self.ask(&Call::SetPermissions { node, permissions })
+    }
+
+    fn set_modified(&mut self, node: Node, time: u64) -> Result<(), HostError> {
+        self.ask(&Call::SetModified { node, time })
+    }
+
+    fn hold(&mut self, node: Node) {
+        self.tell(&Call::Hold(Hold::Node(node)));
+    }
+
+    fn release(&mut self, node: Node) {
+        self.tell(&Call::Release(Hold::Node(node)));
+    }
+
+    fn open(&mut self, flags: u32) -> OpenFile {
+        self.ask(&Call::Open { flags })
+    }
+
+    fn open_state(&mut self, open: OpenFile) -> OpenState {
+        self.ask(&Call::OpenState { open })
+    }
+
+    fn set_open_state(&mut self, open: OpenFile, state: OpenState) {
+        self.tell(&Call::SetOpenState { open, state });
+    }
+
+    fn hold_open(&mut self, open: OpenFile) {
+        self.tell(&Call::Hold(Hold::Open(open)));
+    }
+
+    fn release_open(&mut self, open: OpenFile) {
+        self.tell(&Call::Release(Hold::Open(open)));
+    }
+
+    fn read_next(
+        &mut self,
+        open: OpenFile,
+        file: Node,
+        buf: &mut [u8],
+    ) -> Result<usize, HostError> {
+        self.read_pieces(buf, |_, len| Call::ReadNext { open, file, len })
+    }
+
+    fn write_next(&mut self, open: OpenFile, file: Node, data: &[u8]) -> Result<usize, HostError> {
+        self.pieces(data, |member, _, data| {
+            member.ask(&Call::WriteNext { open, file, data })
+        })
+    }
+
+    fn append(&mut self, file: Node, data: &[u8]) -> Result<(usize, u64), HostError> {
+        let mut end = 0;
+        let n = self.pieces(data, |member, _, data| {
+            let n;
+            (n, end) = member.ask::<Result<_, _>>(&Call::Append { file, data })?;
+            Ok(n)
+        })?;
+        Ok((n, end))
+    }
+
+    fn lock(&mut self, file: Node, lock: Lock) -> Result<bool, HostError> {
+        Ok(self.ask(&Call::Lock { file, lock }))
+    }
+
+    fn unlock(
+        &mut self,
+        file: Node,
+        owner: LockOwner,
+        start: u64,
+        end: u64,
+    ) -> Result<(), HostError> {
+        self.tell(&Call::Unlock {
+            file,
+            owner,
+            start,
+            end,
+        });
+        Ok(())
+    }
+
+    fn find_lock(&mut self, file: Node, lock: Lock) -> Option<(Lock, u32)> {
+        self.ask(&Call::FindLock { file, lock })
+    }
+
+    fn sync(&mut self) -> Result<(), HostError> {
+        self.ask(&Call::Sync)
+    }
+
+    fn space(&mut self) -> (u64, u64) {
+        self.ask(&Call::Space)
+    }
+}
+
+impl<C: Channel> Pipes for Member<C> {
+    fn create(&mut self) -> Result<Pipe, HostError> {
+        self.ask(&Call::CreatePipe)
+    }
+
+    fn state(&mut self, pipe: Pipe) -> PipeState {
+        self.ask(&Call::PipeState { pipe })
+    }
+
+    fn read(&mut self, pipe: Pipe, buf: &mut [u8]) -> Result<Option<Received>, HostError> {
+        type Answer<'a> = Result<Option<(&'a [u8], Vec<Passed>, usize)>, HostError>;
+        let len = buf.len() as u64;
+        let received = self.ask::<Answer<'_>>(&Call::ReadPipe { pipe, len })?;
+        Ok(received.map(|(data, passed, rest)| Received {
+            bytes: copy(data, buf),
+            passed,
+            rest,
+        }))
+    }
+
+    fn write(
+        &mut self,
+        pipe: Pipe,
+        data: &[u8],
+        passed: &mut Vec<Passed>,
+    ) -> Result<Option<usize>, HostError> {
+        let call = Call::WritePipe {
+            pipe,
+            // More than that is not promised to stay together.
+            data: data.get(..MAX_PIECE).unwrap_or(data),
+            passed: passed.clone(),
+        };
+        let written = self.ask::<Result<Option<usize>, _>>(&call)?;
+        if written.is_some() {
+            passed.clear();
+        }
+        Ok(written)
+    }
+
+    fn lost(&mut self) -> Vec<Passed> {
+        self.ask(&Call::Lost)
+    }
+
+    fn hold(&mut self, pipe: Pipe, end: End) {
+        self.tell(&Call::Hold(Hold::End(pipe, end)));
+    }
+
+    fn release(&mut self, pipe: Pipe, end: End) {
+        self.tell(&Call::Release(Hold::End(pipe, end)));
+    }
+
+    fn peek(&mut self, pipe: Pipe, buf: &mut [u8]) -> usize {
+        let len = buf.len() as u64;
+        copy(self.ask(&Call::Peek { pipe, len }), buf)
+    }
+
+    fn shut(&mut self, pipe: Pipe, end: End) {
+        self.tell(&Call::Shut { pipe, end });
+    }
+
+    fn create_counter(&mut self, value: u64) -> Result<Counter, HostError> {
+        self.ask(&Call::CreateCounter { value })
+    }
+
+    fn counter(&mut self, counter: Counter) -> CounterState {
+        self.ask(&Call::Counter { counter })
+    }
+
+    fn add(&mut self, counter: Counter, value: u64) -> bool {
+        self.ask(&Call::Add { counter, value })
+    }
+
+    fn take(&mut self, counter: Counter, one: bool) -> Option<u64> {
+        self.ask(&Call::Take { counter, one })
+    }
+
+    fn hold_counter(&mut self, counter: Counter) {
+        self.tell(&Call::Hold(Hold::Counter(counter)));
+    }
+
+    fn release_counter(&mut self, counter: Counter) {
+        self.tell(&Call::Release(Hold::Counter(counter)));
+    }
+
+    fn bind(&mut self, address: Address) -> Result<Listener, HostError> {
+        self.ask(&Call::Bind { address })
+    }
+
+    fn listen(&mut self, listener: Listener, backlog: u32, peer: Peer) {
+        self.tell(&Call::Listen {
+            listener,
+            backlog,
+            peer,
+        });
+    }
+
+    fn stop_listening(&mut self, listener: Listener) {
+        self.tell(&Call::StopListening { listener });
+    }
+
+    fn listener(&mut self, listener: Listener) -> ListenerState {
+        self.ask(&Call::Listener { listener })
+    }
+
+    fn connect(&mut self, address: &Address, from: Peer) -> Result<Connect, HostError> {
+        let address = address.clone();
+        self.ask(&Call::Connect { address, from })
+    }
+
+    fn accept(&mut self, listener: Listener) -> Option<Connection> {
+        self.ask(&Call::Accept { listener })
+    }
+
+    fn hold_listener(&mut self, listener: Listener) {
+        self.tell(&Call::Hold(Hold::Listener(listener)));
+    }
+
+    fn release_listener(&mut self, listener: Listener) {
+        self.tell(&Call::Release(Hold::Listener(listener)));
+    }
+}
+
+impl<C: Channel> Processes for Member<C> {
+    fn parent(&mut self) -> u32 {
+        self.ask(&Call::Parent)
+    }
+
+    fn group(&mut self, pid: u32) -> Result<u32, HostError> {
+        self.ask(&Call::Group { pid })
+    }
+
+    fn set_group(&mut self, pid: u32, group: u32) -> Result<(), HostError> {
+        self.ask(&Call::SetGroup { pid, group })
+    }
+
+    fn send(&mut self, target: Target, info: Info) -> Result<(), HostError> {
+        self.ask(&Call::Send { target, info })
+    }
+
+    fn next_signal(&mut self) -> Option<Info> {
+        self.ask(&Call::NextSignal)
+    }
+
+    fn borrow(&mut self) -> Result<u32, HostError> {
+        let child = self.ask(&Call::Borrow);
+        self.lenders.push(core::mem::replace(&mut self.pid, child));
+        Ok(child)
+    }
+
+    fn give_back(&mut self, ended: Option<Status>) {
+        // Without a status it has moved out.
+        if let Some(status) = ended {
+            self.tell(&Call::End { status });
+        }
+        self.pid = self.lenders.pop().expect("a program that lent its memory");
+    }
+
+    /// Whether there can be another process is up to the host.
+    fn prepare(&mut self) -> Result<(), HostError> {
+        Ok(())
+    }
+
+    fn reap(&mut self, which: Children) -> Result<Option<(u32, Status)>, HostError> {
+        self.ask(&Call::Reap { which })
+    }
+}

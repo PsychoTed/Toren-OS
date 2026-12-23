@@ -1,0 +1,612 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use super::wire::{Call, Wire};
+use crate::files::Hold;
+use crate::ram::{OpenFiles, PipeTable, ProgramTable};
+use crate::{
+    Connect, Connection, End, Files, HostError, LockOwner, Passed, Pipe, Pipes, Source, Status,
+    Terminal,
+};
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+use linux_raw_sys::general::SIGKILL;
+
+/// The most processes in a group, as `RLIMIT_NPROC` would limit them.
+const MAX_PROCESSES: usize = 64;
+/// The most bytes of one answer. The program asks again for the rest.
+pub(super) const MAX_PIECE: usize = 1 << 16;
+
+/// Files whose open files and locks are in this table.
+pub trait HasOpenFiles: Files {
+    fn open_files(&mut self) -> &mut OpenFiles;
+}
+
+/// The program asked for something that the library never asks for, such as another program's pipe. Its
+/// process has to end.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BadRequest;
+
+/// What the programs share that know of each other.
+///
+/// The host gives each process a number (see [`Group::call`]), and has to know for sure which one is asking.
+/// There can be several programs in a process, after `vfork`: only one of them runs.
+pub struct Group<F> {
+    files: F,
+    pipes: PipeTable,
+    programs: ProgramTable,
+    terminal: Terminal,
+    /// The process of each program that runs.
+    places: BTreeMap<u32, u32>,
+    processes: BTreeMap<u32, Process>,
+    next_process: u32,
+    changes: u64,
+}
+
+#[derive(Default)]
+struct Process {
+    /// How often it holds each thing.
+    holds: BTreeMap<Hold, u32>,
+    /// It wants to be woken when [`Group::changes`] is not this number any more.
+    sleeps: Option<u64>,
+}
+
+impl Process {
+    fn has(&self, hold: Hold) -> Result<(), BadRequest> {
+        self.holds
+            .contains_key(&hold)
+            .then_some(())
+            .ok_or(BadRequest)
+    }
+
+    /// Either end.
+    fn has_pipe(&self, pipe: Pipe) -> Result<(), BadRequest> {
+        let read = self.has(Hold::End(pipe, End::Read));
+        read.or(self.has(Hold::End(pipe, End::Write)))
+    }
+
+    fn has_file_of(&self, owner: LockOwner) -> Result<(), BadRequest> {
+        match owner {
+            LockOwner::Program => Ok(()),
+            LockOwner::Open(open) | LockOwner::Whole(open) => self.has(Hold::Open(open)),
+        }
+    }
+
+    fn add(&mut self, hold: Hold) {
+        let count = self.holds.entry(hold).or_default();
+        *count = count.saturating_add(1);
+    }
+
+    fn add_all(&mut self, passed: &[Passed]) {
+        let holds = passed.iter().flat_map(|passed| passed.0.holds());
+        holds.for_each(|hold| self.add(hold));
+    }
+
+    fn add_connection(&mut self, connection: &Connection) {
+        self.add(Hold::End(connection.receive, End::Read));
+        self.add(Hold::End(connection.send, End::Write));
+    }
+
+    fn remove(&mut self, hold: Hold) -> Result<(), BadRequest> {
+        let count = self.holds.get_mut(&hold).ok_or(BadRequest)?;
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.holds.remove(&hold);
+        }
+        Ok(())
+    }
+
+    /// All or nothing.
+    fn remove_all(&mut self, holds: &[Hold]) -> Result<(), BadRequest> {
+        for (done, hold) in holds.iter().enumerate() {
+            if let Err(e) = self.remove(*hold) {
+                holds.iter().take(done).for_each(|hold| self.add(*hold));
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    fn may_ask(&self, source: Source) -> Result<(), BadRequest> {
+        match source {
+            Source::PipeReadable(pipe)
+            | Source::PipeWritable(pipe)
+            | Source::PipeChanged(pipe, ..) => self.has_pipe(pipe),
+            Source::CounterChanged(counter, _) => self.has(Hold::Counter(counter)),
+            Source::Unlocked(_, lock) => self.has_file_of(lock.owner),
+            Source::ListenerChanged(..) | Source::Child(_) => Ok(()),
+            Source::ConsoleInput => Err(BadRequest),
+        }
+    }
+}
+
+/// Whether another program that waits may be able to go on.
+fn changes_something(call: &Call<'_>) -> bool {
+    match call {
+        Call::Hold(_)
+        | Call::Open { .. }
+        | Call::OpenState { .. }
+        | Call::SetOpenState { .. }
+        | Call::Root
+        | Call::Lookup { .. }
+        | Call::Metadata { .. }
+        | Call::List { .. }
+        | Call::ReadFile { .. }
+        | Call::WriteFile { .. }
+        | Call::SetSize { .. }
+        | Call::ReadLink { .. }
+        | Call::Create { .. }
+        | Call::CreateLink { .. }
+        | Call::AddName { .. }
+        | Call::Remove { .. }
+        | Call::Rename { .. }
+        | Call::SetPermissions { .. }
+        | Call::SetModified { .. }
+        | Call::ReadNext { .. }
+        | Call::WriteNext { .. }
+        | Call::Append { .. }
+        | Call::FindLock { .. }
+        | Call::Sync
+        | Call::Space
+        | Call::CreatePipe
+        | Call::PipeState { .. }
+        | Call::Peek { .. }
+        | Call::Lost
+        | Call::CreateCounter { .. }
+        | Call::Counter { .. }
+        | Call::Bind { .. }
+        | Call::Listener { .. }
+        | Call::Parent
+        | Call::Group { .. }
+        | Call::NextSignal
+        | Call::Borrow
+        | Call::Fork { .. }
+        | Call::MoveOut { .. }
+        | Call::NewNumber
+        | Call::IsReady { .. }
+        | Call::Terminal
+        | Call::SetTerminal { .. }
+        | Call::Sleep { .. } => false,
+        Call::Release(hold) => !matches!(hold, Hold::Node(_)),
+        // Also a lock that lets go of a part.
+        Call::Lock { .. }
+        | Call::Unlock { .. }
+        | Call::ReadPipe { .. }
+        | Call::WritePipe { .. }
+        | Call::Shut { .. }
+        | Call::Add { .. }
+        | Call::Take { .. }
+        | Call::Listen { .. }
+        | Call::StopListening { .. }
+        | Call::Connect { .. }
+        | Call::Accept { .. }
+        | Call::SetGroup { .. }
+        | Call::Send { .. }
+        | Call::Reap { .. }
+        | Call::End { .. }
+        | Call::UndoFork { .. } => true,
+    }
+}
+
+/// How much to read for a program that wants `len` bytes.
+fn piece(len: u64) -> Vec<u8> {
+    alloc::vec![0; len.min(MAX_PIECE as u64) as usize]
+}
+
+/// The bytes that were read.
+fn put_read(read: Result<usize, HostError>, buf: &[u8], out: &mut Vec<u8>) {
+    read.map(|n| buf.get(..n).unwrap_or_default()).put(out);
+}
+
+impl<F: HasOpenFiles> Group<F> {
+    /// With one program, `pid`, in the process 0. All programs are `user`'s.
+    pub fn new(files: F, pid: u32, user: u32) -> Group<F> {
+        Group {
+            files,
+            pipes: PipeTable::default(),
+            programs: ProgramTable::new(pid, user),
+            terminal: Terminal::default(),
+            places: [(pid, 0)].into(),
+            processes: [(0, Process::default())].into(),
+            next_process: 1,
+            changes: 0,
+        }
+    }
+
+    pub fn files(&mut self) -> &mut F {
+        &mut self.files
+    }
+
+    /// Answer the calls that a [`Member`](super::Member) in `process` sent together.
+    pub fn call(&mut self, process: u32, request: &[u8]) -> Result<Vec<u8>, BadRequest> {
+        let mut rest = request;
+        let mut answer = Vec::new();
+        while !rest.is_empty() {
+            let pid = u32::take(&mut rest).ok_or(BadRequest)?;
+            let call = Call::take(&mut rest).ok_or(BadRequest)?;
+            if self.places.get(&pid) != Some(&process) {
+                return Err(BadRequest);
+            }
+            self.process(process).sleeps = None;
+            if changes_something(&call) {
+                self.changes = self.changes.wrapping_add(1);
+            }
+            self.answer(process, pid, call, &mut answer)?;
+        }
+        Ok(answer)
+    }
+
+    /// The processes that slept until now, because something has changed since they looked.
+    pub fn woken(&mut self) -> Vec<u32> {
+        let mut woken = Vec::new();
+        for (number, process) in &mut self.processes {
+            if process.sleeps.is_some_and(|seen| seen != self.changes) {
+                process.sleeps = None;
+                woken.push(*number);
+            }
+        }
+        woken
+    }
+
+    /// Whether this process waits to be woken.
+    pub fn sleeps(&self, process: u32) -> bool {
+        let process = self.processes.get(&process);
+        process.is_some_and(|process| process.sleeps.is_some())
+    }
+
+    /// The processes with a program that got a signal from another one since the last call. They may be
+    /// running, so the host has to interrupt them. A process can be there twice.
+    pub fn signalled(&mut self) -> Vec<u32> {
+        let programs = self.programs.signalled().into_iter();
+        programs
+            .filter_map(|pid| self.places.get(&pid).copied())
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub fn pipes_are_empty(&self) -> bool {
+        self.pipes.is_empty()
+    }
+
+    /// How many different things the process holds.
+    pub fn holds(&self, process: u32) -> usize {
+        let process = self.processes.get(&process);
+        process.map_or(0, |process| process.holds.len())
+    }
+
+    fn process(&mut self, process: u32) -> &mut Process {
+        self.processes.entry(process).or_default()
+    }
+
+    fn answer(
+        &mut self,
+        process: u32,
+        pid: u32,
+        call: Call<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), BadRequest> {
+        let own = self.processes.entry(process).or_default();
+        let files = &mut self.files;
+        let pipes = &mut self.pipes;
+        match call {
+            Call::Root => files.root().put(out),
+            Call::Lookup { folder, name } => files.lookup(folder, name).put(out),
+            Call::Metadata { node } => files.metadata(node).put(out),
+            Call::List { folder } => files.list(folder).put(out),
+            Call::ReadFile { file, offset, len } => {
+                let mut buf = piece(len);
+                put_read(files.read_file(file, offset, &mut buf), &buf, out);
+            }
+            Call::WriteFile { file, offset, data } => {
+                files.write_file(file, offset, data).put(out);
+            }
+            Call::SetSize { file, size } => files.set_size(file, size).put(out),
+            Call::ReadLink { link } => files.read_link(link).put(out),
+            Call::Create {
+                folder,
+                name,
+                kind,
+                permissions,
+            } => files.create(folder, name, kind, permissions).put(out),
+            Call::CreateLink {
+                folder,
+                name,
+                target,
+            } => files.create_link(folder, name, target).put(out),
+            Call::AddName { file, folder, name } => files.add_name(file, folder, name).put(out),
+            Call::Remove { folder, name } => files.remove(folder, name).put(out),
+            Call::Rename {
+                folder,
+                name,
+                to,
+                new,
+            } => files.rename(folder, name, to, new).put(out),
+            Call::SetPermissions { node, permissions } => {
+                files.set_permissions(node, permissions).put(out);
+            }
+            Call::SetModified { node, time } => files.set_modified(node, time).put(out),
+            Call::Hold(hold) => {
+                // Any file may be held, and only what the program has already of the others.
+                if !matches!(hold, Hold::Node(_)) {
+                    own.has(hold)?;
+                }
+                match hold {
+                    Hold::Node(node) => files.hold(node),
+                    Hold::Open(open) => files.hold_open(open),
+                    Hold::End(pipe, end) => pipes.hold(pipe, end),
+                    Hold::Listener(listener) => pipes.hold_listener(listener),
+                    Hold::Counter(counter) => pipes.hold_counter(counter),
+                }
+                own.add(hold);
+            }
+            Call::Release(hold) => {
+                own.remove(hold)?;
+                self.release(hold);
+            }
+            Call::Open { flags } => {
+                let open = files.open(flags);
+                own.add(Hold::Open(open));
+                open.put(out);
+            }
+            Call::OpenState { open } => {
+                own.has(Hold::Open(open))?;
+                files.open_state(open).put(out);
+            }
+            Call::SetOpenState { open, state } => {
+                own.has(Hold::Open(open))?;
+                files.set_open_state(open, state);
+            }
+            Call::ReadNext { open, file, len } => {
+                own.has(Hold::Open(open))?;
+                let mut buf = piece(len);
+                put_read(files.read_next(open, file, &mut buf), &buf, out);
+            }
+            Call::WriteNext { open, file, data } => {
+                own.has(Hold::Open(open))?;
+                files.write_next(open, file, data).put(out);
+            }
+            Call::Append { file, data } => files.append(file, data).put(out),
+            Call::Lock { file, lock } => {
+                own.has_file_of(lock.owner)?;
+                files.open_files().locks.lock(pid, file, lock).put(out);
+            }
+            Call::Unlock {
+                file,
+                owner,
+                start,
+                end,
+            } => files
+                .open_files()
+                .locks
+                .unlock(pid, file, owner, start, end),
+            Call::FindLock { file, lock } => {
+                files.open_files().locks.find(pid, file, lock).put(out);
+            }
+            Call::Sync => files.sync().put(out),
+            Call::Space => files.space().put(out),
+
+            Call::CreatePipe => {
+                let pipe = pipes.create();
+                if let Ok(pipe) = pipe {
+                    own.add(Hold::End(pipe, End::Read));
+                    own.add(Hold::End(pipe, End::Write));
+                }
+                pipe.put(out);
+            }
+            Call::PipeState { pipe } => {
+                own.has_pipe(pipe)?;
+                pipes.state(pipe).put(out);
+            }
+            Call::ReadPipe { pipe, len } => {
+                own.has(Hold::End(pipe, End::Read))?;
+                let mut buf = piece(len);
+                let received = pipes.read(pipe, &mut buf);
+                let received = received.map(|received| {
+                    let received = received?;
+                    own.add_all(&received.passed);
+                    let data = buf.get(..received.bytes).unwrap_or_default();
+                    Some((data, received.passed, received.rest))
+                });
+                received.put(out);
+            }
+            Call::WritePipe {
+                pipe,
+                data,
+                mut passed,
+            } => {
+                own.has(Hold::End(pipe, End::Write))?;
+                if data.is_empty() {
+                    return Err(BadRequest);
+                }
+                let holds: Vec<Hold> = passed.iter().flat_map(|passed| passed.0.holds()).collect();
+                // The files belong to the pipe from now on.
+                own.remove_all(&holds)?;
+                let written = pipes.write(pipe, data, &mut passed);
+                if !matches!(written, Ok(Some(_))) {
+                    holds.into_iter().for_each(|hold| own.add(hold));
+                }
+                written.put(out);
+            }
+            Call::Peek { pipe, len } => {
+                own.has_pipe(pipe)?;
+                let mut buf = piece(len);
+                let n = pipes.peek(pipe, &mut buf);
+                buf.get(..n).unwrap_or_default().put(out);
+            }
+            Call::Shut { pipe, end } => {
+                own.has_pipe(pipe)?;
+                pipes.shut(pipe, end);
+            }
+            Call::Lost => {
+                let lost = pipes.lost();
+                own.add_all(&lost);
+                lost.put(out);
+            }
+            Call::CreateCounter { value } => {
+                let counter = pipes.create_counter(value);
+                counter.iter().for_each(|c| own.add(Hold::Counter(*c)));
+                counter.put(out);
+            }
+            Call::Counter { counter } => {
+                own.has(Hold::Counter(counter))?;
+                pipes.counter(counter).put(out);
+            }
+            Call::Add { counter, value } => {
+                own.has(Hold::Counter(counter))?;
+                pipes.add(counter, value).put(out);
+            }
+            Call::Take { counter, one } => {
+                own.has(Hold::Counter(counter))?;
+                pipes.take(counter, one).put(out);
+            }
+            Call::Bind { address } => {
+                let listener = pipes.bind(address);
+                listener.iter().for_each(|l| own.add(Hold::Listener(*l)));
+                listener.put(out);
+            }
+            Call::Listen {
+                listener,
+                backlog,
+                peer,
+            } => {
+                own.has(Hold::Listener(listener))?;
+                pipes.listen(listener, backlog, peer);
+            }
+            Call::StopListening { listener } => {
+                own.has(Hold::Listener(listener))?;
+                pipes.stop_listening(listener);
+            }
+            Call::Listener { listener } => pipes.listener(listener).put(out),
+            Call::Connect { address, from } => {
+                let connected = pipes.connect(&address, from);
+                if let Ok(Connect::Done(connection)) = &connected {
+                    own.add_connection(connection);
+                }
+                connected.put(out);
+            }
+            Call::Accept { listener } => {
+                own.has(Hold::Listener(listener))?;
+                let connection = pipes.accept(listener);
+                connection.iter().for_each(|c| own.add_connection(c));
+                connection.put(out);
+            }
+
+            Call::Parent => self.programs.parent(pid).put(out),
+            Call::Group { pid } => self.programs.group(pid).put(out),
+            Call::SetGroup { pid: of, group } => {
+                self.programs.set_group(pid, of, group).put(out);
+            }
+            Call::Send { target, info } => self.programs.send(pid, target, info).put(out),
+            Call::NextSignal => self.programs.next_signal(pid).put(out),
+            Call::Reap { which } => self.programs.reap(pid, which).put(out),
+            Call::Borrow => {
+                let child = self.programs.fork(pid);
+                self.places.insert(child, process);
+                child.put(out);
+            }
+            Call::End { status } => self.end(pid, status),
+            Call::Fork { holds } => {
+                if self.processes.len() >= MAX_PROCESSES {
+                    Err::<(u32, u32), _>(HostError::NoMemory).put(out);
+                    return Ok(());
+                }
+                let place = self.new_process(process, holds)?;
+                let child = self.programs.fork(pid);
+                self.places.insert(child, place);
+                Ok((child, place)).put(out);
+            }
+            Call::UndoFork { child } => {
+                let place = *self.places.get(&child).ok_or(BadRequest)?;
+                if place == process || self.programs.parent(child) != pid {
+                    return Err(BadRequest);
+                }
+                self.places.remove(&child);
+                self.programs.forget(child);
+                let holds = self.processes.remove(&place).unwrap_or_default().holds;
+                let own = self.process(process);
+                for (hold, count) in holds {
+                    (0..count).for_each(|_| own.add(hold));
+                }
+            }
+            Call::MoveOut { holds } => {
+                if self.processes.len() >= MAX_PROCESSES {
+                    Err::<u32, _>(HostError::NoMemory).put(out);
+                    return Ok(());
+                }
+                let place = self.new_process(process, holds)?;
+                self.places.insert(pid, place);
+                Ok(place).put(out);
+            }
+            Call::NewNumber => self.programs.new_number().put(out),
+            Call::IsReady { source } => {
+                own.may_ask(source)?;
+                match source {
+                    Source::Child(which) => self.programs.can_reap(pid, which),
+                    Source::Unlocked(file, lock) => {
+                        files.open_files().locks.find(pid, file, lock).is_none()
+                    }
+                    source => pipes.is_ready(source),
+                }
+                .put(out);
+            }
+            Call::Terminal => self.terminal.put(out),
+            Call::SetTerminal { terminal } => self.terminal = terminal,
+            Call::Sleep { seen } => {
+                own.sleeps = (seen == self.changes).then_some(seen);
+                self.changes.put(out);
+            }
+        }
+        Ok(())
+    }
+
+    fn new_process(&mut self, from: u32, holds: Vec<Hold>) -> Result<u32, BadRequest> {
+        let number = self.next_process;
+        self.next_process = number.checked_add(1).ok_or(BadRequest)?;
+        self.process(from).remove_all(&holds)?;
+        let new = self.process(number);
+        holds.into_iter().for_each(|hold| new.add(hold));
+        Ok(number)
+    }
+
+    fn release(&mut self, hold: Hold) {
+        match hold {
+            Hold::Node(node) => self.files.release(node),
+            Hold::Open(open) => self.files.release_open(open),
+            Hold::End(pipe, end) => self.pipes.release(pipe, end),
+            Hold::Listener(listener) => self.pipes.release_listener(listener),
+            Hold::Counter(counter) => self.pipes.release_counter(counter),
+        }
+    }
+
+    fn end(&mut self, pid: u32, status: Status) {
+        self.files
+            .open_files()
+            .locks
+            .release(|holder, owner| holder == pid && owner == LockOwner::Program);
+        self.places.remove(&pid);
+        self.programs.end(pid, status);
+    }
+
+    /// The process is gone. If a program in it did not say that it ends, it was killed. Everything that it held is
+    /// given back.
+    pub fn process_ended(&mut self, process: u32) {
+        self.changes = self.changes.wrapping_add(1);
+        let programs = self.places.iter().filter(|(_, place)| **place == process);
+        // A child that borrowed ends before the program that waits for it.
+        for pid in programs.map(|(pid, _)| *pid).rev().collect::<Vec<_>>() {
+            self.end(pid, Status::Killed(SIGKILL));
+        }
+        let holds = self.processes.remove(&process).unwrap_or_default().holds;
+        for (hold, count) in holds {
+            (0..count).for_each(|_| self.release(hold));
+        }
+        loop {
+            // Those can be sockets too, with more on the way.
+            let lost = self.pipes.lost();
+            if lost.is_empty() {
+                break;
+            }
+            let holds = lost.iter().flat_map(|passed| passed.0.holds());
+            holds.for_each(|hold| self.release(hold));
+        }
+    }
+}

@@ -3,6 +3,7 @@
 //! More than one program: `fork`, `execve`, `wait4`, process groups and signals to others.
 
 use crate::calls::{Reply, int, short_name};
+use crate::files::Hold;
 use crate::memory::{AddressSpace, Mapping};
 use crate::paths::{Found, Location, allowed, resolve};
 use crate::process::{ARGUMENT_SHARE, Loadable};
@@ -73,6 +74,11 @@ pub struct Spawn {
 }
 
 impl Spawn {
+    /// What it holds of the host's.
+    pub fn holds(&self) -> Vec<Hold> {
+        self.process.holds()
+    }
+
     /// Load it. `host` is the new process's, with an empty address space. Go on with the outcome as
     /// after a system call.
     pub fn start(self, host: &mut impl Host) -> (Process, Registers, Outcome) {
@@ -259,6 +265,15 @@ impl Process {
                 .memory
                 .write(host, self.fork.parent_tid, &pid.to_le_bytes());
         }
+    }
+
+    /// What it holds of the host's, and also its child after [`Outcome::Fork`]: the library has asked the
+    /// host to hold all of this once more.
+    pub fn holds(&self) -> Vec<Hold> {
+        let mut holds: Vec<Hold> = self.files.holds().collect();
+        holds.push(Hold::Node(self.folder.node()));
+        self.memory.each_file(|node| holds.push(Hold::Node(node)));
+        holds
     }
 
     /// The new program after [`Outcome::Fork`], to be called in the copy (`host` is the copy's) with

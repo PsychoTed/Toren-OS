@@ -60,6 +60,11 @@ impl ProgramTable {
         self.add(pid, group)
     }
 
+    /// The child was never started. Nobody is told.
+    pub fn forget(&mut self, child: u32) {
+        self.programs.remove(&child);
+    }
+
     fn get(&mut self, pid: u32) -> &mut Program {
         self.programs.get_mut(&pid).expect("a program that exists")
     }

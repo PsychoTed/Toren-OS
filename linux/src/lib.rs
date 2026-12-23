@@ -30,6 +30,7 @@ mod paths;
 mod process;
 pub mod ram;
 mod ready;
+pub mod shared;
 mod signal_calls;
 mod signal_frame;
 mod signals;
@@ -40,6 +41,7 @@ mod threads;
 
 pub use elf::{ElfError, Image, Segment};
 pub use errno::Errno;
+pub use files::Hold;
 pub use fork::Spawn;
 pub use host::{
     Address, Bases, Children, Clock, Connect, Connection, Counter, CounterState, End, Entry,

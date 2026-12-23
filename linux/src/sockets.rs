@@ -5,7 +5,7 @@
 
 use crate::calls::{Reply, int};
 use crate::file_calls::HERE;
-use crate::files::{Object, Open};
+use crate::files::{Hold, Object, Open};
 use crate::{
     Address, Connect, Connection, End, Errno, Files, Host, HostError, Kind, Listener, Passed, Peer,
     Pipe, Pipes, Process, Source,
@@ -49,10 +49,10 @@ const MAX_NAME: usize = 108;
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Socket {
     /// As the program gave it, without the zero at the end of a path. An abstract name starts with a zero.
-    name: Arc<[u8]>,
+    pub(crate) name: Arc<[u8]>,
     /// With a name: what holds it, and what programs connect to if this socket listens.
-    listener: Option<Listener>,
-    connection: Option<Connection>,
+    pub(crate) listener: Option<Listener>,
+    pub(crate) connection: Option<Connection>,
 }
 
 impl Socket {
@@ -72,23 +72,15 @@ impl Socket {
         })
     }
 
-    pub fn hold(&self, host: &mut impl Host) {
-        if let Some(listener) = self.listener {
-            host.pipes().hold_listener(listener);
-        }
-        if let Some(connection) = &self.connection {
-            host.pipes().hold(connection.receive, End::Read);
-            host.pipes().hold(connection.send, End::Write);
-        }
-    }
-
-    pub fn release(&self, host: &mut impl Host) {
-        if let Some(listener) = self.listener {
-            host.pipes().release_listener(listener);
-        }
-        if let Some(connection) = &self.connection {
-            release(host, connection);
-        }
+    /// What it holds of the host's.
+    pub fn holds(&self) -> impl Iterator<Item = Hold> {
+        let pipes = self.connection.iter().flat_map(|connection| {
+            [
+                Hold::End(connection.receive, End::Read),
+                Hold::End(connection.send, End::Write),
+            ]
+        });
+        self.listener.map(Hold::Listener).into_iter().chain(pipes)
     }
 
     fn listens(&self, host: &mut impl Host) -> Option<Listener> {
@@ -233,7 +225,7 @@ impl Process {
     fn open_socket(&mut self, host: &mut impl Host, socket: Socket, options: u32) -> Reply {
         let limit = self.open_files();
         if let Err(e) = self.files.check_room(1, limit) {
-            socket.release(host);
+            socket.holds().for_each(|hold| hold.release(host));
             return Err(e);
         }
         let flags = raw::O_RDWR | options & raw::O_NONBLOCK;
