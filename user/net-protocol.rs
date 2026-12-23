@@ -27,7 +27,9 @@ pub const WATCH: u32 = 5;
 /// `STATE` tells how it goes. Only TCP.
 pub const CONNECT: u32 = 6;
 /// `1..=DATA_MAX` bytes. Reply: `u32`, how many of them were taken. UDP: one datagram, an address
-/// and a port as in `CONNECT` and then at least one byte; it is taken whole.
+/// and a port as in `CONNECT` and then at least one byte; it is taken whole. One to [`NAME_PORT`] of
+/// this machine (127.0.0.0/8) goes to the network's name servers, if it is a plain DNS question of
+/// at most [`QUESTION_MAX`] bytes.
 pub const SEND: u32 = 7;
 /// `u32`, how many bytes at most (`1..=DATA_MAX`). Reply: the bytes, none when the other side has
 /// said that nothing more comes. UDP: one datagram from a machine and port that this socket has
@@ -37,10 +39,6 @@ pub const RECEIVE: u32 = 8;
 pub const STATE: u32 = 9;
 /// Empty: nothing more will be sent. Reply: empty. Only TCP.
 pub const FINISH: u32 = 10;
-/// A DNS message with one question, at most `LOOKUP_MAX` bytes. Reply: the name server's whole
-/// answer, up to `LOOKUP_ANSWER_MAX` bytes, with the question's number. A name that does not exist
-/// is such an answer too. Without room for it there is no reply.
-pub const LOOKUP: u32 = 11;
 
 pub const TCP: u32 = 1;
 pub const UDP: u32 = 2;
@@ -51,8 +49,8 @@ pub const DATA_MAX: usize = 4096 - 16;
 pub const WATCHERS: usize = 4;
 
 pub const NAME_MAX: usize = 253;
-pub const LOOKUP_MAX: usize = 512;
-pub const LOOKUP_ANSWER_MAX: usize = 1472;
+pub const NAME_PORT: u16 = 53;
+pub const QUESTION_MAX: usize = 512;
 pub const PING_MAX_MS: u32 = 10_000;
 
 /// Reply to a successful request.

@@ -45,6 +45,16 @@ struct Datagrams {
     goodbye: bool,
 }
 
+impl Datagrams {
+    /// For the owner. Without room it is lost.
+    fn take(&mut self, from: Peer, data: &[u8]) {
+        if let Ok(room) = self.received.enqueue(data.len(), from) {
+            room.copy_from_slice(data);
+            self.changed = true;
+        }
+    }
+}
+
 /// On the heap, because the stack is small.
 pub struct Sockets(Vec<Option<Datagrams>>);
 
@@ -162,6 +172,13 @@ impl Sockets {
         }
     }
 
+    /// A datagram for the owner that did not come from smoltcp's side.
+    pub fn deliver(&mut self, id: usize, from: Peer, data: &[u8]) {
+        if let Some(own) = &mut self.0[id] {
+            own.take(from, data);
+        }
+    }
+
     pub fn state(
         &mut self,
         id: usize,
@@ -218,10 +235,7 @@ impl Sockets {
                 if own.goodbye || !own.peers.contains(&from) {
                     continue;
                 }
-                if let Ok(room) = own.received.enqueue(data.len(), from) {
-                    room.copy_from_slice(data);
-                    own.changed = true;
-                }
+                own.take(from, data);
             }
             if after == After::Frame {
                 continue;

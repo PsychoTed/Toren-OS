@@ -95,9 +95,10 @@ USB adapter / phone          Linux driver VM         native driver, if any
   program asks, and sleeps on a notification when the answer is `ERR_WAIT`. A lost network ends the connections.
 * **UDP sockets** work the same way, one datagram a call. A socket hears only those that it has sent to. A datagram for a
   machine nearby that is not there is dropped after three seconds, with what waits behind it.
-* **Whole questions to a name server** (`LOOKUP`, `user/net-service/src/names.rs`) are for programs that bring their own
-  resolver, as Linux programs do. `net-service` checks that it is one plain question, gives it a number and a port that
-  nobody can guess, and asks the network's name servers. An answer has to fit in one packet. No program uses it yet.
+* **Questions to a name server that a program wrote itself** (`user/net-service/src/names.rs`): Linux programs bring their
+  own resolver, and ask port 53 of this machine (127.0.0.0/8) with an ordinary UDP socket. `net-service` checks that it is one plain question, gives it a number and a port that
+  nobody can guess, and asks the network's name servers. The answer comes to the same socket, and has to fit in one packet. One program
+  can have four questions waiting. No program uses it yet.
 * Toren does not answer pings from others.
 * **The clock** (ADR-0056): `net-service` asks a time server when the machine comes online and every four to six hours,
   and sets the clock. It asks the servers that the network names (DHCP option 42), otherwise `time.cloudflare.com`, which

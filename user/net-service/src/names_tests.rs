@@ -3,7 +3,7 @@
 
 use crate::names::Question;
 use crate::protocol::*;
-use crate::stack::{Outcome, Stack};
+use crate::stack::{REQUESTS, Socket, Stack};
 use crate::tests::{GIVEN, MS, Net, ROUTER, online, run};
 use proptest::prelude::*;
 use smoltcp::wire::Ipv4Address;
@@ -29,20 +29,43 @@ fn extended() -> Vec<u8> {
     out
 }
 
-fn wait(stack: &mut Stack, net: &mut Net, now: &mut u64, ms: u64) -> Option<Result<Vec<u8>, u32>> {
+/// Whom the program asks: nobody has to be there.
+const HERE: ([u8; 4], u16) = ([127, 0, 0, 53], NAME_PORT);
+
+fn open(stack: &mut Stack, owner: u64) -> Socket {
+    stack.open(UDP, owner, [3, 3]).unwrap()
+}
+
+fn ask(stack: &mut Stack, id: Socket, message: &[u8], now: u64) -> Result<usize, u32> {
+    let whole = [&encode_remote(HERE.0, HERE.1)[..], message].concat();
+    stack.send(id, &whole, RANDOM, now)
+}
+
+/// The answer that `id` has after so many milliseconds.
+fn wait(stack: &mut Stack, id: Socket, net: &mut Net, now: &mut u64, ms: u64) -> Option<Vec<u8>> {
     let until = *now + ms * MS;
-    let (_, result) = run(stack, net, now, until)?;
-    Some(result.map(|outcome| match outcome {
-        Outcome::Message(message) => message,
-        other => panic!("{other:?}"),
-    }))
+    assert_eq!(run(stack, net, now, until), None);
+    let mut out = vec![0; DATA_MAX];
+    match stack.receive(id, &mut out) {
+        Ok(count) => {
+            let (from, answer) = out[..count].split_at(REMOTE_BYTES);
+            assert_eq!(decode_remote(from), Some(HERE));
+            assert_eq!(stack.changed(), Some(id));
+            Some(answer.to_vec())
+        }
+        Err(code) => {
+            assert_eq!(code, ERR_WAIT);
+            None
+        }
+    }
 }
 
 #[test]
 fn a_question_goes_out_with_other_numbers_and_the_answer_comes_back_whole() {
     let (mut stack, mut net, mut now) = online();
-    stack.lookup(&extended(), RANDOM, now).unwrap();
-    let answer = wait(&mut stack, &mut net, &mut now, 100).unwrap().unwrap();
+    let id = open(&mut stack, 0);
+    ask(&mut stack, id, &extended(), now).unwrap();
+    let answer = wait(&mut stack, id, &mut net, &mut now, 100).unwrap();
     assert_eq!(&answer[..2], [1, 2]);
     assert!(answer.len() > extended().len());
     let sent = net.sent.last().unwrap();
@@ -53,14 +76,15 @@ fn a_question_goes_out_with_other_numbers_and_the_answer_comes_back_whole() {
     assert_eq!(&message[2..31], &extended()[2..31]);
     // A name that does not exist is an answer, and not an error.
     let nobody = question(b"\x06nobody\x04test\x00", 1);
-    stack.lookup(&nobody, RANDOM, now).unwrap();
-    let answer = wait(&mut stack, &mut net, &mut now, 100).unwrap().unwrap();
+    ask(&mut stack, id, &nobody, now).unwrap();
+    let answer = wait(&mut stack, id, &mut net, &mut now, 100).unwrap();
     assert_eq!(answer[3] & 15, 3);
 }
 
 #[test]
 fn only_a_plain_question_goes_out() {
-    let (mut stack, mut net, now) = online();
+    let (mut stack, _, now) = online();
+    let id = open(&mut stack, 0);
     let good = question(NAME, 1);
     let change = |at: usize, value| {
         let mut bad = good.clone();
@@ -68,7 +92,7 @@ fn only_a_plain_question_goes_out() {
         bad
     };
     let long = [&[63; 64][..]; 4].concat();
-    let mut bad = vec![
+    let bad = vec![
         vec![],
         good[..good.len() - 1].to_vec(),
         [&good[..], b"x"].concat(),
@@ -81,27 +105,28 @@ fn only_a_plain_question_goes_out() {
         change(12, 60),   // a name past the end
         question(&[&long[..], &[0]].concat(), 1),
     ];
-    let mut huge = extended();
-    huge.resize(LOOKUP_MAX + 1, 0);
-    bad.push(huge);
     for bad in bad {
         assert_eq!(
-            stack.lookup(&bad, RANDOM, now),
+            ask(&mut stack, id, &bad, now),
             Err(ERR_MALFORMED),
             "{bad:?}"
         );
     }
-    net.sent.clear();
+    let huge = [0; QUESTION_MAX + 1];
+    assert_eq!(ask(&mut stack, id, &huge, now), Err(ERR_TOO_LONG));
+    let home = open(&mut stack, 1 << 8 | rights::LOCAL);
+    assert_eq!(ask(&mut stack, home, &good, now), Err(ERR_RIGHT));
     stack.set_carrier(false);
-    assert_eq!(stack.lookup(&good, RANDOM, now), Err(ERR_OFFLINE));
+    assert_eq!(ask(&mut stack, id, &good, now), Err(ERR_OFFLINE));
 }
 
 #[test]
 fn a_strangers_answer_does_not_count() {
     let (mut stack, mut net, mut now) = online();
+    let id = open(&mut stack, 0);
     net.name_servers = vec![];
-    stack.lookup(&question(NAME, 1), RANDOM, now).unwrap();
-    assert_eq!(wait(&mut stack, &mut net, &mut now, 100), None);
+    ask(&mut stack, id, &question(NAME, 1), now).unwrap();
+    assert_eq!(wait(&mut stack, id, &mut net, &mut now, 100), None);
     let (_, port, asked) = net.late.pop().unwrap();
     let mut answer = asked.clone();
     answer[2] |= 0x80;
@@ -115,16 +140,17 @@ fn a_strangers_answer_does_not_count() {
     for wrong in [&guess, &other, &asked, &answer[..11].to_vec()] {
         net.udp_from(ROUTER, GIVEN, (53, port), wrong);
     }
-    assert_eq!(wait(&mut stack, &mut net, &mut now, 100), None);
+    assert_eq!(wait(&mut stack, id, &mut net, &mut now, 100), None);
     net.udp_from(ROUTER, GIVEN, (53, port), &answer);
     let mut own = answer.clone();
     own[..2].copy_from_slice(&[1, 2]);
-    assert_eq!(wait(&mut stack, &mut net, &mut now, 100), Some(Ok(own)));
+    assert_eq!(wait(&mut stack, id, &mut net, &mut now, 100), Some(own));
 }
 
 #[test]
 fn a_silent_name_server_is_asked_again_and_then_the_next_one() {
     let (mut stack, mut net, mut now) = online();
+    let id = open(&mut stack, 0);
     let far = |last| Ipv4Address::new(198, 51, 100, last);
     stack.set_carrier(false);
     stack.set_carrier(true);
@@ -132,9 +158,9 @@ fn a_silent_name_server_is_asked_again_and_then_the_next_one() {
     run(&mut stack, &mut net, &mut now, 2_000 * MS);
     let until = now + 100 * MS;
     run(&mut stack, &mut net, &mut now, until);
-    stack.lookup(&question(NAME, 1), RANDOM, now).unwrap();
-    let answer = wait(&mut stack, &mut net, &mut now, 2_100);
-    assert!(matches!(answer, Some(Ok(_))), "{answer:?}");
+    ask(&mut stack, id, &question(NAME, 1), now).unwrap();
+    let answer = wait(&mut stack, id, &mut net, &mut now, 2_100);
+    assert!(answer.is_some());
     // Twice the same to the first one, and something new to the second.
     assert_eq!(net.late.len(), 2);
     assert_eq!(net.late[0], net.late[1]);
@@ -145,25 +171,47 @@ fn a_silent_name_server_is_asked_again_and_then_the_next_one() {
     // One that says it cannot is passed over at once.
     net.name_servers = vec![far(2), far(1)];
     net.name_error = Some(2);
-    stack.lookup(&question(NAME, 1), RANDOM, now).unwrap();
-    assert!(matches!(wait(&mut stack, &mut net, &mut now, 50), Some(Ok(a)) if a[3] & 15 == 0));
+    ask(&mut stack, id, &question(NAME, 1), now).unwrap();
+    assert!(wait(&mut stack, id, &mut net, &mut now, 50).is_some_and(|a| a[3] & 15 == 0));
 }
 
 #[test]
 fn without_any_answer_it_ends_and_leaves_nothing_behind() {
     let (mut stack, mut net, mut now) = online();
     net.name_servers = vec![];
+    let programs = [1, 2, 3].map(|n| open(&mut stack, n << 8 | rights::CONNECT));
     for _ in 0..3 {
-        for _ in 0..crate::stack::REQUESTS {
-            stack.lookup(&question(NAME, 1), RANDOM, now).unwrap();
+        // One program can have half of the places, and what finds no place is lost.
+        for id in programs {
+            for _ in 0..REQUESTS {
+                assert!(ask(&mut stack, id, &question(NAME, 1), now).is_ok());
+            }
         }
-        assert_eq!(stack.lookup(&question(NAME, 1), RANDOM, now), Err(ERR_BUSY));
-        for _ in 0..crate::stack::REQUESTS {
-            let end = wait(&mut stack, &mut net, &mut now, 10_100);
-            assert_eq!(end, Some(Err(ERR_TIMEOUT)));
-        }
+        net.late.clear();
+        assert_eq!(wait(&mut stack, programs[0], &mut net, &mut now, 900), None);
+        assert_eq!(net.late.len(), REQUESTS);
+        assert_eq!(stack.unanswered_lookup(), None);
+        assert_eq!(
+            wait(&mut stack, programs[0], &mut net, &mut now, 9_200),
+            None
+        );
+        assert_eq!(stack.unanswered_lookup(), Some(0));
     }
-    assert_eq!(stack.unanswered_lookup(), Some(0));
+}
+
+#[test]
+fn an_answer_does_not_come_to_the_next_owner_of_the_socket() {
+    let (mut stack, mut net, mut now) = online();
+    let id = open(&mut stack, 0);
+    ask(&mut stack, id, &question(NAME, 1), now).unwrap();
+    stack.release(id, now);
+    let until = now + MS;
+    net.name_servers = vec![];
+    run(&mut stack, &mut net, &mut now, until);
+    let next = open(&mut stack, 0);
+    assert_eq!(next, id);
+    net.name_servers = vec![ROUTER];
+    assert_eq!(wait(&mut stack, next, &mut net, &mut now, 3_000), None);
 }
 
 proptest! {

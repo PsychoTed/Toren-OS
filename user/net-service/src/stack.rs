@@ -3,18 +3,18 @@
 //! no unsafe code, so the tests run it on the host against a network of their own.
 #![forbid(unsafe_code)]
 
-use crate::names::{self, Question};
+use crate::names::Question;
 use crate::neighbours::{CONNECTED_NS, Neighbours, WAITING_NS, next_hop};
 use crate::net_link::{FRAME_MAX, HEADER};
 use crate::ntp::{self, Answer, Random};
-use crate::protocol::LOOKUP_MAX;
 use crate::protocol::{
     CONFIGURING, DNS_SERVERS, ERR_ADDRESS, ERR_BUSY, ERR_MALFORMED, ERR_NOT_FOUND, ERR_OFFLINE,
-    ERR_RIGHT, ERR_TIMEOUT, NAME_MAX, NO_CARRIER, ONLINE, PING_MAX_MS, REMOTE_BYTES, SocketState,
-    Status, TCP, UDP, decode_remote, encode_remote, rights,
+    ERR_RIGHT, ERR_TIMEOUT, ERR_TOO_LONG, NAME_MAX, NAME_PORT, NO_CARRIER, ONLINE, PING_MAX_MS,
+    QUESTION_MAX, REMOTE_BYTES, SocketState, Status, TCP, UDP, decode_remote, encode_remote,
+    rights,
 };
 use crate::tcp::{After, Connections, PER_OWNER, SOCKETS};
-use crate::udp::Sockets;
+use crate::udp::{Peer, Sockets};
 use alloc::{boxed::Box, vec, vec::Vec};
 use smoltcp::iface::{Config, Interface, PollIngressSingleResult, SocketHandle, SocketSet};
 use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium};
@@ -48,6 +48,8 @@ const NAME_SERVER_NS: u64 = 2_000_000_000;
 const NAME_SERVERS_AGAIN_NS: u64 = 300_000_000_000;
 /// When to ask a name server the same again.
 const LOOKUP_AGAIN_NS: u64 = 1_000_000_000;
+/// Questions of one program that wait for an answer.
+const LOOKUPS: usize = 4;
 const TIME_TIMEOUT_NS: u64 = 4_000_000_000;
 /// The dynamic ports, 49152 and up.
 const PORTS: u16 = 0xc000;
@@ -200,8 +202,11 @@ enum Work {
         /// When to ask the next name server.
         next_at: u64,
     },
-    /// A program's own question, to the first name server. Its socket is only for this one.
+    /// A program's own question, to the first name server. `socket` is only for this one.
     Lookup {
+        /// The program's socket, and the address there that it asked.
+        asker: usize,
+        asked: Peer,
         socket: SocketHandle,
         server: IpAddress,
         question: Question,
@@ -249,8 +254,6 @@ pub enum Outcome {
     /// Nanoseconds.
     Echo(u64),
     Time(Answer),
-    /// A name server's answer to a program's own question.
-    Message(Vec<u8>),
 }
 
 /// A program's socket.
@@ -376,10 +379,10 @@ fn ask(
 ) -> SocketHandle {
     let [a, b, c, d] = random;
     let queue = |bytes| udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 2], vec![0; bytes]);
-    let mut socket = udp::Socket::new(queue(FRAME_MAX), queue(LOOKUP_MAX));
+    let mut socket = udp::Socket::new(queue(FRAME_MAX), queue(QUESTION_MAX));
     // Neither fails: the socket is new and empty, and the port and the address are valid.
     let _ = socket.bind(free_port(sockets, [c, d]));
-    let _ = socket.send_slice(question.ask([a, b]), IpEndpoint::new(server, names::PORT));
+    let _ = socket.send_slice(question.ask([a, b]), IpEndpoint::new(server, NAME_PORT));
     sockets.add(socket)
 }
 
@@ -671,6 +674,7 @@ impl Stack {
                     question,
                     again_at,
                     next_at,
+                    ..
                 } => {
                     // Another number and another port, for the reason below.
                     if let Some([a, b, c, d, ..]) = seed(random) {
@@ -775,8 +779,14 @@ impl Stack {
     }
 
     /// How many bytes of `data` were taken. For UDP it is a datagram behind its address, and all
-    /// or nothing.
-    pub fn send(&mut self, socket: Socket, data: &[u8]) -> Result<usize, u32> {
+    /// or nothing. `random` must be new and really random.
+    pub fn send(
+        &mut self,
+        socket: Socket,
+        data: &[u8],
+        random: [u8; 4],
+        now: u64,
+    ) -> Result<usize, u32> {
         let id = match socket {
             Socket::Tcp(id) => return self.connections.send(id, &mut self.sockets, data),
             Socket::Udp(id) => id,
@@ -788,6 +798,10 @@ impl Stack {
         let (address, port) = decode_remote(to).ok_or(ERR_MALFORMED)?;
         let address = Ipv4Address::from(address);
         let owner = self.datagrams.owner(id).ok_or(ERR_OFFLINE)?;
+        if address.is_loopback() && port == NAME_PORT {
+            self.lookup((id, owner), (address, port), payload, random, now)?;
+            return Ok(data.len());
+        }
         self.allowed(owner, address, port)?;
         self.datagrams
             .send(id, &mut self.sockets, (address, port), payload, self.mtu)?;
@@ -826,7 +840,18 @@ impl Stack {
     pub fn release(&mut self, socket: Socket, now: u64) {
         match socket {
             Socket::Tcp(id) => self.connections.release(id, &mut self.sockets, now),
-            Socket::Udp(id) => self.datagrams.release(id),
+            Socket::Udp(id) => {
+                self.datagrams.release(id);
+                for request in &mut self.requests {
+                    if let Some(Work::Lookup { asker, socket, .. }) =
+                        request.as_ref().map(|request| &request.work)
+                        && *asker == id
+                    {
+                        self.sockets.remove(*socket);
+                        *request = None;
+                    }
+                }
+            }
         }
     }
 
@@ -869,19 +894,40 @@ impl Stack {
         self.query(CLOCK, name, seed, now)
     }
 
-    /// Sends a program's own question to the name servers; `random` must be new and really random.
-    /// Returns the slot that [`Stack::finished`] will name.
-    pub fn lookup(&mut self, message: &[u8], random: [u8; 4], now: u64) -> Result<usize, u32> {
-        if message.len() > LOOKUP_MAX {
-            return Err(ERR_MALFORMED);
+    /// Sends a program's own question to the name servers. The answer comes to its socket. As with
+    /// a real name server, a question can get lost: programs ask again.
+    fn lookup(
+        &mut self,
+        (asker, owner): (usize, u64),
+        asked: Peer,
+        message: &[u8],
+        random: [u8; 4],
+        now: u64,
+    ) -> Result<(), u32> {
+        if !rights::allows(owner, rights::CONNECT) {
+            return Err(ERR_RIGHT);
+        }
+        if message.len() > QUESTION_MAX {
+            return Err(ERR_TOO_LONG);
         }
         let mut question = Question::new(message).ok_or(ERR_MALFORMED)?;
-        let slot = self.free_slot()?;
+        let same = |request: &&Request| match request.work {
+            Work::Lookup { asker, .. } => self.datagrams.owner(asker) == Some(owner),
+            _ => false,
+        };
+        let waiting = self.requests.iter().flatten().filter(same).count();
+        let slot = match self.free_slot() {
+            Ok(slot) if waiting < LOOKUPS => slot,
+            Err(ERR_OFFLINE) => return Err(ERR_OFFLINE),
+            _ => return Ok(()),
+        };
         self.choose_name_servers(now)?;
         let server = *self.name_servers.first().ok_or(ERR_NOT_FOUND)?;
         let socket = ask(&mut self.sockets, server, &mut question, random);
         self.requests[slot] = Some(Request {
             work: Work::Lookup {
+                asker,
+                asked,
                 socket,
                 server,
                 question,
@@ -890,7 +936,7 @@ impl Stack {
             },
             deadline: now.saturating_add(RESOLVE_TIMEOUT_NS),
         });
-        Ok(slot)
+        Ok(())
     }
 
     /// Asks once more what has got no answer for a while.
@@ -909,7 +955,7 @@ impl Stack {
                 let socket = self.sockets.get_mut::<udp::Socket>(*socket);
                 // The first may still wait for the server's hardware address.
                 if socket.send_queue() == 0 {
-                    let to = IpEndpoint::new(*server, names::PORT);
+                    let to = IpEndpoint::new(*server, NAME_PORT);
                     let _ = socket.send_slice(question.again(), to);
                 }
             }
@@ -1047,12 +1093,12 @@ impl Stack {
     /// `None`.
     pub fn finished(&mut self, now: u64) -> Option<(usize, Result<Outcome, u32>)> {
         for slot in 0..self.requests.len() {
+            if self.check_lookup(slot, now) {
+                continue;
+            }
             if let Some(result) = self.check(slot, now) {
                 if let Some(Request {
-                    work:
-                        Work::Ping { socket, .. }
-                        | Work::Time { socket, .. }
-                        | Work::Lookup { socket, .. },
+                    work: Work::Ping { socket, .. } | Work::Time { socket, .. },
                     ..
                 }) = self.requests[slot].take()
                 {
@@ -1062,6 +1108,47 @@ impl Stack {
             }
         }
         None
+    }
+
+    /// Whether the slot has a program's own question. Its answer goes to the program's socket.
+    fn check_lookup(&mut self, slot: usize, now: u64) -> bool {
+        let Some(Request {
+            work:
+                Work::Lookup {
+                    asker,
+                    asked,
+                    socket,
+                    server,
+                    question,
+                    ..
+                },
+            deadline,
+        }) = &self.requests[slot]
+        else {
+            return false;
+        };
+        let own = self.sockets.get_mut::<udp::Socket>(*socket);
+        let mut over = self.config.is_none();
+        while let Ok((bytes, meta)) = own.recv() {
+            let from = (meta.endpoint.addr, meta.endpoint.port);
+            if from == (*server, NAME_PORT)
+                && let Some(answer) = question.answer(bytes)
+            {
+                self.from_name_servers = 0;
+                self.datagrams.deliver(*asker, *asked, &answer);
+                over = true;
+                break;
+            }
+        }
+        if !over && now >= *deadline {
+            self.unanswered = Some(self.from_name_servers);
+            over = true;
+        }
+        if over {
+            self.sockets.remove(*socket);
+            self.requests[slot] = None;
+        }
+        true
     }
 
     fn check(&mut self, slot: usize, now: u64) -> Option<Result<Outcome, u32>> {
@@ -1074,27 +1161,8 @@ impl Stack {
             None
         };
         match &request.work {
-            Work::Lookup {
-                socket,
-                server,
-                question,
-                ..
-            } => {
-                let socket = self.sockets.get_mut::<udp::Socket>(*socket);
-                while let Ok((bytes, meta)) = socket.recv() {
-                    let from = (meta.endpoint.addr, meta.endpoint.port);
-                    if from == (*server, names::PORT)
-                        && let Some(answer) = question.answer(bytes)
-                    {
-                        self.from_name_servers = 0;
-                        return Some(Ok(Outcome::Message(answer)));
-                    }
-                }
-                if over == Some(ERR_TIMEOUT) {
-                    self.unanswered = Some(self.from_name_servers);
-                }
-                over.map(Err)
-            }
+            // `check_lookup`
+            Work::Lookup { .. } => None,
             &Work::Resolve { query, .. } => {
                 let socket = self.sockets.get_mut::<dns::Socket>(self.dns);
                 match socket.get_query_result(query) {

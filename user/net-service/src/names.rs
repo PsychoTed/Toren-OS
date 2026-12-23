@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Questions to name servers that a program wrote itself (`LOOKUP`, ADR-0053): checked before they
-//! go out, and matched with their answers.
+//! Questions to name servers that a program wrote itself (ADR-0053): checked before they go out, and
+//! matched with their answers.
 
 use alloc::vec::Vec;
 
-pub const PORT: u16 = 53;
 const HEAD: usize = 12;
 /// The record with which a question says how long the answer may be (EDNS, RFC 6891).
 const OPT: [u8; 3] = [0, 0, 41];
