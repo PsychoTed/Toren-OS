@@ -125,6 +125,9 @@ pub enum Msg {
     HelpFetch,
     ArgPage,
     FetchSecure,
+    HelpUdp,
+    ArgUdp,
+    NetTooLong,
     HelpWifi,
     ArgWifi,
     NoWifi,
@@ -520,6 +523,15 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         ),
         Msg::ArgPage => ("<address of a page>", "<adress till en sida>"),
         Msg::FetchSecure => ("https is not supported yet", "https stöds inte än"),
+        Msg::HelpUdp => (
+            "Send a text in one UDP packet and show the answers",
+            "Skickar en text i ett UDP-paket och visar svaren",
+        ),
+        Msg::ArgUdp => (
+            "<address or name>:<port> <text>",
+            "<adress eller namn>:<port> <text>",
+        ),
+        Msg::NetTooLong => ("too long for one packet", "för långt för ett paket"),
         Msg::HelpWifi => ("Join a Wi-Fi network", "Ansluter till ett trådlöst nätverk"),
         Msg::ArgWifi => (
             "[network | --hidden <network> | --scan | --leave | --list | --forget <network>]",

@@ -93,6 +93,8 @@ USB adapter / phone          Linux driver VM         native driver, if any
 * **A TCP connection is a capability** ([ADR-0053](adr/0053-tcp-and-udp-for-programs.md)) with an endpoint of its own in
   `net-service` (`user/net-service/src/doors.rs`), so the kernel tells when its last holder is gone. No call waits: a
   program asks, and sleeps on a notification when the answer is `ERR_WAIT`. A lost network ends the connections.
+* **UDP sockets** work the same way, one datagram a call. A socket hears only those that it has sent to. A datagram for a
+  machine nearby that is not there is dropped after three seconds, with what waits behind it.
 * Toren does not answer pings from others.
 * **The clock** (ADR-0056): `net-service` asks a time server when the machine comes online and every four to six hours,
   and sets the clock. It asks the servers that the network names (DHCP option 42), otherwise `time.cloudflare.com`, which
@@ -120,8 +122,9 @@ USB adapter / phone          Linux driver VM         native driver, if any
    in no machine that runs Toren, so tests in the repository cover only its registers and buffer rules. A flood of 4000
    packets went through without a loss in a QEMU changed for that.
 3. **TCP and UDP sockets** for programs, with the per-program network capability ([ADR-0053](adr/0053-tcp-and-udp-for-programs.md)).
-   **TCP to others works**: the shell command `fetch` shows a page over HTTP (no TLS yet, so not `https`). Left: names in
-   `CONNECT` itself, UDP, listening, the rights in the app manifest, Linux programs.
+   **TCP and UDP to others work**: the shell command `fetch` shows a page over HTTP (no TLS yet, so not `https`), and `udp`
+   sends one datagram and shows the answers. Left: names in `CONNECT` itself, `LOOKUP`, broadcast, listening,
+   the rights in the app manifest, Linux programs.
 4. The VM's network card plugs in here ([DRIVER_VM.md](DRIVER_VM.md) step 5).
 
 The VM steps do not wait for these.

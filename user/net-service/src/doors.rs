@@ -4,7 +4,7 @@
 
 use crate::protocol as np;
 use crate::server::{CLIENT, answer, fail, random};
-use crate::stack::Stack;
+use crate::stack::{Socket, Stack};
 use crate::tcp::SOCKETS;
 use alloc::{boxed::Box, vec::Vec};
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE, Packet, header, u32_at, u64_at};
@@ -22,7 +22,7 @@ const WATCHERS: usize = 96;
 struct Door {
     endpoint: OwnedHandle,
     /// `None` when the link that it was on is gone.
-    socket: Option<usize>,
+    socket: Option<Socket>,
     watchers: Vec<(OwnedHandle, u64)>,
 }
 
@@ -45,19 +45,23 @@ impl Doors {
         }
     }
 
-    /// Answers `OPEN` from the program with the badge `owner`.
+    /// Answers `OPEN` for a socket of that kind from the program with the badge `owner`.
     pub fn open(
         &mut self,
         stack: Option<&mut Stack>,
         wake: Notification,
         token: ReplyToken,
-        owner: u64,
+        (kind, owner): (u32, u64),
         now: u64,
     ) {
         let opened = stack.ok_or(np::ERR_OFFLINE).and_then(|stack| {
             let free = self.doors.iter().position(Option::is_none);
             let id = free.ok_or(np::ERR_BUSY)?;
-            let socket = stack.open(owner)?;
+            let mut port = [0; 2];
+            if !random(&mut port) {
+                return Err(np::ERR_BUSY);
+            }
+            let socket = stack.open(kind, owner, port)?;
             door(id, socket, wake)
                 .map_err(|_| {
                     stack.release(socket, now);
@@ -84,7 +88,7 @@ impl Doors {
     }
 
     /// Tells the holders of `socket` that there is something new.
-    pub fn ring(&mut self, socket: usize) {
+    pub fn ring(&mut self, socket: Socket) {
         let mut doors = self.doors.iter_mut().flatten();
         if let Some(door) = doors.find(|door| door.socket == Some(socket)) {
             door.ring();
@@ -136,7 +140,7 @@ impl Doors {
 }
 
 /// A new door and the capability to it.
-fn door(id: usize, socket: usize, wake: Notification) -> Result<(Door, OwnedHandle), Error> {
+fn door(id: usize, socket: Socket, wake: Notification) -> Result<(Door, OwnedHandle), Error> {
     let root = Endpoint::create()?;
     let endpoint = root.handle().derive(rights::RECEIVE, 0)?;
     // `GRANT`: `WATCH` carries a notification.
@@ -167,7 +171,7 @@ impl Door {
 fn call(
     door: &mut Door,
     watchers: usize,
-    stack: Option<(&mut Stack, usize)>,
+    stack: Option<(&mut Stack, Socket)>,
     message: &Message<'_>,
     token: &ReplyToken,
     out: &mut [u8],

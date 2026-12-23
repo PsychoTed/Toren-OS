@@ -1,6 +1,6 @@
 # ADR-0057: The kernel has UTC, and each program shows the user's time zone
 
-- **Status:** Proposal
+- **Status:** Decided by John on 2026-12-23
 - **Type:** Architecture
 - **Supplements:** [ADR-0028](0028-settings-storage-and-themes.md), [ADR-0056](0056-the-clock-from-the-network.md)
 - **Date:** 2026-12-23

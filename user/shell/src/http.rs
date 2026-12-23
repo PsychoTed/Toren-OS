@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The little of HTTP that `fetch` needs: an address taken apart, and an answer made into text
-//! that can be shown. The other side is a stranger: nothing that it sends reaches the console as
+//! What `fetch` and `udp` need besides the network: an address taken apart, the little of HTTP
+//! there is, and an answer made into text that can be shown. The other side is a stranger: nothing that it sends reaches the console as
 //! anything but text.
 
 /// Where a page is.
@@ -36,10 +36,9 @@ pub fn page(text: &str) -> Result<Page<'_>, Bad> {
         Some((host, port)) => (host, port.parse().map_err(|_| Bad::Address)?),
         None => (place, 80),
     };
-    let name = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
     // A space or a line end would end the request's first line, and the rest be a header.
     let whole = path.bytes().all(|b| b.is_ascii_graphic());
-    if host.is_empty() || !host.bytes().all(name) || port == 0 || !whole {
+    if !is_host(host) || port == 0 || !whole {
         return Err(Bad::Address);
     }
     Ok(Page {
@@ -48,6 +47,27 @@ pub fn page(text: &str) -> Result<Page<'_>, Bad> {
         port,
         path,
     })
+}
+
+fn is_host(text: &str) -> bool {
+    let valid = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
+    !text.is_empty() && text.bytes().all(valid)
+}
+
+/// A text for a machine and port.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Datagram<'a> {
+    pub host: &'a str,
+    pub port: u16,
+    pub text: &'a str,
+}
+
+/// `host:port text`
+pub fn datagram(args: &str) -> Option<Datagram<'_>> {
+    let (place, text) = args.trim().split_once(' ')?;
+    let (host, port) = place.split_once(':')?;
+    let port = port.parse().ok().filter(|&port| port != 0)?;
+    is_host(host).then_some(Datagram { host, port, text })
 }
 
 /// One line of the answer's head: more than this is cut.
@@ -106,20 +126,20 @@ impl Answer {
 }
 
 /// UTF-8 made into characters that can be shown.
-struct Text {
+pub struct Text {
     bytes: [u8; 4],
     length: usize,
 }
 
 impl Text {
-    const fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             bytes: [0; 4],
             length: 0,
         }
     }
 
-    fn take(&mut self, byte: u8, show: &mut impl FnMut(char)) {
+    pub fn take(&mut self, byte: u8, show: &mut impl FnMut(char)) {
         self.bytes[self.length] = byte;
         self.length += 1;
         match core::str::from_utf8(&self.bytes[..self.length]) {
@@ -154,6 +174,28 @@ impl Text {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn a_text_for_a_machine_and_port() {
+        let good = Datagram {
+            host: "a.test",
+            port: 7,
+            text: "one  two",
+        };
+        assert_eq!(datagram(" a.test:7 one  two "), Some(good));
+        for bad in [
+            "",
+            "a.test",
+            "a.test:7",
+            "a.test:0 x",
+            "a.test:65536 x",
+            ":7 x",
+            "a/b:7 x",
+            "a.test x",
+        ] {
+            assert_eq!(datagram(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn addresses() {

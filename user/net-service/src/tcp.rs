@@ -12,7 +12,7 @@ use smoltcp::socket::tcp::{CongestionControl, Socket, SocketBuffer, State};
 use smoltcp::time::Duration;
 use smoltcp::wire::{IpAddress, IpEndpoint, Ipv4Address};
 
-/// Connections in all, those included that only say goodbye.
+/// TCP and UDP sockets in all, those included that only say goodbye.
 pub const SOCKETS: usize = 64;
 /// Of them, for one program.
 pub const PER_OWNER: usize = 32;
@@ -76,10 +76,15 @@ impl Connections {
         Self((0..SOCKETS).map(|_| None).collect())
     }
 
+    /// Connections in all, or of one owner.
+    pub fn count(&self, owner: Option<u64>) -> usize {
+        let all = self.0.iter().flatten();
+        all.filter(|c| owner.is_none_or(|owner| c.owner == owner))
+            .count()
+    }
+
     pub fn open(&mut self, sockets: &mut SocketSet<'_>, owner: u64) -> Result<usize, u32> {
-        let own = self.0.iter().flatten().filter(|c| c.owner == owner).count();
-        let free = self.0.iter().position(Option::is_none);
-        let id = free.filter(|_| own < PER_OWNER).ok_or(ERR_BUSY)?;
+        let id = self.0.iter().position(Option::is_none).ok_or(ERR_BUSY)?;
         let buffers = buffer(RECEIVE_BYTES).zip(buffer(SEND_BYTES));
         let (receive, send) = buffers.ok_or(ERR_BUSY)?;
         let mut socket = Socket::new(receive, send);

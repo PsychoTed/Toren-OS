@@ -243,9 +243,9 @@ cargo test --locked --manifest-path user/Cargo.toml -p ahci-driver
 
 ## Network service
 
-`net-service` ([docs/NETWORK.md](../docs/NETWORK.md)) gives programs addresses, name lookup, ping and TCP connections over the link
+`net-service` ([docs/NETWORK.md](../docs/NETWORK.md)) gives programs addresses, name lookup, ping, TCP connections and UDP over the link
 that a network driver offers. The clients' protocol is `net-protocol.rs`, the drivers' is `net-link.rs`, which also
-holds the shared memory ring that both sides use. `src/doors.rs` makes every connection a capability. `src/stack.rs` and `src/tcp.rs` (smoltcp) have no unsafe code and no system calls;
+holds the shared memory ring that both sides use. `src/doors.rs` makes every connection a capability. `src/stack.rs`, `src/tcp.rs` and `src/udp.rs` (smoltcp) have no unsafe code and no system calls;
 the tests run it on the host against a small network of their own:
 
 ```text
