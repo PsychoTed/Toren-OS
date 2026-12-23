@@ -110,6 +110,8 @@ fn start(args: &str) -> Option<Result<Arc<crate::process::Process>, StartError>>
     grants.extend(crate::net::driver_grant(crate::net::Driver::VmHost));
     grants.extend(grant("usb-link", &USB_LINK, rights::RECEIVE));
     grants.extend(grant("wifi", &WIFI, rights::RECEIVE));
+    // Where it keeps the networks that the user wants remembered (ADR-0048).
+    grants.extend(crate::fs::secrets_grant().ok());
     Some(crate::programs::start_module_with_boot_modules(program, args, &grants, &files))
 }
 

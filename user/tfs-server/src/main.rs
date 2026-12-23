@@ -106,6 +106,8 @@ mod target {
 
     /// The stack of the thread for the trees.
     const TREES_STACK_BASE: u64 = POWERBOX_STACK_BASE + STACK_SIZE + 0x1000;
+    /// The `tfs-secrets` thread's stack.
+    const SECRETS_STACK_BASE: u64 = TREES_STACK_BASE + STACK_SIZE + 0x1000;
 
     /// Handles set by `run` before the serving threads exist: `tfs`, `block` and
     /// `tfs-settings` (0: none), and the lock (a notification, see [`with_service`]).
@@ -117,6 +119,8 @@ mod target {
     static UNLOCK: AtomicU32 = AtomicU32::new(0);
     /// The `tfs-powerbox` endpoint (0: none).
     static POWERBOX: AtomicU32 = AtomicU32::new(0);
+    /// The `tfs-secrets` endpoint (0: none).
+    static SECRETS: AtomicU32 = AtomicU32::new(0);
     /// Raised for the trees' thread: bit `i` when tree `i` has a request or lost its client (0: there is
     /// no such thread).
     static TREES: AtomicU32 = AtomicU32::new(0);
@@ -218,6 +222,10 @@ mod target {
             start.capability("tfs-powerbox").map_or(0, |h| h.raw()),
             Ordering::Release,
         );
+        SECRETS.store(
+            start.capability("tfs-secrets").map_or(0, |h| h.raw()),
+            Ordering::Release,
+        );
         let budget = start
             .args()
             .split(' ')
@@ -270,6 +278,7 @@ mod target {
     libtoren::thread_entry!("tfs_unlock_start", unlock_main);
     libtoren::thread_entry!("tfs_powerbox_start", powerbox_main);
     libtoren::thread_entry!("tfs_trees_start", trees_main);
+    libtoren::thread_entry!("tfs_secrets_start", secrets_main);
     unsafe extern "C" {
         #[link_name = "tfs_serve_start"]
         fn serve_start();
@@ -281,6 +290,8 @@ mod target {
         fn powerbox_start();
         #[link_name = "tfs_trees_start"]
         fn trees_start();
+        #[link_name = "tfs_secrets_start"]
+        fn secrets_start();
     }
 
     /// The `tfs` thread: open the pool, start the `tfs-settings` thread if there is that
@@ -344,6 +355,16 @@ mod target {
                     let _ = debug_write("tfs-server: WARNING no thread for the powerbox\n");
                 }
             }
+            if Handle::from_raw(SECRETS.load(Ordering::Acquire)).is_ok() {
+                // SAFETY: the range is reserved for this stack and owned by the new thread.
+                let started = unsafe {
+                    start_thread(libtoren::window(SECRETS_STACK_BASE), secrets_start as *const () as u64)
+                };
+                if started.is_err() {
+                    // Wi-Fi networks are not remembered; everything else keeps working.
+                    let _ = debug_write("tfs-server: WARNING no thread for the secrets\n");
+                }
+            }
             if start_trees().is_err() {
                 // Linux programs cannot start; everything else keeps working.
                 let _ = debug_write("tfs-server: WARNING no thread for file trees\n");
@@ -362,6 +383,17 @@ mod target {
             .and_then(|endpoint| serve(Endpoint(endpoint), Access::Settings, None));
         if served.is_err() {
             let _ = debug_write("tfs-server: FAIL settings endpoint\n");
+        }
+        // Ordinary clients keep their service.
+        libtoren::thread_exit()
+    }
+
+    /// The `tfs-secrets` thread: serve `vm-host`, only in the directory for secrets.
+    extern "C" fn secrets_main(_: u64) -> ! {
+        let served = Handle::from_raw(SECRETS.load(Ordering::Acquire))
+            .and_then(|endpoint| serve(Endpoint(endpoint), Access::Secrets, None));
+        if served.is_err() {
+            let _ = debug_write("tfs-server: FAIL secrets endpoint\n");
         }
         // Ordinary clients keep their service.
         libtoren::thread_exit()

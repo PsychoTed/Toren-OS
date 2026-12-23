@@ -24,6 +24,10 @@ third-party components are used:
 |[linux-raw-sys](https://crates.io/crates/linux-raw-sys) (Bytecode Alliance)|0.12.1|MIT OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception|Linux constants and structure layouts in `linux/`|
 |[BIP-39 English word list](https://github.com/bitcoin/bips/blob/master/bip-0039/english.txt) (Palatinus, Rusnak, Voisine, Bowe)|SHA-256 `2f5eed53…24dbda`|MIT|Recovery key words and passphrase suggestions, `tfs/src/bip39-english.txt`|
 
+An image also carries the driver VM's guest: Linux, `wpa_supplicant` with its libraries and Marvell's firmware, programs of their
+own that are not part of Toren. Their licenses are in `licenses/driver-vm.txt` on the image, and their source is published with
+them ([tools/driver-vm/licenses.txt](tools/driver-vm/licenses.txt)).
+
 The standalone Linux GUI demo links to system SDL2 (Zlib). It uses
 [rust-sdl2](https://crates.io/crates/sdl2) 0.38.0 (MIT), `sdl2-sys` 0.38.1
 (MIT AND Zlib), and their Cargo-locked transitive dependencies: `bitflags`,
@@ -69,7 +73,7 @@ Paths are relative to `user/third_party/acpi/`. Recheck every patch and rerun
 | `src/aml/namespace.rs` | `add_level` turns a level that a `Scope` created into the `Device` (or processor, power resource, thermal zone) that a later table defines there | With loads going on past errors, an SSDT's `Scope` that came before the defining table hid the device from the namespace walk |
 | `rustfmt.toml` | Replaced by `disable_all_formatting = true` | Keep upstream formatting under `cargo fmt --all` |
 
-## x86_vcpu (optional prototype dependency)
+## x86_vcpu (virtual machines in the kernel)
 
 Version 0.7.1, Apache-2.0. Published source: https://crates.io/crates/x86_vcpu/0.7.1.
 Upstream commit: `d64451917eb513f3737f7366637cd1e8504b0f84`.
@@ -102,6 +106,7 @@ patch and rerun the Intel and AMD guest tests when updating this dependency.
 | `src/vmx/vcpu.rs`, `src/pending_event.rs`, `src/lib.rs` | A virtual CPU can move to another CPU between runs: `bind` sets the EPT pointer and flushes, and only a bound one is cleared when dropped. |
 | `src/vmx/vcpu.rs`, `src/svm/vcpu.rs`, `src/types.rs`, `src/pending_event.rs` | Guest addresses wrap instead of overflowing, an instruction has at most 15 bytes, running out of memory is an error, and so is an exit or access that cannot be handled (DOS-245). |
 | `src/pending_event.rs` | An exception goes before the interrupts that wait, so a blocked one cannot make the queue grow (DOS-253). |
+| `src/lib.rs`, `src/vmx/vcpu.rs`, `src/svm/vcpu.rs`, `src/svm/vmcb.rs` | #DB and #AC in the guest always leave it, since their delivery can keep the CPU busy for ever (DOS-256). |
 | `src/host.rs`, `src/vmx/vcpu.rs`, `src/svm/vcpu.rs` | Require a host protection check after VM exit and before restoring interrupts or dispatching the exit (DOS-054). |
 
 ## GUI component research spike

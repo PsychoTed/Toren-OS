@@ -357,7 +357,7 @@ pub(crate) fn start_pci_keyboard(
     grants.push(Grant { name: "input-source", object: Object::InputSource(source), rights: crate::cap::rights::SEND, under: None, flags: 0 });
     // A USB network adapter offers its link here (docs/NETWORK.md).
     grants.extend(crate::net::driver_grant(crate::net::Driver::Usb(address)));
-    #[cfg(feature = "hypervisor")]
+    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
     grants.extend(crate::virtual_guest::host::usb_driver_grant(address));
     let result = start_module(module, "keyboard", &grants);
     if result.is_err() {
@@ -1146,6 +1146,9 @@ pub fn test_user_protect() -> bool {
 pub fn test_user_copy() -> bool {
     use crate::cap::{flags, rights};
     use process::ExitStatus::Exited;
+    if cfg!(not(target_arch = "x86_64")) {
+        return false; // There is no call 57 yet (tests/aarch64-selftests.txt).
+    }
     let Some(Target::Module(module)) = find_any("elftest") else { return false };
     let threads = crate::sched::list().len();
     let (kept, promised) = (crate::selftest::kept_frames(), crate::mm::frame::promised());

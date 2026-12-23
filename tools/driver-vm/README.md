@@ -9,7 +9,7 @@ Everything that a Toren image carries, with the source and licenses that must go
 `tools/driver-vm/build-release.sh $W $W/out`, about four minutes on four cores. The rest of this page is for work on the parts.
 GitHub runs the same script (`.github/workflows/driver-vm.yml`), tests the result in Toren and, on main,
 publishes it under the name in `guest.txt`. **A new guest:** give it a new name there and the checksums that the build prints;
-merging that publishes it.
+merging that publishes it. Then copy the file to `image.txt` in the next pull request, and images have it.
 
 ```sh
 W=/tmp/driver-vm                                   # outside the repository
@@ -64,7 +64,8 @@ Needs `gcc`, `make`, `flex`, `bison`, `bc`, `cpio`, the headers of libelf and Op
 
 | File | |
 |---|---|
-| `guest.txt` | The published guest that goes with this commit |
+| `guest.txt` | The guest that main publishes |
+| `image.txt`, `fetch-guest.sh` | The published guest that `make iso` puts into an image |
 | `build-release.sh`, `licenses.txt` | The whole guest, its source and its licenses |
 | `build-test-guest.sh` | After it: the same guest with the imitated access point |
 | `base.config` | What every guest has. No IP, no loadable modules |

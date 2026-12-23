@@ -11,7 +11,7 @@
 
 #![no_std]
 #![no_main]
-// aarch64 är bara en stomme än: mycket generell kod används inte där ännu.
+// Drivers and ACPI are x86-64 only so far, so much shared code is unused on aarch64.
 #![cfg_attr(target_arch = "aarch64", allow(dead_code))]
 
 extern crate alloc;
@@ -178,7 +178,7 @@ extern "C" fn kmain2() -> ! {
         crate::println!("Boot: PCI skipped (pci=off)");
     } else {
         mark("PCI begin");
-        arch::pci::init(acpi.mcfg, trace);
+        arch::pci::init(trace);
         mark("PCI done");
     }
     boot_stage(BootStage::Ready);
@@ -335,7 +335,7 @@ fn boot_events(cpus: usize, single_cpu: bool) {
             .emit();
     }
     // Varning om inte alla kärnor startade (fler än 16, eller ingen stack).
-    let expected = crate::acpi::info().cpus as u64;
+    let expected = arch::smp::present_count() as u64;
     let severity = if !single_cpu && (cpus as u64) < expected { Severity::Warning } else { Severity::Info };
     Event::new(EventId::SmpStarted, severity).with(Key::Cpus, cpus as u64).with(Key::Expected, expected).emit();
     Event::new(EventId::BootComplete, Severity::Info)

@@ -13,7 +13,7 @@ x86-64 work and is not part of the 0.5 goal.
 | Interrupts (GICv2), generic timer, scheduler, kernel threads | works |
 | Text on the framebuffer, serial console with keys | works |
 | Power off, restart (PSCI) | works |
-| Several cores | not yet: the others stay in the boot loader |
+| Several cores | works in QEMU, up to 8 (the limit of GICv2) |
 | User mode, system calls, address space per process | works, same ABI ([ABI.md](ABI.md)) |
 | Floating point and SIMD for programs | works |
 | Programs | all but three run: the shell, file, settings and network services, the desktop and the apps. `linux-runtime`, `vm-host` and the installer are x86-64 only |
@@ -45,7 +45,14 @@ Cortex-A76, GICv2, device tree and no ACPI.
   before it uses it, and otherwise switches to a stack of its own.
 - **Soft float.** The kernel is built for `aarch64-unknown-none-softfloat` and leaves the FPU off for itself.
 - **TLB maintenance** is broadcast by the hardware (`TLBI ...IS`); no interrupts between cores are needed for it.
-
+- **Cores** start through Limine and leave its tables and stacks before its memory is reclaimed. TPIDR_EL1 points
+  to a core's own data. Interrupts between cores only wake an idle one and stop the others in a panic.
+- **A panic cannot stop a core that masks interrupts.** x86-64 has the NMI for that. GICv2 has none for a kernel
+  outside the secure world, so such a core stops when it waits for a lock or lets interrupts in again. One that
+  loops for ever with interrupts masked goes on, and the panic report counts it as not stopped.
+- **Memory order.** Arm reorders more than x86-64, and QEMU on an x86-64 computer hides that: a missing barrier
+  passes every test here. The shared kernel code was read through for it (locks, scheduler, reference counts, lock-free
+  tables); the proof has to come from real hardware.
 - **User page tables** hang in TTBR0, the kernel's in TTBR1, so entering the kernel changes neither. A live entry
   is never replaced by another one directly: it is emptied and flushed first (break-before-make).
 - **Pages shared until a write** ([ADR-0050](adr/0050-a-copy-of-a-process-shares-its-pages.md)) work as on x86-64, with
@@ -57,7 +64,7 @@ Cortex-A76, GICv2, device tree and no ACPI.
 
 ## Next
 
-1. **Several cores**, then PCIe with virtio devices in QEMU.
+1. **PCIe** with virtio devices in QEMU.
 2. **Raspberry Pi 5**, with the monitor as the only debug output: see below.
 3. **Graphics** (V3D 7.1): a route is not chosen.
 

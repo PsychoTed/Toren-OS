@@ -102,8 +102,8 @@ pub fn install() {
     idt::set_gate(VEC_TLB, unsafe { irq_table[16] }, 0);
     idt::set_gate(VEC_RESCHED, unsafe { irq_table[17] }, 0);
     idt::set_gate(VEC_SPURIOUS, unsafe { irq_table[18] }, 0);
-    for vector in super::pci_irq::FIRST..=super::pci_irq::LAST {
-        let index = 19 + (vector - super::pci_irq::FIRST) as usize;
+    for vector in super::msi::FIRST..=super::msi::LAST {
+        let index = 19 + (vector - super::msi::FIRST) as usize;
         idt::set_gate(vector, unsafe { irq_table[index] }, 0);
     }
     for vector in super::irq_line::FIRST..=super::irq_line::LAST {
@@ -164,7 +164,7 @@ pub(super) fn dispatch_acknowledged(vector: u8) {
             smp::poll()
         }
         VEC_RESCHED => count_irq(smp::IRQ_RESCHED),
-        super::pci_irq::FIRST..=super::pci_irq::LAST => super::pci_irq::dispatch(vector),
+        super::msi::FIRST..=super::msi::LAST => crate::arch::pci_irq::dispatch(usize::from(vector - super::msi::FIRST)),
         super::irq_line::FIRST..=super::irq_line::LAST => super::irq_line::dispatch(vector),
         // Falska avbrott (från APIC eller den avstängda gamla PIC:en): ingen EOI.
         VEC_SPURIOUS | 39 | 47 => {

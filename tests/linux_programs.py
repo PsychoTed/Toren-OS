@@ -119,6 +119,8 @@ def in_shell(log, type_line, disk):
     native = subprocess.run(
         [BUSYBOX, "sh", "script"], env={}, cwd=folder, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
         timeout=60, check=False, **user)
+    # Whether Linux also wrote a core file depends on how the machine is set up.
+    expected = native.stdout.replace(b" (core dumped)", b"")
     files = {"busybox": "usr/bin/busybox", "script": "script"}
     files |= {path.name: f"bin/{path.name}" for path in sorted((disk / "bin").iterdir())}
     for line in ["mkdir /linux", "mkdir /linux/bin", "mkdir /linux/usr", "mkdir /linux/usr/bin",
@@ -130,10 +132,10 @@ def in_shell(log, type_line, disk):
     start = len(text(log))
     type_line(line)
     output = wait_for(log, start, 120)
-    if output == line.encode() + b"\n" + native.stdout and native.returncode == 0:
-        print(f"{line}: {len(native.stdout)} bytes, the same as on Linux")
+    if output == line.encode() + b"\n" + expected and native.returncode == 0:
+        print(f"{line}: {len(expected)} bytes, the same as on Linux")
         return True
-    ours, theirs = (data.decode(errors="replace").splitlines() for data in (output, native.stdout))
+    ours, theirs = (data.decode(errors="replace").splitlines() for data in (output, expected))
     print(f"{line}: differs", *difflib.unified_diff(theirs, ours[1:], "Linux", "Toren", lineterm=""), sep="\n")
     return False
 

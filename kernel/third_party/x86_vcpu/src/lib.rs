@@ -214,6 +214,11 @@ pub(crate) mod regs;
 mod ept;
 pub(crate) mod xstate;
 
+/// #DB and #AC, which end the guest here. While the CPU delivers one it can meet the next, without end and without
+/// taking an interrupt, so a guest that arranges for it would have this CPU for good (CVE-2015-5307,
+/// CVE-2015-8104). SVM's intercepts name the same two.
+const ENDLESS_EXCEPTIONS: u32 = 1 << 1 | 1 << 17;
+
 const X86_RESET_VECTOR_GPA: usize = 0xffff_fff0;
 const X86_RESET_CS_SELECTOR: u16 = 0xf000;
 const X86_RESET_CS_BASE: usize = 0xffff_0000;

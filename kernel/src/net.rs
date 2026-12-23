@@ -38,7 +38,7 @@ const DRIVER_RIGHTS: u32 = rights::SEND | rights::GRANT;
 pub enum Driver {
     /// Of the USB controller at this PCI address.
     Usb((u16, u8, u8, u8)),
-    #[cfg(feature = "hypervisor")]
+    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
     VmHost,
 }
 

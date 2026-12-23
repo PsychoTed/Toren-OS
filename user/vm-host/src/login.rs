@@ -4,7 +4,7 @@
 
 use super::memory::Memory;
 use super::port::Port;
-use super::wifi_protocol::{IDLE, JOIN_MAX, NO_CARD, WAITING, is_join};
+use super::wifi_protocol::{IDLE, JOIN_MAX, JOINED, NO_CARD, WAITING, WRONG_PASSWORD, is_join};
 
 /// Writes zeros that the compiler may not leave out.
 pub fn wipe(bytes: &mut [u8]) {
@@ -14,8 +14,11 @@ pub fn wipe(bytes: &mut [u8]) {
 
 pub struct Login {
     request: [u8; JOIN_MAX],
-    /// Of the request that waits for the guest, 0 without one.
+    /// Of `request`, 0 without one.
     length: usize,
+    /// The guest has the request. It stays here until the network proves wrong or another one is asked for, because
+    /// the user may want it remembered.
+    sent: bool,
     status: u8,
     /// Somebody wants a network, so `IDLE` was said before the guest had read its name.
     named: bool,
@@ -28,6 +31,7 @@ impl Login {
         Self {
             request: [0; JOIN_MAX],
             length: 0,
+            sent: false,
             named: false,
             status: NO_CARD,
             running: false,
@@ -42,7 +46,7 @@ impl Login {
 
     /// The guest has not got the network yet that somebody wants to join. There is nothing to leave without one.
     pub fn waits(&self) -> bool {
-        self.named && self.length != 0
+        self.named && self.length != 0 && !self.sent
     }
 
     pub fn status(&self) -> u8 {
@@ -57,6 +61,7 @@ impl Login {
         wipe(&mut self.request);
         self.request[..request.len()].copy_from_slice(request);
         self.length = request.len();
+        self.sent = false;
         self.named = request[0] != 0;
         if self.running {
             self.status = WAITING;
@@ -64,32 +69,48 @@ impl Login {
         true
     }
 
-    /// Moves what waits on either side.
-    pub fn exchange(&mut self, port: &mut Port, ram: &mut impl Memory) {
+    /// The network that the guest has joined, with its password.
+    pub fn joined(&self) -> Option<&[u8]> {
+        (self.status == JOINED && self.named && self.sent && self.length != 0)
+            .then(|| &self.request[..self.length])
+    }
+
+    fn drop_request(&mut self) {
+        wipe(&mut self.request);
+        self.length = 0;
+    }
+
+    /// Moves what waits on either side. Answers the status if the guest said one.
+    pub fn exchange(&mut self, port: &mut Port, ram: &mut impl Memory) -> Option<u8> {
         port.connect(true);
         port.control(ram);
         let mut news = [0; 16];
         let named = self.named;
+        let mut said = None;
         loop {
             match port.receive(ram, &mut news) {
                 0 => break,
                 // About the network before, if another one waits.
-                _ if self.length != 0 => {}
+                _ if self.length != 0 && !self.sent => {}
                 length => {
                     if let Some(&status) = news[..length]
                         .iter()
                         .rfind(|status| **status <= NO_CARD && !(named && **status == IDLE))
                     {
                         self.status = status;
+                        said = Some(status);
                     }
                 }
             }
         }
         // A whole request or nothing: it is far smaller than the guest's buffers.
-        if self.length != 0 && port.send(ram, &self.request[..self.length]) != 0 {
-            wipe(&mut self.request);
-            self.length = 0;
+        if self.length != 0 && !self.sent && port.send(ram, &self.request[..self.length]) != 0 {
+            self.sent = true;
         }
+        if self.sent && (!self.named || self.status == WRONG_PASSWORD) {
+            self.drop_request();
+        }
+        said
     }
 }
 
@@ -97,7 +118,7 @@ impl Login {
 mod tests {
     use super::*;
     use crate::port::tests::Guest;
-    use crate::wifi_protocol::{JOINED, WRONG_PASSWORD, encode};
+    use crate::wifi_protocol::encode;
 
     #[test]
     fn a_request_reaches_the_guest_once_and_its_answer_comes_back() {
@@ -123,16 +144,24 @@ mod tests {
         login.exchange(&mut guest.port, &mut guest.ram);
         assert_eq!(login.status(), WAITING);
         assert_eq!(guest.heard(at, length), b"\x04home\x0dcorrect horse");
-        assert_eq!(login.request, [0; JOIN_MAX]);
+        assert_eq!(login.joined(), None);
+        guest.write(&[JOINED]);
+        assert_eq!(
+            login.exchange(&mut guest.port, &mut guest.ram),
+            Some(JOINED)
+        );
+        assert_eq!(login.joined(), Some(&request[..length]));
 
         let at = guest.room();
         // Said while the request was on its way.
         guest.write(&[IDLE]);
-        login.exchange(&mut guest.port, &mut guest.ram);
-        assert_eq!(login.status(), WAITING);
+        assert_eq!(login.exchange(&mut guest.port, &mut guest.ram), None);
+        assert_eq!(login.status(), JOINED);
         guest.write(&[1, WRONG_PASSWORD, 200]);
         login.exchange(&mut guest.port, &mut guest.ram);
         assert_eq!(login.status(), WRONG_PASSWORD);
+        assert_eq!(login.joined(), None);
+        assert_eq!(login.request, [0; JOIN_MAX]);
         assert_eq!(guest.heard(at, 4), [0; 4]);
     }
 
