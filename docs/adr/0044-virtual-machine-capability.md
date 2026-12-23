@@ -79,7 +79,7 @@ change to the calls.
 
 * The guest is another process, and one that nobody trusts: the speculation barrier for switching processes runs in both
   directions, and the L1 data cache is flushed before the guest on Intel CPUs that need it (L1TF). **Not covered:** a
-  thread of something else on the other half of the same core (SMT).
+  thread of something else on the other half of the same core (SMT, DOS-267, [#858](https://github.com/PsychoTed/Toren-OS/issues/858)).
 * The x87 and SSE registers are swapped. AVX stays hidden.
 * The guest gets no real port, MSR or device memory. Handing over PCI devices is a later decision, and requires the IOMMU.
 * Hypercalls answer "unknown".
