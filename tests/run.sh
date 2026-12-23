@@ -258,6 +258,7 @@ make_iso() {
         cmdline="lang=en keymap=us"
         cp "$LINUX_PROGRAMS"/* "$dir/boot/user/"
     fi
+    [[ "$value" = @(usb_net|network_time) ]] && { cp "$LINUX_NETWORK"/* "$dir/boot/user/" || exit 2; }
     [[ "$value" = @(linux_shell|linux_wine|linux_windows|memory_full) ]] && cmdline="lang=en keymap=us"
     # The ordinary boot: the network service starts with the desktop's services.
     [[ "$value" = @(usb_net|network_time|usb_log_save|driver_vm_usb|driver_vm_wifi*) ]] && cmdline="lang=en keymap=us"
@@ -1560,6 +1561,8 @@ fi
 # Rust target `x86_64-unknown-linux-musl`. The same sources as the host tests in linux/.
 LINUX_PROGRAMS=$OUT/linux-programs
 LINUX_DISK=$OUT/linux-disk
+# The one for `usb-net` and `network-time`.
+LINUX_NETWORK=$OUT/linux-network
 # Reads lines with: the file to make, the source, and the relocation model.
 linux_programs() {
     mkdir -p "$1"
@@ -1570,6 +1573,9 @@ linux_programs() {
             { echo "A Linux test program failed to build (rustup target add x86_64-unknown-linux-musl)." >&2; exit 2; }
     done
 }
+if grep -qE '^(usb-net|network-time) ' <<< "$selected"; then
+    linux_programs "$LINUX_NETWORK" <<< "linux-network network static"
+fi
 if grep -q '^linux-\(programs\|libraries\|typing\) ' <<< "$selected"; then
     linux_programs "$LINUX_PROGRAMS" <<< "linux-hello hello static
 linux-hello-pie hello pie

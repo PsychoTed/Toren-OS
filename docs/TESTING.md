@@ -995,14 +995,16 @@ the last byte, and the right stick must hold one whole file and no change outsid
 the hardware log is there after a restart.
 
 The QEMU case `usb-net` boots Toren with a USB network adapter on a network inside QEMU. `tests/usb_net.py` waits for the
-address, pings the router, fetches a short page and one of 200 KB with `fetch`, unplugs the adapter, plugs it in again and
+address, pings the router, fetches a short page and one of 200 KB with `fetch`, does the same and more with a Linux program
+(`linux/tests/programs/network.rs`), which must be refused without `--home`, unplugs the adapter, plugs it in again and
 pings once more. The web server is `tests/http_answer.py`, which QEMU starts for each connection. The host tests of
 `net-service` try what the case cannot: lost frames, silence, connections that are refused or broken off, and the limits.
 
 In the QEMU case `network-time` the script itself is the network (`tests/net_time.py`): it hands out an address, names
 itself as time server and answers with a time in 2031, each time after a stranger's answer with another one. The kernel's
 line in the log and the shell's `time` must show 2031, after one question. Then the shell's `udp` sends it a datagram, and must
-show its two answers but not what comes from another port.
+show its two answers but not what comes from another port. A Linux program looks up a name, which leads to an address outside,
+and talks UDP with it.
 
 The case `driver-vm-usb` runs the same script: there the adapter must reach Toren through Linux in the driver VM, on AMD
 virtualization that QEMU emulates. `driver-vm` waits for Linux to start, and `install-virtio` ends by starting it from the installed

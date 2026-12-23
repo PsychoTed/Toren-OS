@@ -159,6 +159,7 @@ pub enum Msg {
     HelpRun,
     ArgProgram,
     HelpLinux,
+    ArgLinux,
     LinuxFailed,
     HelpPair,
     ArgPair,
@@ -627,6 +628,10 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         ),
         Msg::ArgProgram => ("<program> [arguments]", "<program> [argument]"),
         Msg::HelpLinux => ("Run a program for Linux", "Kör ett program för Linux"),
+        Msg::ArgLinux => (
+            "[--home] <program> [arguments]   (--home: it may also reach your home network)",
+            "[--home] <program> [argument]   (--home: det får även nå ditt hemnätverk)",
+        ),
         Msg::LinuxFailed => (
             "Could not start the Linux program",
             "Linux-programmet kunde inte startas",

@@ -70,7 +70,7 @@ Toren when the kernel has what it needs.
 | 5 | Dynamically linked programs (`ld.so`, glibc): Bash, coreutils, Perl, Python with SQLite | done | [runs](#on-toren) |
 | 6 | Threads | done | [up to 16](#on-toren) |
 | 7 | Sockets inside the machine, `select`, `epoll`, `eventfd`, `timerfd`; Python's `asyncio` | done, except datagrams | runs |
-| 8 | Network: TCP and UDP to others, names | [done](#network), except listening and IPv6 | next |
+| 8 | Network: TCP and UDP to others, names | [done](#network), except listening and IPv6 | [in QEMU](#network) |
 | 9 | A small Windows program in text mode, through Wine | [done](#windows-wine) | [in QEMU](#windows-wine) |
 | 10 | Graphical programs (the Wayland protocol against our window system) | [simple windows](#graphical-programs-wayland) | [to look at](#graphical-programs-wayland), in QEMU |
 
@@ -78,12 +78,12 @@ Not web browsers, Steam or graphics first.
 
 ### On Toren
 
-`linux <program> [arguments]` in the shell starts a program that was made for Linux: a static x86-64
+`linux [--home] <program> [arguments]` in the shell starts a program that was made for Linux: a static x86-64
 program, at a fixed address or position independent. With a path from `/` it is a file, for example copied
 from another partition with `foreign copy`, otherwise a boot module. The shell makes one file of the program and `linux-runtime`
 (`user/linux-image`), so that the kernel's ordinary loader starts both, and the runtime
 (`user/linux-runtime`) answers the program's system calls with the library. The process gets that file to
-read, what the user types to it and its folder ("Files" below), and nothing else. Toren ships no Linux
+read, what the user types to it and its folder ("Files" below), the [network](#network), and nothing else. Toren ships no Linux
 programs; the test `linux-programs` adds its own to a test image.
 
 Tried on an HP laptop with an AMD E2-9000e (2026-12-22): two C programs and one in Rust, with
@@ -355,12 +355,17 @@ Known differences from Linux:
 
 `AF_INET` sockets, TCP and UDP, are in `linux/src/inet.rs`. The library keeps what Linux has and Toren's network service has
 not: options, time limits, waiting, the error that is told once. Everything else is a call to the host (`linux/src/network.rs`),
-and on Toren the host will ask `net-service` ([ADR-0053](adr/0053-tcp-and-udp-for-programs.md)). A socket is a capability of the process, so data does not
+and on Toren the host asks `net-service` ([ADR-0053](adr/0053-tcp-and-udp-for-programs.md)). A socket is a capability of the process, so data does not
 pass the service that the programs share. One bit in the process's notification says that some socket changed, and each
 socket counts its changes, which `poll`, `select` and `epoll` compare.
 
-The runtime on Toren does not offer it yet, so there `socket` gives `EAFNOSUPPORT`, as on a Linux without IPv4. The tests in
-`inet.rs` use a small network of their own.
+A program started from the shell reaches the internet. The home network (private addresses, the router, printers) answers
+`EACCES`, unless it was started with `linux --home <program>`. Where there is no network service, `socket` gives
+`EAFNOSUPPORT`, as on a Linux without IPv4. Names need no `/etc/resolv.conf`: without one, musl and glibc ask 127.0.0.1, and
+`net-service` answers that.
+
+`linux/tests/programs/network.rs` uses it as Rust's standard library does, in the QEMU cases `usb-net` and `network-time`.
+Tried by hand in QEMU: Ubuntu's `curl` with glibc, for a page and for a name (2026-12-23). No real network yet.
 
 Known differences from Linux:
 

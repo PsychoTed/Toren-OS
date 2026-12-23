@@ -7,7 +7,7 @@
 
 ## Context
 
-`net-service` gets an address and answers `ping`, but no program can open a connection. Apps, Linux programs and a browser all need it, and all should go through the same rules. Steps 1 to 3 are built, and `LIMIT`, with which a launcher gets a capability with fewer rights.
+`net-service` gets an address and answers `ping`, but no program can open a connection. Apps, Linux programs and a browser all need it, and all should go through the same rules. Steps 1 to 3 and 5 are built. Step 5 came before step 4.
 
 ## Decision
 
@@ -21,7 +21,7 @@
    | `ping` | Ping. The shell has it today |
 
 2. **Apps.** `connect` is given when the app's manifest asks for it, and is shown before the app is installed. `local` and `listen` are asked for the first time that the app uses them.
-3. **Linux programs.** `linux <program>` gives `connect`, because the user started it by hand. `local` and `listen` need a flag to the command.
+3. **Linux programs.** `linux <program>` gives `connect`, because the user started it by hand. `local` and `listen` need a flag to the command: `linux --home <program>` adds `local`. The flag for `listen` comes with `LISTEN`. Programs that it starts get the same capability.
 4. **A name is judged by the address it leads to.** Otherwise `connect` and a name that points to `192.168.0.1` would reach the router. The machine's own addresses count as `local`.
 5. **`127.0.0.1` never leaves a program and those it started.** Two apps that may not know of each other could otherwise talk there. For Linux programs the service of their command (ADR-0051) connects them itself, as it does for sockets with file names.
 6. **A socket is a capability.** It can be passed on, and `net-service` closes the socket when the last holder is gone, also after a crash.
@@ -58,7 +58,7 @@
 2. `connect` for TCP, with a shell command that fetches a page over HTTP. In the test a server in QEMU's own network answers.
 3. UDP, and the questions of a program's own resolver.
 4. The rights in the app manifest, the question for `local`, then `listen`.
-5. The Linux library.
+5. The Linux library. **Built:** connections, datagrams and names. A socket does not follow into a process that `fork` makes yet, which needs one capability for each socket at the start of the copy.
 6. IPv6.
 
 ## Consequences

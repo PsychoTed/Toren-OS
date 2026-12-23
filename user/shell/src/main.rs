@@ -329,7 +329,7 @@ mod target {
         },
         Command {
             names: &["linux"],
-            usage: Usage::Arg(Msg::ArgProgram),
+            usage: Usage::Arg(Msg::ArgLinux),
             help: Msg::HelpLinux,
             run: Shell::linux,
         },
