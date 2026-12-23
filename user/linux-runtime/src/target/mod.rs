@@ -6,6 +6,7 @@ mod host;
 mod link;
 mod lock;
 mod memory;
+mod network;
 mod ranges;
 mod service;
 mod threads;
@@ -21,6 +22,7 @@ use libtoren::{Endpoint, debug_write, exit, startup::Startup, window};
 use link::Shared;
 use linux_image::input::Input;
 use linux_image::{PAGE, PROGRAM_REGION, PROGRAM_SPACE, RUNTIME_REGION};
+use network::Net;
 use threads::Threads;
 use toren_linux::{
     Config, Files, Host, HostError, Image, Kind, Process, Program, Protection, Registers, Status,
@@ -168,7 +170,8 @@ extern "C" fn begin(startup: u64) -> ! {
         Err(e) => fail(&format!("no notification ({e:?})")),
     };
     let shared = Shared::new(service, wake, PID, files);
-    let mut host = Toren::new(code, shared, capabilities, input, threads);
+    let net = Net::new(startup.capability("net"), shared.wake());
+    let mut host = Toren::new(code, shared, capabilities, input, threads, net);
     let mut random = [0; 8];
     if host.random(&mut random).is_err() {
         fail("no random numbers");

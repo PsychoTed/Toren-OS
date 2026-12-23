@@ -69,6 +69,20 @@ impl Zone {
         DateTime::from_seconds(unix.saturating_add(self.offset(unix).seconds().into()))
     }
 
+    /// What to show as the time now. `shown` is what the kernel gives for a clock on a screen (what
+    /// the computer's own clock, the RTC, shows), in seconds since midnight. `utc` is seconds since
+    /// 1970, from the network or else from an RTC taken as UTC. `local_rtc`: the user says that the
+    /// RTC shows the time of the zone.
+    pub fn clock(self, shown: u64, utc: i64, local_rtc: bool) -> DateTime {
+        // The two differ by a time zone, whole quarters of an hour, only when `utc` is from the
+        // network. Otherwise by the little that the RTC gained or lost since the start.
+        let apart = (shown as i64).wrapping_sub(utc).rem_euclid(86_400);
+        if local_rtc && apart.min(86_400 - apart) < 450 {
+            return DateTime::from_seconds(utc);
+        }
+        self.date_time(utc)
+    }
+
     /// The seconds since 1970 when the zone's clocks show `local`. In the hour that comes twice in
     /// autumn it is one of the two.
     pub fn unix(self, local: DateTime) -> i64 {
@@ -187,6 +201,26 @@ mod tests {
         for wrong in ["", "Stockholm", "europe/stockholm", "Europe/Stockholm\n"] {
             assert_eq!(Zone::from_name(wrong), None);
         }
+    }
+
+    #[test]
+    fn the_clock_with_an_rtc_in_local_time() {
+        let zone = Zone::from_name("Europe/Stockholm").unwrap();
+        let clock = |shown, utc, local| zone.clock(shown, utc, local).to_string();
+        // 23:30 UTC, in winter and in summer.
+        let (winter, summer) = (1_798_068_600, 1_782_948_600);
+        let night = 23 * 3600 + 1800;
+        for local in [false, true] {
+            // The network set the clock, and the RTC shows local time.
+            assert_eq!(clock(1800, winter, local), "2026-12-24 00:30:00");
+            assert_eq!(clock(5400, summer, local), "2026-07-02 01:30:00");
+        }
+        // An RTC in UTC, also a second later.
+        assert_eq!(clock(night, winter, false), "2026-12-24 00:30:00");
+        assert_eq!(clock(night + 1, winter, false), "2026-12-24 00:30:00");
+        // Not set from the network yet: an RTC in local time is all there is to go by.
+        assert_eq!(clock(night, winter, true), "2026-12-23 23:30:00");
+        assert_eq!(clock(night + 60, winter, true), "2026-12-23 23:30:00");
     }
 
     #[test]

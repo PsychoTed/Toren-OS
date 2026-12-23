@@ -20,6 +20,11 @@ third-party components are used:
 |[tiny-skia](https://crates.io/crates/tiny-skia) and `tiny-skia-path`, with `arrayref` (BSD-2-Clause), `arrayvec`, `bytemuck`, `log`, `libm` (MIT), `strict-num` (MIT)|0.12.0|BSD-3-Clause|Rasterizing the app toolkit's `canvas` (`toren-gui` feature `app`, `no-std-float`)|
 |[acpi](https://crates.io/crates/acpi) (rust-osdev)|7.0.0-pre2, vendored and patched (see below)|MIT OR Apache-2.0|AML interpreter in `user/acpi-server`|
 |[smoltcp](https://crates.io/crates/smoltcp) with `managed` (0BSD), `heapless`, `hash32`, `byteorder`, `bitflags`, `cfg-if` (MIT OR Apache-2.0 or as listed in `user/Cargo.lock`)|0.14.0|0BSD|The network protocols in `user/net-service`|
+|[rustls](https://crates.io/crates/rustls) with `rustls-pki-types`, `once_cell`, `subtle`, [rustls-webpki](https://crates.io/crates/rustls-webpki) (ISC) and `untrusted` (ISC)|0.23.49, 0.103.17|Apache-2.0 OR ISC OR MIT|TLS in `user/toren-tls`|
+|[webpki-roots](https://crates.io/crates/webpki-roots)|1.0.12|CDLA-Permissive-2.0|Mozilla's list of certificate authorities, in `user/toren-tls`|
+|[aes-gcm](https://crates.io/crates/aes-gcm), [hmac](https://crates.io/crates/hmac), [p256](https://crates.io/crates/p256), [p384](https://crates.io/crates/p384), [rsa](https://crates.io/crates/rsa) (RustCrypto, with `sha2` and their helpers, listed in `user/Cargo.lock`)|0.11.1, 0.13.0, 0.14.0, 0.14.0, 0.10.0|MIT OR Apache-2.0|Encryption and signature checks in `user/toren-tls`|
+|[x25519-dalek](https://crates.io/crates/x25519-dalek) and [curve25519-dalek](https://crates.io/crates/curve25519-dalek)|3.0.0, 5.1.0|BSD-3-Clause|Key exchange in `user/toren-tls`|
+|[libcrux-ml-kem](https://crates.io/crates/libcrux-ml-kem) (Cryspen) with `libcrux-sha3` and its other parts|0.0.13|Apache-2.0|Post-quantum key exchange in `user/toren-tls`|
 |[rhai](https://crates.io/crates/rhai) with `rhai_codegen`, `ahash`, `hashbrown`, `compact_str`, `smallvec`, `thin-vec`, `num-traits`, `libm` (MIT), `bitflags`, `once_cell`, `no-std-compat` (MIT), `core-error`, `foldhash` (Zlib), `const-random` and `tiny-keccak` (CC0-1.0, build time only) and their helpers|1.27.0|MIT OR Apache-2.0 (helpers listed in `user/Cargo.lock`; `smartstring` (MPL-2.0) is a dependency but not linked, ADR-0040)|The Rhai script engine in `user/rhai-runner`; `tools/rhai-api` builds it for the host with `std`, `metadata` and `serde_json` to write `docs/RHAI_API.md`|
 |[linux-raw-sys](https://crates.io/crates/linux-raw-sys) (Bytecode Alliance)|0.12.1|MIT OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception|Linux constants and structure layouts in `linux/`|
 |[BIP-39 English word list](https://github.com/bitcoin/bips/blob/master/bip-0039/english.txt) (Palatinus, Rusnak, Voisine, Bowe)|SHA-256 `2f5eed53…24dbda`|MIT|Recovery key words and passphrase suggestions, `tfs/src/bip39-english.txt`|
@@ -203,3 +208,41 @@ SOFTWARE.
 `user/toren-time/src/tables.rs` is made by `tools/timezones.py` from version 2026f of the
 [time zone database](https://www.iana.org/time-zones), which is in the public domain, as packaged in
 [tzdata 2026.6](https://pypi.org/project/tzdata/2026.6/) on PyPI. Nothing of the package itself is included.
+`apps/settings/src/places.txt`, made by `tools/places.py`, has the zones and their countries from the same source.
+
+## Unicode CLDR
+
+The names of cities and countries in `apps/settings/src/places.txt` come from the
+[Unicode Common Locale Data Repository](https://cldr.unicode.org/), as packaged in
+[Babel 2.19.0](https://pypi.org/project/babel/2.19.0/) on PyPI. Nothing of Babel itself is included. The data is under
+Unicode-3.0:
+
+Copyright © 1991-2026 Unicode, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of data files and any associated documentation (the "Data Files") or
+software and any associated documentation (the "Software") to deal in the
+Data Files or Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, and/or sell
+copies of the Data Files or Software, and to permit persons to whom the
+Data Files or Software are furnished to do so, provided that either (a)
+this copyright and permission notice appear with all copies of the Data
+Files or Software, or (b) this copyright and permission notice appear in
+associated Documentation.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+THIRD PARTY RIGHTS.
+
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder shall
+not be used in advertising or otherwise to promote the sale, use or other
+dealings in these Data Files or Software without prior written
+authorization of the copyright holder.

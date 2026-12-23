@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The shell without a console: the log worker (ADR-0046 section 5, `kernel/src/log_worker.rs`).
-//! It turns the hardware log on or off and saves the logs for the Settings app, which gets no line
-//! of them. A file it saves is the one of `log save`.
+//! It turns the hardware log on or off, saves the logs and saves the settings of the clock
+//! (ADR-0057) for the Settings app, which can do none of it and gets no line of the logs. A file it saves is the one of `log save`.
 
 use super::{Shell, arg};
 use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, startup::Startup};
@@ -67,6 +67,13 @@ impl Shell {
         }
     }
 
+    fn keep(&self, value: Value) -> bool {
+        self.settings.is_some_and(|settings| {
+            let settings = Client(Endpoint(settings));
+            settings.set(value, deadline()).is_ok()
+        })
+    }
+
     fn answer(&mut self, request: Request) -> Answer {
         match request {
             Request::State => {
@@ -74,14 +81,11 @@ impl Shell {
             }
             Request::Turn(on) => {
                 let done = self.hardware_log(on).is_ok();
-                let kept = done
-                    && self.settings.is_some_and(|settings| {
-                        Client(Endpoint(settings))
-                            .set(Value::HardwareLog(on), deadline())
-                            .is_ok()
-                    });
+                let kept = done && self.keep(Value::HardwareLog(on));
                 Answer::Turned { done, kept }
             }
+            Request::Zone(zone) => Answer::Clock(self.keep(Value::TimeZone(zone))),
+            Request::HardwareClock(clock) => Answer::Clock(self.keep(Value::HardwareClock(clock))),
             Request::Save => Answer::Save(match self.launcher.map(|l| self.write_log(l)) {
                 Some(Ok((Ok(()), name))) => Name::new(name.bytes()).ok_or(Trouble::Other),
                 Some(Ok((Err(reason), _))) => Err(Trouble::from_number(reason)),

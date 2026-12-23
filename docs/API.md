@@ -81,7 +81,7 @@ File service codes: `NOT_FOUND` → `NotFound`, `EXISTS` → `AlreadyExists`, `N
 | change protection (none, `R`, `R` + `W`) | `mem_protect` (50) | partial: unsafe raw call only |
 | executable mappings (loaders, JIT per ADR-0015) | `mem_protect` (50) with a `new-code` capability | only for Linux programs (ABI 0.56, ADR-0047); native programs get `NOT_SUPPORTED` |
 | copy-on-write clone of an object | ADR-0017 requirement 5 | missing (kernel) |
-| memory usage / quota left | query call | missing (kernel); quota is 64 MiB per process |
+| memory usage / quota left | query call | missing (kernel); a program can have all the memory that the system's reserve leaves (ADR-0039) |
 
 ### IPC and waiting
 

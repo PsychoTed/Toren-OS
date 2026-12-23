@@ -9,8 +9,8 @@ use crate::paths::{Found, Location, allowed, resolve};
 use crate::process::{ARGUMENT_SHARE, Contents, Loadable, Texts};
 use crate::signals::{Detail, Info};
 use crate::{
-    Bases, Children, Errno, ExtendedState, Files, Host, HostError, Image, Kind, LoadError, Node,
-    Outcome, Process, Processes, Registers, Source, Status, Target,
+    Bases, Children, Errno, ExtendedState, Files, Host, HostError, Image, Kind, LoadError,
+    NetSocket, Node, Outcome, Process, Processes, Registers, Source, Status, Target,
 };
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -88,6 +88,16 @@ impl Spawn {
         let mut holds = self.process.holds();
         holds.extend(self.exec.files().map(Hold::Node));
         holds
+    }
+
+    /// Its sockets for the network, each as often as it holds them.
+    pub fn sockets(&self) -> Vec<NetSocket> {
+        self.process.sockets()
+    }
+
+    /// Those that the program will still have. The others are closed before it starts.
+    pub fn kept_sockets(&self) -> Vec<NetSocket> {
+        self.process.files.kept_inet_sockets().collect()
     }
 
     /// There is no process for it. What it holds goes back.
@@ -320,6 +330,12 @@ impl Process {
         holds
     }
 
+    /// Its sockets for the network, and also its child's after [`Outcome::Fork`], each as often as it holds
+    /// them. They are not in [`Process::holds`]: they belong to the process and not to the shared state.
+    pub fn sockets(&self) -> Vec<NetSocket> {
+        self.files.inet_sockets().collect()
+    }
+
     /// The new program after [`Outcome::Fork`], to be called in the copy (`host` is the copy's) with
     /// the registers that this program had. `pid` is its number.
     pub fn child(&self, host: &mut impl Host, pid: u32, registers: &mut Registers) -> Process {
@@ -354,6 +370,7 @@ impl Process {
     ) -> Outcome {
         let result = match child {
             Ok(pid) => {
+                self.files.release_inet(host);
                 self.tell_parent(host, pid);
                 Ok(pid.into())
             }

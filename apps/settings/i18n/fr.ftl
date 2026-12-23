@@ -60,3 +60,14 @@ logs-busy = Les journaux sont déjà en cours d'enregistrement.
 logs-usb-off = L'USB est désactivé pour ce démarrage de Toren. Rien n'a été enregistré.
 logs-not-saved = Les journaux n'ont pas pu être enregistrés. Réessayez.
 logs-no-answer = Le service des journaux ne répond pas. Réessayez.
+
+time = Date et heure
+city-search = Tapez pour chercher une ville ou un pays : { $text }|
+cities = Villes
+no-city = Aucune ville ne correspond. Essayez une autre ville du même fuseau.
+use-city = Utiliser cette ville
+time-zone-saved = Toren affiche maintenant l'heure de { $name }.
+time-not-saved = Le choix n'a pas pu être enregistré. Réessayez.
+more-options = Plus d'options
+hardware-clock = L'horloge de cet ordinateur est à l'heure locale
+hardware-clock-hint = À choisir si vous utilisez aussi Windows ici. Cela ne compte que tant que Toren n'a pas l'heure du réseau.

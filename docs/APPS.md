@@ -90,9 +90,10 @@ are pages here, never an app each. One window must not mean that one process hol
 app is a front end that asks a narrow service for each page. The Appearance page reads settings
 through `settings-read`; importing a theme will go to a worker that can only save a new theme
 ([ADR-0043](adr/0043-themes-change-looks-never-trust.md)). A new page brings its own narrow right or
-service, never the general `settings` endpoint. The pages Appearance and Logs are in `apps/settings`:
+service, never the general `settings` endpoint. The pages Appearance, Date and time, and Logs are in `apps/settings`:
 Logs asks a log worker to turn the hardware log on or off and to save the logs on a USB stick, and
 never sees what is in them ([ADR-0046](adr/0046-logs-for-crashes-the-system-and-the-hardware.md)).
+Date and time asks the same worker to save the user's time zone ([ADR-0057](adr/0057-time-zones-in-the-programs.md)).
 
 ### Files
 
@@ -186,7 +187,8 @@ What this needs, in order:
 1. The Linux personality (ADR-0017) far enough for desktop programs: threads, futex, `mmap`,
    files, sockets, time.
 2. Runtime layout: the runtime mounted as `/usr`, the app as `/app`, a private home per app
-   (ADR-0027 item 3).
+   (ADR-0027 item 3). Where they lie on disk: [ADR-0038](adr/0038-filesystem-layout-and-volume-names.md)
+   sections 4a and 5.
 3. A Wayland bridge to our compositor, because Flatpak apps draw through Wayland or X11.
 4. D-Bus and the desktop portals (file chooser, open URI, screenshot, notifications) backed by
    our powerbox and trusted surfaces.

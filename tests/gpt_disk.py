@@ -20,6 +20,18 @@ Toren's own parser and writer (user/gpt.rs), so the two cross-check each other.
       2 GiB laid out like a Windows install that fills the disk: EFI system 100 MiB,
       Microsoft reserved 16 MiB, basic data with an NTFS boot sector and pseudo-random data
       at both ends, recovery 500 MiB at the end. For the installer's cases.
+  gpt_disk.py esp-old IMG
+      Make the EFI system partition of an installed disk an older one: another kernel, a file no
+      version has, and in toren/boot.conf also `time = "off"`. Leaves the rest alone.
+  gpt_disk.py esp-cut IMG
+      As an update that was cut off leaves it: the marker with Swedish settings in the first
+      block (user/installer/src/settings.rs), and nothing readable in the FAT after it.
+  gpt_disk.py tfs-newer IMG
+      Give both labels of the installed disk's TFS a format version this code does not know.
+  gpt_disk.py keep IMG
+      Write IMG.kept, the SHA-256 of every byte outside the EFI system partition.
+  gpt_disk.py kept IMG
+      Exit 0 if those bytes are unchanged.
   gpt_disk.py sealed IMG POOL
       A disk with one Toren TFS partition at 1 MiB exactly as large as the file POOL (an
       encrypted pool made by tfs-server's `write_unlock_test_pool`), POOL copied into it.
@@ -43,9 +55,11 @@ Toren's own parser and writer (user/gpt.rs), so the two cross-check each other.
       256 MiB at 1 MiB, 2 Toren TFS over the rest, both 1 MiB aligned.
 """
 import hashlib
+import os
 import random
 import subprocess
 import sys
+import tempfile
 
 SECTOR = 512
 TOREN = "74FEEB0D-DC47-4976-8AAB-AE87B2058072"
@@ -197,7 +211,8 @@ def windows(img):
         for n in (1, 4):
             first, _, _ = partition(img, n)
             f.seek(first * SECTOR)
-            f.write(rng.randbytes(1 << 20))
+            # Where the installer puts its system: every block it leaves out shows (DOS-268).
+            f.write(rng.randbytes(64 << 20 if n == 1 else 1 << 20))
 
 
 def installed(img):
@@ -252,6 +267,45 @@ def stick(img, logs):
         f.write(outside_sha(img, 2))
 
 
+def esp_old(img):
+    first, _, _ = partition(img, 1)
+    esp = f"{img}@@{first * SECTOR}"
+    env = {**os.environ, "MTOOLS_SKIP_CHECK": "1"}
+    with tempfile.TemporaryDirectory() as tmp:
+        def put(name, data, path):
+            with open(os.path.join(tmp, name), "wb") as f:
+                f.write(data)
+            subprocess.run(["mcopy", "-o", "-i", esp, os.path.join(tmp, name), path], check=True, env=env)
+
+        conf = subprocess.run(["mtype", "-i", esp, "::/toren/boot.conf"], check=True, capture_output=True, env=env)
+        put("boot.conf", conf.stdout.rstrip(b"\n") + b'\ntime = "off"\n', "::/toren/boot.conf")
+        put("kernel", b"an older kernel", "::/boot/kernel")
+        put("old.txt", b"only in the older version", "::/boot/old.txt")
+
+
+def esp_cut(img):
+    first, _, _ = partition(img, 1)
+    marker = b'TOREN-UPDATE-1\nlang = "sv"\nkeymap = "se"\nend\n'
+    with open(img, "r+b") as f:
+        f.seek(first * SECTOR)
+        f.write(marker.ljust(4096, b"\0"))
+        f.write(random.Random(2026_12_23).randbytes(1 << 20))
+
+
+def tfs_newer(img):
+    first, last, _ = partition(img, 2)
+    with open(img, "r+b") as f:
+        # The label blocks: the first and the last block. Minor version at 10, SHA-384 at the end
+        # (docs/TFS_FORMAT.md).
+        for at in (first * SECTOR, (last + 1) * SECTOR - 4096):
+            f.seek(at)
+            block = bytearray(f.read(4096))
+            block[10] += 1
+            block[-48:] = hashlib.sha384(block[:-48]).digest()
+            f.seek(at)
+            f.write(block)
+
+
 def main():
     cmd, img = sys.argv[1], sys.argv[2]
     if cmd == "build":
@@ -276,6 +330,22 @@ def main():
     if cmd == "stick":
         stick(img, sys.argv[3])
         return 0
+    if cmd == "esp-old":
+        esp_old(img)
+        return 0
+    if cmd == "esp-cut":
+        esp_cut(img)
+        return 0
+    if cmd == "tfs-newer":
+        tfs_newer(img)
+        return 0
+    if cmd == "keep":
+        with open(f"{img}.kept", "w") as f:
+            f.write(outside_sha(img, 1))
+        return 0
+    if cmd == "kept":
+        with open(f"{img}.kept") as f:
+            return 0 if f.read().strip() == outside_sha(img, 1) else 1
     if cmd == "sealed":
         sealed(img, sys.argv[3])
         return 0

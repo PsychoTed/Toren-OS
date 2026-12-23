@@ -46,6 +46,7 @@ pub enum Msg {
     Motd,
     TypeHelp,
     InstallBoot,
+    UpdateBoot,
     HelpTitle,
     HelpAliases,
     HelpFooter,
@@ -94,6 +95,9 @@ pub enum Msg {
     FsUnavailable,
     BootTestOnly,
     HelpInstall,
+    HelpUpdate,
+    InstallElsewhere,
+    UpdateElsewhere,
     ArgCode,
     InstallFailed,
     TimerCalibration,
@@ -124,7 +128,13 @@ pub enum Msg {
     NetReset,
     HelpFetch,
     ArgPage,
-    FetchSecure,
+    TlsUntrusted,
+    TlsOtherName,
+    TlsTime,
+    TlsCertificate,
+    TlsIncompatible,
+    TlsBroken,
+    TlsCut,
     HelpUdp,
     ArgUdp,
     NetTooLong,
@@ -159,6 +169,7 @@ pub enum Msg {
     HelpRun,
     ArgProgram,
     HelpLinux,
+    ArgLinux,
     LinuxFailed,
     HelpPair,
     ArgPair,
@@ -362,6 +373,10 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "Install boot: type 'install' to see the disk and what installing does.",
             "Installationsstart: skriv 'install' för att se disken och vad installationen gör.",
         ),
+        Msg::UpdateBoot => (
+            "Update boot: type 'update' to see the disk and what updating does.",
+            "Uppdateringsstart: skriv 'update' för att se disken och vad uppdateringen gör.",
+        ),
         Msg::HelpTitle => ("Commands", "Kommandon"),
         Msg::HelpAliases => (
             "(DOS and Linux names both work)",
@@ -461,6 +476,18 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "Install Toren OS on the disk (lists it and shows a code first; erasing needs the code typed)",
             "Installerar Toren OS på disken (listar den och visar en kod först; radering kräver att koden skrivs)",
         ),
+        Msg::HelpUpdate => (
+            "Update the Toren OS on the disk from this USB stick, keeping the files (shows a code first)",
+            "Uppdaterar Toren OS på disken från USB-stickan och behåller filerna (visar en kod först)",
+        ),
+        Msg::InstallElsewhere => (
+            "This boot only updates. To install and erase the disk, restart and choose \"Install Toren OS\" in the boot menu.",
+            "Den här starten kan bara uppdatera. För att installera och radera disken: starta om och välj \"Install Toren OS\" i startmenyn.",
+        ),
+        Msg::UpdateElsewhere => (
+            "Toren is updated from a USB stick with the new version: start the computer from it and choose \"Update Toren OS\" in the boot menu.",
+            "Toren uppdateras från en USB-sticka med den nya versionen: starta datorn från den och välj \"Update Toren OS\" i startmenyn.",
+        ),
         Msg::ArgCode => ("[code]", "[kod]"),
         Msg::InstallFailed => (
             "Could not run the installer:",
@@ -522,11 +549,38 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         ),
         Msg::NetReset => ("the connection broke", "anslutningen bröts"),
         Msg::HelpFetch => (
-            "Show a web page as it is sent (http only)",
-            "Visar en webbsida som den skickas (bara http)",
+            "Show a web page as it is sent",
+            "Visar en webbsida som den skickas",
         ),
         Msg::ArgPage => ("<address of a page>", "<adress till en sida>"),
-        Msg::FetchSecure => ("https is not supported yet", "https stöds inte än"),
+        Msg::TlsUntrusted => (
+            "nobody that Toren trusts vouches for this machine",
+            "ingen som Toren litar på går i god för datorn",
+        ),
+        Msg::TlsOtherName => (
+            "the machine has another name in its certificate",
+            "datorn har ett annat namn i sitt certifikat",
+        ),
+        Msg::TlsTime => (
+            "the certificate is not valid today, or the clock here is wrong",
+            "certifikatet gäller inte idag, eller så går klockan här fel",
+        ),
+        Msg::TlsCertificate => (
+            "the machine's certificate cannot be used",
+            "datorns certifikat går inte att använda",
+        ),
+        Msg::TlsIncompatible => (
+            "the machine has no encryption that is good enough (TLS 1.3)",
+            "datorn har ingen kryptering som duger (TLS 1.3)",
+        ),
+        Msg::TlsBroken => (
+            "the encrypted connection broke, or somebody changed it on the way",
+            "den krypterade anslutningen bröts, eller så ändrade någon den på vägen",
+        ),
+        Msg::TlsCut => (
+            "the connection ended early, so the end of the page may be missing",
+            "anslutningen tog slut för tidigt, så slutet av sidan kan saknas",
+        ),
         Msg::HelpUdp => (
             "Send a text in one UDP packet and show the answers",
             "Skickar en text i ett UDP-paket och visar svaren",
@@ -627,6 +681,10 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         ),
         Msg::ArgProgram => ("<program> [arguments]", "<program> [argument]"),
         Msg::HelpLinux => ("Run a program for Linux", "Kör ett program för Linux"),
+        Msg::ArgLinux => (
+            "[--home] <program> [arguments]   (--home: it may also reach your home network)",
+            "[--home] <program> [argument]   (--home: det får även nå ditt hemnätverk)",
+        ),
         Msg::LinuxFailed => (
             "Could not start the Linux program",
             "Linux-programmet kunde inte startas",

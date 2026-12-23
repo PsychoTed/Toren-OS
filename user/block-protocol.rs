@@ -67,6 +67,8 @@ pub const ERASE: u32 = 7;
 /// Toren partition, flush, and check that it reads back. Empty payload and reply.
 pub const TABLE: u32 = 8;
 /// `OPEN` payload in install mode: which new partition to serve. Another `OPEN` replaces it.
+/// Also in update mode (`part-server`'s `update` argument, ADR-0058), on a disk with exactly the
+/// installer's layout: the EFI system partition, or the Toren partition read-only.
 pub const PART_ESP: u32 = 1;
 pub const PART_TOREN: u32 = 2;
 /// Reply to a successful request.

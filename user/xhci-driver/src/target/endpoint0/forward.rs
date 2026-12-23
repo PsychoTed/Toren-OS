@@ -39,8 +39,7 @@ const MAX_CONFIGURATIONS: u8 = 8;
 /// Transfer events of a stopped endpoint (xHCI 1.2, 6.4.5): 26 to 28.
 const STOPPED: core::ops::RangeInclusive<u32> = 26..=28;
 
-/// Our object of the link, and the monitor's. Nothing else lies in the 64 MiB behind the latter: an object can be
-/// 48 MiB (docs/ABI.md).
+/// Our object of the link, and the monitor's.
 const MINE_VA: u64 = 0x3600_0000;
 const THEIRS_VA: u64 = 0x3c00_0000;
 const STATE_VA: u64 = 0x3680_0000;

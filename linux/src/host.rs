@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use crate::files::Open;
-use crate::{Info, Registers, SharedFile, Terminal, Timer};
+use crate::{Info, NetSocket, Network, Registers, SharedFile, Terminal, Timer};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -579,6 +579,8 @@ pub enum Source {
     Child(Children),
     /// [`Files::lock`] has nothing in its way.
     Unlocked(Node, Lock),
+    /// [`NetState::changes`] are not these numbers any more.
+    NetChanged(NetSocket, u32, u32),
     /// This time of [`Clock::Monotonic`] is there. The library never asks the host for it.
     Time(u64),
 }
@@ -609,6 +611,10 @@ pub trait Host {
     fn files(&mut self) -> &mut Self::Files;
     fn pipes(&mut self) -> &mut Self::Pipes;
     fn processes(&mut self) -> &mut Self::Processes;
+    /// `None` for a program without a network.
+    fn network(&mut self) -> Option<&mut dyn Network> {
+        None
+    }
 
     fn read_memory(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), HostError>;
     fn write_memory(&mut self, addr: u64, data: &[u8]) -> Result<(), HostError>;
@@ -768,6 +774,7 @@ pub mod testing {
         pub tree: Tree,
         pub pipes: PipeTable,
         pub alone: Alone,
+        pub network: Option<Box<dyn Network>>,
         /// Empty for the initial state.
         pub extended: Vec<u8>,
         /// The most bytes one console call takes; 0 for no limit.
@@ -822,6 +829,10 @@ pub mod testing {
 
         fn processes(&mut self) -> &mut Alone {
             &mut self.alone
+        }
+
+        fn network(&mut self) -> Option<&mut dyn Network> {
+            Some(&mut **self.network.as_mut()?)
         }
 
         fn pipes(&mut self) -> &mut PipeTable {
@@ -958,6 +969,10 @@ pub mod testing {
             match source {
                 Source::ConsoleInput => !self.input.is_empty(),
                 Source::Unlocked(file, lock) => self.tree.find_lock(file, lock).is_none(),
+                Source::NetChanged(socket, came, went) => {
+                    let network = self.network.as_mut().expect("a network");
+                    network.state(socket).changes != [came, went]
+                }
                 source => self.pipes().is_ready(source),
             }
         }

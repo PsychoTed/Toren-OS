@@ -23,6 +23,10 @@ Then the page Logs, in a computer with a USB mouse, keyboard and stick, and a di
    the stick, it is saved once, and mouse and keyboard are back.
 9. A click turns the hardware log off. After a restart it is off, and the page says so. Without a
    stick the page says why nothing is saved.
+
+And the page Date and time, on the same computer after its restart:
+
+10. Typing "stock" and Enter makes Stockholm the time zone for all of Toren.
 """
 import os
 import pathlib
@@ -123,6 +127,22 @@ def open_logs(toren):
     toren.wait_for("Button", "Save the logs")
 
 
+def check_time(toren):
+    focus(toren, "Date and time")
+    toren.key("ret")
+    toren.wait_for("Label", "UTC (+00:00)")
+    for letter in "stock":
+        toren.key(letter)
+    toren.wait_for("Label", "Type to search for a city or country: stock|")
+    toren.key("ret")
+    toren.wait_for("Status", "Toren now shows the time in Stockholm.")
+    toren.wait(lambda nodes: any(n.name.startswith("Stockholm, Sweden (+0") for n in nodes))
+    mark = len(toren.transcript)
+    command(toren, "settings get locale.timezone")
+    wait_text(toren, mark, b"\nEurope/Stockholm\r")
+    print("Settings: typing a city and Enter chooses the time zone")
+
+
 def wait_usb_input(toren, mark=0):
     """Until the USB driver that starts after `mark` has both the keyboard and the mouse."""
     wait_text(toren, mark, b"USB: keyboard driver")
@@ -191,9 +211,12 @@ def check_logs(iso, folder):
         time.sleep(1)
         toren.wait(lambda nodes: not any("checked" in n.flags for n in nodes))
         focus(toren, "Save the logs")
+        mark = len(toren.transcript)
         toren.key("ret")
         toren.wait_for("Status", "No USB stick has a partition named TOREN-LOGS. Nothing was saved.")
         print("Settings: the log is off after a restart, and without a stick the page says so")
+        wait_usb_input(toren, mark)
+        check_time(toren)
 
 
 def main(iso):

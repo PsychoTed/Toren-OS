@@ -373,7 +373,8 @@ RFDS_CLEAR and RFDS_NO govern the RFDS case. Both are evaluated independently
 of MDS_NO. Toren clears on every user return on affected CPUs, since user-space
 drivers can access MMIO. AMD and Hygon do not use these Intel buffer-clearing
 mechanisms. Selection depends on the CPU and microcode exposing the features. This does not cover
-simultaneous sibling-thread attacks, retpoline or CET.
+simultaneous sibling-thread attacks (DOS-267, [#858](https://github.com/PsychoTed/Toren-OS/issues/858)),
+retpoline or CET.
 
 ### Page table isolation (Meltdown, DOS-247)
 

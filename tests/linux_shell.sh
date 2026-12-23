@@ -22,7 +22,6 @@ echo one > shared; (echo two; sh -c 'echo three'; echo four) >> shared; cat < sh
 (read line; echo "first: $line"; sh -c 'read line; echo "second: $line"') < poem
 exec 3> three; echo via three >&3; sh -c 'echo and again >&3'; exec 3>&-; cat three
 cat poem | tee copy | wc -c; cat copy
-seq 60000 > big; md5sum big; dd if=big bs=300000 2>/dev/null | md5sum
 
 echo '-- how programs end'
 sh -c 'exit 7'; echo $?
@@ -59,3 +58,6 @@ for program in processes pipes locks sockets timers names passing; do
     ../../bin/linux-$program; echo "status $?"
     cd ..
 done
+
+echo '-- a large file'
+seq 60000 > big; md5sum big; dd if=big bs=300000 2>/dev/null | md5sum

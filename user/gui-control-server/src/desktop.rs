@@ -5,6 +5,7 @@ pub const DOCK: u8 = 2;
 pub const MENU: u8 = 4;
 pub const TITLE: u8 = 16;
 
+#[cfg(target_os = "none")]
 use toren_settings::Zone;
 
 const SECOND: u64 = 1_000_000_000;
@@ -29,23 +30,6 @@ fn clock_label(seconds: Option<u64>, zoned: bool) -> [u8; 12] {
     } else {
         [h1, h2, b':', m1, m2, b':', s1, s2, b' ', b'R', b'T', b'C']
     }
-}
-
-/// Seconds since midnight in `zone` (ADR-0057). `shown` is what the kernel gives for a clock on a
-/// screen: what the RTC shows. `utc` is seconds since 1970, from the network or else from an RTC
-/// taken as UTC. `local_rtc`: the user says that the RTC shows the time of the zone.
-fn day_seconds(shown: u64, utc: u64, zone: Zone, local_rtc: bool) -> u64 {
-    let day = |seconds: i64| seconds.rem_euclid(86_400) as u64;
-    let Ok(utc) = i64::try_from(utc) else {
-        return shown;
-    };
-    // The two differ by a time zone, whole quarters of an hour, only when `utc` is from the
-    // network. Otherwise by the little that the RTC gained or lost since the start.
-    let apart = day(shown as i64 - utc);
-    if local_rtc && apart.min(86_400 - apart) < 450 {
-        return shown;
-    }
-    day(utc + i64::from(zone.offset(utc).seconds()))
 }
 
 fn next_tick(now: u64) -> u64 {
@@ -781,32 +765,13 @@ fn read_clock(zone: Zone) -> Result<u64, libtoren::Error> {
         return Ok(shown);
     }
     let utc = libtoren::unix_time_ns()? / SECOND;
-    Ok(day_seconds(shown, utc, zone, crate::theme::local_rtc()))
+    let now = zone.clock(shown, utc as i64, crate::theme::local_rtc());
+    Ok(now.seconds().rem_euclid(86_400) as u64)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn clock_shows_the_time_of_the_zone() {
-        let zone = Zone::from_name("Europe/Stockholm").unwrap();
-        // 2026-12-23 and 2026-07-01, 23:30 UTC.
-        let (winter, summer) = (1_798_068_600, 1_782_948_600);
-        let night = 23 * 3600 + 1800;
-        for local_rtc in [false, true] {
-            // The network set the clock, and the RTC shows local time.
-            assert_eq!(day_seconds(1800, winter, zone, local_rtc), 1800);
-            assert_eq!(day_seconds(5400, summer, zone, local_rtc), 5400);
-        }
-        // An RTC in UTC, also a second later.
-        assert_eq!(day_seconds(night, winter, zone, false), 1800);
-        assert_eq!(day_seconds(night + 1, winter, zone, false), 1800);
-        assert_eq!(day_seconds(night, summer, zone, false), 5400);
-        // Not set from the network yet: all there is to go by is an RTC in local time.
-        assert_eq!(day_seconds(night, winter, zone, true), night);
-        assert_eq!(day_seconds(night + 60, winter, zone, true), night + 60);
-    }
 
     #[test]
     fn clock_formats_rtc_and_advances_on_monotonic_second_boundaries() {

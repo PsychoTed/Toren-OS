@@ -11,12 +11,14 @@
 //! The kernel starts it after the driver serves (`kernel/src/fs.rs`), with:
 //! * `disk`: SEND and GRANT on the driver's endpoint (to pass windows on);
 //! * `block`: RECEIVE, the Toren partition for `tfs-server` (or the whole disk for the
-//!   installer, in install mode);
-//! * `block-ro`: RECEIVE, the other partitions, read-only, for `fsread` (not in install mode);
+//!   installer, in install mode, or the two partitions of an installed disk, in update mode);
+//! * `block-ro`: RECEIVE, the other partitions, read-only, for `fsread` (only in
+//!   `serve` mode);
 //! * `block-fat`: RECEIVE, one FAT or exFAT partition at a time, read and write (never the EFI
-//!   system partition, Toren's, NTFS or ext; not in install mode).
+//!   system partition, Toren's, NTFS or ext; only in `serve` mode).
 //!
-//! Its argument is `serve` or, only in the "Install Toren OS" boot, `install`.
+//! Its argument is `serve` or, only in the "Install Toren OS" boot, `install`, or, only in the
+//! "Update Toren OS" boot, `update`.
 //! Console lines carry the driver's name (`virtio-blk:`, `ahci:`, `nvme:`), as when the
 //! partition layer ran inside the driver.
 
@@ -53,6 +55,7 @@ mod target {
         WINDOW_PAGES, WRITE,
     };
     use crate::protocol::ERR_IO;
+    use crate::serve::Mode;
     use core::fmt::{self, Write};
     use libtoren::startup::Startup;
     use libtoren::wire::{HEADER_SIZE, u32_at, u64_at};
@@ -71,9 +74,10 @@ mod target {
     const REQUEST_TIMEOUT_NS: u64 = 20_000_000_000;
 
     fn run(start: Startup<'_>) -> u32 {
-        let install = match start.args() {
-            "serve" => false,
-            "install" => true,
+        let mode = match start.args() {
+            "serve" => Mode::Serve,
+            "install" => Mode::Install,
+            "update" => Mode::Update,
             _ => {
                 report(format_args!("part-server: FAIL unknown mode\n"));
                 return 1;
@@ -101,11 +105,11 @@ mod target {
         let table = match device.flags {
             f if f & FLAG_READ_ONLY != 0 => "read-only disk",
             f if f & FLAG_TABLE_WRITES == 0 => "locked, written only from the install boot",
-            _ if install => "writable (install boot)",
+            _ if mode == Mode::Install => "writable (install boot)",
             _ => "writable (virtual test disk)",
         };
         report(format_args!("{name}: partition table: {table}\n"));
-        match crate::serve::serve(&mut device, Endpoint(block), foreign, fat, name, install) {
+        match crate::serve::serve(&mut device, Endpoint(block), foreign, fat, name, mode) {
             Ok(()) => 0,
             Err(error) => {
                 report(format_args!("{name}: FAIL {error}\n"));

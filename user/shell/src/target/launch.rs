@@ -13,7 +13,7 @@
 //! checked names and numbers.
 
 use super::info::json_flag;
-use super::{DIM, NORMAL, RED, Shell};
+use super::{Boot, DIM, NORMAL, RED, Shell};
 use crate::text::Msg;
 use core::fmt::Write;
 use libtoren::{
@@ -249,6 +249,27 @@ impl Shell {
     /// disk, the code and every outcome itself. The shell never sees the
     /// code, so no script can confirm for the person at the screen.
     pub(super) fn install(&mut self, args: &str) {
+        if self.boot == Boot::Update {
+            let text = self.t(Msg::InstallElsewhere);
+            out!(self, "{text}\n");
+            return;
+        }
+        self.run_installer(args);
+    }
+
+    /// `update [code]`: as `install`, in the "Update Toren OS" boot, where the same installer
+    /// replaces only the system. Refused here in every other boot, so that typing it in the
+    /// install boot never leads to a code that erases the disk.
+    pub(super) fn update(&mut self, args: &str) {
+        if self.boot != Boot::Update {
+            let text = self.t(Msg::UpdateElsewhere);
+            out!(self, "{text}\n");
+            return;
+        }
+        self.run_installer(args);
+    }
+
+    fn run_installer(&mut self, args: &str) {
         let Some(launcher) = self.launcher() else {
             return;
         };

@@ -1,6 +1,6 @@
 # ADR-0038: Default filesystem layout, app install locations and volume names
 
-- **Status:** Decided (John, 2026-12-20)
+- **Status:** Decided (John, 2026-12-20), amended 2026-12-23: apps sorted by kind (John; section 4a, whose open questions are not decided)
 - **Type:** Architecture
 - **Supplements:** [ADR-0013](0013-filenames-per-volume.md), [ADR-0027](0027-app-sandboxing-policy.md), [ADR-0028](0028-settings-storage-and-themes.md), [ADR-0036](0036-app-manifests-and-the-apps-menu.md), [ADR-0037](0037-powerbox-file-open-and-save.md)
 - **Date:** 2026-12-20
@@ -49,7 +49,7 @@ enforced by directory permissions:
 | Path | Volume | Writable by | Snapshots | Encryption | Holds |
 |---|---|---|---|---|---|
 | `/system` | `system` | the updater only | one per update (A/B, see 3) | always (TFS rule) | the OS image: services, drivers, compositor, bundled apps' code, fonts, themes, translations |
-| `/apps` | one `app-<id>` volume per installed app, in any library (see 4) | the package service only | at most one: the previous version | on | `/apps/<id>/<version>/`: installed apps' code and read-only assets |
+| `/apps` | one `app-<kind>-<id>` volume per installed app, in any library (see 4) | the package service only | at most one: the previous version | on | `/apps/<kind>/<id>/<version>/`: installed apps' code and read-only assets, where `<kind>` is `toren`, `linux` or `windows` (see 4a) |
 | `/config` | `config` | the settings service only | on save (ADR-0028 section 4) | on | `/config/system/*.conf`, `/config/users/<user>/*.conf`, the app registry and persistent grants (ADR-0037) |
 | `/system/secrets` | `secrets` ([ADR-0048](0048-remembered-wifi-networks.md)) | the services that own a directory in it | none | always | passwords of Wi-Fi networks |
 | `/home/<user>` | `home-<user>`, one per user | that user's session | default retention (24 h / 7 d / 4 w) | on, the user's own key and lock class | the user's files (`Documents`, `Pictures`, `Music`, `Videos`, `Downloads`, `Desktop`) and per-app data (section 5) |
@@ -66,8 +66,10 @@ endpoint for `system`, only the package service for `apps`, only the settings se
 `tfs-server` enforces it per endpoint, as it already does for the settings endpoint (PR 368) and the
 powerbox (ADR-0037).
 
-**Filename policy (ADR-0013):** `system`, `apps`, `config`, `logs` and `temp` are case-sensitive, NFC,
-valid UTF-8 only; home volumes keep the home policy (case-preserving, case-insensitive, NFC).
+**Filename policy (ADR-0013):** `system`, `config`, `logs`, `temp` and the volumes of Toren apps are
+case-sensitive, NFC, valid UTF-8 only; home volumes keep the home policy (case-preserving,
+case-insensitive, NFC). Volumes of Linux apps are byte-exact and volumes of Windows apps use the home
+policy, because that is what those programs expect.
 
 **This changes ADR-0028 section 1 in one respect:** the System and User settings tiers move from the
 `system` volume to the `config` volume, because `system` becomes a read-only, verified image. The
@@ -100,18 +102,19 @@ previous image stays as a snapshot and is offered in the boot menu ("previous ve
 before that is pruned. A failed first boot falls back automatically. The OS image is the same on
 every machine; nothing machine-specific is written into it.
 
-### 4. Apps: `/apps/<id>/<version>/`, on any library
+### 4. Apps: `/apps/<kind>/<id>/<version>/`, on any library
 
-- `<id>` is the ADR-0036 id. `<version>` is the app's version string (semver, `[0-9a-z.+-]`).
-- **Each installed app is its own TFS volume** `app-<id>` in a library pool. TFS creates and
+- `<kind>` is `toren`, `linux` or `windows` (section 4a). `<id>` is the ADR-0036 id for Toren apps;
+  section 4a says what it is for the others. `<version>` is the app's version string (semver, `[0-9a-z.+-]`).
+- **Each installed app is its own TFS volume** `app-<kind>-<id>` in a library pool. TFS creates and
   deletes volumes instantly, so uninstalling is deleting one volume, an app can have a quota, and
   an update touches nothing else. (TFS must handle hundreds of volumes per pool; to be measured.)
-- **Install** writes the files into a new `app-<id>` volume, verifies the package signature and
+- **Install** writes the files into a new `app-<kind>-<id>` volume, verifies the package signature and
   adds the app to the registry (in `/config`) in one transaction.
 - **Update** first takes a snapshot of the app's volume, then writes the new version into the live
   volume (patching changed files in place) and switches the registry in one transaction. A running
-  app keeps the old version until it restarts. `/apps/<id>/<new version>/` is the live volume;
-  `/apps/<id>/<old version>/` is the snapshot, read-only like all app code, so "Undo update" just
+  app keeps the old version until it restarts. `/apps/<kind>/<id>/<new version>/` is the live
+  volume; `/apps/<kind>/<id>/<old version>/` is the snapshot, read-only like all app code, so "Undo update" just
   starts it again from there.
 - **At most one previous version** (John, 2026-12-20). Because TFS is copy-on-write, the snapshot
   costs only the blocks the update changed: a 2 GB patch to a 200 GB game keeps about 2 GB extra,
@@ -124,7 +127,9 @@ every machine; nothing machine-specific is written into it.
   - Settings > Storage shows how much space previous versions take, with "Remove all".
 - There are no symlinks: the registry is the pointer to the current version.
 - **Bundled apps** (calculator, terminal, Files) live in `/system/apps/<id>/` and are updated with
-  the OS; the same id installed from a package takes precedence only if the owner allows it.
+  the OS; the same id installed from a package takes precedence only if the owner allows it. They are
+  of the kind `toren`, so only a Toren package can take their place, never a Linux or Windows app with
+  the same name. They are not repeated under `/apps/toren`, because no path exists twice.
 - **Libraries.** Any TFS pool can hold app volumes; such a pool is a *library*. The installer
   (package service UI) asks where to install when more than one library is attached, defaulting to
   the system disk, and offers "Move to…" later, like Steam. `/apps` is a merged read-only view of
@@ -135,18 +140,104 @@ every machine; nothing machine-specific is written into it.
 - **A library on a removable disk is encrypted with its own pool key**, wrapped for this machine's
   key slots; on another Toren machine it is offered as "Encrypted Toren disk, unlock to use".
 
+### 4a. Three kinds of apps under one root (John, 2026-12-23)
+
+```
+/apps/toren/<id>/<version>/      apps made for Toren
+/apps/linux/<id>/<version>/      Linux programs
+/apps/windows/<id>/<version>/    Windows programs, run by Wine
+```
+
+**Why the kinds are apart.** They differ in more than name: Linux apps share large runtimes, each Windows
+app needs a Wine environment of its own, and neither is written for Toren's capabilities. One root still
+gives one place to look, measure and back up.
+
+- **The kind is what the program is built for,** not where it came from. The set is closed; a new kind
+  needs a new ADR.
+- **The Apps menu mixes all kinds as equals,** in the same categories and one alphabet. Linux and Windows
+  apps carry a small mark. The compositor draws it from the registry, so an app can neither remove nor
+  fake it.
+- **The file tree shows the kinds in a fixed order:** Toren, Linux, Windows, not by alphabet.
+
+**Names.** An app is identified by `<kind>/<id>` everywhere: registry, grants, settings, data folder,
+volume. The same id in two kinds is two apps that share nothing. Volume names always contain the kind,
+which has no `-`, so they cannot be confused either.
+
+| Kind | `<id>` |
+|---|---|
+| `toren` | the ADR-0036 id: 1–24 of `a-z`, `0-9`, `-` |
+| `linux` | the Flatpak application ID unchanged, such as `org.gimp.GIMP` \[12] (Flathub is the recommended source, [APPS.md](../APPS.md)) |
+| `windows` | made by the package service from the program's name when it is installed, by the rules for `toren`; a clash gets `-2`. Windows programs have no id that can be trusted to be unique |
+
+The package service refuses an id that does not fit in a TFS volume name (255 bytes with the prefix), and
+two ids of one kind that differ only in case, because their data folders would clash in the home volume.
+
+**Data is sorted the same way**, in each user's home (section 5).
+
+**A Windows app is split in two.** Wine normally keeps the program, its registry and the user's files
+together in one folder, the prefix, and Proton makes one prefix per game \[13]. In Toren the installed
+program files are the app volume, shared by all users and read-only. The rest of the prefix is per user
+and lies with the user's data. The app sees both as one `C:`. Where the program files are read-only, an
+app that writes beside its own `.exe` needs its changes sent to the user's part; see the open questions.
+
+#### Open questions (proposals, not decided)
+
+1. **Where shared runtimes and Wine live.** They are neither apps nor part of the signed system image.
+   Proposal: `/apps/runtimes/<id>/<branch>/`, one volume `runtime-<id>-<branch>` each, written only by the
+   package service, never shown in the Apps menu. Several branches can be installed at once, since apps
+   need different ones; one that no app uses is removed. The registry records which runtime an app uses.
+   One Wine then serves all Windows apps, and only the prefix is per app.
+2. **Linux data in a case-insensitive home.** A Linux app may keep `Cache` and `cache` side by side, but
+   ADR-0013 sets the filename policy per volume. Proposal: let TFS set the policy on an empty directory, so
+   that `/home/<user>/apps/linux/` is byte-exact. The alternative, one more volume per user, would reopen
+   the choice in "Alternatives considered". This must be settled before Linux apps store data there.
+3. **Windows installers.** A `setup.exe` writes program files, registry and user files in one go, and
+   `/apps` is written only by the package service. Proposal: the installer runs in a box against an empty
+   prefix, and the package service then sorts the result: program files to the app volume, the rest as
+   the template for each user's part. Programs that update themselves need the same treatment.
+4. **Apps that install apps.** Steam is one app here, so its games would land in its data folder: in the
+   home volume, with hourly snapshots, and not under `/apps/windows`. Proposal: a game library gets a
+   volume of its own, on any library disk, without automatic snapshots. How Steam's games then appear in
+   the Apps menu is left for the Steam work.
+5. **Seeing app data in Files.** Since [ADR-0045](0045-the-file-managers-access-to-the-home-folder.md),
+   Files cannot open the `apps/` folder at all. A tidy tree helps only a user who can see it. Proposal: a
+   trusted view in Settings > Storage first, and a separate choice by the user for Files.
+
 ### 5. Per-app data lives with the user, and apps never see a path
 
-Each app gets, per user, `/home/<user>/apps/<id>/data/` (kept, snapshotted, backed up with the
-user's files) and `/home/<user>/apps/<id>/cache/` (excluded from snapshots, may be cleared when space
-is low), plus `/temp/<user>/<id>/`. Like Fuchsia storage capabilities, the app receives these as
-capabilities at launch (ADR-0027 requirement 3) and does not know or need the paths.
+Each app gets, per user, a folder in the home, sorted by kind like the apps themselves (John, 2026-12-23):
+
+| Path | Holds | Snapshots and backup |
+|---|---|---|
+| `/home/<user>/apps/<kind>/<id>/data/` | what the app must not lose | yes, with the user's files |
+| `/home/<user>/apps/<kind>/<id>/cache/` | what the app can make again; may be cleared when space is low | no |
+| `/temp/<user>/<kind>/<id>/` | temporary files, gone at the next boot | no |
+
+Like Fuchsia storage capabilities, the app receives these as capabilities at launch (ADR-0027
+requirement 3) and does not know or need the paths. Linux and Windows apps expect certain paths, so their
+personality shows them the same folders under the names they know:
+
+| The app sees | It is |
+|---|---|
+| Linux: its home folder, with `.config`, `.local/share`, `.local/state` | `linux/<id>/data/` |
+| Linux: `~/.cache` | `linux/<id>/cache/` |
+| Linux: `/tmp` | `/temp/<user>/linux/<id>/` |
+| Windows: `C:\Users\<user>`, with `AppData\Local`, `AppData\LocalLow`, `AppData\Roaming` \[14] and its own `Documents` and `Saved Games` | `windows/<id>/data/profile/` |
+| Windows: the registry, `C:\ProgramData` and the user's changes to program files | `windows/<id>/data/machine/` |
+| Windows: `AppData\Local\Temp` | `/temp/<user>/windows/<id>/` |
+
+So all of one Windows app's AppData is in one place, and no app sees another's. `Documents` in the table is
+the app's private folder, not the user's: the user's own files still come only through the powerbox.
+**Windows has no common cache folder:** programs mix caches with settings in `AppData\Local`, so all of it
+counts as data and is snapshotted. `cache/` stays empty for Windows apps unless a rule for a known app
+moves something there.
 
 Keeping app data in the home volume means it shares the user's key, lock class (a locked user means
 locked app data), quota, snapshots and backup, and "your data is yours": the user can see and copy
 it in Files (hidden by default, "Show app data"). Because of that:
 
-- **The powerbox never grants `/home/<user>` itself, `/home/<user>/apps` or anything below it**
+- **The powerbox never grants `/home/<user>` itself, `/home/<user>/apps` or anything below it**, which
+  covers all three kinds
   (ADR-0037 picker shows them read-only and greyed out). A folder grant of `Documents` can therefore
   never reach another app's data.
 - **Uninstall asks** "Also remove *App*'s data?" (default: keep) instead of silently keeping or
@@ -188,8 +279,8 @@ it in Files (hidden by default, "Show app data"). Because of that:
 - **Locked disks:** an encrypted pool's label is encrypted too, so before unlock it shows as
   "Encrypted Toren disk (500 GB)". Remembered pools show their last known label from `/config`.
 - **Drive letters do not exist natively.** The Windows personality (Wine/Proton, ADR-0017) maps
-  letters inside its own prefix, as Wine already does; `C:` there is the prefix, not the system
-  disk. Optional user-set letter aliases in the native shell are left for later and are not planned.
+  letters inside its own prefix, as Wine already does; `C:` there is the app's own prefix (section 4a),
+  not the system disk. Optional user-set letter aliases in the native shell are left for later and are not planned.
 
 ### 7. Foreign filesystems
 
@@ -204,7 +295,8 @@ without eject is reported, and TFS's CoW transactions keep the pool consistent.
 
 - **ADR-0036 manifests** stay build-time for bundled apps (`/system/apps`). Installed apps add a
   runtime registry in `/config` (the step ADR-0036 section 2 deferred); the manifest format is the
-  same file, shipped inside `/apps/<id>/<version>/app.conf` and checked by the package service.
+  same file, shipped inside `/apps/toren/<id>/<version>/app.conf` and checked by the package service. For Linux and
+  Windows apps the package service writes the registry entry itself.
 - **ADR-0037 powerbox** grants by object id, so labels, renames and library moves never invalidate a
   grant; it gains the "never grant home root or app data" rule above.
 - **TFS:** per-volume keys give per-user and per-role isolation; quotas cap `logs`, `temp` and
@@ -222,8 +314,8 @@ without eject is reported, and TFS's CoW transactions keep the pool consistent.
 *Done before step 1 (GUI-115, 2026-12-20):* each app's data folder exists today as
 `/user/apps/<id>/data` in the one home volume, given to the app as a capability by the powerbox
 (GUI protocol op 44 `AppData`, `toren_app::data`); the file dialog hides and refuses `/user/apps`,
-and no longer grants the home root or `/`. Step 1 moves it to `/home/<user>/apps/<id>/data` without
-an app noticing. `cache` and `/temp/<user>/<id>` are not done yet.
+and no longer grants the home root or `/`. Step 1 moves it to `/home/<user>/apps/toren/<id>/data` without
+an app noticing. `cache` and `/temp/<user>/toren/<id>` are not done yet.
 
 *Amended by [ADR-0045](0045-the-file-managers-access-to-the-home-folder.md) (2026-12-22):* the rule in
 section 5 that the powerbox never grants the home itself has one exception, the bundled Files app.
@@ -243,6 +335,10 @@ The trash can is `/user/.trash`, closed in the same way (ADR-0045 section 9).
   app's old blocks too.
 - **Apps in the user's home (`~/.local`, Flatpak `--user`).** Rejected: code the user can write is
   code any granted app can tamper with, and each user would install their own copy.
+- **Three roots (`/applications`, `/winapps`, `/linapps`).** John's first sketch. One root with three
+  folders keeps the same division and leaves the root of the tree short. John chose it (2026-12-23).
+- **App data under `/apps`.** Rejected: only the package service may write there, and the data would lose
+  the user's key, quota, snapshots and backup.
 - **Per-user app data in a separate volume.** Stronger separation from documents, but a second key,
   quota and snapshot set per user for little gain once the powerbox refuses the app-data subtree.
   Rejected by John (2026-12-20).
@@ -268,6 +364,12 @@ The trash can is `/user/.trash`, closed in the same way (ADR-0045 section 9).
    low, with a size threshold and per-app opt-out (section 4).
 6. Settings move to `/config` (changes ADR-0028 section 1, see section 1).
 
+Added 2026-12-23:
+
+7. Installed apps are sorted by kind under one root: `/apps/toren`, `/apps/linux`, `/apps/windows`
+   (section 4a). The Apps menu mixes them as equals, with a small mark on Linux and Windows apps.
+8. Per-user app data stays in the user's home, sorted by the same kinds (section 5).
+
 ## Sources
 
 1. Microsoft, "Naming a Volume", https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-volume
@@ -281,3 +383,6 @@ The trash can is `/user/.trash`, closed in the same way (ADR-0045 section 9).
 9. Android Open Source Project, "Device configuration" (storage), https://source.android.com/docs/core/storage/config
 10. Android Open Source Project, "Adoptable storage", https://source.android.com/docs/core/storage/adoptable
 11. PCWorld, "Moving Steam games to a different folder or hard drive is finally easy", https://www.pcworld.com/article/411784/moving-steam-games-to-a-different-folder-or-hard-drive-is-finally-easy.html
+12. Flatpak, "Requirements & Conventions", https://docs.flatpak.org/en/latest/conventions.html
+13. Valve, "Proton FAQ", https://github.com/ValveSoftware/Proton/wiki/Proton-FAQ
+14. Microsoft, "KNOWNFOLDERID", https://learn.microsoft.com/en-us/windows/win32/shell/knownfolderid

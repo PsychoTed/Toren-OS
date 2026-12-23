@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! `linux <program> [arguments]`: run a program that was made for Linux (ADR-0017), a boot module or,
+//! `linux [--home] <program> [arguments]`: run a program that was made for Linux (ADR-0017), a boot module or,
 //! with a path from `/`, a file.
 //!
 //! The process starts from a bundle of `linux-runtime` and the program (`linux-image`), and gets the
 //! same bundle to read as the capability `program`, for the parts that are not code. It also gets a
 //! page in which this shell puts what the user types (`input`), and the folder [`FOLDER`], which is its `/`
 //! (`files`). It gets nothing else: no other file of the user's can be reached from there, also not
-//! through a symbolic link.
+//! through a symbolic link. The network is the exception (`net`): the program reaches the internet, and the home
+//! network only with `--home` (ADR-0053).
 //!
 //! What the program shares with others that it starts is in a service of its own, a second process of
 //! `linux-runtime`. It hears of what is typed first, and wakes the programs. It ends after the first program,
@@ -29,6 +30,7 @@ use libtoren::{
 };
 use linux_image::input::{Input, KEYS, Mode, Writer};
 use linux_image::{Bundle, BundleError, PAGE, bundle};
+use toren_net::{limit, protocol as np};
 
 #[path = "../../../tfs-protocol.rs"]
 #[allow(dead_code)] // Only reading is needed.
@@ -38,6 +40,8 @@ macro_rules! out {
     ($s:expr, $($arg:tt)*) => {{ let _ = write!($s.out, $($arg)*); }};
 }
 
+/// Lets the program reach the home network too.
+const HOME: &str = "--home";
 const RUNTIME: &str = "linux-runtime";
 /// What Linux programs see as `/`.
 const FOLDER: &str = "/linux";
@@ -321,9 +325,14 @@ impl Shell {
             return;
         };
         let programs = self.programs(launcher);
-        let (name, rest) = program_and_args(args.trim());
-        if name.is_empty() {
-            let (usage, program) = (self.t(Msg::Usage), self.t(Msg::ArgProgram));
+        let (mut name, mut rest) = program_and_args(args.trim());
+        let mut reach = np::rights::CONNECT;
+        if name == HOME {
+            reach |= np::rights::LOCAL;
+            (name, rest) = program_and_args(rest);
+        }
+        if name.is_empty() || name.starts_with('-') {
+            let (usage, program) = (self.t(Msg::Usage), self.t(Msg::ArgLinux));
             out!(self, "{usage} linux {program}\n");
             return;
         }
@@ -336,7 +345,7 @@ impl Shell {
         self.out.flush();
         let started = Keyboard::new()
             .map_err(Failed::Toren)
-            .and_then(|k| Ok((self.start_linux(launcher, name, rest, &k)?, k)));
+            .and_then(|k| Ok((self.start_linux(launcher, name, rest, reach, &k)?, k)));
         match started {
             Ok((programs, keyboard)) => self.wait_linux(programs, keyboard),
             Err(e) => {
@@ -463,6 +472,7 @@ impl Shell {
         launcher: Handle,
         name: &str,
         args: &str,
+        reach: u64,
         keyboard: &Keyboard,
     ) -> Result<Programs, Failed> {
         let spawner = self.spawner.ok_or(Error::CapDenied)?;
@@ -548,23 +558,33 @@ impl Shell {
             service_line,
         )?;
         let page = rights::READ | rights::WRITE | rights::MAP;
+        // Without a network service the program runs too, and has no network.
+        let net = self.net.and_then(|net| limit(Endpoint(net), reach).ok());
         let grants = [
             own("program", &image, rights::READ | rights::MAP),
             own("service", &service, ask),
-            own("wake", &wake, hear),
+            // Transferable: the network service gets a copy.
+            shared("wake", wake.handle(), hear),
             shared("input", keyboard.object.handle(), page),
             shared("files", folder.handle(), rights::SEND),
             shared("console", console, rights::WRITE),
             shared("new-code", new_code, rights::EXECUTE),
             shared("copier", copier, rights::EXECUTE),
+            // Last, because it is left out without a network.
+            shared(
+                "net",
+                net.as_ref().map_or(console, OwnedHandle::handle),
+                rights::SEND,
+            ),
         ];
+        let count = grants.len() - usize::from(net.is_none());
         let first = process_spawn_as(
             LINUX,
             spawner,
             image.handle(),
             plan.len,
             KILL_ON_CLOSE,
-            &grants,
+            &grants[..count],
             line,
         )?;
         Ok(Programs {
