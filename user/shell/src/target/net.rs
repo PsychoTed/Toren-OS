@@ -7,7 +7,7 @@ use crate::net_protocol as np;
 use crate::text::Msg;
 use core::fmt::Write;
 use libtoren::wire::{HEADER_SIZE, Packet, header};
-use libtoren::{Deadline, Endpoint, Message, clock_get};
+use libtoren::{Deadline, Endpoint, Message, OwnedHandle, clock_get};
 
 macro_rules! out {
     ($s:expr, $($arg:tt)*) => {{ let _ = write!($s.out, $($arg)*); }};
@@ -21,6 +21,8 @@ const PING_MS: u32 = 2_000;
 
 /// The service cannot be reached, or answered nonsense. Never an error code of the protocol.
 pub(super) const BROKEN: u32 = u32::MAX;
+/// No name server answered; the same way.
+const NO_NAME_SERVER: u32 = BROKEN - 1;
 
 struct Ip([u8; 4]);
 
@@ -32,21 +34,53 @@ impl core::fmt::Display for Ip {
 }
 
 /// Asks the service; the answer goes to the start of `reply`.
-fn ask(service: Endpoint, op: u32, payload: &[u8], reply: &mut [u8]) -> Result<usize, u32> {
+pub(super) fn ask(
+    service: Endpoint,
+    op: u32,
+    payload: &[u8],
+    reply: &mut [u8],
+) -> Result<usize, u32> {
     let mut buffer = [0; HEADER_SIZE + np::NAME_MAX];
     let kind = (np::PROTOCOL, np::VERSION, op);
     call(service, kind, payload, reply, &mut buffer)
+}
+
+/// The address of a machine that is given by its name or its address.
+pub(super) fn address_of(service: Endpoint, target: &str) -> Result<[u8; 4], u32> {
+    if let Some(address) = crate::line::ipv4(target) {
+        return Ok(address);
+    }
+    // One to four addresses; the first will do.
+    let mut reply = [0; 16];
+    match ask(service, np::RESOLVE, target.as_bytes(), &mut reply) {
+        Ok(4..) => Ok([reply[0], reply[1], reply[2], reply[3]]),
+        Ok(_) => Err(BROKEN),
+        Err(np::ERR_TIMEOUT) => Err(NO_NAME_SERVER),
+        Err(code) => Err(code),
+    }
 }
 
 /// One call of a protocol (number, version, operation) in which 0 answers a success and `u32::MAX` a failure, with
 /// an error code or nothing. `buffer` has room for the request and the answer.
 pub(super) fn call(
     service: Endpoint,
-    (protocol, version, op): (u16, u16, u32),
+    kind: (u16, u16, u32),
     payload: &[u8],
     reply: &mut [u8],
     buffer: &mut [u8],
 ) -> Result<usize, u32> {
+    call_with(service, kind, payload, None, reply, buffer).map(|(length, _)| length)
+}
+
+/// The same with a capability along, and the one that came with the answer.
+pub(super) fn call_with(
+    service: Endpoint,
+    (protocol, version, op): (u16, u16, u32),
+    payload: &[u8],
+    send: Option<OwnedHandle>,
+    reply: &mut [u8],
+    buffer: &mut [u8],
+) -> Result<(usize, Option<OwnedHandle>), u32> {
     let broken = |_| BROKEN;
     let length = header(buffer, protocol, version, op, 0, payload.len()).map_err(|_| BROKEN)?;
     buffer
@@ -55,11 +89,15 @@ pub(super) fn call(
         .copy_from_slice(payload);
     let mut message = Message::new(buffer).map_err(broken)?;
     message.set_len(length).map_err(broken)?;
+    // Kept until after the call, which takes it.
+    if let Some(cap) = &send {
+        message.push_cap(cap.handle()).map_err(broken)?;
+    }
     let deadline = Deadline::At(clock_get().map_err(broken)?.saturating_add(ANSWER_NS));
     service.call(&mut message, deadline).map_err(broken)?;
-    message.caps().for_each(|cap| {
-        let _ = cap.close();
-    });
+    let mut caps = message.caps().map(OwnedHandle::from_received);
+    let cap = caps.next();
+    caps.for_each(drop);
     let packet = Packet::decode(message.bytes()).map_err(|_| BROKEN)?;
     if (packet.protocol, packet.version) != (protocol, version) {
         return Err(BROKEN);
@@ -68,7 +106,7 @@ pub(super) fn call(
         np::OK => {
             let to = reply.get_mut(..packet.payload.len()).ok_or(BROKEN)?;
             to.copy_from_slice(packet.payload);
-            Ok(packet.payload.len())
+            Ok((packet.payload.len(), cap))
         }
         np::FAILURE => Err(packet.payload.try_into().map_or(BROKEN, u32::from_le_bytes)),
         _ => Err(BROKEN),
@@ -76,7 +114,7 @@ pub(super) fn call(
 }
 
 impl Shell {
-    fn net_service(&mut self) -> Option<Endpoint> {
+    pub(super) fn net_service(&mut self) -> Option<Endpoint> {
         if self.net.is_none() {
             out!(self, "{RED}{}{NORMAL}\n", self.t(Msg::NoNet));
         }
@@ -88,8 +126,12 @@ impl Shell {
             np::ERR_OFFLINE => Msg::NetOffline,
             np::ERR_BUSY => Msg::NetBusy,
             np::ERR_TIMEOUT => Msg::NetTimeout,
+            NO_NAME_SERVER => Msg::NetNoNameServer,
             np::ERR_NOT_FOUND => Msg::NetNotFound,
             np::ERR_ADDRESS => Msg::NetAddress,
+            np::ERR_RIGHT => Msg::NetRight,
+            np::ERR_REFUSED => Msg::NetRefused,
+            np::ERR_RESET | np::ERR_NOT_CONNECTED => Msg::NetReset,
             _ => Msg::NoNet,
         })
     }
@@ -161,22 +203,9 @@ impl Shell {
             return;
         };
         self.out.flush();
-        let address = match crate::line::ipv4(target) {
-            Some(address) => address,
-            None => {
-                // One to four addresses; the first will do.
-                let mut reply = [0; 16];
-                match ask(service, np::RESOLVE, target.as_bytes(), &mut reply) {
-                    Ok(4..) => [reply[0], reply[1], reply[2], reply[3]],
-                    Ok(_) => return self.ping_failed(target, BROKEN),
-                    Err(np::ERR_TIMEOUT) => {
-                        let why = self.t(Msg::NetNoNameServer);
-                        out!(self, "{RED}{target}: {why}{NORMAL}\n");
-                        return;
-                    }
-                    Err(code) => return self.ping_failed(target, code),
-                }
-            }
+        let address = match address_of(service, target) {
+            Ok(address) => address,
+            Err(code) => return self.net_failed(target, code),
         };
         let [l0, l1, l2, l3] = PING_MS.to_le_bytes();
         let [a, b, c, d] = address;
@@ -190,14 +219,14 @@ impl Shell {
                     let (whole, part) = (micros / 1_000, micros % 1_000);
                     out!(self, "{}  {number}  {whole}.{part:03} ms\n", Ip(address));
                 }
-                Ok(_) => return self.ping_failed(target, BROKEN),
+                Ok(_) => return self.net_failed(target, BROKEN),
                 Err(np::ERR_TIMEOUT) => out!(
                     self,
                     "{}  {number}  {}\n",
                     Ip(address),
                     self.t(Msg::NetTimeout)
                 ),
-                Err(code) => return self.ping_failed(target, code),
+                Err(code) => return self.net_failed(target, code),
             }
             self.out.flush();
             let next = started.saturating_add(SECOND);
@@ -211,7 +240,8 @@ impl Shell {
         }
     }
 
-    fn ping_failed(&mut self, target: &str, code: u32) {
+    /// Prints why `target` cannot be reached.
+    pub(super) fn net_failed(&mut self, target: &str, code: u32) {
         out!(self, "{RED}{target}: {}{NORMAL}\n", self.net_error(code));
     }
 }

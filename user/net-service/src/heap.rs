@@ -12,8 +12,12 @@ use linked_list_allocator::Heap;
 pub const MAP_WRITE: u64 = 1;
 /// Reserved for the heap in this program's address space.
 const BASE: u64 = 0x2000_0000;
-/// The stack keeps two frames, eight pings and eight names at most: well under 64 KiB.
+/// Enough for everything but the TCP connections.
 const SIZE: u64 = 256 * 1024;
+/// More is mapped when it is needed, that much at a time, and kept.
+const STEP: u64 = 1024 * 1024;
+/// 64 TCP connections with 160 KiB each are 10 MiB (`crate::tcp`).
+const MAX: u64 = SIZE + 14 * STEP;
 
 struct Locked {
     busy: AtomicBool,
@@ -46,8 +50,14 @@ static HEAP: Locked = Locked {
 unsafe impl GlobalAlloc for Locked {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         self.with(|h| {
-            h.allocate_first_fit(layout)
-                .map_or(core::ptr::null_mut(), NonNull::as_ptr)
+            loop {
+                if let Ok(block) = h.allocate_first_fit(layout) {
+                    return block.as_ptr();
+                }
+                if !grow(h) {
+                    return core::ptr::null_mut();
+                }
+            }
         })
     }
 
@@ -59,9 +69,25 @@ unsafe impl GlobalAlloc for Locked {
     }
 }
 
+/// `false`: the heap is not there yet or as large as it gets, or the machine has no memory left.
+fn grow(heap: &mut Heap) -> bool {
+    let size = heap.size() as u64;
+    if size == 0 || size + STEP > MAX {
+        return false;
+    }
+    let end = libtoren::window(BASE) + size;
+    // SAFETY: nothing else in this program uses `BASE..BASE + MAX`, and the heap ends at `end`.
+    let mapped = unsafe { libtoren::mem_map(end, STEP, MAP_WRITE) }.is_ok();
+    if mapped {
+        // SAFETY: the pages right behind the heap were just mapped writable, for it alone.
+        unsafe { heap.extend(STEP as usize) };
+    }
+    mapped
+}
+
 /// Map the heap's pages and give them to the allocator. Called once, before any allocation.
 pub fn init() -> Result<(), libtoren::Error> {
-    // SAFETY: nothing else in this program uses `BASE..BASE + SIZE`.
+    // SAFETY: nothing else in this program uses `BASE..BASE + MAX`.
     unsafe { libtoren::mem_map(libtoren::window(BASE), SIZE, MAP_WRITE)? };
     // SAFETY: the range was just mapped writable, zeroed and is used by nothing else.
     HEAP.with(|h| unsafe { h.init(libtoren::window(BASE) as *mut u8, SIZE as usize) });

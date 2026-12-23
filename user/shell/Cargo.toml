@@ -15,3 +15,6 @@ toren-fs = { path = "../toren-fs", optional = true }
 
 [features]
 test-theme-reader = ["dep:theme-reader", "dep:theme-importer", "dep:toren-fs"]
+
+[dev-dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }

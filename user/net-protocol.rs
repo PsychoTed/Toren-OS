@@ -16,6 +16,30 @@ pub const RESOLVE: u32 = 2;
 /// An IPv4 address, `u32` time limit in milliseconds (`1..=PING_MAX_MS`). Sends one ICMP echo
 /// request. Reply: `u64` nanoseconds until the answer came.
 pub const PING: u32 = 3;
+/// `u32` kind, [`TCP`]. Reply: a capability, the socket. Only it takes the operations below, and
+/// the socket ends when the last holder of the capability is gone.
+pub const OPEN: u32 = 4;
+/// `u64` bits and a notification: raises the bits when there is something new for the owner that
+/// the answer to the last `STATE`, `SEND` or `RECEIVE` did not say. At most [`WATCHERS`] for one
+/// socket. Reply: empty.
+pub const WATCH: u32 = 5;
+/// An address (16 bytes, IPv4 as `::ffff:a.b.c.d`) and a `u16` port. Reply: empty, at once.
+/// `STATE` tells how it goes.
+pub const CONNECT: u32 = 6;
+/// `1..=DATA_MAX` bytes. Reply: `u32`, how many of them were taken.
+pub const SEND: u32 = 7;
+/// `u32`, how many bytes at most (`1..=DATA_MAX`). Reply: the bytes, none when the other side has
+/// said that nothing more comes.
+pub const RECEIVE: u32 = 8;
+/// Empty. Reply: `SOCKET_STATE_BYTES` bytes, see [`SocketState`].
+pub const STATE: u32 = 9;
+/// Empty: nothing more will be sent. Reply: empty.
+pub const FINISH: u32 = 10;
+
+pub const TCP: u32 = 1;
+/// One page less the header of a message.
+pub const DATA_MAX: usize = 4096 - 16;
+pub const WATCHERS: usize = 4;
 
 pub const NAME_MAX: usize = 253;
 pub const PING_MAX_MS: u32 = 10_000;
@@ -34,6 +58,115 @@ pub const ERR_TIMEOUT: u32 = 4;
 pub const ERR_NOT_FOUND: u32 = 5;
 /// Not an address that one machine can have (broadcast, multicast, 0.0.0.0).
 pub const ERR_ADDRESS: u32 = 6;
+/// The program does not have the right that this needs ([`rights`]).
+pub const ERR_RIGHT: u32 = 7;
+/// Nothing to receive yet, no room to send yet, or not connected yet.
+pub const ERR_WAIT: u32 = 8;
+/// Not connected, or nothing more may be sent.
+pub const ERR_NOT_CONNECTED: u32 = 9;
+/// Nobody listens on that port.
+pub const ERR_REFUSED: u32 = 10;
+/// The other side broke the connection off.
+pub const ERR_RESET: u32 = 11;
+
+/// What the owner of the network capability may do (ADR-0053): the low bits of its badge. The rest
+/// of the badge tells programs apart. A capability without a badge, which only the system has, may
+/// do everything.
+pub mod rights {
+    /// Connections and datagrams to the internet, and looking up names.
+    pub const CONNECT: u64 = 1;
+    /// The same to the home network and to this machine.
+    pub const LOCAL: u64 = 2;
+    /// Waiting for others to connect.
+    pub const LISTEN: u64 = 4;
+    pub const PING: u64 = 8;
+
+    pub const fn allows(badge: u64, right: u64) -> bool {
+        badge == 0 || badge & right == right
+    }
+}
+
+/// [`SocketState::state`]
+pub const UNCONNECTED: u32 = 0;
+pub const CONNECTING: u32 = 1;
+pub const CONNECTED: u32 = 2;
+pub const ENDED: u32 = 3;
+/// [`SocketState::can`]: `RECEIVE` or `SEND` would not answer `ERR_WAIT`.
+pub const CAN_READ: u32 = 1;
+pub const CAN_WRITE: u32 = 2;
+
+pub const SOCKET_STATE_BYTES: usize = 20;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SocketState {
+    pub state: u32,
+    /// Why it ended (`ERR_*`), 0 when both sides were done.
+    pub reason: u32,
+    pub can: u32,
+    /// Bytes that can be received now.
+    pub waiting: u32,
+    /// Bytes that can be sent now.
+    pub room: u32,
+}
+
+impl SocketState {
+    pub fn encode(&self) -> [u8; SOCKET_STATE_BYTES] {
+        let mut out = [0; SOCKET_STATE_BYTES];
+        let fields = [self.state, self.reason, self.can, self.waiting, self.room];
+        for (to, from) in out.as_chunks_mut::<4>().0.iter_mut().zip(fields) {
+            *to = from.to_le_bytes();
+        }
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let bytes: &[u8; SOCKET_STATE_BYTES] = bytes.try_into().ok()?;
+        let field = |i: usize| u32::from_le_bytes(bytes.as_chunks::<4>().0[i]);
+        Some(Self {
+            state: field(0),
+            reason: field(1),
+            can: field(2),
+            waiting: field(3),
+            room: field(4),
+        })
+    }
+}
+
+/// An address and a port as in `CONNECT`.
+pub fn encode_remote(address: [u8; 4], port: u16) -> [u8; 18] {
+    let [a, b, c, d] = address;
+    let [low, high] = port.to_le_bytes();
+    [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, a, b, c, d, low, high,
+    ]
+}
+
+/// `None` for what is not an IPv4 address and a port.
+pub fn decode_remote(bytes: &[u8]) -> Option<([u8; 4], u16)> {
+    match *bytes {
+        [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0xff,
+            0xff,
+            a,
+            b,
+            c,
+            d,
+            low,
+            high,
+        ] => Some(([a, b, c, d], u16::from_le_bytes([low, high]))),
+        _ => None,
+    }
+}
 
 /// [`Status::state`]: no driver has offered a network link.
 pub const NO_DEVICE: u32 = 0;

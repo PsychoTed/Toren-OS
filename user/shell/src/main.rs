@@ -39,6 +39,9 @@ fn main() {}
 #[cfg(any(test, target_os = "none"))]
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod devices;
+#[cfg(any(test, target_os = "none"))]
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+mod http;
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod json;
 #[cfg(any(test, target_os = "none"))]
@@ -68,6 +71,7 @@ mod target {
     };
 
     mod clock;
+    mod fetch;
     mod info;
     mod launch;
     mod linux;
@@ -84,6 +88,7 @@ mod target {
     /// Notification bits: console keys, child ended.
     const KEYS: u64 = 1;
     const CHILD: u64 = 2;
+    const NET: u64 = 4;
     /// Keys read but not used yet (typed while a command ran).
     const PENDING: usize = 64;
 
@@ -296,6 +301,12 @@ mod target {
             usage: Usage::Arg(Msg::ArgHost),
             help: Msg::HelpPing,
             run: Shell::ping,
+        },
+        Command {
+            names: &["fetch"],
+            usage: Usage::Arg(Msg::ArgPage),
+            help: Msg::HelpFetch,
+            run: Shell::fetch,
         },
         Command {
             names: &["wifi"],

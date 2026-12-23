@@ -88,8 +88,11 @@ USB adapter / phone          Linux driver VM         native driver, if any
   only its own, which it created and nobody can take away, and maps the other's read-only: if that one is
   revoked it reads as zeros instead of faulting. Indices and lengths are checked, and a frame is copied out
   before it is parsed.
-* **Programs** ask for the status, a name or a ping (`user/net-protocol.rs`). At most eight requests wait
-  at a time, for all programs together; a limit per program comes with the sockets.
+* **Programs** ask for the status, a name or a ping (`user/net-protocol.rs`). At most eight such requests wait
+  at a time, for all programs together.
+* **A TCP connection is a capability** ([ADR-0053](adr/0053-tcp-and-udp-for-programs.md)) with an endpoint of its own in
+  `net-service` (`user/net-service/src/doors.rs`), so the kernel tells when its last holder is gone. No call waits: a
+  program asks, and sleeps on a notification when the answer is `ERR_WAIT`. A lost network ends the connections.
 * Toren does not answer pings from others.
 * **The clock** (ADR-0056): `net-service` asks a time server when the machine comes online and every four to six hours,
   and sets the clock. It asks the servers that the network names (DHCP option 42), otherwise `time.cloudflare.com`, which
@@ -117,6 +120,8 @@ USB adapter / phone          Linux driver VM         native driver, if any
    in no machine that runs Toren, so tests in the repository cover only its registers and buffer rules. A flood of 4000
    packets went through without a loss in a QEMU changed for that.
 3. **TCP and UDP sockets** for programs, with the per-program network capability ([ADR-0053](adr/0053-tcp-and-udp-for-programs.md)).
+   **TCP to others works**: the shell command `fetch` shows a page over HTTP (no TLS yet, so not `https`). Left: names in
+   `CONNECT` itself, UDP, listening, the rights in the app manifest, Linux programs.
 4. The VM's network card plugs in here ([DRIVER_VM.md](DRIVER_VM.md) step 5).
 
 The VM steps do not wait for these.

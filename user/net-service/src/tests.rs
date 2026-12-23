@@ -14,17 +14,17 @@ use std::mem::take;
 use std::result::Result;
 
 const SEED: [u8; 8] = [7; 8];
-const MS: u64 = 1_000_000;
-const MAC: [u8; 6] = [2, 0, 0, 0, 0, 1];
-const ROUTER_MAC: EthernetAddress = EthernetAddress([2, 0, 0, 0, 0, 2]);
+pub const MS: u64 = 1_000_000;
+pub const MAC: [u8; 6] = [2, 0, 0, 0, 0, 1];
+pub const ROUTER_MAC: EthernetAddress = EthernetAddress([2, 0, 0, 0, 0, 2]);
 const ROUTER: Ipv4Address = Ipv4Address::new(10, 0, 2, 2);
-const GIVEN: Ipv4Address = Ipv4Address::new(10, 0, 2, 15);
-const OUTSIDE: Ipv4Address = Ipv4Address::new(192, 0, 2, 7);
+pub const GIVEN: Ipv4Address = Ipv4Address::new(10, 0, 2, 15);
+pub const OUTSIDE: Ipv4Address = Ipv4Address::new(192, 0, 2, 7);
 
 /// The network at the other end of the cable.
-struct Net {
-    to_stack: VecDeque<Vec<u8>>,
-    sent: Vec<Vec<u8>>,
+pub struct Net {
+    pub to_stack: VecDeque<Vec<u8>>,
+    pub sent: Vec<Vec<u8>>,
     /// Off: DHCP requests go unanswered.
     dhcp: bool,
     /// What DHCP hands out.
@@ -46,6 +46,8 @@ struct Net {
     /// Instead: what the silent ones were asked, to answer late.
     late: Vec<(Ipv4Address, u16, Vec<u8>)>,
     room: usize,
+    /// Frames with TCP, for the machine in `crate::tcp_tests`.
+    pub tcp: Vec<Vec<u8>>,
 }
 
 impl Net {
@@ -66,6 +68,7 @@ impl Net {
             name_error: None,
             late: vec![],
             room: usize::MAX,
+            tcp: vec![],
         }
     }
 
@@ -166,6 +169,7 @@ impl Net {
                             &reply,
                         );
                     }
+                    IpProtocol::Tcp => self.tcp.push(bytes.to_vec()),
                     other => panic!("unexpected protocol {other}"),
                 }
             }
@@ -288,7 +292,7 @@ fn stack() -> Stack {
 }
 
 /// Random bytes for the tests: others at every time.
-fn chance(now: u64) -> impl FnMut(&mut [u8; 16]) -> bool {
+pub fn chance(now: u64) -> impl FnMut(&mut [u8; 16]) -> bool {
     move |bytes| {
         bytes.fill(0xa5);
         bytes[..8].copy_from_slice(&now.to_le_bytes());
@@ -320,7 +324,7 @@ fn run(
     }
 }
 
-fn online() -> (Stack, Net, u64) {
+pub fn online() -> (Stack, Net, u64) {
     let (mut stack, mut net, mut now) = (stack(), Net::new(), 0);
     run(&mut stack, &mut net, &mut now, 2_000 * MS);
     assert_eq!(stack.status().state, ONLINE);
