@@ -7,7 +7,7 @@
 //! here ([`JUMP_NS`]) and in the kernel, which takes no time before its own release.
 #![forbid(unsafe_code)]
 
-use crate::stack::{CLOCK, Outcome, Stack};
+use crate::stack::{CLOCK, Outcome, Stack, seed};
 
 /// Asked when the network names no time server of its own (DHCP option 42), or when none of
 /// them answers. Open to everyone; see docs/NETWORK.md for why it is this one.
@@ -178,9 +178,7 @@ impl Clock {
             Some(&server) => ask(stack, server, now, random),
             None => {
                 self.looking_up = true;
-                stack
-                    .resolve_time_server(SERVER, now)
-                    .map_err(|_| Trouble::NoName)
+                look_up(stack, now, random)
             }
         };
         if let Err(trouble) = started {
@@ -293,6 +291,13 @@ fn ask(stack: &mut Stack, server: [u8; 4], now: u64, random: Random<'_>) -> Resu
     stack
         .ask_time(server, bytes, now)
         .map_err(|_| Trouble::NotSent)
+}
+
+fn look_up(stack: &mut Stack, now: u64, random: Random<'_>) -> Result<usize, Trouble> {
+    let seed = seed(random).ok_or(Trouble::NotSent)?;
+    stack
+        .resolve_time_server(SERVER, seed, now)
+        .map_err(|_| Trouble::NoName)
 }
 
 /// Up to half as long again, so that machines that started together do not ask together.
