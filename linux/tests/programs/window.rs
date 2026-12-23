@@ -4,6 +4,7 @@
 //! It stays until a line is typed, or the user closes it. With a number it opens as many windows. A press of a mouse
 //! button, a turn of the wheel and the key A, with Shift or without, leave a small square where the mouse is.
 //! C copies a text to the clipboard, and V leaves a square if that text is there.
+//! M opens a menu of one colour beside the mouse, which closes with the next key.
 //! With `part` after the number the first window has a part with a picture of its own, half transparent, which follows
 //! the clicks.
 
@@ -47,6 +48,9 @@ const SQUARES: [u32; 7] = [
 ];
 /// Half as wide.
 const SQUARE: usize = 8;
+/// The colour and the size of the menu.
+const MENU_COLOUR: u32 = 0xff20_60f0;
+const MENU_SIZE: [usize; 2] = [64, 32];
 const TEXT: &str = "A text from the clipboard";
 /// Of the part: half of what is under it is seen.
 const PART: u32 = 0x8000_0080;
@@ -66,11 +70,16 @@ const COPIES: u32 = 10;
 const CLIPBOARD: u32 = 11;
 const SOURCE: u32 = 12;
 const POOL: u32 = 13;
+const PLACE: u32 = 14;
+const MENU: u32 = 15;
+const MENU_SURFACE: u32 = 16;
+const POPUP: u32 = 17;
+const MENU_BUFFER: u32 = 18;
 /// Of the first window. The next one has the numbers after them.
-const SURFACE: u32 = 14;
-const SHELL_SURFACE: u32 = 15;
-const TOPLEVEL: u32 = 16;
-const BUFFER: u32 = 17;
+const SURFACE: u32 = 19;
+const SHELL_SURFACE: u32 = 20;
+const TOPLEVEL: u32 = 21;
+const BUFFER: u32 = 22;
 const NUMBERS: u32 = 4;
 
 struct Connection {
@@ -216,7 +225,8 @@ fn main() {
 
     let name = c"picture";
     let file = call(MEMFD_CREATE, [name.as_ptr() as usize, 3, 0, 0, 0, 0]) as usize;
-    let len = LEN * count as usize + PART_SIDE * PART_SIDE * 4;
+    let menu_at = LEN * count as usize + PART_SIDE * PART_SIDE * 4;
+    let len = menu_at + MENU_SIZE[0] * MENU_SIZE[1] * 4;
     assert_eq!(call(FTRUNCATE, [file, len, 0, 0, 0, 0]), 0);
     // `F_ADD_SEALS`: it stays as long as it is, as the server may want.
     assert_eq!(call(FCNTL, [file, 1033, 2, 0, 0, 0]), 0);
@@ -226,8 +236,14 @@ fn main() {
     // SAFETY: just mapped, and never unmapped. The server only reads it.
     let pixels = unsafe { std::slice::from_raw_parts_mut(pixels as *mut u32, len / 4) };
     let (pixels, of_part) = pixels.split_at_mut(WIDTH * HEIGHT * count as usize);
+    let (of_part, of_menu) = of_part.split_at_mut(PART_SIDE * PART_SIDE);
     of_part.fill(PART);
+    of_menu.fill(MENU_COLOUR);
     server.send(SHM, 0, &[POOL, len as u32], Some(file));
+    let menu_size = MENU_SIZE.map(|n| n as u32);
+    let [width, height] = menu_size;
+    let shape = [MENU_BUFFER, menu_at as u32, width, height, width * 4, 1];
+    server.send(POOL, 0, &shape, None);
 
     for window in 0..count {
         let my = |object: u32| object + window * NUMBERS;
@@ -279,6 +295,7 @@ fn main() {
     // The window that gets the keys, and whether Shift is held.
     let (mut focus, mut shift) = (0, false);
     let (mut input, mut typed) = (0u32, false);
+    let mut has_menu = false;
     // What stands for the clipboard, and where its text comes from after V.
     let (mut offer, mut pasting) = (0, None::<File>);
     while open.contains(&true) && !typed {
@@ -318,6 +335,15 @@ fn main() {
             return;
         };
         let mut square = None;
+        let closes = object == KEYBOARD && opcode == 3 && args[3] == 1 || object == POPUP;
+        if has_menu && closes && (object, opcode) != (POPUP, 0) {
+            for object in [POPUP, MENU_SURFACE, MENU] {
+                server.send(object, 0, &[], None);
+            }
+            has_menu = false;
+            println!("the menu closed");
+            continue;
+        }
         if object == POINTER {
             let place = |x: u32, y: u32| [x, y].map(|n| (n as i32 >> 8).max(0) as usize);
             match (opcode, &args[..]) {
@@ -334,9 +360,27 @@ fn main() {
             match (opcode, &args[..]) {
                 // The keymap, which it does not need.
                 (0, _) => drop(server.files.remove(0)),
-                (1, &[_, surface, ..]) => focus = surface,
+                (1, &[_, surface, ..]) if surface != MENU => focus = surface,
                 (3, &[_, _, 30, 1]) => square = Some(4 + usize::from(shift)),
                 (3, &[_, _, u32::MAX, 1]) => square = Some(6),
+                (3, &[serial, _, 50, 1]) => {
+                    server.send(SHELL, 1, &[PLACE], None);
+                    server.send(PLACE, 1, &menu_size, None);
+                    let [x, y] = mouse.1.map(|n| n as u32);
+                    // A little to the right of the mouse and below it, and moved if there is no room.
+                    server.send(PLACE, 2, &[x, y, SQUARE as u32, SQUARE as u32], None);
+                    server.send(PLACE, 3, &[8], None);
+                    server.send(PLACE, 4, &[8], None);
+                    server.send(PLACE, 5, &[3], None);
+                    server.send(COMPOSITOR, 0, &[MENU], None);
+                    server.send(SHELL, 2, &[MENU_SURFACE, MENU], None);
+                    let parent = focus - SURFACE + SHELL_SURFACE;
+                    server.send(MENU_SURFACE, 2, &[POPUP, parent, PLACE], None);
+                    server.send(PLACE, 0, &[], None);
+                    server.send(POPUP, 1, &[SEAT, serial], None);
+                    server.send(MENU, 6, &[], None);
+                    has_menu = true;
+                }
                 (3, &[serial, _, 46, 1]) => server.send(CLIPBOARD, 1, &[SOURCE, serial], None),
                 (3, &[_, _, 47, 1]) if offer != 0 => {
                     let mut ends = [0i32; 2];
@@ -357,6 +401,11 @@ fn main() {
         } else if object == SOURCE && opcode == 1 {
             let mut file = server.files.remove(0);
             file.write_all(TEXT.as_bytes()).unwrap();
+            continue;
+        } else if object == MENU_SURFACE && has_menu {
+            server.send(MENU_SURFACE, 4, &args, None);
+            server.send(MENU, 1, &[MENU_BUFFER, 0, 0], None);
+            server.send(MENU, 6, &[], None);
             continue;
         } else if object == CLIPBOARD {
             if opcode == 5 {

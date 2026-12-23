@@ -278,13 +278,14 @@ impl Program {
         if core::mem::take(&mut open.refused) {
             self.client.ask_to_close(name);
         }
-        let mut again = None;
+        let lost = |e| {
+            log(&format!("a window was lost ({e:?})"));
+            Gone
+        };
+        let mut was_shown = false;
         if let Some(window) = &mut open.window {
-            let lost = |e| {
-                log(&format!("a window was lost ({e:?})"));
-                Gone
-            };
             let news = window.look().map_err(lost)?;
+            let has_focus = window.has_focus();
             if news.closed {
                 return Err(Gone);
             }
@@ -293,7 +294,7 @@ impl Program {
                 self.client.configure(name, width, height, told.states);
             }
             let time = (now / 1_000_000) as u32;
-            self.client.focus(name, window.has_focus());
+            self.client.focus(&mut self.desk, name, has_focus);
             for (code, pressed) in news.keys {
                 self.client.key(name, code, pressed, time);
             }
@@ -303,6 +304,14 @@ impl Program {
             if news.close {
                 self.client.ask_to_close(name);
             }
+            was_shown = news.shown;
+        }
+        // The menus that closed with the focus have changed the window.
+        let Some((_, open)) = self.desk.open.get_mut(i) else {
+            return Ok(None);
+        };
+        let mut again = None;
+        if let Some(window) = &mut open.window {
             window.submit().map_err(lost)?;
             if window.is_short() {
                 again = Some(now.saturating_add(PACE));
@@ -311,7 +320,7 @@ impl Program {
                 open.waits = None;
                 return Ok(again);
             }
-            if news.shown {
+            if was_shown {
                 // The best time for the next picture.
                 open.waits = Some(0);
             }

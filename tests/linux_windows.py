@@ -5,7 +5,7 @@
 
 The programs are on the Toren partition: `linux-window` of linux/tests/programs, whose colours are known, and
 `weston-simple-shm`, a real one with the usual library for windows. Checked are the pictures, that a part of one can
-change, that the program hears of the mouse and the keyboard, more windows than there is room for, the buttons to close
+change, that the program hears of the mouse and the keyboard, a menu, more windows than there is room for, the buttons to close
 and to maximize, and that the windows go with their program. Exit status 0 if all of it was seen; QEMU is stopped at the end in either case.
 """
 import re
@@ -25,6 +25,9 @@ WIDTH, HEIGHT = 320, 200
 PRESSED, TURNED, SMALL, CAPITAL, PASTED = [
     bytes.fromhex(c) for c in ("10e0e0", "603010", "306090", "f090b0", "70b030")]
 SQUARE = 16
+# Its menu.
+MENU = bytes.fromhex("2060f0")
+MENU_WIDTH, MENU_HEIGHT = 64, 32
 # Its part with a picture of its own, 40 by 40, over the yellow field and over the red one.
 OVER_YELLOW, OVER_RED = [bytes.fromhex(c) for c in ("706090", "681888")]
 PART = 40 * 40
@@ -206,9 +209,24 @@ def test(toren):
             toren.key("c")
         toren.key(key)
         toren.wait_until(f"And what was typed ({key})", square(colour, x, y))
+
+    def menu(left, top):
+        """The menu is open in the lower right corner of the window, where there is no room for it below the mouse."""
+        place = (left + WIDTH - MENU_WIDTH, top + HEIGHT - MENU_HEIGHT)
+        return lambda s: next(s.rows(MENU, MENU_WIDTH), None) == place
+
+    toren.move(left + 290, top + 180)
+    toren.key("m")
+    toren.wait_until("A menu", menu(left, top))
+    toren.key("m")
+    toren.wait_until("The next key closed it", lambda s: s.count(MENU) == 0)
     toren.click(left + WIDTH - CLOSE, top - BAR)
-    toren.wait_until("The highest one was closed with its button", seen(3))
+    left, top = toren.wait_until("The highest one was closed with its button", seen(3))
+    toren.click(left + 290, top + 180)
+    toren.key("m")
+    toren.wait_until("Another menu", menu(left, top))
     toren.click(*TERMINAL)
+    toren.wait_until("A click in another window closed it", lambda s: s.count(MENU) == 0)
     toren.key("ctrl-c")
     toren.wait_until("Ctrl+C ended the program and closed the others", lambda s: s.count(RED) + s.count(MIDDLE) == 0)
 

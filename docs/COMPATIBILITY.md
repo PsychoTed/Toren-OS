@@ -234,6 +234,8 @@ a new flower for each click), `weston-smoke` (smoke that follows the mouse) and 
 * When the desktop's scale is not a whole number of hundreds of percent, the picture is stretched and not quite sharp.
 * A program that changes the size of its window itself is cut off at the window's edge.
 * Requests to maximize, minimize or move the window from inside the program do nothing.
+* Menus and tooltips (`xdg_popup`) are drawn inside their window and cannot reach over its edge. Programs hear how much room there is, and
+  move or shrink them. One that is still too large is cut off, which small windows with long menus show.
 * The clipboard is shared by the programs of one `linux` command. Toren's own programs, and other `linux` commands, do not see it. Only a program whose
   window has the focus can put something there or hears what is in it.
 * The keyboard layout is the one that Toren had when the `linux` command started. A change after that is not noticed.
@@ -245,7 +247,6 @@ It has what a program needs for ordinary windows with pictures in shared memory:
 `xdg_wm_base` and `zxdg_decoration_manager_v1`. The frame around a window is always Toren's
 ([ADR-0024](adr/0024-window-decorations.md)). Missing, roughly in the order in which programs need it:
 
-* menus and tooltips (`xdg_popup`): a program can ask for one, and is told at once that it was closed,
 * dragging between programs, and what is only selected and pasted with the middle button (`zwp_primary_selection_device_manager_v1`),
 * pictures from the graphics card.
 

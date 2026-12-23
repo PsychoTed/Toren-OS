@@ -2,6 +2,7 @@
 
 //! What a program draws on, and the arithmetic of its rectangles.
 
+use crate::positioner::Positioner;
 use crate::{Layer, Picture, Rect};
 use alloc::collections::VecDeque;
 use alloc::rc::Rc;
@@ -190,6 +191,42 @@ impl<M> Sub<M> {
     }
 }
 
+/// What a surface is when it is a menu (`xdg_popup`).
+pub struct Popup {
+    /// The `xdg_popup`.
+    pub object: u32,
+    /// The surface that it belongs to. 0 if it is dismissed.
+    pub parent: u32,
+    pub positioner: Positioner,
+    pub state: State,
+    /// As in [`Shell`], with the place for each.
+    pub told: VecDeque<(u32, [i32; 2])>,
+    /// Without its shadow, from the corner of the parent without its own.
+    pub at: [i32; 2],
+    /// From its next `commit` on.
+    pub next_at: Option<[i32; 2]>,
+    /// It gets the keys, and closes when the user goes elsewhere.
+    pub takes_keys: bool,
+    /// The program knows that it is closed, and only has to take it away.
+    pub is_dismissed: bool,
+}
+
+impl Popup {
+    pub fn new(object: u32, parent: u32, positioner: Positioner) -> Popup {
+        Popup {
+            object,
+            parent,
+            positioner,
+            state: State::New,
+            told: VecDeque::new(),
+            at: [0, 0],
+            next_at: None,
+            takes_keys: false,
+            is_dismissed: false,
+        }
+    }
+}
+
 /// A surface in its window, and where: from the corner of the window's own surface, in units.
 #[derive(Clone, Copy)]
 pub struct Place {
@@ -202,6 +239,7 @@ pub struct Surface<M> {
     pub xdg: Option<u32>,
     pub shell: Option<Shell>,
     pub sub: Option<Sub<M>>,
+    pub popup: Option<Popup>,
     /// The program wants the mouse to look like it.
     pub is_cursor: bool,
     pub next: Next<M>,
@@ -211,7 +249,7 @@ pub struct Surface<M> {
     pub view: Option<(Rect, (u32, u32))>,
     pub frames: Vec<u32>,
     pub input: Option<Rc<Region>>,
-    /// The picture that it shows.
+    /// The picture that it shows. Its number is 0 if the program has it back.
     pub held: Option<Numbered<M>>,
     /// What changed in the picture since it was last on the screen, in its pixels.
     pub damage: Vec<Rect>,
@@ -219,6 +257,8 @@ pub struct Surface<M> {
     pub order: Vec<u32>,
     /// From its next `commit` on.
     pub next_order: Option<Vec<u32>>,
+    /// For a window: its menus that are shown, in the order in which they opened.
+    pub popups: Vec<u32>,
     /// For a window: what it showed the last time, from the lowest, and where in its pixels.
     pub shown: Vec<(Place, Area)>,
 }
@@ -254,6 +294,7 @@ impl<M> Default for Surface<M> {
             xdg: None,
             shell: None,
             sub: None,
+            popup: None,
             is_cursor: false,
             next: Next::default(),
             scale: 1,
@@ -265,6 +306,7 @@ impl<M> Default for Surface<M> {
             damage: Vec::new(),
             order: Vec::new(),
             next_order: None,
+            popups: Vec::new(),
             shown: Vec::new(),
         }
     }
