@@ -25,8 +25,8 @@ use libtoren::{
 use linux_image::input::{Input, Mode};
 use toren_linux::shared::{Member, is_in_memory};
 use toren_linux::{
-    Bases, Clock, Exception, ExtendedState, Host, HostError, NetSocket, Network, Node, Protection,
-    Registers, SharedFile, Source, Spawn, Stream, Terminal, Watching,
+    Bases, Clock, CounterClock, Exception, ExtendedState, Host, HostError, NetSocket, Network,
+    Node, Protection, Registers, SharedFile, Source, Spawn, Stream, Terminal, Watching,
 };
 
 /// The most that the kernel maps in one call.
@@ -90,6 +90,8 @@ pub struct Toren {
     pub deadline_is_new: bool,
     /// The thread lets others run when it has given the lock back.
     pub yields: bool,
+    /// The monotonic clock without a system call, where the processor's counter serves for that.
+    clock: Option<CounterClock>,
 }
 
 /// The endpoint for the program's folder. A disk can be slow, so there is no limit to the time; the user can
@@ -240,6 +242,7 @@ impl Toren {
         input: &'static Input,
         threads: Threads,
         net: Net,
+        clock: Option<CounterClock>,
     ) -> Toren {
         Toren {
             pages: Pages::default(),
@@ -254,6 +257,7 @@ impl Toren {
             deadline: u64::MAX,
             deadline_is_new: false,
             yields: false,
+            clock,
         }
     }
 
@@ -449,6 +453,17 @@ fn show(console: Option<Handle>, text: &str) -> Result<(), Error> {
         Some(console) => console_write(console, &for_console(text)).map(drop),
         None => debug_write(text).map(drop),
     }
+}
+
+/// The processor's counter, not read ahead of what comes before it.
+fn counter() -> u64 {
+    let (low, high): (u32, u32);
+    // SAFETY: reads a register that every program can read, and changes nothing else.
+    unsafe {
+        core::arch::asm!("lfence", "rdtsc", out("eax") low, out("edx") high,
+            options(nomem, nostack, preserves_flags));
+    }
+    u64::from(high) << 32 | u64::from(low)
 }
 
 impl Host for Toren {
@@ -731,7 +746,10 @@ impl Host for Toren {
     fn now(&mut self, clock: Clock) -> u64 {
         match clock {
             Clock::Real => file_time_ns(),
-            Clock::Monotonic => clock_get().unwrap_or(0),
+            Clock::Monotonic => match &self.clock {
+                Some(clock) => clock.nanoseconds(counter()),
+                None => clock_get().unwrap_or(0),
+            },
         }
     }
 

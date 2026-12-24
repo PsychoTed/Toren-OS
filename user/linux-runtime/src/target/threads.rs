@@ -20,7 +20,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use libtoren::{CopyStart, Deadline, Error, Notification, window};
 use linux_image::PAGE;
-use toren_linux::{Bases, Exception, HostError, Network, Outcome, Registers, Status};
+use toren_linux::{Bases, Clock, Exception, Host, HostError, Network, Outcome, Registers, Status};
 
 /// What a process can have (docs/ABI.md, `thread_create`).
 pub const THREADS: usize = 128;
@@ -597,7 +597,7 @@ impl Runtime {
         // A thread that listens hears of signals at once.
         let polls = !listened && !self.host.shared.is_alone();
         let now = if polls {
-            libtoren::clock_get().unwrap_or(0)
+            self.host.now(Clock::Monotonic)
         } else {
             0
         };

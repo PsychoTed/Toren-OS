@@ -66,5 +66,5 @@ pub use signal_calls::Fault;
 pub use signals::{Detail, Info};
 pub use terminal::Terminal;
 pub use timer_files::Timer;
-pub use vdso::{FastClock, ProcessorCounter};
+pub use vdso::{CounterClock, FastClock, ProcessorCounter};
 pub use watching::{FileEvent, Opened, Place, Watcher, WatcherState, Watching};
