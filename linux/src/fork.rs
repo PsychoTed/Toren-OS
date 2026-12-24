@@ -4,7 +4,7 @@
 
 use crate::calls::{Reply, int, short_name};
 use crate::files::Hold;
-use crate::memory::{AddressSpace, Mapping, PAGE};
+use crate::memory::{AddressSpace, PAGE};
 use crate::paths::{Found, Location, allowed, resolve};
 use crate::process::{ARGUMENT_SHARE, Contents, Loadable, Texts};
 use crate::signals::{Detail, Info};
@@ -502,7 +502,7 @@ impl Process {
         self.end_other_threads(host);
         let empty = AddressSpace::new(self.config.space.clone(), &self.config.reserved);
         let old = core::mem::replace(&mut self.memory, empty);
-        for Mapping { range, .. } in old.mappings() {
+        for range in old.to_unmap() {
             host.unmap(range.start, range.end.saturating_sub(range.start))?;
         }
         old.each_file(|node| host.files().release(node));

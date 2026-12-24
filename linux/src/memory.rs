@@ -139,8 +139,8 @@ pub struct AddressSpace {
     areas: BTreeMap<u64, Area>,
     brk_start: u64,
     brk: u64,
-    /// Where the numbers for the clock are (`vdso.rs`), 0 for nowhere.
-    clock: u64,
+    /// Where the numbers for the clock are, and after them the functions (`vdso.rs`). Empty without.
+    clock: Range,
 }
 
 impl AddressSpace {
@@ -151,7 +151,7 @@ impl AddressSpace {
             areas: BTreeMap::new(),
             brk_start: 0,
             brk: 0,
-            clock: 0,
+            clock: 0..0,
         };
         for range in reserved {
             space.reserve(range.clone());
@@ -184,15 +184,21 @@ impl AddressSpace {
     /// The numbers for the clock are at `addr`. The program cannot change these `len` bytes of mappings from now on, so
     /// the library can always write there.
     pub fn keep_clock(&mut self, addr: u64, len: u64) {
-        self.clock = addr;
         let range = addr..addr.saturating_add(len);
+        self.clock = range.clone();
         for (start, area) in self.cut(&range) {
             self.areas.insert(start, Area::new(area.end, Use::Reserved));
         }
     }
 
     pub fn clock(&self) -> Option<u64> {
-        (self.clock != 0).then_some(self.clock)
+        (!self.clock.is_empty()).then_some(self.clock.start)
+    }
+
+    /// Everything that goes away with the program: its mappings, and the clock that it cannot unmap.
+    pub fn to_unmap(&self) -> impl Iterator<Item = Range> {
+        let clock = Some(self.clock.clone()).filter(|clock| !clock.is_empty());
+        self.mappings().map(|mapping| mapping.range).chain(clock)
     }
 
     /// The areas that touch `range`, in increasing order.
