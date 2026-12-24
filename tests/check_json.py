@@ -30,6 +30,11 @@ def main(path):
             bad += 1
             print(f"      {cmd} --json: invalid JSON: {e}")
             print("        " + body.strip()[:200])
+            # Often a line that something printed in the middle: a self-test
+            # that failed says there which check it was.
+            pos = getattr(e, "pos", 0)
+            if pos > 200:
+                print("        at the fault: " + repr(body[max(0, pos - 60):pos + 200]))
     # The event log must contain boot completion with its stable ID. Checked
     # in the first `log` (run before `selftest`): the log keeps only the
     # latest events, and the self-tests produce more than it holds.
