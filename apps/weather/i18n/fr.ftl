@@ -1,0 +1,43 @@
+# status: machine-translated
+# Météo (apps/weather).
+
+weather-title = Météo
+towns = Villes
+choose-town = Choisir une ville
+choose = Choisir
+cancel = Annuler
+other-town = Autre ville
+refresh = Actualiser
+source = Données météo de { $source } ({ $licence }), arrondies
+sent = Le service voit la ville, à environ 10 km près, et votre adresse internet. Il ne reçoit rien d'autre.
+asking = Récupération de la météo…
+up-to-date = À jour. Nouvelle requête toutes les demi-heures.
+offline = Cet ordinateur n'a pas de réseau. Connectez-le puis choisissez Actualiser.
+not-allowed = L'application ne peut pas joindre cette adresse.
+no-answer = Le service météo ne répond pas. Réessayez plus tard.
+distrusted = Le service météo n'a pas pu prouver son identité, rien n'a été récupéré. Vérifiez l'heure.
+strange-answer = La réponse du service météo est inutilisable.
+degrees = { $n }°
+feels-like = Ressenti { $n }°
+wind = Vent { $n } m/s
+millimetres = { $n } mm
+today = Aujourd'hui
+monday = Lundi
+tuesday = Mardi
+wednesday = Mercredi
+thursday = Jeudi
+friday = Vendredi
+saturday = Samedi
+sunday = Dimanche
+clear = Dégagé
+partly-cloudy = Partiellement nuageux
+cloudy = Couvert
+fog = Brouillard
+drizzle = Bruine
+rain = Pluie
+freezing-rain = Pluie verglaçante
+snow = Neige
+showers = Averses
+snow-showers = Averses de neige
+thunder = Orage
+unknown = Météo inconnue

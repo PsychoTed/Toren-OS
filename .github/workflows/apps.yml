@@ -16,6 +16,14 @@ on:
       - "user/toren-fs/**"
       - "user/gui-control-pixels.rs"
       - "user/gui-control-server/**"
+      - "user/toren-net/**"
+      - "user/toren-tls/**"
+      - "user/toren-weather/**"
+      - "user/toren-web/**"
+      - "user/net-protocol.rs"
+      - "user/net-service/**"
+      - "tests/http_answer.py"
+      - "kernel/src/net.rs"
       - "kernel/src/programs.rs"
       - "kernel/src/session_launcher.rs"
       - "kernel/src/session_worker.rs"
@@ -46,6 +54,14 @@ on:
       - "user/toren-fs/**"
       - "user/gui-control-pixels.rs"
       - "user/gui-control-server/**"
+      - "user/toren-net/**"
+      - "user/toren-tls/**"
+      - "user/toren-weather/**"
+      - "user/toren-web/**"
+      - "user/net-protocol.rs"
+      - "user/net-service/**"
+      - "tests/http_answer.py"
+      - "kernel/src/net.rs"
       - "kernel/src/programs.rs"
       - "kernel/src/session_launcher.rs"
       - "kernel/src/session_worker.rs"
@@ -92,7 +108,10 @@ jobs:
         run: make app-docs
       - name: Freestanding ELF checks
         env:
-          RUSTFLAGS: "-C relocation-model=pic"
+          # As in the Makefile.
+          RUSTFLAGS: '-C relocation-model=pic --cfg curve25519_dalek_backend="serial"'
+          LIBCRUX_DISABLE_SIMD256: 1
+          LIBCRUX_DISABLE_SIMD128: 1
         run: |
           cargo clippy --locked --manifest-path apps/Cargo.toml --release --target x86_64-unknown-none --all-features -- -D warnings
           cargo build --locked --manifest-path apps/Cargo.toml --release --target x86_64-unknown-none

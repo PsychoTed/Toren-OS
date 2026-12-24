@@ -8,7 +8,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-CERTIFICATES = Path("user/toren-tls/tests/certificates")
+CERTIFICATES = Path(__file__).resolve().parent.parent / "user/toren-tls/tests/certificates"
 
 
 class Plain:
@@ -23,16 +23,22 @@ class Plain:
         pass
 
 
+def tls(name):
+    """A server's side of TLS with one of the certificates."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    with tempfile.NamedTemporaryFile("w") as pem:
+        certificate = ssl.DER_cert_to_PEM_cert((CERTIFICATES / f"{name}.der").read_bytes())
+        key = ssl.DER_cert_to_PEM_cert((CERTIFICATES / f"{name}.key").read_bytes())
+        kind = "RSA" if name == "rsa" else "EC"
+        pem.write(certificate + key.replace("CERTIFICATE", f"{kind} PRIVATE KEY"))
+        pem.flush()
+        context.load_cert_chain(pem.name)
+    return context
+
+
 class Encrypted(Plain):
     def __init__(self, name):
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        with tempfile.NamedTemporaryFile("w") as pem:
-            certificate = ssl.DER_cert_to_PEM_cert((CERTIFICATES / f"{name}.der").read_bytes())
-            key = ssl.DER_cert_to_PEM_cert((CERTIFICATES / f"{name}.key").read_bytes())
-            kind = "RSA" if name == "rsa" else "EC"
-            pem.write(certificate + key.replace("CERTIFICATE", f"{kind} PRIVATE KEY"))
-            pem.flush()
-            context.load_cert_chain(pem.name)
+        context = tls(name)
         self.came, self.leaves = ssl.MemoryBIO(), ssl.MemoryBIO()
         self.tls = context.wrap_bio(self.came, self.leaves, server_side=True)
         self.do(lambda: self.tls.do_handshake() or True)

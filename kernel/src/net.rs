@@ -6,6 +6,7 @@
 //!
 //! `net` is the network capability: whoever may send on it can ask for the
 //! status, look up names and ping ([`client_grant`]; only the shell today).
+//! An app gets one that leads to the internet only ([`app_grant`]).
 //! `net-link` is for network drivers, which offer a link through it
 //! ([`driver_grant`]): the USB driver, that of the wired port, and the driver VM's monitor.
 //!
@@ -34,6 +35,12 @@ const CLOCK_CAP: &str = "clock";
 /// Whether the clock is set from the network; `time=off` turns it off ([`keep_own_time`]).
 static NETWORK_TIME: AtomicBool = AtomicBool::new(true);
 const MAX_RESTARTS: u32 = 3;
+/// The badge of an app's sender: what the app may do (user/net-protocol.rs, `rights`), its number from bit
+/// `RIGHTS_BITS` on, and the highest bit, which the numbers that the service gives out itself never reach.
+const APP: u64 = 1 << 63;
+const RIGHTS_BITS: u32 = 8;
+/// Connections to the internet, and name lookup for them.
+const RIGHT_CONNECT: u64 = 1;
 /// A driver sends its shared memory and its notification along.
 const DRIVER_RIGHTS: u32 = rights::SEND | rights::GRANT;
 
@@ -59,6 +66,9 @@ struct Service {
     /// Holds `send`, the sender the clients' are derived from.
     holder: &'static Table,
     send: u32,
+    /// `SEND | RECEIVE` in `holder`: what the apps' senders are made from.
+    clients_root: u32,
+    apps: u64,
     drivers: TryArc<Endpoint>,
     /// `SEND | GRANT | RECEIVE` in `holder`: what badged senders are made from.
     drivers_root: u32,
@@ -98,6 +108,9 @@ fn create(module: &'static Module) -> Result<Service, StartError> {
         .insert_root(Object::Endpoint(endpoints.clients.clone()), rights::SEND, 0)
         .map_err(|_| StartError::NoMemory)?;
     // Only the holder of `RECEIVE` can name a sender. Nobody receives with it.
+    let clients_root = holder
+        .insert_root(Object::Endpoint(endpoints.clients.clone()), rights::SEND | rights::RECEIVE, 0)
+        .map_err(|_| StartError::NoMemory)?;
     let drivers_root = holder
         .insert_root(Object::Endpoint(endpoints.drivers.clone()), DRIVER_RIGHTS | rights::RECEIVE, 0)
         .map_err(|_| StartError::NoMemory)?;
@@ -106,7 +119,16 @@ fn create(module: &'static Module) -> Result<Service, StartError> {
     crate::sched::spawn("net-restart", move || watch(module, &endpoints, server))
         .map_err(|error| StartError::Spawn(crate::process::SpawnError::Thread(error)))?;
     // Lives as long as the kernel, like the settings service's.
-    Ok(Service { clients, holder: Box::leak(Box::new(holder)), send, drivers, drivers_root, senders: Vec::new() })
+    Ok(Service {
+        clients,
+        holder: Box::leak(Box::new(holder)),
+        send,
+        clients_root,
+        apps: 0,
+        drivers,
+        drivers_root,
+        senders: Vec::new(),
+    })
 }
 
 fn launch(module: &'static Module, endpoints: &Endpoints) -> Result<Arc<Process>, StartError> {
@@ -157,6 +179,44 @@ pub fn client_grant() -> Option<Grant<'static>> {
         under: Some((service.holder, service.send)),
         flags: 0,
     })
+}
+
+/// The network capability of one app, while it is being started: the app's own is derived from it.
+pub struct AppSender {
+    clients: TryArc<Endpoint>,
+    holder: &'static Table,
+    send: u32,
+}
+
+/// For an app whose manifest asks for `network` (ADR-0053): connections to the internet, not to the home network, and
+/// nothing that listens. Its badge is its own, so the service counts its sockets apart. `None` when there is no service.
+pub fn app_grant() -> Option<AppSender> {
+    start();
+    let mut guard = SERVICE.lock();
+    let service = guard.as_mut()?;
+    service.apps += 1;
+    let badge = APP | service.apps << RIGHTS_BITS | RIGHT_CONNECT;
+    let send = service.holder.mint_badge(service.clients_root, rights::SEND, 0, badge).ok()?;
+    Some(AppSender { clients: service.clients.clone(), holder: service.holder, send })
+}
+
+impl AppSender {
+    pub fn grant(&self) -> Grant<'static> {
+        Grant {
+            name: CAP,
+            object: Object::Endpoint(self.clients.clone()),
+            rights: rights::SEND,
+            under: Some((self.holder, self.send)),
+            flags: 0,
+        }
+    }
+}
+
+impl Drop for AppSender {
+    /// What was derived from it stays.
+    fn drop(&mut self) {
+        let _ = self.holder.close(self.send);
+    }
 }
 
 /// For a driver of a device that can be a network adapter: it may offer a

@@ -3,7 +3,7 @@
 and after the USB driver was started again.
 
 Then a page is fetched with `fetch`, over HTTP and HTTPS, and by a Linux program (linux/tests/programs/network.rs), which may only
-reach this network with `--home`.
+reach this network with `--home`. With `--listen` the same program is a server, and this script connects to it.
 
     usb_net.py <QEMU monitor socket> <serial log> [driver-vm-usb]
 
@@ -36,6 +36,7 @@ another program: exit status: 0, GET /other HTTP/1.0
 nobody there: Err(ConnectionRefused)
 listen: Err(PermissionDenied)
 toren:/>"""
+SERVE_PORT = 8080
 
 
 def main():
@@ -114,6 +115,27 @@ def main():
             if output.rstrip() != LINUX:
                 raise ValueError(f"the Linux program wrote\n{output}")
 
+        def serve():
+            start = command(f"linux linux-network serve {SERVE_PORT}")
+            wait_for(rb"\nfailed: PermissionDenied\n(.*\n)*toren:/>", start, 30)
+            # A free port of this machine that leads to the one in Toren.
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = probe.getsockname()[1]
+            send(f"hostfwd_add net0 tcp:127.0.0.1:{port}-:{SERVE_PORT}")
+            start = command(f"linux --listen linux-network serve {SERVE_PORT}")
+            wait_for(rb"\nfor this machine: Err\(AddrNotAvailable\)\ntwice: Err\(AddrInUse\)\n"
+                     rb"nobody yet: Err\(WouldBlock\)\nready\n", start, 60)
+            for said in (b"hello", bytes(range(256)) * 400, b"copy"):
+                with socket.create_connection(("127.0.0.1", port), 30) as caller:
+                    caller.sendall(said)
+                    caller.shutdown(socket.SHUT_WR)
+                    heard = b"".join(iter(lambda: caller.recv(65536), b""))
+                if heard != said:
+                    raise ValueError(f"{len(said)} bytes sent, {len(heard)} came back")
+            wait_for(rb"\nfrom 10\.0\.2\.2\nthe copy: 0\ntoren:/>", start, 60)
+            send(f"hostfwd_remove net0 tcp:127.0.0.1:{port}")
+
         def online(start):
             if guest:
                 wait_for(rb"linux: driver-vm: carrier 1", start, 180)
@@ -130,6 +152,8 @@ def main():
             if not guest:
                 linux()
                 print("the same for a Linux program")
+                serve()
+                print("three connections to a Linux program that listens")
             start = len(text())
             send("device_del adapter")
             start = wait_for(b"net-service: no network device", start, 30)

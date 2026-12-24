@@ -55,6 +55,14 @@ pub const SHARE: u32 = 14;
 /// `u32`, all that shall be on of [`NO_DELAY`]. Reply: empty. At any time, only TCP.
 pub const OPTIONS: u32 = 15;
 
+/// `u16` port, 0 for any free one of the dynamic ports, and `u16` how many connections may wait for `ACCEPT`,
+/// at most [`BACKLOG_MAX`]. Reply: empty. From then on others can connect, whoever reaches this machine.
+/// Needs [`rights::LISTEN`]. Only TCP, on a new socket.
+pub const LISTEN: u32 = 16;
+/// Empty, to a socket that listens. Reply: a capability, the socket of the connection that has waited
+/// longest. It counts for the limits since it came in.
+pub const ACCEPT: u32 = 17;
+
 /// Send small pieces at once, instead of keeping them until the other side has everything before them.
 pub const NO_DELAY: u32 = 1;
 
@@ -65,6 +73,7 @@ pub const REMOTE_BYTES: usize = 18;
 /// One page less the header of a message.
 pub const DATA_MAX: usize = 4096 - 16;
 pub const WATCHERS: usize = 4;
+pub const BACKLOG_MAX: u16 = 16;
 
 pub const NAME_MAX: usize = 253;
 pub const NAME_PORT: u16 = 53;
@@ -97,6 +106,8 @@ pub const ERR_REFUSED: u32 = 10;
 pub const ERR_RESET: u32 = 11;
 /// The datagram does not fit in one packet; `room` in the state says how long it may be.
 pub const ERR_TOO_LONG: u32 = 12;
+/// Another socket listens on that port.
+pub const ERR_IN_USE: u32 = 13;
 
 /// What the owner of the network capability may do (ADR-0053): the low bits of its badge. The rest
 /// of the badge tells programs apart. A capability without a badge, which only the system has, may
@@ -123,7 +134,8 @@ pub const UNCONNECTED: u32 = 0;
 pub const CONNECTING: u32 = 1;
 pub const CONNECTED: u32 = 2;
 pub const ENDED: u32 = 3;
-/// [`SocketState::can`]: `RECEIVE` or `SEND` would not answer `ERR_WAIT`.
+pub const LISTENING: u32 = 4;
+/// [`SocketState::can`]: `RECEIVE` (or `ACCEPT`) or `SEND` would not answer `ERR_WAIT`.
 pub const CAN_READ: u32 = 1;
 pub const CAN_WRITE: u32 = 2;
 
@@ -135,7 +147,7 @@ pub struct SocketState {
     /// Why it ended (`ERR_*`), 0 when both sides were done.
     pub reason: u32,
     pub can: u32,
-    /// Bytes that can be received now. UDP: in the next datagram, without its address.
+    /// Bytes that can be received now, or connections that wait for `ACCEPT`. UDP: in the next datagram, without its address.
     pub waiting: u32,
     /// Bytes that can be sent now. UDP: in one datagram.
     pub room: u32,

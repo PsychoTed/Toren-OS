@@ -70,7 +70,7 @@ Toren when the kernel has what it needs.
 | 5 | Dynamically linked programs (`ld.so`, glibc): Bash, coreutils, Perl, Python with SQLite | done | [runs](#on-toren) |
 | 6 | Threads | done | [up to 16](#on-toren) |
 | 7 | Sockets inside the machine, `select`, `epoll`, `eventfd`, `timerfd`; Python's `asyncio` | done, except datagrams to a name | runs |
-| 8 | Network: TCP and UDP to others, names | [done](#network), except listening and IPv6 | [in QEMU](#network) |
+| 8 | Network: TCP and UDP to others, names | [done](#network), except IPv6 and UDP servers | [in QEMU](#network) |
 | 9 | A small Windows program in text mode, through Wine | [done](#windows-wine) | [in QEMU](#windows-wine) |
 | 10 | Graphical programs (the Wayland protocol against our window system) | [simple windows](#graphical-programs-wayland) | [to look at](#graphical-programs-wayland), in QEMU |
 
@@ -78,7 +78,7 @@ Not web browsers, Steam or graphics first.
 
 ### On Toren
 
-`linux [--home] <program> [arguments]` in the shell starts a program that was made for Linux: a static x86-64
+`linux [--home] [--listen] <program> [arguments]` in the shell starts a program that was made for Linux: a static x86-64
 program, at a fixed address or position independent. With a path from `/` it is a file, for example copied
 from another partition with `foreign copy`, otherwise a boot module. The shell makes one file of the program and `linux-runtime`
 (`user/linux-image`), so that the kernel's ordinary loader starts both, and the runtime
@@ -240,7 +240,8 @@ a new flower for each click), `weston-smoke` (smoke that follows the mouse) and 
 * Programs that put buttons in a title bar of their own, as many with GTK do, have two title bars: Toren's and their own.
 * When the desktop's scale is not a whole number of hundreds of percent, the picture is stretched and not quite sharp.
 * A program that changes the size of its window itself is cut off at the window's edge.
-* Requests to maximize, minimize or move the window from inside the program do nothing.
+* A program with a title bar of its own can move, maximize and minimize its window with it, and fill the screen, but only right after the user pressed
+  a key or a button in the window. The edges are always Toren's to drag, so its own controls for those do nothing.
 * Menus and tooltips (`xdg_popup`) are drawn inside their window and cannot reach over its edge. Programs hear how much room there is, and
   move or shrink them. One that is still too large is cut off, which small windows with long menus show.
 * The clipboard is shared by the programs of one `linux` command. Toren's own programs, and other `linux` commands, do not see it. Only a program whose
@@ -391,7 +392,7 @@ pass the service that the programs share. One bit in the process's notification 
 socket counts its changes, which `poll`, `select` and `epoll` compare.
 
 A program started from the shell reaches the internet. The home network (private addresses, the router, printers) answers
-`EACCES`, unless it was started with `linux --home <program>`. Where there is no network service, `socket` gives
+`EACCES`, unless it was started with `linux --home <program>`. With `linux --listen <program>` it can be a TCP server. Where there is no network service, `socket` gives
 `EAFNOSUPPORT`, as on a Linux without IPv4. Names need no `/etc/resolv.conf`: without one, musl and glibc ask 127.0.0.1, and
 `net-service` answers that.
 
@@ -400,8 +401,11 @@ Tried by hand in QEMU: Ubuntu's `curl` with glibc, for a page and for a name (20
 
 Known differences from Linux:
 
-* Nobody can connect to a Linux program: `listen`, and `bind` to a port of one's own choice, give `EACCES`. Connections to
-  127.0.0.1 are refused, also between the programs of one command.
+* `listen` without `--listen` gives `EACCES`. That a port is taken is told by `listen`, not by `bind`, and after `bind` to port 0
+  `getsockname` knows the port only once the program listens. At most 16 connections wait for `accept`.
+* `bind` to one address of the machine gives `EADDRNOTAVAIL`, above all to 127.0.0.1: a program that wants to be reached only from
+  this machine must not be open to others. Connections to 127.0.0.1 are refused, also between the programs of one command.
+* `connect` after `bind` to a port of one's own choice gives `EADDRNOTAVAIL`, and for UDP that `bind` gives `EACCES`.
 * No IPv6 (`EAFNOSUPPORT`), raw sockets, `ping`, broadcast or multicast, and no list of network interfaces.
 * A process gets at most 15 network sockets from the one that made it with `fork`, or that starts it, and more if there is no
   console to pass on. Any use of the others but closing them gives `EOPNOTSUPP`. Options and time limits that one process sets

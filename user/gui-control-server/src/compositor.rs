@@ -9,7 +9,7 @@ use super::{
 use libtoren::Error;
 use toren_gui_proto::{
     ClientMessage, CloseDecision, CompositorEvent, CompositorMessage, Damage, ObjectKind, Output,
-    PickEnd, PickRequest, PointerEvent, Rejection, SizeSpec, Title, WindowState,
+    PickEnd, PickRequest, PointerEvent, Rejection, SizeSpec, Title, WindowAction, WindowState,
     control::{Request, Session},
     pick::MAX_PICK_NAME_BYTES,
     powerbox::Failure,
@@ -111,6 +111,12 @@ impl Client {
         if self.keys.enabled && self.keys.pointer && !self.closed() {
             self.keys.push_pointer(x, y, event);
         }
+    }
+
+    /// Whether the user pressed a key or a button in the window just now.
+    fn answers_input(&self, now: u64) -> bool {
+        self.input_at
+            .is_some_and(|at| now.saturating_sub(at) < USER_ACTION_NS)
     }
 
     pub fn clear_keys(&mut self) {
@@ -341,7 +347,7 @@ pub struct Reply<T> {
     read_key: bool,
     select_pointer: bool,
     size_spec: Option<SizeSpec>,
-    state: Option<WindowState>,
+    wish: Option<Wish>,
     pick: Option<PickRequest>,
     /// The reply is the window's oldest pick result.
     pick_result: bool,
@@ -351,6 +357,13 @@ pub struct Reply<T> {
 struct Registered<T> {
     memory: T,
     epoch: u64,
+}
+
+/// What an app asks for its window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Wish {
+    State(WindowState),
+    Action(WindowAction),
 }
 
 pub trait PixelTransport<T> {
@@ -377,9 +390,9 @@ pub trait PixelTransport<T> {
     fn size_wish(&mut self, _client: u64, _spec: SizeSpec) -> Option<(u32, u32)> {
         None
     }
-    /// The app asked for a window state and the rules allow it; the
-    /// transport changes the window when it can.
-    fn state_wish(&mut self, _client: u64, _state: WindowState) {}
+    /// The app asked for this and the rules allow it; the transport changes
+    /// the window when it can.
+    fn window_wish(&mut self, _client: u64, _wish: Wish) {}
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -661,7 +674,7 @@ impl<T> Compositor<T> {
             read_key: false,
             select_pointer: false,
             size_spec: None,
-            state: None,
+            wish: None,
             pick: None,
             pick_result: false,
             now,
@@ -751,23 +764,22 @@ impl<T> Compositor<T> {
             // still not change the window (a fixed size, a pending resize).
             Request::RequestState(state)
                 if state == WindowState::Normal
-                    || (state != WindowState::Tiled
-                        && client
-                            .input_at
-                            .is_some_and(|at| now.saturating_sub(at) < USER_ACTION_NS)) =>
+                    || (state != WindowState::Tiled && client.answers_input(now)) =>
             {
-                reply.state = Some(state);
+                reply.wish = Some(Wish::State(state));
                 client.session.response(CompositorEvent::StateRequested)
             }
-            Request::RequestState(_) => client
+            Request::RequestAction(action) if client.answers_input(now) => {
+                reply.wish = Some(Wish::Action(action));
+                client.session.response(CompositorEvent::StateRequested)
+            }
+            Request::RequestState(_) | Request::RequestAction(_) => client
                 .session
                 .response(CompositorEvent::Rejected(Rejection::NotAllowed)),
             // A file pick (ADR-0037): the same user-action rule, one per
             // window, then the powerbox draws the dialog.
             Request::Pick(request) => {
-                let recent = client
-                    .input_at
-                    .is_some_and(|at| now.saturating_sub(at) < USER_ACTION_NS);
+                let recent = client.answers_input(now);
                 let admitted = if self.has_pick_result(client.id) {
                     Err(Rejection::PickerBusy)
                 } else {
@@ -918,8 +930,8 @@ impl<T> Compositor<T> {
                 client.input_at = Some(reply.now);
             }
         }
-        if let Some(state) = reply.state {
-            transport.state_wish(client.id, state);
+        if let Some(wish) = reply.wish {
+            transport.window_wish(client.id, wish);
         }
         if let (Some(request), Some(app)) = (reply.pick, client.app) {
             self.picker.start(client.id, app, request);
@@ -2168,6 +2180,28 @@ mod tests {
             ask(&mut host, &client, USER_ACTION_NS),
             CompositorEvent::Rejected(Rejection::NotAllowed)
         );
+    }
+
+    #[test]
+    fn a_window_moves_and_minimizes_only_right_after_user_input() {
+        let mut host = Harness::new();
+        let mut client = ready(&mut host, 1);
+        let actions = [WindowAction::Move, WindowAction::Minimize].map(ClientEvent::RequestAction);
+        for action in actions {
+            assert_eq!(
+                host.call(&mut client, action, None),
+                CompositorEvent::Rejected(Rejection::NotAllowed)
+            );
+        }
+        host.call(&mut client, ClientEvent::ReadKey, None);
+        client.key(0x1c, true);
+        host.call(&mut client, ClientEvent::ReadKey, None);
+        for action in actions {
+            assert_eq!(
+                host.call(&mut client, action, None),
+                CompositorEvent::StateRequested
+            );
+        }
     }
 
     #[test]
