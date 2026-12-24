@@ -12,3 +12,4 @@ rhai-limit-operations = { $file }: nach { $count } Operationen angehalten (die G
 rhai-limit-time = { $file }: nach { $seconds } Sekunden angehalten (die Grenze für ein Skript)
 rhai-limit-depth = { $file }: angehalten: Funktionen riefen sich mehr als { $levels } Ebenen tief auf
 rhai-limit-size = { $file }: angehalten: ein Wert wurde zu groß ({ $what })
+rhai-limit-memory = { $file }: angehalten: das Skript hat mehr als { $mib } MiB Speicher belegt

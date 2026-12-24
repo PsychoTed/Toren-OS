@@ -42,7 +42,7 @@ Settings rather than its own window.
 | 1 | **Settings** (time and date, language and keyboard, theme and colours, system info, app permissions) | App | settings-server (ADR-0028, exists), `system-info` capability for apps, a way to set the clock, revocation UI (ADR-0027 item 5) | 0.5–0.7 |
 | 2 | **Files** (file manager) | App | `toren-fs` client crate, powerbox (ADR-0027 item 2), snapshots view from TFS | 0.7 |
 | 3 | **Text editor** (tabs, "Notepad") | App | toolkit text widget (cosmic-text is already used), powerbox, clipboard capability (ADR-0020) | 0.7 |
-| 4 | **Usage** (live CPU, memory, per-program use) | Desktop + app | `system-info` capability granted to it (today only the shell gets one), sampling of rates; disk, network and GPU counters later | 0.5–0.7 |
+| 4 | **Usage** (live CPU, memory, per-program use) | Desktop + app | first version exists (`apps/usage`); disk, network and GPU counters later | 0.5–0.7 |
 | 5 | **Lock screen** | Desktop, trusted | session lock in the compositor, SAK (ADR-0025), TFS lock classes | 0.6–0.7 |
 | 6 | **Calculator** | App | toolkit only | 0.7 |
 | 7 | **Device manager** | App | driver ABI (ADR-0026), `sys_info` PCI records (exist), USB device list, driver restart through the supervisor | 0.7 |
@@ -83,7 +83,7 @@ the Disk manager).
 Gaps: the kernel has a read-only wall clock (syscall 34) and the RTC date in `sys_info` kind
 12, but nothing that sets the clock or keeps a time zone. Time zones need the IANA tz database
 (public domain); NTP needs network (0.9). The `system-info` capability is created only for the
-shell and is not transferable (ABI.md syscall 42), so Settings and Usage need a grant path.
+shell and is not transferable (ABI.md syscall 42), so Settings needs a grant path (Usage has one: the grant `usage`).
 
 Settings stays **one app with pages** (John, 2026-12-22): themes, system, localisation and the rest
 are pages here, never an app each. One window must not mean that one process holds every right. The
@@ -120,11 +120,21 @@ boot.
 
 ### Usage
 
-The data mostly exists: `sys_info` already reports per-thread CPU time, per-process memory,
-per-CPU interrupt counts and free memory (ABI.md "System information"). The app samples and
-turns totals into percentages. Missing: disk I/O and network counters, GPU (no GPU driver), and
-a grant of `system-info` to this program. A per-process list is sensitive (ADR-0027 item 6), so
-it stays a system app.
+The first version is `apps/usage`, called Performance in the Apps menu: graphs of the processor, each
+core, the memory and the number of threads during the last minute, and a table of the programs with
+their processor time, memory, threads and running copies. A chosen program gets a line of its own in
+the graphs. The app reads the totals of `sys_info` (ABI.md "System information") once a second and
+shows the difference.
+
+A per-process list is sensitive (ADR-0027 item 6), so it stays a system app: the grant `usage` is for
+this app only, and answers four kinds of `sys_info`, not the logs, the capabilities or the hardware.
+
+The kernel adds a tick of 10 ms to the thread that runs when the tick comes. One second is therefore
+shown to about 1 % of a core, and a thread that always sleeps before the tick shows as 0. Memory counts
+what a program shares with others in full for each of them. Programs that others start, from the terminal
+for example, have no name in the kernel (DOS-273) and are shown with their number.
+
+Missing: disk I/O and network counters, and the GPU (no GPU driver).
 
 ### Device manager
 

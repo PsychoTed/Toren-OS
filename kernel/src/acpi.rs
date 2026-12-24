@@ -260,7 +260,7 @@ pub fn init() -> Info {
                 }
                 b"HPET" if info.hpet.is_none() => info.hpet = hpet_base(table),
                 #[cfg(target_arch = "x86_64")]
-                b"MCFG" => info.mcfg = crate::arch::pci::parse_mcfg(table).unwrap_or(crate::arch::pci::Mcfg::EMPTY),
+                b"MCFG" => info.mcfg = crate::arch::pci::read_mcfg(table),
                 _ => {}
             }
         }

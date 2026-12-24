@@ -42,7 +42,7 @@ fn main() {
 const RHAI: &str = "1.27.0";
 
 fn reference() -> String {
-    let engine = script::engine(|_| {}, || 0, &script::LIMITS);
+    let engine = script::engine(|_| {}, || 0, || 0, &script::LIMITS);
     let json = engine.gen_fn_metadata_to_json(true).expect("Rhai metadata");
     let meta: serde_json::Value = serde_json::from_str(&json).expect("metadata JSON");
     // The runner's own functions: what its engine has beyond a plain one. Each must be
@@ -110,7 +110,7 @@ fn reference() -> String {
          | Limit | Value |\n|---|---|\n\
          | Operations | {} |\n| Wall time | {} s |\n| Nested calls | {} |\n\
          | Expression depth | {} ({} inside functions) |\n| String | {} bytes |\n\
-         | Array or map | {} / {} elements |\n| Variables | {} |\n| Functions | {} |\n\
+         | Array or map | {} / {} elements |\n| Memory in all | {} MiB |\n| Variables | {} |\n| Functions | {} |\n\
          | Script file | {} bytes |\n\n\
          A script that exceeds a limit stops with a message naming it and exit code 1.",
         l.operations,
@@ -121,6 +121,7 @@ fn reference() -> String {
         l.string_bytes,
         l.array_len,
         l.map_len,
+        l.memory_bytes >> 20,
         l.variables,
         l.functions,
         l.source_bytes,

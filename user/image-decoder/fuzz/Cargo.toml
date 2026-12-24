@@ -1,0 +1,25 @@
+[package]
+name = "image-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+zune-png = { version = "=0.5.3", default-features = false }
+
+[workspace]
+
+[[bin]]
+name = "png"
+path = "fuzz_targets/png.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+overflow-checks = true

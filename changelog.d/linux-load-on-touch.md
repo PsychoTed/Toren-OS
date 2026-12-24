@@ -6,5 +6,6 @@
 - A page that cannot be loaded, because the file is shorter now or the disk fails, gives `SIGBUS` as on Linux.
 - Kernel (ABI 0.75): `mem_map` can fill the pages that it makes before any thread sees them. They can be code, with a `new-code`
   capability and only in Linux programs. Pages that are writable and executable are still refused.
+  The kernel file is 732 KiB with this, against 728 before, still over the soft limit.
 - `/proc/self/maps` shows neighbouring private parts with the same access as one line.
 - New test program `later`, on Linux and in the QEMU case `linux-shell`, and the self-test `map_filled`.

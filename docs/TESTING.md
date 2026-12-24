@@ -409,6 +409,13 @@ The format (`tfs/tests/format.rs`, see [TFS_FORMAT.md](TFS_FORMAT.md)):
 - **Randomized inputs** (proptest): randomized bytes and randomized modifications *behind a valid checksum*
   must never panic, and everything accepted re-encodes to the exact same bytes.
 
+**The image decoder.** In `user/image-decoder/fuzz`, run
+`mkdir -p corpus/png && cargo +nightly fuzz run png corpus/png seeds -- -max_total_time=60 -max_len=8192`. The
+target compiles the module that the decoder process uses. Most changes to a PNG file break one of its
+checksums, so it also tries each file with the checksums put right, and files made around the input. An
+accepted picture must be within the limits, touch nothing after its last pixel and not depend on what was in
+the memory before. The job `image-fuzz` of the user workflow first runs the saved inputs (`regressions/`).
+
 **Theme snapshots.** In `user/settings-server/fuzz`, run
 `cargo +nightly fuzz run theme seeds -- -max_total_time=60 -max_len=65537`.
 The user workflow mutates a complete theme and a numeric boundary case.

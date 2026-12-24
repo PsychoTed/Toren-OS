@@ -128,7 +128,7 @@ mod target {
         };
         let args = script::split_args(rest);
         let now = || clock_get().unwrap_or(0);
-        match script::run(&source, &args, print, now, &LIMITS) {
+        match script::run(&source, &args, print, now, crate::heap::used, &LIMITS) {
             Ok(code) => u32::from(code),
             Err(failure) => {
                 say(&failure_text(texts, file, &failure));
@@ -229,6 +229,10 @@ mod target {
             Failure::CallDepth => {
                 texts.format(Msg::LimitDepth, &[f, ("levels", int(LIMITS.call_levels))])
             }
+            Failure::Memory => texts.format(
+                Msg::LimitMemory,
+                &[f, ("mib", int(LIMITS.memory_bytes >> 20))],
+            ),
             Failure::Size { what } => {
                 texts.format(Msg::LimitSize, &[f, ("what", Value::Str(what))])
             }

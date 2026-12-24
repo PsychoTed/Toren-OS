@@ -77,26 +77,48 @@ pub const DRIVER_LISTED: u8 = 13;
 /// "Unknown" in a u32 topology field (kind CPU).
 const NONE_U32: u32 = u32::MAX;
 
-/// The object behind a `system-info` capability: it carries no state, only
-/// the right to read.
+/// What the Performance app may read (ABI 0.73). An allow list: a new kind is refused until it is added here.
+const USAGE: [u64; 4] = [MEMORY, CPU, PROCESSES, CLOCK];
+
+/// The object behind a `system-info` capability: the right to read, everything or a few kinds.
 pub struct SystemInfoCap {
     /// For `cap list`.
     pub id: u64,
+    /// The only kinds that it answers; `None` for all. A limited one is good for nothing else, such as [`authorized`].
+    only: Option<&'static [u64]>,
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 impl SystemInfoCap {
     pub fn create() -> Option<TryArc<SystemInfoCap>> {
-        TryArc::new(SystemInfoCap { id: NEXT_ID.fetch_add(1, Ordering::Relaxed) }).ok()
+        Self::with(None)
+    }
+
+    /// Only how much the programs use (`USAGE`), for the launch grant `usage`.
+    pub fn usage() -> Option<TryArc<SystemInfoCap>> {
+        Self::with(Some(&USAGE))
+    }
+
+    fn with(only: Option<&'static [u64]>) -> Option<TryArc<SystemInfoCap>> {
+        TryArc::new(SystemInfoCap { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), only }).ok()
     }
 }
 
-/// Whether handle `h` in `t` is a `system-info` capability with READ: the
+/// Whether handle `h` in `t` is a `system-info` capability with READ and without limits: the
 /// syscall's error code otherwise.
 pub fn authorized(t: &Table, h: u32) -> Result<(), u64> {
+    allowed(t, h, None)
+}
+
+/// As [`authorized`], but a limited capability is enough if it answers `kind`.
+fn allowed(t: &Table, h: u32, kind: Option<u64>) -> Result<(), u64> {
     match t.object(h, rights::READ) {
-        Ok(Object::SystemInfo(_)) => Ok(()),
+        Ok(Object::SystemInfo(info)) => match info.only {
+            None => Ok(()),
+            Some(kinds) if kind.is_some_and(|kind| kinds.contains(&kind)) => Ok(()),
+            Some(_) => Err(CAP_DENIED),
+        },
         Ok(_) => Err(CAP_DENIED),
         Err(e) => Err(crate::ipc::cap_code(e)),
     }
@@ -238,7 +260,7 @@ pub fn sys_call(args: [u64; 6]) -> (u64, u64) {
     }
     let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
     let Ok(h) = u32::try_from(handle) else { return (INVALID_HANDLE, 0) };
-    if let Err(code) = authorized(p.caps(), h) {
+    if let Err(code) = allowed(p.caps(), h, Some(kind)) {
         return (code, 0);
     }
     let mut out = Out::new(usize::try_from(len).unwrap_or(usize::MAX));
@@ -553,9 +575,9 @@ fn log_lines(out: &mut Out, log: &crate::syslog::Log, first: u64, on: bool) {
 }
 
 fn pci(out: &mut Out) {
-    // The visitor runs under the PCI registry's lock: room for 256
-    // functions first, never allocate there.
-    out.reserve(16 + 256 * 64);
+    // The visitor runs under the PCI registry's lock: room for all
+    // functions first, never allocate there. Their number is fixed after the start.
+    out.reserve(crate::arch::pci::function_count().saturating_mul(64).saturating_add(16));
     // The summary needs the count, known only after the visit: it comes
     // last, like the event log's.
     let (count, complete) = crate::arch::pci::snapshot(&mut |f| {
@@ -648,10 +670,15 @@ fn pools(out: &mut Out) {
 /// The capability check and the record format, for `test=user_shell`.
 pub fn test_cap_and_records() -> bool {
     let Ok(t) = Table::with_owner(1) else { return false };
-    let (Some(cap), Some(power)) = (SystemInfoCap::create(), crate::power::PowerCap::create()) else { return false };
-    let (Ok(info), Ok(weak), Ok(wrong)) = (
+    let (Some(cap), Some(usage), Some(power)) =
+        (SystemInfoCap::create(), SystemInfoCap::usage(), crate::power::PowerCap::create())
+    else {
+        return false;
+    };
+    let (Ok(info), Ok(weak), Ok(usage), Ok(wrong)) = (
         t.insert_root(Object::SystemInfo(cap.clone()), rights::READ, 0),
         t.insert_root(Object::SystemInfo(cap), rights::SEND, 0),
+        t.insert_root(Object::SystemInfo(usage), rights::READ, 0),
         t.insert_root(Object::Power(power), rights::READ, 0),
     ) else {
         return false;
@@ -661,6 +688,13 @@ pub fn test_cap_and_records() -> bool {
         && authorized(&t, wrong) == Err(CAP_DENIED)
         && authorized(&t, info.wrapping_add(1000)).is_err()
         && t.detach(&[info]).is_err();
+    // The limited one: four kinds, no other that exists or may come, and nothing that `authorized` guards.
+    let limited_ok = (0..64).all(|kind| {
+        let answers = matches!(kind, MEMORY | CPU | PROCESSES | CLOCK);
+        allowed(&t, info, Some(kind)).is_ok() && allowed(&t, usage, Some(kind)) == if answers { Ok(()) } else { Err(CAP_DENIED) }
+    }) && allowed(&t, weak, Some(MEMORY)).is_err()
+        && authorized(&t, usage) == Err(CAP_DENIED)
+        && t.detach(&[usage]).is_err();
     t.close_all();
     // A 3-byte payload is padded to 8 and the size written; a record that
     // does not fit is counted but not stored, and nothing after it is.
@@ -673,5 +707,5 @@ pub fn test_cap_and_records() -> bool {
         && out.buf[8..11] == [1, 2, 3]
         && out.needed == 16 + 24 + 8
         && out.full;
-    caps_ok && format_ok
+    caps_ok && limited_ok && format_ok
 }

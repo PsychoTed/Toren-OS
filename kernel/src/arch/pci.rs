@@ -74,9 +74,20 @@ impl Region {
     }
 }
 
+/// The machine's MCFG, with a line in the log when the number of regions makes it unusable.
+/// Apart from [`parse_mcfg`], which the self-test runs while `selftest --json` prints.
+pub fn read_mcfg(table: &[u8]) -> Mcfg {
+    let payload = table.get(44..).unwrap_or(&[]);
+    let (regions, rest) = (payload.len() / 16, payload.len() % 16);
+    if rest != 0 || !(1..=MAX_REGIONS).contains(&regions) {
+        crate::println!("PCI: MCFG table has {regions} regions and {rest} bytes more, limit {MAX_REGIONS} regions");
+    }
+    parse_mcfg(table).unwrap_or(Mcfg::EMPTY)
+}
+
 /// Parse the payload of a checksum-verified MCFG. A malformed or ambiguous
 /// allocation invalidates the table before the kernel touches any MMIO.
-pub fn parse_mcfg(table: &[u8]) -> Option<Mcfg> {
+fn parse_mcfg(table: &[u8]) -> Option<Mcfg> {
     let mut entries = table.get(44..)?.chunks_exact(16);
     if !entries.remainder().is_empty() || !(1..=MAX_REGIONS).contains(&entries.len()) {
         return None;
@@ -175,6 +186,9 @@ pub enum DriverNote {
 
 static FUNCTIONS: Mutex<Vec<Function>> = Mutex::new(Vec::new());
 static SCAN_COMPLETE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// A bridge was left out, with everything behind it. Drivers can start all the same: every
+/// function that was found is known in full.
+static BRIDGE_SKIPPED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static PROBE_SLOT: Mutex<()> = Mutex::new(());
 static SUPERVISOR: Mutex<Option<&'static Table>> = Mutex::new(None);
 
@@ -189,7 +203,8 @@ fn supervisor() -> Result<&'static Table, ClaimError> {
     Ok(table)
 }
 
-fn scan(region: Region, found: &mut Vec<Function>, trace: bool) -> Option<()> {
+/// The bridges seen and skipped, or why the whole region is left out.
+fn scan(region: Region, found: &mut Vec<Function>, trace: bool) -> Result<Bridges, &'static str> {
     let (start, end) = region.extent();
     // An ECAM window may be omitted from the memory map or marked reserved.
     // Reject overlap with anything firmware describes as owned memory.
@@ -199,7 +214,7 @@ fn scan(region: Region, found: &mut Vec<Function>, trace: bool) -> Option<()> {
             && start < e.base.saturating_add(e.length)
             && e.base < end
     }) {
-        return None;
+        return Err("ECAM range overlaps other memory");
     }
     scan_with(region, found, |bus| {
         let base = region.bus_base(bus);
@@ -250,6 +265,12 @@ fn scan(region: Region, found: &mut Vec<Function>, trace: bool) -> Option<()> {
             // scanner supplies aligned offsets within the selected function.
             u32::from_le(unsafe { config.add(offset + reg).cast::<u32>().read_volatile() })
         })
+    }, |bus, device, function, numbers| {
+        let [primary, secondary, subordinate, _] = numbers.to_le_bytes();
+        crate::println!(
+            "PCI: bridge {:04x}:{bus:02x}:{device:02x}.{function} skipped with all behind it: bus numbers {primary:02x} {secondary:02x}-{subordinate:02x}",
+            region.segment
+        );
     })
 }
 
@@ -391,11 +412,24 @@ fn wait_for_drain(
     Err(DrainError::Timeout)
 }
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct Bridges {
+    seen: u64,
+    /// Without bus numbers: the firmware did not set them up.
+    unset: u64,
+    /// With bus numbers that cannot be right.
+    refused: u64,
+}
+
 fn scan_with<R: FnMut(u8, u8, usize) -> u32>(
     region: Region,
     found: &mut Vec<Function>,
     mut open: impl FnMut(u8) -> Option<R>,
-) -> Option<()> {
+    // Told of the first refused bridges: bus, device, function and the register with its bus
+    // numbers. A parameter, so that the self-test prints nothing inside its JSON.
+    mut refused: impl FnMut(u8, u8, u8, u32),
+) -> Result<Bridges, &'static str> {
+    let mut bridges = Bridges::default();
     let mut pending = [0; 256];
     let mut seen = [false; 256];
     let mut count = 1;
@@ -405,7 +439,7 @@ fn scan_with<R: FnMut(u8, u8, usize) -> u32>(
     while index < count {
         let bus = pending[index];
         index += 1;
-        let mut read = open(bus)?;
+        let mut read = open(bus).ok_or("a bus could not be mapped")?;
         for device in 0..32u8 {
             let mut last_function = 0;
             for function in 0..8u8 {
@@ -422,9 +456,9 @@ fn scan_with<R: FnMut(u8, u8, usize) -> u32>(
                 }
                 let class = read(device, function, 8) >> 8;
                 if found.len() == MAX_FUNCTIONS {
-                    return None;
+                    return Err("over 1024 functions");
                 }
-                found.try_reserve(1).ok()?;
+                found.try_reserve(1).map_err(|_| "out of memory")?;
                 found.push(Function {
                     segment: region.segment,
                     bus,
@@ -455,6 +489,7 @@ fn scan_with<R: FnMut(u8, u8, usize) -> u32>(
                     let numbers = read(device, function, 0x18);
                     let secondary = (numbers >> 8) as u8;
                     let subordinate = (numbers >> 16) as u8;
+                    bridges.seen += 1;
                     if numbers as u8 == bus
                         && secondary > bus
                         && secondary <= subordinate
@@ -464,12 +499,20 @@ fn scan_with<R: FnMut(u8, u8, usize) -> u32>(
                         seen[secondary as usize] = true;
                         pending[count] = secondary;
                         count += 1;
+                    } else if secondary == 0 {
+                        bridges.unset += 1;
+                    } else {
+                        bridges.refused += 1;
+                        // Firmware decides how many: the first few, and all of them in the total.
+                        if bridges.refused <= 4 {
+                            refused(bus, device, function, numbers);
+                        }
                     }
                 }
             }
         }
     }
-    Some(())
+    Ok(bridges)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1768,6 +1811,8 @@ pub fn init(trace: bool) {
     let mut dropped = 0;
     let mut found = Vec::new();
     let mut complete = true;
+    let mut bridges = Bridges::default();
+    let mut reason = "";
     for &region in &mcfg.regions[..mcfg.count] {
         let start = found.len();
         if trace {
@@ -1775,12 +1820,22 @@ pub fn init(trace: bool) {
             crate::println!("PCI trace: MCFG segment={:04x} bus={:02x}-{:02x} base={base:#x}",
                 region.segment, region.first_bus, region.last_bus);
         }
-        if scan(region, &mut found, trace).is_none() {
-            crate::println!("PCI: segment {:04x} buses {:02x}-{:02x} skipped after {} functions",
-                region.segment, region.first_bus, region.last_bus, found.len() - start);
-            found.truncate(start);
-            dropped += 1;
-            complete = false;
+        match scan(region, &mut found, trace) {
+            Ok(more) => {
+                bridges.seen += more.seen;
+                bridges.unset += more.unset;
+                bridges.refused += more.refused;
+            }
+            // Not even what was found: a driver may start only if nothing else can sit in its
+            // device's memory.
+            Err(why) => {
+                crate::println!("PCI: segment {:04x} buses {:02x}-{:02x} skipped after {} functions: {why}",
+                    region.segment, region.first_bus, region.last_bus, found.len() - start);
+                found.truncate(start);
+                dropped += 1;
+                complete = false;
+                reason = why;
+            }
         }
     }
     if trace {
@@ -1798,7 +1853,10 @@ pub fn init(trace: bool) {
             );
         }
     }
-    crate::skipped::note("PCI segments", mcfg.count as u64, mcfg.count as u64 - dropped, "ECAM range not usable or over 1024 functions");
+    crate::skipped::note("PCI segments", mcfg.count as u64, mcfg.count as u64 - dropped, reason);
+    crate::skipped::note("PCI bridges", bridges.seen, bridges.seen - bridges.refused, "bus numbers not usable");
+    crate::skipped::note("PCI bridges set up by firmware", bridges.seen, bridges.seen - bridges.unset, "no bus numbers");
+    BRIDGE_SKIPPED.store(bridges.refused > 0, core::sync::atomic::Ordering::Relaxed);
     log_subpage_bars(&found);
     log_reserved_bars(&found);
     let xhci = found.iter().filter(|f| f.class == 0x0c0330).count();
@@ -1806,7 +1864,7 @@ pub fn init(trace: bool) {
         "PCI: ECAM functions={} xhci={} complete={}",
         found.len(),
         xhci,
-        complete
+        complete && bridges.refused == 0
     );
     *FUNCTIONS.lock() = found;
     SCAN_COMPLETE.store(complete, core::sync::atomic::Ordering::Release);
@@ -3870,7 +3928,14 @@ pub fn snapshot(visit: &mut dyn FnMut(&FunctionInfo)) -> (usize, bool) {
             fault_address,
         });
     }
-    (functions.len(), SCAN_COMPLETE.load(core::sync::atomic::Ordering::Acquire))
+    let complete = SCAN_COMPLETE.load(core::sync::atomic::Ordering::Acquire)
+        && !BRIDGE_SKIPPED.load(core::sync::atomic::Ordering::Relaxed);
+    (functions.len(), complete)
+}
+
+/// How many functions [`snapshot`] visits.
+pub fn function_count() -> usize {
+    FUNCTIONS.lock().len()
 }
 
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
@@ -4516,6 +4581,7 @@ pub fn test_scan() -> bool {
     };
     let mut found = Vec::new();
     let mut visited = 0u8;
+    let mut refused = 0;
     let result = scan_with(region, &mut found, |bus| {
         if !(2..=4).contains(&bus) || visited & (1 << bus) != 0 {
             return None;
@@ -4528,6 +4594,7 @@ pub fn test_scan() -> bool {
                 (3, 0, 0) => Some(0x0004_0203), // Loop back toward the root.
                 (3, 1, 0) => Some(0x0004_0402), // Wrong primary bus.
                 (3, 2, 0) => Some(0x0003_0403), // Secondary after subordinate.
+                (3, 4, 0) => Some(0x0000_0003), // Not set up by the firmware.
                 _ => None,
             };
             if let Some(buses) = bridge {
@@ -4548,7 +4615,7 @@ pub fn test_scan() -> bool {
                 _ => u32::MAX,
             }
         })
-    });
+    }, |_, _, _, _| refused += 1);
     super::pci_xhci::test()
         && super::pci_ahci::test()
         && super::pci_nvme::test()
@@ -4573,13 +4640,33 @@ pub fn test_scan() -> bool {
         && super::pci_irq::test_interrupt_budget()
         && test_alias_deadlines()
         && test_msix_ranges()
-        && result.is_some()
+        && result == Ok(Bridges { seen: 6, unset: 1, refused: 4 })
+        && refused == 4
         && visited == (1 << 2 | 1 << 3)
-        && found.len() == 7
+        && found.len() == 8
+        && test_scan_limit()
         && !found.iter().any(|f| f.product == 0x2222)
         && found
             .iter()
             .any(|f| f.bus == 3 && f.device == 3 && f.function == 1)
+}
+
+/// More functions than there is room for: 256 on each of five buses.
+#[cfg(feature = "selftest")]
+fn test_scan_limit() -> bool {
+    let region = Region { base: 0x8000_0000, segment: 0, first_bus: 0, last_bus: 4 };
+    let mut found = Vec::new();
+    scan_with(region, &mut found, |bus| {
+        Some(move |device, function, reg| match reg {
+            0 => 0x1111_1234,
+            8 if device == 0 && function == 0 && bus < 4 => 0x0604_0000,
+            0x0c if device == 0 && function == 0 && bus < 4 => 0x0081_0000,
+            0x0c => 0x0080_0000,
+            0x18 => 0x0004_0000 | u32::from(bus + 1) << 8 | u32::from(bus),
+            _ => 0,
+        })
+    }, |_, _, _, _| ()) == Err("over 1024 functions")
+        && found.len() == MAX_FUNCTIONS
 }
 
 #[cfg(feature = "selftest")]
@@ -4615,20 +4702,17 @@ pub enum DiskBus {
     Sd,
 }
 
-/// The controllers for one kind of disk, in enumeration order (at most `N`).
-pub fn disk_controllers<const N: usize>(bus: DiskBus) -> ([(u16, u8, u8, u8); N], usize) {
+/// The controllers for one kind of disk, in enumeration order.
+pub fn disk_controllers(bus: DiskBus) -> alloc::vec::Vec<(u16, u8, u8, u8)> {
     let class = match bus {
         DiskBus::Ahci => DriverClass::Ahci,
         DiskBus::Nvme => DriverClass::Nvme,
         DiskBus::Sd => DriverClass::Sdhci,
     };
-    let mut found = [(0, 0, 0, 0); N];
-    let mut count = 0;
-    for f in FUNCTIONS.lock().iter().filter(|f| driver_class(f) == Some(class)).take(N) {
-        found[count] = (f.segment, f.bus, f.device, f.function);
-        count += 1;
-    }
-    (found, count)
+    FUNCTIONS.lock().iter()
+        .filter(|f| driver_class(f) == Some(class))
+        .map(|f| (f.segment, f.bus, f.device, f.function))
+        .collect()
 }
 
 /// The xHCI controllers: a log is saved on a USB stick at one of them (`crate::usb_log`).

@@ -26,8 +26,8 @@ Checked against the code on 2026-12-22 (`main` at b76ac40). A row changes in the
 |Sandboxed desktop apps|Partly|An app gets a window, its settings to read and a private data folder, nothing else unless its manifest asks. It cannot list files or see other windows. The manifests come only from the system image: other people's apps cannot be installed yet ([ADR-0036](adr/0036-app-manifests-and-the-apps-menu.md)), and the full policy is a proposal ([ADR-0027](adr/0027-app-sandboxing-policy.md)).|
 |The file dialog is the permission (powerbox)|Works|A system program shows the dialog, and the app gets the chosen file or folder and nothing around it. The Permissions page lists and removes grants ([ADR-0037](adr/0037-powerbox-file-open-and-save.md)). Removing a grant does not take back what was already read.|
 |Linux programs in ring 3|Partly|Translation runs inside the program's own process, without a Linux kernel. The program gets the folder `/linux`, its terminal, and no more rights than a native program. What programs share after `fork` is in a service that checks what each process has (ADR-0051). Only x86-64 programs ([COMPATIBILITY.md](COMPATIBILITY.md#on-toren)).|
-|Scripts (Rhai)|Works|A script runs in a process of its own with no access to files or devices, and with limits on time, memory and depth ([ADR-0040](adr/0040-rhai-script-runner.md)). One size limit can be passed, the process's memory limit still holds ([#617](https://github.com/PsychoTed/Toren-OS/issues/617)).|
-|Images and theme files read in isolation|Partly|Each is parsed in a process that has only its input and output. The image decoder is not fuzzed yet ([#638](https://github.com/PsychoTed/Toren-OS/issues/638)). See "Parsing untrusted data" below.|
+|Scripts (Rhai)|Works|A script runs in a process of its own with no access to files or devices, and with limits on time, memory and depth ([ADR-0040](adr/0040-rhai-script-runner.md)).|
+|Images and theme files read in isolation|Partly|Each is parsed in a process that has only its input and output. The image decoder is fuzzed in CI. See "Parsing untrusted data" below.|
 
 ### What the user can trust on the screen
 
@@ -166,8 +166,8 @@ the BlastDoor sandbox
    return an error. `overflow-checks` in the release profiles is a backstop that stops the process.
    Every such parser has a fuzz target that runs in CI ([TESTING.md](TESTING.md), "Fuzzing").
 
-**Status:** the image decoder accepts only PNG and follows rule 2. It is not fuzzed yet
-([GUI-162](https://github.com/PsychoTed/Toren-OS/issues/638)). Other parsers of foreign data have not
+**Status:** the image decoder accepts only PNG and follows rule 2. CI fuzzes it
+(rule 3, [#638](https://github.com/PsychoTed/Toren-OS/issues/638)). Other parsers of foreign data have not
 been audited against these rules.
 
 ### Private theme snapshots (GUI-165)
