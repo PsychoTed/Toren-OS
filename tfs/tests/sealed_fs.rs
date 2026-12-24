@@ -562,9 +562,8 @@ fn crash_after_volume_key_area_before_superblock() {
 }
 
 fn salt(seed: u64) -> [u8; SALT_SIZE] {
-    let mut salt = [0; SALT_SIZE];
-    TestRng::new(seed).fill(&mut salt).unwrap();
-    salt
+    let mut rng = SimRng::new(seed);
+    std::array::from_fn(|_| rng.next_u64() as u8)
 }
 
 /// Like `put`, over a file that may be there.
