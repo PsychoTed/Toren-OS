@@ -41,6 +41,7 @@ mod signals;
 mod small_calls;
 mod sockets;
 mod stack;
+mod system_files;
 mod terminal;
 mod threads;
 mod timer_files;
@@ -63,6 +64,7 @@ pub use network::{NetError, NetSocket, NetState, Network, Phase, Remote, Transpo
 pub use process::{Config, LoadError, Outcome, Process, Program, Registers, Start};
 pub use signal_calls::Fault;
 pub use signals::{Detail, Info};
+pub use system_files::{About, Known};
 pub use terminal::Terminal;
 pub use timer_files::Timer;
 pub use watching::{FileEvent, Opened, Place, Watcher, WatcherState, Watching};

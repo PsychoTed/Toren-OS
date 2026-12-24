@@ -381,6 +381,24 @@ Known differences from Linux:
   connection that nobody accepted when the listener ends.
 * With `EPOLLET`, an `eventfd` with `EFD_SEMAPHORE` is also reported again after a read that leaves something.
 
+### `/proc`
+
+`ps`, `pgrep`, `top`, `free` and `tmux` read `/proc` to see which programs run. What knows the programs of one `linux` command also
+has these folders (`linux/src/system_files.rs`): the host's own files do not contain them, and nothing is written to a disk. Each program
+tells the others its name, path and arguments when it starts. What a file says is written by the library of the program that
+reads it. There are `cpuinfo`, `filesystems`, `loadavg`, `meminfo`, `mounts`, `stat`, `uptime`, `version` and four names below `sys/kernel`,
+and for each program `cmdline` (4,096 bytes at most), `comm`, `exe`, `fd`, `maps`, `mountinfo`, `mounts`, `stat`, `statm` and `status`.
+
+A program sees only the programs of its own `linux` command, not Toren's own and not those of another command.
+
+Known differences from Linux:
+
+* What is not measured is 0: processor time, the load, and the memory of other programs. Everything counts as idle time.
+* Another program that runs always counts as sleeping, with one thread. There is no `task`, `environ`, `cwd` or `limits`.
+* A program can list its own `fd` only, and read its own `maps` only (the others are empty). `maps` has no names of files.
+* `cpuinfo` lists the common features of the processor, without AVX, which Toren does not switch on.
+* `exe` still has the old path when the program's file was renamed or removed.
+
 ### Watching files
 
 Programs that want to hear when files change (`inotify`: file managers, `tail -f`, everything that uses GLib) hear of what the

@@ -42,6 +42,19 @@ while [ ! -s flag ]; do sleep 1; done; kill $!; wait $!; echo $?
 sh -c 'echo ready > busy; while :; do :; done' &
 while [ ! -s busy ]; do sleep 1; done; kill $!; wait $!; echo $?
 
+echo '-- programs that see each other'
+/usr/bin/busybox sleep 100 & p=$!
+until grep -q sleep /proc/$p/cmdline; do :; done
+tr '\0' ' ' < /proc/$p/cmdline; echo
+cat /proc/$p/comm; readlink /proc/$p/exe
+cut -d ' ' -f 2 /proc/$p/stat
+grep PPid /proc/$p/status | tr '\t' ' ' | sed "s/$$/this shell/"
+ps -o pid,args | grep "^ *$p " | sed "s/^ *$p/it/"
+cd /proc/$p; ls -d stat exe fd | cat; cd - > /dev/null
+[ $(ls /proc | grep -c "^$p\$") = 1 ] && echo listed
+echo x > /proc/version; mkdir /proc/new
+kill $p; wait $p; echo $?; ls /proc/$p 2>&1 | wc -l
+
 for program in processes pipes locks sockets timers names passing watching packets asking; do
     echo "-- $program"
     mkdir $program

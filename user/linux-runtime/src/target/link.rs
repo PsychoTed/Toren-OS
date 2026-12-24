@@ -11,10 +11,10 @@ use crate::files::Disk;
 use alloc::vec::Vec;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE, Packet, header};
 use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, exit};
-use toren_linux::shared::{Channel, Member, is_in_memory};
+use toren_linux::shared::{Channel, Member, add_entry, enter, is_in_memory, is_system};
 use toren_linux::{
-    Children, Entry, Files, HostError, Info, Kind, Lock, LockOwner, Metadata, Node, OpenFile,
-    OpenState, Opened, Processes, Session, Status, Target,
+    About, Children, Entry, Files, HostError, Info, Kind, Known, Lock, LockOwner, Metadata, Node,
+    OpenFile, OpenState, Opened, Processes, Session, Status, Target,
 };
 
 const PROTOCOL: u16 = 0x4C58;
@@ -325,7 +325,7 @@ macro_rules! delegate {
 macro_rules! delegate_by_file {
     ($(fn $name:ident($file:ident: Node $(, $arg:ident: $type:ty)*) -> $result:ty;)*) => {
         $(fn $name(&mut self, $file: Node $(, $arg: $type)*) -> $result {
-            if is_in_memory($file) {
+            if is_in_memory($file) || is_system($file) {
                 Files::$name(&mut self.member, $file $(, $arg)*)
             } else {
                 Files::$name(&mut self.disk, $file $(, $arg)*)
@@ -346,6 +346,25 @@ macro_rules! delegate_after_holds {
 }
 
 impl Files for Shared {
+    fn lookup(&mut self, folder: Node, name: &[u8]) -> Result<Node, HostError> {
+        if is_system(folder) {
+            return self.member.lookup(folder, name);
+        }
+        match enter(self.disk.root(), folder, name) {
+            Some(node) => Ok(node),
+            None => self.disk.lookup(folder, name),
+        }
+    }
+
+    fn list(&mut self, folder: Node) -> Result<Vec<Entry>, HostError> {
+        if is_system(folder) {
+            return self.member.list(folder);
+        }
+        let mut entries = self.disk.list(folder)?;
+        add_entry(self.disk.root(), folder, &mut entries);
+        Ok(entries)
+    }
+
     fn read_next(
         &mut self,
         open: OpenFile,
@@ -377,17 +396,15 @@ impl Files for Shared {
 
     delegate! { disk:
         fn root() -> Node;
-        fn lookup(folder: Node, name: &[u8]) -> Result<Node, HostError>;
-        fn list(folder: Node) -> Result<Vec<Entry>, HostError>;
-        fn read_link(link: Node) -> Result<Vec<u8>, HostError>;
-        fn create(folder: Node, name: &[u8], kind: Kind, permissions: u16) -> Result<Node, HostError>;
-        fn create_link(folder: Node, name: &[u8], target: &[u8]) -> Result<(), HostError>;
         fn add_name(file: Node, folder: Node, name: &[u8]) -> Result<(), HostError>;
         fn sync() -> Result<(), HostError>;
         fn space() -> (u64, u64);
     }
     delegate_by_file! {
         fn metadata(node: Node) -> Result<Metadata, HostError>;
+        fn read_link(link: Node) -> Result<Vec<u8>, HostError>;
+        fn create(folder: Node, name: &[u8], kind: Kind, permissions: u16) -> Result<Node, HostError>;
+        fn create_link(folder: Node, name: &[u8], target: &[u8]) -> Result<(), HostError>;
         fn read_file(file: Node, offset: u64, buf: &mut [u8]) -> Result<usize, HostError>;
         fn write_file(file: Node, offset: u64, data: &[u8]) -> Result<usize, HostError>;
         fn append(file: Node, data: &[u8]) -> Result<(usize, u64), HostError>;
@@ -417,6 +434,14 @@ impl Files for Shared {
 }
 
 impl Processes for Shared {
+    fn introduce(&mut self, about: &About) {
+        self.member.introduce(about);
+    }
+
+    fn known(&mut self, pid: u32) -> Option<Known> {
+        self.member.known(pid)
+    }
+
     fn parent(&mut self) -> u32 {
         // It changes only when the parent ends.
         if !self.is_alone() {
