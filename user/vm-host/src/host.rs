@@ -34,14 +34,14 @@ use libtoren::{
 };
 
 const PAGE: u64 = 4096;
-/// A memory object holds at most 48 MiB, so the guest's 64 MiB are two.
+/// The guest's memory, in two objects.
 const PARTS: [u64; 2] = [48 << 20, 16 << 20];
 const SIZE: u64 = PARTS[0] + PARTS[1];
 const MEMORY_VA: u64 = 0x1000_0000;
-/// The images: at most 48 MiB each.
+/// The images. One that is too large meets what lies behind it, and then it is not mapped.
 const LINUX_VA: u64 = 0x2000_0000;
 const RAMDISK_VA: u64 = 0x2400_0000;
-/// Our object of the network link and the service's, which can be 48 MiB.
+/// Our object of the network link and the service's.
 const LINK_VA: [u64; 2] = [0x2800_0000, 0x2900_0000];
 const BELL_STACK_VA: u64 = 0x2d00_0000;
 const BELL_STACK: u64 = 4 * PAGE;
@@ -304,7 +304,7 @@ impl From<Error> for Failure {
 /// A boot file, with zeros up to the end of its last page.
 fn image(handle: Handle, at: u64) -> Result<&'static [u8], Error> {
     let at = window(at);
-    // SAFETY: nothing else in this program uses the 64 MiB from `at`, and an object is no larger than 48.
+    // SAFETY: only this image is mapped from `at` on, and the kernel maps nothing over what is there.
     let pages = unsafe { mem_map_object(handle, at, false)? };
     // SAFETY: just mapped, for as long as the program lives. The kernel made the object for us alone and gave
     // no right to write to it.

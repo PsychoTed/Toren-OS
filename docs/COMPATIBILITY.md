@@ -70,7 +70,7 @@ Toren when the kernel has what it needs.
 | 5 | Dynamically linked programs (`ld.so`, glibc): Bash, coreutils, Perl, Python with SQLite | done | [runs](#on-toren) |
 | 6 | Threads | done | [up to 16](#on-toren) |
 | 7 | Sockets inside the machine, `select`, `epoll`, `eventfd`, `timerfd`; Python's `asyncio` | done, except datagrams | runs |
-| 8 | Network | | after 0.9 (ADR-0032) |
+| 8 | Network: TCP and UDP to others, names | [done](#network), except listening and IPv6 | [in QEMU](#network) |
 | 9 | A small Windows program in text mode, through Wine | [done](#windows-wine) | [in QEMU](#windows-wine) |
 | 10 | Graphical programs (the Wayland protocol against our window system) | [simple windows](#graphical-programs-wayland) | [to look at](#graphical-programs-wayland), in QEMU |
 
@@ -78,12 +78,12 @@ Not web browsers, Steam or graphics first.
 
 ### On Toren
 
-`linux <program> [arguments]` in the shell starts a program that was made for Linux: a static x86-64
+`linux [--home] <program> [arguments]` in the shell starts a program that was made for Linux: a static x86-64
 program, at a fixed address or position independent. With a path from `/` it is a file, for example copied
 from another partition with `foreign copy`, otherwise a boot module. The shell makes one file of the program and `linux-runtime`
 (`user/linux-image`), so that the kernel's ordinary loader starts both, and the runtime
 (`user/linux-runtime`) answers the program's system calls with the library. The process gets that file to
-read, what the user types to it and its folder ("Files" below), and nothing else. Toren ships no Linux
+read, what the user types to it and its folder ("Files" below), the [network](#network), and nothing else. Toren ships no Linux
 programs; the test `linux-programs` adds its own to a test image.
 
 Tried on an HP laptop with an AMD E2-9000e (2026-12-22): two C programs and one in Rust, with
@@ -237,7 +237,7 @@ a new flower for each click), `weston-smoke` (smoke that follows the mouse) and 
 
 * At most four windows of Linux programs at a time, all programs together. The next one is closed at once, and the terminal says why.
 * What is transparent is black.
-* Large programs with GTK stop at the memory that a process may have, 64 MiB: `gtk4-widget-factory` does. Those that put buttons in a title bar of their own, as many with GTK do, have two: Toren's and their own.
+* Programs that put buttons in a title bar of their own, as many with GTK do, have two title bars: Toren's and their own.
 * When the desktop's scale is not a whole number of hundreds of percent, the picture is stretched and not quite sharp.
 * A program that changes the size of its window itself is cut off at the window's edge.
 * A program with a title bar of its own can move, maximize and minimize its window with it, and fill the screen, but only right after the user pressed
@@ -345,7 +345,7 @@ tell `epoll` what is new since the last report (`EPOLLET`).
 Known differences from Linux:
 
 * A `timerfd` with a time of the clock of the day does not notice when that clock is set.
-* Only `AF_UNIX` with a stream of bytes. Network addresses get `EAFNOSUPPORT`. Sockets that keep messages apart
+* With `AF_UNIX`, only streams of bytes. Sockets that keep messages apart
   (`SOCK_DGRAM`, `SOCK_SEQPACKET`) and names that the system chooses are missing.
 * `MSG_PEEK` does not show the open files that come with a message, an `epoll` cannot be sent (`EOPNOTSUPP`), and two
   sockets that were sent through each other stay until all programs have ended.
@@ -359,6 +359,34 @@ Known differences from Linux:
 * Closing a socket with unread data ends the stream for the other side, without `ECONNRESET`. The same goes for a
   connection that nobody accepted when the listener ends.
 * With `EPOLLET`, an `eventfd` with `EFD_SEMAPHORE` is also reported again after a read that leaves something.
+
+### Network
+
+`AF_INET` sockets, TCP and UDP, are in `linux/src/inet.rs`. The library keeps what Linux has and Toren's network service has
+not: options, time limits, waiting, the error that is told once. Everything else is a call to the host (`linux/src/network.rs`),
+and on Toren the host asks `net-service` ([ADR-0053](adr/0053-tcp-and-udp-for-programs.md)). A socket is a capability of the process, so data does not
+pass the service that the programs share. One bit in the process's notification says that some socket changed, and each
+socket counts its changes, which `poll`, `select` and `epoll` compare.
+
+A program started from the shell reaches the internet. The home network (private addresses, the router, printers) answers
+`EACCES`, unless it was started with `linux --home <program>`. Where there is no network service, `socket` gives
+`EAFNOSUPPORT`, as on a Linux without IPv4. Names need no `/etc/resolv.conf`: without one, musl and glibc ask 127.0.0.1, and
+`net-service` answers that.
+
+`linux/tests/programs/network.rs` uses it as Rust's standard library does, in the QEMU cases `usb-net` and `network-time`.
+Tried by hand in QEMU: Ubuntu's `curl` with glibc, for a page and for a name (2026-12-23). No real network yet.
+
+Known differences from Linux:
+
+* Nobody can connect to a Linux program: `listen`, and `bind` to a port of one's own choice, give `EACCES`. Connections to
+  127.0.0.1 are refused, also between the programs of one command.
+* No IPv6 (`EAFNOSUPPORT`), raw sockets, `ping`, broadcast or multicast, and no list of network interfaces.
+* A process gets at most 15 network sockets from the one that made it with `fork`, or that starts it, and more if there is no
+  console to pass on. Any use of the others but closing them gives `EOPNOTSUPP`. Options and time limits that one process sets
+  later are not seen by the other. A network socket cannot be sent with `SCM_RIGHTS`.
+* `SO_KEEPALIVE`, `SO_LINGER` and `TCP_CORK` are accepted and do nothing.
+* A UDP socket hears only the latest 16 machines and ports that it has sent to, and loses what does not fit in 64 KiB.
+* All programs of one command have 32 network sockets together.
 
 ### Dynamically linked programs
 
@@ -422,8 +450,8 @@ None of these is only for Linux; [API.md](API.md) lists most of them for native 
 9. **The time page** (requirement 4). Speed only.
 10. **Memory that is zeroed and mapped when it is first touched**, but counted when it is asked for, as
     [ADR-0039](adr/0039-shared-memory-model-and-swap.md) has it: *done (ABI 0.53, bit 2 of `mem_map`)*. The
-    runtime uses it for the program's memory and its own. It is still counted: 16 threads with 2 MiB stacks take
-    half of the 64 MiB that a process can have.
+    runtime uses it for the program's memory and its own. It is still counted, also when nobody touches
+    it, but since ABI 0.66 a program can have all the memory that the system's reserve leaves.
 11. **A GS base for the program**, which only Windows programs need: *done (ABI 0.60, `thread_set_base` with 2,
     [ADR-0049](adr/0049-faults-and-interruptions-to-the-linux-runtime.md) point 9)*. The runtime finds its own data with GS too, so the
     kernel gives it its own base when it hands over a system call or an event. For a program with a GS base each system call costs one more to go back.

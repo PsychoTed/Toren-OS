@@ -71,3 +71,20 @@ logs-busy = The logs are being saved already.
 logs-usb-off = USB is turned off in this start of Toren. Nothing was saved.
 logs-not-saved = The logs could not be saved. Try again.
 logs-no-answer = The log service does not answer. Try again.
+
+# The page about the time. It is also the button that opens it.
+time = Date and time
+# $text is what the user has typed, and | marks where the next letter comes.
+city-search = Type to search for a city or country: { $text }|
+# The list's name, for screen readers.
+cities = Cities
+no-city = No city fits. Try another city in the same time zone.
+use-city = Use this city
+# $name is a city.
+time-zone-saved = Toren now shows the time in { $name }.
+time-not-saved = The choice could not be saved. Try again.
+# A button that shows the rest of the page's settings, and hides them again.
+more-options = More options
+# A check box. The clock inside the computer that runs while it is off.
+hardware-clock = This computer's own clock shows local time
+hardware-clock-hint = Choose this if you also run Windows here. It only matters until Toren has got the time from the network.

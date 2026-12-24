@@ -45,6 +45,9 @@ later ([#647](https://github.com/PsychoTed/Toren-OS/issues/647)).
 
 ## The EFI system partition
 
+(Since 2026-12-23 an installed disk also has two partitions for the system, see "Two system slots" below. What this
+section says about how the images are made holds for both of them.)
+
 Toren has no FAT32 write support yet, and writing into a foreign file system is the riskiest
 thing an installer can do. So the installer never writes into a FAT file system it did not
 create:
@@ -57,11 +60,11 @@ create:
   in Toren, and the same image is what CI checks.
 * **One file is written in place:** `toren/boot.conf` (ADR-0028, the boot tier: the language and
   keyboard layout the unlock prompt needs). The image holds it with a fixed size of 512 bytes, one
-  cluster, and the sparse header records its byte offset (`tools/esp_sparse.py`). After the ESP
-  reads back, the installer rewrites that one block with the language and layout the install ran
+  cluster, and a locator in a reserved sector says where it lies (`tools/esp_sparse.py`,
+  `user/boot-slots.rs`). The installer replaces that sector with the language and layout the install ran
   in and reads it back; the FAT does not change. The installed `limine.conf` loads it as a boot
   module and leaves `lang`/`keymap` off the default entries' boot lines, which would win.
-* **Size:** 256 MiB, FAT32 (room for the A/B slots of 0.8). Start aligned to 1 MiB.
+* **Size:** 64 MiB, FAT32 (256 MiB before the two system slots). Start aligned to 1 MiB.
 * **Mode A:** the ESP is new and Toren's own.
 * **Mode B with an existing ESP (Windows):** Toren creates a **second, own ESP** in free space and
   leaves Windows' ESP untouched. The UEFI specification allows several ESPs. Reusing Windows' ESP
@@ -238,10 +241,101 @@ the parser) and a CI check that `make esp-image` output is a valid FAT32 image (
    button) and check that the pool mounts or is refused cleanly, never silently damaged.
 5. The installed system is then the SSD half of the 0.6 TFS measurement gate.
 
+## Two system slots
+
+Step 2 of [ADR-0058](adr/0058-updates-without-erasing-the-disk.md), built 2026-12-23. What the installer makes, and what
+`update` makes of a disk from before:
+
+| Partition | Number | New installation | Converted | Holds |
+| --- | --- | --- | --- | --- |
+| EFI system partition, the "selector" | 1 | 64 MiB | 36 MiB | Limine, a start menu of 512 bytes, `toren/boot.conf` |
+| Slot A | 3 | 256 MiB | 110 MiB | A complete system: its own Limine and menu, the kernel, the programs, the driver VM |
+| Slot B | 4 | 256 MiB | 110 MiB | The same, or nothing |
+| Toren TFS | 2 | the rest | unchanged | Files, settings, keys |
+
+On the disk they lie in the order of the table, from 1 MiB on. The Toren partition is number 2 because it was that before, and
+its entry in the partition table is never changed. The slots have a partition type of their own,
+`02E84EFE-EA52-4D22-AFEC-5B3236523897`. A smaller disk than about 1.6 GiB is refused.
+
+**Two images** (`make esp-image`) are built into the installer: the selector (FAT32, 36 MiB) and the system (FAT32, 109 MiB,
+the same for both slot sizes; the slot's last MiB is kept for the manifest of step 3). Toren still never writes into a FAT:
+an image is written whole, except the selector's two files of one sector each, whose places the locator gives.
+
+**The start menu** (`user/boot-slots.rs`) says in its first line which slot is the usual one and what the other one holds:
+nothing, a new version on trial, or the previous version. The first entry starts the usual one. With only one version
+there is no waiting. With two, the menu waits 3 seconds. The menu of the slot's own Limine comes next, as before.
+
+**When a new version counts as working.** The kernel learns from Limine which partition it was read from, and tells
+the partition server. If that is the slot on trial, two things must happen: the file service has mounted the disk (so the
+password was typed), and the shell has run for 60 seconds without ending, in a desktop boot with the desktop on the screen the whole time. Then the
+partition server changes the menu's one sector: the new version becomes the usual one, and the old one the previous.
+Nothing else outside the Toren partition is written by a started system, and no program can ask for it.
+Starting the previous version from the menu never makes it the usual one again.
+
+## Update from the stick
+
+The boot entry "Update Toren OS" on a
+stick with the new version replaces the system on a disk the installer made (mode A) and keeps the user's
+files. In that boot the shell's `update` shows the disk and a code, and `update <code>` writes. The program is the same
+`installer`, with the same images, started with `mode=update`.
+
+**What it can reach.** The partition server
+runs in `update` mode: it serves the system partitions, and the Toren partition read-only, and only
+on a disk with exactly the installer's partitions, today's or those from before the slots. The slot that the menu starts is served read-only
+too. The driver lets the partition table be written in this boot, and the partition server does that only to convert
+the older layout. Any other disk is refused, and nothing
+offers to format it. As in the install boot the installer is the disk's only client.
+
+**Checked before anything is written:** the layout, the built-in images and that they fit, and that this version can use the disk's TFS (format
+version, feature bits, key area; no password is needed for that). So a stick with an older version refuses a disk whose
+files use something it does not know.
+
+**What is kept:** the TFS partition (files, settings, password, recovery key) and the settings in
+`toren/boot.conf`: every `key = "value"` line, not comments.
+
+### On a disk with two slots
+
+Each step is flushed and read back:
+
+1. The menu forgets the version in the other slot.
+2. The new system is written into that slot. Its first block is cleared first and written last, so a half-written slot never starts.
+3. The menu offers it as "Toren OS, new version (not tried)".
+
+The disk starts the version it had, whenever the power goes. The new one is started by choosing it in the menu. If it hangs or shows nothing,
+turn the computer off and on.
+
+### On a disk from before the slots
+
+**What the conversion does to the disk.** The old EFI system partition of 256 MiB is divided into the selector and the two slots. The
+system in it is replaced. Nothing is written outside it except the partition table's two copies, where the entry of the EFI system partition gets
+shorter and two entries are added. The Toren partition is not moved, resized or written, and its entry stays the same byte for byte. The old
+version is not kept, since it takes up the place where the slots go. The next update is the first that keeps one.
+
+Each step is flushed and read back:
+
+1. The new system is written into slot B, the last 110 MiB of the old partition. The old system uses about the first 50 MiB, so it still starts.
+2. A marker with the boot settings replaces the first 4 KiB block of the EFI system partition, where the FAT boot sector and
+   its backup are. From here the firmware does not see a file system there. Then the rest of the selector is written, with slot B as the usual one,
+   and slot A is marked as empty.
+3. The partition table is converted. One of its two copies is always valid: the backup is written first (a damaged copy, if there is one).
+4. The selector's own first block. From here the disk starts the new version.
+
+If the power goes between 2 and 4, the disk does not start. Running `update` from the stick again finds the marker, whichever copy of the
+table is damaged, and finishes with the same settings. Files are not affected.
+
+If the menu of a disk with two slots cannot be read, `update` makes the selector again in the same way, without touching the
+table. If the old `boot.conf` cannot be read, the language and keyboard
+layout of the running boot are used, and the screen says so before the code.
+
+**Tests:** `install-plain` goes on with an update into the free slot (nothing else may change but the menu), starts the version it had, then the new
+one, and waits until that has become the usual one. `install-nvme` turns the disk into one from before the slots, with a
+setting of its own, and converts it; `install-virtio` the same after a conversion that was cut off while the table was written. Both then
+start from the disk and read the file from before, and the Toren partition and its entry must be unchanged. `install-ahci` goes on with a wrong code and
+with a TFS of an unknown version, `update-refused` has a
+disk with Windows: nothing may be written. Host tests cut the table's conversion at every write. Not tried on real hardware.
+
 ## Open questions
 
-* ESP size (256 MiB proposed) and whether the A/B slots of 0.8 live in one ESP or in two.
-  Decided in [ADR-0058](adr/0058-updates-without-erasing-the-disk.md): a small ESP and two slot partitions.
 * Whether mode A should also write a small "Toren install record" (version, date, disk GUID) to
   the ESP for later updates and support.
 * BIOS (non-UEFI) installs for the test machines: not planned for the first step.
@@ -267,7 +361,7 @@ ISO for everything, no separate installer stick.
   installer before the typed text (`<code> <typed>`). The typed code is the confirmation;
   anything else writes nothing (test `install-cancel` types a wrong code, image hash
   unchanged). The code guards against a reflexive install, not an attacker.
-* **ESP image:** `make esp-image` builds a 256 MiB FAT32 image with mtools (checked with
+* **ESP image** (since 2026-12-23 two images, see "Two system slots"): `make esp-image` builds a 256 MiB FAT32 image with mtools (checked with
   `fsck.fat -n`) and packs it sparse (`tools/esp_sparse.py`); it is built into the `installer`
   program (not a separate boot module). The ESP's `limine.conf` is the ISO's without the install
   entry.

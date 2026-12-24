@@ -41,11 +41,6 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-/// At most this many pages per object (48 MiB): a window buffer of a whole
-/// 4K screen, 3840 x 2160 or 4096 x 2160 at 4 bytes a pixel (GUI-123).
-/// Larger than one `mem_map` (16 MiB).
-pub const MAX_OBJECT_PAGES: u64 = 12 * 1024;
-
 /// At most this many mappings of one object at a time (all spaces).
 pub const MAX_MAPPINGS: usize = 64;
 
@@ -192,7 +187,7 @@ pub struct MemObject {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CreateError {
-    /// 0 pages or more than `MAX_OBJECT_PAGES`.
+    /// 0 pages.
     BadSize,
     /// The creator's quota would be exceeded.
     Quota,
@@ -205,7 +200,7 @@ impl MemObject {
     /// (checked against `limit` together with `used`, the creator's other
     /// pages). See `AddressSpace::create_object`.
     pub fn create(account: Account, pages: u64, charge: &Arc<AtomicU64>, used: u64, limit: u64) -> Result<TryArc<MemObject>, CreateError> {
-        if pages == 0 || pages > MAX_OBJECT_PAGES {
+        if pages == 0 {
             return Err(CreateError::BadSize);
         }
         // Reserve only a charge that fits, in one atomic update.
@@ -213,14 +208,18 @@ impl MemObject {
             let after = before.checked_add(pages)?;
             (used.checked_add(after)? <= limit).then_some(after)
         }).map_err(|_| CreateError::Quota)?;
+        // The memory first: it stops a size that there is no memory for before the lists are made.
+        let mut promise = frame::Promise::new(account);
         let mut frames = Vec::new();
         let mut sorted = Vec::new();
-        if frames.try_reserve_exact(pages as usize).is_err() || sorted.try_reserve_exact(pages as usize).is_err() {
+        if !promise.add(pages) || frames.try_reserve_exact(pages as usize).is_err() || sorted.try_reserve_exact(pages as usize).is_err() {
             charge.fetch_sub(pages, Ordering::AcqRel);
             return Err(CreateError::NoMemory);
         }
         for _ in 0..pages {
-            match frame::alloc_for(account) {
+            // Somebody may end the program meanwhile: it gets no answer.
+            let page = if frames.len() % 4096 == 4095 && crate::process::ending() { None } else { promise.take() };
+            match page {
                 // Zeroed by the allocator.
                 Some(page) => frames.push(page.into_raw()),
                 None => {
@@ -546,7 +545,7 @@ pub fn test_mem_objects() -> bool {
         && near_max.load(Ordering::Acquire) == u64::MAX - 1);
     check("total_overflow", MemObject::create(crate::mm::frame::Account::Apps, 1, &near_max, 1, u64::MAX).err() == Some(CreateError::Quota)
         && near_max.load(Ordering::Acquire) == u64::MAX - 1);
-    check("too_big", MemObject::create(crate::mm::frame::Account::Apps, MAX_OBJECT_PAGES + 1, &charge, 0, LIMIT).err() == Some(CreateError::BadSize));
+    check("too_big", MemObject::create(crate::mm::frame::Account::Apps, u64::MAX / 2, &charge, 0, u64::MAX).err() == Some(CreateError::NoMemory));
     check("quota", MemObject::create(crate::mm::frame::Account::Apps, 8, &charge, LIMIT - 10, LIMIT).err() == Some(CreateError::Quota) && charge.load(Ordering::Acquire) == 3);
     let (va, vb) = (0x40_0000, 0x80_0000);
     check("map_rw", a.map_object(&obj, obj.whole(), va, true, LIMIT, &|| true) == Ok(3));

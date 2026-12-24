@@ -124,13 +124,6 @@ def in_shell(log, type_line, disk):
         timeout=60, check=False, **user)
     # Whether Linux also wrote a core file depends on how the machine is set up.
     expected = native.stdout.replace(b" (core dumped)", b"")
-    files = {"busybox": "usr/bin/busybox", "script": "script"}
-    files |= {path.name: f"bin/{path.name}" for path in sorted((disk / "bin").iterdir())}
-    for line in ["mkdir /linux", "mkdir /linux/bin", "mkdir /linux/usr", "mkdir /linux/usr/bin",
-                 *(f"foreign copy 2 /{name} /linux/{path}" for name, path in files.items())]:
-        start = len(text(log))
-        type_line(line)
-        print(wait_for(log, start, 60).decode(errors="replace"))
     line = "linux /linux/usr/bin/busybox sh script"
     start = len(text(log))
     type_line(line)

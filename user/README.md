@@ -7,7 +7,9 @@ so decoders and descriptor handling can be tested on a Linux host.
 ```sh
 cargo test --locked --manifest-path user/Cargo.toml
 cargo test --locked --manifest-path gui/proto/Cargo.toml
-RUSTFLAGS="-C relocation-model=pic" \
+# The flags are those of `USER_RUSTFLAGS` in the Makefile.
+LIBCRUX_DISABLE_SIMD128=1 LIBCRUX_DISABLE_SIMD256=1 \
+RUSTFLAGS='-C relocation-model=pic --cfg curve25519_dalek_backend="serial"' \
   cargo build --locked --manifest-path user/Cargo.toml --release --target x86_64-unknown-none
 python3 user/check-elf.py user/target/x86_64-unknown-none/release/ipc-demo-{client,server}
 ```
@@ -255,6 +257,17 @@ cargo test --locked --manifest-path user/Cargo.toml -p net-service
 The kernel starts it at boot; no driver offers a link yet. Its deepest call path fits the 16 KiB
 stack; the largest single frame is 1.2 KiB (release build, 2026-12-22).
 
+## Pages from the web
+
+`fetch` shows a page over HTTP or HTTPS for the shell command of that name. It has a network capability and nothing else. Two
+libraries do the work, and other programs can use them: `toren-net` speaks `net-service`'s protocol without a heap, and
+`toren-web` opens a connection to a web server, with `toren-tls` ([ADR-0059](../docs/adr/0059-tls-for-programs.md)) for `https`. The feature
+`test-authority` is only for the QEMU case `usb-net` (`make test-fetch`).
+
+```text
+cargo test --locked --manifest-path user/Cargo.toml -p toren-net -p toren-tls
+```
+
 ## Driver VM
 
 `vm-host` ([docs/DRIVER_VM.md](../docs/DRIVER_VM.md)) loads Linux into a virtual machine (ADR-0044) and imitates the
@@ -423,7 +436,7 @@ tested on the host. `ps`, `mem`, `cpu`, `irq`, `cap list`, `log`, `security`, `a
 make their text and `--json` in `shell/src/target/info.rs`. `run` and `pair` start boot
 programs with `process_spawn` from images its `launcher` capability hands out (`launch`, ABI
 0.29); `driver`, `display`, `session` and `keymap` ask the kernel through the same capability
-(`shell/src/target/launch.rs`), and so does `install` (launcher op 8, ABI 0.30: the kernel runs
+(`shell/src/target/launch.rs`), and so do `install` and `update` (launcher op 8, ABI 0.30: the kernel runs
 the installer with this boot's code, which the shell never sees; since ABI 0.31 the shell lends it
 its console for the recovery key and password questions). `run --json` spawns with
 `CAPTURE_OUTPUT` and reads the child's output back (`process_ctl` op 5); `ver`, `date` and

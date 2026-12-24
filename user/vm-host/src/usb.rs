@@ -9,7 +9,7 @@ use super::usb_link as ul;
 use libtoren::wire::{HEADER_SIZE, Packet, header, u32_at};
 use libtoren::{
     Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, ReplyToken, flags,
-    mem_create, mem_map, mem_map_object, mem_unmap, rights, window,
+    mem_create, mem_map, mem_map_object, mem_map_object_part, mem_unmap, rights, window,
 };
 
 const PAGE: u64 = 4096;
@@ -190,15 +190,12 @@ impl Usb {
         let no_memory = |_| ul::ERR_NO_MEMORY;
         let [mine_at, theirs_at] = LINK_VA.map(window);
         let mine = mem_create(ul::PAGES).map_err(no_memory)?;
-        // SAFETY: both ranges are reserved for the link and free: there is none now.
-        let pages = unsafe {
+        // SAFETY: both ranges are reserved for the link and free: there is none now. No more than its room is
+        // mapped, however large the driver's object is.
+        unsafe {
             mem_map_object(mine.handle(), mine_at, true).map_err(no_memory)?;
-            mem_map_object(theirs.handle(), theirs_at, false).map_err(|_| ul::ERR_MALFORMED)?
-        };
-        if pages != ul::PAGES {
-            // SAFETY: just mapped, and nothing uses it.
-            let _ = unsafe { mem_unmap(theirs_at, pages * PAGE) };
-            return Err(ul::ERR_MALFORMED);
+            mem_map_object_part(theirs.handle(), theirs_at, false, 0, ul::PAGES as u32)
+                .map_err(|_| ul::ERR_MALFORMED)?;
         }
         let share = |handle: Handle, rights| handle.derive(rights, flags::TRANSFERABLE);
         let caps = [

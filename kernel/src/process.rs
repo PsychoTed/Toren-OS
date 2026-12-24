@@ -269,7 +269,7 @@ pub struct Process {
     /// pseudo-console or its parent has one; dropped when it has ended.
     tty: crate::sync::Mutex<Option<crate::mm::tryarc::TryArc<crate::terminal::Terminal>>>,
     /// Most pages the process may hold (code, stacks, `mem_map`, memory
-    /// objects): [`MAX_PAGES_PER_PROCESS`] unless the kernel raised it for a
+    /// objects): [`default_page_limit`] unless the kernel raised it for a
     /// program it starts ([`Process::raise_page_limit`]).
     page_limit: AtomicU64,
 }
@@ -292,19 +292,27 @@ pub struct Fault {
 
 /// Högst så många trådar per process.
 pub const MAX_THREADS_PER_PROCESS: u32 = 16;
-/// Högst så många sidor (kod, stackar och `mem_map`) per process: 64 MiB.
-pub const MAX_PAGES_PER_PROCESS: u64 = 16 * 1024;
-/// Högst så många sidor i ett `mem_map`.
-pub const MAX_MAP_PAGES: u64 = 4096;
+/// The largest program image, with the first stack: 64 MiB.
+pub const MAX_IMAGE_PAGES: u64 = 16 * 1024;
+/// What a program of `Account::Trusted` may have: 64 MiB, and more only where
+/// the kernel says so ([`Process::raise_page_limit`]). The reserve
+/// (`mm::reserve`) counts with it, and one that wants more has a bug.
+pub const TRUSTED_PAGES: u64 = 16 * 1024;
 
-/// The page limit a process starts with: [`MAX_PAGES_PER_PROCESS`] plus
-/// one 4-byte-per-pixel frame of the real screen, so an app can hold a
-/// window the size of the screen and the next one while it resizes at any
-/// resolution (GUI-123: 64 MiB + 8 MB at 1080p, + 33 MB at 4K). An interim
-/// rule: fixed per-process limits are to be replaced by a shared memory
-/// model in a later ADR.
-pub fn default_page_limit() -> u64 {
-    MAX_PAGES_PER_PROCESS.saturating_add(crate::display::frame_pages())
+/// The page limit a process starts with. An ordinary program may have all the
+/// memory that the reserve leaves (ADR-0039, section 2), so its limit is all
+/// that there is, and the allocator says no before that.
+pub fn default_page_limit(account: Account) -> u64 {
+    match account {
+        Account::Trusted => TRUSTED_PAGES.saturating_add(crate::display::frame_pages()),
+        Account::Kernel | Account::Apps => frame::stats().0,
+    }
+}
+
+/// Whether somebody has ended the process that this thread belongs to. For long
+/// system calls: the thread leaves as soon as the call is over.
+pub fn ending() -> bool {
+    crate::sched::current_process().is_some_and(|p| p.status().is_some())
 }
 
 impl Process {
@@ -317,6 +325,7 @@ impl Process {
             name,
             personality,
             redirect: Redirect::none(),
+            page_limit: AtomicU64::new(default_page_limit(space.account())),
             space,
             place,
             image,
@@ -328,7 +337,6 @@ impl Process {
             fault: crate::sync::Mutex::new(None),
             child: crate::sync::Mutex::new(None),
             tty: crate::sync::Mutex::new(None),
-            page_limit: AtomicU64::new(default_page_limit()),
         }))
     }
 
@@ -553,7 +561,7 @@ pub enum SpawnError {
     /// täcker samma sida.
     Overlap,
     /// Fler än `MAX_SEGMENTS` segment, eller fler sidor totalt (med stacken)
-    /// än `MAX_PAGES_PER_PROCESS`.
+    /// än `MAX_IMAGE_PAGES`.
     TooLarge,
     /// Ingångspunkten ligger inte i ett körbart segment (DOS-028).
     BadEntry,
@@ -576,7 +584,7 @@ pub const MAX_SEGMENTS: usize = 16;
 ///   slå runt till en liten giltig siffra.
 /// - Segmenten överlappar inte varandra eller stackens område (`STACK_REGION`).
 ///   Direkt angränsande segment är tillåtna.
-/// - Totalt högst `MAX_PAGES_PER_PROCESS` sidor, stacken inräknad.
+/// - Totalt högst `MAX_IMAGE_PAGES` sidor, stacken inräknad.
 /// - Ingångspunkten ligger i ett körbart segment, och därmed i
 ///   användarhalvan och kanonisk. Att hoppa dit kan alltså aldrig ge ett
 ///   undantag i kärnan (`iretq` till en icke-kanonisk adress ger #GP i
@@ -609,7 +617,7 @@ pub fn check_image(segments: &[Segment], entry: u64) -> Result<u64, SpawnError> 
             }
         }
         total = total.checked_add(s.pages).ok_or(SpawnError::TooLarge)?;
-        if total > MAX_PAGES_PER_PROCESS {
+        if total > MAX_IMAGE_PAGES {
             return Err(SpawnError::TooLarge);
         }
         entry_ok |= s.flags.exec && (s.vaddr..end).contains(&entry);
@@ -761,7 +769,7 @@ pub fn copy(original: &Process, name: &'static str, start_at: Start, init: impl 
     if !start_at.valid() {
         return Err(SpawnError::BadEntry);
     }
-    let space = original.space.copy(default_page_limit()).map_err(|e| match e {
+    let space = original.space.copy(original.page_limit()).map_err(|e| match e {
         MapNewError::Map(e) => SpawnError::Map(e),
         MapNewError::Quota => SpawnError::TooLarge,
         MapNewError::BadRange | MapNewError::NoMemory => SpawnError::NoMemory,

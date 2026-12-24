@@ -36,17 +36,6 @@ fn installed(app: &str) -> bool {
     APPS.iter().any(|a| a.id == app)
 }
 
-/// The window slot that receives keyboard input. While a keyboard launch is
-/// pending, the launched app receives keys typed after the launch, so the
-/// first key is not lost before its first frame takes focus.
-pub fn key_target(
-    focus: Option<usize>,
-    launch_pending: bool,
-    launched: Option<usize>,
-) -> Option<usize> {
-    focus.or(launched.filter(|_| launch_pending))
-}
-
 /// The window slot for a new app (several run at once, ADR-0033 section
 /// 8): the terminal pinned in the dock takes slot 0 while it is free;
 /// every other launch takes the first free slot after it.
@@ -69,7 +58,6 @@ pub enum Hit {
 pub enum MenuAction {
     Launch {
         index: u32,
-        keyboard: bool,
         /// The place in the home that Files shows first ("documents"),
         /// empty for its own choice.
         place: &'static str,
@@ -437,35 +425,24 @@ impl Menu {
         match action? {
             TreeAction::Close => self.close(),
             TreeAction::NotInstalled(_) => self.notice = true,
-            TreeAction::Open {
-                target: Target::Power(action),
-                ..
-            } => self.confirm = Some(action),
-            TreeAction::Open {
-                target: Target::AutoHide,
-                ..
-            } => return Some(MenuAction::ToggleAutoHide),
+            TreeAction::Open(Target::Power(action)) => self.confirm = Some(action),
+            TreeAction::Open(Target::AutoHide) => return Some(MenuAction::ToggleAutoHide),
             // The Settings app has one page so far, so it needs no argument.
-            TreeAction::Open {
-                target: target @ (Target::App(_) | Target::Settings(_) | Target::Place(_)),
-                keyboard,
-            } => {
+            TreeAction::Open(
+                target @ (Target::App(_) | Target::Settings(_) | Target::Place(_)),
+            ) => {
                 let app = target.app()?;
                 let index = APPS.iter().position(|a| a.id == app)?;
                 self.close();
                 return Some(MenuAction::Launch {
                     index: index as u32,
-                    keyboard,
                     place: match target {
                         Target::Place(id) => id,
                         _ => "",
                     },
                 });
             }
-            TreeAction::Open {
-                target: Target::Permissions(app),
-                ..
-            } => {
+            TreeAction::Open(Target::Permissions(app)) => {
                 let index = APPS.iter().position(|a| a.id == app)?;
                 self.close();
                 return Some(MenuAction::Permissions {
@@ -880,13 +857,7 @@ mod tests {
     }
 
     #[test]
-    fn keys_after_a_keyboard_launch_reach_the_launched_terminal() {
-        assert_eq!(key_target(None, true, Some(2)), Some(2));
-        // No app connected yet, or no launch pending: nothing to type into.
-        assert_eq!(key_target(None, true, None), None);
-        assert_eq!(key_target(None, false, Some(2)), None);
-        // A focused window always wins.
-        assert_eq!(key_target(Some(3), true, Some(2)), Some(3));
+    fn a_new_app_gets_a_free_slot() {
         // The pinned terminal gets slot 0; everything else the next free one.
         assert_eq!(launch_slot(0, |_| true), Some(0));
         assert_eq!(launch_slot(1, |_| true), Some(1));
@@ -1175,7 +1146,6 @@ mod tests {
                 true,
                 Some(MenuAction::Launch {
                     index: 0,
-                    keyboard: true,
                     place: "",
                 })
             )
@@ -1225,7 +1195,6 @@ mod tests {
                 true,
                 Some(MenuAction::Launch {
                     index: 0,
-                    keyboard: false,
                     place: "",
                 })
             )

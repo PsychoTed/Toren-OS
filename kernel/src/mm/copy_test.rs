@@ -124,8 +124,7 @@ pub fn test_copy_limits() -> bool {
     // Memory for the tables and half of the pages: the promises run out in the middle.
     {
         let mut rest = frame::Promise::new(frame::Account::Apps);
-        let (_, free) = frame::stats();
-        c.that("little memory", rest.add(free - frame::promised() - N / 2));
+        c.that("little memory", rest.add(frame::available(frame::Account::Apps) - N / 2));
         c.that("no memory", matches!(a.copy(LIMIT), Err(MapNewError::NoMemory | MapNewError::Map(_))));
         drop(rest);
     }
@@ -134,8 +133,7 @@ pub fn test_copy_limits() -> bool {
     match a.copy(LIMIT) {
         Ok(b) => {
             let mut rest = frame::Promise::new(frame::Account::Apps);
-            let (_, free) = frame::stats();
-            c.that("no memory left", rest.add(free - frame::promised()));
+            c.that("no memory left", rest.add(frame::available(frame::Account::Apps)));
             c.that("writes never fail", (0..N).all(|i| set(&a, i, i) && set(&b, i, 0)));
         }
         Err(_) => c.that("copy", false),

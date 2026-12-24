@@ -41,12 +41,12 @@ The reasons are in [docs/DESIGN.md](docs/DESIGN.md).
 |🟡|**Window frame drawn by the system**|An app cannot draw or hide it, and system dialogs are marked there. It does not show an app's sandbox yet|
 |🟡|**Linux programs without a Linux kernel**|They run unprivileged (ring 3) and see one folder. Text-mode programs with one process so far|
 |🟡|**Drivers outside the kernel**|USB and disk drivers are ordinary programs, but those that use DMA must still be trusted|
+|🟡|**Linux drivers in a virtual machine**|For network devices on USB, kept away from the rest of the system. Built-in cards (PCIe) are not done|
 |🟡|**Barriers against CPU leaks**|Between programs, and against Meltdown on older Intel CPUs. Not between two threads of the same core|
 |🟡|**Post-quantum cryptography**|Disk encryption uses only 256-bit symmetric keys, which no known quantum attack breaks. Signatures and network (SLH-DSA, ML-DSA, ML-KEM) are planned|
 |⬜|**Verified boot and signed updates**|Designed, planned for 0.8|
 |⬜|**Snapshots to roll back to**|Built and tested in the file system library, not usable in Toren yet|
 |⬜|**Device isolation (IOMMU)**|Hardware is detected, nothing is enforced|
-|⬜|**Linux drivers in a virtual machine**|For network cards, kept away from the rest of the system. In a test build in QEMU, Toren gets online through one|
 
 **[The full list, with the limits of each one](docs/SECURITY_MODEL.md#protections-what-exists-today)** ·
 [Threat model](docs/THREAT_MODEL.md) · [Report a vulnerability](SECURITY.md)
@@ -55,11 +55,11 @@ The reasons are in [docs/DESIGN.md](docs/DESIGN.md).
 
 **Works:** the desktop with movable windows, themes, a terminal, calculator and a few games; a shell where commands
 have both DOS and Linux names; USB keyboards and mice, SATA disks, some laptop touchpads; installing to a disk;
-reading FAT, exFAT, ext4 and NTFS disks.
+reading FAT, exFAT, ext4 and NTFS disks; Wi-Fi on a Surface Pro 2, the only computer whose network has been tried.
 
 **Only tried in QEMU:** getting online through a USB network adapter (CDC-ECM), and writing to NVMe disks.
 
-**Does not work yet:** Wi-Fi and network cards, sound, graphics acceleration, a web browser, a store or installer for apps, and
+**Does not work yet:** most Wi-Fi cards and all wired network cards, sound, graphics acceleration, a web browser, a store or installer for apps, and
 ARM computers (the shell and the desktop run in QEMU, no real machine has been tried: [docs/AARCH64.md](docs/AARCH64.md)). Without a Toren disk, files live in memory and are gone at
 restart. The machines that have been tried are in [docs/HARDWARE.md](docs/HARDWARE.md), and what comes next is in the
 [roadmap](docs/ROADMAP.md).
@@ -83,7 +83,7 @@ make run
 
 `make` fetches the boot loader (Limine) the first time. The result, `build/toren-x86_64.iso`, can also be written
 to a USB stick. A normal start on a real computer never writes to disks that do not belong to Toren. The menu entry "Install Toren OS" erases a
-whole disk, after you type a code.
+whole disk, after you type a code. "Update Toren OS" replaces the system on a disk that already has Toren and keeps the files.
 
 Other ways to start it: `make run-uefi` (UEFI), `make run-serial` (in your terminal, Ctrl+A X exits) and `make test`
 (the automated tests, [docs/TESTING.md](docs/TESTING.md)).
@@ -119,10 +119,11 @@ It never writes to the computer's own disks, takes a few minutes, and saves a lo
 ||`mv <from> <to>`|renames or moves a file, replacing the target (only in the desktop's terminal window so far)|
 ||`lsblk`, `disks`|the disk and its partitions|
 ||`install \[code]`|installs Toren OS on the disk (only in the "Install Toren OS" boot; lists the disk first, erasing needs the code it shows)|
+||`update \[code]`|writes the Toren OS on the USB stick to an installed disk, beside the version it has, and keeps the files (only in the "Update Toren OS" boot; shows the disk and a code first)|
 ||`hwinfo`|one-screen hardware report ([docs/HARDWARE.md](docs/HARDWARE.md))|
 |`ver`|`uname \[-a]`|version, bootloader, screen|
 |`mem`|`free \[-v]`|memory map from the bootloader|
-|`time`, `date`|`date`|date and time in your time zone (`settings set locale.timezone Europe/Stockholm`), UTC until you choose one|
+|`time`, `date`|`date`|date and time in your time zone (Date and time in Settings, or `settings set locale.timezone Europe/Stockholm`), UTC until you choose one|
 ||`cpu`, `lscpu`|processor model, cores (hardware id, capacity, cache, what is running)|
 |`echo`|`echo`|prints text|
 ||`whoami`, `history`||

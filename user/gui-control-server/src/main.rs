@@ -52,6 +52,9 @@ mod scale;
 mod launcher;
 
 #[cfg(any(target_os = "none", test))]
+mod launch_focus;
+
+#[cfg(any(target_os = "none", test))]
 mod menu_tree;
 
 #[cfg(any(target_os = "none", test))]
@@ -123,6 +126,7 @@ mod target {
     use super::display::Display;
     use super::dock::Entry;
     use super::input::{Keyboard, Update, drain_batch};
+    use super::launch_focus::LaunchFocus;
     use super::launch_worker::Worker;
     use super::launcher::{Menu, MenuAction};
     use super::pixels::{BYTES, DAMAGE, Pixels, ROW};
@@ -365,12 +369,11 @@ mod target {
                 menu.autohide = autohide;
                 menu
             }),
-            focus_next_launch: false,
+            launch_focus: LaunchFocus::default(),
             launch: None,
             launch_app: 0,
             launch_place: "",
             app_instances: 0,
-            launched: None,
             watch: super::app_end::Watch::default(),
             notice: None,
             trial: None,
@@ -734,20 +737,12 @@ mod target {
                                     let (consumed, cycle) = window_switch.key(key);
                                     let old = managed.layout.focus();
                                     if cycle {
-                                        managed.focus_next_launch = false;
+                                        managed.launch_focus.cancel();
                                         managed.layout.switch_window();
                                         pointer_changed = true;
                                     }
                                     let new = managed.layout.focus();
-                                    // Keys typed after a keyboard launch belong to the
-                                    // launched terminal, even before its first frame takes
-                                    // focus (GUI-081). It opted in to keys before drawing.
-                                    selected = super::launcher::key_target(
-                                        new,
-                                        managed.focus_next_launch,
-                                        managed.launched.filter(|&slot| slots[slot].is_some()),
-                                    )
-                                    .unwrap_or(usize::MAX);
+                                    selected = managed.key_target(slots);
                                     if cycle && old != new {
                                         for slot in [old, new].into_iter().flatten() {
                                             if let Some(connection) = &mut slots[slot] {
@@ -862,6 +857,14 @@ mod target {
                                         return Ok(());
                                     }
                                 }
+                                // Typing on in the focused window keeps the focus
+                                // there when a started app shows its window.
+                                if key.pressed
+                                    && let Some(managed) = pixels.managed.as_deref_mut()
+                                    && managed.layout.focus().is_some()
+                                {
+                                    managed.launch_focus.cancel();
+                                }
                                 if pixels.managed.is_none()
                                     || (slots
                                         .get(selected)
@@ -928,6 +931,9 @@ mod target {
                                 } else {
                                     PointerButton::Middle
                                 };
+                                if pressed && let Some(managed) = pixels.managed.as_mut() {
+                                    managed.launch_focus.cancel();
+                                }
                                 if let Some(managed) = pixels.managed.as_mut()
                                     && !(pressed && managed.holds_press(time)?)
                                 {
@@ -954,7 +960,7 @@ mod target {
                                         }
                                     }
                                     if pressed {
-                                        managed.focus_next_launch = false;
+                                        managed.launch_focus.cancel();
                                     } else {
                                         // A window holding the grab hears the
                                         // release before anything else acts on it.
@@ -975,7 +981,6 @@ mod target {
                                                 Some(Entry::App(index)) => {
                                                     menu_action = Some(MenuAction::Launch {
                                                         index: index as u32,
-                                                        keyboard: false,
                                                         place: "",
                                                     });
                                                 }
@@ -1220,11 +1225,7 @@ mod target {
                                 pixels.repaint_managed(rect)?;
                             }
                         }
-                        if let Some(MenuAction::Launch {
-                            index,
-                            keyboard,
-                            place,
-                        }) = menu_action
+                        if let Some(MenuAction::Launch { index, place }) = menu_action
                             && let Some(worker) = worker.as_mut()
                             && let Some(slot) = super::launcher::launch_slot(index, |slot| {
                                 slots.get(slot).is_some_and(Option::is_none)
@@ -1234,13 +1235,21 @@ mod target {
                             match worker.submit(index) {
                                 Ok(()) => {
                                     if let Some(managed) = pixels.managed.as_deref_mut() {
-                                        managed.focus_next_launch = keyboard;
+                                        managed.launch_focus.start();
                                         managed.launch = Some(slot);
                                         managed.launch_app = index;
                                         managed.launch_place = place;
                                     }
                                 }
-                                Err(Error::WouldBlock) => {}
+                                Err(Error::WouldBlock) => {
+                                    // The second click of a double click.
+                                    if let Some(managed) = pixels.managed.as_deref_mut()
+                                        && managed.launch.is_some()
+                                        && managed.launch_app == index
+                                    {
+                                        managed.launch_focus.start();
+                                    }
+                                }
                                 Err(error) => return Err(error.into()),
                             }
                         }
@@ -1305,7 +1314,7 @@ mod target {
                             pixels.visible[slot] = WindowView::Normal;
                             slots[slot] = Some(connection);
                             if let Some(managed) = pixels.managed.as_deref_mut() {
-                                managed.launched = Some(slot);
+                                managed.launch_focus.connected(slot);
                                 // Told when the app has ended (DOS-202). A
                                 // handle that cannot be bound is dropped:
                                 // only the notice is lost.
@@ -1322,7 +1331,7 @@ mod target {
                             bits |= bit;
                         } else {
                             if let Some(managed) = pixels.managed.as_mut() {
-                                managed.focus_next_launch = false;
+                                managed.launch_focus.cancel();
                             }
                             let _ = debug_write("gui-launcher: app start unavailable\n");
                         }
@@ -1480,6 +1489,20 @@ mod target {
                 }
                 if !trusted.get() {
                     let now = clock_get()?;
+                    // The focus also moves without input: to a started app's
+                    // first frame or a dialog, and back from one. The window
+                    // that lost it must not wait for the release of a key.
+                    if let Some(managed) = pixels.managed.as_deref() {
+                        let target = managed.key_target(slots);
+                        if target != selected {
+                            if let Some(connection) =
+                                slots.get_mut(selected).and_then(Option::as_mut)
+                            {
+                                connection.client.clear_keys();
+                            }
+                            selected = target;
+                        }
+                    }
                     for (index, slot) in slots.iter_mut().enumerate() {
                         if let Some(connection) = slot {
                             // Keys go to the selected window (GUI-112).
@@ -2627,7 +2650,8 @@ mod target {
         pending_titles: [Option<Title>; 8],
         title_after: [u64; 8],
         menu: Option<Menu>,
-        focus_next_launch: bool,
+        /// The focus the app the user started last gets with its first frame.
+        launch_focus: LaunchFocus,
         /// The slot reserved for the launch in progress.
         launch: Option<usize>,
         /// The app (index into `apps::APPS`) of the launch in progress.
@@ -2643,8 +2667,6 @@ mod target {
         notice: Option<Notice>,
         /// "Keep this look?" while a theme is on trial (ADR-0043).
         trial: Option<super::trial_view::Panel>,
-        /// The slot of the last launched app, until its first frame.
-        launched: Option<usize>,
         pointer: super::pointer::Route,
         /// Keeps presses from a trusted dialog that just came to the front.
         guard: super::dialog_guard::DialogGuard,
@@ -2714,6 +2736,14 @@ mod target {
                     .as_ref()?
                     .button_state(self.layout.cursor(), self.desktop.apps_rect()),
             )
+        }
+
+        /// The slot that hears the keys now; `usize::MAX` for none.
+        fn key_target(&self, slots: &[Option<Connection>]) -> usize {
+            self.launch_focus
+                .key_target(self.layout.focus())
+                .filter(|&slot| slots.get(slot).is_some_and(Option::is_some))
+                .unwrap_or(usize::MAX)
         }
 
         /// Note which trusted window is in front, if one is. Called in every
@@ -3006,6 +3036,19 @@ mod target {
                 }
             }
             self.sync_pointer()
+        }
+
+        /// The focus moved to a window without input; no window moved. Draw
+        /// it in front and take the focus mark from the one that had it.
+        fn repaint_focus(
+            &mut self,
+            (focus, order): (Option<usize>, [usize; 8]),
+        ) -> Result<(), Error> {
+            let Some(managed) = self.managed.as_ref() else {
+                return Ok(());
+            };
+            let origins = core::array::from_fn(|slot| managed.layout.origin(slot));
+            self.repaint_pointer_damage(origins, focus, order)
         }
 
         // F7 in a dedicated timing image only. Keep serial output outside
@@ -3601,12 +3644,10 @@ mod target {
                 let origin = managed.layout.origin(slot);
                 let Point(width, height) = managed.layout.extent(slot);
                 let bar = managed.layout.title_height(slot);
+                let before = (managed.layout.focus(), managed.layout.order());
                 if view == WindowView::Closed {
                     managed.layout.remove(slot);
-                    if managed.launched == Some(slot) {
-                        managed.focus_next_launch = false;
-                        managed.launched = None;
-                    }
+                    managed.launch_focus.closed(slot);
                     managed.desktop.dock_apps[slot] = None;
                     managed.titles[slot] = None;
                     managed.pending_titles[slot] = None;
@@ -3624,6 +3665,8 @@ mod target {
                     self.repaint_managed(Rect(x, y, width, bar + height))?;
                 }
                 if view == WindowView::Closed {
+                    // A dialog's window gets the focus back.
+                    self.repaint_focus(before)?;
                     self.sync_dock()?;
                 }
                 return Ok(());
@@ -3674,12 +3717,17 @@ mod target {
                 let new = !managed.layout.has_window(slot);
                 managed.open_window(slot);
                 // A new trusted dialog takes the focus (ADR-0037).
-                if new && managed.trusted & (1 << slot) != 0 {
+                let before = (managed.layout.focus(), managed.layout.order());
+                let focus = new && managed.trusted & (1 << slot) != 0;
+                if focus {
                     managed.layout.focus_window(slot);
                 }
                 if new && let Some(Point(x, y)) = managed.layout.origin(slot) {
                     let bar = managed.layout.title_height(slot);
                     self.repaint_managed(Rect(x, y + bar, width, height))?;
+                }
+                if focus {
+                    self.repaint_focus(before)?;
                 }
                 return self.repaint_title(slot);
             }
@@ -3806,10 +3854,13 @@ mod target {
                 let managed = self.managed.as_mut().ok_or(Error::InvalidArgument)?;
                 let new = !managed.layout.has_window(slot);
                 managed.open_window(slot);
-                // The first frame of a keyboard launch takes the focus, and
-                // so does a new trusted dialog (ADR-0037).
-                let focus = (managed.launched == Some(slot)
-                    && core::mem::take(&mut managed.focus_next_launch))
+                // The first frame of the app the user started takes the
+                // focus, and so does a new trusted dialog (ADR-0037).
+                let focused = (managed.layout.focus(), managed.layout.order());
+                let trusted_front = focused
+                    .0
+                    .is_some_and(|front| managed.trusted & (1 << front) != 0);
+                let focus = managed.launch_focus.first_frame(slot, trusted_front)
                     || (new && managed.trusted & (1 << slot) != 0);
                 if focus {
                     managed.layout.focus_window(slot);
@@ -3861,6 +3912,9 @@ mod target {
                         self.compose_exactly(Rect(x + left, y + bar + top, width, height))?;
                         self.sync_pointer()?;
                     }
+                }
+                if focus {
+                    self.repaint_focus(focused)?;
                 }
                 let now = clock_get()?;
                 if let Some(managed) = self.managed.as_deref_mut()

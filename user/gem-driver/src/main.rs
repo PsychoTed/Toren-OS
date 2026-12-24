@@ -44,8 +44,7 @@ mod target {
 
     const REGISTERS_VA: u64 = 0x3200_0000;
     const DMA_VA: u64 = 0x3400_0000;
-    /// Our object of the link, and the service's. Nothing else lies in the 64 MiB behind the
-    /// latter: an object can be 48 MiB (docs/ABI.md).
+    /// Our object of the link, and the service's.
     const LINK_VA: [u64; 2] = [0x3500_0000, 0x3800_0000];
     const IRQ_BIT: u64 = 1;
     const _: () = assert!(IRQ_BIT & nl::SIGNAL == 0);

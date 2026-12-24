@@ -125,6 +125,7 @@ group_trace() {
     make iso USER_FEATURES=gui-control-server/test-trace
     check $ISO --test-trace
     check $ISO --test-launcher-sak
+    check $ISO --test-launcher-focus
     make iso USER_FEATURES=gui-control-server/test-clock-layout
     new_disk build/settings-test.raw
     check $ISO --test-settings clock-save --settings-disk build/settings-test.raw

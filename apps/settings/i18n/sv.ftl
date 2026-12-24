@@ -59,3 +59,14 @@ logs-busy = Loggarna håller redan på att sparas.
 logs-usb-off = USB är avstängt i den här starten av Toren. Inget sparades.
 logs-not-saved = Loggarna kunde inte sparas. Försök igen.
 logs-no-answer = Loggtjänsten svarar inte. Försök igen.
+
+time = Datum och tid
+city-search = Skriv för att söka stad eller land: { $text }|
+cities = Städer
+no-city = Ingen stad passar. Pröva en annan stad i samma tidszon.
+use-city = Använd staden
+time-zone-saved = Toren visar nu tiden i { $name }.
+time-not-saved = Valet kunde inte sparas. Försök igen.
+more-options = Fler alternativ
+hardware-clock = Datorns egen klocka visar lokal tid
+hardware-clock-hint = Välj detta om du även kör Windows på datorn. Det spelar bara roll tills Toren har hämtat tiden från nätet.

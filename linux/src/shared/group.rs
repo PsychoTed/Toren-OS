@@ -130,7 +130,7 @@ impl Process {
             | Source::PairWritable(pair, side)
             | Source::PairChanged(pair, side, _) => self.has(Hold::Pair(pair, side)),
             Source::ListenerChanged(..) | Source::Child(_) => Ok(()),
-            Source::ConsoleInput | Source::Time(_) => Err(BadRequest),
+            Source::ConsoleInput | Source::NetChanged(..) | Source::Time(_) => Err(BadRequest),
         }
     }
 }

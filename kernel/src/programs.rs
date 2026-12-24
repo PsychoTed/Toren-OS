@@ -137,8 +137,7 @@ impl<'a> BootModuleGrant<'a> {
         let mut matches = crate::limine::modules().iter()
             .filter(|module| module.name == module_name);
         let bytes = matches.next()?.bytes();
-        let capacity = crate::mm::memobj::MAX_OBJECT_PAGES as usize * PAGE_SIZE as usize;
-        if matches.next().is_some() || bytes.is_empty() || bytes.len() > max_bytes.min(capacity) {
+        if matches.next().is_some() || bytes.is_empty() || bytes.len() > max_bytes {
             return None;
         }
         Some(Self { name, bytes })
@@ -155,7 +154,7 @@ impl<'a> BootModuleGrant<'a> {
         let pages = self.bytes.len().div_ceil(PAGE_SIZE as usize) as u64;
         // Leave space for the startup page and up to three intermediate
         // page tables. The startup block is installed after its handles.
-        let limit = process::MAX_PAGES_PER_PROCESS - 4;
+        let limit = process.page_limit() - 4;
         let object = process.space().create_object(pages, limit)
             .map_err(|_| SpawnError::NoMemory)?;
         for (index, source) in self.bytes.chunks(PAGE_SIZE as usize).enumerate() {
@@ -210,7 +209,7 @@ fn start_image(
     // The startup page comes on top of the image: keep the total within
     // the per-process limit.
     let pages = process::check_image(&image.segments, image.entry).map_err(StartError::Spawn)?;
-    if pages >= process::MAX_PAGES_PER_PROCESS {
+    if pages >= process::MAX_IMAGE_PAGES {
         return Err(StartError::Spawn(SpawnError::TooLarge));
     }
     // Check the block's size before creating anything (handles are 0 here).
@@ -251,12 +250,7 @@ fn start_image(
             // maximized window's own copy and the staging copy of its next
             // frame (GUI-123: 3 x 33 MB at 4K). Set before the program runs.
             let frames = crate::display::frame_pages().saturating_mul(3);
-            p.raise_page_limit(process::MAX_PAGES_PER_PROCESS.saturating_add(frames));
-        }
-        // A guest's memory on top of the usual limit, also set before the program runs.
-        #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
-        if grants.iter().any(|g| matches!(g.object, Object::VmCreator)) {
-            p.raise_page_limit(process::MAX_PAGES_PER_PROCESS + crate::virtual_guest::host::GUEST_PAGES);
+            p.raise_page_limit(process::TRUSTED_PAGES.saturating_add(frames));
         }
         // A program given a terminal window's console writes there.
         for grant in grants {

@@ -98,6 +98,27 @@ pub enum Account {
     Apps,
 }
 
+/// Pages that ordinary programs cannot have (ADR-0039, section 1).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Reserve {
+    /// Always free for the kernel, whatever it has already. So what it uses for programs is taken from
+    /// what programs can have.
+    pub kernel: u64,
+    /// For [`Account::Trusted`], which can have this many whatever the others do.
+    pub trusted: u64,
+}
+
+impl Reserve {
+    pub fn pages(self) -> u64 {
+        self.kernel + self.trusted
+    }
+}
+
+/// Keep `reserve` from ordinary programs from now on. What they have already they keep.
+pub fn set_reserve(reserve: Reserve) {
+    BUDDY.lock().reserve = reserve;
+}
+
 impl Account {
     const COUNT: usize = 3;
 
@@ -137,6 +158,7 @@ struct Buddy {
     charged: [u64; Account::COUNT],
     /// The most that [`Account::Trusted`] has had.
     trusted_peak: u64,
+    reserve: Reserve,
     boot_denied: u64,
 }
 
@@ -159,6 +181,7 @@ impl Buddy {
             promised: 0,
             charged: [0; Account::COUNT],
             trusted_peak: 0,
+            reserve: Reserve { kernel: 0, trusted: 0 },
             boot_denied: 0,
         }
     }
@@ -214,13 +237,23 @@ impl Buddy {
         }
     }
 
-    /// Whether 2^order pages can go without breaking a promise.
-    fn can_spare(&self, order: usize) -> bool {
-        self.free - self.promised >= 1 << order
+    /// Whether `account` can have `pages` more pages: without breaking a promise, and for ordinary programs
+    /// without touching what the reserve still has to give the others.
+    fn can_spare(&self, pages: u64, account: Account) -> bool {
+        self.available(account) >= pages
+    }
+
+    /// How many more pages `account` can have.
+    fn available(&self, account: Account) -> u64 {
+        let kept = match account {
+            Account::Kernel | Account::Trusted => 0,
+            Account::Apps => self.reserve.kernel + self.reserve.trusted.saturating_sub(self.charged[Account::Trusted as usize]),
+        };
+        (self.free - self.promised).saturating_sub(kept)
     }
 
     fn promise(&mut self, pages: u64, account: Account) -> bool {
-        let ok = self.free - self.promised >= pages;
+        let ok = self.can_spare(pages, account);
         if ok {
             self.promised += pages;
             self.charge(account, pages);
@@ -236,7 +269,8 @@ impl Buddy {
     /// One of the pages promised to `account`. There is always one: any free block will do.
     fn alloc_promised(&mut self, account: Account) -> Option<u64> {
         self.give_back(1, account);
-        self.alloc(0, account)
+        // Not `alloc`: the reserve was asked when the page was promised.
+        self.take(0, account)
     }
 
     /// One more owner for the allocated page `pfn`, and the promise of a page, for when one of them
@@ -280,15 +314,19 @@ impl Buddy {
     }
 
     fn alloc(&mut self, order: usize, account: Account) -> Option<u64> {
-        if !self.can_spare(order) {
+        if !self.can_spare(1 << order, account) {
             return None;
         }
+        self.take(order, account)
+    }
+
+    fn take(&mut self, order: usize, account: Account) -> Option<u64> {
         let (pfn, k) = self.find_general_block(order)?;
         Some(self.take_block(pfn, k, order, account))
     }
 
     fn alloc_dma32(&mut self, order: usize, account: Account) -> Option<u64> {
-        if !self.can_spare(order) {
+        if !self.can_spare(1 << order, account) {
             return None;
         }
         let k = (order..=MAX_ORDER).find(|&k| self.heads[LOW][k] != NONE)?;
@@ -683,10 +721,11 @@ pub fn alloc_block_for(account: Account, order: usize) -> Option<PhysicalBlock> 
     }
     let pfn = BUDDY.lock().alloc(order, account);
     let Some(pfn) = pfn else {
-        let free = {
-            let b = BUDDY.lock();
-            b.free - b.promised
-        };
+        if account == Account::Apps {
+            // The program is told, and it says nothing about the system.
+            return None;
+        }
+        let free = available(account);
         use crate::event::{Event, EventId, Key, Severity};
         Event::new(EventId::MemoryAllocationFailed, Severity::Error)
             .with(Key::Requested, PAGE_SIZE << order)
@@ -745,6 +784,18 @@ impl Promise {
             self.pages += pages;
         }
         ok
+    }
+
+    /// `pages` of these, on their own.
+    pub fn split(&mut self, pages: u64) -> Promise {
+        self.pages -= pages;
+        Promise { pages, account: self.account }
+    }
+
+    /// Add those of `other`, which is for the same account.
+    pub fn join(&mut self, mut other: Promise) {
+        assert!(self.account == other.account, "frame: a promise to another account");
+        self.pages += core::mem::take(&mut other.pages);
     }
 
     /// One of the pages, zeroed. `None` only if none is left of this promise.
@@ -855,6 +906,11 @@ pub fn boot_excluded_pages() -> u64 {
 pub fn stats() -> (u64, u64) {
     let b = BUDDY.lock();
     (b.total, b.free)
+}
+
+/// How many more pages `account` can have.
+pub fn available(account: Account) -> u64 {
+    BUDDY.lock().available(account)
 }
 
 /// How many of the free pages belong to a [`Promise`].

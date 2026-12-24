@@ -614,25 +614,26 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
         terminal_entry = (apps + MENU_GROUPS_WIDTH + 8, 36 + rows.index("terminal") * 24 + 12)
         move(terminal_entry[0] - (apps + 8), terminal_entry[1] - 16)
         click()
-        pixels_are([(17, top, inactive_title)])
-        # A dock click focuses the unfocused terminal, a second one minimizes it.
+        # The app the user started has the focus, also from the pointer.
+        pixels_are([(17, top, focused_title), (dock, -31, focused_title)])
+        # A dock click minimizes the focused terminal, a second one brings it back.
         move(dock_point[0] - terminal_entry[0], dock_point[1] - terminal_entry[1])
         click()
-        pixels_are([(17, top, focused_title), (dock, -31, focused_title)])
-        click()
         pixels_are([(17, top, background), (dock, -31, panel)])
-        # Calculator starts next to the minimized terminal in the next free
-        # slot, 24 px down and right of slot 0 (ADR-0033 section 8: several
-        # apps at once). Like the terminal above, a pointer launch does not
-        # take the focus. Neither the kernel nor the compositor names it:
-        # its row and launch request come from apps/calculator/app.conf.
+        click()
+        pixels_are([(17, top, focused_title), (dock, -31, focused_title)])
+        # Calculator starts over the terminal in the next free slot, 24 px
+        # down and right of slot 0 (ADR-0033 section 8: several apps at
+        # once), and takes the focus from it. Neither the kernel nor the
+        # compositor names it: its row and launch request come from
+        # apps/calculator/app.conf.
         calculator_entry = (apps + MENU_GROUPS_WIDTH + 8, 36 + rows.index("calculator") * 24 + 12)
         move(apps + 8 - dock_point[0], 16 - dock_point[1])
         click()
         pixels_are([(apps + 23, 37, focused_title)])
         move(calculator_entry[0] - (apps + 8), calculator_entry[1] - 16)
         click()
-        pixels_are([(41, top + 24, inactive_title), (17, top, background)])
+        pixels_are([(41, top + 24, focused_title), (17, top, inactive_title), (dock, -31, panel)])
         print("Managed desktop: started the calculator, known only from its manifest, from the Apps menu beside the terminal")
     qmp(monitor, "send-key", {"keys": [
         {"type": "qcode", "data": key} for key in ("meta_l", "esc")
@@ -640,6 +641,47 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
     pixels_are([(0, 0, bytes.fromhex("56c8e8"))])
     check_secure_attention(monitor, power=launch)
     print("Managed desktop: dragged, minimized, restored and closed the terminal, then activated SAK")
+
+
+def check_launch_focus(monitor, delayed):
+    """The app the user started takes the focus with its first frame, but
+    not once the user has typed on in the window that had it. Needs the
+    `test-trace` compositor, whose launches take 1.5 s; `delayed(n)` waits
+    until launch number n has begun."""
+    focused, inactive = bytes.fromhex("304258"), bytes.fromhex("1c2430")
+    screen_width, pixels = read_framebuffer(monitor)
+    width, _ = launch_extent(screen_width, len(pixels) // (screen_width * 3))
+    top = WINDOW_TOP + 1
+    # Spots of the title bars that no other window covers; the second
+    # window opens behind the first.
+    first, third = (17, top), (65, top + 48)
+    behind = (16 + width + 23, top + 24)
+
+    def titles(expected, what):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            pitch, pixels = read_framebuffer(monitor)
+            found = [pixels[(y * pitch + x) * 3:(y * pitch + x) * 3 + 3] for (x, y), _ in expected]
+            if found == [rgb for _, rgb in expected]:
+                return
+            time.sleep(0.05)
+        raise ValueError(f"{what}: found {[rgb.hex() for rgb in found]}")
+
+    def launch(number):
+        # The menu opens on the terminal.
+        inject_key(monitor, "meta_l")
+        time.sleep(0.3)
+        inject_key(monitor, "ret")
+        delayed(number)
+
+    launch(1)
+    titles([(first, focused)], "the first terminal has no focus")
+    launch(2)
+    inject_key(monitor, "a")
+    titles([(first, focused), (behind, inactive)], "a started app took the focus from the typing user")
+    launch(3)
+    titles([(first, inactive), (behind, inactive), (third, focused)], "the third terminal did not take the focus")
+    print("Launch focus: a started app takes the focus, but not from a user who types on")
 
 
 def check_terminal_resize(monitor, pixels_are, move, button, width, height):
@@ -1982,6 +2024,21 @@ def check_guest(args, idle, monitor, input_failure):
                         check_secure_attention(monitor, power=True)
                         return True
                     continue
+                if args.test_launcher_focus:
+                    if not sent and b"toren:/>" in transcript:
+                        send(b"session --desktop gui-control-server")
+                        sent = True
+                    if b"gui-launcher: ready" in transcript:
+                        def delayed(number):
+                            limit = time.monotonic() + 15
+                            while transcript.count(b"gui-launcher: worker delayed") < number:
+                                if time.monotonic() > limit:
+                                    raise ValueError(f"launch {number} did not begin")
+                                if selector.select(timeout=0.1):
+                                    transcript.extend(os.read(qemu.stdout.fileno(), 4096))
+                        check_launch_focus(monitor, delayed)
+                        return True
+                    continue
                 if args.test_launcher_sak:
                     if not sent and b"toren:/>" in transcript:
                         send(b"session --desktop gui-control-server")
@@ -2297,6 +2354,7 @@ if __name__ == "__main__":
     mode.add_argument("--test-power-action", choices=("apps-restart", "sak-off"))
     mode.add_argument("--test-terminal-resize", action="store_true")
     mode.add_argument("--test-launcher-sak", action="store_true")
+    mode.add_argument("--test-launcher-focus", action="store_true")
     mode.add_argument("--test-launcher-start-failure", action="store_true")
     mode.add_argument("--test-desktop-panel", action="store_true")
     mode.add_argument("--test-wallpaper", action="store_true")
@@ -2322,7 +2380,7 @@ if __name__ == "__main__":
         parser.error("--test-settings and --settings-disk must be used together")
     if args.test_settings:
         sys.exit(0 if check(args) else "settings service test failed")
-    if args.test_glass or args.test_power_action or args.test_scale or args.test_window_management or args.test_desktop_panel or args.test_wallpaper or args.test_wallpaper_timeout or args.test_launcher or args.test_launcher_sak or args.test_launcher_start_failure or args.test_terminal_resize:
+    if args.test_glass or args.test_power_action or args.test_scale or args.test_window_management or args.test_desktop_panel or args.test_wallpaper or args.test_wallpaper_timeout or args.test_launcher or args.test_launcher_sak or args.test_launcher_focus or args.test_launcher_start_failure or args.test_terminal_resize:
         sys.exit(0 if check(args) else "managed desktop test failed")
     if args.test_boot_usb:
         args.test_trace = True

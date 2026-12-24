@@ -189,6 +189,12 @@ pub fn describe(endpoint: Handle, from: u32, out: &mut [u8]) -> Result<usize, u3
     )
 }
 
+/// Tell the partition server that the pool on the disk is mounted (one of the two signs that a new
+/// version of the system works, ADR-0058). Nothing depends on the answer.
+pub fn mounted(endpoint: Handle) {
+    let _ = call(&Endpoint(endpoint), blockproto::MOUNTED, &[], None, &mut []);
+}
+
 fn io_error(code: u32, block: u64, count: u64) -> IoError {
     match code {
         blockproto::ERR_RANGE => IoError::OutOfRange { block, count },

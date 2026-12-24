@@ -266,13 +266,13 @@ core::arch::global_asm!(
     "inc r15d",
     "mov eax, 4", "mov edi, 0x11000010", "mov esi, 4096", "mov edx, 1", "syscall", "cmp rax, 5", "jne 7f",
     "inc r15d",
-    "mov eax, 4", "mov edi, 0x11000000", "mov esi, 0x1001000", "mov edx, 1", "syscall", "cmp rax, 5", "jne 7f",
+    "mov eax, 4", "mov edi, 0x11000000", "mov rsi, 0x10000000000", "mov edx, 1", "syscall", "cmp rax, 4", "jne 7f",
     "inc r15d",
     // DOS-070: unrepresentable ranges and oversized counts return an
     // error without affecting the valid pages mapped above.
     "mov eax, 4", "mov rdi, -4096", "mov esi, 4096", "mov edx, 1", "syscall", "cmp rax, 5", "jne 7f",
     "mov eax, 5", "mov edi, 0x10000000", "mov rsi, -4096", "syscall", "cmp rax, 5", "jne 7f",
-    "mov eax, 21", "mov rdi, -1", "syscall", "cmp rax, 5", "jne 7f",
+    "mov eax, 21", "mov rdi, -1", "syscall", "cmp rax, 4", "jne 7f",
     "mov eax, 24", "xor edi, edi", "mov esi, 0x10000000", "mov rdx, -1", "syscall", "cmp rax, 5", "jne 7f",
     // DOS-229: the same for the other calls that take a count or a length:
     // display_info, input_push, console_read, random_fill and sys_info.
@@ -1353,7 +1353,7 @@ pub fn test_user_image() -> bool {
     let wx = MapFlags { exec: true, ..MapFlags::RW };
     let big = alloc::vec![0u8; P as usize + 1];
     let many: alloc::vec::Vec<Segment> = (0..process::MAX_SEGMENTS as u64 + 1).map(|i| rx(CODE + i * P, 1)).collect();
-    let max = process::MAX_PAGES_PER_PROCESS;
+    let max = process::MAX_IMAGE_PAGES;
     let stack_pages = process::USER_STACK_PAGES;
     let below_stack = STACK_REGION.start - P;
     let check = |name: &str, segs: &[Segment], entry: u64, want: Result<(), E>| {

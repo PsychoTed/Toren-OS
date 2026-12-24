@@ -47,6 +47,7 @@ use crate::programs::{BootModuleGrant, Grant, StartError, Target, find_any, star
 use crate::terminal::{self, Terminal};
 use crate::{OS_COMMIT, OS_VERSION, arch, println};
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// The boot module.
 pub const MODULE: &str = "shell";
@@ -196,7 +197,11 @@ fn start_module(name: &str, terminal: &crate::mm::tryarc::TryArc<Terminal>, wind
         fsread.as_ref().map_or(0, |i| i.len()),
         rhai.as_ref().map_or(0, |i| i.len()),
         if script { " script=json" } else { "" },
-        if crate::fs::install_boot() { " install" } else { "" },
+        match (crate::fs::install_boot(), crate::fs::update_boot()) {
+            (true, true) => " update",
+            (true, false) => " install",
+            _ => "",
+        },
     );
     let mut files = alloc::vec::Vec::new();
     files.try_reserve_exact(3).map_err(|_| Error::NoMemory)?;
@@ -240,7 +245,7 @@ fn unlock_with(script: Option<&[&str]>) -> Option<ExitStatus> {
                     type_line(&t, line);
                 }
             }
-            let status = pump(&p, &t);
+            let status = pump(&p, &t, &mut || {});
             if !matches!(status, ExitStatus::Exited(0 | 2)) {
                 println!("Unlock: ended ({status:?}); the disk stays locked");
             }
@@ -291,7 +296,8 @@ fn supervise(module: &str, next_key: &mut dyn FnMut() -> crate::arch::Key) -> Ch
                     true
                 }
                 Ok(shell) => {
-                    let status = pump(&shell, &t);
+                    let mut steady = Steady::new();
+                    let status = pump(&shell, &t, &mut || steady.look());
                     t.unbind();
                     if status != ExitStatus::Exited(0) {
                         println!("Shell: the shell ended ({status:?}), starting it again");
@@ -342,9 +348,49 @@ fn wait_key() -> crate::arch::Key {
     }
 }
 
-/// Move console keys to the shell until it has ended.
-fn pump(shell: &crate::process::Process, t: &Terminal) -> ExitStatus {
+/// How long the shell, and in a desktop boot the desktop, must have run without
+/// ending before the system counts as working (ADR-0058 section 2).
+const STEADY_MS: u64 = 60_000;
+
+/// The system was started with the desktop (`gui-desktop`).
+static DESKTOP_BOOT: AtomicBool = AtomicBool::new(false);
+
+pub fn set_desktop_boot() {
+    DESKTOP_BOOT.store(true, Ordering::Relaxed);
+}
+
+/// Watches that the running shell and the program that holds the display stay
+/// the same for [`STEADY_MS`], then tells the file service once.
+struct Steady {
+    since: u64,
+    display: u64,
+    done: bool,
+}
+
+impl Steady {
+    fn new() -> Steady {
+        Steady { since: crate::time::uptime_ms(), display: crate::display::holder(), done: false }
+    }
+
+    fn look(&mut self) {
+        if self.done {
+            return;
+        }
+        let (now, display) = (crate::time::uptime_ms(), crate::display::holder());
+        let missing = DESKTOP_BOOT.load(Ordering::Relaxed) && display == 0;
+        if display != self.display || missing {
+            (self.since, self.display) = (now, display);
+        } else if now.saturating_sub(self.since) >= STEADY_MS {
+            self.done = true;
+            crate::fs::system_works();
+        }
+    }
+}
+
+/// Move console keys to the shell until it has ended. `look` is called at every turn.
+fn pump(shell: &crate::process::Process, t: &Terminal, look: &mut dyn FnMut()) -> ExitStatus {
     loop {
+        look();
         while let Some(key) = crate::input::poll_console() {
             if let Some(k) = terminal::encode(key) {
                 t.push(k);

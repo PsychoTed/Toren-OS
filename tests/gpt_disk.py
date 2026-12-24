@@ -20,6 +20,26 @@ Toren's own parser and writer (user/gpt.rs), so the two cross-check each other.
       2 GiB laid out like a Windows install that fills the disk: EFI system 100 MiB,
       Microsoft reserved 16 MiB, basic data with an NTFS boot sector and pseudo-random data
       at both ends, recovery 500 MiB at the end. For the installer's cases.
+  gpt_disk.py to-old IMG
+      Make an installed disk one from before the two system slots (ADR-0058, step 2): 1 EFI system
+      partition of 256 MiB with the whole system of slot A, but another kernel, a file no version
+      has, and in toren/boot.conf also `time = "off"`; 2 the Toren partition, byte for byte. The
+      image gets 320 MiB smaller.
+  gpt_disk.py cut IMG
+      As a conversion of such a disk leaves it when the power goes while the table is written: the
+      marker with Swedish settings in the first block (user/installer/src/settings.rs), nothing
+      readable in the FAT after it, and the backup copy of the table damaged.
+  gpt_disk.py choose IMG
+      Let the selector's menu start its second entry by itself, as a person would choose it.
+  gpt_disk.py tfs IMG
+      Print one checksum of the Toren partition's bytes, its whole entry in both copies of the
+      table, and the disk's GUID.
+  gpt_disk.py tfs-newer IMG
+      Give both labels of the installed disk's TFS a format version this code does not know.
+  gpt_disk.py keep IMG N[,M]
+      Write IMG.kept, the SHA-256 of every byte outside partition N, or outside N and M.
+  gpt_disk.py kept IMG N[,M]
+      Exit 0 if those bytes are unchanged.
   gpt_disk.py sealed IMG POOL
       A disk with one Toren TFS partition at 1 MiB exactly as large as the file POOL (an
       encrypted pool made by tfs-server's `write_unlock_test_pool`), POOL copied into it.
@@ -38,17 +58,23 @@ Toren's own parser and writer (user/gpt.rs), so the two cross-check each other.
       from 17 MiB with logical 5 ext2 and logical 6 exFAT (at an odd sector again), each in its
       own EBR. No Toren partition: the disk must stay unchanged. `damaged`: the last EBR links
       back to itself, so the listing is right but must say that it may not be complete.
-  gpt_disk.py installed IMG
-      Exit 0 if sgdisk finds exactly the installer's table valid: 1 EFI system partition of
-      256 MiB at 1 MiB, 2 Toren TFS over the rest, both 1 MiB aligned.
+  gpt_disk.py installed IMG [converted]
+      Exit 0 if sgdisk finds exactly the installer's table valid: from 1 MiB, one after the other,
+      1 EFI system partition of 64 MiB, 3 and 4 the system slots of 256 MiB, and 2 Toren TFS over
+      the rest, 1 MiB aligned. `converted`: 36, 110 and 110 MiB, as `update` makes of the old
+      layout.
 """
 import hashlib
+import os
 import random
 import subprocess
 import sys
+import tempfile
 
 SECTOR = 512
 TOREN = "74FEEB0D-DC47-4976-8AAB-AE87B2058072"
+SLOT = "02E84EFE-EA52-4D22-AFEC-5B3236523897"
+MIB = 1 << 20
 
 
 def sgdisk(*args):
@@ -197,21 +223,27 @@ def windows(img):
         for n in (1, 4):
             first, _, _ = partition(img, n)
             f.seek(first * SECTOR)
-            f.write(rng.randbytes(1 << 20))
+            # Where the installer puts its system: every block it leaves out shows (DOS-268).
+            f.write(rng.randbytes(100 << 20 if n == 1 else 1 << 20))
 
 
-def installed(img):
+def installed(img, converted):
     check = subprocess.run(["sgdisk", "-v", img], capture_output=True, text=True).stdout
     listing = sgdisk("-p", img)
-    esp_first, esp_last, esp = partition(img, 1)
-    first, last, toren = partition(img, 2)
     count = sum(1 for line in listing.splitlines() if line.strip()[:1].isdigit())
-    ok = "No problems found" in check and count == 2
-    ok &= esp.upper() == "C12A7328-F81F-11D2-BA4B-00A0C93EC93B" and toren.upper() == TOREN
-    ok &= esp_first == 2048 and (esp_last + 1 - esp_first) * SECTOR == 256 << 20
-    ok &= first == esp_last + 1 and (last + 1) * SECTOR % (1 << 20) == 0
+    ok = "No problems found" in check and count == 4
+    esp, slot = (36, 110) if converted else (64, 256)
+    at = MIB // SECTOR
+    for n, kind, size in ((1, "C12A7328-F81F-11D2-BA4B-00A0C93EC93B", esp), (3, SLOT, slot), (4, SLOT, slot)):
+        first, last, guid = partition(img, n)
+        ok &= guid.upper() == kind and first == at and (last + 1 - first) * SECTOR == size * MIB
+        at = last + 1
+    first, last, toren = partition(img, 2)
+    ok &= toren.upper() == TOREN and first == at and (last + 1) * SECTOR % MIB == 0
+    # Nothing but the backup table is left after it.
+    ok &= os.path.getsize(img) - (last + 1) * SECTOR <= MIB + 33 * SECTOR
     if not ok:
-        print(check, listing, esp_first, esp_last, first, last)
+        print(check, listing)
     return ok
 
 
@@ -252,6 +284,125 @@ def stick(img, logs):
         f.write(outside_sha(img, 2))
 
 
+def copy_bytes(src, at, dst, to, size):
+    """`size` bytes from `at` in the open file `src` to `to` in `dst`; zero pieces stay holes."""
+    src.seek(at)
+    while size:
+        data = src.read(min(size, MIB))
+        if any(data):
+            dst.seek(to)
+            dst.write(data)
+        to += len(data)
+        size -= len(data)
+
+
+def to_old(img):
+    first, last, _ = partition(img, 2)
+    size = (last + 1 - first) * SECTOR
+    slot = partition(img, 3)[0] * SECTOR
+    old, esp_bytes = f"{img}.old", 256 * MIB
+    moved = first * SECTOR - (MIB + esp_bytes)
+    with open(old, "wb") as f:
+        f.truncate(os.path.getsize(img) - moved)
+    start = (MIB + esp_bytes) // SECTOR
+    sgdisk(
+        "-o",
+        "-n", f"1:2048:{start - 1}", "-t", "1:EF00", "-c", "1:EFI system partition",
+        "-n", f"2:{start}:{start + size // SECTOR - 1}", "-t", f"2:{TOREN}", "-c", "2:Toren TFS",
+        old,
+    )
+    env = {**os.environ, "MTOOLS_SKIP_CHECK": "1"}
+
+    def run(*args, **more):
+        return subprocess.run(args, check=True, env=env, **more)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        def put(data, path):
+            with open(f"{tmp}/file", "wb") as f:
+                f.write(data)
+            run("mcopy", "-o", "-i", esp, f"{tmp}/file", path)
+
+        # Laid out as `make esp-image` did it before the slots.
+        esp = f"{tmp}/esp.img"
+        run("mformat", "-C", "-i", esp, "-T", str(esp_bytes // SECTOR), "-h", "64", "-s", "32", "-F",
+            "-v", "TOREN-ESP", "::")
+        os.mkdir(f"{tmp}/files")
+        run("mcopy", "-s", "-i", f"{img}@@{slot}", "::/EFI", "::/boot", f"{tmp}/files")
+        run("mcopy", "-s", "-i", esp, f"{tmp}/files/EFI", f"{tmp}/files/boot", "::/")
+        run("mmd", "-i", esp, "::/toren")
+        conf = run("mtype", "-i", f"{img}@@{MIB}", "::/toren/boot.conf", capture_output=True).stdout
+        put(conf.rstrip(b"\n") + b'\ntime = "off"\n', "::/toren/boot.conf")
+        put(b"an older kernel", "::/boot/kernel")
+        put(b"only in the older version", "::/boot/old.txt")
+        with open(old, "r+b") as f:
+            with open(esp, "rb") as src:
+                copy_bytes(src, 0, f, MIB, esp_bytes)
+            with open(img, "rb") as src:
+                copy_bytes(src, first * SECTOR, f, start * SECTOR, size)
+    os.replace(old, img)
+
+
+def cut(img):
+    first, _, _ = partition(img, 1)
+    marker = b'TOREN-UPDATE-1\nlang = "sv"\nkeymap = "se"\nend\n'
+    with open(img, "r+b") as f:
+        f.seek(first * SECTOR)
+        f.write(marker.ljust(4096, b"\0"))
+        f.write(random.Random(2026_12_23).randbytes(1 << 20))
+        # The backup header is the last sector; the table is written there first.
+        f.seek(-SECTOR, os.SEEK_END)
+        f.write(bytes(SECTOR))
+
+
+def choose(img):
+    first, _, _ = partition(img, 1)
+    with open(img, "r+b") as f:
+        f.seek(first * SECTOR + 16 * SECTOR)
+        locator = f.read(SECTOR)
+        if locator[:16] != b"TOREN-SELECTOR-1":
+            raise SystemExit("no locator in the selector")
+        at = (first + int.from_bytes(locator[16:20], "little")) * SECTOR
+        f.seek(at)
+        menu = f.read(SECTOR).rstrip(b"\n") + b"\n"
+        menu = menu.replace(b"\ntimeout:", b"\ndefault_entry: 2\ntimeout:", 1)
+        f.seek(at)
+        f.write(menu.ljust(SECTOR, b"\n"))
+
+
+def tfs_sum(img):
+    first, last, _ = partition(img, 2)
+    h = hashlib.sha256()
+    with open(img, "rb") as f:
+        size = os.path.getsize(img)
+        for header in (SECTOR, size - SECTOR):
+            f.seek(header + 56)
+            h.update(f.read(16))
+            f.seek(header + 72)
+            f.seek(int.from_bytes(f.read(8), "little") * SECTOR + 128)
+            h.update(f.read(128))
+        f.seek(first * SECTOR)
+        left = (last + 1 - first) * SECTOR
+        while left:
+            data = f.read(min(left, MIB))
+            h.update(data)
+            left -= len(data)
+    return h.hexdigest()
+
+
+def tfs_newer(img):
+    first, last, _ = partition(img, 2)
+    with open(img, "r+b") as f:
+        # The label blocks: the first and the last block. Minor version at 10, SHA-384 at the end
+        # (docs/TFS_FORMAT.md).
+        for at in (first * SECTOR, (last + 1) * SECTOR - 4096):
+            f.seek(at)
+            block = bytearray(f.read(4096))
+            block[10] += 1
+            block[-48:] = hashlib.sha384(block[:-48]).digest()
+            f.seek(at)
+            f.write(block)
+
+
 def main():
     cmd, img = sys.argv[1], sys.argv[2]
     if cmd == "build":
@@ -276,6 +427,23 @@ def main():
     if cmd == "stick":
         stick(img, sys.argv[3])
         return 0
+    if cmd in ("to-old", "cut", "choose"):
+        {"to-old": to_old, "cut": cut, "choose": choose}[cmd](img)
+        return 0
+    if cmd == "tfs":
+        print(tfs_sum(img))
+        return 0
+    if cmd == "tfs-newer":
+        tfs_newer(img)
+        return 0
+    if cmd in ("keep", "kept"):
+        now = outside_sha(img, [int(x) for x in sys.argv[3].split(",")])
+        if cmd == "keep":
+            with open(f"{img}.kept", "w") as f:
+                f.write(now)
+            return 0
+        with open(f"{img}.kept") as f:
+            return 0 if f.read().strip() == now else 1
     if cmd == "sealed":
         sealed(img, sys.argv[3])
         return 0
@@ -283,7 +451,7 @@ def main():
         windows(img)
         return 0
     if cmd == "installed":
-        return 0 if installed(img) else 1
+        return 0 if installed(img, "converted" in sys.argv[3:]) else 1
     if cmd == "verify":
         check = subprocess.run(["sgdisk", "-v", img], capture_output=True, text=True).stdout
         first, last, guid = partition(img, 1)

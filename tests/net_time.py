@@ -8,7 +8,8 @@ time server (DHCP option 42) and two name servers. The time server and the first
 is this program; it says that `time.cloudflare.com` is this program too, and its clock is years ahead of the machine's. A
 stranger's answer comes first each time. Then the shell's `time` must show our time, first in UTC and then in the time
 zone that the test chooses, and its `udp` two answers to one datagram, but not the one that a stranger sends from another
-port first. Exit status 0 if all is well; QEMU is stopped at the end in either case.
+port first. At last a Linux program (linux/tests/programs/network.rs) asks for the address of `example.org`, which is
+outside, and talks UDP with it. Exit status 0 if all is well; QEMU is stopped at the end in either case.
 """
 import calendar
 import re
@@ -22,10 +23,12 @@ from pathlib import Path
 OURS, THEIRS = bytes([10, 0, 2, 2]), bytes([10, 0, 2, 15])
 SILENT_TIME, SILENT_NAMES = bytes([10, 0, 2, 9]), bytes([10, 0, 2, 8])
 NAME = b"\x04time\x0acloudflare\x03com\x00\x00\x01\x00\x01"
+OUTSIDE = bytes([192, 0, 2, 7])
+OUTSIDE_NAME = b"\x07example\x03org\x00"
 OUR_MAC = bytes.fromhex("020000000002")
 PROMPT = b"toren:/>"
 UDP_PORT = 4433
-KEYS = {" ": "spc", ".": "dot", "/": "slash", ":": "shift-semicolon", "\n": "ret"}
+KEYS = {" ": "spc", ".": "dot", "/": "slash", ":": "shift-semicolon", "\n": "ret", "-": "minus"}
 START = calendar.timegm((2031, 5, 6, 7, 8, 9))
 TO_1970 = 2_208_988_800
 
@@ -37,10 +40,10 @@ def checksum(data):
     return ~total & 0xFFFF
 
 
-def udp(to_mac, to, ports, payload):
-    """A frame from us. The UDP checksum is left out, which IPv4 allows."""
+def udp(to_mac, to, ports, payload, sender=OURS):
+    """A frame from us, or through us from outside. The UDP checksum is left out, which IPv4 allows."""
     datagram = struct.pack("!4H", *ports, 8 + len(payload), 0) + payload
-    head = struct.pack("!BBHHHBBH", 0x45, 0, 20 + len(datagram), 0, 0, 64, 17, 0) + OURS + to
+    head = struct.pack("!BBHHHBBH", 0x45, 0, 20 + len(datagram), 0, 0, 64, 17, 0) + sender + to
     head = head[:10] + struct.pack("!H", checksum(head)) + head[12:]
     return to_mac + OUR_MAC + b"\x08\x00" + head + datagram
 
@@ -89,11 +92,21 @@ class Network:
             options += b"\x06\x08" + SILENT_NAMES + OURS + b"\xff"
             head = b"\x02" + data[1:4] + data[4:8] + bytes(8) + THEIRS + OURS + bytes(4) + data[28:236]
             yield udp(mac, THEIRS, (67, 68), head + data[236:240] + options)
+        elif to_port == UDP_PORT and frame[30:34] == OUTSIDE:
+            data = data[:struct.unpack("!H", frame[38:40])[0] - 8]
+            yield udp(mac, frame[26:30], (UDP_PORT, port), b"outside got " + data, OUTSIDE)
         elif to_port in (53, 123) and frame[30:34] != OURS:
             self.unanswered.add((to_port, frame[30:34]))
         elif to_port == 53 and data[12:] == NAME:
             answer = b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04" + OURS
             yield udp(mac, frame[26:30], (53, port), data[:2] + b"\x81\x80\x00\x01\x00\x01" + bytes(4) + NAME + answer)
+        elif to_port == 53 and data[12:].startswith(OUTSIDE_NAME):
+            question = data[12:12 + len(OUTSIDE_NAME) + 4]
+            # It has an address for IPv4 only.
+            answer = b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04" + OUTSIDE
+            answer = answer if question[-4:] == b"\x00\x01\x00\x01" else b""
+            head = data[:2] + b"\x81\x80\x00\x01" + struct.pack("!H", len(answer) // 16) + bytes(4)
+            yield udp(mac, frame[26:30], (53, port), head + question + answer)
         elif to_port == UDP_PORT and frame[30:34] == OURS:
             data = data[:struct.unpack("!H", frame[38:40])[0] - 8]
             yield udp(mac, frame[26:30], (UDP_PORT + 1, port), b"a stranger")
@@ -164,6 +177,10 @@ def main():
         start = command(f"udp 10.0.2.2:{UDP_PORT} hello there")
         wait_for(rb"\nyou sent hello there\n\[2Jand more\ntoren:/>", start, 30)
         print("a datagram and its two answers")
+        start = command(f"linux linux-network ask example.org:{UDP_PORT} hello")
+        said = f"example.org:{UDP_PORT} is 192.0.2.7:{UDP_PORT}\n192.0.2.7:{UDP_PORT}: outside got hello\nconnected: outside \n"
+        wait_for(re.escape(f"\n{said}toren:/>".encode()), start, 60)
+        print("the same for a Linux program, with a name")
     finally:
         if connection:
             connection.sendall(b"quit\n")

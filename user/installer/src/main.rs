@@ -10,10 +10,13 @@
 //! `install <code>`: the typed text must be that code (case and spaces ignored); then the
 //! questions on the lent console (`ask.rs`: the 24-word recovery key, four of its words typed
 //! back, the password), still writing nothing; then, in this order, each step flushed: erase the
-//! partition table, write the ESP image built into this program and read it back, format
-//! encrypted TFS in the Toren partition and open it again with each secret, write the new GPT,
+//! partition table, write the system slot and the selector built into this program (ADR-0058, step
+//! 2) and read them back, format encrypted TFS in the Toren partition and open it again with each secret, write the new GPT,
 //! and read the table back. A crash before the last step leaves a disk without a partition table, never a
 //! table pointing at half-written partitions.
+//!
+//! In the "Update Toren OS" boot (`mode=update` before the other arguments, the shell's
+//! `update`) it replaces only the system on an installed disk (`target/update.rs`, ADR-0058).
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
 
@@ -30,6 +33,13 @@ mod image;
 
 #[cfg_attr(not(target_os = "none"), allow(dead_code))] // the host runs only its tests
 mod secrets;
+
+#[cfg_attr(not(target_os = "none"), allow(dead_code))] // the host runs only its tests
+mod settings;
+
+#[allow(dead_code)] // shared with the partition server
+#[path = "../../boot-slots.rs"]
+mod boot_slots;
 
 #[cfg(target_os = "none")]
 mod ask;
@@ -113,12 +123,14 @@ mod target {
     use crate::block::{BlockClient, call};
     use crate::blockproto::{
         self, D_COUNT, D_DRIVER, D_MODEL, D_SECTOR_SIZE, D_SECTORS, D_STATUS, D_TABLE, D_TOTAL,
-        DESCRIBE_HEADER, ERASE, PART_ESP, PART_TOREN, R_FIRST, R_LAST, R_MBR_TYPE, R_NUMBER,
-        R_TYPE, RECORD, TABLE,
+        D_UPDATE, DESCRIBE_HEADER, ERASE, PART_ESP, PART_OLD_ESP, PART_SLOT_A, PART_SLOT_B,
+        PART_TOREN, R_FIRST, R_LAST, R_MBR_TYPE, R_NUMBER, R_TYPE, RECORD, TABLE,
     };
+    use crate::boot_slots::{Menu, Other, SECTOR, Slot};
     use crate::gpt;
     use crate::image::{BLOCK, Image};
     use crate::service::{self, NewKeys, Service};
+    use crate::settings::Settings;
     use alloc::string::String;
     use alloc::vec;
     use core::fmt::Write;
@@ -133,8 +145,9 @@ mod target {
 
     libtoren::entry!(run);
 
-    /// The ESP image (`make esp-image`); empty in a build without it.
-    static IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/esp.sparse"));
+    /// The two images of `make esp-image`; empty in a build without them.
+    static SELECTOR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/selector.sparse"));
+    static SYSTEM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/system.sparse"));
 
     /// The working thread's stack: TFS keeps block buffers on the stack.
     const STACK_BASE: u64 = 0x3000_1000;
@@ -153,6 +166,8 @@ mod target {
     /// bytes each, set like `TYPED`; zero = the default (`en`, `us`).
     static LANG: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     static KEYMAP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    /// `mode=update`, set like `TYPED`.
+    static UPDATE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
     fn pack(code: &str) -> u64 {
         let mut b = [0u8; 8];
@@ -170,6 +185,22 @@ mod target {
         }
     }
 
+    /// The boot settings of the running boot: what it was started with, or the defaults.
+    fn running_settings() -> Settings {
+        let (mut lang, mut keymap) = ([0; 8], [0; 8]);
+        let lang = unpack(
+            LANG.load(core::sync::atomic::Ordering::Acquire),
+            "en",
+            &mut lang,
+        );
+        let keymap = unpack(
+            KEYMAP.load(core::sync::atomic::Ordering::Acquire),
+            "us",
+            &mut keymap,
+        );
+        Settings::new(lang, keymap).unwrap_or_default()
+    }
+
     macro_rules! say {
         ($($arg:tt)*) => {{
             let mut text = String::new();
@@ -177,6 +208,10 @@ mod target {
             let _ = debug_write(&text);
         }};
     }
+
+    // After `say!`, which it uses.
+    mod update;
+    mod write;
 
     fn run(start: Startup<'_>) -> u32 {
         let Some(block) = start.capability("block") else {
@@ -186,8 +221,8 @@ mod target {
             );
             return 2;
         };
-        // `argon2-kib=<budget> lang=<code> keymap=<code> <code> <typed>`, from the kernel's
-        // `install` command; the `key=value` words come first, in any order.
+        // `[mode=update] argon2-kib=<budget> lang=<code> keymap=<code> <code> <typed>`, from the
+        // kernel's `install` command; the `key=value` words come first, in any order.
         let mut args = start.args().trim();
         loop {
             let (word, rest) = args.split_once(' ').unwrap_or((args, ""));
@@ -195,6 +230,9 @@ mod target {
                 break;
             };
             match key {
+                "mode" if value == "update" => {
+                    UPDATE.store(true, core::sync::atomic::Ordering::Release)
+                }
                 "argon2-kib" => ARGON2_KIB.store(
                     value.parse().unwrap_or(0),
                     core::sync::atomic::Ordering::Release,
@@ -255,6 +293,9 @@ mod target {
         let args = core::str::from_utf8(&bytes[..*len]).unwrap_or("");
         let (expected, typed) = args.split_once(' ').unwrap_or((args, ""));
         let code = match Handle::from_raw(arg as u32) {
+            Ok(block) if UPDATE.load(core::sync::atomic::Ordering::Acquire) => {
+                update::update(block, expected, typed.trim())
+            }
             Ok(block) => install(block, expected, typed.trim()),
             Err(_) => 1,
         };
@@ -270,6 +311,8 @@ mod target {
         partitions: u32,
         model: String,
         driver: String,
+        /// Update mode: what the partition server found and will serve (`UPDATE_*`).
+        update: u8,
     }
 
     impl Disk {
@@ -324,7 +367,9 @@ mod target {
             partitions: u32_at(head, D_TOTAL),
             model: text(&head[D_MODEL..D_MODEL + 40]),
             driver: text(&head[D_DRIVER..D_DRIVER + 12]),
+            update: head[D_UPDATE],
         };
+        let (records, _) = head[DESCRIBE_HEADER..].as_chunks::<RECORD>();
         if !list {
             return Ok(disk);
         }
@@ -354,12 +399,7 @@ mod target {
             disk.partitions
         );
         let count = u32_at(head, D_COUNT) as usize;
-        for r in head[DESCRIBE_HEADER..]
-            .as_chunks::<RECORD>()
-            .0
-            .iter()
-            .take(count.min(blockproto::RECORDS_MAX))
-        {
+        for r in records.iter().take(count.min(blockproto::RECORDS_MAX)) {
             let mut kind = [0u8; 16];
             kind.copy_from_slice(&r[R_TYPE..R_TYPE + 16]);
             let name = if r[R_MBR_TYPE] != 0 {
@@ -433,7 +473,7 @@ mod target {
         };
         let Some(layout) = gpt::install_layout(disk.sector_size, disk.sectors) else {
             say!(
-                "installer: the disk is too small (at least 1.3 GiB is needed): nothing written\n"
+                "installer: the disk is too small (at least 1.6 GiB is needed): nothing written\n"
             );
             return 1;
         };
@@ -447,10 +487,15 @@ mod target {
             } else {
                 say!("everything on it is destroyed.\n");
             }
+            let sized = |range: gpt::Range| size((range.1 + 1 - range.0) * disk.sector_size);
             say!("New layout: EFI system partition ");
-            size((layout.esp.1 + 1 - layout.esp.0) * disk.sector_size);
+            sized(layout.esp);
+            for (name, slot) in ["A", "B"].iter().zip(layout.slots.into_iter().flatten()) {
+                say!(", system slot {name} ");
+                sized(slot);
+            }
             say!(", Toren TFS partition ");
-            size((layout.toren.1 + 1 - layout.toren.0) * disk.sector_size);
+            sized(layout.toren);
             say!("\n");
             encryption_note();
             say!("To erase {} (", disk.name());
@@ -466,18 +511,8 @@ mod target {
             );
             return 2;
         }
-        let image = match Image::parse(IMAGE) {
-            Ok(image) if image.blocks * BLOCK as u64 == gpt::ESP_BYTES => image,
-            Ok(_) => {
-                say!(
-                    "installer: FAIL the built-in ESP image has the wrong size: nothing written\n"
-                );
-                return 3;
-            }
-            Err(why) => {
-                say!("installer: FAIL {why}: nothing written\n");
-                return 3;
-            }
+        let Some(images) = write::images() else {
+            return 3;
         };
         let Some(params) = argon2_params() else {
             say!(
@@ -529,7 +564,7 @@ mod target {
             Protection::Encrypted(secrets) => Some(secrets),
             Protection::Plain => None,
         };
-        match write_all(block, &disk, &image, secrets, params) {
+        match write_all(block, &disk, &images, secrets, params) {
             Ok(()) => {
                 say!(
                     "installer: done. Toren OS is installed. Remove the USB stick and restart: \
@@ -561,7 +596,7 @@ mod target {
     fn write_all(
         block: Handle,
         disk: &Disk,
-        image: &Image<'_>,
+        images: &write::Images,
         secrets: Option<&Secrets>,
         params: Argon2Params,
     ) -> Result<(), &'static str> {
@@ -573,80 +608,24 @@ mod target {
         say!("installer: 1/5 erasing the partition table\n");
         request(block, ERASE, &disk.sectors.to_le_bytes())?;
 
-        // 2. The ESP image, read back.
-        say!("installer: 2/5 writing the EFI system partition\n");
-        let mut esp = BlockClient::open_with(block, &PART_ESP.to_le_bytes())?;
-        if esp.block_count() != image.blocks {
-            return Err("the ESP has an unexpected size");
-        }
-        let zeros = vec![0u8; 16 * BLOCK];
-        let mut back = vec![0u8; 16 * BLOCK];
-        let io = |_| "disk error in the EFI system partition";
-        for run in image.runs() {
-            let mut at = run.first;
-            let end = run.first + run.count;
-            while at < end {
-                let n = (end - at).min(16);
-                let len = n as usize * BLOCK;
-                let from = match run.data {
-                    Some(data) => {
-                        let off = (at - run.first) as usize * BLOCK;
-                        &data[off..off + len]
-                    }
-                    None => &zeros[..len],
-                };
-                esp.write(at, from).map_err(io)?;
-                at += n;
-            }
-        }
-        esp.flush().map_err(io)?;
-        for run in image.runs() {
-            let mut at = run.first;
-            let end = run.first + run.count;
-            while at < end {
-                let n = (end - at).min(16);
-                let len = n as usize * BLOCK;
-                esp.read(at, &mut back[..len]).map_err(io)?;
-                let want = match run.data {
-                    Some(data) => {
-                        let off = (at - run.first) as usize * BLOCK;
-                        &data[off..off + len]
-                    }
-                    None => &zeros[..len],
-                };
-                if back[..len] != *want {
-                    return Err("the EFI system partition does not read back as written");
-                }
-                at += n;
-            }
-        }
-        drop(esp);
-
-        // 2b. The boot tier (ADR-0028): the language and keyboard layout the unlock prompt
-        // needs, written over the image's default `toren/boot.conf` in place, read back.
-        let (mut lang, mut keymap) = ([0; 8], [0; 8]);
-        let lang = unpack(
-            LANG.load(core::sync::atomic::Ordering::Acquire),
-            "en",
-            &mut lang,
+        // 2. The system in slot A, and the selector that starts it, with the language and
+        // keyboard layout the unlock prompt needs in `toren/boot.conf` (the boot tier, ADR-0028).
+        // Slot B stays empty until the first update. All of it read back.
+        say!("installer: 2/5 writing the system\n");
+        let settings = running_settings();
+        let menu = Menu {
+            usual: Slot::A,
+            other: Other::Nothing,
+        };
+        write::write_slot(block, Slot::A, images)?;
+        write::clear_slot(block, Slot::B)?;
+        write::write_selector(block, images, menu, &settings)?;
+        write::finish_selector(block, images)?;
+        say!(
+            "installer: boot settings: language {}, keyboard {}\n",
+            settings.get("lang").unwrap_or("?"),
+            settings.get("keymap").unwrap_or("?")
         );
-        let keymap = unpack(
-            KEYMAP.load(core::sync::atomic::Ordering::Acquire),
-            "us",
-            &mut keymap,
-        );
-        let (number, conf) = image
-            .boot_conf(lang, keymap)
-            .ok_or("the boot settings (language, keyboard layout) are not valid")?;
-        let mut esp = BlockClient::open_with(block, &PART_ESP.to_le_bytes())?;
-        esp.write(number, &conf).map_err(io)?;
-        esp.flush().map_err(io)?;
-        esp.read(number, &mut back[..BLOCK]).map_err(io)?;
-        if back[..BLOCK] != conf {
-            return Err("the boot settings do not read back as written");
-        }
-        drop(esp);
-        say!("installer: boot settings: language {lang}, keyboard {keymap}\n");
 
         // 3. TFS in the Toren partition (encrypted unless the person chose otherwise), then
         // opened again (with each secret).
@@ -703,7 +682,7 @@ mod target {
         // 5. Read back.
         say!("installer: 5/5 checking\n");
         let done = describe(block, true).map_err(|_| "the disk driver does not answer")?;
-        if done.table != blockproto::TABLE_GPT || done.status != 0 || done.partitions != 2 {
+        if done.table != blockproto::TABLE_GPT || done.status != 0 || done.partitions != 4 {
             return Err("the new partition table does not read back");
         }
         Ok(())

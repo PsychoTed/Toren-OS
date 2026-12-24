@@ -3,26 +3,18 @@
 //! the shell only asks and prints.
 
 use super::{BRIGHT, DIM, NORMAL, RED, Shell};
-use crate::net_protocol as np;
 use crate::text::Msg;
 use core::fmt::Write;
-use libtoren::wire::{HEADER_SIZE, Packet, header};
-use libtoren::{Deadline, Endpoint, Message, OwnedHandle, clock_get};
+use libtoren::{Deadline, Endpoint, OwnedHandle, clock_get};
+use toren_net::protocol as np;
+use toren_net::{BROKEN, NO_NAME_SERVER, SECOND, address_of, ask, limit, why};
 
 macro_rules! out {
     ($s:expr, $($arg:tt)*) => {{ let _ = write!($s.out, $($arg)*); }};
 }
 
-pub(super) const SECOND: u64 = 1_000_000_000;
-/// Longer than the service's own limit for a name.
-const ANSWER_NS: u64 = 15 * SECOND;
 const PINGS: u32 = 4;
 const PING_MS: u32 = 2_000;
-
-/// The service cannot be reached, or answered nonsense. Never an error code of the protocol.
-pub(super) const BROKEN: u32 = u32::MAX;
-/// No name server answered; the same way.
-const NO_NAME_SERVER: u32 = BROKEN - 1;
 
 struct Ip([u8; 4]);
 
@@ -33,92 +25,23 @@ impl core::fmt::Display for Ip {
     }
 }
 
-/// Asks the service; the answer goes to the start of `reply`.
-pub(super) fn ask(
-    service: Endpoint,
-    op: u32,
-    payload: &[u8],
-    reply: &mut [u8],
-) -> Result<usize, u32> {
-    let mut buffer = [0; HEADER_SIZE + np::NAME_MAX];
-    let kind = (np::PROTOCOL, np::VERSION, op);
-    call(service, kind, payload, reply, &mut buffer)
-}
-
-/// The address of a machine that is given by its name or its address.
-pub(super) fn address_of(service: Endpoint, target: &str) -> Result<[u8; 4], u32> {
-    if let Some(address) = crate::line::ipv4(target) {
-        return Ok(address);
-    }
-    // One to four addresses; the first will do.
-    let mut reply = [0; 16];
-    match ask(service, np::RESOLVE, target.as_bytes(), &mut reply) {
-        Ok(4..) => Ok([reply[0], reply[1], reply[2], reply[3]]),
-        Ok(_) => Err(BROKEN),
-        Err(np::ERR_TIMEOUT) => Err(NO_NAME_SERVER),
-        Err(code) => Err(code),
-    }
-}
-
-/// One call of a protocol (number, version, operation) in which 0 answers a success and `u32::MAX` a failure, with
-/// an error code or nothing. `buffer` has room for the request and the answer.
-pub(super) fn call(
-    service: Endpoint,
-    kind: (u16, u16, u32),
-    payload: &[u8],
-    reply: &mut [u8],
-    buffer: &mut [u8],
-) -> Result<usize, u32> {
-    call_with(service, kind, payload, None, reply, buffer).map(|(length, _)| length)
-}
-
-/// The same with a capability along, and the one that came with the answer.
-pub(super) fn call_with(
-    service: Endpoint,
-    (protocol, version, op): (u16, u16, u32),
-    payload: &[u8],
-    send: Option<OwnedHandle>,
-    reply: &mut [u8],
-    buffer: &mut [u8],
-) -> Result<(usize, Option<OwnedHandle>), u32> {
-    let broken = |_| BROKEN;
-    let length = header(buffer, protocol, version, op, 0, payload.len()).map_err(|_| BROKEN)?;
-    buffer
-        .get_mut(HEADER_SIZE..length)
-        .ok_or(BROKEN)?
-        .copy_from_slice(payload);
-    let mut message = Message::new(buffer).map_err(broken)?;
-    message.set_len(length).map_err(broken)?;
-    // Kept until after the call, which takes it.
-    if let Some(cap) = &send {
-        message.push_cap(cap.handle()).map_err(broken)?;
-    }
-    let deadline = Deadline::At(clock_get().map_err(broken)?.saturating_add(ANSWER_NS));
-    service.call(&mut message, deadline).map_err(broken)?;
-    let mut caps = message.caps().map(OwnedHandle::from_received);
-    let cap = caps.next();
-    caps.for_each(drop);
-    let packet = Packet::decode(message.bytes()).map_err(|_| BROKEN)?;
-    if (packet.protocol, packet.version) != (protocol, version) {
-        return Err(BROKEN);
-    }
-    match packet.op {
-        np::OK => {
-            let to = reply.get_mut(..packet.payload.len()).ok_or(BROKEN)?;
-            to.copy_from_slice(packet.payload);
-            Ok((packet.payload.len(), cap))
-        }
-        np::FAILURE => Err(packet.payload.try_into().map_or(BROKEN, u32::from_le_bytes)),
-        _ => Err(BROKEN),
-    }
-}
-
 impl Shell {
     pub(super) fn net_service(&mut self) -> Option<Endpoint> {
         if self.net.is_none() {
             out!(self, "{RED}{}{NORMAL}\n", self.t(Msg::NoNet));
         }
         self.net.map(Endpoint)
+    }
+
+    /// A network capability with only `rights`, for one command.
+    pub(super) fn limited_net(&mut self, rights: u64) -> Option<OwnedHandle> {
+        match limit(self.net_service()?, rights) {
+            Ok(capability) => Some(capability),
+            Err(code) => {
+                out!(self, "{RED}{}{NORMAL}\n", self.net_error(code));
+                None
+            }
+        }
     }
 
     fn net_error(&self, code: u32) -> &'static str {
@@ -133,6 +56,13 @@ impl Shell {
             np::ERR_REFUSED => Msg::NetRefused,
             np::ERR_TOO_LONG => Msg::NetTooLong,
             np::ERR_RESET | np::ERR_NOT_CONNECTED => Msg::NetReset,
+            why::UNTRUSTED => Msg::TlsUntrusted,
+            why::OTHER_NAME => Msg::TlsOtherName,
+            why::TIME => Msg::TlsTime,
+            why::CERTIFICATE => Msg::TlsCertificate,
+            why::INCOMPATIBLE => Msg::TlsIncompatible,
+            why::BROKEN | why::INTERNAL => Msg::TlsBroken,
+            why::CUT => Msg::TlsCut,
             _ => Msg::NoNet,
         })
     }

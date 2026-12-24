@@ -209,10 +209,7 @@ pub enum Pane {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TreeAction {
     /// Open this target. Power targets still go through the confirmation.
-    Open {
-        target: Target,
-        keyboard: bool,
-    },
+    Open(Target),
     /// The entry's app is not installed: show that, keep the menu open.
     NotInstalled(&'static str),
     Close,
@@ -382,18 +379,13 @@ impl Tree {
         }
     }
 
-    fn activate(
-        &mut self,
-        row: usize,
-        keyboard: bool,
-        installed: &dyn Fn(&str) -> bool,
-    ) -> Option<TreeAction> {
+    fn activate(&mut self, row: usize, installed: &dyn Fn(&str) -> bool) -> Option<TreeAction> {
         let Row::Entry { target, .. } = *self.rows().get(row)? else {
             return None;
         };
         match target.app() {
             Some(app) if !installed(app) => Some(TreeAction::NotInstalled(app)),
-            _ => Some(TreeAction::Open { target, keyboard }),
+            _ => Some(TreeAction::Open(target)),
         }
     }
 
@@ -417,7 +409,7 @@ impl Tree {
             }
             (ENTER, Pane::Entries) => {
                 let row = self.row?;
-                return self.activate(row, true, installed);
+                return self.activate(row, installed);
             }
             _ => {}
         }
@@ -445,7 +437,7 @@ impl Tree {
         row: usize,
         installed: &dyn Fn(&str) -> bool,
     ) -> Option<TreeAction> {
-        let action = self.activate(row, false, installed)?;
+        let action = self.activate(row, installed)?;
         self.row = Some(row);
         self.pane = Pane::Entries;
         Some(action)
@@ -576,10 +568,7 @@ mod tests {
         assert_eq!(tree.row(), Some(last), "no wrap past the last entry");
         assert_eq!(
             tree.key(press(ENTER), &only_terminal),
-            Some(TreeAction::Open {
-                target: Target::App("terminal"),
-                keyboard: true
-            })
+            Some(TreeAction::Open(Target::App("terminal")))
         );
         tree.key(press(UP), &only_terminal);
         assert_eq!(tree.row(), Some(entries[entries.len() - 2]));
@@ -615,10 +604,7 @@ mod tests {
         );
         assert_eq!(
             tree.click_row(1, &|_| true),
-            Some(TreeAction::Open {
-                target: Target::Place("documents"),
-                keyboard: false
-            })
+            Some(TreeAction::Open(Target::Place("documents")))
         );
     }
 
@@ -648,10 +634,7 @@ mod tests {
         with_power.key(press(ENTER), &only_terminal);
         assert_eq!(
             with_power.key(press(ENTER), &only_terminal),
-            Some(TreeAction::Open {
-                target: Target::Power(PowerAction::PowerOff),
-                keyboard: true
-            })
+            Some(TreeAction::Open(Target::Power(PowerAction::PowerOff)))
         );
     }
 

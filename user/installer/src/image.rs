@@ -1,23 +1,26 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The sparse ESP image that `make esp-image` builds (`tools/esp_sparse.py`): a FAT32 file
-//! system laid out on the build host, stored without its zero blocks.
+//! The sparse images that `make esp-image` builds (`tools/esp_sparse.py`): FAT32 file systems laid
+//! out on the build host, stored without their zero blocks. There are two (ADR-0058, step 2): the
+//! *selector* for the EFI system partition, and the *system* for a slot.
 //!
 //! Layout (little-endian): the magic (16 bytes), `u64` blocks in the image (4 KiB each), `u32`
-//! zero blocks, `u32` extents, `u64` byte offset and `u32` size of `toren/boot.conf` in the
-//! image (contiguous, inside one block; `u32` reserved), then each extent as `u32` first block and `u32` block count
+//! zero blocks, `u32` extents, then each extent as `u32` first block and `u32` block count
 //! (sorted, not overlapping, inside the image), then the extents' data in order. Blocks below
-//! "zero blocks" that no extent covers are written as zeros (the FAT region must be all zeros
-//! where it is free); other uncovered blocks (free clusters) are not written at all.
+//! "zero blocks" that no extent covers are written as zeros (free entries of the FAT, and the zero
+//! blocks inside files: the region ends with the last cluster in use, DOS-268); other uncovered
+//! blocks (free clusters) are not written at all.
 
-pub const MAGIC: &[u8; 16] = b"TOREN-ESP-SPARS2";
+use crate::boot_slots::{LOCATOR_AT, Locator, SECTOR};
+use alloc::vec::Vec;
+
+pub const MAGIC: &[u8; 16] = b"TOREN-ESP-SPARS3";
 pub const BLOCK: usize = 4096;
-const HEAD: usize = 48;
+const HEAD: usize = 32;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Image<'a> {
     pub blocks: u64,
     pub zero_blocks: u64,
-    boot_conf: (u64, usize),
     extents: &'a [u8],
     data: &'a [u8],
 }
@@ -38,21 +41,11 @@ impl<'a> Image<'a> {
     /// Check the whole image; `Err` says what is wrong.
     pub fn parse(bytes: &'a [u8]) -> Result<Image<'a>, &'static str> {
         if bytes.len() < HEAD || &bytes[..16] != MAGIC {
-            return Err("no ESP image built in (run `make esp-image`)");
+            return Err("no system image built in (run `make esp-image`)");
         }
         let blocks = u64::from_le_bytes(bytes[16..24].try_into().map_err(|_| "header")?);
         let zero_blocks = u32_at(bytes, 24);
         let extents = u32_at(bytes, 28) as usize;
-        let conf_at = u64::from_le_bytes(bytes[32..40].try_into().map_err(|_| "header")?);
-        let conf_len = u32_at(bytes, 40) as usize;
-        let in_block = (conf_at % BLOCK as u64) as usize;
-        if conf_len < 64
-            || conf_len > BLOCK - in_block
-            || conf_at / BLOCK as u64
-                >= u64::from_le_bytes(bytes[16..24].try_into().map_err(|_| "header")?)
-        {
-            return Err("boot.conf outside the image");
-        }
         let table_end = extents
             .checked_mul(8)
             .and_then(|n| n.checked_add(HEAD))
@@ -75,46 +68,47 @@ impl<'a> Image<'a> {
         Ok(Image {
             blocks,
             zero_blocks,
-            boot_conf: (conf_at, conf_len),
             extents: table,
             data: &bytes[table_end..],
         })
     }
 
-    /// The block that holds `toren/boot.conf` (ADR-0028, the boot tier), with the file
-    /// rewritten for this install's language and keyboard layout: its block number and the
-    /// whole block. The file keeps its size (padded with newlines), so the FAT stays valid
-    /// and no FAT writer is needed. `None` for a code that is not 1-8 lowercase letters or
-    /// digits, or a file that is not in the image's data.
-    pub fn boot_conf(&self, lang: &str, keymap: &str) -> Option<(u64, [u8; BLOCK])> {
-        let code = |c: &str| {
-            (1..=8).contains(&c.len())
-                && c.bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-        };
-        if !code(lang) || !code(keymap) {
-            return None;
+    /// The blocks of a selector image that hold its two files, with those files' contents
+    /// replaced (`boot_slots`): `(block number, block)`. The files keep their size, so the FAT
+    /// stays valid and no FAT writer is needed. `None` for an image without a locator, or when a
+    /// file is not in the image's data.
+    pub fn selector_files(
+        &self,
+        menu: &[u8; SECTOR],
+        boot_conf: &[u8; SECTOR],
+    ) -> Option<Vec<(u64, [u8; BLOCK])>> {
+        let at = (LOCATOR_AT % BLOCK as u64) as usize;
+        let sector = self
+            .block(LOCATOR_AT / BLOCK as u64)?
+            .get(at..at + SECTOR)?;
+        let places = Locator::parse(sector, self.blocks * BLOCK as u64)?;
+        let mut blocks: Vec<(u64, [u8; BLOCK])> = Vec::new();
+        for (at, file) in [(places.menu, menu), (places.boot_conf, boot_conf)] {
+            let number = at / BLOCK as u64;
+            let index = match blocks.iter().position(|(n, _)| *n == number) {
+                Some(index) => index,
+                None => {
+                    blocks.push((number, self.block(number)?.try_into().ok()?));
+                    blocks.len() - 1
+                }
+            };
+            blocks[index].1[(at % BLOCK as u64) as usize..][..SECTOR].copy_from_slice(file);
         }
-        let (at, len) = self.boot_conf;
-        let number = at / BLOCK as u64;
+        Some(blocks)
+    }
+
+    /// Block `number` when the image has data for it.
+    pub fn block(&self, number: u64) -> Option<&'a [u8]> {
         let run = self
             .runs()
-            .find(|r| r.data.is_some() && (r.first..r.first + r.count).contains(&number))?;
+            .find(|r| (r.first..r.first + r.count).contains(&number))?;
         let from = (number - run.first) as usize * BLOCK;
-        let mut block: [u8; BLOCK] = run.data?[from..from + BLOCK].try_into().ok()?;
-        let file = &mut block[(at % BLOCK as u64) as usize..][..len];
-        let mut text = Text(file, 0);
-        use core::fmt::Write;
-        write!(
-            text,
-            "# Toren OS boot settings (ADR-0028): read before the disk is unlocked.\n\
-             # Not secret and not encrypted. Written by the installer.\n\
-             schema = 1\nlang = \"{lang}\"\nkeymap = \"{keymap}\"\n"
-        )
-        .ok()?;
-        let end = text.1;
-        file[end..].fill(b'\n');
-        Some((number, block))
+        run.data?.get(from..from + BLOCK)
     }
 
     /// Every range to write, in block order: the extents with their data, and zeros for the
@@ -167,21 +161,6 @@ impl<'a> Image<'a> {
     }
 }
 
-/// A bounded writer into the file's bytes.
-struct Text<'b>(&'b mut [u8], usize);
-
-impl core::fmt::Write for Text<'_> {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        let end = self.1.checked_add(s.len()).ok_or(core::fmt::Error)?;
-        self.0
-            .get_mut(self.1..end)
-            .ok_or(core::fmt::Error)?
-            .copy_from_slice(s.as_bytes());
-        self.1 = end;
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,28 +168,10 @@ mod tests {
     use std::vec::Vec;
 
     fn build(blocks: u64, zero: u32, extents: &[(u32, u32)]) -> Vec<u8> {
-        let first = extents.first().map_or(0, |e| e.0);
-        build_with_conf(
-            blocks,
-            zero,
-            extents,
-            (u64::from(first) * BLOCK as u64 + 100, 512),
-        )
-    }
-
-    fn build_with_conf(
-        blocks: u64,
-        zero: u32,
-        extents: &[(u32, u32)],
-        conf: (u64, u32),
-    ) -> Vec<u8> {
         let mut v = Vec::from(&MAGIC[..]);
         v.extend_from_slice(&blocks.to_le_bytes());
         v.extend_from_slice(&zero.to_le_bytes());
         v.extend_from_slice(&(extents.len() as u32).to_le_bytes());
-        v.extend_from_slice(&conf.0.to_le_bytes());
-        v.extend_from_slice(&conf.1.to_le_bytes());
-        v.extend_from_slice(&0u32.to_le_bytes());
         for (f, c) in extents {
             v.extend_from_slice(&f.to_le_bytes());
             v.extend_from_slice(&c.to_le_bytes());
@@ -266,45 +227,51 @@ mod tests {
         let mut lie = build(100, 0, &[(1, 1)]);
         lie[28] = 200; // more extents than the table holds
         assert!(Image::parse(&lie).is_err());
-        // boot.conf crossing a block, or outside the image.
-        assert!(
-            Image::parse(&build_with_conf(
-                100,
-                0,
-                &[(1, 1)],
-                (BLOCK as u64 * 2 - 100, 512)
-            ))
-            .is_err()
-        );
-        assert!(
-            Image::parse(&build_with_conf(
-                100,
-                0,
-                &[(1, 1)],
-                (BLOCK as u64 * 100, 512)
-            ))
-            .is_err()
-        );
+    }
+
+    /// An image whose locator, in block 2, names sectors `menu` and `conf`.
+    fn selector(menu: u32, conf: u32) -> Vec<u8> {
+        let mut bytes = build(100, 0, &[(2, 1), (50, 2)]);
+        let at = HEAD + 2 * 8;
+        bytes[at..at + 16].copy_from_slice(crate::boot_slots::LOCATOR);
+        bytes[at + 16..at + 20].copy_from_slice(&menu.to_le_bytes());
+        bytes[at + 20..at + 24].copy_from_slice(&conf.to_le_bytes());
+        bytes
     }
 
     #[test]
-    fn boot_conf_is_rewritten_in_place() {
-        let bytes = build(100, 2, &[(4, 2), (50, 1)]);
-        let image = Image::parse(&bytes).unwrap();
-        let (number, block) = image.boot_conf("sv", "se").unwrap();
-        assert_eq!(number, 4);
-        // Bytes outside the file are the image's own.
-        assert!(
-            block[..100]
-                .iter()
-                .chain(&block[612..])
-                .all(|&b| b == 4 | 1)
-        );
-        let file = core::str::from_utf8(&block[100..612]).unwrap();
-        assert!(file.contains("lang = \"sv\"\nkeymap = \"se\"\n"));
-        assert!(file.ends_with("\n\n"));
-        assert!(image.boot_conf("SV", "se").is_none());
-        assert!(image.boot_conf("sv", "s\"e").is_none());
-        assert!(image.boot_conf("", "se").is_none());
+    fn the_selectors_files_are_replaced_in_place() {
+        let (menu, conf) = ([b'm'; SECTOR], [b'c'; SECTOR]);
+        // Both files in one block.
+        let bytes = selector(50 * 8 + 1, 50 * 8 + 7);
+        let blocks = Image::parse(&bytes)
+            .unwrap()
+            .selector_files(&menu, &conf)
+            .unwrap();
+        assert_eq!(blocks.len(), 1);
+        let (number, block) = &blocks[0];
+        assert_eq!(*number, 50);
+        for (sector, part) in block.as_chunks::<SECTOR>().0.iter().enumerate() {
+            let expected = match sector {
+                1 => b'm',
+                7 => b'c',
+                // Everything else is the image's own.
+                _ => 50 | 1,
+            };
+            assert!(part.iter().all(|&b| b == expected), "sector {sector}");
+        }
+        // Each in its own block.
+        let bytes = selector(51 * 8, 50 * 8);
+        let blocks = Image::parse(&bytes)
+            .unwrap()
+            .selector_files(&menu, &conf)
+            .unwrap();
+        let found: Vec<_> = blocks.iter().map(|(n, b)| (*n, b[0], b[512])).collect();
+        assert_eq!(found, [(51, b'm', 51), (50, b'c', 51)]);
+        // A file outside the image's data, and an image without a locator.
+        for bytes in [selector(51 * 8, 60 * 8), build(100, 0, &[(2, 1), (50, 2)])] {
+            let image = Image::parse(&bytes).unwrap();
+            assert!(image.selector_files(&menu, &conf).is_none());
+        }
     }
 }

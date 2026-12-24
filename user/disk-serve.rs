@@ -21,7 +21,7 @@ use crate::disk_protocol::{
 };
 use crate::target::report;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE, u32_at, u64_at};
-use libtoren::{Deadline, Endpoint, Error, Handle, Message, mem_map_object, mem_unmap};
+use libtoren::{Deadline, Endpoint, Error, Handle, Message, mem_map_object_part, mem_unmap};
 
 /// What a driver's disk offers the disk service.
 pub trait Disk {
@@ -261,21 +261,13 @@ fn attach(state: &mut State, window: Option<Handle>, payload: &[u8]) -> Result<u
         // SAFETY: the window this slot mapped before.
         let _ = unsafe { mem_unmap(va, WINDOW_BYTES) };
     }
-    // SAFETY: `va..` is reserved for this slot and only accessed through raw pointers.
-    let mapped = unsafe { mem_map_object(window, va, true) };
+    // SAFETY: `va..` is reserved for this slot and only accessed through raw pointers. No more than its room is
+    // mapped, however large the client's object is.
+    let mapped = unsafe { mem_map_object_part(window, va, true, 0, WINDOW_PAGES as u32) };
     let _ = window.close();
-    match mapped {
-        Ok(pages) if pages == WINDOW_PAGES => {
-            state.attached[slot] = true;
-            Ok(0)
-        }
-        Ok(pages) => {
-            // SAFETY: exactly what was just mapped.
-            let _ = unsafe { mem_unmap(va, pages * 4096) };
-            Err(ERR_MALFORMED)
-        }
-        Err(_) => Err(ERR_MALFORMED),
-    }
+    mapped.map_err(|_| ERR_MALFORMED)?;
+    state.attached[slot] = true;
+    Ok(0)
 }
 
 /// `READ` and `WRITE`: `u64 sector`, `u32 count`, `u32 slot`, `u32 window_offset`.

@@ -18,6 +18,7 @@
 
 use crate::arch::pci::DiskBus;
 use crate::cap::{Endpoint, Object, Table, flags, rights};
+use crate::ipc::Notification;
 use crate::mm::tryarc::TryArc;
 use crate::process::{ExitStatus, Process};
 use crate::programs::{Grant, StartError, Target};
@@ -98,12 +99,19 @@ const INSTALLER: &str = "installer";
 const INSTALL_WAIT_MS: u64 = 60 * 60 * 1000;
 
 /// Booted from the "Install Toren OS" entry (`install` on the command line,
-/// read before the bootloader's memory is reclaimed). Only then does the
-/// disk driver run in install mode, and only then does `installer` get its
-/// endpoint. In any other boot no process can write outside the Toren
-/// partition.
+/// read before the bootloader's memory is reclaimed), or from "Update Toren OS"
+/// (`update`, which sets [`UPDATE_BOOT`] too). Only then does `installer` get
+/// the partition server's endpoint and the disk driver run in install mode.
+/// In any other boot no process can write outside the Toren partition (and
+/// FAT data partitions, [`FAT_CAP`]), except that the partition server itself
+/// changes the start menu's one sector when a new version has worked
+/// ([`system_works`]).
 static INSTALL_BOOT: AtomicBool = AtomicBool::new(false);
-/// The install-mode partition server's endpoint, kept for `installer`.
+/// The installer's boot is an update (ADR-0058): the partition server lets the
+/// installer write only the system partitions of a disk the installer made, and
+/// changes the partition table only to convert the old layout.
+static UPDATE_BOOT: AtomicBool = AtomicBool::new(false);
+/// The partition server's endpoint in the installer's boot, kept for `installer`.
 static INSTALL_DISK: Mutex<Option<TryArc<Endpoint>>> = Mutex::new(None);
 
 /// The partition server's read-only endpoint and the kernel's sender on it (`foreign_grant`).
@@ -111,6 +119,22 @@ struct ForeignDisk {
     endpoint: TryArc<Endpoint>,
     holder: &'static Table,
     send: u32,
+}
+
+/// The partition server's notification for [`system_works`], in its startup block.
+const BOOT_CAP: &str = "boot";
+/// The bit that says so (`BOOT_WORKS` in user/block-serve.rs).
+const BOOT_WORKS: u64 = 1 << 8;
+/// That notification, until it has been raised.
+static WORKS: Mutex<Option<TryArc<Notification>>> = Mutex::new(None);
+
+/// The shell or desktop has run for a while (`user_shell`): tell the partition
+/// server. If this is a new version on trial, and its disk is mounted, the
+/// server makes it the one the start menu starts (ADR-0058, step 2).
+pub fn system_works() {
+    if let Some(works) = WORKS.lock().take() {
+        works.raise(BOOT_WORKS);
+    }
 }
 
 static FOREIGN: Mutex<Option<ForeignDisk>> = Mutex::new(None);
@@ -195,7 +219,22 @@ fn start_partition_server(disk: &TryArc<Endpoint>, disk_holder: Table) -> Option
         (Some((ro, _, _)), Some((fat, _, _))) => {
             let ro = Grant { name: FOREIGN_CAP, object: Object::Endpoint(ro.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
             let fat = Grant { name: FAT_CAP, object: Object::Endpoint(fat.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
-            crate::programs::start_module(server, partition_mode(), &[to_disk, serve, ro, fat])
+            // Started from a GPT partition: perhaps a new version on trial.
+            match (crate::limine::boot_partition(), Notification::create()) {
+                (Some(guid), Some(works)) => {
+                    let boot = Grant {
+                        name: BOOT_CAP,
+                        object: Object::Notification(works.clone()),
+                        rights: rights::SEND | rights::RECEIVE,
+                        under: None,
+                        flags: 0,
+                    };
+                    let args = alloc::format!("{} boot={:032x}", partition_mode(), u128::from_be_bytes(guid));
+                    *WORKS.lock() = Some(works);
+                    crate::programs::start_module(server, &args, &[to_disk, serve, ro, fat, boot])
+                }
+                _ => crate::programs::start_module(server, partition_mode(), &[to_disk, serve, ro, fat]),
+            }
         }
         _ => crate::programs::start_module(server, partition_mode(), &[to_disk, serve]),
     };
@@ -213,7 +252,9 @@ fn start_partition_server(disk: &TryArc<Endpoint>, disk_holder: Table) -> Option
     }
 }
 
-pub fn set_install_boot() {
+/// The installer's boot: to install, or with `update` to update an installed disk.
+pub fn set_install_boot(update: bool) {
+    UPDATE_BOOT.store(update, Ordering::Relaxed);
     INSTALL_BOOT.store(true, Ordering::Relaxed);
 }
 
@@ -226,8 +267,13 @@ pub fn set_read_only_boot() {
     READ_ONLY_BOOT.store(true, Ordering::Relaxed);
 }
 
+/// The installer's boot, to install or to update: it is the disk's only client.
 pub fn install_boot() -> bool {
     INSTALL_BOOT.load(Ordering::Relaxed)
+}
+
+pub fn update_boot() -> bool {
+    UPDATE_BOOT.load(Ordering::Relaxed)
 }
 /// How long `start` waits for the server to set up its pool (mount or
 /// format a disk) and wait for requests.
@@ -354,9 +400,7 @@ fn create() -> Result<Service, Error> {
     // Argon2id's working memory is mapped only while a password slot is
     // opened, and given back right after (user/tfs-server/src/heap.rs). The
     // allocator maps in 16 MiB steps, so one step more.
-    server.raise_page_limit(
-        crate::process::MAX_PAGES_PER_PROCESS + budget / 4 + crate::process::MAX_MAP_PAGES,
-    );
+    server.raise_page_limit(crate::process::TRUSTED_PAGES + budget / 4 + HEAP_STEP_PAGES);
     drop(disk);
     // Wait until the server receives: its console lines about the disk then
     // come before the boot line, never inside a captured command's output.
@@ -368,6 +412,9 @@ fn create() -> Result<Service, Error> {
     let holder = Box::leak(Box::new(holder));
     Ok(Service { endpoint, holder, send, settings, settings_send, secrets, secrets_send, unlock, unlock_send, powerbox, powerbox_send, server })
 }
+
+/// What the heap of `tfs-server` maps at a time (user/tfs-server/src/heap.rs).
+const HEAP_STEP_PAGES: u64 = 4096;
 
 /// Most Argon2id memory `tfs-server` may use to open a password slot (TFS
 /// key slots, docs/TFS.md): half the RAM free when the service starts, at
@@ -555,11 +602,18 @@ fn start_controllers(bus: DiskBus) -> Option<(TryArc<Endpoint>, Table)> {
 
 /// The partition server's argument: it learns a read-only disk from the driver's `INFO`.
 fn partition_mode() -> &'static str {
-    if install_boot() { "install" } else { "serve" }
+    if update_boot() {
+        "update"
+    } else if install_boot() {
+        "install"
+    } else {
+        "serve"
+    }
 }
 
-/// The block drivers' argument: `install` only in the install boot, `readonly` in the
-/// hardware test boot.
+/// The block drivers' argument: `install`, which lets the partition server write the partition
+/// table, only in the installer's two boots (an update converts the table of an older
+/// installation, and the partition server decides when), `readonly` in the hardware test boot.
 fn driver_mode() -> &'static str {
     if install_boot() {
         "install"
@@ -752,8 +806,9 @@ pub fn install_code() -> [u8; 4] {
 /// code, the language and keyboard layout for the installed disk's
 /// `toren/boot.conf` (ADR-0028) and the typed text
 /// (`argon2-kib=<budget> lang=<code> keymap=<code> <code> <typed>`). It gets
-/// the install-mode partition server's endpoint only in the install boot; otherwise it
-/// says how to get there and writes nothing. `console` is lent to it for its
+/// the partition server's endpoint only in the installer's boot; otherwise it
+/// says how to get there and writes nothing. In the "Update Toren OS" boot the
+/// arguments start with `mode=update`, and it updates the disk instead. `console` is lent to it for its
 /// questions (the recovery key, the password) and its binding put back when
 /// it ends; without one it erases nothing.
 pub fn install(typed: &str, console: Option<TryArc<Terminal>>) -> Result<ExitStatus, Error> {
@@ -771,7 +826,8 @@ pub fn install_driven(typed: &str, console: Option<TryArc<Terminal>>, mut drive:
     let lang = crate::user_shell::lang();
     let lang = if lang.is_empty() { "en" } else { lang.as_str() };
     let keymap = crate::arch::keymap().code();
-    let args = alloc::format!("argon2-kib={budget} lang={lang} keymap={keymap} {code} {typed}");
+    let mode = if update_boot() { "mode=update " } else { "" };
+    let args = alloc::format!("{mode}argon2-kib={budget} lang={lang} keymap={keymap} {code} {typed}");
     let block = INSTALL_DISK.lock().clone();
     let mut grants = alloc::vec::Vec::new();
     grants.try_reserve_exact(2).map_err(|_| Error::NoMemory)?;
@@ -785,8 +841,6 @@ pub fn install_driven(typed: &str, console: Option<TryArc<Terminal>>, mut drive:
     // caller's binding comes back when it has ended.
     let binding = console.as_ref().and_then(|t| t.binding());
     let process = crate::programs::start_module(installer, &args, &grants).map_err(Error::Start)?;
-    // Argon2id for the new password slot, as for `tfs-server` (`create`).
-    process.raise_page_limit(crate::process::MAX_PAGES_PER_PROCESS + budget / 4 + crate::process::MAX_MAP_PAGES);
     let status = match drive.as_mut() {
         None => process.wait(INSTALL_WAIT_MS),
         Some(drive) => {
@@ -830,7 +884,7 @@ pub fn test_argon2_budget() -> bool {
     ok &= argon2_args(1024 * 1024, &mut buf) == "argon2-kib=1048576";
     ok &= argon2_args(0, &mut buf) == "argon2-kib=0";
     let Some(hello) = crate::programs::find_any("hello") else { return false };
-    let default = crate::process::default_page_limit();
+    let default = crate::process::default_page_limit(crate::mm::frame::Account::Apps);
     let mut limits = [0; 3];
     let mut status = None;
     // `hello` prints a line: keep it out of the console (and the `--json` output).
