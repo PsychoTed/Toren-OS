@@ -59,10 +59,40 @@ pub const OP_BIND: u64 = 3;
 pub const OP_ID: u64 = 4;
 /// Read and remove the child's captured output (ABI 0.30).
 pub const OP_OUTPUT: u64 = 5;
+/// Set or remove (length 0) the [`Label`] of the child, or of the caller itself with handle 0, which
+/// only a Linux program may: it can become another one (`execve`). ABI 0.74.
+pub const OP_LABEL: u64 = 6;
 /// The name every spawned process gets. Never chosen by the caller: kernel
 /// code still recognizes some programs by name (the session launcher's
 /// terminal), and a caller must not be able to pose as one.
 pub const CHILD_NAME: &str = "spawned";
+/// The longest [`Label`].
+pub const LABEL_MAX: usize = 32;
+
+/// What to call a spawned process when showing it to people (DOS-273). It is not to be trusted: the
+/// parent or the program itself chose it, so the kernel compares it with nothing, and whoever shows it
+/// also shows that the process is a spawned one ([`CHILD_NAME`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Label([u8; LABEL_MAX]);
+
+impl Label {
+    pub const NONE: Label = Label([0; LABEL_MAX]);
+
+    /// Printable ASCII, without a space first or last. That leaves out all that is invisible, changes the
+    /// direction of the text or looks like another letter, without tables of Unicode in the kernel.
+    pub fn new(text: &[u8]) -> Option<Label> {
+        let mut label = Label::NONE;
+        label.0.get_mut(..text.len())?.copy_from_slice(text);
+        let printable = text.iter().all(|b| matches!(b, b' '..=b'~'));
+        (printable && text.first() != Some(&b' ') && text.last() != Some(&b' ')).then_some(label)
+    }
+
+    pub fn as_str(&self) -> &str {
+        let len = self.0.iter().position(|&b| b == 0).unwrap_or(LABEL_MAX);
+        core::str::from_utf8(&self.0[..len]).unwrap_or("")
+    }
+}
+
 /// What the parent gets for the child.
 const HANDLE_RIGHTS: u32 = rights::READ | rights::WRITE | rights::GRANT;
 
@@ -530,6 +560,8 @@ fn clone(p: &Process, spawner: u64, request: u64, request_len: u64) -> Result<u3
         }
         child.space().copy_to_user(handles_ptr, &handles[..grants.len() * 4]).map_err(|_| SpawnError::BadRange)?;
         join(p, child, &record);
+        // Still the same program.
+        child.set_label(p.label());
         Ok(())
     };
     let child = process::copy(p, CHILD_NAME, start, init);
@@ -542,10 +574,17 @@ pub fn sys_ctl(handle: u64, op: u64, a: u64, b: u64) -> (u64, u64) {
     let Ok(h) = u32::try_from(handle) else { return (INVALID_HANDLE, 0) };
     let need = match op {
         OP_STATUS | OP_BIND | OP_ID | OP_OUTPUT => rights::READ,
-        OP_KILL => rights::WRITE,
+        OP_KILL | OP_LABEL => rights::WRITE,
         _ => return (INVALID_ARGUMENT, 0),
     };
-    if op != OP_BIND && op != OP_OUTPUT && (a != 0 || b != 0) {
+    // Handle 0 is never a capability.
+    if op == OP_LABEL && h == 0 {
+        return match p.personality() {
+            Personality::Linux => (set_label(&p, Some(&p), a, b), 0),
+            Personality::Native => (CAP_DENIED, 0),
+        };
+    }
+    if !matches!(op, OP_BIND | OP_OUTPUT | OP_LABEL) && (a != 0 || b != 0) {
         return (INVALID_ARGUMENT, 0);
     }
     let ph = match p.caps().object(h, need) {
@@ -563,6 +602,7 @@ pub fn sys_ctl(handle: u64, op: u64, a: u64, b: u64) -> (u64, u64) {
             (OK, 0)
         }
         OP_OUTPUT => read_output(p.space(), &ph.record, a, b),
+        OP_LABEL => (set_label(&p, ph.process.upgrade().as_deref(), a, b), 0),
         _ => {
             if (a == 0) != (b == 0) {
                 return (INVALID_ARGUMENT, 0);
@@ -581,6 +621,21 @@ pub fn sys_ctl(handle: u64, op: u64, a: u64, b: u64) -> (u64, u64) {
             (OK, 0)
         }
     }
+}
+
+/// `OP_LABEL`: the label of `target` is the `len` bytes at `text` in the caller `p`. There is no target
+/// when it has ended, which is not an error.
+fn set_label(p: &Process, target: Option<&Process>, text: u64, len: u64) -> u64 {
+    let mut bytes = [0u8; LABEL_MAX];
+    let Some(to) = usize::try_from(len).ok().and_then(|len| bytes.get_mut(..len)) else { return INVALID_ARGUMENT };
+    if !to.is_empty() && p.space().copy_from_user(text, to).is_err() {
+        return INVALID_ARGUMENT;
+    }
+    let Some(label) = Label::new(to) else { return INVALID_ARGUMENT };
+    if let Some(target) = target {
+        target.set_label(label);
+    }
+    OK
 }
 
 /// `OP_OUTPUT`: copy at most `len` bytes of the child's captured output to

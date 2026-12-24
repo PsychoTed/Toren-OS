@@ -18,7 +18,7 @@ use crate::text::Msg;
 use core::fmt::Write;
 use libtoren::{
     CAPTURE_OUTPUT, Endpoint, Error, ExitStatus, Handle, SpawnGrant, clock_get, launch, process_id,
-    process_output, process_spawn, rights,
+    process_label, process_output, process_spawn, rights,
 };
 use libtoren::{Deadline, keys};
 use toren_settings::{Key, Zone};
@@ -193,6 +193,7 @@ impl Shell {
         let started = self.spawner.ok_or(Error::CapDenied).and_then(|spawner| {
             let (image, len) = launch::image(launcher, name)?;
             let child = process_spawn(spawner, image.handle(), len, CAPTURE_OUTPUT, &[], args)?;
+            let _ = process_label(child.handle(), name);
             Ok((process_id(child.handle())?, child))
         });
         let Ok((pid, child)) = started else {
@@ -339,6 +340,7 @@ impl Shell {
         let spawner = self.spawner.ok_or(Error::CapDenied)?;
         let (image, len) = launch::image(launcher, name)?;
         let child = process_spawn(spawner, image.handle(), len, 0, grants, args)?;
+        let _ = process_label(child.handle(), name);
         process_id(child.handle())
     }
 

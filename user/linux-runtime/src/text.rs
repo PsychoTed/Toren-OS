@@ -53,9 +53,43 @@ pub fn for_console(text: &str) -> String {
     text.replace('\x08', "\x1b[D")
 }
 
+/// A program's `name` as Toren takes it (`libtoren::own_label`), at most `longest` characters: `?` for each character that is not printable
+/// ASCII. Never empty, or the program would keep the name of the one that it was before `execve`.
+pub fn label(name: &[u8], longest: usize) -> String {
+    let is_start = |byte: &&u8| !matches!(byte, 0x80..=0xbf);
+    let name = name.trim_ascii().iter().filter(is_start);
+    let mut label: String = name
+        .map(|&byte| match byte {
+            b' '..=b'~' => char::from(byte),
+            _ => '?',
+        })
+        .take(longest)
+        .collect();
+    label.truncate(label.trim_end().len());
+    if label.is_empty() {
+        label.push('?');
+    }
+    label
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_program_has_a_label() {
+        let label = |name: &[u8]| label(name, 32);
+        assert_eq!(label(b"Web Content"), "Web Content");
+        assert_eq!(label("räksmörgås".as_bytes()), "r?ksm?rg?s");
+        // Cut in the middle of a character, as Linux does.
+        assert_eq!(label(b"14 characters.\xc3"), "14 characters.?");
+        assert_eq!(label(b" a\n\x1b[1mb "), "a??[1mb");
+        for nothing in [&b""[..], b"  ", b"\x80"] {
+            assert_eq!(label(nothing), "?");
+        }
+        let cut = [[b'x'; 31].as_slice(), b" y"].concat();
+        assert_eq!(label(&cut), "x".repeat(31));
+    }
 
     #[test]
     fn sequences_can_come_in_pieces() {

@@ -8,7 +8,8 @@ USER_FEATURES=gui-control-server/test-menu-trace` (tools/app-ci.py runs it).
 1. From the Apps menu it has the grant `usage`: both cores of the computer, its memory, and the programs that run,
    itself among them, using some of the processor.
 2. A click selects a program, whose share is then under the graphs.
-3. A program that the shell runs turns up and is gone when it has ended, and a second shell is a second copy in the
+3. A program that the shell runs turns up with its name, but not as one of Toren's own, and is gone when it has
+   ended, and a second shell is a second copy in the
    same row.
 4. Started from the shell it has no such grant, and the window says so instead of showing anything.
 
@@ -69,7 +70,7 @@ def check(iso, picture):
         print("usage: a selected program has its share under the graphs")
 
         toren.shell("run ticker")
-        started = lambda nodes: [row for row in rows(nodes) if re.match(r"Program \d+$", row[0])]
+        started = lambda nodes: [row for row in rows(nodes) if row[:2] == ["ticker", "Program"]]
         toren.wait(started, timeout=60)
         toren.wait(lambda nodes: not started(nodes), timeout=60)
         print("usage: a program is there while it runs")

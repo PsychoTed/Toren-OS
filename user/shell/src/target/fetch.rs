@@ -6,7 +6,7 @@ use super::{NORMAL, RED, Shell};
 use crate::text::Msg;
 use core::fmt::Write;
 use libtoren::{Error, ExitStatus, KILL_ON_CLOSE, OwnedHandle, SpawnGrant, launch, rights};
-use libtoren::{Handle, process_spawn};
+use libtoren::{Handle, process_label, process_spawn};
 use toren_net::protocol as np;
 use toren_net::web::page;
 
@@ -63,6 +63,8 @@ impl Shell {
             flags: 0,
         }];
         let image = image.handle();
-        process_spawn(spawner, image, length, KILL_ON_CLOSE, &grants, address)
+        let child = process_spawn(spawner, image, length, KILL_ON_CLOSE, &grants, address)?;
+        let _ = process_label(child.handle(), PROGRAM);
+        Ok(child)
     }
 }

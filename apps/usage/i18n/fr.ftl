@@ -37,6 +37,7 @@ started-program = Programme { $n }
 linux-program = Programme Linux { $n }
 type-kernel = Système
 type-toren = Toren
+type-other = Programme
 type-linux = Linux
 ascending = Plus petits d'abord
 descending = Plus grands d'abord

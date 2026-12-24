@@ -857,6 +857,26 @@ pub fn process_id(process: Handle) -> Result<u64, Error> {
     call(38, [process.raw().into(), 4, 0, 0, 0, 0])
 }
 
+/// The longest label of a process ([`process_label`]).
+pub const LABEL_MAX: usize = 32;
+
+/// What `ps` and the Performance app call the child (`process_ctl` 6, needs `WRITE`, ABI 0.74): at most
+/// [`LABEL_MAX`] printable ASCII characters, without a space first or last. Nothing else uses it. An
+/// empty one removes it.
+pub fn process_label(process: Handle, label: &str) -> Result<(), Error> {
+    label_of(process.raw().into(), label)
+}
+
+/// [`process_label`] for this process, which has the personality [`LINUX`].
+pub fn own_label(label: &str) -> Result<(), Error> {
+    label_of(0, label)
+}
+
+fn label_of(process: u64, label: &str) -> Result<(), Error> {
+    let (text, len) = (label.as_ptr() as u64, label.len() as u64);
+    call(38, [process, 6, text, len, 0, 0]).map(|_| ())
+}
+
 /// Take the captured output of a child spawned with [`CAPTURE_OUTPUT`]
 /// (`process_ctl` 5, ABI 0.30): at most `buf.len()` bytes, removed from the
 /// kernel's copy. Returns the bytes written and whether any output was ever

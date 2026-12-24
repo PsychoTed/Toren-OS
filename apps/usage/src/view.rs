@@ -67,7 +67,8 @@ fn whole_percent(share: u64) -> i64 {
     ((share + 5) / 10) as i64
 }
 
-/// The name to show. A Linux program chooses its own, so nothing in it may be invisible.
+/// The name to show. Programs choose some of them, so nothing in it may be invisible, and the type beside it says which
+/// are Toren's own.
 fn name(program: &Program) -> Text {
     let numbered = |id: MsgId, n: u64| Text::id(id).with("n", alloc::format!("{n}"));
     match (program.kind, program.number) {
@@ -292,6 +293,7 @@ fn table<'a, S: Source>(usage: &Usage<S>, now: &'a Reading) -> Element<'a, Msg> 
         let kind = match program.kind {
             Kind::Kernel => ids::TYPE_KERNEL,
             Kind::Toren => ids::TYPE_TOREN,
+            Kind::Other => ids::TYPE_OTHER,
             Kind::Linux => ids::TYPE_LINUX,
         };
         let count = |n: u64| {

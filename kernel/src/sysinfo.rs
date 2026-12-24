@@ -410,7 +410,9 @@ fn processes(out: &mut Out) {
                 .u64(pages.saturating_mul(4))
                 .u32(p.threads())
                 .u32(personality)
-                .str(p.name(), 32),
+                .str(p.name(), 32)
+                // Whatever the parent or the program itself says (ABI 0.74): only to show.
+                .str(p.label().as_str(), 32),
         );
     }
     for th in crate::sched::list() {

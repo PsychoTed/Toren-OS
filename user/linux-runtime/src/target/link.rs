@@ -8,9 +8,13 @@
 use super::NOT_STARTED;
 use super::host::FileService;
 use crate::files::Disk;
+use crate::text::label;
 use alloc::vec::Vec;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE, Packet, header};
-use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, exit};
+use libtoren::{
+    Deadline, Endpoint, Error, Handle, LABEL_MAX, Message, Notification, OwnedHandle, exit,
+    own_label,
+};
 use toren_linux::shared::{Channel, Member, add_entry, enter, is_in_memory, is_system};
 use toren_linux::{
     About, Children, Entry, Files, HostError, Info, Kind, Known, Lock, LockOwner, Metadata, News,
@@ -414,6 +418,8 @@ impl Files for Shared {
 impl Processes for Shared {
     fn introduce(&mut self, about: &About) {
         self.member.introduce(about);
+        // Toren shows it too, and the program runs just as well if it does not.
+        let _ = own_label(&label(&about.name, LABEL_MAX));
     }
 
     fn known(&mut self, pid: u32) -> Option<Known> {

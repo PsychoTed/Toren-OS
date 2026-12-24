@@ -41,6 +41,7 @@ started-program = Program { $n }
 linux-program = Linux program { $n }
 type-kernel = System
 type-toren = Toren
+type-other = Program
 type-linux = Linux
 ascending = Smallest first
 descending = Largest first
