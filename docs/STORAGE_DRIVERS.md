@@ -105,7 +105,8 @@ details follow the AHCI 1.3.1 specification; Linux `libahci` and FreeBSD
   to 10 s to clear BSY after spin-up. Ports other than the one in use are
   stopped again. Completion is the controller's MSI through
   `pci_irq_bind`; a controller without MSI or MSI-X is polled. Every
-  command has a 5 s timeout; errors print `PxIS`, `PxTFD` and `PxSERR`.
+  command has a 5 s timeout, a flush 15 s (DOS-272, as in the virtio-blk
+  and NVMe drivers); errors print `PxIS`, `PxTFD` and `PxSERR`.
   Logical sectors of 512 and 4096 bytes are accepted (IDENTIFY words 106,
   117-118); `FLUSH CACHE EXT`, or `FLUSH CACHE` when EXT is missing.
 * The driver reports each disk's model, serial and size. It reports no

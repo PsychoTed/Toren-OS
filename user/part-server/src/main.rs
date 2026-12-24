@@ -79,8 +79,8 @@ mod target {
     /// The scratch window (the partition table's sectors). Nothing else is mapped there.
     const SCRATCH_VA: u64 = 0x3800_0000;
     /// How long one request to the driver may take. The driver's own device timeouts are
-    /// shorter (2-5 s per device request, four of them for a full window); the file service
-    /// waits 30 s for this server.
+    /// shorter (5 s per device request, four of them for a full window, and 15 s for a flush);
+    /// the file service waits 30 s for this server.
     const REQUEST_TIMEOUT_NS: u64 = 20_000_000_000;
 
     fn run(start: Startup<'_>) -> u32 {

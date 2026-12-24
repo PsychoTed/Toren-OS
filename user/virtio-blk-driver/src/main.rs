@@ -48,7 +48,10 @@ mod target {
     const BAR_VA: u64 = 0x3200_0000;
     const BAR_WINDOW: u64 = 0x10_0000;
     const DMA_VA: u64 = 0x3400_0000;
-    const REQUEST_TIMEOUT_NS: u64 = 2_000_000_000;
+    const REQUEST_TIMEOUT_NS: u64 = 5_000_000_000;
+    /// A flush waits for all that the disk still has to write, which takes much longer than one
+    /// request on a slow or busy disk (DOS-272). Shorter than what `part-server` waits (20 s).
+    const FLUSH_TIMEOUT_NS: u64 = 15_000_000_000;
     /// How long an interrupt may trail its request's completion. MSI-X is
     /// posted: the used index can move before the kernel has taken the
     /// interrupt (DOS-182).
@@ -414,7 +417,12 @@ mod target {
             // Block on the queue interrupt until the used index moves. A
             // bit left from an earlier request only causes one recheck.
             let irq = self.irq.ok_or("no queue interrupt")?;
-            let deadline = clock_get().map_err(|_| "clock")? + REQUEST_TIMEOUT_NS;
+            let limit = if kind == REQUEST_FLUSH {
+                FLUSH_TIMEOUT_NS
+            } else {
+                REQUEST_TIMEOUT_NS
+            };
+            let deadline = clock_get().map_err(|_| "clock")? + limit;
             let mut interrupted = false;
             while dma_read::<u16>(USED + 2) == self.used {
                 if self.status() & NEEDS_RESET != 0 {

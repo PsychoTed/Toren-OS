@@ -54,6 +54,9 @@ mod target {
     const MMIO_VA: u64 = 0x3200_0000;
     const DMA_VA: u64 = 0x3400_0000;
     const COMMAND_TIMEOUT_NS: u64 = 5_000_000_000;
+    /// A flush waits for all that the disk still has to write, which takes much longer than one
+    /// request on a slow or busy disk (DOS-272). Shorter than what `part-server` waits (20 s).
+    const FLUSH_TIMEOUT_NS: u64 = 15_000_000_000;
     /// How long an interrupt may trail its command's completion (MSI-X is
     /// posted), as in the AHCI driver (DOS-182).
     const LATE_IRQ_NS: u64 = 100_000_000;
@@ -261,7 +264,13 @@ mod target {
             self.regs
                 .write(l::doorbell(stride, queue_id, false), u32::from(tail));
 
-            let deadline = now()? + COMMAND_TIMEOUT_NS;
+            let flush = io && command[0] as u8 == l::IO_FLUSH;
+            let deadline = now()?
+                + if flush {
+                    FLUSH_TIMEOUT_NS
+                } else {
+                    COMMAND_TIMEOUT_NS
+                };
             let mut interrupted = false;
             let entry = loop {
                 let queue = if io { &self.io } else { &self.admin };
