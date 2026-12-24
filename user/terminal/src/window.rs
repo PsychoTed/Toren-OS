@@ -23,6 +23,7 @@ use toren_gui_proto::{
     ClientEvent, ClientMessage, CompositorEvent, CompositorMessage, Damage, MAX_ENCODED, Rejection,
     toolkit::WindowEndpoint,
 };
+use toren_keymap::Layout;
 
 /// Longest sleep while nothing happens. Everything wakes the loop by
 /// itself; this is how soon it notices that the compositor has died.
@@ -121,9 +122,8 @@ pub fn run(start: Startup<'_>, gui: Handle, host: Handle) -> Result<(), &'static
         ended: false,
     };
     let mut keys = Keys::default();
-    if start.args() == "se" {
-        keys.set_swedish();
-    }
+    let started_with = Layout::from_name(start.args()).unwrap_or_default();
+    keys.set_layout(crate::theme::chosen_layout().unwrap_or(started_with));
     let screen = &raw mut SCREEN;
     // SAFETY: only this entry owns the screen; its scrollback stays off the
     // small user stack.
@@ -374,6 +374,10 @@ fn run_window(
     let mut theme = crate::theme::selected();
     loop {
         let mut busy = false;
+        // One chosen while the window is open applies to the next key.
+        if let Some(layout) = crate::theme::chosen_layout() {
+            keys.set_layout(layout);
+        }
         if crate::theme::selected() != theme {
             theme = crate::theme::selected();
             shown.forget();

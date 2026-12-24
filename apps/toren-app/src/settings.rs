@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The user's theme and language (ADR-0028), as the terminal follows its
+//! The user's theme, language and keyboard layout (ADR-0028), as the terminal follows its
 //! theme (`user/terminal/src/theme.rs`): read once at start, then a
 //! watcher thread holds one `watch` call open and signals [`CHANGED`] on
 //! the window's notification when either changes, so `theme set` and
@@ -8,8 +8,10 @@
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use libtoren::{Deadline, Endpoint, Error, Handle, Notification, clock_get};
+use toren_gui::app::Layout;
 use toren_settings::{
-    Client, ClientError, Language, MAX_WATCH_NS, Palette, Status, ThemeCache, Zone, local_zone,
+    Client, ClientError, Key, Language, MAX_WATCH_NS, Palette, Status, ThemeCache, Value, Zone,
+    local_zone,
 };
 
 /// The window's notification bit for a theme or language change.
@@ -22,10 +24,36 @@ const CALL_NS: u64 = 500_000_000;
 static THEME: ThemeCache = ThemeCache::empty();
 static NOTIFY: AtomicU32 = AtomicU32::new(0);
 static REVISION: AtomicU64 = AtomicU64::new(0);
+/// The layout the program was started with, and the one the user has chosen, if any: numbers of
+/// [`number`].
+static STARTED_WITH: AtomicU32 = AtomicU32::new(0);
+static CHOSEN: AtomicU32 = AtomicU32::new(0);
 
-/// The selected theme and language, and the time zone, compared to notice a change.
-pub fn selected() -> (u32, Zone) {
-    (THEME.generation(), local_zone())
+/// Zero is no layout.
+fn number(layout: Option<Layout>) -> u32 {
+    match layout {
+        None => 0,
+        Some(Layout::Swedish) => 2,
+        Some(_) => 1,
+    }
+}
+
+/// The selected theme and language, the time zone and the keyboard layout, compared to notice a
+/// change.
+pub fn selected() -> (u32, Zone, Layout) {
+    (THEME.generation(), local_zone(), keyboard())
+}
+
+/// The keyboard layout in use.
+pub fn keyboard() -> Layout {
+    let chosen = match CHOSEN.load(Ordering::Acquire) {
+        0 => STARTED_WITH.load(Ordering::Acquire),
+        chosen => chosen,
+    };
+    match chosen {
+        2 => Layout::Swedish,
+        _ => Layout::Us,
+    }
 }
 
 /// The toolkit palette of the selected theme: the same roles by name.
@@ -65,9 +93,10 @@ pub fn language() -> &'static str {
     }
 }
 
-/// Read the selected theme and language once, then follow changes from a
-/// thread. An unreachable service leaves the defaults and no watcher.
-pub fn start(settings: Option<Handle>, completion: Notification, program: &str) {
+/// Read the selected theme, language and layout once, then follow changes from a
+/// thread. An unreachable service leaves the defaults, with the layout `args`, and no watcher.
+pub fn start(settings: Option<Handle>, completion: Notification, program: &str, args: &str) {
+    STARTED_WITH.store(number(Layout::from_name(args)), Ordering::Release);
     let Some(handle) = settings else { return };
     REVISION.store(
         load(Client(Endpoint(handle))).unwrap_or(0),
@@ -103,6 +132,10 @@ fn load(client: Client) -> Option<u64> {
     let (snapshot, revision) = client.appearance(deadline).ok()?;
     // Before the theme: `toren_time::local` in the app is right from the first frame.
     client.load_zone(deadline);
+    if let Ok((Value::Keymap(keymap), _)) = client.get(Key::Keymap, deadline) {
+        let layout = keymap.code().and_then(Layout::from_name);
+        CHOSEN.store(number(layout), Ordering::Release);
+    }
     THEME.publish(snapshot);
     Some(revision)
 }

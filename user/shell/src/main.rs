@@ -528,6 +528,8 @@ mod target {
         system_info: Option<Handle>,
         launcher: Option<Handle>,
         settings: Option<Handle>,
+        /// The saved language and keyboard layout that this shell last followed.
+        followed: (toren_settings::Language, toren_settings::Keymap),
         /// The network capability (`net`, `ping`).
         net: Option<Handle>,
         /// Names the Wi-Fi network to the driver VM, if there is one.
@@ -616,6 +618,7 @@ mod target {
             return 1;
         };
         shell.apply_saved_log_choice(args);
+        shell.follow_settings();
         // The greeting under the kernel's boot banner, in the user's language.
         if !shell.script {
             let (motd, help) = (shell.t(Msg::Motd), shell.t(Msg::TypeHelp));
@@ -636,6 +639,7 @@ mod target {
                 shell.script_json(line.as_str().trim());
             } else {
                 let line = shell.read_line();
+                shell.follow_settings();
                 shell.history.add(&line);
                 shell.execute(line.as_str());
             }
@@ -695,6 +699,7 @@ mod target {
                 system_info: startup.capability("system-info"),
                 launcher: startup.capability("launcher"),
                 settings: startup.capability("settings"),
+                followed: (toren_settings::Language::Auto, toren_settings::Keymap::Auto),
                 net: startup.capability("net"),
                 wifi: startup.capability("wifi"),
                 info_buf: info::buffer(),
@@ -995,7 +1000,7 @@ mod target {
         fn lang(&mut self, args: &str) {
             if let Some(l) = Lang::from_code(args) {
                 self.lang = l;
-                self.save_language(l.code());
+                self.save_choice(toren_settings::Key::Language, l.code());
             } else if !args.is_empty() {
                 out!(
                     self,

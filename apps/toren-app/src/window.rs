@@ -95,19 +95,19 @@ pub fn serve(
         return fail(program, "no memory for the heap");
     }
     let settings = start.capability("settings-read");
-    // The kernel passes the keyboard layout as the argument, as to the
+    // The kernel passes its keyboard layout as the argument, as to the
     // terminal.
-    let keyboard = Layout::from_name(start.args()).unwrap_or_default();
+    let mut args = String::new();
+    args.push_str(start.args());
     let main = move || {
         let Ok(wake) = Notification::create() else {
             return fail(program, "no notification");
         };
         let notify = Notification(wake.handle());
-        crate::settings::start(settings, notify, program);
+        crate::settings::start(settings, notify, program, &args);
         let code = main(Host {
             program,
             translations,
-            keyboard,
             notify,
         });
         drop(wake);
@@ -143,7 +143,6 @@ pub fn serve(
 pub struct Host {
     program: &'static str,
     translations: &'static [(&'static str, &'static str)],
-    keyboard: Layout,
     notify: Notification,
 }
 
@@ -190,7 +189,7 @@ fn window<A: App>(
     let environment = Environment {
         language: crate::settings::language(),
         translations: host.translations,
-        keyboard: host.keyboard,
+        keyboard: crate::settings::keyboard(),
         palette: crate::settings::palette(),
         fonts: Vec::new(),
     };
@@ -207,6 +206,7 @@ fn window<A: App>(
         program: host.program,
         notify: host.notify,
         selected: crate::settings::selected(),
+        page_asked: false,
         frames: 0,
         #[cfg(feature = "test-trace")]
         traced: String::new(),
@@ -243,7 +243,8 @@ fn window<A: App>(
 struct State {
     program: &'static str,
     notify: Notification,
-    selected: (u32, toren_settings::Zone),
+    selected: (u32, toren_settings::Zone, Layout),
+    page_asked: bool,
     frames: u64,
     #[cfg(feature = "test-trace")]
     traced: String,
@@ -551,6 +552,14 @@ fn run_window<A: App>(
         CompositorEvent::Activity { focused, minimized } => ui.set_activity(focused, minimized),
         _ => return Err(Error::InvalidArgument),
     }
+    // Only once: after a restart of the desktop the user is where they were.
+    if !state.page_asked {
+        state.page_asked = true;
+        match request(ep, ClientEvent::AskPage)? {
+            CompositorEvent::Page(page) => ui.set_page(page.as_str()),
+            _ => return Err(Error::InvalidArgument),
+        }
+    }
     // The app's data folder (GUI-115): asked once; again on a new
     // connection if the old one never answered.
     let mut data_serial = None;
@@ -584,6 +593,7 @@ fn run_window<A: App>(
         if selected != state.selected {
             state.selected = selected;
             ui.set_palette(crate::settings::palette());
+            ui.set_keyboard(crate::settings::keyboard());
             // The app's own files parsed at start, so this cannot fail.
             let _ = ui.set_language(crate::settings::language());
         }

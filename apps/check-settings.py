@@ -27,6 +27,11 @@ Then the page Logs, in a computer with a USB mouse, keyboard and stick, and a di
 And the page Date and time, on the same computer after its restart:
 
 10. Typing "stock" and Enter makes Stockholm the time zone for all of Toren.
+
+And the page Language and keyboard, on a disk:
+
+11. The Apps menu opens the page itself. A press on Swedish changes the layout in this window and in the
+    shell, and one on Svenska the language. Both are there after a restart, also in the text console.
 """
 import os
 import pathlib
@@ -143,6 +148,46 @@ def check_time(toren):
     print("Settings: typing a city and Enter chooses the time zone")
 
 
+def shown(toren, text):
+    """Wait until a text of the page is `text`."""
+    toren.wait(lambda nodes: any(n.name == text for n in nodes))
+
+
+def check_language(iso, folder):
+    disk = os.path.join(folder, "language-disk")
+    with Toren(iso, disk=disk) as toren:
+        toren.shell("session --desktop gui-control-server")
+        toren.wait_serial(b"gui-launcher: ready", timeout=90)
+        toren.app = "settings"
+        mark = len(toren.transcript)
+        # The third group, and its first entry.
+        for name in ("meta_l", "left", "down", "down", "right", "ret"):
+            toren.key(name)
+            time.sleep(0.5)
+        shown(toren, "Type here to try the keyboard: |")
+        toren.key("bracket_left")
+        shown(toren, "Type here to try the keyboard: [|")
+        focus(toren, "Swedish")
+        toren.key("ret")
+        toren.wait(lambda nodes: any(n.name == "Swedish" and "selected" in n.flags for n in nodes))
+        toren.key("bracket_left")
+        shown(toren, "Type here to try the keyboard: [\u00e5|")
+        print("Settings: the menu opens the page, and a new layout applies in the open window")
+        focus(toren, "Svenska")
+        toren.key("ret")
+        shown(toren, "Skriv h\u00e4r f\u00f6r att pr\u00f6va tangentbordet: [\u00e5|")
+        mark = len(toren.transcript)
+        command(toren, "locale --json")
+        wait_text(toren, mark, b'"lang":"sv","keymap":"se"')
+        print("Settings: the shell follows the language and the layout")
+    with Toren(iso, disk=disk) as toren:
+        command(toren, "locale --json")
+        wait_text(toren, 0, b'"lang":"sv","keymap":"se"')
+        toren.launch("settings")
+        toren.wait_for("Button", "Spr\u00e5k")
+        print("Settings: both are there after a restart")
+
+
 def wait_usb_input(toren, mark=0):
     """Until the USB driver that starts after `mark` has both the keyboard and the mouse."""
     wait_text(toren, mark, b"USB: keyboard driver")
@@ -221,6 +266,7 @@ def check_logs(iso, folder):
 
 def main(iso):
     with tempfile.TemporaryDirectory(prefix="toren-settings-") as folder:
+        check_language(iso, folder)
         check_logs(iso, folder)
     check_themes(iso)
 

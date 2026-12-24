@@ -21,7 +21,7 @@ use libtoren::{
     process_output, process_spawn, rights,
 };
 use libtoren::{Deadline, keys};
-use toren_settings::Zone;
+use toren_settings::{Key, Zone};
 
 macro_rules! out {
     ($s:expr, $($arg:tt)*) => {{ let _ = write!($s.out, $($arg)*); }};
@@ -546,7 +546,7 @@ impl Shell {
         }
     }
 
-    /// `keymap [se|us]`: set the console keyboard layout, or show it.
+    /// `keymap [se|us]`: set the keyboard layout, or show the console's.
     pub(super) fn keymap(&mut self, args: &str) {
         let Some(launcher) = self.launcher() else {
             return;
@@ -559,6 +559,9 @@ impl Shell {
         let Some((code, n)) = self.current_keymap(launcher, wanted.map(|(c, _)| *c)) else {
             return;
         };
+        if let Some((code, _)) = wanted {
+            self.save_choice(Key::Keymap, code);
+        }
         self.print_keymap(core::str::from_utf8(&code[..n]).unwrap_or("?"));
         if wanted.is_none() {
             out!(self, "{}", self.t(Msg::Available));
