@@ -337,6 +337,18 @@ flag. It is the first part of ADR-0039's step 5, and the only one that is approv
 
 Self-tests `on_demand`, `on_demand_smp` (touches against changes and unmapping on several CPUs) and `user_demand` (`elftest`).
 
+## Pages that are filled before anybody sees them (`mem_map` with bit 3, ABI 0.75)
+
+`AddressSpace::map_filled` is `map_new` with one step more ([ADR-0061](adr/0061-files-are-loaded-when-a-program-touches-them.md)). The
+Linux runtime uses it to load a part of a file while other threads of the program run.
+
+- **The copy** is made to pages that are not in any table yet, without the space's lock. `copy_from_user` takes the lock for each page
+  of the source. If another thread has unmapped it by then, the new pages go back and nothing is mapped.
+- **Code** gets its access under the lock, right after the entry is made. The page was never writable in the program. A core that saw the entry
+  before that knows it as one that cannot be executed, faults, waits for the lock in `touch` and goes on.
+- **At most 1 MiB** (`MAX_FILLED`) in one call.
+- Self-tests: `map_filled`, and `user_code` for the capability and what is refused.
+
 ## Pages shared until somebody writes (`process_clone`, ABI 0.58)
 
 `AddressSpace::copy` makes a new space with the caller's own pages, for a Linux program that starts a copy of itself
@@ -367,7 +379,8 @@ turn them into code (see below). The rules:
 - **Only pages from `mem_map` can change.** They carry a software bit in the page table entry
   (`CHANGEABLE`), which nothing else sets and `mem_read_only` clears. A page that nobody thought of is
   therefore refused.
-- **They are never executable from the start.** `mem_map` refuses execute, also with the capability.
+- **Empty pages are never executable from the start.** `mem_map` refuses execute, also with the capability, unless it fills
+  the pages itself (below).
 - **No access is an entry that is not present** but keeps the page. A present entry without `U` would
   also stop the program, but SMAP stops the kernel only at pages with `U`. Such an entry holds the address of
   a page that still belongs to the process, so L1TF reveals nothing of others.

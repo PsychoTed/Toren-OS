@@ -208,10 +208,11 @@ Toren `tfs-server` owns that memory, in parts of 64 KiB ([ADR-0052](adr/0052-the
   of one is always copied. A copy does not show what others change in the file later.
 * What a program stores there is on the disk after `fsync`, `msync` or `sync`, when no program has the file any more, or when
   other changes are saved. Reading the file shows it at once.
-* After the end of the file there are zeros. On Linux whole pages there give `SIGBUS`.
+* After the end of the file there are zeros. On Linux whole pages there give `SIGBUS`, and here only in private mappings of more
+  than 256 KiB.
 
-Known differences from Linux, accepted for now: access times are not kept (like `noatime`), a private mapping is a copy
-made at `mmap`, a shared mapping cannot grow (`mremap`) or hold code that others see change, and `fallocate` only makes a file longer: it
+Known differences from Linux, accepted for now: access times are not kept (like `noatime`), a private mapping of
+at most 256 KiB is a copy made at `mmap`, the file of a program that runs can be written to (`ETXTBSY`), a shared mapping cannot grow (`mremap`) or hold code that others see change, and `fallocate` only makes a file longer: it
 checks that there is room on the disk, but sets none aside.
 
 **Files in memory** (`memfd_create`) are what graphical programs share their pictures in. They belong to the service that the
@@ -479,8 +480,9 @@ The library loads the program and the loader that it names (`ld.so`) and starts 
 rest with ordinary calls: it opens the libraries in the program's own file tree and maps them. The C library
 is always the program's own, so there is no list of supported versions.
 
-A private mapping is filled when it is made. Every program that is started has its own copy of glibc in memory.
-Only copies made by `fork` share it.
+A private mapping of at most 256 KiB is filled when it is made. A longer one is loaded when the program touches it, 64 KiB at a time
+([ADR-0061](adr/0061-files-are-loaded-when-a-program-touches-them.md)). Every program that is started has its own copy of what it
+uses of glibc. Only copies made by `fork` share it.
 
 A program may ask for memory that it can both write and execute, but a page never allows both at once (W^X). It starts
 writable. When the program executes it, the processor reports a fault, and the library turns that page into code; when
@@ -529,7 +531,8 @@ None of these is only for Linux; [API.md](API.md) lists most of them for native 
 8. **Mapping files**, in two parts:
    * (a) *A program makes its own pages executable*, behind a capability, never writable at the same time: *done (ABI 0.56,
      [ADR-0047](adr/0047-code-made-while-a-program-runs.md))*. The runtime fills pages from a file and then turns them into
-     code, which is enough for `ld.so`, `execve` and programs that make code themselves.
+     code, which is enough for `ld.so`, `execve` and programs that make code themselves. Since ABI 0.75 the kernel can also make
+     pages that are already filled, so that long files are loaded when they are touched (ADR-0061).
    * (b) *Several programs map the same pages of a file*, as `wineserver` does to tell the Windows programs things: *done
      (ABI 0.61, parts of an object in `mem_map_object`, [ADR-0052](adr/0052-the-file-service-owns-shared-file-pages.md))*.
 9. **The time page** (requirement 4): *the need for it is met (ABI 0.70)*. A program gets the processor's counter's rate and

@@ -79,7 +79,7 @@ File service codes: `NOT_FOUND` → `NotFound`, `EXISTS` → `AlreadyExists`, `N
 | global allocator for `alloc`/`Vec` | `mem_map` (4), `mem_unmap` (5) | library (each program brings its own heap today) |
 | `MemoryObject::new(pages)`, map, share | `mem_create` (21), `mem_map_object` (22) | partial: map is unsafe raw; at most 1024 objects mapped per process |
 | change protection (none, `R`, `R` + `W`) | `mem_protect` (50) | partial: unsafe raw call only |
-| executable mappings (loaders, JIT per ADR-0015) | `mem_protect` (50) with a `new-code` capability | only for Linux programs (ABI 0.56, ADR-0047); native programs get `NOT_SUPPORTED` |
+| executable mappings (loaders, JIT per ADR-0015) | `mem_protect` (50), or `mem_map` (4) that fills the pages, with a `new-code` capability | only for Linux programs (ABI 0.56 and 0.75, ADR-0047, ADR-0061); native programs get `NOT_SUPPORTED` |
 | copy-on-write clone of an object | ADR-0017 requirement 5 | missing (kernel) |
 | memory usage / quota left | query call | missing (kernel); a program can have all the memory that the system's reserve leaves (ADR-0039) |
 

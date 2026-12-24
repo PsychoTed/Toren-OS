@@ -128,7 +128,8 @@ of the shipped kernel (when decided: 380 KiB with self-tests, 272 KiB without).
   right after a change, and with a last access that must end the program. QEMU's TCG looks up a page again before it
   faults, so a missing shootdown after added access would show only in the count, under KVM or on hardware.
   `user_code` does the same with code (ADR-0047): what is refused, in a native program everything, then new code in the same
-  place 1000 times, which two threads run, and a last access that must end the program.
+  place 1000 times, which two threads run, and a last access that must end the program. It also makes pages that are filled from the
+  start (ADR-0061), and `map_filled` checks from the kernel that a bad source leaves nothing behind.
   `user_upcall` sends a program's faults to a handler in the same process (ADR-0049): eleven faults of different kinds with
   every register checked, 300 interruptions of a loop, some by another thread and some at a time, and that none comes while the
   handler's own code runs. A fault in the handler and an area that cannot be written end the program, and without a
@@ -950,7 +951,7 @@ of the address space equal to what the host really mapped, over random sequences
 runs leave (kind, permissions, contents). A row of about 75 BusyBox commands, each starting with what the
 one before it left, shows that ordinary tools work; BusyBox (GPL) is only run, from the package
 `busybox-static`. `signals` prints what signal handlers see and how waits end, and `pipes` what pipes
-answer. `timers` does it for `timerfd`, `watching` for `inotify`, `asking` for calls about users, priorities and locked memory, `stopping` for programs that stop and go on, also at a terminal,
+answer. `timers` does it for `timerfd`, `watching` for `inotify`, `asking` for calls about users, priorities and locked memory, `stopping` for programs that stop and go on, also at a terminal, `later` for files that are loaded when the program touches them (threads, a signal handler, `fork`, a file that is cut off),
 `processes` for `fork`, `wait4`, `execve`, groups and the signals between programs, and
 `threads` for threads (also 200 at once), `futex` and signals to one thread, `sockets` for pairs of sockets, `eventfd`, `select` and
 `epoll`, `names` for sockets that programs find by name, `packets` for sockets that keep messages apart, `memfd` for files in memory and what programs seal them against, `clock` for the clock with and without a system call on several threads, `locks` for file locks, among them four programs that add to one number under a lock. About 40 lines of
