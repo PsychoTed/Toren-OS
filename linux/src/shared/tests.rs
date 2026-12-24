@@ -73,7 +73,7 @@ fn a_process_that_dies() {
     let mut parent = Member::new(near.clone(), PID);
     let root = parent.root();
     let file = Files::create(&mut parent, root, b"file", Kind::File, 0o644).unwrap();
-    let pipe = Pipes::create(&mut parent).unwrap();
+    let pipe = Pipes::create(&mut parent, Flow::Bytes).unwrap();
     // Like the library before `fork`, for one end of the pipe.
     let holds = vec![Hold::End(pipe, End::Write)];
     Pipes::hold(&mut parent, pipe, End::Write);
@@ -81,7 +81,10 @@ fn a_process_that_dies() {
     Pipes::release(&mut parent, pipe, End::Write);
 
     let mut child = Member::new(Near(near.0.clone(), process), pid);
-    let (way, held) = (Pipes::create(&mut child).unwrap(), child.open(0, None));
+    let (way, held) = (
+        Pipes::create(&mut child, Flow::Bytes).unwrap(),
+        child.open(0, None),
+    );
     Files::hold(&mut child, file);
     let open = Open {
         object: Object::File(file),
@@ -152,7 +155,7 @@ fn positions() {
     let shared = |open| near.0.borrow_mut().files().open_state(open).position;
     assert_eq!((shared(kept), shared(sent)), (0, 0));
 
-    let pipe = Pipes::create(&mut parent).unwrap();
+    let pipe = Pipes::create(&mut parent, Flow::Bytes).unwrap();
     Files::hold(&mut parent, file);
     parent.hold_open(sent);
     let message = Open {
@@ -186,9 +189,11 @@ fn positions() {
 fn what_belongs_to_others() {
     let near = group();
     let mut parent = Member::new(near.clone(), PID);
-    let pipe = Pipes::create(&mut parent).unwrap();
+    let pipe = Pipes::create(&mut parent, Flow::Bytes).unwrap();
     let open = parent.open(0, None);
-    let listener = parent.bind(Address::Name(b"x".into())).unwrap();
+    let listener = parent
+        .bind(Address::Name(b"x".into()), Flow::Bytes)
+        .unwrap();
     let (pid, process) = parent.fork(Vec::new()).unwrap();
     let peer = Peer::default();
     for call in [
@@ -225,13 +230,15 @@ fn what_belongs_to_others() {
 fn windows() {
     let near = group();
     let mut program = Member::new(near.clone(), PID);
-    let connect =
-        |program: &mut Member<Near>| program.connect(&Address::WindowServer, Peer::default());
+    let connect = |program: &mut Member<Near>| {
+        program.connect(&Address::WindowServer, Flow::Bytes, Peer::default())
+    };
     assert_eq!(connect(&mut program), Err(HostError::NotFound));
     near.0.borrow_mut().serve_windows().unwrap();
     assert!(!near.0.borrow_mut().windows_have_news());
     let bind = Call::Bind {
         address: Address::WindowServer,
+        flow: Flow::Bytes,
     };
     let answer = near.0.borrow_mut().call(0, &request(PID, &bind));
     assert_eq!(answer, Err(BadRequest));
@@ -320,7 +327,7 @@ fn windows() {
     Files::release(&mut program, text);
     program.flush();
     // The writing end of a pipe goes to a program and back, and the reading end does not.
-    let pipe = Pipes::create(&mut program).unwrap();
+    let pipe = Pipes::create(&mut program, Flow::Bytes).unwrap();
     let mut passed = [End::Read, End::Write]
         .map(|end| {
             Pipes::hold(&mut program, pipe, end);
@@ -407,6 +414,14 @@ fn hold() -> impl Strategy<Value = Hold> {
 /// A process and a program in it, most often the first.
 fn program() -> impl Strategy<Value = (u32, u32)> {
     prop_oneof![3 => Just((0, PID)), 1 => (0..4u32, PID..PID + 6)]
+}
+
+fn flow() -> impl Strategy<Value = Flow> {
+    prop_oneof![
+        Just(Flow::Bytes),
+        Just(Flow::Messages),
+        Just(Flow::Datagrams)
+    ]
 }
 
 fn end() -> impl Strategy<Value = End> {
@@ -502,7 +517,7 @@ fn call() -> impl Strategy<Value = Call<'static>> {
         detail: Detail::None,
     };
     prop_oneof![
-        Just(Call::CreatePipe),
+        flow().prop_map(|flow| Call::CreatePipe { flow }),
         prop::option::of(opened()).prop_map(|file| Call::Open { flags: 0, file }),
         Just(Call::CreateWatcher),
         event().prop_map(Call::Happened),
@@ -519,9 +534,13 @@ fn call() -> impl Strategy<Value = Call<'static>> {
             seals: 0,
             now: 0
         }),
-        address.clone().prop_map(|address| Call::Bind { address }),
+        address.clone().prop_map(|address| Call::Bind {
+            address,
+            flow: Flow::Messages
+        }),
         address.prop_map(|address| Call::Connect {
             address,
+            flow: Flow::Messages,
             from: Peer::default()
         }),
         id.clone().prop_map(|listener| Call::Listen {

@@ -42,7 +42,7 @@ while [ ! -s flag ]; do sleep 1; done; kill $!; wait $!; echo $?
 sh -c 'echo ready > busy; while :; do :; done' &
 while [ ! -s busy ]; do sleep 1; done; kill $!; wait $!; echo $?
 
-for program in processes pipes locks sockets timers names passing watching asking; do
+for program in processes pipes locks sockets timers names passing watching packets asking; do
     echo "-- $program"
     mkdir $program
     cd $program

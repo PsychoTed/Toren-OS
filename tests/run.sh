@@ -1775,6 +1775,7 @@ linux-timers timers static
 linux-names names static
 linux-passing passing static
 linux-watching watching static
+linux-packets packets static
 linux-asking asking static"
     cp tests/linux_shell.sh "$LINUX_SHELL/script"
     mkdir -p "$LINUX_SHELL/usr/bin"

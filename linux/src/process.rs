@@ -475,8 +475,8 @@ impl Process {
         match number {
             nr::__NR_read => self.read(host, a, b, c),
             nr::__NR_write => self.write(host, a, b, c),
-            nr::__NR_readv => self.vectored(host, a, b, c, Self::read),
-            nr::__NR_writev => self.vectored(host, a, b, c, Self::write),
+            nr::__NR_readv => self.readv(host, [a, b, c]),
+            nr::__NR_writev => self.writev(host, [a, b, c]),
             nr::__NR_pread64 => self.pread(host, a, b, c, d),
             nr::__NR_pwrite64 => self.pwrite(host, a, b, c, d),
             nr::__NR_preadv => self.vectored_at(host, [a, b, c, d], Self::pread),
