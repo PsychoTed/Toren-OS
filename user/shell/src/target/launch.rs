@@ -249,12 +249,12 @@ impl Shell {
     /// disk, the code and every outcome itself. The shell never sees the
     /// code, so no script can confirm for the person at the screen.
     pub(super) fn install(&mut self, args: &str) {
-        if self.boot == Boot::Update {
-            let text = self.t(Msg::InstallElsewhere);
-            out!(self, "{text}\n");
-            return;
+        match self.boot {
+            Boot::Install => self.run_installer(args),
+            Boot::Update => out!(self, "{}\n", self.t(Msg::InstallElsewhere)),
+            // The installer is not in this boot (DOS-231).
+            Boot::Normal => out!(self, "{}\n", self.t(Msg::InstallFromStick)),
         }
-        self.run_installer(args);
     }
 
     /// `update [code]`: as `install`, in the "Update Toren OS" boot, where the same installer
