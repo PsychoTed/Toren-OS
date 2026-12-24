@@ -56,7 +56,8 @@ themselves reside in `kernel/src/selftest.rs` (and the modules they test) and ar
 
 `tests/secure_boot.py` starts ISOs in OVMF with Secure Boot on. It makes its own keys for each run, and the firmware trusts only one of them. An ISO
 signed with that key must reach the shell's prompt, also through BIOS. The firmware must refuse an unsigned ISO and one signed with another key. With one byte changed in the
-kernel, in the shell or in `limine.conf`, Limine must refuse. Needs `sbsigntool` and `python3-virt-firmware` besides the usual tools. CI runs it in shard 3.
+kernel, in the shell or in `limine.conf`, Limine must refuse. Then disks as the installer leaves them (`make esp-image` with the key): the usual slot starts, a
+person can choose the other, and a slot with an unsigned Limine is refused and the other version started. A damaged menu starts nothing by itself, and a slot with a changed kernel does not start. Needs `sbsigntool` and `python3-virt-firmware` besides the usual tools. CI runs it in shard 3.
 
 ### Two kernels
 

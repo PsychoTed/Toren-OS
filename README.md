@@ -186,6 +186,7 @@ gui/                         the GUI toolkit library (no_std, tested on the host
 tfs/                         the TFS library (no_std + alloc, tested on Linux)
 linux/                       answers Linux system calls for unmodified Linux programs
 tests/                       the QEMU test runner, budget and metric history
+boot/selector/               the first program on a disk with Secure Boot
 docs/                        all documentation
 apps/                        desktop apps, the file dialog and the app library
 tfs-recovery/                reads a Toren disk from Linux, Windows or macOS
