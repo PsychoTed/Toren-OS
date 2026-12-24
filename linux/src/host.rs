@@ -128,7 +128,7 @@ pub struct OpenState {
 }
 
 /// What a lock on a file belongs to, and so which locks it replaces and when it ends.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum LockOwner {
     /// This program: not its children, and gone when it ends.
     Program,
@@ -140,7 +140,7 @@ pub enum LockOwner {
 
 /// A lock on the bytes from `start` to just before `end`. Several owners can lock the same bytes if
 /// nobody writes.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Lock {
     pub owner: LockOwner,
     pub write: bool,
@@ -156,7 +156,8 @@ pub struct Lock {
 /// a folder that was removed (`NotFound`).
 pub trait Files {
     fn root(&mut self) -> Node;
-    fn lookup(&mut self, folder: Node, name: &[u8]) -> Result<Node, HostError>;
+    /// The node with this name and its metadata, which saves the question that always follows.
+    fn lookup(&mut self, folder: Node, name: &[u8]) -> Result<(Node, Metadata), HostError>;
     fn metadata(&mut self, node: Node) -> Result<Metadata, HostError>;
     /// Everything in the folder, in any order, without `.` and `..`.
     fn list(&mut self, folder: Node) -> Result<Vec<Entry>, HostError>;
@@ -544,7 +545,7 @@ pub struct Session {
 }
 
 /// Which children a program waits for.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Children {
     Any,
     Process(u32),
@@ -616,7 +617,7 @@ pub trait Processes {
 }
 
 /// Something to wait for.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Source {
     /// Reading from the console would not wait.
     ConsoleInput,
@@ -743,6 +744,8 @@ pub trait Host {
     fn memory(&mut self) -> [u64; 2];
     /// Whether something can be done with `source` now, without waiting.
     fn is_ready(&mut self, source: Source) -> bool;
+    /// [`Host::is_ready`] comes next for these, so the host can ask others about all of them at once.
+    fn will_ask(&mut self, _sources: &[Source]) {}
     /// Start a thread in the program's memory, with these registers and these bases, and return its
     /// number, which is also its key (see [`Process::thread`](crate::Process::thread)): one that no
     /// program and no thread has. It must not run before the current call has returned.

@@ -85,8 +85,6 @@ pub struct Tracee {
     child: Child,
     /// What this program shares with others.
     member: Member<Shared>,
-    /// How much had changed there when this last looked at what the program waits for.
-    seen: u64,
     /// By the numbers that the library knows.
     threads: BTreeMap<u32, Thread>,
     /// The thread that is stopped and that everything is about, by its number on this Linux.
@@ -160,7 +158,6 @@ impl Tracee {
             current: child.id() as i32,
             child,
             member,
-            seen: 0,
             threads: BTreeMap::new(),
             interrupt_at: u64::MAX,
         };
@@ -714,6 +711,7 @@ pub fn run(
         user,
         cpus: 1,
         hwcap: std::arch::x86_64::__cpuid(1).edx,
+        clock: world::fast_clock(),
         release: "5.15.0-toren",
     };
     let (process, start) = Process::load(&mut host, config, program)?;
@@ -771,7 +769,9 @@ impl Tracee {
         let what = format!("program {} in the library", self.member.pid());
         let limit = TimeLimit::new(self.child.id(), what);
         let status = loop {
+            self.shared().looks_for_signals();
             process.look(&mut self);
+            self.look(&process);
             match self.advance(&mut process) {
                 (_, Some(status)) => break status,
                 (true, None) => {}
@@ -788,6 +788,19 @@ impl Tracee {
         self.member.end(status);
         self.shared().ended();
         status
+    }
+
+    /// Ask the group about everything that the threads wait for.
+    fn look(&mut self, process: &Process) {
+        if !self.shared().sleeps() {
+            self.member.woken();
+        }
+        let waits_for = |key: &u32| process.waits_for(*key).iter().copied();
+        let sources = self.threads.keys().flat_map(waits_for);
+        let sources = sources.filter(|s| !matches!(s, Source::ConsoleInput | Source::Time(_)));
+        // Something in any case, so that this process asks to be woken.
+        let sources = sources.chain([Source::Child(toren_linux::Children::Any, 4)]);
+        self.member.look(&sources.collect::<Vec<_>>());
     }
 
     /// Do what can be done for all threads that are stopped. Returns whether there was something,
@@ -866,10 +879,8 @@ impl Tracee {
 
     /// Wait until a thread stops, or until one that waits may be able to continue.
     fn wait_for_something(&mut self, process: &Process) {
-        let changes = self.member.sleep(self.seen);
-        if changes != self.seen {
+        if self.member.has_news() {
             // Maybe after the library said that none can.
-            self.seen = changes;
             return;
         }
         let is_running = |thread: &&Thread| matches!(thread.state, State::Runs);

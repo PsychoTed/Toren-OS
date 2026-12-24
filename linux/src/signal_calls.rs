@@ -136,6 +136,7 @@ impl Process {
         if self.signals.interrupt() {
             return Err(Errno::EINTR);
         }
+        host.will_ask(sources);
         if sources.iter().any(|source| is_ready(host, *source)) {
             return Ok(true);
         }

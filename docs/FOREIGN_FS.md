@@ -243,9 +243,8 @@ shell `foreign put|mkdir|rm ...`  --spawn-->  fsread (block-ro, tfs, block-fat)
   case `foreign-fs`: `put`, `mkdir`, `rm`, refusals and a `mkdir` through
   the shell on the FAT32 partition, then `fsck.fat -n` and mtools (an
   independent FAT implementation) read the partition back.
-* **Limits.** Timestamps are 1980-01-01 00:00: the kernel's wall clock gives
-  only the time of day, no date (`foreign_fs::set_clock` is ready for when it
-  does). No rename or overwrite yet. Not fuzzed yet: the write path runs
+* **Limits.** Files are dated in UTC, while Windows reads FAT's times as local
+  time; without a clock they are dated 1980-01-01 (DOS-205). No rename or overwrite yet. Not fuzzed yet: the write path runs
   only after the reader has opened the volume, but a damaged FAT can still
   lead the crate's allocator astray; the dirty mark then makes the next
   Windows or Linux mount check it.

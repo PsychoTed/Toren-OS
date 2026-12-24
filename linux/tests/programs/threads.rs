@@ -11,6 +11,7 @@ use std::cell::Cell;
 use std::ffi::c_int;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::SeqCst};
@@ -740,23 +741,98 @@ fn again() {
     }
 }
 
+/// More threads at once than most programs have, all waiting for the same thing. When the system gives no more,
+/// the program hears it and goes on, and it can start new ones when the old ones are gone.
+fn many() {
+    for _ in 0..2 {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let sum = Arc::new(AtomicUsize::new(0));
+        let mut threads = Vec::new();
+        for i in 1..=200 {
+            let (gate, sum) = (gate.clone(), sum.clone());
+            let work = move || {
+                let open = gate.1.wait_while(gate.0.lock().unwrap(), |open| !*open).unwrap();
+                drop(open);
+                sum.fetch_add(i, SeqCst);
+            };
+            match thread::Builder::new().stack_size(64 << 10).spawn(work) {
+                Ok(thread) => threads.push(thread),
+                Err(_) => break,
+            }
+        }
+        let started = threads.len();
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        threads.into_iter().for_each(|thread| thread.join().unwrap());
+        println!("many threads: {} {}", started >= 120, sum.load(SeqCst) == started * (started + 1) / 2);
+    }
+}
+
+/// What programs read about their threads. Browsers count them by the links of the folder.
+fn in_proc() {
+    use std::os::unix::fs::MetadataExt;
+    let task = Path::new("/proc/self/task");
+    let links = || std::fs::metadata(task).unwrap().nlink();
+    let numbers = || -> Vec<i64> {
+        let folders = std::fs::read_dir(task).unwrap();
+        let mut numbers: Vec<_> = folders.map(|f| f.unwrap().file_name().into_string().unwrap().parse().unwrap()).collect();
+        numbers.sort_unstable();
+        numbers
+    };
+    let text = |of: i64, file: &str| std::fs::read_to_string(task.join(of.to_string()).join(file)).unwrap();
+    let first = i64::from(std::process::id());
+    println!("{} links, {} alone", links(), numbers() == [first]);
+    let barrier = Barrier::new(2);
+    let mut other = 0;
+    thread::scope(|scope| {
+        let (send, number) = std::sync::mpsc::channel();
+        let barrier = &barrier;
+        let named = thread::Builder::new().name("a helper".into());
+        named
+            .spawn_scoped(scope, move || {
+                send.send(call(GETTID, [0; 6]) as i64).unwrap();
+                barrier.wait();
+            })
+            .unwrap();
+        other = number.recv().unwrap();
+        println!("{} links, {} two", links(), numbers() == [first, other]);
+        print!("{}", text(other, "comm"));
+        println!("{}", text(other, "stat").starts_with(&format!("{other} (a helper) ")));
+        let status = text(other, "status");
+        println!("{} {}", status.contains(&format!("\nTgid:\t{first}\nNgid:\t0\nPid:\t{other}\n")), status.contains("\nThreads:\t2\n"));
+        println!("{}", text(first, "comm") == std::fs::read_to_string("/proc/self/comm").unwrap());
+        barrier.wait();
+    });
+    // It may take a moment to end.
+    while links() != 3 {
+        thread::yield_now();
+    }
+    for missing in [other.to_string(), format!("{other}/comm"), "0".into(), "x".into(), format!("0{first}")] {
+        println!("{:?}", std::fs::metadata(task.join(missing)).unwrap_err().kind());
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         None => {
+            in_proc();
             waiting();
             handle(SIGUSR1, handler, 0);
             computing();
             children(&args[0]);
+            many();
             static ONCE: OnceLock<usize> = OnceLock::new();
             println!("{}", ONCE.get_or_init(|| 3));
         }
         // What Toren can do: no children.
         Some("alone") => {
+            in_proc();
             waiting();
             handle(SIGUSR1, handler, 0);
             computing();
             again();
+            many();
         }
         Some("echo") => println!("{}", args[2]),
         // The program goes on without its first thread, and ends with the last one.

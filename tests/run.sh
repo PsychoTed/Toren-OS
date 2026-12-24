@@ -1119,8 +1119,10 @@ sys.exit(0 if ok else 1)
     fi
     if [[ "$name" = tfs-disk-ahci && "$verdict" = OK ]]; then
         local boot1="$OUT/$name-boot1.log"
-        if [[ "$first_boot" != 33 ]] ||
-            ! grep -aqF 'tfs-server: TFS volume '"'"'home'"'"' created on disk' "$boot1" ||
+        # Without the disk the first boot keeps its files in RAM, and its own test still passes.
+        if ! grep -aqF 'tfs-server: TFS volume '"'"'home'"'"' created on disk' "$boot1"; then
+            verdict="FAIL (the first boot did not format the virtio disk; its code $first_boot)"
+        elif [[ "$first_boot" != 33 ]] ||
             ! grep -aqE '^TEST: tfs_disk phase=write pass' "$boot1" ||
             ! grep -aqF 'Disk: AHCI' "$OUT/$name.log" ||
             ! grep -aqF 'ahci: partition table: locked, written only from the install boot' "$OUT/$name.log" ||
@@ -1453,6 +1455,7 @@ sys.exit(0 if ok else 1)
         elif ! python3 -I tests/gpt_disk.py extract "$OUT/$name-logs.raw" 2 "$logs" ||
             ! fsck.fat -n "$logs" > "$OUT/$name-fsck.log" 2>&1 ||
             [ "$(mdir -b -i "$logs" :: | wc -l)" != 1 ] ||
+            ! mdir -i "$logs" :: | grep -qE " $(date -u +%Y)-[0-9]{2}-[0-9]{2} " ||
             ! mcopy -n -i "$logs" '::/*.txt' "$saved" ||
             ! grep -aqF '== log ==' "$saved" ||
             ! grep -aqE '^\[ *[0-9]+\.[0-9]{3}\] xhci-driver\[[0-9]+\] ' "$saved" ||
@@ -1783,6 +1786,7 @@ linux-signals signals static
 linux-memory memory static
 linux-shared shared static
 linux-memfd memfd static
+linux-clock clock static
 linux-terminal terminal static"
     # One with this system's glibc, and the loader and the libraries that it needs.
     rm -rf "$LINUX_DISK"
@@ -1811,6 +1815,8 @@ linux-stopping stopping static"
     mkdir -p "$LINUX_SHELL/usr/bin"
     cp /usr/bin/busybox "$LINUX_SHELL/usr/bin/" ||
         { echo "BusyBox is missing (apt install busybox-static)." >&2; exit 2; }
+    printf '#!/usr/bin/busybox sh\necho "$0 got $#: $*"\n' > "$LINUX_SHELL/bin/hello-script"
+    chmod +x "$LINUX_SHELL/bin/hello-script"
 fi
 # And for `linux-wine`: a Windows program, built with Rust's own linker, and the Wine of this computer. It is LGPL
 # software, only run here.
@@ -1926,6 +1932,10 @@ while read -r name _; do
             nvme-driver)
                 echo "      -- NVMe driver serial output --"
                 grep -a '^nvme:' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
+                ;;
+            tfs-disk|tfs-disk-ahci|tfs-disk-gpt)
+                echo "      -- the disk in the first boot --"
+                grep -aE '^(virtio-blk:|part-server:|Disk:|tfs-server:)' "$OUT/$name-boot1.log" | tail -45 | sed 's/^/      /'
                 ;;
             sdhci-driver)
                 echo "      -- SD driver serial output --"

@@ -4,6 +4,8 @@
 pub mod dma;
 pub mod hwlog;
 mod ipc;
+#[cfg(all(any(toren, test), target_arch = "x86_64"))]
+mod mem;
 pub mod startup;
 mod sys;
 pub mod sysinfo;
@@ -12,7 +14,7 @@ pub mod wire;
 
 use core::sync::atomic::AtomicU32;
 pub use ipc::{Endpoint, Message, Notification, ReplyToken};
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", toren))]
 pub use sys::relocate;
 pub use sys::{
     Access, INTERRUPTED, PANIC_EXIT_CODE, PANIC_TEXT_MAX, WINDOW_SPAN, display_info,
@@ -238,6 +240,14 @@ pub fn clock_get() -> Result<u64, Error> {
 /// Seconds since midnight in the platform RTC (ABI 0.21), with no time-zone conversion.
 pub fn wall_clock_get() -> Result<u64, Error> {
     call(34, [0; 6])
+}
+
+/// The processor's counter: its value when [`clock_get`] was 0, and how much it counts in a second (ABI 0.70). With them
+/// a program can compute `clock_get` from the counter (`rdtsc` on x86-64) without a system call. They never change while the
+/// system runs. `NotSupported` where that would not give the same time.
+pub fn processor_counter() -> Result<[u64; 2], Error> {
+    let rate = call(34, [2, 0, 0, 0, 0, 0])?;
+    Ok([call(34, [3, 0, 0, 0, 0, 0])?, rate])
 }
 
 /// Nanoseconds since 1970-01-01 00:00 UTC (ABI 0.37, DOS-214): `wall_clock_get` kind 1. The

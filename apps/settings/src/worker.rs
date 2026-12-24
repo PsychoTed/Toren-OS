@@ -15,6 +15,7 @@ use toren_settings::logs::{self, Logs};
 const THEMES_STACK: u64 = 0x2310_1000;
 const LOGS_STACK: u64 = 0x2312_1000;
 const TIME_STACK: u64 = 0x2314_1000;
+const LOCALE_STACK: u64 = 0x2316_1000;
 const STACK_BYTES: u64 = 32 * 1024;
 /// Another program's request may be running first.
 const WAIT_NS: u64 = 2 * LIMIT_NS;
@@ -71,6 +72,12 @@ pub fn logs(worker: Handle) -> Option<LogCalls> {
 pub fn time(worker: Handle) -> Option<LogCalls> {
     // SAFETY: as above.
     unsafe { start(worker, TIME_STACK, settings_logs_entry, ask_log_worker) }
+}
+
+/// For the page about the language and the keyboard, likewise.
+pub fn locale(worker: Handle) -> Option<LogCalls> {
+    // SAFETY: as above.
+    unsafe { start(worker, LOCALE_STACK, settings_logs_entry, ask_log_worker) }
 }
 
 fn ask_log_worker(to: Endpoint, request: logs::Request) -> Option<logs::Answer> {
@@ -163,7 +170,7 @@ extern "C" fn themes_main(shared: u64) -> ! {
 }
 
 extern "C" fn logs_main(shared: u64) -> ! {
-    // SAFETY: `logs` or `time` started this thread with a `Shared` of these types.
+    // SAFETY: `logs`, `time` or `locale` started this thread with a `Shared` of these types.
     serve(unsafe { &*(shared as *const Shared<logs::Request, Option<logs::Answer>>) })
 }
 

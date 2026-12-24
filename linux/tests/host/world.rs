@@ -3,19 +3,19 @@
 //! What the programs of one test share: a [`Group`], the console, and the threads of this program that run
 //! them. On Toren the group is in a service; here it is behind one lock.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Cursor, Read};
 use std::os::fd::FromRawFd;
 use std::os::unix::fs::FileExt;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use toren_linux::ram::{OpenFiles, Tree};
 use toren_linux::shared::{Channel, Group, HasOpenFiles, Member, Memory, is_in_memory};
 use toren_linux::{
-    Entry, Files, HostError, Kind, Lock, LockOwner, Metadata, Node, OpenFile, OpenState, Opened,
-    Stream,
+    Entry, FastClock, Files, HostError, Kind, Lock, LockOwner, Metadata, Node, OpenFile, OpenState,
+    Opened, ProcessorCounter, Stream,
 };
 
 /// The number of the first program.
@@ -31,6 +31,8 @@ pub struct State {
     pub threads: Vec<JoinHandle<()>>,
     /// The Linux process for each of the group's, while it exists.
     processes: BTreeMap<u32, i32>,
+    /// These of the group's processes got a signal, and have not looked for it since.
+    signalled: BTreeSet<u32>,
 }
 
 pub struct World {
@@ -58,15 +60,22 @@ impl Channel for Shared {
 }
 
 impl State {
+    fn sleeps(&self, process: u32) -> bool {
+        self.group.sleeps(process) && !self.signalled.contains(&process)
+    }
+
     /// Wake those who wait, and interrupt the programs that got a signal.
     fn after_change(&mut self, world: &World) {
-        for process in self.group.signalled() {
+        let signalled = self.group.signalled();
+        let is_news = !signalled.is_empty();
+        for process in signalled {
+            self.signalled.insert(process);
             if let Some(process) = self.processes.get(&process) {
                 // SAFETY: takes plain numbers. The process is there: its thread removes it first.
                 assert_eq!(unsafe { libc::kill(*process, libc::SIGSTOP) }, 0);
             }
         }
-        if !self.group.woken().is_empty() {
+        if is_news | !self.group.woken().is_empty() {
             world.changed.notify_all();
         }
     }
@@ -86,6 +95,7 @@ impl Shared {
             errors: Vec::new(),
             threads: Vec::new(),
             processes: BTreeMap::new(),
+            signalled: BTreeSet::new(),
         };
         let world = World {
             state: Mutex::new(state),
@@ -106,7 +116,14 @@ impl Shared {
     }
 
     pub fn time(&self) -> u64 {
-        self.world.started.elapsed().as_nanos() as u64
+        match fast_clock() {
+            // What the programs compute themselves.
+            Some(FastClock { counter, .. }) => {
+                let counted = processor_counter().saturating_sub(counter.at_zero);
+                (u128::from(counted) * 1_000_000_000 / u128::from(counter.rate)) as u64
+            }
+            None => self.world.started.elapsed().as_nanos() as u64,
+        }
     }
 
     /// What a program maps when it maps `len` bytes of a file from `offset`: files of this system, where in
@@ -151,6 +168,7 @@ impl Shared {
         let mut state = self.state();
         assert_eq!(state.group.holds(self.process), 0);
         state.processes.remove(&self.process);
+        state.signalled.remove(&self.process);
         state.group.process_ended(self.process);
         state.after_change(&self.world);
     }
@@ -167,16 +185,22 @@ impl Shared {
         self.state().input.read(buf).unwrap()
     }
 
-    /// Whether nobody has woken this process since it went to sleep ([`Member::sleep`]).
+    /// Before this process looks for signals: one that comes from now on wakes it. [`Member::look`] comes later, and
+    /// would not tell of a signal that comes in between.
+    pub fn looks_for_signals(&self) {
+        self.state().signalled.remove(&self.process);
+    }
+
+    /// Whether nobody has woken this process since it last looked ([`Member::look`], and for signals).
     pub fn sleeps(&self) -> bool {
-        self.state().group.sleeps(self.process)
+        self.state().sleeps(self.process)
     }
 
     /// Wait until `deadline`, or until somebody wakes this process.
     pub fn wait(&self, deadline: u64) {
         let begin = Instant::now();
         let mut state = self.state();
-        while state.group.sleeps(self.process) {
+        while state.sleeps(self.process) {
             let left = deadline.saturating_sub(self.time());
             if left == 0 {
                 return;
@@ -332,7 +356,7 @@ impl Files for MappedFiles {
 
     delegate! {
         fn root() -> Node;
-        fn lookup(folder: Node, name: &[u8]) -> Result<Node, HostError>;
+        fn lookup(folder: Node, name: &[u8]) -> Result<(Node, Metadata), HostError>;
         fn metadata(node: Node) -> Result<Metadata, HostError>;
         fn list(folder: Node) -> Result<Vec<Entry>, HostError>;
         fn read_link(link: Node) -> Result<Vec<u8>, HostError>;
@@ -353,4 +377,46 @@ impl Files for MappedFiles {
         fn sync() -> Result<(), HostError>;
         fn space() -> (u64, u64);
     }
+}
+
+std::arch::global_asm!(include_str!("../../src/vdso.s"));
+
+fn processor_counter() -> u64 {
+    // SAFETY: every x86-64 processor has these.
+    unsafe {
+        std::arch::x86_64::_mm_lfence();
+        std::arch::x86_64::_rdtsc()
+    }
+}
+
+/// The clock for programs, if this processor's counter always goes at the same rate.
+pub fn fast_clock() -> Option<FastClock> {
+    static CLOCK: OnceLock<Option<FastClock>> = OnceLock::new();
+    *CLOCK.get_or_init(|| {
+        unsafe extern "C" {
+            static linux_vdso_start: u8;
+            static linux_vdso_end: u8;
+        }
+        let known = std::arch::x86_64::__cpuid(0x8000_0000).eax >= 0x8000_0007;
+        if !known || std::arch::x86_64::__cpuid(0x8000_0007).edx & 1 << 8 == 0 {
+            return None;
+        }
+        let (at, start) = (Instant::now(), processor_counter());
+        std::thread::sleep(Duration::from_millis(50));
+        let (took, end) = (at.elapsed(), processor_counter());
+        let rate = u128::from(end - start) * 1_000_000_000 / took.as_nanos();
+        // SAFETY: the assembler put both there, one after the other.
+        let code = unsafe {
+            let start = &raw const linux_vdso_start;
+            std::slice::from_raw_parts(
+                start,
+                (&raw const linux_vdso_end).offset_from(start) as usize,
+            )
+        };
+        let counter = ProcessorCounter {
+            at_zero: start,
+            rate: rate as u64,
+        };
+        Some(FastClock { code, counter })
+    })
 }

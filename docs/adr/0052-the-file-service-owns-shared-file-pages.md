@@ -30,7 +30,7 @@ On Toren the files are in `tfs-server`, an ordinary process. The kernel knows no
    and any other program an error. *2026-12-24:* programs that would get a copy can take at most 64 of the parts, and get one at once of
    more than 1 MiB. Otherwise the fonts and tables that a large program only reads leave nothing for files that it writes to.
 6. **The kernel maps a part of an object** (`mem_map_object`, argument 6, ABI 0.61), because programs map, unmap and protect single pages.
-   A process can map 128 objects instead of 16.
+   A process can map 128 objects instead of 16 (1024 since ABI 0.71).
 7. **Other access means mapping again.** For `mprotect` the runtime maps the pages anew, with a capability that has the right for it. A thread
    that uses the page in between gets a fault, waits for the lock, and tries again. A copy after `fork` maps everything
    again too, since memory objects are not copied.

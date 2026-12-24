@@ -5,7 +5,8 @@
 //! The group of programs ([`shared`](crate::shared)) has the folders, since only it knows which programs there are.
 //! What a file says is written by the library of the program that reads it, when it reads.
 
-use crate::ram::ProgramTable;
+use crate::ram::{MOST_WATCHERS, MOST_WATCHES, ProgramTable};
+use crate::threads::Thread;
 use crate::{
     Clock, Entry, Errno, Files, Host, HostError, Kind, Metadata, Node, Process, Processes,
 };
@@ -14,11 +15,18 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
-/// Marks a node of `/proc`. The number of the program follows, and the index in [`PLACES`].
+/// Marks a node of `/proc`. The numbers of the thread and of the program follow, and the index in [`PLACES`].
 const MARK: Node = 1 << 62;
+/// The numbers of programs and threads are below this, as `pid_max` says.
+const NUMBERS: u32 = 1 << 22;
+/// Where the numbers are in a node.
+const PROGRAM: u32 = 8;
+const THREAD: u32 = 30;
+/// The folder of one thread, whose number is `#`.
+const OF_THREAD: &str = "#/task/#";
 const NAME: &[u8] = b"proc";
 
-/// All that there is, with `#` for the number of a program.
+/// All that there is, with `#` for the number of a program and then of a thread.
 const PLACES: &[(&str, Kind)] = &[
     ("", Kind::Folder),
     ("cpuinfo", Kind::File),
@@ -29,6 +37,10 @@ const PLACES: &[(&str, Kind)] = &[
     ("self", Kind::Link),
     ("stat", Kind::File),
     ("sys", Kind::Folder),
+    ("sys/fs", Kind::Folder),
+    ("sys/fs/inotify", Kind::Folder),
+    ("sys/fs/inotify/max_user_instances", Kind::File),
+    ("sys/fs/inotify/max_user_watches", Kind::File),
     ("sys/kernel", Kind::Folder),
     ("sys/kernel/hostname", Kind::File),
     ("sys/kernel/osrelease", Kind::File),
@@ -47,6 +59,11 @@ const PLACES: &[(&str, Kind)] = &[
     ("#/stat", Kind::File),
     ("#/statm", Kind::File),
     ("#/status", Kind::File),
+    ("#/task", Kind::Folder),
+    (OF_THREAD, Kind::Folder),
+    ("#/task/#/comm", Kind::File),
+    ("#/task/#/stat", Kind::File),
+    ("#/task/#/status", Kind::File),
 ];
 
 /// Linux counts these times in hundredths of a second.
@@ -105,16 +122,45 @@ pub fn add_entry(root: Node, folder: Node, entries: &mut Vec<Entry>) {
     }
 }
 
-/// The program that a node is about, and its place.
-fn place(node: Node) -> Option<(u32, &'static str, Kind)> {
-    let (path, kind) = PLACES.get(usize::from(node as u8))?;
-    Some(((node >> 8) as u32, *path, *kind))
+/// What a node is about.
+#[derive(Clone, Copy)]
+struct Place {
+    /// 0 for none.
+    program: u32,
+    /// 0 for none.
+    thread: u32,
+    path: &'static str,
+    kind: Kind,
 }
 
-fn node(program: u32, path: &str) -> Option<Node> {
+fn place(node: Node) -> Option<Place> {
+    let (path, kind) = PLACES.get(usize::from(node as u8))?;
+    let number = |at: u32| (node >> at) as u32 % NUMBERS;
+    Some(Place {
+        program: number(PROGRAM),
+        thread: number(THREAD),
+        path,
+        kind: *kind,
+    })
+}
+
+fn node(program: u32, thread: u32, path: &str) -> Option<Node> {
     let index = PLACES.iter().position(|(place, _)| *place == path)?;
+    if program >= NUMBERS || thread >= NUMBERS {
+        return None;
+    }
     let program = if path.starts_with('#') { program } else { 0 };
-    Some(MARK | u64::from(program) << 8 | index as u64)
+    let thread = if path.starts_with(OF_THREAD) {
+        thread
+    } else {
+        0
+    };
+    Some(MARK | u64::from(thread) << THREAD | u64::from(program) << PROGRAM | index as u64)
+}
+
+/// Whether the last name of a place is a number.
+fn is_number(path: &str) -> bool {
+    path.ends_with('#')
 }
 
 /// The folder and the last name of a place.
@@ -129,38 +175,43 @@ fn number(name: &[u8]) -> Option<u32> {
     (format!("{number}") == text).then_some(number)
 }
 
-fn existing(programs: &ProgramTable, node: Node) -> Result<(u32, &'static str, Kind), HostError> {
-    let (program, path, kind) = place(node).ok_or(HostError::NotFound)?;
-    if path.starts_with('#') && !programs.exists(program) {
+fn existing(programs: &ProgramTable, node: Node) -> Result<Place, HostError> {
+    let place = place(node).ok_or(HostError::NotFound)?;
+    if place.path.starts_with('#') && !programs.exists(place.program) {
         return Err(HostError::NotFound);
     }
-    Ok((program, path, kind))
+    Ok(place)
 }
 
-pub fn lookup(programs: &ProgramTable, folder: Node, name: &[u8]) -> Result<Node, HostError> {
-    let (program, folder, kind) = existing(programs, folder)?;
-    if kind != Kind::Folder {
+/// `asking` is the program that looks. Only its own library knows its threads, and checks afterwards that there is
+/// one with this number ([`Process::has_place`]). Of the others the first thread is known.
+pub fn lookup(
+    programs: &ProgramTable,
+    asking: u32,
+    folder: Node,
+    name: &[u8],
+) -> Result<Node, HostError> {
+    let folder = existing(programs, folder)?;
+    if folder.kind != Kind::Folder {
         return Err(HostError::NotFolder);
     }
-    if folder.is_empty()
-        && let Some(program) = number(name)
-    {
-        return Some(program)
-            .filter(|program| programs.exists(*program))
-            .and_then(|program| node(program, "#"))
-            .ok_or(HostError::NotFound);
-    }
-    let name = core::str::from_utf8(name).map_err(|_| HostError::NotFound)?;
-    let found = PLACES
-        .iter()
-        .find(|(path, _)| *path != "#" && !path.is_empty() && split(path) == (folder, name));
-    found
-        .and_then(|(path, _)| node(program, path))
-        .ok_or(HostError::NotFound)
+    let found = match (folder.path, number(name)) {
+        ("", Some(program)) if programs.exists(program) => node(program, 0, "#"),
+        ("#/task", Some(thread)) if [asking, thread].contains(&folder.program) => {
+            node(folder.program, thread, OF_THREAD)
+        }
+        _ => core::str::from_utf8(name).ok().and_then(|name| {
+            let (path, _) = PLACES.iter().find(|(path, _)| {
+                !is_number(path) && !path.is_empty() && split(path) == (folder.path, name)
+            })?;
+            node(folder.program, folder.thread, path)
+        }),
+    };
+    found.ok_or(HostError::NotFound)
 }
 
 pub fn metadata(programs: &ProgramTable, node: Node) -> Result<Metadata, HostError> {
-    let (_, _, kind) = existing(programs, node)?;
+    let Place { path, kind, .. } = existing(programs, node)?;
     Ok(Metadata {
         kind,
         // As on Linux: nobody knows it before reading.
@@ -170,45 +221,69 @@ pub fn metadata(programs: &ProgramTable, node: Node) -> Result<Metadata, HostErr
             Kind::Link => 0o777,
             Kind::File | Kind::Socket => 0o444,
         },
-        links: if kind == Kind::Folder { 2 } else { 1 },
+        links: match (path, kind) {
+            ("#/task", _) => links_of_threads(1),
+            (_, Kind::Folder) => 2,
+            _ => 1,
+        },
         modified: 0,
     })
 }
 
+/// Of the folder with that many threads: each folder in it has a link to it. Programs count their threads so.
+fn links_of_threads(threads: usize) -> u32 {
+    u32::try_from(threads).map_or(u32::MAX, |threads| threads.saturating_add(2))
+}
+
+/// A folder whose name is a number.
+fn numbered(node: Option<Node>, number: u32) -> Option<Entry> {
+    Some(Entry {
+        node: node?,
+        kind: Kind::Folder,
+        name: format!("{number}").into_bytes(),
+    })
+}
+
 pub fn list(programs: &ProgramTable, folder: Node) -> Result<Vec<Entry>, HostError> {
-    let (program, folder, kind) = existing(programs, folder)?;
-    if kind != Kind::Folder {
+    let folder = existing(programs, folder)?;
+    if folder.kind != Kind::Folder {
         return Err(HostError::NotFolder);
     }
-    let entry = |program, path: &str, kind, name: String| {
-        node(program, path).map(|node| Entry {
-            node,
-            kind,
-            name: name.into_bytes(),
-        })
-    };
     let inside = PLACES
         .iter()
-        .filter(|(path, _)| *path != "#" && !path.is_empty() && split(path).0 == folder);
+        .filter(|(path, _)| !is_number(path) && !path.is_empty() && split(path).0 == folder.path);
     let mut entries: Vec<Entry> = inside
-        .filter_map(|(path, kind)| entry(program, path, *kind, split(path).1.into()))
+        .filter_map(|(path, kind)| {
+            Some(Entry {
+                node: node(folder.program, folder.thread, path)?,
+                kind: *kind,
+                name: split(path).1.into(),
+            })
+        })
         .collect();
-    if folder.is_empty() {
-        let programs = programs.numbers();
-        entries.extend(
-            programs.filter_map(|program| entry(program, "#", Kind::Folder, format!("{program}"))),
-        );
+    match folder.path {
+        "" => {
+            let programs = programs.numbers();
+            entries.extend(programs.filter_map(|n| numbered(node(n, 0, "#"), n)));
+        }
+        "#/task" => entries.extend(first_thread(folder.program)),
+        _ => {}
     }
     Ok(entries)
 }
 
+fn first_thread(program: u32) -> Option<Entry> {
+    numbered(node(program, program, OF_THREAD), program)
+}
+
 /// `asking` is the program that follows the link.
 pub fn read_link(programs: &ProgramTable, asking: u32, link: Node) -> Result<Vec<u8>, HostError> {
-    match existing(programs, link)? {
-        (_, "self", _) => Ok(format!("{asking}").into_bytes()),
-        (_, "mounts", _) => Ok(b"self/mounts".into()),
+    let Place { program, path, .. } = existing(programs, link)?;
+    match path {
+        "self" => Ok(format!("{asking}").into_bytes()),
+        "mounts" => Ok(b"self/mounts".into()),
         // An ended program has none.
-        (program, "#/exe", _) => match programs.about(program) {
+        "#/exe" => match programs.about(program) {
             Some(about) if !about.path.is_empty() => Ok(about.path.clone()),
             _ => Err(HostError::NotFound),
         },
@@ -216,13 +291,18 @@ pub fn read_link(programs: &ProgramTable, asking: u32, link: Node) -> Result<Vec
     }
 }
 
+/// As its program has set it (`prctl`), without the zeroes after it.
+fn short_name(thread: &Thread) -> Vec<u8> {
+    let name = thread.name.split(|byte| *byte == 0).next();
+    name.unwrap_or_default().into()
+}
+
 impl Process {
     /// Tell the other programs what this one is, after it has started or changed its name.
     pub(crate) fn introduce(&self, host: &mut impl Host) {
         let first = self.threads.get(&self.config.pid).unwrap_or(&self.thread);
-        let name = first.name.split(|byte| *byte == 0).next();
         host.processes().introduce(&About {
-            name: name.unwrap_or_default().into(),
+            name: short_name(first),
             path: self.name.clone(),
             args: self.args.clone(),
             started: self.started,
@@ -246,14 +326,44 @@ impl Process {
         Ok(pairs.map(|(to, from)| *to = *from).count())
     }
 
+    /// All threads that have not ended.
+    fn all_threads(&self) -> impl Iterator<Item = &Thread> {
+        self.threads.values().chain([&self.thread])
+    }
+
+    fn thread_with(&self, number: u32) -> Option<&Thread> {
+        self.all_threads().find(|thread| thread.number == number)
+    }
+
+    /// Whether what [`lookup`] found is there: it does not know the threads of this program.
+    pub(crate) fn has_place(&self, node: Node) -> bool {
+        match place(node).filter(|_| is_system(node)) {
+            Some(place)
+                if place.program == self.config.pid && place.path.starts_with(OF_THREAD) =>
+            {
+                self.thread_with(place.thread).is_some()
+            }
+            _ => true,
+        }
+    }
+
+    /// The links to a folder, if this program knows better than what [`metadata`] says.
+    pub(crate) fn links_of(&self, node: Node) -> Option<u32> {
+        let place = place(node).filter(|_| is_system(node))?;
+        let threads = place.path == "#/task" && place.program == self.config.pid;
+        threads.then(|| links_of_threads(self.all_threads().count()))
+    }
+
     /// What is in the folder `fd` of this program, or in any other.
     pub(crate) fn list_node(
         &self,
         host: &mut impl Host,
         folder: Node,
     ) -> Result<Vec<Entry>, Errno> {
-        match place(folder).filter(|_| is_system(folder)) {
-            Some((program, "#/fd", _)) if program == self.config.pid => {
+        let place = place(folder).filter(|_| is_system(folder));
+        let own = place.is_some_and(|place| place.program == self.config.pid);
+        match place.map(|place| place.path) {
+            Some("#/fd") if own => {
                 let number = |fd: u64| Entry {
                     // Only a program that has the descriptor can use it.
                     node: folder,
@@ -263,13 +373,24 @@ impl Process {
                 Ok(self.files.numbers().map(number).collect())
             }
             // As on Linux for the programs of another user.
-            Some((_, "#/fd", _)) => Err(Errno::EACCES),
+            Some("#/fd") => Err(Errno::EACCES),
+            Some("#/task") if own => {
+                let mut numbers: Vec<u32> = self.all_threads().map(|t| t.number).collect();
+                numbers.sort_unstable();
+                let folder = |n: u32| numbered(node(self.config.pid, n, OF_THREAD), n);
+                Ok(numbers.into_iter().filter_map(folder).collect())
+            }
             _ => Ok(host.files().list(folder)?),
         }
     }
 
     fn system_text(&self, host: &mut impl Host, file: Node) -> Result<Vec<u8>, Errno> {
-        let (program, path, _) = place(file).ok_or(Errno::ENOENT)?;
+        let Place {
+            program,
+            thread,
+            path,
+            ..
+        } = place(file).ok_or(Errno::ENOENT)?;
         let cpus = self.config.cpus.max(1);
         let uptime = host.now(Clock::Monotonic) / NANOSECONDS_PER_TICK;
         let seconds = |ticks: u64| format!("{}.{:02}", ticks / 100, ticks % 100);
@@ -285,6 +406,8 @@ impl Process {
                 let started = started.saturating_sub(uptime / 100);
                 statistics(cpus, uptime, started)
             }
+            "sys/fs/inotify/max_user_instances" => format!("{MOST_WATCHERS}\n"),
+            "sys/fs/inotify/max_user_watches" => format!("{MOST_WATCHES}\n"),
             "sys/kernel/hostname" => "toren\n".into(),
             "sys/kernel/osrelease" => format!("{release}\n"),
             "sys/kernel/ostype" => "Linux\n".into(),
@@ -295,15 +418,20 @@ impl Process {
             }
             "version" => format!("Linux version {release} (toren) #1 Toren OS\n"),
             _ => {
-                let known = host.processes().known(program).ok_or(Errno::ESRCH)?;
-                return Ok(self.program_text(program, &known, path));
+                let mut known = host.processes().known(program).ok_or(Errno::ESRCH)?;
+                if thread == 0 || program != self.config.pid {
+                    return Ok(self.program_text(program, program, &known, path));
+                }
+                let of_thread = self.thread_with(thread).ok_or(Errno::ESRCH)?;
+                known.about.name = short_name(of_thread);
+                return Ok(self.program_text(program, thread, &known, path));
             }
         };
         Ok(text.into_bytes())
     }
 
-    /// Of itself a program knows more than the others tell.
-    fn program_text(&self, program: u32, known: &Known, path: &str) -> Vec<u8> {
+    /// Of itself a program knows more than the others tell. `thread` is the one it is about.
+    fn program_text(&self, program: u32, thread: u32, known: &Known, path: &str) -> Vec<u8> {
         let own = program == self.config.pid;
         let about = &known.about;
         let (state, state_name) = match known.ended {
@@ -312,11 +440,7 @@ impl Process {
             false if own => ('R', "running"),
             false => ('S', "sleeping"),
         };
-        let threads = if own {
-            self.threads.len().saturating_add(1)
-        } else {
-            1
-        };
+        let threads = if own { self.all_threads().count() } else { 1 };
         let size = self.memory.mappings().map(|mapping| {
             let range = mapping.range;
             range.end.saturating_sub(range.start)
@@ -330,7 +454,13 @@ impl Process {
             terminal,
             ..
         } = known;
-        match path {
+        match path
+            .strip_prefix(OF_THREAD)
+            .map_or(path, |_| match split(path).1 {
+                "comm" => "#/comm",
+                "stat" => "#/stat",
+                _ => "#/status",
+            }) {
             "#/cmdline" if known.ended => Vec::new(),
             "#/cmdline" => about.args.clone(),
             "#/comm" => [&about.name, b"\n".as_slice()].concat(),
@@ -346,7 +476,7 @@ impl Process {
                 let started = about.started / NANOSECONDS_PER_TICK;
                 // Processor time is not measured per program, nor is the memory of others known.
                 format!(
-                    "{program} ({name}) {state} {parent} {group} {session} {terminal} -1 0 0 0 0 0 \
+                    "{thread} ({name}) {state} {parent} {group} {session} {terminal} -1 0 0 0 0 0 \
                      0 0 0 0 20 0 {threads} 0 {started} {size} {} {} 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 \
                      0 0 0 0 0 0 0 0 0 0 0 0\n",
                     size / 4096,
@@ -358,7 +488,7 @@ impl Process {
             "#/status" => {
                 let (user, size) = (self.config.user, size / 1024);
                 format!(
-                    "Name:\t{name}\nState:\t{state} ({state_name})\nTgid:\t{program}\nPid:\t{program}\n\
+                    "Name:\t{name}\nState:\t{state} ({state_name})\nTgid:\t{program}\nNgid:\t0\nPid:\t{thread}\n\
                      PPid:\t{parent}\nTracerPid:\t0\nUid:\t{user}\t{user}\t{user}\t{user}\n\
                      Gid:\t{user}\t{user}\t{user}\t{user}\nFDSize:\t64\nGroups:\t\n\
                      VmSize:\t{size:8} kB\nVmRSS:\t{size:8} kB\nThreads:\t{threads}\n",

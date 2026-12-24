@@ -86,7 +86,9 @@ mod target {
     const PAGE: u64 = 4096;
     const BAR_VA: u64 = 0x3200_0000;
     const DMA_VA: u64 = 0x3300_0000;
-    const MMIO_PAGES: u64 = 16;
+    /// How much of BAR0 has a place in this process: 1 MiB. Only the pages with registers that the
+    /// driver uses are mapped. Controllers in graphics cards have theirs past 64 KiB (DOS-187).
+    const MMIO_PAGES: u64 = 256;
     const DCBAA: u64 = 0;
     const COMMAND_RING: u64 = 64;
     const EVENT_RING: u64 = 512;
@@ -178,10 +180,15 @@ mod target {
 
     struct Registers {
         device: Handle,
-        mapped: u16,
+        /// One bit per page.
+        mapped: [u64; MMIO_PAGES as usize / 64],
     }
 
     impl Registers {
+        fn is_mapped(&self, page: u64) -> bool {
+            self.mapped[page as usize / 64] & (1 << (page % 64)) != 0
+        }
+
         fn map_register(&mut self, offset: u64) -> Result<(), &'static str> {
             let page = offset / PAGE;
             if !offset.is_multiple_of(4) || page >= MMIO_PAGES {
@@ -191,7 +198,7 @@ mod target {
                 ));
                 return Err("unsupported register offset");
             }
-            if self.mapped & (1 << page) == 0 {
+            if !self.is_mapped(page) {
                 // SAFETY: this process reserves this virtual window for BAR0.
                 unsafe {
                     libtoren::pci_map_mmio(
@@ -209,14 +216,14 @@ mod target {
                     ));
                     "BAR mapping denied"
                 })?;
-                self.mapped |= 1 << page;
+                self.mapped[page as usize / 64] |= 1 << (page % 64);
             }
             Ok(())
         }
 
         fn read(&self, offset: u64) -> u32 {
             assert!(offset.is_multiple_of(4) && offset / PAGE < MMIO_PAGES);
-            assert!(self.mapped & (1 << (offset / PAGE)) != 0);
+            assert!(self.is_mapped(offset / PAGE));
             // SAFETY: this aligned register is in a capability-mapped BAR page.
             unsafe {
                 core::ptr::without_provenance::<u32>((libtoren::window(BAR_VA) + offset) as usize)
@@ -226,7 +233,7 @@ mod target {
 
         fn write(&self, offset: u64, value: u32) {
             assert!(offset.is_multiple_of(4) && offset / PAGE < MMIO_PAGES);
-            assert!(self.mapped & (1 << (offset / PAGE)) != 0);
+            assert!(self.is_mapped(offset / PAGE));
             // SAFETY: this aligned register is in a writable BAR page.
             unsafe {
                 core::ptr::without_provenance_mut::<u32>(
@@ -413,7 +420,10 @@ mod target {
         if libtoren::pci_config_read(device, 8).map_err(|_| "PCI class")? >> 8 != 0x0c0330 {
             return Err("expected xHCI");
         }
-        let mut regs = Registers { device, mapped: 0 };
+        let mut regs = Registers {
+            device,
+            mapped: [0; _],
+        };
         regs.map_register(0)?;
         let op = u64::from(regs.read(0) & 0xff);
         let structural = regs.read(4);

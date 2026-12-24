@@ -190,7 +190,8 @@ isolation"). Both count against its memory quota.
   of an object it forgets its records (`MemObject::forget`), also in `Drop` (after moving the objects
   out of `shared`). Lock order `tables` → `shared` → an object's records, a leaf lock: the capability
   arena and notifications are never taken under it, and a node is closed only without a space's
-  locks. Self-tests `mem_revoke`, `mem_stale_record`, `mem_parts`; `elftest` checks it end to end.
+  locks. A space can map 1024 objects. `unmap_range` looks for the object of a page among all of them, with interrupts off,
+  so a batch ends after four such searches. Self-tests `mem_revoke`, `mem_stale_record`, `mem_parts`, `many_objects`; `elftest` checks it end to end.
 - **The screen as a memory object (ABI 0.9, `display.rs`):** `MemObject::device` covers the
   framebuffer's physical pages (not owned, never freed, charged to nobody) with cache mode
   write-combining. User mappings are write-back only (`UserTables::map`); only memory objects map with
@@ -206,8 +207,8 @@ isolation"). Both count against its memory quota.
 `mm::stack` hands out kernel stacks (threads, the kernel's main stack, the IST stacks for double fault, NMI and
 machine check).
 
-- **Slots with fixed limit:** at most 128 stacks simultaneously, at most 32 pages (128 KiB) per stack. Each
-  stack has its own 256 KiB slot in a 32 MiB region with randomized start. The stack sits at the top
+- **Slots with fixed limit:** at most 640 stacks simultaneously (512 threads, and 8 per core for exceptions and entries), at most 32 pages (128 KiB) per stack. Each
+  stack has its own 256 KiB slot in a 160 MiB region with randomized start. The stack sits at the top
   of its slot and the rest of the slot below it is always unmapped, so the guard region below a stack is
   at least 128 KiB.
 - **Reuse:** a freed slot is marked free in a bitmap and handed out again, lowest free
@@ -235,7 +236,7 @@ step 2, DOS-025), own GDT and TSS on the heap and an entry in the static per-CPU
 get dedicated stacks because they can arrive anywhere, even in the syscall's first and last
 instructions when `rsp` is still the user's. The stacks are made permanent (`KernelStack::leak`), since the kernel never shuts down.
 A kernel thread costs approx. 16.5 KiB (`ram_per_thread_b`): 16 KiB stack plus the thread's closure. The thread table
-(128 slots) is allocated once at boot.
+(512 places, 8 bytes each and as much for what the searches read) is allocated once at boot, a thread's own data with it.
 
 ## Console memory
 
@@ -344,13 +345,18 @@ Self-tests `on_demand`, `on_demand_smp` (touches against changes and unmapping o
 - **Entries.** A shared page has the software bit `SHARED` and never `W`. Whether the program may write is in the software bit
   `WRITABLE`, which `mem_protect` and `mem_read_only` change instead of `W`. A page that nobody has touched stays a promise,
   one for each space.
-- **Owners.** The frame allocator's byte for the page has their number, from 2 to 100 (`frame::share`). `free_raw` lowers it, so
-  whatever gives a page back does not need to know that it was shared. For every owner after the first, one page is
-  promised.
+- **Owners.** The frame allocator's byte for the page has their number, from 2 to 70 (`frame::share`). `free_raw` lowers it, so
+  whatever gives a page back does not need to know that it was shared. If a page has 70 already, the next copy of the program
+  gets a page of its own at once (`frame::copy_of`), which can be shared by 70 again.
+- **Promises.** The byte also says which of two kinds the page is. If an owner may write to it, one page is promised for every
+  owner after the first. If none may (code, constants, closed pages), nothing is promised. When an owner of
+  such a page gets the right to write (`mem_protect`), `frame::let_write` first promises the copies for all owners and makes
+  the page one of the first kind, or `mem_protect` fails with `NO_MEMORY`. Taking the right away again keeps the
+  promises, because the other owners may have it. They come back as the owners let go.
 - **A write**, by the program or by the kernel for it (`copy_to_user`), goes to `AddressSpace::own`: the last owner gets `W` back,
   any other gets one of the promised pages with a copy, and lets go of the old one after the TLB shootdown. It cannot fail.
 - **Pages of memory objects** are not shared this way and not in the copy.
-- Self-tests: `copy`, `copy_limits`, `copy_smp` and `user_copy`.
+- Self-tests: `copy`, `copy_limits`, `copy_smp`, `copy_read_only`, `copy_read_only_smp` and `user_copy`.
 
 ## Changing access (`mem_protect`, ABI 0.48)
 

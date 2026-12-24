@@ -4,6 +4,7 @@
 
 use crate::appearance::{Answer, Job, Page, Worker};
 use crate::export::{snapshot, theme_file};
+use crate::locale::Locale;
 use crate::theme;
 use crate::time::{Reading, Time};
 use std::sync::{Arc, Mutex};
@@ -165,7 +166,14 @@ fn open_page<L: Fn() -> Option<Values>>(
     } else {
         EXPORT_ONLY
     };
-    Ui::new(Page::new(look, worker, time, logs), environment, size).unwrap()
+    let now = Arc::new(Mutex::new(("en", Layout::Us)));
+    let locale = logs.clone().map(|calls| locale(calls, now));
+    Ui::new(
+        Page::new(look, worker, time, locale, logs),
+        environment,
+        size,
+    )
+    .unwrap()
 }
 
 fn ui<L: Fn() -> Option<Values>>(look: L, language: &str) -> Ui<Page<L, Calls, LogCalls>> {
@@ -420,7 +428,7 @@ fn a_full_page_fits_its_smallest_window_in_every_language() {
             );
         }
         let button = |n: &&SemanticNode| n.role == SemanticRole::Button;
-        assert_eq!(nodes.iter().filter(button).count(), 16);
+        assert_eq!(nodes.iter().filter(button).count(), 17);
     }
 }
 
@@ -700,12 +708,12 @@ fn the_user_types_a_city_and_presses_enter() {
     page.key(ENTER);
     assert!(page.jobs().is_empty());
     *page.settings.lock().unwrap() = Some((new_york, false));
-    let status = page.answer(Some(Answer::Clock(true)));
+    let status = page.answer(Some(Answer::Setting(true)));
     assert_eq!(status, "Toren visar nu tiden i New York.");
     assert!(page.shows("2026-12-23 12:05:55"));
     assert!(page.shows("New York, USA (-05:00)"));
 
-    for answer in [Some(Answer::Clock(false)), None] {
+    for answer in [Some(Answer::Setting(false)), None] {
         page.key(DOWN);
         press(&mut page.ui, "Använd staden");
         assert_eq!(page.jobs().len(), 1);
@@ -778,7 +786,7 @@ fn the_options_open_on_the_same_page() {
     page.ui.pointer(x, y, Pointer::Release(Button::Primary));
     assert_eq!(page.jobs(), [Request::HardwareClock(HardwareClock::Local)]);
     page.settings.lock().unwrap().as_mut().unwrap().1 = true;
-    assert_eq!(page.answer(Some(Answer::Clock(true))), "");
+    assert_eq!(page.answer(Some(Answer::Setting(true))), "");
     let nodes = page.ui.semantics();
     let clock = nodes.iter().find(|n| n.name == CLOCK).unwrap();
     assert_eq!(clock.checked, Some(true));
@@ -808,6 +816,149 @@ fn the_time_page_fits_in_every_language() {
         let more = buttons.rfind(|n| n.role == SemanticRole::Button).unwrap();
         press(&mut page.ui, &more.name);
         assert!(page.rows().len() >= 3, "{language}: {}", page.rows().len());
+        let nodes = page.ui.semantics();
+        for node in &nodes {
+            let b = node.bounds;
+            assert!(
+                b.x + b.width <= THEMES.width as _ && b.y + b.height <= THEMES.height as _,
+                "{language}: {node:?}"
+            );
+        }
+        for label in nodes.iter().filter(|n| n.role == SemanticRole::Label) {
+            let lines = label.name.chars().count().div_ceil(62);
+            let height = label.bounds.height as usize;
+            assert!(lines * 22 <= height, "{language}: {}", label.name);
+        }
+    }
+}
+
+type Now = Arc<Mutex<(&'static str, Layout)>>;
+
+fn locale(calls: LogCalls, now: Now) -> Locale<LogCalls> {
+    Locale::new(calls, move || *now.lock().unwrap())
+}
+
+/// The page Language and keyboard, opened from the Apps menu.
+struct LocalePage {
+    ui: Ui<Page<ReadLook, Calls, LogCalls>>,
+    calls: LogCalls,
+    now: Now,
+    time: std::time::Duration,
+}
+
+impl LocalePage {
+    fn new(language: &'static str) -> Self {
+        let calls = LogCalls::default();
+        let now = Arc::new(Mutex::new((language, Layout::Us)));
+        let environment = Environment {
+            language,
+            translations: &crate::TRANSLATIONS,
+            keyboard: Layout::Us,
+            palette: Palette::NIGHT,
+            fonts: Vec::new(),
+        };
+        let look: ReadLook = || Some(look());
+        let other = LogCalls::default();
+        let time = Time::new(other.clone(), || Reading::UNKNOWN);
+        let locale = locale(calls.clone(), now.clone());
+        let page = Page::new(look, None, Some(time), Some(locale), Some(other));
+        let mut ui = Ui::new(page, environment, THEMES).unwrap();
+        ui.set_page("localisation");
+        Self {
+            ui,
+            calls,
+            now,
+            time: std::time::Duration::ZERO,
+        }
+    }
+
+    fn jobs(&self) -> Vec<logs::Request> {
+        std::mem::take(&mut self.calls.0.lock().unwrap().0)
+    }
+
+    fn answer(&mut self, answer: Option<logs::Answer>) -> String {
+        self.calls.0.lock().unwrap().1.push(answer);
+        self.ui.tick(self.time);
+        self.time += std::time::Duration::from_secs(1);
+        self.ui.tick(self.time);
+        assert!(self.calls.0.lock().unwrap().1.is_empty(), "not polled");
+        status(&self.ui)
+    }
+
+    /// What the window does when the settings service tells of a change.
+    fn follow(&mut self, language: &'static str, layout: Layout) {
+        *self.now.lock().unwrap() = (language, layout);
+        self.ui.set_keyboard(layout);
+        self.ui.set_language(language).unwrap();
+    }
+
+    fn selected(&self) -> Vec<String> {
+        let nodes = self.ui.semantics().into_iter();
+        let nodes = nodes.filter(|n| n.role == SemanticRole::Button && n.selected);
+        nodes.map(|n| n.name).collect()
+    }
+
+    fn key(&mut self, code: u16) {
+        self.ui.key(code, true);
+        self.ui.key(code, false);
+    }
+
+    fn shows(&self, text: &str) -> bool {
+        self.ui.semantics().iter().any(|n| n.name == text)
+    }
+}
+
+#[test]
+fn a_press_saves_the_layout_and_the_window_follows() {
+    use logs::{Answer, Request};
+    use toren_settings::{Keymap, Language};
+    let mut page = LocalePage::new("en");
+    assert_eq!(page.selected(), ["Language", "English", "US English"]);
+    // The key right of P.
+    page.key(0x1a);
+    assert!(page.shows("Type here to try the keyboard: [|"));
+    page.key(BACKSPACE);
+
+    press(&mut page.ui, "Swedish");
+    assert_eq!(page.jobs(), [Request::Keymap(Keymap::Swedish)]);
+    // A press meanwhile is done after it.
+    press(&mut page.ui, "Svenska");
+    assert!(page.jobs().is_empty());
+    assert_eq!(page.answer(Some(Answer::Setting(true))), "");
+    assert_eq!(page.jobs(), [Request::Language(Language::Swedish)]);
+    assert_eq!(page.answer(Some(Answer::Setting(true))), "");
+
+    page.follow("sv", Layout::Swedish);
+    assert_eq!(page.selected(), ["Språk", "Svenska", "Svensk"]);
+    page.key(0x1a);
+    assert!(page.shows("Skriv här för att pröva tangentbordet: å|"));
+    for answer in [Some(Answer::Setting(false)), None] {
+        press(&mut page.ui, "Amerikansk");
+        let status = page.answer(answer);
+        assert!(status.starts_with("Valet kunde inte sparas"), "{status}");
+    }
+}
+
+#[test]
+fn only_the_menu_entry_for_the_language_opens_its_page() {
+    let mut ui = open_with(|| Some(look()), None, Some(LogCalls::default()), "en");
+    let mut selected = |page| {
+        ui.set_page(page);
+        let mut nodes = ui.semantics().into_iter();
+        nodes.find(|n| n.selected).unwrap().name
+    };
+    assert_eq!(selected(""), "Appearance");
+    assert_eq!(selected("appearance"), "Appearance");
+    assert_eq!(selected("localisation"), "Language");
+}
+
+#[test]
+fn the_language_page_fits_in_every_language() {
+    for language in ["en", "sv", "de", "fr"] {
+        let mut page = LocalePage::new(language);
+        for _ in 0..40 {
+            page.key(0x32);
+        }
         let nodes = page.ui.semantics();
         for node in &nodes {
             let b = node.bounds;

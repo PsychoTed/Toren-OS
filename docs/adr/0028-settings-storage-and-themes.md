@@ -258,6 +258,12 @@ Open in this step: golden-image cases per theme (the cases check theme colours b
 frames); the fuzzed parser; the settings service writing `boot.conf` after a `lang`/`keymap` change
 (needs a grant to the ESP's block range); applying `input.repeat_delay_ms`.
 
+*2026-12-24:* `input.keymap` and `locale.language` are chosen on the page Language and keyboard of the
+Settings app, or with `keymap` and `lang` in a shell. Open windows follow both at once, and a shell
+follows from its next line, when it also gives the layout to the kernel for the text console. Both are
+`auto` until the user has chosen: then the boot line or `boot.conf` decides. The choice does not reach
+`boot.conf` yet, so the unlock prompt keeps the layout that the installation gave it.
+
 #### Next steps (agreed with John, 2026-12-18)
 
 - **A Settings window** in the GUI, next to the commands (both stay).

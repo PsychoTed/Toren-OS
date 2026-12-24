@@ -172,9 +172,14 @@ mod target {
             }
         }
 
-        fn entry(&self) -> l::Completion {
+        /// The next completion, once the controller has written it.
+        fn entry(&self) -> Option<l::Completion> {
             let at = self.cq + u64::from(self.head) * l::CQ_ENTRY;
-            l::completion([0, 4, 8, 12].map(|offset| dma_read::<u32>(at + offset)))
+            l::poll_completion(self.phase, |offset| {
+                let dword = dma_read::<u32>(at + offset);
+                fence(Ordering::Acquire);
+                dword
+            })
         }
     }
 
@@ -260,8 +265,7 @@ mod target {
             let mut interrupted = false;
             let entry = loop {
                 let queue = if io { &self.io } else { &self.admin };
-                let entry = queue.entry();
-                if entry.phase == queue.phase {
+                if let Some(entry) = queue.entry() {
                     break entry;
                 }
                 let csts = self.csts();

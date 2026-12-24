@@ -71,3 +71,14 @@ time-not-saved = Die Auswahl konnte nicht gespeichert werden. Versuchen Sie es e
 more-options = Weitere Optionen
 hardware-clock = Die eigene Uhr dieses Computers zeigt Ortszeit
 hardware-clock-hint = Wählen Sie dies, wenn hier auch Windows läuft. Es zählt nur, bis Toren die Zeit aus dem Netz hat.
+
+language = Sprache
+language-and-keyboard = Sprache und Tastatur
+language-hint = Die Sprache der Texte in Toren:
+keyboard-hint = Die Tastaturbelegung:
+keyboard-us = US-Englisch
+keyboard-swedish = Schwedisch
+keyboard-try = Tippen, um die Tastatur zu testen: { $text }|
+language-kept = Ihre Auswahl bleibt nach einem Neustart erhalten, wenn Toren auf einer Festplatte installiert ist.
+keyboard-password = Eine verschlüsselte Festplatte nutzt beim Start für das Passwort vielleicht eine andere Belegung.
+language-not-saved = Die Auswahl konnte nicht gespeichert werden. Versuchen Sie es erneut.

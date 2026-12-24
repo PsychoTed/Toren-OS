@@ -292,7 +292,10 @@ impl Process {
             raw::CLOCK_PROCESS_CPUTIME_ID | raw::CLOCK_THREAD_CPUTIME_ID => {
                 host.now(Clock::Monotonic).saturating_sub(self.started)
             }
-            _ => host.now(clock(id)?),
+            _ => match clock(id)? {
+                Clock::Real => self.real_time(host),
+                clock => host.now(clock),
+            },
         };
         self.memory.write(host, addr, &layout::timespec(ns))?;
         Ok(0)
@@ -310,7 +313,7 @@ impl Process {
     }
 
     pub(crate) fn gettimeofday(&mut self, host: &mut impl Host, time: u64, zone: u64) -> Reply {
-        let now = host.now(Clock::Real);
+        let now = self.real_time(host);
         self.put_optional(host, time, &layout::timeval(now))?;
         // The kernel's time zone: always UTC, programs use their own database.
         self.put_optional(host, zone, &[0; 8])?;
@@ -318,7 +321,7 @@ impl Process {
     }
 
     pub(crate) fn time(&mut self, host: &mut impl Host, addr: u64) -> Reply {
-        let [seconds, _] = words(&layout::timespec(host.now(Clock::Real))).unwrap_or_default();
+        let [seconds, _] = words(&layout::timespec(self.real_time(host))).unwrap_or_default();
         self.put_optional(host, addr, &seconds.to_le_bytes())?;
         Ok(seconds)
     }

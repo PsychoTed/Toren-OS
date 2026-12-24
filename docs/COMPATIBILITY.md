@@ -154,6 +154,11 @@ What it costs in QEMU without hardware virtualization, so only the relations say
 Most of the last one is reading the file. Reads of 16 KiB and more go through memory that the file service shares, 128 KiB at a
 time (`TREE_READ_SHARED`); with 4 KiB messages it was 330 ms. It has not been measured on a real computer yet.
 
+`linux /linux/...` starts a small program of ours, which calls `execve` with the file (`user/linux-image/src/starter.rs`). So
+the size of the file does not matter, only the parts in use are read, and scripts and links work as from any other program. As
+on Linux the file must be executable; a file whose permission bits were never set is. A program outside `/linux` is read
+whole by the shell first, because Linux programs cannot see it.
+
 Dynamically linked programs need their loader and libraries under `/linux`, where the loader looks for them. There is no
 package for that yet; the test copies glibc from the computer that builds it.
 
@@ -404,15 +409,18 @@ Known differences from Linux:
 `ps`, `pgrep`, `top`, `free` and `tmux` read `/proc` to see which programs run. What knows the programs of one `linux` command also
 has these folders (`linux/src/system_files.rs`): the host's own files do not contain them, and nothing is written to a disk. Each program
 tells the others its name, path and arguments when it starts. What a file says is written by the library of the program that
-reads it. There are `cpuinfo`, `filesystems`, `loadavg`, `meminfo`, `mounts`, `stat`, `uptime`, `version` and four names below `sys/kernel`,
-and for each program `cmdline` (4,096 bytes at most), `comm`, `exe`, `fd`, `maps`, `mountinfo`, `mounts`, `stat`, `statm` and `status`.
+reads it. There are `cpuinfo`, `filesystems`, `loadavg`, `meminfo`, `mounts`, `stat`, `uptime`, `version`, four names below `sys/kernel` and the
+limits of `inotify` below `sys/fs`, and for each program `cmdline` (4,096 bytes at most), `comm`, `exe`, `fd`, `maps`, `mountinfo`, `mounts`, `stat`, `statm` and `status`, and
+`task` with a folder for each thread (`comm`, `stat` and `status`). Browsers count their threads by the links of `task` before they give up
+rights, and end if it is missing.
 
 A program sees only the programs of its own `linux` command, not Toren's own and not those of another command.
 
 Known differences from Linux:
 
 * What is not measured is 0: processor time, the load, and the memory of other programs. Everything counts as idle time.
-* Another program that runs always counts as sleeping, with one thread. There is no `task`, `environ`, `cwd` or `limits`.
+* Another program that runs always counts as sleeping, with one thread. Its `task` has only the first
+  one. There is no `environ`, `cwd` or `limits`.
 * A program can list its own `fd` only, and read its own `maps` only (the others are empty). `maps` has no names of files.
 * `cpuinfo` lists the common features of the processor, without AVX, which Toren does not switch on.
 * `exe` still has the old path when the program's file was renamed or removed.
@@ -524,7 +532,10 @@ None of these is only for Linux; [API.md](API.md) lists most of them for native 
      code, which is enough for `ld.so`, `execve` and programs that make code themselves.
    * (b) *Several programs map the same pages of a file*, as `wineserver` does to tell the Windows programs things: *done
      (ABI 0.61, parts of an object in `mem_map_object`, [ADR-0052](adr/0052-the-file-service-owns-shared-file-pages.md))*.
-9. **The time page** (requirement 4). Speed only.
+9. **The time page** (requirement 4): *the need for it is met (ABI 0.70)*. A program gets the processor's counter's rate and
+   start, which do not change. The Linux library gives programs the functions that Linux calls the vDSO, which read the
+   clock from them without a system call. The time since 1970 is taken with a system call once a second, since somebody may
+   set the clock, and other programs hear of that within a second.
 10. **Memory that is zeroed and mapped when it is first touched**, but counted when it is asked for, as
     [ADR-0039](adr/0039-shared-memory-model-and-swap.md) has it: *done (ABI 0.53, bit 2 of `mem_map`)*. The
     runtime uses it for the program's memory and its own. It is still counted, also when nobody touches

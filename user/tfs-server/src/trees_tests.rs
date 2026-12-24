@@ -113,13 +113,13 @@ fn a_tree_ends_at_its_folder() {
     }
     let mut other = open(&shared, 1);
     assert_eq!(other.metadata(inside), Err(HostError::NotFound));
-    assert_eq!(other.lookup(root, b"f"), Ok(inside));
+    assert_eq!(other.lookup(root, b"f").map(|found| found.0), Ok(inside));
     // Names cannot lead out, and a link is only text.
     for name in [&b".."[..], b".", b"", b"a/b", b"../secret"] {
         assert_eq!(files.lookup(root, name), Err(HostError::BadName));
     }
     files.create_link(root, b"l", b"/secret").unwrap();
-    let link = files.lookup(root, b"l").unwrap();
+    let (link, _) = files.lookup(root, b"l").unwrap();
     assert_eq!(files.read_link(link).unwrap(), b"/secret");
     assert!(files.lookup(link, b"x").is_err());
     assert!(files.read_file(link, 0, &mut [0; 4]).is_err());
@@ -161,7 +161,7 @@ fn open_files_outlive_their_names() {
         files.hold(node);
         nodes.push(node);
     }
-    assert_eq!(other.lookup(root, b"a"), Ok(nodes[0]));
+    assert_eq!(other.lookup(root, b"a").map(|found| found.0), Ok(nodes[0]));
     other.hold(nodes[0]);
     // Removed here, there, by the shell, and replaced.
     files.remove(root, b"a").unwrap();
@@ -345,7 +345,7 @@ fn long_lists_and_names() {
     assert!(listed.iter().map(|e| &e.name).eq(&names));
     let long = [b'x'; 3800];
     files.create_link(root, b"link", &long).unwrap();
-    let link = files.lookup(root, b"link").unwrap();
+    let (link, _) = files.lookup(root, b"link").unwrap();
     assert_eq!(files.read_link(link).unwrap(), long);
     let longest = files.create_link(root, b"longer", &[b'x'; 4095]);
     assert_eq!(longest, Err(HostError::BadName));
@@ -413,7 +413,9 @@ impl Pairs {
             };
             assert_eq!(names(&listed), names(&expected));
             for (x, y) in expected.iter().zip(&listed) {
-                assert_eq!(disk.lookup(b, &y.name), Ok(y.node));
+                let (node, metadata) = disk.lookup(b, &y.name).unwrap();
+                assert_eq!(node, y.node);
+                assert_eq!(disk.metadata(node), Ok(metadata));
                 same(ram, disk, x.node, y.node);
                 if x.kind == Kind::Folder {
                     folders.push((x.node, y.node));
@@ -489,7 +491,7 @@ fn apply(op: Op, ram: &mut Tree, disk: &mut Disk<Client>, pairs: &mut Pairs, sha
         }
         Op::Rename(d, n, e, m) => {
             let ((a, b), (c, d)) = (folder(d), folder(e));
-            let Ok(source) = ram.lookup(a, &name(n)) else {
+            let Ok((source, _)) = ram.lookup(a, &name(n)) else {
                 return;
             };
             // What the library sees to before it asks: no folder goes into itself, only things of
@@ -506,7 +508,7 @@ fn apply(op: Op, ram: &mut Tree, disk: &mut Disk<Client>, pairs: &mut Pairs, sha
                     inside.extend(list.filter(|e| e.kind == Kind::Folder).map(|e| e.node));
                 }
             }
-            if let Ok(old) = ram.lookup(c, &name(m)) {
+            if let Ok((old, _)) = ram.lookup(c, &name(m)) {
                 let kinds = [old, source].map(|n| ram.metadata(n).unwrap().kind == Kind::Folder);
                 if old == source || kinds[0] != kinds[1] {
                     return;
@@ -818,7 +820,7 @@ fn a_mapped_file_and_its_memory_are_the_same() {
     assert_eq!(second.0.borrow()[..5000], wanted[MAPPED_BYTES..]);
     assert!(second.0.borrow()[5000..].iter().all(|b| *b == 0));
     // Everybody shares the same.
-    assert_eq!(other.lookup(root, b"f"), Ok(file));
+    assert_eq!(other.lookup(root, b"f").map(|found| found.0), Ok(file));
     other.hold(file);
     assert!(map(&shared, 1, file, 0, false).unwrap().is_none());
 
@@ -886,7 +888,7 @@ fn sockets_have_names() {
     assert!(files.create(root, b"s", Kind::File, 0o700).is_err());
     let kind = |files: &mut Disk<Client>, node| files.metadata(node).unwrap().kind;
     assert_eq!(kind(&mut files, socket), Kind::Socket);
-    assert_eq!(other.lookup(root, b"s"), Ok(socket));
+    assert_eq!(other.lookup(root, b"s").map(|found| found.0), Ok(socket));
     files.rename(root, b"s", root, b"t").unwrap();
     assert_eq!(other.list(root).unwrap()[0].kind, Kind::Socket);
     // Others see a file, and can remove it.
@@ -916,8 +918,8 @@ fn sockets_have_names() {
     assert_eq!(service.trees.sockets(), [u]);
     service.open_tree(0, b"/linux", 5).unwrap();
     let mut again = Disk::new(Client(Rc::new(RefCell::new((service, 9))), 0), root);
-    assert_eq!(again.lookup(root, b"u"), Ok(u));
-    assert_eq!(again.lookup(root, b"v"), Ok(v));
+    assert_eq!(again.lookup(root, b"u").map(|found| found.0), Ok(u));
+    assert_eq!(again.lookup(root, b"v").map(|found| found.0), Ok(v));
     assert_eq!(kind(&mut again, u), Kind::Socket);
     assert_eq!(kind(&mut again, v), Kind::File);
     again.remove(root, b"u").unwrap();

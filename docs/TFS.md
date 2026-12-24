@@ -171,7 +171,8 @@ image (for example a TPM NV counter) that is compared at unlock. It does not exi
 rollback and power loss. Measured with RustCrypto `aes-gcm-siv` 0.12.1 and `aes-gcm` 0.11.1 on an x86
 cloud machine with AES-NI/VAES: sealing 4 KiB blocks 1,952 MiB/s (GCM 2,339), 128 KiB blocks 2,836
 MiB/s (GCM 2,703), opening at the same level. The SHA-384 checksum runs at about 490 MiB/s, so it,
-not the AEAD, sets the write speed. Without AES hardware both run at 80-90 MiB/s. Pi 5 is not measured yet.
+not the AEAD, sets the write speed. Without AES hardware both run at 80-90 MiB/s. Toren uses the hardware in
+`tfs-server` since [ADR-0060](adr/0060-programs-that-use-sse-and-aes.md). Pi 5 is not measured yet.
 Built in format v0.10.
 
 **Earlier reasoning (kept):** the nonce rule above is what provides the guarantee, regardless of algorithm. GCM-SIV gives an
@@ -413,6 +414,9 @@ and opened. Without them each lookup reads its way from the root through the dis
   * A node is found by its whole pointer, with address, transaction, nonce and checksum, never by the address
   alone. A freed block that is used again has another pointer, and so has a changed node, so a discarded
   transaction and a snapshot need no special care.
+  * A block gets there only after everything in the node was checked. So a lookup searches those bytes directly
+  and decodes only the entry that it finds. To decode all of it each time took 80 % of a lookup's time. The full decoder
+  stays the reference: tests and the fuzz target `node_decode` compare the two.
   * Mounting and scrubbing always read the disk. Other reads do not notice that a node on the disk was damaged
   after it was read, until it has left the memory.
   * The nodes of an encrypted pool are in plain text there: names, sizes, times and the contents of files up to

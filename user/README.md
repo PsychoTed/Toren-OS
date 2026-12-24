@@ -262,7 +262,8 @@ stack; the largest single frame is 1.2 KiB (release build, 2026-12-22).
 `fetch` shows a page over HTTP or HTTPS for the shell command of that name. It has a network capability and nothing else. Two
 libraries do the work, and other programs can use them: `toren-net` speaks `net-service`'s protocol without a heap, and
 `toren-web` opens a connection to a web server, with `toren-tls` ([ADR-0059](../docs/adr/0059-tls-for-programs.md)) for `https`, and gets one whole answer with `get`.
-`toren-weather` is the weather in a town, for `apps/weather` and later for the desktop's panel. The feature
+`toren-weather` is the weather in a town, for `apps/weather` and later for the desktop's panel, with a file for each weather service and
+the list of towns (`src/towns.txt`, made by `tools/towns.py`). The feature
 `test-authority` is only for the QEMU case `usb-net` (`make test-fetch`).
 
 ```text

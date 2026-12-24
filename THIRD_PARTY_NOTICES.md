@@ -5,7 +5,7 @@ third-party components are used:
 
 |Component|Version|License|How it is used|
 |-|-|-|-|
-|[Limine](https://github.com/limine-bootloader/limine)|11.x (branch `v11.x-binary`)|BSD-2-Clause|Bootloader. Fetched during build to `vendor/limine` and placed in the ISO file|
+|[Limine](https://github.com/limine-bootloader/limine)|11.x (branch `v11.x-binary`)|BSD-2-Clause|Bootloader. Fetched during build to `vendor/limine` and placed in the ISO file. An ISO for Secure Boot has the binary release 12.12.0 instead (`vendor/limine-12.12.0`)|
 |[noto-sans-mono-bitmap](https://crates.io/crates/noto-sans-mono-bitmap)|0.4.0|The crate: MIT OR Apache-2.0. The font Noto Sans Mono: SIL Open Font License 1.1|Console font, baked into the kernel, and deterministic text in the GUI toolkit|
 |[linked\_list\_allocator](https://crates.io/crates/linked_list_allocator)|0.10.6|Apache-2.0 OR MIT|Heap allocator in the kernel|
 |[sha2](https://crates.io/crates/sha2) (RustCrypto) with `digest`, `block-buffer`, `crypto-common`, `hybrid-array`, `typenum`, `cpufeatures`, `cfg-if`|0.11.3|MIT OR Apache-2.0|SHA-384 checksums in the TFS library (`tfs/`)|
@@ -48,6 +48,23 @@ musl (MIT, linked into the test programs of `linux/`), BusyBox (GPL-2.0, run by 
 The list is updated when dependencies change (`cargo tree` and `Cargo.lock` are the source of truth). Full
 license texts for Limine and Noto Sans Mono must accompany the ISO file (open item for v0.3).
 
+
+## polyval (disk encryption in `tfs-server`)
+
+Version 0.7.3, Apache-2.0 OR MIT (RustCrypto Developers). Published source: https://crates.io/crates/polyval/0.7.3,
+repository https://github.com/RustCrypto/universal-hashes. Upstream commit: `b69f449b165afe7a0dcfe076a2572098f2f0a17f`.
+SHA-256 of the published archive: `f0fa31d631f2b2cb2a544d0aa321ce847a94764d701ca2becc411138b93d49cd`.
+The licenses are in `user/third_party/polyval/LICENSE-MIT` and `LICENSE-APACHE`.
+
+Why vendored: it uses the processor's instructions only together with AVX, which Toren does not give programs (ADR-0060).
+
+### Local patches against upstream 0.7.3
+
+| Files | Local change | Why |
+| --- | --- | --- |
+| `src/backend/intrinsics/x86.rs` | `clmul` asks for `pclmulqdq` without `avx`, and so do the functions that use it | They use no AVX instruction of their own, only its encoding |
+| `src/lib.rs` | Allow `x86_softfloat_sse` for `target_os = "none"` | Registry crates get only a warning for it, and a crate in the tree an error |
+| `Cargo.toml`, `benches/`, `Cargo.toml.orig`, `.cargo_vcs_info.json` (the last three removed) | No benchmark | Not used |
 
 ## acpi (AML interpreter in `acpi-server`)
 
@@ -212,9 +229,17 @@ SOFTWARE.
 [tzdata 2026.6](https://pypi.org/project/tzdata/2026.6/) on PyPI. Nothing of the package itself is included.
 `apps/settings/src/places.txt`, made by `tools/places.py`, has the zones and their countries from the same source.
 
+## GeoNames
+
+The towns in `user/toren-weather/src/towns.txt`, made by `tools/towns.py`, come from [GeoNames](https://www.geonames.org/),
+under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), as packaged in
+[geonamescache 3.0.2](https://pypi.org/project/geonamescache/3.0.2/) on PyPI and, for the names of regions,
+[cities.json 1.1.67](https://www.npmjs.com/package/cities.json/v/1.1.67) on npm. Changed: a selection of the towns, their
+positions rounded to a tenth of a degree, and some names replaced with the town's own. Nothing else of the packages is included.
+
 ## Unicode CLDR
 
-The names of cities and countries in `apps/settings/src/places.txt` come from the
+The names of cities and countries in `apps/settings/src/places.txt`, and of the countries in `user/toren-weather/src/towns.txt`, come from the
 [Unicode Common Locale Data Repository](https://cldr.unicode.org/), as packaged in
 [Babel 2.19.0](https://pypi.org/project/babel/2.19.0/) on PyPI. Nothing of Babel itself is included. The data is under
 Unicode-3.0:

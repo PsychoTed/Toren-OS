@@ -261,9 +261,15 @@ mod target {
         random_fill(&mut random).map_err(|_| Stop::Failed("no random numbers"))?;
         let code = random.map(checked::code_letter);
         let code = core::str::from_utf8(&code).unwrap_or("");
-        console.say("Type ");
-        console.say(code);
-        console.say(" to install it, or press Enter to leave everything as it is: ");
+        // In one piece, or a driver's line can come in the middle of it.
+        console.say(
+            &[
+                "Type ",
+                code,
+                " to install it, or press Enter to leave everything as it is: ",
+            ]
+            .concat(),
+        );
         let mut line = Line::new();
         console.read_line(&mut line, None)?;
         Ok(line.text().trim().eq_ignore_ascii_case(code))
