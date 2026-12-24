@@ -344,6 +344,7 @@ impl Crypt {
 
     /// Opens `buf` (the block's stored bytes, checksum already verified) in place. On failure
     /// `buf` holds no plaintext.
+    #[expect(clippy::arithmetic_side_effects, reason = "an entry was just added")]
     pub(crate) fn open(&mut self, p: &BlockPtr, buf: &mut [u8]) -> Result<(), CryptError> {
         let a = aad(&self.pool_uuid, p);
         let i = match self

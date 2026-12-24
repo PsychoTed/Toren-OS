@@ -38,6 +38,10 @@ pub struct Region {
 
 impl Region {
     /// Blocket efter området.
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "regions lie inside a device, whose size is a u64"
+    )]
     pub fn end(&self) -> u64 {
         self.start + self.len
     }
@@ -75,6 +79,10 @@ impl Geometry {
 
     /// Beräknar geometrin för en enhet med `device_blocks` block. Deterministisk: samma storlek
     /// ger alltid samma områden, och etiketten kontrolleras mot den.
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "the smallest device holds every fixed region, checked first"
+    )]
     pub fn new(device_blocks: u64) -> Result<Self, FormatError> {
         if device_blocks < Self::MIN_DEVICE_BLOCKS {
             return Err(FormatError::DeviceTooSmall {

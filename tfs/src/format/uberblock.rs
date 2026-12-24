@@ -115,12 +115,14 @@ impl Uberblock {
     }
 
     /// Platsen i ringen som överblocket för `txg` skrivs till.
+    #[expect(clippy::arithmetic_side_effects, reason = "RING_SLOTS is not 0")]
     pub fn slot_for(txg: u64) -> u32 {
         (txg % RING_SLOTS as u64) as u32
     }
 
     /// Avkodar platsen `slot` i en ring. Ett block med bara nollor är en tom plats. Allt annat
     /// måste vara ett giltigt överblock som hör hemma på just den platsen.
+    #[expect(clippy::arithmetic_side_effects, reason = "fixed positions in a block")]
     pub fn decode(b: &Block, slot: u32) -> Result<SlotContent, FormatError> {
         if b.iter().all(|&x| x == 0) {
             return Ok(SlotContent::Empty);
