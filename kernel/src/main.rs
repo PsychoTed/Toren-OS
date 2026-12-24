@@ -211,6 +211,7 @@ extern "C" fn kmain2() -> ! {
     // drivers started with it, and exits (ADR-0035, issue #334).
     programs::start_acpi_server(usb_input);
     if gui_desktop {
+        user_shell::set_desktop_boot();
         start_session("gui-control-server", &[], true);
     } else if gui_demo {
         start_session("gui-control-server", &["gui-control-client", "gui-control-client-alt"], false);

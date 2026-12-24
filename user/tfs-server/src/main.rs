@@ -841,6 +841,7 @@ mod target {
                     Ok(secret) => secret,
                     Err(code) => return Ok(failure(out, code)),
                 };
+                let block = Handle::from_raw(BLOCK.load(Ordering::Acquire));
                 let result = with_pool(|pool| {
                     let Some(device) = pool.locked.take() else {
                         return Err(protocol::ERR_NOT_LOCKED);
@@ -851,6 +852,9 @@ mod target {
                         Ok(service) => {
                             pool.service = Some(service);
                             let _ = debug_write("tfs-server: encrypted pool unlocked\n");
+                            if let Ok(block) = block {
+                                crate::block::mounted(block);
+                            }
                             Ok(())
                         }
                         Err((e, device)) => {
@@ -961,6 +965,7 @@ mod target {
             DiskKind::Tfs => match Service::mount(Device::Disk(disk), now) {
                 Ok(service) => {
                     say("tfs-server: mounted TFS volume 'home' from disk\n");
+                    crate::block::mounted(block);
                     if !disk_is_test {
                         // An unencrypted pool on a real disk: chosen at install (option 2,
                         // docs/INSTALLER.md) or a test install from 0.5.

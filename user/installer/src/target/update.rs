@@ -1,20 +1,33 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! `update` (ADR-0058, step 1): replaces the system on a disk the installer made with the one on
-//! the stick, and leaves the user's files alone. The system is the whole EFI system partition;
-//! the partition server serves the Toren partition read-only in this boot, and the driver keeps
-//! the partition table locked.
+//! `update` (ADR-0058): replaces the system on a disk the installer made with the one on the
+//! stick, and leaves the user's files alone. The partition server serves the Toren partition
+//! read-only in this boot, and says which of these the disk is:
 //!
-//! Before anything is written: the disk has exactly the installer's layout, this Toren can use
-//! the disk's TFS (`check_files`), and the old `toren/boot.conf` was read. Then, each step
-//! flushed and read back: a marker with the boot settings over the first block (`settings.rs`),
-//! the rest of the image, and at last the image's own first block. Cut off in between, the disk
-//! does not start; running `update` again finds the settings in the marker and finishes.
+//! * **Two system slots** (`UPDATE_SLOTS`). The new system goes into the slot that is not the usual
+//!   one, and the start menu then offers it for a try. The version that works is not written, and
+//!   the disk starts at every moment: first the menu forgets the slot that is written over.
+//! * **The layout before the slots** (`UPDATE_CONVERT`): one system partition of 256 MiB, whose
+//!   space is divided into the selector and two slots. The new system is first written whole into
+//!   slot B, in the end of that space, which no image of the old layout uses; so far the old one still
+//!   starts. Then come the selector, the partition table (the Toren partition's entry is not
+//!   changed) and last the selector's first block.
+//! * **Two slots without a readable start menu** (`UPDATE_REPAIR`): the same, without the table.
+//!
+//! In the last two, a marker with the boot settings lies in the selector's first block from the
+//! moment the old system is given up (`settings.rs`). Cut off in between, the disk does not start;
+//! running `update` again finds the settings in the marker and finishes.
+//!
+//! Before anything is written: the disk is one of these, this Toren can use the disk's TFS
+//! (`check_files`), and the old `toren/boot.conf` was read.
 
+use super::write::{self, Images};
 use super::*;
+use crate::blockproto::{UPDATE_CONVERT, UPDATE_NONE, UPDATE_SLOTS};
+use crate::boot_slots::{LOCATOR_AT, Locator};
 use tfs::keys::read_area;
 use tfs::pool::{Pool, PoolError};
 
-/// The EFI system partition for the FAT reader.
+/// The old layout's system partition for the FAT reader.
 struct Esp(BlockClient);
 
 impl foreign_fs::Disk for Esp {
@@ -41,7 +54,7 @@ impl foreign_fs::Disk for Esp {
 enum From {
     /// The disk's `toren/boot.conf`.
     Disk,
-    /// The marker of an update that was cut off.
+    /// The marker of a conversion or repair that was cut off.
     CutOff,
     /// Nothing readable on the disk: this boot's.
     ThisBoot,
@@ -71,18 +84,68 @@ fn check_files(block: Handle) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// The boot settings of the system on the disk.
-fn old_settings(block: Handle) -> Result<(Settings, From), &'static str> {
+/// What the disk's system partitions say.
+struct Found {
+    settings: Settings,
+    from: From,
+    /// With `UPDATE_SLOTS`: the menu, and where it is in the selector.
+    menu: Option<(u64, Menu)>,
+}
+
+const ESP_IO: &str = "disk error in the EFI system partition";
+
+/// The boot settings of the system on the disk, and its menu if it has one.
+fn look(block: Handle, kind: u8) -> Result<Found, &'static str> {
     let mut esp = BlockClient::open_with(block, &PART_ESP.to_le_bytes())?;
     if esp.read_only() {
         return Err("the disk is read-only");
     }
-    let mut first = [0u8; BLOCK];
-    esp.read(0, &mut first).map_err(|_| ESP_IO)?;
-    if let Some(settings) = Settings::from_marker(&first) {
-        return Ok((settings, From::CutOff));
+    let bytes = esp.block_count() * BLOCK as u64;
+    let mut sector = |at: u64| -> Result<[u8; SECTOR], &'static str> {
+        let mut data = [0u8; BLOCK];
+        esp.read(at / BLOCK as u64, &mut data).map_err(|_| ESP_IO)?;
+        let mut sector = [0u8; SECTOR];
+        sector.copy_from_slice(&data[(at % BLOCK as u64) as usize..][..SECTOR]);
+        Ok(sector)
+    };
+    if let Some(settings) = Settings::from_marker(&sector(0)?) {
+        return Ok(Found {
+            settings,
+            from: From::CutOff,
+            menu: None,
+        });
     }
+    if kind == UPDATE_CONVERT {
+        drop(esp);
+        let settings = old_settings(block)?;
+        return Ok(Found {
+            from: settings.as_ref().map_or(From::ThisBoot, |_| From::Disk),
+            settings: settings.unwrap_or_default(),
+            menu: None,
+        });
+    }
+    let (mut settings, mut menu) = (Settings::default(), None);
+    if let Some(places) = Locator::parse(&sector(LOCATOR_AT)?, bytes) {
+        settings = Settings::parse(&sector(places.boot_conf)?);
+        menu = Menu::parse(&sector(places.menu)?).map(|menu| (places.menu, menu));
+    }
+    let from = if settings == Settings::default() {
+        From::ThisBoot
+    } else {
+        From::Disk
+    };
+    Ok(Found {
+        settings,
+        from,
+        menu,
+    })
+}
+
+/// The `toren/boot.conf` of a disk with the old layout, read through its FAT. `None`: not
+/// readable.
+fn old_settings(block: Handle) -> Result<Option<Settings>, &'static str> {
     const PATH: &str = "/toren/boot.conf";
+    let esp = BlockClient::open_with(block, &PART_OLD_ESP.to_le_bytes())?;
     let mut file = [0u8; BLOCK];
     let read = foreign_fs::Volume::open(Esp(esp)).and_then(|mut v| {
         // The kernel ignores a longer file too.
@@ -90,10 +153,32 @@ fn old_settings(block: Handle) -> Result<(Settings, From), &'static str> {
         let len = if size > BLOCK as u64 { 0 } else { BLOCK };
         v.read(PATH, 0, &mut file[..len])
     });
-    Ok(match read {
-        Ok(len) => (Settings::parse(&file[..len]), From::Disk),
-        Err(_) => (Settings::default(), From::ThisBoot),
-    })
+    Ok(read.ok().map(|len| Settings::parse(&file[..len])))
+}
+
+/// How the new system gets onto the disk.
+enum Plan {
+    /// Into the slot that is not the usual one, on trial. `u64`: where the menu is.
+    Slot(u64, Menu),
+    /// Into this slot, as the usual one, with a new selector; and with a converted table.
+    Whole { slot: Slot, convert: bool },
+}
+
+fn plan(block: Handle, kind: u8, found: &Found) -> Result<Plan, &'static str> {
+    if kind == UPDATE_SLOTS {
+        let (at, menu) = found
+            .menu
+            .ok_or("the start menu changed since it was read")?;
+        return Ok(Plan::Slot(at, menu));
+    }
+    let convert = kind == UPDATE_CONVERT;
+    // A repair spares the one whole system there may be.
+    let spare_b = !convert
+        && found.from != From::CutOff
+        && write::slot_whole(block, Slot::B)?
+        && !write::slot_whole(block, Slot::A)?;
+    let slot = if spare_b { Slot::A } else { Slot::B };
+    Ok(Plan::Whole { slot, convert })
 }
 
 pub fn update(block: Handle, expected: &str, typed: &str) -> u32 {
@@ -105,21 +190,31 @@ pub fn update(block: Handle, expected: &str, typed: &str) -> u32 {
             return 1;
         }
     };
-    if !disk.installed {
+    if disk.update == UPDATE_NONE {
         say!(
             "\ninstaller: there is no complete Toren OS installation on this disk to update: \
-             nothing was written.\nAn update needs an intact partition table with exactly the two \
+             nothing was written.\nAn update needs an intact partition table with exactly the \
              partitions the installer makes. To install from the beginning, which erases the \
              disk, restart and choose \"Install Toren OS\".\n"
         );
         return 1;
     }
-    let Some(image) = esp_image() else {
+    let Some(images) = write::images() else {
         return 3;
     };
-    let found = check_files(block).and_then(|()| old_settings(block));
-    let (mut settings, from) = match found {
-        Ok(found) => found,
+    let ready = check_files(block)
+        .and_then(|()| look(block, disk.update))
+        .and_then(|found| {
+            let plan = plan(block, disk.update, &found)?;
+            let slot = match &plan {
+                Plan::Slot(_, menu) => menu.usual.other(),
+                Plan::Whole { slot, .. } => *slot,
+            };
+            write::check_slot(block, slot, &images)?;
+            Ok((found, plan))
+        });
+    let (mut found, plan) = match ready {
+        Ok(ready) => ready,
         Err(why) => {
             say!("installer: {why}: nothing was written\n");
             return 1;
@@ -127,77 +222,158 @@ pub fn update(block: Handle, expected: &str, typed: &str) -> u32 {
     };
     let running = running_settings();
     for key in ["lang", "keymap"] {
-        if let (None, Some(value)) = (settings.get(key), running.get(key)) {
-            settings.set(key, value);
+        if let (None, Some(value)) = (found.settings.get(key), running.get(key)) {
+            found.settings.set(key, value);
         }
     }
     if list {
-        say!("\nUpdating replaces the system on {} (", disk.name());
-        size(disk.bytes());
-        say!(
-            ") with the one on this USB stick. Your files, settings and password stay as they \
-             are.\n"
-        );
-        match from {
-            From::Disk => {}
-            From::CutOff => say!("An earlier update of this disk was cut off: this finishes it.\n"),
-            From::ThisBoot => say!(
-                "The old system cannot be read, so the start settings are taken from this start.\n"
-            ),
-        }
-        say!(
-            "At start: language {}, keyboard {}.\n\
-             Keep the power on. If it is cut during the update, the disk does not start until \
-             you have run the update from the stick again.\n\
-             To update, type this code (valid until restart):\n    update {expected}\n",
-            settings.get("lang").unwrap_or("?"),
-            settings.get("keymap").unwrap_or("?")
-        );
+        explain(&disk, &found, &plan, expected);
         return 0;
     }
     if !crate::confirmed(typed, expected) {
         say!("installer: \"{typed}\" is not the code that `update` shows: nothing was written\n");
         return 2;
     }
-    let conf = image.boot_conf(&settings);
-    let boot = image
-        .block(0)
-        .and_then(|b| <&[u8; BLOCK]>::try_from(b).ok());
-    let (Some((number, conf)), Some(boot)) = (conf, boot) else {
-        say!("installer: FAIL the built-in ESP image is not complete: nothing written\n");
-        return 3;
-    };
-    let mut esp = match BlockClient::open_with(block, &PART_ESP.to_le_bytes()) {
-        Ok(esp) if esp.block_count() == image.blocks => esp,
-        _ => {
-            say!("installer: FAIL the EFI system partition cannot be opened: nothing written\n");
-            return 1;
-        }
-    };
     say!("installer: updating Toren OS on {} ...\n", disk.name());
-    let mut marker = [0u8; BLOCK];
-    let sector = settings.marker();
-    marker[..sector.len()].copy_from_slice(&sector);
-    let mut write = || {
-        say!("installer: 1/3 marking the old system as replaced\n");
-        write_block(&mut esp, 0, &marker)?;
-        say!("installer: 2/3 writing the new system\n");
-        write_image(&mut esp, &image, 1)?;
-        write_block(&mut esp, number, &conf)?;
-        say!("installer: 3/3 making it startable\n");
-        write_block(&mut esp, 0, boot)
-    };
-    match write() {
-        Ok(()) => {
-            say!("installer: done. Toren OS is updated. Remove the USB stick and restart.\n");
-            0
-        }
-        Err(why) => {
+    let result = match plan {
+        Plan::Slot(at, menu) => write_trial(block, &images, at, menu).map_err(|why| {
             say!(
-                "installer: FAIL {why}. The disk may not start until `update` has been run \
-                 again. Your files were not touched.\n"
-            );
-            1
+                "installer: FAIL {why}. The version you had is still the one that starts. Your \
+                 files were not touched.\n"
+            )
+        }),
+        Plan::Whole { slot, convert } => {
+            write_whole(block, &images, &found.settings, slot, convert).map_err(|why| {
+                say!(
+                    "installer: FAIL {why}. The disk may not start until `update` has been run \
+                     again. Your files were not touched.\n"
+                )
+            })
         }
+    };
+    if result.is_err() {
+        return 1;
     }
+    match plan {
+        Plan::Slot(..) => say!(
+            "installer: done. The new version is on the disk. Remove the USB stick, restart, and \
+             choose \"Toren OS, new version (not tried)\" in the first menu.\nWhen it has worked \
+             for a minute it becomes the usual one by itself. Until then, a restart without a \
+             choice starts the version you had.\n"
+        ),
+        Plan::Whole { .. } => say!(
+            "installer: done. Toren OS is updated, and from now on the disk has room for two \
+             versions. Remove the USB stick and restart.\n"
+        ),
+    }
+    0
+}
+
+/// What `update` without a code says about the disk.
+fn explain(disk: &Disk, found: &Found, plan: &Plan, expected: &str) {
+    say!(
+        "\nUpdating puts the system on this USB stick on {} (",
+        disk.name()
+    );
+    size(disk.bytes());
+    say!("). Your files, settings and password stay as they are.\n");
+    match (plan, found.from) {
+        (Plan::Slot(_, menu), _) => {
+            say!(
+                "The version you have now is not written over: it stays the usual one until the \
+                 new one has worked.\n"
+            );
+            match menu.other {
+                Other::Nothing => {}
+                Other::Previous => say!(
+                    "The previous version, which is still in the start menu, is replaced by the \
+                     new one.\n"
+                ),
+                Other::Trial => say!(
+                    "The new version from the last update, which has not been tried or has not \
+                     worked, is replaced.\n"
+                ),
+            }
+        }
+        (_, From::CutOff) => {
+            say!("An earlier update of this disk was cut off: this finishes it.\n")
+        }
+        (Plan::Whole { convert: true, .. }, _) => say!(
+            "This disk was installed with room for one system. Its system partition is now \
+             divided into a start partition and two system slots, so that the next update can \
+             keep the old version. This once, the old version is replaced. The partition with \
+             your files is not moved, resized or written.\n"
+        ),
+        (Plan::Whole { .. }, _) => say!(
+            "The disk's start menu cannot be read. It is made again, with the system on this \
+             stick as the usual one.\n"
+        ),
+    }
+    if found.from == From::ThisBoot {
+        say!("The disk's start settings cannot be read, so they are taken from this start.\n");
+    }
+    say!(
+        "At start: language {}, keyboard {}.\n",
+        found.settings.get("lang").unwrap_or("?"),
+        found.settings.get("keymap").unwrap_or("?")
+    );
+    if matches!(plan, Plan::Whole { .. }) {
+        say!(
+            "Keep the power on. If it is cut during the update, the disk may not start until you \
+             have run the update from the stick again.\n"
+        );
+    }
+    say!("To update, type this code (valid until restart):\n    update {expected}\n");
+}
+
+/// The new system into the slot that is not the usual one. The disk starts the usual one, whatever
+/// happens here.
+fn write_trial(block: Handle, images: &Images, at: u64, menu: Menu) -> Result<(), &'static str> {
+    let forget = Menu {
+        other: Other::Nothing,
+        ..menu
+    };
+    say!("installer: 1/3 taking the other version out of the start menu\n");
+    write::write_menu(block, at, forget)?;
+    say!("installer: 2/3 writing the new system\n");
+    write::write_slot(block, menu.usual.other(), images)?;
+    say!("installer: 3/3 offering it in the start menu\n");
+    write::write_menu(
+        block,
+        at,
+        Menu {
+            other: Other::Trial,
+            ..menu
+        },
+    )
+}
+
+/// The new system into `slot` as the usual one, and a new selector; see the module's comment.
+fn write_whole(
+    block: Handle,
+    images: &Images,
+    settings: &Settings,
+    slot: Slot,
+    convert: bool,
+) -> Result<(), &'static str> {
+    say!("installer: 1/4 writing the new system\n");
+    write::write_slot(block, slot, images)?;
+    let other = if !convert && write::slot_whole(block, slot.other())? {
+        Other::Previous
+    } else {
+        Other::Nothing
+    };
+    say!("installer: 2/4 writing the start partition\n");
+    write::write_selector(block, images, Menu { usual: slot, other }, settings)?;
+    if other == Other::Nothing {
+        write::clear_slot(block, slot.other())?;
+    }
+    if convert {
+        say!("installer: 3/4 dividing the system partition\n");
+        request(block, TABLE, &[])?;
+    } else {
+        say!("installer: 3/4 the partition table stays as it is\n");
+    }
+    say!("installer: 4/4 making the disk startable\n");
+    write::finish_selector(block, images)
 }

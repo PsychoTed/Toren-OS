@@ -5,8 +5,8 @@
 #   make iso-selftest  the same with the self-tests built in (build/toren-x86_64-selftest.iso)
 #   make iso-hwtest    the hardware test ISO for real PCs (build/toren-x86_64-hwtest.iso, docs/HWTEST.md)
 #   make img-hwtest    the hardware test USB stick image that saves its log (build/toren-x86_64-hwtest.img)
-#   make esp-image   the EFI system partition the installer writes (build/esp.img, FAT32, with
-#                 mtools; packed as build/esp.sparse), see docs/INSTALLER.md
+#   make esp-image   the start partition and the system slot the installer writes (FAT32, with
+#                 mtools; build/selector.img and build/system.img), see docs/INSTALLER.md
 #   make run      runs in QEMU with a window (BIOS)
 #   make run-selftest  the same with the self-tests built in
 #   make run-uefi runs in QEMU with UEFI firmware (OVMF)
@@ -60,6 +60,10 @@ DRIVER_VM ?= vendor/driver-vm
 DRIVER_VM_GUEST := driver-vm-linux driver-vm-ramdisk
 USER_WORKSPACE_PROGRAMS += vm-host
 iso-selftest iso-hwtest: DRIVER_VM :=
+# Built on their own they leave the images of `make iso` alone, which tests/run.sh compares with
+# what the installer wrote.
+iso-selftest iso-hwtest: SYSTEM_IMAGE := build/system-test.img
+iso-selftest iso-hwtest: SYSTEM_SPARSE := build/system-test.sparse
 # The commit shown by the boot banner, `ver` and `hwinfo` (hardware reports).
 export TOREN_COMMIT ?= $(shell git rev-parse --short=12 HEAD 2>/dev/null)
 # Apps on the toolkit (ADR-0033): the apps/ workspace (apps/target). Every folder with an
@@ -84,9 +88,10 @@ endif
 endif
 # Keep only module entries for wallpaper assets and the driver VM if they are actually packaged.
 # An installed disk takes language and keyboard layout from toren/boot.conf (ADR-0028), which
-# the installer writes: the default entries leave them off the boot line, which would win.
+# the installer writes: the default entries leave them off the boot line, which would win. The file
+# lies in the disk's first partition, the selector, and not in the system slot (ADR-0058).
 boot_conf_config = sed -e 's/^\(    cmdline:.*\)lang=en keymap=us */\1/' -e '/^    cmdline: *$$/d' \
-	-e '/^    path: boot():\/boot\/kernel$$/a\    module_path: boot():/toren/boot.conf'
+	-e '/^    path: boot():\/boot\/kernel$$/a\    module_path: boot(1):/toren/boot.conf'
 # Expand the `# apps` line of every boot entry into one module per app manifest.
 apps_config = awk -v apps="$(APP_PROGRAMS) $(APP_SERVICES)" '/^    \# apps: /{ n = split(apps, a, " "); \
 	for (i = 1; i <= n; i++) print "    module_path: boot():/boot/user/" a[i]; next } 1'
@@ -98,8 +103,10 @@ export LIBCRUX_DISABLE_SIMD256 := 1
 export LIBCRUX_DISABLE_SIMD128 := 1
 # The installer (user/installer) carries the ESP image, so it is built after it, on its own.
 INSTALLER := installer
-ESP_IMAGE := build/esp.img
-ESP_SPARSE := build/esp.sparse
+SELECTOR_IMAGE := build/selector.img
+SELECTOR_SPARSE := build/selector.sparse
+SYSTEM_IMAGE := build/system.img
+SYSTEM_SPARSE := build/system.sparse
 QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
 .PHONY: all driver-vm-guest user test-fetch installer esp-image kernel kernel-selftest iso iso-selftest iso-hwtest img-hwtest run run-selftest run-uefi run-serial check-arm user-arm test-arm run-arm kernel-lint app-docs test test-build-checks metrics metrics-add \
@@ -116,29 +123,41 @@ user:
 	RUSTFLAGS='$(USER_RUSTFLAGS)' cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET) --workspace --exclude $(INSTALLER) $(USER_CARGO_FLAGS) $(if $(USER_FEATURES),--features $(USER_FEATURES))
 	RUSTFLAGS='$(USER_RUSTFLAGS)' cargo build --locked --manifest-path apps/Cargo.toml --release --target $(USER_TARGET) --workspace $(if $(APP_FEATURES),--features $(APP_FEATURES))
 
-# The ESP of an installed disk: Limine, limine.conf without the install and update entries, the kernel and
-# the user programs (not the installer). 256 MiB FAT32, laid out on the build host.
+# What the installer writes on a disk (ADR-0058, step 2), laid out here on the build host as two
+# FAT32 images. The system, for one slot: Limine, limine.conf without the install and update
+# entries, the kernel and the user programs (not the installer). It is 109 MiB so that it fits in the
+# slots of a converted disk too (110 MiB, of which the last one is kept for a manifest). The
+# selector, for the EFI system partition: Limine, the menu that starts a slot, and boot.conf. The
+# installer replaces both of those files, so the menu here is only a place of the right size.
 esp-image: kernel user driver-vm-guest $(LIMINE_DIR)
 	mkdir -p build
-	rm -f $(ESP_IMAGE)
-	mformat -C -i $(ESP_IMAGE) -T 524288 -h 64 -s 32 -F -v TOREN-ESP ::
-	mmd -i $(ESP_IMAGE) ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine ::/boot/user ::/toren
-	mcopy -i $(ESP_IMAGE) $(LIMINE_DIR)/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
+	rm -f $(SYSTEM_IMAGE)
+	mformat -C -i $(SYSTEM_IMAGE) -T 223232 -h 64 -s 32 -c 2 -F -v TOREN-SYS ::
+	mmd -i $(SYSTEM_IMAGE) ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine ::/boot/user
+	mcopy -i $(SYSTEM_IMAGE) $(LIMINE_DIR)/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
 	awk '/^\//{ skip = ($$0 ~ /^\/(Install|Update) /) } !skip' "$(LIMINE_CONFIG)" | $(wallpaper_config) | $(apps_config) | $(boot_conf_config) > build/limine-disk.conf
+	mcopy -i $(SYSTEM_IMAGE) build/limine-disk.conf ::/boot/limine/limine.conf
+	mcopy -i $(SYSTEM_IMAGE) $(KERNEL) ::/boot/kernel
+	for p in $(USER_PROGRAMS); do mcopy -i $(SYSTEM_IMAGE) user/$$p/target/$(USER_TARGET)/release/$$p ::/boot/user/$$p || exit 1; done
+	for p in $(USER_WORKSPACE_PROGRAMS); do mcopy -i $(SYSTEM_IMAGE) user/target/$(USER_TARGET)/release/$$p ::/boot/user/$$p || exit 1; done
+	for p in $(APP_PROGRAMS) $(APP_SERVICES); do mcopy -i $(SYSTEM_IMAGE) apps/target/$(USER_TARGET)/release/$$p ::/boot/user/$$p || exit 1; done
+	$(if $(WALLPAPER_PNG),mcopy -i $(SYSTEM_IMAGE) "assets/wallpaper/$(WALLPAPER_PNG)" ::/boot/user/wallpaper.png)
+	$(if $(WALLPAPER_OVERLAY),mcopy -i $(SYSTEM_IMAGE) "assets/logo/$(WALLPAPER_OVERLAY)" ::/boot/user/overlay.png)
+	$(if $(DRIVER_VM),mmd -i $(SYSTEM_IMAGE) ::/licenses)
+	$(if $(DRIVER_VM),mcopy -i $(SYSTEM_IMAGE) $(addprefix $(DRIVER_VM)/,$(DRIVER_VM_GUEST)) ::/boot/user/)
+	$(if $(DRIVER_VM),mcopy -i $(SYSTEM_IMAGE) $(DRIVER_VM)/driver-vm-licenses.txt ::/licenses/driver-vm.txt)
+	fsck.fat -n $(SYSTEM_IMAGE)
+	python3 -I tools/esp_sparse.py $(SYSTEM_IMAGE) $(SYSTEM_SPARSE)
+	rm -f $(SELECTOR_IMAGE)
+	mformat -C -i $(SELECTOR_IMAGE) -T 73728 -h 64 -s 32 -c 1 -F -v TOREN-ESP ::
+	mmd -i $(SELECTOR_IMAGE) ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine ::/toren
+	mcopy -i $(SELECTOR_IMAGE) $(LIMINE_DIR)/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
+	printf '%-511s\n' '# The installer writes the start menu here.' > build/limine-selector.conf
+	mcopy -i $(SELECTOR_IMAGE) build/limine-selector.conf ::/boot/limine/limine.conf
 	python3 -I tools/boot_conf.py build/boot.conf
-	mcopy -i $(ESP_IMAGE) build/boot.conf ::/toren/boot.conf
-	mcopy -i $(ESP_IMAGE) build/limine-disk.conf ::/boot/limine/limine.conf
-	mcopy -i $(ESP_IMAGE) $(KERNEL) ::/boot/kernel
-	for p in $(USER_PROGRAMS); do mcopy -i $(ESP_IMAGE) user/$$p/target/$(USER_TARGET)/release/$$p ::/boot/user/$$p || exit 1; done
-	for p in $(USER_WORKSPACE_PROGRAMS); do mcopy -i $(ESP_IMAGE) user/target/$(USER_TARGET)/release/$$p ::/boot/user/$$p || exit 1; done
-	for p in $(APP_PROGRAMS) $(APP_SERVICES); do mcopy -i $(ESP_IMAGE) apps/target/$(USER_TARGET)/release/$$p ::/boot/user/$$p || exit 1; done
-	$(if $(WALLPAPER_PNG),mcopy -i $(ESP_IMAGE) "assets/wallpaper/$(WALLPAPER_PNG)" ::/boot/user/wallpaper.png)
-	$(if $(WALLPAPER_OVERLAY),mcopy -i $(ESP_IMAGE) "assets/logo/$(WALLPAPER_OVERLAY)" ::/boot/user/overlay.png)
-	$(if $(DRIVER_VM),mmd -i $(ESP_IMAGE) ::/licenses)
-	$(if $(DRIVER_VM),mcopy -i $(ESP_IMAGE) $(addprefix $(DRIVER_VM)/,$(DRIVER_VM_GUEST)) ::/boot/user/)
-	$(if $(DRIVER_VM),mcopy -i $(ESP_IMAGE) $(DRIVER_VM)/driver-vm-licenses.txt ::/licenses/driver-vm.txt)
-	fsck.fat -n $(ESP_IMAGE)
-	python3 -I tools/esp_sparse.py $(ESP_IMAGE) $(ESP_SPARSE)
+	mcopy -i $(SELECTOR_IMAGE) build/boot.conf ::/toren/boot.conf
+	fsck.fat -n $(SELECTOR_IMAGE)
+	python3 -I tools/esp_sparse.py --selector $(SELECTOR_IMAGE) $(SELECTOR_SPARSE)
 
 # Fetched once and checked every time.
 driver-vm-guest:
@@ -150,7 +169,7 @@ test-fetch:
 	cp build/test-fetch/$(USER_TARGET)/release/fetch "$(TEST_FETCH)"
 
 installer: esp-image
-	TOREN_ESP_IMAGE=$(abspath $(ESP_SPARSE)) RUSTFLAGS='$(USER_RUSTFLAGS)' cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET) -p $(INSTALLER)
+	TOREN_SELECTOR_IMAGE=$(abspath $(SELECTOR_SPARSE)) TOREN_SYSTEM_IMAGE=$(abspath $(SYSTEM_SPARSE)) RUSTFLAGS='$(USER_RUSTFLAGS)' cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET) -p $(INSTALLER)
 
 kernel-selftest:
 	cd kernel && $(KERNEL_CARGO_ENV) cargo build --locked --release --target $(TARGET) --features selftest --target-dir target/selftest

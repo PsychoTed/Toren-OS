@@ -23,17 +23,27 @@
 //! the partition table (`ERASE`); it then writes the mode A layout's two partitions (`OPEN` with
 //! the partition) and finally the new table (`TABLE`).
 //!
-//! Update mode (`update`, only in the "Update Toren OS" boot, ADR-0058 step 1): the client may
-//! open the EFI system partition for reading and writing and the Toren partition for reading,
-//! and only on a disk with exactly the layout the installer makes and an intact table
-//! (`gpt::installed_layout`). Nothing else is served, and the table is never written.
+//! Update mode (`update`, only in the "Update Toren OS" boot, ADR-0058): only on a disk with
+//! exactly a layout the installer makes or made (`gpt::installed_layout`), the client may open the
+//! system partitions for writing and the Toren partition for reading. While the disk's menu can be
+//! read, the slot it starts is read-only, so an update cannot damage the version that works. On a
+//! disk with the old layout the client may also have the table converted (`TABLE`), which changes
+//! nothing but the old system partition's space (`gpt::convert`). Nothing else is served.
+//!
+//! A new version on trial (serve mode, `boot=<GUID>`: the partition the system was started from):
+//! once the disk is mounted (`MOUNTED`) and the kernel says that the shell or desktop has run for a
+//! while ([`BOOT_WORKS`]), the one sector that chooses the slot is written: the new version becomes
+//! the usual one (`boot-slots.rs`). That is the only write outside the Toren partition that a
+//! started system causes, and no client asks for it by name or gives it any bytes.
 
+use crate::boot_slots::{CUT_OFF, LOCATOR_AT, Locator, Menu, SECTOR, Slot};
 use crate::disk_protocol::{SLOT_FAT, SLOT_FOREIGN, SLOT_MAIN};
 use crate::gpt::{self, Kind, Layout, Table};
 use crate::protocol::{
     self, BLOCK, DISCARD, ERASE, ERR_BUSY, ERR_DENIED, ERR_IO, ERR_MALFORMED, ERR_NO_VOLUME,
-    ERR_RANGE, ERR_READ_ONLY, FAILURE, FLAG_AUTO_FORMAT, FLAG_FLUSH, FLAG_READ_ONLY, FLUSH, OK,
-    OPEN, PART_ESP, PART_TOREN, READ, TABLE, WINDOW_BYTES, WRITE,
+    ERR_RANGE, ERR_READ_ONLY, FAILURE, FLAG_AUTO_FORMAT, FLAG_FLUSH, FLAG_READ_ONLY, FLUSH,
+    MOUNTED, OK, OPEN, PART_ESP, PART_OLD_ESP, PART_SLOT_A, PART_SLOT_B, PART_TOREN, READ, TABLE,
+    UPDATE_CONVERT, UPDATE_NONE, UPDATE_REPAIR, UPDATE_SLOTS, WINDOW_BYTES, WRITE,
 };
 use crate::target::report;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE, u32_at, u64_at};
@@ -45,6 +55,19 @@ pub enum Mode {
     Serve,
     Install,
     Update,
+}
+
+/// The kernel's bit in the `boot` notification: the shell or desktop has run for a minute. The
+/// bits below it are the endpoints' (`Sources`).
+pub const BOOT_WORKS: u64 = 1 << 8;
+
+/// What the kernel gives in serve mode to a system that was started from a GPT partition.
+#[derive(Clone, Copy)]
+pub struct Boot {
+    /// The GUID of the partition the kernel was read from.
+    pub partition: gpt::Guid,
+    /// Raised with [`BOOT_WORKS`]; the server also waits on it for its endpoints.
+    pub works: Notification,
 }
 
 /// The disk as the partition server reaches it: the driver's raw disk service
@@ -106,18 +129,40 @@ struct State {
     open: bool,
     failed: bool,
     mode: Mode,
-    /// The two partitions the installer may open: in install mode set by a successful `ERASE`,
-    /// in update mode by `probe` when the disk has exactly these.
+    /// The partitions the installer may open, always with slots: in install mode set by a
+    /// successful `ERASE`, in update mode by `probe` when the disk is an installed one.
     layout: Option<Layout>,
+    update: Update,
+    trial: Option<Trial>,
     foreign: Foreign,
     /// The partition the FAT/exFAT write endpoint serves.
     fat: Foreign,
 }
 
+/// What `probe` found in update mode.
+#[derive(Clone, Copy)]
+struct Update {
+    /// `UPDATE_*`.
+    kind: u8,
+    /// The old layout's system partition, for reading its `boot.conf`.
+    old_esp: Option<gpt::Range>,
+    /// The slot the menu starts: read-only.
+    usual: Option<Slot>,
+}
+
+/// A new version that was started and is not the usual one yet.
+#[derive(Clone, Copy)]
+struct Trial {
+    running: Slot,
+    esp: gpt::Range,
+    mounted: bool,
+    works: bool,
+}
+
 /// Serve until the client is gone (`Ok`) or the endpoint fails. `name` prefixes console lines.
 /// `mode`: see the module documentation. `foreign`: the read-only endpoint
 /// for the disk's other partitions, if the kernel gave one; `fat`: the FAT/exFAT write
-/// endpoint, likewise (both only in `Mode::Serve`).
+/// endpoint, likewise (both only in `Mode::Serve`, as `boot` is).
 pub fn serve(
     disk: &mut impl Device,
     endpoint: Endpoint,
@@ -125,6 +170,7 @@ pub fn serve(
     fat: Option<Endpoint>,
     name: &str,
     mode: Mode,
+    boot: Option<Boot>,
 ) -> Result<(), &'static str> {
     let sector = disk.sector_size();
     if sector == 0 || !BLOCK.is_multiple_of(sector) || sector > gpt::MAX_SECTOR as u64 {
@@ -141,6 +187,12 @@ pub fn serve(
         failed: false,
         mode,
         layout: None,
+        update: Update {
+            kind: UPDATE_NONE,
+            old_esp: None,
+            usual: None,
+        },
+        trial: None,
         foreign: Foreign::default(),
         fat: Foreign::default(),
     };
@@ -153,6 +205,11 @@ pub fn serve(
             "{name}: FAIL {error} while reading the partition table; refusing further requests\n"
         ));
     }
+    let boot = boot.filter(|_| mode == Mode::Serve);
+    if let Some(boot) = boot.filter(|_| !state.failed) {
+        let found = find_trial(disk, &mut state, &boot.partition, &mut buffers[0], name);
+        let _ = device(&mut state, found, name);
+    }
     let others = [
         foreign
             .filter(|_| mode == Mode::Serve)
@@ -160,7 +217,8 @@ pub fn serve(
         fat.filter(|_| mode == Mode::Serve)
             .map(|e| (Source::Fat, e)),
     ];
-    serve_loop(disk, &mut state, buffers, endpoint, others, name)
+    let works = boot.map(|b| b.works);
+    serve_loop(disk, &mut state, buffers, endpoint, others, works, name)
 }
 
 /// The scratch marker at the start of a virtual test disk (tests/run.sh); the same as
@@ -221,16 +279,7 @@ fn probe(
     let mut table = gpt::read_with(&mut Raw(disk), scratch)?;
     if state.mode == Mode::Update {
         state.table = table;
-        state.layout = gpt::installed_layout(&mut Raw(disk), &table, scratch)?;
-        report(format_args!(
-            "{name}: update mode: {}\n",
-            if state.layout.is_some() {
-                "the system partition is written only after the installer's confirmation"
-            } else {
-                "not a complete Toren installation, nothing on the disk is served"
-            }
-        ));
-        return Ok(());
+        return probe_update(disk, state, scratch, name);
     }
     if state.mode == Mode::Install {
         state.table = table;
@@ -343,6 +392,185 @@ fn probe(
     Ok(())
 }
 
+/// Update mode: is this a disk the installer made, and how can it be updated?
+#[inline(never)]
+fn probe_update(
+    disk: &mut impl Device,
+    state: &mut State,
+    scratch: &mut [u8; MAX_MESSAGE],
+    name: &str,
+) -> Result<(), &'static str> {
+    let table = state.table;
+    let size = disk.sector_size();
+    let mut found = gpt::installed_layout(&mut Raw(disk), &table, scratch)?;
+    if let Some(layout) = found {
+        let first = &mut scratch[..size as usize];
+        disk.read_buf(layout.esp.0, first)?;
+        let cut_off = first.starts_with(CUT_OFF.as_bytes());
+        if table.status != 0 && !cut_off {
+            // Damaged by something else than an interrupted conversion.
+            found = None;
+        } else if layout.slots.is_none() || table.status != 0 {
+            state.layout = gpt::converted_layout(size, disk.sectors());
+            state.update.old_esp = layout.slots.is_none().then_some(layout.esp);
+            state.update.kind = UPDATE_CONVERT;
+        } else {
+            state.layout = found;
+            let menu = if cut_off {
+                None
+            } else {
+                read_menu(disk, layout.esp, scratch)?
+            };
+            state.update.usual = menu.map(|(_, menu)| menu.usual);
+            state.update.kind = if menu.is_some() {
+                UPDATE_SLOTS
+            } else {
+                UPDATE_REPAIR
+            };
+        }
+    }
+    report(format_args!(
+        "{name}: update mode: {}\n",
+        match (found, state.update.kind) {
+            (None, _) => "not a complete Toren installation, nothing on the disk is served",
+            (_, UPDATE_SLOTS) =>
+                "two system slots; only the one that is not started may be written, after the \
+                 installer's confirmation",
+            (_, UPDATE_CONVERT) =>
+                "one system partition; it is converted to two slots only after the installer's \
+                 confirmation",
+            _ =>
+                "two system slots, but no readable start menu; they are written only after the \
+                 installer's confirmation",
+        }
+    ));
+    Ok(())
+}
+
+/// The selector's menu: where it is (bytes from the partition's start) and what it says. `None`
+/// when the selector is not one, or is damaged.
+fn read_menu(
+    disk: &mut impl Device,
+    esp: gpt::Range,
+    scratch: &mut [u8; MAX_MESSAGE],
+) -> Result<Option<(u64, Menu)>, &'static str> {
+    let size = disk.sector_size();
+    let bytes = (esp.1 + 1 - esp.0) * size;
+    let buf = &mut scratch[..size as usize];
+    let mut read = |at: u64| -> Result<[u8; SECTOR], &'static str> {
+        disk.read_buf(esp.0 + at / size, buf)?;
+        let mut sector = [0u8; SECTOR];
+        sector.copy_from_slice(&buf[(at % size) as usize..][..SECTOR]);
+        Ok(sector)
+    };
+    if read(0)?[510..] != [0x55, 0xAA] {
+        return Ok(None);
+    }
+    let Some(locator) = Locator::parse(&read(LOCATOR_AT)?, bytes) else {
+        return Ok(None);
+    };
+    Ok(Menu::parse(&read(locator.menu)?).map(|menu| (locator.menu, menu)))
+}
+
+/// Serve mode: was the running system (read from `partition`) started from the slot that is on
+/// trial on this disk? Only then is there anything to do when it has worked.
+#[inline(never)]
+fn find_trial(
+    disk: &mut impl Device,
+    state: &mut State,
+    partition: &gpt::Guid,
+    scratch: &mut [u8; MAX_MESSAGE],
+    name: &str,
+) -> Result<(), &'static str> {
+    let table = state.table;
+    if disk.is_read_only() || table.status != 0 {
+        return Ok(());
+    }
+    let layout = gpt::installed_layout(&mut Raw(disk), &table, scratch)?;
+    let Some(esp) = layout.filter(|l| l.slots.is_some()).map(|l| l.esp) else {
+        return Ok(());
+    };
+    let mut running = None;
+    gpt::entries(&mut Raw(disk), &table, 0, scratch, |e| {
+        if e.kind == gpt::TOREN_SLOT && e.guid == *partition {
+            running = match e.slot.checked_sub(gpt::SLOT_ENTRY) {
+                Some(0) => Some(Slot::A),
+                Some(1) => Some(Slot::B),
+                _ => None,
+            };
+        }
+        true
+    })?;
+    let (Some(running), Some((_, menu))) = (running, read_menu(disk, esp, scratch)?) else {
+        return Ok(());
+    };
+    if menu.worked(running).is_some() {
+        report(format_args!(
+            "{name}: this is a new version of Toren OS, started for a try; it becomes the usual \
+             one when it has worked for a minute\n"
+        ));
+        state.trial = Some(Trial {
+            running,
+            esp,
+            mounted: false,
+            works: false,
+        });
+    }
+    Ok(())
+}
+
+/// The new version on trial is mounted and has run for a while: let the menu start it from now
+/// on. When that fails the old version stays the usual one, and the disk is used as before (a
+/// device error stops it at the next request).
+fn trial_worked(
+    disk: &mut impl Device,
+    state: &mut State,
+    scratch: &mut [u8; MAX_MESSAGE],
+    name: &str,
+) {
+    let Some(trial) = state.trial.filter(|t| t.mounted && t.works) else {
+        return;
+    };
+    state.trial = None;
+    match make_usual(disk, trial, scratch) {
+        Ok(true) => report(format_args!(
+            "{name}: the new version works and is the usual one from now on; the old one is in \
+             the start menu as the previous version\n"
+        )),
+        Ok(false) => {}
+        Err(error) => report(format_args!(
+            "{name}: WARNING {error} while making the new version the usual one\n"
+        )),
+    }
+}
+
+/// Change the menu so that it starts the slot on trial, with the old version as the previous one.
+/// One 512-byte sector changes, and the disk sector around it is written once, so a power cut
+/// leaves the old or the new menu. `false`: the menu does not say that it is on trial any more.
+#[inline(never)]
+fn make_usual(
+    disk: &mut impl Device,
+    trial: Trial,
+    scratch: &mut [u8; MAX_MESSAGE],
+) -> Result<bool, &'static str> {
+    // As it is now, not as it was at the start.
+    let now = read_menu(disk, trial.esp, scratch)?;
+    let Some((at, new)) = now.and_then(|(at, menu)| Some((at, menu.worked(trial.running)?))) else {
+        return Ok(false);
+    };
+    let size = disk.sector_size();
+    let sector = trial.esp.0 + at / size;
+    let buf = &mut scratch[..size as usize];
+    disk.read_buf(sector, buf)?;
+    buf[(at % size) as usize..][..SECTOR].copy_from_slice(&new.file());
+    disk.write_buf(sector, buf)?;
+    flush(disk)?;
+    if read_menu(disk, trial.esp, scratch)? != Some((at, new)) {
+        return Err("the start menu does not read back as written");
+    }
+    Ok(true)
+}
+
 /// The table status bits, as text.
 struct Problems(u8);
 
@@ -451,14 +679,23 @@ fn serve_loop(
     buffers: &mut [[u8; MAX_MESSAGE]; 2],
     endpoint: Endpoint,
     others: [Option<(Source, Endpoint)>; 2],
+    works: Option<Notification>,
     name: &str,
 ) -> Result<(), &'static str> {
     let [request, reply] = buffers;
-    let mut sources = Sources::new(endpoint, others, name);
+    let mut sources = Sources::new(endpoint, others, works, name);
     loop {
         let mut message = Message::new(request).map_err(|_| "message buffer")?;
-        let Some((source, mut token)) = sources.next(&mut message)? else {
-            return Ok(());
+        let (source, mut token) = match sources.next(&mut message)? {
+            Event::Call(source, token) => (source, token),
+            Event::Gone => return Ok(()),
+            Event::Works => {
+                if let Some(trial) = &mut state.trial {
+                    trial.works = true;
+                    trial_worked(disk, state, request, name);
+                }
+                continue;
+            }
         };
         let mut window = None;
         let mut extra = false;
@@ -545,6 +782,17 @@ fn serve_loop(
                 Some((TABLE, payload, len)) if window.is_none() => {
                     table(disk, state, &payload[..len], request, name)
                 }
+                Some((MOUNTED, _, 0)) if window.is_none() => {
+                    if !state.open || state.mode != Mode::Serve {
+                        Err(ERR_DENIED)
+                    } else {
+                        if let Some(trial) = &mut state.trial {
+                            trial.mounted = true;
+                            trial_worked(disk, state, request, name);
+                        }
+                        Ok(0)
+                    }
+                }
                 Some((op, payload, len)) if window.is_none() => {
                     request_op(disk, state, op, &payload[..len], name)
                 }
@@ -586,7 +834,7 @@ fn open(
 ) -> Result<usize, u32> {
     let window = window.ok_or(ERR_MALFORMED)?;
     if state.mode != Mode::Serve {
-        // One of the two partitions of the installer's layout (install mode: after `ERASE`).
+        // One of the partitions of the installer's layout (install mode: after `ERASE`).
         // The installer opens them in turn: a new window replaces the old one.
         let update = state.mode == Mode::Update;
         let chosen = match (state.layout, u32_at(payload, 0), payload.len()) {
@@ -596,6 +844,21 @@ fn open(
             (Some(l), Some(PART_ESP), 4) => Ok((l.esp, false)),
             // An update only looks at the user's files.
             (Some(l), Some(PART_TOREN), 4) => Ok((l.toren, update)),
+            (Some(l), Some(part @ (PART_SLOT_A | PART_SLOT_B)), 4) => {
+                let slot = if part == PART_SLOT_A {
+                    Slot::A
+                } else {
+                    Slot::B
+                };
+                l.slots
+                    .map(|slots| (slots[slot.index()], state.update.usual == Some(slot)))
+                    .ok_or(ERR_NO_VOLUME)
+            }
+            (Some(_), Some(PART_OLD_ESP), 4) => state
+                .update
+                .old_esp
+                .map(|esp| (esp, true))
+                .ok_or(ERR_NO_VOLUME),
             _ => Err(ERR_MALFORMED),
         };
         let ((first, last), read_only) = match chosen.and_then(|range| {
@@ -666,36 +929,57 @@ struct Sources<'a> {
     next: usize,
     /// Keeps the notification alive while it is bound.
     _notify: Option<libtoren::OwnedHandle>,
+    /// The notification is the kernel's, which raises [`BOOT_WORKS`] in it.
+    works: bool,
     name: &'a str,
 }
 
+/// What the loop has to do next.
+enum Event {
+    Call(Source, ReplyToken),
+    /// The kernel raised [`BOOT_WORKS`].
+    Works,
+    /// The main client is gone: the server's work is done.
+    Gone,
+}
+
 impl<'a> Sources<'a> {
-    fn new(main: Endpoint, others: [Option<(Source, Endpoint)>; 2], name: &'a str) -> Self {
+    fn new(
+        main: Endpoint,
+        others: [Option<(Source, Endpoint)>; 2],
+        works: Option<Notification>,
+        name: &'a str,
+    ) -> Self {
         let [a, b] = others;
         let mut sources = Sources {
             all: [Some((Source::Main, main)), a, b],
             notify: None,
             next: 0,
             _notify: None,
+            works: works.is_some(),
             name,
         };
-        if a.is_none() && b.is_none() {
+        if a.is_none() && b.is_none() && works.is_none() {
             return sources;
         }
-        let bound = Notification::create().ok().and_then(|owned| {
-            let notify = Notification(owned.handle());
+        let owned = match works {
+            Some(_) => None,
+            None => Notification::create().ok(),
+        };
+        let notify = works.or(owned.as_ref().map(|owned| Notification(owned.handle())));
+        let bound = notify.and_then(|notify| {
             let ok = sources
                 .all
                 .iter()
                 .enumerate()
                 .filter_map(|(i, e)| e.map(|(_, e)| (i, e)))
                 .all(|(i, e)| e.bind(Some((notify, 1 << i))).is_ok());
-            ok.then_some((notify, owned))
+            ok.then_some(notify)
         });
         match bound {
-            Some((notify, owned)) => {
+            Some(notify) => {
                 sources.notify = Some(notify);
-                sources._notify = Some(owned);
+                sources._notify = owned;
             }
             None => {
                 for (_, e) in sources.all.iter().flatten() {
@@ -703,6 +987,7 @@ impl<'a> Sources<'a> {
                 }
                 sources.all[1] = None;
                 sources.all[2] = None;
+                sources.works = false;
                 report(format_args!(
                     "{name}: WARNING cannot wait on several endpoints: foreign partitions are \
                      not served\n"
@@ -712,16 +997,13 @@ impl<'a> Sources<'a> {
         sources
     }
 
-    /// The next call. `None`: the main client is gone (the server's work is done).
-    fn next(
-        &mut self,
-        message: &mut Message<'_>,
-    ) -> Result<Option<(Source, ReplyToken)>, &'static str> {
+    /// The next call, or what else happened.
+    fn next(&mut self, message: &mut Message<'_>) -> Result<Event, &'static str> {
         loop {
             let Some(notify) = self.notify else {
                 return match self.main().recv(message, Deadline::Never) {
-                    Ok(token) => Ok(Some((Source::Main, token))),
-                    Err(Error::PeerDead) => Ok(None),
+                    Ok(token) => Ok(Event::Call(Source::Main, token)),
+                    Err(Error::PeerDead) => Ok(Event::Gone),
                     Err(_) => Err("receive failed"),
                 };
             };
@@ -733,9 +1015,9 @@ impl<'a> Sources<'a> {
                     continue;
                 };
                 match endpoint.recv(message, Deadline::Now) {
-                    Ok(token) => return Ok(Some((source, token))),
+                    Ok(token) => return Ok(Event::Call(source, token)),
                     Err(Error::WouldBlock | Error::TimedOut) => {}
-                    Err(Error::PeerDead) if source == Source::Main => return Ok(None),
+                    Err(Error::PeerDead) if source == Source::Main => return Ok(Event::Gone),
                     Err(Error::PeerDead) => {
                         // Nobody can reach this endpoint any more: stop waiting on it.
                         let _ = endpoint.bind(None);
@@ -748,13 +1030,17 @@ impl<'a> Sources<'a> {
                     Err(_) => return Err("receive failed"),
                 }
             }
-            if self.all[1].is_none() && self.all[2].is_none() {
+            if self.all[1].is_none() && self.all[2].is_none() && !self.works {
                 // Only the main endpoint is left: block in `recv` again.
                 let _ = self.main().bind(None);
                 self.notify = None;
                 continue;
             }
-            notify.wait(Deadline::Never).map_err(|_| "wait failed")?;
+            let bits = notify.wait(Deadline::Never).map_err(|_| "wait failed")?;
+            // Raised once. The endpoints are looked at again in any case.
+            if self.works && bits & BOOT_WORKS != 0 {
+                return Ok(Event::Works);
+            }
         }
     }
 
@@ -1099,6 +1385,7 @@ fn describe(
         head[D_READ_ONLY] = u8::from(state.read_only);
     }
     head[D_FAILED] = u8::from(state.failed);
+    head[D_UPDATE] = state.update.kind;
     head[D_TOTAL..D_TOTAL + 4].copy_from_slice(&table.used.to_le_bytes());
     let text = |to: &mut [u8], text: &str| {
         for (d, s) in to.iter_mut().zip(text.bytes().filter(u8::is_ascii)) {
@@ -1222,9 +1509,10 @@ fn erase(
     Ok(0)
 }
 
-/// `TABLE` (install mode only, after `ERASE`): write the new GPT with the EFI system partition
-/// and the Toren partition, flush, and read it back. The installer has written and checked both
-/// partitions' contents before (step 4 of the write order).
+/// `TABLE`: write the partition table, flush, and read it back. In install mode, after `ERASE`: a
+/// new GPT with the selector, the Toren partition and the two slots; the installer has written and
+/// checked the partitions' contents before (step 4 of the write order). In update mode, on a disk
+/// with the old layout: the conversion of its table (`gpt::convert`).
 #[inline(never)]
 fn table(
     disk: &mut impl Device,
@@ -1236,48 +1524,73 @@ fn table(
     if !payload.is_empty() {
         return Err(ERR_MALFORMED);
     }
-    let Some(layout) = state.layout.filter(|_| state.mode == Mode::Install) else {
+    let convert = state.mode == Mode::Update;
+    let allowed = match state.mode {
+        Mode::Install => true,
+        Mode::Update => state.update.kind == UPDATE_CONVERT,
+        Mode::Serve => false,
+    };
+    let Some(layout) = state.layout.filter(|_| allowed) else {
         return Err(ERR_DENIED);
     };
     if state.failed {
         return Err(ERR_IO);
     }
-    let entries = [
-        gpt::NewEntry {
-            kind: gpt::EFI_SYSTEM,
-            guid: random_guid(),
-            first: layout.esp.0,
-            last: layout.esp.1,
-            name: "EFI system partition",
-        },
-        gpt::NewEntry {
-            kind: gpt::TOREN_TFS,
-            guid: random_guid(),
-            first: layout.toren.0,
-            last: layout.toren.1,
-            name: "Toren TFS",
-        },
-    ];
-    report(format_args!(
-        "{name}: install: writing the new partition table\n"
-    ));
-    let done = gpt::write_table(&mut Raw(disk), random_guid(), &entries).and_then(|()| flush(disk));
+    if disk.is_read_only() {
+        return Err(ERR_READ_ONLY);
+    }
+    let done = if convert {
+        report(format_args!(
+            "{name}: update: converting the partition table; the Toren partition stays as it is\n"
+        ));
+        convert_table(disk)
+    } else {
+        report(format_args!(
+            "{name}: install: writing the new partition table\n"
+        ));
+        new_table(disk, &layout)
+    };
     device(state, done, name)?;
     let read = gpt::read_with(&mut Raw(disk), scratch);
     device(state, read.map(|_| ()), name)?;
     let table = read.unwrap_or(Table::none());
     state.table = table;
-    if !table.writable()
-        || table.status != 0
-        || table.used != 2
-        || table.toren != Some((1, layout.toren.0, layout.toren.1))
-    {
+    let found = gpt::installed_layout(&mut Raw(disk), &table, scratch);
+    device(state, found.map(|_| ()), name)?;
+    if table.status != 0 || found != Ok(Some(layout)) {
         report(format_args!(
-            "{name}: install: FAIL the new partition table does not read back as written\n"
+            "{name}: FAIL the new partition table does not read back as written\n"
         ));
         return Err(ERR_IO);
     }
     Ok(0)
+}
+
+#[inline(never)] // its sector buffer must not sit in `table`'s frame (16 KiB stack)
+fn convert_table(disk: &mut impl Device) -> Result<(), &'static str> {
+    gpt::convert(&mut Raw(disk), [random_guid(), random_guid()], |raw| {
+        flush(raw.0)
+    })
+}
+
+#[inline(never)] // as above
+fn new_table(disk: &mut impl Device, layout: &Layout) -> Result<(), &'static str> {
+    let entry = |kind, (first, last), name| gpt::NewEntry {
+        kind,
+        guid: random_guid(),
+        first,
+        last,
+        name,
+    };
+    let [a, b] = layout.slots.ok_or("no system slots")?;
+    let entries = [
+        entry(gpt::EFI_SYSTEM, layout.esp, "EFI system partition"),
+        entry(gpt::TOREN_TFS, layout.toren, "Toren TFS"),
+        entry(gpt::TOREN_SLOT, a, gpt::SLOT_NAMES[0]),
+        entry(gpt::TOREN_SLOT, b, gpt::SLOT_NAMES[1]),
+    ];
+    gpt::write_table(&mut Raw(disk), random_guid(), &entries)?;
+    flush(disk)
 }
 
 /// Flush the disk's write cache, if it has one.
