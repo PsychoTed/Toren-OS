@@ -36,10 +36,14 @@ fn installed(app: &str) -> bool {
     APPS.iter().any(|a| a.id == app)
 }
 
+/// The grant to see which programs run (docs/ABI.md, "Session launcher").
+/// The build allows it for one app only.
+const GRANT_USAGE: u32 = 1 << 7;
+
 /// The app that a click on the bar's processor and memory numbers opens,
-/// by launch index.
+/// by launch index: the one that may show the details.
 pub fn performance() -> Option<usize> {
-    APPS.iter().position(|a| a.id == "usage")
+    APPS.iter().position(|a| a.grants & GRANT_USAGE != 0)
 }
 
 /// The window slot for a new app (several run at once, ADR-0033 section
@@ -1246,10 +1250,8 @@ mod tests {
     }
 
     #[test]
-    fn the_numbers_in_the_bar_open_the_app_that_may_see_the_programs() {
-        const GRANT_USAGE: u32 = 1 << 7;
-        let index = performance().unwrap();
-        assert_ne!(APPS[index].grants & GRANT_USAGE, 0);
+    fn the_numbers_in_the_bar_open_the_only_app_that_may_see_the_programs() {
+        assert!(performance().is_some());
         let others = APPS.iter().filter(|app| app.grants & GRANT_USAGE != 0);
         assert_eq!(others.count(), 1);
     }
