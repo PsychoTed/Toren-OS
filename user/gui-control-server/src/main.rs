@@ -370,6 +370,8 @@ mod target {
                 menu
             }),
             launch_focus: LaunchFocus::default(),
+            started_from: [None; 8],
+            commands: 0,
             launch: None,
             launch_app: 0,
             launch_place: "",
@@ -507,6 +509,13 @@ mod target {
         let windows = windows.filter(|endpoint| {
             let bound = Endpoint(endpoint.handle()).bind(Some((notification, WINDOWS_READY)));
             bound.is_ok()
+        });
+        // The commands' ways to ask for windows, each with a badge (ADR-0055).
+        let commands = windows.as_ref().and_then(|_| {
+            let endpoint = Endpoint::create().ok()?;
+            let ready = Some((notification, WINDOWS_READY));
+            Endpoint(endpoint.handle()).bind(ready).ok()?;
+            Some(endpoint)
         });
         // Before the first paint, so the desktop starts in the saved theme.
         super::theme::start(settings, notification);
@@ -679,7 +688,11 @@ mod target {
                 if !trusted.get()
                     && let Some(windows) = &windows
                 {
-                    open_linux_windows(windows, slots, pixels, notification)?;
+                    let commands = commands.as_ref();
+                    open_linux_windows(windows, commands, slots, pixels, notification)?;
+                    if let Some(commands) = commands {
+                        open_linux_windows(commands, None, slots, pixels, notification)?;
+                    }
                 }
                 let mut left_trusted = false;
                 if bits & INPUT_READY != 0
@@ -861,9 +874,10 @@ mod target {
                                 // there when a started app shows its window.
                                 if key.pressed
                                     && let Some(managed) = pixels.managed.as_deref_mut()
-                                    && managed.layout.focus().is_some()
                                 {
-                                    managed.launch_focus.cancel();
+                                    let enter = matches!(key.scancode, ENTER | KEYPAD_ENTER);
+                                    let focus = managed.layout.focus();
+                                    managed.launch_focus.pressed(focus, enter, time);
                                 }
                                 if pixels.managed.is_none()
                                     || (slots
@@ -1879,10 +1893,32 @@ mod target {
         Ok(bit)
     }
 
+    /// The way for one command to ask for windows, with its ticket as the badge. Its first window gets the
+    /// focus if the user has just typed the command.
+    fn start_command(
+        commands: &OwnedHandle,
+        managed: &mut Managed,
+        read: u64,
+    ) -> Result<OwnedHandle, Error> {
+        let ticket = managed.commands.checked_add(1).ok_or(Error::NoMemory)?;
+        let own = Endpoint(commands.handle()).mint(
+            rights::SEND,
+            libtoren::flags::TRANSFERABLE,
+            ticket,
+        )?;
+        managed.commands = ticket;
+        // `APPS[0]` is the system terminal.
+        let terminal = managed.layout.focus();
+        let terminal = terminal.filter(|&slot| managed.desktop.dock_apps[slot] == Some(0));
+        managed.launch_focus.command(ticket, terminal, read);
+        Ok(own)
+    }
+
     /// Give a new window to each caller on the endpoint `windows` (ADR-0055), or an answer without a
     /// capability if there is no room. Its title says that it is a Linux program's.
     fn open_linux_windows(
         windows: &OwnedHandle,
+        commands: Option<&OwnedHandle>,
         slots: &mut [Option<Connection>],
         pixels: &mut NativePixels<'_>,
         notification: Notification,
@@ -1898,6 +1934,8 @@ mod target {
             let Ok(mut token) = received else {
                 return Ok(());
             };
+            // 0 for a shell's own way to ask.
+            let ticket = token.badge().unwrap_or(0);
             for handle in request.caps() {
                 drop(OwnedHandle::from_received(handle));
             }
@@ -1913,11 +1951,25 @@ mod target {
                     };
                     screen.encode(reply.buffer_mut())
                 }
-                (Ok(Request::Open), _) => Request::Open.encode(reply.buffer_mut()),
+                (Ok(answered @ (Request::Open | Request::Start { .. })), _) => {
+                    answered.encode_answer(reply.buffer_mut())
+                }
                 // An empty answer.
                 _ => Ok(0),
             };
             reply.set_len(len.map_err(|_| Error::InvalidArgument)?)?;
+            if let Ok(Request::Start { read }) = request {
+                // Only a shell can start a command, never a command itself.
+                let own = commands.and_then(|c| start_command(c, managed, read).ok());
+                if let Some(own) = &own {
+                    reply.push_cap(own.handle())?;
+                }
+                if token.reply(reply).is_ok() {
+                    // It moved with the reply.
+                    core::mem::forget(own);
+                }
+                continue;
+            }
             let reserved = managed.launch;
             let slot = super::linux::free_slot(managed.linux, |slot| {
                 slots.get(slot).is_some_and(Option::is_none) && reserved != Some(slot)
@@ -1942,6 +1994,7 @@ mod target {
             let bit = endpoint_bit(slot)?;
             connection.endpoint.bind(Some((notification, bit)))?;
             managed.linux |= 1 << slot;
+            managed.started_from[slot] = managed.launch_focus.opened(ticket, slot);
             pixels.visible[slot] = WindowView::Normal;
             slots[slot] = Some(connection);
             // Its first call may have come before that.
@@ -2321,6 +2374,8 @@ mod target {
     const ESC_BIT: u8 = 2;
     /// With Super: keep the look on trial (K).
     const KEEP_LOOK: u16 = 0x25;
+    const ENTER: u16 = 0x1c;
+    const KEYPAD_ENTER: u16 = 0x11c;
     const SUPER_UP: u16 = 0x148;
     const SUPER_DOWN: u16 = 0x150;
     const SUPER_LEFT: u16 = 0x14b;
@@ -2652,6 +2707,11 @@ mod target {
         menu: Option<Menu>,
         /// The focus the app the user started last gets with its first frame.
         launch_focus: LaunchFocus,
+        /// The terminal window that gets the focus back when the window of
+        /// a Linux program closes that got it from there.
+        started_from: [Option<usize>; 8],
+        /// Commands of terminal windows so far, each with its own ticket.
+        commands: u64,
         /// The slot reserved for the launch in progress.
         launch: Option<usize>,
         /// The app (index into `apps::APPS`) of the launch in progress.
@@ -2694,7 +2754,13 @@ mod target {
         fn open_window(&mut self, slot: usize) {
             if self.linux & (1 << slot) != 0 {
                 let others = self.linux & !(1 << slot);
-                self.layout.open_unfocused(slot, others.count_ones());
+                // Windows of one command open over each other, not beside.
+                let beside = self
+                    .layout
+                    .focus()
+                    .is_none_or(|focus| others & (1 << focus) == 0);
+                self.layout
+                    .open_unfocused(slot, others.count_ones(), beside);
             } else {
                 self.layout.open(slot);
             }
@@ -3647,6 +3713,15 @@ mod target {
                 let before = (managed.layout.focus(), managed.layout.order());
                 if view == WindowView::Closed {
                     managed.layout.remove(slot);
+                    if let Some(terminal) = managed.started_from[slot].take()
+                        && before.0 == Some(slot)
+                        && !managed.layout.minimized(terminal)
+                    {
+                        managed.layout.focus_window(terminal);
+                    }
+                    for from in &mut managed.started_from {
+                        *from = from.filter(|&terminal| terminal != slot);
+                    }
                     managed.launch_focus.closed(slot);
                     managed.desktop.dock_apps[slot] = None;
                     managed.titles[slot] = None;

@@ -30,6 +30,7 @@ use libtoren::{
 };
 use linux_image::input::{Input, KEYS, Mode, Writer};
 use linux_image::{Bundle, BundleError, PAGE, bundle};
+use toren_gui_proto::windows::{MAX_ENCODED, Request};
 use toren_net::{limit, protocol as np};
 
 #[path = "../../../tfs-protocol.rs"]
@@ -53,6 +54,8 @@ const HEADER_AT: u64 = 0x13_0000_0000;
 const INPUT_AT: u64 = 0x14_0000_0000;
 /// The longest that the file service may take for an answer.
 const FILE_TIME: u64 = 10_000_000_000;
+/// The longest that the desktop may take for an answer. It does not answer under Ctrl+Alt+Del.
+const DESKTOP_TIME: u64 = 1_000_000_000;
 /// How soon to look again whether the program has read, when no more fits.
 const FULL_TIME: u64 = 50_000_000;
 /// The longest arguments for the runtime, as long as a line can be and five numbers.
@@ -319,6 +322,18 @@ fn make_bundle(
     Ok((object, plan))
 }
 
+/// This command's own way to ask the desktop for windows. The first of them gets the focus if the user has just typed
+/// the command and does nothing else meanwhile (ADR-0055). `None`: it gets the shell's, and no focus.
+fn start_command(windows: Handle, read: u64) -> Option<OwnedHandle> {
+    let mut storage = [0; MAX_ENCODED];
+    let mut message = Message::new(&mut storage).ok()?;
+    let len = Request::Start { read }.encode(message.buffer_mut()).ok()?;
+    message.set_len(len).ok()?;
+    let until = Deadline::At(clock_get().ok()?.checked_add(DESKTOP_TIME)?);
+    Endpoint(windows).call(&mut message, until).ok()?;
+    message.caps().map(OwnedHandle::from_received).next()
+}
+
 impl Shell {
     pub(super) fn linux(&mut self, args: &str) {
         let Some(launcher) = self.launcher() else {
@@ -532,9 +547,11 @@ impl Shell {
         write!(service_text, "{root:x} {keymap}").map_err(|_| Error::InvalidArgument)?;
         let service_line =
             core::str::from_utf8(&service_text.bytes[..service_text.len]).unwrap_or_default();
+        let own_windows = self.windows.and_then(|w| start_command(w, self.entered));
+        let ask_windows = own_windows.as_ref().map(OwnedHandle::handle);
         let windows = SpawnGrant {
             name: "windows",
-            handle: self.windows.unwrap_or(requests.handle()),
+            handle: ask_windows.or(self.windows).unwrap_or(requests.handle()),
             rights: rights::SEND,
             flags: 0,
         };

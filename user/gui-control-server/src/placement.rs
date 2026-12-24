@@ -551,17 +551,23 @@ impl Placement {
 
     /// Open the window of a Linux program (ADR-0055), beside the focused window as far as there is room. It is above
     /// the others, so that whoever started it sees it, but the keys stay where they are, and the system's dialogs and
-    /// a full screen stay above it. `number` is how many are open already.
-    pub fn open_unfocused(&mut self, slot: usize, number: u32) {
+    /// a full screen stay above it. `number` is how many are open already. Not `beside` but over the focused window if
+    /// that is a Linux program's too.
+    pub fn open_unfocused(&mut self, slot: usize, number: u32, beside: bool) {
         if self.windows[slot].is_some() {
             return;
         }
         self.open(slot);
-        let beside = self.focus.and_then(|focus| {
+        let place = self.focus.and_then(|focus| {
             let Point(x, y) = self.origin(focus)?;
-            Some(Point(x + self.extent(focus).0 + BESIDE, y))
+            let right = if beside {
+                self.extent(focus).0 + BESIDE
+            } else {
+                0
+            };
+            Some(Point(x + right, y))
         });
-        if let Some(Point(x, y)) = beside {
+        if let Some(Point(x, y)) = place {
             let step = number * 24;
             let origin = self.clamp(slot, Point(x + step, y + step));
             if let Some(window) = &mut self.windows[slot] {
@@ -1122,24 +1128,32 @@ mod tests {
         desktop.focus_window(0);
         let Point(x, y) = desktop.origin(0).unwrap();
         let Point(width, _) = desktop.extent(0);
-        desktop.open_unfocused(7, 0);
+        desktop.open_unfocused(7, 0, true);
         assert_eq!(desktop.origin(7), Some(Point(x + width + BESIDE, y)));
         assert_eq!(desktop.focus(), Some(0));
         assert_eq!(desktop.order()[SLOTS - 1], 7);
-        desktop.open_unfocused(6, 1);
+        desktop.open_unfocused(6, 1, true);
         assert_eq!(
             desktop.origin(6),
             Some(Point(x + width + BESIDE + 24, y + 24))
         );
         assert_eq!(desktop.order()[SLOTS - 2..], [7, 6]);
+        // Over the first one when that has the focus.
+        desktop.focus_window(7);
+        desktop.open_unfocused(4, 2, false);
+        assert_eq!(
+            desktop.origin(4),
+            Some(Point(x + width + BESIDE + 48, y + 48))
+        );
+        desktop.remove(4);
         // A second time changes nothing.
         desktop.focus_window(0);
-        desktop.open_unfocused(7, 0);
+        desktop.open_unfocused(7, 0, true);
         assert_eq!(desktop.order()[SLOTS - 1], 0);
 
         desktop.set_modal(1, Some(0));
         desktop.open(1);
-        desktop.open_unfocused(5, 2);
+        desktop.open_unfocused(5, 2, true);
         assert_eq!(desktop.focus(), Some(1));
         assert_eq!(desktop.order()[SLOTS - 3..], [0, 5, 1]);
     }
