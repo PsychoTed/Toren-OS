@@ -368,6 +368,8 @@ abstract name. The host keeps who listens where and who waits to be accepted. On
 A message can take open files along (`SCM_RIGHTS`). They belong to its first byte, are held on the way, and get new
 numbers in the program that receives them. A receiver never gets the files of two messages at once. The host keeps them
 with the pipe, and hands back those that nobody can receive any more.
+With `SO_PASSCRED` the receiver also hears which process sent a message (`SCM_CREDENTIALS`): its number, and the one user and
+group that there are.
 
 Some sockets keep messages apart. Browsers use `SOCK_SEQPACKET` between their processes, and `SOCK_DGRAM` works in
 pairs (`socketpair`). Such a pipe holds a row of messages, each with its own open files, and what does not fit in the
