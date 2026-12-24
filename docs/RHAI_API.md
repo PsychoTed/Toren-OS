@@ -23,6 +23,7 @@ What a script started with `rhai <file> [arguments]` can use (ADR-0040). The lan
 | Expression depth | 64 (32 inside functions) |
 | String | 1048576 bytes |
 | Array or map | 100000 / 100000 elements |
+| Memory in all | 12 MiB |
 | Variables | 1024 |
 | Functions | 256 |
 | Script file | 262144 bytes |

@@ -35,7 +35,8 @@ the engine).
 3. **Fixed limits** (`user/rhai-runner/src/script.rs`, `LIMITS`), enforced by the engine:
    10 million operations, 60 seconds wall time (checked every 4096 operations against
    `clock_get`), 48 nested calls, expression depth 64 (32 inside functions), 1 MiB per string,
-   100 000 elements per array or map, 1024 variables, 256 functions. The process has a 16 MiB heap
+   100 000 elements per array or map, 1024 variables, 256 functions, and 12 MiB of memory
+   in all (looked at before every operation, since 2026-12-24). The process has a 16 MiB heap
    and a 4 MiB stack for the engine; running out of heap ends the process and nothing else. A
    later `rhai --limit` may only lower these.
 4. **Output and errors.** Script output goes to the console with control characters other than
@@ -72,7 +73,7 @@ the engine).
 ## Consequences and accepted drawbacks
 
 - Rhai does not measure a map that grows through `m[key] = value` with a new key until the map
-  is used again, so the size limit does not stop that loop; the heap does (DOS-226, #617).
+  is used again, so the size limit does not stop that loop; the memory limit does (DOS-226, #617).
 - Rhai's error details stay English until mapped to message IDs.
 - The operation limit is a count, not a cost: a string operation on 1 MiB counts as one. The
   wall-time limit and the heap bound what that leaves.

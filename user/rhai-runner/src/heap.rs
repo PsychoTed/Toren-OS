@@ -12,9 +12,8 @@ use linked_list_allocator::Heap;
 pub const MAP_WRITE: u64 = 1;
 /// Reserved for the heap in this program's address space.
 const BASE: u64 = 0x2000_0000;
-/// Every script's memory limit. The engine's
-/// size limits (`script::LIMITS`) bound single values, not their sum: a script that uses up the
-/// heap ends this process and nothing else.
+/// More than a script may use (`script::LIMITS`), since the engine looks only between two
+/// operations. One that uses up the heap ends this process and nothing else.
 const SIZE: u64 = 16 * 1024 * 1024;
 
 struct Locked {
@@ -59,6 +58,11 @@ unsafe impl GlobalAlloc for Locked {
             self.with(|h| unsafe { h.deallocate(p, layout) })
         }
     }
+}
+
+/// The bytes in use.
+pub fn used() -> usize {
+    HEAP.with(|h| h.used())
 }
 
 /// Map the heap's pages and give them to the allocator. Called once, before any allocation.

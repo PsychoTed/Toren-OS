@@ -11,3 +11,4 @@ rhai-limit-operations = { $file }: stoppat efter { $count } operationer (gränse
 rhai-limit-time = { $file }: stoppat efter { $seconds } sekunder (gränsen för ett skript)
 rhai-limit-depth = { $file }: stoppat: funktioner anropade varandra mer än { $levels } nivåer djupt
 rhai-limit-size = { $file }: stoppat: ett värde blev för stort ({ $what })
+rhai-limit-memory = { $file }: stoppat: skriptet använde mer än { $mib } MiB minne
