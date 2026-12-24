@@ -108,6 +108,37 @@ struct Screen {
     size_cm: (u8, u8),
 }
 
+impl Screen {
+    /// `rgb` as the screen stores it.
+    fn pixel(&self, rgb: u32) -> u32 {
+        let (r, g, b) = ((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
+        (r << self.shifts.0) | (g << self.shifts.1) | (b << self.shifts.2)
+    }
+
+    /// Write `len` pixels from (`x`, `y`) to the right, if they are on the screen and it is the console's.
+    fn put_row(&self, x: usize, y: usize, len: usize, pixel: impl Fn(usize) -> u32) {
+        if PAUSED.load(core::sync::atomic::Ordering::Relaxed) || y >= self.height {
+            return;
+        }
+        let len = len.min(self.width.saturating_sub(x));
+        let start = self.addr.wrapping_add(y * self.pitch + x * self.bytes_pp);
+        for i in 0..len {
+            let px = pixel(i);
+            // SAFETY: x + i < width and y < height, and `console_screen` checked the size, the pitch and that
+            // pixels of four bytes are aligned.
+            unsafe {
+                if self.bytes_pp == 4 {
+                    core::ptr::write_volatile(start.cast::<u32>().add(i), px);
+                } else {
+                    for byte in 0..3 {
+                        core::ptr::write_volatile(start.add(3 * i + byte), (px >> (8 * byte)) as u8);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The screen as the console found it (for `display`, which hands it to a
 /// program).
 #[derive(Clone, Copy)]
@@ -125,6 +156,9 @@ pub struct ScreenInfo {
     pub size_cm: (u8, u8),
 }
 
+/// In `Console::shown`: the screen has something else there. Never in the grid.
+const STALE: Cell = Cell(u32::MAX);
+
 /// While a program owns the screen (`display`) the console draws nothing:
 /// its text still goes to the grid and the serial port, and is drawn again
 /// on `resume`. A panic draws regardless (`panic`).
@@ -139,8 +173,10 @@ pub fn screen() -> Option<ScreenInfo> {
 /// Stop drawing on the screen (a program owns it now).
 pub fn pause() {
     // Wait for any in-progress framebuffer writes before granting ownership.
-    let _console = CONSOLE.lock();
+    let mut c = CONSOLE.lock();
     PAUSED.store(true, core::sync::atomic::Ordering::Release);
+    // What the program draws takes the place of all of it: a panic draws over that.
+    c.shown.fill(STALE);
 }
 
 /// Draw on the screen again, starting with everything in the grid.
@@ -208,6 +244,13 @@ pub struct Console {
     color: Color,
     /// `cols * rows` celler på heapen, eller null före `enable_grid`.
     grid: *mut Cell,
+    /// What the screen shows, cell for cell (empty before `enable_grid`), and where it shows the cursor.
+    /// Writing changes only the grid. [`Console::present`] then draws the cells that differ, once for all that
+    /// was written together: many lines scroll the screen once.
+    shown: alloc::vec::Vec<Cell>,
+    cursor_at: Option<usize>,
+    /// Between `log_begin` or `shell_begin` and its end, which draws what was written.
+    writing: bool,
     cell_w: usize,
     cell_h: usize,
     /// Lines scrolled off the top: a ring of `history_cap` lines of `cols`
@@ -279,6 +322,9 @@ pub static CONSOLE: Mutex<Console> = Mutex::new(Console {
     cy: 0,
     color: Color::Normal,
     grid: core::ptr::null_mut(),
+    shown: alloc::vec::Vec::new(),
+    cursor_at: None,
+    writing: false,
     cell_w: 1,
     cell_h: 1,
     history: alloc::vec::Vec::new(),
@@ -429,6 +475,9 @@ pub fn enable_grid() {
     // Det som redan står på skärmen finns inte i rutnätet.
     let drawn = (c.cy * c.cols + c.cx).min(n);
     cells[..drawn].fill(UNKNOWN);
+    c.shown = cells.clone();
+    let cursor = c.cy * c.cols + c.cx;
+    c.cursor_at = (cursor < n).then_some(cursor);
     c.grid = alloc::boxed::Box::leak(cells.into_boxed_slice()).as_mut_ptr();
     c.history_max = (HISTORY_BYTES / (c.cols.max(1) * core::mem::size_of::<Cell>())).min(HISTORY_LINES);
 }
@@ -518,9 +567,7 @@ impl Console {
     fn draw_boot_band(&self, rgb: u32) {
         if self.boot_band && let Some(s) = &self.screen {
             for y in 0..MARGIN {
-                for x in 0..s.width {
-                    self.put_pixel(x, y, rgb);
-                }
+                s.put_row(0, y, s.width, |_| s.pixel(rgb));
             }
             self.show(0, MARGIN);
         }
@@ -558,89 +605,110 @@ impl Console {
         }
     }
 
-    fn put_pixel(&self, x: usize, y: usize, rgb: u32) {
-        let Some(s) = &self.screen else { return };
-        if PAUSED.load(core::sync::atomic::Ordering::Relaxed) {
-            return;
-        }
-        if x >= s.width || y >= s.height {
-            return;
-        }
-        let (r, g, b) = ((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
-        let px = (r << s.shifts.0) | (g << s.shifts.1) | (b << s.shifts.2);
-        let off = y * s.pitch + x * s.bytes_pp;
-        unsafe {
-            if s.bytes_pp == 4 {
-                core::ptr::write_volatile(s.addr.add(off) as *mut u32, px);
-            } else {
-                for i in 0..3 {
-                    core::ptr::write_volatile(s.addr.add(off + i), (px >> (8 * i)) as u8);
-                }
-            }
-        }
-    }
-
     fn fill_screen(&self, rgb: u32) {
         let Some(s) = &self.screen else { return };
         for y in 0..s.height {
-            for x in 0..s.width {
-                self.put_pixel(x, y, rgb);
-            }
+            s.put_row(0, y, s.width, |_| s.pixel(rgb));
         }
         self.show(0, s.height);
     }
 
-    fn draw_cell(&self, col: usize, row: usize) {
-        self.draw(col, row, self.cell(col, row));
-    }
-
+    /// The cell of the live screen was written. Before there is a grid it is drawn at once.
     fn draw(&self, col: usize, row: usize, cell: Cell) {
-        if self.view == 0 {
+        if self.grid.is_null() {
             self.draw_at(col, row, cell);
+            self.show(MARGIN + row * self.cell_h, self.cell_h);
         }
     }
 
     fn draw_at(&self, col: usize, row: usize, cell: Cell) {
+        let Some(s) = &self.screen else { return };
         // While a program owns the screen nothing would be seen, and `resume` draws it all again:
         // do not work out every pixel of each line that is logged meanwhile.
-        if self.screen.is_none() || PAUSED.load(core::sync::atomic::Ordering::Relaxed) {
+        if PAUSED.load(core::sync::atomic::Ordering::Relaxed) {
             return;
         }
         let cell = if cell == UNKNOWN { BLANK } else { cell };
         let x0 = MARGIN + col * self.cell_w;
         let y0 = MARGIN + row * self.cell_h;
         let raster = get_raster(cell.ch(), WEIGHT, HEIGHT).or_else(|| get_raster('?', WEIGHT, HEIGHT));
+        let mut glyph = raster.iter().flat_map(|r| r.rows());
         let fg = cell.color().rgb();
+        let (paper, ink) = (s.pixel(BACKGROUND), s.pixel(fg));
         for y in 0..self.cell_h {
-            for x in 0..self.cell_w {
-                let i = raster.as_ref().and_then(|r| r.pixel(x, y)).unwrap_or(0);
-                self.put_pixel(x0 + x, y0 + y, blend(BACKGROUND, fg, i));
-            }
+            let row: &[u8] = glyph.next().unwrap_or(&[]);
+            s.put_row(x0, y0 + y, self.cell_w, |x| match row.get(x) {
+                None | Some(&0) => paper,
+                Some(&u8::MAX) => ink,
+                Some(&i) => s.pixel(blend(BACKGROUND, fg, i)),
+            });
         }
-        self.show(y0, self.cell_h);
     }
 
+    /// Before there is a grid; afterwards [`Console::present`] moves the cursor.
     fn draw_cursor(&self, visible: bool) {
-        if self.screen.is_none() || self.view != 0 || self.cy >= self.rows || self.cx >= self.cols {
+        if !self.grid.is_null() || self.cy >= self.rows || self.cx >= self.cols {
             return;
         }
         if visible {
-            let x0 = MARGIN + self.cx * self.cell_w;
-            let y0 = MARGIN + self.cy * self.cell_h + self.cell_h - 3;
-            for y in 0..2 {
-                for x in 0..self.cell_w {
-                    self.put_pixel(x0 + x, y0 + y, Color::Bright.rgb());
+            self.paint_cursor(self.cx, self.cy);
+        } else {
+            self.draw(self.cx, self.cy, BLANK);
+        }
+    }
+
+    fn paint_cursor(&self, col: usize, row: usize) {
+        let Some(s) = &self.screen else { return };
+        let x0 = MARGIN + col * self.cell_w;
+        let y0 = MARGIN + row * self.cell_h + self.cell_h - 3;
+        for y in y0..y0 + 2 {
+            s.put_row(x0, y, self.cell_w, |_| s.pixel(Color::Bright.rgb()));
+        }
+        self.show(y0, 2);
+    }
+
+    /// Draw the cells of the live screen that the screen does not show yet, and the cursor.
+    fn present(&mut self) {
+        let cells = self.cols * self.rows;
+        if self.screen.is_none() || self.view != 0 || self.shown.len() != cells || self.grid.is_null()
+            || PAUSED.load(core::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let cursor = (self.cx < self.cols && self.cy < self.rows).then_some(self.cy * self.cols + self.cx);
+        let mut cursor_shown = cursor == self.cursor_at;
+        if !cursor_shown && let Some(old) = self.cursor_at.and_then(|at| self.shown.get_mut(at)) {
+            *old = STALE;
+        }
+        for row in 0..self.rows {
+            let at = row * self.cols;
+            // SAFETY: grid points to cols * rows cells (enable_grid) that only `self` reaches.
+            let new = unsafe { core::slice::from_raw_parts(self.grid.add(at), self.cols) };
+            if self.shown[at..at + self.cols] == *new {
+                continue;
+            }
+            for (col, &cell) in new.iter().enumerate() {
+                if self.shown[at + col] != cell {
+                    self.draw_at(col, row, cell);
+                    // After it is drawn: a panic in the middle draws it again.
+                    self.shown[at + col] = cell;
+                    cursor_shown &= cursor != Some(at + col);
                 }
             }
-            self.show(y0, 2);
-        } else {
-            self.draw_cell(self.cx, self.cy);
+            self.show(MARGIN + row * self.cell_h, self.cell_h);
         }
+        if !cursor_shown && cursor.is_some() {
+            self.paint_cursor(self.cx, self.cy);
+        }
+        self.cursor_at = cursor;
     }
 
     /// Draw the whole view: the grid, or history and grid when scrolled
     /// back (after a program owned the screen, or the view moved).
     fn redraw(&mut self) {
+        if PAUSED.load(core::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         self.fill_screen(BACKGROUND);
         for row in 0..self.rows {
             for col in 0..self.cols {
@@ -653,7 +721,16 @@ impl Console {
         if self.view != 0 || self.frozen {
             self.draw_view_banner();
         }
-        self.draw_cursor(true);
+        if let Some(s) = &self.screen {
+            self.show(0, s.height);
+        }
+        self.shown.fill(BLANK);
+        self.cursor_at = None;
+        if self.view == 0 && !self.grid.is_null() && self.shown.len() == self.cols * self.rows {
+            // SAFETY: as in `present`.
+            self.shown.copy_from_slice(unsafe { core::slice::from_raw_parts(self.grid, self.cols * self.rows) });
+            self.present();
+        }
     }
 
     /// Say on the top row, right-aligned, that this is not the live screen
@@ -676,7 +753,12 @@ impl Console {
         self.cx = 0;
         self.cy = 0;
         self.fill_screen(BACKGROUND);
+        if !PAUSED.load(core::sync::atomic::Ordering::Relaxed) {
+            self.shown.fill(BLANK);
+            self.cursor_at = None;
+        }
         self.draw_cursor(true);
+        self.present();
         self.serial_out("\x1b[2J\x1b[H");
     }
 
@@ -691,6 +773,10 @@ impl Console {
             self.fill_screen(BACKGROUND);
             return;
         }
+        if self.frozen {
+            // The view stops here, so what was just written must be on it.
+            self.present();
+        }
         self.push_history();
         if self.view != 0 || self.frozen {
             // Keep showing the same lines: one more line back (at most the
@@ -698,21 +784,17 @@ impl Console {
             // picture is stale until the view moves).
             self.view = (self.view + 1).min(self.history_len);
         }
-        for row in 0..self.rows {
-            for col in 0..self.cols {
-                let new = if row + 1 < self.rows { self.cell(col, row + 1) } else { BLANK };
-                if self.cell(col, row) != new {
-                    self.set_cell(col, row, new);
-                    self.draw_cell(col, row);
-                }
-            }
-        }
+        // SAFETY: as in `cell`.
+        let cells = unsafe { core::slice::from_raw_parts_mut(self.grid, self.cols * self.rows) };
+        cells.copy_within(self.cols.., 0);
+        cells[self.cols * (self.rows - 1)..].fill(BLANK);
     }
 
     /// Before the console's program writes `text`: if a log line has taken
     /// the screen since its last write, its unfinished line comes back
     /// first, on a line of its own.
     pub fn shell_begin(&mut self) {
+        self.writing = true;
         if self.line.again {
             if self.cx != 0 {
                 self.put_char('\n');
@@ -752,12 +834,15 @@ impl Console {
             self.line.whole = false;
             self.line.alone = false;
         }
+        self.writing = false;
+        self.present();
     }
 
     /// Before a log writer's text: its own row. Blank the shell's line when
     /// it stands alone on this row (it is written again after the log),
     /// else break the line.
     pub fn log_begin(&mut self) {
+        self.writing = true;
         // The cursor can stand before text on its row.
         if self.line.last && (self.cx != 0 || (0..self.cols).any(|col| self.cell(col, self.cy) != BLANK)) {
             if self.line.alone && self.line.whole && self.visible_width() == self.cx {
@@ -782,6 +867,8 @@ impl Console {
             self.write_line_again();
             self.line.last = true;
         }
+        self.writing = false;
+        self.present();
     }
 
     fn write_line_again(&mut self) {
@@ -963,6 +1050,10 @@ impl fmt::Write for Console {
         for c in s.chars() {
             self.put_char(c);
         }
+        // A panic can have come in the middle of another writer's text.
+        if !self.writing || crate::panic::in_progress() {
+            self.present();
+        }
         Ok(())
     }
 }
@@ -1009,6 +1100,60 @@ macro_rules! cprint {
     }};
 }
 
+/// Self-test: what is drawn cell by cell is the picture that drawing everything gives, on a screen in memory.
+#[cfg(feature = "selftest")]
+fn picture_is_whole(bytes_pp: usize) -> bool {
+    use fmt::Write;
+    let (cell_w, cell_h) = (get_raster_width(WEIGHT, HEIGHT), HEIGHT.val() + LINE_GAP);
+    let (cols, rows) = (9, 4);
+    let (width, height) = (cols * cell_w + 2 * MARGIN + 3, rows * cell_h + 2 * MARGIN + 5);
+    let pitch = (width * bytes_pp).next_multiple_of(4) + 8;
+    let mut pixels = alloc::vec![0u32; pitch / 4 * height];
+    let mut grid = alloc::vec![BLANK; cols * rows];
+    let screen = Screen {
+        addr: pixels.as_mut_ptr().cast(), width, height, pitch, bytes_pp, shifts: (16, 8, 0), sizes: (8, 8, 8), size_cm: (0, 0),
+    };
+    let mut c = Console {
+        screen: Some(screen), boot_band: false, cols, rows, cx: 0, cy: 0, color: Color::Normal,
+        grid: grid.as_mut_ptr(), shown: alloc::vec![BLANK; cols * rows], cursor_at: None, writing: false, cell_w, cell_h,
+        history: alloc::vec::Vec::new(), history_cap: 0, history_max: 5, history_start: 0, history_len: 0,
+        view: 0, frozen: false, serial: false, line: ShellLine::new(),
+    };
+    // SAFETY (both reads): `pixels` lives until the end, and `c` writes to it only in between.
+    let addr = pixels.as_ptr();
+    let picture = || (0..pitch / 4 * height).map(|i| unsafe { addr.add(i).read_volatile() }).collect::<alloc::vec::Vec<u32>>();
+    c.clear();
+    let mut same = true;
+    let mut distinct = picture();
+    for text in [
+        "\x1b[92m> \x1b[0mab", "c\x08d", "\n1\n22\n\x1b[91m333\n", "4444\n4444\n4444\n", "a line over two rows",
+        "\x1b[A\x1b[2Dx", "\x1b[1;1H\x1b[K", "\x1b[2J", "\n\n\n\n\n\u{e5}\u{263a}",
+    ] {
+        c.shell_begin();
+        crate::terminal::emit(&mut c, text, true);
+        c.shell_end(text);
+        let drawn = picture();
+        c.redraw();
+        if drawn == distinct || drawn != picture() {
+            crate::test::line(format_args!("console_scrollback picture after {:?}", text));
+            same = false;
+        }
+        distinct = drawn;
+    }
+    // A frozen view keeps what was written until then, and shows the rest when it lets go.
+    c.frozen = true;
+    let _ = write!(c, "seen\nunseen");
+    let frozen = picture();
+    same &= frozen != distinct && c.view == 1;
+    c.follow();
+    let live = picture();
+    c.redraw();
+    same &= live != frozen && live == picture();
+    // The scroll was one of many in the same text, and the last lines are there.
+    let at = c.cell(0, c.cy).ch();
+    same && at == 'u'
+}
+
 /// Self-test: the scrollback keeps at most its capacity, Page Up/Down move
 /// the view within it, output does not move a scrolled-back or frozen view,
 /// and following returns to the live screen (on an off-screen console). Then
@@ -1030,7 +1175,7 @@ pub fn test_scrollback() -> bool {
     let mut grid = alloc::vec![BLANK; cols * rows];
     let mut c = Console {
         screen: None, boot_band: false, cols, rows, cx: 0, cy: 0, color: Color::Normal,
-        grid: grid.as_mut_ptr(), cell_w: 1, cell_h: 1,
+        grid: grid.as_mut_ptr(), shown: alloc::vec::Vec::new(), cursor_at: None, writing: false, cell_w: 1, cell_h: 1,
         history: alloc::vec::Vec::new(), history_cap: 0, history_max: 5, history_start: 0, history_len: 0,
         view: 0, frozen: false, serial: false, line: ShellLine::new(),
     };
@@ -1069,7 +1214,7 @@ pub fn test_scrollback() -> bool {
     let mut grid = alloc::vec![BLANK; cols * rows];
     let mut c = Console {
         screen: None, boot_band: false, cols, rows, cx: 0, cy: 0, color: Color::Normal,
-        grid: grid.as_mut_ptr(), cell_w: 1, cell_h: 1,
+        grid: grid.as_mut_ptr(), shown: alloc::vec::Vec::new(), cursor_at: None, writing: false, cell_w: 1, cell_h: 1,
         history: alloc::vec::Vec::new(), history_cap: 0, history_max: 5, history_start: 0, history_len: 0,
         view: 0, frozen: false, serial: false, line: ShellLine::new(),
     };
@@ -1117,6 +1262,8 @@ pub fn test_scrollback() -> bool {
     check("cursor_first", rows4(&c) == ["usb", "disk", "> abc", ""] && (c.cx, c.cy) == (0, 2));
     drop(c);
     drop(grid);
+
+    check("picture", [3, 4].into_iter().all(picture_is_whole));
 
     #[cfg(target_arch = "x86_64")]
     {

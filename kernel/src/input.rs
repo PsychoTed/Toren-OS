@@ -255,7 +255,8 @@ impl InputQueue {
         }
     }
 
-    /// A byte of a PS/2 mouse packet of three: buttons and signs, dx, dy.
+    /// Self-tests: a byte of a PS/2 mouse packet of three: buttons and signs, dx, dy.
+    #[cfg(feature = "selftest")]
     pub fn feed_mouse(&self, byte: u8) {
         self.feed_packet(byte, false);
     }
@@ -300,7 +301,7 @@ impl InputQueue {
             }
             // PS/2 counts towards the user as positive.
             if wheel && bz != 0 {
-                let value = -i32::from(bz as i8);
+                let value = i32::from(bz as i8).wrapping_neg();
                 raise = q.push(Event { kind: KIND_MOVE, code: AXIS_WHEEL, value, time_ms: now }).or(raise);
             }
             let changed = (b0 ^ q.buttons) & 0x07;
