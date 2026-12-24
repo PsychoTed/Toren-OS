@@ -105,7 +105,7 @@ endif
 # An installed disk takes language and keyboard layout from toren/boot.conf (ADR-0028), which
 # the installer writes: the default entries leave them off the boot line, which would win. The file
 # lies in the disk's first partition, the selector, and not in the system slot (ADR-0058).
-# With Secure Boot, Limine refuses a file that is written on the machine: left out, for now (docs/BOOT.md).
+# With Secure Boot, Limine refuses a file that is written on the machine: boot/selector hands it over (docs/BOOT.md).
 boot_conf_config = sed -e 's/^\(    cmdline:.*\)lang=en keymap=us */\1/' -e '/^    cmdline: *$$/d' \
 	$(if $(SECURE_BOOT_KEY),,-e '/^    path: boot():\/boot\/kernel$$/a\    module_path: boot(1):/toren/boot.conf')
 # Expand the `# apps` line of every boot entry into one module per app manifest.

@@ -4,4 +4,4 @@
   a Limine: it starts one of the two system slots, and the firmware checks that slot's signature. If one slot is refused, it says so and
   starts the other version.
 - Disks from an ISO without a key are as before.
-- Not yet: with a key, the language is English and the keyboard layout US until the disk is unlocked. Not tried on a real computer.
+- Not tried on a real computer.

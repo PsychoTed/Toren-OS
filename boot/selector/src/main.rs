@@ -5,7 +5,10 @@
 //!
 //! The choice is written on the machine, so nothing vouches for it. It can only name one of the two
 //! slots: the firmware loads the file, checks its signature, and refuses it if it is not trusted.
-//! This program never runs, copies or hands on anything else that it reads.
+//!
+//! `toren/boot.conf` (language, keyboard layout, clock) is written there too, and Limine loads no
+//! file without a hash. So this program hands its bytes to the kernel in a configuration table, as
+//! they are: only the kernel looks at them, and takes only the values that it knows.
 #![no_main]
 #![no_std]
 #![deny(unsafe_code)]
@@ -16,8 +19,11 @@ mod boot_slots;
 
 use boot_slots::{Menu, SECTOR, Slot};
 use core::mem::MaybeUninit;
+use core::ptr::NonNull;
 use core::time::Duration;
-use uefi::boot::{self, LoadImageSource, OpenProtocolAttributes, OpenProtocolParams, SearchType};
+use uefi::boot::{
+    self, LoadImageSource, MemoryType, OpenProtocolAttributes, OpenProtocolParams, SearchType,
+};
 use uefi::prelude::*;
 use uefi::proto::BootPolicy;
 use uefi::proto::console::text::Key;
@@ -27,10 +33,13 @@ use uefi::proto::device_path::{
     DevicePath, DevicePathNode, DevicePathNodeEnum, LoadedImageDevicePath,
 };
 use uefi::proto::media::file::{File, FileAttribute, FileMode, RegularFile};
-use uefi::{CStr16, Handle, Identify, cstr16, println};
+use uefi::{CStr16, Guid, Handle, Identify, cstr16, guid, println};
 
 /// The file with the choice. It is also a menu that Limine understands, for a disk without this program.
 const MENU: &CStr16 = cstr16!("\\boot\\limine\\limine.conf");
+const SETTINGS: &CStr16 = cstr16!("\\toren\\boot.conf");
+/// The same as in kernel/src/boot_table.rs. What it leads to is `SECTOR` bytes.
+const SETTINGS_TABLE: Guid = guid!("64520cbc-0a5c-4945-b2f4-5e965e715489");
 const LOADER: &CStr16 = cstr16!("\\EFI\\BOOT\\BOOTX64.EFI");
 /// Seconds to choose in, when there is a choice, and when the first choice did not start.
 const WAIT: u32 = 3;
@@ -41,7 +50,11 @@ type Choice = (&'static str, Slot);
 
 #[entry]
 fn main() -> Status {
-    let menu = read_menu();
+    let menu = read(MENU).and_then(|(sector, length)| Menu::parse(&sector[..length]));
+    // Without them Toren starts in English with a US keyboard.
+    if let Some((settings, _)) = read(SETTINGS) {
+        let _ = hand_over(&settings);
+    }
     let mut choices = match menu {
         Some(menu) => menu.choices(),
         None => [
@@ -128,18 +141,31 @@ fn key() -> Option<char> {
     }
 }
 
-fn read_menu() -> Option<Menu> {
+/// The first sector of a file on the partition that this program was started from, and how much of
+/// it the file fills.
+fn read(path: &CStr16) -> Option<([u8; SECTOR], usize)> {
     let mut volume = boot::get_image_file_system(boot::image_handle())
         .ok()?
         .open_volume()
         .ok()?;
     let mut file: RegularFile = volume
-        .open(MENU, FileMode::Read, FileAttribute::empty())
+        .open(path, FileMode::Read, FileAttribute::empty())
         .ok()?
         .into_regular_file()?;
-    let mut sector = [0; SECTOR];
-    let read = file.read(&mut sector).ok()?;
-    Menu::parse(&sector[..read])
+    let mut sector = [b'\n'; SECTOR];
+    let length = file.read(&mut sector).ok()?;
+    Some((sector, length))
+}
+
+#[allow(unsafe_code)]
+fn hand_over(settings: &[u8; SECTOR]) -> uefi::Result {
+    let place = boot::allocate_pool(MemoryType::RUNTIME_SERVICES_DATA, SECTOR)?;
+    // SAFETY: `place` is `SECTOR` new bytes of the kind that a table must be in, and is never
+    // changed or freed after this.
+    unsafe {
+        place.copy_from_nonoverlapping(NonNull::from(settings).cast(), SECTOR);
+        boot::install_configuration_table(&SETTINGS_TABLE, place.as_ptr().cast())
+    }
 }
 
 /// Start the slot's Limine. Comes back only if that did not work.

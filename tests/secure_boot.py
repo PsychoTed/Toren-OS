@@ -10,7 +10,9 @@ The keys are made here, for this run only, and thrown away with the work folder.
   * an unsigned ISO and one signed with another key are refused by the firmware,
   * with one byte changed in the kernel, in a program or in limine.conf, Limine refuses,
   * a disk as the installer leaves it starts the slot that its menu, or the person, chooses
-    (`boot/selector`), and a slot with an unsigned Limine or a changed kernel does not start.
+    (`boot/selector`), and a slot with an unsigned Limine or a changed kernel does not start,
+  * the kernel gets `toren/boot.conf` from such a disk, takes only the values it knows from it, and
+    starts with the defaults without it.
 
 Environment: OVMF_SECURE (firmware with Secure Boot), OVMF_VARS (its empty variables), TEST_TIMEOUT.
 """
@@ -35,6 +37,18 @@ STARTED = "toren:/>"  # The shell's prompt: kernel and programs are there.
 # Every character has its own place on the screen in what Limine and the firmware write.
 CONTROL = re.compile(r"\x1b\[[0-9;?=]*[A-Za-z]")
 REFUSED = "Access Denied"
+
+
+SETTINGS = "Boot settings (toren/boot.conf): "
+# What nobody signed must not become more than a setting: the kernel knows `test=`, `nosmp` and `lang=`.
+EVIL_SETTINGS = b"""lang = "xx"
+keymap = "dvorak"
+time = "on"
+test = "tfsdisk"
+nosmp
+test=tfs_disk nosmp lang=sv keymap=se
+cmdline = "nosmp"
+"""
 
 
 def run(*command):
@@ -130,8 +144,9 @@ class Disks:
             kernel.stdout[:half] + bytes([kernel.stdout[half] ^ 1]) + kernel.stdout[half + 1:])
         run("mcopy", "-o", "-i", self.changed, changed_kernel, "::/boot/kernel")
 
-    def make(self, name, menu, slot_a, slot_b=None):
-        """`menu`: its first line, as `user/boot-slots.rs` writes it."""
+    def make(self, name, menu, slot_a, slot_b=None, settings=None):
+        """`menu`: its first line, as `user/boot-slots.rs` writes it. `settings`: the bytes of
+        `toren/boot.conf` instead of the image's own (English, US), or False for no such file."""
         disk = WORK / f"{name}.disk"
         gpt_disk.slots(disk, self.selector, slot_a)
         with open(disk, "r+b") as file:
@@ -140,6 +155,11 @@ class Disks:
                                     slot_b.stat().st_size)
             file.seek(gpt_disk.menu_at(disk))
             file.write(menu.encode().ljust(512, b"\n"))
+        if settings is not None:
+            run("mdel", "-i", f"{disk}@@1M", "::/toren/boot.conf")
+        if settings:
+            (WORK / "boot.conf").write_bytes(settings)
+            run("mcopy", "-i", f"{disk}@@1M", WORK / "boot.conf", "::/toren/boot.conf")
         return disk
 
 
@@ -172,10 +192,20 @@ def main(root, unsigned):
     ]
     disks = Disks(key, cert)
     good, bad = disks.system, disks.unsigned
-    refused = "refused by Secure Boot"
+    refused, one = "refused by Secure Boot", "# TOREN-SLOTS-1 a none"
     ask, nothing = "Press a number", "No Toren OS on this disk can start"
     cases = [(name, image, wanted, {"bios": name == "signed-bios"}) for name, image, wanted in cases] + [
-        ("disk", disks.make("disk", "# TOREN-SLOTS-1 a none", good), STARTED, {"never": [ask, refused]}),
+        ("disk", disks.make("disk", one, good), STARTED,
+         {"also": [SETTINGS + "lang=en keymap=us time=-"], "never": [ask, refused]}),
+        # Shorter than the installer writes it, as after an edit by hand.
+        ("disk-settings", disks.make("disk-settings", one, good, settings=b'lang = "sv"\nkeymap = "se"\ntime = "off"'),
+         STARTED, {"also": [SETTINGS + "lang=sv keymap=se time=off"]}),
+        ("disk-settings-evil", disks.make("disk-settings-evil", one, good, settings=EVIL_SETTINGS), STARTED,
+         {"also": [SETTINGS + "lang=- keymap=- time=-"], "never": ["nosmp=true"]}),
+        ("disk-settings-broken", disks.make("disk-settings-broken", one, good, settings=bytes(range(256)) * 9), STARTED,
+         {"also": [SETTINGS + "lang=- keymap=- time=-"]}),
+        ("disk-settings-missing", disks.make("disk-settings-missing", one, good, settings=False), STARTED,
+         {"never": [SETTINGS]}),
         # Slot A is refused, so what starts is slot B: by itself, and chosen by a person.
         ("disk-refused", disks.make("disk-refused", "# TOREN-SLOTS-1 a previous", bad, good), STARTED,
          {"also": ["Toren OS: " + refused, "2 starts in 10 seconds"]}),
@@ -186,7 +216,7 @@ def main(root, unsigned):
         ("disk-nothing-signed", disks.make("disk-nothing-signed", "# TOREN-SLOTS-1 b none", good, bad), nothing,
          {"also": [refused]}),
         ("disk-empty-slot", disks.make("disk-empty-slot", "# TOREN-SLOTS-1 b none", good), nothing, {}),
-        ("disk-changed-kernel", disks.make("disk-changed-kernel", "# TOREN-SLOTS-1 a none", disks.changed),
+        ("disk-changed-kernel", disks.make("disk-changed-kernel", one, disks.changed),
          "does not match", {}),
     ]
     failed = 0
