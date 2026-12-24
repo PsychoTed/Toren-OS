@@ -1,16 +1,12 @@
 #!/usr/bin/env python3
 """A web server for one question, on standard input and output: QEMU starts it for every connection to the addresses in
 tests/run.sh (`guestfwd`). With the name of a certificate in user/toren-tls/tests/certificates it speaks TLS (OpenSSL's).
-`/long` is a long page, `/records` one of some TLS records, `/cut` ends without the end that TLS has, any other path gets a short page with what the client sent."""
+`/long` is a long page, `/cut` ends without the end that TLS has, any other path gets a short page with what the client sent."""
 import os
 import ssl
 import sys
 import tempfile
 from pathlib import Path
-
-# The pages of numbered lines, and how many. `/long` is more than the receive buffer in net-service holds (128 KiB), so
-# that the window closes and opens. `/records` is three TLS records: Toren's console takes most of the test's time.
-PAGES = {"/long": 150, "/records": 40}
 
 CERTIFICATES = Path(__file__).resolve().parent.parent / "user/toren-tls/tests/certificates"
 
@@ -85,8 +81,9 @@ def main():
             return 1
         head += data
     lines = head.decode("latin-1").split("\r\n")
-    if count := PAGES.get(lines[0].removeprefix("GET ").removesuffix(" HTTP/1.0")):
-        body = "".join(f"{number:05} {'x' * 1000}\n" for number in range(count)) + "the end\n"
+    if lines[0] == "GET /long HTTP/1.0":
+        # More than the receive buffer in net-service holds, so that the window closes and opens.
+        body = "".join(f"{number:05} {'x' * 1000}\n" for number in range(200)) + "the end\n"
     elif lines[0] == "GET /cut HTTP/1.0":
         body = "not the end\n"
     else:
