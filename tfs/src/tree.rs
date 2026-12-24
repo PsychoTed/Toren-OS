@@ -30,6 +30,7 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cmp::Ordering;
 use core::fmt;
 
 use crate::cache::NodeCache;
@@ -395,6 +396,34 @@ impl Val {
         }
     }
 
+    /// The value of kind `kind` in a leaf of type `ty`, from its bytes.
+    fn decode(kind: u8, d: &[u8], ty: ObjectType) -> Option<Self> {
+        Some(match kind {
+            VAL_INLINE => Self::Inline(d.to_vec()),
+            VAL_DATA => {
+                let raw: [u8; BLKPTR_SIZE] = d.try_into().ok()?;
+                let p = BlockPtr::decode(&raw).ok()??;
+                if p.obj_type != ObjectType::Data {
+                    return None;
+                }
+                Self::Data(Data::Clean(p))
+            }
+            VAL_TREE if ty == ObjectType::TreeNode => {
+                let raw: [u8; BLKPTR_SIZE] = d.try_into().ok()?;
+                match BlockPtr::decode(&raw).ok()? {
+                    None => Self::Tree(None),
+                    Some(p) => {
+                        if p.obj_type != ObjectType::SubtreeNode || p.lsize as usize != BLOCK_SIZE {
+                            return None;
+                        }
+                        Self::Tree(Some(Child::Clean(p)))
+                    }
+                }
+            }
+            _ => return None,
+        })
+    }
+
     /// Pekaren till datablock som inte längre används när värdet ersätts eller tas bort.
     fn freed(&self) -> Option<BlockPtr> {
         match self {
@@ -545,33 +574,7 @@ impl Node {
                 if len > MAX_VALUE || off + LEAF_ENTRY_HDR + len > BLOCK_SIZE {
                     return None;
                 }
-                let d = &b[h + 3..h + 3 + len];
-                let val = match b[h] {
-                    VAL_INLINE => Val::Inline(d.to_vec()),
-                    VAL_DATA => {
-                        let raw: [u8; BLKPTR_SIZE] = d.try_into().ok()?;
-                        let p = BlockPtr::decode(&raw).ok()??;
-                        if p.obj_type != ObjectType::Data {
-                            return None;
-                        }
-                        Val::Data(Data::Clean(p))
-                    }
-                    VAL_TREE if ty == ObjectType::TreeNode => {
-                        let raw: [u8; BLKPTR_SIZE] = d.try_into().ok()?;
-                        match BlockPtr::decode(&raw).ok()? {
-                            None => Val::Tree(None),
-                            Some(p) => {
-                                if p.obj_type != ObjectType::SubtreeNode
-                                    || p.lsize as usize != BLOCK_SIZE
-                                {
-                                    return None;
-                                }
-                                Val::Tree(Some(Child::Clean(p)))
-                            }
-                        }
-                    }
-                    _ => return None,
-                };
+                let val = Val::decode(b[h], &b[h + 3..h + 3 + len], ty)?;
                 v.push((k, val));
                 off += LEAF_ENTRY_HDR + len;
             }
@@ -583,6 +586,50 @@ impl Node {
         }
         Some(Self { level, entries })
     }
+}
+
+/// What [`find`] found in a node.
+#[derive(Debug)]
+enum Found {
+    /// The value, in a leaf.
+    Val(Val),
+    /// The child that has the key, if any does.
+    Child(BlockPtr),
+    /// No such key in the whole tree below.
+    Nothing,
+}
+
+/// Looks for `k` in the bytes of a node that was read through a pointer of type `ty`, and decodes only
+/// the entry that it finds. The same answer as [`Node::decode`] and a search in its entries, but only for bytes
+/// that [`load`] has accepted: this does not check the rest of them. `None`: `load` has to say what is wrong.
+fn find(b: &[u8; BLOCK_SIZE], ty: ObjectType, k: Key) -> Option<Found> {
+    let n = usize::from(u16::from_le_bytes([b[10], b[11]]));
+    let entry = |at: usize, len: usize| b.get(at..at.checked_add(len)?);
+    if b[9] == 0 {
+        let mut off = HDR;
+        for _ in 0..n {
+            let h = entry(off, LEAF_ENTRY_HDR)?;
+            let len = usize::from(u16::from_le_bytes([h[KEY_SIZE + 1], h[KEY_SIZE + 2]]));
+            match Key::decode(h).cmp(&k) {
+                Ordering::Less => off += LEAF_ENTRY_HDR + len,
+                Ordering::Equal => {
+                    let d = entry(off + LEAF_ENTRY_HDR, len)?;
+                    return Val::decode(h[KEY_SIZE], d, ty).map(Found::Val);
+                }
+                Ordering::Greater => break,
+            }
+        }
+        return Some(Found::Nothing);
+    }
+    let nodes = entry(HDR, n.checked_mul(INTERIOR_ENTRY)?)?;
+    let (nodes, _) = nodes.as_chunks::<INTERIOR_ENTRY>();
+    // The last child whose first key is not after `k`.
+    let after = nodes.partition_point(|e| Key::decode(e) <= k);
+    let Some(e) = after.checked_sub(1).and_then(|i| nodes.get(i)) else {
+        return Some(Found::Nothing);
+    };
+    let raw = e[KEY_SIZE..].try_into().ok()?;
+    BlockPtr::decode(raw).ok()?.map(Found::Child)
 }
 
 /// Bara för fuzzning (`cargo fuzz` bygger med `--cfg fuzzing`): avkodar ett block som en nod på
@@ -598,6 +645,55 @@ pub fn fuzz_node_roundtrip(b: &[u8; BLOCK_SIZE], level: u8, subtree: bool) {
     };
     if let Some(n) = Node::decode(b, level, ty) {
         assert_eq!(&n.encode(), b, "noden inte kanonisk");
+        same_as_decoded(b, ty, &n);
+    } else {
+        // Never asked for such a block, but it must not panic either.
+        let _ = find(b, ty, Key::new(1, 1, 1));
+    }
+}
+
+/// Checks that [`find`] answers as a search in the decoded node: for each key in it, and those just before and after.
+#[cfg(any(test, fuzzing))]
+fn same_as_decoded(b: &[u8; BLOCK_SIZE], ty: ObjectType, node: &Node) {
+    let keys: Vec<Key> = match &node.entries {
+        Entries::Leaf(e) => e.iter().map(|x| x.0).collect(),
+        Entries::Interior(e) => e.iter().map(|x| x.0).collect(),
+    };
+    let near = |k: Key| {
+        let (before, after) = (k.off.wrapping_sub(1), k.off.wrapping_add(1));
+        [
+            k,
+            Key { off: before, ..k },
+            Key { off: after, ..k },
+            Key {
+                obj: k.obj.wrapping_add(1),
+                ..k
+            },
+            Key {
+                obj: k.obj.wrapping_sub(1),
+                ..k
+            },
+        ]
+    };
+    for k in keys.into_iter().flat_map(near).chain([Key::MIN, Key::MAX]) {
+        let expected = match &node.entries {
+            Entries::Leaf(e) => match e.binary_search_by_key(&k, |x| x.0) {
+                Ok(i) => alloc::format!("{:?}", Some(("value", &e[i].1))),
+                Err(_) => "nothing".into(),
+            },
+            Entries::Interior(e) if k < e[0].0 => "nothing".into(),
+            Entries::Interior(e) => match &e[child_index(e, k)].1 {
+                Child::Clean(p) => alloc::format!("{:?}", Some(("child", p))),
+                Child::Dirty(_) => unreachable!("a decoded node has only written children"),
+            },
+        };
+        let found = match find(b, ty, k) {
+            Some(Found::Val(v)) => alloc::format!("{:?}", Some(("value", &v))),
+            Some(Found::Child(p)) => alloc::format!("{:?}", Some(("child", &p))),
+            Some(Found::Nothing) => "nothing".into(),
+            None => "cannot".into(),
+        };
+        assert_eq!(found, expected, "{k:?}");
     }
 }
 
@@ -665,21 +761,29 @@ fn read_verified<D: BlockDevice>(
     dev: &mut D,
     p: &BlockPtr,
     stats: &mut Reads,
-) -> Result<[u8; BLOCK_SIZE], TreeError> {
-    check_node_ptr(p, &stats.data, stats.crypt.is_some())?;
-    // A scrub is about what the disk has.
-    if !stats.check_all
-        && let Some(b) = stats.nodes.get(p)
-    {
-        return Ok(*b);
+) -> Result<([u8; BLOCK_SIZE], bool), TreeError> {
+    if let Some(b) = checked(p, stats)? {
+        return Ok((*b, true));
     }
     let v = read_copies(dev, p, stats)?;
     let mut b = [0u8; BLOCK_SIZE];
     b.copy_from_slice(&v);
-    if !stats.check_all {
-        stats.nodes.put(p, &b);
-    }
-    Ok(b)
+    Ok((b, false))
+}
+
+/// The bytes of the node at `p`, if they are in memory. [`load`] has accepted these very bytes, through the same
+/// pointer.
+fn checked<'a>(
+    p: &BlockPtr,
+    stats: &'a mut Reads,
+) -> Result<Option<&'a [u8; BLOCK_SIZE]>, TreeError> {
+    check_node_ptr(p, &stats.data, stats.crypt.is_some())?;
+    // A scrub is about what the disk has.
+    Ok(if stats.check_all {
+        None
+    } else {
+        stats.nodes.get(p)
+    })
 }
 
 /// Läser ett datavärde via en pekare och verifierar checksumman. Returnerar `lsize` byte.
@@ -796,7 +900,7 @@ fn load<D: BlockDevice>(dev: &mut D, p: &BlockPtr, stats: &mut Reads) -> Result<
     let corrupt = TreeError::Corrupt {
         block: p.addr0.block,
     };
-    let b = read_verified(dev, p, stats)?;
+    let (b, known) = read_verified(dev, p, stats)?;
     let node = Node::decode(&b, p.level, p.obj_type).ok_or(corrupt)?;
     let sealed = p.enc != EncryptionAlg::None;
     let same = |c: &BlockPtr| (c.enc != EncryptionAlg::None) == sealed;
@@ -828,6 +932,10 @@ fn load<D: BlockDevice>(dev: &mut D, p: &BlockPtr, stats: &mut Reads) -> Result<
                 }
             }
         }
+    }
+    // Only now, and only these bytes: `checked` relies on it.
+    if !known && !stats.check_all {
+        stats.nodes.put(p, &b);
     }
     Ok(node)
 }
@@ -1339,6 +1447,12 @@ fn get_in<D: BlockDevice, T>(
     let node: &Node = match c {
         Child::Dirty(n) => n,
         Child::Clean(p) => {
+            match checked(p, stats)?.and_then(|b| find(b, p.obj_type, k)) {
+                Some(Found::Val(v)) => return f(dev, stats, &v).map(Some),
+                Some(Found::Child(p)) => return get_in(dev, &Child::Clean(p), k, stats, f),
+                Some(Found::Nothing) => return Ok(None),
+                None => {}
+            }
             loaded = load(dev, p, stats)?;
             &loaded
         }
@@ -3057,3 +3171,7 @@ fn record(reach: &mut BTreeMap<u64, (u64, u64)>, p: &BlockPtr, txg: u64) {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tree_find_tests.rs"]
+mod find_tests;
