@@ -38,6 +38,20 @@ listen: Err(PermissionDenied)
 toren:/>"""
 SERVE_PORT = 8080
 
+# Before it the kernel may say what the guest did (kernel/src/virtual_guest/vm.rs).
+GUEST_DIED = re.compile(rb"(?:virtual machine: ended by .*\n)?vm-host: FAIL .*")
+# A line of a program's log, which can come in the middle of a line of the page.
+LOG_LINE = re.compile(rb"(?:hw +[0-9.]+ )?[a-z][a-z-]*: .*\n")
+
+
+def check_page(output, count):
+    """`/long` or `/records` of tests/http_answer.py: `count` numbered lines of 1000 x."""
+    lines = re.findall(rb"^(\d{5}) (x+)$", LOG_LINE.sub(b"", output), re.MULTILINE)
+    whole = [int(number) for number, x in lines if len(x) == 1000]
+    if whole != list(range(count)):
+        missing = sorted(set(range(count)) - set(whole))
+        raise ValueError(f"the page came with {len(whole)} whole lines of {count}, or not in order; not whole: {missing[:10]}")
+
 
 def main():
     monitor, log = sys.argv[1], Path(sys.argv[2])
@@ -52,12 +66,20 @@ def main():
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
             new = text()
+            if guest and (died := GUEST_DIED.search(new)):
+                raise ConnectionError(f"Linux in the driver VM ended, and the network with it: {died[0].decode()}")
             if re.search(what, new[start:]):
                 return len(new)
             time.sleep(0.05)
         raise TimeoutError(f"no {what} after {seconds} s; the output so far:\n{text()[start:].decode(errors='replace')}")
 
+    began = time.monotonic()
+
+    def step(done):
+        print(f"{time.monotonic() - began:5.1f} s  {done}", flush=True)
+
     wait_for(PROMPT, 0, 120)
+    step("the shell is there")
     with socket.socket(socket.AF_UNIX) as connection:
         connection.settimeout(3)
         connection.connect(monitor)
@@ -85,9 +107,7 @@ def main():
             wait_for(page.encode(), start, 30)
             start = command(f"fetch {SERVER}/long")
             end = wait_for(rb"\nthe end\ntoren:/>", start, 120)
-            lines = re.findall(rb"^(\d{5}) (x+)$", text()[start:end], re.MULTILINE)
-            if [int(number) for number, _ in lines] != list(range(200)) or any(len(x) != 1000 for _, x in lines):
-                raise ValueError(f"the long page came with {len(lines)} whole lines of 200")
+            check_page(text()[start:end], 150)
 
         def encrypted():
             """`fetch` in the case `usb-net` trusts the test's authority, the one in an image does not (tests/run.sh)."""
@@ -97,10 +117,9 @@ def main():
                 return
             page = f"\nHTTP/1.0 200 OK\nyou sent\nGET /a HTTP/1.0\nHost: {SERVER}\n\\[2Jnot cleared: åäö\ntoren:/>"
             wait_for(page.encode(), start, 60)
-            start = command(f"fetch https://{SERVER}/long")
+            start = command(f"fetch https://{SERVER}/records")
             end = wait_for(rb"\nthe end\ntoren:/>", start, 120)
-            if len(re.findall(rb"^\d{5} x{1000}$", text()[start:end], re.MULTILINE)) != 200:
-                raise ValueError("the long page did not come whole over https")
+            check_page(text()[start:end], 40)
             start = command(f"fetch https://{SERVER}/cut")
             wait_for(rb"\nnot the end\n.*the connection ended early.*\ntoren:/>", start, 60)
             start = command(f"fetch https://{SERVER}:444/a")
@@ -144,29 +163,29 @@ def main():
         try:
             online(0)
             ping()
-            print("online, four answers")
+            step("online, four answers")
             fetch()
-            print("a short page and a long one over TCP")
+            step("a short page and a long one over TCP")
             encrypted()
-            print("the certificate refused" if guest else "the same over https, and another authority refused")
+            step("the certificate refused" if guest else "the same over https, and another authority refused")
             if not guest:
                 linux()
-                print("the same for a Linux program")
+                step("the same for a Linux program")
                 serve()
-                print("three connections to a Linux program that listens")
+                step("three connections to a Linux program that listens")
             start = len(text())
             send("device_del adapter")
             start = wait_for(b"net-service: no network device", start, 30)
             send("device_add usb-net,id=adapter,netdev=net0,bus=xhci.0")
             online(start)
             ping()
-            print("online again after unplugging, four answers")
+            step("online again after unplugging, four answers")
             # `log save` ends the USB driver and starts it again (tests/log_save.py).
             start = command("log save")
             wait_for(rb"\nNot saved: no USB stick has a partition named TOREN-LOGS\n", start, 60)
             online(start)
             ping()
-            print("online again after `log save`")
+            step("online again after `log save`")
         finally:
             send("quit")
     return 0
