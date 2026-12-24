@@ -5,6 +5,7 @@
 //! The group of programs ([`shared`](crate::shared)) has the folders, since only it knows which programs there are.
 //! What a file says is written by the library of the program that reads it, when it reads.
 
+use crate::memory::Mapping;
 use crate::ram::{MOST_WATCHERS, MOST_WATCHES, ProgramTable};
 use crate::threads::Thread;
 use crate::{
@@ -502,7 +503,21 @@ impl Process {
     /// Without the names of files, which the library does not keep.
     fn maps(&self) -> String {
         let mut text = String::new();
+        let mut mappings: Vec<Mapping> = Vec::new();
         for mapping in self.memory.mappings() {
+            // Whether pages are loaded yet does not show.
+            if mapping.file.is_none()
+                && let Some(last) = mappings.last_mut()
+                && last.file.is_none()
+                && last.range.end == mapping.range.start
+                && last.prot == mapping.prot
+            {
+                last.range.end = mapping.range.end;
+            } else {
+                mappings.push(mapping);
+            }
+        }
+        for mapping in mappings {
             let (start, end) = (mapping.range.start, mapping.range.end);
             let flag = |set: bool, flag: char| if set { flag } else { '-' };
             let prot = mapping.prot;

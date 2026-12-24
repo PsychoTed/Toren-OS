@@ -16,6 +16,8 @@ const STEADY: u64 = SHARED;
 const CHANGING: u64 = SHARED + 2 * PAGE;
 const CHANGING_CODE: u64 = CHANGING + PAGE;
 const STACK_END: u64 = SHARED + 8 * PAGE;
+/// Code that is there from the start (`MAP_FILLED`, ADR-0061).
+const FILLED: u64 = SHARED + 10 * PAGE;
 
 /// A function that returns `value`. The kernel makes the instruction cache see it (`mem_protect`).
 fn write_code(at: u64, value: u32) {
@@ -60,6 +62,32 @@ extern "C" fn thread(_: u64) -> ! {
     fail(136, b"thread_exit returned")
 }
 
+/// `mem_map` with `MAP_FILLED`: the refused calls, then code from the page at `STEADY`, which stays as it is.
+fn filled(right: u64, weak: u64) {
+    let map = |len, flags, source, code| syscall5(SYS_MEM_MAP, FILLED, len, flags, source, code);
+    for (flags, source, code, status) in [
+        (MAP_FILLED | MAP_EXEC | MAP_WRITE, STEADY, right, WX_VIOLATION),
+        (MAP_FILLED | MAP_EXEC, STEADY, 0, INVALID_HANDLE),
+        (MAP_FILLED | MAP_EXEC, STEADY, weak, CAP_DENIED),
+        (MAP_EXEC, STEADY, right, NOT_SUPPORTED),
+        (MAP_FILLED, STEADY, right, INVALID_ARGUMENT),
+        (MAP_FILLED | MAP_ON_DEMAND, STEADY, 0, INVALID_ARGUMENT),
+        // Nothing is mapped there, and an address that no program has.
+        (MAP_FILLED, FILLED, 0, INVALID_ARGUMENT),
+        (MAP_FILLED | MAP_EXEC, u64::MAX - PAGE, right, INVALID_ARGUMENT),
+    ] {
+        if map(PAGE, flags, source, code) != (status, 0) {
+            fail(138, b"filled pages that must be refused");
+        }
+    }
+    if map(PAGE, MAP_FILLED | MAP_EXEC, STEADY, right) != (0, 1) || run(FILLED) != 7 || syscall(SYS_RANDOM_FILL, FILLED, 8, 0).0 == 0 {
+        fail(139, b"filled code");
+    }
+    if syscall(SYS_MEM_UNMAP, FILLED, PAGE, 0) != (0, 1) {
+        fail(140, b"unmap filled code");
+    }
+}
+
 /// The refused calls, new code in the same place many times with two threads that run it, and then
 /// `last`, which must fault. `native`: the program may not do any of this.
 pub fn probe(right: u64, last: &[u8]) -> ! {
@@ -71,6 +99,9 @@ pub fn probe(right: u64, last: &[u8]) -> ! {
     if last == b"native" {
         if protect(STEADY, 1, READ_EXEC, right) != (NOT_SUPPORTED, 0) {
             fail(121, b"a native program made code");
+        }
+        if syscall5(SYS_MEM_MAP, FILLED, PAGE, MAP_FILLED | MAP_EXEC, STEADY, right) != (NOT_SUPPORTED, 0) {
+            fail(121, b"a native program got filled code");
         }
         exit(0);
     }
@@ -104,6 +135,7 @@ pub fn probe(right: u64, last: &[u8]) -> ! {
     if protect(STEADY, 1, READ_EXEC, right) != (0, 1) || run(STEADY) != 7 || writable(STEADY) {
         fail(126, b"first code");
     }
+    filled(right, weak);
     if protect(CHANGING, 3, READ_EXEC, right) != (0, 3) || writable(CHANGING) {
         fail(127, b"untouched pages");
     }

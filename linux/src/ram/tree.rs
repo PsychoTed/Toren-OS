@@ -30,6 +30,9 @@ pub struct Tree {
     next: Node,
     pub opens: OpenFiles,
     clock: fn() -> u64,
+    /// What reading a file gives, for a disk that is broken.
+    #[cfg(test)]
+    pub broken: Option<HostError>,
 }
 
 #[cfg(test)]
@@ -47,6 +50,8 @@ impl Tree {
             next: ROOT,
             opens: OpenFiles::default(),
             clock,
+            #[cfg(test)]
+            broken: None,
         };
         tree.add(Kind::Folder, 0o755, Vec::new());
         tree
@@ -183,6 +188,10 @@ impl Files for Tree {
     }
 
     fn read_file(&mut self, file: Node, offset: u64, buf: &mut [u8]) -> Result<usize, HostError> {
+        #[cfg(test)]
+        if let Some(error) = self.broken {
+            return Err(error);
+        }
         let data = &self.of_kind(file, Kind::File).data;
         let rest = usize::try_from(offset)
             .ok()

@@ -33,6 +33,8 @@ use world::{PID, Shared};
 
 /// What the program may use. The end is lower than on Linux, to have a place for the helper page.
 const SPACE: Range = 0x1_0000..0x7000_0000_0000;
+/// Of `SIGSEGV`: something is mapped there, but not for that access.
+const SEGV_ACCERR: i32 = 2;
 const HELPER: u64 = 0x7100_0000_0000;
 const BASE: u64 = 0x5555_5555_4000;
 const USER_END: u64 = 0x7FFF_FFFF_F000;
@@ -367,7 +369,7 @@ impl Tracee {
             code,
             address,
             trap,
-            error: if fetch { 0x14 } else { 4 },
+            error: if fetch { 0x14 } else { 4 } | u32::from(code == SEGV_ACCERR),
         })
     }
 
@@ -384,7 +386,10 @@ impl Tracee {
         };
         let (from, to) = (file(parent)?, file(self.current)?);
         let touched = File::open(format!("/proc/{parent}/pagemap"))?;
-        for Mapping { range, prot, file } in memory.mappings() {
+        for mapping in memory.mappings().filter(|mapping| mapping.loaded) {
+            let Mapping {
+                range, prot, file, ..
+            } = mapping;
             let len = range.end - range.start;
             match file {
                 None => self.map(range.start, len, prot),
@@ -534,6 +539,21 @@ impl Host for Tracee {
             at += len;
         }
         Ok(())
+    }
+
+    fn can_map_filled(&self) -> bool {
+        true
+    }
+
+    fn map_filled(&mut self, addr: u64, data: &[u8], prot: Protection) -> Result<(), HostError> {
+        // The other threads run. So the pages are made where no program is, and moved when they are done.
+        const MAKING: u64 = HELPER + (1 << 20);
+        let len = data.len() as u64;
+        self.map(MAKING, len, Protection::ReadWrite)?;
+        self.write_memory(MAKING, data)?;
+        self.protect(MAKING, len, prot)?;
+        let place = (libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED) as u64;
+        self.change_memory(libc::SYS_mremap, [MAKING, len, len, place, addr, 0])
     }
 
     fn unmap(&mut self, addr: u64, len: u64) -> Result<(), HostError> {

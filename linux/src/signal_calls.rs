@@ -4,7 +4,7 @@
 
 use crate::calls::{Reply, int};
 use crate::layout::{self, bytes, words};
-use crate::memory::{PAGE, align_down};
+use crate::memory::{Missing, PAGE, align_down};
 use crate::signal_frame::{self, Context, RED_ZONE};
 use crate::signals::{Action, Delivery, Detail, Info};
 use crate::timer_files::is_ready;
@@ -15,6 +15,8 @@ use linux_raw_sys::general as raw;
 const SIGNAL_SET: u64 = 8;
 /// The processor's number for a page fault, and the bit of its error code for reading an instruction.
 const PAGE_FAULT: u32 = 14;
+/// In the error code: there was a page, but not for that access.
+const PRESENT: u32 = 1;
 const FETCH: u32 = 1 << 4;
 /// The length of the `syscall` instruction.
 const SYSCALL: u64 = 2;
@@ -171,6 +173,24 @@ impl Process {
     ) -> Outcome {
         if !self.make_current(thread) {
             return Outcome::Wait;
+        }
+        let mut fault = fault;
+        if fault.trap == PAGE_FAULT && fault.signal == raw::SIGSEGV {
+            match self.memory.load_part(host, fault.address) {
+                Ok(()) => return Outcome::Continue,
+                // Another thread touched the same part, and was first.
+                Err(Missing::Nothing)
+                    if fault.error & PRESENT == 0 && self.memory.is_loaded(fault.address) =>
+                {
+                    return Outcome::Continue;
+                }
+                Err(Missing::Nothing) => {}
+                Err(Missing::Contents) => {
+                    fault.signal = raw::SIGBUS;
+                    fault.code = raw::BUS_ADRERR as i32;
+                }
+                Err(Missing::Memory) => return Outcome::Killed(raw::SIGKILL),
+            }
         }
         if self.allows_both(host, registers, fault) {
             return Outcome::Continue;

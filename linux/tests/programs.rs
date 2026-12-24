@@ -528,6 +528,14 @@ fn memory_and_code() {
 }
 
 #[test]
+fn files_that_are_loaded_later() {
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let ours = compare(compile("later", linked), &[], b"");
+        assert_eq!(ours.status, Some(0));
+    }
+}
+
+#[test]
 fn shared_files() {
     for linked in [Linked::Static, Linked::Dynamic] {
         let ours = compare(compile("shared", linked), &[], b"");

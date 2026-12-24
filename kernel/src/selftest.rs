@@ -84,6 +84,7 @@ pub const TESTS: &[Test] = &[
     Test { id: "copy_smp", run: crate::mm::copy_test::test_copy_smp },
     Test { id: "copy_read_only", run: crate::mm::copy_test::test_copy_read_only },
     Test { id: "copy_read_only_smp", run: crate::mm::copy_test::test_copy_read_only_smp },
+    Test { id: "map_filled", run: crate::mm::copy_test::test_map_filled },
     Test { id: "on_demand", run: crate::mm::on_demand_test::test_on_demand },
     Test { id: "on_demand_smp", run: crate::mm::on_demand_test::test_on_demand_smp },
     Test { id: "user_demand", run: crate::programs::test_user_demand },

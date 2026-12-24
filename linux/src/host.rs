@@ -698,6 +698,16 @@ pub trait Host {
         self.write_memory(at, code)?;
         self.protect(addr, len, Protection::ReadExecute)
     }
+    /// Whether [`Host::map_filled`] works, and page faults of the program come to
+    /// [`Process::fault`](crate::Process::fault).
+    fn can_map_filled(&self) -> bool {
+        false
+    }
+    /// Map pages at exactly `addr`, where nothing is mapped, that hold a copy of `data`, whole pages of at most
+    /// 64 KiB. No thread of the program may see them before they do.
+    fn map_filled(&mut self, _addr: u64, _data: &[u8], _: Protection) -> Result<(), HostError> {
+        Err(HostError::NotSupported)
+    }
     /// Map pages of a file at exactly `addr`, where nothing is mapped: all programs that map them, and
     /// all that read and write the file, see the same bytes. A host that cannot do it says
     /// `NotSupported`. The host keeps the pages as long as they are mapped.
@@ -856,6 +866,8 @@ pub mod testing {
         pub interrupt_at: Option<u64>,
         /// How many were started.
         pub threads: u32,
+        /// No page is left for `map_filled`.
+        pub full: bool,
         /// Another program, and how often this one uses the pipes before it does.
         pub other: Option<(u32, Other)>,
     }
@@ -970,6 +982,24 @@ pub mod testing {
                 assert!(old.is_none(), "page {at:#x} mapped twice");
             }
             Ok(())
+        }
+
+        fn can_map_filled(&self) -> bool {
+            true
+        }
+
+        fn map_filled(
+            &mut self,
+            addr: u64,
+            data: &[u8],
+            prot: Protection,
+        ) -> Result<(), HostError> {
+            if self.full {
+                return Err(HostError::NoMemory);
+            }
+            self.map(addr, data.len() as u64, Protection::ReadWrite)?;
+            self.write_memory(addr, data)?;
+            self.protect(addr, data.len() as u64, prot)
         }
 
         fn unmap(&mut self, addr: u64, len: u64) -> Result<(), HostError> {

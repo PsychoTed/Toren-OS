@@ -5,7 +5,7 @@
 
 use crate::file_calls::fill;
 use crate::layout::{self, bytes, words};
-use crate::memory::{Access, CHUNK, Place, SharedFile};
+use crate::memory::{Access, CHUNK, Place, SharedFile, Unloaded};
 use crate::{Clock, Errno, Files, Host, HostError, Process, Protection};
 use linux_raw_sys::{general as raw, prctl};
 
@@ -174,6 +174,16 @@ impl Process {
                 Err(Errno::ENOSYS) if !access.writable() => {}
                 Err(Errno::ENOSYS) => return Err(Errno::ENODEV),
                 result => return result,
+            }
+        }
+        if let Some(prot) = access.only() {
+            let file = Unloaded {
+                node,
+                offset,
+                zeros_from: None,
+            };
+            if let Some(start) = self.memory.map_later(host, place, len, prot, file)? {
+                return Ok(start);
             }
         }
         let start = self.memory.map(host, place, len, Protection::ReadWrite)?;

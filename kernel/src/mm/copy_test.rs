@@ -379,3 +379,71 @@ pub fn test_copy_smp() -> bool {
     }
     true
 }
+
+/// Pages that begin as a copy of the program's memory (`map_filled`, ADR-0061): what is in them, what is refused, and
+/// a source that another CPU unmaps meanwhile. Nothing half done is seen, and every page comes back.
+pub fn test_map_filled() -> bool {
+    use super::addrspace::MAX_FILLED;
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    static STOP: AtomicBool = AtomicBool::new(false);
+    static UNMAPPED: AtomicU64 = AtomicU64::new(0);
+    const N: u64 = 16;
+    const FROM: u64 = 100;
+    const ROUNDS: u64 = 300;
+    let (kept, promised) = (kept_frames(), frame::promised());
+    let threads = crate::sched::list().len();
+    let mut c = Checks(true);
+    let Ok(a) = AddressSpace::new() else { return false };
+    let fill = |to, pages, from, access| a.map_filled(at(to), pages, from, access, LIMIT);
+    let source = || a.map_new(at(FROM), N, MapFlags::RW, LIMIT).is_ok() && (0..N).all(|i| set(&a, FROM + i, i + 1));
+    c.that("source", source());
+    // Not from the start of a page, and the bytes are read once.
+    let shifted = at(FROM) + 8;
+    c.that("code", fill(0, 2, at(FROM), Access::ReadExecute).is_ok() && fill(2, 1, shifted, Access::Read).is_ok());
+    c.that("data", fill(3, 1, at(FROM + 3), Access::ReadWrite).is_ok());
+    c.that("changed later", set(&a, FROM, 50) && word(&a, 0) == Some(1) && word(&a, 1) == Some(2) && word(&a, 2) == Some(0) && word(&a, 3) == Some(4));
+    let access = |page| a.translate(at(page)).map(|(_, f)| (f.write, f.exec));
+    c.that("access", access(0) == Some((false, true)) && access(2) == Some((false, false)) && access(3) == Some((true, false)));
+    c.that("no writing", !set(&a, 0, 1) && !set(&a, 2, 1) && set(&a, 3, 1));
+    c.that("may change later", a.protect(at(0), 4, Access::ReadWrite).is_ok() && set(&a, 0, 9) && access(0) == Some((true, false)));
+
+    let (pages, before) = (a.pages(), (kept_frames(), frame::promised()));
+    c.that("in the way", fill(3, 2, at(FROM), Access::Read).is_err() && word(&a, 4).is_none());
+    // The last page of the source is missing, and none of it can be read.
+    c.that("no source", fill(4, 2, at(FROM + N - 1), Access::ReadExecute).is_err() && fill(4, 1, at(50), Access::Read).is_err());
+    c.that("too many", fill(4, MAX_FILLED + 1, at(FROM), Access::Read).is_err() && fill(4, 0, at(FROM), Access::Read).is_err());
+    c.that("over the limit", a.map_filled(at(4), 1, at(FROM), Access::Read, pages).is_err());
+    c.that("nothing changed", (4..8).all(|i| word(&a, i).is_none()) && a.pages() == pages && (kept_frames(), frame::promised()) == before);
+
+    STOP.store(false, Ordering::SeqCst);
+    UNMAPPED.store(0, Ordering::SeqCst);
+    let other = a.clone();
+    let started = crate::sched::spawn_on(1 % crate::arch::smp::online_count(), "fill-race", move || {
+        while !STOP.load(Ordering::SeqCst) {
+            if other.unmap_range(at(FROM + N / 2), 1) > 0 {
+                UNMAPPED.fetch_add(1, Ordering::SeqCst);
+            }
+            crate::sched::yield_now();
+        }
+    });
+    c.that("thread", started.is_ok());
+    for _ in 0..ROUNDS {
+        a.unmap_range(at(FROM), N);
+        if !source() && word(&a, FROM + N / 2 - 1).is_none() {
+            c.that("source again", false);
+        }
+        crate::sched::yield_now();
+        match fill(200, N, at(FROM), Access::ReadExecute) {
+            // The other CPU can have come between the page and what is written to it.
+            Ok(()) => c.that("whole", (0..N).all(|i| word(&a, 200 + i).is_some_and(|w| w == i + 1 || w == 0))),
+            Err(_) => c.that("nothing", (0..N).all(|i| word(&a, 200 + i).is_none())),
+        }
+        a.unmap_range(at(200), N);
+    }
+    STOP.store(true, Ordering::SeqCst);
+    c.that("thread ended", crate::sched::wait_threads(threads, 30_000));
+    c.that("it unmapped", UNMAPPED.load(Ordering::SeqCst) > 0);
+    drop(a);
+    c.that("the pages came back", kept_frames() == kept && frame::promised() == promised);
+    c.0
+}
