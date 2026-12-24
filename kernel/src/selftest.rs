@@ -1348,6 +1348,10 @@ fn test_threads() -> bool {
     worked && preempted && exited && crate::mm::stack::count() == stacks_before
 }
 
+/// What `test_many_threads` measured: a switch with few and with many threads, and a wake with few and with many.
+#[cfg(feature = "selftest")]
+pub static MANY_THREADS_NS: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+
 /// As many threads as programs can have, all waiting for the same thing: some give up by themselves, from the
 /// middle of the list, and the others are woken together. Programs then get no more threads, while the kernel
 /// and Toren's services do.
@@ -1433,12 +1437,17 @@ fn test_many_threads() -> bool {
     let woken = wait_for(&WOKEN, threads - short);
     let gone = sched::wait_threads(before, 5000) && crate::mm::stack::count() == stacks;
     let again = crate::usertest::can_start_program() && sched::wait_threads(before, 5000);
-    crate::test::line(format_args!(
-        "many_threads threads={threads} filled={filled} refused={refused} gave_up={gave_up} woken={woken} \
-         yield_ns={}/{} wake_ns={}/{}",
-        few.0, many.0, few.1, many.1
-    ));
-    filled && refused && for_toren && gave_up && woken && gone && again && WAITERS.lock().is_empty()
+    for (to, ns) in MANY_THREADS_NS.iter().zip([few.0, many.0, few.1, many.1]) {
+        to.store(ns, Ordering::Relaxed);
+    }
+    let ok = filled && refused && for_toren && gave_up && woken && gone && again && WAITERS.lock().is_empty();
+    if !ok {
+        crate::test::line(format_args!(
+            "many_threads threads={threads} filled={filled} refused={refused} for_toren={for_toren} gave_up={gave_up} \
+             woken={woken} gone={gone} again={again}"
+        ));
+    }
+    ok
 }
 
 pub struct StressResult {

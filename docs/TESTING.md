@@ -213,8 +213,8 @@ of the shipped kernel (when decided: 380 KiB with self-tests, 272 KiB without).
 - **Multiple cores:** each case has a core count (`-smp`). Self-tests run with 4, 2 and 1 core,
   `stress-bios` runs `test=stress` (threads on all cores for 3 s, shared lock, allocations) with 4.
   The self-test `many_threads` fills the thread table with 448 threads that wait for the same thing. Some give up by
-  themselves and the others are woken together; a program cannot start meanwhile, but the kernel can start a thread. Its line
-  shows what a switch and a wake cost with few and with many threads, for information.
+  themselves and the others are woken together; a program cannot start meanwhile, but the kernel can start a thread. The line
+  `many_threads_cost` shows what a switch and a wake cost with few and with many threads, for information.
   The self-test `spawn_smp` creates and exits threads from all cores simultaneously and checks that
   no stack was freed while a core stood on it, `tlb_shootdown` that another core forgets an
   old mapping.
