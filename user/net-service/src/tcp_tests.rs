@@ -520,3 +520,289 @@ fn the_first_number_tells_nothing_about_the_next_one() {
     let other = first_frame(&mut w, [10, 9, 8, 7, 6, 5, 4, 3, 2, 1]);
     assert!(one.0 != other.0 && one.1 != other.1, "{one:?} {other:?}");
 }
+
+/// A server program: it may wait for others, and nothing else.
+const SERVER: u64 = rights::LISTEN | 0x500;
+
+impl World {
+    fn serve(&mut self, owner: u64, backlog: u16) -> Socket {
+        let id = self.open(owner).unwrap();
+        self.stack.listen(id, PORT, backlog, [0; 2]).unwrap();
+        id
+    }
+
+    /// The other machine connects from `port`.
+    fn call(&mut self, port: u16) -> SocketHandle {
+        let buffer = || tcp::SocketBuffer::new(vec![0; 64 * 1024]);
+        let mut socket = tcp::Socket::new(buffer(), buffer());
+        socket
+            .connect(self.far.context(), (GIVEN, PORT), port)
+            .unwrap();
+        self.sockets.add(socket)
+    }
+
+    fn accept(&mut self, id: Socket) -> Result<Socket, u32> {
+        let accepted = self.stack.first_waiting(id)?;
+        self.stack.take(accepted);
+        Ok(accepted)
+    }
+
+    /// Only the first packet of a connection, from any address. Returns the number that we answer with.
+    fn knock(&mut self, from: [u8; 4], port: u16, seed: u8) -> Option<i32> {
+        self.net.to_stack.push_back(first_packet(from, port));
+        let before = self.net.sent.len();
+        self.stack
+            .poll(&mut self.net, self.now, &mut |bytes: &mut [u8; 16]| {
+                bytes.fill(seed);
+                true
+            });
+        let answers = self.net.sent[before..].iter();
+        answers.filter_map(|bytes| answer(bytes, port)).next()
+    }
+}
+
+fn first_packet(from: [u8; 4], port: u16) -> Vec<u8> {
+    let tcp = TcpRepr {
+        src_port: port,
+        dst_port: PORT,
+        control: TcpControl::Syn,
+        seq_number: TcpSeqNumber(1),
+        ack_number: None,
+        window_len: 1000,
+        window_scale: None,
+        max_seg_size: Some(1460),
+        sack_permitted: false,
+        sack_ranges: [None; 3],
+        timestamp: None,
+        payload: &[],
+    };
+    let ip = Ipv4Repr {
+        src_addr: from.into(),
+        dst_addr: GIVEN,
+        next_header: IpProtocol::Tcp,
+        payload_len: tcp.buffer_len(),
+        hop_limit: 64,
+    };
+    let mut bytes = vec![0; 14 + 20 + tcp.buffer_len()];
+    let mut frame = EthernetFrame::new_unchecked(&mut bytes);
+    frame.set_src_addr(ROUTER_MAC);
+    frame.set_dst_addr(EthernetAddress(MAC));
+    frame.set_ethertype(EthernetProtocol::Ipv4);
+    let sums = smoltcp::phy::ChecksumCapabilities::default();
+    let mut packet = Ipv4Packet::new_unchecked(frame.payload_mut());
+    ip.emit(&mut packet, &sums);
+    tcp.emit(
+        &mut TcpPacket::new_unchecked(packet.payload_mut()),
+        &IpAddress::Ipv4(from.into()),
+        &GIVEN.into(),
+        &sums,
+    );
+    bytes
+}
+
+/// The first sequence number, if the frame agrees to a connection with that port.
+fn answer(bytes: &[u8], port: u16) -> Option<i32> {
+    let frame = EthernetFrame::new_checked(bytes).ok()?;
+    let packet = Ipv4Packet::new_checked(frame.payload()).ok()?;
+    if frame.ethertype() != EthernetProtocol::Ipv4 || packet.next_header() != IpProtocol::Tcp {
+        return None;
+    }
+    let tcp = TcpPacket::new_checked(packet.payload()).ok()?;
+    (tcp.syn() && tcp.ack() && tcp.dst_port() == port).then(|| tcp.seq_number().0)
+}
+
+#[test]
+fn others_can_connect_to_a_program_that_listens() {
+    let mut w = World::new();
+    // Every third frame is lost.
+    w.lose = 3;
+    let server = w.serve(SERVER, 5);
+    assert_eq!(w.state(server).state, LISTENING);
+    assert_eq!(w.accept(server), Err(ERR_WAIT));
+    let far = w.call(4000);
+    w.run(20 * SECOND);
+    assert_eq!(w.far(far).state(), tcp::State::Established);
+    assert!(w.news().contains(&server));
+    let state = w.state(server);
+    assert_eq!((state.can, state.waiting, state.came), (CAN_READ, 1, 1));
+
+    let id = w.accept(server).unwrap();
+    assert_eq!((w.state(server).can, w.state(server).waiting), (0, 0));
+    assert_eq!(w.accept(server), Err(ERR_WAIT));
+    let ends = [
+        encode_remote(GIVEN.octets(), PORT),
+        encode_remote(OUTSIDE.octets(), 4000),
+    ];
+    assert_eq!(w.stack.addresses(id), ends);
+    w.far(far).send_slice(b"question").unwrap();
+    w.run(5 * SECOND);
+    assert_eq!(w.receive(id).unwrap(), b"question");
+    w.send(id, b"answer").unwrap();
+    // It stays when nobody listens any more.
+    w.stack.release(server, w.now);
+    w.run(5 * SECOND);
+    let mut out = [0; 10];
+    assert_eq!(w.far(far).recv_slice(&mut out), Ok(6));
+    assert_eq!(w.state(id).state, CONNECTED);
+    assert!(w.stack.state(server).is_err());
+}
+
+#[test]
+fn nobody_gets_in_without_a_program_with_the_right() {
+    let mut w = World::new();
+    for owner in [APP, rights::CONNECT | rights::LOCAL | rights::PING] {
+        let id = w.open(owner).unwrap();
+        assert_eq!(w.stack.listen(id, PORT, 1, [0; 2]), Err(ERR_RIGHT));
+    }
+    // The first answer may wait for the hardware address, and get lost.
+    let far = w.call(4000);
+    w.run(5 * SECOND);
+    assert_eq!(w.far(far).state(), tcp::State::Closed);
+
+    // One port, one program, until it is gone.
+    let server = w.serve(SERVER, 1);
+    let other = w.open(0).unwrap();
+    assert_eq!(w.stack.listen(other, PORT, 1, [0; 2]), Err(ERR_IN_USE));
+    assert_eq!(w.stack.listen(server, 81, 1, [0; 2]), Err(ERR_MALFORMED));
+    w.stack.release(server, w.now);
+    assert_eq!(w.stack.listen(other, PORT, 1, [0; 2]), Ok(()));
+    // Any port.
+    let ports = [(); 2].map(|()| {
+        let any = w.open(0).unwrap();
+        w.stack.listen(any, 0, 1, [7; 2]).unwrap();
+        decode_remote(&w.stack.addresses(any)[0]).unwrap()
+    });
+    assert_eq!(ports, [([0; 4], 0xc707), ([0; 4], 0xc708)]);
+    // Not a connection, and not for UDP.
+    let far = w.listen();
+    let id = w.connect(APP);
+    assert_eq!(w.stack.first_waiting(id), Err(ERR_MALFORMED));
+    let datagrams = w.stack.open(UDP, 0, [0; 2]).unwrap();
+    assert_eq!(w.stack.listen(datagrams, 1, 1, [0; 2]), Err(ERR_MALFORMED));
+    w.sockets.remove(far);
+}
+
+#[test]
+fn only_so_many_wait() {
+    let mut w = World::new();
+    let server = w.serve(SERVER, 2);
+    let far = [4000, 4001, 4002].map(|port| {
+        let far = w.call(port);
+        w.run(20 * MS);
+        far
+    });
+    let connected = |w: &mut World| far.map(|far| w.far(far).state() == tcp::State::Established);
+    assert_eq!(connected(&mut w), [true, true, false]);
+    // In the order that they came. The third one asks again by itself.
+    let first = w.accept(server).unwrap();
+    assert_eq!(decode_remote(&w.stack.addresses(first)[1]).unwrap().1, 4000);
+    w.run(5 * SECOND);
+    assert_eq!(connected(&mut w), [true; 3]);
+    let second = w.accept(server).unwrap();
+    assert_eq!(
+        decode_remote(&w.stack.addresses(second)[1]).unwrap().1,
+        4001
+    );
+
+    // Whoever nobody has accepted is told when the program ends.
+    w.stack.release(server, w.now);
+    w.run(100 * MS);
+    assert_eq!(connected(&mut w), [true, true, false]);
+    assert_eq!(w.far(far[2]).state(), tcp::State::Closed);
+}
+
+#[test]
+fn a_flood_leaves_room_for_others() {
+    let mut w = World::new();
+    let server = w.serve(SERVER, u16::MAX);
+    let mut answered = 0;
+    for last in 1..=200 {
+        w.knock([9, 9, 9, last], 4000, last);
+        w.step();
+    }
+    for bytes in &w.net.sent {
+        answered += usize::from(answer(bytes, 4000).is_some());
+    }
+    assert!(answered >= 1);
+    let others = std::iter::from_fn(|| w.open(APP).ok()).count();
+    assert_eq!(others, PER_OWNER);
+    assert_eq!(w.state(server).waiting, 0);
+    // They never answer, and then a real one gets in.
+    w.run(11 * SECOND);
+    let far = w.call(4001);
+    w.run(100 * MS);
+    assert_eq!(w.far(far).state(), tcp::State::Established);
+    assert_eq!(w.state(server).waiting, 1);
+}
+
+#[test]
+fn a_packet_that_makes_no_sense_takes_no_place() {
+    let mut w = World::new();
+    let server = w.serve(SERVER, 1);
+    let good = first_packet(OUTSIDE.octets(), 4000);
+    let mut broken: Vec<Vec<u8>> = (14..good.len())
+        .map(|at| {
+            let mut bytes = good.clone();
+            bytes[at] ^= 0x55;
+            bytes
+        })
+        .collect();
+    broken.extend((0..good.len()).map(|length| good[..length].to_vec()));
+    // From nobody, from everybody and from ourselves.
+    let sources = [
+        [0; 4],
+        [255; 4],
+        [224, 0, 0, 1],
+        [127, 0, 0, 1],
+        GIVEN.octets(),
+    ];
+    broken.extend(sources.map(|from| first_packet(from, 4000)));
+    broken.push(first_packet(OUTSIDE.octets(), 0));
+    for bytes in broken {
+        w.net.to_stack.push_back(bytes);
+        w.step();
+    }
+    // The only place is free.
+    let far = w.call(4001);
+    w.run(100 * MS);
+    assert_eq!(w.far(far).state(), tcp::State::Established);
+    assert!(w.accept(server).is_ok());
+}
+
+#[test]
+fn the_number_for_a_caller_tells_nothing_about_the_next_one() {
+    let mut w = World::new();
+    w.serve(SERVER, 8);
+    // The first one waits for the machine's hardware address.
+    w.knock(OUTSIDE.octets(), 3999, 1);
+    w.run(20 * MS);
+    let numbers = [(4000, 7), (4001, 7), (4002, 8)]
+        .map(|(port, seed)| w.knock(OUTSIDE.octets(), port, seed).unwrap());
+    // Only from what came for this connection, whatever was sent before.
+    assert_eq!(numbers[0], numbers[1]);
+    assert_ne!(numbers[1], numbers[2]);
+    // Nobody hears us: the answer is repeated, and stays the same.
+    w.connected = false;
+    w.run(5 * SECOND);
+    assert_eq!(w.knock(OUTSIDE.octets(), 4002, 9), None);
+    w.run(2 * SECOND);
+    let again = w.net.sent.iter().filter_map(|bytes| answer(bytes, 4002));
+    let again: Vec<i32> = again.collect();
+    assert!(again.len() > 2, "{again:?}");
+    assert!(
+        again.iter().all(|&number| number == numbers[2]),
+        "{again:?}"
+    );
+}
+
+#[test]
+fn who_listens_goes_on_after_the_network_was_away() {
+    let mut w = World::new();
+    let server = w.serve(SERVER, 4);
+    w.call(4000);
+    w.run(100 * MS);
+    assert_eq!(w.state(server).waiting, 1);
+    w.stack.set_carrier(false);
+    let state = w.state(server);
+    assert_eq!((state.state, state.waiting), (LISTENING, 0));
+}

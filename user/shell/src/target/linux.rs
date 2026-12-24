@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! `linux [--home] <program> [arguments]`: run a program that was made for Linux (ADR-0017), a boot module or,
+//! `linux [--home] [--listen] <program> [arguments]`: run a program that was made for Linux (ADR-0017), a boot module or,
 //! with a path from `/`, a file.
 //!
 //! The process starts from a bundle of `linux-runtime` and the program (`linux-image`), and gets the
@@ -7,7 +7,7 @@
 //! page in which this shell puts what the user types (`input`), and the folder [`FOLDER`], which is its `/`
 //! (`files`). It gets nothing else: no other file of the user's can be reached from there, also not
 //! through a symbolic link. The network is the exception (`net`): the program reaches the internet, and the home
-//! network only with `--home` (ADR-0053).
+//! network only with `--home`. Others can connect to it only with `--listen` (ADR-0053).
 //!
 //! What the program shares with others that it starts is in a service of its own, a second process of
 //! `linux-runtime`. It hears of what is typed first, and wakes the programs. It ends after the first program,
@@ -43,6 +43,8 @@ macro_rules! out {
 
 /// Lets the program reach the home network too.
 const HOME: &str = "--home";
+/// Lets others connect to the program.
+const LISTEN: &str = "--listen";
 const RUNTIME: &str = "linux-runtime";
 /// What Linux programs see as `/`.
 const FOLDER: &str = "/linux";
@@ -342,8 +344,12 @@ impl Shell {
         let programs = self.programs(launcher);
         let (mut name, mut rest) = program_and_args(args.trim());
         let mut reach = np::rights::CONNECT;
-        if name == HOME {
-            reach |= np::rights::LOCAL;
+        while let Some(right) = match name {
+            HOME => Some(np::rights::LOCAL),
+            LISTEN => Some(np::rights::LISTEN),
+            _ => None,
+        } {
+            reach |= right;
             (name, rest) = program_and_args(rest);
         }
         if name.is_empty() || name.starts_with('-') {

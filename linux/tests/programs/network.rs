@@ -5,6 +5,7 @@
 //!
 //!     network get <address:port>         a page over TCP, in several ways
 //!     network ask <name:port> <text>     the name's address, and a datagram to it
+//!     network serve <port>               answers three that connect: here, in a thread and in a copy of itself
 
 #[allow(unused_macros)]
 mod call;
@@ -217,6 +218,44 @@ fn get(server: SocketAddr) -> io::Result<()> {
     Ok(())
 }
 
+/// Sends back what the other side says, until it is done.
+fn echo(mut stream: TcpStream) -> io::Result<()> {
+    let mut said = Vec::new();
+    stream.read_to_end(&mut said)?;
+    stream.write_all(&said)
+}
+
+fn serve(port: u16) -> io::Result<()> {
+    let only_here = TcpListener::bind(("127.0.0.1", port)).map(|_| ());
+    println!("for this machine: {:?}", only_here.map_err(|e| e.kind()));
+    let listener = TcpListener::bind(("0.0.0.0", port))?;
+    assert_eq!(listener.local_addr()?.port(), port);
+    let twice = TcpListener::bind(("0.0.0.0", port)).map(|_| ());
+    println!("twice: {:?}", twice.map_err(|e| e.kind()));
+    listener.set_nonblocking(true)?;
+    let nobody = listener.accept().map(|_| ()).map_err(|e| e.kind());
+    println!("nobody yet: {nobody:?}");
+    listener.set_nonblocking(false)?;
+
+    println!("ready");
+    let (stream, from) = listener.accept()?;
+    assert_eq!(stream.peer_addr()?, from);
+    println!("from {}", from.ip());
+    echo(stream)?;
+    let (stream, _) = listener.accept()?;
+    thread::spawn(move || echo(stream))
+        .join()
+        .expect("the thread is well")?;
+    // The copy accepts on the socket that it was given.
+    let pid = call(FORK, [0; 6]);
+    if pid == 0 {
+        let done = listener.accept().and_then(|(stream, _)| echo(stream));
+        exit(i32::from(done.is_err()));
+    }
+    println!("the copy: {}", wait(pid));
+    Ok(())
+}
+
 fn ask(name: &str, text: &str) -> io::Result<()> {
     let server = name
         .to_socket_addrs()?
@@ -247,7 +286,8 @@ fn main() -> ExitCode {
     let done = match arguments[..] {
         ["get", server] => get(address(server)),
         ["ask", name, text] => ask(name, text),
-        _ => panic!("usage: get <address:port> | ask <name:port> <text>"),
+        ["serve", port] => serve(port.parse().expect("a port")),
+        _ => panic!("usage: get <address:port> | ask <name:port> <text> | serve <port>"),
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,

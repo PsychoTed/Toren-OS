@@ -296,9 +296,8 @@ impl Process {
     }
 
     pub(crate) fn listen(&mut self, host: &mut impl Host, fd: u64, backlog: u64) -> Reply {
-        // Others cannot connect to this machine yet.
         if self.inet(fd).is_some() {
-            return Err(Errno::EACCES);
+            return self.listen_inet(host, fd, backlog);
         }
         let socket = self.socket(fd)?;
         let Some(listener) = socket.listener.filter(|_| socket.connection.is_none()) else {
@@ -381,12 +380,12 @@ impl Process {
         [addr, len]: [u64; 2],
         flags: u64,
     ) -> Reply {
-        if self.inet(fd).is_some() {
-            return Err(Errno::EINVAL);
-        }
         let options = int(flags);
         if options & !(raw::O_NONBLOCK | raw::O_CLOEXEC) != 0 {
             return Err(Errno::EINVAL);
+        }
+        if self.inet(fd).is_some() {
+            return self.accept_inet(host, fd, [addr, len], options);
         }
         self.socket(fd)?;
         self.files.check_room(1, self.open_files())?;
