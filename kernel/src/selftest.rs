@@ -88,6 +88,7 @@ pub const TESTS: &[Test] = &[
     Test { id: "on_demand_smp", run: crate::mm::on_demand_test::test_on_demand_smp },
     Test { id: "user_demand", run: crate::programs::test_user_demand },
     Test { id: "acpi_nvs_select", run: crate::acpi::test_nvs_select },
+    Test { id: "boot_table", run: crate::boot_table::test_boot_table },
     Test { id: "acpi_server", run: crate::programs::test_acpi_server },
     Test { id: "ipc_demo", run: crate::programs::test_ipc_demo },
     Test { id: "process_spawn", run: crate::programs::spawn::test_spawn },

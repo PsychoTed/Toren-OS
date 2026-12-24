@@ -18,6 +18,7 @@ extern crate alloc;
 
 mod acpi;
 mod arch;
+mod boot_table;
 mod cap;
 mod console;
 mod cpu;
@@ -278,33 +279,44 @@ fn apply_boot_settings() {
     }
 }
 
+/// The languages that the shell and the desktop speak.
+const BOOT_LANGUAGES: [&str; 4] = ["en", "sv", "de", "fr"];
+
 /// The boot tier of the settings (ADR-0028 section 1): language and
-/// keyboard layout from `toren/boot.conf`, a boot module on an installed
-/// disk that the installer writes, for what the boot line left unset. Read
-/// once the boot modules are kept (after the bootloader memory reclaim),
-/// before the unlock prompt and the shell start.
+/// keyboard layout from `toren/boot.conf`, which the installer writes, for
+/// what the boot line left unset: a boot module, or with Secure Boot a UEFI
+/// configuration table (`boot_table.rs`). Read once it is kept (after the
+/// bootloader memory reclaim), before the unlock prompt and the shell start.
+///
+/// Nobody vouches for the file: whoever holds the computer can write it. So
+/// it can only choose from the values here, and never be a kernel argument.
 fn apply_boot_conf() {
     use core::sync::atomic::Ordering::Relaxed;
-    let Some(conf) = limine::modules().iter().find(|m| m.name == "boot.conf") else { return };
-    let (mut lang, mut keymap) = ("-", "-");
-    for (key, value) in boot_conf(conf.bytes()) {
+    let Some(conf) = limine::boot_conf() else { return };
+    let (mut lang, mut keymap, mut time) = ("-", "-", "-");
+    for (key, value) in boot_conf(conf) {
         match key {
             "lang" if !CMDLINE_LANG.load(Relaxed) => {
-                user_shell::set_lang(value);
-                lang = value;
+                if let Some(&known) = BOOT_LANGUAGES.iter().find(|&&known| known == value) {
+                    user_shell::set_lang(known);
+                    lang = known;
+                }
             }
             "keymap" if !CMDLINE_KEYMAP.load(Relaxed) => {
                 if let Some(k) = arch::Keymap::from_code(value) {
                     arch::set_keymap(k);
-                    keymap = value;
+                    keymap = k.code();
                 }
             }
             // Off here or on the boot line: neither turns it on again.
-            "time" if value == "off" => net::keep_own_time(),
+            "time" if value == "off" => {
+                net::keep_own_time();
+                time = "off";
+            }
             _ => {}
         }
     }
-    println!("Boot settings (toren/boot.conf): lang={lang} keymap={keymap}");
+    println!("Boot settings (toren/boot.conf): lang={lang} keymap={keymap} time={time}");
 }
 
 /// `key = "value"` lines of `boot.conf` (the strict TOML subset of

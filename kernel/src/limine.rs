@@ -388,6 +388,20 @@ pub static FIRMWARE_TYPE: Request<FirmwareTypeResponse> =
 #[unsafe(link_section = ".limine_requests")]
 pub static SMBIOS: Request<SmbiosResponse> = Request::new([0x9e9046f11e095391, 0xaa4a520fefbde5ee], 0);
 
+/// The firmware's system table, for the settings that `boot/selector` hands over (`boot_table.rs`).
+#[cfg(target_arch = "x86_64")]
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static EFI_SYSTEM_TABLE: Request<EfiSystemTableResponse> = Request::new([0x5ceba5163eaaf6d6, 0x0a6981610cf65fcc], 0);
+
+/// A physical address in base revision 3.
+#[cfg(target_arch = "x86_64")]
+#[repr(C)]
+struct EfiSystemTableResponse {
+    revision: u64,
+    address: u64,
+}
+
 /// Physical addresses in base revision 3; 0 when that entry point is missing.
 #[repr(C)]
 pub struct SmbiosResponse {
@@ -426,6 +440,7 @@ struct Kept {
     firmware: Option<Firmware>,
     smbios: Option<(u64, u64)>,
     partition: Option<[u8; 16]>,
+    boot_conf: Option<[u8; crate::boot_table::SIZE]>,
 }
 
 /// A boot module: a file Limine loaded next to the kernel. Its bytes stay
@@ -467,6 +482,20 @@ fn copy_modules() -> alloc::vec::Vec<Module> {
         .collect()
 }
 
+/// `toren/boot.conf` from the UEFI configuration table, for a start with Secure Boot on.
+fn boot_conf_table() -> Option<[u8; crate::boot_table::SIZE]> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // The tables are laid out like this only in 64-bit firmware.
+        FIRMWARE_TYPE.response().filter(|f| f.firmware_type == 2)?;
+        let system = EFI_SYSTEM_TABLE.response()?.address;
+        let map: alloc::vec::Vec<MemmapEntry> = MEMMAP.response()?.entries().copied().collect();
+        crate::boot_table::read(system, &map)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    None
+}
+
 static KEPT: AtomicPtr<Kept> = AtomicPtr::new(core::ptr::null_mut());
 
 fn kept() -> Option<&'static Kept> {
@@ -496,6 +525,7 @@ pub fn keep_and_release() -> &'static [MemmapEntry] {
             .and_then(|r| unsafe { r.file.as_ref() })
             .map(|f| f.gpt_part_uuid)
             .filter(|guid| *guid != [0; 16]),
+        boot_conf: boot_conf_table(),
     });
     KEPT.store(alloc::boxed::Box::leak(k), Ordering::Release);
     RECLAIMED.store(true, Ordering::Release);
@@ -538,6 +568,12 @@ pub fn smbios() -> Option<(u64, u64)> {
 /// The GUID of the GPT partition the kernel was read from, in the table's byte order.
 pub fn boot_partition() -> Option<[u8; 16]> {
     kept()?.partition
+}
+
+/// `toren/boot.conf`: the boot module, or what the UEFI configuration table held.
+pub fn boot_conf() -> Option<&'static [u8]> {
+    let module = modules().iter().find(|m| m.name == "boot.conf").map(Module::bytes);
+    module.or_else(|| kept()?.boot_conf.as_ref().map(|bytes| &bytes[..]))
 }
 
 /// The boot modules (empty before the bootloader memory is reclaimed).

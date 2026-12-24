@@ -67,9 +67,16 @@ build time can cover it. So on a disk from an ISO with a key, the first program 
 - The file, its place and what the installer, `update` and the partition server write are as before. A disk made without a key still has
   Limine there, until the program has been tried on a real computer.
 
-*Not there yet:* `toren/boot.conf` (language, keyboard layout, clock) is written on the machine too, and Limine 12 refuses a module without a hash. So
-a disk from an ISO with a key does not load it: until the disk is unlocked, the language is English and the keyboard layout US. The program will hand the file
-to the kernel, which must take only known values from it. The program does not count failed starts either (0.8).
+**Language, keyboard layout and clock.** `toren/boot.conf` in the first partition is written on the machine too, and Limine 12 refuses a module without a
+hash. So the program hands the kernel the file's 512 bytes in a UEFI configuration table (`64520cbc-0a5c-4945-b2f4-5e965e715489`), without looking at them:
+
+- Anyone who holds the computer can write the file. The kernel takes three settings from it, each from a fixed list: `lang` (`en`, `sv`, `de`, `fr`), `keymap` (`us`, `se`) and
+  `time` (`off`). It ignores the rest, so the file can never be a kernel argument. The same holds for the file as a boot module, on a disk without Secure Boot.
+- The table's address comes from outside the kernel. The kernel (`kernel/src/boot_table.rs`) reads the firmware's tables only where the memory map says that a whole
+  table lies in memory kept for the firmware. If not, or if there is no file, Toren starts with the defaults: English, US.
+- The language and the keyboard layout on the boot line still win.
+
+*Not there yet:* the program does not count failed starts (0.8).
 
 **A shim signed by Microsoft** would make Toren start without anyone changing the keys in the firmware. As of December 2026: Microsoft signs with its
 2023 certificate only, since the one from 2011 expired in June 2026, so a computer that never got the new certificate refuses it
