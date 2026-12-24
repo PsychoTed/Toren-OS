@@ -262,6 +262,8 @@ mod apps {
         /// itself, before the first heading.
         category: Option<String>,
         grants: u32,
+        /// The file types it opens from Files (ADR-0045 section 7).
+        opens: Vec<String>,
         /// The menu label in each language of `texts::LANGUAGES`.
         pub labels: Vec<String>,
     }
@@ -320,6 +322,18 @@ mod apps {
             "{name}: unknown icon {icon}"
         );
         let category = keys.remove("category").map(str::to_string);
+        let opens: Vec<_> = keys
+            .remove("opens")
+            .unwrap_or("")
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        assert!(
+            opens.iter().all(|t| (1..=16).contains(&t.len())
+                && t.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())),
+            "{name}: `opens` takes extensions of 1-16 of a-z and 0-9, without the dot"
+        );
         let mut take = |key: &str| {
             keys.remove(key)
                 .unwrap_or_else(|| panic!("{name}: {key} is missing"))
@@ -365,6 +379,10 @@ mod apps {
             "{name}: `files-rw` needs `files`"
         );
         assert!(
+            opens.is_empty() || bits & 1 << 2 != 0,
+            "{name}: `opens` needs `files`"
+        );
+        assert!(
             bits & 1 << 4 == 0 || id == THEME_IMPORT,
             "{name}: `theme-import` is for `{THEME_IMPORT}` only"
         );
@@ -408,26 +426,39 @@ mod apps {
             category,
             icon: icon.to_owned(),
             grants: bits,
+            opens,
             labels,
         }
     }
 
     pub fn generate(apps: &[App]) {
+        for (index, app) in apps.iter().enumerate() {
+            for kind in &app.opens {
+                let other = apps[..index].iter().find(|a| a.opens.contains(kind));
+                assert!(
+                    other.is_none(),
+                    "{} and {} both open {kind:?}; choosing between apps is not built yet",
+                    other.map_or("", |a| &a.id),
+                    app.id
+                );
+            }
+        }
         let mut out = String::from(
             "/// Every app the launcher can start, terminal first.\npub const APPS: &[App] = &[\n",
         );
         writeln!(
             out,
-            "    App {{ id: {TERMINAL:?}, label: \"menu-app-terminal\", grants: 0 }},"
+            "    App {{ id: {TERMINAL:?}, label: \"menu-app-terminal\", grants: 0, opens: &[] }},"
         )
         .unwrap();
         for app in apps {
             writeln!(
                 out,
-                "    App {{ id: {:?}, label: {:?}, grants: {} }},",
+                "    App {{ id: {:?}, label: {:?}, grants: {}, opens: &{:?} }},",
                 app.id,
                 app.label_id(),
-                app.grants
+                app.grants,
+                app.opens
             )
             .unwrap();
         }

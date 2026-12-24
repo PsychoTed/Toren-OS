@@ -581,6 +581,8 @@ fn run_window<A: App>(
     // The file dialog the app asked for; its serials belong to this
     // connection, and a file chosen but not handed over closes with it.
     let mut picks: Picks<toren_fs::FileHandle> = Picks::new();
+    // The file the user opened in Files with this app.
+    let mut given: Picks<toren_fs::FileHandle> = Picks::new();
     let mut candidate: Option<Surface> = None;
     let mut resizing = false;
     let mut awaiting_frame = false;
@@ -630,9 +632,12 @@ fn run_window<A: App>(
                     if Some(serial) == data_serial && kind == ObjectKind::Folder {
                         crate::data::arrived(Some(handle));
                     } else {
-                        // Closes the handle if it answers no open pick.
                         let file = toren_fs::FileHandle::from_received(handle);
-                        picks.chosen(serial, kind, name, file);
+                        if picks.holds(serial) {
+                            picks.chosen(serial, kind, name, file);
+                        } else {
+                            given.given(serial, kind, name, file);
+                        }
                     }
                 }
                 CompositorEvent::PickEnded { serial, reason } => {
@@ -656,6 +661,11 @@ fn run_window<A: App>(
                             crate::data::arrived(None);
                         }
                         ui.set_data_ready(!crate::data::unavailable());
+                    } else {
+                        let result = given.given_ended(serial, reason);
+                        ui.set_file_opened(result.map(|(name, file)| {
+                            PickedFile::new(name, crate::files::Granted(file))
+                        }));
                     }
                 }
                 CompositorEvent::CloseRequested { serial } => {
@@ -718,7 +728,18 @@ fn run_window<A: App>(
             && let Some(wanted) = ui.take_pick()
         {
             busy = true;
-            let started = match picks::request(&wanted) {
+            let request = picks::request(&wanted);
+            if wanted.in_app {
+                ui.set_opened_in_app(match request {
+                    Some((request, _)) => {
+                        let texts = picks::texts(&wanted, "");
+                        picks::started(ask_pick(ep, request, &texts)?)
+                    }
+                    None => Err(PickError::Failed),
+                });
+                continue;
+            }
+            let started = match request {
                 Some((request, extensions)) => {
                     let texts = picks::texts(&wanted, &extensions);
                     picks::answer(ask_pick(ep, request, &texts)?)

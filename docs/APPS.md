@@ -110,9 +110,8 @@ shows the home folder. Snapshots and foreign disks are not in it yet.
 The first version exists (2026-12-24): `apps/picture-viewer`, called Pictures in the menu. It shows one PNG or
 JPEG file that the user picks in the system's dialog, as large as fits the window. The app has no network
 and sees no other file, so the decoders run in the app itself. Limits: files up to 32 MiB, 24.5 megapixels
-and 16,384 pixels a side. Not yet: zoom, the next picture in the folder, turning a photo as its camera
-says, other formats, and opening a picture from Files
-([#759](https://github.com/PsychoTed/Toren-OS/issues/759)).
+and 16,384 pixels a side. A double click in Files opens a picture here. Not yet: zoom, the next picture in the
+folder, turning a photo as its camera says, and other formats.
 
 ### Text editor
 

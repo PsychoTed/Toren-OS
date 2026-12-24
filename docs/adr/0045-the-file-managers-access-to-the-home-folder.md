@@ -41,8 +41,11 @@ Three ways were considered. John chose the first.
    server, each a transaction.
 7. **What a double click does.** A folder opens in place. A file opens in the app for its type, and that
    app gets that one file and nothing else, as if the user had picked it in the dialog. The content decides
-   nothing: a file is never run because of its name or its bytes. Until an app can receive a file this
-   way, Files says that no app can open it (GUI-172, issue #759).
+   nothing: a file is never run because of its name or its bytes. Files sends only the path. The
+   compositor picks the app from the manifests (`opens`), by the last extension of the name, so Files can
+   neither name an app nor pass it anything. The powerbox grants the file to that app, read only, and
+   refuses the apps' data and the trash. A name can lie, so the app checks the content itself and says when
+   it is something else. Without an app for the type, Files says so (GUI-172, issue #759).
 8. **Starting a program from Files.** An installed app starts directly, as from the Apps menu. A program
    that is not installed starts locked in: no network and none of the user's files, except those the user
    picks for it in the dialog. The sandbox is the protection. A question the first time such a program

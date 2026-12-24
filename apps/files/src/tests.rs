@@ -451,6 +451,7 @@ fn a_double_click_opens_a_folder_and_never_runs_a_file() {
     };
     for (name, says) in [
         ("b.txt", "No app can open “b.txt” yet."),
+        ("b.txt", "“b.txt” could not be opened."),
         (
             "old",
             "This is a link made by a Linux program. Files does not follow links.",
@@ -459,6 +460,20 @@ fn a_double_click_opens_a_folder_and_never_runs_a_file() {
         let (x, y) = row(&window, name);
         window.click_at(x, y);
         window.click_at(x, y);
+        // The system answers for the file: Files names it and nothing else.
+        let wanted = window.ui.take_pick();
+        assert_eq!(wanted.is_some(), name == "b.txt");
+        if let Some(wanted) = wanted {
+            assert!(wanted.in_app && !wanted.write && !wanted.home);
+            assert_eq!(wanted.name, "b.txt");
+            window
+                .ui
+                .set_opened_in_app(Err(if says.starts_with("No app") {
+                    PickError::NoApp
+                } else {
+                    PickError::Busy
+                }));
+        }
         assert_eq!(
             (window.status().as_str(), window.folder().as_str()),
             (says, "")
@@ -468,6 +483,7 @@ fn a_double_click_opens_a_folder_and_never_runs_a_file() {
     window.select("Documents");
     window.tap(ENTER);
     assert_eq!(window.folder(), "Documents");
+    assert!(window.ui.take_pick().is_none());
 }
 
 #[test]

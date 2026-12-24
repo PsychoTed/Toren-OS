@@ -18,9 +18,24 @@ pub struct App {
     /// launcher"); the kernel gives no more. [`GRANT_HOME`] is not for the
     /// kernel: the powerbox acts on it.
     pub grants: u32,
+    /// The file types it opens from Files, as lower-case extensions.
+    pub opens: &'static [&'static str],
 }
 
 include!(concat!(env!("OUT_DIR"), "/apps.rs"));
+
+/// The app for the file at `path`, in [`APPS`]: by the last extension of its
+/// name. The name only chooses who shows the file. An app gets it as data,
+/// to read, and decides from the content whether it can.
+pub fn opener(path: &str) -> Option<usize> {
+    let name = path.rsplit('/').next()?;
+    let (stem, extension) = name.rsplit_once('.')?;
+    if stem.is_empty() {
+        return None;
+    }
+    APPS.iter()
+        .position(|app| app.opens.iter().any(|t| t.eq_ignore_ascii_case(extension)))
+}
 
 /// The launch request for app `index`: grant bits, then the module name.
 /// Returns the used length of `out`.
@@ -62,6 +77,31 @@ mod tests {
                 row,
                 Row::Entry { label, target: Target::Permissions(id), .. } if *id == app.id && *label == app.label
             )));
+        }
+    }
+
+    #[test]
+    fn a_name_chooses_the_app_and_only_by_its_last_extension() {
+        let pictures = APPS.iter().position(|a| a.id == "picture-viewer");
+        assert!(pictures.is_some());
+        for path in [
+            "a.png",
+            "Photos/2026/IMG 1.JPG",
+            "x.tar.jpeg",
+            ".hidden.png",
+        ] {
+            assert_eq!(opener(path), pictures, "{path}");
+        }
+        for path in [
+            "",
+            "png",
+            ".png",
+            "a.png/b",
+            "a.png.exe",
+            "a.",
+            "photos.png/",
+        ] {
+            assert_eq!(opener(path), None, "{path}");
         }
     }
 

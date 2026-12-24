@@ -9,7 +9,7 @@
 //! exited app's grants away the moment the compositor reports it, so that
 //! never waits behind an open dialog or page.
 
-use crate::appdata::{APP_DATA, HOME, app_data_path, never_granted};
+use crate::appdata::{APP_DATA, HOME, app_data_path, home_file, never_granted};
 use crate::dialog::{self, Dialog, Entry, Folders, Outcome};
 use crate::page::{self, GRANT_FILES_RW, GRANT_HOME, Grants, Page};
 use crate::state::{Session, Shared};
@@ -300,6 +300,9 @@ fn pick(
         recent(link, ctx, job, write_off, pause);
         return PickEnd::Done;
     }
+    if request.kind == PickKind::OpenInApp {
+        return open_in_app(link, ctx, job, pause);
+    }
     let Some(window) = window else {
         return PickEnd::Unavailable;
     };
@@ -363,6 +366,45 @@ fn app_data(link: &Endpoint, ctx: &mut Ctx<'_>, job: &Job<'_>, pause: Notificati
         Err(Some(FileError::Locked)) => PickEnd::Unavailable,
         Err(why) => {
             let _ = libtoren::debug_write("powerbox: app data failed: ");
+            let _ = libtoren::debug_write(why.map_or("compositor", FileError::text));
+            let _ = libtoren::debug_write("\n");
+            PickEnd::Unavailable
+        }
+    }
+}
+
+/// A file that the user opened in Files (ADR-0045 section 7): the app for its
+/// type gets that one file, read only. The path came from Files, which may do
+/// no more this way than it can with its own grant on the home.
+fn open_in_app(link: &Endpoint, ctx: &mut Ctx<'_>, job: &Job<'_>, pause: Notification) -> PickEnd {
+    let (asker_off, _) = ctx.switches(job.texts.label);
+    let Some(path) = home_file(job.texts.name).filter(|_| !asker_off) else {
+        return PickEnd::NotAllowed;
+    };
+    let files = ctx.files;
+    let offered = offer(
+        link,
+        files,
+        job.serial,
+        ObjectKind::File,
+        None,
+        pause,
+        || {
+            let granted = files.grant(&path, Access::Read, job.app)?;
+            if granted.kind != Kind::File {
+                let _ = files.revoke(granted.id);
+                return Err(FileError::Denied);
+            }
+            Ok(granted)
+        },
+    );
+    match offered {
+        Ok(given) => {
+            ctx.record(job, &given, false, false);
+            PickEnd::Done
+        }
+        Err(why) => {
+            let _ = libtoren::debug_write("powerbox: open from Files failed: ");
             let _ = libtoren::debug_write(why.map_or("compositor", FileError::text));
             let _ = libtoren::debug_write("\n");
             PickEnd::Unavailable

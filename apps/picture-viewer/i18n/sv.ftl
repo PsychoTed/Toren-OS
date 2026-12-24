@@ -7,3 +7,4 @@ too-large = ”{ $name }” är för stor för att visas.
 damaged = ”{ $name }” är skadad och kan inte visas.
 not-read = ”{ $name }” gick inte att läsa.
 no-dialog = Fildialogen är inte tillgänglig just nu.
+not-opened = Filen kunde inte öppnas.

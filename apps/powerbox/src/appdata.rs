@@ -38,3 +38,9 @@ pub(crate) fn never_granted(path: &[u8]) -> bool {
         .any(|closed| under(closed, path) || under(path, closed))
         || path == b"/"
 }
+
+/// The file at `path` below the home, or `None` for a place no app gets.
+pub(crate) fn home_file(path: &str) -> Option<Vec<u8>> {
+    let whole = [HOME, b"/", path.as_bytes()].concat();
+    (toren_gui_proto::pick::valid_path(path) && !never_granted(&whole)).then_some(whole)
+}

@@ -95,6 +95,48 @@ def colours(toren):
     return red, blue
 
 
+def double_click(toren, name):
+    """A double click on the entry `name` in Files."""
+    def row(nodes):
+        return next((n for n in nodes if n.role == "ListItem" and n.name.startswith(name)), None)
+    toren.app = "files"
+    target = row(toren.wait(lambda nodes: row(nodes) is not None))
+    toren.click(target)
+    toren.click(target)
+
+
+def files_opens(toren):
+    """A double click in Files (ADR-0045 section 7)."""
+    toren.launch("files")
+    toren.home()
+    double_click(toren, "aac.bin")
+    toren.wait_for("Status", "No app can open “aac.bin” yet.")
+    print("Pictures: Files says when no app opens a type")
+    # The name says a picture, the content does not: data to read, never run.
+    double_click(toren, "aab.png")
+    toren.app = "picture-viewer"
+    toren.wait_for("Status", "“aab.png” is not a PNG or JPEG picture.")
+    # Back to Files, and the same with the keyboard: `aaa.jpg` is its first row.
+    toren.key("alt", "tab")
+    toren.key("home")
+    toren.key("ret")
+    toren.app = "picture-viewer"
+    toren.wait_for("Label", "48 × 32")
+    toren.wait_for("Window", "aaa.jpg")
+    print("Pictures: a double click in Files opens the file here, and only as data")
+
+
+def fill_home(toren):
+    """Put the files of the other disk in the home."""
+    # The home folder is made when it is first needed.
+    mark = len(toren.transcript)
+    toren.shell("mkdir /user")
+    wait_text(toren, mark, b"toren:/>")
+    copy(toren, "PHOTO.JPG", "aaa.jpg")
+    copy(toren, "TEXT.PNG", "aab.png")
+    copy(toren, "TEXT.PNG", "aac.bin")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("iso")
@@ -108,12 +150,7 @@ def main():
         devices = ["-drive", f"if=none,id=photos,format=raw,file={disk}",
                    "-device", "ide-hd,bus=ide.0,drive=photos", "-boot", "order=d"]
         with Toren(options.iso, qemu=options.qemu, devices=devices) as toren:
-            # The home folder is made when it is first needed.
-            mark = len(toren.transcript)
-            toren.shell("mkdir /user")
-            wait_text(toren, mark, b"toren:/>")
-            copy(toren, "PHOTO.JPG", "aaa.jpg")
-            copy(toren, "TEXT.PNG", "aab.png")
+            fill_home(toren)
             # From the Apps menu: only the launcher's apps get the dialog.
             toren.launch("picture-viewer")
             assert max(colours(toren)) < 1000
@@ -127,6 +164,9 @@ def main():
             pick(toren, 1)
             toren.wait_for("Status", "“aab.png” is not a PNG or JPEG picture.")
             print("Pictures: a file that is no picture says so")
+        with Toren(options.iso, qemu=options.qemu, devices=devices) as toren:
+            fill_home(toren)
+            files_opens(toren)
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ use super::{
 use libtoren::Error;
 use toren_gui_proto::{
     ClientMessage, CloseDecision, CompositorEvent, CompositorMessage, Damage, ObjectKind, Output,
-    Page, PickEnd, PickRequest, PointerEvent, Rejection, SizeSpec, Title, WindowAction,
+    Page, PickEnd, PickKind, PickRequest, PointerEvent, Rejection, SizeSpec, Title, WindowAction,
     WindowState,
     control::{Request, Session},
     pick::MAX_PICK_NAME_BYTES,
@@ -407,8 +407,9 @@ pub enum CopyResult {
 /// The results of picks waiting for their window to read them
 /// (`FileChosen`, `PickEnded`), oldest first per window. A window has at
 /// most one pick open and none while results of an earlier one wait, and
-/// a pick has at most one `FileChosen`, so two entries per window fit.
-const RESULTS: usize = 16;
+/// a pick has at most one `FileChosen`, so two entries per window fit, and
+/// two more for a window that started with a file from Files.
+const RESULTS: usize = 32;
 
 struct PickResult<T> {
     client: u64,
@@ -416,6 +417,8 @@ struct PickResult<T> {
     /// `None` for `PickEnded`.
     chosen: Option<(ObjectKind, T)>,
     ended: PickEnd,
+    /// Of a pick the window did not ask for (`OpenInApp`).
+    given: bool,
     name: [u8; MAX_PICK_NAME_BYTES],
     name_len: u8,
 }
@@ -545,7 +548,7 @@ impl<T> Compositor<T> {
         name: &str,
         handle: T,
     ) -> Result<(), Failure> {
-        let client = self.picker.job(serial).ok_or(Failure::Unknown)?.client;
+        let job = *self.picker.job(serial).ok_or(Failure::Unknown)?;
         if name.is_empty() || name.len() > MAX_PICK_NAME_BYTES {
             return Err(Failure::Malformed);
         }
@@ -555,9 +558,10 @@ impl<T> Compositor<T> {
         let mut stored = [0; MAX_PICK_NAME_BYTES];
         stored[..name.len()].copy_from_slice(name.as_bytes());
         self.queue(PickResult {
-            client,
+            client: job.client,
             serial,
             chosen: Some((kind, handle)),
+            given: job.request.kind == PickKind::OpenInApp,
             ended: PickEnd::Done,
             name: stored,
             name_len: name.len() as u8,
@@ -572,6 +576,7 @@ impl<T> Compositor<T> {
             serial,
             chosen: None,
             ended: reason,
+            given: job.request.kind == PickKind::OpenInApp,
             name: [0; MAX_PICK_NAME_BYTES],
             name_len: 0,
         })
@@ -584,16 +589,18 @@ impl<T> Compositor<T> {
         let mut count = 0;
         self.picker.set_powerbox(connected, |job| {
             if let Some(slot) = ended.get_mut(count) {
-                *slot = Some((job.client, job.serial));
+                let given = job.request.kind == PickKind::OpenInApp;
+                *slot = Some((job.client, job.serial, given));
                 count += 1;
             }
         });
-        for (client, serial) in ended.into_iter().flatten() {
+        for (client, serial, given) in ended.into_iter().flatten() {
             let _ = self.queue(PickResult {
                 client,
                 serial,
                 chosen: None,
                 ended: PickEnd::Unavailable,
+                given,
                 name: [0; MAX_PICK_NAME_BYTES],
                 name_len: 0,
             });
@@ -787,7 +794,12 @@ impl<T> Compositor<T> {
             // window, then the powerbox draws the dialog.
             Request::Pick(request) => {
                 let recent = client.answers_input(now);
-                let admitted = if self.has_pick_result(client.id) {
+                // A result of a pick it did not ask for (`OpenInApp`) may wait.
+                let waits = self
+                    .result_index(client.id)
+                    .and_then(|index| self.results[index].as_ref())
+                    .is_some_and(|result| !result.given);
+                let admitted = if waits {
                     Err(Rejection::PickerBusy)
                 } else {
                     self.picker.admit(client.id, client.app, recent, &request)
@@ -795,7 +807,11 @@ impl<T> Compositor<T> {
                 let event = match admitted {
                     Ok(serial) => {
                         reply.pick = Some(request);
-                        CompositorEvent::PickStarted { serial }
+                        if request.kind == PickKind::OpenInApp {
+                            CompositorEvent::StateRequested
+                        } else {
+                            CompositorEvent::PickStarted { serial }
+                        }
                     }
                     Err(reason) => CompositorEvent::Rejected(reason),
                 };

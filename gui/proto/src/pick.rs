@@ -24,6 +24,9 @@ pub const MAX_FILTER_LABEL_BYTES: usize = 64;
 pub const MAX_FILTER_BYTES: usize = 64;
 pub const MAX_EXTENSIONS: usize = 8;
 const MAX_EXTENSION_BYTES: usize = 16;
+/// The longest path of [`PickKind::OpenInApp`] in bytes. With the longest
+/// label it fills what the longest other request does.
+pub const MAX_PICK_PATH_BYTES: usize = MAX_PICK_NAME_BYTES + MAX_FILTER_BYTES;
 
 /// A valid file or folder name: 1-255 bytes, not `.` or `..`, no `/` and
 /// no NUL (the TFS rule).
@@ -33,6 +36,12 @@ pub fn valid_name(name: &str) -> bool {
         && name != "."
         && name != ".."
         && !name.bytes().any(|b| b == b'/' || b == 0)
+}
+
+/// A valid path below the home: names ([`valid_name`]) with single slashes
+/// between them, so it never starts at the root or climbs with `..`.
+pub fn valid_path(path: &str) -> bool {
+    path.len() <= MAX_PICK_PATH_BYTES && path.split('/').all(valid_name)
 }
 
 /// A valid extension list: empty, or 1-8 extensions of 1-16 of `a-z`,
@@ -71,6 +80,13 @@ pub enum PickKind {
     /// `FileChosen` folder named after the place the user chose in the Apps
     /// menu (`documents`), or `home`.
     Home = 47,
+    /// Op 51 (protocol 18): open a file of the home in the app for its type,
+    /// which gets that one file, read only, as if the user had picked it
+    /// (ADR-0045 section 7). Only for an app with the grant `home`. The name
+    /// is the path below the home. The compositor chooses the app. The
+    /// answer is `StateRequested` or a rejection, never `PickStarted`: the
+    /// file goes to the other app, unasked, as one more pick there.
+    OpenInApp = 51,
 }
 
 impl PickKind {
@@ -82,13 +98,22 @@ impl PickKind {
             38 => Self::RecentFiles,
             44 => Self::AppData,
             47 => Self::Home,
+            51 => Self::OpenInApp,
             _ => return None,
         })
     }
 
-    /// A dialog the user sees, so only in answer to a user action.
+    /// A dialog the user sees.
     pub fn shows_dialog(self) -> bool {
-        !matches!(self, Self::RecentFiles | Self::AppData | Self::Home)
+        !matches!(
+            self,
+            Self::RecentFiles | Self::AppData | Self::Home | Self::OpenInApp
+        )
+    }
+
+    /// Only in answer to a user action: a dialog, or another app's window.
+    pub fn needs_input(self) -> bool {
+        self.shows_dialog() || self == Self::OpenInApp
     }
 }
 
@@ -151,6 +176,14 @@ impl PickRequest {
         }
     }
 
+    pub const fn open_in_app() -> Self {
+        Self {
+            kind: PickKind::OpenInApp,
+            write: false,
+            multiple: false,
+        }
+    }
+
     /// The combinations the protocol allows, with these texts.
     pub fn valid(&self, texts: &PickTexts<'_>) -> bool {
         let filter = valid_filter(texts.filter)
@@ -170,6 +203,16 @@ impl PickRequest {
             // The name is the compositor's word to the powerbox: a place.
             PickKind::Home => {
                 self.write && !self.multiple && (no_name || valid_name(texts.name)) && no_filter
+            }
+            // The label is the compositor's word to the powerbox: the ID of
+            // the app that asked.
+            PickKind::OpenInApp => {
+                !self.write
+                    && !self.multiple
+                    && valid_path(texts.name)
+                    && texts.filter.is_empty()
+                    && texts.label.len() <= MAX_FILTER_LABEL_BYTES
+                    && !texts.label.chars().any(char::is_control)
             }
         }
     }

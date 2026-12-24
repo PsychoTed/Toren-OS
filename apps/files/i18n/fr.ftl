@@ -65,6 +65,7 @@ links-skipped = Copié, mais sans { $n ->
    *[other] { $n } liens
 }.
 no-app = Aucune appli ne peut encore ouvrir « { $name } ».
+not-opened = Impossible d’ouvrir « { $name } ».
 link-closed = C’est un lien créé par un programme Linux. Fichiers ne suit pas les liens.
 
 error-not-found = Il n’est plus là.

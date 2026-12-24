@@ -70,6 +70,16 @@ impl Texts {
 /// process, only its grant rows wait for the powerbox's next cleanup.
 const GONE: usize = 16;
 
+/// A file that Files asked to open in the app for its type (`OpenInApp`),
+/// until that app's window is there or the start failed.
+struct Opening {
+    texts: Texts,
+    /// The app to start, in `APPS`.
+    index: usize,
+    /// The app that asked.
+    from: &'static str,
+}
+
 /// Launch grant bits (docs/ABI.md, "Session launcher"), from `app.conf`.
 pub const GRANT_FILES: u32 = 1 << 2;
 pub const GRANT_FILES_RW: u32 = 1 << 3;
@@ -154,6 +164,7 @@ pub struct Picker {
     gone_len: usize,
     closing: [Option<Closing>; JOBS],
     pages: [Option<Page>; PAGES],
+    opening: Option<Opening>,
 }
 
 impl Picker {
@@ -168,6 +179,7 @@ impl Picker {
             gone_len: 0,
             closing: [None; JOBS],
             pages: [None; PAGES],
+            opening: None,
         }
     }
 
@@ -324,10 +336,10 @@ impl Picker {
         // no manifest grant, but never a window the session started itself.
         let allowed = match request.kind {
             PickKind::AppData => app.is_some(),
-            PickKind::Home => grants & GRANT_HOME != 0,
+            PickKind::Home | PickKind::OpenInApp => grants & GRANT_HOME != 0,
             _ => grants & GRANT_FILES != 0 && (!needs_rw || grants & GRANT_FILES_RW != 0),
         };
-        if !allowed || (request.kind.shows_dialog() && !input_recent) {
+        if !allowed || (request.kind.needs_input() && !input_recent) {
             return Err(Rejection::NotAllowed);
         }
         if self.active(client).is_some() {
@@ -339,12 +351,65 @@ impl Picker {
         if self.jobs.iter().all(Option::is_some) {
             return Err(Rejection::PickerBusy);
         }
+        if request.kind == PickKind::OpenInApp {
+            if self.opening.is_some() {
+                return Err(Rejection::PickerBusy);
+            }
+            if crate::apps::opener(self.staged.get().name).is_none() {
+                return Err(Rejection::NoApp);
+            }
+        }
         Ok(self.next_serial)
+    }
+
+    /// The app to start for a file from Files, in `APPS`.
+    pub fn opening(&self) -> Option<usize> {
+        self.opening.as_ref().map(|opening| opening.index)
+    }
+
+    /// That app could not start: the file goes nowhere.
+    pub fn cancel_opening(&mut self) {
+        self.opening = None;
+    }
+
+    /// That app runs in window `client`: the powerbox gives it the file, as
+    /// a pick of its own.
+    pub fn opened(&mut self, client: u64, app: AppIdentity) {
+        let Some(opening) = self.opening.take() else {
+            return;
+        };
+        self.staged = opening.texts;
+        let request = PickRequest::open_in_app();
+        if let Some(index) = self.add(client, app, request) {
+            // The compositor's word for who asked, whatever that app sent.
+            let mut texts = Texts::NONE;
+            texts.store(&PickTexts {
+                label: opening.from,
+                ..self.texts[index].get()
+            });
+            self.texts[index] = texts;
+        }
     }
 
     /// Record an admitted pick after its `PickStarted` was delivered,
     /// with the texts staged by [`Self::stage_texts`].
+    /// For `OpenInApp` the app for the file must start first ([`Self::opened`]).
     pub fn start(&mut self, client: u64, app: AppIdentity, request: PickRequest) -> Option<u64> {
+        if request.kind == PickKind::OpenInApp {
+            let texts = core::mem::replace(&mut self.staged, Texts::NONE);
+            let index = crate::apps::opener(texts.get().name)?;
+            self.opening = Some(Opening {
+                texts,
+                index,
+                from: app.id,
+            });
+            return None;
+        }
+        let index = self.add(client, app, request)?;
+        self.jobs[index].map(|job| job.serial)
+    }
+
+    fn add(&mut self, client: u64, app: AppIdentity, request: PickRequest) -> Option<usize> {
         let serial = self.next_serial;
         let index = self.jobs.iter().position(Option::is_none)?;
         self.jobs[index] = Some(Job {
@@ -370,12 +435,16 @@ impl Picker {
             self.texts[index].store(&place);
         }
         self.next_serial += 1;
-        Some(serial)
+        Some(index)
     }
 
-    /// The window's open pick.
+    /// The pick the window asked for. A file it was started with
+    /// (`OpenInApp`) does not count: it asked for nothing.
     pub fn active(&self, client: u64) -> Option<&Job> {
-        self.jobs.iter().flatten().find(|job| job.client == client)
+        self.jobs
+            .iter()
+            .flatten()
+            .find(|job| job.client == client && job.request.kind != PickKind::OpenInApp)
     }
 
     /// The oldest pick the powerbox has not seen yet, marked as seen. Without
@@ -399,11 +468,15 @@ impl Picker {
         Some(job)
     }
 
-    /// The window closed or its app exited: its pick ends, and its dialog
+    /// The window closed or its app exited: its picks end, and its dialog
     /// window goes (the powerbox sees it close and cancels).
     pub fn close_window(&mut self, client: u64) -> Option<Job> {
-        let serial = self.active(client)?.serial;
-        self.end(serial)
+        let asked = self.active(client).map(|job| job.serial);
+        let given = self.jobs.iter().flatten().find(|job| job.client == client);
+        if let Some(serial) = given.map(|job| job.serial).filter(|s| Some(*s) != asked) {
+            self.end(serial);
+        }
+        self.end(asked?)
     }
 
     /// The powerbox connected or went away. Going away ends every pick;
@@ -413,6 +486,7 @@ impl Picker {
         if !connected {
             self.gone_len = 0;
             self.pages = [None; PAGES];
+            self.opening = None;
             for index in 0..JOBS {
                 if let Some(job) = self.jobs[index].take() {
                     self.ended(&job);
@@ -730,5 +804,80 @@ mod tests {
             picker.admit(1, Some(EDITOR), true, &OPEN),
             Err(Rejection::Unavailable)
         );
+    }
+
+    #[test]
+    fn a_file_from_files_goes_to_the_app_for_its_type_and_to_no_other() {
+        let mut picker = connected();
+        let open = PickRequest::open_in_app();
+        let files = AppIdentity {
+            grants: GRANT_HOME,
+            id: "files",
+            ..EDITOR
+        };
+        let path = |name| PickTexts {
+            name,
+            ..PickTexts::NONE
+        };
+        picker.stage_texts(&path("Photos/a.png"));
+        // Only the file manager, and only right after a click or key.
+        assert_eq!(
+            picker.admit(1, Some(EDITOR), true, &open),
+            Err(Rejection::NotAllowed)
+        );
+        assert_eq!(
+            picker.admit(1, Some(files), false, &open),
+            Err(Rejection::NotAllowed)
+        );
+        picker.stage_texts(&path("Photos/a.exe"));
+        assert_eq!(
+            picker.admit(1, Some(files), true, &open),
+            Err(Rejection::NoApp)
+        );
+        picker.stage_texts(&path("Photos/a.png"));
+        assert!(picker.admit(1, Some(files), true, &open).is_ok());
+        assert_eq!(picker.start(1, files, open), None);
+        // Nothing for the powerbox before the other app runs.
+        assert!(picker.next_undispatched(true).is_none());
+        assert_eq!(picker.opening(), crate::apps::opener("a.png"));
+        picker.stage_texts(&path("b.png"));
+        assert_eq!(
+            picker.admit(1, Some(files), true, &open),
+            Err(Rejection::PickerBusy)
+        );
+        let viewer = AppIdentity {
+            instance: 9,
+            ..EDITOR
+        };
+        picker.opened(2, viewer);
+        assert_eq!(picker.opening(), None);
+        let job = picker.next_undispatched(false).unwrap();
+        assert_eq!((job.client, job.app, job.request), (2, 9, open));
+        let texts = picker.texts(job.serial).unwrap();
+        assert_eq!((texts.name, texts.label), ("Photos/a.png", "files"));
+        // The app may ask for a pick of its own meanwhile; both end with it.
+        assert!(picker.admit(2, Some(viewer), true, &OPEN).is_ok());
+        picker.stage_texts(&PickTexts::NONE);
+        let own = picker.start(2, viewer, OPEN).unwrap();
+        assert!(picker.mark_chosen(job.serial) && !picker.mark_chosen(job.serial));
+        picker.close_window(2);
+        assert!(picker.job(own).is_none() && picker.job(job.serial).is_none());
+    }
+
+    #[test]
+    fn an_app_that_did_not_start_gets_no_file() {
+        let mut picker = connected();
+        let files = AppIdentity {
+            grants: GRANT_HOME,
+            ..EDITOR
+        };
+        picker.stage_texts(&PickTexts {
+            name: "a.png",
+            ..PickTexts::NONE
+        });
+        picker.start(1, files, PickRequest::open_in_app());
+        picker.cancel_opening();
+        picker.opened(2, EDITOR);
+        assert!(picker.next_undispatched(true).is_none());
     }
 }

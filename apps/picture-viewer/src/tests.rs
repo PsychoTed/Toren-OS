@@ -165,3 +165,15 @@ fn a_file_that_cannot_be_shown_says_so_in_every_language() {
         assert!(names(&ui, SemanticRole::Status).is_empty());
     }
 }
+
+#[test]
+fn a_picture_opened_in_files_shows_without_a_question() {
+    let mut ui = viewer("en");
+    ui.set_file_opened(Ok(PickedFile::new("a.jpg", File(BASELINE.to_vec()))));
+    assert_eq!(ui.title(), "a.jpg");
+    ui.set_file_opened(Err(PickError::Failed));
+    assert_eq!(
+        names(&ui, SemanticRole::Status),
+        ["The file could not be opened."]
+    );
+}

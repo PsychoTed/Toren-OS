@@ -1,6 +1,6 @@
 # GUI control protocol
 
-Protocol 2, version 17, with the 16-byte little-endian IPC header. Length counts
+Protocol 2, version 18, with the 16-byte little-endian IPC header. Length counts
 bytes after the header. Flags and padding are zero. The first eight payload
 bytes carry the connection generation.
 
@@ -292,6 +292,7 @@ for exactly the chosen object.
 | 38 | Client to compositor | RecentFiles | as 35 |
 | 44 | Client to compositor | AppData | as 35 (protocol 13) |
 | 47 | Client to compositor | Home | as 35 (protocol 15) |
+| 51 | Client to compositor | OpenInApp | as 35, read only, name = the path below the home, at most 319 bytes (protocol 18) |
 | 39 | Compositor to client | PickStarted | serial u64 (nonzero) |
 | 40 | Compositor to client | FileChosen | serial u64, kind u32 (File 0, Folder 1), name length u32, then the name; one capability in IPC slot zero |
 | 41 | Compositor to client | PickEnded | serial u64, reason u64 (Done 0, Cancelled 1, NotAllowed 2, Unavailable 3) |

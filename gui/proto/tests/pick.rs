@@ -39,6 +39,7 @@ fn roundtrip_client(request: PickRequest, texts: &PickTexts<'_>) -> Vec<u8> {
 fn every_pick_kind_roundtrips_with_its_own_op() {
     let longest = "n".repeat(MAX_PICK_NAME_BYTES);
     let label = "l".repeat(64);
+    let path = format!("{longest}/{}", "p".repeat(63));
     let cases = [
         (PickRequest::open_file(false, false), PickTexts::NONE),
         (
@@ -58,6 +59,8 @@ fn every_pick_kind_roundtrips_with_its_own_op() {
         (PickRequest::open_folder(true), PickTexts::NONE),
         (PickRequest::recent_files(), PickTexts::NONE),
         (PickRequest::app_data(), PickTexts::NONE),
+        (PickRequest::open_in_app(), texts("Photos/a.png", "", "")),
+        (PickRequest::open_in_app(), texts(&path, "files", "")),
         (PickRequest::home(), PickTexts::NONE),
         (PickRequest::home(), texts("documents", "", "")),
     ];
@@ -361,4 +364,24 @@ fn pick_kinds_match_their_ops() {
         assert_eq!(kind as u32, op);
         assert_eq!(kind.shows_dialog(), op != 38);
     }
+}
+
+#[test]
+fn a_file_for_another_app_is_a_plain_path_below_the_home() {
+    let open = PickRequest::open_in_app();
+    let long = "n/".repeat(160);
+    for path in ["", "/a", "a/", "a//b", "..", "a/../b", "./a", "a\0b", &long] {
+        assert!(!open.valid(&texts(path, "", "")), "{path:?}");
+    }
+    assert!(!open.valid(&texts("a.png", "", "png")));
+    assert!(
+        !PickRequest {
+            write: true,
+            ..open
+        }
+        .valid(&texts("a.png", "", ""))
+    );
+    // No dialog, but still only in answer to the user.
+    assert!(!open.kind.shows_dialog() && open.kind.needs_input());
+    assert!(!PickKind::Home.needs_input());
 }

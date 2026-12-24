@@ -206,6 +206,12 @@ pub enum Task {
     /// gets [`PickError::NotAllowed`]. The answer comes to
     /// [`App::home_opened`]. Ignored while a pick is open.
     OpenHome,
+    /// Open the file at this path below the home in the app for its type,
+    /// which gets that one file, read only. Only for the file manager, as
+    /// [`Task::OpenHome`], and straight from the click or key, as
+    /// [`Task::OpenFile`]. The answer comes to [`App::opened_in_app`].
+    /// Ignored while a pick is open.
+    OpenInApp(String),
 }
 
 /// An application.
@@ -421,6 +427,12 @@ pub trait App {
         None
     }
 
+    /// The answer to [`Task::OpenInApp`], once each time: the app for the
+    /// file starts, or why not. How it went there, that app shows.
+    fn opened_in_app(&self, _result: Result<(), PickError>) -> Option<Self::Message> {
+        None
+    }
+
     /// The answer to [`Task::OpenHome`], once each time.
     fn home_opened(&self, _result: Result<Home, PickError>) -> Option<Self::Message> {
         None
@@ -583,6 +595,7 @@ enum Pick {
     /// The backend has it and owes the app an answer.
     Open {
         home: bool,
+        in_app: bool,
     },
 }
 
@@ -902,8 +915,18 @@ impl<A: App> Ui<A> {
             Task::ScrollTo(id, row) => self.scroll(&WidgetKey::Id(id), row),
             Task::OpenFile(open) => self.ask_file(false, open.write, String::new(), open.filter),
             Task::SaveFile(save) => self.ask_file(true, true, save.name, save.filter),
+            Task::OpenInApp(path) => self.ask(WantedPick {
+                home: false,
+                in_app: true,
+                save: false,
+                write: false,
+                name: path,
+                label: String::new(),
+                extensions: &[],
+            }),
             Task::OpenHome => self.ask(WantedPick {
                 home: true,
+                in_app: false,
                 save: false,
                 write: false,
                 name: String::new(),
@@ -921,6 +944,7 @@ impl<A: App> Ui<A> {
         });
         self.ask(WantedPick {
             home: false,
+            in_app: false,
             save,
             write,
             name,
@@ -941,7 +965,10 @@ impl<A: App> Ui<A> {
     pub fn take_pick(&mut self) -> Option<WantedPick> {
         match core::mem::replace(&mut self.pick, Pick::None) {
             Pick::Wanted(wanted) => {
-                self.pick = Pick::Open { home: wanted.home };
+                self.pick = Pick::Open {
+                    home: wanted.home,
+                    in_app: wanted.in_app,
+                };
                 Some(wanted)
             }
             other => {
@@ -955,12 +982,16 @@ impl<A: App> Ui<A> {
     /// Ignored if none is open. An error may also be the home's, so that a
     /// backend can end any pick without knowing which it was.
     pub fn set_file_picked(&mut self, result: Result<PickedFile, PickError>) {
-        let home = match self.pick {
-            Pick::Open { home } => home,
-            _ => return,
+        let Pick::Open { home, in_app } = self.pick else {
+            return;
         };
+        let failed =
+            |result: Result<PickedFile, PickError>| result.err().unwrap_or(PickError::Failed);
         if home {
-            return self.set_home_opened(Err(result.err().unwrap_or(PickError::Failed)));
+            return self.set_home_opened(Err(failed(result)));
+        }
+        if in_app {
+            return self.set_opened_in_app(Err(failed(result)));
         }
         // Before the app hears it, so that it may ask again.
         self.pick = Pick::None;
@@ -969,10 +1000,30 @@ impl<A: App> Ui<A> {
         }
     }
 
+    /// A file the user opened in Files with this app (`opens` in its
+    /// manifest): [`App::file_picked`] hears it, though it did not ask.
+    pub fn set_file_opened(&mut self, result: Result<PickedFile, PickError>) {
+        if let Some(message) = self.app.file_picked(result) {
+            self.send(message);
+        }
+    }
+
+    /// The answer to [`Task::OpenInApp`] ([`App::opened_in_app`]). Ignored
+    /// if the app does not wait for it.
+    pub fn set_opened_in_app(&mut self, result: Result<(), PickError>) {
+        if !matches!(self.pick, Pick::Open { in_app: true, .. }) {
+            return;
+        }
+        self.pick = Pick::None;
+        if let Some(message) = self.app.opened_in_app(result) {
+            self.send(message);
+        }
+    }
+
     /// The answer to [`Task::OpenHome`] ([`App::home_opened`]). Ignored if
     /// the app does not wait for it.
     pub fn set_home_opened(&mut self, result: Result<Home, PickError>) {
-        if !matches!(self.pick, Pick::Open { home: true }) {
+        if !matches!(self.pick, Pick::Open { home: true, .. }) {
             return;
         }
         self.pick = Pick::None;
