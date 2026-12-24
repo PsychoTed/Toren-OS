@@ -41,14 +41,37 @@ const SAME: u64 = 2_000_000;
 const REAL_OFFSET: u64 = 24;
 const REAL_UNTIL: u64 = 32;
 
-/// `rate` as a multiplier and a shift: `counted * multiplier >> shift` is the time in nanoseconds. As exact as 64 bits
-/// allow, so that it agrees with the host's own division for as long as a machine runs.
-fn scale(rate: u64) -> Option<(u64, u32)> {
-    (32..64).rev().find_map(|shift| {
-        let wide = 1_000_000_000_u128.checked_shl(shift)?;
-        let multiplier = wide.checked_div(rate.into())?;
-        Some((u64::try_from(multiplier).ok()?, shift))
-    })
+/// The monotonic clock, computed from the counter.
+#[derive(Clone, Copy, Debug)]
+pub struct CounterClock {
+    at_zero: u64,
+    /// `counted * multiplier >> shift` is the time in nanoseconds. As exact as 64 bits allow, so that it agrees with the
+    /// host's own division for as long as a machine runs.
+    multiplier: u64,
+    shift: u32,
+}
+
+impl CounterClock {
+    /// `None` for a rate that is no rate.
+    pub fn new(counter: ProcessorCounter) -> Option<CounterClock> {
+        let ProcessorCounter { at_zero, rate } = counter;
+        (32..64).rev().find_map(|shift| {
+            let wide = 1_000_000_000_u128.checked_shl(shift)?;
+            let multiplier = u64::try_from(wide.checked_div(rate.into())?).ok()?;
+            Some(CounterClock {
+                at_zero,
+                multiplier,
+                shift,
+            })
+        })
+    }
+
+    /// The time when the counter has this value. The functions in `vdso.s` compute the same.
+    pub fn nanoseconds(&self, counter: u64) -> u64 {
+        let counted = u128::from(counter.saturating_sub(self.at_zero));
+        let time = counted.saturating_mul(self.multiplier.into()) >> self.shift;
+        u64::try_from(time).unwrap_or(u64::MAX)
+    }
 }
 
 /// Put the functions into the program's memory. Returns the address of the file for `AT_SYSINFO_EHDR`, and 0 without a
@@ -61,7 +84,7 @@ pub(crate) fn load(
     let Some(FastClock { code, counter }) = clock else {
         return Ok(0);
     };
-    let Some((multiplier, shift)) = scale(counter.rate) else {
+    let Some(clock) = CounterClock::new(counter) else {
         return Ok(0);
     };
     if code.len() as u64 > PAGE {
@@ -74,7 +97,7 @@ pub(crate) fn load(
     };
     let file = numbers.saturating_add(PAGE);
     host.write_memory(file, code)?;
-    for (at, number) in [counter.at_zero, multiplier, shift.into()]
+    for (at, number) in [clock.at_zero, clock.multiplier, clock.shift.into()]
         .into_iter()
         .enumerate()
     {
@@ -142,15 +165,23 @@ mod tests {
             2_494_132_811,
             6_000_000_000,
         ] {
-            let (multiplier, shift) = scale(rate).unwrap();
+            let at_zero = 1000;
+            let clock = CounterClock::new(ProcessorCounter { at_zero, rate }).unwrap();
             // Up to ten years.
             for seconds in [0, 1, 60, 86_400, 315_360_000] {
                 let counted = u128::from(rate) * seconds + 12_345;
+                let Ok(counter) = u64::try_from(counted + 1000) else {
+                    continue;
+                };
                 let exact = counted * 1_000_000_000 / u128::from(rate);
-                let ours = (counted * u128::from(multiplier)) >> shift;
+                let ours = u128::from(clock.nanoseconds(counter));
                 assert!(exact - ours <= 1, "{rate} {seconds}: {exact} {ours}");
             }
         }
-        assert_eq!(scale(0), None);
+        let none = ProcessorCounter {
+            at_zero: 0,
+            rate: 0,
+        };
+        assert!(CounterClock::new(none).is_none());
     }
 }

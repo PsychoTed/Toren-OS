@@ -5,3 +5,4 @@
   its own clock. It checks each core when it starts.
 - Linux programs get the functions that Linux calls the vDSO, and their C library then reads the clock without a system call.
   Browsers do that thousands of times a second.
+- The part of Toren that runs Linux programs reads the clock the same way. It does that for each thread that waits.

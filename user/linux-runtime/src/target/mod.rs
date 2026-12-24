@@ -25,8 +25,8 @@ use linux_image::{PAGE, PROGRAM_REGION, PROGRAM_SPACE, RUNTIME_REGION};
 use network::Net;
 use threads::Threads;
 use toren_linux::{
-    Config, FastClock, Files, Host, HostError, Image, Kind, Process, ProcessorCounter, Program,
-    Protection, Registers, Status, WINDOW_SERVER,
+    Config, CounterClock, FastClock, Files, Host, HostError, Image, Kind, Process,
+    ProcessorCounter, Program, Protection, Registers, Status, WINDOW_SERVER,
 };
 
 libtoren::entry!(run);
@@ -187,7 +187,9 @@ extern "C" fn begin(startup: u64) -> ! {
     };
     let shared = Shared::new(service, wake, PID, files);
     let net = Net::new(startup.capability("net"), shared.wake());
-    let mut host = Toren::new(code, shared, capabilities, input, threads, net);
+    let clock = fast_clock();
+    let own_clock = clock.and_then(|clock| CounterClock::new(clock.counter));
+    let mut host = Toren::new(code, shared, capabilities, input, threads, net, own_clock);
     let mut random = [0; 8];
     if host.random(&mut random).is_err() {
         fail("no random numbers");
@@ -213,7 +215,7 @@ extern "C" fn begin(startup: u64) -> ! {
         cpus: 1,
         faults: true,
         hwcap: core::arch::x86_64::__cpuid(1).edx,
-        clock: fast_clock(),
+        clock,
         release: "5.15.0-toren",
     };
     let window_server = [b"WAYLAND_DISPLAY=", WINDOW_SERVER].concat();
