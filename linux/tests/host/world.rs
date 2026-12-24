@@ -3,7 +3,7 @@
 //! What the programs of one test share: a [`Group`], the console, and the threads of this program that run
 //! them. On Toren the group is in a service; here it is behind one lock.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Cursor, Read};
 use std::os::fd::FromRawFd;
@@ -31,6 +31,8 @@ pub struct State {
     pub threads: Vec<JoinHandle<()>>,
     /// The Linux process for each of the group's, while it exists.
     processes: BTreeMap<u32, i32>,
+    /// These of the group's processes got a signal, and have not looked for it since.
+    signalled: BTreeSet<u32>,
 }
 
 pub struct World {
@@ -58,15 +60,22 @@ impl Channel for Shared {
 }
 
 impl State {
+    fn sleeps(&self, process: u32) -> bool {
+        self.group.sleeps(process) && !self.signalled.contains(&process)
+    }
+
     /// Wake those who wait, and interrupt the programs that got a signal.
     fn after_change(&mut self, world: &World) {
-        for process in self.group.signalled() {
+        let signalled = self.group.signalled();
+        let is_news = !signalled.is_empty();
+        for process in signalled {
+            self.signalled.insert(process);
             if let Some(process) = self.processes.get(&process) {
                 // SAFETY: takes plain numbers. The process is there: its thread removes it first.
                 assert_eq!(unsafe { libc::kill(*process, libc::SIGSTOP) }, 0);
             }
         }
-        if !self.group.woken().is_empty() {
+        if is_news | !self.group.woken().is_empty() {
             world.changed.notify_all();
         }
     }
@@ -86,6 +95,7 @@ impl Shared {
             errors: Vec::new(),
             threads: Vec::new(),
             processes: BTreeMap::new(),
+            signalled: BTreeSet::new(),
         };
         let world = World {
             state: Mutex::new(state),
@@ -158,6 +168,7 @@ impl Shared {
         let mut state = self.state();
         assert_eq!(state.group.holds(self.process), 0);
         state.processes.remove(&self.process);
+        state.signalled.remove(&self.process);
         state.group.process_ended(self.process);
         state.after_change(&self.world);
     }
@@ -174,16 +185,22 @@ impl Shared {
         self.state().input.read(buf).unwrap()
     }
 
-    /// Whether nobody has woken this process since it last looked ([`Member::look`]).
+    /// Before this process looks for signals: one that comes from now on wakes it. [`Member::look`] comes later, and
+    /// would not tell of a signal that comes in between.
+    pub fn looks_for_signals(&self) {
+        self.state().signalled.remove(&self.process);
+    }
+
+    /// Whether nobody has woken this process since it last looked ([`Member::look`], and for signals).
     pub fn sleeps(&self) -> bool {
-        self.state().group.sleeps(self.process)
+        self.state().sleeps(self.process)
     }
 
     /// Wait until `deadline`, or until somebody wakes this process.
     pub fn wait(&self, deadline: u64) {
         let begin = Instant::now();
         let mut state = self.state();
-        while state.group.sleeps(self.process) {
+        while state.sleeps(self.process) {
             let left = deadline.saturating_sub(self.time());
             if left == 0 {
                 return;

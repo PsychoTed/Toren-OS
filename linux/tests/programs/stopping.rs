@@ -147,6 +147,15 @@ fn read(fd: usize) -> String {
     usize::try_from(n).map_or(format!("{n}"), |n| buf[..n].escape_ascii().to_string())
 }
 
+/// What was written with several calls may also come in several pieces.
+fn read_until(fd: usize, end: &str) -> String {
+    let mut text = String::new();
+    while !text.ends_with(end) {
+        text += &read(fd);
+    }
+    text
+}
+
 fn signals() {
     let a = job(pause);
     news("still running", a, UNTRACED | CONTINUED | NOHANG);
@@ -372,7 +381,7 @@ fn terminals() {
     kill(b, CONT);
     news("ended", b, EXITED);
     println!("{}", read(from));
-    println!("{}", read(screen));
+    println!("{}", read_until(screen, "stopped"));
     handle(TTOU, IGNORE, 0);
     front(own, myself());
     handle(TTOU, 0, 0);
