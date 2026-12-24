@@ -47,6 +47,8 @@ pub const CHANGED: u64 = 1;
 pub const SIGNAL: u64 = 2;
 /// And: a program watches files.
 pub const WATCHED: u64 = 4;
+/// From another thread of the same process: this thread can go on.
+pub const GO_ON: u64 = 8;
 
 /// Put a message together. The parts fit in one ([`PIECE`]).
 pub fn message<'a>(
@@ -90,8 +92,6 @@ pub fn map_request(request: &[u8; MAP_REQUEST]) -> (Node, u64, u64, bool) {
 /// Requests to the service. Without it nothing works any more, so every failure ends this process.
 pub struct Link {
     service: Endpoint,
-    /// The service wakes this process when something changes: nothing was asked since that was agreed.
-    listens: bool,
     /// This is the process of the first program, which the shell waits for.
     first: bool,
 }
@@ -109,7 +109,6 @@ impl Link {
         cap: Option<OwnedHandle>,
         mut take: impl FnMut(&[u8], &mut dyn Iterator<Item = Handle>),
     ) {
-        self.listens = false;
         let mut buf = [0; MAX_MESSAGE];
         let Ok(mut request) = message(&mut buf, op, parts) else {
             gone();
@@ -210,15 +209,12 @@ pub struct Shared {
     parent: Option<u32>,
     /// Signals from others may wait at the service.
     signals: bool,
-    /// The service's count of changes when this process last looked at everything.
-    seen: u64,
 }
 
 impl Shared {
     pub fn new(service: Handle, wake: Handle, pid: u32, disk: Disk<FileService>) -> Shared {
         let link = Link {
             service: Endpoint(service),
-            listens: false,
             first: true,
         };
         Shared {
@@ -228,7 +224,6 @@ impl Shared {
             alone: true,
             parent: None,
             signals: false,
-            seen: 0,
         }
     }
 
@@ -236,7 +231,6 @@ impl Shared {
     pub fn became(&mut self, service: Handle, wake: Handle, pid: u32, files: Handle) {
         let link = Link {
             service: Endpoint(service),
-            listens: false,
             first: false,
         };
         self.member = Member::new(link, pid);
@@ -271,7 +265,9 @@ impl Shared {
         if bits & WATCHED != 0 {
             self.member.set_watched();
         }
-        self.link().listens = false;
+        if bits & CHANGED != 0 {
+            self.member.woken();
+        }
     }
 
     /// What was raised for this process, without waiting.
@@ -292,24 +288,6 @@ impl Shared {
         if !self.is_alone() {
             self.member.flush();
         }
-    }
-
-    /// Before threads sleep. Returns whether something may have changed since they looked: then they have to
-    /// look again. If not, `wake` is raised at the next change.
-    pub fn listen(&mut self) -> bool {
-        // Alone, only the keyboard and the network can wake them, and both raise `wake` in any case.
-        if self.is_alone() {
-            return false;
-        }
-        self.member.flush();
-        if self.link().listens {
-            return false;
-        }
-        let now = self.member.sleep(self.seen);
-        let changed = now != self.seen;
-        self.seen = now;
-        self.link().listens = !changed;
-        changed
     }
 }
 

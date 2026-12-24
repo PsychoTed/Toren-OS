@@ -174,7 +174,7 @@ impl Shared {
         self.state().input.read(buf).unwrap()
     }
 
-    /// Whether nobody has woken this process since it went to sleep ([`Member::sleep`]).
+    /// Whether nobody has woken this process since it last looked ([`Member::look`]).
     pub fn sleeps(&self) -> bool {
         self.state().group.sleeps(self.process)
     }

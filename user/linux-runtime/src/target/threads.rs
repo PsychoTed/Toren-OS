@@ -10,8 +10,8 @@
 //! cleared `in_program`, and from then on it touches the program's memory only with the lock.
 
 use super::enter::{self, Area};
-use super::host::Start;
-use super::link::CHANGED;
+use super::host::{Start, at_the_service};
+use super::link::GO_ON;
 use super::lock::{self, Lock, new_notification};
 use super::{Runtime, STACK, STACK_SIZE, fail, heap};
 use alloc::boxed::Box;
@@ -20,7 +20,9 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use libtoren::{CopyStart, Deadline, Error, Notification, window};
 use linux_image::PAGE;
-use toren_linux::{Bases, Clock, Exception, Host, HostError, Network, Outcome, Registers, Status};
+use toren_linux::{
+    Bases, Clock, Exception, Host, HostError, Network, Outcome, Registers, Source, Status,
+};
 
 /// What a process can have (docs/ABI.md, `thread_create`).
 pub const THREADS: usize = 128;
@@ -266,7 +268,7 @@ impl Threads {
             self.known[place].wake
         };
         if let Some(wake) = wake {
-            let _ = wake.signal(CHANGED);
+            let _ = wake.signal(GO_ON);
         }
     }
 
@@ -471,6 +473,7 @@ pub fn answer(place: usize, registers: &mut Registers, mut event: Event) {
 /// Sleep, without the lock, until the thread can go on.
 fn wait(mut runtime: Guard, place: usize, key: u32) -> Guard {
     loop {
+        runtime.look_for_all(Some(key));
         if runtime.can_continue(key) {
             return runtime;
         }
@@ -575,15 +578,25 @@ impl Runtime {
     /// do something else. Before the lock is given back.
     fn wake_others(&mut self) {
         loop {
-            let sleeps = self.wake_ready();
-            if !sleeps {
-                return self.host.shared.flush();
-            }
+            self.look_for_all(None);
+            let some_sleep = self.wake_ready();
+            self.host.shared.flush();
             // What other programs did meanwhile can be what one of them waits for.
-            if !self.host.shared.listen() {
+            if !some_sleep || !self.host.shared.member.has_news() {
                 return;
             }
         }
+    }
+
+    /// Ask the service about everything that the threads that sleep wait for, and the thread `also`. It says when
+    /// something changes, so usually there is nothing to ask.
+    fn look_for_all(&mut self, also: Option<u32>) {
+        let known = self.host.threads.known.iter().take(self.host.threads.used);
+        let sleepers = known.filter(|known| known.sleeps).map(|known| known.key);
+        let waits_for = |key| self.process.waits_for(key).iter().copied();
+        let sources = sleepers.chain(also).flat_map(waits_for);
+        let sources: Vec<Source> = sources.filter(at_the_service).collect();
+        self.host.shared.member.look(&sources);
     }
 
     /// Returns whether some still sleep.

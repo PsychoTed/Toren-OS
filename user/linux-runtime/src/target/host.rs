@@ -455,6 +455,14 @@ fn show(console: Option<Handle>, text: &str) -> Result<(), Error> {
     }
 }
 
+/// Whether it is the service that knows if this is ready.
+pub fn at_the_service(source: &Source) -> bool {
+    !matches!(
+        source,
+        Source::ConsoleInput | Source::NetChanged(..) | Source::Time(_)
+    )
+}
+
 /// The processor's counter, not read ahead of what comes before it.
 fn counter() -> u64 {
     let (low, high): (u32, u32);
@@ -763,6 +771,11 @@ impl Host for Toren {
             Source::NetChanged(socket, came, went) => self.net.has_changed(socket, [came, went]),
             source => self.shared.member.is_ready(source),
         }
+    }
+
+    fn will_ask(&mut self, sources: &[Source]) {
+        let sources: Vec<Source> = sources.iter().copied().filter(at_the_service).collect();
+        self.shared.member.ask_about(&sources);
     }
 
     fn new_thread(&mut self, registers: &Registers, bases: Bases) -> Result<u32, HostError> {
