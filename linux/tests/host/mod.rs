@@ -37,6 +37,8 @@ const HELPER: u64 = 0x7100_0000_0000;
 const BASE: u64 = 0x5555_5555_4000;
 const USER_END: u64 = 0x7FFF_FFFF_F000;
 const SYSCALL: [u8; 2] = [0x0F, 0x05];
+/// `lock cmpxchg [rdi], esi`, which is behind it in the helper page.
+const EXCHANGE: [u8; 4] = [0xF0, 0x0F, 0xB1, 0x37];
 /// The tile registers in the processor's feature mask.
 const AMX: u64 = 3 << 17;
 
@@ -179,10 +181,12 @@ impl Tracee {
             libc::SYS_mmap,
             [HELPER, 4096, rwx, anywhere, u64::MAX, 0],
         )?;
+        let [a, b] = SYSCALL;
+        let [c, d, e, f] = EXCHANGE;
         t.trace_at(
             libc::PTRACE_POKETEXT,
             HELPER,
-            u64::from(u16::from_le_bytes(SYSCALL)),
+            u64::from_le_bytes([a, b, c, d, e, f, 0, 0]),
         )?;
         t.call(libc::SYS_munmap, [0, HELPER, 0, 0, 0, 0])?;
         t.call(
@@ -485,6 +489,12 @@ impl Host for Tracee {
 
     fn read_memory(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), HostError> {
         self.copy(false, addr, buf.as_mut_ptr(), buf.len())
+    }
+
+    fn exchange(&mut self, addr: u64, old: u32, new: u32) -> Result<u32, HostError> {
+        let at = HELPER + SYSCALL.len() as u64;
+        let there = self.inject(at, old.into(), [addr, new.into(), 0, 0, 0, 0]);
+        there.map(|there| there as u32).map_err(|_| HostError::Io)
     }
 
     fn write_memory(&mut self, addr: u64, data: &[u8]) -> Result<(), HostError> {

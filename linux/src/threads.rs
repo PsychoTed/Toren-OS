@@ -97,6 +97,63 @@ pub struct Futex {
     woken: bool,
 }
 
+/// What `FUTEX_WAKE_OP` does with the second number (`futex(2)`), and when it wakes there.
+#[derive(Clone, Copy, Debug)]
+struct WakeOp {
+    operation: u32,
+    operand: u32,
+    comparison: u32,
+    /// What the old number is compared with.
+    other: i32,
+}
+
+/// The lowest 12 bits, with their sign.
+fn signed(bits: u32) -> i32 {
+    (bits << 20) as i32 >> 20
+}
+
+impl WakeOp {
+    /// `None` for one that does not exist.
+    fn new(encoded: u32) -> Option<WakeOp> {
+        let operation = encoded >> 28 & 7;
+        let comparison = encoded >> 24 & 15;
+        let operand = signed(encoded >> 12) as u32;
+        let is_shift = encoded >> 28 & raw::FUTEX_OP_OPARG_SHIFT != 0;
+        let known = operation <= raw::FUTEX_OP_XOR && comparison <= raw::FUTEX_OP_CMP_GE;
+        known.then_some(WakeOp {
+            operation,
+            operand: match is_shift {
+                true => 1u32.wrapping_shl(operand),
+                false => operand,
+            },
+            comparison,
+            other: signed(encoded),
+        })
+    }
+
+    fn apply(self, old: u32) -> u32 {
+        match self.operation {
+            raw::FUTEX_OP_SET => self.operand,
+            raw::FUTEX_OP_ADD => old.wrapping_add(self.operand),
+            raw::FUTEX_OP_OR => old | self.operand,
+            raw::FUTEX_OP_ANDN => old & !self.operand,
+            _ => old ^ self.operand,
+        }
+    }
+
+    fn wakes(self, old: u32) -> bool {
+        let old = old as i32;
+        match self.comparison {
+            raw::FUTEX_OP_CMP_EQ => old == self.other,
+            raw::FUTEX_OP_CMP_NE => old != self.other,
+            raw::FUTEX_OP_CMP_LT => old < self.other,
+            raw::FUTEX_OP_CMP_LE => old <= self.other,
+            raw::FUTEX_OP_CMP_GT => old > self.other,
+            _ => old >= self.other,
+        }
+    }
+}
+
 impl Thread {
     pub fn new(number: u32, name: [u8; 16]) -> Thread {
         Thread {
@@ -316,16 +373,16 @@ impl Process {
     }
 
     fn release_lock(&mut self, host: &mut impl Host, lock: u64) {
-        let Ok(value) = self.get::<4>(host, lock).map(u32::from_le_bytes) else {
-            return;
-        };
-        if value & raw::FUTEX_TID_MASK != self.thread.number {
-            return;
+        let number = self.thread.number;
+        let is_ours = |value: u32| value & raw::FUTEX_TID_MASK == number;
+        // Somebody can say at this moment that he waits.
+        let old = self.memory.update(host, lock, |value| {
+            is_ours(value).then_some(value & raw::FUTEX_WAITERS | raw::FUTEX_OWNER_DIED)
+        });
+        if old.is_ok_and(is_ours) {
+            // Also when nobody seems to wait.
+            self.wake(lock, 1, EVERY_BIT);
         }
-        let value = value & raw::FUTEX_WAITERS | raw::FUTEX_OWNER_DIED;
-        let _ = self.memory.write(host, lock, &value.to_le_bytes());
-        // Also when nobody seems to wait: somebody may just have said so.
-        self.wake(lock, 1, EVERY_BIT);
     }
 
     /// Wake up to `count` threads that wait at `address`, the first come first. Returns how many.
@@ -392,6 +449,22 @@ impl Process {
                     futex.order = last;
                 });
                 Ok(woken.saturating_add(moved))
+            }
+            raw::FUTEX_WAKE_OP => {
+                if !second.is_multiple_of(4) {
+                    return Err(Errno::EINVAL);
+                }
+                check_user(second, 4)?;
+                let change = WakeOp::new(third).ok_or(Errno::ENOSYS)?;
+                let old = self
+                    .memory
+                    .update(host, second, |old| Some(change.apply(old)))?;
+                let mut woken = self.wake(addr, count, EVERY_BIT);
+                if change.wakes(old) {
+                    let count = (int(time) as i32).max(1) as u32;
+                    woken = woken.saturating_add(self.wake(second, count, EVERY_BIT));
+                }
+                Ok(woken)
             }
             _ => Err(Errno::ENOSYS),
         }

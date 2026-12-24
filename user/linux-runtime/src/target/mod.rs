@@ -199,10 +199,18 @@ extern "C" fn begin(startup: u64) -> ! {
         hwcap: core::arch::x86_64::__cpuid(1).edx,
         release: "5.15.0-toren",
     };
+    // Where the name of the window server is.
+    const RUNTIME_FOLDER: &[u8] = b"XDG_RUNTIME_DIR=/run";
     let window_server = [b"WAYLAND_DISPLAY=", WINDOW_SERVER].concat();
     let mut env: Vec<&[u8]> = Vec::from([&b"PATH=/bin"[..], b"HOME=/", b"TERM=ansi"]);
     if windows != 0 {
-        env.push(&window_server);
+        // GTK 3 looks for no window server without the folder, although it does not need it, and Qt none
+        // without the type.
+        env.extend([
+            &window_server[..],
+            RUNTIME_FOLDER,
+            b"XDG_SESSION_TYPE=wayland",
+        ]);
     }
     let program = Program {
         file,

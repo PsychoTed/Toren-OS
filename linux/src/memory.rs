@@ -253,6 +253,32 @@ impl AddressSpace {
         Ok(host.write_memory(addr, data)?)
     }
 
+    /// Replace the number at `addr` by what `change` makes of it, in one step for the other threads. Returns
+    /// what was there. `change` can be asked several times; with `None` everything stays.
+    pub fn update(
+        &mut self,
+        host: &mut impl Host,
+        addr: u64,
+        change: impl Fn(u32) -> Option<u32>,
+    ) -> Result<u32, Errno> {
+        let end = addr.saturating_add(4);
+        if !addr.is_multiple_of(4) || self.accessible(addr, 4, true) != 4 {
+            return Err(Errno::EFAULT);
+        }
+        self.switch(host, addr..end, Protection::ReadWrite)?;
+        let mut there = [0; 4];
+        host.read_memory(addr, &mut there)?;
+        let mut old = u32::from_le_bytes(there);
+        while let Some(new) = change(old) {
+            let found = host.exchange(addr, old, new)?;
+            if found == old {
+                break;
+            }
+            old = found;
+        }
+        Ok(old)
+    }
+
     /// Whether the program has something at `addr`, with or without access to it.
     pub fn is_mapped(&self, addr: u64) -> bool {
         self.touching(&(addr..addr.saturating_add(1)))
