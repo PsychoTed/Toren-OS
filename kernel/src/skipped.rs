@@ -25,7 +25,8 @@ const MAX: usize = 16;
 static LIST: Mutex<([Option<Skipped>; MAX], usize)> = Mutex::new(([None; MAX], 0));
 
 /// Record that only `used` of `seen` are used, and why. Call once per kind of data, with
-/// the totals. Does nothing when nothing was skipped.
+/// the totals: a second call for the same kind and reason replaces the first. Does nothing when
+/// nothing was skipped.
 pub fn note(what: &'static str, seen: u64, used: u64, why: &'static str) {
     if used >= seen {
         return;
@@ -33,7 +34,7 @@ pub fn note(what: &'static str, seen: u64, used: u64, why: &'static str) {
     crate::println!("Skipped: {what}: {used} of {seen} used ({why})");
     let mut list = LIST.lock();
     let entry = Skipped { what, why, seen, used };
-    if let Some(slot) = list.0.iter_mut().find(|slot| slot.is_none()) {
+    if let Some(slot) = list.0.iter_mut().find(|slot| slot.is_none_or(|old| old.what == what && old.why == why)) {
         *slot = Some(entry);
     } else {
         list.1 = list.1.saturating_add(1);

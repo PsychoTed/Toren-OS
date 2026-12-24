@@ -32,16 +32,22 @@ const MAX_TABLE: usize = 64 * 1024;
 /// Read the SMBIOS tables. None without an entry point Limine reported, or
 /// when the entry point or table cannot be mapped or fails its checks.
 pub fn read() -> Option<Identity> {
-    let (entry_32, entry_64) = crate::limine::smbios()?;
-    let (version, table, len) = entry_point_64(entry_64).or_else(|| entry_point_32(entry_32))?;
-    let len = len.min(MAX_TABLE);
+    let entries = crate::limine::smbios()?;
+    let identity = read_table(entries);
+    crate::skipped::note("SMBIOS", 1, u64::from(identity.is_some()), "entry point or table not usable");
+    identity
+}
+
+fn read_table((entry_32, entry_64): (u64, u64)) -> Option<Identity> {
+    let (version, table, all) = entry_point_64(entry_64).or_else(|| entry_point_32(entry_32))?;
+    let len = all.min(MAX_TABLE);
     if len < 4 {
         return None;
     }
-    let p = mm::map_phys(table, len as u64, MapFlags::READ).ok()?;
-    // SAFETY: `map_phys` mapped `len` bytes read-only; firmware tables are
-    // never freed or written while the kernel runs.
-    let bytes = unsafe { core::slice::from_raw_parts(p as *const u8, len) };
+    let bytes = mapped(table, len)?;
+    if all > len && !ends(bytes) {
+        crate::skipped::note("SMBIOS table bytes", all as u64, len as u64, "limit 64 KiB");
+    }
     Some(parse(version, bytes))
 }
 
@@ -50,7 +56,8 @@ fn mapped(phys: u64, len: usize) -> Option<&'static [u8]> {
         return None;
     }
     let p = mm::map_phys(phys, len as u64, MapFlags::READ).ok()?;
-    // SAFETY: as in `read`.
+    // SAFETY: `map_phys` mapped `len` bytes read-only; firmware tables are
+    // never freed or written while the kernel runs.
     Some(unsafe { core::slice::from_raw_parts(p as *const u8, len) })
 }
 
@@ -115,7 +122,16 @@ impl Structure<'_> {
     }
 }
 
-/// Walk the structures, stopping at type 127, a malformed header or the
+/// The structure after all others.
+const END: u8 = 127;
+
+/// Does the table end within these bytes? SMBIOS 3 gives only the most that it can be.
+fn ends(b: &[u8]) -> bool {
+    let used: usize = structures(b).map(|s| s.formatted.len() + s.strings.len() + 1).sum();
+    b.get(used) == Some(&END)
+}
+
+/// Walk the structures, stopping at [`END`], a malformed header or the
 /// end of the bytes.
 fn structures(mut b: &[u8]) -> impl Iterator<Item = Structure<'_>> {
     core::iter::from_fn(move || {
@@ -123,7 +139,7 @@ fn structures(mut b: &[u8]) -> impl Iterator<Item = Structure<'_>> {
             return None;
         }
         let (kind, hlen) = (b[0], b[1] as usize);
-        if hlen < 4 || hlen > b.len() || kind == 127 {
+        if hlen < 4 || hlen > b.len() || kind == END {
             return None;
         }
         // The string set ends with two NUL bytes (just two when empty).
@@ -264,7 +280,9 @@ pub fn test_parse() -> bool {
     // Serial string number 4 -> 0 (offset of type 1's byte 7).
     no_serial[40 + 7] = 0;
     let other = parse((3, 4), &no_serial);
-    slug("Strix GL504GV_GL504GV") == "strix-gl504gv"
+    ends(table)
+        && !ends(&table[..80])
+        && slug("Strix GL504GV_GL504GV") == "strix-gl504gv"
         && id.vendor == "LENOVO"
         && id.product == "ThinkPad X230"
         && id.product_version.is_empty()

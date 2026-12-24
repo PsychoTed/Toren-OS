@@ -127,6 +127,9 @@ pub struct FramebufferResponse {
 }
 
 impl FramebufferResponse {
+    pub fn count(&self) -> u64 {
+        self.count
+    }
 
     pub fn first(&self) -> Option<&'static Framebuffer> {
         if self.count == 0 {
@@ -464,14 +467,14 @@ impl Module {
 }
 
 /// Copy the module list. A module that does not lie wholly in an
-/// "executable and modules" region, or has no name, is left out: the kernel
-/// would otherwise read memory it does not own.
+/// "executable and modules" region, or has no name, is left out, and noted:
+/// the kernel would otherwise read memory it does not own.
 fn copy_modules() -> alloc::vec::Vec<Module> {
     let Some(r) = MODULES.response() else { return alloc::vec::Vec::new() };
     let hhdm = crate::mm::hhdm_offset();
     let regions: alloc::vec::Vec<MemmapEntry> =
         MEMMAP.response().map(|m| m.entries().filter(|e| e.kind == MEMMAP_EXECUTABLE_AND_MODULES).copied().collect()).unwrap_or_default();
-    r.files()
+    let modules: alloc::vec::Vec<Module> = r.files()
         .filter_map(|f| {
             let phys = (f.address as u64).checked_sub(hhdm)?;
             let end = phys.checked_add(f.size)?;
@@ -479,7 +482,9 @@ fn copy_modules() -> alloc::vec::Vec<Module> {
             let name = File::text(f.path).rsplit('/').next().unwrap_or("");
             (inside && f.size > 0 && !name.is_empty()).then(|| Module { name: name.into(), phys, size: f.size })
         })
-        .collect()
+        .collect();
+    crate::skipped::note("boot modules", r.count, modules.len() as u64, "outside the modules' memory, empty or no name");
+    modules
 }
 
 /// `toren/boot.conf` from the UEFI configuration table, for a start with Secure Boot on.

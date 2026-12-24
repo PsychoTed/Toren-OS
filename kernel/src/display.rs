@@ -85,17 +85,30 @@ pub const GRANT_RIGHTS: u32 = rights::READ | rights::WRITE | rights::MAP;
 pub const INPUT_RIGHTS: u32 = rights::RECEIVE;
 
 /// Turn the console's screen into a memory object (after `mm::init`).
-/// Without a screen, or one not starting on a page, there is no display.
+/// Without a screen, or one not starting on a page, there is no display, and the log says why.
 pub fn init() {
-    let Some(s) = crate::console::screen() else { return };
+    let screens = crate::limine::FRAMEBUFFER.response().map_or(0, |r| r.count());
+    if screens == 0 {
+        crate::println!("Display: the bootloader reports no screen");
+        return;
+    }
+    crate::skipped::note("screens", screens, 1, "only the first is used");
+    if let Err(why) = start() {
+        crate::skipped::note("display for programs", 1, 0, why);
+    }
+}
+
+fn start() -> Result<(), &'static str> {
+    const MEMORY: &str = "out of memory";
+    let s = crate::console::screen().ok_or("size or colour format not supported")?;
     let phys = (s.addr as u64).wrapping_sub(crate::mm::hhdm_offset());
     let bytes = (s.pitch as u64).saturating_mul(s.height as u64);
     let pages = bytes.div_ceil(PAGE_SIZE);
-    let Some(obj) = MemObject::device(phys, pages, CacheMode::WriteCombining) else { return };
-    let Ok(table) = Table::with_owner(0) else { return };
-    let Ok(root) = table.insert_root(Object::Memory(obj.clone()), rights::READ | rights::WRITE | rights::MAP | rights::REVOKE, flags::TRANSFERABLE) else { return };
-    let Some(input) = InputQueue::create() else { return };
-    let Ok(input_root) = table.insert_root(Object::Input(input.clone()), rights::RECEIVE | rights::REVOKE, flags::TRANSFERABLE) else { return };
+    let Some(obj) = MemObject::device(phys, pages, CacheMode::WriteCombining) else { return Err("screen memory not usable") };
+    let table = Table::with_owner(0).map_err(|_| MEMORY)?;
+    let Ok(root) = table.insert_root(Object::Memory(obj.clone()), rights::READ | rights::WRITE | rights::MAP | rights::REVOKE, flags::TRANSFERABLE) else { return Err(MEMORY) };
+    let input = InputQueue::create().ok_or(MEMORY)?;
+    let Ok(input_root) = table.insert_root(Object::Input(input.clone()), rights::RECEIVE | rights::REVOKE, flags::TRANSFERABLE) else { return Err(MEMORY) };
     let info = DisplayInfo {
         width: s.width as u32,
         height: s.height as u32,
@@ -108,6 +121,7 @@ pub fn init() {
     };
     let state = alloc::boxed::Box::new(State { table, root, obj, info, input, input_root });
     STATE.store(alloc::boxed::Box::leak(state), Ordering::Release);
+    Ok(())
 }
 
 fn state() -> Option<&'static State> {
