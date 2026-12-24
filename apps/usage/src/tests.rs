@@ -18,7 +18,7 @@ const SIZE: Size = Size {
 };
 const MB: u64 = 1024 * 1024;
 
-/// A process: number, name, Linux, KiB, and its threads (number, milliseconds).
+/// A process: number, name (and label, after a colon), Linux, KiB, and its threads (number, milliseconds).
 type Process = (u64, &'static str, bool, u64, Vec<(u64, u64)>);
 
 #[derive(Default)]
@@ -73,7 +73,9 @@ impl World {
             payload.extend(kib.to_le_bytes());
             payload.extend((threads.len() as u32).to_le_bytes());
             payload.extend(u32::from(*linux).to_le_bytes());
+            let (name, label) = name.split_once(':').unwrap_or((name, ""));
             payload.extend(text(name, 32));
+            payload.extend(text(label, 32));
             record(&mut out, 2, &payload);
         }
         let mut thread = |id: u64, process: u64, ms: u64, name: &str| {
@@ -106,8 +108,14 @@ fn world() -> World {
         kernel: 50,
         processes: vec![
             (3, "shell", false, 2048, vec![(200, 10)]),
-            (4, "hog", true, 20 * 1024, vec![(201, 500), (202, 0)]),
-            (5, "hog", true, 20 * 1024, vec![(203, 0)]),
+            (
+                4,
+                "spawned:hog",
+                true,
+                20 * 1024,
+                vec![(201, 500), (202, 0)],
+            ),
+            (5, "spawned:hog", true, 20 * 1024, vec![(203, 0)]),
         ],
         ..World::default()
     }
@@ -119,7 +127,7 @@ impl World {
         self.ns += ms * 1_000_000;
         self.idle[0] += ms / 2;
         self.idle[1] += ms;
-        for process in self.processes.iter_mut().filter(|p| p.1 == "hog") {
+        for process in self.processes.iter_mut().filter(|p| p.1.ends_with("hog")) {
             process.4.last_mut().unwrap().1 += ms / 4;
         }
     }
@@ -319,7 +327,28 @@ fn a_heading_sorts_and_the_selection_stays_with_its_program() {
     assert!(window.ui.app().chosen().is_none());
 }
 
-/// The kernel calls every program that another one started `spawned`: they are no copies of each other.
+/// A name that a program was given by another one, or gave itself, does not make it one of Toren's own.
+#[test]
+fn a_label_is_a_name_of_another_type() {
+    let mut world = world();
+    let one = |id, name, linux| (id, name, linux, 1, vec![(400 + id, 0)]);
+    world.processes.extend([
+        one(21, "spawned:shell", false),
+        one(22, "spawned:shell", false),
+        one(23, "spawned:shell", true),
+    ]);
+    let mut window = Window::open(world, "en");
+    window.second();
+    let rows = window.names(SemanticRole::ListItem);
+    for (kind, copies) in [("Toren", 1), ("Program", 2), ("Linux", 1)] {
+        let is = |row: &&String| {
+            row.starts_with(&format!("shell, {kind},")) && row.ends_with(&format!(", {copies}"))
+        };
+        assert_eq!(rows.iter().filter(is).count(), 1, "{kind}: {rows:?}");
+    }
+}
+
+/// Without a label, programs that another one started are no copies of each other.
 #[test]
 fn programs_without_a_name_are_rows_of_their_own() {
     let mut world = world();

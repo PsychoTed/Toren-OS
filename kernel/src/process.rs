@@ -15,6 +15,7 @@
 //! släppas. Processen (`Arc<Process>`) hålls därför av tråden i schemaläggaren
 //! och släpps när tråden städas bort, och starttråden fångar inga värden.
 
+use crate::programs::spawn::Label;
 use crate::mm::addrspace::AddressSpace;
 use crate::mm::frame::{self, Account};
 use crate::mm::{self, MapError, MapFlags, PAGE_SIZE};
@@ -261,6 +262,8 @@ pub struct Process {
     /// Where the fault that ended the process happened (DOS-186), so whoever
     /// reports the end can say more than the vector.
     fault: crate::sync::Mutex<Option<Fault>>,
+    /// What people see it as (`spawn::Label`); nothing in the kernel decides from it.
+    label: crate::sync::Mutex<Label>,
     /// Set when a user-space parent created the process (`process_spawn`,
     /// ADR-0030): told when the process has fully ended.
     child: crate::sync::Mutex<Option<crate::mm::tryarc::TryArc<crate::programs::spawn::ChildRecord>>>,
@@ -335,6 +338,7 @@ impl Process {
             caps,
             ipc: crate::ipc::Pending::new(),
             fault: crate::sync::Mutex::new(None),
+            label: crate::sync::Mutex::new(Label::NONE),
             child: crate::sync::Mutex::new(None),
             tty: crate::sync::Mutex::new(None),
         }))
@@ -365,6 +369,16 @@ impl Process {
 
     pub fn name(&self) -> &'static str {
         self.name
+    }
+
+    /// Only for people to read: whoever started the process, or the program itself, chose it. The
+    /// name that the kernel knows is [`Process::name`].
+    pub fn label(&self) -> Label {
+        *self.label.lock()
+    }
+
+    pub(crate) fn set_label(&self, label: Label) {
+        *self.label.lock() = label;
     }
 
     pub fn caps(&self) -> &crate::cap::Table {

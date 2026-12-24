@@ -61,7 +61,7 @@ mod target {
     use libtoren::{
         Deadline, ExitStatus, Handle, KILL_ON_CLOSE, Notification, OwnedHandle, PowerAction,
         SpawnGrant, clock_get, console_bind, console_read, console_write, process_bind,
-        process_kill, process_spawn, process_status, rights, startup::Startup,
+        process_kill, process_label, process_spawn, process_status, rights, startup::Startup,
     };
 
     mod clock;
@@ -1083,7 +1083,10 @@ mod target {
             }];
             self.out.flush();
             match process_spawn(spawner, image, len, KILL_ON_CLOSE, &grants, command) {
-                Ok(child) => self.wait_child(child),
+                Ok(child) => {
+                    let _ = process_label(child.handle(), "tfs-client");
+                    self.wait_child(child);
+                }
                 Err(e) => out!(self, "{RED}{}: {e:?}{NORMAL}\n", self.t(Msg::FsUnavailable)),
             }
         }
@@ -1137,7 +1140,10 @@ mod target {
                 (None, None) => spawn(&[block]),
             };
             match spawned {
-                Ok(child) => self.wait_child(child),
+                Ok(child) => {
+                    let _ = process_label(child.handle(), "fsread");
+                    self.wait_child(child);
+                }
                 Err(e) => out!(
                     self,
                     "{RED}{}: {e:?}{NORMAL}\n",
@@ -1186,7 +1192,10 @@ mod target {
             }];
             self.out.flush();
             match process_spawn(spawner, image, len, KILL_ON_CLOSE, &grants, command) {
-                Ok(child) => self.wait_child(child),
+                Ok(child) => {
+                    let _ = process_label(child.handle(), "rhai-runner");
+                    self.wait_child(child);
+                }
                 Err(e) => out!(
                     self,
                     "{RED}{}: {e:?}{NORMAL}\n",

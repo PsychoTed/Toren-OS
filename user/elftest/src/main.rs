@@ -1374,6 +1374,7 @@ const OP_STATUS: u64 = 1;
 const OP_KILL: u64 = 2;
 const OP_BIND: u64 = 3;
 const OP_OUTPUT: u64 = 5;
+const OP_LABEL: u64 = 6;
 const KILL_ON_CLOSE: u32 = 1;
 const CAPTURE_OUTPUT: u32 = 2;
 const EXITED_0: u64 = 1 << 32;
@@ -1440,7 +1441,20 @@ fn spawn_probe(spawner: u64, image: u64, len: u64) -> ! {
     if spawn_req(spawner, &ok(b"x"), 48).0 != WOULD_BLOCK {
         fail(78, b"budget");
     }
-    if syscall(SYS_PROCESS_CTL, a, OP_KILL, 0).0 != 0 || reap(a, n) != KILLED {
+    // A label is printable ASCII, at most 32 bytes. Only a Linux program chooses its own.
+    let label = |process: u64, text: &[u8]| syscall5(SYS_PROCESS_CTL, process, OP_LABEL, text.as_ptr() as u64, text.len() as u64, 0).0;
+    let good: [&[u8]; 3] = [b"two words", &[b'x'; 32], b""];
+    let bad: [&[u8]; 8] = [&[b'x'; 33], b"a\nb", b"a\0b", b" a", b"a ", b"\x7f", "a\u{200b}".as_bytes(), "\u{0430}".as_bytes()];
+    let (st, weak) = syscall(SYS_CAP_DERIVE, a, RIGHT_READ, 0);
+    if good.iter().any(|text| label(a, text) != 0)
+        || bad.iter().any(|text| label(a, text) != INVALID_ARGUMENT)
+        || syscall5(SYS_PROCESS_CTL, a, OP_LABEL, 8, 1, 0).0 != INVALID_ARGUMENT
+        || (st, label(weak, b"x"), label(0, b"x"), label(n, b"x")) != (0, CAP_DENIED, CAP_DENIED, CAP_DENIED)
+        || syscall(SYS_CAP_CLOSE, weak, 0, 0).0 != 0
+    {
+        fail(85, b"label");
+    }
+    if syscall(SYS_PROCESS_CTL, a, OP_KILL, 0).0 != 0 || reap(a, n) != KILLED || label(a, b"late") != 0 {
         fail(79, b"kill");
     }
     // Closing the last handle of a KILL_ON_CLOSE child ends it; a derived
