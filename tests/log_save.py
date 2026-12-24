@@ -77,6 +77,10 @@ def main():
             unplug("slow")
 
         try:
+            # An ordinary boot has no installer, and says where to find it (DOS-231).
+            start = len(text())
+            type_line("install")
+            wait_for(rb'choose "Install Toren OS" in the boot menu', start, 30)
             save(rb"Not saved: no USB stick has a partition named TOREN-LOGS")
             plug("other", "logs")
             save(rb"Saved: TOREN-LOGS\\[A-Za-z0-9.-]+-[0-9]{8}-[0-9]{6}\.txt")

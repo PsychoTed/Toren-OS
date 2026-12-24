@@ -597,7 +597,7 @@ pub fn test_case() -> bool {
         ("locale --json", "\"keymap\":\"se\",\"timezone\":\"UTC\""),
         ("run hello --json", "\"program\":\"hello\",\"status\":\"exited\",\"code\":0,\"output\":\"Hello from user mode (ring 3).\\n\"}"),
         ("run nosuch --json", "\"error\":\"unknown_program\""),
-        ("install", on("installer: no disk access", "(NotSupported)")),
+        ("install", "Toren is installed from its USB stick or CD: start the computer from it and choose \"Install Toren OS\" in the boot menu."),
         ("selftest", "test=selftest"),
         ("crash", "test=crash:"),
         // Settings (ADR-0028 section 7): the same `settings` grant as the

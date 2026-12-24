@@ -106,7 +106,7 @@ pub fn test_steps() -> bool {
     let Ok(object) = space.create_object(PAGES, LIMIT) else { return false };
     let whole = Part { first: 0, pages: PAGES };
     c.that("object", space.map_object(&object, whole, BASE, true, LIMIT, &|| true).is_err() && space.translate(BASE).is_none());
-    c.that("access", !space.protect(BASE, PAGES, Access::Read) && space.unmap_range(BASE, PAGES) == 1);
+    c.that("access", space.protect(BASE, PAGES, Access::Read).is_err() && space.unmap_range(BASE, PAGES) == 1);
 
     // `alive` is asked once, and a no takes it all back.
     let asked = core::cell::Cell::new(0);
@@ -124,9 +124,9 @@ pub fn test_steps() -> bool {
 
     c.that("mapped", space.map_new(BASE, PAGES, MapFlags::RW, LIMIT).is_ok() && space.pages() == PAGES);
     c.that("written", space.copy_to_user(last, b"end").is_ok());
-    c.that("closed", space.protect(BASE, PAGES, Access::Read) && space.copy_to_user(last, b"no").is_err());
-    c.that("opened", space.protect(BASE, PAGES, Access::ReadWrite) && space.copy_to_user(last, b"yes").is_ok());
-    c.that("read only", space.make_read_only(BASE, PAGES) && !space.protect(BASE, PAGES, Access::ReadWrite));
+    c.that("closed", space.protect(BASE, PAGES, Access::Read).is_ok() && space.copy_to_user(last, b"no").is_err());
+    c.that("opened", space.protect(BASE, PAGES, Access::ReadWrite).is_ok() && space.copy_to_user(last, b"yes").is_ok());
+    c.that("read only", space.make_read_only(BASE, PAGES) && space.protect(BASE, PAGES, Access::ReadWrite).is_err());
     c.that("the quota", matches!(space.map_new(far, LIMIT, MapFlags::RW, LIMIT), Err(MapNewError::Quota)));
     c.that("a size that nothing has", matches!(space.map_new(far, 1 << 33, MapFlags::RW, u64::MAX), Err(MapNewError::NoMemory)));
     drop(space);

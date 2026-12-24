@@ -777,11 +777,11 @@ def check_terminal_resize(monitor, pixels_are, move, button, width, height):
     # moved into the scrollback, and the output is cut at the right edge.
     await_sample(lambda: cell_pixels(3, 24) == [row[:24 * 8 * 3] for row in text_pixels])
     print("Terminal resize: all eight grips, minimum size and the shell's lines passed")
-    check_terminal_states(monitor, pixels_are, type_keys, frame)
+    check_terminal_states(monitor, pixels_are, type_keys, move_to, frame)
     check_autohide(monitor, pixels_are, type_keys, move_to, frame)
 
 
-def check_terminal_states(monitor, pixels_are, type_keys, frame):
+def check_terminal_states(monitor, pixels_are, type_keys, move_to, frame):
     """F11 puts the terminal in full screen over the whole output, and
     Super+Left/Right tile it on a half of the work area (ADR-0033 section
     8); the terminal's buffer follows the window."""
@@ -824,6 +824,18 @@ def check_terminal_states(monitor, pixels_are, type_keys, frame):
         await_cursor(PROMPT_COL + index)
     type_keys(["ret"])
     pixels_are([(PROMPT_COL * 8, 15, white), (apps + 3, 20, background)])
+    # ADR-0024: the indicator goes after a while, and comes back while the
+    # pointer rests at the top edge. Its box is wider than its text.
+    raised = THEMES["night"]["raised"]
+    move_to(width // 2, 200)
+    pixels_are([(width // 2, 10, background)])
+    move_to(width // 2, 0)
+    pixels_are([(width // 2, 30, raised)])
+    time.sleep(3.5)
+    pixels_are([(width // 2, 30, raised)])
+    move_to(width // 2, 200)
+    pixels_are([(width // 2, 30, background)])
+    print("Terminal: the top edge brings the full-screen indicator back")
     chord("f11")
     pixels_are([(x + 1, y + 6, focused), (x + w - 1, y + 6, focused), (x + w + 3, y + 6, WINDOW_BORDER), (x + w + 12, y + 6, background),
                 (apps + 3, 20, focused)])

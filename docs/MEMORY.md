@@ -345,13 +345,18 @@ Self-tests `on_demand`, `on_demand_smp` (touches against changes and unmapping o
 - **Entries.** A shared page has the software bit `SHARED` and never `W`. Whether the program may write is in the software bit
   `WRITABLE`, which `mem_protect` and `mem_read_only` change instead of `W`. A page that nobody has touched stays a promise,
   one for each space.
-- **Owners.** The frame allocator's byte for the page has their number, from 2 to 100 (`frame::share`). `free_raw` lowers it, so
-  whatever gives a page back does not need to know that it was shared. For every owner after the first, one page is
-  promised.
+- **Owners.** The frame allocator's byte for the page has their number, from 2 to 70 (`frame::share`). `free_raw` lowers it, so
+  whatever gives a page back does not need to know that it was shared. If a page has 70 already, the next copy of the program
+  gets a page of its own at once (`frame::copy_of`), which can be shared by 70 again.
+- **Promises.** The byte also says which of two kinds the page is. If an owner may write to it, one page is promised for every
+  owner after the first. If none may (code, constants, closed pages), nothing is promised. When an owner of
+  such a page gets the right to write (`mem_protect`), `frame::let_write` first promises the copies for all owners and makes
+  the page one of the first kind, or `mem_protect` fails with `NO_MEMORY`. Taking the right away again keeps the
+  promises, because the other owners may have it. They come back as the owners let go.
 - **A write**, by the program or by the kernel for it (`copy_to_user`), goes to `AddressSpace::own`: the last owner gets `W` back,
   any other gets one of the promised pages with a copy, and lets go of the old one after the TLB shootdown. It cannot fail.
 - **Pages of memory objects** are not shared this way and not in the copy.
-- Self-tests: `copy`, `copy_limits`, `copy_smp` and `user_copy`.
+- Self-tests: `copy`, `copy_limits`, `copy_smp`, `copy_read_only`, `copy_read_only_smp` and `user_copy`.
 
 ## Changing access (`mem_protect`, ABI 0.48)
 
