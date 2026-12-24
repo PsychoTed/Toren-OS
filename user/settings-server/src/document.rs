@@ -72,7 +72,8 @@ pub fn load(bytes: &[u8], scope: Scope) -> Option<([Value; Key::ALL.len()], bool
                 Some(v) => values[key as usize] = v,
                 None if key.is_style() => recovered = true,
                 // A zone that only a newer Toren has: UTC, and the line stays.
-                None if key == Key::TimeZone && value.is_some() => {}
+                None if matches!(key, Key::TimeZone | Key::Language | Key::Keymap)
+                    && value.is_some() => {}
                 None => return None,
             }
         } else if !valid_unknown(raw) {

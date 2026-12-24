@@ -98,8 +98,9 @@ pub struct AppIdentity {
     pub id: &'static str,
     /// Its menu label: a message ID in the desktop's texts.
     pub label: &'static str,
-    /// The place it was opened for from the Apps menu, or empty. The powerbox
-    /// passes it on with the home (ADR-0045).
+    /// The place or page it was opened for from the Apps menu, or empty. The
+    /// powerbox passes it on with the home (ADR-0045), and the app may ask for
+    /// it (`AskPage`).
     pub place: &'static str,
 }
 

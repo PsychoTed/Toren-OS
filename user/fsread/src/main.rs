@@ -835,6 +835,10 @@ mod target {
             }
             other => other.map_err(Fail::Block)?,
         };
+        // Without a clock the files are dated 1980, where FAT's calendar begins.
+        if let Ok(now) = libtoren::unix_time_ns() {
+            foreign_fs::set_clock((now / 1_000_000_000) as i64);
+        }
         Ok(WritableVolume::open(partition)?)
     }
 

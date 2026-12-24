@@ -55,6 +55,9 @@ mod launcher;
 mod launch_focus;
 
 #[cfg(any(target_os = "none", test))]
+mod fullscreen_note;
+
+#[cfg(any(target_os = "none", test))]
 mod menu_tree;
 
 #[cfg(any(target_os = "none", test))]
@@ -382,7 +385,7 @@ mod target {
             pointer: super::pointer::Route::default(),
             guard: super::dialog_guard::DialogGuard::default(),
             wishes: [None; 8],
-            indicator_until: None,
+            fullscreen_note: Default::default(),
             swallowed: 0,
             uses_escape: [false; 8],
             refit: 0,
@@ -610,7 +613,7 @@ mod target {
                 let indicator_deadline = if trusted.get() {
                     None
                 } else {
-                    pixels.expire_indicator()?
+                    pixels.sync_indicator()?
                 };
                 let notice_deadline = if trusted.get() {
                     None
@@ -909,6 +912,12 @@ mod target {
                                     managed
                                         .desktop
                                         .autohide_pointer(managed.layout.cursor(), clock_get()?);
+                                    // The top edge asks which program fills the screen.
+                                    managed.fullscreen_note.pointer(
+                                        managed.layout.cursor().1 == 0
+                                            && managed.layout.fullscreen_top().is_some(),
+                                        clock_get()?,
+                                    );
                                     if managed.desktop.motion(managed.layout.cursor())
                                         && let Some(menu) = managed.menu.as_mut()
                                     {
@@ -2380,18 +2389,32 @@ mod target {
     const SUPER_DOWN: u16 = 0x150;
     const SUPER_LEFT: u16 = 0x14b;
     const SUPER_RIGHT: u16 = 0x14d;
-    /// How long the full-screen indicator shows after entering full screen.
-    const INDICATOR_NS: u64 = 3_000_000_000;
+    /// The row of the full-screen indicator (ADR-0024): top centre, above everything.
+    const INDICATOR_TOP: u32 = 8;
+    const INDICATOR_HEIGHT: u32 = 24;
 
-    /// The full-screen indicator (ADR-0024): top centre, above everything.
-    fn indicator(screen_width: u32, uses_escape: bool) -> (Rect, &'static str) {
-        let label = super::i18n::text(if uses_escape {
+    /// A trusted surface: fixed colours, never the theme, and the name Toren knows the program by,
+    /// never the window's title, which the program chooses.
+    fn draw_indicator(display: &Display, managed: &Managed, slot: usize) -> Result<(), Error> {
+        let template = super::i18n::text(if managed.uses_escape[slot] {
             "window-fullscreen-leave-f11"
         } else {
             "window-fullscreen-leave"
         });
-        let width = (label.chars().count() as u32 * 8 + 16).min(screen_width);
-        (Rect((screen_width - width) / 2, 8, width, 24), label)
+        let name = if managed.linux & (1 << slot) != 0 {
+            "Linux"
+        } else {
+            managed.desktop.dock_apps[slot]
+                .and_then(|app| super::apps::APPS.get(app))
+                .map_or("?", |app| super::i18n::text(app.label))
+        };
+        let mut buffer = [0; super::app_end::TEXT_MAX];
+        let text = super::app_end::text(template, name, &mut buffer);
+        let screen_width = display.output().width;
+        let width = (text.chars().count() as u32 * 8 + 16).min(screen_width);
+        let (x, y) = ((screen_width - width) / 2, INDICATOR_TOP);
+        display.fill_rect(x, y, width, INDICATOR_HEIGHT, TRUSTED.surface_raised)?;
+        display.text_in(x + 8, y + 4, width - 16, text, TRUSTED.text)
     }
 
     /// The "stopped unexpectedly" notice (DOS-202): top centre, below the
@@ -2581,7 +2604,7 @@ mod target {
         ) {
             managed.layout.pending_resize(slot, frame, state);
             if state == WindowState::Fullscreen {
-                managed.indicator_until = Some(clock_get()?.saturating_add(INDICATOR_NS));
+                managed.fullscreen_note.show(clock_get()?);
             }
         }
         Ok(())
@@ -2732,8 +2755,8 @@ mod target {
         guard: super::dialog_guard::DialogGuard,
         /// What apps asked for their windows, applied in the next pass.
         wishes: [Option<Wish>; 8],
-        /// The full-screen indicator shows until then.
-        indicator_until: Option<u64>,
+        /// When the full-screen indicator shows.
+        fullscreen_note: super::fullscreen_note::Note,
         /// F11 and Esc presses the compositor used: their releases stay too.
         swallowed: u8,
         /// Per window: its app handles Esc, so only F11 leaves full screen.
@@ -3473,14 +3496,9 @@ mod target {
                         managed.desktop.paint_clock(display, self.snapshot)?;
                     }
                 } else if let Some(slot) = covered
-                    && managed.indicator_until.is_some()
+                    && managed.fullscreen_note.visible()
                 {
-                    let uses_escape = managed.uses_escape[slot];
-                    let (rect, label) = indicator(display.output().width, uses_escape);
-                    let Rect(x, y, w, h) = rect;
-                    // A trusted surface (ADR-0024): fixed colours, never the theme.
-                    display.fill_rect(x, y, w, h, TRUSTED.surface_raised)?;
-                    display.text_in(x + 8, y + 4, w - 16, label, TRUSTED.text)?;
+                    draw_indicator(display, managed, slot)?;
                 }
                 if let Some(notice) = managed.notice.as_ref() {
                     let Rect(x, y, w, h) = notice.rect;
@@ -3643,24 +3661,18 @@ mod target {
             Ok(None)
         }
 
-        /// Hide the full-screen indicator once its time is up; until then,
-        /// return when that is.
-        fn expire_indicator(&mut self) -> Result<Option<u64>, Error> {
+        /// Show or hide the full-screen indicator when it is time. Returns when to look again.
+        fn sync_indicator(&mut self) -> Result<Option<u64>, Error> {
             let Some(managed) = self.managed.as_deref_mut() else {
                 return Ok(None);
             };
-            let Some(until) = managed.indicator_until else {
-                return Ok(None);
-            };
-            if clock_get()? < until {
-                return Ok(Some(until));
+            let changed = managed.fullscreen_note.tick(clock_get()?);
+            let next = managed.fullscreen_note.deadline();
+            if changed {
+                let width = managed.desktop.output().width;
+                self.repaint_managed(Rect(0, INDICATOR_TOP, width, INDICATOR_HEIGHT))?;
             }
-            managed.indicator_until = None;
-            let (rect, _) = indicator(managed.desktop.output().width, true);
-            let (wide, _) = indicator(managed.desktop.output().width, false);
-            self.repaint_managed(rect)?;
-            self.repaint_managed(wide)?;
-            Ok(None)
+            Ok(next)
         }
 
         fn apply_pending_titles(&mut self) -> Result<Option<u64>, Error> {

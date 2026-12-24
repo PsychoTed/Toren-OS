@@ -1626,9 +1626,11 @@ dependencies = [
 name = "toren-weather"
 version = "0.1.0"
 dependencies = [
+ "libm",
  "libtoren",
  "serde_json",
  "toren-net",
+ "toren-time",
  "toren-web",
 ]
 
@@ -1777,6 +1779,7 @@ dependencies = [
  "toren-app",
  "toren-gui",
  "toren-i18n",
+ "toren-time",
  "toren-weather",
 ]
 

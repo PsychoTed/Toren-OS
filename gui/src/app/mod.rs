@@ -353,6 +353,13 @@ pub trait App {
         None
     }
 
+    /// The user opened the app for this one of its pages in the Apps menu, such as
+    /// `appearance` in Settings. Called at most once, soon after the window opens. The default does
+    /// nothing.
+    fn page_opened(&self, _page: &str) -> Option<Self::Message> {
+        None
+    }
+
     /// The app's private data folder became usable (`true`), or will not
     /// be this session (`false`: no disk, a locked disk, no file service).
     /// Called once, soon after the window opens. On Toren the folder is
@@ -1469,6 +1476,15 @@ impl<A: App> Ui<A> {
         }
         self.activity = activity;
         if let Some(message) = self.app.activity(activity) {
+            self.send(message);
+        }
+    }
+
+    /// The page the user opened the app for ([`App::page_opened`]), or empty.
+    pub fn set_page(&mut self, page: &str) {
+        if !page.is_empty()
+            && let Some(message) = self.app.page_opened(page)
+        {
             self.send(message);
         }
     }

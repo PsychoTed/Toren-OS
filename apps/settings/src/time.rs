@@ -203,10 +203,10 @@ impl<W: Worker<Request, Option<Answer>>> Time<W> {
         };
         self.asked = None;
         self.status = match (answer, asked) {
-            (Some(Answer::Clock(true)), Request::Zone(zone)) => {
+            (Some(Answer::Setting(true)), Request::Zone(zone)) => {
                 Status::Good(ids::TIME_ZONE_SAVED, String::from(self.city(zone)))
             }
-            (Some(Answer::Clock(true)), _) => Status::None,
+            (Some(Answer::Setting(true)), _) => Status::None,
             _ => Status::Failed(ids::TIME_NOT_SAVED, String::new()),
         };
         self.refresh();

@@ -18,7 +18,7 @@ pub fn picture<M>(sky: Sky, is_day: bool, name: Text) -> Canvas<M> {
         }),
         Sky::Drizzle => drops(cloud(sheet, -5.0), 4.0),
         Sky::Rain | Sky::Showers => drops(cloud(sheet, -5.0), 9.0),
-        Sky::FreezingRain => flakes(drops(cloud(sheet, -5.0), 9.0), &[24.0]),
+        Sky::FreezingRain | Sky::Sleet => flakes(drops(cloud(sheet, -5.0), 9.0), &[24.0]),
         Sky::Snow | Sky::SnowShowers => flakes(cloud(sheet, -5.0), &[14.0, 24.0, 34.0]),
         Sky::Thunder => {
             let bolt = path()

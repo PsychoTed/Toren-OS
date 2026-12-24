@@ -3,10 +3,10 @@
 //! in use, exports it as a theme file, imports theme files and tries themes
 //! (docs/THEMES.md, ADR-0043). The page Logs turns the hardware log on or off
 //! and saves the logs on a USB stick (ADR-0046). The page Date and time chooses the time zone
-//! (ADR-0057). The app only reads settings
+//! (ADR-0057), and Language and keyboard the language and the layout. The app only reads settings
 //! (`settings-read`); the rest goes through the import worker
 //! (`theme-import`), which cannot keep a look either, and the log worker
-//! (`logs`), which never tells what is in a log and also saves the time zone.
+//! (`logs`), which never tells what is in a log and also saves the time zone, the language and the layout.
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
 
@@ -18,6 +18,8 @@ extern crate alloc;
 mod appearance;
 #[cfg(any(target_os = "none", test))]
 mod export;
+#[cfg(any(target_os = "none", test))]
+mod locale;
 #[cfg(any(target_os = "none", test))]
 mod logs;
 #[cfg(any(target_os = "none", test))]
@@ -60,6 +62,7 @@ fn main() {}
 #[cfg(target_os = "none")]
 mod target {
     use crate::appearance::Page;
+    use crate::locale::Locale;
     use crate::time::{Reading, Time};
     use crate::{export, worker};
     use libtoren::{Deadline, Endpoint, clock_get, startup::Startup};
@@ -110,7 +113,10 @@ mod target {
         let time = log_worker
             .and_then(worker::time)
             .map(|worker| Time::new(worker, move || client.map_or(Reading::UNKNOWN, reading)));
-        let page = Page::new(look, themes, time, logs);
+        let locale = log_worker
+            .and_then(worker::locale)
+            .map(|worker| Locale::new(worker, || (toren_app::language(), toren_app::keyboard())));
+        let page = Page::new(look, themes, time, locale, logs);
         toren_app::run(start, "settings", page, &crate::TRANSLATIONS)
     }
 }
