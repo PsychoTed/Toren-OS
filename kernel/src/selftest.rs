@@ -1405,16 +1405,20 @@ fn test_many_threads() -> bool {
     static WAITING: AtomicU64 = AtomicU64::new(0);
     static GAVE_UP: AtomicU64 = AtomicU64::new(0);
     static WOKEN: AtomicU64 = AtomicU64::new(0);
+    static GIVE_UP: AtomicU64 = AtomicU64::new(0);
+    GIVE_UP.store(u64::MAX, Ordering::SeqCst);
     OPEN.store(false, Ordering::SeqCst);
     for count in [&WAITING, &GAVE_UP, &WOKEN] {
         count.store(0, Ordering::SeqCst);
     }
 
-    fn wait(until: u64) {
+    // With `short`, a thread gives up at `GIVE_UP`, which is set when all of them wait.
+    fn wait(short: bool) {
         WAITING.fetch_add(1, Ordering::SeqCst);
         loop {
             {
                 let mut waiters = WAITERS.lock();
+                let until = if short { GIVE_UP.load(Ordering::SeqCst) } else { u64::MAX };
                 let done = if OPEN.load(Ordering::SeqCst) {
                     &WOKEN
                 } else if crate::time::ticks() >= until {
@@ -1450,10 +1454,9 @@ fn test_many_threads() -> bool {
     let few = cost(sched::current_id());
     let mut threads = 0;
     let mut last = 0;
-    let give_up = crate::time::ticks() + crate::time::HZ;
     while sched::list().len() < MAX_THREADS - RESERVED {
-        let until = if threads % 3 == 1 { give_up } else { u64::MAX };
-        match sched::spawn("test-many", move || wait(until)) {
+        let short = threads % 3 == 1;
+        match sched::spawn("test-many", move || wait(short)) {
             Ok(id) => last = id,
             Err(_) => break,
         }
@@ -1470,6 +1473,8 @@ fn test_many_threads() -> bool {
     let filled = sched::list().len() == MAX_THREADS - RESERVED && wait_for(&WAITING, threads);
     let refused = !crate::usertest::can_start_program();
     let for_toren = sched::spawn("test-one-more", || {}).is_ok();
+    GIVE_UP.store(crate::time::ticks() + crate::time::HZ / 10, Ordering::SeqCst);
+    WAITERS.lock().wake_all();
     let gave_up = wait_for(&GAVE_UP, short);
     let many = cost(last);
     OPEN.store(true, Ordering::SeqCst);

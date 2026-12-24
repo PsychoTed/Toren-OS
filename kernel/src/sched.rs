@@ -49,8 +49,8 @@ use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering
 /// Stackstorlek för kärntrådar (sidor à 4 KiB).
 pub const STACK_PAGES: u64 = 4;
 const MAX_CPUS: usize = sync::MAX_CPUS;
-/// Högst så många trådar samtidigt (samma som antalet stackar).
-pub const MAX_THREADS: usize = mm::stack::MAX_STACKS;
+/// Högst så många trådar samtidigt.
+pub const MAX_THREADS: usize = 512;
 /// Places that ordinary programs cannot take, so that Toren's own services and the kernel can always start a
 /// thread, whatever the programs do.
 pub const RESERVED: usize = 64;
