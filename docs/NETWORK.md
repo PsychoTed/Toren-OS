@@ -108,11 +108,22 @@ USB adapter / phone          Linux driver VM         native driver, if any
 * **An app** gets the internet when its manifest asks for `network` (apps/README.md). The kernel makes the capability, with
   the one right `connect` and a number of the app's own in the badge.
 * **The weather app** (`apps/weather`) is the first one. `user/toren-weather` asks for the forecast and reads the answer, and has no
-  window, so the desktop's panel can use it later. The source is [Open-Meteo](https://open-meteo.com/en/terms). Its data are free with attribution (CC BY 4.0), which the app shows.
-  **Its server is free only for non-commercial use:** no subscriptions and no advertising, and fewer than 10,000 questions a day.
-  Whoever sells Toren, or ships it with something that is sold, must pay for the server or choose another source first. All that is particular to
-  the source is in `user/toren-weather/src/lib.rs`. The server gets to know the chosen town, to a tenth of a degree, and the address the question comes from.
-  Its terms say that it keeps logs for 90 days. A question names no user, no installation and no Toren (read 2026-12-23).
+  window, so the desktop's panel can use it later. The user chooses a country, a town and a weather service. The 92,000 towns are in the
+  program (`tools/towns.py`, from GeoNames), and so is the search: nobody outside sees what is typed. Only services that cover the town are offered:
+
+  | Service | Covers | Terms (read 2026-12-24) |
+  | --- | --- | --- |
+  | [Open-Meteo](https://open-meteo.com/en/terms), used until the user chooses | The world | Data CC BY 4.0. **The server is free only for non-commercial use:** no subscriptions and no advertising, and fewer than 10,000 questions a day. Keeps logs for 90 days. |
+  | [MET Norway](https://docs.api.met.no/doc/TermsOfService) | The world, finest in the Nordic countries | Data CC BY 4.0, also for commercial use. Wants the program's name and a place where its makers can be reached (`User-Agent`), no new question before the answer's `Expires`, and at most 20 questions a second from all users together. The name Yr may not be used. Logs the address and the position. |
+  | [SMHI](https://www.smhi.se/en/services/open-data/conditions-of-use-1.33347) | The Nordic countries except Iceland, and the Baltic ones | Data CC BY 4.0, also for commercial use. No unnecessary questions. |
+
+  All get the town to a tenth of a degree, and see the address the question comes from. No question names a user or an installation, and only
+  MET Norway is told that Toren asks. The window says so for the chosen service, with the source and the licence. An answer is kept in memory for as
+  long as its service says that it is the newest, at most three hours, but not when the app is closed.
+  Whoever sells Toren, or ships it with something that is sold, must pay for Open-Meteo's server or put another service first. MET Norway advises
+  programs with many users to ask through a server of their own, which Toren does not have.
+  To add a service, write a file like those in `user/toren-weather/src/services` and a line in `SERVICES`. It must allow questions straight from the
+  users' machines without a key, and offer TLS 1.3. The national services of more countries are welcome.
 * **Linux programs** started with `linux <program>` reach the internet, and the home network with `linux --home <program>`.
   With `linux --listen <program>` others can connect to it over TCP, until it ends. Whoever reaches the machine can, so also the internet if the
   machine has a public address. A port that somebody listens on belongs to one program at a time.

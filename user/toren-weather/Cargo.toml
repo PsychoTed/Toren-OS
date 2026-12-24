@@ -11,8 +11,10 @@ test-server = ["toren-web/test-authority"]
 
 [dependencies]
 libtoren = { path = "../libtoren" }
+libm = "0.2"
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 toren-net = { path = "../toren-net" }
+toren-time = { path = "../toren-time" }
 toren-web = { path = "../toren-web" }
 
 [dev-dependencies]
