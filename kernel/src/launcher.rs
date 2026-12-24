@@ -24,6 +24,8 @@
 //!   caller lends its `console` for the installer's questions (recovery
 //!   key, password); the keys go to the installer until it ends.
 //! - [`OP_SAVE_LOG`]: write a text of the caller's to a USB stick (ABI 0.59, `crate::usb_log`).
+//! - [`OP_UPDATE`]: install the update file on a USB stick into the system slot that is not running
+//!   (ABI 0.68, ADR-0058). The caller only lends its console; `updater` checks and asks.
 //!
 //! The kernel parses no command line here. The request is a fixed `u64`
 //! argument followed by zero or more UTF-8 strings separated by one zero
@@ -56,6 +58,7 @@ pub const OP_KEYMAP: u64 = 7;
 pub const OP_INSTALL: u64 = 8;
 pub const OP_KEYTEST: u64 = 9;
 pub const OP_SAVE_LOG: u64 = 10;
+pub const OP_UPDATE: u64 = 11;
 
 /// `OP_SESSION` argument bit: a managed desktop session (`--desktop`).
 pub const SESSION_MANAGED: u64 = 1;
@@ -310,14 +313,7 @@ fn operate(caller: &crate::process::Process, op: u64, raw: &[u8], out_len: usize
             // questions while the caller waits here; 0 = none.
             let console = match req.arg {
                 0 => None,
-                h => {
-                    let h = u32::try_from(h).map_err(|_| INVALID_HANDLE)?;
-                    match caller.caps().object(h, rights::READ | rights::WRITE) {
-                        Ok(Object::Console(t)) => Some(t),
-                        Ok(_) => return Err(CAP_DENIED),
-                        Err(e) => return Err(crate::ipc::cap_code(e)),
-                    }
-                }
+                h => Some(lent_console(caller, h)?),
             };
             // Waits for the installer (as the old kernel shell's `install` did).
             let status = crate::fs::install(typed, console).map_err(|e| install_error(&e))?;
@@ -333,17 +329,43 @@ fn operate(caller: &crate::process::Process, op: u64, raw: &[u8], out_len: usize
                 Ok(_) => return Err(CAP_DENIED),
                 Err(e) => return Err(crate::ipc::cap_code(e)),
             };
-            let saved = crate::usb_log::save(&text, req.arg >> 32);
-            let said = saved.as_ref().map_or_else(|why| why.text().as_bytes(), |name| name.as_bytes());
-            let mut out = Vec::new();
-            out.try_reserve_exact(said.len()).map_err(|_| NO_MEMORY)?;
-            out.extend_from_slice(said);
-            // The length of the file's name, or of why there is no file, and then the reason's
-            // number too (ABI 0.62).
-            let failed = saved.as_ref().map_or_else(|why| 1 << 32 | why.number() << 40, |_| 0);
-            Ok(Answer { value: said.len() as u64 | failed, out })
+            match crate::usb_log::save(&text, req.arg >> 32) {
+                Ok(name) => Ok(Answer { value: name.len() as u64, out: name.into_bytes() }),
+                Err(why) => trouble(why, 1),
+            }
+        }
+        OP_UPDATE => {
+            if !s.is_empty() {
+                return Err(INVALID_ARGUMENT);
+            }
+            let console = lent_console(caller, req.arg)?;
+            match crate::fs::update(console).map_err(|e| install_error(&e))? {
+                Ok(status) => Ok(Answer { out: Vec::new(), value: status.code() }),
+                // No exit status has this kind.
+                Err(why) => trouble(why, 5),
+            }
         }
         _ => Err(INVALID_ARGUMENT),
+    }
+}
+
+/// Why a USB stick could not be used: the text, its length in the value's low half, `kind` in bits
+/// 32-39 and the reason's number in bits 40-47 (ABI 0.62).
+fn trouble(why: crate::usb_log::Trouble, kind: u64) -> Result<Answer, u64> {
+    let text = why.text().as_bytes();
+    let mut out = Vec::new();
+    out.try_reserve_exact(text.len()).map_err(|_| NO_MEMORY)?;
+    out.extend_from_slice(text);
+    Ok(Answer { value: text.len() as u64 | kind << 32 | why.number() << 40, out })
+}
+
+/// The caller's console `h`, for a program that asks questions while the caller waits.
+fn lent_console(caller: &crate::process::Process, h: u64) -> Result<TryArc<crate::terminal::Terminal>, u64> {
+    let h = u32::try_from(h).map_err(|_| INVALID_HANDLE)?;
+    match caller.caps().object(h, rights::READ | rights::WRITE) {
+        Ok(Object::Console(t)) => Ok(t),
+        Ok(_) => Err(CAP_DENIED),
+        Err(e) => Err(crate::ipc::cap_code(e)),
     }
 }
 
@@ -405,7 +427,7 @@ pub fn test_cap_and_requests() -> bool {
     ) else {
         return false;
     };
-    let caps_ok = (OP_PROGRAMS..=OP_SAVE_LOG).all(|op| authorized(&t, good, op).is_ok())
+    let caps_ok = (OP_PROGRAMS..=OP_UPDATE).all(|op| authorized(&t, good, op).is_ok())
         && authorized(&t, weak, OP_KEYMAP).is_err()
         && authorized(&t, wrong, OP_KEYMAP) == Err(CAP_DENIED)
         && authorized(&t, good.wrapping_add(1000), OP_KEYMAP).is_err()

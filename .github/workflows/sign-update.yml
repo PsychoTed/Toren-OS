@@ -1,0 +1,63 @@
+# sign-update: makes, signs and checks update files (tools/sign-update/). Tested on the three host
+# systems it supports, since the person with the key runs it on a computer of their own. The keys in
+# the tests are made there and thrown away: no key for a release is ever in GitHub (ADR-0058).
+name: sign-update
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "tools/sign-update/**"
+      - "user/toren-update/**"
+      - "user/toren-time/**"
+      - "user/boot-slots.rs"
+      - "user/installer/src/image.rs"
+      - "tfs/**"
+      - ".github/workflows/sign-update.yml"
+      - "rust-toolchain.toml"
+  pull_request:
+    paths:
+      - "tools/sign-update/**"
+      - "user/toren-update/**"
+      - "user/toren-time/**"
+      - "user/boot-slots.rs"
+      - "user/installer/src/image.rs"
+      - "tfs/**"
+      - ".github/workflows/sign-update.yml"
+      - "rust-toolchain.toml"
+
+permissions:
+  contents: read
+
+concurrency:
+  # A new push to a pull request replaces its running checks; main always finishes.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  sign-update:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+        working-directory: tools/sign-update
+    steps:
+      - uses: actions/checkout@v6
+      - name: Rust (per rust-toolchain.toml)
+        run: |
+          rustup show
+          rustup component add rustfmt clippy
+      - name: Formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --locked
+      - name: Release build
+        run: cargo build --locked --release

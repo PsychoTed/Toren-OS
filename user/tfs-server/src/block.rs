@@ -126,6 +126,12 @@ impl BlockClient {
         result
     }
 
+    /// A request with neither payload nor reply (`BEGIN`, `OFFER`).
+    #[allow(dead_code)] // only `updater` has these
+    pub fn request(&mut self, op: u32) -> Result<(), u32> {
+        self.call(op, &[], None, &mut []).map(|_| ())
+    }
+
     fn transfer(&mut self, op: u32, block: u64, count: u64) -> Result<(), IoError> {
         let mut payload = [0u8; 16];
         payload[..8].copy_from_slice(&block.to_le_bytes());

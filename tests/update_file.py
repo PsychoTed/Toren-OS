@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""A running Toren installs a signed update file from a USB stick (ADR-0058 step 3), and nothing else.
+
+    update_file.py <directory for its files> <TEST_UPDATER> <signing tool> <test key> <other key> <QEMU and its options...>
+
+Every boot is one from an installed disk, whose `updater` trusts the test key (`make test-updater`) until the last
+one, which has the `updater` that is released. Every key goes through a USB keyboard, the only one there is. The keys
+are made for this run (tests/run.sh), with the passphrase in `PASSPHRASE`. Exit status 0 if all is well.
+"""
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # `python3 -I` leaves it out
+import gpt_disk  # noqa: E402
+
+PASSPHRASE = b"only for this test run\n"
+KEYS = {" ": "spc", "/": "slash", ".": "dot"}
+MIB = gpt_disk.MIB
+# Of an update file (user/toren-update): the head, and a byte in each of its two signatures.
+HEAD = 9 * 4096
+SIGNATURES = {"slh-dsa-wrong": 600, "ml-dsa-wrong": 512 + 29_792 + 100}
+ESP, TFS, SLOT_A, SLOT_B = 1, 2, 3, 4
+WRITING = rb"updater: writing the new version"
+START = time.monotonic()
+TRIES = rb"the start menu offers the new version for a try"
+
+
+def say(text):
+    print(f"[{time.monotonic() - START:4.0f} s] {text}", flush=True)
+
+
+def run(*args, **more):
+    return subprocess.run([str(a) for a in args], check=True, stdout=subprocess.PIPE, **more).stdout
+
+
+class Files:
+    """The update files, each on a stick of its own."""
+
+    def __init__(self, out, updater, tool, key, other_key):
+        self.out, self.tool, self.key, self.other_key = out, tool, key, other_key
+        self.env = {**os.environ, "MTOOLS_SKIP_CHECK": "1"}
+        # The system that is on the disk, and in the update: with the `updater` for this test.
+        self.system = out / "system.img"
+        shutil.copy("build/system.img", self.system)
+        self.put_updater(self.system, updater)
+        whole = self.signed("whole", self.system, "0.99.0")
+        # A small one for what is refused, or not written.
+        small_image = out / "small.img"
+        run("mformat", "-C", "-i", small_image, "-T", 40 * MIB // 512, "-h", "64", "-s", "32", "-F", "::")
+        small = self.signed("small", small_image, "0.99.0")
+        other = self.signed("other-key", small_image, "0.99.0", key=other_key)
+        self.files = {
+            "whole": whole,
+            "small": small,
+            "other-key": other,
+            "older": self.signed("older", small_image, "0.0.1"),
+            "cut": whole[: len(whole) - 3 * MIB],
+        }
+        for name, at in SIGNATURES.items():
+            self.files[name] = small[:at] + bytes([small[at] ^ 1]) + small[at + 1:]
+        for name, data in self.files.items():
+            self.stick(name, data)
+
+    def put_updater(self, image, updater, at=""):
+        run("mcopy", "-o", "-i", f"{image}{at}", updater, "::/boot/user/updater", env=self.env)
+
+    def signed(self, name, image, version, key=None):
+        sparse, packed, done = (self.out / f"{name}.{kind}" for kind in ("sparse", "packed", "update"))
+        run(sys.executable, "-I", "tools/esp_sparse.py", image, sparse)
+        run(self.tool, "pack", sparse, packed, version, "0123456789ab", "2000000000")
+        run(self.tool, "--secret-stdin", "sign", key or self.key, packed, done, input=PASSPHRASE)
+        data = done.read_bytes()
+        for file in (sparse, packed, done):
+            file.unlink()
+        return data
+
+    def stick(self, name, data):
+        fat, file = self.out / "fat.img", self.out / "file"
+        file.write_bytes(data)
+        size = max(40 * MIB, (len(data) // MIB + 8) * MIB)
+        fat.unlink(missing_ok=True)
+        run("mformat", "-C", "-i", fat, "-T", size // 512, "-h", "64", "-s", "32", "-F", "-v", "STICK", "::")
+        run("mcopy", "-i", fat, file, "::/toren.update", env=self.env)
+        gpt_disk.stick(str(self.stick_path(name)), str(fat))
+        fat.unlink()
+        file.unlink()
+
+    def stick_path(self, name):
+        return self.out / f"stick-{name}.raw"
+
+
+class Machine:
+    """One boot of the disk."""
+
+    def __init__(self, out, name, qemu, disk, files):
+        self.log, monitor = out / f"{name}.log", out / f"{name}.mon"
+        say(f"boot: {name}")
+        # OVMF keeps its boot order in this file; without it the disk is always found.
+        subprocess.run(["mdel", "-i", f"{disk}@@1M", "::/NvVars"], capture_output=True)
+        self.files = files
+        self.qemu = subprocess.Popen([
+            *qemu, "-serial", f"file:{self.log}", "-monitor", f"unix:{monitor},server,nowait",
+            "-device", "qemu-xhci,id=xhci,p2=8,p3=8", "-device", "usb-kbd,bus=xhci.0,port=1",
+            "-drive", f"if=none,id=disk,format=raw,file={disk}", "-device", "pcie-root-port,id=disk-port",
+            "-device", "virtio-blk-pci,bus=disk-port,drive=disk,disable-legacy=on,disable-modern=off",
+        ])
+        try:
+            self.wait(rb"toren:/>", 0, 150)
+            self.keyboard(0)
+            self.monitor = socket.socket(socket.AF_UNIX)
+            self.monitor.settimeout(3)
+            self.monitor.connect(str(monitor))
+        except BaseException:
+            self.qemu.kill()
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        """The power goes."""
+        self.qemu.kill()
+        self.qemu.wait()
+        self.monitor.close()
+
+    def text(self):
+        data = self.log.read_bytes() if self.log.exists() else b""
+        return re.sub(rb"\x1b\[[0-9;]*[A-Za-z]", b"", data).replace(b"\r", b"")
+
+    def wait(self, what, start, seconds):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if found := re.search(what, self.text()[start:]):
+                return found
+            time.sleep(0.05)
+        raise SystemExit(f"no {what} after {seconds} s; the output so far:\n"
+                         f"{self.text()[start:].decode(errors='replace')[-6000:]}")
+
+    def keyboard(self, start):
+        self.wait(rb"(?s)xhci-driver: keyboard input active.*report ring armed", start, 60)
+
+    def command(self, command, pause=0.12):
+        self.monitor.sendall(command.encode() + b"\n")
+        time.sleep(pause)
+
+    def type(self, line):
+        """Type the line; what comes after it in the log starts at the result."""
+        start = len(self.text())
+        for key in [KEYS.get(key, key) for key in line] + ["ret"]:
+            self.command(f"sendkey {key} 40")
+        return start
+
+    def plug(self, name):
+        # Unplugging takes the drive away too.
+        self.command(f"drive_add 0 if=none,id={name},format=raw,file={self.files.stick_path(name)}")
+        self.command(f"device_add usb-storage,bus=xhci.0,id={name}-stick,drive={name}", 0.5)
+
+    def unplug(self, name):
+        self.command(f"device_del {name}-stick", 0.5)
+
+    def refuse(self, stick, why):
+        """`update` with this stick asks nothing, writes nothing and says `why`."""
+        if stick:
+            self.plug(stick)
+        start = self.type("update")
+        self.wait(why, start, 120)
+        self.keyboard(start)
+        assert b"to install it" not in self.text()[start:], "it asked"
+        if stick:
+            self.unplug(stick)
+        say(f"{stick}: {why.decode()}")
+
+    def ask(self, stick, answer):
+        """`update` with this stick, up to the answer to its question (`None`: the right one)."""
+        self.plug(stick)
+        start = self.type("update")
+        began = time.monotonic()
+        code = self.wait(rb"Type ([A-Z2-9]{4}) to install it|Not updated|nothing was written", start, 300)[1]
+        if not code:
+            raise SystemExit(f"{stick}: it did not ask:\n{self.text()[start:].decode(errors='replace')[-3000:]}")
+        code = code.decode().lower()
+        say(f"{stick}: asked after {time.monotonic() - began:.0f} s")
+        self.keyboard(start)
+        self.type(code if answer is None else answer)
+        self.unplug(stick)
+        return start
+
+
+def menu(disk):
+    with open(disk, "rb") as f:
+        f.seek(gpt_disk.menu_at(disk))
+        return f.read(512).split(b"\n")[0].removeprefix(b"# TOREN-SLOTS-1 ").decode()
+
+
+def partition_bytes(disk, n):
+    first, last, _ = gpt_disk.partition(disk, n)
+    with open(disk, "rb") as f:
+        f.seek(first * 512)
+        return f.read((last + 1 - first) * 512)
+
+
+def wait_until_written(disk, system, start):
+    """Until the first block with data after `start` is in slot B: about a third of the system."""
+    with open(system, "rb") as image, open(disk, "rb") as f:
+        image.seek(start)
+        while not any(data := image.read(4096)):
+            start += 4096
+        at = gpt_disk.partition(disk, SLOT_B)[0] * 512 + start
+        for _ in range(6000):
+            if os.pread(f.fileno(), 4096, at) == data:
+                return
+            time.sleep(0.01)
+    raise SystemExit("the new version is not being written")
+
+
+def check(what, right):
+    if not right:
+        raise SystemExit(f"FAIL {what}")
+    say(f"ok: {what}")
+
+
+def main():
+    out, updater, tool, key, other_key = (Path(a) for a in sys.argv[1:6])
+    qemu = sys.argv[6:]
+    files = Files(out, updater, tool, key, other_key)
+    disk = str(out / "disk.raw")
+    gpt_disk.slots(disk, "build/selector.sparse", str(files.system))
+
+    with Machine(out, "refused", qemu, disk, files) as pc:
+        start = pc.type("write /a.txt kept")
+        pc.wait(rb"\ntoren:/> $", start, 30)
+        before = gpt_disk.outside_sha(disk, TFS)
+        pc.refuse(None, rb"No USB stick has a file named toren\.update")
+        pc.refuse("other-key", rb"the file is not signed with a key")
+        for stick in SIGNATURES:
+            pc.refuse(stick, rb"the file is not signed with a key")
+        pc.refuse("older", rb"the file has an older version")
+        pc.refuse("cut", rb"the file is damaged or cut off")
+        pc.plug("small")
+        pc.refuse("whole", rb"more than one file named toren\.update")
+        pc.unplug("small")
+        start = pc.ask("small", "no")
+        pc.wait(rb"updater: nothing was written", start, 20)
+        check("nothing outside the Toren partition was written", gpt_disk.outside_sha(disk, TFS) == before)
+
+        others = gpt_disk.outside_sha(disk, [ESP, TFS, SLOT_B])
+        esp = partition_bytes(disk, ESP)
+        start = pc.ask("whole", None)
+        pc.wait(WRITING, start, 30)
+        wait_until_written(disk, files.system, start=20 * MIB)
+    data = partition_bytes(disk, SLOT_B)
+    check("the power went in the middle of the write", any(data) and TRIES not in re.sub(rb"\r", b"", pc.log.read_bytes()))
+    check("the menu does not offer what is half-written", menu(disk) == "a none" and not any(data[:4096]))
+
+    with Machine(out, "installed", qemu, disk, files) as pc:
+        start = pc.ask("whole", None)
+        pc.wait(rb"updater: done\.", start, 300)
+    check("slot A and the tables are as they were", gpt_disk.outside_sha(disk, [ESP, TFS, SLOT_B]) == others)
+    check("the start partition changed only in the menu", same_files(out, esp, partition_bytes(disk, ESP)))
+    check("the menu offers the new version", menu(disk) == "a trial")
+    data = partition_bytes(disk, SLOT_B)
+    system = files.system.read_bytes()
+    check("slot B holds the system", data[: len(system)] == system)
+    check("and the signed head", data[-MIB:][:HEAD] == files.files["whole"][:HEAD])
+
+    gpt_disk.choose(disk)
+    with Machine(out, "trial", qemu, disk, files) as pc:
+        start = pc.ask("small", None)
+        pc.wait(rb"the version that is running is new itself", start, 20)
+        check("a version on trial writes nothing over the old one", menu(disk) == "a trial")
+        pc.wait(rb"the new version works and is the usual one", 0, 120)
+        check("it took over", menu(disk) == "b previous")
+
+    files.put_updater(disk, Path("user/target/x86_64-unknown-none/release/updater"), f"@@{slot_at(disk, SLOT_B)}")
+    with Machine(out, "released", qemu, disk, files) as pc:
+        start = pc.type("cat /a.txt")
+        pc.wait(rb"\nkept\n", start, 30)
+        pc.refuse("small", rb"without a key for update files, so it trusts none|not signed with a key")
+        check("a released updater does not trust the test key", menu(disk) == "b previous")
+    return 0
+
+
+def slot_at(disk, n):
+    return gpt_disk.partition(disk, n)[0] * 512
+
+
+def same_files(out, before, after):
+    """The same files but for the menu and what OVMF keeps there."""
+    found = []
+    for data in (before, after):
+        image, folder = out / "esp.img", out / "esp"
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir()
+        image.write_bytes(data)
+        run("mcopy", "-s", "-i", image, "::/", folder)
+        found.append({
+            str(f.relative_to(folder)): f.read_bytes()
+            for f in folder.rglob("*") if f.is_file() and f.name not in ("NvVars", "limine.conf")
+        })
+    return found[0] == found[1]
+
+
+if __name__ == "__main__":
+    sys.exit(main())

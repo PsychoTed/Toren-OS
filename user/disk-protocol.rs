@@ -11,7 +11,7 @@
 //! Data never travels in messages. The client attaches up to `SLOTS` windows (shared memory
 //! objects of exactly `WINDOW_PAGES` pages, READ | WRITE | MAP): slot `SLOT_SCRATCH` is the
 //! partition server's own, for the partition table; the others are the windows of the partition
-//! server's clients (`tfs-server`, `fsread`, `installer`), passed on unchanged, so a block is
+//! server's clients (`tfs-server`, `fsread`, `installer`, `updater`), passed on unchanged, so a block is
 //! copied once, between the device's DMA buffer and the window that will use it.
 
 #[cfg(target_os = "none")]
@@ -25,12 +25,13 @@ pub const WINDOW_PAGES: u64 = 16;
 pub const WINDOW_BYTES: u64 = WINDOW_PAGES * 4096;
 /// Window slots. 0: the partition server's scratch window; 1: the Toren partition's client
 /// (`tfs-server` or `installer`); 2: the read-only foreign endpoint's client (`fsread`); 3:
-/// the FAT/exFAT write endpoint's client (`block-fat`).
-pub const SLOTS: u32 = 4;
+/// the FAT/exFAT write endpoint's client (`block-fat`); 4: the system slot's client (`updater`).
+pub const SLOTS: u32 = 5;
 pub const SLOT_SCRATCH: u32 = 0;
 pub const SLOT_MAIN: u32 = 1;
 pub const SLOT_FOREIGN: u32 = 2;
 pub const SLOT_FAT: u32 = 3;
+pub const SLOT_SYSTEM: u32 = 4;
 
 /// Empty. Reply: `u64` sectors, `u32` sector size (512 or 4096), `u32` flags (`FLAG_*`),
 /// the model (`MODEL` bytes, ASCII, zero-padded) and the driver's name (`NAME` bytes).

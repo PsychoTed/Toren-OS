@@ -98,6 +98,9 @@ pub enum Msg {
     HelpUpdate,
     InstallElsewhere,
     UpdateElsewhere,
+    UpdateLooking,
+    UpdateNoFile,
+    UpdateFailed,
     ArgCode,
     InstallFailed,
     TimerCalibration,
@@ -477,8 +480,8 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "Installerar Toren OS på disken (listar den och visar en kod först; radering kräver att koden skrivs)",
         ),
         Msg::HelpUpdate => (
-            "Update the Toren OS on the disk from this USB stick, keeping the files (shows a code first)",
-            "Uppdaterar Toren OS på disken från USB-stickan och behåller filerna (visar en kod först)",
+            "Update the Toren OS on the disk from a USB stick, keeping the files (asks for a code first)",
+            "Uppdaterar Toren OS på disken från en USB-sticka och behåller filerna (ber om en kod först)",
         ),
         Msg::InstallElsewhere => (
             "This boot only updates. To install and erase the disk, restart and choose \"Install Toren OS\" in the boot menu.",
@@ -488,6 +491,15 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "Toren is updated from a USB stick with the new version: start the computer from it and choose \"Update Toren OS\" in the boot menu.",
             "Toren uppdateras från en USB-sticka med den nya versionen: starta datorn från den och välj \"Update Toren OS\" i startmenyn.",
         ),
+        Msg::UpdateLooking => (
+            "Looking for the file toren.update on the USB sticks. USB keyboards and mice stop until it has been read...",
+            "Letar efter filen toren.update på USB-stickorna. USB-tangentbord och USB-möss står stilla tills den är läst...",
+        ),
+        Msg::UpdateNoFile => (
+            "No USB stick has a file named toren.update, so there is nothing to install. The file must be in the stick's top folder.",
+            "Ingen USB-sticka har en fil som heter toren.update, så det finns inget att installera. Filen ska ligga överst på stickan, inte i en mapp.",
+        ),
+        Msg::UpdateFailed => ("Not updated", "Inte uppdaterad"),
         Msg::ArgCode => ("[code]", "[kod]"),
         Msg::InstallFailed => (
             "Could not run the installer:",
