@@ -553,9 +553,9 @@ fn log_lines(out: &mut Out, log: &crate::syslog::Log, first: u64, on: bool) {
 }
 
 fn pci(out: &mut Out) {
-    // The visitor runs under the PCI registry's lock: room for 256
-    // functions first, never allocate there.
-    out.reserve(16 + 256 * 64);
+    // The visitor runs under the PCI registry's lock: room for all
+    // functions first, never allocate there. Their number is fixed after the start.
+    out.reserve(crate::arch::pci::function_count().saturating_mul(64).saturating_add(16));
     // The summary needs the count, known only after the visit: it comes
     // last, like the event log's.
     let (count, complete) = crate::arch::pci::snapshot(&mut |f| {

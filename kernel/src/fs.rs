@@ -504,16 +504,16 @@ fn start_disk() -> Option<(TryArc<Endpoint>, Table)> {
 fn list_disks() {
     use crate::arch::pci::{DriverNote, note_driver};
     for bus in DISK_BUSES {
-        let (controllers, count) = crate::arch::pci::disk_controllers::<4>(bus);
+        let controllers = crate::arch::pci::disk_controllers(bus);
         let (name, kind, _) = disk_driver(bus);
-        if count == 0 {
+        if controllers.is_empty() {
             continue;
         }
         let Ok(driver) = module(name) else {
             crate::println!("Disk: {name} module missing");
             continue;
         };
-        for &address in &controllers[..count] {
+        for address in controllers {
             let (s, b, d, f) = address;
             let process = match crate::programs::start_pci_service(driver, address, "list", &[]) {
                 Ok(process) => process,
@@ -558,8 +558,8 @@ fn disk_driver(bus: DiskBus) -> (&'static str, &'static str, &'static str) {
 /// finds a disk and serves it. None of them formats;
 /// `tfs-server` never formats a disk behind them (no `FLAG_AUTO_FORMAT`).
 fn start_controllers(bus: DiskBus) -> Option<(TryArc<Endpoint>, Table)> {
-    let (controllers, count) = crate::arch::pci::disk_controllers::<4>(bus);
-    if count == 0 {
+    let controllers = crate::arch::pci::disk_controllers(bus);
+    if controllers.is_empty() {
         return None;
     }
     let (name, kind, empty) = disk_driver(bus);
@@ -567,7 +567,7 @@ fn start_controllers(bus: DiskBus) -> Option<(TryArc<Endpoint>, Table)> {
         crate::println!("Disk: {name} module missing, files stay in RAM");
         return None;
     };
-    for &address in &controllers[..count] {
+    for address in controllers {
         let endpoint = Endpoint::create()?;
         let holder = Table::with_owner(0).ok()?;
         holder.insert_root(Object::Endpoint(endpoint.clone()), rights::SEND, 0).ok()?;

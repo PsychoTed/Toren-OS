@@ -36,23 +36,28 @@ const MAX_POOLS: usize = 8;
 
 pub static POOLS: Mutex<([Option<Pool>; MAX_POOLS], usize)> = Mutex::new(([None; MAX_POOLS], 0));
 
-fn add(p: Pool) {
+/// False if there is no room.
+fn add(p: Pool) -> bool {
     let mut g = POOLS.lock();
     let n = g.1;
     if n < MAX_POOLS {
         g.0[n] = Some(p);
         g.1 += 1;
     }
+    n < MAX_POOLS
 }
 
 pub fn init() {
     let (total, _) = super::frame::stats();
-    add(Pool { kind: PoolKind::System, base: 0, size: total * super::PAGE_SIZE, flags: CPU_VISIBLE | COHERENT | CACHEABLE });
+    let (mut seen, mut used) = (1, 0);
+    used += u64::from(add(Pool { kind: PoolKind::System, base: 0, size: total * super::PAGE_SIZE, flags: CPU_VISIBLE | COHERENT | CACHEABLE }));
     if let Some(map) = limine::MEMMAP.response() {
         for e in map.entries().filter(|e| e.kind == limine::MEMMAP_FRAMEBUFFER) {
-            add(Pool { kind: PoolKind::Framebuffer, base: e.base, size: e.length, flags: CPU_VISIBLE | DEVICE_LOCAL | CONTIGUOUS | WRITE_COMBINING });
+            seen += 1;
+            used += u64::from(add(Pool { kind: PoolKind::Framebuffer, base: e.base, size: e.length, flags: CPU_VISIBLE | DEVICE_LOCAL | CONTIGUOUS | WRITE_COMBINING }));
         }
     }
+    crate::skipped::note("memory pools", seen, used, "limit 8");
 }
 
 pub fn list() -> ([Option<Pool>; MAX_POOLS], usize) {
