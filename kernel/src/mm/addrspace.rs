@@ -122,7 +122,7 @@ pub struct AddressSpace {
 }
 
 /// At most this many different memory objects mapped in one space.
-pub const MAX_SHARED_OBJECTS: usize = 128;
+pub const MAX_SHARED_OBJECTS: usize = 1024;
 
 /// Why `map_object` was refused. Nothing is mapped when it returns an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -488,6 +488,9 @@ impl AddressSpace {
     /// pages then).
     pub fn unmap_range(&self, virt: u64, pages: u64) -> u64 {
         const UNMAP_BATCH: u64 = 64;
+        /// A batch ends early after it had to look for so many objects: each search goes through all
+        /// of the space's objects, with interrupts off.
+        const SEARCHES: usize = 4;
         let mut removed = 0;
         let mut done = 0;
         while done < pages {
@@ -496,7 +499,7 @@ impl AddressSpace {
                 let Some(used) = self.next_used(virt + done * PAGE_SIZE, virt + pages * PAGE_SIZE) else { break };
                 done = (used - virt) / PAGE_SIZE;
             }
-            let n = (pages - done).min(UNMAP_BATCH);
+            let mut n = (pages - done).min(UNMAP_BATCH);
             let start = virt + done * PAGE_SIZE;
             let mut phys = [0u64; UNMAP_BATCH as usize];
             let mut count = 0;
@@ -504,13 +507,16 @@ impl AddressSpace {
             let mut untouched = 0;
             // Objects whose last page here went in this batch: let go of
             // them only after the shootdown.
-            let mut released: [Option<TryArc<MemObject>>; UNMAP_BATCH as usize] = [const { None }; UNMAP_BATCH as usize];
+            let mut released: [Option<TryArc<MemObject>>; SEARCHES] = [const { None }; SEARCHES];
             // Objects one of whose mappings lost its last page here: their
             // records (and nodes) go after the locks are released (DOS-056).
-            let mut emptied: [Option<TryArc<MemObject>>; UNMAP_BATCH as usize] = [const { None }; UNMAP_BATCH as usize];
+            let mut emptied: [Option<TryArc<MemObject>>; SEARCHES] = [const { None }; SEARCHES];
             {
                 let mut t = self.tables.lock();
                 let mut shared = self.shared.lock();
+                // Where the last page's object is in `shared`: the next page is often of the same.
+                let mut last = None;
+                let mut searches = 0;
                 for i in 0..n {
                     match t.unmap(start + i * PAGE_SIZE) {
                         Some(Removed::Owned(p)) => {
@@ -522,7 +528,11 @@ impl AddressSpace {
                         Some(Removed::Borrowed(p)) if p == super::memobj::zero_page() => borrowed += 1,
                         Some(Removed::Borrowed(p)) => {
                             borrowed += 1;
-                            let k = shared.iter().position(|(o, _)| o.contains(p)).expect("addrspace: borrowed page of no mapped object");
+                            let k = last.filter(|&k: &usize| shared[k].0.contains(p)).unwrap_or_else(|| {
+                                searches += 1;
+                                shared.iter().position(|(o, _)| o.contains(p)).expect("addrspace: borrowed page of no mapped object")
+                            });
+                            last = Some(k);
                             let o = &shared[k].0;
                             if o.unmapped(self, start + i * PAGE_SIZE, p) && !emptied.iter().flatten().any(|e| TryArc::ptr_eq(e, o)) {
                                 let slot = emptied.iter_mut().find(|r| r.is_none()).expect("addrspace: more objects than slots");
@@ -531,12 +541,17 @@ impl AddressSpace {
                             shared[k].1 -= 1;
                             if shared[k].1 == 0 {
                                 let (o, _) = shared.swap_remove(k);
+                                last = None;
                                 let slot = released.iter_mut().find(|r| r.is_none()).expect("addrspace: more objects than slots");
                                 *slot = Some(o);
                             }
                         }
                         Some(Removed::Untouched) => untouched += 1,
                         None => {}
+                    }
+                    if searches == SEARCHES {
+                        n = i + 1;
+                        break;
                     }
                 }
                 t.give_back(untouched);
