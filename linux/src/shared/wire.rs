@@ -220,7 +220,7 @@ structures! {
     Entry { node kind name }
     OpenState { position flags }
     Lock { owner write start end }
-    PipeState { bytes next room readers writers reader_changes writer_changes }
+    PipeState { bytes next room readers writers reader_changes writer_changes named }
     PairState {
         bytes readable writable hung_up read_changes write_changes terminal size locked session foreground
     }
@@ -237,7 +237,7 @@ structures! {
     Info { signal code detail }
     Passed { 0 }
     Open { object flags shared listing }
-    Socket { name listener connection flow lost }
+    Socket { name listener connection flow lost named }
     Location { root steps }
 }
 
@@ -368,6 +368,7 @@ variants! {
         82 Introduce(about: about)
         83 Known(pid: pid)
         84 Stop(signal: signal)
+        85 NameWriters(pipe: pipe, named: named)
     }
 }
 
@@ -575,7 +576,7 @@ pub enum Call<'a> {
     ReadPipe {
         pipe: Pipe,
         len: u64,
-    }, // Result<Option<(&[u8], Vec<Passed>, usize)>>
+    }, // Result<Option<(&[u8], Vec<Passed>, (Option<u32>, usize), bool)>>
     WritePipe {
         pipe: Pipe,
         data: &'a [u8],
@@ -589,6 +590,11 @@ pub enum Call<'a> {
     Shut {
         pipe: Pipe,
         end: End,
+    },
+    /// No answer.
+    NameWriters {
+        pipe: Pipe,
+        named: bool,
     },
     Lost, // Vec<Passed>
     CreateCounter {

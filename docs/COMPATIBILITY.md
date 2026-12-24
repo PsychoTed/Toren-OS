@@ -204,7 +204,8 @@ Programs that map a file with `MAP_SHARED` see each other's changes, and so do t
 Toren `tfs-server` owns that memory, in parts of 64 KiB ([ADR-0052](adr/0052-the-file-service-owns-shared-file-pages.md)):
 
 * All programs together can have 96 parts (6 MiB) mapped. After that a file that a program opened only for reading
-  is copied, and a mapping of any other gets `ENOMEM`.
+  is copied, and a mapping of any other gets `ENOMEM`. Files that are only read can take 64 of the parts, and more than 1 MiB
+  of one is always copied. A copy does not show what others change in the file later.
 * What a program stores there is on the disk after `fsync`, `msync` or `sync`, when no program has the file any more, or when
   other changes are saved. Reading the file shows it at once.
 * After the end of the file there are zeros. On Linux whole pages there give `SIGBUS`.
@@ -372,6 +373,8 @@ abstract name. The host keeps who listens where and who waits to be accepted. On
 A message can take open files along (`SCM_RIGHTS`). They belong to its first byte, are held on the way, and get new
 numbers in the program that receives them. A receiver never gets the files of two messages at once. The host keeps them
 with the pipe, and hands back those that nobody can receive any more.
+With `SO_PASSCRED` the receiver also hears which process sent a message (`SCM_CREDENTIALS`): its number, and the one user and
+group that there are.
 
 Some sockets keep messages apart. Browsers use `SOCK_SEQPACKET` between their processes, and `SOCK_DGRAM` works in
 pairs (`socketpair`). Such a pipe holds a row of messages, each with its own open files, and what does not fit in the

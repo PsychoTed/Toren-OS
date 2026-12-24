@@ -284,6 +284,8 @@ pub struct PipeState {
     pub reader_changes: u64,
     /// Counts what matters to a writer: every read, and the end of the last reader.
     pub writer_changes: u64,
+    /// The reader hears who wrote ([`Pipes::name_writers`]).
+    pub named: bool,
 }
 
 /// An open file on its way through a socket. It holds what the file stands for.
@@ -296,6 +298,8 @@ pub struct Received {
     pub bytes: usize,
     /// The open files that came with a write, when its first byte was read.
     pub passed: Vec<Passed>,
+    /// Who wrote it, if the pipe names writers, and did so when it was written.
+    pub from: Option<u32>,
     /// How much of that write is left, or of a message was too long for the reader and is lost.
     pub rest: usize,
     /// There was nothing, and there will never be more.
@@ -440,6 +444,9 @@ pub trait Pipes {
         data: &[u8],
         passed: &mut Vec<Passed>,
     ) -> Result<Option<usize>, HostError>;
+    /// Whether [`Received::from`] tells who wrote what is written from now on. Then a read also stops where what
+    /// another program wrote begins. The host knows who writes.
+    fn name_writers(&mut self, pipe: Pipe, named: bool);
     /// Take the open files that were on the way to a reader who is gone. The library asks after it has given
     /// back an end, and gives them back too. When a program ends without its library, that is up to the host.
     fn lost(&mut self) -> Vec<Passed>;

@@ -22,6 +22,14 @@ const WHOLE: usize = 4096;
 struct Message {
     data: Vec<u8>,
     passed: Vec<Passed>,
+    from: Option<u32>,
+}
+
+/// What came with some bytes.
+struct Beside {
+    bytes: Range<u64>,
+    passed: Vec<Passed>,
+    from: Option<u32>,
 }
 
 #[derive(Default)]
@@ -32,8 +40,9 @@ struct Contents {
     data: VecDeque<u8>,
     /// How many bytes were read before those.
     read: u64,
-    /// Open files, and the bytes that they came with.
-    passed: VecDeque<(Range<u64>, Vec<Passed>)>,
+    beside: VecDeque<Beside>,
+    /// The reader wants to know who wrote.
+    named: bool,
     readers: u32,
     writers: u32,
     /// Ends that nobody can use any more.
@@ -83,6 +92,7 @@ impl Contents {
         Some(Received {
             bytes: n,
             passed: message.passed,
+            from: message.from.filter(|_| self.named),
             rest: message.data.len() - n,
             end: false,
         })
@@ -92,6 +102,7 @@ impl Contents {
         &mut self,
         data: &[u8],
         passed: &mut Vec<Passed>,
+        from: u32,
     ) -> Result<Option<usize>, HostError> {
         assert!(data.len() <= MAX_MESSAGE);
         if self.shut_read || self.shut_write {
@@ -107,6 +118,7 @@ impl Contents {
         self.messages.push_back(Message {
             data: data.into(),
             passed: core::mem::take(passed),
+            from: self.named.then_some(from),
         });
         self.reader_changes += 1;
         Ok(Some(data.len()))
@@ -172,6 +184,47 @@ impl PipeTable {
         self.pipe(pipe).flow != Flow::Bytes
     }
 
+    /// [`Pipes::write`], by the program `from`.
+    pub fn write_as(
+        &mut self,
+        from: u32,
+        pipe: Pipe,
+        data: &[u8],
+        passed: &mut Vec<Passed>,
+    ) -> Result<Option<usize>, HostError> {
+        let pipe = self.pipe(pipe);
+        assert!(pipe.writers > 0);
+        if pipe.flow != Flow::Bytes {
+            return pipe.write_message(data, passed, from);
+        }
+        assert!(!data.is_empty());
+        if pipe.readers == 0 || pipe.shut_read || pipe.shut_write {
+            return Err(HostError::Broken);
+        }
+        let n = data.len().min(CAPACITY - pipe.data.len());
+        if n == 0 || (n < data.len() && data.len() <= WHOLE) {
+            return Ok(None);
+        }
+        let start = pipe.read + pipe.data.len() as u64;
+        let bytes = start..start + n as u64;
+        let from = pipe.named.then_some(from);
+        let last = pipe.beside.back_mut();
+        if let Some(last) = last.filter(|last| {
+            passed.is_empty() && from.is_some() && last.from == from && last.bytes.end == start
+        }) {
+            last.bytes.end = bytes.end;
+        } else if !passed.is_empty() || from.is_some() {
+            pipe.beside.push_back(Beside {
+                bytes,
+                passed: core::mem::take(passed),
+                from,
+            });
+        }
+        pipe.data.extend(&data[..n]);
+        pipe.reader_changes += 1;
+        Ok(Some(n))
+    }
+
     /// Whether some program still has a pipe.
     pub fn is_empty(&self) -> bool {
         self.pipes.is_empty()
@@ -216,6 +269,7 @@ impl Pipes for PipeTable {
             writers: pipe.writers > 0 && !pipe.shut_write,
             reader_changes: pipe.reader_changes,
             writer_changes: pipe.writer_changes,
+            named: pipe.named,
         }
     }
 
@@ -230,14 +284,19 @@ impl Pipes for PipeTable {
         }
         let mut n = pipe.data.len().min(buf.len());
         let mut received = Received::default();
-        if let Some((bytes, passed)) = pipe
-            .passed
-            .pop_front_if(|(bytes, _)| bytes.start < pipe.read + n as u64)
+        if let Some(mut beside) = pipe
+            .beside
+            .pop_front_if(|beside| beside.bytes.start < pipe.read + n as u64)
         {
-            let left = (bytes.end - pipe.read) as usize;
+            let left = (beside.bytes.end - pipe.read) as usize;
             n = n.min(left);
             received.rest = left - n;
-            received.passed = passed;
+            received.passed = core::mem::take(&mut beside.passed);
+            received.from = beside.from.filter(|_| pipe.named);
+            if received.rest > 0 && beside.from.is_some() {
+                beside.bytes.start = pipe.read + n as u64;
+                pipe.beside.push_front(beside);
+            }
         }
         received.bytes = n;
         received.end = pipe.data.is_empty();
@@ -255,27 +314,11 @@ impl Pipes for PipeTable {
         data: &[u8],
         passed: &mut Vec<Passed>,
     ) -> Result<Option<usize>, HostError> {
-        let pipe = self.pipe(pipe);
-        assert!(pipe.writers > 0);
-        if pipe.flow != Flow::Bytes {
-            return pipe.write_message(data, passed);
-        }
-        assert!(!data.is_empty());
-        if pipe.readers == 0 || pipe.shut_read || pipe.shut_write {
-            return Err(HostError::Broken);
-        }
-        let n = data.len().min(CAPACITY - pipe.data.len());
-        if n == 0 || (n < data.len() && data.len() <= WHOLE) {
-            return Ok(None);
-        }
-        if !passed.is_empty() {
-            let start = pipe.read + pipe.data.len() as u64;
-            let bytes = start..start + n as u64;
-            pipe.passed.push_back((bytes, core::mem::take(passed)));
-        }
-        pipe.data.extend(&data[..n]);
-        pipe.reader_changes += 1;
-        Ok(Some(n))
+        self.write_as(0, pipe, data, passed)
+    }
+
+    fn name_writers(&mut self, pipe: Pipe, named: bool) {
+        self.pipe(pipe).named = named;
     }
 
     fn hold(&mut self, pipe: Pipe, end: End) {
@@ -292,7 +335,7 @@ impl Pipes for PipeTable {
             _ => {}
         }
         if contents.readers == 0 {
-            let passed = contents.passed.drain(..).map(|(_, passed)| passed);
+            let passed = contents.beside.drain(..).map(|beside| beside.passed);
             let messages = contents.messages.drain(..).map(|message| message.passed);
             self.lost.extend(passed.chain(messages).flatten());
         }

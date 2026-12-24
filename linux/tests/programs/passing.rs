@@ -20,6 +20,9 @@ const LSEEK: usize = 8;
 const PIPE: usize = 22;
 const DUP: usize = 32;
 const GETPID: usize = 39;
+const SHUTDOWN: usize = 48;
+const SETSOCKOPT: usize = 54;
+const GETSOCKOPT: usize = 55;
 const SENDMSG: usize = 46;
 const RECVMSG: usize = 47;
 const SOCKETPAIR: usize = 53;
@@ -128,6 +131,97 @@ fn receive(socket: usize, len: usize, room: usize, flags: usize) -> Vec<usize> {
         .iter()
         .map(|fd| *fd as usize)
         .collect()
+}
+
+/// Receive, and print all control data with words for the programs: this one, and its `child`.
+fn receive_from(socket: usize, len: usize, room: usize, child: usize) {
+    let mut buf = [0u8; 64];
+    let mut control = [0u32; 32];
+    let vector = [buf.as_mut_ptr() as usize, len];
+    let place = control.as_mut_ptr() as usize;
+    let mut message = [0, 0, vector.as_ptr() as usize, 1, place, room, 0];
+    let at = message.as_mut_ptr() as usize;
+    let n = call(RECVMSG, [socket, at, DONTWAIT, 0, 0, 0]);
+    if n < 0 {
+        return println!("received {n}");
+    }
+    let me = call(GETPID, [0; 6]) as u32;
+    let user = call(GETUID, [0; 6]) as u32;
+    // The kind and the first number, which is the program.
+    let is_name = control[3] == 2;
+    let who = match control[4] {
+        _ if !is_name => "",
+        id if id == me => "from this one",
+        id if id as usize == child => "from the child",
+        0 => "from nobody",
+        _ => "from somebody",
+    };
+    let users = control[5..7].iter().map(|id| match *id {
+        id if is_name && id == user => "me".into(),
+        id => id.to_string(),
+    });
+    let users: Vec<String> = users.collect();
+    let text = String::from_utf8_lossy(&buf[..n as usize]);
+    println!(
+        "{text:?} {who} {users:?}, control {} {:?}, more {:?}, flags {:x}",
+        message[5],
+        &control[..4],
+        &control[8..12],
+        message[6]
+    );
+}
+
+/// Sockets that tell which program sent something (`SO_PASSCRED`).
+fn senders(kind: usize, file: usize) {
+    let mut fds = [0u32; 2];
+    let at = fds.as_mut_ptr() as usize;
+    show!("pair", SOCKETPAIR, 1, kind, 0, at);
+    let [a, b] = fds.map(|fd| fd as usize);
+    let (mut value, mut size) = (7u32, 4u32);
+    let (value_at, size_at) = (&raw mut value as usize, &raw mut size as usize);
+    let get = || {
+        show!("get", GETSOCKOPT, b, 1, 16, value_at, size_at);
+        // SAFETY: both are numbers of this function.
+        println!("{}", unsafe { (&raw const value).read_volatile() });
+    };
+    get();
+    println!("{}", write(a, b"early"));
+    let (on, off) = (1u32, 0u32);
+    show!("on", SETSOCKOPT, b, 1, 16, &raw const on as usize, 4);
+    get();
+    receive_from(b, 64, 64, 0);
+    receive_from(b, 64, 64, 0);
+
+    println!("{} {}", write(a, b"one "), write(a, b"two "));
+    let child = call(FORK, [0; 6]) as usize;
+    if child == 0 {
+        write(a, b"child");
+        call(EXIT, [0; 6]);
+    }
+    call(WAIT4, [child, 0, 0, 0, 0, 0]);
+    println!("{}", write(a, b"three"));
+    receive_from(b, 2, 64, child);
+    (0..5).for_each(|_| receive_from(b, 64, 64, child));
+
+    println!("{}", send(a, b"file", &[file]));
+    receive_from(b, 64, 64, 0);
+    for room in [0, 15, 16, 20, 28, 32, 40, 52] {
+        send(a, b"room", &[file]);
+        println!("room {room}");
+        receive_from(b, 64, room, 0);
+    }
+    write(a, b"for read");
+    println!("{}", read(b));
+
+    write(a, b"before");
+    show!("off", SETSOCKOPT, b, 1, 16, &raw const off as usize, 4);
+    receive_from(b, 64, 64, 0);
+    get();
+    show!("on", SETSOCKOPT, b, 1, 16, &raw const on as usize, 4);
+    show!("end", SHUTDOWN, a, 1);
+    receive_from(b, 64, 64, 0);
+    close(a);
+    close(b);
 }
 
 fn main() {
@@ -297,5 +391,6 @@ fn main() {
         let n = call(SENDMSG, [a, message.as_ptr() as usize, 0, 0, 0, 0]);
         assert_eq!(n, 300_000);
     });
+    [1, 5].into_iter().for_each(|kind| senders(kind, file));
     [a, b, file].into_iter().for_each(close);
 }

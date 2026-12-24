@@ -5,10 +5,10 @@
 use super::*;
 use crate::files::{Disk, Service as Channel};
 use crate::protocol::{
-    ERR_GRANTS_FULL, ERR_LOST, KIND_FILE, SHARED_BYTES, TREE_CREATE, TREE_HOLD, TREE_LOOKUP,
-    TREE_READ, TREE_STAT, TREE_SYNC, TREE_WRITE,
+    ERR_GRANTS_FULL, ERR_LOST, KIND_FILE, MAP_OR_COPY, SHARED_BYTES, TREE_CREATE, TREE_HOLD,
+    TREE_LOOKUP, TREE_READ, TREE_STAT, TREE_SYNC, TREE_WRITE,
 };
-use crate::service::mapped::Pages;
+use crate::service::mapped::{PARTS_FOR_COPIES, Pages};
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
@@ -754,12 +754,12 @@ fn map(
     id: usize,
     node: Node,
     start: u64,
-    writable: bool,
+    access: impl Into<u8>,
 ) -> Result<Option<Memory>, Code> {
     let request = [
         &node.to_le_bytes()[..],
         &start.to_le_bytes(),
-        &[u8::from(writable)],
+        &[access.into()],
     ];
     let mut made = None;
     let service = &mut shared.borrow_mut().0;
@@ -924,6 +924,27 @@ fn sockets_have_names() {
     assert_eq!(kind(&mut again, v), Kind::File);
     again.remove(root, b"u").unwrap();
     again.sync().unwrap();
+}
+
+#[test]
+fn programs_that_only_read_leave_room_for_others() {
+    const PART: u64 = MAPPED_BYTES as u64;
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    let file = files.create(root, b"f", Kind::File, 0o644).unwrap();
+    files.hold(file);
+    let last = PARTS_FOR_COPIES as u64;
+    for part in 0..last {
+        assert!(map(&shared, 0, file, part * PART, MAP_OR_COPY).is_ok());
+    }
+    let more = map(&shared, 0, file, last * PART, MAP_OR_COPY);
+    assert_eq!(more.err(), Some(ERR_GRANTS_FULL));
+    // What is there already costs nothing.
+    assert!(matches!(map(&shared, 0, file, 0, MAP_OR_COPY), Ok(None)));
+    assert!(map(&shared, 0, file, last * PART, false).is_ok());
+    assert!(map(&shared, 0, file, (last + 1) * PART, true).is_ok());
+    assert_eq!(map(&shared, 0, file, 0, 3).err(), Some(ERR_MALFORMED));
 }
 
 #[test]

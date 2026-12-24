@@ -12,7 +12,8 @@
 use super::trees::SAVE_AFTER_BYTES;
 use super::{Code, Service, code};
 use crate::protocol::{
-    ERR_GRANTS_FULL, ERR_INTERNAL, ERR_IS_A_DIRECTORY, ERR_LOST, ERR_MALFORMED, MAPPED_BYTES,
+    ERR_GRANTS_FULL, ERR_INTERNAL, ERR_IS_A_DIRECTORY, ERR_LOST, ERR_MALFORMED, MAP_OR_COPY,
+    MAPPED_BYTES,
 };
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -23,6 +24,8 @@ use tfs::fs::ObjKind;
 
 const PART: u64 = MAPPED_BYTES as u64;
 const PAGE: usize = 4096;
+/// Of all parts there can be (`shared.rs`), these can come from programs that a copy would serve as well.
+pub const PARTS_FOR_COPIES: usize = 64;
 
 /// The memory of one part, all zeros at first. Dropped, no client can reach it any more.
 pub trait Pages {
@@ -76,9 +79,10 @@ impl<D: BlockDevice> Service<D> {
     ) -> Result<(&dyn Pages, bool), Code> {
         let (node, rest) = payload.split_first_chunk().ok_or(ERR_MALFORMED)?;
         let (start, rest) = rest.split_first_chunk().ok_or(ERR_MALFORMED)?;
-        let writable = match *rest {
-            [0] => false,
-            [1] => true,
+        let (writable, or_copy) = match *rest {
+            [0] => (false, false),
+            [1] => (true, false),
+            [MAP_OR_COPY] => (false, true),
             _ => return Err(ERR_MALFORMED),
         };
         let key @ (node, start) = (u64::from_le_bytes(*node), u64::from_le_bytes(*start));
@@ -87,6 +91,9 @@ impl<D: BlockDevice> Service<D> {
         }
         self.trees.holds(id, node)?;
         if !self.trees.mapped.parts.contains_key(&key) {
+            if or_copy && self.trees.mapped.parts.len() >= PARTS_FOR_COPIES {
+                return Err(ERR_GRANTS_FULL);
+            }
             let (fs, vol) = self.fs()?;
             if fs.stat(vol, node).map_err(code)?.kind != ObjKind::File {
                 return Err(ERR_IS_A_DIRECTORY);

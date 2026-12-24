@@ -7,7 +7,7 @@
 //! capability and mapping before the buffer is used again, and a part's clients when it is dropped.
 
 use crate::protocol::{MAPPED_BYTES, SHARED_BYTES, SHARED_PAGES};
-use crate::service::mapped::Pages;
+use crate::service::mapped::{PARTS_FOR_COPIES, Pages};
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, fence};
 use libtoren::{Error, OwnedHandle, flags, mem_create, rights, window};
@@ -21,6 +21,7 @@ const OBJECTS: usize = 8;
 const PARTS_START: u64 = START + OBJECTS as u64 * SHARED_PAGES * PAGE;
 /// The parts of files that can be mapped at the same time: 6 MiB.
 const PARTS: usize = 96;
+const _: () = assert!(PARTS_FOR_COPIES < PARTS);
 const _: () = assert!(PARTS + OBJECTS < 1024 && MAPPED_BYTES.is_multiple_of(PAGE as usize));
 
 /// An object that is mapped here.

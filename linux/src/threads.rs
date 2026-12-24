@@ -85,6 +85,9 @@ pub struct Call {
     /// Open files that a socket's message brings, or takes along, and how much of the message is left to read.
     pub passed: Vec<Passed>,
     pub rest: Option<usize>,
+    /// Who sent it, if the program asked for that. And that nobody will send anything more.
+    pub from: Option<u32>,
+    pub end: bool,
 }
 
 /// A place in the queue of those that wait for a `futex`.

@@ -33,6 +33,8 @@ const CMSGHDR: usize = 16;
 /// The kinds of control data, which are not in `linux-raw-sys`.
 const SCM_RIGHTS: u32 = 1;
 const SCM_CREDENTIALS: u32 = 2;
+/// The user of those that are not known, as Linux tells it.
+const NOBODY: u32 = 65_534;
 /// The most open files in one message, and the most control data (`net.core.optmem_max`).
 const MAX_PASSED: usize = 253;
 const MAX_CONTROL: u64 = 20_480;
@@ -56,6 +58,8 @@ pub struct Socket {
     pub(crate) flow: Flow,
     /// The program was told that the other side of its datagrams is gone.
     pub(crate) lost: bool,
+    /// Who sends to it is told, once it is connected (`SO_PASSCRED`). Then its pipe knows whether.
+    pub(crate) named: bool,
 }
 
 impl Socket {
@@ -385,7 +389,12 @@ impl Process {
                 Err(e) => return Err(e.into()),
             }
         };
-        self.socket_mut(fd)?.connection = Some(connection);
+        let socket = self.socket_mut(fd)?;
+        let (named, pipe) = (socket.named, connection.receive);
+        socket.connection = Some(connection);
+        if named {
+            host.pipes().name_writers(pipe, true);
+        }
         Ok(0)
     }
 
@@ -440,10 +449,9 @@ impl Process {
         }
         let socket = Socket {
             name,
-            listener: None,
             connection: Some(connection),
             flow,
-            lost: false,
+            ..Socket::default()
         };
         self.open_socket(host, socket, options)
     }
@@ -624,7 +632,8 @@ impl Process {
                 && let Some(received) = host.pipes().read(pipe, &mut data)?
                 && !received.end
             {
-                self.call().passed = received.passed;
+                let call = self.call();
+                (call.passed, call.from) = (received.passed, received.from);
                 break (received.bytes, received.bytes.saturating_add(received.rest));
             }
             let state = host.pipes().state(pipe);
@@ -636,6 +645,7 @@ impl Process {
                 continue;
             }
             if !state.readers || ends && !state.writers {
+                self.call().end = true;
                 break (0, 0);
             }
             let source = Source::PipeChanged(pipe, End::Read, state.reader_changes);
@@ -721,7 +731,7 @@ impl Process {
             self.vectored(host, fd, vectors, count, Self::read)?
         };
         let close_on_exec = int(flags) & MSG_CMSG_CLOEXEC != 0;
-        let (used, cut) = self.write_control(host, control, room, close_on_exec)?;
+        let (used, cut) = self.write_control(host, fd, control, room, close_on_exec)?;
         let told = if cut { net::MSG_CTRUNC } else { 0 }
             | if self.call().cut { net::MSG_TRUNC } else { 0 }
             | int(flags) & MSG_CMSG_CLOEXEC;
@@ -790,9 +800,70 @@ impl Process {
         Ok(())
     }
 
+    /// Write who sent a message as control data, if the program wants to know, and then the open files that came
+    /// with it. Returns how much of the room that took, and whether something found no place.
+    fn write_control(
+        &mut self,
+        host: &mut impl Host,
+        fd: u64,
+        addr: u64,
+        room: u64,
+        close_on_exec: bool,
+    ) -> Result<(u64, bool), Errno> {
+        let (from, end, user) = (self.call().from, self.call().end, self.config.user);
+        // As Linux: the end of messages says nothing, and that of bytes only zeros.
+        let named = self.names_writers(host, fd)? && !(end && self.has_messages(fd));
+        let (used, cut) = if named {
+            let who = match from {
+                Some(program) => [program, user, user],
+                None if end => [0; 3],
+                None => [0, NOBODY, NOBODY],
+            };
+            let who = who.map(u32::to_le_bytes).concat();
+            self.put_control(host, addr, room, SCM_CREDENTIALS, &who)?
+        } else {
+            (0, false)
+        };
+        let addr = addr.saturating_add(used);
+        let room = room.saturating_sub(used);
+        let (files, files_cut) = self.write_files(host, addr, room, close_on_exec)?;
+        Ok((used.saturating_add(files), cut || files_cut))
+    }
+
+    /// One piece of control data, or what fits of it. Returns as [`Self::write_control`].
+    fn put_control(
+        &mut self,
+        host: &mut impl Host,
+        addr: u64,
+        room: u64,
+        kind: u32,
+        data: &[u8],
+    ) -> Result<(u64, bool), Errno> {
+        if room < CMSGHDR as u64 {
+            return Ok((0, true));
+        }
+        let len = (CMSGHDR.saturating_add(data.len()) as u64).min(room);
+        let kind = u64::from(kind) << 32 | u64::from(net::SOL_SOCKET);
+        let mut control = [len, kind].map(u64::to_le_bytes).concat();
+        control.extend_from_slice(data);
+        let whole = control.len() as u64 == len;
+        let control = control.get(..len as usize).unwrap_or_default();
+        self.memory.write(host, addr, control)?;
+        Ok((len.next_multiple_of(8).min(room), !whole))
+    }
+
+    /// Whether the program asked who sends to the socket.
+    fn names_writers(&self, host: &mut impl Host, fd: u64) -> Result<bool, Errno> {
+        let socket = self.socket(fd)?;
+        Ok(match &socket.connection {
+            Some(connection) => host.pipes().state(connection.receive).named,
+            None => socket.named,
+        })
+    }
+
     /// Give the open files that came with a message numbers in this program, and write these as control data.
     /// Returns how much of the room that took, and whether some files found no place.
-    fn write_control(
+    fn write_files(
         &mut self,
         host: &mut impl Host,
         addr: u64,
@@ -917,6 +988,7 @@ impl Process {
                 };
                 who.map(u32::to_le_bytes).concat()
             }
+            net::SO_PASSCRED => number(self.names_writers(host, fd)?.into()),
             net::SO_SNDBUF | net::SO_RCVBUF => number(BUFFER),
             net::SO_ACCEPTCONN => number(socket.listens(host).is_some().into()),
             net::SO_ERROR | net::SO_PROTOCOL => number(0),
@@ -947,11 +1019,19 @@ impl Process {
         if int(len) < 4 {
             return Err(Errno::EINVAL);
         }
-        self.get::<4>(host, addr)?;
-        if HARMLESS.contains(&int(option)) {
-            Ok(0)
-        } else {
-            Err(Errno::ENOPROTOOPT)
+        let value = u32::from_le_bytes(self.get(host, addr)?);
+        match int(option) {
+            net::SO_PASSCRED => {
+                let socket = self.socket_mut(fd)?;
+                socket.named = value != 0;
+                if let Some(connection) = &socket.connection {
+                    let pipe = connection.receive;
+                    host.pipes().name_writers(pipe, value != 0);
+                }
+                Ok(0)
+            }
+            option if HARMLESS.contains(&option) => Ok(0),
+            _ => Err(Errno::ENOPROTOOPT),
         }
     }
 
