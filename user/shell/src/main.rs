@@ -521,6 +521,8 @@ mod target {
         copier: Option<Handle>,
         /// To ask the desktop for windows of Linux programs, in a terminal window (ADR-0055).
         windows: Option<Handle>,
+        /// When the Enter that ended the command's line was read.
+        entered: u64,
         tfs: Option<Handle>,
         power: Option<Handle>,
         system_info: Option<Handle>,
@@ -687,6 +689,7 @@ mod target {
                 new_code: startup.capability("new-code"),
                 copier: startup.capability("copier"),
                 windows: startup.capability("windows"),
+                entered: 0,
                 tfs: startup.capability("tfs"),
                 power: startup.capability("power"),
                 system_info: startup.capability("system-info"),
@@ -785,6 +788,7 @@ mod target {
                     // console itself, and must not land inside the echoed
                     // line (DOS-193).
                     Edit::Done => {
+                        self.entered = clock_get().unwrap_or(0);
                         out!(self, "\n");
                         self.out.flush();
                         return editor.line;
