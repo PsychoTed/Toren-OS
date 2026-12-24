@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The window, and its page Appearance.
 
-use crate::{export, ids, logs::Logs, time, time::Time};
+use crate::{export, ids, locale, locale::Locale, logs::Logs, time, time::Time};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
@@ -30,6 +30,7 @@ pub enum Msg {
     Open(Section),
     Logs(logs::Request),
     Time(time::Msg),
+    Locale(locale::Msg),
     Picked(Result<PickedFile, PickError>),
 }
 
@@ -37,6 +38,7 @@ pub enum Msg {
 pub enum Section {
     Appearance,
     Time,
+    Locale,
     Logs,
 }
 
@@ -85,6 +87,8 @@ pub struct Page<L, W, G> {
     logs: Option<Logs<G>>,
     /// Also from the log worker.
     time: Option<Time<G>>,
+    /// Also from the log worker.
+    locale: Option<Locale<G>>,
     /// `None` without the import worker: then the page only exports.
     worker: Option<W>,
     /// A job is running. The buttons stay on, so that they keep the focus.
@@ -104,12 +108,19 @@ where
     W: Worker<Job, Answer>,
     G: Worker<logs::Request, Option<logs::Answer>>,
 {
-    pub fn new(look: L, worker: Option<W>, time: Option<Time<G>>, logs: Option<G>) -> Self {
+    pub fn new(
+        look: L,
+        worker: Option<W>,
+        time: Option<Time<G>>,
+        locale: Option<Locale<G>>,
+        logs: Option<G>,
+    ) -> Self {
         let mut page = Self {
             look,
             section: Section::Appearance,
             logs: logs.map(Logs::new),
             time,
+            locale,
             worker,
             busy: false,
             listing: false,
@@ -279,7 +290,8 @@ where
     fn timers(&self) -> Vec<Timer<Msg>> {
         let asked = self.busy
             || self.logs.as_ref().is_some_and(Logs::busy)
-            || self.time.as_ref().is_some_and(Time::busy);
+            || self.time.as_ref().is_some_and(Time::busy)
+            || self.locale.as_ref().is_some_and(Locale::busy);
         let mut timers = Vec::new();
         if asked {
             timers.push(every("worker", POLL, Msg::Poll));
@@ -307,6 +319,11 @@ where
                 {
                     return time.update(time::Msg::Open);
                 }
+                if section == Section::Locale
+                    && let Some(locale) = &mut self.locale
+                {
+                    locale.update(locale::Msg::Open);
+                }
             }
             Msg::Logs(request) => {
                 if let Some(logs) = &mut self.logs {
@@ -318,7 +335,15 @@ where
                     return time.update(message);
                 }
             }
+            Msg::Locale(message) => {
+                if let Some(locale) = &mut self.locale {
+                    locale.update(message);
+                }
+            }
             Msg::Poll => {
+                if let Some(locale) = &mut self.locale {
+                    locale.poll();
+                }
                 if let Some(time) = &mut self.time {
                     time.poll();
                 }
@@ -393,9 +418,16 @@ where
     }
 
     fn key(&self, event: &KeyEvent) -> Option<Msg> {
-        (self.section == Section::Time)
-            .then(|| time::key(event).map(Msg::Time))
-            .flatten()
+        match self.section {
+            Section::Time => time::key(event).map(Msg::Time),
+            Section::Locale => locale::key(event).map(Msg::Locale),
+            _ => None,
+        }
+    }
+
+    fn page_opened(&self, page: &str) -> Option<Msg> {
+        // The name in the Apps menu.
+        (page == "localisation" && self.locale.is_some()).then_some(Msg::Open(Section::Locale))
     }
 
     fn view(&self) -> Element<'_, Msg> {
@@ -410,17 +442,24 @@ where
             if self.time.is_some() {
                 pages.push(go(ids::TIME, Section::Time).id("go-time"));
             }
+            if self.locale.is_some() {
+                pages.push(go(ids::LANGUAGE, Section::Locale).id("go-language"));
+            }
             pages.push(go(ids::LOGS, Section::Logs).id("go-logs"));
             page.push(row(pages).spacing(8));
         }
         // The rest of the window, so a long message can take two lines.
         let mut room = Length::Fill;
-        let status = match (self.section, &self.time, &self.logs) {
-            (Section::Logs, _, Some(logs)) => {
+        let status = match (self.section, &self.time, &self.locale, &self.logs) {
+            (Section::Logs, _, _, Some(logs)) => {
                 page.extend(logs.view());
                 &logs.status
             }
-            (Section::Time, Some(time), _) => {
+            (Section::Locale, _, Some(locale), _) => {
+                page.extend(locale.view());
+                &locale.status
+            }
+            (Section::Time, Some(time), _, _) => {
                 page.extend(time.view());
                 // Here the list has the rest.
                 room = Length::Fixed(44);

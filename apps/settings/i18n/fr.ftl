@@ -71,3 +71,14 @@ time-not-saved = Le choix n'a pas pu être enregistré. Réessayez.
 more-options = Plus d'options
 hardware-clock = L'horloge de cet ordinateur est à l'heure locale
 hardware-clock-hint = À choisir si vous utilisez aussi Windows ici. Cela ne compte que tant que Toren n'a pas l'heure du réseau.
+
+language = Langue
+language-and-keyboard = Langue et clavier
+language-hint = La langue des textes de Toren :
+keyboard-hint = La disposition du clavier :
+keyboard-us = Anglais (US)
+keyboard-swedish = Suédois
+keyboard-try = Tapez pour essayer le clavier : { $text }|
+language-kept = Vos choix sont conservés après un redémarrage si Toren est installé sur un disque.
+keyboard-password = Un disque chiffré peut utiliser une autre disposition pour son mot de passe au démarrage.
+language-not-saved = Le choix n'a pas pu être enregistré. Réessayez.

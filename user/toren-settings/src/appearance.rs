@@ -291,7 +291,7 @@ impl Appearance {
         words[14] = raw(GlassOpacity);
         words[15] = raw(GlassStrength);
         words[16] = raw(GlassSurfaces);
-        words[17] = raw(Language);
+        words[17] = u32::from(v[Language as usize] == Value::Language(super::Language::Swedish));
         let snapshot = Self(words);
         let p = snapshot.palette();
         let minimum = if theme == super::Theme::HighContrast {
@@ -358,6 +358,7 @@ impl Appearance {
             surfaces: self.0[16] as u8,
         }
     }
+    /// The desktop's language: never `Auto`.
     pub fn language(&self) -> Language {
         if self.0[17] == 1 {
             Language::Swedish

@@ -5,11 +5,11 @@
 //! which only the compositor's own endpoint accepts.
 
 use super::{BRIGHT, DIM, GREEN, NORMAL, RED, Shell};
-use crate::text::Msg;
+use crate::text::{Lang, Msg};
 use core::fmt::Write;
-use libtoren::{Deadline, Endpoint, clock_get};
+use libtoren::{Deadline, Endpoint, clock_get, launch};
 use toren_settings::{Batch, Client, ClientError, Key, MAX_BATCH, Scope, Status, Theme, Value};
-use toren_settings::{HardwareClock, Zone};
+use toren_settings::{HardwareClock, Language, Zone};
 use toren_settings::{ThemeId, ThemeOp, ThemeResult};
 
 macro_rules! out {
@@ -395,10 +395,38 @@ impl Shell {
         );
     }
 
-    /// `lang <code>` also saves `locale.language`, quietly: a console
-    /// without the service still switches language for this session.
-    pub(super) fn save_language(&mut self, code: &str) {
-        let (Some(handle), Some(value)) = (self.settings, Key::Language.parse(code)) else {
+    /// Follow a language and a keyboard layout chosen elsewhere, such as in the Settings app. The
+    /// layout is the kernel's, for the text console and for what starts from here.
+    pub(super) fn follow_settings(&mut self) {
+        let (Some(Value::Language(language)), Some(Value::Keymap(keymap))) =
+            (self.setting(Key::Language), self.setting(Key::Keymap))
+        else {
+            return;
+        };
+        if language != self.followed.0 {
+            self.followed.0 = language;
+            match language {
+                Language::English => self.lang = Lang::En,
+                Language::Swedish => self.lang = Lang::Sv,
+                Language::Auto => {}
+            }
+        }
+        if keymap != self.followed.1 {
+            self.followed.1 = keymap;
+            if let (Some(launcher), Some(code)) = (self.launcher, keymap.code()) {
+                let mut now = [0; 8];
+                let len = launch::keymap(launcher, None, &mut now).unwrap_or(0);
+                if &now[..len] != code.as_bytes() {
+                    let _ = launch::keymap(launcher, Some(code), &mut now);
+                }
+            }
+        }
+    }
+
+    /// `lang <code>` and `keymap <code>` also save the choice, quietly: a console
+    /// without the service still switches for this session.
+    pub(super) fn save_choice(&mut self, key: Key, code: &str) {
+        let (Some(handle), Some(value)) = (self.settings, key.parse(code)) else {
             return;
         };
         if Client(Endpoint(handle))
