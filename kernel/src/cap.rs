@@ -22,6 +22,10 @@
 //! programs cannot take the last `RESERVED_NODES` nodes, so Toren's own
 //! services and the kernel go on working, whatever the programs do.
 //!
+//! **Table.** It starts with `FIRST_SLOTS` entries and doubles up to
+//! `TABLE_SLOTS` when a new capability finds none free. The longer one is
+//! allocated outside the lock, and an entry keeps its index.
+//!
 //! **Generations.** A node's generation only grows. When an empty chunk is
 //! given back, the arena remembers one past the highest generation it held
 //! for that chunk slot, and a new chunk in the slot starts there, so a stale
@@ -40,10 +44,13 @@ use crate::mm::frame::Account;
 use crate::mm::tryarc::TryArc;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-/// Entries per process table, index 0 unused (handle 0 is never valid).
-pub const TABLE_SLOTS: usize = 256;
+/// The most entries of a process's table, index 0 unused (handle 0 is never valid).
+pub const TABLE_SLOTS: usize = 1024;
+/// Entries that a table starts with. It doubles when they are not enough, and never shrinks.
+const FIRST_SLOTS: usize = 256;
+const _: () = assert!(TABLE_SLOTS.is_multiple_of(FIRST_SLOTS) && TABLE_SLOTS.is_power_of_two() && TABLE_SLOTS <= 1 << 16);
 /// Nodes a process may have created at the same time, those of its mappings not counted.
-pub const BUDGET: u32 = 255;
+pub const BUDGET: u32 = TABLE_SLOTS as u32 - 1;
 /// Mappings of memory objects that a process may have at the same time. Each has a node.
 pub const MAX_MAPPED: u32 = 1024;
 /// Deepest allowed derivation chain (requirement 3 in CAPABILITIES.md).
@@ -556,6 +563,14 @@ pub struct MappingNode {
     generation: u32,
 }
 
+/// Room for `n` entries, all free.
+fn free_entries(n: usize) -> Result<Vec<Entry>, CapError> {
+    let mut entries = Vec::new();
+    entries.try_reserve_exact(n).map_err(|_| CapError::NoMemory)?;
+    entries.resize(n, EMPTY);
+    Ok(entries)
+}
+
 impl Table {
     /// Make the node for a mapping through `h` (which needs `need`): the
     /// object and the node. Charged to this table's budget like any
@@ -693,6 +708,8 @@ fn reserve(ordinary: bool) -> bool {
 
 enum Retry {
     Again(Node),
+    /// The table has no free entry among this many.
+    Full(Node, usize),
     Fail(CapError),
 }
 
@@ -706,12 +723,11 @@ struct Entry {
 }
 
 const EMPTY: Entry = Entry { used: false, slot_gen: 0, node: NONE, node_gen: 0 };
-const EMPTY_TABLE: Mutex<[Entry; TABLE_SLOTS]> = Mutex::new([EMPTY; TABLE_SLOTS]);
 
 /// A process's capability table.
 pub struct Table {
-    /// On the heap, so a `Process` stays small.
-    entries: Box<Mutex<[Entry; TABLE_SLOTS]>>,
+    /// An entry keeps its index when the table grows, so handles stay as they are.
+    entries: Mutex<Vec<Entry>>,
     budget: TryArc<Budget>,
     /// The same for its mappings.
     mappings: TryArc<Budget>,
@@ -773,9 +789,7 @@ impl Table {
 
     /// A new, empty table for process `owner`, whose memory is for `account`, or `NoMemory`.
     pub fn for_process(owner: u64, account: Account) -> Result<Table, CapError> {
-        // Built in place (3 KiB: too much for the kernel stack).
-        // SAFETY: the whole mutex is written.
-        let entries = unsafe { crate::mm::try_box_init(|p: *mut Mutex<[Entry; TABLE_SLOTS]>| p.write(EMPTY_TABLE)) }.ok_or(CapError::NoMemory)?;
+        let entries = Mutex::new(free_entries(FIRST_SLOTS)?);
         let budget = |most| TryArc::new(Budget::new(most)).map_err(|_| CapError::NoMemory);
         Ok(Table { entries, budget: budget(BUDGET)?, mappings: budget(MAX_MAPPED)?, ordinary: account == Account::Apps, owner })
     }
@@ -791,7 +805,25 @@ impl Table {
         self.entries.lock().iter().filter(|e| e.used).count()
     }
 
-    fn entry(entries: &[Entry; TABLE_SLOTS], h: u32) -> Result<Entry, CapError> {
+    /// Make the table twice as long if it still has `len` entries, all of them in use.
+    /// `NoMemory` if it may not be longer, or there is no memory for that.
+    fn grow(&self, len: usize) -> Result<(), CapError> {
+        if len >= TABLE_SLOTS {
+            return Err(CapError::NoMemory);
+        }
+        // Allocated before the lock is taken, and the old one is given back after it.
+        let mut new = free_entries(len * 2)?;
+        let mut entries = self.entries.lock();
+        if entries.len() == len {
+            new[..len].copy_from_slice(&entries);
+            core::mem::swap(&mut *entries, &mut new);
+        }
+        drop(entries);
+        drop(new);
+        Ok(())
+    }
+
+    fn entry(entries: &[Entry], h: u32) -> Result<Entry, CapError> {
         let (i, g) = split(h);
         match entries.get(i) {
             Some(e) if i != 0 && e.used && e.node != NONE && e.slot_gen == g => Ok(*e),
@@ -799,8 +831,8 @@ impl Table {
         }
     }
 
-    fn free_index(entries: &[Entry; TABLE_SLOTS]) -> Option<usize> {
-        (1..TABLE_SLOTS).find(|&i| !entries[i].used)
+    fn free_index(entries: &[Entry]) -> Option<usize> {
+        (1..entries.len()).find(|&i| !entries[i].used)
     }
 
     /// Insert a new root capability to `object` (the kernel created the
@@ -822,6 +854,10 @@ impl Table {
             match self.try_insert_node(node, parent) {
                 // Another CPU took the free node `reserve` made: make another.
                 Err(Retry::Again(n)) => node = n,
+                Err(Retry::Full(n, len)) => {
+                    self.grow(len).inspect_err(|_| release_spare())?;
+                    node = n;
+                }
                 Err(Retry::Fail(e)) => return Err(e),
                 Ok(h) => return Ok(h),
             }
@@ -841,7 +877,9 @@ impl Table {
             return Err(Retry::Fail(CapError::NoMemory));
         }
         let mut entries = self.entries.lock();
-        let index = Self::free_index(&entries).ok_or(Retry::Fail(CapError::NoMemory))?;
+        let Some(index) = Self::free_index(&entries) else {
+            return Err(Retry::Full(node, entries.len()));
+        };
         if !self.budget.charge() {
             return Err(Retry::Fail(CapError::NoMemory));
         }
@@ -891,8 +929,15 @@ impl Table {
     /// arena lock); `NoMemory` if that fails.
     pub fn list(&self) -> Result<Vec<Listed>, CapError> {
         let mut out = Vec::new();
-        out.try_reserve_exact(TABLE_SLOTS).map_err(|_| CapError::NoMemory)?;
-        let entries = self.entries.lock();
+        let entries = loop {
+            let len = self.entries.lock().len();
+            out.try_reserve_exact(len).map_err(|_| CapError::NoMemory)?;
+            let entries = self.entries.lock();
+            // Otherwise it has grown meanwhile.
+            if entries.len() <= out.capacity() {
+                break entries;
+            }
+        };
         let a = ARENA.lock();
         for (i, e) in entries.iter().enumerate() {
             if i == 0 || !e.used || e.node == NONE {
@@ -1053,26 +1098,28 @@ impl Table {
     /// taken. Reserved entries are not handles; unused ones are given back
     /// when the `Reservation` is dropped.
     pub fn reserve(&self, n: usize) -> Result<Reservation<'_>, CapError> {
-        let mut entries = self.entries.lock();
-        let mut slots = [0usize; MAX_TRANSFER];
-        let mut got = 0;
-        for i in 1..TABLE_SLOTS {
-            if got == n.min(MAX_TRANSFER) {
-                break;
+        let mut r = Reservation { table: self, slots: [0; MAX_TRANSFER], n: 0 };
+        loop {
+            let len = {
+                let mut entries = self.entries.lock();
+                for (i, e) in entries.iter_mut().enumerate().skip(1) {
+                    if r.n == n.min(MAX_TRANSFER) {
+                        break;
+                    }
+                    if !e.used {
+                        e.used = true;
+                        e.node = NONE;
+                        r.slots[r.n] = i;
+                        r.n += 1;
+                    }
+                }
+                entries.len()
+            };
+            if r.n == n.min(MAX_TRANSFER) {
+                return Ok(r);
             }
-            if !entries[i].used {
-                entries[i].used = true;
-                entries[i].node = NONE;
-                slots[got] = i;
-                got += 1;
-            }
+            self.grow(len)?;
         }
-        let r = Reservation { table: self, slots, n: got };
-        if got < n.min(MAX_TRANSFER) {
-            drop(entries);
-            return Err(CapError::NoMemory);
-        }
-        Ok(r)
     }
 
     /// Take the capabilities `handles` out of the table for a message
@@ -1125,7 +1172,7 @@ impl Table {
         for i in 1..TABLE_SLOTS {
             let h = {
                 let entries = self.entries.lock();
-                let e = entries[i];
+                let Some(e) = entries.get(i) else { break };
                 if !e.used {
                     continue;
                 }
@@ -1415,7 +1462,8 @@ pub fn test_caps() -> bool {
         check("depth", n == MAX_DEPTH as usize - 1 && t.derive(h, all, 0) == Err(CapError::NoMemory));
         check("depth_revoke", t.revoke(e) == Ok(n));
         // Close the (revoked) chain handles.
-        for i in 1..TABLE_SLOTS {
+        let len = t.entries.lock().len();
+        for i in 1..len {
             let g = t.entries.lock()[i];
             if g.used && handle(i, g.slot_gen) != e {
                 let _ = t.close(handle(i, g.slot_gen));
@@ -1438,16 +1486,38 @@ pub fn test_caps() -> bool {
         check("wide_revoke", t.revoke(e) == Ok(200) && t.budget_used() == 1);
         // A second table: own budget, unaffected by a full first one.
         let Ok(t2) = Table::new() else { return false };
-        for i in 1..TABLE_SLOTS {
+        let len = t.entries.lock().len();
+        for i in 1..len {
             let g = t.entries.lock()[i];
             if g.used && handle(i, g.slot_gen) != e {
                 let _ = t.close(handle(i, g.slot_gen));
             }
         }
-        let mut made = 1;
+        // The table grows, and what is in it stays where it was, also what waits for a transfer.
+        let len = || t.entries.lock().len();
+        let early = t.derive(e, SEND, 0);
+        let mut made = 1 + u32::from(early.is_ok());
+        while t.handles() < FIRST_SLOTS - 3 && endpoint_root(&t, SEND, 0).is_ok() {
+            made += 1;
+        }
+        check("table_first", len() == FIRST_SLOTS && t.handles() == FIRST_SLOTS - 3);
+        let theirs = t.derive_into(e, SEND, flags::TRANSFERABLE, &t2);
+        let arrives = theirs.and_then(|h| t2.detach(&[h])).ok().and_then(|[cap, ..]| cap);
+        match (t.reserve(4), arrives) {
+            (Ok(room), Some(cap)) => {
+                check("table_grown", len() == 2 * FIRST_SLOTS && t.handles() == FIRST_SLOTS + 1);
+                let (got, n) = room.attach([Some(cap), None, None, None]);
+                check("table_arrived", n == 1 && t.info(got[0]).is_ok() && t.close(got[0]).is_ok());
+            }
+            _ => check("table_grown", false),
+        }
+        check("table_kept", early.is_ok_and(|h| t.info(h).is_ok_and(|i| i.depth == 1)) && t.info(e).is_ok());
+        check("table_again", t.grow(FIRST_SLOTS).is_ok() && len() == 2 * FIRST_SLOTS);
         while endpoint_root(&t, SEND, 0).is_ok() {
             made += 1;
         }
+        check("table_most", len() == TABLE_SLOTS && t.grow(TABLE_SLOTS) == Err(CapError::NoMemory));
+        check("table_list", t.list().is_ok_and(|l| l.len() == made as usize));
         check("budget_full", made == BUDGET && endpoint_root(&t, SEND, 0) == Err(CapError::NoMemory));
         check("budget_other", endpoint_root(&t2, SEND, 0).is_ok() && t2.budget_used() == 1);
         // DOS-040: with every chunk full, a refused insert makes `reserve`

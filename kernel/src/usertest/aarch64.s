@@ -516,16 +516,16 @@ program caps
     svc #0
     want 9
     step
-    // 37: endpoints until NO_MEMORY: exactly 254 more.
+    // 37: endpoints until NO_MEMORY: all of the budget but the one it has.
     mov x21, #0
 2:  sys 14
     cbnz x0, 3f
     add x21, x21, #1
-    cmp x21, #1000
+    cmp x21, #{budget}
     b.lo 2b
     b 7f
 3:  want 4
-    cmp x21, #254
+    cmp x21, #{budget} - 1
     b.ne 7f
     step
     sys 12, x19
