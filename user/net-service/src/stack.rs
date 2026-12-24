@@ -23,7 +23,7 @@ use smoltcp::time::Instant;
 use smoltcp::wire::{
     ArpOperation, ArpPacket, ArpRepr, DhcpMessageType, DhcpPacket, DnsQueryType, EthernetAddress,
     EthernetFrame, EthernetProtocol, HardwareAddress, Icmpv4Packet, Icmpv4Repr, IpAddress, IpCidr,
-    IpEndpoint, IpProtocol, Ipv4Address, Ipv4Cidr, Ipv4Packet, UdpPacket,
+    IpEndpoint, IpProtocol, Ipv4Address, Ipv4Cidr, Ipv4Packet, TcpPacket, UdpPacket,
 };
 
 /// Addresses in one answer to a name lookup (the `dns-max-result-count` feature).
@@ -80,6 +80,38 @@ struct Port<'p, L> {
     /// smoltcp, which would end the lookup there, but noted in `cannot`.
     name_server: Option<IpAddress>,
     cannot: &'p mut bool,
+    /// The ports that programs listen on.
+    listening: &'p [u16],
+    /// Somebody wants to connect to one of them. That frame is not shown to smoltcp either:
+    /// [`Stack::arrive`] is for it.
+    arrival: &'p mut Option<Arrival>,
+}
+
+/// A frame that asks for a connection.
+struct Arrival {
+    frame: Vec<u8>,
+    from: (Ipv4Address, u16),
+    port: u16,
+}
+
+/// The link, but only one frame comes in.
+struct Once<'l, L> {
+    link: &'l mut L,
+    frame: Option<Vec<u8>>,
+}
+
+impl<L: Link> Link for Once<'_, L> {
+    fn receive(&mut self, out: &mut [u8; FRAME_MAX]) -> Option<usize> {
+        let frame = self.frame.take()?;
+        out.get_mut(..frame.len())?.copy_from_slice(&frame);
+        Some(frame.len())
+    }
+    fn can_send(&mut self) -> bool {
+        self.link.can_send()
+    }
+    fn send(&mut self, frame: &[u8]) {
+        self.link.send(frame);
+    }
 }
 
 struct Received<'t>(&'t [u8]);
@@ -137,6 +169,13 @@ impl<L: Link> Device for Port<'_, L> {
                 self.rx[12..14].copy_from_slice(&[0xff, 0xff]);
             }
         }
+        if !self.listening.is_empty()
+            && let Some(arrival) = self.rx.get(..len).and_then(arrival)
+            && self.listening.contains(&arrival.port)
+        {
+            *self.arrival = Some(arrival);
+            self.rx[12..14].copy_from_slice(&[0xff, 0xff]);
+        }
         Some((
             Received(self.rx.get(..len)?),
             Sender {
@@ -193,6 +232,27 @@ fn time_servers(frame: &[u8]) -> Option<[[u8; 4]; ntp::SERVERS]> {
         }
     }
     acknowledged.then_some(servers)
+}
+
+/// What asks for a connection. smoltcp checks the rest: whether it is for us, and the checksums.
+fn arrival(bytes: &[u8]) -> Option<Arrival> {
+    let frame = EthernetFrame::new_checked(bytes).ok()?;
+    if frame.ethertype() != EthernetProtocol::Ipv4 {
+        return None;
+    }
+    let packet = Ipv4Packet::new_checked(frame.payload()).ok()?;
+    if packet.next_header() != IpProtocol::Tcp || packet.more_frags() || packet.frag_offset() != 0 {
+        return None;
+    }
+    let tcp = TcpPacket::new_checked(packet.payload()).ok()?;
+    if !tcp.syn() || tcp.ack() || tcp.rst() || tcp.fin() {
+        return None;
+    }
+    Some(Arrival {
+        frame: bytes.to_vec(),
+        from: (packet.src_addr(), tcp.src_port()),
+        port: tcp.dst_port(),
+    })
 }
 
 enum Work {
@@ -322,6 +382,8 @@ fn interface(mac: [u8; 6], mtu: usize, seed: [u8; 8], now: u64) -> Interface {
         from_name_servers: &mut 0,
         name_server: None,
         cannot: &mut false,
+        listening: &[],
+        arrival: &mut None,
     };
     Interface::new(config, &mut port, instant(now))
 }
@@ -470,6 +532,8 @@ impl Stack {
         self.skip_silent_name_server(now, random);
         self.repeat_lookups(now);
         let mut cannot = false;
+        let listening = self.connections.ports();
+        let mut arrival = None;
         let at = instant(now);
         let mut port = Port {
             link,
@@ -481,12 +545,66 @@ impl Stack {
             name_server: (self.name_servers.len() > self.refusals + 1)
                 .then(|| self.name_servers[0]),
             cannot: &mut cannot,
+            listening: &listening,
+            arrival: &mut arrival,
         };
         let mut left = BURST;
         while left > 0 {
             let result = self
                 .interface
                 .poll_ingress_single(at, &mut port, &mut self.sockets);
+            if let Some(arrival) = port.arrival.take()
+                && let Some(config) = self.config
+            {
+                let network = Ipv4Cidr::new(config.address.into(), config.prefix);
+                let mut once = Once {
+                    link: &mut *port.link,
+                    frame: Some(arrival.frame),
+                };
+                let mut port = Port {
+                    link: &mut once,
+                    rx: &mut *port.rx,
+                    tx: &mut *port.tx,
+                    mtu: self.mtu,
+                    time_servers: &mut *port.time_servers,
+                    from_name_servers: &mut *port.from_name_servers,
+                    name_server: None,
+                    cannot: &mut false,
+                    listening: &[],
+                    arrival: &mut None,
+                };
+                let (address, from_port) = arrival.from;
+                let from = IpEndpoint::new(IpAddress::Ipv4(address), from_port);
+                let datagrams = &self.datagrams;
+                let full = |connections: &Connections, owner| {
+                    let count = |owner| connections.count(owner) + datagrams.count(owner);
+                    count(None) >= SOCKETS || count(Some(owner)) >= PER_OWNER
+                };
+                if self.connections.knows(&self.sockets, arrival.port, from) {
+                    // Our answer got lost.
+                    self.interface
+                        .poll_ingress_single(at, &mut port, &mut self.sockets);
+                } else if is_host(address)
+                    && !address.is_loopback()
+                    && address != network.address()
+                    && from_port != 0
+                    && let Some(seed) = seed(random)
+                    && let Some(id) = self.connections.arrive(
+                        &mut self.sockets,
+                        (arrival.port, address),
+                        full,
+                        now,
+                    )
+                {
+                    // Its first number comes from a seed that nobody has seen, as in `connect`.
+                    let mut chance = interface(self.mac, self.mtu, seed, now);
+                    chance.update_ip_addrs(|list| {
+                        let _ = list.push(IpCidr::Ipv4(network));
+                    });
+                    chance.poll_ingress_single(at, &mut port, &mut self.sockets);
+                    self.connections.arrived(id, &mut self.sockets);
+                }
+            }
             self.connections.check(&mut self.sockets, After::Frame, now);
             self.datagrams.check(&mut self.sockets, After::Frame, now);
             if result == PollIngressSingleResult::None {
@@ -776,6 +894,40 @@ impl Stack {
             u16::from_le_bytes([low, high]),
             now,
         )
+    }
+
+    /// Lets others connect to `port`, or to a free one if it is 0. Only for TCP.
+    pub fn listen(
+        &mut self,
+        socket: Socket,
+        port: u16,
+        backlog: u16,
+        random: [u8; 2],
+    ) -> Result<(), u32> {
+        let Socket::Tcp(id) = socket else {
+            return Err(ERR_MALFORMED);
+        };
+        let owner = self.connections.owner(id).ok_or(ERR_OFFLINE)?;
+        if !rights::allows(owner, rights::LISTEN) {
+            return Err(ERR_RIGHT);
+        }
+        let random = u16::from_le_bytes(random);
+        self.connections
+            .listen(id, &mut self.sockets, (port, backlog), random)
+    }
+
+    /// The connection that has waited longest at a socket that listens. [`Stack::take`] accepts it.
+    pub fn first_waiting(&self, socket: Socket) -> Result<Socket, u32> {
+        match socket {
+            Socket::Tcp(id) => self.connections.first_waiting(id).map(Socket::Tcp),
+            Socket::Udp(_) => Err(ERR_MALFORMED),
+        }
+    }
+
+    pub fn take(&mut self, socket: Socket) {
+        if let Socket::Tcp(id) = socket {
+            self.connections.take(id);
+        }
     }
 
     /// How many bytes of `data` were taken. For UDP it is a datagram behind its address, and all

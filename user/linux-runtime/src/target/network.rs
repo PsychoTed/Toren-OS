@@ -57,6 +57,7 @@ fn error(code: u32) -> NetError {
         np::ERR_REFUSED => NetError::Refused,
         np::ERR_RESET => NetError::Reset,
         np::ERR_TIMEOUT => NetError::TimedOut,
+        np::ERR_IN_USE => NetError::InUse,
         np::ERR_TOO_LONG => NetError::TooLong,
         np::ERR_MALFORMED => NetError::Invalid,
         // Also when the network has no name server.
@@ -218,6 +219,26 @@ impl Net {
         Ok(&self.buffer[HEADER_SIZE..HEADER_SIZE + length])
     }
 
+    /// A socket that the network service has made for us, held once.
+    fn adopt(
+        &mut self,
+        door: Option<OwnedHandle>,
+        transport: Transport,
+    ) -> Result<NetSocket, NetError> {
+        self.last += 1;
+        let id = self.last;
+        let socket = Socket {
+            door: door.ok_or(NetError::Offline)?,
+            transport,
+            is_watched: false,
+            holds: 1,
+            seen: None,
+        };
+        self.sockets.insert(id, socket);
+        self.watch(id).inspect_err(|_| self.release(id))?;
+        Ok(id)
+    }
+
     fn transport(&self, id: NetSocket) -> Result<Transport, NetError> {
         let socket = self.sockets.get(&id).ok_or(NetError::Elsewhere)?;
         Ok(socket.transport)
@@ -231,6 +252,7 @@ impl Net {
                 np::UNCONNECTED => Phase::Unconnected,
                 np::CONNECTING => Phase::Connecting,
                 np::CONNECTED => Phase::Connected,
+                np::LISTENING => Phase::Listening,
                 _ => Phase::Ended((state.reason != 0).then(|| error(state.reason))),
             },
             can_receive: state.can & np::CAN_READ != 0,
@@ -254,19 +276,23 @@ impl Network for Net {
             Transport::Udp => np::UDP,
         };
         let (_, door) = self.call(service, np::OPEN, [&kind.to_le_bytes(), &[]], None)?;
-        let door = door.ok_or(NetError::Offline)?;
-        self.last += 1;
-        let id = self.last;
-        let socket = Socket {
-            door,
-            transport,
-            is_watched: false,
-            holds: 1,
-            seen: None,
-        };
-        self.sockets.insert(id, socket);
-        self.watch(id).inspect_err(|_| self.release(id))?;
-        Ok(id)
+        self.adopt(door, transport)
+    }
+
+    fn listen(&mut self, id: NetSocket, port: u16, backlog: u16) -> Result<(), NetError> {
+        let (port, backlog) = (port.to_le_bytes(), backlog.to_le_bytes());
+        self.ask(id, np::LISTEN, [&port, &backlog]).map(drop)
+    }
+
+    fn accept(&mut self, id: NetSocket) -> Result<(NetSocket, Remote), NetError> {
+        let socket = self.sockets.get(&id).ok_or(NetError::Elsewhere)?;
+        let listener = socket.door.handle();
+        let (_, door) = self.call(listener, np::ACCEPT, [&[]; 2], None)?;
+        let id = self.adopt(door, Transport::Tcp)?;
+        // Nothing, if the other side is gone already.
+        let both = self.ask(id, np::ADDRESS, [&[]; 2]);
+        let peer = both.and_then(|both| remote(both.get(np::REMOTE_BYTES..).unwrap_or_default()));
+        Ok((id, peer.unwrap_or_default()))
     }
 
     fn hold(&mut self, id: NetSocket) {

@@ -36,6 +36,8 @@ pub enum NetError {
     Reset,
     TimedOut,
     TooLong,
+    /// Another socket listens on that port.
+    InUse,
     /// This process was copied from the one with the socket, and did not get it.
     Elsewhere,
     Invalid,
@@ -53,6 +55,7 @@ impl From<NetError> for Errno {
             NetError::Reset => Errno::ECONNRESET,
             NetError::TimedOut => Errno::ETIMEDOUT,
             NetError::TooLong => Errno::EMSGSIZE,
+            NetError::InUse => Errno::EADDRINUSE,
             NetError::Elsewhere => Errno::EOPNOTSUPP,
             NetError::Invalid => Errno::EINVAL,
         }
@@ -65,6 +68,8 @@ pub enum Phase {
     Connecting,
     /// Always, for UDP.
     Connected,
+    /// Others can connect. It receives connections, by [`Network::accept`], and `waiting` counts them.
+    Listening,
     /// And why, unless both sides were done.
     Ended(Option<NetError>),
 }
@@ -91,6 +96,10 @@ pub trait Network {
     fn release(&mut self, socket: NetSocket);
     /// Begin to connect a TCP socket. [`Network::state`] tells how it goes.
     fn connect(&mut self, socket: NetSocket, to: Remote) -> Result<(), NetError>;
+    /// Let others connect to this port of the machine, or to a free one if it is 0. At most `backlog` wait.
+    fn listen(&mut self, socket: NetSocket, port: u16, backlog: u16) -> Result<(), NetError>;
+    /// The connection that has waited longest, held once, and who made it.
+    fn accept(&mut self, socket: NetSocket) -> Result<(NetSocket, Remote), NetError>;
     /// How many bytes were taken, as many as there is room for, and at least one. `to` is for UDP, where all of them are one datagram.
     fn send(
         &mut self,
