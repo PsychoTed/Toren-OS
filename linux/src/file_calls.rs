@@ -2128,6 +2128,7 @@ pub mod tests {
             user: 1000,
             cpus: 1,
             hwcap: 0,
+            clock: None,
             release: "5.15.0-toren",
         };
         let program = Program {

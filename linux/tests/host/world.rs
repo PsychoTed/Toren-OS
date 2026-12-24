@@ -8,14 +8,14 @@ use std::fs::File;
 use std::io::{Cursor, Read};
 use std::os::fd::FromRawFd;
 use std::os::unix::fs::FileExt;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use toren_linux::ram::{OpenFiles, Tree};
 use toren_linux::shared::{Channel, Group, HasOpenFiles, Member, Memory, is_in_memory};
 use toren_linux::{
-    Entry, Files, HostError, Kind, Lock, LockOwner, Metadata, Node, OpenFile, OpenState, Opened,
-    Stream,
+    Entry, FastClock, Files, HostError, Kind, Lock, LockOwner, Metadata, Node, OpenFile, OpenState,
+    Opened, ProcessorCounter, Stream,
 };
 
 /// The number of the first program.
@@ -106,7 +106,14 @@ impl Shared {
     }
 
     pub fn time(&self) -> u64 {
-        self.world.started.elapsed().as_nanos() as u64
+        match fast_clock() {
+            // What the programs compute themselves.
+            Some(FastClock { counter, .. }) => {
+                let counted = processor_counter().saturating_sub(counter.at_zero);
+                (u128::from(counted) * 1_000_000_000 / u128::from(counter.rate)) as u64
+            }
+            None => self.world.started.elapsed().as_nanos() as u64,
+        }
     }
 
     /// What a program maps when it maps `len` bytes of a file from `offset`: files of this system, where in
@@ -353,4 +360,46 @@ impl Files for MappedFiles {
         fn sync() -> Result<(), HostError>;
         fn space() -> (u64, u64);
     }
+}
+
+std::arch::global_asm!(include_str!("../../src/vdso.s"));
+
+fn processor_counter() -> u64 {
+    // SAFETY: every x86-64 processor has these.
+    unsafe {
+        std::arch::x86_64::_mm_lfence();
+        std::arch::x86_64::_rdtsc()
+    }
+}
+
+/// The clock for programs, if this processor's counter always goes at the same rate.
+pub fn fast_clock() -> Option<FastClock> {
+    static CLOCK: OnceLock<Option<FastClock>> = OnceLock::new();
+    *CLOCK.get_or_init(|| {
+        unsafe extern "C" {
+            static linux_vdso_start: u8;
+            static linux_vdso_end: u8;
+        }
+        let known = std::arch::x86_64::__cpuid(0x8000_0000).eax >= 0x8000_0007;
+        if !known || std::arch::x86_64::__cpuid(0x8000_0007).edx & 1 << 8 == 0 {
+            return None;
+        }
+        let (at, start) = (Instant::now(), processor_counter());
+        std::thread::sleep(Duration::from_millis(50));
+        let (took, end) = (at.elapsed(), processor_counter());
+        let rate = u128::from(end - start) * 1_000_000_000 / took.as_nanos();
+        // SAFETY: the assembler put both there, one after the other.
+        let code = unsafe {
+            let start = &raw const linux_vdso_start;
+            std::slice::from_raw_parts(
+                start,
+                (&raw const linux_vdso_end).offset_from(start) as usize,
+            )
+        };
+        let counter = ProcessorCounter {
+            at_zero: start,
+            rate: rate as u64,
+        };
+        Some(FastClock { code, counter })
+    })
 }

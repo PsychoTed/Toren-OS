@@ -105,6 +105,8 @@ pub fn monotonic_ns() -> u64 {
     apic::monotonic_ns()
 }
 
+pub use apic::user_counter;
+
 /// The boot loader's tables never have the picture as cached memory here.
 #[inline(always)]
 pub fn show_pixels(_from: *const u8, _len: usize) {}
