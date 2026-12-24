@@ -136,7 +136,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                     Open {
                         object: Object::File(*node),
                         flags: 0,
-                        shared: self.files.open_files().open(0),
+                        shared: self.files.open_files().open(0, None),
                         listing: None,
                     }
                 }

@@ -26,7 +26,7 @@ use linux_image::input::{Input, Mode};
 use toren_linux::shared::{Member, is_in_memory};
 use toren_linux::{
     Bases, Clock, Exception, ExtendedState, Host, HostError, NetSocket, Network, Node, Protection,
-    Registers, SharedFile, Source, Spawn, Stream, Terminal,
+    Registers, SharedFile, Source, Spawn, Stream, Terminal, Watching,
 };
 
 /// The most that the kernel maps in one call.
@@ -466,6 +466,10 @@ impl Host for Toren {
 
     fn processes(&mut self) -> &mut Shared {
         &mut self.shared
+    }
+
+    fn watching(&mut self) -> &mut dyn Watching {
+        &mut self.shared.member
     }
 
     fn network(&mut self) -> Option<&mut dyn Network> {

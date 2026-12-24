@@ -7,6 +7,7 @@ use super::{BadRequest, Channel, FromProgram, HasOpenFiles, Member, WindowFile};
 use crate::files::{Hold, Object, Open};
 use crate::ram::{OpenFiles, Tree};
 use crate::*;
+use linux_raw_sys::general as raw;
 use proptest::prelude::*;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -80,7 +81,7 @@ fn a_process_that_dies() {
     Pipes::release(&mut parent, pipe, End::Write);
 
     let mut child = Member::new(Near(near.0.clone(), process), pid);
-    let (way, held) = (Pipes::create(&mut child).unwrap(), child.open(0));
+    let (way, held) = (Pipes::create(&mut child).unwrap(), child.open(0, None));
     Files::hold(&mut child, file);
     let open = Open {
         object: Object::File(file),
@@ -123,7 +124,7 @@ fn a_process_that_dies() {
 fn a_child_that_is_not_started() {
     let near = group();
     let mut parent = Member::new(near.clone(), PID);
-    let open = parent.open(0);
+    let open = parent.open(0, None);
     parent.hold_open(open);
     let (child, process) = parent.fork(vec![Hold::Open(open)]).unwrap();
     assert_eq!(
@@ -144,7 +145,7 @@ fn positions() {
     let mut parent = Member::new(near.clone(), PID);
     let root = parent.root();
     let file = Files::create(&mut parent, root, b"a", Kind::File, 0o644).unwrap();
-    let [kept, sent] = [parent.open(0), parent.open(0)];
+    let [kept, sent] = [parent.open(0, None), parent.open(0, None)];
     assert_eq!(parent.write_next(kept, file, b"abcdef"), Ok(6));
     let mut buf = [0; 4];
     assert_eq!(parent.read_next(sent, file, &mut buf[..2]), Ok(2));
@@ -186,7 +187,7 @@ fn what_belongs_to_others() {
     let near = group();
     let mut parent = Member::new(near.clone(), PID);
     let pipe = Pipes::create(&mut parent).unwrap();
-    let open = parent.open(0);
+    let open = parent.open(0, None);
     let listener = parent.bind(Address::Name(b"x".into())).unwrap();
     let (pid, process) = parent.fork(Vec::new()).unwrap();
     let peer = Peer::default();
@@ -251,7 +252,7 @@ fn windows() {
             Passed(Open {
                 object: Object::File(node),
                 flags: 0,
-                shared: program.open(0),
+                shared: program.open(0, None),
                 listing: None,
             })
         })
@@ -326,7 +327,7 @@ fn windows() {
             Passed(Open {
                 object: Object::Pipe(pipe, end),
                 flags: 0,
-                shared: program.open(0),
+                shared: program.open(0, None),
                 listing: None,
             })
         })
@@ -399,6 +400,7 @@ fn hold() -> impl Strategy<Value = Hold> {
         (1..6u64, end()).prop_map(|(pipe, end)| Hold::End(pipe, end)),
         (1..6u64).prop_map(Hold::Listener),
         (1..6u64).prop_map(Hold::Counter),
+        (1..3u64).prop_map(Hold::Watcher),
     ]
 }
 
@@ -409,6 +411,51 @@ fn program() -> impl Strategy<Value = (u32, u32)> {
 
 fn end() -> impl Strategy<Value = End> {
     prop_oneof![Just(End::Read), Just(End::Write)]
+}
+
+fn opened() -> impl Strategy<Value = Opened> {
+    (1..4u64, 1..4u64, any::<bool>()).prop_map(|(node, folder, writable)| Opened {
+        node,
+        place: Some((folder, b"a".into())),
+        is_folder: false,
+        writable,
+    })
+}
+
+fn event() -> impl Strategy<Value = FileEvent<'static>> {
+    let place = (1..4u64, prop_oneof![Just(&b"a"[..]), Just(&b"bc"[..])]);
+    let node = 1..4u64;
+    prop_oneof![
+        (1..4u64, any::<u32>()).prop_map(|(open, events)| FileEvent::Open { open, events }),
+        (node.clone(), prop::option::of(place.clone()), any::<u32>()).prop_map(
+            |(node, place, events)| FileEvent::Node {
+                node,
+                place,
+                events
+            }
+        ),
+        (node.clone(), place.clone(), any::<bool>()).prop_map(|(node, place, last)| {
+            FileEvent::Removed {
+                node,
+                place,
+                is_folder: false,
+                last,
+            }
+        }),
+        (
+            node.clone(),
+            place.clone(),
+            place,
+            prop::option::of((node, any::<bool>()))
+        )
+            .prop_map(|(node, from, to, replaced)| FileEvent::Moved {
+                node,
+                from,
+                to,
+                is_folder: false,
+                replaced,
+            }),
+    ]
 }
 
 fn call() -> impl Strategy<Value = Call<'static>> {
@@ -456,7 +503,16 @@ fn call() -> impl Strategy<Value = Call<'static>> {
     };
     prop_oneof![
         Just(Call::CreatePipe),
-        Just(Call::Open { flags: 0 }),
+        prop::option::of(opened()).prop_map(|file| Call::Open { flags: 0, file }),
+        Just(Call::CreateWatcher),
+        event().prop_map(Call::Happened),
+        (1..3u64, 1..4u64, any::<u32>()).prop_map(|(watcher, node, events)| Call::Watch {
+            watcher,
+            node,
+            events
+        }),
+        (1..3u64, 1..5i32).prop_map(|(watcher, watch)| Call::Unwatch { watcher, watch }),
+        (1..3u64, 0..99u64).prop_map(|(watcher, len)| Call::ReadEvents { watcher, len }),
         Just(Call::CreateCounter { value: 1 }),
         Just(Call::CreateMemory {
             permissions: 0,
@@ -602,4 +658,88 @@ fn pseudoterminals() {
     shell.release_pair(pair, side);
     shell.flush();
     assert!(near.0.borrow().pipes_are_empty());
+}
+
+/// A process hears of what others do with files, also when they had them open before it watched.
+#[test]
+fn watched_files() {
+    let near = group();
+    let mut program = Member::new(near.clone(), PID);
+    let root = program.root();
+    let file = Files::create(&mut program, root, b"a", Kind::File, 0o644).unwrap();
+    let opened = Opened {
+        node: file,
+        place: Some((root, b"a".into())),
+        is_folder: false,
+        writable: true,
+    };
+    let open = program.open(0, Some(opened));
+    let written = |open| FileEvent::Open {
+        open,
+        events: raw::IN_MODIFY,
+    };
+    program.flush();
+    // Nobody watches, so nothing is asked for this.
+    program.happened(written(open));
+    assert_eq!(program.sleep(u64::MAX), program.sleep(u64::MAX));
+
+    let (pid, process) = program.fork(vec![]).unwrap();
+    let mut other = Member::new(Near(near.0.clone(), process), pid);
+    let watcher = other.create_watcher().unwrap();
+    assert_eq!(other.watch(watcher, root, raw::IN_ALL_EVENTS), Ok(1));
+    let seen = other.sleep(u64::MAX);
+    assert_eq!(other.sleep(seen), seen);
+    program.set_watched();
+    let to = (root, &b"bc"[..]);
+    program.happened(FileEvent::Moved {
+        node: file,
+        from: (root, b"a"),
+        to,
+        is_folder: false,
+        replaced: None,
+    });
+    program.happened(written(open));
+    program.release_open(open);
+    program.flush();
+    assert_eq!(near.0.borrow_mut().woken(), [process]);
+    assert!(other.is_ready(Source::WatcherChanged(watcher, 0)));
+    let events = other.read_events(watcher, 4096);
+    let found: Vec<(u32, &[u8])> = events
+        .chunks(32)
+        .map(|event| {
+            let number = u32::from_le_bytes(*event[4..].first_chunk().unwrap());
+            (number, event[16..].split(|b| *b == 0).next().unwrap())
+        })
+        .collect();
+    let expected: [(u32, &[u8]); 4] = [
+        (raw::IN_MOVED_FROM, b"a"),
+        (raw::IN_MOVED_TO, b"bc"),
+        (raw::IN_MODIFY, b"bc"),
+        (raw::IN_CLOSE_WRITE, b"bc"),
+    ];
+    assert_eq!(found, expected);
+
+    // More than it reads.
+    for turn in 0..20_000 {
+        let name: &[u8] = if turn % 2 == 0 { b"even" } else { b"odd" };
+        program.happened(FileEvent::Created {
+            place: (root, name),
+            is_folder: false,
+        });
+    }
+    program.flush();
+    let WatcherState { bytes, .. } = other.watcher(watcher);
+    let mut events = Vec::new();
+    while other.watcher(watcher).bytes > 0 {
+        events.extend(other.read_events(watcher, 4096));
+    }
+    assert_eq!((events.len(), bytes <= (1 << 18) + 16), (bytes, true));
+    let last = events.last_chunk::<16>().unwrap();
+    assert_eq!(last[..4], [0xFF; 4]);
+    assert_eq!(last[4..8], raw::IN_Q_OVERFLOW.to_le_bytes());
+
+    other.release_watcher(watcher);
+    other.flush();
+    assert!(!near.0.borrow_mut().has_watches());
+    assert!(near.0.borrow_mut().files().opens.is_empty());
 }

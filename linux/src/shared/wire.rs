@@ -7,10 +7,10 @@ use crate::files::{Device, Hold, Object, Open};
 use crate::paths::Location;
 use crate::sockets::Socket;
 use crate::{
-    Address, Children, Connect, Connection, CounterState, Detail, End, Entry, HostError, Info,
-    Kind, Listener, ListenerState, Lock, LockOwner, Metadata, Node, OpenFile, OpenState,
-    PairChange, PairNumber, PairState, Passed, Peer, Pipe, PipeState, Session, Side, Source,
-    Status, Stream, Target, Terminal, Timer,
+    Address, Children, Connect, Connection, CounterState, Detail, End, Entry, FileEvent, HostError,
+    Info, Kind, Listener, ListenerState, Lock, LockOwner, Metadata, Node, OpenFile, OpenState,
+    Opened, PairChange, PairNumber, PairState, Passed, Peer, Pipe, PipeState, Session, Side,
+    Source, Status, Stream, Target, Terminal, Timer, Watcher, WatcherState,
 };
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -225,6 +225,8 @@ structures! {
     }
     Session { number console }
     CounterState { value changes timer }
+    Opened { node place is_folder writable }
+    WatcherState { bytes changes }
     Timer { next interval }
     ListenerState { listening waiting news changes }
     Connection { receive send peer }
@@ -264,10 +266,17 @@ variants! {
         5 ListenerChanged(0: listener, 1: seen) 6 Child(0: children) 7 Unlocked(0: file, 1: lock)
         8 Time(0: time) 9 NetChanged(0: socket, 1: came, 2: went) 10 PairReadable(0: pair, 1: side)
         11 PairWritable(0: pair, 1: side) 12 PairChanged(0: pair, 1: side, 2: seen)
+        13 WatcherChanged(0: watcher, 1: seen)
+    }
+    FileEvent<'a> {
+        0 Open(open: open, events: events) 1 Node(node: node, place: place, events: events)
+        2 Created(place: place, is_folder: is_folder)
+        3 Removed(node: node, place: place, is_folder: is_folder, last: last)
+        4 Moved(node: node, from: from, to: to, is_folder: is_folder, replaced: replaced)
     }
     Stream { 0 Output 1 Error }
     Device { 0 Null 1 Zero 2 Random }
-    Hold { 0 Node(0: node) 1 Open(0: open) 2 End(0: pipe, 1: end) 3 Listener(0: listener) 4 Counter(0: counter) 5 Pair(0: pair, 1: side) }
+    Hold { 0 Node(0: node) 1 Open(0: open) 2 End(0: pipe, 1: end) 3 Listener(0: listener) 4 Counter(0: counter) 5 Pair(0: pair, 1: side) 6 Watcher(0: watcher) }
     Call<'a> {
         0 Root
         1 Lookup(folder: folder, name: name)
@@ -286,7 +295,7 @@ variants! {
         14 SetModified(node: node, time: time)
         15 Hold(0: hold)
         16 Release(0: hold)
-        17 Open(flags: flags)
+        17 Open(flags: flags, file: file)
         18 OpenState(open: open)
         19 SetOpenState(open: open, state: state)
         20 ReadNext(open: open, file: file, len: len)
@@ -345,6 +354,12 @@ variants! {
         73 Session(of: of)
         74 NewSession
         75 HasPair(pair: pair)
+        76 Happened(0: event)
+        77 CreateWatcher
+        78 Watch(watcher: watcher, node: node, events: events)
+        79 Unwatch(watcher: watcher, watch: watch)
+        80 Watcher(watcher: watcher)
+        81 ReadEvents(watcher: watcher, len: len)
     }
 }
 
@@ -387,6 +402,10 @@ impl<'a> Wire<'a> for Object {
                 pair.put(out);
                 side.put(out);
             }
+            Object::Watcher(watcher) => {
+                10u8.put(out);
+                watcher.put(out);
+            }
             Object::File(node) => {
                 5u8.put(out);
                 node.put(out);
@@ -420,6 +439,7 @@ impl<'a> Wire<'a> for Object {
                 real: Wire::take(from)?,
             },
             9 => Object::Pair(Wire::take(from)?, Wire::take(from)?),
+            10 => Object::Watcher(Wire::take(from)?),
             _ => return None,
         })
     }
@@ -497,6 +517,7 @@ pub enum Call<'a> {
     Release(Hold),
     Open {
         flags: u32,
+        file: Option<Opened>,
     }, // OpenFile
     OpenState {
         open: OpenFile,
@@ -639,7 +660,26 @@ pub enum Call<'a> {
     HasPair {
         pair: PairNumber,
     }, // bool
-    Parent,     // u32
+    /// No answer.
+    Happened(FileEvent<'a>),
+    CreateWatcher, // Result<Watcher>
+    Watch {
+        watcher: Watcher,
+        node: Node,
+        events: u32,
+    }, // Result<i32>
+    Unwatch {
+        watcher: Watcher,
+        watch: i32,
+    }, // Result<()>
+    Watcher {
+        watcher: Watcher,
+    }, // WatcherState
+    ReadEvents {
+        watcher: Watcher,
+        len: u64,
+    }, // &[u8]
+    Parent,        // u32
     Group {
         pid: u32,
     }, // Result<u32>
@@ -651,7 +691,7 @@ pub enum Call<'a> {
         target: Target,
         info: Info,
     }, // Result<()>
-    NextSignal, // Option<Info>
+    NextSignal,    // Option<Info>
     Reap {
         which: Children,
     }, // Result<Option<(u32, Status)>>

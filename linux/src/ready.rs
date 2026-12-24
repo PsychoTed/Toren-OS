@@ -191,6 +191,14 @@ impl Process {
                     sources,
                 }
             }
+            Object::Watcher(watcher) => {
+                let state = host.watching().watcher(*watcher);
+                State {
+                    ready: when(state.bytes > 0, INPUT),
+                    changes: [state.changes, 0],
+                    sources: alloc::vec![Source::WatcherChanged(*watcher, state.changes)],
+                }
+            }
             Object::Epoll(epoll) => {
                 let mut sources = Vec::new();
                 let found = !self.events(host, epoll, 1, &mut sources).is_empty();

@@ -5,10 +5,11 @@ use super::memory::is_in_memory;
 use super::wire::{Call, Wire};
 use crate::files::Hold;
 use crate::{
-    Address, Children, Connect, Connection, Counter, CounterState, End, Entry, Files, HostError,
-    Info, Kind, Listener, ListenerState, Lock, LockOwner, Metadata, Node, OpenFile, OpenState,
-    PairChange, PairNumber, PairState, Passed, Peer, Pipe, PipeState, Pipes, Processes, Received,
-    Session, Side, Source, Status, Target, Terminal, Timer,
+    Address, Children, Connect, Connection, Counter, CounterState, End, Entry, FileEvent, Files,
+    HostError, Info, Kind, Listener, ListenerState, Lock, LockOwner, Metadata, Node, OpenFile,
+    OpenState, Opened, PairChange, PairNumber, PairState, Passed, Peer, Pipe, PipeState, Pipes,
+    Processes, Received, Session, Side, Source, Status, Target, Terminal, Timer, Watcher,
+    WatcherState, Watching,
 };
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -46,6 +47,8 @@ pub struct Member<C> {
     windows: bool,
     /// A pseudoterminal may have sent a signal to the program itself.
     typed: bool,
+    /// A program may watch files.
+    watched: bool,
     request: Vec<u8>,
     answer: Vec<u8>,
 }
@@ -61,6 +64,8 @@ impl<C: Channel> Member<C> {
             numbers: 0..0,
             windows: false,
             typed: false,
+            // Until an answer says that nobody does.
+            watched: true,
             request: Vec::new(),
             answer: Vec::new(),
         }
@@ -84,6 +89,11 @@ impl<C: Channel> Member<C> {
         &mut self.channel
     }
 
+    /// Another program watches files now. Until then this one does not tell what it does with them.
+    pub fn set_watched(&mut self) {
+        self.watched = true;
+    }
+
     /// The program that runs in this process now.
     pub fn pid(&self) -> u32 {
         self.pid
@@ -95,6 +105,8 @@ impl<C: Channel> Member<C> {
             self.answer.clear();
             self.channel.call(&self.request, &mut self.answer);
             self.request.clear();
+            // The end of every answer.
+            self.watched = self.answer.pop() != Some(0);
         }
     }
 
@@ -336,8 +348,8 @@ impl<C: Channel> Files for Member<C> {
         self.tell(&Call::Release(Hold::Node(node)));
     }
 
-    fn open(&mut self, flags: u32) -> OpenFile {
-        let open = self.ask(&Call::Open { flags });
+    fn open(&mut self, flags: u32, file: Option<Opened>) -> OpenFile {
+        let open = self.ask(&Call::Open { flags, file });
         let state = OpenState { position: 0, flags };
         self.own.insert(open, (state, 1));
         open
@@ -465,6 +477,49 @@ impl<C: Channel> Files for Member<C> {
 
     fn space(&mut self) -> (u64, u64) {
         self.ask(&Call::Space)
+    }
+}
+
+impl<C: Channel> Watching for Member<C> {
+    fn happened(&mut self, event: FileEvent<'_>) {
+        // What names there are matters also to those who watch later.
+        let names = matches!(event, FileEvent::Removed { .. } | FileEvent::Moved { .. });
+        if self.watched || names {
+            self.tell(&Call::Happened(event));
+        }
+    }
+
+    fn create_watcher(&mut self) -> Result<Watcher, HostError> {
+        self.ask(&Call::CreateWatcher)
+    }
+
+    fn watch(&mut self, watcher: Watcher, node: Node, events: u32) -> Result<i32, HostError> {
+        self.ask(&Call::Watch {
+            watcher,
+            node,
+            events,
+        })
+    }
+
+    fn unwatch(&mut self, watcher: Watcher, watch: i32) -> Result<(), HostError> {
+        self.ask(&Call::Unwatch { watcher, watch })
+    }
+
+    fn watcher(&mut self, watcher: Watcher) -> WatcherState {
+        self.ask(&Call::Watcher { watcher })
+    }
+
+    fn read_events(&mut self, watcher: Watcher, room: usize) -> Vec<u8> {
+        let len = room as u64;
+        self.ask::<&[u8]>(&Call::ReadEvents { watcher, len }).into()
+    }
+
+    fn hold_watcher(&mut self, watcher: Watcher) {
+        self.tell(&Call::Hold(Hold::Watcher(watcher)));
+    }
+
+    fn release_watcher(&mut self, watcher: Watcher) {
+        self.tell(&Call::Release(Hold::Watcher(watcher)));
     }
 }
 

@@ -8,8 +8,8 @@ use crate::paths::Location;
 use crate::ready::Epoll;
 use crate::sockets::Socket;
 use crate::{
-    Counter, End, Entry, Errno, Files, Host, Listener, LockOwner, Node, OpenFile, PairNumber,
-    Passed, Pipe, Pipes, Side, Stream,
+    Counter, End, Entry, Errno, Files, Host, Listener, LockOwner, Node, OpenFile, Opened,
+    PairNumber, Passed, Pipe, Pipes, Side, Stream, Watcher,
 };
 use alloc::vec::Vec;
 use linux_raw_sys::general as raw;
@@ -26,6 +26,7 @@ pub enum Hold {
     Listener(Listener),
     Counter(Counter),
     Pair(PairNumber, Side),
+    Watcher(Watcher),
 }
 
 impl Hold {
@@ -38,6 +39,7 @@ impl Hold {
             Hold::Listener(listener) => host.pipes().hold_listener(listener),
             Hold::Counter(counter) => host.pipes().hold_counter(counter),
             Hold::Pair(pair, side) => host.pipes().hold_pair(pair, side),
+            Hold::Watcher(watcher) => host.watching().hold_watcher(watcher),
         }
     }
 
@@ -49,6 +51,7 @@ impl Hold {
             Hold::Listener(listener) => host.pipes().release_listener(listener),
             Hold::Counter(counter) => host.pipes().release_counter(counter),
             Hold::Pair(pair, side) => host.pipes().release_pair(pair, side),
+            Hold::Watcher(watcher) => host.watching().release_watcher(watcher),
         }
     }
 }
@@ -85,6 +88,8 @@ pub enum Object {
         real: bool,
     },
     Epoll(Epoll),
+    /// `inotify`.
+    Watcher(Watcher),
     File(Node),
     Folder(Location),
 }
@@ -113,6 +118,7 @@ impl Object {
             Object::Folder(location) => (Some(Hold::Node(location.node())), None),
             Object::Pipe(pipe, end) => (Some(Hold::End(*pipe, *end)), None),
             Object::Pair(pair, side) => (Some(Hold::Pair(*pair, *side)), None),
+            Object::Watcher(watcher) => (Some(Hold::Watcher(*watcher)), None),
             Object::Socket(socket) => (None, Some(socket)),
             Object::Counter { counter, .. } | Object::Timer { counter, .. } => {
                 (Some(Hold::Counter(*counter)), None)
@@ -179,7 +185,17 @@ pub struct Open {
 
 impl Open {
     pub fn new(host: &mut impl Host, object: Object, flags: u32) -> Open {
-        let shared = host.files().open(flags & CHANGEABLE);
+        Open::with_file(host, object, flags, None)
+    }
+
+    /// With what those who watch the file see.
+    pub fn with_file(
+        host: &mut impl Host,
+        object: Object,
+        flags: u32,
+        file: Option<Opened>,
+    ) -> Open {
+        let shared = host.files().open(flags & CHANGEABLE, file);
         Open {
             object,
             flags: flags & !CHANGEABLE,

@@ -536,6 +536,21 @@ fn timers_that_are_files() {
 }
 
 #[test]
+fn watched_files() {
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let f = Folder::new("watching");
+        f.file("file", b"a\n");
+        f.file("secret", b"secret");
+        f.mode("secret", 0o200);
+        f.folder("folder");
+        f.file("folder/one", b"1\n");
+        f.folder("other");
+        let ours = compare_in(&f, &compile("watching", linked), &[], b"");
+        assert_eq!(ours.status, Some(0));
+    }
+}
+
+#[test]
 fn files_in_memory() {
     for linked in [Linked::Static, Linked::Dynamic] {
         let ours = compare(compile("memfd", linked), &[], b"");

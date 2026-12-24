@@ -4,7 +4,7 @@
 //! each direction. Programs find each other by a path or an abstract name.
 
 use crate::calls::{Reply, int};
-use crate::file_calls::HERE;
+use crate::file_calls::{HERE, created};
 use crate::files::{Hold, Object, Open};
 use crate::{
     Address, Connect, Connection, End, Errno, Files, Host, HostError, Kind, Listener, Passed, Peer,
@@ -263,10 +263,11 @@ impl Process {
         }
         self.socket(fd)?;
         let name = self.read_address(host, addr, len)?;
-        if self.socket(fd)?.listener.is_some() {
-            return Err(Errno::EINVAL);
-        }
+        let is_bound = self.socket(fd)?.listener.is_some();
         let listener = if let [0, name @ ..] = &*name {
+            if is_bound {
+                return Err(Errno::EINVAL);
+            }
             host.pipes().bind(Address::Name(name.to_vec()))
         } else {
             let found = self.find(host, HERE, &name, false)?;
@@ -274,6 +275,10 @@ impl Process {
                 return Err(Errno::EADDRINUSE);
             }
             self.may_change(host, &found.folder)?;
+            // As on Linux, only after the name was found to be free.
+            if is_bound {
+                return Err(Errno::EINVAL);
+            }
             let permissions = self.new_permissions(0o777);
             let folder = found.folder.node();
             let node = host
@@ -282,6 +287,8 @@ impl Process {
             let listener = host.pipes().bind(Address::File(node));
             if listener.is_err() {
                 host.files().remove(folder, &found.name)?;
+            } else {
+                created(host, &found, false);
             }
             listener
         };

@@ -2,7 +2,7 @@
 
 //! From a path to a node: `path_resolution(7)`.
 
-use crate::{Errno, Files, Host, HostError, Kind, Metadata, Node};
+use crate::{Errno, Files, Host, HostError, Kind, Metadata, Node, Place};
 use alloc::vec::Vec;
 use linux_raw_sys::general as raw;
 
@@ -44,6 +44,13 @@ impl Location {
         }
     }
 
+    /// The folder above and its name there, unless it is the root.
+    pub fn place(&self) -> Option<Place<'_>> {
+        let (last, above) = self.steps.split_last()?;
+        let folder = above.last().map_or(self.root, |(node, _)| *node);
+        Some((folder, &last.1))
+    }
+
     /// To the folder above; the root is above itself.
     pub fn steps_up(&mut self) {
         self.steps.pop();
@@ -83,6 +90,15 @@ impl Found {
     /// The node, or `ENOENT`.
     pub fn existing(&self) -> Result<(Node, Metadata), Errno> {
         self.node.ok_or(Errno::ENOENT)
+    }
+
+    /// Where it has its name, or would have it.
+    pub fn place(&self) -> Option<Place<'_>> {
+        if self.name.is_empty() {
+            self.folder.place()
+        } else {
+            Some((self.folder.node(), &self.name))
+        }
     }
 
     /// As a folder to look further in.

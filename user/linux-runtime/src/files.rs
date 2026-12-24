@@ -19,7 +19,7 @@ use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE};
 use toren_linux::ram::OpenFiles;
 use toren_linux::shared::HasOpenFiles;
 use toren_linux::{
-    Entry, Files, HostError, Kind, Lock, LockOwner, Metadata, Node, OpenFile, OpenState,
+    Entry, Files, HostError, Kind, Lock, LockOwner, Metadata, Node, OpenFile, OpenState, Opened,
 };
 
 /// The most that a request or a reply holds.
@@ -367,8 +367,8 @@ impl<S: Service> Files for Disk<S> {
         }
     }
 
-    fn open(&mut self, flags: u32) -> OpenFile {
-        self.opens.open(flags)
+    fn open(&mut self, flags: u32, file: Option<Opened>) -> OpenFile {
+        self.opens.open(flags, file)
     }
 
     fn open_state(&mut self, open: OpenFile) -> OpenState {
