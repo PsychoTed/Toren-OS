@@ -56,11 +56,19 @@ impl BlockAddr {
         self.block == 0
     }
 
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "fixed positions in a pointer"
+    )]
     fn encode(&self, b: &mut [u8], off: usize) {
         put_u32(b, off + ADDR_OFF_DEVICE, self.device);
         put_u64(b, off + ADDR_OFF_BLOCK, self.block);
     }
 
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "fixed positions in a pointer"
+    )]
     fn decode(b: &[u8], off: usize, field: &'static str) -> Result<Self, FormatError> {
         require_zero(b, off + ADDR_OFF_RSVD, off + ADDR_OFF_BLOCK, 0)?;
         let a = Self {

@@ -230,6 +230,10 @@ impl<D: BlockDevice> Pool<D> {
     /// Monterar poolen på `dev`: läser båda etiketterna och alla överblock och väljer det giltiga
     /// överblocket med högst txg. Läsfel och skadade kopior tolereras så länge en giltig kopia
     /// finns; [`OpenReport`] säger vad som var trasigt.
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "the rings lie inside the device, and the counters count ring slots"
+    )]
     pub fn open(mut dev: D) -> Result<(Self, OpenReport), PoolError> {
         let mut report = OpenReport::default();
         let a = read_label(&mut dev, 0, LabelCopy::A);
@@ -351,6 +355,10 @@ impl<D: BlockDevice> Pool<D> {
     ///
     /// Vid fel blir poolen obrukbar ([`PoolError::Failed`] för alla senare skrivningar): det går
     /// inte att veta vad som nådde disken. Montera om för att fortsätta från det som är beständigt.
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "the rings lie inside the device"
+    )]
     pub fn commit(&mut self, root: Option<BlockPtr>) -> Result<u64, PoolError> {
         self.check_writable()?;
         let txg = self.max_txg.checked_add(1).ok_or(PoolError::TxgOverflow)?;

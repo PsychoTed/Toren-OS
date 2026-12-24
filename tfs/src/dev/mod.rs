@@ -15,8 +15,14 @@
 //! Simuleringarna i [`sim`] bygger exakt det kontraktet, så att TFS testas mot det sämsta en disk
 //! får göra, inte mot en snäll disk.
 
+#[expect(clippy::arithmetic_side_effects, reason = "counters for tests")]
 mod counting;
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "every range is checked against the size of the buffer first"
+)]
 mod mem;
+#[expect(clippy::arithmetic_side_effects, reason = "a simulated disk for tests")]
 pub mod sim;
 
 pub use counting::{CountingDevice, IoStats};

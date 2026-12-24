@@ -133,6 +133,10 @@ pub struct Allocator {
     uncommitted: Vec<(u64, u64)>,
 }
 
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "every range is inside the region: check_region came first, or it was taken from the free ranges"
+)]
 impl Allocator {
     /// Allokator där hela `region` är ledig. `committed_txg` är poolens senaste bekräftade
     /// transaktion. `trim` avgör om släppta block ska gå via TRIM-kön.
