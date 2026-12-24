@@ -60,7 +60,7 @@ pub struct Group<F, M> {
 struct Process {
     /// How often it holds each thing.
     holds: BTreeMap<Hold, u32>,
-    /// It wants to be woken when [`Group::changes`] is not this number any more.
+    /// It wants to be woken when [`Group::changes`] is not this number any more, unless a call of its own did that.
     sleeps: Option<u64>,
 }
 
@@ -188,7 +188,7 @@ fn changes_something(call: &Call<'_>) -> bool {
         | Call::Fork { .. }
         | Call::MoveOut { .. }
         | Call::NewNumbers
-        | Call::IsReady { .. }
+        | Call::AreReady { .. }
         | Call::CreateMemory { .. }
         | Call::Seals { .. }
         | Call::AddSeals { .. }
@@ -209,7 +209,7 @@ fn changes_something(call: &Call<'_>) -> bool {
         | Call::Unwatch { .. }
         | Call::Watcher { .. }
         | Call::ReadEvents { .. }
-        | Call::Sleep { .. } => false,
+        | Call::WakeMe => false,
         Call::Release(hold) => !matches!(hold, Hold::Node(_)),
         // Also a lock that lets go of a part.
         Call::Lock { .. }
@@ -234,6 +234,39 @@ fn changes_something(call: &Call<'_>) -> bool {
         | Call::End { .. }
         | Call::UndoFork { .. } => true,
     }
+}
+
+/// Whether nothing that a program can wait for is different after the call, for the program itself either.
+pub(super) fn only_looks(call: &Call<'_>) -> bool {
+    matches!(
+        call,
+        Call::Root
+            | Call::Lookup { .. }
+            | Call::Metadata { .. }
+            | Call::List { .. }
+            | Call::ReadFile { .. }
+            | Call::ReadLink { .. }
+            | Call::OpenState { .. }
+            | Call::FindLock { .. }
+            | Call::Space
+            | Call::PipeState { .. }
+            | Call::Peek { .. }
+            | Call::Counter { .. }
+            | Call::Listener { .. }
+            | Call::Pair { .. }
+            | Call::PairOf { .. }
+            | Call::HasPair { .. }
+            | Call::Watcher { .. }
+            | Call::Session { .. }
+            | Call::Parent
+            | Call::Group { .. }
+            | Call::Known { .. }
+            | Call::NewNumbers
+            | Call::Seals { .. }
+            | Call::Terminal
+            | Call::AreReady { .. }
+            | Call::WakeMe
+    )
 }
 
 /// How much to read for a program that wants `len` bytes.
@@ -277,7 +310,6 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             if self.places.get(&pid) != Some(&process) {
                 return Err(BadRequest);
             }
-            self.process(process).sleeps = None;
             if changes_something(&call) {
                 self.changes = self.changes.wrapping_add(1);
             }
@@ -287,8 +319,15 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 self.changes = self.changes.wrapping_add(1);
             }
         }
-        // For [`Member::set_watched`](super::Member::set_watched).
-        self.has_watches().put(&mut answer);
+        // For [`Member::set_watched`](super::Member::set_watched), and whether everything is as it was when the
+        // process asked to be woken.
+        let (watched, changes) = (self.has_watches(), self.changes);
+        let process = self.processes.get_mut(&process);
+        let still_sleeps = process.is_some_and(|process| {
+            process.sleeps = process.sleeps.filter(|seen| *seen == changes);
+            process.sleeps.is_some()
+        });
+        (watched, still_sleeps).put(&mut answer);
         Ok(answer)
     }
 
@@ -454,13 +493,15 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         match call {
             Call::Lookup { folder, name } => {
                 let found = if is_system(folder) {
-                    system_files::lookup(programs, folder, name)
+                    system_files::lookup(programs, pid, folder, name)
                 } else if let Some(node) = system_files::enter(self.files.root(), folder, name) {
                     Ok(node)
                 } else {
                     return Ok(Some(call));
                 };
-                found.put(out);
+                found
+                    .and_then(|node| Ok((node, system_files::metadata(programs, node)?)))
+                    .put(out);
             }
             Call::List { folder } if is_system(folder) => {
                 system_files::list(programs, folder).put(out);
@@ -891,26 +932,26 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 Ok(place).put(out);
             }
             Call::NewNumbers => self.programs.new_numbers(NUMBERS).put(out),
-            Call::IsReady { source } => {
-                own.may_ask(source)?;
-                match source {
-                    Source::Child(which, events) => self.programs.can_reap(pid, which, events),
-                    Source::Unlocked(file, lock) => {
-                        files.open_files().locks.find(pid, file, lock).is_none()
+            Call::AreReady { sources } => {
+                sources.len().put(out);
+                for source in sources {
+                    own.may_ask(source)?;
+                    match source {
+                        Source::Child(which, events) => self.programs.can_reap(pid, which, events),
+                        Source::Unlocked(file, lock) => {
+                            files.open_files().locks.find(pid, file, lock).is_none()
+                        }
+                        Source::WatcherChanged(watcher, seen) => {
+                            files.open_files().watcher(watcher).changes != seen
+                        }
+                        source => pipes.is_ready(source),
                     }
-                    Source::WatcherChanged(watcher, seen) => {
-                        files.open_files().watcher(watcher).changes != seen
-                    }
-                    source => pipes.is_ready(source),
+                    .put(out);
                 }
-                .put(out);
             }
             Call::Terminal => self.terminal.put(out),
             Call::SetTerminal { terminal } => self.terminal = terminal,
-            Call::Sleep { seen } => {
-                own.sleeps = (seen == self.changes).then_some(seen);
-                self.changes.put(out);
-            }
+            Call::WakeMe => own.sleeps = Some(self.changes),
         }
         Ok(())
     }

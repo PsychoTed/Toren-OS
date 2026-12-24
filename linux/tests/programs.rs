@@ -181,7 +181,7 @@ impl Folder {
                 let target = fs::read_link(&path).unwrap();
                 tree.create_link(to, name.as_bytes(), target.as_os_str().as_bytes())
                     .unwrap();
-                tree.lookup(to, name.as_bytes()).unwrap()
+                tree.lookup(to, name.as_bytes()).unwrap().0
             } else if metadata.is_dir() {
                 let node = tree
                     .create(to, name.as_bytes(), Kind::Folder, mode)
@@ -539,6 +539,14 @@ fn shared_files() {
 fn timers_that_are_files() {
     for linked in [Linked::Static, Linked::Dynamic] {
         let ours = compare(compile("timers", linked), &[], b"");
+        assert_eq!(ours.status, Some(0));
+    }
+}
+
+#[test]
+fn the_clock_without_system_calls() {
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let ours = compare(compile("clock", linked), &[], b"");
         assert_eq!(ours.status, Some(0));
     }
 }
@@ -941,6 +949,7 @@ fn distribution_programs() {
         "perl -e 'print join(\",\", map { $_ * 2 } 1..5), \"\\n\"; print `echo from a shell`; system(\"false\"); print $? >> 8, \"\\n\"; $SIG{ALRM} = sub { print \"alarm\\n\"; exit 4 }; alarm 1; sleep 5'; echo $?",
         "sleep 100 & p=$!; until [ $(cat /proc/$p/comm) = sleep ]; do :; done; tr '\\0' ' ' < /proc/$p/cmdline; echo; cat /proc/$p/comm; readlink /proc/$p/exe; ps -o comm=,args=,stat= -p $p; ps --ppid $$ -o comm= | sort; pgrep -P $$ -x sleep | wc -l; pkill -P $$ sleep; wait $p; echo $?; ls /proc/$p 2>&1 | sed s/$p/it/",
         "cd /proc/$$; pwd | sed s/$$/me/; cat comm; cut -d ' ' -f 2,3 stat; ls -d exe fd stat; test $(readlink /proc/self) != $$ && echo another; ls -d /proc/self/fd/{0,1,2}; stat -c '%A %s' /proc/$$ stat exe",
+        "stat -c '%A %h' /proc/$$/task; stat -c %A /proc/$$/task/$$; ls /proc/$$/task | sed s/$$/me/; ls -d /proc/$$/task/$$/{comm,stat,status} | sed s/$$/me/g; cat /proc/$$/task/$$/comm; ls /proc/$$/task/1 2>&1 | sed s/$$/me/; ls /proc/sys/fs/inotify | grep max_user",
         "ls -d /proc/{version,uptime}; grep -c '^MemTotal: .* kB$' /proc/meminfo; free | wc -l; uptime | grep -c load; cat /proc/sys/kernel/ostype; echo x > /proc/version; echo $?; mkdir /proc/new; echo $?; ln /proc/version here; echo $?; cat /proc/99999999/stat; exec -a other sleep 100 & until grep -q other /proc/$!/cmdline; do :; done; tr '\\0' ' ' < /proc/$!/cmdline; kill $!",
         "perl -e 'my $pid = fork; if (!$pid) { exit 7 } waitpid $pid, 0; print $? >> 8, \"\\n\"; open my $f, \"<\", \"poem\"; print scalar(<$f>); print -s \"poem\", \"\\n\"'",
     ] {

@@ -127,7 +127,11 @@ impl Process {
                 _ => return Err(Errno::ENOTDIR),
             }
         };
-        resolve(host, start, path, follow, self.config.user)
+        let found = resolve(host, start, path, follow, self.config.user)?;
+        match found.node {
+            Some((node, _)) if !self.has_place(node) => Err(Errno::ENOENT),
+            _ => Ok(found),
+        }
     }
 
     pub(crate) fn allowed(&self, metadata: &Metadata, wanted: u32) -> Result<(), Errno> {
@@ -1154,7 +1158,7 @@ impl Process {
             // `/proc` is another file system, as its `mountinfo` says.
             dev: if is_system(node) { 6 } else { 1 },
             ino: node,
-            nlink: m.links.into(),
+            nlink: self.links_of(node).unwrap_or(m.links).into(),
             mode: kind_bits(m.kind) | u32::from(m.permissions),
             uid: user,
             gid: user,
@@ -2128,6 +2132,7 @@ pub mod tests {
             user: 1000,
             cpus: 1,
             hwcap: 0,
+            clock: None,
             release: "5.15.0-toren",
         };
         let program = Program {

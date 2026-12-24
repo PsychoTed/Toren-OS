@@ -7,3 +7,7 @@ publish = false
 
 [dev-dependencies]
 proptest = { version = "1.12", default-features = false, features = ["std"] }
+
+[lints.rust]
+# `--cfg toren`: built for Toren with SSE, for a target with an operating system (ADR-0060).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(toren)"] }

@@ -96,6 +96,9 @@ syscalls `cap_derive`, `cap_revoke`, `cap_close`, `cap_info`, with the resource-
 * The arena grows with use instead of costing memory up front; its maximum (128 chunks of 64
   nodes) bounds the kernel memory all processes together can pin through capabilities. Allocating
   a chunk can fail, which gives `NO_MEMORY` like an empty budget.
+* Changed with ABI 0.71, for large Linux programs: a mapping's node counts in a budget of its own, 1024 for each process,
+  and the arena has at most 256 chunks. Ordinary programs cannot take the last quarter of the nodes, so Toren's own services
+  can go on whatever the programs do.
 * Revocation of a large tree is slower than a recursive walk because of the batches; it stays
   bounded and never blocks other CPUs for long.
 * Until the shell and services move out (later in 0.5), the kernel's `run` acts as the parent that

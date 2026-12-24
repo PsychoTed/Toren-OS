@@ -340,10 +340,10 @@ variants! {
         54 UndoFork(child: child)
         55 MoveOut(holds: holds)
         56 NewNumbers
-        57 IsReady(source: source)
+        57 AreReady(sources: sources)
         58 Terminal
         59 SetTerminal(terminal: terminal)
-        60 Sleep(seen: seen)
+        60 WakeMe
         61 CreateMemory(permissions: permissions, seals: seals, now: now)
         62 Seals(file: file)
         63 AddSeals(file: file, seals: seals)
@@ -461,7 +461,7 @@ pub enum Call<'a> {
     Lookup {
         folder: Node,
         name: &'a [u8],
-    }, // Result<Node>
+    }, // Result<(Node, Metadata)>
     Metadata {
         node: Node,
     }, // Result<Metadata>
@@ -737,18 +737,16 @@ pub enum Call<'a> {
     }, // Result<u32>: the process
     /// [`NUMBERS`](super::group::NUMBERS) in a row.
     NewNumbers, // u32
-    IsReady {
-        source: Source,
-    }, // bool
+    AreReady {
+        sources: Vec<Source>,
+    }, // Vec<bool>
     Terminal, // Terminal
     /// No answer.
     SetTerminal {
         terminal: Terminal,
     },
-    /// Wake this process when something changes, unless something already has.
-    Sleep {
-        seen: u64,
-    }, // u64: how much has changed
+    /// Wake this process when something changes that a program may wait for. No answer.
+    WakeMe,
     /// Held once.
     CreateMemory {
         permissions: u16,

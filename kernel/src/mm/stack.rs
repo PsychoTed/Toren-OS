@@ -8,7 +8,7 @@
 //!
 //! - **Gräns:** högst `MAX_STACKS` stackar samtidigt, och en stack får vara
 //!   högst `MAX_STACK_PAGES` sidor. Hela området är `MAX_STACKS * SLOT_SIZE`
-//!   (32 MiB), med slumpad start inom adressrymdens stackplats.
+//!   (160 MiB), med slumpad start inom adressrymdens stackplats.
 //! - **Återanvändning:** en frigjord plats markeras ledig i en bitkarta och
 //!   delas ut igen (lägsta lediga först). Skyddsområdet mappas aldrig.
 //! - **Fel utan panik:** `alloc` kontrollerar kapaciteten innan något ändras
@@ -34,7 +34,9 @@ use crate::sync::Mutex;
 use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
 /// Högst så många stackar samtidigt.
-pub const MAX_STACKS: usize = 128;
+/// One for every thread, and those that a core has for exceptions and entries (4 per core on x86-64), so that the
+/// threads kept for the kernel can always have theirs.
+pub const MAX_STACKS: usize = (crate::sched::MAX_THREADS + 8 * crate::sync::MAX_CPUS).next_multiple_of(64);
 /// Största stacken (sidor à 4 KiB). Kärnans huvudstack är 32 sidor.
 pub const MAX_STACK_PAGES: u64 = 32;
 /// Varje plats är dubbelt så stor som största stacken, så skyddsområdet under

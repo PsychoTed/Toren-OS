@@ -343,7 +343,7 @@ impl MemObject {
         {
             let left = PageSet::all(part.pages);
             let mut records = obj.records.lock();
-            let room = records.len() < MAX_MAPPINGS && records.try_reserve(1).is_ok();
+            let room = records.len() < MAX_MAPPINGS && records.try_reserve_exact(1).is_ok();
             let Some(left) = left.filter(|_| room) else {
                 drop(records);
                 crate::cap::close_mapping_node(node);
@@ -836,6 +836,125 @@ pub fn test_mem_stale_record() -> bool {
         }
     }
     check("leaks", (live(), crate::cap::live_nodes()) == base);
+    check("frames", crate::selftest::kept_frames() == kept);
+    ok
+}
+
+/// What `test_many_objects` measured: unmapping four pages of as many objects from a space with one object, and
+/// from one with as many as it can have; a mapping's node with an almost empty arena, and with one that is full
+/// for programs.
+#[cfg(feature = "selftest")]
+pub static MANY_OBJECTS_NS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// A program with as many mapped objects as it can have: one more is refused, and nothing changes; it can still
+/// make capabilities, and everything is back when it has ended, each time. Then programs take every node that they
+/// can: they get no more, while Toren's own services and the kernel do.
+#[cfg(feature = "selftest")]
+pub fn test_many_objects() -> bool {
+    use super::PAGE_SIZE;
+    use super::addrspace::MAX_SHARED_OBJECTS;
+    use super::frame::Account;
+    use crate::cap::{MAX_MAPPED, Object, Table, flags, rights::*};
+    const LIMIT: u64 = 1 << 20;
+    const BASE: u64 = 0x100_0000;
+    const RIGHTS: u32 = READ | WRITE | MAP;
+    let at = |i: u64| BASE + i * PAGE_SIZE;
+    let left = || (live(), crate::cap::live_nodes(), crate::cap::chunks());
+    let kept = crate::selftest::kept_frames();
+    let base = left();
+    let mut ok = true;
+    let mut check = |name: &str, c: bool| {
+        if !c {
+            crate::test::line(format_args!("many_objects {}", name));
+            ok = false;
+        }
+    };
+    let least = |ns: &AtomicU64, f: &mut dyn FnMut()| {
+        let start = crate::arch::monotonic_ns();
+        f();
+        ns.fetch_min(crate::arch::monotonic_ns() - start, Ordering::Relaxed);
+    };
+    MANY_OBJECTS_NS.iter().for_each(|ns| ns.store(u64::MAX, Ordering::Relaxed));
+    let [few_unmap, many_unmap, few_node, many_node] = &MANY_OBJECTS_NS;
+
+    for _ in 0..3 {
+        let Ok(space) = AddressSpace::new() else { return false };
+        let Ok(t) = Table::for_process(1, Account::Apps) else { return false };
+        // A new object, mapped at `virt`, with no handle left to it, as a program has it.
+        let add = |virt: u64| {
+            let object = space.create_object(1, LIMIT).ok()?;
+            let h = t.insert_root(Object::Memory(object.clone()), RIGHTS, flags::TRANSFERABLE).ok()?;
+            let mapped = match t.derive_mapping(h, RIGHTS) {
+                Ok((node, _)) => MemObject::map_through(&object, object.whole(), node, &space, virt, true, 1, None, LIMIT).ok(),
+                Err(_) => None,
+            };
+            t.close(h).ok()?;
+            mapped
+        };
+        let most = MAX_SHARED_OBJECTS as u64;
+        check("first", (0..4).all(|i| add(at(i)) == Some(1)));
+        least(few_unmap, &mut || {
+            space.unmap_range(BASE, 4);
+        });
+        check("all", (0..most).all(|i| add(at(i)) == Some(1)));
+        let full = left();
+        check("one_more", add(at(most)).is_none() && left() == full && space.translate(at(most)).is_none());
+        check("handles_left", t.budget_used() == 0 && t.insert_root(Object::NewCode, 0, 0).is_ok_and(|h| t.close(h).is_ok()));
+        // The last ones in the list are what takes longest to find.
+        least(many_unmap, &mut || {
+            space.unmap_range(at(most - 4), 4);
+        });
+        check("room_again", left().0 == full.0 - 4 && add(at(most - 1)) == Some(1));
+        // Pages of many objects in one call, then the end of the program with the rest.
+        check("half", space.unmap_range(BASE, most / 2) == most / 2);
+        drop(t);
+        drop(space);
+        check("ended", left() == base);
+    }
+
+    {
+        let Ok(space) = AddressSpace::new() else { return false };
+        let Ok(object) = space.create_object(1, LIMIT) else { return false };
+        let Ok(ours) = Table::with_owner(0) else { return false };
+        let Ok(h) = ours.insert_root(Object::Memory(object.clone()), RIGHTS | REVOKE, flags::TRANSFERABLE) else { return false };
+        // Nodes without a mapping, like those of a call that is still under way.
+        let one = |t: &Table, h: u32| t.derive_mapping(h, RIGHTS).ok().map(|(node, _)| node);
+        let again = |ns: &AtomicU64| (0..10).for_each(|_| least(ns, &mut || {
+            one(&ours, h).into_iter().for_each(crate::cap::close_mapping_node);
+        }));
+        again(few_node);
+        let mut nodes = Vec::new();
+        let mut programs = Vec::new();
+        let refused = loop {
+            let Ok(t) = Table::for_process(1, Account::Apps) else { break false };
+            let Ok(theirs) = ours.derive_into(h, RIGHTS, 0, &t) else { break true };
+            let before = nodes.len();
+            if nodes.try_reserve(MAX_MAPPED as usize).is_err() || programs.try_reserve(1).is_err() {
+                break false;
+            }
+            nodes.extend(core::iter::from_fn(|| one(&t, theirs)));
+            let got = nodes.len() - before;
+            programs.push(t);
+            if got < MAX_MAPPED as usize {
+                break true;
+            }
+        };
+        check("programs_full", refused && Table::for_process(1, Account::Apps).is_ok_and(|t| ours.derive_into(h, RIGHTS, 0, &t).is_err()));
+        // All that a service of Toren's own can have.
+        check("for_toren", Table::for_process(1, Account::Trusted).is_ok_and(|t| {
+            let theirs = ours.derive_into(h, RIGHTS, 0, &t);
+            let more = theirs.is_ok_and(|theirs| {
+                let before = nodes.len();
+                nodes.extend((0..MAX_MAPPED).map_while(|_| one(&t, theirs)));
+                nodes.len() - before == MAX_MAPPED as usize
+            });
+            (1..crate::cap::BUDGET).all(|_| t.insert_root(Object::NewCode, 0, 0).is_ok()) && more
+        }));
+        again(many_node);
+        nodes.drain(..).for_each(crate::cap::close_mapping_node);
+        check("programs_again", programs.pop().is_some_and(|t| t.insert_root(Object::NewCode, 0, 0).is_ok()));
+    }
+    check("leaks", left() == base);
     check("frames", crate::selftest::kept_frames() == kept);
     ok
 }

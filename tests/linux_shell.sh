@@ -53,7 +53,8 @@ ps -o pid,args | grep "^ *$p " | sed "s/^ *$p/it/"
 cd /proc/$p; ls -d stat exe fd | cat; cd - > /dev/null
 [ $(ls /proc | grep -c "^$p\$") = 1 ] && echo listed
 echo x > /proc/version; mkdir /proc/new
-kill $p; wait $p; echo $?; ls /proc/$p 2>&1 | wc -l
+# Whether the shell also says "Terminated" depends on when the program ends, on Linux too.
+{ kill $p; wait $p; } 2> /dev/null; echo $?; ls /proc/$p 2>&1 | wc -l
 
 for program in processes pipes locks sockets timers names passing watching packets asking stopping; do
     echo "-- $program"

@@ -317,7 +317,7 @@ pub fn start_aps(single_cpu: bool) -> usize {
     // This wait must expire even if timer interrupts stop arriving.
     let deadline = super::monotonic_ns().saturating_add(1_000_000_000);
     while LEFT_BOOTLOADER.load(Ordering::Acquire) < started && super::monotonic_ns() < deadline {
-        core::hint::spin_loop();
+        apic::check_step();
     }
     // Parkerade kärnor står kvar på Limines stack, GDT och IDT (DOS-015), och
     // ett NMI kan använda dem trots `cli`. Då återtas inget av bootladdarens
@@ -333,7 +333,7 @@ pub fn start_aps(single_cpu: bool) -> usize {
     // startade, inte med `ONLINE`: en AP kan ha lämnat bootladdaren men ännu
     // inte räknat upp `ONLINE`, och då skulle vi sluta vänta för tidigt.
     while IN_SCHED.load(Ordering::Acquire) < started && super::monotonic_ns() < deadline {
-        core::hint::spin_loop();
+        apic::check_step();
     }
     let ready = IN_SCHED.load(Ordering::Acquire);
     if ready < started {
@@ -419,6 +419,11 @@ extern "C" fn ap_main() -> ! {
     super::user::init_cpu();
     LEFT_BOOTLOADER.fetch_add(1, Ordering::Release);
     apic::init_ap();
+    // The first core does the same meanwhile (`start_aps`).
+    let until = cpu::rdtsc().saturating_add(apic::tsc_per_ms());
+    while cpu::rdtsc() < until {
+        apic::check_step();
+    }
     PERCPU[index].online.store(true, Ordering::Release);
     ONLINE.fetch_add(1, Ordering::AcqRel);
     crate::sched::ap_idle()
