@@ -101,7 +101,7 @@ File service codes: `NOT_FOUND` → `NotFound`, `EXISTS` → `AlreadyExists`, `N
 |---|---|---|
 | `Instant::now()` | `clock_get` (7): `Result<u64, Error>`, nanoseconds since boot, monotonic | exists |
 | app timers (game clock, delayed message) | toolkit `App::timers` (`every`, `stopwatch`, `after`) on `clock_get` deadlines | exists (toolkit apps) |
-| fast `Instant::now()` without a syscall | time page / vDSO (ADR-0017 req. 4) | missing (kernel) |
+| fast `Instant::now()` without a syscall | `processor_counter` (ABI 0.70, ADR-0017 req. 4) | the numbers exist on x86-64; std does not use them |
 | `SystemTime::now()` (date and time, UTC) | `wall_clock_get` (34) | partial: seconds since midnight only, no date, RTC time zone unknown |
 | time zone | `toren-time`, with the user's zone from the settings service ([ADR-0057](adr/0057-time-zones-in-the-programs.md)) | exists (`toren_time::local` in toolkit apps) |
 | locale | settings service | missing (service) |
@@ -240,7 +240,7 @@ when started.
    dynamic code and JITs (browsers, emulators). Also: ELF loader `PT_TLS` support.
 7. **Async IPC call** (reply delivered as a notification bit). Lets an event loop talk to several
    services without helper threads.
-8. **Time page / vDSO** (ADR-0017 req. 4): performance only; `clock_get` works meanwhile.
+8. **Time without a system call** (ADR-0017 req. 4): performance only; the numbers exist (`wall_clock_get`, ABI 0.70), `clock_get` works meanwhile.
 9. **Copy-on-write memory objects** (ADR-0017 req. 5), and a
    quota query.
 10. **More than one IRQ vector per device** (drivers, not apps).

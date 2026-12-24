@@ -116,6 +116,8 @@ pub const TESTS: &[Test] = &[
     Test { id: "table_quota", run: test_table_quota },
     Test { id: "stacks", run: test_stacks },
     Test { id: "threads", run: test_threads },
+    #[cfg(target_arch = "x86_64")]
+    Test { id: "user_counter", run: test_user_counter },
     Test { id: "many_threads", run: test_many_threads },
     Test { id: "smp", run: test_smp },
     Test { id: "spawn_smp", run: test_spawn_smp },
@@ -1346,6 +1348,44 @@ fn test_threads() -> bool {
     RELEASE.store(true, Ordering::SeqCst);
     let exited = sched::wait_threads(threads_before, 3000);
     worked && preempted && exited && crate::mm::stack::count() == stacks_before
+}
+
+/// A program that computes the time from the TSC gets the kernel's, on every core: never a time that was over before it
+/// read the counter, nor one that has not been yet.
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+fn test_user_counter() -> bool {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static DONE: AtomicU64 = AtomicU64::new(0);
+    static WRONG: AtomicU64 = AtomicU64::new(0);
+    DONE.store(0, Ordering::SeqCst);
+    WRONG.store(0, Ordering::SeqCst);
+    let Some([zero, rate]) = arch::user_counter() else {
+        crate::test::line(format_args!("user_counter not offered"));
+        return false;
+    };
+    let threads = crate::sched::list().len();
+    let cores = arch::smp::online_count();
+    for core in 0..cores {
+        let check = move || {
+            for _ in 0..2000 {
+                let before = arch::monotonic_ns();
+                let counted = arch::cpu::rdtsc_after_loads().saturating_sub(zero);
+                let ours = (u128::from(counted) * 1_000_000_000 / u128::from(rate)) as u64;
+                let after = arch::monotonic_ns();
+                WRONG.fetch_add(u64::from(ours < before || ours > after), Ordering::SeqCst);
+            }
+            DONE.fetch_add(1, Ordering::SeqCst);
+        };
+        if crate::sched::spawn_on(core, "test-counter", check).is_err() {
+            return false;
+        }
+    }
+    let ended = crate::sched::wait_threads(threads, 20_000);
+    let wrong = WRONG.load(Ordering::SeqCst);
+    if wrong != 0 {
+        crate::test::line(format_args!("user_counter wrong={wrong}"));
+    }
+    ended && wrong == 0 && DONE.load(Ordering::SeqCst) == cores as u64
 }
 
 /// What `test_many_threads` measured: a switch with few and with many threads, and a wake with few and with many.

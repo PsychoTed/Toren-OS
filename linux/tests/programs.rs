@@ -544,6 +544,14 @@ fn timers_that_are_files() {
 }
 
 #[test]
+fn the_clock_without_system_calls() {
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let ours = compare(compile("clock", linked), &[], b"");
+        assert_eq!(ours.status, Some(0));
+    }
+}
+
+#[test]
 fn watched_files() {
     for linked in [Linked::Static, Linked::Dynamic] {
         let f = Folder::new("watching");

@@ -511,7 +511,10 @@ None of these is only for Linux; [API.md](API.md) lists most of them for native 
      code, which is enough for `ld.so`, `execve` and programs that make code themselves.
    * (b) *Several programs map the same pages of a file*, as `wineserver` does to tell the Windows programs things: *done
      (ABI 0.61, parts of an object in `mem_map_object`, [ADR-0052](adr/0052-the-file-service-owns-shared-file-pages.md))*.
-9. **The time page** (requirement 4). Speed only.
+9. **The time page** (requirement 4): *the need for it is met (ABI 0.70)*. A program gets the processor's counter's rate and
+   start, which do not change. The Linux library gives programs the functions that Linux calls the vDSO, which read the
+   clock from them without a system call. The time since 1970 is taken with a system call once a second, since somebody may
+   set the clock, and other programs hear of that within a second.
 10. **Memory that is zeroed and mapped when it is first touched**, but counted when it is asked for, as
     [ADR-0039](adr/0039-shared-memory-model-and-swap.md) has it: *done (ABI 0.53, bit 2 of `mem_map`)*. The
     runtime uses it for the program's memory and its own. It is still counted, also when nobody touches

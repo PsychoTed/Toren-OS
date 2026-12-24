@@ -25,8 +25,8 @@ use linux_image::{PAGE, PROGRAM_REGION, PROGRAM_SPACE, RUNTIME_REGION};
 use network::Net;
 use threads::Threads;
 use toren_linux::{
-    Config, Files, Host, HostError, Image, Kind, Process, Program, Protection, Registers, Status,
-    WINDOW_SERVER,
+    Config, CounterClock, FastClock, Files, Host, HostError, Image, Kind, Process,
+    ProcessorCounter, Program, Protection, Registers, Status, WINDOW_SERVER,
 };
 
 libtoren::entry!(run);
@@ -66,6 +66,22 @@ struct Runtime {
     process: Process,
     /// Unknown system calls that the program made before this process was copied from its parent's.
     reported: Vec<u32>,
+}
+
+core::arch::global_asm!(include_str!("../../../../linux/src/vdso.s"));
+
+/// What programs read the clock with, where the processor's counter serves for that.
+fn fast_clock() -> Option<FastClock> {
+    unsafe extern "C" {
+        static linux_vdso_start: u8;
+        static linux_vdso_end: u8;
+    }
+    let [at_zero, rate] = libtoren::processor_counter().ok()?;
+    let (start, end) = (&raw const linux_vdso_start, &raw const linux_vdso_end);
+    // SAFETY: the assembler put both there, one after the other, and nothing writes to it.
+    let code = unsafe { core::slice::from_raw_parts(start, end as usize - start as usize) };
+    let counter = ProcessorCounter { at_zero, rate };
+    Some(FastClock { code, counter })
 }
 
 fn fail(what: &str) -> ! {
@@ -171,7 +187,9 @@ extern "C" fn begin(startup: u64) -> ! {
     };
     let shared = Shared::new(service, wake, PID, files);
     let net = Net::new(startup.capability("net"), shared.wake());
-    let mut host = Toren::new(code, shared, capabilities, input, threads, net);
+    let clock = fast_clock();
+    let own_clock = clock.and_then(|clock| CounterClock::new(clock.counter));
+    let mut host = Toren::new(code, shared, capabilities, input, threads, net, own_clock);
     let mut random = [0; 8];
     if host.random(&mut random).is_err() {
         fail("no random numbers");
@@ -197,6 +215,7 @@ extern "C" fn begin(startup: u64) -> ! {
         cpus: 1,
         faults: true,
         hwcap: core::arch::x86_64::__cpuid(1).edx,
+        clock,
         release: "5.15.0-toren",
     };
     let window_server = [b"WAYLAND_DISPLAY=", WINDOW_SERVER].concat();
