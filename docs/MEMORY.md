@@ -206,8 +206,8 @@ isolation"). Both count against its memory quota.
 `mm::stack` hands out kernel stacks (threads, the kernel's main stack, the IST stacks for double fault, NMI and
 machine check).
 
-- **Slots with fixed limit:** at most 512 stacks simultaneously, at most 32 pages (128 KiB) per stack. Each
-  stack has its own 256 KiB slot in a 128 MiB region with randomized start. The stack sits at the top
+- **Slots with fixed limit:** at most 640 stacks simultaneously (512 threads, and 8 per core for exceptions and entries), at most 32 pages (128 KiB) per stack. Each
+  stack has its own 256 KiB slot in a 160 MiB region with randomized start. The stack sits at the top
   of its slot and the rest of the slot below it is always unmapped, so the guard region below a stack is
   at least 128 KiB.
 - **Reuse:** a freed slot is marked free in a bitmap and handed out again, lowest free
