@@ -11,6 +11,7 @@ fn main() {
         "folder",
         "app-window",
         "cloud-sun",
+        "activity",
     ] {
         raster(&format!("../../assets/dock/{name}.alpha"), name);
     }
@@ -213,7 +214,7 @@ mod apps {
     /// (docs/ABI.md, "Session launcher"). `window` is the reason an app is
     /// launched from the desktop at all, so it must be asked for.
     /// `home` is `picker::GRANT_HOME`, which the kernel never gets.
-    const GRANTS: [(&str, u32); 9] = [
+    const GRANTS: [(&str, u32); 10] = [
         ("window", 0),
         ("settings-read", 1 << 0),
         ("keymap", 1 << 1),
@@ -222,12 +223,15 @@ mod apps {
         ("theme-import", 1 << 4),
         ("logs", 1 << 5),
         ("network", 1 << 6),
+        ("usage", 1 << 7),
         ("home", 1 << 31),
     ];
     /// The one app that may ask the import worker (ADR-0043).
     const THEME_IMPORT: &str = "settings";
     /// The one app that may ask the log worker (ADR-0046).
     const LOGS: &str = "settings";
+    /// The one app that may see which programs run (ADR-0027 item 6).
+    const USAGE: &str = "usage";
     /// The one app that may have the whole home folder (ADR-0045).
     const HOME: &str = "files";
     /// The freedesktop.org main categories (Desktop Menu Specification),
@@ -311,6 +315,7 @@ mod apps {
                     | "folder"
                     | "app-window"
                     | "cloud-sun"
+                    | "activity"
             ),
             "{name}: unknown icon {icon}"
         );
@@ -366,6 +371,10 @@ mod apps {
         assert!(
             bits & 1 << 5 == 0 || id == LOGS,
             "{name}: `logs` is for `{LOGS}` only"
+        );
+        assert!(
+            bits & 1 << 7 == 0 || id == USAGE,
+            "{name}: `usage` is for `{USAGE}` only"
         );
         assert!(
             bits & 1 << 31 == 0 || (id == HOME && bits & 1 << 2 == 0),
