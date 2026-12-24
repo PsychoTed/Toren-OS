@@ -56,8 +56,8 @@ trusted-trial-back = Zurück
 menu-not-installed = Noch nicht installiert
 
 # Full-screen indicator (ADR-0024, ADR-0033 section 8).
-window-fullscreen-leave = Vollbild: F11 oder Esc zum Beenden
-window-fullscreen-leave-f11 = Vollbild: F11 zum Beenden
+window-fullscreen-leave = { $app } füllt den Bildschirm: F11 oder Esc zum Beenden
+window-fullscreen-leave-f11 = { $app } füllt den Bildschirm: F11 zum Beenden
 # Marker in the title bar of a trusted system dialog (ADR-0024 section 4, ADR-0037).
 window-trusted-mark = System
 
