@@ -39,6 +39,10 @@ const NO_FAT_CHAIN: u8 = 0x02;
 const VOLUME_DIRTY: u16 = 0x02;
 const ACTIVE_FAT: u16 = 0x01;
 
+/// The specification's limit for ClusterCount (2^32 - 11). Cluster numbers start at 2, so the
+/// number after a valid one also fits in 32 bits.
+const MAX_CLUSTERS: u32 = 0xFFFF_FFF5;
+
 /// The specification's limit for a directory's size.
 const MAX_DIR_BYTES: u64 = 256 << 20;
 
@@ -149,6 +153,7 @@ impl<D: Disk> ExFatFs<D> {
             (u64::from(cluster_count) << (sector_shift + cluster_shift)).checked_add(fs.heap_start);
         let fat_end = (u64::from(cluster_count) + 2) * 4 + fs.fat_start;
         if cluster_count == 0
+            || cluster_count > MAX_CLUSTERS
             || fat_length * sector < (u64::from(cluster_count) + 2) * 4
             || heap_end.is_none_or(|end| end > fs.io.disk_size())
             || fat_end > fs.io.disk_size()
@@ -229,6 +234,10 @@ impl<D: Disk> ExFatFs<D> {
                     _ => return Err(Error::Corrupt),
                 }
             } else {
+                // From the entry set, so any number; `next` checks the ones after it.
+                if !self.valid_cluster(alloc.first) {
+                    return Err(Error::Corrupt);
+                }
                 if walk.index > index || walk.cluster == 0 {
                     *walk = Walk {
                         index: 0,
