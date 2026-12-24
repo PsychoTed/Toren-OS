@@ -29,6 +29,8 @@ use toren_gui_proto::{
 const IDLE_MS: u64 = 250;
 /// The same while keys wait for the shell to make room: nothing tells.
 const FULL_MS: u64 = 16;
+/// How often to try again for the memory of a new size.
+const STAGE_NS: u64 = 250_000_000;
 /// The notification's bit for the shell's output (the theme has bit 1).
 const OUTPUT: u64 = 1;
 /// The notification's bit for the compositor's events.
@@ -324,6 +326,24 @@ impl Surface {
     }
 }
 
+/// A size the compositor asked for.
+struct Asked {
+    width: u32,
+    height: u32,
+    serial: u64,
+    scale: u16,
+}
+
+impl Asked {
+    /// A buffer of this size that the compositor knows.
+    fn stage(&self, ep: Endpoint, alternate: bool) -> Result<Surface, Error> {
+        let surface =
+            Surface::allocate(self.width, self.height, self.serial, alternate, self.scale)?;
+        surface.register(ep)?;
+        Ok(surface)
+    }
+}
+
 impl Drop for Surface {
     fn drop(&mut self) {
         if let Some(pixels) = self.pixels.take() {
@@ -367,7 +387,8 @@ fn run_window(
     }
 
     let mut candidate: Option<Surface> = None;
-    let mut resizing = false;
+    // The size the compositor asked for and has not got yet, and when to try for it.
+    let mut wanted: Option<(Asked, u64)> = None;
     let mut awaiting_frame = false;
     let mut serial = 1u64;
     let mut dirty = true;
@@ -411,18 +432,15 @@ fn run_window(
                         .is_none_or(|surface| surface.configure != serial)
                     {
                         candidate = None;
-                        match Surface::allocate(width, height, serial, !active.alternate, scale)
-                            .and_then(|surface| {
-                                surface.register(ep)?;
-                                Ok(surface)
-                            }) {
-                            Ok(surface) => candidate = Some(surface),
-                            Err(Error::NoMemory | Error::WouldBlock) => {}
-                            Err(error) => return Err(error),
-                        }
                     }
-                    resizing = true;
-                    dirty = candidate.is_some();
+                    let extent = Asked {
+                        width,
+                        height,
+                        serial,
+                        scale,
+                    };
+                    wanted = Some((extent, 0));
+                    dirty |= candidate.is_some();
                 }
                 CompositorEvent::Presented { .. } | CompositorEvent::Discarded { .. } => {}
                 CompositorEvent::DrawNext => awaiting_frame = false,
@@ -441,7 +459,23 @@ fn run_window(
             }
         }
         shell.flush()?;
-        if dirty && !awaiting_frame && (!resizing || candidate.is_some()) {
+        // Without memory for the new size the window goes on in the old one (GUI-072).
+        if candidate.is_none()
+            && let Some((extent, retry)) = &mut wanted
+            && clock_get()? >= *retry
+        {
+            match extent.stage(ep, !active.alternate) {
+                Ok(surface) => {
+                    candidate = Some(surface);
+                    dirty = true;
+                }
+                Err(Error::NoMemory | Error::WouldBlock) => {
+                    *retry = clock_get()?.saturating_add(STAGE_NS);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if dirty && !awaiting_frame {
             let target = candidate.as_mut().unwrap_or(&mut active);
             let Some(damage) = target.draw(screen, shown)? else {
                 // The shell wrote what was there already.
@@ -459,7 +493,7 @@ fn run_window(
                 target.register(ep)?;
                 reply = request(ep, submit)?;
             }
-            if reply == CompositorEvent::Rejected(Rejection::ResizeDeferred) && resizing {
+            if reply == CompositorEvent::Rejected(Rejection::ResizeDeferred) && wanted.is_some() {
                 // A close prompt keeps the old frame. The compositor will
                 // resend Configure, using the same staged buffer.
                 let (cols, rows) = active.grid();
@@ -474,7 +508,7 @@ fn run_window(
             if let Some(mut surface) = candidate.take() {
                 surface.configure = 0;
                 active = surface;
-                resizing = false;
+                wanted = None;
             }
             awaiting_frame = true;
             if serial == 1 {
