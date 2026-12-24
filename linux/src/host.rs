@@ -156,7 +156,8 @@ pub struct Lock {
 /// a folder that was removed (`NotFound`).
 pub trait Files {
     fn root(&mut self) -> Node;
-    fn lookup(&mut self, folder: Node, name: &[u8]) -> Result<Node, HostError>;
+    /// The node with this name and its metadata, which saves the question that always follows.
+    fn lookup(&mut self, folder: Node, name: &[u8]) -> Result<(Node, Metadata), HostError>;
     fn metadata(&mut self, node: Node) -> Result<Metadata, HostError>;
     /// Everything in the folder, in any order, without `.` and `..`.
     fn list(&mut self, folder: Node) -> Result<Vec<Entry>, HostError>;

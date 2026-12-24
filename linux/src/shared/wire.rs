@@ -458,7 +458,7 @@ pub enum Call<'a> {
     Lookup {
         folder: Node,
         name: &'a [u8],
-    }, // Result<Node>
+    }, // Result<(Node, Metadata)>
     Metadata {
         node: Node,
     }, // Result<Metadata>

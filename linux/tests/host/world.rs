@@ -339,7 +339,7 @@ impl Files for MappedFiles {
 
     delegate! {
         fn root() -> Node;
-        fn lookup(folder: Node, name: &[u8]) -> Result<Node, HostError>;
+        fn lookup(folder: Node, name: &[u8]) -> Result<(Node, Metadata), HostError>;
         fn metadata(node: Node) -> Result<Metadata, HostError>;
         fn list(folder: Node) -> Result<Vec<Entry>, HostError>;
         fn read_link(link: Node) -> Result<Vec<u8>, HostError>;
