@@ -2,6 +2,7 @@
 
 Status: design (planned for 0.8 "Secure update", [ROADMAP.md](ROADMAP.md)). Current Toren boots through Limine without
 an enforced verified boot chain. Two slots, a start on trial and signed update files are built ([INSTALLER.md](INSTALLER.md)).
+An ISO can be made for a computer with Secure Boot on ("Secure Boot" below). An installed disk cannot start that way yet.
 The signature format is stated in [CRYPTO.md](CRYPTO.md), the guarantees in [SECURITY_MODEL.md](SECURITY_MODEL.md).
 
 ## The chain
@@ -28,6 +29,45 @@ must be covered by the signed loader image. The kernel signature provides
 boot-time authentication only when a trusted earlier stage verifies it.
 See [CRYPTO.md](CRYPTO.md#boot-and-update-trust-boundaries) for the role of
 update signatures and TPM measurements.
+
+## Secure Boot
+
+Built 2026-12-24 (#324), tried in QEMU only. `make iso` with a key makes an ISO that starts with Secure Boot on, on a
+computer whose firmware trusts that key's certificate:
+
+```sh
+make iso SECURE_BOOT_KEY=key.pem SECURE_BOOT_CERT=certificate.pem
+```
+
+`tools/secure_boot.py` writes the BLAKE2b hash of the kernel and of every program after its path in `limine.conf`, puts the hash of
+`limine.conf` in Limine, and signs Limine. The firmware checks the signature, and Limine the hashes. So one changed byte in any of
+these files stops the start. The hashes are checked with Secure Boot off and through BIOS too, but there nothing protects Limine itself.
+Without a key the ISO is the same as before.
+
+- **Never sign a Limine without the hash of its configuration.** With Secure Boot on, such a Limine starts any kernel from any
+  `limine.conf` (tried). The signature would then be a way past Secure Boot on every computer that trusts the key. The tool cannot
+  make one, and stops at every option in `limine.conf` that it does not know.
+- **Signed images use Limine 12.12.0,** fixed by its SHA-256. Limine 11.4.1, which all other images still use, leaves a module with a hash
+  in memory that it hands back to the system. The kernel then rightly refuses the module, and Toren has no shell. Limine 12 also refuses
+  every file without a hash when Secure Boot is on.
+- **An old signed ISO stays valid.** Nothing yet refuses a version with a known hole (see "Anti-rollback").
+- **The key** is any RSA-2048 key with its certificate, which is what firmware in general accepts. Who keeps Toren's own is not
+  decided. Toren has none, and no computer's firmware has been changed.
+
+**An installed disk needs Secure Boot off,** also when it was installed from a signed ISO. Two things are missing:
+
+1. *The selector.* Its `limine.conf` says which slot is the usual one, and is written on the machine. No hash made at build time can cover it,
+   and without a hash its Limine must not be signed. Not decided. Either a small UEFI program of our own replaces that Limine: it starts one of the
+   two slots, and the firmware checks the slot's Limine. Or all six possible menus are made and signed at build time, each with its own Limine.
+2. *`toren/boot.conf`* (language and keyboard layout). The slot's `limine.conf` loads it as a module, it is written on the machine, and Limine 12
+   refuses it without a hash. Toren has to read it in another way.
+
+**A shim signed by Microsoft** would make Toren start without anyone changing the keys in the firmware. As of December 2026: Microsoft signs with its
+2023 certificate only, since the one from 2011 expired in June 2026, so a computer that never got the new certificate refuses it
+([LWN](https://lwn.net/Articles/1079808/)). The [review](https://github.com/rhboot/shim-review) asks for a legal entity, protected keys and a kernel
+that enforces lockdown, says that a boot loader other than GRUB or systemd-boot needs some convincing, and can take months. So own keys come first.
+
+`make test-secure-boot` tests this ([TESTING.md](TESTING.md)).
 
 ## Verified system volume
 

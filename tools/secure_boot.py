@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Make the folder of an ISO one that UEFI Secure Boot accepts (docs/BOOT.md "Secure Boot").
+
+Every file that `limine.conf` starts or loads gets its BLAKE2b hash in `limine.conf`, the hash of
+`limine.conf` goes into Limine, and Limine is signed. So the signature covers all of them.
+A signed Limine without that hash would start anything, so this tool never makes one, and it stops
+at everything in `limine.conf` that it does not know.
+
+Usage: secure_boot.py <iso root> <key.pem> <certificate.pem>   (`make iso` with SECURE_BOOT_KEY)
+
+Needs sbsigntool and mtools.
+"""
+import hashlib
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+# Limine 12.12.0, the version that was read and tested for this. Nothing else gets a signature.
+LIMINE_SHA256 = "b44200c2eea9016fbe4df96b532a2f76dcd46401ea41c381cb9e9b965052b75c"
+# The place for the hash in Limine (its `CONFIG_B2SUM_SIGNATURE`), then 128 hexadecimal digits.
+HASH_PLACE = b"++CONFIG_B2SUM_SIGNATURE++"
+NO_HASH = b"0" * 128
+GLOBAL_OPTIONS = {"timeout"}
+ENTRY_OPTIONS = {"protocol", "path", "kaslr", "cmdline", "module_path"}
+
+
+def fail(text):
+    sys.exit(f"secure_boot: {text}")
+
+
+def b2sum(data):
+    return hashlib.blake2b(data).hexdigest()
+
+
+def add_hashes(config, root):
+    """`limine.conf` with a hash after every path. Stops at anything that is not known to be safe."""
+    root = root.resolve()
+    hashes = {}
+    entry = None
+    kernels = 0
+    out = []
+    for number, line in enumerate(config.split("\n"), 1):
+        text = line.strip()
+        where = f"limine.conf line {number}"
+        if not text or text.startswith("#"):
+            out.append(line)
+            continue
+        if text.startswith("/"):
+            entry = text
+            out.append(line)
+            continue
+        if "${" in text:
+            fail(f"{where}: macros are not supported")
+        option, colon, value = text.partition(":")
+        option, value = option.strip().lower(), value.strip()
+        if not colon or option not in (ENTRY_OPTIONS if entry else GLOBAL_OPTIONS):
+            fail(f"{where}: not known to be safe under Secure Boot: {text}")
+        if option == "protocol" and value != "limine":
+            fail(f"{where}: only the protocol `limine` checks hashes: {text}")
+        if option in ("path", "module_path"):
+            prefix = "boot():/"
+            if not value.startswith(prefix) or "#" in value:
+                fail(f"{where}: expected {prefix}<file> without a hash: {text}")
+            if value not in hashes:
+                file = (root / value[len(prefix):]).resolve()
+                if not file.is_relative_to(root) or not file.is_file():
+                    fail(f"{where}: no such file in the boot folder: {value}")
+                hashes[value] = b2sum(file.read_bytes())
+            line = f"{line.rstrip()}#{hashes[value]}"
+            kernels += option == "path"
+        out.append(line)
+    if not kernels:
+        fail("limine.conf starts no kernel")
+    return "\n".join(out)
+
+
+def with_config_hash(limine, config):
+    """Limine with the hash of its configuration in it."""
+    if hashlib.sha256(limine).hexdigest() != LIMINE_SHA256:
+        fail("this is not the Limine 12.12.0 that was tested for Secure Boot")
+    place = HASH_PLACE + NO_HASH
+    if limine.count(HASH_PLACE) != 1 or limine.count(place) != 1:
+        fail("no single place for the hash in Limine")
+    return limine.replace(place, HASH_PLACE + b2sum(config).encode())
+
+
+def run(*command):
+    done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if done.returncode:
+        fail(f"{command[0]} failed:\n{done.stdout}")
+
+
+def main(root, key, certificate):
+    root = pathlib.Path(root)
+    place, limine = root / "boot/limine/limine.conf", root / "EFI/BOOT/BOOTX64.EFI"
+    # Limine looks for a configuration beside itself first.
+    others = [p for p in root.rglob("*") if p.name.lower() == "limine.conf" and p != place]
+    if others:
+        fail(f"more than one limine.conf: {others[0]}")
+    config = add_hashes(place.read_text(), root).encode()
+    ready = with_config_hash(limine.read_bytes(), config)
+    with tempfile.TemporaryDirectory() as work:
+        unsigned, signed = os.path.join(work, "unsigned.efi"), os.path.join(work, "signed.efi")
+        pathlib.Path(unsigned).write_bytes(ready)
+        run("sbsign", "--key", key, "--cert", certificate, "--output", signed, unsigned)
+        run("sbverify", "--cert", certificate, signed)
+        # The FAT image that firmware starts from a CD, or from a stick with the ISO on it.
+        image = os.path.join(work, "cd.bin")
+        run("mformat", "-C", "-i", image, "-f", "2880", "::")
+        run("mmd", "-i", image, "::/EFI", "::/EFI/BOOT")
+        run("mcopy", "-i", image, signed, "::/EFI/BOOT/BOOTX64.EFI")
+        place.write_bytes(config)
+        limine.write_bytes(pathlib.Path(signed).read_bytes())
+        (root / "boot/limine/limine-uefi-cd.bin").write_bytes(pathlib.Path(image).read_bytes())
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 4:
+        sys.exit(__doc__)
+    main(*sys.argv[1:])
