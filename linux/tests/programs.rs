@@ -931,7 +931,7 @@ fn distribution_programs() {
         "exec 5<>file; echo text >&5; cat file; umask; cat /dev/fd/5; cat /proc/self/fd/7",
         "perl -e 'print join(\",\", map { $_ * 2 } 1..5), \"\\n\"; print `echo from a shell`; system(\"false\"); print $? >> 8, \"\\n\"; $SIG{ALRM} = sub { print \"alarm\\n\"; exit 4 }; alarm 1; sleep 5'; echo $?",
         "sleep 100 & p=$!; until [ $(cat /proc/$p/comm) = sleep ]; do :; done; tr '\\0' ' ' < /proc/$p/cmdline; echo; cat /proc/$p/comm; readlink /proc/$p/exe; ps -o comm=,args=,stat= -p $p; ps --ppid $$ -o comm= | sort; pgrep -P $$ -x sleep | wc -l; pkill -P $$ sleep; wait $p; echo $?; ls /proc/$p 2>&1 | sed s/$p/it/",
-        "cd /proc/$$; pwd | sed s/$$/me/; cat comm; cut -d ' ' -f 2,3 stat; ls -d exe fd stat; test $(readlink /proc/self) != $$ && echo another; ls /proc/self/fd | head -n 3; stat -c '%A %s' /proc/$$ stat exe",
+        "cd /proc/$$; pwd | sed s/$$/me/; cat comm; cut -d ' ' -f 2,3 stat; ls -d exe fd stat; test $(readlink /proc/self) != $$ && echo another; ls -d /proc/self/fd/{0,1,2}; stat -c '%A %s' /proc/$$ stat exe",
         "ls -d /proc/{version,uptime}; grep -c '^MemTotal: .* kB$' /proc/meminfo; free | wc -l; uptime | grep -c load; cat /proc/sys/kernel/ostype; echo x > /proc/version; echo $?; mkdir /proc/new; echo $?; ln /proc/version here; echo $?; cat /proc/99999999/stat; exec -a other sleep 100 & until grep -q other /proc/$!/cmdline; do :; done; tr '\\0' ' ' < /proc/$!/cmdline; kill $!",
         "perl -e 'my $pid = fork; if (!$pid) { exit 7 } waitpid $pid, 0; print $? >> 8, \"\\n\"; open my $f, \"<\", \"poem\"; print scalar(<$f>); print -s \"poem\", \"\\n\"'",
     ] {
