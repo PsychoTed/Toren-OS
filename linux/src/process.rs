@@ -14,6 +14,7 @@ use crate::signal_calls::Alarm;
 use crate::signals::Signals;
 use crate::small_calls::priorities;
 use crate::stack;
+use crate::system_files::MAX_ARGUMENTS;
 use crate::threads::Thread;
 use crate::vdso::FastClock;
 use crate::{
@@ -176,6 +177,8 @@ pub struct Process {
     pub(crate) umask: u16,
     /// The program's path (`/proc/self/exe`).
     pub(crate) name: Vec<u8>,
+    /// Its arguments, as [`About::args`](crate::About).
+    pub(crate) args: Vec<u8>,
     /// The thread that the last call was about, and all others by their keys.
     pub(crate) thread: Thread,
     pub(crate) threads: BTreeMap<u32, Thread>,
@@ -247,6 +250,12 @@ fn place<'a>(
             .map_err(map_error)?;
     }
     Ok(())
+}
+
+/// Arguments as [`About::args`](crate::About).
+pub(crate) fn joined(args: &[impl AsRef<[u8]>]) -> Vec<u8> {
+    let bytes = args.iter().flat_map(|arg| arg.as_ref().iter().chain(&[0]));
+    bytes.copied().take(MAX_ARGUMENTS).collect()
 }
 
 impl Process {
@@ -394,6 +403,7 @@ impl Process {
             folder,
             umask: 0o022,
             name: program.name.into(),
+            args: joined(program.args),
             thread: Thread::new(config.pid, crate::calls::short_name(program.name)),
             threads: BTreeMap::new(),
             futexes: 0,
@@ -403,6 +413,7 @@ impl Process {
             unsupported: BTreeSet::new(),
             config,
         };
+        process.introduce(host);
         Ok((process, start))
     }
 

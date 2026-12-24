@@ -372,6 +372,12 @@ impl Descriptors {
     }
 
     /// What all of them hold of the host's.
+    /// The descriptors in use, from the lowest.
+    pub fn numbers(&self) -> impl Iterator<Item = u64> {
+        let table = (0..).zip(&self.table);
+        table.filter_map(|(number, descriptor)| descriptor.map(|_| number))
+    }
+
     pub(crate) fn holds(&self) -> impl Iterator<Item = Hold> {
         self.opens
             .iter()
