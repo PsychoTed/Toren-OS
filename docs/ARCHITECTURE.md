@@ -119,8 +119,13 @@ See Synchronization below. Stacks for dead threads are freed outside scheduling,
 threads that are not running. The thread owns its stack (`KernelStack`, see MEMORY.md) and ownership is passed
 to `mm::stack::free` when reaped. `spawn` returns an error instead of panicking when there is no
 room for more stacks.
-* **The thread table is preallocated** (128 slots, once at boot), so the scheduler never allocates
-with interrupts disabled. `spawn` returns `TooManyThreads` when full.
+* **The thread table is preallocated** (512 places, once at boot), so the scheduler never allocates
+with interrupts disabled. `spawn` returns `TooManyThreads` when full. Ordinary programs cannot take the last 64 places,
+so Toren's own services and the kernel can always start a thread.
+* **Many threads cost only memory.** Next to the threads themselves the table has a bitmap of those that are ready, and the
+time of the first one that wakes by itself. So a switch and a timer tick do not go through the threads that wait. Threads
+that wait for the same thing are linked through their places in the table (`sched::Waiters`, `ipc::Queue`), so an endpoint
+or a notification has the same small size however many wait. A reply finds its caller by place, without a search.
 * **`sleep\_ms(ms)` sleeps at least `ms`**, with 10 ms resolution: the deadline is calculated with one extra tick
 since the call can arrive anywhere in a tick interval. At most `ms` + 10 ms plus the time until
 the thread gets to run.
