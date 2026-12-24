@@ -5,7 +5,7 @@ use crate::{
     startup::{HEADER_SIZE, Startup, declared_size},
 };
 
-#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "none", toren), target_arch = "x86_64"))]
 pub(crate) fn invoke(number: u64, [a, b, mut c, d, e, f]: [u64; 6]) -> Result<u64, Error> {
     let mut status = number;
     // SAFETY: this is Toren's documented kernel entry instruction. The kernel
@@ -23,7 +23,7 @@ pub(crate) fn invoke(number: u64, [a, b, mut c, d, e, f]: [u64; 6]) -> Result<u6
     Error::from_status(status, c)
 }
 
-#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+#[cfg(all(any(target_os = "none", toren), target_arch = "aarch64"))]
 pub(crate) fn invoke(number: u64, [a, b, c, d, e, f]: [u64; 6]) -> Result<u64, Error> {
     let (status, value);
     // SAFETY: as on x86-64. The kernel changes no other registers (docs/ABI.md).
@@ -39,7 +39,7 @@ pub(crate) fn invoke(number: u64, [a, b, c, d, e, f]: [u64; 6]) -> Result<u64, E
     Error::from_status(status, value)
 }
 
-#[cfg(not(target_os = "none"))]
+#[cfg(not(any(target_os = "none", toren)))]
 pub(crate) fn invoke(_: u64, _: [u64; 6]) -> Result<u64, Error> {
     Error::from_status(9, 0)
 }
@@ -169,7 +169,7 @@ pub fn panic_exit(info: &core::panic::PanicInfo<'_>) -> ! {
 ///
 /// # Safety
 /// Once, by the process's first instruction, before anything uses the image.
-#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "none", toren), target_arch = "x86_64"))]
 #[unsafe(naked)]
 pub unsafe extern "C" fn relocate() {
     core::arch::naked_asm!(
@@ -247,7 +247,7 @@ pub unsafe extern "C" fn relocate() {
 ///
 /// # Safety
 /// Once, by the process's first instruction, before anything uses the image.
-#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+#[cfg(all(any(target_os = "none", toren), target_arch = "aarch64"))]
 #[unsafe(naked)]
 pub unsafe extern "C" fn relocate() {
     core::arch::naked_asm!(
@@ -439,12 +439,12 @@ pub fn window(offset: u64) -> u64 {
     window_base() + offset
 }
 
-#[cfg(not(target_os = "none"))]
+#[cfg(not(any(target_os = "none", toren)))]
 fn window_base() -> u64 {
     0
 }
 
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", toren))]
 #[inline]
 fn window_base() -> u64 {
     match WINDOW_BASE.load(core::sync::atomic::Ordering::Relaxed) {
@@ -454,10 +454,10 @@ fn window_base() -> u64 {
 }
 
 /// 0 until the first use.
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", toren))]
 static WINDOW_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", toren))]
 #[cold]
 fn pick_window_base() -> u64 {
     use core::sync::atomic::Ordering::Relaxed;
@@ -478,7 +478,7 @@ fn pick_window_base() -> u64 {
 /// The window base a random value picks: page-aligned, from 1 TiB (above every fixed address
 /// programs use) to 1 TiB below 0x4000_0000_0000, where the kernel's own random places for
 /// images and stacks begin (docs/MEMORY.md). About 2^34 places.
-#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "none", toren)), allow(dead_code))]
 const fn window_base_from(random: u64) -> u64 {
     const PAGE: u64 = 4096;
     const END: u64 = 0x4000_0000_0000 - WINDOW_SPAN;

@@ -139,6 +139,14 @@ jobs:
           cargo check --locked --manifest-path gui/keymap/Cargo.toml --target x86_64-unknown-none
           cargo check --locked --manifest-path gui/i18n/Cargo.toml --target x86_64-unknown-none
           python3 user/check-elf.py user/target/x86_64-unknown-none/release/{ipc-demo,gui-control}-{client,server} user/target/x86_64-unknown-none/release/image-decoder user/target/x86_64-unknown-none/release/gui-control-client-alt user/target/x86_64-unknown-none/release/tfs-client user/target/x86_64-unknown-none/release/terminal user/target/x86_64-unknown-none/release/fsread user/target/x86_64-unknown-none/release/rhai-runner user/target/x86_64-unknown-none/release/part-server user/target/x86_64-unknown-none/release/{net-service,fetch} user/target/x86_64-unknown-none/release/settings-server user/target/x86_64-unknown-none/release/theme-reader user/target/x86_64-unknown-none/release/theme-importer user/target/x86_64-unknown-none/release/shell user/target/x86_64-unknown-none/release/unlock user/target/x86_64-unknown-none/release/{hello,ticker} user/target/x86_64-unknown-none/release/acpi-server user/target/x86_64-unknown-none/release/i2c-hid-driver user/target/x86_64-unknown-none/release/linux-runtime
+      - name: Programs with SSE (ADR-0060)
+        run: |
+          make user-sse SSE_CARGO=clippy SSE_ARGS='-- -D warnings'
+          make user-sse
+          python3 user/check-elf.py user/target/x86_64-unknown-linux-musl/release/tfs-server
+          # It would change the registers of the Linux program that it serves.
+          python3 -I tests/check-kernel-simd.py user/target/x86_64-unknown-none/release/linux-runtime
+          cargo test --locked --manifest-path user/third_party/polyval/Cargo.toml --target-dir user/target
       - name: Every GUI check group has a job
         run: |
           groups=$(user/gui-checks.sh --groups)

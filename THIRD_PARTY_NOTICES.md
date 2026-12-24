@@ -48,6 +48,23 @@ The list is updated when dependencies change (`cargo tree` and `Cargo.lock` are 
 license texts for Limine and Noto Sans Mono must accompany the ISO file (open item for v0.3).
 
 
+## polyval (disk encryption in `tfs-server`)
+
+Version 0.7.3, Apache-2.0 OR MIT (RustCrypto Developers). Published source: https://crates.io/crates/polyval/0.7.3,
+repository https://github.com/RustCrypto/universal-hashes. Upstream commit: `b69f449b165afe7a0dcfe076a2572098f2f0a17f`.
+SHA-256 of the published archive: `f0fa31d631f2b2cb2a544d0aa321ce847a94764d701ca2becc411138b93d49cd`.
+The licenses are in `user/third_party/polyval/LICENSE-MIT` and `LICENSE-APACHE`.
+
+Why vendored: it uses the processor's instructions only together with AVX, which Toren does not give programs (ADR-0060).
+
+### Local patches against upstream 0.7.3
+
+| Files | Local change | Why |
+| --- | --- | --- |
+| `src/backend/intrinsics/x86.rs` | `clmul` asks for `pclmulqdq` without `avx`, and so do the functions that use it | They use no AVX instruction of their own, only its encoding |
+| `src/lib.rs` | Allow `x86_softfloat_sse` for `target_os = "none"` | Registry crates get only a warning for it, and a crate in the tree an error |
+| `Cargo.toml`, `benches/`, `Cargo.toml.orig`, `.cargo_vcs_info.json` (the last three removed) | No benchmark | Not used |
+
 ## acpi (AML interpreter in `acpi-server`)
 
 Version 7.0.0-pre2, MIT OR Apache-2.0 (Isaac Woods and the rust-osdev contributors). Published
