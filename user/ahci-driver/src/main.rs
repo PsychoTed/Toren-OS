@@ -55,6 +55,9 @@ mod target {
     const ABAR_VA: u64 = 0x3200_0000;
     const DMA_VA: u64 = 0x3400_0000;
     const REQUEST_TIMEOUT_NS: u64 = 5_000_000_000;
+    /// A flush waits for all that the disk still has to write, which takes much longer than one
+    /// request on a slow or busy disk (DOS-272). Shorter than what `part-server` waits (20 s).
+    const FLUSH_TIMEOUT_NS: u64 = 15_000_000_000;
     /// How long an interrupt may trail its command's completion. MSI is
     /// posted: the command can show complete before the kernel has taken
     /// its interrupt (DOS-182).
@@ -247,7 +250,13 @@ mod target {
             fence(Ordering::SeqCst);
             self.set(l::P_CI, 1);
 
-            let deadline = now()? + REQUEST_TIMEOUT_NS;
+            let flush = matches!(ata, l::ATA_FLUSH_CACHE | l::ATA_FLUSH_CACHE_EXT);
+            let deadline = now()?
+                + if flush {
+                    FLUSH_TIMEOUT_NS
+                } else {
+                    REQUEST_TIMEOUT_NS
+                };
             let mut interrupted = false;
             while self.reg(l::P_CI) & 1 != 0 {
                 if self.reg(l::P_IS) & l::IS_ERRORS != 0 {
@@ -454,7 +463,7 @@ mod target {
             let ata = if self.id.flush_ext {
                 l::ATA_FLUSH_CACHE_EXT
             } else {
-                0xe7
+                l::ATA_FLUSH_CACHE
             };
             self.command(ata, 0, 0, 0, false)
         }

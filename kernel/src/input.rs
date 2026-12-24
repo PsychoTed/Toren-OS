@@ -83,7 +83,7 @@ struct Inner {
     notify: Option<(TryArc<Notification>, u64)>,
     /// Decoder state: `0xE0` seen; mouse packet so far; buttons down.
     extended: bool,
-    packet: [u8; 3],
+    packet: [u8; 4],
     have: usize,
     buttons: u8,
 }
@@ -95,6 +95,17 @@ pub struct InputQueue {
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+/// The PS/2 mouse sends a fourth byte with the wheel in each packet.
+static PS2_WHEEL: AtomicBool = AtomicBool::new(false);
+
+/// What the PS/2 mouse answered when it was turned on, before its first packet.
+pub fn mouse_has_wheel(wheel: bool) {
+    PS2_WHEEL.store(wheel, Ordering::Relaxed);
+}
+
+pub fn packet_has_wheel() -> bool {
+    PS2_WHEEL.load(Ordering::Relaxed)
+}
 
 impl InputQueue {
     /// A new, empty queue, built in place (4 KiB of events).
@@ -110,7 +121,7 @@ impl InputQueue {
                     lost: 0,
                     notify: None,
                     extended: false,
-                    packet: [0; 3],
+                    packet: [0; 4],
                     have: 0,
                     buttons: 0,
                 }));
@@ -244,8 +255,14 @@ impl InputQueue {
         }
     }
 
-    /// A PS/2 mouse packet byte (3-byte packets: buttons and signs, dx, dy).
+    /// Self-tests: a byte of a PS/2 mouse packet of three: buttons and signs, dx, dy.
+    #[cfg(feature = "selftest")]
     pub fn feed_mouse(&self, byte: u8) {
+        self.feed_packet(byte, false);
+    }
+
+    /// A byte of a PS/2 mouse packet, which has a fourth for the wheel if the mouse has one.
+    fn feed_packet(&self, byte: u8, wheel: bool) {
         let raise = {
             let mut q = self.inner.lock();
             if !q.active {
@@ -260,12 +277,13 @@ impl InputQueue {
             q.have = match k {
                 0 => 1,
                 1 => 2,
+                2 if wheel => 3,
                 _ => 0,
             };
             if q.have != 0 {
                 return;
             }
-            let [b0, bx, by] = q.packet;
+            let [b0, bx, by, bz] = q.packet;
             let now = crate::time::uptime_ms();
             let mut raise = None;
             // Overflowed packets carry no usable movement.
@@ -280,6 +298,11 @@ impl InputQueue {
                     // PS/2 counts up as positive; screens count down.
                     raise = q.push(Event { kind: KIND_MOVE, code: AXIS_Y, value: dy.wrapping_neg(), time_ms: now }).or(raise);
                 }
+            }
+            // PS/2 counts towards the user as positive.
+            if wheel && bz != 0 {
+                let value = i32::from(bz as i8).wrapping_neg();
+                raise = q.push(Event { kind: KIND_MOVE, code: AXIS_WHEEL, value, time_ms: now }).or(raise);
             }
             let changed = (b0 ^ q.buttons) & 0x07;
             for (bit, code) in [(1u8, BUTTON_LEFT), (2, BUTTON_RIGHT), (4, BUTTON_MIDDLE)] {
@@ -300,9 +323,9 @@ impl Inner {
     /// Queue `e` (or count it lost); the notification to raise, if any.
     fn push(&mut self, e: Event) -> Option<(TryArc<Notification>, u64)> {
         if e.kind == KIND_MOVE {
-            // PS/2 reports X and Y separately. Search the trailing pair of
-            // axes, stopping at a key or button to preserve its ordering.
-            for offset in 0..2 {
+            // A mouse reports X, Y and the wheel separately. Search the trailing
+            // three axes, stopping at a key or button to preserve its ordering.
+            for offset in 0..3 {
                 let Some(at) = self.ring.nth_back(offset) else { break };
                 let previous = &mut self.events[at];
                 if previous.kind != KIND_MOVE {
@@ -439,7 +462,7 @@ fn feed_waiting_ps2(q: &InputQueue) {
     for _ in 0..PS2_WAITING {
         match crate::arch::raw_input() {
             Some(crate::arch::RawInput::Key(c)) => q.feed_key(c),
-            Some(crate::arch::RawInput::Mouse(b)) => q.feed_mouse(b),
+            Some(crate::arch::RawInput::Mouse(b)) => q.feed_packet(b, packet_has_wheel()),
             None => break,
         }
     }
@@ -581,7 +604,7 @@ fn next_console_key() -> Option<crate::arch::Key> {
         let owner = crate::display::input_owner();
         match (raw, owner) {
             (RawInput::Key(c), Some(q)) => q.feed_key(c),
-            (RawInput::Mouse(b), Some(q)) => q.feed_mouse(b),
+            (RawInput::Mouse(b), Some(q)) => q.feed_packet(b, packet_has_wheel()),
             (RawInput::Key(c), None) => {
                 let key = crate::arch::decode_key(c);
                 // A PS/2 prefix byte is logged with the code after it.
@@ -654,6 +677,11 @@ pub fn test_input() -> bool {
             q.feed_mouse(b);
         }
         check("release", q.read(&mut out) == 1 && ev(&out, 0) == (KIND_BUTTON, BUTTON_LEFT, 0));
+        // Four bytes: one detent towards the user while moving, then two away from the user.
+        for b in [0x08, 0x01, 0x00, 0x01, 0x08, 0x00, 0x00, 0xFE, 0x08, 0x00, 0x00, 0x00] {
+            q.feed_packet(b, true);
+        }
+        check("wheel", q.read(&mut out) == 2 && ev(&out, 0) == (KIND_MOVE, AXIS_X, 1) && ev(&out, 1) == (KIND_MOVE, AXIS_WHEEL, 1));
         // A burst of diagonal packets occupies one event per axis.
         for _ in 0..8_000 {
             for b in [0x08, 0x01, 0x02] {
