@@ -866,6 +866,8 @@ pub mod testing {
         pub interrupt_at: Option<u64>,
         /// How many were started.
         pub threads: u32,
+        /// No page is left for `map_filled`.
+        pub full: bool,
         /// Another program, and how often this one uses the pipes before it does.
         pub other: Option<(u32, Other)>,
     }
@@ -992,6 +994,9 @@ pub mod testing {
             data: &[u8],
             prot: Protection,
         ) -> Result<(), HostError> {
+            if self.full {
+                return Err(HostError::NoMemory);
+            }
             self.map(addr, data.len() as u64, Protection::ReadWrite)?;
             self.write_memory(addr, data)?;
             self.protect(addr, data.len() as u64, prot)

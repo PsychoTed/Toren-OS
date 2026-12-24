@@ -972,6 +972,7 @@ impl AddressSpace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Kind;
     use crate::host::testing::TestHost;
     use proptest::prelude::*;
 
@@ -1103,8 +1104,88 @@ mod tests {
         assert_eq!(m.accessible(b, 0x4000, true), 0x1000);
     }
 
+    /// A file in which each page begins with its number, and which ends in the middle of a page.
+    fn file(h: &mut TestHost, pages: u64) -> Node {
+        let root = h.tree.root();
+        let node = h.tree.create(root, b"file", Kind::File, 0o644).unwrap();
+        for page in 0..pages {
+            h.tree.write_file(node, page * PAGE, &[page as u8]).unwrap();
+        }
+        node
+    }
+
+    fn whole(node: Node) -> Unloaded {
+        Unloaded {
+            node,
+            offset: 0,
+            zeros_from: None,
+        }
+    }
+
+    #[test]
+    fn only_what_is_touched_is_loaded() {
+        let (mut m, mut h) = space();
+        let node = file(&mut h, 100);
+        let short = m.map_later(&mut h, Place::Any(0), LOAD_AT_ONCE, RW, whole(node));
+        assert_eq!(short, Ok(None));
+        let at = LOW;
+        let mapped = m.map_later(&mut h, Place::Replace(at), 100 * PAGE, RW, whole(node));
+        assert_eq!(mapped, Ok(Some(at)));
+        assert!(h.pages.is_empty());
+
+        // The library reads without loading, and loads for writing.
+        let mut byte = [0];
+        m.read(&mut h, at + 90 * PAGE, &mut byte).unwrap();
+        assert_eq!((byte, h.pages.len()), ([90], 0));
+        m.write(&mut h, at + 20 * PAGE - 1, &[7, 8]).unwrap();
+        assert_eq!(h.pages.len(), 16);
+        m.read(&mut h, at + 20 * PAGE, &mut byte).unwrap();
+        assert_eq!(byte, [8]);
+
+        // The program touches the last page, which the file does not fill.
+        assert_eq!(m.load_part(&mut h, at + 99 * PAGE + 5), Ok(()));
+        assert_eq!(h.pages.len(), 16 + 4);
+        assert!(m.is_loaded(at + 99 * PAGE) && !m.is_loaded(at + 95 * PAGE));
+        assert_eq!(
+            m.load_part(&mut h, at + 99 * PAGE),
+            Err(Missing::Nothing),
+            "loaded twice"
+        );
+        m.unmap(&mut h, at, 100 * PAGE).unwrap();
+        assert!(h.pages.is_empty());
+    }
+
+    #[test]
+    fn a_part_that_cannot_be_loaded_changes_nothing() {
+        let (mut m, mut h) = space();
+        let node = file(&mut h, 100);
+        m.map_later(&mut h, Place::Replace(LOW), 100 * PAGE, RW, whole(node))
+            .unwrap();
+        h.tree.broken = Some(HostError::Io);
+        assert_eq!(m.load_part(&mut h, LOW), Err(Missing::Contents));
+        assert!(m.read(&mut h, LOW, &mut [0]).is_err());
+        assert_eq!(m.write(&mut h, LOW, &[1]), Err(Errno::EFAULT));
+        h.tree.broken = None;
+        h.full = true;
+        assert_eq!(m.load_part(&mut h, LOW), Err(Missing::Memory));
+        assert_eq!(m.write(&mut h, LOW, &[1]), Err(Errno::ENOMEM));
+        assert!(h.pages.is_empty());
+        h.full = false;
+        assert_eq!(m.load_part(&mut h, LOW + 3 * PAGE), Ok(()));
+        assert_eq!(h.pages[&(LOW + 3 * PAGE)].data[0], 3);
+
+        // The file is shorter now.
+        h.tree.set_size(node, 50 * PAGE + 1).unwrap();
+        assert_eq!(m.load_part(&mut h, LOW + 60 * PAGE), Err(Missing::Contents));
+        assert_eq!(m.load_part(&mut h, LOW + 51 * PAGE), Err(Missing::Contents));
+        assert_eq!(m.load_part(&mut h, LOW + 50 * PAGE), Ok(()));
+        assert!(!h.pages.contains_key(&(LOW + 51 * PAGE)));
+    }
+
     #[derive(Clone, Debug)]
     enum Op {
+        MapLater(u64, u64, u64, Protection),
+        Touch(u64),
         Map(Place, u64, Access),
         Unmap(u64, u64),
         Protect(u64, u64, Access),
@@ -1125,7 +1206,12 @@ mod tests {
                 Just(Access::WRITE_AND_EXECUTE),
             ]
         };
+        let long = LOAD_AT_ONCE + 1..LOAD_AT_ONCE * 2;
         prop_oneof![
+            (addr(), long, 0..40u64, prot())
+                .prop_map(|(a, l, p, access)| Op::MapLater(a, l, p, access.now)),
+            addr().prop_map(Op::Touch),
+            addr().prop_map(Op::Touch),
             (addr(), len(), prot()).prop_map(|(a, l, p)| Op::Map(Place::Any(a), l, p)),
             (addr(), len(), prot()).prop_map(|(a, l, p)| Op::Map(Place::Replace(a), l, p)),
             (addr(), len(), prot()).prop_map(|(a, l, p)| Op::Map(Place::Free(a), l, p)),
@@ -1145,8 +1231,25 @@ mod tests {
         fn the_map_always_agrees_with_the_host(ops in proptest::collection::vec(op(), 1..60)) {
             let (mut m, mut h) = space();
             m.set_brk_start(0x3_0000);
+            let node = file(&mut h, 100);
+            let later = |m: &AddressSpace, page: u64| m
+                .touching(&(page..page + 1))
+                .next()
+                .and_then(|(start, area)| Some((area.unloaded?.skip(page - start), area.usage)));
             for op in ops {
                 match op {
+                    Op::MapLater(addr, len, page, prot) => {
+                        let part = Unloaded { offset: page * PAGE, ..whole(node) };
+                        drop(m.map_later(&mut h, Place::Replace(addr), len, prot, part));
+                    }
+                    Op::Touch(addr) => {
+                        let before = later(&m, addr);
+                        if m.load_part(&mut h, addr).is_ok() {
+                            let page = before.unwrap().0.offset / PAGE;
+                            prop_assert_eq!(h.pages[&addr].data[0], page as u8);
+                            prop_assert_eq!(later(&m, addr), None);
+                        }
+                    }
                     Op::Map(place, len, prot) => drop(m.map(&mut h, place, len, prot)),
                     Op::Unmap(addr, len) => drop(m.unmap(&mut h, addr, len)),
                     Op::Protect(addr, len, prot) => drop(m.protect(&mut h, addr, len, prot)),
@@ -1159,7 +1262,7 @@ mod tests {
                         m.switch(&mut h, addr..addr + len, now).unwrap();
                         prop_assert_eq!(&both(&m), &before);
                         let end = align_up(addr + len).unwrap();
-                        for page in before.iter().filter(|page| (addr..end).contains(page)) {
+                        for page in before.iter().filter(|page| (addr..end).contains(page) && later(&m, **page).is_none()) {
                             prop_assert_eq!(h.pages[page].prot, now);
                         }
                     }
@@ -1167,7 +1270,11 @@ mod tests {
                     Op::Brk(addr) => drop(m.set_brk(&mut h, addr)),
                 }
                 for page in (LOW..HIGH).step_by(PAGE as usize) {
-                    let prot = h.pages.get(&page).map(|p| p.prot);
+                    let mut prot = h.pages.get(&page).map(|p| p.prot);
+                    if let Some((_, Use::Program(access))) = later(&m, page) {
+                        prop_assert_eq!(prot, None);
+                        prot = Some(access.now);
+                    }
                     prop_assert_eq!(m.accessible(page, 1, false) == 1, prot.is_some_and(Protection::readable));
                     prop_assert_eq!(m.accessible(page, 1, true) == 1, m.is_both(page) || prot.is_some_and(Protection::writable));
                     prop_assert!(prot.is_none() || !(0x8_0000..0x9_0000).contains(&page));
