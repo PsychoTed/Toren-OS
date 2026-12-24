@@ -750,6 +750,7 @@ impl Tracee {
         let what = format!("program {} in the library", self.member.pid());
         let limit = TimeLimit::new(self.child.id(), what);
         let status = loop {
+            self.shared().looks_for_signals();
             process.look(&mut self);
             self.look(&process);
             match self.advance(&mut process) {
@@ -778,7 +779,7 @@ impl Tracee {
         let waits_for = |key: &u32| process.waits_for(*key).iter().copied();
         let sources = self.threads.keys().flat_map(waits_for);
         let sources = sources.filter(|s| !matches!(s, Source::ConsoleInput | Source::Time(_)));
-        // Something in any case, so that this process is woken also for a signal.
+        // Something in any case, so that this process asks to be woken.
         let sources = sources.chain([Source::Child(toren_linux::Children::Any)]);
         self.member.look(&sources.collect::<Vec<_>>());
     }
