@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `linux [--home] [--listen] <program> [arguments]`: run a program that was made for Linux (ADR-0017), a boot module or,
-//! with a path from `/`, a file.
+//! with a path from `/`, a file. A file in the folder that Linux programs see is started by the runtime
+//! (`linux_image::starter`), so it can be large, a script or a link.
 //!
 //! The process starts from a bundle of `linux-runtime` and the program (`linux-image`), and gets the
 //! same bundle to read as the capability `program`, for the parts that are not code. It also gets a
@@ -29,6 +30,7 @@ use libtoren::{
     rights, window,
 };
 use linux_image::input::{Input, KEYS, Mode, Writer};
+use linux_image::starter::{STARTER, can_start};
 use linux_image::{Bundle, BundleError, PAGE, bundle};
 use toren_gui_proto::windows::{MAX_ENCODED, Request};
 use toren_net::{limit, protocol as np};
@@ -268,6 +270,31 @@ fn read_file(tfs: Handle, path: &str) -> Result<(OwnedHandle, u64), Failed> {
     Ok((object, size))
 }
 
+/// The first program for a file that Linux programs can see: it starts that file. What is not there or is no program is
+/// found here, so that the user hears which it is. Its own function, as [`read_file`].
+#[inline(never)]
+fn starter(tfs: Handle, path: &str) -> Result<(OwnedHandle, u64), Failed> {
+    let mut buf = [0; MAX_MESSAGE];
+    match ask(tfs, &mut buf, protocol::READ, [&[0; 8], path.as_bytes()]) {
+        Ok((reply, _)) => {
+            let (_, head) = reply
+                .split_first_chunk::<8>()
+                .ok_or(Error::InvalidArgument)?;
+            if !can_start(head) {
+                return Err(Failed::Program(BundleError::Invalid));
+            }
+        }
+        // Only Linux programs know where it leads.
+        Err(Failed::File(protocol::ERR_IS_A_LINK)) => {}
+        Err(e) => return Err(e),
+    }
+    let object = mem_create(1)?;
+    let mut map = Mapping::object(object.handle(), PROGRAM_AT, true)?;
+    let room = map.bytes_mut().first_chunk_mut();
+    *room.ok_or(Error::InvalidArgument)? = STARTER;
+    Ok((object, STARTER.len() as u64))
+}
+
 impl Drop for Mapping {
     fn drop(&mut self) {
         // SAFETY: the references to it cannot live longer than `self`.
@@ -502,7 +529,12 @@ impl Shell {
         let console = self.out.console.ok_or(Error::CapDenied)?;
         let (runtime, runtime_len) = launch::image(launcher, RUNTIME)?;
         let tfs = self.tfs.ok_or(Error::CapDenied)?;
-        let (program, len) = if name.starts_with('/') {
+        // The program knows its own file by the path that it can see, if there is one.
+        let inside = name.strip_prefix(FOLDER);
+        let inside = inside.filter(|n| n.starts_with('/'));
+        let (program, len) = if inside.is_some() {
+            starter(tfs, name)?
+        } else if name.starts_with('/') {
             read_file(tfs, name)?
         } else {
             launch::image(launcher, name)?
@@ -513,9 +545,7 @@ impl Shell {
             len: 0,
         };
         let (folder, root) = open_folder(tfs)?;
-        // The program knows its own file by the path that it can see, if there is one.
-        let inside = name.strip_prefix(FOLDER);
-        let name = inside.filter(|n| n.starts_with('/')).unwrap_or(name);
+        let name = inside.unwrap_or(name);
         let (base, at) = (plan.program_base, plan.program_at);
         let desktop = u8::from(self.windows.is_some());
         write!(
