@@ -11,6 +11,7 @@ use crate::process::{Process, SpawnError};
 use crate::programs::session_worker::Worker;
 use crate::programs::spawn::ChildRecordRef;
 use crate::programs::{log_worker, theme_import};
+use crate::mm::tryarc::TryArc;
 use crate::sysinfo::SystemInfoCap;
 use crate::{arch, display, sched, syscall};
 use alloc::sync::{Arc, Weak};
@@ -240,12 +241,14 @@ fn launch_compositor(
     // and `settings-desktop`, the only way to write the desktop layout. The
     // managed compositor alone gets the latter, again at every restart.
     let mut grants = alloc::vec::Vec::new();
-    if grants.try_reserve_exact(6).is_err() {
+    if grants.try_reserve_exact(7).is_err() {
         display::abandon();
         return Err(StartError::NoMemory);
     }
     grants.push(launcher_grant(object));
     grants.push(power);
+    // The two numbers in its bar, and no more than them: the process list is the Performance app's.
+    grants.extend(totals_grant());
     grants.extend(windows.map(Windows::compositor_grant));
     grants.extend(crate::settings::client_grant());
     grants.extend(crate::settings::client_grant().and(crate::settings::desktop_grant()));
@@ -468,8 +471,16 @@ pub(super) fn start_app(
 
 /// A `system-info` that answers only what [`SystemInfoCap::usage`] allows. The app cannot pass it on.
 fn usage_grant() -> Option<Grant<'static>> {
-    let object = Object::SystemInfo(SystemInfoCap::usage()?);
-    Some(Grant { name: crate::sysinfo::CAP, object, rights: rights::READ, under: None, flags: 0 })
+    SystemInfoCap::usage().map(info_grant)
+}
+
+/// The same for what the desktop's bar shows ([`SystemInfoCap::totals`]).
+fn totals_grant() -> Option<Grant<'static>> {
+    SystemInfoCap::totals().map(info_grant)
+}
+
+fn info_grant(info: TryArc<SystemInfoCap>) -> Grant<'static> {
+    Grant { name: crate::sysinfo::CAP, object: Object::SystemInfo(info), rights: rights::READ, under: None, flags: 0 }
 }
 
 pub(crate) fn start_status(error: StartError) -> u64 {
@@ -673,14 +684,21 @@ pub(crate) fn test() -> bool {
             ]
             .iter()
             .all(|data| parse(data) == Err(syscall::INVALID_ARGUMENT));
-        // What the programs use, and nothing more: read only, not to be passed on.
-        let usage = usage_grant()?;
-        let holder = Table::with_owner(0).ok()?;
-        let held = holder.insert_root(usage.object.clone(), usage.rights, usage.flags).ok()?;
-        let usage_limited = usage.rights == rights::READ
-            && usage.flags == 0
-            && crate::sysinfo::authorized(&holder, held).is_err()
-            && holder.detach(&[held]).is_err();
+        // What the programs use, and the totals of the desktop's bar, and nothing more: read only, not to be passed on.
+        let limited = |grant: Grant<'_>| {
+            let holder = Table::with_owner(0).ok()?;
+            let held = holder.insert_root(grant.object.clone(), grant.rights, grant.flags).ok()?;
+            Some(
+                grant.rights == rights::READ
+                    && grant.flags == 0
+                    && crate::sysinfo::authorized(&holder, held).is_err()
+                    && holder.detach(&[held]).is_err(),
+            )
+        };
+        let (usage, totals) = (limited(usage_grant()?)?, limited(totals_grant()?)?);
+        if !(usage && totals) {
+            crate::test::line(format_args!("session_launcher system info usage={usage} totals={totals}"));
+        }
         // The window's shell gets the file service, as the screen's does.
         crate::fs::start().ok()?;
         let table = Table::with_owner(0).ok()?;
@@ -844,7 +862,7 @@ pub(crate) fn test() -> bool {
             crate::test::line(format_args!("session_launcher process handle watch={watch} ended={ended}"));
         }
         let crashes = test_crash_reports();
-        Some(rate_limit && parsed && restricted && dead && isolated && reaped && watch && ended && crashes)
+        Some(rate_limit && parsed && usage && totals && restricted && dead && isolated && reaped && watch && ended && crashes)
     };
     let errors = start_status(StartError::NoMemory) == syscall::NO_MEMORY
         && start_status(StartError::Elf(crate::elf::ElfError::BadMagic))

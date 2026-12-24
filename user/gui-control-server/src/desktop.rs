@@ -47,10 +47,10 @@ const GAP: u32 = 8;
 /// "hh:mm:ss RTC" in the 7-pixel monospace raster, plus 6 px on each side.
 #[cfg(target_os = "none")]
 const CLOCK_WIDTH: u32 = 6 + 12 * 7 + 6;
-/// Usage has no data source yet (the compositor holds no system-statistics
-/// capability), so it shows placeholders.
+/// Each half has room for "CPU 100%": eight glyphs, at most 7.5 logical pixels
+/// wide (15 pixels at 200% scale).
 #[cfg(target_os = "none")]
-const USAGE_WIDTH: u32 = 8 + 14 * 7 + 8;
+const USAGE_WIDTH: u32 = 2 * (8 + 8 * 8 + 2);
 
 #[cfg(target_os = "none")]
 mod native {
@@ -65,6 +65,7 @@ mod native {
     use crate::placement::{Placement as Windows, Point};
     use crate::rect::Rect;
     use crate::tray;
+    use crate::usage::Usage;
     use libtoren::Error;
     use toren_settings::{AutoHide as Mode, Component as Id, Look};
 
@@ -74,6 +75,14 @@ mod native {
     /// Draw order, bottom to top; a press goes to the topmost.
     const ORDER: [Id; 5] = [Id::Tray, Id::Usage, Id::Clock, Id::Dock, Id::AppsButton];
 
+    /// What a click on a component asks for.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Click {
+        Dock(Entry),
+        /// The processor and memory numbers.
+        Usage,
+    }
+
     pub struct Desktop {
         height: u32,
         width: u32,
@@ -82,6 +91,7 @@ mod native {
         clock_second: Option<u64>,
         retrying_clock: bool,
         label: [u8; 12],
+        usage: Usage,
         /// Indexed by `Id as usize`.
         components: [Component; 5],
         clock_look: Look,
@@ -94,6 +104,7 @@ mod native {
         dock_state: (Option<usize>, u8, u8),
         dock_drawn: Rect,
         dock_press: Option<Option<Entry>>,
+        usage_press: bool,
         autohide: AutoHide,
         /// Edges whose components are hidden now (issue #491), a bit per
         /// [`Edge`].
@@ -125,11 +136,12 @@ mod native {
                 clock_second: None,
                 retrying_clock: false,
                 label: clock_label(None, false),
+                usage: Usage::new(),
                 components: [
                     Component::new(Point(CLOCK_WIDTH, ROW), false),
                     Component::new(Point(Menu::BUTTON.2, ROW), true),
                     Component::new(Point(tray::width(), ROW), false),
-                    Component::new(Point(USAGE_WIDTH, ROW), false),
+                    Component::new(Point(USAGE_WIDTH, ROW), true),
                     Component::new(Point(entries.width(), dock::HEIGHT), true),
                 ],
                 clock_look: Look::Panel,
@@ -140,6 +152,7 @@ mod native {
                 dock_state: (None, 0, 0),
                 dock_drawn: Rect(0, 0, 0, 0),
                 dock_press: None,
+                usage_press: false,
                 autohide: AutoHide::new(Mode::Off),
                 hidden: 0,
             };
@@ -479,9 +492,10 @@ mod native {
             if id == Id::Dock {
                 self.dock_press = Some(self.entries.hit(self.rect(Id::Dock), cursor.0));
             }
+            self.usage_press = id == Id::Usage;
             if self.writer.is_none() {
-                // A locked layout still takes dock clicks.
-                return id == Id::Dock;
+                // A locked layout still takes clicks, but nothing moves.
+                return matches!(id, Id::Dock | Id::Usage);
             }
             let rect = self.rect(id);
             self.components[id as usize].press(cursor, rect);
@@ -499,11 +513,13 @@ mod native {
         }
 
         /// End a move. Returns whether the release ended a move (it must
-        /// not reach the menu or the windows) and the dock entry it clicked.
-        pub fn release(&mut self, cursor: Point) -> (bool, Option<Entry>) {
+        /// not reach the menu or the windows) and what it clicked.
+        pub fn release(&mut self, cursor: Point) -> (bool, Option<Click>) {
             let mut consumed = false;
             let mut dock_click = false;
             let press = self.dock_press.take();
+            // A locked layout never grabs a component: every press is a click.
+            let mut usage_click = core::mem::take(&mut self.usage_press) && self.writer.is_none();
             let dock_rect = self.rect(Id::Dock);
             for id in ORDER {
                 match self.components[id as usize].release() {
@@ -515,20 +531,23 @@ mod native {
                     }
                     Release::Unchanged => consumed = true,
                     Release::Click if id == Id::Dock => dock_click = true,
+                    Release::Click if id == Id::Usage => usage_click = true,
                     Release::Click | Release::Ignored => {}
                 }
             }
             // A locked layout never grabs the dock, so every press is a click.
             let dock_click = dock_click || (self.writer.is_none() && press.is_some());
+            let inside = |rect: Rect| rect.intersect(Rect(cursor.0, cursor.1, 1, 1)).is_some();
             let mut clicked = None;
+            if usage_click {
+                consumed = true;
+                clicked = inside(self.rect(Id::Usage)).then_some(Click::Usage);
+            }
             if let Some(at_press) = press.filter(|_| dock_click) {
                 consumed = true;
                 // A click is a press and a release on the same entry.
-                let inside = dock_rect
-                    .intersect(Rect(cursor.0, cursor.1, 1, 1))
-                    .is_some();
-                if inside && at_press == self.entries.hit(dock_rect, cursor.0) {
-                    clicked = at_press;
+                if inside(dock_rect) && at_press == self.entries.hit(dock_rect, cursor.0) {
+                    clicked = at_press.map(Click::Dock);
                 }
             }
             (consumed, clicked)
@@ -589,10 +608,10 @@ mod native {
             if self.shown(Id::Usage) {
                 let Rect(x, y, w, h) = self.rect(Id::Usage);
                 self.status_panel(display, Rect(x, y, w, h))?;
-                // Each half has room for six 11px glyphs at 150% scale.
                 let half = w / 2;
-                display.desktop_text(x + 8, y + 4, half - 8, "CPU --")?;
-                display.desktop_text(x + half + 7, y + 4, half - 7, "RAM --")?;
+                for (left, label) in [x, x + half].into_iter().zip(self.usage.labels()) {
+                    display.desktop_text(left + 8, y + 4, half - 8, label)?;
+                }
                 display.fill_rect(x + w / 2, y + 7, 1, 10, palette().text_dim)?;
             }
             if self.clock_look == Look::Panel && self.shown(Id::Clock) {
@@ -733,6 +752,31 @@ mod native {
             display.desktop_text(x + 6, y + 4, width - 6, text)
         }
 
+        /// Where the numbers come from; without it they stay placeholders.
+        pub fn load_usage(&mut self, source: Option<libtoren::Handle>) {
+            self.usage.read_from(source);
+        }
+
+        /// Read the numbers once a second, on the clock's wake. Returns the
+        /// rows to repaint when one that can be seen changed.
+        pub fn refresh_usage(&mut self, now: u64) -> Option<Rect> {
+            let changed = self.usage.refresh(now / SECOND);
+            let Rect(x, y, width, _) = self.rect(Id::Usage);
+            (changed && self.shown(Id::Usage)).then_some(Rect(x, y + 4, width, 16))
+        }
+
+        /// `gui-usage: <x> <y> CPU  12% RAM  34%`: what was drawn, and where to
+        /// click it (`apps/check-usage.py`).
+        #[cfg(feature = "test-menu-trace")]
+        pub fn trace_usage(&self, Rect(x, y, width, height): Rect) {
+            let [processor, memory] = self.usage.labels();
+            crate::input::trace_line(format_args!(
+                "gui-usage: {} {} {processor} {memory}",
+                x + width / 4,
+                y + height / 2
+            ));
+        }
+
         pub fn refresh_clock(&mut self, now: u64) -> (u64, bool) {
             let second = now / SECOND;
             if self.clock_second != Some(second) {
@@ -755,7 +799,7 @@ mod native {
 }
 
 #[cfg(target_os = "none")]
-pub use native::Desktop;
+pub use native::{Click, Desktop};
 
 /// Seconds since midnight to show. Without a zone it is what the computer's own clock shows.
 #[cfg(target_os = "none")]

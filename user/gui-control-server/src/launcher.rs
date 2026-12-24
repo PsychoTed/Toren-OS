@@ -36,6 +36,12 @@ fn installed(app: &str) -> bool {
     APPS.iter().any(|a| a.id == app)
 }
 
+/// The app that a click on the bar's processor and memory numbers opens,
+/// by launch index.
+pub fn performance() -> Option<usize> {
+    APPS.iter().position(|a| a.id == "usage")
+}
+
 /// The window slot for a new app (several run at once, ADR-0033 section
 /// 8): the terminal pinned in the dock takes slot 0 while it is free;
 /// every other launch takes the first free slot after it.
@@ -1237,6 +1243,15 @@ mod tests {
             rows: g.rows,
         }));
         Box::leak(groups.into_boxed_slice())
+    }
+
+    #[test]
+    fn the_numbers_in_the_bar_open_the_app_that_may_see_the_programs() {
+        const GRANT_USAGE: u32 = 1 << 7;
+        let index = performance().unwrap();
+        assert_ne!(APPS[index].grants & GRANT_USAGE, 0);
+        let others = APPS.iter().filter(|app| app.grants & GRANT_USAGE != 0);
+        assert_eq!(others.count(), 1);
     }
 
     #[test]

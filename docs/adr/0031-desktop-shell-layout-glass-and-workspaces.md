@@ -40,7 +40,7 @@ Fixed constraints from earlier decisions:
 
 ```text
 +--------------------------------------------------------------------+
-| [logo]                    [CPU -- RAM --] [shield wifi vol bat] [21:37] |
+| [logo]                    [CPU 4%|RAM 9%] [shield wifi vol bat] [21:37] |
 |                                                                    |
 |                         windows                                    |
 |                                                                    |
@@ -232,8 +232,9 @@ and the `gui-control-server` binary size.
    are separate components (`desktop.rs`, `dock.rs`, `tray.rs`), each saved with its own key and
    snapped home when dragged over its default spot. Windows stay between 40 px rows at the top and
    bottom (`placement::TOP_ROW`, `BOTTOM_ROW`). Until step 4 the four tray icons are drawn in a dim
-   "no status" colour, which is the true state (no status services yet). The usage widget shows
-   `CPU --  RAM --` until the compositor can read system statistics. The existing QEMU pixel cases were
+   "no status" colour, which is the true state (no status services yet). The usage widget showed
+   `CPU --  RAM --` until ABI 0.76; now it has the totals of `sys_info` kind 16 every second, and a click on it
+   opens Performance or brings its window to the front. The existing QEMU pixel cases were
    moved to the new layout instead of a separate golden image; `layout-clamped` also restores a moved
    dock. The basic dock of step 3 (pinned terminal, running windows, click to launch, focus or
    minimize) came with this step; pins from `desktop.conf` are still open.
