@@ -169,7 +169,7 @@ mod spec;
 mod window;
 
 #[cfg(target_os = "none")]
-pub use settings::language;
+pub use settings::{keyboard, language};
 #[cfg(target_os = "none")]
 pub use window::{Host, run, serve};
 

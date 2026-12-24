@@ -10,7 +10,7 @@ Cargo would turn its `app` feature on for every program that uses
 | `toren-app` | The Toren backend (ADR-0033 step 5): `toren_app::run(start, name, app, translations)` runs one `App` in one compositor window. It owns the heap (16 MiB, growing on demand; window frames are painted straight into the shared buffer, not on the heap), a UI thread with a 1 MiB stack, the window protocol (configure, shared pixel buffers, frame credit, close, reconnect after a compositor restart), keys, pointer buttons and app timers, and follows the user's theme and language from the settings service live. |
 | `calculator` | The first app (step 6): exact decimal arithmetic (16 significant digits, no binary floating point), keyboard and keypad, Fluent texts in `i18n/` (en and sv by hand, de and fr machine-translated). |
 | `files` | The file manager (ADR-0045): the home folder with its places beside it, columns to sort by, new folder, rename, cut, copy, paste, delete and a trash can. The only app with the grant `home`. A double click opens folders; files and programs wait for GUI-172 and GUI-173. |
-| `weather` | The weather in a town that the user chooses from a list, now and for seven days. The first app with the grant `network`. `user/toren-weather` does the asking ([docs/NETWORK.md](../docs/NETWORK.md)). |
+| `weather` | The weather in a town, now and for seven days. The user finds the town by country and search, and chooses among the weather services that cover it. The first app with the grant `network`. `user/toren-weather` does the asking ([docs/NETWORK.md](../docs/NETWORK.md)). |
 
 Every visible text goes through Fluent (CONTRIBUTING rule 6): `i18n/en.ftl`
 is the source, the build script turns its IDs into Rust constants and

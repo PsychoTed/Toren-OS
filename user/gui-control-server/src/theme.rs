@@ -267,8 +267,8 @@ fn load(client: Client) -> Option<u64> {
         LOCAL_RTC.store(clock == HardwareClock::Local, Ordering::Relaxed);
     }
     let language = match snapshot.language() {
-        Language::English => i18n::Language::English,
         Language::Swedish => i18n::Language::Swedish,
+        Language::English | Language::Auto => i18n::Language::English,
     };
     if i18n::select(language) {
         LANGUAGE_CHANGED.store(true, Ordering::Release);

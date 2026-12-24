@@ -1455,6 +1455,7 @@ sys.exit(0 if ok else 1)
         elif ! python3 -I tests/gpt_disk.py extract "$OUT/$name-logs.raw" 2 "$logs" ||
             ! fsck.fat -n "$logs" > "$OUT/$name-fsck.log" 2>&1 ||
             [ "$(mdir -b -i "$logs" :: | wc -l)" != 1 ] ||
+            ! mdir -i "$logs" :: | grep -qE " $(date -u +%Y)-[0-9]{2}-[0-9]{2} " ||
             ! mcopy -n -i "$logs" '::/*.txt' "$saved" ||
             ! grep -aqF '== log ==' "$saved" ||
             ! grep -aqE '^\[ *[0-9]+\.[0-9]{3}\] xhci-driver\[[0-9]+\] ' "$saved" ||

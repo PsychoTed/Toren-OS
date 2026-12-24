@@ -64,6 +64,7 @@ pub enum Key {
     HardwareLog = 31,
     TimeZone = 32,
     HardwareClock = 33,
+    Keymap = 34,
 }
 
 /// A movable desktop component (ADR-0028 section 6).
@@ -187,6 +188,31 @@ pub enum Scope {
 pub enum Language {
     English,
     Swedish,
+    /// Not chosen: the one from the boot menu or the installation, and English on the desktop.
+    Auto,
+}
+
+/// `input.keymap`: the keyboard layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keymap {
+    /// Not chosen: the one from the boot menu or the installation.
+    Auto,
+    Us,
+    Swedish,
+}
+
+impl Keymap {
+    /// The kernel's and `toren-keymap`'s name for the layout; `None` when the user has not
+    /// chosen one.
+    pub const fn code(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::Us => Some("us"),
+            Self::Swedish => Some("se"),
+        }
+    }
+
+    const ALL: [Self; 3] = [Self::Auto, Self::Us, Self::Swedish];
 }
 
 /// What the computer's own clock (the RTC) shows (ADR-0057). Toren never sets it.
@@ -287,6 +313,7 @@ pub enum Value {
     /// `locale.timezone`: the zone whose time is shown.
     TimeZone(Zone),
     HardwareClock(HardwareClock),
+    Keymap(Keymap),
     RepeatDelay(u16),
     MenuHoverDelay(u16),
     DockPins(Pins),
@@ -369,7 +396,7 @@ pub fn auto_scale(width: u32, height: u32, (width_cm, height_cm): (u8, u8)) -> u
 }
 
 impl Key {
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 35] = [
         Self::Language,
         Self::Theme,
         Self::LayoutLocked,
@@ -404,6 +431,7 @@ impl Key {
         Self::HardwareLog,
         Self::TimeZone,
         Self::HardwareClock,
+        Self::Keymap,
     ];
 
     /// The component whose placement this key stores.
@@ -426,6 +454,7 @@ impl Key {
             Self::HardwareLog => "system.hardware_log",
             Self::TimeZone => "locale.timezone",
             Self::HardwareClock => "system.hardware_clock",
+            Self::Keymap => "input.keymap",
             Self::DockPins => "desktop.dock.pins",
             Self::MenuHoverDelay => "menu.hover_delay_ms",
             Self::RepeatDelay => "input.repeat_delay_ms",
@@ -480,9 +509,11 @@ impl Key {
 
     pub fn scope(self) -> Scope {
         match self {
-            Self::Language | Self::HardwareLog | Self::TimeZone | Self::HardwareClock => {
-                Scope::System
-            }
+            Self::Language
+            | Self::HardwareLog
+            | Self::TimeZone
+            | Self::HardwareClock
+            | Self::Keymap => Scope::System,
             Self::LayoutLocked
             | Self::ClockPosition
             | Self::AppsButtonPosition
@@ -497,7 +528,8 @@ impl Key {
 
     pub const fn default_value(self) -> Value {
         match self {
-            Self::Language => Value::Language(Language::English),
+            Self::Language => Value::Language(Language::Auto),
+            Self::Keymap => Value::Keymap(Keymap::Auto),
             Self::Theme => Value::Theme(Theme::Night),
             Self::LayoutLocked => Value::LayoutLocked(false),
             // While Toren is in development (ADR-0046).
@@ -527,6 +559,8 @@ impl Key {
         Some(match (self, raw) {
             (Self::Language, 0) => Value::Language(Language::English),
             (Self::Language, 1) => Value::Language(Language::Swedish),
+            (Self::Language, 2) => Value::Language(Language::Auto),
+            (Self::Keymap, raw) => Value::Keymap(*Keymap::ALL.get(raw as usize)?),
             (Self::Theme, 0) => Value::Theme(Theme::Night),
             (Self::Theme, 1) => Value::Theme(Theme::Day),
             (Self::Theme, 2) => Value::Theme(Theme::HighContrast),
@@ -560,7 +594,11 @@ impl Key {
             (Self::Language, "sv") | (Self::Theme, "day") => 1,
             (Self::LayoutLocked | Self::HardwareLog, "false") => 0,
             (Self::LayoutLocked | Self::HardwareLog, "true") => 1,
-            (Self::Theme, "high-contrast") => 2,
+            (Self::Theme, "high-contrast") | (Self::Language, "auto") => 2,
+            (Self::Keymap, name) => Keymap::ALL
+                .iter()
+                .position(|map| map.code().unwrap_or("auto") == name)?
+                as u32,
             (Self::TimeZone, name) => Zone::from_name(name)?.raw().into(),
             (Self::HardwareClock, "utc") => 0,
             (Self::HardwareClock, "local") => 1,
@@ -590,6 +628,7 @@ impl Value {
             Self::HardwareLog(_) => Key::HardwareLog,
             Self::TimeZone(_) => Key::TimeZone,
             Self::HardwareClock(_) => Key::HardwareClock,
+            Self::Keymap(_) => Key::Keymap,
             Self::DockPins(_) => Key::DockPins,
             Self::MenuHoverDelay(_) => Key::MenuHoverDelay,
             Self::RepeatDelay(_) => Key::RepeatDelay,
@@ -608,6 +647,7 @@ impl Value {
             Self::LayoutLocked(on) | Self::HardwareLog(on) => u32::from(on),
             Self::TimeZone(zone) => zone.raw().into(),
             Self::HardwareClock(clock) => clock as u32,
+            Self::Keymap(map) => map as u32,
             Self::DockPins(_) => unreachable!("text setting"),
             Self::RepeatDelay(ms) | Self::MenuHoverDelay(ms) => u32::from(ms),
             Self::Position(_, placement) => placement.raw(),
@@ -624,6 +664,8 @@ impl fmt::Display for Value {
         match self {
             Self::Language(Language::English) => text.write_str("en"),
             Self::Language(Language::Swedish) => text.write_str("sv"),
+            Self::Language(Language::Auto) => text.write_str("auto"),
+            Self::Keymap(map) => text.write_str(map.code().unwrap_or("auto")),
             Self::Appearance(v) => v.fmt(text),
             Self::Theme(Theme::Night) => text.write_str("night"),
             Self::Theme(Theme::Day) => text.write_str("day"),

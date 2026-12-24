@@ -142,6 +142,30 @@ pub enum MapObjectError {
 /// for longer than a step takes.
 const STEP: u64 = 4096;
 
+/// Why `AddressSpace::protect` changed nothing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProtectError {
+    /// Some page is not there, or its access cannot be changed.
+    NotChangeable,
+    NoMemory,
+}
+
+/// How many pages have to be promised before the program with the tables `t` may write to `pages` pages from `virt`.
+fn copies_missing(t: &UserTables, virt: u64, pages: u64) -> u64 {
+    (0..pages).filter_map(|i| t.asks_to_write(virt + i * PAGE_SIZE)).map(frame::copies_missing).sum()
+}
+
+/// Before the program with the tables `t` gets the right to write to `pages` pages from `virt`: each copy that a write
+/// may need is promised, with `promise` first.
+///
+/// The number of owners may have grown since `promise` was made, if one of the others was copied. So this can fail in
+/// the middle. The pages before that have their promises then, which they do not need yet: they come back when
+/// the owners let go of the pages.
+fn let_write(t: &UserTables, virt: u64, pages: u64, promise: &mut Promise) -> Result<(), ProtectError> {
+    let all = (0..pages).filter_map(|i| t.asks_to_write(virt + i * PAGE_SIZE)).all(|phys| frame::let_write(phys, promise));
+    all.then_some(()).ok_or(ProtectError::NoMemory)
+}
+
 /// `pages` pages from `virt` in steps: the start and the number of pages of each.
 fn steps(virt: u64, pages: u64) -> impl Iterator<Item = (u64, u64)> {
     (0..pages).step_by(STEP as usize).map(move |done| (virt + done * PAGE_SIZE, (pages - done).min(STEP)))
@@ -594,14 +618,17 @@ impl AddressSpace {
 
     /// `change` for each step of `pages` pages from `virt`, if `may` says yes for every page. `change` asks again.
     fn in_steps(&self, virt: u64, pages: u64, may: impl Fn(&UserTables, u64) -> bool, change: impl Fn(u64, u64) -> bool) -> bool {
-        if user_range_end(virt, pages.saturating_mul(PAGE_SIZE)).is_none() {
-            return false;
-        }
+        self.may_step(virt, pages, may) && steps(virt, pages).all(|(start, n)| change(start, n))
+    }
+
+    /// Whether `pages` pages from `virt` are a range of the program's half and, if they take several steps, `may` says
+    /// yes for every page. The only step of a shorter range asks itself.
+    fn may_step(&self, virt: u64, pages: u64, may: impl Fn(&UserTables, u64) -> bool) -> bool {
         let all_may = || steps(virt, pages).all(|(start, n)| {
             let t = self.tables.lock();
             (0..n).all(|i| may(&t, start + i * PAGE_SIZE))
         });
-        (pages <= STEP || all_may()) && steps(virt, pages).all(|(start, n)| change(start, n))
+        user_range_end(virt, pages.saturating_mul(PAGE_SIZE)).is_some() && (pages <= STEP || all_may())
     }
 
     fn make_read_only_step(&self, virt: u64, pages: u64) -> bool {
@@ -619,25 +646,57 @@ impl AddressSpace {
     }
 
     /// Change the access to `pages` pages from `virt` (page-aligned). All or
-    /// nothing: `false`, and nothing changed, unless every page came from
+    /// nothing: `NotChangeable`, and nothing changed, unless every page came from
     /// `map_new` and is not locked by `make_read_only`. The contents and the
     /// space's page count stay, also without access. On return every core
     /// uses the new access.
     ///
+    /// `NoMemory`, and nothing changed, if the program is to write to pages that it shares with a copy of
+    /// itself, nobody could write to them until now, and there is no memory for the copies that are
+    /// needed when somebody does (ADR-0050). A write never fails.
+    ///
     /// The caller checks that the process may have new code before it asks
     /// for `ReadExecute` (ADR-0047). For more than `STEP` pages, see
     /// `make_read_only`.
-    pub fn protect(&self, virt: u64, pages: u64, access: Access) -> bool {
-        self.in_steps(virt, pages, |t, v| t.changeable(v), |virt, pages| self.protect_step(virt, pages, access))
+    pub fn protect(&self, virt: u64, pages: u64, access: Access) -> Result<(), ProtectError> {
+        if !self.may_step(virt, pages, |t, v| t.changeable(v)) {
+            return Err(ProtectError::NotChangeable);
+        }
+        if pages > STEP && access == Access::ReadWrite {
+            // For all of them before the first step changes anything.
+            let mut missing = 0;
+            for (start, n) in steps(virt, pages) {
+                missing += copies_missing(&self.tables.lock(), start, n);
+            }
+            let mut promise = Promise::new(Account::Apps);
+            if !promise.add(missing) {
+                return Err(ProtectError::NoMemory);
+            }
+            for (start, n) in steps(virt, pages) {
+                let_write(&self.tables.lock(), start, n, &mut promise)?;
+            }
+        }
+        steps(virt, pages).try_for_each(|(start, n)| self.protect_step(start, n, access))
     }
 
-    fn protect_step(&self, virt: u64, pages: u64, access: Access) -> bool {
+    fn protect_step(&self, virt: u64, pages: u64, access: Access) -> Result<(), ProtectError> {
         let end = virt + pages * PAGE_SIZE;
         let range = || (virt..end).step_by(PAGE_SIZE as usize);
         {
             let mut t = self.tables.lock();
             if !range().all(|v| t.changeable(v)) {
-                return false;
+                return Err(ProtectError::NotChangeable);
+            }
+            if access == Access::ReadWrite {
+                // Mostly 0. Then nobody can share more of these pages either while the lock is held.
+                let missing = copies_missing(&t, virt, pages);
+                if missing > 0 {
+                    let mut promise = Promise::new(Account::Apps);
+                    if !promise.add(missing) {
+                        return Err(ProtectError::NoMemory);
+                    }
+                    let_write(&t, virt, pages, &mut promise)?;
+                }
             }
             if access == Access::ReadExecute || range().any(|v| t.executable(v)) {
                 drop(t);
@@ -650,7 +709,7 @@ impl AddressSpace {
             }
             if !touched {
                 // No TLB has any of them, and none ever had.
-                return true;
+                return Ok(());
             }
         }
         // No page is freed, so this can come after the lock. Also when access
@@ -658,7 +717,7 @@ impl AddressSpace {
         // fault), and when the entry was as wanted or not present: another
         // thread may have changed it just now, and not come to this line yet.
         shootdown_in_batches(virt, pages);
-        true
+        Ok(())
     }
 
     /// `protect` for pages that become code, or are code now. No core may
@@ -669,21 +728,25 @@ impl AddressSpace {
     /// faults, waits for the lock in `touch`, and goes on.
     ///
     /// The lock is given back after each batch. If another thread takes the
-    /// pages away in between, the answer is `false` with some of them changed.
-    fn protect_code(&self, virt: u64, pages: u64, access: Access) -> bool {
-        (0..pages).step_by(SHOOTDOWN_BATCH as usize).all(|done| {
+    /// pages away in between, the answer is an error with some of them changed.
+    fn protect_code(&self, virt: u64, pages: u64, access: Access) -> Result<(), ProtectError> {
+        (0..pages).step_by(SHOOTDOWN_BATCH as usize).try_for_each(|done| {
             let (start, n) = (virt + done * PAGE_SIZE, (pages - done).min(SHOOTDOWN_BATCH));
             let batch = || (0..n).map(|i| start + i * PAGE_SIZE);
             let mut t = self.tables.lock();
             if !batch().all(|v| t.changeable(v)) {
-                return false;
+                return Err(ProtectError::NotChangeable);
+            }
+            if access == Access::ReadWrite {
+                // `protect_step` did it already, unless another thread put other pages here since.
+                let_write(&t, start, n, &mut Promise::new(Account::Apps))?;
             }
             if !batch().all(|v| t.untouched(v)) {
                 batch().for_each(|v| t.protect(v, Access::None));
                 crate::arch::smp::tlb_shootdown(start, n);
             }
             batch().for_each(|v| t.protect(v, access));
-            true
+            Ok(())
         })
     }
 

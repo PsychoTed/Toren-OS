@@ -63,20 +63,20 @@ pub fn test_on_demand() -> bool {
     c.that("zeroed, for the program, not executable", zeroed);
 
     // The access that the program asked for, before and after the touch.
-    c.that("closed", space.protect(at(10), 2, Access::None));
+    c.that("closed", space.protect(at(10), 2, Access::None).is_ok());
     c.that("no touch", !space.touch(at(10), false, false) && !space.touch(at(10), true, false));
     c.that("no copy", space.copy_from_user(at(11), &mut buf).is_err() && space.copy_to_user(at(9) + 4095, b"ab").is_err());
     // Refused as a whole: page 9 did not get a page either.
     c.that("nothing touched", free() == before - 3);
     c.that("not mapped over", matches!(space.map_new(at(10), 1, MapFlags { user: true, ..MapFlags::RW }, LIMIT), Err(MapNewError::Map(MapError::AlreadyMapped))));
     c.that("cannot be locked", !space.make_read_only(at(10), 1));
-    c.that("read only", space.protect(at(10), 2, Access::Read) && !space.touch(at(10), true, false) && space.touch(at(10), false, false));
+    c.that("read only", space.protect(at(10), 2, Access::Read).is_ok() && !space.touch(at(10), true, false) && space.touch(at(10), false, false));
     c.that("no write there", space.copy_to_user(at(10), b"a").is_err() && space.copy_to_user(at(11), b"a").is_err());
-    c.that("open again", space.protect(at(10), 2, Access::ReadWrite) && space.touch(at(11), true, false) && space.copy_to_user(at(10), b"a").is_ok());
-    c.that("closed when touched", space.protect(at(10), 2, Access::None) && !space.touch(at(10), false, false) && !space.touch(at(11), false, false));
+    c.that("open again", space.protect(at(10), 2, Access::ReadWrite).is_ok() && space.touch(at(11), true, false) && space.copy_to_user(at(10), b"a").is_ok());
+    c.that("closed when touched", space.protect(at(10), 2, Access::None).is_ok() && !space.touch(at(10), false, false) && !space.touch(at(11), false, false));
     // `mem_read_only`: for good, also what was never touched.
     c.that("locked", space.make_read_only(at(20), 3));
-    c.that("never writable again", !space.protect(at(21), 1, Access::ReadWrite) && !space.touch(at(21), true, false) && space.copy_to_user(at(21), b"a").is_err());
+    c.that("never writable again", space.protect(at(21), 1, Access::ReadWrite).is_err() && !space.touch(at(21), true, false) && space.copy_to_user(at(21), b"a").is_err());
     c.that("readable", space.copy_from_user(at(21), &mut buf).is_ok() && space.touch(at(21), false, false) && !space.touch(at(21), true, false));
     c.that("in use", matches!(space.map_on_demand(at(22), 1, true, LIMIT), Err(MapNewError::Map(MapError::AlreadyMapped))));
 
@@ -85,7 +85,7 @@ pub fn test_on_demand() -> bool {
     c.that("alone", space.touch(at(100), true, false) && free() == now - 1);
     c.that("ahead", space.touch(at(101), true, false) && free() == now - 1 - TOUCH_AHEAD);
     c.that("only so far", space.translate(at(100 + TOUCH_AHEAD)).is_some() && space.translate(at(101 + TOUCH_AHEAD)).is_none());
-    c.that("closed ahead", space.protect(at(103 + TOUCH_AHEAD), 1, Access::None) && space.touch(at(101 + TOUCH_AHEAD), false, false));
+    c.that("closed ahead", space.protect(at(103 + TOUCH_AHEAD), 1, Access::None).is_ok() && space.touch(at(101 + TOUCH_AHEAD), false, false));
     c.that("up to there", free() == now - 3 - TOUCH_AHEAD && space.translate(at(103 + TOUCH_AHEAD)).is_none());
 
     // A page in the way: exactly what the call added goes away again.
@@ -147,8 +147,8 @@ pub fn test_on_demand_smp() -> bool {
     }
     for round in 0..200u64 {
         let first = round % 40;
-        c.that("closed", space.protect(at(first), 50, Access::None));
-        c.that("opened", space.protect(at(first), 50, if round % 2 == 0 { Access::Read } else { Access::ReadWrite }));
+        c.that("closed", space.protect(at(first), 50, Access::None).is_ok());
+        c.that("opened", space.protect(at(first), 50, if round % 2 == 0 { Access::Read } else { Access::ReadWrite }).is_ok());
         c.that("unmapped", space.unmap_range(at(first), 30) == 30);
         c.that("mapped again", space.map_on_demand(at(first), 30, round % 5 != 0, LIMIT).is_ok());
         crate::sched::yield_now();

@@ -25,6 +25,8 @@ pub enum Request {
     /// The caller replies with the window's current `Activity` and from
     /// then on queues each change.
     SelectActivity,
+    /// The caller replies with the `Page` the user opened the app for.
+    AskPage,
     /// The caller checks the attached notification, then replies
     /// `WakeSelected` and raises `bits` in it when an event waits.
     SelectWake {
@@ -130,6 +132,7 @@ impl Session {
                 (Startup::Ready, ClientEvent::SelectActivity) => {
                     return Request::SelectActivity;
                 }
+                (Startup::Ready, ClientEvent::AskPage) => return Request::AskPage,
                 (Startup::Ready, ClientEvent::SelectWake { bits }) => {
                     return Request::SelectWake { bits };
                 }

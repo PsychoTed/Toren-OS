@@ -41,8 +41,8 @@ pub struct Keys {
 }
 
 impl Keys {
-    pub fn set_swedish(&mut self) {
-        self.keyboard.set_layout(Layout::Swedish);
+    pub fn set_layout(&mut self, layout: Layout) {
+        self.keyboard.set_layout(layout);
     }
 
     /// Code 0 means the compositor reset the input: all modifiers up.
@@ -113,7 +113,7 @@ mod tests {
     #[test]
     fn swedish_altgr_and_alt() {
         let mut k = Keys::default();
-        k.set_swedish();
+        k.set_layout(Layout::Swedish);
         assert_eq!(k.key(0x1a, true), Some(Action::Key('å' as u32)));
         k.key(0x138, true);
         assert_eq!(k.key(0x03, true), Some(Action::Key('@' as u32)));

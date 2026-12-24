@@ -58,7 +58,8 @@ pub enum Hit {
 pub enum MenuAction {
     Launch {
         index: u32,
-        /// The place in the home that Files shows first ("documents"),
+        /// The place in the home that Files shows first ("documents"), the
+        /// page that Settings shows first ("appearance"),
         /// empty for its own choice.
         place: &'static str,
     },
@@ -427,7 +428,6 @@ impl Menu {
             TreeAction::NotInstalled(_) => self.notice = true,
             TreeAction::Open(Target::Power(action)) => self.confirm = Some(action),
             TreeAction::Open(Target::AutoHide) => return Some(MenuAction::ToggleAutoHide),
-            // The Settings app has one page so far, so it needs no argument.
             TreeAction::Open(
                 target @ (Target::App(_) | Target::Settings(_) | Target::Place(_)),
             ) => {
@@ -437,7 +437,7 @@ impl Menu {
                 return Some(MenuAction::Launch {
                     index: index as u32,
                     place: match target {
-                        Target::Place(id) => id,
+                        Target::Place(id) | Target::Settings(id) => id,
                         _ => "",
                     },
                 });
@@ -1029,17 +1029,29 @@ mod tests {
 
     #[test]
     fn missing_apps_show_a_notice_and_keep_the_menu_open() {
+        const MISSING: &[crate::menu_tree::Group] = &[crate::menu_tree::Group {
+            id: "settings",
+            label: "menu-group-settings",
+            rows: &[
+                Row::Entry {
+                    label: "menu-settings-appearance",
+                    hint: None,
+                    target: Target::Settings("a-later-page"),
+                },
+                Row::Entry {
+                    label: "menu-settings-localisation",
+                    hint: None,
+                    target: Target::Settings("another-one"),
+                },
+            ],
+        }];
         let key = |scancode, pressed| KeyEvent { scancode, pressed };
-        let mut menu = Menu::new(true);
+        let mut menu = Menu::with_groups(MISSING, true);
         menu.key(key(LEFT_SUPER, true));
         menu.key(key(LEFT_SUPER, false));
         assert!(menu.visible);
-        // Settings is the third group, and its Localisation page does not
-        // exist yet.
-        for scancode in [0x14b, 0x150, 0x150, 0x14d] {
-            assert_eq!(menu.key(key(scancode, true)), (true, None));
-            menu.key(key(scancode, false));
-        }
+        assert_eq!(menu.key(key(0x14d, true)), (true, None));
+        menu.key(key(0x14d, false));
         let missing = menu.tree.row().unwrap();
         assert_eq!(menu.key(key(ENTER, true)), (true, None));
         assert!(menu.visible && menu.notice);

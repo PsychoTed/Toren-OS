@@ -97,6 +97,7 @@ pub enum Msg {
     HelpInstall,
     HelpUpdate,
     InstallElsewhere,
+    InstallFromStick,
     UpdateElsewhere,
     UpdateLooking,
     UpdateNoFile,
@@ -486,6 +487,10 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         Msg::InstallElsewhere => (
             "This boot only updates. To install and erase the disk, restart and choose \"Install Toren OS\" in the boot menu.",
             "Den här starten kan bara uppdatera. För att installera och radera disken: starta om och välj \"Install Toren OS\" i startmenyn.",
+        ),
+        Msg::InstallFromStick => (
+            "Toren is installed from its USB stick or CD: start the computer from it and choose \"Install Toren OS\" in the boot menu.",
+            "Toren installeras från sin USB-sticka eller cd: starta datorn från den och välj \"Install Toren OS\" i startmenyn.",
         ),
         Msg::UpdateElsewhere => (
             "Toren is updated from a USB stick with the new version: start the computer from it and choose \"Update Toren OS\" in the boot menu.",

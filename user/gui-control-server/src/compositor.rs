@@ -9,7 +9,8 @@ use super::{
 use libtoren::Error;
 use toren_gui_proto::{
     ClientMessage, CloseDecision, CompositorEvent, CompositorMessage, Damage, ObjectKind, Output,
-    PickEnd, PickRequest, PointerEvent, Rejection, SizeSpec, Title, WindowAction, WindowState,
+    Page, PickEnd, PickRequest, PointerEvent, Rejection, SizeSpec, Title, WindowAction,
+    WindowState,
     control::{Request, Session},
     pick::MAX_PICK_NAME_BYTES,
     powerbox::Failure,
@@ -755,6 +756,12 @@ impl<T> Compositor<T> {
                 _ => reply.message,
             },
             Request::SelectActivity => client.session.response(client.activity.event()),
+            Request::AskPage => {
+                let page = client.app.and_then(|app| Page::new(app.place));
+                client
+                    .session
+                    .response(CompositorEvent::Page(page.unwrap_or_default()))
+            }
             Request::RequestSize(spec) => {
                 reply.size_spec = Some(spec);
                 client.session.response(CompositorEvent::SizeRequested)
