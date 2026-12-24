@@ -676,6 +676,9 @@ pub trait Host {
 
     fn read_memory(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), HostError>;
     fn write_memory(&mut self, addr: u64, data: &[u8]) -> Result<(), HostError>;
+    /// Put `new` at `addr`, a multiple of 4, if `old` is there: in one step for the other threads of the
+    /// program, which may be running. Returns what was there.
+    fn exchange(&mut self, addr: u64, old: u32, new: u32) -> Result<u32, HostError>;
 
     /// Map zeroed pages at exactly `addr`, where nothing is mapped. Page-aligned.
     fn map(&mut self, addr: u64, len: u64, prot: Protection) -> Result<(), HostError>;
@@ -926,6 +929,15 @@ pub mod testing {
                 *byte = page.data[(at % PAGE) as usize];
             }
             Ok(())
+        }
+
+        fn exchange(&mut self, addr: u64, old: u32, new: u32) -> Result<u32, HostError> {
+            let mut there = [0; 4];
+            self.read_memory(addr, &mut there)?;
+            if there == old.to_le_bytes() {
+                self.write_memory(addr, &new.to_le_bytes())?;
+            }
+            Ok(u32::from_le_bytes(there))
         }
 
         fn write_memory(&mut self, addr: u64, data: &[u8]) -> Result<(), HostError> {

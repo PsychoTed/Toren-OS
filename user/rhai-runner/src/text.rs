@@ -28,11 +28,12 @@ pub enum Msg {
     LimitTime,
     LimitDepth,
     LimitSize,
+    LimitMemory,
 }
 
 impl Msg {
     #[cfg(test)]
-    const ALL: [Msg; 12] = [
+    const ALL: [Msg; 13] = [
         Msg::Usage,
         Msg::NoFileService,
         Msg::NotFound,
@@ -45,6 +46,7 @@ impl Msg {
         Msg::LimitTime,
         Msg::LimitDepth,
         Msg::LimitSize,
+        Msg::LimitMemory,
     ];
 
     fn id(self) -> MsgId {
@@ -61,6 +63,7 @@ impl Msg {
             Msg::LimitTime => "rhai-limit-time",
             Msg::LimitDepth => "rhai-limit-depth",
             Msg::LimitSize => "rhai-limit-size",
+            Msg::LimitMemory => "rhai-limit-memory",
         })
     }
 }
