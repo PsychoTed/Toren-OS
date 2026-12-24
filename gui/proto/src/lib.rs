@@ -15,7 +15,7 @@ pub mod toolkit;
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 2;
-pub const VERSION: u16 = 15;
+pub const VERSION: u16 = 16;
 /// The largest message in either direction: a pick request (three words,
 /// a name, a filter label and an extension list).
 pub const MAX_ENCODED: usize = HEADER_SIZE
@@ -110,6 +110,16 @@ pub enum WindowState {
     Maximized = 1,
     Fullscreen = 2,
     Tiled = 3,
+}
+
+/// What an app with a title bar of its own asks for, in answer to user input.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum WindowAction {
+    /// The window follows the pointer until the left button is released.
+    /// Only while that button is held after a press in the window.
+    Move = 0,
+    Minimize = 1,
 }
 
 /// The largest window side, in logical pixels, an app may name in a
@@ -213,6 +223,9 @@ pub enum ClientEvent {
     RequestSize(SizeSpec),
     /// Op 32: ask for a state; fullscreen only in answer to user input.
     RequestState(WindowState),
+    /// Op 48 (protocol 16): move or minimize the window, only in answer to
+    /// user input.
+    RequestAction(WindowAction),
     /// Ops 35-38 (protocol 12, ADR-0037): ask for a file pick. The op is
     /// the request's kind; its texts stay in the message
     /// ([`PickTexts::of`], [`ClientMessage::encode_pick`]).
@@ -286,7 +299,8 @@ pub enum CompositorEvent {
     /// Op 33: the size wish was recorded. The size itself arrives in a
     /// `Configure`.
     SizeRequested,
-    /// Op 34: the state request was accepted; a `Configure` follows.
+    /// Op 34: the state request was accepted; a `Configure` follows. Also
+    /// the answer to `RequestAction`, which has none.
     StateRequested,
     /// Op 39: the pick was accepted; its results carry this serial.
     PickStarted {
@@ -386,6 +400,9 @@ impl ClientMessage {
             ClientEvent::RequestState(state) if requestable(state) => {
                 encode_words(output, 32, &[generation, state as u64])
             }
+            ClientEvent::RequestAction(action) => {
+                encode_words(output, 48, &[generation, action as u64])
+            }
             // Without texts; `encode_pick` writes them.
             ClientEvent::Pick(request) => {
                 pick::encode_request(output, generation, request, &PickTexts::NONE)
@@ -471,6 +488,18 @@ impl ClientMessage {
                 Ok(Self {
                     generation,
                     event: ClientEvent::RequestState(state),
+                })
+            }
+            48 => {
+                let [generation, action] = decode_words(packet.payload)?;
+                let action = match action {
+                    0 => WindowAction::Move,
+                    1 => WindowAction::Minimize,
+                    _ => return Err(DecodeError::Value),
+                };
+                Ok(Self {
+                    generation,
+                    event: ClientEvent::RequestAction(action),
                 })
             }
             18 => {

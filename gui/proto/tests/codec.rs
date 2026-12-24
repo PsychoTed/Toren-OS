@@ -5,7 +5,7 @@ use proptest::prelude::*;
 use toren_gui_proto::{
     ClientEvent, ClientMessage, CloseDecision, CompositorEvent, CompositorMessage, Damage, Key,
     LogicalSize, MAX_ENCODED, MAX_LOGICAL_SIDE, Output, PointerButton, PointerEvent, Rejection,
-    SizeSpec, VERSION, WindowState,
+    SizeSpec, VERSION, WindowAction, WindowState,
 };
 
 #[test]
@@ -87,6 +87,8 @@ proptest! {
             ClientEvent::RequestState(WindowState::Normal),
             ClientEvent::RequestState(WindowState::Maximized),
             ClientEvent::RequestState(WindowState::Fullscreen),
+            ClientEvent::RequestAction(WindowAction::Move),
+            ClientEvent::RequestAction(WindowAction::Minimize),
             ClientEvent::Submit { frame, buffer, configure_serial: 0, damage: Damage { x, y, width, height } },
             ClientEvent::Submit { frame, buffer, configure_serial: buffer, damage: Damage { x, y, width, height } },
             ClientEvent::Submit { frame, buffer, configure_serial: buffer, damage: Damage { x: 0, y: 0, width: 0, height: 0 } },

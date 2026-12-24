@@ -3,7 +3,7 @@
 
 use crate::{
     ClientEvent, ClientMessage, CloseDecision, CompositorEvent, CompositorMessage, Damage,
-    PickRequest, Rejection, SizeSpec, Title, WindowState,
+    PickRequest, Rejection, SizeSpec, Title, WindowAction, WindowState,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -38,6 +38,8 @@ pub enum Request {
     /// The caller decides, then replies `StateRequested` or
     /// `Rejected(NotAllowed)`.
     RequestState(WindowState),
+    /// As `RequestState`, with the same replies.
+    RequestAction(WindowAction),
     /// A file pick (ADR-0037). The caller checks the app's grants and the
     /// user-action rule, then replies `PickStarted` or a rejection.
     Pick(PickRequest),
@@ -103,6 +105,9 @@ impl Session {
                 }
                 (Startup::Ready, ClientEvent::RequestState(state)) => {
                     return Request::RequestState(state);
+                }
+                (Startup::Ready, ClientEvent::RequestAction(action)) => {
+                    return Request::RequestAction(action);
                 }
                 (Startup::Ready, ClientEvent::Pick(request)) => {
                     return Request::Pick(request);

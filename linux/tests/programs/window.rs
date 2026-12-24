@@ -6,7 +6,8 @@
 //! C copies a text to the clipboard, and V leaves a square if that text is there.
 //! M opens a menu of one colour beside the mouse, which closes with the next key.
 //! With `part` after the number the first window has a part with a picture of its own, half transparent, which follows
-//! the clicks.
+//! the clicks. With `bar` instead a press of the left button moves the window, as in a title bar. N
+//! minimizes it, and F makes it as large as the screen.
 
 // The system reads and writes what the compiler does not see.
 #![allow(unused_assignments)]
@@ -182,7 +183,9 @@ fn interface(args: &[u32]) -> String {
 
 fn main() {
     let count: u32 = std::env::args().nth(1).map_or(1, |n| n.parse().unwrap());
-    let with_part = std::env::args().nth(2).is_some_and(|word| word == "part");
+    let more = std::env::args().nth(2);
+    let with_part = more.as_deref() == Some("part");
+    let has_bar = more.as_deref() == Some("bar");
     let Ok(path) = std::env::var("WAYLAND_DISPLAY") else {
         println!("there is no desktop");
         return;
@@ -349,6 +352,10 @@ fn main() {
             match (opcode, &args[..]) {
                 (0, &[_, surface, x, y]) => mouse = (surface, place(x, y)),
                 (2, &[_, x, y]) => mouse.1 = place(x, y),
+                (3, &[serial, _, 0x110, 1]) if has_bar => {
+                    let toplevel = mouse.0 - SURFACE + TOPLEVEL;
+                    server.send(toplevel, 5, &[SEAT, serial], None);
+                }
                 (3, &[_, _, button, 1]) => square = Some(usize::from(button != 0x110)),
                 (4, &[_, 0, value]) => square = Some(2 + usize::from(value as i32 > 0)),
                 _ => {}
@@ -361,6 +368,10 @@ fn main() {
                 // The keymap, which it does not need.
                 (0, _) => drop(server.files.remove(0)),
                 (1, &[_, surface, ..]) if surface != MENU => focus = surface,
+                (3, &[_, _, key @ (49 | 33), 1]) if has_bar => {
+                    let opcode = if key == 49 { 13 } else { 9 };
+                    server.send(focus - SURFACE + TOPLEVEL, opcode, &[], None);
+                }
                 (3, &[_, _, 30, 1]) => square = Some(4 + usize::from(shift)),
                 (3, &[_, _, u32::MAX, 1]) => square = Some(6),
                 (3, &[serial, _, 50, 1]) => {

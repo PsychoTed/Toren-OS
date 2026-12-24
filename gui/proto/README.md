@@ -1,6 +1,6 @@
 # GUI control protocol
 
-Protocol 2, version 15, with the 16-byte little-endian IPC header. Length counts
+Protocol 2, version 16, with the 16-byte little-endian IPC header. Length counts
 bytes after the header. Flags and padding are zero. The first eight payload
 bytes carry the connection generation.
 
@@ -42,6 +42,7 @@ bytes carry the connection generation.
 | 43 | Compositor to client | Activity | focused u64, minimized u64 (each 0 or 1, never both 1) |
 | 45 | Client to compositor | SelectWake | bits u64 (nonzero) and one notification capability in IPC slot zero |
 | 46 | Compositor to client | WakeSelected | Empty |
+| 48 | Client to compositor | RequestAction | action u64 (Move 0, Minimize 1) |
 
 The codec validates message shape. The future compositor still owns geometry,
 validates damage against the registered buffer and associates an endpoint with
@@ -265,6 +266,15 @@ which is the compositor's layout) on a configured window. StateRequested
 NotAllowed (8) means the state is not allowed now, for example fullscreen
 without a user action. The current compositor records the wish and grants
 only Normal until per-window extents land.
+
+Version 16 adds RequestAction (48), for windows with a title bar of their
+own (ADR-0024 section 5). It has the replies of RequestState, and both
+actions need a press in the window within the last second. A Move also needs
+the left button to be held still; the window then follows the pointer until
+that is released, and the app hears that the pointer left. StateRequested
+means that the rules allow it. The compositor may still do nothing, for
+example with a maximized window that is to be moved, or one with an open
+dialog that is to be minimized.
 
 Version 11 adds the output scale to Configure (ADR-0033 section 8).
 
