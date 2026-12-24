@@ -414,6 +414,9 @@ and opened. Without them each lookup reads its way from the root through the dis
   * A node is found by its whole pointer, with address, transaction, nonce and checksum, never by the address
   alone. A freed block that is used again has another pointer, and so has a changed node, so a discarded
   transaction and a snapshot need no special care.
+  * A block gets there only after everything in the node was checked. So a lookup searches those bytes directly
+  and decodes only the entry that it finds. To decode all of it each time took 80 % of a lookup's time. The full decoder
+  stays the reference: tests and the fuzz target `node_decode` compare the two.
   * Mounting and scrubbing always read the disk. Other reads do not notice that a node on the disk was damaged
   after it was read, until it has left the memory.
   * The nodes of an encrypted pool are in plain text there: names, sizes, times and the contents of files up to
