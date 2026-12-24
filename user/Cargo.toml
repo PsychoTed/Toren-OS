@@ -74,3 +74,6 @@ codegen-units = 1
 strip = "symbols"
 [profile.release.package.rhai]
 codegen-units = 1
+
+[patch.crates-io]
+cpufeatures = { path = "third_party/cpufeatures" }
