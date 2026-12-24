@@ -9,7 +9,8 @@ use super::{PAGE, SHARED};
 use crate::files::Service;
 use crate::pages::{FilePages, Pages, State};
 use crate::protocol::{
-    self, ERR_GRANTS_FULL, FAILURE, MAPPED_BYTES, SHARED_PAGES, TREE_MAP, TREE_READ_SHARED,
+    self, ERR_GRANTS_FULL, FAILURE, MAP_OR_COPY, MAPPED_BYTES, SHARED_PAGES, TREE_MAP,
+    TREE_READ_SHARED,
 };
 use crate::text::{Output, for_console};
 use alloc::boxed::Box;
@@ -31,6 +32,8 @@ use toren_linux::{
 
 /// The most that the kernel maps in one call.
 const MAX_MAP: u64 = 16 << 20;
+/// Longer parts of files that a program only reads are copied, or they would take the room of others.
+const MAX_READ_ONLY: u64 = 1 << 20;
 /// What a process can have (docs/MEMORY.md).
 const MEMORY: u64 = 64 << 20;
 
@@ -97,8 +100,8 @@ pub struct Toren {
 pub struct FileService(pub Endpoint);
 
 impl FileService {
-    /// The memory that is the file's from `start`, a multiple of [`MAPPED_BYTES`].
-    fn part(&self, file: Node, start: u64, writable: bool) -> Result<OwnedHandle, HostError> {
+    /// The memory that is the file's from `start`, a multiple of [`MAPPED_BYTES`]. `access` as in [`TREE_MAP`].
+    fn part(&self, file: Node, start: u64, access: u8) -> Result<OwnedHandle, HostError> {
         const REQUEST: usize = 17;
         // Room for a failure's code too.
         let mut bytes = [0; HEADER_SIZE + REQUEST];
@@ -106,7 +109,7 @@ impl FileService {
         let payload = &mut bytes[HEADER_SIZE..size];
         payload[..8].copy_from_slice(&file.to_le_bytes());
         payload[8..16].copy_from_slice(&start.to_le_bytes());
-        payload[16] = u8::from(writable);
+        payload[16] = access;
         let mut message = Message::new(&mut bytes).map_err(host_error)?;
         message.set_len(size).map_err(host_error)?;
         self.0
@@ -347,13 +350,24 @@ impl Toren {
     }
 
     /// Map `range` of the program to pages of a file, which can have other pages of it now.
-    fn map_pages(&mut self, range: Range<u64>, file: FilePages) -> Result<(), HostError> {
+    /// `or_copy`: the program is as well served with a copy, if there is not much room.
+    fn map_pages(
+        &mut self,
+        range: Range<u64>,
+        file: FilePages,
+        or_copy: bool,
+    ) -> Result<(), HostError> {
         const PART: u64 = MAPPED_BYTES as u64;
         if file.access == Protection::None {
             drop_pages(range);
             return Ok(());
         }
         let writable = file.access == Protection::ReadWrite;
+        let access = if or_copy {
+            MAP_OR_COPY
+        } else {
+            writable.into()
+        };
         let service = FileService(Endpoint(self.capabilities.files));
         let mut at = range.start;
         while at < range.end {
@@ -367,7 +381,7 @@ impl Toren {
                     .memory(file.node, offset, wanted, writable)?
             } else {
                 let start = offset - offset % PART;
-                (start, PART, service.part(file.node, start, writable)?)
+                (start, PART, service.part(file.node, start, access)?)
             };
             let within = offset - start;
             let len = (size - within).min(range.end - at);
@@ -385,7 +399,7 @@ impl Toren {
     /// In a copy of this process: the pages of files are not in it.
     pub fn map_files(&mut self) -> Result<(), HostError> {
         let mut files = self.pages.files().into_iter();
-        files.try_for_each(|(range, file)| self.map_pages(range, file))
+        files.try_for_each(|(range, file)| self.map_pages(range, file, false))
     }
 
     /// After a fault of the program: whether it was at a page of a file that was not there only because
@@ -406,7 +420,7 @@ impl Toren {
             _ => file.access.writable(),
         };
         let page = exception.address - exception.address % PAGE;
-        allowed && self.map_pages(page..page + PAGE, file).is_ok()
+        allowed && self.map_pages(page..page + PAGE, file, false).is_ok()
     }
 
     /// Nothing of the program stays, for another one.
@@ -567,7 +581,11 @@ impl Host for Toren {
     ) -> Result<(), HostError> {
         let range = addr..addr + len;
         let pages = FilePages::new(file.node, file.offset, addr, prot);
-        if let Err(e) = self.map_pages(range.clone(), pages) {
+        // The library then gives the program a copy.
+        if !file.writable && !is_in_memory(file.node) && len > MAX_READ_ONLY {
+            return Err(HostError::NotSupported);
+        }
+        if let Err(e) = self.map_pages(range.clone(), pages, !file.writable) {
             drop_pages(range);
             // The library then gives a program that only reads a copy.
             return Err(match e {
@@ -608,7 +626,7 @@ impl Host for Toren {
                 State::File(file) => {
                     let file =
                         FilePages::new(file.node, file.offset(range.start), range.start, prot);
-                    self.map_pages(range.clone(), file)?;
+                    self.map_pages(range.clone(), file, false)?;
                     self.pages.insert(range, State::File(file));
                     continue;
                 }

@@ -199,7 +199,8 @@ Programs that map a file with `MAP_SHARED` see each other's changes, and so do t
 Toren `tfs-server` owns that memory, in parts of 64 KiB ([ADR-0052](adr/0052-the-file-service-owns-shared-file-pages.md)):
 
 * All programs together can have 96 parts (6 MiB) mapped. After that a file that a program opened only for reading
-  is copied, and a mapping of any other gets `ENOMEM`.
+  is copied, and a mapping of any other gets `ENOMEM`. Files that are only read can take 64 of the parts, and more than 1 MiB
+  of one is always copied. A copy does not show what others change in the file later.
 * What a program stores there is on the disk after `fsync`, `msync` or `sync`, when no program has the file any more, or when
   other changes are saved. Reading the file shows it at once.
 * After the end of the file there are zeros. On Linux whole pages there give `SIGBUS`.

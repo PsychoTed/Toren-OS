@@ -27,7 +27,8 @@ On Toren the files are in `tfs-server`, an ordinary process. The kernel knows no
 4. **A part goes with the last program that holds the file.** The server then revokes the capabilities. If changes are lost because the
    disk fails, all parts go, like everything else that the programs have open.
 5. **There are at most 96 parts** (6 MiB). When they are used up, the runtime gives a program that only opened the file for reading a copy,
-   and any other program an error.
+   and any other program an error. *2026-12-24:* programs that would get a copy can take at most 64 of the parts, and get one at once of
+   more than 1 MiB. Otherwise the fonts and tables that a large program only reads leave nothing for files that it writes to.
 6. **The kernel maps a part of an object** (`mem_map_object`, argument 6, ABI 0.61), because programs map, unmap and protect single pages.
    A process can map 128 objects instead of 16.
 7. **Other access means mapping again.** For `mprotect` the runtime maps the pages anew, with a capability that has the right for it. A thread
