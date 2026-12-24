@@ -9,7 +9,7 @@ use crate::ram::{OpenFiles, Tree};
 use crate::*;
 use linux_raw_sys::general as raw;
 use proptest::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 const PID: u32 = 7;
@@ -104,13 +104,12 @@ fn a_process_that_dies() {
     };
     assert_eq!(child.lock(root, whole), Ok(true));
     assert!(!parent.is_ready(Source::PipeReadable(pipe)));
-    let seen = parent.sleep(u64::MAX);
-    assert_eq!(parent.sleep(seen), seen);
     assert!(near.0.borrow().sleeps(0) && !near.0.borrow().sleeps(process));
 
     near.0.borrow_mut().process_ended(process);
     assert_eq!(near.0.borrow_mut().woken(), [0]);
     assert_eq!(near.0.borrow_mut().signalled(), [0]);
+    parent.woken();
     assert!(parent.is_ready(Source::PipeReadable(pipe)));
     assert!(parent.is_ready(Source::Unlocked(root, whole)));
     let killed = Status::Killed(9);
@@ -121,6 +120,71 @@ fn a_process_that_dies() {
     let mut group = near.0.borrow_mut();
     assert_eq!((group.holds(0), group.files().held()), (0, 0));
     assert!(group.files().opens.is_empty() && !group.files().exists(file));
+}
+
+/// The group is asked about something to wait for again only when something has changed, and about all of it at once.
+#[test]
+fn questions() {
+    struct Counts(Near, Rc<Cell<usize>>);
+    impl Channel for Counts {
+        fn call(&mut self, request: &[u8], answer: &mut Vec<u8>) {
+            self.1.set(self.1.get() + 1);
+            self.0.call(request, answer);
+        }
+    }
+    let near = group();
+    let asked = Rc::new(Cell::new(0));
+    let mut parent = Member::new(Counts(near.clone(), asked.clone()), PID);
+    let [a, b] = [(); 2].map(|()| Pipes::create(&mut parent, Flow::Bytes).unwrap());
+    let holds = vec![Hold::End(a, End::Write)];
+    Pipes::hold(&mut parent, a, End::Write);
+    let (pid, process) = parent.fork(holds).unwrap();
+    let mut child = Member::new(Near(near.0.clone(), process), pid);
+    let sources = [
+        Source::PipeReadable(a),
+        Source::PipeReadable(b),
+        Source::PipeWritable(b),
+    ];
+    let look = |parent: &mut Member<Counts>| {
+        asked.set(0);
+        parent.look(&sources);
+        let ready = sources.map(|source| parent.is_ready(source));
+        assert!(!parent.has_news());
+        (ready, asked.get())
+    };
+    assert_eq!(look(&mut parent), ([false, false, true], 1));
+    assert_eq!(look(&mut parent), ([false, false, true], 0));
+    // Asking for something else changes nothing.
+    parent.state(a);
+    assert_eq!(look(&mut parent), ([false, false, true], 0));
+    // What it does itself counts, with and without an answer.
+    assert_eq!(parent.write(b, b"x", &mut Vec::new()), Ok(Some(1)));
+    assert!(near.0.borrow_mut().woken().is_empty());
+    assert_eq!(look(&mut parent), ([false, true, true], 1));
+    Pipes::release(&mut parent, a, End::Write);
+    assert_eq!(look(&mut parent), ([false, true, true], 1));
+    // Another process does something: it is heard with the next question, or when the group wakes this one.
+    assert_eq!(child.write(a, b"y", &mut Vec::new()), Ok(Some(1)));
+    parent.state(b);
+    assert!(parent.has_news());
+    assert_eq!(look(&mut parent), ([true, true, true], 1));
+    assert!(near.0.borrow_mut().woken().is_empty());
+    assert_eq!(child.write(a, b"y", &mut Vec::new()), Ok(Some(1)));
+    assert_eq!(near.0.borrow_mut().woken(), [0]);
+    parent.woken();
+    assert_eq!(look(&mut parent), ([true, true, true], 1));
+    // One that was known before the change is asked about again too.
+    assert_eq!(child.write(a, b"y", &mut Vec::new()), Ok(Some(1)));
+    parent.look(&[sources[0], Source::PipeWritable(a)]);
+    assert!(!parent.has_news());
+    // More than fit in one question.
+    let many: Vec<Source> = (0..2500)
+        .map(|seen| Source::PipeChanged(a, End::Read, seen))
+        .collect();
+    parent.look(&many);
+    asked.set(0);
+    assert!(!parent.has_news() && !parent.is_ready(many[3]) && parent.is_ready(many[4]));
+    assert_eq!(asked.get(), 0);
 }
 
 #[test]
@@ -207,8 +271,8 @@ fn what_belongs_to_others() {
             backlog: 1,
             peer,
         },
-        Call::IsReady {
-            source: Source::PipeReadable(pipe),
+        Call::AreReady {
+            sources: vec![Source::PipeReadable(pipe)],
         },
         Call::Fork {
             holds: vec![Hold::Open(open)],
@@ -295,10 +359,10 @@ fn windows() {
         }
         assert!(group.memories_are_empty());
     }
-    let seen = program.sleep(u64::MAX);
-    assert_eq!(program.sleep(seen), seen);
+    assert!(!program.is_ready(Source::PipeReadable(connection.receive)));
     assert_eq!(near.0.borrow_mut().send_to(&server, b"answer", &[]), Ok(6));
     assert_eq!(near.0.borrow_mut().woken(), [0]);
+    program.woken();
     assert!(program.is_ready(Source::PipeReadable(connection.receive)));
     // A text that the program can only read.
     let no_text = near.0.borrow_mut().create_window_text("keys");
@@ -563,8 +627,8 @@ fn call() -> impl Strategy<Value = Call<'static>> {
         (id.clone(), 0..9u64).prop_map(|(pipe, len)| Call::ReadPipe { pipe, len }),
         write,
         (id.clone(), end()).prop_map(|(pipe, end)| Call::Shut { pipe, end }),
-        (id, end()).prop_map(|(pipe, end)| Call::IsReady {
-            source: Source::PipeChanged(pipe, end, 0)
+        (id, end()).prop_map(|(pipe, end)| Call::AreReady {
+            sources: vec![Source::PipeChanged(pipe, end, 0)]
         }),
         (open.clone(), 0..9u64).prop_map(|(open, len)| Call::ReadNext { open, file: 2, len }),
         open.prop_map(|open| Call::WriteNext {
@@ -608,7 +672,7 @@ fn call() -> impl Strategy<Value = Call<'static>> {
         (system.clone(), prop::sample::select(NAMES))
             .prop_map(|(folder, name)| Call::Lookup { folder, name }),
         system.prop_map(|file| Call::SetSize { file, size: 0 }),
-        any::<u64>().prop_map(|seen| Call::Sleep { seen }),
+        Just(Call::WakeMe),
         hold().prop_map(Call::Hold),
         hold().prop_map(Call::Release),
         hold().prop_map(Call::Release),
@@ -685,8 +749,6 @@ fn pseudoterminals() {
     assert_eq!(shell.next_signal().map(|info| info.signal), Some(2));
     // The interrupt took the line away.
     assert!(!shell.is_ready(Source::PairReadable(pair, side)));
-    let seen = shell.sleep(u64::MAX);
-    assert_eq!(shell.sleep(seen), seen);
 
     near.0.borrow_mut().process_ended(0);
     assert_eq!(near.0.borrow_mut().woken(), [process]);
@@ -719,15 +781,17 @@ fn watched_files() {
     };
     program.flush();
     // Nobody watches, so nothing is asked for this.
+    let before = near.0.borrow().changes;
     program.happened(written(open));
-    assert_eq!(program.sleep(u64::MAX), program.sleep(u64::MAX));
+    program.flush();
+    assert_eq!(near.0.borrow().changes, before);
 
     let (pid, process) = program.fork(vec![]).unwrap();
     let mut other = Member::new(Near(near.0.clone(), process), pid);
     let watcher = other.create_watcher().unwrap();
     assert_eq!(other.watch(watcher, root, raw::IN_ALL_EVENTS), Ok(1));
-    let seen = other.sleep(u64::MAX);
-    assert_eq!(other.sleep(seen), seen);
+    let changed = Source::WatcherChanged(watcher, 0);
+    assert!(!other.is_ready(changed));
     program.set_watched();
     let to = (root, &b"bc"[..]);
     program.happened(FileEvent::Moved {
@@ -741,7 +805,8 @@ fn watched_files() {
     program.release_open(open);
     program.flush();
     assert_eq!(near.0.borrow_mut().woken(), [process]);
-    assert!(other.is_ready(Source::WatcherChanged(watcher, 0)));
+    other.woken();
+    assert!(other.is_ready(changed));
     let events = other.read_events(watcher, 4096);
     let found: Vec<(u32, &[u8])> = events
         .chunks(32)

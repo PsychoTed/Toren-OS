@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::group::{MAX_PIECE, NUMBERS};
+use super::group::{MAX_PIECE, NUMBERS, only_looks};
 use super::memory::is_in_memory;
 use super::wire::{Call, Wire};
 use crate::files::Hold;
@@ -11,12 +11,15 @@ use crate::{
     PipeState, Pipes, Processes, Received, Session, Side, Source, Status, Target, Terminal, Timer,
     Watcher, WatcherState, Watching,
 };
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use core::ops::Range;
 
 /// Calls without an answer wait until there are this many bytes of them.
 const MAX_WAITING: usize = 2048;
+
+/// So many sources are in one question at most.
+const MAX_SOURCES: usize = 1000;
 
 /// The way to [`Group::call`](super::Group::call) for one process.
 pub trait Channel {
@@ -34,6 +37,9 @@ pub trait Channel {
 /// An open file that only this process has keeps its position here, so that reading and writing need no
 /// calls to the group. The group is told when another process gets the open file: by [`Member::fork`],
 /// [`Member::move_out`], or in a message.
+///
+/// What the group said about something to wait for is kept until something changes, because the threads that wait
+/// are looked at after every call that another one makes.
 pub struct Member<C> {
     channel: C,
     pid: u32,
@@ -49,6 +55,14 @@ pub struct Member<C> {
     typed: bool,
     /// A program may watch files.
     watched: bool,
+    /// The group wakes this process at the next change, and there was none since that was agreed.
+    listens: bool,
+    /// While `listens`: what is ready, and what is not.
+    known: BTreeMap<Source, bool>,
+    /// A call in `request` can change that.
+    does_something: bool,
+    /// Something was taken out of `known` since the last [`Member::look`].
+    news: bool,
     request: Vec<u8>,
     answer: Vec<u8>,
 }
@@ -66,6 +80,10 @@ impl<C: Channel> Member<C> {
             typed: false,
             // Until an answer says that nobody does.
             watched: true,
+            listens: false,
+            known: BTreeMap::new(),
+            does_something: false,
+            news: false,
             request: Vec::new(),
             answer: Vec::new(),
         }
@@ -106,21 +124,34 @@ impl<C: Channel> Member<C> {
             self.channel.call(&self.request, &mut self.answer);
             self.request.clear();
             // The end of every answer.
+            self.listens = self.answer.pop() == Some(1);
             self.watched = self.answer.pop() != Some(0);
+            if core::mem::take(&mut self.does_something) || !self.listens {
+                self.forget();
+            }
         }
     }
 
-    fn tell(&mut self, call: &Call<'_>) {
+    fn forget(&mut self) {
+        self.known.clear();
+        self.news = true;
+    }
+
+    fn put(&mut self, call: &Call<'_>) {
+        self.does_something |= !only_looks(call);
         self.pid.put(&mut self.request);
         call.put(&mut self.request);
+    }
+
+    fn tell(&mut self, call: &Call<'_>) {
+        self.put(call);
         if self.request.len() > MAX_WAITING {
             self.flush();
         }
     }
 
     fn ask<'a, T: Wire<'a>>(&'a mut self, call: &Call<'_>) -> T {
-        self.pid.put(&mut self.request);
-        call.put(&mut self.request);
+        self.put(call);
         self.flush();
         T::take(&mut self.answer.as_slice()).expect("the answer to this question")
     }
@@ -180,9 +211,59 @@ impl<C: Channel> Member<C> {
         first
     }
 
-    /// For all sources but the console.
+    /// For all sources that the group knows about.
     pub fn is_ready(&mut self, source: Source) -> bool {
-        self.ask(&Call::IsReady { source })
+        self.ask_about(&[source]);
+        // It is not there only if everything changes all the time. Then there is news, and the host looks again.
+        self.known.get(&source).copied().unwrap_or(false)
+    }
+
+    /// Before the host asks [`Member::is_ready`] about each of `sources`: one question for all of them. When it is
+    /// done, [`Member::has_news`] says whether it has to look again. If not, the group wakes this process at the next
+    /// change.
+    pub fn look(&mut self, sources: &[Source]) {
+        self.news = false;
+        let done = self.ask_about(sources);
+        self.news = !done;
+    }
+
+    /// Whether something may have changed since the last [`Member::look`]. Sends what waits.
+    pub fn has_news(&mut self) -> bool {
+        self.flush();
+        self.news
+    }
+
+    /// The host was woken because something has changed.
+    pub fn woken(&mut self) {
+        self.listens = false;
+        self.forget();
+    }
+
+    /// Ask for the answers that [`Member::is_ready`] will give about `sources`, together. Returns whether all are
+    /// there, and nothing has changed since the first.
+    pub fn ask_about(&mut self, sources: &[Source]) -> bool {
+        // An answer can say that something has changed, and then the earlier ones do not count.
+        for _ in 0..sources.len().div_ceil(MAX_SOURCES).saturating_add(2) {
+            if self.does_something || !self.listens {
+                self.listens = false;
+                self.forget();
+            }
+            let missing = sources.iter().filter(|s| !self.known.contains_key(s));
+            let missing: BTreeSet<Source> = missing.copied().take(MAX_SOURCES).collect();
+            if missing.is_empty() {
+                return true;
+            }
+            if !self.listens {
+                self.tell(&Call::WakeMe);
+            }
+            let sources: Vec<Source> = missing.into_iter().collect();
+            let call = Call::AreReady { sources };
+            let ready: Vec<bool> = self.ask(&call);
+            if let Call::AreReady { sources } = call {
+                self.known.extend(sources.into_iter().zip(ready));
+            }
+        }
+        false
     }
 
     pub fn terminal(&mut self) -> Terminal {
@@ -191,12 +272,6 @@ impl<C: Channel> Member<C> {
 
     pub fn set_terminal(&mut self, terminal: Terminal) {
         self.tell(&Call::SetTerminal { terminal });
-    }
-
-    /// Get woken when something changes that a program may wait for, if this returns `seen` again. Else that has
-    /// happened already since then, and the process has to look at what it waits for.
-    pub fn sleep(&mut self, seen: u64) -> u64 {
-        self.ask(&Call::Sleep { seen })
     }
 
     /// Write in pieces with `write`, which returns how much it wrote. The error comes only if nothing was written.
@@ -768,6 +843,8 @@ impl<C: Channel> Processes for Member<C> {
             self.tell(&Call::End { status });
         }
         self.pid = self.lenders.pop().expect("a program that lent its memory");
+        // The children are others.
+        self.forget();
     }
 
     /// Whether there can be another process is up to the host.
