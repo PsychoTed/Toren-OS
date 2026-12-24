@@ -217,6 +217,7 @@ fn changes_something(call: &Call<'_>) -> bool {
         | Call::ReadPipe { .. }
         | Call::WritePipe { .. }
         | Call::Shut { .. }
+        | Call::NameWriters { .. }
         | Call::Add { .. }
         | Call::Take { .. }
         | Call::Listen { .. }
@@ -647,7 +648,8 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                     let received = received?;
                     own.add_all(&received.passed);
                     let data = buf.get(..received.bytes).unwrap_or_default();
-                    Some((data, received.passed, received.rest, received.end))
+                    let rest = (received.from, received.rest);
+                    Some((data, received.passed, rest, received.end))
                 });
                 received.put(out);
             }
@@ -668,7 +670,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 let holds: Vec<Hold> = passed.iter().flat_map(|passed| passed.0.holds()).collect();
                 // The files belong to the pipe from now on.
                 own.remove_all(&holds)?;
-                let written = pipes.write(pipe, data, &mut passed);
+                let written = pipes.write_as(pid, pipe, data, &mut passed);
                 if !matches!(written, Ok(Some(_))) {
                     holds.into_iter().for_each(|hold| own.add(hold));
                 }
@@ -683,6 +685,10 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             Call::Shut { pipe, end } => {
                 own.has_pipe(pipe)?;
                 pipes.shut(pipe, end);
+            }
+            Call::NameWriters { pipe, named } => {
+                own.has(Hold::End(pipe, End::Read))?;
+                pipes.name_writers(pipe, named);
             }
             Call::Lost => {
                 let lost = pipes.lost();

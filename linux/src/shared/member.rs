@@ -589,12 +589,14 @@ impl<C: Channel> Pipes for Member<C> {
     }
 
     fn read(&mut self, pipe: Pipe, buf: &mut [u8]) -> Result<Option<Received>, HostError> {
-        type Answer<'a> = Result<Option<(&'a [u8], Vec<Passed>, usize, bool)>, HostError>;
+        type Answer<'a> =
+            Result<Option<(&'a [u8], Vec<Passed>, (Option<u32>, usize), bool)>, HostError>;
         let len = buf.len() as u64;
         let received = self.ask::<Answer<'_>>(&Call::ReadPipe { pipe, len })?;
-        Ok(received.map(|(data, passed, rest, end)| Received {
+        Ok(received.map(|(data, passed, (from, rest), end)| Received {
             bytes: copy(data, buf),
             passed,
+            from,
             rest,
             end,
         }))
@@ -620,6 +622,10 @@ impl<C: Channel> Pipes for Member<C> {
             passed.clear();
         }
         Ok(written)
+    }
+
+    fn name_writers(&mut self, pipe: Pipe, named: bool) {
+        self.tell(&Call::NameWriters { pipe, named });
     }
 
     fn lost(&mut self) -> Vec<Passed> {

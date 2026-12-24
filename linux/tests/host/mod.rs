@@ -376,6 +376,8 @@ impl Tracee {
 
     /// Copy the memory of `parent`, which has these mappings, into this empty process.
     fn copy_memory(&mut self, parent: i32, memory: &AddressSpace) -> io::Result<()> {
+        const PAGE: u64 = 4096;
+        const CHUNK: u64 = 64 << 20;
         // Reaches also what the programs themselves may not read or write.
         let file = |pid| {
             File::options()
@@ -384,6 +386,7 @@ impl Tracee {
                 .open(format!("/proc/{pid}/mem"))
         };
         let (from, to) = (file(parent)?, file(self.current)?);
+        let touched = File::open(format!("/proc/{parent}/pagemap"))?;
         for Mapping { range, prot, file } in memory.mappings() {
             let len = range.end - range.start;
             match file {
@@ -394,12 +397,18 @@ impl Tracee {
             if file.is_some() {
                 continue;
             }
-            let mut data = vec![0; len as usize];
-            from.read_exact_at(&mut data, range.start)?;
-            // Most of a stack is untouched.
-            for (page, at) in data.chunks(4096).zip((range.start..).step_by(4096)) {
-                if page.iter().any(|b| *b != 0) {
-                    to.write_all_at(page, at)?;
+            // Most of what programs reserve is untouched, and that can be more than this machine has.
+            for start in range.clone().step_by(CHUNK as usize) {
+                let pages = ((range.end - start).min(CHUNK) / PAGE) as usize;
+                let mut state = vec![0; pages * 8];
+                touched.read_exact_at(&mut state, start / PAGE * 8)?;
+                for (state, at) in state.chunks(8).zip((start..).step_by(PAGE as usize)) {
+                    // The page is in memory, or swapped out.
+                    if state[7] & 0xC0 != 0 {
+                        let mut page = [0; PAGE as usize];
+                        from.read_exact_at(&mut page, at)?;
+                        to.write_all_at(&page, at)?;
+                    }
                 }
             }
         }
