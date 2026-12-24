@@ -109,8 +109,7 @@ colour codes. Each run adds a new file. If the log cannot be saved (the ISO on t
 screen says so in red: photograph it.
 
 The driver serves the stick only while the log is written, then stops; the keyboard driver
-starts after it. In Windows the file's date shows as 1980-01-01 (the FAT writer has no wall
-clock yet); the name carries the time.
+starts after it. The file is dated in UTC.
 
 ## Machine name
 
