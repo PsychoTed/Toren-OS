@@ -96,6 +96,9 @@ impl Process {
             prctl::PR_SET_NAME => {
                 let name = self.memory.read_text(host, arg, 16)?;
                 self.thread.name = short_name(&name);
+                if self.thread.number == self.config.pid {
+                    self.introduce(host);
+                }
             }
             prctl::PR_GET_NAME => self.memory.write(host, arg, &self.thread.name)?,
             _ => return Err(Errno::EINVAL),

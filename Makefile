@@ -79,6 +79,14 @@ APP_SERVICES := powerbox
 APP_FEATURES ?=
 USER_TARGET := x86_64-unknown-none
 USER_CARGO_FLAGS ?=
+# Programs that are built with SSE and use the processor's instructions for AES (ADR-0060). Rust's target
+# without an operating system cannot do that, so they are built for musl, with nothing of it linked in.
+SSE_TARGET := x86_64-unknown-linux-musl
+SSE_PROGRAMS := tfs-server
+SSE_RUSTFLAGS := --cfg toren --check-cfg=cfg(toren) -C relocation-model=pie -C panic=abort -C link-self-contained=no \
+	-C linker=rust-lld -C linker-flavor=ld.lld -C default-linker-libraries=no \
+	$(foreach a,-nostdlib -static -pie --no-dynamic-linker -zrelro -znow,-C link-args=$(a))
+user_program = user/target/$(if $(filter $(1),$(SSE_PROGRAMS)),$(SSE_TARGET),$(USER_TARGET))/release/$(1)
 WALLPAPER_THEME := assets/wallpaper/toren-night.toml
 ifeq ($(filter --no-default-features,$(USER_CARGO_FLAGS)),)
 USER_WORKSPACE_PROGRAMS += image-decoder
@@ -113,7 +121,7 @@ SYSTEM_IMAGE := build/system.img
 SYSTEM_SPARSE := build/system.sparse
 QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
-.PHONY: all driver-vm-guest user test-fetch test-updater update-file installer esp-image kernel kernel-selftest iso iso-selftest iso-hwtest img-hwtest run run-selftest run-uefi run-serial check-arm user-arm test-arm run-arm kernel-lint app-docs test test-build-checks metrics metrics-add \
+.PHONY: all driver-vm-guest user user-sse test-fetch test-updater update-file installer esp-image kernel kernel-selftest iso iso-selftest iso-hwtest img-hwtest run run-selftest run-uefi run-serial check-arm user-arm test-arm run-arm kernel-lint app-docs test test-build-checks metrics metrics-add \
         changelog-check changelog-preview changelog-release test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions test-virtual-machine \
         test-virtual-guest-emulated test-driver-vm test-driver-vm-emulated test-driver-vm-wifi clean
 
@@ -122,10 +130,13 @@ all: iso
 kernel:
 	cd kernel && $(KERNEL_CARGO_ENV) cargo build --locked --release --target $(TARGET) --target-dir $(KERNEL_TARGET_DIR) $(if $(KERNEL_FEATURES),--features '$(KERNEL_FEATURES)')
 
-user:
+user: user-sse
 	for p in $(USER_PROGRAMS); do (cd user/$$p && cargo build --locked --release) || exit 1; done
-	RUSTFLAGS='$(USER_RUSTFLAGS)' cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET) --workspace --exclude $(INSTALLER) $(USER_CARGO_FLAGS) $(if $(USER_FEATURES),--features $(USER_FEATURES))
+	RUSTFLAGS='$(USER_RUSTFLAGS)' cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET) --workspace $(addprefix --exclude ,$(INSTALLER) $(SSE_PROGRAMS)) $(USER_CARGO_FLAGS) $(if $(USER_FEATURES),--features $(USER_FEATURES))
 	RUSTFLAGS='$(USER_RUSTFLAGS)' cargo build --locked --manifest-path apps/Cargo.toml --release --target $(USER_TARGET) --workspace $(if $(APP_FEATURES),--features $(APP_FEATURES))
+
+user-sse:
+	RUSTFLAGS='$(SSE_RUSTFLAGS)' cargo $(or $(SSE_CARGO),build) --locked --manifest-path user/Cargo.toml --release --target $(SSE_TARGET) $(addprefix -p ,$(SSE_PROGRAMS)) $(SSE_ARGS)
 
 # What the installer writes on a disk (ADR-0058, step 2), laid out here on the build host as two
 # FAT32 images. The system, for one slot: Limine, limine.conf without the install and update
@@ -143,7 +154,7 @@ esp-image: kernel user driver-vm-guest $(LIMINE_DIR)
 	mcopy -i $(SYSTEM_IMAGE) build/limine-disk.conf ::/boot/limine/limine.conf
 	mcopy -i $(SYSTEM_IMAGE) $(KERNEL) ::/boot/kernel
 	for p in $(USER_PROGRAMS); do mcopy -i $(SYSTEM_IMAGE) user/$$p/target/$(USER_TARGET)/release/$$p ::/boot/user/$$p || exit 1; done
-	for p in $(USER_WORKSPACE_PROGRAMS); do mcopy -i $(SYSTEM_IMAGE) user/target/$(USER_TARGET)/release/$$p ::/boot/user/$$p || exit 1; done
+	mcopy -i $(SYSTEM_IMAGE) $(foreach p,$(USER_WORKSPACE_PROGRAMS),$(call user_program,$p)) ::/boot/user/
 	for p in $(APP_PROGRAMS) $(APP_SERVICES); do mcopy -i $(SYSTEM_IMAGE) apps/target/$(USER_TARGET)/release/$$p ::/boot/user/$$p || exit 1; done
 	$(if $(WALLPAPER_PNG),mcopy -i $(SYSTEM_IMAGE) "assets/wallpaper/$(WALLPAPER_PNG)" ::/boot/user/wallpaper.png)
 	$(if $(WALLPAPER_OVERLAY),mcopy -i $(SYSTEM_IMAGE) "assets/logo/$(WALLPAPER_OVERLAY)" ::/boot/user/overlay.png)
@@ -203,7 +214,7 @@ define make_iso
 	$(wallpaper_config) "$(LIMINE_CONFIG)" | $(apps_config) > $(2)/boot/limine/limine.conf
 	mkdir -p $(2)/boot/user
 	for p in $(USER_PROGRAMS); do cp user/$$p/target/$(USER_TARGET)/release/$$p $(2)/boot/user/ || exit 1; done
-	for p in $(USER_WORKSPACE_PROGRAMS) $(INSTALLER); do cp user/target/$(USER_TARGET)/release/$$p $(2)/boot/user/ || exit 1; done
+	cp $(foreach p,$(USER_WORKSPACE_PROGRAMS) $(INSTALLER),$(call user_program,$p)) $(2)/boot/user/
 	for p in $(APP_PROGRAMS) $(APP_SERVICES); do cp apps/target/$(USER_TARGET)/release/$$p $(2)/boot/user/ || exit 1; done
 	$(if $(WALLPAPER_PNG),cp "assets/wallpaper/$(WALLPAPER_PNG)" $(2)/boot/user/wallpaper.png)
 	$(if $(WALLPAPER_OVERLAY),cp "assets/logo/$(WALLPAPER_OVERLAY)" $(2)/boot/user/overlay.png)
