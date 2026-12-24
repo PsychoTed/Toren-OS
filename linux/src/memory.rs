@@ -1240,7 +1240,7 @@ mod tests {
                 match op {
                     Op::MapLater(addr, len, page, prot) => {
                         let part = Unloaded { offset: page * PAGE, ..whole(node) };
-                        drop(m.map_later(&mut h, Place::Replace(addr), len, prot, part));
+                        let _ = m.map_later(&mut h, Place::Replace(addr), len, prot, part);
                     }
                     Op::Touch(addr) => {
                         let before = later(&m, addr);
