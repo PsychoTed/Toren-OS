@@ -582,6 +582,25 @@ impl Host for Toren {
         Ok(())
     }
 
+    fn can_map_filled(&self) -> bool {
+        true
+    }
+
+    fn map_filled(&mut self, addr: u64, data: &[u8], prot: Protection) -> Result<(), HostError> {
+        let (state, code) = match prot {
+            Protection::Read => (State::ReadOnly, None),
+            Protection::ReadWrite => (State::Writable, None),
+            Protection::ReadExecute => (State::NewCode, Some(self.capabilities.new_code)),
+            Protection::None => return Err(HostError::NotSupported),
+        };
+        // SAFETY: the library gives the program only addresses outside the runtime, and the kernel refuses pages
+        // that are mapped. What code does is the program's own doing, as in `make_code`.
+        unsafe { libtoren::mem_map_filled(addr, data, state == State::Writable, code) }
+            .map_err(host_error)?;
+        self.pages.insert(addr..addr + data.len() as u64, state);
+        Ok(())
+    }
+
     fn map_code(&mut self, addr: u64, len: u64, at: u64, code: &[u8]) -> Result<(), HostError> {
         let range = addr..addr + len;
         let index = self.code.iter().position(|c| *c == range);

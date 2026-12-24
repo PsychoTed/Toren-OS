@@ -8,7 +8,7 @@ use crate::file_calls::{Attributes, HERE, fill};
 use crate::files::Descriptors;
 use crate::fork::{Exec, Fork, Parent};
 use crate::layout::{bytes, words};
-use crate::memory::{PAGE, Place, align_up};
+use crate::memory::{PAGE, Place, Unloaded, align_up};
 use crate::paths::{Found, Location, resolve};
 use crate::signal_calls::Alarm;
 use crate::signals::Signals;
@@ -19,7 +19,7 @@ use crate::threads::Thread;
 use crate::vdso::FastClock;
 use crate::{
     AddressSpace, Clock, ElfError, Errno, Files, Host, HostError, Image, Node, Processes,
-    Protection, Range, Status,
+    Protection, Range, Segment, Status,
 };
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -240,6 +240,17 @@ fn place<'a>(
                 .map_err(map_error)?;
             continue;
         }
+        if let Contents::File(node) = file
+            && let Some(end) = place_later(host, memory, s, start, node)?
+        {
+            let left = start.saturating_add(len).saturating_sub(end);
+            if left > 0 {
+                memory
+                    .map(host, Place::Free(end), left, s.prot)
+                    .map_err(map_error)?;
+            }
+            continue;
+        }
         memory
             .map(host, Place::Free(start), len, Protection::ReadWrite)
             .map_err(map_error)?;
@@ -255,6 +266,33 @@ fn place<'a>(
             .map_err(map_error)?;
     }
     Ok(())
+}
+
+/// Map the pages of a segment at `start` that hold something from the file, to be loaded when the program touches
+/// them. Returns where they end, or `None` if all of the segment has to be loaded now.
+fn place_later(
+    host: &mut impl Host,
+    memory: &mut AddressSpace,
+    s: &Segment,
+    start: u64,
+    node: Node,
+) -> Result<Option<u64>, LoadError> {
+    // The first page can begin before the segment does in the file.
+    let before = s.data_at.saturating_sub(s.start);
+    let Some(offset) = (s.file.start as u64).checked_sub(before) else {
+        return Ok(None);
+    };
+    let zeros_from = s.file.end as u64;
+    let len = align_up(zeros_from.saturating_sub(offset)).ok_or(LoadError::NoSpace)?;
+    let file = Unloaded {
+        node,
+        offset,
+        zeros_from: Some(zeros_from),
+    };
+    let mapped = memory
+        .map_later(host, Place::Free(start), len, s.prot, file)
+        .map_err(map_error)?;
+    Ok(mapped.map(|start| start.saturating_add(len)))
 }
 
 /// Arguments as [`About::args`](crate::About).

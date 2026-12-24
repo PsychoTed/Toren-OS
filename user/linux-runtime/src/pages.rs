@@ -51,8 +51,27 @@ impl FilePages {
 pub struct Pages(BTreeMap<u64, (u64, State)>);
 
 impl Pages {
+    /// Joined with its neighbours if they are the same. What is loaded part by part changes its access in one call then.
     pub fn insert(&mut self, range: Range<u64>, state: State) {
-        self.0.insert(range.start, (range.end, state));
+        self.split(range.start);
+        self.split(range.end);
+        while let Some((&inside, _)) = self.0.range(range.clone()).next() {
+            self.0.remove(&inside);
+        }
+        let Range { mut start, mut end } = range;
+        if let Some((&before, &(until, other))) = self.0.range(..start).next_back()
+            && until == start
+            && other == state
+        {
+            start = before;
+        }
+        if let Some(&(until, other)) = self.0.get(&end)
+            && other == state
+        {
+            self.0.remove(&end);
+            end = until;
+        }
+        self.0.insert(start, (end, state));
     }
 
     /// Make a range begin at `at` if one contains it.
@@ -133,6 +152,22 @@ mod tests {
         let part = pages.file_at(0x10_1fff).unwrap();
         assert_eq!(part.offset(0x10_1000), 0x4000);
         assert_eq!(pages.files().len(), 3);
+    }
+
+    #[test]
+    fn the_same_parts_are_joined() {
+        let mut pages = Pages::default();
+        for (start, state) in [(0x1000, Writable), (0x3000, Writable), (0x4000, Reserved)] {
+            pages.insert(start..start + 0x1000, state);
+        }
+        pages.insert(0x2000..0x3000, Writable);
+        // In the middle of what is one range now.
+        pages.insert(0x2000..0x3000, Writable);
+        let all: Vec<_> = pages.all().collect();
+        assert_eq!(
+            all,
+            [(0x1000..0x4000, Writable), (0x4000..0x5000, Reserved)]
+        );
     }
 
     #[test]

@@ -505,7 +505,7 @@ impl Process {
         self.end_other_threads(host);
         let empty = AddressSpace::new(self.config.space.clone(), &self.config.reserved);
         let old = core::mem::replace(&mut self.memory, empty);
-        for Mapping { range, .. } in old.mappings() {
+        for Mapping { range, .. } in old.mappings().filter(|mapping| mapping.loaded) {
             host.unmap(range.start, range.end.saturating_sub(range.start))?;
         }
         old.each_file(|node| host.files().release(node));
