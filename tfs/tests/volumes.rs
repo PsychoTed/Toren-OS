@@ -15,8 +15,10 @@ use tfs::tree::{Key, TreeError};
 const POOL: [u8; 16] = [0x31; 16];
 const DEV: [u8; 16] = [0x32; 16];
 
+/// The `i`th salt: the same in every run, from the seeded generator.
 fn salt(i: u8) -> [u8; SALT_SIZE] {
-    [i; SALT_SIZE]
+    let mut rng = SimRng::new(u64::from(i));
+    core::array::from_fn(|_| rng.next_u64() as u8)
 }
 
 fn uuid(i: u8) -> [u8; 16] {
