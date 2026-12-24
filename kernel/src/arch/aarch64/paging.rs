@@ -1008,10 +1008,10 @@ impl UserTables {
             return Ok(Share::Nothing);
         }
         let phys = e & ADDR;
-        if !frame::share(phys) {
+        let writes = e & AP_READONLY == 0;
+        if !frame::share(phys, writes || e & WRITABLE != 0) {
             return Err(MapError::OutOfMemory);
         }
-        let writes = e & AP_READONLY == 0;
         let entry = e | SHARED | AP_READONLY | if writes { WRITABLE } else { 0 };
         // An executable page has its instructions already: nobody writes to it.
         if let Err(error) = copy.add_leaf(virt, entry, || {}) {
@@ -1127,6 +1127,13 @@ impl UserTables {
         };
         leaf.store(page | bits, Ordering::Release);
         publish();
+    }
+
+    /// The physical page at `virt` that `frame::let_write` has to be asked about before the program may get the
+    /// right to write to it: one that other processes may have too, and that this one may not write to.
+    pub fn asks_to_write(&self, virt: u64) -> Option<u64> {
+        let e = self.leaf(virt)?.load(Ordering::Acquire);
+        (e & UNTOUCHED == 0 && e & (SHARED | WRITABLE) == SHARED).then_some(e & ADDR)
     }
 
     /// The leaf entry for `virt`, if every table on the way exists.
