@@ -14,6 +14,7 @@ mod tests;
 mod windows;
 mod wire;
 
+pub use crate::system_files::{add_entry, enter, is_system};
 pub use group::{BadRequest, Group, HasOpenFiles};
 pub use member::{Channel, Member};
 pub use memory::{Memory, is_in_memory};

@@ -6,10 +6,10 @@ use crate::calls::{Reply, int, short_name};
 use crate::files::Hold;
 use crate::memory::{AddressSpace, Mapping, PAGE};
 use crate::paths::{Found, Location, allowed, resolve};
-use crate::process::{ARGUMENT_SHARE, Contents, Loadable, Texts};
+use crate::process::{ARGUMENT_SHARE, Contents, Loadable, Texts, joined};
 use crate::signals::{Detail, Info};
 use crate::{
-    Bases, Children, Errno, ExtendedState, Files, Host, HostError, Image, Kind, LoadError,
+    Bases, Children, Clock, Errno, ExtendedState, Files, Host, HostError, Image, Kind, LoadError,
     NetSocket, Node, Outcome, Process, Processes, Registers, Source, Status, Target,
 };
 use alloc::boxed::Box;
@@ -344,6 +344,8 @@ impl Process {
         child.signals = self.signals.clone().child();
         child.alone(pid);
         child.parent = None;
+        child.started = host.now(Clock::Monotonic);
+        child.introduce(host);
         let Fork {
             stack,
             child_tid,
@@ -493,6 +495,7 @@ impl Process {
         // No way back from here. The files are needed until the program is in memory.
         exec.files().for_each(|file| host.files().hold(file));
         self.name = name;
+        self.args = joined(&exec.args);
         self.thread.name = short_name(&exec.path);
         if self.parent.is_some() {
             // The memory belongs to another program that goes on with it.
@@ -515,6 +518,7 @@ impl Process {
         exec.release(host);
         match replaced {
             Ok(new) => {
+                self.introduce(host);
                 *registers = new;
                 Outcome::Continue
             }
