@@ -237,7 +237,7 @@ a new flower for each click), `weston-smoke` (smoke that follows the mouse) and 
 
 * At most four windows of Linux programs at a time, all programs together. The next one is closed at once, and the terminal says why.
 * What is transparent is black.
-* Programs with GTK have two title bars, Toren's and their own.
+* Programs that put buttons in a title bar of their own, as many with GTK do, have two title bars: Toren's and their own.
 * When the desktop's scale is not a whole number of hundreds of percent, the picture is stretched and not quite sharp.
 * A program that changes the size of its window itself is cut off at the window's edge.
 * Requests to maximize, minimize or move the window from inside the program do nothing.
@@ -251,7 +251,7 @@ a new flower for each click), `weston-smoke` (smoke that follows the mouse) and 
 * The pointer keeps Toren's shape: the picture that a program sets for it is not shown.
 
 It has what a program needs for ordinary windows with pictures in shared memory: `wl_compositor`, `wl_shm`, `wl_output`, `wl_seat` (mouse and keyboard), `wl_subcompositor` (parts of a window with pictures of their own), `wl_data_device_manager` (the clipboard),
-`xdg_wm_base` and `zxdg_decoration_manager_v1`. The frame around a window is always Toren's
+`xdg_wm_base`, `zxdg_decoration_manager_v1` and, for GTK, the older `org_kde_kwin_server_decoration_manager`. The frame around a window is always Toren's
 ([ADR-0024](adr/0024-window-decorations.md)). Missing, roughly in the order in which programs need it:
 
 * dragging between programs, and what is only selected and pasted with the middle button (`zwp_primary_selection_device_manager_v1`),

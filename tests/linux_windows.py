@@ -173,8 +173,9 @@ def test_gtk(toren):
         """Where the first long row of the colour begins."""
         return lambda s: next(s.rows(colour, row), None)
 
-    left, top = toren.wait_until("A window of a GTK program", place(BEFORE))
-    x, y = toren.wait_until("Its text field", place(FIELD_TEXT))
+    toren.wait_until("A window of a GTK program", place(BEFORE))
+    # At the top of the window: GTK draws no title bar over it.
+    left, top = x, y = toren.wait_until("Its text field", place(FIELD_TEXT))
     toren.click(x + 200, y + 15)
     for key in "hello":
         toren.key(key)
@@ -187,8 +188,8 @@ def test_gtk(toren):
     x, y = toren.wait_until("Its button", place(BUTTON))
     toren.click(x + 200, y + 15)
     toren.wait_until("It was pressed", place(PRESSED_BUTTON))
-    # Its own, in the bar that GTK draws.
-    toren.click(left + GTK_WIDTH - 17, top - 52)
+    # The only bar is Toren's, right above the text field.
+    toren.click(left + GTK_WIDTH - CLOSE, top - BAR)
     toren.wait_until("The window closed", lambda s: s.count(PRESSED_BUTTON) == 0)
 
     toren.click(*TERMINAL)
