@@ -212,6 +212,9 @@ of the shipped kernel (when decided: 380 KiB with self-tests, 272 KiB without).
 
 - **Multiple cores:** each case has a core count (`-smp`). Self-tests run with 4, 2 and 1 core,
   `stress-bios` runs `test=stress` (threads on all cores for 3 s, shared lock, allocations) with 4.
+  The self-test `many_threads` fills the thread table with 448 threads that wait for the same thing. Some give up by
+  themselves and the others are woken together; a program cannot start meanwhile, but the kernel can start a thread. Its line
+  shows what a switch and a wake cost with few and with many threads, for information.
   The self-test `spawn_smp` creates and exits threads from all cores simultaneously and checks that
   no stack was freed while a core stood on it, `tlb_shootdown` that another core forgets an
   old mapping.
@@ -937,7 +940,7 @@ one before it left, shows that ordinary tools work; BusyBox (GPL) is only run, f
 `busybox-static`. `signals` prints what signal handlers see and how waits end, and `pipes` what pipes
 answer. `timers` does it for `timerfd`, `watching` for `inotify`, `asking` for calls about users, priorities and locked memory,
 `processes` for `fork`, `wait4`, `execve`, groups and the signals between programs, and
-`threads` for threads, `futex` and signals to one thread, `sockets` for pairs of sockets, `eventfd`, `select` and
+`threads` for threads (also 200 at once), `futex` and signals to one thread, `sockets` for pairs of sockets, `eventfd`, `select` and
 `epoll`, `names` for sockets that programs find by name, `packets` for sockets that keep messages apart, `memfd` for files in memory and what programs seal them against, `locks` for file locks, among them four programs that add to one number under a lock. About 40 lines of
 BusyBox shell (pipelines, background jobs, traps, scripts) run on top of that. Then come programs as Ubuntu
 ships them: Bash scripts with coreutils, `find`, `tar` and Perl, and Python with `subprocess` and with four
