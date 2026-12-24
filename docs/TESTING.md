@@ -10,7 +10,7 @@ Rule: a milestone in [ROADMAP.md](ROADMAP.md) is complete when its tests exist a
 
 - **`make test`** runs 105 QEMU cases (`CASES` in `tests/run.sh`), without graphics: BIOS and UEFI,
   1–20 cores, the self-test kernel with 75 self-tests and the release kernel, crash and fault-injection
-  cases, user-mode drivers (xHCI, virtio-blk, AHCI), TFS on disk, the installer (its encrypted disk is then read back from the host with `tfs-recovery`), power off and restart.
+  cases, user-mode drivers (xHCI, virtio-blk, AHCI), TFS on disk, the installer (its encrypted disk is then read back from the host with `tfs-recovery`), signed update files (`update-file`, which boots four times on its own, [INSTALLER.md](INSTALLER.md) "Update files"), power off and restart.
   See the next section. The graphical session is checked against QEMU framebuffer dumps by
   `user/check-gui-control.py` (user workflow).
 - `selftest` in the shell (self-test kernel only) runs the same self-tests by hand.
@@ -935,9 +935,10 @@ of the address space equal to what the host really mapped, over random sequences
 runs leave (kind, permissions, contents). A row of about 75 BusyBox commands, each starting with what the
 one before it left, shows that ordinary tools work; BusyBox (GPL) is only run, from the package
 `busybox-static`. `signals` prints what signal handlers see and how waits end, and `pipes` what pipes
-answer. `timers` does it for `timerfd`, `watching` for `inotify`, `processes` for `fork`, `wait4`, `execve`, groups and the signals between programs, and
+answer. `timers` does it for `timerfd`, `watching` for `inotify`, `asking` for calls about users, priorities and locked memory,
+`processes` for `fork`, `wait4`, `execve`, groups and the signals between programs, and
 `threads` for threads, `futex` and signals to one thread, `sockets` for pairs of sockets, `eventfd`, `select` and
-`epoll`, `names` for sockets that programs find by name, `memfd` for files in memory and what programs seal them against, `locks` for file locks, among them four programs that add to one number under a lock. About 40 lines of
+`epoll`, `names` for sockets that programs find by name, `packets` for sockets that keep messages apart, `memfd` for files in memory and what programs seal them against, `locks` for file locks, among them four programs that add to one number under a lock. About 40 lines of
 BusyBox shell (pipelines, background jobs, traps, scripts) run on top of that. Then come programs as Ubuntu
 ships them: Bash scripts with coreutils, `find`, `tar` and Perl, and Python with `subprocess` and with four
 processes and with threads that write to one SQLite database, Python's `asyncio` with ten connections at a time and servers

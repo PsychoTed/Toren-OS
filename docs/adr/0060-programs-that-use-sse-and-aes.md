@@ -1,6 +1,6 @@
 # ADR-0060: Programs that use SSE and the processor's AES
 
-- **Status:** Proposal
+- **Status:** Decided (John, 2026-12-24)
 - **Type:** Build, performance, dependencies
 - **Supplements:** [ADR-0001](0001-stable-rust.md) (stable Rust), [ADR-0059](0059-tls-for-programs.md) (cryptography for TLS)
 - **Date:** 2026-12-24

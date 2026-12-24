@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! A log saved on a USB stick (ADR-0046 section 4): `log save` and the hardware test
-//! (docs/HWTEST.md). It becomes a new file in the root of the partition named `TOREN-LOGS`.
+//! Files on USB sticks. A log saved (ADR-0046 section 4): `log save` and the hardware test
+//! (docs/HWTEST.md) make a new file in the root of the partition named `TOREN-LOGS`. An update file
+//! read (ADR-0058 step 3): [`read_update`].
 //!
 //! No other disk can be reached. The only driver here is `xhci-driver storage`, which has nothing
 //! but a USB controller. On it sits a `part-server` of its own, which never writes to a partition
@@ -14,6 +15,7 @@
 
 use crate::cap::{Endpoint, Object, Table, rights};
 use crate::fs::{RETIRE_WAIT_MS, module, wait_retired};
+use crate::mm::frame::Account;
 use crate::mm::memobj::MemObject;
 use crate::mm::tryarc::TryArc;
 use crate::mm::{PAGE_SIZE, phys_to_virt};
@@ -38,6 +40,10 @@ const MAX_DISKS: usize = 8;
 const NONE_HERE: ExitStatus = ExitStatus::Exited(3);
 /// `fsread` when the disk has two of them.
 const TWO_HERE: ExitStatus = ExitStatus::Exited(4);
+/// `fsread findupdate`: this and the file's size in pages (`UPDATE_FOUND` there).
+const FOUND: u32 = 1 << 16;
+/// A whole system from a slow stick.
+const UPDATE_WAIT_MS: u64 = 20 * 60_000;
 
 /// Why there is no file.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -50,6 +56,8 @@ pub enum Trouble {
     NoAnswer,
     Busy,
     UsbOff,
+    NoUpdate,
+    TwoUpdates,
 }
 use Trouble::{NoAnswer, NoPartition, Other, TwoPartitions, Unusable};
 
@@ -61,8 +69,10 @@ impl Trouble {
             TwoPartitions => "two partitions are named TOREN-LOGS",
             Unusable => "the USB stick could not be used (the lines above say why)",
             NoAnswer => "the USB stick did not answer in time",
-            Trouble::Busy => "a log is being saved already",
+            Trouble::Busy => "a log is being saved or an update installed already",
             Trouble::UsbOff => "USB is off in this boot entry",
+            Trouble::NoUpdate => "no USB stick has a file named toren.update",
+            Trouble::TwoUpdates => "there is more than one file named toren.update",
         }
     }
 
@@ -76,6 +86,8 @@ impl Trouble {
             NoAnswer => 4,
             Trouble::Busy => 5,
             Trouble::UsbOff => 6,
+            Trouble::NoUpdate => 7,
+            Trouble::TwoUpdates => 8,
         }
     }
 }
@@ -88,7 +100,22 @@ impl core::fmt::Display for Trouble {
 
 const NO_MEMORY: Trouble = Other("no memory");
 
-static SAVING: Mutex<bool> = Mutex::new(false);
+static IN_USE: Mutex<bool> = Mutex::new(false);
+
+/// While it exists nobody else saves a log or installs an update.
+pub struct Turn(());
+
+impl Turn {
+    pub fn take() -> Result<Turn, Trouble> {
+        if core::mem::replace(&mut *IN_USE.lock(), true) { Err(Trouble::Busy) } else { Ok(Turn(())) }
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        *IN_USE.lock() = false;
+    }
+}
 
 /// `<machine>-<YYYYMMDD>-<HHMMSS>.txt`, by the machine's own clock.
 pub fn file_name(machine: &str) -> String {
@@ -104,19 +131,16 @@ pub fn save(text: &MemObject, len: u64) -> Result<String, Trouble> {
     if len == 0 || len > MAX_BYTES || len > text.pages().saturating_mul(PAGE_SIZE) {
         return Err(Other("the log is empty or too large"));
     }
-    if core::mem::replace(&mut *SAVING.lock(), true) {
-        return Err(Trouble::Busy);
-    }
+    let _turn = Turn::take()?;
     let machine = crate::smbios::read().map_or(String::from("unknown"), |id| id.machine_id);
     let name = file_name(&machine);
-    let result = copy(len, |index, page| {
+    copy(len, |index, page| {
         // SAFETY: `text` is alive and has the page (its size is checked above). Its owner may write
         // to it meanwhile, which only changes what the copy holds.
         unsafe { core::ptr::copy_nonoverlapping(phys_to_virt(text.frame(index)), page, PAGE_SIZE as usize) }
     })
-    .and_then(|log| without_usb_input(|| write(&name, len, &log)));
-    *SAVING.lock() = false;
-    result.map(|()| name)
+    .and_then(|log| without_usb_input(|| write(&name, len, &log)))
+    .map(|()| name)
 }
 
 /// The hardware test: before the USB keyboard's driver has started.
@@ -134,7 +158,7 @@ pub fn save_bytes(name: &str, text: &[u8]) -> Result<(), Trouble> {
 /// A new memory object with room for `len` bytes, its pages filled by `fill`.
 fn copy(len: u64, fill: impl Fn(u64, *mut u8)) -> Result<TryArc<MemObject>, Trouble> {
     let pages = len.div_ceil(PAGE_SIZE).max(1);
-    let object = MemObject::create(crate::mm::frame::Account::Kernel, pages, &Arc::new(AtomicU64::new(0)), 0, pages).map_err(|_| NO_MEMORY)?;
+    let object = MemObject::create(Account::Kernel, pages, &Arc::new(AtomicU64::new(0)), 0, pages).map_err(|_| NO_MEMORY)?;
     for index in 0..pages {
         // No capability or mapping of the object exists yet.
         fill(index, phys_to_virt(object.frame(index)));
@@ -155,27 +179,62 @@ fn without_usb_input<T>(f: impl FnOnce() -> Result<T, Trouble>) -> Result<T, Tro
     result
 }
 
-/// Look at every USB disk, then write to the one that has the partition. Two of them are an
-/// error: it would be a guess which one is meant.
 fn write(name: &str, len: u64, log: &TryArc<MemObject>) -> Result<(), Trouble> {
+    let (address, disk, _) = find("findlog")?;
+    let log = memory_grant("log", log, 0);
+    match on_disk(address, disk, &alloc::format!("putlog {len} {name}"), Some(log), WRITE_WAIT_MS)? {
+        Outcome::Done(_) => Ok(()),
+        _ => Err(Other("the USB stick was changed")),
+    }
+}
+
+/// The one file `toren.update` in the root of a partition on any USB disk (user/fsread), read into
+/// memory that no program has. Zeros follow it to the end of its last page.
+pub fn read_update(_turn: &Turn) -> Result<TryArc<MemObject>, Trouble> {
+    let read = || {
+        let (address, disk, pages) = find("findupdate")?;
+        // For a program, so it may not take the memory that is kept for the system.
+        let file = MemObject::create(Account::Apps, pages.into(), &Arc::new(AtomicU64::new(0)), 0, pages.into())
+            .map_err(|_| NO_MEMORY)?;
+        let room = memory_grant("file", &file, rights::WRITE);
+        match on_disk(address, disk, "readupdate", Some(room), UPDATE_WAIT_MS)? {
+            Outcome::Done(_) => Ok(file),
+            _ => Err(Other("the USB stick was changed")),
+        }
+    };
+    without_usb_input(read).map_err(|why| match why {
+        NoPartition => Trouble::NoUpdate,
+        TwoPartitions => Trouble::TwoUpdates,
+        why => why,
+    })
+}
+
+/// `object` for `fsread`, to read and with `more`.
+fn memory_grant(name: &'static str, object: &TryArc<MemObject>, more: u32) -> Grant<'static> {
+    Grant { name, object: Object::Memory(object.clone()), rights: rights::READ | rights::MAP | more, under: None, flags: 0 }
+}
+
+/// Look at every USB disk with `command`: the one that has what it looks for, and what `fsread` said
+/// about it. Two of them are an error: it would be a guess which one is meant.
+fn find(command: &str) -> Result<(Address, usize, u32), Trouble> {
     let mut place = None;
     let mut trouble = None;
     for address in crate::arch::pci::xhci_controllers() {
         for disk in 0..=MAX_DISKS {
             if disk == MAX_DISKS {
-                crate::println!("Log: only the first {MAX_DISKS} USB disks of a controller are looked at");
+                crate::println!("USB: only the first {MAX_DISKS} USB disks of a controller are looked at");
                 break;
             }
-            match on_disk(address, disk, "findlog", None, FIND_WAIT_MS) {
-                Ok(Outcome::Done) if place.is_some() => return Err(TwoPartitions),
+            match on_disk(address, disk, command, None, FIND_WAIT_MS) {
+                Ok(Outcome::Done(_)) if place.is_some() => return Err(TwoPartitions),
                 Ok(Outcome::TwoPartitions) => return Err(TwoPartitions),
-                Ok(Outcome::Done) => place = Some((address, disk)),
+                Ok(Outcome::Done(said)) => place = Some((address, disk, said)),
                 Ok(Outcome::NoPartition) => {}
                 Ok(Outcome::NoDisk) => break,
                 // A disk that does not work must not hide one that does.
                 Err(why) => {
                     crate::println!(
-                        "Log: USB disk {disk} at {:04x}:{:02x}:{:02x}.{}: {why}",
+                        "USB: disk {disk} at {:04x}:{:02x}:{:02x}.{}: {why}",
                         address.0, address.1, address.2, address.3
                     );
                     trouble = Some(why);
@@ -183,15 +242,12 @@ fn write(name: &str, len: u64, log: &TryArc<MemObject>) -> Result<(), Trouble> {
             }
         }
     }
-    let (address, disk) = place.ok_or(trouble.unwrap_or(NoPartition))?;
-    match on_disk(address, disk, &alloc::format!("putlog {len} {name}"), Some(log), WRITE_WAIT_MS)? {
-        Outcome::Done => Ok(()),
-        _ => Err(Other("the USB stick was changed")),
-    }
+    place.ok_or(trouble.unwrap_or(NoPartition))
 }
 
 enum Outcome {
-    Done,
+    /// With what `fsread` said about it: for `findupdate` the file's size in pages.
+    Done(u32),
     NoPartition,
     TwoPartitions,
     NoDisk,
@@ -203,7 +259,7 @@ fn on_disk(
     address: Address,
     disk: usize,
     command: &str,
-    log: Option<&TryArc<MemObject>>,
+    memory: Option<Grant<'static>>,
     wait_ms: u64,
 ) -> Result<Outcome, Trouble> {
     let raw = endpoint()?;
@@ -218,7 +274,7 @@ fn on_disk(
     )
     .map_err(|_| Other("USB driver not started"))?;
     let result = match until_serving(&driver, &raw) {
-        Ok(()) => through_partitions(&raw, raw_holder, command, log, wait_ms),
+        Ok(()) => through_partitions(&raw, raw_holder, command, memory, wait_ms),
         Err(Some(NONE_HERE)) => Ok(Outcome::NoDisk),
         Err(Some(_)) => Err(Unusable),
         Err(None) => {
@@ -251,7 +307,7 @@ fn through_partitions(
     raw: &TryArc<Endpoint>,
     raw_holder: Table,
     command: &str,
-    log: Option<&TryArc<MemObject>>,
+    memory: Option<Grant<'static>>,
     wait_ms: u64,
 ) -> Result<Outcome, Trouble> {
     let (block, read, fat) = (endpoint()?, endpoint()?, endpoint()?);
@@ -278,10 +334,7 @@ fn through_partitions(
         Grant { under: Some((&holder, read_send)), ..grant("block-ro", &read, send) },
         Grant { under: Some((&holder, fat_send)), ..grant("block-fat", &fat, send) },
     ]);
-    if let Some(log) = log {
-        let object = Object::Memory(log.clone());
-        grants.push(Grant { name: "log", object, rights: rights::READ | rights::MAP, under: None, flags: 0 });
-    }
+    grants.extend(memory);
     let status = module("fsread")
         .map_err(|_| Other("fsread module missing"))
         .and_then(|fsread| start_module(fsread, command, &grants).map_err(|_| Other("fsread not started")))
@@ -301,7 +354,8 @@ fn through_partitions(
     }
     end(&server);
     match status? {
-        Some(ExitStatus::Exited(0)) => Ok(Outcome::Done),
+        Some(ExitStatus::Exited(0)) => Ok(Outcome::Done(0)),
+        Some(ExitStatus::Exited(found @ FOUND..)) => Ok(Outcome::Done(found.saturating_sub(FOUND))),
         Some(NONE_HERE) => Ok(Outcome::NoPartition),
         Some(TWO_HERE) => Ok(Outcome::TwoPartitions),
         Some(_) => Err(Unusable),

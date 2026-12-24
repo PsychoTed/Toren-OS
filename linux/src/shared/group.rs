@@ -6,8 +6,8 @@ use super::wire::{Call, Wire};
 use crate::files::Hold;
 use crate::ram::{OpenFiles, PipeTable, ProgramTable};
 use crate::{
-    Address, Connect, Connection, End, FileEvent, Files, HostError, LockOwner, Node, PairNumber,
-    Passed, Pipe, Pipes, Side, Source, Status, Terminal, Watching,
+    Address, Connect, Connection, End, FileEvent, Files, HostError, LockOwner, MAX_MESSAGE, Node,
+    PairNumber, Passed, Pipe, Pipes, Side, Source, Status, Terminal, Watching,
 };
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -164,7 +164,7 @@ fn changes_something(call: &Call<'_>) -> bool {
         | Call::FindLock { .. }
         | Call::Sync
         | Call::Space
-        | Call::CreatePipe
+        | Call::CreatePipe { .. }
         | Call::PipeState { .. }
         | Call::Peek { .. }
         | Call::Lost
@@ -550,8 +550,8 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             Call::Sync => files.sync().put(out),
             Call::Space => files.space().put(out),
 
-            Call::CreatePipe => {
-                let pipe = pipes.create();
+            Call::CreatePipe { flow } => {
+                let pipe = pipes.create(flow);
                 if let Ok(pipe) = pipe {
                     own.add(Hold::End(pipe, End::Read));
                     own.add(Hold::End(pipe, End::Write));
@@ -570,7 +570,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                     let received = received?;
                     own.add_all(&received.passed);
                     let data = buf.get(..received.bytes).unwrap_or_default();
-                    Some((data, received.passed, received.rest))
+                    Some((data, received.passed, received.rest, received.end))
                 });
                 received.put(out);
             }
@@ -580,7 +580,12 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 mut passed,
             } => {
                 own.has(Hold::End(pipe, End::Write))?;
-                if data.is_empty() {
+                let allowed = if pipes.has_messages(pipe) {
+                    0..=MAX_MESSAGE
+                } else {
+                    1..=usize::MAX
+                };
+                if !allowed.contains(&data.len()) {
                     return Err(BadRequest);
                 }
                 let holds: Vec<Hold> = passed.iter().flat_map(|passed| passed.0.holds()).collect();
@@ -632,11 +637,11 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 own.has(Hold::Counter(counter))?;
                 pipes.take_rings(counter, now).put(out);
             }
-            Call::Bind { address } => {
+            Call::Bind { address, flow } => {
                 if address == Address::WindowServer {
                     return Err(BadRequest);
                 }
-                let listener = pipes.bind(address);
+                let listener = pipes.bind(address, flow);
                 listener.iter().for_each(|l| own.add(Hold::Listener(*l)));
                 listener.put(out);
             }
@@ -653,8 +658,12 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 pipes.stop_listening(listener);
             }
             Call::Listener { listener } => pipes.listener(listener).put(out),
-            Call::Connect { address, from } => {
-                let connected = pipes.connect(&address, from);
+            Call::Connect {
+                address,
+                flow,
+                from,
+            } => {
+                let connected = pipes.connect(&address, flow, from);
                 if let Ok(Connect::Done(connection)) = &connected {
                     own.add_connection(connection);
                 }

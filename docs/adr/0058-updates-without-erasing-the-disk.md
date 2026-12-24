@@ -1,6 +1,6 @@
 # ADR-0058: An installed Toren is updated without erasing the disk
 
-- **Status:** Decided (John, 2026-12-23): the design and its order, starting with step 1. Still open before step 3: that a running Toren may write the other slot (section 4), and who holds the signing keys (section 5)
+- **Status:** Decided (John, 2026-12-23): the design and its order, starting with step 1. Decided before step 3 (John, 2026-12-24): a running Toren may write the slot it does not run from, after the user has approved each time (section 4), and John alone keeps the private signing key, offline on a USB stick (section 5)
 - **Type:** Architecture, security policy
 - **Supplements:** [ADR-0005](0005-limine.md), [ADR-0009](0009-post-quantum-cryptography.md), [ADR-0038](0038-filesystem-layout-and-volume-names.md) section 3, [BOOT.md](../BOOT.md) "A/B updates"
 - **Date:** 2026-12-23
@@ -112,7 +112,7 @@ Toren takes no snapshot of the user's files that it would restore by itself. Goi
 | Where the update runs | May write | Right |
 |---|---|---|
 | Started from a USB stick, entry "Update Toren OS" | The system partitions of one disk that already has Toren | After the user has typed the code shown for that disk, as in the installer |
-| In the running Toren (step 3) | Only the slot that is not running, and the 512 bytes that choose the slot | One program, `updater`, has the endpoint. After the user has confirmed that update by name |
+| In the running Toren (step 3) | Only the slot that is not running, and the 512 bytes that choose the slot | Decided (John, 2026-12-24): one program, `updater`, only that slot, only signed files, and only after the user has approved that update. Every time |
 
 - The partition server enforces this, not the updater. The kernel tells it which partition the running system came from
   (Limine reports it), and it refuses that one, TFS and every partition that is not Toren's.
@@ -134,7 +134,9 @@ An update is one file: the manifest, its signatures, and the system image.
 - **Older versions:** the updater refuses a version older than the running one. The user can still choose an older one
   when started from a stick, down to the *lowest security version*. That number is kept on the encrypted disk and is raised only when a
   release closes a serious hole (BOOT.md, "Versions").
-- **Keys:** the public keys are built into the system. The private keys are made and kept on a computer or stick
+- **Keys:** the public keys are built into the system. Decided (John, 2026-12-24): John makes and keeps the private key himself,
+  offline on a USB stick. Whoever writes the code, a person or an AI, never makes, sees or stores it. Tests use a key of their own, made for the run,
+  which a release build does not trust. The private keys are made and kept on a computer or stick
   that is not online, never in GitHub or its build machines, and with a copy on paper or a second stick. The next key is announced in a
   release signed by the present one. An owner who builds Toren themself can add a key of their own (principle 5).
 
@@ -183,6 +185,15 @@ updates close the way through the network and through a forged file. The way thr
      or converted disks. Two things follow: `update` must then be able to write to the Toren partition, which it cannot today (the user would
      type the password), and a stick grows by the same 400 MB. Not built, and not decided.
 3. **Signed update files, installed from the running Toren.** Nothing may write a slot from the running system before the signatures are checked.
+   *Built 2026-12-24:* [INSTALLER.md](../INSTALLER.md), "Update files". Differences from the text above, and what is left:
+   - The user confirms with a short code that is new each time, below the name, date and commit of both versions, instead of typing a name.
+   - The partition server changes the menu itself, when `updater` begins and when it is done. `updater` has no access to the start partition.
+   - The whole file is read into memory first, and `updater` gets only that memory. So the stick cannot change it between check and write, and the
+     program that decides never talks to a USB device. It costs about 60 MB of memory while it runs.
+   - While the running version is on trial nothing is written, since the other slot holds the only version that is known to work.
+   - *Not built:* the lowest security version is only compared with the running version's, not yet kept on the encrypted disk. It
+     matters when a user goes back to the previous version and installs from there, and has to be there before the number is first raised.
+   - *Not done:* no public key is in the source yet, so a Toren built today trusts no update file and says so.
 4. **The network.**
 5. **Verified boot, and return after failed starts without a key press** (0.8).
 

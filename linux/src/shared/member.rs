@@ -6,9 +6,9 @@ use super::wire::{Call, Wire};
 use crate::files::Hold;
 use crate::{
     Address, Children, Connect, Connection, Counter, CounterState, End, Entry, FileEvent, Files,
-    HostError, Info, Kind, Listener, ListenerState, Lock, LockOwner, Metadata, Node, OpenFile,
-    OpenState, Opened, PairChange, PairNumber, PairState, Passed, Peer, Pipe, PipeState, Pipes,
-    Processes, Received, Session, Side, Source, Status, Target, Terminal, Timer, Watcher,
+    Flow, HostError, Info, Kind, Listener, ListenerState, Lock, LockOwner, Metadata, Node,
+    OpenFile, OpenState, Opened, PairChange, PairNumber, PairState, Passed, Peer, Pipe, PipeState,
+    Pipes, Processes, Received, Session, Side, Source, Status, Target, Terminal, Timer, Watcher,
     WatcherState, Watching,
 };
 use alloc::collections::BTreeMap;
@@ -580,8 +580,8 @@ impl<C: Channel> Pipes for Member<C> {
         self.tell(&Call::ChangePair { pair, change });
     }
 
-    fn create(&mut self) -> Result<Pipe, HostError> {
-        self.ask(&Call::CreatePipe)
+    fn create(&mut self, flow: Flow) -> Result<Pipe, HostError> {
+        self.ask(&Call::CreatePipe { flow })
     }
 
     fn state(&mut self, pipe: Pipe) -> PipeState {
@@ -589,13 +589,14 @@ impl<C: Channel> Pipes for Member<C> {
     }
 
     fn read(&mut self, pipe: Pipe, buf: &mut [u8]) -> Result<Option<Received>, HostError> {
-        type Answer<'a> = Result<Option<(&'a [u8], Vec<Passed>, usize)>, HostError>;
+        type Answer<'a> = Result<Option<(&'a [u8], Vec<Passed>, usize, bool)>, HostError>;
         let len = buf.len() as u64;
         let received = self.ask::<Answer<'_>>(&Call::ReadPipe { pipe, len })?;
-        Ok(received.map(|(data, passed, rest)| Received {
+        Ok(received.map(|(data, passed, rest, end)| Received {
             bytes: copy(data, buf),
             passed,
             rest,
+            end,
         }))
     }
 
@@ -674,8 +675,8 @@ impl<C: Channel> Pipes for Member<C> {
         self.tell(&Call::Release(Hold::Counter(counter)));
     }
 
-    fn bind(&mut self, address: Address) -> Result<Listener, HostError> {
-        self.ask(&Call::Bind { address })
+    fn bind(&mut self, address: Address, flow: Flow) -> Result<Listener, HostError> {
+        self.ask(&Call::Bind { address, flow })
     }
 
     fn listen(&mut self, listener: Listener, backlog: u32, peer: Peer) {
@@ -694,10 +695,14 @@ impl<C: Channel> Pipes for Member<C> {
         self.ask(&Call::Listener { listener })
     }
 
-    fn connect(&mut self, address: &Address, from: Peer) -> Result<Connect, HostError> {
+    fn connect(&mut self, address: &Address, flow: Flow, from: Peer) -> Result<Connect, HostError> {
         self.windows |= *address == Address::WindowServer;
         let address = address.clone();
-        self.ask(&Call::Connect { address, from })
+        self.ask(&Call::Connect {
+            address,
+            flow,
+            from,
+        })
     }
 
     fn accept(&mut self, listener: Listener) -> Option<Connection> {

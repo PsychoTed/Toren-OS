@@ -504,6 +504,14 @@ fn sockets() {
 }
 
 #[test]
+fn sockets_with_messages() {
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let ours = compare(compile("packets", linked), &[], b"");
+        assert_eq!(ours.status, Some(0));
+    }
+}
+
+#[test]
 fn passing_open_files() {
     for linked in [Linked::Static, Linked::Dynamic] {
         let ours = compare(compile("passing", linked), &[], b"");
@@ -546,6 +554,14 @@ fn watched_files() {
         f.file("folder/one", b"1\n");
         f.folder("other");
         let ours = compare_in(&f, &compile("watching", linked), &[], b"");
+        assert_eq!(ours.status, Some(0));
+    }
+}
+
+#[test]
+fn users_priorities_and_locked_memory() {
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let ours = compare(compile("asking", linked), &[], b"");
         assert_eq!(ours.status, Some(0));
     }
 }

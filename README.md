@@ -44,7 +44,7 @@ The reasons are in [docs/DESIGN.md](docs/DESIGN.md).
 |🟡|**Linux drivers in a virtual machine**|For network devices on USB, kept away from the rest of the system. Built-in cards (PCIe) are not done|
 |🟡|**Barriers against CPU leaks**|Between programs, and against Meltdown on older Intel CPUs. Not between two threads of the same core|
 |🟡|**Post-quantum cryptography**|Disk encryption uses only 256-bit symmetric keys, which no known quantum attack breaks. Signatures and network (SLH-DSA, ML-DSA, ML-KEM) are planned|
-|⬜|**Verified boot and signed updates**|Designed, planned for 0.8|
+|🟡|**Verified boot and signed updates**|A running Toren installs only update files with two right signatures. Verified boot is planned for 0.8|
 |⬜|**Snapshots to roll back to**|Built and tested in the file system library, not usable in Toren yet|
 |⬜|**Device isolation (IOMMU)**|Hardware is detected, nothing is enforced|
 
@@ -119,7 +119,7 @@ It never writes to the computer's own disks, takes a few minutes, and saves a lo
 ||`mv <from> <to>`|renames or moves a file, replacing the target (only in the desktop's terminal window so far)|
 ||`lsblk`, `disks`|the disk and its partitions|
 ||`install \[code]`|installs Toren OS on the disk (only in the "Install Toren OS" boot; lists the disk first, erasing needs the code it shows)|
-||`update \[code]`|writes the Toren OS on the USB stick to an installed disk, beside the version it has, and keeps the files (only in the "Update Toren OS" boot; shows the disk and a code first)|
+||`update \[code]`|writes the Toren OS on the USB stick to an installed disk, beside the version it has, and keeps the files (in the "Update Toren OS" boot; shows the disk and a code first). In an ordinary boot from a disk: installs the signed file `toren.update` from a USB stick|
 ||`hwinfo`|one-screen hardware report ([docs/HARDWARE.md](docs/HARDWARE.md))|
 |`ver`|`uname \[-a]`|version, bootloader, screen|
 |`mem`|`free \[-v]`|memory map from the bootloader|

@@ -25,6 +25,7 @@ members = [
     "toren-time",
     "toren-net",
     "toren-tls",
+    "toren-update", "updater",
     "toren-web",
     "toren-weather",
     "settings-server",
@@ -55,6 +56,13 @@ panic = "abort"
 [profile.test.package.argon2]
 opt-level = 3
 [profile.test.package.blake2]
+opt-level = 3
+# Signing with SLH-DSA takes minutes unoptimized.
+[profile.test.package.slh-dsa]
+opt-level = 3
+[profile.test.package.sha2]
+opt-level = 3
+[profile.test.package.fips205]
 opt-level = 3
 # The damaged-image test in foreign-fs walks whole file systems per case.
 [profile.test.package.foreign-fs]
