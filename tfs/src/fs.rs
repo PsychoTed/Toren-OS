@@ -954,6 +954,11 @@ impl<D: BlockDevice> Fs<D> {
         if self.tree.get(record)?.is_some() || self.tree.get(space)?.is_some() {
             return Err(FsError::InvalidVolume { vol: id });
         }
+        // Keys of removed volumes, and of one that an interruption stopped (TFS-024), make room
+        // for a new one. Whatever stops that, the table is then still full, and says so.
+        if stage_key && self.tree.keystore().is_some_and(|ks| ks.is_full()) {
+            let _ = self.tree.retire_key_gens();
+        }
         // Load the paths before editing. Rollback then uses in-memory nodes
         // even if the operation failed because the device stopped responding.
         for key in [root, record, space, POOL_META_KEY] {
