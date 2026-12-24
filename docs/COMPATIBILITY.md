@@ -69,7 +69,7 @@ Toren when the kernel has what it needs.
 | 4 | Several processes: `fork`, `execve`, `wait4`; the BusyBox shell | done | [runs](#on-toren) |
 | 5 | Dynamically linked programs (`ld.so`, glibc): Bash, coreutils, Perl, Python with SQLite | done | [runs](#on-toren) |
 | 6 | Threads | done | [up to 16](#on-toren) |
-| 7 | Sockets inside the machine, `select`, `epoll`, `eventfd`, `timerfd`; Python's `asyncio` | done, except datagrams | runs |
+| 7 | Sockets inside the machine, `select`, `epoll`, `eventfd`, `timerfd`; Python's `asyncio` | done, except datagrams to a name | runs |
 | 8 | Network: TCP and UDP to others, names | [done](#network), except listening and IPv6 | [in QEMU](#network) |
 | 9 | A small Windows program in text mode, through Wine | [done](#windows-wine) | [in QEMU](#windows-wine) |
 | 10 | Graphical programs (the Wayland protocol against our window system) | [simple windows](#graphical-programs-wayland) | [to look at](#graphical-programs-wayland), in QEMU |
@@ -337,6 +337,10 @@ A message can take open files along (`SCM_RIGHTS`). They belong to its first byt
 numbers in the program that receives them. A receiver never gets the files of two messages at once. The host keeps them
 with the pipe, and hands back those that nobody can receive any more.
 
+Some sockets keep messages apart. Browsers use `SOCK_SEQPACKET` between their processes, and `SOCK_DGRAM` works in
+pairs (`socketpair`). Such a pipe holds a row of messages, each with its own open files, and what does not fit in the
+reader's buffer is lost. About 200 KB can wait, with 256 bytes counted for each message beside its own.
+
 `poll`, `select` and `epoll` share one mechanism. The host counts the changes of each pipe and counter. A wait
 looks at every descriptor, remembers the counts, and looks again when one of them has changed. The counts also
 tell `epoll` what is new since the last report (`EPOLLET`).
@@ -344,8 +348,10 @@ tell `epoll` what is new since the last report (`EPOLLET`).
 Known differences from Linux:
 
 * A `timerfd` with a time of the clock of the day does not notice when that clock is set.
-* With `AF_UNIX`, only streams of bytes. Sockets that keep messages apart
-  (`SOCK_DGRAM`, `SOCK_SEQPACKET`) and names that the system chooses are missing.
+* With `AF_UNIX`, datagram sockets exist only in pairs: one that is made with `socket` and sends to a name, as for
+  `syslog`, is missing (`ESOCKTNOSUPPORT`). So are names that the system chooses.
+* One message is at most 64 KiB (`EMSGSIZE`), where Linux allows about 200 KB. `sendfile` to a socket that keeps
+  messages apart answers `EINVAL`.
 * `MSG_PEEK` does not show the open files that come with a message, an `epoll` cannot be sent (`EOPNOTSUPP`), and two
   sockets that were sent through each other stay until all programs have ended.
 * A socket that is made before `fork` and connected or named after it is so only in the program that did it. A

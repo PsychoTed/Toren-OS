@@ -79,6 +79,9 @@ pub struct Call {
     pub quiet: bool,
     pub all: bool,
     pub peek: bool,
+    /// `MSG_TRUNC`: tell how long a message was, not how much of it fit. And that one did not fit.
+    pub whole: bool,
+    pub cut: bool,
     /// Open files that a socket's message brings, or takes along, and how much of the message is left to read.
     pub passed: Vec<Passed>,
     pub rest: Option<usize>,

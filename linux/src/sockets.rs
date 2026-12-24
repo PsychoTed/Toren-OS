@@ -7,8 +7,8 @@ use crate::calls::{Reply, int};
 use crate::file_calls::{HERE, created};
 use crate::files::{Hold, Object, Open};
 use crate::{
-    Address, Connect, Connection, End, Errno, Files, Host, HostError, Kind, Listener, Passed, Peer,
-    Pipe, Pipes, Process, Source, WINDOW_SERVER,
+    Address, Connect, Connection, End, Errno, Files, Flow, Host, HostError, Kind, Listener,
+    MAX_MESSAGE, Passed, Peer, Pipe, Pipes, Process, Source, WINDOW_SERVER,
 };
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -53,6 +53,9 @@ pub struct Socket {
     /// With a name: what holds it, and what programs connect to if this socket listens.
     pub(crate) listener: Option<Listener>,
     pub(crate) connection: Option<Connection>,
+    pub(crate) flow: Flow,
+    /// The program was told that the other side of its datagrams is gone.
+    pub(crate) lost: bool,
 }
 
 impl Socket {
@@ -111,7 +114,7 @@ fn address(name: &[u8]) -> Vec<u8> {
 }
 
 /// Check the kind of a new socket, and return `O_NONBLOCK` and `O_CLOEXEC` if they are set.
-fn check_kind(family: u64, kind: u64, protocol: u64) -> Result<u32, Errno> {
+fn check_kind(family: u64, kind: u64, protocol: u64) -> Result<(u32, Flow), Errno> {
     let kind = int(kind);
     let options = kind & (raw::O_NONBLOCK | raw::O_CLOEXEC);
     if kind & !(options | KIND) != 0 {
@@ -123,11 +126,13 @@ fn check_kind(family: u64, kind: u64, protocol: u64) -> Result<u32, Errno> {
     if !matches!(int(protocol), 0 | net::AF_UNIX) {
         return Err(Errno::EPROTONOSUPPORT);
     }
-    // Those that keep messages apart are not supported yet.
-    if kind & KIND != net::SOCK_STREAM {
-        return Err(Errno::ESOCKTNOSUPPORT);
-    }
-    Ok(options)
+    let flow = match kind & KIND {
+        net::SOCK_STREAM => Flow::Bytes,
+        net::SOCK_SEQPACKET => Flow::Messages,
+        net::SOCK_DGRAM => Flow::Datagrams,
+        _ => return Err(Errno::ESOCKTNOSUPPORT),
+    };
+    Ok((options, flow))
 }
 
 impl Process {
@@ -139,11 +144,11 @@ impl Process {
         protocol: u64,
         addr: u64,
     ) -> Reply {
-        let options = check_kind(family, kind, protocol)?;
+        let (options, flow) = check_kind(family, kind, protocol)?;
         let limit = self.open_files();
         self.files.check_room(2, limit)?;
-        let there = host.pipes().create()?;
-        let back = match host.pipes().create() {
+        let there = host.pipes().create(flow)?;
+        let back = match host.pipes().create(flow) {
             Ok(pipe) => pipe,
             Err(e) => {
                 host.pipes().release(there, End::Read);
@@ -162,6 +167,7 @@ impl Process {
                     send,
                     peer,
                 }),
+                flow,
                 ..Socket::default()
             };
             Open::new(
@@ -220,8 +226,16 @@ impl Process {
         if int(family) == net::AF_INET {
             return self.new_inet(host, kind, protocol);
         }
-        let options = check_kind(family, kind, protocol)?;
-        self.open_socket(host, Socket::default(), options)
+        let (options, flow) = check_kind(family, kind, protocol)?;
+        if flow == Flow::Datagrams {
+            // Only in pairs yet.
+            return Err(Errno::ESOCKTNOSUPPORT);
+        }
+        let socket = Socket {
+            flow,
+            ..Socket::default()
+        };
+        self.open_socket(host, socket, options)
     }
 
     /// Give a socket the lowest number. If there is none it is released.
@@ -263,12 +277,13 @@ impl Process {
         }
         self.socket(fd)?;
         let name = self.read_address(host, addr, len)?;
-        let is_bound = self.socket(fd)?.listener.is_some();
+        let socket = self.socket(fd)?;
+        let (is_bound, flow) = (socket.listener.is_some(), socket.flow);
         let listener = if let [0, name @ ..] = &*name {
             if is_bound {
                 return Err(Errno::EINVAL);
             }
-            host.pipes().bind(Address::Name(name.to_vec()))
+            host.pipes().bind(Address::Name(name.to_vec()), flow)
         } else {
             let found = self.find(host, HERE, &name, false)?;
             if found.node.is_some() {
@@ -284,7 +299,7 @@ impl Process {
             let node = host
                 .files()
                 .create(folder, &found.name, Kind::Socket, permissions)?;
-            let listener = host.pipes().bind(Address::File(node));
+            let listener = host.pipes().bind(Address::File(node), flow);
             if listener.is_err() {
                 host.files().remove(folder, &found.name)?;
             } else {
@@ -308,6 +323,9 @@ impl Process {
             return Err(Errno::EACCES);
         }
         let socket = self.socket(fd)?;
+        if socket.flow == Flow::Datagrams {
+            return Err(Errno::EOPNOTSUPP);
+        }
         let Some(listener) = socket.listener.filter(|_| socket.connection.is_none()) else {
             return Err(Errno::EINVAL);
         };
@@ -354,8 +372,8 @@ impl Process {
             if socket.listens(host).is_some() {
                 return Err(Errno::EINVAL);
             }
-            let from = self.as_peer(socket);
-            match host.pipes().connect(&address, from) {
+            let (from, flow) = (self.as_peer(socket), socket.flow);
+            match host.pipes().connect(&address, flow, from) {
                 Ok(Connect::Done(connection)) => break connection,
                 Ok(Connect::Full(listener, seen)) => {
                     let source = Source::ListenerChanged(listener, seen);
@@ -364,6 +382,7 @@ impl Process {
                     }
                 }
                 Err(HostError::NotFound) => return Err(Errno::ECONNREFUSED),
+                Err(HostError::NotSupported) => return Err(Errno::EPROTOTYPE),
                 Err(e) => return Err(e.into()),
             }
         };
@@ -398,11 +417,11 @@ impl Process {
         self.socket(fd)?;
         self.files.check_room(1, self.open_files())?;
         let deadline = self.socket_deadline(host, fd)?;
-        let (name, connection) = loop {
+        let (name, flow, connection) = loop {
             let socket = self.socket(fd)?;
             let listener = socket.listens(host).ok_or(Errno::EINVAL)?;
             if let Some(connection) = host.pipes().accept(listener) {
-                break (socket.name.clone(), connection);
+                break (socket.name.clone(), socket.flow, connection);
             }
             let state = host.pipes().listener(listener);
             if state.waiting > 0 || !state.listening {
@@ -424,6 +443,8 @@ impl Process {
             name,
             listener: None,
             connection: Some(connection),
+            flow,
+            lost: false,
         };
         self.open_socket(host, socket, options)
     }
@@ -493,6 +514,7 @@ impl Process {
         call.quiet = flags & net::MSG_NOSIGNAL != 0;
         call.all = flags & net::MSG_WAITALL != 0;
         call.peek = flags & net::MSG_PEEK != 0;
+        call.whole = flags & net::MSG_TRUNC != 0;
         Ok(())
     }
 
@@ -507,15 +529,136 @@ impl Process {
             self.set_message_flags(flags)?;
             return self.recvfrom_inet(host, [fd, addr, len, flags], [from, from_len]);
         }
-        if self.socket(fd)?.connection.is_none() {
+        let socket = self.socket(fd)?;
+        let has_messages = socket.flow != Flow::Bytes;
+        if !has_messages && socket.connection.is_none() {
             return Err(Errno::EINVAL);
         }
         self.set_message_flags(flags)?;
-        let n = self.read(host, fd, addr, len)?;
+        let n = if has_messages {
+            self.receive_message(host, fd, &[[addr, len]])?
+        } else {
+            self.read(host, fd, addr, len)?
+        };
         if from != 0 {
             self.put_optional(host, from_len, &[0; 4])?;
         }
         Ok(n)
+    }
+
+    /// Whether `fd` is a socket that keeps messages apart.
+    pub(crate) fn has_messages(&self, fd: u64) -> bool {
+        self.socket(fd)
+            .is_ok_and(|socket| socket.flow != Flow::Bytes)
+    }
+
+    /// One message from all `parts` together, with the open files of the call.
+    pub(crate) fn send_message(
+        &mut self,
+        host: &mut impl Host,
+        fd: u64,
+        parts: &[[u64; 2]],
+    ) -> Reply {
+        let deadline = self.message_deadline(host, fd)?;
+        let len = parts
+            .iter()
+            .fold(0u64, |sum, [_, len]| sum.saturating_add(*len));
+        if self.socket(fd)?.connection.is_none() {
+            return Err(Errno::ENOTCONN);
+        }
+        if len > MAX_MESSAGE as u64 {
+            return Err(Errno::EMSGSIZE);
+        }
+        let mut data = alloc::vec![0; len as usize];
+        let mut rest = data.as_mut_slice();
+        for [addr, len] in parts {
+            let (part, more) = core::mem::take(&mut rest)
+                .split_at_mut_checked(*len as usize)
+                .ok_or(Errno::EINVAL)?;
+            self.memory.read(host, *addr, part)?;
+            rest = more;
+        }
+        loop {
+            // Another thread can have used the socket while this one was waiting.
+            let socket = self.socket(fd)?;
+            let connection = socket.connection.as_ref().filter(|_| !socket.lost);
+            let pipe = connection.ok_or(Errno::ENOTCONN)?.send;
+            match host.pipes().write(pipe, &data, &mut self.call().passed) {
+                Ok(Some(_)) => return Ok(len),
+                Ok(None) => {}
+                Err(HostError::NotFound) if self.socket(fd)?.flow == Flow::Datagrams => {
+                    self.socket_mut(fd)?.lost = true;
+                    return Err(Errno::ECONNREFUSED);
+                }
+                // Without a signal, which only streams send.
+                Err(HostError::NotFound | HostError::Broken) => return Err(Errno::EPIPE),
+                Err(e) => return Err(e.into()),
+            }
+            let state = host.pipes().state(pipe);
+            if state.room >= data.len().max(1) || !state.readers {
+                continue;
+            }
+            let source = Source::PipeChanged(pipe, End::Write, state.writer_changes);
+            if !self.wait(host, &[source], deadline)? {
+                return Err(Errno::EAGAIN);
+            }
+        }
+    }
+
+    /// One message to all `parts` in turn. What does not fit is lost.
+    pub(crate) fn receive_message(
+        &mut self,
+        host: &mut impl Host,
+        fd: u64,
+        parts: &[[u64; 2]],
+    ) -> Reply {
+        let deadline = self.message_deadline(host, fd)?;
+        let len = parts
+            .iter()
+            .fold(0u64, |sum, [_, len]| sum.saturating_add(*len));
+        let mut data = alloc::vec![0; len.min(MAX_MESSAGE as u64) as usize];
+        let (came, whole) = loop {
+            let socket = self.socket(fd)?;
+            let connection = socket.connection.as_ref().ok_or(Errno::ENOTCONN)?;
+            let (pipe, ends) = (connection.receive, socket.flow != Flow::Datagrams);
+            if !self.call().peek
+                && let Some(received) = host.pipes().read(pipe, &mut data)?
+                && !received.end
+            {
+                self.call().passed = received.passed;
+                break (received.bytes, received.bytes.saturating_add(received.rest));
+            }
+            let state = host.pipes().state(pipe);
+            if let Some(next) = state.next {
+                if self.call().peek {
+                    break (host.pipes().peek(pipe, &mut data), next);
+                }
+                // It came just now.
+                continue;
+            }
+            if !state.readers || ends && !state.writers {
+                break (0, 0);
+            }
+            let source = Source::PipeChanged(pipe, End::Read, state.reader_changes);
+            if !self.wait(host, &[source], deadline)? {
+                return Err(Errno::EAGAIN);
+            }
+        };
+        let mut rest = data.get(..came).unwrap_or_default();
+        for [addr, len] in parts {
+            let part = rest.len().min(usize::try_from(*len).unwrap_or(usize::MAX));
+            let (part, more) = rest.split_at_checked(part).unwrap_or_default();
+            self.memory.write(host, *addr, part)?;
+            rest = more;
+        }
+        let call = self.call();
+        call.cut = came < whole;
+        Ok(if call.whole { whole } else { came } as u64)
+    }
+
+    fn message_deadline(&mut self, host: &mut impl Host, fd: u64) -> Result<u64, Errno> {
+        let deadline = self.socket_deadline(host, fd)?;
+        Ok(if self.call().now { 0 } else { deadline })
     }
 
     /// The parts of a `struct msghdr`: the name, the vectors and how many, the control data and its size.
@@ -553,7 +696,7 @@ impl Process {
         if self.call().done == 0 {
             self.read_control(host, control, size)?;
         }
-        self.vectored(host, fd, vectors, count, Self::write)
+        self.writev(host, [fd, vectors, count])
     }
 
     pub(crate) fn recvmsg(
@@ -570,13 +713,19 @@ impl Process {
         self.socket(fd)?;
         let [_, vectors, count, control, room] = self.message(host, message)?;
         self.set_message_flags(flags)?;
-        if self.call().peek && count > 1 {
+        let n = if self.has_messages(fd) {
+            let parts = self.vectors(host, vectors, count)?;
+            self.receive_message(host, fd, &parts)?
+        } else if self.call().peek && count > 1 {
             return Err(Errno::EOPNOTSUPP);
-        }
-        let n = self.vectored(host, fd, vectors, count, Self::read)?;
+        } else {
+            self.vectored(host, fd, vectors, count, Self::read)?
+        };
         let close_on_exec = int(flags) & MSG_CMSG_CLOEXEC != 0;
         let (used, cut) = self.write_control(host, control, room, close_on_exec)?;
-        let told = if cut { net::MSG_CTRUNC } else { 0 } | int(flags) & MSG_CMSG_CLOEXEC;
+        let told = if cut { net::MSG_CTRUNC } else { 0 }
+            | if self.call().cut { net::MSG_TRUNC } else { 0 }
+            | int(flags) & MSG_CMSG_CLOEXEC;
         // No name.
         for (field, value, size) in [(8, 0, 4), (40, used, 8), (48, told.into(), 4)] {
             let at = message.saturating_add(field);
@@ -755,7 +904,11 @@ impl Process {
         }
         let number = |n: u32| n.to_le_bytes().to_vec();
         let value: Vec<u8> = match int(option) {
-            net::SO_TYPE => number(net::SOCK_STREAM),
+            net::SO_TYPE => number(match socket.flow {
+                Flow::Bytes => net::SOCK_STREAM,
+                Flow::Messages => net::SOCK_SEQPACKET,
+                Flow::Datagrams => net::SOCK_DGRAM,
+            }),
             net::SO_DOMAIN => number(net::AF_UNIX),
             net::SO_PEERCRED => {
                 let user = self.config.user;
@@ -896,7 +1049,7 @@ mod tests {
     use crate::file_calls::tests::{DATA, start};
     use crate::host::testing::{Other, TestHost, syscall};
     use crate::ram::PipeTable;
-    use crate::{Address, Connect, Host, Outcome, Peer, Pipes, Process, Registers};
+    use crate::{Address, Connect, Flow, Host, Outcome, Peer, Pipes, Process, Registers};
     use linux_raw_sys::general as raw;
 
     const AT: u64 = DATA + 0xE00;
@@ -951,7 +1104,7 @@ mod tests {
                 name: b""[..].into(),
                 program: 2,
             };
-            let done = pipes.connect(&Address::Name(b"door".to_vec()), from);
+            let done = pipes.connect(&Address::Name(b"door".to_vec()), Flow::Bytes, from);
             assert!(matches!(done, Ok(Connect::Done(_))));
         };
         at_any_moment(listen, connect, raw::__NR_accept, [3, 0, 0], 4);

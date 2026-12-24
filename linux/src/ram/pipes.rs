@@ -4,20 +4,31 @@
 
 use super::PairTable;
 use crate::{
-    Address, Connect, Connection, Counter, CounterState, End, HostError, Listener, ListenerState,
-    PairChange, PairNumber, PairState, Passed, Peer, Pipe, PipeState, Pipes, Received, Side,
-    Source, Timer,
+    Address, Connect, Connection, Counter, CounterState, End, Flow, HostError, Listener,
+    ListenerState, MAX_MESSAGE, PairChange, PairNumber, PairState, Passed, Peer, Pipe, PipeState,
+    Pipes, Received, Side, Source, Timer,
 };
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use core::ops::Range;
 
 const CAPACITY: usize = 65536;
+/// The same for messages, and what each counts beside its bytes.
+const MESSAGES_CAPACITY: usize = 212_992;
+const MESSAGE_COST: usize = 256;
 /// Writes of up to this many bytes are not split.
 const WHOLE: usize = 4096;
 
+struct Message {
+    data: Vec<u8>,
+    passed: Vec<Passed>,
+}
+
 #[derive(Default)]
 struct Contents {
+    flow: Flow,
+    /// Those that wait, if they are kept apart.
+    messages: VecDeque<Message>,
     data: VecDeque<u8>,
     /// How many bytes were read before those.
     read: u64,
@@ -41,12 +52,65 @@ struct Value {
 
 struct Door {
     address: Address,
+    flow: Flow,
     /// Who listens, and how many may wait.
     open: Option<(Peer, usize)>,
     waiting: VecDeque<Connection>,
     news: u64,
     changes: u64,
     holders: u32,
+}
+
+impl Contents {
+    /// The longest message that fits now.
+    fn message_room(&self) -> usize {
+        let used = self.messages.iter().map(|m| m.data.len() + MESSAGE_COST);
+        let left = MESSAGES_CAPACITY.saturating_sub(used.sum::<usize>());
+        left.saturating_sub(MESSAGE_COST).min(MAX_MESSAGE)
+    }
+
+    fn read_message(&mut self, buf: &mut [u8]) -> Option<Received> {
+        let Some(message) = self.messages.pop_front() else {
+            let end = self.writers == 0 || self.shut_write || self.shut_read;
+            return end.then(|| Received {
+                end,
+                ..Received::default()
+            });
+        };
+        let n = message.data.len().min(buf.len());
+        buf[..n].copy_from_slice(&message.data[..n]);
+        self.writer_changes += 1;
+        Some(Received {
+            bytes: n,
+            passed: message.passed,
+            rest: message.data.len() - n,
+            end: false,
+        })
+    }
+
+    fn write_message(
+        &mut self,
+        data: &[u8],
+        passed: &mut Vec<Passed>,
+    ) -> Result<Option<usize>, HostError> {
+        assert!(data.len() <= MAX_MESSAGE);
+        if self.shut_read || self.shut_write {
+            return Err(HostError::Broken);
+        }
+        if self.readers == 0 {
+            return Err(HostError::NotFound);
+        }
+        // An empty one needs room too.
+        if self.message_room() < data.len().max(1) {
+            return Ok(None);
+        }
+        self.messages.push_back(Message {
+            data: data.into(),
+            passed: core::mem::take(passed),
+        });
+        self.reader_changes += 1;
+        Ok(Some(data.len()))
+    }
 }
 
 #[derive(Default)]
@@ -77,7 +141,7 @@ impl PipeTable {
         match source {
             Source::PipeReadable(pipe) => {
                 let state = self.state(pipe);
-                state.bytes > 0 || !state.writers
+                state.next.is_some() || !state.writers
             }
             Source::PipeWritable(pipe) => {
                 let state = self.state(pipe);
@@ -103,6 +167,11 @@ impl PipeTable {
             .expect("a listener that is held")
     }
 
+    /// Whether the pipe keeps messages apart.
+    pub fn has_messages(&mut self, pipe: Pipe) -> bool {
+        self.pipe(pipe).flow != Flow::Bytes
+    }
+
     /// Whether some program still has a pipe.
     pub fn is_empty(&self) -> bool {
         self.pipes.is_empty()
@@ -113,9 +182,10 @@ impl PipeTable {
 }
 
 impl Pipes for PipeTable {
-    fn create(&mut self) -> Result<Pipe, HostError> {
+    fn create(&mut self, flow: Flow) -> Result<Pipe, HostError> {
         self.next += 1;
         let contents = Contents {
+            flow,
             readers: 1,
             writers: 1,
             ..Contents::default()
@@ -126,9 +196,22 @@ impl Pipes for PipeTable {
 
     fn state(&mut self, pipe: Pipe) -> PipeState {
         let pipe = self.pipe(pipe);
+        let next = pipe.messages.front().map(|message| message.data.len());
+        let (bytes, next, room) = match pipe.flow {
+            Flow::Bytes => {
+                let bytes = pipe.data.len();
+                (bytes, (bytes > 0).then_some(bytes), CAPACITY - bytes)
+            }
+            Flow::Messages => {
+                let bytes = pipe.messages.iter().map(|message| message.data.len());
+                (bytes.sum(), next, pipe.message_room())
+            }
+            Flow::Datagrams => (next.unwrap_or(0), next, pipe.message_room()),
+        };
         PipeState {
-            bytes: pipe.data.len(),
-            room: CAPACITY - pipe.data.len(),
+            bytes,
+            next,
+            room,
             readers: pipe.readers > 0 && !pipe.shut_read,
             writers: pipe.writers > 0 && !pipe.shut_write,
             reader_changes: pipe.reader_changes,
@@ -139,6 +222,9 @@ impl Pipes for PipeTable {
     fn read(&mut self, pipe: Pipe, buf: &mut [u8]) -> Result<Option<Received>, HostError> {
         let pipe = self.pipe(pipe);
         assert!(pipe.readers > 0);
+        if pipe.flow != Flow::Bytes {
+            return Ok(pipe.read_message(buf));
+        }
         if pipe.data.is_empty() && pipe.writers > 0 && !pipe.shut_write && !pipe.shut_read {
             return Ok(None);
         }
@@ -154,6 +240,7 @@ impl Pipes for PipeTable {
             received.passed = passed;
         }
         received.bytes = n;
+        received.end = pipe.data.is_empty();
         pipe.read += n as u64;
         for (to, from) in buf.iter_mut().zip(pipe.data.drain(..n)) {
             *to = from;
@@ -169,7 +256,11 @@ impl Pipes for PipeTable {
         passed: &mut Vec<Passed>,
     ) -> Result<Option<usize>, HostError> {
         let pipe = self.pipe(pipe);
-        assert!(pipe.writers > 0 && !data.is_empty());
+        assert!(pipe.writers > 0);
+        if pipe.flow != Flow::Bytes {
+            return pipe.write_message(data, passed);
+        }
+        assert!(!data.is_empty());
         if pipe.readers == 0 || pipe.shut_read || pipe.shut_write {
             return Err(HostError::Broken);
         }
@@ -194,22 +285,20 @@ impl Pipes for PipeTable {
     fn release(&mut self, pipe: Pipe, end: End) {
         let count = self.count(pipe, end);
         *count = count.checked_sub(1).expect("an end that is held");
-        let contents = self.pipe(pipe);
+        let contents = self.pipes.get_mut(&pipe).expect("a pipe that exists");
         match end {
             End::Read if contents.readers == 0 => contents.writer_changes += 1,
             End::Write if contents.writers == 0 => contents.reader_changes += 1,
             _ => {}
         }
-        let lost = if contents.readers == 0 {
-            core::mem::take(&mut contents.passed)
-        } else {
-            VecDeque::new()
-        };
+        if contents.readers == 0 {
+            let passed = contents.passed.drain(..).map(|(_, passed)| passed);
+            let messages = contents.messages.drain(..).map(|message| message.passed);
+            self.lost.extend(passed.chain(messages).flatten());
+        }
         if contents.readers + contents.writers == 0 {
             self.pipes.remove(&pipe);
         }
-        self.lost
-            .extend(lost.into_iter().flat_map(|(_, passed)| passed));
     }
 
     fn lost(&mut self) -> Vec<Passed> {
@@ -217,9 +306,10 @@ impl Pipes for PipeTable {
     }
 
     fn peek(&mut self, pipe: Pipe, buf: &mut [u8]) -> usize {
-        let data = &self.pipe(pipe).data;
+        let pipe = self.pipe(pipe);
+        let message = pipe.messages.front().map(|message| &message.data);
         buf.iter_mut()
-            .zip(data)
+            .zip(pipe.data.iter().chain(message.into_iter().flatten()))
             .map(|(to, from)| *to = *from)
             .count()
     }
@@ -307,13 +397,16 @@ impl Pipes for PipeTable {
         }
     }
 
-    fn bind(&mut self, address: Address) -> Result<Listener, HostError> {
-        if self.doors.values().any(|door| door.address == address) {
+    fn bind(&mut self, address: Address, flow: Flow) -> Result<Listener, HostError> {
+        let is_name = matches!(address, Address::Name(_));
+        let mut doors = self.doors.values();
+        if doors.any(|door| door.address == address && (door.flow == flow || !is_name)) {
             return Err(HostError::Exists);
         }
         self.next += 1;
         let door = Door {
             address,
+            flow,
             open: None,
             waiting: VecDeque::new(),
             news: 0,
@@ -358,16 +451,21 @@ impl Pipes for PipeTable {
         }
     }
 
-    fn connect(&mut self, address: &Address, from: Peer) -> Result<Connect, HostError> {
+    fn connect(&mut self, address: &Address, flow: Flow, from: Peer) -> Result<Connect, HostError> {
+        let is_name = matches!(address, Address::Name(_));
         let mut doors = self.doors.iter();
-        let found = doors.find(|(_, door)| door.address == *address);
+        let found =
+            doors.find(|(_, door)| door.address == *address && (door.flow == flow || !is_name));
         let (listener, door) = found.ok_or(HostError::NotFound)?;
+        if door.flow != flow {
+            return Err(HostError::NotSupported);
+        }
         let (peer, room) = door.open.clone().ok_or(HostError::NotFound)?;
         let listener = *listener;
         if door.waiting.len() >= room {
             return Ok(Connect::Full(listener, door.changes));
         }
-        let (there, back) = (self.create()?, self.create()?);
+        let (there, back) = (self.create(flow)?, self.create(flow)?);
         let door = self.door(listener);
         door.news += 1;
         door.changes += 1;

@@ -10,8 +10,8 @@ use crate::paths::{Found, Location, allowed, resolve};
 use crate::shared::is_in_memory;
 use crate::watching::{folder_bit, opened};
 use crate::{
-    Clock, End, Entry, Errno, FileEvent, Files, Host, HostError, Kind, Metadata, Node, OpenFile,
-    OpenState, PairNumber, Pipes, Process, Side, Source, Terminal, pair_calls,
+    Clock, End, Entry, Errno, FileEvent, Files, Flow, Host, HostError, Kind, Metadata, Node,
+    OpenFile, OpenState, PairNumber, Pipes, Process, Side, Source, Terminal, pair_calls,
 };
 use alloc::vec::Vec;
 use linux_raw_sys::{general as raw, ioctl};
@@ -342,7 +342,7 @@ impl Process {
         let close_on_exec = flags & raw::O_CLOEXEC != 0;
         let limit = self.open_files();
         self.files.check_room(2, limit)?;
-        let pipe = host.pipes().create()?;
+        let pipe = host.pipes().create(Flow::Bytes)?;
         let status = flags & raw::O_NONBLOCK;
         let read = Open::new(host, Object::Pipe(pipe, End::Read), raw::O_RDONLY | status);
         let write = Open::new(host, Object::Pipe(pipe, End::Write), raw::O_WRONLY | status);
@@ -636,11 +636,40 @@ impl Process {
     }
 
     pub(crate) fn read(&mut self, host: &mut impl Host, fd: u64, addr: u64, len: u64) -> Reply {
+        if self.has_messages(fd) {
+            // As on Linux, this asks for nothing.
+            return match len {
+                0 => Ok(0),
+                _ => self.receive_message(host, fd, &[[addr, len]]),
+            };
+        }
         self.read_at(host, fd, addr, len, None)
     }
 
     pub(crate) fn write(&mut self, host: &mut impl Host, fd: u64, addr: u64, len: u64) -> Reply {
+        if self.has_messages(fd) {
+            return self.send_message(host, fd, &[[addr, len]]);
+        }
         self.write_at(host, fd, addr, len, None)
+    }
+
+    pub(crate) fn readv(&mut self, host: &mut impl Host, [fd, vectors, count]: [u64; 3]) -> Reply {
+        if !self.has_messages(fd) {
+            return self.vectored(host, fd, vectors, count, Self::read);
+        }
+        let parts = self.vectors(host, vectors, count)?;
+        if parts.iter().all(|[_, len]| *len == 0) {
+            return Ok(0);
+        }
+        self.receive_message(host, fd, &parts)
+    }
+
+    pub(crate) fn writev(&mut self, host: &mut impl Host, [fd, vectors, count]: [u64; 3]) -> Reply {
+        if !self.has_messages(fd) {
+            return self.vectored(host, fd, vectors, count, Self::write);
+        }
+        let parts = self.vectors(host, vectors, count)?;
+        self.send_message(host, fd, &parts)
     }
 
     /// Check the arguments of `pread64` and `pwrite64`.
@@ -696,6 +725,31 @@ impl Process {
         one: impl Fn(&mut Self, &mut H, u64, u64, u64) -> Reply,
     ) -> Reply {
         self.files.get(fd)?;
+        let table = self.vectors(host, vectors, count)?;
+        let mut done = 0u64;
+        for [addr, len] in table.into_iter().filter(|[_, len]| *len != 0) {
+            match one(self, host, fd, addr, len) {
+                Ok(n) => {
+                    done = done.saturating_add(n);
+                    if n < len {
+                        break;
+                    }
+                }
+                Err(Errno::WAIT) => return Err(Errno::WAIT),
+                Err(e) if done == 0 => return Err(e),
+                Err(_) => break,
+            }
+        }
+        Ok(done)
+    }
+
+    /// A table of `struct iovec`: addresses and lengths.
+    pub(crate) fn vectors(
+        &self,
+        host: &mut impl Host,
+        vectors: u64,
+        count: u64,
+    ) -> Result<Vec<[u64; 2]>, Errno> {
         if count > MAX_VECTORS {
             return Err(Errno::EINVAL);
         }
@@ -713,21 +767,7 @@ impl Process {
         if total.is_none_or(|t| i64::try_from(t).is_err()) {
             return Err(Errno::EINVAL);
         }
-        let mut done = 0u64;
-        for [addr, len] in table.into_iter().filter(|[_, len]| *len != 0) {
-            match one(self, host, fd, addr, len) {
-                Ok(n) => {
-                    done = done.saturating_add(n);
-                    if n < len {
-                        break;
-                    }
-                }
-                Err(Errno::WAIT) => return Err(Errno::WAIT),
-                Err(e) if done == 0 => return Err(e),
-                Err(_) => break,
-            }
-        }
-        Ok(done)
+        Ok(table)
     }
 
     /// Copy between two descriptors without passing the program's memory.
@@ -750,7 +790,8 @@ impl Process {
         let source_open = source.shared;
         let (target_file, target_open) = (target.object.clone(), target.shared);
         let target_flags = host.files().open_state(target_open).flags;
-        if target_flags & raw::O_APPEND != 0 {
+        // What would be one message?
+        if target_flags & raw::O_APPEND != 0 || self.has_messages(to) {
             return Err(Errno::EINVAL);
         }
         let own_position = host.files().open_state(source_open).position;
@@ -2195,7 +2236,9 @@ pub mod tests {
                 // Chance would seldom find the arguments that give a pair.
                 let near = |fd: u64| 3 + (fd ^ (fd / 32)) % 4;
                 let args = match (number, args) {
-                    (raw::__NR_socketpair, [_, _, _, addr, ..]) => [1, 1, 0, addr, 0, 0],
+                    (raw::__NR_socketpair, [n, _, _, addr, ..]) => {
+                        [1, [1, 2, 5][n as usize % 3], 0, addr, 0, 0]
+                    }
                     (raw::__NR_socket, [_, flags, ..]) => {
                         let nonblock = if flags % 8 == 1 { 0 } else { 0o4000 };
                         [1, 1 | nonblock, 0, 0, 0, 0]
