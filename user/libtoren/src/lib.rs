@@ -885,6 +885,7 @@ pub mod launch {
     pub const KEYTEST: u64 = 9;
     /// ABI 0.59.
     pub const SAVE_LOG: u64 = 10;
+    pub const UPDATE: u64 = 11;
     /// `SESSION` argument bit: a managed desktop session.
     pub const SESSION_MANAGED: u64 = 1;
     /// The largest request this wrapper builds (the kernel takes 4096).
@@ -1036,6 +1037,23 @@ pub mod launch {
                 reason: (value >> 40) as u8,
                 len,
             }
+        })
+    }
+
+    /// Install the update file on a USB stick beside the running system (ABI 0.68). `console` is
+    /// lent to `updater`, which checks, asks and says everything itself. USB keyboards and mice are
+    /// away while the file is read. `Ok(Err(reason))`: no such file was read
+    /// (docs/ABI.md, "Launcher"), and `out` has the text of why, `len` bytes.
+    pub fn update(
+        launcher: Handle,
+        console: Handle,
+        out: &mut [u8],
+    ) -> Result<Result<super::ExitStatus, (u8, usize)>, Error> {
+        let value = raw(launcher, UPDATE, console.raw().into(), &[], out)?;
+        Ok(if value >> 32 & 0xff == 5 {
+            Err(((value >> 40) as u8, (value as u32 as usize).min(out.len())))
+        } else {
+            Ok(super::ExitStatus::decode(value))
         })
     }
 
