@@ -377,7 +377,7 @@ impl Files for Shared {
 
     delegate! { disk:
         fn root() -> Node;
-        fn lookup(folder: Node, name: &[u8]) -> Result<Node, HostError>;
+        fn lookup(folder: Node, name: &[u8]) -> Result<(Node, Metadata), HostError>;
         fn list(folder: Node) -> Result<Vec<Entry>, HostError>;
         fn read_link(link: Node) -> Result<Vec<u8>, HostError>;
         fn create(folder: Node, name: &[u8], kind: Kind, permissions: u16) -> Result<Node, HostError>;

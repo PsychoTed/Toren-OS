@@ -257,7 +257,7 @@ impl<C: Channel> Files for Member<C> {
         self.ask(&Call::Root)
     }
 
-    fn lookup(&mut self, folder: Node, name: &[u8]) -> Result<Node, HostError> {
+    fn lookup(&mut self, folder: Node, name: &[u8]) -> Result<(Node, Metadata), HostError> {
         self.ask(&Call::Lookup { folder, name })
     }
 
