@@ -935,7 +935,8 @@ of the address space equal to what the host really mapped, over random sequences
 runs leave (kind, permissions, contents). A row of about 75 BusyBox commands, each starting with what the
 one before it left, shows that ordinary tools work; BusyBox (GPL) is only run, from the package
 `busybox-static`. `signals` prints what signal handlers see and how waits end, and `pipes` what pipes
-answer. `timers` does it for `timerfd`, `watching` for `inotify`, `processes` for `fork`, `wait4`, `execve`, groups and the signals between programs, and
+answer. `timers` does it for `timerfd`, `watching` for `inotify`, `asking` for calls about users, priorities and locked memory,
+`processes` for `fork`, `wait4`, `execve`, groups and the signals between programs, and
 `threads` for threads, `futex` and signals to one thread, `sockets` for pairs of sockets, `eventfd`, `select` and
 `epoll`, `names` for sockets that programs find by name, `memfd` for files in memory and what programs seal them against, `locks` for file locks, among them four programs that add to one number under a lock. About 40 lines of
 BusyBox shell (pipelines, background jobs, traps, scripts) run on top of that. Then come programs as Ubuntu

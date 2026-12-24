@@ -364,7 +364,7 @@ impl Process {
         slept.map(|_| 0)
     }
 
-    fn is_self(&self, pid: u64) -> Result<(), Errno> {
+    pub(crate) fn is_self(&self, pid: u64) -> Result<(), Errno> {
         if int(pid) == 0 || self.has_thread(int(pid)) || int(pid) == self.config.pid {
             Ok(())
         } else {

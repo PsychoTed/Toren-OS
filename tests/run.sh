@@ -1774,7 +1774,8 @@ linux-sockets sockets static
 linux-timers timers static
 linux-names names static
 linux-passing passing static
-linux-watching watching static"
+linux-watching watching static
+linux-asking asking static"
     cp tests/linux_shell.sh "$LINUX_SHELL/script"
     mkdir -p "$LINUX_SHELL/usr/bin"
     cp /usr/bin/busybox "$LINUX_SHELL/usr/bin/" ||

@@ -14,6 +14,7 @@ use crate::{
     OpenState, PairNumber, Pipes, Process, Side, Source, Terminal, pair_calls,
 };
 use alloc::vec::Vec;
+use core::cell::Cell;
 use linux_raw_sys::{general as raw, ioctl};
 
 /// The most one `read` or `write` transfers (Linux: `MAX_RW_COUNT`).
@@ -684,6 +685,21 @@ impl Process {
     ) -> Reply {
         let offset = self.position(fd, offset)?;
         self.write_at(host, fd, addr, len, Some(offset))
+    }
+
+    /// `preadv` and `pwritev`: `one` for each buffer, each behind the one before.
+    pub(crate) fn vectored_at<H: Host>(
+        &mut self,
+        host: &mut H,
+        [fd, vectors, count, offset]: [u64; 4],
+        one: impl Fn(&mut Self, &mut H, u64, u64, u64, u64) -> Reply,
+    ) -> Reply {
+        let next = Cell::new(self.position(fd, offset)?);
+        self.vectored(host, fd, vectors, count, |process, host, fd, addr, len| {
+            let offset = next.get();
+            next.set(offset.saturating_add(len));
+            one(process, host, fd, addr, len, offset)
+        })
     }
 
     /// `readv` and `writev`: `one` for each buffer until one is not filled.
@@ -2273,6 +2289,13 @@ pub mod tests {
         raw::__NR_pwrite64,
         raw::__NR_readv,
         raw::__NR_writev,
+        raw::__NR_preadv,
+        raw::__NR_pwritev,
+        raw::__NR_mincore,
+        raw::__NR_mlock,
+        raw::__NR_getrusage,
+        raw::__NR_capget,
+        raw::__NR_waitid,
         raw::__NR_sendfile,
         raw::__NR_lseek,
         raw::__NR_open,

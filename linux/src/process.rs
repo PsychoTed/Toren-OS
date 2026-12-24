@@ -12,6 +12,7 @@ use crate::memory::{PAGE, Place, align_up};
 use crate::paths::{Found, Location, resolve};
 use crate::signal_calls::Alarm;
 use crate::signals::Signals;
+use crate::small_calls::priorities;
 use crate::stack;
 use crate::threads::Thread;
 use crate::{
@@ -478,6 +479,8 @@ impl Process {
             nr::__NR_writev => self.vectored(host, a, b, c, Self::write),
             nr::__NR_pread64 => self.pread(host, a, b, c, d),
             nr::__NR_pwrite64 => self.pwrite(host, a, b, c, d),
+            nr::__NR_preadv => self.vectored_at(host, [a, b, c, d], Self::pread),
+            nr::__NR_pwritev => self.vectored_at(host, [a, b, c, d], Self::pwrite),
             nr::__NR_sendfile => self.sendfile(host, a, b, c, d),
             nr::__NR_lseek => self.lseek(host, a, b, c),
             nr::__NR_open => self.open(host, HERE, a, b, c),
@@ -604,6 +607,11 @@ impl Process {
             nr::__NR_mprotect => self.mprotect(host, a, b, c),
             nr::__NR_mremap => self.mremap(host, a, b, c, d),
             nr::__NR_msync => self.msync(host, a, b, c),
+            nr::__NR_mincore => self.mincore(host, a, b, c),
+            nr::__NR_mlock | nr::__NR_munlock => self.mlock(a, b),
+            nr::__NR_mlock2 => self.mlock2(a, b, c),
+            nr::__NR_mlockall => self.mlockall(a),
+            nr::__NR_munlockall => Ok(0),
             nr::__NR_madvise => self.madvise(host, a, b, c),
             nr::__NR_brk => Ok(self.memory.set_brk(host, a)),
 
@@ -636,6 +644,17 @@ impl Process {
                 Ok(0)
             }
             nr::__NR_sched_getaffinity => self.sched_getaffinity(host, a, b, c),
+            nr::__NR_sched_getscheduler => self.sched_getscheduler(a),
+            nr::__NR_sched_getparam => self.sched_getparam(host, a, b),
+            nr::__NR_sched_setscheduler => self.sched_setscheduler(host, a, Some(b), c),
+            nr::__NR_sched_setparam => self.sched_setscheduler(host, a, None, b),
+            nr::__NR_sched_get_priority_min => priorities(a as u32).map(|[least, _]| least.into()),
+            nr::__NR_sched_get_priority_max => priorities(a as u32).map(|[_, most]| most.into()),
+            nr::__NR_getpriority => self.getpriority(a, b),
+            nr::__NR_setpriority => self.setpriority(a, b, c),
+            nr::__NR_getcpu => self.getcpu(host, a, b),
+            nr::__NR_getrusage => self.getrusage(host, a, b),
+            nr::__NR_times => self.times(host, a),
             nr::__NR_getpid => Ok(u64::from(self.config.pid)),
             nr::__NR_gettid => Ok(u64::from(self.thread.number)),
             nr::__NR_set_tid_address => {
@@ -649,6 +668,9 @@ impl Process {
             nr::__NR_getsid => self.getsid(host, a),
             nr::__NR_setsid => self.setsid(host),
             nr::__NR_wait4 => self.wait4(host, a, b, c, d),
+            // Looking at a child without taking it. Go programs do without when the call is missing.
+            nr::__NR_waitid if d & u64::from(nr::WNOWAIT) != 0 => Err(Errno::ENOSYS),
+            nr::__NR_waitid => self.waitid(host, [a, b], c, d, e),
             nr::__NR_getuid | nr::__NR_geteuid | nr::__NR_getgid | nr::__NR_getegid => {
                 Ok(u64::from(self.config.user))
             }
@@ -660,6 +682,7 @@ impl Process {
                 Ok(0)
             }
             // No supplementary groups.
+            nr::__NR_getgroups if (a as i32) < 0 => Err(Errno::EINVAL),
             nr::__NR_getgroups => Ok(0),
             // There is one user, and no way to become another.
             nr::__NR_setuid | nr::__NR_setgid => {
@@ -669,6 +692,13 @@ impl Process {
                     Err(Errno::EPERM)
                 }
             }
+            nr::__NR_setreuid | nr::__NR_setregid => self.set_users(&[a, b]),
+            nr::__NR_setresuid | nr::__NR_setresgid => self.set_users(&[a, b, c]),
+            // It returns the user from before, and that is all that it tells about a failure.
+            nr::__NR_setfsuid | nr::__NR_setfsgid => Ok(u64::from(self.config.user)),
+            nr::__NR_setgroups => Err(Errno::EPERM),
+            nr::__NR_capget => self.capget(host, a, b),
+            nr::__NR_capset => self.capset(host, a, b),
             nr::__NR_prctl => self.prctl(host, a, b),
             nr::__NR_arch_prctl => self.arch_prctl(host, a, b),
             nr::__NR_prlimit64 => self.prlimit(host, a, b, c, d),
@@ -686,8 +716,9 @@ impl Process {
                 self.thread.robust = a;
                 Ok(0)
             }
-            // Every glibc program asks for it when it starts, and does without.
-            nr::__NR_rseq => Err(Errno::ENOSYS),
+            // glibc tries them, `rseq` in every program and `clone3` for every thread, and does without.
+            // A Linux for computers with one kind of memory does not have `get_mempolicy` either.
+            nr::__NR_rseq | nr::__NR_clone3 | nr::__NR_get_mempolicy => Err(Errno::ENOSYS),
             _ => {
                 self.unsupported.insert(number);
                 Err(Errno::ENOSYS)

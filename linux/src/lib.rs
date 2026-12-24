@@ -38,6 +38,7 @@ pub mod shared;
 mod signal_calls;
 mod signal_frame;
 mod signals;
+mod small_calls;
 mod sockets;
 mod stack;
 mod terminal;

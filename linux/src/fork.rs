@@ -26,7 +26,7 @@ const MAX_BORROWED: u32 = 16;
 const MAX_INTERPRETERS: u32 = 5;
 /// The part of a script that is searched for the interpreter's name.
 const INTERPRETER_LINE: usize = 256;
-const RUSAGE: usize = 144;
+pub(crate) const RUSAGE: usize = 144;
 /// Interrupts on, as every program starts.
 const START_FLAGS: u64 = 0x202;
 
@@ -576,15 +576,8 @@ impl Process {
             pid if pid > 0 => Children::Process(pid as u32),
             group => Children::Group(group.unsigned_abs()),
         };
-        let (pid, how) = loop {
-            let ended = host.processes().reap(which).map_err(|_| Errno::ECHILD)?;
-            if let Some(ended) = ended {
-                break ended;
-            }
-            if options & raw::WNOHANG != 0 {
-                return Ok(0);
-            }
-            self.wait(host, &[Source::Child(which)], u64::MAX)?;
+        let Some((pid, how)) = self.ended_child(host, which, options)? else {
+            return Ok(0);
         };
         let code = match how {
             Status::Exit(code) => u32::from(code) << 8,
@@ -594,6 +587,62 @@ impl Process {
         // Not measured.
         self.put_optional(host, usage, &[0; RUSAGE])?;
         Ok(pid.into())
+    }
+
+    /// Wait until one of these children ends. `None` if none has and `options` has `WNOHANG`.
+    fn ended_child(
+        &mut self,
+        host: &mut impl Host,
+        which: Children,
+        options: u32,
+    ) -> Result<Option<(u32, Status)>, Errno> {
+        loop {
+            let ended = host.processes().reap(which).map_err(|_| Errno::ECHILD)?;
+            if ended.is_some() || options & raw::WNOHANG != 0 {
+                return Ok(ended);
+            }
+            self.wait(host, &[Source::Child(which)], u64::MAX)?;
+        }
+    }
+
+    pub(crate) fn waitid(
+        &mut self,
+        host: &mut impl Host,
+        [kind, id]: [u64; 2],
+        info: u64,
+        options: u64,
+        usage: u64,
+    ) -> Reply {
+        let options = int(options);
+        let events = raw::WEXITED | raw::WSTOPPED | raw::WCONTINUED;
+        if options & !(raw::WNOHANG | events | raw::__WALL) != 0 || options & events == 0 {
+            return Err(Errno::EINVAL);
+        }
+        let which = match (int(kind), int(id)) {
+            (raw::P_ALL, _) => Children::Any,
+            (raw::P_PID, pid) if pid as i32 > 0 => Children::Process(pid),
+            (raw::P_PGID, 0) => Children::Group(self.getpgid(host, 0)? as u32),
+            (raw::P_PGID, group) if group as i32 > 0 => Children::Group(group),
+            _ => return Err(Errno::EINVAL),
+        };
+        // Children never stop, and nobody waits for that alone.
+        if options & raw::WEXITED == 0 {
+            return Err(Errno::ENOSYS);
+        }
+        let ended = self.ended_child(host, which, options)?;
+        let answer = match ended {
+            None => [0; 7],
+            Some((pid, how)) => {
+                let (code, status) = match how {
+                    Status::Exit(code) => (raw::CLD_EXITED, code.into()),
+                    Status::Killed(signal) => (raw::CLD_KILLED, signal),
+                };
+                self.put_optional(host, usage, &[0; RUSAGE])?;
+                [raw::SIGCHLD, 0, code, 0, pid, self.config.user, status]
+            }
+        };
+        self.put_optional(host, info, answer.map(u32::to_le_bytes).as_flattened())?;
+        Ok(0)
     }
 
     /// Send a signal to somebody else, or to a group with this program in it.
