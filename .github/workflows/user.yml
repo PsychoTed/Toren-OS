@@ -54,6 +54,33 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  image-fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: user/image-decoder/fuzz
+    env:
+      NIGHTLY: nightly-2026-12-08
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install fuzzing tools
+        run: |
+          rustup toolchain install "$NIGHTLY" --profile minimal
+          cargo install cargo-fuzz --version 0.13.2 --locked
+      - name: Check and fuzz the image decoder
+        run: |
+          cargo fmt --check
+          cargo fetch --locked
+          cargo +"$NIGHTLY" fuzz run png regressions/* -- -runs=1
+          mkdir -p corpus/png
+          cargo +"$NIGHTLY" fuzz run png corpus/png seeds -- -max_total_time=60 -max_len=8192 -rss_limit_mb=2048
+      - uses: actions/upload-artifact@v6
+        if: failure()
+        with:
+          name: image-fuzz-failures
+          path: user/image-decoder/fuzz/artifacts/
+
   theme-fuzz:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

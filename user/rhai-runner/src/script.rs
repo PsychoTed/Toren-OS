@@ -29,6 +29,9 @@ pub struct Limits {
     pub string_bytes: usize,
     pub array_len: usize,
     pub map_len: usize,
+    /// All values and the parsed script together, in bytes. Checked before every operation. The
+    /// heap has 4 MiB more, for what a single operation may add.
+    pub memory_bytes: usize,
     /// Variables in scope and functions defined.
     pub variables: usize,
     pub functions: usize,
@@ -45,6 +48,7 @@ pub const LIMITS: Limits = Limits {
     string_bytes: 1 << 20,
     array_len: 100_000,
     map_len: 100_000,
+    memory_bytes: 12 << 20,
     variables: 1024,
     functions: 256,
     source_bytes: 256 * 1024,
@@ -71,6 +75,8 @@ pub enum Failure {
     Operations,
     Time,
     CallDepth,
+    /// The script used more than [`Limits::memory_bytes`].
+    Memory,
     /// A string, array or map grew past its limit, or too many variables or functions;
     /// `what` is Rhai's name for it ("Length of string", "Size of array", ...).
     Size {
@@ -80,7 +86,7 @@ pub enum Failure {
 
 /// The engine every script runs in, with [`LIMITS`] or `limits`. Also what
 /// `tools/rhai-api` lists for the script API reference.
-pub fn engine(print: fn(&str), now: fn() -> u64, limits: &Limits) -> Engine {
+pub fn engine(print: fn(&str), now: fn() -> u64, used: fn() -> usize, limits: &Limits) -> Engine {
     let mut engine = Engine::new();
     engine
         .set_max_operations(limits.operations)
@@ -114,23 +120,30 @@ pub fn engine(print: fn(&str), now: fn() -> u64, limits: &Limits) -> Engine {
     engine.on_print(print);
     engine.on_debug(move |text, _, _| print(text));
     let deadline = now().saturating_add(limits.time_ns);
+    let memory = limits.memory_bytes;
     engine.on_progress(move |ops| {
-        (ops % CLOCK_EVERY == 0 && now() >= deadline).then(|| Dynamic::from("time"))
+        if ops % CLOCK_EVERY == 0 && now() >= deadline {
+            return Some(Dynamic::from(Stop::Time));
+        }
+        // Also what Rhai does not measure: a map that gets new keys through `m[key] = value`
+        // (DOS-226), and many values that are each small enough.
+        (used() > memory).then(|| Dynamic::from(Stop::Memory))
     });
     engine
 }
 
 /// Run `source` with `args` as `ARGS`. `print` receives each line a script prints (without the
-/// line end). `now` is a monotonic clock in nanoseconds. The exit code: 0 when the script ends,
-/// or the integer it passed to `exit` (clamped to 0..=255).
+/// line end). `now` is a monotonic clock in nanoseconds, `used` the bytes in use on the heap. The
+/// exit code: 0 when the script ends, or the integer it passed to `exit` (clamped to 0..=255).
 pub fn run(
     source: &str,
     args: &[&str],
     print: fn(&str),
     now: fn() -> u64,
+    used: fn() -> usize,
     limits: &Limits,
 ) -> Result<u8, Failure> {
-    let engine = engine(print, now, limits);
+    let engine = engine(print, now, used, limits);
     let mut scope = Scope::new();
     let list: rhai::Array = args.iter().map(|a| Dynamic::from(a.to_string())).collect();
     scope.push_constant("ARGS", list);
@@ -172,6 +185,13 @@ pub const OWN: &[(&str, &str)] = &[
 #[derive(Clone, Copy)]
 struct ExitCode(u8);
 
+/// Why the runner itself ended a script.
+#[derive(Clone, Copy)]
+enum Stop {
+    Time,
+    Memory,
+}
+
 fn exit(code: u8) -> Box<EvalAltResult> {
     EvalAltResult::ErrorTerminated(Dynamic::from(ExitCode(code)), Position::NONE).into()
 }
@@ -188,10 +208,15 @@ fn classify(error: EvalAltResult) -> Result<u8, Failure> {
         (line, column)
     };
     match inner {
-        EvalAltResult::ErrorTerminated(value, _) => match value.try_cast::<ExitCode>() {
-            Some(ExitCode(code)) => Ok(code),
-            None => Err(Failure::Time),
-        },
+        EvalAltResult::ErrorTerminated(value, _) => {
+            if let Some(ExitCode(code)) = value.clone().try_cast() {
+                return Ok(code);
+            }
+            Err(match value.try_cast() {
+                Some(Stop::Memory) => Failure::Memory,
+                _ => Failure::Time,
+            })
+        }
         EvalAltResult::ErrorTooManyOperations(_) => Err(Failure::Operations),
         EvalAltResult::ErrorStackOverflow(_) => Err(Failure::CallDepth),
         EvalAltResult::ErrorDataTooLarge(what, _) => Err(Failure::Size { what }),
@@ -255,7 +280,8 @@ pub fn split_args(rest: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::{Cell, RefCell};
 
     std::thread_local! {
         static OUT: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
@@ -269,9 +295,39 @@ mod tests {
         std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos() as u64
     }
 
+    /// Counts what each thread has allocated: the tests run at the same time.
+    struct Counting;
+
+    #[global_allocator]
+    static HEAP: Counting = Counting;
+
+    std::thread_local! {
+        static USED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    // SAFETY: the system's allocator does the work.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            USED.set(USED.get().wrapping_add(layout.size()));
+            // SAFETY: the caller's promise.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+            USED.set(USED.get().wrapping_sub(layout.size()));
+            // SAFETY: the caller's promise.
+            unsafe { System.dealloc(at, layout) }
+        }
+    }
+
+    /// 0 if this thread has freed more than it allocated.
+    fn used() -> usize {
+        usize::try_from(USED.get() as isize).unwrap_or(0)
+    }
+
     fn eval(source: &str, args: &[&str]) -> (Result<u8, Failure>, Vec<String>) {
         OUT.with(|o| o.borrow_mut().clear());
-        let r = run(source, args, record, clock, &LIMITS);
+        let r = run(source, args, record, clock, used, &LIMITS);
         (r, OUT.with(|o| o.borrow().clone()))
     }
 
@@ -334,7 +390,7 @@ mod tests {
     #[test]
     fn endless_loops_stop() {
         assert_eq!(
-            run("loop {}", &[], record, clock, &QUICK),
+            run("loop {}", &[], record, clock, used, &QUICK),
             Err(Failure::Operations)
         );
         let short = Limits {
@@ -342,7 +398,7 @@ mod tests {
             ..LIMITS
         };
         assert_eq!(
-            run("loop {}", &[], record, clock, &short),
+            run("loop {}", &[], record, clock, used, &short),
             Err(Failure::Time)
         );
     }
@@ -398,18 +454,27 @@ mod tests {
             "let a = []; loop { a.push(1); }",
             "let m = #{}; for i in 0..2000 { m += #{}; m[`k${i}`] = i; }",
         ] {
-            let r = run(source, &[], record, clock, &small);
+            let r = run(source, &[], record, clock, used, &small);
             assert!(matches!(r, Err(Failure::Size { .. })), "{source}: {r:?}");
         }
-        // Known gap (DOS-226, #617): a new key assigned through an index is not measured
-        // until the map is used again, so the 16 MiB heap is what stops this one.
-        let r = run(
-            "let m = #{}; for i in 0..2000 { m[`k${i}`] = i; }",
-            &[],
-            record,
-            clock,
-            &small,
-        );
+    }
+
+    #[test]
+    fn a_script_has_a_memory_limit() {
+        let small = Limits {
+            memory_bytes: 1 << 20,
+            ..LIMITS
+        };
+        for source in [
+            // Rhai measures a map that gets a new key only when it is used again (DOS-226).
+            "let m = #{}; for i in 0..100000 { m[`k${i}`] = i; }",
+            // Each value is small enough.
+            "let a = []; loop { let b = []; b.pad(1000, 0); a.push(b); }",
+        ] {
+            let r = run(source, &[], record, clock, used, &small);
+            assert_eq!(r, Err(Failure::Memory), "{source}");
+        }
+        let (r, _) = eval("let m = #{}; for i in 0..2000 { m[`k${i}`] = i; }", &[]);
         assert_eq!(r, Ok(0));
     }
 

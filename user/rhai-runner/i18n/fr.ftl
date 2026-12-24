@@ -12,3 +12,4 @@ rhai-limit-operations = { $file } : arrêté après { $count } opérations (la l
 rhai-limit-time = { $file } : arrêté après { $seconds } secondes (la limite d'un script)
 rhai-limit-depth = { $file } : arrêté : des fonctions se sont appelées sur plus de { $levels } niveaux
 rhai-limit-size = { $file } : arrêté : une valeur est devenue trop grande ({ $what })
+rhai-limit-memory = { $file } : arrêté : le script a utilisé plus de { $mib } Mio de mémoire
