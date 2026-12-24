@@ -23,6 +23,9 @@ import tempfile
 import time
 from pathlib import Path
 
+# Who runs the programs on Linux if this script is root's. Not 65534 ("nobody"), which Linux also gives for a sender that
+# it does not know.
+USER = 1000
 # What the kernel says when a Linux program has no handler for its own fault, as for every program.
 FAULT = "Process N (spawned) faulted: #PF Page fault (null)\nThe program ended: Faulted(14)\n"
 # The runtime's word when a signal ended the program.
@@ -133,7 +136,7 @@ def in_shell(log, type_line, disk):
     shutil.copytree(disk, folder, dirs_exist_ok=True)
     folder.chmod(0o777)
     # A user and a group with the same number, as on Toren.
-    user = dict(user=65534, group=65534, extra_groups=[]) if os.geteuid() == 0 else {}
+    user = dict(user=USER, group=USER, extra_groups=[]) if os.geteuid() == 0 else {}
     native = subprocess.run(
         [BUSYBOX, "sh", "script"], env={}, cwd=folder, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
         timeout=60, check=False, **user)
@@ -296,7 +299,7 @@ def main():
                 options = dict(
                     executable=(programs / name.replace("/", "linux-")).resolve(), env={}, cwd=folder,
                     # Programs on Toren are never root.
-                    user="nobody" if os.geteuid() == 0 else None)
+                    user=USER if os.geteuid() == 0 else None)
                 command = [name, *arguments]
                 if answers:
                     return subprocess.CompletedProcess(command, *reversed(on_terminal(command, answers, **options)))
