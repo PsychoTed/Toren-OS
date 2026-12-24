@@ -504,6 +504,14 @@ impl Host for Toren {
                 .store(u32::from_le_bytes(word), Ordering::SeqCst);
             return Ok(());
         }
+        if let Ok(word) = <[u8; 8]>::try_from(data)
+            && addr.is_multiple_of(8)
+        {
+            // SAFETY: as below, and aligned.
+            unsafe { AtomicU64::from_ptr(addr as *mut u64) }
+                .store(u64::from_le_bytes(word), Ordering::SeqCst);
+            return Ok(());
+        }
         // SAFETY: as above, for writing. The runtime's own memory is not in the program's map.
         unsafe { core::ptr::copy(data.as_ptr(), addr as *mut u8, data.len()) };
         Ok(())

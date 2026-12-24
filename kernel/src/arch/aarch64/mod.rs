@@ -189,6 +189,11 @@ pub fn monotonic_ns() -> u64 {
     timer::monotonic_ns()
 }
 
+/// Not offered to programs yet.
+pub fn user_counter() -> Option<[u64; 2]> {
+    None
+}
+
 /// The kernel stack of the program that runs next on this core.
 pub fn set_kernel_stack(top: u64) {
     user::KERNEL_STACK[cpu_index()].store(top, core::sync::atomic::Ordering::Relaxed);

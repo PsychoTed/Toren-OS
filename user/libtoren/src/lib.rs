@@ -240,6 +240,14 @@ pub fn wall_clock_get() -> Result<u64, Error> {
     call(34, [0; 6])
 }
 
+/// The processor's counter: its value when [`clock_get`] was 0, and how much it counts in a second (ABI 0.70). With them
+/// a program can compute `clock_get` from the counter (`rdtsc` on x86-64) without a system call. They never change while the
+/// system runs. `NotSupported` where that would not give the same time.
+pub fn processor_counter() -> Result<[u64; 2], Error> {
+    let rate = call(34, [2, 0, 0, 0, 0, 0])?;
+    Ok([call(34, [3, 0, 0, 0, 0, 0])?, rate])
+}
+
 /// Nanoseconds since 1970-01-01 00:00 UTC (ABI 0.37, DOS-214): `wall_clock_get` kind 1. The
 /// kernel reads the RTC once and counts on from it with the monotonic clock. The RTC is taken
 /// as UTC. `WouldBlock` while no valid RTC reading exists yet; `NotSupported` without an RTC.

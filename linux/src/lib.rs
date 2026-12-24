@@ -44,6 +44,7 @@ mod stack;
 mod terminal;
 mod threads;
 mod timer_files;
+mod vdso;
 mod watching;
 
 pub use elf::{ElfError, Image, Segment};
@@ -65,4 +66,5 @@ pub use signal_calls::Fault;
 pub use signals::{Detail, Info};
 pub use terminal::Terminal;
 pub use timer_files::Timer;
+pub use vdso::{FastClock, ProcessorCounter};
 pub use watching::{FileEvent, Opened, Place, Watcher, WatcherState, Watching};
