@@ -147,7 +147,7 @@ mod tests {
             for seconds in [0, 1, 60, 86_400, 315_360_000] {
                 let counted = u128::from(rate) * seconds + 12_345;
                 let exact = counted * 1_000_000_000 / u128::from(rate);
-                let ours = counted * u128::from(multiplier) >> shift;
+                let ours = (counted * u128::from(multiplier)) >> shift;
                 assert!(exact - ours <= 1, "{rate} {seconds}: {exact} {ours}");
             }
         }
