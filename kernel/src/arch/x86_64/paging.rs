@@ -1276,7 +1276,8 @@ impl UserTables {
     }
 
     /// Give `copy` what this program has at `virt`, at the same address and with the same access: the
-    /// same page, which from now on nobody writes to (`SHARED`), or the promise of one. Nothing for
+    /// same page, which from now on nobody writes to (`SHARED`), or the promise of one. If the page has
+    /// all the owners that can be counted, `copy` gets a page of its own at once. Nothing for
     /// a page of a memory object. The answer says what the caller has to do.
     pub fn share(&mut self, virt: u64, copy: &mut UserTables) -> Result<Share, MapError> {
         let Some(leaf) = self.leaf(virt) else { return Ok(Share::Nothing) };
@@ -1298,16 +1299,27 @@ impl UserTables {
             return Ok(Share::Nothing);
         }
         let phys = e & ADDR;
-        if !frame::share(phys) {
-            return Err(MapError::OutOfMemory);
-        }
+        let writes = e & (W | WRITABLE) != 0;
         let shared = |e: u64| if e & W != 0 { e & !W | WRITABLE | SHARED } else { e | SHARED };
+        let answer = frame::share(phys, writes);
+        let (page, entry) = match answer {
+            frame::Shared::Yes => (phys, shared(e)),
+            // Its other owners do not write to it, and this program lets go of it only with the lock that the caller has.
+            frame::Shared::Full => {
+                let page = frame::copy_of(phys).ok_or(MapError::OutOfMemory)?.into_raw();
+                (page, e & !(ADDR | SHARED | WRITABLE) | page | if writes { W } else { 0 })
+            }
+            frame::Shared::NoMemory => return Err(MapError::OutOfMemory),
+        };
         // Without the CPU's accessed and dirty bits, which nothing reads.
-        let entry = shared(e) & !(A | D);
+        let entry = entry & !(A | D);
         if let Err(error) = copy.add_leaf(virt, |root| map_entry(root, virt, entry, account)) {
-            // SAFETY: the owner that `frame::share` added, whom no table names.
-            unsafe { frame::free_raw(phys, 0) };
+            // SAFETY: the new page, or the owner that `frame::share` added. No table names it.
+            unsafe { frame::free_raw(page, 0) };
             return Err(error);
+        }
+        if answer == frame::Shared::Full {
+            return Ok(Share::Done { flush: false });
         }
         // The CPU may set A/D bits meanwhile (DOS-014).
         leaf.update(Ordering::AcqRel, Ordering::Acquire, shared);
@@ -1393,6 +1405,13 @@ impl UserTables {
                 }
             });
         }
+    }
+
+    /// The physical page at `virt` that `frame::let_write` has to be asked about before the program may get the
+    /// right to write to it: one that other processes may have too, and that this one may not write to.
+    pub fn asks_to_write(&self, virt: u64) -> Option<u64> {
+        let e = self.leaf(virt)?.load(Ordering::Acquire);
+        (e & UNTOUCHED == 0 && e & (SHARED | WRITABLE) == SHARED).then_some(e & ADDR)
     }
 
     /// The leaf entry for `virt`, if every table on the way exists.
