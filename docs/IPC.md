@@ -56,7 +56,7 @@ calls and the mean of the fastest batch. The fastest batch filters out some of t
 virtual CPUs away: `make test` runs many QEMU instances at once, which inflates the numbers. In QEMU
 **TCG** (no KVM, as in CI), fastest batch: **~60–160 µs on one core, ~0.2–1 ms across two** (the low end
 when few instances run in parallel). That is far from the target above: there is
-no fast path yet (every call goes through the scheduler's round robin), and TCG itself is much slower than
+no fast path yet (the call hands its core over to the receiver, but the reply goes through the scheduler's round robin), and TCG itself is much slower than
 hardware, so these numbers say little about real hardware. A measurement under KVM and on the test
 machine comes with the fast path. Only the mean is measured; worst case and jitter (ADR-0018) need per-call
 timestamps and come with the real-time work. Before DOS-039 a call across cores took a whole timer tick

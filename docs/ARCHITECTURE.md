@@ -158,6 +158,12 @@ not lock the 100 Hz tick or the 10 ms resolution into any interface.
 once instead of at that core's next tick (up to 10 ms). A busy core takes it at its next tick, as before
 (round robin). Found by the IPC round-trip measurement: across cores a call took exactly one tick. A core
 that is idle when a device interrupts it looks for ready threads itself after the handler (DOS-243).
+* **Hand-over in a call:** a thread that calls another program (`ipc_call`) sleeps until the answer comes. The receiver
+it wakes therefore runs next on the caller's core, without an interrupt to another one (`sched::block_for`). The switch is
+an ordinary one: address space, IBPB, return stack and registers are handled as always. If the caller does not sleep after
+all, an idle core is told as above. The hand-over takes no turn from other threads: the next tick goes on with round robin
+from the thread that had the last turn, so a pair that keeps calling cannot starve a third thread (self-test `ipc_handover`).
+Replies and signals wake an idle core as before, because whoever sends them goes on running.
 * **TLB shootdown:** when a mapping is removed on one core, the others receive an IPI (vector 0xF0) and
 flush the address from their TLB before `unmap` returns. `unmap\_range` removes an entire range
 (at most 64 pages at a time) with a single shootdown and returns the pages only afterward; kernel stacks

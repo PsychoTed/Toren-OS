@@ -383,6 +383,8 @@ pub fn call(t: &Table, h: u32, data: Vec<u8>, send: &[u32], capacity: usize, dea
         .map_err(|_| code::NO_MEMORY)?;
     let mut msg = Message::new(data);
     msg.caps = t.detach(send).map_err(cap_code)?;
+    // The receiver runs on this core as soon as this thread sleeps.
+    let mut handover = None;
     let bound = {
         let mut q = ep.queue.lock();
         // Checked under the queue lock: `receivers_gone` drains after the
@@ -401,11 +403,11 @@ pub fn call(t: &Table, h: u32, data: Vec<u8>, send: &[u32], capacity: usize, dea
         }
         *call.state.lock() = State::Queued(msg);
         q.push(call.clone());
-        q.receivers.wake_all();
+        q.receivers.wake_all_for(&mut handover);
         q.bound.clone()
     };
     if let Some((n, bits)) = bound {
-        n.raise(bits);
+        n.raise_for(bits, &mut handover);
     }
     // A receiver was waiting: "do not wait" applied to the hand-over only.
     let deadline = if deadline.now { Deadline { until: u64::MAX, now: false } } else { deadline };
@@ -424,7 +426,7 @@ pub fn call(t: &Table, h: u32, data: Vec<u8>, send: &[u32], capacity: usize, dea
         if deadline.passed() || killed() {
             break give_up(&ep, &call)?;
         }
-        crate::sched::block(deadline.until);
+        crate::sched::block_for(deadline.until, handover.take());
     };
     let (handles, count) = slots.attach(reply.caps);
     Ok(Reply { data: reply.data, handles, count })
@@ -648,6 +650,12 @@ impl Notification {
     pub(crate) fn raise(&self, bits: u64) {
         self.word.fetch_or(bits, Ordering::AcqRel);
         self.waiters.lock().wake_all();
+    }
+
+    /// `raise` by a thread that then sleeps until whoever waits has answered it.
+    fn raise_for(&self, bits: u64, handover: &mut Option<crate::sched::Handover>) {
+        self.word.fetch_or(bits, Ordering::AcqRel);
+        self.waiters.lock().wake_all_for(handover);
     }
 
     /// Take and clear the bits (self-tests, `test=user_shell`).
@@ -960,6 +968,126 @@ pub fn test_ipc() -> bool {
     }
     check("leaks", (cap::live_nodes(), cap::live_endpoints()) == base);
     ok & crate::sched::wait_threads(threads, 3000)
+}
+
+/// The hand-over of the core in `call`: the receiver runs where the caller slept, a caller that does not
+/// sleep leaves no receiver behind, several callers of one receiver all get their answers, and a pair that
+/// keeps handing a core over does not keep it from a third thread.
+#[cfg(feature = "selftest")]
+pub fn test_ipc_handover() -> bool {
+    use crate::sched::{sleep_ms, spawn, spawn_on, wait_threads};
+    use core::sync::atomic::AtomicUsize;
+    use rights::*;
+    /// Calls that got the answer that belongs to them.
+    static ANSWERED: AtomicUsize = AtomicUsize::new(0);
+    static STOP: AtomicU64 = AtomicU64::new(0);
+    static TURNS: AtomicU64 = AtomicU64::new(0);
+    const CALLERS: usize = 6;
+    const CALLS: usize = 100;
+    let threads = crate::sched::list().len();
+    let base = (cap::live_nodes(), cap::live_endpoints());
+    let never = || false;
+    let mut ok = true;
+    let mut check = |what: &str, good: bool| {
+        if !good {
+            crate::test::line(format_args!("ipc_handover fail={}", what));
+            ok = false;
+        }
+    };
+    {
+        let Ok(t) = Table::new().map_err(|_| ()).and_then(|t| TryArc::new(t).map_err(|_| ())) else { return false };
+        let Some(ep) = Endpoint::create() else { return false };
+        let Ok(e) = t.insert_root(Object::Endpoint(ep), SEND | RECEIVE, 0) else { return false };
+        // Answers with the core it runs on and the number it was sent.
+        let serve = |t: TryArc<Table>| {
+            move || {
+                let never = || false;
+                let Ok(pending) = TryArc::new(Pending::new()) else { return };
+                while let Ok(m) = recv(&t, &pending, e, 8, Deadline::from_ns(u64::MAX), &never) {
+                    let mut answer = alloc::vec![crate::arch::cpu_index() as u8];
+                    answer.extend_from_slice(&m.data);
+                    if reply(&t, &pending, m.token, answer, &[]).is_err() || m.data.is_empty() {
+                        break;
+                    }
+                }
+            }
+        };
+        let ask = |t: &Table, n: u8| call(t, e, alloc::vec![n], &[], 8, after_ms(5000), &never).ok().filter(|r| r.data.len() == 2 && r.data[1] == n).map(|r| r.data[0]);
+        let stop = |t: &Table| call(t, e, Vec::new(), &[], 8, after_ms(5000), &never).is_ok();
+
+        check("server", spawn("handover-server", serve(t.clone())).is_ok());
+        let mut same = 0;
+        for n in 0..10 {
+            // The receiver sleeps by now, and no tick is near.
+            sleep_ms(10);
+            let me = crate::arch::cpu_index();
+            same += usize::from(ask(&t, n) == Some(me as u8));
+        }
+        // A tick of another core may come between.
+        check("same_core", same >= 7);
+        // The next sleep of this thread ends at once: the receiver must run all the same.
+        let mut awake = true;
+        for n in 0..20 {
+            crate::sched::wake(crate::sched::current_id());
+            awake &= ask(&t, n).is_some();
+        }
+        check("caller_awake", awake);
+        // The time is over before the caller sleeps.
+        let mut late = true;
+        for n in 0..20 {
+            let over = Deadline { until: 0, now: false };
+            late &= call(&t, e, alloc::vec![n], &[], 8, over, &never).is_ok() || ask(&t, n).is_some();
+        }
+        check("deadline_over", late);
+
+        ANSWERED.store(0, Ordering::Release);
+        let started = (0..CALLERS).all(|c| {
+            let t = t.clone();
+            spawn("handover-caller", move || {
+                let never = || false;
+                for n in 0..CALLS {
+                    let n = (c * 40 + n % 40) as u8;
+                    if call(&t, e, alloc::vec![n], &[], 8, after_ms(20_000), &never).is_ok_and(|r| r.data.get(1) == Some(&n)) {
+                        ANSWERED.fetch_add(1, Ordering::AcqRel);
+                    }
+                }
+            })
+            .is_ok()
+        });
+        check("many_callers", started && wait_threads(threads + 1, 30_000) && ANSWERED.load(Ordering::Acquire) == CALLERS * CALLS);
+        check("stop", stop(&t) && wait_threads(threads, 3000));
+
+        // A pair and a third thread, all on the last core.
+        let core = crate::arch::smp::online_count() - 1;
+        STOP.store(0, Ordering::Release);
+        TURNS.store(0, Ordering::Release);
+        let pair = spawn_on(core, "handover-server", serve(t.clone())).is_ok() && {
+            let t = t.clone();
+            spawn_on(core, "handover-caller", move || {
+                let never = || false;
+                while STOP.load(Ordering::Acquire) == 0 {
+                    let _ = call(&t, e, alloc::vec![1], &[], 8, after_ms(5000), &never);
+                }
+                let _ = call(&t, e, Vec::new(), &[], 8, after_ms(5000), &never);
+            })
+            .is_ok()
+        };
+        let third = spawn_on(core, "handover-third", || {
+            while STOP.load(Ordering::Acquire) == 0 {
+                TURNS.fetch_add(1, Ordering::AcqRel);
+                crate::sched::yield_now();
+            }
+        });
+        let turns = (0..100).any(|_| {
+            sleep_ms(20);
+            TURNS.load(Ordering::Acquire) >= 5
+        });
+        STOP.store(1, Ordering::Release);
+        check("third_thread", pair && third.is_ok() && turns);
+        check("pair_done", wait_threads(threads, 5000));
+    }
+    check("leaks", (cap::live_nodes(), cap::live_endpoints()) == base);
+    ok & wait_threads(threads, 3000)
 }
 
 /// Endpoint badges (ADR-0037, ABI 0.39): only an unbadged capability with

@@ -203,6 +203,9 @@ struct Cpu {
     cursor: usize,
     /// The place of the core's idle thread.
     idle: usize,
+    /// The thread that this core runs next if it can: the one that the current thread has asked something
+    /// and now sleeps to hear from (`block_for`). `NONE` outside that call.
+    first: usize,
 }
 
 struct Global {
@@ -228,7 +231,7 @@ static G: Global = Global {
         next_id: 0,
         switches: 0,
     }),
-    cpus: core::cell::UnsafeCell::new([Cpu { current: NONE, prev: NONE, cursor: 0, idle: NONE }; MAX_CPUS]),
+    cpus: core::cell::UnsafeCell::new([Cpu { current: NONE, prev: NONE, cursor: 0, idle: NONE, first: NONE }; MAX_CPUS]),
 };
 static STARTED: AtomicBool = AtomicBool::new(false);
 /// Trådar som tagits ur tabellen men vars stack inte frigjorts än (`reap`
@@ -708,6 +711,12 @@ pub fn current_id() -> u64 {
 /// not a promise (a wake meant for an earlier wait can end this one). Not
 /// with a lock held.
 pub fn block(until: u64) {
+    block_for(until, None);
+}
+
+/// `block`, and this core runs the thread that `handover` names, if it is still ready. It takes no turn
+/// from the others: the next tick goes on from the thread that had the last one.
+pub fn block_for(until: u64, handover: Option<Handover>) {
     sync::assert_may_schedule();
     if !started() {
         return;
@@ -720,11 +729,57 @@ pub fn block(until: u64) {
         if t.wake_pending || crate::time::ticks() >= until {
             t.wake_pending = false;
             unlock();
+            // `handover` tells another core when it is dropped.
             return;
         }
         s.set_state(cur, State::Blocked(until));
+        if let Some(h) = &handover {
+            c[arch::cpu_index()].first = h.slot;
+        }
+        // Done with: this stack may be away for long, and may even never run again.
+        core::mem::forget(handover);
         schedule_locked();
     });
+}
+
+/// A thread that was woken without telling a core: it is ready, and this core can run it as soon as the
+/// current thread sleeps (`block_for`). That spares an interrupt to another core, which is what most of a
+/// call between programs costs. If the current thread does not sleep, dropping this tells an idle core,
+/// as `wake` does.
+pub struct Handover {
+    id: u64,
+    slot: usize,
+}
+
+impl Drop for Handover {
+    fn drop(&mut self) {
+        let kick = with(|s, c| {
+            let t = s.slots[self.slot].as_ref()?;
+            (t.id == self.id && t.state == State::Ready).then(|| idle_cpu_for(s, c, t.pinned)).flatten()
+        });
+        if let Some(cpu) = kick {
+            arch::smp::kick(cpu);
+        }
+    }
+}
+
+/// `wake_slot`, but if the thread may run on this core it is handed to the caller.
+fn wake_slot_for_handover(slot: usize) -> Option<Handover> {
+    let (handover, kick) = with(|s, c| {
+        if !wake_thread(s, slot) {
+            return (None, None);
+        }
+        let (id, pinned) = (s.at(slot).id, s.at(slot).pinned);
+        if pinned.is_none_or(|p| p == arch::cpu_index()) {
+            (Some(Handover { id, slot }), None)
+        } else {
+            (None, idle_cpu_for(s, c, pinned))
+        }
+    });
+    if let Some(cpu) = kick {
+        arch::smp::kick(cpu);
+    }
+    handover
 }
 
 /// Make thread `id` runnable if it is blocked, otherwise make its next
@@ -814,12 +869,28 @@ impl Waiters {
 
     /// Wake them all. The list is empty then.
     pub fn wake_all(&mut self) {
+        self.wake_each(wake_slot);
+    }
+
+    /// `wake_all` for a thread that is about to sleep until one of them has answered: one of them is put in
+    /// `handover`, if that is empty.
+    pub fn wake_all_for(&mut self, handover: &mut Option<Handover>) {
+        self.wake_each(|slot| {
+            if handover.is_none() {
+                *handover = wake_slot_for_handover(slot);
+            } else {
+                wake_slot(slot);
+            }
+        });
+    }
+
+    fn wake_each(&mut self, mut wake: impl FnMut(usize)) {
         let mut at = core::mem::replace(&mut self.first, END);
         while at != END {
             let slot = at as usize;
             // Before the wake: a thread that is awake may add itself again, but only once this lock is free.
             at = NEXT[slot].load(Ordering::Relaxed);
-            wake_slot(slot);
+            wake(slot);
         }
     }
 }
@@ -944,8 +1015,11 @@ fn schedule_locked() {
     // senast (egen markör per kärna), den egna
     // tomgångstråden sist.
     let after = c[me].cursor + 1;
+    let first = core::mem::replace(&mut c[me].first, NONE);
+    let handed = first != NONE && s.slots[first].as_ref().is_some_and(|t| t.state == State::Ready && runnable(t));
     let next = s.first_ready(after, s.used, runnable).or_else(|| s.first_ready(0, after.min(s.used), runnable));
     let next = match next {
+        _ if handed => first,
         Some(i) => {
             c[me].cursor = i;
             i

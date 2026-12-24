@@ -5,7 +5,7 @@
 
 use std::fs;
 use std::hint::black_box;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Instant;
@@ -76,6 +76,34 @@ fn main() {
     time("the file saved (fsync)", 1, 1, || file.sync_all().unwrap());
     time("all of the file read back", 4, 1, || {
         assert_eq!(fs::read(FILE).unwrap().len(), written);
+    });
+    // Each of these is a question to another program of Toren, which the caller sleeps to hear from.
+    let look = || {
+        black_box(fs::metadata(FILE).unwrap());
+    };
+    time("a file looked up", 10, 200, look);
+    let (mut from, mut into) = std::io::pipe().unwrap();
+    let mut byte = [0u8];
+    time("a byte through a pipe", 10, 200, || {
+        into.write_all(&[1]).unwrap();
+        from.read_exact(&mut byte).unwrap();
+    });
+    let together = |threads: usize, f: &(dyn Fn(usize) + Sync)| {
+        thread::scope(|s| {
+            for n in 0..threads {
+                s.spawn(move || f(n));
+            }
+        });
+    };
+    time("4 threads look 200 files up each", 10, 1, || {
+        together(4, &|_| (0..200).for_each(|_| look()));
+    });
+    // Three threads that only count, which must not wait for the one that asks.
+    time("3 threads count, a 4th looks files up", 10, 1, || {
+        together(4, &|n| match n {
+            0 => (0..200).for_each(|_| look()),
+            _ => drop(black_box((0..5_000_000u32).fold(0, |a, b| black_box(a ^ b)))),
+        });
     });
     fs::remove_file(FILE).unwrap();
 }
