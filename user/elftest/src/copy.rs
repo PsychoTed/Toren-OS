@@ -219,6 +219,12 @@ pub fn probe(spawner: u64, what: &[u8]) -> ! {
         fail(165, b"a bad call");
     }
 
+    // A Linux program may say what it is called now.
+    let label = |text: &[u8]| crate::syscall5(SYS_PROCESS_CTL, 0, crate::OP_LABEL, text.as_ptr() as u64, text.len() as u64, 0).0;
+    if (label(b"a copy"), label(b"\n")) != (0, INVALID_ARGUMENT) {
+        fail(175, b"label");
+    }
+
     // Each keeps what it had, and sees nothing that the other writes.
     page(1).store(1, Ordering::Relaxed);
     let (status, child) = copy(spawner, MEMORY, &[]);

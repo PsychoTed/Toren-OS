@@ -17,13 +17,17 @@ const TICK_NS: u64 = TICK_MS * 1_000_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
     Kernel,
+    /// Started by the kernel, from Toren's own files.
     Toren,
+    /// Started by another program, such as the shell. Its name is what that program said.
+    Other,
+    /// Its name is what the program itself says.
     Linux,
 }
 
-/// The kernel's name for every program that another program started, from the terminal for example. It does not know
-/// which program that is (DOS-273), so each of them is a row of its own, with its number.
-const NO_NAME: &str = "spawned";
+/// The kernel's name for every program that another program started, from the terminal for example. The name to show is
+/// its label (ABI 0.74). Without one it is a row of its own, with its number.
+const SPAWNED: &str = "spawned";
 
 /// Every running copy of one program.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -148,12 +152,12 @@ impl Meter {
         // Milliseconds until all copies are added.
         reading.programs[0].cpu = spent.get(&0).copied().unwrap_or(0);
         for process in Records::new(processes).filter(|record| record.tag == 2) {
-            let name = process.str(24, 32);
-            let kind = match process.u32(20) {
-                1 => Kind::Linux,
-                _ => Kind::Toren,
+            let (kind, name) = match (process.u32(20), process.str(24, 32)) {
+                (1, _) => (Kind::Linux, process.str(56, 32)),
+                (_, SPAWNED) => (Kind::Other, process.str(56, 32)),
+                (_, name) => (Kind::Toren, name),
             };
-            let number = (name == NO_NAME).then_some(process.u64(0));
+            let number = name.is_empty().then_some(process.u64(0));
             let same = |p: &Program| p.kind == kind && p.name == name && p.number == number;
             let at = reading.programs.iter().position(same).unwrap_or_else(|| {
                 reading.programs.push(Program {

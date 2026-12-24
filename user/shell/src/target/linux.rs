@@ -26,8 +26,8 @@ use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE};
 use libtoren::{
     Deadline, Endpoint, Error, Handle, KILL_ON_CLOSE, LINUX, Message, Notification, OwnedHandle,
     SpawnGrant, clock_get, flags, launch, mem_create, mem_map, mem_map_object, mem_unmap,
-    process_bind, process_kill, process_spawn, process_spawn_as, process_status, random_fill,
-    rights, window,
+    process_bind, process_kill, process_label, process_spawn, process_spawn_as, process_status,
+    random_fill, rights, window,
 };
 use linux_image::input::{Input, KEYS, Mode, Writer};
 use linux_image::starter::{STARTER, can_start};
@@ -610,6 +610,7 @@ impl Shell {
             grants,
             service_line,
         )?;
+        let _ = process_label(service_process.handle(), RUNTIME);
         let page = rights::READ | rights::WRITE | rights::MAP;
         // Without a network service the program runs too, and has no network.
         let net = self.net.and_then(|net| limit(Endpoint(net), reach).ok());

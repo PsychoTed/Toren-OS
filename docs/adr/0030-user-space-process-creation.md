@@ -95,6 +95,12 @@ Every spawned process is named `spawned` in process lists. The caller does not c
 some kernel code still recognizes programs by name (the session launcher's terminal), and a caller
 must not be able to pose as one.
 
+Since ABI 0.74 it can also have a *label*, so that people can tell such programs apart (DOS-273). The
+parent sets it, or a Linux program itself (it can become another one with `execve`). Nobody vouches
+for it, so the kernel only stores it and hands it out, `ps` shows it after `spawned:`, and the
+Performance app gives such programs another type than Toren's own. Printable ASCII only: nothing
+invisible, and no letters that look like others.
+
 A process handle is the only way to see or act on another process. It shows nothing about the
 child's own capabilities or memory. This is the ADR-0027 requirement 6 rule: a program sees
 itself and its own children. A system-wide list (`ps` for an administrator) needs a separate

@@ -639,11 +639,17 @@ impl Shell {
             );
             for r in records.clone().filter(|r| r.tag == 2) {
                 let abi = if r.u32(20) == 1 { "linux" } else { "native" };
+                let name = r.str(24, 32);
+                // What a spawned process calls itself never stands alone, as if Toren said it.
+                let (mark, label) = match r.str(56, 32) {
+                    "" => ("", ""),
+                    label => (":", label),
+                };
+                let width = 12usize.saturating_sub(name.len() + mark.len());
                 out!(
                     self,
-                    "{:>4}  {:<12} {abi:<7} {:>7} {:>5} KiB\n",
+                    "{:>4}  {name}{mark}{label:<width$} {abi:<7} {:>7} {:>5} KiB\n",
                     r.u64(0),
-                    r.str(24, 32),
                     r.u32(16),
                     r.u64(8)
                 );
@@ -695,6 +701,7 @@ impl Shell {
                 j.begin_obj()
                     .field_u64("pid", r.u64(0))
                     .field_str("name", r.str(24, 32))
+                    .field_str("label", r.str(56, 32))
                     .field_str("personality", abi)
                     .field_u64("threads", u64::from(r.u32(16)))
                     .field_u64("memory_kib", r.u64(8))
