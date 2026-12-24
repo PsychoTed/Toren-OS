@@ -4,6 +4,8 @@
 pub mod dma;
 pub mod hwlog;
 mod ipc;
+#[cfg(all(any(toren, test), target_arch = "x86_64"))]
+mod mem;
 pub mod startup;
 mod sys;
 pub mod sysinfo;
@@ -12,7 +14,7 @@ pub mod wire;
 
 use core::sync::atomic::AtomicU32;
 pub use ipc::{Endpoint, Message, Notification, ReplyToken};
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", toren))]
 pub use sys::relocate;
 pub use sys::{
     Access, INTERRUPTED, PANIC_EXIT_CODE, PANIC_TEXT_MAX, WINDOW_SPAN, display_info,
