@@ -77,3 +77,4 @@ codegen-units = 1
 
 [patch.crates-io]
 cpufeatures = { path = "third_party/cpufeatures" }
+polyval = { path = "third_party/polyval" }
