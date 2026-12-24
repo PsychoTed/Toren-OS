@@ -24,53 +24,55 @@
 //!
 //! `TREE` on `tfs` makes one more endpoint per client, for one folder with everything in it
 //! ([`service::trees`]). The server learns from the endpoint when the client is gone.
-#![cfg_attr(target_os = "none", no_std)]
-#![cfg_attr(target_os = "none", no_main)]
+#![cfg_attr(any(target_os = "none", toren), no_std)]
+#![cfg_attr(any(target_os = "none", toren), no_main)]
 
 extern crate alloc;
 
-#[cfg(not(target_os = "none"))]
+#[cfg(not(any(target_os = "none", toren)))]
 extern crate std;
 
 /// On the build host this program makes a pool for a disk image (tools/pi5-image.sh).
-#[cfg(not(target_os = "none"))]
+#[cfg(not(any(target_os = "none", toren)))]
 fn main() -> std::process::ExitCode {
     make::main()
 }
 
-#[cfg(not(target_os = "none"))]
+#[cfg(not(any(target_os = "none", toren)))]
 mod make;
 
 #[path = "../../tfs-protocol.rs"]
 #[allow(dead_code)] // shared with the client
 mod protocol;
 
-#[cfg(any(test, target_os = "none"))]
+#[cfg(any(test, any(target_os = "none", toren)))]
 #[path = "../../block-protocol.rs"]
 #[allow(dead_code)] // shared with the drivers
 mod blockproto;
 
-#[cfg_attr(not(target_os = "none"), allow(dead_code))] // only the host tests use it there
+#[cfg_attr(not(any(target_os = "none", toren)), allow(dead_code))]
+// only the host tests use it there
 mod access;
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", toren))]
 mod block;
-#[cfg_attr(not(target_os = "none"), allow(dead_code))] // only the host tests use it there
+#[cfg_attr(not(any(target_os = "none", toren)), allow(dead_code))]
+// only the host tests use it there
 mod service;
 
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", toren))]
 mod heap;
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", toren))]
 mod shared;
 
 /// The client of the file trees, for the tests.
-#[cfg(all(test, not(target_os = "none")))]
+#[cfg(all(test, not(any(target_os = "none", toren))))]
 #[path = "../../linux-runtime/src/files.rs"]
 mod files;
 
-#[cfg(all(test, not(target_os = "none")))]
+#[cfg(all(test, not(any(target_os = "none", toren))))]
 mod peak;
 
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", toren))]
 mod target {
     use crate::access::{self, Access};
     use crate::block::BlockClient;

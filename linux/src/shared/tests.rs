@@ -3,7 +3,7 @@
 use super::group::Group;
 use super::memory::tests::{Bytes, ROOM};
 use super::wire::{Call, Wire};
-use super::{BadRequest, Channel, FromProgram, HasOpenFiles, Member, WindowFile};
+use super::{BadRequest, Channel, FromProgram, HasOpenFiles, Member, WindowFile, is_system};
 use crate::files::{Hold, Object, Open};
 use crate::ram::{OpenFiles, Tree};
 use crate::*;
@@ -467,6 +467,9 @@ fn hold() -> impl Strategy<Value = Hold> {
         Just(Hold::Node(1)),
         // The first file in memory.
         Just(Hold::Node(1 << 63)),
+        // `/proc`, and the first program there.
+        Just(Hold::Node(1 << 62)),
+        Just(Hold::Node(1 << 62 | u64::from(PID) << 8 | 16)),
         (1..4u64).prop_map(Hold::Open),
         (1..6u64, end()).prop_map(|(pipe, end)| Hold::End(pipe, end)),
         (1..6u64).prop_map(Hold::Listener),
@@ -537,8 +540,12 @@ fn event() -> impl Strategy<Value = FileEvent<'static>> {
     ]
 }
 
+const NAMES: &[&[u8]] = &[b"7", b"stat", b"fd", b"proc"];
+
 fn call() -> impl Strategy<Value = Call<'static>> {
     let id = 1..6u64;
+    // Also places that do not exist.
+    let system = (0..12u64, 0..32u64).prop_map(|(pid, place)| 1 << 62 | pid << 8 | place);
     let open = 1..4u64;
     let owner = prop_oneof![
         Just(LockOwner::Program),
@@ -652,6 +659,19 @@ fn call() -> impl Strategy<Value = Call<'static>> {
             info
         }),
         Just(Call::NextSignal),
+        (1..12u32).prop_map(|pid| Call::Known { pid }),
+        vec![any::<u8>(); 2].prop_map(|args| Call::Introduce {
+            about: About {
+                args,
+                ..About::default()
+            }
+        }),
+        system.clone().prop_map(|node| Call::Metadata { node }),
+        system.clone().prop_map(|folder| Call::List { folder }),
+        system.clone().prop_map(|link| Call::ReadLink { link }),
+        (system.clone(), prop::sample::select(NAMES))
+            .prop_map(|(folder, name)| Call::Lookup { folder, name }),
+        system.prop_map(|file| Call::SetSize { file, size: 0 }),
         Just(Call::WakeMe),
         hold().prop_map(Call::Hold),
         hold().prop_map(Call::Release),
@@ -826,4 +846,77 @@ fn watched_files() {
     other.flush();
     assert!(!near.0.borrow_mut().has_watches());
     assert!(near.0.borrow_mut().files().opens.is_empty());
+}
+
+/// `/proc`: which programs there are, and what they say about themselves.
+#[test]
+fn programs_as_files() {
+    let near = group();
+    let mut parent = Member::new(near.clone(), PID);
+    let (pid, process) = parent.fork(Vec::new()).unwrap();
+    let mut child = Member::new(Near(near.0.clone(), process), pid);
+    let about = About {
+        name: b"a name that is too long".into(),
+        path: b"/bin/name".into(),
+        args: vec![1; 5000],
+        started: 3,
+    };
+    child.introduce(&about);
+    child.flush();
+
+    let root = parent.root();
+    let system = parent.lookup(root, b"proc").unwrap().0;
+    assert!(is_system(system) && !is_system(root));
+    let names = |member: &mut Member<Near>, folder| {
+        let entries = member.list(folder).unwrap();
+        let names = entries.into_iter().map(|entry| entry.name);
+        names.collect::<Vec<_>>()
+    };
+    assert_eq!(names(&mut parent, root), [b"proc"]);
+    let listed = names(&mut parent, system);
+    for name in ["7", "8", "self", "meminfo", "sys"] {
+        assert!(listed.contains(&name.as_bytes().to_vec()), "{name}");
+    }
+    let find = |member: &mut Member<Near>, path: &str| {
+        let mut names = path.split('/');
+        names.try_fold(system, |folder, name| {
+            member.lookup(folder, name.as_bytes()).map(|(node, _)| node)
+        })
+    };
+    let own = find(&mut child, "self").unwrap();
+    assert_eq!(child.read_link(own), Ok(b"8".into()));
+    assert_eq!(parent.read_link(own), Ok(b"7".into()));
+    let exe = find(&mut parent, "8/exe").unwrap();
+    assert_eq!(parent.read_link(exe), Ok(b"/bin/name".into()));
+    for path in ["08", "+8", "9", "#", "8/#", "8/sys", "sys/8", "stat/x", ""] {
+        assert!(find(&mut parent, path).is_err(), "{path}");
+    }
+    let known = parent.known(pid).unwrap();
+    assert_eq!(
+        (known.parent, known.session, known.ended),
+        (PID, PID, false)
+    );
+    assert_eq!(known.about.name, b"a name that is ");
+    assert_eq!(known.about.args.len(), 4096);
+
+    // Nobody changes anything there.
+    let file = find(&mut parent, "8/stat").unwrap();
+    assert_eq!(parent.set_size(file, 0), Err(HostError::Denied));
+    assert_eq!(parent.remove(system, b"8"), Err(HostError::Denied));
+    let new = Files::create(&mut parent, system, b"new", Kind::File, 0o644);
+    assert_eq!(new, Err(HostError::Denied));
+    let moved = parent.rename(root, b"x", system, b"x");
+    assert_eq!(moved, Err(HostError::Denied));
+
+    // An open file outlives its program.
+    Files::hold(&mut parent, file);
+    child.end(Status::Exit(0));
+    assert_eq!(parent.read_link(exe), Err(HostError::NotFound));
+    assert!(parent.known(pid).unwrap().ended && parent.metadata(file).is_ok());
+    assert_eq!(parent.reap(Children::Any), Ok(Some((pid, Status::Exit(0)))));
+    assert_eq!(parent.known(pid), None);
+    assert_eq!(parent.metadata(file), Err(HostError::NotFound));
+    Files::release(&mut parent, file);
+    parent.flush();
+    assert_eq!(near.0.borrow().holds(0), 0);
 }

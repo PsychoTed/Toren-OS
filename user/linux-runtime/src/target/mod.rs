@@ -84,7 +84,7 @@ fn run(startup: Startup<'_>) -> u32 {
         if libtoren::mem_map(stack, STACK_SIZE, heap::MAP_WRITE | heap::MAP_ON_DEMAND).is_err() {
             fail("no memory");
         }
-        enter::on_stack(stack + STACK_SIZE, begin, &raw const startup as u64)
+        enter::on_stack(threads::stack_end(0), begin, &raw const startup as u64)
     }
 }
 
@@ -162,7 +162,7 @@ extern "C" fn begin(startup: u64) -> ! {
         .collect();
     let mut files = Disk::new(FileService(Endpoint(files)), root);
     // Programs count on it. Whether it can be made matters only to those that use it.
-    if files.lookup(root, b"tmp") == Err(HostError::NotFound) {
+    if matches!(files.lookup(root, b"tmp"), Err(HostError::NotFound)) {
         let _ = files.create(root, b"tmp", Kind::Folder, 0o1777);
     }
     let threads = match Threads::new(PID) {

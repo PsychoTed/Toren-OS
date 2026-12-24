@@ -7,10 +7,10 @@ use crate::files::{Device, Hold, Object, Open};
 use crate::paths::Location;
 use crate::sockets::Socket;
 use crate::{
-    Address, Children, Connect, Connection, CounterState, Detail, End, Entry, FileEvent, Flow,
-    HostError, Info, Kind, Listener, ListenerState, Lock, LockOwner, Metadata, Node, OpenFile,
-    OpenState, Opened, PairChange, PairNumber, PairState, Passed, Peer, Pipe, PipeState, Session,
-    Side, Source, Status, Stream, Target, Terminal, Timer, Watcher, WatcherState,
+    About, Address, Children, Connect, Connection, CounterState, Detail, End, Entry, FileEvent,
+    Flow, HostError, Info, Kind, Known, Listener, ListenerState, Lock, LockOwner, Metadata, Node,
+    OpenFile, OpenState, Opened, PairChange, PairNumber, PairState, Passed, Peer, Pipe, PipeState,
+    Session, Side, Source, Status, Stream, Target, Terminal, Timer, Watcher, WatcherState,
 };
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -224,6 +224,8 @@ structures! {
         bytes readable writable hung_up read_changes write_changes terminal size locked session foreground
     }
     Session { number console }
+    About { name path args started }
+    Known { parent group session terminal ended about }
     CounterState { value changes timer }
     Opened { node place is_folder writable }
     WatcherState { bytes changes }
@@ -361,6 +363,8 @@ variants! {
         79 Unwatch(watcher: watcher, watch: watch)
         80 Watcher(watcher: watcher)
         81 ReadEvents(watcher: watcher, len: len)
+        82 Introduce(about: about)
+        83 Known(pid: pid)
     }
 }
 
@@ -454,7 +458,7 @@ pub enum Call<'a> {
     Lookup {
         folder: Node,
         name: &'a [u8],
-    }, // Result<Node>
+    }, // Result<(Node, Metadata)>
     Metadata {
         node: Node,
     }, // Result<Metadata>
@@ -662,6 +666,12 @@ pub enum Call<'a> {
         of: Target,
     }, // Result<Session>
     NewSession, // Result<()>
+    Introduce {
+        about: About,
+    },
+    Known {
+        pid: u32,
+    }, // Option<Known>
     HasPair {
         pair: PairNumber,
     }, // bool

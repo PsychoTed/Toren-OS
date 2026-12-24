@@ -4,7 +4,9 @@ use super::memory::{Memories, Memory, is_in_memory};
 use super::windows::Windows;
 use super::wire::{Call, Wire};
 use crate::files::Hold;
+use crate::pair_calls;
 use crate::ram::{OpenFiles, PipeTable, ProgramTable};
+use crate::system_files::{self, MAX_ARGUMENTS, is_system};
 use crate::{
     Address, Connect, Connection, End, FileEvent, Files, HostError, LockOwner, MAX_MESSAGE, Node,
     PairNumber, Passed, Pipe, Pipes, Side, Source, Status, Terminal, Watching,
@@ -15,6 +17,11 @@ use linux_raw_sys::general::SIGKILL;
 
 /// The most processes in a group, as `RLIMIT_NPROC` would limit them.
 const MAX_PROCESSES: usize = 64;
+/// Of what a program tells about itself, for hosts with little memory.
+const MAX_NAME: usize = 15;
+const MAX_PATH: usize = 4096;
+/// The device number of `/dev/console`.
+const CONSOLE_DEVICE: u32 = 0x501;
 /// The most bytes of one answer. The program asks again for the rest.
 pub(super) const MAX_PIECE: usize = 1 << 16;
 /// How many numbers for threads a process gets at once.
@@ -193,6 +200,8 @@ fn changes_something(call: &Call<'_>) -> bool {
         | Call::HasPair { .. }
         | Call::Session { .. }
         | Call::NewSession
+        | Call::Introduce { .. }
+        | Call::Known { .. }
         // Those that make an event count as a change after they have.
         | Call::Happened(_)
         | Call::CreateWatcher
@@ -250,6 +259,7 @@ pub(super) fn only_looks(call: &Call<'_>) -> bool {
             | Call::Session { .. }
             | Call::Parent
             | Call::Group { .. }
+            | Call::Known { .. }
             | Call::NewNumbers
             | Call::Seals { .. }
             | Call::Terminal
@@ -470,6 +480,72 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         Ok(None)
     }
 
+    /// Answer a call about `/proc`. Returns all others.
+    fn answer_system<'a>(
+        &mut self,
+        process: u32,
+        pid: u32,
+        call: Call<'a>,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<Call<'a>>, BadRequest> {
+        let programs = &self.programs;
+        match call {
+            Call::Lookup { folder, name } => {
+                let found = if is_system(folder) {
+                    system_files::lookup(programs, folder, name)
+                } else if let Some(node) = system_files::enter(self.files.root(), folder, name) {
+                    Ok(node)
+                } else {
+                    return Ok(Some(call));
+                };
+                found
+                    .and_then(|node| Ok((node, system_files::metadata(programs, node)?)))
+                    .put(out);
+            }
+            Call::List { folder } if is_system(folder) => {
+                system_files::list(programs, folder).put(out);
+            }
+            Call::List { folder } if folder == self.files.root() => {
+                let mut list = self.files.list(folder);
+                if let Ok(entries) = &mut list {
+                    system_files::add_entry(folder, folder, entries);
+                }
+                list.put(out);
+            }
+            Call::Metadata { node } if is_system(node) => {
+                system_files::metadata(programs, node).put(out);
+            }
+            Call::ReadLink { link } if is_system(link) => {
+                system_files::read_link(programs, pid, link).put(out);
+            }
+            Call::Hold(hold @ Hold::Node(node)) if is_system(node) => {
+                self.process(process).add(hold);
+            }
+            // The library of the program that reads knows what is in them.
+            Call::ReadFile { file: node, .. }
+            | Call::ReadNext { file: node, .. }
+            | Call::WriteFile { file: node, .. }
+            | Call::WriteNext { file: node, .. }
+            | Call::Append { file: node, .. }
+            | Call::SetSize { file: node, .. }
+            | Call::SetPermissions { node, .. }
+            | Call::SetModified { node, .. }
+            | Call::Create { folder: node, .. }
+            | Call::CreateLink { folder: node, .. }
+            | Call::Remove { folder: node, .. }
+            | Call::AddName { file: node, .. }
+            | Call::AddName { folder: node, .. }
+            | Call::Rename { folder: node, .. }
+            | Call::Rename { to: node, .. }
+                if is_system(node) =>
+            {
+                Err::<(), _>(HostError::Denied).put(out);
+            }
+            call => return Ok(Some(call)),
+        }
+        Ok(None)
+    }
+
     fn process(&mut self, process: u32) -> &mut Process {
         self.processes.entry(process).or_default()
     }
@@ -482,6 +558,9 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         out: &mut Vec<u8>,
     ) -> Result<(), BadRequest> {
         let Some(call) = self.answer_memory(process, call, out)? else {
+            return Ok(());
+        };
+        let Some(call) = self.answer_system(process, pid, call, out)? else {
             return Ok(());
         };
         let own = self.processes.entry(process).or_default();
@@ -785,6 +864,23 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             }
 
             Call::Parent => self.programs.parent(pid).put(out),
+            Call::Introduce { mut about } => {
+                about.name.truncate(MAX_NAME);
+                about.path.truncate(MAX_PATH);
+                about.args.truncate(MAX_ARGUMENTS);
+                self.programs.introduce(pid, about);
+            }
+            Call::Known { pid } => {
+                let mut known = self.programs.known(pid);
+                if let Some(known) = &mut known {
+                    known.terminal = match pipes.pair_of(known.session) {
+                        Some(pair) => pair_calls::device(pair, Side::Program).0 as u32,
+                        None if self.programs.has_console(pid) => CONSOLE_DEVICE,
+                        None => 0,
+                    };
+                }
+                known.put(out);
+            }
             Call::Group { pid } => self.programs.group(pid).put(out),
             Call::SetGroup { pid: of, group } => {
                 self.programs.set_group(pid, of, group).put(out);
@@ -869,6 +965,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
 
     pub(super) fn release(&mut self, hold: Hold) {
         match hold {
+            Hold::Node(node) if is_system(node) => {}
             Hold::Node(node) if is_in_memory(node) => self.memories.release(node),
             Hold::Node(node) => self.files.release(node),
             Hold::Open(open) => self.files.release_open(open),

@@ -5,11 +5,11 @@ use super::memory::is_in_memory;
 use super::wire::{Call, Wire};
 use crate::files::Hold;
 use crate::{
-    Address, Children, Connect, Connection, Counter, CounterState, End, Entry, FileEvent, Files,
-    Flow, HostError, Info, Kind, Listener, ListenerState, Lock, LockOwner, Metadata, Node,
-    OpenFile, OpenState, Opened, PairChange, PairNumber, PairState, Passed, Peer, Pipe, PipeState,
-    Pipes, Processes, Received, Session, Side, Source, Status, Target, Terminal, Timer, Watcher,
-    WatcherState, Watching,
+    About, Address, Children, Connect, Connection, Counter, CounterState, End, Entry, FileEvent,
+    Files, Flow, HostError, Info, Kind, Known, Listener, ListenerState, Lock, LockOwner, Metadata,
+    Node, OpenFile, OpenState, Opened, PairChange, PairNumber, PairState, Passed, Peer, Pipe,
+    PipeState, Pipes, Processes, Received, Session, Side, Source, Status, Target, Terminal, Timer,
+    Watcher, WatcherState, Watching,
 };
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
@@ -332,7 +332,7 @@ impl<C: Channel> Files for Member<C> {
         self.ask(&Call::Root)
     }
 
-    fn lookup(&mut self, folder: Node, name: &[u8]) -> Result<Node, HostError> {
+    fn lookup(&mut self, folder: Node, name: &[u8]) -> Result<(Node, Metadata), HostError> {
         self.ask(&Call::Lookup { folder, name })
     }
 
@@ -794,6 +794,15 @@ impl<C: Channel> Pipes for Member<C> {
 }
 
 impl<C: Channel> Processes for Member<C> {
+    fn introduce(&mut self, about: &About) {
+        let about = about.clone();
+        self.tell(&Call::Introduce { about });
+    }
+
+    fn known(&mut self, pid: u32) -> Option<Known> {
+        self.ask(&Call::Known { pid })
+    }
+
     fn session(&mut self, of: Target) -> Result<Session, HostError> {
         self.ask(&Call::Session { of })
     }

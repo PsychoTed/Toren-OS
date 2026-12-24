@@ -44,13 +44,18 @@ use crate::mm;
 use crate::sync;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 
 /// Stackstorlek för kärntrådar (sidor à 4 KiB).
 pub const STACK_PAGES: u64 = 4;
 const MAX_CPUS: usize = sync::MAX_CPUS;
-/// Högst så många trådar samtidigt (samma som antalet stackar).
-pub const MAX_THREADS: usize = mm::stack::MAX_STACKS;
+/// Högst så många trådar samtidigt.
+pub const MAX_THREADS: usize = 512;
+/// Places that ordinary programs cannot take, so that Toren's own services and the kernel can always start a
+/// thread, whatever the programs do.
+pub const RESERVED: usize = 64;
+/// In `Sched::ids`: nobody is there.
+const FREE: u64 = u64::MAX;
 const NONE: usize = usize::MAX;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -163,13 +168,23 @@ impl Thread {
 }
 
 struct Sched {
-    /// `MAX_THREADS` platser, allokerade en gång i `init`. En tråd ligger
-    /// kvar på sin plats tills den städas bort, så adressen till dess
-    /// `rsp`-fält står still under ett trådbyte.
-    slots: Vec<Option<Thread>>,
-    /// Platserna efter den sista använda är tomma: sökningarna (under låset,
-    /// med avbrott avstängda) går bara hit, inte igenom alla `MAX_THREADS`.
+    /// `MAX_THREADS` places, allocated once in `init`. A thread is in a box of its own, so its `rsp` field
+    /// stays where it is during a switch, and a place without a thread costs only a pointer.
+    slots: Vec<Option<Box<Thread>>>,
+    /// The places after the last used one are empty: the searches (with the lock, interrupts off) end here.
     used: usize,
+    /// What the searches look at, each side by side in memory, so that a search does not have to touch every
+    /// thread. The thread's id, or `FREE`:
+    ids: Vec<u64>,
+    /// The tick at which a sleeping or blocked thread goes on by itself, or `u64::MAX`:
+    until: Vec<u64>,
+    /// Not later than the first of those.
+    next_until: u64,
+    /// The threads that are ready, without the idle threads. One can still be `on_cpu`.
+    ready: [u64; MAX_THREADS / 64],
+    /// How many threads there are, and how many of them are dead.
+    count: usize,
+    dead: usize,
     next_id: u64,
     switches: u64,
 }
@@ -186,6 +201,8 @@ struct Cpu {
     /// Med en egen markör når kärnan varje tråd som den får köra inom ett
     /// varv av sina egna val.
     cursor: usize,
+    /// The place of the core's idle thread.
+    idle: usize,
 }
 
 struct Global {
@@ -199,8 +216,19 @@ unsafe impl Sync for Global {}
 
 static G: Global = Global {
     lock: AtomicBool::new(false),
-    sched: core::cell::UnsafeCell::new(Sched { slots: Vec::new(), used: 0, next_id: 0, switches: 0 }),
-    cpus: core::cell::UnsafeCell::new([Cpu { current: NONE, prev: NONE, cursor: 0 }; MAX_CPUS]),
+    sched: core::cell::UnsafeCell::new(Sched {
+        slots: Vec::new(),
+        used: 0,
+        ids: Vec::new(),
+        until: Vec::new(),
+        next_until: u64::MAX,
+        ready: [0; MAX_THREADS / 64],
+        count: 0,
+        dead: 0,
+        next_id: 0,
+        switches: 0,
+    }),
+    cpus: core::cell::UnsafeCell::new([Cpu { current: NONE, prev: NONE, cursor: 0, idle: NONE }; MAX_CPUS]),
 };
 static STARTED: AtomicBool = AtomicBool::new(false);
 /// Trådar som tagits ur tabellen men vars stack inte frigjorts än (`reap`
@@ -244,21 +272,64 @@ fn with<R>(f: impl FnOnce(&mut Sched, &mut [Cpu; MAX_CPUS]) -> R) -> R {
 
 impl Sched {
     /// Platserna som kan vara använda.
-    fn live(&self) -> &[Option<Thread>] {
+    fn live(&self) -> &[Option<Box<Thread>>] {
         &self.slots[..self.used]
     }
 
-    fn live_mut(&mut self) -> &mut [Option<Thread>] {
-        &mut self.slots[..self.used]
+    /// The place of the thread `id`, if it has not ended.
+    fn find(&self, id: u64) -> Option<usize> {
+        let i = self.ids[..self.used].iter().position(|&other| other == id)?;
+        self.slots[i].as_ref().is_some_and(|t| t.state != State::Dead).then_some(i)
+    }
+
+    /// The only way to change a thread's state: the lists above follow.
+    fn set_state(&mut self, i: usize, state: State) {
+        let t = self.slots[i].as_mut().expect("thread missing");
+        self.dead += usize::from(state == State::Dead && t.state != State::Dead);
+        t.state = state;
+        let bit = 1 << (i % 64);
+        if state == State::Ready && t.idle_for.is_none() {
+            self.ready[i / 64] |= bit;
+        } else {
+            self.ready[i / 64] &= !bit;
+        }
+        self.until[i] = match state {
+            State::Sleeping(until) | State::Blocked(until) => until,
+            _ => u64::MAX,
+        };
+        self.next_until = self.next_until.min(self.until[i]);
+    }
+
+    /// The first ready thread in the places `from..to` that `may` takes.
+    fn first_ready(&self, from: usize, to: usize, may: impl Fn(&Thread) -> bool) -> Option<usize> {
+        let mut at = from;
+        while at < to {
+            let word = self.ready[at / 64] >> (at % 64);
+            if word == 0 {
+                at = (at / 64 + 1) * 64;
+                continue;
+            }
+            at += word.trailing_zeros() as usize;
+            if at < to && self.slots[at].as_ref().is_some_and(|t| may(t)) {
+                return Some(at);
+            }
+            at += 1;
+        }
+        None
     }
 
     /// Ta ut en tråd ur tabellen.
-    fn take(&mut self, i: usize) -> Option<Thread> {
-        let t = self.slots[i].take();
-        while self.used > 0 && self.slots[self.used - 1].is_none() {
+    fn take(&mut self, i: usize) -> Option<Box<Thread>> {
+        let t = self.slots[i].take()?;
+        self.dead -= usize::from(t.state == State::Dead);
+        self.count -= 1;
+        self.ids[i] = FREE;
+        self.until[i] = u64::MAX;
+        self.ready[i / 64] &= !(1 << (i % 64));
+        while self.used > 0 && self.ids[self.used - 1] == FREE {
             self.used -= 1;
         }
-        t
+        Some(t)
     }
 
     fn at(&mut self, i: usize) -> &mut Thread {
@@ -266,13 +337,20 @@ impl Sched {
     }
 
     /// Lägg in en tråd på en ledig plats. Ingen allokering.
-    fn insert(&mut self, mut t: Thread) -> Result<(u64, usize), Thread> {
-        let Some(i) = self.slots.iter().position(Option::is_none) else { return Err(t) };
+    fn insert(&mut self, mut t: Box<Thread>) -> Result<(u64, usize), Box<Thread>> {
+        let ordinary = t.process.as_ref().is_some_and(|p| p.account() == mm::frame::Account::Apps);
+        if ordinary && self.count >= MAX_THREADS - RESERVED {
+            return Err(t);
+        }
+        let Some(i) = self.ids.iter().position(|&id| id == FREE) else { return Err(t) };
         self.used = self.used.max(i + 1);
+        self.count += 1;
         t.id = self.next_id;
         self.next_id += 1;
-        let id = t.id;
+        let (id, state) = (t.id, t.state);
+        self.ids[i] = id;
         self.slots[i] = Some(t);
+        self.set_state(i, state);
         Ok((id, i))
     }
 }
@@ -283,14 +361,18 @@ pub fn init(main_stack_pages: u64) {
     // Hela tabellen allokeras här, med avbrott påslagna.
     let mut slots = Vec::with_capacity(MAX_THREADS);
     slots.resize_with(MAX_THREADS, || None);
-    let mut main = Thread::new("main", State::Running);
+    let (ids, until) = (alloc::vec![FREE; MAX_THREADS], alloc::vec![u64::MAX; MAX_THREADS]);
+    let mut main = Box::new(Thread::new("main", State::Running));
     main.stack_pages = main_stack_pages;
     with(|s, c| {
         s.slots = slots;
+        s.ids = ids;
+        s.until = until;
         let (_, i) = s.insert(main).ok().expect("empty table");
         c[arch::cpu_index()].current = i;
     });
-    spawn_inner("idle/0", Some(0), Some(0), || idle_loop()).expect("no slot for the idle thread");
+    let idle = spawn_inner("idle/0", Some(0), Some(0), || idle_loop()).expect("no slot for the idle thread");
+    with(|s, c| c[0].idle = s.find(idle).unwrap_or(NONE));
     STARTED.store(true, Ordering::Release);
 }
 
@@ -298,13 +380,14 @@ pub fn init(main_stack_pages: u64) {
 /// tomgångstråd. Kommer aldrig tillbaka.
 pub fn ap_idle() -> ! {
     let cpu = arch::cpu_index();
-    let mut t = Thread::new(IDLE_NAMES[cpu.min(IDLE_NAMES.len() - 1)], State::Running);
+    let mut t = Box::new(Thread::new(IDLE_NAMES[cpu.min(IDLE_NAMES.len() - 1)], State::Running));
     t.idle_for = Some(cpu);
     t.pinned = Some(cpu);
     t.stack_pages = STACK_PAGES;
     let placed = with(|s, c| match s.insert(t) {
         Ok((_, i)) => {
             c[cpu].current = i;
+            c[cpu].idle = i;
             true
         }
         Err(_) => false,
@@ -432,10 +515,11 @@ pub fn with_upcall<R>(f: impl FnOnce(&mut crate::upcall::Upcall) -> R) -> R {
 pub fn interrupt_thread(process: &crate::process::Process, id: u64, at: u64) -> bool {
     let now = arch::monotonic_ns();
     let runs_on = with(|s, _| {
-        let own = |t: &&mut Thread| {
-            t.id == id && t.state != State::Dead && t.process.as_ref().is_some_and(|p| core::ptr::eq(&**p, process))
-        };
-        let t = s.live_mut().iter_mut().flatten().find(own)?;
+        let i = s.find(id)?;
+        let t = s.at(i);
+        if !t.process.as_ref().is_some_and(|p| core::ptr::eq(&**p, process)) {
+            return None;
+        }
         t.upcall.interrupt_at(at);
         Some((t.on_cpu && at <= now).then_some(t.cpu))
     });
@@ -502,6 +586,7 @@ fn spawn_boxed(
         Some(_) => Some(mm::try_box(arch::fpu::State::initial()).map_err(|_| SpawnError::NoMemory)?),
         None => None,
     };
+    let mut t = mm::try_box(Thread::new(name, State::Ready)).map_err(|_| SpawnError::NoMemory)?;
     // Dubbel Box: `dyn FnOnce` är en fet pekare, men vi har bara ett register.
     let arg = Box::into_raw(mm::try_box(f).map_err(|_| SpawnError::NoMemory)?);
     let stack = match mm::stack::alloc(STACK_PAGES) {
@@ -514,7 +599,6 @@ fn spawn_boxed(
     };
     // SAFETY: stacken är nyss allokerad och mappad, och ingen annan använder den.
     let rsp = unsafe { context::init_stack(stack.top(), arg as u64) };
-    let mut t = Thread::new(name, State::Ready);
     t.rsp = rsp;
     t.stack = Some(stack);
     t.stack_pages = STACK_PAGES;
@@ -564,7 +648,7 @@ pub fn exit() -> ! {
         lock();
         let (s, c) = data();
         let cur = c[arch::cpu_index()].current;
-        s.at(cur).state = State::Dead;
+        s.set_state(cur, State::Dead);
         schedule_locked();
     });
     unreachable!("dead thread ran again")
@@ -605,7 +689,7 @@ pub fn sleep_ms(ms: u64) {
     }
     with(|s, c| {
         let cur = c[arch::cpu_index()].current;
-        s.at(cur).state = State::Sleeping(until);
+        s.set_state(cur, State::Sleeping(until));
     });
     yield_now();
 }
@@ -631,13 +715,14 @@ pub fn block(until: u64) {
     sync::without_interrupts(|| {
         lock();
         let (s, c) = data();
-        let t = s.at(c[arch::cpu_index()].current);
+        let cur = c[arch::cpu_index()].current;
+        let t = s.at(cur);
         if t.wake_pending || crate::time::ticks() >= until {
             t.wake_pending = false;
             unlock();
             return;
         }
-        t.state = State::Blocked(until);
+        s.set_state(cur, State::Blocked(until));
         schedule_locked();
     });
 }
@@ -646,14 +731,102 @@ pub fn block(until: u64) {
 /// `block` return at once. Unknown or ended threads are ignored. Safe with
 /// interrupts off; not with the scheduler lock held.
 pub fn wake(id: u64) {
+    wake_found(|s| s.find(id));
+}
+
+/// `wake` without a search, for the thread that had place `slot`.
+pub fn wake_at(id: u64, slot: u16) {
+    wake_found(|s| {
+        let i = slot as usize;
+        s.slots[i].as_ref().is_some_and(|t| t.id == id && t.state != State::Dead).then_some(i)
+    });
+}
+
+/// `wake` for the thread in place `slot`, which must be there and stay (`Waiters`).
+fn wake_slot(slot: usize) {
+    wake_found(|_| Some(slot));
+}
+
+fn wake_found(find: impl FnOnce(&Sched) -> Option<usize>) {
     let kick = with(|s, c| {
-        let i = s.live().iter().position(|t| t.as_ref().is_some_and(|t| t.id == id && t.state != State::Dead))?;
+        let i = find(s)?;
         let pinned = s.at(i).pinned;
-        wake_thread(s.at(i)).then(|| idle_cpu_for(s, c, pinned)).flatten()
+        wake_thread(s, i).then(|| idle_cpu_for(s, c, pinned)).flatten()
     });
     if let Some(cpu) = kick {
         arch::smp::kick(cpu);
     }
+}
+
+/// Threads that wait for the same thing, woken all at once: they check again what they wait for. A thread waits
+/// for one thing at a time, so its place in the table is enough to link it to the next one, and the list has a
+/// fixed size however many wait. Whoever has the list keeps it behind a lock of its own, and a thread that has
+/// added itself must remove itself with it before it waits for anything else or ends.
+pub struct Waiters {
+    first: u16,
+}
+
+/// The place after this one in the list that it is in, or `END`. Behind that list's lock.
+static NEXT: [AtomicU16; MAX_THREADS] = [const { AtomicU16::new(0) }; MAX_THREADS];
+const END: u16 = u16::MAX;
+
+impl Waiters {
+    pub const fn new() -> Waiters {
+        Waiters { first: END }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.first == END
+    }
+
+    /// The link that leads to `slot`: `None` for the first one, which is `self.first`.
+    fn before(&self, slot: u16) -> Option<Option<u16>> {
+        let (mut before, mut at) = (None, self.first);
+        while at != END {
+            if at == slot {
+                return Some(before);
+            }
+            before = Some(at);
+            at = NEXT[at as usize].load(Ordering::Relaxed);
+        }
+        None
+    }
+
+    /// The current thread waits, if it does not already.
+    pub fn add_current(&mut self) {
+        let slot = current_slot();
+        if self.before(slot).is_none() {
+            NEXT[slot as usize].store(self.first, Ordering::Relaxed);
+            self.first = slot;
+        }
+    }
+
+    pub fn remove_current(&mut self) {
+        let slot = current_slot();
+        if let Some(before) = self.before(slot) {
+            let next = NEXT[slot as usize].load(Ordering::Relaxed);
+            match before {
+                Some(before) => NEXT[before as usize].store(next, Ordering::Relaxed),
+                None => self.first = next,
+            }
+        }
+    }
+
+    /// Wake them all. The list is empty then.
+    pub fn wake_all(&mut self) {
+        let mut at = core::mem::replace(&mut self.first, END);
+        while at != END {
+            let slot = at as usize;
+            // Before the wake: a thread that is awake may add itself again, but only once this lock is free.
+            at = NEXT[slot].load(Ordering::Relaxed);
+            wake_slot(slot);
+        }
+    }
+}
+
+/// The current thread's place, which it has until it ends.
+pub fn current_slot() -> u16 {
+    with(|_, c| c[arch::cpu_index()].current as u16)
 }
 
 /// `wake` for every thread of `process` (it is ending: threads blocked in
@@ -662,9 +835,10 @@ pub fn wake_process(process: &crate::process::Process) {
     // A process ends rarely; its threads are picked up at the next tick at
     // the latest. No IPIs here.
     with(|s, _| {
-        for t in s.live_mut().iter_mut().flatten() {
-            if t.state != State::Dead && t.process.as_ref().is_some_and(|p| core::ptr::eq(&**p, process)) {
-                wake_thread(t);
+        for i in 0..s.used {
+            let own = |t: &Thread| t.process.as_ref().is_some_and(|p| core::ptr::eq(&**p, process));
+            if s.slots[i].as_ref().is_some_and(|t| t.state != State::Dead && own(t)) {
+                wake_thread(s, i);
             }
         }
     });
@@ -672,12 +846,12 @@ pub fn wake_process(process: &crate::process::Process) {
 
 /// `true` if the thread went from blocked to ready (so a core may have to be
 /// told), `false` if only its next `block` returns at once.
-fn wake_thread(t: &mut Thread) -> bool {
-    if let State::Blocked(_) = t.state {
-        t.state = State::Ready;
+fn wake_thread(s: &mut Sched, i: usize) -> bool {
+    if let State::Blocked(_) = s.at(i).state {
+        s.set_state(i, State::Ready);
         true
     } else {
-        t.wake_pending = true;
+        s.at(i).wake_pending = true;
         false
     }
 }
@@ -743,11 +917,13 @@ pub fn on_timer() {
     }
     let now = crate::time::ticks();
     s.at(cur).ticks += 1;
-    for t in s.live_mut().iter_mut().flatten() {
-        if let State::Sleeping(until) | State::Blocked(until) = t.state
-            && now >= until
-        {
-            t.state = State::Ready;
+    if now >= s.next_until {
+        s.next_until = u64::MAX;
+        for i in 0..s.used {
+            if now >= s.until[i] {
+                s.set_state(i, State::Ready);
+            }
+            s.next_until = s.next_until.min(s.until[i]);
         }
     }
     schedule_locked();
@@ -760,23 +936,25 @@ fn schedule_locked() {
     let (s, c) = data();
     let cur = c[me].current;
     if s.at(cur).state == State::Running {
-        s.at(cur).state = State::Ready;
+        s.set_state(cur, State::Ready);
     }
-    let n = s.used;
-    let runnable = |i: usize, t: &Thread| {
-        t.state == State::Ready && t.idle_for.is_none() && (!t.on_cpu || i == cur) && t.pinned.is_none_or(|p| p == me)
-    };
+    let current_id = s.at(cur).id;
+    let runnable = |t: &Thread| (!t.on_cpu || t.id == current_id) && t.pinned.is_none_or(|p| p == me);
     // Round robin: nästa redo tråd efter den som den här kärnan valde
     // senast (egen markör per kärna), den egna
     // tomgångstråden sist.
-    let next = (1..=n)
-        .map(|k| (c[me].cursor + k) % n)
-        .find(|&i| s.slots[i].as_ref().is_some_and(|t| runnable(i, t)))
-        .inspect(|&i| c[me].cursor = i)
-        .or_else(|| s.live().iter().position(|t| t.as_ref().is_some_and(|t| t.idle_for == Some(me))))
-        .unwrap_or(cur);
+    let after = c[me].cursor + 1;
+    let next = s.first_ready(after, s.used, runnable).or_else(|| s.first_ready(0, after.min(s.used), runnable));
+    let next = match next {
+        Some(i) => {
+            c[me].cursor = i;
+            i
+        }
+        None if c[me].idle != NONE => c[me].idle,
+        None => cur,
+    };
+    s.set_state(next, State::Running);
     let next_t = s.at(next);
-    next_t.state = State::Running;
     next_t.on_cpu = true;
     next_t.cpu = me;
     if next == cur {
@@ -875,6 +1053,9 @@ fn finish_switch() {
 pub fn reap() {
     loop {
         let dead = with(|s, c| {
+            if s.dead == 0 {
+                return None;
+            }
             let i = s.live().iter().position(|t| t.as_ref().is_some_and(|t| t.state == State::Dead && !t.on_cpu))?;
             if c.iter().any(|c| c.current == i || c.prev == i) {
                 // Ska inte kunna hända: on_cpu och kärnornas pekare är oense.

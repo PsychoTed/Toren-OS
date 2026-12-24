@@ -62,7 +62,7 @@ File service codes: `NOT_FOUND` → `NotFound`, `EXISTS` → `AlreadyExists`, `N
 | Call | Backed by | Status |
 |---|---|---|
 | `process::exit(code)` | `exit` (1) | exists |
-| `thread::spawn(f)` (allocates stack, TLS) | `thread_create` (6), `mem_map` (4), `thread_set_base` (9) | partial: unsafe raw call only; limit 16 threads per process |
+| `thread::spawn(f)` (allocates stack, TLS) | `thread_create` (6), `mem_map` (4), `thread_set_base` (9) | partial: unsafe raw call only; limit 128 threads per process |
 | `JoinHandle::join()` | wait-on-address on a thread-exit word | missing (kernel) |
 | `thread::yield_now()` | `yield` (2) | exists |
 | `thread::sleep(d)` | `notify_wait` (20) with deadline on a private notification | library |

@@ -2,7 +2,8 @@
 
 use crate::files::Open;
 use crate::{
-    Info, NetSocket, Network, Opened, Registers, SharedFile, Terminal, Timer, Watcher, Watching,
+    About, Info, Known, NetSocket, Network, Opened, Registers, SharedFile, Terminal, Timer,
+    Watcher, Watching,
 };
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -19,6 +20,10 @@ pub enum Protection {
 impl Protection {
     pub fn readable(self) -> bool {
         self != Protection::None
+    }
+
+    pub fn executable(self) -> bool {
+        self == Protection::ReadExecute
     }
 
     pub fn writable(self) -> bool {
@@ -151,7 +156,8 @@ pub struct Lock {
 /// a folder that was removed (`NotFound`).
 pub trait Files {
     fn root(&mut self) -> Node;
-    fn lookup(&mut self, folder: Node, name: &[u8]) -> Result<Node, HostError>;
+    /// The node with this name and its metadata, which saves the question that always follows.
+    fn lookup(&mut self, folder: Node, name: &[u8]) -> Result<(Node, Metadata), HostError>;
     fn metadata(&mut self, node: Node) -> Result<Metadata, HostError>;
     /// Everything in the folder, in any order, without `.` and `..`.
     fn list(&mut self, folder: Node) -> Result<Vec<Entry>, HostError>;
@@ -564,6 +570,13 @@ pub trait Processes {
     /// Take a child that has ended. `None` when all of them are still running, `NotFound` when
     /// there are none.
     fn reap(&mut self, which: Children) -> Result<Option<(u32, Status)>, HostError>;
+
+    /// Others can know this about the program now.
+    fn introduce(&mut self, _about: &About) {}
+    /// What this program can know about one that exists.
+    fn known(&mut self, _pid: u32) -> Option<Known> {
+        None
+    }
 
     /// Make a child that borrows this program's memory and processor (`vfork`), and return its
     /// number. Until [`Processes::give_back`] this program does not run, and the host acts for the
