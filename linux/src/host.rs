@@ -248,10 +248,28 @@ pub enum End {
     Write,
 }
 
+/// What a pipe or a socket carries.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Flow {
+    /// Bytes, however they were written.
+    #[default]
+    Bytes,
+    /// One write is one read (`SOCK_SEQPACKET`).
+    Messages,
+    /// The same, but the end of the other side is not told to a reader (`SOCK_DGRAM`).
+    Datagrams,
+}
+
+/// The most in one message.
+pub const MAX_MESSAGE: usize = 1 << 16;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PipeState {
+    /// All that waits, but only the next message of [`Flow::Datagrams`].
     pub bytes: usize,
-    /// Bytes that can be written before somebody reads.
+    /// How much is there for one read, which can be a message with 0 bytes. `None` for nothing.
+    pub next: Option<usize>,
+    /// Bytes that can be written before somebody reads, or the longest message.
     pub room: usize,
     /// Whether any program still holds that end.
     pub readers: bool,
@@ -272,8 +290,10 @@ pub struct Received {
     pub bytes: usize,
     /// The open files that came with a write, when its first byte was read.
     pub passed: Vec<Passed>,
-    /// How much of that write is left.
+    /// How much of that write is left, or of a message was too long for the reader and is lost.
     pub rest: usize,
+    /// There was nothing, and there will never be more.
+    pub end: bool,
 }
 
 /// The host's name for a counter, which `eventfd` makes. One of `timerfd` has a timer, and no value.
@@ -399,14 +419,15 @@ pub enum PairChange {
 /// Pipes and what else connects programs. Several programs can hold the ends of one, so nothing here waits.
 pub trait Pipes {
     /// A new pipe with both ends held once.
-    fn create(&mut self) -> Result<Pipe, HostError>;
+    fn create(&mut self, flow: Flow) -> Result<Pipe, HostError>;
     fn state(&mut self, pipe: Pipe) -> PipeState;
     /// `None` when there is nothing yet, 0 bytes when there will never be more. Stops where a write
     /// with open files ends, so that the program gets the files of one write at a time.
     fn read(&mut self, pipe: Pipe, buf: &mut [u8]) -> Result<Option<Received>, HostError>;
     /// `None` when there is no room. Up to `PIPE_BUF` (4,096) bytes are written together or not at
     /// all. `Broken` when nobody holds the other end. Takes the open files if it writes something. They
-    /// belong to the first byte.
+    /// belong to the first byte. A message, up to [`MAX_MESSAGE`], is never split, and can be empty. For those
+    /// it is `NotFound` when the other end is gone, and `Broken` after [`Pipes::shut`].
     fn write(
         &mut self,
         pipe: Pipe,
@@ -419,7 +440,7 @@ pub trait Pipes {
     fn hold(&mut self, pipe: Pipe, end: End);
     /// The pipe is gone when nobody holds any end.
     fn release(&mut self, pipe: Pipe, end: End);
-    /// Copy what is in the pipe and leave it there.
+    /// Copy what is in the pipe, or the next message, and leave it there.
     fn peek(&mut self, pipe: Pipe, buf: &mut [u8]) -> usize;
     /// From now on it is as if nobody held this end, although some still do and release it later. A
     /// reader still gets what was in the pipe, and then 0.
@@ -439,8 +460,9 @@ pub trait Pipes {
     fn hold_counter(&mut self, counter: Counter);
     fn release_counter(&mut self, counter: Counter);
 
-    /// Take an address, and hold the listener once. `Exists` if another one has the address.
-    fn bind(&mut self, address: Address) -> Result<Listener, HostError>;
+    /// Take an address, and hold the listener once. `Exists` if another one has the address. Sockets with
+    /// another flow have abstract names of their own.
+    fn bind(&mut self, address: Address, flow: Flow) -> Result<Listener, HostError>;
     /// From now on programs can connect, and find this peer. Up to `backlog` and one more wait at the same
     /// time. Can be called again.
     fn listen(&mut self, listener: Listener, backlog: u32, peer: Peer);
@@ -449,8 +471,8 @@ pub trait Pipes {
     fn stop_listening(&mut self, listener: Listener);
     /// Also for a listener that is gone: not listening, and its changes are `u64::MAX`.
     fn listener(&mut self, listener: Listener) -> ListenerState;
-    /// `NotFound` when nobody listens there.
-    fn connect(&mut self, address: &Address, from: Peer) -> Result<Connect, HostError>;
+    /// `NotFound` when nobody listens there, `NotSupported` when a socket with another flow has the file.
+    fn connect(&mut self, address: &Address, flow: Flow, from: Peer) -> Result<Connect, HostError>;
     /// The connection that has waited the longest, if there is any.
     fn accept(&mut self, listener: Listener) -> Option<Connection>;
     fn hold_listener(&mut self, listener: Listener);

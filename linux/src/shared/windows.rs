@@ -7,7 +7,7 @@
 use super::group::{Group, HasOpenFiles};
 use super::memory::{Memory, is_in_memory};
 use crate::files::{Hold, Object, Open};
-use crate::{Address, Connection, End, HostError, Listener, Node, Passed, Peer, Pipes};
+use crate::{Address, Connection, End, Flow, HostError, Listener, Node, Passed, Peer, Pipes};
 use alloc::vec::Vec;
 use linux_raw_sys::general::{F_SEAL_GROW, F_SEAL_SEAL, F_SEAL_SHRINK, F_SEAL_WRITE};
 
@@ -52,7 +52,7 @@ pub enum FromProgram {
 impl<F: HasOpenFiles, M: Memory> Group<F, M> {
     /// Programs can connect from now on.
     pub fn serve_windows(&mut self) -> Result<(), HostError> {
-        let listener = self.pipes.bind(Address::WindowServer)?;
+        let listener = self.pipes.bind(Address::WindowServer, Flow::Bytes)?;
         self.pipes
             .listen(listener, MAX_PROGRAMS as u32, Peer::default());
         self.windows.listener = Some(listener);

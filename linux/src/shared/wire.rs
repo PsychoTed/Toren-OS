@@ -7,10 +7,10 @@ use crate::files::{Device, Hold, Object, Open};
 use crate::paths::Location;
 use crate::sockets::Socket;
 use crate::{
-    Address, Children, Connect, Connection, CounterState, Detail, End, Entry, FileEvent, HostError,
-    Info, Kind, Listener, ListenerState, Lock, LockOwner, Metadata, Node, OpenFile, OpenState,
-    Opened, PairChange, PairNumber, PairState, Passed, Peer, Pipe, PipeState, Session, Side,
-    Source, Status, Stream, Target, Terminal, Timer, Watcher, WatcherState,
+    Address, Children, Connect, Connection, CounterState, Detail, End, Entry, FileEvent, Flow,
+    HostError, Info, Kind, Listener, ListenerState, Lock, LockOwner, Metadata, Node, OpenFile,
+    OpenState, Opened, PairChange, PairNumber, PairState, Passed, Peer, Pipe, PipeState, Session,
+    Side, Source, Status, Stream, Target, Terminal, Timer, Watcher, WatcherState,
 };
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -162,7 +162,7 @@ impl<'a, T: Wire<'a>, const N: usize> Wire<'a> for [T; N] {
         items?.try_into().ok()
     }
 }
-tuples!((A B)(A B C));
+tuples!((A B)(A B C)(A B C D));
 
 /// All fields of a structure, in this order.
 macro_rules! structures {
@@ -219,7 +219,7 @@ structures! {
     Entry { node kind name }
     OpenState { position flags }
     Lock { owner write start end }
-    PipeState { bytes room readers writers reader_changes writer_changes }
+    PipeState { bytes next room readers writers reader_changes writer_changes }
     PairState {
         bytes readable writable hung_up read_changes write_changes terminal size locked session foreground
     }
@@ -234,7 +234,7 @@ structures! {
     Info { signal code detail }
     Passed { 0 }
     Open { object flags shared listing }
-    Socket { name listener connection }
+    Socket { name listener connection flow lost }
     Location { root steps }
 }
 
@@ -247,6 +247,7 @@ variants! {
     LockOwner { 0 Program 1 Open(0: open) 2 Whole(0: open) }
     End { 0 Read 1 Write }
     Side { 0 Screen 1 Program }
+    Flow { 0 Bytes 1 Messages 2 Datagrams }
     PairChange {
         0 Terminal(0: terminal) 1 Size(0: size) 2 Locked(0: locked) 3 Stopped(0: stopped)
         4 Owner(session: session, foreground: foreground) 5 DropInput 6 DropOutput 7 NoOwner
@@ -306,7 +307,7 @@ variants! {
         25 FindLock(file: file, lock: lock)
         26 Sync
         27 Space
-        28 CreatePipe
+        28 CreatePipe(flow: flow)
         29 PipeState(pipe: pipe)
         30 ReadPipe(pipe: pipe, len: len)
         31 WritePipe(pipe: pipe, data: data, passed: passed)
@@ -317,11 +318,11 @@ variants! {
         36 Counter(counter: counter)
         37 Add(counter: counter, value: value)
         38 Take(counter: counter, one: one)
-        39 Bind(address: address)
+        39 Bind(address: address, flow: flow)
         40 Listen(listener: listener, backlog: backlog, peer: peer)
         41 StopListening(listener: listener)
         42 Listener(listener: listener)
-        43 Connect(address: address, from: from)
+        43 Connect(address: address, flow: flow, from: from)
         44 Accept(listener: listener)
         45 Parent
         46 Group(pid: pid)
@@ -556,9 +557,11 @@ pub enum Call<'a> {
         file: Node,
         lock: Lock,
     }, // Option<(Lock, u32)>
-    Sync,       // Result<()>
-    Space,      // (u64, u64)
-    CreatePipe, // Result<Pipe>
+    Sync,  // Result<()>
+    Space, // (u64, u64)
+    CreatePipe {
+        flow: Flow,
+    }, // Result<Pipe>
     PipeState {
         pipe: Pipe,
     }, // PipeState
@@ -605,6 +608,7 @@ pub enum Call<'a> {
     }, // u64
     Bind {
         address: Address,
+        flow: Flow,
     }, // Result<Listener>
     /// No answer.
     Listen {
@@ -621,6 +625,7 @@ pub enum Call<'a> {
     }, // ListenerState
     Connect {
         address: Address,
+        flow: Flow,
         from: Peer,
     }, // Result<Connect>
     Accept {

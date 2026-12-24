@@ -9,7 +9,7 @@
 use crate::calls::{Reply, int};
 use crate::files::{Object, Open};
 use crate::layout;
-use crate::{End, Errno, Host, OpenFile, Pipes, Process, Side, Source};
+use crate::{End, Errno, Flow, Host, OpenFile, Pipes, Process, Side, Source};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use linux_raw_sys::general as raw;
@@ -122,7 +122,7 @@ impl Process {
             Object::Pipe(pipe, End::Read) => {
                 let (state, source) = input(*pipe);
                 State {
-                    ready: when(state.bytes > 0, INPUT) | when(!state.writers, raw::POLLHUP),
+                    ready: when(state.next.is_some(), INPUT) | when(!state.writers, raw::POLLHUP),
                     changes: [state.reader_changes, 0],
                     sources: alloc::vec![source],
                 }
@@ -144,13 +144,15 @@ impl Process {
                 (Some(connection), _) => {
                     let (from, source) = input(connection.receive);
                     let to = host.pipes().state(connection.send);
-                    let no_input = !from.writers || !from.readers;
-                    let no_output = !to.writers || !to.readers;
+                    // Datagrams only end when the program itself says so.
+                    let ends = socket.flow != Flow::Datagrams;
+                    let no_input = ends && !from.writers || !from.readers;
+                    let no_output = !to.writers || ends && !to.readers;
                     State {
-                        ready: when(from.bytes > 0 || no_input, INPUT)
+                        ready: when(from.next.is_some() || no_input, INPUT)
                             | when(no_input, raw::POLLRDHUP)
                             | when(no_input && no_output, raw::POLLHUP)
-                            | when(to.room >= PIPE_BUF || no_output, OUTPUT),
+                            | when(to.room >= PIPE_BUF || !to.readers || no_output, OUTPUT),
                         changes: [from.reader_changes, to.writer_changes],
                         sources: alloc::vec![
                             source,

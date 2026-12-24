@@ -52,10 +52,10 @@ pub use files::Hold;
 pub use fork::Spawn;
 pub use host::{
     Address, Bases, Children, Clock, Connect, Connection, Counter, CounterState, End, Entry,
-    ExtendedState, Files, Host, HostError, Kind, Listener, ListenerState, Lock, LockOwner,
-    Metadata, Node, OpenFile, OpenState, PairChange, PairNumber, PairState, Passed, Peer, Pipe,
-    PipeState, Pipes, Processes, Protection, Received, Session, Side, Source, Status, Stream,
-    Target, WINDOW_SERVER,
+    ExtendedState, Files, Flow, Host, HostError, Kind, Listener, ListenerState, Lock, LockOwner,
+    MAX_MESSAGE, Metadata, Node, OpenFile, OpenState, PairChange, PairNumber, PairState, Passed,
+    Peer, Pipe, PipeState, Pipes, Processes, Protection, Received, Session, Side, Source, Status,
+    Stream, Target, WINDOW_SERVER,
 };
 pub use memory::{AddressSpace, Mapping, Range, SharedFile};
 pub use network::{NetError, NetSocket, NetState, Network, Phase, Remote, Transport};
