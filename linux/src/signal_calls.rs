@@ -63,6 +63,8 @@ fn restarts(number: u32) -> bool {
             | raw::__NR_wait4
             | raw::__NR_waitid
             | raw::__NR_fcntl
+            // A program in the background that changes its terminal.
+            | raw::__NR_ioctl
             | raw::__NR_flock
     )
 }
@@ -87,6 +89,14 @@ impl Process {
     /// Take what others sent, and look at the timer.
     pub(crate) fn collect(&mut self, host: &mut impl Host) {
         while let Some(info) = host.processes().next_signal() {
+            let about_stop = info.signal == raw::SIGCHLD
+                && [raw::CLD_STOPPED, raw::CLD_CONTINUED].contains(&(info.code as u32));
+            if about_stop
+                && let Delivery::Handler([_, flags, ..]) = self.signals.delivery(raw::SIGCHLD)
+                && flags & u64::from(raw::SA_NOCLDSTOP) != 0
+            {
+                continue;
+            }
             // Other programs send only valid numbers.
             let _ = self.send_to_program(info);
         }
@@ -138,6 +148,17 @@ impl Process {
         call.again = false;
         call.deadline = Some(deadline);
         Err(Errno::WAIT)
+    }
+
+    /// Whether the program is stopped, perhaps by a signal that waits for this thread. Nothing but
+    /// `SIGCONT` and `SIGKILL` reaches it then.
+    pub(crate) fn is_stopped(&mut self, host: &mut impl Host) -> bool {
+        while !self.stopped
+            && let Some(info) = self.signals.next_stop()
+        {
+            self.stopped = host.processes().stop(info.signal);
+        }
+        self.stopped && !self.signals.is_killed(&self.signals.own)
     }
 
     /// The processor stopped a thread of the program with an exception.
@@ -248,10 +269,13 @@ impl Process {
         registers: &mut Registers,
         mut restart: Option<u32>,
     ) -> Outcome {
+        if self.stopped && !self.signals.is_killed(&self.signals.own) {
+            return Outcome::Stop;
+        }
         // Several handlers are stacked: the last one started runs first.
         while let Some(info) = self.signals.next() {
             match self.signals.delivery(info.signal) {
-                Delivery::Ignored => {}
+                Delivery::Ignored | Delivery::Stop => {}
                 Delivery::Kill => return Outcome::Killed(info.signal),
                 Delivery::Handler(action) => {
                     if let Some(number) = restart.take()
@@ -267,7 +291,11 @@ impl Process {
                 }
             }
         }
-        Outcome::Continue
+        // The handlers run when the program goes on.
+        match self.is_stopped(host) {
+            true => Outcome::Stop,
+            false => Outcome::Continue,
+        }
     }
 
     /// Let the program continue in a handler.

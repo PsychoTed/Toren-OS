@@ -7,7 +7,7 @@ use crate::files::Hold;
 use crate::{
     About, Address, Children, Connect, Connection, Counter, CounterState, End, Entry, FileEvent,
     Files, Flow, HostError, Info, Kind, Known, Listener, ListenerState, Lock, LockOwner, Metadata,
-    Node, OpenFile, OpenState, Opened, PairChange, PairNumber, PairState, Passed, Peer, Pipe,
+    News, Node, OpenFile, OpenState, Opened, PairChange, PairNumber, PairState, Passed, Peer, Pipe,
     PipeState, Pipes, Processes, Received, Session, Side, Source, Status, Target, Terminal, Timer,
     Watcher, WatcherState, Watching,
 };
@@ -852,7 +852,11 @@ impl<C: Channel> Processes for Member<C> {
         Ok(())
     }
 
-    fn reap(&mut self, which: Children) -> Result<Option<(u32, Status)>, HostError> {
-        self.ask(&Call::Reap { which })
+    fn stop(&mut self, signal: u32) -> bool {
+        self.ask(&Call::Stop { signal })
+    }
+
+    fn reap(&mut self, which: Children, events: u32) -> Result<Option<(u32, News)>, HostError> {
+        self.ask(&Call::Reap { which, events })
     }
 }

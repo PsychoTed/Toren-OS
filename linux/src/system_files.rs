@@ -95,6 +95,8 @@ pub struct Known {
     pub terminal: u32,
     /// It has ended, and its parent has not asked how.
     pub ended: bool,
+    /// A signal has stopped it.
+    pub stopped: bool,
     pub about: About,
 }
 
@@ -434,6 +436,7 @@ impl Process {
         let about = &known.about;
         let (state, state_name) = match known.ended {
             true => ('Z', "zombie"),
+            false if known.stopped => ('T', "stopped"),
             false if own => ('R', "running"),
             false => ('S', "sleeping"),
         };

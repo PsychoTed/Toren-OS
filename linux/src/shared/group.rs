@@ -137,7 +137,7 @@ impl Process {
             Source::PairReadable(pair, side)
             | Source::PairWritable(pair, side)
             | Source::PairChanged(pair, side, _) => self.has(Hold::Pair(pair, side)),
-            Source::ListenerChanged(..) | Source::Child(_) => Ok(()),
+            Source::ListenerChanged(..) | Source::Child(..) => Ok(()),
             Source::ConsoleInput | Source::NetChanged(..) | Source::Time(_) => Err(BadRequest),
         }
     }
@@ -230,6 +230,7 @@ fn changes_something(call: &Call<'_>) -> bool {
         | Call::SetGroup { .. }
         | Call::Send { .. }
         | Call::Reap { .. }
+        | Call::Stop { .. }
         | Call::End { .. }
         | Call::UndoFork { .. } => true,
     }
@@ -887,7 +888,8 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             }
             Call::Send { target, info } => self.programs.send(pid, target, info).put(out),
             Call::NextSignal => self.programs.next_signal(pid).put(out),
-            Call::Reap { which } => self.programs.reap(pid, which).put(out),
+            Call::Reap { which, events } => self.programs.reap(pid, which, events).put(out),
+            Call::Stop { signal } => self.programs.stop(pid, signal).put(out),
             Call::Borrow => {
                 let child = self.programs.fork(pid);
                 self.places.insert(child, process);
@@ -935,7 +937,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 for source in sources {
                     own.may_ask(source)?;
                     match source {
-                        Source::Child(which) => self.programs.can_reap(pid, which),
+                        Source::Child(which, events) => self.programs.can_reap(pid, which, events),
                         Source::Unlocked(file, lock) => {
                             files.open_files().locks.find(pid, file, lock).is_none()
                         }

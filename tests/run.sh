@@ -1809,7 +1809,8 @@ linux-names names static
 linux-passing passing static
 linux-watching watching static
 linux-packets packets static
-linux-asking asking static"
+linux-asking asking static
+linux-stopping stopping static"
     cp tests/linux_shell.sh "$LINUX_SHELL/script"
     mkdir -p "$LINUX_SHELL/usr/bin"
     cp /usr/bin/busybox "$LINUX_SHELL/usr/bin/" ||

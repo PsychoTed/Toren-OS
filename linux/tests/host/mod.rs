@@ -780,7 +780,7 @@ impl Tracee {
         let sources = self.threads.keys().flat_map(waits_for);
         let sources = sources.filter(|s| !matches!(s, Source::ConsoleInput | Source::Time(_)));
         // Something in any case, so that this process asks to be woken.
-        let sources = sources.chain([Source::Child(toren_linux::Children::Any)]);
+        let sources = sources.chain([Source::Child(toren_linux::Children::Any, 4)]);
         self.member.look(&sources.collect::<Vec<_>>());
     }
 
@@ -823,6 +823,7 @@ impl Tracee {
                 outcome = match outcome {
                     Outcome::Continue => break State::Ready,
                     Outcome::Wait => break State::Asks(event),
+                    Outcome::Stop => break State::Asks(Event::Interrupt),
                     // It stays stopped until the process ends.
                     Outcome::EndThread => break State::Ready,
                     Outcome::Exit(status) => return (true, Some(Status::Exit(status))),

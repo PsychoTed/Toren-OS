@@ -9,7 +9,7 @@
 use crate::calls::{Reply, int};
 use crate::memory::check_user;
 use crate::signal_calls::Alarm;
-use crate::signals::{Info, Own};
+use crate::signals::{Info, Own, cancelled};
 use crate::timer_files::is_ready;
 use crate::{Bases, Clock, Errno, Host, OpenFile, Outcome, Passed, Process, Registers, Source};
 use alloc::vec::Vec;
@@ -185,7 +185,7 @@ impl Process {
     /// [`Process::interrupt`]. The host asks after every call, for all threads.
     pub fn must_stop(&self, key: u32) -> bool {
         self.other(key)
-            .is_some_and(|(_, own)| self.signals.interrupts(own))
+            .is_some_and(|(_, own)| self.stopped || self.signals.interrupts(own))
     }
 
     /// Whether a thread that got [`Outcome::Wait`] can go on. The host repeats its call then.
@@ -193,6 +193,9 @@ impl Process {
         let Some((thread, own)) = self.other(key) else {
             return false;
         };
+        if self.stopped {
+            return self.signals.is_killed(own);
+        }
         let Some(call) = thread.call.as_ref().filter(|call| call.waits) else {
             return true;
         };
@@ -214,6 +217,9 @@ impl Process {
 
     /// When a thread that waits can go on although nothing happens; `u64::MAX` for never.
     pub fn wakes_at(&self, key: u32) -> u64 {
+        if self.stopped {
+            return u64::MAX;
+        }
         let call = self.other(key).and_then(|(thread, _)| thread.call.as_ref());
         let sources = call.into_iter().flat_map(|call| &call.sources);
         let times = sources.filter_map(|source| match source {
@@ -443,6 +449,10 @@ impl Process {
 
     /// Send a signal to one of the threads. `None` if none has that number.
     pub(crate) fn send_to_thread(&mut self, number: u32, info: Info) -> Option<Result<(), Errno>> {
+        if !self.has_thread(number) {
+            return None;
+        }
+        self.cancel(info.signal);
         if self.thread.number == number {
             return Some(self.signals.send_to_current(info));
         }
@@ -461,7 +471,20 @@ impl Process {
 
     /// Send the program a signal. Any thread that does not block it can take it.
     pub(crate) fn send_to_program(&mut self, info: Info) -> Result<(), Errno> {
+        self.cancel(info.signal);
         self.signals.send(info, self.first_mask())
+    }
+
+    /// What this signal means for others that wait.
+    fn cancel(&mut self, signal: u32) {
+        let set = cancelled(signal);
+        self.signals.forget(set);
+        for thread in self.threads.values_mut() {
+            thread.own.forget(set);
+        }
+        if signal == raw::SIGCONT {
+            self.stopped = false;
+        }
     }
 
     pub(crate) fn has_thread(&self, number: u32) -> bool {

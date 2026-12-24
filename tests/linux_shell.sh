@@ -56,7 +56,7 @@ echo x > /proc/version; mkdir /proc/new
 # Whether the shell also says "Terminated" depends on when the program ends, on Linux too.
 { kill $p; wait $p; } 2> /dev/null; echo $?; ls /proc/$p 2>&1 | wc -l
 
-for program in processes pipes locks sockets timers names passing watching packets asking; do
+for program in processes pipes locks sockets timers names passing watching packets asking stopping; do
     echo "-- $program"
     mkdir $program
     cd $program
