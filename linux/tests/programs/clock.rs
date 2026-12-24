@@ -77,7 +77,8 @@ fn main() {
     // SAFETY: there is room for a `struct timeval` and a `time_t`, and nobody asks for a time zone.
     let same = unsafe { gettimeofday(&mut micro, std::ptr::null_mut()) == 0 && time(&mut seconds) == seconds };
     let micro = micro[0] * 1_000_000 + micro[1];
-    let near = micro >= start / 1000 && micro - start / 1000 < 1_000_000 && (0..2).contains(&(seconds - start / 1_000_000_000));
+    // On Linux `time` is a few milliseconds late, so a new second may not have begun there.
+    let near = micro >= start / 1000 && micro - start / 1000 < 1_000_000 && (-1..2).contains(&(seconds - start / 1_000_000_000));
     println!("others: {same} {near}");
 
     for clock in [2, 3, 4, 5, 6, 7, 99, -1] {
