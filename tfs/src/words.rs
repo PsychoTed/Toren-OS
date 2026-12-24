@@ -15,6 +15,11 @@
 //! words give 55 bits. Against an attacker with the disk that guesses through Argon2id (TFS.md),
 //! that is the strong default; fewer words are the user's choice, with a warning.
 
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "positions in the fixed word list and in a key of 264 bits"
+)]
+
 use alloc::string::String;
 use alloc::vec::Vec;
 use sha2::{Digest, Sha256};

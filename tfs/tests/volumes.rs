@@ -15,8 +15,10 @@ use tfs::tree::{Key, TreeError};
 const POOL: [u8; 16] = [0x31; 16];
 const DEV: [u8; 16] = [0x32; 16];
 
+/// The `i`th salt: the same in every run, from the seeded generator.
 fn salt(i: u8) -> [u8; SALT_SIZE] {
-    [i; SALT_SIZE]
+    let mut rng = SimRng::new(u64::from(i));
+    core::array::from_fn(|_| rng.next_u64() as u8)
 }
 
 fn uuid(i: u8) -> [u8; 16] {
@@ -531,4 +533,26 @@ fn space_entry_layout_and_counting() {
     fs.tree().insert(k, &low).unwrap();
     fs.unlink(v, ROOT_OBJ, b"f").unwrap();
     assert_eq!(fs.commit(), Err(FsError::InvalidVolume { vol: v }));
+}
+
+/// A count near the end of its range in one volume's entry (a damaged or made-up disk) gives an
+/// error when another volume is written to. It used to overflow, which stops the storage server.
+#[test]
+fn used_count_that_overflows_is_refused_from_another_volume() {
+    let mut fs = Fs::create(MemDevice::new(4096), POOL, DEV, false).unwrap();
+    let a = fs.create_volume(b"a", uuid(1), salt(1)).unwrap();
+    let b = fs.create_volume(b"b", uuid(2), salt(2)).unwrap();
+    let fa = fs.create_at(a, ROOT_OBJ, b"f", Some(12)).unwrap();
+    let fb = fs.create_at(b, ROOT_OBJ, b"f", Some(12)).unwrap();
+    fs.set_volume_limits(a, 0, 100).unwrap();
+    fs.commit().unwrap();
+    // `a` has a change waiting, so its count is added to what the change writes.
+    fs.write(a, fa, 0, &[7; 20_000]).unwrap();
+    let k = Key::new(a.0, KIND_VOL_SPACE, 0);
+    let mut high = fs.tree().get(k).unwrap().unwrap();
+    high[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+    fs.tree().insert(k, &high).unwrap();
+    let refused = Err(FsError::InvalidVolume { vol: a });
+    assert_eq!(fs.write(b, fb, 0, b"x"), refused);
+    assert_eq!(fs.set_volume_limits(b, 0, 10), refused);
 }

@@ -294,6 +294,10 @@ impl Inode {
     }
 
     /// Avkodar och validerar en inod. `None` om den bryter mot formatet.
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "constant positions inside a buffer whose length was checked"
+    )]
     pub fn decode(b: &[u8]) -> Option<Self> {
         if b.len() != INODE_SIZE || b[0] != INODE_VERSION {
             return None;
@@ -360,6 +364,10 @@ pub const SALT_SIZE: usize = 32;
 /// A name's hash in a volume: the first 8 bytes (LE) of SHA-384 over the volume's secret salt
 /// followed by the name. Without the salt, nobody can search for names that collide in a
 /// shared directory (which would block a name with `BucketFull`).
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "a name has at most 255 bytes"
+)]
 pub fn name_hash(salt: &[u8; SALT_SIZE], name: &[u8]) -> u64 {
     let mut buf = Vec::with_capacity(SALT_SIZE + name.len());
     buf.extend_from_slice(salt);
@@ -412,6 +420,10 @@ fn decode_bucket(b: &[u8], hash: u64, salt: &[u8; SALT_SIZE]) -> Option<Vec<DirE
 
 /// Som [`decode_bucket`] med en valfri hashfunktion (enhetstesterna använder en konstant hash
 /// för att pröva hinkar med flera poster, som riktiga namn i praktiken aldrig ger).
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "i is inside the bucket, and a name has at most 255 bytes"
+)]
 fn decode_bucket_with(b: &[u8], hash: u64, hasher: &dyn Fn(&[u8]) -> u64) -> Option<Vec<DirEntry>> {
     let mut out: Vec<DirEntry> = Vec::new();
     let mut i = 0;
@@ -581,6 +593,10 @@ fn encode_vol_space(sp: &VolumeSpace) -> [u8; VOL_SPACE_SIZE] {
     b
 }
 
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "constant positions inside a buffer whose length was checked"
+)]
 fn decode_vol_space(b: &[u8]) -> Option<VolumeSpace> {
     if b.len() != VOL_SPACE_SIZE || b[0] != VOL_SPACE_VERSION || b[1..8].iter().any(|&x| x != 0) {
         return None;
@@ -913,10 +929,11 @@ impl<D: BlockDevice> Fs<D> {
             return Err(FsError::VolumeExists);
         }
         let id = VolId(self.next_vol);
-        if self.next_vol >= SNAPSHOT_HANDLE_BASE {
-            return Err(FsError::NoObjectNumbers);
-        }
-        let next = self.next_vol + 1;
+        let next = self
+            .next_vol
+            .checked_add(1)
+            .filter(|&n| n <= SNAPSHOT_HANDLE_BASE)
+            .ok_or(FsError::NoObjectNumbers)?;
         let root = vol_root_key(id);
         let ino = Inode {
             kind: ObjKind::Dir,
@@ -948,6 +965,13 @@ impl<D: BlockDevice> Fs<D> {
             self.tree.create_subtree(root)?;
         }
 
+        let mut flags = 0;
+        if opts.system {
+            flags |= VOL_FLAG_SYSTEM;
+        }
+        if opts.encryption_off {
+            flags |= VOL_FLAG_PLAIN;
+        }
         let mut inserted_record = false;
         let mut inserted_space = false;
         let mut changed_pool_meta = false;
@@ -962,14 +986,7 @@ impl<D: BlockDevice> Fs<D> {
             fault::check(1)?;
             self.tree.insert(
                 record,
-                &encode_vol_record(
-                    name,
-                    &uuid,
-                    &salt,
-                    NAME_POLICY_BYTES,
-                    (opts.system as u8 * VOL_FLAG_SYSTEM)
-                        | (opts.encryption_off as u8 * VOL_FLAG_PLAIN),
-                ),
+                &encode_vol_record(name, &uuid, &salt, NAME_POLICY_BYTES, flags),
             )?;
             inserted_record = true;
             #[cfg(test)]
@@ -1136,6 +1153,7 @@ impl<D: BlockDevice> Fs<D> {
         self.atomic(|fs| fs.remove_snapshot_inner(vol, sid))
     }
 
+    #[expect(clippy::arithmetic_side_effects, reason = "i is an index of sids")]
     fn remove_snapshot_inner(&mut self, vol: VolId, sid: u64) -> Result<(), FsError> {
         self.check_volume(vol)?;
         let sids = self.snapshot_ids(vol)?;
@@ -1395,7 +1413,7 @@ impl<D: BlockDevice> Fs<D> {
         self.view_mut(vol)?;
         let (need, chunks) = self.view(vol)?.write_cost(obj, pos, data.len())?;
         // The inode's leaf and those of the chunks (many to a leaf when they are blocks).
-        let leaves = 1 + chunks.div_ceil(16);
+        let leaves = chunks.div_ceil(16).saturating_add(1);
         self.admit(vol, need, leaves)?;
         self.guarded(vol, |v| v.write(obj, pos, data))
     }
@@ -1716,7 +1734,11 @@ impl<D: BlockDevice> Fs<D> {
             let sp = decode_vol_space(&raw).ok_or(FsError::InvalidVolume { vol: w })?;
             if sp.reservation > 0 {
                 let (a, f) = by_owner.get(&k.obj).copied().unwrap_or_default();
-                let used = (sp.used + a).saturating_sub(f);
+                let used = sp
+                    .used
+                    .checked_add(a)
+                    .ok_or(FsError::InvalidVolume { vol: w })?
+                    .saturating_sub(f);
                 held = held.saturating_add(sp.reservation.saturating_sub(used));
             }
         }
@@ -1751,11 +1773,20 @@ impl<D: BlockDevice> Fs<D> {
         let h_pool = u64::from(self.tree.height(None)?);
         let pending = self.tree.pending_writes();
         let by_owner = self.tree.pending_space();
-        let vols = by_owner.len() as u64 + u64::from(!by_owner.contains_key(&vol.0));
-        let vol_nodes = leaves.saturating_mul(h_vol).saturating_add(h_vol + 1);
-        let pool_nodes = vols.saturating_mul(h_pool).saturating_add(h_pool + 1);
-        let to_vol = data.blocks.saturating_add(2 * vol_nodes);
-        let change = data.blocks.saturating_add(2 * (vol_nodes + pool_nodes));
+        let vols =
+            (by_owner.len() as u64).saturating_add(u64::from(!by_owner.contains_key(&vol.0)));
+        let vol_nodes = leaves
+            .saturating_mul(h_vol)
+            .saturating_add(h_vol)
+            .saturating_add(1);
+        let pool_nodes = vols
+            .saturating_mul(h_pool)
+            .saturating_add(h_pool)
+            .saturating_add(1);
+        let to_vol = data.blocks.saturating_add(vol_nodes.saturating_mul(2));
+        let change = data
+            .blocks
+            .saturating_add(vol_nodes.saturating_add(pool_nodes).saturating_mul(2));
         let sp = self.volume_space(vol)?;
         if sp.quota > 0 && sp.used.saturating_add(to_vol) > sp.quota {
             return Err(FsError::QuotaExceeded { vol });
@@ -1876,6 +1907,7 @@ impl<D: BlockDevice> View<'_, D> {
 
     /// Lagrar ett stycke: utan avslutande nollor, inte alls om det bara är nollor, i lövet om
     /// det är litet och annars i datablock.
+    #[expect(clippy::arithmetic_side_effects, reason = "i is an index of v")]
     fn store_chunk(&mut self, obj: u64, pos: u64, mut v: Vec<u8>) -> Result<(), FsError> {
         let end = v.iter().rposition(|&x| x != 0).map_or(0, |i| i + 1);
         v.truncate(end);
@@ -1907,6 +1939,10 @@ impl<D: BlockDevice> View<'_, D> {
         self.read_file_into(obj, &ino, pos, buf)
     }
 
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "a file ends at MAX_FILE_SIZE (2^62), checked when its inode was read; at lies in the range asked for"
+    )]
     fn read_file_into(
         &mut self,
         obj: u64,
@@ -1954,6 +1990,10 @@ impl<D: BlockDevice> View<'_, D> {
     /// inode alone (no chunk is read): every chunk it touches is written whole, as long as the
     /// chunk is after the write (copy-on-write), unless it fits inline in its leaf. An upper
     /// estimate: trailing zeros are not stored. Also returns how many chunks it touches.
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "a file ends at MAX_FILE_SIZE (2^62) and a chunk is at most 2^MAX_CHUNK_LOG2, both checked before"
+    )]
     fn write_cost(
         &mut self,
         obj: u64,
@@ -1986,6 +2026,10 @@ impl<D: BlockDevice> View<'_, D> {
         Ok((out, chunks))
     }
 
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "a file ends at MAX_FILE_SIZE (2^62) and a chunk is at most 2^MAX_CHUNK_LOG2, both checked before"
+    )]
     fn write(&mut self, obj: u64, pos: u64, data: &[u8]) -> Result<(), FsError> {
         let mut ino = self.file(obj)?;
         let end = pos
@@ -2045,6 +2089,10 @@ impl<D: BlockDevice> View<'_, D> {
 
     /// Ändrar filens storlek. Krymper den tas allt efter den nya storleken bort (och kommer inte
     /// tillbaka om filen växer igen); växer den blir det nya ett hål.
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "a file ends at MAX_FILE_SIZE (2^62) and a chunk is at most 2^MAX_CHUNK_LOG2, both checked before"
+    )]
     fn truncate(&mut self, obj: u64, size: u64) -> Result<(), FsError> {
         let mut ino = self.file(obj)?;
         if size > MAX_FILE_SIZE {
@@ -2529,6 +2577,10 @@ impl<D: BlockDevice> View<'_, D> {
 }
 
 /// Kontrollerar att en hink ryms i ett lövvärde. Anropas innan något ändras.
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "names of at most 255 bytes that are in memory"
+)]
 fn check_bucket(entries: &[DirEntry]) -> Result<(), FsError> {
     let len: usize = entries.iter().map(|e| e.name.len() + 10).sum();
     if len > MAX_VALUE {

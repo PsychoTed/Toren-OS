@@ -68,6 +68,8 @@ pub fn test_reserve() -> bool {
         }
     }
     let got = (at - BASE) / PAGE_SIZE;
+    // A page that needs a new table needs two, so up to three can be left (DOS-274). An object needs no table.
+    let rest = app.create_object(frame::available(Account::Apps), total);
     c.that("more than the old limit of 64 MiB", got > 16 * 1024);
     // The rest went to the three spaces and their tables.
     c.that("all there was", frame::available(Account::Apps) < 4 && got + app.table_pages() + 16 > free);
@@ -79,7 +81,7 @@ pub fn test_reserve() -> bool {
     c.that("the kernel's", frame::available(Account::Kernel) >= reserve.kernel);
     c.that("still nothing for another program", other.map_on_demand(BASE, 1, true, total).is_err());
     c.that("what was promised is there", app.touch(BASE, true, false) && app.touch(at - PAGE_SIZE, true, false));
-    drop((app, other, system));
+    drop((rest, app, other, system));
     c.that("it came back", frame::charged().apps == before.apps && frame::charged().trusted == before.trusted);
     c.1
 }
