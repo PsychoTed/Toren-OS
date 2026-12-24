@@ -27,7 +27,7 @@ use toren_linux::shared::Member;
 use toren_linux::{
     AddressSpace, Bases, Clock, Config, ExtendedState, Fault, Host, HostError, LoadError, Mapping,
     Outcome, Process, Program, Protection, Range, Registers, SharedFile, Source, Spawn, Status,
-    Stream, Terminal,
+    Stream, Terminal, Watching,
 };
 use world::{PID, Shared};
 
@@ -476,6 +476,10 @@ impl Host for Tracee {
     }
 
     fn processes(&mut self) -> &mut Member<Shared> {
+        &mut self.member
+    }
+
+    fn watching(&mut self) -> &mut dyn Watching {
         &mut self.member
     }
 

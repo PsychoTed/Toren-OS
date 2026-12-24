@@ -109,6 +109,28 @@ impl Doors {
         }
     }
 
+    /// Answers `ACCEPT`: a door to the next connection that waits at `socket` of `owner`.
+    fn accept(
+        &mut self,
+        socket: Option<(&mut Stack, Socket)>,
+        owner: u64,
+        wake: Notification,
+        token: ReplyToken,
+    ) {
+        let accepted = socket.ok_or(np::ERR_OFFLINE).and_then(|(stack, listener)| {
+            let socket = stack.first_waiting(listener)?;
+            let id = self.free(owner)?;
+            let (door, sender) = door(id, Some(socket), owner, wake).map_err(|_| np::ERR_BUSY)?;
+            stack.take(socket);
+            self.doors[id] = Some(door);
+            Ok(sender)
+        });
+        match accepted {
+            Ok(sender) => answer(CLIENT, token, &[], &[sender]),
+            Err(code) => fail(CLIENT, token, code),
+        }
+    }
+
     /// The link is gone, and the sockets with it. Their holders are told when they ask.
     pub fn offline(&mut self) {
         for door in self.doors.iter_mut().flatten() {
@@ -164,9 +186,13 @@ impl Doors {
                     Err(Error::TimedOut | Error::WouldBlock) => break,
                     Err(error) => return Err(error),
                 };
-                if is_share(&message) {
-                    let (socket, owner) = (door.socket, door.owner);
+                let (socket, owner) = (door.socket, door.owner);
+                if is_plain(&message, np::SHARE) {
                     self.share(socket, owner, wake, token);
+                    continue;
+                }
+                if is_plain(&message, np::ACCEPT) {
+                    self.accept(stack.as_deref_mut().zip(socket), owner, wake, token);
                     continue;
                 }
                 let stack = stack.as_deref_mut().zip(door.socket);
@@ -212,11 +238,11 @@ impl Door {
     }
 }
 
-/// Without a capability, which [`call`] refuses.
-fn is_share(message: &Message<'_>) -> bool {
-    let share = (np::PROTOCOL, np::VERSION, 0, np::SHARE);
+/// Whether it asks for `op`, with nothing else in it. [`call`] refuses the others.
+fn is_plain(message: &Message<'_>, op: u32) -> bool {
+    let plain = (np::PROTOCOL, np::VERSION, 0, op);
     let packet = Packet::decode(message.bytes());
-    packet.is_ok_and(|p| (p.protocol, p.version, p.flags, p.op) == share && p.payload.is_empty())
+    packet.is_ok_and(|p| (p.protocol, p.version, p.flags, p.op) == plain && p.payload.is_empty())
         && message.caps().next().is_none()
 }
 
@@ -281,6 +307,14 @@ fn call(
             }
             stack.connect(socket, address, port, chance, now)?;
             Ok(0)
+        }
+        (np::LISTEN, &[a, b, c, d]) => {
+            let mut chance = [0; 2];
+            if !random(&mut chance) {
+                return Err(np::ERR_BUSY);
+            }
+            let (port, backlog) = (u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]));
+            stack.listen(socket, port, backlog, chance).map(|()| 0)
         }
         (np::SEND, data @ [_, ..]) => {
             let mut chance = [0; 4];

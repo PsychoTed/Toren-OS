@@ -42,7 +42,7 @@ while [ ! -s flag ]; do sleep 1; done; kill $!; wait $!; echo $?
 sh -c 'echo ready > busy; while :; do :; done' &
 while [ ! -s busy ]; do sleep 1; done; kill $!; wait $!; echo $?
 
-for program in processes pipes locks sockets timers names passing; do
+for program in processes pipes locks sockets timers names passing watching; do
     echo "-- $program"
     mkdir $program
     cd $program
@@ -55,6 +55,12 @@ for program in processes pipes locks sockets timers names passing; do
     printf '#! /usr/bin/busybox echo\n' > script
     chmod 755 text empty lost itself script
     head -c 100 /dev/zero | tr '\0' x > file
+    if [ $program = watching ]; then
+        mkdir folder other
+        echo 1 > folder/one
+        echo secret > secret
+        chmod 200 secret
+    fi
     ../../bin/linux-$program; echo "status $?"
     cd ..
 done

@@ -60,6 +60,8 @@ pub struct Inet {
     transport: Transport,
     /// Whom it is connected to, or was told to.
     peer: Option<Remote>,
+    /// The port that `bind` chose, for `listen`.
+    bound: Option<u16>,
     /// The program knows that TCP is connected.
     announced: bool,
     /// The program has been told why the connection ended. That is told only once.
@@ -91,12 +93,20 @@ impl Remote {
         [f0, f1, p0, p1, a, b, c, d, 0, 0, 0, 0, 0, 0, 0, 0]
     }
 
+    fn from_bytes(bytes: [u8; ADDRESS]) -> Remote {
+        let [_, _, p0, p1, a, b, c, d, ..] = bytes;
+        Remote {
+            address: [a, b, c, d],
+            port: u16::from_be_bytes([p0, p1]),
+        }
+    }
+
     fn is_loopback(self) -> bool {
         self.address.first() == Some(&LOOPBACK)
     }
 }
 
-/// Nobody listens on this machine: programs cannot do that yet.
+/// Connections inside this machine are not built, so nobody is there.
 fn cannot_reach(e: NetError, to: Option<Remote>) -> Errno {
     if e == NetError::Address && to.is_some_and(Remote::is_loopback) {
         Errno::ECONNREFUSED
@@ -120,6 +130,7 @@ impl Inet {
         ready |= when(state.can_send || no_output, OUTPUT);
         ready |= match state.phase {
             Phase::Unconnected => OUTPUT | raw::POLLHUP,
+            Phase::Listening => 0,
             Phase::Connecting | Phase::Connected => when(end && no_output, raw::POLLHUP),
             Phase::Ended(why) => raw::POLLHUP | when(why.is_some() && !self.told, raw::POLLERR),
         };
@@ -179,6 +190,7 @@ impl Process {
             socket: network.open(transport)?,
             transport,
             peer: None,
+            bound: None,
             announced: false,
             told: false,
             shut: [false; 2],
@@ -210,14 +222,24 @@ impl Process {
         if (int(len) as usize) < ADDRESS {
             return Err(Errno::EINVAL);
         }
-        let [_, _, p0, p1, a, b, c, d, ..] = self.get::<ADDRESS>(host, addr)?;
-        // Linux takes "any address" for this machine.
-        let address = match [a, b, c, d] {
-            [0, 0, 0, 0] => [LOOPBACK, 0, 0, 1],
-            address => address,
-        };
-        let port = u16::from_be_bytes([p0, p1]);
-        Ok(Some(Remote { address, port }))
+        Ok(Some(Remote::from_bytes(self.get(host, addr)?)))
+    }
+
+    /// The same for whom to reach: Linux takes "any address" for this machine.
+    fn read_destination(
+        &self,
+        host: &mut impl Host,
+        addr: u64,
+        len: u64,
+    ) -> Result<Option<Remote>, Errno> {
+        let to = self.read_inet_address(host, addr, len)?;
+        Ok(to.map(|to| match to.address {
+            [0, 0, 0, 0] => Remote {
+                address: [LOOPBACK, 0, 0, 1],
+                ..to
+            },
+            _ => to,
+        }))
     }
 
     /// Write an address to `addr`, as much as the number at `len` allows, and its whole size to `len`.
@@ -268,7 +290,7 @@ impl Process {
         addr: u64,
         len: u64,
     ) -> Reply {
-        let to = self.read_inet_address(host, addr, len)?;
+        let to = self.read_destination(host, addr, len)?;
         let flags = self.inet_flags(host, fd)?;
         let mut inet = *self.inet_mut(fd)?;
         if inet.transport == Transport::Udp {
@@ -280,6 +302,11 @@ impl Process {
         loop {
             let state = network(host)?.state(inet.socket);
             match state.phase {
+                // The network service picks the port of a connection to somebody else.
+                Phase::Unconnected if inet.bound.is_some_and(|port| port != 0) => {
+                    return Err(Errno::EADDRNOTAVAIL);
+                }
+                Phase::Listening => return Err(Errno::EISCONN),
                 Phase::Unconnected => {
                     network(host)?
                         .connect(inet.socket, to)
@@ -447,7 +474,7 @@ impl Process {
         let to = match addr {
             0 => None,
             _ => Some(
-                self.read_inet_address(host, addr, len)?
+                self.read_destination(host, addr, len)?
                     .ok_or(Errno::EAFNOSUPPORT)?,
             ),
         };
@@ -616,7 +643,8 @@ impl Process {
         Ok(count)
     }
 
-    /// Only for a port that the system picks: to choose one is for programs that others connect to.
+    /// For all addresses of the machine, not for one of them. TCP remembers the port for `listen`, and UDP
+    /// can only have one that the system picks.
     pub(crate) fn bind_inet(
         &mut self,
         host: &mut impl Host,
@@ -626,13 +654,93 @@ impl Process {
     ) -> Reply {
         let to = self.read_inet_address(host, addr, len)?;
         let to = to.ok_or(Errno::EAFNOSUPPORT)?;
-        if self.inet_mut(fd)?.peer.is_some() {
+        let inet = self.inet_mut(fd)?;
+        if inet.peer.is_some() || inet.bound.is_some() {
             return Err(Errno::EINVAL);
         }
-        match to.port {
-            0 => Ok(0),
-            _ => Err(Errno::EACCES),
+        if to.address != [0; 4] {
+            // Above all not 127.0.0.1: a program that chose it wants nobody else to reach it.
+            return Err(Errno::EADDRNOTAVAIL);
         }
+        if inet.transport == Transport::Udp && to.port != 0 {
+            return Err(Errno::EACCES);
+        }
+        inet.bound = Some(to.port);
+        Ok(0)
+    }
+
+    pub(crate) fn listen_inet(&mut self, host: &mut impl Host, fd: u64, backlog: u64) -> Reply {
+        let inet = *self.inet_mut(fd)?;
+        if inet.transport == Transport::Udp {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        match network(host)?.state(inet.socket).phase {
+            Phase::Unconnected => {}
+            // Linux would change how many may wait.
+            Phase::Listening => return Ok(0),
+            _ => return Err(Errno::EINVAL),
+        }
+        // A negative number also means as many as possible.
+        let backlog = u16::try_from(int(backlog)).unwrap_or(u16::MAX);
+        network(host)?.listen(inet.socket, inet.bound.unwrap_or(0), backlog)?;
+        Ok(0)
+    }
+
+    pub(crate) fn accept_inet(
+        &mut self,
+        host: &mut impl Host,
+        fd: u64,
+        [addr, len]: [u64; 2],
+        options: u32,
+    ) -> Reply {
+        let limit = self.open_files();
+        self.files.check_room(1, limit)?;
+        let flags = self.inet_flags(host, fd)?;
+        let (listener, socket, peer) = loop {
+            // Another thread can have closed it while this one was waiting.
+            let inet = *self.inet_mut(fd)?;
+            if inet.transport == Transport::Udp {
+                return Err(Errno::EOPNOTSUPP);
+            }
+            let state = network(host)?.state(inet.socket);
+            match state.phase {
+                Phase::Listening => {}
+                Phase::Ended(Some(why)) => return Err(why.into()),
+                _ => return Err(Errno::EINVAL),
+            }
+            match network(host)?.accept(inet.socket) {
+                Ok((socket, peer)) => break (inet, socket, peer),
+                // If one waited, another program was faster.
+                Err(NetError::Wait) if state.can_receive => {}
+                Err(NetError::Wait) => {
+                    self.wait_inet(host, &inet, &state, Side::Receive, flags)?;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+        let inet = Inet {
+            socket,
+            transport: Transport::Tcp,
+            peer: Some(peer),
+            bound: None,
+            announced: true,
+            told: false,
+            shut: [false; 2],
+            no_delay: listener.no_delay,
+            patience: listener.patience,
+        };
+        if addr != 0
+            && let Err(e) = self.put_inet_address(host, peer, [addr, len])
+        {
+            network(host)?.release(socket);
+            return Err(e);
+        }
+        let open = Open::new(
+            host,
+            Object::Inet(inet),
+            raw::O_RDWR | options & raw::O_NONBLOCK,
+        );
+        self.files.open(open, limit, options & raw::O_CLOEXEC != 0)
     }
 
     pub(crate) fn shutdown_inet(&mut self, host: &mut impl Host, fd: u64, how: u64) -> Reply {
@@ -714,7 +822,9 @@ impl Process {
             (net::SOL_SOCKET, net::SO_PROTOCOL) if tcp => TCP,
             (net::SOL_SOCKET, net::SO_PROTOCOL) => UDP,
             (net::SOL_SOCKET, net::SO_SNDBUF | net::SO_RCVBUF) => BUFFER,
-            (net::SOL_SOCKET, net::SO_ACCEPTCONN) => 0,
+            (net::SOL_SOCKET, net::SO_ACCEPTCONN) => {
+                (network(host)?.state(inet.socket).phase == Phase::Listening).into()
+            }
             (net::SOL_SOCKET, net::SO_ERROR) => {
                 let error = match network(host)?.state(inet.socket).phase {
                     Phase::Ended(Some(why)) => self.ended(&inet, why),
@@ -798,6 +908,10 @@ mod tests {
     const AT: u64 = DATA + 0x800;
     const BUFFER: u64 = DATA + 0xA00;
     const FAR: [u8; 4] = [192, 0, 2, 7];
+    const VISITOR: Remote = Remote {
+        address: [192, 0, 2, 9],
+        port: 4000,
+    };
 
     struct Far {
         transport: Transport,
@@ -807,6 +921,8 @@ mod tests {
         holds: u32,
         full: bool,
         no_delay: bool,
+        /// Those that wait for `accept`.
+        visitors: u32,
     }
 
     /// Everybody answers with what was sent, after so many more calls of the library.
@@ -822,6 +938,7 @@ mod tests {
     enum Event {
         Phase(Phase),
         Data(Remote, Vec<u8>),
+        Visitor,
     }
 
     impl Echo {
@@ -837,6 +954,10 @@ mod tests {
                     match event {
                         Event::Phase(phase) => {
                             far.phase = phase;
+                            far.changes = far.changes.map(|n| n + 1);
+                        }
+                        Event::Visitor => {
+                            far.visitors += 1;
                             far.changes = far.changes.map(|n| n + 1);
                         }
                         Event::Data(from, data) => {
@@ -870,6 +991,7 @@ mod tests {
                 holds: 1,
                 full: false,
                 no_delay: false,
+                visitors: 0,
             };
             self.sockets.insert(self.last, far);
             Ok(self.last)
@@ -898,6 +1020,28 @@ mod tests {
             self.at(socket).phase = Phase::Connecting;
             self.soon(socket, Event::Phase(end));
             Ok(())
+        }
+
+        /// Two come at once, and only to port 80 (the next free one is that one too).
+        fn listen(&mut self, socket: NetSocket, port: u16, _: u16) -> Result<(), NetError> {
+            match port {
+                0 | 80 => {}
+                81 => return Err(NetError::InUse),
+                _ => return Err(NetError::Denied),
+            }
+            self.at(socket).phase = Phase::Listening;
+            self.soon(socket, Event::Visitor);
+            self.soon(socket, Event::Visitor);
+            Ok(())
+        }
+
+        fn accept(&mut self, socket: NetSocket) -> Result<(NetSocket, Remote), NetError> {
+            let far = self.at(socket);
+            assert_eq!(far.phase, Phase::Listening);
+            far.visitors = far.visitors.checked_sub(1).ok_or(NetError::Wait)?;
+            let id = self.open(Transport::Tcp)?;
+            self.at(id).phase = Phase::Connected;
+            Ok((id, VISITOR))
         }
 
         fn send(
@@ -978,9 +1122,12 @@ mod tests {
             let ended = matches!(far.phase, Phase::Ended(_));
             NetState {
                 phase: far.phase,
-                can_receive: ended || !far.came.is_empty(),
+                can_receive: ended || !far.came.is_empty() || far.visitors > 0,
                 can_send: ended || far.phase == Phase::Connected && !far.full,
-                waiting: far.came.front().map_or(0, |(_, data)| data.len() as u32),
+                waiting: match far.phase {
+                    Phase::Listening => far.visitors,
+                    _ => far.came.front().map_or(0, |(_, data)| data.len() as u32),
+                },
                 changes: far.changes,
             }
         }
@@ -1246,6 +1393,71 @@ mod tests {
         }
     }
 
+    impl World {
+        fn bind(&mut self, fd: u64, address: [u8; 4], port: u16) -> i64 {
+            self.write(AT, &Remote { address, port }.to_bytes());
+            self.call(__NR_bind, &[fd, AT, 16])
+        }
+    }
+
+    #[test]
+    fn a_server_gets_those_that_connect() {
+        for delay in 0..12 {
+            let mut w = World::new(delay);
+            let fd = w.socket(net::SOCK_STREAM);
+            assert_eq!(w.option(fd, net::SO_ACCEPTCONN), 0);
+            assert_eq!(w.bind(fd, [0; 4], 80), 0);
+            assert_eq!(w.bind(fd, [0; 4], 80), error(Errno::EINVAL));
+            assert_eq!(w.call(__NR_listen, &[fd, 5]), 0);
+            assert_eq!(w.call(__NR_listen, &[fd, 6]), 0);
+            assert_eq!(w.option(fd, net::SO_ACCEPTCONN), 1);
+            assert_eq!(w.connect(fd, FAR, 80), error(Errno::EISCONN));
+            // One that waits in `accept`, and one that is told first.
+            w.write(BUFFER, &16u32.to_le_bytes());
+            let one = w.call(__NR_accept4, &[fd, AT, BUFFER, raw::O_CLOEXEC.into()]);
+            assert_eq!(w.bytes(AT), VISITOR.to_bytes(), "after {delay}");
+            assert_eq!(w.poll(fd, raw::POLLIN | raw::POLLOUT), raw::POLLIN);
+            let two = w.call(__NR_accept, &[fd, 0, 0]);
+            assert_eq!((one, two), (fd as i64 + 1, fd as i64 + 2));
+            // It is a connection like others.
+            let one = one as u64;
+            assert_eq!(w.connect(one, FAR, 80), error(Errno::EISCONN));
+            w.write(AT + 32, &16u32.to_le_bytes());
+            assert_eq!(w.call(__NR_getpeername, &[one, AT, AT + 32]), 0);
+            assert_eq!(w.bytes(AT), VISITOR.to_bytes());
+            assert_eq!(w.send(one, b"hello"), 5);
+            assert!(w.call(__NR_read, &[one, BUFFER, 5]) > 0);
+            // Nobody else comes, and this one does not wait.
+            let nonblocking = (raw::O_NONBLOCK | raw::O_RDWR).into();
+            let set = raw::F_SETFL.into();
+            assert_eq!(w.call(__NR_fcntl, &[fd, set, nonblocking]), 0);
+            assert_eq!(w.call(__NR_accept, &[fd, 0, 0]), error(Errno::EAGAIN));
+        }
+    }
+
+    #[test]
+    fn a_server_that_cannot_be_reached_as_it_wants_is_told() {
+        let mut w = World::new(0);
+        for (port, e) in [(81, Errno::EADDRINUSE), (82, Errno::EACCES)] {
+            let fd = w.socket(net::SOCK_STREAM);
+            assert_eq!(w.bind(fd, [0; 4], port), 0);
+            assert_eq!(w.call(__NR_listen, &[fd, 1]), error(e));
+        }
+        // Only for this machine must not become for everybody.
+        let fd = w.socket(net::SOCK_STREAM);
+        for address in [[127, 0, 0, 1], FAR] {
+            assert_eq!(w.bind(fd, address, 80), error(Errno::EADDRNOTAVAIL));
+        }
+        // The port of a connection is not the program's choice.
+        assert_eq!(w.bind(fd, [0; 4], 80), 0);
+        assert_eq!(w.connect(fd, FAR, 80), error(Errno::EADDRNOTAVAIL));
+        // An address that cannot be written: nothing is left behind.
+        let fd = w.socket(net::SOCK_STREAM);
+        assert_eq!(w.call(__NR_listen, &[fd, 1]), 0);
+        assert_eq!(w.call(__NR_accept, &[fd, 8, 8]), error(Errno::EFAULT));
+        assert_eq!(w.call(__NR_accept, &[fd, 0, 0]), fd as i64 + 1);
+    }
+
     #[test]
     fn a_wait_can_have_a_limit() {
         let mut w = World::new(0);
@@ -1278,9 +1490,13 @@ mod tests {
         };
         w.write(AT, &any(0).to_bytes());
         assert_eq!(w.call(__NR_bind, &[fd, AT, 16]), 0);
+        assert_eq!(w.call(__NR_accept, &[fd, 0, 0]), error(Errno::EINVAL));
+        let datagrams = w.socket(net::SOCK_DGRAM);
         w.write(AT, &any(80).to_bytes());
-        assert_eq!(w.call(__NR_bind, &[fd, AT, 16]), error(Errno::EACCES));
-        assert_eq!(w.call(__NR_listen, &[fd, 1]), error(Errno::EACCES));
+        let args = [datagrams, AT, 16];
+        assert_eq!(w.call(__NR_bind, &args), error(Errno::EACCES));
+        let args = [datagrams, 1];
+        assert_eq!(w.call(__NR_listen, &args), error(Errno::EOPNOTSUPP));
         assert_eq!(
             w.call(__NR_getpeername, &[fd, AT, AT + 32]),
             error(Errno::ENOTCONN)

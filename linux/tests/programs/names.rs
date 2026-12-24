@@ -215,6 +215,8 @@ fn files() {
     println!("bind {}", bind(s, b"door\0rest"));
     println!("{}", name(GETSOCKNAME, s));
     println!("again {}", bind(s, b"other\0"));
+    println!("again there {}", bind(s, b"door"));
+    println!("again without a file {}", bind(s, b"\0other"));
     let mut stat = [0u64; 18];
     let door = c"door".as_ptr() as usize;
     show!("stat", STAT, door, stat.as_mut_ptr() as usize);

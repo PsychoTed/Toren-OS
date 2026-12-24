@@ -6,8 +6,8 @@ use super::wire::{Call, Wire};
 use crate::files::Hold;
 use crate::ram::{OpenFiles, PipeTable, ProgramTable};
 use crate::{
-    Address, Connect, Connection, End, Files, HostError, LockOwner, Node, PairNumber, Passed, Pipe,
-    Pipes, Side, Source, Status, Terminal,
+    Address, Connect, Connection, End, FileEvent, Files, HostError, LockOwner, Node, PairNumber,
+    Passed, Pipe, Pipes, Side, Source, Status, Terminal, Watching,
 };
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -125,6 +125,7 @@ impl Process {
             | Source::PipeWritable(pipe)
             | Source::PipeChanged(pipe, ..) => self.has_pipe(pipe),
             Source::CounterChanged(counter, _) => self.has(Hold::Counter(counter)),
+            Source::WatcherChanged(watcher, _) => self.has(Hold::Watcher(watcher)),
             Source::Unlocked(_, lock) => self.has_file_of(lock.owner),
             Source::PairReadable(pair, side)
             | Source::PairWritable(pair, side)
@@ -192,6 +193,13 @@ fn changes_something(call: &Call<'_>) -> bool {
         | Call::HasPair { .. }
         | Call::Session { .. }
         | Call::NewSession
+        // Those that make an event count as a change after they have.
+        | Call::Happened(_)
+        | Call::CreateWatcher
+        | Call::Watch { .. }
+        | Call::Unwatch { .. }
+        | Call::Watcher { .. }
+        | Call::ReadEvents { .. }
         | Call::Sleep { .. } => false,
         Call::Release(hold) => !matches!(hold, Hold::Node(_)),
         // Also a lock that lets go of a part.
@@ -265,7 +273,12 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             }
             self.answer(process, pid, call, &mut answer)?;
             self.deliver_signals(pid);
+            if self.files.open_files().watches.take_news() {
+                self.changes = self.changes.wrapping_add(1);
+            }
         }
+        // For [`Member::set_watched`](super::Member::set_watched).
+        self.has_watches().put(&mut answer);
         Ok(answer)
     }
 
@@ -285,6 +298,12 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
     pub fn sleeps(&self, process: u32) -> bool {
         let process = self.processes.get(&process);
         process.is_some_and(|process| process.sleeps.is_some())
+    }
+
+    /// Whether a program watches files. A process that has asked nothing since then does not know it, and
+    /// needs [`Member::set_watched`](super::Member::set_watched).
+    pub fn has_watches(&mut self) -> bool {
+        self.files.open_files().watches.any()
     }
 
     /// The processes with a program that got a signal from another one since the last call. They may be
@@ -481,6 +500,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                     Hold::Listener(listener) => pipes.hold_listener(listener),
                     Hold::Counter(counter) => pipes.hold_counter(counter),
                     Hold::Pair(pair, side) => pipes.hold_pair(pair, side),
+                    Hold::Watcher(watcher) => files.open_files().hold_watcher(watcher),
                 }
                 own.add(hold);
             }
@@ -488,8 +508,8 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 own.remove(hold)?;
                 self.release(hold);
             }
-            Call::Open { flags } => {
-                let open = files.open(flags);
+            Call::Open { flags, file } => {
+                let open = files.open(flags, file);
                 own.add(Hold::Open(open));
                 open.put(out);
             }
@@ -683,6 +703,40 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             Call::Session { of } => self.programs.session(of).put(out),
             Call::NewSession => self.programs.new_session(pid).put(out),
 
+            Call::Happened(event) => {
+                if let FileEvent::Open { open, .. } = event {
+                    own.has(Hold::Open(open))?;
+                }
+                files.open_files().happened(event);
+            }
+            Call::CreateWatcher => {
+                let watcher = files.open_files().create_watcher();
+                watcher.iter().for_each(|w| own.add(Hold::Watcher(*w)));
+                watcher.put(out);
+            }
+            Call::Watch {
+                watcher,
+                node,
+                events,
+            } => {
+                own.has(Hold::Watcher(watcher))?;
+                files.open_files().watch(watcher, node, events).put(out);
+            }
+            Call::Unwatch { watcher, watch } => {
+                own.has(Hold::Watcher(watcher))?;
+                files.open_files().unwatch(watcher, watch).put(out);
+            }
+            Call::Watcher { watcher } => {
+                own.has(Hold::Watcher(watcher))?;
+                files.open_files().watcher(watcher).put(out);
+            }
+            Call::ReadEvents { watcher, len } => {
+                own.has(Hold::Watcher(watcher))?;
+                let room = len.min(MAX_PIECE as u64) as usize;
+                let events = files.open_files().read_events(watcher, room);
+                events.as_slice().put(out);
+            }
+
             Call::Parent => self.programs.parent(pid).put(out),
             Call::Group { pid } => self.programs.group(pid).put(out),
             Call::SetGroup { pid: of, group } => {
@@ -740,6 +794,9 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                     Source::Unlocked(file, lock) => {
                         files.open_files().locks.find(pid, file, lock).is_none()
                     }
+                    Source::WatcherChanged(watcher, seen) => {
+                        files.open_files().watcher(watcher).changes != seen
+                    }
                     source => pipes.is_ready(source),
                 }
                 .put(out);
@@ -772,6 +829,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             Hold::Listener(listener) => self.pipes.release_listener(listener),
             Hold::Counter(counter) => self.pipes.release_counter(counter),
             Hold::Pair(pair, side) => self.pipes.release_pair(pair, side),
+            Hold::Watcher(watcher) => self.files.open_files().release_watcher(watcher),
         }
     }
 

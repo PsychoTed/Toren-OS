@@ -694,8 +694,8 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         Msg::ArgProgram => ("<program> [arguments]", "<program> [argument]"),
         Msg::HelpLinux => ("Run a program for Linux", "Kör ett program för Linux"),
         Msg::ArgLinux => (
-            "[--home] <program> [arguments]   (--home: it may also reach your home network)",
-            "[--home] <program> [argument]   (--home: det får även nå ditt hemnätverk)",
+            "[--home] [--listen] <program> [arguments]   (--home: it may also reach your home network, --listen: others may connect to it)",
+            "[--home] [--listen] <program> [argument]   (--home: det får även nå ditt hemnätverk, --listen: andra får ansluta till det)",
         ),
         Msg::LinuxFailed => (
             "Could not start the Linux program",

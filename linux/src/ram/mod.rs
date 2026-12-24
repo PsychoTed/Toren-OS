@@ -14,6 +14,7 @@ mod pairs;
 mod pipes;
 mod programs;
 mod tree;
+mod watches;
 
 pub use locks::LockTable;
 pub use opens::OpenFiles;
@@ -21,3 +22,4 @@ pub use pairs::PairTable;
 pub use pipes::PipeTable;
 pub use programs::ProgramTable;
 pub use tree::Tree;
+pub use watches::WatchTable;

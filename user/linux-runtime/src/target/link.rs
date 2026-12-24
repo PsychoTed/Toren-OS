@@ -14,7 +14,7 @@ use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHa
 use toren_linux::shared::{Channel, Member, is_in_memory};
 use toren_linux::{
     Children, Entry, Files, HostError, Info, Kind, Lock, LockOwner, Metadata, Node, OpenFile,
-    OpenState, Processes, Session, Status, Target,
+    OpenState, Opened, Processes, Session, Status, Target,
 };
 
 const PROTOCOL: u16 = 0x4C58;
@@ -45,6 +45,8 @@ pub const MAP_REQUEST: usize = 25;
 pub const CHANGED: u64 = 1;
 /// And: a program in it got a signal.
 pub const SIGNAL: u64 = 2;
+/// And: a program watches files.
+pub const WATCHED: u64 = 4;
 
 /// Put a message together. The parts fit in one ([`PIECE`]).
 pub fn message<'a>(
@@ -266,6 +268,9 @@ impl Shared {
     /// `bits` were raised for this process.
     pub fn note(&mut self, bits: u64) {
         self.signals |= bits & SIGNAL != 0;
+        if bits & WATCHED != 0 {
+            self.member.set_watched();
+        }
         self.link().listens = false;
     }
 
@@ -400,7 +405,7 @@ impl Files for Shared {
         fn add_seals(file: Node, seals: u32) -> Result<(), HostError>;
         fn hold(node: Node);
         fn release(node: Node);
-        fn open(flags: u32) -> OpenFile;
+        fn open(flags: u32, file: Option<Opened>) -> OpenFile;
         fn open_state(open: OpenFile) -> OpenState;
         fn set_open_state(open: OpenFile, state: OpenState);
         fn hold_open(open: OpenFile);

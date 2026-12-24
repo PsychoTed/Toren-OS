@@ -935,7 +935,7 @@ of the address space equal to what the host really mapped, over random sequences
 runs leave (kind, permissions, contents). A row of about 75 BusyBox commands, each starting with what the
 one before it left, shows that ordinary tools work; BusyBox (GPL) is only run, from the package
 `busybox-static`. `signals` prints what signal handlers see and how waits end, and `pipes` what pipes
-answer. `timers` does it for `timerfd`, `processes` for `fork`, `wait4`, `execve`, groups and the signals between programs, and
+answer. `timers` does it for `timerfd`, `watching` for `inotify`, `processes` for `fork`, `wait4`, `execve`, groups and the signals between programs, and
 `threads` for threads, `futex` and signals to one thread, `sockets` for pairs of sockets, `eventfd`, `select` and
 `epoll`, `names` for sockets that programs find by name, `memfd` for files in memory and what programs seal them against, `locks` for file locks, among them four programs that add to one number under a lock. About 40 lines of
 BusyBox shell (pipelines, background jobs, traps, scripts) run on top of that. Then come programs as Ubuntu
@@ -979,7 +979,7 @@ not. Without `-smap` Wine takes the same page fault over and over.
 
 The QEMU case `linux-windows` starts graphical Linux programs in the terminal window of the desktop and looks at the screen
 (`tests/linux_windows.py`): `linux/tests/programs/window.rs`, whose colours are known, and `weston-simple-shm` from the package
-`weston` (MIT), which is not in Toren. It checks the pictures, that a part of one can change, a half transparent part with a picture of its own (`wl_subsurface`), that a fifth window gets no room, the buttons to close and to maximize, that a click and the wheel of a USB mouse reach the program at the right place, that typed keys do, with Shift and without, that a text goes through the clipboard, that a menu opens, stays inside its window and closes, and
+`weston` (MIT), which is not in Toren. It checks the pictures, that a part of one can change, a half transparent part with a picture of its own (`wl_subsurface`), that a fifth window gets no room, the buttons to close and to maximize, that a click and the wheel of a USB mouse reach the program at the right place, that typed keys do, with Shift and without, that a text goes through the clipboard, that a menu opens, stays inside its window and closes, that a program can move, minimize and maximize its own window, and
 that the windows go with their program.
 
 The QEMU case `linux-gtk` does the same with `linux/tests/programs/gtk.rs`, a small program with GTK 4 (LGPL, only run), which is linked with the
@@ -1001,7 +1001,7 @@ the hardware log is there after a restart.
 
 The QEMU case `usb-net` boots Toren with a USB network adapter on a network inside QEMU. `tests/usb_net.py` waits for the
 address, pings the router, fetches a short page and one of 200 KB with `fetch`, over HTTP and HTTPS, does the same and more with a Linux program
-(`linux/tests/programs/network.rs`), which must be refused without `--home`, unplugs the adapter, plugs it in again and
+(`linux/tests/programs/network.rs`), which must be refused without `--home`, connects three times to the same program as a server (`--listen`), unplugs the adapter, plugs it in again and
 pings once more. The web server is `tests/http_answer.py`, which QEMU starts for each connection, with OpenSSL for HTTPS.
 Its certificates come from `user/toren-tls/tests/certificates`, so this case has a `fetch` that trusts one of the two authorities there
 (`make test-fetch`, built apart from all images); a server of the other must be refused, and a page that is cut off must be reported. In `driver-vm-usb` the

@@ -3,8 +3,9 @@
 //! connection ended, and the limits. No system calls: `crate::doors` gives them to the programs.
 
 use crate::protocol::{
-    CAN_READ, CAN_WRITE, CONNECTED, CONNECTING, ENDED, ERR_BUSY, ERR_MALFORMED, ERR_NOT_CONNECTED,
-    ERR_OFFLINE, ERR_REFUSED, ERR_RESET, ERR_TIMEOUT, ERR_WAIT, NO_DELAY, SocketState, UNCONNECTED,
+    BACKLOG_MAX, CAN_READ, CAN_WRITE, CONNECTED, CONNECTING, ENDED, ERR_BUSY, ERR_IN_USE,
+    ERR_MALFORMED, ERR_NOT_CONNECTED, ERR_OFFLINE, ERR_REFUSED, ERR_RESET, ERR_TIMEOUT, ERR_WAIT,
+    LISTENING, NO_DELAY, SocketState, UNCONNECTED,
 };
 use alloc::vec::Vec;
 use smoltcp::iface::{Interface, SocketHandle, SocketSet};
@@ -24,6 +25,11 @@ const CONNECT_NS: u64 = 30_000_000_000;
 const ANSWER: Duration = Duration::from_secs(120);
 /// How long a connection without an owner may take to send its last data and end.
 const GOODBYE_NS: u64 = 60_000_000_000;
+/// Connections from outside that no program has accepted yet, in all. They are the only ones that a
+/// stranger can make, and must not take the place of everybody's own.
+const INCOMING: usize = 16;
+/// How long the other side may take to say that it has seen our answer.
+const ARRIVE_NS: u64 = 10_000_000_000;
 /// The dynamic ports, 49152 and up.
 const PORTS: u16 = 0xc000;
 
@@ -32,7 +38,11 @@ enum Phase {
     Unconnected,
     /// Until then at most.
     Connecting(u64),
+    /// Somebody else connects. Until then at most.
+    Arriving(u64),
     Connected,
+    /// On `port`. The connection's own smoltcp socket is not used: each one that comes gets a new one.
+    Listening,
     /// 0: both sides are done.
     Ended(u32),
 }
@@ -49,6 +59,13 @@ struct Connection {
     changed: bool,
     /// `came` and `went` of the state.
     changes: [u32; 2],
+    /// `Listening`: the port, and how many may wait.
+    port: u16,
+    backlog: usize,
+    /// Came in through that one, and is not accepted yet.
+    listener: Option<usize>,
+    /// When it did.
+    since: u64,
     /// The owner is gone; the connection goes at this time at the latest.
     goodbye: Option<u64>,
 }
@@ -87,21 +104,7 @@ impl Connections {
 
     pub fn open(&mut self, sockets: &mut SocketSet<'_>, owner: u64) -> Result<usize, u32> {
         let id = self.0.iter().position(Option::is_none).ok_or(ERR_BUSY)?;
-        let buffers = buffer(RECEIVE_BYTES).zip(buffer(SEND_BYTES));
-        let (receive, send) = buffers.ok_or(ERR_BUSY)?;
-        let mut socket = Socket::new(receive, send);
-        socket.set_congestion_control(CongestionControl::Reno);
-        self.0[id] = Some(Connection {
-            socket: sockets.add(socket),
-            owner,
-            phase: Phase::Unconnected,
-            remote: Ipv4Address::UNSPECIFIED,
-            state: State::Closed,
-            seen: (0, false),
-            changed: false,
-            changes: [0; 2],
-            goodbye: None,
-        });
+        self.0[id] = Some(Connection::new(sockets, owner)?);
         Ok(id)
     }
 
@@ -120,6 +123,9 @@ impl Connections {
         let used = |port| {
             let mut all = self.0.iter().flatten();
             all.any(|c| {
+                if c.phase == Phase::Listening && c.port == port {
+                    return true;
+                }
                 let local = sockets.get::<Socket<'_>>(c.socket).local_endpoint();
                 local.is_some_and(|local| local.port == port)
             })
@@ -196,8 +202,8 @@ impl Connections {
                 false => socket.recv_slice(out),
             }
             .map_err(|_| ERR_NOT_CONNECTED),
-            Phase::Unconnected => Err(ERR_NOT_CONNECTED),
-            Phase::Connecting(_) => Err(ERR_WAIT),
+            Phase::Unconnected | Phase::Listening => Err(ERR_NOT_CONNECTED),
+            Phase::Connecting(_) | Phase::Arriving(_) => Err(ERR_WAIT),
             Phase::Ended(0) => Ok(0),
             Phase::Ended(code) => Err(code),
             Phase::Connected if socket.may_recv() => Err(ERR_WAIT),
@@ -218,12 +224,22 @@ impl Connections {
     }
 
     pub fn state(&mut self, id: usize, sockets: &SocketSet<'_>) -> Result<SocketState, u32> {
+        let waiting = self.waiting(id).count() as u32;
         let connection = self.0[id].as_mut().ok_or(ERR_NOT_CONNECTED)?;
         let socket = sockets.get::<Socket<'_>>(connection.socket);
         connection.look(socket);
         let (state, reason) = match connection.phase {
+            Phase::Listening => {
+                return Ok(SocketState {
+                    state: LISTENING,
+                    can: if waiting > 0 { CAN_READ } else { 0 },
+                    waiting,
+                    came: connection.changes[0],
+                    ..Default::default()
+                });
+            }
             Phase::Unconnected => (UNCONNECTED, 0),
-            Phase::Connecting(_) => (CONNECTING, 0),
+            Phase::Connecting(_) | Phase::Arriving(_) => (CONNECTING, 0),
             Phase::Connected => (CONNECTED, 0),
             Phase::Ended(code) => (ENDED, code),
         };
@@ -244,6 +260,12 @@ impl Connections {
 
     /// The owner is gone. What it sent still goes out, but nobody reads what comes.
     pub fn release(&mut self, id: usize, sockets: &mut SocketSet<'_>, now: u64) {
+        // Nobody will accept those that wait.
+        for connection in self.0.iter_mut().flatten() {
+            if connection.listener == Some(id) {
+                connection.drop_arrival(sockets);
+            }
+        }
         let Some(connection) = &mut self.0[id] else {
             return;
         };
@@ -259,6 +281,7 @@ impl Connections {
     /// Looks what became of the connections. To call after every frame and after the timers, as
     /// only the order tells why one ended.
     pub fn check(&mut self, sockets: &mut SocketSet<'_>, after: After, now: u64) {
+        let mut arrived = Vec::new();
         for slot in self.0.iter_mut() {
             let Some(connection) = slot else { continue };
             let socket = sockets.get_mut::<Socket<'_>>(connection.socket);
@@ -279,6 +302,19 @@ impl Connections {
                     After::Frame => ERR_REFUSED,
                     After::Timers => ERR_OFFLINE,
                 }),
+                Phase::Arriving(until) => match connection.state {
+                    State::SynReceived if now < until => connection.phase,
+                    // `Listen`: smoltcp goes back to it when the other side breaks off.
+                    State::SynReceived | State::Listen | State::Closed => {
+                        connection.drop_arrival(sockets);
+                        Phase::Ended(ERR_TIMEOUT)
+                    }
+                    _ => {
+                        arrived.extend(connection.listener);
+                        connection.since = now;
+                        Phase::Connected
+                    }
+                },
                 Phase::Connected if closed => Phase::Ended(match (before, after) {
                     (State::LastAck | State::Closing | State::TimeWait, _) => 0,
                     (_, After::Frame) => ERR_RESET,
@@ -286,6 +322,7 @@ impl Connections {
                 }),
                 phase => phase,
             };
+            let socket = sockets.get_mut::<Socket<'_>>(connection.socket);
             let news = phase != connection.phase || before != connection.state;
             connection.phase = phase;
             // smoltcp counts from the last sign of life, so the limit must not run while there is
@@ -312,12 +349,20 @@ impl Connections {
                 *slot = None;
             }
         }
+        for id in arrived {
+            if let Some(listener) = &mut self.0[id] {
+                listener.note([true, false]);
+            }
+        }
     }
 
-    /// The machine's address is gone, and the connections with it.
+    /// The machine's address is gone, and the connections with it. Who listens goes on with the next one.
     pub fn offline(&mut self, sockets: &mut SocketSet<'_>) {
         for connection in self.0.iter_mut().flatten() {
-            if matches!(connection.phase, Phase::Connecting(_) | Phase::Connected) {
+            if connection.listener.is_some() {
+                connection.drop_arrival(sockets);
+                connection.phase = Phase::Ended(ERR_OFFLINE);
+            } else if matches!(connection.phase, Phase::Connecting(_) | Phase::Connected) {
                 sockets.get_mut::<Socket<'_>>(connection.socket).abort();
                 connection.phase = Phase::Ended(ERR_OFFLINE);
                 connection.note([true; 2]);
@@ -341,7 +386,7 @@ impl Connections {
     pub fn remotes(&self) -> impl Iterator<Item = (Ipv4Address, bool)> + '_ {
         let all = self.0.iter().flatten();
         all.filter_map(|c| match c.phase {
-            Phase::Connecting(_) => Some((c.remote, true)),
+            Phase::Connecting(_) | Phase::Arriving(_) => Some((c.remote, true)),
             Phase::Connected => Some((c.remote, false)),
             _ => None,
         })
@@ -351,7 +396,7 @@ impl Connections {
     pub fn next_check(&self) -> Option<u64> {
         let times = self.0.iter().flatten().flat_map(|c| {
             let connecting = match c.phase {
-                Phase::Connecting(until) => Some(until),
+                Phase::Connecting(until) | Phase::Arriving(until) => Some(until),
                 _ => None,
             };
             [connecting, c.goodbye]
@@ -364,6 +409,10 @@ impl Connections {
         let Some(connection) = &self.0[id] else {
             return [None; 2];
         };
+        if connection.phase == Phase::Listening {
+            let any = IpAddress::Ipv4(Ipv4Address::UNSPECIFIED);
+            return [Some(IpEndpoint::new(any, connection.port)), None];
+        }
         let socket = sockets.get::<Socket<'_>>(connection.socket);
         [socket.local_endpoint(), socket.remote_endpoint()]
     }
@@ -371,9 +420,170 @@ impl Connections {
     pub fn owner(&self, id: usize) -> Option<u64> {
         self.0[id].as_ref().map(|connection| connection.owner)
     }
+
+    /// `port` 0: any free one, `chance` or the next.
+    pub fn listen(
+        &mut self,
+        id: usize,
+        sockets: &mut SocketSet<'_>,
+        (port, backlog): (u16, u16),
+        chance: u16,
+    ) -> Result<(), u32> {
+        let used = |port| self.listener(port).is_some();
+        let port = match port {
+            0 => {
+                let mut port = PORTS | chance;
+                while used(port) {
+                    port = PORTS | port.wrapping_add(1);
+                }
+                port
+            }
+            port if used(port) => return Err(ERR_IN_USE),
+            port => port,
+        };
+        let connection = self.0[id].as_mut().ok_or(ERR_NOT_CONNECTED)?;
+        if connection.phase != Phase::Unconnected {
+            return Err(ERR_MALFORMED);
+        }
+        // Its buffers are not needed.
+        let old = sockets.get::<Socket<'_>>(connection.socket).nagle_enabled();
+        sockets.remove(connection.socket);
+        let none = || SocketBuffer::new(Vec::new());
+        let mut socket = Socket::new(none(), none());
+        socket.set_nagle_enabled(old);
+        connection.socket = sockets.add(socket);
+        connection.phase = Phase::Listening;
+        connection.port = port;
+        connection.backlog = backlog.clamp(1, BACKLOG_MAX).into();
+        Ok(())
+    }
+
+    fn listener(&self, port: u16) -> Option<usize> {
+        let listens =
+            |c: &Connection| c.phase == Phase::Listening && c.port == port && c.goodbye.is_none();
+        let mut all = self.0.iter();
+        all.position(|c| c.as_ref().is_some_and(listens))
+    }
+
+    /// The ports that somebody listens on.
+    pub fn ports(&self) -> Vec<u16> {
+        let all = self.0.iter().flatten();
+        let listening = all.filter(|c| c.phase == Phase::Listening && c.goodbye.is_none());
+        listening.map(|c| c.port).collect()
+    }
+
+    /// Whether this machine and `remote` have a connection through `port` already.
+    pub fn knows(&self, sockets: &SocketSet<'_>, port: u16, remote: IpEndpoint) -> bool {
+        self.0.iter().flatten().any(|c| {
+            let socket = sockets.get::<Socket<'_>>(c.socket);
+            socket.remote_endpoint() == Some(remote)
+                && socket.local_endpoint().is_some_and(|own| own.port == port)
+        })
+    }
+
+    /// Makes a place for the connection that `remote` wants to `port`, whose first packet smoltcp must
+    /// get next, and [`Connections::arrived`] be called after that. `None`: nobody listens, or too
+    /// many wait. `full` tells whether an owner may have no more sockets.
+    pub fn arrive(
+        &mut self,
+        sockets: &mut SocketSet<'_>,
+        (port, remote): (u16, Ipv4Address),
+        full: impl Fn(&Self, u64) -> bool,
+        now: u64,
+    ) -> Option<usize> {
+        let id = self.listener(port)?;
+        let listener = self.0[id].as_ref()?;
+        let (owner, backlog) = (listener.owner, listener.backlog);
+        let nagle = sockets.get::<Socket<'_>>(listener.socket).nagle_enabled();
+        let of = |which: Option<usize>| {
+            let all = self.0.iter().flatten().filter_map(|c| c.listener);
+            all.filter(|&l| which.is_none_or(|id| id == l)).count()
+        };
+        if of(Some(id)) >= backlog || of(None) >= INCOMING || full(self, owner) {
+            return None;
+        }
+        let place = self.0.iter().position(Option::is_none)?;
+        let mut connection = Connection::new(sockets, owner).ok()?;
+        let socket = sockets.get_mut::<Socket<'_>>(connection.socket);
+        socket.set_nagle_enabled(nagle);
+        // Does not fail: the socket is new, and the port is not 0.
+        let _ = socket.listen(port);
+        connection.phase = Phase::Arriving(now.saturating_add(ARRIVE_NS));
+        connection.remote = remote;
+        connection.listener = Some(id);
+        self.0[place] = Some(connection);
+        Some(place)
+    }
+
+    /// smoltcp has seen the first packet of `id`. If it was no good, nothing has happened.
+    pub fn arrived(&mut self, id: usize, sockets: &mut SocketSet<'_>) {
+        let Some(connection) = &self.0[id] else {
+            return;
+        };
+        let state = sockets.get::<Socket<'_>>(connection.socket).state();
+        if state != State::SynReceived {
+            sockets.remove(connection.socket);
+            self.0[id] = None;
+        }
+    }
+
+    /// The connections through the listener `id` that can be accepted.
+    fn waiting(&self, id: usize) -> impl Iterator<Item = (u64, usize)> + '_ {
+        let all = self.0.iter().enumerate();
+        all.filter_map(move |(at, c)| {
+            let c = c.as_ref().filter(|c| c.listener == Some(id))?;
+            (!matches!(c.phase, Phase::Arriving(_))).then_some((c.since, at))
+        })
+    }
+
+    /// The connection that has waited longest. It is not accepted before [`Connections::take`].
+    pub fn first_waiting(&self, id: usize) -> Result<usize, u32> {
+        let connection = self.0[id].as_ref().ok_or(ERR_NOT_CONNECTED)?;
+        if connection.phase != Phase::Listening {
+            return Err(ERR_MALFORMED);
+        }
+        self.waiting(id).min().map(|(_, at)| at).ok_or(ERR_WAIT)
+    }
+
+    /// From now on it has an owner like one that the program opened.
+    pub fn take(&mut self, id: usize) {
+        if let Some(connection) = &mut self.0[id] {
+            connection.listener = None;
+        }
+    }
 }
 
 impl Connection {
+    fn new(sockets: &mut SocketSet<'_>, owner: u64) -> Result<Self, u32> {
+        let buffers = buffer(RECEIVE_BYTES).zip(buffer(SEND_BYTES));
+        let (receive, send) = buffers.ok_or(ERR_BUSY)?;
+        let mut socket = Socket::new(receive, send);
+        socket.set_congestion_control(CongestionControl::Reno);
+        Ok(Self {
+            socket: sockets.add(socket),
+            owner,
+            phase: Phase::Unconnected,
+            remote: Ipv4Address::UNSPECIFIED,
+            state: State::Closed,
+            seen: (0, false),
+            changed: false,
+            changes: [0; 2],
+            port: 0,
+            backlog: 0,
+            listener: None,
+            since: 0,
+            goodbye: None,
+        })
+    }
+
+    /// Nobody has accepted it, and nobody will.
+    fn drop_arrival(&mut self, sockets: &mut SocketSet<'_>) {
+        sockets.get_mut::<Socket<'_>>(self.socket).abort();
+        self.listener = None;
+        // The time is over.
+        self.goodbye = Some(0);
+    }
+
     /// There is something new to receive, or room to send.
     fn note(&mut self, news: [bool; 2]) {
         for (count, new) in self.changes.iter_mut().zip(news) {
