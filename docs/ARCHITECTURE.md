@@ -250,6 +250,8 @@ through CR0.TS and #NM: that way leaks registers speculatively (LazyFP, CVE-2018
 defined initial values, so nothing is left from the thread before. The x87 pointers are cleared before every load, since some
 processors do not load them (CVE-2006-1056). While the kernel runs, the registers still hold a program's values, so
 `tests/check-kernel-simd.py` checks that no instruction in the finished kernel uses them.
+Toren's own programs are built without SSE, except those that gain from it
+([ADR-0060](adr/0060-programs-that-use-sse-and-aes.md)): `tfs-server`.
 AVX stays off (CR4.OSXSAVE clear, #UD) until the area is saved with XSAVE.
 * **Limitations (still true on `main`):** memory only at fixed addresses and without executable (JIT
 comes with its own capability); no PCID (every switch of space flushes the TLB); shootdown to all

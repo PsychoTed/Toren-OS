@@ -30,7 +30,7 @@ blake3 = { version = "1.8.9", default-features = false }
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
 
 # Bare-metal targets (the kernel check build): pure Rust, no C or assembly to cross-compile.
-[target.'cfg(target_os = "none")'.dependencies]
+[target.'cfg(any(target_os = "none", toren))'.dependencies]
 blake3 = { version = "1.8.9", default-features = false, features = ["pure"] }
 
 [dev-dependencies]

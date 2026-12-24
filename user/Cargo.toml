@@ -82,3 +82,6 @@ codegen-units = 1
 strip = "symbols"
 [profile.release.package.rhai]
 codegen-units = 1
+
+[patch.crates-io]
+polyval = { path = "third_party/polyval" }

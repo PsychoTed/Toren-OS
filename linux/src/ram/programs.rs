@@ -2,7 +2,7 @@
 
 //! The programs that know of each other.
 
-use crate::{Children, Detail, HostError, Info, Session, Status, Target};
+use crate::{About, Children, Detail, HostError, Info, Known, Session, Status, Target};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use linux_raw_sys::general as raw;
@@ -13,6 +13,7 @@ struct Program {
     session: u32,
     signals: VecDeque<Info>,
     ended: Option<Status>,
+    about: About,
 }
 
 /// What a host needs for [`Processes`](crate::Processes) when it has several programs. The first number is
@@ -48,6 +49,7 @@ impl ProgramTable {
             session,
             signals: VecDeque::new(),
             ended: None,
+            about: About::default(),
         };
         self.programs.insert(pid, program);
         pid
@@ -68,6 +70,43 @@ impl ProgramTable {
     pub fn fork(&mut self, pid: u32) -> u32 {
         let Program { group, session, .. } = *self.get(pid);
         self.add(pid, group, session)
+    }
+
+    /// Whether there is a program with this number, also one that has ended and waits for its parent.
+    pub fn exists(&self, pid: u32) -> bool {
+        self.programs.contains_key(&pid)
+    }
+
+    /// Whether the console belongs to its session.
+    pub fn has_console(&self, pid: u32) -> bool {
+        let program = self.programs.get(&pid);
+        program.is_some_and(|program| program.session == self.first)
+    }
+
+    pub fn numbers(&self) -> impl Iterator<Item = u32> {
+        self.programs.keys().copied()
+    }
+
+    pub fn introduce(&mut self, pid: u32, about: About) {
+        self.get(pid).about = about;
+    }
+
+    /// `None` when it does not run.
+    pub fn about(&self, pid: u32) -> Option<&About> {
+        let program = self.programs.get(&pid);
+        program.filter(|p| p.ended.is_none()).map(|p| &p.about)
+    }
+
+    /// All but its terminal.
+    pub fn known(&self, pid: u32) -> Option<Known> {
+        self.programs.get(&pid).map(|program| Known {
+            parent: program.parent,
+            group: program.group,
+            session: program.session,
+            terminal: 0,
+            ended: program.ended.is_some(),
+            about: program.about.clone(),
+        })
     }
 
     /// The child was never started. Nobody is told.
