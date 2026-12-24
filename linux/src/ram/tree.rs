@@ -119,6 +119,7 @@ impl Tree {
             .filter(|n| !n.is_empty())
             .fold(ROOT, |folder, name| {
                 self.lookup(folder, name.as_bytes())
+                    .map(|(node, _)| node)
                     .or_else(|_| self.create(folder, name.as_bytes(), Kind::Folder, 0o755))
                     .unwrap()
             })
@@ -158,12 +159,13 @@ impl Files for Tree {
         ROOT
     }
 
-    fn lookup(&mut self, folder: Node, name: &[u8]) -> Result<Node, HostError> {
-        self.of_kind(folder, Kind::Folder)
+    fn lookup(&mut self, folder: Node, name: &[u8]) -> Result<(Node, Metadata), HostError> {
+        let node = *self
+            .of_kind(folder, Kind::Folder)
             .entries
             .get(name)
-            .copied()
-            .ok_or(HostError::NotFound)
+            .ok_or(HostError::NotFound)?;
+        Ok((node, self.item(node).metadata))
     }
 
     fn metadata(&mut self, node: Node) -> Result<Metadata, HostError> {
@@ -257,7 +259,7 @@ impl Files for Tree {
     }
 
     fn remove(&mut self, folder: Node, name: &[u8]) -> Result<(), HostError> {
-        let node = self.lookup(folder, name)?;
+        let (node, _) = self.lookup(folder, name)?;
         let item = self.item(node);
         if !item.entries.is_empty() {
             return Err(HostError::NotEmpty);
@@ -278,8 +280,8 @@ impl Files for Tree {
 
     fn rename(&mut self, folder: Node, name: &[u8], to: Node, new: &[u8]) -> Result<(), HostError> {
         self.check_alive(to)?;
-        let node = self.lookup(folder, name)?;
-        if let Ok(old) = self.lookup(to, new) {
+        let (node, _) = self.lookup(folder, name)?;
+        if let Ok((old, _)) = self.lookup(to, new) {
             assert_ne!(old, node, "two names of one file");
             let folders = [old, node].map(|n| self.item(n).metadata.kind == Kind::Folder);
             assert_eq!(folders[0], folders[1]);

@@ -1119,8 +1119,10 @@ sys.exit(0 if ok else 1)
     fi
     if [[ "$name" = tfs-disk-ahci && "$verdict" = OK ]]; then
         local boot1="$OUT/$name-boot1.log"
-        if [[ "$first_boot" != 33 ]] ||
-            ! grep -aqF 'tfs-server: TFS volume '"'"'home'"'"' created on disk' "$boot1" ||
+        # Without the disk the first boot keeps its files in RAM, and its own test still passes.
+        if ! grep -aqF 'tfs-server: TFS volume '"'"'home'"'"' created on disk' "$boot1"; then
+            verdict="FAIL (the first boot did not format the virtio disk; its code $first_boot)"
+        elif [[ "$first_boot" != 33 ]] ||
             ! grep -aqE '^TEST: tfs_disk phase=write pass' "$boot1" ||
             ! grep -aqF 'Disk: AHCI' "$OUT/$name.log" ||
             ! grep -aqF 'ahci: partition table: locked, written only from the install boot' "$OUT/$name.log" ||
@@ -1928,6 +1930,10 @@ while read -r name _; do
             nvme-driver)
                 echo "      -- NVMe driver serial output --"
                 grep -a '^nvme:' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
+                ;;
+            tfs-disk|tfs-disk-ahci|tfs-disk-gpt)
+                echo "      -- the disk in the first boot --"
+                grep -aE '^(virtio-blk:|part-server:|Disk:|tfs-server:)' "$OUT/$name-boot1.log" | tail -45 | sed 's/^/      /'
                 ;;
             sdhci-driver)
                 echo "      -- SD driver serial output --"

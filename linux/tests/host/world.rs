@@ -174,7 +174,7 @@ impl Shared {
         self.state().input.read(buf).unwrap()
     }
 
-    /// Whether nobody has woken this process since it went to sleep ([`Member::sleep`]).
+    /// Whether nobody has woken this process since it last looked ([`Member::look`]).
     pub fn sleeps(&self) -> bool {
         self.state().group.sleeps(self.process)
     }
@@ -339,7 +339,7 @@ impl Files for MappedFiles {
 
     delegate! {
         fn root() -> Node;
-        fn lookup(folder: Node, name: &[u8]) -> Result<Node, HostError>;
+        fn lookup(folder: Node, name: &[u8]) -> Result<(Node, Metadata), HostError>;
         fn metadata(node: Node) -> Result<Metadata, HostError>;
         fn list(folder: Node) -> Result<Vec<Entry>, HostError>;
         fn read_link(link: Node) -> Result<Vec<u8>, HostError>;

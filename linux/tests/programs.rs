@@ -181,7 +181,7 @@ impl Folder {
                 let target = fs::read_link(&path).unwrap();
                 tree.create_link(to, name.as_bytes(), target.as_os_str().as_bytes())
                     .unwrap();
-                tree.lookup(to, name.as_bytes()).unwrap()
+                tree.lookup(to, name.as_bytes()).unwrap().0
             } else if metadata.is_dir() {
                 let node = tree
                     .create(to, name.as_bytes(), Kind::Folder, mode)

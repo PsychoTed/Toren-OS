@@ -7,6 +7,9 @@
 #   make img-hwtest    the hardware test USB stick image that saves its log (build/toren-x86_64-hwtest.img)
 #   make update-file the system in a file for a running Toren (build/toren.update.unsigned), to be
 #                 signed with tools/sign-update, see docs/INSTALLER.md "Update files"
+#   make iso SECURE_BOOT_KEY=key.pem SECURE_BOOT_CERT=cert.pem
+#                 an ISO that starts with Secure Boot on, see docs/BOOT.md "Secure Boot"
+#   make test-secure-boot  tests that in QEMU, with keys made for the test
 #   make esp-image   the start partition and the system slot the installer writes (FAT32, with
 #                 mtools; build/selector.img and build/system.img), see docs/INSTALLER.md
 #   make run      runs in QEMU with a window (BIOS)
@@ -121,7 +124,7 @@ SYSTEM_IMAGE := build/system.img
 SYSTEM_SPARSE := build/system.sparse
 QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
-.PHONY: all driver-vm-guest user user-sse test-fetch test-updater update-file installer esp-image kernel kernel-selftest iso iso-selftest iso-hwtest img-hwtest run run-selftest run-uefi run-serial check-arm user-arm test-arm run-arm kernel-lint app-docs test test-build-checks metrics metrics-add \
+.PHONY: all driver-vm-guest user user-sse test-fetch test-updater update-file installer esp-image kernel kernel-selftest iso iso-selftest iso-hwtest img-hwtest pack-iso test-secure-boot run run-selftest run-uefi run-serial check-arm user-arm test-arm run-arm kernel-lint app-docs test test-build-checks metrics metrics-add \
         changelog-check changelog-preview changelog-release test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions test-virtual-machine \
         test-virtual-guest-emulated test-driver-vm test-driver-vm-emulated test-driver-vm-wifi clean
 
@@ -206,6 +209,39 @@ $(LIMINE_DIR):
 
 LIMINE_CONFIG ?= limine.conf
 
+# Secure Boot (docs/BOOT.md): with a key and its certificate (PEM files) the images start on a computer
+# that trusts that certificate. Without them they are as before.
+SECURE_BOOT_KEY ?=
+SECURE_BOOT_CERT ?=
+ifneq ($(if $(SECURE_BOOT_KEY),1),$(if $(SECURE_BOOT_CERT),1))
+$(error Set both SECURE_BOOT_KEY and SECURE_BOOT_CERT, or neither)
+endif
+# Limine 12 on those images: 11.4.1 gives the memory of a file with a hash back to the system, so
+# Toren loses its programs (docs/BOOT.md). The version is fixed by its SHA-256.
+SECURE_LIMINE_DIR := vendor/limine-12.12.0
+SECURE_LIMINE_URL := https://github.com/limine-bootloader/limine/releases/download/v12.12.0/limine-binary.tar.xz
+SECURE_LIMINE_SHA256 := 112c67884dcd7c9d3c2305fa039776915ac1bd7d3eb971cb3e744ebb9218ad30
+ISO_LIMINE := $(if $(SECURE_BOOT_KEY),$(SECURE_LIMINE_DIR),$(LIMINE_DIR))
+$(SECURE_LIMINE_DIR):
+	rm -rf $@.part
+	mkdir -p $@.part
+	curl -fsSL --retry 3 -o $@.part/binary.tar.xz $(SECURE_LIMINE_URL)
+	echo "$(SECURE_LIMINE_SHA256)  $@.part/binary.tar.xz" | sha256sum -c -
+	tar -xf $@.part/binary.tar.xz -C $@.part --strip-components=1
+	mv $@.part $@
+
+# pack_iso <iso root directory> <ISO file>: adds Limine, signs it if there is a key, and makes the ISO.
+define pack_iso
+	cp $(addprefix $(ISO_LIMINE)/,limine-bios.sys limine-bios-cd.bin limine-uefi-cd.bin) $(1)/boot/limine/
+	cp $(ISO_LIMINE)/BOOTX64.EFI $(ISO_LIMINE)/BOOTAA64.EFI $(1)/EFI/BOOT/
+	$(if $(SECURE_BOOT_KEY),python3 -I tools/secure_boot.py $(1) "$(SECURE_BOOT_KEY)" "$(SECURE_BOOT_CERT)")
+	xorriso -as mkisofs -R -r -J \
+	   -b boot/limine/limine-bios-cd.bin -no-emul-boot -boot-load-size 4 -boot-info-table \
+	   -hfsplus -apm-block-size 2048 \
+	   --efi-boot boot/limine/limine-uefi-cd.bin -efi-boot-part --efi-boot-image \
+	   --protective-msdos-label $(1) -o $(2) 2>/dev/null
+endef
+
 # make_iso <kernel> <iso root directory> <ISO file>
 define make_iso
 	rm -rf $(2)
@@ -221,21 +257,22 @@ define make_iso
 	$(if $(DRIVER_VM),mkdir -p $(2)/licenses)
 	$(if $(DRIVER_VM),cp $(addprefix $(DRIVER_VM)/,$(DRIVER_VM_GUEST)) $(2)/boot/user/)
 	$(if $(DRIVER_VM),cp $(DRIVER_VM)/driver-vm-licenses.txt $(2)/licenses/driver-vm.txt)
-	cp $(LIMINE_DIR)/limine-bios.sys $(LIMINE_DIR)/limine-bios-cd.bin \
-	   $(LIMINE_DIR)/limine-uefi-cd.bin $(2)/boot/limine/
-	cp $(LIMINE_DIR)/BOOTX64.EFI $(LIMINE_DIR)/BOOTAA64.EFI $(2)/EFI/BOOT/
-	xorriso -as mkisofs -R -r -J \
-	   -b boot/limine/limine-bios-cd.bin -no-emul-boot -boot-load-size 4 -boot-info-table \
-	   -hfsplus -apm-block-size 2048 \
-	   --efi-boot boot/limine/limine-uefi-cd.bin -efi-boot-part --efi-boot-image \
-	   --protective-msdos-label $(2) -o $(3) 2>/dev/null
+	$(call pack_iso,$(2),$(3))
 	@echo "Done: $(3)"
 endef
 
-iso: kernel user installer driver-vm-guest $(LIMINE_DIR)
+iso: kernel user installer driver-vm-guest $(ISO_LIMINE)
 	$(call make_iso,$(KERNEL),$(ISO_ROOT),$(ISO))
 
-iso-selftest: kernel-selftest user installer $(LIMINE_DIR)
+# An ISO of the folder ISO_ROOT as it is, for tests that change what is in it.
+pack-iso: $(ISO_LIMINE)
+	$(call pack_iso,$(ISO_ROOT),$(ISO))
+
+# Starts signed and unsigned ISOs in QEMU with Secure Boot on (tests/secure_boot.py).
+test-secure-boot: iso
+	python3 -I tests/secure_boot.py $(ISO_ROOT) $(ISO)
+
+iso-selftest: kernel-selftest user installer $(ISO_LIMINE)
 	$(call make_iso,$(KERNEL_SELFTEST),build/iso_root_selftest,$(ISO_SELFTEST))
 
 # The hardware test ISO (docs/HWTEST.md): the self-test kernel, booting straight into
@@ -245,7 +282,7 @@ iso-selftest: kernel-selftest user installer $(LIMINE_DIR)
 ISO_HWTEST := build/toren-$(ARCH)-hwtest.iso
 IMG_HWTEST := build/toren-$(ARCH)-hwtest.img
 iso-hwtest: LIMINE_CONFIG := build/limine-hwtest.conf
-iso-hwtest: kernel-selftest user installer $(LIMINE_DIR)
+iso-hwtest: kernel-selftest user installer $(ISO_LIMINE)
 	mkdir -p build
 	awk '/^\//{ n++ } n == 0 { print; next } n == 1 && !/^\// && !/\/(settings-server|net-service)$$/ { body = body $$0 "\n" } \
 	    END { sub(/cmdline: lang=en keymap=us/, "cmdline: lang=en keymap=us test=hwtest", body); \
@@ -260,7 +297,7 @@ iso-hwtest: kernel-selftest user installer $(LIMINE_DIR)
 # Written to a stick whole (dd, Rufus in DD mode). 197 MiB in all: docs/HWTEST.md promises that a
 # 256 MB stick is enough.
 img-hwtest: iso-hwtest
-	$(MAKE) -C $(LIMINE_DIR) limine
+	$(MAKE) -C $(ISO_LIMINE) limine
 	rm -f $(IMG_HWTEST) build/hwtest-boot.img build/hwtest-logs.img
 	mformat -C -i build/hwtest-boot.img -T 262144 -h 64 -s 32 -F -v TOREN-TEST ::
 	mcopy -s -i build/hwtest-boot.img build/iso_root_hwtest/boot build/iso_root_hwtest/EFI ::/
@@ -274,7 +311,7 @@ img-hwtest: iso-hwtest
 	dd if=build/hwtest-boot.img of=$(IMG_HWTEST) bs=1M seek=2 conv=notrunc status=none
 	dd if=build/hwtest-logs.img of=$(IMG_HWTEST) bs=1M seek=130 conv=notrunc status=none
 	rm -f build/hwtest-boot.img build/hwtest-logs.img
-	$(LIMINE_DIR)/limine bios-install $(IMG_HWTEST)
+	$(ISO_LIMINE)/limine bios-install $(IMG_HWTEST)
 	@echo "Done: $(IMG_HWTEST)"
 
 # The internal guest test requires nested KVM.
