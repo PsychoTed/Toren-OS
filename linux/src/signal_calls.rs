@@ -61,6 +61,7 @@ fn restarts(number: u32) -> bool {
             | raw::__NR_sendfile
             | raw::__NR_futex
             | raw::__NR_wait4
+            | raw::__NR_waitid
             | raw::__NR_fcntl
             | raw::__NR_flock
     )

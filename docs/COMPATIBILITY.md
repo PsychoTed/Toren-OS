@@ -300,7 +300,22 @@ Known differences from Linux:
   processor time.
 * No program can be stopped (Ctrl+Z, `SIGSTOP`), so programs in the background may read from their terminal and there is
   no `SIGTTIN` or `SIGTTOU`. A program cannot give up the terminal of its session unless it began the session (`TIOCNOTTY`).
-* `clone3`, `clone` with shared memory for anything but a thread, and `execveat` with flags get `ENOSYS`.
+* `clone3`, `clone` with shared memory for anything but a thread, and `execveat` with flags get `ENOSYS`, and so do
+  `waitid` with `WNOWAIT` and `waitid` that waits only for children that stop.
+
+### Users, priorities and locked memory
+
+`make`, GDB and FFmpeg call these when they start, and `make` stops when they are missing. The answers
+(`linux/src/small_calls.rs`) say how it is on Toren:
+
+* There is one user, without privileges: `setresuid` and its relatives take that user only (`EPERM` for others), and `capget` says
+  that there are no capabilities.
+* All programs have the same priority. `getpriority` and `sched_getscheduler` say so, and another priority or policy gets `EACCES`
+  or `EPERM`, where Linux lets every program lower its own.
+* `mlock` succeeds without doing anything, because Toren never writes a program's memory to a disk. When it does one day
+  (ADR-0039), `mlock` has to keep its promise.
+* `mincore` says of all mapped memory that it is there, also of pages that were never used.
+* Processor time is not measured per program: `getrusage` and `times` give the time since the program started, and 0 for its children.
 
 ### Threads
 
