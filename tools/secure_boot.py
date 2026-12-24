@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT OR Apache-2.0
-"""Make the folder of an ISO one that UEFI Secure Boot accepts (docs/BOOT.md "Secure Boot").
+"""Make a system that UEFI Secure Boot accepts (docs/BOOT.md "Secure Boot").
 
 Every file that `limine.conf` starts or loads gets its BLAKE2b hash in `limine.conf`, the hash of
 `limine.conf` goes into Limine, and Limine is signed. So the signature covers all of them.
 A signed Limine without that hash would start anything, so this tool never makes one, and it stops
 at everything in `limine.conf` that it does not know.
 
-Usage: secure_boot.py <iso root> <key.pem> <certificate.pem>   (`make iso` with SECURE_BOOT_KEY)
+Usage (`make iso` with SECURE_BOOT_KEY does it):
+  secure_boot.py iso <iso root> <key.pem> <certificate.pem>
+  secure_boot.py slot <folder with boot/ and EFI/> <key.pem> <certificate.pem>
+  secure_boot.py program <program.efi> <signed.efi> <key.pem> <certificate.pem>
 
 Needs sbsigntool and mtools.
 """
 import hashlib
-import os
 import pathlib
 import subprocess
 import sys
@@ -93,31 +95,48 @@ def run(*command):
         fail(f"{command[0]} failed:\n{done.stdout}")
 
 
-def main(root, key, certificate):
-    root = pathlib.Path(root)
+def signed(program, key, certificate):
+    """The program with a signature. Never a Limine that would start anything."""
+    if HASH_PLACE + NO_HASH in program:
+        fail("Limine without the hash of its configuration must not be signed")
+    with tempfile.TemporaryDirectory() as work:
+        before, after = pathlib.Path(work, "before.efi"), pathlib.Path(work, "after.efi")
+        before.write_bytes(program)
+        run("sbsign", "--key", key, "--cert", certificate, "--output", after, before)
+        run("sbverify", "--cert", certificate, after)
+        return after.read_bytes()
+
+
+def sign_system(root, key, certificate):
     place, limine = root / "boot/limine/limine.conf", root / "EFI/BOOT/BOOTX64.EFI"
     # Limine looks for a configuration beside itself first.
     others = [p for p in root.rglob("*") if p.name.lower() == "limine.conf" and p != place]
     if others:
         fail(f"more than one limine.conf: {others[0]}")
     config = add_hashes(place.read_text(), root).encode()
-    ready = with_config_hash(limine.read_bytes(), config)
-    with tempfile.TemporaryDirectory() as work:
-        unsigned, signed = os.path.join(work, "unsigned.efi"), os.path.join(work, "signed.efi")
-        pathlib.Path(unsigned).write_bytes(ready)
-        run("sbsign", "--key", key, "--cert", certificate, "--output", signed, unsigned)
-        run("sbverify", "--cert", certificate, signed)
-        # The FAT image that firmware starts from a CD, or from a stick with the ISO on it.
-        image = os.path.join(work, "cd.bin")
-        run("mformat", "-C", "-i", image, "-f", "2880", "::")
-        run("mmd", "-i", image, "::/EFI", "::/EFI/BOOT")
-        run("mcopy", "-i", image, signed, "::/EFI/BOOT/BOOTX64.EFI")
-        place.write_bytes(config)
-        limine.write_bytes(pathlib.Path(signed).read_bytes())
-        (root / "boot/limine/limine-uefi-cd.bin").write_bytes(pathlib.Path(image).read_bytes())
+    ready = signed(with_config_hash(limine.read_bytes(), config), key, certificate)
+    place.write_bytes(config)
+    limine.write_bytes(ready)
+
+
+def make_cd_image(root):
+    """The FAT image that firmware starts from a CD, or from a stick with the ISO on it."""
+    image = root / "boot/limine/limine-uefi-cd.bin"
+    image.unlink(missing_ok=True)
+    run("mformat", "-C", "-i", image, "-f", "2880", "::")
+    run("mmd", "-i", image, "::/EFI", "::/EFI/BOOT")
+    run("mcopy", "-i", image, root / "EFI/BOOT/BOOTX64.EFI", "::/EFI/BOOT/BOOTX64.EFI")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 4:
-        sys.exit(__doc__)
-    main(*sys.argv[1:])
+    match sys.argv[1:]:
+        case ["iso", root, key, certificate]:
+            sign_system(pathlib.Path(root), key, certificate)
+            make_cd_image(pathlib.Path(root))
+        case ["slot", root, key, certificate]:
+            sign_system(pathlib.Path(root), key, certificate)
+        case ["program", program, out, key, certificate]:
+            data = pathlib.Path(program).read_bytes()
+            pathlib.Path(out).write_bytes(signed(data, key, certificate))
+        case _:
+            sys.exit(__doc__)

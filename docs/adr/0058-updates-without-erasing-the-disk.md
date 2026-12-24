@@ -92,6 +92,8 @@ clears it before it starts the entry, which is a trial start without a menu. But
 firmware's runtime services, which is the maker's code in ring 0. Or a small UEFI program of our own replaces the
 selector's Limine: it can count three attempts and check signatures, which Limine cannot (it knows only hashes). I
 lean towards the second, since verified boot needs such a program anyway. It is decided with 0.8.
+*Decided (John, 2026-12-24):* the second. Built the same day for disks with Secure Boot (`boot/selector`, [BOOT.md](../BOOT.md#secure-boot)): it
+starts the chosen slot and lets the firmware check the signature. It does not count attempts yet.
 
 ### 3. Going back must not be blocked by the disk format
 

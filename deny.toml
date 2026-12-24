@@ -25,6 +25,11 @@ name = "smartstring"
 allow = ["MPL-2.0"]
 
 # hashbrown's default hasher, linked into the script runner.
+# Only in the program that starts a disk with Secure Boot (boot/selector), through `uefi`. Unchanged.
+[[licenses.exceptions]]
+name = "ucs2"
+allow = ["MPL-2.0"]
+
 [[licenses.exceptions]]
 name = "foldhash"
 allow = ["Zlib"]
