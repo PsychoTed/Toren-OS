@@ -531,6 +531,9 @@ pub struct Session {
     pub number: u32,
     /// The console belongs to it.
     pub console: bool,
+    /// Nobody watches over the group that was asked about (an orphaned process group): no member has a
+    /// parent that is in another group of the session and could continue it.
+    pub alone: bool,
 }
 
 /// Which children a program waits for.
@@ -548,8 +551,18 @@ pub enum Status {
     Killed(u32),
 }
 
+/// What a program can hear about its child.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum News {
+    Ended(Status),
+    /// By this signal.
+    Stopped(u32),
+    Continued,
+}
+
 /// The Linux programs that know of each other, from the point of view of one of them. The host
 /// notices when a program ends, tells its parent with `SIGCHLD`, and gives its children away.
+/// It also continues a program that has stopped when somebody sends it `SIGCONT`.
 pub trait Processes {
     /// The parent's number, 0 when it is not a Linux program.
     fn parent(&mut self) -> u32;
@@ -566,9 +579,13 @@ pub trait Processes {
     fn send(&mut self, target: Target, info: Info) -> Result<(), HostError>;
     /// Take the next signal that somebody sent to this program.
     fn next_signal(&mut self) -> Option<Info>;
-    /// Take a child that has ended. `None` when all of them are still running, `NotFound` when
-    /// there are none.
-    fn reap(&mut self, which: Children) -> Result<Option<(u32, Status)>, HostError>;
+    /// Take the news from one of these children: `WEXITED`, `WSTOPPED` and `WCONTINUED` in `events`
+    /// say which. With `WNOWAIT` it stays news. `None` when there is none, `NotFound` when there are no
+    /// such children.
+    fn reap(&mut self, which: Children, events: u32) -> Result<Option<(u32, News)>, HostError>;
+    /// This signal stops the program. False when it goes on, because nobody could continue it or somebody
+    /// already has.
+    fn stop(&mut self, signal: u32) -> bool;
 
     /// Others can know this about the program now.
     fn introduce(&mut self, _about: &About) {}
@@ -614,7 +631,7 @@ pub enum Source {
     /// [`WatcherState::changes`](crate::WatcherState::changes) is not this number any more.
     WatcherChanged(Watcher, u64),
     /// [`Processes::reap`] has an answer.
-    Child(Children),
+    Child(Children, u32),
     /// [`Files::lock`] has nothing in its way.
     Unlocked(Node, Lock),
     /// [`NetState::changes`] are not these numbers any more.
@@ -778,8 +795,12 @@ pub mod testing {
             None
         }
 
-        fn reap(&mut self, _which: Children) -> Result<Option<(u32, Status)>, HostError> {
+        fn reap(&mut self, _: Children, _: u32) -> Result<Option<(u32, News)>, HostError> {
             Err(HostError::NotFound)
+        }
+
+        fn stop(&mut self, _signal: u32) -> bool {
+            false
         }
 
         fn borrow(&mut self) -> Result<u32, HostError> {

@@ -114,7 +114,10 @@ fn a_process_that_dies() {
     assert!(parent.is_ready(Source::PipeReadable(pipe)));
     assert!(parent.is_ready(Source::Unlocked(root, whole)));
     let killed = Status::Killed(9);
-    assert_eq!(parent.reap(Children::Any), Ok(Some((pid, killed))));
+    assert_eq!(
+        parent.reap(Children::Any, raw::WEXITED),
+        Ok(Some((pid, News::Ended(killed))))
+    );
     assert_eq!(parent.group(grandchild), Err(HostError::NotFound));
     Pipes::release(&mut parent, pipe, End::Read);
     parent.end(Status::Exit(0));
@@ -137,7 +140,10 @@ fn a_child_that_is_not_started() {
     parent.undo_fork(child);
     parent.release_open(open);
     parent.release_open(open);
-    assert_eq!(parent.reap(Children::Any), Err(HostError::NotFound));
+    assert_eq!(
+        parent.reap(Children::Any, raw::WEXITED),
+        Err(HostError::NotFound)
+    );
     assert_eq!(near.0.borrow().holds(0), 0);
 }
 
@@ -587,9 +593,11 @@ fn call() -> impl Strategy<Value = Call<'static>> {
         prop::collection::vec(hold(), 0..3).prop_map(|holds| Call::Fork { holds }),
         prop::collection::vec(hold(), 0..3).prop_map(|holds| Call::MoveOut { holds }),
         (PID..PID + 6).prop_map(|child| Call::UndoFork { child }),
-        Just(Call::Reap {
-            which: Children::Any
+        (0..16u32).prop_map(|events| Call::Reap {
+            which: Children::Any,
+            events
         }),
+        (18..23u32).prop_map(|signal| Call::Stop { signal }),
         Just(Call::Send {
             target: Target::Others,
             info
@@ -848,7 +856,10 @@ fn programs_as_files() {
     child.end(Status::Exit(0));
     assert_eq!(parent.read_link(exe), Err(HostError::NotFound));
     assert!(parent.known(pid).unwrap().ended && parent.metadata(file).is_ok());
-    assert_eq!(parent.reap(Children::Any), Ok(Some((pid, Status::Exit(0)))));
+    assert_eq!(
+        parent.reap(Children::Any, raw::WEXITED),
+        Ok(Some((pid, News::Ended(Status::Exit(0)))))
+    );
     assert_eq!(parent.known(pid), None);
     assert_eq!(parent.metadata(file), Err(HostError::NotFound));
     Files::release(&mut parent, file);

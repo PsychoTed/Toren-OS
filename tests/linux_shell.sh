@@ -55,7 +55,7 @@ cd /proc/$p; ls -d stat exe fd | cat; cd - > /dev/null
 echo x > /proc/version; mkdir /proc/new
 kill $p; wait $p; echo $?; ls /proc/$p 2>&1 | wc -l
 
-for program in processes pipes locks sockets timers names passing watching packets asking; do
+for program in processes pipes locks sockets timers names passing watching packets asking stopping; do
     echo "-- $program"
     mkdir $program
     cd $program

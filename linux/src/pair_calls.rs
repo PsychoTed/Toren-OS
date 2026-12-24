@@ -4,6 +4,7 @@
 
 use crate::calls::{Reply, int};
 use crate::files::{Object, Open};
+use crate::signals::{Delivery, Detail, Info};
 use crate::terminal::SIZE;
 use crate::{
     Errno, Host, HostError, PairChange, PairNumber, Pipes, Process, Processes, Side, Source,
@@ -128,6 +129,51 @@ impl Process {
         session.is_ok_and(|session| host.pipes().pair_of(session.number) == Some(pair))
     }
 
+    /// Only the group in front uses the terminal of its session. Others get this signal, which stops them
+    /// until they are in front.
+    fn come_to_front(
+        &mut self,
+        host: &mut impl Host,
+        pair: PairNumber,
+        signal: u32,
+    ) -> Result<(), Errno> {
+        let front = host.pipes().pair(pair, Side::Program).foreground;
+        let own = Target::Process(self.config.pid);
+        if front == 0 || !self.is_own(host, pair) {
+            return Ok(());
+        }
+        let group = host.processes().group(self.config.pid)?;
+        if group == front {
+            return Ok(());
+        }
+        let ignored = self.signals.delivery(signal) == Delivery::Ignored;
+        if ignored || self.signals.is_blocked(signal) {
+            // It may still write.
+            return match signal {
+                raw::SIGTTOU => Ok(()),
+                _ => Err(Errno::EIO),
+            };
+        }
+        if host.processes().session(own)?.alone {
+            return Err(Errno::EIO);
+        }
+        let info = Info {
+            signal,
+            code: raw::SI_KERNEL as i32,
+            detail: Detail::None,
+        };
+        host.processes().send(Target::Group(group), info)?;
+        self.collect(host);
+        if self.signals.interrupt() {
+            return Err(Errno::EINTR);
+        }
+        // From the beginning, when the program goes on.
+        let call = self.call();
+        call.sources.clear();
+        call.again = true;
+        Err(Errno::WAIT)
+    }
+
     /// Read once. Waits for the first byte until `deadline`.
     pub(crate) fn read_pair(
         &mut self,
@@ -136,6 +182,9 @@ impl Process {
         deadline: u64,
         buf: &mut [u8],
     ) -> Result<usize, Errno> {
+        if side == Side::Program {
+            self.come_to_front(host, pair, raw::SIGTTIN)?;
+        }
         let patience = match side {
             Side::Program if deadline != 0 => {
                 let state = host.pipes().pair(pair, side);
@@ -178,6 +227,10 @@ impl Process {
         deadline: u64,
         data: &[u8],
     ) -> Result<usize, Errno> {
+        let state = host.pipes().pair(pair, side);
+        if side == Side::Program && state.terminal.stops_writers() {
+            self.come_to_front(host, pair, raw::SIGTTOU)?;
+        }
         loop {
             if let Some(n) = host.pipes().write_pair(pair, side, data)? {
                 return Ok(n);
@@ -222,6 +275,20 @@ impl Process {
                 ioctl::TIOCSPGRP | ioctl::TIOCGPGRP => Errno::ENOTTY,
                 _ => Errno::EIO,
             });
+        }
+        let changes = matches!(
+            request,
+            ioctl::TCSETS
+                | ioctl::TCSETSW
+                | ioctl::TCSETSF
+                | ioctl::TCSBRK
+                | ioctl::TCSBRKP
+                | ioctl::TCFLSH
+                | ioctl::TCXONC
+                | ioctl::TIOCSPGRP
+        );
+        if changes && side == Side::Program {
+            self.come_to_front(host, pair, raw::SIGTTOU)?;
         }
         match request {
             ioctl::TIOCGWINSZ => {

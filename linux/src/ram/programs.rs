@@ -2,7 +2,7 @@
 
 //! The programs that know of each other.
 
-use crate::{About, Children, Detail, HostError, Info, Known, Session, Status, Target};
+use crate::{About, Children, Detail, HostError, Info, Known, News, Session, Status, Target};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use linux_raw_sys::general as raw;
@@ -13,7 +13,22 @@ struct Program {
     session: u32,
     signals: VecDeque<Info>,
     ended: Option<Status>,
+    stopped: bool,
+    /// It was stopped or continued, and the parent has not asked.
+    news: Option<News>,
     about: About,
+}
+
+impl Program {
+    /// What a parent that waits for `events` hears about it.
+    fn wanted(&self, events: u32) -> Option<News> {
+        let has = |event| events & event != 0;
+        match (self.ended, self.news) {
+            (Some(status), _) => has(raw::WEXITED).then_some(News::Ended(status)),
+            (None, Some(News::Continued)) => has(raw::WCONTINUED).then_some(News::Continued),
+            (None, news) => news.filter(|_| has(raw::WSTOPPED)),
+        }
+    }
 }
 
 /// What a host needs for [`Processes`](crate::Processes) when it has several programs. The first number is
@@ -49,6 +64,8 @@ impl ProgramTable {
             session,
             signals: VecDeque::new(),
             ended: None,
+            stopped: false,
+            news: None,
             about: About::default(),
         };
         self.programs.insert(pid, program);
@@ -105,6 +122,7 @@ impl ProgramTable {
             session: program.session,
             terminal: 0,
             ended: program.ended.is_some(),
+            stopped: program.stopped,
             about: program.about.clone(),
         })
     }
@@ -155,10 +173,21 @@ impl ProgramTable {
             Target::Group(group) => self.programs.values().find(|p| p.group == group),
             Target::Others => None,
         };
-        let number = found.ok_or(HostError::NotFound)?.session;
+        let Program { session, group, .. } = found.ok_or(HostError::NotFound)?;
         Ok(Session {
-            number,
-            console: number == self.first,
+            number: *session,
+            console: *session == self.first,
+            alone: self.is_alone(*group),
+        })
+    }
+
+    /// [`Session::alone`] for this group.
+    fn is_alone(&self, group: u32) -> bool {
+        let mut members = self.programs.values().filter(|p| p.group == group);
+        !members.any(|member| {
+            let parent = self.programs.get(&member.parent);
+            let watches = |p: &Program| p.group != group && p.session == member.session;
+            member.ended.is_none() && parent.is_some_and(watches)
         })
     }
 
@@ -197,10 +226,62 @@ impl ProgramTable {
         if info.signal == 0 || !self.runs(to) {
             return;
         }
-        self.get(to).signals.push_back(info);
+        let program = self.get(to);
+        program.signals.push_back(info);
+        let continues = info.signal == raw::SIGCONT && program.stopped;
         if from != to {
             self.signalled.push(to);
         }
+        if continues {
+            self.get(to).stopped = false;
+            self.tell_parent(to, News::Continued);
+        }
+    }
+
+    /// See [`Processes::stop`](crate::Processes::stop).
+    pub fn stop(&mut self, pid: u32, signal: u32) -> bool {
+        let program = self.get(pid);
+        let group = program.group;
+        // The program took all signals that were there before it asked.
+        let continued = program.signals.iter().any(|i| i.signal == raw::SIGCONT);
+        let nobody = if signal == raw::SIGSTOP {
+            !self.numbers().any(|other| other != pid && self.runs(other))
+        } else {
+            self.is_alone(group)
+        };
+        if continued || nobody {
+            return false;
+        }
+        self.get(pid).stopped = true;
+        self.tell_parent(pid, News::Stopped(signal));
+        true
+    }
+
+    /// Keep the news for the parent, if there is one, and send `SIGCHLD`.
+    fn tell_parent(&mut self, pid: u32, news: News) {
+        let program = self.get(pid);
+        let parent = program.parent;
+        let (code, status) = match news {
+            News::Ended(Status::Exit(status)) => (raw::CLD_EXITED, status.into()),
+            News::Ended(Status::Killed(signal)) => (raw::CLD_KILLED, signal),
+            News::Stopped(signal) => (raw::CLD_STOPPED, signal),
+            News::Continued => (raw::CLD_CONTINUED, raw::SIGCONT),
+        };
+        program.news = Some(news);
+        if !self.programs.contains_key(&parent) {
+            return;
+        }
+        let detail = Detail::Child {
+            pid,
+            user: self.user,
+            status: status as i32,
+        };
+        let info = Info {
+            signal: raw::SIGCHLD,
+            code: code as i32,
+            detail,
+        };
+        self.deliver(pid, parent, info);
     }
 
     /// The programs that got a signal from another one since the last call. They may be running, so the
@@ -225,26 +306,42 @@ impl ProgramTable {
     }
 
     /// Whether [`ProgramTable::reap`] has an answer ([`Source::Child`](crate::Source::Child)).
-    pub fn can_reap(&self, pid: u32, which: Children) -> bool {
+    pub fn can_reap(&self, pid: u32, which: Children, events: u32) -> bool {
         let mut children = self.children(pid, which).peekable();
-        children.peek().is_none() || children.any(|(_, child)| child.ended.is_some())
+        children.peek().is_none() || children.any(|(_, child)| child.wanted(events).is_some())
     }
 
-    pub fn reap(&mut self, pid: u32, which: Children) -> Result<Option<(u32, Status)>, HostError> {
+    pub fn reap(
+        &mut self,
+        pid: u32,
+        which: Children,
+        events: u32,
+    ) -> Result<Option<(u32, News)>, HostError> {
         let mut children = self.children(pid, which).peekable();
         children.peek().ok_or(HostError::NotFound)?;
-        let ended = children.find_map(|(child, program)| Some((child, program.ended?)));
+        let found = children.find_map(|(child, program)| Some((child, program.wanted(events)?)));
         drop(children);
-        if let Some((child, _)) = ended {
-            self.programs.remove(&child);
+        if let Some((child, news)) = found
+            && events & raw::WNOWAIT == 0
+        {
+            match news {
+                News::Ended(_) => drop(self.programs.remove(&child)),
+                _ => self.get(child).news = None,
+            }
         }
-        Ok(ended)
+        Ok(found)
     }
 
     /// The program has ended. The parent is told, and has to [`ProgramTable::reap`] it.
     pub fn end(&mut self, pid: u32, status: Status) {
+        let stopped = self.programs.values().filter(|p| p.stopped);
+        let mut watched: Vec<u32> = stopped.map(|p| p.group).collect();
+        watched.sort_unstable();
+        watched.dedup();
+        watched.retain(|group| !self.is_alone(*group));
+
         let program = self.get(pid);
-        program.ended = Some(status);
+        (program.ended, program.stopped) = (Some(status), false);
         let parent = program.parent;
         self.programs.retain(|_, program| {
             let orphan = program.parent == pid;
@@ -253,25 +350,24 @@ impl ProgramTable {
             }
             !orphan || program.ended.is_none()
         });
-        if !self.programs.contains_key(&parent) {
+        if self.programs.contains_key(&parent) {
+            self.tell_parent(pid, News::Ended(status));
+        } else {
             self.programs.remove(&pid);
-            return;
         }
-        let (code, status) = match status {
-            Status::Exit(status) => (raw::CLD_EXITED, status.into()),
-            Status::Killed(signal) => (raw::CLD_KILLED, signal as i32),
-        };
-        let detail = Detail::Child {
-            pid,
-            user: self.user,
-            status,
-        };
-        let info = Info {
-            signal: raw::SIGCHLD,
-            code: code as i32,
-            detail,
-        };
-        self.deliver(pid, parent, info);
+        // Nobody can continue the programs that have stopped there any more.
+        watched.retain(|group| self.is_alone(*group));
+        for group in watched {
+            for signal in [raw::SIGHUP, raw::SIGCONT] {
+                let info = Info {
+                    signal,
+                    code: raw::SI_KERNEL as i32,
+                    detail: Detail::None,
+                };
+                // Perhaps it was the last one there.
+                let _ = self.send(pid, Target::Group(group), info);
+            }
+        }
     }
 }
 
@@ -325,10 +421,16 @@ mod tests {
         let mut t = ProgramTable::new(1, 1000);
         let a = t.fork(1);
         let [b, c] = [t.fork(a), t.fork(a)];
-        assert!(!t.can_reap(a, Children::Any) && t.can_reap(b, Children::Any));
-        assert_eq!(t.reap(a, Children::Any), Ok(None));
+        assert!(
+            !t.can_reap(a, Children::Any, raw::WEXITED)
+                && t.can_reap(b, Children::Any, raw::WEXITED)
+        );
+        assert_eq!(t.reap(a, Children::Any, raw::WEXITED), Ok(None));
         t.end(b, Status::Exit(3));
-        assert!(t.can_reap(a, Children::Process(b)) && !t.can_reap(a, Children::Process(c)));
+        assert!(
+            t.can_reap(a, Children::Process(b), raw::WEXITED)
+                && !t.can_reap(a, Children::Process(c), raw::WEXITED)
+        );
         assert_eq!(t.signalled(), [a]);
         let detail = Detail::Child {
             pid: b,
@@ -340,11 +442,57 @@ mod tests {
         assert!(!t.runs(b) && t.send(a, Target::Process(b), KILL).is_ok());
         t.end(a, Status::Killed(9));
         assert_eq!((t.group(b), t.parent(c)), (Err(HostError::NotFound), 0));
-        assert_eq!(t.reap(1, Children::Any), Ok(Some((a, Status::Killed(9)))));
-        assert_eq!(t.reap(1, Children::Any), Err(HostError::NotFound));
+        assert_eq!(
+            t.reap(1, Children::Any, raw::WEXITED),
+            Ok(Some((a, News::Ended(Status::Killed(9)))))
+        );
+        assert_eq!(
+            t.reap(1, Children::Any, raw::WEXITED),
+            Err(HostError::NotFound)
+        );
         // Nobody asks for these.
         t.end(c, Status::Exit(0));
         t.end(1, Status::Exit(0));
         assert!(t.programs.is_empty());
+    }
+    #[test]
+    fn stops() {
+        const EVENTS: u32 = raw::WSTOPPED | raw::WCONTINUED;
+        let signal = |signal| Info { signal, ..KILL };
+        let mut t = ProgramTable::new(1, 1000);
+        // Nobody else could continue it.
+        assert!(!t.stop(1, raw::SIGSTOP) && !t.stop(1, raw::SIGTSTP));
+        let a = t.fork(1);
+        // The parent is in the same group, so it does not watch.
+        assert!(!t.stop(a, raw::SIGTSTP) && t.stop(1, raw::SIGSTOP));
+        t.set_group(1, a, a).unwrap();
+        assert!(t.stop(a, raw::SIGTSTP));
+        assert!(!t.can_reap(1, Children::Any, raw::WEXITED));
+        assert_eq!(
+            t.reap(1, Children::Any, EVENTS),
+            Ok(Some((a, News::Stopped(raw::SIGTSTP))))
+        );
+        assert_eq!(t.reap(1, Children::Any, EVENTS), Ok(None));
+
+        t.send(1, Target::Process(a), signal(raw::SIGCONT)).unwrap();
+        assert_eq!(
+            t.reap(1, Children::Any, EVENTS),
+            Ok(Some((a, News::Continued)))
+        );
+        // The program has not heard that yet, and tells about a signal from before.
+        assert!(!t.stop(a, raw::SIGTSTP));
+        t.next_signal(a).unwrap();
+
+        // Its parent ends, and nobody watches any more.
+        let b = t.fork(a);
+        t.set_group(a, b, b).unwrap();
+        assert!(t.stop(b, raw::SIGTTIN));
+        t.end(a, Status::Exit(0));
+        let heard = [t.next_signal(b), t.next_signal(b)];
+        assert_eq!(
+            heard.map(|info| info.unwrap().signal),
+            [raw::SIGHUP, raw::SIGCONT]
+        );
+        assert!(!t.known(b).unwrap().stopped);
     }
 }

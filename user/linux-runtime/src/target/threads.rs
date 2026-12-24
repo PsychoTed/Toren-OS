@@ -421,6 +421,10 @@ pub fn answer(place: usize, registers: &mut Registers, mut event: Event) {
             Outcome::Continue if runtime.process.must_stop(key) => event = Event::Interrupt,
             Outcome::Continue => break,
             Outcome::Wait => runtime = wait(runtime, place, key),
+            Outcome::Stop => {
+                event = Event::Interrupt;
+                runtime = wait(runtime, place, key);
+            }
             Outcome::Exit(status) => runtime.exit(status),
             Outcome::Killed(signal) => {
                 if runtime.is_first()

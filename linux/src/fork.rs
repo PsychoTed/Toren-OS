@@ -10,7 +10,7 @@ use crate::process::{ARGUMENT_SHARE, Contents, Loadable, Texts, joined};
 use crate::signals::{Detail, Info};
 use crate::{
     Bases, Children, Clock, Errno, ExtendedState, Files, Host, HostError, Image, Kind, LoadError,
-    NetSocket, Node, Outcome, Process, Processes, Registers, Source, Status, Target,
+    NetSocket, News, Node, Outcome, Process, Processes, Registers, Source, Status, Target,
 };
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -570,7 +570,6 @@ impl Process {
         usage: u64,
     ) -> Reply {
         let options = int(options);
-        // Children never stop, so there is nothing to tell about that.
         if options & !(raw::WNOHANG | raw::WUNTRACED | raw::WCONTINUED | raw::__WALL) != 0 {
             return Err(Errno::EINVAL);
         }
@@ -580,12 +579,14 @@ impl Process {
             pid if pid > 0 => Children::Process(pid as u32),
             group => Children::Group(group.unsigned_abs()),
         };
-        let Some((pid, how)) = self.ended_child(host, which, options)? else {
+        let Some((pid, news)) = self.child_news(host, which, options | raw::WEXITED)? else {
             return Ok(0);
         };
-        let code = match how {
-            Status::Exit(code) => u32::from(code) << 8,
-            Status::Killed(signal) => signal,
+        let code = match news {
+            News::Ended(Status::Exit(code)) => u32::from(code) << 8,
+            News::Ended(Status::Killed(signal)) => signal,
+            News::Stopped(signal) => signal << 8 | 0x7f,
+            News::Continued => 0xffff,
         };
         self.put_optional(host, status, &code.to_le_bytes())?;
         // Not measured.
@@ -593,19 +594,22 @@ impl Process {
         Ok(pid.into())
     }
 
-    /// Wait until one of these children ends. `None` if none has and `options` has `WNOHANG`.
-    fn ended_child(
+    /// Wait until one of these children has news of the kind that `options` has (`WEXITED`, `WSTOPPED`,
+    /// `WCONTINUED`). `None` if none has and `options` has `WNOHANG`.
+    fn child_news(
         &mut self,
         host: &mut impl Host,
         which: Children,
         options: u32,
-    ) -> Result<Option<(u32, Status)>, Errno> {
+    ) -> Result<Option<(u32, News)>, Errno> {
+        let events = options & (raw::WEXITED | raw::WSTOPPED | raw::WCONTINUED | raw::WNOWAIT);
         loop {
-            let ended = host.processes().reap(which).map_err(|_| Errno::ECHILD)?;
-            if ended.is_some() || options & raw::WNOHANG != 0 {
-                return Ok(ended);
+            let news = host.processes().reap(which, events);
+            let news = news.map_err(|_| Errno::ECHILD)?;
+            if news.is_some() || options & raw::WNOHANG != 0 {
+                return Ok(news);
             }
-            self.wait(host, &[Source::Child(which)], u64::MAX)?;
+            self.wait(host, &[Source::Child(which, events)], u64::MAX)?;
         }
     }
 
@@ -619,7 +623,8 @@ impl Process {
     ) -> Reply {
         let options = int(options);
         let events = raw::WEXITED | raw::WSTOPPED | raw::WCONTINUED;
-        if options & !(raw::WNOHANG | events | raw::__WALL) != 0 || options & events == 0 {
+        let known = events | raw::WNOHANG | raw::WNOWAIT | raw::__WALL;
+        if options & !known != 0 || options & events == 0 {
             return Err(Errno::EINVAL);
         }
         let which = match (int(kind), int(id)) {
@@ -629,17 +634,14 @@ impl Process {
             (raw::P_PGID, group) if group as i32 > 0 => Children::Group(group),
             _ => return Err(Errno::EINVAL),
         };
-        // Children never stop, and nobody waits for that alone.
-        if options & raw::WEXITED == 0 {
-            return Err(Errno::ENOSYS);
-        }
-        let ended = self.ended_child(host, which, options)?;
-        let answer = match ended {
+        let answer = match self.child_news(host, which, options)? {
             None => [0; 7],
-            Some((pid, how)) => {
-                let (code, status) = match how {
-                    Status::Exit(code) => (raw::CLD_EXITED, code.into()),
-                    Status::Killed(signal) => (raw::CLD_KILLED, signal),
+            Some((pid, news)) => {
+                let (code, status) = match news {
+                    News::Ended(Status::Exit(code)) => (raw::CLD_EXITED, code.into()),
+                    News::Ended(Status::Killed(signal)) => (raw::CLD_KILLED, signal),
+                    News::Stopped(signal) => (raw::CLD_STOPPED, signal),
+                    News::Continued => (raw::CLD_CONTINUED, raw::SIGCONT),
                 };
                 self.put_optional(host, usage, &[0; RUSAGE])?;
                 [raw::SIGCHLD, 0, code, 0, pid, self.config.user, status]

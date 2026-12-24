@@ -567,6 +567,14 @@ fn users_priorities_and_locked_memory() {
 }
 
 #[test]
+fn programs_that_stop() {
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let ours = compare(compile("stopping", linked), &[], b"");
+        assert_eq!(ours.status, Some(0));
+    }
+}
+
+#[test]
 fn files_in_memory() {
     for linked in [Linked::Static, Linked::Dynamic] {
         let ours = compare(compile("memfd", linked), &[], b"");
@@ -923,6 +931,7 @@ fn distribution_programs() {
         "find . -type f -print0 | sort -z | xargs -0 wc -c",
         "date -u -d @1000000000; id -u; uname -s; TZ=UTC touch -d 2001-01-01 new; stat -c %Y new",
         "sleep 100 & kill %1; wait; echo $?; timeout 0.05 sleep 100; echo $?",
+        "set -m; sleep 0.2 & kill -STOP %1; until jobs | grep -q Stopped; do :; done; jobs; cut -d ' ' -f 3 /proc/$!/stat; fg; echo $?; jobs",
         "trap 'echo usr1' USR1; kill -USR1 $$; (exit 3); echo $?; missing; echo $?",
         "coproc cat; echo to it >&${COPROC[1]}; read -r x <&${COPROC[0]}; echo $x; exec {COPROC[1]}>&-",
         "flock lock -c 'echo locked'; dd if=poem of=part bs=5 count=2 status=none; cat part; cat < <(echo process substitution) || echo no",

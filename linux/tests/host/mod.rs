@@ -810,6 +810,7 @@ impl Tracee {
                 outcome = match outcome {
                     Outcome::Continue => break State::Ready,
                     Outcome::Wait => break State::Asks(event),
+                    Outcome::Stop => break State::Asks(Event::Interrupt),
                     // It stays stopped until the process ends.
                     Outcome::EndThread => break State::Ready,
                     Outcome::Exit(status) => return (true, Some(Status::Exit(status))),

@@ -13,8 +13,8 @@ use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE, Packet, header};
 use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, exit};
 use toren_linux::shared::{Channel, Member, add_entry, enter, is_in_memory, is_system};
 use toren_linux::{
-    About, Children, Entry, Files, HostError, Info, Kind, Known, Lock, LockOwner, Metadata, Node,
-    OpenFile, OpenState, Opened, Processes, Session, Status, Target,
+    About, Children, Entry, Files, HostError, Info, Kind, Known, Lock, LockOwner, Metadata, News,
+    Node, OpenFile, OpenState, Opened, Processes, Session, Status, Target,
 };
 
 const PROTOCOL: u16 = 0x4C58;
@@ -496,8 +496,12 @@ impl Processes for Shared {
         self.member.prepare()
     }
 
-    fn reap(&mut self, which: Children) -> Result<Option<(u32, Status)>, HostError> {
-        self.member.reap(which)
+    fn stop(&mut self, signal: u32) -> bool {
+        self.member.stop(signal)
+    }
+
+    fn reap(&mut self, which: Children, events: u32) -> Result<Option<(u32, News)>, HostError> {
+        self.member.reap(which, events)
     }
 }
 

@@ -95,6 +95,11 @@ impl Terminal {
         self.local & raw::ECHO != 0
     }
 
+    /// A program in the background may not write.
+    pub(crate) fn stops_writers(&self) -> bool {
+        self.local & raw::TOSTOP != 0
+    }
+
     /// Ctrl+C interrupts. Else it is a key like others.
     pub fn signals(&self) -> bool {
         self.local & raw::ISIG != 0

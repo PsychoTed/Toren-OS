@@ -41,6 +41,8 @@ pub enum Delivery {
     Handler(Action),
     /// The program ends.
     Kill,
+    /// The program stops until somebody sends `SIGCONT`.
+    Stop,
 }
 
 /// At most one of each kind waits. Linux keeps several of the real-time ones.
@@ -102,6 +104,11 @@ impl Own {
         self.mask
     }
 
+    /// Drop the signals in `set`.
+    pub fn forget(&mut self, set: u64) {
+        while take(&mut self.pending, set).is_some() {}
+    }
+
     /// A thread starts with the mask of the one that made it.
     pub fn for_new_thread(&self) -> Own {
         Own {
@@ -130,6 +137,20 @@ fn bit(signal: u32) -> u64 {
 /// These two can be neither blocked nor handled.
 fn unblockable() -> u64 {
     bit(raw::SIGKILL) | bit(raw::SIGSTOP)
+}
+
+/// These stop a program that does not handle them.
+fn stops() -> u64 {
+    bit(raw::SIGSTOP) | bit(raw::SIGTSTP) | bit(raw::SIGTTIN) | bit(raw::SIGTTOU)
+}
+
+/// What does not wait any more when `signal` is sent: stopping and continuing cancel each other.
+pub fn cancelled(signal: u32) -> u64 {
+    match bit(signal) {
+        set if set & stops() != 0 => bit(raw::SIGCONT),
+        set if set == bit(raw::SIGCONT) => stops(),
+        _ => 0,
+    }
 }
 
 impl Signals {
@@ -189,18 +210,10 @@ impl Signals {
             .unwrap_or_default();
         match (action[0], signal) {
             (SIG_IGN, _) => Delivery::Ignored,
-            // Stopping a program needs somebody who can continue it: ignored for now.
-            (
-                SIG_DFL,
-                raw::SIGCHLD
-                | raw::SIGCONT
-                | raw::SIGURG
-                | raw::SIGWINCH
-                | raw::SIGSTOP
-                | raw::SIGTSTP
-                | raw::SIGTTIN
-                | raw::SIGTTOU,
-            ) => Delivery::Ignored,
+            (SIG_DFL, raw::SIGCHLD | raw::SIGCONT | raw::SIGURG | raw::SIGWINCH) => {
+                Delivery::Ignored
+            }
+            (SIG_DFL, _) if bit(signal) & stops() != 0 => Delivery::Stop,
             (SIG_DFL, _) => Delivery::Kill,
             _ => Delivery::Handler(action),
         }
@@ -272,22 +285,51 @@ impl Signals {
         take(&mut self.own.pending, set).or_else(|| take(&mut self.pending, set))
     }
 
-    /// Take a signal that is not blocked.
+    /// Take a signal that is not blocked and does not stop the program.
     pub fn next(&mut self) -> Option<Info> {
-        self.take(!self.own.mask)
+        self.take(!self.own.mask & !self.stopping())
     }
 
-    /// Whether a wait has to end because of a signal.
+    /// Take one that is not blocked and stops the program.
+    pub fn next_stop(&mut self) -> Option<Info> {
+        self.take(!self.own.mask & self.stopping())
+    }
+
+    /// The signals that stop the program now.
+    fn stopping(&self) -> u64 {
+        let default = |signal: &u32| self.delivery(*signal) == Delivery::Stop;
+        [raw::SIGSTOP, raw::SIGTSTP, raw::SIGTTIN, raw::SIGTTOU]
+            .into_iter()
+            .filter(default)
+            .fold(0, |set, signal| set | bit(signal))
+    }
+
+    /// Whether a wait has to end because of a signal. One that stops the program does not end it: the wait
+    /// goes on with the program.
     pub fn interrupt(&self) -> bool {
-        self.interrupts(&self.own)
+        self.disturbs(self.pending() & !self.mask() & !self.stopping())
     }
 
-    /// The same for any thread. A signal that is ignored disturbs nobody.
+    /// Whether a thread has something to do because of a signal.
     pub fn interrupts(&self, own: &Own) -> bool {
-        let set = self.waiting(own) & !own.mask;
+        self.disturbs(self.waiting(own) & !own.mask)
+    }
+
+    /// Whether there is a signal in `set` that is not ignored.
+    fn disturbs(&self, set: u64) -> bool {
         set != 0
             && (1..=LAST)
                 .any(|signal| set & bit(signal) != 0 && self.delivery(signal) != Delivery::Ignored)
+    }
+
+    /// Whether `SIGKILL` waits for this thread.
+    pub fn is_killed(&self, own: &Own) -> bool {
+        self.waiting(own) & bit(raw::SIGKILL) != 0
+    }
+
+    /// Drop the signals in `set` that wait for the program or the current thread.
+    pub fn forget(&mut self, set: u64) {
+        while self.take(set).is_some() {}
     }
 
     /// The handler for `signal` starts.
@@ -410,6 +452,20 @@ mod tests {
             Err(Errno::EINVAL)
         );
         assert!(s.action(raw::SIGKILL, None).is_ok());
+    }
+
+    #[test]
+    fn a_stop_ends_no_wait() {
+        let mut s = Signals::new();
+        s.send(info(raw::SIGTSTP), s.mask()).unwrap();
+        assert!(s.interrupts(&s.own) && !s.interrupt());
+        assert_eq!((s.next(), s.next_stop()), (None, Some(info(raw::SIGTSTP))));
+        // With a handler it is a signal like others.
+        s.action(raw::SIGTSTP, Some([0x40_0000, 0, 0, 0])).unwrap();
+        s.send(info(raw::SIGTSTP), s.mask()).unwrap();
+        assert!(s.interrupt() && s.next_stop().is_none());
+        s.forget(cancelled(raw::SIGCONT));
+        assert_eq!(s.pending(), 0);
     }
 
     #[test]

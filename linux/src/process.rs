@@ -143,6 +143,9 @@ pub enum Outcome {
     /// [`Process::can_continue`] says so, tell the library again what the thread did (its system call,
     /// exception or interruption). Other threads go on.
     Wait,
+    /// A signal has stopped the program. When [`Process::can_continue`] says so, tell the library that
+    /// the thread was interrupted ([`Process::interrupt`]).
+    Stop,
     /// The thread has ended, and the program goes on.
     EndThread,
     /// The program ended with this status, and all its threads.
@@ -166,6 +169,8 @@ pub struct Process {
     pub(crate) files: Descriptors,
     pub(crate) signals: Signals,
     pub(crate) alarm: Alarm,
+    /// A signal has stopped all its threads.
+    pub(crate) stopped: bool,
     /// Soft and hard limit per resource.
     pub(crate) limits: [[u64; 2]; nr::RLIM_NLIMITS as usize],
     pub(crate) started: u64,
@@ -390,6 +395,7 @@ impl Process {
             files: Descriptors::new(host),
             signals: Signals::new(),
             alarm: Alarm::OFF,
+            stopped: false,
             limits,
             started: host.now(Clock::Monotonic),
             folder,
@@ -424,6 +430,9 @@ impl Process {
         registers: &mut Registers,
     ) -> Outcome {
         if !self.make_current(thread) {
+            return Outcome::Wait;
+        }
+        if self.is_stopped(host) {
             return Outcome::Wait;
         }
         // Linux looks at the lower half of the register only.
@@ -680,7 +689,6 @@ impl Process {
             nr::__NR_setsid => self.setsid(host),
             nr::__NR_wait4 => self.wait4(host, a, b, c, d),
             // Looking at a child without taking it. Go programs do without when the call is missing.
-            nr::__NR_waitid if d & u64::from(nr::WNOWAIT) != 0 => Err(Errno::ENOSYS),
             nr::__NR_waitid => self.waitid(host, [a, b], c, d, e),
             nr::__NR_getuid | nr::__NR_geteuid | nr::__NR_getgid | nr::__NR_getegid => {
                 Ok(u64::from(self.config.user))

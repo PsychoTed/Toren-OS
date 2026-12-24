@@ -135,7 +135,7 @@ a shell in it. Not there: packet mode (`TIOCPKT`), and listing `/dev/pts`. `VTIM
 
 What a program does not have on the shell's own terminal yet:
 
-* a signal when the size of the terminal changes, and Ctrl+Z,
+* a signal when the size of the terminal changes, and Ctrl+Z (both work in a terminal that a Linux program makes),
 * more than 16 threads (kernel item 7), and more than 32 processes for one shell,
 * one step at a time: a program that sets the trap flag gets one `SIGTRAP`, and then runs on.
 
@@ -267,8 +267,14 @@ the XSAVE area), so handlers that change the saved registers work, as garbage co
 runtimes need. When a handler returns, everything on its stack counts as untrusted: only flags that a
 program may set are taken back, and the host checks the rest. A signal without a handler ends the program.
 
-Known differences from Linux: real-time signals do not queue (one of each kind waits), stopping
-(`SIGSTOP`, `SIGTSTP`) is ignored, and the timers that count processor time are missing.
+A signal can also stop a program (`SIGSTOP`, Ctrl+Z) until `SIGCONT` comes. A call that waits just goes on
+waiting then, so no program sees `EINTR` because it was stopped; on Linux a few calls, such as `epoll_wait`, do that.
+As on Linux, only the group in front reads from the terminal of a session, and others get `SIGTTIN` or `SIGTTOU`.
+What a shell needs for `fg`, `bg` and `jobs` is there: `wait4` and `waitid` tell about children that stop and go on.
+A program that is alone in its `linux` command does not stop, because nobody could continue it.
+
+Known differences from Linux: real-time signals do not queue (one of each kind waits), and the timers that count
+processor time are missing.
 
 ### Processes
 
@@ -298,10 +304,8 @@ Known differences from Linux:
   not work yet.
 * Children of a program that ignores `SIGCHLD` still wait to be collected, and `wait4` reports no used
   processor time.
-* No program can be stopped (Ctrl+Z, `SIGSTOP`), so programs in the background may read from their terminal and there is
-  no `SIGTTIN` or `SIGTTOU`. A program cannot give up the terminal of its session unless it began the session (`TIOCNOTTY`).
-* `clone3`, `clone` with shared memory for anything but a thread, and `execveat` with flags get `ENOSYS`, and so do
-  `waitid` with `WNOWAIT` and `waitid` that waits only for children that stop.
+* A program cannot give up the terminal of its session unless it began the session (`TIOCNOTTY`).
+* `clone3`, `clone` with shared memory for anything but a thread, and `execveat` with flags get `ENOSYS`.
 
 ### Users, priorities and locked memory
 

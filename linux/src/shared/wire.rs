@@ -8,9 +8,10 @@ use crate::paths::Location;
 use crate::sockets::Socket;
 use crate::{
     About, Address, Children, Connect, Connection, CounterState, Detail, End, Entry, FileEvent,
-    Flow, HostError, Info, Kind, Known, Listener, ListenerState, Lock, LockOwner, Metadata, Node,
-    OpenFile, OpenState, Opened, PairChange, PairNumber, PairState, Passed, Peer, Pipe, PipeState,
-    Session, Side, Source, Status, Stream, Target, Terminal, Timer, Watcher, WatcherState,
+    Flow, HostError, Info, Kind, Known, Listener, ListenerState, Lock, LockOwner, Metadata, News,
+    Node, OpenFile, OpenState, Opened, PairChange, PairNumber, PairState, Passed, Peer, Pipe,
+    PipeState, Session, Side, Source, Status, Stream, Target, Terminal, Timer, Watcher,
+    WatcherState,
 };
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -223,9 +224,9 @@ structures! {
     PairState {
         bytes readable writable hung_up read_changes write_changes terminal size locked session foreground
     }
-    Session { number console }
+    Session { number console alone }
     About { name path args started }
-    Known { parent group session terminal ended about }
+    Known { parent group session terminal ended stopped about }
     CounterState { value changes timer }
     Opened { node place is_folder writable }
     WatcherState { bytes changes }
@@ -259,6 +260,7 @@ variants! {
     Target { 0 Process(0: pid) 1 Group(0: group) 2 Others }
     Children { 0 Any 1 Process(0: pid) 2 Group(0: group) }
     Status { 0 Exit(0: status) 1 Killed(0: signal) }
+    News { 0 Ended(0: status) 1 Stopped(0: signal) 2 Continued }
     Detail {
         0 None 1 Sender(pid: pid, user: user) 2 Address(0: address)
         3 Child(pid: pid, user: user, status: status)
@@ -266,7 +268,7 @@ variants! {
     Source {
         0 ConsoleInput 1 PipeReadable(0: pipe) 2 PipeWritable(0: pipe)
         3 PipeChanged(0: pipe, 1: end, 2: seen) 4 CounterChanged(0: counter, 1: seen)
-        5 ListenerChanged(0: listener, 1: seen) 6 Child(0: children) 7 Unlocked(0: file, 1: lock)
+        5 ListenerChanged(0: listener, 1: seen) 6 Child(0: children, 1: events) 7 Unlocked(0: file, 1: lock)
         8 Time(0: time) 9 NetChanged(0: socket, 1: came, 2: went) 10 PairReadable(0: pair, 1: side)
         11 PairWritable(0: pair, 1: side) 12 PairChanged(0: pair, 1: side, 2: seen)
         13 WatcherChanged(0: watcher, 1: seen)
@@ -331,7 +333,7 @@ variants! {
         47 SetGroup(pid: pid, group: group)
         48 Send(target: target, info: info)
         49 NextSignal
-        50 Reap(which: which)
+        50 Reap(which: which, events: events)
         51 Borrow
         52 End(status: status)
         53 Fork(holds: holds)
@@ -365,6 +367,7 @@ variants! {
         81 ReadEvents(watcher: watcher, len: len)
         82 Introduce(about: about)
         83 Known(pid: pid)
+        84 Stop(signal: signal)
     }
 }
 
@@ -709,7 +712,11 @@ pub enum Call<'a> {
     NextSignal,    // Option<Info>
     Reap {
         which: Children,
-    }, // Result<Option<(u32, Status)>>
+        events: u32,
+    }, // Result<Option<(u32, News)>>
+    Stop {
+        signal: u32,
+    }, // bool
     /// A child in the same process.
     Borrow, // Result<u32>
     /// The program has ended. No answer.
