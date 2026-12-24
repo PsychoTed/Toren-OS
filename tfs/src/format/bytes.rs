@@ -5,6 +5,11 @@
 //! buffertar med fast storlek, så intervallen ligger alltid inom bufferten (testerna går igenom
 //! varje fält på varje struktur).
 
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "fixed positions in buffers of a fixed size, see above"
+)]
+
 use super::error::FormatError;
 
 pub(crate) fn get_array<const N: usize>(buf: &[u8], off: usize) -> [u8; N] {

@@ -378,7 +378,10 @@ The kernel modules where system calls arrive (`syscall.rs`, `arch/x86_64/user.rs
 `arithmetic_side_effects` (DOS-229). Plain arithmetic that could overflow does not pass CI there: values
 from user space use `checked_*` and return an error, intended wrapping is written `wrapping_*`, and an
 exception is an `#[expect]` with its reason. `make kernel-lint` runs clippy on both kernels and the
-aarch64 kernel; other clippy warnings are shown but do not fail. The remaining modules are tracked in
+aarch64 kernel; other clippy warnings are shown but do not fail.
+
+The TFS library denies the lint as a whole, in the clippy step of the CI job `tfs`. `tree.rs` and `cache.rs`
+have not been gone through yet and allow it in `tfs/src/lib.rs`. The rest is tracked in
 [#640](https://github.com/PsychoTed/Toren-OS/issues/640).
 
 ## Fuzzing

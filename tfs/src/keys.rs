@@ -282,6 +282,10 @@ impl Slot {
         out[S_WRAPPED..S_END].copy_from_slice(&self.wrapped);
     }
 
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "constant positions inside a buffer whose length was checked"
+    )]
     fn decode(b: &[u8]) -> Result<Self, KeysError> {
         let bad = |field| Err(KeysError::Corrupt { field });
         if b[1..S_M].iter().any(|&x| x != 0)
@@ -443,6 +447,10 @@ impl KeyArea {
     /// Decodes copy `copy` (0 = A, 1 = B) of a pool with UUID `pool_uuid`. Order: magic,
     /// checksum, version, copy, pool, reserved bytes, counts, slots. Nothing is trusted before
     /// the checksum matched; the checksum guards against damage, the AEAD tags against forgery.
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "constant positions, and n is at most MAX_ENTRIES"
+    )]
     pub fn decode(b: &[u8], copy: u8, pool_uuid: &Uuid) -> Result<Self, KeysError> {
         let bad = |field| Err(KeysError::Corrupt { field });
         if b.len() != AREA_LEN {
@@ -744,6 +752,10 @@ impl Keystore {
     /// written from now on use keys the old master key never wrapped. Older generations stay
     /// in the table: blocks written before still need them until they are rewritten. Add the
     /// other slots (a password) again afterwards.
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "the table has at most MAX_ENTRIES entries, and next_gen is compared with its limit first"
+    )]
     pub fn rotate_master(
         &mut self,
         recovery: &[u8; KEY_LEN],
@@ -784,6 +796,10 @@ impl Keystore {
 
     /// Removes every generation not in `used`, except the newest one of the pool and of each
     /// owner (new blocks are written with those). Returns how many were removed.
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "retain visits every entry once"
+    )]
     pub fn retire(&mut self, used: &alloc::collections::BTreeSet<u32>) -> usize {
         let newest = |e: &Entry, all: &[Entry]| {
             !all.iter()
@@ -835,6 +851,10 @@ impl Keystore {
     /// Adds a random key with a new generation for `owner` (`None`: the pool's own tree) and
     /// returns the generation. Generations are never reused. Write the area before any block is
     /// sealed with it.
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "next_gen is compared with u32::MAX first"
+    )]
     pub fn new_key(
         &mut self,
         owner: Option<u64>,
@@ -909,6 +929,10 @@ impl Keystore {
     }
 
     /// Encodes the area as copy `copy` with sequence number `seq`.
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "constant positions, and the table has at most MAX_ENTRIES entries"
+    )]
     fn encode(&self, seq: u64, copy: u8, table_nonce: &[u8; 12]) -> Vec<u8> {
         let mut b = vec![0u8; AREA_LEN];
         b[..8].copy_from_slice(&KEYS_MAGIC);
@@ -945,7 +969,7 @@ impl Keystore {
                     body.into(),
                 )
                 .expect("the table is far below the AEAD length limit");
-            b[TABLE_OFF + n * ENTRY_LEN..TABLE_OFF + n * ENTRY_LEN + TAG_LEN].copy_from_slice(&tag);
+            b[TABLE_OFF + n * ENTRY_LEN..][..TAG_LEN].copy_from_slice(&tag);
         }
         let sum = sha384(&b[..CKSUM_OFF]);
         b[CKSUM_OFF..].copy_from_slice(&sum);
