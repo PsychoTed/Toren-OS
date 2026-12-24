@@ -42,7 +42,19 @@ pub enum Command<'a> {
     /// bytes written as file `name` (letters, digits, `.`, `-`, `_`) to the root of the one
     /// GPT partition named `TOREN-LOGS` (FAT or exFAT).
     PutLog { size: u64, name: &'a str },
+    /// The kernel's own (ADR-0058): is there one file [`UPDATE`] on the disk, and how large is it?
+    FindUpdate,
+    /// The kernel's own (ADR-0058): that file, read into the `file` memory capability, which is
+    /// as large as `FindUpdate` said.
+    ReadUpdate,
 }
+
+/// The update file on a USB stick, in the root of any partition (docs/INSTALLER.md).
+pub const UPDATE: &str = "/toren.update";
+/// The largest one: more than a system slot holds.
+pub const UPDATE_MAX: u64 = 128 << 20;
+/// `findupdate`'s exit status is this and the file's size in pages.
+pub const UPDATE_FOUND: u32 = 1 << 16;
 
 /// A log file name for `putlog`: 1 to 64 of letters, digits, `.`, `-` and `_`, not starting
 /// with a dot.
@@ -108,6 +120,8 @@ pub fn parse(args: &str) -> Option<Command<'_>> {
         "fatcheck" => Command::FatCheck { part: part()? },
         "fatdeny" => Command::FatDeny { part: part()? },
         "findlog" => Command::FindLog,
+        "findupdate" => Command::FindUpdate,
+        "readupdate" => Command::ReadUpdate,
         "putlog" => {
             let size = words.next()?.parse().ok()?;
             let name = words.next().filter(|n| log_name(n))?;
@@ -228,6 +242,8 @@ mod tests {
         assert_eq!(parse("putlog 12 ../a.txt"), None);
         assert_eq!(parse("findlog"), Some(Command::FindLog));
         assert_eq!(parse("findlog 1"), None);
+        assert_eq!(parse("findupdate"), Some(Command::FindUpdate));
+        assert_eq!(parse("readupdate /a"), None);
         assert_eq!(parse("putlog 12 a/b.txt"), None);
         assert_eq!(parse("putlog x a.txt"), None);
         assert_eq!(parse("ls 2"), Some(Command::Ls { part: 2, path: "/" }));

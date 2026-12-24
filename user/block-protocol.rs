@@ -29,6 +29,11 @@
 //! partition that is not FAT or exFAT by type and boot sector, the EFI system partition, a
 //! partition of a table that is not intact, and anything in the table's zones; on a read-only
 //! disk it answers `ERR_READ_ONLY`. `ERASE` and `TABLE` always fail.
+//!
+//! The slot endpoint (`block-slot`, ADR-0058 step 3), for `updater`: the system slot that the
+//! running system was not started from, and nothing else. `OPEN` takes the window; `READ`, `WRITE`
+//! and `FLUSH` are as on the main endpoint, but `WRITE` only works between `BEGIN` and `OFFER`,
+//! with which the server itself changes the start menu.
 
 use libtoren::wire::{DecodeError, Packet, header};
 
@@ -72,6 +77,13 @@ pub const TABLE: u32 = 8;
 /// one is unlocked). One of the two signs that a new version of the system works (ADR-0058; the
 /// other comes from the kernel). Empty payload and reply; allowed at any time and more than once.
 pub const MOUNTED: u32 = 9;
+/// Slot endpoint, after `OPEN`: the slot is about to be written over. The start menu now starts the
+/// running version and offers no other. `ERR_BUSY` while the running version is itself on trial;
+/// `ERR_DENIED` when the menu cannot be read. Empty payload and reply.
+pub const BEGIN: u32 = 10;
+/// Slot endpoint, after `BEGIN`: a whole new version is in the slot, and the start menu offers it
+/// for a try. Empty payload and reply.
+pub const OFFER: u32 = 11;
 /// `OPEN` payload in install mode: which new partition to serve. Another `OPEN` replaces it.
 /// Also in update mode (`part-server`'s `update` argument, ADR-0058), on a disk with exactly one
 /// of the installer's layouts: the EFI system partition, the Toren partition read-only, and the

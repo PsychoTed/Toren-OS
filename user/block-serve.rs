@@ -33,17 +33,22 @@
 //! A new version on trial (serve mode, `boot=<GUID>`: the partition the system was started from):
 //! once the disk is mounted (`MOUNTED`) and the kernel says that the shell or desktop has run for a
 //! while ([`BOOT_WORKS`]), the one sector that chooses the slot is written: the new version becomes
-//! the usual one (`boot-slots.rs`). That is the only write outside the Toren partition that a
-//! started system causes, and no client asks for it by name or gives it any bytes.
+//! the usual one (`boot-slots.rs`). No client asks for that by name or gives it any bytes.
+//!
+//! The other slot (serve mode, the `block-slot` endpoint, ADR-0058 step 3): `updater` may write the
+//! slot that the running system was not started from, between `BEGIN` and `OFFER`. This server
+//! changes the menu for it, so that at every moment the menu starts a whole version. It serves
+//! neither the running slot nor the start partition, and nothing at all when it is not certain which
+//! slot is running.
 
-use crate::boot_slots::{CUT_OFF, LOCATOR_AT, Locator, Menu, SECTOR, Slot};
-use crate::disk_protocol::{SLOT_FAT, SLOT_FOREIGN, SLOT_MAIN};
+use crate::boot_slots::{CUT_OFF, LOCATOR_AT, Locator, Menu, Other, SECTOR, Slot};
+use crate::disk_protocol::{SLOT_FAT, SLOT_FOREIGN, SLOT_MAIN, SLOT_SYSTEM};
 use crate::gpt::{self, Kind, Layout, Table};
 use crate::protocol::{
-    self, BLOCK, DISCARD, ERASE, ERR_BUSY, ERR_DENIED, ERR_IO, ERR_MALFORMED, ERR_NO_VOLUME,
+    self, BEGIN, BLOCK, DISCARD, ERASE, ERR_BUSY, ERR_DENIED, ERR_IO, ERR_MALFORMED, ERR_NO_VOLUME,
     ERR_RANGE, ERR_READ_ONLY, FAILURE, FLAG_AUTO_FORMAT, FLAG_FLUSH, FLAG_READ_ONLY, FLUSH,
-    MOUNTED, OK, OPEN, PART_ESP, PART_OLD_ESP, PART_SLOT_A, PART_SLOT_B, PART_TOREN, READ, TABLE,
-    UPDATE_CONVERT, UPDATE_NONE, UPDATE_REPAIR, UPDATE_SLOTS, WINDOW_BYTES, WRITE,
+    MOUNTED, OFFER, OK, OPEN, PART_ESP, PART_OLD_ESP, PART_SLOT_A, PART_SLOT_B, PART_TOREN, READ,
+    TABLE, UPDATE_CONVERT, UPDATE_NONE, UPDATE_REPAIR, UPDATE_SLOTS, WINDOW_BYTES, WRITE,
 };
 use crate::target::report;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE, u32_at, u64_at};
@@ -134,6 +139,7 @@ struct State {
     layout: Option<Layout>,
     update: Update,
     trial: Option<Trial>,
+    idle: Option<Idle>,
     foreign: Foreign,
     /// The partition the FAT/exFAT write endpoint serves.
     fat: Foreign,
@@ -159,15 +165,37 @@ struct Trial {
     works: bool,
 }
 
+/// The system slot that the running system was not started from, for the `block-slot` endpoint.
+#[derive(Clone, Copy)]
+struct Idle {
+    running: Slot,
+    esp: gpt::Range,
+    /// Its first sector, and its size in protocol blocks.
+    first: u64,
+    blocks: u64,
+    open: bool,
+    /// Between `BEGIN` and `OFFER`: the menu does not start it, so it may be written.
+    begun: bool,
+}
+
+/// The partition server's endpoints besides the main one, those the kernel gave (only in
+/// `Mode::Serve`, as [`Boot`] is).
+#[derive(Clone, Copy)]
+pub struct Others {
+    /// `block-ro`: the disk's other partitions, read-only.
+    pub foreign: Option<Endpoint>,
+    /// `block-fat`: one FAT or exFAT partition, read and write.
+    pub fat: Option<Endpoint>,
+    /// `block-slot`: the system slot that is not running.
+    pub slot: Option<Endpoint>,
+}
+
 /// Serve until the client is gone (`Ok`) or the endpoint fails. `name` prefixes console lines.
-/// `mode`: see the module documentation. `foreign`: the read-only endpoint
-/// for the disk's other partitions, if the kernel gave one; `fat`: the FAT/exFAT write
-/// endpoint, likewise (both only in `Mode::Serve`, as `boot` is).
+/// `mode`: see the module documentation.
 pub fn serve(
     disk: &mut impl Device,
     endpoint: Endpoint,
-    foreign: Option<Endpoint>,
-    fat: Option<Endpoint>,
+    others: Others,
     name: &str,
     mode: Mode,
     boot: Option<Boot>,
@@ -193,6 +221,7 @@ pub fn serve(
             usual: None,
         },
         trial: None,
+        idle: None,
         foreign: Foreign::default(),
         fat: Foreign::default(),
     };
@@ -207,16 +236,15 @@ pub fn serve(
     }
     let boot = boot.filter(|_| mode == Mode::Serve);
     if let Some(boot) = boot.filter(|_| !state.failed) {
-        let found = find_trial(disk, &mut state, &boot.partition, &mut buffers[0], name);
+        let found = find_slots(disk, &mut state, &boot.partition, &mut buffers[0], name);
         let _ = device(&mut state, found, name);
     }
     let others = [
-        foreign
-            .filter(|_| mode == Mode::Serve)
-            .map(|e| (Source::Foreign, e)),
-        fat.filter(|_| mode == Mode::Serve)
-            .map(|e| (Source::Fat, e)),
-    ];
+        (Source::Foreign, others.foreign),
+        (Source::Fat, others.fat),
+        (Source::Slot, others.slot),
+    ]
+    .map(|(source, endpoint)| Some((source, endpoint.filter(|_| mode == Mode::Serve)?)));
     let works = boot.map(|b| b.works);
     serve_loop(disk, &mut state, buffers, endpoint, others, works, name)
 }
@@ -472,10 +500,11 @@ fn read_menu(
     Ok(Menu::parse(&read(locator.menu)?).map(|menu| (locator.menu, menu)))
 }
 
-/// Serve mode: was the running system (read from `partition`) started from the slot that is on
-/// trial on this disk? Only then is there anything to do when it has worked.
+/// Serve mode: was the running system (read from `partition`) started from a slot on this disk?
+/// Then the other one may be updated, and if the running one is on trial there is something to do
+/// when it has worked.
 #[inline(never)]
-fn find_trial(
+fn find_slots(
     disk: &mut impl Device,
     state: &mut State,
     partition: &gpt::Guid,
@@ -487,7 +516,7 @@ fn find_trial(
         return Ok(());
     }
     let layout = gpt::installed_layout(&mut Raw(disk), &table, scratch)?;
-    let Some(esp) = layout.filter(|l| l.slots.is_some()).map(|l| l.esp) else {
+    let Some((esp, slots)) = layout.and_then(|l| Some((l.esp, l.slots?))) else {
         return Ok(());
     };
     let mut running = None;
@@ -501,7 +530,19 @@ fn find_trial(
         }
         true
     })?;
-    let (Some(running), Some((_, menu))) = (running, read_menu(disk, esp, scratch)?) else {
+    let Some(running) = running else {
+        return Ok(());
+    };
+    let (first, last) = slots[running.other().index()];
+    state.idle = Some(Idle {
+        running,
+        esp,
+        first,
+        blocks: (last + 1 - first) / state.sectors_per_block,
+        open: false,
+        begun: false,
+    });
+    let Some((_, menu)) = read_menu(disk, esp, scratch)? else {
         return Ok(());
     };
     if menu.worked(running).is_some() {
@@ -532,7 +573,8 @@ fn trial_worked(
         return;
     };
     state.trial = None;
-    match make_usual(disk, trial, scratch) {
+    // With the old version as the previous one. `None`: it is not on trial any more.
+    match change_menu(disk, trial.esp, scratch, |menu| menu.worked(trial.running)) {
         Ok(true) => report(format_args!(
             "{name}: the new version works and is the usual one from now on; the old one is in \
              the start menu as the previous version\n"
@@ -544,28 +586,29 @@ fn trial_worked(
     }
 }
 
-/// Change the menu so that it starts the slot on trial, with the old version as the previous one.
-/// One 512-byte sector changes, and the disk sector around it is written once, so a power cut
-/// leaves the old or the new menu. `false`: the menu does not say that it is on trial any more.
+/// Change the start menu. One 512-byte sector changes, and the disk sector around it is written
+/// once, so a power cut leaves the old or the new menu. `false`: the menu cannot be read, or
+/// `change` says that nothing is to be done.
 #[inline(never)]
-fn make_usual(
+fn change_menu(
     disk: &mut impl Device,
-    trial: Trial,
+    esp: gpt::Range,
     scratch: &mut [u8; MAX_MESSAGE],
+    change: impl FnOnce(Menu) -> Option<Menu>,
 ) -> Result<bool, &'static str> {
     // As it is now, not as it was at the start.
-    let now = read_menu(disk, trial.esp, scratch)?;
-    let Some((at, new)) = now.and_then(|(at, menu)| Some((at, menu.worked(trial.running)?))) else {
+    let now = read_menu(disk, esp, scratch)?;
+    let Some((at, new)) = now.and_then(|(at, menu)| Some((at, change(menu)?))) else {
         return Ok(false);
     };
     let size = disk.sector_size();
-    let sector = trial.esp.0 + at / size;
+    let sector = esp.0 + at / size;
     let buf = &mut scratch[..size as usize];
     disk.read_buf(sector, buf)?;
     buf[(at % size) as usize..][..SECTOR].copy_from_slice(&new.file());
     disk.write_buf(sector, buf)?;
     flush(disk)?;
-    if read_menu(disk, trial.esp, scratch)? != Some((at, new)) {
+    if read_menu(disk, esp, scratch)? != Some((at, new)) {
         return Err("the start menu does not read back as written");
     }
     Ok(true)
@@ -678,7 +721,7 @@ fn serve_loop(
     state: &mut State,
     buffers: &mut [[u8; MAX_MESSAGE]; 2],
     endpoint: Endpoint,
-    others: [Option<(Source, Endpoint)>; 2],
+    others: [Option<(Source, Endpoint)>; 3],
     works: Option<Notification>,
     name: &str,
 ) -> Result<(), &'static str> {
@@ -769,6 +812,17 @@ fn serve_loop(
                 Some((ERASE | TABLE, _, _)) => Err(ERR_DENIED),
                 _ => Err(ERR_MALFORMED),
             },
+            (Source::Slot, Some((op, payload, len))) if !extra => slot_request(
+                disk,
+                state,
+                op,
+                &payload[..len],
+                &mut window,
+                request,
+                out,
+                name,
+            ),
+            (Source::Slot, _) => Err(ERR_MALFORMED),
             (Source::Main, decoded) => match decoded {
                 Some((OPEN, payload, len)) if !extra => {
                     open(disk, state, window.take(), &payload[..len], out)
@@ -907,6 +961,112 @@ fn open(
     Ok(16)
 }
 
+/// The slot endpoint (`block-protocol.rs`). `scratch` is the request's buffer, free by now.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn slot_request(
+    disk: &mut impl Device,
+    state: &mut State,
+    op: u32,
+    payload: &[u8],
+    window: &mut Option<Handle>,
+    scratch: &mut [u8; MAX_MESSAGE],
+    out: &mut [u8],
+    name: &str,
+) -> Result<usize, u32> {
+    if state.failed {
+        return Err(ERR_IO);
+    }
+    let mut idle = state.idle.ok_or(ERR_NO_VOLUME)?;
+    if window.is_some() != (op == OPEN) {
+        return Err(ERR_MALFORMED);
+    }
+    if op != OPEN && !idle.open {
+        return Err(ERR_BUSY);
+    }
+    match (op, payload.len()) {
+        (OPEN, 0) if out.len() >= 16 => {
+            let window = window.take().ok_or(ERR_MALFORMED)?;
+            // A client that is gone may have left it half-written: the next one begins again.
+            (idle.open, idle.begun) = (false, false);
+            state.idle = Some(idle);
+            attach(disk, state, SLOT_SYSTEM, window)?;
+            idle.open = true;
+            state.idle = Some(idle);
+            let flags = if disk.can_flush() { FLAG_FLUSH } else { 0 };
+            out[..8].copy_from_slice(&idle.blocks.to_le_bytes());
+            out[8..12].copy_from_slice(&(BLOCK as u32).to_le_bytes());
+            out[12..16].copy_from_slice(&flags.to_le_bytes());
+            Ok(16)
+        }
+        (READ | WRITE, 16) => {
+            if op == WRITE && !idle.begun {
+                return Err(ERR_DENIED);
+            }
+            let (Some(block), Some(count), Some(offset)) =
+                (u64_at(payload, 0), u32_at(payload, 8), u32_at(payload, 12))
+            else {
+                return Err(ERR_MALFORMED);
+            };
+            protocol::check(idle.blocks, block, count, offset)?;
+            let sector = idle.first + block * state.sectors_per_block;
+            let (count, offset) = (
+                u64::from(count) * state.sectors_per_block,
+                u64::from(offset),
+            );
+            let done = if op == READ {
+                disk.read(sector, count, SLOT_SYSTEM, offset)
+            } else {
+                disk.write(sector, count, SLOT_SYSTEM, offset)
+            };
+            device(state, done, name)
+        }
+        (FLUSH, 0) => {
+            let done = flush(disk);
+            device(state, done, name)
+        }
+        (BEGIN, 0) if state.trial.is_some() => Err(ERR_BUSY),
+        (BEGIN | OFFER, 0) => {
+            if op == OFFER && !idle.begun {
+                return Err(ERR_DENIED);
+            }
+            let other = if op == BEGIN {
+                Other::Nothing
+            } else {
+                Other::Trial
+            };
+            // What is in the slot is on the disk before the menu says so.
+            let changed = flush(disk).and_then(|()| {
+                change_menu(disk, idle.esp, scratch, |menu| {
+                    menu.worked(idle.running).is_none().then_some(Menu {
+                        usual: idle.running,
+                        other,
+                    })
+                })
+            });
+            let changed = match changed {
+                Ok(changed) => changed,
+                Err(error) => return device(state, Err(error), name),
+            };
+            if !changed {
+                return Err(ERR_DENIED);
+            }
+            idle.begun = op == BEGIN;
+            state.idle = Some(idle);
+            report(format_args!(
+                "{name}: {}\n",
+                if idle.begun {
+                    "the system slot that is not running is written over"
+                } else {
+                    "the start menu offers the new version for a try"
+                }
+            ));
+            Ok(0)
+        }
+        _ => Err(ERR_MALFORMED),
+    }
+}
+
 /// Which endpoint a request came through.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Source {
@@ -915,6 +1075,8 @@ enum Source {
     Foreign,
     /// `block-fat`: one FAT or exFAT partition, read and write.
     Fat,
+    /// `block-slot`: the system slot that is not running.
+    Slot,
 }
 
 /// The endpoints the loop receives from. With only the main one it blocks in `recv` there, as
@@ -923,7 +1085,7 @@ enum Source {
 /// when all are empty.
 struct Sources<'a> {
     /// `(source, endpoint)`; the main endpoint first. `None` once an endpoint has no sender.
-    all: [Option<(Source, Endpoint)>; 3],
+    all: [Option<(Source, Endpoint)>; 4],
     notify: Option<Notification>,
     /// Where the next round starts (fairness: no client starves another).
     next: usize,
@@ -946,20 +1108,20 @@ enum Event {
 impl<'a> Sources<'a> {
     fn new(
         main: Endpoint,
-        others: [Option<(Source, Endpoint)>; 2],
+        others: [Option<(Source, Endpoint)>; 3],
         works: Option<Notification>,
         name: &'a str,
     ) -> Self {
-        let [a, b] = others;
+        let [a, b, c] = others;
         let mut sources = Sources {
-            all: [Some((Source::Main, main)), a, b],
+            all: [Some((Source::Main, main)), a, b, c],
             notify: None,
             next: 0,
             _notify: None,
             works: works.is_some(),
             name,
         };
-        if a.is_none() && b.is_none() && works.is_none() {
+        if others.iter().all(Option::is_none) && works.is_none() {
             return sources;
         }
         let owned = match works {
@@ -985,8 +1147,7 @@ impl<'a> Sources<'a> {
                 for (_, e) in sources.all.iter().flatten() {
                     let _ = e.bind(None);
                 }
-                sources.all[1] = None;
-                sources.all[2] = None;
+                sources.all[1..].fill(None);
                 sources.works = false;
                 report(format_args!(
                     "{name}: WARNING cannot wait on several endpoints: foreign partitions are \
@@ -1030,7 +1191,7 @@ impl<'a> Sources<'a> {
                     Err(_) => return Err("receive failed"),
                 }
             }
-            if self.all[1].is_none() && self.all[2].is_none() && !self.works {
+            if self.all[1..].iter().all(Option::is_none) && !self.works {
                 // Only the main endpoint is left: block in `recv` again.
                 let _ = self.main().bind(None);
                 self.notify = None;

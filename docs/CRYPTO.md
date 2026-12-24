@@ -3,8 +3,9 @@
 Status: decision and design. Built and used by the installer and the file service: block encryption with
 AES-256-GCM-SIV, BLAKE3 checksums, key slots with Argon2id, the master key and the 24-word recovery key
 ([TFS.md](TFS.md), [INSTALLER.md](INSTALLER.md)). TLS for programs is built with
-AES-GCM and X25519MLKEM768 ([ADR-0059](adr/0059-tls-for-programs.md)). Nothing of the signing, boot or update parts
-is, so no post-quantum signature (SLH-DSA, ML-DSA) is in the code yet. The disk format that uses this is stated in [TFS.md](TFS.md),
+AES-GCM and X25519MLKEM768 ([ADR-0059](adr/0059-tls-for-programs.md)). Update files are signed with SLH-DSA-SHA2-256s and
+ML-DSA-87, and `updater` checks both (`user/toren-update`, RustCrypto's `slh-dsa` and `ml-dsa`, [INSTALLER.md](INSTALLER.md) "Update files").
+Nothing of the boot part is built. The disk format that uses this is stated in [TFS.md](TFS.md),
 the boot chain in [BOOT.md](BOOT.md). The decision on algorithms has its own ADR:
 [ADR-0009](adr/0009-post-quantum-cryptography.md).
 

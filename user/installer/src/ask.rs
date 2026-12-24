@@ -53,7 +53,7 @@ impl Console {
 
     /// Read one line into `line`, echoing characters as typed (`Some`: this character for each,
     /// `None`: the characters themselves). Ctrl+C cancels.
-    fn read_line(&self, line: &mut Line, mask: Option<&str>) -> Result<(), Stop> {
+    pub fn read_line(&self, line: &mut Line, mask: Option<&str>) -> Result<(), Stop> {
         line.clear();
         loop {
             let mut keys = [0u32; 32];

@@ -184,6 +184,7 @@ install-cancel           uefi max     2 install_cancel  release
 install-plain            uefi max     2 install_plain   release
 install-refused          uefi max     2 install_refused release
 update-refused           uefi max     2 update_refused  release
+update-file              uefi max     2 update_file     release
 poweroff-tfs             uefi max     2 poweroff        release
 reboot                   bios max     2 reboot          release
 reboot-uefi              uefi max     2 reboot          release
@@ -465,7 +466,21 @@ update_check() {
     echo pass
 }
 
+# `update-file`: signed update files on USB sticks (ADR-0058 step 3). tests/update_file.py makes the
+# disk and the files, boots the disk by itself several times and judges it all.
+update_file_case() {
+    local name=$1 cpu=$2 smp=$3 dir="$OUT/$1" start=$SECONDS verdict=OK
+    rm -rf "$dir" && mkdir -p "$dir"
+    timeout $((5 * TIMEOUT)) python3 -I tests/update_file.py "$dir" "$TEST_UPDATER" "$SIGN_UPDATE" "$UPDATE_KEYS"/{test,other}.key \
+        qemu-system-x86_64 -M q35,i8042=off -cpu "$cpu" -m 512M -smp "$smp" -bios "$OVMF" -no-reboot -display none \
+        > "$OUT/$name.log" 2>&1 || verdict="FAIL (the end of $OUT/$name.log says where)"
+    rm -f "$dir"/*.raw "$dir"/*.img
+    echo "33 33" > "$OUT/$name.rc"
+    echo "$name|$verdict|$((SECONDS - start))" > "$OUT/$name.result"
+}
+
 run_case_once() {
+    [[ "$1" = update-file ]] && { update_file_case "$1" "$3" "$4"; return; }
     local name=$1 fw=$2 cpu=$3 smp=$4 value=$5 kernel=$6 iso="$OUT/iso-$6-${5//:/-}.iso" elf=$KERNEL
     [ "$kernel" = selftest ] && elf=$KERNEL_SELFTEST
     local fwflag=() accelerator=() devices=() machine=q35 memory=512M
@@ -1740,6 +1755,20 @@ linux_programs() {
 if grep -q '^usb-net ' <<< "$selected"; then
     make --no-print-directory TEST_FETCH="$TEST_FETCH" test-fetch || { echo "The test's \`fetch\` failed to build." >&2; exit 2; }
 fi
+# For `update-file`: the signing tool, two keys that are made now and thrown away, and an `updater` that trusts the first.
+SIGN_UPDATE=$PWD/tools/sign-update/target/release/sign-update
+UPDATE_KEYS=$OUT/update-keys
+TEST_UPDATER=$OUT/updater
+if grep -q '^update-file ' <<< "$selected"; then
+    mkdir -p "$UPDATE_KEYS"
+    cargo build --quiet --locked --release --manifest-path tools/sign-update/Cargo.toml &&
+        for key in test other; do
+            "$SIGN_UPDATE" --secret-stdin new-key "$UPDATE_KEYS/$key.key" "$UPDATE_KEYS/$key.pub" \
+                <<< "only for this test run" >/dev/null || exit 2
+        done &&
+        make --no-print-directory TEST_UPDATE_KEY="$UPDATE_KEYS/test.pub" TEST_UPDATER="$TEST_UPDATER" test-updater ||
+        { echo "The test's \`updater\` or the signing tool failed to build." >&2; exit 2; }
+fi
 if grep -qE '^(usb-net|network-time) ' <<< "$selected"; then
     linux_programs "$LINUX_NETWORK" <<< "linux-network network static"
 fi
@@ -1816,7 +1845,7 @@ fi
 
 # The install cases go on with an update (`update_check`), which boots ISOs of its own.
 {
-    awk '{print $5, $6}' <<< "$selected"
+    awk '$1 != "update-file" {print $5, $6}' <<< "$selected"
     grep -qE '^install-(nvme|plain|virtio) ' <<< "$selected" && echo "update release"
     grep -q '^install-ahci ' <<< "$selected" && printf '%s release\n' update_cancel update_refused
 } | sort -u | while read -r v k; do make_iso "$v" "$k"; done
@@ -1865,8 +1894,8 @@ run_case() {
     echo "$n|$verdict|$secs|retried: QEMU crashed, code $rc/$first_boot" > "$OUT/$name.result"
 }
 
-export -f run_case_once run_case tfs_recovery_check extra_boot installed_sum same_files update_check menu_of new_system new_selector
-export ISO_ROOT TFS_RECOVERY LINUX_PROGRAMS LINUX_DISK LINUX_SHELL LINUX_WINE LINUX_WINDOWS LINUX_GTK OUT TIMEOUT OVMF KERNEL KERNEL_SELFTEST SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
+export -f run_case_once run_case update_file_case tfs_recovery_check extra_boot installed_sum same_files update_check menu_of new_system new_selector
+export ISO_ROOT TFS_RECOVERY SIGN_UPDATE UPDATE_KEYS TEST_UPDATER LINUX_PROGRAMS LINUX_DISK LINUX_SHELL LINUX_WINE LINUX_WINDOWS LINUX_GTK OUT TIMEOUT OVMF KERNEL KERNEL_SELFTEST SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
 # Keep the timer and 20-vCPU parking cases away from the parallel batch.
 # DOS-192: the parking case has aborted in QEMU's host RAM code under load.
 # Keep the vCPU count and accelerator, and propagate any repeat abort.

@@ -5,6 +5,8 @@
 #   make iso-selftest  the same with the self-tests built in (build/toren-x86_64-selftest.iso)
 #   make iso-hwtest    the hardware test ISO for real PCs (build/toren-x86_64-hwtest.iso, docs/HWTEST.md)
 #   make img-hwtest    the hardware test USB stick image that saves its log (build/toren-x86_64-hwtest.img)
+#   make update-file the system in a file for a running Toren (build/toren.update.unsigned), to be
+#                 signed with tools/sign-update, see docs/INSTALLER.md "Update files"
 #   make esp-image   the start partition and the system slot the installer writes (FAT32, with
 #                 mtools; build/selector.img and build/system.img), see docs/INSTALLER.md
 #   make run      runs in QEMU with a window (BIOS)
@@ -53,7 +55,7 @@ AAVMF      ?= /usr/share/qemu-efi-aarch64/QEMU_EFI.fd
 # flags for static PIE are given here: the kernel loads each program at a random
 # address (docs/ABI.md "Process startup").
 USER_PROGRAMS := elftest
-USER_WORKSPACE_PROGRAMS := ipc-demo-server ipc-demo-client gui-control-server gui-control-client gui-control-client-alt xhci-driver virtio-blk-driver ahci-driver nvme-driver sdhci-driver gem-driver part-server tfs-server tfs-client terminal fsread rhai-runner settings-server theme-reader theme-importer shell unlock hello ticker crash acpi-server i2c-hid-driver linux-runtime net-service fetch
+USER_WORKSPACE_PROGRAMS := ipc-demo-server ipc-demo-client gui-control-server gui-control-client gui-control-client-alt xhci-driver virtio-blk-driver ahci-driver nvme-driver sdhci-driver gem-driver part-server updater tfs-server tfs-client terminal fsread rhai-runner settings-server theme-reader theme-importer shell unlock hello ticker crash acpi-server i2c-hid-driver linux-runtime net-service fetch
 # The driver VM (docs/DRIVER_VM.md): its program, and the Linux that it runs, which is published apart from Toren and
 # fetched into this directory. `make DRIVER_VM=` leaves both out. Test images have it only where a case needs it.
 DRIVER_VM ?= vendor/driver-vm
@@ -66,6 +68,8 @@ iso-selftest iso-hwtest: SYSTEM_IMAGE := build/system-test.img
 iso-selftest iso-hwtest: SYSTEM_SPARSE := build/system-test.sparse
 # The commit shown by the boot banner, `ver` and `hwinfo` (hardware reports).
 export TOREN_COMMIT ?= $(shell git rev-parse --short=12 HEAD 2>/dev/null)
+# When it was made, in seconds since 1970: the order of versions between two releases (user/updater).
+export TOREN_COMMIT_TIME ?= $(shell git show -s --format=%ct HEAD 2>/dev/null)
 # Apps on the toolkit (ADR-0033): the apps/ workspace (apps/target). Every folder with an
 # app manifest (apps/<id>/app.conf, ADR-0036) is one, with a binary and boot module <id>.
 APP_PROGRAMS := $(sort $(patsubst apps/%/app.conf,%,$(wildcard apps/*/app.conf)))
@@ -109,7 +113,7 @@ SYSTEM_IMAGE := build/system.img
 SYSTEM_SPARSE := build/system.sparse
 QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
-.PHONY: all driver-vm-guest user test-fetch installer esp-image kernel kernel-selftest iso iso-selftest iso-hwtest img-hwtest run run-selftest run-uefi run-serial check-arm user-arm test-arm run-arm kernel-lint app-docs test test-build-checks metrics metrics-add \
+.PHONY: all driver-vm-guest user test-fetch test-updater update-file installer esp-image kernel kernel-selftest iso iso-selftest iso-hwtest img-hwtest run run-selftest run-uefi run-serial check-arm user-arm test-arm run-arm kernel-lint app-docs test test-build-checks metrics metrics-add \
         changelog-check changelog-preview changelog-release test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions test-virtual-machine \
         test-virtual-guest-emulated test-driver-vm test-driver-vm-emulated test-driver-vm-wifi clean
 
@@ -167,6 +171,18 @@ driver-vm-guest:
 test-fetch:
 	RUSTFLAGS='$(USER_RUSTFLAGS)' cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET) --target-dir build/test-fetch -p fetch --features test-authority
 	cp build/test-fetch/$(USER_TARGET)/release/fetch "$(TEST_FETCH)"
+
+# `updater` that trusts the key in the file TEST_UPDATE_KEY too, for the case `update-file` (tests/run.sh), as the file TEST_UPDATER.
+test-updater:
+	TOREN_UPDATE_TEST_KEY="$(abspath $(TEST_UPDATE_KEY))" RUSTFLAGS='$(USER_RUSTFLAGS)' cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET) --target-dir build/test-updater -p updater --features test-key
+	cp build/test-updater/$(USER_TARGET)/release/updater "$(TEST_UPDATER)"
+
+SIGN_UPDATE := tools/sign-update/target/release/sign-update
+UPDATE_FILE := build/toren.update.unsigned
+OS_VERSION = $(shell sed -n 's/^version = "\(.*\)"$$/\1/p' kernel/Cargo.toml)
+update-file: esp-image
+	cargo build --locked --release --manifest-path tools/sign-update/Cargo.toml
+	$(SIGN_UPDATE) pack $(SYSTEM_SPARSE) $(UPDATE_FILE) $(OS_VERSION) $(TOREN_COMMIT) $(TOREN_COMMIT_TIME)
 
 installer: esp-image
 	TOREN_SELECTOR_IMAGE=$(abspath $(SELECTOR_SPARSE)) TOREN_SYSTEM_IMAGE=$(abspath $(SYSTEM_SPARSE)) RUSTFLAGS='$(USER_RUSTFLAGS)' cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET) -p $(INSTALLER)
@@ -295,12 +311,12 @@ check-arm:
 	cd kernel && cargo build --locked --release --target $(TARGET_ARM) --features selftest --target-dir target/selftest
 
 # The user programs for aarch64, collected in one folder. Not the ones that are x86-64 only:
-# linux-runtime (runs x86-64 Linux programs), vm-host and the installer.
+# linux-runtime (runs x86-64 Linux programs), vm-host, the installer and updater.
 # core and alloc are built without position-independent code for this target, so their tables
 # need relocations where the linker script puts them: user/aarch64.ld.
 USER_TARGET_ARM := aarch64-unknown-none
 USER_DIR_ARM := build/arm-user
-USER_PROGRAMS_ARM := $(filter-out linux-runtime vm-host,$(USER_WORKSPACE_PROGRAMS))
+USER_PROGRAMS_ARM := $(filter-out linux-runtime vm-host updater,$(USER_WORKSPACE_PROGRAMS))
 USER_RUSTFLAGS_ARM := $(USER_RUSTFLAGS) $(foreach a,-pie --no-dynamic-linker -znotext -T$(abspath user/aarch64.ld) -zrelro -znow -zmax-page-size=4096,-C link-args=$(a))
 user-arm: export RUSTFLAGS := $(USER_RUSTFLAGS_ARM)
 user-arm:
