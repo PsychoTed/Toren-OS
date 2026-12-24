@@ -1,7 +1,7 @@
 # Toren OS – build and run
 #
 #   make          builds a bootable ISO (BIOS + UEFI) with the release kernel
-#                 (no self-tests built in, see docs/TESTING.md "Two kernels")
+#                 (no self-tests built in, see docs/TESTING.md "Three kernels")
 #   make iso-selftest  the same with the self-tests built in (build/toren-x86_64-selftest.iso)
 #   make iso-hwtest    the hardware test ISO for real PCs (build/toren-x86_64-hwtest.iso, docs/HWTEST.md)
 #   make img-hwtest    the hardware test USB stick image that saves its log (build/toren-x86_64-hwtest.img)
@@ -31,7 +31,7 @@
 
 ARCH       ?= x86_64
 KERNEL_FEATURES ?=
-# Link-time optimization for both kernels, for measuring only (tools/lto-bench.sh):
+# Link-time optimization for the kernels, for measuring only (tools/lto-bench.sh):
 # empty = the profile in kernel/Cargo.toml (fat), else a cargo value such as `false`.
 KERNEL_LTO ?=
 KERNEL_CARGO_ENV := $(if $(KERNEL_LTO),CARGO_PROFILE_RELEASE_LTO=$(KERNEL_LTO))
@@ -44,6 +44,9 @@ KERNEL     := kernel/$(KERNEL_TARGET_DIR)/$(TARGET)/release/kernel
 # The kernel with the cargo feature `selftest`, in its own target directory so
 # the two builds never overwrite each other.
 KERNEL_SELFTEST := kernel/target/selftest/$(TARGET)/release/kernel
+# The shipped kernel plus the cases of `make test` that type into the shell and use disks
+# (cargo feature `test-cases`). Only tests/run.sh puts it on an ISO; `make iso` refuses it.
+KERNEL_CASES := kernel/target/test-cases/$(TARGET)/release/kernel
 ISO        := build/toren-$(ARCH).iso
 ISO_ROOT   ?= build/iso_root
 ISO_SELFTEST := build/toren-$(ARCH)-selftest.iso
@@ -125,7 +128,7 @@ SYSTEM_IMAGE := build/system.img
 SYSTEM_SPARSE := build/system.sparse
 QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
-.PHONY: all driver-vm-guest user user-sse test-fetch test-updater update-file installer esp-image kernel kernel-selftest iso iso-selftest iso-hwtest img-hwtest pack-iso test-secure-boot run run-selftest run-uefi run-serial check-arm user-arm test-arm run-arm kernel-lint app-docs test test-build-checks metrics metrics-add \
+.PHONY: all driver-vm-guest user user-sse test-fetch test-updater update-file installer esp-image kernel kernel-selftest kernel-cases iso iso-selftest iso-hwtest img-hwtest pack-iso test-secure-boot run run-selftest run-uefi run-serial check-arm user-arm test-arm run-arm kernel-lint app-docs test test-build-checks metrics metrics-add \
         changelog-check changelog-preview changelog-release test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions test-virtual-machine \
         test-virtual-guest-emulated test-driver-vm test-driver-vm-emulated test-driver-vm-wifi clean
 
@@ -177,6 +180,7 @@ selector:
 # installer replaces both of those files, so the menu here is only a place of the right size.
 esp-image: kernel user driver-vm-guest $(ISO_LIMINE) $(if $(SECURE_BOOT_KEY),selector)
 	mkdir -p build
+	python3 -I tests/check-shipped-kernel.py $(KERNEL)
 	rm -f $(SYSTEM_IMAGE)
 	mformat -C -i $(SYSTEM_IMAGE) -T 223232 -h 64 -s 32 -c 2 -F -v TOREN-SYS ::
 	mmd -i $(SYSTEM_IMAGE) ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine ::/boot/user
@@ -239,6 +243,9 @@ installer: esp-image
 kernel-selftest:
 	cd kernel && $(KERNEL_CARGO_ENV) cargo build --locked --release --target $(TARGET) --features selftest --target-dir target/selftest
 
+kernel-cases:
+	cd kernel && $(KERNEL_CARGO_ENV) cargo build --locked --release --target $(TARGET) --features test-cases --target-dir target/test-cases
+
 $(LIMINE_DIR):
 	git clone --depth 1 -b $(LIMINE_TAG) https://github.com/limine-bootloader/limine.git $(LIMINE_DIR)
 
@@ -297,6 +304,7 @@ ISO_HWTEST := build/toren-$(ARCH)-hwtest.iso
 IMG_HWTEST := build/toren-$(ARCH)-hwtest.img
 iso-hwtest: LIMINE_CONFIG := build/limine-hwtest.conf
 iso-hwtest: kernel-selftest user installer $(ISO_LIMINE)
+	python3 -I tests/check-shipped-kernel.py --hwtest $(KERNEL_SELFTEST)
 	mkdir -p build
 	awk '/^\//{ n++ } n == 0 { print; next } n == 1 && !/^\// && !/\/(settings-server|net-service)$$/ { body = body $$0 "\n" } \
 	    END { sub(/cmdline: lang=en keymap=us/, "cmdline: lang=en keymap=us test=hwtest", body); \
@@ -371,6 +379,7 @@ run-serial: iso
 check-arm:
 	cd kernel && cargo build --locked --release --target $(TARGET_ARM)
 	cd kernel && cargo build --locked --release --target $(TARGET_ARM) --features selftest --target-dir target/selftest
+	cd kernel && cargo build --locked --release --target $(TARGET_ARM) --features test-cases --target-dir target/test-cases
 
 # The user programs for aarch64, collected in one folder. Not the ones that are x86-64 only:
 # linux-runtime (runs x86-64 Linux programs), vm-host, the installer and updater.
@@ -409,15 +418,17 @@ run-arm: check-arm user-arm $(LIMINE_DIR)
 
 # Clippy on the kernel. Its warnings are only shown; what fails is a lint a
 # module denies itself: `arithmetic_side_effects` in the modules where system
-# calls arrive (DOS-229, docs/TESTING.md "Checked arithmetic").
+# calls arrive (DOS-229, docs/TESTING.md "Checked arithmetic"), and anything unused:
+# in a self-test that can be a check whose answer nobody looks at.
 kernel-lint:
-	cd kernel && cargo clippy --locked --release --target x86_64-unknown-none
-	cd kernel && cargo clippy --locked --release --target x86_64-unknown-none --features selftest
-	cd kernel && cargo clippy --locked --release --target $(TARGET_ARM)
+	cd kernel && cargo clippy --locked --release --target x86_64-unknown-none -- -D unused
+	cd kernel && cargo clippy --locked --release --target x86_64-unknown-none --features selftest -- -D unused
+	cd kernel && cargo clippy --locked --release --target x86_64-unknown-none --features test-cases -- -D unused
+	cd kernel && cargo clippy --locked --release --target $(TARGET_ARM) -- -D unused
 
-# The tests build both kernels (release and with self-tests), check that the
-# aarch64 kernel compiles with and without them, and boot both in QEMU.
-test: iso iso-selftest test-build-checks
+# The tests build the kernels (release, with self-tests, and with test cases), check
+# that they compile for aarch64, and boot them in QEMU.
+test: iso iso-selftest kernel-cases test-build-checks
 	OVMF=$(OVMF) tests/run.sh
 
 # The part of `make test` that boots nothing (its own step in CI).

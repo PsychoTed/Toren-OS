@@ -130,6 +130,7 @@ pub const DEBUG_WRITE_MAX: usize = 4096;
 static CAPTURE: crate::sync::Mutex<Option<alloc::vec::Vec<u8>>> = crate::sync::Mutex::new(None);
 
 /// Fånga all `debug_write`-text medan `f` körs och returnera den.
+#[cfg(feature = "test-support")]
 pub fn capture_debug_write(f: impl FnOnce()) -> alloc::vec::Vec<u8> {
     *CAPTURE.lock() = Some(alloc::vec::Vec::new());
     f();
@@ -138,6 +139,7 @@ pub fn capture_debug_write(f: impl FnOnce()) -> alloc::vec::Vec<u8> {
 
 /// Inside `capture_debug_write`: the text captured so far, removed from the
 /// capture (a test reads a program's questions while it runs).
+#[cfg(feature = "test-cases")]
 pub fn capture_drain() -> alloc::vec::Vec<u8> {
     CAPTURE.lock().as_mut().map(core::mem::take).unwrap_or_default()
 }

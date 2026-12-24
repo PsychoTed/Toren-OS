@@ -1500,6 +1500,7 @@ fn test_many_threads() -> bool {
     ok
 }
 
+#[cfg(feature = "selftest")]
 pub struct StressResult {
     pub ok: bool,
     pub threads: usize,
@@ -1512,6 +1513,7 @@ pub struct StressResult {
 /// lämnar CPU:n ibland. Godkänt om räknaren stämmer exakt med antalet
 /// operationer (låset håller), alla trådar blir klara, och fler än en kärna
 /// användes när fler än en finns.
+#[cfg(feature = "selftest")]
 pub fn stress(ms: u64) -> StressResult {
     use crate::sched;
     use crate::sync::Mutex;

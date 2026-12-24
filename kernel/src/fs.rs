@@ -78,6 +78,7 @@ const UPDATER: &str = "updater";
 /// The program that reads foreign file systems through it (user/fsread).
 pub const FSREAD: &str = "fsread";
 /// How long one `fsread` command may take (a copy into TFS commits per piece).
+#[cfg(feature = "test-cases")]
 const FSREAD_WAIT_MS: u64 = 120_000;
 /// The boot module that drives a virtio-blk disk.
 const DISK_DRIVER: &str = "virtio-blk-driver";
@@ -97,6 +98,7 @@ const DISKS_LISTED: u32 = 5;
 /// controller (link detection, disk spin-up, `CAP.TO`) before it serves.
 const AHCI_READY_MS: u64 = 15_000;
 /// How long a file command may take.
+#[cfg(feature = "test-cases")]
 const CLIENT_WAIT_MS: u64 = 10_000;
 /// The boot module that installs Toren OS on the disk (docs/INSTALLER.md).
 const INSTALLER: &str = "installer";
@@ -710,6 +712,7 @@ fn endpoint_grant(from: &Mutex<Option<ForeignDisk>>, name: &'static str) -> Opti
 /// Run one `fsread` command (`list`, `ls 1 /`, `copy 1 /a.txt /b.txt`, ...) with the disk's
 /// read-only endpoint and the file service: the test cases' way in (the user shell starts
 /// `fsread` itself). Its output goes to the console.
+#[cfg(feature = "test-cases")]
 pub fn foreign_run(command: &str) -> Result<ExitStatus, Error> {
     let tfs = client_grant()?;
     let foreign = foreign_grant().ok_or(Error::NotInstalled)?;
@@ -775,6 +778,7 @@ pub fn powerbox_grant(name: &'static str) -> Result<Grant<'static>, Error> {
 
 /// `test=tfs`: run a `tfs-client` command with the powerbox's rights (its
 /// `powerbox` self-check grants a file and uses it through the badge).
+#[cfg(feature = "test-cases")]
 pub fn run_as_powerbox(command: &str) -> Result<ExitStatus, Error> {
     run_with(command, powerbox_grant(CAP)?)
 }
@@ -782,16 +786,19 @@ pub fn run_as_powerbox(command: &str) -> Result<ExitStatus, Error> {
 /// Run one file command (`ls /`, `cat /a.txt`, ...) through `tfs-client`,
 /// starting the service first if needed. The client prints its output and
 /// errors; the result is its exit status (0 = success).
+#[cfg(feature = "test-cases")]
 pub fn run(command: &str) -> Result<ExitStatus, Error> {
     run_with(command, client_grant()?)
 }
 
 /// `test=tfs`: run a file command with the settings service's rights, to
 /// check that they reach the settings directories and nothing else.
+#[cfg(feature = "test-cases")]
 pub fn run_as_settings(command: &str) -> Result<ExitStatus, Error> {
     run_with(command, settings_grant(CAP)?)
 }
 
+#[cfg(feature = "test-cases")]
 fn run_with(command: &str, grant: Grant<'static>) -> Result<ExitStatus, Error> {
     let client = crate::programs::start_module(module(CLIENT)?, command, &[grant]).map_err(Error::Start)?;
     client.wait(CLIENT_WAIT_MS).ok_or(Error::TimedOut)

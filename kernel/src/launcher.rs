@@ -417,6 +417,7 @@ pub fn sys_call(args: [u64; 6]) -> (u64, u64) {
 }
 
 /// The capability check and the request rules, for `test=user_shell`.
+#[cfg(feature = "test-cases")]
 pub fn test_cap_and_requests() -> bool {
     let Ok(t) = Table::with_owner(1) else { return false };
     let (Some(cap), Some(power)) = (LauncherCap::create(), crate::power::PowerCap::create()) else { return false };

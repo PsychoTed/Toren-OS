@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Automated QEMU tests for Toren OS. Run with `make test`.
 #
-# Each test case boots one of two kernels with `test=<case>` on the boot line
-# (see kernel/src/test.rs): `selftest`, built with the cargo feature
-# `selftest` (`make iso-selftest`), runs every case; `release`, the kernel that
-# `make` puts on the ISO, is booted and checked by the `release-*` cases. Each
-# case checks that it ran on the kernel it names, and that the self-test kernel
-# has exactly the number of self-tests in tests/selftests.txt
-# (docs/TESTING.md, "Two kernels"). The kernel exits QEMU through
+# Each test case boots one of three kernels, most of them with `test=<case>` on
+# the boot line (see kernel/src/test.rs): `selftest`, built with the cargo
+# feature `selftest` (`make iso-selftest`); `cases`, built with `test-cases`
+# (`make kernel-cases`); or `release`, the kernel that `make` puts on the ISO.
+# Each case checks that it ran on the kernel it names, and that the self-test
+# kernel has exactly the number of self-tests in tests/selftests.txt
+# (docs/TESTING.md, "Three kernels"). The kernel exits QEMU through
 # isa-debug-exit: code 33 = pass, 35 = fail. Anything else (timeout, triple
 # fault, reboot) is also a failure. Logs end up in build/test/<case>.log.
 #
@@ -39,7 +39,9 @@ VIRTUAL_GUEST=${TEST_VIRTUAL_GUEST:-0}
 VIRTUAL_GUEST_ACCEL=${TEST_GUEST_ACCEL:-kvm}
 KERNEL=kernel/target/x86_64-unknown-none/release/kernel
 KERNEL_SELFTEST=kernel/target/selftest/x86_64-unknown-none/release/kernel
+KERNEL_CASES=kernel/target/test-cases/x86_64-unknown-none/release/kernel
 ISO_ROOT=build/iso_root
+ISO=build/toren-x86_64.iso
 ISO_ROOT_SELFTEST=build/iso_root_selftest
 SELFTESTS=$(awk '!/^#/ && NF { print $1; exit }' tests/selftests.txt)
 OUT=build/test
@@ -52,11 +54,18 @@ if [ "$LIST" != 1 ]; then
     if [ "$VIRTUAL_GUEST" != 1 ]; then
         [ -d "$ISO_ROOT" ] || { echo "Missing ISO staging directory: $ISO_ROOT." >&2; exit 2; }
         [ -d "$ISO_ROOT_SELFTEST" ] || { echo "Missing $ISO_ROOT_SELFTEST: run 'make iso-selftest' first." >&2; exit 2; }
+        # The timer cases need no kernel with test cases: CI's job for them does not build one.
+        [ "$GROUP" = timer ] || [ -f "$KERNEL_CASES" ] || { echo "Missing $KERNEL_CASES: run 'make kernel-cases' first." >&2; exit 2; }
+        [ -f "$ISO" ] || { echo "Missing $ISO: run 'make iso' first." >&2; exit 2; }
         [ -n "$SELFTESTS" ] || { echo "Missing the self-test count in tests/selftests.txt." >&2; exit 2; }
         [ -f "$OVMF" ] || { echo "Missing UEFI firmware $OVMF (set OVMF=...)." >&2; exit 2; }
     fi
     rm -rf "$OUT" && mkdir -p "$OUT"
     if [ "$VIRTUAL_GUEST" != 1 ]; then
+        if [ "$GROUP" != timer ]; then
+            python3 -I tests/check-kernel-simd.py "$KERNEL_CASES" || exit 1
+            python3 -I tests/check-shipped-kernel.py "$KERNEL" --cases "$KERNEL_CASES" || exit 1
+        fi
         python3 -I tests/check-kernel-simd.py "$KERNEL" "$KERNEL_SELFTEST" || exit 1
     fi
 fi
@@ -70,7 +79,9 @@ fi
 # Cores (-smp): 4 for most, 1 to check that a single core still works,
 # 20 for more cores than MAX_CPUS (16): parking, and that bootloader
 # memory is then not reclaimed (DOS-015).
-# Kernel: `selftest` (self-tests built in) or `release` (the shipped one).
+# Kernel: `selftest` (self-tests built in), `release` (the shipped one) or `cases` (the shipped
+# one plus the cases of kernel/src/test/cases.rs, which type into the shell and use disks).
+# `install-by-hand` starts the ISO of `make iso` itself, unchanged, and types everything.
 # The release cases boot the shipped kernel with the same checks minus the
 # self-tests; its idle RAM and per-thread cost are what the budget measures.
 CASES="
@@ -144,15 +155,15 @@ boot-diag-nosmp          uefi max     2 boot_diag_nosmp release
 boot-diag-no-i8042       uefi max     2 boot_diag_no_i8042 release
 boot-diag-nops2          uefi max     2 boot_diag_nops2 release
 usb-keyboard-boot        uefi max     2 usb_keyboard_boot release
-usb-keyboard-shell       uefi max     2 usb_keyboard_shell release
-usb-hub-shell            uefi max     2 usb_keyboard_shell release
-usb-hardware-log         uefi max     2 usb_hardware_log release
+usb-keyboard-shell       uefi max     2 usb_keyboard_shell cases
+usb-hub-shell            uefi max     2 usb_keyboard_shell cases
+usb-hardware-log         uefi max     2 usb_hardware_log cases
 hwtest-usb-log           uefi max     2 hwtest          selftest
 hwtest-skipped-acpi      uefi max     2 hwtest          selftest
 release-boot-qemu64      bios qemu64  1 boot            release
-release-json-bios        bios max     4 json            release
-tfs-ram                  bios max     2 tfs             release
-user-shell               bios max     2 user_shell      release
+release-json-bios        bios max     4 json            cases
+tfs-ram                  bios max     2 tfs             cases
+user-shell               bios max     2 user_shell      cases
 linux-programs           uefi max     2 linux_programs  release
 linux-libraries          uefi max     2 linux_programs  release
 linux-typing             uefi max     2 linux_programs  release
@@ -164,30 +175,31 @@ memory-full              uefi max     2 memory_full     release
 usb-net                  uefi max     2 usb_net         release
 network-time             uefi max     2 network_time    release
 usb-log-save             bios max     2 usb_log_save    release
-tfs-disk                 uefi max     2 tfs_disk        release
-tfs-disk-foreign         uefi max     2 tfs_disk        release
-tfs-disk-ahci            uefi max     2 tfs_disk        release
-tfs-disk-ahci-blank      uefi max     2 tfs_disk        release
-tfs-disk-gpt             uefi max     2 tfs_disk        release
-tfs-disk-gpt-backup      bios max     2 tfs_disk        release
-foreign-fs               bios max     2 foreign_fs      release
-foreign-fs-mbr           bios max     2 foreign_fs_mbr  release
-foreign-fs-mbr-nvme      bios max     2 foreign_fs_mbr  release
-tfs-unlock               uefi max     2 tfs_unlock      release
-tfs-unlock-recovery      uefi max     2 tfs_unlock_recovery release
-install-virtio           uefi max     2 install_virtio  release
+tfs-disk                 uefi max     2 tfs_disk        cases
+tfs-disk-foreign         uefi max     2 tfs_disk        cases
+tfs-disk-ahci            uefi max     2 tfs_disk        cases
+tfs-disk-ahci-blank      uefi max     2 tfs_disk        cases
+tfs-disk-gpt             uefi max     2 tfs_disk        cases
+tfs-disk-gpt-backup      bios max     2 tfs_disk        cases
+foreign-fs               bios max     2 foreign_fs      cases
+foreign-fs-mbr           bios max     2 foreign_fs_mbr  cases
+foreign-fs-mbr-nvme      bios max     2 foreign_fs_mbr  cases
+tfs-unlock               uefi max     2 tfs_unlock      cases
+tfs-unlock-recovery      uefi max     2 tfs_unlock_recovery cases
+install-virtio           uefi max     2 install_virtio  cases
 driver-vm                uefi max,+svm,+npt 2 driver_vm     release
 driver-vm-usb            bios max,+svm,+npt 2 driver_vm_usb release
-install-ahci             uefi max     2 install_ahci    release
-install-nvme             uefi max     2 install_ahci    release
-install-cancel           uefi max     2 install_cancel  release
-install-plain            uefi max     2 install_plain   release
-install-refused          uefi max     2 install_refused release
-update-refused           uefi max     2 update_refused  release
+install-ahci             uefi max     2 install_ahci    cases
+install-nvme             uefi max     2 install_ahci    cases
+install-by-hand          uefi max     2 install_by_hand release
+install-cancel           uefi max     2 install_cancel  cases
+install-plain            uefi max     2 install_plain   cases
+install-refused          uefi max     2 install_refused cases
+update-refused           uefi max     2 update_refused  cases
 update-file              uefi max     2 update_file     release
-poweroff-tfs             uefi max     2 poweroff        release
-reboot                   bios max     2 reboot          release
-reboot-uefi              uefi max     2 reboot          release
+poweroff-tfs             uefi max     2 poweroff        cases
+reboot                   bios max     2 reboot          cases
+reboot-uefi              uefi max     2 reboot          cases
 release-crash-wx         bios max     2 crash:wx        release
 release-crash-relro      bios max     1 crash:relro     release
 release-panic-smp        bios max     4 crash:panic_smp release
@@ -250,6 +262,8 @@ make_iso() {
     [ "$kernel" = selftest ] && root=$ISO_ROOT_SELFTEST
     [ -f "$dir.iso" ] && return
     cp -r "$root" "$dir"
+    # The installer keeps the system it carries, with the shipped kernel: that is what these cases install.
+    [ "$kernel" = cases ] && { cp "$KERNEL_CASES" "$dir/boot/kernel" || exit 2; }
     if [[ "$value" != driver_vm* ]]; then
         # Without it Toren's own driver has the USB network adapter.
         rm -f "$dir/boot/user"/driver-vm-*
@@ -340,6 +354,18 @@ extra_boot() {
     [[ $? = 33 ]]
 }
 
+# `install-by-hand`: the ISO of `make iso`, a disk, and a keyboard (tests/install_by_hand.py).
+install_by_hand_case() {
+    local name=$1 cpu=$2 smp=$3 dir="$OUT/$1" start=$SECONDS verdict=OK
+    rm -rf "$dir" && mkdir -p "$dir"
+    timeout $((5 * TIMEOUT)) python3 -I tests/install_by_hand.py "$dir" "$ISO" "$KERNEL" \
+        qemu-system-x86_64 -M q35 -cpu "$cpu" -m 512M -smp "$smp" -bios "$OVMF" \
+        > "$OUT/$name.log" 2>&1 || verdict="FAIL (the end of $OUT/$name.log says where)"
+    rm -f "$dir"/*.raw "$dir"/*.img
+    echo "33 33" > "$OUT/$name.rc"
+    echo "$name|$verdict|$((SECONDS - start))" > "$OUT/$name.result"
+}
+
 # One checksum for the installed disk $1: the files on its ESP and every byte outside it. Not the
 # whole image: OVMF without variable storage writes its variables to the file NvVars on the ESP.
 installed_sum() {
@@ -394,13 +420,13 @@ update_check() {
     if [[ "$name" = install-ahci ]]; then
         # A wrong code, and then a file system from a version this one does not know.
         before=$(installed_sum "$disk") || { echo "installed_sum"; return; }
-        extra_boot update-cancel "$OUT/iso-release-update_cancel.iso" &&
+        extra_boot update-cancel "$OUT/iso-cases-update_cancel.iso" &&
             grep -aqF 'is not the code that `update` shows: nothing was written' "$OUT/$name-update-cancel.log" ||
             { echo "a wrong update code"; return; }
         [[ $(installed_sum "$disk") = "$before" ]] || { echo "a wrong update code changed the disk"; return; }
         python3 -I tests/gpt_disk.py tfs-newer "$disk" || { echo "tfs-newer"; return; }
         before=$(installed_sum "$disk") || { echo "installed_sum"; return; }
-        extra_boot update-newer "$OUT/iso-release-update_refused.iso" &&
+        extra_boot update-newer "$OUT/iso-cases-update_refused.iso" &&
             grep -aqF 'cannot use the files on the disk' "$OUT/$name-update-newer.log" ||
             { echo "files of a newer version were not refused"; return; }
         [[ $(installed_sum "$disk") = "$before" ]] || { echo "a refused update changed the disk"; return; }
@@ -411,7 +437,7 @@ update_check() {
         # The new version goes into the free slot, on trial. Nothing else on the disk changes but
         # the menu, and the disk starts the version it had.
         python3 -I tests/gpt_disk.py keep "$disk" 1,4 || { echo "keep"; return; }
-        extra_boot update "$OUT/iso-release-update.iso" &&
+        extra_boot update "$OUT/iso-cases-update.iso" &&
             grep -aqF 'installer: done. The new version is on the disk.' "$log" &&
             grep -aqF 'At start: language sv, keyboard se.' "$log" || { echo "the update boot"; return; }
         python3 -I tests/gpt_disk.py kept "$disk" 1,4 ||
@@ -446,7 +472,7 @@ update_check() {
     if [[ "$name" = install-virtio ]]; then
         python3 -I tests/gpt_disk.py cut "$disk" || { echo "cut"; return; }
     fi
-    extra_boot update "$OUT/iso-release-update.iso" &&
+    extra_boot update "$OUT/iso-cases-update.iso" &&
         grep -aqF 'installer: done. Toren OS is updated, and from now on' "$log" &&
         grep -aqF 'At start: language sv, keyboard se.' "$log" || { echo "the update boot"; return; }
     if [[ "$name" = install-virtio ]]; then
@@ -459,7 +485,8 @@ update_check() {
     if [[ "$name" = install-nvme ]]; then
         mtype -i "$disk@@1M" ::/toren/boot.conf | grep -qx 'time = "off"' || { echo "a boot setting was lost"; return; }
     fi
-    mcopy -o -i "$disk@@147M" "$conf" ::/boot/limine/limine.conf && extra_boot updated &&
+    mcopy -o -i "$disk@@147M" "$conf" ::/boot/limine/limine.conf && mcopy -o -i "$disk@@147M" "$KERNEL_CASES" ::/boot/kernel &&
+        extra_boot updated &&
         grep -aqE '^TEST: tfs_disk phase=read pass' "$OUT/$name-updated.log" &&
         grep -aqF 'Boot settings (toren/boot.conf): lang=sv keymap=se' "$OUT/$name-updated.log" ||
         { echo "the updated disk lost the file or its settings, or did not start"; return; }
@@ -481,8 +508,10 @@ update_file_case() {
 
 run_case_once() {
     [[ "$1" = update-file ]] && { update_file_case "$1" "$3" "$4"; return; }
+    [[ "$1" = install-by-hand ]] && { install_by_hand_case "$1" "$3" "$4"; return; }
     local name=$1 fw=$2 cpu=$3 smp=$4 value=$5 kernel=$6 iso="$OUT/iso-$6-${5//:/-}.iso" elf=$KERNEL
     [ "$kernel" = selftest ] && elf=$KERNEL_SELFTEST
+    [ "$kernel" = cases ] && elf=$KERNEL_CASES
     local fwflag=() accelerator=() devices=() machine=q35 memory=512M
     if [[ "$name" = boot-diag-no-i8042 || "$name" = selftest-no-i8042 || "$name" = usb-keyboard-shell ||
         "$name" = @(usb-hub-shell|usb-hardware-log|usb-log-save) ]]; then
@@ -1312,8 +1341,9 @@ sys.exit(0 if ok else 1)
         # reads it back. The pool is encrypted: each boot finds it locked and
         # unlocks it with the password the install case chose (`install-plain`:
         # not encrypted, mounted at once, no recovery key shown). The selector starts slot A
-        # ($esp). Only that slot's limine.conf is changed for the test (`test=tfs_disk` on the
-        # boot line), after the partitions were checked.
+        # ($esp). Only that slot's limine.conf (`test=tfs_disk` on the boot line) and kernel (the one
+        # with that case) are changed for the test, after the partitions were checked. An installed
+        # disk with nothing changed: `install-by-hand`.
         local disk="$OUT/$name-disk.raw" esp="$OUT/$name-esp.img" conf="$OUT/$name-limine.conf"
         local boots_ok=1 n boot_rc=none
         local enc_ok=1
@@ -1354,7 +1384,8 @@ sys.exit(0 if ok else 1)
             for m in $(mdir -b -i "$esp" ::/boot/user); do
                 printf '    module_path: boot():/boot/user/%s\n' "${m##*/}" >> "$conf"
             done
-            mcopy -o -i "$disk@@65M" "$conf" ::/boot/limine/limine.conf || boots_ok=0
+            mcopy -o -i "$disk@@65M" "$conf" ::/boot/limine/limine.conf &&
+                mcopy -o -i "$disk@@65M" "$KERNEL_CASES" ::/boot/kernel || boots_ok=0
         fi
         for n in 1 2; do
             [[ "$boots_ok" = 1 ]] || break
@@ -1508,11 +1539,12 @@ sys.exit(0 if ok else 1)
     # self-test lost to a wrong `cfg` or a mixed-up ISO fails the case.
     # `linux-programs`, `linux-libraries`, `linux-typing`, `linux-shell`, `linux-wine`, `linux-windows`, `linux-gtk`, `memory-full`, `usb-net`, `network-time`, `usb-log-save`, `driver-vm-usb` and `driver-vm-wifi` are ordinary boots, where the kernel prints no test lines.
     if [[ "$verdict" = OK && "$name" != @(linux-programs|linux-libraries|linux-typing|linux-shell|linux-wine|linux-windows|linux-gtk|memory-full|usb-net|network-time|usb-log-save|driver-vm-usb|driver-vm-wifi*) ]]; then
-        local build want_built=0 want_tests=0
+        local build want_built=0 want_tests=0 want_cases=0
+        [ "$kernel" = cases ] && want_cases=1
         [ "$kernel" = selftest ] && { want_built=1; want_tests=$SELFTESTS; }
         build=$(grep -a -m1 '^TEST: build ' "$OUT/$name.log" | tr -d '\r')
-        if [ "$build" != "TEST: build selftest=$want_built tests=$want_tests" ]; then
-            verdict="FAIL (kernel: '${build#TEST: }', expected selftest=$want_built tests=$want_tests)"
+        if [ "$build" != "TEST: build selftest=$want_built tests=$want_tests cases=$want_cases" ]; then
+            verdict="FAIL (kernel: '${build#TEST: }', expected selftest=$want_built tests=$want_tests cases=$want_cases)"
         fi
     fi
     if [ "$verdict" = OK ]; then
@@ -1852,9 +1884,9 @@ fi
 
 # The install cases go on with an update (`update_check`), which boots ISOs of its own.
 {
-    awk '$1 != "update-file" {print $5, $6}' <<< "$selected"
-    grep -qE '^install-(nvme|plain|virtio) ' <<< "$selected" && echo "update release"
-    grep -q '^install-ahci ' <<< "$selected" && printf '%s release\n' update_cancel update_refused
+    awk '$1 != "update-file" && $1 != "install-by-hand" {print $5, $6}' <<< "$selected"
+    grep -qE '^install-(nvme|plain|virtio) ' <<< "$selected" && echo "update cases"
+    grep -q '^install-ahci ' <<< "$selected" && printf '%s cases\n' update_cancel update_refused
 } | sort -u | while read -r v k; do make_iso "$v" "$k"; done
 
 # The installed-disk cases also read the encrypted pool back from the host with
@@ -1901,8 +1933,8 @@ run_case() {
     echo "$n|$verdict|$secs|retried: QEMU crashed, code $rc/$first_boot" > "$OUT/$name.result"
 }
 
-export -f run_case_once run_case update_file_case tfs_recovery_check extra_boot installed_sum same_files update_check menu_of new_system new_selector
-export ISO_ROOT TFS_RECOVERY SIGN_UPDATE UPDATE_KEYS TEST_UPDATER LINUX_PROGRAMS LINUX_DISK LINUX_SHELL LINUX_WINE LINUX_WINDOWS LINUX_GTK OUT TIMEOUT OVMF KERNEL KERNEL_SELFTEST SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
+export -f run_case_once run_case update_file_case install_by_hand_case tfs_recovery_check extra_boot installed_sum same_files update_check menu_of new_system new_selector
+export ISO_ROOT TFS_RECOVERY SIGN_UPDATE UPDATE_KEYS TEST_UPDATER LINUX_PROGRAMS LINUX_DISK LINUX_SHELL LINUX_WINE LINUX_WINDOWS LINUX_GTK OUT TIMEOUT OVMF ISO KERNEL KERNEL_SELFTEST KERNEL_CASES SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
 # Keep the timer and 20-vCPU parking cases away from the parallel batch.
 # DOS-192: the parking case has aborted in QEMU's host RAM code under load.
 # Keep the vCPU count and accelerator, and propagate any repeat abort.
@@ -2066,7 +2098,7 @@ check_budget page_tables_kib "$page_tables_kib" KiB
 check_budget heap_kib "$heap_kib" KiB
 check_budget ram_per_cpu_kib "$ram_per_cpu_kib" KiB
 check_budget ram_per_thread_b "$per_thread_bytes" B
-# Information only: the self-test kernel (never shipped, see "Two kernels").
+# Information only: the self-test kernel (never shipped, see "Three kernels").
 [ -n "$kernel_selftest_kib" ] && printf '  %-18s %7s KiB   self-test kernel, information only\n' "kernel_selftest" "$kernel_selftest_kib"
 # Information only, no limit: TCG (QEMU without KVM) gives noisy timings.
 if [ -n "$ipc_same" ]; then

@@ -416,12 +416,13 @@ ISO for everything, no separate installer stick.
   (docs/TFS.md).
 * **Tests:** `install-virtio` (blank disk), `install-ahci` (Windows-like disk filling a SATA
   disk) and `install-nvme` (the same disk on NVMe): install, `sgdisk -v`, ESP checked from the host, then two boots from the disk alone with
-  OVMF and no ISO (only the ESP's boot line is changed to run the test); the second must read the
+  OVMF and no ISO (only the system slot's boot line and kernel are changed to run the test); the second must read the
   file the first wrote. Since 0.6 the test answers the questions from the installer's output
   (it reads the 24 words off the screen and types four back; `install-ahci` first types a wrong
   word and two different passwords), each disk boot finds the pool locked and unlocks it with the
   chosen password, and the Toren partition must not contain the test file's text in plain.
-  `install-cancel`, `install-refused`, `install-plain`. Not yet: `install-crash`,
+  `install-cancel`, `install-refused`, `install-plain`. `install-by-hand` installs from the unchanged ISO with a
+  keyboard, and starts the unchanged disk (docs/TESTING.md, "Three kernels"). Not yet: `install-crash`,
   `install-4kn`, mode B cases.
 
 ### Encryption (0.6)

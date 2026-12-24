@@ -258,6 +258,7 @@ fn grant(kind: Kind) -> Option<Grant<'static>> {
 
 /// `test=tfs`: the four grants name different endpoints and are SEND only
 /// (so none can be passed on). `None` without the module.
+#[cfg(feature = "test-cases")]
 pub fn test_grants() -> Option<bool> {
     let grants = [client_grant()?, desktop_grant()?, read_grant()?, import_grant()?];
     let distinct = grants.iter().enumerate().all(|(i, a)| {

@@ -39,14 +39,14 @@ virtio-blk-driver   el1 4 virtio_blk_driver  selftest
 ahci-driver         el1 4 ahci_driver        selftest
 nvme-driver         el1 4 nvme_driver        selftest
 sdhci-driver        el1 4 sdhci_driver       selftest
-tfs-disk-sd         el2 4 tfs_disk           release
-usb-keyboard-shell  el1 4 usb_keyboard_shell release
-usb-hub-shell       el2 4 usb_keyboard_shell release
-user-shell          el1 4 user_shell         release
-user-shell-el2      el2 4 user_shell         release
-tfs-ram             el1 4 tfs                release
-json                el1 4 json               release
-reboot              el1 4 reboot             release
+tfs-disk-sd         el2 4 tfs_disk           cases
+usb-keyboard-shell  el1 4 usb_keyboard_shell cases
+usb-hub-shell       el2 4 usb_keyboard_shell cases
+user-shell          el1 4 user_shell         cases
+user-shell-el2      el2 4 user_shell         cases
+tfs-ram             el1 4 tfs                cases
+json                el1 4 json               cases
+reboot              el1 4 reboot             cases
 crash-ud            el1 1 crash:ud           selftest
 crash-wx            el1 4 crash:wx           selftest
 crash-wx-el2        el2 4 crash:wx           selftest
@@ -164,6 +164,7 @@ run_case() {
     local name=$1 level=$2 cores=$3 value=$4 kernel=$5 dir=kernel/target img="$OUT/$1.img" log="$OUT/$1.log" machine code why= module modules=() devices qemu input= input_rc=0
     local cmdline="test=$value boottrace"
     [ "$kernel" = selftest ] && dir=kernel/target/selftest
+    [ "$kernel" = cases ] && dir=kernel/target/test-cases
     machine=virt,gic-version=2,acpi=off
     [ "$level" = el2 ] && machine+=,virtualization=on
     # The crash cases need no programs. The self-tests measure resource ownership without the

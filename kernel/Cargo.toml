@@ -13,8 +13,13 @@ bench = false
 [features]
 # The self-tests (`selftest` in the shell, `test=selftest` on the boot line).
 # On in every test build (`make test`), off in the release kernel and the ISO
-# (`make`): see docs/TESTING.md, "Two kernels".
-selftest = ["x86_vcpu?/toren-test-probes"]
+# (`make`): see docs/TESTING.md, "Three kernels".
+selftest = ["test-support", "x86_vcpu?/toren-test-probes"]
+# The test cases that type into the shell, install and read disks (src/test/cases.rs). On only in the
+# kernel that tests/run.sh runs those cases on: see docs/TESTING.md, "Three kernels".
+test-cases = ["test-support"]
+# What those two share. Never on its own.
+test-support = []
 # Virtual machines for programs (ADR-0044), which the driver VM needs (docs/DRIVER_VM.md). x86-64 only.
 hypervisor = ["dep:x86_vcpu"]
 default = ["hypervisor"]

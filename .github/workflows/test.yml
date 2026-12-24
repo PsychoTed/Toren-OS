@@ -1,6 +1,6 @@
 # Automated tests on every pull request and on main (docs/TESTING.md "In CI").
-# Runs what `make test` runs, split over parallel jobs: builds both kernels (release + self-tests)
-# and the ISO, checks that the aarch64 kernel compiles and boots the test cases in QEMU (BIOS + UEFI). Without
+# Runs what `make test` runs, split over parallel jobs: builds the kernels (release, self-tests,
+# test cases) and the ISO, checks that the aarch64 kernel compiles and boots the test cases in QEMU (BIOS + UEFI). Without
 # KVM (TCG), as locally. `qemu` is the required check: it passes when the jobs it names passed.
 name: test
 
@@ -71,8 +71,8 @@ jobs:
       - uses: actions/checkout@v6
       - uses: ./.github/actions/qemu-build-setup
         id: setup
-      - name: Build both kernels
-        run: make iso iso-selftest
+      - name: Build the kernels
+        run: make iso iso-selftest kernel-cases
       - name: Run the general test cases
         run: tests/run.sh
         env:
@@ -174,7 +174,7 @@ jobs:
           packages: qemu-system-arm qemu-efi-aarch64 mtools gdisk
       - name: Rust (per rust-toolchain.toml)
         run: rustup show
-      - name: Build both kernels and run the test cases
+      - name: Build the kernels and run the test cases
         run: make test-arm
       - name: Save logs
         if: always()

@@ -670,6 +670,7 @@ fn pools(out: &mut Out) {
 }
 
 /// The capability check and the record format, for `test=user_shell`.
+#[cfg(feature = "test-cases")]
 pub fn test_cap_and_records() -> bool {
     let Ok(t) = Table::with_owner(1) else { return false };
     let (Some(cap), Some(usage), Some(power)) =

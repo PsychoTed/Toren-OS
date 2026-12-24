@@ -651,6 +651,7 @@ impl Notification {
     }
 
     /// Take and clear the bits (self-tests, `test=user_shell`).
+    #[cfg(feature = "test-support")]
     pub(crate) fn take_bits(&self) -> u64 {
         self.word.swap(0, Ordering::AcqRel)
     }

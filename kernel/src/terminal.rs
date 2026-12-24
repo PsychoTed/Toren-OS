@@ -756,6 +756,7 @@ pub fn sys_host(handle: u64, op: u64, a: u64, b: u64) -> (u64, u64) {
 /// Pseudo-console checks without a shell, for `test=user_shell`: keys
 /// are checked and bounded, output is read in whole characters, a waiting
 /// binding is raised at once, and the window's hangup is final.
+#[cfg(feature = "test-cases")]
 pub fn test_pty_unit() -> bool {
     let Some((t, host)) = Terminal::create_pty() else { return false };
     let mut ok = t.is_pty() && !Terminal::create().is_some_and(|c| c.is_pty());
