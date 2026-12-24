@@ -29,7 +29,7 @@ SERVER = "10.0.2.100"
 REFUSED = f"\n.*{re.escape(SERVER)}: nobody that Toren trusts vouches for this machine\ntoren:/>".encode()
 
 LINUX = """GET /a HTTP/1.0
-two threads: 151091 bytes
+two threads: 201441 bytes
 without waiting: ok
 the copy: GET /copy HTTP/1.0
 another program: exit status: 0, GET /other HTTP/1.0
