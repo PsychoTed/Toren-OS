@@ -2,6 +2,7 @@
 //! A whole answer of a web server, for programs that want its content.
 
 use crate::Stream;
+use alloc::string::String;
 use alloc::vec::Vec;
 use libtoren::Endpoint;
 use toren_net::protocol as np;
@@ -15,16 +16,38 @@ const HEAD_MAX: usize = 16 * 1024;
 pub struct Response {
     /// 200 is the usual one when all is well.
     pub status: u16,
+    /// The status line and the headers.
+    head: String,
     pub body: Vec<u8>,
 }
 
+impl Response {
+    /// The first header with this name.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        let headers = self.head.split("\r\n").skip(1);
+        let mut headers = headers.filter_map(|line| line.split_once(':'));
+        let named = headers.find(|(other, _)| other.eq_ignore_ascii_case(name));
+        named.map(|(_, value)| value.trim())
+    }
+}
+
 /// Asks for `page` with `GET`. An answer with more than `most` bytes is refused (`ERR_TOO_LONG`). Redirections are not
-/// followed. The question names the server and the page, and nothing about who asks.
-pub fn get(service: Endpoint, page: &Page<'_>, most: usize) -> Result<Response, u32> {
+/// followed. The question names the server and the page, and nothing about who asks, except for `agent`: the name of the
+/// program, for a server that wants one.
+pub fn get(
+    service: Endpoint,
+    page: &Page<'_>,
+    agent: Option<&str>,
+    most: usize,
+) -> Result<Response, u32> {
     let mut stream = Stream::open(service, page)?;
     let path = if page.path.is_empty() { "/" } else { page.path };
     // Version 1.0: the server hangs up after its answer, and does not send it in chunks.
-    let question = ["GET ", path, " HTTP/1.0\r\nHost: ", page.place, "\r\n\r\n"].concat();
+    let mut question = ["GET ", path, " HTTP/1.0\r\nHost: ", page.place, "\r\n"].concat();
+    if let Some(agent) = agent {
+        question += &["User-Agent: ", agent, "\r\n"].concat();
+    }
+    question += "\r\n";
     stream.send(question.as_bytes())?;
     collect(most, || stream.receive())
 }
@@ -32,10 +55,10 @@ pub fn get(service: Endpoint, page: &Page<'_>, most: usize) -> Result<Response, 
 /// `more` gives the next bytes, none at the end.
 fn collect(most: usize, mut more: impl FnMut() -> Result<Vec<u8>, u32>) -> Result<Response, u32> {
     let mut bytes = Vec::new();
-    let (head, status, length) = loop {
+    let (end, status, length) = loop {
         if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
             let (status, length) = head(&bytes[..end]).ok_or(why::ANSWER)?;
-            break (end + 4, status, length);
+            break (end, status, length);
         }
         let piece = more()?;
         if piece.is_empty() || bytes.len() > HEAD_MAX {
@@ -43,7 +66,9 @@ fn collect(most: usize, mut more: impl FnMut() -> Result<Vec<u8>, u32>) -> Resul
         }
         bytes.extend_from_slice(&piece);
     };
-    let mut body = bytes.split_off(head);
+    let mut body = bytes.split_off(end + 4);
+    bytes.truncate(end);
+    let head = String::from_utf8(bytes).map_err(|_| why::ANSWER)?;
     // A server that has said how much it sends does not have to say that it is done.
     while length.is_none_or(|length| body.len() < length) {
         if length.unwrap_or(body.len()) > most {
@@ -64,7 +89,7 @@ fn collect(most: usize, mut more: impl FnMut() -> Result<Vec<u8>, u32>) -> Resul
     if body.len() > most {
         return Err(np::ERR_TOO_LONG);
     }
-    Ok(Response { status, body })
+    Ok(Response { status, head, body })
 }
 
 /// The status, and the length of the content if the server says it. `None` for what is not HTTP, and for a content in
@@ -117,13 +142,20 @@ mod tests {
             ("HTTP/1.1 404\r\ncontent-length:0\r\n\r\n", 404, ""),
         ] {
             for size in 1..=text.len() {
-                let expected = Response {
-                    status,
-                    body: body.into(),
-                };
-                assert_eq!(answer(text, size, 10), Ok(expected), "{text:?} in {size}");
+                let answer = answer(text, size, 10).unwrap();
+                assert_eq!(answer.status, status, "{text:?} in {size}");
+                assert_eq!(answer.body, body.as_bytes(), "{text:?} in {size}");
             }
         }
+    }
+
+    #[test]
+    fn headers_are_found_by_name() {
+        let text = "HTTP/1.1 200 OK\r\nDate: Thu, 24 Dec 2026 10:30:42 GMT\r\nA:b\r\n\r\nC: d";
+        let answer = answer(text, 9, 10).unwrap();
+        assert_eq!(answer.header("date"), Some("Thu, 24 Dec 2026 10:30:42 GMT"));
+        assert_eq!(answer.header("A"), Some("b"));
+        assert_eq!(answer.header("C"), None);
     }
 
     #[test]

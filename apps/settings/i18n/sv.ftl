@@ -70,3 +70,14 @@ time-not-saved = Valet kunde inte sparas. Försök igen.
 more-options = Fler alternativ
 hardware-clock = Datorns egen klocka visar lokal tid
 hardware-clock-hint = Välj detta om du även kör Windows på datorn. Det spelar bara roll tills Toren har hämtat tiden från nätet.
+
+language = Språk
+language-and-keyboard = Språk och tangentbord
+language-hint = Språket i Torens texter:
+keyboard-hint = Tangentbordets layout:
+keyboard-us = Amerikansk
+keyboard-swedish = Svensk
+keyboard-try = Skriv här för att pröva tangentbordet: { $text }|
+language-kept = Dina val finns kvar efter en omstart när Toren är installerat på en disk.
+keyboard-password = En krypterad disk kan ha en annan layout där du skriver lösenordet vid start.
+language-not-saved = Valet kunde inte sparas. Försök igen.

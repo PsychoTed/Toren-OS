@@ -5,11 +5,14 @@
 //! settings service, Toren Night without the
 //! service. A watcher thread holds one `watch` call open and signals
 //! [`THEME_READY`] on the window's notification when the theme changes,
-//! so `theme set` applies at once.
+//! so `theme set` applies at once. The keyboard layout the user has chosen comes the same way.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use libtoren::{Deadline, Endpoint, Error, Handle, Notification, clock_get};
-use toren_settings::{Client, ClientError, MAX_WATCH_NS, Palette, Status, ThemeCache};
+use toren_keymap::Layout;
+use toren_settings::{
+    Client, ClientError, Key, Keymap, MAX_WATCH_NS, Palette, Status, ThemeCache, Value,
+};
 
 /// The window's notification bit for a theme change.
 pub const THEME_READY: u64 = 1 << 1;
@@ -21,6 +24,17 @@ const CALL_NS: u64 = 500_000_000;
 static SELECTED: ThemeCache = ThemeCache::empty();
 static NOTIFY: AtomicU32 = AtomicU32::new(0);
 static REVISION: AtomicU64 = AtomicU64::new(0);
+/// The chosen keyboard layout, a `Keymap`.
+static KEYMAP: AtomicU32 = AtomicU32::new(Keymap::Auto as u32);
+
+/// The keyboard layout the user has chosen, if any.
+pub fn chosen_layout() -> Option<Layout> {
+    let chosen = KEYMAP.load(Ordering::Acquire);
+    let keymap = [Keymap::Us, Keymap::Swedish]
+        .into_iter()
+        .find(|keymap| *keymap as u32 == chosen)?;
+    Layout::from_name(keymap.code()?)
+}
 
 /// The published generation, to notice a change.
 pub fn selected() -> u32 {
@@ -62,12 +76,14 @@ pub fn start(settings: Option<Handle>, completion: Notification) {
     }
 }
 
-/// Store the selected theme; returns the service revision.
+/// Store the selected theme and keyboard layout; returns the service revision.
 fn load(client: Client) -> Option<u64> {
     let now = clock_get().ok()?;
-    let (snapshot, revision) = client
-        .appearance(Deadline::At(now.saturating_add(CALL_NS)))
-        .ok()?;
+    let deadline = Deadline::At(now.saturating_add(CALL_NS));
+    let (snapshot, revision) = client.appearance(deadline).ok()?;
+    if let Ok((Value::Keymap(keymap), _)) = client.get(Key::Keymap, deadline) {
+        KEYMAP.store(keymap as u32, Ordering::Release);
+    }
     SELECTED.publish(snapshot);
     Some(revision)
 }
@@ -93,7 +109,7 @@ extern "C" fn watch_main(arg: u64) -> ! {
         while let Ok(now) = clock_get() {
             match client.watch(revision, now.saturating_add(MAX_WATCH_NS / 2)) {
                 Ok(_) => {
-                    let before = SELECTED.generation();
+                    let before = (SELECTED.generation(), KEYMAP.load(Ordering::Acquire));
                     let Some(applied) = load(client) else {
                         failures += 1;
                         if failures > 8 {
@@ -106,7 +122,8 @@ extern "C" fn watch_main(arg: u64) -> ! {
                     };
                     failures = 0;
                     revision = applied;
-                    if SELECTED.generation() != before && completion.signal(THEME_READY).is_err() {
+                    let now = (SELECTED.generation(), KEYMAP.load(Ordering::Acquire));
+                    if now != before && completion.signal(THEME_READY).is_err() {
                         break;
                     }
                 }

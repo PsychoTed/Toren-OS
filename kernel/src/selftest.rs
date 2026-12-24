@@ -82,6 +82,8 @@ pub const TESTS: &[Test] = &[
     Test { id: "copy", run: crate::mm::copy_test::test_copy },
     Test { id: "copy_limits", run: crate::mm::copy_test::test_copy_limits },
     Test { id: "copy_smp", run: crate::mm::copy_test::test_copy_smp },
+    Test { id: "copy_read_only", run: crate::mm::copy_test::test_copy_read_only },
+    Test { id: "copy_read_only_smp", run: crate::mm::copy_test::test_copy_read_only_smp },
     Test { id: "on_demand", run: crate::mm::on_demand_test::test_on_demand },
     Test { id: "on_demand_smp", run: crate::mm::on_demand_test::test_on_demand_smp },
     Test { id: "user_demand", run: crate::programs::test_user_demand },
@@ -119,6 +121,7 @@ pub const TESTS: &[Test] = &[
     #[cfg(target_arch = "x86_64")]
     Test { id: "user_counter", run: test_user_counter },
     Test { id: "many_threads", run: test_many_threads },
+    Test { id: "many_objects", run: crate::mm::memobj::test_many_objects },
     Test { id: "smp", run: test_smp },
     Test { id: "spawn_smp", run: test_spawn_smp },
     Test { id: "tlb_shootdown", run: test_tlb },
@@ -800,7 +803,7 @@ fn test_mem_protect() -> bool {
         // Other CPUs may do shootdowns of their own meanwhile, so at least.
         #[cfg(target_arch = "x86_64")]
         let shootdowns = arch::smp::shootdowns();
-        ok &= space.protect(x, N, access);
+        ok &= space.protect(x, N, access).is_ok();
         #[cfg(target_arch = "x86_64")]
         {
             ok &= arch::smp::shootdowns() - shootdowns >= N.div_ceil(64);
@@ -821,14 +824,14 @@ fn test_mem_protect() -> bool {
     ok &= space.make_read_only(x + 2 * PAGE_SIZE, 1);
     for (at, pages) in [(N - 1, 2), (N, 1), (1, 2), (2, 1), (N + 1, 1)] {
         for access in [NoAccess, Read, ReadWrite, ReadExecute] {
-            ok &= !space.protect(x + at * PAGE_SIZE, pages, access);
+            ok &= space.protect(x + at * PAGE_SIZE, pages, access).is_err();
         }
     }
     ok &= has(1, ReadWrite) && has(2, Read) && has(N - 1, ReadWrite) && has(N, ReadWrite);
 
     // A page without access is taken, cannot be locked, and is given back by
     // `unmap_range` and with the space.
-    ok &= space.protect(x + 4 * PAGE_SIZE, 4, NoAccess) && space.protect(x + 8 * PAGE_SIZE, 4, Read);
+    ok &= space.protect(x + 4 * PAGE_SIZE, 4, NoAccess).is_ok() && space.protect(x + 8 * PAGE_SIZE, 4, Read).is_ok();
     ok &= matches!(space.map_new(x + 4 * PAGE_SIZE, 1, user_rw, 1 << 20), Err(MapNewError::Map(MapError::AlreadyMapped)));
     ok &= !space.make_read_only(x + 4 * PAGE_SIZE, 1);
     ok &= space.unmap_range(x + 5 * PAGE_SIZE, 5) == 5 && space.pages() == N + 1 - 5;

@@ -62,7 +62,7 @@ pub const AUTOHIDE_OFF: &str = "menu-settings-autohide-off";
 pub const AUTOHIDE_ON: &str = "menu-settings-autohide-on";
 pub const SETTINGS: &str = "settings";
 /// The pages the Settings app has. Entries for later pages stay dimmed.
-const SETTINGS_PAGES: [&str; 1] = ["appearance"];
+const SETTINGS_PAGES: [&str; 2] = ["appearance", "localisation"];
 /// Never installed: no app can have an empty ID.
 const NO_APP: &str = "";
 
@@ -508,7 +508,8 @@ mod tests {
     #[test]
     fn a_settings_entry_opens_only_a_page_the_app_has() {
         assert_eq!(Target::Settings("appearance").app(), Some(SETTINGS));
-        assert_eq!(Target::Settings("localisation").app(), Some(NO_APP));
+        assert_eq!(Target::Settings("localisation").app(), Some(SETTINGS));
+        assert_eq!(Target::Settings("network").app(), Some(NO_APP));
     }
 
     #[test]
@@ -591,7 +592,7 @@ mod tests {
         tree.key(press(RIGHT), &only_terminal);
         assert_eq!(
             tree.key(press(ENTER), &only_terminal),
-            Some(TreeAction::NotInstalled(NO_APP))
+            Some(TreeAction::NotInstalled(SETTINGS))
         );
         assert_eq!(
             tree.click_row(1, &only_terminal),

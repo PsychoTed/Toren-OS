@@ -52,6 +52,12 @@ The boot line `test=<case>` starts test mode (`kernel/src/test.rs`) instead of t
 themselves reside in `kernel/src/selftest.rs` (and the modules they test) and are shared with the shell's
 `selftest`, so what is tested automatically is exactly what can be run manually on a self-test kernel.
 
+### Secure Boot (`make test-secure-boot`)
+
+`tests/secure_boot.py` starts ISOs in OVMF with Secure Boot on. It makes its own keys for each run, and the firmware trusts only one of them. An ISO
+signed with that key must reach the shell's prompt, also through BIOS. The firmware must refuse an unsigned ISO and one signed with another key. With one byte changed in the
+kernel, in the shell or in `limine.conf`, Limine must refuse. Needs `sbsigntool` and `python3-virt-firmware` besides the usual tools. CI runs it in shard 3.
+
 ### Two kernels
 
 The self-tests are built in only with the cargo feature `selftest` (decided by John 2026-12-11, on the
@@ -215,6 +221,9 @@ of the shipped kernel (when decided: 380 KiB with self-tests, 272 KiB without).
   The self-test `many_threads` fills the thread table with 448 threads that wait for the same thing. Some give up by
   themselves and the others are woken together; a program cannot start meanwhile, but the kernel can start a thread. The line
   `many_threads_cost` shows what a switch and a wake cost with few and with many threads, for information.
+  The self-test `many_objects` gives a program as many mapped memory objects as it can have, and lets programs take all the
+  capability nodes that they can: one more is refused without any change, Toren's own services still get theirs, and
+  everything is back afterwards. The line `many_objects_cost` shows the longest step with interrupts off, for information.
   The self-test `user_counter` computes the time from the processor's counter on every core, as programs may, and compares it
   with the kernel's just before and after.
   The self-test `spawn_smp` creates and exits threads from all cores simultaneously and checks that

@@ -4,8 +4,8 @@ use libtoren::wire::DecodeError;
 use proptest::prelude::*;
 use toren_gui_proto::{
     ClientEvent, ClientMessage, CloseDecision, CompositorEvent, CompositorMessage, Damage, Key,
-    LogicalSize, MAX_ENCODED, MAX_LOGICAL_SIDE, Output, PointerButton, PointerEvent, Rejection,
-    SizeSpec, VERSION, WindowAction, WindowState,
+    LogicalSize, MAX_ENCODED, MAX_LOGICAL_SIDE, Output, Page, PointerButton, PointerEvent,
+    Rejection, SizeSpec, VERSION, WindowAction, WindowState,
 };
 
 #[test]
@@ -31,6 +31,29 @@ fn keyboard_events_roundtrip_and_reject_invalid_codes_and_flags() {
         };
         assert_eq!(message.encode(&mut bytes), Err(DecodeError::Value));
     }
+}
+
+#[test]
+fn a_page_has_one_name_and_one_encoding() {
+    for bad in ["Appearance", "a b", "a/b", "seventeen-letters", "å"] {
+        assert_eq!(Page::new(bad), None, "{bad}");
+    }
+    let page = Page::new("logs").unwrap();
+    assert_eq!(page.as_str(), "logs");
+    let mut bytes = [0; MAX_ENCODED];
+    let event = CompositorEvent::Page(page);
+    let size = CompositorMessage {
+        generation: 1,
+        event,
+    }
+    .encode(&mut bytes)
+    .unwrap();
+    // A letter after the end of the name.
+    bytes[size - 1] = b'x';
+    assert_eq!(
+        CompositorMessage::decode(&bytes[..size]),
+        Err(DecodeError::Value)
+    );
 }
 
 #[test]
@@ -75,7 +98,7 @@ proptest! {
         width in 1u32..10_000, height in 1u32..10_000,
     ) {
         for event in [
-            ClientEvent::Connect, ClientEvent::NextEvent, ClientEvent::ReadKey, ClientEvent::WaitEvent, ClientEvent::SelectPointer, ClientEvent::SelectActivity, ClientEvent::SelectWake { bits: buffer }, ClientEvent::RegisterBuffer { buffer },
+            ClientEvent::Connect, ClientEvent::NextEvent, ClientEvent::ReadKey, ClientEvent::WaitEvent, ClientEvent::SelectPointer, ClientEvent::SelectActivity, ClientEvent::AskPage, ClientEvent::SelectWake { bits: buffer }, ClientEvent::RegisterBuffer { buffer },
             ClientEvent::GetOutput { index: x },
             ClientEvent::RequestSize(SizeSpec::DEFAULT),
             ClientEvent::RequestSize(SizeSpec {
@@ -123,6 +146,8 @@ proptest! {
             CompositorEvent::Activity { focused: true, minimized: false },
             CompositorEvent::Activity { focused: false, minimized: false },
             CompositorEvent::Activity { focused: false, minimized: true },
+            CompositorEvent::Page(Page::default()), CompositorEvent::Page(Page::new("localisation").unwrap()),
+            CompositorEvent::Page(Page::new("sixteen-letters-").unwrap()),
             CompositorEvent::Rejected(Rejection::NotAllowed),
             CompositorEvent::Pointer { x: -(x as i32), y: y as i32, event: PointerEvent::Motion },
             CompositorEvent::Pointer { x: x as i32, y: -(y as i32), event: PointerEvent::Press(PointerButton::Left) },
@@ -146,7 +171,7 @@ proptest! {
     }
 
     #[test]
-    fn any_unknown_opcode_is_rejected(op in prop_oneof![Just(0u32), 11u32..=12, 47u32..=u32::MAX]) {
+    fn any_unknown_opcode_is_rejected(op in prop_oneof![Just(0u32), 11u32..=12, 51u32..=u32::MAX]) {
         let mut bytes = [0; MAX_ENCODED];
         let size = CompositorMessage { generation: 1, event: CompositorEvent::DrawNext }.encode(&mut bytes).unwrap();
         bytes[8..12].copy_from_slice(&op.to_le_bytes());

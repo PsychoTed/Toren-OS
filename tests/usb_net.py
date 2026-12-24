@@ -40,13 +40,15 @@ SERVE_PORT = 8080
 
 # Before it the kernel may say what the guest did (kernel/src/virtual_guest/vm.rs).
 GUEST_DIED = re.compile(rb"(?:virtual machine: ended by .*\n)?vm-host: FAIL .*")
-# A line of a program's log, which can come in the middle of a line of the page.
-LOG_LINE = re.compile(rb"(?:hw +[0-9.]+ )?[a-z][a-z-]*: .*\n")
+# A line of a program's log, which can come in the middle of a line of the page, right after an x. So the programs have
+# to be named here.
+LOG_LINE = re.compile(rb"(?:hw +[0-9.]+ )?(?:net-service|vm-host|xhci-driver): .*\n")
 
 
 def check_page(output, count):
     """`/long` or `/records` of tests/http_answer.py: `count` numbered lines of 1000 x."""
-    lines = re.findall(rb"^(\d{5}) (x+)$", LOG_LINE.sub(b"", output), re.MULTILINE)
+    page = LOG_LINE.sub(b"", output).replace(b"\n", b"")
+    lines = re.findall(rb"(\d{5}) (x+)", page)
     whole = [int(number) for number, x in lines if len(x) == 1000]
     if whole != list(range(count)):
         missing = sorted(set(range(count)) - set(whole))

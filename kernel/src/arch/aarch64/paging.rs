@@ -987,7 +987,8 @@ impl UserTables {
     }
 
     /// Give `copy` what this program has at `virt`, at the same address and with the same access: the
-    /// same page, which from now on nobody writes to (`SHARED`), or the promise of one. Nothing for
+    /// same page, which from now on nobody writes to (`SHARED`), or the promise of one. If the page has
+    /// all the owners that can be counted, `copy` gets a page of its own at once. Nothing for
     /// a page of a memory object. The answer says what the caller has to do.
     pub fn share(&mut self, virt: u64, copy: &mut UserTables) -> Result<Share, MapError> {
         let Some(leaf) = self.leaf(virt) else { return Ok(Share::Nothing) };
@@ -1008,10 +1009,26 @@ impl UserTables {
             return Ok(Share::Nothing);
         }
         let phys = e & ADDR;
-        if !frame::share(phys) {
-            return Err(MapError::OutOfMemory);
-        }
         let writes = e & AP_READONLY == 0;
+        match frame::share(phys, writes || e & WRITABLE != 0) {
+            frame::Shared::Yes => {}
+            // Its other owners do not write to it, and this program lets go of it only with the lock that the caller has.
+            frame::Shared::Full => {
+                let page = frame::copy_of(phys).ok_or(MapError::OutOfMemory)?.into_raw();
+                if e & UXN == 0 {
+                    sync_instructions(page);
+                }
+                let readonly = if e & WRITABLE != 0 { AP_READONLY } else { 0 };
+                let entry = e & !(ADDR | SHARED | WRITABLE | readonly) | page;
+                if let Err(error) = copy.add_leaf(virt, entry, || {}) {
+                    // SAFETY: the new page, which no table names.
+                    unsafe { frame::free_raw(page, 0) };
+                    return Err(error);
+                }
+                return Ok(Share::Done { flush: false });
+            }
+            frame::Shared::NoMemory => return Err(MapError::OutOfMemory),
+        }
         let entry = e | SHARED | AP_READONLY | if writes { WRITABLE } else { 0 };
         // An executable page has its instructions already: nobody writes to it.
         if let Err(error) = copy.add_leaf(virt, entry, || {}) {
@@ -1127,6 +1144,13 @@ impl UserTables {
         };
         leaf.store(page | bits, Ordering::Release);
         publish();
+    }
+
+    /// The physical page at `virt` that `frame::let_write` has to be asked about before the program may get the
+    /// right to write to it: one that other processes may have too, and that this one may not write to.
+    pub fn asks_to_write(&self, virt: u64) -> Option<u64> {
+        let e = self.leaf(virt)?.load(Ordering::Acquire);
+        (e & UNTOUCHED == 0 && e & (SHARED | WRITABLE) == SHARED).then_some(e & ADDR)
     }
 
     /// The leaf entry for `virt`, if every table on the way exists.

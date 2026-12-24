@@ -12,7 +12,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 70;
+pub const ABI_MINOR: u64 = 72;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -962,6 +962,7 @@ fn mem_read_only([addr, len, rest @ ..]: [u64; 6]) -> (u64, u64) {
 /// pages that `mem_read_only` has locked. Value: page count.
 fn mem_protect([addr, len, access, code, rest @ ..]: [u64; 6]) -> (u64, u64) {
     use crate::arch::paging::Access;
+    use crate::mm::addrspace::ProtectError;
     if access & (PROTECT_WRITE | PROTECT_EXEC) == PROTECT_WRITE | PROTECT_EXEC {
         return (WX_VIOLATION, 0);
     }
@@ -983,10 +984,11 @@ fn mem_protect([addr, len, access, code, rest @ ..]: [u64; 6]) -> (u64, u64) {
     if access == Access::ReadExecute && let Err(e) = may_make_code(&p, code) {
         return (e, 0);
     }
-    if !p.space().protect(addr, pages, access) {
-        return (INVALID_ARGUMENT, 0);
+    match p.space().protect(addr, pages, access) {
+        Ok(()) => (OK, pages),
+        Err(ProtectError::NotChangeable) => (INVALID_ARGUMENT, 0),
+        Err(ProtectError::NoMemory) => (NO_MEMORY, 0),
     }
-    (OK, pages)
 }
 
 /// Whether `p` may turn its own pages into code, with the `new-code`

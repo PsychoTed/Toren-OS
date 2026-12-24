@@ -15,9 +15,12 @@
 //!
 //! **Budget (creator pays).** Every node is charged to the process that
 //! created it, also when it is held by someone else, and a process can have
-//! at most `BUDGET` nodes at a time. The arena grows in chunks of
+//! at most `BUDGET` nodes at a time, and `MAX_MAPPED` more for its mappings of
+//! memory objects. The arena grows in chunks of
 //! `CHUNK_NODES` nodes, allocated outside the lock, up to `MAX_CHUNKS`, and an
-//! empty chunk is given back. No allocation happens under a lock.
+//! empty chunk is given back. No allocation happens under a lock. Ordinary
+//! programs cannot take the last `RESERVED_NODES` nodes, so Toren's own
+//! services and the kernel go on working, whatever the programs do.
 //!
 //! **Generations.** A node's generation only grows. When an empty chunk is
 //! given back, the arena remembers one past the highest generation it held
@@ -33,17 +36,22 @@
 use crate::sync::Mutex;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use crate::mm::frame::Account;
 use crate::mm::tryarc::TryArc;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// Entries per process table, index 0 unused (handle 0 is never valid).
 pub const TABLE_SLOTS: usize = 256;
-/// Nodes a process may have created at the same time.
+/// Nodes a process may have created at the same time, those of its mappings not counted.
 pub const BUDGET: u32 = 255;
+/// Mappings of memory objects that a process may have at the same time. Each has a node.
+pub const MAX_MAPPED: u32 = 1024;
 /// Deepest allowed derivation chain (requirement 3 in CAPABILITIES.md).
 pub const MAX_DEPTH: u8 = 64;
 const CHUNK_NODES: usize = 64;
-const MAX_CHUNKS: usize = 128;
+const MAX_CHUNKS: usize = 256;
+/// Nodes that ordinary programs cannot take.
+const RESERVED_NODES: usize = MAX_CHUNKS * CHUNK_NODES / 4;
 const REVOKE_BATCH: usize = 64;
 const NONE: u32 = u32::MAX;
 /// Generation of a node that may never be used again.
@@ -292,11 +300,12 @@ pub enum CapError {
 /// What a process is charged with (creator pays).
 pub struct Budget {
     used: AtomicU32,
+    most: u32,
 }
 
 impl Budget {
-    pub const fn new() -> Budget {
-        Budget { used: AtomicU32::new(0) }
+    pub const fn new(most: u32) -> Budget {
+        Budget { used: AtomicU32::new(0), most }
     }
 
     pub fn used(&self) -> u32 {
@@ -305,7 +314,7 @@ impl Budget {
 
     fn charge(&self) -> bool {
         let mut u = self.used.load(Ordering::Acquire);
-        while u < BUDGET {
+        while u < self.most {
             match self.used.compare_exchange_weak(u, u + 1, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => return true,
                 Err(now) => u = now,
@@ -364,19 +373,20 @@ const FREE_NODE: Node = Node {
 
 struct Chunk {
     nodes: [Node; CHUNK_NODES],
-    /// Live and retired nodes.
-    used: usize,
 }
 
 struct Arena {
     chunks: [Option<Box<Chunk>>; MAX_CHUNKS],
+    /// Live and retired nodes in each chunk. Here and not in the chunks, so that a search for a free
+    /// node reads only a few cache lines.
+    used: [u8; MAX_CHUNKS],
     /// First generation for a new chunk in each slot (see "Generations").
     gen_base: [u32; MAX_CHUNKS],
     /// Nodes in use, all chunks.
     live: usize,
 }
 
-static ARENA: Mutex<Arena> = Mutex::new(Arena { chunks: [const { None }; MAX_CHUNKS], gen_base: [0; MAX_CHUNKS], live: 0 });
+static ARENA: Mutex<Arena> = Mutex::new(Arena { chunks: [const { None }; MAX_CHUNKS], used: [0; MAX_CHUNKS], gen_base: [0; MAX_CHUNKS], live: 0 });
 
 impl Arena {
     fn node(&self, i: u32) -> Option<&Node> {
@@ -395,12 +405,16 @@ impl Arena {
     }
 
     /// A free slot in an existing chunk, or the index of an empty chunk slot
-    /// (`Err`) that a new chunk could fill.
-    fn free_slot(&self) -> Result<u32, Option<usize>> {
+    /// (`Err`) that a new chunk could fill. Neither if the node is for an
+    /// `ordinary` program and only the reserved ones are left.
+    fn free_slot(&self, ordinary: bool) -> Result<u32, Option<usize>> {
+        if ordinary && self.live >= MAX_CHUNKS * CHUNK_NODES - RESERVED_NODES {
+            return Err(None);
+        }
         let mut empty = None;
-        for (ci, c) in self.chunks.iter().enumerate() {
+        for (ci, (c, &used)) in self.chunks.iter().zip(&self.used).enumerate() {
             match c {
-                Some(c) if c.used < CHUNK_NODES => {
+                Some(c) if (used as usize) < CHUNK_NODES => {
                     let si = c.nodes.iter().position(|n| n.object.is_none() && n.generation != RETIRED).expect("cap: chunk count wrong");
                     return Ok((ci * CHUNK_NODES + si) as u32);
                 }
@@ -422,7 +436,7 @@ impl Arena {
         }
         let generation = self.node_mut(i).generation;
         *self.node_mut(i) = Node { generation, ..node };
-        self.chunks[i as usize / CHUNK_NODES].as_mut().expect("cap: chunk").used += 1;
+        self.used[i as usize / CHUNK_NODES] += 1;
         self.live += 1;
     }
 
@@ -478,15 +492,15 @@ impl Arena {
         n.revoking = 0;
         self.live -= 1;
         let ci = i as usize / CHUNK_NODES;
-        let chunk = self.chunks[ci].as_mut().expect("cap: chunk");
         if !retired {
-            chunk.used -= 1;
+            self.used[ci] -= 1;
         }
         // Give an empty chunk back (dropped outside the lock), so the arena
         // only holds memory while capabilities exist. The next chunk in this
         // slot starts above every generation this one handed out.
         let mut give_back = None;
-        if chunk.used == 0 {
+        if self.used[ci] == 0 {
+            let chunk = self.chunks[ci].as_ref().expect("cap: chunk");
             let top = chunk.nodes.iter().map(|n| n.generation).max().unwrap_or(0);
             if top < RETIRED - 1 {
                 self.gen_base[ci] = top + 1;
@@ -564,34 +578,34 @@ impl Table {
         }
         let object = build(object)?;
         loop {
-            if !reserve() {
+            if !reserve(self.ordinary) {
                 return Err(CapError::NoMemory);
             }
-            if !self.budget.charge() {
+            if !self.mappings.charge() {
                 release_spare();
                 return Err(CapError::NoMemory);
             }
             let mut a = ARENA.lock();
             let Some(n) = a.get(e.node, e.node_gen) else {
                 drop(a);
-                self.budget.refund();
+                self.mappings.refund();
                 release_spare();
                 return Err(CapError::Revoked);
             };
             let (parent, depth) = (n.parent, n.depth);
             if revoking_above(&a, e.node) {
                 drop(a);
-                self.budget.refund();
+                self.mappings.refund();
                 release_spare();
                 return Err(CapError::Revoked);
             }
-            let Ok(i) = a.free_slot() else {
+            let Ok(i) = a.free_slot(self.ordinary) else {
                 // Another CPU took the free node `reserve` made: again.
                 drop(a);
-                self.budget.refund();
+                self.mappings.refund();
                 continue;
             };
-            let node = Node { object: Some(object.clone()), rights: need, flags: 0, depth, charged: Some(self.budget.clone()), origin: self.owner, ..FREE_NODE };
+            let node = Node { object: Some(object.clone()), rights: need, flags: 0, depth, charged: Some(self.mappings.clone()), origin: self.owner, ..FREE_NODE };
             a.insert(i, node);
             if parent != NONE {
                 a.link_child(parent, i);
@@ -623,9 +637,9 @@ fn release_spare() {
         let chunk = {
             let mut a = ARENA.lock();
             let found = (0..MAX_CHUNKS).find_map(|ci| {
-                let c = a.chunks[ci].as_ref()?;
+                let c = a.chunks[ci].as_ref().filter(|_| a.used[ci] == 0)?;
                 let top = c.nodes.iter().map(|n| n.generation).max().unwrap_or(0);
-                (c.used == 0 && top < RETIRED - 1).then_some((ci, top))
+                (top < RETIRED - 1).then_some((ci, top))
             });
             let Some((ci, top)) = found else { return };
             a.gen_base[ci] = top + 1;
@@ -636,30 +650,29 @@ fn release_spare() {
 }
 
 /// Make sure the arena has a free node, allocating a chunk outside the lock
-/// if needed. `false` = no memory or the arena is at its maximum.
-fn reserve() -> bool {
+/// if needed. `false` = no memory or the arena is at its maximum, which is lower for an `ordinary` program.
+fn reserve(ordinary: bool) -> bool {
     loop {
-        match ARENA.lock().free_slot() {
+        match ARENA.lock().free_slot(ordinary) {
             Ok(_) => return true,
             Err(None) => return false,
             Err(Some(_)) => (),
         }
         // Built in place: a chunk is several KiB, too much for the kernel
         // stack (and a copy).
-        // SAFETY: every node and `used` are written.
+        // SAFETY: every node is written.
         let chunk = unsafe {
             crate::mm::try_box_init(|p: *mut Chunk| {
                 let nodes = core::ptr::addr_of_mut!((*p).nodes).cast::<Node>();
                 for i in 0..CHUNK_NODES {
                     nodes.add(i).write(FREE_NODE);
                 }
-                core::ptr::addr_of_mut!((*p).used).write(0);
             })
         };
         let Some(mut chunk) = chunk else { return false };
         let spare = {
             let mut a = ARENA.lock();
-            match a.free_slot() {
+            match a.free_slot(ordinary) {
                 Ok(_) => Some(chunk),
                 Err(None) => Some(chunk),
                 Err(Some(ci)) => {
@@ -700,6 +713,10 @@ pub struct Table {
     /// On the heap, so a `Process` stays small.
     entries: Box<Mutex<[Entry; TABLE_SLOTS]>>,
     budget: TryArc<Budget>,
+    /// The same for its mappings.
+    mappings: TryArc<Budget>,
+    /// It belongs to an ordinary program, for which some nodes are out of reach.
+    ordinary: bool,
     /// The process this table belongs to (0 = the kernel), recorded as the
     /// origin of the capabilities it creates.
     owner: u64,
@@ -749,16 +766,21 @@ impl Table {
         Self::with_owner(0)
     }
 
-    /// A new, empty table for process `owner`, or `NoMemory`.
+    /// A new, empty table for `owner`, a process of Toren's own or the kernel, or `NoMemory`.
     pub fn with_owner(owner: u64) -> Result<Table, CapError> {
+        Self::for_process(owner, Account::Trusted)
+    }
+
+    /// A new, empty table for process `owner`, whose memory is for `account`, or `NoMemory`.
+    pub fn for_process(owner: u64, account: Account) -> Result<Table, CapError> {
         // Built in place (3 KiB: too much for the kernel stack).
         // SAFETY: the whole mutex is written.
         let entries = unsafe { crate::mm::try_box_init(|p: *mut Mutex<[Entry; TABLE_SLOTS]>| p.write(EMPTY_TABLE)) }.ok_or(CapError::NoMemory)?;
-        let budget = TryArc::new(Budget::new()).map_err(|_| CapError::NoMemory)?;
-        Ok(Table { entries, budget, owner })
+        let budget = |most| TryArc::new(Budget::new(most)).map_err(|_| CapError::NoMemory);
+        Ok(Table { entries, budget: budget(BUDGET)?, mappings: budget(MAX_MAPPED)?, ordinary: account == Account::Apps, owner })
     }
 
-    /// Nodes this process has created that still exist.
+    /// Nodes this process has created that still exist, those of its mappings not counted.
     pub fn budget_used(&self) -> u32 {
         self.budget.used()
     }
@@ -815,7 +837,7 @@ impl Table {
     }
 
     fn try_insert_node_once(&self, node: Node, parent: Option<(u32, u32)>) -> Result<u32, Retry> {
-        if !reserve() {
+        if !reserve(self.ordinary) {
             return Err(Retry::Fail(CapError::NoMemory));
         }
         let mut entries = self.entries.lock();
@@ -833,7 +855,7 @@ impl Table {
                 return Err(Retry::Fail(CapError::Revoked));
             }
         }
-        let Ok(i) = a.free_slot() else {
+        let Ok(i) = a.free_slot(self.ordinary) else {
             drop(a);
             self.budget.refund();
             return Err(Retry::Again(node));

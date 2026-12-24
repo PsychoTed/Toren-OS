@@ -244,6 +244,18 @@ pub fn completion(dw: [u32; 4]) -> Completion {
     }
 }
 
+/// The completion queue entry that `dword` reads, once the controller has written it: `None` while
+/// the entry still has the phase of the queue's previous lap. The dword with the phase is read
+/// first. Read last, it could be new beside older dwords, if the controller writes the entry in
+/// between (DOS-223). `dword` must keep its reads in order.
+pub fn poll_completion(phase: bool, mut dword: impl FnMut(u64) -> u32) -> Option<Completion> {
+    let last = dword(12);
+    if completion([0, 0, 0, last]).phase != phase {
+        return None;
+    }
+    Some(completion([dword(0), dword(4), dword(8), last]))
+}
+
 /// The controller as Identify Controller describes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Controller {
@@ -469,6 +481,23 @@ mod tests {
         let c = completion([0, 0, 0, (1 << 31) | (0x80 << 17) | 0x0001_0002]);
         assert_eq!((c.phase, c.status), (true, 0x80));
         assert!(!completion([0, 0, 0, 2]).phase);
+    }
+
+    /// The controller may write the entry between any two reads of it (DOS-223).
+    #[test]
+    fn a_completion_is_never_half_read() {
+        let old = [0, 0, 0, 0];
+        let new = [5, 0, 0x0001_0003, 0x0001_0009];
+        for written_after in 0..=4 {
+            let mut reads = 0;
+            let entry = poll_completion(true, |offset| {
+                let entry = if reads < written_after { old } else { new };
+                reads += 1;
+                entry[offset as usize / 4]
+            });
+            let expected = (written_after == 0).then(|| completion(new));
+            assert_eq!(entry, expected, "written after {written_after} reads");
+        }
     }
 
     fn page() -> Box<[u8; 4096]> {

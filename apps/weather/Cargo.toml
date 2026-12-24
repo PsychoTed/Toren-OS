@@ -15,6 +15,7 @@ test-server = ["toren-weather/test-server"]
 [dependencies]
 toren-gui = { path = "../../gui", default-features = false, features = ["app", "bundled-font"] }
 toren-i18n = { path = "../../gui/i18n" }
+toren-time = { path = "../../user/toren-time" }
 toren-weather = { path = "../../user/toren-weather" }
 
 [target.'cfg(target_os = "none")'.dependencies]

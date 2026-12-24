@@ -88,3 +88,18 @@ more-options = More options
 # A check box. The clock inside the computer that runs while it is off.
 hardware-clock = This computer's own clock shows local time
 hardware-clock-hint = Choose this if you also run Windows here. It only matters until Toren has got the time from the network.
+
+# The page about the language and the keyboard layout. `language` is the button that opens it.
+language = Language
+language-and-keyboard = Language and keyboard
+# Above a button for each language, with its own name.
+language-hint = The language of Toren's texts:
+# Above a button for each layout.
+keyboard-hint = The keyboard layout:
+keyboard-us = US English
+keyboard-swedish = Swedish
+# $text is what the user has typed, and | marks where the next letter comes.
+keyboard-try = Type here to try the keyboard: { $text }|
+language-kept = Your choices are remembered after a restart when Toren is installed on a disk.
+keyboard-password = An encrypted disk may use another layout where you type its password at start.
+language-not-saved = The choice could not be saved. Try again.
