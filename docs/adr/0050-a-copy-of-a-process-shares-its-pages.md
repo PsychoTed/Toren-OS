@@ -69,7 +69,9 @@ of the memory is never written again, and often the copy is replaced by another 
   promises for all owners, and the second finds it done. A process that is copied meanwhile is counted either before or
   after, and pays for itself if after. A page table never says that a program may write before the promise is there.
 - **The right is taken away again.** The promise stays until the owners let go of the page: the others may still have the right.
-- **The highest number of owners is 70** (100 before there were two kinds). One more, and `process_clone` fails with `NO_MEMORY`. The number never wraps. The byte has either a
+- **The highest number of owners is 70** (100 before there were two kinds). The number never wraps. The next copy
+  of the program gets a page of its own at once, and `process_clone` fails with `NO_MEMORY` only if there is no memory for that (before, it
+  always failed there). Linux programs that share a service are at most 64 today, which comes first. The byte has either a
   free block, an allocated block, or a shared page with its number of owners, as separate ranges of values.
 - **Two owners that write at the same time, or one that ends while the other writes.** The number of owners, the copy and the giving back of
   a page all happen under the frame allocator's lock. The one that finds itself alone there keeps the page, and nobody else can get it.

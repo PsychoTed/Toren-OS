@@ -146,7 +146,18 @@ pub fn test_copy_limits() -> bool {
     c.that("one page", one.map_new(X, 1, MapFlags::RW, LIMIT).is_ok() && set(&one, 0, 5));
     let copies: Vec<_> = (1..frame::MAX_OWNERS).map_while(|_| one.copy(LIMIT).ok()).collect();
     c.that("many owners", copies.len() == usize::from(frame::MAX_OWNERS) - 1);
-    c.that("one too many", matches!(one.copy(LIMIT), Err(MapNewError::NoMemory)));
+    // The next one gets a page of its own at once.
+    let before = frame::promised();
+    let Ok(extra) = one.copy(LIMIT) else { return false };
+    c.that("one too many", phys(&extra, 0) != phys(&one, 0) && word(&extra, 0) == Some(5) && frame::promised() == before);
+    c.that("the extra writes", set(&extra, 0, 99) && word(&one, 0) == Some(5) && word(&copies[0], 0) == Some(5));
+    drop(extra);
+    // Not without memory for it.
+    {
+        let mut rest = frame::Promise::new(frame::Account::Apps);
+        c.that("all but the tables", rest.add(frame::available(frame::Account::Apps)));
+        c.that("no page for it", one.copy(LIMIT).is_err() && frame::promised() == before + rest.pages());
+    }
     c.that("each its own", copies.iter().zip(6..).all(|(s, i)| set(s, 0, i)) && word(&one, 0) == Some(5));
     c.that("and nobody else's", copies.iter().zip(6..).all(|(s, i)| word(s, 0) == Some(i)));
     c.that("room again", one.copy(LIMIT).is_ok());
@@ -216,9 +227,18 @@ pub fn test_copy_read_only() -> bool {
     // As many owners as can be counted, and one more. Then all of them get the right to write.
     let copies: Vec<_> = (1..frame::MAX_OWNERS).map_while(|_| f.copy(LIMIT).ok()).collect();
     c.that("many owners", copies.len() == usize::from(frame::MAX_OWNERS) - 1 && more() == 0);
-    c.that("one too many", matches!(f.copy(LIMIT), Err(MapNewError::NoMemory)));
+    let Ok(extra) = f.copy(LIMIT) else { return false };
+    c.that("one too many", phys(&extra, 0) != phys(&f, 0) && word(&extra, 0) == Some(5) && more() == 0);
+    c.that("still code", extra.touch(at(0), false, true) && !set(&extra, 0, 1));
+    // The extra page is shared as any other.
+    let Ok(next) = extra.copy(LIMIT) else { return false };
+    c.that("shared again", phys(&extra, 0) == phys(&next, 0) && more() == 0);
+    c.that("its own data", extra.protect(at(0), 1, Access::ReadWrite).is_ok() && more() == 1 && set(&extra, 0, 9) && word(&next, 0) == Some(5) && word(&f, 0) == Some(5));
+    drop((extra, next));
     c.that("all open", copies.iter().all(|s| s.protect(at(0), 1, Access::ReadWrite).is_ok()) && more() == u64::from(frame::MAX_OWNERS) - 1);
-    c.that("still one too many", matches!(f.copy(LIMIT), Err(MapNewError::NoMemory)));
+    let Ok(extra) = copies[0].copy(LIMIT) else { return false };
+    c.that("one too many that writes", phys(&extra, 0) != phys(&f, 0) && set(&extra, 0, 8) && more() == u64::from(frame::MAX_OWNERS) - 1);
+    drop(extra);
     c.that("all write", copies.iter().zip(6..).all(|(s, i)| set(s, 0, i)) && more() == 0 && word(&f, 0) == Some(5));
     drop((copies, b, e, f, g));
     c.that("the promises came back", frame::promised() == promised);

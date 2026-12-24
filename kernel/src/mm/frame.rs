@@ -84,8 +84,7 @@ const COPIED_BY_2: u8 = ALLOC_TAIL + 1;
 const COPIED_BY_MAX: u8 = COPIED_BY_2 + (MAX_OWNERS - 2);
 const READ_BY_2: u8 = COPIED_BY_MAX + 1;
 const READ_BY_MAX: u8 = READ_BY_2 + (MAX_OWNERS - 2);
-/// The most that there is room for before the values below. A Linux program and those that it starts are 64
-/// processes at most.
+/// The most that there is room for before the values below. One more gets a page of its own (`copy_of`).
 pub const MAX_OWNERS: u8 = 70;
 const ACPI_PENDING: u8 = 0xFC;
 const BOOTLOADER_PENDING: u8 = 0xFD;
@@ -176,6 +175,16 @@ static BUDDY: Mutex<Buddy> = Mutex::new(Buddy::empty());
 
 fn node(pfn: u64) -> *mut Node {
     phys_to_virt(pfn * PAGE_SIZE) as *mut Node
+}
+
+/// What `share` did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Shared {
+    Yes,
+    /// Nothing: the page has `MAX_OWNERS`. The next one needs a page of its own (`copy_of`).
+    Full,
+    /// Nothing: there is no memory for the copy that a write may need.
+    NoMemory,
 }
 
 /// What kind of page an owner has let go of (`Buddy::leave`).
@@ -290,23 +299,23 @@ impl Buddy {
     }
 
     /// One more owner for the allocated page `pfn`. If the owners may write (`writes`), or some owner of the page
-    /// may already, a page is promised for when one of them does (`own`). False, and nothing changed, if that cannot
-    /// be promised, or if the page has all the owners that can be counted.
-    fn share(&mut self, pfn: u64, writes: bool) -> bool {
+    /// may already, a page is promised for when one of them does (`own`).
+    fn share(&mut self, pfn: u64, writes: bool) -> Shared {
         let shared = match self.meta(pfn) {
             ONE_OWNER if writes => COPIED_BY_2,
             ONE_OWNER => READ_BY_2,
-            COPIED_BY_MAX | READ_BY_MAX => return false,
+            COPIED_BY_MAX | READ_BY_MAX => return Shared::Full,
             m @ COPIED_BY_2..=COPIED_BY_MAX => m + 1,
             // An owner that may write has asked `let_write`.
             m @ READ_BY_2..=READ_BY_MAX if !writes => m + 1,
-            _ => return false,
+            // Not a page that programs share. The copy of the program is refused.
+            _ => return Shared::NoMemory,
         };
-        let ok = shared >= READ_BY_2 || self.promise(1, Account::Apps);
-        if ok {
-            self.set_meta(pfn, shared);
+        if shared < READ_BY_2 && !self.promise(1, Account::Apps) {
+            return Shared::NoMemory;
         }
-        ok
+        self.set_meta(pfn, shared);
+        Shared::Yes
     }
 
     fn is_shared(&self, pfn: u64) -> bool {
@@ -864,13 +873,20 @@ pub fn free_block(block: PhysicalBlock) {
 }
 
 /// One more owner for a page that was handed out with `into_raw`: each gives it back with `free_raw`.
-/// `writes`: the owner that shares it may write to it, and so may the new one, but only after `own`. False, and
-/// nothing changed, if there is no memory for the copy that may be needed then, or if the page has `MAX_OWNERS`.
-///
+/// `writes`: the owner that shares it may write to it, and so may the new one, but only after `own`.
 /// Without `writes`, each owner has to ask `let_write` before it may.
 #[must_use]
-pub fn share(phys: u64, writes: bool) -> bool {
+pub fn share(phys: u64, writes: bool) -> Shared {
     BUDDY.lock().share(phys / PAGE_SIZE, writes)
+}
+
+/// A page with the contents of the one at `phys`, for one more owner when `share` says `Full`. `None` if there is no
+/// memory for it. The caller sees to it that nobody writes to the page meanwhile, and that it is not freed.
+pub fn copy_of(phys: u64) -> Option<PhysicalBlock> {
+    let copy = alloc_block_for(Account::Apps, 0)?;
+    // SAFETY: nobody else has the new page yet, and the caller answers for the old one.
+    unsafe { core::ptr::copy_nonoverlapping(phys_to_virt(phys), phys_to_virt(copy.phys), PAGE_SIZE as usize) };
+    Some(copy)
 }
 
 /// How many pages `let_write` needs for the page at `phys`, if nobody else shares it or lets go of it meanwhile.
