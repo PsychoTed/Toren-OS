@@ -35,6 +35,53 @@ fn group() -> Near {
     Near(Rc::new(RefCell::new(group)), 0)
 }
 
+/// One program takes all the shared memory that it can get. It is refused at some point, and the others go on.
+#[test]
+fn a_greedy_program() {
+    let near = group();
+    near.0.borrow_mut().set_capabilities(100);
+    let mut parent = Member::new(near.clone(), PID);
+    let (pid, process) = parent.fork(Vec::new()).unwrap();
+    let mut child = Member::new(Near(near.0.clone(), process), pid);
+    let take_all = |member: &mut Member<Near>| {
+        let take = || {
+            let file = member.create_memory(0, 0, 0).unwrap();
+            member.write_file(file, 0, b"x").map(|_| file)
+        };
+        let mut got = Vec::new();
+        let refused =
+            core::iter::repeat_with(take).find_map(|file| file.map(|file| got.push(file)).err());
+        assert_eq!(refused, Some(HostError::NoMemory));
+        got
+    };
+    // 40 pieces next to the two processes and the room for more of them.
+    let greedy = take_all(&mut child);
+    assert_eq!(greedy.len(), 30);
+    // What it holds, it can use.
+    assert_eq!(child.write_file(greedy[0], 1, b"y"), Ok(1));
+    let map = |process, file| {
+        let mut group = near.0.borrow_mut();
+        group
+            .map_memory(process, file, 0, 1, true)
+            .map(|_| ())
+            .err()
+    };
+    let file = parent.create_memory(0, 0, 0).unwrap();
+    assert_eq!(map(0, file), None);
+    let too_much = child.create_memory(0, 0, 0).unwrap();
+    assert_eq!(map(process, too_much), Some(HostError::NoMemory));
+    assert!(near.0.borrow_mut().create_window_text("keys").is_ok());
+    // When both have what they can get, there is still room for new processes, but not without end.
+    take_all(&mut parent);
+    let started = core::iter::repeat_with(|| parent.fork(Vec::new())).take_while(Result::is_ok);
+    assert_eq!(started.count(), 10);
+    assert_eq!(parent.fork(Vec::new()), Err(HostError::NoMemory));
+    // What the greedy one had is free when it ends.
+    near.0.borrow_mut().process_ended(process);
+    assert!(parent.fork(Vec::new()).is_ok());
+    assert!(!take_all(&mut parent).is_empty());
+}
+
 /// A child that is taken back leaves nothing, whatever it and the program that it started have done.
 #[test]
 fn a_child_that_is_taken_back() {

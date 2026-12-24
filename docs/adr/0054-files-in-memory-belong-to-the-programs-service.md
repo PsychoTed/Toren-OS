@@ -21,6 +21,10 @@ has 33 MB for each picture, and most programs have two or three.
    them, so each program knows without asking whether to go to that service or to the file service.
 2. **They count in that service's memory.** A program that takes too much gets `ENOMEM`, as do the others that the same command started.
    Nobody else notices anything, and all of it is gone when the command ends.
+   *Added:* a file is one or more pieces of memory, and each costs the service two of its capabilities. It has a limited number of
+   those, and needs some of them to receive requests at all (DOS-275). So it refuses new pieces while there is still room for itself
+   and for new processes. The pieces count for the process that made the file, and nobody gets more than three times what is
+   left for the others: a program that takes all it can gets three quarters, the next one three quarters of the rest.
 3. **They are never on the disk.** What a program shows in a window is nobody else's business, and writing it would wear the disk.
 4. **A file is made of pieces**, memory objects of 64 KiB to 32 MiB, each as long as what the program maps or writes. A picture is one piece.
    What a file grows by is a new one, so programs keep the pages that they have. A process can map 1024 objects (128 before

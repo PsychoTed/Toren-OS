@@ -46,6 +46,8 @@ struct Piece<M> {
 }
 
 struct File<M> {
+    /// The process that made it, which its pieces count for.
+    maker: Option<u32>,
     /// How often programs hold it.
     holds: u32,
     size: u64,
@@ -65,11 +67,18 @@ impl<M: Memory> File<M> {
     }
 
     /// The same, made if it is not there. A new one goes on to `end` if it can, and to `wish` if there is
-    /// room for that.
-    fn make(&mut self, at: u64, end: u64, wish: u64) -> Result<(u64, &mut Piece<M>), HostError> {
+    /// room for that. `may` is how many more the file may get.
+    fn make(
+        &mut self,
+        at: u64,
+        end: u64,
+        wish: u64,
+        may: &mut usize,
+    ) -> Result<(u64, &mut Piece<M>), HostError> {
         let start = match self.piece(at) {
             Some((start, _)) => start,
             None => {
+                *may = may.checked_sub(1).ok_or(HostError::NoMemory)?;
                 let start = at.saturating_sub(at % STEP);
                 let next = self.pieces.range(at..).next().map_or(u64::MAX, |(s, _)| *s);
                 // The next one starts at a multiple of `STEP` too.
@@ -110,7 +119,18 @@ impl<M: Memory> File<M> {
         Ok(len)
     }
 
-    fn write(&mut self, offset: u64, data: &[u8]) -> Result<usize, HostError> {
+    /// Whether all of it is in pieces.
+    fn has(&self, mut at: u64, end: u64) -> bool {
+        while at < end {
+            match self.piece(at) {
+                Some((start, piece)) => at = start.saturating_add(piece.len),
+                None => return false,
+            }
+        }
+        true
+    }
+
+    fn write(&mut self, offset: u64, data: &[u8], mut may: usize) -> Result<usize, HostError> {
         let end = offset.saturating_add(data.len() as u64);
         if end > i64::MAX as u64 {
             return Err(HostError::TooLarge);
@@ -125,7 +145,7 @@ impl<M: Memory> File<M> {
         let wish = end.max(offset.saturating_add(half));
         let (mut at, mut rest) = (offset, data);
         while !rest.is_empty() {
-            let (start, piece) = match self.make(at, end, wish) {
+            let (start, piece) = match self.make(at, end, wish, &mut may) {
                 Ok(made) => made,
                 Err(_) if at > offset => break,
                 Err(e) => return Err(e),
@@ -189,6 +209,8 @@ fn zero(memory: &impl Memory, range: Range<u64>) -> Result<(), HostError> {
 pub struct Memories<M> {
     files: BTreeMap<Node, File<M>>,
     made: u64,
+    /// How many pieces there can be in all files together.
+    most: usize,
 }
 
 impl<M> Default for Memories<M> {
@@ -196,6 +218,7 @@ impl<M> Default for Memories<M> {
         Memories {
             files: BTreeMap::new(),
             made: 0,
+            most: usize::MAX,
         }
     }
 }
@@ -206,11 +229,42 @@ impl<M: Memory> Memories<M> {
         self.files.is_empty()
     }
 
-    /// An empty file, held once.
-    pub fn create(&mut self, permissions: u16, seals: u32, now: u64) -> Node {
+    /// From now on. Those that are there stay.
+    pub fn set_most(&mut self, pieces: usize) {
+        self.most = pieces;
+    }
+
+    /// How many pieces there are.
+    pub fn pieces(&self) -> usize {
+        self.files.values().map(|file| file.pieces.len()).sum()
+    }
+
+    /// How many more the files of `maker` may get. Nobody gets more than three times what is left for the others, so
+    /// one that takes all it can never takes everything.
+    fn may_make(&self, maker: Option<u32>) -> usize {
+        let own = self.files.values().filter(|file| file.maker == maker);
+        let own: usize = own.map(|file| file.pieces.len()).sum();
+        let left = self.most.saturating_sub(self.pieces());
+        left.saturating_mul(3).saturating_sub(own).div_ceil(4)
+    }
+
+    /// The same for the maker of this file, or 0 if it has everything from `at` to `end`.
+    fn may_grow(&self, node: Node, at: u64, end: u64) -> Result<usize, HostError> {
+        let file = self.files.get(&node).ok_or(HostError::NotFound)?;
+        let has_all = file.has(at, end);
+        Ok(if has_all {
+            0
+        } else {
+            self.may_make(file.maker)
+        })
+    }
+
+    /// An empty file, held once. `maker` is the process that it is for, `None` for the group itself.
+    pub fn create(&mut self, maker: Option<u32>, permissions: u16, seals: u32, now: u64) -> Node {
         let node = MARK | self.made;
         self.made = self.made.wrapping_add(1);
         let file = File {
+            maker,
             holds: 1,
             size: 0,
             permissions,
@@ -257,7 +311,9 @@ impl<M: Memory> Memories<M> {
     }
 
     pub fn write(&mut self, node: Node, offset: u64, data: &[u8]) -> Result<usize, HostError> {
-        self.file(node)?.write(offset, data)
+        let end = offset.saturating_add(data.len() as u64);
+        let may = self.may_grow(node, offset, end)?;
+        self.file(node)?.write(offset, data, may)
     }
 
     pub fn set_size(&mut self, node: Node, size: u64) -> Result<(), HostError> {
@@ -296,14 +352,16 @@ impl<M: Memory> Memories<M> {
         len: u64,
         writable: bool,
     ) -> Result<(u64, u64, &mut M), HostError> {
+        let end = at.saturating_add(len);
+        // Only the first piece is wanted.
+        let mut may = self.may_grow(node, at, at.saturating_add(1))?;
         let file = self.file(node)?;
         // A program that had its pages before `F_SEAL_FUTURE_WRITE` keeps them, also in its children. The
         // library lets nobody map new ones.
         if writable && file.seals & raw::F_SEAL_WRITE != 0 {
             return Err(HostError::Sealed);
         }
-        let end = at.saturating_add(len);
-        let (start, piece) = file.make(at, end, end)?;
+        let (start, piece) = file.make(at, end, end, &mut may)?;
         Ok((start, piece.len, &mut piece.memory))
     }
 }
@@ -346,7 +404,7 @@ pub mod tests {
 
     fn one() -> (Memories<Bytes>, Node) {
         let mut files = Memories::default();
-        let node = files.create(0o777, 0, 5);
+        let node = files.create(None, 0o777, 0, 5);
         (files, node)
     }
 
@@ -395,6 +453,45 @@ pub mod tests {
     }
 
     #[test]
+    fn nobody_takes_every_piece() {
+        let mut files = Memories::<Bytes>::default();
+        files.set_most(40);
+        let take_all = |maker, files: &mut Memories<Bytes>| {
+            let mut got = 0;
+            loop {
+                let node = files.create(Some(maker), 0, 0, 0);
+                match files.write(node, 0, b"x") {
+                    Ok(_) => got += 1,
+                    Err(e) => {
+                        assert_eq!(e, HostError::NoMemory);
+                        files.release(node);
+                        return got;
+                    }
+                }
+            }
+        };
+        assert_eq!(take_all(1, &mut files), 30);
+        // What it has goes on working.
+        let first = MARK;
+        assert_eq!(files.write(first, 1, b"y"), Ok(1));
+        assert!(files.map(first, 0, 1, true).is_ok());
+        assert_eq!(files.write(first, STEP, b"y"), Err(HostError::NoMemory));
+        assert_eq!(
+            files.map(first, STEP, 1, true).err(),
+            Some(HostError::NoMemory)
+        );
+        // The next ones get something too, and it none of that.
+        assert_eq!(take_all(2, &mut files), 8);
+        assert_eq!(take_all(3, &mut files), 2);
+        assert_eq!(take_all(1, &mut files), 0);
+        assert_eq!(files.pieces(), 40);
+        // What one gives back is for the others.
+        files.release(first);
+        assert_eq!(take_all(1, &mut files), 0);
+        assert_eq!(take_all(4, &mut files), 1);
+    }
+
+    #[test]
     fn seals() {
         let (mut files, node) = one();
         files.write(node, 0, b"text").unwrap();
@@ -417,7 +514,7 @@ pub mod tests {
         assert_eq!(files.set_size(node, 2), Ok(()));
         assert_eq!(files.add_seals(node, 0), Err(HostError::Sealed));
         assert_eq!(files.seals(node), Ok(0b1111));
-        let node = files.create(0o666, raw::F_SEAL_EXEC, 0);
+        let node = files.create(None, 0o666, raw::F_SEAL_EXEC, 0);
         assert_eq!(files.set_permissions(node, 0o700), Err(HostError::Sealed));
         assert_eq!(files.set_permissions(node, 0o600), Ok(()));
     }
@@ -433,7 +530,7 @@ pub mod tests {
         // Somebody guesses numbers.
         files.hold(node);
         files.release(node);
-        assert_ne!(files.create(0, 0, 0), node);
+        assert_ne!(files.create(None, 0, 0, 0), node);
     }
 
     proptest! {
