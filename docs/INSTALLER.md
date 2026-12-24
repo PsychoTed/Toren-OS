@@ -91,8 +91,8 @@ it does not need to:
 
 ### Secure Boot
 
-(Since 2026-12-24 an ISO can be signed with a key of one's own, [BOOT.md](BOOT.md#secure-boot). The disk that it installs still needs Secure Boot
-off.)
+(Since 2026-12-24 an ISO can be signed with a key of one's own, [BOOT.md](BOOT.md#secure-boot), and the disk that it installs starts with Secure Boot on
+too. Tried in QEMU only.)
 
 Limine boots under Secure Boot only when its executable is signed with a key the firmware trusts
 (Limine `USAGE.md`). The Surface Pro 2 ships with only Microsoft's own key, without the

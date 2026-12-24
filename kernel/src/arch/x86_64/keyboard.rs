@@ -55,7 +55,14 @@ fn mouse_next() -> Option<bool> {
 pub fn inject(raw: crate::arch::RawInput) {
     match raw {
         crate::arch::RawInput::Key(b) => queue(b, false),
-        crate::arch::RawInput::Mouse(b) => queue(b, true),
+        crate::arch::RawInput::Mouse(b) => {
+            queue(b, true);
+            // The tests send three bytes for each packet. The wheel of a mouse that has one stands still.
+            static SENT: AtomicU32 = AtomicU32::new(0);
+            if SENT.fetch_add(1, Ordering::Relaxed) % 3 == 2 && crate::input::packet_has_wheel() {
+                queue(0, true);
+            }
+        }
     }
 }
 
@@ -73,6 +80,19 @@ pub fn raw_input() -> Option<crate::arch::RawInput> {
     read_scancode().map(RawInput::Key)
 }
 
+/// The next byte that answers a mouse command. `wanted` tells an answer from a key pressed just now, which comes
+/// from the same port: that one goes to the keyboard's queue.
+fn mouse_answer(wanted: impl Fn(u8) -> bool) -> Option<u8> {
+    for _ in 0..8 {
+        if !wait_read() { return None; }
+        // SAFETY: the i8042 ports; the status said that there is a byte.
+        let (status, byte) = unsafe { (inb(0x64), inb(0x60)) };
+        if status & 0x20 != 0 || wanted(byte) { return Some(byte); }
+        queue(byte, false);
+    }
+    None
+}
+
 /// Send `cmd` to the mouse (through the i8042) and wait for its ACK (0xFA).
 /// Before interrupts are on for the mouse, so the ACK is read here.
 fn mouse_command(cmd: u8) -> bool {
@@ -82,8 +102,20 @@ fn mouse_command(cmd: u8) -> bool {
         outb(0x64, 0xD4);
         if !wait_write() { return false; }
         outb(0x60, cmd);
-        wait_read() && inb(0x60) == 0xFA
     }
+    mouse_answer(|byte| byte == 0xFA) == Some(0xFA)
+}
+
+/// Ask for packets with a wheel: a mouse that has one takes these sample rates as the question, and then calls
+/// itself number 3 instead of 0 (Microsoft's IntelliMouse; every mouse knows the commands). The packets are then
+/// four bytes long.
+fn ask_for_wheel() -> bool {
+    [200, 100, 80].into_iter().all(|rate| mouse_command(0xF3) && mouse_command(rate))
+        && mouse_command(0xF2)
+        && mouse_answer(|byte| matches!(byte, 0 | 3)) == Some(3)
+        // The rate it had after 0xF6.
+        && mouse_command(0xF3)
+        && mouse_command(100)
 }
 
 /// Turn on the PS/2 mouse: aux port, its interrupt (IRQ 12), defaults and
@@ -93,7 +125,12 @@ fn enable_mouse(cfg: u8) {
     unsafe {
         if !wait_write() { return; }
         outb(0x64, 0xA8);
-        if !(mouse_command(0xF6) && mouse_command(0xF4) && wait_write()) { return; }
+        if !mouse_command(0xF6) { return; }
+        let wheel = ask_for_wheel();
+        // Without one the mouse may have stopped in the middle of the question: from the start again.
+        if !wheel && (drain_pending().is_err() || !mouse_command(0xF6)) { return; }
+        crate::input::mouse_has_wheel(wheel);
+        if !(mouse_command(0xF4) && wait_write()) { return; }
         outb(0x64, 0x60);
         if !wait_write() { return; }
         outb(0x60, (cfg | 0x02) & !0x20);

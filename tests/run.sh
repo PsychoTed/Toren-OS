@@ -683,8 +683,6 @@ run_case_once() {
         devices=(-device pcie-root-port,id=virtio-port
             -drive "if=none,id=tfs-disk,format=raw,file=$tfs_disk"
             -device virtio-blk-pci,bus=virtio-port,drive=tfs-disk,disable-legacy=on,disable-modern=off)
-        # Toren's PS/2 mouse has no wheel.
-        [[ "$name" = linux-windows ]] && devices+=(-device qemu-xhci,id=usb -device usb-mouse,bus=usb.0)
     fi
     local boot1_devices=()
     if [[ "$name" = tfs-disk-ahci* ]]; then

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The start menu that chooses between the two system slots of an installed disk (ADR-0058,
 //! step 2; docs/INSTALLER.md "Two system slots"). Shared with `#[path]` by the partition server,
-//! which changes the choice when a new version has worked, and by the installer.
+//! which changes the choice when a new version has worked, by the installer, and by the selector
+//! for Secure Boot (`boot/selector`), which reads only the first line.
 //!
 //! The EFI system partition (the "selector") holds only Limine, this menu as its `limine.conf`,
 //! and `toren/boot.conf`. The menu is a file of exactly one 512-byte sector, which a disk writes
@@ -56,6 +57,11 @@ impl Slot {
     fn partition(self) -> &'static str {
         ["3", "4"][self.index()]
     }
+
+    /// The same as a number.
+    pub fn partition_number(self) -> u32 {
+        [3, 4][self.index()]
+    }
 }
 
 /// What the slot that is not the usual one holds.
@@ -107,6 +113,19 @@ impl Menu {
         }
     }
 
+    /// What the person can start, the usual one first.
+    pub fn choices(self) -> [Option<(&'static str, Slot)>; 2] {
+        let other = match self.other {
+            Other::Nothing => None,
+            Other::Trial => Some("Toren OS, new version (not tried)"),
+            Other::Previous => Some("Toren OS, previous version"),
+        };
+        [
+            Some(("Toren OS", self.usual)),
+            other.map(|name| (name, self.usual.other())),
+        ]
+    }
+
     /// The menu file. Without a choice there is no waiting; the menu of the slot's own Limine
     /// comes next in any case, and has its waiting time.
     pub fn file(self) -> [u8; SECTOR] {
@@ -119,17 +138,13 @@ impl Menu {
             }
         };
         put(&[HEADER, self.usual.letter(), " ", self.word(), "\n"]);
-        let (wait, other) = match self.other {
-            Other::Nothing => ("0", None),
-            Other::Trial => ("3", Some("Toren OS, new version (not tried)")),
-            Other::Previous => ("3", Some("Toren OS, previous version")),
+        let wait = if self.other == Other::Nothing {
+            "0"
+        } else {
+            "3"
         };
         put(&["timeout: ", wait, "\n"]);
-        let entries = [
-            Some(("Toren OS", self.usual)),
-            other.map(|name| (name, self.usual.other())),
-        ];
-        for (name, slot) in entries.into_iter().flatten() {
+        for (name, slot) in self.choices().into_iter().flatten() {
             put(&["\n/", name, "\n    protocol: efi\n    path: boot("]);
             put(&[slot.partition(), "):/EFI/BOOT/BOOTX64.EFI\n"]);
         }

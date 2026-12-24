@@ -105,8 +105,9 @@ endif
 # An installed disk takes language and keyboard layout from toren/boot.conf (ADR-0028), which
 # the installer writes: the default entries leave them off the boot line, which would win. The file
 # lies in the disk's first partition, the selector, and not in the system slot (ADR-0058).
+# With Secure Boot, Limine refuses a file that is written on the machine: boot/selector hands it over (docs/BOOT.md).
 boot_conf_config = sed -e 's/^\(    cmdline:.*\)lang=en keymap=us */\1/' -e '/^    cmdline: *$$/d' \
-	-e '/^    path: boot():\/boot\/kernel$$/a\    module_path: boot(1):/toren/boot.conf'
+	$(if $(SECURE_BOOT_KEY),,-e '/^    path: boot():\/boot\/kernel$$/a\    module_path: boot(1):/toren/boot.conf')
 # Expand the `# apps` line of every boot entry into one module per app manifest.
 apps_config = awk -v apps="$(APP_PROGRAMS) $(APP_SERVICES)" '/^    \# apps: /{ n = split(apps, a, " "); \
 	for (i = 1; i <= n; i++) print "    module_path: boot():/boot/user/" a[i]; next } 1'
@@ -141,18 +142,45 @@ user: user-sse
 user-sse:
 	RUSTFLAGS='$(SSE_RUSTFLAGS)' cargo $(or $(SSE_CARGO),build) --locked --manifest-path user/Cargo.toml --release --target $(SSE_TARGET) $(addprefix -p ,$(SSE_PROGRAMS)) $(SSE_ARGS)
 
+# Secure Boot (docs/BOOT.md): with a key and its certificate (PEM files) the images start on a computer
+# that trusts that certificate. Without them they are as before.
+SECURE_BOOT_KEY ?=
+SECURE_BOOT_CERT ?=
+ifneq ($(if $(SECURE_BOOT_KEY),1),$(if $(SECURE_BOOT_CERT),1))
+$(error Set both SECURE_BOOT_KEY and SECURE_BOOT_CERT, or neither)
+endif
+# Limine 12 on those images: 11.4.1 gives the memory of a file with a hash back to the system, so
+# Toren loses its programs (docs/BOOT.md). The version is fixed by its SHA-256.
+SECURE_LIMINE_DIR := vendor/limine-12.12.0
+SECURE_LIMINE_URL := https://github.com/limine-bootloader/limine/releases/download/v12.12.0/limine-binary.tar.xz
+SECURE_LIMINE_SHA256 := 112c67884dcd7c9d3c2305fa039776915ac1bd7d3eb971cb3e744ebb9218ad30
+ISO_LIMINE := $(if $(SECURE_BOOT_KEY),$(SECURE_LIMINE_DIR),$(LIMINE_DIR))
+$(SECURE_LIMINE_DIR):
+	rm -rf $@.part
+	mkdir -p $@.part
+	curl -fsSL --retry 3 -o $@.part/binary.tar.xz $(SECURE_LIMINE_URL)
+	echo "$(SECURE_LIMINE_SHA256)  $@.part/binary.tar.xz" | sha256sum -c -
+	tar -xf $@.part/binary.tar.xz -C $@.part --strip-components=1
+	mv $@.part $@
+
+# The first program on a disk that is made with a key, instead of a Limine (ADR-0058).
+SELECTOR := boot/selector/target/x86_64-unknown-uefi/release/selector.efi
+.PHONY: selector
+selector:
+	cd boot/selector && cargo build --locked --release --target x86_64-unknown-uefi
+
 # What the installer writes on a disk (ADR-0058, step 2), laid out here on the build host as two
 # FAT32 images. The system, for one slot: Limine, limine.conf without the install and update
 # entries, the kernel and the user programs (not the installer). It is 109 MiB so that it fits in the
 # slots of a converted disk too (110 MiB, of which the last one is kept for a manifest). The
 # selector, for the EFI system partition: Limine, the menu that starts a slot, and boot.conf. The
 # installer replaces both of those files, so the menu here is only a place of the right size.
-esp-image: kernel user driver-vm-guest $(LIMINE_DIR)
+esp-image: kernel user driver-vm-guest $(ISO_LIMINE) $(if $(SECURE_BOOT_KEY),selector)
 	mkdir -p build
 	rm -f $(SYSTEM_IMAGE)
 	mformat -C -i $(SYSTEM_IMAGE) -T 223232 -h 64 -s 32 -c 2 -F -v TOREN-SYS ::
 	mmd -i $(SYSTEM_IMAGE) ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine ::/boot/user
-	mcopy -i $(SYSTEM_IMAGE) $(LIMINE_DIR)/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
+	mcopy -i $(SYSTEM_IMAGE) $(ISO_LIMINE)/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
 	awk '/^\//{ skip = ($$0 ~ /^\/(Install|Update) /) } !skip' "$(LIMINE_CONFIG)" | $(wallpaper_config) | $(apps_config) | $(boot_conf_config) > build/limine-disk.conf
 	mcopy -i $(SYSTEM_IMAGE) build/limine-disk.conf ::/boot/limine/limine.conf
 	mcopy -i $(SYSTEM_IMAGE) $(KERNEL) ::/boot/kernel
@@ -164,12 +192,19 @@ esp-image: kernel user driver-vm-guest $(LIMINE_DIR)
 	$(if $(DRIVER_VM),mmd -i $(SYSTEM_IMAGE) ::/licenses)
 	$(if $(DRIVER_VM),mcopy -i $(SYSTEM_IMAGE) $(addprefix $(DRIVER_VM)/,$(DRIVER_VM_GUEST)) ::/boot/user/)
 	$(if $(DRIVER_VM),mcopy -i $(SYSTEM_IMAGE) $(DRIVER_VM)/driver-vm-licenses.txt ::/licenses/driver-vm.txt)
+	$(if $(SECURE_BOOT_KEY),rm -rf build/slot-signed && mkdir -p build/slot-signed)
+	$(if $(SECURE_BOOT_KEY),mcopy -s -n -i $(SYSTEM_IMAGE) ::/boot ::/EFI build/slot-signed/)
+	$(if $(SECURE_BOOT_KEY),python3 -I tools/secure_boot.py slot build/slot-signed "$(SECURE_BOOT_KEY)" "$(SECURE_BOOT_CERT)")
+	$(if $(SECURE_BOOT_KEY),mcopy -o -i $(SYSTEM_IMAGE) build/slot-signed/boot/limine/limine.conf ::/boot/limine/limine.conf)
+	$(if $(SECURE_BOOT_KEY),mcopy -o -i $(SYSTEM_IMAGE) build/slot-signed/EFI/BOOT/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI)
+	$(if $(SECURE_BOOT_KEY),rm -rf build/slot-signed)
 	fsck.fat -n $(SYSTEM_IMAGE)
 	python3 -I tools/esp_sparse.py $(SYSTEM_IMAGE) $(SYSTEM_SPARSE)
 	rm -f $(SELECTOR_IMAGE)
 	mformat -C -i $(SELECTOR_IMAGE) -T 73728 -h 64 -s 32 -c 1 -F -v TOREN-ESP ::
 	mmd -i $(SELECTOR_IMAGE) ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine ::/toren
-	mcopy -i $(SELECTOR_IMAGE) $(LIMINE_DIR)/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
+	$(if $(SECURE_BOOT_KEY),python3 -I tools/secure_boot.py program $(SELECTOR) build/selector-signed.efi "$(SECURE_BOOT_KEY)" "$(SECURE_BOOT_CERT)")
+	mcopy -i $(SELECTOR_IMAGE) $(if $(SECURE_BOOT_KEY),build/selector-signed.efi,$(LIMINE_DIR)/BOOTX64.EFI) ::/EFI/BOOT/BOOTX64.EFI
 	printf '%-511s\n' '# The installer writes the start menu here.' > build/limine-selector.conf
 	mcopy -i $(SELECTOR_IMAGE) build/limine-selector.conf ::/boot/limine/limine.conf
 	python3 -I tools/boot_conf.py build/boot.conf
@@ -209,32 +244,11 @@ $(LIMINE_DIR):
 
 LIMINE_CONFIG ?= limine.conf
 
-# Secure Boot (docs/BOOT.md): with a key and its certificate (PEM files) the images start on a computer
-# that trusts that certificate. Without them they are as before.
-SECURE_BOOT_KEY ?=
-SECURE_BOOT_CERT ?=
-ifneq ($(if $(SECURE_BOOT_KEY),1),$(if $(SECURE_BOOT_CERT),1))
-$(error Set both SECURE_BOOT_KEY and SECURE_BOOT_CERT, or neither)
-endif
-# Limine 12 on those images: 11.4.1 gives the memory of a file with a hash back to the system, so
-# Toren loses its programs (docs/BOOT.md). The version is fixed by its SHA-256.
-SECURE_LIMINE_DIR := vendor/limine-12.12.0
-SECURE_LIMINE_URL := https://github.com/limine-bootloader/limine/releases/download/v12.12.0/limine-binary.tar.xz
-SECURE_LIMINE_SHA256 := 112c67884dcd7c9d3c2305fa039776915ac1bd7d3eb971cb3e744ebb9218ad30
-ISO_LIMINE := $(if $(SECURE_BOOT_KEY),$(SECURE_LIMINE_DIR),$(LIMINE_DIR))
-$(SECURE_LIMINE_DIR):
-	rm -rf $@.part
-	mkdir -p $@.part
-	curl -fsSL --retry 3 -o $@.part/binary.tar.xz $(SECURE_LIMINE_URL)
-	echo "$(SECURE_LIMINE_SHA256)  $@.part/binary.tar.xz" | sha256sum -c -
-	tar -xf $@.part/binary.tar.xz -C $@.part --strip-components=1
-	mv $@.part $@
-
 # pack_iso <iso root directory> <ISO file>: adds Limine, signs it if there is a key, and makes the ISO.
 define pack_iso
 	cp $(addprefix $(ISO_LIMINE)/,limine-bios.sys limine-bios-cd.bin limine-uefi-cd.bin) $(1)/boot/limine/
 	cp $(ISO_LIMINE)/BOOTX64.EFI $(ISO_LIMINE)/BOOTAA64.EFI $(1)/EFI/BOOT/
-	$(if $(SECURE_BOOT_KEY),python3 -I tools/secure_boot.py $(1) "$(SECURE_BOOT_KEY)" "$(SECURE_BOOT_CERT)")
+	$(if $(SECURE_BOOT_KEY),python3 -I tools/secure_boot.py iso $(1) "$(SECURE_BOOT_KEY)" "$(SECURE_BOOT_CERT)")
 	xorriso -as mkisofs -R -r -J \
 	   -b boot/limine/limine-bios-cd.bin -no-emul-boot -boot-load-size 4 -boot-info-table \
 	   -hfsplus -apm-block-size 2048 \

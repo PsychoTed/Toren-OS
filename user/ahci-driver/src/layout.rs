@@ -54,6 +54,7 @@ pub const SIG_ATAPI: u32 = 0xeb14_0101;
 pub const ATA_IDENTIFY: u8 = 0xec;
 pub const ATA_READ_DMA_EXT: u8 = 0x25;
 pub const ATA_WRITE_DMA_EXT: u8 = 0x35;
+pub const ATA_FLUSH_CACHE: u8 = 0xe7;
 pub const ATA_FLUSH_CACHE_EXT: u8 = 0xea;
 
 /// One DMA allocation of `DMA_PAGES`: page 0 holds the command list

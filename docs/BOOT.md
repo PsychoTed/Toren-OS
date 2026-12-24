@@ -2,7 +2,7 @@
 
 Status: design (planned for 0.8 "Secure update", [ROADMAP.md](ROADMAP.md)). Current Toren boots through Limine without
 an enforced verified boot chain. Two slots, a start on trial and signed update files are built ([INSTALLER.md](INSTALLER.md)).
-An ISO can be made for a computer with Secure Boot on ("Secure Boot" below). An installed disk cannot start that way yet.
+An ISO, and the disk that it installs, can be made for a computer with Secure Boot on ("Secure Boot" below).
 The signature format is stated in [CRYPTO.md](CRYPTO.md), the guarantees in [SECURITY_MODEL.md](SECURITY_MODEL.md).
 
 ## The chain
@@ -54,13 +54,29 @@ Without a key the ISO is the same as before.
 - **The key** is any RSA-2048 key with its certificate, which is what firmware in general accepts. Who keeps Toren's own is not
   decided. Toren has none, and no computer's firmware has been changed.
 
-**An installed disk needs Secure Boot off,** also when it was installed from a signed ISO. Two things are missing:
+**An installed disk.** `limine.conf` in the first partition says which slot is the usual one, and is written on the machine. No hash made at
+build time can cover it. So on a disk from an ISO with a key, the first program is not a Limine but Toren's own, `boot/selector` (decided by John,
+2026-12-24):
 
-1. *The selector.* Its `limine.conf` says which slot is the usual one, and is written on the machine. No hash made at build time can cover it,
-   and without a hash its Limine must not be signed. Not decided. Either a small UEFI program of our own replaces that Limine: it starts one of the
-   two slots, and the firmware checks the slot's Limine. Or all six possible menus are made and signed at build time, each with its own Limine.
-2. *`toren/boot.conf`* (language and keyboard layout). The slot's `limine.conf` loads it as a module, it is written on the machine, and Limine 12
-   refuses it without a hash. Toren has to read it in another way.
+- It reads only the first line of that file, which can name slot A or B and nothing else. The firmware loads that slot's Limine and checks
+  its signature. That Limine is signed with the hash of its own `limine.conf`, as on the ISO.
+- With one version on the disk it says nothing. With two it waits 3 seconds for a number, as the menu before it did.
+- If a slot is refused or missing, it says so and starts the other version after 10 seconds, if the menu has one.
+- If the line cannot be read, it asks, and starts nothing by itself. A person who holds the computer can choose the older of the two
+  versions by changing the line, but not start anything that is not signed.
+- The file, its place and what the installer, `update` and the partition server write are as before. A disk made without a key still has
+  Limine there, until the program has been tried on a real computer.
+
+**Language, keyboard layout and clock.** `toren/boot.conf` in the first partition is written on the machine too, and Limine 12 refuses a module without a
+hash. So the program hands the kernel the file's 512 bytes in a UEFI configuration table (`64520cbc-0a5c-4945-b2f4-5e965e715489`), without looking at them:
+
+- Anyone who holds the computer can write the file. The kernel takes three settings from it, each from a fixed list: `lang` (`en`, `sv`, `de`, `fr`), `keymap` (`us`, `se`) and
+  `time` (`off`). It ignores the rest, so the file can never be a kernel argument. The same holds for the file as a boot module, on a disk without Secure Boot.
+- The table's address comes from outside the kernel. The kernel (`kernel/src/boot_table.rs`) reads the firmware's tables only where the memory map says that a whole
+  table lies in memory kept for the firmware. If not, or if there is no file, Toren starts with the defaults: English, US.
+- The language and the keyboard layout on the boot line still win.
+
+*Not there yet:* the program does not count failed starts (0.8).
 
 **A shim signed by Microsoft** would make Toren start without anyone changing the keys in the firmware. As of December 2026: Microsoft signs with its
 2023 certificate only, since the one from 2011 expired in June 2026, so a computer that never got the new certificate refuses it

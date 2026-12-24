@@ -113,6 +113,7 @@ class Machine:
         ])
         try:
             self.wait(rb"toren:/>", 0, 150)
+            self.files_on_disk(first=name == "refused")
             self.keyboard(0)
             self.monitor = socket.socket(socket.AF_UNIX)
             self.monitor.settimeout(3)
@@ -145,6 +146,14 @@ class Machine:
 
     def keyboard(self, start):
         self.wait(rb"(?s)xhci-driver: keyboard input active.*report ring armed", start, 60)
+
+    def files_on_disk(self, first):
+        """The first boot makes the pool, the later ones mount it. Files in RAM or a new pool would lose /a.txt."""
+        expected = b"volume 'home' created on disk" if first else b"mounted TFS volume 'home' from disk"
+        lines = [line for line in self.text().split(b"\n") if re.match(rb"tfs-server: |part-server|Disk: |virtio-blk", line)]
+        if not any(expected in line for line in lines):
+            raise SystemExit(f"FAIL the log does not say \"{expected.decode()}\"; what it says of the disk:\n"
+                             f"{b'\n'.join(lines).decode(errors='replace')}")
 
     def command(self, command, pause=0.12):
         self.monitor.sendall(command.encode() + b"\n")
@@ -236,6 +245,10 @@ def main():
     with Machine(out, "refused", qemu, disk, files) as pc:
         start = pc.type("write /a.txt kept")
         pc.wait(rb"\ntoren:/> $", start, 30)
+        # So that a lost key here and a file lost later look different (DOS-271).
+        start = pc.type("cat /a.txt")
+        pc.wait(rb"\nkept\n", start, 30)
+        say("ok: the file is written")
         before = gpt_disk.outside_sha(disk, TFS)
         pc.refuse(None, rb"No USB stick has a file named toren\.update")
         pc.refuse("other-key", rb"the file is not signed with a key")

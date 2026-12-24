@@ -5,9 +5,11 @@
 Toren OS is an experimental hobby project in an early stage (0.x). **It provides no
 security guarantees today.** Programs and drivers run in user mode in their own address spaces and
 reach devices and services only through capabilities, and a disk can be installed encrypted. But there
-is no IOMMU isolation (every machine is in the Basic tier, where DMA-capable drivers are trusted), no
-page table isolation against Meltdown ([DOS-247](https://github.com/PsychoTed/Toren-OS/issues/756)) and
-no verified boot. Do not use it for anything that needs to be protected.
+is no IOMMU isolation (every machine is in the Basic tier, where DMA-capable drivers are trusted) and no
+verified boot, and the protections against leaks in the CPU cover only a part: Intel CPUs open to Meltdown
+run programs without the kernel in their page tables, but two threads of the same core are not kept apart
+([DOS-267](https://github.com/PsychoTed/Toren-OS/issues/858)). Do not use it for anything that needs to be
+protected.
 
 What works, what works partly and what is only planned:
 [Protections](docs/SECURITY_MODEL.md#protections-what-exists-today).
