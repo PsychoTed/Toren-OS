@@ -258,15 +258,51 @@ impl Shell {
     }
 
     /// `update [code]`: as `install`, in the "Update Toren OS" boot, where the same installer
-    /// replaces only the system. Refused here in every other boot, so that typing it in the
-    /// install boot never leads to a code that erases the disk.
+    /// replaces only the system. In an ordinary boot it installs the update file on a USB stick
+    /// (`updater`, ADR-0058 step 3). Refused in the install boot, so that typing it there never
+    /// leads to a code that erases the disk.
     pub(super) fn update(&mut self, args: &str) {
-        if self.boot != Boot::Update {
-            let text = self.t(Msg::UpdateElsewhere);
-            out!(self, "{text}\n");
-            return;
+        match self.boot {
+            Boot::Update => self.run_installer(args),
+            Boot::Normal => self.update_from_file(),
+            Boot::Install => {
+                let text = self.t(Msg::UpdateElsewhere);
+                out!(self, "{text}\n");
+            }
         }
-        self.run_installer(args);
+    }
+
+    fn update_from_file(&mut self) {
+        let Some(launcher) = self.launcher() else {
+            return;
+        };
+        // The desktop's terminal has none to lend for the question.
+        let Some(console) = self.out.console else {
+            return out!(self, "{RED}{}{NORMAL}\n", self.t(Msg::NoLauncher));
+        };
+        out!(self, "{}\n", self.t(Msg::UpdateLooking));
+        self.out.flush();
+        let mut why = [0u8; 160];
+        match launch::update(launcher, console, &mut why) {
+            // `updater` explained a refusal itself.
+            Ok(Ok(ExitStatus::Exited(_))) => {}
+            Ok(Ok(other)) => out!(
+                self,
+                "{RED}{} {other:?}{NORMAL}\n",
+                self.t(Msg::ProgramEnded)
+            ),
+            // No USB stick has the file.
+            Ok(Err((7, _))) => out!(self, "{}\n", self.t(Msg::UpdateNoFile)),
+            Ok(Err((_, len))) => out!(
+                self,
+                "{RED}{}: {}{NORMAL}\n",
+                self.t(Msg::UpdateFailed),
+                core::str::from_utf8(&why[..len]).unwrap_or("?")
+            ),
+            // A Toren without `updater`.
+            Err(Error::NotSupported) => out!(self, "{}\n", self.t(Msg::UpdateElsewhere)),
+            Err(e) => out!(self, "{RED}{}: {e:?}{NORMAL}\n", self.t(Msg::UpdateFailed)),
+        }
     }
 
     fn run_installer(&mut self, args: &str) {

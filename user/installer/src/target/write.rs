@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Writing the system partitions (ADR-0058, step 2), for `install` and `update`: a system slot,
-//! and the selector that starts one of them. Everything is flushed and read back, and a
-//! partition's first block, without which nothing can start it, is written last.
+//! and the selector that starts one of them, in the way of `../slot.rs`.
 
 use super::*;
 use crate::boot_slots::{Menu, Slot};
-
-const IO: &str = "disk error in a system partition";
-const DIFFERS: &str = "a system partition does not read back as written";
+use crate::slot::{IO, SPARE, fits, write_block, write_first, write_image, write_system};
 
 /// The two images built into this program.
 pub struct Images {
@@ -39,33 +36,14 @@ fn slot_part(slot: Slot) -> u32 {
     [PART_SLOT_A, PART_SLOT_B][slot.index()]
 }
 
-/// Whether the image, and in a slot also the last MiB that belongs to its manifest (ADR-0058
-/// section 5), have room in the partition.
-fn fits(part: &BlockClient, image: &Image<'_>, spare: u64) -> Result<(), &'static str> {
-    if part.read_only() {
-        return Err("a system partition is read-only");
-    }
-    if part.block_count() < image.blocks + spare {
-        return Err("the new system is too large for this disk's system partitions");
-    }
-    Ok(())
-}
-
-/// The manifest's place, in blocks.
-const MANIFEST: u64 = (1 << 20) / BLOCK as u64;
-
 /// Would the system have room in `slot`? Writes nothing.
 pub fn check_slot(block: Handle, slot: Slot, images: &Images) -> Result<(), &'static str> {
-    fits(&open(block, slot_part(slot))?, &images.system, MANIFEST)
+    fits(&open(block, slot_part(slot))?, &images.system, SPARE)
 }
 
 /// Write the system into `slot`. Until the last block is written nothing can start it.
 pub fn write_slot(block: Handle, slot: Slot, images: &Images) -> Result<(), &'static str> {
-    let mut part = open(block, slot_part(slot))?;
-    fits(&part, &images.system, MANIFEST)?;
-    write_block(&mut part, 0, &[0; BLOCK])?;
-    write_image(&mut part, &images.system, 1)?;
-    write_first(&mut part, &images.system)
+    write_system(&mut open(block, slot_part(slot))?, &images.system, None)
 }
 
 /// Make `slot` one that nothing can start.
@@ -120,61 +98,4 @@ pub fn write_menu(block: Handle, at: u64, menu: Menu) -> Result<(), &'static str
     esp.read(number, &mut data).map_err(|_| IO)?;
     data[(at % BLOCK as u64) as usize..][..SECTOR].copy_from_slice(&menu.file());
     write_block(&mut esp, number, &data)
-}
-
-fn write_first(part: &mut BlockClient, image: &Image<'_>) -> Result<(), &'static str> {
-    let first = image.block(0).and_then(|b| b.try_into().ok());
-    write_block(part, 0, first.ok_or("the system image is not complete")?)
-}
-
-/// Call `each` with the image's data from block `from` on, in pieces of at most 16 blocks.
-fn pieces(
-    image: &Image<'_>,
-    from: u64,
-    mut each: impl FnMut(u64, &[u8]) -> Result<(), &'static str>,
-) -> Result<(), &'static str> {
-    let zeros = vec![0u8; 16 * BLOCK];
-    for run in image.runs() {
-        let mut at = run.first.max(from);
-        let end = run.first + run.count;
-        while at < end {
-            let n = (end - at).min(16);
-            let len = n as usize * BLOCK;
-            let data = match run.data {
-                Some(data) => {
-                    let off = (at - run.first) as usize * BLOCK;
-                    &data[off..off + len]
-                }
-                None => &zeros[..len],
-            };
-            each(at, data)?;
-            at += n;
-        }
-    }
-    Ok(())
-}
-
-/// Write the image from block `from` on, flush, and compare it with what reads back.
-fn write_image(part: &mut BlockClient, image: &Image<'_>, from: u64) -> Result<(), &'static str> {
-    pieces(image, from, |at, data| part.write(at, data).map_err(|_| IO))?;
-    part.flush().map_err(|_| IO)?;
-    let mut back = vec![0u8; 16 * BLOCK];
-    pieces(image, from, |at, data| {
-        let back = &mut back[..data.len()];
-        part.read(at, back).map_err(|_| IO)?;
-        if back == data { Ok(()) } else { Err(DIFFERS) }
-    })
-}
-
-/// Write one block, flush, and compare it with what reads back.
-fn write_block(
-    part: &mut BlockClient,
-    number: u64,
-    data: &[u8; BLOCK],
-) -> Result<(), &'static str> {
-    part.write(number, data).map_err(|_| IO)?;
-    part.flush().map_err(|_| IO)?;
-    let mut back = [0u8; BLOCK];
-    part.read(number, &mut back).map_err(|_| IO)?;
-    if back == *data { Ok(()) } else { Err(DIFFERS) }
 }

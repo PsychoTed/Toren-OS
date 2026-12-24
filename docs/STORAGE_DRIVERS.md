@@ -432,7 +432,7 @@ part-server: user/gpt.rs + user/block-serve.rs, no DMA grant
   host tests with hostile headers and random bytes.
 * **No extra copy.** A client's window is passed on to the driver
   (`ATTACH` into a slot: 0 the partition server's own scratch window for
-  the table, 1 `block`, 2 `block-ro`, 3 `block-fat`), so data is copied once, between the DMA buffer and the
+  the table, 1 `block`, 2 `block-ro`, 3 `block-fat`, 4 `block-slot`), so data is copied once, between the DMA buffer and the
   client's window, as before. The cost is one IPC round trip more per
   request; it counts in the 0.6 performance gate.
 * **Per-partition write rights.** `block` reads and writes the Toren
@@ -453,6 +453,10 @@ part-server: user/gpt.rs + user/block-serve.rs, no DMA grant
   `fsread` only for `foreign put/mkdir/rm` (the typed command is the
   confirmation; [FOREIGN_FS.md](FOREIGN_FS.md), "Writing FAT"), and for the
   test cases (`fatcheck`, `fatdeny`).
+* **The other system slot.** `block-slot` (2026-12-24, ADR-0058 step 3) reads the system slot that Toren was not started from,
+  and writes it between `BEGIN` and `OFFER`, for `updater` only. The kernel creates it when Limine said which
+  partition the kernel came from, and the partition server refuses everything on it when that is not a slot of this disk. See
+  [INSTALLER.md](INSTALLER.md), "Update files".
 * **The table is locked in normal use.** The driver refuses every write
   that touches the GPT metadata zones (sectors `0..2 + 16 KiB/sector`: the
   protective MBR, primary header and a standard entry array; the last

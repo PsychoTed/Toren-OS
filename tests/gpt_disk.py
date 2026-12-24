@@ -29,6 +29,10 @@ Toren's own parser and writer (user/gpt.rs), so the two cross-check each other.
       As a conversion of such a disk leaves it when the power goes while the table is written: the
       marker with Swedish settings in the first block (user/installer/src/settings.rs), nothing
       readable in the FAT after it, and the backup copy of the table damaged.
+  gpt_disk.py slots IMG SELECTOR SYSTEM
+      A disk as the installer leaves it, without running the installer: the selector (the sparse
+      image that the installer carries) with the menu "a none", the system image in slot A, slot B
+      and the Toren partition blank.
   gpt_disk.py choose IMG
       Let the selector's menu start its second entry by itself, as a person would choose it.
   gpt_disk.py tfs IMG
@@ -354,14 +358,48 @@ def cut(img):
         f.write(bytes(SECTOR))
 
 
-def choose(img):
+def menu_at(img):
+    """Where the start menu of the installed disk is, in bytes."""
     first, _, _ = partition(img, 1)
-    with open(img, "r+b") as f:
+    with open(img, "rb") as f:
         f.seek(first * SECTOR + 16 * SECTOR)
         locator = f.read(SECTOR)
-        if locator[:16] != b"TOREN-SELECTOR-1":
-            raise SystemExit("no locator in the selector")
-        at = (first + int.from_bytes(locator[16:20], "little")) * SECTOR
+    if locator[:16] != b"TOREN-SELECTOR-1":
+        raise SystemExit("no locator in the selector")
+    return (first + int.from_bytes(locator[16:20], "little")) * SECTOR
+
+
+def slots(img, selector, system):
+    with open(img, "wb") as f:
+        f.truncate(1792 * MIB)
+    sgdisk(
+        "-o",
+        "-n", "1:2048:+64M", "-t", "1:EF00", "-c", "1:EFI system partition",
+        "-n", "3:0:+256M", "-t", f"3:{SLOT}", "-c", "3:Toren system A",
+        "-n", "4:0:+256M", "-t", f"4:{SLOT}", "-c", "4:Toren system B",
+        "-n", f"2:0:{1791 * MIB // SECTOR - 1}", "-t", f"2:{TOREN}", "-c", "2:Toren TFS",
+        img,
+    )
+    with open(img, "r+b") as f:
+        with open(system, "rb") as src:
+            copy_bytes(src, 0, f, partition(img, 3)[0] * SECTOR, os.path.getsize(system))
+        # tools/esp_sparse.py: the magic, how many extents, then each one's first block and length.
+        with open(selector, "rb") as src:
+            count = int.from_bytes(src.read(32)[28:], "little")
+            extents = [[int.from_bytes(src.read(4), "little") for _ in range(2)] for _ in range(count)]
+            for first, blocks in extents:
+                f.seek(partition(img, 1)[0] * SECTOR + first * 4096)
+                f.write(src.read(blocks * 4096))
+        f.flush()
+        f.seek(menu_at(img))
+        menu = (b"# TOREN-SLOTS-1 a none\ntimeout: 0\n\n/Toren OS\n    protocol: efi\n"
+                b"    path: boot(3):/EFI/BOOT/BOOTX64.EFI\n")
+        f.write(menu.ljust(SECTOR, b"\n"))
+
+
+def choose(img):
+    at = menu_at(img)
+    with open(img, "r+b") as f:
         f.seek(at)
         menu = f.read(SECTOR).rstrip(b"\n") + b"\n"
         menu = menu.replace(b"\ntimeout:", b"\ndefault_entry: 2\ntimeout:", 1)
@@ -429,6 +467,9 @@ def main():
         return 0
     if cmd in ("to-old", "cut", "choose"):
         {"to-old": to_old, "cut": cut, "choose": choose}[cmd](img)
+        return 0
+    if cmd == "slots":
+        slots(img, sys.argv[3], sys.argv[4])
         return 0
     if cmd == "tfs":
         print(tfs_sum(img))

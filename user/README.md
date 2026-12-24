@@ -439,7 +439,8 @@ programs with `process_spawn` from images its `launcher` capability hands out (`
 0.29); `driver`, `display`, `session` and `keymap` ask the kernel through the same capability
 (`shell/src/target/launch.rs`), and so do `install` and `update` (launcher op 8, ABI 0.30: the kernel runs
 the installer with this boot's code, which the shell never sees; since ABI 0.31 the shell lends it
-its console for the recovery key and password questions). `run --json` spawns with
+its console for the recovery key and password questions). In an ordinary boot `update` is launcher op 11 instead (ABI 0.68), which
+runs `updater` on the file `toren.update` from a USB stick (docs/INSTALLER.md, "Update files"). `run --json` spawns with
 `CAPTURE_OUTPUT` and reads the child's output back (`process_ctl` op 5); `ver`, `date` and
 `uptime` read kinds `PLATFORM` and `CLOCK` (`shell/src/target/clock.rs`). `selftest`, `stress`
 and `crash` test the kernel itself and run only as boot-line cases (`test=selftest`, ...). In

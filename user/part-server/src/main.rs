@@ -16,6 +16,8 @@
 //!   `serve` mode);
 //! * `block-fat`: RECEIVE, one FAT or exFAT partition at a time, read and write (never the EFI
 //!   system partition, Toren's, NTFS or ext; only in `serve` mode);
+//! * `block-slot`: RECEIVE, the system slot that is not running, for `updater` (only in `serve`
+//!   mode, with `boot=`);
 //! * `boot`: RECEIVE and SEND, the notification with which the kernel says that the shell or
 //!   desktop has run for a while (`serve::BOOT_WORKS`; only in `serve` mode, with `boot=`).
 //!
@@ -63,7 +65,7 @@ mod target {
         WINDOW_PAGES, WRITE,
     };
     use crate::protocol::ERR_IO;
-    use crate::serve::{Boot, Mode};
+    use crate::serve::{Boot, Mode, Others};
     use core::fmt::{self, Write};
     use libtoren::startup::Startup;
     use libtoren::wire::{HEADER_SIZE, u32_at, u64_at};
@@ -102,8 +104,11 @@ mod target {
             ));
             return 1;
         };
-        let foreign = start.capability("block-ro").map(Endpoint);
-        let fat = start.capability("block-fat").map(Endpoint);
+        let others = Others {
+            foreign: start.capability("block-ro").map(Endpoint),
+            fat: start.capability("block-fat").map(Endpoint),
+            slot: start.capability("block-slot").map(Endpoint),
+        };
         let boot = partition
             .zip(start.capability("boot"))
             .map(|(partition, works)| Boot {
@@ -128,7 +133,7 @@ mod target {
             _ => "writable (virtual test disk)",
         };
         report(format_args!("{name}: partition table: {table}\n"));
-        match crate::serve::serve(&mut device, Endpoint(block), foreign, fat, name, mode, boot) {
+        match crate::serve::serve(&mut device, Endpoint(block), others, name, mode, boot) {
             Ok(()) => 0,
             Err(error) => {
                 report(format_args!("{name}: FAIL {error}\n"));
