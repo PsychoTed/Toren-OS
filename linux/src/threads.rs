@@ -209,6 +209,12 @@ impl Process {
                 .is_some_and(|deadline| host.now(Clock::Monotonic) >= deadline)
     }
 
+    /// What a thread waits for, and [`Process::can_continue`] asks the host about.
+    pub fn waits_for(&self, key: u32) -> &[Source] {
+        let call = self.other(key).and_then(|(thread, _)| thread.call.as_ref());
+        call.map_or(&[], |call| &call.sources)
+    }
+
     /// When a thread that waits can go on although nothing happens; `u64::MAX` for never.
     pub fn wakes_at(&self, key: u32) -> u64 {
         if self.stopped {

@@ -47,6 +47,7 @@ RUNS = [
     ("linux-memory", [], 60, ""),
     ("linux-shared", ["toren"], 60, ""),
     ("linux-memfd", [], 60, ""),
+    ("linux-clock", [], 60, ""),
     ("linux-threads", ["first-ends"], 30, ""),
     ("linux-threads", ["exit"], 30, ""),
     ("linux-threads", ["main-returns"], 30, ""),
@@ -112,8 +113,22 @@ def on_terminal(command, answers=(), **options):
     return output.replace(b"\r\n", b"\n"), child.wait(timeout=30)
 
 
+# A script with its own `#!` line, started by its name (`tests/run.sh`), and a file that is no program.
+STARTED = [
+    ("linux /linux/bin/hello-script 1 2", b"/bin/hello-script got 2: 1 2\n"),
+    ("linux /linux/script", b"Could not start the Linux program: not a program for Linux on x86-64\n"),
+]
+
+
 def in_shell(log, type_line, disk):
     """Run `disk`/script, which uses the programs in `disk`/bin, on Linux and on Toren. Returns whether they agreed."""
+    for line, expected in STARTED:
+        start = len(text(log))
+        type_line(line)
+        output = wait_for(log, start, 30)
+        if output != line.encode() + b"\n" + expected:
+            print(f"{line}: differs\n{output.decode(errors='replace')}")
+            return False
     folder = Path(tempfile.mkdtemp())
     shutil.copytree(disk, folder, dirs_exist_ok=True)
     folder.chmod(0o777)

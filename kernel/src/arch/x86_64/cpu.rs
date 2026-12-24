@@ -8,6 +8,16 @@ pub fn cpuid(leaf: u32, sub: u32) -> [u32; 4] {
     [r.eax, r.ebx, r.ecx, r.edx]
 }
 
+/// The TSC goes at the same rate all the time.
+pub fn has_invariant_tsc() -> bool {
+    cpuid(0x8000_0000, 0)[0] >= 0x8000_0007 && cpuid(0x8000_0007, 0)[3] & 1 << 8 != 0
+}
+
+/// This is a virtual machine that says so.
+pub fn is_virtual() -> bool {
+    cpuid(1, 0)[2] & 1 << 31 != 0
+}
+
 fn max_leaf() -> u32 {
     cpuid(0, 0)[0]
 }
@@ -474,6 +484,13 @@ pub fn has_sme() -> bool {
 /// Intel TME (minneskryptering) stöds av CPU:n.
 pub fn has_tme() -> bool {
     max_leaf() >= 7 && cpuid(7, 0)[2] & (1 << 13) != 0
+}
+
+/// The TSC, read after every load before it.
+pub fn rdtsc_after_loads() -> u64 {
+    // SAFETY: a fence without effect on memory.
+    unsafe { asm!("lfence", options(nostack, preserves_flags)) };
+    rdtsc()
 }
 
 pub fn rdtsc() -> u64 {

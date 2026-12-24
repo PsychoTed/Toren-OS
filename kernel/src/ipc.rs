@@ -32,6 +32,7 @@
 use crate::cap;
 use crate::cap::{CapError, Detached, Endpoint, MAX_TRANSFER, Object, Table, rights};
 use crate::mm::tryarc::TryArc;
+use crate::sched::{MAX_THREADS, Waiters};
 use crate::sync::Mutex;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -40,8 +41,17 @@ use core::sync::atomic::{AtomicU64, Ordering};
 pub const MAX_DATA: usize = 4096;
 /// Calls a process may have received and not yet answered.
 pub const MAX_PENDING: usize = 16;
-/// Messages waiting on one endpoint: one per thread at most.
-const QUEUE: usize = crate::sched::MAX_THREADS;
+/// The call that each thread has in a queue, and the thread whose call comes after it there. By the threads'
+/// places in the scheduler's table. A thread waits for one call at a time, so it is in one queue at most, and a
+/// queue has a fixed size however many calls wait. All of it is behind that queue's lock; those here only
+/// satisfy the compiler, and are never waited for.
+static QUEUED: [Mutex<Queued>; MAX_THREADS] = [const { Mutex::new(Queued { call: None, next: 0 }) }; MAX_THREADS];
+const END: u16 = u16::MAX;
+
+struct Queued {
+    call: Option<TryArc<Call>>,
+    next: u16,
+}
 
 /// Status codes (docs/ABI.md).
 pub mod code {
@@ -85,6 +95,8 @@ enum State {
 /// One `call`, shared by the caller, the endpoint queue and the receiver.
 pub struct Call {
     caller: u64,
+    /// The caller's place in the scheduler's table, which it has as long as it waits.
+    slot: u16,
     capacity: u32,
     /// The badge of the capability the call came through (0 = none,
     /// ADR-0037): the receiver reads it with `ipc_badge`.
@@ -94,12 +106,11 @@ pub struct Call {
 
 /// An endpoint's waiting calls and receivers (inside `cap::Endpoint`).
 pub struct Queue {
-    calls: [Option<TryArc<Call>>; QUEUE],
-    head: usize,
-    len: usize,
+    /// The callers, in `QUEUED`.
+    first: u16,
+    last: u16,
     /// Threads blocked in `recv` (woken all at once; they re-check).
-    receivers: [u64; QUEUE],
-    waiting: usize,
+    receivers: Waiters,
     /// Raised when a call is queued or the last sender goes
     /// (`endpoint_bind`, GUI-017): a server with many endpoints waits on
     /// one notification instead of polling each. Counted as a sender of
@@ -111,7 +122,7 @@ pub struct Queue {
 
 impl Queue {
     pub const fn new() -> Queue {
-        Queue { calls: [const { None }; QUEUE], head: 0, len: 0, receivers: [0; QUEUE], waiting: 0, bound: None, closed: false }
+        Queue { first: END, last: END, receivers: Waiters::new(), bound: None, closed: false }
     }
 
     /// Whether the server is ready for its first call: a thread is blocked
@@ -119,61 +130,55 @@ impl Queue {
     /// (a server that waits on several endpoints, such as a block driver with
     /// its read-only `block-ro` endpoint, binds them and waits there).
     pub(crate) fn has_receiver(&self) -> bool {
-        self.waiting > 0 || self.bound.is_some()
+        !self.receivers.is_empty() || self.bound.is_some()
     }
 
-    fn push(&mut self, c: TryArc<Call>) -> Result<(), TryArc<Call>> {
-        if self.len == QUEUE {
-            return Err(c);
+    /// `c` must be the current thread's.
+    fn push(&mut self, c: TryArc<Call>) {
+        let slot = c.slot;
+        *QUEUED[slot as usize].lock() = Queued { call: Some(c), next: END };
+        match self.last {
+            END => self.first = slot,
+            last => QUEUED[last as usize].lock().next = slot,
         }
-        self.calls[(self.head + self.len) % QUEUE] = Some(c);
-        self.len += 1;
-        Ok(())
+        self.last = slot;
     }
 
     fn pop(&mut self) -> Option<TryArc<Call>> {
-        while self.len > 0 {
-            let c = self.calls[self.head].take();
-            self.head = (self.head + 1) % QUEUE;
-            self.len -= 1;
-            if c.is_some() {
-                return c;
+        match self.first {
+            END => None,
+            first => self.unlink(END, first),
+        }
+    }
+
+    /// Take `slot` out, which comes after `before` (`END`: it is the first).
+    fn unlink(&mut self, before: u16, slot: u16) -> Option<TryArc<Call>> {
+        let Queued { call, next } = core::mem::replace(&mut *QUEUED[slot as usize].lock(), Queued { call: None, next: END });
+        match before {
+            END => self.first = next,
+            before => QUEUED[before as usize].lock().next = next,
+        }
+        if self.last == slot {
+            self.last = before;
+        }
+        call
+    }
+
+    /// Take `c` out of the queue if it is still there (keeps the order).
+    fn remove(&mut self, c: &TryArc<Call>) -> Option<TryArc<Call>> {
+        let (mut before, mut at) = (END, self.first);
+        while at != END {
+            if at == c.slot {
+                return self.unlink(before, at);
             }
+            before = at;
+            at = QUEUED[at as usize].lock().next;
         }
         None
     }
 
-    /// Take `c` out of the queue if it is still there, closing the gap
-    /// (keeps the order, so given-up calls never use up the queue).
-    fn remove(&mut self, c: &TryArc<Call>) -> Option<TryArc<Call>> {
-        let k = (0..self.len).find(|&k| self.calls[(self.head + k) % QUEUE].as_ref().is_some_and(|x| core::ptr::eq(&**x, &**c)))?;
-        let out = self.calls[(self.head + k) % QUEUE].take();
-        for j in k..self.len - 1 {
-            self.calls[(self.head + j) % QUEUE] = self.calls[(self.head + j + 1) % QUEUE].take();
-        }
-        self.len -= 1;
-        out
-    }
-
-    fn add_receiver(&mut self, tid: u64) {
-        if !self.receivers[..self.waiting].contains(&tid) && self.waiting < QUEUE {
-            self.receivers[self.waiting] = tid;
-            self.waiting += 1;
-        }
-    }
-
-    fn remove_receiver(&mut self, tid: u64) {
-        if let Some(k) = self.receivers[..self.waiting].iter().position(|&t| t == tid) {
-            self.receivers.copy_within(k + 1..self.waiting, k);
-            self.waiting -= 1;
-        }
-    }
-
-    fn wake_receivers(&mut self) {
-        for &t in &self.receivers[..self.waiting] {
-            crate::sched::wake(t);
-        }
-        self.waiting = 0;
+    fn is_empty(&self) -> bool {
+        self.first == END
     }
 }
 
@@ -187,7 +192,7 @@ pub fn receivers_gone(e: &Endpoint) {
             if !matches!(*st, State::Queued(_)) {
                 continue;
             }
-            crate::sched::wake(c.caller);
+            crate::sched::wake_at(c.caller, c.slot);
             core::mem::replace(&mut *st, State::Failed(code::PEER_DEAD))
         };
         // The message (and the capabilities in it) after the locks.
@@ -207,7 +212,7 @@ pub fn close(e: &Endpoint) {
 /// the call it last took is answered.
 pub fn closed_and_idle(e: &Endpoint) -> bool {
     let q = e.queue.lock();
-    q.closed && q.len == 0 && q.waiting > 0
+    q.closed && q.is_empty() && !q.receivers.is_empty()
 }
 
 /// Wake waiting receivers: no sender is left (they get `PEER_DEAD` once the
@@ -215,7 +220,7 @@ pub fn closed_and_idle(e: &Endpoint) -> bool {
 pub fn senders_gone(e: &Endpoint) {
     let bound = {
         let mut q = e.queue.lock();
-        q.wake_receivers();
+        q.receivers.wake_all();
         q.bound.clone()
     };
     if let Some((n, bits)) = bound {
@@ -235,7 +240,7 @@ pub fn bind_endpoint(t: &Table, h: u32, notify: Option<(TryArc<Notification>, u6
     }
     let (old, now) = {
         let mut q = ep.queue.lock();
-        let now = q.len > 0 || ep.senders() == 0;
+        let now = !q.is_empty() || ep.senders() == 0;
         (core::mem::replace(&mut q.bound, notify.clone()), now)
     };
     if let Some((n, _)) = old {
@@ -318,7 +323,7 @@ fn fail(c: &Call, status: u64) {
     let mut st = c.state.lock();
     if let State::Taken = *st {
         *st = State::Failed(status);
-        crate::sched::wake(c.caller);
+        crate::sched::wake_at(c.caller, c.slot);
     }
 }
 
@@ -374,7 +379,7 @@ pub fn call(t: &Table, h: u32, data: Vec<u8>, send: &[u32], capacity: usize, dea
     }
     // Room for the reply's capabilities before anything moves.
     let slots = t.reserve(MAX_TRANSFER).map_err(cap_code)?;
-    let call = TryArc::new(Call { caller: crate::sched::current_id(), capacity: capacity as u32, badge, state: Mutex::new(State::Abandoned) })
+    let call = TryArc::new(Call { caller: crate::sched::current_id(), slot: crate::sched::current_slot(), capacity: capacity as u32, badge, state: Mutex::new(State::Abandoned) })
         .map_err(|_| code::NO_MEMORY)?;
     let mut msg = Message::new(data);
     msg.caps = t.detach(send).map_err(cap_code)?;
@@ -384,7 +389,7 @@ pub fn call(t: &Table, h: u32, data: Vec<u8>, send: &[u32], capacity: usize, dea
         // count reached 0, so a call queued here is always seen.
         let refuse = if ep.receivers() == 0 || q.closed {
             Some(code::PEER_DEAD)
-        } else if deadline.now && q.waiting == 0 {
+        } else if deadline.now && q.receivers.is_empty() {
             Some(code::WOULD_BLOCK)
         } else {
             None
@@ -395,13 +400,8 @@ pub fn call(t: &Table, h: u32, data: Vec<u8>, send: &[u32], capacity: usize, dea
             return Err(code);
         }
         *call.state.lock() = State::Queued(msg);
-        if let Err(c) = q.push(call.clone()) {
-            let m = core::mem::replace(&mut *c.state.lock(), State::Abandoned);
-            drop(q);
-            drop(m);
-            return Err(code::NO_MEMORY);
-        }
-        q.wake_receivers();
+        q.push(call.clone());
+        q.receivers.wake_all();
         q.bound.clone()
     };
     if let Some((n, bits)) = bound {
@@ -471,7 +471,6 @@ pub fn recv(t: &Table, pending: &Pending, h: u32, capacity: usize, deadline: Dea
         return Err(code::NO_MEMORY);
     }
     let slots = t.reserve(MAX_TRANSFER).map_err(cap_code)?;
-    let me = crate::sched::current_id();
     let (c, msg) = loop {
         let mut too_long: Option<Message> = None;
         let mut waiting = false;
@@ -484,7 +483,7 @@ pub fn recv(t: &Table, pending: &Pending, h: u32, capacity: usize, deadline: Dea
                         if m.data.len() > capacity {
                             let State::Queued(m) = core::mem::replace(&mut *st, State::Failed(code::INVALID_ARGUMENT)) else { unreachable!() };
                             too_long = Some(m);
-                            crate::sched::wake(c.caller);
+                            crate::sched::wake_at(c.caller, c.slot);
                             None
                         } else {
                             let State::Queued(m) = core::mem::replace(&mut *st, State::Taken) else { unreachable!() };
@@ -498,7 +497,7 @@ pub fn recv(t: &Table, pending: &Pending, h: u32, capacity: usize, deadline: Dea
                 None if ep.senders() == 0 => Some(Err(code::PEER_DEAD)),
                 None if deadline.passed() || killed() => Some(Err(if deadline.now { code::WOULD_BLOCK } else { code::TIMED_OUT })),
                 None => {
-                    q.add_receiver(me);
+                    q.receivers.add_current();
                     waiting = true;
                     None
                 }
@@ -507,7 +506,7 @@ pub fn recv(t: &Table, pending: &Pending, h: u32, capacity: usize, deadline: Dea
             // (DOS-058): a stale entry would make `call` with deadline 0
             // queue on a receiver that is gone, and wait forever.
             if got.is_some() {
-                q.remove_receiver(me);
+                q.receivers.remove_current();
             }
             got
         };
@@ -589,7 +588,7 @@ fn reply_with(
     let mut st = c.state.lock();
     if let State::Taken = *st {
         *st = State::Replied(msg);
-        crate::sched::wake(c.caller);
+        crate::sched::wake_at(c.caller, c.slot);
         Ok(())
     } else {
         drop(st);
@@ -620,44 +619,10 @@ pub fn live_notifications() -> usize {
     LIVE_NOTIFICATIONS.load(Ordering::Relaxed)
 }
 
-/// Threads blocked on one object (woken all at once; they re-check).
-pub struct Waiters {
-    tids: [u64; QUEUE],
-    n: usize,
-}
-
-impl Waiters {
-    const fn new() -> Waiters {
-        Waiters { tids: [0; QUEUE], n: 0 }
-    }
-
-    fn add(&mut self, tid: u64) {
-        if !self.tids[..self.n].contains(&tid) && self.n < QUEUE {
-            self.tids[self.n] = tid;
-            self.n += 1;
-        }
-    }
-
-    fn remove(&mut self, tid: u64) {
-        if let Some(k) = self.tids[..self.n].iter().position(|&t| t == tid) {
-            self.tids.copy_within(k + 1..self.n, k);
-            self.n -= 1;
-        }
-    }
-
-    fn wake_all(&mut self) {
-        for &t in &self.tids[..self.n] {
-            crate::sched::wake(t);
-        }
-        self.n = 0;
-    }
-}
-
 const NO_WAITERS: Mutex<Waiters> = Mutex::new(Waiters::new());
 
 impl Notification {
-    /// A new notification on the heap, built in place (the waiter list is
-    /// 1 KiB). `None` if the heap is out of memory.
+    /// A new notification on the heap. `None` if the heap is out of memory.
     pub fn create() -> Option<TryArc<Notification>> {
         // SAFETY: all four fields are written.
         let n = unsafe {
@@ -730,7 +695,6 @@ pub fn signal(t: &Table, h: u32, bits: u64) -> Result<(), u64> {
 /// can signal exists.
 pub fn wait(t: &Table, h: u32, deadline: Deadline, killed: &dyn Fn() -> bool) -> Result<u64, u64> {
     let n = notification(t, h, rights::RECEIVE)?;
-    let me = crate::sched::current_id();
     let result = loop {
         let bits = n.word.swap(0, Ordering::AcqRel);
         if bits != 0 {
@@ -747,11 +711,11 @@ pub fn wait(t: &Table, h: u32, deadline: Deadline, killed: &dyn Fn() -> bool) ->
             if deadline.passed() || killed() {
                 break Err(if deadline.now { code::WOULD_BLOCK } else { code::TIMED_OUT });
             }
-            w.add(me);
+            w.add_current();
         }
         crate::sched::block(deadline.until);
     };
-    n.waiters.lock().remove(me);
+    n.waiters.lock().remove_current();
     result
 }
 

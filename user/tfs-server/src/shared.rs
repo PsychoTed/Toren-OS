@@ -19,10 +19,9 @@ const WORD: usize = 8;
 /// So many clients can read at the same time. One more only makes the slowest start over.
 const OBJECTS: usize = 8;
 const PARTS_START: u64 = START + OBJECTS as u64 * SHARED_PAGES * PAGE;
-/// The parts of files that can be mapped at the same time: 6 MiB. The kernel maps at most 128 objects in
-/// a process.
+/// The parts of files that can be mapped at the same time: 6 MiB.
 const PARTS: usize = 96;
-const _: () = assert!(PARTS + OBJECTS < 128 && MAPPED_BYTES.is_multiple_of(PAGE as usize));
+const _: () = assert!(PARTS + OBJECTS < 1024 && MAPPED_BYTES.is_multiple_of(PAGE as usize));
 
 /// An object that is mapped here.
 struct Memory {

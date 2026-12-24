@@ -706,6 +706,33 @@ fn again() {
     }
 }
 
+/// More threads at once than most programs have, all waiting for the same thing. When the system gives no more,
+/// the program hears it and goes on, and it can start new ones when the old ones are gone.
+fn many() {
+    for _ in 0..2 {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let sum = Arc::new(AtomicUsize::new(0));
+        let mut threads = Vec::new();
+        for i in 1..=200 {
+            let (gate, sum) = (gate.clone(), sum.clone());
+            let work = move || {
+                let open = gate.1.wait_while(gate.0.lock().unwrap(), |open| !*open).unwrap();
+                drop(open);
+                sum.fetch_add(i, SeqCst);
+            };
+            match thread::Builder::new().stack_size(64 << 10).spawn(work) {
+                Ok(thread) => threads.push(thread),
+                Err(_) => break,
+            }
+        }
+        let started = threads.len();
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        threads.into_iter().for_each(|thread| thread.join().unwrap());
+        println!("many threads: {} {}", started >= 120, sum.load(SeqCst) == started * (started + 1) / 2);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
@@ -714,6 +741,7 @@ fn main() {
             handle(SIGUSR1, handler, 0);
             computing();
             children(&args[0]);
+            many();
             static ONCE: OnceLock<usize> = OnceLock::new();
             println!("{}", ONCE.get_or_init(|| 3));
         }
@@ -723,6 +751,7 @@ fn main() {
             handle(SIGUSR1, handler, 0);
             computing();
             again();
+            many();
         }
         Some("echo") => println!("{}", args[2]),
         // The program goes on without its first thread, and ends with the last one.

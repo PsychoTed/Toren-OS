@@ -16,6 +16,7 @@ use crate::small_calls::priorities;
 use crate::stack;
 use crate::system_files::MAX_ARGUMENTS;
 use crate::threads::Thread;
+use crate::vdso::FastClock;
 use crate::{
     AddressSpace, Clock, ElfError, Errno, Files, Host, HostError, Image, Node, Processes,
     Protection, Range, Status,
@@ -57,6 +58,8 @@ pub struct Config {
     pub cpus: u32,
     /// CPUID leaf 1, `edx` (`AT_HWCAP`).
     pub hwcap: u32,
+    /// Programs read the clock with this instead of a system call.
+    pub clock: Option<FastClock>,
     /// The host tells about every exception ([`Process::fault`]). Memory that the program may write and
     /// execute needs that, and is refused without.
     pub faults: bool,
@@ -310,11 +313,12 @@ impl Process {
                 (first, base)
             }
         };
+        let clock = crate::vdso::load(host, &mut memory, config.clock)?;
         let phdrs = image.phdrs.map(at).transpose()?.unwrap_or(0);
         let user = u64::from(config.user);
         let signal_stack = crate::signal_frame::size(&host.extended_state()?);
         let vector = |p: stack::Pointers| {
-            alloc::vec![
+            let mut vector = alloc::vec![
                 (aux::AT_HWCAP, u64::from(config.hwcap)),
                 (aux::AT_PAGESZ, PAGE),
                 (aux::AT_CLKTCK, CLOCK_TICKS),
@@ -333,7 +337,11 @@ impl Process {
                 (aux::AT_RANDOM, p.random),
                 (aux::AT_EXECFN, p.exec_name),
                 (aux::AT_PLATFORM, p.platform),
-            ]
+            ];
+            if clock != 0 {
+                vector.push((aux::AT_SYSINFO_EHDR, clock));
+            }
+            vector
         };
         let initial = stack::build(
             bottom.saturating_add(stack_size),

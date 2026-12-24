@@ -41,6 +41,8 @@ pub struct Area {
     pub place: usize,
     /// The last two instructions on the way to a program with a GS base of its own (`last_jumps`).
     pub last_jump: u64,
+    /// The address of what those two need (`Place::jump`).
+    pub jump: u64,
     /// The program's.
     pub bases: Bases,
     pub vectors: Vectors,
@@ -79,6 +81,7 @@ impl Area {
         itself: 0,
         place: 0,
         last_jump: 0,
+        jump: 0,
         bases: Bases { fs: 0, gs: 0 },
         vectors: Vectors([0; 512]),
     };
@@ -160,6 +163,11 @@ global_asm!(
     "syscall",
     "test eax, eax",
     "jnz 3f",
+    "mov rdx, [rbx + {jump}]",
+    "mov rax, [rbx + {rsp}]",
+    "mov [rdx], rax",
+    "mov rax, [rbx + {rip}]",
+    "mov [rdx + 8], rax",
     // Nothing is pushed from here on: what is below `rsp` is the area.
     "lea rsp, [rbx + {rflags}]",
     "popfq",
@@ -184,6 +192,7 @@ global_asm!(
     "3: ud2",
     gs = const offset_of!(Area, bases) + offset_of!(Bases, gs),
     last_jump = const offset_of!(Area, last_jump),
+    jump = const offset_of!(Area, jump),
     stack = const offset_of!(Area, stack),
     itself = const offset_of!(Area, itself),
     rax = const offset_of!(Area, registers.rax),
@@ -212,25 +221,25 @@ global_asm!(
 const LAST_JUMP: usize = 16;
 
 // The last register is `rsp`, and then nothing is left to find the area with. So each place has two
-// instructions of its own, which know where its area is.
+// instructions of its own, which know where the program's `rsp` and `rip` were put for them.
 global_asm!(
     ".balign {size}",
     ".global linux_last_jumps",
     ".hidden linux_last_jumps",
     "linux_last_jumps:",
-    ".set linux_area, 0",
+    ".set linux_place, 0",
     ".rept {places}",
-    "mov rsp, [rip + {first} + linux_area + {rsp}]",
-    "jmp qword ptr [rip + {first} + linux_area + {rip}]",
+    "mov rsp, [rip + {first} + linux_place + {rsp}]",
+    "jmp qword ptr [rip + {first} + linux_place + {rip}]",
     ".balign {size}",
-    ".set linux_area, linux_area + {stride}",
+    ".set linux_place, linux_place + {stride}",
     ".endr",
     size = const LAST_JUMP,
     places = const threads::THREADS,
     stride = const size_of::<Place>(),
     first = sym threads::PLACES,
-    rsp = const offset_of!(Place, area) + offset_of!(Area, registers.rsp),
-    rip = const offset_of!(Place, area) + offset_of!(Area, registers.rip),
+    rsp = const offset_of!(Place, jump),
+    rip = const offset_of!(Place, jump) + 8,
 );
 
 /// Where a program that uses `place` leaves the runtime.

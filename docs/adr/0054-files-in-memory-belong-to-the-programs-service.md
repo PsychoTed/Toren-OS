@@ -23,8 +23,8 @@ has 33 MB for each picture, and most programs have two or three.
    Nobody else notices anything, and all of it is gone when the command ends.
 3. **They are never on the disk.** What a program shows in a window is nobody else's business, and writing it would wear the disk.
 4. **A file is made of pieces**, memory objects of 64 KiB to 32 MiB, each as long as what the program maps or writes. A picture is one piece.
-   What a file grows by is a new one, so programs keep the pages that they have. A process can map 128 objects, which parts of
-   64 KiB as in ADR-0052 would use up with 8 MiB.
+   What a file grows by is a new one, so programs keep the pages that they have. A process can map 1024 objects (128 before
+   ABI 0.71), which parts of 64 KiB as in ADR-0052 would use up with 64 MiB.
 5. **Seals are kept and checked by the service**, so that a program can rely on what another one has sealed. When a file is sealed
    against writing, the service takes back the capabilities for writing that it has given out, and nothing else.
 6. **Whoever maps a file has to hold it.** The service checks that for each request, by the badge.

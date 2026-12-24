@@ -290,8 +290,8 @@ pub struct Fault {
     pub address: Option<(u64, &'static str)>,
 }
 
-/// Högst så många trådar per process.
-pub const MAX_THREADS_PER_PROCESS: u32 = 16;
+/// The most threads in one process.
+pub const MAX_THREADS_PER_PROCESS: u32 = 128;
 /// The largest program image, with the first stack: 64 MiB.
 pub const MAX_IMAGE_PAGES: u64 = 16 * 1024;
 /// What a program of `Account::Trusted` may have: 64 MiB, and more only where
@@ -319,7 +319,7 @@ impl Process {
     /// With one thread, which the caller starts, and no capabilities.
     fn new(name: &'static str, personality: Personality, space: Arc<AddressSpace>, place: StackPlace, image: core::ops::Range<u64>) -> Result<Arc<Process>, SpawnError> {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let caps = crate::cap::Table::with_owner(id).map_err(|_| SpawnError::NoMemory)?;
+        let caps = crate::cap::Table::for_process(id, space.account()).map_err(|_| SpawnError::NoMemory)?;
         Ok(Arc::new(Process {
             id,
             name,
