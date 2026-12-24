@@ -70,6 +70,11 @@ const FOREIGN_CAP: &str = "block-ro";
 /// write (never the EFI system partition, Toren's, NTFS or ext; docs/STORAGE_DRIVERS.md).
 /// Never given in the install boot. No program holds it yet except the test cases' `fsread`.
 const FAT_CAP: &str = "block-fat";
+/// The partition server's fourth endpoint: the system slot that the running system was not
+/// started from (ADR-0058 step 3). Only `updater` gets a sender ([`update`]).
+const SLOT_CAP: &str = "block-slot";
+/// The boot module that installs an update file (docs/INSTALLER.md, "Update files").
+const UPDATER: &str = "updater";
 /// The program that reads foreign file systems through it (user/fsread).
 pub const FSREAD: &str = "fsread";
 /// How long one `fsread` command may take (a copy into TFS commits per piece).
@@ -103,9 +108,10 @@ const INSTALL_WAIT_MS: u64 = 60 * 60 * 1000;
 /// (`update`, which sets [`UPDATE_BOOT`] too). Only then does `installer` get
 /// the partition server's endpoint and the disk driver run in install mode.
 /// In any other boot no process can write outside the Toren partition (and
-/// FAT data partitions, [`FAT_CAP`]), except that the partition server itself
-/// changes the start menu's one sector when a new version has worked
-/// ([`system_works`]).
+/// FAT data partitions, [`FAT_CAP`]), except `updater` in the system slot that
+/// is not running ([`SLOT_CAP`]), and the partition server itself, which
+/// changes the start menu's one sector for it and when a new version has
+/// worked ([`system_works`]).
 static INSTALL_BOOT: AtomicBool = AtomicBool::new(false);
 /// The installer's boot is an update (ADR-0058): the partition server lets the
 /// installer write only the system partitions of a disk the installer made, and
@@ -140,6 +146,8 @@ pub fn system_works() {
 static FOREIGN: Mutex<Option<ForeignDisk>> = Mutex::new(None);
 /// The partition server's FAT/exFAT write endpoint and the kernel's sender on it (`fat_grant`).
 static FAT: Mutex<Option<ForeignDisk>> = Mutex::new(None);
+/// Its endpoint for the system slot that is not running ([`update`]).
+static SLOT: Mutex<Option<ForeignDisk>> = Mutex::new(None);
 
 /// A new read-only endpoint for the partition server, with the kernel's sender (SEND to call, GRANT
 /// to pass the window; transferable, so the user shell can hand it to `fsread`). `None` in the
@@ -220,8 +228,9 @@ fn start_partition_server(disk: &TryArc<Endpoint>, disk_holder: Table) -> Option
             let ro = Grant { name: FOREIGN_CAP, object: Object::Endpoint(ro.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
             let fat = Grant { name: FAT_CAP, object: Object::Endpoint(fat.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
             // Started from a GPT partition: perhaps a new version on trial.
-            match (crate::limine::boot_partition(), Notification::create()) {
-                (Some(guid), Some(works)) => {
+            let slot = crate::limine::boot_partition().and_then(|guid| Some((guid, foreign_endpoint()?)));
+            match (slot, Notification::create()) {
+                (Some((guid, slot)), Some(works)) => {
                     let boot = Grant {
                         name: BOOT_CAP,
                         object: Object::Notification(works.clone()),
@@ -231,7 +240,12 @@ fn start_partition_server(disk: &TryArc<Endpoint>, disk_holder: Table) -> Option
                     };
                     let args = alloc::format!("{} boot={:032x}", partition_mode(), u128::from_be_bytes(guid));
                     *WORKS.lock() = Some(works);
-                    crate::programs::start_module(server, &args, &[to_disk, serve, ro, fat, boot])
+                    let serve_slot = Grant { name: SLOT_CAP, object: Object::Endpoint(slot.0.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
+                    let started = crate::programs::start_module(server, &args, &[to_disk, serve, ro, fat, serve_slot, boot]);
+                    if started.is_ok() {
+                        publish_foreign(&SLOT, Some(slot));
+                    }
+                    started
                 }
                 _ => crate::programs::start_module(server, partition_mode(), &[to_disk, serve, ro, fat]),
             }
@@ -817,7 +831,7 @@ pub fn install(typed: &str, console: Option<TryArc<Terminal>>) -> Result<ExitSta
 
 /// [`install`]; for the test cases, `drive` runs every 10 ms while the
 /// installer runs (it reads the output and types the answers).
-pub fn install_driven(typed: &str, console: Option<TryArc<Terminal>>, mut drive: Option<&mut dyn FnMut()>) -> Result<ExitStatus, Error> {
+pub fn install_driven(typed: &str, console: Option<TryArc<Terminal>>, drive: Option<&mut dyn FnMut()>) -> Result<ExitStatus, Error> {
     let installer = module(INSTALLER)?;
     start()?;
     let code = install_code();
@@ -837,10 +851,41 @@ pub fn install_driven(typed: &str, console: Option<TryArc<Terminal>>, mut drive:
     if let Some(t) = &console {
         grants.push(Grant { name: "console", object: Object::Console(t.clone()), rights: rights::READ | rights::WRITE, under: None, flags: 0 });
     }
-    // The installer binds the console to its own notification: the
-    // caller's binding comes back when it has ended.
+    on_console(installer, &args, &grants, console, drive)
+}
+
+/// `update` in an ordinary boot (ADR-0058 step 3): run `updater` with the update file on a USB
+/// stick, the system slot that is not running, and `console` for its question. It gets nothing
+/// else, and the file has been read by then: its memory has no writer any more.
+pub fn update(console: TryArc<Terminal>) -> Result<Result<ExitStatus, crate::usb_log::Trouble>, Error> {
+    let updater = module(UPDATER)?;
+    let turn = match crate::usb_log::Turn::take() {
+        Ok(turn) => turn,
+        Err(why) => return Ok(Err(why)),
+    };
+    let mut grants = alloc::vec::Vec::from([
+        Grant { name: "console", object: Object::Console(console.clone()), rights: rights::READ | rights::WRITE, under: None, flags: 0 },
+    ]);
+    // Without a slot it says that Toren was not started from an installed disk.
+    if let Some(slot) = endpoint_grant(&SLOT, SLOT_CAP) {
+        let file = match crate::usb_log::read_update(&turn) {
+            Ok(file) => file,
+            Err(why) => return Ok(Err(why)),
+        };
+        grants.push(Grant { flags: 0, ..slot });
+        grants.push(Grant { name: "file", object: Object::Memory(file), rights: rights::READ | rights::MAP, under: None, flags: 0 });
+    }
+    on_console(updater, "", &grants, Some(console), None).map(Ok)
+}
+
+/// Run `program` to its end with `console` lent to it (one of `grants`): it binds the console to
+/// its own notification, and the caller's binding comes back afterwards.
+fn on_console(
+    program: &'static crate::limine::Module, args: &str, grants: &[Grant], console: Option<TryArc<Terminal>>,
+    mut drive: Option<&mut dyn FnMut()>,
+) -> Result<ExitStatus, Error> {
     let binding = console.as_ref().and_then(|t| t.binding());
-    let process = crate::programs::start_module(installer, &args, &grants).map_err(Error::Start)?;
+    let process = crate::programs::start_module(program, args, grants).map_err(Error::Start)?;
     let status = match drive.as_mut() {
         None => process.wait(INSTALL_WAIT_MS),
         Some(drive) => {

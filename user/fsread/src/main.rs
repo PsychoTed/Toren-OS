@@ -9,6 +9,8 @@
 //! - `block-fat` (optional): the partition server's FAT/exFAT write endpoint, for `put`,
 //!   `mkdir` and `rm` (FAT and exFAT only) and the hidden `fatcheck` and `fatdeny` test commands.
 //!   The user shell passes it only for those commands; every other command runs without it.
+//! - `log` or `file` (optional, from the kernel): the text for `putlog`, read-only, or the room for
+//!   `readupdate`.
 //!
 //! Its own process, never the file service's: the file system parsers read whatever a foreign
 //! disk holds, and a fault or panic in them (docs/FOREIGN_FS.md, "Known upstream panics") ends
@@ -50,7 +52,7 @@ mod target {
         DESCRIBE_HEADER, ERR_DENIED, ERR_NO_VOLUME, FAILURE, OK, OPEN, R_FIRST, R_LAST, R_MBR_TYPE,
         R_NUMBER, R_TYPE, RECORD, TABLE_GPT, TABLE_MBR, TABLE_NONE, WINDOW_BYTES, WINDOW_PAGES,
     };
-    use crate::text::{Clean, Command, Date, Size, USAGE};
+    use crate::text::{Clean, Command, Date, Size, UPDATE, UPDATE_FOUND, UPDATE_MAX, USAGE};
     use crate::tfsproto;
     use alloc::string::String;
     use core::fmt::Write;
@@ -79,10 +81,10 @@ mod target {
     static BLOCK: AtomicU32 = AtomicU32::new(0);
     static TFS: AtomicU32 = AtomicU32::new(0);
     static FAT: AtomicU32 = AtomicU32::new(0);
-    /// `putlog`'s text (hardware test): a read-only memory capability.
-    static LOG: AtomicU32 = AtomicU32::new(0);
-    /// Where `putlog` maps the log: above the window, below nothing else of this process.
-    const LOG_VA: u64 = 0x4000_0000;
+    /// `putlog`'s text, or `readupdate`'s room: a memory capability.
+    static MEMORY: AtomicU32 = AtomicU32::new(0);
+    /// Where they map it: above the window, below nothing else of this process.
+    const MEMORY_VA: u64 = 0x4000_0000;
     static ARGS: ArgsBuf = ArgsBuf(core::cell::UnsafeCell::new([0; 512]));
     static ARGS_LEN: AtomicUsize = AtomicUsize::new(0);
 
@@ -145,8 +147,8 @@ mod target {
         if let Some(fat) = start.capability("block-fat") {
             FAT.store(fat.raw(), Ordering::Release);
         }
-        if let Some(log) = start.capability("log") {
-            LOG.store(log.raw(), Ordering::Release);
+        if let Some(memory) = start.capability("log").or(start.capability("file")) {
+            MEMORY.store(memory.raw(), Ordering::Release);
         }
         let args = start.args().as_bytes();
         if args.len() > 512 {
@@ -197,9 +199,9 @@ mod target {
         let args = core::str::from_utf8(bytes).ok();
         let code = match args.and_then(crate::text::parse) {
             Some(command) => match execute(command, &mut out) {
-                Ok(()) => 0,
-                Err(Fail::NoLogPartition) => 3,
-                Err(Fail::TwoLogPartitions) => 4,
+                Ok(code) => code,
+                Err(Fail::NoneHere(_)) => 3,
+                Err(Fail::TwoHere(_)) => 4,
                 Err(why) => {
                     let _ = writeln!(out, "foreign: {why}");
                     1
@@ -230,10 +232,10 @@ mod target {
         Block(u32),
         Tfs(u32),
         Text(&'static str),
-        /// `findlog` and `putlog`: these have an exit status each, since the caller has other
-        /// disks to look at.
-        NoLogPartition,
-        TwoLogPartitions,
+        /// `findlog`, `putlog` and `findupdate`: these have an exit status each, since the caller
+        /// has other disks to look at.
+        NoneHere(&'static str),
+        TwoHere(&'static str),
     }
 
     impl core::fmt::Display for Fail {
@@ -247,8 +249,8 @@ mod target {
                 Fail::Block(code) => write!(f, "the disk driver refused the request ({code})"),
                 Fail::Tfs(code) => write!(f, "TFS: {}", tfsproto::error_text(*code)),
                 Fail::Text(text) => f.write_str(text),
-                Fail::NoLogPartition => f.write_str("no TOREN-LOGS partition"),
-                Fail::TwoLogPartitions => f.write_str("two TOREN-LOGS partitions"),
+                Fail::NoneHere(what) => write!(f, "no {what}"),
+                Fail::TwoHere(what) => write!(f, "more than one {what}"),
             }
         }
     }
@@ -440,10 +442,27 @@ mod target {
         }
     }
 
-    fn execute(command: Command<'_>, out: &mut Out) -> Result<(), Fail> {
-        let endpoint = Endpoint(
-            Handle::from_raw(BLOCK.load(Ordering::Acquire)).map_err(|_| Fail::Text("no disk"))?,
-        );
+    const LOGS: &str = "TOREN-LOGS partition";
+
+    /// The exit status.
+    fn execute(command: Command<'_>, out: &mut Out) -> Result<u32, Fail> {
+        match command {
+            Command::FindUpdate => {
+                let (_, size) = find_update(disk()?)?;
+                Ok(UPDATE_FOUND + size.div_ceil(4096) as u32)
+            }
+            command => execute_plain(command, out).map(|()| 0),
+        }
+    }
+
+    fn disk() -> Result<Endpoint, Fail> {
+        Handle::from_raw(BLOCK.load(Ordering::Acquire))
+            .map(Endpoint)
+            .map_err(|_| Fail::Text("no disk"))
+    }
+
+    fn execute_plain(command: Command<'_>, out: &mut Out) -> Result<(), Fail> {
+        let endpoint = disk()?;
         match command {
             Command::List => list(endpoint, out),
             Command::Ls { part, path } => {
@@ -496,6 +515,9 @@ mod target {
             }
             Command::FindLog => log_partition(fat_endpoint()?).map(|_| ()),
             Command::PutLog { size, name } => put_log(fat_endpoint()?, size, name, out),
+            // `execute` has it.
+            Command::FindUpdate => Ok(()),
+            Command::ReadUpdate => read_update(endpoint, out),
             Command::Rm { part, path } => {
                 let mut volume = open_writable(fat_endpoint()?, part)?;
                 let result = volume.remove(path);
@@ -518,7 +540,7 @@ mod target {
                 .map_err(Fail::Block)?;
             let reply = &reply[..len];
             if len < DESCRIBE_HEADER || reply[D_TABLE] != TABLE_GPT {
-                return Err(Fail::NoLogPartition);
+                return Err(Fail::NoneHere(LOGS));
             }
             let count = u32_at(reply, D_COUNT).unwrap_or(0) as usize;
             if count == 0 || DESCRIBE_HEADER + count * RECORD > len {
@@ -539,28 +561,112 @@ mod target {
                     .all(|(i, unit)| unit == [*NAME.get(i).unwrap_or(&0), 0]);
                 if matches {
                     if found.is_some() {
-                        return Err(Fail::TwoLogPartitions);
+                        return Err(Fail::TwoHere(LOGS));
                     }
                     found = u32_at(r, R_NUMBER);
                 }
             }
             from = from.saturating_add(count as u32);
         }
-        found.ok_or(Fail::NoLogPartition)
+        found.ok_or(Fail::NoneHere(LOGS))
+    }
+
+    /// The partition with the one [`UPDATE`] on this disk, and the file's size.
+    fn find_update(endpoint: Endpoint) -> Result<(u32, u64), Fail> {
+        let mut reply = [0u8; MAX_MESSAGE];
+        let mut from = 0u32;
+        let mut found = None;
+        let mut look = |part| {
+            // What cannot be read has no file for us: a Toren partition, unknown contents.
+            let entry = open(endpoint, part).and_then(|mut v| Ok(v.metadata(UPDATE)?));
+            match entry {
+                Ok(e) if e.kind != EntryKind::File => Ok(()),
+                Ok(_) if found.is_some() => Err(Fail::TwoHere(UPDATE)),
+                Ok(e) if e.size == 0 || e.size > UPDATE_MAX => Err(Fail::Text(
+                    "/toren.update does not have the size of an update",
+                )),
+                Ok(e) => {
+                    found = Some((part, e.size));
+                    Ok(())
+                }
+                Err(_) => Ok(()),
+            }
+        };
+        loop {
+            let len = block_call(endpoint, DESCRIBE, &from.to_le_bytes(), None, &mut reply)
+                .map_err(Fail::Block)?;
+            let reply = &reply[..len];
+            if len < DESCRIBE_HEADER {
+                return Err(Fail::Text("malformed DESCRIBE reply"));
+            }
+            if reply[D_TABLE] == TABLE_NONE {
+                look(0)?;
+                break;
+            }
+            let count = u32_at(reply, D_COUNT).unwrap_or(0) as usize;
+            if count == 0 || DESCRIBE_HEADER + count * RECORD > len {
+                break;
+            }
+            let records = reply[DESCRIBE_HEADER..].as_chunks::<RECORD>().0;
+            for r in records.iter().take(count) {
+                look(u32_at(r, R_NUMBER).unwrap_or(0))?;
+            }
+            from = from.saturating_add(count as u32);
+        }
+        found.ok_or(Fail::NoneHere(UPDATE))
+    }
+
+    /// Read the update file into the kernel's memory object.
+    fn read_update(endpoint: Endpoint, out: &mut Out) -> Result<(), Fail> {
+        /// Read at once: each time its place is looked up from the file's start.
+        const PIECE: usize = 1 << 20;
+        let memory = Handle::from_raw(MEMORY.load(Ordering::Acquire))
+            .map_err(|_| Fail::Text("no room for the file"))?;
+        // SAFETY: MEMORY_VA.. is reserved for this one mapping.
+        let pages = unsafe { libtoren::mem_map_object(memory, libtoren::window(MEMORY_VA), true) }
+            .map_err(|_| Fail::Text("room not mappable"))?;
+        // SAFETY: mapped writable above; no other program has the object while this one runs.
+        let room = unsafe {
+            core::slice::from_raw_parts_mut(
+                libtoren::window(MEMORY_VA) as *mut u8,
+                pages as usize * 4096,
+            )
+        };
+        let (part, size) = find_update(endpoint)?;
+        if size.div_ceil(4096) != pages {
+            return Err(Fail::Text("the file changed"));
+        }
+        let _ = writeln!(
+            out,
+            "Reading {} ({}) from the USB stick ...",
+            &UPDATE[1..],
+            Size(size)
+        );
+        out.flush();
+        let mut volume = open(endpoint, part)?;
+        let mut at = 0;
+        for piece in room[..size as usize].chunks_mut(PIECE) {
+            let n = volume.read(UPDATE, at, piece)?;
+            if n != piece.len() {
+                return Err(Fail::Text("the file ended too early"));
+            }
+            at += n as u64;
+        }
+        Ok(())
     }
 
     fn put_log(fat: Endpoint, size: u64, name: &str, out: &mut Out) -> Result<(), Fail> {
-        let log = Handle::from_raw(LOG.load(Ordering::Acquire))
+        let log = Handle::from_raw(MEMORY.load(Ordering::Acquire))
             .map_err(|_| Fail::Text("no log to write"))?;
-        // SAFETY: LOG_VA.. is reserved for this one mapping.
-        let pages = unsafe { libtoren::mem_map_object(log, libtoren::window(LOG_VA), false) }
+        // SAFETY: MEMORY_VA.. is reserved for this one mapping.
+        let pages = unsafe { libtoren::mem_map_object(log, libtoren::window(MEMORY_VA), false) }
             .map_err(|_| Fail::Text("log not mappable"))?;
         if size > pages * 4096 {
             return Err(Fail::Text("log size beyond its memory"));
         }
         // SAFETY: mapped read-only above, `size` bytes checked; nothing writes it.
         let text = unsafe {
-            core::slice::from_raw_parts(libtoren::window(LOG_VA) as *const u8, size as usize)
+            core::slice::from_raw_parts(libtoren::window(MEMORY_VA) as *const u8, size as usize)
         };
         let part = log_partition(fat)?;
         let mut volume = open_writable(fat, part)?;

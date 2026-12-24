@@ -334,6 +334,44 @@ start from the disk and read the file from before, and the Toren partition and i
 with a TFS of an unknown version, `update-refused` has a
 disk with Windows: nothing may be written. Host tests cut the table's conversion at every write. Not tried on real hardware.
 
+## Update files
+
+Step 3 of [ADR-0058](adr/0058-updates-without-erasing-the-disk.md), built 2026-12-24. In an ordinary boot from a disk with two slots,
+the shell's `update` installs the file `toren.update` from the top folder of a USB stick, while everything else goes on.
+
+**The way of the file:**
+
+1. The kernel stops the drivers of USB keyboards and mice, looks for the file on every USB disk (FAT, exFAT and the other file systems
+   Toren reads), copies it into memory and starts the drivers again. It is the way of `log save` (ADR-0046), but reading. Two
+   sticks with the file are refused, since it would be a guess which one is meant.
+2. `updater` starts with three capabilities: that memory (read-only, and no program can change it), the endpoint `block-slot`, and the
+   console. It has no files, no USB and no network.
+3. It checks both signatures, then the image's length and SHA-384, then that the version may follow the running one: not older (version,
+   then commit time), no lower security version, the same processor architecture, and that it reads everything this version may have put
+   in TFS. Nothing in the file is used before the signatures are right.
+4. It shows both versions and asks for a code of four letters that is new each time. Anything else changes nothing.
+5. It writes as `update` from the stick does ("On a disk with two slots"), with the same code (`installer/src/slot.rs`).
+   The file's signed head goes into the slot's last MiB, for verified boot later.
+
+**What it can reach.** The partition server enforces it (`user/block-serve.rs`): `block-slot` is the slot that the running system was *not*
+started from, by what the bootloader told the kernel. The request `BEGIN` makes the menu forget that slot, and only after it is a write accepted. `OFFER`
+puts the slot in the menu on trial, and ends the writing. The menu's bytes come from the partition server. `BEGIN` is refused while the running version is itself on trial.
+A Toren that was started from a stick or a CD has no such slot.
+
+**The file:** a head of 36 KiB with the manifest and its two signatures (`user/toren-update`), then the sparse system image that is also
+in the installer. `make update-file` makes it unsigned. The person with the key signs it with
+[`tools/sign-update`](../tools/sign-update/README.md) on a computer without a network. The public keys that a Toren trusts
+are the files in [`user/updater/keys`](../user/updater/keys/README.md) when it was built. There are none yet, so a Toren built today refuses every file.
+
+**Not there yet:** the lowest security version kept on the encrypted disk, fetching over the network, and verified boot. With Secure Boot off, a
+person who holds the computer can still change either slot from another system (ADR-0058, section 5).
+
+**Tests:** the QEMU case `update-file` (`tests/update_file.py`) starts Toren from a disk with an `updater` that trusts a key made for that run.
+Refused, with every byte outside the Toren partition unchanged: no file, another key, either signature wrong, an older version, a
+file cut short, two files, and a wrong code. Then QEMU is killed in the middle of the write, and the old version starts and installs the
+update again. Only the idle slot and the menu may have changed. The new version is chosen, writes nothing while it is on trial, becomes the usual one and has the files. Last, the
+`updater` that is released refuses the test key. Not tried on real hardware.
+
 ## Open questions
 
 * Whether mode A should also write a small "Toren install record" (version, date, disk GUID) to
