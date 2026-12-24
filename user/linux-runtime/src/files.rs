@@ -218,9 +218,9 @@ impl<S: Service> Files for Disk<S> {
         self.root
     }
 
-    fn lookup(&mut self, folder: Node, name: &[u8]) -> Result<Node, HostError> {
+    fn lookup(&mut self, folder: Node, name: &[u8]) -> Result<(Node, Metadata), HostError> {
         let reply = self.call(TREE_LOOKUP, &[&folder.to_le_bytes(), name])?;
-        Ok(metadata(reply)?.0)
+        metadata(reply)
     }
 
     fn metadata(&mut self, node: Node) -> Result<Metadata, HostError> {

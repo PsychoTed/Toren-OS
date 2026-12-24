@@ -346,12 +346,12 @@ macro_rules! delegate_after_holds {
 }
 
 impl Files for Shared {
-    fn lookup(&mut self, folder: Node, name: &[u8]) -> Result<Node, HostError> {
+    fn lookup(&mut self, folder: Node, name: &[u8]) -> Result<(Node, Metadata), HostError> {
         if is_system(folder) {
             return self.member.lookup(folder, name);
         }
         match enter(self.disk.root(), folder, name) {
-            Some(node) => Ok(node),
+            Some(node) => Ok((node, self.member.metadata(node)?)),
             None => self.disk.lookup(folder, name),
         }
     }

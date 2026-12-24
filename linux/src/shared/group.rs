@@ -459,7 +459,9 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 } else {
                     return Ok(Some(call));
                 };
-                found.put(out);
+                found
+                    .and_then(|node| Ok((node, system_files::metadata(programs, node)?)))
+                    .put(out);
             }
             Call::List { folder } if is_system(folder) => {
                 system_files::list(programs, folder).put(out);

@@ -800,7 +800,7 @@ fn programs_as_files() {
     child.flush();
 
     let root = parent.root();
-    let system = parent.lookup(root, b"proc").unwrap();
+    let system = parent.lookup(root, b"proc").unwrap().0;
     assert!(is_system(system) && !is_system(root));
     let names = |member: &mut Member<Near>, folder| {
         let entries = member.list(folder).unwrap();
@@ -815,7 +815,7 @@ fn programs_as_files() {
     let find = |member: &mut Member<Near>, path: &str| {
         let mut names = path.split('/');
         names.try_fold(system, |folder, name| {
-            member.lookup(folder, name.as_bytes())
+            member.lookup(folder, name.as_bytes()).map(|(node, _)| node)
         })
     };
     let own = find(&mut child, "self").unwrap();
