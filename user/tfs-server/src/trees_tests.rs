@@ -413,8 +413,9 @@ impl Pairs {
             };
             assert_eq!(names(&listed), names(&expected));
             for (x, y) in expected.iter().zip(&listed) {
-                let metadata = disk.metadata(y.node).unwrap();
-                assert_eq!(disk.lookup(b, &y.name), Ok((y.node, metadata)));
+                let (node, metadata) = disk.lookup(b, &y.name).unwrap();
+                assert_eq!(node, y.node);
+                assert_eq!(disk.metadata(node), Ok(metadata));
                 same(ram, disk, x.node, y.node);
                 if x.kind == Kind::Folder {
                     folders.push((x.node, y.node));
