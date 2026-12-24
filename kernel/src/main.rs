@@ -26,6 +26,7 @@ mod display;
 mod elf;
 mod entropy;
 mod event;
+mod font;
 mod fs;
 mod input;
 mod ipc;

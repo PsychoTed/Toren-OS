@@ -11,13 +11,11 @@
 //! seriekonsolen, så att man kan köra systemet "huvudlöst" via `-serial stdio`.
 
 use crate::arch;
+use crate::font;
 use crate::limine::Framebuffer;
 use crate::sync::Mutex;
 use core::fmt;
-use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster, get_raster_width};
 
-const WEIGHT: FontWeight = FontWeight::Regular;
-const HEIGHT: RasterHeight = RasterHeight::Size20;
 const LINE_GAP: usize = 2;
 const MARGIN: usize = 8;
 const MAX_COLS: usize = 400;
@@ -340,8 +338,8 @@ pub static CONSOLE: Mutex<Console> = Mutex::new(Console {
 
 pub fn init(fb: Option<&Framebuffer>) {
     let mut c = CONSOLE.lock();
-    c.cell_w = get_raster_width(WEIGHT, HEIGHT);
-    c.cell_h = HEIGHT.val() + LINE_GAP;
+    c.cell_w = font::WIDTH;
+    c.cell_h = font::HEIGHT + LINE_GAP;
     c.screen = fb.and_then(|fb| console_screen(fb, c.cell_w, c.cell_h));
     c.boot_band = fb.zip(c.screen.as_ref()).is_some_and(|(fb, screen)| supports_boot_band(fb, screen));
     if let Some((width, height)) = c.resolution() {
@@ -631,13 +629,13 @@ impl Console {
         let cell = if cell == UNKNOWN { BLANK } else { cell };
         let x0 = MARGIN + col * self.cell_w;
         let y0 = MARGIN + row * self.cell_h;
-        let raster = get_raster(cell.ch(), WEIGHT, HEIGHT).or_else(|| get_raster('?', WEIGHT, HEIGHT));
-        let mut glyph = raster.iter().flat_map(|r| r.rows());
+        let glyph = font::glyph(cell.ch());
         let fg = cell.color().rgb();
         let (paper, ink) = (s.pixel(BACKGROUND), s.pixel(fg));
         for y in 0..self.cell_h {
-            let row: &[u8] = glyph.next().unwrap_or(&[]);
-            s.put_row(x0, y0 + y, self.cell_w, |x| match row.get(x) {
+            let (left, ink_of) = glyph.row(y);
+            // Left of `left` the difference wraps to an index far outside the row.
+            s.put_row(x0, y0 + y, self.cell_w, |x| match ink_of.get(x.wrapping_sub(left)) {
                 None | Some(&0) => paper,
                 Some(&u8::MAX) => ink,
                 Some(&i) => s.pixel(blend(BACKGROUND, fg, i)),
@@ -1104,7 +1102,7 @@ macro_rules! cprint {
 #[cfg(feature = "selftest")]
 fn picture_is_whole(bytes_pp: usize) -> bool {
     use fmt::Write;
-    let (cell_w, cell_h) = (get_raster_width(WEIGHT, HEIGHT), HEIGHT.val() + LINE_GAP);
+    let (cell_w, cell_h) = (font::WIDTH, font::HEIGHT + LINE_GAP);
     let (cols, rows) = (9, 4);
     let (width, height) = (cols * cell_w + 2 * MARGIN + 3, rows * cell_h + 2 * MARGIN + 5);
     let pitch = (width * bytes_pp).next_multiple_of(4) + 8;
@@ -1263,6 +1261,7 @@ pub fn test_scrollback() -> bool {
     drop(c);
     drop(grid);
 
+    check("font", font::same_as_crate());
     check("picture", [3, 4].into_iter().all(picture_is_whole));
 
     #[cfg(target_arch = "x86_64")]
