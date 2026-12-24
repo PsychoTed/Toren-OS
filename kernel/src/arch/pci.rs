@@ -74,13 +74,22 @@ impl Region {
     }
 }
 
+/// The machine's MCFG, with a line in the log when the number of regions makes it unusable.
+/// Apart from [`parse_mcfg`], which the self-test runs while `selftest --json` prints.
+pub fn read_mcfg(table: &[u8]) -> Mcfg {
+    let payload = table.get(44..).unwrap_or(&[]);
+    let (regions, rest) = (payload.len() / 16, payload.len() % 16);
+    if rest != 0 || !(1..=MAX_REGIONS).contains(&regions) {
+        crate::println!("PCI: MCFG table has {regions} regions and {rest} bytes more, limit {MAX_REGIONS} regions");
+    }
+    parse_mcfg(table).unwrap_or(Mcfg::EMPTY)
+}
+
 /// Parse the payload of a checksum-verified MCFG. A malformed or ambiguous
 /// allocation invalidates the table before the kernel touches any MMIO.
-pub fn parse_mcfg(table: &[u8]) -> Option<Mcfg> {
+fn parse_mcfg(table: &[u8]) -> Option<Mcfg> {
     let mut entries = table.get(44..)?.chunks_exact(16);
     if !entries.remainder().is_empty() || !(1..=MAX_REGIONS).contains(&entries.len()) {
-        crate::println!("PCI: MCFG table has {} regions and {} bytes more, limit {MAX_REGIONS} regions",
-            entries.len(), entries.remainder().len());
         return None;
     }
     let mut mcfg = Mcfg::EMPTY;
@@ -256,6 +265,12 @@ fn scan(region: Region, found: &mut Vec<Function>, trace: bool) -> Result<Bridge
             // scanner supplies aligned offsets within the selected function.
             u32::from_le(unsafe { config.add(offset + reg).cast::<u32>().read_volatile() })
         })
+    }, |bus, device, function, numbers| {
+        let [primary, secondary, subordinate, _] = numbers.to_le_bytes();
+        crate::println!(
+            "PCI: bridge {:04x}:{bus:02x}:{device:02x}.{function} skipped with all behind it: bus numbers {primary:02x} {secondary:02x}-{subordinate:02x}",
+            region.segment
+        );
     })
 }
 
@@ -410,6 +425,9 @@ fn scan_with<R: FnMut(u8, u8, usize) -> u32>(
     region: Region,
     found: &mut Vec<Function>,
     mut open: impl FnMut(u8) -> Option<R>,
+    // Told of the first refused bridges: bus, device, function and the register with its bus
+    // numbers. A parameter, so that the self-test prints nothing inside its JSON.
+    mut refused: impl FnMut(u8, u8, u8, u32),
 ) -> Result<Bridges, &'static str> {
     let mut bridges = Bridges::default();
     let mut pending = [0; 256];
@@ -487,10 +505,7 @@ fn scan_with<R: FnMut(u8, u8, usize) -> u32>(
                         bridges.refused += 1;
                         // Firmware decides how many: the first few, and all of them in the total.
                         if bridges.refused <= 4 {
-                            crate::println!(
-                                "PCI: bridge {:04x}:{bus:02x}:{device:02x}.{function} skipped with all behind it: bus numbers {:02x} {secondary:02x}-{subordinate:02x}",
-                                region.segment, numbers as u8
-                            );
+                            refused(bus, device, function, numbers);
                         }
                     }
                 }
@@ -4566,6 +4581,7 @@ pub fn test_scan() -> bool {
     };
     let mut found = Vec::new();
     let mut visited = 0u8;
+    let mut refused = 0;
     let result = scan_with(region, &mut found, |bus| {
         if !(2..=4).contains(&bus) || visited & (1 << bus) != 0 {
             return None;
@@ -4599,7 +4615,7 @@ pub fn test_scan() -> bool {
                 _ => u32::MAX,
             }
         })
-    });
+    }, |_, _, _, _| refused += 1);
     super::pci_xhci::test()
         && super::pci_ahci::test()
         && super::pci_nvme::test()
@@ -4625,6 +4641,7 @@ pub fn test_scan() -> bool {
         && test_alias_deadlines()
         && test_msix_ranges()
         && result == Ok(Bridges { seen: 6, unset: 1, refused: 4 })
+        && refused == 4
         && visited == (1 << 2 | 1 << 3)
         && found.len() == 8
         && test_scan_limit()
@@ -4648,7 +4665,7 @@ fn test_scan_limit() -> bool {
             0x18 => 0x0004_0000 | u32::from(bus + 1) << 8 | u32::from(bus),
             _ => 0,
         })
-    }) == Err("over 1024 functions")
+    }, |_, _, _, _| ()) == Err("over 1024 functions")
         && found.len() == MAX_FUNCTIONS
 }
 
