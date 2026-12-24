@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 use toren_linux::ram::{OpenFiles, Tree};
 use toren_linux::shared::{Channel, Group, HasOpenFiles, Member, Memory, is_in_memory};
 use toren_linux::{
-    Entry, Files, HostError, Kind, Lock, LockOwner, Metadata, Node, OpenFile, OpenState, Stream,
+    Entry, Files, HostError, Kind, Lock, LockOwner, Metadata, Node, OpenFile, OpenState, Opened,
+    Stream,
 };
 
 /// The number of the first program.
@@ -341,7 +342,7 @@ impl Files for MappedFiles {
         fn set_permissions(node: Node, permissions: u16) -> Result<(), HostError>;
         fn set_modified(node: Node, time: u64) -> Result<(), HostError>;
         fn hold(node: Node);
-        fn open(flags: u32) -> OpenFile;
+        fn open(flags: u32, file: Option<Opened>) -> OpenFile;
         fn open_state(open: OpenFile) -> OpenState;
         fn set_open_state(open: OpenFile, state: OpenState);
         fn hold_open(open: OpenFile);

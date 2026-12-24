@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use crate::files::Open;
-use crate::{Info, NetSocket, Network, Registers, SharedFile, Terminal, Timer};
+use crate::{
+    Info, NetSocket, Network, Opened, Registers, SharedFile, Terminal, Timer, Watcher, Watching,
+};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -183,8 +185,8 @@ pub trait Files {
 
     fn hold(&mut self, node: Node);
     fn release(&mut self, node: Node);
-    /// A new open file at position 0, held once.
-    fn open(&mut self, flags: u32) -> OpenFile;
+    /// A new open file at position 0, held once. `file` is for those who watch it ([`Host::watching`]).
+    fn open(&mut self, flags: u32, file: Option<Opened>) -> OpenFile;
     fn open_state(&mut self, open: OpenFile) -> OpenState;
     fn set_open_state(&mut self, open: OpenFile, state: OpenState);
     fn hold_open(&mut self, open: OpenFile);
@@ -575,6 +577,8 @@ pub enum Source {
     PairWritable(PairNumber, Side),
     /// [`PairState::read_changes`] and `write_changes` are not these any more.
     PairChanged(PairNumber, Side, [u64; 2]),
+    /// [`WatcherState::changes`](crate::WatcherState::changes) is not this number any more.
+    WatcherChanged(Watcher, u64),
     /// [`Processes::reap`] has an answer.
     Child(Children),
     /// [`Files::lock`] has nothing in its way.
@@ -611,6 +615,8 @@ pub trait Host {
     fn files(&mut self) -> &mut Self::Files;
     fn pipes(&mut self) -> &mut Self::Pipes;
     fn processes(&mut self) -> &mut Self::Processes;
+    /// Who watches the files.
+    fn watching(&mut self) -> &mut dyn Watching;
     /// `None` for a program without a network.
     fn network(&mut self) -> Option<&mut dyn Network> {
         None
@@ -831,6 +837,10 @@ pub mod testing {
             &mut self.alone
         }
 
+        fn watching(&mut self) -> &mut dyn Watching {
+            &mut self.tree.opens
+        }
+
         fn network(&mut self) -> Option<&mut dyn Network> {
             Some(&mut **self.network.as_mut()?)
         }
@@ -969,6 +979,9 @@ pub mod testing {
             match source {
                 Source::ConsoleInput => !self.input.is_empty(),
                 Source::Unlocked(file, lock) => self.tree.find_lock(file, lock).is_none(),
+                Source::WatcherChanged(watcher, seen) => {
+                    self.tree.opens.watcher(watcher).changes != seen
+                }
                 Source::NetChanged(socket, came, went) => {
                     let network = self.network.as_mut().expect("a network");
                     network.state(socket).changes != [came, went]

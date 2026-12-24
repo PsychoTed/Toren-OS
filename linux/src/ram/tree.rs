@@ -3,7 +3,9 @@
 //! Files in memory. It panics when the library breaks the contract of [`Files`].
 
 use super::OpenFiles;
-use crate::{Entry, Files, HostError, Kind, Lock, LockOwner, Metadata, Node, OpenFile, OpenState};
+use crate::{
+    Entry, Files, HostError, Kind, Lock, LockOwner, Metadata, Node, OpenFile, OpenState, Opened,
+};
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
@@ -309,8 +311,8 @@ impl Files for Tree {
         self.drop_unused(node);
     }
 
-    fn open(&mut self, flags: u32) -> OpenFile {
-        self.opens.open(flags)
+    fn open(&mut self, flags: u32, file: Option<Opened>) -> OpenFile {
+        self.opens.open(flags, file)
     }
 
     fn open_state(&mut self, open: OpenFile) -> OpenState {

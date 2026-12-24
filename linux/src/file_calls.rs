@@ -8,9 +8,10 @@ use crate::layout::{self, Stat, bytes, words};
 use crate::memory::{CHUNK, check_user};
 use crate::paths::{Found, Location, allowed, resolve};
 use crate::shared::is_in_memory;
+use crate::watching::{folder_bit, opened};
 use crate::{
-    Clock, End, Entry, Errno, Files, Host, HostError, Kind, Metadata, Node, OpenFile, OpenState,
-    PairNumber, Pipes, Process, Side, Source, Terminal, pair_calls,
+    Clock, End, Entry, Errno, FileEvent, Files, Host, HostError, Kind, Metadata, Node, OpenFile,
+    OpenState, PairNumber, Pipes, Process, Side, Source, Terminal, pair_calls,
 };
 use alloc::vec::Vec;
 use linux_raw_sys::{general as raw, ioctl};
@@ -150,11 +151,15 @@ impl Process {
         let absolute = found.as_ref().map_or_else(|_| path.clone(), Found::path);
         let terminal = self.open_terminal(host, &absolute, flags)?;
         let is_new = terminal.is_some();
+        let number = descriptor(&absolute);
+        let place = found.as_ref().ok().and_then(Found::place);
+        let place = place.filter(|_| number.is_none());
+        let place = place.map(|(folder, name)| (folder, name.into()));
         let file = if let Some(terminal) = terminal {
             terminal
         } else if let Some(device) = device(&absolute) {
             Object::Device(device)
-        } else if let Some(fd) = descriptor(&absolute) {
+        } else if let Some(fd) = number {
             self.reopen(host, fd, flags)?
         } else {
             self.open_found(host, found?, flags, mode)?
@@ -163,7 +168,8 @@ impl Process {
         if !is_new {
             file.hold(host);
         }
-        let open = Open::new(host, file, flags & STATUS_FLAGS);
+        let opened = opened(&file, place, flags);
+        let open = Open::with_file(host, file, flags & STATUS_FLAGS, opened);
         // There is room, as checked above.
         self.files.open(open, self.open_files(), close_on_exec)
     }
@@ -191,6 +197,7 @@ impl Process {
                 self.allowed(&metadata, wanted)?;
                 if flags & raw::O_TRUNC != 0 && mode != raw::O_RDONLY {
                     host.files().set_size(*node, 0)?;
+                    self.tell(host, fd, raw::IN_MODIFY);
                 }
             }
             Object::Folder(location) => {
@@ -216,6 +223,7 @@ impl Process {
             | Object::Counter { .. }
             | Object::Timer { .. }
             | Object::Epoll(_)
+            | Object::Watcher(_)
             | Object::Pair(_, Side::Screen) => {
                 return Err(Errno::ENXIO);
             }
@@ -242,12 +250,12 @@ impl Process {
             }
             self.may_change(host, &found.folder)?;
             let permissions = self.new_permissions(mode);
-            return Ok(Object::File(host.files().create(
-                found.folder.node(),
-                &found.name,
-                Kind::File,
-                permissions,
-            )?));
+            let folder = found.folder.node();
+            let file = host
+                .files()
+                .create(folder, &found.name, Kind::File, permissions)?;
+            created(host, &found, false);
+            return Ok(Object::File(file));
         };
         if has(raw::O_CREAT | raw::O_EXCL) {
             return Err(Errno::EEXIST);
@@ -280,6 +288,7 @@ impl Process {
             }
             if has(raw::O_TRUNC) && writes {
                 host.files().set_size(node, 0)?;
+                changed(host, node, &found, raw::IN_MODIFY);
             }
         }
         Ok(Object::File(node))
@@ -514,6 +523,9 @@ impl Process {
         if let Object::Timer { counter, .. } = file {
             return self.read_timer(host, counter, flags, [addr, len]);
         }
+        if let Object::Watcher(watcher) = file {
+            return self.read_watcher(host, watcher, flags, [addr, len]);
+        }
         let len = len.min(MAX_TRANSFER);
         let mut buf = Vec::new();
         let all = self.call().all;
@@ -548,6 +560,9 @@ impl Process {
                 Err(e) if done == 0 => return Err(e),
                 Err(_) => break,
             }
+        }
+        if done > 0 {
+            self.tell(host, fd, raw::IN_ACCESS);
         }
         Ok(done)
     }
@@ -614,6 +629,9 @@ impl Process {
                 Err(_) => break,
             }
         }
+        if done > 0 {
+            self.tell(host, fd, raw::IN_MODIFY);
+        }
         Ok(done)
     }
 
@@ -638,7 +656,8 @@ impl Process {
             | Object::Inet(_)
             | Object::Counter { .. }
             | Object::Timer { .. }
-            | Object::Epoll(_) => Err(Errno::ESPIPE),
+            | Object::Epoll(_)
+            | Object::Watcher(_) => Err(Errno::ESPIPE),
             _ => Ok(offset),
         }
     }
@@ -776,6 +795,10 @@ impl Process {
                 break;
             }
         }
+        if done > 0 {
+            self.tell(host, from, raw::IN_ACCESS);
+            self.tell(host, to, raw::IN_MODIFY);
+        }
         let end = start.saturating_add(done);
         if offset == 0 {
             set_position(host, source_open, end);
@@ -805,7 +828,8 @@ impl Process {
             Object::Device(_)
             | Object::Counter { .. }
             | Object::Timer { .. }
-            | Object::Epoll(_) => return Ok(0),
+            | Object::Epoll(_)
+            | Object::Watcher(_) => return Ok(0),
             Object::File(node) => host.files().metadata(*node)?.size,
             Object::Folder(_) => i64::MAX as u64,
         };
@@ -988,6 +1012,11 @@ impl Process {
         match &self.files.get(fd)?.object {
             Object::Console { .. } => {}
             Object::Pair(pair, side) => return self.pair_ioctl(host, (*pair, *side), request, arg),
+            Object::Watcher(watcher) if int(request) == ioctl::FIONREAD => {
+                let bytes = host.watching().watcher(*watcher).bytes as u32;
+                self.memory.write(host, arg, &bytes.to_le_bytes())?;
+                return Ok(0);
+            }
             object @ (Object::Pipe(..) | Object::Socket(_)) if int(request) == ioctl::FIONREAD => {
                 let pipe = match object {
                     Object::Pipe(pipe, _) => Some(*pipe),
@@ -1147,7 +1176,10 @@ impl Process {
                 gid: user,
                 ..Stat::default()
             },
-            Object::Counter { .. } | Object::Timer { .. } | Object::Epoll(_) => Stat {
+            Object::Counter { .. }
+            | Object::Timer { .. }
+            | Object::Epoll(_)
+            | Object::Watcher(_) => Stat {
                 dev: 5,
                 ino: 1,
                 nlink: 1,
@@ -1403,6 +1435,7 @@ impl Process {
         }
         self.memory.write(host, addr, &out)?;
         set_position(host, shared, next);
+        self.tell(host, fd, raw::IN_ACCESS);
         Ok(out.len() as u64)
     }
 
@@ -1448,6 +1481,7 @@ impl Process {
         let permissions = self.new_permissions(mode & 0o1777);
         host.files()
             .create(found.folder.node(), &found.name, Kind::Folder, permissions)?;
+        created(host, &found, true);
         Ok(0)
     }
 
@@ -1478,6 +1512,7 @@ impl Process {
         }
         host.files()
             .create_link(found.folder.node(), &found.name, &target)?;
+        created(host, &found, false);
         Ok(0)
     }
 
@@ -1511,6 +1546,13 @@ impl Process {
         }
         host.files()
             .add_name(node, found.folder.node(), &found.name)?;
+        // The number of its names.
+        host.watching().happened(FileEvent::Node {
+            node,
+            place: None,
+            events: raw::IN_ATTRIB,
+        });
+        created(host, &found, false);
         Ok(0)
     }
 
@@ -1534,7 +1576,7 @@ impl Process {
         if found.name.is_empty() {
             return Err(Errno::EISDIR);
         }
-        let (_, metadata) = found.existing()?;
+        let (node, metadata) = found.existing()?;
         self.may_change(host, &found.folder)?;
         match (folder, metadata.kind) {
             (true, Kind::File | Kind::Link | Kind::Socket) => return Err(Errno::ENOTDIR),
@@ -1542,6 +1584,12 @@ impl Process {
             _ => {}
         }
         host.files().remove(found.folder.node(), &found.name)?;
+        host.watching().happened(FileEvent::Removed {
+            node,
+            place: (found.folder.node(), &found.name),
+            is_folder: folder,
+            last: folder || metadata.links <= 1,
+        });
         Ok(0)
     }
 
@@ -1600,6 +1648,15 @@ impl Process {
             target.folder.node(),
             &target.name,
         )?;
+        host.watching().happened(FileEvent::Moved {
+            node,
+            from: (source.folder.node(), &source.name),
+            to: (target.folder.node(), &target.name),
+            is_folder: moves_folder,
+            replaced: target
+                .node
+                .map(|(old, metadata)| (old, moves_folder || metadata.links <= 1)),
+        });
         if moves_folder {
             let ways = self.files.folders_mut().chain([&mut self.folder]);
             ways.for_each(|way| way.moved(node, &target.folder, &target.name));
@@ -1609,15 +1666,18 @@ impl Process {
 
     pub(crate) fn chmod(&mut self, host: &mut impl Host, at: u64, path: u64, mode: u64) -> Reply {
         let path = self.path(host, path)?;
-        let (node, _) = self.find(host, at, &path, true)?.existing()?;
+        let found = self.find(host, at, &path, true)?;
+        let (node, _) = found.existing()?;
         host.files()
             .set_permissions(node, (mode & PERMISSIONS) as u16)?;
+        changed(host, node, &found, raw::IN_ATTRIB);
         Ok(0)
     }
 
     pub(crate) fn fchmod(&mut self, host: &mut impl Host, fd: u64, mode: u64) -> Reply {
         host.files()
             .set_permissions(self.node(fd)?, (mode & PERMISSIONS) as u16)?;
+        self.tell(host, fd, raw::IN_ATTRIB);
         Ok(0)
     }
 
@@ -1673,7 +1733,8 @@ impl Process {
         if i64::try_from(size).is_err() {
             return Err(Errno::EINVAL);
         }
-        let (node, metadata) = self.find(host, HERE, &path, true)?.existing()?;
+        let found = self.find(host, HERE, &path, true)?;
+        let (node, metadata) = found.existing()?;
         if metadata.kind == Kind::Folder {
             return Err(Errno::EISDIR);
         }
@@ -1682,6 +1743,7 @@ impl Process {
         }
         self.allowed(&metadata, raw::W_OK)?;
         host.files().set_size(node, size)?;
+        changed(host, node, &found, raw::IN_MODIFY);
         Ok(0)
     }
 
@@ -1694,6 +1756,7 @@ impl Process {
             Object::File(node) if open.writable() => host.files().set_size(node, size)?,
             _ => return Err(Errno::EINVAL),
         }
+        self.tell(host, fd, raw::IN_MODIFY);
         Ok(0)
     }
 
@@ -1733,6 +1796,7 @@ impl Process {
             }
             host.files().set_size(node, end)?;
         }
+        self.tell(host, fd, raw::IN_MODIFY);
         Ok(0)
     }
 
@@ -1749,24 +1813,37 @@ impl Process {
         }
         let now = host.now(Clock::Real);
         // The access time is not kept, but it must be a valid time.
-        let modified = if times == 0 {
-            Some(now)
+        let (accessed, modified) = if times == 0 {
+            (Some(now), Some(now))
         } else {
             let raw: [u8; 32] = self.get(host, times)?;
             let (accessed, modified) = raw.split_at(16);
-            time_argument(accessed, now)?;
-            time_argument(modified, now)?
+            (time_argument(accessed, now)?, time_argument(modified, now)?)
         };
-        let node = if path == 0 {
-            self.node(at)?
+        let found = if path == 0 {
+            None
         } else {
             let path = self.path(host, path)?;
-            self.find(host, at, &path, int(flags) & raw::AT_SYMLINK_NOFOLLOW == 0)?
-                .existing()?
-                .0
+            let follow = int(flags) & raw::AT_SYMLINK_NOFOLLOW == 0;
+            Some(self.find(host, at, &path, follow)?)
+        };
+        let node = match &found {
+            None => self.node(at)?,
+            Some(found) => found.existing()?.0,
         };
         if let Some(time) = modified {
             host.files().set_modified(node, time)?;
+        }
+        // Only one of them looks as if the program had read or written.
+        let events = match (accessed, modified) {
+            (Some(_), Some(_)) => raw::IN_ATTRIB,
+            (Some(_), None) => raw::IN_ACCESS,
+            (None, Some(_)) => raw::IN_MODIFY,
+            (None, None) => return Ok(0),
+        };
+        match &found {
+            None => self.tell(host, at, events),
+            Some(found) => changed(host, node, found, events),
         }
         Ok(0)
     }
@@ -1849,6 +1926,26 @@ impl At {
             At::Offset(offset) => At::Offset(offset.saturating_add(done)),
         }
     }
+}
+
+/// Something has a new name in a folder.
+pub(crate) fn created(host: &mut impl Host, found: &Found, is_folder: bool) {
+    host.watching().happened(FileEvent::Created {
+        place: (found.folder.node(), &found.name),
+        is_folder,
+    });
+}
+
+/// Something happened to a node that was found by its name.
+fn changed(host: &mut impl Host, node: Node, found: &Found, events: u32) {
+    let is_folder = found
+        .node
+        .is_some_and(|(_, metadata)| metadata.kind == Kind::Folder);
+    host.watching().happened(FileEvent::Node {
+        node,
+        place: found.place(),
+        events: events | folder_bit(is_folder),
+    });
 }
 
 fn set_position(host: &mut impl Host, open: OpenFile, position: u64) {
@@ -2218,6 +2315,11 @@ pub mod tests {
         raw::__NR_utimensat,
         raw::__NR_umask,
         raw::__NR_mmap,
+        raw::__NR_inotify_init,
+        raw::__NR_inotify_init1,
+        raw::__NR_inotify_add_watch,
+        raw::__NR_inotify_add_watch,
+        raw::__NR_inotify_rm_watch,
     ];
     const SOCKET_CALLS: &[u32] = &[
         raw::__NR_close,

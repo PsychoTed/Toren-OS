@@ -545,6 +545,10 @@ impl Process {
             nr::__NR_epoll_wait => self.epoll_wait_milliseconds(host, [a, b, c, d], [0; 2]),
             nr::__NR_epoll_pwait => self.epoll_wait_milliseconds(host, [a, b, c, d], [e, f]),
             nr::__NR_epoll_pwait2 => self.epoll_wait_time(host, [a, b, c, d], [e, f]),
+            nr::__NR_inotify_init => self.inotify_init(host, 0),
+            nr::__NR_inotify_init1 => self.inotify_init(host, a),
+            nr::__NR_inotify_add_watch => self.inotify_add_watch(host, a, b, c),
+            nr::__NR_inotify_rm_watch => self.inotify_rm_watch(host, a, b),
             nr::__NR_statfs => self.statfs_path(host, a, b),
             nr::__NR_fstatfs => self
                 .files

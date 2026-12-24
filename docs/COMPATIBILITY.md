@@ -360,6 +360,23 @@ Known differences from Linux:
   connection that nobody accepted when the listener ends.
 * With `EPOLLET`, an `eventfd` with `EFD_SEMAPHORE` is also reported again after a read that leaves something.
 
+### Watching files
+
+Programs that want to hear when files change (`inotify`: file managers, `tail -f`, everything that uses GLib) hear of what the
+Linux programs of the same `linux` command do. The library tells the host what its program did
+(`linux/src/watching.rs`), and the host keeps who watches what, the events that nobody has read, and the names under
+which files are open (`linux/src/ram/watches.rs` and `opens.rs`). So the last program that closes a file causes the event,
+also when it was killed, and an open file that is renamed is reported with its new name. As long as nobody watches, a process does not
+tell what it reads and writes, so that this costs nothing.
+
+Known differences from Linux:
+
+* **What other programs of Toren do with the files under `/linux` is not noticed**, nor what another `linux` command does. The file service has
+  no way to tell yet.
+* Starting a program and mapping a file cause no events for the files that are read for that.
+* The events that wait for one program can have 256 KiB together, then `IN_Q_OVERFLOW` comes. Linux counts events, 16,384. All programs together can watch 8,192 files.
+* When a file is watched for the first time, a program that is just then reading or writing in another thread can miss telling of that one call.
+
 ### Network
 
 `AF_INET` sockets, TCP and UDP, are in `linux/src/inet.rs`. The library keeps what Linux has and Toren's network service has

@@ -10,7 +10,7 @@
 use super::host::FileService;
 use super::link::{
     ACCESS, CHANGED, LAST, LOST, MAP, MAP_REQUEST, MORE, PIECE, REFUSED, REST, SIGNAL, STARTED,
-    map_request, message, number, read,
+    WATCHED, map_request, message, number, read,
 };
 use super::lock::Lock;
 use super::memory::Object;
@@ -74,6 +74,8 @@ pub struct Service {
     /// Raised for everything that the first thread waits for.
     events: Notification,
     windows: WindowServer,
+    /// The processes know that a program watches files.
+    watched: bool,
     /// Of the keyboard, for windows.
     pub layout: Layout,
 }
@@ -129,6 +131,7 @@ pub fn run(startup: &Startup<'_>, requests: Handle) -> ! {
         requests,
         events,
         windows,
+        watched: false,
         layout,
     };
     // SAFETY: there is no other thread yet.
@@ -331,6 +334,14 @@ impl Service {
         if self.group.windows_have_news() {
             self.wake_windows();
         }
+        // Those who ask see it in the answer. Others would not tell what they do with their files.
+        let watched = self.group.has_watches();
+        if watched && !self.watched {
+            for place in self.places.values() {
+                let _ = place.wake.signal(WATCHED);
+            }
+        }
+        self.watched = watched;
         for (processes, bits) in [
             (self.group.signalled(), SIGNAL | CHANGED),
             (self.group.woken(), CHANGED),
