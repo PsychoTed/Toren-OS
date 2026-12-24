@@ -238,7 +238,18 @@ On Toren the service that the programs of a `linux` command share is the window 
 of the desktop ([ADR-0055](adr/0055-windows-of-linux-programs.md)). Each window of a program is an ordinary Toren window, whose title begins with
 "Linux: ". It can be moved, resized, maximized and closed, and the program draws in the new size. The program gets the mouse when it is over the
 window: moves, buttons and the wheel. It gets the keys when its window has the focus. The windows of a command that was just typed get it as they open, until the user presses a key or clicks, and the terminal gets it back when they close. `weston-simple-shm` (moving), `weston-flower` (with cairo,
-a new flower for each click), `weston-smoke` (smoke that follows the mouse) and `weston-eventdemo` (which prints the keys) work in QEMU, and so does a small program with GTK 4. None was tried on a real computer yet. Known differences:
+a new flower for each click), `weston-smoke` (smoke that follows the mouse) and `weston-eventdemo` (which prints the keys) work in QEMU, and so do these programs, unchanged from Ubuntu 24.04:
+
+| Program | Made with | Tried |
+|---|---|---|
+| GNOME Calculator, GNOME Text Editor | GTK 4 | counts, takes text |
+| Mousepad | GTK 3 | takes text |
+| Evince | GTK 3 | shows a PDF |
+| FeatherPad | Qt 5 | takes text |
+| KeePassXC | Qt 5 | its first window |
+| mpv, with `--vo=wlshm` | Wayland alone | plays a video, without sound |
+
+None was tried on a real computer yet. They warn that there is no session bus (D-Bus) and no graphics card, and go on without. Known differences:
 
 * At most four windows of Linux programs at a time, all programs together. The next one is closed at once, and the terminal says why.
 * What is transparent is black.

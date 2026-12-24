@@ -60,6 +60,7 @@ const WAIT: usize = 0;
 const WAKE: usize = 1;
 const REQUEUE: usize = 3;
 const CMP_REQUEUE: usize = 4;
+const WAKE_OP: usize = 5;
 const WAIT_BITSET: usize = 9;
 const WAKE_BITSET: usize = 10;
 const PRIVATE: usize = 128;
@@ -116,6 +117,23 @@ fn answers() {
     show!("wake fewer than none", FUTEX, a, CMP_REQUEUE, usize::MAX, 1, a, 5);
     show!("requeue to an odd address", FUTEX, a, CMP_REQUEUE, 1, 1, a + 1, 5);
     show!("unknown", FUTEX, a, 99);
+    let second = AtomicU32::new(0);
+    let b = at(&second);
+    // Set, add, set bits, clear bits, exchange bits, and none; the operand as it is and as a number of a bit.
+    for operation in 0..16 {
+        second.store(0x35, SeqCst);
+        let encoded = operation << 28 | 5 << 12;
+        show!("change and wake", FUTEX, a, WAKE_OP, 1, 1, b, encoded);
+        println!("  {:#x}", second.load(SeqCst));
+    }
+    second.store(7, SeqCst);
+    show!("add less than nothing", FUTEX, a, WAKE_OP | PRIVATE, 1, 1, b, 1 << 28 | 0xFFE << 12);
+    println!("  {}", second.load(SeqCst));
+    for comparison in 6..16 {
+        show!("no comparison", FUTEX, a, WAKE_OP, 1, 1, b, comparison << 24);
+    }
+    show!("change at an odd address", FUTEX, a, WAKE_OP, 1, 1, b + 1, 0);
+    show!("change nothing that is there", FUTEX, a, WAKE_OP, 1, 1, 0, 0);
     show!("list of another size", SET_ROBUST_LIST, a, 23);
     show!("nobody", TGKILL, getpid(), 0x3FFF_FFF0, 0);
     show!("bad thread", TGKILL, getpid(), 0, 0);
@@ -178,6 +196,22 @@ fn queues() {
     for _ in 0..2 {
         show!("the last ones", FUTEX, at(&FIRST), WAKE, 1);
         println!("  {}", woken.recv().unwrap());
+    }
+    // Whether the one that waits there is woken depends on what the number was.
+    for comparison in 0..6 {
+        for (other, number) in [(0xFFF, u32::MAX), (0xFFF, 0), (0, u32::MAX)] {
+            queue(&FIRST, &second, 1, &sender);
+            second.store(number, SeqCst);
+            // The number stays as it is.
+            let encoded = 2 << 28 | comparison << 24 | other;
+            let result = call(FUTEX, [at(&FIRST), WAKE_OP, 1, 1, at(&second), encoded]);
+            println!("compare {comparison} {other:#x} {number:#x}: {result}");
+            second.store(0, SeqCst);
+            if result == 0 {
+                call(FUTEX, [at(&second), WAKE, 1, 0, 0, 0]);
+            }
+            println!("  {}", woken.recv().unwrap());
+        }
     }
     queue(&FIRST, &second, 3, &sender);
     show!("all", FUTEX, at(&second), WAKE, MANY);

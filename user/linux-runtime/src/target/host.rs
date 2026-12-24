@@ -540,6 +540,13 @@ impl Host for Toren {
         Ok(())
     }
 
+    fn exchange(&mut self, addr: u64, old: u32, new: u32) -> Result<u32, HostError> {
+        // SAFETY: as above, and the library only asks for aligned addresses.
+        let there = unsafe { AtomicU32::from_ptr(addr as *mut u32) };
+        let result = there.compare_exchange(old, new, Ordering::SeqCst, Ordering::SeqCst);
+        Ok(result.unwrap_or_else(|other| other))
+    }
+
     fn map(&mut self, addr: u64, len: u64, prot: Protection) -> Result<(), HostError> {
         let range = addr..addr + len;
         let (state, flags) = match prot {
