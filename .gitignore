@@ -17,5 +17,6 @@
 /gui/i18n/target
 /tfs-recovery/target
 /tools/sign-update/target
+/boot/selector/target
 /apps/target
 __pycache__/

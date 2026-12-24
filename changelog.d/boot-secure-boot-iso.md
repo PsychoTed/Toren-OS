@@ -4,4 +4,4 @@
   that certificate. The signature covers Limine, its menu, the kernel and every program: one changed byte stops the start. An ISO made without
   a key is as before.
 - `make test-secure-boot` tests it in QEMU with keys made for the run, also in CI.
-- Not yet: an installed disk still needs Secure Boot off ([docs/BOOT.md](../docs/BOOT.md)). Not tried on a real computer.
+- Not tried on a real computer ([docs/BOOT.md](../docs/BOOT.md)).

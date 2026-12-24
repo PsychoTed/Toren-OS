@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! The selector for Secure Boot (ADR-0058, docs/BOOT.md "Secure Boot"): the first program that the
+//! firmware starts on an installed disk. It reads which of the two system slots is the usual one
+//! and starts that slot's Limine.
+//!
+//! The choice is written on the machine, so nothing vouches for it. It can only name one of the two
+//! slots: the firmware loads the file, checks its signature, and refuses it if it is not trusted.
+//! This program never runs, copies or hands on anything else that it reads.
+#![no_main]
+#![no_std]
+#![deny(unsafe_code)]
+
+#[path = "../../../user/boot-slots.rs"]
+#[allow(dead_code)]
+mod boot_slots;
+
+use boot_slots::{Menu, SECTOR, Slot};
+use core::mem::MaybeUninit;
+use core::time::Duration;
+use uefi::boot::{self, LoadImageSource, OpenProtocolAttributes, OpenProtocolParams, SearchType};
+use uefi::prelude::*;
+use uefi::proto::BootPolicy;
+use uefi::proto::console::text::Key;
+use uefi::proto::device_path::build::{self, DevicePathBuilder};
+use uefi::proto::device_path::media::{HardDrive, PartitionFormat};
+use uefi::proto::device_path::{
+    DevicePath, DevicePathNode, DevicePathNodeEnum, LoadedImageDevicePath,
+};
+use uefi::proto::media::file::{File, FileAttribute, FileMode, RegularFile};
+use uefi::{CStr16, Handle, Identify, cstr16, println};
+
+/// The file with the choice. It is also a menu that Limine understands, for a disk without this program.
+const MENU: &CStr16 = cstr16!("\\boot\\limine\\limine.conf");
+const LOADER: &CStr16 = cstr16!("\\EFI\\BOOT\\BOOTX64.EFI");
+/// Seconds to choose in, when there is a choice, and when the first choice did not start.
+const WAIT: u32 = 3;
+const WAIT_AFTER_FAILURE: u32 = 10;
+const POLLS_PER_SECOND: u32 = 20;
+
+type Choice = (&'static str, Slot);
+
+#[entry]
+fn main() -> Status {
+    let menu = read_menu();
+    let mut choices = match menu {
+        Some(menu) => menu.choices(),
+        None => [
+            Some(("Toren OS, system A", Slot::A)),
+            Some(("Toren OS, system B", Slot::B)),
+        ],
+    };
+    // Without a usual one nothing starts by itself.
+    let mut wait = menu.map(|_| WAIT);
+    if menu.is_none() {
+        println!("The start menu of this disk cannot be read.");
+    }
+    while let Some(at) = choose(&choices, wait) {
+        let Some((name, slot)) = choices[at].take() else {
+            continue;
+        };
+        let problem = start(slot);
+        match problem.status() {
+            Status::SECURITY_VIOLATION | Status::ACCESS_DENIED => {
+                println!("{name}: refused by Secure Boot. Its signature is not trusted.")
+            }
+            Status::NOT_FOUND => println!("{name}: not on this disk."),
+            status => println!("{name}: did not start ({status})."),
+        }
+        wait = wait.map(|_| WAIT_AFTER_FAILURE);
+    }
+    println!("No Toren OS on this disk can start. Start from a USB stick to repair it.");
+    println!("Press a key to go back to the computer's own menu.");
+    while key().is_none() {
+        boot::stall(Duration::from_millis(50));
+    }
+    Status::LOAD_ERROR
+}
+
+/// Which choice to start. `wait`: seconds until the first one starts by itself.
+fn choose(choices: &[Option<Choice>; 2], wait: Option<u32>) -> Option<usize> {
+    let first = choices.iter().position(Option::is_some)?;
+    let only = choices.iter().flatten().count() == 1;
+    // The ordinary start of a disk with one version, without a word.
+    if only && wait == Some(WAIT) {
+        return Some(first);
+    }
+    println!();
+    for (number, choice) in (1..).zip(choices) {
+        if let Some((name, _)) = choice {
+            println!("  {number}  {name}");
+        }
+    }
+    println!();
+    match wait {
+        Some(seconds) => println!("Press a number. {} starts in {seconds} seconds.", first + 1),
+        None => println!("Press a number."),
+    }
+    let mut left = wait.map(|seconds| seconds * POLLS_PER_SECOND);
+    loop {
+        match key() {
+            Some('\r') => return Some(first),
+            Some(c) => {
+                let number = c.to_digit(10).and_then(|n| (n as usize).checked_sub(1));
+                if let Some(at) = number
+                    && choices.get(at).is_some_and(Option::is_some)
+                {
+                    return Some(at);
+                }
+                // Somebody is there: no hurry.
+                left = None;
+            }
+            None => {}
+        }
+        match &mut left {
+            Some(0) => return Some(first),
+            Some(polls) => *polls -= 1,
+            None => {}
+        }
+        boot::stall(Duration::from_millis(1000 / u64::from(POLLS_PER_SECOND)));
+    }
+}
+
+/// A pressed key. One without a character is NUL.
+fn key() -> Option<char> {
+    match uefi::system::with_stdin(|stdin| stdin.read_key()).ok()?? {
+        Key::Printable(c) => Some(char::from(c)),
+        Key::Special(_) => Some('\0'),
+    }
+}
+
+fn read_menu() -> Option<Menu> {
+    let mut volume = boot::get_image_file_system(boot::image_handle())
+        .ok()?
+        .open_volume()
+        .ok()?;
+    let mut file: RegularFile = volume
+        .open(MENU, FileMode::Read, FileAttribute::empty())
+        .ok()?
+        .into_regular_file()?;
+    let mut sector = [0; SECTOR];
+    let read = file.read(&mut sector).ok()?;
+    Menu::parse(&sector[..read])
+}
+
+/// Start the slot's Limine. Comes back only if that did not work.
+fn start(slot: Slot) -> uefi::Error {
+    match load(slot).and_then(boot::start_image) {
+        Ok(()) => Status::ABORTED.into(),
+        Err(problem) => problem,
+    }
+}
+
+fn load(slot: Slot) -> uefi::Result<Handle> {
+    let handle = find(slot)?;
+    // Firmware in a hurry may have looked for files only where it started from.
+    let _ = boot::connect_controller(handle, &[], None, true);
+    let mut space = [MaybeUninit::uninit(); 1024];
+    let path = {
+        let partition = look::<DevicePath>(handle)?;
+        let too_long = |_| uefi::Error::from(Status::BUFFER_TOO_SMALL);
+        let mut path = DevicePathBuilder::with_buf(&mut space);
+        for node in partition.node_iter() {
+            path = path.push(&node).map_err(too_long)?;
+        }
+        path.push(&build::media::FilePath { path_name: LOADER })
+            .map_err(too_long)?
+            .finalize()
+            .map_err(too_long)?
+    };
+    // The firmware reads the file itself, once, and checks what it read.
+    boot::load_image(
+        boot::image_handle(),
+        LoadImageSource::FromDevicePath {
+            device_path: path,
+            boot_policy: BootPolicy::ExactMatch,
+        },
+    )
+}
+
+/// Look at a protocol without taking it from anyone. `open_protocol_exclusive` would make the firmware
+/// disconnect the driver that uses it, and the PCI bus's driver holds the path of its own bridge.
+#[allow(unsafe_code)]
+fn look<P: uefi::proto::ProtocolPointer + ?Sized>(
+    handle: Handle,
+) -> uefi::Result<boot::ScopedProtocol<P>> {
+    let params = OpenProtocolParams {
+        handle,
+        agent: boot::image_handle(),
+        controller: None,
+    };
+    // SAFETY: the protocol must stay while it is looked at. Only paths are looked at, for reading, and
+    // `find` and `load` let go of them before they call anything that connects drivers or starts a program.
+    unsafe { boot::open_protocol(params, OpenProtocolAttributes::GetProtocol) }
+}
+
+/// The slot's partition, on the disk that this program was started from.
+fn find(slot: Slot) -> uefi::Result<Handle> {
+    let own = look::<LoadedImageDevicePath>(boot::image_handle())?;
+    let handles = boot::locate_handle_buffer(SearchType::ByProtocol(&DevicePath::GUID))?;
+    for &handle in handles.iter() {
+        let Ok(path) = look::<DevicePath>(handle) else {
+            continue;
+        };
+        if is_partition(&path, &own, slot.partition_number()) {
+            return Ok(handle);
+        }
+    }
+    Err(Status::NOT_FOUND.into())
+}
+
+/// Whether `path` is GPT partition `number` of the disk that holds `own`: the same way there up to
+/// the partition, and nothing after it.
+fn is_partition(path: &DevicePath, own: &DevicePath, number: u32) -> bool {
+    let mut nodes = path.node_iter();
+    for mine in own.node_iter() {
+        let Some(node) = nodes.next() else {
+            return false;
+        };
+        if hard_drive(mine).is_none() {
+            if node != mine {
+                return false;
+            }
+            continue;
+        }
+        return nodes.next().is_none()
+            && hard_drive(node).is_some_and(|partition| {
+                partition.partition_format() == PartitionFormat::GPT
+                    && partition.partition_number() == number
+            });
+    }
+    false
+}
+
+fn hard_drive(node: &DevicePathNode) -> Option<&HardDrive> {
+    match node.as_enum() {
+        Ok(DevicePathNodeEnum::MediaHardDrive(partition)) => Some(partition),
+        _ => None,
+    }
+}
