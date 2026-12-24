@@ -154,6 +154,11 @@ What it costs in QEMU without hardware virtualization, so only the relations say
 Most of the last one is reading the file. Reads of 16 KiB and more go through memory that the file service shares, 128 KiB at a
 time (`TREE_READ_SHARED`); with 4 KiB messages it was 330 ms. It has not been measured on a real computer yet.
 
+`linux /linux/...` starts a small program of ours, which calls `execve` with the file (`user/linux-image/src/starter.rs`). So
+the size of the file does not matter, only the parts in use are read, and scripts and links work as from any other program. As
+on Linux the file must be executable; a file whose permission bits were never set is. A program outside `/linux` is read
+whole by the shell first, because Linux programs cannot see it.
+
 Dynamically linked programs need their loader and libraries under `/linux`, where the loader looks for them. There is no
 package for that yet; the test copies glibc from the computer that builds it.
 
@@ -380,6 +385,24 @@ Known differences from Linux:
 * Closing a socket with unread data ends the stream for the other side, without `ECONNRESET`. The same goes for a
   connection that nobody accepted when the listener ends.
 * With `EPOLLET`, an `eventfd` with `EFD_SEMAPHORE` is also reported again after a read that leaves something.
+
+### `/proc`
+
+`ps`, `pgrep`, `top`, `free` and `tmux` read `/proc` to see which programs run. What knows the programs of one `linux` command also
+has these folders (`linux/src/system_files.rs`): the host's own files do not contain them, and nothing is written to a disk. Each program
+tells the others its name, path and arguments when it starts. What a file says is written by the library of the program that
+reads it. There are `cpuinfo`, `filesystems`, `loadavg`, `meminfo`, `mounts`, `stat`, `uptime`, `version` and four names below `sys/kernel`,
+and for each program `cmdline` (4,096 bytes at most), `comm`, `exe`, `fd`, `maps`, `mountinfo`, `mounts`, `stat`, `statm` and `status`.
+
+A program sees only the programs of its own `linux` command, not Toren's own and not those of another command.
+
+Known differences from Linux:
+
+* What is not measured is 0: processor time, the load, and the memory of other programs. Everything counts as idle time.
+* Another program that runs always counts as sleeping, with one thread. There is no `task`, `environ`, `cwd` or `limits`.
+* A program can list its own `fd` only, and read its own `maps` only (the others are empty). `maps` has no names of files.
+* `cpuinfo` lists the common features of the processor, without AVX, which Toren does not switch on.
+* `exe` still has the old path when the program's file was renamed or removed.
 
 ### Watching files
 

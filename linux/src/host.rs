@@ -2,7 +2,8 @@
 
 use crate::files::Open;
 use crate::{
-    Info, NetSocket, Network, Opened, Registers, SharedFile, Terminal, Timer, Watcher, Watching,
+    About, Info, Known, NetSocket, Network, Opened, Registers, SharedFile, Terminal, Timer,
+    Watcher, Watching,
 };
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -19,6 +20,10 @@ pub enum Protection {
 impl Protection {
     pub fn readable(self) -> bool {
         self != Protection::None
+    }
+
+    pub fn executable(self) -> bool {
+        self == Protection::ReadExecute
     }
 
     pub fn writable(self) -> bool {
@@ -564,6 +569,13 @@ pub trait Processes {
     /// Take a child that has ended. `None` when all of them are still running, `NotFound` when
     /// there are none.
     fn reap(&mut self, which: Children) -> Result<Option<(u32, Status)>, HostError>;
+
+    /// Others can know this about the program now.
+    fn introduce(&mut self, _about: &About) {}
+    /// What this program can know about one that exists.
+    fn known(&mut self, _pid: u32) -> Option<Known> {
+        None
+    }
 
     /// Make a child that borrows this program's memory and processor (`vfork`), and return its
     /// number. Until [`Processes::give_back`] this program does not run, and the host acts for the

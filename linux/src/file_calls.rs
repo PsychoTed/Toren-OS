@@ -8,6 +8,7 @@ use crate::layout::{self, Stat, bytes, words};
 use crate::memory::{CHUNK, check_user};
 use crate::paths::{Found, Location, allowed, resolve};
 use crate::shared::is_in_memory;
+use crate::system_files::is_system;
 use crate::watching::{folder_bit, opened};
 use crate::{
     Clock, End, Entry, Errno, FileEvent, Files, Flow, Host, HostError, Kind, Metadata, Node,
@@ -89,6 +90,15 @@ pub enum Attributes {
 }
 
 impl Process {
+    /// [`descriptor`], also when the path has this program's number instead of `self`.
+    fn descriptor(&self, path: &[u8]) -> Option<u64> {
+        let own = alloc::format!("/proc/{}/fd/", self.config.pid);
+        match path.strip_prefix(own.as_bytes()) {
+            Some(number) => descriptor(&[b"/dev/fd/", number].concat()),
+            None => descriptor(path),
+        }
+    }
+
     /// A path argument: at most 4,095 bytes and a zero.
     pub(crate) fn path(&self, host: &mut impl Host, addr: u64) -> Result<Vec<u8>, Errno> {
         let path = self
@@ -126,10 +136,21 @@ impl Process {
 
     /// Check that names in this folder may change.
     pub(crate) fn may_change(&self, host: &mut impl Host, folder: &Location) -> Result<(), Errno> {
+        if is_system(folder.node()) {
+            return Err(Errno::EPERM);
+        }
         self.allowed(
             &host.files().metadata(folder.node())?,
             raw::W_OK | raw::X_OK,
         )
+    }
+
+    /// The same for a new name. Linux finds nothing in `/proc` that could take one.
+    fn may_add(&self, host: &mut impl Host, folder: &Location) -> Result<(), Errno> {
+        if is_system(folder.node()) {
+            return Err(Errno::ENOENT);
+        }
+        self.may_change(host, folder)
     }
 
     pub(crate) fn open(
@@ -152,7 +173,7 @@ impl Process {
         let absolute = found.as_ref().map_or_else(|_| path.clone(), Found::path);
         let terminal = self.open_terminal(host, &absolute, flags)?;
         let is_new = terminal.is_some();
-        let number = descriptor(&absolute);
+        let number = self.descriptor(&absolute);
         let place = found.as_ref().ok().and_then(Found::place);
         let place = place.filter(|_| number.is_none());
         let place = place.map(|(folder, name)| (folder, name.into()));
@@ -249,7 +270,7 @@ impl Process {
             if found.must_be_folder {
                 return Err(Errno::EISDIR);
             }
-            self.may_change(host, &found.folder)?;
+            self.may_add(host, &found.folder)?;
             let permissions = self.new_permissions(mode);
             let folder = found.folder.node();
             let file = host
@@ -424,8 +445,14 @@ impl Process {
                 buf.len()
             }
             Object::File(node) => match at {
+                At::Next(open) if is_system(*node) => {
+                    let position = host.files().open_state(open).position;
+                    let n = self.read_node(host, *node, position, buf)?;
+                    set_position(host, open, position.saturating_add(n as u64));
+                    n
+                }
                 At::Next(open) => host.files().read_next(open, *node, buf)?,
-                At::Offset(offset) => host.files().read_file(*node, offset, buf)?,
+                At::Offset(offset) => self.read_node(host, *node, offset, buf)?,
             },
             Object::Inet(inet) => self.receive_inet(host, inet, flags, buf)?.0,
             Object::Folder(_) => return Err(Errno::EISDIR),
@@ -825,9 +852,7 @@ impl Process {
         while done < count {
             let want = count.saturating_sub(done).min(CHUNK) as usize;
             let part = buf.get_mut(..want).ok_or(Errno::EIO)?;
-            let n = host
-                .files()
-                .read_file(source_node, start.saturating_add(done), part)?;
+            let n = self.read_node(host, source_node, start.saturating_add(done), part)?;
             let mut rest = part.get(..n).unwrap_or_default();
             if rest.is_empty() {
                 break;
@@ -1126,7 +1151,8 @@ impl Process {
     fn stat_of(&self, node: Node, m: &Metadata) -> Stat {
         let user = self.config.user;
         Stat {
-            dev: 1,
+            // `/proc` is another file system, as its `mountinfo` says.
+            dev: if is_system(node) { 6 } else { 1 },
             ino: node,
             nlink: m.links.into(),
             mode: kind_bits(m.kind) | u32::from(m.permissions),
@@ -1316,7 +1342,7 @@ impl Process {
         if let Some(stat) = self.pair_at(host, &absolute) {
             return stat;
         }
-        if let Some(fd) = descriptor(&absolute) {
+        if let Some(fd) = self.descriptor(&absolute) {
             return self.open_stat(host, fd).map_err(|_| Errno::ENOENT);
         }
         let (node, metadata) = found?.existing()?;
@@ -1375,7 +1401,7 @@ impl Process {
                 Err(Errno::EACCES)
             };
         }
-        let metadata = if let Some(fd) = descriptor(&absolute) {
+        let metadata = if let Some(fd) = self.descriptor(&absolute) {
             match self.files.get(fd).map_err(|_| Errno::ENOENT)?.object {
                 Object::File(node) => host.files().metadata(node)?,
                 Object::Folder(ref location) => host.files().metadata(location.node())?,
@@ -1434,7 +1460,7 @@ impl Process {
         match rest {
             b"" => Some(Err(Errno::EINVAL)),
             b"/exe" => Some(Ok(self.name.clone())),
-            _ => match self.files.get(descriptor(path)?).ok()?.object {
+            _ => match self.files.get(self.descriptor(path)?).ok()?.object {
                 // `ttyname` finds the name of a terminal in this way.
                 Object::Pair(pair, side) => Some(Ok(pair_calls::path(pair, side))),
                 _ => None,
@@ -1443,8 +1469,8 @@ impl Process {
     }
 
     pub(crate) fn getdents(&mut self, host: &mut impl Host, fd: u64, addr: u64, len: u64) -> Reply {
-        let open = self.files.get_mut(fd)?;
-        let Object::Folder(location) = &open.object else {
+        let open = self.files.get(fd)?;
+        let Object::Folder(location) = open.object.clone() else {
             return Err(Errno::ENOTDIR);
         };
         if open.flags & raw::O_PATH != 0 {
@@ -1461,9 +1487,10 @@ impl Process {
             parent.steps_up();
             let mut listing =
                 alloc::vec![folder(location.node(), b"."), folder(parent.node(), b"..")];
-            listing.append(&mut host.files().list(location.node())?);
-            open.listing = Some(listing);
+            listing.append(&mut self.list_node(host, location.node())?);
+            self.files.get_mut(fd)?.listing = Some(listing);
         }
+        let open = self.files.get(fd)?;
         let room = u64::from(int(len)).min(CHUNK) as usize;
         let mut out = Vec::new();
         let shared = open.shared;
@@ -1547,7 +1574,7 @@ impl Process {
         if found.node.is_some() {
             return Err(Errno::EEXIST);
         }
-        self.may_change(host, &found.folder)
+        self.may_add(host, &found.folder)
     }
 
     pub(crate) fn symlink(
@@ -1600,6 +1627,9 @@ impl Process {
         }
         if found.must_be_folder {
             return Err(Errno::ENOENT);
+        }
+        if is_system(node) {
+            return Err(Errno::EXDEV);
         }
         host.files()
             .add_name(node, found.folder.node(), &found.name)?;
@@ -1949,6 +1979,7 @@ impl Process {
     pub(crate) fn mapped_file(&self, fd: u64) -> Result<(Node, bool), Errno> {
         let open = self.files.get(fd)?;
         match open.object {
+            Object::File(node) if is_system(node) => Err(Errno::ENODEV),
             Object::File(node) if open.readable() => Ok((node, open.writable())),
             Object::File(_) => Err(Errno::EACCES),
             _ => Err(Errno::ENODEV),
