@@ -10,9 +10,9 @@ use linux_raw_sys::general as raw;
 
 /// Of one watcher. Linux counts events instead, up to 16,384.
 const MOST_BYTES: usize = 1 << 18;
-const MOST_WATCHERS: usize = 256;
+pub const MOST_WATCHERS: usize = 256;
 /// Of all watchers.
-const MOST_WATCHES: usize = 8192;
+pub const MOST_WATCHES: usize = 8192;
 /// `struct inotify_event` without the name.
 const EVENT: usize = 16;
 /// What stays of a watch's mask, beside the events.

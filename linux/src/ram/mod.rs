@@ -22,4 +22,4 @@ pub use pairs::PairTable;
 pub use pipes::PipeTable;
 pub use programs::ProgramTable;
 pub use tree::Tree;
-pub use watches::WatchTable;
+pub use watches::{MOST_WATCHERS, MOST_WATCHES, WatchTable};

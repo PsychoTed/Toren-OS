@@ -453,7 +453,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         match call {
             Call::Lookup { folder, name } => {
                 let found = if is_system(folder) {
-                    system_files::lookup(programs, folder, name)
+                    system_files::lookup(programs, pid, folder, name)
                 } else if let Some(node) = system_files::enter(self.files.root(), folder, name) {
                     Ok(node)
                 } else {
