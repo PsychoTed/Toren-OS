@@ -38,6 +38,9 @@ fn main() {
         // SAFETY: takes nothing and changes nothing.
         black_box(unsafe { getppid() });
     });
+    time("reading the clock", 10, 20_000, || {
+        black_box(Instant::now());
+    });
     for (what, stack) in [
         ("thread started and joined", 2 << 20),
         ("the same with a stack of 64 KiB", 64 << 10),

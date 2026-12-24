@@ -215,6 +215,8 @@ of the shipped kernel (when decided: 380 KiB with self-tests, 272 KiB without).
   The self-test `many_threads` fills the thread table with 448 threads that wait for the same thing. Some give up by
   themselves and the others are woken together; a program cannot start meanwhile, but the kernel can start a thread. The line
   `many_threads_cost` shows what a switch and a wake cost with few and with many threads, for information.
+  The self-test `user_counter` computes the time from the processor's counter on every core, as programs may, and compares it
+  with the kernel's just before and after.
   The self-test `spawn_smp` creates and exits threads from all cores simultaneously and checks that
   no stack was freed while a core stood on it, `tlb_shootdown` that another core forgets an
   old mapping.
@@ -941,7 +943,7 @@ one before it left, shows that ordinary tools work; BusyBox (GPL) is only run, f
 answer. `timers` does it for `timerfd`, `watching` for `inotify`, `asking` for calls about users, priorities and locked memory,
 `processes` for `fork`, `wait4`, `execve`, groups and the signals between programs, and
 `threads` for threads (also 200 at once), `futex` and signals to one thread, `sockets` for pairs of sockets, `eventfd`, `select` and
-`epoll`, `names` for sockets that programs find by name, `packets` for sockets that keep messages apart, `memfd` for files in memory and what programs seal them against, `locks` for file locks, among them four programs that add to one number under a lock. About 40 lines of
+`epoll`, `names` for sockets that programs find by name, `packets` for sockets that keep messages apart, `memfd` for files in memory and what programs seal them against, `clock` for the clock with and without a system call on several threads, `locks` for file locks, among them four programs that add to one number under a lock. About 40 lines of
 BusyBox shell (pipelines, background jobs, traps, scripts) run on top of that. Then come programs as Ubuntu
 ships them: Bash scripts with coreutils, `find`, `tar` and Perl, and Python with `subprocess` and with four
 processes and with threads that write to one SQLite database, Python's `asyncio` with ten connections at a time and servers
