@@ -141,6 +141,8 @@ pub enum MapObjectError {
 /// A call goes on in steps of this many pages (16 MiB), so that no lock is held, with interrupts off,
 /// for longer than a step takes.
 const STEP: u64 = 4096;
+/// The most pages of one `map_filled` (1 MiB).
+pub const MAX_FILLED: u64 = 256;
 
 /// Why `AddressSpace::protect` changed nothing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -236,13 +238,27 @@ impl AddressSpace {
         let mut promise = self.promise_new(virt, pages, limit)?;
         for (start, n) in steps(virt, pages) {
             // Somebody ended the program: it gets no answer.
-            let step = if crate::process::ending() { Err(MapNewError::NoMemory) } else { self.map_step(start, n, flags, limit, &mut promise) };
+            let step = if crate::process::ending() { Err(MapNewError::NoMemory) } else { self.map_step(start, n, flags, limit, &mut promise, None) };
             if step.is_err() {
                 self.undo_steps(virt, start);
                 return step;
             }
         }
         Ok(())
+    }
+
+    /// Like `map_new`, for at most `MAX_FILLED` pages that begin as a copy of the program's memory from
+    /// `source`, and that no thread sees before they hold it (ADR-0061). The bytes are read once.
+    ///
+    /// The caller checks that the process may have new code before it asks for `ReadExecute`.
+    pub fn map_filled(&self, virt: u64, pages: u64, source: u64, access: Access, limit: u64) -> Result<(), MapNewError> {
+        if pages > MAX_FILLED {
+            return Err(MapNewError::BadRange);
+        }
+        page_range(virt, pages).ok_or(MapNewError::BadRange)?;
+        let mut promise = self.promise_new(virt, pages, limit)?;
+        let flags = if access == Access::ReadWrite { MapFlags::RW } else { MapFlags::READ };
+        self.map_step(virt, pages, flags, limit, &mut promise, Some((source, access)))
     }
 
     /// The memory for `pages` new pages, if the quota allows them from `virt`.
@@ -265,8 +281,17 @@ impl AddressSpace {
         }
     }
 
-    /// One step of `map_new`, with pages from `promise`.
-    fn map_step(&self, virt: u64, pages: u64, flags: MapFlags, limit: u64, promise: &mut Promise) -> Result<(), MapNewError> {
+    /// One step of `map_new`, with pages from `promise`. `filled`: for `map_filled`, what the pages hold, and
+    /// their access.
+    fn map_step(
+        &self,
+        virt: u64,
+        pages: u64,
+        flags: MapFlags,
+        limit: u64,
+        promise: &mut Promise,
+        filled: Option<(u64, Access)>,
+    ) -> Result<(), MapNewError> {
         // Sidorna (som nollställs) och platsen för återställningen tas före
         // låset: inget nollställande av upp till 16 MiB med låset hållet.
         let mut frames: alloc::vec::Vec<PhysicalBlock> = alloc::vec::Vec::new();
@@ -281,6 +306,19 @@ impl AddressSpace {
                     frames.into_iter().for_each(frame::free_block);
                     return Err(MapNewError::NoMemory);
                 }
+            }
+        }
+        if let Some((source, _)) = filled {
+            // Without the lock. `copy_from_user` takes it for each page, and finds out if another thread
+            // unmapped the source meanwhile.
+            let copied = frames.iter().zip((source..).step_by(PAGE_SIZE as usize)).try_for_each(|(page, from)| {
+                // SAFETY: the page is this call's own, and nothing else has its address yet.
+                let page = unsafe { core::slice::from_raw_parts_mut(super::phys_to_virt(page.phys()), PAGE_SIZE as usize) };
+                self.copy_from_user(from, page)
+            });
+            if copied.is_err() {
+                frames.into_iter().for_each(frame::free_block);
+                return Err(MapNewError::BadRange);
             }
         }
         let mut frames = frames.into_iter();
@@ -302,6 +340,11 @@ impl AddressSpace {
                         let _ = page.into_raw();
                         self.pages.fetch_add(1, Ordering::Relaxed);
                         mapped += 1;
+                        if let Some((_, Access::ReadExecute)) = filled {
+                            // Nobody could ever write to it. A core that looked in between knows it as a page that
+                            // cannot be executed, faults, and goes on (`touch`).
+                            t.protect(v, Access::ReadExecute);
+                        }
                     }
                     Err(e) => {
                         frame::free_block(page);

@@ -496,6 +496,27 @@ pub unsafe fn mem_map(address: u64, length: u64, flags: u64) -> Result<u64, Erro
     invoke(4, [address, length, flags, 0, 0, 0])
 }
 
+/// Map pages that hold a copy of `data`, whose length is a multiple of the page size and at most 1 MiB. No thread
+/// sees them before they do. `code` is a `new-code` capability with `EXECUTE`: then they are code, and never
+/// could be written (ABI 0.75).
+///
+/// # Safety
+/// As for [`mem_map`], and with `code` the data must be code that may run in this process.
+pub unsafe fn mem_map_filled(
+    address: u64,
+    data: &[u8],
+    writable: bool,
+    code: Option<crate::Handle>,
+) -> Result<u64, Error> {
+    const EXECUTABLE: u64 = 1 << 1;
+    const FILLED: u64 = 1 << 3;
+    let access = if code.is_some() { EXECUTABLE } else { 0 };
+    let source = data.as_ptr() as u64;
+    let code = code.map_or(0, |code| code.raw().into());
+    let flags = FILLED | access | u64::from(writable);
+    invoke(4, [address, data.len() as u64, flags, source, code, 0])
+}
+
 /// Unmap a user address range.
 ///
 /// # Safety

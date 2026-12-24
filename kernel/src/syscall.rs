@@ -12,7 +12,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 72;
+pub const ABI_MINOR: u64 = 75;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -116,6 +116,7 @@ pub const MAP_WRITE: u64 = 1 << 0;
 pub const MAP_EXEC: u64 = 1 << 1;
 /// `mem_map` only (ABI 0.53): zero and map each page when it is first touched.
 pub const MAP_ON_DEMAND: u64 = 1 << 2;
+pub const MAP_FILLED: u64 = 1 << 3;
 /// Access bits for `mem_protect`.
 pub const PROTECT_READ: u64 = 1 << 0;
 pub const PROTECT_WRITE: u64 = 1 << 1;
@@ -172,7 +173,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
             }
         }
         SYS_WALL_CLOCK_SET => wall_clock_set(args),
-        SYS_MEM_MAP => mem_map(args[0], args[1], args[2]),
+        SYS_MEM_MAP => mem_map(args),
         SYS_MEM_UNMAP => mem_unmap(args[0], args[1]),
         SYS_THREAD_CREATE => match crate::process::spawn_thread(args[0], args[1], args[2]) {
             Ok(id) => (OK, id),
@@ -589,25 +590,44 @@ fn user_pages(addr: u64, len: u64) -> Option<(u64, u64)> {
 /// ger `NOT_SUPPORTED` i 0.4 (JIT med växling W<->X kommer som capability).
 /// Allt eller inget: misslyckas en sida tas de redan mappade bort igen.
 /// Värde: antal mappade sidor.
-fn mem_map(addr: u64, len: u64, flags: u64) -> (u64, u64) {
+///
+/// With `MAP_FILLED` the pages hold a copy of the `len` bytes at `source` before any thread sees them, and may
+/// be code from the start with a `new-code` capability (ADR-0061).
+fn mem_map([addr, len, flags, source, code, rest]: [u64; 6]) -> (u64, u64) {
+    use crate::arch::paging::Access;
     use crate::mm::MapFlags;
-    if flags & !(MAP_WRITE | MAP_EXEC | MAP_ON_DEMAND) != 0 {
+    let filled = flags & MAP_FILLED != 0;
+    if flags & !(MAP_WRITE | MAP_EXEC | MAP_ON_DEMAND | MAP_FILLED) != 0 || filled && flags & MAP_ON_DEMAND != 0 {
         return (INVALID_ARGUMENT, 0);
     }
     if flags & MAP_WRITE != 0 && flags & MAP_EXEC != 0 {
         return (WX_VIOLATION, 0);
     }
-    if flags & MAP_EXEC != 0 {
+    let exec = flags & MAP_EXEC != 0;
+    if exec && !filled {
         return (NOT_SUPPORTED, 0);
+    }
+    if filled && (rest != 0 || !exec && code != 0 || !user_buffer(source, len)) {
+        return (INVALID_ARGUMENT, 0);
     }
     let Some((addr, pages)) = user_pages(addr, len) else { return (INVALID_ARGUMENT, 0) };
     let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
+    if exec && let Err(e) = may_make_code(&p, code) {
+        return (e, 0);
+    }
     let fl = if flags & MAP_WRITE != 0 { MapFlags::RW } else { MapFlags::READ };
     // Kvot, mappning och återställning under ett grepp om rymdens lås
     // (DOS-031): samtidiga anrop kan inte tillsammans gå över gränsen, och
     // ett misslyckat anrop tar bara bort sina egna sidor.
     use crate::mm::addrspace::MapNewError;
-    let mapped = if flags & MAP_ON_DEMAND != 0 {
+    let mapped = if filled {
+        let access = match (exec, fl.write) {
+            (true, _) => Access::ReadExecute,
+            (false, true) => Access::ReadWrite,
+            (false, false) => Access::Read,
+        };
+        p.space().map_filled(addr, pages, source, access, p.page_limit())
+    } else if flags & MAP_ON_DEMAND != 0 {
         p.space().map_on_demand(addr, pages, fl.write, p.page_limit())
     } else {
         p.space().map_new(addr, pages, fl, p.page_limit())
