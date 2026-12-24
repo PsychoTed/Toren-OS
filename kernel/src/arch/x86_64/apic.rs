@@ -8,7 +8,7 @@ use super::port::outb;
 mod calibration;
 use crate::acpi;
 use crate::mm::{self, MapFlags};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static LAPIC: AtomicU64 = AtomicU64::new(0);
 /// Mapped I/O APICs: (virtual base, first GSI, pins). The lock keeps the index/data
@@ -43,6 +43,32 @@ pub fn monotonic_ns() -> u64 {
     let elapsed = super::cpu::rdtsc().saturating_sub(TSC_ZERO.load(Ordering::Relaxed));
     let ns = elapsed_tsc_ns(elapsed, hz);
     LAST_NS.fetch_max(ns, Ordering::AcqRel).max(ns)
+}
+
+/// The TSC's value at `monotonic_ns` 0 and its rate, for programs that compute the time themselves. They never change.
+/// `None` where a program could get another time than the kernel: `monotonic_ns` never goes back even if the counters of
+/// two cores differ, a program's own reading would.
+pub fn user_counter() -> Option<[u64; 2]> {
+    let hz = TSC_HZ.load(Ordering::Acquire);
+    // A virtual machine's processor often does not promise the rate, but there the TSC is a clock that others keep.
+    let steady = super::cpu::has_invariant_tsc() || super::cpu::is_virtual();
+    (hz != 0 && steady && IN_STEP.load(Ordering::Acquire)).then(|| [TSC_ZERO.load(Ordering::Relaxed), hz])
+}
+
+/// No core has seen the TSC of another core ahead of its own.
+static IN_STEP: AtomicBool = AtomicBool::new(true);
+/// The highest TSC value that a core has read in `check_step`.
+static HIGHEST: AtomicU64 = AtomicU64::new(0);
+
+/// Compare this core's TSC with those of the cores that do the same now. What another core has read before is never higher
+/// than what this one reads next, if both are in step.
+pub fn check_step() {
+    let seen = HIGHEST.load(Ordering::Acquire);
+    let now = super::cpu::rdtsc_after_loads();
+    if now < seen {
+        IN_STEP.store(false, Ordering::Release);
+    }
+    HIGHEST.fetch_max(now, Ordering::AcqRel);
 }
 
 fn elapsed_tsc_ns(ticks: u64, hz: u64) -> u64 {

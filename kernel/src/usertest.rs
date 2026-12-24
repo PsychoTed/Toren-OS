@@ -1012,6 +1012,13 @@ fn run_wait(name: &'static str, code: &[u8], cpu: Option<usize>) -> Option<ExitS
     run(name, code, cpu)?.wait(10_000)
 }
 
+/// Whether an ordinary program can start, run and end now.
+pub fn can_start_program() -> bool {
+    // SAFETY: symbols from the global_asm above.
+    let code = unsafe { bytes(&toren_ut_exit42_start, &toren_ut_exit42_end) };
+    run_wait("user-exit42", code, None) == Some(ExitStatus::Exited(42))
+}
+
 /// Ett program i ring 3: systemanrop, register som bevaras, ABI-version och
 /// `exit` med kod.
 pub fn test_user_mode() -> bool {
@@ -1497,8 +1504,7 @@ pub fn test_thread_exit_race() -> bool {
         // Inte bundna till kärnor: trådarna sprids ändå över alla kärnor av
         // schemaläggaren. (En bunden huvudtråd kunde svältas ut av de
         // snurrande trådarna med 16 kärnor; se CHANGELOG, eget fel.)
-        // Högst 8 processer (32 trådar): med 16 kärnor tar IST- och
-        // startstackarna redan 64 av de 128 stackplatserna.
+        // At most 8 processes (32 threads).
         for _ in 0..cpus.clamp(2, 8) {
             match run("user-threxit", code, None) {
                 Some(p) => procs.push(p),

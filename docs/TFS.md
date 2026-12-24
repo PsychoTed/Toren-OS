@@ -171,7 +171,8 @@ image (for example a TPM NV counter) that is compared at unlock. It does not exi
 rollback and power loss. Measured with RustCrypto `aes-gcm-siv` 0.12.1 and `aes-gcm` 0.11.1 on an x86
 cloud machine with AES-NI/VAES: sealing 4 KiB blocks 1,952 MiB/s (GCM 2,339), 128 KiB blocks 2,836
 MiB/s (GCM 2,703), opening at the same level. The SHA-384 checksum runs at about 490 MiB/s, so it,
-not the AEAD, sets the write speed. Without AES hardware both run at 80-90 MiB/s. Pi 5 is not measured yet.
+not the AEAD, sets the write speed. Without AES hardware both run at 80-90 MiB/s. Toren uses the hardware in
+`tfs-server` since [ADR-0060](adr/0060-programs-that-use-sse-and-aes.md). Pi 5 is not measured yet.
 Built in format v0.10.
 
 **Earlier reasoning (kept):** the nonce rule above is what provides the guarantee, regardless of algorithm. GCM-SIV gives an

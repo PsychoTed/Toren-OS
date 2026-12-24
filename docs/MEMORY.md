@@ -206,8 +206,8 @@ isolation"). Both count against its memory quota.
 `mm::stack` hands out kernel stacks (threads, the kernel's main stack, the IST stacks for double fault, NMI and
 machine check).
 
-- **Slots with fixed limit:** at most 128 stacks simultaneously, at most 32 pages (128 KiB) per stack. Each
-  stack has its own 256 KiB slot in a 32 MiB region with randomized start. The stack sits at the top
+- **Slots with fixed limit:** at most 640 stacks simultaneously (512 threads, and 8 per core for exceptions and entries), at most 32 pages (128 KiB) per stack. Each
+  stack has its own 256 KiB slot in a 160 MiB region with randomized start. The stack sits at the top
   of its slot and the rest of the slot below it is always unmapped, so the guard region below a stack is
   at least 128 KiB.
 - **Reuse:** a freed slot is marked free in a bitmap and handed out again, lowest free
@@ -235,7 +235,7 @@ step 2, DOS-025), own GDT and TSS on the heap and an entry in the static per-CPU
 get dedicated stacks because they can arrive anywhere, even in the syscall's first and last
 instructions when `rsp` is still the user's. The stacks are made permanent (`KernelStack::leak`), since the kernel never shuts down.
 A kernel thread costs approx. 16.5 KiB (`ram_per_thread_b`): 16 KiB stack plus the thread's closure. The thread table
-(128 slots) is allocated once at boot.
+(512 places, 8 bytes each and as much for what the searches read) is allocated once at boot, a thread's own data with it.
 
 ## Console memory
 

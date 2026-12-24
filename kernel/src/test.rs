@@ -614,6 +614,11 @@ pub fn run() -> ! {
                 None => line(format_args!("ibpb_cost none")),
             }
         }
+        {
+            let [few, many, wake_few, wake_many] =
+                crate::selftest::MANY_THREADS_NS.each_ref().map(|ns| ns.load(core::sync::atomic::Ordering::Relaxed));
+            line(format_args!("many_threads_cost switch_ns={few}/{many} wake_ns={wake_few}/{wake_many}"));
+        }
         #[cfg(target_arch = "x86_64")]
         line(format_args!("fpu_switch_cost tsc={}", arch::fpu::switch_cost()));
         #[cfg(target_arch = "x86_64")]

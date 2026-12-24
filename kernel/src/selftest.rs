@@ -116,6 +116,9 @@ pub const TESTS: &[Test] = &[
     Test { id: "table_quota", run: test_table_quota },
     Test { id: "stacks", run: test_stacks },
     Test { id: "threads", run: test_threads },
+    #[cfg(target_arch = "x86_64")]
+    Test { id: "user_counter", run: test_user_counter },
+    Test { id: "many_threads", run: test_many_threads },
     Test { id: "smp", run: test_smp },
     Test { id: "spawn_smp", run: test_spawn_smp },
     Test { id: "tlb_shootdown", run: test_tlb },
@@ -1345,6 +1348,151 @@ fn test_threads() -> bool {
     RELEASE.store(true, Ordering::SeqCst);
     let exited = sched::wait_threads(threads_before, 3000);
     worked && preempted && exited && crate::mm::stack::count() == stacks_before
+}
+
+/// A program that computes the time from the TSC gets the kernel's, on every core: never a time that was over before it
+/// read the counter, nor one that has not been yet.
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+fn test_user_counter() -> bool {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static DONE: AtomicU64 = AtomicU64::new(0);
+    static WRONG: AtomicU64 = AtomicU64::new(0);
+    DONE.store(0, Ordering::SeqCst);
+    WRONG.store(0, Ordering::SeqCst);
+    let Some([zero, rate]) = arch::user_counter() else {
+        crate::test::line(format_args!("user_counter not offered"));
+        return false;
+    };
+    let threads = crate::sched::list().len();
+    let cores = arch::smp::online_count();
+    for core in 0..cores {
+        let check = move || {
+            for _ in 0..2000 {
+                let before = arch::monotonic_ns();
+                let counted = arch::cpu::rdtsc_after_loads().saturating_sub(zero);
+                let ours = (u128::from(counted) * 1_000_000_000 / u128::from(rate)) as u64;
+                let after = arch::monotonic_ns();
+                WRONG.fetch_add(u64::from(ours < before || ours > after), Ordering::SeqCst);
+            }
+            DONE.fetch_add(1, Ordering::SeqCst);
+        };
+        if crate::sched::spawn_on(core, "test-counter", check).is_err() {
+            return false;
+        }
+    }
+    let ended = crate::sched::wait_threads(threads, 20_000);
+    let wrong = WRONG.load(Ordering::SeqCst);
+    if wrong != 0 {
+        crate::test::line(format_args!("user_counter wrong={wrong}"));
+    }
+    ended && wrong == 0 && DONE.load(Ordering::SeqCst) == cores as u64
+}
+
+/// What `test_many_threads` measured: a switch with few and with many threads, and a wake with few and with many.
+#[cfg(feature = "selftest")]
+pub static MANY_THREADS_NS: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// As many threads as programs can have, all waiting for the same thing: some give up by themselves, from the
+/// middle of the list, and the others are woken together. Programs then get no more threads, while the kernel
+/// and Toren's services do.
+#[cfg(feature = "selftest")]
+fn test_many_threads() -> bool {
+    use crate::sched::{self, MAX_THREADS, RESERVED, Waiters};
+    use crate::sync::Mutex;
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    static WAITERS: Mutex<Waiters> = Mutex::new(Waiters::new());
+    static OPEN: AtomicBool = AtomicBool::new(false);
+    static WAITING: AtomicU64 = AtomicU64::new(0);
+    static GAVE_UP: AtomicU64 = AtomicU64::new(0);
+    static WOKEN: AtomicU64 = AtomicU64::new(0);
+    static GIVE_UP: AtomicU64 = AtomicU64::new(0);
+    GIVE_UP.store(u64::MAX, Ordering::SeqCst);
+    OPEN.store(false, Ordering::SeqCst);
+    for count in [&WAITING, &GAVE_UP, &WOKEN] {
+        count.store(0, Ordering::SeqCst);
+    }
+
+    // With `short`, a thread gives up at `GIVE_UP`, which is set when all of them wait.
+    fn wait(short: bool) {
+        WAITING.fetch_add(1, Ordering::SeqCst);
+        loop {
+            {
+                let mut waiters = WAITERS.lock();
+                let until = if short { GIVE_UP.load(Ordering::SeqCst) } else { u64::MAX };
+                let done = if OPEN.load(Ordering::SeqCst) {
+                    &WOKEN
+                } else if crate::time::ticks() >= until {
+                    &GAVE_UP
+                } else {
+                    waiters.add_current();
+                    drop(waiters);
+                    sched::block(until);
+                    continue;
+                };
+                waiters.remove_current();
+                done.fetch_add(1, Ordering::SeqCst);
+            }
+            return;
+        }
+    }
+
+    // What a switch and a wake cost, with the threads that are there: the best of ten, in nanoseconds.
+    let cost = |id: u64| {
+        let best = |f: &dyn Fn()| {
+            let once = || {
+                let start = arch::monotonic_ns();
+                (0..200).for_each(|_| f());
+                (arch::monotonic_ns() - start) / 200
+            };
+            (0..10).map(|_| once()).min().unwrap_or(0)
+        };
+        (best(&sched::yield_now), best(&|| sched::wake(id)))
+    };
+
+    let before = sched::list().len();
+    let stacks = crate::mm::stack::count();
+    let few = cost(sched::current_id());
+    let mut threads = 0;
+    let mut last = 0;
+    while sched::list().len() < MAX_THREADS - RESERVED {
+        let short = threads % 3 == 1;
+        match sched::spawn("test-many", move || wait(short)) {
+            Ok(id) => last = id,
+            Err(_) => break,
+        }
+        threads += 1;
+    }
+    let short = (threads + 1) / 3;
+    let deadline = crate::time::ticks() + 20 * crate::time::HZ;
+    let wait_for = |count: &AtomicU64, n: u64| {
+        while count.load(Ordering::SeqCst) != n && crate::time::ticks() < deadline {
+            crate::time::sleep_ms(10);
+        }
+        count.load(Ordering::SeqCst) == n
+    };
+    let filled = sched::list().len() == MAX_THREADS - RESERVED && wait_for(&WAITING, threads);
+    let refused = !crate::usertest::can_start_program();
+    let for_toren = sched::spawn("test-one-more", || {}).is_ok();
+    GIVE_UP.store(crate::time::ticks() + crate::time::HZ / 10, Ordering::SeqCst);
+    WAITERS.lock().wake_all();
+    let gave_up = wait_for(&GAVE_UP, short);
+    let many = cost(last);
+    OPEN.store(true, Ordering::SeqCst);
+    WAITERS.lock().wake_all();
+    let woken = wait_for(&WOKEN, threads - short);
+    let gone = sched::wait_threads(before, 5000) && crate::mm::stack::count() == stacks;
+    let again = crate::usertest::can_start_program() && sched::wait_threads(before, 5000);
+    for (to, ns) in MANY_THREADS_NS.iter().zip([few.0, many.0, few.1, many.1]) {
+        to.store(ns, Ordering::Relaxed);
+    }
+    let ok = filled && refused && for_toren && gave_up && woken && gone && again && WAITERS.lock().is_empty();
+    if !ok {
+        crate::test::line(format_args!(
+            "many_threads threads={threads} filled={filled} refused={refused} for_toren={for_toren} gave_up={gave_up} \
+             woken={woken} gone={gone} again={again}"
+        ));
+    }
+    ok
 }
 
 pub struct StressResult {

@@ -181,7 +181,7 @@ impl Folder {
                 let target = fs::read_link(&path).unwrap();
                 tree.create_link(to, name.as_bytes(), target.as_os_str().as_bytes())
                     .unwrap();
-                tree.lookup(to, name.as_bytes()).unwrap()
+                tree.lookup(to, name.as_bytes()).unwrap().0
             } else if metadata.is_dir() {
                 let node = tree
                     .create(to, name.as_bytes(), Kind::Folder, mode)
@@ -539,6 +539,14 @@ fn shared_files() {
 fn timers_that_are_files() {
     for linked in [Linked::Static, Linked::Dynamic] {
         let ours = compare(compile("timers", linked), &[], b"");
+        assert_eq!(ours.status, Some(0));
+    }
+}
+
+#[test]
+fn the_clock_without_system_calls() {
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let ours = compare(compile("clock", linked), &[], b"");
         assert_eq!(ours.status, Some(0));
     }
 }

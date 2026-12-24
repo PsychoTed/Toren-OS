@@ -10,8 +10,8 @@
 //! cleared `in_program`, and from then on it touches the program's memory only with the lock.
 
 use super::enter::{self, Area};
-use super::host::Start;
-use super::link::CHANGED;
+use super::host::{Start, at_the_service};
+use super::link::GO_ON;
 use super::lock::{self, Lock, new_notification};
 use super::{Runtime, STACK, STACK_SIZE, fail, heap};
 use alloc::boxed::Box;
@@ -20,10 +20,12 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use libtoren::{CopyStart, Deadline, Error, Notification, window};
 use linux_image::PAGE;
-use toren_linux::{Bases, Exception, HostError, Network, Outcome, Registers, Status};
+use toren_linux::{
+    Bases, Clock, Exception, Host, HostError, Network, Outcome, Registers, Source, Status,
+};
 
 /// What a process can have (docs/ABI.md, `thread_create`).
-pub const THREADS: usize = 16;
+pub const THREADS: usize = 128;
 /// Between two stacks is a page without memory.
 const STRIDE: u64 = STACK_SIZE + PAGE;
 /// `thread_exit` (docs/ABI.md).
@@ -53,10 +55,11 @@ pub enum Event {
     Fault(Exception),
 }
 
-/// Room for one thread. Its stack stays mapped for the next one.
+/// Room for one thread. Its stack stays mapped for the next one, with its [`Area`] at the end.
 #[repr(C)]
 pub struct Place {
-    pub area: UnsafeCell<Area>,
+    /// The program's `rsp` and `rip`, for `last_jump`.
+    pub jump: UnsafeCell<[u64; 2]>,
     state: AtomicU32,
     /// The thread runs the program, or is about to.
     in_program: AtomicBool,
@@ -67,7 +70,7 @@ unsafe impl Sync for Place {}
 
 pub static PLACES: [Place; THREADS] = [const {
     Place {
-        area: UnsafeCell::new(Area::EMPTY),
+        jump: UnsafeCell::new([0; 2]),
         state: AtomicU32::new(FREE),
         in_program: AtomicBool::new(false),
     }
@@ -101,6 +104,8 @@ const NOBODY: Known = Known {
 
 pub struct Threads {
     known: [Known; THREADS],
+    /// No place from here on is taken.
+    used: usize,
     /// The thread that sleeps on the process's notification (`Shared::wake`) instead of its own. One does as
     /// long as any sleeps.
     listener: Option<usize>,
@@ -113,6 +118,7 @@ impl Threads {
     pub fn new(key: u32) -> Result<Threads, Error> {
         let mut threads = Threads {
             known: [NOBODY; THREADS],
+            used: 1,
             listener: None,
             current: 0,
         };
@@ -147,12 +153,12 @@ impl Threads {
 
     /// Where a copy of this process starts. It goes on as the current thread.
     pub fn copy_start(&self) -> CopyStart {
-        let area = PLACES[self.current].area.get();
+        let area = area(self.current);
         // SAFETY: the area is this thread's, and nothing has a reference to this part of it.
         unsafe { (*area).save_vectors() };
         CopyStart {
             entry: enter::copy_entry as *const () as u64,
-            stack: stack(self.current) + STACK_SIZE,
+            stack: stack_end(self.current),
             arg: area as u64,
         }
     }
@@ -160,7 +166,7 @@ impl Threads {
     /// The current thread's base addresses were changed.
     pub fn set_bases(&self, bases: Bases) {
         // SAFETY: the area is this thread's, and nothing has a reference to this part of it.
-        unsafe { (*PLACES[self.current].area.get()).bases = bases };
+        unsafe { (*area(self.current)).bases = bases };
     }
 
     /// Start a thread that is like the calling one but for these values, and has the number `key` for the
@@ -204,7 +210,7 @@ impl Threads {
         if known.wake.is_none() {
             known.wake = Some(new_notification()?);
         }
-        let area = place.area.get();
+        let area = area(i);
         // SAFETY: the place is free and the lock is held.
         unsafe {
             prepare(area, i, *registers, bases);
@@ -213,7 +219,7 @@ impl Threads {
         place.state.store(TAKEN, Ordering::Release);
         let entry = enter::thread_entry as *const () as u64;
         // SAFETY: the area is ready, and the stack belongs to this place.
-        let new = unsafe { libtoren::thread_create(entry, stack + STACK_SIZE, area as u64) };
+        let new = unsafe { libtoren::thread_create(entry, stack_end(i), area as u64) };
         let number = match new {
             Ok(number) => number,
             Err(e) => {
@@ -221,6 +227,7 @@ impl Threads {
                 return Err(e);
             }
         };
+        self.used = self.used.max(i + 1);
         *known = Known {
             key,
             number,
@@ -261,7 +268,7 @@ impl Threads {
             self.known[place].wake
         };
         if let Some(wake) = wake {
-            let _ = wake.signal(CHANGED);
+            let _ = wake.signal(GO_ON);
         }
     }
 
@@ -278,16 +285,30 @@ fn stack(place: usize) -> u64 {
     window(STACK) + place as u64 * STRIDE
 }
 
+/// Where the stack of `place` begins, below the area.
+pub fn stack_end(place: usize) -> u64 {
+    stack(place) + STACK_SIZE - size_of::<Area>() as u64
+}
+
+fn area(place: usize) -> *mut Area {
+    stack_end(place) as *mut Area
+}
+
+// The memory above it is mapped, and both are aligned to 16 bytes.
+const _: () = assert!(size_of::<Area>().is_multiple_of(16) && align_of::<Area>() == 16);
+
 /// # Safety
 /// Nothing else uses `area`, which belongs to `place`.
 unsafe fn prepare(area: *mut Area, place: usize, registers: Registers, bases: Bases) {
-    // SAFETY: from the contract.
+    // SAFETY: from the contract. The memory is mapped, and its first use is here.
     unsafe {
+        area.write(Area::EMPTY);
         (*area).registers = registers;
-        (*area).stack = stack(place) + STACK_SIZE;
+        (*area).stack = stack_end(place);
         (*area).itself = area as u64;
         (*area).place = place;
         (*area).last_jump = enter::last_jump(place);
+        (*area).jump = PLACES[place].jump.get() as u64;
         (*area).bases = bases;
     }
 }
@@ -303,7 +324,7 @@ pub fn run(runtime: Runtime, registers: Registers) -> Error {
         return e;
     }
     PLACES[0].state.store(TAKEN, Ordering::Relaxed);
-    let area = PLACES[0].area.get();
+    let area = area(0);
     // SAFETY: there is no other thread yet, and this one takes the first place.
     let Err(e) = unsafe {
         prepare(area, 0, registers, Bases::default());
@@ -346,7 +367,7 @@ pub fn go_on(place: usize, number: u64, registers: &mut Registers) {
     let known = &mut host.threads.known[place];
     (known.key, known.number) = (pid, number);
     // SAFETY: the area is this thread's, and nothing has a reference to this part of it.
-    let fs = unsafe { (*PLACES[place].area.get()).bases.fs };
+    let fs = unsafe { (*area(place)).bases.fs };
     let mut outcome = Outcome::Continue;
     match start {
         Start::Child(_) => {
@@ -452,6 +473,7 @@ pub fn answer(place: usize, registers: &mut Registers, mut event: Event) {
 /// Sleep, without the lock, until the thread can go on.
 fn wait(mut runtime: Guard, place: usize, key: u32) -> Guard {
     loop {
+        runtime.look_for_all(Some(key));
         if runtime.can_continue(key) {
             return runtime;
         }
@@ -556,15 +578,25 @@ impl Runtime {
     /// do something else. Before the lock is given back.
     fn wake_others(&mut self) {
         loop {
-            let sleeps = self.wake_ready();
-            if !sleeps {
-                return self.host.shared.flush();
-            }
+            self.look_for_all(None);
+            let some_sleep = self.wake_ready();
+            self.host.shared.flush();
             // What other programs did meanwhile can be what one of them waits for.
-            if !self.host.shared.listen() {
+            if !some_sleep || !self.host.shared.member.has_news() {
                 return;
             }
         }
+    }
+
+    /// Ask the service about everything that the threads that sleep wait for, and the thread `also`. It says when
+    /// something changes, so usually there is nothing to ask.
+    fn look_for_all(&mut self, also: Option<u32>) {
+        let known = self.host.threads.known.iter().take(self.host.threads.used);
+        let sleepers = known.filter(|known| known.sleeps).map(|known| known.key);
+        let waits_for = |key| self.process.waits_for(key).iter().copied();
+        let sources = sleepers.chain(also).flat_map(waits_for);
+        let sources: Vec<Source> = sources.filter(at_the_service).collect();
+        self.host.shared.member.look(&sources);
     }
 
     /// Returns whether some still sleep.
@@ -578,17 +610,19 @@ impl Runtime {
         // A thread that listens hears of signals at once.
         let polls = !listened && !self.host.shared.is_alone();
         let now = if polls {
-            libtoren::clock_get().unwrap_or(0)
+            self.host.now(Clock::Monotonic)
         } else {
             0
         };
-        for place in 0..THREADS {
+        let mut used = 0;
+        for place in 0..self.host.threads.used {
             let Known {
                 key, sleeps, asked, ..
             } = self.host.threads.known[place];
             if PLACES[place].state.load(Ordering::Relaxed) != TAKEN {
                 continue;
             }
+            used = place + 1;
             if PLACES[place].in_program.load(Ordering::Relaxed) {
                 let time = if self.process.must_stop(key) {
                     0
@@ -613,6 +647,7 @@ impl Runtime {
                 some_sleep = true;
             }
         }
+        self.host.threads.used = used;
         some_sleep
     }
 }

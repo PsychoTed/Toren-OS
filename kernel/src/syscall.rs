@@ -12,7 +12,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 68;
+pub const ABI_MINOR: u64 = 70;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -165,6 +165,9 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
                 0 => crate::time::seconds_of_day().map_or((unset, 0), |s| (OK, s)),
                 // ABI 0.37 (DOS-214): nanoseconds since 1970.
                 1 => crate::time::unix_ns().map_or((unset, 0), |ns| (OK, ns)),
+                // ABI 0.70: what a program needs to compute `clock_get` itself.
+                2 => crate::arch::user_counter().map_or((NOT_SUPPORTED, 0), |[_, rate]| (OK, rate)),
+                3 => crate::arch::user_counter().map_or((NOT_SUPPORTED, 0), |[at_zero, _]| (OK, at_zero)),
                 _ => (INVALID_ARGUMENT, 0),
             }
         }

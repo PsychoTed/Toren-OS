@@ -68,7 +68,7 @@ Toren when the kernel has what it needs.
 | 3 | Signals with handlers, timers, pipes | done | done |
 | 4 | Several processes: `fork`, `execve`, `wait4`; the BusyBox shell | done | [runs](#on-toren) |
 | 5 | Dynamically linked programs (`ld.so`, glibc): Bash, coreutils, Perl, Python with SQLite | done | [runs](#on-toren) |
-| 6 | Threads | done | [up to 16](#on-toren) |
+| 6 | Threads | done | [up to 128](#on-toren) |
 | 7 | Sockets inside the machine, `select`, `epoll`, `eventfd`, `timerfd`; Python's `asyncio` | done, except datagrams to a name | runs |
 | 8 | Network: TCP and UDP to others, names | [done](#network), except IPv6 and UDP servers | [in QEMU](#network) |
 | 9 | A small Windows program in text mode, through Wine | [done](#windows-wine) | [in QEMU](#windows-wine) |
@@ -136,7 +136,7 @@ a shell in it. Not there: packet mode (`TIOCPKT`), and listing `/dev/pts`. `VTIM
 What a program does not have on the shell's own terminal yet:
 
 * a signal when the size of the terminal changes, and Ctrl+Z,
-* more than 16 threads (kernel item 7), and more than 32 processes for one shell,
+* more than 128 threads (kernel item 7), and more than 32 processes for one shell,
 * one step at a time: a program that sets the trap flag gets one `SIGTRAP`, and then runs on.
 
 Programs start others with `fork`, `vfork` and `execve`. In QEMU, BusyBox's `sh` runs scripts with pipelines, background jobs and
@@ -153,6 +153,11 @@ What it costs in QEMU without hardware virtualization, so only the relations say
 
 Most of the last one is reading the file. Reads of 16 KiB and more go through memory that the file service shares, 128 KiB at a
 time (`TREE_READ_SHARED`); with 4 KiB messages it was 330 ms. It has not been measured on a real computer yet.
+
+`linux /linux/...` starts a small program of ours, which calls `execve` with the file (`user/linux-image/src/starter.rs`). So
+the size of the file does not matter, only the parts in use are read, and scripts and links work as from any other program. As
+on Linux the file must be executable; a file whose permission bits were never set is. A program outside `/linux` is read
+whole by the shell first, because Linux programs cannot see it.
 
 Dynamically linked programs need their loader and libraries under `/linux`, where the loader looks for them. There is no
 package for that yet; the test copies glibc from the computer that builds it.
@@ -500,7 +505,7 @@ None of these is only for Linux; [API.md](API.md) lists most of them for native 
    | 64 MiB | 16.9 | 20.5 | 77.4 | 108.4 |
 
    The columns in the middle include the time to share. Not measured on a real computer yet.
-7. **More than 16 threads per process**. For threads that sleep and wake each other, notifications are enough.
+7. **More than 16 threads per process**: *done (ABI 0.69)*, 128 now, and 512 in the whole system. For threads that sleep and wake each other, notifications are enough.
    **Wait on an address** (requirement 3) would save calls, which is to be measured, and is needed for `futex` in
    shared memory.
 8. **Mapping files**, in two parts:
@@ -509,7 +514,10 @@ None of these is only for Linux; [API.md](API.md) lists most of them for native 
      code, which is enough for `ld.so`, `execve` and programs that make code themselves.
    * (b) *Several programs map the same pages of a file*, as `wineserver` does to tell the Windows programs things: *done
      (ABI 0.61, parts of an object in `mem_map_object`, [ADR-0052](adr/0052-the-file-service-owns-shared-file-pages.md))*.
-9. **The time page** (requirement 4). Speed only.
+9. **The time page** (requirement 4): *the need for it is met (ABI 0.70)*. A program gets the processor's counter's rate and
+   start, which do not change. The Linux library gives programs the functions that Linux calls the vDSO, which read the
+   clock from them without a system call. The time since 1970 is taken with a system call once a second, since somebody may
+   set the clock, and other programs hear of that within a second.
 10. **Memory that is zeroed and mapped when it is first touched**, but counted when it is asked for, as
     [ADR-0039](adr/0039-shared-memory-model-and-swap.md) has it: *done (ABI 0.53, bit 2 of `mem_map`)*. The
     runtime uses it for the program's memory and its own. It is still counted, also when nobody touches

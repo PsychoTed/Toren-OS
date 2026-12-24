@@ -177,20 +177,28 @@ pub fn resolve(
     push_names(&mut names, path);
     let mut must_be_folder = ends_as_folder(path);
     let mut links = 0u32;
+    // What the host has just said about `folder`. Each question to it costs far more than the rest here.
+    let mut known: Option<Metadata> = None;
 
     while let Some(name) = names.pop() {
         match name.as_slice() {
             b"." => continue,
             b".." => {
                 folder.steps_up();
+                known = None;
                 continue;
             }
             _ if name.len() > raw::NAME_MAX as usize => return Err(Errno::ENAMETOOLONG),
             _ => {}
         }
-        allowed(&host.files().metadata(folder.node())?, user, raw::X_OK)?;
+        let of_folder = match known {
+            Some(metadata) => metadata,
+            None => host.files().metadata(folder.node())?,
+        };
+        allowed(&of_folder, user, raw::X_OK)?;
+        known = Some(of_folder);
         let last = names.is_empty();
-        let node = match host.files().lookup(folder.node(), &name) {
+        let (node, metadata) = match host.files().lookup(folder.node(), &name) {
             Err(HostError::NotFound) if last => {
                 return Ok(Found {
                     folder,
@@ -201,7 +209,6 @@ pub fn resolve(
             }
             other => other?,
         };
-        let metadata = host.files().metadata(node)?;
         match metadata.kind {
             Kind::Link if !last || follow || must_be_folder => {
                 links = links.saturating_add(1);
@@ -211,11 +218,15 @@ pub fn resolve(
                 let target = host.files().read_link(node)?;
                 if target.starts_with(b"/") {
                     folder = Location::root(host.files().root());
+                    known = None;
                 }
                 must_be_folder |= last && ends_as_folder(&target);
                 push_names(&mut names, &target);
             }
-            Kind::Folder if !last => folder.enter(node, name),
+            Kind::Folder if !last => {
+                folder.enter(node, name);
+                known = Some(metadata);
+            }
             _ if !last || (must_be_folder && metadata.kind != Kind::Folder) => {
                 return Err(Errno::ENOTDIR);
             }
@@ -230,7 +241,10 @@ pub fn resolve(
         }
     }
     let node = folder.node();
-    let metadata = host.files().metadata(node)?;
+    let metadata = match known {
+        Some(metadata) => metadata,
+        None => host.files().metadata(node)?,
+    };
     Ok(Found {
         folder,
         name: Vec::new(),

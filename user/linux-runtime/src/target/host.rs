@@ -25,8 +25,8 @@ use libtoren::{
 use linux_image::input::{Input, Mode};
 use toren_linux::shared::{Member, is_in_memory};
 use toren_linux::{
-    Bases, Clock, Exception, ExtendedState, Host, HostError, NetSocket, Network, Node, Protection,
-    Registers, SharedFile, Source, Spawn, Stream, Terminal, Watching,
+    Bases, Clock, CounterClock, Exception, ExtendedState, Host, HostError, NetSocket, Network,
+    Node, Protection, Registers, SharedFile, Source, Spawn, Stream, Terminal, Watching,
 };
 
 /// The most that the kernel maps in one call.
@@ -90,6 +90,8 @@ pub struct Toren {
     pub deadline_is_new: bool,
     /// The thread lets others run when it has given the lock back.
     pub yields: bool,
+    /// The monotonic clock without a system call, where the processor's counter serves for that.
+    clock: Option<CounterClock>,
 }
 
 /// The endpoint for the program's folder. A disk can be slow, so there is no limit to the time; the user can
@@ -240,6 +242,7 @@ impl Toren {
         input: &'static Input,
         threads: Threads,
         net: Net,
+        clock: Option<CounterClock>,
     ) -> Toren {
         Toren {
             pages: Pages::default(),
@@ -254,6 +257,7 @@ impl Toren {
             deadline: u64::MAX,
             deadline_is_new: false,
             yields: false,
+            clock,
         }
     }
 
@@ -451,6 +455,25 @@ fn show(console: Option<Handle>, text: &str) -> Result<(), Error> {
     }
 }
 
+/// Whether it is the service that knows if this is ready.
+pub fn at_the_service(source: &Source) -> bool {
+    !matches!(
+        source,
+        Source::ConsoleInput | Source::NetChanged(..) | Source::Time(_)
+    )
+}
+
+/// The processor's counter, not read ahead of what comes before it.
+fn counter() -> u64 {
+    let (low, high): (u32, u32);
+    // SAFETY: reads a register that every program can read, and changes nothing else.
+    unsafe {
+        core::arch::asm!("lfence", "rdtsc", out("eax") low, out("edx") high,
+            options(nomem, nostack, preserves_flags));
+    }
+    u64::from(high) << 32 | u64::from(low)
+}
+
 impl Host for Toren {
     type Files = Shared;
     type Pipes = Member<Link>;
@@ -502,6 +525,14 @@ impl Host for Toren {
             // SAFETY: as below, and aligned.
             unsafe { AtomicU32::from_ptr(addr as *mut u32) }
                 .store(u32::from_le_bytes(word), Ordering::SeqCst);
+            return Ok(());
+        }
+        if let Ok(word) = <[u8; 8]>::try_from(data)
+            && addr.is_multiple_of(8)
+        {
+            // SAFETY: as below, and aligned.
+            unsafe { AtomicU64::from_ptr(addr as *mut u64) }
+                .store(u64::from_le_bytes(word), Ordering::SeqCst);
             return Ok(());
         }
         // SAFETY: as above, for writing. The runtime's own memory is not in the program's map.
@@ -723,7 +754,10 @@ impl Host for Toren {
     fn now(&mut self, clock: Clock) -> u64 {
         match clock {
             Clock::Real => file_time_ns(),
-            Clock::Monotonic => clock_get().unwrap_or(0),
+            Clock::Monotonic => match &self.clock {
+                Some(clock) => clock.nanoseconds(counter()),
+                None => clock_get().unwrap_or(0),
+            },
         }
     }
 
@@ -737,6 +771,11 @@ impl Host for Toren {
             Source::NetChanged(socket, came, went) => self.net.has_changed(socket, [came, went]),
             source => self.shared.member.is_ready(source),
         }
+    }
+
+    fn will_ask(&mut self, sources: &[Source]) {
+        let sources: Vec<Source> = sources.iter().copied().filter(at_the_service).collect();
+        self.shared.member.ask_about(&sources);
     }
 
     fn new_thread(&mut self, registers: &Registers, bases: Bases) -> Result<u32, HostError> {

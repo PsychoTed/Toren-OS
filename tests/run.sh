@@ -1783,6 +1783,7 @@ linux-signals signals static
 linux-memory memory static
 linux-shared shared static
 linux-memfd memfd static
+linux-clock clock static
 linux-terminal terminal static"
     # One with this system's glibc, and the loader and the libraries that it needs.
     rm -rf "$LINUX_DISK"
@@ -1810,6 +1811,8 @@ linux-asking asking static"
     mkdir -p "$LINUX_SHELL/usr/bin"
     cp /usr/bin/busybox "$LINUX_SHELL/usr/bin/" ||
         { echo "BusyBox is missing (apt install busybox-static)." >&2; exit 2; }
+    printf '#!/usr/bin/busybox sh\necho "$0 got $#: $*"\n' > "$LINUX_SHELL/bin/hello-script"
+    chmod +x "$LINUX_SHELL/bin/hello-script"
 fi
 # And for `linux-wine`: a Windows program, built with Rust's own linker, and the Wine of this computer. It is LGPL
 # software, only run here.
