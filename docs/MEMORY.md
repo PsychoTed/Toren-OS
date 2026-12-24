@@ -190,7 +190,8 @@ isolation"). Both count against its memory quota.
   of an object it forgets its records (`MemObject::forget`), also in `Drop` (after moving the objects
   out of `shared`). Lock order `tables` → `shared` → an object's records, a leaf lock: the capability
   arena and notifications are never taken under it, and a node is closed only without a space's
-  locks. Self-tests `mem_revoke`, `mem_stale_record`, `mem_parts`; `elftest` checks it end to end.
+  locks. A space can map 1024 objects. `unmap_range` looks for the object of a page among all of them, with interrupts off,
+  so a batch ends after four such searches. Self-tests `mem_revoke`, `mem_stale_record`, `mem_parts`, `many_objects`; `elftest` checks it end to end.
 - **The screen as a memory object (ABI 0.9, `display.rs`):** `MemObject::device` covers the
   framebuffer's physical pages (not owned, never freed, charged to nobody) with cache mode
   write-combining. User mappings are write-back only (`UserTables::map`); only memory objects map with

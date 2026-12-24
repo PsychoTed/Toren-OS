@@ -119,6 +119,7 @@ pub const TESTS: &[Test] = &[
     #[cfg(target_arch = "x86_64")]
     Test { id: "user_counter", run: test_user_counter },
     Test { id: "many_threads", run: test_many_threads },
+    Test { id: "many_objects", run: crate::mm::memobj::test_many_objects },
     Test { id: "smp", run: test_smp },
     Test { id: "spawn_smp", run: test_spawn_smp },
     Test { id: "tlb_shootdown", run: test_tlb },
