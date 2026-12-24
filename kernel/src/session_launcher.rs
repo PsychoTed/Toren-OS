@@ -34,12 +34,15 @@ pub(super) const GRANT_THEME_IMPORT: u32 = 1 << 4;
 /// `logs` (ADR-0046): the app may ask the log worker to turn the hardware log on or off and to save
 /// the logs on a USB stick. The desktop's build gives it to the Settings app only.
 pub(super) const GRANT_LOGS: u32 = 1 << 5;
+/// `network` (ADR-0053): the app reaches the internet, but not the home network.
+pub(super) const GRANT_NETWORK: u32 = 1 << 6;
 const GRANTS: u32 = GRANT_SETTINGS_READ
     | GRANT_KEYMAP
     | GRANT_FILES
     | GRANT_FILES_RW
     | GRANT_THEME_IMPORT
-    | GRANT_LOGS;
+    | GRANT_LOGS
+    | GRANT_NETWORK;
 /// The longest module name a request may carry (a startup block name).
 const NAME_MAX: usize = 24;
 /// Apps from the launcher that may run at once (ADR-0033 section 8). Each
@@ -429,15 +432,15 @@ fn start_recorded(module: &'static Module, args: &str, grants: &[Grant], record:
 
 /// Start an app with its window capabilities and the grants its manifest
 /// asks for (`GRANT_*`, ADR-0036): settings read access, the keyboard
-/// layout as its argument, the theme import worker, when `importer` runs, and a log worker of its
-/// own.
+/// layout as its argument, the theme import worker, when `importer` runs, a log worker of its
+/// own, and the internet, when the network service runs.
 /// Nothing else, whatever the manifest says.
 pub(super) fn start_app(
     module: &'static Module, requested: u32, gui: &[Grant], importer: Option<&Worker>,
     record: Option<&ChildRecordRef>,
 ) -> Result<Arc<Process>, StartError> {
     let mut grants = alloc::vec::Vec::new();
-    grants.try_reserve_exact(gui.len() + 3).map_err(|_| StartError::NoMemory)?;
+    grants.try_reserve_exact(gui.len() + 4).map_err(|_| StartError::NoMemory)?;
     grants.extend(gui.iter().map(|g| Grant { name: g.name, object: g.object.clone(), rights: g.rights, under: g.under, flags: g.flags }));
     if requested & GRANT_SETTINGS_READ != 0 {
         // Get and watch only (GUI-082): an app cannot change the theme or language.
@@ -449,6 +452,8 @@ pub(super) fn start_app(
     // It ends with the app: from here on the app has the only sender.
     let logs = if requested & GRANT_LOGS != 0 { log_worker::start() } else { None };
     grants.extend(logs.as_ref().map(Worker::app_grant));
+    let network = if requested & GRANT_NETWORK != 0 { crate::net::app_grant() } else { None };
+    grants.extend(network.as_ref().map(crate::net::AppSender::grant));
     let args = if requested & GRANT_KEYMAP != 0 { arch::keymap().code() } else { "" };
     start_recorded(module, args, &grants, record)
 }
@@ -643,7 +648,7 @@ pub(crate) fn test() -> bool {
         let parsed = parse(&request_bytes("some-app", all)) == Ok(("some-app", all))
             && parse(&request_bytes("app-2", 0)) == Ok(("app-2", 0))
             && [
-                request_bytes("some-app", 1 << 6),
+                request_bytes("some-app", 1 << 7),
                 request_bytes("some-app", GRANT_FILES_RW),
                 request_bytes(TERMINAL, GRANT_SETTINGS_READ),
                 request_bytes("Some-App", 0),

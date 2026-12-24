@@ -40,7 +40,7 @@ grants = window settings-read keymap
   Linux apps (ADR-0017) without a translation table.
 - `grants`: what the app asks for, from a closed list: `window` (required), `settings-read` (theme
   and language, get and watch only, GUI-082) and `keymap` (the keyboard layout as its argument).
-  ADR-0037 adds `files` and `files-rw` (may ask for the file dialog).
+  ADR-0037 adds `files` and `files-rw` (may ask for the file dialog), ADR-0053 `network` (the internet).
 - `icon` (optional): today one of a few bundled names (apps/README.md, "Dock icons"). Decided (John,
   2026-12-21), not built yet: an app brings its own icon as **PNG in several sizes**, freedesktop
   style so Linux apps' icons fit too, and never `.ico`

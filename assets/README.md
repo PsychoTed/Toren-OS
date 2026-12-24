@@ -72,7 +72,7 @@ feeds the GUI server build script. It renders 20, 30, 40, 60 and 80 px squares
 
 ## Dock icons
 
-The desktop ships seven [Lucide](https://lucide.dev/) masks. See
+The desktop ships eight [Lucide](https://lucide.dev/) masks. See
 `THIRD_PARTY_NOTICES.md` for provenance and licences. To regenerate the
 alpha masters after changing the SVG sources, run
 `python3 assets/dock/masks.py` with CairoSVG and Pillow. The normal Cargo

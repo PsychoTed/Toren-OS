@@ -1,0 +1,25 @@
+[package]
+name = "weather"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "The weather in a town (ADR-0053)"
+
+[features]
+# Print the semantic tree after each frame (QEMU tests).
+test-trace = ["toren-app/test-trace"]
+# Asks the server of apps/check-weather.py. Never in an image that somebody uses.
+test-server = ["toren-weather/test-server"]
+
+[dependencies]
+toren-gui = { path = "../../gui", default-features = false, features = ["app", "bundled-font"] }
+toren-i18n = { path = "../../gui/i18n" }
+toren-weather = { path = "../../user/toren-weather" }
+
+[target.'cfg(target_os = "none")'.dependencies]
+toren-app = { path = "../toren-app" }
+libtoren = { path = "../../user/libtoren" }
+
+[build-dependencies]
+toren-i18n = { path = "../../gui/i18n" }

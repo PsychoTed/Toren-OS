@@ -22,7 +22,7 @@ pub const BROKEN: u32 = u32::MAX;
 /// No name server answered; the same way.
 pub const NO_NAME_SERVER: u32 = BROKEN - 1;
 
-/// Why an encrypted connection failed, besides the protocol's error codes.
+/// Why a connection to a web server failed, besides the protocol's error codes.
 pub mod why {
     /// Nobody that Toren trusts vouches for the machine.
     pub const UNTRUSTED: u32 = 200;
@@ -37,6 +37,8 @@ pub mod why {
     pub const INTERNAL: u32 = 206;
     /// The connection ended before the other side said that it was done.
     pub const CUT: u32 = 207;
+    /// What came is not an answer that `toren-web` understands.
+    pub const ANSWER: u32 = 208;
 }
 
 /// One call of a protocol (number, version, operation) in which 0 answers a success and `u32::MAX` a failure, with
