@@ -787,7 +787,7 @@ nobody can ask, to apply the saved choice.
 **Installed apps (ADR-0065).** Unless the image installs Toren, every start of an empty managed session's compositor
 also starts a worker that starts installed Linux programs: a process of the boot module `shell` without a console, which
 does what `apps run` does and is called `installed-apps` among the programs that run. It gets `installed-apps` (RECEIVE), a `spawner`, `new-code`, `copier` and `net` as a shell does, a
-`launcher` that allows operation 2 (`image`) only, and `tfs`, which is not the shells' endpoint but one of its own (`tfs-apps` in the file
+`launcher` that allows operation 2 (`image`) only, a `system-info` (READ) that answers only kind 1 (memory), which the apps are told about, and `tfs`, which is not the shells' endpoint but one of its own (`tfs-apps` in the file
 service). Through that it reads `/apps`, and makes and opens the apps' folders in `/user/apps/linux`, and nothing else.
 The compositor gets the other end, SEND and GRANT, not transferable, and nobody else does (GUI repository `gui/proto`,
 protocol 14). It asks which apps there are, and has one started with an endpoint for its windows. The worker and the
