@@ -139,7 +139,8 @@ defined in [ADR-0026](adr/0026-user-space-driver-abi.md).
 TPM and Secure Boot are not used yet, so every machine is Basic for
 now. `security` and `hwinfo` report the tier and its reason (no IOMMU, one that
 is off, one that is on for some devices or does not check interrupts, or what else is missing), and `security` how many accesses
-and interrupts the IOMMU has stopped. Listing DMAR or IVRS is hardware discovery. It does not
+and interrupts the IOMMU has stopped, at least: a unit that has no room for another report stops the access without one.
+Listing DMAR or IVRS is hardware discovery. It does not
 demonstrate active isolation or qualify a system for Full. Tier selection
 does not block installation.
 

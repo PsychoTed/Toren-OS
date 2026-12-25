@@ -89,7 +89,8 @@ DMA protection without interrupt remapping is still turned on and is reported as
 
 The IOMMU stops the access and reports it. The kernel logs the device, the address, and whether it was a read or a write,
 with a limit on the number of lines, and `security` shows a count. A device that goes on past a limit loses its driver, like
-one that floods the CPU with interrupts today. A single stopped access does not end the driver: it did no harm, and firmware
+one that floods the CPU with interrupts today. The log and the count can miss some: a unit has room for a few reports, some
+only for one, and the kernel reads them twice a second. What finds no room is stopped all the same. A single stopped access does not end the driver: it did no harm, and firmware
 quirks cause some on real machines.
 
 ### 6. Devices that cannot be told apart
