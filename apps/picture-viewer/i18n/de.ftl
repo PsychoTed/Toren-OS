@@ -1,0 +1,9 @@
+pictures-title = Bilder
+open = Öffnen...
+nothing-open = Öffnen Sie ein Bild, um es hier zu sehen (PNG oder JPEG).
+size = { $width } × { $height }
+not-a-picture = „{ $name }“ ist kein PNG- oder JPEG-Bild.
+too-large = „{ $name }“ ist zu groß, um angezeigt zu werden.
+damaged = „{ $name }“ ist beschädigt und kann nicht angezeigt werden.
+not-read = „{ $name }“ konnte nicht gelesen werden.
+no-dialog = Der Dateidialog ist zurzeit nicht verfügbar.

@@ -10,6 +10,7 @@ members = [
     "powerbox",
     "halo-deal",
     "ion-weave",
+    "picture-viewer",
     "settings",
     "usage",
     "weather",

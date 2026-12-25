@@ -76,7 +76,7 @@ pub mod flags {
 }
 
 /// Number of handle slots in a process capability table (ABI.md).
-pub const CAPABILITY_SLOTS: usize = 255;
+pub const CAPABILITY_SLOTS: usize = 1023;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Handle(u32);

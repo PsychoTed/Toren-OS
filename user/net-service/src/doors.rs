@@ -20,8 +20,8 @@ const DOORS: usize = SOCKETS + 32;
 const PROGRAM_DOORS: usize = 48;
 /// Calls through one door before the next one gets its turn.
 const TURN: usize = 16;
-/// Notifications of all sockets together. A program's table has 255 entries, and the sockets and
-/// the link need some too.
+/// Notifications of all sockets together. Each is an entry in this program's table, as the sockets
+/// and the link are.
 const WATCHERS: usize = 96;
 
 struct Door {

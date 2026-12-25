@@ -71,6 +71,7 @@ const CODE: u64 = 0x40_0000;
 core::arch::global_asm!(
     include_str!("usertest/aarch64.s"),
     expected_abi = const ((crate::syscall::ABI_MAJOR << 32) | crate::syscall::ABI_MINOR),
+    budget = const crate::cap::BUDGET,
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -593,7 +594,7 @@ unsafe extern "C" {
 
 // caps: the capability syscalls (10-14) from ring 3, including misuse.
 // Exits 42 if every step gives the expected answer, else 20 + the step.
-// Leaves 255 capabilities open on purpose: the kernel must close them when
+// Leaves all the capabilities open that it can have, on purpose: the kernel must close them when
 // the process ends.
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
@@ -655,10 +656,10 @@ core::arch::global_asm!(
     // syscall separately now that ABI 0.13 uses slot 27.
     "mov eax, 27", "mov rdi, r12", "xor esi, esi", "syscall", "cmp rax, 2", "jne 7f",
     "mov eax, 0xFFFFFFFF", "syscall", "cmp rax, 9", "jne 7f", "inc r15d",
-    // 37: endpoints until NO_MEMORY: exactly 254 more (budget 255).
+    // 37: endpoints until NO_MEMORY: all of the budget but the one it has.
     "xor r14d, r14d",
-    "2:", "mov eax, 14", "syscall", "test rax, rax", "jnz 3f", "inc r14d", "cmp r14d, 1000", "jb 2b", "jmp 7f",
-    "3:", "cmp rax, 4", "jne 7f", "cmp r14d, 254", "jne 7f", "inc r15d",
+    "2:", "mov eax, 14", "syscall", "test rax, rax", "jnz 3f", "inc r14d", "cmp r14d, {budget}", "jb 2b", "jmp 7f",
+    "3:", "cmp rax, 4", "jne 7f", "cmp r14d, {budget} - 1", "jne 7f", "inc r15d",
     // 38: closing h gives its budget back: one more works.
     "mov eax, 12", "mov rdi, r12", "syscall", "test rax, rax", "jnz 7f",
     "mov eax, 14", "syscall", "test rax, rax", "jnz 7f",
@@ -669,6 +670,7 @@ core::arch::global_asm!(
     ".global toren_ut_caps_end",
     "toren_ut_caps_end:",
     ".text",
+    budget = const crate::cap::BUDGET,
 );
 
 unsafe extern "C" {
@@ -678,7 +680,7 @@ unsafe extern "C" {
 
 /// Capabilities from ring 3 (0.5 step 1): every syscall answers as
 /// docs/ABI.md says, misuse gives the right error and nothing else, and the
-/// 255 capabilities the program leaves open are freed when it ends (no
+/// capabilities the program leaves open, all that it can have, are freed when it ends (no
 /// node, endpoint or budget left behind).
 pub fn test_user_caps() -> bool {
     let threads = crate::sched::list().len();

@@ -24,7 +24,7 @@ What exists today (main at 38c97bb):
   it today, and must never hold it.
 - **The kernel has no badges.** docs/CAPABILITIES.md describes service objects as "endpoint + badge",
   but no badge exists in `kernel/src/cap.rs` or `ipc.rs`: a server cannot tell two holders of the same
-  endpoint apart. A process has 256 capability slots (`TABLE_SLOTS`), at most 16 unanswered calls
+  endpoint apart. A process has 256 capability slots (1024 since ABI 0.77, `TABLE_SLOTS`), at most 16 unanswered calls
   (`MAX_PENDING`), and at most 4 capabilities per message.
 - **Apps start with a closed set of grants** from `app.conf` (ADR-0036, ABI 0.38: `window`,
   `settings-read`, `keymap`). A new grant kind is a reviewed kernel change, never a manifest edit.

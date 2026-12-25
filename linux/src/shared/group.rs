@@ -17,6 +17,10 @@ use linux_raw_sys::general::SIGKILL;
 
 /// The most processes in a group, as `RLIMIT_NPROC` would limit them.
 const MAX_PROCESSES: usize = 64;
+/// How many capabilities the host has for a process, and for each piece of a file in memory.
+const CAPABILITIES: usize = 2;
+/// Files in memory leave this many for new processes.
+const FOR_PROCESSES: usize = 16;
 /// Of what a program tells about itself, for hosts with little memory.
 const MAX_NAME: usize = 15;
 const MAX_PATH: usize = 4096;
@@ -52,6 +56,8 @@ pub struct Group<F, M> {
     places: BTreeMap<u32, u32>,
     processes: BTreeMap<u32, Process>,
     next_process: u32,
+    /// How many capabilities the host has for all of this.
+    capabilities: usize,
     pub(super) changes: u64,
     pub(super) windows: Windows,
 }
@@ -292,9 +298,31 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             places: [(pid, 0)].into(),
             processes: [(0, Process::default())].into(),
             next_process: 1,
+            capabilities: usize::MAX,
             changes: 0,
             windows: Windows::default(),
         }
+    }
+
+    /// How many capabilities the host can have for processes and files in memory. Programs that want more are refused.
+    /// Without this there is no limit.
+    pub fn set_capabilities(&mut self, most: usize) {
+        self.capabilities = most;
+    }
+
+    /// The files in memory, which know how much room there is.
+    pub(super) fn memories(&mut self) -> &mut Memories<M> {
+        let taken = self.processes.len().saturating_mul(CAPABILITIES);
+        let left = self.capabilities.saturating_sub(taken);
+        let left = left.saturating_sub(FOR_PROCESSES);
+        self.memories.set_most(left / CAPABILITIES);
+        &mut self.memories
+    }
+
+    fn has_room_for_process(&self) -> bool {
+        let processes = self.processes.len();
+        let taken = processes.saturating_add(self.memories.pieces());
+        processes < MAX_PROCESSES && taken < self.capabilities / CAPABILITIES
     }
 
     pub fn files(&mut self) -> &mut F {
@@ -408,7 +436,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         if !holds.is_some_and(|holds| holds.contains_key(&Hold::Node(file))) {
             return Err(HostError::NotFound);
         }
-        self.memories.map(file, at, len, writable)
+        self.memories().map(file, at, len, writable)
     }
 
     /// Answer a call about a file in memory. Returns all others.
@@ -418,6 +446,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         call: Call<'a>,
         out: &mut Vec<u8>,
     ) -> Result<Option<Call<'a>>, BadRequest> {
+        self.memories();
         let own = self.processes.entry(process).or_default();
         let memories = &mut self.memories;
         let positions = self.files.open_files();
@@ -427,7 +456,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 seals,
                 now,
             } => {
-                let node = memories.create(permissions, seals, now);
+                let node = memories.create(Some(process), permissions, seals, now);
                 own.add(Hold::Node(node));
                 Ok::<_, HostError>(node).put(out);
             }
@@ -903,7 +932,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             }
             Call::End { status } => self.end(pid, status),
             Call::Fork { holds } => {
-                if self.processes.len() >= MAX_PROCESSES {
+                if !self.has_room_for_process() {
                     Err::<(u32, u32), _>(HostError::NoMemory).put(out);
                     return Ok(());
                 }
@@ -929,7 +958,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 }
             }
             Call::MoveOut { holds } => {
-                if self.processes.len() >= MAX_PROCESSES {
+                if !self.has_room_for_process() {
                     Err::<u32, _>(HostError::NoMemory).put(out);
                     return Ok(());
                 }

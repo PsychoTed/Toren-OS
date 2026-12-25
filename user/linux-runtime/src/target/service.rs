@@ -19,11 +19,12 @@ use crate::files::Disk;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::vec::Vec;
+use core::convert::Infallible;
 use libtoren::startup::Startup;
 use libtoren::wire::MAX_MESSAGE;
 use libtoren::{
-    Deadline, Endpoint, Handle, Message, Notification, OwnedHandle, debug_write, flags,
-    process_bind, process_kill, process_status, rights,
+    CAPABILITY_SLOTS, Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle,
+    clock_get, debug_write, flags, process_bind, process_kill, process_status, rights,
 };
 use linux_image::input::KEYS;
 use toren_linux::shared::Group;
@@ -97,6 +98,12 @@ struct Answer {
     caps: [Option<OwnedHandle>; 2],
 }
 
+/// Of this process's capabilities, those that are not for programs' processes and files in memory: up to 4 for each of the
+/// desktop's 8 windows, 4 that have to be free to receive a request, and what the service itself has.
+const OWN_CAPABILITIES: usize = 48;
+/// How long the service waits when it could not receive a request, in nanoseconds.
+const AGAIN: u64 = 20_000_000;
+
 /// The process number for a badge, which is never 0.
 fn badge(process: u32) -> u64 {
     u64::from(process) + 1
@@ -120,6 +127,7 @@ pub fn run(startup: &Startup<'_>, requests: Handle) -> ! {
     }
     let disk = Disk::new(FileService(Endpoint(files)), root);
     let mut group = Group::new(disk, PID, USER);
+    group.set_capabilities(CAPABILITY_SLOTS - OWN_CAPABILITIES);
     let windows = startup.capability("windows").map(Endpoint);
     let windows = match windows.filter(|_| group.serve_windows().is_ok()) {
         Some(server) => WindowServer::NotStarted(server),
@@ -139,9 +147,18 @@ pub fn run(startup: &Startup<'_>, requests: Handle) -> ! {
         fail("the service cannot start");
     }
     loop {
-        answer_all(requests);
-        let Ok(bits) = events.wait(Deadline::Never) else {
-            fail("the service cannot wait");
+        let until = match answer_all(requests) {
+            // The requests that wait raise nothing any more, and those who ask have no other way on.
+            Err(Error::NoMemory) => {
+                let now = clock_get().unwrap_or(0);
+                Deadline::At(now.saturating_add(AGAIN))
+            }
+            _ => Deadline::Never,
+        };
+        let bits = match events.wait(until) {
+            Ok(bits) => bits,
+            Err(Error::TimedOut) => 0,
+            Err(_) => fail("the service cannot wait"),
         };
         let mut service = SERVICE.take();
         if bits & KEYS != 0 {
@@ -155,16 +172,12 @@ pub fn run(startup: &Startup<'_>, requests: Handle) -> ! {
     }
 }
 
-/// Answer the requests that wait.
-fn answer_all(requests: Endpoint) {
+/// Answer the requests that wait. Returns why there is not one more.
+fn answer_all(requests: Endpoint) -> Result<Infallible, Error> {
     loop {
         let mut buf = [0; MAX_MESSAGE];
-        let Ok(mut request) = Message::new(&mut buf) else {
-            return;
-        };
-        let Ok(mut token) = requests.recv(&mut request, Deadline::Now) else {
-            return;
-        };
+        let mut request = Message::new(&mut buf)?;
+        let mut token = requests.recv(&mut request, Deadline::Now)?;
         let mut cap = None;
         for handle in request.caps() {
             cap = Some(OwnedHandle::from_received(handle));
