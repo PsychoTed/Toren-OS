@@ -616,9 +616,14 @@ proptest! {
             // The pages that programs get instead of reading are never old.
             for (_, file) in &pairs.held {
                 if disk.metadata(*file).unwrap().kind == Kind::File {
-                    let kept = seen.pages(&shared, 0, *file, 0, 3).map(|(data, _)| data);
                     let there = all(&mut disk, *file);
-                    prop_assert!(there.is_empty() && kept.is_err() || kept == Ok(there));
+                    // One part more than the file has, which must not be there.
+                    for start in (0..=there.len()).step_by(MAPPED_BYTES) {
+                        let kept = seen.pages(&shared, 0, *file, start as u64, 3);
+                        let kept = kept.map(|(data, _)| data).unwrap_or_default();
+                        let end = there.len().min(start + MAPPED_BYTES);
+                        prop_assert_eq!(&kept, &there[start..end]);
+                    }
                 }
             }
         }

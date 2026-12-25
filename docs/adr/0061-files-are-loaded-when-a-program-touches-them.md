@@ -55,7 +55,7 @@ The small programs of `linux linux-speed` take the same time as before, within w
 
 - **Share the pages between processes** (a page cache). It would save most of the 0.85 GiB too, and is the next step for programs like this. It needs
   memory objects that can be code, in processes that do not trust each other, which is a larger decision. Loading
-  later is needed for it anyway.
+  later is needed for it anyway. Proposed in [ADR-0066](0066-linux-programs-share-the-file-pages-that-they-read.md).
 - **`mem_map` and `mem_protect` as before, with all other threads stopped** for each part. No change in the kernel, but every fault would
   interrupt the whole program twice.
 - **The kernel asks a service for the page itself**, as in other microkernels. Then a thread waits in the kernel for a program,

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Self-tests of pages that one program lends to others (`AddressSpace::lend`, ADR-0066). What a program sees is in
-//! `elftest lend`.
+//! `elftest code`.
 
 use super::addrspace::{AddressSpace, MAX_FILLED, MapNewError, left_beside_lent, most_to_lend};
 use super::frame::{self, Account};
