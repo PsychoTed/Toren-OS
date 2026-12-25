@@ -308,7 +308,7 @@ mod tests {
         assert_eq!((list.len(), list.id(0), list.name(0)), (0, "", ""));
         for (id, text) in [
             ("org.kde.kmines", "KMines"),
-            ("org.gnome.Calculator", "calculator"),
+            ("org.gnome.Clocks", "clocks"),
             ("b.Notes", "Notes"),
             ("a.Notes", "Notes"),
         ] {
@@ -317,7 +317,7 @@ mod tests {
         list.sort();
         let ids: Vec<_> = (0..list.len()).map(|i| list.id(i)).collect();
         let expected = [
-            "org.gnome.Calculator",
+            "org.gnome.Clocks",
             "org.kde.kmines",
             "a.Notes",
             "b.Notes",
