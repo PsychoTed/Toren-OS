@@ -177,7 +177,7 @@ through the badged capabilities.
 
 **Snapshots of changes to the system.** `CHANGES_SAVE`, `_LIST`, `_BACK` and `_FORGET` (ops 15-18, the
 powerbox alone; `tfs-server/src/changes.rs`) save the volume `system-local` as it is, list the ten latest,
-go back to one and remove one (ADR-0063). The first save makes the volume. The user's files are in another
+go back to one and remove one (ADR-0064). The first save makes the volume. The user's files are in another
 volume and never go back. Nothing uses these ops yet.
 
 **Folders for Linux programs.** `TREE` (op 14, path based) opens a folder as a *tree*: the server makes

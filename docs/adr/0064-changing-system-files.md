@@ -1,4 +1,4 @@
-# ADR-0063: The user can change system files, after unlocking them
+# ADR-0064: The user can change system files, after unlocking them
 
 - **Status:** Decided (John, 2026-12-25): changes beside the original, 10 minutes, pictures, themes, fonts and translations first. Being built, see Order
 - **Type:** Architecture, security policy

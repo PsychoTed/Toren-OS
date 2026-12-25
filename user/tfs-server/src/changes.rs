@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The user's own changes to the system (ADR-0063): the volume [`VOLUME`] and its snapshots, for
+//! The user's own changes to the system (ADR-0064): the volume [`VOLUME`] and its snapshots, for
 //! the powerbox alone. Nothing writes files there yet.
 //!
 //! The volume is made with the first snapshot, so a disk where nothing was ever unlocked has none.

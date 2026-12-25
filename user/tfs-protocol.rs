@@ -67,7 +67,7 @@ pub const GRANT_OBJECT: u32 = 13;
 /// Refused for a folder with a protected directory in it, so also for `/`.
 /// `ERR_GRANTS_FULL` when the server serves too many trees.
 pub const TREE: u32 = 14;
-/// Ops 15-18: snapshots of the user's own changes to the system (ADR-0063 section 4), never of the
+/// Ops 15-18: snapshots of the user's own changes to the system (ADR-0064 section 4), never of the
 /// user's files. Only unbadged on `tfs-powerbox`.
 ///
 /// Empty. Saves the changes as they are now. The oldest snapshot goes when there would be more than
