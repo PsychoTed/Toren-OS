@@ -12,7 +12,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 81;
+pub const ABI_MINOR: u64 = 83;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -117,6 +117,10 @@ pub const MAP_EXEC: u64 = 1 << 1;
 /// `mem_map` only (ABI 0.53): zero and map each page when it is first touched.
 pub const MAP_ON_DEMAND: u64 = 1 << 2;
 pub const MAP_FILLED: u64 = 1 << 3;
+/// Only with `MAP_FILLED`, to read: the memory is for ordinary programs, also if the caller is not one, so that it can be lent (`mem_create`).
+pub const MAP_TO_LEND: u64 = 1 << 4;
+/// `source` is a memory object with pages that somebody has lent (`mem_create`), and they become the caller's own.
+pub const MAP_LENT: u64 = 1 << 5;
 /// Access bits for `mem_protect`.
 pub const PROTECT_READ: u64 = 1 << 0;
 pub const PROTECT_WRITE: u64 = 1 << 1;
@@ -190,7 +194,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         SYS_CAP_DERIVE..=SYS_ENDPOINT_CREATE => caps(nr, args),
         SYS_IPC_CALL..=SYS_IPC_REPLY => ipc(nr, args),
         SYS_NOTIFY_CREATE..=SYS_NOTIFY_WAIT => notify(nr, args),
-        SYS_MEM_CREATE => mem_create(args[0]),
+        SYS_MEM_CREATE => mem_create(args[0], args[1]),
         SYS_MEM_MAP_OBJECT => mem_map_object(args),
         SYS_DISPLAY_INFO => display_info(args[0], args[1], args[2]),
         SYS_INPUT_READ => input_read(args[0], args[1], args[2]),
@@ -601,8 +605,14 @@ fn user_pages(addr: u64, len: u64) -> Option<(u64, u64)> {
 fn mem_map([addr, len, flags, source, code, rest]: [u64; 6]) -> (u64, u64) {
     use crate::arch::paging::Access;
     use crate::mm::MapFlags;
+    if flags & MAP_LENT != 0 {
+        return mem_map_lent([addr, len, flags, source, code, rest]);
+    }
     let filled = flags & MAP_FILLED != 0;
-    if flags & !(MAP_WRITE | MAP_EXEC | MAP_ON_DEMAND | MAP_FILLED) != 0 || filled && flags & MAP_ON_DEMAND != 0 {
+    if flags & MAP_TO_LEND != 0 && flags != MAP_FILLED | MAP_TO_LEND {
+        return (INVALID_ARGUMENT, 0);
+    }
+    if flags & !(MAP_WRITE | MAP_EXEC | MAP_ON_DEMAND | MAP_FILLED | MAP_TO_LEND) != 0 || filled && flags & MAP_ON_DEMAND != 0 {
         return (INVALID_ARGUMENT, 0);
     }
     if flags & MAP_WRITE != 0 && flags & MAP_EXEC != 0 {
@@ -624,19 +634,28 @@ fn mem_map([addr, len, flags, source, code, rest]: [u64; 6]) -> (u64, u64) {
     // Kvot, mappning och återställning under ett grepp om rymdens lås
     // (DOS-031): samtidiga anrop kan inte tillsammans gå över gränsen, och
     // ett misslyckat anrop tar bara bort sina egna sidor.
-    use crate::mm::addrspace::MapNewError;
     let mapped = if filled {
         let access = match (exec, fl.write) {
             (true, _) => Access::ReadExecute,
             (false, true) => Access::ReadWrite,
             (false, false) => Access::Read,
         };
-        p.space().map_filled(addr, pages, source, access, p.page_limit())
+        if flags & MAP_TO_LEND != 0 {
+            p.space().map_to_lend(addr, pages, source, p.page_limit())
+        } else {
+            p.space().map_filled(addr, pages, source, access, p.page_limit())
+        }
     } else if flags & MAP_ON_DEMAND != 0 {
         p.space().map_on_demand(addr, pages, fl.write, p.page_limit())
     } else {
         p.space().map_new(addr, pages, fl, p.page_limit())
     };
+    new_pages(mapped, pages)
+}
+
+/// The answer of `mem_map`.
+fn new_pages(mapped: Result<(), crate::mm::addrspace::MapNewError>, pages: u64) -> (u64, u64) {
+    use crate::mm::addrspace::MapNewError;
     match mapped {
         Ok(()) => (OK, pages),
         // Också när en mellanliggande sidtabell inte kan skapas (DOS-034).
@@ -645,19 +664,46 @@ fn mem_map([addr, len, flags, source, code, rest]: [u64; 6]) -> (u64, u64) {
     }
 }
 
-/// `mem_create(pages)`: a new memory object of `pages` zeroed pages, charged to the caller's quota for as
+/// `mem_map` with `MAP_LENT` (ADR-0066): from page `first` of the object, to read or with `MAP_EXEC` as code.
+fn mem_map_lent([addr, len, flags, object, code, first]: [u64; 6]) -> (u64, u64) {
+    use crate::arch::paging::Access;
+    use crate::cap::{Object, rights};
+    let exec = flags & MAP_EXEC != 0;
+    if flags & !MAP_EXEC != MAP_LENT || !exec && code != 0 {
+        return (INVALID_ARGUMENT, 0);
+    }
+    let Some((addr, pages)) = user_pages(addr, len) else { return (INVALID_ARGUMENT, 0) };
+    let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
+    if exec && let Err(e) = may_make_code(&p, code) {
+        return (e, 0);
+    }
+    let Ok(object) = handle_arg(object) else { return (INVALID_HANDLE, 0) };
+    let object = match p.caps().object(object, rights::MAP | rights::READ) {
+        Ok(Object::Memory(object)) => object,
+        Ok(_) => return (CAP_DENIED, 0),
+        Err(e) => return (crate::ipc::cap_code(e), 0),
+    };
+    let Some(part) = object.part(first, pages) else { return (INVALID_ARGUMENT, 0) };
+    let access = if exec { Access::ReadExecute } else { Access::Read };
+    new_pages(p.space().map_lent(addr, &object, part, access, p.page_limit()), pages)
+}
+
+/// `mem_create(pages, source)`: a new memory object of `pages` zeroed pages, charged to the caller's quota for as
 /// long as it exists. Value: a handle with READ, WRITE, MAP and REVOKE,
-/// transferable.
-fn mem_create(pages: u64) -> (u64, u64) {
+/// transferable. With `source` it has the caller's own pages from there, which nobody can write to, and the handle has no WRITE
+/// (`AddressSpace::lend`).
+fn mem_create(pages: u64, source: u64) -> (u64, u64) {
     use crate::cap::{Object, flags, rights};
     use crate::mm::memobj::CreateError;
     let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
-    let obj = match p.space().create_object(pages, p.page_limit()) {
+    let lent = source != 0;
+    let made = if lent { p.space().lend(source, pages, p.page_limit()) } else { p.space().create_object(pages, p.page_limit()) };
+    let obj = match made {
         Ok(o) => o,
         Err(CreateError::BadSize) => return (INVALID_ARGUMENT, 0),
         Err(CreateError::Quota | CreateError::NoMemory) => return (NO_MEMORY, 0),
     };
-    let all = rights::READ | rights::WRITE | rights::MAP | rights::REVOKE;
+    let all = rights::READ | rights::MAP | rights::REVOKE | if lent { 0 } else { rights::WRITE };
     match p.caps().insert_root(Object::Memory(obj), all, flags::TRANSFERABLE) {
         Ok(h) => (OK, u64::from(h)),
         Err(e) => (crate::ipc::cap_code(e), 0),
