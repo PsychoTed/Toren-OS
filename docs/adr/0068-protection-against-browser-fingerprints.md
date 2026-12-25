@@ -23,34 +23,75 @@ mark.
 This ADR is a proposal only. Nothing is built until it is decided. The measurement below is the
 baseline it is weighed against.
 
-### What Chromium on Toren tells a page today
+What a **web page** can read is not the same as what a **Linux program** can read. A page gets only
+what the browser's JavaScript exposes; a program can open `/proc` and read far more. The two are kept
+apart below.
 
-A Linux program reads most of these values from Toren's library ([ADR-0017](0017-personalities-and-abi-preparations.md)),
-so the library is where Toren can make them the same. The baseline is read from the library's own
-answers (file and line), not guessed:
+#### A. What a web page sees (measured)
 
-| Value a page sees | Where Chromium reads it | What Toren returns today | Same on every Toren machine? |
+Chromium for Testing 159 ran a probe page (written locally, no outside site) the same way in three
+places: on ordinary Linux, and on Toren in QEMU with two different machines — one `-cpu max` with four
+cores and 4 GB, one `-cpu Skylake-Client` with two cores and 2 GB. Canvas and audio were taken four
+times each to show any flakiness. Measured values:
+
+| What the page reads | Ordinary Linux (Chrome 159) | Toren A (max, 4 cores, 4 GB) | Toren B (Skylake, 2 cores, 2 GB) |
 |---|---|---|---|
-| `navigator.userAgent`, platform | Chromium's own build string + the OS token | `Chrome/<build>` + `X11; Linux x86_64` | **Yes** (for one Chromium build) |
-| `uname` (sysname, release, machine) | `uname(2)` | `Linux`, `5.15.0-toren`, `x86_64` (fixed) — `linux/src/calls.rs:468`, `user/linux-runtime/src/target/mod.rs:235` | **Yes** (fixed strings) |
-| CPU model, family, stepping, flags | `/proc/cpuinfo` | **The real host CPU**, straight from `cpuid` — `linux/src/system_files.rs:641` (`describe_processor`) | **No — leaks the exact processor** |
-| `navigator.hardwareConcurrency`, CPU count | `/proc/cpuinfo`, `sysconf(_SC_NPROCESSORS_ONLN)` | The machine's real core count (`config.cpus`) — `linux/src/system_files.rs:447` | **No — leaks core count** |
-| `navigator.deviceMemory`, total RAM | `/proc/meminfo` `MemTotal`, `sysinfo(2)` | The machine's real memory — `linux/src/system_files.rs:456`, `linux/src/layout.rs:156` | **No — leaks memory (rounded by Chromium to a power of two)** |
-| Fonts (measured by text width, and a font list) | fontconfig, reading the font files | Whatever fonts the disk image ships | **Yes, if every image ships the same set** |
-| Screen size, scale, colour depth | Wayland output | The window/output size | Depends on the display |
-| Time zone, language | `/etc/localtime`, `LANG` | `C.UTF-8`, no `zoneinfo` unless shipped (so UTC) | **Yes** (until we ship zones and let the user pick) |
-| WebGL vendor/renderer | the GL driver | Chromium runs with `--disable-gpu`, so SwiftShader (software) | **Yes** (software renderer, same string everywhere) |
-| Canvas / AudioContext / WebGL pixel hashes | Chromium's own drawing and mixing | Deterministic from the software renderer and the CPU | Mostly yes, but tied to the CPU and build |
+| `userAgent` | `…HeadlessChrome/159…` | same | same |
+| `hardwareConcurrency` | 4 | **1** | **1** |
+| `deviceMemory` | 16 | (hidden) | (hidden) |
+| `languages` | `en-US,en` | same | same |
+| `screen` | 800×600 | 800×600 | 800×600 |
+| colour depth, dpr | 24, 1 | same | same |
+| time zone, locale | UTC, `en-US` | same | same |
+| WebGL renderer | none | none | none |
+| fonts found | Arial, DejaVu Sans, Liberation Sans, Times New Roman, Courier New, Helvetica | **Liberation Sans only** | **Liberation Sans only** |
+| canvas hash (×4) | `2baeb979dd6c5e63` (all four) | `447baddb72768539` (all four) | `447baddb72768539` (all four) |
+| audio hash | `248.31665853` | `248.31665949` | `248.31665949` |
 
-So three of the high-entropy values **leak the real machine today**: the processor (model name and
-flag list), the core count, and the memory. The rest are already uniform or depend on choices we
-control (fonts, zone). This matches the owner's list of what to make common (cores, memory, fonts,
-screen, zone, language, graphics-card name).
+What this shows:
 
-What this baseline does **not** yet include is the exact JavaScript-visible canvas, audio and WebGL
-hashes from a running Chromium. Reading those out of Chromium inside QEMU is a separate measurement;
-it is listed under "Before this is decided". The system-value surface above — the part the owner
-named — is established from the library source.
+- **Two Toren machines are identical to a page.** Config A and config B agree on every value, including
+  the canvas and audio hashes, although their CPU, core count and memory all differ. So in this test a
+  page cannot tell two Toren machines apart.
+- **Core count is already fixed, not leaked.** Toren's library reports one processor to every program
+  (`cpus: 1`, `user/linux-runtime/src/target/mod.rs:231`), so `hardwareConcurrency` is 1 on both
+  machines regardless of the real count. That is uniform, but it is a lie that pretends to be
+  single-core, and it costs a page its parallelism.
+- **Canvas and audio are stable** — four reads give the same hash each time, so there is no per-read
+  flakiness to hide behind — but they **differ from ordinary Linux** (`447…` vs `2bae…`, `…949` vs
+  `…853`). The canvas differs largely because of the fonts; the audio differs in its last digits.
+- **Toren ships almost no fonts** (only Liberation Sans here), so Toren machines match each other but
+  stand out from an ordinary Linux box with the usual set — the "equal on Toren but rare elsewhere"
+  problem.
+
+Caveats, so the numbers are not over-read:
+
+1. **QEMU TCG does floating-point in software, the same whatever `-cpu` says.** So the canvas and audio
+   hashes being equal across configs A and B does *not* prove they would be equal on two different real
+   processors; on hardware they may still differ. This is the main thing the real-site run below must check.
+2. **`deviceMemory` is hidden only because the probe was served over plain HTTP** (`http://10.0.2.2`),
+   which is not a secure context; the ordinary-Linux run saw it over `127.0.0.1`, which is. Over HTTPS
+   on real hardware a page *would* read `deviceMemory`, and it reflects the real memory, so it would
+   differ between machines. It is a real leak, not hidden.
+3. **Screen is the headless default (800×600).** On a real panel it is the real resolution and scale,
+   which differ between machines.
+4. **WebGL is "none" because the browser ran headless with `--disable-gpu`.** With Toren's own compositor
+   it may expose the SwiftShader renderer string; that still needs a run inside the desktop.
+
+#### B. What a Linux program reads from `/proc` (from the source)
+
+A program (not a page) can read more, straight from the library's `/proc`:
+
+| File | What it returns today | Same on every Toren machine? |
+|---|---|---|
+| `/proc/cpuinfo` model name, flags | **the real host CPU**, from `cpuid` — `linux/src/system_files.rs:641` | **No — leaks the exact processor** |
+| `/proc/cpuinfo` processor count | fixed at 1 (`config.cpus`) — `system_files.rs:447` | Yes (fixed) |
+| `/proc/meminfo` `MemTotal`, `sysinfo(2)` | **the real memory** — `system_files.rs:456`, `layout.rs:156` | **No — leaks memory** |
+| `uname` | `Linux`, `5.15.0-toren`, `x86_64` (fixed) — `calls.rs:468`, `target/mod.rs:235` | Yes (fixed) |
+
+So the processor model and the memory leak to a program today; a page does not reach these directly,
+but the memory reaches it through `deviceMemory` over HTTPS, and the processor can reach it indirectly
+through canvas/audio timing and rounding.
 
 ## Decision (proposed)
 
@@ -62,9 +103,10 @@ named — is established from the library source.
 2. **The common values are served by the library, in one place**, so that native Toren programs and
    Linux programs give the same answer and no single call is forgotten. Proposed values, chosen to be
    common *outside* Toren as well, not merely equal on Toren (point 2 of the roadmap):
-   - **Processors:** a fixed small count (proposed: 4) in `/proc/cpuinfo`, `/proc/stat` and
-     `_SC_NPROCESSORS_*`. Four is common and does not stand out, and most pages that branch on core
-     count do no harm with it.
+   - **Processors:** a fixed small count in `/proc/cpuinfo`, `/proc/stat` and `_SC_NPROCESSORS_*`.
+     Today it is fixed at 1, which is uniform but unusual and takes parallelism away; proposed instead is
+     4, which is common, does not stand out, and lets a page split work. The count must agree with the
+     model name below, or the pair gives itself away.
    - **CPU model and flags:** one common model name and a flag set that a four-core machine of that
      model really has, rather than the host's `cpuid`. The name and flags must agree with each other
      and with the count, or the lie shows.
@@ -129,11 +171,13 @@ named — is established from the library source.
 
 ## Before this is decided
 
-- **Measure the JavaScript-visible fingerprint of Chromium on Toren in QEMU** — the canvas, audio and
-  WebGL hashes and the full `navigator`/`screen` set — to confirm the surface above and catch anything
-  the system-value reading misses. Method: serve a probe page over Toren's TCP (the `drafts/chromium-qemu`
-  net tooling), read the values back through Chromium's remote-debugging pipe. This is the step that
-  needs a running browser; the system values are already read from the library.
+- **The QEMU measurement above is done** (section A). Three things it could not settle, which the next
+  runs must:
+  - **Real hardware, two different real processors**, to see whether the canvas and audio hashes move
+    with the CPU (QEMU's software floating-point hid that here).
+  - **A secure origin (HTTPS) and the real panel**, so that `deviceMemory` and `screen` are read as a
+    live site would read them.
+  - **Inside Toren's own compositor**, not headless, so that the WebGL renderer string is measured.
 - **Measure before and after on EFF's [Cover Your Tracks](https://coveryourtracks.eff.org/about) and
   amiunique**, which compare a visit with their own recent visitors, on real hardware (the owner's
   machines), since those sites need the network.
