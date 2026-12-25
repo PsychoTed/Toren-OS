@@ -195,7 +195,8 @@ pub fn run() -> Option<bool> {
         let reported = settled() > before;
         // QEMU 8.2's AMD unit never writes an event: it asks whether the log has run over with an "or"
         // where an "and" belongs (`amdvi_test_mask`; right in 10.2). The model in `amd` does.
-        let silent = active::checks(device).1 && stopped() == 0;
+        let amd = active::checks(device).1;
+        let silent = amd && stopped() == 0;
         if silent {
             crate::println!("TEST: iommu_attack the attempt was not reported, as in QEMU 8.2");
         }
@@ -208,7 +209,9 @@ pub fn run() -> Option<bool> {
         fill(target, 0x11);
         before = settled();
         ok &= step("reaches nothing afterwards", edu.store(to) && edu.store(target) && holds(target, 0x11));
-        ok &= silent || step("that was reported too", settled() > before);
+        // QEMU's AMD unit stops a device without a domain in silence, in 10.2 too.
+        let reported = settled() > before;
+        ok &= amd || step("that was reported too", reported);
     }
     ok &= pci::test_bus_master(device, false).is_some();
     // The pages stay with the test: without an IOMMU nothing proves that the device is done.
