@@ -1,0 +1,388 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! What the view behind Ctrl+Alt+Del shows when Files asks to change system files (ADR-0064
+//! section 3), and the password typed there. No system calls: those are in `unlock_worker`.
+//!
+//! The view opens before it is known whether anybody asks. Until then, what is typed counts both
+//! as a password and as the shortcut keys of the view, and the answer decides which it was.
+
+use crate::{power_view::TrustedAction, sak::KeyEvent};
+use core::sync::atomic::{Ordering, compiler_fence};
+use toren_keymap::{Key, Keyboard, Layout, Named};
+
+/// The longest password, in bytes (`protocol::MAX_PASSWORD`).
+pub const MAX_PASSWORD: usize = 1024;
+
+/// `trusted-unlock-*` messages for a password that did not open the system.
+pub const WRONG: &str = "trusted-unlock-wrong";
+pub const WAIT: &str = "trusted-unlock-wait";
+pub const GONE: &str = "trusted-unlock-gone";
+pub const FAILED: &str = "trusted-unlock-failed";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Phase {
+    /// Nobody asks.
+    Quiet,
+    /// The file service has not said yet.
+    Looking,
+    /// Files asks; `true` when it takes the password and not only a yes.
+    Asks(bool),
+    Checking,
+}
+
+pub struct Prompt {
+    phase: Phase,
+    /// A `WRONG`… message ID.
+    note: Option<&'static str>,
+    /// Letters are a password until the view opens again, also when the question is gone.
+    typing: bool,
+    /// The shortcut pressed while `Looking`.
+    held: Option<TrustedAction>,
+    /// Sees every key, also outside the view: Caps Lock may have been pressed there.
+    keyboard: Keyboard,
+    text: [u8; MAX_PASSWORD],
+    len: usize,
+}
+
+impl Prompt {
+    pub const fn new() -> Self {
+        Self {
+            phase: Phase::Quiet,
+            note: None,
+            typing: false,
+            held: None,
+            keyboard: Keyboard::new(Layout::Us),
+            text: [0; MAX_PASSWORD],
+            len: 0,
+        }
+    }
+
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    pub fn note(&self) -> Option<&'static str> {
+        self.note
+    }
+
+    /// Whether letters are for the password, so that no shortcut may listen to them.
+    pub fn typing(&self) -> bool {
+        self.typing
+    }
+
+    pub fn caps_lock(&self) -> bool {
+        self.keyboard.caps_lock()
+    }
+
+    pub fn password(&self) -> &[u8] {
+        &self.text[..self.len]
+    }
+
+    /// How many characters are typed.
+    pub fn characters(&self) -> usize {
+        self.password()
+            .iter()
+            .filter(|&&byte| !continues(byte))
+            .count()
+    }
+
+    /// The view opened. `checking`: a password from the last time is still being tried.
+    pub fn open(&mut self, checking: bool, layout: Layout) {
+        self.close();
+        self.keyboard.set_layout(layout);
+        self.phase = Phase::Looking;
+        self.typing = checking;
+    }
+
+    /// The view closed: nothing typed there is left.
+    pub fn close(&mut self) {
+        self.wipe();
+        self.phase = Phase::Quiet;
+        self.note = None;
+        self.typing = false;
+        self.held = None;
+    }
+
+    fn wipe(&mut self) {
+        wipe(&mut self.text);
+        self.len = 0;
+    }
+
+    /// Follow a key; in the view it is also typed. Returns whether what shows changed.
+    pub fn key(&mut self, event: KeyEvent, in_view: bool) -> bool {
+        let caps = self.caps_lock();
+        let key = self.keyboard.key(event.scancode, event.pressed);
+        let caps_changed = caps != self.caps_lock();
+        let takes = matches!(self.phase, Phase::Looking | Phase::Asks(true));
+        let Some(key) = key.filter(|key| in_view && takes && key.pressed) else {
+            return in_view && caps_changed;
+        };
+        let changed = if key.key == Key::Named(Named::Backspace) {
+            self.erase()
+        } else {
+            key.text.is_some_and(|text| self.add(text))
+        };
+        if changed {
+            self.note = None;
+        }
+        changed || caps_changed
+    }
+
+    fn add(&mut self, character: char) -> bool {
+        let mut utf8 = [0; 4];
+        let bytes = character.encode_utf8(&mut utf8).as_bytes();
+        let end = self.len + bytes.len();
+        let fits = !character.is_control() && end <= MAX_PASSWORD;
+        if fits {
+            self.text[self.len..end].copy_from_slice(bytes);
+            self.len = end;
+        }
+        wipe(&mut utf8);
+        fits
+    }
+
+    fn erase(&mut self) -> bool {
+        let Some(mut at) = self.len.checked_sub(1) else {
+            return false;
+        };
+        while at > 0 && continues(self.text[at]) {
+            at -= 1;
+        }
+        wipe(&mut self.text[at..self.len]);
+        self.len = at;
+        true
+    }
+
+    /// A shortcut of the view was used. Returns it if it is to be done now.
+    pub fn shortcut(&mut self, action: TrustedAction) -> Option<TrustedAction> {
+        if self.phase == Phase::Looking && action != TrustedAction::Back {
+            self.held = Some(action);
+            return None;
+        }
+        Some(action)
+    }
+
+    /// The file service said whether an unlock is asked for, and if so whether it needs a
+    /// password. Returns the shortcut that waited for this.
+    pub fn looked(&mut self, asks: Option<bool>) -> Option<TrustedAction> {
+        if self.phase != Phase::Looking {
+            return None;
+        }
+        // One key is a shortcut. More are somebody who types a password.
+        let held = self
+            .held
+            .take()
+            .filter(|_| asks.is_none() && !self.typing && self.characters() <= 1);
+        match asks {
+            None => {
+                self.wipe();
+                self.phase = Phase::Quiet;
+            }
+            Some(password) => {
+                self.typing |= password;
+                self.phase = Phase::Asks(password);
+                if !password {
+                    self.wipe();
+                }
+            }
+        }
+        held
+    }
+
+    /// The user says yes. Returns whether there is something to try: [`Self::password`], which
+    /// the caller hands on before [`Self::submitted`].
+    pub fn may_submit(&self) -> bool {
+        match self.phase {
+            Phase::Asks(password) => !password || self.len != 0,
+            _ => false,
+        }
+    }
+
+    pub fn submitted(&mut self) {
+        self.wipe();
+        self.note = None;
+        self.phase = Phase::Checking;
+    }
+
+    /// The password did not open the system.
+    pub fn refused(&mut self, why: &'static str) {
+        if self.phase == Phase::Checking {
+            self.note = Some(why);
+            self.phase = if why == GONE {
+                Phase::Quiet
+            } else {
+                Phase::Asks(self.typing)
+            };
+        }
+    }
+}
+
+/// Clear what was typed, also where the compiler sees that nobody reads it again. The `zeroize`
+/// crate does this elsewhere, but its build for the whole of `user/` wants a heap, and the
+/// compositor has none.
+pub fn wipe(bytes: &mut [u8]) {
+    for byte in bytes {
+        // SAFETY: a valid byte that this reference may write.
+        unsafe { core::ptr::write_volatile(byte, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+fn continues(byte: u8) -> bool {
+    byte & 0xc0 == 0x80
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use libtoren::PowerAction;
+
+    const OFF: TrustedAction = TrustedAction::Power(PowerAction::PowerOff);
+
+    fn opened(layout: Layout) -> Prompt {
+        let mut prompt = Prompt::new();
+        prompt.open(false, layout);
+        prompt
+    }
+
+    fn tap(prompt: &mut Prompt, scancodes: &[u16]) {
+        for &scancode in scancodes {
+            for pressed in [true, false] {
+                prompt.key(KeyEvent { scancode, pressed }, true);
+            }
+        }
+    }
+
+    #[test]
+    fn a_password_is_typed_in_the_users_layout_and_erased_by_the_character() {
+        let mut prompt = opened(Layout::Swedish);
+        assert_eq!(prompt.looked(Some(true)), None);
+        assert!(!prompt.may_submit());
+        tap(&mut prompt, &[0x1e, 0x27, 0x1a]); // a ö å
+        assert_eq!(prompt.password(), "aöå".as_bytes());
+        assert_eq!(prompt.characters(), 3);
+        tap(&mut prompt, &[0x0e]);
+        assert_eq!(prompt.password(), "aö".as_bytes());
+        assert!(prompt.may_submit());
+        prompt.submitted();
+        assert_eq!(prompt.phase(), Phase::Checking);
+        assert!(prompt.text.iter().all(|&byte| byte == 0));
+        // Nothing is typed while the last one is tried.
+        tap(&mut prompt, &[0x1e]);
+        assert_eq!(prompt.password(), b"");
+        prompt.refused(WRONG);
+        assert_eq!(
+            (prompt.phase(), prompt.note()),
+            (Phase::Asks(true), Some(WRONG))
+        );
+        tap(&mut prompt, &[0x1e]);
+        assert_eq!(prompt.note(), None);
+    }
+
+    #[test]
+    fn caps_lock_counts_from_before_the_view() {
+        let mut prompt = Prompt::new();
+        for pressed in [true, false] {
+            let caps = KeyEvent {
+                scancode: 0x3a,
+                pressed,
+            };
+            assert!(!prompt.key(caps, false));
+        }
+        prompt.open(false, Layout::Us);
+        prompt.looked(Some(true));
+        assert!(prompt.caps_lock());
+        tap(&mut prompt, &[0x1e]);
+        assert_eq!(prompt.password(), b"A");
+    }
+
+    #[test]
+    fn letters_typed_early_are_a_password_if_files_asks_and_a_shortcut_if_not() {
+        let mut prompt = opened(Layout::Us);
+        tap(&mut prompt, &[0x19]);
+        assert_eq!(prompt.shortcut(OFF), None);
+        assert_eq!(prompt.looked(None), Some(OFF));
+        assert_eq!(prompt.password(), b"");
+
+        let mut prompt = opened(Layout::Us);
+        tap(&mut prompt, &[0x19]);
+        assert_eq!(prompt.shortcut(OFF), None);
+        assert_eq!(prompt.looked(Some(true)), None);
+        assert_eq!(prompt.password(), b"p");
+
+        // Half a password when nobody asks any more must not turn the computer off.
+        let mut prompt = opened(Layout::Us);
+        tap(&mut prompt, &[0x1e, 0x19]);
+        assert_eq!(prompt.shortcut(OFF), None);
+        assert_eq!(prompt.looked(None), None);
+    }
+
+    #[test]
+    fn letters_stay_no_shortcuts_when_the_question_is_gone() {
+        let mut prompt = opened(Layout::Us);
+        prompt.looked(Some(true));
+        tap(&mut prompt, &[0x1e]);
+        prompt.submitted();
+        prompt.refused(GONE);
+        assert_eq!((prompt.phase(), prompt.typing()), (Phase::Quiet, true));
+        prompt.open(false, Layout::Us);
+        assert!(!prompt.typing());
+        // Unless the last password is still being tried.
+        prompt.open(true, Layout::Us);
+        tap(&mut prompt, &[0x19]);
+        assert_eq!(prompt.shortcut(OFF), None);
+        assert_eq!(prompt.looked(None), None);
+    }
+
+    #[test]
+    fn a_disk_without_a_password_takes_a_yes() {
+        let mut prompt = opened(Layout::Us);
+        tap(&mut prompt, &[0x1e]);
+        prompt.looked(Some(false));
+        assert_eq!((prompt.password(), prompt.typing()), (&b""[..], false));
+        assert!(prompt.may_submit());
+        prompt.submitted();
+        prompt.refused(FAILED);
+        assert_eq!(prompt.phase(), Phase::Asks(false));
+    }
+
+    #[test]
+    fn answers_after_the_view_closed_change_nothing() {
+        let mut prompt = opened(Layout::Us);
+        prompt.close();
+        assert_eq!(prompt.looked(Some(true)), None);
+        prompt.refused(WRONG);
+        assert_eq!((prompt.phase(), prompt.note()), (Phase::Quiet, None));
+    }
+
+    #[test]
+    fn every_line_fits_the_smallest_screen() {
+        for id in [
+            "trusted-unlock-ask",
+            "trusted-unlock-password",
+            "trusted-unlock-confirm",
+            "trusted-unlock-checking",
+            "trusted-unlock-caps",
+            WRONG,
+            WAIT,
+            GONE,
+            FAILED,
+        ] {
+            for text in crate::i18n::all(id) {
+                assert_ne!(text, id);
+                // 512 logical pixels: 1024x768 at 200 %.
+                assert!(text.chars().count() * 8 <= 512 - 32, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_full_buffer_takes_no_half_characters() {
+        let mut prompt = opened(Layout::Swedish);
+        for _ in 0..MAX_PASSWORD - 1 {
+            assert!(prompt.add('x'));
+        }
+        assert!(!prompt.add('ö'));
+        assert!(prompt.add('x'));
+        assert!(!prompt.add('x'));
+    }
+}

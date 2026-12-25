@@ -77,6 +77,10 @@ mod window_switch;
 
 #[cfg(any(target_os = "none", test))]
 mod power_view;
+#[cfg(any(target_os = "none", test))]
+mod unlock_view;
+#[cfg(target_os = "none")]
+mod unlock_worker;
 
 #[cfg(any(target_os = "none", test))]
 mod pointer;
@@ -125,8 +129,8 @@ mod target {
     use super::compositor::{Client, Compositor, CopyResult, PixelTransport, Wish};
     use super::connections::{
         APP_ENDED, ConnectionStatus, INPUT_READY, LAUNCH_READY, POWERBOX_READY, RESERVED,
-        SessionError, THEME_READY, WINDOWS_READY, endpoint_bit, finish_disconnect, finish_reply,
-        receive_error, serve_connections,
+        SessionError, THEME_READY, UNLOCK_READY, WINDOWS_READY, endpoint_bit, finish_disconnect,
+        finish_reply, receive_error, serve_connections,
     };
     use super::cursor::Shape;
     use super::desktop::Click;
@@ -145,6 +149,8 @@ mod target {
     use super::theme::palette;
     use super::trial_view::Answer;
     use super::trusted_colors::{TRUSTED, decoration, slot_fill};
+    use super::unlock_view::{Phase, Prompt};
+    use super::unlock_worker::{Answer as UnlockAnswer, Worker as UnlockWorker};
     use super::window_store::WindowStore;
     use core::cell::Cell;
     use libtoren::{
@@ -155,6 +161,7 @@ mod target {
         ClientEvent, ClientMessage, CompositorEvent, Damage, Output, PointerButton, Rejection,
         SizeSpec, Title, WindowAction, WindowState,
     };
+    use toren_keymap::Layout;
     use toren_settings::AutoHide as AutoHideMode;
     use toren_settings::Component::{AppsButton as AppsId, Clock as ClockId, Dock as DockId};
 
@@ -185,7 +192,11 @@ mod target {
         let connections = unsafe { &mut *connections };
         let input = connect_clients(&start, connections)?;
         let power = start.capability("power");
-        let launcher = if start.args() == "--managed" && connections.iter().all(Option::is_none) {
+        // `--managed`, and the keyboard layout of the boot (as an app gets it).
+        let mut words = start.args().split(' ');
+        let is_managed = words.next() == Some("--managed");
+        let layout = words.next().and_then(Layout::from_name).unwrap_or_default();
+        let launcher = if is_managed && connections.iter().all(Option::is_none) {
             start.capability("session-launcher").map(Endpoint)
         } else {
             None
@@ -218,7 +229,7 @@ mod target {
         if launcher.is_some() {
             verify_desktop_settings_grants(&start)?;
         }
-        let managed = if start.args() == "--managed" {
+        let managed = if is_managed {
             let display = display.as_ref().ok_or(Error::InvalidArgument)?;
             Some(manage(&start, connections, display, launcher, power)?)
         } else {
@@ -257,11 +268,17 @@ mod target {
             .then(|| start.capability("windows"))
             .flatten()
             .map(OwnedHandle::from_received);
+        // Where the password for changing system files goes (ADR-0064).
+        let files = pixels
+            .managed
+            .is_some()
+            .then(|| start.capability("tfs-unlock"))
+            .flatten();
         serve(
             connections,
             input,
             launcher,
-            power,
+            (power, files, layout),
             settings,
             [powerbox, windows],
             &mut pixels,
@@ -478,7 +495,7 @@ mod target {
         connections: &mut [Option<Connection>],
         input: Option<Handle>,
         launcher: Option<Endpoint>,
-        power: Option<Handle>,
+        (power, files, layout): (Option<Handle>, Option<Handle>, Layout),
         settings: Option<Handle>,
         [powerbox, windows]: [Option<OwnedHandle>; 2],
         pixels: &mut NativePixels<'_>,
@@ -565,6 +582,14 @@ mod target {
         let mut window_switch = super::window_switch::WindowSwitch::default();
         let trusted = Cell::new(false);
         let mut trusted_power = TrustedPower::new(power, service.1.managed.is_some());
+        trusted_power.layout = layout;
+        trusted_power.files = files.and_then(|files| {
+            let worker = UnlockWorker::start(files, notification);
+            if worker.is_err() {
+                let _ = debug_write("gui-control-server: no unlock of system files (worker)\n");
+            }
+            worker.ok()
+        });
         let displays = service.1.displays;
         for (index, connection) in connections.iter().enumerate() {
             if let Some(connection) = connection {
@@ -1444,6 +1469,13 @@ mod target {
                 if bits & APP_ENDED != 0 {
                     pixels.app_ended(!trusted.get())?;
                 }
+                if bits & UNLOCK_READY != 0
+                    && let Some(display) = pixels.displays.first()
+                    && trusted_power.answered(display, trusted.get())?
+                {
+                    trusted.set(false);
+                    left_trusted = core::mem::take(&mut trusted_power.left);
+                }
                 // The releases sent as the view opened end with the Super of
                 // Super+Esc, a bare tap to the Apps menu.
                 if left_trusted
@@ -2263,17 +2295,99 @@ mod target {
         desktop: bool,
         /// The user left the view: everything must be painted and served again.
         left: bool,
+        /// Files may ask here to change system files (ADR-0064 section 3).
+        prompt: &'static mut Prompt,
+        /// The way to the file service, for the managed desktop.
+        files: Option<UnlockWorker>,
+        /// The view opened again before the last request was answered: ask anew after it.
+        ask_again: bool,
+        /// The keyboard layout until the user chooses one in Settings.
+        layout: Layout,
     }
+
+    /// Where the question of Files shows, below the buttons.
+    const QUESTION_TOP: u32 = 104;
+    const QUESTION_LINE: u32 = 20;
+    /// In line with the rows of `power_view`.
+    const PASSWORD_FIELD: Rect = Rect(16, 152, 392, 24);
+    const QUESTION_NOTES: u32 = 220;
 
     impl TrustedPower {
         fn new(handle: Option<Handle>, desktop: bool) -> Self {
+            static mut PROMPT: Prompt = Prompt::new();
+            let prompt = &raw mut PROMPT;
+            // SAFETY: The sole entry invocation makes one view. The password's buffer lives off
+            // the four-page user stack.
+            let prompt = unsafe { &mut *prompt };
             Self {
                 handle,
                 view: Controls::new(desktop),
                 requested: false,
                 desktop,
                 left: false,
+                prompt,
+                files: None,
+                ask_again: false,
+                layout: Layout::default(),
             }
+        }
+
+        /// The view opens: find out whether Files asks for an unlock.
+        fn open(&mut self) {
+            self.view = Controls::new(self.desktop);
+            let Some(files) = &mut self.files else { return };
+            let layout = super::theme::chosen_layout().unwrap_or(self.layout);
+            self.prompt.open(files.checking(), layout);
+            self.view.typing = self.prompt.typing();
+            self.ask_again = files.busy();
+            if !self.ask_again && files.look().is_err() {
+                self.prompt.looked(None);
+            }
+        }
+
+        fn leave(&mut self) {
+            self.prompt.close();
+            self.left = true;
+        }
+
+        /// The worker is done. Returns true when the view closes, because the system is unlocked.
+        fn answered(&mut self, display: &Display, shown: bool) -> Result<bool, Error> {
+            let Some(files) = &mut self.files else {
+                return Ok(false);
+            };
+            let answer = files.complete();
+            if core::mem::take(&mut self.ask_again) {
+                // This was for the view before.
+                if shown && files.look().is_err() {
+                    self.prompt.looked(None);
+                }
+                return Ok(false);
+            }
+            if !shown {
+                return Ok(false);
+            }
+            match answer {
+                Some(UnlockAnswer::Look(asks)) => {
+                    let held = self.prompt.looked(asks);
+                    if let Some(action) = held
+                        && self.act(action)
+                    {
+                        return Ok(true);
+                    }
+                    #[cfg(feature = "test-trace")]
+                    if asks.is_some() {
+                        let _ = debug_write("gui-control-server: unlock asked\n");
+                    }
+                }
+                Some(UnlockAnswer::Unlock(Ok(()))) => {
+                    self.leave();
+                    return Ok(true);
+                }
+                Some(UnlockAnswer::Unlock(Err(why))) => self.prompt.refused(why),
+                None => return Ok(false),
+            }
+            self.repaint_question(display)?;
+            Ok(false)
         }
 
         fn request(&mut self, action: libtoren::PowerAction) {
@@ -2289,8 +2403,9 @@ mod target {
             }
         }
 
-        fn buttons(&self, display: &Display) -> Result<(), Error> {
-            for button in buttons(self.desktop) {
+        /// Everything in the view but its background, marker and pointer.
+        fn draw(&self, display: &Display) -> Result<(), Error> {
+            for button in buttons(self.desktop, self.view.unlock) {
                 let &Button {
                     rect: Rect(x, y, w, h),
                     label,
@@ -2302,57 +2417,132 @@ mod target {
                 display.fill_rect(x, y, w, h, TRUSTED.surface_raised)?;
                 display.text_in(x + 4, y + 4, w - 8, label, TRUSTED.text)?;
             }
+            self.draw_question(display)
+        }
+
+        fn draw_question(&self, display: &Display) -> Result<(), Error> {
+            let width = display.output().width - 32;
+            let line = |y, id, colour| {
+                let text = super::i18n::text(id);
+                display.text_in(16, y, width, text, colour)
+            };
+            let phase = self.prompt.phase();
+            if let Phase::Asks(password) = phase {
+                line(QUESTION_TOP, "trusted-unlock-ask", TRUSTED.text_bright)?;
+                let what = if password {
+                    "trusted-unlock-password"
+                } else {
+                    "trusted-unlock-confirm"
+                };
+                line(QUESTION_TOP + QUESTION_LINE, what, TRUSTED.text)?;
+                if password {
+                    let Rect(x, y, w, h) = PASSWORD_FIELD;
+                    display.fill_rect(x, y, w, h, TRUSTED.surface_raised)?;
+                    // As many as fit; the count tells nobody much, as at startup.
+                    const STARS: &str = "************************************************";
+                    let stars = &STARS[..self.prompt.characters().min(STARS.len())];
+                    display.text_in(x + 4, y + 4, w - 8, stars, TRUSTED.text)?;
+                    if self.prompt.caps_lock() {
+                        let y = QUESTION_NOTES + QUESTION_LINE;
+                        line(y, "trusted-unlock-caps", TRUSTED.text)?;
+                    }
+                }
+            }
+            if phase == Phase::Checking {
+                line(QUESTION_TOP, "trusted-unlock-checking", TRUSTED.text)?;
+            } else if let Some(note) = self.prompt.note() {
+                line(QUESTION_NOTES, note, TRUSTED.text_bright)?;
+            }
             Ok(())
+        }
+
+        /// Draw `area` anew. The first eight rows are the readiness marker's.
+        fn repaint(&self, display: &Display, area: Rect) -> Result<(), Error> {
+            let output = display.output();
+            let Some(area) = area.intersect(Rect(0, 8, output.width, output.height - 8)) else {
+                return Ok(());
+            };
+            display.draw_clipped(area, || {
+                let Rect(x, y, w, h) = area;
+                display.fill_rect(x, y, w, h, TRUSTED.background)?;
+                self.draw(display)?;
+                if let Some(Point(x, y)) = self.view.cursor() {
+                    display.pointer(x, y, Shape::Arrow, TRUSTED.background, TRUSTED.text_bright);
+                }
+                Ok(())
+            })
+        }
+
+        fn repaint_question(&mut self, display: &Display) -> Result<(), Error> {
+            self.view.unlock = matches!(self.prompt.phase(), Phase::Asks(_));
+            self.view.typing = self.prompt.typing();
+            let bottom = QUESTION_NOTES + 2 * QUESTION_LINE;
+            let top = QUESTION_TOP - 4;
+            let width = display.output().width;
+            self.repaint(display, Rect(0, top, width, bottom - top))
+        }
+
+        /// Do what the user chose. Returns true when the view closes.
+        fn act(&mut self, action: TrustedAction) -> bool {
+            match action {
+                TrustedAction::Power(action) => {
+                    self.request(action);
+                    false
+                }
+                TrustedAction::ResetAppearance => {
+                    super::theme::reset();
+                    self.leave();
+                    true
+                }
+                TrustedAction::Back => {
+                    self.leave();
+                    true
+                }
+                TrustedAction::Unlock => {
+                    if let Some(files) = &mut self.files
+                        && self.prompt.may_submit()
+                    {
+                        let sent = files.unlock(self.prompt.password());
+                        self.prompt.submitted();
+                        if sent.is_err() {
+                            self.prompt.refused(super::unlock_view::FAILED);
+                        }
+                    }
+                    false
+                }
+            }
         }
 
         /// Returns true when the user goes back to the desktop.
         fn input(&mut self, update: Update, display: &Display) -> Result<bool, Error> {
             let output = display.output();
             let old = self.view.cursor();
-            match self.view.input(update, output.width, output.height) {
-                Some(TrustedAction::Power(action)) => self.request(action),
-                Some(TrustedAction::ResetAppearance) => {
-                    super::theme::reset();
-                    self.left = true;
+            let mut question = false;
+            let update = match update {
+                Update::KeyChanged(mut key) => {
+                    question = self.prompt.key(key, true);
+                    if key.scancode == KEYPAD_ENTER {
+                        key.scancode = ENTER;
+                    }
+                    Update::KeyChanged(key)
+                }
+                other => other,
+            };
+            if let Some(action) = self.view.input(update, output.width, output.height)
+                && let Some(action) = self.prompt.shortcut(action)
+            {
+                if self.act(action) {
                     return Ok(true);
                 }
-                Some(TrustedAction::Back) => {
-                    self.left = true;
-                    return Ok(true);
-                }
-                None => {}
+                question |= action == TrustedAction::Unlock;
+            }
+            if question {
+                self.repaint_question(display)?;
             }
             let current = self.view.cursor();
             if old != current {
-                // The first eight rows are reserved for the readiness marker.
-                let below_marker = Rect(0, 8, output.width, output.height - 8);
-                let area = |Point(x, y): Point| Shape::Arrow.bounds(x, y).intersect(below_marker);
-                if let Some(rect) = old.and_then(area) {
-                    display.draw_clipped(rect, || {
-                        display.fill_rect(
-                            0,
-                            8,
-                            output.width,
-                            output.height - 8,
-                            TRUSTED.background,
-                        )?;
-                        self.buttons(display)
-                    })?;
-                }
-                if let Some(point) = current
-                    && let Some(rect) = area(point)
-                {
-                    let Point(x, y) = point;
-                    display.draw_clipped(rect, || {
-                        display.pointer(
-                            x,
-                            y,
-                            Shape::Arrow,
-                            TRUSTED.background,
-                            TRUSTED.text_bright,
-                        );
-                        Ok(())
-                    })?;
+                for Point(x, y) in [old, current].into_iter().flatten() {
+                    self.repaint(display, Shape::Arrow.bounds(x, y))?;
                 }
             }
             Ok(false)
@@ -2412,11 +2602,11 @@ mod target {
                     }
                     Update::SecureAttention(..) => {
                         if !trusted.replace(true) {
-                            trusted_power.view = Controls::new(trusted_power.desktop);
+                            trusted_power.open();
                             for display in displays {
                                 display.begin_secure_attention()?;
                                 if trusted_power.handle.is_some() {
-                                    trusted_power.buttons(display)?;
+                                    trusted_power.draw(display)?;
                                 }
                                 display.finish_secure_attention()?;
                             }
@@ -2430,17 +2620,18 @@ mod target {
                     }
                     #[cfg(feature = "test-trace")]
                     Update::InjectFailure => return Err(Error::CapDenied),
+                    Update::KeyChanged(key) if !trusted.get() => {
+                        trusted_power.prompt.key(key, false);
+                        on_input(Update::KeyChanged(key), time)?;
+                        #[cfg(feature = "test-trace")]
+                        let _ = debug_write("gui-control-server: input key\n");
+                    }
                     update if trusted.get() && trusted_power.handle.is_some() => {
                         if let Some(display) = displays.first()
                             && trusted_power.input(update, display)?
                         {
                             trusted.set(false);
                         }
-                    }
-                    Update::KeyChanged(key) if !trusted.get() => {
-                        on_input(Update::KeyChanged(key), time)?;
-                        #[cfg(feature = "test-trace")]
-                        let _ = debug_write("gui-control-server: input key\n");
                     }
                     Update::PointerMove { .. }
                     | Update::PointerButton { .. }

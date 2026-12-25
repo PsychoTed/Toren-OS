@@ -24,6 +24,8 @@ use tfs::tree::TreeError;
 mod changes;
 #[path = "doors.rs"]
 pub mod doors;
+#[path = "gate.rs"]
+pub mod gate;
 #[path = "mapped.rs"]
 pub mod mapped;
 #[path = "objects.rs"]
@@ -108,8 +110,10 @@ pub struct Service<D: BlockDevice = MemDevice> {
     changed: Vec<Option<changes::Changed>>,
     /// Show those files. Off in a start without the user's changes.
     use_changes: bool,
-    /// The grant that the user unlocked the system for (ADR-0064 section 3).
-    unlocked: Option<u64>,
+    /// Who may change the system ([`gate`]).
+    gate: gate::Gate,
+    /// Nanoseconds of a clock that only goes forward.
+    clock: fn() -> u64,
 }
 
 /// The secrets of a new encrypted pool (docs/CRYPTO.md, "Key slots"). The recovery key is
@@ -463,7 +467,9 @@ impl<D: BlockDevice> Service<D> {
             random: || None,
             changed: Vec::new(),
             use_changes: true,
-            unlocked: None,
+            gate: gate::Gate::default(),
+            // Nothing is ever unlocked by a clock that has reached the end.
+            clock: || u64::MAX,
         };
         for (path, data) in SEED {
             service.write(path, 0, data).map_err(|_| FsError::Aborted)?;
@@ -520,7 +526,9 @@ impl<D: BlockDevice> Service<D> {
             random: || None,
             changed: Vec::new(),
             use_changes: true,
-            unlocked: None,
+            gate: gate::Gate::default(),
+            // Nothing is ever unlocked by a clock that has reached the end.
+            clock: || u64::MAX,
         };
         service.clean_up();
         Ok(service)
@@ -531,6 +539,12 @@ impl<D: BlockDevice> Service<D> {
     #[allow(dead_code)] // the installer shows none
     pub fn use_changes(&mut self, use_changes: bool) {
         self.use_changes = use_changes;
+    }
+
+    /// A clock that only goes forward, in nanoseconds. Without one nothing can be unlocked.
+    #[allow(dead_code)] // the installer unlocks nothing
+    pub fn set_clock(&mut self, clock: fn() -> u64) {
+        self.clock = clock;
     }
 
     /// Where the service gets random bytes from.

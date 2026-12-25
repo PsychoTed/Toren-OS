@@ -6,6 +6,7 @@
 //! What a file says is written by the library of the program that reads it, when it reads.
 
 use crate::memory::Mapping;
+use crate::namespaces::Ids;
 use crate::ram::{MOST_WATCHERS, MOST_WATCHES, ProgramTable};
 use crate::threads::Thread;
 use crate::{
@@ -54,9 +55,11 @@ const PLACES: &[(&str, Kind)] = &[
     ("#/comm", Kind::File),
     ("#/exe", Kind::Link),
     ("#/fd", Kind::Folder),
+    ("#/gid_map", Kind::File),
     ("#/maps", Kind::File),
     ("#/mountinfo", Kind::File),
     ("#/mounts", Kind::File),
+    ("#/setgroups", Kind::File),
     ("#/stat", Kind::File),
     ("#/statm", Kind::File),
     ("#/status", Kind::File),
@@ -65,7 +68,11 @@ const PLACES: &[(&str, Kind)] = &[
     ("#/task/#/comm", Kind::File),
     ("#/task/#/stat", Kind::File),
     ("#/task/#/status", Kind::File),
+    ("#/uid_map", Kind::File),
 ];
+
+/// What a program can write, if it is about itself.
+const WRITABLE: &[&str] = &["#/gid_map", "#/setgroups", "#/uid_map"];
 
 /// Linux counts these times in hundredths of a second.
 const NANOSECONDS_PER_TICK: u64 = 10_000_000;
@@ -220,6 +227,7 @@ pub fn metadata(programs: &ProgramTable, node: Node) -> Result<Metadata, HostErr
         permissions: match kind {
             Kind::Folder => 0o555,
             Kind::Link => 0o777,
+            Kind::File if WRITABLE.contains(&path) => 0o644,
             Kind::File | Kind::Socket => 0o444,
         },
         links: match (path, kind) {
@@ -325,6 +333,32 @@ impl Process {
         let rest = usize::try_from(offset).ok().and_then(|at| text.get(at..));
         let pairs = buf.iter_mut().zip(rest.unwrap_or_default());
         Ok(pairs.map(|(to, from)| *to = *from).count())
+    }
+
+    /// The place of a file that this program can write in `/proc`. Those of its children, which Linux would let it write
+    /// too, only they know.
+    fn writable_place(&self, file: Node) -> Result<&'static str, Errno> {
+        let place = place(file).filter(|place| WRITABLE.contains(&place.path));
+        let own = place.filter(|place| place.program == self.config.pid);
+        own.map(|place| place.path).ok_or(Errno::EPERM)
+    }
+
+    /// Before a file is opened to be written.
+    pub(crate) fn check_writing(&self, file: Node) -> Result<(), Errno> {
+        if !is_system(file) {
+            return Ok(());
+        }
+        self.may_open_to_write(self.writable_place(file)?)
+    }
+
+    pub(crate) fn write_system(
+        &mut self,
+        file: Node,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<usize, Errno> {
+        let path = self.writable_place(file)?;
+        self.write_rights(path, offset, data)
     }
 
     /// All threads that have not ended.
@@ -465,6 +499,9 @@ impl Process {
             "#/cmdline" if known.ended => Vec::new(),
             "#/cmdline" => about.args.clone(),
             "#/comm" => [&about.name, b"\n".as_slice()].concat(),
+            "#/gid_map" if own => self.rights.map_text(Ids::Groups, self.config.user).into(),
+            "#/uid_map" if own => self.rights.map_text(Ids::Users, self.config.user).into(),
+            "#/setgroups" if own => self.rights.setgroups_text().into(),
             "#/maps" if own => self.maps().into_bytes(),
             "#/mounts" => "toren / tfs rw,relatime 0 0\nproc /proc proc rw,relatime 0 0\n".into(),
             // With the device numbers that `stat` gives.

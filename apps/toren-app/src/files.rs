@@ -7,7 +7,9 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use toren_fs::FileHandle;
-use toren_gui::app::{EntryKind, FileAccess, FileError, HomeAccess, HomeEntry, TrashEntry};
+use toren_gui::app::{
+    EntryKind, FileAccess, FileError, HomeAccess, HomeEntry, SystemLock, TrashEntry,
+};
 
 pub(crate) struct Granted(pub FileHandle);
 
@@ -18,6 +20,7 @@ fn error(error: toren_fs::FileError) -> FileError {
         Fs::Revoked => FileError::Revoked,
         Fs::Denied => FileError::Denied,
         Fs::Locked => FileError::Locked,
+        Fs::SystemLocked => FileError::SystemLocked,
         Fs::TooLarge => FileError::TooLarge,
         Fs::NoSpace => FileError::NoSpace,
         Fs::Busy => FileError::Busy,
@@ -177,5 +180,34 @@ impl HomeAccess for Folder {
 
     fn purge(&self, id: u64) -> Result<bool, FileError> {
         self.handle.purge(id).map_err(error)
+    }
+
+    fn system(&self, ask: bool) -> Result<SystemLock, FileError> {
+        use toren_fs::SystemLock as Fs;
+        Ok(match self.handle.system(ask).map_err(error)? {
+            Fs::Locked => SystemLock::Locked,
+            Fs::Waits(seconds) => SystemLock::Waits(seconds),
+            Fs::Unlocked(seconds) => SystemLock::Unlocked(seconds),
+        })
+    }
+
+    fn lock_system(&self) -> Result<(), FileError> {
+        self.handle.lock_system().map_err(error)
+    }
+
+    fn system_changes(&self) -> Result<Vec<(Vec<u8>, bool)>, FileError> {
+        let mut changes = Vec::new();
+        let list = self
+            .handle
+            .system_changes(|name, used| changes.push((name.to_vec(), used)));
+        list.map_err(error).map(|()| changes)
+    }
+
+    fn change_system(&self, name: &[u8], from: &[u8]) -> Result<(), FileError> {
+        self.handle.change_system(name, from).map_err(error)
+    }
+
+    fn restore_system(&self, name: &[u8]) -> Result<(), FileError> {
+        self.handle.restore_system(name).map_err(error)
     }
 }

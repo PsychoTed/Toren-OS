@@ -528,45 +528,7 @@ impl KeyArea {
         secret: Secret<'_>,
         limits: UnlockLimits,
     ) -> Result<Keystore, KeysError> {
-        let mut last = KeysError::WrongSecret;
-        let mut skipped = false;
-        for (i, s) in self.slots.iter().enumerate() {
-            if s.kind != Some(secret.kind()) {
-                continue;
-            }
-            if s.params
-                .is_some_and(|p| p.m_kib > limits.max_memory_kib || p.t > limits.max_passes)
-            {
-                skipped = true;
-                continue;
-            }
-            let kek = match slot_kek(secret, s, &self.pool_uuid) {
-                Ok(k) => k,
-                Err(e) => {
-                    last = e;
-                    continue;
-                }
-            };
-            let mut master = [0u8; KEY_LEN];
-            master.copy_from_slice(&s.wrapped[..KEY_LEN]);
-            let tag: [u8; TAG_LEN] = s.wrapped[KEY_LEN..].try_into().unwrap();
-            let r = kek.decrypt_inout_detached(
-                &s.nonce.into(),
-                &s.aad(&self.pool_uuid, i),
-                (&mut master[..]).into(),
-                &tag.into(),
-            );
-            if r.is_err() {
-                master.zeroize();
-                continue;
-            }
-            let master = BlockKey::from_bytes(master);
-            return self.open_table(master);
-        }
-        if skipped && last == KeysError::WrongSecret {
-            return Err(KeysError::UnlockCostExceeded);
-        }
-        Err(last)
+        self.open_table(open_master(&self.slots, &self.pool_uuid, secret, limits)?)
     }
 
     fn open_table(&self, master: BlockKey) -> Result<Keystore, KeysError> {
@@ -594,6 +556,68 @@ impl KeyArea {
             slots: self.slots,
             entries: r?,
         })
+    }
+}
+
+/// The master key from the first slot that `secret` opens, skipping password slots that exceed
+/// `limits`.
+fn open_master(
+    slots: &[Slot; SLOTS],
+    pool_uuid: &Uuid,
+    secret: Secret<'_>,
+    limits: UnlockLimits,
+) -> Result<BlockKey, KeysError> {
+    let mut last = KeysError::WrongSecret;
+    let mut skipped = false;
+    for (i, s) in slots.iter().enumerate() {
+        if s.kind != Some(secret.kind()) {
+            continue;
+        }
+        if s.params
+            .is_some_and(|p| p.m_kib > limits.max_memory_kib || p.t > limits.max_passes)
+        {
+            skipped = true;
+            continue;
+        }
+        let kek = match slot_kek(secret, s, pool_uuid) {
+            Ok(k) => k,
+            Err(e) => {
+                last = e;
+                continue;
+            }
+        };
+        let mut master = [0u8; KEY_LEN];
+        master.copy_from_slice(&s.wrapped[..KEY_LEN]);
+        let tag: [u8; TAG_LEN] = s.wrapped[KEY_LEN..].try_into().unwrap();
+        let r = kek.decrypt_inout_detached(
+            &s.nonce.into(),
+            &s.aad(pool_uuid, i),
+            (&mut master[..]).into(),
+            &tag.into(),
+        );
+        if r.is_err() {
+            master.zeroize();
+            continue;
+        }
+        return Ok(BlockKey::from_bytes(master));
+    }
+    if skipped && last == KeysError::WrongSecret {
+        return Err(KeysError::UnlockCostExceeded);
+    }
+    Err(last)
+}
+
+/// Tells whether a secret opens a pool that is already open, without the pool and without its keys:
+/// a password takes seconds, and the pool can be used meanwhile. See [`Keystore::secret_check`].
+pub struct SecretCheck {
+    pool_uuid: Uuid,
+    slots: [Slot; SLOTS],
+}
+
+impl SecretCheck {
+    /// `Ok` if `secret` opens a slot. Errors and cost as [`KeyArea::unlock_with_limits`].
+    pub fn check(&self, secret: Secret<'_>, limits: UnlockLimits) -> Result<(), KeysError> {
+        open_master(&self.slots, &self.pool_uuid, secret, limits).map(drop)
     }
 }
 
@@ -666,6 +690,14 @@ impl Keystore {
         ks.add_slot(Secret::Recovery(recovery), None, entropy)?;
         ks.new_key(None, entropy)?;
         Ok(ks)
+    }
+
+    /// To check later whether a secret opens this pool, with the slots it has now.
+    pub fn secret_check(&self) -> SecretCheck {
+        SecretCheck {
+            pool_uuid: self.pool_uuid,
+            slots: self.slots,
+        }
     }
 
     /// Adds a slot for `secret` and returns its index. A password slot needs `params` (at least

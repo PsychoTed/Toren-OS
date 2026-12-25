@@ -876,3 +876,38 @@ fn default_unlock_rejects_slots_above_its_pass_budget() {
     };
     assert!(open_with_limits(Secret::Recovery(&RECOVERY), no_password_work).is_ok());
 }
+
+/// A check of a secret for a pool that is open agrees with what would open it, and stays with the slots
+/// that there were.
+#[test]
+fn a_secret_is_checked_without_the_pool() {
+    let mut rng = TestRng::new(51);
+    let mut ks = Keystore::create(POOL, &RECOVERY, &mut rng).unwrap();
+    let none = ks.secret_check();
+    ks.add_slot(
+        Secret::Password(b"right"),
+        Some(Argon2Params::MIN),
+        &mut rng,
+    )
+    .unwrap();
+    let check = ks.secret_check();
+    drop(ks);
+    let limits = UnlockLimits::default();
+    assert_eq!(check.check(Secret::Password(b"right"), limits), Ok(()));
+    assert_eq!(check.check(Secret::Recovery(&RECOVERY), limits), Ok(()));
+    for wrong in [Secret::Password(b"Right"), Secret::Recovery(&[0; 32])] {
+        assert_eq!(check.check(wrong, limits), Err(KeysError::WrongSecret));
+    }
+    let little = UnlockLimits {
+        max_memory_kib: Argon2Params::MIN.m_kib - 1,
+        ..limits
+    };
+    assert_eq!(
+        check.check(Secret::Password(b"right"), little),
+        Err(KeysError::UnlockCostExceeded)
+    );
+    assert_eq!(
+        none.check(Secret::Password(b"right"), limits),
+        Err(KeysError::WrongSecret)
+    );
+}

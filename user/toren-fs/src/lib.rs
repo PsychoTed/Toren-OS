@@ -23,7 +23,8 @@ use protocol::{
     COPY_BELOW, CREATE, FAILURE, GRANT, GRANT_OBJECT, KIND_DIR, KIND_FILE, KIND_LINK, LIST,
     LIST_AT, LIST_BELOW, MKDIR, MKDIR_BELOW, OPEN, READ_AT, REMOVE, REMOVE_BELOW, RENAME,
     RENAME_BELOW, REPLACE_BEGIN, REPLACE_CHUNK, REPLACE_COMMIT, REVOKE, REVOKE_APP, RIGHT_READ,
-    RIGHT_WRITE, STAT, TRASH_BELOW, TRASH_LIST, TRASH_PURGE, TRASH_RESTORE, WRITE,
+    RIGHT_WRITE, STAT, SYSTEM_ASK, SYSTEM_CHANGE, SYSTEM_CHANGES, SYSTEM_LOCK, SYSTEM_RESTORE,
+    TRASH_BELOW, TRASH_LIST, TRASH_PURGE, TRASH_RESTORE, WRITE,
 };
 
 pub use protocol::MAX_REPLACE;
@@ -50,6 +51,8 @@ pub enum FileError {
     Denied,
     /// The disk is encrypted and not unlocked yet.
     Locked,
+    /// The user has not unlocked the system for changes ([`FileHandle::system`]).
+    SystemLocked,
     /// Larger than [`MAX_REPLACE`] (`replace`).
     TooLarge,
     /// The service is busy with other saves; try again.
@@ -77,6 +80,7 @@ impl FileError {
             protocol::ERR_REVOKED => Self::Revoked,
             protocol::ERR_DENIED => Self::Denied,
             protocol::ERR_LOCKED => Self::Locked,
+            protocol::ERR_SYSTEM_LOCKED => Self::SystemLocked,
             protocol::ERR_TOO_LARGE => Self::TooLarge,
             protocol::ERR_BUSY | protocol::ERR_GRANTS_FULL => Self::Busy,
             protocol::ERR_NOT_A_DIRECTORY
@@ -100,6 +104,7 @@ impl FileError {
             Self::Revoked => protocol::error_text(protocol::ERR_REVOKED),
             Self::Denied => protocol::error_text(protocol::ERR_DENIED),
             Self::Locked => protocol::error_text(protocol::ERR_LOCKED),
+            Self::SystemLocked => protocol::error_text(protocol::ERR_SYSTEM_LOCKED),
             Self::TooLarge => protocol::error_text(protocol::ERR_TOO_LARGE),
             Self::Busy => protocol::error_text(protocol::ERR_BUSY),
             Self::WrongKind => "wrong kind of object",
@@ -114,6 +119,15 @@ impl From<Error> for FileError {
     fn from(_: Error) -> Self {
         Self::Transport
     }
+}
+
+/// Whether the user lets system files be changed, and for how many seconds more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemLock {
+    Locked,
+    /// Asked for; the user has not answered.
+    Waits(u32),
+    Unlocked(u32),
 }
 
 /// What a name stands for.
@@ -462,6 +476,61 @@ impl FileHandle {
             [done] => Ok(*done != 0),
             _ => Err(FileError::Transport),
         }
+    }
+
+    /// Whether the user has unlocked the system for changes through this handle (ADR-0064). With
+    /// `ask`, ask for it first: the user answers behind Ctrl+Alt+Del. This and the calls below work
+    /// on the home folder alone.
+    pub fn system(&self, ask: bool) -> Result<SystemLock, FileError> {
+        let mut buf = [0; MAX_MESSAGE];
+        let reply = self.below(&mut buf, SYSTEM_ASK, &[&[u8::from(ask)]])?;
+        let (&[state], rest) = reply
+            .payload(&buf)
+            .split_first_chunk()
+            .ok_or(FileError::Transport)?;
+        let seconds = u32::from_le_bytes(rest.try_into().map_err(|_| FileError::Transport)?);
+        match state {
+            protocol::SYSTEM_LOCKED => Ok(SystemLock::Locked),
+            protocol::SYSTEM_WAITS => Ok(SystemLock::Waits(seconds)),
+            protocol::SYSTEM_UNLOCKED => Ok(SystemLock::Unlocked(seconds)),
+            _ => Err(FileError::Transport),
+        }
+    }
+
+    /// Lock the system again, or take the question back.
+    pub fn lock_system(&self) -> Result<(), FileError> {
+        self.below(&mut [0; MAX_MESSAGE], SYSTEM_LOCK, &[])
+            .map(drop)
+    }
+
+    /// Give `f` the name of each file in `/system/assets` that the user has changed, and whether
+    /// the user's file is used. The original is when an update brought another one.
+    pub fn system_changes(&self, mut f: impl FnMut(&[u8], bool)) -> Result<(), FileError> {
+        let mut buf = [0; MAX_MESSAGE];
+        let reply = self.below(&mut buf, SYSTEM_CHANGES, &[])?;
+        let mut rest = reply.payload(&buf);
+        while let Some((&[state, len], after)) = rest.split_first_chunk() {
+            let (name, after) = after
+                .split_at_checked(len.into())
+                .ok_or(FileError::Transport)?;
+            f(name, state == protocol::CHANGE_USED);
+            rest = after;
+        }
+        Ok(())
+    }
+
+    /// Use a copy of the file `from` below this folder instead of `name` in `/system/assets`. The
+    /// original stays.
+    pub fn change_system(&self, name: &[u8], from: &[u8]) -> Result<(), FileError> {
+        let len = u8::try_from(name.len()).map_err(|_| FileError::InvalidName)?;
+        self.below(&mut [0; MAX_MESSAGE], SYSTEM_CHANGE, &[&[len], name, from])
+            .map(drop)
+    }
+
+    /// The original of `name` in `/system/assets` again.
+    pub fn restore_system(&self, name: &[u8]) -> Result<(), FileError> {
+        self.below(&mut [0; MAX_MESSAGE], SYSTEM_RESTORE, &[name])
+            .map(drop)
     }
 
     /// [`call`] with paths, which may be longer than a message.

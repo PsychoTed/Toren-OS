@@ -5,6 +5,7 @@
 use crate::calls::{Reply, int, short_name};
 use crate::files::Hold;
 use crate::memory::{AddressSpace, Mapping, PAGE};
+use crate::namespaces::wants_users;
 use crate::paths::{Found, Location, allowed, resolve};
 use crate::process::{ARGUMENT_SHARE, Contents, Loadable, Texts, joined};
 use crate::signals::{Detail, Info};
@@ -41,6 +42,8 @@ pub struct Fork {
     child_tid: u64,
     /// Where a zero goes when the child ends.
     clear: u64,
+    /// The child gets a new namespace for users.
+    users: bool,
 }
 
 /// A program that lent its memory to its child, as it was at that moment.
@@ -204,9 +207,15 @@ impl Process {
             let spawn = raw::CLONE_VM | raw::CLONE_VFORK;
             let shares = flags & spawn;
             borrows = shares == spawn;
+            let users = wants_users(flags)?;
+            if users {
+                { self.rights }.new_users()?;
+            }
             let tids =
                 raw::CLONE_PARENT_SETTID | raw::CLONE_CHILD_SETTID | raw::CLONE_CHILD_CLEARTID;
-            if shares == raw::CLONE_VM || flags & !(spawn | tids | raw::CSIGNAL) != 0 {
+            if shares == raw::CLONE_VM
+                || flags & !(spawn | tids | raw::CSIGNAL | raw::CLONE_NEWUSER) != 0
+            {
                 return Err(Errno::ENOSYS);
             }
             // A child that tells its parent by another signal, or by none.
@@ -219,6 +228,7 @@ impl Process {
                 parent_tid: when(raw::CLONE_PARENT_SETTID, r.rdx),
                 child_tid: when(raw::CLONE_CHILD_SETTID, r.r10),
                 clear: when(raw::CLONE_CHILD_CLEARTID, r.r10),
+                users,
             };
         }
         if borrows {
@@ -350,8 +360,13 @@ impl Process {
             stack,
             child_tid,
             clear,
+            users,
             ..
         } = self.fork;
+        if users {
+            // Checked before the copy was made.
+            let _ = child.rights.new_users();
+        }
         child.thread.clear = clear;
         if stack != 0 {
             registers.rsp = stack;
@@ -529,6 +544,7 @@ impl Process {
     fn replace(&mut self, host: &mut impl Host, exec: &Exec) -> Result<Registers, LoadError> {
         self.files.close_marked(host);
         self.signals.forget_handlers();
+        self.rights.after_exec();
         self.thread.bases = Bases::default();
         host.set_bases(self.thread.bases)?;
         // They were addresses in the old memory.

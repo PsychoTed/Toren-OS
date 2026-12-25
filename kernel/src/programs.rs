@@ -381,7 +381,7 @@ fn launch_display(
         crate::display::abandon();
         return Err(StartError::NoMemory);
     };
-    let wallpaper = if module.name == "gui-control-server" && matches!(args, "--desktop" | "--managed") {
+    let wallpaper = if module.name == "gui-control-server" && matches!(args.split(' ').next(), Some("--desktop" | "--managed")) {
         wallpaper_grant()
     } else {
         None

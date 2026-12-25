@@ -109,3 +109,18 @@ system-items = { $n ->
 system-empty = Rien à afficher. Les réglages et mots de passe ne sont jamais listés ici.
 system-only-look = Vous pouvez regarder le système ici, mais pas le modifier.
 system-closed = Le système ne peut pas être affiché pour le moment.
+
+# Changing files of the system, after an unlock (ADR-0064).
+system-unlock = Modifier les fichiers système…
+system-waits = Appuyez sur Ctrl+Alt+Suppr et répondez là. Aucun programme ne peut y lire ce que vous tapez.
+system-open = Déverrouillé encore { $n } min. Copiez un de vos fichiers, puis remplacez-en un dans system/assets.
+system-locked-again = Le système est de nouveau verrouillé.
+system-only-replace = Les fichiers de system/assets peuvent être remplacés. Rien d’autre du système n’est modifiable.
+replace = Remplacer
+restore-original = Rétablir l’original
+lock-now = Verrouiller
+replaced = « { $name } » est maintenant votre fichier. L’original est conservé.
+original-back = « { $name } » est de nouveau l’original.
+kind-own = Le vôtre
+kind-own-aside = Le vôtre, inutilisé
+error-too-large = Le fichier est trop grand pour cela.
