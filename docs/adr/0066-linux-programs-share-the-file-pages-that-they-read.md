@@ -83,9 +83,9 @@ graphics processes. A program can also notice from how fast the answer comes tha
 
 Chromium 159 loads a page from a file. QEMU without hardware support, 4 processors, 4 GiB, the same build with sharing turned off and on:
 
-| | Copies (1 run) | Shared (2 runs) |
+| | Copies (2 runs) | Shared (2 runs) |
 |---|---|---|
-| Until the page shows | 76 s | 49 and 51 s |
+| Until the page shows | 70 and 76 s | 49 and 51 s |
 | Memory in use with the page open | 50 % | 38 and 39 % |
 
 | In the first 130 s | Copies (2 runs) | Shared (2 runs) |
