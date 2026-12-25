@@ -144,6 +144,10 @@ or more each get their own mapping, `tfs-server/src/heap.rs`). A password slot t
 skipped (error 16); the recovery key needs no Argon2id. Only `unlock` (below) gets a sender on
 `tfs-unlock`.
 
+**What comes with Toren (`tfs-server/src/shipped.rs`).** `/system/assets` lists `logo.png` (in the program itself)
+and, in a boot with a desktop, `wallpaper.png` (the boot module, given as `wallpaper` with its length in the argument
+`wallpaper=<bytes>`). They are not on the volume. `LIST`, `READ` and read grants see them; every change is refused.
+
 **Per-object access for the powerbox (ADR-0037).** A fifth endpoint, `tfs-powerbox` (RECEIVE and
 SEND, transferable, since a badged child needs its parent's SEND; its own thread on a 256 KiB stack at `0x300C_4000`), serves the powerbox. Unbadged
 it is an ordinary client (`tfs`'s path ops, never the settings directories) plus `GRANT` (op 10):

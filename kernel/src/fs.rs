@@ -21,7 +21,7 @@ use crate::cap::{Endpoint, Object, Table, flags, rights};
 use crate::ipc::Notification;
 use crate::mm::tryarc::TryArc;
 use crate::process::{ExitStatus, Process};
-use crate::programs::{Grant, StartError, Target};
+use crate::programs::{BootModuleGrant, Grant, StartError, Target};
 use crate::sync::Mutex;
 use crate::terminal::Terminal;
 use alloc::boxed::Box;
@@ -403,20 +403,24 @@ fn create() -> Result<Service, Error> {
         }
     }
     let budget = argon2_budget_kib(crate::mm::stats().phys_free);
-    let mut args = [0u8; 32];
-    let args = argon2_args(budget, &mut args);
+    // The desktop's picture, for the file service to show among the files, read only
+    // (user/tfs-server/src/shipped.rs). Without a desktop there is none.
+    let wallpaper = BootModuleGrant::find("wallpaper.png", "wallpaper", WALLPAPER_MAX);
+    let shown = wallpaper.as_ref().map_or(0, BootModuleGrant::len) as u64;
+    let mut args = [0u8; ARGS_MAX];
+    let args = server_args(budget, shown, &mut args);
     let server = match &disk {
         Some((block, _)) => {
             let to_disk = Grant { name: BLOCK_CAP, object: Object::Endpoint(block.clone()), rights: rights::SEND | rights::GRANT, under: None, flags: 0 };
-            crate::programs::start_module(server, args, &[grant, settings_grant, secrets_grant, unlock_grant, powerbox_grant, to_disk])
+            crate::programs::start_module_with_boot_modules(server, args, &[grant, settings_grant, secrets_grant, unlock_grant, powerbox_grant, to_disk], wallpaper.as_slice())
         }
-        None => crate::programs::start_module(server, args, &[grant, settings_grant, secrets_grant, unlock_grant, powerbox_grant]),
+        None => crate::programs::start_module_with_boot_modules(server, args, &[grant, settings_grant, secrets_grant, unlock_grant, powerbox_grant], wallpaper.as_slice()),
     }
     .map_err(Error::Start)?;
     // Argon2id's working memory is mapped only while a password slot is
     // opened, and given back right after (user/tfs-server/src/heap.rs). The
     // allocator maps in 16 MiB steps, so one step more.
-    server.raise_page_limit(crate::process::TRUSTED_PAGES + budget / 4 + HEAP_STEP_PAGES);
+    server.raise_page_limit(crate::process::TRUSTED_PAGES + budget / 4 + HEAP_STEP_PAGES + shown.div_ceil(4096));
     drop(disk);
     // Wait until the server receives: its console lines about the disk then
     // come before the boot line, never inside a captured command's output.
@@ -443,10 +447,15 @@ fn argon2_budget_kib(free_bytes: u64) -> u64 {
     (free_bytes / 2 / 1024).min(DEFAULT_KIB) / MIB_IN_KIB * MIB_IN_KIB
 }
 
-/// `tfs-server`'s arguments: `argon2-kib=<budget>`.
-fn argon2_args(budget_kib: u64, buf: &mut [u8; 32]) -> &str {
+/// The largest wallpaper that is shown as a file: as `programs::wallpaper_grant` takes it.
+const WALLPAPER_MAX: usize = 4 << 20;
+/// Room for [`server_args`]: at most 41 bytes, as the budget is at most 2^20 and the wallpaper 2^22.
+const ARGS_MAX: usize = 48;
+
+/// `tfs-server`'s arguments: `argon2-kib=<budget> wallpaper=<length>`.
+fn server_args(budget_kib: u64, wallpaper: u64, buf: &mut [u8; ARGS_MAX]) -> &str {
     use core::fmt::Write;
-    struct Out<'a>(&'a mut [u8; 32], usize);
+    struct Out<'a>(&'a mut [u8; ARGS_MAX], usize);
     impl Write for Out<'_> {
         fn write_str(&mut self, s: &str) -> core::fmt::Result {
             let end = self.1 + s.len();
@@ -456,8 +465,7 @@ fn argon2_args(budget_kib: u64, buf: &mut [u8; 32]) -> &str {
         }
     }
     let mut out = Out(buf, 0);
-    // At most 23 bytes: the budget is at most 2^20.
-    let len = match write!(out, "argon2-kib={budget_kib}") {
+    let len = match write!(out, "argon2-kib={budget_kib} wallpaper={wallpaper}") {
         Ok(()) => out.1,
         Err(_) => 0,
     };
@@ -932,9 +940,9 @@ pub fn test_argon2_budget() -> bool {
         && argon2_budget_kib(200 * MIB) == 100 * 1024
         && argon2_budget_kib(2048 * MIB) == 1024 * 1024
         && argon2_budget_kib(u64::MAX) == 1024 * 1024;
-    let mut buf = [0u8; 32];
-    ok &= argon2_args(1024 * 1024, &mut buf) == "argon2-kib=1048576";
-    ok &= argon2_args(0, &mut buf) == "argon2-kib=0";
+    let mut buf = [0u8; ARGS_MAX];
+    ok &= server_args(1024 * 1024, 4 << 20, &mut buf) == "argon2-kib=1048576 wallpaper=4194304";
+    ok &= server_args(0, 0, &mut buf) == "argon2-kib=0 wallpaper=0";
     let Some(hello) = crate::programs::find_any("hello") else { return false };
     let default = crate::process::default_page_limit(crate::mm::frame::Account::Apps);
     let mut limits = [0; 3];

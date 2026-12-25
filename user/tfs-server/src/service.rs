@@ -16,7 +16,7 @@ use alloc::vec::Vec;
 use tfs::crypto::Entropy;
 use tfs::dev::{BlockDevice, IoError, MemDevice};
 use tfs::format::LABEL_MAGIC;
-use tfs::fs::{DirEntry, Fs, FsError, ObjKind, SALT_SIZE, VolId, VolumeOptions};
+use tfs::fs::{DirEntry, Fs, FsError, ObjKind, ROOT_OBJ, SALT_SIZE, VolId, VolumeOptions};
 use tfs::keys::{Argon2Params, Keystore, Secret, UnlockLimits};
 use tfs::tree::TreeError;
 
@@ -24,6 +24,8 @@ use tfs::tree::TreeError;
 pub mod mapped;
 #[path = "objects.rs"]
 pub mod objects;
+#[path = "shipped.rs"]
+pub mod shipped;
 #[path = "trash.rs"]
 mod trash;
 #[path = "trees.rs"]
@@ -94,6 +96,8 @@ pub struct Service<D: BlockDevice = MemDevice> {
     trees: trees::Trees,
     last_read: LastRead,
     last_list: LastList,
+    /// What `/system/assets` shows ([`shipped`]).
+    assets: Vec<shipped::Asset>,
 }
 
 /// The secrets of a new encrypted pool (docs/CRYPTO.md, "Key slots"). The recovery key is
@@ -443,6 +447,7 @@ impl<D: BlockDevice> Service<D> {
             trees: trees::Trees::default(),
             last_read: LastRead::default(),
             last_list: LastList::default(),
+            assets: Vec::new(),
         };
         for (path, data) in SEED {
             service.write(path, 0, data).map_err(|_| FsError::Aborted)?;
@@ -495,6 +500,7 @@ impl<D: BlockDevice> Service<D> {
             trees: trees::Trees::default(),
             last_read: LastRead::default(),
             last_list: LastList::default(),
+            assets: Vec::new(),
         };
         service.clean_up();
         Ok(service)
@@ -560,8 +566,7 @@ impl<D: BlockDevice> Service<D> {
         path: &[u8],
         out: &mut [u8],
     ) -> Result<usize, Code> {
-        let (fs, vol) = self.fs()?;
-        let dir = fs.resolve(vol, path).map_err(code)?;
+        let dir = self.look(path)?;
         self.list_obj_but(access::hidden(access, path), start, dir, out)
     }
 
@@ -578,11 +583,10 @@ impl<D: BlockDevice> Service<D> {
         dir: u64,
         out: &mut [u8],
     ) -> Result<usize, Code> {
-        let (fs, vol) = self.fs()?;
-        if fs.stat(vol, dir).map_err(code)?.kind != ObjKind::Dir {
+        if self.info(dir)?.kind != ObjKind::Dir {
             return Err(ERR_NOT_A_DIRECTORY);
         }
-        let mut entries = fs.read_dir(vol, dir).map_err(code)?;
+        let mut entries = self.entries(dir)?;
         entries.retain(|entry| Some(&entry.name[..]) != hidden);
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         let total = u32::try_from(entries.len()).map_err(|_| ERR_INTERNAL)?;
@@ -597,8 +601,8 @@ impl<D: BlockDevice> Service<D> {
             }
             let (kind, size) = match e.kind {
                 ObjKind::Dir => (KIND_DIR, 0),
-                ObjKind::File => (KIND_FILE, fs.stat(vol, e.obj).map_err(code)?.size),
-                ObjKind::Symlink => (KIND_LINK, fs.stat(vol, e.obj).map_err(code)?.size),
+                ObjKind::File => (KIND_FILE, self.info(e.obj)?.size),
+                ObjKind::Symlink => (KIND_LINK, self.info(e.obj)?.size),
             };
             out[at] = kind;
             out[at + 1] = u8::try_from(e.name.len()).map_err(|_| ERR_INTERNAL)?;
@@ -610,23 +614,26 @@ impl<D: BlockDevice> Service<D> {
     }
 
     fn read(&mut self, offset: u64, path: &[u8], out: &mut [u8]) -> Result<usize, Code> {
-        let (fs, vol) = self.fs()?;
-        let obj = fs.resolve(vol, path).map_err(code)?;
+        let obj = self.look(path)?;
         self.read_obj(offset, obj, out)
     }
 
     /// `READ` of the object `obj`.
     fn read_obj(&mut self, offset: u64, obj: u64, out: &mut [u8]) -> Result<usize, Code> {
-        let (fs, vol) = self.fs()?;
-        let inode = fs.stat(vol, obj).map_err(code)?;
-        match inode.kind {
+        let info = self.info(obj)?;
+        match info.kind {
             ObjKind::File => {}
             ObjKind::Dir => return Err(ERR_IS_A_DIRECTORY),
             ObjKind::Symlink => return Err(ERR_IS_A_LINK),
         }
         let room = out.len().checked_sub(8).ok_or(ERR_INTERNAL)?;
-        let len = inode.size.saturating_sub(offset).min(room as u64) as usize;
-        out[..8].copy_from_slice(&inode.size.to_le_bytes());
+        let len = info.size.saturating_sub(offset).min(room as u64) as usize;
+        out[..8].copy_from_slice(&info.size.to_le_bytes());
+        if let Some(data) = self.shipped_file(obj) {
+            let from = offset.min(info.size) as usize;
+            out[8..8 + len].copy_from_slice(&data[from..from + len]);
+            return Ok(8 + len);
+        }
         Ok(8 + self.read_file(obj, offset, &mut out[8..8 + len])?)
     }
 

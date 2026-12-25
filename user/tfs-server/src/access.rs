@@ -88,10 +88,46 @@ enum Place {
     Secret,
     /// [`UNLINKED_ROOT`] or anything under it.
     Hidden,
+    /// [`ASSETS_ROOT`] or anything under it.
+    Shipped,
     /// A directory above a protected directory (`/system`, `/user`, `/config`).
     Above,
     /// Anything else.
     Outside,
+}
+
+/// The files that come with Toren (`shipped.rs`): everybody may look, nobody may change.
+pub const ASSETS_ROOT: &[u8] = b"/system/assets";
+pub const SYSTEM_NAME: &[u8] = b"system";
+pub const ASSETS_NAME: &[u8] = b"assets";
+
+/// Where a path lies that may lead to what comes with Toren.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shipped<'a> {
+    /// `/system`, which is there also when the volume has none.
+    System,
+    /// [`ASSETS_ROOT`].
+    Assets,
+    /// What is after [`ASSETS_ROOT`] and one `/`: a name, if there is such a file.
+    File(&'a [u8]),
+}
+
+/// Whether `path` is [`ASSETS_ROOT`], in it or right above it.
+pub fn shipped(path: &[u8]) -> Option<Shipped<'_>> {
+    let (path, len) = parts(path)?;
+    match path[..len] {
+        [SYSTEM_NAME] => Some(Shipped::System),
+        [SYSTEM_NAME, ASSETS_NAME] => Some(Shipped::Assets),
+        [SYSTEM_NAME, ASSETS_NAME, name] => Some(Shipped::File(name)),
+        // A file has nothing below it, and no file has an empty name.
+        [SYSTEM_NAME, ASSETS_NAME, ..] => Some(Shipped::File(b"")),
+        _ => None,
+    }
+}
+
+/// `name` is that of a folder on the way to the shipped files.
+pub fn maybe_shipped(name: &[u8]) -> bool {
+    name == SYSTEM_NAME || name == ASSETS_NAME
 }
 
 /// The most names a checked path may have after normalization. Deeper paths are refused.
@@ -135,6 +171,7 @@ fn place(path: &[u8]) -> Option<Place> {
         (POWERBOX_ROOT, Place::Private),
         (SECRETS_ROOT, Place::Secret),
         (UNLINKED_ROOT, Place::Hidden),
+        (ASSETS_ROOT, Place::Shipped),
     ] {
         let (root, root_len) = parts(root)?;
         let root = &root[..root_len];
@@ -162,6 +199,8 @@ pub fn check(access: Access, op: u32, paths: &[&[u8]]) -> Result<(), u32> {
         let place = place(path).ok_or(ERR_DENIED)?;
         allowed &= match (access, place) {
             (_, Place::Hidden) => false,
+            (Access::General | Access::Powerbox, Place::Shipped) => matches!(op, LIST | READ),
+            (_, Place::Shipped) => false,
             // Ordinary clients may look at, create and remove the directories above (TFS
             // removes only empty directories, so never one that holds settings), but not
             // create a file in their place or move them: that would block or move the
@@ -220,6 +259,7 @@ mod tests {
             b"/config/unlinked/7",
             b"/system/secrets",
             b"/system/secrets/wifi",
+            b"/system/assets",
         ] {
             assert_eq!(check_tree(path), Err(ERR_DENIED), "{path:?}");
         }
