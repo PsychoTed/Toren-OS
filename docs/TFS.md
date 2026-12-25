@@ -480,9 +480,10 @@ returns the count; `Fs::read` is a wrapper that allocates only up to the end of 
 chunks are found by a range query, one lookup per stored chunk, so holes cost no lookups. Memory
 per call is the caller's buffer plus one stored chunk. tfs-server still uses `Fs::read`; moving
 it to `read_into` is a follow-up.
-* **TFS-020 (open, low priority): temporary HKDF/HMAC buffers.** SHA-384 clears the
-keyed digest states on drop. Temporary key-derived buffers in HKDF-Extract, HKDF-Expand,
-and HMAC still need explicit wiping. See [issue #140](https://github.com/PsychoTed/Toren-OS/issues/140).
+* **TFS-020 (fixed): temporary HKDF/HMAC buffers.** `src/kdf.rs` derives the keys with its own HKDF-SHA-384 on
+  top of `sha2`, and wipes the extracted key, the HMAC pads and the output block. The `hkdf` crate has no such option;
+  it is only what the tests compare with. The derived keys are the same, so the format is unchanged. What the
+  compiler or a CPU register keeps for a moment is outside of this.
 * **TFS-024 (fixed): unused volume keys.** An interruption between the key-area flush and the
   superblock leaves a key without a volume, and a removed volume leaves its key.
   `Tree::retire_key_gens` removes a generation when no block of any transaction in the superblock

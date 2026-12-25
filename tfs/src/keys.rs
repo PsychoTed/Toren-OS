@@ -31,14 +31,13 @@ use alloc::vec;
 use alloc::vec::Vec;
 use argon2::{Algorithm, Argon2, Params, Version};
 use core::fmt;
-use hkdf::Hkdf;
-use sha2::Sha384;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::{BlockKey, CryptError, Entropy, KEY_LEN, KeyRing};
 use crate::dev::{BlockDevice, IoError};
 use crate::format::sha384;
 use crate::format::{BLOCK_SIZE, Geometry, KEYSLOT_BLOCKS, Uuid};
+use crate::kdf;
 
 /// Magic at the start of a key area copy.
 pub const KEYS_MAGIC: [u8; 8] = *b"TFS-KEYS";
@@ -367,10 +366,7 @@ fn slot_kek(secret: Secret<'_>, slot: &Slot, pool_uuid: &Uuid) -> Result<Aes256G
             let mut info = [0u8; SLOT_INFO.len() + 16];
             info[..SLOT_INFO.len()].copy_from_slice(SLOT_INFO);
             info[SLOT_INFO.len()..].copy_from_slice(pool_uuid);
-            // TODO(TFS-020, #140): Wipe the HKDF/HMAC intermediates in the dependency.
-            Hkdf::<Sha384>::new(Some(&slot.salt), k)
-                .expand(&info, &mut kek[..])
-                .expect("32 bytes is a valid HKDF-SHA-384 output length");
+            kdf::derive(&slot.salt, k, &info, &mut kek);
         }
     }
     Ok(Aes256GcmSiv::new_from_slice(&kek[..]).expect("slot KEK has the AES-256 key length"))
@@ -381,14 +377,9 @@ fn table_key(master: &BlockKey, pool_uuid: &Uuid) -> Aes256GcmSiv {
     let mut info = [0u8; TABLE_INFO.len() + 16];
     info[..TABLE_INFO.len()].copy_from_slice(TABLE_INFO);
     info[TABLE_INFO.len()..].copy_from_slice(pool_uuid);
-    let mut k = [0u8; KEY_LEN];
-    // TODO(TFS-020, #140): Wipe the HKDF/HMAC intermediates in the dependency.
-    Hkdf::<Sha384>::new(None, master.bytes())
-        .expand(&info, &mut k)
-        .expect("32 bytes is a valid HKDF-SHA-384 output length");
-    let c = Aes256GcmSiv::new(&k.into());
-    k.zeroize();
-    c
+    let mut k = Zeroizing::new([0u8; KEY_LEN]);
+    kdf::derive(&[], master.bytes(), &info, &mut k);
+    Aes256GcmSiv::new_from_slice(&k[..]).expect("the table key has the AES-256 key length")
 }
 
 fn random<const N: usize>(e: &mut dyn Entropy) -> Result<[u8; N], KeysError> {
