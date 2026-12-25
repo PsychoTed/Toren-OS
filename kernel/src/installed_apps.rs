@@ -9,14 +9,14 @@
 
 use super::session_worker::Worker;
 use super::spawn::Spawner;
-use super::{Grant, StartError, Target, find_any, start_module};
+use super::{Grant, StartError, Target, find_any, start_named};
 use crate::cap::{Object, flags, rights};
 use crate::launcher::{LauncherCap, OP_IMAGE};
 use crate::process::Process;
 use alloc::sync::Arc;
 
 /// The endpoint's name for the worker (RECEIVE) and the desktop (SEND, and GRANT: a request carries the way to
-/// ask for the app's windows).
+/// ask for the app's windows). Also what the worker is called among the programs that run.
 const CAP: &str = "installed-apps";
 
 /// Start a worker. `None` without the file service, or when it cannot start: the desktop starts all the same, and
@@ -56,7 +56,7 @@ fn launch(receive: Grant<'static>, files: &Grant<'static>, net: Option<&Grant<'s
     grants.push(own(crate::launcher::CAP, Object::Launcher(launcher), rights::SEND, 0));
     grants.push(files.clone());
     grants.extend(net.cloned());
-    start_module(module, &common_args(false), &grants).map(Some)
+    start_named(CAP, module, &common_args(false), &grants).map(Some)
 }
 
 /// Part of `test=session_launcher`: the worker holds exactly its capabilities, of which `launcher` does nothing but
@@ -106,11 +106,12 @@ pub(super) fn test() -> bool {
             && has(Kind::Spawner, None, rights::EXECUTE, flags::TRANSFERABLE)
             && has(Kind::NewCode, None, rights::EXECUTE, flags::TRANSFERABLE)
             && has(Kind::Launcher, None, rights::SEND, 0);
+        let named = process.name() == CAP;
         let launcher = caps.iter().find(|(_, c)| c.kind == Kind::Launcher)?.0;
         let only = (1..=16).all(|op| crate::launcher::authorized(process.caps(), launcher, op).is_ok() == (op == OP_IMAGE));
         desktop.close(send).ok()?;
         let ended = process.wait(5_000) == Some(ExitStatus::Exited(0));
-        Some(check("desktop grant", narrow) & check("answer", answered) & check("six capabilities", given)
+        Some(check("desktop grant", narrow) & check("a name of its own", named) & check("answer", answered) & check("six capabilities", given)
             & check("launcher only hands out programs", only) & check("ends with the desktop", ended))
     };
     check("start", run() == Some(true))

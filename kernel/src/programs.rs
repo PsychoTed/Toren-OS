@@ -181,6 +181,14 @@ pub fn start_module(module: &'static Module, args: &str, grants: &[Grant]) -> Re
     start_module_with_boot_modules(module, args, grants, &[])
 }
 
+/// Start a module as a service of its own, under a name that says what it does (in `ps` and Performance), so it does
+/// not look like another copy of the program. No boot module may have that name.
+pub(crate) fn start_named(
+    name: &'static str, module: &'static Module, args: &str, grants: &[Grant],
+) -> Result<Arc<Process>, StartError> {
+    start_image(Personality::Native, name, module.bytes(), args, grants, &[], None)
+}
+
 /// Start any native module with the boot files selected by its launcher.
 pub fn start_module_with_boot_modules(
     module: &'static Module, args: &str, grants: &[Grant], files: &[BootModuleGrant],
