@@ -85,3 +85,4 @@ codegen-units = 1
 
 [patch.crates-io]
 polyval = { path = "third_party/polyval" }
+ntfs = { path = "third_party/ntfs" }
