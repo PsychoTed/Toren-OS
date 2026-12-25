@@ -101,6 +101,8 @@ pub enum FileError {
     Denied,
     /// The disk is locked.
     Locked,
+    /// The user has not unlocked the system for changes ([`Home::system`]).
+    SystemLocked,
     /// Over the limit given to [`PickedFile::read`], or too much to save.
     TooLarge,
     /// The disk is full.
@@ -221,6 +223,17 @@ pub struct TrashEntry {
     pub removed_ns: u64,
 }
 
+/// Whether the user lets the file manager change system files, and for how many seconds more
+/// (ADR-0064, [`Home::system`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SystemLock {
+    #[default]
+    Locked,
+    /// Asked for: the user answers behind Ctrl+Alt+Del, where no program can listen.
+    Waits(u32),
+    Unlocked(u32),
+}
+
 /// What a backend (or a test's fake) does for a [`Home`].
 pub trait HomeAccess: Send + Sync {
     fn writable(&self) -> bool;
@@ -233,6 +246,22 @@ pub trait HomeAccess: Send + Sync {
     fn list_trash(&self) -> Result<Vec<TrashEntry>, FileError>;
     fn restore(&self, id: u64, to: &[u8]) -> Result<(), FileError>;
     fn purge(&self, id: u64) -> Result<bool, FileError>;
+    /// This and the calls below: a backend without system files has none.
+    fn system(&self, _ask: bool) -> Result<SystemLock, FileError> {
+        Err(FileError::Denied)
+    }
+    fn lock_system(&self) -> Result<(), FileError> {
+        Err(FileError::Denied)
+    }
+    fn system_changes(&self) -> Result<Vec<(Vec<u8>, bool)>, FileError> {
+        Err(FileError::Denied)
+    }
+    fn change_system(&self, _name: &[u8], _from: &[u8]) -> Result<(), FileError> {
+        Err(FileError::Denied)
+    }
+    fn restore_system(&self, _name: &[u8]) -> Result<(), FileError> {
+        Err(FileError::Denied)
+    }
 }
 
 /// The user's whole home folder, for the file manager alone
@@ -324,6 +353,35 @@ impl Home {
     /// then call again, so that the window can live meanwhile.
     pub fn purge(&self, id: u64) -> Result<bool, FileError> {
         self.access.purge(id)
+    }
+
+    /// Whether the user has unlocked the system for changes, and with `ask` a question to do so.
+    /// It is locked again when the app ends. This and the calls below are for the home, not for
+    /// the system that [`Task::OpenSystem`](super::Task::OpenSystem) gives to look at.
+    pub fn system(&self, ask: bool) -> Result<SystemLock, FileError> {
+        self.access.system(ask)
+    }
+
+    /// Lock the system again, or take the question back.
+    pub fn lock_system(&self) -> Result<(), FileError> {
+        self.access.lock_system()
+    }
+
+    /// The names in `/system/assets` that show a file of the user's instead of the original, and
+    /// whether that file is used: an update may have brought a new original.
+    pub fn system_changes(&self) -> Result<Vec<(Vec<u8>, bool)>, FileError> {
+        self.access.system_changes()
+    }
+
+    /// Use a copy of the home's file `from` instead of `name` in `/system/assets`. The original
+    /// stays. [`FileError::SystemLocked`] if the user has not unlocked the system.
+    pub fn change_system(&self, name: &[u8], from: &[u8]) -> Result<(), FileError> {
+        self.access.change_system(name, from)
+    }
+
+    /// The original of `name` again.
+    pub fn restore_system(&self, name: &[u8]) -> Result<(), FileError> {
+        self.access.restore_system(name)
     }
 }
 

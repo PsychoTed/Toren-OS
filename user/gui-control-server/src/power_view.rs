@@ -11,6 +11,8 @@ pub enum TrustedAction {
     ResetAppearance,
     /// Leave the view: the desktop as it was.
     Back,
+    /// Yes to Files, which asks to change system files, with the password typed (ADR-0064).
+    Unlock,
 }
 
 pub struct Button {
@@ -37,7 +39,7 @@ const fn button(
     }
 }
 
-const BUTTONS: [Button; 4] = [
+const BUTTONS: [Button; 5] = [
     button(
         0,
         0,
@@ -60,11 +62,23 @@ const BUTTONS: [Button; 4] = [
         0x14,
     ), // T
     button(1, 1, "trusted-back", TrustedAction::Back, 0x01), // Esc
+    button(0, 5, "trusted-unlock-yes", TrustedAction::Unlock, 0x1c), // Enter
 ];
 
-/// The buttons to show: without a desktop behind the view there is only power.
-pub fn buttons(desktop: bool) -> &'static [Button] {
-    if desktop { &BUTTONS } else { &BUTTONS[..2] }
+/// The buttons to show, with their numbers. Without a desktop behind the view there is only power.
+fn numbered(desktop: bool, unlock: bool) -> impl Iterator<Item = (usize, &'static Button)> {
+    BUTTONS
+        .iter()
+        .enumerate()
+        .filter(move |(_, button)| match button.action {
+            TrustedAction::Power(_) => true,
+            TrustedAction::ResetAppearance | TrustedAction::Back => desktop,
+            TrustedAction::Unlock => desktop && unlock,
+        })
+}
+
+pub fn buttons(desktop: bool, unlock: bool) -> impl Iterator<Item = &'static Button> {
+    numbered(desktop, unlock).map(|(_, button)| button)
 }
 
 pub struct Controls {
@@ -74,6 +88,10 @@ pub struct Controls {
     down: bool,
     keys: [bool; BUTTONS.len()],
     desktop: bool,
+    /// Whether Files asks for an unlock.
+    pub unlock: bool,
+    /// Whether letters are a password, and no shortcuts.
+    pub typing: bool,
 }
 
 impl Controls {
@@ -85,6 +103,8 @@ impl Controls {
             down: false,
             keys: [false; BUTTONS.len()],
             desktop,
+            unlock: false,
+            typing: false,
         }
     }
 
@@ -109,8 +129,7 @@ impl Controls {
                     return None;
                 }
                 let Point(x, y) = self.cursor;
-                let current = buttons(self.desktop)
-                    .iter()
+                let current = buttons(self.desktop, self.unlock)
                     .find(|button| button.rect.intersect(Rect(x, y, 1, 1)).is_some())
                     .map(|button| button.action);
                 if pressed {
@@ -123,11 +142,16 @@ impl Controls {
                 }
             }
             Update::KeyChanged(key) => {
-                let index = buttons(self.desktop)
-                    .iter()
-                    .position(|button| button.scancode == key.scancode)?;
+                let (index, button) = numbered(self.desktop, self.unlock)
+                    .find(|(_, button)| button.scancode == key.scancode)?;
+                if self.typing
+                    && !matches!(button.action, TrustedAction::Back | TrustedAction::Unlock)
+                {
+                    self.keys[index] = false;
+                    return None;
+                }
                 let was_down = core::mem::replace(&mut self.keys[index], key.pressed);
-                (was_down && !key.pressed).then_some(BUTTONS[index].action)
+                (was_down && !key.pressed).then_some(button.action)
             }
             _ => None,
         }
@@ -191,6 +215,30 @@ mod tests {
         );
         for scancode in [0x01, 0x14] {
             assert_eq!(press_and_release(false, scancode), [None; 3]);
+        }
+    }
+
+    #[test]
+    fn a_password_turns_nothing_off_and_only_a_question_can_be_answered() {
+        let mut view = Controls::new(true);
+        let key = |view: &mut Controls, scancode, pressed| {
+            view.input(Update::KeyChanged(KeyEvent { scancode, pressed }), 640, 480)
+        };
+        key(&mut view, 0x19, true);
+        view.typing = true;
+        for scancode in [0x19, 0x13, 0x14, 0x1c] {
+            for pressed in [false, true, false, true] {
+                assert_eq!(key(&mut view, scancode, pressed), None);
+            }
+        }
+        // P went down as a letter: letting go of it is no shortcut either.
+        view.typing = false;
+        assert_eq!(key(&mut view, 0x19, false), None);
+        view.typing = true;
+        view.unlock = true;
+        for (scancode, action) in [(0x1c, TrustedAction::Unlock), (0x01, TrustedAction::Back)] {
+            assert_eq!(key(&mut view, scancode, true), None);
+            assert_eq!(key(&mut view, scancode, false), Some(action));
         }
     }
 

@@ -163,21 +163,21 @@ pub const SYSTEM_RESTORE: u32 = 38;
 /// Empty. Reply: for each changed file `u8` ([`CHANGE_USED`] or [`CHANGE_SET_ASIDE`]), `u8 name_len`, name.
 pub const SYSTEM_CHANGES: u32 = 39;
 
-/// Ops 60-63: the user unlocks the system for changes (ADR-0064 section 3). The file manager can only
+/// Ops 70-73: the user unlocks the system for changes (ADR-0064 section 3). The file manager can only
 /// ask; the password comes through another endpoint, from the view behind Ctrl+Alt+Del.
 ///
 /// Object op as `SYSTEM_CHANGE`. `u8`: 1 to ask, 0 only to look. The question stands for
 /// [`SYSTEM_ASK_SECONDS`], and a new one replaces it. Reply: `u8` (`SYSTEM_*` state), `u32` seconds that it lasts.
-pub const SYSTEM_ASK: u32 = 60;
+pub const SYSTEM_ASK: u32 = 70;
 /// Object op as `SYSTEM_CHANGE`. Empty. Locks the system again, and takes back a question. Reply: empty.
-pub const SYSTEM_LOCK: u32 = 61;
+pub const SYSTEM_LOCK: u32 = 71;
 /// Only on the `tfs-unlock` endpoint. Empty. Reply: `u8`, 1 if an unlock is asked for; `u8`, 1 if it needs a
 /// password.
-pub const SYSTEM_ASKED: u32 = 62;
+pub const SYSTEM_ASKED: u32 = 72;
 /// Only on the `tfs-unlock` endpoint: the password, or nothing where none is needed. Unlocks the system
 /// for the one that asked, for [`SYSTEM_UNLOCK_SECONDS`], after a snapshot of the changes. Reply: empty.
 /// `ERR_NOT_FOUND` if nobody asks, `ERR_WRONG_SECRET`, `ERR_UNLOCK_COST`, `ERR_TRY_LATER`.
-pub const SYSTEM_UNLOCK: u32 = 63;
+pub const SYSTEM_UNLOCK: u32 = 73;
 
 /// Tree ops, through a capability from `TREE`: files as Linux programs use them. They name objects
 /// by number (`node`), which only works for those that the client found from the folder down, and

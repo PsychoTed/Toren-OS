@@ -141,8 +141,8 @@ kept. Argon2id may use at most the memory in the argument `argon2-kib=<KiB>`: th
 half the RAM free at start, at most 1 GiB, and raises the server's page limit by that much. The
 working memory is mapped for the unlock alone and given back right after (allocations of 32 MiB
 or more each get their own mapping, `tfs-server/src/heap.rs`). A password slot that needs more is
-skipped (error 16); the recovery key needs no Argon2id. Only `unlock` (below) gets a sender on
-`tfs-unlock`.
+skipped (error 16); the recovery key needs no Argon2id. Only `unlock` (below) and the
+managed compositor get a sender on `tfs-unlock`, the latter for `SYSTEM_ASKED` and `SYSTEM_UNLOCK`.
 
 **What comes with Toren (`tfs-server/src/shipped.rs`).** `/system/assets` lists `logo.png` (in the program itself)
 and, in a boot with a desktop, `wallpaper.png` (the boot module, given as `wallpaper` with its length in the argument
@@ -184,8 +184,8 @@ volume and never go back. Nothing uses these ops yet.
 `system-local`, and `/system/assets` then shows it in place of the original; `SYSTEM_RESTORE` (38) removes it
 and `SYSTEM_CHANGES` (39) lists them. They work through a grant that may write the whole home, and the first two
 only once the user has unlocked the system for that grant (`tfs-server/src/gate.rs`): the file manager asks with
-`SYSTEM_ASK` (60), and `SYSTEM_UNLOCK` (63) on `tfs-unlock` takes the password, saves a snapshot and opens for ten
-minutes. After five wrong passwords there is a wait. Nothing sends the password yet, so they are refused. Beside
+`SYSTEM_ASK` (70), and `SYSTEM_UNLOCK` (73) on `tfs-unlock` takes the password, saves a snapshot and opens for ten
+minutes. After five wrong passwords there is a wait. The compositor's view behind Ctrl+Alt+Del sends it. Beside
 the user's file lies the SHA-256 of the original it stands for: if an update brings another, the new original is shown.
 
 **Folders for Linux programs.** `TREE` (op 14, path based) opens a folder as a *tree*: the server makes

@@ -66,7 +66,7 @@ Settings, saved passwords, the powerbox's records and other apps' private data a
    but not what comes after them. The password is typed only in the view that the key opens.
 3. The view says who asks, what becomes possible, for how long, and what does not work with Secure Boot. Then the password.
 4. `tfs-server` checks the password against the disk's key slots, with the same slow Argon2id as at start. No other
-   program sees it, and it is not kept. After five wrong tries it waits a minute, longer each time.
+   program than the view and `tfs-server` sees it, and it is not kept. After five wrong tries it waits a minute, longer each time.
 5. `tfs-server` takes the snapshot (section 4). If that fails, for example because the disk is full, nothing is unlocked.
 6. `tfs-server` opens `/system` for the grant that asked: Files' own right to the home, in that running Files.
 
@@ -102,10 +102,11 @@ original is used, until the user has chosen. Otherwise an old copy of a file cou
    The first snapshot makes the volume.
 3. Files in `system-local` and the lookup, with "Restore the original" and the boot menu entry. Built in
    `tfs-server`: change, restore, list and setting aside after an update. The word
-   `original` on the boot line leaves the changes out. Left: its menu entry (with step 4, as before that there is nothing to leave out), the desktop using
-   the changed files, and the commands in Files.
+   `original` on the boot line leaves the changes out. The boot menu has the entry. Left: the desktop using the changed files, and ignoring the
+   changes by itself after two failed starts.
 4. The unlock, for data files. Built in `tfs-server`: the question, the password, the waits, the snapshot and the ten
-   minutes. Left: the view behind Ctrl+Alt+Del, the open lock in the panel, and "Change system files..." in Files.
+   minutes. The view behind Ctrl+Alt+Del and the commands in Files are built. Left: the open lock in the
+   panel, "Undo all changes since ...", and the names of changed files in the system log.
 
 Nothing can be changed before step 4, and step 4 does not come before 2 and 3.
 
