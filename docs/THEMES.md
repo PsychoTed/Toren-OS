@@ -2,7 +2,7 @@
 
 **Status:** guide for the design in [ADR-0028](adr/0028-settings-storage-and-themes.md) (themes) and
 [ADR-0031](adr/0031-desktop-shell-layout-glass-and-workspaces.md) (glass, window style).
-The GUI terminal can select a bundled theme, override any of its ten colour roles and
+The GUI terminal can select a bundled theme, override any of its ten colour roles, give the terminal its own colours and
 store style preferences. Colours apply live. Disk-backed settings survive a reboot.
 A RAM-only session loses its settings at shutdown.
 
@@ -18,7 +18,7 @@ settings reset theme.override.accent
 theme reset
 ```
 
-Use `settings set key=value key=value` for one atomic update of up to 18 distinct
+Use `settings set key=value key=value` for one atomic update of up to 27 distinct
 keys in the same scope. The service checks the final combination before saving.
 Colour roles can omit `theme.override.` in this form so a complete palette fits
 the interactive line. For example, to switch all ten roles to black on white, run
@@ -39,6 +39,27 @@ preferences. Use `settings list` to see the stored values.
 The [settings table](../user/README.md#desktop-settings-service) gives the complete style ranges.
 For example, `settings set theme.glass.surfaces ["dock","menu"]` selects two surfaces.
 Use no spaces in the list at the shell.
+
+### Terminal colours
+
+The terminal has colours of its own, so white windows do not make it white.
+`theme.terminal.colors` says where they come from:
+
+- `auto` (default): a dark theme colours the terminal too. In a light theme, one whose
+  `background` is lighter than its `text`, the terminal keeps the colours of the text console.
+- `theme`: always the theme's colours, also when they are light.
+- `console`: always the colours of the text console (ADR-0016).
+
+`theme.terminal.background`, `text`, `text_bright`, `text_dim`, `accent`, `ok`, `warning` and
+`error` replace one colour each. For example, a black terminal among the white windows of Day:
+
+```text
+theme set day
+settings set theme.terminal.background "#000000"
+```
+
+To have the terminal light as well, use `settings set theme.terminal.colors theme`.
+High Contrast always reaches the terminal, whatever `colors` says.
 
 ### Window shape
 
@@ -198,7 +219,7 @@ author = "Your Name"
 license = "CC0-1.0"           # if you share it
 
 [colors]                      # colour roles, not widget colours
-background     = "#14110D"    # desktop and terminal background
+background     = "#14110D"    # desktop and window background
 surface        = "#1E1A14"    # top bar, dock, menus
 surface_raised = "#2A241B"    # window title bars, focused items
 text           = "#E8DCC8"
@@ -220,6 +241,10 @@ tint     = "#1E1A14"
 opacity  = 75                 # percent, 55 to 90
 strength = "medium"           # light | medium | strong
 surfaces = ["top_bar", "dock", "menu", "overview"]   # add "titlebars" if you like
+
+[terminal]                    # optional, see "Terminal colours"
+colors     = "auto"           # auto | theme | console
+background = "#000000"        # also text, text_bright, text_dim, accent, ok, warning, error
 
 [wallpaper]                   # reserved, reported as unused
 kind   = "gradient"           # solid | gradient (an image is chosen in desktop settings)
@@ -246,6 +271,8 @@ an OKLab distance of 0.10 from the system marker (ΔE_OK must be at least 0.10).
 and console hint exception. In Night, status colours are checked on the terminal background,
 ordinary text and accent on all three surfaces and menu hints on the raised surface.
 Day and High Contrast also check dim text and status colours on every surface.
+The terminal's colours are checked on the terminal's background only, and the report names them
+`terminal.text` and so on. Night's own hint colour needs 3:1 there when the theme sets that background.
 
 The service clamps corner radius and glass opacity, rejects unknown keys in shell commands
 and preserves unknown well-formed entries in the main settings document.

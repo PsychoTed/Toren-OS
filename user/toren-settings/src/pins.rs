@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use core::{
     fmt,
-    sync::atomic::{AtomicU32, Ordering::SeqCst},
+    sync::atomic::{AtomicU8, AtomicU32, Ordering::SeqCst},
 };
 
 pub(super) const IDS: &[&str] = include!(concat!(env!("OUT_DIR"), "/pin_ids.rs"));
@@ -9,8 +9,11 @@ pub const MAX_PINS: usize = 6;
 pub(crate) const MAX_TEXT: usize = MAX_PINS * 25 - 1;
 
 /// Local indices only. Both the settings document and IPC use manifest IDs.
+/// One byte each: every [`super::Value`] is as large as this one, and batches
+/// of them lie on 16 KiB stacks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Pins([u32; MAX_PINS]);
+pub struct Pins([u8; MAX_PINS]);
+const _: () = assert!(IDS.len() < 256 && size_of::<super::Value>() <= 12);
 
 impl Pins {
     pub const DEFAULT: Self = Self([1, 0, 0, 0, 0, 0]);
@@ -52,7 +55,7 @@ impl Pins {
                 }
                 return None;
             };
-            pins.0[count] = u32::try_from(index + 1).ok()?;
+            pins.0[count] = u8::try_from(index + 1).ok()?;
             count += 1;
         }
         Some(pins)
@@ -74,12 +77,12 @@ impl fmt::Display for Pins {
 /// One watcher publishes the whole list together, as for ThemeCache.
 pub struct PinCache {
     generation: AtomicU32,
-    entries: [AtomicU32; MAX_PINS],
+    entries: [AtomicU8; MAX_PINS],
 }
 impl PinCache {
     pub const fn initial() -> Self {
-        let mut entries = [const { AtomicU32::new(0) }; MAX_PINS];
-        entries[0] = AtomicU32::new(1);
+        let mut entries = [const { AtomicU8::new(0) }; MAX_PINS];
+        entries[0] = AtomicU8::new(1);
         Self {
             generation: AtomicU32::new(0),
             entries,
