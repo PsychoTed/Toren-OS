@@ -71,7 +71,7 @@ So one signature covers everything, and it does not matter which server or cache
 3. The package service, with a shell command: install, list, remove. Needs downloads that go to the disk as they come, and several files over one connection. `toren-web` has neither.
 4. Linux programs with a root made of several folders: the runtime as `/usr`, the app as `/app`, both only to read, and the app's own data. Together with step 4 of ADR-0063, which needs the same for Chromium.
    What an app expects there besides its files is made at the start: a user in `/etc/passwd`, a `machine-id`, and the variables that point into `/app`.
-5. A session bus for each app. Most KDE apps end without one.
+5. A session bus for each app. KMines ends at once without one, and other KDE apps may too.
 6. Installed apps in the Apps menu, with their own icon, started without a terminal.
 7. The window: the list, search, what an app asks for, install with progress, remove.
 8. Updates. Then portals to Toren's own dialogs, and a way for apps to load pictures (see below).
@@ -79,7 +79,7 @@ So one signature covers everything, and it does not matter which server or cache
 ### What real apps showed
 
 2026-12-25, with Flathub's own server. The signature, both lists and everything fetched were right at the first try, with the code of step 1: 4,397 apps for x86-64, 2,626 of them verified. Three runtimes and six apps were
-unpacked. The runtimes take 225 to 372 MB to fetch and have up to 57,000 files and folders, the apps 1 to 3 MB.
+unpacked. The runtimes take 225 to 372 MB to fetch and have up to 57,000 files and folders, the apps up to 3 MB.
 
 The apps ran on Toren in QEMU, unchanged, with the files that they and their runtime open, at `/app` and `/usr` of `/linux`. They were started from the terminal by a script that sets the variables. On a real computer none was tried.
 
