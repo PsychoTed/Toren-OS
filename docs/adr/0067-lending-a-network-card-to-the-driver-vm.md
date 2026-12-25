@@ -107,6 +107,10 @@ processors [5]. Toren writes at the standard place today. That does nothing, so 
 on the GL753VD all cards behind the chipset would then be one group, perhaps with the wired and wireless card as each other's
 hindrance. Toren gets a list of those ports, by number. The mini PC (i5-7200U) has that kind of processor too.
 
+Those ports also cannot send up what goes between two devices below the same port (Upstream Forwarding, "not supported" in the
+datasheets). So such a port is one group with all that is behind it, but no longer with the ports beside it. A card alone behind its
+port can be lent; one that shares a switch with another device that has a driver cannot.
+
 ### 6. Interrupts: one, through what exists
 
 The kernel binds the card's MSI to a notification of `vm-host`'s (`pci_irq_bind`), which calls `vm_interrupt` with the vector that Linux wrote in the
