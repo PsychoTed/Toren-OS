@@ -2,7 +2,7 @@
 
 pub const COMMAND_ENTRIES: u64 = 16;
 /// Room for every transfer that can be under way, commands and port changes.
-pub const EVENT_ENTRIES: u64 = 32;
+pub const EVENT_ENTRIES: u64 = 128;
 pub const TRANSFER_ENTRIES: u64 = 16;
 pub const TRANSFER_SLOTS: u64 = TRANSFER_ENTRIES - 1;
 const DMA_PAGE_QUOTA: u32 = 512;
@@ -40,6 +40,18 @@ pub fn slots_for_dma(scratchpads: u32, requested: u32) -> u32 {
             .saturating_sub(scratchpads)
             / SLOT_DMA_PAGES,
     )
+}
+
+/// How many slots to enable when the network adapter and the driver VM want `extra` pages: slots give way to them
+/// down to `FEWEST_SLOTS`.
+pub fn slots_beside(scratchpads: u32, requested: u32, extra: u32) -> u32 {
+    const FEWEST_SLOTS: u32 = 4;
+    let beside = slots_for_dma(scratchpads.saturating_add(extra), requested);
+    if beside >= FEWEST_SLOTS {
+        beside
+    } else {
+        slots_for_dma(scratchpads, requested.min(FEWEST_SLOTS))
+    }
 }
 
 /// Whether the DMA quota has room for `extra` pages beside the slots.
@@ -142,6 +154,14 @@ mod tests {
         }
         assert_eq!(slots_for_dma(0, 2), 2);
         assert!(dma_room(0, 4, 8) && dma_room(494, 4, 8) && !dma_room(495, 4, 8));
+        assert_eq!(slots_beside(0, 16, 40), 16);
+        assert_eq!(slots_beside(0, 2, 40), 2);
+        for pads in 0..=1023 {
+            // Never fewer than the four that there is always room for, and the extra pages fit wherever they fit beside four.
+            let slots = slots_beside(pads, 16, 40);
+            assert!(slots >= slots_for_dma(pads, 4));
+            assert_eq!(dma_room(pads, slots, 40), dma_room(pads, 4, 40));
+        }
         let mut pages = 510;
         for chunk in [256, 128, 64, 32, 16, 8, 4, 2] {
             assert_eq!(scratchpad_chunk(pages), chunk);

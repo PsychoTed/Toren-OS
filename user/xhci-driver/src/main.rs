@@ -65,7 +65,7 @@ mod target {
     use crate::keys::{Backlog, Keyboard};
     use crate::layout::{
         COMMAND_ENTRIES, Cursor, EVENT_ENTRIES, dma_room, scratchpad_chunk, scratchpad_count,
-        slots_for_dma,
+        slots_beside,
     };
     use crate::pointer::Pointer;
     use crate::ports::{
@@ -90,9 +90,9 @@ mod target {
     /// driver uses are mapped. Controllers in graphics cards have theirs past 64 KiB (DOS-187).
     const MMIO_PAGES: u64 = 256;
     const DCBAA: u64 = 0;
-    const COMMAND_RING: u64 = 64;
-    const EVENT_RING: u64 = 512;
+    const COMMAND_RING: u64 = 512;
     const ERST: u64 = 1024;
+    const EVENT_RING: u64 = 2048;
     const SCRATCHPAD_ARRAY: u64 = PAGE;
     const SCRATCHPAD_PAGES: u64 = 2 * PAGE;
     /// `storage` mode (`endpoint0/storage.rs`): one page of bulk rings, CBW and CSW, and the
@@ -105,7 +105,10 @@ mod target {
     /// The driver VM's device (`endpoint0/forward.rs`).
     const USB_DMA_OFFSET: u64 = 0x84_0000;
     const _: () = assert!(NET_DMA_OFFSET + net::DMA_PAGES as u64 * PAGE <= USB_DMA_OFFSET);
-    const _: () = assert!(EVENT_RING + EVENT_ENTRIES * TRB_SIZE <= ERST);
+    // One entry for the scratchpads and one for each slot.
+    const _: () = assert!(DCBAA + 8 * (endpoint0::MAX_SLOTS as u64 + 1) <= COMMAND_RING);
+    const _: () = assert!(COMMAND_RING + COMMAND_ENTRIES * TRB_SIZE <= ERST);
+    const _: () = assert!(EVENT_RING + EVENT_ENTRIES * TRB_SIZE <= PAGE);
     const _: () = assert!(
         endpoint0::DMA_OFFSET + endpoint0::DMA_PAGES as u64 * PAGE * endpoint0::MAX_SLOTS as u64
             <= STORAGE_DMA_OFFSET
@@ -118,9 +121,9 @@ mod target {
     const CRCR_RUNNING: u32 = 1 << 3;
     const COMMAND_RING_STOPPED: u32 = 24;
     const COMMAND_ABORTED: u32 = 25;
-    const _: () = assert!(COMMAND_RING_ALTERNATE + COMMAND_ENTRIES * TRB_SIZE <= PAGE);
+    const _: () = assert!(COMMAND_RING_ALTERNATE + COMMAND_ENTRIES * TRB_SIZE <= EVENT_RING);
     const LINK_TRB: u64 = COMMAND_RING + COMMAND_SLOTS * TRB_SIZE;
-    const PROBE_COMMANDS: u64 = 40;
+    const PROBE_COMMANDS: u64 = EVENT_ENTRIES + 8;
     const IRQ_BIT: u64 = 1;
     const _: () = assert!(PROBE_COMMANDS >= COMMAND_ENTRIES && PROBE_COMMANDS >= EVENT_ENTRIES);
 
@@ -497,9 +500,11 @@ mod target {
         }
 
         let scratchpads = scratchpad_count(regs.read(8));
-        let slots_enabled = slots_for_dma(
+        let slots_enabled = slots_beside(
             scratchpads,
             (structural & 0xff).min(endpoint0::MAX_SLOTS as u32),
+            net::DMA_PAGES * u32::from(network.is_some())
+                + forward::DMA_PAGES * u32::from(guest.is_some()),
         );
         if slots_enabled == 0 {
             return Err("scratchpads leave no DMA quota for an xHCI slot");
@@ -669,14 +674,8 @@ mod target {
                 ));
             }
             ports.power_up(&regs, hccparams1)?;
-            let mut slots = [const { None }; endpoint0::MAX_SLOTS];
-            ports.discover(
-                &interrupts,
-                &mut rings,
-                &endpoint,
-                slots_enabled,
-                &mut slots,
-            )?;
+            let slots = endpoint0::slot_table()?;
+            ports.discover(&interrupts, &mut rings, &endpoint, slots_enabled, slots)?;
             if let Some((disk, number)) = storage {
                 let mut found = slots.iter_mut().flatten().filter(|s| s.is_storage());
                 let Some(slot) = found.nth(number) else {
@@ -697,7 +696,7 @@ mod target {
             ports.receive(
                 &interrupts,
                 &mut rings,
-                &mut slots,
+                slots,
                 matches!(args, "hid-probe" | "ep0-wrap-probe" | "keyboard-boot-probe"),
                 args == "hid-probe",
                 args == "keyboard-boot-probe",
@@ -928,7 +927,7 @@ mod target {
             rings: &mut Rings,
             endpoint: &Endpoint0,
             slots_enabled: u32,
-            slots: &mut [Option<endpoint0::ActiveSlot>; endpoint0::MAX_SLOTS],
+            slots: &mut endpoint0::Slots,
         ) -> Result<(), &'static str> {
             let count = self.count as usize;
             for port in 1..=count {
@@ -1005,7 +1004,7 @@ mod target {
             rings: &mut Rings,
             endpoint: &Endpoint0,
             slots_enabled: u32,
-            slots: &mut [Option<endpoint0::ActiveSlot>; endpoint0::MAX_SLOTS],
+            slots: &mut endpoint0::Slots,
         ) -> Result<(), &'static str> {
             if !slots.iter().flatten().any(endpoint0::ActiveSlot::is_hub) {
                 return Ok(());
@@ -1131,7 +1130,7 @@ mod target {
             &mut self,
             io: &EventRegisters<'_>,
             rings: &mut Rings,
-            slots: &mut [Option<endpoint0::ActiveSlot>; endpoint0::MAX_SLOTS],
+            slots: &mut endpoint0::Slots,
             persistent: &Persistent<'_>,
             attempted: &mut [bool; MAX_PORTS],
             keyboards: &mut [Keyboard; endpoint0::MAX_SLOTS],
@@ -1226,7 +1225,7 @@ mod target {
             &mut self,
             io: &EventRegisters<'_>,
             rings: &mut Rings,
-            slots: &mut [Option<endpoint0::ActiveSlot>; endpoint0::MAX_SLOTS],
+            slots: &mut endpoint0::Slots,
             probe: bool,
             exercise_timeout: bool,
             keyboard_probe: bool,
@@ -1655,6 +1654,7 @@ mod target {
 
     /// Every transfer that can end while something else is waited for.
     const DEFERRED: usize = endpoint0::MAX_SLOTS * 2 + net::TRANSFERS + forward::TRANSFERS;
+    const _: () = assert!(DEFERRED < EVENT_ENTRIES as usize);
 
     impl Rings {
         fn defer_transfer(&mut self, event: Event) -> Result<(), &'static str> {

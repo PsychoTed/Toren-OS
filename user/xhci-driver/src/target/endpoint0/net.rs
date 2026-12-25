@@ -424,7 +424,7 @@ impl Link {
     pub(in crate::target) fn service(
         &mut self,
         io: &EventRegisters<'_>,
-        slots: &mut [Option<ActiveSlot>; super::MAX_SLOTS],
+        slots: &mut super::Slots,
         now: u64,
         end: &mut u64,
     ) {

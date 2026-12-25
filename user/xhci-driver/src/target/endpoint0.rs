@@ -11,7 +11,8 @@ use crate::descriptor::{
 use crate::hub::{Hub, Location};
 use crate::layout::{Cursor, TRANSFER_ENTRIES, TRANSFER_SLOTS};
 use crate::ports::PortState;
-use core::sync::atomic::Ordering;
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, Ordering};
 use libtoren::dma::fence;
 
 pub(super) mod forward;
@@ -21,7 +22,27 @@ pub(super) mod storage;
 
 pub(super) const DMA_OFFSET: u64 = 0x40_0000;
 pub(super) const DMA_PAGES: u32 = crate::layout::SLOT_DMA_PAGES;
-pub(super) const MAX_SLOTS: usize = 4;
+/// Devices in use at the same time. A hub is one too.
+pub(super) const MAX_SLOTS: usize = 16;
+
+/// Every slot's state. It is too large for the 16 KiB stack.
+pub(super) type Slots = [Option<ActiveSlot>; MAX_SLOTS];
+
+struct SlotTable(UnsafeCell<Slots>);
+
+// SAFETY: `slot_table` hands out the only reference, once.
+unsafe impl Sync for SlotTable {}
+
+/// The empty slot table. Call it once: a second call fails.
+pub(super) fn slot_table() -> Result<&'static mut Slots, &'static str> {
+    static TABLE: SlotTable = SlotTable(UnsafeCell::new([const { None }; MAX_SLOTS]));
+    static TAKEN: AtomicBool = AtomicBool::new(false);
+    if TAKEN.swap(true, Ordering::Relaxed) {
+        return Err("the slot table is in use");
+    }
+    // SAFETY: the flag lets one call through, so this is the only reference to the table.
+    Ok(unsafe { &mut *TABLE.0.get() })
+}
 const INPUT: u64 = 0;
 const OUTPUT: u64 = PAGE;
 const TRANSFER_RING: u64 = 2304;
@@ -216,8 +237,8 @@ pub(super) struct ActiveSlot {
 }
 
 /// What a slot's interrupt endpoints carry. A device is a HID device, a
-/// hub, a network adapter or the driver VM's, never two of them: sharing the space keeps `ActiveSlot`, of which the
-/// driver holds `MAX_SLOTS` on its 16 KiB stack, from growing.
+/// hub, a network adapter or the driver VM's, never two of them: sharing the space keeps `ActiveSlot`, of which
+/// there are `MAX_SLOTS`, from growing.
 #[allow(clippy::large_enum_variant)] // every slot has room for the largest anyway
 enum Function {
     /// Report-protocol layouts per receiver (default = boot protocol).
@@ -286,7 +307,7 @@ impl Endpoint0 {
         ports: &mut RootPorts,
         port: u64,
         mut speed: u32,
-        slots: &mut [Option<ActiveSlot>; MAX_SLOTS],
+        slots: &mut Slots,
     ) -> Result<Option<usize>, &'static str> {
         let location = Location::root(port as u8);
         // Like Linux hub_port_init: a device that fails addressing gets a
@@ -327,7 +348,7 @@ impl Endpoint0 {
         location: Location,
         speed: u32,
         attempt: u32,
-        slots: &mut [Option<ActiveSlot>; MAX_SLOTS],
+        slots: &mut Slots,
     ) -> Result<Configured, &'static str> {
         let protocol = ports.protocols[usize::from(location.root_port) - 1];
         // Hubs here are USB 2.0 hubs (a USB 3 hub's SuperSpeed side is skipped).

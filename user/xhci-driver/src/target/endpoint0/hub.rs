@@ -6,7 +6,7 @@
 
 use super::{
     ActiveSlot, CONFIGURE_ENDPOINT, Configured, EVALUATE_CONTEXT, Endpoint0, INPUT, INTERRUPT_RING,
-    MAX_SLOTS, OUTPUT, SET_CONFIGURATION,
+    MAX_SLOTS, OUTPUT, SET_CONFIGURATION, Slots,
 };
 use crate::descriptor::InterruptIn;
 use crate::hub::{
@@ -254,10 +254,7 @@ impl ActiveSlot {
 }
 
 /// Retire every device at `location` or below it.
-pub(in crate::target) fn retire_below(
-    slots: &mut [Option<ActiveSlot>; MAX_SLOTS],
-    location: Location,
-) {
+pub(in crate::target) fn retire_below(slots: &mut Slots, location: Location) {
     for slot in slots.iter_mut().flatten() {
         if location.contains(slot.location()) && !slot.retiring() {
             slot.queue_retirement();
@@ -266,7 +263,7 @@ pub(in crate::target) fn retire_below(
 }
 
 /// A hub that goes away takes the devices behind it along.
-pub(in crate::target) fn retire_orphans(slots: &mut [Option<ActiveSlot>; MAX_SLOTS]) {
+pub(in crate::target) fn retire_orphans(slots: &mut Slots) {
     for index in 0..MAX_SLOTS {
         if let Some(location) = slots[index]
             .as_ref()
@@ -279,7 +276,7 @@ pub(in crate::target) fn retire_orphans(slots: &mut [Option<ActiveSlot>; MAX_SLO
 }
 
 /// Every hub has read its ports and finished its resets (boot scan).
-pub(in crate::target) fn settled(slots: &[Option<ActiveSlot>; MAX_SLOTS]) -> bool {
+pub(in crate::target) fn settled(slots: &Slots) -> bool {
     slots
         .iter()
         .flatten()
@@ -299,7 +296,7 @@ pub(in crate::target) fn service(
     io: &EventRegisters<'_>,
     rings: &mut Rings,
     ports: &mut RootPorts,
-    slots: &mut [Option<ActiveSlot>; MAX_SLOTS],
+    slots: &mut Slots,
     template: &Endpoint0,
     slots_enabled: u32,
     now: u64,
@@ -433,7 +430,7 @@ fn enumerate_child(
     io: &EventRegisters<'_>,
     rings: &mut Rings,
     ports: &mut RootPorts,
-    slots: &mut [Option<ActiveSlot>; MAX_SLOTS],
+    slots: &mut Slots,
     template: &Endpoint0,
     slots_enabled: u32,
     hub_index: usize,
@@ -521,7 +518,7 @@ fn clear_tt(
     io: &EventRegisters<'_>,
     rings: &mut Rings,
     ports: &mut RootPorts,
-    slots: &mut [Option<ActiveSlot>; MAX_SLOTS],
+    slots: &mut Slots,
     location: Location,
 ) {
     if location.tt_slot == 0 {
