@@ -339,10 +339,15 @@ Programs lock themselves in with these on Linux, and Chromium does
 * **Namespaces for users** (`CLONE_NEWUSER` in `clone` and `unshare`, `uid_map`, `gid_map` and `setgroups` in `/proc/self`,
   `capget`, `capset`) answer as on Linux, for a program that maps its own number to itself. This is bookkeeping: a program that "has all
   capabilities" there can do nothing that it could not do before.
-* **The other kinds** take something away from a program, and Toren does not do that yet. They get `EINVAL`, as from a Linux that was built without them, so
+* **Namespaces for the numbers of programs** (`CLONE_NEWPID` in `clone`) are real: the first program has the number 1 there, gets the orphans, cannot be ended
+  from inside, and takes all with it when it ends. The service that all share keeps whom a program can name, so the library cannot
+  get around that. As on Linux, `/proc` still shows the numbers outside.
+* **The other kinds** take something away from a program too, and Toren does not do that yet. They get `EINVAL`, as from a Linux that was built without them, so
   that no program believes in a lock that is not there. `chroot` gets `EPERM` for the same reason.
 * **`seccomp`** gets `EINVAL` too. Toren is to have its own limit on kernel calls (step 6).
 * Differences: a map to another number, such as `unshare --map-root-user`, is refused (`EPERM`), and a program cannot write the map of its child.
+  In a namespace for numbers all but the first program have numbers that do not begin at 2, and `SO_PEERCRED` gives the
+  number outside for a program that was started there later, where Linux gives 0. `unshare` does not know `CLONE_NEWPID`.
 
 ### Users, priorities and locked memory
 

@@ -534,11 +534,14 @@ impl Runtime {
     /// A copy of the process for the program's new child.
     fn fork(&mut self, registers: &mut Registers) -> Outcome {
         let Runtime { process, host, .. } = self;
-        let child = host.shared.fork(process.holds()).and_then(|(pid, place)| {
-            host.copy(place, Start::Child(pid), process.sockets())
-                .inspect_err(|_| host.shared.undo_fork(pid, place))
-                .map(|()| pid)
-        });
+        let child = host
+            .shared
+            .fork(process.holds(), process.child_is_first())
+            .and_then(|(pid, place)| {
+                host.copy(place, Start::Child(pid), process.sockets())
+                    .inspect_err(|_| host.shared.undo_fork(pid, place))
+                    .map(|()| pid)
+            });
         process.forked(host, registers, child)
     }
 

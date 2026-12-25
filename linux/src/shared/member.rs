@@ -181,10 +181,11 @@ impl<C: Channel> Member<C> {
     }
 
     /// A child in a process of its own, which gets these of what this one holds. Returns the numbers of the
-    /// program and of the process. After an error in starting it, call [`Member::undo_fork`].
-    pub fn fork(&mut self, holds: Vec<Hold>) -> Result<(u32, u32), HostError> {
+    /// program and of the process. `first` as in [`Processes::borrow`]. After an error in starting it, call
+    /// [`Member::undo_fork`].
+    pub fn fork(&mut self, holds: Vec<Hold>, first: bool) -> Result<(u32, u32), HostError> {
         self.share_all();
-        self.ask(&Call::Fork { holds })
+        self.ask(&Call::Fork { holds, first })
     }
 
     /// The child from [`Member::fork`] does not come to be.
@@ -868,8 +869,11 @@ impl<C: Channel> Processes for Member<C> {
         self.ask(&Call::NextSignal)
     }
 
-    fn borrow(&mut self) -> Result<u32, HostError> {
-        let child = self.ask(&Call::Borrow);
+    fn borrow(&mut self, first: bool) -> Result<u32, HostError> {
+        let child: Result<u32, HostError> = self.ask(&Call::Borrow { first });
+        let child = child?;
+        // Those from before would be of somebody outside.
+        self.numbers = 0..0;
         self.lenders.push(core::mem::replace(&mut self.pid, child));
         self.woken();
         Ok(child)

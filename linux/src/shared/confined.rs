@@ -210,7 +210,7 @@ fn judge(
         | Call::NextSignal
         | Call::Reap { .. }
         | Call::Stop { .. }
-        | Call::Borrow
+        | Call::Borrow { .. }
         | Call::End { .. }
         | Call::Fork { .. }
         | Call::UndoFork { .. }
