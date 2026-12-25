@@ -32,7 +32,7 @@ use tfs::dev::BlockDevice;
 use tfs::format::BLOCK_SIZE;
 use tfs::fs::{DirEntry, FsError, Inode, ObjKind, ROOT_OBJ};
 
-/// Trees served at once: an installed app has three.
+/// Trees served at once: an installed app has four.
 pub const MAX_TREES: usize = 24;
 /// Objects that one client can hold.
 const MAX_HELD: usize = 4096;

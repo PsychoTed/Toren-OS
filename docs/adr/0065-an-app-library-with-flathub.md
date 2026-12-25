@@ -71,7 +71,8 @@ So one signature covers everything, and it does not matter which server or cache
 3. The package service, with the shell command `apps`: find, install, list, remove. **Built** (`user/toren-packages`, `user/packages`): a program that runs for one command and has only the internet and `/apps`. The file service lets one program at a time have
    that folder. Not yet as point 2 says: the shell, which starts it, can still write to `/apps` itself, as to all folders of the user's.
 4. Linux programs with a root made of several folders: the runtime as `/usr`, the app as `/app`, both only to read, and the app's own data. Together with step 4 of ADR-0063, which needs the same for Chromium.
-   What an app expects there besides its files is made at the start: a user in `/etc/passwd`, a `machine-id`, and the variables that point into `/app`.
+   What an app expects there besides its files is made at the start: a user in `/etc/passwd`, a `machine-id`, and the variables that point into `/app`. **Built:** `apps run <app>`
+   ([COMPATIBILITY.md](../COMPATIBILITY.md) says what an app sees). The variables are the same for all runtimes; those that an app asks for itself are not read yet.
 5. A session bus for each app. KMines ends at once without one, and other KDE apps may too.
 6. Installed apps in the Apps menu, with their own icon, started without a terminal.
 7. The window: the list, search, what an app asks for, install with progress, remove.
@@ -93,7 +94,8 @@ The apps ran on Toren in QEMU, unchanged, with the files that they and their run
 | Mousepad | freedesktop 26.08 | Not tried. It ends on Linux too when it is started like this: the runtime loads pictures in a second program inside a sandbox, and asks `bwrap` or Flatpak's portal for that |
 
 The same day `apps install org.gnome.Calculator` on Toren in QEMU fetched, checked and installed the app and the whole GNOME runtime (373 MB), from a copy of Flathub's files on the
-test machine, because QEMU had no way out to the internet. It took about 17 minutes, in an emulated processor; a real computer has not been measured.
+test machine, because QEMU had no way out to the internet. It took about 17 minutes, in an emulated processor; a real computer has not been measured. With step 4,
+`apps run org.gnome.Calculator` started that installation, and its window opened, with nothing added by hand.
 
 ## Alternatives considered
 

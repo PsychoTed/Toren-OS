@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! The folders that a Linux program sees as one tree of files: what the shell says about them in the arguments for the
+//! runtime and for the service that its programs share.
+//!
+//! One word: the number of the first folder, which is `/`, and then the others in it, such as
+//! `1f,usr:2a:r,home:30`. Numbers are in base 16, and `r` is for a folder that the program can only read.
+
+use core::fmt::{self, Display, Formatter};
+
+/// The capabilities for the folders, in this order.
+pub const GRANTS: [&str; MOST] = ["files", "files-1", "files-2", "files-3"];
+/// The first one too. Every process of the command has a capability for each.
+pub const MOST: usize = 4;
+
+/// Where an installed app sees its own files, its runtime and its data, which is the user's.
+pub const APP: &str = "app";
+pub const RUNTIME: &str = "usr";
+pub const HOME: &str = "home";
+
+/// A folder in the first one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Place<'a> {
+    pub name: &'a str,
+    pub root: u64,
+    pub to_read: bool,
+}
+
+impl Display for Place<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let end = if self.to_read { ":r" } else { "" };
+        write!(f, ",{}:{:x}{end}", self.name, self.root)
+    }
+}
+
+/// The number of the first folder, and the others: `None` for one that is not written as it should be.
+pub fn read(word: &str) -> Option<(u64, impl Iterator<Item = Option<Place<'_>>>)> {
+    let mut parts = word.split(',');
+    let root = u64::from_str_radix(parts.next()?, 16).ok()?;
+    Some((root, parts.map(place)))
+}
+
+fn place(text: &str) -> Option<Place<'_>> {
+    let (name, rest) = text.split_once(':')?;
+    let (root, to_read) = match rest.split_once(':') {
+        Some((root, "r")) => (root, true),
+        Some(_) => return None,
+        None => (rest, false),
+    };
+    let root = u64::from_str_radix(root, 16).ok()?;
+    (!name.is_empty()).then_some(Place {
+        name,
+        root,
+        to_read,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::format;
+    use alloc::vec::Vec;
+
+    #[test]
+    fn what_is_written_is_read() {
+        let place = |name, root, to_read| Place {
+            name,
+            root,
+            to_read,
+        };
+        let places = [place("usr", 0x2a, true), place("home", u64::MAX, false)];
+        let word = format!("1f{}{}", places[0], places[1]);
+        assert_eq!(word, "1f,usr:2a:r,home:ffffffffffffffff");
+        let (root, read_places) = read(&word).unwrap();
+        assert_eq!(root, 0x1f);
+        assert_eq!(read_places.collect::<Vec<_>>(), places.map(Some));
+        assert_eq!(read("0").unwrap().1.count(), 0);
+    }
+
+    #[test]
+    fn other_words() {
+        assert!(read("").is_none());
+        assert!(read("x,usr:1").is_none());
+        for bad in ["1,", "1,usr", "1,usr:", "1,:1", "1,usr:1:w", "1,usr:1:r:"] {
+            let (_, mut places) = read(bad).unwrap();
+            assert_eq!(places.next(), Some(None), "{bad}");
+        }
+    }
+}

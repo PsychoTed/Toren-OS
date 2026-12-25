@@ -190,6 +190,23 @@ for that folder only, and no path: it names objects by number, and the file serv
 links to elsewhere lead to nothing outside, whatever the runtime does. A link to `/a` means `/linux/a`,
 as the runtime follows it and the file service never does.
 
+**An installed app has a root of its own**, made of four folders (`apps run`,
+[ADR-0065](adr/0065-an-app-library-with-flathub.md)):
+
+| The app sees | It is | |
+|---|---|---|
+| `/app` | `/apps/linux/<id>/<version>/files` | only to read |
+| `/usr` | `/apps/runtimes/<id>/<branch>/<version>/files` | only to read |
+| `/home` | `/user/apps/linux/<id>/data` | what the app keeps for the user; `apps remove` leaves it |
+| `/` with the rest | `/user/apps/linux/<id>/cache` | what the app or Toren can make again: `/tmp`, `/var/cache`, `/etc` |
+
+There is one capability for each. The file service refuses every change through the first two (`TREE_TO_READ`), so an app
+cannot change itself, its runtime or another app, whatever happens in its process. The runtime puts the folders together
+(`user/linux-runtime/src/files.rs`): a node's number says which of them it is in. As between disks on Linux, a rename or a hard
+link from one to another gets `EXDEV`. At every start the runtime makes what is missing in `/` (`app.rs` there): the links
+`/bin`, `/lib` and so on into `/usr`, a user in `/etc/passwd`, a `machine-id` that is another one in each app, and a link in
+`/etc` to each of the runtime's settings. It reaches the internet only if it says that it wants to (`shared=network`).
+
 * A file that is removed or replaced while a program has it open stays until it is closed. Until then it
   lies in `/config/unlinked`, which nobody can open, and which is emptied (except for the list of sockets below) when the disk is mounted.
 * Changes are visible to others at once, and are saved after at most a second or a megabyte, when

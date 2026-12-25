@@ -14,7 +14,7 @@ use super::link::{
 };
 use super::lock::Lock;
 use super::memory::Object;
-use super::{PID, USER, fail, windows};
+use super::{PID, USER, fail, open_folders, windows};
 use crate::files::Disk;
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -27,6 +27,7 @@ use libtoren::{
     clock_get, debug_write, flags, process_bind, process_kill, process_status, rights,
 };
 use linux_image::input::KEYS;
+use linux_image::places::GRANTS;
 use toren_linux::Node;
 use toren_linux::shared::Group;
 use toren_wayland::Layout;
@@ -122,21 +123,18 @@ fn badge(process: u32) -> u64 {
 
 pub fn run(startup: &Startup<'_>, requests: Handle) -> ! {
     let mut words = startup.args().split_whitespace();
-    let root = u64::from_str_radix(words.next().unwrap_or_default(), 16);
+    let folders = words.next().unwrap_or_default();
     // The keyboard's.
     let layout = words.next().and_then(Layout::from_name).unwrap_or_default();
-    let names = ["files", "events", "wake"];
-    let [Some(files), Some(events), Some(wake)] = names.map(|name| startup.capability(name)) else {
+    let names = ["events", "wake"];
+    let [Some(events), Some(wake)] = names.map(|name| startup.capability(name)) else {
         fail("a capability is missing");
-    };
-    let Ok(root) = root else {
-        fail("the service has no folder");
     };
     let (requests, events) = (Endpoint(requests), Notification(events));
     if requests.bind(Some((events, REQUESTS))).is_err() {
         fail("the service cannot start");
     }
-    let disk = Disk::new(FileService(Endpoint(files)), root);
+    let disk = open_folders(folders, GRANTS.map(|name| startup.capability(name)));
     let mut group = Group::new(disk, PID, USER);
     group.set_capabilities(CAPABILITY_SLOTS - OWN_CAPABILITIES);
     let windows = startup.capability("windows").map(Endpoint);

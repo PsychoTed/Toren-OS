@@ -13,14 +13,16 @@ mod threads;
 mod window;
 mod windows;
 
+use crate::app;
 use crate::files::Disk;
 use alloc::format;
 use alloc::vec::Vec;
 use core::ops::Range;
 use host::{Capabilities, FileService, Toren};
-use libtoren::{Endpoint, debug_write, exit, startup::Startup, window};
+use libtoren::{Endpoint, Handle, debug_write, exit, startup::Startup, window};
 use link::Shared;
 use linux_image::input::Input;
+use linux_image::places;
 use linux_image::{PAGE, PROGRAM_REGION, PROGRAM_SPACE, RUNTIME_REGION};
 use network::Net;
 use threads::Threads;
@@ -111,9 +113,11 @@ extern "C" fn begin(startup: u64) -> ! {
         service::run(startup, requests);
     }
     let mut words = startup.args().split_whitespace();
-    let mut number = || u64::from_str_radix(words.next()?, 16).ok();
-    let numbers = [number(), number(), number(), number(), number()];
-    let [Some(base), Some(from), Some(len), Some(root), Some(windows)] = numbers else {
+    let number = |word: Option<&str>| u64::from_str_radix(word?, 16).ok();
+    let numbers = [words.next(), words.next(), words.next()].map(number);
+    let folders = words.next().unwrap_or_default();
+    let windows = number(words.next());
+    let ([Some(base), Some(from), Some(len)], Some(windows)) = (numbers, windows) else {
         fail("this program is started with the command `linux`");
     };
     let args: Vec<&[u8]> = words.map(str::as_bytes).collect();
@@ -124,14 +128,11 @@ extern "C" fn begin(startup: u64) -> ! {
         [b'/', ..] => name.to_vec(),
         _ => [b"/bin/", *name].concat(),
     };
-    let names = [
-        "program", "service", "wake", "files", "input", "new-code", "copier",
-    ];
+    let names = ["program", "service", "wake", "input", "new-code", "copier"];
     let [
         Some(object),
         Some(service),
         Some(wake),
-        Some(files),
         Some(input),
         Some(new_code),
         Some(copier),
@@ -139,8 +140,9 @@ extern "C" fn begin(startup: u64) -> ! {
     else {
         fail("a capability is missing");
     };
+    let folder_handles = places::GRANTS.map(|name| startup.capability(name));
     let capabilities = Capabilities {
-        files,
+        files: folder_handles,
         new_code,
         copier,
         input,
@@ -176,10 +178,20 @@ extern "C" fn begin(startup: u64) -> ! {
         .filter(|s| s.prot == Protection::ReadExecute)
         .map(|s| base + s.start..base + s.end)
         .collect();
-    let mut files = Disk::new(FileService(Endpoint(files)), root);
-    // Programs count on it. Whether it can be made matters only to those that use it.
-    if matches!(files.lookup(root, b"tmp"), Err(HostError::NotFound)) {
-        let _ = files.create(root, b"tmp", Kind::Folder, 0o1777);
+    let mut files = open_folders(folders, folder_handles);
+    let is_app = !files.has_one_place();
+    if is_app {
+        let mut machine = [0; 16];
+        let made = libtoren::random_fill(&mut machine).map_err(|_| HostError::Io);
+        if let Err(e) = made.and_then(|_| app::prepare(&mut files, machine)) {
+            fail(&format!("cannot prepare the app's folder ({e:?})"));
+        }
+    } else {
+        // Programs count on it. Whether it can be made matters only to those that use it.
+        let root = files.root();
+        if matches!(files.lookup(root, b"tmp"), Err(HostError::NotFound)) {
+            let _ = files.create(root, b"tmp", Kind::Folder, 0o1777);
+        }
     }
     let threads = match Threads::new(PID) {
         Ok(threads) => threads,
@@ -221,7 +233,10 @@ extern "C" fn begin(startup: u64) -> ! {
     // Where the name of the window server is.
     const RUNTIME_FOLDER: &[u8] = b"XDG_RUNTIME_DIR=/run";
     let window_server = [b"WAYLAND_DISPLAY=", WINDOW_SERVER].concat();
-    let mut env: Vec<&[u8]> = Vec::from([&b"PATH=/bin"[..], b"HOME=/", b"TERM=ansi"]);
+    let mut env: Vec<&[u8]> = match is_app {
+        true => app::ENVIRONMENT.into(),
+        false => Vec::from([&b"PATH=/bin"[..], b"HOME=/", b"TERM=ansi"]),
+    };
     if windows != 0 {
         // GTK 3 looks for no window server without the folder, although it does not need it, and Qt none
         // without the type.
@@ -258,6 +273,24 @@ extern "C" fn begin(startup: u64) -> ! {
         registers,
     );
     fail(&format!("this kernel cannot run Linux programs ({e:?})"))
+}
+
+/// The folders that all programs of the command see as one, from the word that the shell wrote about them.
+fn open_folders(word: &str, handles: [Option<Handle>; places::MOST]) -> Disk<FileService> {
+    let mut services = handles
+        .into_iter()
+        .map_while(|handle| handle.map(|handle| FileService(Endpoint(handle))));
+    let (Some((root, others)), Some(first)) = (places::read(word), services.next()) else {
+        fail("there is no folder for the program");
+    };
+    let mut files = Disk::new(first, root);
+    for place in others {
+        let (Some(place), Some(service)) = (place, services.next()) else {
+            fail("a folder for the program is missing");
+        };
+        files.add_place(place.name.as_bytes(), service, place.root, place.to_read);
+    }
+    files
 }
 
 /// glibc tries this call first, and then an older one that does the same.

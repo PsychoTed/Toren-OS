@@ -24,6 +24,7 @@ use libtoren::{
     rights, window,
 };
 use linux_image::input::{Input, Mode};
+use linux_image::places::{GRANTS, MOST};
 use toren_linux::shared::{Member, is_in_memory};
 use toren_linux::{
     Bases, Clock, CounterClock, Exception, ExtendedState, Host, HostError, NetSocket, Network,
@@ -37,11 +38,14 @@ const MAX_READ_ONLY: u64 = 1 << 20;
 /// What a process can have (docs/MEMORY.md).
 const MEMORY: u64 = 64 << 20;
 
+/// In the order of [`linux_image::places::GRANTS`], the first ones.
+pub type Folders = [Option<Handle>; MOST];
+
 /// What every program of the group has, by handles that only mean something in its own process.
 #[derive(Clone, Copy)]
 pub struct Capabilities {
-    /// The folder that is the program's `/`.
-    pub files: Handle,
+    /// The folder that is the program's `/`, and those in it.
+    pub files: Folders,
     /// The right to turn pages into code (`new-code`, ADR-0047).
     pub new_code: Handle,
     /// The right to make copies of this process (`copier`, ADR-0050).
@@ -312,11 +316,12 @@ impl Toren {
             requests,
             // The network service raises it too.
             pass("wake", wake.handle(), rights::SEND | rights::RECEIVE),
-            pass("files", files, rights::SEND),
             pass("new-code", new_code, rights::EXECUTE),
             pass("copier", copier, rights::EXECUTE),
             pass("input", input, page),
         ]);
+        let files = GRANTS.into_iter().zip(files);
+        grants.extend(files.filter_map(|(name, files)| Some(pass(name, files?, rights::SEND))));
         grants.extend(console.map(|console| pass("console", console, rights::WRITE)));
         let net = self.net.service();
         grants.extend(net.map(|net| pass("net", net, rights::SEND)));
@@ -338,14 +343,20 @@ impl Toren {
     /// In the copy: use the handles that it got.
     /// `sockets`: those for the network that its program holds.
     pub fn become_copy(&mut self, pid: u32, sockets: &[NetSocket]) -> Result<(), Error> {
-        let [service, wake, files, new_code, copier, input, others @ ..] = &HANDLES;
+        let [service, wake, new_code, copier, input, others @ ..] = &HANDLES;
         let handle = |at: &AtomicU32| Handle::from_raw(at.load(Ordering::Relaxed));
         let mut others = others.iter().map(handle);
         let mut next = |had: Option<Handle>| had.and_then(|_| others.next()).transpose();
+        let mut files = self.capabilities.files;
+        for files in &mut files {
+            if files.is_some() {
+                *files = Some(next(*files)?.ok_or(Error::InvalidHandle)?);
+            }
+        }
         let console = next(self.capabilities.console)?;
         let net = next(self.net.service())?;
         self.capabilities = Capabilities {
-            files: handle(files)?,
+            files,
             new_code: handle(new_code)?,
             copier: handle(copier)?,
             input: handle(input)?,
@@ -386,7 +397,6 @@ impl Toren {
         } else {
             writable.into()
         };
-        let service = FileService(Endpoint(self.capabilities.files));
         let mut at = range.start;
         while at < range.end {
             let offset = file.offset(at);
@@ -399,7 +409,8 @@ impl Toren {
                     .memory(file.node, offset, wanted, writable)?
             } else {
                 let start = offset - offset % PART;
-                (start, PART, service.part(file.node, start, access)?)
+                let (service, node) = self.shared.files().service_of(file.node)?;
+                (start, PART, service.part(node, start, access)?)
             };
             let within = offset - start;
             let len = (size - within).min(range.end - at);
