@@ -6,6 +6,7 @@
 //! [`Group`]. A host puts it where all its programs can reach it (on Toren in a service), and gives each
 //! program a [`Member`], which turns what the library asks the host into messages for the group.
 
+mod confined;
 mod group;
 mod member;
 mod memory;

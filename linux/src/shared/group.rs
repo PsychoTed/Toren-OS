@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use super::confined;
 use super::memory::{Memories, Memory, is_in_memory};
 use super::windows::Windows;
 use super::wire::{Call, Wire};
@@ -52,11 +53,11 @@ pub struct Group<F, M> {
     /// Files that are not among the host's.
     pub(super) memories: Memories<M>,
     pub(super) pipes: PipeTable,
-    programs: ProgramTable,
+    pub(super) programs: ProgramTable,
     terminal: Terminal,
     /// The process of each program that runs.
     places: BTreeMap<u32, u32>,
-    processes: BTreeMap<u32, Process>,
+    pub(super) processes: BTreeMap<u32, Process>,
     next_process: u32,
     /// How many capabilities the host has for all of this.
     capabilities: usize,
@@ -66,7 +67,11 @@ pub struct Group<F, M> {
 }
 
 #[derive(Default)]
-struct Process {
+pub(super) struct Process {
+    /// The process that it was started from.
+    maker: Option<u32>,
+    /// If it is confined (ADR-0063): what it may do with its files. Never `None` again.
+    pub(super) confined: Option<confined::Files>,
     /// How often it holds each thing.
     holds: BTreeMap<Hold, u32>,
     /// It wants to be woken when one of these is different, unless it hears that in an answer.
@@ -118,7 +123,7 @@ impl Touched {
 }
 
 impl Process {
-    fn has(&self, hold: Hold) -> Result<(), BadRequest> {
+    pub(super) fn has(&self, hold: Hold) -> Result<(), BadRequest> {
         self.holds
             .contains_key(&hold)
             .then_some(())
@@ -152,6 +157,15 @@ impl Process {
     fn add_all(&mut self, passed: &[Passed]) {
         let holds = passed.iter().flat_map(|passed| passed.0.holds());
         holds.for_each(|hold| self.add(hold));
+        self.confined
+            .iter_mut()
+            .for_each(|files| files.received(passed));
+    }
+
+    fn forget_files(&mut self) {
+        if let Some(files) = &mut self.confined {
+            files.keep_held(&self.holds);
+        }
     }
 
     fn add_connection(&mut self, connection: &Connection) {
@@ -181,6 +195,13 @@ impl Process {
 
     fn may_ask(&self, source: Source) -> Result<(), BadRequest> {
         match source {
+            Source::ListenerChanged(listener, _) if self.confined.is_some() => {
+                self.has(Hold::Listener(listener))
+            }
+            Source::Unlocked(file, lock) if self.confined.is_some() => {
+                self.has(Hold::Node(file))?;
+                self.has_file_of(lock.owner)
+            }
             Source::PipeReadable(pipe)
             | Source::PipeWritable(pipe)
             | Source::PipeChanged(pipe, ..) => self.has_pipe(pipe),
@@ -471,10 +492,11 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         self.memories.is_empty()
     }
 
-    /// Whether there is a process with this number, or will be: [`Call::Fork`] and [`Call::MoveOut`] make the
-    /// number first.
-    pub fn has_process(&self, process: u32) -> bool {
-        self.processes.contains_key(&process)
+    /// Whether `maker` made the process `new`, which may not have started: [`Call::Fork`] and [`Call::MoveOut`]
+    /// make the number first. Only `maker` may get the way for `new` to ask, or it could ask as another's child.
+    pub fn has_made(&self, maker: u32, new: u32) -> bool {
+        let new = self.processes.get(&new);
+        new.is_some_and(|new| new.maker == Some(maker))
     }
 
     /// How many different things the process holds.
@@ -494,9 +516,14 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         len: u64,
         writable: bool,
     ) -> Result<(u64, u64, &mut M), HostError> {
-        let holds = self.processes.get(&process).map(|own| &own.holds);
-        if !holds.is_some_and(|holds| holds.contains_key(&Hold::Node(file))) {
-            return Err(HostError::NotFound);
+        let own = self.processes.get(&process);
+        let own = own.filter(|own| own.has(Hold::Node(file)).is_ok());
+        let confined = &own.ok_or(HostError::NotFound)?.confined;
+        if confined
+            .as_ref()
+            .is_some_and(|files| !files.may_map(file, writable))
+        {
+            return Err(HostError::Denied);
         }
         self.memories().map(file, at, len, writable)
     }
@@ -520,6 +547,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             } => {
                 let node = memories.create(Some(process), permissions, seals, now);
                 own.add(Hold::Node(node));
+                own.confined.iter_mut().for_each(|files| files.made(node));
                 Ok::<_, HostError>(node).put(out);
             }
             Call::Seals { file } => memories.seals(file).put(out),
@@ -650,6 +678,10 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         call: Call<'_>,
         out: &mut Vec<u8>,
     ) -> Result<(), BadRequest> {
+        // First, so that nothing is answered before it is allowed.
+        let Some(call) = self.answer_confined(process, pid, call, out)? else {
+            return Ok(());
+        };
         let Some(call) = self.answer_memory(process, call, out)? else {
             return Ok(());
         };
@@ -716,6 +748,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             }
             Call::Release(hold) => {
                 own.remove(hold)?;
+                own.forget_files();
                 self.release(hold);
             }
             Call::Open { flags, file } => {
@@ -821,6 +854,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 if !matches!(written, Ok(Some(_))) {
                     holds.into_iter().for_each(|hold| own.add(hold));
                 }
+                own.forget_files();
                 written.put(out);
             }
             Call::Peek { pipe, len } => {
@@ -1028,8 +1062,11 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                     files.open_files().locks.release_program(pid);
                     self.programs.forget(pid);
                 }
-                let holds = self.processes.remove(&place).unwrap_or_default().holds;
-                let own = self.process(process);
+                let child = self.processes.remove(&place).unwrap_or_default();
+                let (holds, own) = (child.holds, self.process(process));
+                if let (Some(files), Some(more)) = (&mut own.confined, child.confined) {
+                    files.take_back(more);
+                }
                 for (hold, count) in holds {
                     (0..count).for_each(|_| own.add(hold));
                 }
@@ -1059,6 +1096,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             }
             Call::Terminal => self.terminal.put(out),
             Call::SetTerminal { terminal } => self.terminal = terminal,
+            Call::Confine { files } => self.confine(process, files)?,
             Call::WakeMe => {
                 let answers = BTreeMap::new();
                 own.asked = Some(Asked { pid, answers });
@@ -1070,9 +1108,15 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
     fn new_process(&mut self, from: u32, holds: Vec<Hold>) -> Result<u32, BadRequest> {
         let number = self.next_process;
         self.next_process = number.checked_add(1).ok_or(BadRequest)?;
-        self.process(from).remove_all(&holds)?;
+        let from_process = self.process(from);
+        from_process.remove_all(&holds)?;
+        let confined = from_process.confined.clone();
+        // A number that is used for another file later must not come with the rights to this one.
+        from_process.forget_files();
         let new = self.process(number);
+        (new.maker, new.confined) = (Some(from), confined);
         holds.into_iter().for_each(|hold| new.add(hold));
+        new.forget_files();
         Ok(number)
     }
 

@@ -248,7 +248,7 @@ impl Service {
             REST => answer.len = place.fetch(reply),
             ACCESS => {
                 let (new, _) = number(payload)?;
-                if !self.group.has_process(new) || self.places.contains_key(&new) {
+                if !self.group.has_made(process, new) || self.places.contains_key(&new) {
                     return None;
                 }
                 let wake = Notification::create().ok()?;

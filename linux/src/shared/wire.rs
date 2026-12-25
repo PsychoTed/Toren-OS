@@ -239,6 +239,7 @@ structures! {
     Open { object flags shared listing }
     Socket { name listener connection flow lost named }
     Location { root steps }
+    FileAccess { file read write }
 }
 
 variants! {
@@ -370,6 +371,7 @@ variants! {
         84 Stop(signal: signal)
         85 NameWriters(pipe: pipe, named: named)
         86 Look(pipes: pipes, counters: counters)
+        87 Confine(files: files)
     }
 }
 
@@ -453,6 +455,14 @@ impl<'a> Wire<'a> for Object {
             _ => return None,
         })
     }
+}
+
+/// For [`Call::Confine`].
+#[derive(Clone, Copy, Debug)]
+pub struct FileAccess {
+    pub file: Node,
+    pub read: bool,
+    pub write: bool,
 }
 
 /// What a program asks its group: mostly [`Files`](crate::Files), [`Pipes`](crate::Pipes) and
@@ -772,4 +782,9 @@ pub enum Call<'a> {
         file: Node,
         seals: u32,
     }, // Result<()>
+    /// Confine this process for good, and all that it starts from now on ([`confined`](super::confined)). It may go on
+    /// using these files, which it holds. No answer.
+    Confine {
+        files: Vec<FileAccess>,
+    },
 }
