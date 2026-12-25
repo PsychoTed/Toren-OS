@@ -62,6 +62,7 @@ pub use host::{
     Status, Stream, Target, WINDOW_SERVER,
 };
 pub use memory::{AddressSpace, Mapping, Range, SharedFile};
+pub use namespaces::Namespaces;
 pub use network::{NetError, NetSocket, NetState, Network, Phase, Remote, Transport};
 pub use process::{Config, LoadError, Outcome, Process, Program, Registers, Start};
 pub use signal_calls::Fault;

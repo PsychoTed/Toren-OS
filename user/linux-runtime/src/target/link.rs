@@ -17,8 +17,8 @@ use libtoren::{
 };
 use toren_linux::shared::{Channel, Member, add_entry, enter, is_in_memory, is_system};
 use toren_linux::{
-    About, Children, Entry, Files, HostError, Info, Kind, Known, Lock, LockOwner, Metadata, News,
-    Node, OpenFile, OpenState, Opened, Processes, Session, Status, Target,
+    About, Children, Entry, Files, HostError, Info, Kind, Known, Lock, LockOwner, Metadata,
+    Namespaces, News, Node, OpenFile, OpenState, Opened, Processes, Session, Status, Target,
 };
 
 const PROTOCOL: u16 = 0x4C58;
@@ -502,15 +502,15 @@ impl Processes for Shared {
 
 /// The program becomes two.
 impl Shared {
-    /// The numbers of the new program and its process, which holds the same as this program. `first` as in
-    /// [`Processes::borrow`].
+    /// The numbers of the new program and its process, which holds the same as this program. `new` from
+    /// [`toren_linux::Process::new_namespaces`].
     pub fn fork(
         &mut self,
         holds: Vec<toren_linux::Hold>,
-        first: bool,
+        new: Namespaces,
     ) -> Result<(u32, u32), HostError> {
         self.alone = false;
-        self.member.fork(holds, first)
+        self.member.fork(holds, new)
     }
 
     /// There is no process for the child from [`Shared::fork`].

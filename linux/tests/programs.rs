@@ -645,7 +645,7 @@ fn namespaces_for_users() {
         // What takes something away from a program on Linux must not seem to work here.
         let expected = "\
             -- NEWNS\nno child: -22\nunshare -22\n\
-            -- NEWNET\nno child: -22\nunshare -22\n\
+            -- NEWIPC\nno child: -22\nunshare -22\n\
             -- both\nno child: -22\nunshare -22\n\
             -- chroot\ncapget 0 [ffffffff, ffffffff, 0, 1ff, 1ff, 0]\nchroot: -2\nchroot: -1\nended true 0\n\
             seccomp: -22\nPR_SET_SECCOMP: -22\n";

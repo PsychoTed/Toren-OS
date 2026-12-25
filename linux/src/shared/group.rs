@@ -25,6 +25,8 @@ const FOR_PROCESSES: usize = 16;
 /// Of what a program tells about itself, for hosts with little memory.
 const MAX_NAME: usize = 15;
 const MAX_PATH: usize = 4096;
+/// The longest name of a socket: `sun_path` in `struct sockaddr_un`.
+const MAX_ADDRESS: usize = 108;
 /// What is kept of what a process waits for. A program that waits for more is woken by everything.
 const MAX_ANSWERS: usize = 1 << 14;
 /// The device number of `/dev/console`.
@@ -72,6 +74,8 @@ pub(super) struct Process {
     maker: Option<u32>,
     /// If it is confined (ADR-0063): what it may do with its files. Never `None` again.
     pub(super) confined: Option<confined::Files>,
+    /// The process that was the first in its namespace for the network, 0 if that is the one in which all are.
+    network: u32,
     /// How often it holds each thing.
     holds: BTreeMap<Hold, u32>,
     /// It wants to be woken when one of these is different, unless it hears that in an answer.
@@ -191,6 +195,22 @@ impl Process {
             }
         }
         Ok(())
+    }
+
+    /// Abstract names are different ones in each namespace for the network.
+    fn address(&self, address: Address) -> Result<Address, BadRequest> {
+        let Address::Name(mut name) = address else {
+            return Ok(address);
+        };
+        if name.len() > MAX_ADDRESS {
+            return Err(BadRequest);
+        }
+        if self.network != 0 {
+            // Longer than any that a program can choose.
+            name.resize(MAX_ADDRESS, 0);
+            name.extend_from_slice(&self.network.to_le_bytes());
+        }
+        Ok(Address::Name(name))
     }
 
     fn may_ask(&self, source: Source) -> Result<(), BadRequest> {
@@ -905,7 +925,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 if address == Address::WindowServer {
                     return Err(BadRequest);
                 }
-                let listener = pipes.bind(address, flow);
+                let listener = pipes.bind(own.address(address)?, flow);
                 listener.iter().for_each(|l| own.add(Hold::Listener(*l)));
                 listener.put(out);
             }
@@ -927,7 +947,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 flow,
                 from,
             } => {
-                let connected = pipes.connect(&address, flow, from);
+                let connected = pipes.connect(&own.address(address)?, flow, from);
                 if let Ok(Connect::Done(connection)) = &connected {
                     own.add_connection(connection);
                 }
@@ -1044,7 +1064,11 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 child.put(out);
             }
             Call::End { status } => self.end(pid, status),
-            Call::Fork { holds, first } => {
+            Call::Fork {
+                holds,
+                first,
+                network,
+            } => {
                 if !self.has_room_for_process() {
                     Err::<(u32, u32), _>(HostError::NoMemory).put(out);
                     return Ok(());
@@ -1058,6 +1082,9 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 };
                 let place = self.new_process(process, holds)?;
                 self.places.insert(child, place);
+                if network {
+                    self.process(place).network = place;
+                }
                 Ok((child, place)).put(out);
             }
             Call::UndoFork { child } => {
@@ -1119,10 +1146,11 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         let from_process = self.process(from);
         from_process.remove_all(&holds)?;
         let confined = from_process.confined.clone();
+        let network = from_process.network;
         // A number that is used for another file later must not come with the rights to this one.
         from_process.forget_files();
         let new = self.process(number);
-        (new.maker, new.confined) = (Some(from), confined);
+        (new.maker, new.confined, new.network) = (Some(from), confined, network);
         holds.into_iter().for_each(|hold| new.add(hold));
         new.forget_files();
         Ok(number)

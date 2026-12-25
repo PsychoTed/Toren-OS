@@ -5,7 +5,7 @@
 use crate::calls::{Reply, int, short_name};
 use crate::files::Hold;
 use crate::memory::{AddressSpace, Mapping, PAGE};
-use crate::namespaces::{New, wanted};
+use crate::namespaces::{Namespaces, wanted};
 use crate::paths::{Found, Location, allowed, resolve};
 use crate::process::{ARGUMENT_SHARE, Contents, Loadable, Texts, joined};
 use crate::signals::{Detail, Info};
@@ -43,7 +43,7 @@ pub struct Fork {
     /// Where a zero goes when the child ends.
     clear: u64,
     /// The namespaces that the child gets.
-    new: New,
+    new: Namespaces,
 }
 
 /// A program that lent its memory to its child, as it was at that moment.
@@ -209,9 +209,15 @@ impl Process {
             borrows = shares == spawn;
             let new = wanted(flags)?;
             { self.rights }.enter(new)?;
+            // The network is the process's, which such a child does not have for itself.
+            if new.network && borrows {
+                return Err(Errno::EINVAL);
+            }
             let tids =
                 raw::CLONE_PARENT_SETTID | raw::CLONE_CHILD_SETTID | raw::CLONE_CHILD_CLEARTID;
-            if shares == raw::CLONE_VM || flags & !(spawn | tids | raw::CSIGNAL | New::FLAGS) != 0 {
+            if shares == raw::CLONE_VM
+                || flags & !(spawn | tids | raw::CSIGNAL | Namespaces::FLAGS) != 0
+            {
                 return Err(Errno::ENOSYS);
             }
             // A child that tells its parent by another signal, or by none.
@@ -808,10 +814,11 @@ impl Process {
         Ok(self.shown(pid).into())
     }
 
-    /// After [`Outcome::Fork`]: whether the child is the first of a new namespace for numbers, for
-    /// [`Processes::borrow`](crate::Processes::borrow) and what a host has like it for copies.
-    pub fn child_is_first(&self) -> bool {
-        self.fork.new.numbers
+    /// After [`Outcome::Fork`]: the child's new namespaces. The host makes those for numbers, as in
+    /// [`Processes::borrow`](crate::Processes::borrow), and those for the network: the child gets none, not even the
+    /// sockets for it that are open.
+    pub fn new_namespaces(&self) -> Namespaces {
+        self.fork.new
     }
 
     /// The program's memory, for a host that has to copy it.

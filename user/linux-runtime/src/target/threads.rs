@@ -355,10 +355,10 @@ pub fn go_on(place: usize, number: u64, registers: &mut Registers) {
     };
     let pid = start.pid();
     let sockets = match &start {
-        Start::Child(_) => process.sockets(),
+        Start::Child { .. } => process.sockets(),
         Start::Program(_, spawn) => spawn.sockets(),
     };
-    if let Err(e) = host.become_copy(pid, &sockets) {
+    if let Err(e) = host.become_copy(&start, &sockets) {
         fail(&alloc::format!(
             "a copy of the program cannot start ({e:?})"
         ));
@@ -370,7 +370,7 @@ pub fn go_on(place: usize, number: u64, registers: &mut Registers) {
     let fs = unsafe { (*area(place)).bases.fs };
     let mut outcome = Outcome::Continue;
     match start {
-        Start::Child(_) => {
+        Start::Child { .. } => {
             // SAFETY: the runtime does not use FS.
             if unsafe { libtoren::thread_set_base(0, fs) }.is_err() {
                 fail("a copy of the program cannot start");
@@ -534,11 +534,13 @@ impl Runtime {
     /// A copy of the process for the program's new child.
     fn fork(&mut self, registers: &mut Registers) -> Outcome {
         let Runtime { process, host, .. } = self;
+        let new = process.new_namespaces();
         let child = host
             .shared
-            .fork(process.holds(), process.child_is_first())
+            .fork(process.holds(), new)
             .and_then(|(pid, place)| {
-                host.copy(place, Start::Child(pid), process.sockets())
+                let network = !new.network;
+                host.copy(place, Start::Child { pid, network }, process.sockets())
                     .inspect_err(|_| host.shared.undo_fork(pid, place))
                     .map(|()| pid)
             });

@@ -7,9 +7,9 @@ use crate::files::Hold;
 use crate::{
     About, Address, Children, Connect, Connection, Counter, CounterState, End, Entry, FileEvent,
     Files, Flow, HostError, Info, Kind, Known, Listener, ListenerState, Lock, LockOwner, Metadata,
-    News, Node, OpenFile, OpenState, Opened, PairChange, PairNumber, PairState, Passed, Peer, Pipe,
-    PipeState, Pipes, Processes, Received, Session, Side, Source, Status, Target, Terminal, Timer,
-    Watcher, WatcherState, Watching,
+    Namespaces, News, Node, OpenFile, OpenState, Opened, PairChange, PairNumber, PairState, Passed,
+    Peer, Pipe, PipeState, Pipes, Processes, Received, Session, Side, Source, Status, Target,
+    Terminal, Timer, Watcher, WatcherState, Watching,
 };
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
@@ -181,11 +181,17 @@ impl<C: Channel> Member<C> {
     }
 
     /// A child in a process of its own, which gets these of what this one holds. Returns the numbers of the
-    /// program and of the process. `first` as in [`Processes::borrow`]. After an error in starting it, call
+    /// program and of the process. `new` from
+    /// [`Process::new_namespaces`](crate::Process::new_namespaces). After an error in starting it, call
     /// [`Member::undo_fork`].
-    pub fn fork(&mut self, holds: Vec<Hold>, first: bool) -> Result<(u32, u32), HostError> {
+    pub fn fork(&mut self, holds: Vec<Hold>, new: Namespaces) -> Result<(u32, u32), HostError> {
         self.share_all();
-        self.ask(&Call::Fork { holds, first })
+        let (first, network) = (new.numbers, new.network);
+        self.ask(&Call::Fork {
+            holds,
+            first,
+            network,
+        })
     }
 
     /// The child from [`Member::fork`] does not come to be.

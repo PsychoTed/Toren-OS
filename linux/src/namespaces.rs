@@ -8,7 +8,8 @@
 //! capabilities" can do what it could before.
 //!
 //! Those for the numbers of programs are real: whoever keeps the programs ([`Processes`](crate::Processes)) decides whom a
-//! program can name. Here are only the numbers that it sees. The other kinds are refused until Toren really does what they promise
+//! program can name. Here are only the numbers that it sees. So are those for the network: a child does not get its parent's
+//! network from the host. The other kinds are refused until Toren really does what they promise
 //! (ADR-0063, point 2), so that no program believes in a lock that is not there.
 
 use crate::calls::{Reply, int};
@@ -31,11 +32,8 @@ const UNUSED: u32 = i32::MAX as u32;
 const MAX_DEPTH: u32 = 32;
 
 /// The kinds that are not there. A program without them is not less locked in than it asked for: it gets an error.
-const OTHER_NAMESPACES: u32 = raw::CLONE_NEWNS
-    | raw::CLONE_NEWCGROUP
-    | raw::CLONE_NEWUTS
-    | raw::CLONE_NEWIPC
-    | raw::CLONE_NEWNET;
+const OTHER_NAMESPACES: u32 =
+    raw::CLONE_NEWNS | raw::CLONE_NEWCGROUP | raw::CLONE_NEWUTS | raw::CLONE_NEWIPC;
 
 /// Whom the numbers of users or groups are for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -105,11 +103,11 @@ impl Rights {
 
     /// Get the rights in these new namespaces. All but the first kind are only for administrators, who a program can be with
     /// a new one of that at the same time.
-    pub fn enter(&mut self, new: New) -> Result<(), Errno> {
+    pub fn enter(&mut self, new: Namespaces) -> Result<(), Errno> {
         if new.users {
             self.new_users()?;
         }
-        if new.numbers && !self.is_administrator() {
+        if (new.numbers || new.network) && !self.is_administrator() {
             return Err(Errno::EPERM);
         }
         Ok(())
@@ -213,27 +211,30 @@ impl Rights {
     }
 }
 
-/// The new namespaces that a program asks for.
+/// The new namespaces that a child gets.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct New {
+pub struct Namespaces {
     pub users: bool,
     /// For the numbers of programs: the child gets the number 1, and can name nobody but those that it starts.
     pub numbers: bool,
+    /// The child has no network, and does not find the sockets that others have named without a file.
+    pub network: bool,
 }
 
-impl New {
-    pub const FLAGS: u32 = raw::CLONE_NEWUSER | raw::CLONE_NEWPID;
+impl Namespaces {
+    pub(crate) const FLAGS: u32 = raw::CLONE_NEWUSER | raw::CLONE_NEWPID | raw::CLONE_NEWNET;
 }
 
 /// What these flags of `clone` or `unshare` ask for.
-pub(crate) fn wanted(flags: u32) -> Result<New, Errno> {
+pub(crate) fn wanted(flags: u32) -> Result<Namespaces, Errno> {
     if flags & OTHER_NAMESPACES != 0 {
         // As from a Linux that was built without them.
         return Err(Errno::EINVAL);
     }
-    Ok(New {
+    Ok(Namespaces {
         users: flags & raw::CLONE_NEWUSER != 0,
         numbers: flags & raw::CLONE_NEWPID != 0,
+        network: flags & raw::CLONE_NEWNET != 0,
     })
 }
 
