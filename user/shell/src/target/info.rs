@@ -1831,7 +1831,8 @@ struct EventField<'a> {
 /// The fields of an event record.
 fn fields<'a>(r: &Record<'a>) -> impl Iterator<Item = EventField<'a>> {
     let r = *r;
-    (0..usize::from(r.u16(6)).min(4)).map(move |i| {
+    // Six is the most that the kernel has room for (`event::MAX_FIELDS`).
+    (0..usize::from(r.u16(6)).min(6)).map(move |i| {
         let at = 24 + 32 * i;
         let key = name(&EVENT_KEYS, u64::from(r.u16(at)).wrapping_sub(1));
         let value = match r.u16(at + 2) {
