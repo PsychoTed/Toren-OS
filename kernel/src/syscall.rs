@@ -144,6 +144,9 @@ pub fn capture_drain() -> alloc::vec::Vec<u8> {
     CAPTURE.lock().as_mut().map(core::mem::take).unwrap_or_default()
 }
 
+/// Its frame lies under everything a system call does, on a kernel stack of 16 KiB (`sched::STACK_PAGES`).
+/// The handlers with much on the stack are therefore `#[inline(never)]`: inlined, all of them would
+/// count for every call. tests/check-kernel-stack.py measures it in the kernel that ships.
 pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
     match nr {
         SYS_ABI_VERSION => (OK, (ABI_MAJOR << 32) | ABI_MINOR),

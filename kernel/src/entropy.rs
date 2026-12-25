@@ -52,21 +52,26 @@ pub fn init() -> Quality {
 }
 
 fn seeded(state: &mut Option<State>) -> &mut State {
-    state.get_or_insert_with(|| {
-        let mut h = Blake2s256::new();
-        h.update(b"toren-os entropy seed v1");
-        let mut words = [0u64; SEED_WORDS];
-        let hw = crate::arch::hw_seed(&mut words);
-        for w in &words[..hw] {
-            h.update(&w.to_le_bytes());
-        }
-        wipe(&mut words);
-        jitter(&mut h);
-        h.update(&crate::arch::monotonic_ns().to_le_bytes());
-        let key = h.finalize().into();
-        let quality = if hw > 0 { Quality::Hardware } else { Quality::JitterOnly };
-        State { key, quality }
-    })
+    state.get_or_insert_with(first_state)
+}
+
+/// Not inlined: `jitter` has a 4 KiB table on the stack, which must not be in the frame of every [`fill`].
+#[cold]
+#[inline(never)]
+fn first_state() -> State {
+    let mut h = Blake2s256::new();
+    h.update(b"toren-os entropy seed v1");
+    let mut words = [0u64; SEED_WORDS];
+    let hw = crate::arch::hw_seed(&mut words);
+    for w in &words[..hw] {
+        h.update(&w.to_le_bytes());
+    }
+    wipe(&mut words);
+    jitter(&mut h);
+    h.update(&crate::arch::monotonic_ns().to_le_bytes());
+    let key = h.finalize().into();
+    let quality = if hw > 0 { Quality::Hardware } else { Quality::JitterOnly };
+    State { key, quality }
 }
 
 /// Times `JITTER_SAMPLES` short memory walks. The walk's indices depend on the previous delta, so

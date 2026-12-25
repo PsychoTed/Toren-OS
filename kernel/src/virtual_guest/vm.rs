@@ -673,6 +673,7 @@ fn vm(process: &crate::process::Process, value: u64, right: u32) -> Result<TryAr
 }
 
 /// `vm_create(creator, description)`: a handle to a new VM. The clock's speed goes into the description.
+#[inline(never)] // its own stack frame: see `syscall::dispatch`
 pub fn sys_create([creator, at, rest @ ..]: [u64; 6]) -> (u64, u64) {
     answer((|| {
         let process = crate::sched::current_process().ok_or(NOT_SUPPORTED)?;
@@ -694,6 +695,7 @@ pub fn sys_create([creator, at, rest @ ..]: [u64; 6]) -> (u64, u64) {
 }
 
 /// `vm_run(vm, exit)`: the calling thread is the guest's CPU until something needs the program.
+#[inline(never)] // its own stack frame: see `syscall::dispatch`
 pub fn sys_run([value, at, rest @ ..]: [u64; 6]) -> (u64, u64) {
     answer((|| {
         let process = crate::sched::current_process().ok_or(NOT_SUPPORTED)?;

@@ -260,6 +260,7 @@ impl Out {
 /// that fit into `buf` (`len` bytes); value = bytes the full answer needs.
 /// `arg` is a pid for [`CAPS`] (0 = every process), a line number for [`SYSTEM_LOG`] and
 /// [`HARDWARE_LOG`], and 0 otherwise.
+#[inline(never)] // its own stack frame: see `syscall::dispatch`
 pub fn sys_call(args: [u64; 6]) -> (u64, u64) {
     let [handle, kind, buf, len, arg, rest] = args;
     if rest != 0 || (!matches!(kind, CAPS | SYSTEM_LOG | HARDWARE_LOG) && arg != 0) || !(MEMORY..=TOTALS).contains(&kind) {
