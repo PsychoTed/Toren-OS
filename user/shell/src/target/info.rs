@@ -1317,7 +1317,11 @@ impl Shell {
             self.status_line(Msg::SecIommu, iommu == Iommu::On, format_args!("{state}"));
         } else {
             let word = self.t(Msg::SecIommuStopped);
-            self.status_line(Msg::SecIommu, false, format_args!("{state}; {word}: {stopped}"));
+            self.status_line(
+                Msg::SecIommu,
+                false,
+                format_args!("{state}; {word}: {stopped}"),
+            );
         }
         let tier = self.t(security_tier(iommu));
         self.status_line(Msg::SecTier, false, format_args!("{tier}"));
@@ -1697,7 +1701,10 @@ impl Shell {
         let mut answer = (Iommu::Missing, 0);
         self.info(kind::IOMMU, 0, |_, records, _| {
             let units = records.clone().filter(|r| r.tag == 2).count();
-            let on = records.clone().filter(|r| r.tag == 2 && r.u8(7) == 1).count();
+            let on = records
+                .clone()
+                .filter(|r| r.tag == 2 && r.u8(7) == 1)
+                .count();
             let state = match on {
                 _ if units == 0 => Iommu::Missing,
                 0 => Iommu::Off,
@@ -1721,7 +1728,10 @@ impl Shell {
             self,
             "IOMMU     {}, {} of {} unit(s) on, {} reserved range(s), {} KiB tables{}{}\n",
             if intel { "Intel VT-d" } else { "AMD-Vi" },
-            records.clone().filter(|r| r.tag == 2 && r.u8(7) == 1).count(),
+            records
+                .clone()
+                .filter(|r| r.tag == 2 && r.u8(7) == 1)
+                .count(),
             records.clone().filter(|r| r.tag == 2).count(),
             records.clone().filter(|r| r.tag == 3).count(),
             summary.u64(16) * 4,

@@ -1004,7 +1004,10 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         ),
         Msg::SecIommu => ("IOMMU (protection against DMA)", "IOMMU (skydd mot DMA)"),
         Msg::SecIommuOff => ("found, off (see hwinfo)", "finns, av (se hwinfo)"),
-        Msg::SecIommuPartly => ("on for some devices (see hwinfo)", "på för en del enheter (se hwinfo)"),
+        Msg::SecIommuPartly => (
+            "on for some devices (see hwinfo)",
+            "på för en del enheter (se hwinfo)",
+        ),
         Msg::SecIommuStopped => ("stopped accesses", "stoppade åtkomster"),
         Msg::SecIommuNone => ("not found", "saknas"),
         Msg::SecTier => ("Security tier (ADR-0026)", "Säkerhetsnivå (ADR-0026)"),
