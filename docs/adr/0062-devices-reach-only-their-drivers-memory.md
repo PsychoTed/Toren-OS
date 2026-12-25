@@ -35,6 +35,11 @@ The kernel turns the IOMMU on once, after PCI enumeration and before the first d
 device without a domain reaches no memory at all, also one that the firmware left running and one that is plugged in later.
 There is no mode where unknown devices pass through.
 
+On Intel an empty table blocks. **On AMD it is the other way round:** an entry that is not filled in lets the device through without
+translation, and its interrupts too [10, tables 8 and 9]. So on AMD every entry is written as "blocked" before the unit is turned on, and
+a device that is detached goes back to that and never to an empty entry. Devices past the end of the table are refused by the
+hardware [10, section 2.2.2], so a short table is safe.
+
 Two exceptions, both decided by the kernel and both written in the log:
 
 - **Memory that the firmware reserves for a device** (Intel RMRR, AMD IVMD). The specifications want such ranges to stay
@@ -92,15 +97,18 @@ quirks cause some on real machines.
 The IOMMU knows a device by its number on the PCI bus. Behind an older PCI bridge all devices share one number, and devices behind the
 same switch, or functions of one chip, may reach each other without passing the IOMMU.
 
-- **Same number:** only one of them can be assigned at a time.
+- **Same number:** only one of them can be assigned at a time, and both its own number and the bridge's get the same domain,
+  since requests can arrive with either [9, section 3.12.1].
 - **May reach each other:** Toren's own drivers may still have one each, and the log names the group. They are protected from the
   kernel's side, but not from each other.
 - **For a virtual machine** the whole group must be free and go with it, or the answer is no.
 
 ### 7. Machines without an IOMMU, or with one that does not work
 
-They work as today and install as today (ADR-0026). `security` and `hwinfo` give the reason in one of these forms: the processor has none; it is
-turned off in the firmware setup; it was found but could not be started, and why. A unit that cannot be started is turned
+They work as today and install as today (ADR-0026). `security` and `hwinfo` give the reason: none was found;
+the firmware asks for it to be left off
+(`DMA_REMAP_OPT_OUT` in Intel's table, new in 2026 [9, section 8.1]), which Toren respects; it was found but could not be started, and why. If the processor has one and the table
+is missing, the text says that it may be turned off in the firmware setup. A unit that cannot be started is turned
 off again, and only its devices lose the protection; the status then says "partly". The boot option `iommu=off` is for machines
 where the firmware's tables are wrong, and is shown the same way.
 
@@ -111,7 +119,7 @@ Lending a card to a virtual machine is refused without both DMA protection and i
 
 ### 8. Tables from the firmware are untrusted input
 
-DMAR and IVRS are parsed once into fixed-size records, with checksum, length and range checks, and what is skipped is logged
+DMAR and IVRS are parsed once into lists with an upper limit, with checksum, length and range checks, and what is skipped is logged
 ([CONTRIBUTING.md](../../CONTRIBUTING.md) rule 9). The IOMMU's own registers join the addresses that no driver may map.
 
 ### 9. Where the code goes
@@ -200,11 +208,17 @@ What the processor supports, according to Intel's own pages on 2026-12-25. The f
 - Wrong firmware tables can stop a device that works today. For that there is the log and `iommu=off`.
 - Two hardware designs give two sets of code to keep right.
 
-## To be checked against the specifications before each step
+## Checked against the specifications
 
-The current versions are Intel's 5.20 (April 2026) [9] and AMD's 3.10 (February 2025) [10]. Only their first parts could be read when this
-was written. These points come from general knowledge and must be read there first: the exact order for turning a unit on, which chips need the
-CPU cache emptied by hand, what AMD does with device numbers past the end of a short table, whether AMD's integrated graphics reads the picture through the IOMMU, and the new DMAR flag `DMA_REMAP_OPT_OUT` in 5.20.
+Read on 2026-12-25: Intel's 5.20 (April 2026) [9] and AMD's 2.62 (February 2015) [10]. AMD's newest is 3.10 (February 2025) [11], of which only the
+first part could be read, so its changes to the table entries are to be read before step 4. What matters for the code:
+
+- Intel, turning on: set the root table, empty the caches unless the unit does that itself (`ESRTPS`), then enable. The interrupt table likewise.
+- Intel: old-format interrupts are refused only if `CFI` is 0. Interrupt remapping requires the command queue.
+- Intel: when `ECAP.C` is 0 the unit does not see the CPU's caches, so each table that the kernel writes must be flushed to memory.
+- Intel: a context entry of the ordinary kind refuses addresses that a device says it has translated itself (fault LCT.5).
+
+Still open: whether AMD's integrated graphics reads the picture through the IOMMU. To be tried on the HP laptop with `iommu=off` at hand.
 
 ## Sources (fetched 2026-12-25)
 
@@ -217,4 +231,5 @@ CPU cache emptied by hand, what AMD does with device numbers past the end of a s
 7. i5-4200U: <https://www.intel.com/content/www/us/en/products/sku/75459/intel-core-i54200u-processor-3m-cache-up-to-2-60-ghz/specifications.html>
 8. i5-4300U: <https://www.intel.com/content/www/us/en/products/sku/76308/intel-core-i54300u-processor-3m-cache-up-to-2-90-ghz/specifications.html>
 9. Intel VT-d specification: <https://cdrdv2-public.intel.com/919688/D51397-019-vt-directed-io-spec.pdf>
-10. AMD I/O Virtualization Technology specification: <https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/specifications/48882_IOMMU.pdf>
+10. AMD I/O Virtualization Technology specification 2.62: <https://kib.kiev.ua/x86docs/AMD/IOMMU/48882-2.62.pdf>
+11. The same, 3.10: <https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/specifications/48882_IOMMU.pdf>
