@@ -103,6 +103,10 @@ Toren keeps **strict commit accounting** (the Windows model), not overcommit:
 - **Address space** can be reserved without commit (`mem_reserve`, below). A JIT, Wine, emulators or
   a Linux program that reserves terabytes of `PROT_NONE` address space costs nothing until it
   commits. This is what keeps the Linux compatibility layer (ADR-0017) workable under strict commit.
+- **Exception (DOS-287):** the Linux library asks the kernel for a mapping of more than 32 MiB only when the program touches it.
+  Browsers make 512 MiB writable in each process and use a few of them, so strict commit stopped Chromium in a machine with
+  4 GiB. The kernel's accounting stays strict: no promise that it made is broken, and only the program that touches its own
+  memory can end, never another one.
 - Compressed RAM (section 5) is **not** counted in the commit limit: it depends on how well data
   compresses, and video frames or AI model weights compress badly. Counting it would be a promise
   we cannot keep.

@@ -525,6 +525,16 @@ A private mapping of at most 256 KiB is filled when it is made. A longer one is 
 ([ADR-0061](adr/0061-files-are-loaded-when-a-program-touches-them.md)). Every program that is started has its own copy of what it
 uses of glibc. Only copies made by `fork` share it.
 
+Programs are told how much memory the machine has and what they can still get of it, without the system's reserve (`sysinfo`,
+`/proc/meminfo`). Many of them size their caches by it. The runtime cannot ask the kernel for that, so the shell that started
+the command writes it in the page for the keyboard, and again once a second. `Shell::memory_for_programs` is the one place
+that decides what they see.
+
+Memory that a program asks for is counted at once, so that a lack of it is an error that the program can handle. The
+exception is a mapping of more than 32 MiB without a file, which gets its memory when the program touches it, 2 MiB at a time.
+V8 makes 512 MiB for code writable in every process, and uses a few of them. If nothing is left at a touch, that program ends
+with `SIGKILL`, and no other. As on Linux, one mapping cannot be larger than the machine's memory, except with `PROT_NONE`.
+
 A program may ask for memory that it can both write and execute, but a page never allows both at once (W^X). It starts
 writable. When the program executes it, the processor reports a fault, and the library turns that page into code; when
 the program writes there again, back into data. Loaders and JIT compilers write first and run later, so this

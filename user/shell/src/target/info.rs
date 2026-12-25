@@ -334,6 +334,21 @@ impl Shell {
         self.info_buf = Some(buf);
     }
 
+    /// What Linux programs are told about the memory: how much the machine has, and how much of it they can still get,
+    /// in bytes. This is the one place that decides it. Many programs size their caches by the first number, so one
+    /// that is too low makes them drop what they need (DOS-287).
+    pub(super) fn memory_for_programs(&self) -> [u64; 2] {
+        // Only the first record, which has the sums.
+        let mut buf = [0; 256];
+        let kind = libtoren::sysinfo::kind::MEMORY;
+        let answer = self
+            .system_info
+            .and_then(|handle| libtoren::sys_info(handle, kind, &mut buf, 0).ok());
+        let sums = answer.and_then(|needed| Records::new(&buf[..needed.min(buf.len())]).next());
+        // The kernel and the system's programs keep the reserve.
+        sums.map_or([0; 2], |r| [r.u64(0), r.u64(8).saturating_sub(r.u64(112))])
+    }
+
     fn truncated(&mut self, cut: bool) {
         if cut {
             out!(self, "{YELLOW}{}{NORMAL}\n", self.t(Msg::Truncated));

@@ -63,6 +63,8 @@ const FILE_TIME: u64 = 10_000_000_000;
 const DESKTOP_TIME: u64 = 1_000_000_000;
 /// How soon to look again whether the program has read, when no more fits.
 const FULL_TIME: u64 = 50_000_000;
+/// How often programs get to know how much memory is left.
+const MEMORY_TIME: u64 = 1_000_000_000;
 /// The longest arguments for the runtime, as long as a line can be and five numbers.
 const ARGUMENTS: usize = LINE_MAX + 80;
 
@@ -158,15 +160,18 @@ pub(super) struct Keyboard {
 }
 
 impl Keyboard {
-    pub(super) fn new() -> Result<Keyboard, Error> {
+    /// `memory` is what the programs are told ([`Shell::memory_for_programs`]), which they can ask for at once.
+    pub(super) fn new(memory: [u64; 2]) -> Result<Keyboard, Error> {
         let object = mem_create(1)?;
-        Ok(Keyboard {
+        let mut keyboard = Keyboard {
             map: Mapping::object(object.handle(), INPUT_AT, true)?,
             object,
             wake: Notification::create()?,
             writer: Writer::default(),
             line: Line::EMPTY,
-        })
+        };
+        keyboard.set_memory(memory);
+        Ok(keyboard)
     }
 
     fn parts(&mut self) -> (&Input, &mut Writer) {
@@ -177,6 +182,11 @@ impl Keyboard {
 
     fn mode(&mut self) -> Mode {
         self.parts().0.mode()
+    }
+
+    /// Tell the programs about the machine's memory.
+    fn set_memory(&mut self, memory: [u64; 2]) {
+        self.parts().0.set_memory(memory);
     }
 
     /// Hand over one key, after what was typed before the program wanted that.
@@ -489,7 +499,7 @@ impl Shell {
         }
         let name = programs.find(name).unwrap_or(name);
         self.out.flush();
-        let started = Keyboard::new()
+        let started = Keyboard::new(self.memory_for_programs())
             .map_err(Failed::Toren)
             .and_then(|k| Ok((self.start_linux(launcher, name, rest, reach, &k)?, k)));
         match started {
@@ -530,10 +540,15 @@ impl Shell {
                 self.typed(&mut keyboard, key);
             }
             self.out.flush();
-            let wait = match clock_get() {
-                Ok(now) if self.count > 0 => Deadline::At(now.saturating_add(FULL_TIME)),
-                _ => Deadline::Never,
+            keyboard.set_memory(self.memory_for_programs());
+            let longest = if self.count > 0 {
+                FULL_TIME
+            } else {
+                MEMORY_TIME
             };
+            let wait = clock_get().map_or(Deadline::Never, |now| {
+                Deadline::At(now.saturating_add(longest))
+            });
             let _ = self.wake.wait(wait);
             let interrupts = !keyboard.mode().no_interrupt;
             if self.read_keys_with(interrupts).1 {

@@ -190,7 +190,7 @@ impl Process {
                 return Ok(start);
             }
         }
-        let start = self.memory.map(host, place, len, Protection::ReadWrite)?;
+        let start = self.memory.map_to_fill(host, place, len)?;
         let filled = fill(host, node, offset, start, len).map_err(Errno::from);
         let done = filled.and_then(|()| self.memory.protect(host, start, len, access));
         if let Err(e) = done {

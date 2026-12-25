@@ -257,7 +257,7 @@ fn place<'a>(
             continue;
         }
         memory
-            .map(host, Place::Free(start), len, Protection::ReadWrite)
+            .map_to_fill(host, Place::Free(start), len)
             .map_err(map_error)?;
         match file {
             Contents::Memory(file) => host.write_memory(at(s.data_at)?, part(file))?,

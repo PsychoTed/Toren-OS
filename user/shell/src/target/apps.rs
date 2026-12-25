@@ -182,7 +182,7 @@ impl Shell {
             }
             Err(why) => return self.linux_failed(why),
         };
-        let started = Keyboard::new()
+        let started = Keyboard::new(self.memory_for_programs())
             .map_err(Failed::Toren)
             .and_then(|k| Ok((self.start_app(launcher, id, app.as_str(), args, &k)?, k)));
         match started {

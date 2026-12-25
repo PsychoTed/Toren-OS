@@ -123,15 +123,6 @@ impl Pages {
     pub fn remove(&mut self, start: u64) {
         self.0.remove(&start);
     }
-
-    /// Bytes of memory in use. What is in files is not this process's.
-    pub fn used(&self) -> u64 {
-        self.0
-            .iter()
-            .filter(|(_, (_, state))| !matches!(state, State::Reserved | State::File(_)))
-            .map(|(start, (end, _))| end - start)
-            .sum()
-    }
 }
 
 #[cfg(test)]
@@ -144,7 +135,6 @@ mod tests {
         let mut pages = Pages::default();
         let file = FilePages::new(7, 0x3000, 0x10_0000, Protection::Read);
         pages.insert(0x10_0000..0x10_4000, State::File(file));
-        assert_eq!(pages.used(), 0);
         assert_eq!(pages.file_at(0x10_4000), None);
         assert_eq!(pages.file_at(0xf_ffff), None);
         let parts = pages.parts(0x10_1000..0x10_2000);
@@ -175,7 +165,6 @@ mod tests {
         let mut pages = Pages::default();
         pages.insert(0x1000..0x5000, Reserved);
         pages.insert(0x6000..0x8000, Writable);
-        assert_eq!(pages.used(), 0x2000);
         assert_eq!(pages.parts(0x5000..0x6000), []);
         let middle = pages.parts(0x2000..0x7000);
         assert_eq!(
@@ -184,7 +173,6 @@ mod tests {
         );
         pages.insert(0x2000..0x5000, Writable);
         pages.remove(0x6000);
-        assert_eq!(pages.used(), 0x4000);
         let all = pages.parts(0..u64::MAX);
         assert_eq!(
             all,
