@@ -2,8 +2,8 @@
 //! Leaves the user's changes to the system out by itself when the desktop does not start with
 //! them (ADR-0064 section 5).
 //!
-//! Each start of the desktop asks for the user's wallpaper first (`SYSTEM_OWN`). If there is one, the
-//! start is counted, on the disk, before the desktop gets it. A desktop that has run for a while says so
+//! Each start of the desktop asks for the user's wallpaper first (`SYSTEM_OWN`). If the user has changed
+//! any file, the start is counted, on the disk, before the desktop gets one. A desktop that has run for a while says so
 //! (`SYSTEM_RAN`), and the count is gone. After [`MOST`] starts that never said it, the changes are not
 //! used until the user has changed something or asks for them again. Nothing is deleted.
 

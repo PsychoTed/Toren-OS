@@ -120,6 +120,7 @@ replace = Ersetzen
 restore-original = Original wiederherstellen
 lock-now = Jetzt sperren
 replaced = „{ $name }“ ist jetzt Ihre eigene Datei. Das Original bleibt erhalten.
+replaced-logo = „{ $name }“ ist jetzt Ihre eigene Datei. Sie wird auf einem eigenen Hintergrundbild gezeigt.
 original-back = „{ $name }“ ist wieder das Original.
 kind-own = Eigene
 kind-own-aside = Eigene, unbenutzt
