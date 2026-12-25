@@ -20,6 +20,8 @@ use tfs::fs::{DirEntry, Fs, FsError, ObjKind, ROOT_OBJ, SALT_SIZE, VolId, Volume
 use tfs::keys::{Argon2Params, Keystore, Secret, UnlockLimits};
 use tfs::tree::TreeError;
 
+#[path = "changes.rs"]
+mod changes;
 #[path = "mapped.rs"]
 pub mod mapped;
 #[path = "objects.rs"]
@@ -98,6 +100,8 @@ pub struct Service<D: BlockDevice = MemDevice> {
     last_list: LastList,
     /// What `/system/assets` shows ([`shipped`]).
     assets: Vec<shipped::Asset>,
+    /// 32 random bytes for a new volume ([`changes`]), if there are any to be had.
+    random: fn() -> Option<[u8; 32]>,
 }
 
 /// The secrets of a new encrypted pool (docs/CRYPTO.md, "Key slots"). The recovery key is
@@ -448,6 +452,7 @@ impl<D: BlockDevice> Service<D> {
             last_read: LastRead::default(),
             last_list: LastList::default(),
             assets: Vec::new(),
+            random: || None,
         };
         for (path, data) in SEED {
             service.write(path, 0, data).map_err(|_| FsError::Aborted)?;
@@ -501,9 +506,16 @@ impl<D: BlockDevice> Service<D> {
             last_read: LastRead::default(),
             last_list: LastList::default(),
             assets: Vec::new(),
+            random: || None,
         };
         service.clean_up();
         Ok(service)
+    }
+
+    /// Where the service gets random bytes from.
+    #[allow(dead_code)] // the installer makes no more volumes
+    pub fn set_random(&mut self, random: fn() -> Option<[u8; 32]>) {
+        self.random = random;
     }
 
     /// The pool is encrypted.

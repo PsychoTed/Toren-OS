@@ -1,6 +1,6 @@
 # ADR-0063: The user can change system files, after unlocking them
 
-- **Status:** Decided (John, 2026-12-25): changes beside the original, 10 minutes, pictures, themes, fonts and translations first. Not built yet
+- **Status:** Decided (John, 2026-12-25): changes beside the original, 10 minutes, pictures, themes, fonts and translations first. Being built, see Order
 - **Type:** Architecture, security policy
 - **Supplements:** [ADR-0025](0025-secure-attention-key-and-display-path.md), [ADR-0038](0038-filesystem-layout-and-volume-names.md) sections 1 and 3, [ADR-0045](0045-the-file-managers-access-to-the-home-folder.md) section 10, [ADR-0058](0058-updates-without-erasing-the-disk.md)
 - **Date:** 2026-12-25
@@ -21,7 +21,7 @@ What the system looks like today decides how that can be built:
 | There are no system files on the TFS volume. The kernel, programs and pictures are boot modules in a slot, or on the stick | There is nothing to unlock yet |
 | A slot is one image, replaced whole. The partition server refuses to write the running one (ADR-0058 section 4) | Writing into the running slot would break a protection that updates rest on |
 | On an image made for Secure Boot, Limine checks the hash of the kernel **and of every program and picture** (BOOT.md) | One changed byte in any file stops the start, not only in the kernel |
-| Snapshots work in the TFS library, but `tfs-server` has no call for them. Nothing in a running Toren can take one | They must be built first |
+| Snapshots work in the TFS library, but `tfs-server` had no call for them when this was decided | They must be built first |
 | A rollback returns a whole volume, and there is one volume, `home`. TFS snapshots do not cover the slots at all | A rollback today would also undo the user's own documents, and would not restore the system |
 
 The last three rows mean that "take a snapshot, then change the file in place" cannot be built as it sounds.
@@ -98,8 +98,9 @@ original is used, until the user has chosen. Otherwise an old copy of a file cou
 ## Order
 
 1. `/system/assets` shows the wallpaper and the logo, read only (follows ADR-0045 section 10).
-2. Snapshots in `tfs-server`: take, list, go back, remove. Also useful for the home folder ("previous versions").
-3. The volume `system-local` and the lookup, with "Restore the original" and the boot menu entry.
+2. Snapshots in `tfs-server`: take, list, go back, remove. Built, for `system-local` alone: going back returns a whole volume.
+   The first snapshot makes the volume.
+3. Files in `system-local` and the lookup, with "Restore the original" and the boot menu entry.
 4. The unlock, for data files.
 
 Nothing can be changed before step 4, and step 4 does not come before 2 and 3.

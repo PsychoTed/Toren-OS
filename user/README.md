@@ -175,6 +175,11 @@ in memory and are gone at restart. The client side is the L3 crate `toren-fs` (`
 test case `tfs`, whose `tfs-client powerbox-check <folder>` grants a folder and then works only
 through the badged capabilities.
 
+**Snapshots of changes to the system.** `CHANGES_SAVE`, `_LIST`, `_BACK` and `_FORGET` (ops 15-18, the
+powerbox alone; `tfs-server/src/changes.rs`) save the volume `system-local` as it is, list the ten latest,
+go back to one and remove one (ADR-0063). The first save makes the volume. The user's files are in another
+volume and never go back. Nothing uses these ops yet.
+
 **Folders for Linux programs.** `TREE` (op 14, path based) opens a folder as a *tree*: the server makes
 an endpoint for it and replies with a transferable SEND capability and the folder's object number. The
 ops 40-57 on that endpoint (`tfs-server/src/trees.rs`) are what a Linux file system needs: they name

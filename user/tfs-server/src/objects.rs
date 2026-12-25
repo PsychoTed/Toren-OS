@@ -177,8 +177,8 @@ impl<D: BlockDevice> Service<D> {
     }
 
     /// Handle one request on `tfs-powerbox`. `badge` 0 is the powerbox itself: the path ops of
-    /// an ordinary client (and its private directory) plus `GRANT`, `GRANT_OBJECT`, `REVOKE`
-    /// and `REVOKE_APP`. Any other badge may only use the object ops, on its own row.
+    /// an ordinary client (and its private directory) plus `GRANT`, `GRANT_OBJECT`, `REVOKE`,
+    /// `REVOKE_APP` and the `CHANGES_*` ops. Any other badge may only use the object ops, on its own row.
     pub fn handle_powerbox(
         &mut self,
         badge: u64,
@@ -187,13 +187,21 @@ impl<D: BlockDevice> Service<D> {
         out: &mut [u8],
         now_ns: u64,
     ) -> Answer {
-        use crate::protocol::{GRANT, GRANT_OBJECT, LIST_BELOW, REVOKE, REVOKE_APP, TRASH_LIST};
+        use crate::protocol::{
+            CHANGES_BACK, CHANGES_FORGET, CHANGES_LIST, CHANGES_SAVE, GRANT, GRANT_OBJECT,
+            LIST_BELOW, REVOKE, REVOKE_APP, TRASH_LIST,
+        };
         let done = |(op, len)| Answer {
             op,
             len,
             mint: None,
         };
-        if badge == 0 && !matches!(op, GRANT | GRANT_OBJECT | REVOKE | REVOKE_APP) {
+        let own = matches!(op, GRANT | GRANT_OBJECT | REVOKE | REVOKE_APP);
+        let changes = matches!(
+            op,
+            CHANGES_SAVE | CHANGES_LIST | CHANGES_BACK | CHANGES_FORGET
+        );
+        if badge == 0 && !own && !changes {
             return done(self.handle(Access::Powerbox, op, payload, out, now_ns));
         }
         // A list changes nothing, and what it kept for its next part must stay.
@@ -205,6 +213,7 @@ impl<D: BlockDevice> Service<D> {
         }
         let result = if badge == 0 {
             match op {
+                _ if changes => self.changes(op, payload, out).map(|len| (len, None)),
                 GRANT => self.grant(payload, out),
                 GRANT_OBJECT => self.grant_object(payload, out),
                 REVOKE => match <[u8; 8]>::try_from(payload) {

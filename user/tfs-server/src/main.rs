@@ -357,6 +357,7 @@ mod target {
             let pool = match open_pool(block) {
                 Some(Opened::Service(mut service)) => {
                     service.show_assets(assets());
+                    service.set_random(seed);
                     Pool {
                         service: Some(*service),
                         locked: None,
@@ -903,6 +904,7 @@ mod target {
                     match Service::unlock(device, secret, limits, Box::new(KernelEntropy), now) {
                         Ok(mut service) => {
                             service.show_assets(assets());
+                            service.set_random(seed);
                             pool.service = Some(service);
                             let _ = debug_write("tfs-server: encrypted pool unlocked\n");
                             if let Ok(block) = block {
@@ -1103,13 +1105,13 @@ mod target {
             Ok(RandomQuality::Hardware) => Some(out),
             Ok(RandomQuality::JitterOnly) => {
                 let _ = debug_write(
-                    "tfs-server: WARNING no hardware random source: pool IDs and salt from timing jitter only\n",
+                    "tfs-server: WARNING no hardware random source: IDs and salt from timing jitter only\n",
                 );
                 Some(out)
             }
             Err(_) => {
                 let _ = debug_write(
-                    "tfs-server: WARNING the kernel gave no random bytes: not creating a pool\n",
+                    "tfs-server: WARNING the kernel gave no random bytes: not creating a pool or volume\n",
                 );
                 None
             }
