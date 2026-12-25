@@ -461,26 +461,47 @@ impl AddressSpace {
         let from = start.saturating_add(first.saturating_sub(file.offset));
         let len = PART.saturating_sub(first % PART);
         let len = len.min(area.end.saturating_sub(from));
-        let mut data = alloc::vec![0; len as usize];
-        let there = file
-            .read(host, from.saturating_sub(start), &mut data)
-            .map_err(|_| Missing::Contents)?;
-        let len = align_up(there as u64).unwrap_or(len).min(len);
-        let range = from..from.saturating_add(len);
-        if !range.contains(&at) {
-            return Err(Missing::Contents);
+        let until = |there: u64| from.saturating_add(align_up(there).unwrap_or(len).min(len));
+        let all_of_file = file
+            .zeros_from
+            .is_none_or(|end| first.saturating_add(len) <= end);
+        let same = if all_of_file && !access.now.writable() {
+            host.map_same(from, len, access.now, file.node, first)
+        } else {
+            Err(HostError::NotSupported)
+        };
+        let range = match same {
+            Ok(there) => from..until(there),
+            Err(HostError::NoMemory) => return Err(Missing::Memory),
+            Err(_) => {
+                let mut data = alloc::vec![0; len as usize];
+                let there = file
+                    .read(host, from.saturating_sub(start), &mut data)
+                    .map_err(|_| Missing::Contents)?;
+                let range = from..until(there as u64);
+                if !range.contains(&at) {
+                    return Err(Missing::Contents);
+                }
+                data.truncate(range.end.saturating_sub(from) as usize);
+                host.map_filled(from, &data, access.now)
+                    .map_err(|e| match e {
+                        HostError::NoMemory => Missing::Memory,
+                        _ => Missing::Contents,
+                    })?;
+                range
+            }
+        };
+        if !range.is_empty() {
+            self.is_there(&range);
         }
-        data.truncate(len as usize);
-        host.map_filled(from, &data, access.now)
-            .map_err(|e| match e {
-                HostError::NoMemory => Missing::Memory,
-                _ => Missing::Contents,
-            })?;
-        self.is_there(&range);
         if !self.maps(file.node) {
             host.files().release(file.node);
         }
-        Ok(())
+        if range.contains(&at) {
+            Ok(())
+        } else {
+            Err(Missing::Contents)
+        }
     }
 
     /// Make the pages of `range`, which are to be zeros.
@@ -1293,6 +1314,69 @@ mod tests {
     }
 
     #[test]
+    fn what_is_only_read_can_be_the_same_for_all() {
+        let (mut m, mut h) = space();
+        h.same = Some(0);
+        let node = file(&mut h, 40);
+        // From the third page of a part, and the end of the file is in the next.
+        let part = Unloaded {
+            offset: 2 * PAGE,
+            ..whole(node)
+        };
+        let len = 70 * PAGE;
+        m.map_later(&mut h, Place::Replace(LOW), len, Protection::Read, part)
+            .unwrap();
+        assert_eq!(m.load_part(&mut h, LOW + PAGE), Ok(()));
+        assert_eq!((h.pages.len(), h.same), (14, Some(1)));
+        assert_eq!(h.pages[&LOW].data[0], 2);
+        // A program that opens it for writing goes on with what it has.
+        m.protect(&mut h, LOW, PAGE, RW).unwrap();
+        m.write(&mut h, LOW, &[9]).unwrap();
+        assert_eq!((h.pages.len(), h.same), (14, Some(1)));
+        let mut byte = [0];
+        h.tree.read_file(node, 2 * PAGE, &mut byte).unwrap();
+        assert_eq!(byte, [2]);
+        // Pages 32 to 47 of the file, of which there are 8.
+        let after = LOW + 38 * PAGE;
+        assert_eq!(m.load_part(&mut h, after), Err(Missing::Contents));
+        assert_eq!((h.pages.len(), h.same), (14 + 8, Some(2)));
+        assert_eq!(m.load_part(&mut h, after - PAGE), Err(Missing::Nothing));
+        assert!(m.is_loaded(after - PAGE) && !m.is_loaded(after));
+        // Nothing of the file is there.
+        let far = LOW + 50 * PAGE;
+        assert_eq!(m.load_part(&mut h, far), Err(Missing::Contents));
+        assert_eq!(h.pages.len(), 14 + 8);
+        h.full = true;
+        assert_eq!(m.load_part(&mut h, LOW + 20 * PAGE), Err(Missing::Memory));
+        assert_eq!(h.pages.len(), 14 + 8);
+        h.full = false;
+        m.unmap(&mut h, LOW, len).unwrap();
+        assert!(h.pages.is_empty());
+
+        // Not what the program can write to, or what ends in zeros that are not the file's.
+        h.same = Some(0);
+        m.map_later(&mut h, Place::Replace(LOW), len, RW, whole(node))
+            .unwrap();
+        assert_eq!(m.load_part(&mut h, LOW), Ok(()));
+        let zeros = Unloaded {
+            zeros_from: Some(20 * PAGE + 1),
+            ..whole(node)
+        };
+        m.map_later(
+            &mut h,
+            Place::Replace(LOW),
+            len,
+            Protection::ReadExecute,
+            zeros,
+        )
+        .unwrap();
+        assert_eq!(m.load_part(&mut h, LOW + 21 * PAGE), Ok(()));
+        assert_eq!((h.pages[&(LOW + 21 * PAGE)].data[0], h.same), (0, Some(0)));
+        assert_eq!(m.load_part(&mut h, LOW), Ok(()));
+        assert_eq!(h.same, Some(1));
+    }
+
+    #[test]
     fn a_large_mapping_takes_only_the_memory_that_is_used() {
         let (mut m, mut h) = space();
         m.large = 0x1_0000;
@@ -1422,8 +1506,12 @@ mod tests {
         /// The test host panics on a double map, on an unmap of nothing and so on. After every
         /// step the library's map says the same as the host's pages.
         #[test]
-        fn the_map_always_agrees_with_the_host(ops in proptest::collection::vec(op(), 1..60)) {
+        fn the_map_always_agrees_with_the_host(
+            ops in proptest::collection::vec(op(), 1..60),
+            same in any::<bool>(),
+        ) {
             let (mut m, mut h) = space();
+            h.same = same.then_some(0);
             m.large = 0x4000;
             m.set_brk_start(0x3_0000);
             let node = file(&mut h, 100);

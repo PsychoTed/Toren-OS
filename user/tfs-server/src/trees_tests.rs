@@ -8,10 +8,11 @@ use crate::protocol::{
     ERR_BUSY, ERR_DENIED, ERR_GRANTS_FULL, ERR_LOST, ERR_MALFORMED, KIND_FILE, MAP_OR_COPY,
     RIGHT_READ, RIGHT_WRITE, SHARED_BYTES, TREE_ADD_NAME, TREE_CLOSE_DOOR, TREE_CREATE,
     TREE_CREATE_LINK, TREE_DOOR_FILE, TREE_HOLD, TREE_LIST, TREE_LOOKUP, TREE_MAP, TREE_MODIFIED,
-    TREE_PERMISSIONS, TREE_READ, TREE_READ_SHARED, TREE_REMOVE, TREE_RENAME, TREE_SIZE, TREE_STAT,
-    TREE_SYNC, TREE_WRITE,
+    TREE_PAGES, TREE_PERMISSIONS, TREE_READ, TREE_READ_SHARED, TREE_REMOVE, TREE_RENAME, TREE_SIZE,
+    TREE_STAT, TREE_SYNC, TREE_WRITE,
 };
 use crate::service::doors::{MAX_DOOR_FILES, MAX_DOORS};
+use crate::service::kept::Lent;
 use crate::service::mapped::{PARTS_FOR_COPIES, Pages};
 use alloc::rc::Rc;
 use alloc::vec::Vec;
@@ -607,10 +608,19 @@ proptest! {
         let mut disk = open(&shared, 0);
         let mut ram = Tree::new(|| 0);
         let mut pairs = Pairs::default();
+        let seen = Seen::default();
         pairs.find(&mut ram, &mut disk);
         for op in ops {
             apply(op, &mut ram, &mut disk, &mut pairs, &shared);
             pairs.find(&mut ram, &mut disk);
+            // The pages that programs get instead of reading are never old.
+            for (_, file) in &pairs.held {
+                if disk.metadata(*file).unwrap().kind == Kind::File {
+                    let kept = seen.pages(&shared, 0, *file, 0, 3).map(|(data, _)| data);
+                    let there = all(&mut disk, *file);
+                    prop_assert!(there.is_empty() && kept.is_err() || kept == Ok(there));
+                }
+            }
         }
         for (a, b) in core::mem::take(&mut pairs.held) {
             ram.release(a);
@@ -909,6 +919,177 @@ fn a_mapped_file_and_its_memory_are_the_same() {
     assert!(all(&mut files, file) == wanted);
 }
 
+/// What is in the pages that were lent last. Each part that is kept has another one, and its bytes.
+#[derive(Clone, Default)]
+struct Seen(Rc<RefCell<Vec<u8>>>);
+
+struct Page(Vec<u8>, Seen);
+
+impl Lent for Page {
+    fn lend(&self) -> Result<libtoren::OwnedHandle, libtoren::Error> {
+        self.1.0.replace(self.0.clone());
+        Err(libtoren::Error::NotSupported)
+    }
+}
+
+impl Seen {
+    fn kept(&self) -> usize {
+        Rc::strong_count(&self.0) - 1
+    }
+
+    /// `TREE_PAGES`, with room for so many parts: the bytes of the file, and whether the server read them now.
+    fn pages(
+        &self,
+        shared: &Shared,
+        id: usize,
+        node: Node,
+        start: u64,
+        room: usize,
+    ) -> Result<(Vec<u8>, bool), Code> {
+        let request = [node.to_le_bytes(), start.to_le_bytes()].concat();
+        let mut made = false;
+        let service = &mut shared.borrow_mut().0;
+        let (pages, len) = service.keep_part(id, &request, |data| {
+            made = self.kept() < room;
+            made.then(|| Box::new(Page(data.to_vec(), self.clone())) as Box<dyn Lent>)
+        })?;
+        assert!(pages.lend().is_err());
+        let mut data = self.0.take();
+        assert_eq!(data.len(), MAPPED_BYTES);
+        assert!(data[len as usize..].iter().all(|b| *b == 0));
+        data.truncate(len as usize);
+        Ok((data, made))
+    }
+}
+
+#[test]
+fn the_same_pages_until_the_file_changes() {
+    const PART: u64 = MAPPED_BYTES as u64;
+    let shared = service();
+    let seen = Seen::default();
+    let mut files = open(&shared, 0);
+    let mut other = open(&shared, 1);
+    let root = files.root();
+    let file = files.create(root, b"f", Kind::File, 0o644).unwrap();
+    let mut wanted: Vec<u8> = (0..2 * MAPPED_BYTES + 5000).map(|i| i as u8 | 1).collect();
+    files.write_file(file, 0, &wanted).unwrap();
+    let get = |id, start| seen.pages(&shared, id, file, start, 100);
+    // Only who holds the file, only whole parts, and only of files.
+    assert_eq!(get(0, 0), Err(ERR_NOT_FOUND));
+    files.hold(file);
+    assert_eq!(get(1, 0), Err(ERR_NOT_FOUND));
+    assert_eq!(get(0, 4096), Err(ERR_MALFORMED));
+    assert_eq!(get(0, 1 << 63), Err(ERR_MALFORMED));
+    files.hold(root);
+    let folder = seen.pages(&shared, 0, root, 0, 100);
+    assert_eq!(folder, Err(ERR_IS_A_DIRECTORY));
+    assert_eq!(get(0, 3 * PART), Err(ERR_GRANTS_FULL));
+    assert_eq!(seen.kept(), 0);
+
+    let part = |wanted: &[u8], i: usize| {
+        let from = i * MAPPED_BYTES;
+        wanted[from..wanted.len().min(from + MAPPED_BYTES)].to_vec()
+    };
+    for made in [true, false] {
+        for i in 0..3 {
+            assert!(get(0, i as u64 * PART) == Ok((part(&wanted, i), made)));
+        }
+    }
+    // The client of another tree does not learn that somebody read it.
+    assert_eq!(other.lookup(root, b"f").map(|found| found.0), Ok(file));
+    other.hold(file);
+    assert!(get(1, 0) == Ok((part(&wanted, 0), true)));
+
+    // Whoever changes it, both read it again, and the part beside it stays.
+    other.write_file(file, 10, b"new").unwrap();
+    wanted[10..13].copy_from_slice(b"new");
+    assert!(get(0, 0) == Ok((part(&wanted, 0), true)));
+    assert!(get(1, 0) == Ok((part(&wanted, 0), true)));
+    assert!(get(0, PART) == Ok((part(&wanted, 1), false)));
+    // More of it after a hole, so the last part has zeros that are the file's now.
+    files.write_file(file, 4 * PART, b"end").unwrap();
+    wanted.resize(4 * MAPPED_BYTES, 0);
+    wanted.extend(b"end");
+    assert!(get(0, 2 * PART) == Ok((part(&wanted, 2), true)));
+    files.set_size(file, 100).unwrap();
+    wanted.truncate(100);
+    assert!(get(0, 0) == Ok((part(&wanted, 0), true)));
+    assert_eq!(get(0, PART), Err(ERR_GRANTS_FULL));
+    // As other programs do.
+    write_path(&shared, 0, b"/linux/f", b"text");
+    assert_eq!(get(0, 0), Ok((b"text".to_vec(), true)));
+
+    // While programs can change it in their memory it is not kept, and then it has what they wrote.
+    let memory = map(&shared, 0, file, 0, true).unwrap().unwrap();
+    assert_eq!(seen.kept(), 0);
+    assert_eq!(get(0, 0), Err(ERR_GRANTS_FULL));
+    memory.write(0, b"T");
+    files.release(file);
+    other.release(file);
+    files.hold(file);
+    assert_eq!(get(0, 0), Ok((b"Text".to_vec(), true)));
+
+    // It stays when nobody holds it, until it has no name.
+    files.release(file);
+    assert_eq!(seen.kept(), 1);
+    files.hold(file);
+    assert_eq!(get(0, 0), Ok((b"Text".to_vec(), false)));
+    files.remove(root, b"f").unwrap();
+    assert_eq!(get(0, 0), Ok((b"Text".to_vec(), false)));
+    files.release(file);
+    assert_eq!(seen.kept(), 0);
+}
+
+#[test]
+fn what_is_kept_makes_room_for_others() {
+    const PART: u64 = MAPPED_BYTES as u64;
+    const ROOM: usize = 3;
+    let shared = service();
+    let seen = Seen::default();
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    let file = files.create(root, b"f", Kind::File, 0o644).unwrap();
+    files.set_size(file, 10 * PART).unwrap();
+    files.hold(file);
+    let made = |part, room| {
+        let answer = seen.pages(&shared, 0, file, part * PART, room);
+        answer.map(|(_, made)| made)
+    };
+    let keeps = |room| {
+        let service = &mut shared.borrow_mut().0;
+        service.keeps_parts(|| seen.kept() < room)
+    };
+    assert!(!keeps(ROOM));
+    for part in [0, 1, 2] {
+        assert_eq!(made(part, ROOM), Ok(true));
+    }
+    // The one that was not used the longest goes.
+    assert_eq!(made(0, ROOM), Ok(false));
+    assert_eq!(made(3, ROOM), Ok(true));
+    let still = [0, 2, 3].map(|part| made(part, ROOM));
+    assert_eq!(still, [Ok(false); 3]);
+    assert_eq!(made(1, ROOM), Ok(true));
+    // All that there may be is no reason to drop everything.
+    assert!(keeps(ROOM) && seen.kept() == ROOM - 1);
+    // Others need the memory.
+    assert!(!keeps(0) && seen.kept() == 0);
+    assert_eq!(made(0, ROOM), Ok(true));
+    assert_eq!(made(1, 0), Err(ERR_GRANTS_FULL));
+    assert_eq!(seen.kept(), 0);
+
+    // What a tree asked for goes with it.
+    let mut other = open(&shared, 1);
+    assert_eq!(other.lookup(root, b"f").unwrap().0, file);
+    other.hold(file);
+    assert_eq!(made(0, ROOM), Ok(true));
+    assert!(seen.pages(&shared, 1, file, 0, ROOM).is_ok());
+    shared.borrow_mut().0.close_tree(0);
+    assert_eq!(seen.kept(), 1);
+    // And with changes that were lost.
+    shared.borrow_mut().0.lose();
+    assert_eq!(seen.kept(), 0);
+}
+
 #[test]
 fn sockets_have_names() {
     let shared = service();
@@ -1095,6 +1276,7 @@ fn sample(op: u32, node: Node, writable: bool) -> Vec<u8> {
         TREE_PERMISSIONS => &[&[0, 0]],
         TREE_MAP if writable => &[&[0; 8], &[1]],
         TREE_MAP => &[&[0; 8], &[0]],
+        TREE_PAGES => &[&[0; 8]],
         TREE_DOOR_FILE => &[&node, &[RIGHT_READ | RIGHT_WRITE]],
         _ => &[],
     };
@@ -1293,7 +1475,7 @@ fn a_door_leads_only_to_its_files() {
     files.set_door_file(door, both, true, true).unwrap();
 
     let (reads, writes) = (
-        [TREE_READ, TREE_READ_SHARED],
+        [TREE_READ, TREE_READ_SHARED, TREE_PAGES],
         [TREE_WRITE, TREE_SIZE, TREE_PERMISSIONS, TREE_MODIFIED],
     );
     let check = |door, op, node, writable| {

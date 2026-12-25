@@ -18,10 +18,10 @@ pub use ipc::{Endpoint, Message, Notification, ReplyToken};
 pub use sys::relocate;
 pub use sys::{
     Access, INTERRUPTED, PANIC_EXIT_CODE, PANIC_TEXT_MAX, WINDOW_SPAN, display_info,
-    end_with_fault, enter, mem_make_code, mem_map, mem_map_filled, mem_map_object,
-    mem_map_object_part, mem_protect, mem_read_only, mem_unmap, panic_exit, panic_text,
-    syscall_redirect, thread_create, thread_exit, thread_interrupt, thread_set_base, thread_upcall,
-    window,
+    end_with_fault, enter, mem_make_code, mem_map, mem_map_filled, mem_map_lent, mem_map_object,
+    mem_map_object_part, mem_map_to_lend, mem_protect, mem_read_only, mem_unmap, panic_exit,
+    panic_text, syscall_redirect, thread_create, thread_exit, thread_interrupt, thread_set_base,
+    thread_upcall, window,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -317,6 +317,13 @@ pub fn power(handle: Handle, action: PowerAction) -> Result<(), Error> {
 /// Allocate a shared memory object backed by zeroed pages.
 pub fn mem_create(pages: u64) -> Result<OwnedHandle, Error> {
     OwnedHandle::from_result(call(21, [pages, 0, 0, 0, 0, 0]))
+}
+
+/// A memory object with `pages` pages of this program's own from `address`, for others to map with [`mem_map_lent`] (ABI 0.83).
+/// They are pages from [`mem_map_to_lend`], or in an ordinary program any that it can read, and neither write nor run.
+/// Whoever writes to such a page later, this program too, gets one of its own.
+pub fn mem_lend(address: u64, pages: u64) -> Result<OwnedHandle, Error> {
+    OwnedHandle::from_result(call(21, [pages, address, 0, 0, 0, 0]))
 }
 
 /// Read an aligned dword from a PCI device assigned by the launcher.

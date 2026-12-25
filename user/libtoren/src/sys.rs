@@ -517,6 +517,42 @@ pub unsafe fn mem_map_filled(
     invoke(4, [address, data.len() as u64, flags, source, code, 0])
 }
 
+/// Like [`mem_map_filled`], to read, in memory for ordinary programs, so that [`mem_lend`](crate::mem_lend) can lend it (ABI 0.83).
+/// A system program may have so much of it beside its own budget. `NoMemory` when it has that, or when ordinary programs
+/// have little left.
+///
+/// # Safety
+/// As for [`mem_map`].
+pub unsafe fn mem_map_to_lend(address: u64, data: &[u8]) -> Result<u64, Error> {
+    const FILLED: u64 = 1 << 3;
+    const TO_LEND: u64 = 1 << 4;
+    let source = data.as_ptr() as u64;
+    let flags = FILLED | TO_LEND;
+    invoke(4, [address, data.len() as u64, flags, source, 0, 0])
+}
+
+/// Map pages that somebody lends ([`mem_lend`](crate::mem_lend)), from page `first` of `object`, as if they were new ones
+/// that hold the same (ABI 0.83). `code` as in [`mem_map_filled`]. They stay when `object` goes.
+///
+/// # Safety
+/// As for [`mem_map_filled`].
+pub unsafe fn mem_map_lent(
+    address: u64,
+    length: u64,
+    object: crate::Handle,
+    first: u32,
+    code: Option<crate::Handle>,
+) -> Result<u64, Error> {
+    const EXECUTABLE: u64 = 1 << 1;
+    const LENT: u64 = 1 << 5;
+    let flags = LENT | if code.is_some() { EXECUTABLE } else { 0 };
+    let (object, code) = (
+        object.raw().into(),
+        code.map_or(0, |code| code.raw().into()),
+    );
+    invoke(4, [address, length, flags, object, code, first.into()])
+}
+
 /// Unmap a user address range.
 ///
 /// # Safety

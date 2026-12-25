@@ -26,6 +26,8 @@ mod changes;
 pub mod doors;
 #[path = "gate.rs"]
 pub mod gate;
+#[path = "kept.rs"]
+pub mod kept;
 #[path = "mapped.rs"]
 pub mod mapped;
 #[path = "objects.rs"]
@@ -845,6 +847,7 @@ impl<D: BlockDevice> Service<D> {
     /// Drop everything since the last commit.
     fn drop_changes(&mut self) {
         self.forget_read();
+        self.trees.kept.clear();
         if self.fs.as_mut().is_some_and(|fs| fs.discard().is_err()) {
             self.remount();
         }

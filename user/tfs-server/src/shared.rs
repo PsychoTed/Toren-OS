@@ -5,12 +5,16 @@
 //! The server makes the memory, and clients get a capability for it. So no client can take it away while
 //! the server uses it, or make the server pay for more than this. A buffer's last client loses its
 //! capability and mapping before the buffer is used again, and a part's clients when it is dropped.
+//!
+//! The pages for `TREE_PAGES` ([`kept`]) are memory for ordinary programs, beside this server's own, and each client that
+//! maps them has them as its own. The server only answers for the objects that they come in, a few at a time ([`Buffers::lend`]).
 
 use crate::protocol::{MAPPED_BYTES, SHARED_BYTES, SHARED_PAGES};
+use crate::service::kept::Lent;
 use crate::service::mapped::{PARTS_FOR_COPIES, Pages};
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, fence};
-use libtoren::{Error, OwnedHandle, flags, mem_create, rights, window};
+use libtoren::{Error, OwnedHandle, flags, mem_create, mem_lend, mem_map_to_lend, rights, window};
 
 /// Above the window of `block.rs`.
 const START: u64 = 0x3900_0000;
@@ -112,6 +116,9 @@ impl Drop for Memory {
 pub struct Buffers {
     objects: [Option<Memory>; OBJECTS],
     next: usize,
+    /// Objects with pages that clients are about to map.
+    lent: [Option<OwnedHandle>; OBJECTS],
+    next_lent: usize,
 }
 
 /// An object that no client can see yet.
@@ -136,9 +143,22 @@ impl Buffers {
         Ok(Buffer(memory))
     }
 
+    /// The capability for the client, which works until so many others got theirs.
+    pub fn lend(&mut self, object: OwnedHandle) -> Result<OwnedHandle, Error> {
+        let i = self.next_lent;
+        self.next_lent = (i + 1) % OBJECTS;
+        let old = self.lent[i].replace(object);
+        if let Some(old) = old {
+            old.handle().revoke()?;
+        }
+        let object = self.lent[i].as_ref().ok_or(Error::InvalidArgument)?;
+        let access = rights::READ | rights::MAP;
+        object.handle().derive(access, flags::TRANSFERABLE)
+    }
+
     /// Nobody uses them now.
     pub fn clear(&mut self) {
-        self.objects = Default::default();
+        *self = Buffers::default();
     }
 }
 
@@ -205,5 +225,62 @@ impl Pages for Part {
     fn share(&self, writable: bool) -> Result<OwnedHandle, Error> {
         self.memory
             .client(rights::READ | if writable { rights::WRITE } else { 0 })
+    }
+}
+
+const KEPT_START: u64 = 0x3a00_0000;
+/// 256 MiB, which is the most that the kernel lets this server have to lend. On a smaller machine it is less.
+const KEPT: usize = 4096;
+const PART_BYTES: u64 = MAPPED_BYTES as u64;
+/// One page more, for [`has_room`].
+const PROBE: u64 = KEPT_START + KEPT as u64 * PART_BYTES;
+const _: () = assert!(PARTS_START + PARTS as u64 * PART_BYTES <= KEPT_START);
+
+static KEPT_USED: [AtomicBool; KEPT] = [const { AtomicBool::new(false) }; KEPT];
+
+/// Pages to lend, at a place from `KEPT_START`. Nobody can write to them.
+struct KeptPart(usize);
+
+impl KeptPart {
+    fn address(&self) -> u64 {
+        window(KEPT_START) + self.0 as u64 * PART_BYTES
+    }
+}
+
+/// `data`, as long as a part, in pages to lend.
+pub fn kept(data: &[u8]) -> Option<Box<dyn Lent>> {
+    let free = |used: &AtomicBool| !used.swap(true, Ordering::Acquire);
+    let place = KEPT_USED.iter().position(free)?;
+    let part = KeptPart(place);
+    // SAFETY: the range is reserved for this place, which was free.
+    if data.len() != MAPPED_BYTES || unsafe { mem_map_to_lend(part.address(), data) }.is_err() {
+        core::mem::forget(part);
+        KEPT_USED[place].store(false, Ordering::Release);
+        return None;
+    }
+    Some(Box::new(part))
+}
+
+impl Lent for KeptPart {
+    fn lend(&self) -> Result<OwnedHandle, Error> {
+        mem_lend(self.address(), PART_BYTES / PAGE)
+    }
+}
+
+impl Drop for KeptPart {
+    fn drop(&mut self) {
+        // SAFETY: mapped by `kept`, and nothing has references there.
+        let _ = unsafe { libtoren::mem_unmap(self.address(), PART_BYTES) };
+        KEPT_USED[self.0].store(false, Ordering::Release);
+    }
+}
+
+/// Whether there is plenty of memory, so that this server may have some more to lend.
+pub fn has_room() -> bool {
+    static ZEROS: [u8; PAGE as usize] = [0; PAGE as usize];
+    let address = window(PROBE);
+    // SAFETY: the page is reserved for this, and only the thread that has the pool comes here.
+    unsafe {
+        mem_map_to_lend(address, &ZEROS).is_ok() && libtoren::mem_unmap(address, PAGE).is_ok()
     }
 }
