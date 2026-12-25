@@ -55,7 +55,11 @@ fn service() -> Shared {
 }
 
 fn open(shared: &Shared, id: usize) -> Disk<Client> {
-    let root = shared.borrow_mut().0.open_tree(id, b"/linux", 5).unwrap();
+    let root = shared
+        .borrow_mut()
+        .0
+        .open_tree(id, b"/linux", 5, false)
+        .unwrap();
     Disk::new(Client(shared.clone(), id), root)
 }
 
@@ -135,19 +139,19 @@ fn trees_are_refused_where_they_could_show_too_much() {
     let (service, _) = &mut *shared.borrow_mut();
     for path in [&b"/"[..], b"/config", b"/config/powerbox", b"/linux/.."] {
         assert_eq!(
-            service.open_tree(0, path, 5),
+            service.open_tree(0, path, 5, false),
             Err(crate::protocol::ERR_DENIED)
         );
     }
-    assert_eq!(service.open_tree(0, b"/none", 5), Err(ERR_NOT_FOUND));
+    assert_eq!(service.open_tree(0, b"/none", 5, false), Err(ERR_NOT_FOUND));
     assert_eq!(
-        service.open_tree(0, b"/readme.txt", 5),
+        service.open_tree(0, b"/readme.txt", 5, false),
         Err(ERR_NOT_A_DIRECTORY)
     );
     for id in 0..trees::MAX_TREES {
-        service.open_tree(id, b"/linux", 5).unwrap();
+        service.open_tree(id, b"/linux", 5, false).unwrap();
     }
-    let more = service.open_tree(trees::MAX_TREES, b"/linux", 5);
+    let more = service.open_tree(trees::MAX_TREES, b"/linux", 5, false);
     assert_eq!(more, Err(ERR_GRANTS_FULL));
 }
 
@@ -159,12 +163,12 @@ fn one_at_a_time_installs() {
         |fs: &mut tfs::fs::Fs<MemDevice>, vol, dir, name: &[u8]| fs.mkdir(vol, dir, name).map(drop);
     service.mutate(b"/apps", make).unwrap();
     service.mutate(b"/apps/linux", make).unwrap();
-    service.open_tree(0, b"/apps", 5).unwrap();
-    assert_eq!(service.open_tree(1, b"/apps/", 5), Err(ERR_BUSY));
+    service.open_tree(0, b"/apps", 5, false).unwrap();
+    assert_eq!(service.open_tree(1, b"/apps/", 5, false), Err(ERR_BUSY));
     // Who only runs a program has a folder further down.
-    service.open_tree(1, b"/apps/linux", 5).unwrap();
+    service.open_tree(1, b"/apps/linux", 5, false).unwrap();
     service.close_tree(0);
-    service.open_tree(0, b"/apps", 5).unwrap();
+    service.open_tree(0, b"/apps", 5, false).unwrap();
 }
 
 /// What was removed stays for those who hold it, whoever removed it, and leaves nothing behind.
@@ -653,7 +657,10 @@ fn a_file_read_in_order_is_read_once() {
             fs.mkdir(vol, dir, name).map(drop)
         })
         .unwrap();
-    let root = service.open_tree(0, b"/linux", 5).unwrap().to_le_bytes();
+    let root = service
+        .open_tree(0, b"/linux", 5, false)
+        .unwrap()
+        .to_le_bytes();
     let mut out = [0; MAX_REPLY];
     let mut ask = |op, parts: &[&[u8]]| {
         let (answer, len) = service.handle_tree(0, op, &parts.concat(), &mut out, 5);
@@ -715,7 +722,11 @@ impl Channel for Sharing {
 fn large_reads_use_shared_memory_when_it_works() {
     const SIZE: usize = 300_001;
     let shared = service();
-    let root = shared.borrow_mut().0.open_tree(0, b"/linux", 5).unwrap();
+    let root = shared
+        .borrow_mut()
+        .0
+        .open_tree(0, b"/linux", 5, false)
+        .unwrap();
     let reads = Rc::new(RefCell::new(Vec::new()));
     let client = Sharing(Client(shared.clone(), 0), 0, reads.clone());
     let mut files = Disk::new(client, root);
@@ -936,7 +947,7 @@ fn sockets_have_names() {
     files.create(root, b"x", Kind::Socket, 0o700).unwrap();
     let mut service = after_crash(&shared);
     assert_eq!(service.trees.sockets(), [u]);
-    service.open_tree(0, b"/linux", 5).unwrap();
+    service.open_tree(0, b"/linux", 5, false).unwrap();
     let mut again = Disk::new(Client(Rc::new(RefCell::new((service, 9))), 0), root);
     assert_eq!(again.lookup(root, b"u").map(|found| found.0), Ok(u));
     assert_eq!(again.lookup(root, b"v").map(|found| found.0), Ok(v));
@@ -1088,6 +1099,57 @@ fn sample(op: u32, node: Node, writable: bool) -> Vec<u8> {
         _ => &[],
     };
     [&node[..], &rest.concat()].concat()
+}
+
+/// What a program may only read stays as it is, also through a door or shared memory.
+#[test]
+fn a_tree_to_read_changes_nothing() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    let file = files.create(root, b"secret", Kind::File, 0o600).unwrap();
+    files.write_file(file, 0, b"text").unwrap();
+    let opened = shared.borrow_mut().0.open_tree(1, b"/linux", 5, true);
+    assert_eq!(opened, Ok(root));
+    let door = shared.borrow_mut().0.open_door(1).unwrap();
+    let mut reader = Disk::new(Client(shared.clone(), 1), root);
+    assert_eq!(reader.lookup(root, b"secret").unwrap().0, file);
+    reader.hold(file);
+
+    let all = |shared: &Shared| {
+        let list = request(shared, 0, TREE_LIST, &[&root.to_le_bytes(), &[0; 4]]);
+        let stat = |node: Node| request(shared, 0, TREE_STAT, &[&node.to_le_bytes()]);
+        (list, stat(root), stat(file))
+    };
+    let before = all(&shared);
+    let changes = [
+        TREE_WRITE,
+        TREE_SIZE,
+        TREE_CREATE,
+        TREE_CREATE_LINK,
+        TREE_ADD_NAME,
+        TREE_REMOVE,
+        TREE_RENAME,
+        TREE_PERMISSIONS,
+        TREE_MODIFIED,
+    ];
+    for op in changes {
+        for node in [root, file] {
+            let answer = request(&shared, 1, op, &[&sample(op, node, true)]);
+            assert_eq!(answer, refused(ERR_DENIED), "{op}");
+        }
+    }
+    for rights in [RIGHT_WRITE, RIGHT_READ | RIGHT_WRITE] {
+        let asked: [&[u8]; 3] = [&door.to_le_bytes(), &file.to_le_bytes(), &[rights]];
+        let answer = request(&shared, 1, TREE_DOOR_FILE, &asked);
+        assert_eq!(answer, refused(ERR_DENIED));
+    }
+    let map = sample(TREE_MAP, file, true);
+    let mapped = shared.borrow_mut().0.map_part(1, &map, || None).map(drop);
+    assert_eq!(mapped, Err(ERR_DENIED));
+    let mut text = [0; 4];
+    assert_eq!(reader.read_file(file, 0, &mut text), Ok(4));
+    assert_eq!((&text, all(&shared)), (b"text", before));
 }
 
 #[test]

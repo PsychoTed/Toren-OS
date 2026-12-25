@@ -19,12 +19,12 @@ use super::mapped::Mapped;
 use super::{Code, Service, code};
 use crate::access::{self, UNLINKED_ROOT};
 use crate::protocol::{
-    APPEND, ERR_BUSY, ERR_GRANTS_FULL, ERR_INTERNAL, ERR_LOST, ERR_MALFORMED, ERR_NOT_A_DIRECTORY,
-    ERR_NOT_FOUND, FAILURE, KIND_DIR, KIND_FILE, KIND_LINK, KIND_SOCKET, META_SIZE, NO_PERMISSIONS,
-    TREE_ADD_NAME, TREE_CLOSE_DOOR, TREE_CREATE, TREE_CREATE_LINK, TREE_DOOR_FILE, TREE_HOLD,
-    TREE_LIST, TREE_LOOKUP, TREE_MODIFIED, TREE_PERMISSIONS, TREE_READ, TREE_READ_LINK,
-    TREE_RELEASE, TREE_REMOVE, TREE_RENAME, TREE_SIZE, TREE_SPACE, TREE_STAT, TREE_SYNC,
-    TREE_WRITE,
+    APPEND, ERR_BUSY, ERR_DENIED, ERR_GRANTS_FULL, ERR_INTERNAL, ERR_LOST, ERR_MALFORMED,
+    ERR_NOT_A_DIRECTORY, ERR_NOT_FOUND, FAILURE, KIND_DIR, KIND_FILE, KIND_LINK, KIND_SOCKET,
+    META_SIZE, NO_PERMISSIONS, TREE_ADD_NAME, TREE_CLOSE_DOOR, TREE_CREATE, TREE_CREATE_LINK,
+    TREE_DOOR_FILE, TREE_HOLD, TREE_LIST, TREE_LOOKUP, TREE_MODIFIED, TREE_PERMISSIONS, TREE_READ,
+    TREE_READ_LINK, TREE_RELEASE, TREE_REMOVE, TREE_RENAME, TREE_SIZE, TREE_SPACE, TREE_STAT,
+    TREE_SYNC, TREE_WRITE,
 };
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
@@ -32,8 +32,8 @@ use tfs::dev::BlockDevice;
 use tfs::format::BLOCK_SIZE;
 use tfs::fs::{DirEntry, FsError, Inode, ObjKind, ROOT_OBJ};
 
-/// Trees served at once.
-pub const MAX_TREES: usize = 8;
+/// Trees served at once: an installed app has three.
+pub const MAX_TREES: usize = 24;
 /// Objects that one client can hold.
 const MAX_HELD: usize = 4096;
 /// Objects that are known without being held: the ones that were used last. The client looks a path up again for each use, or
@@ -55,6 +55,8 @@ const REQUEST_BYTES: u64 = 4096;
 pub(super) struct Tree {
     /// The folder.
     root: u64,
+    /// From `TREE_TO_READ`.
+    only_to_read: bool,
     held: BTreeSet<u64>,
     /// Folders that were removed while they were held, as they were.
     gone: BTreeMap<u64, Inode>,
@@ -220,8 +222,15 @@ fn unlinked_name(obj: u64) -> [u8; 16] {
 }
 
 impl<D: BlockDevice> Service<D> {
-    /// `TREE`: serve the folder at `path` as tree `id`, which is not in use. Returns its number.
-    pub fn open_tree(&mut self, id: usize, path: &[u8], now_ns: u64) -> Result<u64, Code> {
+    /// `TREE`, or `TREE_TO_READ` if `only_to_read`: serve the folder at `path` as tree `id`, which is not in use. Returns its
+    /// number.
+    pub fn open_tree(
+        &mut self,
+        id: usize,
+        path: &[u8],
+        now_ns: u64,
+        only_to_read: bool,
+    ) -> Result<u64, Code> {
         access::check_tree(super::path(path)?)?;
         if self.trees.list.len() >= MAX_TREES || self.trees.list.contains_key(&id) {
             return Err(ERR_GRANTS_FULL);
@@ -243,6 +252,7 @@ impl<D: BlockDevice> Service<D> {
         self.finish(made)?;
         let tree = Tree {
             root,
+            only_to_read,
             ..Tree::default()
         };
         self.trees.list.insert(id, tree);
@@ -253,6 +263,14 @@ impl<D: BlockDevice> Service<D> {
     pub(super) fn tree(&mut self, id: usize) -> Result<&mut Tree, Code> {
         let tree = self.trees.list.get_mut(&id).ok_or(ERR_INTERNAL)?;
         if tree.lost { Err(ERR_LOST) } else { Ok(tree) }
+    }
+
+    /// Whether the client of tree `id` may change anything.
+    pub(super) fn may_change(&mut self, id: usize) -> Result<(), Code> {
+        if self.tree(id)?.only_to_read {
+            return Err(ERR_DENIED);
+        }
+        Ok(())
     }
 
     /// The client of tree `id` is gone.
@@ -677,6 +695,7 @@ impl<D: BlockDevice> Service<D> {
         out: &mut [u8],
         now_ns: u64,
     ) -> Result<usize, Code> {
+        self.may_change(id)?;
         self.forget_read();
         let (fs, vol) = (self.fs.as_mut().ok_or(ERR_INTERNAL)?, self.vol);
         let tree = self.trees.list.get_mut(&id).ok_or(ERR_INTERNAL)?;

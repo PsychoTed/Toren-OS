@@ -90,6 +90,9 @@ impl<D: BlockDevice> Service<D> {
             return Err(ERR_MALFORMED);
         }
         self.trees.holds(id, node)?;
+        if writable {
+            self.may_change(id)?;
+        }
         if !self.trees.mapped.parts.contains_key(&key) {
             if or_copy && self.trees.mapped.parts.len() >= PARTS_FOR_COPIES {
                 return Err(ERR_GRANTS_FULL);
