@@ -7,8 +7,9 @@
 //! The compositor lays out its desktop, title bars, menus and windows in
 //! logical pixels. [`crate::display::Display`] multiplies by the scale when
 //! it draws, and apps get physical buffer sizes plus the scale in every
-//! `Configure`. One output, so one process-wide value, set before the
-//! first layout.
+//! `Configure`. One output, so one process-wide value. The event loop
+//! changes it between two frames, and a window that has not answered yet is
+//! drawn stretched meanwhile.
 
 use core::sync::atomic::{AtomicU16, Ordering};
 
@@ -56,7 +57,7 @@ pub fn from_buffer(physical: u32) -> u32 {
     from_buffer_at(physical, percent())
 }
 
-fn from_buffer_at(physical: u32, percent: u16) -> u32 {
+pub fn from_buffer_at(physical: u32, percent: u16) -> u32 {
     (u64::from(physical) * 100).div_ceil(u64::from(percent.max(1))) as u32
 }
 
@@ -77,9 +78,39 @@ pub fn pointer(logical: i32) -> i32 {
     (i64::from(logical) * i64::from(percent()) / 100) as i32
 }
 
+/// The smallest desktop, in logical pixels: the question about a trial, the menu and a window have
+/// room there.
+const LEAST: (u32, u32) = (480, 320);
+
+/// `percent`, or the largest step below it that leaves a screen of `width` x `height` pixels room
+/// for a desktop.
+pub fn usable(percent: u16, width: u32, height: u32) -> u16 {
+    let fits = |&step: &u16| {
+        step <= percent && logical_at(width, step) >= LEAST.0 && logical_at(height, step) >= LEAST.1
+    };
+    let mut steps = toren_settings::Scale::STEPS.into_iter().rev();
+    steps.find(fits).unwrap_or(100)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scale_never_leaves_the_desktop_without_room() {
+        for (percent, width, height, used) in [
+            (200, 3840, 2160, 200),
+            (200, 1280, 800, 200),
+            (200, 1024, 768, 200),
+            (200, 800, 600, 150),
+            (175, 800, 600, 150),
+            (125, 800, 600, 125),
+            (200, 640, 480, 125),
+            (100, 320, 200, 100),
+        ] {
+            assert_eq!(usable(percent, width, height), used, "{width}x{height}");
+        }
+    }
 
     #[test]
     fn a_covering_rectangle_leaves_no_buffer_pixel_out() {

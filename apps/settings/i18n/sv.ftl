@@ -40,6 +40,13 @@ try-missing = { $name } finns inte kvar.
 try-unusable = { $name } är skadat och kan inte användas.
 try-failed = { $name } kunde inte visas. Försök igen.
 
+display = Skärm
+scale-hint = Storleken på texter, knappar och fönster:
+scale-automatic = Automatisk
+scale-automatic-hint = Automatisk väljer storlek efter hur många pixlar skärmen har och hur stor den är.
+scale-trial = Valet syns direkt. Svara högst upp på skärmen för att behålla det, annars är den gamla storleken tillbaka efter 15 sekunder.
+scale-failed = Storleken kunde inte ändras. Försök igen.
+
 logs = Loggar
 logs-hint = Loggarna berättar vad systemet och programmen har gjort. De hjälper till att hitta varför något gick fel.
 hardware-log = Logga vad hårdvaran gör
@@ -61,6 +68,7 @@ logs-not-saved = Loggarna kunde inte sparas. Försök igen.
 logs-no-answer = Loggtjänsten svarar inte. Försök igen.
 
 time = Datum och tid
+time-page = Tid
 city-search = Skriv för att söka stad eller land: { $text }|
 cities = Städer
 no-city = Ingen stad passar. Pröva en annan stad i samma tidszon.

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The window, and its page Appearance.
 
-use crate::{export, ids, locale, locale::Locale, logs::Logs, time, time::Time};
+use crate::{display, display::Display, export, ids};
+use crate::{locale, locale::Locale, logs::Logs, time, time::Time};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
@@ -15,7 +16,7 @@ use toren_settings::import::{Look, Outcome, Trial};
 use toren_settings::logs;
 use toren_settings::reader::Rejection;
 use toren_settings::theme_text::EXTENSION;
-use toren_settings::{Theme, ThemeId, Values};
+use toren_settings::{Scale, Theme, ThemeId, Values};
 
 /// How often the page looks for the answer to a request it sent.
 const POLL: Duration = Duration::from_millis(100);
@@ -28,6 +29,7 @@ pub enum Msg {
     Poll,
     /// Go to this page.
     Open(Section),
+    Display(display::Msg),
     Logs(logs::Request),
     Time(time::Msg),
     Locale(locale::Msg),
@@ -37,6 +39,7 @@ pub enum Msg {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
     Appearance,
+    Display,
     Time,
     Locale,
     Logs,
@@ -48,6 +51,7 @@ pub enum Job {
     List,
     Try(Look),
     Import(PickedFile),
+    Scale(Scale),
 }
 
 pub enum Answer {
@@ -55,6 +59,8 @@ pub enum Answer {
     List(Option<Vec<ThemeId>>),
     Try(Look, Trial),
     Import(Outcome),
+    /// Whether the desktop shows it.
+    Scale(bool),
 }
 
 /// Runs one job at a time without holding up the window.
@@ -83,7 +89,9 @@ enum Picking {
 pub struct Page<L, W, G> {
     look: L,
     section: Section,
-    /// `None` without the log worker: then there is no such page.
+    /// `None` without the import worker: then there is no such page.
+    display: Option<Display<W>>,
+    /// `None` without the log worker, likewise.
     logs: Option<Logs<G>>,
     /// Also from the log worker.
     time: Option<Time<G>>,
@@ -111,6 +119,7 @@ where
     pub fn new(
         look: L,
         worker: Option<W>,
+        display: Option<Display<W>>,
         time: Option<Time<G>>,
         locale: Option<Locale<G>>,
         logs: Option<G>,
@@ -118,6 +127,7 @@ where
         let mut page = Self {
             look,
             section: Section::Appearance,
+            display,
             logs: logs.map(Logs::new),
             time,
             locale,
@@ -178,6 +188,8 @@ where
                     self.start(Job::List);
                 }
             }
+            // The page Display has a worker of its own.
+            Answer::Scale(_) => {}
         }
     }
 
@@ -289,12 +301,17 @@ where
 
     fn timers(&self) -> Vec<Timer<Msg>> {
         let asked = self.busy
+            || self.display.as_ref().is_some_and(Display::busy)
             || self.logs.as_ref().is_some_and(Logs::busy)
             || self.time.as_ref().is_some_and(Time::busy)
             || self.locale.as_ref().is_some_and(Locale::busy);
         let mut timers = Vec::new();
         if asked {
             timers.push(every("worker", POLL, Msg::Poll));
+        }
+        if self.section == Section::Display {
+            let tick = Msg::Display(display::Msg::Tick);
+            timers.push(every("scale", Duration::from_secs(1), tick));
         }
         if self.section == Section::Time {
             let tick = Msg::Time(time::Msg::Tick);
@@ -309,6 +326,11 @@ where
         match message {
             Msg::Open(section) => {
                 self.section = section;
+                if section == Section::Display
+                    && let Some(display) = &mut self.display
+                {
+                    display.update(display::Msg::Open);
+                }
                 if section == Section::Logs
                     && let Some(logs) = &mut self.logs
                 {
@@ -323,6 +345,11 @@ where
                     && let Some(locale) = &mut self.locale
                 {
                     locale.update(locale::Msg::Open);
+                }
+            }
+            Msg::Display(message) => {
+                if let Some(display) = &mut self.display {
+                    display.update(message);
                 }
             }
             Msg::Logs(request) => {
@@ -341,6 +368,9 @@ where
                 }
             }
             Msg::Poll => {
+                if let Some(display) = &mut self.display {
+                    display.poll();
+                }
                 if let Some(locale) = &mut self.locale {
                     locale.poll();
                 }
@@ -432,25 +462,34 @@ where
 
     fn view(&self) -> Element<'_, Msg> {
         let mut page = Vec::new();
-        if self.logs.is_some() {
+        if self.logs.is_some() || self.display.is_some() {
             let go = |id, section| {
                 button(Text::id(id))
                     .on_press(Msg::Open(section))
                     .selected(self.section == section)
             };
             let mut pages = vec![go(ids::APPEARANCE, Section::Appearance).id("go-appearance")];
+            if self.display.is_some() {
+                pages.push(go(ids::DISPLAY, Section::Display).id("go-display"));
+            }
             if self.time.is_some() {
-                pages.push(go(ids::TIME, Section::Time).id("go-time"));
+                pages.push(go(ids::TIME_PAGE, Section::Time).id("go-time"));
             }
             if self.locale.is_some() {
                 pages.push(go(ids::LANGUAGE, Section::Locale).id("go-language"));
             }
-            pages.push(go(ids::LOGS, Section::Logs).id("go-logs"));
+            if self.logs.is_some() {
+                pages.push(go(ids::LOGS, Section::Logs).id("go-logs"));
+            }
             page.push(row(pages).spacing(8));
         }
         // The rest of the window, so a long message can take two lines.
         let mut room = Length::Fill;
         let status = match (self.section, &self.time, &self.locale, &self.logs) {
+            (Section::Display, ..) if let Some(display) = &self.display => {
+                page.extend(display.view());
+                &display.status
+            }
             (Section::Logs, _, _, Some(logs)) => {
                 page.extend(logs.view());
                 &logs.status

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Protocol 8: ask the import worker (`user/theme-importer`) to save a picked
-//! theme file, list the saved themes or put one on trial (ADR-0043). Only an
+//! theme file, list the saved themes, or put a theme or a scale on trial (ADR-0043). Only an
 //! import carries a capability, the read-only file. Answers are fixed codes
 //! and theme IDs, never file text.
-use crate::{MAX_THEMES, Theme, ThemeId, reader::Rejection};
+use crate::{MAX_THEMES, Scale, Theme, ThemeId, reader::Rejection};
 use libtoren::{
     Deadline, Endpoint, Error, Handle, Message,
     wire::{HEADER_SIZE, Packet, header},
@@ -14,6 +14,7 @@ const VERSION: u16 = 1;
 const IMPORT: u32 = 1;
 const LIST: u32 = 2;
 const TRY: u32 = 3;
+const SCALE: u32 = 4;
 const ID: usize = 32;
 /// Room for every request and reply; the longest is a full list.
 pub const MESSAGE_BYTES: usize = HEADER_SIZE + 1 + MAX_THEMES * ID;
@@ -53,6 +54,8 @@ pub enum Request {
     Import,
     List,
     Try(Look),
+    /// Show the desktop at this scale.
+    Scale(Scale),
 }
 
 impl Request {
@@ -63,17 +66,21 @@ impl Request {
             (IMPORT, []) => Some(Self::Import),
             (LIST, []) => Some(Self::List),
             (TRY, name) => Look::new(core::str::from_utf8(name).ok()?).map(Self::Try),
+            (SCALE, raw) => {
+                let raw = u16::from_le_bytes(raw.try_into().ok()?);
+                Scale::from_raw(raw.into()).map(Self::Scale)
+            }
             _ => None,
         }
     }
 
     fn write(&self, buf: &mut [u8; MESSAGE_BYTES]) -> Result<usize, Error> {
-        let (op, name) = match self {
-            Self::Import => (IMPORT, ""),
-            Self::List => (LIST, ""),
-            Self::Try(look) => (TRY, look.name()),
-        };
-        finish(buf, op, name.as_bytes())
+        match self {
+            Self::Import => finish(buf, IMPORT, &[]),
+            Self::List => finish(buf, LIST, &[]),
+            Self::Try(look) => finish(buf, TRY, look.name().as_bytes()),
+            Self::Scale(scale) => finish(buf, SCALE, &scale.0.to_le_bytes()),
+        }
     }
 }
 
@@ -114,6 +121,8 @@ pub enum Answer {
     /// `None`: the settings service did not answer.
     List(Option<Installed>),
     Try(Trial),
+    /// Whether the scale is on screen now. The desktop asks whether to keep it, unless it is the saved one.
+    Scale(bool),
 }
 
 impl Answer {
@@ -123,6 +132,7 @@ impl Answer {
             Request::Import => Self::Import(Outcome::Failed),
             Request::List => Self::List(None),
             Request::Try(_) => Self::Try(Trial::Failed),
+            Request::Scale(_) => Self::Scale(false),
         }
     }
 
@@ -154,6 +164,7 @@ impl Answer {
                 finish(buf, LIST, &payload[..end])
             }
             Self::Try(trial) => finish(buf, TRY, &[*trial as u8]),
+            Self::Scale(shown) => finish(buf, SCALE, &[u8::from(!shown)]),
         }
     }
 
@@ -195,6 +206,7 @@ impl Answer {
                     .into_iter()
                     .find(|trial| *trial as u8 == code)?,
             ),
+            SCALE if rest.is_empty() && code <= 1 => Self::Scale(code == 0),
             _ => return None,
         })
     }
@@ -247,6 +259,14 @@ impl Importer {
     pub fn try_look(self, look: Look, deadline: Deadline) -> Result<Trial, Error> {
         match self.call(Request::Try(look), None, deadline)? {
             Answer::Try(trial) => Ok(trial),
+            _ => Err(Error::InvalidArgument),
+        }
+    }
+
+    /// Show the desktop at `scale` for a moment, as [`Self::try_look`]. Returns whether it does.
+    pub fn try_scale(self, scale: Scale, deadline: Deadline) -> Result<bool, Error> {
+        match self.call(Request::Scale(scale), None, deadline)? {
+            Answer::Scale(shown) => Ok(shown),
             _ => Err(Error::InvalidArgument),
         }
     }
@@ -311,6 +331,7 @@ mod tests {
         answers.extend(
             [Trial::Shown, Trial::Missing, Trial::Unusable, Trial::Failed].map(Answer::Try),
         );
+        answers.extend([true, false].map(Answer::Scale));
         for answer in answers {
             let mut buf = [0xaa; MESSAGE_BYTES];
             let len = answer.write(&mut buf).unwrap();
@@ -345,6 +366,8 @@ mod tests {
             Request::List,
             Request::Try(Look::Bundled(Theme::HighContrast)),
             Request::Try(Look::Saved(id("mine"))),
+            Request::Scale(Scale::AUTO),
+            Request::Scale(Scale::percent(200).unwrap()),
         ] {
             let mut buf = [0; MESSAGE_BYTES];
             let len = request.write(&mut buf).unwrap();
@@ -362,6 +385,9 @@ mod tests {
             let len = finish(&mut buf, TRY, name.as_bytes()).unwrap();
             assert_eq!(Request::decode(&buf[..len]), None, "{name}");
         }
+        let mut buf = [0; MESSAGE_BYTES];
+        let len = finish(&mut buf, SCALE, &[126, 0]).unwrap();
+        assert_eq!(Request::decode(&buf[..len]), None);
         assert_eq!(Request::decode(&[]), None);
     }
 }

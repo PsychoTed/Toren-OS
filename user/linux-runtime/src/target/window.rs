@@ -5,7 +5,7 @@
 use super::PAGE;
 use super::ranges::Range;
 use super::windows::Memory;
-use crate::pixels::{Scale, over, window_place, window_units};
+use crate::pixels::{Scale, over, whole_scale, window_place, window_units};
 use alloc::vec::Vec;
 use libtoren::{
     Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, flags, mem_create,
@@ -192,6 +192,8 @@ pub struct Told {
 #[derive(Default)]
 pub struct News {
     pub told: Option<Told>,
+    /// It has another scale: there is nothing in its pixels until the program's picture is drawn again.
+    pub rescaled: bool,
     /// What the user did with the mouse in it, and where, in 256ths of the program's units.
     pub mouse: Vec<([i32; 2], PointerEvent)>,
     /// Scancodes, and whether the key is down. 0 for a new start without any.
@@ -214,6 +216,8 @@ pub struct ToplevelWindow {
     /// The compositor waits with the new size.
     deferred: bool,
     percent: u32,
+    /// It changed since the last picture was drawn.
+    rescaled: bool,
     /// The size of the program's last picture, in the window's pixels.
     picture: (u32, u32),
     damage: Option<Damage>,
@@ -341,6 +345,7 @@ impl ToplevelWindow {
             wanted: None,
             deferred: false,
             percent: scale.into(),
+            rescaled: false,
             picture: (0, 0),
             damage: None,
             room: true,
@@ -398,6 +403,11 @@ impl ToplevelWindow {
     /// Whether it gets the keys.
     pub fn has_focus(&self) -> bool {
         self.focused
+    }
+
+    /// The scale that a program should draw for: pixels for each of its units.
+    pub fn scale(&self) -> i32 {
+        whole_scale(self.percent)
     }
 
     /// The window as the program is to know it.
@@ -491,7 +501,9 @@ impl ToplevelWindow {
                     state,
                     scale,
                 }) => {
-                    (self.state, self.percent) = (state, scale.into());
+                    let before = core::mem::replace(&mut self.percent, scale.into());
+                    self.rescaled |= before != self.percent;
+                    self.state = state;
                     self.wanted = Some((width, height, serial));
                     self.deferred = false;
                     if self.resize()? {
@@ -503,6 +515,9 @@ impl ToplevelWindow {
         }
         if self.wanted.is_some() && self.resize()? {
             news.told = Some(self.told());
+        }
+        if self.wanted.is_none() {
+            news.rescaled = core::mem::take(&mut self.rescaled);
         }
         Ok(news)
     }

@@ -1,38 +1,54 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The look on trial (ADR-0043). It lies over the saved settings in memory and
+//! What is on trial (ADR-0043): a look, or a scale. It lies over the saved settings in memory and
 //! is never written to disk, so the end of the timer, a crash or a restart all
-//! bring the saved look back.
+//! bring back what was saved.
 #![forbid(unsafe_code)]
 
-use toren_settings::{Key, MAX_BATCH, TRIAL_NS, Value, Values};
+use toren_settings::{Key, MAX_BATCH, Running, Scale, TRIAL_NS, Tried, Value, Values};
 
 #[derive(Clone, Copy)]
 pub struct Trial {
-    /// Only the theme keys count.
-    look: Values,
-    until: u64,
+    /// Only the keys that `running.tried` covers count.
+    values: Values,
+    running: Running,
 }
 
 impl Trial {
-    pub fn new(look: Values, now: u64) -> Self {
-        Self {
-            look,
-            until: now.saturating_add(TRIAL_NS).min(u64::MAX - 1),
-        }
+    pub fn look(look: Values, now: u64) -> Self {
+        Self::new(look, Tried::Look, now)
     }
 
-    pub fn until(&self) -> u64 {
-        self.until
+    pub fn scale(scale: Scale, now: u64) -> Self {
+        let mut values = toren_settings::defaults();
+        values[Key::DisplayScale as usize] = Value::Scale(scale);
+        Self::new(values, Tried::Scale, now)
+    }
+
+    fn new(values: Values, tried: Tried, now: u64) -> Self {
+        let until = now.saturating_add(TRIAL_NS).min(u64::MAX - 1);
+        let running = Running { until, tried };
+        Self { values, running }
+    }
+
+    pub fn running(&self) -> Running {
+        self.running
+    }
+
+    fn covered(&self) -> impl Iterator<Item = Value> {
+        let tried = self.running.tried;
+        self.values
+            .into_iter()
+            .filter(move |v| tried.covers(v.key()))
     }
 
     pub fn over(&self, now: u64) -> bool {
-        now >= self.until
+        now >= self.running.until
     }
 
-    /// `saved` with the look on trial over it.
+    /// `saved` with what is on trial over it.
     pub fn over_saved(&self, saved: &Values) -> Values {
         let mut shown = *saved;
-        for value in self.look.into_iter().filter(|v| v.key().is_theme()) {
+        for value in self.covered() {
             shown[value.key() as usize] = value;
         }
         shown
@@ -42,7 +58,7 @@ impl Trial {
     pub fn changes(&self) -> ([Value; MAX_BATCH], usize) {
         let mut changes = [Key::Theme.default_value(); MAX_BATCH];
         let mut count = 0;
-        for value in self.look.into_iter().filter(|v| v.key().is_theme()) {
+        for value in self.covered() {
             changes[count] = value;
             count += 1;
         }
@@ -62,13 +78,15 @@ mod tests {
         let mut look = defaults();
         look[Key::Theme as usize] = Value::Theme(Theme::Day);
         look[Key::CornerRadius as usize] = Key::CornerRadius.parse("0").unwrap();
-        let trial = Trial::new(look, 1_000);
+        let trial = Trial::look(look, 1_000);
         let shown = trial.over_saved(&saved);
         for key in Key::ALL {
             let from = if key.is_theme() { &look } else { &saved };
             assert_eq!(shown[key as usize], from[key as usize], "{key:?}");
         }
-        assert_eq!(trial.until(), 1_000 + TRIAL_NS);
+        let until = 1_000 + TRIAL_NS;
+        let tried = Tried::Look;
+        assert_eq!(trial.running(), Running { until, tried });
         assert!(!trial.over(1_000 + TRIAL_NS - 1));
         assert!(trial.over(1_000 + TRIAL_NS));
         let (changes, count) = trial.changes();
@@ -78,5 +96,24 @@ mod tests {
                 .iter()
                 .all(|v| look[v.key() as usize] == *v)
         );
+    }
+
+    #[test]
+    fn a_trial_of_a_scale_leaves_the_look_alone() {
+        let mut saved = defaults();
+        saved[Key::Theme as usize] = Value::Theme(Theme::Day);
+        let scale = Value::Scale(Scale::percent(150).unwrap());
+        let trial = Trial::scale(Scale::percent(150).unwrap(), 0);
+        let shown = trial.over_saved(&saved);
+        for key in Key::ALL {
+            let expected = if key == Key::DisplayScale {
+                scale
+            } else {
+                saved[key as usize]
+            };
+            assert_eq!(shown[key as usize], expected, "{key:?}");
+        }
+        let (changes, count) = trial.changes();
+        assert_eq!(changes[..count], [scale]);
     }
 }

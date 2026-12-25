@@ -61,6 +61,7 @@ trusted-unlock-failed = Échec. Rien n'est déverrouillé.
 
 # Theme preview (ADR-0043): the question, with the seconds left after it.
 trusted-trial-question = Garder cette apparence ?
+trusted-trial-scale = Garder cette taille ?
 trusted-trial-keep = Garder (Super+K)
 trusted-trial-back = Revenir
 

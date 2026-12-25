@@ -60,6 +60,7 @@ trusted-unlock-failed = Det gick inte. Inget är upplåst.
 
 # Theme preview (ADR-0043): the question, with the seconds left after it.
 trusted-trial-question = Behålla utseendet?
+trusted-trial-scale = Behålla storleken?
 trusted-trial-keep = Behåll (Super+K)
 trusted-trial-back = Gå tillbaka
 

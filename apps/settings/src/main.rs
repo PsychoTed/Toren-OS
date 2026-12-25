@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `settings`: the Settings app. Its first page, Appearance, shows the look
 //! in use, exports it as a theme file, imports theme files and tries themes
-//! (docs/THEMES.md, ADR-0043). The page Logs turns the hardware log on or off
+//! (docs/THEMES.md, ADR-0043). The page Display tries another scale. The page Logs turns the hardware log on or off
 //! and saves the logs on a USB stick (ADR-0046). The page Date and time chooses the time zone
 //! (ADR-0057), and Language and keyboard the language and the layout. The app only reads settings
 //! (`settings-read`); the rest goes through the import worker
-//! (`theme-import`), which cannot keep a look either, and the log worker
+//! (`theme-import`), which cannot keep a look or a scale either, and the log worker
 //! (`logs`), which never tells what is in a log and also saves the time zone, the language and the layout.
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
@@ -16,6 +16,8 @@ extern crate alloc;
 
 #[cfg(any(target_os = "none", test))]
 mod appearance;
+#[cfg(any(target_os = "none", test))]
+mod display;
 #[cfg(any(target_os = "none", test))]
 mod export;
 #[cfg(any(target_os = "none", test))]
@@ -62,6 +64,7 @@ fn main() {}
 #[cfg(target_os = "none")]
 mod target {
     use crate::appearance::Page;
+    use crate::display::Display;
     use crate::locale::Locale;
     use crate::time::{Reading, Time};
     use crate::{export, worker};
@@ -107,7 +110,18 @@ mod target {
         };
         // Without the import worker the page still exports; without the log worker there is no
         // page about the logs.
-        let themes = start.capability("theme-import").and_then(worker::themes);
+        let importer = start.capability("theme-import");
+        let themes = importer.and_then(worker::themes);
+        let scale = move || {
+            let deadline = Deadline::At(clock_get().ok()?.saturating_add(READ_NS));
+            match client?.get(Key::DisplayScale, deadline).ok()? {
+                (Value::Scale(scale), _) => Some(scale),
+                _ => None,
+            }
+        };
+        let display = importer
+            .and_then(worker::display)
+            .map(|worker| Display::new(worker, scale));
         let log_worker = start.capability("logs");
         let logs = log_worker.and_then(worker::logs);
         let time = log_worker
@@ -116,7 +130,7 @@ mod target {
         let locale = log_worker
             .and_then(worker::locale)
             .map(|worker| Locale::new(worker, || (toren_app::language(), toren_app::keyboard())));
-        let page = Page::new(look, themes, time, locale, logs);
+        let page = Page::new(look, themes, display, time, locale, logs);
         toren_app::run(start, "settings", page, &crate::TRANSLATIONS)
     }
 }

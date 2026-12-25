@@ -8,8 +8,17 @@ const RETRY_NS: u64 = 1_000_000_000;
 pub struct Geometry {
     pub area: Damage,
     pub state: WindowState,
+    /// The scale that the pixels are drawn for.
+    pub scale: u16,
     // The buffer epoch changes only when pixel dimensions change.
     pub epoch: u64,
+}
+
+impl Geometry {
+    /// Whether the same pixels do for both.
+    pub fn shows_same(&self, other: Geometry) -> bool {
+        (self.area, self.scale) == (other.area, other.scale)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -37,6 +46,7 @@ impl Resize {
                     height,
                 },
                 state: WindowState::Normal,
+                scale: crate::scale::percent(),
                 epoch: 0,
             },
             pending: None,
@@ -49,6 +59,7 @@ impl Resize {
             geometry: Geometry {
                 area,
                 state,
+                scale: crate::scale::percent(),
                 epoch: if area == self.active.area {
                     self.active.epoch
                 } else {
@@ -87,8 +98,13 @@ impl Resize {
             height: p.geometry.area.height,
             serial: p.serial,
             state: p.geometry.state,
-            scale: crate::scale::percent(),
+            scale: p.geometry.scale,
         })
+    }
+
+    /// Whether what the client was last asked to draw is for another scale than the one in use.
+    pub fn outdated(&self) -> bool {
+        self.pending.map_or(self.active, |p| p.geometry).scale != crate::scale::percent()
     }
 
     pub fn deadline(&self) -> Option<u64> {
@@ -122,5 +138,35 @@ impl Resize {
 
     pub fn cancel(&mut self) {
         self.pending = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn another_scale_asks_for_new_pixels_even_at_the_same_size() {
+        let mut resize = Resize::new(1920, 1080);
+        assert!(!resize.outdated());
+        // It was drawn before the scale changed to the one in use.
+        resize.active.scale = 150;
+        assert!(resize.outdated());
+        let area = resize.active.area;
+        resize.configure(7, area, WindowState::Fullscreen);
+        assert!(!resize.outdated());
+        let now = resize.event().unwrap();
+        assert!(matches!(now, CompositorEvent::Configure { scale: 100, .. }));
+        resize.delivered(now, 0);
+        let geometry = resize.ack(7).unwrap();
+        assert!(!geometry.shows_same(resize.active));
+        // The buffers still fit.
+        assert_eq!(geometry.epoch, resize.active.epoch);
+        resize.commit(geometry);
+        assert!(!resize.outdated());
+        // What it was asked for before the change is no answer either.
+        resize.configure(8, area, WindowState::Normal);
+        resize.pending.as_mut().unwrap().geometry.scale = 150;
+        assert!(resize.outdated());
     }
 }

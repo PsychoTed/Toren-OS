@@ -42,7 +42,7 @@ const DISPLAY: u32 = 1;
 const GLOBALS: [(&str, u32, Kind); 9] = [
     ("wl_compositor", 4, Kind::Compositor),
     ("wl_shm", 1, Kind::Shm),
-    ("wl_output", 3, Kind::Output),
+    ("wl_output", 3, Kind::Output(0)),
     ("xdg_wm_base", 5, Kind::Shell(0)),
     ("zxdg_decoration_manager_v1", 1, Kind::Decorations),
     ("wl_seat", 5, Kind::Seat(0)),
@@ -70,7 +70,8 @@ enum Kind {
     Pool,
     Buffer,
     Surface,
-    Output,
+    /// With the version that the program uses.
+    Output(u32),
     /// `xdg_wm_base`, with its version.
     Shell(u32),
     Positioner,
@@ -469,7 +470,7 @@ impl<H: Host> Client<H> {
                 // Whatever the program wants, the frame is Toren's (ADR-0024).
                 event(&mut self.output, object, 0, |e| e.uint(2));
             }
-            (Kind::Output | Kind::Decorations | Kind::OldDecoration, 0) => self.remove(object),
+            (Kind::Output(_) | Kind::Decorations | Kind::OldDecoration, 0) => self.remove(object),
             (Kind::OldDecorations, 0) => {
                 let (frame, surface) = (args.uint()?, args.uint()?);
                 if !matches!(self.objects.get(&surface), Some(Kind::Surface)) {
@@ -506,6 +507,7 @@ impl<H: Host> Client<H> {
         let kind = match kind {
             Kind::Shell(_) => Kind::Shell(version),
             Kind::Seat(_) => Kind::Seat(version),
+            Kind::Output(_) => Kind::Output(version),
             kind => *kind,
         };
         self.add(object, kind)?;
@@ -515,7 +517,7 @@ impl<H: Host> Client<H> {
                     event(&mut self.output, object, 0, |e| e.uint(format));
                 }
             }
-            Kind::Output => self.describe_screen(object, version),
+            Kind::Output(_) => self.describe_screen(object, version),
             Kind::Subcompositor => self.has_parts = true,
             // Programs that never ask for a frame of their own hear it here.
             Kind::OldDecorations => event(&mut self.output, object, 0, |e| e.uint(2)),
@@ -543,9 +545,40 @@ impl<H: Host> Client<H> {
             e.int(screen.height);
             e.int(screen.refresh);
         });
+        self.tell_scale(output, version);
+    }
+
+    fn tell_scale(&mut self, output: u32, version: u32) {
+        // Older programs know nothing of a scale, nor of an end of the description.
         if version >= 2 {
-            event(out, output, 3, |e| e.int(screen.scale));
-            event(out, output, 2, |_| ());
+            let scale = self.screen.scale;
+            event(&mut self.output, output, 3, |e| e.int(scale));
+            event(&mut self.output, output, 2, |_| ());
+        }
+    }
+
+    /// The screen has another scale from now on.
+    pub fn set_scale(&mut self, scale: i32) {
+        if core::mem::replace(&mut self.screen.scale, scale) == scale {
+            return;
+        }
+        let outputs = self.objects.iter().filter_map(|(number, kind)| match kind {
+            Kind::Output(version) => Some((*number, *version)),
+            _ => None,
+        });
+        for (output, version) in outputs.collect::<Vec<_>>() {
+            self.tell_scale(output, version);
+        }
+    }
+
+    /// Show the window's last picture once more, all of it: the host's pixels are new.
+    pub fn show_again(&mut self, host: &mut H, window: Window) {
+        if let Some(surface) = self.surfaces.get_mut(&window)
+            && let Some((view, _)) = surface.view
+        {
+            surface.damage.clear();
+            surface.damage.push(Rect { x: 0, y: 0, ..view });
+            self.refresh(host, window, false);
         }
     }
 
@@ -863,7 +896,7 @@ impl<H: Host> Client<H> {
     /// The window is on the screen, by all names that the program has for that.
     fn enter_screen(&mut self, surface: u32) {
         for (number, kind) in &self.objects {
-            if *kind == Kind::Output {
+            if matches!(kind, Kind::Output(_)) {
                 event(&mut self.output, surface, 0, |e| e.uint(*number));
             }
         }
