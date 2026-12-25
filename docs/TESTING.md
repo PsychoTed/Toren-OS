@@ -393,8 +393,11 @@ system, with nothing outside the partition changed (DOS-235).
 virtual disk goes past the IOMMU, which the kernel must notice. `TEST_IOMMU=intel make test` (or `amd`, which takes QEMU 10.2: older ones look for devices behind a PCIe port under the wrong number) runs every x86 case with one, except those that check a computer without one and those on QEMU's older machine type.
 `pci-device-legacy-iommu-intel` checks that the memory of a device whose reset fails is free again once the IOMMU has cut the device off,
 and that the device stays in quarantine.
+`nvme-driver` and `virtio-blk-driver` also leave the device running when its driver is gone: the kernel must reset it, and the next driver work.
+`tfs-disk-iommu-intel` has devices behind ports that can send everything up, behind ports that cannot and behind a switch. The
+log must name just the groups that this gives.
 `attack-iommu-intel` and `attack-iommu-amd` let a device copy to and from a page of the kernel. The page must be unchanged, the attempt reported (not required with AMD's: QEMU 8.2's
-unit never writes a report; 10.2's does), and after
+unit never writes a report; 10.2's does, but not for a detached device), and after
 the device is detached it must not reach its old buffer either. `attack-no-iommu` and `attack-iommu-intel-off` (`iommu=off`) run
 the same attack and must find the page overwritten, or the first would prove nothing.
 The device also sends interrupts: with the IOMMU only its own arrives, not one from an entry that nobody has, that belongs to another

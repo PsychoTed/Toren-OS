@@ -403,8 +403,9 @@ kernel stops xHCI and verifies HCHalted, then disables and verifies bus
 mastering. Retirement gives a busy temporary PCI alias up to 100 ms
 to become available. For PCIe functions, if Device Status reports pending
 transactions the retirement worker rechecks after waits of 100, 200 and
-400 ms. An unverified halt,
-bus-master disable, or PCIe drain quarantines the function (DOS-080).
+400 ms. After an unverified halt,
+bus-master disable, or PCIe drain the function is reset if it has Function Level Reset, and quarantined if not or if
+that fails (DOS-080).
 An xHCI function without a PCIe capability can still retire its MMIO grant
 with bus mastering disabled. That path does not establish DMA completion.
 
