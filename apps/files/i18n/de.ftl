@@ -7,6 +7,7 @@ back = Zurück
 forward = Vorwärts
 up = Nach oben
 refresh = Aktualisieren
+menu = Menü
 
 new-folder = Neuer Ordner
 rename = Umbenennen
@@ -17,6 +18,13 @@ remove = Löschen
 create = Erstellen
 cancel = Abbrechen
 stop = Anhalten
+
+keys-rename = F2
+keys-cut = Strg+X
+keys-copy = Strg+C
+keys-paste = Strg+V
+keys-remove = Entf
+keys-new-folder = Strg+Umschalt+N
 
 places = Orte
 place-home = Persönlicher Ordner

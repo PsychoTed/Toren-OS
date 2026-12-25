@@ -8,8 +8,9 @@ back = Back
 forward = Forward
 up = Up
 refresh = Refresh
+menu = Menu
 
-# The commands. Each has a sixth of the window's width.
+# The commands, in the menus.
 new-folder = New folder
 rename = Rename
 cut = Cut
@@ -19,6 +20,14 @@ remove = Delete
 create = Create
 cancel = Cancel
 stop = Stop
+
+# The keys of a command, at the end of its line in a menu.
+keys-rename = F2
+keys-cut = Ctrl+X
+keys-copy = Ctrl+C
+keys-paste = Ctrl+V
+keys-remove = Delete
+keys-new-folder = Ctrl+Shift+N
 
 # The sidebar.
 places = Places

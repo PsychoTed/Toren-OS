@@ -7,6 +7,7 @@ back = Précédent
 forward = Suivant
 up = Dossier parent
 refresh = Actualiser
+menu = Menu
 
 new-folder = Nouveau dossier
 rename = Renommer
@@ -17,6 +18,13 @@ remove = Supprimer
 create = Créer
 cancel = Annuler
 stop = Arrêter
+
+keys-rename = F2
+keys-cut = Ctrl+X
+keys-copy = Ctrl+C
+keys-paste = Ctrl+V
+keys-remove = Suppr
+keys-new-folder = Ctrl+Maj+N
 
 places = Emplacements
 place-home = Dossier personnel

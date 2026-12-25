@@ -5,6 +5,7 @@
 
 use super::canvas::Canvas;
 use super::list::{PlacedList, Positions};
+use super::menu::Menus;
 use super::text::Text;
 use super::theme::Role;
 use super::view::{Align, Element, Kind, Length, SemanticRole, TextSize};
@@ -90,6 +91,7 @@ pub(crate) struct Placed<M> {
     pub truncate: bool,
     /// Part of this row of the list before it: shown, but no input.
     pub row: Option<usize>,
+    pub menus: Menus<M>,
 }
 
 impl<M> Placed<M> {
@@ -102,8 +104,8 @@ impl<M> Placed<M> {
                 on_press,
                 on_secondary,
                 ..
-            } => on_press.is_some() || on_secondary.is_some(),
-            Widget::Canvas(canvas) => canvas.interactive(),
+            } => on_press.is_some() || on_secondary.is_some() || self.menus.any(),
+            Widget::Canvas(canvas) => canvas.interactive() || self.menus.any(),
             Widget::List(_) => true,
             Widget::Label { .. } => false,
         }
@@ -345,6 +347,7 @@ fn place_into<M>(element: Element<'_, M>, rect: Rect, placing: &mut Placing<'_, 
             padding: element.padding,
             truncate,
             row,
+            menus: element.menus,
         }),
         Kind::Canvas(canvas) => placing.out.push(Placed {
             key,
@@ -360,6 +363,7 @@ fn place_into<M>(element: Element<'_, M>, rect: Rect, placing: &mut Placing<'_, 
             padding: 0,
             truncate,
             row,
+            menus: element.menus,
         }),
         // A list in a list row is left out.
         Kind::List(_) if row.is_some() => {}
@@ -382,6 +386,7 @@ fn place_into<M>(element: Element<'_, M>, rect: Rect, placing: &mut Placing<'_, 
                 padding: 0,
                 truncate,
                 row,
+                menus: element.menus,
             });
             for (index, at) in view.rows().enumerate() {
                 let Some(rect) = view.row_rect(inner, at) else {
@@ -416,6 +421,7 @@ fn place_into<M>(element: Element<'_, M>, rect: Rect, placing: &mut Placing<'_, 
             padding: element.padding,
             truncate,
             row,
+            menus: element.menus,
         }),
     }
 }

@@ -5,10 +5,11 @@
 
 use super::canvas::{Area, Mapping, Paint, Segment, Shape};
 use super::layout::{Placed, Rect, Widget};
+use super::menu::Open;
 use super::scene::{Piece, intersect, union};
 use super::stretch;
 use super::theme::{Palette, Role};
-use super::view::Align;
+use super::view::{Align, TextSize};
 use crate::Size;
 use alloc::vec::Vec;
 use cosmic_text::{
@@ -155,6 +156,20 @@ impl TextEngine {
             fonts: FontSystem::new_with_locale_and_db("en-US".into(), db),
             cache: SwashCache::new(),
         }
+    }
+
+    /// How wide one line of `text` is, in whole pixels, with room for what
+    /// rounding adds at another scale.
+    pub fn width(&mut self, text: &str, metrics: (f32, f32)) -> u32 {
+        if text.is_empty() {
+            return 0;
+        }
+        let mut buffer = Buffer::new(&mut self.fonts, Metrics::new(metrics.0, metrics.1));
+        buffer.set_wrap(Wrap::None);
+        buffer.set_text(text, &Attrs::new(), Shaping::Advanced, None);
+        buffer.shape_until_scroll(&mut self.fonts, false);
+        let widest = buffer.layout_runs().map(|run| run.line_w);
+        widest.fold(0.0, f32::max) as u32 + 3
     }
 
     /// Draw one line of `text` inside `rect`, vertically centred, at
@@ -590,6 +605,60 @@ pub(crate) fn list<M>(
     }
     if focused {
         window.border(rect, line, palette.accent);
+    }
+}
+
+/// Paint the open menu above everything else: its face, then its lines.
+/// `pieces` are its own (`scene::menu`), and decide where each of them is.
+pub(crate) fn menu(
+    scale: u32,
+    window: &mut Canvas<'_>,
+    text: &mut TextEngine,
+    palette: &Palette,
+    menu: &Open,
+    pieces: &[Piece],
+) {
+    let Some((face, lines)) = pieces.split_first() else {
+        return;
+    };
+    let clip = window.clip();
+    if let Some(rect) = face.bounds {
+        window.fill(rect, palette.surface);
+        window.border(rect, scaled(1, scale).max(1), palette.text_dim);
+    }
+    let (size, line_height) = TextSize::Body.metrics();
+    let factor = scale as f32 / 100.0;
+    let metrics = (size * factor, line_height * factor);
+    for (at, (line, piece)) in menu.lines.iter().zip(lines).enumerate() {
+        let (Some(rect), true) = (piece.bounds, piece.touches(clip)) else {
+            continue;
+        };
+        if line.separator {
+            let thick = scaled(1, scale).max(1);
+            let middle = Rect {
+                y: rect.y + rect.height / 2,
+                height: thick,
+                ..rect
+            };
+            window.fill(middle, palette.text_dim);
+            continue;
+        }
+        let (ink, keys) = match (line.enabled, menu.is_active(at)) {
+            (false, _) => (palette.text_dim, palette.text_dim),
+            (true, true) => (palette.background, palette.background),
+            (true, false) => (palette.text_bright, palette.text_dim),
+        };
+        if menu.is_active(at) {
+            window.fill(rect, palette.accent);
+        }
+        let inner = scaled_rect(line.inner(), scale);
+        let mut window = window.clipped(rect);
+        for (words, align, ink) in [
+            (&line.text, Align::Start, ink),
+            (&line.keys, Align::End, keys),
+        ] {
+            text.draw(&mut window, inner, words, metrics, align, ink, 255, true);
+        }
     }
 }
 

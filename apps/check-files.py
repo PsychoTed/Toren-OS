@@ -15,7 +15,7 @@ USER_FEATURES=gui-control-server/test-menu-trace` (tools/app-ci.py runs it).
 5. Shift+Delete asks, and then removes a folder with everything in it.
 6. Delete moves a folder to the trash, out of the home;
    Restore puts it back with its contents, and Empty takes it for
-   good.
+   good. Delete is chosen in the menu of a row and in the one behind the button Menu.
 7. A place that did not exist is made when it is clicked.
 8. The place System shows the volume from its root, and nothing in
    it can be changed. The home in it opens as the home.
@@ -413,10 +413,20 @@ def main():
             raise AssertionError("the restored folder lost its file")
         place(toren, "Home")
         wait_rows(toren, "abc", "notes.txt")
-        for name in ("abc", "notes.txt"):
-            toren.click(row(toren, name))
-            toren.click(toren.find("Button", "Delete"))
-            toren.wait_for("Status", f"“{name}” is in the Trash.")
+        # The menu of a row, and the button that has every command.
+        toren.click(row(toren, "abc"), button="right")
+        toren.wait_for("MenuItem", "Delete")
+        if args.screenshot:
+            screenshot(toren, args.screenshot.replace(".png", "-menu.png"))
+        toren.click(toren.find("MenuItem", "Delete"))
+        toren.wait_for("Status", "“abc” is in the Trash.")
+        toren.click(row(toren, "notes.txt"))
+        toren.click(toren.find("Button", "Menu"))
+        toren.wait_for("MenuItem", "New folder")
+        if args.screenshot:
+            screenshot(toren, args.screenshot.replace(".png", "-menu-button.png"))
+        toren.click(toren.find("MenuItem", "Delete"))
+        toren.wait_for("Status", "“notes.txt” is in the Trash.")
         place(toren, "Trash")
         wait_rows(toren, "abc", "notes.txt")
         toren.click(toren.find("Button", "Empty the Trash"))
