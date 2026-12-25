@@ -11,6 +11,10 @@ on:
       # Built into `linux-runtime`.
       - "linux/src/**"
       - "linux/Cargo.toml"
+      # The GUI checks boot the shipped kernel, and nothing else in CI starts a desktop session on it.
+      - "kernel/**"
+      - "Makefile"
+      - "limine.conf"
       - "tools/check-i18n.py"
       - "tools/check-menu-growth.py"
       - "tools/rhai-api/**"
@@ -32,6 +36,10 @@ on:
       # Built into `linux-runtime`.
       - "linux/src/**"
       - "linux/Cargo.toml"
+      # The GUI checks boot the shipped kernel, and nothing else in CI starts a desktop session on it.
+      - "kernel/**"
+      - "Makefile"
+      - "limine.conf"
       - "tools/check-i18n.py"
       - "tools/check-menu-growth.py"
       - "tools/rhai-api/**"

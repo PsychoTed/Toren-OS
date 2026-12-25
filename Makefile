@@ -185,6 +185,7 @@ selector:
 esp-image: kernel user driver-vm-guest $(ISO_LIMINE) $(if $(SECURE_BOOT_KEY),selector)
 	mkdir -p build
 	python3 -I tests/check-shipped-kernel.py $(KERNEL)
+	python3 -I tests/check-kernel-stack.py $(KERNEL)
 	rm -f $(SYSTEM_IMAGE)
 	mformat -C -i $(SYSTEM_IMAGE) -T 223232 -h 64 -s 32 -c 2 -F -v TOREN-SYS ::
 	mmd -i $(SYSTEM_IMAGE) ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine ::/boot/user
