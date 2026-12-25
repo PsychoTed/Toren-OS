@@ -10,8 +10,8 @@ use super::memory::{Memory, is_in_memory};
 use super::wire::{Call, FileAccess, Wire};
 use crate::files::{Hold, Object, Open};
 use crate::ram::ProgramTable;
-use crate::system_files::is_system;
-use crate::{HostError, Node, Passed, Target, Terminal};
+use crate::system_files::{self, is_system};
+use crate::{HostError, Metadata, Node, Passed, Target, Terminal};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
@@ -113,7 +113,20 @@ fn judge(
     let reads = |file: Node| only_if(holds(file) && files.access(file).read);
     let writes = |file: Node| only_if(holds(file) && files.access(file).write);
     let is_own = |other: u32| programs.descends(other, pid);
+    let is_about_own =
+        |node: Node| is_system(node) && !system_files::is_about_others(programs, pid, node);
     Ok(match call {
+        // `/proc` tells it about itself.
+        Call::Lookup { folder: node, .. }
+        | Call::List { folder: node }
+        | Call::ReadLink { link: node }
+        | Call::Metadata { node }
+        | Call::Hold(Hold::Node(node))
+            if is_about_own(*node) =>
+        {
+            Verdict::Answer
+        }
+
         // Finding files, and everything about names.
         Call::Lookup { .. }
         | Call::List { .. }
@@ -125,7 +138,7 @@ fn judge(
         | Call::Rename { .. }
         // For all files.
         | Call::Sync
-        // Names of sockets, and the window server.
+        // Names of sockets, the window server and the bus.
         | Call::Bind { .. }
         | Call::Connect { .. }
         // Pseudoterminals, but for those that it holds.
@@ -152,8 +165,6 @@ fn judge(
         Call::Unlock { file, .. } if !holds(*file) => Verdict::Ignore,
         Call::FindLock { file, .. } if !holds(*file) => return Err(BadRequest),
         Call::Hold(Hold::Node(node)) if !holds(*node) => return Err(BadRequest),
-        // It opens no files, so there is nothing to tell those that watch them.
-        Call::Open { file: Some(_), .. } => return Err(BadRequest),
         Call::WritePipe { passed, .. } => only_if(passed.iter().all(|p| files.may_send(&p.0))),
         Call::Listener { listener } => {
             own.has(Hold::Listener(*listener))?;
@@ -177,7 +188,7 @@ fn judge(
         | Call::Root
         | Call::Hold(_)
         | Call::Release(_)
-        | Call::Open { file: None, .. }
+        | Call::Open { .. }
         | Call::OpenState { .. }
         | Call::SetOpenState { .. }
         | Call::Unlock { .. }
@@ -248,6 +259,25 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         }
         match call {
             Call::Known { pid: of } if !self.programs.descends(of, pid) => false.put(out),
+            // Those that watch the file are not told: it can be any.
+            Call::Open { flags, file: _ } => return Ok(Some(Call::Open { flags, file: None })),
+            // It does not see that there are others.
+            Call::Lookup { folder, name } => {
+                let programs = &self.programs;
+                let found = system_files::lookup(programs, pid, folder, name);
+                if !found.is_ok_and(|node| system_files::is_about_others(programs, pid, node)) {
+                    return Ok(Some(call));
+                }
+                Err::<(Node, Metadata), _>(HostError::NotFound).put(out);
+            }
+            Call::List { folder } => {
+                let programs = &self.programs;
+                let mut list = system_files::list(programs, folder);
+                if let Ok(entries) = &mut list {
+                    entries.retain(|e| !system_files::is_about_others(programs, pid, e.node));
+                }
+                list.put(out);
+            }
             Call::HasPair { .. } => false.put(out),
             Call::PairOf { .. } => None::<u32>.put(out),
             Call::Terminal => Terminal::default().put(out),

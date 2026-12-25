@@ -2,7 +2,7 @@
 
 use super::group::{MAX_PIECE, NUMBERS, only_looks};
 use super::memory::is_in_memory;
-use super::wire::{Call, Wire};
+use super::wire::{Call, FileAccess, Wire};
 use crate::files::Hold;
 use crate::{
     About, Address, Children, Connect, Connection, Counter, CounterState, End, Entry, FileEvent,
@@ -204,6 +204,14 @@ impl<C: Channel> Member<C> {
     pub fn move_out(&mut self, holds: Vec<Hold>) -> Result<u32, HostError> {
         self.share_all();
         self.ask(&Call::MoveOut { holds })
+    }
+
+    /// The service takes away from this process and those that it will start what [`Host::confine`](crate::Host::confine)
+    /// says. Nothing of what was said before stays in memory here.
+    pub fn confine(&mut self, files: Vec<FileAccess>) {
+        self.tell(&Call::Confine { files });
+        self.flush();
+        (self.request, self.answer) = Default::default();
     }
 
     /// The program has ended, and with it this process.

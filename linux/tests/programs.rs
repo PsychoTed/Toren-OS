@@ -602,6 +602,31 @@ fn has_namespaces() -> bool {
     status.is_ok_and(|status| status.success())
 }
 
+/// What the program prints with this library, also where Linux would not let it.
+fn answers(program: &Path, args: &[&str]) -> String {
+    let file = fs::read(program).unwrap();
+    let test = std::thread::current().name().unwrap().to_owned();
+    let folder = Folder::new(&test);
+    let (mut tree, _) = folder.tree();
+    install(&mut tree, program);
+    let name = program.to_str().unwrap();
+    let args: Vec<&[u8]> = std::iter::once(&name)
+        .chain(args)
+        .map(|arg| arg.as_bytes())
+        .collect();
+    let asked = Program {
+        file: &file,
+        name: name.as_bytes(),
+        args: &args,
+        env: &[],
+        folder: b"/",
+    };
+    let (ours, _) = host::run(asked, user(), b"", tree).unwrap();
+    let text = String::from_utf8(ours.stdout).unwrap();
+    assert_eq!(ours.status, Some(0), "{text}");
+    text
+}
+
 #[test]
 fn namespaces_for_users() {
     for linked in [Linked::Static, Linked::Dynamic] {
@@ -612,31 +637,11 @@ fn namespaces_for_users() {
             eprintln!("compared only with what a Linux answered earlier");
         }
 
-        let file = fs::read(&program).unwrap();
-        let folder = Folder::new("namespaces");
-        let (mut tree, _) = folder.tree();
-        install(&mut tree, &program);
-        let mut tree = Some(tree);
-        let name = program.to_str().unwrap().as_bytes();
-        let mut run = |args: &[&[u8]]| {
-            let asked = Program {
-                file: &file,
-                name,
-                args,
-                env: &[],
-                folder: b"/",
-            };
-            let (ours, left) = host::run(asked, user(), b"", tree.take().unwrap()).unwrap();
-            tree = Some(left);
-            assert_eq!(ours.status, Some(0));
-            String::from_utf8(ours.stdout).unwrap()
-        };
         // From Linux 6.18, with the number of the user replaced.
         let user = user().to_string();
         let recorded = include_str!("programs/namespaces.txt");
-        let answers = run(&[name]);
         assert_eq!(
-            answers
+            answers(&program, &[])
                 .replace(&format!("{user:>10}"), "      USER")
                 .replace(&user, "USER"),
             recorded
@@ -647,9 +652,24 @@ fn namespaces_for_users() {
             -- NEWNS\nno child: -22\nunshare -22\n\
             -- NEWIPC\nno child: -22\nunshare -22\n\
             -- both\nno child: -22\nunshare -22\n\
-            -- chroot\ncapget 0 [ffffffff, ffffffff, 0, 1ff, 1ff, 0]\nchroot: -2\nchroot: -1\nended true 0\n\
             seccomp: -22\nPR_SET_SECCOMP: -22\n";
-        assert_eq!(run(&[name, b"refused"]), expected);
+        assert_eq!(answers(&program, &["refused"]), expected);
+    }
+}
+
+/// Without rights, as Chromium: Linux gives them to it in a namespace.
+#[test]
+fn programs_that_lock_themselves_in() {
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let program = compile("locked_in", linked);
+        let expected = include_str!("programs/locked_in.txt");
+        if has_namespaces() {
+            let ours = compare(program.clone(), &[], b"");
+            assert_eq!(String::from_utf8(ours.stdout).unwrap(), expected);
+        }
+        assert_eq!(answers(&program, &[]), expected);
+        let expected = include_str!("programs/locked_in_refused.txt");
+        assert_eq!(answers(&program, &["refused"]), expected);
     }
 }
 

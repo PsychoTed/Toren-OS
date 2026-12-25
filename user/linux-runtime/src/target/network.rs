@@ -87,6 +87,11 @@ impl Net {
         }
     }
 
+    /// Forget what was last sent or received.
+    pub fn wipe(&mut self) {
+        self.buffer.fill(0);
+    }
+
     pub fn service(&self) -> Option<Handle> {
         self.service
     }

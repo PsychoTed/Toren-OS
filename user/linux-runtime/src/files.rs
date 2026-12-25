@@ -206,6 +206,12 @@ impl<S: Service> Disk<S> {
         self.places.len() == 1
     }
 
+    /// Forget the last request and its answer, which can hold what is in a file.
+    #[allow(dead_code)] // as below
+    pub fn wipe(&mut self) {
+        self.message.fill(0);
+    }
+
     #[allow(dead_code)] // tfs-server's tests, which share this file, know their service
     pub fn service(&self) -> &S {
         &self.places[0].service

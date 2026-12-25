@@ -44,6 +44,10 @@ pub struct Fork {
     clear: u64,
     /// The namespaces that the child gets.
     new: Namespaces,
+    /// The child has the same root and current folder and `umask`, also when one of the two changes them (`CLONE_FS`).
+    shares_folder: bool,
+    /// Its FS base, if it does not have the parent's.
+    fs: Option<u64>,
 }
 
 /// A program that lent its memory to its child, as it was at that moment.
@@ -174,6 +178,7 @@ fn check(
 /// The program that has to start `image`, if it names one.
 pub(crate) fn loader(
     host: &mut impl Host,
+    root: Node,
     folder: &Location,
     image: &Image,
     user: u32,
@@ -181,7 +186,7 @@ pub(crate) fn loader(
     let Some(path) = &image.interpreter else {
         return Ok(None);
     };
-    let found = resolve(host, folder, path, true, user)?;
+    let found = resolve(host, root, folder, path, true, user)?;
     let file = runnable(&found, user)?;
     check(host, file, Errno::ELIBBAD).map(Some)
 }
@@ -208,15 +213,27 @@ impl Process {
             let shares = flags & spawn;
             borrows = shares == spawn;
             let new = wanted(flags)?;
+            if new.users && flags & raw::CLONE_FS != 0 {
+                return Err(Errno::EINVAL);
+            }
             { self.rights }.enter(new)?;
+            if flags & raw::CLONE_SETTLS != 0 && r.r8 >= self.config.space.end {
+                return Err(Errno::EPERM);
+            }
             // The network is the process's, which such a child does not have for itself.
             if new.network && borrows {
                 return Err(Errno::EINVAL);
             }
             let tids =
                 raw::CLONE_PARENT_SETTID | raw::CLONE_CHILD_SETTID | raw::CLONE_CHILD_CLEARTID;
+            // As the C library starts a function in a child. More than that only threads can share.
+            let with_borrowed = if borrows {
+                raw::CLONE_FS | raw::CLONE_SETTLS
+            } else {
+                0
+            };
             if shares == raw::CLONE_VM
-                || flags & !(spawn | tids | raw::CSIGNAL | Namespaces::FLAGS) != 0
+                || flags & !(spawn | tids | with_borrowed | raw::CSIGNAL | Namespaces::FLAGS) != 0
             {
                 return Err(Errno::ENOSYS);
             }
@@ -231,6 +248,8 @@ impl Process {
                 child_tid: when(raw::CLONE_CHILD_SETTID, r.r10),
                 clear: when(raw::CLONE_CHILD_CLEARTID, r.r10),
                 new,
+                shares_folder: flags & raw::CLONE_FS != 0,
+                fs: (flags & raw::CLONE_SETTLS != 0).then_some(r.r8),
             };
         }
         if borrows {
@@ -262,6 +281,10 @@ impl Process {
         self.tell_parent(host, pid);
         let before = *registers;
         let mut child = self.child(host, pid, registers);
+        if let Some(fs) = self.fork.fs {
+            child.thread.bases.fs = fs;
+            host.set_bases(child.thread.bases)?;
+        }
         // For the host the same thread goes on.
         child.thread.key = self.thread.key;
         // The memory is the child's now, and comes back with all changes.
@@ -285,9 +308,10 @@ impl Process {
         registers: &mut Registers,
         ended: Option<Status>,
     ) -> Outcome {
-        let Some(parent) = self.parent.take() else {
+        let Some(mut parent) = self.parent.take() else {
             return Outcome::Continue;
         };
+        self.share_folder(host, &mut parent.process);
         host.processes().give_back(ended);
         let Parent {
             process,
@@ -297,6 +321,9 @@ impl Process {
             ..
         } = *parent;
         let last = core::mem::replace(self, process);
+        if ended.is_some() {
+            host.files().release(last.folder.node());
+        }
         self.memory = last.memory;
         self.unsupported.extend(last.unsupported);
         *registers = before;
@@ -309,6 +336,30 @@ impl Process {
             Err(_) => Outcome::Killed(raw::SIGSEGV),
         };
         self.settle(host, registers, outcome)
+    }
+
+    /// What this child, which still has its folder, did for its `parent` too.
+    fn share_folder(&self, host: &mut impl Host, parent: &mut Process) {
+        if parent.fork.shares_folder {
+            (parent.root, parent.umask) = (self.root, self.umask);
+            host.files().hold(self.folder.node());
+            host.files().release(parent.folder.node());
+            parent.folder = self.folder.clone();
+        }
+    }
+
+    /// This program, and those that wait until it gives them their memory back.
+    pub(crate) fn with_lenders(&self) -> impl Iterator<Item = &Process> {
+        core::iter::successors(Some(self), |process| {
+            process.parent.as_ref().map(|parent| &parent.process)
+        })
+    }
+
+    /// Whether all that run in this process have the same root folder.
+    pub(crate) fn all_share_folder(&self) -> bool {
+        self.with_lenders()
+            .skip(1)
+            .all(|lender| lender.fork.shares_folder)
     }
 
     /// The program to start after [`Outcome::Spawn`].
@@ -503,7 +554,13 @@ impl Process {
             script = interpreter;
         }
         let program = check(host, file, Errno::ENOEXEC)?;
-        let loader = loader(host, &self.folder, &program.image, self.config.user)?;
+        let loader = loader(
+            host,
+            self.root,
+            &self.folder,
+            &program.image,
+            self.config.user,
+        )?;
 
         let exec = Exec {
             program,

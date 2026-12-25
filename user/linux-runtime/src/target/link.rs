@@ -15,7 +15,7 @@ use libtoren::{
     Deadline, Endpoint, Error, Handle, LABEL_MAX, Message, Notification, OwnedHandle, exit,
     own_label,
 };
-use toren_linux::shared::{Channel, Member, add_entry, enter, is_in_memory, is_system};
+use toren_linux::shared::{Channel, FileAccess, Member, add_entry, enter, is_in_memory, is_system};
 use toren_linux::{
     About, Children, Entry, Files, HostError, Info, Kind, Known, Lock, LockOwner, Metadata,
     Namespaces, News, Node, OpenFile, OpenState, Opened, Processes, Session, Status, Target,
@@ -46,7 +46,7 @@ pub const MAP: u32 = 7;
 pub const MAP_REQUEST: usize = 25;
 /// Only from a confined process, and once: the capability for the files that it may use (ADR-0063, point 4), instead of the one
 /// for the folder. The service keeps it in step with what the process holds. Without a capability if there is
-/// none; the files can then be read and written through the service.
+/// none.
 pub const DOOR: u32 = 8;
 
 /// In a process's notification: there may be something for a thread that waits.
@@ -174,6 +174,15 @@ impl Link {
         found
     }
 
+    /// The way to the files that this process, which is confined, may use.
+    fn door(&mut self) -> Option<OwnedHandle> {
+        let mut door = None;
+        self.ask(DOOR, &[], None, |_, caps| {
+            door = caps.next().map(OwnedHandle::from_received);
+        });
+        door
+    }
+
     fn lost(&mut self, process: u32) {
         self.ask(LOST, &[&process.to_le_bytes()], None, |_, _| ());
     }
@@ -235,19 +244,49 @@ impl Shared {
         }
     }
 
-    /// In a copy of the process, with what it got.
-    pub fn became(&mut self, service: Handle, wake: Handle, pid: u32, files: Folders) {
+    /// In a copy of the process, with what it got. If that is no way to the files, the process is confined from the
+    /// start.
+    pub fn became(&mut self, service: Handle, wake: Handle, pid: u32, files: Option<Folders>) {
         let link = Link {
             service: Endpoint(service),
             first: false,
         };
         self.member = Member::new(link, pid);
         self.wake = Notification(wake);
-        let services = files.into_iter().flatten();
-        self.disk
-            .set_services(services.map(|files| FileService(Endpoint(files))));
+        match files {
+            Some(files) => {
+                let services = files.into_iter().flatten();
+                self.disk
+                    .set_services(services.map(|files| FileService(Endpoint(files))));
+            }
+            None => self.use_door(),
+        }
         self.alone = false;
         self.signals = true;
+    }
+
+    /// Take away what [`Host::confine`](toren_linux::Host::confine) says at the service, and get the way to these files
+    /// instead of the one to all. The caller closes that.
+    pub fn confine(&mut self, files: Vec<FileAccess>) {
+        self.alone = false;
+        self.member.confine(files);
+        self.use_door();
+        self.disk.wipe();
+    }
+
+    fn use_door(&mut self) {
+        let Some(door) = self.link().door() else {
+            super::fail("a program that locked itself in cannot have its files");
+        };
+        self.disk
+            .set_services([FileService(Endpoint(door.handle()))]);
+        // It stays as long as the process.
+        core::mem::forget(door);
+    }
+
+    /// This is the process of the program that the shell started.
+    pub fn is_first(&mut self) -> bool {
+        self.link().first
     }
 
     /// Where the files are.
@@ -349,6 +388,17 @@ impl Files for Shared {
         }
     }
 
+    fn metadata(&mut self, node: Node) -> Result<Metadata, HostError> {
+        if is_in_memory(node) || is_system(node) {
+            return self.member.metadata(node);
+        }
+        match self.disk.metadata(node) {
+            // The way to single files does not lead to a folder that a confined process still has open.
+            Err(HostError::Denied) => self.member.metadata(node),
+            metadata => metadata,
+        }
+    }
+
     fn list(&mut self, folder: Node) -> Result<Vec<Entry>, HostError> {
         if is_system(folder) {
             return self.member.list(folder);
@@ -394,7 +444,6 @@ impl Files for Shared {
         fn space() -> (u64, u64);
     }
     delegate_by_file! {
-        fn metadata(node: Node) -> Result<Metadata, HostError>;
         fn read_link(link: Node) -> Result<Vec<u8>, HostError>;
         fn create(folder: Node, name: &[u8], kind: Kind, permissions: u16) -> Result<Node, HostError>;
         fn create_link(folder: Node, name: &[u8], target: &[u8]) -> Result<(), HostError>;

@@ -259,6 +259,53 @@ impl Threads {
         }
     }
 
+    /// Whether no thread but the current one is left, also for the kernel.
+    fn is_alone(&self) -> bool {
+        (0..THREADS).filter(|i| *i != self.current).all(|i| {
+            PLACES[i].state.load(Ordering::Acquire) == FREE
+                && libtoren::thread_interrupt(self.known[i].number, NEVER).is_err()
+        })
+    }
+
+    /// Drop the stacks of all threads but the current one, which is alone, and what is on its own below here.
+    #[inline(never)]
+    fn drop_stacks(&mut self) -> Result<(), Error> {
+        for (i, known) in self.known.iter_mut().enumerate() {
+            if i != self.current && core::mem::take(&mut known.has_stack) {
+                // SAFETY: mapped by `start_in`, and nobody runs on it any more.
+                unsafe { libtoren::mem_unmap(stack(i), STACK_SIZE)? };
+            }
+        }
+        let start = stack(self.current);
+        let here: u64;
+        // SAFETY: reads a register.
+        unsafe { core::arch::asm!("mov {}, rsp", out(reg) here, options(nomem, nostack)) };
+        // What the calls below need, which only have numbers on it.
+        let end = (here - here % PAGE).saturating_sub(PAGE).max(start);
+        if end > start {
+            let flags = heap::MAP_WRITE | heap::MAP_ON_DEMAND;
+            // SAFETY: nothing is there that is still used: this function and what it calls are above `end`.
+            unsafe {
+                libtoren::mem_unmap(start, end - start)?;
+                libtoren::mem_map(start, end - start, flags)?;
+            }
+        }
+        // SAFETY: from there to below what this function can have there itself, which is nothing now.
+        unsafe {
+            core::arch::asm!(
+                "mov rcx, rsp",
+                "sub rcx, 128",
+                "sub rcx, rdi",
+                "cld",
+                "rep stosb",
+                inout("rdi") end => _,
+                in("al") 0u8,
+                out("rcx") _,
+            );
+        }
+        Ok(())
+    }
+
     /// `all` is the process's notification.
     fn wake(&mut self, place: usize, all: Notification) {
         self.known[place].sleeps = false;
@@ -465,6 +512,9 @@ pub fn answer(place: usize, registers: &mut Registers, mut event: Event) {
             }
         }
     }
+    if core::mem::take(&mut runtime.host.must_wipe) {
+        runtime = wipe_stacks(runtime, place);
+    }
     registers.rflags &= !SINGLE_STEP;
     let yields = core::mem::take(&mut runtime.host.yields);
     runtime.go(place);
@@ -472,6 +522,21 @@ pub fn answer(place: usize, registers: &mut Registers, mut event: Event) {
     if yields {
         let _ = libtoren::yield_now();
     }
+}
+
+/// The program in `place`, whose only thread this is, goes on as one that is not trusted with what the runtime did for it
+/// before. So nothing of that stays on the stacks. All else that the runtime has is wiped when it is given back.
+fn wipe_stacks(mut runtime: Guard, place: usize) -> Guard {
+    // Threads that the program knows to be gone can be on their way out, for which they need the lock.
+    while !runtime.host.threads.is_alone() {
+        drop(runtime);
+        let _ = libtoren::yield_now();
+        runtime = take(place);
+    }
+    if runtime.host.threads.drop_stacks().is_err() {
+        fail("a program that wanted to lock itself in could not");
+    }
+    runtime
 }
 
 /// Sleep, without the lock, until the thread can go on.

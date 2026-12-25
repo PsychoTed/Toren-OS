@@ -371,18 +371,20 @@ impl Descriptors {
         }
     }
 
-    /// What all of them hold of the host's.
     /// The descriptors in use, from the lowest.
     pub fn numbers(&self) -> impl Iterator<Item = u64> {
         let table = (0..).zip(&self.table);
         table.filter_map(|(number, descriptor)| descriptor.map(|_| number))
     }
 
+    /// Each open file once, however many descriptors it has.
+    pub(crate) fn all(&self) -> impl Iterator<Item = &Open> {
+        self.opens.iter().flatten().map(|(open, _)| open)
+    }
+
+    /// What all of them hold of the host's.
     pub(crate) fn holds(&self) -> impl Iterator<Item = Hold> {
-        self.opens
-            .iter()
-            .flatten()
-            .flat_map(|(open, _)| open.holds())
+        self.all().flat_map(Open::holds)
     }
 
     /// Hold every open file once more, for a copy of the table.

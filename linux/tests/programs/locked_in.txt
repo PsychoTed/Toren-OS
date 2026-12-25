@@ -1,0 +1,76 @@
+-- Chromium's zygote
+locked in: true 0 chroot 0 chdir 0 umask 22 storage true
+stat "/": 0 40555 2 links
+stat ".": -3 0 0 links
+stat "..": -3 0 0 links
+[]
+current folder 2 Ok("/")
+open "/proc": -3
+stat "/proc": -3 0 0 links
+open "/proc/self/fd/0": -3
+stat "/proc/self/fd/0": -3 0 0 links
+open "/dev/null": -3
+stat "/dev/null": -3 0 0 links
+open "/dev/fd/1": -3
+stat "/dev/fd/1": -3 0 0 links
+open "/dev/tty": -3
+stat "/dev/tty": -3 0 0 links
+open "/etc/passwd": -3
+stat "/etc/passwd": -3 0 0 links
+open "locked-a": -3
+stat "locked-a": -3 0 0 links
+open "/locked-a": -3
+stat "/locked-a": -3 0 0 links
+open "../../locked-a": -3
+stat "../../locked-a": -3 0 0 links
+open "nowhere#": -3
+stat "nowhere#": -3 0 0 links
+exe: -3
+access: -3
+exec: -3
+create: -3
+mkdir: -3
+stat "self/task/": 0 40555 3 links
+1 thread
+folders among its files: 1
+read a: 7 "to read"
+write a: -9
+write b: 3
+read b: 8 "newwrite"
+read b, only for writing: -9 ""
+mapped 9000
+read a, opened again: 7 "to read"
+a mapped: 't'
+write memory: 3
+read memory: 3 "new"
+a pair of sockets: 0
+-- its child
+number true
+read a: 7 "to read"
+stat "/proc": -3 0 0 links
+send: 3
+ended true 0
+from the child: 5
+receive: 3
+chroot again: -3
+capset: 0
+chroot without the right: -3
+-- a renderer
+number 1
+capset: 0
+stat "/": 0 40555 2 links
+open: -3
+read a: 7 "to read"
+kill: -3
+ended true 0
+capset: 0
+ended true 0
+-- without the right
+capset: 0
+locked in: true 0 chroot -1 chdir 0 umask 22 storage true
+a file: -20
+nowhere: -2
+ended true 0
+shares the folder in a new namespace: -22
+shares the files too: -22
+what is still there: Ok("to read")

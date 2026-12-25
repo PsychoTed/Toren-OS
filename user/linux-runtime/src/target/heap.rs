@@ -54,6 +54,10 @@ unsafe impl GlobalAlloc for Locked {
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         if let Some(p) = NonNull::new(ptr) {
+            // What was read or sent must not stay for a program that takes over a process that is locked in, nor go
+            // along into a copy of this one (DOS-284).
+            // SAFETY: `ptr` came from `alloc` with this size, and nobody uses it any more.
+            unsafe { ptr.write_bytes(0, layout.size()) };
             // SAFETY: `ptr` came from `alloc` with this `layout` (GlobalAlloc contract).
             self.with(|h| unsafe { h.deallocate(p, layout) })
         }

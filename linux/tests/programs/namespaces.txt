@@ -26,6 +26,7 @@ set no new privileges: -22
 set no new privileges: -22
 set no new privileges: 0
 no new privileges: 1
+kinds [true, true, true]
 -- Chromium's first look
 ids [65534, 65534, 65534, 65534]
 uid_map: Ok(0) ""
