@@ -210,6 +210,9 @@ sandbox, and on Toren the box is the sandbox. Flatpak and OSTree are LGPL-2.1, s
 written from the format documentation, not copied. Flathub's terms for third-party clients and
 mirrors are checked before release.
 
+How it is built, and in which order: [ADR-0065](adr/0065-an-app-library-with-flathub.md). The part that reads and checks a
+repository exists (`user/toren-flatpak`), and nothing uses it yet.
+
 What this needs, in order:
 
 1. The Linux personality (ADR-0017) far enough for desktop programs: threads, futex, `mmap`,
@@ -246,11 +249,11 @@ What our model solves and what it does not:
   the powerbox and its granted network hosts, not the user's data.
 * **Not solved:** a vulnerable library inside an app or an end-of-life runtime still gets
   exploited inside the box, and a malicious app still misuses what the user grants it.
-* **Library policy (John, 2026-12-18):** the default view lists only **verified** apps that are
-  built from source on Flathub and use a supported runtime. Unverified apps are in their own
-  **"Unverified" tab** with a short warning about what unverified means. Apps on an end-of-life
-  runtime carry a warning in either tab, and an installed app whose runtime goes end-of-life is
-  flagged in the library.
+* **Library policy (John, 2026-12-18 and 2026-12-25):** nothing is hidden, Toren does not test or
+  approve apps, and the user decides. The default view lists the **verified** apps. Unverified apps
+  are in their own **"Unverified" tab** with a short warning about what that means, and install
+  just as easily. Apps on an end-of-life runtime carry a warning in either tab, and an installed
+  app whose runtime goes end-of-life is flagged in the library.
 
 **Licenses in the library:** Flathub also hosts proprietary apps (Discord, Spotify and Google
 Chrome are among its most downloaded). The library shows each app's license and offers a

@@ -1,0 +1,65 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Makes the small repository that the tests read (tests/repository, tests/key.gpg), with the tools that Flathub uses too:
+#   sudo apt install flatpak ostree gnupg
+#   tests/make-repository.sh
+# The secret key is thrown away afterwards. tests/expected.txt is what the tools themselves read from the repository.
+set -euo pipefail
+cd "$(dirname "$0")"
+work=$(mktemp -d)
+trap 'gpgconf --homedir "$work/keys" --kill all; rm -r "$work"' EXIT
+export SOURCE_DATE_EPOCH=1798200000
+mkdir -m 700 "$work/keys"
+make_key() { gpg --homedir "$work/keys" --batch --quiet --passphrase '' "$@"; }
+# As Flathub has it: the key signs with a second one that belongs to it.
+make_key --quick-gen-key 'Test repository' rsa3072 cert never
+key=$(gpg --homedir "$work/keys" --list-keys --with-colons | awk -F: '/^fpr/ { print $10; exit }')
+make_key --quick-add-key "$key" rsa3072 sign never
+sign=(--gpg-sign="$key" --gpg-homedir="$work/keys")
+
+runtime=$work/runtime
+mkdir -p "$runtime/files/bin" "$runtime/files/lib/empty"
+printf '[Runtime]\nname=org.example.Platform\nruntime=org.example.Platform/x86_64/1\nsdk=org.example.Platform/x86_64/1\n' > "$runtime/metadata"
+# Too large for a delta, and small when it is packed.
+{ yes 'a line of a large library' || true; } | head -c 3000000 > "$runtime/files/lib/large.so"
+printf '#!/bin/busybox sh\n' > "$runtime/files/bin/sh"
+chmod 755 "$runtime/files/bin/sh"
+ln -s ../bin/sh "$runtime/files/lib/shell"
+# Its header needs wider offsets.
+ln -s "$(printf 'long/%.0s' {1..60})end" "$runtime/files/lib/far"
+
+app=$work/app
+mkdir -p "$app/files/bin" "$app/files/share" "$app/export"
+printf '[Application]\nname=org.example.Hello\nruntime=org.example.Platform/x86_64/1\nsdk=org.example.Platform/x86_64/1\ncommand=hello\n\n[Context]\nshared=network;ipc;\nsockets=wayland;pulseaudio;\nfilesystems=home;\n' > "$app/metadata"
+printf '#!/bin/sh\necho hello\n' > "$app/files/bin/hello"
+chmod 755 "$app/files/bin/hello"
+printf 'Hello, world\n' > "$app/files/share/text"
+cp "$app/files/share/text" "$app/files/share/same text"
+
+repository=$work/repository
+time=$(date --utc --date="@$SOURCE_DATE_EPOCH" --iso-8601=seconds)
+export_it() { flatpak build-export --timestamp="$time" "${sign[@]}" "$@" > /dev/null; }
+export_it --runtime --files=files "$repository" "$runtime" 1
+export_it --subset=verified "$repository" "$app" stable
+sed -i s/org.example.Hello/org.example.Other/ "$app/metadata"
+export_it --end-of-life='Nobody has time' "$repository" "$app" stable
+flatpak build-update-repo --generate-static-deltas "${sign[@]}" "$repository" > /dev/null
+
+rm -rf repository
+mkdir -p repository/summaries repository/objects
+cp "$repository"/summary.idx{,.sig} repository/
+cp "$repository"/summaries/*.gz repository/summaries/
+cp -r "$repository/deltas" repository/
+# Only the files that the deltas leave out.
+for delta in $(ostree --repo="$repository" static-delta list); do
+    for file in $(ostree --repo="$repository" static-delta show "$delta" | grep -E '^  [0-9a-f]{64}$'); do
+        mkdir -p "repository/objects/${file:0:2}"
+        cp "$repository/objects/${file:0:2}/${file:2}.filez" "repository/objects/${file:0:2}/"
+    done
+done
+gpg --homedir "$work/keys" --export "$key" > key.gpg
+for name in runtime/org.example.Platform/x86_64/1 app/org.example.{Hello,Other}/x86_64/stable; do
+    commit=$(cat "$repository/refs/heads/$name")
+    echo "$name $commit"
+    ostree --repo="$repository" ls -R -C "$commit"
+done > expected.txt
