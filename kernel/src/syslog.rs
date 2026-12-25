@@ -125,9 +125,14 @@ pub fn kernel(args: fmt::Arguments) {
     SYSTEM.write(0, "kernel", args);
 }
 
+/// Whether the boot module `name` is a driver or a system service.
+pub fn is_service(name: &str) -> bool {
+    SOURCES.contains(&name)
+}
+
 /// `text` that process `pid`, started as `name`, wrote with `debug_write`.
 pub fn program(pid: u64, name: &str, text: &str) {
-    if SOURCES.contains(&name) && !text.starts_with("panicked") {
+    if is_service(name) && !text.starts_with("panicked") {
         SYSTEM.write(pid, name, format_args!("{text}"));
     }
 }
@@ -202,7 +207,7 @@ pub fn hardware(pid: u64, source: &str, args: fmt::Arguments) {
 
 /// A driver or a service ended by itself or by a fault.
 pub fn program_ended(p: &crate::process::Process, status: crate::process::ExitStatus) {
-    if hardware_on() && SOURCES.contains(&p.name()) {
+    if hardware_on() && is_service(p.name()) {
         hardware(p.id, p.name(), format_args!("ended: {status:?}"));
     }
 }
@@ -213,7 +218,7 @@ pub fn hardware_step(p: &crate::process::Process, buf: u64, len: u64) -> (u64, u
     use crate::syscall::{INVALID_ARGUMENT, OK};
     let mut bytes = [0u8; ring::MAX_TEXT];
     let Some(to) = usize::try_from(len).ok().and_then(|len| bytes.get_mut(..len)) else { return (INVALID_ARGUMENT, 0) };
-    let on = hardware_on() && SOURCES.contains(&p.name());
+    let on = hardware_on() && is_service(p.name());
     if on && !to.is_empty() {
         if crate::mm::addrspace::user_range_end(buf, len).is_none() || p.space().copy_from_user(buf, to).is_err() {
             return (INVALID_ARGUMENT, 0);

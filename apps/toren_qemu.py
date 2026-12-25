@@ -251,10 +251,13 @@ class Toren:
         it prints `gui-menu: <group id> app:<id>` after every menu key, so the
         walk never depends on the language, the category order or pixels.
         Its first tree."""
-        self.app = app
-        mark = len(self.transcript)
         self.shell("session --desktop gui-control-server")
         self.wait_serial(b"gui-launcher: ready", timeout=timeout)
+        return self.open(app, timeout)
+
+    def open(self, app, timeout=90):
+        """`launch` on a desktop that is there already, with or without other windows."""
+        self.app = app
         mark = len(self.transcript)
         self.key("meta_l")
         self.wait_menu(after=mark)

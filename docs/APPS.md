@@ -144,6 +144,16 @@ for example, have no name in the kernel (DOS-273) and are shown with their numbe
 
 Missing: disk I/O and network counters, and the GPU (no GPU driver).
 
+### Event Viewer
+
+`apps/event-viewer`: what has happened since the computer started, in one list to scroll through or a part of it. The first
+row of buttons chooses everything or only crashes and errors, the second whom it is about: system services, programs, the
+kernel or the hardware. A chosen line is shown whole, and a crash with the fields that a bug report needs. New lines are
+counted, and shown when the user asks, so that nothing moves while they read.
+
+It has the grant `log-read`, for this app only ([ADR-0046](adr/0046-logs-for-crashes-the-system-and-the-hardware.md) section 6). Missing:
+the logs of earlier starts, which needs the log service on the `logs` volume, and a search field.
+
 ### Device manager
 
 Lists each device, its driver and its state: running, failed, quarantined, no driver. PCI

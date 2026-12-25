@@ -441,6 +441,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "event-viewer"
+version = "0.1.0"
+dependencies = [
+ "libtoren",
+ "toren-app",
+ "toren-gui",
+ "toren-i18n",
+ "toren-time",
+]
+
+[[package]]
 name = "ff"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
