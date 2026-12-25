@@ -274,6 +274,14 @@ pub fn set_install_boot(update: bool) {
     INSTALL_BOOT.store(true, Ordering::Relaxed);
 }
 
+/// The boot without the user's own changes to the system (ADR-0064 section 5). They stay on the disk.
+static ORIGINAL_BOOT: AtomicBool = AtomicBool::new(false);
+
+/// Set before [`start`].
+pub fn set_original_boot() {
+    ORIGINAL_BOOT.store(true, Ordering::Relaxed);
+}
+
 /// The hardware test boot (`test=hwtest`): the disk drivers serve every disk read-only, so
 /// nothing in this boot can write to a disk (docs/HWTEST.md). Set before [`start`].
 static READ_ONLY_BOOT: AtomicBool = AtomicBool::new(false);
@@ -408,7 +416,7 @@ fn create() -> Result<Service, Error> {
     let wallpaper = BootModuleGrant::find("wallpaper.png", "wallpaper", WALLPAPER_MAX);
     let shown = wallpaper.as_ref().map_or(0, BootModuleGrant::len) as u64;
     let mut args = [0u8; ARGS_MAX];
-    let args = server_args(budget, shown, &mut args);
+    let args = server_args(budget, shown, ORIGINAL_BOOT.load(Ordering::Relaxed), &mut args);
     let server = match &disk {
         Some((block, _)) => {
             let to_disk = Grant { name: BLOCK_CAP, object: Object::Endpoint(block.clone()), rights: rights::SEND | rights::GRANT, under: None, flags: 0 };
@@ -449,11 +457,12 @@ fn argon2_budget_kib(free_bytes: u64) -> u64 {
 
 /// The largest wallpaper that is shown as a file: as `programs::wallpaper_grant` takes it.
 const WALLPAPER_MAX: usize = 4 << 20;
-/// Room for [`server_args`]: at most 41 bytes, as the budget is at most 2^20 and the wallpaper 2^22.
-const ARGS_MAX: usize = 48;
+/// Room for [`server_args`]: at most 52 bytes, as the budget is at most 2^20 and the wallpaper 2^22.
+const ARGS_MAX: usize = 56;
 
-/// `tfs-server`'s arguments: `argon2-kib=<budget> wallpaper=<length>`.
-fn server_args(budget_kib: u64, wallpaper: u64, buf: &mut [u8; ARGS_MAX]) -> &str {
+/// `tfs-server`'s arguments: `argon2-kib=<budget> wallpaper=<length>`, and ` original=1` to leave the
+/// user's changes to the system out.
+fn server_args(budget_kib: u64, wallpaper: u64, original: bool, buf: &mut [u8; ARGS_MAX]) -> &str {
     use core::fmt::Write;
     struct Out<'a>(&'a mut [u8; ARGS_MAX], usize);
     impl Write for Out<'_> {
@@ -465,7 +474,7 @@ fn server_args(budget_kib: u64, wallpaper: u64, buf: &mut [u8; ARGS_MAX]) -> &st
         }
     }
     let mut out = Out(buf, 0);
-    let len = match write!(out, "argon2-kib={budget_kib} wallpaper={wallpaper}") {
+    let len = match write!(out, "argon2-kib={budget_kib} wallpaper={wallpaper}{}", if original { " original=1" } else { "" }) {
         Ok(()) => out.1,
         Err(_) => 0,
     };
@@ -941,8 +950,8 @@ pub fn test_argon2_budget() -> bool {
         && argon2_budget_kib(2048 * MIB) == 1024 * 1024
         && argon2_budget_kib(u64::MAX) == 1024 * 1024;
     let mut buf = [0u8; ARGS_MAX];
-    ok &= server_args(1024 * 1024, 4 << 20, &mut buf) == "argon2-kib=1048576 wallpaper=4194304";
-    ok &= server_args(0, 0, &mut buf) == "argon2-kib=0 wallpaper=0";
+    ok &= server_args(1024 * 1024, 4 << 20, true, &mut buf) == "argon2-kib=1048576 wallpaper=4194304 original=1";
+    ok &= server_args(0, 0, false, &mut buf) == "argon2-kib=0 wallpaper=0";
     let Some(hello) = crate::programs::find_any("hello") else { return false };
     let default = crate::process::default_page_limit(crate::mm::frame::Account::Apps);
     let mut limits = [0; 3];

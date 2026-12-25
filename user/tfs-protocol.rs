@@ -151,6 +151,18 @@ pub const TRASH_RESTORE: u32 = 35;
 /// `u8`, 1 when all of it is gone, 0 to call again.
 pub const TRASH_PURGE: u32 = 36;
 
+/// Ops 37-39: the user's own copies of the files in `/system/assets` (ADR-0064). Object ops that need
+/// `RIGHT_WRITE`, and only on the home folder itself (`ERR_DENIED`). The first two also need the user to
+/// have unlocked the system for the same grant (`ERR_SYSTEM_LOCKED`).
+///
+/// `u8 name_len`, name in `/system/assets`, path of a file: that file's bytes are shown and used instead of
+/// the original, which stays. At most [`MAX_SYSTEM_FILE`] bytes. In one transaction. Reply: empty.
+pub const SYSTEM_CHANGE: u32 = 37;
+/// Name in `/system/assets`: the original again. Reply: empty. `ERR_NOT_FOUND` if it is not changed.
+pub const SYSTEM_RESTORE: u32 = 38;
+/// Empty. Reply: for each changed file `u8` ([`CHANGE_USED`] or [`CHANGE_SET_ASIDE`]), `u8 name_len`, name.
+pub const SYSTEM_CHANGES: u32 = 39;
+
 /// Tree ops, through a capability from `TREE`: files as Linux programs use them. They name objects
 /// by number (`node`), which only works for those that the client found from the folder down, and
 /// has not forgotten: the server keeps the last few thousand and those that are held. A symbolic
@@ -253,6 +265,13 @@ pub const MAX_REPLACE: u64 = 1024 * 1024;
 /// The most bytes one `COPY_BELOW` copies.
 pub const COPY_STEP: u64 = 1024 * 1024;
 
+/// `SYSTEM_CHANGES`: the user's file is used, or the original is, because an update brought another one
+/// than the user changed.
+pub const CHANGE_USED: u8 = 1;
+pub const CHANGE_SET_ASIDE: u8 = 2;
+/// The largest file `SYSTEM_CHANGE` takes: what the desktop takes as a wallpaper.
+pub const MAX_SYSTEM_FILE: u64 = 4 << 20;
+
 /// Snapshots that `CHANGES_SAVE` keeps.
 pub const MAX_CHANGES_KEPT: usize = 10;
 
@@ -313,6 +332,8 @@ pub const ERR_IS_A_LINK: u32 = 23;
 pub const ERR_LOST: u32 = 24;
 /// Through `tfs-secrets`: nothing is written there unless the pool is encrypted (ADR-0048).
 pub const ERR_NOT_ENCRYPTED: u32 = 25;
+/// `SYSTEM_CHANGE` and `SYSTEM_RESTORE`: the user has not unlocked the system.
+pub const ERR_SYSTEM_LOCKED: u32 = 26;
 
 #[allow(dead_code)] // the server does not print errors
 pub fn error_text(code: u32) -> &'static str {
@@ -343,6 +364,7 @@ pub fn error_text(code: u32) -> &'static str {
         ERR_IS_A_LINK => "is a symbolic link",
         ERR_LOST => "earlier changes could not be saved",
         ERR_NOT_ENCRYPTED => "the disk is not encrypted",
+        ERR_SYSTEM_LOCKED => "the system is locked for changes",
         _ => "internal error",
     }
 }

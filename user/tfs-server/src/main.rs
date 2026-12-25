@@ -142,6 +142,15 @@ mod target {
     /// Where the wallpaper's boot module is mapped, and its length (0: none).
     const WALLPAPER_BASE: u64 = 0x5000_0000;
     static WALLPAPER: AtomicU32 = AtomicU32::new(0);
+    /// Not 0: the user started Toren without their changes to the system (`original=` argument).
+    static ORIGINAL: AtomicU32 = AtomicU32::new(0);
+
+    /// What every service needs, however its pool was opened.
+    fn set_up(service: &mut Service<Device>) {
+        service.set_random(seed);
+        service.use_changes(ORIGINAL.load(Ordering::Acquire) == 0);
+        service.show_assets(assets());
+    }
 
     /// What `/system/assets` shows.
     fn assets() -> Vec<Asset> {
@@ -285,6 +294,7 @@ mod target {
                 .unwrap_or(0)
         };
         ARGON2_KIB.store(argument("argon2-kib="), Ordering::Release);
+        ORIGINAL.store(argument("original="), Ordering::Release);
         if map_wallpaper(&start, argument("wallpaper=")).is_err() {
             let _ = debug_write("tfs-server: WARNING the wallpaper is not shown as a file\n");
         }
@@ -356,8 +366,7 @@ mod target {
         let served = Handle::from_raw(TFS.load(Ordering::Acquire)).and_then(|endpoint| {
             let pool = match open_pool(block) {
                 Some(Opened::Service(mut service)) => {
-                    service.show_assets(assets());
-                    service.set_random(seed);
+                    set_up(&mut service);
                     Pool {
                         service: Some(*service),
                         locked: None,
@@ -903,8 +912,7 @@ mod target {
                     let limits = unlock_limits(budget);
                     match Service::unlock(device, secret, limits, Box::new(KernelEntropy), now) {
                         Ok(mut service) => {
-                            service.show_assets(assets());
-                            service.set_random(seed);
+                            set_up(&mut service);
                             pool.service = Some(service);
                             let _ = debug_write("tfs-server: encrypted pool unlocked\n");
                             if let Ok(block) = block {

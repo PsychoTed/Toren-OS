@@ -180,6 +180,12 @@ powerbox alone; `tfs-server/src/changes.rs`) save the volume `system-local` as i
 go back to one and remove one (ADR-0064). The first save makes the volume. The user's files are in another
 volume and never go back. Nothing uses these ops yet.
 
+**The user's own files instead of the shipped ones.** `SYSTEM_CHANGE` (op 37) copies a file of the home into
+`system-local`, and `/system/assets` then shows it in place of the original; `SYSTEM_RESTORE` (38) removes it
+and `SYSTEM_CHANGES` (39) lists them. They work through a grant that may write the whole home, and the first two
+only once the user has unlocked the system for that grant. Nothing unlocks it yet, so they are refused. Beside
+the user's file lies the SHA-256 of the original it stands for: if an update brings another, the new original is shown.
+
 **Folders for Linux programs.** `TREE` (op 14, path based) opens a folder as a *tree*: the server makes
 an endpoint for it and replies with a transferable SEND capability and the folder's object number. The
 ops 40-57 on that endpoint (`tfs-server/src/trees.rs`) are what a Linux file system needs: they name

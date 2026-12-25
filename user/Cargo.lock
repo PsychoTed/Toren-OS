@@ -1260,6 +1260,7 @@ dependencies = [
  "foreign-fs",
  "libtoren",
  "linked_list_allocator",
+ "sha2 0.11.3",
  "tfs",
  "zeroize",
 ]
@@ -2448,6 +2449,7 @@ dependencies = [
  "libtoren",
  "linked_list_allocator",
  "proptest",
+ "sha2 0.11.3",
  "tfs",
  "toren-linux",
  "zeroize",
