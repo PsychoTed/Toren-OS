@@ -1177,6 +1177,14 @@ pub fn current_on(cpu: usize) -> Option<&'static str> {
     })
 }
 
+/// How many cores run threads, and the ticks that all of them together had nothing to do.
+pub fn idle_ticks() -> (u32, u64) {
+    with(|s, c| {
+        let idle = c.iter().filter(|cpu| cpu.idle != NONE).filter_map(|cpu| s.live()[cpu.idle].as_ref());
+        idle.fold((0, 0), |(cores, ticks), t| (cores + 1, ticks + t.ticks))
+    })
+}
+
 /// Antal trådbyten sedan start.
 pub fn switches() -> u64 {
     with(|s, _| s.switches)

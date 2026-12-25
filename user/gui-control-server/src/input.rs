@@ -235,7 +235,7 @@ pub fn trace_cursor(x: u32, y: u32) {
 
 /// One console write per line, so other output cannot split it.
 #[cfg(feature = "test-menu-trace")]
-fn trace_line(text: core::fmt::Arguments<'_>) {
+pub fn trace_line(text: core::fmt::Arguments<'_>) {
     use core::fmt::{self, Write};
 
     struct Line {

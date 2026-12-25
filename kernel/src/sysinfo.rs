@@ -57,6 +57,8 @@ pub const SKIPPED: u64 = 13;
 pub const SYSTEM_LOG: u64 = 14;
 /// The hardware log's lines (ABI 0.55), as [`SYSTEM_LOG`], and whether it is on.
 pub const HARDWARE_LOG: u64 = 15;
+/// How busy the computer is, in one record that names no program (ABI 0.76).
+pub const TOTALS: u64 = 16;
 
 /// PCI driver states (kind PCI, `driver`).
 pub const DRIVER_NONE: u8 = 0;
@@ -80,6 +82,9 @@ const NONE_U32: u32 = u32::MAX;
 /// What the Performance app may read (ABI 0.73). An allow list: a new kind is refused until it is added here.
 const USAGE: [u64; 4] = [MEMORY, CPU, PROCESSES, CLOCK];
 
+/// What the desktop's bar may read (ABI 0.76).
+const BAR: [u64; 1] = [TOTALS];
+
 /// The object behind a `system-info` capability: the right to read, everything or a few kinds.
 pub struct SystemInfoCap {
     /// For `cap list`.
@@ -98,6 +103,11 @@ impl SystemInfoCap {
     /// Only how much the programs use (`USAGE`), for the launch grant `usage`.
     pub fn usage() -> Option<TryArc<SystemInfoCap>> {
         Self::with(Some(&USAGE))
+    }
+
+    /// Only how busy the computer is (`BAR`), for the managed desktop.
+    pub fn totals() -> Option<TryArc<SystemInfoCap>> {
+        Self::with(Some(&BAR))
     }
 
     fn with(only: Option<&'static [u64]>) -> Option<TryArc<SystemInfoCap>> {
@@ -252,7 +262,7 @@ impl Out {
 /// [`HARDWARE_LOG`], and 0 otherwise.
 pub fn sys_call(args: [u64; 6]) -> (u64, u64) {
     let [handle, kind, buf, len, arg, rest] = args;
-    if rest != 0 || (!matches!(kind, CAPS | SYSTEM_LOG | HARDWARE_LOG) && arg != 0) || !(MEMORY..=HARDWARE_LOG).contains(&kind) {
+    if rest != 0 || (!matches!(kind, CAPS | SYSTEM_LOG | HARDWARE_LOG) && arg != 0) || !(MEMORY..=TOTALS).contains(&kind) {
         return (INVALID_ARGUMENT, 0);
     }
     if len != 0 && crate::mm::addrspace::user_range_end(buf, len).is_none() {
@@ -279,6 +289,7 @@ pub fn sys_call(args: [u64; 6]) -> (u64, u64) {
         CLOCK => clock(&mut out),
         SKIPPED => skipped(&mut out),
         SYSTEM_LOG => log_lines(&mut out, &crate::syslog::SYSTEM, arg, true),
+        TOTALS => totals(&mut out),
         _ => log_lines(&mut out, &crate::syslog::HARDWARE, arg, crate::syslog::hardware_on()),
     }
     if out.no_memory {
@@ -323,6 +334,21 @@ fn memory(out: &mut Out) {
     for e in crate::limine::memmap() {
         out.push(Rec::new(4).u64(e.base).u64(e.length).u64(e.kind));
     }
+}
+
+/// The memory as in [`memory`], and the idle threads' time as [`processes`] gives it, added up.
+fn totals(out: &mut Out) {
+    let st = crate::mm::stats();
+    let (cores, idle) = crate::sched::idle_ticks();
+    out.push(
+        Rec::new(1)
+            .u64(crate::time::uptime_ms())
+            .u64(idle.saturating_mul(1000) / crate::time::HZ)
+            .u64(st.phys_total)
+            .u64(st.phys_free)
+            .u32(cores)
+            .u32(0),
+    );
 }
 
 fn cpu(out: &mut Out) {
@@ -672,15 +698,16 @@ fn pools(out: &mut Out) {
 /// The capability check and the record format, for `test=user_shell`.
 pub fn test_cap_and_records() -> bool {
     let Ok(t) = Table::with_owner(1) else { return false };
-    let (Some(cap), Some(usage), Some(power)) =
-        (SystemInfoCap::create(), SystemInfoCap::usage(), crate::power::PowerCap::create())
+    let (Some(cap), Some(usage), Some(bar), Some(power)) =
+        (SystemInfoCap::create(), SystemInfoCap::usage(), SystemInfoCap::totals(), crate::power::PowerCap::create())
     else {
         return false;
     };
-    let (Ok(info), Ok(weak), Ok(usage), Ok(wrong)) = (
+    let (Ok(info), Ok(weak), Ok(usage), Ok(bar), Ok(wrong)) = (
         t.insert_root(Object::SystemInfo(cap.clone()), rights::READ, 0),
         t.insert_root(Object::SystemInfo(cap), rights::SEND, 0),
         t.insert_root(Object::SystemInfo(usage), rights::READ, 0),
+        t.insert_root(Object::SystemInfo(bar), rights::READ, 0),
         t.insert_root(Object::Power(power), rights::READ, 0),
     ) else {
         return false;
@@ -690,13 +717,17 @@ pub fn test_cap_and_records() -> bool {
         && authorized(&t, wrong) == Err(CAP_DENIED)
         && authorized(&t, info.wrapping_add(1000)).is_err()
         && t.detach(&[info]).is_err();
-    // The limited one: four kinds, no other that exists or may come, and nothing that `authorized` guards.
+    // The limited ones: four kinds and one, no other that exists or may come, and nothing that `authorized` guards.
     let limited_ok = (0..64).all(|kind| {
-        let answers = matches!(kind, MEMORY | CPU | PROCESSES | CLOCK);
-        allowed(&t, info, Some(kind)).is_ok() && allowed(&t, usage, Some(kind)) == if answers { Ok(()) } else { Err(CAP_DENIED) }
+        let only = |answers: bool| if answers { Ok(()) } else { Err(CAP_DENIED) };
+        allowed(&t, info, Some(kind)).is_ok()
+            && allowed(&t, usage, Some(kind)) == only(matches!(kind, MEMORY | CPU | PROCESSES | CLOCK))
+            && allowed(&t, bar, Some(kind)) == only(kind == TOTALS)
     }) && allowed(&t, weak, Some(MEMORY)).is_err()
         && authorized(&t, usage) == Err(CAP_DENIED)
-        && t.detach(&[usage]).is_err();
+        && authorized(&t, bar) == Err(CAP_DENIED)
+        && t.detach(&[usage]).is_err()
+        && t.detach(&[bar]).is_err();
     t.close_all();
     // A 3-byte payload is padded to 8 and the size written; a record that
     // does not fit is counted but not stored, and nothing after it is.
@@ -709,5 +740,17 @@ pub fn test_cap_and_records() -> bool {
         && out.buf[8..11] == [1, 2, 3]
         && out.needed == 16 + 24 + 8
         && out.full;
-    caps_ok && limited_ok && format_ok
+    // Every core that runs has an idle thread, and together they cannot have been idle for longer than there was time.
+    let mut out = Out::new(64);
+    let before = crate::time::uptime_ms();
+    totals(&mut out);
+    let field = |at: usize| out.buf.get(at..).and_then(|b| b.first_chunk()).map_or(0, |b| u64::from_le_bytes(*b));
+    let cores = crate::arch::smp::online_count() as u64;
+    let totals_ok = out.buf.len() == 48
+        && field(8) >= before
+        && field(16) <= field(8).saturating_add(10).saturating_mul(cores)
+        && field(32) > 0
+        && field(32) < field(24)
+        && field(40) == cores;
+    caps_ok && limited_ok && format_ok && totals_ok
 }
