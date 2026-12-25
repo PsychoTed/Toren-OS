@@ -882,6 +882,22 @@ run_case_once() {
         fi
         # Virtual devices go past the IOMMU unless told not to: `-past` checks that Toren sees it.
         [[ "$name" = *-past ]] || devices+=(-global virtio-device.iommu_platform=on)
+        if [ "$name" = tfs-disk-iommu-intel ]; then
+            # Devices that may reach each other: behind two ports of one chip that can send
+            # everything up, behind two that cannot, and behind a switch that cannot.
+            local port
+            for port in 0 1; do
+                devices+=(-device "pcie-root-port,id=up$port,addr=0x10.$port,multifunction=on,chassis=1$port"
+                    -device "pci-testdev,bus=up$port"
+                    -device "pcie-root-port,id=short$port,addr=0x11.$port,multifunction=on,chassis=2$port,disable-acs=on"
+                    -device "pci-testdev,bus=short$port")
+            done
+            devices+=(-device pcie-root-port,id=above,addr=0x12.0,chassis=30 -device x3130-upstream,id=switch,bus=above)
+            for port in 0 1; do
+                devices+=(-device "xio3130-downstream,id=down$port,bus=switch,addr=$port.0,chassis=4$port"
+                    -device "pci-testdev,bus=down$port")
+            done
+        fi
     fi
     [ "$VIRTUAL_GUEST" = 1 ] && accelerator=(-accel "$VIRTUAL_GUEST_ACCEL")
     # Timer cases (DOS-057): guest time from the instruction count, not the
@@ -1070,6 +1086,7 @@ run_case_once() {
         # last sector hold the driver's pattern, sector 0 keeps the marker.
         if ! grep -aqF 'virtio-blk: write and read back OK' "$OUT/$name.log" ||
             ! grep -aqF 'virtio-blk: out-of-range requests refused' "$OUT/$name.log" ||
+            ! grep -aqF 'was reset and can be used again' "$OUT/$name.log" ||
             ! grep -aqE 'virtio-blk: interrupts=([1-9][0-9]*) requests=\1([^0-9]|$)' "$OUT/$name.log" ||
             ! grep -aqF 'msix_off=true' "$OUT/$name.log" ||
             ! python3 -I -c '
@@ -1155,6 +1172,7 @@ sys.exit(0 if ok else 1)
             ! grep -aqE 'nvme: interrupts=([1-9][0-9]*) requests=\1([^0-9]|$)' "$OUT/$name.log" ||
             ! grep -aqE 'nvme: disk model="QEMU NVMe Ctrl" serial="TOREN0001" .* size=1 MiB' "$OUT/$name.log" ||
             ! grep -aqF 'msix_off=true halted=true' "$OUT/$name.log" ||
+            ! grep -aqF 'was reset and can be used again' "$OUT/$name.log" ||
             ! grep -aqF 'nvme: WARNING only namespace 1 is used; 1 more not used: [2]' "$OUT/$name.log" ||
             ! cmp -s -n 1048576 "$OUT/$name-unused.raw" /dev/zero ||
             ! python3 -I -c '
@@ -1324,6 +1342,12 @@ sys.exit(0 if ok else 1)
             ! grep -aqE "^  $unit[[:space:]]*\$" "$OUT/$name.log" ||
             grep -aqF 'Skipped: IOMMU' "$OUT/$name.log"; then
             verdict="FAIL (the IOMMU is not described as it is)"
+        fi
+        # The chipset's disk controller and SMBus are one chip in all these machines.
+        local groups='0000:00:1f.2, 0000:00:1f.3'
+        [ "$name" = tfs-disk-iommu-intel ] && groups+=$'\n'"0000:04:00.0, 0000:05:00.0"$'\n'"0000:08:00.0, 0000:09:00.0"
+        if [ "$(sed -n 's/\r$//; s/^IOMMU: not protected from each other: //p' "$OUT/$name.log" | sort)" != "$groups" ]; then
+            verdict="FAIL (not the groups of devices that reach each other)"
         fi
     fi
     if [[ "$name" = foreign-fs* && "$verdict" = OK ]]; then
