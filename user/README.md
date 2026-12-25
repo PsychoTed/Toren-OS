@@ -350,6 +350,8 @@ entries are preserved when the service updates a known entry.
 | `theme.override.<role>` | User | `inherit` | `#RRGGBB` or `inherit` for any [colour role](../docs/adr/0028-settings-storage-and-themes.md) |
 | `theme.corner_radius` | User | 8 | 0–16 logical pixels |
 | `theme.window_shadow` | User | true | true or false |
+| `theme.terminal.colors` | User | auto | auto, theme or console: [where the terminal's colours come from](../docs/THEMES.md#terminal-colours) |
+| `theme.terminal.<role>` | User | `inherit` | `#RRGGBB` or `inherit` for background, text, text_bright, text_dim, accent, ok, warning or error |
 | `theme.glass.mode` | User | wallpaper | off or wallpaper |
 | `theme.glass.tint` | User | inherit | `#RRGGBB` or inherit the surface |
 | `theme.glass.opacity` | User | 70 | 55–90 percent |
@@ -408,14 +410,14 @@ in the graphical terminal. These calls update settings storage. Desktop
 component behavior is wired to those settings separately.
 
 Protocol 5 v1 retains the original 32-byte get/set/watch messages and key numbers.
-Op 5 (empty request, general or read) returns op 7 in a 96-byte buffer: the header,
-a little-endian u64 revision and 18 little-endian u32 values. These are ten resolved RGB
+Op 5 (empty request, general or read) returns op 7 in a 128-byte buffer: the header,
+a little-endian u64 revision and 26 little-endian u32 values. These are ten resolved RGB
 roles in palette order, radius, shadow, effective glass mode, tint, opacity, strength,
-surface bits in table order and language. Op 6 (empty request, general only) resets known
-theme keys in one file replacement and returns the ordinary status reply. Status 5 means
+surface bits in table order, language and the terminal's eight resolved colours.
+Op 6 (empty request, general only) resets known theme keys in one file replacement and returns the ordinary status reply. Status 5 means
 insufficient contrast and 6 a reserved colour. No kernel ABI change is needed.
 
-Op 8 carries 1–18 distinct (key, value) pairs of little-endian u32s, all in one
+Op 8 carries 1–27 distinct (key, value) pairs of little-endian u32s, all in one
 scope. It has the same endpoint restrictions and reply format as set. The service
 validates the final state and commits a changed document with one rename and one
 revision. For example, `settings set accent=#123456 theme.glass.opacity=75`

@@ -1159,18 +1159,22 @@ THEMES = {
         "surface": bytes.fromhex("1c2430"),
         "raised": bytes.fromhex("304258"),
         "text": bytes.fromhex("c8ccd4"),
+        "terminal": bytes.fromhex("10141c"),
     },
     "day": {
         "background": bytes.fromhex("f4f5f7"),
         "surface": bytes.fromhex("ffffff"),
         "raised": bytes.fromhex("dbeafe"),
         "text": bytes.fromhex("1f2937"),
+        # A light theme leaves the terminal the console's colours.
+        "terminal": bytes.fromhex("10141c"),
     },
     "high-contrast": {
         "background": bytes.fromhex("000000"),
         "surface": bytes.fromhex("000000"),
         "raised": bytes.fromhex("00205c"),
         "text": bytes.fromhex("ffffff"),
+        "terminal": bytes.fromhex("000000"),
     },
 }
 
@@ -1307,7 +1311,7 @@ def check_settings(monitor, scenario, screenshots=None):
                 raise ValueError("radius zero or shadow off left stale pixels")
             time.sleep(0.1)
 
-    def await_theme(name):
+    def await_theme(name, terminal="terminal"):
         colours = THEMES[name]
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
@@ -1322,7 +1326,7 @@ def check_settings(monitor, scenario, screenshots=None):
             title = pixel(20, WINDOW_TOP + 1)
             cell = terminal_cell(width, pixels)
             if (title == colours["raised"] and title_ink(width, pixels, colours["text"])
-                    and cell == {colours["background"]}):
+                    and cell == {colours[terminal]}):
                 if scenario == "save":  # A fresh disk with default component positions.
                     for x, y, role in (
                         (12, 20, "raised"),
@@ -1381,7 +1385,7 @@ def check_settings(monitor, scenario, screenshots=None):
     time.sleep(0.25)
     inject_key(monitor, "ret")
     deadline = time.monotonic() + 8
-    while not cursor_shown(THEMES[initial]["background"]):
+    while not cursor_shown(THEMES[initial]["terminal"]):
         if time.monotonic() > deadline:
             raise ValueError(f"terminal did not draw its first frame in theme {initial}")
         time.sleep(0.1)
@@ -1443,6 +1447,11 @@ def check_settings(monitor, scenario, screenshots=None):
         # (ADR-0043). The terminal must still take input after both.
         leave_secure_attention("esc")
         await_theme("day")
+        # The terminal can follow a light theme; the reset below undoes it.
+        type_keys([*"settings", "spc", *"set", "spc", *"theme", "dot", *"terminal", "dot",
+                   *"colors", "spc", *"theme", "ret"])
+        await_theme("day", terminal="background")
+        print("Terminal: dark in Day, light when it follows the theme")
         leave_secure_attention("t")
         await_theme("night")
         print("Secure attention: left with Esc, and with Reset appearance back to Night")

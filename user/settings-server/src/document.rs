@@ -435,13 +435,15 @@ mod theme_tests {
             let text = match k {
                 Key::GlassMode => "off",
                 Key::GlassStrength => "light",
+                Key::TerminalColors => "theme",
                 Key::WindowShadow => "false",
                 Key::GlassOpacity => "76",
                 Key::CornerRadius => "12",
                 Key::GlassSurfaces => "[]",
-                Key::OverrideBackground | Key::OverrideSurface | Key::OverrideSurfaceRaised => {
-                    "#000000"
-                }
+                Key::OverrideBackground
+                | Key::OverrideSurface
+                | Key::OverrideSurfaceRaised
+                | Key::TerminalBackground => "#000000",
                 _ => "#FFFFFF",
             };
             let value = k.parse(text).unwrap();

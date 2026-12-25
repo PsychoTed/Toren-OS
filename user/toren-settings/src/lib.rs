@@ -22,7 +22,7 @@ pub use appearance::*;
 pub const SCHEMA: u32 = 1;
 const PROTOCOL: u16 = 5;
 const VERSION: u16 = 1;
-pub const MAX_BATCH: usize = 18; // Base theme plus every style key.
+pub const MAX_BATCH: usize = 27; // Base theme plus every style key.
 pub const BUFFER: usize = 16 + 8 * MAX_BATCH + pins::MAX_TEXT;
 pub const REPLY_BYTES: usize = 32;
 pub const MAX_WATCH_NS: u64 = 10_000_000_000;
@@ -65,6 +65,15 @@ pub enum Key {
     TimeZone = 32,
     HardwareClock = 33,
     Keymap = 34,
+    TerminalColors = 35,
+    TerminalBackground = 36,
+    TerminalText = 37,
+    TerminalTextBright = 38,
+    TerminalTextDim = 39,
+    TerminalAccent = 40,
+    TerminalOk = 41,
+    TerminalWarning = 42,
+    TerminalError = 43,
 }
 
 /// A movable desktop component (ADR-0028 section 6).
@@ -396,7 +405,7 @@ pub fn auto_scale(width: u32, height: u32, (width_cm, height_cm): (u8, u8)) -> u
 }
 
 impl Key {
-    pub const ALL: [Self; 35] = [
+    pub const ALL: [Self; 44] = [
         Self::Language,
         Self::Theme,
         Self::LayoutLocked,
@@ -432,6 +441,15 @@ impl Key {
         Self::TimeZone,
         Self::HardwareClock,
         Self::Keymap,
+        Self::TerminalColors,
+        Self::TerminalBackground,
+        Self::TerminalText,
+        Self::TerminalTextBright,
+        Self::TerminalTextDim,
+        Self::TerminalAccent,
+        Self::TerminalOk,
+        Self::TerminalWarning,
+        Self::TerminalError,
     ];
 
     /// The component whose placement this key stores.
@@ -485,6 +503,15 @@ impl Key {
             Self::GlassOpacity => "theme.glass.opacity",
             Self::GlassStrength => "theme.glass.strength",
             Self::GlassSurfaces => "theme.glass.surfaces",
+            Self::TerminalColors => "theme.terminal.colors",
+            Self::TerminalBackground => "theme.terminal.background",
+            Self::TerminalText => "theme.terminal.text",
+            Self::TerminalTextBright => "theme.terminal.text_bright",
+            Self::TerminalTextDim => "theme.terminal.text_dim",
+            Self::TerminalAccent => "theme.terminal.accent",
+            Self::TerminalOk => "theme.terminal.ok",
+            Self::TerminalWarning => "theme.terminal.warning",
+            Self::TerminalError => "theme.terminal.error",
         }
     }
 

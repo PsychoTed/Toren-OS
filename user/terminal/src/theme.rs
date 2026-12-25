@@ -41,9 +41,9 @@ pub fn selected() -> u32 {
     SELECTED.generation()
 }
 
-/// The palette of the selected theme.
+/// The terminal's colours in the selected theme.
 pub fn palette() -> Palette {
-    SELECTED.read().palette()
+    SELECTED.read().terminal()
 }
 
 /// Read the selected theme once, then follow changes from a thread. An

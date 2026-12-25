@@ -136,9 +136,16 @@ impl ThemeReport {
         })
     }
     pub fn failures(self) -> impl Iterator<Item = (&'static str, &'static str)> {
-        (0..24)
+        (0..31usize)
             .filter(move |i| self.failed & (1 << i) != 0)
             .map(|i| {
+                if let Some(ink) = i.checked_sub(24) {
+                    let name = |n: usize| {
+                        let name = Key::ALL[Key::TerminalBackground as usize + n].name();
+                        name.strip_prefix("theme.").unwrap()
+                    };
+                    return (name(1 + ink), name(0));
+                }
                 let role = |n: usize| {
                     Key::ALL[Key::OverrideBackground as usize + n]
                         .name()
@@ -356,5 +363,13 @@ mod tests {
         let n = r.write(&mut bytes).unwrap();
         assert_eq!(ThemeReport::decode(&bytes[..n]), Ok(r));
         assert_eq!(r.failures().next(), Some(("text", "background")));
+        let ends = ThemeReport {
+            failed: 1 << 24 | 1 << 30,
+            ..r
+        };
+        assert!(ends.failures().eq([
+            ("terminal.text", "terminal.background"),
+            ("terminal.error", "terminal.background"),
+        ]));
     }
 }

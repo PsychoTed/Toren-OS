@@ -2,7 +2,7 @@
 
 **Implemented today.** A caller with the general settings endpoint can use
 `Client::import_theme` with a fresh ID and a validated candidate. The service
-checks the 80-byte numeric record again and serializes a private snapshot.
+checks the 116-byte numeric record again and serializes a private snapshot.
 The eight-file limit applies. A duplicate ID fails, even for an unreadable
 snapshot. Activation is a separate action.
 

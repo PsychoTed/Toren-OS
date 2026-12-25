@@ -107,7 +107,7 @@ A theme is a settings file in the `theme` namespace. It sets **colour roles**, n
 
 | Role | Default (`Toren Night`, = ADR-0016) | Used for |
 |---|---|---|
-| `background` | `#10141C` | Desktop background, terminal background |
+| `background` | `#10141C` | Desktop background, window background |
 | `surface` | `#1C2430` | Panel, menus |
 | `surface_raised` | `#304258` | Window title bars, focused items |
 | `text` | `#C8CCD4` | Normal text |
@@ -120,6 +120,11 @@ A theme is a settings file in the `theme` namespace. It sets **colour roles**, n
 
 Plus a default `wallpaper` (see section 6), `font`,
 `corner_radius` and `panel_height` within fixed bounds.
+
+*2026-12-25 (John):* a terminal is not a content window: people expect a file manager or a notes app
+to be white and a terminal to be black. The terminal therefore has colours of its own,
+`theme.terminal.*`. Without them a dark theme still colours the terminal, as before, and a light theme
+leaves it the console's colours. See [THEMES.md](../THEMES.md#terminal-colours).
 
 **Bundled themes** are compiled into the settings service (read-only, updated with the OS):
 

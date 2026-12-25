@@ -9,6 +9,9 @@ use toren_settings::{
     Appearance, Key, Status, ThemeId, ThemeReport, ThemeResult, Values, defaults,
 };
 
+const METADATA: usize = 60;
+const _: () = assert!(Key::ALL.len() <= METADATA);
+
 pub fn export(id: ThemeId, v: &Values, bytes: &mut [u8]) -> Option<usize> {
     serialize(id, v, None, bytes)
 }
@@ -76,6 +79,7 @@ fn parse(
     let mut values = defaults();
     let mut section = "";
     let mut groups = 0u32;
+    // One bit per key, and from METADATA one per text field of [theme].
     let mut seen = 0u64;
     for (i, line) in core::str::from_utf8(bytes).ok()?.lines().enumerate() {
         report.line = i as u32 + 1;
@@ -103,7 +107,7 @@ fn parse(
         }
         if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
             let bit = 1
-                << ["theme", "colors", "shape", "glass", "wallpaper"]
+                << ["theme", "colors", "shape", "glass", "wallpaper", "terminal"]
                     .iter()
                     .position(|&s| s == name)?;
             if groups & bit != 0 {
@@ -120,7 +124,7 @@ fn parse(
                 .iter()
                 .position(|&s| s == name)
         {
-            let bit = 1u64 << (32 + n);
+            let bit = 1u64 << (METADATA + n);
             let text = string(raw, reason)?;
             if seen & bit != 0 {
                 return None;
@@ -201,7 +205,7 @@ fn parse(
         values[key as usize] = key.parse(text)?;
     }
     report.line = 0;
-    (seen & (1 << 32) != 0 && seen & (1 << Key::Theme as usize) != 0).then_some(values)
+    (seen & (1 << METADATA) != 0 && seen & (1 << Key::Theme as usize) != 0).then_some(values)
 }
 
 pub fn check(id: ThemeId, bytes: &[u8]) -> (ThemeReport, Option<Values>) {
@@ -306,6 +310,28 @@ mod tests {
             Err(Rejection::Syntax),
             "an ID is required"
         );
+    }
+    #[test]
+    fn the_terminal_has_its_own_section() {
+        let text = format!(
+            "{HEAD}author=\"a\"\n[terminal]\ncolors=\"console\"\nbackground=\"#000000\"\ntext=\"#FFB000\"\n"
+        );
+        let v = check(id(), text.as_bytes()).1.unwrap();
+        let terminal = Appearance::resolve(&v).unwrap().terminal();
+        assert_eq!(terminal.background, [0; 3]);
+        assert_eq!(terminal.text, [0xFF, 0xB0, 0]);
+        // A file from before the section means the same as one with its defaults.
+        let old = check(id(), HEAD.as_bytes()).1.unwrap();
+        let new = format!("{HEAD}[terminal]\ncolors=\"auto\"\ntext=\"inherit\"");
+        assert_eq!(check(id(), new.as_bytes()).1, Some(old));
+        for bad in [
+            "colors=\"day\"",
+            "surface=\"#000000\"",
+            "text=\"inherit\"\ntext=\"inherit\"",
+        ] {
+            let text = format!("{HEAD}[terminal]\n{bad}");
+            assert_eq!(check(id(), text.as_bytes()).0.result, ThemeResult::Invalid);
+        }
     }
     #[test]
     fn round_trip_only_style_and_base() {
