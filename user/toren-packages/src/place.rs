@@ -75,8 +75,8 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         self.disk.remove(new, "old")
     }
 
-    /// Removes what an earlier command did not finish.
-    pub(crate) fn clean(&mut self) -> Result<()> {
+    /// Removes what an earlier command did not finish. One that changes something does it itself.
+    pub fn clean(&mut self) -> Result<()> {
         let root = self.disk.root();
         self.folder(&[APPS])?;
         if self.disk.lookup(root, NEW)?.is_some() {

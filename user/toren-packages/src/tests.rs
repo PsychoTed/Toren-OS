@@ -555,6 +555,37 @@ fn an_app_says_what_it_needs() {
 }
 
 #[test]
+fn the_shelf_is_kept() {
+    let mut disk = Memory::new();
+    let quiet = |disk: &mut Memory| {
+        let (kept, asked) = with(disk, Files::default(), |p| p.kept_shelf());
+        assert!(asked.is_empty());
+        kept.unwrap()
+    };
+    assert_eq!(quiet(&mut disk), None);
+    for _ in 0..2 {
+        let shelf = with(&mut disk, Files::default(), |p| p.shelf()).0;
+        assert_eq!(quiet(&mut disk), Some((NOW, shelf.unwrap())));
+    }
+    let file = (&mut disk).lookup(0, ".shelf").unwrap().unwrap();
+    (&mut disk).write(file, 40, b"x").unwrap();
+    assert_eq!(quiet(&mut disk), None);
+}
+
+#[test]
+fn installed_apps_are_a_shelf_too() {
+    let mut disk = Memory::new();
+    assert_eq!(install(&mut disk, HELLO), Ok(true));
+    let shelf = with(&mut disk, Files::default(), |p| p.installed_shelf());
+    let shelf = shelf.0.unwrap();
+    let app = toren_shelf::apps(&shelf).next().unwrap();
+    assert_eq!(app.id, HELLO);
+    assert_eq!(app.version(), Some(&*expected("app/org.example.Hello").0));
+    let runtime = app.runtime().map(|(name, ..)| name);
+    assert_eq!(runtime, Some("org.example.Platform/x86_64/1"));
+}
+
+#[test]
 fn wishes_are_what_matters_to_the_user() {
     for (manifest, wanted) in [
         ("shared=network;ipc;", &[Wish::Network][..]),

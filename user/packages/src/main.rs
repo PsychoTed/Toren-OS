@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! `packages`: installs and removes Linux programs from Flathub (ADR-0065). The shell starts it for one command. It has two
-//! capabilities and nothing else: `net`, the internet, and `apps`, the folder `/apps`. What the server sends is a
-//! stranger's, so whatever goes wrong here reaches neither the user's files nor the home network.
+//! `packages`: installs and removes Linux programs from Flathub (ADR-0065). What the server sends is a stranger's, so
+//! whatever goes wrong here reaches neither the user's files nor the home network.
 //!
-//! The arguments are the number of the folder, the user's language (`sv`), the command (`list`, `find`, `install`, `remove`)
+//! The kernel starts it as the package service of the app library's window ([`service`]). It then has the endpoint
+//! `packages`, the internet and a way to the folder `/apps`.
+//!
+//! The shell starts it for one command. It then has two capabilities and nothing else: `net`, the internet, and `apps`, the
+//! folder `/apps`. The arguments are the number of the folder, the user's language (`sv`), the command (`list`, `find`, `install`, `remove`)
 //! and an app's id or what to look for. The exit code is 0 or from `../../packages-exit.rs`.
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
@@ -18,9 +21,13 @@ mod disk;
 mod exit;
 #[cfg(target_os = "none")]
 mod heap;
+#[cfg(target_os = "none")]
+mod lock;
+#[cfg(target_os = "none")]
+mod service;
 
 #[cfg(target_os = "none")]
-mod target {
+pub mod target {
     extern crate alloc;
 
     use crate::disk::Folder;
@@ -32,6 +39,7 @@ mod target {
     use libtoren::startup::Startup;
     use libtoren::{Endpoint, Handle, debug_write, unix_time_ns};
     use toren_flatpak::Keys;
+    use toren_net::protocol::ERR_OFFLINE;
     use toren_net::web::page;
     use toren_net::{SECOND, why};
     use toren_packages::{Error, Packages, Progress, Result, Server};
@@ -39,16 +47,20 @@ mod target {
     libtoren::entry!(run);
 
     #[cfg(not(feature = "test-repository"))]
-    const KEY: &[u8] = include_bytes!("../flathub.gpg");
-    #[cfg(not(feature = "test-repository"))]
-    const REPOSITORY: &str = "https://dl.flathub.org/repo/";
+    pub const KEY: &[u8] = include_bytes!("../flathub.gpg");
     #[cfg(feature = "test-repository")]
-    const KEY: &[u8] = include_bytes!("../../toren-flatpak/tests/key.gpg");
-    #[cfg(feature = "test-repository")]
-    const REPOSITORY: &str = "http://10.0.2.100/repository/";
+    pub const KEY: &[u8] = include_bytes!("../../toren-flatpak/tests/key.gpg");
+    /// The tests' second address is nobody's and counts as the internet, which is all that the service reaches.
+    const REPOSITORY: &str = if cfg!(feature = "test-service") {
+        "http://192.0.2.7/repository/"
+    } else if cfg!(feature = "test-repository") {
+        "http://10.0.2.100/repository/"
+    } else {
+        "https://dl.flathub.org/repo/"
+    };
 
     /// Without the feature, on a disk that has hundreds of MB for a runtime. The test's is in memory and has 8 MB.
-    const SPARE: u64 = if cfg!(feature = "test-repository") {
+    pub const SPARE: u64 = if cfg!(feature = "test-repository") {
         0
     } else {
         64 << 20
@@ -70,6 +82,9 @@ mod target {
     unsafe impl Sync for Buffer {}
 
     fn run(start: Startup<'_>) -> u32 {
+        if let Some(window) = start.capability("packages") {
+            return crate::service::run(&start, Endpoint(window));
+        }
         let arguments = start.args().as_bytes();
         let (Some(net), Some(apps)) = (start.capability("net"), start.capability("apps")) else {
             return exit::DISK;
@@ -82,20 +97,24 @@ mod target {
         // SAFETY: the worker does not exist yet; nothing else touches `ARGUMENTS`.
         unsafe { (&mut *ARGUMENTS.0.get())[..arguments.len()].copy_from_slice(arguments) };
         LENGTH.store(arguments.len(), Ordering::Release);
-        let base = libtoren::window(STACK_BASE);
-        let flags = crate::heap::MAP_WRITE | crate::heap::MAP_ON_DEMAND;
-        // SAFETY: STACK_BASE.. is reserved for the worker's stack.
-        let started = unsafe {
-            libtoren::mem_map(base, STACK_SIZE, flags).and_then(|_| {
-                let entry = worker_start as *const () as u64;
-                libtoren::thread_create(entry, base + STACK_SIZE, 0)
-            })
-        };
-        if started.is_err() {
+        if start_worker(false).is_err() {
             return exit::DISK;
         }
         // The worker ends the process with its exit code.
         libtoren::thread_exit()
+    }
+
+    /// Starts the thread that does the work, once. The heap is there.
+    pub fn start_worker(is_service: bool) -> core::result::Result<(), libtoren::Error> {
+        let base = libtoren::window(STACK_BASE);
+        let flags = crate::heap::MAP_WRITE | crate::heap::MAP_ON_DEMAND;
+        // SAFETY: STACK_BASE.. is reserved for the worker's stack.
+        unsafe {
+            libtoren::mem_map(base, STACK_SIZE, flags)?;
+            let entry = worker_start as *const () as u64;
+            libtoren::thread_create(entry, base + STACK_SIZE, is_service.into())?;
+        }
+        Ok(())
     }
 
     libtoren::thread_entry!("packages_worker_start", worker_main);
@@ -104,7 +123,10 @@ mod target {
         fn worker_start();
     }
 
-    extern "C" fn worker_main(_: u64) -> ! {
+    extern "C" fn worker_main(is_service: u64) -> ! {
+        if is_service != 0 {
+            crate::service::work()
+        }
         let length = LENGTH.load(Ordering::Acquire);
         // SAFETY: written before the worker started, read-only since.
         let arguments = unsafe { &(&*ARGUMENTS.0.get())[..length] };
@@ -125,15 +147,13 @@ mod target {
         let text = arguments.next().unwrap_or_default();
         let handle = |raw: &AtomicU32| Handle::from_raw(raw.load(Ordering::Acquire));
         let (net, apps) = (handle(&NET), handle(&APPS));
-        let page = page(REPOSITORY).ok_or(WRONG)?;
         let keys = Keys::parse(KEY)?;
-        let now = unix_time_ns().map_err(|_| Error::Server(why::TIME))? / SECOND;
         let net = Endpoint(net.map_err(|_| WRONG)?);
         let mut packages = Packages {
-            server: Flathub(toren_web::Server::new(net, page)),
+            server: Flathub::new(Some(net))?,
             disk: Folder::new(Endpoint(apps.map_err(|_| WRONG)?), root),
             keys: &keys,
-            now,
+            now: now()?,
             spare: SPARE,
         };
         match command {
@@ -168,7 +188,14 @@ mod target {
         }
     }
 
-    fn code(error: Error) -> u32 {
+    /// Seconds since 1970.
+    pub fn now() -> Result<u64> {
+        let now = unix_time_ns().map_err(|_| Error::Server(why::TIME))?;
+        Ok(now / SECOND)
+    }
+
+    /// The error as `exit` has it.
+    pub fn code(error: Error) -> u32 {
         let (kind, detail) = match error {
             Error::Server(code) => (exit::SERVER, code),
             Error::Disk(code) => (exit::DISK, code),
@@ -181,6 +208,7 @@ mod target {
             Error::Unknown => (exit::UNKNOWN, 0),
             Error::NotInstalled => (exit::NOT_INSTALLED, 0),
             Error::Incomplete => (exit::INCOMPLETE, 0),
+            Error::Stopped => (exit::STOPPED, 0),
             Error::NoSpace(bytes) => (
                 exit::NO_SPACE,
                 u32::try_from(megabytes(bytes)).unwrap_or(exit::DETAIL),
@@ -189,16 +217,31 @@ mod target {
         kind | detail.min(exit::DETAIL)
     }
 
-    struct Flathub<'a>(toren_web::Server<'a>);
+    /// The server, or `None` without a network.
+    pub struct Flathub(Option<toren_web::Server<'static>>);
 
-    impl Server for Flathub<'_> {
+    impl Flathub {
+        pub fn new(net: Option<Endpoint>) -> Result<Self> {
+            let page = page(REPOSITORY).ok_or(Error::Disk(0))?;
+            Ok(Flathub(net.map(|net| toren_web::Server::new(net, page))))
+        }
+    }
+
+    impl Server for Flathub {
         fn get(
             &mut self,
             path: &str,
             most: u64,
             give: &mut dyn FnMut(&[u8]) -> Result<()>,
         ) -> Result<()> {
-            self.0.get(path, most, give).map_err(Error::Server)?
+            let server = self.0.as_mut().ok_or(Error::Server(ERR_OFFLINE))?;
+            let mut give = |piece: &[u8]| {
+                if crate::service::is_stopped() {
+                    return Err(Error::Stopped);
+                }
+                give(piece)
+            };
+            server.get(path, most, &mut give).map_err(Error::Server)?
         }
     }
 

@@ -80,7 +80,8 @@ So one signature covers everything, and it does not matter which server or cache
    stands only in that group, and the icon is decoded in a process that gets nothing but the file. An app that already runs gets its window brought forward.
 7. The window: the list, search, what an app asks for, install with progress, remove. **Built so far:** names, summaries and descriptions, and the search in them (`apps find`). Flathub has them in one signed file for
    all apps, 12 MB to fetch and 54 MB of XML when it is unpacked. It is read while it comes, and what Toren shows is kept: 4 MB, in English, German, French and Swedish. Of 759 of the 4,231 apps that file says nothing (2026-12-25), and all but a few of those are no longer maintained;
-   they are found by their id.
+   they are found by their id. The package service itself: a program that the desktop starts when the window opens for the first time. It has the internet, a way to `/apps` that reaches nothing else of the user's, and the
+   endpoint `packages`, which an app can call only with the grant of that name. It does one thing at a time, and goes on when the window closes.
 8. Updates. Then portals to Toren's own dialogs, and a way for apps to load pictures (see below).
 
 ### What real apps showed

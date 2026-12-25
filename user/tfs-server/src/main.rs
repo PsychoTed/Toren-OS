@@ -23,7 +23,8 @@
 //! capability reach only that object ([`service::objects`]).
 //!
 //! An endpoint `tfs-apps` serves the worker that starts installed apps from the desktop, and reaches
-//! what that takes and nothing else ([`access`], ADR-0065).
+//! what that takes and nothing else. The package service has a sender there too, with a badge, and gets
+//! the folder `/apps` ([`access`], ADR-0065).
 //!
 //! `TREE` on `tfs` makes one more endpoint per client, for one folder with everything in it
 //! ([`service::trees`]). The server learns from the endpoint when the client is gone.
@@ -1344,6 +1345,7 @@ mod target {
                 has_caps = true;
                 let _ = handle.close();
             }
+            let access = access.of(token.badge()?);
             let capacity = token.capacity().max(HEADER_SIZE);
             let out = &mut reply[HEADER_SIZE..capacity];
             let mut tree = None;

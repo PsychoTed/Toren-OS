@@ -36,7 +36,7 @@ pub mod tree;
 mod variant;
 mod xml;
 
-pub use catalogue::{Condenser, whole};
+pub use catalogue::{Condenser, seal, whole};
 pub use loose::LooseFile;
 pub use manifest::Manifest;
 pub use object::{Checksum, Commit, FileInfo, Kind};

@@ -55,13 +55,11 @@ impl Condenser {
     }
 
     pub fn finish(self) -> Result<String> {
-        let mut all = self.state.all;
+        let all = self.state.all;
         if !self.xml.is_done() || !self.state.path.is_empty() || all.is_empty() {
             return Err(BAD);
         }
-        let checksum = Checksum::of(all.as_bytes());
-        all.push_str(&format!("{LAST}{checksum}\n"));
-        Ok(all)
+        Ok(seal(all))
     }
 }
 
@@ -242,7 +240,14 @@ fn block(name: &str) -> Option<&'static str> {
     }
 }
 
-/// The short form that [`Condenser`] made, without its last line. Refuses one that was not written whole.
+/// Adds a last line, by which [`whole`] sees that all of a text is there.
+pub fn seal(mut text: String) -> String {
+    let checksum = Checksum::of(text.as_bytes());
+    text.push_str(&format!("{LAST}{checksum}\n"));
+    text
+}
+
+/// What [`seal`] got. Refuses a text that was not written whole.
 pub fn whole(data: &[u8]) -> Result<&str> {
     let text = core::str::from_utf8(data).map_err(|_| BAD)?;
     let (text, checksum) = text.rsplit_once(LAST).ok_or(BAD)?;

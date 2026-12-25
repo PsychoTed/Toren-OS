@@ -30,6 +30,8 @@ pub const OVER: &str = "over";
 pub const INCOMPLETE: &str = "incomplete";
 pub const SIZE: &str = "size";
 pub const DOWNLOAD: &str = "download";
+/// Of one that is installed.
+pub const VERSION: &str = "version";
 pub const RUNTIME: &str = "runtime";
 pub const RUNTIME_SIZE: &str = "runtime-size";
 pub const RUNTIME_DOWNLOAD: &str = "runtime-download";
@@ -200,6 +202,11 @@ impl<'a> About<'a> {
             self.number(RUNTIME_SIZE),
             self.number(RUNTIME_DOWNLOAD),
         ))
+    }
+
+    /// The one that is installed.
+    pub fn version(&self) -> Option<&'a str> {
+        self.text(VERSION, "")
     }
 
     /// Whether it asks for it. Toren decides what it gets.

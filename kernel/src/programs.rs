@@ -722,6 +722,8 @@ mod theme_import;
 mod log_worker;
 #[path = "installed_apps.rs"]
 mod installed_apps;
+#[path = "app_library.rs"]
+mod app_library;
 #[path = "spawn.rs"]
 pub(crate) mod spawn;
 
@@ -786,7 +788,7 @@ pub fn start_session(compositor: Target, clients: &[Target], managed: bool) -> R
             session_launcher::start_terminal(m, crate::arch::keymap().code(), &[gui_grant, reconnect_grant], None, None)
         } else {
             let grants = session_launcher::GRANT_SETTINGS_READ | session_launcher::GRANT_KEYMAP;
-            session_launcher::start_app(m, grants, &[gui_grant, reconnect_grant], None, None)
+            session_launcher::start_app(m, grants, &[gui_grant, reconnect_grant], None, None, None)
         };
         match result {
             Ok(p) => {

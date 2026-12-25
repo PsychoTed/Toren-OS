@@ -215,7 +215,7 @@ mod apps {
     /// (docs/ABI.md, "Session launcher"). `window` is the reason an app is
     /// launched from the desktop at all, so it must be asked for.
     /// `home` is `picker::GRANT_HOME`, which the kernel never gets.
-    const GRANTS: [(&str, u32); 11] = [
+    const GRANTS: [(&str, u32); 12] = [
         ("window", 0),
         ("settings-read", 1 << 0),
         ("keymap", 1 << 1),
@@ -226,6 +226,7 @@ mod apps {
         ("network", 1 << 6),
         ("usage", 1 << 7),
         ("log-read", 1 << 8),
+        ("packages", 1 << 9),
         ("home", 1 << 31),
     ];
     /// The one app that may ask the import worker (ADR-0043).
@@ -236,6 +237,8 @@ mod apps {
     const USAGE: &str = "usage";
     /// The one app that may read the logs (ADR-0046 section 6).
     const LOG_READ: &str = "event-viewer";
+    /// The one app that may have programs installed and removed (ADR-0065).
+    const PACKAGES: &str = "library";
     /// The one app that may have the whole home folder (ADR-0045).
     const HOME: &str = "files";
     /// The freedesktop.org main categories (Desktop Menu Specification),
@@ -403,6 +406,10 @@ mod apps {
         assert!(
             bits & 1 << 8 == 0 || (id == LOG_READ && bits & 1 << 6 == 0),
             "{name}: `log-read` is for `{LOG_READ}` only, and never with `network`"
+        );
+        assert!(
+            bits & 1 << 9 == 0 || (id == PACKAGES && bits & 1 << 6 == 0),
+            "{name}: `packages` is for `{PACKAGES}` only, and never with `network`"
         );
         assert!(
             bits & 1 << 31 == 0 || (id == HOME && bits & 1 << 2 == 0),

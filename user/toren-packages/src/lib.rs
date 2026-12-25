@@ -11,6 +11,7 @@
 //! | `.new/` | What is being installed or removed. Emptied first by every command that changes something |
 //! | `.list-*`, `.verified-*` | The last lists of apps, by their checksums |
 //! | `.catalogue-*` | What people read about the apps ([`toren_flatpak::Condenser`]) |
+//! | `.shelf` | All of it together, as the window of the app library reads it ([`toren_shelf`]) |
 //! | `.index` | When the newest index was signed. An older one is refused from then on |
 //!
 //! A version is the first 16 digits of the commit. An app is moved to its place when all of it is there and on the disk, and
@@ -58,6 +59,8 @@ pub enum Error {
     NotInstalled,
     /// The app downloads the rest of itself from its maker.
     Incomplete,
+    /// The caller's [`Server`] says that the user wants no more of it.
+    Stopped,
     /// Bytes that are missing on the disk.
     NoSpace(u64),
 }
@@ -304,13 +307,7 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         let packed = self.whole(&path::list(&checksum), LIST_MAX)?;
         let list = unpack(&packed)?;
         Summary::parse(&checksum, &list)?;
-        for (name, _) in self.disk.list(root)? {
-            if name.starts_with(front) {
-                self.disk.remove(root, &name)?;
-            }
-        }
-        let file = self.disk.create(root, &kept, Kind::File(false))?;
-        self.disk.write(file, 0, &packed)?;
+        self.replace(front, &kept, &packed)?;
         Ok((checksum, list))
     }
 

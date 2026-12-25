@@ -22,6 +22,7 @@ use toren_gui_proto::installed::Name;
 use toren_net::{protocol as np, why};
 
 #[path = "../../../packages-exit.rs"]
+#[allow(dead_code)] // Ctrl+C ends the program: it never says that it was stopped.
 mod exit;
 #[path = "../../../toren-flatpak/src/manifest.rs"]
 #[allow(dead_code)] // what the package service reads

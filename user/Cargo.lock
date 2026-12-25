@@ -1676,6 +1676,7 @@ dependencies = [
  "libtoren",
  "linked_list_allocator",
  "toren-flatpak",
+ "toren-gui-proto",
  "toren-net",
  "toren-packages",
  "toren-shelf",

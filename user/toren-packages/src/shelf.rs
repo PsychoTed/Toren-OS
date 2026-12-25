@@ -9,12 +9,15 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use toren_flatpak::tree::{Entry, walk};
 use toren_flatpak::{
-    Checksum, Commit, Condenser, LooseFile, Manifest, Summary, app_id, path, whole,
+    Checksum, Commit, Condenser, LooseFile, Manifest, Summary, app_id, path, seal, whole,
 };
 use toren_shelf::{Wish, begin, write};
 
 /// The number goes up when a [`Condenser`] writes something else than before.
 const KEPT: &str = ".catalogue-1-";
+/// The whole list as it was made last, with the time in its first line.
+const SHELF: &str = ".shelf";
+const MADE: &str = "made ";
 const FILE: &str = "appstream.xml";
 /// Flathub's has 12 MB packed, and 4 MB when it is short.
 const PACKED_MAX: u64 = 128 << 20;
@@ -79,7 +82,46 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
                 out.push_str(about.lines());
             }
         }
+        let kept = seal(format!("{MADE}{}\n{out}", self.now));
+        self.replace(SHELF, SHELF, kept.as_bytes())?;
         Ok(out)
+    }
+
+    /// What [`Self::shelf`] said last, and when, in seconds since 1970. It asks nobody.
+    pub fn kept_shelf(&mut self) -> Result<Option<(u64, String)>> {
+        let root = self.disk.root();
+        let Some(file) = self.disk.lookup(root, SHELF)? else {
+            return Ok(None);
+        };
+        let kept = self.disk.read(file, SHORT_MAX)?;
+        let read = || {
+            let (made, apps) = whole(&kept).ok()?.strip_prefix(MADE)?.split_once('\n')?;
+            Some((made.parse().ok()?, apps.into()))
+        };
+        Ok(read())
+    }
+
+    /// The installed apps in the same form.
+    pub fn installed_shelf(&mut self) -> Result<String> {
+        let mut out = String::new();
+        for app in self.installed()? {
+            begin(&mut out, &app.id);
+            write(&mut out, toren_shelf::VERSION, &app.version);
+            write(&mut out, toren_shelf::RUNTIME, &app.runtime);
+        }
+        Ok(out)
+    }
+
+    /// Writes a file in the place of those whose names begin with `front`.
+    pub(crate) fn replace(&mut self, front: &str, name: &str, data: &[u8]) -> Result<()> {
+        let root = self.disk.root();
+        for (old, _) in self.disk.list(root)? {
+            if old.starts_with(front) {
+                self.disk.remove(root, &old)?;
+            }
+        }
+        let file = self.disk.create(root, name, Kind::File(false))?;
+        self.disk.write(file, 0, data)
     }
 
     fn catalogue(&mut self, commit: &Checksum) -> Result<Vec<u8>> {
@@ -93,13 +135,7 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
             }
         }
         let short = self.fetch_catalogue(commit)?.into_bytes();
-        for (name, _) in self.disk.list(root)? {
-            if name.starts_with(".catalogue-") {
-                self.disk.remove(root, &name)?;
-            }
-        }
-        let file = self.disk.create(root, &name, Kind::File(false))?;
-        self.disk.write(file, 0, &short)?;
+        self.replace(".catalogue-", &name, &short)?;
         Ok(short)
     }
 
