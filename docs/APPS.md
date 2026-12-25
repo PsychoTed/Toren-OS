@@ -265,9 +265,10 @@ Decided in [ADR-0032](adr/0032-network-stack-and-browser-track.md): stage 1 pure
 Later alternatives, not replacing that track:
 
 * **A Chromium-based browser through the Linux personality**, installed from the app library.
-  It needs the GPU (or software rendering) and Chromium's own sandbox, which uses Linux
-  namespaces and seccomp; the personality must offer those or the browser runs as one box
-  without its inner sandbox. For sites that only work in Chromium.
+  It needs the GPU (or software rendering) and Chromium's own sandbox. How Toren
+  enforces that is proposed in [ADR-0063](adr/0063-confining-chromiums-processes.md); until it is
+  built, the browser runs without its inner sandbox and is not for logins. For sites that only
+  work in Chromium.
 * **The same browser in a Linux driver VM** (ADR-0022) when the personality is not far enough.
   Heavier, but works earlier.
 * **Ladybird** to watch: an independent engine, BSD-2-Clause, C++ with parts moving to Rust
