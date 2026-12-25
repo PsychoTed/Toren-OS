@@ -431,6 +431,16 @@ pub trait Pipes {
     /// A new pipe with both ends held once.
     fn create(&mut self, flow: Flow) -> Result<Pipe, HostError>;
     fn state(&mut self, pipe: Pipe) -> PipeState;
+    /// [`Pipes::state`] and [`Pipes::counter`] of all these. A host where each question takes time asks once.
+    fn look(
+        &mut self,
+        pipes: &[Pipe],
+        counters: &[Counter],
+    ) -> (Vec<PipeState>, Vec<CounterState>) {
+        let states = pipes.iter().map(|pipe| self.state(*pipe)).collect();
+        let counters = counters.iter().map(|counter| self.counter(*counter));
+        (states, counters.collect())
+    }
     /// `None` when there is nothing yet, 0 bytes when there will never be more. Stops where a write
     /// with open files ends, so that the program gets the files of one write at a time.
     fn read(&mut self, pipe: Pipe, buf: &mut [u8]) -> Result<Option<Received>, HostError>;

@@ -4,7 +4,7 @@
 //! crate `linux/wayland`. Programs connect to [`Address::WindowServer`] and share their pictures as files in
 //! memory.
 
-use super::group::{Group, HasOpenFiles};
+use super::group::{Group, HasOpenFiles, Touched};
 use super::memory::{Memory, is_in_memory};
 use crate::files::{Hold, Object, Open};
 use crate::{Address, Connection, End, Flow, HostError, Listener, Node, Passed, Peer, Pipes};
@@ -81,7 +81,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             return None;
         }
         let connection = self.pipes.accept(listener)?;
-        self.changes = self.changes.wrapping_add(1);
+        self.touched.push(Touched::Anything);
         self.windows.programs.push(Known {
             connection: connection.clone(),
             seen: (0, 0),
@@ -95,7 +95,10 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             Ok(Some(received)) if received.bytes > 0 => received,
             _ => return FromProgram::End,
         };
-        self.changes = self.changes.wrapping_add(1);
+        self.touched.push(Touched::Pipe(program.0.receive));
+        if !received.passed.is_empty() {
+            self.touched.push(Touched::Anything);
+        }
         let mut files = Vec::new();
         for passed in received.passed {
             let file = match &passed.0.object {
@@ -154,7 +157,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         if !matches!(sent, Ok(Some(_))) {
             holds.into_iter().for_each(|hold| self.release(hold));
         }
-        self.changes = self.changes.wrapping_add(1);
+        self.touched.push(Touched::Pipe(program.0.send));
         Ok(sent?.unwrap_or(0))
     }
 
@@ -181,7 +184,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         let WindowProgram(connection) = program;
         let programs = &mut self.windows.programs;
         programs.retain(|known| known.connection != connection);
-        self.changes = self.changes.wrapping_add(1);
+        self.touched.push(Touched::Anything);
         self.release(Hold::End(connection.receive, End::Read));
         self.release(Hold::End(connection.send, End::Write));
         self.release_lost();
@@ -210,7 +213,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             WindowFile::Memory(node) => self.release(Hold::Node(node)),
             WindowFile::Writer(Passed(open)) => {
                 open.holds().for_each(|hold| self.release(hold));
-                self.changes = self.changes.wrapping_add(1);
+                self.touched.push(Touched::Anything);
                 self.release_lost();
             }
         }

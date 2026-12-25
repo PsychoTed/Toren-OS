@@ -10,6 +10,7 @@ pub(crate) mod cpu;
 pub mod fpu;
 pub mod gdt;
 pub mod idt;
+pub(crate) mod iommu;
 pub(crate) mod isolation;
 mod irq;
 mod keyboard;
@@ -273,7 +274,7 @@ pub(super) fn no_pci_host() -> Result<(), &'static str> {
     Err(if crate::acpi::info().has_table(b"MCFG") { "MCFG table not usable" } else { "no MCFG table" })
 }
 
-/// Does the range hold registers of an interrupt controller or the timer?
+/// Does the range hold registers of an interrupt controller, the timer or an IOMMU?
 pub(super) fn platform_registers(base: u64, end: u64) -> bool {
     use crate::mm::PAGE_SIZE;
     let acpi = crate::acpi::info();
@@ -282,6 +283,7 @@ pub(super) fn platform_registers(base: u64, end: u64) -> bool {
             let page = addr & !(PAGE_SIZE - 1);
             page < end && base < page.saturating_add(PAGE_SIZE)
         })
+        || iommu::owns(base, end)
 }
 
 /// Stop every user-space driver's device (DMA and interrupts off) before

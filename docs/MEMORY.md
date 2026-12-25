@@ -36,7 +36,7 @@ The first part describes what is actually built (from 0.2 on; each section says 
    so SMP must start them before reclamation.
 8. **ACPI reclaimable memory (DOS-045)** is handed to the buddy allocator once ACPI discovery
    and late platform setup have finished. The kernel retains owned MADT data, FADT and HPET
-   register descriptors, and table signatures (including DMAR and IVRS). ACPI NVS remains
+   register descriptors, table signatures, and the units and reserved ranges of DMAR or IVRS. ACPI NVS remains
    reserved. Self-test kernels overwrite reclaimed ACPI and bootloader frames before reuse
    and check that the copied data survives.
 
@@ -412,9 +412,10 @@ VRAM pools later, and programs will ask for properties, not for hardware.
 
 ## Not built yet (intentionally)
 
-- **IOMMU:** `security` displays whether the machine has one (ACPI tables DMAR/IVRS). Drivers already run in
+- **IOMMU:** `security` displays whether the machine has one (ACPI tables DMAR/IVRS), and `hwinfo` what it can do. A
+  driver cannot get the pages of its registers. Drivers already run in
   user mode (0.5), but the IOMMU is not programmed yet, so DMA-capable drivers are trusted (the Basic tier,
-  [SECURITY\_MODEL.md](SECURITY_MODEL.md)). QEMU: `-device intel-iommu`.
+  [SECURITY\_MODEL.md](SECURITY_MODEL.md)). QEMU: `-device intel-iommu` or `amd-iommu`.
 - **Memory encryption (AMD SME/SEV, Intel TME):** `security` displays whether the CPU supports it. SME requires that
   firmware has enabled it and a C-bit in each page table entry. TME is enabled in firmware and is then
   invisible to the OS.

@@ -1613,6 +1613,14 @@ impl Shell {
             let tables = records.find(|r| r.tag == 1).map_or(0, |r| r.u32(4));
             out!(s, "ACPI      {tables} tables, IOMMU table: {iommu}\n");
         });
+        if iommu == "none" {
+            // The firmware makes no table when its setup has the IOMMU off.
+            out!(
+                self,
+                "IOMMU     none found: not in this computer, or off in its firmware setup\n"
+            );
+        }
+        self.info(kind::IOMMU, 0, |s, records, _| s.hwinfo_iommu(records));
         self.info(kind::PCI, 0, |s, records, cut| s.hwinfo_pci(records, cut));
         self.info(kind::SKIPPED, 0, |s, records, _| {
             for r in records {
@@ -1642,6 +1650,63 @@ impl Shell {
         }
         out!(self, "Disks\n");
         self.file_command("lsblk --short");
+    }
+
+    /// What the IOMMUs can do, with the raw registers for whoever reads a photo of it.
+    fn hwinfo_iommu(&mut self, records: Records<'_>) {
+        let Some(summary) = records.clone().find(|r| r.tag == 1) else {
+            return;
+        };
+        let intel = summary.u32(0) == 1;
+        let flags = summary.u32(4);
+        out!(
+            self,
+            "IOMMU     {}, {} unit(s), {} reserved range(s), not used yet{}{}\n",
+            if intel { "Intel VT-d" } else { "AMD-Vi" },
+            records.clone().filter(|r| r.tag == 2).count(),
+            records.clone().filter(|r| r.tag == 3).count(),
+            if intel && flags & 1 == 0 {
+                ", no interrupt remapping"
+            } else {
+                ""
+            },
+            if flags & 2 != 0 {
+                ", firmware asks to leave it off"
+            } else {
+                ""
+            }
+        );
+        for r in records {
+            match r.tag {
+                2 => {
+                    out!(self, "  {:x} for ", r.u64(8));
+                    match r.u8(2) {
+                        0 => out!(self, "all other devices"),
+                        1 => out!(self, "{:02x}:{:02x}.{}", r.u8(3), r.u8(4), r.u8(5)),
+                        _ => out!(self, "listed devices"),
+                    }
+                    if r.u16(0) != 0 {
+                        out!(self, " in segment {}", r.u16(0));
+                    }
+                    let (first, second) = (r.u64(24), r.u64(32));
+                    if r.u8(6) == 0 {
+                        out!(self, ", {YELLOW}registers not read{NORMAL}\n");
+                    } else if intel {
+                        let version = r.u32(40);
+                        out!(
+                            self,
+                            ", version {}.{}, cap {first:x} ecap {second:x}\n",
+                            version >> 4 & 0xf,
+                            version & 0xf
+                        );
+                    } else {
+                        out!(self, ", features {first:x}\n");
+                    }
+                }
+                3 => out!(self, "  reserved {:x}-{:x}\n", r.u64(0), r.u64(8)),
+                _ => {}
+            }
+        }
     }
 
     /// The storage, network, USB and display functions, one line each, with the

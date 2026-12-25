@@ -181,6 +181,8 @@ tfs-disk-ahci            uefi max     2 tfs_disk        cases
 tfs-disk-ahci-blank      uefi max     2 tfs_disk        cases
 tfs-disk-gpt             uefi max     2 tfs_disk        cases
 tfs-disk-gpt-backup      bios max     2 tfs_disk        cases
+tfs-disk-iommu-intel     uefi max     2 tfs_disk        cases
+tfs-disk-iommu-amd       uefi max     2 tfs_disk        cases
 foreign-fs               bios max     2 foreign_fs      cases
 foreign-fs-mbr           bios max     2 foreign_fs_mbr  cases
 foreign-fs-mbr-nvme      bios max     2 foreign_fs_mbr  cases
@@ -852,7 +854,8 @@ run_case_once() {
         machine+=,memory-backend=matrix-ram
         devices+=(-object "memory-backend-ram,id=matrix-ram,size=$memory,reserve=off")
     fi
-    [[ "$name" = pci-device-dmar ]] && devices+=(-device intel-iommu)
+    [[ "$name" = pci-device-dmar || "$name" = tfs-disk-iommu-intel ]] && devices+=(-device intel-iommu)
+    [[ "$name" = tfs-disk-iommu-amd ]] && devices+=(-device amd-iommu)
     [ "$VIRTUAL_GUEST" = 1 ] && accelerator=(-accel "$VIRTUAL_GUEST_ACCEL")
     # Timer cases (DOS-057): guest time from the instruction count, not the
     # host clock. Under TCG the TSC, LAPIC timer, ACPI PM timer, HPET and PIT
@@ -1239,6 +1242,7 @@ sys.exit(0 if ok else 1)
             ! grep -aqF 'Firmware  UEFI 64-bit, Secure Boot not read (unsigned ISO: off or own keys)' "$OUT/$name.log" ||
             ! grep -aqE '^Security  Basic: no IOMMU; NX\+ WP\+ .* W\^X ok' "$OUT/$name.log" ||
             ! grep -aqE '^ACPI      [1-9][0-9]* tables, IOMMU table: none' "$OUT/$name.log" ||
+            ! grep -aqE '^IOMMU     none found: ' "$OUT/$name.log" ||
             ! grep -aqE '^PCI       [1-9][0-9]* functions[[:space:]]*$' "$OUT/$name.log" ||
             ! grep -aqE '^  00:1f\.2 8086:2922 SATA     driver serves disk \(pid [0-9]+\)' "$OUT/$name.log" ||
             ! grep -aqE '^  00:02\.0 8086:10d3 Ethernet no driver' "$OUT/$name.log" ||
@@ -1254,6 +1258,24 @@ sys.exit(0 if ok else 1)
             ! grep -aqE '^  [0-9a-f]{2}:[0-9a-f]{2}\.0 1af4:1042 storage  driver serves disk \(pid [0-9]+\)' "$OUT/$name.log" ||
             ! grep -aqE '^  00:1f\.2 8086:2922 SATA     driver not started' "$OUT/$name.log"; then
             verdict="FAIL (hwinfo report lines missing)"
+        fi
+    fi
+    # An IOMMU that is found and not used (ADR-0062): `hwinfo` shows it and what its registers say,
+    # and the disk works as without one.
+    if [[ "$name" = tfs-disk-iommu-* && "$verdict" = OK ]]; then
+        local table=DMAR maker='Intel VT-d'
+        local unit='fed90000 for listed devices, version 1\.0, cap [1-9a-f][0-9a-f]{8,15} ecap [1-9a-f][0-9a-f]*'
+        if [[ "$name" = tfs-disk-iommu-amd ]]; then
+            table=IVRS maker=AMD-Vi
+            unit='fed80000 for listed devices, features [1-9a-f][0-9a-f]*'
+        fi
+        if ! grep -aqE '^TEST: tfs_disk phase=write pass' "$OUT/$name.log" ||
+            ! grep -aqE '^Security  Basic: ' "$OUT/$name.log" ||
+            ! grep -aqE "^ACPI      [1-9][0-9]* tables, IOMMU table: $table[[:space:]]*\$" "$OUT/$name.log" ||
+            ! grep -aqE "^IOMMU     $maker, 1 unit\(s\), 0 reserved range\(s\), not used yet[[:space:]]*\$" "$OUT/$name.log" ||
+            ! grep -aqE "^  $unit[[:space:]]*\$" "$OUT/$name.log" ||
+            grep -aqF 'Skipped: IOMMU' "$OUT/$name.log"; then
+            verdict="FAIL (the IOMMU is not described as it is)"
         fi
     fi
     if [[ "$name" = foreign-fs* && "$verdict" = OK ]]; then

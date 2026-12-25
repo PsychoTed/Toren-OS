@@ -59,6 +59,8 @@ pub const SYSTEM_LOG: u64 = 14;
 pub const HARDWARE_LOG: u64 = 15;
 /// How busy the computer is, in one record that names no program (ABI 0.76).
 pub const TOTALS: u64 = 16;
+/// The IOMMUs and what they can do (ABI 0.79). They are not used yet (ADR-0062).
+pub const IOMMU: u64 = 17;
 
 /// PCI driver states (kind PCI, `driver`).
 pub const DRIVER_NONE: u8 = 0;
@@ -271,7 +273,7 @@ impl Out {
 #[inline(never)] // its own stack frame: see `syscall::dispatch`
 pub fn sys_call(args: [u64; 6]) -> (u64, u64) {
     let [handle, kind, buf, len, arg, rest] = args;
-    if rest != 0 || (!matches!(kind, CAPS | SYSTEM_LOG | HARDWARE_LOG) && arg != 0) || !(MEMORY..=TOTALS).contains(&kind) {
+    if rest != 0 || (!matches!(kind, CAPS | SYSTEM_LOG | HARDWARE_LOG) && arg != 0) || !(MEMORY..=IOMMU).contains(&kind) {
         return (INVALID_ARGUMENT, 0);
     }
     if len != 0 && crate::mm::addrspace::user_range_end(buf, len).is_none() {
@@ -299,6 +301,7 @@ pub fn sys_call(args: [u64; 6]) -> (u64, u64) {
         SKIPPED => skipped(&mut out),
         SYSTEM_LOG => log_lines(&mut out, &crate::syslog::SYSTEM, arg, true),
         TOTALS => totals(&mut out),
+        IOMMU => iommu(&mut out),
         _ => log_lines(&mut out, &crate::syslog::HARDWARE, arg, crate::syslog::hardware_on()),
     }
     if out.no_memory {
@@ -598,6 +601,52 @@ fn acpi(out: &mut Out) {
         out.push(Rec::new(2).str(name, 8));
     }
 }
+
+/// No record if the firmware describes no IOMMU, or not in a way that can be read.
+#[cfg(target_arch = "x86_64")]
+fn iommu(out: &mut Out) {
+    use crate::arch::iommu::{self, Covers, Vendor};
+    // Under a lock while visiting: all the room first. At most 16 units and 32 ranges.
+    out.reserve(4096);
+    iommu::with(|iommu| {
+        let vendor = match iommu.vendor {
+            Vendor::Intel => 1,
+            Vendor::Amd => 2,
+        };
+        let flags = u32::from(iommu.interrupts) | u32::from(iommu.opt_out) << 1;
+        out.push_reserved(Rec::new(1).u32(vendor).u32(flags));
+        for (unit, registers) in &iommu.units {
+            let (covers, [bus, device, function]) = match unit.covers {
+                Covers::Rest => (0, [0; 3]),
+                Covers::One(bus, device, function) => (1, [bus, device, function]),
+                Covers::Listed => (2, [0; 3]),
+            };
+            let (version, [first, second]) = registers.map_or((0, [0; 2]), |r| (r.version, r.features));
+            out.push_reserved(
+                Rec::new(2)
+                    .u16(unit.segment)
+                    .u8(covers)
+                    .u8(bus)
+                    .u8(device)
+                    .u8(function)
+                    .u8(u8::from(registers.is_some()))
+                    .u8(0)
+                    .u64(unit.base)
+                    .u64(unit.size)
+                    .u64(first)
+                    .u64(second)
+                    .u32(version)
+                    .u32(0),
+            );
+        }
+        for range in &iommu.ranges {
+            out.push_reserved(Rec::new(3).u64(range.base).u64(range.end));
+        }
+    });
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn iommu(_: &mut Out) {}
 
 /// What the record of a log line holds before its text.
 const LINE_FIXED: usize = 24 + crate::syslog::ring::MAX_SOURCE;

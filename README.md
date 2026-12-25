@@ -175,10 +175,10 @@ kernel/
   src/panic.rs               kernel panic and CPU exceptions
   src/sync.rs                spinlocks
   src/mm/                    memory: frame (buddy), heap, stack, slab, shared objects, pool
-  src/acpi.rs                ACPI tables (MADT, IOMMU detection)
+  src/acpi.rs                ACPI tables (MADT, power, HPET)
   src/time.rs                uptime and sleep
   src/arch/mod.rs            the architecture interface
-  src/arch/x86_64/           page tables, GDT/TSS, IDT, APIC, interrupts, PS/2, serial port, RTC
+  src/arch/x86_64/           page tables, GDT/TSS, IDT, APIC, interrupts, PS/2, serial port, RTC, IOMMU detection
   src/arch/aarch64/          page tables, exceptions, GICv2, generic timer, PL011, PSCI, device tree
 user/                        user-mode programs (boot modules): drivers (USB, disks, touchpad),
                              tfs-server/tfs-client, installer, image-decoder, GUI compositor and

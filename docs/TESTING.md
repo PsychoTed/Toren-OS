@@ -387,6 +387,9 @@ The case `hwtest-usb-log` runs the same test in QEMU on every pull request, with
 system, with nothing outside the partition changed (DOS-235).
 `hwtest-skipped-acpi` is the same with 60 extra ACPI tables, more than the kernel keeps: the boot log,
 `hwinfo` and the summary's `Warnings` row must all say so, while the plain case must report none (DOS-239).
+`tfs-disk-iommu-intel` and `tfs-disk-iommu-amd` give the machine an IOMMU, which Toren finds and does not use:
+`hwinfo` must show it with what its registers say, and the disk must work as without one. The tables are untrusted
+input: `tools/kernel-host-tests` runs their parser on damaged ones.
 
 ## Crash logs
 
