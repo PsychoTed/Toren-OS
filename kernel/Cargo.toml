@@ -14,7 +14,7 @@ bench = false
 # The self-tests (`selftest` in the shell, `test=selftest` on the boot line).
 # On in every test build (`make test`), off in the release kernel and the ISO
 # (`make`): see docs/TESTING.md, "Three kernels".
-selftest = ["test-support", "x86_vcpu?/toren-test-probes"]
+selftest = ["test-support", "x86_vcpu?/toren-test-probes", "dep:noto-sans-mono-bitmap"]
 # The test cases that type into the shell, install and read disks (src/test/cases.rs). On only in the
 # kernel that tests/run.sh runs those cases on: see docs/TESTING.md, "Three kernels".
 test-cases = ["test-support"]
@@ -26,7 +26,8 @@ default = ["hypervisor"]
 
 [dependencies]
 linked_list_allocator = { version = "0.10", default-features = false }
-noto-sans-mono-bitmap = { version = "0.4", default-features = false, features = ["regular", "size_20", "unicode-basic-latin", "unicode-latin-1-supplement", "unicode-specials"] }
+# Only the self-test has the font as the crate stores it: see [build-dependencies].
+noto-sans-mono-bitmap = { version = "0.4", default-features = false, features = ["regular", "size_20", "unicode-basic-latin", "unicode-latin-1-supplement", "unicode-specials"], optional = true }
 # The random generator (kernel/src/entropy.rs, TFS-026): RustCrypto BLAKE2s for seeding and ChaCha20
 # for output. Pinned; no default features. .cargo/config.toml forces chacha20's software backend:
 # the kernel saves no SIMD state, so it must never run AVX2/SSE2/NEON code.
@@ -36,6 +37,9 @@ chacha20 = { version = "=0.10.2", default-features = false, features = ["cipher"
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 x86_vcpu = { version = "=0.7.1", path = "third_party/x86_vcpu", optional = true }
 
+[build-dependencies]
+# build.rs packs the console font (src/font.rs).
+noto-sans-mono-bitmap = { version = "0.4", default-features = false, features = ["regular", "size_20", "unicode-basic-latin", "unicode-latin-1-supplement", "unicode-specials"] }
 
 [profile.dev]
 panic = "abort"
