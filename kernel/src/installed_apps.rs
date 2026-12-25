@@ -13,6 +13,7 @@ use super::{Grant, StartError, Target, find_any, start_named};
 use crate::cap::{Object, flags, rights};
 use crate::launcher::{LauncherCap, OP_IMAGE};
 use crate::process::Process;
+use crate::sysinfo::SystemInfoCap;
 use alloc::sync::Arc;
 
 /// The endpoint's name for the worker (RECEIVE) and the desktop (SEND, and GRANT: a request carries the way to
@@ -45,15 +46,18 @@ fn launch(receive: Grant<'static>, files: &Grant<'static>, net: Option<&Grant<'s
     let copier = Spawner::create(LINUX_COPIES).ok_or(StartError::NoMemory)?;
     // The program that runs Linux programs.
     let launcher = LauncherCap::only(OP_IMAGE).ok_or(StartError::NoMemory)?;
+    // What the apps are told about the memory.
+    let memory = SystemInfoCap::memory().ok_or(StartError::NoMemory)?;
     // As a shell's, which explains the two that are transferable (`crate::user_shell`).
     let own = |name, object, rights, flags| Grant { name, object, rights, under: None, flags };
     let mut grants = alloc::vec::Vec::new();
-    grants.try_reserve_exact(7).map_err(|_| StartError::NoMemory)?;
+    grants.try_reserve_exact(8).map_err(|_| StartError::NoMemory)?;
     grants.push(receive);
     grants.push(own("spawner", Object::Spawner(spawner), rights::SEND, 0));
     grants.push(own("new-code", Object::NewCode, rights::EXECUTE, flags::TRANSFERABLE));
     grants.push(own("copier", Object::Spawner(copier), rights::EXECUTE, flags::TRANSFERABLE));
     grants.push(own(crate::launcher::CAP, Object::Launcher(launcher), rights::SEND, 0));
+    grants.push(own(crate::sysinfo::CAP, Object::SystemInfo(memory), rights::READ, 0));
     grants.push(files.clone());
     grants.extend(net.cloned());
     start_named(CAP, module, &common_args(false), &grants).map(Some)
@@ -99,20 +103,24 @@ pub(super) fn test() -> bool {
             caps.iter().filter(|(_, c)| fits(c)).count() == 1
         };
         // Beyond these only a notification that it made itself.
-        let given = caps.iter().filter(|(_, c)| c.kind != Kind::Notification).count() == 6
+        let given = caps.iter().filter(|(_, c)| c.kind != Kind::Notification).count() == 7
             && has(Kind::Endpoint, Some(own), rights::RECEIVE, 0)
             && has(Kind::Endpoint, Some(files), rights::SEND, 0)
             && has(Kind::Spawner, None, rights::SEND, 0)
             && has(Kind::Spawner, None, rights::EXECUTE, flags::TRANSFERABLE)
             && has(Kind::NewCode, None, rights::EXECUTE, flags::TRANSFERABLE)
-            && has(Kind::Launcher, None, rights::SEND, 0);
+            && has(Kind::Launcher, None, rights::SEND, 0)
+            && has(Kind::SystemInfo, None, rights::READ, 0);
         let named = process.name() == CAP;
         let launcher = caps.iter().find(|(_, c)| c.kind == Kind::Launcher)?.0;
+        let info = caps.iter().find(|(_, c)| c.kind == Kind::SystemInfo)?.0;
+        let memory = (0..64).all(|kind| crate::sysinfo::answers(process.caps(), info, kind) == (kind == crate::sysinfo::MEMORY));
         let only = (1..=16).all(|op| crate::launcher::authorized(process.caps(), launcher, op).is_ok() == (op == OP_IMAGE));
         desktop.close(send).ok()?;
         let ended = process.wait(5_000) == Some(ExitStatus::Exited(0));
-        Some(check("desktop grant", narrow) & check("a name of its own", named) & check("answer", answered) & check("six capabilities", given)
-            & check("launcher only hands out programs", only) & check("ends with the desktop", ended))
+        Some(check("desktop grant", narrow) & check("a name of its own", named) & check("answer", answered) & check("seven capabilities", given)
+            & check("launcher only hands out programs", only)
+            & check("only the memory", memory) & check("ends with the desktop", ended))
     };
     check("start", run() == Some(true))
 }

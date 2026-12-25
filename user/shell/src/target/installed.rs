@@ -6,12 +6,14 @@
 //! What an app writes goes to the system's log. Nobody types to it: its input is at its end.
 
 use super::apps::{FOLDER, KIND};
-use super::linux::{Arguments, Desktop, Failed, Keyboard, Programs, ask, protocol};
+use super::linux::{
+    Arguments, Desktop, Failed, Keyboard, MEMORY_TIME, Programs, ask, protocol, tell_memory,
+};
 use super::{CHILD, KEYS, Shell};
 use libtoren::wire::MAX_MESSAGE;
 use libtoren::{
-    Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, mem_map, process_bind,
-    process_status, startup::Startup, thread_create, window,
+    Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, clock_get, mem_map,
+    process_bind, process_status, startup::Startup, thread_create, window,
 };
 use toren_gui_proto::installed::{
     App, ID, MAX_ENCODED, Outcome, Request, encode_app, encode_outcome,
@@ -40,6 +42,8 @@ impl Id {
 struct Running {
     id: Id,
     programs: Programs,
+    /// Where they read how much memory there is.
+    page: OwnedHandle,
 }
 
 type Apps = [Option<Running>; MOST];
@@ -116,8 +120,22 @@ fn serve(startup: &Startup<'_>, requests: Handle) -> u32 {
                 _ => return 1,
             }
         }
-        bits = match notify.wait(Deadline::Never) {
+        // With no app there is nothing to do until somebody asks.
+        let deadline = match apps.iter().flatten().next() {
+            Some(_) => clock_get().map_or(Deadline::Never, |now| {
+                Deadline::At(now.saturating_add(MEMORY_TIME))
+            }),
+            None => Deadline::Never,
+        };
+        bits = match notify.wait(deadline) {
             Ok(bits) => bits,
+            Err(Error::TimedOut) => {
+                let memory = shell.memory_for_programs();
+                for app in apps.iter().flatten() {
+                    let _ = tell_memory(&app.page, memory);
+                }
+                0
+            }
             Err(_) => return 1,
         };
     }
@@ -223,8 +241,8 @@ impl Shell {
             windows: windows.handle(),
             layout,
         };
-        let programs = match self.start_without_console(id, desktop) {
-            Ok(programs) => programs,
+        let (programs, page) = match self.start_without_console(id, desktop) {
+            Ok(started) => started,
             Err(Failed::File(protocol::ERR_NOT_FOUND)) => return Outcome::NotInstalled,
             Err(Failed::File(_)) => return Outcome::Files,
             Err(_) => return Outcome::Failed,
@@ -236,6 +254,7 @@ impl Shell {
         *place = Some(Running {
             id: own_id,
             programs,
+            page,
         });
         Outcome::Started
     }
@@ -244,10 +263,11 @@ impl Shell {
         &mut self,
         id: &str,
         desktop: Desktop<'_>,
-    ) -> Result<Programs, Failed> {
+    ) -> Result<(Programs, OwnedHandle), Failed> {
         let app: Arguments = self.find_app(id)?;
-        let mut keyboard = Keyboard::new()?;
+        let mut keyboard = Keyboard::new(self.memory_for_programs())?;
         keyboard.end();
-        self.start_app((id, app.as_str()), "", &keyboard, Some(desktop))
+        let programs = self.start_app((id, app.as_str()), "", &keyboard, Some(desktop))?;
+        Ok((programs, keyboard.into_page()))
     }
 }

@@ -64,7 +64,7 @@ const DESKTOP_TIME: u64 = 1_000_000_000;
 /// How soon to look again whether the program has read, when no more fits.
 const FULL_TIME: u64 = 50_000_000;
 /// How often programs get to know how much memory is left.
-const MEMORY_TIME: u64 = 1_000_000_000;
+pub(super) const MEMORY_TIME: u64 = 1_000_000_000;
 /// The longest arguments for the runtime, as long as a line can be and five numbers.
 const ARGUMENTS: usize = LINE_MAX + 80;
 
@@ -204,6 +204,11 @@ impl Keyboard {
         writer.end(input);
     }
 
+    /// The page alone, for programs that nobody types to: [`tell_memory`] still reaches them.
+    pub(super) fn into_page(self) -> OwnedHandle {
+        self.object
+    }
+
     fn mode(&mut self) -> Mode {
         self.parts().0.mode()
     }
@@ -243,6 +248,14 @@ impl Keyboard {
         }
         let _ = Notification(self.wake.handle()).signal(KEYS);
     }
+}
+
+/// As [`Keyboard::set_memory`], for the programs that read from `page`.
+pub(super) fn tell_memory(page: &OwnedHandle, memory: [u64; 2]) -> Result<(), Error> {
+    let map = Mapping::object(page.handle(), INPUT_AT, true)?;
+    // SAFETY: as in `Keyboard::parts`; `map` lives to the end of this function.
+    unsafe { &*(map.at as *const Input) }.set_memory(memory);
+    Ok(())
 }
 
 /// Ask the file service. Returns what it answers with, if that is not an error.

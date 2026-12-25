@@ -90,6 +90,9 @@ const BAR: [u64; 1] = [TOTALS];
 /// What the Event Viewer may read (ABI 0.78): the logs, and nothing about what runs now.
 const LOGS: [u64; 3] = [EVENTS, SYSTEM_LOG, HARDWARE_LOG];
 
+/// What the worker that starts installed apps may read, to tell them about the memory.
+const MEMORY_ONLY: [u64; 1] = [MEMORY];
+
 /// The object behind a `system-info` capability: the right to read, everything or a few kinds.
 pub struct SystemInfoCap {
     /// For `cap list`.
@@ -120,6 +123,11 @@ impl SystemInfoCap {
         Self::with(Some(&LOGS))
     }
 
+    /// Only the memory (`MEMORY_ONLY`), for `crate::programs::installed_apps`.
+    pub fn memory() -> Option<TryArc<SystemInfoCap>> {
+        Self::with(Some(&MEMORY_ONLY))
+    }
+
     fn with(only: Option<&'static [u64]>) -> Option<TryArc<SystemInfoCap>> {
         TryArc::new(SystemInfoCap { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), only }).ok()
     }
@@ -142,6 +150,12 @@ fn allowed(t: &Table, h: u32, kind: Option<u64>) -> Result<(), u64> {
         Ok(_) => Err(CAP_DENIED),
         Err(e) => Err(crate::ipc::cap_code(e)),
     }
+}
+
+/// Whether the capability answers `kind`, for tests.
+#[cfg(feature = "selftest")]
+pub fn answers(t: &Table, h: u32, kind: u64) -> bool {
+    allowed(t, h, Some(kind)).is_ok()
 }
 
 /// The longest record: a line of the system log.
