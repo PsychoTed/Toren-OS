@@ -116,9 +116,13 @@ def on_terminal(command, answers=(), **options):
     return output.replace(b"\r\n", b"\n"), child.wait(timeout=30)
 
 
+# What the program of the same name printed on Linux, for a user with a number of four digits.
+NAMESPACES = (Path(__file__).parent.parent / "linux/tests/programs/namespaces.txt").read_text()
 # A script with its own `#!` line, started by its name (`tests/run.sh`), and a file that is no program.
 STARTED = [
     ("linux /linux/bin/hello-script 1 2", b"/bin/hello-script got 2: 1 2\n"),
+    # Not started on this computer: some systems give programs no namespaces. A Linux that does said this.
+    ("linux /linux/bin/linux-namespaces", NAMESPACES.replace("USER", str(USER)).encode()),
     ("linux /linux/script", b"Could not start the Linux program: not a program for Linux on x86-64\n"),
 ]
 

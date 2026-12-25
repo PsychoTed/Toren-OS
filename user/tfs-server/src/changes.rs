@@ -290,6 +290,25 @@ impl<D: BlockDevice> Service<D> {
         (self.use_changes && changed.used).then_some(changed)
     }
 
+    /// `SYSTEM_OWN`: the size of the user's file that is shown at `path`, 0 for an original.
+    pub(super) fn own_size(
+        &mut self,
+        access: crate::access::Access,
+        path: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, Code> {
+        use crate::access::Access;
+        if !matches!(access, Access::General | Access::Powerbox) {
+            return Err(ERR_DENIED);
+        }
+        let file = self.look(path)?;
+        let size = self.changed_file(file).map_or(0, |changed| changed.size);
+        out.get_mut(..8)
+            .ok_or(ERR_INTERNAL)?
+            .copy_from_slice(&size.to_le_bytes());
+        Ok(8)
+    }
+
     /// Read the user's file that is shown for `obj`. `None` if there is none.
     pub(super) fn read_changed(
         &mut self,
@@ -354,7 +373,7 @@ mod tests {
     use crate::access::Access;
     use crate::protocol::{
         CHANGES_FORGET, ERR_NO_SPACE, ERR_SYSTEM_LOCKED, FAILURE, GRANT, LIST, MKDIR, READ, REMOVE,
-        REVOKE, RIGHT_READ, RIGHT_WRITE, SYSTEM_CHANGE, WRITE,
+        REVOKE, RIGHT_READ, RIGHT_WRITE, SYSTEM_CHANGE, SYSTEM_OWN, WRITE,
     };
     use crate::service::{NewKeys, unlock_limits};
     use alloc::boxed::Box;
@@ -630,6 +649,14 @@ mod tests {
         );
         let used = [&[CHANGE_USED, 8][..], b"logo.png"].concat();
         assert_eq!(call(&mut s, home, SYSTEM_CHANGES, b""), Ok(used.clone()));
+        let own = |s: &mut Service<MemDevice>, path: &[u8]| {
+            let size = call(s, 0, SYSTEM_OWN, path)?;
+            Ok(u64::from_le_bytes(size.try_into().unwrap()))
+        };
+        assert_eq!(own(&mut s, ASSET), Ok(mine.len() as u64));
+        assert_eq!(own(&mut s, b"/system/assets/wallpaper.png"), Ok(0));
+        assert_eq!(own(&mut s, b"/user/mine.png"), Ok(0));
+        assert_eq!(own(&mut s, b"/system/assets/none"), Err(ERR_NOT_FOUND));
         let list = call(&mut s, 0, LIST, b"\0\0\0\0/system/assets").unwrap();
         assert_eq!(list[6..14], (mine.len() as u64).to_le_bytes());
 
@@ -651,6 +678,7 @@ mod tests {
         // A start without the changes shows the original and keeps the list, to restore from.
         s.use_changes(false);
         assert_eq!(read(&mut s, ASSET), LOGO);
+        assert_eq!(own(&mut s, ASSET), Ok(0));
         assert_eq!(call(&mut s, home, SYSTEM_CHANGES, b""), Ok(used));
         s.use_changes(true);
         call(&mut s, home, SYSTEM_RESTORE, b"logo.png").unwrap();

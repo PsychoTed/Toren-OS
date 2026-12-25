@@ -983,7 +983,7 @@ impl Tracee {
     /// Start a copy of the program on a thread of its own: only the thread that started a traced
     /// process can control it. Returns when the copy is made.
     fn fork(&mut self, process: &Process, mut regs: Registers) -> u32 {
-        let forked = self.member.fork(process.holds());
+        let forked = self.member.fork(process.holds(), process.child_is_first());
         let (child, place) = forked.expect("one more process in the group");
         let member = self.shared().process(place, child);
         let parent = self.current;

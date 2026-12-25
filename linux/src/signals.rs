@@ -67,6 +67,9 @@ pub struct Signals {
     pending: Pending,
     /// Those of the current thread.
     pub own: Own,
+    /// It is the first program of a namespace: what it does not handle does not end or stop it. `SIGKILL` and `SIGSTOP`
+    /// do, but the host lets those only through from outside.
+    pub first: bool,
 }
 
 /// The signals that wait, as a set.
@@ -159,6 +162,7 @@ impl Signals {
             actions: [[0; 4]; LAST as usize],
             pending: [None; LAST as usize],
             own: Own::new(),
+            first: false,
         }
     }
 
@@ -166,6 +170,7 @@ impl Signals {
     pub fn child(mut self) -> Signals {
         self.pending = [None; LAST as usize];
         self.own.pending = [None; LAST as usize];
+        self.first = false;
         self
     }
 
@@ -213,6 +218,7 @@ impl Signals {
             (SIG_DFL, raw::SIGCHLD | raw::SIGCONT | raw::SIGURG | raw::SIGWINCH) => {
                 Delivery::Ignored
             }
+            (SIG_DFL, _) if self.first && bit(signal) & unblockable() == 0 => Delivery::Ignored,
             (SIG_DFL, _) if bit(signal) & stops() != 0 => Delivery::Stop,
             (SIG_DFL, _) => Delivery::Kill,
             _ => Delivery::Handler(action),

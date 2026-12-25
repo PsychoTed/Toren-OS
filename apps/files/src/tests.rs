@@ -132,6 +132,10 @@ impl HomeAccess for Disk {
         if state.revoked {
             return Err(FileError::Revoked);
         }
+        let open = matches!(state.lock, SystemLock::Unlocked(_));
+        if folder.starts_with(b"apps") && !open {
+            return Err(FileError::Denied);
+        }
         if !folder.is_empty() {
             match state.files.get(folder) {
                 None => return Err(FileError::NotFound),
@@ -139,7 +143,8 @@ impl HomeAccess for Disk {
                 Some(None) => {}
             }
         }
-        let inside = state.files.iter().filter(|(p, _)| parent(p) == folder);
+        let shown = |p: &[u8]| parent(p) == folder && p != b"apps";
+        let inside = state.files.iter().filter(|(p, _)| shown(p));
         Ok(inside
             .map(|(path, content)| HomeEntry {
                 name: path.rsplit(|&b| b == b'/').next().unwrap().to_vec(),
@@ -580,7 +585,7 @@ fn places_back_forward_and_up_move_between_folders() {
     window.click("Documents");
     assert_eq!(window.folder(), "Documents");
     // Network is there, with nothing in it yet.
-    sidebar(&mut window, 8);
+    sidebar(&mut window, 9);
     let nodes = window.ui.semantics();
     assert!(nodes.iter().any(|n| n.name == "Toren has no network yet"));
     assert!(!window.ui.app().ready());
@@ -740,6 +745,50 @@ fn a_system_file_is_replaced_after_an_unlock_and_comes_back() {
     set(SystemLock::Unlocked(599));
     wait(&mut window);
     window.click("Lock now");
+    assert_eq!(home.0.lock().unwrap().lock, SystemLock::Locked);
+}
+
+#[test]
+fn app_data_opens_after_an_unlock_and_closes_with_it() {
+    let home = everything();
+    for path in ["apps/", "apps/game/", "apps/game/best"] {
+        home.put(path);
+    }
+    let set = |lock| home.0.lock().unwrap().lock = lock;
+    let says = |window: &Window, text: &str| {
+        let nodes = window.ui.semantics();
+        nodes.iter().any(|n| n.name == text)
+    };
+    let mut window = open(&home);
+    assert!(!window.names().contains(&"apps".to_string()));
+    open_place(&mut window, "App data");
+    assert!(says(&window, "Here is what your apps have saved"));
+    assert!(window.names().is_empty() && !window.ui.app().ready());
+    window.click("Open app data…");
+    assert!(window.status().starts_with("Press Ctrl+Alt+Del"));
+    set(SystemLock::Unlocked(599));
+    wait(&mut window);
+    assert_eq!(window.names(), ["game"]);
+    assert!(window.status().starts_with("Unlocked for 10 more min."));
+    window.select("game");
+    window.tap(ENTER);
+    window.select("best");
+    // No app gets it as it lies here.
+    window.tap(ENTER);
+    assert!(window.ui.take_pick().is_none());
+    assert!(window.status().starts_with("Copy “best” to a folder"));
+    window.chord(CONTROL, C);
+    // The time is over while it is shown.
+    set(SystemLock::Locked);
+    wait(&mut window);
+    assert_eq!(window.status(), "The system is locked again.");
+    assert!(window.names().is_empty() && !window.ui.app().ready());
+    window.click("Open app data…");
+    set(SystemLock::Unlocked(599));
+    wait(&mut window);
+    assert_eq!(window.names(), ["best"]);
+    window.click("Lock now");
+    assert!(window.names().is_empty());
     assert_eq!(home.0.lock().unwrap().lock, SystemLock::Locked);
 }
 

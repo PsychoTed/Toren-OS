@@ -57,7 +57,9 @@ The last row is a real limit, and the dialog says so. These programs run before 
 enforce the unlock. With Secure Boot on, a changed one that is not signed does not start. The user is still in
 charge of them, through a build of their own.
 
-Settings, saved passwords, the powerbox's records and other apps' private data are never opened by this unlock.
+Settings, saved passwords and the powerbox's records are never opened by this unlock. Other apps' private data is:
+John decided on 2026-12-25 that the owner can open it in Files, and the same unlock guards it (ADR-0045 section 10). The
+view behind Ctrl+Alt+Del says that it opens this too.
 
 ### 3. The unlock
 
@@ -71,8 +73,8 @@ Settings, saved passwords, the powerbox's records and other apps' private data a
 6. `tfs-server` opens `/system` for the grant that asked: Files' own right to the home, in that running Files.
 
 The grant ends after **10 minutes**, when the user presses "Lock now", when the screen is locked, when Files closes, and at restart.
-`tfs-server` ends it by its own clock, so a hung powerbox cannot keep it open. While it lasts, the panel shows an open lock that no window
-can cover. A save that is under way when the time ends either finishes whole or changes nothing.
+`tfs-server` ends it by its own clock, so a hung powerbox cannot keep it open. While it lasts, the panel shows an open lock in
+place of the shield, drawn by the desktop itself. An ordinary window cannot cover it; a full-screen one hides the whole panel. A save that is under way when the time ends either finishes whole or changes nothing.
 
 Every unlock, and every changed file by name, is written to the system log.
 
@@ -102,8 +104,10 @@ original is used, until the user has chosen. Otherwise an old copy of a file cou
    The first snapshot makes the volume.
 3. Files in `system-local` and the lookup, with "Restore the original" and the boot menu entry. Built in
    `tfs-server`: change, restore, list and setting aside after an update. The word
-   `original` on the boot line leaves the changes out. The boot menu has the entry. Left: the desktop using the changed files, and ignoring the
-   changes by itself after two failed starts.
+   `original` on the boot line leaves the changes out. The boot menu has the entry. The desktop uses a changed wallpaper from its next start: PNG, at
+   most 16 MiB and as many pixels as 3840 x 2160, without the logo that belongs to the system's. If it cannot be read, the
+   system's is shown. `tfs-client` copies the file for `image-decoder`, which still has no way to the file service. Left:
+   the desktop using a changed logo, and ignoring the changes by itself after two failed starts.
 4. The unlock, for data files. Built in `tfs-server`: the question, the password, the waits, the snapshot and the ten
    minutes. The view behind Ctrl+Alt+Del and the commands in Files are built. Left: the open lock in the
    panel, "Undo all changes since ...", and the names of changed files in the system log.

@@ -138,7 +138,55 @@ mod target {
         PathTooLong,
     }
 
+    /// Where `own-file` maps the memory it fills. Nothing else in this program is there.
+    const COPY: u64 = 0x3000_0000;
+
+    /// `own-file <path>`: copy the file that the user has instead of the shipped file `path` into the
+    /// memory `copy` (ADR-0064). The exit code is its length, which is why it is not a command of the
+    /// shell: 0 is the original and 1 an error, as elsewhere, and no picture is that short.
+    #[inline(never)] // its buffer must not be in the frame of `run`: the stack is 16 KiB
+    fn own_file(start: &Startup<'_>, path: &[u8]) -> Result<u32, Fail> {
+        let ep = start
+            .capability("tfs")
+            .map(Endpoint)
+            .ok_or(Fail::MissingService)?;
+        let mut buf = [0; MAX_MESSAGE];
+        let reply = call(ep, &mut buf, protocol::SYSTEM_OWN, &[path])?;
+        let size = reply
+            .first_chunk::<8>()
+            .map(|size| u64::from_le_bytes(*size))
+            .ok_or(Fail::Ipc)?;
+        if size == 0 {
+            return Ok(0);
+        }
+        let copy = start.capability("copy").ok_or(Fail::Usage)?;
+        // SAFETY: nothing else in this program is at `COPY`.
+        let pages = unsafe { libtoren::mem_map_object(copy, libtoren::window(COPY), true) }
+            .map_err(|_| Fail::Usage)?;
+        if size == 1 || size > pages * 4096 {
+            return Err(Fail::Code(protocol::ERR_TOO_LARGE));
+        }
+        // SAFETY: the object was just mapped writable with this many pages, and only this process
+        // has it until it exits.
+        let copy = unsafe {
+            core::slice::from_raw_parts_mut(libtoren::window(COPY) as *mut u8, size as usize)
+        };
+        let mut at = 0;
+        while at < copy.len() {
+            let reply = call(ep, &mut buf, READ, &[&(at as u64).to_le_bytes(), path])?;
+            let data = reply.get(8..).filter(|data| !data.is_empty());
+            let data = data.ok_or(Fail::Ipc)?;
+            let to = copy.get_mut(at..at + data.len()).ok_or(Fail::Ipc)?;
+            to.copy_from_slice(data);
+            at += data.len();
+        }
+        Ok(size as u32)
+    }
+
     fn run(start: Startup<'_>) -> u32 {
+        if let Some(path) = start.args().strip_prefix("own-file ") {
+            return own_file(&start, path.as_bytes()).unwrap_or(1);
+        }
         execute(
             start.capability("tfs").map(Endpoint),
             start.args(),

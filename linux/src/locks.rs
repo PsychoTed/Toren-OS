@@ -99,7 +99,7 @@ impl Process {
         };
         // An open file can belong to several programs.
         let pid = if found.owner == LockOwner::Program {
-            pid
+            self.shown(pid)
         } else {
             u32::MAX
         };

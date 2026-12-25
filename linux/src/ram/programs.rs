@@ -7,9 +7,17 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use linux_raw_sys::general as raw;
 
+/// Namespaces for numbers in each other (`MAX_PID_NS_LEVEL`).
+const MAX_DEPTH: usize = 32;
+
 struct Program {
     parent: u32,
+    /// The first program of each namespace that it is in, with its own namespace at the end. Not the one in which
+    /// all are.
+    firsts: Vec<u32>,
     group: u32,
+    /// The namespaces of the program that began the group.
+    group_firsts: Vec<u32>,
     session: u32,
     signals: VecDeque<Info>,
     ended: Option<Status>,
@@ -20,6 +28,11 @@ struct Program {
 }
 
 impl Program {
+    /// Whether this one can name `other`: that is in the same namespace, or in one that was made there.
+    fn sees(&self, other: &Program) -> bool {
+        other.firsts.starts_with(&self.firsts)
+    }
+
     /// What a parent that waits for `events` hears about it.
     fn wanted(&self, events: u32) -> Option<News> {
         let has = |event| events & event != 0;
@@ -52,22 +65,23 @@ impl ProgramTable {
             user,
             signalled: Vec::new(),
         };
-        table.add(0, first, first);
-        table
-    }
-
-    fn add(&mut self, parent: u32, group: u32, session: u32) -> u32 {
-        let pid = self.new_number();
-        let program = Program {
-            parent,
-            group,
-            session,
+        table.add(Program {
+            parent: 0,
+            firsts: Vec::new(),
+            group: first,
+            group_firsts: Vec::new(),
+            session: first,
             signals: VecDeque::new(),
             ended: None,
             stopped: false,
             news: None,
             about: About::default(),
-        };
+        });
+        table
+    }
+
+    fn add(&mut self, program: Program) -> u32 {
+        let pid = self.new_number();
         self.programs.insert(pid, program);
         pid
     }
@@ -83,10 +97,53 @@ impl ProgramTable {
         self.next - count
     }
 
-    /// A new child.
-    pub fn fork(&mut self, pid: u32) -> u32 {
-        let Program { group, session, .. } = *self.get(pid);
-        self.add(pid, group, session)
+    /// A new child. If it is the `first` of a new namespace, it and its children cannot name those outside, and end
+    /// with it.
+    ///
+    /// # Errors
+    ///
+    /// `NoSpace` when there are too many namespaces in each other, and `NoMemory` when the first program of its own has ended.
+    pub fn fork(&mut self, pid: u32, first: bool) -> Result<u32, HostError> {
+        let program = self.get(pid);
+        let mut firsts = program.firsts.clone();
+        let (group, session) = (program.group, program.session);
+        let group_firsts = program.group_firsts.clone();
+        if first && firsts.len() >= MAX_DEPTH {
+            return Err(HostError::NoSpace);
+        }
+        if firsts.last().is_some_and(|first| !self.runs(*first)) {
+            return Err(HostError::NoMemory);
+        }
+        if first {
+            firsts.push(self.next);
+        }
+        Ok(self.add(Program {
+            parent: pid,
+            firsts,
+            group,
+            group_firsts,
+            session,
+            signals: VecDeque::new(),
+            ended: None,
+            stopped: false,
+            news: None,
+            about: About::default(),
+        }))
+    }
+
+    /// Whether the program `pid` can name `other`.
+    fn sees(&self, pid: u32, other: u32) -> bool {
+        let [own, other] = [pid, other].map(|pid| self.programs.get(&pid));
+        own.zip(other).is_some_and(|(own, other)| own.sees(other))
+    }
+
+    /// The same for a group, whose number is that of the program that began it. A program can always name its own.
+    fn sees_group(&self, pid: u32, group: u32) -> bool {
+        let Some(own) = self.programs.get(&pid) else {
+            return false;
+        };
+        let sees = |p: &Program| p.group == group && p.group_firsts.starts_with(&own.firsts);
+        own.group == group || self.programs.values().any(sees)
     }
 
     /// Whether there is a program with this number, also one that has ended and waits for its parent.
@@ -154,31 +211,36 @@ impl ProgramTable {
         line.by_ref().take(most).any(|above| above == from)
     }
 
-    pub fn group(&self, of: u32) -> Result<u32, HostError> {
-        self.programs
-            .get(&of)
-            .map(|p| p.group)
-            .ok_or(HostError::NotFound)
+    pub fn group(&self, pid: u32, of: u32) -> Result<u32, HostError> {
+        let program = self.programs.get(&of).filter(|_| self.sees(pid, of));
+        program.map(|p| p.group).ok_or(HostError::NotFound)
     }
 
     pub fn set_group(&mut self, pid: u32, of: u32, group: u32) -> Result<(), HostError> {
         let own = self.get(pid).session;
         let mut programs = self.programs.values();
-        let exists = programs.any(|p| p.group == group && p.session == own);
+        let member = programs.find(|p| p.group == group && p.session == own);
+        let member = member.filter(|_| self.sees_group(pid, group));
+        let before = member.map(|member| member.group_firsts.clone());
         let program = self.programs.get_mut(&of);
         let program = program.filter(|p| of == pid || p.parent == pid);
         let program = program.ok_or(HostError::NotFound)?;
         let other_session = program.session != own || program.session == of;
-        if other_session || (of != group && !exists) {
+        if other_session || (of != group && before.is_none()) {
             return Err(HostError::Denied);
         }
+        program.group_firsts = match before {
+            Some(firsts) if of != group => firsts,
+            _ => program.firsts.clone(),
+        };
         program.group = group;
         Ok(())
     }
 
-    pub fn session(&self, of: Target) -> Result<Session, HostError> {
+    pub fn session(&self, pid: u32, of: Target) -> Result<Session, HostError> {
         let found = match of {
-            Target::Process(pid) => self.programs.get(&pid),
+            Target::Process(of) => self.programs.get(&of).filter(|_| self.sees(pid, of)),
+            Target::Group(group) if !self.sees_group(pid, group) => None,
             Target::Group(group) => self.programs.values().find(|p| p.group == group),
             Target::Others => None,
         };
@@ -206,14 +268,35 @@ impl ProgramTable {
         }
         let program = self.get(pid);
         (program.group, program.session) = (pid, pid);
+        program.group_firsts = program.firsts.clone();
         Ok(())
     }
 
+    /// For the program itself. Those that it cannot name do not exist for it.
     pub fn send(&mut self, pid: u32, target: Target, info: Info) -> Result<(), HostError> {
+        let sees = match target {
+            Target::Process(of) => self.sees(pid, of),
+            // Also those outside, if that is the program's own group.
+            Target::Group(group) => self.sees_group(pid, group),
+            Target::Others => true,
+        };
+        if !sees {
+            return Err(HostError::NotFound);
+        }
+        self.raise(pid, target, info)
+    }
+
+    /// The same without asking whether `pid` can name them, for signals that it only is the reason for.
+    pub fn raise(&mut self, pid: u32, target: Target, info: Info) -> Result<(), HostError> {
+        let own = self.programs.get(&pid);
+        let first = own.and_then(|own| own.firsts.last());
         let wanted = |(to, program): &(&u32, &Program)| match target {
             Target::Process(target) => **to == target,
             Target::Group(group) => program.group == group,
-            Target::Others => **to != pid,
+            Target::Others => {
+                let sees = own.is_some_and(|own| own.sees(program));
+                **to != pid && Some(*to) != first && sees
+            }
         };
         let found: Vec<u32> = self
             .programs
@@ -233,6 +316,12 @@ impl ProgramTable {
     fn deliver(&mut self, from: u32, to: u32, info: Info) {
         // 0 is only a question.
         if info.signal == 0 || !self.runs(to) {
+            return;
+        }
+        // Nobody in its namespace can end or stop the first program there.
+        let is_first = self.get(to).firsts.last() == Some(&to);
+        let inside = self.sees(to, from);
+        if is_first && inside && [raw::SIGKILL, raw::SIGSTOP].contains(&info.signal) {
             return;
         }
         let program = self.get(to);
@@ -341,6 +430,23 @@ impl ProgramTable {
         Ok(found)
     }
 
+    /// The `first` program of a namespace has ended, and everybody there ends with it.
+    fn end_namespace(&mut self, first: u32) {
+        let kill = Info {
+            signal: raw::SIGKILL,
+            code: raw::SI_KERNEL as i32,
+            detail: Detail::None,
+        };
+        let inside = |(_, program): &(&u32, &Program)| program.firsts.contains(&first);
+        let programs = self.programs.iter().filter(inside);
+        for pid in programs.map(|(pid, _)| *pid).collect::<Vec<_>>() {
+            if self.runs(pid) {
+                self.get(pid).signals.push_back(kill);
+                self.signalled.push(pid);
+            }
+        }
+    }
+
     /// The program has ended. The parent is told, and has to [`ProgramTable::reap`] it.
     pub fn end(&mut self, pid: u32, status: Status) {
         let stopped = self.programs.values().filter(|p| p.stopped);
@@ -352,13 +458,26 @@ impl ProgramTable {
         let program = self.get(pid);
         (program.ended, program.stopped) = (Some(status), false);
         let parent = program.parent;
-        self.programs.retain(|_, program| {
+        let first = program.firsts.last().copied();
+        // The first program of a namespace takes care of the orphans there.
+        let heir = first.filter(|first| self.runs(*first)).unwrap_or(0);
+        let mut inherited = Vec::new();
+        self.programs.retain(|child, program| {
             let orphan = program.parent == pid;
             if orphan {
-                program.parent = 0;
+                program.parent = heir;
+                inherited.extend(program.ended.map(|status| (*child, status)));
             }
-            !orphan || program.ended.is_none()
+            !orphan || heir != 0 || program.ended.is_none()
         });
+        if heir != 0 {
+            for (child, status) in inherited {
+                self.tell_parent(child, News::Ended(status));
+            }
+        }
+        if first == Some(pid) {
+            self.end_namespace(pid);
+        }
         if self.programs.contains_key(&parent) {
             self.tell_parent(pid, News::Ended(status));
         } else {
@@ -374,7 +493,7 @@ impl ProgramTable {
                     detail: Detail::None,
                 };
                 // Perhaps it was the last one there.
-                let _ = self.send(pid, Target::Group(group), info);
+                let _ = self.raise(pid, Target::Group(group), info);
             }
         }
     }
@@ -393,11 +512,15 @@ mod tests {
     #[test]
     fn groups_and_signals() {
         let mut t = ProgramTable::new(10, 1000);
-        let (a, thread, b) = (t.fork(10), t.new_number(), t.fork(10));
+        let (a, thread, b) = (
+            t.fork(10, false).unwrap(),
+            t.new_number(),
+            t.fork(10, false).unwrap(),
+        );
         assert_eq!((a, thread, b), (11, 12, 13));
         assert_eq!((t.parent(10), t.parent(b)), (0, 10));
         assert_eq!(
-            (t.group(a), t.group(thread)),
+            (t.group(10, a), t.group(10, thread)),
             (Ok(10), Err(HostError::NotFound))
         );
 
@@ -428,8 +551,8 @@ mod tests {
     #[test]
     fn ends() {
         let mut t = ProgramTable::new(1, 1000);
-        let a = t.fork(1);
-        let [b, c] = [t.fork(a), t.fork(a)];
+        let a = t.fork(1, false).unwrap();
+        let [b, c] = [t.fork(a, false).unwrap(), t.fork(a, false).unwrap()];
         assert!(
             !t.can_reap(a, Children::Any, raw::WEXITED)
                 && t.can_reap(b, Children::Any, raw::WEXITED)
@@ -450,7 +573,7 @@ mod tests {
         // It stays until its parent asks or ends.
         assert!(!t.runs(b) && t.send(a, Target::Process(b), KILL).is_ok());
         t.end(a, Status::Killed(9));
-        assert_eq!((t.group(b), t.parent(c)), (Err(HostError::NotFound), 0));
+        assert_eq!((t.group(10, b), t.parent(c)), (Err(HostError::NotFound), 0));
         assert_eq!(
             t.reap(1, Children::Any, raw::WEXITED),
             Ok(Some((a, News::Ended(Status::Killed(9)))))
@@ -464,6 +587,96 @@ mod tests {
         t.end(1, Status::Exit(0));
         assert!(t.programs.is_empty());
     }
+
+    #[test]
+    fn namespaces_for_numbers() {
+        let signal = |signal| Info { signal, ..KILL };
+        let mut t = ProgramTable::new(10, 1000);
+        let outside = t.fork(10, false).unwrap();
+        let first = t.fork(10, true).unwrap();
+        let [a, b] = [first; 2].map(|pid| t.fork(pid, false).unwrap());
+        let deeper = t.fork(a, true).unwrap();
+        // From before and after, both outside.
+        let later = t.fork(10, false).unwrap();
+        for other in [10, outside, later] {
+            assert_eq!(
+                t.send(a, Target::Process(other), KILL),
+                Err(HostError::NotFound)
+            );
+            assert_eq!(t.group(a, other), Err(HostError::NotFound));
+            assert!(t.session(a, Target::Process(other)).is_err());
+            if other != 10 {
+                assert_eq!(t.set_group(other, other, other), Ok(()));
+            }
+            t.get(a).group = first;
+            assert_eq!(
+                t.send(a, Target::Group(other), KILL),
+                Err(HostError::NotFound)
+            );
+            assert!(t.session(a, Target::Group(other)).is_err());
+            // Its parent, but the group is not there for it.
+            assert_eq!(t.set_group(a, deeper, other), Err(HostError::Denied));
+        }
+        assert_eq!(
+            t.send(deeper, Target::Process(a), KILL),
+            Err(HostError::NotFound)
+        );
+        assert!(
+            t.programs
+                .values()
+                .all(|program| program.signals.is_empty())
+        );
+        assert_eq!(t.group(a, a), Ok(first));
+
+        // To all: neither the first nor those outside.
+        assert_eq!(t.send(a, Target::Others, signal(raw::SIGTERM)), Ok(()));
+        assert_eq!(t.signalled(), [b, deeper]);
+        assert_eq!(
+            t.send(deeper, Target::Others, KILL),
+            Err(HostError::NotFound)
+        );
+        // The first can only be ended from outside.
+        for sender in [a, first, deeper] {
+            let _ = t.send(sender, Target::Process(first), KILL);
+            let _ = t.send(sender, Target::Process(first), signal(raw::SIGSTOP));
+        }
+        assert_eq!(t.next_signal(first), None);
+        assert_eq!(t.send(10, Target::Process(first), KILL), Ok(()));
+        assert_eq!(t.next_signal(first), Some(KILL));
+
+        // It gets the orphans, also those that have ended.
+        let ended = t.fork(b, false).unwrap();
+        let running = t.fork(b, false).unwrap();
+        t.end(ended, Status::Exit(5));
+        t.end(b, Status::Exit(0));
+        assert_eq!([running, a].map(|pid| t.parent(pid)), [first; 2]);
+        let news = t.reap(first, Children::Process(ended), raw::WEXITED);
+        assert_eq!(news, Ok(Some((ended, News::Ended(Status::Exit(5))))));
+        assert_eq!(t.next_signal(first).unwrap().signal, raw::SIGCHLD);
+
+        // All end with it, and no others come.
+        t.signalled();
+        t.end(first, Status::Exit(0));
+        assert_eq!(t.signalled(), [a, deeper, running, 10]);
+        for pid in [a, deeper, running] {
+            while t.next_signal(pid).unwrap().signal != raw::SIGKILL {}
+        }
+        assert_eq!(t.fork(a, false), Err(HostError::NoMemory));
+        assert_eq!(t.parent(a), 0);
+        assert!(t.fork(10, true).is_ok());
+    }
+
+    #[test]
+    fn namespaces_in_each_other() {
+        let mut t = ProgramTable::new(1, 1000);
+        let mut pid = 1;
+        for _ in 0..MAX_DEPTH {
+            pid = t.fork(pid, true).unwrap();
+        }
+        assert_eq!(t.fork(pid, true), Err(HostError::NoSpace));
+        assert!(t.fork(pid, false).is_ok());
+    }
+
     #[test]
     fn stops() {
         const EVENTS: u32 = raw::WSTOPPED | raw::WCONTINUED;
@@ -471,7 +684,7 @@ mod tests {
         let mut t = ProgramTable::new(1, 1000);
         // Nobody else could continue it.
         assert!(!t.stop(1, raw::SIGSTOP) && !t.stop(1, raw::SIGTSTP));
-        let a = t.fork(1);
+        let a = t.fork(1, false).unwrap();
         // The parent is in the same group, so it does not watch.
         assert!(!t.stop(a, raw::SIGTSTP) && t.stop(1, raw::SIGSTOP));
         t.set_group(1, a, a).unwrap();
@@ -493,7 +706,7 @@ mod tests {
         t.next_signal(a).unwrap();
 
         // Its parent ends, and nobody watches any more.
-        let b = t.fork(a);
+        let b = t.fork(a, false).unwrap();
         t.set_group(a, b, b).unwrap();
         assert!(t.stop(b, raw::SIGTTIN));
         t.end(a, Status::Exit(0));

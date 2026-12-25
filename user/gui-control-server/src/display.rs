@@ -617,6 +617,50 @@ impl Display {
         Ok(())
     }
 
+    #[cfg(target_os = "none")]
+    /// Draw a frame of `width` x `height` pixels stretched over a logical rectangle: a window whose
+    /// app has not drawn for the scale in use yet.
+    pub fn present_stretched(
+        &self,
+        Rect(x, y, columns, rows): Rect,
+        (width, height): (u32, u32),
+        frame: &[u8],
+    ) -> Result<(), Error> {
+        let row = width as usize * 4;
+        if row == 0 || height == 0 || frame.len() != row * height as usize {
+            return Err(Error::InvalidArgument);
+        }
+        let area = Rect(
+            scale::physical(x),
+            scale::physical(y),
+            scale::buffer(columns),
+            scale::buffer(rows),
+        );
+        let Some(Rect(left, top, columns, rows)) = self
+            .clipped(area)
+            .and_then(|rect| rect.intersect(Rect(0, 0, self.output.width, self.output.height)))
+        else {
+            return Ok(());
+        };
+        // The frame's pixel under one of the screen's.
+        let source = |at: u32, start: u32, long: u32, pixels: u32| {
+            (u64::from(at - start) * u64::from(pixels) / u64::from(long)) as usize
+        };
+        let mut part = [0; 64 * 4];
+        for y in top..top + rows {
+            let line = &frame[source(y, area.1, area.3, height) * row..][..row];
+            for x in (left..left + columns).step_by(64) {
+                let count = (left + columns - x).min(64);
+                let part = &mut part[..count as usize * 4];
+                for (x, pixel) in (x..).zip(part.as_chunks_mut::<4>().0) {
+                    pixel.copy_from_slice(&line[source(x, area.0, area.2, width) * 4..][..4]);
+                }
+                self.write_rows_with_stride(x as usize, y as usize, part.len(), part);
+            }
+        }
+        Ok(())
+    }
+
     /// Draw the foreground only, keeping the underlying panel intact.
     pub fn shape_icon(&self, x: u32, y: u32, shape: &[&[u8; 16]; 16], foreground: [u8; 3]) {
         let area = self.physical(Rect(x, y, 16, 16));

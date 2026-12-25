@@ -87,6 +87,9 @@ fn serve(endpoint: libtoren::Endpoint, rights: theme_importer::Rights) -> libtor
             (Request::Try(look), None) => {
                 Answer::Try(theme_importer::try_look(look, rights.settings))
             }
+            (Request::Scale(scale), None) => {
+                Answer::Scale(theme_importer::try_scale(scale, rights.settings))
+            }
             // The file is missing, or none belongs with the request.
             _ => Answer::failed(request),
         };

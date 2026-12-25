@@ -477,9 +477,9 @@ impl Processes for Shared {
         signal
     }
 
-    fn borrow(&mut self) -> Result<u32, HostError> {
+    fn borrow(&mut self, first: bool) -> Result<u32, HostError> {
         self.alone = false;
-        self.member.borrow()
+        self.member.borrow(first)
     }
 
     fn give_back(&mut self, ended: Option<Status>) {
@@ -502,10 +502,15 @@ impl Processes for Shared {
 
 /// The program becomes two.
 impl Shared {
-    /// The numbers of the new program and its process, which holds the same as this program.
-    pub fn fork(&mut self, holds: Vec<toren_linux::Hold>) -> Result<(u32, u32), HostError> {
+    /// The numbers of the new program and its process, which holds the same as this program. `first` as in
+    /// [`Processes::borrow`].
+    pub fn fork(
+        &mut self,
+        holds: Vec<toren_linux::Hold>,
+        first: bool,
+    ) -> Result<(u32, u32), HostError> {
         self.alone = false;
-        self.member.fork(holds)
+        self.member.fork(holds, first)
     }
 
     /// There is no process for the child from [`Shared::fork`].

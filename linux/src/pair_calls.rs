@@ -364,11 +364,11 @@ impl Process {
                 } else {
                     state.foreground
                 };
-                self.put_number(host, arg, number)
+                self.put_number(host, arg, self.shown(number))
             }
             ioctl::TIOCGSID if state.session == 0 => Err(Errno::ENOTTY),
-            ioctl::TIOCGSID => self.put_number(host, arg, state.session),
-            ioctl::TIOCGPGRP => self.put_number(host, arg, state.foreground),
+            ioctl::TIOCGSID => self.put_number(host, arg, self.shown(state.session)),
+            ioctl::TIOCGPGRP => self.put_number(host, arg, self.shown(state.foreground)),
             ioctl::TIOCSPGRP => {
                 if !self.is_own(host, pair) {
                     return Err(Errno::ENOTTY);
@@ -377,6 +377,7 @@ impl Process {
                 if foreground as i32 <= 0 {
                     return Err(Errno::EINVAL);
                 }
+                let foreground = self.meant(foreground);
                 let session = match host.processes().session(Target::Group(foreground)) {
                     Err(HostError::NotFound) => return Err(Errno::ESRCH),
                     session => session?.number,

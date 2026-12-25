@@ -124,3 +124,12 @@ original-back = « { $name } » est de nouveau l’original.
 kind-own = Le vôtre
 kind-own-aside = Le vôtre, inutilisé
 error-too-large = Le fichier est trop grand pour cela.
+
+# The apps' private data, after the same unlock (ADR-0045 section 10).
+place-apps = Données d’apps
+apps-closed = Voici ce que vos applications ont enregistré
+apps-closed-help = Il peut y avoir des mots de passe et des cookies : ouverture après Ctrl+Alt+Suppr.
+apps-unlock = Ouvrir les données…
+apps-open = Déverrouillé encore { $n } min. Modifier ici peut casser une application.
+apps-copy-first = Copiez d’abord « { $name } » dans un de vos dossiers, puis ouvrez-le.
+apps-empty = Aucune application n’a encore rien enregistré.

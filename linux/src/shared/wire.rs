@@ -336,9 +336,9 @@ variants! {
         48 Send(target: target, info: info)
         49 NextSignal
         50 Reap(which: which, events: events)
-        51 Borrow
+        51 Borrow(first: first)
         52 End(status: status)
-        53 Fork(holds: holds)
+        53 Fork(holds: holds, first: first)
         54 UndoFork(child: child)
         55 MoveOut(holds: holds)
         56 NewNumbers
@@ -741,7 +741,10 @@ pub enum Call<'a> {
         signal: u32,
     }, // bool
     /// A child in the same process.
-    Borrow, // Result<u32>
+    Borrow {
+        /// It is the first of a new namespace for the numbers of programs.
+        first: bool,
+    }, // Result<u32>
     /// The program has ended. No answer.
     End {
         status: Status,
@@ -749,6 +752,8 @@ pub enum Call<'a> {
     /// A child in a process of its own, which gets these of what this one holds.
     Fork {
         holds: Vec<Hold>,
+        /// As for `Borrow`.
+        first: bool,
     }, // Result<(u32, u32)>: the program, the process
     /// The child never came to be. No answer: the parent has what it was given again.
     UndoFork {

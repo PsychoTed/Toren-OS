@@ -973,7 +973,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 own.has_pair(pair)?;
                 pipes.change_pair(pair, change);
             }
-            Call::Session { of } => self.programs.session(of).put(out),
+            Call::Session { of } => self.programs.session(pid, of).put(out),
             Call::NewSession => self.programs.new_session(pid).put(out),
 
             Call::Happened(event) => {
@@ -1028,7 +1028,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 }
                 known.put(out);
             }
-            Call::Group { pid } => self.programs.group(pid).put(out),
+            Call::Group { pid: of } => self.programs.group(pid, of).put(out),
             Call::SetGroup { pid: of, group } => {
                 self.programs.set_group(pid, of, group).put(out);
             }
@@ -1036,19 +1036,27 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             Call::NextSignal => self.programs.next_signal(pid).put(out),
             Call::Reap { which, events } => self.programs.reap(pid, which, events).put(out),
             Call::Stop { signal } => self.programs.stop(pid, signal).put(out),
-            Call::Borrow => {
-                let child = self.programs.fork(pid);
-                self.places.insert(child, process);
+            Call::Borrow { first } => {
+                let child = self.programs.fork(pid, first);
+                if let Ok(child) = child {
+                    self.places.insert(child, process);
+                }
                 child.put(out);
             }
             Call::End { status } => self.end(pid, status),
-            Call::Fork { holds } => {
+            Call::Fork { holds, first } => {
                 if !self.has_room_for_process() {
                     Err::<(u32, u32), _>(HostError::NoMemory).put(out);
                     return Ok(());
                 }
+                let child = match self.programs.fork(pid, first) {
+                    Ok(child) => child,
+                    Err(e) => {
+                        Err::<(u32, u32), _>(e).put(out);
+                        return Ok(());
+                    }
+                };
                 let place = self.new_process(process, holds)?;
-                let child = self.programs.fork(pid);
                 self.places.insert(child, place);
                 Ok((child, place)).put(out);
             }
@@ -1164,7 +1172,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
     fn deliver_signals(&mut self, from: u32) {
         for (to, info) in self.pipes.pairs.signals() {
             // Perhaps nobody is left there.
-            let _ = self.programs.send(from, to, info);
+            let _ = self.programs.raise(from, to, info);
         }
     }
 

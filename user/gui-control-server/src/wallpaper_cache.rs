@@ -9,7 +9,9 @@ use libtoren::{Error, Handle, OwnedHandle, mem_map, mem_map_object, mem_unmap};
 
 const OVERLAY: (Anchor, u32) = include!(concat!(env!("OUT_DIR"), "/wallpaper.rs"));
 const DECODED: u64 = 0x2800_0000;
-const DECODED_BYTES: u64 = 8 << 20;
+/// Room for the largest picture. The memory is as large as the picture.
+const DECODED_MAX: u64 = 34 << 20;
+const _: () = assert!(DECODED_MAX > crate::wallpaper::MAX_PIXELS as u64 * 4 + 256 * 256 * 4 + PAGE);
 const PAGE: u64 = 4096;
 // Private to the display thread. Above the framebuffer and launcher stack,
 // below the decoded pixels: the column tables and one row of pixels.
@@ -153,7 +155,7 @@ impl Decoded {
             pages,
             _handle: owned,
         };
-        if pages != DECODED_BYTES / PAGE {
+        if pages > DECODED_MAX / PAGE {
             return Err(Error::InvalidArgument);
         }
         Ok(mapping)
@@ -165,7 +167,7 @@ impl Decoded {
         unsafe {
             core::slice::from_raw_parts(
                 libtoren::window(DECODED) as *const u8,
-                DECODED_BYTES as usize,
+                (self.pages * PAGE) as usize,
             )
         }
     }
@@ -178,7 +180,7 @@ impl Drop for Decoded {
     }
 }
 // Display-thread-only mapping, between the decoder and composition arenas.
-const GLASS: u64 = DECODED + DECODED_BYTES;
+const GLASS: u64 = DECODED + DECODED_MAX;
 struct Blurred {
     bytes: u64,
     width: usize,

@@ -41,6 +41,13 @@ try-missing = { $name } ist nicht mehr gespeichert.
 try-unusable = { $name } ist beschädigt und kann nicht verwendet werden.
 try-failed = { $name } konnte nicht angezeigt werden. Versuchen Sie es erneut.
 
+display = Bildschirm
+scale-hint = Die Größe von Texten, Schaltflächen und Fenstern:
+scale-automatic = Automatisch
+scale-automatic-hint = Automatisch wählt die Größe danach, wie viele Pixel Ihr Bildschirm hat und wie groß er ist.
+scale-trial = Ihre Auswahl ist sofort zu sehen. Bestätigen Sie sie oben am Bildschirm, sonst gilt nach 15 Sekunden die alte.
+scale-failed = Die Größe konnte nicht geändert werden. Versuchen Sie es erneut.
+
 logs = Protokolle
 logs-hint = Die Protokolle zeigen, was System und Programme getan haben. Sie helfen, Fehler zu finden.
 hardware-log = Aufzeichnen, was die Hardware tut
@@ -62,6 +69,7 @@ logs-not-saved = Die Protokolle konnten nicht gespeichert werden. Versuchen Sie 
 logs-no-answer = Der Protokolldienst antwortet nicht. Versuchen Sie es erneut.
 
 time = Datum und Uhrzeit
+time-page = Zeit
 city-search = Tippen, um Stadt oder Land zu suchen: { $text }|
 cities = Städte
 no-city = Keine Stadt passt. Versuchen Sie eine andere Stadt in derselben Zeitzone.

@@ -134,11 +134,23 @@ pub enum Action {
     Permissions(usize),
 }
 
+/// A window's normal frame at another scale, for when that one comes back.
+#[derive(Clone, Copy)]
+struct Home {
+    size: Point,
+    frame: Frame,
+    /// The frame it got since. The user has not moved the window while it still has that.
+    given: Frame,
+}
+
 pub struct Placement {
     size: Point,
     /// The limits of a window whose app sent no size wish.
     default: Limits,
     limits: [Limits; SLOTS],
+    /// What the apps wished for their windows.
+    specs: [Option<SizeSpec>; SLOTS],
+    homes: [Option<Home>; SLOTS],
     resizing: Option<ResizeDrag>,
     cursor: Point,
     windows: [Option<Window>; SLOTS],
@@ -192,6 +204,8 @@ impl Placement {
             size: Point(width, height),
             default,
             limits: [default; SLOTS],
+            specs: [None; SLOTS],
+            homes: [None; SLOTS],
             resizing: None,
             cursor: Point(0, 0),
             windows: [None; SLOTS],
@@ -270,6 +284,120 @@ impl Placement {
         }
     }
 
+    /// The limits of windows whose app names no size (the terminal): the ADR-0033 default size, in
+    /// whole terminal cells of 8 x 16 logical pixels, up to the whole work area. The terminal
+    /// sizes its buffer to the window.
+    pub fn launcher_default(&mut self) {
+        let limits = self.fit(SizeSpec::DEFAULT);
+        let cells = |length: u32, min: u32, max: u32, cell: u32| {
+            min + (length.clamp(min, max) - min) / cell * cell
+        };
+        #[cfg(not(feature = "test-glass"))]
+        let Point(width, height) = limits.extent;
+        #[cfg(feature = "test-glass")]
+        let (width, height) = (3200, 1760);
+        self.resizable_default(
+            Point(
+                cells(width, WIDTH, limits.max.0, 8),
+                cells(height, HEIGHT, limits.max.1, 16),
+            ),
+            Point(WIDTH, HEIGHT),
+            limits.max,
+        );
+    }
+
+    /// The scale changed, so the output is now `width` x `height` logical pixels. Windows keep
+    /// their logical size as far as there is room, and their place in proportion; maximized, tiled
+    /// and full-screen ones fill their area again. A window that the user has not moved since gets
+    /// its old frame back with the old scale. The pointer stays where it is on the screen.
+    pub fn rescale(&mut self, width: u32, height: u32) {
+        let old = core::mem::replace(&mut self.size, Point(width, height));
+        let new = self.size;
+        let carry = |Point(x, y): Point| {
+            let axis = |at: u32, old: u32, new: u32| {
+                (u64::from(at) * u64::from(new) / u64::from(old.max(1))) as u32
+            };
+            Point(axis(x, old.0, new.0), axis(y, old.1, new.1))
+        };
+        let Point(x, y) = carry(self.cursor);
+        self.cursor = Point(x.min(width - 1), y.min(height - 1));
+        // The scale would be wrong for anything half done.
+        (self.drag, self.resizing, self.armed) = (None, None, None);
+        self.title_press = None;
+        self.default = Limits::fixed(Point(WIDTH, HEIGHT));
+        self.launcher_default();
+        for slot in 0..SLOTS {
+            let limits = self.specs[slot].map_or(self.default, |spec| self.fit(spec));
+            let Some(mut window) = self.windows[slot] else {
+                self.limits[slot] = limits;
+                continue;
+            };
+            let mut frame = Frame {
+                origin: window.origin,
+                extent: self.limits[slot].extent,
+            };
+            // What the window was asked to become holds, its size aside.
+            if let Some((next, state)) = window.pending.take() {
+                if window.state == WindowState::Normal && state != WindowState::Normal {
+                    window.restore = Some(frame);
+                } else if state == WindowState::Normal {
+                    window.restore = None;
+                }
+                (frame, window.state) = (next, state);
+            }
+            let side = if frame.origin.0 == 0 {
+                Side::Left
+            } else {
+                Side::Right
+            };
+            let was = window.restore.unwrap_or(frame);
+            self.limits[slot] = limits;
+            let home = self.homes[slot].filter(|home| home.given == was);
+            let normal = match home {
+                Some(home) if home.size == new => home.frame,
+                _ => {
+                    self.limits[slot].extent = Point(
+                        was.extent.0.clamp(limits.min.0, limits.max.0),
+                        was.extent.1.clamp(limits.min.1, limits.max.1),
+                    );
+                    Frame {
+                        origin: self.clamp(slot, carry(was.origin)),
+                        extent: self.limits[slot].extent,
+                    }
+                }
+            };
+            self.homes[slot] = Some(Home {
+                given: normal,
+                ..home.unwrap_or(Home {
+                    size: old,
+                    frame: was,
+                    given: normal,
+                })
+            });
+            let filled = match window.state {
+                WindowState::Normal => None,
+                WindowState::Maximized => Some(self.maximized_frame(slot)),
+                WindowState::Fullscreen => self.full_frame(slot),
+                WindowState::Tiled => self.half(slot, side),
+            }
+            .filter(|frame| fits(frame.extent));
+            let frame = filled.unwrap_or(normal);
+            window.restore = filled.map(|_| normal);
+            if filled.is_none() {
+                window.state = WindowState::Normal;
+            }
+            window.origin = frame.origin;
+            self.limits[slot].extent = frame.extent;
+            self.windows[slot] = Some(window);
+        }
+    }
+
+    /// Record what an app wishes for its window.
+    pub fn wish(&mut self, slot: usize, spec: SizeSpec) {
+        self.specs[slot] = Some(spec);
+        self.set_limits(slot, self.fit(spec));
+    }
+
     /// Set the size of a window before it opens.
     pub fn set_limits(&mut self, slot: usize, limits: Limits) {
         if self.windows[slot].is_none() {
@@ -346,23 +474,24 @@ impl Placement {
         if window.state == state {
             return None;
         }
-        let limits = self.limits[slot];
         let frame = match state {
             WindowState::Normal => window.restore?,
             WindowState::Maximized => self.maximized_frame(slot),
-            WindowState::Fullscreen
-                if limits.bounded && (limits.max.0 < self.size.0 || limits.max.1 < self.size.1) =>
-            {
-                return None;
-            }
-            WindowState::Fullscreen => Frame {
-                origin: Point(0, 0),
-                extent: self.size,
-            },
+            WindowState::Fullscreen => self.full_frame(slot)?,
             // A tiled window has a side: see half_frame.
             WindowState::Tiled => return None,
         };
         fits(frame.extent).then_some(frame)
+    }
+
+    /// The whole output, unless the app's maximum is smaller.
+    fn full_frame(&self, slot: usize) -> Option<Frame> {
+        let limits = self.limits[slot];
+        let small = limits.max.0 < self.size.0 || limits.max.1 < self.size.1;
+        (!limits.bounded || !small).then_some(Frame {
+            origin: Point(0, 0),
+            extent: self.size,
+        })
     }
 
     /// The window if its state may change now: open, not minimized, not
@@ -401,6 +530,11 @@ impl Placement {
                 _ => None,
             };
         }
+        Some((self.half(slot, side)?, WindowState::Tiled))
+    }
+
+    /// That half, as far as the app's limits allow it.
+    fn half(&self, slot: usize, side: Side) -> Option<Frame> {
         let limits = self.limits[slot];
         let cap = |length: u32, max: u32| {
             if limits.bounded {
@@ -420,13 +554,10 @@ impl Placement {
             Side::Left => 0,
             Side::Right => self.size.0 - extent.0,
         };
-        Some((
-            Frame {
-                origin: Point(x, TOP_ROW),
-                extent,
-            },
-            WindowState::Tiled,
-        ))
+        Some(Frame {
+            origin: Point(x, TOP_ROW),
+            extent,
+        })
     }
 
     /// The state the focused window's maximize button or Super+Up/Down
@@ -631,6 +762,7 @@ impl Placement {
             }
         }
         self.limits[slot] = self.default;
+        (self.specs[slot], self.homes[slot]) = (None, None);
         if self.resizing.is_some_and(|drag| drag.slot == slot) {
             self.resizing = None;
         }
@@ -1786,6 +1918,113 @@ mod tests {
         huge.set_limits(0, huge.fit(SizeSpec::DEFAULT));
         huge.open(0);
         assert_eq!(huge.state_frame(0, WindowState::Fullscreen), None);
+    }
+
+    fn frame(desktop: &Placement, slot: usize) -> Frame {
+        Frame {
+            origin: desktop.origin(slot).unwrap(),
+            extent: desktop.extent(slot),
+        }
+    }
+
+    /// Put a window there, as a user who moves it.
+    fn put(desktop: &mut Placement, slot: usize, origin: Point) {
+        desktop.windows[slot].as_mut().unwrap().origin = origin;
+    }
+
+    /// A 1920 x 1080 screen at 100 %.
+    fn full_hd() -> Placement {
+        let mut desktop = Placement::with_extent(1920, 1080, 2, Point(WIDTH, HEIGHT)).unwrap();
+        desktop.launcher_default();
+        desktop.wish(0, spec((600, 620), (560, 610), (0, 0)));
+        for slot in 0..3 {
+            desktop.open(slot);
+        }
+        desktop
+    }
+
+    #[test]
+    fn another_scale_keeps_windows_on_the_screen_and_the_first_one_brings_them_back() {
+        let mut desktop = full_hd();
+        put(&mut desktop, 0, Point(1200, 300));
+        put(&mut desktop, 1, Point(100, 600));
+        desktop.cursor = Point(960, 540);
+        let before = [0, 1, 2].map(|slot| frame(&desktop, slot));
+        // 200 %, by way of 150 %.
+        for (width, height) in [(1280, 720), (960, 540)] {
+            desktop.rescale(width, height);
+            assert_eq!(desktop.cursor(), Point(width / 2, height / 2));
+            for slot in 0..3 {
+                let Frame { origin, extent } = frame(&desktop, slot);
+                assert!(origin.0 + extent.0 <= width, "{slot}");
+                assert!(origin.1 + TITLE + extent.1 <= desktop.work_bottom());
+                let limits = desktop.limits(slot);
+                assert!(extent.0 >= limits.min.0 && extent.1 >= limits.min.1);
+            }
+        }
+        // As large as there is room for, and the terminal in its own size.
+        assert_eq!(desktop.extent(0), Point(600, 420));
+        assert_eq!(desktop.extent(1), before[1].extent);
+        // The user moves one of them.
+        put(&mut desktop, 1, Point(300, 48));
+        desktop.rescale(1920, 1080);
+        assert_eq!(frame(&desktop, 0), before[0]);
+        assert_eq!(frame(&desktop, 1).origin, Point(600, 96));
+        assert_eq!(frame(&desktop, 2), before[2]);
+        assert_eq!(desktop.cursor(), Point(960, 540));
+    }
+
+    #[test]
+    fn a_window_that_fills_an_area_fills_it_at_another_scale_too() {
+        let mut desktop = full_hd();
+        let normal = [0, 1, 2].map(|slot| frame(&desktop, slot));
+        let maximized = desktop.state_frame(0, WindowState::Maximized).unwrap();
+        desktop.pending_resize(0, maximized, WindowState::Maximized);
+        desktop.commit_resize(0, maximized.extent);
+        let (right, tiled) = desktop.half_frame(1, Side::Right).unwrap();
+        desktop.pending_resize(1, right, tiled);
+        desktop.commit_resize(1, right.extent);
+        // The app has not answered this one yet.
+        let full = desktop.state_frame(2, WindowState::Fullscreen).unwrap();
+        desktop.pending_resize(2, full, WindowState::Fullscreen);
+
+        desktop.rescale(960, 540);
+        let work = 540 - TOP_ROW - BOTTOM_ROW - TITLE;
+        for (slot, state, origin, extent) in [
+            (
+                0,
+                WindowState::Maximized,
+                Point(0, TOP_ROW),
+                Point(960, work),
+            ),
+            (1, WindowState::Tiled, Point(480, TOP_ROW), Point(480, work)),
+            (2, WindowState::Fullscreen, Point(0, 0), Point(960, 540)),
+        ] {
+            assert_eq!(desktop.state(slot), state);
+            assert_eq!(frame(&desktop, slot), Frame { origin, extent });
+        }
+        assert_eq!(desktop.side(1), Some(Side::Right));
+
+        desktop.rescale(1920, 1080);
+        assert_eq!(frame(&desktop, 0), maximized);
+        for (slot, normal) in normal.into_iter().enumerate() {
+            let back = desktop.state_frame(slot, WindowState::Normal);
+            assert_eq!(back, Some(normal), "{slot}");
+        }
+    }
+
+    #[test]
+    fn a_window_too_wide_for_half_the_screen_leaves_its_half() {
+        let mut desktop = full_hd();
+        let normal = frame(&desktop, 0);
+        let (left, tiled) = desktop.half_frame(0, Side::Left).unwrap();
+        desktop.pending_resize(0, left, tiled);
+        desktop.commit_resize(0, left.extent);
+        desktop.rescale(960, 540);
+        assert_eq!(desktop.state(0), WindowState::Normal);
+        assert!(desktop.extent(0).0 >= 560);
+        desktop.rescale(1920, 1080);
+        assert_eq!(frame(&desktop, 0), normal);
     }
 
     #[test]
