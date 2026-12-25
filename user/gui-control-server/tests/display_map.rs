@@ -236,6 +236,23 @@ fn composition_publishes_only_finished_pixels_at_the_padded_left_edge() {
     for offset in [row - 1, row + 32, row + PITCH - 1, row + PITCH] {
         assert_eq!(read(offset), 0);
     }
+    // A frame of 5 by 2 pixels in a slot of 8 by 3: the fill leaves the
+    // frame's place alone and covers the rest of the slot, no more.
+    display
+        .compose_clipped(rect::Rect(0, 32, 16, 8), || {
+            display.fill_rect(0, 32, 16, 8, [1, 2, 3])?;
+            display.fill_beyond(rect::Rect(4, 34, 8, 3), 5, 2, [4, 5, 6]);
+            Ok(())
+        })
+        .unwrap();
+    for y in 32..40 {
+        for x in 0..16 {
+            let slot = (4..12).contains(&x) && (34..37).contains(&y);
+            let frame = (4..9).contains(&x) && (34..36).contains(&y);
+            let wanted = if slot && !frame { 6 } else { 3 };
+            assert_eq!(read(y * PITCH + x * 4), wanted, "{x} {y}");
+        }
+    }
     display.begin_secure_attention().unwrap();
     // Trusted controls are painted while the readiness pixel is still dark.
     display

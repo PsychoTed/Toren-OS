@@ -3572,7 +3572,12 @@ mod target {
                                     frame.is_some(),
                                     super::scale::percent() != 100,
                                 ) {
-                                    display.fill_rect(x, y, width, height, fill)?;
+                                    let content = Rect(x, y, width, height);
+                                    let (wide, high) = match frame {
+                                        Some(_) => (buffer_width, buffer_height),
+                                        None => (0, 0),
+                                    };
+                                    display.fill_beyond(content, wide, high, fill);
                                 }
                                 if let Some(frame) = frame {
                                     display.present_at(x, y, buffer_width, &frame[..length])?;
