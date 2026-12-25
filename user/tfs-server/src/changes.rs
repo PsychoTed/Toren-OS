@@ -499,7 +499,7 @@ mod tests {
     use crate::access::Access;
     use crate::protocol::{
         CHANGES_FORGET, ERR_NO_SPACE, ERR_SYSTEM_LOCKED, FAILURE, GRANT, LIST, MKDIR, READ, REMOVE,
-        REVOKE, RIGHT_READ, RIGHT_WRITE, SYSTEM_CHANGE, SYSTEM_OWN, WRITE,
+        REVOKE, RIGHT_READ, RIGHT_WRITE, SYSTEM_CHANGE, SYSTEM_OWN, SYSTEM_RAN, WRITE,
     };
     use crate::service::{NewKeys, unlock_limits};
     use alloc::boxed::Box;
@@ -790,13 +790,18 @@ mod tests {
             assert!(!starts_with(&mut s) && !s.changes_skipped());
         }
         replace(&mut s, badge, b"logo.png");
-        // A start that worked in between begins the count anew.
+        // A start that worked in between begins the count anew, and so does one that the user ended.
         assert!(starts_with(&mut s));
         s.desktop_ran();
+        assert!(starts_with(&mut s));
+        s.handle(Access::General, SYSTEM_RAN, b"", &mut [0; 8], 1);
         assert!(starts_with(&mut s) && starts_with(&mut s));
         assert!(!starts_with(&mut s) && s.changes_skipped());
-        // To have run without them says nothing about them.
+        // To have run without them says nothing about them, and turning off does not either.
         s.desktop_ran();
+        let mut out = [0; 8];
+        let ran = s.handle(Access::General, SYSTEM_RAN, b"", &mut out, 1);
+        assert_eq!(ran, (SYSTEM_RAN, 0));
         assert!(!starts_with(&mut s));
         let state = call(&mut s, badge, SYSTEM_CHANGES, b"").unwrap();
         assert_eq!(state[0], CHANGE_SET_ASIDE);

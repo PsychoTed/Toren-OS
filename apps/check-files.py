@@ -26,7 +26,7 @@ USER_FEATURES=gui-control-server/test-menu-trace` (tools/app-ci.py runs it).
 12. On a disk: a picture of the user's instead of the wallpaper is on the
     desktop after the next start. A file that is no picture is not used.
 13. A desktop that has run for a minute counts as working. After two starts
-    that ended sooner the user's picture is left out, until the user asks for
+    that ended sooner, but not by `shutdown`, the user's picture is left out, until the user asks for
     it again.
 14. "Undo changes" brings every original back, and then the user's file again.
 
@@ -295,11 +295,14 @@ def change_wallpaper(iso, picture):
             until = time.monotonic() + 70
             while time.monotonic() < until:
                 toren.pump()
-        # That one worked, so these are the first two that fail.
-        for start in (1, 2):
+        # That one worked. Then one fails, one is turned off by the user, and two fail.
+        for start in ("fails", "off", "fails", "fails again"):
             with Toren(iso, disk=disk) as toren:
                 desktop(toren)
-                assert red_share(toren) > 0.8, f"left out after {start - 1} failed starts"
+                assert red_share(toren) > 0.8, f"left out too early, before the start that {start}"
+                if start == "off":
+                    toren.shell("shutdown")
+                    toren.wait_serial(b"Files: saved, file service stopped", timeout=30)
         with Toren(iso, disk=disk) as toren:
             desktop(toren)
             assert red_share(toren) < 0.01, "a wallpaper that failed twice is used"

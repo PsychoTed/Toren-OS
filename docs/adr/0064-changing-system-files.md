@@ -94,9 +94,9 @@ The boot menu gets "Toren OS without my changes", which ignores `system-local` f
 row in which the desktop has not run for 60 seconds, Toren ignores the changes by itself and says so. Nothing is deleted.
 
 `tfs-server` counts on the disk, before the desktop gets a file of the user's. The desktop says when it has run for a minute, and
-also when the user turns the computer off sooner than that; then the count is gone. The third start is without the changes, and so
+also when the user turns the computer off sooner than that, as the terminal does before `shutdown` and `reboot`; then the count is gone. The third start is without the changes, and so
 is every later one until the user changes something or presses "Use them again" in Files. A start where the desktop asks for no
-file of the user's counts nothing. Known limits: a power cut, or `shutdown` typed in the terminal, within the first minute counts as a
+file of the user's counts nothing. Known limits: a power cut within the first minute counts as a
 start that failed; the wallpaper is so far the only file the desktop asks for.
 
 ### 6. Updates

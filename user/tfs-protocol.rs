@@ -185,8 +185,8 @@ pub const SYSTEM_UNLOCK: u32 = 73;
 /// Path op on the `tfs` endpoint, for the desktop's start. Path of a file in `/system/assets`. Reply: `u64`, the
 /// size of the user's file that is shown there, or 0: the original is.
 pub const SYSTEM_OWN: u32 = 74;
-/// Only on the `tfs-unlock` endpoint. Empty. The desktop has run for a while, so it works with the user's
-/// changes. After two starts (each `SYSTEM_OWN` is one) without this, the changes are left out. Reply: empty.
+/// On the `tfs-unlock` and `tfs` endpoints. Empty. The desktop has run for a while, so it works with the user's
+/// changes, or the user turns the computer off, which says nothing against them. After two starts (each `SYSTEM_OWN` is one) without this, the changes are left out. Reply: empty.
 pub const SYSTEM_RAN: u32 = 75;
 /// Object op as `SYSTEM_CHANGES`. Empty. Reply: `u8`, 1 while the changes are left out as above; then for each
 /// snapshot of them, the oldest first: `u64` number, `u64` when it was made (ns).
