@@ -1010,7 +1010,7 @@ fn platform_mmio_denial(base: u64, end: u64) -> Option<&'static str> {
     } else if ecam_overlaps(base, end) {
         Some("overlaps PCI ECAM")
     } else if super::platform_registers(base, end) {
-        Some("overlaps a platform interrupt controller or timer")
+        Some("overlaps a platform interrupt controller, timer or IOMMU")
     } else if crate::limine::memmap().iter().any(|entry| {
         entry.kind != crate::limine::MEMMAP_RESERVED
             && entry.length != 0
@@ -2000,7 +2000,6 @@ pub(super) fn add_fixed(fixed: Fixed) -> Option<()> {
 }
 
 /// Read registers of a device before any driver has it, without leaving a mapping behind.
-#[cfg(target_arch = "aarch64")]
 pub(super) fn peek<const N: usize>(base: u64, registers: [u64; N]) -> Option<[u32; N]> {
     let mut values = [0; N];
     for (value, at) in values.iter_mut().zip(registers) {
