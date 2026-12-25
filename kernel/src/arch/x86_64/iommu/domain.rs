@@ -3,20 +3,37 @@
 //! What one assigned device can reach (ADR-0062 section 2): page tables that only its IOMMU reads,
 //! and the addresses that the device sees. Pure logic: `tools/kernel-host-tests` runs the tests.
 //!
-//! Intel: VT-d specification 5.20, sections 3.7 and 9.8 (second-stage tables, legacy mode).
+//! Intel: VT-d specification 5.20, sections 3.7 and 9.8 (second-stage tables, legacy mode). AMD:
+//! IOMMU specification 3.10, section 2.2.3.
 //!
 //! A domain only grows. Buffers go back all at once, when the device is detached and the IOMMU has
 //! confirmed it, so there is no way to take out a single page, and no such invalidation to get wrong.
 
 pub const PAGE: u64 = 4096;
 const ENTRIES: u64 = 512;
-const READ: u64 = 1;
-const WRITE: u64 = 2;
 const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 
 /// The window for buffers: below 4 GiB for devices with 32-bit addresses, and below the addresses
 /// that mean an interrupt (`0xfee0_0000`). Not from 0, so that an address of 0 is always an error.
 pub const WINDOW: core::ops::Range<u64> = 0x1000_0000..0xfe00_0000;
+
+/// Whose tables.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Format {
+    Intel,
+    Amd,
+}
+
+impl Format {
+    /// What an entry has beside an address: it is there, and gives reading and writing. `level` is
+    /// that of the table it leads to, 0 for the page itself.
+    const fn entry(self, level: u32) -> u64 {
+        match self {
+            Format::Intel => 0b11,
+            Format::Amd => 0b11 << 61 | (level as u64) << 9 | 1,
+        }
+    }
+}
 
 /// Where the tables lie.
 pub trait Memory {
@@ -47,6 +64,7 @@ pub struct Span {
 }
 
 pub struct Domain {
+    format: Format,
     root: u64,
     levels: u32,
     /// Where the search for the next buffer's address starts. Addresses are never used twice.
@@ -55,9 +73,9 @@ pub struct Domain {
 
 impl Domain {
     /// `levels` is 3 (39-bit addresses) or 4 (48-bit).
-    pub fn new(memory: &mut impl Memory, levels: u32) -> Option<Domain> {
+    pub fn new(memory: &mut impl Memory, format: Format, levels: u32) -> Option<Domain> {
         debug_assert!(matches!(levels, 3 | 4));
-        Some(Domain { root: memory.page()?, levels, next: WINDOW.start })
+        Some(Domain { format, root: memory.page()?, levels, next: WINDOW.start })
     }
 
     /// The physical address of the top table.
@@ -106,7 +124,7 @@ impl Domain {
         }
         for offset in (0..bytes).step_by(PAGE as usize) {
             let entry = self.leaf(memory, at + offset)?;
-            memory.write(entry, (phys + offset) | READ | WRITE);
+            memory.write(entry, (phys + offset) | self.format.entry(0));
         }
         Ok(())
     }
@@ -118,7 +136,7 @@ impl Domain {
             let entry = slot(table, at, level);
             let mut value = memory.read(entry);
             if value == 0 {
-                value = memory.page().ok_or(Error::Memory)? | READ | WRITE;
+                value = memory.page().ok_or(Error::Memory)? | self.format.entry(level);
                 memory.write(entry, value);
             }
             table = value & ADDRESS;
@@ -151,7 +169,9 @@ fn slot(table: u64, at: u64, level: u32) -> u64 {
 pub mod tests {
     use super::*;
     use alloc::collections::BTreeMap;
+    use alloc::rc::Rc;
     use alloc::vec::Vec;
+    use core::cell::RefCell;
 
     /// Physical memory for tables, with a limit on the number of pages.
     pub struct Ram {
@@ -166,17 +186,17 @@ pub mod tests {
         }
 
         /// What an IOMMU does with an address, and its answer.
-        pub fn walk(&self, root: u64, levels: u32, at: u64) -> Option<u64> {
+        pub fn walk(&self, format: Format, root: u64, levels: u32, at: u64) -> Option<u64> {
             if at >> (12 + 9 * levels) != 0 {
                 return None;
             }
             let mut table = root;
             for level in (0..levels).rev() {
                 let entry = self.pages[&table][((at >> (12 + 9 * level)) & 511) as usize];
-                if entry & 3 != 3 {
+                if entry & 1 == 0 {
                     return None;
                 }
-                assert_eq!(entry & !(ADDRESS | 3), 0, "reserved bits");
+                assert_eq!(entry & !ADDRESS, format.entry(level), "reserved bits");
                 table = entry & ADDRESS;
             }
             Some(table | at & 0xfff)
@@ -202,6 +222,31 @@ pub mod tests {
         }
     }
 
+    /// Memory that a model of a unit reads too.
+    #[derive(Clone)]
+    pub struct Shared(pub Rc<RefCell<Ram>>);
+
+    impl Shared {
+        pub fn new(ram: Ram) -> Shared {
+            Shared(Rc::new(RefCell::new(ram)))
+        }
+    }
+
+    impl Memory for Shared {
+        fn page(&mut self) -> Option<u64> {
+            self.0.borrow_mut().page()
+        }
+        fn free(&mut self, page: u64) {
+            self.0.borrow_mut().free(page);
+        }
+        fn read(&self, entry: u64) -> u64 {
+            self.0.borrow().read(entry)
+        }
+        fn write(&mut self, entry: u64, value: u64) {
+            self.0.borrow_mut().write(entry, value);
+        }
+    }
+
     /// Every page that the device can reach, found by reading the tables.
     fn reachable(ram: &Ram, domain: &Domain) -> Vec<(u64, u64)> {
         fn table(ram: &Ram, page: u64, level: u32, at: u64, found: &mut Vec<(u64, u64)>) {
@@ -221,9 +266,9 @@ pub mod tests {
 
     #[test]
     fn a_device_reaches_its_buffers_and_nothing_else() {
-        for levels in [3, 4] {
+        for (format, levels) in [(Format::Intel, 3), (Format::Intel, 4), (Format::Amd, 3), (Format::Amd, 4)] {
             let mut ram = Ram::new(100);
-            let mut domain = Domain::new(&mut ram, levels).unwrap();
+            let mut domain = Domain::new(&mut ram, format, levels).unwrap();
             assert!(reachable(&ram, &domain).is_empty());
             let first = domain.add(&mut ram, 0x1_2345_6000, PAGE, &[]).unwrap();
             let second = domain.add(&mut ram, 0x40_0000, 16 * PAGE, &[]).unwrap();
@@ -232,7 +277,7 @@ pub mod tests {
             let mut expected = Vec::from([(first, 0x1_2345_6000)]);
             expected.extend((0..16).map(|page| (second + page * PAGE, 0x40_0000 + page * PAGE)));
             assert_eq!(reachable(&ram, &domain), expected);
-            assert_eq!(ram.walk(domain.root(), levels, second + 0x5123), Some(0x40_5123));
+            assert_eq!(ram.walk(format, domain.root(), levels, second + 0x5123), Some(0x40_5123));
             // One buffer of each kind costs one table a level.
             assert_eq!(ram.pages.len(), levels as usize);
             domain.free(&mut ram);
@@ -244,7 +289,7 @@ pub mod tests {
     fn without_memory_nothing_is_reached() {
         for left in 1..5 {
             let mut ram = Ram::new(left);
-            let mut domain = Domain::new(&mut ram, 3).unwrap();
+            let mut domain = Domain::new(&mut ram, Format::Intel, 3).unwrap();
             // Over the edge between two of the lowest tables: they and one above are needed.
             let result = domain.map(&mut ram, 0x1ff000, 0x5000_0000, 2 * PAGE);
             assert_eq!(result, if left < 4 { Err(Error::Memory) } else { Ok(()) });
@@ -257,7 +302,7 @@ pub mod tests {
     #[test]
     fn nothing_is_mapped_over_and_no_odd_range() {
         let mut ram = Ram::new(100);
-        let mut domain = Domain::new(&mut ram, 3).unwrap();
+        let mut domain = Domain::new(&mut ram, Format::Intel, 3).unwrap();
         domain.map(&mut ram, 0x3000, 0x8000, PAGE).unwrap();
         assert_eq!(domain.map(&mut ram, 0x1000, 0x10000, 4 * PAGE), Err(Error::Taken));
         assert_eq!(reachable(&ram, &domain), [(0x3000, 0x8000)]);
@@ -279,7 +324,7 @@ pub mod tests {
     #[test]
     fn addresses_avoid_what_the_firmware_reserved() {
         let mut ram = Ram::new(2000);
-        let mut domain = Domain::new(&mut ram, 3).unwrap();
+        let mut domain = Domain::new(&mut ram, Format::Intel, 3).unwrap();
         let reserved = [
             Span { base: WINDOW.start + 8 * PAGE, end: WINDOW.start + 9 * PAGE },
             Span { base: WINDOW.start, end: WINDOW.start + PAGE },

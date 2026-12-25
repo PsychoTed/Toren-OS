@@ -4,7 +4,7 @@
 //! (ADR-0062). Untrusted input. Pure logic: nothing here touches hardware or uses the rest of the
 //! kernel, and `tools/kernel-host-tests` runs the tests on the build host.
 //!
-//! Intel: VT-d specification 5.20, chapter 8. AMD: IOMMU specification 2.62, section 5.2.
+//! Intel: VT-d specification 5.20, chapter 8. AMD: IOMMU specification 3.10, section 5.2.
 
 use alloc::vec::Vec;
 
@@ -40,6 +40,34 @@ pub struct Scope {
     pub path: Vec<(u8, u8)>,
 }
 
+/// Devices that AMD's table names by their numbers, from the first to the last.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Numbers {
+    pub first: u16,
+    pub last: u16,
+    /// Their accesses arrive with this number instead of their own.
+    pub alias: Option<u16>,
+}
+
+impl Numbers {
+    pub fn have(&self, number: u16) -> bool {
+        (self.first..=self.last).contains(&number)
+    }
+}
+
+/// What only AMD's table says of a unit.
+#[derive(Clone, PartialEq, Eq, Default, Debug)]
+pub struct Amd {
+    /// How the firmware wants the unit's control register (table 90).
+    pub flags: u8,
+    /// It cannot translate addresses: a unit that a virtual machine imitates.
+    pub no_tables: bool,
+    pub devices: Vec<Numbers>,
+    /// I/O APICs and timers: the number that each arrives with, and the messages past the tables
+    /// that it needs (table 104).
+    pub special: Vec<(u16, u8)>,
+}
+
 /// One IOMMU.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Unit {
@@ -51,8 +79,9 @@ pub struct Unit {
     /// Intel only.
     pub devices: Vec<Scope>,
     /// The I/O APICs whose interrupts go through it: the number that the MADT gives each, and the
-    /// one that its messages arrive with. Intel only.
+    /// one that its messages arrive with.
     pub chips: Vec<(u8, u16)>,
+    pub amd: Amd,
 }
 
 /// Memory that the firmware wants a device to keep reaching (Intel RMRR, AMD IVMD).
@@ -61,14 +90,17 @@ pub struct Range {
     pub base: u64,
     /// The first address after it.
     pub end: u64,
-    /// The devices, Intel only.
     pub segment: u16,
+    /// The devices, Intel only.
     pub devices: Vec<Scope>,
+    /// The devices, AMD only: the first number and the last.
+    pub numbers: Option<(u16, u16)>,
 }
 
 #[derive(Debug)]
 pub struct Tables {
-    /// The table says that interrupts can be checked too. AMD says it in the unit's registers.
+    /// The table says that interrupts can be checked too. AMD's units always can, but not without
+    /// knowing the I/O APICs' numbers.
     pub interrupts: bool,
     /// The firmware asks for the IOMMU to be left off (`DMA_REMAP_OPT_OUT`).
     pub opt_out: bool,
@@ -134,6 +166,7 @@ pub fn parse(vendor: Vendor, table: &[u8]) -> Result<Tables, Error> {
             Vendor::Amd => found.amd(entry)?,
         }
     }
+    found.interrupts |= found.units.iter().any(|unit| !intel && !unit.chips.is_empty());
     Ok(found)
 }
 
@@ -151,7 +184,7 @@ impl Tables {
     }
 
     /// `end` is `None` if it does not fit in 64 bits.
-    fn range(&mut self, base: u64, end: Option<u64>, segment: u16, devices: Vec<Scope>) -> Result<(), Error> {
+    fn range(&mut self, base: u64, end: Option<u64>, segment: u16, devices: Vec<Scope>, numbers: Option<(u16, u16)>) -> Result<(), Error> {
         self.ranges_seen += 1;
         if let Some(end) = end
             && base < end
@@ -160,7 +193,7 @@ impl Tables {
             && self.ranges.len() < MAX_RANGES
         {
             self.ranges.try_reserve(1).map_err(|_| Error::Memory)?;
-            self.ranges.push(Range { base, end, segment, devices });
+            self.ranges.push(Range { base, end, segment, devices, numbers });
         }
         Ok(())
     }
@@ -173,14 +206,14 @@ impl Tables {
                 let Listed { covers: only, devices, chips } = listed(&entry[16..])?;
                 let covers = if entry[4] & 1 != 0 { Covers::Rest } else { only };
                 let size = PAGE << (entry[5] & 0xf);
-                self.unit(Unit { segment: u16_at(entry, 6).ok_or(Error::Entry)?, base, size, covers, devices, chips })
+                self.unit(Unit { segment: u16_at(entry, 6).ok_or(Error::Entry)?, base, size, covers, devices, chips, amd: Amd::default() })
             }
             // RMRR: the limit is the last address in the range.
             1 => {
                 let base = u64_at(entry, 8).ok_or(Error::Entry)?;
                 let limit = u64_at(entry, 16).ok_or(Error::Entry)?;
                 let Listed { devices, .. } = listed(entry.get(24..).ok_or(Error::Entry)?)?;
-                self.range(base, limit.checked_add(1), u16_at(entry, 6).ok_or(Error::Entry)?, devices)
+                self.range(base, limit.checked_add(1), u16_at(entry, 6).ok_or(Error::Entry)?, devices, None)
             }
             // The rest is about address translation in devices, NUMA and ACPI names. The
             // specification says to skip types that are not known.
@@ -195,25 +228,88 @@ impl Tables {
             0x10 | 0x11 | 0x40 => {
                 let base = u64_at(entry, 8).ok_or(Error::Entry)?;
                 let segment = u16_at(entry, 16).ok_or(Error::Entry)?;
-                if self.units.iter().any(|unit| unit.base == base) {
-                    return Ok(());
-                }
+                let newer = entry[0] != 0x10;
+                let (mut amd, chips) = numbered(entry.get(if newer { 40 } else { 24 }..).ok_or(Error::Entry)?)?;
+                amd.flags = entry[1];
+                amd.no_tables = newer && entry[20] & 1 != 0;
                 // 16 KiB of registers. Those after them are performance counters.
-                self.unit(Unit { segment, base, size: 4 * PAGE, covers: Covers::Listed, devices: Vec::new(), chips: Vec::new() })
+                let unit =
+                    Unit { segment, base, size: 4 * PAGE, covers: Covers::Listed, devices: Vec::new(), chips, amd };
+                match self.units.iter_mut().find(|unit| unit.base == base) {
+                    // In the order of their types, and the later ones can say more.
+                    Some(older) => *older = unit,
+                    None => return self.unit(unit),
+                }
+                Ok(())
             }
-            // IVMD. Neither readable nor writable, or an exclusion range: nothing to keep open.
+            // IVMD. Neither readable nor writable: nothing to keep open. In an exclusion range the
+            // other flags mean nothing, and the device needs the memory. It gets it by its tables, so
+            // that nothing goes past them.
             0x20..=0x22 => {
                 let base = u64_at(entry, 16).ok_or(Error::Entry)?;
                 let length = u64_at(entry, 24).ok_or(Error::Entry)?;
-                if entry[1] & 0b1000 != 0 || entry[1] & 0b110 == 0 {
+                if entry[1] & 0b1110 == 0 {
                     return Ok(());
                 }
                 let end = base.checked_add(length).and_then(|end| end.checked_next_multiple_of(PAGE));
-                self.range(base, end, 0, Vec::new())
+                let first = u16_at(entry, 4).ok_or(Error::Entry)?;
+                let (segment, numbers) = match entry[0] {
+                    0x20 => (0, (0, u16::MAX)),
+                    0x21 => (u16_at(entry, 8).ok_or(Error::Entry)?, (first, first)),
+                    _ => (u16_at(entry, 8).ok_or(Error::Entry)?, (first, u16_at(entry, 6).ok_or(Error::Entry)?)),
+                };
+                self.range(base, end, segment, Vec::new(), Some(numbers))
             }
             _ => Ok(()),
         }
     }
+}
+
+/// What an entry of AMD's lists: devices, and the I/O APICs' own numbers and those that they arrive with.
+fn numbered(mut entries: &[u8]) -> Result<(Amd, Vec<(u8, u16)>), Error> {
+    let mut found = Amd::default();
+    let mut chips = Vec::new();
+    // The first device of a range, and the number that they use.
+    let mut start = None;
+    while let Some(&kind) = entries.first() {
+        // Tables 101 and 108.
+        let length = match kind {
+            0..=0x3f => 4,
+            0x40..=0x7f => 8,
+            _ => 22 + usize::from(*entries.get(21).ok_or(Error::Entry)?),
+        };
+        let entry = entries.get(..length).ok_or(Error::Entry)?;
+        entries = &entries[length..];
+        let device = u16_at(entry, 1).ok_or(Error::Entry)?;
+        let alias = if matches!(kind, 0x42 | 0x43 | 0x48) { u16_at(entry, 5) } else { None };
+        let numbers = match kind {
+            1 => Numbers { first: 0, last: u16::MAX, alias },
+            2 | 0x42 | 0x46 => Numbers { first: device, last: device, alias },
+            3 | 0x43 | 0x47 => {
+                start = Some((device, alias));
+                continue;
+            }
+            4 => {
+                let (first, alias) = start.take().ok_or(Error::Entry)?;
+                Numbers { first, last: device, alias }
+            }
+            0x48 => {
+                let number = alias.ok_or(Error::Entry)?;
+                found.special.try_reserve(1).map_err(|_| Error::Memory)?;
+                found.special.push((number, entry[3]));
+                if entry[7] == 1 {
+                    chips.try_reserve(1).map_err(|_| Error::Memory)?;
+                    chips.push((entry[4], number));
+                }
+                continue;
+            }
+            // Padding, and devices that are not on PCI: Toren has no driver for them.
+            _ => continue,
+        };
+        found.devices.try_reserve(1).map_err(|_| Error::Memory)?;
+        found.devices.push(numbers);
+    }
+    Ok((found, chips))
 }
 
 /// What an entry of Intel's lists.
@@ -315,8 +411,12 @@ mod tests {
         [&[0x20, flags, 32, 0, 0, 0, 0, 0], &[0; 8][..], &base.to_le_bytes(), &length.to_le_bytes()].concat()
     }
 
-    fn ivhd(kind: u8, base: u64) -> Vec<u8> {
-        [&[kind, 0, 24, 0, 2, 0, 0x40, 0], &base.to_le_bytes()[..], &[0; 8]].concat()
+    fn ivhd(kind: u8, base: u64, devices: &[u8]) -> Vec<u8> {
+        let head = if kind == 0x10 { 24 } else { 40 };
+        let length = u8::try_from(head + devices.len()).unwrap();
+        let mut entry = [&[kind, 0, length, 0, 2, 0, 0x40, 0], &base.to_le_bytes()[..], &[0; 24][..head - 16]].concat();
+        entry.extend(devices);
+        entry
     }
 
     const GRAPHICS: [u8; 8] = [1, 8, 0, 0, 0, 0, 2, 0];
@@ -330,7 +430,17 @@ mod tests {
         assert!(!intel.opt_out && intel.ranges.is_empty());
         assert_eq!(intel.units[0].chips, [(0, 0xff00)]);
         let amd = parse(Vendor::Amd, QEMU_IVRS).unwrap();
-        assert_eq!(amd.units, [Unit { segment: 0, base: 0xfed8_0000, size: 4 * PAGE, covers: Covers::Listed, devices: vec![], chips: vec![] }]);
+        let one = |first| Numbers { first, last: first, alias: None };
+        let said = Amd {
+            flags: 0xd1,
+            no_tables: false,
+            devices: [0, 8, 0x10, 0x18, 0xf8, 0xfa, 0xfb].map(one).to_vec(),
+            special: vec![(0xa0, 0)],
+        };
+        assert_eq!(amd.units, [Unit {
+            segment: 0, base: 0xfed8_0000, size: 4 * PAGE, covers: Covers::Listed, devices: vec![], chips: vec![(0, 0xa0)], amd: said,
+        }]);
+        assert!(amd.interrupts);
         assert_eq!(amd.units_seen, 1);
     }
 
@@ -347,7 +457,7 @@ mod tests {
         assert_eq!(found.units[0].covers, Covers::One(0, 2, 0));
         assert_eq!(found.units[1].covers, Covers::Rest);
         assert_eq!((&found.units[0].chips[..], &found.units[1].chips[..]), (&[][..], &[(2, 0xf0f8)][..]));
-        assert_eq!(found.ranges, [Range { base: 0x7a00_0000, end: 0x7a02_0000, segment: 0, devices: vec![Scope { bridge: false, bus: 0, path: vec![(0x14, 0)] }] }]);
+        assert_eq!(found.ranges, [Range { base: 0x7a00_0000, end: 0x7a02_0000, segment: 0, devices: vec![Scope { bridge: false, bus: 0, path: vec![(0x14, 0)] }], numbers: None }]);
     }
 
     #[test]
@@ -377,9 +487,42 @@ mod tests {
     #[test]
     fn amd_formats_of_one_unit_count_once() {
         let found = parse(Vendor::Amd, &table(0, &[
-            &ivhd(0x10, 0xfeb8_0000), &ivhd(0x11, 0xfeb8_0000), &ivhd(0x40, 0xfeb8_0000), &ivhd(0x10, 0xfec0_0000),
+            &ivhd(0x10, 0xfeb8_0000, &[2, 8, 0, 0]), &ivhd(0x11, 0xfeb8_0000, &[]), &ivhd(0x10, 0xfec0_0000, &[]),
+            &ivhd(0x40, 0xfeb8_0000, &[2, 9, 0, 0]),
         ])).unwrap();
         assert_eq!((found.units.len(), found.units_seen), (2, 2));
+        assert_eq!(found.units[0].amd.devices, [Numbers { first: 9, last: 9, alias: None }]);
+        assert!(!found.interrupts);
+        let mut imitated = ivhd(0x11, 0xfeb8_0000, &[]);
+        imitated[20] = 1;
+        assert!(parse(Vendor::Amd, &table(0, &[&imitated])).unwrap().units[0].amd.no_tables);
+    }
+
+    #[test]
+    fn amd_devices() {
+        let serial = [&[0xf0, 0xa5, 0, 0][..], b"AMDI0020", &[0; 8], &[2, 3], b"FUR"].concat();
+        let list = |devices: &[u8]| {
+            let found = parse(Vendor::Amd, &table(0, &[&ivhd(0x40, 4 * PAGE, devices)]));
+            found.map(|mut found| found.units.remove(0))
+        };
+        let unit = list(&[
+            // A range, one with an extended setting, a whole bus and one device with another number,
+            // and what is not on PCI: an I/O APIC, a timer and a serial port.
+            &[3, 0x08, 0, 0, 4, 0xfe, 0, 0][..], &[0x46, 0, 1, 0, 0, 0, 0, 0x80], &[0x43, 0, 2, 0, 0, 0xa4, 0, 0, 4, 0xff, 2, 0],
+            &[0x42, 0, 3, 0, 0, 0, 2, 0], &[0x48, 0, 0, 0xd7, 33, 0xa0, 0, 1], &[0x48, 0, 0, 0, 0, 0xa1, 0, 2], &serial, &[0; 4],
+        ].concat()).unwrap();
+        assert_eq!(unit.amd.devices, [
+            Numbers { first: 0x08, last: 0xfe, alias: None },
+            Numbers { first: 0x100, last: 0x100, alias: None },
+            Numbers { first: 0x200, last: 0x2ff, alias: Some(0xa4) },
+            Numbers { first: 0x300, last: 0x300, alias: Some(0x200) },
+        ]);
+        assert_eq!((&unit.chips[..], &unit.amd.special[..]), (&[(33, 0xa0)][..], &[(0xa0, 0xd7), (0xa1, 0)][..]));
+        assert_eq!(list(&[1, 0, 0, 0]).unwrap().amd.devices, [Numbers { first: 0, last: 0xffff, alias: None }]);
+        // An end without a start, half an entry, and a name that is longer than the table.
+        for broken in [&[4, 8, 0, 0][..], &[2, 8, 0], &[0x42, 8, 0, 0], &serial[..24], &serial[..12]] {
+            assert_eq!(list(broken).err(), Some(Error::Entry));
+        }
     }
 
     #[test]
@@ -387,10 +530,18 @@ mod tests {
         let found = parse(Vendor::Amd, &table(0, &[
             &ivmd(0b111, 0x1000, 0x1801),
             // Exclusion range, no access, and past the end of memory.
-            &ivmd(0b1111, 0x1000, 0x1000), &ivmd(0, 0x1000, 0x1000), &ivmd(0b111, u64::MAX - 0xfff, 0x1000),
+            &ivmd(0b1000, 0x5000, 0x1000), &ivmd(0, 0x1000, 0x1000), &ivmd(0b111, u64::MAX - 0xfff, 0x1000),
         ])).unwrap();
-        assert_eq!(found.ranges, [Range { base: 0x1000, end: 0x3000, segment: 0, devices: vec![] }]);
-        assert_eq!(found.ranges_seen, 2);
+        let range = |base, end, numbers| Range { base, end, segment: 0, devices: vec![], numbers: Some(numbers) };
+        assert_eq!(found.ranges, [range(0x1000, 0x3000, (0, 0xffff)), range(0x5000, 0x6000, (0, 0xffff))]);
+        assert_eq!(found.ranges_seen, 3);
+        let mut of = [ivmd(0b111, 0x1000, 0x1000), ivmd(0b111, 0x1000, 0x1000)];
+        for (kind, entry) in [0x21, 0x22].into_iter().zip(&mut of) {
+            entry[0] = kind;
+            entry[4..8].copy_from_slice(&[0xa0, 0, 0xa7, 0]);
+        }
+        let found = parse(Vendor::Amd, &table(0, &[&of[0], &of[1]])).unwrap();
+        assert_eq!(found.ranges, [range(0x1000, 0x2000, (0xa0, 0xa0)), range(0x1000, 0x2000, (0xa0, 0xa7))]);
     }
 
     #[test]

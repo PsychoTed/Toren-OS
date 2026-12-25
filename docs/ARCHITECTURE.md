@@ -11,9 +11,8 @@ memory objects exist ([CAPABILITIES.md](CAPABILITIES.md), [IPC.md](IPC.md)). Dri
 keyboard and mouse), virtio-blk and AHCI run in user mode with PCI, MMIO, DMA and interrupt
 capabilities ([ADR-0026](adr/0026-user-space-driver-abi.md)); TFS runs in the user-mode `tfs-server`
 on top of them; the compositor and desktop run in user mode. **Still in the kernel:** the shell and its
-translations, PS/2 and serial input, and a temporary session supervisor. **Still plan:** isolation
-by AMD's IOMMU (Intel's is used; without one DMA-capable drivers are trusted), disk encryption in
-the running system, verified boot and updates, and networking.
+translations, PS/2 and serial input, and a temporary session supervisor. Without an IOMMU,
+drivers that do DMA are trusted. **Still plan:** disk encryption in the running system, verified boot and updates, and networking.
 
 ## Document map
 

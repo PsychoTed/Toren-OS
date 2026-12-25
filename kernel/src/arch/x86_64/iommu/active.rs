@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The IOMMUs that are on, and what each device reaches through them (ADR-0062, steps 2 and 3).
+//! The IOMMUs that are on, and what each device reaches through them (ADR-0062, steps 2 to 4).
 //!
 //! From [`start`] on a device behind such a unit reaches nothing, until its driver has buffers and
 //! turns on bus mastering, and it can send only the interrupt that the kernel chose for it. An
 //! interrupt has the number of its vector in the units' tables: no two devices share a vector.
+//! AMD's units have such a table for each device, Intel's one for all.
 //! Lock order: the PCI registry, the DMA buffers, then [`ACTIVE`].
 
-use super::domain::{Domain, Memory, PAGE, Span};
-use super::intel::{self, Error, Fault, Features, Interrupt, Registers, Setup, Source, Unit as Hardware};
-use super::routes::{self, Address, Place, Senders};
+use super::domain::{Domain, Format, Memory, PAGE, Span};
+use super::routes::{self, Address, Place};
 use super::tables::{Range, Unit};
-use super::{FOUND, Vendor};
+use super::unit::{Error, Fault, Interrupt, Registers, Source};
+use super::{FOUND, Vendor, amd, intel};
 use crate::acpi::MAX_IOAPICS;
 use crate::arch::pci::Detach;
 use crate::mm::{self, MapFlags, frame};
@@ -127,11 +128,20 @@ impl Memory for Pages {
     }
 }
 
+enum Hardware {
+    Intel(intel::Unit),
+    Amd(amd::Unit),
+}
+
 struct Running {
     registers: Mapped,
-    features: Features,
     unit: Hardware,
     pages: Pages,
+    /// Of the page tables.
+    levels: u32,
+    last_domain: u16,
+    /// Whether it can check interrupts, or why not.
+    interrupts: Result<(), &'static str>,
 }
 
 /// What one device reaches, until the unit has confirmed that it is gone.
@@ -179,8 +189,6 @@ pub fn start(asked_off: bool) {
     let Some((units, ranges, why)) = super::with(|found| {
         let why = if asked_off {
             Some("iommu=off")
-        } else if found.vendor == Vendor::Amd {
-            Some("AMD not used yet")
         } else if found.opt_out {
             Some("firmware asks for it")
         } else {
@@ -208,7 +216,11 @@ pub fn start(asked_off: bool) {
                 if routes::only_graphics(unit, places) {
                     Err("graphics only")
                 } else {
-                    turn_on(unit, registers.features, answers + index as u64 * 64)
+                    let answer = answers + index as u64 * 64;
+                    match found.vendor {
+                        Vendor::Intel => turn_on_intel(unit, registers.features, answer),
+                        Vendor::Amd => turn_on_amd(unit, registers.features[0], routes::highest(unit, places), answer),
+                    }
                 }
             }
         };
@@ -263,18 +275,29 @@ fn why(error: Error) -> &'static str {
     }
 }
 
-fn turn_on(unit: &Unit, [cap, ecap]: [u64; 2], answer: u64) -> Result<Running, &'static str> {
-    let features = Features::new(cap, ecap, unit.size).map_err(why)?;
+fn map(unit: &Unit, answer: u64) -> Result<Mapped, &'static str> {
     let base = mm::map_phys(unit.base, unit.size, MapFlags::MMIO).map_err(|_| "registers cannot be mapped")?;
-    let mut registers = Mapped { base: base as usize, answer: mm::phys_to_virt(answer) as usize };
+    Ok(Mapped { base: base as usize, answer: mm::phys_to_virt(answer) as usize })
+}
+
+fn turn_on_intel(unit: &Unit, [cap, ecap]: [u64; 2], answer: u64) -> Result<Running, &'static str> {
+    let features = intel::Features::new(cap, ecap, unit.size).map_err(why)?;
+    let mut registers = map(unit, answer)?;
     let mut pages = Pages { flush: !features.coherent };
     let root = pages.page().ok_or("no memory")?;
     let Some(queue) = pages.page() else {
         pages.free(root);
         return Err("no memory");
     };
-    match Hardware::start(&mut registers, &mut pages, features, Setup { root, queue, answer }) {
-        Ok(unit) => Ok(Running { registers, features, unit, pages }),
+    match intel::Unit::start(&mut registers, &mut pages, features, intel::Setup { root, queue, answer }) {
+        Ok(unit) => Ok(Running {
+            registers,
+            unit: Hardware::Intel(unit),
+            pages,
+            levels: features.levels,
+            last_domain: features.last_domain,
+            interrupts: features.interrupts,
+        }),
         Err(error) => {
             // Its devices work as without it. If it does not even stop, the pages stay its own.
             if intel::stop(&mut registers).is_ok() {
@@ -286,10 +309,71 @@ fn turn_on(unit: &Unit, [cap, ecap]: [u64; 2], answer: u64) -> Result<Running, &
     }
 }
 
+/// `highest`: the highest number that a device behind the unit arrives with.
+fn turn_on_amd(unit: &Unit, features: u64, highest: u16, answer: u64) -> Result<Running, &'static str> {
+    let mut registers = map(unit, answer)?;
+    // Whole buses, and a size that memory comes in. At most 2 MiB.
+    let order = ((u32::from(highest) | 0xff) / amd::DEVICES_A_PAGE + 1).next_power_of_two().ilog2();
+    // The unit sees the CPU's caches when it reads its tables, unless it is told not to.
+    let mut pages = Pages { flush: false };
+    let devices = frame::alloc_block(order as usize).ok_or("no memory")?.into_raw();
+    let rings = [pages.page(), pages.page()];
+    let result = match rings {
+        [Some(commands), Some(events)] => {
+            let setup = amd::Setup { devices, pages: 1 << order, commands, events, answer };
+            amd::Unit::start(&mut registers, &mut pages, features, &unit.amd, setup)
+        }
+        _ => Err(Error::Memory),
+    };
+    match result {
+        Ok(unit) => {
+            PAGES.fetch_add(1 << order, Ordering::Relaxed);
+            // The least number of levels there is, and domains of 16 bits, in every unit.
+            Ok(Running { registers, unit: Hardware::Amd(unit), pages, levels: 3, last_domain: u16::MAX, interrupts: Ok(()) })
+        }
+        Err(error) => {
+            // As for Intel's.
+            if amd::stop(&mut registers).is_ok() {
+                rings.into_iter().flatten().for_each(|page| pages.free(page));
+                // SAFETY: allocated above, and the unit has stopped.
+                unsafe { frame::free_raw(devices, order as usize) };
+            }
+            Err(why(error))
+        }
+    }
+}
+
 impl Running {
+    fn format(&self) -> Format {
+        match self.unit {
+            Hardware::Intel(_) => Format::Intel,
+            Hardware::Amd(_) => Format::Amd,
+        }
+    }
+
+    fn attach(&mut self, source: Source, domain: &Domain, number: u16) -> Result<(), Error> {
+        let (registers, pages) = (&mut self.registers, &mut self.pages);
+        match &mut self.unit {
+            Hardware::Intel(unit) => unit.attach(registers, pages, source, domain, number),
+            Hardware::Amd(unit) => unit.attach(registers, pages, source, domain, number),
+        }
+    }
+
+    fn detach(&mut self, source: Source, number: u16) -> Result<(), Error> {
+        let (registers, pages) = (&mut self.registers, &mut self.pages);
+        match &mut self.unit {
+            Hardware::Intel(unit) => unit.detach(registers, pages, source, number),
+            Hardware::Amd(unit) => unit.detach(registers, pages, source, number),
+        }
+    }
+
     fn check_interrupts(&mut self) -> Result<(), &'static str> {
+        let unit = match &mut self.unit {
+            Hardware::Intel(unit) => unit,
+            Hardware::Amd(unit) => return unit.check_interrupts(&mut self.registers, &mut self.pages).map_err(why),
+        };
         let table = self.pages.page().ok_or("no memory")?;
-        self.unit.check_interrupts(&mut self.registers, &mut self.pages, table).map_err(|error| {
+        unit.check_interrupts(&mut self.registers, &mut self.pages, table).map_err(|error| {
             // Otherwise the unit may still read it.
             if error != Error::Stuck {
                 self.pages.free(table);
@@ -298,9 +382,41 @@ impl Running {
         })
     }
 
-    /// The entry has the vector's number.
-    fn allow(&mut self, interrupt: Interrupt) -> bool {
-        self.unit.allow(&mut self.registers, &mut self.pages, interrupt.vector, interrupt).is_ok()
+    fn checks_interrupts(&self) -> bool {
+        match &self.unit {
+            Hardware::Intel(unit) => unit.checks_interrupts(),
+            Hardware::Amd(unit) => unit.checks_interrupts(),
+        }
+    }
+
+    /// Let a device send an interrupt, with any of its numbers. The entry has the vector's.
+    fn allow(&mut self, sources: &[u16], vector: u8, cpu: u8, level: bool) -> bool {
+        let (registers, pages) = (&mut self.registers, &mut self.pages);
+        let interrupt = Interrupt { vector, cpu, level, from: routes::senders(sources) };
+        match &mut self.unit {
+            Hardware::Intel(unit) => unit.allow(registers, pages, vector, interrupt).is_ok(),
+            Hardware::Amd(unit) => {
+                sources.iter().all(|&source| unit.allow(registers, pages, Source(source), interrupt).is_ok())
+            }
+        }
+    }
+
+    fn disallow(&mut self, sources: &[u16], vector: u8) -> Result<(), Error> {
+        let (registers, pages) = (&mut self.registers, &mut self.pages);
+        match &mut self.unit {
+            Hardware::Intel(unit) => unit.disallow(registers, pages, vector),
+            Hardware::Amd(unit) => {
+                sources.iter().try_for_each(|&source| unit.disallow(registers, pages, Source(source), vector))
+            }
+        }
+    }
+
+    fn faults(&mut self, report: impl FnMut(Fault)) {
+        // More than the unit had room for makes no difference here.
+        match &mut self.unit {
+            Hardware::Intel(unit) => unit.faults(&mut self.registers, report),
+            Hardware::Amd(unit) => unit.faults(&mut self.registers, &mut self.pages, report),
+        };
     }
 }
 
@@ -334,7 +450,7 @@ impl Active {
             } else if !known {
                 Err("an I/O APIC has no unit")
             } else {
-                running.features.interrupts.and_then(|()| running.check_interrupts())
+                running.interrupts.and_then(|()| running.check_interrupts())
             };
             if let Err(why) = result {
                 crate::println!("IOMMU: unit {index} does not check interrupts: {why}");
@@ -342,7 +458,7 @@ impl Active {
             self.states[index] = State::On(result);
         }
         let units = &self.units;
-        let checks = |unit: usize| units[unit].as_ref().is_some_and(|running| running.unit.checks_interrupts());
+        let checks = |unit: usize| units[unit].as_ref().is_some_and(Running::checks_interrupts);
         for (chip, &id) in self.chips.iter_mut().zip(chips) {
             *chip = find(id).filter(|&(unit, _)| checks(unit));
         }
@@ -368,17 +484,14 @@ impl Active {
             if self.units[unit].is_none() {
                 continue;
             }
-            let Some(sources) = routes::sources(places, place.address) else {
+            let Some(sources) = routes::sources(&plain[unit], places, place.address) else {
                 // Its driver gets physical addresses, which reach nothing.
                 let (s, b, d, f) = place.address;
                 crate::println!("IOMMU: {s:04x}:{b:02x}:{d:02x}.{f} stays blocked: its way to memory is not clear");
                 continue;
             };
             let mut reserved = Vec::new();
-            let mine = ranges.iter().filter(|range| {
-                firmware_memory(range)
-                    && range.devices.iter().any(|scope| routes::means(places, range.segment, scope, place.address))
-            });
+            let mine = ranges.iter().filter(|range| firmware_memory(range) && routes::keeps(range, places, place.address));
             for range in mine {
                 if reserved.try_reserve(1).is_ok() {
                     reserved.push(Span { base: range.base, end: range.end });
@@ -405,9 +518,10 @@ impl Active {
     fn open(&mut self, seat: &Seat, firmware: bool) -> Option<usize> {
         let running = self.units[seat.unit].as_mut()?;
         let taken = |number| self.live.iter().any(|live| live.unit == seat.unit && live.number == number);
-        let number = (1..=running.features.last_domain).find(|&number| !taken(number))?;
+        let number = (1..=running.last_domain).find(|&number| !taken(number))?;
         self.live.try_reserve(1).ok()?;
-        let mut domain = Domain::new(&mut running.pages, running.features.levels)?;
+        let format = running.format();
+        let mut domain = Domain::new(&mut running.pages, format, running.levels)?;
         for span in &seat.reserved {
             // Two ranges of the firmware's can overlap: what is there already is the same.
             for page in (span.base..span.end).step_by(PAGE as usize) {
@@ -444,7 +558,7 @@ impl Active {
         // First, so that `detach` also takes back what only came half the way.
         live.attached = true;
         let done = seat.sources.iter().all(|&source| {
-            running.unit.attach(&mut running.registers, &mut running.pages, Source(source), &live.domain, live.number).is_ok()
+            running.attach(Source(source), &live.domain, live.number).is_ok()
         });
         if !done {
             self.detach(device);
@@ -460,8 +574,7 @@ impl Active {
         let Some(running) = self.units[live.unit].as_mut() else { return Detach::Failed };
         let seat = self.devices.iter().find(|seat| seat.device == device && live.attached);
         for &source in seat.map_or(&[][..], |seat| &seat.sources) {
-            let result = running.unit.detach(&mut running.registers, &mut running.pages, Source(source), live.number);
-            if let Err(error) = result {
+            if let Err(error) = running.detach(Source(source), live.number) {
                 let (s, b, d, f) = device;
                 crate::println!("IOMMU: {s:04x}:{b:02x}:{d:02x}.{f} not confirmed as detached: {error:?}");
                 return Detach::Failed;
@@ -541,15 +654,19 @@ pub fn message(device: Address, old: (u64, u16)) -> Option<(u64, u16)> {
     let mut active = ACTIVE.lock();
     let Some(Active { units, devices, .. }) = active.as_mut() else { return Some(old) };
     let Some(seat) = devices.iter_mut().find(|seat| seat.device == device) else { return Some(old) };
-    let Some(running) = units[seat.unit].as_mut().filter(|running| running.unit.checks_interrupts()) else {
+    let Some(running) = units[seat.unit].as_mut().filter(|running| running.checks_interrupts()) else {
         return Some(old);
     };
     let vector = old.1 as u8;
     // First, so that `silence` also takes back what only came half the way.
     seat.interrupt = Some(vector);
-    let interrupt = Interrupt { vector, cpu: (old.0 >> 12) as u8, level: false, from: routes::senders(&seat.sources) };
-    // Section 5.1.2.2. The data is not used.
-    running.allow(interrupt).then_some((0xfee0_0010 | u64::from(vector) << 5, 0))
+    let new = match running.format() {
+        // Section 5.1.2.2. The data is not used.
+        Format::Intel => (0xfee0_0010 | u64::from(vector) << 5, 0),
+        // The unit takes the entry's number from the vector's place (section 2.2.5).
+        Format::Amd => old,
+    };
+    running.allow(&seat.sources, vector, (old.0 >> 12) as u8, false).then_some(new)
 }
 
 /// Take a device's interrupt from it.
@@ -559,7 +676,7 @@ pub fn silence(device: Address) {
     let Some(seat) = devices.iter_mut().find(|seat| seat.device == device) else { return };
     if let Some(vector) = seat.interrupt.take()
         && let Some(running) = units[seat.unit].as_mut()
-        && let Err(error) = running.unit.disallow(&mut running.registers, &mut running.pages, vector)
+        && let Err(error) = running.disallow(&seat.sources, vector)
     {
         // The vector stays with the device until reboot, and nobody listens to it.
         let (s, b, d, f) = device;
@@ -575,9 +692,31 @@ pub fn pin(chip: usize, vector: u8, level: bool, cpu: u32) -> Option<u32> {
         Some((active.units[unit].as_mut()?, source))
     });
     let Some((running, source)) = checked else { return Some(cpu << 24) };
-    let interrupt = Interrupt { vector, cpu: u8::try_from(cpu).ok()?, level, from: Senders::One(source) };
-    // Section 5.1.5.1.
-    running.allow(interrupt).then_some(u32::from(vector) << 17 | 1 << 16)
+    let high = match running.format() {
+        // Section 5.1.5.1.
+        Format::Intel => u32::from(vector) << 17 | 1 << 16,
+        Format::Amd => cpu << 24,
+    };
+    running.allow(&[source], vector, u8::try_from(cpu).ok()?, level).then_some(high)
+}
+
+/// Must the kernel tell an I/O APIC itself that an interrupt that goes by level has been handled?
+/// The CPU's own message does not always reach it when AMD's units have rewritten the interrupt.
+pub fn ends_by_hand(chip: usize) -> bool {
+    let active = ACTIVE.lock();
+    let unit = active.as_ref().and_then(|active| active.units[active.chips.get(chip).copied()??.0].as_ref());
+    unit.is_some_and(|running| running.format() == Format::Amd)
+}
+
+/// Are the device's interrupts checked, and does its unit use AMD's format?
+#[cfg(feature = "selftest")]
+pub fn checks(device: Address) -> (bool, bool) {
+    let active = ACTIVE.lock();
+    let unit = active.as_ref().and_then(|active| {
+        let seat = active.devices.iter().find(|seat| seat.device == device)?;
+        active.units[seat.unit].as_ref()
+    });
+    unit.map_or((false, false), |running| (running.checks_interrupts(), running.format() == Format::Amd))
 }
 
 /// Another device behind the same unit.
@@ -614,8 +753,7 @@ fn watch() {
             for (index, running) in active.units.iter_mut().enumerate() {
                 let Some(running) = running else { continue };
                 let devices = &active.devices;
-                // More than the unit had room for makes no difference here.
-                running.unit.faults(&mut running.registers, |fault| {
+                running.faults(|fault| {
                     let owner = devices.iter().find(|seat| seat.unit == index && seat.sources.contains(&fault.source.0));
                     let number = fault.source.0;
                     let device = owner.map_or((0, (number >> 8) as u8, (number >> 3) as u8 & 31, number as u8 & 7), |seat| seat.device);
@@ -631,7 +769,7 @@ fn watch() {
             let (s, b, d, f) = device;
             if lines < LINES {
                 lines += 1;
-                if fault.interrupt() {
+                if fault.interrupt {
                     crate::println!(
                         "IOMMU: stopped {s:04x}:{b:02x}:{d:02x}.{f} from sending an interrupt (reason {})",
                         fault.reason

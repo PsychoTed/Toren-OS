@@ -46,7 +46,7 @@ The reasons are in [docs/DESIGN.md](docs/DESIGN.md).
 |🟡|**Post-quantum cryptography**|Disk encryption uses only 256-bit symmetric keys, which no known quantum attack breaks. Signatures and network (SLH-DSA, ML-DSA, ML-KEM) are planned|
 |🟡|**Verified boot and signed updates**|A running Toren installs only update files with two right signatures. Verified boot is planned for 0.8|
 |⬜|**Snapshots to roll back to**|Built and tested in the file system library, not usable in Toren yet|
-|🟡|**Device isolation (IOMMU)**|Intel: a device reaches only its driver's memory, tried in QEMU. AMD and interrupts are left|
+|🟡|**Device isolation (IOMMU)**|Intel and AMD: a device reaches only its driver's memory and sends only its own interrupt. Tried in QEMU, not on real computers|
 
 **[The full list, with the limits of each one](docs/SECURITY_MODEL.md#protections-what-exists-today)** ·
 [Threat model](docs/THREAT_MODEL.md) · [Report a vulnerability](SECURITY.md)
