@@ -263,12 +263,13 @@ stack; the largest single frame is 1.2 KiB (release build, 2026-12-22).
 `fetch` shows a page over HTTP or HTTPS for the shell command of that name. It has a network capability and nothing else. Two
 libraries do the work, and other programs can use them: `toren-net` speaks `net-service`'s protocol without a heap, and
 `toren-web` opens a connection to a web server, with `toren-tls` ([ADR-0059](../docs/adr/0059-tls-for-programs.md)) for `https`, and gets one whole answer with `get`.
+`toren-flatpak` reads Flatpak repositories such as Flathub, and checks the signature and every checksum ([ADR-0065](../docs/adr/0065-an-app-library-with-flathub.md)). It does not fetch or write anything itself, and no program uses it yet.
 `toren-weather` is the weather in a town, for `apps/weather` and later for the desktop's panel, with a file for each weather service and
 the list of towns (`src/towns.txt`, made by `tools/towns.py`). The feature
 `test-authority` is only for the QEMU case `usb-net` (`make test-fetch`).
 
 ```text
-cargo test --locked --manifest-path user/Cargo.toml -p toren-net -p toren-tls -p toren-web -p toren-weather
+cargo test --locked --manifest-path user/Cargo.toml -p toren-net -p toren-tls -p toren-web -p toren-weather -p toren-flatpak
 ```
 
 ## Driver VM

@@ -26,6 +26,7 @@ members = [
     "toren-net",
     "toren-tls",
     "toren-update", "updater",
+    "toren-flatpak",
     "toren-web",
     "toren-weather",
     "settings-server",
