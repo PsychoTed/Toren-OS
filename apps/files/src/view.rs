@@ -9,8 +9,8 @@ use crate::ids;
 use alloc::vec;
 use alloc::vec::Vec;
 use toren_gui::app::{
-    Align, Element, EntryKind, Length, MsgId, Role, SCROLL_BAR, SemanticRole, Text, button, column,
-    label, list, region, row,
+    Align, Element, EntryKind, Length, MsgId, Role, SCROLL_BAR, SemanticRole, SystemLock, Text,
+    button, column, label, list, region, row,
 };
 
 const SIDEBAR: u32 = 176;
@@ -131,6 +131,23 @@ fn commands(files: &Files) -> Element<'_, Msg> {
                 Msg::Empty,
             ),
         ]);
+    }
+    if files.looking() {
+        return match files.lock {
+            SystemLock::Locked => {
+                command_row(&[(ids::SYSTEM_UNLOCK, files.may_unlock(), Msg::Unlock)])
+            }
+            SystemLock::Waits(_) => command_row(&[(ids::CANCEL, true, Msg::Lock)]),
+            SystemLock::Unlocked(_) => command_row(&[
+                (ids::REPLACE, files.may_replace(), Msg::Replace),
+                (
+                    ids::RESTORE_ORIGINAL,
+                    files.may_restore_original(),
+                    Msg::RestoreOriginal,
+                ),
+                (ids::LOCK_NOW, true, Msg::Lock),
+            ]),
+        };
     }
     let ready = files.ready();
     let chosen = files.chosen().is_some();
@@ -259,7 +276,12 @@ fn folder(files: &Files) -> Element<'_, Msg> {
             (&thrown.entry, was_in)
         } else {
             let entry = &files.entries[index];
-            (entry, format::kind(entry))
+            let kind = match files.changed(&entry.name) {
+                Some(true) => Text::id(ids::KIND_OWN),
+                Some(false) => Text::id(ids::KIND_OWN_ASIDE),
+                None => format::kind(entry),
+            };
+            (entry, kind)
         };
         let folder = entry.kind == EntryKind::Folder;
         let cell = |text: Text, width: u32, align: Align| {
@@ -394,6 +416,12 @@ fn answer(files: &Files) -> Element<'_, Msg> {
                 0 if trash => Text::id(ids::TRASH_IS_EMPTY),
                 0 if files.looking() => Text::id(ids::SYSTEM_EMPTY),
                 0 => Text::id(ids::EMPTY),
+                _ if files.looking() && files.lock != SystemLock::Locked => match files.lock {
+                    SystemLock::Unlocked(seconds) => {
+                        Text::id(ids::SYSTEM_OPEN).with("n", i64::from(seconds.div_ceil(60)))
+                    }
+                    _ => Text::id(ids::SYSTEM_WAITS),
+                },
                 count if files.looking() => Text::id(ids::SYSTEM_ITEMS).with("n", count as i64),
                 count => Text::id(ids::ITEMS).with("n", count as i64),
             };

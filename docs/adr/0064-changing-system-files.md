@@ -66,9 +66,9 @@ Settings, saved passwords, the powerbox's records and other apps' private data a
    but not what comes after them. The password is typed only in the view that the key opens.
 3. The view says who asks, what becomes possible, for how long, and what does not work with Secure Boot. Then the password.
 4. `tfs-server` checks the password against the disk's key slots, with the same slow Argon2id as at start. No other
-   program sees it, and it is not kept. After five wrong tries it waits a minute, longer each time.
+   program than the view and `tfs-server` sees it, and it is not kept. After five wrong tries it waits a minute, longer each time.
 5. `tfs-server` takes the snapshot (section 4). If that fails, for example because the disk is full, nothing is unlocked.
-6. The powerbox gives Files, and only that running Files, a grant to write in `/system`.
+6. `tfs-server` opens `/system` for the grant that asked: Files' own right to the home, in that running Files.
 
 The grant ends after **10 minutes**, when the user presses "Lock now", when the screen is locked, when Files closes, and at restart.
 `tfs-server` ends it by its own clock, so a hung powerbox cannot keep it open. While it lasts, the panel shows an open lock that no window
@@ -102,9 +102,11 @@ original is used, until the user has chosen. Otherwise an old copy of a file cou
    The first snapshot makes the volume.
 3. Files in `system-local` and the lookup, with "Restore the original" and the boot menu entry. Built in
    `tfs-server`: change, restore, list and setting aside after an update. The word
-   `original` on the boot line leaves the changes out. Left: its menu entry (with step 4, as before that there is nothing to leave out), the desktop using
-   the changed files, and the commands in Files.
-4. The unlock, for data files.
+   `original` on the boot line leaves the changes out. The boot menu has the entry. Left: the desktop using the changed files, and ignoring the
+   changes by itself after two failed starts.
+4. The unlock, for data files. Built in `tfs-server`: the question, the password, the waits, the snapshot and the ten
+   minutes. The view behind Ctrl+Alt+Del and the commands in Files are built. Left: the open lock in the
+   panel, "Undo all changes since ...", and the names of changed files in the system log.
 
 Nothing can be changed before step 4, and step 4 does not come before 2 and 3.
 
@@ -115,11 +117,12 @@ Nothing can be changed before step 4, and step 4 does not come before 2 and 3.
 - Whoever knows the password can change the system. The password already opens all files, so this gives nobody a new way in,
   but it does make a stolen password able to leave something behind.
 - A program can still persuade a user to unlock and change a file by hand. The view's text is the only protection against that.
-- Checking the password in a running system needs a new function in the TFS library: today a password is only checked when the pool
-  is opened.
+- The password is checked in a running system by a function of its own in the TFS library, with a copy of the key slots and
+  without the pool. Files can be used while it runs.
 
 ## Open questions
 
 1. **Programs too?** Decided after the first kind has been used. A changed app would have the rights of the original, for example
    Files' right to the whole home folder.
-2. **The terminal too?** Files alone at first. The desktop's terminal runs whatever is typed or pasted into it.
+2. **A disk without a password?** One that is opened with the recovery key alone cannot be unlocked for changes yet.
+3. **The terminal too?** Files alone at first. The desktop's terminal runs whatever is typed or pasted into it.

@@ -1024,6 +1024,7 @@ dependencies = [
  "noto-sans-mono-bitmap",
  "toren-gui-proto",
  "toren-i18n",
+ "toren-keymap",
  "toren-settings",
 ]
 

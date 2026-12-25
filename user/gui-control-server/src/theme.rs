@@ -14,9 +14,11 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use libtoren::{Deadline, Endpoint, Error, Handle, Notification, clock_get};
 use toren_settings::{
-    Client, ClientError, HardwareClock, Key, Language, MAX_WATCH_NS, Palette, Scale, Status,
-    ThemeCache, Value,
+    Client, ClientError, HardwareClock, Key, Keymap, Language, MAX_WATCH_NS, Palette, Scale,
+    Status, ThemeCache, Value,
 };
+
+use toren_keymap::Layout;
 
 use crate::{connections::THEME_READY, i18n};
 
@@ -33,6 +35,20 @@ static MENU_DELAY_MS: AtomicU32 = AtomicU32::new(200);
 
 pub fn menu_delay_ns() -> u64 {
     u64::from(MENU_DELAY_MS.load(Ordering::Relaxed)) * 1_000_000
+}
+
+/// `input.keymap`, 0 while it is `Auto`: the layout that the desktop started with.
+static KEYMAP: AtomicU32 = AtomicU32::new(0);
+const SWEDISH: u32 = 1;
+const US: u32 = 2;
+
+/// The keyboard layout that the user has chosen in Settings.
+pub fn chosen_layout() -> Option<Layout> {
+    match KEYMAP.load(Ordering::Relaxed) {
+        SWEDISH => Some(Layout::Swedish),
+        US => Some(Layout::Us),
+        _ => None,
+    }
 }
 
 static LOCAL_RTC: AtomicBool = AtomicBool::new(false);
@@ -270,6 +286,14 @@ fn load(client: Client) -> Option<u64> {
     client.load_zone(deadline);
     if let Ok((Value::HardwareClock(clock), _)) = client.get(Key::HardwareClock, deadline) {
         LOCAL_RTC.store(clock == HardwareClock::Local, Ordering::Relaxed);
+    }
+    if let Ok((Value::Keymap(keymap), _)) = client.get(Key::Keymap, deadline) {
+        let raw = match keymap {
+            Keymap::Auto => 0,
+            Keymap::Swedish => SWEDISH,
+            Keymap::Us => US,
+        };
+        KEYMAP.store(raw, Ordering::Relaxed);
     }
     let language = match snapshot.language() {
         Language::Swedish => i18n::Language::Swedish,

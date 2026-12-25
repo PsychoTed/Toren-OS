@@ -19,7 +19,9 @@ USER_FEATURES=gui-control-server/test-menu-trace` (tools/app-ci.py runs it).
 7. A place that did not exist is made when it is clicked.
 8. The place System shows the volume from its root, and nothing in
    it can be changed. The home in it opens as the home.
-9. The shell walks into a folder with `cd`, and its commands start there.
+9. A file in /system/assets is replaced after a yes behind Ctrl+Alt+Del, and
+   the original comes back.
+10. The shell walks into a folder with `cd`, and its commands start there.
 
 Usage: check-files.py ISO [--screenshot PNG]
 """
@@ -86,6 +88,44 @@ def screenshot(toren, path):
         dump = os.path.join(directory, "screen.png")
         toren.qmp("screendump", {"filename": dump, "format": "png"})
         subprocess.run(["cp", dump, path], check=True)
+
+
+def change_system_file(toren, picture):
+    """From the home: replace the logo with a file of the user's, and go back to the original."""
+    command(toren, f"write /user/mine.png {TEXT}")
+    toren.key("f5")
+    toren.wait(lambda nodes: any(n.startswith("mine.png") for n in rows(nodes)))
+    toren.click(row(toren, "mine.png"))
+    toren.key("ctrl", "c")
+    toren.wait_for("Status", "“mine.png” is copied when you paste it.")
+    place(toren, "System")
+    toren.wait(lambda nodes: any(n.startswith("system") for n in rows(nodes)))
+    for name, inside in (("system", "assets"), ("assets", "logo.png")):
+        toren.click(row(toren, name))
+        toren.key("ret")
+        toren.wait(lambda nodes: any(n.startswith(inside) for n in rows(nodes)))
+    toren.click(toren.find("Button", "Change system files…"))
+    toren.wait(lambda nodes: any(n.name.startswith("Press Ctrl+Alt+Del") for n in nodes))
+    toren.key("ctrl", "alt", "delete")
+    time.sleep(3)
+    if picture:
+        screenshot(toren, picture.replace(".png", "-unlock.png"))
+    toren.key("ret")
+    toren.wait(lambda nodes: any(n.name.startswith("Unlocked for 10 more min.") for n in nodes))
+    toren.click(row(toren, "logo.png"))
+    toren.click(toren.find("Button", "Replace"))
+    toren.wait(lambda nodes: any("is now your own file" in n.name for n in nodes))
+    if TEXT not in command(toren, "cat /system/assets/logo.png"):
+        raise AssertionError("the user's file is not shown")
+    if picture:
+        screenshot(toren, picture.replace(".png", "-changed.png"))
+    toren.click(toren.find("Button", "Restore the original"))
+    toren.wait_for("Status", "“logo.png” is the original again.")
+    if TEXT in command(toren, "cat /system/assets/logo.png"):
+        raise AssertionError("the original is not back")
+    toren.click(toren.find("Button", "Lock now"))
+    toren.wait(lambda nodes: any(n.name == "Change system files…" for n in nodes))
+    print("Files: a system file is replaced after an unlock, and its original comes back")
 
 
 def main():
@@ -217,6 +257,8 @@ def main():
         toren.key("ret")
         wait_rows(toren, "Pictures")
         print("Files: System shows the volume, and changes nothing")
+
+        change_system_file(toren, args.screenshot)
 
         command(toren, "cd /tools", "/tools")
         if TEXT not in command(toren, "cat a.bin", "/tools"):

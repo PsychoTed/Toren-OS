@@ -245,7 +245,7 @@ fn launch_compositor(
     // and `settings-desktop`, the only way to write the desktop layout. The
     // managed compositor alone gets the latter, again at every restart.
     let mut grants = alloc::vec::Vec::new();
-    if grants.try_reserve_exact(7).is_err() {
+    if grants.try_reserve_exact(8).is_err() {
         display::abandon();
         return Err(StartError::NoMemory);
     }
@@ -267,7 +267,13 @@ fn launch_compositor(
         under: None,
         flags: 0,
     }));
-    let compositor = launch_display(module, "--managed", claim, &grants)?;
+    // Where its view behind Ctrl+Alt+Del hands over the password for changing system files (ADR-0064).
+    if powerbox.is_some() {
+        grants.extend(crate::fs::unlock_grant().ok());
+    }
+    // The keyboard layout, for that password: as `start_app` tells an app.
+    let args = alloc::format!("--managed {}", arch::keymap().code());
+    let compositor = launch_display(module, &args, claim, &grants)?;
     if let Some((object, module)) = powerbox {
         start_powerbox(module, object);
     }

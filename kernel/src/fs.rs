@@ -774,8 +774,10 @@ pub fn secrets_grant() -> Result<Grant<'static>, Error> {
     Ok(Grant { name: SECRETS_CAP, object: Object::Endpoint(service.secrets.clone()), rights: rights::SEND, under: Some((service.holder, service.secrets_send)), flags: 0 })
 }
 
-/// A send-only grant on the unlock endpoint, for the boot module `unlock`
-/// alone (`crate::user_shell::unlock_disk`).
+/// A send-only grant on the unlock endpoint: for the boot module `unlock`
+/// (`crate::user_shell::unlock_disk`) and for the managed compositor, whose
+/// view behind Ctrl+Alt+Del takes the password for changing system files
+/// (ADR-0064). Nobody else.
 pub fn unlock_grant() -> Result<Grant<'static>, Error> {
     start()?;
     let guard = SERVICE.lock();
