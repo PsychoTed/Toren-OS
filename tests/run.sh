@@ -287,7 +287,7 @@ make_iso() {
         cp "$LINUX_PROGRAMS"/* "$dir/boot/user/"
     fi
     [[ "$value" = @(usb_net|network_time) ]] && { cp "$LINUX_NETWORK"/* "$dir/boot/user/" || exit 2; }
-    [ "$value" = usb_net ] && { cp "$TEST_FETCH" "$dir/boot/user/fetch" || exit 2; }
+    [ "$value" = usb_net ] && { cp "$TEST_FETCH" "$dir/boot/user/fetch" && cp "$TEST_PACKAGES" "$dir/boot/user/packages" && cp "$TEST_SHELL" "$dir/boot/user/shell" || exit 2; }
     [[ "$value" = @(linux_shell|linux_wine|linux_windows|memory_full) ]] && cmdline="lang=en keymap=us"
     # The ordinary boot: the network service starts with the desktop's services.
     [[ "$value" = @(usb_net|network_time|usb_log_save|driver_vm_usb|driver_vm_wifi*) ]] && cmdline="lang=en keymap=us"
@@ -1831,6 +1831,9 @@ LINUX_DISK=$OUT/linux-disk
 LINUX_NETWORK=$OUT/linux-network
 # `fetch` for `usb-net`, which trusts an authority of toren-tls's tests. Built apart, so that no image can get it.
 TEST_FETCH=$OUT/fetch
+# `packages` for the same case, which installs from the repository of toren-flatpak's tests, and a `shell` that lets it.
+TEST_PACKAGES=$OUT/packages
+TEST_SHELL=$OUT/shell
 # Reads lines with: the file to make, the source, and the relocation model.
 linux_programs() {
     mkdir -p "$1"
@@ -1843,6 +1846,7 @@ linux_programs() {
 }
 if grep -q '^usb-net ' <<< "$selected"; then
     make --no-print-directory TEST_FETCH="$TEST_FETCH" test-fetch || { echo "The test's \`fetch\` failed to build." >&2; exit 2; }
+    make --no-print-directory TEST_PACKAGES="$TEST_PACKAGES" TEST_SHELL="$TEST_SHELL" test-packages || { echo "The test's \`packages\` failed to build." >&2; exit 2; }
 fi
 # For `update-file`: the signing tool, two keys that are made now and thrown away, and an `updater` that trusts the first.
 SIGN_UPDATE=$PWD/tools/sign-update/target/release/sign-update

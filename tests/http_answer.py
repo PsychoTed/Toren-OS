@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A web server for one question, on standard input and output: QEMU starts it for every connection to the addresses in
 tests/run.sh (`guestfwd`). With the name of a certificate in user/toren-tls/tests/certificates it speaks TLS (OpenSSL's).
-`/long` is a long page, `/records` one of some TLS records, `/cut` ends without the end that TLS has, any other path gets a short page with what the client sent."""
+`/long` is a long page, `/records` one of some TLS records, `/cut` ends without the end that TLS has, what is in `/repository/` are files, any other path gets a short page with what the client sent."""
 import os
 import ssl
 import sys
@@ -12,6 +12,7 @@ from pathlib import Path
 # that the window closes and opens. `/records` is three TLS records: Toren's console takes most of the test's time.
 PAGES = {"/long": 150, "/records": 40}
 
+REPOSITORY = Path(__file__).resolve().parent.parent / "user/toren-flatpak/tests"
 CERTIFICATES = Path(__file__).resolve().parent.parent / "user/toren-tls/tests/certificates"
 
 
@@ -76,14 +77,36 @@ class Encrypted(Plain):
         super().write(self.leaves.read())
 
 
-def main():
-    client = Encrypted(sys.argv[1]) if sys.argv[1:] else Plain()
+def files(client, path):
+    """The repository of toren-flatpak's tests, one file after the other over the same connection."""
+    while True:
+        file = (REPOSITORY / path.lstrip("/")).resolve()
+        found = file.is_relative_to(REPOSITORY / "repository") and file.is_file()
+        body = file.read_bytes() if found else b"not here"
+        client.write(b"HTTP/1.1 %s\r\nContent-Length: %d\r\n\r\n" % (b"200 OK" if found else b"404 Not Found", len(body)) + body)
+        if not (head := question(client)):
+            return
+        path = head.split(b" ")[1].decode()
+
+
+def question(client):
+    """What the client asks, or nothing if it has hung up."""
     head = b""
     while not head.endswith(b"\r\n\r\n"):
         data = client.read()
         if not data:
-            return 1
+            return b""
         head += data
+    return head
+
+
+def main():
+    client = Encrypted(sys.argv[1]) if sys.argv[1:] else Plain()
+    if not (head := question(client)):
+        return 1
+    if head.startswith(b"GET /repository/"):
+        files(client, head.split(b" ")[1].decode())
+        return 0
     lines = head.decode("latin-1").split("\r\n")
     if count := PAGES.get(lines[0].removeprefix("GET ").removesuffix(" HTTP/1.0")):
         body = "".join(f"{number:05} {'x' * 1000}\n" for number in range(count)) + "the end\n"
