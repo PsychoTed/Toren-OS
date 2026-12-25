@@ -7,8 +7,8 @@ use crate::calls::{Reply, int};
 use crate::file_calls::{HERE, created};
 use crate::files::{Hold, Object, Open};
 use crate::{
-    Address, Connect, Connection, End, Errno, Files, Flow, Host, HostError, Kind, Listener,
-    MAX_MESSAGE, Passed, Peer, Pipe, Pipes, Process, Source, WINDOW_SERVER,
+    Address, BUS, Connect, Connection, End, Errno, Files, Flow, Host, HostError, Kind, Listener,
+    MAX_MESSAGE, Passed, Peer, Pipe, Pipes, Process, Server, Source, WINDOW_SERVER,
 };
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -355,7 +355,9 @@ impl Process {
         let address = if let [0, name @ ..] = &*name {
             Address::Name(name.to_vec())
         } else if *name == *WINDOW_SERVER {
-            Address::WindowServer
+            Address::Server(Server::Windows)
+        } else if *name == *BUS {
+            Address::Server(Server::Bus)
         } else {
             let found = self.find(host, HERE, &name, true)?;
             let (node, metadata) = found.node.ok_or(Errno::ENOENT)?;

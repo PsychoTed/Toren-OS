@@ -331,12 +331,23 @@ pub enum Address {
     File(Node),
     /// Any bytes, an abstract name. The programs of one world share these names.
     Name(Vec<u8>),
-    /// The host's window server, which programs find at [`WINDOW_SERVER`]. Only the host itself binds it.
-    WindowServer,
+    /// Only the host itself binds these.
+    Server(Server),
 }
 
-/// Where programs connect to for windows (Wayland), if the host has them. It is no file.
+/// What the host itself answers for, if it has it. Neither is a file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Server {
+    /// For windows (Wayland), at [`WINDOW_SERVER`].
+    Windows,
+    /// Where programs find each other (D-Bus), at [`BUS`].
+    Bus,
+}
+
+/// Where programs connect to [`Server::Windows`].
 pub const WINDOW_SERVER: &[u8] = b"/run/wayland-0";
+/// Where programs connect to [`Server::Bus`], as in Flatpak. Not where a program would put a bus of its own.
+pub const BUS: &[u8] = b"/run/flatpak/bus";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ListenerState {

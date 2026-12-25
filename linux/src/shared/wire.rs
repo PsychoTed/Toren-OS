@@ -10,8 +10,8 @@ use crate::{
     About, Address, Children, Connect, Connection, Counter, CounterState, Detail, End, Entry,
     FileEvent, Flow, HostError, Info, Kind, Known, Listener, ListenerState, Lock, LockOwner,
     Metadata, News, Node, OpenFile, OpenState, Opened, PairChange, PairNumber, PairState, Passed,
-    Peer, Pipe, PipeState, Session, Side, Source, Status, Stream, Target, Terminal, Timer, Watcher,
-    WatcherState,
+    Peer, Pipe, PipeState, Server, Session, Side, Source, Status, Stream, Target, Terminal, Timer,
+    Watcher, WatcherState,
 };
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -256,7 +256,8 @@ variants! {
         0 Terminal(0: terminal) 1 Size(0: size) 2 Locked(0: locked) 3 Stopped(0: stopped)
         4 Owner(session: session, foreground: foreground) 5 DropInput 6 DropOutput 7 NoOwner
     }
-    Address { 0 File(0: node) 1 Name(0: name) 2 WindowServer }
+    Address { 0 File(0: node) 1 Name(0: name) 2 Server(0: server) }
+    Server { 0 Windows 1 Bus }
     Connect { 0 Done(0: connection) 1 Full(0: listener, 1: changes) }
     Target { 0 Process(0: pid) 1 Group(0: group) 2 Others }
     Children { 0 Any 1 Process(0: pid) 2 Group(0: group) }

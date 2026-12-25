@@ -2,7 +2,7 @@
 
 use super::confined;
 use super::memory::{Memories, Memory, is_in_memory};
-use super::windows::Windows;
+use super::servers::Servers;
 use super::wire::{Call, Wire};
 use crate::files::Hold;
 use crate::pair_calls;
@@ -63,7 +63,7 @@ pub struct Group<F, M> {
     capabilities: usize,
     /// What happened since [`Group::find_news`].
     pub(super) touched: Vec<Touched>,
-    pub(super) windows: Windows,
+    pub(super) servers: Servers,
 }
 
 #[derive(Default)]
@@ -336,7 +336,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             next_process: 1,
             capabilities: usize::MAX,
             touched: Vec::new(),
-            windows: Windows::default(),
+            servers: Servers::default(),
         }
     }
 
@@ -902,7 +902,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 pipes.take_rings(counter, now).put(out);
             }
             Call::Bind { address, flow } => {
-                if address == Address::WindowServer {
+                if matches!(address, Address::Server(_)) {
                     return Err(BadRequest);
                 }
                 let listener = pipes.bind(address, flow);

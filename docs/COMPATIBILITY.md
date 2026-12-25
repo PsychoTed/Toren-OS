@@ -207,6 +207,18 @@ link from one to another gets `EXDEV`. At every start the runtime makes what is 
 `/bin`, `/lib` and so on into `/usr`, a user in `/etc/passwd`, a `machine-id` that is another one in each app, and a link in
 `/etc` to each of the runtime's settings. It reaches the internet only if it says that it wants to (`shared=network`).
 
+Each app also has **a session bus of its own** (D-Bus, `linux/bus`), at `/run/flatpak/bus` as in Flatpak. KDE's programs end at once
+without one. The service that the app's processes share answers for it, like for the window server, but without a thread of
+its own: it never waits for anything. It is written from the D-Bus specification, and its tests ask `dbus-daemon` the same things and compare the answers.
+Only the app's own processes are on it, so nothing outside the app can be reached through it, and it has no rules about who may do what. It differs from
+`dbus-daemon` in this:
+
+* It passes no open files from one program to another, and says so when a program asks.
+* An answer to a call that nobody made goes nowhere.
+* It starts no services, and nobody sees what the others say to each other (`dbus-monitor`).
+* There are no portals on it (for example to open files of the user) and no service for notifications or settings. An app that asks gets the usual error (`ServiceUnknown`).
+* A program that leaves more than 8 MiB unread loses its connection, and no message is longer than 4 MiB.
+
 * A file that is removed or replaced while a program has it open stays until it is closed. Until then it
   lies in `/config/unlinked`, which nobody can open, and which is emptied (except for the list of sockets below) when the disk is mounted.
 * Changes are visible to others at once, and are saved after at most a second or a megabyte, when
@@ -268,7 +280,7 @@ a new flower for each click), `weston-smoke` (smoke that follows the mouse) and 
 | KeePassXC | Qt 5 | its first window |
 | mpv, with `--vo=wlshm` | Wayland alone | plays a video, without sound |
 
-None was tried on a real computer yet. They warn that there is no session bus (D-Bus) and no graphics card, and go on without. Known differences:
+None was tried on a real computer yet. They warn that there is no session bus (D-Bus), which only installed apps have, and no graphics card, and go on without. Known differences:
 
 * At most four windows of Linux programs at a time, all programs together. The next one is closed at once, and the terminal says why.
 * What is transparent is black.

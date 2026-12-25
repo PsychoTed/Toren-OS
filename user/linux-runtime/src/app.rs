@@ -37,6 +37,8 @@ pub const ENVIRONMENT: &[&[u8]] = &[
     b"QT_PLUGIN_PATH=/app/lib/plugins:/usr/share/runtime/lib/plugins",
     b"QML2_IMPORT_PATH=/app/lib/qml",
     b"QT_QPA_PLATFORM=wayland",
+    // `BUS`. A bus of the app's own, which only its processes reach.
+    b"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/flatpak/bus",
     b"GSK_RENDERER=cairo",
     b"GSETTINGS_BACKEND=memory",
     b"LANG=C.UTF-8",

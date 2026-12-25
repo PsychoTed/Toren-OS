@@ -261,7 +261,7 @@ impl Shared {
 
     /// Nobody can have done anything that this program can see.
     pub fn is_alone(&self) -> bool {
-        self.alone && !self.member.has_windows()
+        self.alone && !self.member.has_servers()
     }
 
     pub fn link(&mut self) -> &mut Link {

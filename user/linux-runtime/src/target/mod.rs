@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+mod bus;
 mod enter;
 mod heap;
 mod host;

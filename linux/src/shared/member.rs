@@ -52,8 +52,8 @@ pub struct Member<C> {
     own: BTreeMap<OpenFile, (OpenState, usize)>,
     /// For new threads.
     numbers: Range<u32>,
-    /// A program here has connected to the window server, which can answer at any time.
-    windows: bool,
+    /// A program here has connected to one of the host's servers, which can answer at any time.
+    servers: bool,
     /// A pseudoterminal may have sent a signal to the program itself.
     typed: bool,
     /// A program may watch files.
@@ -79,7 +79,7 @@ impl<C: Channel> Member<C> {
             lenders: Vec::new(),
             own: BTreeMap::new(),
             numbers: 0..0,
-            windows: false,
+            servers: false,
             typed: false,
             // Until an answer says that nobody does.
             watched: true,
@@ -92,9 +92,9 @@ impl<C: Channel> Member<C> {
         }
     }
 
-    /// Whether the window server may do something that the programs here wait for.
-    pub fn has_windows(&self) -> bool {
-        self.windows
+    /// Whether one of the host's servers may do something that the programs here wait for.
+    pub fn has_servers(&self) -> bool {
+        self.servers
     }
 
     /// Whether this program did something since the last call that can make a terminal send it a signal.
@@ -808,7 +808,7 @@ impl<C: Channel> Pipes for Member<C> {
     }
 
     fn connect(&mut self, address: &Address, flow: Flow, from: Peer) -> Result<Connect, HostError> {
-        self.windows |= *address == Address::WindowServer;
+        self.servers |= matches!(address, Address::Server(_));
         let address = address.clone();
         self.ask(&Call::Connect {
             address,
