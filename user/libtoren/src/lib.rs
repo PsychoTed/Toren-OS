@@ -4,7 +4,7 @@
 pub mod dma;
 pub mod hwlog;
 mod ipc;
-#[cfg(all(any(toren, test), target_arch = "x86_64"))]
+#[cfg(all(any(toren, target_os = "none", test), target_arch = "x86_64"))]
 mod mem;
 pub mod startup;
 mod sys;

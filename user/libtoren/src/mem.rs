@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! What the compiler expects from a C library: `memcpy` and its relatives. A program that is built with SSE
-//! (ADR-0060) has a target with an operating system, where Rust does not bring them. In assembly, because the
-//! compiler would turn a loop into a call of the same function.
+//! What the compiler expects from a C library: `memcpy` and its relatives. Rust's own for a target without an
+//! operating system start with up to three `rep` instructions, 15 to 30 ns even for one byte. A program that is
+//! built with SSE (ADR-0060) has a target where Rust brings none. In assembly, because the compiler would turn a
+//! loop into a call of the same function, and without SSE, which most of our programs may not use.
 
 /// `$name!("memcpy")` is the name of the symbol.
 macro_rules! define {
@@ -17,34 +18,35 @@ macro_rules! define {
             concat!(".global ", $name!("memset")),
             concat!(".global ", $name!("memcmp")),
             concat!(".global ", $name!("bcmp")),
-            // Up to 32 bytes: all is read before anything is written, so the two may overlap.
             concat!($name!("memmove"), ":"),
+            // Forwards, unless the target begins inside the source.
             "mov rax, rdi",
             "sub rax, rsi",
-            "cmp rdx, 32",
-            "jbe 20f",
-            // Forwards, unless the target begins inside the source.
             "cmp rax, rdx",
             "jae 20f",
+            "cmp rdx, 16",
+            "jbe 20f",
             "mov rax, rdi",
-            "std",
-            "lea rdi, [rdi + rdx - 8]",
-            "lea rsi, [rsi + rdx - 8]",
-            "mov rcx, rdx",
-            "shr rcx, 3",
-            "rep movsq",
-            "add rdi, 7",
-            "add rsi, 7",
-            "mov ecx, edx",
-            "and ecx, 7",
-            "rep movsb",
-            "cld",
+            // Backwards, 16 bytes at a time. The first 16 are read before anything is written.
+            "mov r8, [rsi]",
+            "mov r9, [rsi + 8]",
+            "19:",
+            "mov rcx, [rsi + rdx - 8]",
+            "mov r10, [rsi + rdx - 16]",
+            "mov [rdi + rdx - 8], rcx",
+            "mov [rdi + rdx - 16], r10",
+            "sub rdx, 16",
+            "cmp rdx, 16",
+            "ja 19b",
+            "mov [rdi], r8",
+            "mov [rdi + 8], r9",
             "ret",
             concat!($name!("memcpy"), ":"),
             "20:",
             "mov rax, rdi",
             "cmp rdx, 16",
-            "jae 21f",
+            "ja 21f",
+            // Up to 16 bytes: all is read before anything is written, so the two may overlap.
             "cmp edx, 8",
             "jae 22f",
             "cmp edx, 4",
@@ -75,60 +77,150 @@ macro_rules! define {
             "mov [rdi + rdx - 8], r8",
             "ret",
             "21:",
-            "cmp rdx, 32",
+            "cmp rdx, 512",
             "ja 25f",
-            "movups xmm0, [rsi]",
-            "movups xmm1, [rsi + rdx - 16]",
-            "movups [rdi], xmm0",
-            "movups [rdi + rdx - 16], xmm1",
+            // 16 bytes at a time. The last 16 are read before anything is written.
+            "mov r8, [rsi + rdx - 16]",
+            "mov r9, [rsi + rdx - 8]",
+            "lea rcx, [rdx - 1]",
+            "and ecx, -16",
+            "add rsi, rcx",
+            "lea r11, [rdi + rcx]",
+            "neg rcx",
+            "26:",
+            "mov rdi, [rsi + rcx]",
+            "mov r10, [rsi + rcx + 8]",
+            "mov [r11 + rcx], rdi",
+            "mov [r11 + rcx + 8], r10",
+            "add rcx, 16",
+            "jne 26b",
+            "mov [rax + rdx - 16], r8",
+            "mov [rax + rdx - 8], r9",
             "ret",
+            // Long: whole words if both start at one, which is quick on every processor. If they do not, only
+            // `movsb` is quick, and only on those that say so (ERMS).
             "25:",
+            "mov ecx, edi",
+            "or ecx, esi",
+            "test cl, 7",
+            "jne 27f",
+            "mov rcx, rdx",
+            "shr rcx, 3",
+            "rep movsq",
+            "and edx, 7",
+            "27:",
             "mov rcx, rdx",
             "rep movsb",
             "ret",
             concat!($name!("memset"), ":"),
-            "mov r8, rdi",
-            "mov eax, esi",
-            "mov rcx, rdx",
-            "rep stosb",
+            "mov rax, rdi",
+            "movzx ecx, sil",
+            "movabs r8, 0x0101010101010101",
+            "imul r8, rcx",
+            "cmp rdx, 16",
+            "ja 31f",
+            "cmp edx, 8",
+            "jae 32f",
+            "cmp edx, 4",
+            "jae 33f",
+            "test edx, edx",
+            "je 34f",
+            "mov [rdi], cl",
+            "mov [rdi + rdx - 1], cl",
+            "shr rdx, 1",
+            "mov [rdi + rdx], cl",
+            "34:",
+            "ret",
+            "33:",
+            "mov [rdi], r8d",
+            "mov [rdi + rdx - 4], r8d",
+            "ret",
+            "32:",
+            "mov [rdi], r8",
+            "mov [rdi + rdx - 8], r8",
+            "ret",
+            "31:",
+            "mov [rdi + rdx - 16], r8",
+            "mov [rdi + rdx - 8], r8",
+            "cmp rdx, 512",
+            "ja 35f",
+            "lea rcx, [rdx - 1]",
+            "and ecx, -16",
+            "36:",
+            "mov [rdi + rcx - 16], r8",
+            "mov [rdi + rcx - 8], r8",
+            "sub ecx, 16",
+            "jne 36b",
+            "ret",
+            // Whole words from the first one inside.
+            "35:",
+            "mov [rdi], r8",
+            "lea rcx, [rdi + rdx]",
+            "add rdi, 7",
+            "and rdi, -8",
+            "sub rcx, rdi",
+            "shr rcx, 3",
+            "mov rdx, rax",
             "mov rax, r8",
+            "rep stosq",
+            "mov rax, rdx",
             "ret",
             concat!($name!("bcmp"), ":"),
             concat!($name!("memcmp"), ":"),
             "xor ecx, ecx",
-            // Eight at a time as long as they are equal.
-            "26:",
+            // 32, then 8 at a time as long as they are equal.
+            "sub rdx, 32",
+            "jb 45f",
+            "44:",
+            "mov rax, [rdi + rcx]",
+            "mov r8, [rdi + rcx + 8]",
+            "mov r9, [rdi + rcx + 16]",
+            "mov r10, [rdi + rcx + 24]",
+            "xor rax, [rsi + rcx]",
+            "xor r8, [rsi + rcx + 8]",
+            "xor r9, [rsi + rcx + 16]",
+            "xor r10, [rsi + rcx + 24]",
+            "or rax, r8",
+            "or r9, r10",
+            "or rax, r9",
+            "jne 45f",
+            "add rcx, 32",
+            "cmp rcx, rdx",
+            "jbe 44b",
+            "45:",
+            "add rdx, 32",
+            "41:",
             "lea r8, [rcx + 8]",
             "cmp r8, rdx",
-            "ja 27f",
+            "ja 42f",
             "mov rax, [rdi + rcx]",
             "cmp rax, [rsi + rcx]",
-            "jne 27f",
+            "jne 42f",
             "mov rcx, r8",
-            "jmp 26b",
-            "27:",
+            "jmp 41b",
+            "42:",
             "cmp rcx, rdx",
-            "jae 28f",
+            "jae 43f",
             "movzx eax, byte ptr [rdi + rcx]",
             "movzx r8d, byte ptr [rsi + rcx]",
             "inc rcx",
             "sub eax, r8d",
-            "je 27b",
+            "je 42b",
             "ret",
-            "28:",
+            "43:",
             "xor eax, eax",
             "ret",
         );
     };
 }
 
-#[cfg(toren)]
+#[cfg(not(test))]
 macro_rules! real {
     ($name:literal) => {
         $name
     };
 }
-#[cfg(toren)]
+#[cfg(not(test))]
 define!(real);
 // Rust's `alloc` for this target could unwind and names these. A panic ends our programs instead.
 #[cfg(toren)]
@@ -162,7 +254,7 @@ mod tests {
 
     /// Lengths around every branch, and some long ones.
     fn len() -> impl Strategy<Value = usize> {
-        prop_oneof![0..70usize, 0..5000usize]
+        prop_oneof![0..70usize, 480..540usize, 0..5000usize]
     }
 
     proptest! {
