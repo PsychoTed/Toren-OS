@@ -183,6 +183,8 @@ pub struct Process {
     pub(crate) umask: u16,
     /// What it says about its rights, which are always the same.
     pub(crate) rights: Rights,
+    /// The first program of the namespace whose numbers it uses, 0 if that is the one in which all are.
+    pub(crate) first: u32,
     /// The program's path (`/proc/self/exe`).
     pub(crate) name: Vec<u8>,
     /// Its arguments, as [`About::args`](crate::About).
@@ -450,6 +452,7 @@ impl Process {
             folder,
             umask: 0o022,
             rights: Rights::default(),
+            first: 0,
             name: program.name.into(),
             args: joined(program.args),
             thread: Thread::new(config.pid, crate::calls::short_name(program.name)),
@@ -725,13 +728,13 @@ impl Process {
             nr::__NR_getcpu => self.getcpu(host, a, b),
             nr::__NR_getrusage => self.getrusage(host, a, b),
             nr::__NR_times => self.times(host, a),
-            nr::__NR_getpid => Ok(u64::from(self.config.pid)),
-            nr::__NR_gettid => Ok(u64::from(self.thread.number)),
+            nr::__NR_getpid => Ok(self.shown(self.config.pid).into()),
+            nr::__NR_gettid => Ok(self.shown(self.thread.number).into()),
             nr::__NR_set_tid_address => {
                 self.thread.clear = a;
                 Ok(u64::from(self.thread.number))
             }
-            nr::__NR_getppid => Ok(host.processes().parent().into()),
+            nr::__NR_getppid => Ok(self.shown(host.processes().parent()).into()),
             nr::__NR_getpgrp => self.getpgid(host, 0),
             nr::__NR_getpgid => self.getpgid(host, a),
             nr::__NR_setpgid => self.setpgid(host, a, b),

@@ -24,6 +24,21 @@ const PRCTL: usize = 157;
 const UNSHARE: usize = 272;
 const SECCOMP: usize = 317;
 const NEWUSER: usize = 0x1000_0000;
+const KILL: usize = 62;
+const TGKILL: usize = 234;
+const SIGACTION: usize = 13;
+const SETPGID: usize = 109;
+const SETSID: usize = 112;
+const GETPGID: usize = 121;
+const GETSID: usize = 124;
+const PIPE: usize = 293;
+const CLOSE: usize = 3;
+const WNOHANG: usize = 1;
+const SIGABRT: usize = 6;
+const SIGKILL: usize = 9;
+const SIGTERM: usize = 15;
+const SIGSTOP: usize = 19;
+const SIGTSTP: usize = 20;
 const NEWNS: usize = 0x2_0000;
 const NEWPID: usize = 0x2000_0000;
 const NEWNET: usize = 0x4000_0000;
@@ -112,7 +127,11 @@ fn child(what: &str, number: usize, flags: usize, run: impl FnOnce()) {
 }
 
 fn refused() {
-    for (name, flag) in [("NEWNS", NEWNS), ("NEWPID", NEWPID), ("NEWNET", NEWNET)] {
+    for (name, flag) in [
+        ("NEWNS", NEWNS),
+        ("NEWNET", NEWNET),
+        ("both", NEWPID | NEWNET),
+    ] {
         child(name, CLONE, NEWUSER | flag | SIGCHLD, || {
             println!("a lock that is none")
         });
@@ -125,6 +144,148 @@ fn refused() {
     });
     show!("seccomp", SECCOMP, 1, 1, 0);
     show!("PR_SET_SECCOMP", PRCTL, 22, 2, 0);
+}
+
+/// Wait for any child. Its number is only for the first of the namespace always the same.
+fn wait(options: usize) -> (isize, u32) {
+    let mut status = 0u32;
+    let pid = call(
+        WAIT4,
+        [usize::MAX, (&raw mut status) as usize, options, 0, 0, 0],
+    );
+    (pid, status)
+}
+
+fn numbers() {
+    let ids = [("pid", 39), ("tid", 186), ("parent", 110), ("group", 111)];
+    println!(
+        "{:?}",
+        ids.map(|(name, number)| (name, call(number, [0; 6])))
+    );
+}
+
+extern "C" fn caught(signal: i32) {
+    println!("caught {signal}");
+}
+
+/// Programs in a namespace with numbers of its own. `outside` cannot be named there.
+fn own_numbers(outside: usize, user: isize) {
+    numbers();
+    let thread = std::thread::spawn(|| {
+        println!("another thread is another: {}", call(186, [0; 6]) > 1);
+        println!("the program is {}", call(39, [0; 6]));
+        show!("to the first thread", TGKILL, 1, 1, 0);
+    });
+    thread.join().unwrap();
+    show!("kill outside", KILL, outside, 0);
+    show!("group outside", GETPGID, outside);
+    show!("session outside", GETSID, outside);
+    show!("session", GETSID, 0);
+    show!("group of the first", GETPGID, 1);
+    show!("kill all", KILL, usize::MAX, 0);
+    // Nothing that it does not handle ends it from inside.
+    for signal in [SIGKILL, SIGTERM, SIGSTOP, SIGTSTP, SIGABRT] {
+        show!("kill itself", KILL, 1, signal);
+        show!("tgkill itself", TGKILL, 1, 1, signal);
+    }
+    let action = [caught as *const () as usize, 0x0400_0000, restorer(), 0];
+    show!("handle", SIGACTION, SIGTERM, action.as_ptr() as usize, 0, 8);
+    show!("kill itself", KILL, 1, SIGTERM);
+    child("a child in it", FORK, 0, || {
+        println!(
+            "its parent {}, its group {}",
+            call(110, [0; 6]),
+            call(111, [0; 6])
+        );
+        show!("kill the first", KILL, 1, SIGKILL);
+        show!("a group", SETPGID, 0, 0);
+        println!("its own: {}", call(111, [0; 6]) == call(39, [0; 6]));
+        show!("the group of the first", SETPGID, 0, 1);
+        show!(
+            "kill the group outside",
+            KILL,
+            0usize.wrapping_sub(outside),
+            0
+        );
+    });
+    show!("new session", SETSID, 0);
+    numbers();
+    show!("session", GETSID, 0);
+    show!("kill its group", KILL, usize::MAX, 0);
+
+    // An orphan comes to the first program.
+    child("a parent that ends", FORK, 0, || {
+        if call(FORK, [0; 6]) == 0 {
+            while call(110, [0; 6]) != 1 {
+                std::thread::yield_now();
+            }
+            call(EXIT, [7, 0, 0, 0, 0, 0]);
+        }
+    });
+    let (pid, status) = wait(0);
+    println!("orphan {} {status:x}", pid > 1);
+    println!("nobody {}", wait(0).0);
+    // Another namespace in it.
+    let own = format!("{user} {user} 1\n");
+    write("setgroups", "deny");
+    write("gid_map", &own);
+    write("uid_map", &own);
+    child("deeper", CLONE, NEWUSER | NEWPID | SIGCHLD, || {
+        numbers();
+        show!("kill the one above", KILL, 2, 0);
+    });
+    child("faults end it", CLONE, NEWUSER | NEWPID | SIGCHLD, || {
+        // SAFETY: ends the program, as it is meant to.
+        unsafe { std::arch::asm!("ud2") };
+    });
+    child(
+        "without a new one for users",
+        CLONE,
+        NEWPID | SIGCHLD,
+        numbers,
+    );
+}
+
+fn ends_together() {
+    let mut ends = [0i32; 2];
+    call(PIPE, [ends.as_mut_ptr() as usize, 0, 0, 0, 0, 0]);
+    let [read, write] = ends.map(|end| end as usize);
+    child("the first ends", CLONE, NEWUSER | NEWPID | SIGCHLD, || {
+        if call(FORK, [0; 6]) == 0 {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
+    });
+    call(CLOSE, [write, 0, 0, 0, 0, 0]);
+    let mut byte = 0u8;
+    // Until nobody has the other end any more.
+    show!("the others are gone", 0, read, (&raw mut byte) as usize, 1);
+
+    println!("-- killed from outside");
+    std::io::stdout().flush().unwrap();
+    let pid = call(CLONE, [NEWUSER | NEWPID | SIGCHLD, 0, 0, 0, 0, 0]);
+    if pid == 0 {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+    show!("SIGTERM", KILL, pid as usize, SIGTERM);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    println!("still there: {:?}", wait(WNOHANG));
+    show!("SIGKILL", KILL, pid as usize, SIGKILL);
+    let (ended, status) = wait(0);
+    println!("ended {} {status:x}", ended == pid);
+}
+
+std::arch::global_asm!("restorer: mov eax, 15", "syscall");
+
+/// What a handler returns to. The C library has none that a program can use, so this one is here.
+fn restorer() -> usize {
+    unsafe extern "C" {
+        fn restorer();
+    }
+    restorer as *const () as usize
 }
 
 fn main() {
@@ -247,6 +408,12 @@ fn main() {
             }
         }
     });
+    show!("own numbers without the right", CLONE, NEWPID | SIGCHLD);
+    let own_number = call(39, [0; 6]) as usize;
+    child("own numbers", CLONE, NEWUSER | NEWPID | SIGCHLD, || {
+        own_numbers(own_number, user);
+    });
+    ends_together();
     let other = std::thread::spawn(|| std::thread::sleep(std::time::Duration::from_millis(200)));
     show!("unshare with two threads", UNSHARE, NEWUSER);
     other.join().unwrap();

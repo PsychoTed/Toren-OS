@@ -382,7 +382,7 @@ impl Process {
     }
 
     fn release_lock(&mut self, host: &mut impl Host, lock: u64) {
-        let number = self.thread.number;
+        let number = self.shown(self.thread.number);
         let is_ours = |value: u32| value & raw::FUTEX_TID_MASK == number;
         // Somebody can say at this moment that he waits.
         let old = self.memory.update(host, lock, |value| {

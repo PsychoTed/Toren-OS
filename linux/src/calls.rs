@@ -385,7 +385,8 @@ impl Process {
     }
 
     pub(crate) fn is_self(&self, pid: u64) -> Result<(), Errno> {
-        if int(pid) == 0 || self.has_thread(int(pid)) || int(pid) == self.config.pid {
+        let pid = self.meant(int(pid));
+        if pid == 0 || self.has_thread(pid) || pid == self.config.pid {
             Ok(())
         } else {
             Err(Errno::ESRCH)
