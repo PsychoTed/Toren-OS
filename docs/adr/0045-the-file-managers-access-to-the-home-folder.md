@@ -67,7 +67,11 @@ Three ways were considered. John chose the first.
      and the trash. The user is not warned for looking, since looking changes nothing.
      **Changed for the apps' private data** (John, 2026-12-25: "it is the user's system, and the user owns what is
      in it"): the owner can open it in Files, after the same unlock as for system files (ADR-0064). It can
-     hold passwords and cookies, so whoever only gets hold of Files must not reach it. Not built yet.
+     hold passwords and cookies, so whoever only gets hold of Files must not reach it. It has a place of its own,
+     App data, and the home still does not list it. While it is unlocked, Files can list, copy, move and remove
+     there through its grant on the home. It cannot open a file there for an app or keep a grant on it: that
+     would last longer than the unlock. The user copies a file out first. Settings, saved passwords and the
+     powerbox's records stay closed.
    - The home inside it (`/user`) opens as the home, where the user can change things.
    - A file opens in its app as in section 7. Its path then starts with `/`, and the app gets that one
      file to read.

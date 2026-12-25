@@ -112,6 +112,8 @@ pub struct Service<D: BlockDevice = MemDevice> {
     use_changes: bool,
     /// Who may change the system ([`gate`]).
     gate: gate::Gate,
+    /// The request being answered may go into the apps' private data (`objects.rs`).
+    apps_open: bool,
     /// Nanoseconds of a clock that only goes forward.
     clock: fn() -> u64,
 }
@@ -468,6 +470,7 @@ impl<D: BlockDevice> Service<D> {
             changed: Vec::new(),
             use_changes: true,
             gate: gate::Gate::default(),
+            apps_open: false,
             // Nothing is ever unlocked by a clock that has reached the end.
             clock: || u64::MAX,
         };
@@ -527,6 +530,7 @@ impl<D: BlockDevice> Service<D> {
             changed: Vec::new(),
             use_changes: true,
             gate: gate::Gate::default(),
+            apps_open: false,
             // Nothing is ever unlocked by a clock that has reached the end.
             clock: || u64::MAX,
         };

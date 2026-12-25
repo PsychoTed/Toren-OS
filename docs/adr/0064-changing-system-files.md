@@ -57,9 +57,9 @@ The last row is a real limit, and the dialog says so. These programs run before 
 enforce the unlock. With Secure Boot on, a changed one that is not signed does not start. The user is still in
 charge of them, through a build of their own.
 
-Settings, saved passwords and the powerbox's records are never opened by this unlock. Other apps' private data is to be:
-John decided on 2026-12-25 that the owner can open it in Files, and the same unlock guards it (ADR-0045 section 10). Not
-built yet. The view must then say that it opens this too.
+Settings, saved passwords and the powerbox's records are never opened by this unlock. Other apps' private data is:
+John decided on 2026-12-25 that the owner can open it in Files, and the same unlock guards it (ADR-0045 section 10). The
+view behind Ctrl+Alt+Del says that it opens this too.
 
 ### 3. The unlock
 

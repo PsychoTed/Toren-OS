@@ -21,8 +21,9 @@ USER_FEATURES=gui-control-server/test-menu-trace` (tools/app-ci.py runs it).
    it can be changed. The home in it opens as the home.
 9. A file in /system/assets is replaced after a yes behind Ctrl+Alt+Del, and
    the original comes back.
-10. The shell walks into a folder with `cd`, and its commands start there.
-11. On a disk: a picture of the user's instead of the wallpaper is on the
+10. What an app has saved shows after such a yes, and not after "Lock now".
+11. The shell walks into a folder with `cd`, and its commands start there.
+12. On a disk: a picture of the user's instead of the wallpaper is on the
     desktop after the next start. A file that is no picture is not used.
 
 Usage: check-files.py ISO [--screenshot PNG]
@@ -41,7 +42,7 @@ from toren_qemu import Toren
 
 TEXT = "the same bytes"
 # Rows in the sidebar, which come before the open folder's in the tree.
-PLACES = 9
+PLACES = 10
 
 
 def command(toren, line, folder="/"):
@@ -136,6 +137,29 @@ def change_system_file(toren, picture):
     toren.click(toren.find("Button", "Lock now"))
     toren.wait(lambda nodes: any(n.name == "Change system files…" for n in nodes))
     print("Files: a system file is replaced after an unlock, and its original comes back")
+
+
+def open_app_data(toren):
+    """What an app saved shows only after the unlock, and can be copied out. Locking closes it."""
+    for line in ("mkdir /user/apps", "mkdir /user/apps/game", f"write /user/apps/game/best.txt {TEXT}"):
+        command(toren, line)
+    place(toren, "App data")
+    toren.wait(lambda nodes: any(n.name == "Here is what your apps have saved" for n in nodes))
+    toren.click(toren.find("Button", "Open app data…"))
+    toren.wait(lambda nodes: any(n.name.startswith("Press Ctrl+Alt+Del") for n in nodes))
+    toren.key("ctrl", "alt", "delete")
+    time.sleep(3)
+    toren.key("ret")
+    toren.wait(lambda nodes: any(n.startswith("game") for n in rows(nodes)))
+    toren.click(row(toren, "game"))
+    toren.key("ret")
+    toren.wait(lambda nodes: any(n.startswith("best.txt") for n in rows(nodes)))
+    toren.click(row(toren, "best.txt"))
+    toren.key("ctrl", "c")
+    toren.wait_for("Status", "“best.txt” is copied when you paste it.")
+    toren.click(toren.find("Button", "Lock now"))
+    toren.wait(lambda nodes: any(n.name == "Here is what your apps have saved" for n in nodes))
+    print("Files: the apps' private data opens after an unlock, and closes again")
 
 
 def red_png(width, height):
@@ -331,6 +355,7 @@ def main():
         print("Files: System shows the volume, and changes nothing")
 
         change_system_file(toren, args.screenshot)
+        open_app_data(toren)
 
         command(toren, "cd /tools", "/tools")
         if TEXT not in command(toren, "cat a.bin", "/tools"):
