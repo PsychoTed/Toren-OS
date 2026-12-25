@@ -18,6 +18,9 @@ use core::ops::Range;
 /// Calls without an answer wait until there are this many bytes of them.
 const MAX_WAITING: usize = 2048;
 
+/// So many answers that nobody waits for any more are kept: the group looks at them after every change.
+const MAX_OLD: usize = 64;
+
 /// So many sources are in one question at most.
 const MAX_SOURCES: usize = 1000;
 
@@ -55,11 +58,11 @@ pub struct Member<C> {
     typed: bool,
     /// A program may watch files.
     watched: bool,
-    /// The group wakes this process at the next change, and there was none since that was agreed.
+    /// The group wakes this process when an answer in `known` is not right any more.
     listens: bool,
     /// While `listens`: what is ready, and what is not.
     known: BTreeMap<Source, bool>,
-    /// A call in `request` can change that.
+    /// A call in `request` can change that. The answer says whether it did.
     does_something: bool,
     /// Something was taken out of `known` since the last [`Member::look`].
     news: bool,
@@ -126,7 +129,8 @@ impl<C: Channel> Member<C> {
             // The end of every answer.
             self.listens = self.answer.pop() == Some(1);
             self.watched = self.answer.pop() != Some(0);
-            if core::mem::take(&mut self.does_something) || !self.listens {
+            self.does_something = false;
+            if !self.listens {
                 self.forget();
             }
         }
@@ -223,6 +227,9 @@ impl<C: Channel> Member<C> {
     /// change.
     pub fn look(&mut self, sources: &[Source]) {
         self.news = false;
+        if self.known.len() > sources.len().saturating_mul(2).saturating_add(MAX_OLD) {
+            self.listens = false;
+        }
         let done = self.ask_about(sources);
         self.news = !done;
     }
@@ -233,7 +240,7 @@ impl<C: Channel> Member<C> {
         self.news
     }
 
-    /// The host was woken because something has changed.
+    /// The host was woken because something has changed. What the group said does not count any more.
     pub fn woken(&mut self) {
         self.listens = false;
         self.forget();
@@ -244,14 +251,17 @@ impl<C: Channel> Member<C> {
     pub fn ask_about(&mut self, sources: &[Source]) -> bool {
         // An answer can say that something has changed, and then the earlier ones do not count.
         for _ in 0..sources.len().div_ceil(MAX_SOURCES).saturating_add(2) {
-            if self.does_something || !self.listens {
-                self.listens = false;
+            if !self.listens {
                 self.forget();
             }
             let missing = sources.iter().filter(|s| !self.known.contains_key(s));
             let missing: BTreeSet<Source> = missing.copied().take(MAX_SOURCES).collect();
             if missing.is_empty() {
-                return true;
+                if !self.does_something {
+                    return true;
+                }
+                self.flush();
+                continue;
             }
             if !self.listens {
                 self.tell(&Call::WakeMe);
@@ -663,6 +673,27 @@ impl<C: Channel> Pipes for Member<C> {
         self.ask(&Call::PipeState { pipe })
     }
 
+    fn look(
+        &mut self,
+        pipes: &[Pipe],
+        counters: &[Counter],
+    ) -> (Vec<PipeState>, Vec<CounterState>) {
+        let mut found = (Vec::new(), Vec::new());
+        let (mut pipes, mut counters) = (pipes.chunks(MAX_SOURCES), counters.chunks(MAX_SOURCES));
+        loop {
+            let (some, others) = (pipes.next(), counters.next());
+            if some.is_none() && others.is_none() {
+                return found;
+            }
+            let (some, others): (Vec<PipeState>, Vec<CounterState>) = self.ask(&Call::Look {
+                pipes: some.unwrap_or_default().into(),
+                counters: others.unwrap_or_default().into(),
+            });
+            found.0.extend(some);
+            found.1.extend(others);
+        }
+    }
+
     fn read(&mut self, pipe: Pipe, buf: &mut [u8]) -> Result<Option<Received>, HostError> {
         type Answer<'a> =
             Result<Option<(&'a [u8], Vec<Passed>, (Option<u32>, usize), bool)>, HostError>;
@@ -840,6 +871,7 @@ impl<C: Channel> Processes for Member<C> {
     fn borrow(&mut self) -> Result<u32, HostError> {
         let child = self.ask(&Call::Borrow);
         self.lenders.push(core::mem::replace(&mut self.pid, child));
+        self.woken();
         Ok(child)
     }
 
@@ -850,7 +882,7 @@ impl<C: Channel> Processes for Member<C> {
         }
         self.pid = self.lenders.pop().expect("a program that lent its memory");
         // The children are others.
-        self.forget();
+        self.woken();
     }
 
     /// Whether there can be another process is up to the host.
