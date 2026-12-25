@@ -83,11 +83,13 @@ mod target {
         CHUNK_LOG2, DiskKind, POOL_BLOCKS, Service, classify,
         objects::Answer,
         parse_unlock, sealed,
+        shipped::Asset,
         trees::{MAX_TREES, SAVE_AFTER_NS},
         unlock_code, unlock_limits,
     };
     use crate::shared::Buffers;
     use alloc::boxed::Box;
+    use alloc::vec::Vec;
     use core::cell::UnsafeCell;
     use core::sync::atomic::{AtomicU32, Ordering};
     use libtoren::{
@@ -134,6 +136,48 @@ mod target {
     static TREES: AtomicU32 = AtomicU32::new(0);
     /// Argon2id memory this program may use, in KiB (`argon2-kib=` argument; 0: none).
     static ARGON2_KIB: AtomicU32 = AtomicU32::new(0);
+
+    /// The logo for `/system/assets`. The desktop draws it from its own copy.
+    static LOGO: &[u8] = include_bytes!("../../../assets/logo/wallpaper-logo.png");
+    /// Where the wallpaper's boot module is mapped, and its length (0: none).
+    const WALLPAPER_BASE: u64 = 0x5000_0000;
+    static WALLPAPER: AtomicU32 = AtomicU32::new(0);
+
+    /// What `/system/assets` shows.
+    fn assets() -> Vec<Asset> {
+        let mut assets = alloc::vec![Asset {
+            name: b"logo.png",
+            data: LOGO,
+        }];
+        let len = WALLPAPER.load(Ordering::Acquire) as usize;
+        if len != 0 {
+            // SAFETY: `map_wallpaper` mapped at least `len` bytes there, read only and for good, before
+            // any other thread existed. The kernel filled them before this program started.
+            let data = unsafe {
+                core::slice::from_raw_parts(libtoren::window(WALLPAPER_BASE) as *const u8, len)
+            };
+            assets.push(Asset {
+                name: b"wallpaper.png",
+                data,
+            });
+        }
+        assets
+    }
+
+    /// Map the boot module `wallpaper`, `len` bytes long, for [`assets`].
+    fn map_wallpaper(start: &Startup<'_>, len: u32) -> Result<(), Error> {
+        let Some(handle) = start.capability("wallpaper").filter(|_| len != 0) else {
+            return Ok(());
+        };
+        // SAFETY: nothing else is mapped near this range, and it stays mapped.
+        let pages =
+            unsafe { libtoren::mem_map_object(handle, libtoren::window(WALLPAPER_BASE), false) }?;
+        if pages < u64::from(len).div_ceil(4096) {
+            return Err(Error::InvalidArgument);
+        }
+        WALLPAPER.store(len, Ordering::Release);
+        Ok(())
+    }
 
     /// The pool, shared by the serving threads. Set once by the `tfs` thread, before it
     /// first releases [`LOCK`]; used only while holding it.
@@ -234,13 +278,16 @@ mod target {
             start.capability("tfs-secrets").map_or(0, |h| h.raw()),
             Ordering::Release,
         );
-        let budget = start
-            .args()
-            .split(' ')
-            .find_map(|a| a.strip_prefix("argon2-kib="))
-            .and_then(|n| n.parse().ok())
-            .unwrap_or(0);
-        ARGON2_KIB.store(budget, Ordering::Release);
+        let argument = |name: &str| {
+            let mut args = start.args().split(' ');
+            args.find_map(|a| a.strip_prefix(name))
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0)
+        };
+        ARGON2_KIB.store(argument("argon2-kib="), Ordering::Release);
+        if map_wallpaper(&start, argument("wallpaper=")).is_err() {
+            let _ = debug_write("tfs-server: WARNING the wallpaper is not shown as a file\n");
+        }
         if crate::heap::init().is_err() {
             let _ = debug_write("tfs-server: FAIL no memory for the heap\n");
             return 1;
@@ -308,11 +355,15 @@ mod target {
         let block = Handle::from_raw(BLOCK.load(Ordering::Acquire)).ok();
         let served = Handle::from_raw(TFS.load(Ordering::Acquire)).and_then(|endpoint| {
             let pool = match open_pool(block) {
-                Some(Opened::Service(service)) => Pool {
-                    service: Some(*service),
-                    locked: None,
-                    trees: Default::default(),
-                },
+                Some(Opened::Service(mut service)) => {
+                    service.show_assets(assets());
+                    service.set_random(seed);
+                    Pool {
+                        service: Some(*service),
+                        locked: None,
+                        trees: Default::default(),
+                    }
+                }
                 Some(Opened::Locked(device)) => Pool {
                     service: None,
                     locked: Some(device),
@@ -851,7 +902,9 @@ mod target {
                     let now = file_time_ns();
                     let limits = unlock_limits(budget);
                     match Service::unlock(device, secret, limits, Box::new(KernelEntropy), now) {
-                        Ok(service) => {
+                        Ok(mut service) => {
+                            service.show_assets(assets());
+                            service.set_random(seed);
                             pool.service = Some(service);
                             let _ = debug_write("tfs-server: encrypted pool unlocked\n");
                             if let Ok(block) = block {
@@ -1052,13 +1105,13 @@ mod target {
             Ok(RandomQuality::Hardware) => Some(out),
             Ok(RandomQuality::JitterOnly) => {
                 let _ = debug_write(
-                    "tfs-server: WARNING no hardware random source: pool IDs and salt from timing jitter only\n",
+                    "tfs-server: WARNING no hardware random source: IDs and salt from timing jitter only\n",
                 );
                 Some(out)
             }
             Err(_) => {
                 let _ = debug_write(
-                    "tfs-server: WARNING the kernel gave no random bytes: not creating a pool\n",
+                    "tfs-server: WARNING the kernel gave no random bytes: not creating a pool or volume\n",
                 );
                 None
             }

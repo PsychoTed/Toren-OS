@@ -67,6 +67,20 @@ pub const GRANT_OBJECT: u32 = 13;
 /// Refused for a folder with a protected directory in it, so also for `/`.
 /// `ERR_GRANTS_FULL` when the server serves too many trees.
 pub const TREE: u32 = 14;
+/// Ops 15-18: snapshots of the user's own changes to the system (ADR-0064 section 4), never of the
+/// user's files. Only unbadged on `tfs-powerbox`.
+///
+/// Empty. Saves the changes as they are now. The oldest snapshot goes when there would be more than
+/// [`MAX_CHANGES_KEPT`]. Reply: `u64`, its number.
+pub const CHANGES_SAVE: u32 = 15;
+/// Empty. Reply: for each snapshot, the oldest first: `u64` number, `u64` when it was made (ns).
+pub const CHANGES_LIST: u32 = 16;
+/// `u64` number: the changes are again as they were then. That snapshot and the older ones stay, the
+/// newer ones go. Reply: empty. `ERR_NOT_FOUND` if there is no such snapshot.
+pub const CHANGES_BACK: u32 = 17;
+/// `u64` number: removes the snapshot, and nothing of what it was made of. Reply: empty.
+/// `ERR_NOT_FOUND` if there is no such snapshot.
+pub const CHANGES_FORGET: u32 = 18;
 
 /// Object op: empty. Reply: `u8 kind`, `u8 rights`, `u64 size` (0 for a folder),
 /// `u64 modified` (ns), display name (the name it was granted, opened or created under).
@@ -238,6 +252,9 @@ pub const MAX_REPLACE: u64 = 1024 * 1024;
 
 /// The most bytes one `COPY_BELOW` copies.
 pub const COPY_STEP: u64 = 1024 * 1024;
+
+/// Snapshots that `CHANGES_SAVE` keeps.
+pub const MAX_CHANGES_KEPT: usize = 10;
 
 pub const KIND_FILE: u8 = 1;
 pub const KIND_DIR: u8 = 2;

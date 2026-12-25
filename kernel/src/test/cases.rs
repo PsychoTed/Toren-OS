@@ -205,7 +205,8 @@ fn tfs_case() -> bool {
         ("rm /docs", 0, ""),
         ("cat /docs/a.txt", 1, "no such file"),
         ("write /readme.txt/x y", 1, "not a directory"),
-        ("ls /", 0, "1 file(s), 0 dir(s)"),
+        // The folder is `system`, with the files that come with Toren (`tfs-server/src/shipped.rs`).
+        ("ls /", 0, "1 file(s), 1 dir(s)"),
     ];
     // ADR-0028: the settings directories, through the two endpoints. `true`:
     // with the settings service's rights (`tfs-settings`), else an ordinary

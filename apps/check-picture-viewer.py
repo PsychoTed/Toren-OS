@@ -26,6 +26,8 @@ SAMPLES = pathlib.Path(__file__).resolve().parent / "picture-viewer" / "samples"
 DIALOG = b'powerbox: semantics [Window "Open file"'
 # The trusted dialog ignores keys for half a second after it opens (GUI-171).
 DIALOG_DELAY = 1
+LOGO = "256 × 171"
+WALLPAPER = "1672 × 941"
 SECTOR = 512
 START = 63
 
@@ -115,6 +117,17 @@ def system_opens(toren):
     toren.wait_for("Window", "aad.jpg")
     toren.wait_for("Label", "48 × 32")
     print("Pictures: a file of the system opens from Files too")
+    # What comes with Toren (user/tfs-server/src/shipped.rs). The wallpaper is a boot module.
+    toren.key("alt", "tab")
+    double_click(toren, "system")
+    double_click(toren, "assets")
+    for name, size in (("logo.png", LOGO), ("wallpaper.png", WALLPAPER)):
+        double_click(toren, name)
+        toren.app = "picture-viewer"
+        toren.wait_for("Window", name)
+        toren.wait_for("Label", size)
+        toren.key("alt", "tab")
+    print("Pictures: the logo and the wallpaper open from /system/assets")
 
 
 def files_opens(toren):
