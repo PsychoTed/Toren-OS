@@ -28,6 +28,7 @@ members = [
     "toren-update", "updater",
     "toren-flatpak",
     "toren-packages",
+    "toren-shelf",
     "toren-web",
     "toren-weather",
     "settings-server",

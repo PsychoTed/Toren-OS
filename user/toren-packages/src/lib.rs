@@ -10,6 +10,7 @@
 //! | `runtimes/<id>/<branch>/<version>/` | What several apps share: `files`, which they see as `/usr` |
 //! | `.new/` | What is being installed or removed. Emptied first by every command that changes something |
 //! | `.list-*`, `.verified-*` | The last lists of apps, by their checksums |
+//! | `.catalogue-*` | What people read about the apps ([`toren_flatpak::Condenser`]) |
 //! | `.index` | When the newest index was signed. An older one is refused from then on |
 //!
 //! A version is the first 16 digits of the commit. An app is moved to its place when all of it is there and on the disk, and
@@ -23,16 +24,15 @@ extern crate alloc;
 
 mod fetch;
 mod place;
+mod shelf;
 #[cfg(test)]
 mod tests;
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use toren_flatpak::{Checksum, Index, Keys, Manifest, Summary, path, unpack};
+use toren_flatpak::{Checksum, Index, Keys, Manifest, PROCESSOR, Summary, is_name, path, unpack};
 
-/// The processor that the apps are for.
-const PROCESSOR: &str = "x86_64";
 /// What the name of the list with the verified apps begins with.
 const VERIFIED: &str = "verified-";
 const APPS: &str = "linux";
@@ -117,7 +117,7 @@ pub trait Disk {
 /// What the user can be shown while it goes on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Progress<'a> {
-    /// Before anything of the app is fetched: whether Flathub knows who publishes it ([`Found::is_verified`]).
+    /// Before anything of the app is fetched: whether Flathub knows who publishes it ([`toren_shelf::About::is_verified`]).
     Publisher { id: &'a str, is_verified: bool },
     /// Fetching begins, of an app or of its runtime.
     Begins { name: &'a str, bytes: u64 },
@@ -125,17 +125,6 @@ pub enum Progress<'a> {
     Fetched(u64),
     /// Nobody looks after the app or the runtime any more, and why.
     EndOfLife { name: &'a str, why: &'a str },
-}
-
-/// One line of a list of apps.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Found {
-    pub id: String,
-    /// Flathub knows who publishes it. Not a promise that it is safe.
-    pub is_verified: bool,
-    /// Bytes on the disk, without the runtime.
-    pub installed: u64,
-    pub is_end_of_life: bool,
 }
 
 /// An app that is there.
@@ -158,33 +147,6 @@ pub struct Packages<'a, S, D> {
 }
 
 impl<S: Server, D: Disk> Packages<'_, S, D> {
-    /// The apps whose id contains `text`, in capitals or not.
-    pub fn find(&mut self, text: &str) -> Result<Vec<Found>> {
-        let index = self.index()?;
-        let (all, verified) = (self.list(&index, "")?, self.list(&index, VERIFIED)?);
-        let text = text.to_ascii_lowercase();
-        let mut found = Vec::new();
-        let mut ids: Vec<&str> = Vec::new();
-        for app in Summary::parse(&verified.0, &verified.1)?.apps()? {
-            ids.extend(app_id(app?.name));
-        }
-        ids.sort_unstable();
-        for app in Summary::parse(&all.0, &all.1)?.apps()? {
-            let app = app?;
-            if let Some(id) = app_id(app.name)
-                && id.to_ascii_lowercase().contains(&text)
-            {
-                found.push(Found {
-                    id: id.into(),
-                    is_verified: ids.binary_search(&id).is_ok(),
-                    installed: app.installed,
-                    is_end_of_life: app.end_of_life.is_some(),
-                });
-            }
-        }
-        Ok(found)
-    }
-
     /// Installs the newest version of an app and of its runtime, and removes the older ones. `false`: they were there.
     pub fn install(&mut self, id: &str, show: &mut dyn FnMut(Progress<'_>)) -> Result<bool> {
         if !is_name(id) {
@@ -374,23 +336,10 @@ fn version(commit: &Checksum) -> String {
     text
 }
 
-/// The id in `app/<id>/x86_64/stable`.
-fn app_id(name: &str) -> Option<&str> {
-    let id = name.strip_prefix("app/")?.strip_suffix("/stable")?;
-    let id = id.strip_suffix(PROCESSOR)?.strip_suffix('/')?;
-    is_name(id).then_some(id)
-}
-
 /// The id and the branch in `org.gnome.Platform/x86_64/51`.
 fn runtime(text: &str) -> Option<(&str, &str)> {
     let mut parts = text.split('/');
     let (id, processor, branch) = (parts.next()?, parts.next()?, parts.next()?);
     let good = parts.next().is_none() && processor == PROCESSOR && is_name(id) && is_name(branch);
     good.then_some((id, branch))
-}
-
-/// Whether it can be the name of a folder: ids and branches have only these characters.
-fn is_name(text: &str) -> bool {
-    let allowed = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_');
-    !text.is_empty() && text.len() < 200 && !text.starts_with('.') && text.bytes().all(allowed)
 }

@@ -3,8 +3,8 @@
 //! capabilities and nothing else: `net`, the internet, and `apps`, the folder `/apps`. What the server sends is a
 //! stranger's, so whatever goes wrong here reaches neither the user's files nor the home network.
 //!
-//! The arguments are the number of the folder, the command (`list`, `find`, `install`, `remove`) and an app's id or what to
-//! look for. The exit code is 0 or from `../../packages-exit.rs`.
+//! The arguments are the number of the folder, the user's language (`sv`), the command (`list`, `find`, `install`, `remove`)
+//! and an app's id or what to look for. The exit code is 0 or from `../../packages-exit.rs`.
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
 
@@ -118,8 +118,9 @@ mod target {
 
     fn work(arguments: &str) -> Result<bool> {
         const WRONG: Error = Error::Disk(0);
-        let mut arguments = arguments.splitn(3, ' ');
+        let mut arguments = arguments.splitn(4, ' ');
         let root = arguments.next().and_then(|n| n.parse().ok()).ok_or(WRONG)?;
+        let language = arguments.next().ok_or(WRONG)?;
         let command = arguments.next().ok_or(WRONG)?;
         let text = arguments.next().unwrap_or_default();
         let handle = |raw: &AtomicU32| Handle::from_raw(raw.load(Ordering::Acquire));
@@ -144,15 +145,17 @@ mod target {
                 Ok(!apps.is_empty())
             }
             "find" => {
-                let found = packages.find(text)?;
+                let shelf = packages.shelf()?;
+                let found = toren_shelf::find(toren_shelf::apps(&shelf), text, language);
                 for app in &found {
-                    let mark = mark(app.is_verified);
-                    let old = if app.is_end_of_life { "  (!)" } else { "" };
-                    write(&format!(
-                        "{mark} {}  {} MB{old}\n",
-                        app.id,
-                        megabytes(app.installed)
-                    ));
+                    let mark = mark(app.is_verified());
+                    let old = app.over().map_or("", |_| "  (!)");
+                    let size = megabytes(app.size());
+                    write(&format!("{mark} {}  {size} MB{old}\n", app.id));
+                    if let Some(name) = app.name(language) {
+                        let summary = app.summary(language).unwrap_or_default();
+                        write(&format!("    {name}: {summary}\n"));
+                    }
                 }
                 Ok(!found.is_empty())
             }
