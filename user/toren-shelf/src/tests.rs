@@ -76,3 +76,12 @@ fn a_strangers_text_is_one_line() {
         assert_eq!(apps(text).count(), 0, "{text:?}");
     }
 }
+
+#[test]
+fn an_app_is_found_again_at_its_place() {
+    for app in apps(SHELF) {
+        assert_eq!(at(SHELF, app.place(SHELF).unwrap()), Some(app));
+    }
+    assert_eq!(at(SHELF, 1), None);
+    assert_eq!(at(SHELF, SHELF.len() + 1), None);
+}

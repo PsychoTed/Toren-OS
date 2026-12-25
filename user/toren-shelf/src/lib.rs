@@ -124,6 +124,11 @@ pub fn apps(text: &str) -> impl Iterator<Item = About<'_>> {
     })
 }
 
+/// The app that [`About::place`] said is there.
+pub fn at(text: &str, place: usize) -> Option<About<'_>> {
+    apps(text.get(place..)?).next()
+}
+
 /// The apps that have to do with every word of `text`, the likeliest first. In capitals or not.
 pub fn find<'a>(
     apps: impl IntoIterator<Item = About<'a>>,
@@ -161,6 +166,13 @@ impl<'a> About<'a> {
     /// An app of which nothing is known but its id.
     pub fn nothing(id: &'a str) -> Self {
         About { id, lines: "" }
+    }
+
+    /// Where it is in `text`, which it was read from.
+    pub fn place(&self, text: &str) -> Option<usize> {
+        let id = self.id.as_ptr().addr();
+        let from_start = id.checked_sub(text.as_ptr().addr())?;
+        from_start.checked_sub("app ".len())
     }
 
     /// All that is said, to be written down again.

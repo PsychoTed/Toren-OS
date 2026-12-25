@@ -59,16 +59,19 @@ pub enum Work {
     /// Before and after something is fetched.
     Installs = 4,
     Removes = 5,
+    /// Removes what it fetched, after it was stopped or could not go on.
+    CleansUp = 6,
 }
 
 impl Work {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Work::Nothing,
         Work::Looks,
         Work::FetchesRuntime,
         Work::FetchesApp,
         Work::Installs,
         Work::Removes,
+        Work::CleansUp,
     ];
 }
 
@@ -313,7 +316,7 @@ mod tests {
         }
         let len = State::default().encode(&mut bytes).unwrap();
         assert!(State::decode(&bytes[..len - 1]).is_err());
-        bytes[HEADER_SIZE + 8] = 6;
+        bytes[HEADER_SIZE + 8] = 7;
         assert_eq!(State::decode(&bytes[..len]), Err(DecodeError::Value));
     }
 }

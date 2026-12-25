@@ -13,6 +13,7 @@ fn main() {
         "cloud-sun",
         "activity",
         "scroll-text",
+        "package",
     ] {
         raster(&format!("../../assets/dock/{name}.alpha"), name);
     }
@@ -326,6 +327,7 @@ mod apps {
                     | "cloud-sun"
                     | "activity"
                     | "scroll-text"
+                    | "package"
             ),
             "{name}: unknown icon {icon}"
         );

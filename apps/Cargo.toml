@@ -11,6 +11,7 @@ members = [
     "powerbox",
     "halo-deal",
     "ion-weave",
+    "library",
     "picture-viewer",
     "settings",
     "usage",

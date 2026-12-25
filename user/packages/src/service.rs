@@ -172,7 +172,7 @@ impl Board {
     /// Whether the service does what `request` says.
     fn order(&mut self, request: Request<'_>) -> bool {
         if request == Request::Stop {
-            let can_stop = !matches!(self.work, Work::Nothing | Work::Removes);
+            let can_stop = !matches!(self.work, Work::Nothing | Work::Removes | Work::CleansUp);
             STOP.store(can_stop, Ordering::Release);
             return can_stop;
         }
@@ -257,8 +257,8 @@ fn do_it(work: Work, now: bool, id: &str) -> Result<()> {
         }
         _ => {
             let installed = packages.install(id, &mut |progress| BOARD.with(|b| b.show(progress)));
-            BOARD.with(|board| board.work = Work::Installs);
             if installed.is_err() {
+                BOARD.with(|board| board.work = Work::CleansUp);
                 // Hundreds of megabytes, perhaps. If this fails, the next command does it.
                 let _ = packages.clean();
             }
