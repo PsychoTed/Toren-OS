@@ -1557,7 +1557,7 @@ mod tests {
 /// The encrypted pool of the QEMU cases `tfs-unlock` and `tfs-unlock-recovery` (tests/run.sh
 /// runs this with `TFS_UNLOCK_TEST_POOL=<file>`, then `tests/gpt_disk.py sealed` puts it in a
 /// disk's Toren partition): 64 MiB, password `test` at the Argon2id floor, recovery key 0x42
-/// (its words are in kernel/src/test.rs). Fixed, public secrets: a test disk only.
+/// (its words are in kernel/src/test/cases.rs). Fixed, public secrets: a test disk only.
 #[cfg(test)]
 mod unlock_test_pool {
     use super::*;
@@ -1593,7 +1593,7 @@ mod unlock_test_pool {
     fn the_test_recovery_words_match_the_kernel_case() {
         let words = tfs::words::recovery_words(&[0x42; 32]);
         let short: alloc::vec::Vec<&str> = words.iter().map(|w| &w[..4]).collect();
-        let kernel = include_str!("../../../kernel/src/test.rs");
+        let kernel = include_str!("../../../kernel/src/test/cases.rs");
         let joined = short.join(" ");
         let (first, rest) = joined.split_at(59);
         assert!(kernel.contains(first.trim_end()), "{joined}");
