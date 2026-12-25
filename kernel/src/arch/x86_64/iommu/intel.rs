@@ -5,6 +5,7 @@
 //! registers are behind [`Registers`], and `tools/kernel-host-tests` runs the tests on a model.
 
 use super::domain::{Domain, Memory, PAGE};
+use super::routes::Senders;
 
 /// Registers, section 11.4.
 const GCMD: u64 = 0x18;
@@ -15,11 +16,15 @@ const FECTL: u64 = 0x38;
 const IQH: u64 = 0x80;
 const IQT: u64 = 0x88;
 const IQA: u64 = 0x90;
+const IRTA: u64 = 0xb8;
 
 const TRANSLATE: u32 = 1 << 31;
 const SET_ROOT: u32 = 1 << 30;
 const QUEUE: u32 = 1 << 26;
 const INTERRUPTS: u32 = 1 << 25;
+const SET_INTERRUPTS: u32 = 1 << 24;
+/// Let interrupts of the old format through, unchecked.
+const OLD_FORMAT: u32 = 1 << 23;
 /// The bits of `GSTS` that tell what is on. The others are for commands that happen once.
 const LASTING: u32 = 0x96ff_ffff;
 
@@ -54,6 +59,8 @@ pub enum Error {
     /// It refused a command or stopped its queue.
     Queue,
     Memory,
+    /// Something that failed cannot be turned off either.
+    Stuck,
 }
 
 /// What `CAP_REG` and `ECAP_REG` say.
@@ -65,6 +72,8 @@ pub struct Features {
     pub last_domain: u16,
     /// The unit sees the CPU's caches when it reads its tables.
     pub coherent: bool,
+    /// Whether it can check interrupts, or why not.
+    pub interrupts: Result<(), &'static str>,
     /// Where the fault registers are and how many.
     faults: (u64, u32),
 }
@@ -92,8 +101,40 @@ impl Features {
             levels,
             last_domain: ((1u32 << domain_bits) - 1) as u16,
             coherent: ecap & 1 != 0,
+            interrupts: if ecap & 1 << 3 == 0 {
+                Err("the unit cannot check them")
+            } else if ecap & 1 << 61 != 0 {
+                // Toren's CPUs take 8-bit numbers (xAPIC).
+                Err("the unit wants x2APIC")
+            } else {
+                Ok(())
+            },
             faults: (first, count),
         })
+    }
+}
+
+/// How many interrupts a unit's table has room for: a page.
+const ENTRIES: u64 = PAGE / 16;
+
+/// An interrupt that a device may send.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Interrupt {
+    pub vector: u8,
+    /// The CPU's local APIC.
+    pub cpu: u8,
+    pub level: bool,
+    pub from: Senders,
+}
+
+impl Interrupt {
+    /// Section 9.9: the low half with the "present" bit, and the high one with who may send it.
+    fn entry(self) -> [u64; 2] {
+        let from = match self.from {
+            Senders::One(source) => 0b01 << 18 | u64::from(source),
+            Senders::Buses(first, last) => 0b10 << 18 | u64::from(first) << 8 | u64::from(last),
+        };
+        [u64::from(self.cpu) << 40 | u64::from(self.vector) << 16 | u64::from(self.level) << 4 | 1, from]
     }
 }
 
@@ -112,6 +153,8 @@ pub struct Unit {
     features: Features,
     tail: u64,
     asked: u32,
+    /// The table of interrupts, once they are checked.
+    interrupts: Option<u64>,
 }
 
 /// A device: its bus, and device and function in one byte.
@@ -133,7 +176,7 @@ impl Unit {
         command(registers, QUEUE, true)?;
         registers.write64(RTADDR, setup.root);
         command(registers, SET_ROOT, true)?;
-        let mut unit = Unit { setup, features, tail: 0, asked: registers.answer() };
+        let mut unit = Unit { setup, features, tail: 0, asked: registers.answer(), interrupts: None };
         // Newer units (ESRTPS) have done this by themselves. Twice does no harm.
         unit.forget(registers, memory, &[CONTEXTS | ALL, ADDRESSES | ALL | DRAIN])?;
         command(registers, TRANSLATE, true)?;
@@ -187,6 +230,55 @@ impl Unit {
             memory,
             &[CONTEXTS | DEVICE | domain | u64::from(source.0) << 32, ADDRESSES | DOMAIN | DRAIN | domain],
         )
+    }
+
+    /// Check interrupts too: from here on only those that were [allowed](Self::allow) arrive. `table`
+    /// is a page with zeros. After an error they arrive as before and the page is free again, unless
+    /// the error is [`Error::Stuck`].
+    pub fn check_interrupts(
+        &mut self, registers: &mut impl Registers, memory: &mut impl Memory, table: u64,
+    ) -> Result<(), Error> {
+        // The number of entries is 2 to the power of one more than the low bits say.
+        registers.write64(IRTA, table | u64::from(ENTRIES.ilog2() - 1));
+        let result = command(registers, SET_INTERRUPTS, true)
+            // Newer units (ESIRTPS) have done this by themselves.
+            .and_then(|()| self.forget(registers, memory, &[ENTRY_CACHE]))
+            .and_then(|()| command(registers, INTERRUPTS, true));
+        match result {
+            Ok(()) => self.interrupts = Some(table),
+            Err(_) if command(registers, INTERRUPTS, false).is_err() => return Err(Error::Stuck),
+            Err(_) => {}
+        }
+        result
+    }
+
+    pub fn checks_interrupts(&self) -> bool {
+        self.interrupts.is_some()
+    }
+
+    /// Let a device send this interrupt, by the entry with this number.
+    pub fn allow(
+        &mut self, registers: &mut impl Registers, memory: &mut impl Memory, number: u8, interrupt: Interrupt,
+    ) -> Result<(), Error> {
+        self.entry(registers, memory, number, Some(interrupt))
+    }
+
+    /// Take an interrupt back. When this succeeds none is on its way either.
+    pub fn disallow(&mut self, registers: &mut impl Registers, memory: &mut impl Memory, number: u8) -> Result<(), Error> {
+        self.entry(registers, memory, number, None)
+    }
+
+    fn entry(
+        &mut self, registers: &mut impl Registers, memory: &mut impl Memory, number: u8, interrupt: Option<Interrupt>,
+    ) -> Result<(), Error> {
+        let Some(table) = self.interrupts else { return Ok(()) };
+        let at = table + u64::from(number) * 16;
+        let [low, high] = interrupt.map_or([0; 2], Interrupt::entry);
+        // Never present with one half old and one new.
+        memory.write(at, 0);
+        memory.write(at + 8, high);
+        memory.write(at, low);
+        self.forget(registers, memory, &[ENTRY_CACHE | ONE_ENTRY | u64::from(number) << 32])
     }
 
     /// Send commands and wait until the unit says that all are done.
@@ -259,20 +351,30 @@ pub struct Fault {
     pub reason: u8,
 }
 
+impl Fault {
+    /// It was an interrupt, and the address means nothing (section 5.1.4.1, table 15).
+    pub fn interrupt(&self) -> bool {
+        matches!(self.reason, 0x20..=0x2f)
+    }
+}
+
 // Commands, section 6.5.2.
 const CONTEXTS: u64 = 1;
 const ADDRESSES: u64 = 2;
+const ENTRY_CACHE: u64 = 4;
 const WAIT: u64 = 5;
 const ALL: u64 = 0b01 << 4;
 const DOMAIN: u64 = 0b10 << 4;
 const DEVICE: u64 = 0b11 << 4;
+/// With the number in the high half, for the cache of interrupts. Otherwise all.
+const ONE_ENTRY: u64 = 1 << 4;
 /// Also wait for reads and writes that have passed the unit already.
 const DRAIN: u64 = 0b11 << 6;
 const WRITE_ANSWER: u64 = 1 << 5;
 
 /// Turn everything off, as before [`Unit::start`].
 pub fn stop(registers: &mut impl Registers) -> Result<(), Error> {
-    for bit in [TRANSLATE, INTERRUPTS, QUEUE] {
+    for bit in [TRANSLATE, INTERRUPTS, OLD_FORMAT, QUEUE] {
         if registers.read32(GSTS) & bit != 0 {
             command(registers, bit, false)?;
         }
@@ -370,6 +472,9 @@ mod tests {
         answer: u32,
         drain: bool,
         contexts: BTreeMap<u16, [u64; 2]>,
+        table: u64,
+        latched_table: u64,
+        entries: BTreeMap<u16, [u64; 2]>,
         addresses: BTreeMap<(u16, u64), Option<u64>>,
         records: Vec<[u64; 2]>,
         /// In which order things were turned on.
@@ -392,6 +497,9 @@ mod tests {
                 answer: 0,
                 drain: false,
                 contexts: BTreeMap::new(),
+                table: 0,
+                latched_table: 0,
+                entries: BTreeMap::new(),
                 addresses: BTreeMap::new(),
                 records: Vec::from([[0; 2]; 1]),
                 history: Vec::new(),
@@ -425,6 +533,10 @@ mod tests {
                     }
                     (ADDRESSES, ALL) => self.addresses.clear(),
                     (ADDRESSES, DOMAIN) => self.addresses.retain(|(domain, _), _| *domain != number),
+                    (ENTRY_CACHE, 0) => self.entries.clear(),
+                    (ENTRY_CACHE, ONE_ENTRY) => {
+                        self.entries.remove(&((low >> 32) as u16));
+                    }
                     (WAIT, WRITE_ANSWER) => {
                         assert_eq!(high, 0x5000);
                         self.answer = (low >> 32) as u32;
@@ -432,6 +544,45 @@ mod tests {
                     other => panic!("{other:x?}"),
                 }
             }
+        }
+
+        /// A device writes `data` to the interrupt address: the vector and CPU that it comes to.
+        fn interrupt(&mut self, source: Source, address: u64, data: u32) -> Option<(u8, u8)> {
+            assert_eq!(address >> 20, 0xfee);
+            let old = address & 1 << 4 == 0;
+            if self.status & INTERRUPTS == 0 {
+                assert!(old, "nobody understands this format yet");
+            }
+            if self.status & INTERRUPTS == 0 || old && self.status & OLD_FORMAT != 0 {
+                return Some((data as u8, (address >> 12) as u8));
+            }
+            let number = (address >> 5 & 0x7fff | (address & 4) << 13) as u16;
+            let reason = if old {
+                0x25
+            } else if u64::from(number) >= 2 << (self.latched_table & 0xf) {
+                0x21
+            } else {
+                let at = (self.latched_table & !0xfff) + u64::from(number) * 16;
+                let ram = self.ram.clone();
+                let [low, high] = *self.entries.entry(number).or_insert_with(|| [ram.read(at), ram.read(at + 8)]);
+                let sender = match high >> 18 {
+                    0b01 => high & 0x3ffff == u64::from(source.0),
+                    0b10 => (high >> 8 & 0xff..=high & 0xff).contains(&u64::from(source.0 >> 8)),
+                    _ => false,
+                };
+                if low & 1 == 0 {
+                    0x22
+                } else if low & 0xffff_00ff_ff00_ffee != 0 {
+                    0x24
+                } else if !sender {
+                    0x26
+                } else {
+                    return Some(((low >> 16) as u8, (low >> 40) as u8));
+                }
+            };
+            self.records[0] = [u64::from(number) << 48, 1 << 63 | reason << 32 | u64::from(source.0)];
+            self.faults |= FAULT_PENDING;
+            None
         }
 
         /// A device reads or writes: what it reaches, if anything.
@@ -484,15 +635,18 @@ mod tests {
                 GCMD if self.mood == Mood::Dead => {}
                 GCMD => {
                     let changed = (self.status ^ value) & LASTING;
-                    assert!((changed | value & SET_ROOT).count_ones() <= 1, "one thing at a time");
+                    assert!((changed | value & (SET_ROOT | SET_INTERRUPTS)).count_ones() <= 1, "one thing at a time");
                     self.history.push(value);
                     if value & SET_ROOT != 0 {
                         self.latched = self.root;
                     }
+                    if value & SET_INTERRUPTS != 0 {
+                        self.latched_table = self.table;
+                    }
                     if changed & QUEUE != 0 && value & QUEUE == 0 {
                         self.head = 0;
                     }
-                    self.status = self.status & SET_ROOT | value;
+                    self.status = self.status & (SET_ROOT | SET_INTERRUPTS) | value;
                 }
                 FSTS => self.faults &= !(value & (FAULT_OVERFLOW | QUEUE_ERRORS)),
                 FECTL => {}
@@ -516,6 +670,7 @@ mod tests {
             match at {
                 RTADDR => self.root = value,
                 IQA => self.queue = value,
+                IRTA => self.table = value,
                 IQT => {
                     self.tail = value;
                     self.work();
@@ -550,13 +705,16 @@ mod tests {
 
     #[test]
     fn registers_of_known_units() {
-        assert_eq!(features(), Features { levels: 3, last_domain: 0xffff, coherent: false, faults: (0x220, 1) });
+        assert_eq!(features(), Features { levels: 3, last_domain: 0xffff, coherent: false, interrupts: Ok(()), faults: (0x220, 1) });
         let error = |cap, ecap, size| Features::new(cap, ecap, size).unwrap_err();
         assert!(matches!(error(CAP, ECAP & !2, 0x1000), Error::Unsupported(_)));
         assert!(matches!(error(CAP & !0x1f00, ECAP, 0x1000), Error::Unsupported(_)));
         assert!(matches!(error(CAP | 7, ECAP, 0x1000), Error::Unsupported(_)));
         assert!(matches!(error(CAP | 0x3ff << 24, ECAP, 0x1000), Error::Unsupported(_)));
         assert_eq!(Features::new(CAP & !0x200 | 0x400, ECAP | 1, 0x1000).unwrap().levels, 4);
+        for ecap in [ECAP & !8, ECAP | 1 << 61] {
+            assert!(Features::new(CAP, ecap, 0x1000).unwrap().interrupts.is_err());
+        }
     }
 
     #[test]
@@ -571,14 +729,14 @@ mod tests {
     fn what_was_on_is_turned_off_first() {
         let mut ram = Shared(Rc::new(RefCell::new(Ram::new(10))));
         let mut model = Model::new(&ram);
-        model.status = TRANSLATE | QUEUE | INTERRUPTS;
+        model.status = TRANSLATE | QUEUE | INTERRUPTS | OLD_FORMAT;
         model.answer = 1;
         // What it remembers from then would let a device through.
         model.contexts.insert(DISK.0, [0x9001, 0x101]);
         model.addresses.insert((1, 0x1000), Some(0x1000));
         let setup = setup(&mut ram);
         Unit::start(&mut model, &mut ram, features(), setup).unwrap();
-        assert_eq!(model.history[..3], [QUEUE | INTERRUPTS, QUEUE, 0]);
+        assert_eq!(model.history[..4], [QUEUE | INTERRUPTS | OLD_FORMAT, QUEUE | OLD_FORMAT, QUEUE, 0]);
         assert_eq!(model.answer, 2);
         assert_eq!(model.access(DISK, 0x1000), None);
     }
@@ -654,6 +812,67 @@ mod tests {
             // It never came to the point of translating with tables it did not confirm.
             assert_eq!(model.status & TRANSLATE, 0);
         }
+    }
+
+    /// As a message of the new format carries it.
+    fn message(number: u8) -> u64 {
+        0xfee0_0010 | u64::from(number) << 5
+    }
+
+    #[test]
+    fn only_the_interrupt_that_the_device_was_given() {
+        let (mut ram, mut model, mut unit) = started(20);
+        // Before they are checked a device can send any, and there is nothing to allow.
+        assert_eq!(model.interrupt(DISK, 0xfee0_3000, 0xf0), Some((0xf0, 3)));
+        let disk = Interrupt { vector: 64, cpu: 3, level: false, from: Senders::One(DISK.0) };
+        assert_eq!(unit.allow(&mut model, &mut ram, 64, disk), Ok(()));
+        // What it remembers from an earlier table.
+        model.entries.insert(70, [0x0046_0001, 0b01 << 18 | 0x0010]);
+        let table = ram.page().unwrap();
+        unit.check_interrupts(&mut model, &mut ram, table).unwrap();
+        assert!(unit.checks_interrupts());
+        assert_eq!(model.history[3..], [QUEUE | TRANSLATE | SET_INTERRUPTS, QUEUE | TRANSLATE | INTERRUPTS]);
+        assert_eq!(model.interrupt(DISK, 0xfee0_3000, 0xf0), None);
+        assert_eq!((model.interrupt(DISK, message(64), 0), model.interrupt(DISK, message(70), 0)), (None, None));
+
+        unit.allow(&mut model, &mut ram, 64, disk).unwrap();
+        assert_eq!(model.interrupt(DISK, message(64), 0), Some((64, 3)));
+        assert_eq!(model.interrupt(USB, message(64), 0), None);
+        assert_eq!(model.interrupt(DISK, message(65), 0), None);
+        assert_eq!(model.interrupt(DISK, 0xfee0_3000, 64), None);
+        // The last entry of the table and the first after it.
+        let last = Interrupt { vector: 255, cpu: 0, level: true, from: Senders::Buses(3, 4) };
+        unit.allow(&mut model, &mut ram, 255, last).unwrap();
+        for (source, arrives) in [(0x02ff, false), (0x0300, true), (0x04ff, true), (0x0500, false)] {
+            assert_eq!(model.interrupt(Source(source), message(255), 0).is_some(), arrives);
+        }
+        assert_eq!(model.interrupt(Source(0x0300), 0xfee0_0010 | 256 << 5, 0), None);
+
+        unit.disallow(&mut model, &mut ram, 64).unwrap();
+        assert_eq!(model.interrupt(DISK, message(64), 0), None);
+        let mut seen = Vec::new();
+        unit.faults(&mut model, |fault| seen.push(fault));
+        assert!(matches!(seen[..], [Fault { source: DISK, reason: 0x22, .. }]) && seen[0].interrupt());
+    }
+
+    #[test]
+    fn interrupts_that_cannot_be_checked_arrive_as_before() {
+        for (mood, error) in [(Mood::Silent, Error::Timeout), (Mood::Refuses, Error::Queue)] {
+            let (mut ram, mut model, mut unit) = started(20);
+            let table = ram.page().unwrap();
+            model.mood = mood;
+            assert_eq!(unit.check_interrupts(&mut model, &mut ram, table), Err(error));
+            assert!(!unit.checks_interrupts());
+            assert_eq!(model.interrupt(DISK, 0xfee0_0000, 64), Some((64, 0)));
+            // Memory is protected all the same.
+            assert_eq!(model.access(DISK, 0x1000), None);
+        }
+        // Not confirmed, so the entry may still be remembered.
+        let (mut ram, mut model, mut unit) = started(20);
+        let table = ram.page().unwrap();
+        unit.check_interrupts(&mut model, &mut ram, table).unwrap();
+        model.mood = Mood::Silent;
+        assert_eq!(unit.disallow(&mut model, &mut ram, 64), Err(Error::Timeout));
     }
 
     #[test]

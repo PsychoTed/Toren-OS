@@ -238,12 +238,34 @@ pub(super) fn json_flag(args: &str) -> (bool, &str) {
 /// The security tier and its reason (ADR-0026). Full needs enforced IOMMU
 /// isolation, TPM 2.0 and Secure Boot; Toren uses only the first of them yet, so
 /// every machine is Basic for now and only the reason differs.
-fn security_tier(iommu: Iommu) -> Msg {
-    match iommu {
+fn security_tier(iommus: Iommus) -> Msg {
+    match iommus.memory {
         Iommu::Missing => Msg::SecTierNoIommu,
         Iommu::Off => Msg::SecTierIommuOff,
         Iommu::Partly => Msg::SecTierIommuPartly,
+        Iommu::On if iommus.interrupts != Iommu::On => Msg::SecTierInterrupts,
         Iommu::On => Msg::SecTierNoTpm,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Iommus {
+    /// Which memory devices reach.
+    memory: Iommu,
+    /// Which interrupts they send.
+    interrupts: Iommu,
+    /// How many accesses and interrupts were stopped.
+    stopped: u64,
+}
+
+impl Iommus {
+    /// `bits` from the security record: there is a table, also if it could not be read.
+    fn found(self, bits: u32) -> Iommus {
+        Iommus {
+            memory: self.memory.found(bits),
+            interrupts: self.interrupts.found(bits),
+            ..self
+        }
     }
 }
 
@@ -257,7 +279,6 @@ enum Iommu {
 }
 
 impl Iommu {
-    /// `bits` from the security record: there is a table, also if it could not be read.
     fn found(self, bits: u32) -> Iommu {
         match self {
             Iommu::Missing if bits & (SEC_DMAR | SEC_IVRS) != 0 => Iommu::Off,
@@ -1237,7 +1258,7 @@ impl Shell {
         out!(self, "{colour}{detail}{NORMAL}\n");
     }
 
-    fn security_text(&mut self, records: Records<'_>, (iommu, stopped): (Iommu, u64)) {
+    fn security_text(&mut self, records: Records<'_>, iommus: Iommus) {
         let Some(r) = records.clone().find(|r| r.tag == 1) else {
             return;
         };
@@ -1306,24 +1327,25 @@ impl Shell {
             random,
             format_args!("{}", if random { on } else { weak }),
         );
-        let iommu = iommu.found(bits);
-        let state = match iommu {
-            Iommu::Missing => self.t(Msg::SecIommuNone),
-            Iommu::Off => self.t(Msg::SecIommuOff),
-            Iommu::Partly => self.t(Msg::SecIommuPartly),
-            Iommu::On => on,
-        };
-        if stopped == 0 {
-            self.status_line(Msg::SecIommu, iommu == Iommu::On, format_args!("{state}"));
-        } else {
-            let word = self.t(Msg::SecIommuStopped);
-            self.status_line(
-                Msg::SecIommu,
-                false,
-                format_args!("{state}; {word}: {stopped}"),
-            );
+        let iommus = iommus.found(bits);
+        for (label, iommu, stopped) in [
+            (Msg::SecIommu, iommus.memory, iommus.stopped),
+            (Msg::SecIommuInterrupts, iommus.interrupts, 0),
+        ] {
+            let state = match iommu {
+                Iommu::Missing => self.t(Msg::SecIommuNone),
+                Iommu::Off => self.t(Msg::SecIommuOff),
+                Iommu::Partly => self.t(Msg::SecIommuPartly),
+                Iommu::On => on,
+            };
+            if stopped == 0 {
+                self.status_line(label, iommu == Iommu::On, format_args!("{state}"));
+            } else {
+                let word = self.t(Msg::SecIommuStopped);
+                self.status_line(label, false, format_args!("{state}; {word}: {stopped}"));
+            }
         }
-        let tier = self.t(security_tier(iommu));
+        let tier = self.t(security_tier(iommus));
         self.status_line(Msg::SecTier, false, format_args!("{tier}"));
         match r.str(56, 16) {
             "" => {
@@ -1358,7 +1380,7 @@ impl Shell {
         );
     }
 
-    fn security_json(&mut self, records: Records<'_>, (iommu, stopped): (Iommu, u64)) {
+    fn security_json(&mut self, records: Records<'_>, iommus: Iommus) {
         let Some(r) = records.clone().find(|r| r.tag == 1) else {
             return;
         };
@@ -1394,8 +1416,9 @@ impl Shell {
             j.field_bool("guard_pages", true)
                 .field_bool("zero_on_free", true)
                 .field_bool("iommu_present", bits & (SEC_DMAR | SEC_IVRS) != 0)
-                .field_str("iommu", iommu.found(bits).word())
-                .field_u64("iommu_stopped", stopped);
+                .field_str("iommu", iommus.memory.found(bits).word())
+                .field_str("iommu_interrupts", iommus.interrupts.found(bits).word())
+                .field_u64("iommu_stopped", iommus.stopped);
             j.key("mem_encryption_supported");
             match r.str(56, 16) {
                 "" => j.null(),
@@ -1619,14 +1642,14 @@ impl Shell {
             "Firmware  {firmware_name}, Secure Boot {secure_boot}\n"
         );
         let mut iommu = "none";
-        let (state, _) = self.iommu_state();
+        let iommus = self.iommu_state();
         self.info(kind::SECURITY, 0, |s, mut records, _| {
             let Some(r) = records.find(|r| r.tag == 1) else {
                 return;
             };
             let bits = r.u32(0);
             let on = |i: u32| if bits & (1 << i) != 0 { "+" } else { "-" };
-            let tier = s.t(security_tier(state.found(bits)));
+            let tier = s.t(security_tier(iommus.found(bits)));
             let meltdown = match (bits & SEC_ISOLATION != 0, bits & SEC_MELTDOWN != 0) {
                 (true, _) => "isolated",
                 (false, false) => "not affected",
@@ -1697,22 +1720,30 @@ impl Shell {
     }
 
     /// What the IOMMUs do together, and how many accesses they have stopped.
-    fn iommu_state(&mut self) -> (Iommu, u64) {
-        let mut answer = (Iommu::Missing, 0);
-        self.info(kind::IOMMU, 0, |_, records, _| {
-            let units = records.clone().filter(|r| r.tag == 2).count();
-            let on = records
-                .clone()
-                .filter(|r| r.tag == 2 && r.u8(7) == 1)
-                .count();
-            let state = match on {
+    fn iommu_state(&mut self) -> Iommus {
+        let mut answer = Iommus {
+            memory: Iommu::Missing,
+            interrupts: Iommu::Missing,
+            stopped: 0,
+        };
+        self.info(kind::IOMMU, 0, |_, mut records, _| {
+            let (mut units, mut on, mut interrupts) = (0, 0, 0);
+            for r in records.clone().filter(|r| r.tag == 2) {
+                units += 1;
+                on += u32::from(r.u8(7) == 1);
+                interrupts += u32::from(r.u32(44) == 1);
+            }
+            let state = |on| match on {
                 _ if units == 0 => Iommu::Missing,
                 0 => Iommu::Off,
                 on if on == units => Iommu::On,
                 _ => Iommu::Partly,
             };
-            let mut records = records;
-            answer = (state, records.find(|r| r.tag == 1).map_or(0, |r| r.u64(8)));
+            answer = Iommus {
+                memory: state(on),
+                interrupts: state(interrupts),
+                stopped: records.find(|r| r.tag == 1).map_or(0, |r| r.u64(8)),
+            };
         });
         answer
     }
@@ -1758,8 +1789,11 @@ impl Shell {
                     if r.u16(0) != 0 {
                         out!(self, " in segment {}", r.u16(0));
                     }
-                    if r.u8(7) == 1 {
-                        out!(self, " on");
+                    if r.u8(7) == 1 && r.u32(44) == 1 {
+                        out!(self, " on, checks interrupts");
+                    } else if r.u8(7) == 1 {
+                        let why = r.str(48, 48);
+                        out!(self, " on, {YELLOW}interrupts not checked: {why}{NORMAL}");
                     } else {
                         out!(self, " {YELLOW}off: {}{NORMAL}", r.str(48, 48));
                     }

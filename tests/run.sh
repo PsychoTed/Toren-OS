@@ -108,6 +108,7 @@ ahci-driver              uefi max     2 ahci_driver     selftest
 nvme-driver              uefi max     2 nvme_driver     selftest
 sdhci-driver             uefi max     2 sdhci_driver    selftest
 attack-iommu-intel       uefi max     2 iommu_attack    selftest
+attack-iommu-intel-dma   uefi max     2 iommu_attack    selftest
 attack-iommu-intel-off   uefi max     2 iommu_attack_off selftest
 attack-no-iommu          uefi max     2 iommu_attack    selftest
 session-launcher         bios max     2 session_launcher selftest
@@ -190,6 +191,7 @@ tfs-disk-gpt-backup      bios max     2 tfs_disk        cases
 tfs-disk-iommu-intel     uefi max     2 tfs_disk        cases
 tfs-disk-iommu-intel-past uefi max    2 tfs_disk        cases
 tfs-disk-iommu-amd       uefi max     2 tfs_disk        cases
+tfs-disk-iommu-intel-dma uefi max     2 tfs_disk        cases
 foreign-fs               bios max     2 foreign_fs      cases
 foreign-fs-mbr           bios max     2 foreign_fs_mbr  cases
 foreign-fs-mbr-nvme      bios max     2 foreign_fs_mbr  cases
@@ -866,7 +868,10 @@ run_case_once() {
     fi
     if [[ "$name" = pci-device-dmar || "$name" = *-iommu-intel* ||
         ( -n "${TEST_IOMMU:-}" && "$name" != @(*-iommu-amd|*-no-iommu|tfs-disk-ahci|pci-no-mcfg|pci-mcfg-in-ram) ) ]]; then
-        devices+=(-device intel-iommu)
+        # An IOMMU with `-dma` cannot check interrupts.
+        local intremap=on
+        [[ "$name" = *-iommu-intel-dma ]] && intremap=off
+        devices+=(-device "intel-iommu,intremap=$intremap")
         # Virtual devices go past the IOMMU unless told not to: `-past` checks that Toren sees it.
         [[ "$name" = *-past ]] || devices+=(-global virtio-device.iommu_platform=on)
     fi
@@ -1096,9 +1101,13 @@ sys.exit(0 if ok else 1)
     fi
     if [[ "$name" = attack-* && "$verdict" = OK ]]; then
         # The same attack does its harm without an IOMMU: so the test would see it.
-        local held=open
-        [ "$name" = attack-iommu-intel ] && held=protected
+        local held=open interrupts=open
+        [[ "$name" = attack-iommu-intel?(-dma) ]] && held=protected
+        [ "$name" = attack-iommu-intel ] && interrupts=checked
         if ! grep -aqE "^TEST: iommu_attack pass $held" "$OUT/$name.log" ||
+            ! grep -aqF "TEST: iommu_attack interrupts are $interrupts" "$OUT/$name.log" ||
+            { [ "$interrupts" = checked ] &&
+                ! grep -aqE '^IOMMU: stopped [0-9a-f:.]+ from sending an interrupt \(reason ' "$OUT/$name.log"; } ||
             { [ "$held" = protected ] &&
                 ! grep -aqE '^IOMMU: stopped 0000:[0-9a-f]{2}:[0-9a-f]{2}\.0 from writing to 0x[0-9a-f]+000 \(reason ' "$OUT/$name.log"; }; then
             verdict="FAIL (the device was not held: expected $held)"
@@ -1289,15 +1298,18 @@ sys.exit(0 if ok else 1)
     # (ADR-0062). Intel's is on, AMD's is not used yet.
     if [[ "$name" = tfs-disk-iommu-* && "$verdict" = OK ]]; then
         local table=DMAR maker='Intel VT-d'
-        local on=1 unit='fed90000 for listed devices on, version 1\.0, cap [1-9a-f][0-9a-f]{8,15} ecap [1-9a-f][0-9a-f]*'
+        local on=1 no='' unit='fed90000 for listed devices on, checks interrupts, version 1\.0, cap [1-9a-f][0-9a-f]{8,15} ecap [1-9a-f][0-9a-f]*'
         if [[ "$name" = tfs-disk-iommu-amd ]]; then
             table=IVRS maker=AMD-Vi on=0
             unit='fed80000 for listed devices .*off: AMD not used yet.*, features [1-9a-f][0-9a-f]*'
+        elif [[ "$name" = *-dma ]]; then
+            no=', no interrupt remapping'
+            unit='fed90000 for listed devices on, .*interrupts not checked: not offered by the firmware.*, version 1\.0, cap .*'
         fi
         if ! grep -aqE '^TEST: tfs_disk phase=write pass' "$OUT/$name.log" ||
             ! grep -aqE '^Security  Basic: ' "$OUT/$name.log" ||
             ! grep -aqE "^ACPI      [1-9][0-9]* tables, IOMMU table: $table[[:space:]]*\$" "$OUT/$name.log" ||
-            ! grep -aqE "^IOMMU     $maker, $on of 1 unit\(s\) on, 0 reserved range\(s\), [0-9]+ KiB tables[[:space:]]*\$" "$OUT/$name.log" ||
+            ! grep -aqE "^IOMMU     $maker, $on of 1 unit\(s\) on, 0 reserved range\(s\), [0-9]+ KiB tables$no[[:space:]]*\$" "$OUT/$name.log" ||
             ! grep -aqE "^  $unit[[:space:]]*\$" "$OUT/$name.log" ||
             grep -aqF 'Skipped: IOMMU' "$OUT/$name.log"; then
             verdict="FAIL (the IOMMU is not described as it is)"

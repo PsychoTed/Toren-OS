@@ -106,6 +106,27 @@ pub fn sources(places: &[Place], address: Address) -> Option<Vec<u16>> {
     Some(sources)
 }
 
+/// Which numbers an interrupt from a device can arrive with, given the [`sources`] of the device:
+/// only its own, or behind older bridges any on the buses that they put there (VT-d 5.1.1).
+pub fn senders(sources: &[u16]) -> Senders {
+    let bus = |source: &u16| (source >> 8) as u8;
+    match sources {
+        [one] => Senders::One(*one),
+        // An empty list does not come from `sources`. Nobody has a number on a bus below 1 and above 0.
+        _ => Senders::Buses(
+            sources.iter().map(bus).min().unwrap_or(1),
+            sources.iter().map(bus).max().unwrap_or(0),
+        ),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Senders {
+    One(u16),
+    /// From the first bus to the last.
+    Buses(u8, u8),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,7 +156,7 @@ mod tests {
     }
 
     fn listing(devices: Vec<Scope>) -> Unit {
-        Unit { segment: 0, base: 0x1000, size: 0x1000, covers: Covers::Listed, devices }
+        Unit { segment: 0, base: 0x1000, size: 0x1000, covers: Covers::Listed, devices, chips: vec![] }
     }
 
     fn scope(bridge: bool, path: &[(u8, u8)]) -> Scope {
@@ -184,6 +205,8 @@ mod tests {
         assert_eq!(sources(&places, (0, 1, 0, 0)).unwrap(), [0x0100]);
         assert_eq!(sources(&places, (0, 3, 5, 0)).unwrap(), [0x0328, 0x0300]);
         assert_eq!(sources(&places, (0, 4, 1, 0)).unwrap(), [0x0408, 0x0330, 0x0300]);
+        assert_eq!(senders(&[0x00a0]), Senders::One(0x00a0));
+        assert_eq!(senders(&[0x0408, 0x0330, 0x0300]), Senders::Buses(3, 4));
         // Bridges that say they are behind each other.
         let loops = [bridge(1, 0, Kind::Pci, 2, 2), bridge(2, 0, Kind::Pci, 1, 1), device(2, 1, 0)];
         assert_eq!(sources(&loops, (0, 2, 1, 0)).unwrap(), [0x0208, 0x0100]);

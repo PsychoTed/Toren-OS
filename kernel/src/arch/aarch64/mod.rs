@@ -295,6 +295,13 @@ pub(super) fn dma_translates(_device: super::pci_dma::Address) -> bool {
     false
 }
 
+/// What a device is to write, and where, to send an interrupt: nothing checks it here.
+pub(super) fn irq_message(_device: super::pci_dma::Address, message: (u64, u16)) -> Option<(u64, u16)> {
+    Some(message)
+}
+
+pub(super) fn irq_silence(_device: super::pci_dma::Address) {}
+
 /// No IOMMU is used here.
 pub(super) fn dma_attach(_device: super::pci_dma::Address) -> bool {
     true

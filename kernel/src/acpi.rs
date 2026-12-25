@@ -55,6 +55,8 @@ pub struct Info {
     /// Every I/O APIC (physical address, first GSI), the first one also in the two
     /// fields above; more than [`MAX_IOAPICS`] are skipped and noted.
     pub ioapics: [(u64, u32); MAX_IOAPICS],
+    /// The number that other tables know each of them by.
+    pub ioapic_ids: [u8; MAX_IOAPICS],
     pub ioapic_count: usize,
     pub overrides: [Override; MAX_OVERRIDES],
     pub override_count: usize,
@@ -126,6 +128,7 @@ impl Info {
         ioapic_addr: 0,
         ioapic_gsi_base: 0,
         ioapics: [(0, 0); MAX_IOAPICS],
+        ioapic_ids: [0; MAX_IOAPICS],
         ioapic_count: 0,
         overrides: [Override { irq: 0, gsi: 0, flags: 0 }; MAX_OVERRIDES],
         override_count: 0,
@@ -465,6 +468,7 @@ fn parse_madt(t: *const u8, len: usize, info: &mut Info) {
                 }
                 if info.ioapic_count < MAX_IOAPICS {
                     info.ioapics[info.ioapic_count] = ioapic;
+                    info.ioapic_ids[info.ioapic_count] = read(t, off + 2);
                     info.ioapic_count += 1;
                 }
             }

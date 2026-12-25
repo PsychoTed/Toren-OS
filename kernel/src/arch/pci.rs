@@ -2293,7 +2293,10 @@ impl Device {
             {
                 return Err(CapError::Denied);
             }
-            let result = super::pci_irq::bind(self.config, pid, super::pci_irq::Control::Msi(cap + 2), notification, bits, |(address, message)| {
+            let result = super::pci_irq::bind(self.config, pid, super::pci_irq::Control::Msi(cap + 2), notification, bits, |message| {
+                let Some((address, message)) = super::irq_message(function.address(), message) else {
+                    return false;
+                };
                 let (address, high) = halves(address);
                 if high != 0 && !wide {
                     return false;
@@ -2406,6 +2409,7 @@ impl Device {
             }
             let message = reserve(self.config, pid, Control::MsiX { control: cap + 2, entry: table },
                 notification, bits)?;
+            let message = super::irq_message(function.address(), message).ok_or(CapError::Denied)?;
             Ok((cap + 2, table, entries, message))
         }).map_err(|error| match error {
             ClaimError::Busy => CapError::Busy,
@@ -3239,6 +3243,7 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
                     }).is_ok_and(|masked| masked)
             }
         });
+        super::irq_silence(function.address());
         let halted = match table.object(root, rights::READ) {
             Ok(Object::PciDevice(device)) => halt_assigned(class, &device, &function, access),
             _ => false,
@@ -4049,6 +4054,27 @@ pub(super) fn test_bus_master(address: super::pci_dma::Address, on: bool) -> Opt
         probe_command(Some(if on { command | COMMAND_MASTER } else { command }));
     }).ok()?;
     Some(u64::from(read_ecam(config, 0x10) & !0xf))
+}
+
+/// Set the MSI message of a device that no driver takes, and turn it on.
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+pub(super) fn test_msi(address: super::pci_dma::Address, (message, data): (u64, u16)) -> Option<()> {
+    let config = FUNCTIONS.lock().iter().find(|function| function.address() == address)?.config;
+    let mut read = |reg| read_ecam(config, reg as u64);
+    let header = (read(0x0c) >> 16) as u8;
+    let cap = conventional_capability(&mut read, header, 0x05).ok()??;
+    with_pci_alias(config, AliasAccess::START, || {
+        let control = probe_config_halfword(cap + 2, None);
+        let (low, high) = halves(message);
+        probe_config_dword(cap + 4, low);
+        probe_config_dword(cap + 8, high);
+        // The only device that this is for has 64-bit addresses.
+        let enabled = control & !MSI_MULTIPLE_ENABLE | MSI_ENABLE;
+        (control & MSI_ADDRESS_64 != 0
+            && probe_config_halfword(cap + 12, Some(data)) == data
+            && probe_config_halfword(cap + 2, Some(enabled)) == enabled)
+            .then_some(())
+    }).ok()?
 }
 
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
