@@ -546,13 +546,16 @@ run_case_once() {
     elif [[ "$name" = usb-hub-shell ]]; then
         # The same, behind hubs: keyboard on port 1 of a hub on QEMU USB 2
         # port 1 (xHCI root port 5), mouse on port 2 of a second hub on that
-        # hub's port 3 (two tiers).
+        # hub's port 3 (two tiers). Five more mice there: nine devices at the same time (#649).
         devices=(-device pcie-root-port,id=pci-test-port
             -device nec-usb-xhci,bus=pci-test-port,id=xhci,msi=on
             -device usb-hub,bus=xhci.0,port=1
             -device usb-kbd,bus=xhci.0,port=1.1,id=usbkbd
             -device usb-hub,bus=xhci.0,port=1.3
-            -device usb-mouse,bus=xhci.0,port=1.3.2)
+            -device usb-mouse,bus=xhci.0,port=1.3.2
+            -device usb-mouse,bus=xhci.0,port=1.3.3 -device usb-mouse,bus=xhci.0,port=1.3.4
+            -device usb-mouse,bus=xhci.0,port=1.3.5 -device usb-mouse,bus=xhci.0,port=1.3.6
+            -device usb-mouse,bus=xhci.0,port=1.3.7)
     elif [[ "$name" = @(usb-net|driver-vm-usb) ]]; then
         # QEMU's own network behind the adapter, which nothing outside sees, with a web server on three ports: HTTP,
         # and HTTPS with a certificate from the authority that TEST_FETCH trusts and from another.
@@ -1528,6 +1531,8 @@ sys.exit(0 if ok else 1)
             ! grep -aqE '^xhci-driver: root port 5 hub ports=8 ' "$OUT/$name.log" ||
             ! grep -aqE '^xhci-driver: hub port 5\.3 hub ports=8 ' "$OUT/$name.log" ||
             ! grep -aqE '^xhci-driver: hub port 5\.3\.2 mouse boot protocol ' "$OUT/$name.log" ||
+            [[ $(grep -acE '^xhci-driver: hub port 5\.3\.[2-7] mouse boot protocol ' "$OUT/$name.log") != 6 ]] ||
+            grep -aqF 'xhci-driver: no available slot' "$OUT/$name.log" ||
             ! grep -aqF 'xhci-driver: hub port 5.1 device detached' "$OUT/$name.log" ||
             [[ $(grep -acE '^xhci-driver: hub port 5\.1 keyboard boot protocol ' "$OUT/$name.log") -lt 2 ]]; then
             verdict="FAIL (USB input behind hubs did not arrive)"

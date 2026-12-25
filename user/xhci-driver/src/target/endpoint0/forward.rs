@@ -427,7 +427,7 @@ impl Guest {
         io: &EventRegisters<'_>,
         rings: &mut Rings,
         ports: &mut RootPorts,
-        slots: &mut [Option<ActiveSlot>; super::MAX_SLOTS],
+        slots: &mut super::Slots,
         now: u64,
         end: &mut u64,
     ) {

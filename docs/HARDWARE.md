@@ -43,6 +43,9 @@ only from a real run.
    `hwinfo`; the boot log lists them as `xhci-driver: ...` lines, as
    `root port N` or, behind USB hubs, `hub port N.a.b` (root port, then
    the hub ports).
+   Toren uses at most 16 devices on a controller at the same time, and each hub is one of them. A hub
+   may have 15 ports, and five hubs may follow each other. A device past that is not used, and
+   the log says so (`no available slot`, `too deep`).
 
 **Your disks are safe.** The normal boot entries never write to a disk
 that does not already hold a Toren TFS pool: such disks are only read

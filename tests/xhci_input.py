@@ -43,8 +43,8 @@ def type_into_shell(monitor, log, hubs=False):
     """
     armed = b"report ring armed"
     wait_for_marker(log, b"xhci-driver: keyboard input active")
-    # Keyboard and mouse rings, and each hub's status change ring.
-    rings = 4 if hubs else 2
+    # Keyboard and mouse rings, and each hub's status change ring. Behind the hubs there are six mice.
+    rings = 9 if hubs else 2
     wait_for_count(log, armed, rings)
     with socket.socket(socket.AF_UNIX) as connection:
         connection.settimeout(3)
