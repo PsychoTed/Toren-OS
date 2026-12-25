@@ -3560,9 +3560,15 @@ mod target {
                                     None => Some(self.windows[slot].as_slice()),
                                 };
                                 let frame = frame.filter(|frame| frame.len() >= length);
+                                // `APPS[0]` is the system terminal.
+                                let selected = if managed.desktop.dock_apps[slot] == Some(0) {
+                                    super::theme::terminal()
+                                } else {
+                                    palette()
+                                };
                                 if let Some(fill) = slot_fill(
                                     trusted,
-                                    &palette(),
+                                    &selected,
                                     frame.is_some(),
                                     super::scale::percent() != 100,
                                 ) {

@@ -15,6 +15,7 @@ pub fn field(k: Key) -> (&'static str, &'static str) {
         Key::Theme => "theme",
         Key::CornerRadius | Key::WindowShadow => "shape",
         _ if k.name().starts_with("theme.glass.") => "glass",
+        _ if k.name().starts_with("theme.terminal.") => "terminal",
         _ => "colors",
     };
     (

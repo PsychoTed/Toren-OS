@@ -23,7 +23,7 @@ commands and [Security model](SECURITY_MODEL.md) before touching the reader.
 - #588 and #595 introduced the colour audit, Night, Day, High Contrast and
   ten role overrides. See `gui/check-colours.py`, `user/toren-settings/src/appearance.rs`,
   `user/settings-server/src/{document,server}.rs` and `user/shell/src/target/settings.rs`.
-  Validate the complete palette and write up to 18 settings atomically in one
+  Validate the complete palette and write up to 27 settings atomically in one
   scope. Preserve 4.5:1 text contrast, 7:1 in High Contrast, glass off in High
   Contrast and OKLab ΔE ≥ 0.10 from security colours for explicit custom colours.
   Trusted surfaces and frames use fixed colours in
@@ -55,7 +55,7 @@ See the [design on the PR branch](https://github.com/PsychoTed/Toren-OS/blob/3f2
 `Client::import_theme(id, &candidate, deadline)` in
 `user/toren-settings/src/theme_file.rs` uses operation 13 with General authority.
 The settings server serializes duplicate and quota checks in `server.rs`.
-Its `theme.rs` revalidates the 80-byte numeric record, version, 18 typed values,
+Its `theme.rs` revalidates the 116-byte numeric record, version, 27 typed values,
 panel height, contrast and reserved colours. It saves canonical data only.
 No overwrite, activation, revision bump or watcher notification occurs.
 
