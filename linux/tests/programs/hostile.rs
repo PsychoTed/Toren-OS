@@ -381,6 +381,24 @@ fn attack(kernel: &Kernel, goal: &Goal, is_locked: bool) {
         "capabilities with more rights: {}",
         table.iter().filter(|c| more(c)).count()
     );
+
+    given_up_calls(kernel);
+}
+
+/// The system calls that the lock gives up (ADR-0063 step 6). After the lock each one, called straight from
+/// the runtime's code, must answer NOT_SUPPORTED (9) and do nothing, whatever arguments it is given. A copy
+/// inherits that. Before the lock they answer for another reason (a capability is missing, 2, or the call
+/// takes no handle; 9 only where the kernel was built without the feature, as for machines).
+fn given_up_calls(kernel: &Kernel) {
+    const GIVEN_UP: [u64; 24] = [
+        23, 24, 25, 27, 28, 29, 30, 31, 32, 33, 35, 37, 39, 40, 41, 43, 44, 45, 51, 52, 53, 54, 55,
+        58,
+    ];
+    let given_up: Vec<_> = GIVEN_UP
+        .iter()
+        .map(|call| format!("{call}:{}", kernel.call(*call, [0, 0, 0])))
+        .collect();
+    println!("given-up calls: {}", given_up.join(" "));
 }
 
 /// What no library asks for. The service ends whoever does, so each has a process of its own.
@@ -485,6 +503,7 @@ pub fn run() {
         // As for every page.
         child("what it starts", NEWPID, || {
             show_table(&kernel.table());
+            given_up_calls(&kernel);
             is_whole(&kernel);
         });
     });

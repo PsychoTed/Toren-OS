@@ -601,6 +601,15 @@ pub unsafe fn syscall_redirect(entry: u64, code: u64, length: u64) -> Result<(),
     invoke(49, [entry, code, length, 0, 0, 0]).map(|_| ())
 }
 
+/// Give up every system call whose bit is set in `mask` (bit N for call N, N < 64): from now on each such
+/// call from this process, and from every copy it makes, returns [`Error::NotSupported`] and does nothing
+/// (ABI 0.82, ADR-0063). Only a Linux-personality process can ask. The mask only grows; nothing takes a
+/// call back. Giving up a call the runtime itself needs would stop the program, so the caller chooses with
+/// care.
+pub fn give_up_syscalls(mask: u64) -> Result<(), Error> {
+    invoke(59, [mask, 0, 0, 0, 0, 0]).map(|_| ())
+}
+
 /// Let the program's faults and interruptions in this thread go to `handler`, and return the thread's
 /// number (ABI 0.57). At `handler`, `rdi` is `area`. There are 21 words: rax, rbx, rcx, rdx, rsi, rdi,
 /// rbp, rsp, r8 to r15, rip and rflags of the program; then the exception's number ([`INTERRUPTED`] if

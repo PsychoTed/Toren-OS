@@ -176,6 +176,43 @@ pub fn set_current_redirect(cpu: usize, p: &Process) {
     if let Some(slot) = CURRENT_REDIRECT.get(cpu) {
         slot.set(p.redirect.get());
     }
+    if let Some(slot) = CURRENT_GIVEN_UP.get(cpu) {
+        slot.store(p.given_up.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+}
+
+/// This CPU's copy of the running process's given-up mask (`given_up`), set by the scheduler before every
+/// switch to a user thread, like the redirection. 0 while a native process or a kernel thread runs, so the
+/// syscall path reads it with one relaxed load and no scheduler lock.
+static CURRENT_GIVEN_UP: [AtomicU64; crate::sync::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; crate::sync::MAX_CPUS];
+
+/// The given-up mask of the process running on this CPU, for `syscall::dispatch`. Interrupts are off.
+pub fn given_up_here() -> u64 {
+    CURRENT_GIVEN_UP
+        .get(crate::arch::cpu_index())
+        .map_or(0, |slot| slot.load(Ordering::Relaxed))
+}
+
+/// `give_up_syscalls(mask)`: the running process gives up every call whose bit is set, for good and for
+/// every copy it makes from now on (ADR-0063 step 6). Only a Linux-personality process; a native one gets
+/// `Err`. The mask only grows, and nothing takes a call back. Calls N >= 64 cannot be given up (there are
+/// none), and bits for them are ignored.
+pub fn give_up_syscalls(mask: u64) -> Result<(), ()> {
+    let p = crate::sched::current_process().ok_or(())?;
+    if p.personality != Personality::Linux {
+        return Err(());
+    }
+    let now = p.given_up.fetch_or(mask, Ordering::Relaxed) | mask;
+    // So this thread, which goes on running on this CPU, is held to it at once; other CPUs get it at their
+    // next switch. A process gives up calls while it has one thread (it has just locked itself in), so no
+    // other thread is running it elsewhere.
+    crate::sync::without_interrupts(|| {
+        if let Some(slot) = CURRENT_GIVEN_UP.get(crate::arch::cpu_index()) {
+            slot.store(now, Ordering::Relaxed);
+        }
+    });
+    Ok(())
 }
 
 /// Whether the thread running on each CPU has another GS base in the program than in the runtime
@@ -243,6 +280,10 @@ pub struct Process {
     personality: Personality,
     /// Set once by the process itself (`redirect_syscalls`).
     redirect: Redirect,
+    /// System calls this process has given up for good (`give_up_syscalls`, ADR-0063 step 6): bit N, for
+    /// N < 64, means call N returns `NOT_SUPPORTED` without doing anything. Only grows. A copy inherits it,
+    /// so a confined program cannot shed the restriction by making a copy.
+    given_up: AtomicU64,
     space: Arc<AddressSpace>,
     /// Where its first stack and startup page are (never changes).
     place: StackPlace,
@@ -330,6 +371,7 @@ impl Process {
             name,
             personality,
             redirect: Redirect::none(),
+            given_up: AtomicU64::new(0),
             page_limit: AtomicU64::new(default_page_limit(space.account())),
             space,
             place,
@@ -791,6 +833,8 @@ pub fn copy(original: &Process, name: &'static str, start_at: Start, init: impl 
         MapNewError::BadRange | MapNewError::NoMemory => SpawnError::NoMemory,
     })?;
     let p = Process::new(name, original.personality, space, original.place, original.image.clone())?;
+    // A copy of a confined process is confined the same way, before it runs its first instruction.
+    p.given_up.store(original.given_up.load(Ordering::Relaxed), Ordering::Relaxed);
     init(&p)?;
     crate::sched::spawn_user(p.clone(), None, name, (start_at.entry, start_at.stack, start_at.arg), start).map_err(SpawnError::Thread)?;
     Ok(p)

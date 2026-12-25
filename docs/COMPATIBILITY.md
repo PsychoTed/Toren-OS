@@ -385,7 +385,10 @@ Programs lock themselves in with these on Linux, and Chromium does
   the keyboard and the terminal from the process, for good and for all that it starts. It keeps what it has open, through a way to single files, and what
   others send it. What it writes to the terminal goes nowhere. What the runtime had in its memory of files and messages from before is wiped. Every other `chroot` gets
   `EPERM`, also one to an empty folder by the first program of the command.
-* **`seccomp`** gets `EINVAL` too. Toren is to have its own limit on kernel calls (step 6).
+* **`seccomp`** gets `EINVAL` too. Instead, when a Linux program has locked itself in, the runtime gives up the Toren kernel calls it no longer needs
+  (`give_up_syscalls`, syscall 59, [ADR-0063](adr/0063-confining-chromiums-processes.md) step 6): from then on each returns `NOT_SUPPORTED`, for the process and
+  for every copy it makes, and the confined code, its own runtime included, cannot take them back. This is Toren's equivalent of a seccomp filter, with a fixed
+  list instead of a program the kernel runs.
 * Differences: a map to another number, such as `unshare --map-root-user`, is refused (`EPERM`), and a program cannot write the map of its child.
   In a namespace for numbers all but the first program have numbers that do not begin at 2, and `SO_PEERCRED` gives the
   number outside for a program that was started there later, where Linux gives 0. `unshare` does not know `CLONE_NEWPID` and `CLONE_NEWNET`.
