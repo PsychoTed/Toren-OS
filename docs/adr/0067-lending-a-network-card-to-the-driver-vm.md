@@ -1,0 +1,194 @@
+# ADR-0067: A network card is lent to the driver VM, and only its memory with it
+
+- **Status:** Proposal
+- **Type:** Security boundary, kernel interface
+- **Supplements:** [ADR-0022](0022-driver-strategy.md) section 6, [ADR-0044](0044-virtual-machine-capability.md), [ADR-0062](0062-devices-reach-only-their-drivers-memory.md)
+- **Date:** 2026-12-25
+
+Nothing here is built, except what "Tried" names.
+
+## Context
+
+Toren gets online through Linux for Wi-Fi on USB. Most laptops have their Wi-Fi card on PCI Express instead, and most
+wired ports sit there too. Linux has the drivers. But a PCI card reads and writes memory by itself, so the guest that
+controls it could reach all of Toren. ADR-0022 therefore demands an IOMMU, a group of its own and a reset that works. The
+IOMMU part is done (ADR-0062). This document decides how a card gets into the guest.
+
+**The guest is an enemy.** What follows must hold when Linux has been taken over and does its worst with the card.
+
+### What the cards in our machines need
+
+| Card | Seen in | Registers | Interrupts | Resets itself (FLR) |
+|---|---|---|---|---|
+| Intel Wireless 7265, `8086:095a` | Asus GL753VD | One range, 8 KiB | MSI, one message | Yes [1] |
+| Realtek 8111/8168, `10ec:8168` | Asus GL753VD | 4 KiB, and 16 KiB with the MSI-X table; ports not needed | MSI and MSI-X | **No** [2] |
+
+The columns come from lists that others have published of the same models, not from our machine. What the mini PC, the HP and the
+i7-8750H laptop have is not written down; `hwinfo` shows it.
+
+### Tried
+
+A guest kernel with PCI and without ACPI, on 2026-12-25 in plain QEMU: Linux 6.18.70 finds the bus through the ports `0xcf8` and
+`0xcfc`, takes the addresses that the card already has, and starts its drivers for two imitated Intel cards (`e1000e`, `igb`). So the guest needs
+neither ACPI nor firmware. PCI and five drivers (three wired Intel, Realtek, Intel Wi-Fi) make the guest's kernel 0.48 MB larger, 2.66 instead of 2.18.
+
+## Decision
+
+### 1. Who gets what
+
+| | Has |
+|---|---|
+| Linux | The card's registers, directly. Its own memory, also through the card |
+| `vm-host` | An imitated PCI bus with a host bridge and the card; the capability to the card |
+| Kernel | The real configuration registers, the IOMMU, the real interrupt and the reset |
+
+**Linux never writes a real configuration register.** `vm-host` answers those accesses itself: identity from the card, addresses
+of its own choice, one capability for MSI. A write changes the imitation and nothing else. Reason: configuration decides whether the card answers
+at all, its power state, where its registers lie and whom it may send to, and mistakes there reach the whole machine.
+Turning on bus mastering is passed on, as the call that every driver has.
+
+**The registers themselves are mapped into the guest,** uncached. An exit to `vm-host` for each access would cost two switches of process, and
+drivers do many. The kernel uses the rules it already has for `pci_map_mmio`: whole pages, nothing shared with another
+device, and never the page with the MSI-X table. An access to what is not mapped ends up in `vm-host`, which answers with ones and
+ignores writes.
+
+### 2. The card sees the guest's memory at the guest's addresses
+
+Its domain in the IOMMU holds the guest's RAM, each page at the address where the guest sees it, and nothing else. Linux then needs no
+knowledge of the IOMMU. The card cannot reach `vm-host`, the registers of other devices or the rest of Toren.
+
+- The guest's RAM is at the bottom, below 192 MiB, far from the addresses that mean an interrupt. The card's reserved ranges (RMRR, IVMD)
+  must not touch the guest's RAM. If one does, the card is not lent.
+- The kernel holds on to the RAM until the IOMMU has confirmed that the card is detached, or the card has been reset, also if `vm-host` has died
+  or the memory's capability is revoked. That is the rule for driver buffers today.
+- All of the guest's RAM is open to the card for as long as the guest lives. It cannot be narrower without a virtual IOMMU in the
+  guest, and it would protect Linux only from itself.
+
+### 3. One new call, before the guest first runs
+
+`vm_lend(vm, device, windows)` does everything or nothing:
+
+1. The device is of the class network, wired or wireless. No disk, graphics or USB controller, whatever `vm-host` asks for.
+2. Both DMA and interrupts are checked for it (ADR-0062), and nobody else in its group has a driver (section 5).
+3. The card is reset (section 4).
+4. The registers get their places in the guest's page tables, and the RAM in the card's domain. Then the domain is attached.
+
+It is refused once the guest has run. So the nested tables and the domain still never change while they are in use, and neither needs a
+way to take away a single page. The price is that a card cannot be added later: a new one means a new guest.
+
+A card that `vm-host` has can only be lent. It cannot ask for DMA buffers for it or map its registers into itself.
+
+### 4. Reset before and after
+
+**Before,** so that Linux gets a card without traces of the firmware or an earlier guest. **After,** always, also when the card
+stopped by itself: an ordinary driver of ours is trusted to have set it up sensibly, Linux is not.
+
+- **Function Level Reset** where the card has it. The kernel has the code.
+- **Otherwise a reset of the link** from the port above (Secondary Bus Reset), if everything behind that port goes with the loan. This is new, and
+  the Realtek cards need it.
+- **Neither:** the card is not lent. A card whose reset fails after a loan stays out of use until Toren restarts.
+
+A reset does not undo everything. Many network cards have a flash memory with an address and settings, some with firmware, and a hostile guest
+may be able to write there. It would last over a restart and reach whatever system uses the card next. The IOMMU still confines the card in Toren.
+This is the same for every system that lends out a card, and it is not solved here.
+
+### 5. The rest of the group stays free
+
+Devices that can reach each other without passing the IOMMU are one group (ADR-0062 section 6). The card is lent only if no other device
+in it has a driver, and none gets one while the loan lasts. Bridges do not count: they have no driver. The log and `hwinfo` name the device that
+stands in the way.
+
+ADR-0062 said that the whole group must *go with* the guest. Holding the others back gives the same protection, and Linux is not handed devices
+that it has no use for.
+
+**Intel's chipsets need an exception to work at all.** In the 100 and 200 series the control register of a root port's Access Control Services is at
+`0x148`, not at `0x146` where the standard has it, and Intel does not plan to fix it [3][4]. The same goes for the 7th generation's U and Y
+processors [5]. Toren writes at the standard place today. That does nothing, so the ports count as leaking: correct, but
+on the GL753VD all cards behind the chipset would then be one group, perhaps with the wired and wireless card as each other's
+hindrance. Toren gets a list of those ports, by number. The mini PC (i5-7200U) has that kind of processor too.
+
+### 6. Interrupts: one, through what exists
+
+The kernel binds the card's MSI to a notification of `vm-host`'s (`pci_irq_bind`), which calls `vm_interrupt` with the vector that Linux wrote in the
+imitated MSI register. The real message is the kernel's, and interrupt remapping refuses any other. An interrupt then costs two switches to
+`vm-host`. If measurements on a real card say that this is too slow, the kernel can pass it on itself, without a change to what Linux sees.
+
+- Linux gets one MSI message. Cards with several queues work with one. MSI-X is hidden, also on cards that have it.
+- **A card with MSI-X only, or with neither, is not lent.** The old interrupt line is shared between devices and would need more on both sides.
+- A flood of interrupts ends the loan, as it ends any driver today.
+
+### 7. When it happens
+
+The kernel looks for a network card that has no driver of Toren's own, and gives `vm-host` the first one that can be lent. That starts the
+guest at boot with its 64 MiB, as a USB network adapter does today. The same guest serves both: one card and one USB device at
+a time. A guest for each device would isolate them from each other and cost 64 MiB more; it can come later without any change to the call.
+
+`wifi`, the frames to `net-service` and remembered networks work as with USB. The guest already waits for any network card.
+
+### 8. When it is not possible
+
+`hwinfo` and `security` say why in words: no IOMMU, no interrupt remapping, no reset, or which device shares the group. There is no setting
+to lend a card anyway. The ways online that remain are USB and the native drivers that are planned ([NETWORK.md](../NETWORK.md)).
+
+## Steps
+
+Each is a PR of its own.
+
+1. **Intel's misplaced register** (section 5). Useful also without this ADR, since it separates Toren's own drivers.
+2. **Kernel: `vm_lend`** with cards that can reset themselves. Off until something uses it.
+3. **`vm-host` and the guest:** the imitated bus, PCI in the guest's kernel, and a case where Toren gets online in QEMU through a lent card.
+4. **Reset of the link,** for Realtek.
+5. **A real machine,** the GL753VD's Wi-Fi first, with firmware for it in the guest (1.0 MB, `iwlwifi-7265D-29.ucode`, if the card is the later of the two
+   variants that share the number). Then more cards.
+
+### Tests
+
+In CI, with QEMU's emulated virtualization, an IOMMU and an imitated card:
+
+- **The attack:** a test guest tells the card to write outside the guest's RAM. The page is untouched and the attempt is reported.
+- The guest is killed in the middle of traffic: all memory comes back, the card reaches nothing, and a new guest can have it.
+- Refused: without an IOMMU, without interrupt remapping, with a neighbour in the group that has a driver, a disk controller, and after the first `vm_run`.
+- Configuration writes with every offset, width and value leave the real card's registers alone.
+- Toren gets an address and ping answers through Linux and the card.
+
+QEMU cannot show the misplaced register, real resets, or timing. Those need the machines.
+
+## Cost
+
+- **Kernel:** 8–14 KiB, an estimate. It is at 712 of at most 768.
+- **IOMMU tables:** about 140 KiB for 64 MiB of RAM, calculated, and only while a card is lent.
+- **Guest:** 0.48 MB for the kernel, measured, plus firmware for each kind of Wi-Fi card.
+- **RAM:** the guest's 64 MiB from boot on machines with such a card. Not known: whether 64 MiB is enough with Intel's Wi-Fi driver.
+
+## Alternatives considered
+
+- **Every register access through `vm-host`.** Nothing mapped, and everything could be checked. But nobody can say which writes to an unknown card are
+  harmful, so there would be nothing to check against, and each access would cost an exit and two switches.
+- **Pass configuration writes on through a filter.** Some drivers set registers of their own there, for power saving. A list of what is harmless for
+  each card is long and easy to get wrong. If a card turns out not to work without it, that card gets an entry.
+- **A virtual IOMMU for Linux.** Protects Linux from its own drivers, which gains Toren nothing.
+- **Give the guest everything in the group.** See section 5.
+- **Native drivers instead.** Planned for one or two wired families. Wi-Fi needs far more code for each card.
+
+## Consequences and accepted drawbacks
+
+- Mapped registers let a hostile guest do anything that the card can be told to do: disturb the network, wear out its flash, answer slowly. An access
+  that a card never answers can hold up a CPU for as long as the chipset waits. Whether some card can bring down the machine this way is not known.
+- The guest sees all traffic and learns the Wi-Fi password, as today.
+- Toren depends on the IOMMU doing what it says. On a machine without one, nothing changes.
+- The card draws power as the firmware left it, since Linux cannot reach its power states through the imitation.
+
+## Open questions
+
+1. Do any of our machines report errors on the PCI bus in a way that stops the machine (NMI)? To be looked at before step 5.
+2. Interrupt latency through `vm-host`, and throughput, on a real card.
+3. More than one card at a time, such as wired and Wi-Fi in the same laptop. Which one is used if both can be lent?
+
+## Sources (fetched 2026-12-25)
+
+1. `lspci` of an Intel Wireless 7265: <https://gist.github.com/istepaniuk/afd7808b03915875e211>
+2. `lspci` of two Realtek 8111/8168: <https://lkml.indiana.edu/2005.3/08196.html>
+3. Intel 100 and C230 series, specification update, erratum 23: <https://www.intel.com/content/dam/www/public/us/en/documents/specification-updates/100-series-chipset-spec-update.pdf>, and datasheet volume 2, sections 12.1.48 and 12.1.49: <https://cdrdv2-public.intel.com/332691/100-series-chipset-datasheet-vol-2.pdf>
+4. Intel 200 series, datasheet volume 2, sections 13.1.48 and 13.1.49: <https://cdrdv2-public.intel.com/335193/200-series-chipset-pch-datasheet-vol-2.pdf>
+5. 7th generation I/O for U and Y platforms, specification update, erratum 22: <https://www.mouser.com/pdfdocs/useries-i-o-spec-update.pdf>
+6. How Linux treats groups: <https://docs.kernel.org/7.3/driver-api/vfio.html>
