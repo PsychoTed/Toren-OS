@@ -72,6 +72,7 @@ mod target {
     mod clock;
     mod fetch;
     mod info;
+    mod installed;
     mod launch;
     mod linux;
     mod logs;
@@ -637,6 +638,9 @@ mod target {
         if let Some(logs) = startup.capability("logs") {
             return logs::run(&startup, logs);
         }
+        if let Some(requests) = startup.capability("installed-apps") {
+            return installed::run(&startup, requests);
+        }
         let Some(console) = startup.capability("console") else {
             let _ = libtoren::debug_write("shell: FAIL no console capability\n");
             return 1;
@@ -685,7 +689,7 @@ mod target {
     }
 
     impl Shell {
-        /// `console`: `None` for the log worker (`logs.rs`). Once per process: the history and
+        /// `console`: `None` for the workers (`logs.rs`, `installed.rs`). Once per process: the history and
         /// the answer buffer are handed out only once.
         fn new(
             startup: &Startup<'_>,

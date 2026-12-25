@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod control;
+pub mod installed;
 mod page;
 pub mod pick;
 pub mod powerbox;

@@ -712,6 +712,8 @@ mod session_worker;
 mod theme_import;
 #[path = "log_worker.rs"]
 mod log_worker;
+#[path = "installed_apps.rs"]
+mod installed_apps;
 #[path = "spawn.rs"]
 pub(crate) mod spawn;
 

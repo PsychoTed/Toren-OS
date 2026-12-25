@@ -54,10 +54,10 @@ pub const MODULE: &str = "shell";
 /// The script runner the shell starts for `rhai` (user/rhai-runner, ADR-0040).
 const RHAI: &str = "rhai-runner";
 /// Live children the shell may have at once.
-const CHILDREN: u32 = 16;
+pub const CHILDREN: u32 = 16;
 /// Live copies that the Linux programs of one shell may have made of themselves, all together
 /// (`process_clone`, ADR-0050).
-const LINUX_COPIES: u32 = 32;
+pub const LINUX_COPIES: u32 = 32;
 /// The largest program image the shell is given (a boot file is copied
 /// into a memory object of the shell's own).
 const IMAGE_MAX: usize = 4 * 1024 * 1024;
@@ -113,8 +113,8 @@ pub fn start_on_pty(windows: Option<Grant>) -> Result<(crate::mm::tryarc::TryArc
     Ok((host, shell))
 }
 
-/// The arguments of a shell and of the log worker, which is a shell without a console
-/// (`crate::programs::log_worker`). `settings`: it can read the saved settings, so the first one
+/// The arguments of a shell, and of the workers that are a shell without a console
+/// (`crate::programs::log_worker` and `installed_apps`). `settings`: it can read the saved settings, so the first one
 /// applies the choice about the hardware log.
 pub fn common_args(settings: bool) -> alloc::string::String {
     let mut buf = [0u8; 48];

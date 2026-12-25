@@ -131,6 +131,10 @@ protocol no hard links, so the checked path is the path used (`tfs-server/src/ac
 the remembered Wi-Fi networks. No other endpoint reaches it, and `LIST` of `/system` does not show it there. On a pool that is
 not encrypted, or in RAM, every change through it fails with error 25.
 
+**Installed apps (ADR-0065).** `tfs-apps` (RECEIVE, optional; its own thread) serves the worker that starts installed apps for
+the desktop. It reads `/apps`, opens folders there to read, and makes and opens the apps' own folders in `/user/apps/linux`.
+Every other path and request fails with error 12.
+
 **Encrypted pools.** A pool with key slots (docs/TFS.md, "Key slots") is not mounted at start:
 the server checks for the key area first (reading only) and keeps the disk **locked**. Every file
 request then fails with error 14, and the files are never kept in RAM instead. A fourth endpoint,

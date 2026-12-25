@@ -784,6 +784,15 @@ computer's own clock has local time (ADR-0057; `toren_settings::logs`, protocol 
 crashed worker is started again as the import worker is. The first desktop of a boot also starts one that
 nobody can ask, to apply the saved choice.
 
+**Installed apps (ADR-0065).** Unless the image installs Toren, every start of an empty managed session's compositor
+also starts a worker that starts installed Linux programs: a process of the boot module `shell` without a console, which
+does what `apps run` does. It gets `installed-apps` (RECEIVE), a `spawner`, `new-code`, `copier` and `net` as a shell does, a
+`launcher` that allows operation 2 (`image`) only, and `tfs`, which is not the shells' endpoint but one of its own (`tfs-apps` in the file
+service). Through that it reads `/apps`, and makes and opens the apps' folders in `/user/apps/linux`, and nothing else.
+The compositor gets the other end, SEND and GRANT, not transferable, and nobody else does (GUI repository `gui/proto`,
+protocol 14). It asks which apps there are, and has one started with an endpoint for its windows. The worker and the
+apps end with the compositor. After a crash the worker is started again as the import worker is.
+
 **Windows for Linux programs (ABI 0.64, ADR-0055).** Every start of an empty managed session's compositor makes an
 endpoint `windows`. The compositor gets its RECEIVE side. The shell of each terminal window that is started from then
 on gets its SEND side, transferable. The screen's shell and apps never get it. For each `linux` command the shell asks

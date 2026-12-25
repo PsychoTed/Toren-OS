@@ -138,12 +138,30 @@ pub(super) struct Program<'a> {
     pub folders: &'a [Folder],
     /// What the program may do in the network (`np::rights`). `None`: nothing.
     pub reach: Option<u64>,
+    /// `None`: this shell asks the desktop, if it is in a terminal window.
+    pub desktop: Option<Desktop<'a>>,
+}
+
+/// What a program that the desktop starts gets from it.
+#[derive(Clone, Copy)]
+pub(super) struct Desktop<'a> {
+    /// The program's own way to ask for windows.
+    pub windows: Handle,
+    /// The keyboard layout's name.
+    pub layout: &'a str,
 }
 
 /// Both end when this is dropped.
 pub(super) struct Programs {
     first: OwnedHandle,
     _service: OwnedHandle,
+}
+
+impl Programs {
+    /// The first process, with which the program ends.
+    pub(super) fn first(&self) -> Handle {
+        self.first.handle()
+    }
 }
 
 /// The page that the program reads what the user types from.
@@ -173,6 +191,12 @@ impl Keyboard {
         // SAFETY: the page is zeroed, mapped as long as `self`, and has room for an `Input`, whose
         // fields can all be changed by others.
         (unsafe { &*(self.map.at as *const Input) }, &mut self.writer)
+    }
+
+    /// Nobody types to the program.
+    pub(super) fn end(&mut self) {
+        let (input, writer) = self.parts();
+        writer.end(input);
     }
 
     fn mode(&mut self) -> Mode {
@@ -643,6 +667,7 @@ impl Shell {
             file,
             folders: &[folder],
             reach: Some(reach),
+            desktop: None,
         };
         self.start_program(launcher, program, keyboard)
     }
@@ -656,7 +681,6 @@ impl Shell {
         let spawner = self.spawner.ok_or(Error::CapDenied)?;
         let new_code = self.new_code.ok_or(Error::CapDenied)?;
         let copier = self.copier.ok_or(Error::CapDenied)?;
-        let console = self.out.console.ok_or(Error::CapDenied)?;
         let (runtime, runtime_len) = launch::image(launcher, RUNTIME)?;
         let Program {
             name,
@@ -664,6 +688,7 @@ impl Shell {
             file: (program, len),
             folders,
             reach,
+            desktop,
         } = program;
         let (image, plan) = make_bundle((runtime.handle(), runtime_len), (program.handle(), len))?;
         let mut line = Arguments::EMPTY;
@@ -681,10 +706,11 @@ impl Shell {
         }
         let places = places.as_str();
         let (base, at) = (plan.program_base, plan.program_at);
-        let desktop = u8::from(self.windows.is_some());
+        let windows = desktop.map(|d| d.windows).or(self.windows);
+        let has_desktop = u8::from(windows.is_some());
         write!(
             line,
-            "{base:x} {at:x} {len:x} {places} {desktop} {name} {args}"
+            "{base:x} {at:x} {len:x} {places} {has_desktop} {name} {args}"
         )
         .map_err(|_| Error::InvalidArgument)?;
         let line = line.as_str();
@@ -709,18 +735,26 @@ impl Shell {
         let hear = rights::RECEIVE | rights::SEND;
         let mut service_text = Arguments::EMPTY;
         let mut keymap = [0; 8];
-        let len = launch::keymap(launcher, None, &mut keymap).unwrap_or(0);
-        let keymap = core::str::from_utf8(&keymap[..len]).unwrap_or_default();
+        let keymap = match desktop {
+            Some(desktop) => desktop.layout,
+            None => {
+                let len = launch::keymap(launcher, None, &mut keymap).unwrap_or(0);
+                core::str::from_utf8(&keymap[..len]).unwrap_or_default()
+            }
+        };
         write!(service_text, "{places} {keymap}").map_err(|_| Error::InvalidArgument)?;
         let service_line = service_text.as_str();
-        let own_windows = self.windows.and_then(|w| start_command(w, self.entered));
-        let ask_windows = own_windows.as_ref().map(OwnedHandle::handle);
-        let windows = SpawnGrant {
+        let own_windows = match desktop {
+            Some(_) => None,
+            None => self.windows.and_then(|w| start_command(w, self.entered)),
+        };
+        let own_windows = own_windows.as_ref().map(OwnedHandle::handle);
+        let windows = own_windows.or(windows).map(|handle| SpawnGrant {
             name: "windows",
-            handle: ask_windows.or(self.windows).unwrap_or(requests.handle()),
+            handle,
             rights: rights::SEND,
             flags: 0,
-        };
+        });
         let named = || GRANTS.into_iter().zip(folders);
         let mut grants = Grants::new([
             // It makes the ways to ask for the other programs.
@@ -729,8 +763,8 @@ impl Shell {
             own("wake", &wake, rights::SEND),
         ]);
         grants.add(named().map(|(name, folder)| own(name, &folder.handle, rights::SEND)));
-        // The way to the desktop (ADR-0055), for the service alone, and only from a terminal window.
-        grants.add(self.windows.map(|_| windows));
+        // The way to the desktop (ADR-0055), for the service alone, and only if there is one.
+        grants.add(windows);
         let service_process = process_spawn(
             spawner,
             runtime.handle(),
@@ -750,10 +784,11 @@ impl Shell {
             // Transferable: the network service gets a copy.
             shared("wake", wake.handle(), hear),
             shared("input", keyboard.object.handle(), page),
-            shared("console", console, rights::WRITE),
             shared("new-code", new_code, rights::EXECUTE),
             shared("copier", copier, rights::EXECUTE),
         ]);
+        let console = self.out.console;
+        grants.add(console.map(|console| shared("console", console, rights::WRITE)));
         grants
             .add(named().map(|(name, folder)| shared(name, folder.handle.handle(), rights::SEND)));
         let net = net.as_ref().map(OwnedHandle::handle);

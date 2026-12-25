@@ -7,7 +7,7 @@
 
 use super::launch::program_and_args;
 use super::linux::{
-    Arguments, Failed, Folder, Keyboard, Program, Programs, ask, make_folder, open_folder,
+    Arguments, Desktop, Failed, Folder, Keyboard, Program, Programs, ask, make_folder, open_folder,
     open_tree, protocol, starter,
 };
 use super::{NORMAL, RED, Shell};
@@ -18,6 +18,7 @@ use libtoren::{Error, ExitStatus, KILL_ON_CLOSE, OwnedHandle, SpawnGrant, launch
 use libtoren::{Handle, process_label, process_spawn};
 use linux_image::places::{APP, HOME, RUNTIME};
 use manifest::Manifest;
+use toren_gui_proto::installed::Name;
 use toren_net::{protocol as np, why};
 
 #[path = "../../../packages-exit.rs"]
@@ -31,10 +32,10 @@ macro_rules! out {
 }
 
 const PROGRAM: &str = "packages";
-const FOLDER: &str = "/apps";
+pub(super) const FOLDER: &str = "/apps";
 /// The user's side of the apps: what they keep (ADR-0038).
 const DATA: &str = "/user/apps";
-const KIND: &str = "linux";
+pub(super) const KIND: &str = "linux";
 /// The internet, not the home network, where the server of the test is.
 const NET: u64 = if cfg!(feature = "test-repository") {
     np::rights::CONNECT | np::rights::LOCAL
@@ -57,7 +58,7 @@ fn is_name(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('.') && name.bytes().all(fits)
 }
 
-fn text(what: core::fmt::Arguments<'_>) -> Result<Arguments, Failed> {
+pub(super) fn text(what: core::fmt::Arguments<'_>) -> Result<Arguments, Failed> {
     let mut text = Arguments::EMPTY;
     match text.write_fmt(what) {
         Ok(()) => Ok(text),
@@ -171,9 +172,9 @@ impl Shell {
     }
 
     fn run_app(&mut self, id: &str, args: &str) {
-        let Some(launcher) = self.launcher() else {
+        if self.launcher().is_none() {
             return;
-        };
+        }
         self.out.flush();
         let app = match self.find_app(id) {
             Ok(app) => app,
@@ -184,14 +185,15 @@ impl Shell {
         };
         let started = Keyboard::new()
             .map_err(Failed::Toren)
-            .and_then(|k| Ok((self.start_app(launcher, id, app.as_str(), args, &k)?, k)));
+            .and_then(|k| Ok((self.start_app((id, app.as_str()), args, &k, None)?, k)));
         match started {
             Ok((programs, keyboard)) => self.wait_linux(programs, keyboard),
             Err(why) => self.linux_failed(why),
         }
     }
 
-    fn find_app(&self, id: &str) -> Result<Arguments, Failed> {
+    /// Where the app `id` is.
+    pub(super) fn find_app(&self, id: &str) -> Result<Arguments, Failed> {
         if !is_name(id) {
             return Err(Failed::File(protocol::ERR_NOT_FOUND));
         }
@@ -199,14 +201,33 @@ impl Shell {
         installed(tfs, text(format_args!("{FOLDER}/{KIND}/{id}"))?)
     }
 
-    fn start_app(
+    /// The app's name for people, which is a stranger's text, or the last part of its id. `app`: where it is.
+    #[inline(never)]
+    pub(super) fn name_of(&self, id: &str, app: &str) -> Name {
+        let mut buf = [0; MAX_MESSAGE];
+        let path = text(format_args!("{app}/files/share/applications/{id}.desktop"));
+        let own = self.tfs.zip(path.ok()).and_then(|(tfs, path)| {
+            let path = [&[0; 8], path.as_str().as_bytes()];
+            // The start of the file, where the name is.
+            let (reply, _) = ask(tfs, &mut buf, protocol::READ, path).ok()?;
+            let entry = reply.get(8..)?.utf8_chunks().next()?.valid();
+            Name::clean(Manifest::new(entry).get("Desktop Entry", "Name")?)
+        });
+        let last = || Name::clean(id.rsplit('.').next()?);
+        own.or_else(last)
+            .or_else(|| Name::clean(id))
+            .unwrap_or(Name::EMPTY)
+    }
+
+    /// `app`: its id and where it is.
+    pub(super) fn start_app(
         &mut self,
-        launcher: Handle,
-        id: &str,
-        app: &str,
+        (id, app): (&str, &str),
         args: &str,
         keyboard: &Keyboard,
+        desktop: Option<Desktop<'_>>,
     ) -> Result<Programs, Failed> {
+        let launcher = self.launcher.ok_or(Error::CapDenied)?;
         let tfs = self.tfs.ok_or(Error::CapDenied)?;
         let about = about(tfs, app)?;
         let runtime = installed(tfs, about.runtime)?;
@@ -247,6 +268,7 @@ impl Shell {
             file,
             folders: &folders,
             reach: about.wants_network.then_some(np::rights::CONNECT),
+            desktop,
         };
         self.start_program(launcher, program, keyboard)
     }

@@ -22,6 +22,9 @@
 //! with a send capability on the same endpoint carrying a new badge. Calls through such a
 //! capability reach only that object ([`service::objects`]).
 //!
+//! An endpoint `tfs-apps` serves the worker that starts installed apps from the desktop, and reaches
+//! what that takes and nothing else ([`access`], ADR-0065).
+//!
 //! `TREE` on `tfs` makes one more endpoint per client, for one folder with everything in it
 //! ([`service::trees`]). The server learns from the endpoint when the client is gone.
 #![cfg_attr(any(target_os = "none", toren), no_std)]
@@ -119,6 +122,8 @@ mod target {
     const TREES_STACK_BASE: u64 = POWERBOX_STACK_BASE + STACK_SIZE + 0x1000;
     /// The `tfs-secrets` thread's stack.
     const SECRETS_STACK_BASE: u64 = TREES_STACK_BASE + STACK_SIZE + 0x1000;
+    /// The `tfs-apps` thread's stack.
+    const APPS_STACK_BASE: u64 = SECRETS_STACK_BASE + STACK_SIZE + 0x1000;
 
     /// Handles set by `run` before the serving threads exist: `tfs`, `block` and
     /// `tfs-settings` (0: none), and the lock (a notification, see [`with_service`]).
@@ -132,6 +137,8 @@ mod target {
     static POWERBOX: AtomicU32 = AtomicU32::new(0);
     /// The `tfs-secrets` endpoint (0: none).
     static SECRETS: AtomicU32 = AtomicU32::new(0);
+    /// The `tfs-apps` endpoint (0: none).
+    static APPS: AtomicU32 = AtomicU32::new(0);
     /// Raised for the trees' thread: bit `i` when tree `i` has a request or lost its client, and bit
     /// `MAX_TREES + i` when one came through its doors (0: there is no such thread).
     static TREES: AtomicU32 = AtomicU32::new(0);
@@ -292,6 +299,10 @@ mod target {
             start.capability("tfs-secrets").map_or(0, |h| h.raw()),
             Ordering::Release,
         );
+        APPS.store(
+            start.capability("tfs-apps").map_or(0, |h| h.raw()),
+            Ordering::Release,
+        );
         let argument = |name: &str| {
             let mut args = start.args().split(' ');
             args.find_map(|a| a.strip_prefix(name))
@@ -349,6 +360,7 @@ mod target {
     libtoren::thread_entry!("tfs_powerbox_start", powerbox_main);
     libtoren::thread_entry!("tfs_trees_start", trees_main);
     libtoren::thread_entry!("tfs_secrets_start", secrets_main);
+    libtoren::thread_entry!("tfs_apps_start", apps_main);
     unsafe extern "C" {
         #[link_name = "tfs_serve_start"]
         fn serve_start();
@@ -362,6 +374,8 @@ mod target {
         fn trees_start();
         #[link_name = "tfs_secrets_start"]
         fn secrets_start();
+        #[link_name = "tfs_apps_start"]
+        fn apps_start();
     }
 
     /// The `tfs` thread: open the pool, start the `tfs-settings` thread if there is that
@@ -440,6 +454,15 @@ mod target {
                     let _ = debug_write("tfs-server: WARNING no thread for the secrets\n");
                 }
             }
+            if Handle::from_raw(APPS.load(Ordering::Acquire)).is_ok() {
+                // SAFETY: the range is reserved for this stack and owned by the new thread.
+                let started =
+                    unsafe { start_thread(libtoren::window(APPS_STACK_BASE), apps_start as *const () as u64) };
+                if started.is_err() {
+                    // The Apps menu has no installed apps; everything else keeps working.
+                    let _ = debug_write("tfs-server: WARNING no thread for installed apps\n");
+                }
+            }
             if start_trees().is_err() {
                 // Linux programs cannot start; everything else keeps working.
                 let _ = debug_write("tfs-server: WARNING no thread for file trees\n");
@@ -469,6 +492,17 @@ mod target {
             .and_then(|endpoint| serve(Endpoint(endpoint), Access::Secrets, None));
         if served.is_err() {
             let _ = debug_write("tfs-server: FAIL secrets endpoint\n");
+        }
+        // Ordinary clients keep their service.
+        libtoren::thread_exit()
+    }
+
+    /// The `tfs-apps` thread: serve the worker that starts installed apps, and only for that.
+    extern "C" fn apps_main(_: u64) -> ! {
+        let served = Handle::from_raw(APPS.load(Ordering::Acquire))
+            .and_then(|endpoint| serve(Endpoint(endpoint), Access::Apps, None));
+        if served.is_err() {
+            let _ = debug_write("tfs-server: FAIL installed apps endpoint\n");
         }
         // Ordinary clients keep their service.
         libtoren::thread_exit()
@@ -1290,18 +1324,17 @@ mod target {
             let out = &mut reply[HEADER_SIZE..capacity];
             let mut tree = None;
             let (op, len) = match protocol::decode(message.bytes()) {
-                Ok(p)
-                    if !has_caps
-                        && matches!(p.op, protocol::TREE | protocol::TREE_TO_READ)
-                        && access == Access::General =>
-                {
-                    match open_tree(p.payload, p.op == protocol::TREE_TO_READ, out) {
-                        Ok((len, Some(sender))) => {
-                            tree = Some(sender);
-                            (p.op, len)
-                        }
-                        Ok((len, None)) => (FAILURE, len),
-                        Err(_) => failure(out, protocol::ERR_INTERNAL),
+                Ok(p) if !has_caps && matches!(p.op, protocol::TREE | protocol::TREE_TO_READ) => {
+                    match access::check_open_tree(access, p.op, p.payload) {
+                        Ok(()) => match open_tree(p.payload, p.op == protocol::TREE_TO_READ, out) {
+                            Ok((len, Some(sender))) => {
+                                tree = Some(sender);
+                                (p.op, len)
+                            }
+                            Ok((len, None)) => (FAILURE, len),
+                            Err(_) => failure(out, protocol::ERR_INTERNAL),
+                        },
+                        Err(code) => failure(out, code),
                     }
                 }
                 Ok(p) if !has_caps && p.op == protocol::DISKS => {
